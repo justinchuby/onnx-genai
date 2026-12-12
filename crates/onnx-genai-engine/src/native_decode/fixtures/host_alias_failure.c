@@ -21,6 +21,103 @@ static void ORT_API_CALL release_state(OrtNodeComputeInfo *info, void *state) {
   free(state);
 }
 
+#ifdef NXRT_VERIFY_TAIL_FIXTURE
+#include "nxrt_host_kv_tail.h"
+
+static NxrtHostBoundOutputExtentV1 bound_extent;
+static size_t past_index, ids_index, positions_index, present_index, logits_index;
+static size_t counter_index, next_counter_index;
+static int hybrid;
+
+uint32_t nxrt_query_host_kv_tail_v1(const OrtNodeComputeInfo *info,
+    const char *past, const char *present, const char *positions,
+    NxrtHostBoundOutputExtentV1 callback) {
+  (void)info;
+  if (strcmp(past, "past") || strcmp(present, "present") || strcmp(positions, "positions"))
+    return 0;
+  bound_extent = callback;
+  return 3;
+}
+
+static OrtStatus *read_input(OrtKernelContext *ctx, size_t index, const void **bytes,
+                             size_t *count) {
+  const OrtValue *input = NULL;
+  OrtTensorTypeAndShapeInfo *shape = NULL;
+  TRY(api->KernelContext_GetInput(ctx, index, &input));
+  TRY(api->GetTensorTypeAndShape(input, &shape));
+  OrtStatus *status = api->GetTensorShapeElementCount(shape, count);
+  api->ReleaseTensorTypeAndShapeInfo(shape);
+  if (status) return status;
+  return api->GetTensorData(input, bytes);
+}
+
+static OrtStatus *ORT_API_CALL compute(OrtNodeComputeInfo *info, void *state,
+                                       OrtKernelContext *ctx) {
+  (void)info;
+  (void)state;
+  const void *ids_data, *position_data, *past_data;
+  size_t rows, position_count, past_count;
+  TRY(read_input(ctx, ids_index, &ids_data, &rows));
+  TRY(read_input(ctx, positions_index, &position_data, &position_count));
+  TRY(read_input(ctx, past_index, &past_data, &past_count));
+  const int64_t *ids = ids_data, *positions = position_data;
+  const uint16_t *past = past_data;
+  if (!rows || position_count != rows || past_count != 16 || positions[0] < 0 ||
+      (size_t)positions[0] + rows > 8)
+    return api->CreateStatus(ORT_FAIL, "fixture received invalid verification geometry");
+  size_t base = (size_t)positions[0];
+  int64_t counter = 0;
+  if (hybrid) {
+    const void *counter_data;
+    size_t counter_count;
+    TRY(read_input(ctx, counter_index, &counter_data, &counter_count));
+    if (counter_count != 1) return api->CreateStatus(ORT_FAIL, "fixture expected one recurrent counter");
+    counter = *(const int64_t *)counter_data;
+  }
+  int64_t bound = bound_extent ? bound_extent(ctx, present_index, 2) : -1;
+  int compact = bound > 0 && bound < 8;
+  if (compact && (size_t)bound != rows)
+    return api->CreateStatus(ORT_FAIL, "fixture requires the exact draft extent");
+  if (!compact && rows > 1 && ids[0] == 77)
+    return api->CreateStatus(ORT_FAIL, "fixture forbids full-KV materialization for this draft");
+  int64_t present_dims[] = {1, 2, compact ? (int64_t)rows : 8, 1};
+  int64_t logits_dims[] = {1, (int64_t)rows, 2};
+  OrtValue *present_value = NULL, *logits_value = NULL;
+  void *present_bytes = NULL, *logits_bytes = NULL;
+  TRY(api->KernelContext_GetOutput(ctx, present_index, present_dims, 4, &present_value));
+  TRY(api->GetTensorMutableData(present_value, &present_bytes));
+  uint16_t *present = present_bytes;
+  if (present == past)
+    return api->CreateStatus(ORT_FAIL, "fixture history must not alias candidate output");
+  if (!compact) memcpy(present, past, past_count * sizeof(uint16_t));
+  TRY(api->KernelContext_GetOutput(ctx, logits_index, logits_dims, 3, &logits_value));
+  TRY(api->GetTensorMutableData(logits_value, &logits_bytes));
+  float *logits = logits_bytes;
+  // Sum the visible FP16 bit patterns with exact FP32 arithmetic. Each head
+  // has its own stride and rejected/suffix bytes must never affect logits.
+  for (size_t head = 0; head < 2; ++head) {
+    float sum = 0;
+    for (size_t i = 0; i < base; ++i) sum += past[head * 8 + i];
+    for (size_t i = 0; i < rows; ++i) {
+      uint16_t value = (uint16_t)((head ? 0x4000 : 0x3c00) + ids[i]);
+      present[compact ? head * rows + i : head * 8 + base + i] = value;
+      sum += value;
+      logits[i * 2 + head] = sum + (hybrid ? (float)(counter + (int64_t)i + 1) : 0);
+    }
+  }
+  if (hybrid) {
+    const int64_t counter_dims[] = {1};
+    OrtValue *next = NULL;
+    void *counter_bytes = NULL;
+    TRY(api->KernelContext_GetOutput(ctx, next_counter_index, counter_dims, 1, &next));
+    TRY(api->GetTensorMutableData(next, &counter_bytes));
+    *(int64_t *)counter_bytes = counter + (int64_t)rows;
+  }
+  if (ids[0] == 99)
+    return api->CreateStatus(ORT_FAIL, "fixture failed after writing compact candidates");
+  return NULL;
+}
+#else
 static OrtStatus *ORT_API_CALL compute(OrtNodeComputeInfo *info, void *state,
                                        OrtKernelContext *ctx) {
   (void)info;
@@ -63,6 +160,7 @@ static OrtStatus *ORT_API_CALL compute(OrtNodeComputeInfo *info, void *state,
   present[2] = 17.0f;
   return NULL;
 }
+#endif
 
 static OrtNodeComputeInfo compute_info = {
     .ort_version_supported = ORT_API_VERSION,
@@ -74,11 +172,15 @@ static OrtNodeComputeInfo compute_info = {
 static OrtStatus *ORT_API_CALL claim(OrtEp *ep, const OrtGraph *graph,
                                     OrtEpGraphSupportInfo *support) {
   (void)ep;
-  const OrtNode *nodes[3];
+  const OrtNode *nodes[24];
   size_t count = 0;
   TRY(api->Graph_GetNumNodes(graph, &count));
+#ifdef NXRT_VERIFY_TAIL_FIXTURE
+  if (!count || count > 24) return api->CreateStatus(ORT_FAIL, "fixture exceeded node inventory");
+#else
   if (count != 3) return api->CreateStatus(ORT_FAIL, "fixture expected three scatter nodes");
-  TRY(api->Graph_GetNodes(graph, nodes, 3));
+#endif
+  TRY(api->Graph_GetNodes(graph, nodes, count));
   return api->GetEpApi()->EpGraphSupportInfo_AddNodesToFuse(support, nodes, count, NULL);
 }
 
@@ -89,6 +191,32 @@ static OrtStatus *ORT_API_CALL compile(OrtEp *ep, const OrtGraph **graphs,
   (void)graphs;
   (void)fused;
   for (size_t i = 0; i < count; ++i) {
+#ifdef NXRT_VERIFY_TAIL_FIXTURE
+    const OrtValueInfo *inputs[16], *outputs[3];
+    size_t input_count, output_count;
+    TRY(api->Graph_GetNumInputs(graphs[i], &input_count));
+    TRY(api->Graph_GetNumOutputs(graphs[i], &output_count));
+    if (input_count > 16 || (output_count != 2 && output_count != 3))
+      return api->CreateStatus(ORT_FAIL, "fixture unexpected compiled ports");
+    hybrid = output_count == 3;
+    TRY(api->Graph_GetInputs(graphs[i], inputs, input_count));
+    TRY(api->Graph_GetOutputs(graphs[i], outputs, output_count));
+    for (size_t slot = 0; slot < input_count; ++slot) {
+      const char *name;
+      TRY(api->GetValueInfoName(inputs[slot], &name));
+      if (!strcmp(name, "past")) past_index = slot;
+      if (!strcmp(name, "ids")) ids_index = slot;
+      if (!strcmp(name, "positions")) positions_index = slot;
+      if (!strcmp(name, "counter")) counter_index = slot;
+    }
+    for (size_t slot = 0; slot < output_count; ++slot) {
+      const char *name;
+      TRY(api->GetValueInfoName(outputs[slot], &name));
+      if (!strcmp(name, "present")) present_index = slot;
+      if (!strcmp(name, "logits")) logits_index = slot;
+      if (!strcmp(name, "next_counter")) next_counter_index = slot;
+    }
+#endif
     infos[i] = &compute_info;
     contexts[i] = NULL;
   }

@@ -408,7 +408,7 @@ pub(crate) fn encode_prometheus() -> String {
 #[cfg(all(feature = "metrics", feature = "native-cuda"))]
 fn encode_weight_offload() -> String {
     let mut output = String::new();
-    let stats = onnx_runtime_ep_cuda::global_offload_stats();
+    let stats = onnx_genai_engine::execution_metrics::cuda_offload_stats();
     counter(
         &mut output,
         "onnx_genai_cuda_weight_offload_page_ins_total",

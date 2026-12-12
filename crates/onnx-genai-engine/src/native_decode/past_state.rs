@@ -79,6 +79,15 @@ struct NativePastBacking {
     // Last: map slots and key strings drop before their credit.
     metadata: MetadataFunding,
 }
+pub(super) struct NativePastVersion(std::sync::Weak<NativePastBacking>);
+
+impl NativePastVersion {
+    pub(super) fn matches(&self, map: &NativePastMap) -> bool {
+        map.backing
+            .as_ref()
+            .is_some_and(|backing| std::ptr::eq(self.0.as_ptr(), Arc::as_ptr(backing)))
+    }
+}
 #[derive(Clone)]
 pub(super) struct NativePastMap {
     backing: Option<Arc<NativePastBacking>>,
@@ -102,8 +111,20 @@ impl<'a> IntoIterator for &'a NativePastMap {
     }
 }
 impl NativePastMap {
+    pub(super) fn version(&self) -> Option<NativePastVersion> {
+        self.backing
+            .as_ref()
+            .map(|backing| NativePastVersion(Arc::downgrade(backing)))
+    }
+
     pub(super) fn empty() -> Self {
         Self { backing: None }
+    }
+    pub(super) fn require_host_completion(&self) -> anyhow::Result<()> {
+        for state in self.values() {
+            state.require_host_cache_completion()?;
+        }
+        Ok(())
     }
     pub(super) fn has_exclusive_entries(&self) -> bool {
         self.backing

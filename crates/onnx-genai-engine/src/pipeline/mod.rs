@@ -54,6 +54,7 @@ pub(crate) use native_component::observe_host_allocations;
 pub(crate) use native_component::value_to_native_tensor;
 #[cfg(feature = "native-backend")]
 pub(crate) use native_component::{NativeComponentGraph, NativeProgramSources};
+mod encoder_source;
 mod output;
 mod row_state;
 mod runtime_state;
@@ -560,6 +561,7 @@ mod dflash_constructor_admission_tests {
 pub struct WorkflowSessionCheckpoint {
     semantic_state: Vec<(String, WorkflowStateValue)>,
     plan: Arc<runtime_state::WorkflowPlan>,
+    encoder_epoch: Option<Arc<()>>,
     _metadata: Arc<committed_state::WorkflowSnapshotFunding>,
 }
 
@@ -1770,6 +1772,21 @@ impl WorkflowRuntime {
             .as_ref()
             .and_then(|metadata| metadata.speculative.clone());
         let workflow = directory.spec.workflow;
+        #[cfg(feature = "native-backend")]
+        if let Some(device @ crate::NativeDecodeDevice::TrustedDevicePlugin(_)) = &native_device {
+            for program in std::iter::once(&workflow)
+                .chain(directory.spec.additional_workflows.values())
+            {
+                if !program.state.is_empty()
+                    || program.storage_policy == onnx_genai_metadata::WorkflowStoragePolicy::PrivateHost
+                {
+                    device.require_retained_state_support()?;
+                }
+            }
+            if config.native_state_files == crate::NativeStateFilePolicy::Required {
+                device.require_retained_state_support()?;
+            }
+        }
         let mut compiled_workflow = onnx_genai_metadata::compile_workflow(workflow.view())
             .map_err(|error| anyhow::anyhow!("Failed to lower workflow metadata: {error}"))?;
         let row_wise_outputs = workflow::workflow_row_wise_outputs(&compiled_workflow.graph);
@@ -2984,6 +3001,15 @@ impl WorkflowRuntime {
         &self,
         session_id: &str,
     ) -> anyhow::Result<WorkflowSessionCheckpoint> {
+        let encoder_epoch = (self.plan.decode_backend == crate::EngineDecodeBackend::Native
+            && self.has_session_encoder_source())
+            .then(|| {
+                self.require_session_idle(session_id)?;
+                self.worker.session_turn_versions.borrow().get(session_id)
+                    .map(|stamp| Arc::clone(&stamp.incarnation))
+                    .with_context(|| format!("cannot checkpoint hosted encoder session '{session_id}' before admitting a named turn"))
+            })
+            .transpose()?;
         let scope = &self.worker.session_allocation_scope;
         let session_state = self.worker.session_state.borrow();
         let mut cells = self
@@ -3052,6 +3078,7 @@ impl WorkflowRuntime {
         Ok(WorkflowSessionCheckpoint {
             semantic_state,
             plan: Arc::clone(&self.plan),
+            encoder_epoch,
             _metadata: committed_state::WorkflowSnapshotFunding::captured(metadata),
         })
     }
@@ -3061,6 +3088,27 @@ impl WorkflowRuntime {
         session_id: &str,
         checkpoint: &WorkflowSessionCheckpoint,
     ) -> anyhow::Result<()> {
+        self.require_session_idle(session_id)?;
+        let mut encoder_version = None;
+        if self.plan.decode_backend == crate::EngineDecodeBackend::Native
+            && self.has_session_encoder_source()
+        {
+            anyhow::ensure!(
+                Arc::ptr_eq(&self.plan, &checkpoint.plan),
+                "hosted encoder checkpoint belongs to a different workflow plan; restore it on its original workflow"
+            );
+            self.validate_encoder_checkpoint(session_id, &checkpoint.semantic_state)?;
+            let current = self.worker.session_turn_versions.borrow().get(session_id).cloned()
+                .context("hosted encoder checkpoint owner is closed; capture a new checkpoint after admitting a turn")?;
+            anyhow::ensure!(
+                checkpoint
+                    .encoder_epoch
+                    .as_ref()
+                    .is_some_and(|epoch| Arc::ptr_eq(epoch, &current.incarnation)),
+                "hosted encoder checkpoint belongs to a different session or reset epoch; capture a checkpoint in the current epoch"
+            );
+            encoder_version = Some(self.prepare_session_version_advance(session_id, &current)?);
+        }
         for (cell, _) in &checkpoint.semantic_state {
             let declaration = self.plan.workflow.state.get(cell).with_context(|| format!("semantic checkpoint cell '{cell}' is absent from this workflow; restore its original declared contract"))?;
             anyhow::ensure!(
@@ -3079,7 +3127,10 @@ impl WorkflowRuntime {
                 "semantic checkpoint cell '{cell}' tensor contract differs; restore a matching workflow checkpoint"
             );
         }
-        let version = self.prepare_session_replacement_version(session_id)?;
+        let version = encoder_version
+            .is_none()
+            .then(|| self.prepare_session_replacement_version(session_id))
+            .transpose()?;
         let scope = &self.worker.session_allocation_scope;
         let mut staged = session_tables::StagedSessionWrites::new(scope);
         for (cell, value) in &checkpoint.semantic_state {
@@ -3105,7 +3156,11 @@ impl WorkflowRuntime {
                                     == onnx_genai_metadata::WorkflowStateClass::Semantic
                         })
             });
-        version.publish();
+        if let Some(version) = encoder_version {
+            version.commit();
+        } else if let Some(version) = version {
+            version.publish();
+        }
         Ok(())
     }
 }

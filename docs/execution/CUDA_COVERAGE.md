@@ -57,6 +57,65 @@ that compatibility discovery is not the supported development package line.
 The component `bin` (Windows) or `lib` directories on the loader path work too;
 the environment variable is just the explicit form.
 
+### M5: parked Native CUDA checkpoint acceptance
+
+On a Linux NVIDIA host, use the CUDA 13 configuration above. Check out the
+integrated candidate (`33e242db7` for the initial M5 acceptance) and run these
+untimed production-path assertions on an idle GPU. Each selector must report
+one passing test, not zero selected or one ignored.
+
+```bash
+export CUDA_VISIBLE_DEVICES=0 ONNX_GENAI_CUDA_DEVICE=0 NXRT_REQUIRE_CUDA=1
+scripts/hostlock.sh run --reason "M5 CUDA lifecycle assertions" --wait -- bash -eu -c '
+  cargo test --release -p onnx-genai-engine --features gpu-tests,cuda-13000 \
+    --test native_cuda_default_off_state_capture_gpu \
+    parked_named_cuda_checkpoint_restores_original_capture_bindings -- --exact --nocapture
+  cargo test --release -p onnx-genai-engine --features gpu-tests,cuda-13000 \
+    --lib engine::native_session_snapshot::tests::parked_cuda_restore_fence_failure_quarantines_only_parked_owner \
+    -- --exact --nocapture
+'
+```
+
+The first test requires replay on the original bindings after a named-session
+switch and restore. The second distinguishes clean rollback from quarantine
+after an injected post-write fence failure. Compilation and source scans do
+not satisfy either assertion.
+
+For the **normal Engine throughput** comparison, build
+`cargo build --release -p onnx-genai-bench --features native-cuda --bin profile_native`
+at both the candidate and its comparison base (`e96c619dcc` for the initial
+acceptance). Retain separate binaries and export their absolute paths as `HEAD_BIN`
+and `BASE_BIN`. Export `MODEL` as the absolute path to the same fully resident,
+Native-compatible ONNX package on both sides (metadata, tokenizer, weights, and
+context for 8,192 prompt tokens plus generation). Run from the candidate checkout:
+
+```bash
+scripts/hostlock.sh run --reason "M5 CUDA paired Engine throughput" --wait -- bash -eu -c '
+  common=(--pipeline --model "$MODEL" --backend native --ep cuda
+          --prompt-file crates/onnx-genai-bench/testdata/long-prompt.txt)
+  for pair in 1 2 3 4; do
+    bins=("$BASE_BIN" "$HEAD_BIN")
+    if (( pair % 2 == 0 )); then bins=("$HEAD_BIN" "$BASE_BIN"); fi
+    for bin in "${bins[@]}"; do
+      printf "\npair=%s binary=%s\n" "$pair" "$bin"
+      nvidia-smi --query-gpu=index,uuid,utilization.gpu,clocks.sm --format=csv
+      "$bin" "${common[@]}" --prefill-sweep 1024,4096,8192
+      "$bin" "${common[@]}" --steady --prompt-tokens 1024 --tokens 128 \
+        --decode-skip 16 --warmups 2 --runs 5
+    done
+  done
+'
+```
+
+Keep the lock across all pairs. Check for competing work and stable clocks
+before measuring; discard contaminated pairs. Record both revisions, package
+checksum, GPU and driver, graph and residency settings, actual token counts,
+medians and spread. The prefill sweep forces a cold request and rejects cache
+hits; steady decode uses the warm cache and excludes the first 16 output
+tokens. Neither measures checkpoint creation, fenced restore latency, nor
+incremental peak or retired device memory. Those require a separate timed
+named-session lifecycle harness.
+
 ### Make a skip visible
 
 ```

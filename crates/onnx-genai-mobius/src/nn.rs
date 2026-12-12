@@ -503,7 +503,7 @@ pub use indexed_sparse_attention::{
 };
 
 mod attention_window;
-pub use attention_window::{SlidingWindowMask, WindowInputs};
+pub use attention_window::{PrefixWindowInputs, PrefixWindowMask, SlidingWindowMask, WindowInputs};
 
 mod projection;
 pub use projection::{Projection3, ProjectionPair, ProjectionPairWeights, ProjectionValues};

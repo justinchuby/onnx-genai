@@ -297,7 +297,10 @@ ENGINE_DEFAULT_OFF_TARGET = "native_cuda_default_off_state_capture_gpu"
 ENGINE_BASE_FEATURES = "native-cuda,cuda-13000"
 ENGINE_GPU_FEATURES = "gpu-tests,cuda-13000"
 ENGINE_DEFAULT_OFF_EXPECTED_TESTS = frozenset(
-    {"default_off_state_is_zero_work_during_real_cuda_capture_and_replay"}
+    {
+        "default_off_state_is_zero_work_during_real_cuda_capture_and_replay",
+        "parked_named_cuda_checkpoint_restores_original_capture_bindings",
+    }
 )
 # The universal Einsum work added a shared-corpus target (generic, optimized
 # DP/heuristic, and cuBLASLt route witnesses) and expanded the direct target's

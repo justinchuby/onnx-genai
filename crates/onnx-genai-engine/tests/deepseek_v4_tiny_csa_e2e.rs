@@ -604,7 +604,7 @@ fn native_cuda_loader_materializes_all_governed_state_once() {
     let _serial = CUDA_METADATA_TEST_LOCK
         .lock()
         .unwrap_or_else(|error| error.into_inner());
-    onnx_runtime_ep_cuda::vmm_allocator::reset_global_vmm_stats();
+    onnx_runtime_cuda_memory::vmm_allocator::reset_global_vmm_stats();
     let constructions = native_cuda_provider_construction_attempts();
     let mut session = NativeDecodeSession::load_with_resolved_io(
         fixture_dir().join("model.onnx.textproto"),
@@ -680,7 +680,7 @@ fn native_cuda_loader_materializes_all_governed_state_once() {
     assert_eq!(warmed.cuda_decode_submissions, 9);
     assert_eq!(warmed.csa_record_growth_events, 2);
 
-    let vmm = onnx_runtime_ep_cuda::vmm_allocator::global_vmm_stats();
+    let vmm = onnx_runtime_cuda_memory::vmm_allocator::global_vmm_stats();
     assert!(vmm.reserved_bytes > 0);
     assert!(vmm.allocations > 0);
     eprintln!(
@@ -766,7 +766,7 @@ fn malformed_state_metadata_refuses_before_cuda_provider_and_vmm_construction() 
     for (label, metadata, expected) in cases {
         let scratch = scratch_fixture(label, Some(&metadata));
         for loader in ["resolved", "default", "kv-max", "cuda-options"] {
-            onnx_runtime_ep_cuda::vmm_allocator::reset_global_vmm_stats();
+            onnx_runtime_cuda_memory::vmm_allocator::reset_global_vmm_stats();
             let constructions = native_cuda_provider_construction_attempts();
             let result = match loader {
                 "resolved" => NativeDecodeSession::load_with_resolved_io(
@@ -836,7 +836,7 @@ fn malformed_state_metadata_refuses_before_cuda_provider_and_vmm_construction() 
                 "{label}/{loader} crossed CUDA provider construction"
             );
             assert_eq!(
-                onnx_runtime_ep_cuda::vmm_allocator::global_vmm_stats(),
+                onnx_runtime_cuda_memory::vmm_allocator::global_vmm_stats(),
                 Default::default(),
                 "{label}/{loader} crossed VMM construction"
             );

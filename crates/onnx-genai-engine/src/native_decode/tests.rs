@@ -1195,6 +1195,81 @@ fn native_verify_then_recurrent_commit_matches_accepted_prefix_replay() {
     }
 }
 
+#[test]
+fn cpu_hybrid_exact_checkpoint_resumes_pending_token_without_replay() -> anyhow::Result<()> {
+    use super::sequence_state::{MaterializedPosition, SequenceState};
+    use onnx_runtime_memory_api::Tier;
+
+    let mut decoder = NativeDecodeSession::from_session(state_coupled_hybrid_decoder())?;
+    let mut serial = NativeDecodeSession::from_session(state_coupled_hybrid_decoder())?;
+    let scope = decoder.fixture_state_scope(6)?;
+    decoder.bind_semantic_payload_scope(scope.clone())?;
+    let memory = scope.memory_governor();
+    let base = [1, 2];
+    decoder.decode_argmax(&base, 0)?;
+    serial.decode_argmax(&base, 0)?;
+    let tokens = crate::generation_payload::TokenIds::copy_from(
+        crate::ProcessorAllocationScope::standalone(64),
+        &[1, 2, 4],
+        crate::ProcessorAllocationRole::History,
+    )?;
+    let available_before_capture = memory.available(Tier::Host);
+    let checkpoint = SequenceState::capture(&mut decoder, tokens)?;
+    assert_eq!(memory.available(Tier::Host), available_before_capture);
+    let anchor = MaterializedPosition(2);
+    assert!(
+        checkpoint
+            .restore_for_continuation(&mut serial, anchor, &[1, 2, 4])
+            .unwrap_err()
+            .to_string()
+            .contains("different decoder")
+    );
+    let expected = serial.decode(&[4], 2)?;
+    for divergent_token in [6, 8] {
+        let len = decoder.current_len();
+        decoder.decode(&[divergent_token], len)?;
+        let before = decoder.current_len();
+        let before_state = recurrent_state_bytes(&decoder);
+        assert!(
+            checkpoint
+                .restore_for_continuation(&mut decoder, MaterializedPosition(1), &[1, 2, 4])
+                .is_err()
+        );
+        assert!(
+            checkpoint
+                .restore_for_continuation(&mut decoder, anchor, &[1, 2, 5])
+                .is_err()
+        );
+        assert_eq!(decoder.current_len(), before);
+        {
+            let _fault = fail_host_fixed_restore_at(1);
+            assert!(
+                checkpoint
+                    .restore_for_continuation(&mut decoder, anchor, &[1, 2, 4])
+                    .unwrap_err()
+                    .to_string()
+                    .contains("conditioning")
+            );
+            assert_eq!(decoder.current_len(), before);
+            assert_eq!(recurrent_state_bytes(&decoder), before_state);
+        }
+        let suffix = checkpoint.restore_for_continuation(&mut decoder, anchor, &[1, 2, 4])?;
+        assert_eq!(suffix, &[4]);
+        assert_eq!(decoder.decode(suffix, anchor.0)?[0], expected[0]);
+        assert_eq!(
+            recurrent_state_bytes(&decoder),
+            recurrent_state_bytes(&serial)
+        );
+        for (name, tensor) in &decoder.past {
+            assert_eq!(tensor.as_bytes(), serial.past[name].as_bytes(), "{name}");
+        }
+    }
+    let available_while_retained = memory.available(Tier::Host);
+    drop(checkpoint);
+    assert!(memory.available(Tier::Host) > available_while_retained);
+    Ok(())
+}
+
 /// A hybrid recurrent decoder whose `logits` DEPEND on the incoming (past)
 /// recurrent state: `logits[b,s,0] = input_ids[b,s] + reduce_sum(conv_state)`.
 ///
@@ -1205,7 +1280,7 @@ fn native_verify_then_recurrent_commit_matches_accepted_prefix_replay() {
 /// step from the correct committed state. This fixture makes that dependence
 /// observable so the regression below can assert the driver's snapshot→verify→
 /// restore contract is load-bearing for the emitted logits, not only the state.
-fn state_coupled_hybrid_decoder() -> InferenceSession {
+pub(crate) fn state_coupled_hybrid_decoder() -> InferenceSession {
     let mut graph = Graph::new();
     graph.opset_imports.insert(String::new(), 13);
     let batch = graph.intern_symbol("batch");
@@ -1529,6 +1604,217 @@ fn native_decoder_auto_derives_hybrid_state_io() {
     // state pairs. This is the exact gap that blocked qwen3.x hybrids (#384).
     NativeDecodeSession::from_session(tiny_hybrid_decoder())
         .expect("hybrid decoder auto-derives its decoder-state io from the graph");
+}
+
+#[test]
+fn fixed_attention_context_refusal_preserves_committed_history() -> anyhow::Result<()> {
+    use onnx_genai_metadata::{
+        BatchLayout, DecoderStateGroup, DecoderStateInitializer, DecoderStateInitializerOrigin,
+        DecoderStatePort, LiteralValue, LoopStatePair, ScalarValue, ShapeRecurrence, StateAliasing,
+        StateGroupCapabilities, StateReuse, TensorContract, TensorDimension,
+    };
+
+    fn decoder(capacity: usize) -> anyhow::Result<NativeDecodeSession> {
+        let mut graph = Graph::new();
+        graph.opset_imports.insert(String::new(), 11);
+        let batch = graph.intern_symbol("batch");
+        let rows = graph.intern_symbol("rows");
+        let step_shape = vec![batch.into(), rows.into()];
+        let scatter_shape = vec![batch.into(), rows.into(), 1.into()];
+        let state_shape = vec![batch.into(), capacity.into(), 1.into()];
+        let ids = graph.create_named_value("ids", DataType::Int64, step_shape.clone());
+        let positions = graph.create_named_value("positions", DataType::Int64, step_shape.clone());
+        let past = graph.create_named_value("history", DataType::Float32, state_shape.clone());
+        for input in [ids, positions, past] {
+            graph.add_input(input);
+        }
+        let row = graph.create_named_value("row", DataType::Float32, step_shape);
+        let updates = graph.create_named_value("updates", DataType::Float32, scatter_shape.clone());
+        let indices = graph.create_named_value("indices", DataType::Int64, scatter_shape);
+        let present = graph.create_named_value("updated", DataType::Float32, state_shape);
+        let logits =
+            graph.create_named_value("scores", DataType::Float32, vec![batch.into(), 1.into()]);
+        insert_op(
+            &mut graph,
+            "Cast",
+            vec![ids],
+            row,
+            &[("to", Attribute::Int(1))],
+        );
+        insert_op(
+            &mut graph,
+            "Unsqueeze",
+            vec![row],
+            updates,
+            &[("axes", Attribute::Ints(vec![2]))],
+        );
+        insert_op(
+            &mut graph,
+            "Unsqueeze",
+            vec![positions],
+            indices,
+            &[("axes", Attribute::Ints(vec![2]))],
+        );
+        insert_op(
+            &mut graph,
+            "ScatterElements",
+            vec![past, indices, updates],
+            present,
+            &[("axis", Attribute::Int(1))],
+        );
+        insert_op(
+            &mut graph,
+            "ReduceSum",
+            vec![present],
+            logits,
+            &[
+                ("axes", Attribute::Ints(vec![1])),
+                ("keepdims", Attribute::Int(0)),
+            ],
+        );
+        graph.add_output(logits);
+        graph.add_output(present);
+
+        let contract = TensorContract {
+            dtype: "float32".into(),
+            shape: vec![
+                TensorDimension::Symbol("batch".into()),
+                TensorDimension::Fixed(capacity as i64),
+                TensorDimension::Fixed(1),
+            ],
+            optional: false,
+            batch_layout: BatchLayout::RequestAligned { axis: 0 },
+            padding: Vec::new(),
+        };
+        let io = DecoderAbi {
+            sequence_source: Some(SequenceInputKind::TokenIds),
+            token_input: Some("ids".into()),
+            position_ids_input: Some("positions".into()),
+            logits_output: Some("scores".into()),
+            state_pairs: Some(vec![LoopStatePair {
+                input: "history".into(),
+                output: "updated".into(),
+            }]),
+            state_groups: vec![DecoderStateGroup {
+                name: "attention".into(),
+                kind: StateKind::FullAttention,
+                properties: None,
+                sequence_axis: None,
+                layout: "explicit".into(),
+                aliasing: StateAliasing::Forbidden,
+                update: Some(StateUpdate::Replace),
+                reuse: StateReuse {
+                    prefix_reusable: false,
+                    evictable_prefix: false,
+                },
+                capabilities: StateGroupCapabilities {
+                    rollback_positions: None,
+                    snapshot: true,
+                    fork: true,
+                    cascade: Default::default(),
+                },
+                ports: vec![DecoderStatePort {
+                    contract: contract.clone(),
+                    recurrence: ShapeRecurrence::Invariant,
+                    maximum_extent: None,
+                    initializer: Some(DecoderStateInitializer {
+                        origin: DecoderStateInitializerOrigin::Literal,
+                        contract,
+                        value: LiteralValue::Scalar(ScalarValue::Float(0.0)),
+                    }),
+                    role: None,
+                    layer: Some(0),
+                    batch_axis: Some(0),
+                    input: "history".into(),
+                    output: "updated".into(),
+                }],
+            }],
+            ..Default::default()
+        };
+        let mut decoder = NativeDecodeSession::from_session_with_cuda_options_and_io(
+            session_from_graph(graph),
+            NativeDecodeCudaOptions {
+                metadata_max_len: Some(capacity),
+                ..Default::default()
+            },
+            Some(&io),
+            None,
+        )?;
+        decoder.set_prefill_chunk_size(Some(1));
+        Ok(decoder)
+    }
+
+    let mut small = decoder(2)?;
+    let mut large = decoder(4)?;
+    assert_eq!(
+        small.decode(&[3], 0)?[0][0].to_bits(),
+        large.decode(&[3], 0)?[0][0].to_bits()
+    );
+    let before = recurrent_state_bytes(&small);
+    assert!(!before.is_empty());
+    for error in [
+        small
+            .decode(&[5, 7], 1)
+            .expect_err("logits must refuse before chunking"),
+        small
+            .decode_argmax(&[5, 7], 1)
+            .expect_err("argmax must refuse before chunking"),
+    ] {
+        let message = error.to_string();
+        assert!(
+            message.contains("append 2 positions to 1 committed positions"),
+            "{message}"
+        );
+        assert!(
+            message.contains("prepared context limit is 2")
+                && message.contains("replay the history"),
+            "{message}"
+        );
+    }
+    assert_eq!(small.current_len(), 1);
+    assert_eq!(recurrent_state_bytes(&small), before);
+    let last_small = small.decode(&[5], 1)?[0][0].to_bits();
+    assert_eq!(last_small, large.decode(&[5], 1)?[0][0].to_bits());
+    assert_eq!(last_small, 8.0_f32.to_bits());
+    assert_eq!(large.decode(&[7], 2)?[0][0].to_bits(), 15.0_f32.to_bits());
+    assert!(small.decode(&[7], 2).is_err());
+    assert_eq!(small.current_len(), 2);
+
+    let full = recurrent_state_bytes(&small);
+    assert_eq!(
+        small.embedding_hidden_sequence(&[3, 5], Some("scores"))?.1,
+        [8.0]
+    );
+    let batch = small.run_fused_batch_forward(&[3, 5, 7], 1)?;
+    assert_eq!(
+        batch.iter().map(|row| row[0]).collect::<Vec<_>>(),
+        [3.0, 5.0, 7.0]
+    );
+    for (error, range) in [
+        (
+            small
+                .embedding_hidden_sequence(&[3, 5, 7], Some("scores"))
+                .expect_err("embedding must refuse the first oversized sequence"),
+            "append 3 positions to 0 committed positions",
+        ),
+        (
+            small
+                .run_fused_batch_forward(&[7], 2)
+                .expect_err("fused batch must refuse a write past the last slot"),
+            "append 1 positions to 2 committed positions",
+        ),
+    ] {
+        let message = error.to_string();
+        assert!(
+            message.contains(range)
+                && message.contains("prepared context limit is 2")
+                && message.contains("replay the history"),
+            "{error:#}"
+        );
+    }
+    assert_eq!(small.current_len(), 2);
+    assert_eq!(recurrent_state_bytes(&small), full);
+    Ok(())
 }
 
 #[test]
@@ -2307,6 +2593,56 @@ fn native_cuda_reused_session_rezeros_recurrent_state() -> anyhow::Result<()> {
     ignore = "requires a CUDA device; enable gpu-tests to execute"
 )]
 #[test]
+fn native_cuda_independent_checkpoint_restores_overwritten_kv_in_place() -> anyhow::Result<()> {
+    let mut native = build_cuda_recurrent_logits_decoder(16)?;
+    let identity = NativeLogicalStateIdentity {
+        session_id: SessionId::from(41_u64),
+        generation: 1,
+    };
+    native.bind_logical_state(identity)?;
+    // Allocate the decoder's bucket before either checkpoint.
+    for (position, token) in [5, 7, 9].into_iter().enumerate() {
+        native.decode(&[token], position)?;
+    }
+    let kv = native.cuda.as_ref().unwrap().kv_binding_range.start;
+    let ptr = native.cuda.as_ref().unwrap().bindings[kv].device_ptr();
+    let bytes = |native: &mut NativeDecodeSession| -> anyhow::Result<Vec<u8>> {
+        Ok(native.cuda.as_mut().unwrap().bindings[kv].read_bytes_range(0, 4)?)
+    };
+    let write = |native: &mut NativeDecodeSession, value: f32| -> anyhow::Result<()> {
+        native.cuda.as_mut().unwrap().bindings[kv].write_bytes(0, &value.to_ne_bytes())?;
+        Ok(())
+    };
+    write(&mut native, 1.0)?;
+    let earlier = native.capture_cuda_session_boundary(identity)?;
+    native.decode(&[11], 3)?;
+    write(&mut native, 2.0)?;
+    let later = native.capture_cuda_session_boundary(identity)?;
+    for (checkpoint, len, value) in [(&earlier, 3, 1.0_f32), (&later, 4, 2.0), (&earlier, 3, 1.0)] {
+        native.restore_cuda_session_boundary(identity, checkpoint)?;
+        assert_eq!(native.current_len(), len);
+        assert_eq!(bytes(&mut native)?, value.to_ne_bytes());
+        assert_eq!(native.cuda.as_ref().unwrap().bindings[kv].device_ptr(), ptr);
+    }
+    {
+        let _failure = cuda::fail_cuda_fixed_completion(false);
+        assert!(
+            native
+                .restore_cuda_session_boundary(identity, &later)
+                .is_err()
+        );
+    }
+    assert_eq!(native.current_len(), 3);
+    assert_eq!(bytes(&mut native)?, 1.0_f32.to_ne_bytes());
+    Ok(())
+}
+
+#[cfg(feature = "native-cuda")]
+#[cfg_attr(
+    not(feature = "gpu-tests"),
+    ignore = "requires a CUDA device; enable gpu-tests to execute"
+)]
+#[test]
 fn native_cuda_fixed_state_restore_is_atomic_at_every_copy_stage() -> anyhow::Result<()> {
     #[derive(Debug, PartialEq, Eq)]
     struct DeviceIdentity {
@@ -2426,7 +2762,7 @@ fn native_cuda_fixed_state_restore_is_atomic_at_every_copy_stage() -> anyhow::Re
         assert_eq!(settled.quarantined_allocations, 0);
     }
 
-    for failure in [0usize, 1, 2] {
+    for failure in [Some(0usize), Some(1), Some(2), None] {
         let expected = {
             let mut oracle = build_cuda_recurrent_logits_decoder(16)?;
             advance(&mut oracle, &PROMPT)?;
@@ -2462,22 +2798,27 @@ fn native_cuda_fixed_state_restore_is_atomic_at_every_copy_stage() -> anyhow::Re
         let before = identity(&mut session)?;
 
         let error = {
-            let _failure = cuda::fail_cuda_fixed_restore_at(failure);
+            let _failure = match failure {
+                Some(slot) => cuda::fail_cuda_fixed_restore_at(slot),
+                None => cuda::fail_cuda_fixed_completion(false),
+            };
             session
                 .restore_state_snapshot_at(&snapshot, PROMPT.len())
                 .expect_err("injected CUDA restore copy must abort")
         };
+        let expected_error = match failure {
+            Some(slot) => format!("injected CUDA fixed-state restore failure at slot {slot}"),
+            None => "commit CUDA state restore: injected CUDA completion failure".into(),
+        };
         assert!(
-            error.to_string().contains(&format!(
-                "injected CUDA fixed-state restore failure at slot {failure}"
-            )),
+            error.to_string().contains(&expected_error),
             "initiating CUDA copy error must stay primary: {error:#}"
         );
         assert_eq!(session.current_len(), before_len);
         assert_eq!(
             identity(&mut session)?,
             before,
-            "failure at CUDA fixed-state slot {failure} published a partial dense/fixed rollback"
+            "CUDA restore failure {failure:?} published a partial dense/fixed rollback"
         );
         let after_undo = scratch.stats();
         assert_eq!(after_undo.snapshot_allocations, 3);
@@ -2488,6 +2829,11 @@ fn native_cuda_fixed_state_restore_is_atomic_at_every_copy_stage() -> anyhow::Re
         assert_eq!(after_undo.quarantined_allocations, 0);
 
         session.restore_state_snapshot_at(&snapshot, PROMPT.len())?;
+        assert_eq!(
+            identity(&mut session)?.addresses,
+            before.addresses,
+            "committing CUDA restore must preserve captured binding addresses"
+        );
         let after_retry = scratch.stats();
         assert_eq!(after_retry.restore_undo_allocations, 6);
         assert_eq!(after_retry.mask_undo_allocations, 2);
@@ -2496,7 +2842,7 @@ fn native_cuda_fixed_state_restore_is_atomic_at_every_copy_stage() -> anyhow::Re
         assert_eq!(
             advance(&mut session, &[17])?,
             expected,
-            "retry after CUDA fixed-state slot {failure} must match a clean session"
+            "retry after CUDA restore failure {failure:?} must match a clean session"
         );
         drop(snapshot);
         let retired = scratch.stats();
@@ -2611,6 +2957,32 @@ fn native_cuda_fixed_state_restore_is_atomic_at_every_copy_stage() -> anyhow::Re
         poisoned.decode(&[17], 0)?,
         clean.decode(&[17], 0)?,
         "physical recovery must start a byte-clean generation"
+    );
+
+    let mut incomplete = build_cuda_recurrent_logits_decoder(16)?;
+    advance(&mut incomplete, &PROMPT)?;
+    let snapshot = incomplete
+        .capture_cuda_turn_checkpoint()?
+        .context("CUDA fixture must produce an owner-local checkpoint")?;
+    let conditioning = incomplete.capture_conditioning_checkpoint();
+    advance(&mut incomplete, &[11])?;
+    let before_len = incomplete.current_len();
+    let error = {
+        let _failure = cuda::fail_cuda_fixed_completion(true);
+        incomplete
+            .restore_cuda_turn_checkpoint(&snapshot, conditioning)
+            .expect_err("unproven undo completion must poison the generation")
+    };
+    let message = error.to_string();
+    assert!(message.contains("commit CUDA state restore: injected CUDA completion failure"));
+    assert!(message.contains("undo CUDA state restore: injected CUDA completion failure"));
+    assert_eq!(incomplete.current_len(), before_len);
+    assert!(
+        incomplete
+            .decode(&[17], before_len)
+            .expect_err("unfenced generation must not be reused")
+            .to_string()
+            .contains("state restore transaction is poisoned")
     );
 
     let mut repeated = build_cuda_recurrent_logits_decoder(16)?;
@@ -2834,7 +3206,7 @@ fn native_cuda_refuses_noncanonical_record_axes_before_vmm_allocation() -> anyho
         }
     }
 
-    onnx_runtime_ep_cuda::vmm_allocator::reset_global_vmm_stats();
+    onnx_runtime_cuda_memory::vmm_allocator::reset_global_vmm_stats();
     let error = match NativeDecodeSession::load_with_cuda_options_and_io_spec(
         dir.join("model.onnx.textproto"),
         NativeDecodeDevice::Cuda { index: Some(0) },
@@ -2862,7 +3234,7 @@ fn native_cuda_refuses_noncanonical_record_axes_before_vmm_allocation() -> anyho
         "axis refusal must remain typed and actionable: {error:#}"
     );
     assert_eq!(
-        onnx_runtime_ep_cuda::vmm_allocator::global_vmm_stats(),
+        onnx_runtime_cuda_memory::vmm_allocator::global_vmm_stats(),
         Default::default(),
         "invalid record axes must fail before any VMM state allocation"
     );
@@ -3987,7 +4359,7 @@ fn native_cuda_vmm_kv_grows_in_place_and_commits_more_granules() -> anyhow::Resu
     let _vmm = EnvVarGuard::set("ONNX_GENAI_CUDA_VMM", "1");
     let _graph = EnvVarGuard::set("ONNX_GENAI_CUDA_GRAPH", "0");
     let _kv_max = EnvVarGuard::set("ONNX_GENAI_CUDA_KV_MAX_LEN", "32768");
-    onnx_runtime_ep_cuda::vmm_allocator::reset_global_vmm_stats();
+    onnx_runtime_cuda_memory::vmm_allocator::reset_global_vmm_stats();
 
     let mut session = NativeDecodeSession::load_with_resolved_io(
         model_dir.join("model.onnx"),
@@ -5370,7 +5742,15 @@ fn cuda_verification_only_marks_compatibility_metrics_unavailable() -> anyhow::R
 }
 
 fn request_static_decoder() -> NativeDecodeSession {
-    let mut graph = tiny_decoder(false).graph().clone();
+    request_static_decoder_from(tiny_decoder(false), &tiny_decoder_io(), false)
+}
+
+fn request_static_decoder_from(
+    session: InferenceSession,
+    io: &DecoderAbi,
+    expose_features: bool,
+) -> NativeDecodeSession {
+    let mut graph = session.graph().clone();
     let logits = graph
         .outputs
         .iter()
@@ -5392,11 +5772,12 @@ fn request_static_decoder() -> NativeDecodeSession {
     // Conditioning changes the actual KV payload, and continuation logits
     // observe that history. This detects stale conditioning via numeric output,
     // not only via the adapter's cursor metadata.
+    let kv_outputs = io.kv_outputs.as_ref().unwrap();
     let present_key = graph
         .outputs
         .iter()
         .copied()
-        .find(|&id| graph.value(id).name.as_deref() == Some("present.0.key"))
+        .find(|&id| graph.value(id).name.as_deref() == Some(kv_outputs[0].as_str()))
         .unwrap();
     let concat = graph.value(present_key).producer.unwrap();
     let current = graph.node(concat).inputs[1].unwrap();
@@ -5414,7 +5795,7 @@ fn request_static_decoder() -> NativeDecodeSession {
             .value(output)
             .name
             .as_deref()
-            .is_some_and(|name| name.starts_with("present.0."))
+            .is_some_and(|name| kv_outputs.iter().any(|output| output == name))
         {
             let producer = graph.value(output).producer.unwrap();
             let mut node = graph.node(producer).clone();
@@ -5427,7 +5808,9 @@ fn request_static_decoder() -> NativeDecodeSession {
         .inputs
         .iter()
         .copied()
-        .find(|&id| graph.value(id).name.as_deref() == Some("past_key_values.0.key"))
+        .find(|&id| {
+            graph.value(id).name.as_deref() == Some(io.kv_inputs.as_ref().unwrap()[0].as_str())
+        })
         .unwrap();
     let history_sum = graph.create_value(DataType::Float32, static_shape([]));
     insert_op(
@@ -5453,11 +5836,21 @@ fn request_static_decoder() -> NativeDecodeSession {
         logits,
         &[],
     );
-    let mut native = NativeDecodeSession::from_session_with_io(
-        InferenceSession::from_graph(graph).unwrap(),
-        &tiny_decoder_io(),
-    )
-    .unwrap();
+    if expose_features {
+        let features = graph.create_named_value(
+            "checkpoint_features",
+            DataType::Float32,
+            graph.value(logits).shape.clone(),
+        );
+        insert_op(&mut graph, "Identity", vec![logits], features, &[]);
+        graph.add_output(features);
+    }
+    let mut native =
+        NativeDecodeSession::from_session_with_io(InferenceSession::from_graph(graph).unwrap(), io)
+            .unwrap();
+    if expose_features {
+        native.conditioning_outputs = Arc::from(["checkpoint_features".to_string()]);
+    }
     // One live map, two retained boundaries, and their staged restore/forward
     // copies coexist in these request-conditioning fixtures.
     let state_scope = native.fixture_state_scope(6).unwrap();
@@ -5469,6 +5862,134 @@ fn static_scalar(value: f32) -> NativeRequestInputValues {
         "explicit.conditioning".into(),
         Tensor::from_f32(&[], &[value]).unwrap(),
     )])
+}
+
+#[test]
+fn host_append_rollback_restores_prepared_past_on_original_owner() -> anyhow::Result<()> {
+    let mut decoder = request_static_decoder();
+    let bindings = decoder.bind_request_inputs(&static_scalar(10.0))?;
+    let mut decoder = decoder.enter_request_bindings(bindings)?;
+    decoder.decode(&[2], 0)?;
+    let checkpoint = decoder.capture_host_past_checkpoint().unwrap();
+    let expected = decoder.snapshot_past()?.host_contents();
+    decoder.decode(&[3], 1)?;
+    let current = decoder.snapshot_past()?.host_contents();
+    let foreign = request_static_decoder();
+    let error = decoder
+        .restore_host_past_checkpoint(foreign.capture_host_past_checkpoint().unwrap())
+        .unwrap_err();
+    assert!(error.to_string().contains("another executor"));
+    assert_eq!(decoder.current_len(), 2);
+    assert_eq!(decoder.snapshot_past()?.host_contents(), current);
+    decoder.restore_host_past_checkpoint(checkpoint)?;
+    assert_eq!(decoder.current_len(), 1);
+    assert_eq!(decoder.snapshot_past()?.host_contents(), expected);
+    Ok(())
+}
+
+#[test]
+fn conditioning_rollback_prepares_on_original_owner_before_publication() -> anyhow::Result<()> {
+    let mut io = tiny_decoder_io();
+    io.encoder_hidden_states_input = Some("explicit.conditioning".into());
+    let mut native = request_static_decoder_from(tiny_decoder(false), &io, true);
+    let bindings = native.bind_request_inputs(&static_scalar(10.0))?;
+    let mut decoder = native.enter_request_bindings(bindings)?;
+    decoder.decode(&[2], 0)?;
+    let checkpoint = decoder.capture_conditioning_checkpoint();
+    let expected = decoder
+        .conditioning_output("checkpoint_features")
+        .unwrap()
+        .to_vec();
+    decoder.decode(&[3], 1)?;
+    let current = decoder
+        .conditioning_output("checkpoint_features")
+        .unwrap()
+        .to_vec();
+    assert_ne!(expected, current);
+    let foreign = request_static_decoder_from(tiny_decoder(false), &io, true);
+    let error = decoder
+        .restore_conditioning_checkpoint(&foreign.capture_conditioning_checkpoint())
+        .unwrap_err();
+    assert!(error.to_string().contains("another decoder/provider"));
+    assert_eq!(
+        decoder.conditioning_output("checkpoint_features"),
+        Some(current.as_slice())
+    );
+    decoder.restore_conditioning_checkpoint(&checkpoint)?;
+    assert_eq!(
+        decoder.conditioning_output("checkpoint_features"),
+        Some(expected.as_slice())
+    );
+    assert_eq!(decoder.current_len(), 2);
+    Ok(())
+}
+
+#[test]
+fn cpu_hybrid_exact_checkpoint_restores_conditioning_outputs_with_identity() -> anyhow::Result<()> {
+    use super::sequence_state::{MaterializedPosition, SequenceState};
+
+    let mut io = tiny_decoder_io();
+    io.encoder_hidden_states_input = Some("explicit.conditioning".into());
+    io.kv_inputs = Some(vec![
+        "past_key_values.1.key".into(),
+        "past_key_values.1.value".into(),
+    ]);
+    io.kv_outputs = Some(vec!["present.1.key".into(), "present.1.value".into()]);
+    io.state_pairs = Some(
+        ["conv_state", "recurrent_state"]
+            .map(|state| onnx_genai_metadata::LoopStatePair {
+                input: format!("past_key_values.0.{state}"),
+                output: format!("present.0.{state}"),
+            })
+            .to_vec(),
+    );
+    let mut native = request_static_decoder_from(state_coupled_hybrid_decoder(), &io, true);
+    let original = native.bind_request_inputs(&static_scalar(10.0))?;
+    let other = native.bind_request_inputs(&static_scalar(20.0))?;
+    let mut decoder = native.enter_request_bindings(original)?;
+    decoder.decode(&[2, 3], 0)?;
+    let features = decoder
+        .last_conditioning
+        .clone()
+        .context("missing checkpoint features")?;
+    let history = crate::generation_payload::TokenIds::copy_from(
+        crate::ProcessorAllocationScope::standalone(64),
+        &[2, 3],
+        crate::ProcessorAllocationRole::History,
+    )?;
+    let checkpoint = SequenceState::capture(&mut decoder, history)?;
+    assert!(
+        checkpoint
+            .restore_for_continuation(&mut decoder, MaterializedPosition(2), &[2, 3])
+            .unwrap_err()
+            .to_string()
+            .contains("no forward inputs")
+    );
+    decoder.decode(&[6], 2)?;
+    assert_ne!(decoder.last_conditioning.as_ref(), Some(&features));
+    checkpoint.restore_for_continuation(&mut decoder, MaterializedPosition(2), &[2, 3, 4])?;
+    assert_eq!(decoder.last_conditioning.as_ref(), Some(&features));
+    drop(decoder);
+    {
+        let error = checkpoint
+            .restore_for_continuation(&mut native, MaterializedPosition(2), &[2, 3, 4])
+            .unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .contains("frozen encoder/cross source input")
+        );
+    }
+    let mut decoder = native.enter_request_bindings(other)?;
+    decoder.decode(&[7], 0)?;
+    let live_features = decoder.last_conditioning.clone();
+    let error = checkpoint
+        .restore_for_continuation(&mut decoder, MaterializedPosition(2), &[2, 3, 4])
+        .unwrap_err();
+    assert!(error.to_string().contains("conditioning differs"));
+    assert_eq!(decoder.current_len(), 1);
+    assert_eq!(decoder.last_conditioning, live_features);
+    Ok(())
 }
 
 #[test]

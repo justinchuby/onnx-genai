@@ -17,6 +17,35 @@
 > **Standing directive:** Extension contract §524 — every extension seam exposes
 > a stable dynamic C ABI **and** a first-class Rust trait, shipped in parallel.
 
+## Native pre-factory configuration
+
+Native hosts pass `nxrt.pre_factory.*` options to the optional
+`nxrt_ep_configure_v1(keys, values, count) -> uint32_t` export before
+`CreateEpFactories`. Keys and values are borrowed arrays of NUL-terminated
+UTF-8 strings. The host strips the prefix and does not forward these options
+as session configuration. Return zero to accept or nonzero to refuse loading.
+Plugins without pre-factory options do not need the export.
+
+The CUDA plugin accepts `nxrt.pre_factory.cuda.wheel_search_paths`, an ordered
+platform path list of absolute wheel roots (for example, Python site-packages
+directories). This must be configured before the first probe; it does not
+invalidate already loaded CUDA libraries or modify the process environment.
+
+Rust hosts can opt into device execution with
+`PluginExecutionProvider::new_trusted_device`. The caller must verify the
+plugin's documented stream, completion, and resource-lifetime guarantees.
+This entry point disables CPU fallback and can explicitly allow plugins to
+report hardware when the host supplies no device candidates. The ordinary
+constructor still uses the Host profile.
+
+For Native Engine workflows, set `EngineConfig::native_device` to
+`NativeDecodeDevice::TrustedDevicePlugin` with a configuration created by
+`unsafe { TrustedDevicePlugin::new(...) }`. This selects the same strict
+Session path for complete, static, stateless components with synchronous Host
+input and output staging. Decoder state, portable state files and private Host
+arenas are outside this profile. `NativeDecodeDevice::Plugin` remains the
+Host profile even when `require_full_graph` is set.
+
 ## TRUE NOW (verified 2026-08-10)
 
 These facts were verified personally by running the commands below on the branch.
@@ -198,6 +227,31 @@ crates/onnx-runtime-ep-plugin/
     kernel_ctx.rs   -- OutboundKernelContext (TensorView ↔ OrtKernelContext)
     compute.rs      -- OrtNodeComputeInfo callback impls
 ```
+
+### Opt-in Native device I/O
+
+Native plugin calls remain Host-only by default. `PluginLibrary::with_device_execution()`
+opts into the experimental device profile. It discovers the system Metal GPU on
+Apple Silicon, calls the selected factory's `GetSupportedDevices`, and requires
+that the EP's default memory identity match a registered allocator, including
+alignment. The plugin must support synchronous Host-to-device and device-to-Host
+copies without a stream. `CreateState` receives the compiled fused-node name via
+`NodeComputeContext_NodeName`. Transfer implementations should use
+`GetTensorMutableData` for destinations.
+
+The profile requires one fully claimed node with concrete contiguous numeric
+I/O, one separate output, and an explicit stateless compute declaration. The
+runtime owns each opaque allocation token and never treats it as Host bytes.
+Upload, Compute, readback, and normal teardown happen on the calling thread.
+Only successful synchronous readback of the sole output into private Host
+staging permits publication. If completion is unproven, the caller's output is
+unchanged and the transaction's owners are quarantined until process exit;
+restart the process before retrying. This path does not support persistent
+device bindings, aliases, interval writes, or CPU fallback.
+The caller must opt in only for a plugin that keeps all work using these
+allocations and its Compute state within the sole output's readback dependency.
+This readback is not a device-wide fence. Governed execution resources and
+borrowed Host scratch are not supported in this profile.
 
 ## 4. Dual-ABI Coexistence
 

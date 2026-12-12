@@ -57,6 +57,7 @@ impl DecodeBackend for NativeDecodeSession {
                 self.current_len
             );
         }
+        self.check_fixed_attention_context(past_len, token_ids.len())?;
         let Some(chunk) = self
             .prefill_chunk_size
             .map(NonZeroUsize::get)
@@ -209,6 +210,11 @@ impl NativeDecodeSession {
         if target_len == self.current_len {
             return Ok(());
         }
+        anyhow::ensure!(
+            (self.compact_gqa.is_empty() && self.prefix_window.is_none()) || target_len == 0,
+            "cannot rewind compact Native CPU GQA from {} to {target_len} by cursor: evicted window rows are not recoverable; restore a retained checkpoint or reset and replay",
+            self.current_len
+        );
         if let Some(state) = &mut self.cuda {
             // Option (b) default: invalidate the captured decode graph before the
             // KV roll-back (the eager verify path captures nothing, and the plain

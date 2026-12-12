@@ -106,7 +106,8 @@ pub mod transcription;
 
 #[cfg(feature = "native-backend")]
 pub use engine::{
-    NativeSessionSnapshot, NativeSlotState, NativeStateFileReadError, NativeStateFileSummary,
+    NativeSessionCheckpoint, NativeSessionSnapshot, NativeSlotState, NativeStateFileReadError,
+    NativeStateFileSummary,
 };
 #[cfg(feature = "native-backend")]
 pub use native_decode::NativeStateFileLimits;
@@ -167,6 +168,7 @@ pub use native_decode::{
 };
 pub use native_decode_device::{
     NativeDecodeDevice, NativePluginHostArenaCapacities, NativePluginHostResources,
+    TrustedDevicePlugin,
 };
 pub use onnx_genai_kv::{
     Applicability, CachePriority, KvDType, KvNotApplicable, KvTelemetry, KvTelemetrySnapshot,

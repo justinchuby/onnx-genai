@@ -25,9 +25,11 @@ use crate::error::{EpError, Result};
 use crate::kernel::{Kernel, KernelMatch};
 use crate::provider::{DeviceBuffer, EpConfig, EpId, ExecutionProvider, Fence};
 mod code;
+mod device;
 mod ffi_helpers;
 mod host;
 pub mod input_backing;
+mod memory_info;
 pub mod model_function;
 pub mod native_arena;
 mod output_allocation;
@@ -39,6 +41,7 @@ pub use session_options::PluginSessionOptions;
 pub mod shared_tensor;
 mod weights;
 
+pub use device::{PluginDeviceInput, PluginDeviceTensor};
 use host::{HostGraph, HostNode, HostSupportInfo, check_status};
 pub use runtime::PluginCompiledKernel;
 use runtime::{PluginKernelShared, PluginRuntime};
@@ -135,6 +138,8 @@ pub struct PluginLibrary {
     path: std::path::PathBuf,
     image: Arc<code::NativeCodeImage>,
     session_options: PluginSessionOptions,
+    device_execution: bool,
+    empty_device_enumeration: bool,
 }
 
 impl PluginLibrary {
@@ -157,6 +162,8 @@ impl PluginLibrary {
             path: path.to_path_buf(),
             image: code::NativeCodeImage::new(library),
             session_options: PluginSessionOptions::default(),
+            device_execution: false,
+            empty_device_enumeration: false,
         })
     }
 
@@ -164,6 +171,34 @@ impl PluginLibrary {
     /// Options are read during CreateEp only; inference dispatch does not inspect them.
     pub fn with_session_config(mut self, options: PluginSessionOptions) -> Self {
         self.session_options = options;
+        self
+    }
+
+    /// Opt in to opaque device I/O for a complete, static, stateless partition.
+    /// Host I/O is staged synchronously; there is no CPU fallback or device aliasing.
+    /// Immutable dense initializers are available in Compile, not Compute.
+    ///
+    /// # Safety
+    /// If claiming with `drop_constant_initializers`, the plugin must copy or
+    /// upload needed initializer data into its own storage during Compile.
+    /// A stream-aware plugin must submit invocation work to the supplied stream
+    /// (or order it before that stream's `Flush` completes).
+    /// A single-output plugin without stream support must order its synchronous
+    /// readback after the output's producer on the calling thread. Multiple
+    /// outputs require a stream completion proof. For an admitted partition it
+    /// must not retain or use boundary allocations or Compute state in any
+    /// detached work that can outlive that readback. Readback is not a general
+    /// device or stream fence.
+    pub unsafe fn with_device_execution(mut self) -> Self {
+        self.device_execution = true;
+        self
+    }
+
+    /// In the Device profile, let the plugin register hardware from an empty
+    /// candidate list using ORT's hardware creation callbacks. Host execution
+    /// and the default platform discovery path are unchanged.
+    pub fn with_empty_device_enumeration(mut self) -> Self {
+        self.empty_device_enumeration = true;
         self
     }
 
@@ -206,9 +241,8 @@ impl LegacyOrtEp {
     /// Load and instantiate an ORT plugin EP from `path`.
     ///
     /// `legacy.registration_name`, when present in `config`, is passed to the
-    /// plugin's `CreateEpFactories` entry point. This is the only loader option
-    /// interpreted by the loader. Other entries are copied to session options
-    /// for the plugin to interpret during CreateEp.
+    /// plugin's `CreateEpFactories` entry point. See [`PluginSessionOptions::new`]
+    /// for pre-factory configuration; ordinary entries are exposed during CreateEp.
     pub fn load(path: impl AsRef<Path>, config: &EpConfig) -> Result<Self> {
         let path = path.as_ref();
         let registration_name = config
@@ -443,6 +477,11 @@ impl PluginExecutionPlan {
         let mut support = HostSupportInfo::default();
         let library_path = &library.path;
         let mut runtime = PluginRuntime::load_from_library(library, registration_name)?;
+        let device_contract = runtime
+            .device
+            .as_ref()
+            .map(|_| device::Partition::new(graph))
+            .transpose()?;
         let host = HostGraph::new(
             graph,
             host_provider.resource_domain().cloned(),
@@ -468,7 +507,34 @@ impl PluginExecutionPlan {
         };
         check_status(library_path, "OrtEp.GetCapability", status)?;
         support.exclude_runtime_artifacts(graph)?;
+        if device_contract.is_some()
+            && !graph.initializers.is_empty()
+            && !support.owns_initializers_for_complete_claim()
+        {
+            return Err(device::kernel_error(
+                "Device initializers require one complete claim with drop_constant_initializers; select a plugin that owns initializer storage after Compile",
+            ));
+        }
         let mut claims = support.into_claims(graph, EpId(0));
+        if device_contract.is_some() {
+            for claim in &mut claims {
+                claim
+                    .input_values
+                    .retain(|id| !graph.initializers.contains_key(id));
+            }
+        }
+        if device_contract.is_some()
+            && (claims.len() != 1
+                || claims[0].node_ids.len() != graph.nodes.len()
+                || claims[0].node_ids.iter().copied().collect::<HashSet<_>>()
+                    != graph.nodes.keys().collect::<HashSet<_>>()
+                || claims[0].input_values != graph.inputs
+                || claims[0].output_values != graph.outputs)
+        {
+            return Err(device::kernel_error(
+                "the plugin did not claim the complete graph with the same I/O order; select a complete device claim without CPU fallback",
+            ));
+        }
         if claims.is_empty() {
             if requirement == PluginClaimRequirement::AllowNoNodes
                 || (requirement != PluginClaimRequirement::CompleteTensorBody
@@ -538,7 +604,9 @@ impl PluginExecutionPlan {
                 path: library_path.to_path_buf(),
                 reason,
             })?;
-            let bindings = if requirement == PluginClaimRequirement::CompleteTensorBody {
+            let bindings = if device_contract.is_none()
+                && requirement == PluginClaimRequirement::CompleteTensorBody
+            {
                 let (compiled, bindings) = subgraph.bind_complete_claim(graph, claim)?;
                 compile_claim = compiled;
                 bindings
@@ -556,11 +624,6 @@ impl PluginExecutionPlan {
                     }
                 })?,
             );
-        }
-        // Install before Compile, including its failure/partial-info cleanup.
-        // No source owner holds a Runtime/Plan back-reference.
-        for subgraph in &subgraphs {
-            subgraph.retain_initializer_owners(&mut runtime.initializer_owners);
         }
         let mut graph_ptrs: Vec<*const ort::OrtGraph> =
             subgraphs.iter().map(HostGraph::as_ort_graph).collect();
@@ -583,6 +646,11 @@ impl PluginExecutionPlan {
                 ep_context_nodes.as_mut_ptr(),
             )
         };
+        // Retain payloads requested during Compile before any error path can
+        // release partially created compute infos.
+        for subgraph in &subgraphs {
+            subgraph.retain_initializer_owners(&mut runtime.initializer_owners);
+        }
         runtime.compute_infos = infos
             .iter()
             .copied()
@@ -601,6 +669,11 @@ impl PluginExecutionPlan {
         let semantic_api = semantic_state::load(inner.lib.as_ref());
         let mut kernels = Vec::with_capacity(infos.len());
         for (index, info) in infos.into_iter().enumerate() {
+            // SAFETY: info is this pinned image's live, non-null Compile result.
+            let semantic_state = unsafe { semantic_state::query(&semantic_api, info) };
+            if device_contract.is_some() {
+                semantic_state.require_stateless()?;
+            }
             let create_state = unsafe { (*info).CreateState }.ok_or_else(|| EpError::EpLoadFailed {
                 path: library_path.to_path_buf(),
                 reason: format!(
@@ -620,9 +693,9 @@ impl PluginExecutionPlan {
                 scratch_peak: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
                 input_bindings: std::mem::take(&mut input_bindings[index]),
                 info,
-                // SAFETY: info is this pinned image's live, non-null Compile result.
-                semantic_state: unsafe { semantic_state::query(&semantic_api, info) },
+                semantic_state,
                 create_state,
+                compute_context: fused_nodes[index].compute_context(),
                 compute,
                 release_state: unsafe { (*info).ReleaseState },
                 states: Mutex::new(HashMap::new()),
@@ -630,6 +703,7 @@ impl PluginExecutionPlan {
                 calls: AtomicU64::new(0),
                 device_label: Arc::clone(&device_label),
                 dynamic_output_dtypes: output_allocations[index].clone(),
+                device_contract: device_contract.clone(),
             }));
         }
         Ok((claims, Self { inner, kernels }))

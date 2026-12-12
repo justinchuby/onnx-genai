@@ -27,6 +27,8 @@ mod backend;
 mod cpu;
 mod csa;
 mod cuda;
+#[cfg(all(test, feature = "native-cuda"))]
+pub(crate) use cuda::fail_cuda_fixed_completion;
 mod external_kv;
 pub(crate) use external_kv::ExternalKvLoop;
 pub use external_kv::{NativeDecodeExtent, NativeExternalKvDecoder};
@@ -41,7 +43,9 @@ mod kv_commit;
 mod load;
 mod paged_gqa;
 mod parameter_bindings;
+mod prefix_window;
 mod request_bindings;
+pub(crate) mod sequence_state;
 pub(crate) use parameter_bindings::{
     NativeLowRankFactors, NativeParameterResolver, NativeParameterTarget,
 };
@@ -72,6 +76,8 @@ pub(crate) use tensor::recurrent_state_bytes_from_graph;
 mod hidden_tests;
 #[cfg(test)]
 mod tests;
+#[cfg(test)]
+pub(crate) use tests::state_coupled_hybrid_decoder;
 
 #[cfg(all(test, feature = "native-cuda"))]
 mod leverb_phase0_probe;
@@ -162,12 +168,16 @@ pub struct NativeDecodeSession {
     // Their names alone never grant public routed-input override permission.
     parameter_inputs: Vec<onnx_runtime_ir::parameter_overlay::ParameterInputLayout>,
     conditioning_identity: Option<NativeConditioningIdentity>,
+    exact_source_ports: Vec<String>,
     logits: String,
     hidden_output: Option<String>,
     conditioning_outputs: Arc<[String]>,
     kv_inputs: Vec<String>,
     present_to_past: HashMap<String, String>,
     state_bindings: state_bindings::NativeStateBindings,
+    compact_gqa: Vec<paged_gqa::CompactGqaBinding>,
+    prefix_window: Option<prefix_window::Binding>,
+    fixed_attention_context: Option<usize>,
     /// Resolved CSA/HCA record transitions whose growth axis is a
     /// backend-owned compressed-record cursor, not the token count.
     ///
@@ -194,6 +204,8 @@ pub struct NativeDecodeSession {
     last_conditioning: Option<NativeConditioningOutputs>,
     uses_decode_pool: bool,
     has_plugin_fused: bool,
+    #[cfg(target_os = "macos")]
+    retained_host_kv_allocator: Option<onnx_runtime_session::HostTensorAllocator>,
     /// Coordinate rank of the `position_ids` input, derived from the graph's
     /// declared physical shape (`1` = conventional `[1, S]`; `N > 1` = multi-axis
     /// mrope `[N, 1, S]`). All position tensors this session builds honor it, so
@@ -242,6 +254,10 @@ pub struct NativeDecodeSession {
     fail_rewind_after: Option<usize>,
     // Last: imported maps/conditioning and executor backing release before grants.
     snapshot_funding: Option<NativeSnapshotFundingOwner>,
+    #[cfg(feature = "native-cuda")]
+    cuda_owner_recipe: Option<load::CudaOwnerLoadRecipe>,
+    #[cfg(feature = "native-cuda")]
+    cuda_owner_leases: Option<crate::engine::memory_plan::CudaOwnerLeases>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -568,6 +584,17 @@ pub(crate) struct RecurrentStateSnapshot {
     /// owns the allocations and their exact providers, so dropping the handle
     /// submits every allocation to provider-fenced deferred release.
     device_scratch: Option<CudaFixedStateSnapshot>,
+}
+
+pub(crate) struct NativeCudaSessionBoundary {
+    snapshot: RecurrentStateSnapshot,
+    conditioning: NativeConditioningCheckpoint,
+}
+
+impl NativeCudaSessionBoundary {
+    pub(crate) fn len(&self) -> usize {
+        self.snapshot.len
+    }
 }
 
 /// Exact logical owner of one materialized native decoder generation.
@@ -935,6 +962,7 @@ impl NativeDecodeSession {
         if token_ids.is_empty() {
             bail!("run_fused_batch_forward requires at least one token");
         }
+        self.check_fixed_attention_context(past_len, 1)?;
         let batch = token_ids.len();
         if self.has_eager_step_inputs() {
             bail!(
@@ -1041,6 +1069,70 @@ impl NativeDecodeSession {
         self.cuda.is_none()
     }
 
+    pub(crate) fn capture_cuda_turn_checkpoint(
+        &mut self,
+    ) -> anyhow::Result<Option<RecurrentStateSnapshot>> {
+        let Some(cuda) = self.cuda.as_mut() else {
+            return Ok(None);
+        };
+        Ok(Some(RecurrentStateSnapshot {
+            len: self.current_len,
+            conditioning_identity: self.conditioning_identity,
+            host: None,
+            device_scratch: Some(cuda.snapshot_fixed_states_device()?),
+        }))
+    }
+
+    pub(crate) fn capture_cuda_session_boundary(
+        &mut self,
+        identity: NativeLogicalStateIdentity,
+    ) -> anyhow::Result<NativeCudaSessionBoundary> {
+        self.ensure_logical_state(identity)?;
+        anyhow::ensure!(
+            !self.has_semantic_node_state()?,
+            "independent CUDA checkpoints do not own semantic node state; use a host checkpoint or a CUDA decoder without mutable node participants"
+        );
+        let cuda = self
+            .cuda
+            .as_ref()
+            .context("CUDA checkpoint requires native CUDA bindings")?;
+        Ok(NativeCudaSessionBoundary {
+            snapshot: RecurrentStateSnapshot {
+                len: self.current_len,
+                conditioning_identity: self.conditioning_identity,
+                host: None,
+                device_scratch: Some(cuda.snapshot_complete_device_state(self.current_len)?),
+            },
+            conditioning: self.capture_conditioning_checkpoint(),
+        })
+    }
+
+    pub(crate) fn restore_cuda_session_boundary(
+        &mut self,
+        identity: NativeLogicalStateIdentity,
+        boundary: &NativeCudaSessionBoundary,
+    ) -> anyhow::Result<()> {
+        self.ensure_logical_state(identity)?;
+        self.restore_cuda_turn_checkpoint(&boundary.snapshot, boundary.conditioning.clone())
+    }
+
+    pub(crate) fn cuda_state_restore_poisoned(&self) -> bool {
+        self.cuda
+            .as_ref()
+            .is_some_and(|cuda| cuda.state_restore_poisoned())
+    }
+
+    pub(crate) fn restore_cuda_turn_checkpoint(
+        &mut self,
+        snapshot: &RecurrentStateSnapshot,
+        conditioning: NativeConditioningCheckpoint,
+    ) -> anyhow::Result<()> {
+        self.validate_conditioning_checkpoint(&conditioning)?;
+        self.restore_state_snapshot_at(snapshot, snapshot.len)?;
+        self.last_conditioning = conditioning.outputs;
+        Ok(())
+    }
+
     fn recurrent_past_names(&self) -> HashSet<String> {
         self.state_bindings.replacements().cloned().collect()
     }
@@ -1088,6 +1180,7 @@ impl NativeDecodeSession {
     }
 
     pub(crate) fn past_snapshot_bytes(&mut self) -> anyhow::Result<u64> {
+        self.past.require_host_completion()?;
         let node_bytes = self.node_state_payload_bytes()?;
         let past = self.past.values().try_fold(node_bytes, |sum, tensor| {
             sum.checked_add(u64::try_from(tensor.as_bytes().len())?)
@@ -1189,6 +1282,7 @@ impl NativeDecodeSession {
         self.snapshot_past_with_purpose(NativeSnapshotPurpose::InstallationUndo)
     }
     pub(crate) fn installation_undo_reservation_bytes(&mut self) -> anyhow::Result<u64> {
+        self.past.require_host_completion()?;
         let shared_past = self.past.values().try_fold(0u64, |sum, tensor| {
             sum.checked_add(u64::try_from(tensor.as_bytes().len())?)
                 .context("private Native installation past payload count overflows")
@@ -1306,15 +1400,25 @@ impl NativeDecodeSession {
         &mut self,
         boundary: &NativeReplayBoundary,
     ) -> anyhow::Result<()> {
+        anyhow::ensure!(
+            boundary.loaded_identity == self.state_identity,
+            "Native complete replay boundary belongs to another loaded decoder/provider; restore the original target owner before any CPU or kernel state writes"
+        );
+        self.restore_affine_host_snapshot(boundary.state(), &boundary.physical_origin)
+    }
+
+    pub(crate) fn restore_affine_host_snapshot(
+        &mut self,
+        snapshot: &NativePastSnapshot,
+        origin: &Arc<()>,
+    ) -> anyhow::Result<()> {
+        anyhow::ensure!(
+            Arc::ptr_eq(origin, self.physical_output_origin()),
+            "Native state belongs to another decoder/provider; restore on the original physical owner before any CPU or kernel state writes"
+        );
         self.session.ensure_original_host_arena().context(
             "restore complete Native state only after its original Host arena has returned",
         )?;
-        anyhow::ensure!(
-            Arc::ptr_eq(&boundary.physical_origin, self.physical_output_origin())
-                && boundary.loaded_identity == self.state_identity,
-            "Native complete replay boundary belongs to another loaded decoder/provider; restore the original target owner before any CPU or kernel state writes"
-        );
-        let snapshot = boundary.state();
         self.validate_past_snapshot(snapshot)?;
         self.restore_cpu_snapshot(snapshot.cpu_kv.as_ref())?;
         self.restore_node_states(&snapshot.node_states)?;
@@ -1332,7 +1436,6 @@ impl NativeDecodeSession {
         snapshot: NativePastSnapshot,
     ) -> anyhow::Result<()> {
         self.ensure_full_snapshot_context(snapshot.conditioning_identity)?;
-        self.validate_conditioning_snapshot(&snapshot)?;
         self.restore_owned_past_snapshot_inner(snapshot)
     }
 
@@ -1389,6 +1492,19 @@ impl NativeDecodeSession {
         }
     }
 
+    /// A retained fixed KV version blocks the exclusive Host write loan in
+    /// decode. Verification can replace the live tensor, but cannot mutate the
+    /// saved version. Other recurrent records keep their snapshot contract.
+    fn share_fixed_kv_snapshot(&self, name: &str) -> bool {
+        self.state_bindings.get(name).is_some_and(|binding| {
+            binding.single_slot_alias
+                || matches!(
+                    binding.verify_state,
+                    state_bindings::VerifyState::CompactKv(_)
+                )
+        })
+    }
+
     /// Snapshot native state that cannot be token-prefix-sliced as of the last
     /// committed token, so a speculative verify window or atomic turn can
     /// advance it and later restore the exact committed boundary. This includes
@@ -1397,10 +1513,10 @@ impl NativeDecodeSession {
     ///
     /// Host whole-replacement bindings come from the once-resolved canonical
     /// state update declarations; CUDA uses its fixed-state binding range.
-    /// No model name or penultimate-shape guess selects these participants. Attention KV is *not* captured here:
-    /// it is a prefix-sliceable append-only cache the ordinary rewind already
-    /// handles.
+    /// Growable attention KV remains prefix-sliceable. Fixed attention KV
+    /// retains its immutable version alongside the recurrent snapshot.
     pub(crate) fn snapshot_recurrent_state(&mut self) -> anyhow::Result<RecurrentStateSnapshot> {
+        self.past.require_host_completion()?;
         if self.cuda.is_none() && self.current_len == 0 && self.past.is_empty() {
             self.past = self.initial_replacement_map()?;
         }
@@ -1408,14 +1524,8 @@ impl NativeDecodeSession {
             bail!("snapshot_recurrent_state requires a decoder that carries recurrent state");
         }
         let len = self.current_len;
-        if let Some(cuda) = self.cuda.as_mut() {
-            let device_scratch = cuda.snapshot_fixed_states_device()?;
-            return Ok(RecurrentStateSnapshot {
-                len,
-                conditioning_identity: self.conditioning_identity,
-                host: None,
-                device_scratch: Some(device_scratch),
-            });
+        if let Some(checkpoint) = self.capture_cuda_turn_checkpoint()? {
+            return Ok(checkpoint);
         }
         if self.cpu_kv.is_some() {
             bail!(
@@ -1433,12 +1543,20 @@ impl NativeDecodeSession {
                 let tensor = self.past.get(name).with_context(|| {
                     format!("state '{name}' is not materialized yet; snapshot it after a step")
                 })?;
-                Ok((name.as_str(), tensor.shape.len(), true))
+                Ok((
+                    name.as_str(),
+                    tensor.shape.len(),
+                    !self.share_fixed_kv_snapshot(name),
+                ))
             }),
         )?;
         for name in &snapshot_names {
             let tensor = &self.past[name];
-            host.insert_owned(name, tensor.try_clone()?, tensor.shape.len())?;
+            if self.share_fixed_kv_snapshot(name) {
+                host.insert_shared(name, Arc::clone(tensor));
+            } else {
+                host.insert_owned(name, tensor.try_clone()?, tensor.shape.len())?;
+            }
         }
         let host = host.finish()?;
         Ok(RecurrentStateSnapshot {
@@ -1449,9 +1567,9 @@ impl NativeDecodeSession {
         })
     }
 
-    /// Overwrite only the recurrent/conv bindings with a previously captured
-    /// [`RecurrentStateSnapshot`], leaving attention KV and the logical length
-    /// untouched. Used by [`Self::commit_recurrent_state_to_accepted`] between
+    /// Restore the bindings carried by a previously captured
+    /// [`RecurrentStateSnapshot`], leaving growable attention KV and the
+    /// logical length untouched. Used by [`Self::commit_recurrent_state_to_accepted`] between
     /// the KV rewind and the accepted-token re-advance.
     pub(crate) fn restore_recurrent_state(
         &mut self,
@@ -1475,12 +1593,20 @@ impl NativeDecodeSession {
             let mut restored = PendingPastMap::new(
                 self.semantic_payload_scope.as_ref(),
                 self.past.iter().map(|(name, tensor)| {
-                    Ok((name.as_str(), tensor.shape.len(), host.contains_key(name)))
+                    Ok((
+                        name.as_str(),
+                        tensor.shape.len(),
+                        host.contains_key(name) && !self.share_fixed_kv_snapshot(name),
+                    ))
                 }),
             )?;
             for (name, tensor) in &self.past {
                 if let Some(saved) = host.get(name) {
-                    restored.insert_owned(name, saved.try_clone()?, saved.shape.len())?;
+                    if self.share_fixed_kv_snapshot(name) {
+                        restored.insert_shared(name, Arc::clone(saved));
+                    } else {
+                        restored.insert_owned(name, saved.try_clone()?, saved.shape.len())?;
+                    }
                 } else {
                     restored.insert_shared(name, Arc::clone(tensor));
                 }
@@ -1533,7 +1659,13 @@ impl NativeDecodeSession {
             self.past
                 .iter()
                 .filter(|(name, _)| target_len > 0 || state_names.contains(*name))
-                .map(|(name, tensor)| Ok((name.as_str(), tensor.shape.len(), true))),
+                .map(|(name, tensor)| {
+                    Ok((
+                        name.as_str(),
+                        tensor.shape.len(),
+                        !self.share_fixed_kv_snapshot(name),
+                    ))
+                }),
         )?;
 
         if target_len > 0 {
@@ -1572,6 +1704,10 @@ impl NativeDecodeSession {
             check_host_fixed_restore_stage(index, &name)?;
             if !self.past.contains_key(&name) {
                 bail!("native state '{name}' is not materialized; cannot restore snapshot");
+            }
+            if self.share_fixed_kv_snapshot(&name) {
+                next.insert_shared(&name, Arc::clone(&host[&name]));
+                continue;
             }
             let tensor = host[&name]
                 .try_clone()
@@ -1713,6 +1849,8 @@ impl NativeDecodeSession {
     pub(crate) fn supports_host_kv_mirror(&self) -> bool {
         if self.cuda.is_some()
             || self.cpu_kv.is_some()
+            || !self.compact_gqa.is_empty()
+            || self.prefix_window.is_some()
             || self.kv_inputs.is_empty()
             || self.has_recurrent_state()
         {
@@ -1809,6 +1947,10 @@ impl NativeDecodeSession {
         entries: Vec<(String, Vec<f32>, Vec<usize>)>,
         current_len: usize,
     ) -> anyhow::Result<()> {
+        anyhow::ensure!(
+            self.compact_gqa.is_empty() && self.prefix_window.is_none(),
+            "dense prefix seeding cannot restore compact Native CPU GQA; restore an exact retained window or reset and replay"
+        );
         if self.cuda.is_some() || self.cpu_kv.is_some() {
             bail!(
                 "native paged prefix reuse requires the host-growable KV path; this session keeps \
@@ -2341,17 +2483,17 @@ impl NativeDecodeSession {
         self.has_recurrent_state()
     }
 
-    /// Snapshot the destructive recurrent/conv state at the current committed
-    /// length. See [`Self::snapshot_recurrent_state`]. Public, opaque handle for
-    /// diagnostics that must restore recurrent state around an eager verify.
+    /// Snapshot the non-prefix-sliceable state at the current committed
+    /// length. The opaque handle includes recurrent state and fixed KV where
+    /// declared. See [`Self::snapshot_recurrent_state`].
     pub fn snapshot_recurrent_state_public(&mut self) -> anyhow::Result<NativeRecurrentSnapshot> {
         self.ensure_state_operation_supported(NativeStateOperation::Snapshot, None)?;
         Ok(NativeRecurrentSnapshot(self.snapshot_recurrent_state()?))
     }
 
-    /// Restore the recurrent/conv bindings from a [`NativeRecurrentSnapshot`],
-    /// leaving attention KV and the logical length untouched (the caller drives
-    /// the KV rewind separately). See [`Self::restore_recurrent_state`].
+    /// Restore the bindings carried by a [`NativeRecurrentSnapshot`].
+    /// Growable attention KV and the logical length retain their current
+    /// values. See [`Self::restore_recurrent_state`].
     pub fn restore_recurrent_state_public(
         &mut self,
         snapshot: &NativeRecurrentSnapshot,
@@ -2638,6 +2780,12 @@ impl NativeDecodeSession {
                 self.current_len
             );
         }
+        if self.fixed_attention_context.is_some() {
+            self.check_fixed_attention_context(
+                past_len,
+                self.invocation_sequence_rows(token_ids, step_inputs)?,
+            )?;
+        }
         // A step input belongs to specific token positions, so it can only be
         // chunked when its leading sequence axis matches this step's tokens
         // (an `inputs_embeds` prefill is exactly that: one row per token). A
@@ -2669,6 +2817,19 @@ impl NativeDecodeSession {
             offset += slice.len();
         }
         Ok(logits)
+    }
+
+    fn check_fixed_attention_context(&self, past_len: usize, rows: usize) -> anyhow::Result<()> {
+        if let Some(limit) = self.fixed_attention_context {
+            anyhow::ensure!(
+                rows <= limit.saturating_sub(past_len) && past_len <= limit,
+                "Native Host decoder cannot append {rows} positions to {past_len} committed positions: \
+                 its prepared context limit is {limit} and the graph declares invariant replacement \
+                 attention state, not a migratable prefix. Shorten the input or prepare a new \
+                 decoder at a larger supported context and replay the history; live migration is unsupported."
+            );
+        }
+        Ok(())
     }
 
     /// One forward over `token_ids`, with no chunking.
@@ -3005,25 +3166,34 @@ impl NativeDecodeSession {
         if prompt_tokens.is_empty() {
             bail!("native generation requires at least one prompt token");
         }
-        let resume_from = prefix.tokens().min(prompt_tokens.len());
-        if resume_from == 0 || resume_from > self.current_len {
-            // Full reset path — no valid KV prefix to reuse.
-            return self.generate_with_callback_and_staged_observer(
-                prompt_tokens,
-                options,
-                chain,
-                tokenizer,
-                runtime,
-                control,
-                staged_output_observer,
-                callback,
-                None,
+        let resume_from = if let PreparedPrompt::Exact { tokens } = prefix {
+            anyhow::ensure!(
+                tokens == self.current_len && tokens < prompt_tokens.len(),
+                "exact CPU continuation requires a nonempty suffix at materialized position {tokens}, but the decoder is at {} and the prompt has {} tokens; restore the original boundary and extend its logical prefix",
+                self.current_len,
+                prompt_tokens.len()
             );
-        }
-        // Rewind KV to resume_from if we've advanced beyond it (e.g. diverged prefix).
-        if self.current_len > resume_from {
-            self.rewind(resume_from)?;
-        }
+            tokens
+        } else {
+            let resume_from = prefix.tokens().min(prompt_tokens.len());
+            if resume_from == 0 || resume_from > self.current_len {
+                return self.generate_with_callback_and_staged_observer(
+                    prompt_tokens,
+                    options,
+                    chain,
+                    tokenizer,
+                    runtime,
+                    control,
+                    staged_output_observer,
+                    callback,
+                    None,
+                );
+            }
+            if self.current_len > resume_from {
+                self.rewind(resume_from)?;
+            }
+            resume_from
+        };
         NATIVE_SESSION_INCREMENTAL_PREFILL_TEST_HITS.fetch_add(1, AtomicOrdering::Relaxed);
 
         let new_tokens = &prompt_tokens[resume_from..];
@@ -3259,6 +3429,8 @@ impl NativeDecodeSession {
         &mut self,
         checkpoint: NativeHostPastCheckpoint,
     ) -> anyhow::Result<()> {
+        use sequence_state::StateGroup as _;
+        let past = checkpoint.past.prepare_restore(self)?;
         anyhow::ensure!(
             Arc::ptr_eq(&checkpoint.origin, &self.physical_output_origin) && self.cuda.is_none(),
             "Native Host past checkpoint belongs to another executor; retain its original physical owner"
@@ -3274,7 +3446,7 @@ impl NativeDecodeSession {
         if let Some(cpu) = &mut self.cpu_kv {
             cpu.set_logical_len(checkpoint.len)?;
         }
-        self.past = checkpoint.past;
+        self.past = past;
         self.current_len = checkpoint.len;
         Ok(())
     }
@@ -3313,10 +3485,10 @@ impl NativeDecodeSession {
     }
     pub(crate) fn restore_conditioning_checkpoint(
         &mut self,
-        checkpoint: NativeConditioningCheckpoint,
+        checkpoint: &NativeConditioningCheckpoint,
     ) -> anyhow::Result<()> {
-        self.validate_conditioning_checkpoint(&checkpoint)?;
-        self.last_conditioning = checkpoint.outputs;
+        use sequence_state::StateGroup as _;
+        self.last_conditioning = checkpoint.prepare_restore(self)?;
         Ok(())
     }
 }

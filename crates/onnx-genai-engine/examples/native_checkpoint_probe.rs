@@ -72,6 +72,7 @@ fn parse_kv_storage(value: &str) -> anyhow::Result<ImportedKvStorage> {
 fn main() -> anyhow::Result<()> {
     let mut args = std::env::args().skip(1).collect::<Vec<_>>();
     let mut plan_only = false;
+    let mut rollback_check = false;
     let mut kv_storage = None;
     let mut benchmark = None;
     let mut last_logits = false;
@@ -97,6 +98,10 @@ fn main() -> anyhow::Result<()> {
                 );
                 kv_storage = Some(parse_kv_storage(&args[1])?);
                 args.drain(..2);
+            }
+            Some("--rollback-check") => {
+                rollback_check = true;
+                args.remove(0);
             }
             Some("--plan-only") => {
                 plan_only = true;
@@ -238,7 +243,7 @@ fn main() -> anyhow::Result<()> {
     }
     ensure!(
         args.len() >= 4 && (prompt_text.is_some() != (args.len() > 4)),
-        "usage: native_checkpoint_probe [--kv-storage float32|float16|bfloat16] [--last-logits] [--greedy-feedback] [--prompt-text TEXT] [--plan-only | --benchmark WARMUPS RUNS DECODE_STEPS] [--plugin-option KEY VALUE ...] [--plugin LIBRARY PROVIDER (none | WEIGHTS_ARENA_BYTES SESSION_ARENA_BYTES STEP_ARENA_BYTES) | --hybrid-graph --hybrid-experts LIBRARY PROVIDER DEVICE CACHE_BYTES CPU_MISS_SHARE MAX_BATCH_ROWS WEIGHTS_ARENA_BYTES SESSION_ARENA_BYTES STEP_ARENA_BYTES] MODEL OUTPUT_PREFIX HOST_ALLOWANCE_BYTES CONTEXT [TOKEN_ID ...]; cache bytes apply per exporting operation; Host allowance is conservative backing admission, not physical RAM or RSS"
+        "usage: native_checkpoint_probe [--kv-storage float32|float16|bfloat16] [--last-logits] [--greedy-feedback] [--prompt-text TEXT] [--plan-only | --rollback-check | --benchmark WARMUPS RUNS DECODE_STEPS] [--plugin-option KEY VALUE ...] [--plugin LIBRARY PROVIDER (none | WEIGHTS_ARENA_BYTES SESSION_ARENA_BYTES STEP_ARENA_BYTES) | --hybrid-graph --hybrid-experts LIBRARY PROVIDER DEVICE CACHE_BYTES CPU_MISS_SHARE MAX_BATCH_ROWS WEIGHTS_ARENA_BYTES SESSION_ARENA_BYTES STEP_ARENA_BYTES] MODEL OUTPUT_PREFIX HOST_ALLOWANCE_BYTES CONTEXT [TOKEN_ID ...]; cache bytes apply per exporting operation; Host allowance is conservative backing admission, not physical RAM or RSS"
     );
     ensure!(
         !plan_only || benchmark.is_none(),
@@ -284,12 +289,22 @@ fn main() -> anyhow::Result<()> {
             "benchmark run count overflows"
         );
     }
+    ensure!(
+        !rollback_check || !(plan_only || benchmark.is_some()),
+        "--rollback-check runs actual forwards and cannot be combined with --plan-only or --benchmark"
+    );
     let validate_prompt = |prompt: &[u32]| -> anyhow::Result<()> {
         ensure!(!prompt.is_empty(), "prompt must contain at least one token");
         ensure!(
             prompt.len() < context.get(),
             "prompt must leave one cached-decode position under context ceiling {context}"
         );
+        if rollback_check {
+            ensure!(
+                prompt.len() <= context.get().saturating_sub(3) && context.get() >= 4,
+                "--rollback-check needs three available slots after the prompt"
+            );
+        }
         if let Some((_, _, steps)) = benchmark {
             ensure!(
                 prompt
@@ -436,6 +451,9 @@ fn main() -> anyhow::Result<()> {
         );
         return Ok(());
     }
+    if rollback_check {
+        return check_rejected_prefix(native, &prompt, teacher);
+    }
     if let Some((warmups, runs, steps)) = benchmark {
         println!(
             "{}",
@@ -564,6 +582,79 @@ fn process_usage() -> Option<ProcessUsage> {
 #[cfg(not(unix))]
 fn process_usage() -> Option<ProcessUsage> {
     None
+}
+
+fn check_rejected_prefix(
+    native: &mut onnx_genai_engine::native_decode::NativeDecodeSession,
+    prompt: &[u32],
+    teacher: u32,
+) -> anyhow::Result<()> {
+    let base = prompt.len();
+    ensure!(
+        native.has_recurrent_state_public(),
+        "--rollback-check requires a decoder with recurrent state"
+    );
+    // Rejected token IDs come from the validated prompt, including on models
+    // with small vocabularies. Compare full logits against a clean, sequential
+    // run with only the accepted prefix and the same continuation token.
+    let draft = [teacher, prompt[0], teacher];
+    for accepted in [0, 1] {
+        native.reset()?;
+        native.decode_next_logits(prompt, 0)?;
+        let snapshot = native.snapshot_recurrent_state_public()?;
+        // Exercise a one-token decode with the retained version still live,
+        // then verify the remainder as one block.
+        native.decode_next_logits(&draft[..1], base)?;
+        let proposed = native.decode(&draft[1..], base + 1)?;
+        ensure!(
+            native.current_len() == base + draft.len() && proposed.len() == draft.len() - 1,
+            "Native verify did not materialize all {} draft positions",
+            draft.len()
+        );
+        native.rollback_recurrent_to_accepted(&snapshot, base, &draft[..accepted])?;
+        drop(snapshot);
+        ensure!(
+            native.current_len() == base + accepted,
+            "rollback published the wrong length"
+        );
+        let replayed = native.decode_next_logits(&[teacher], base + accepted)?;
+
+        native.reset()?;
+        native.decode_next_logits(prompt, 0)?;
+        for (index, token) in draft[..accepted].iter().enumerate() {
+            native.decode_next_logits(&[*token], base + index)?;
+        }
+        let reference = native.decode_next_logits(&[teacher], base + accepted)?;
+        let actual = replayed
+            .iter()
+            .next_back()
+            .context("rollback produced no logits")?;
+        let expected = reference
+            .iter()
+            .next_back()
+            .context("control produced no logits")?;
+        ensure!(
+            actual.len() == expected.len(),
+            "rollback changed vocabulary width"
+        );
+        ensure!(
+            actual
+                .iter()
+                .zip(expected)
+                .all(|(a, b)| a.is_finite() && a.to_bits() == b.to_bits()),
+            "rollback accepting {accepted} of {} draft tokens changed vocabulary logits",
+            draft.len()
+        );
+        println!(
+            "{}",
+            serde_json::json!({
+                "phase":"rejected_prefix", "base":base, "draft":draft.len(),
+                "accepted":accepted, "next_len":native.current_len(),
+                "vocab_logits":actual.len(), "bitwise":true
+            })
+        );
+    }
+    Ok(())
 }
 
 #[allow(clippy::too_many_arguments)]

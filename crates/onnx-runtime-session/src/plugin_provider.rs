@@ -82,6 +82,12 @@ struct PluginIdentity {
     registration: Option<CString>,
     image: OnceLock<PluginLibrary>,
     session_options: onnx_runtime_ep_api::abi::PluginSessionOptions,
+    profile: PluginProfile,
+}
+
+enum PluginProfile {
+    Host,
+    TrustedDevice { empty_enumeration: bool },
 }
 
 impl PluginIdentity {
@@ -90,8 +96,15 @@ impl PluginIdentity {
             return Ok(library);
         }
         // SAFETY: only explicitly configured trusted plugin images reach a provider.
-        let library = unsafe { PluginLibrary::open(&self.path) }?
+        let mut library = unsafe { PluginLibrary::open(&self.path) }?
             .with_session_config(self.session_options.clone());
+        if let PluginProfile::TrustedDevice { empty_enumeration } = self.profile {
+            // SAFETY: only the unsafe trusted-device constructor selects this profile.
+            library = unsafe { library.with_device_execution() };
+            if empty_enumeration {
+                library = library.with_empty_device_enumeration();
+            }
+        }
         // Concurrent callers use whichever loaded image this provider pins
         // first, including when a package update replaces the path on disk.
         Ok(self.image.get_or_init(|| library))
@@ -136,6 +149,18 @@ pub fn plugin_supports_host_alias(
                 .kernel
                 .supports_host_alias(input, output, slot, axis, rows)
         })
+}
+
+/// Query the distinct compact verification contract on an actual compiled plan.
+pub fn plugin_host_kv_tail_rows(
+    node: &Node,
+    input: &str,
+    output: &str,
+    positions: &str,
+) -> Option<u32> {
+    node.runtime_artifact::<PluginArtifact>()?
+        .kernel
+        .host_kv_tail_rows(input, output, positions)
 }
 
 fn require_provider_identity(
@@ -191,9 +216,46 @@ impl PluginExecutionProvider {
                 registration,
                 image: OnceLock::new(),
                 session_options,
+                profile: PluginProfile::Host,
             }),
             function_matcher: std::sync::OnceLock::new(),
         })
+    }
+
+    /// Create a strict Native plugin provider for one complete, static,
+    /// stateless partition. Inputs and outputs still use synchronous Host
+    /// staging. Set `empty_enumeration` to let the plugin register its own
+    /// hardware instead of using platform discovery. There is no CPU fallback.
+    /// Select the returned provider with [`crate::SessionBuilder::execution_provider`].
+    ///
+    /// # Safety
+    /// The image must be trusted native code. All invocation work must be
+    /// ordered before completion of the supplied stream's flush (if stream
+    /// aware) and the synchronous readback. The plugin must not retain or use
+    /// boundary allocations or compute state in detached work that can outlive
+    /// the readback. See [`PluginLibrary::with_device_execution`].
+    pub unsafe fn new_trusted_device(
+        library: PathBuf,
+        registration_name: Option<String>,
+        provider_name: impl Into<String>,
+        device_label: impl Into<String>,
+        cpu: Arc<dyn ExecutionProvider>,
+        session_options: onnx_runtime_ep_api::abi::PluginSessionOptions,
+        empty_enumeration: bool,
+    ) -> onnx_runtime_ep_api::Result<Self> {
+        let mut provider = Self::new(
+            library,
+            registration_name,
+            provider_name,
+            device_label,
+            cpu,
+            session_options,
+        )?
+        .without_cpu_fallback();
+        Arc::get_mut(&mut provider.identity)
+            .expect("new plugin identity has no shared owners")
+            .profile = PluginProfile::TrustedDevice { empty_enumeration };
+        Ok(provider)
     }
 
     /// Discover the optional shared allocator attached to this provider's
@@ -381,6 +443,8 @@ impl ExecutionProvider for PluginExecutionProvider {
     }
 
     fn device_id(&self) -> DeviceId {
+        // The executor binds host tensors here; the fused node separately
+        // records the plugin's execution device.
         DeviceId::cpu()
     }
 
@@ -972,6 +1036,7 @@ impl OptimizationPass for PluginFusionPass {
                     "plugin claim {index} has no actual compiled kernel"
                 ))
             })?;
+            let device_index = kernel.registered_device_ordinal().unwrap_or(0);
             node.set_runtime_artifact(Arc::new(PluginArtifact {
                 kernel,
                 provider: self.identity.clone(),
@@ -989,12 +1054,12 @@ impl OptimizationPass for PluginFusionPass {
             //
             // Always set, including for a device label we do not recognise:
             // that resolves to `Custom(0)`, which says "some device we cannot
-            // name" and is strictly more informative than silence. Resolved
-            // the same way the provider resolves its own `device_type`, so the
-            // node and the provider cannot disagree about where work ran.
+            // name" and is strictly more informative than silence. The kind
+            // comes from package metadata, and the registered ordinal takes
+            // precedence over the Host profile's default trace ordinal.
             node.device = Some(DeviceId::new(
                 DeviceType::from_trace_name(&self.device_label).unwrap_or(UNKNOWN_PLUGIN_DEVICE),
-                0,
+                device_index,
             ));
             groups.push((claim.node_ids.clone(), node));
             accepted.push(ClaimDecisionAudit {
@@ -1204,6 +1269,7 @@ mod domain_tests {
                 registration: None,
                 image: OnceLock::new(),
                 session_options: Default::default(),
+                profile: PluginProfile::Host,
             })
         };
         let provider = create_identity();
@@ -1222,6 +1288,244 @@ mod domain_tests {
             artifact_kernel(&forged, &provider).is_err(),
             "wrong opaque implementation type is not authority"
         );
+    }
+
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    #[test]
+    fn trusted_device_entry_point_compiles_only_complete_closed_regions() {
+        let manifest = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+        let dir = manifest
+            .join("target")
+            .join(format!("device-profile-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        struct Cleanup(PathBuf);
+        impl Drop for Cleanup {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_dir_all(&self.0);
+            }
+        }
+        let _cleanup = Cleanup(dir.clone());
+        let library = dir.join("fixture.so");
+        assert!(
+            std::process::Command::new("cc")
+                .args(["-shared", "-fPIC", "-I"])
+                .arg(manifest.join("../onnx-genai-ort/ort-sys/third_party/onnxruntime/include"))
+                .arg(manifest.join("tests/fixtures/plugin_device_profile.c"))
+                .arg("-o")
+                .arg(&library)
+                .status()
+                .expect("compile fake ORT plugin")
+                .success()
+        );
+        let cpu = Arc::new(
+            onnx_runtime_ep_cpu::CpuExecutionProvider::with_resources_and_backend(
+                onnx_runtime_ep_cpu::CpuMemoryResources::default(),
+                onnx_runtime_ep_cpu::CpuBackend::Generic,
+            ),
+        );
+        let cold_load = |provider: &PluginExecutionProvider| {
+            let pass = provider
+                .custom_passes()
+                .into_iter()
+                .find(|p| p.name() == "plugin_ep_fusion")
+                .unwrap();
+            pass.run(&mut Graph::new(), &PassContext::new())
+                .unwrap_err()
+                .to_string()
+        };
+        let host = PluginExecutionProvider::new(
+            library.clone(),
+            None,
+            "fixture",
+            "custom:42",
+            cpu.clone(),
+            Default::default(),
+        )
+        .unwrap();
+        assert!(cold_load(&host).contains("fixture reached Host CreateEp"));
+        let device = unsafe {
+            PluginExecutionProvider::new_trusted_device(
+                library.clone(),
+                None,
+                "fixture",
+                "custom:42",
+                cpu.clone(),
+                Default::default(),
+                true,
+            )
+        }
+        .unwrap();
+        assert!(device.requires_exclusive_graph_claim());
+        let error = cold_load(&device);
+        assert!(
+            error.contains("fixture reached Device CreateEp with its exact hardware"),
+            "{error}"
+        );
+
+        let graph = |extent| {
+            let mut graph = Graph::new();
+            let x = graph.create_named_value("x", DataType::Float32, static_shape([extent]));
+            let y = graph.create_named_value("y", DataType::Float32, static_shape([extent]));
+            let z = graph.create_named_value("z", DataType::Float32, static_shape([extent]));
+            graph.inputs = vec![x];
+            graph.outputs = vec![z];
+            graph.value_mut(z).is_graph_output = true;
+            graph.insert_node(Node::new(NodeId(0), "Relu", vec![Some(x)], vec![y]));
+            graph.insert_node(Node::new(NodeId(1), "Relu", vec![Some(y)], vec![z]));
+            graph
+        };
+        let image = unsafe {
+            PluginLibrary::open(&library)
+                .unwrap()
+                .with_device_execution()
+        }
+        .with_empty_device_enumeration();
+        let compile = |graph: &Graph, registration: &std::ffi::CStr| {
+            PluginExecutionPlan::compile_with_device_label(
+                graph,
+                None,
+                &image,
+                Some(registration),
+                "custom:42",
+                cpu.clone(),
+                onnx_runtime_ep_api::abi::PluginClaimRequirement::AtLeastOneNode,
+            )
+        };
+        let valid = graph(2);
+        let (claims, plan) = compile(&valid, c"whole").unwrap();
+        assert_eq!(claims.len(), 1);
+        assert_eq!(claims[0].node_ids.len(), 2);
+        assert_eq!(claims[0].input_values, valid.inputs);
+        assert_eq!(claims[0].output_values, valid.outputs);
+        assert!(
+            plan.kernel(0)
+                .unwrap()
+                .require_stateless_semantic_inventory()
+                .is_ok()
+        );
+        drop(plan);
+        let partial = compile(&valid, c"partial").err().unwrap().to_string();
+        assert!(
+            partial.contains("did not claim the complete graph"),
+            "{partial}"
+        );
+        let invalid = compile(&graph(0), c"whole").err().unwrap().to_string();
+        assert!(invalid.contains("empty or oversized"), "{invalid}");
+
+        use onnx_runtime_ep_api::{DevicePtr, DevicePtrMut, Kernel, TensorMut, TensorView};
+        use onnx_runtime_ir::{TensorData, WeightRef};
+        let mut weighted = Graph::new();
+        let mut value =
+            |name| weighted.create_named_value(name, DataType::Float32, static_shape([1]));
+        let (x, y, w, sum, out) = (
+            value("x"),
+            value("y"),
+            value("w"),
+            value("sum"),
+            value("out"),
+        );
+        weighted.add_input(x);
+        weighted.add_input(y);
+        weighted.add_output(out);
+        weighted.set_initializer(
+            w,
+            WeightRef::Inline(Arc::new(TensorData::from_raw(
+                DataType::Float32,
+                vec![1],
+                6_f32.to_ne_bytes().to_vec(),
+            ))),
+        );
+        weighted.insert_node(Node::new(
+            NodeId(0),
+            "Add",
+            vec![Some(w), Some(x)],
+            vec![sum],
+        ));
+        weighted.insert_node(Node::new(
+            NodeId(1),
+            "Sub",
+            vec![Some(sum), Some(y)],
+            vec![out],
+        ));
+        let missing_opt_in = compile(&weighted, c"whole").err().unwrap().to_string();
+        assert!(
+            missing_opt_in.contains("drop_constant_initializers"),
+            "{missing_opt_in}"
+        );
+        let mut unresolved = weighted.clone();
+        unresolved.initializers.insert(
+            w,
+            WeightRef::Unresolved {
+                dtype: DataType::Float32,
+                dims: vec![1],
+            },
+        );
+        let error = compile(&unresolved, c"initializer")
+            .err()
+            .unwrap()
+            .to_string();
+        assert!(error.contains("immutable dense backing"), "{error}");
+        let (claims, plan) = compile(&weighted, c"initializer").unwrap();
+        assert_eq!(claims[0].input_values, [x, y]);
+        assert_eq!(claims[0].output_values, [out]);
+        let kernel = plan.kernel(0).unwrap();
+        drop(plan);
+        for (x, y, expected) in [(5_f32, 2_f32, 9_f32), (1., 4., 3.)] {
+            let view = |v: &f32| {
+                TensorView::new(
+                    DevicePtr(std::ptr::from_ref(v).cast()),
+                    DataType::Float32,
+                    &[1],
+                    &[1],
+                    DeviceId::cpu(),
+                )
+            };
+            let mut result = f32::NAN;
+            let output = TensorMut::new(
+                DevicePtrMut(std::ptr::from_mut(&mut result).cast()),
+                DataType::Float32,
+                &[1],
+                &[1],
+                DeviceId::cpu(),
+            );
+            kernel
+                .execute(&[view(&x), view(&y)], &mut [output])
+                .unwrap();
+            assert_eq!(result, expected);
+        }
+        drop(kernel);
+
+        let build_session = |mut graph: Graph, registration: &str| {
+            graph.opset_imports.insert(String::new(), 24);
+            // The fixture synchronously completes all transfers and compute.
+            let provider = unsafe {
+                PluginExecutionProvider::new_trusted_device(
+                    library.clone(),
+                    Some(registration.to_owned()),
+                    "fixture",
+                    "custom:42",
+                    cpu.clone(),
+                    Default::default(),
+                    true,
+                )
+            }
+            .unwrap();
+            crate::InferenceSession::builder()
+                .model_graph(graph, Arc::new(onnx_runtime_loader::WeightStore::new()))
+                .execution_provider(Arc::new(provider))
+                .build()
+        };
+        let mut session = build_session(weighted, "initializer").unwrap();
+        assert_eq!(session.device_id(), DeviceId::cpu());
+        let x = crate::Tensor::from_f32(&[1], &[5.]).unwrap();
+        let y = crate::Tensor::from_f32(&[1], &[2.]).unwrap();
+        let outputs = session.run(&[("x", &x), ("y", &y)]).unwrap();
+        assert_eq!(outputs[0].device(), DeviceId::cpu());
+        assert_eq!(outputs[0].to_vec_f32(), vec![9.]);
+        drop(session);
+
+        let error = build_session(valid, "partial").err().unwrap().to_string();
+        assert!(error.contains("did not claim the complete graph"), "{error}");
     }
 
     #[test]

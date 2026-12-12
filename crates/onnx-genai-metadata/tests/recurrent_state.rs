@@ -1,9 +1,55 @@
 //! Fixed-size recurrent state uses one generic replacement discipline.
 
 use onnx_genai_metadata::{
-    InferenceMetadata, StateGroupContract, StateKind, StatePortAccess, StatePortAlias, StateUpdate,
-    validate_metadata,
+    InferenceMetadata, StateAliasing, StateGroupContract, StateKind, StatePortAccess,
+    StatePortAlias, StateUpdate, resolve_state_plan, validate_metadata,
 };
+
+#[test]
+fn resolved_recurrent_group_preserves_seed_and_graph_abi() {
+    let metadata: InferenceMetadata = serde_yaml::from_str(include_str!(
+        "../../../examples/inference_metadata/catalogue/16-linear-attention-recurrent.yaml"
+    ))
+    .expect("metadata parses");
+    validate_metadata(&metadata).expect("catalogue workflow validates");
+    let mut workflow = metadata.pipeline.unwrap().workflow;
+    let plan = resolve_state_plan(&workflow);
+    let group = plan.group("linear_accumulator").unwrap();
+    assert_eq!(group.update, StateUpdate::Replace);
+    assert!(group.coordinate.is_none());
+    assert!(group.logical_lengths.is_none());
+    assert!(group.checkpoint.is_none());
+    assert_eq!(
+        group.members["linear_accumulator"].seed.binding,
+        "request.linear_accumulator"
+    );
+    let port = &group.ports["model"]["linear_accumulator"];
+    assert_eq!(port.successor(), Some("next_accumulator"));
+
+    // Even an artifact that exposes a present output cannot write through a
+    // borrowed input. Inspect the projection independently of fixture validity.
+    let declaration = workflow
+        .serving
+        .as_mut()
+        .unwrap()
+        .state_service
+        .groups
+        .get_mut("linear_accumulator")
+        .unwrap();
+    declaration.aliasing = StateAliasing::Required;
+    declaration
+        .ports
+        .get_mut("model")
+        .unwrap()
+        .get_mut("linear_accumulator")
+        .unwrap()
+        .access = StatePortAccess::ReadOnly;
+    let plan = resolve_state_plan(&workflow);
+    let port = &plan.group("linear_accumulator").unwrap().ports["model"]["linear_accumulator"];
+    assert_eq!(port.port.output.as_deref(), Some("next_accumulator"));
+    assert_eq!(port.successor(), None);
+    assert_eq!(port.aliasing, StateAliasing::Forbidden);
+}
 
 #[test]
 fn recurrent_replace_group_needs_no_sequence_axis() {
