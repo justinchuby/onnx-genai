@@ -300,6 +300,11 @@ metadata and runtime failures are errors, not fallback signals.
 `step` checks the next reader's visibility and query extents before
 appending, and returns the reader result only after the paired commit.
 
+Build `native_checkpoint_probe` with `native-backend,resident-kv-diagnostics`
+and run it with `--plan-only` to report the exact extent proof for K/V
+writer edges of the original compiled Attention bodies without a forward.
+This diagnostic does not establish resident decoder or reader admission.
+
 The provider must declare the physical funding source for its pair before
 opening it. Native reserves two dense FP16 buffer lengths in the model's
 registered KV-cache authority. An unavailable authority or insufficient

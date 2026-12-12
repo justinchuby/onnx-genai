@@ -4,9 +4,9 @@ use std::{ffi::c_void, path::Path, ptr};
 
 #[cfg(test)]
 use onnx_genai_ort_sys as ort;
-use onnx_runtime_ir::{Attribute, DataType, Dim, Graph, ValueId, WeightRef, static_shape};
+use onnx_runtime_ir::{Attribute, DataType, Dim, Graph, Node, ValueId, WeightRef, static_shape};
 #[cfg(test)]
-use onnx_runtime_ir::{Node, NodeId, TensorData, checked_expected_bytes};
+use onnx_runtime_ir::{NodeId, TensorData, checked_expected_bytes};
 
 #[cfg(test)]
 use super::{HostOrtValue, ort_api, tests::interval_fixture_provider};
@@ -119,6 +119,42 @@ pub(super) struct AppendPlan {
     pub(super) updates: [Graph; 2],
 }
 
+fn producer<'a>(graph: &'a Graph, value: ValueId, op: &str) -> Option<&'a Node> {
+    let node = graph.node(graph.value(value).producer?);
+    (node.op_type == op
+        && node.is_default_domain()
+        && node.overload.is_empty()
+        && node.outputs == [Some(value)]
+        && !node.has_runtime_artifact()
+        && graph.effective_opset(node).is_some_and(|v| v >= 13))
+    .then_some(node)
+}
+
+fn prove_update_extent(
+    graph: &Graph,
+    resize: &Node,
+    update: ValueId,
+) -> std::result::Result<(), &'static str> {
+    let [Some(source)] = resize.inputs.as_slice() else {
+        return Err("Shape needs one tensor operand");
+    };
+    if !resize.attributes.is_empty() {
+        return Err("Shape must select every axis without attributes");
+    }
+    let exact = |id| {
+        graph.value(id).tensor_shape().filter(|shape| {
+            shape.len() == 4 && shape.iter().all(|dim| matches!(dim, Dim::Static(_)))
+        })
+    };
+    // Shape contributes only extents, which must be exact for every axis.
+    if exact(*source).ok_or("Shape operand lacks a static BNSH extent")?
+        != exact(update).ok_or("ScatterElements update lacks a static BNSH extent")?
+    {
+        return Err("Shape operand and ScatterElements update extents differ");
+    }
+    Ok(())
+}
+
 pub(super) fn recognize(graph: &Graph, dtype: DataType) -> Option<AppendPlan> {
     // Admit only a closed terminal pair and closed update producers.
     if graph.outputs.len() != 2
@@ -131,16 +167,7 @@ pub(super) fn recognize(graph: &Graph, dtype: DataType) -> Option<AppendPlan> {
     {
         return None;
     }
-    let producer = |value: ValueId, op: &str| {
-        let node = graph.node(graph.value(value).producer?);
-        (node.op_type == op
-            && node.is_default_domain()
-            && node.overload.is_empty()
-            && node.outputs == [Some(value)]
-            && !node.has_runtime_artifact()
-            && graph.effective_opset(node).is_some_and(|v| v >= 13))
-        .then_some(node)
-    };
+    let producer = |value, op| producer(graph, value, op);
     let typed_shape = |value, dtype| {
         let value = graph.value(value);
         (value.tensor_dtype()? == dtype)
@@ -203,21 +230,16 @@ pub(super) fn recognize(graph: &Graph, dtype: DataType) -> Option<AppendPlan> {
             return None;
         };
         let resize = producer(*size, "Shape")?;
-        let [Some(extent_source)] = resize.inputs.as_slice() else {
-            return None;
-        };
-        // Shape contributes extents, not data. The update is fully static above,
-        // so exact equality also rules out unknown or symbolic source axes.
         if !expand.attributes.is_empty()
             || !unsqueeze.attributes.is_empty()
-            || !resize.attributes.is_empty()
-            || graph.value(*extent_source).tensor_shape()? != update_shape
+            || prove_update_extent(graph, resize, *updates_id).is_err()
             || typed_shape(*size, DataType::Int64)? != &static_shape([4])
             || typed_shape(*position, DataType::Int64)? != &static_shape([1, *rows])
             || typed_shape(*view, DataType::Int64)? != &static_shape([1, 1, *rows, 1])
         {
             return None;
         }
+
         let WeightRef::Inline(axes_value) = graph.initializers.get(axes)? else {
             return None;
         };
@@ -283,6 +305,84 @@ pub(super) fn recognize(graph: &Graph, dtype: DataType) -> Option<AppendPlan> {
         sources: sources.try_into().ok()?,
         updates: updates.try_into().ok()?,
     })
+}
+
+/// Observe only the extent proof on exact Attention K/V writer edges. This
+/// neither extracts a decoder nor establishes whole-graph admission.
+#[cfg(feature = "resident-kv-diagnostics")]
+pub fn audit_resident_update_extents(graph: &Graph) -> Vec<String> {
+    let describe = |id: ValueId| {
+        let value = graph.value(id);
+        let shape = value.tensor_shape().map(|dims| {
+            dims.iter()
+                .map(|dim| match dim {
+                    Dim::Static(n) => n.to_string(),
+                    Dim::Symbolic(id) => format!("{id:?} ({:?})", graph.symbol_constraints.get(id)),
+                })
+                .collect::<Vec<_>>()
+        });
+        format!("{id:?}: {:?} {shape:?}", value.tensor_dtype())
+    };
+    let site = |operand: ValueId| {
+        let cast = producer(graph, operand, "Cast")?;
+        let scatter = producer(
+            graph,
+            cast.inputs.first().copied().flatten()?,
+            "ScatterElements",
+        )?;
+        let [Some(_), Some(indices), Some(update)] = scatter.inputs.as_slice() else {
+            return None;
+        };
+        let extent_node = || {
+            let expand =
+                producer(graph, *indices, "Expand").ok_or("indices have no canonical Expand")?;
+            let [Some(_), Some(size)] = expand.inputs.as_slice() else {
+                return Err("Expand needs the position view and size operands");
+            };
+            producer(graph, *size, "Shape").ok_or("Expand size has no canonical Shape")
+        };
+        let details = match extent_node() {
+            Ok(resize) => {
+                let extents = resize
+                    .inputs
+                    .iter()
+                    .flatten()
+                    .copied()
+                    .map(describe)
+                    .collect::<Vec<_>>();
+                let proof = prove_update_extent(graph, resize, *update);
+                format!(
+                    "Shape {:?} {extents:?}: {}",
+                    resize.id,
+                    proof.err().unwrap_or("exact extent proved")
+                )
+            }
+            Err(reason) => reason.to_owned(),
+        };
+        Some(format!(
+            "ScatterElements {:?}, update {}, {details}",
+            scatter.id,
+            describe(*update)
+        ))
+    };
+    graph
+        .nodes
+        .values()
+        .filter_map(|node| {
+            if !node.is_default_domain() || node.op_type != "Attention" {
+                return None;
+            }
+            let [_, Some(k), Some(v), ..] = node.inputs.as_slice() else {
+                return None;
+            };
+            Some(format!(
+                "Attention {:?}: K {}; V {}",
+                node.id,
+                site(*k)?,
+                site(*v)?
+            ))
+        })
+        .collect()
 }
 
 #[cfg(test)]
@@ -657,6 +757,36 @@ fn canonical_pair_rejects_unproven_extent_or_additional_history_use() {
     let history = extra_reader.node(NodeId(4)).inputs[0];
     extra_reader.replace_input(NodeId(2), 0, history);
     assert!(recognize(&extra_reader, DataType::Float32).is_none());
+}
+
+#[cfg(feature = "resident-kv-diagnostics")]
+#[test]
+fn canonical_pair_diagnostic_reports_each_original_reader_edge() {
+    let mut body = graph();
+    let [key, value] = [NodeId(4), NodeId(8)].map(|writer| {
+        let present = body.node(writer).outputs[0];
+        let cast = body.create_value(DataType::Float32, static_shape([1, 2, 3, 2]));
+        body.insert_node(Node::new(NodeId(0), "Cast", vec![present], vec![cast]));
+        cast
+    });
+    let result = body.create_value(DataType::Float32, static_shape([1, 2, 1, 2]));
+    body.insert_node(Node::new(
+        NodeId(0),
+        "Attention",
+        vec![None, Some(key), Some(value), None],
+        vec![result],
+    ));
+    let report = audit_resident_update_extents(&body);
+    assert_eq!(report.len(), 1);
+    assert_eq!(report[0].matches("exact extent proved").count(), 2);
+
+    let update = body.node(NodeId(8)).inputs[2].unwrap();
+    let unresolved = body.intern_symbol("unresolved_width");
+    body.value_mut(update).shape[3] = Dim::Symbolic(unresolved);
+    let report = audit_resident_update_extents(&body);
+    assert_eq!(report[0].matches("exact extent proved").count(), 1);
+    assert!(report[0].contains("Shape operand lacks a static BNSH extent"));
+    assert!(report[0].contains("unresolved_width"));
 }
 
 #[test]

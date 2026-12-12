@@ -21,6 +21,8 @@ use crate::tensor::{TensorMut, TensorView};
 
 mod resident_append_fixture;
 mod resident_prefix;
+#[cfg(feature = "resident-kv-diagnostics")]
+pub use resident_append_fixture::audit_resident_update_extents;
 pub use resident_prefix::PluginResidentKv;
 
 #[repr(C)]

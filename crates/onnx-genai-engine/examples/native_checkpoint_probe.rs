@@ -401,6 +401,12 @@ fn main() -> anyhow::Result<()> {
     // can audit packed source/consumer co-location before permitting forward.
     let partitions: Vec<_> = graph.nodes.iter().filter_map(|(id, node)| {
         let source = onnx_runtime_session::plugin_shape_graph(node)?;
+        #[cfg(feature = "resident-kv-diagnostics")]
+        if plan_only {
+            for report in onnx_runtime_ep_api::abi::audit_resident_update_extents(source) {
+                eprintln!("resident extent audit partition {}: {report}", id.0);
+            }
+        }
         let nodes: Vec<_> = source.nodes.iter().map(|(id, node)| {
             let packed = if node.is_default_domain() && node.op_type == "DequantizePacked" {
                 Some(onnx_runtime_ir::dequantize_packed::Metadata::from_node(node).map_or_else(

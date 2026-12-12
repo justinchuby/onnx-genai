@@ -10,6 +10,7 @@ categories = ["science", "hardware-support"]
 
 [features]
 default = []
+resident-kv-diagnostics = []
 
 [dependencies]
 getrandom = "0.3"
