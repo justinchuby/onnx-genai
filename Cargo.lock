@@ -2829,7 +2829,6 @@ dependencies = [
  "onnx-genai-runtime-config",
  "onnx-model-package",
  "onnx-runtime-cuda-memory",
- "onnx-runtime-ep-cuda",
  "onnx-runtime-loader",
  "onnx-runtime-memory-api",
  "onnx-runtime-memory-governor",

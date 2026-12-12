@@ -3510,6 +3510,17 @@ impl CudaRuntime {
         Arc::clone(&self.legacy_upload_unsettled)
     }
 
+    pub(crate) fn deferred_release_fences(
+        &self,
+    ) -> onnx_runtime_cuda_memory::deferred_release::CudaStreamFences {
+        onnx_runtime_cuda_memory::deferred_release::CudaStreamFences::from_streams(
+            self.cuda_context(),
+            Arc::clone(self.stream()),
+            Arc::clone(self.copy_stream()),
+            self.legacy_upload_release_latch(),
+        )
+    }
+
     /// Enqueue an asynchronous host → device copy of `src` on the dedicated
     /// transfer stream (not the compute stream), so it overlaps compute.
     /// For genuine overlap `src` should be page-locked (pinned) host memory —
@@ -3968,6 +3979,47 @@ fn track_legacy_upload<T>(unsettled: &AtomicBool, result: Result<T>) -> Result<T
 
 #[cfg(test)]
 mod tests {
+    #[cfg(feature = "gpu-tests")]
+    #[test]
+    fn physical_stream_fences_outlive_runtime_without_retaining_its_graph_registry() {
+        use onnx_runtime_cuda_memory::deferred_release::ReleaseFenceSource;
+        use std::sync::Arc;
+        use std::sync::atomic::Ordering;
+
+        let runtime = Arc::new(
+            super::CudaRuntime::new(0)
+                .expect("CUDA fence lifetime regression requires a device"),
+        );
+        let weak = Arc::downgrade(&runtime);
+        let fences = runtime.deferred_release_fences();
+        assert_eq!(Arc::strong_count(&runtime), 1);
+        assert_eq!(fences.record().unwrap().len(), 2);
+        runtime
+            .legacy_upload_release_latch()
+            .store(true, Ordering::Release);
+        assert_eq!(fences.record().unwrap().len(), 3);
+        let streams = [
+            Arc::clone(runtime.stream()),
+            Arc::clone(runtime.copy_stream()),
+            runtime.cuda_context().default_stream(),
+        ];
+        drop(runtime);
+        assert!(
+            weak.upgrade().is_none(),
+            "physical fence pins cannot root the runtime graph registry"
+        );
+        let recorded = fences.record().unwrap();
+        assert_eq!(
+            recorded.len(),
+            3,
+            "the legacy failure latch survives runtime teardown"
+        );
+        for stream in streams {
+            stream.synchronize().unwrap();
+        }
+        assert!(recorded.iter().all(|fence| fence.is_complete()));
+    }
+
     use super::*;
     use cudarc::driver::PushKernelArg;
 

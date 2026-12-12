@@ -6,7 +6,7 @@ use std::sync::{Arc, Mutex};
 
 use cudarc::driver::{CudaContext, sys as cu};
 use onnx_runtime_cuda_memory::vmm_allocator::CudaVmmAllocator;
-use onnx_runtime_ep_cuda::deferred_release::{
+use onnx_runtime_cuda_memory::deferred_release::{
     CudaDeferredReleaseQueue, ReleaseFence, ReleaseFenceSource, ReleaseObserver,
 };
 use onnx_runtime_memory_api::{
@@ -337,7 +337,7 @@ impl ManagedCudaEnvironmentRegistration {
             })?);
         let queue = CudaDeferredReleaseQueue::new(
             Box::new(OrtCudaFailClosedFences),
-            onnx_runtime_ep_cuda::deferred_release::DEFAULT_DEFERRED_RELEASE_CAPACITY,
+            onnx_runtime_cuda_memory::deferred_release::DEFAULT_DEFERRED_RELEASE_CAPACITY,
         );
         let manager = config.manager().clone();
         let authority_id = config.authority_id();
