@@ -1045,6 +1045,31 @@ impl NativeDecodeSession {
         self.cuda.is_none()
     }
 
+    pub(crate) fn capture_cuda_turn_checkpoint(
+        &mut self,
+    ) -> anyhow::Result<Option<RecurrentStateSnapshot>> {
+        let Some(cuda) = self.cuda.as_mut() else {
+            return Ok(None);
+        };
+        Ok(Some(RecurrentStateSnapshot {
+            len: self.current_len,
+            conditioning_identity: self.conditioning_identity,
+            host: None,
+            device_scratch: Some(cuda.snapshot_fixed_states_device()?),
+        }))
+    }
+
+    pub(crate) fn restore_cuda_turn_checkpoint(
+        &mut self,
+        snapshot: &RecurrentStateSnapshot,
+        conditioning: NativeConditioningCheckpoint,
+    ) -> anyhow::Result<()> {
+        self.validate_conditioning_checkpoint(&conditioning)?;
+        self.restore_state_snapshot_at(snapshot, snapshot.len)?;
+        self.last_conditioning = conditioning.outputs;
+        Ok(())
+    }
+
     fn recurrent_past_names(&self) -> HashSet<String> {
         self.state_bindings.replacements().cloned().collect()
     }
@@ -1422,14 +1447,8 @@ impl NativeDecodeSession {
             bail!("snapshot_recurrent_state requires a decoder that carries recurrent state");
         }
         let len = self.current_len;
-        if let Some(cuda) = self.cuda.as_mut() {
-            let device_scratch = cuda.snapshot_fixed_states_device()?;
-            return Ok(RecurrentStateSnapshot {
-                len,
-                conditioning_identity: self.conditioning_identity,
-                host: None,
-                device_scratch: Some(device_scratch),
-            });
+        if let Some(checkpoint) = self.capture_cuda_turn_checkpoint()? {
+            return Ok(checkpoint);
         }
         if self.cpu_kv.is_some() {
             bail!(

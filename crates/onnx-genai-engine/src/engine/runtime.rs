@@ -723,6 +723,11 @@ struct NativePreparedSessionPrompt {
 enum NativeTurnBaseline {
     Empty,
     ExactCpu(crate::native_decode::sequence_state::SequenceState),
+    CudaPrefix {
+        length: usize,
+        checkpoint: crate::native_decode::RecurrentStateSnapshot,
+        conditioning: crate::native_decode::NativeConditioningCheckpoint,
+    },
     PreservedPrefix {
         length: usize,
         host_past: Option<crate::native_decode::NativeHostPastCheckpoint>,
@@ -741,7 +746,7 @@ impl NativeTurnBaseline {
         match self {
             Self::Empty => None,
             Self::ExactCpu(boundary) => Some(boundary.position()),
-            Self::PreservedPrefix { length, .. } => Some(*length),
+            Self::PreservedPrefix { length, .. } | Self::CudaPrefix { length, .. } => Some(*length),
             Self::Complete { snapshot, .. } => Some(snapshot.len()),
         }
     }
@@ -905,6 +910,16 @@ impl NativeDecoderTurnParticipant {
                         .context("capture complete native state before prompt replacement")?,
                     _lease: lease,
                 }
+            } else if preserves_prefix
+                && let Some(checkpoint) = native
+                    .capture_cuda_turn_checkpoint()
+                    .context("capture stable CUDA state before native append")?
+            {
+                NativeTurnBaseline::CudaPrefix {
+                    length,
+                    checkpoint,
+                    conditioning: native.capture_conditioning_checkpoint(),
+                }
             } else {
                 let host_past = native.capture_host_past_checkpoint();
                 let recurrent = (host_past.is_none() && length > 0 && native.has_recurrent_state())
@@ -922,10 +937,14 @@ impl NativeDecoderTurnParticipant {
         // Complete boundaries already own these bytes. Prefix-only and cold
         // boundaries still need semantic kernel undo independently of KV length.
         let node_undo = if !matches!(&baseline, NativeTurnBaseline::Complete { .. })
-            && native.supports_past_snapshots()
+            && (native.supports_past_snapshots()
+                || matches!(&baseline, NativeTurnBaseline::CudaPrefix { .. }))
         {
             let bytes = native.node_state_payload_bytes()?;
-            if bytes == 0 {
+            if bytes == 0
+                && (!matches!(&baseline, NativeTurnBaseline::CudaPrefix { .. })
+                    || !native.has_semantic_node_state()?)
+            {
                 None
             } else {
                 let lease = onnx_runtime_memory_governor::MemoryGovernor::reserve(
@@ -946,8 +965,8 @@ impl NativeDecoderTurnParticipant {
         } else {
             None
         };
-        let proposer_undo = native
-            .supports_past_snapshots()
+        let proposer_undo = (native.supports_past_snapshots()
+            || matches!(&baseline, NativeTurnBaseline::CudaPrefix { .. }))
             .then(|| {
                 super::native_proposer_state::NativeProposerState::capture(
                     engine.native_proposer.as_ref(),
@@ -1000,11 +1019,37 @@ impl NativeDecoderTurnParticipant {
         engine.last_speculative_stats = self.speculative_stats;
         engine.connector.restore_stats(self.connector_stats);
         let materialized_len = self.baseline.len();
+        let cuda_prefix = matches!(&self.baseline, NativeTurnBaseline::CudaPrefix { .. });
+        let restore_proposer = |engine: &Engine| {
+            native_state_boundary("proposer rollback", || {
+                self.proposer_undo.as_ref().map_or(Ok(()), |state| {
+                    state.rollback(
+                        engine.native_proposer.as_ref(),
+                        "Native turn proposer rollback failed",
+                    )
+                })
+            })
+        };
+        let early_proposer = cuda_prefix.then(|| restore_proposer(engine));
         let restored = native_state_boundary("target rollback", || {
             let native = engine.native_session.as_mut().context(
                 "cannot abort atomic native decoder turn: native decoder session is unavailable",
             )?;
             let restored = match self.baseline {
+                NativeTurnBaseline::CudaPrefix {
+                    checkpoint,
+                    conditioning,
+                    ..
+                } => {
+                    native.ensure_logical_state(self.identity)?;
+                    if let Some((saved, _lease)) = &self.node_undo {
+                        native.restore_node_states(saved)?;
+                    }
+                    if early_proposer.as_ref().is_some_and(Result::is_err) {
+                        return Ok(());
+                    }
+                    return native.restore_cuda_turn_checkpoint(&checkpoint, conditioning);
+                }
                 NativeTurnBaseline::ExactCpu(boundary) => {
                     native.ensure_logical_state(self.identity)?;
                     boundary.restore_aborted_turn(native, &self.output_authority)
@@ -1042,14 +1087,7 @@ impl NativeDecoderTurnParticipant {
         });
         // Attempt both rollbacks even if one fails. A proposer is separately
         // mutable physical execution state, not a cache of the target's tokens.
-        let proposer_restored = native_state_boundary("proposer rollback", || {
-            self.proposer_undo.as_ref().map_or(Ok(()), |state| {
-                state.rollback(
-                    engine.native_proposer.as_ref(),
-                    "Native turn proposer rollback failed",
-                )
-            })
-        });
+        let proposer_restored = early_proposer.unwrap_or_else(|| restore_proposer(engine));
         let restored = match (restored, proposer_restored) {
             (Ok(()), Ok(())) => Ok(()),
             (Err(error), Ok(())) | (Ok(()), Err(error)) => Err(error),

@@ -2700,13 +2700,16 @@ fn native_cuda_fixed_state_restore_is_atomic_at_every_copy_stage() -> anyhow::Re
 
     let mut incomplete = build_cuda_recurrent_logits_decoder(16)?;
     advance(&mut incomplete, &PROMPT)?;
-    let snapshot = incomplete.snapshot_recurrent_state()?;
+    let snapshot = incomplete
+        .capture_cuda_turn_checkpoint()?
+        .context("CUDA fixture must produce an owner-local checkpoint")?;
+    let conditioning = incomplete.capture_conditioning_checkpoint();
     advance(&mut incomplete, &[11])?;
     let before_len = incomplete.current_len();
     let error = {
         let _failure = cuda::fail_cuda_fixed_completion(true);
         incomplete
-            .restore_state_snapshot_at(&snapshot, PROMPT.len())
+            .restore_cuda_turn_checkpoint(&snapshot, conditioning)
             .expect_err("unproven undo completion must poison the generation")
     };
     let message = error.to_string();

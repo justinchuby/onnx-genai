@@ -6735,7 +6735,9 @@ impl DecodeCudaState {
             self.reset_verify_graph_phase();
             self.rewind(0)
                 .context("zero CUDA state for the next decoder generation")?;
-            self.sync_state_bindings("complete CUDA decoder generation reset")
+            // Fixed-state zeroing also uses cudart's default stream, not just
+            // the binder's compute and transfer streams.
+            native_cuda_device_barrier(session).context("complete CUDA decoder generation reset")
         })();
         if let Err(error) = reset {
             self.poison_current_generation(format!("{error:#}"));
