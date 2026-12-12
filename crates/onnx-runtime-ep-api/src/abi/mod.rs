@@ -45,6 +45,14 @@ pub use session_options::PluginSessionOptions;
 /// output null; on success return one factory with a `ReleaseEpFactory` export.
 pub const GOVERNED_FACTORY_V1: &[u8] = b"nxrt_ep_create_governed_factory_v1";
 
+/// Optional graph-independent CUDA legacy-stream fence and range validation.
+/// `(0, 0)` requests a fence without validation. Errors use the supplied host API.
+pub const CUDA_LEGACY_STREAM_FENCE_V1: &[u8] = b"nxrt_ep_cuda_legacy_stream_fence_v1\0";
+pub type CreateTransportStatus =
+    unsafe extern "C" fn(ort::OrtErrorCode, *const std::ffi::c_char) -> *mut ort::OrtStatus;
+pub type CudaLegacyStreamFenceV1 =
+    unsafe extern "C" fn(CreateTransportStatus, u32, usize, usize) -> *mut ort::OrtStatus;
+
 /// V1 factory construction with a borrowed, device-bound host lease context.
 pub type CreateGovernedFactoryV1 = unsafe extern "C" fn(
     *const GovernedDeviceV1,
@@ -160,6 +168,33 @@ pub struct PluginLibrary {
 }
 
 impl PluginLibrary {
+    /// Fence CUDA legacy stream `1` on `ordinal`, optionally validating a live
+    /// device range in that exact primary context. Does not take ownership.
+    /// Keep the producer alive on failure: completion may not have been proven.
+    /// This does not fence other streams except as ordered by the producer.
+    pub fn fence_cuda_legacy_stream(
+        &self,
+        ordinal: u32,
+        range: Option<(std::num::NonZeroUsize, std::num::NonZeroUsize)>,
+    ) -> Result<()> {
+        let fence = unsafe {
+            self.image.library().get::<CudaLegacyStreamFenceV1>(CUDA_LEGACY_STREAM_FENCE_V1)
+        }
+        .map_err(|error| EpError::EpLoadFailed {
+            path: self.path.clone(),
+            reason: format!("CUDA legacy-stream fence v1 unavailable: {error}; install a CUDA plugin exporting the v1 transport"),
+        })?;
+        let (address, bytes) =
+            range.map_or((0, 0), |(address, bytes)| (address.get(), bytes.get()));
+        runtime::apply_pre_factory_options(self)?;
+        let status = unsafe { fence(host::host_create_status, ordinal, address, bytes) };
+        check_status(
+            &self.path,
+            &format!("CUDA legacy-stream fence on ordinal {ordinal}"),
+            status,
+        )
+    }
+
     /// Open an explicitly configured plugin library and retain its original image.
     ///
     /// # Safety

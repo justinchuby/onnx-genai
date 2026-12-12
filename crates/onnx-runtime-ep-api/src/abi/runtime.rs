@@ -198,7 +198,7 @@ impl PluginRuntime {
             if release_factory.is_none() {
                 return Err(error("Native governed factories require ReleaseEpFactory; use a plugin that can tear down its factory and leases".into()));
             }
-            configure_before_factory(library)?;
+            apply_pre_factory_options(library)?;
             // Even failed construction can retire backing asynchronously.
             let _pin = lib.retain_for_callback()?;
             let status =
@@ -225,7 +225,7 @@ impl PluginRuntime {
                     ),
                 }
             })?;
-            configure_before_factory(library)?;
+            apply_pre_factory_options(library)?;
             // SAFETY: Output pointers reference live stack storage and API base is static.
             let status = unsafe {
                 create(
@@ -279,7 +279,7 @@ impl PluginRuntime {
     }
 }
 
-fn configure_before_factory(library: &super::PluginLibrary) -> Result<()> {
+pub(super) fn apply_pre_factory_options(library: &super::PluginLibrary) -> Result<()> {
     let entries = &library.session_options.pre_factory;
     if entries.is_empty() {
         return Ok(());

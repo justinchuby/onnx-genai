@@ -676,6 +676,32 @@ fn shared_context(ordinal: u32) -> Result<Arc<CudaContext>> {
     Ok(context)
 }
 
+/// Fence the selected primary context's legacy stream, then optionally inspect
+/// a live foreign allocation. No compute runtime or graph is constructed.
+pub fn fence_legacy_stream(ordinal: u32, range: Option<(usize, usize)>) -> Result<()> {
+    require(CudaLibrary::Driver).map_err(|error| {
+        EpError::KernelFailed(format!(
+            "CUDA legacy-stream fence requires the CUDA driver: {error}"
+        ))
+    })?;
+    let context = shared_context(ordinal)?;
+    context
+        .bind_to_thread()
+        .map_err(|e| driver_err("bind CUDA primary context for legacy-stream fence", e))?;
+    let _section = capture_gate::synchronizing_section();
+    // CUDA defines a null stream as the bound context's legacy stream here.
+    unsafe { cudarc::driver::result::stream::synchronize(std::ptr::null_mut()) }.map_err(|e| {
+        driver_err(
+            "fence CUDA legacy stream; retire the producer only after completion is proven",
+            e,
+        )
+    })?;
+    if let Some((address, bytes)) = range {
+        validate_bound_foreign_device_range(&context, address as CUdeviceptr, bytes)?;
+    }
+    Ok(())
+}
+
 fn positive_attribute(context: &CudaContext, attribute: CUdevice_attribute) -> Option<u32> {
     context
         .attribute(attribute)
@@ -3080,54 +3106,69 @@ impl CudaRuntime {
     /// Check allocation metadata only; this neither retains the producer nor
     /// orders its work, and must not be used as an import by itself.
     pub(crate) fn validate_foreign_device_range(&self, ptr: CUdeviceptr, len: usize) -> Result<()> {
-        use cudarc::driver::sys as cu;
+        self.bind()?;
+        validate_bound_foreign_device_range(&self.context, ptr, len)
+    }
+}
 
-        if ptr == 0 || len == 0 {
-            return Err(EpError::KernelFailed(
+fn validate_bound_foreign_device_range(
+    context: &CudaContext,
+    ptr: CUdeviceptr,
+    len: usize,
+) -> Result<()> {
+    use cudarc::driver::sys as cu;
+
+    if ptr == 0 || len == 0 {
+        return Err(EpError::KernelFailed(
                 "CUDA foreign buffer requires a non-null pointer and nonzero byte extent; handle empty tensors separately".into(),
             ));
-        }
-        self.bind()?;
-        let mut owner: cu::CUcontext = std::ptr::null_mut();
-        let mut memory_type = 0u32;
-        // These driver queries inspect metadata without dereferencing the address.
-        unsafe {
-            cu::cuPointerGetAttribute(
-                std::ptr::from_mut(&mut owner).cast(),
-                cu::CUpointer_attribute::CU_POINTER_ATTRIBUTE_CONTEXT,
-                ptr,
-            )
-            .result()
-            .map_err(|e| driver_err("query foreign CUDA pointer context; use an allocation from the selected context", e))?;
-            cu::cuPointerGetAttribute(
-                std::ptr::from_mut(&mut memory_type).cast(),
-                cu::CUpointer_attribute::CU_POINTER_ATTRIBUTE_MEMORY_TYPE,
-                ptr,
-            )
-            .result()
-            .map_err(|e| {
-                driver_err(
-                    "query foreign CUDA pointer memory type; use a live device allocation",
-                    e,
-                )
-            })?;
-        }
-        check_foreign_device_range(
-            owner == self.context.cu_ctx(),
-            memory_type == cu::CUmemorytype::CU_MEMORYTYPE_DEVICE as u32,
+    }
+    let mut owner: cu::CUcontext = std::ptr::null_mut();
+    let mut memory_type = 0u32;
+    // These driver queries inspect metadata without dereferencing the address.
+    unsafe {
+        cu::cuPointerGetAttribute(
+            std::ptr::from_mut(&mut owner).cast(),
+            cu::CUpointer_attribute::CU_POINTER_ATTRIBUTE_CONTEXT,
             ptr,
-            len,
-            || {
-                let mut base = 0;
-                let mut size = 0;
-                unsafe { cu::cuMemGetAddressRange_v2(&mut base, &mut size, ptr) }
+        )
+        .result()
+        .map_err(|e| {
+            driver_err(
+                "query foreign CUDA pointer context; use an allocation from the selected context",
+                e,
+            )
+        })?;
+        cu::cuPointerGetAttribute(
+            std::ptr::from_mut(&mut memory_type).cast(),
+            cu::CUpointer_attribute::CU_POINTER_ATTRIBUTE_MEMORY_TYPE,
+            ptr,
+        )
+        .result()
+        .map_err(|e| {
+            driver_err(
+                "query foreign CUDA pointer memory type; use a live device allocation",
+                e,
+            )
+        })?;
+    }
+    check_foreign_device_range(
+        owner == context.cu_ctx(),
+        memory_type == cu::CUmemorytype::CU_MEMORYTYPE_DEVICE as u32,
+        ptr,
+        len,
+        || {
+            let mut base = 0;
+            let mut size = 0;
+            unsafe { cu::cuMemGetAddressRange_v2(&mut base, &mut size, ptr) }
                     .result()
                     .map_err(|e| driver_err("query foreign CUDA allocation extent; use an allocation supported by cuMemGetAddressRange", e))?;
-                Ok((base, size))
-            },
-        )
-    }
+            Ok((base, size))
+        },
+    )
+}
 
+impl CudaRuntime {
     /// Block until all submitted work on the EP's dedicated stream completes.
     ///
     /// Deferred by default (eager decode is made consistent with the captured
