@@ -50,8 +50,27 @@ impl Kernel for ReshapeKernel {
         if data.dtype.byte_size() == 0 || !is_contiguous(data.shape, data.strides) {
             return None;
         }
-        let requested = to_dense_i64(&inputs[1]).ok()?;
-        let shape = resolve_shape(data.shape, &requested, self.allowzero)?;
+        // Fast stack path for contiguous aligned Int64 shape tensors (rank <= 8)
+        // avoids a heap allocation on every Reshape node during decode.
+        let shape_in = &inputs[1];
+        let shape = if shape_in.dtype == onnx_runtime_ir::DataType::Int64
+            && shape_in.is_contiguous()
+            && shape_in.data_ptr::<i64>().is_aligned()
+            && shape_in.numel() <= 8
+            && crate::strided::validate_host_storage::<i64>("Reshape", "shape", shape_in).is_ok()
+        {
+            let n = shape_in.numel();
+            // SAFETY: validated host-accessible contiguous aligned Int64 slice.
+            let requested = if n == 0 {
+                &[][..]
+            } else {
+                unsafe { std::slice::from_raw_parts(shape_in.data_ptr::<i64>(), n) }
+            };
+            resolve_shape(data.shape, requested, self.allowzero)?
+        } else {
+            let requested = to_dense_i64(shape_in).ok()?;
+            resolve_shape(data.shape, &requested, self.allowzero)?
+        };
         Some(vec![ViewOutput {
             input_index: 0,
             // Decline only this alias optimization; normal output construction

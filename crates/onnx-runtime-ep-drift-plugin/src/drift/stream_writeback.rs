@@ -180,6 +180,7 @@ fn recognize(graph: &Graph, add: &Node) -> Option<ClosedReplacement> {
     None
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(super) fn emit(
     builder: &mut Builder,
     original: &Value,
@@ -188,6 +189,7 @@ pub(super) fn emit(
     second_block: Option<&Value>,
     output: Tensor,
     order: i64,
+    gate_slice_fusion: Option<(i32, u32, u32)>,
 ) -> Result<Value> {
     let multiply = if order & 2 == 0 {
         "gate * block"
@@ -204,6 +206,22 @@ pub(super) fn emit(
     } else {
         ""
     };
+    let read_gate = if let Some((gate_slice, divisor_bits, multiplier_bits)) = gate_slice_fusion {
+        format!(
+            r#"
+  float4 gate_vec;
+  {{
+    #pragma clang fp reassociate(off)
+    #pragma clang fp contract(off)
+    float4 divided = args.gates.Read(0, 0, {gate_slice}) / ucl::Reinterpret<uint, float>({divisor_bits}u);
+    float4 sig = 1.0f / (1.0f + exp(-divided));
+    gate_vec = sig * ucl::Reinterpret<uint, float>({multiplier_bits}u);
+  }}
+  float gate = gate_vec[s / slices];"#
+        )
+    } else {
+        "float gate = args.gates.Read(x, y, 0, b)[s / slices];".to_owned()
+    };
     let source = format!(
         r#"
 MAIN_FUNCTION($0) {{
@@ -214,7 +232,7 @@ MAIN_FUNCTION($0) {{
   int x = linear_x % args.output.Width();
   if (b >= args.output.Batch() || y >= args.output.Height() || s >= args.output.Slices()) return;
   int slices = args.block.Slices();
-  float gate = args.gates.Read(x, y, 0, b)[s / slices];
+  {read_gate}
   float4 block = args.block.Read(x, y, s % slices, b);
   {combine}
   float4 original = args.original.Read(x, y, s, b);
@@ -435,6 +453,7 @@ pub(super) struct ProjectionTail {
     pub weights: ValueId,
     pub residual: ValueId,
     pub output: ValueId,
+    pub input_epilogue: Option<(u32, bool)>,
     depth: usize,
     streams: usize,
     dtype: DataType,
@@ -545,6 +564,7 @@ pub(super) fn projection_tail(graph: &Graph, node: &Node) -> Option<ProjectionTa
         weights: *weights,
         residual: *residual,
         output: *output,
+        input_epilogue: None,
         depth,
         streams: flat / width,
         dtype,
@@ -597,7 +617,12 @@ impl ProjectionTail {
             .and_then(|row_bytes| (flat as usize).checked_mul(row_bytes))
             .and_then(|bytes| i32::try_from(bytes / 4).ok())
             .ok_or_else(|| super::invalid("stream projection weights exceed shader extent"))?;
-        if x.shape() != [1, 1, 1, self.depth as i32]
+        let expected_x_depth = if self.input_epilogue.is_some() {
+            self.depth as i32 + 4
+        } else {
+            self.depth as i32
+        };
+        if x.shape() != [1, 1, 1, expected_x_depth]
             || weights.shape() != [1, 1, 1, words]
             || residual.shape() != [1, 1, 1, flat]
             || output.shape() != [1, 1, 1, width]
@@ -606,6 +631,22 @@ impl ProjectionTail {
                 "stream projection layout disagrees with its checked geometry",
             ));
         }
+        let read_x_expr = |idx: &str| match self.input_epilogue {
+            None => format!("float4 x_val = args.x.Read(0, 0, {idx});"),
+            Some((divisor_bits, false)) => format!(
+                "float4 x_val = args.x.Read(0, 0, {idx}) / ucl::Reinterpret<uint, float>({divisor_bits}u);"
+            ),
+            Some((divisor_bits, true)) => format!(
+                r#"float4 x_val;
+    {{
+      #pragma clang fp reassociate(off)
+      #pragma clang fp contract(off)
+      float4 divided = args.x.Read(0, 0, {idx}) / ucl::Reinterpret<uint, float>({divisor_bits}u);
+      float4 sw_gate = 1.0f / (1.0f + exp(-divided));
+      x_val = divided * sw_gate;
+    }}"#
+            ),
+        };
         let product = if self.gate_first {
             "gate * residual"
         } else {
@@ -626,6 +667,7 @@ impl ProjectionTail {
                 &format!("column * {vectors} + index"),
                 true,
             );
+            let read_x = read_x_expr("index");
             format!(
                 r#"
 MAIN_FUNCTION($0) {{
@@ -638,7 +680,8 @@ MAIN_FUNCTION($0) {{
   float4 accum = float4(0.0f);
   for (int index = part * {chunk}; index < min((part + 1) * {chunk}, {vectors}); ++index) {{
     {read_weight}
-    accum += args.x.Read(0, 0, index) * weight;
+    {read_x}
+    accum += x_val * weight;
   }}
   float total = accum.x + accum.y + accum.z + accum.w;
   total += ucl::SubGroupShuffleDown(total, 1u);
@@ -667,7 +710,27 @@ MAIN_FUNCTION($0) {{
         } else {
             let (project, reduction_width) = if self.dtype == DataType::Uint8 {
                 let blocks = self.depth / 32;
-                let dot = crate::packed_matmul::metal_q8_dot(blocks);
+                let dot = if self.input_epilogue.is_some() {
+                    let read_x = read_x_expr("block * 8 + word");
+                    format!(
+                        r#"
+  struct Q8Block {{ half scale; packed_char4 values[8]; }};
+  device const Q8Block* blocks =
+      reinterpret_cast<device const Q8Block*>(args.weights.GetHandle()) + column * {blocks};
+  for (int block = first_block; block < last_block; block += step) {{
+    device const Q8Block& entry = blocks[block];
+    float block_dot = 0.0f;
+    for (int word = 0; word < 8; ++word) {{
+      {read_x}
+      block_dot += dot(x_val, float4(entry.values[word]));
+    }}
+    total = fma(float(entry.scale), block_dot, total);
+  }}
+"#
+                    )
+                } else {
+                    crate::packed_matmul::metal_q8_dot(blocks)
+                };
                 (
                     format!(
                         r#"
@@ -691,13 +754,15 @@ MAIN_FUNCTION($0) {{
                     &format!("column * {vectors} + index"),
                     true,
                 );
+                let read_x = read_x_expr("index");
                 (
                     format!(
                         r#"
   float4 accum = float4(0.0f);
   for (int index = part * {chunk}; index < min((part + 1) * {chunk}, {vectors}); ++index) {{
     {read_weight}
-    accum += args.x.Read(0, 0, index) * weight;
+    {read_x}
+    accum += x_val * weight;
   }}
   partial[local] = accum.x + accum.y + accum.z + accum.w;
 "#

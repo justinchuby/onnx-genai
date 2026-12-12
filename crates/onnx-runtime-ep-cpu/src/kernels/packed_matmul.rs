@@ -309,11 +309,11 @@ impl Kernel for HalfWeightMatMul {
             plan.with_buffers(context.workspace(), |[staged, scratch]| {
                 for (row, out) in staged.chunks_exact_mut(self.width).enumerate() {
                     let activation = x_rows.get(row, scratch)?;
-                    #[cfg(any(
-                        target_arch = "x86",
-                        target_arch = "x86_64",
-                        target_arch = "aarch64"
-                    ))]
+                    #[cfg(target_arch = "aarch64")]
+                    gemv_half_nk_4row_aarch64(
+                        format, activation, w_bits, out, self.depth, self.width,
+                    );
+                    #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
                     super::half_gemv::gemv_half_nk(
                         format, activation, w_bits, out, self.depth, self.width,
                     );
@@ -342,6 +342,236 @@ impl Kernel for HalfWeightMatMul {
             })
         }
     }
+}
+
+#[cfg(target_arch = "aarch64")]
+#[target_feature(enable = "neon")]
+unsafe fn dot_4rows_bf16_neon(a: *const f32, w_base: *const u16, k: usize, out: *mut f32) {
+    use std::arch::aarch64::*;
+    let r0 = w_base;
+    let r1 = unsafe { w_base.add(k) };
+    let r2 = unsafe { w_base.add(k * 2) };
+    let r3 = unsafe { w_base.add(k * 3) };
+    let mut s0 = vdupq_n_f32(0.0);
+    let mut s1 = vdupq_n_f32(0.0);
+    let mut s2 = vdupq_n_f32(0.0);
+    let mut s3 = vdupq_n_f32(0.0);
+    let mut t0 = vdupq_n_f32(0.0);
+    let mut t1 = vdupq_n_f32(0.0);
+    let mut t2 = vdupq_n_f32(0.0);
+    let mut t3 = vdupq_n_f32(0.0);
+    let mut p = 0usize;
+    unsafe {
+        while p + 8 <= k {
+            let a0 = vld1q_f32(a.add(p));
+            let a1 = vld1q_f32(a.add(p + 4));
+            let w0 = vld1q_u16(r0.add(p));
+            let w1 = vld1q_u16(r1.add(p));
+            let w2 = vld1q_u16(r2.add(p));
+            let w3 = vld1q_u16(r3.add(p));
+            s0 = vfmaq_f32(
+                s0,
+                vreinterpretq_f32_u32(vshlq_n_u32::<16>(vmovl_u16(vget_low_u16(w0)))),
+                a0,
+            );
+            t0 = vfmaq_f32(
+                t0,
+                vreinterpretq_f32_u32(vshlq_n_u32::<16>(vmovl_high_u16(w0))),
+                a1,
+            );
+            s1 = vfmaq_f32(
+                s1,
+                vreinterpretq_f32_u32(vshlq_n_u32::<16>(vmovl_u16(vget_low_u16(w1)))),
+                a0,
+            );
+            t1 = vfmaq_f32(
+                t1,
+                vreinterpretq_f32_u32(vshlq_n_u32::<16>(vmovl_high_u16(w1))),
+                a1,
+            );
+            s2 = vfmaq_f32(
+                s2,
+                vreinterpretq_f32_u32(vshlq_n_u32::<16>(vmovl_u16(vget_low_u16(w2)))),
+                a0,
+            );
+            t2 = vfmaq_f32(
+                t2,
+                vreinterpretq_f32_u32(vshlq_n_u32::<16>(vmovl_high_u16(w2))),
+                a1,
+            );
+            s3 = vfmaq_f32(
+                s3,
+                vreinterpretq_f32_u32(vshlq_n_u32::<16>(vmovl_u16(vget_low_u16(w3)))),
+                a0,
+            );
+            t3 = vfmaq_f32(
+                t3,
+                vreinterpretq_f32_u32(vshlq_n_u32::<16>(vmovl_high_u16(w3))),
+                a1,
+            );
+            p += 8;
+        }
+        let v0 = vaddq_f32(s0, t0);
+        let v1 = vaddq_f32(s1, t1);
+        let v2 = vaddq_f32(s2, t2);
+        let v3 = vaddq_f32(s3, t3);
+        let mut sums = [0.0f32; 4];
+        vst1q_f32(
+            sums.as_mut_ptr(),
+            vpaddq_f32(vpaddq_f32(v0, v1), vpaddq_f32(v2, v3)),
+        );
+        while p < k {
+            let av = *a.add(p);
+            sums[0] = f32::from_bits((*r0.add(p) as u32) << 16).mul_add(av, sums[0]);
+            sums[1] = f32::from_bits((*r1.add(p) as u32) << 16).mul_add(av, sums[1]);
+            sums[2] = f32::from_bits((*r2.add(p) as u32) << 16).mul_add(av, sums[2]);
+            sums[3] = f32::from_bits((*r3.add(p) as u32) << 16).mul_add(av, sums[3]);
+            p += 1;
+        }
+        vst1q_f32(out, vld1q_f32(sums.as_ptr()));
+    }
+}
+
+#[cfg(target_arch = "aarch64")]
+#[target_feature(enable = "neon,fp16")]
+unsafe fn dot_4rows_f16_neon(a: *const f32, w_base: *const u16, k: usize, out: *mut f32) {
+    use std::arch::aarch64::*;
+    let r0 = w_base;
+    let r1 = unsafe { w_base.add(k) };
+    let r2 = unsafe { w_base.add(k * 2) };
+    let r3 = unsafe { w_base.add(k * 3) };
+    let mut s0 = vdupq_n_f32(0.0);
+    let mut s1 = vdupq_n_f32(0.0);
+    let mut s2 = vdupq_n_f32(0.0);
+    let mut s3 = vdupq_n_f32(0.0);
+    let mut t0 = vdupq_n_f32(0.0);
+    let mut t1 = vdupq_n_f32(0.0);
+    let mut t2 = vdupq_n_f32(0.0);
+    let mut t3 = vdupq_n_f32(0.0);
+    let mut p = 0usize;
+    unsafe {
+        while p + 8 <= k {
+            let a0 = vld1q_f32(a.add(p));
+            let a1 = vld1q_f32(a.add(p + 4));
+            let w0 = vld1q_u16(r0.add(p));
+            let w1 = vld1q_u16(r1.add(p));
+            let w2 = vld1q_u16(r2.add(p));
+            let w3 = vld1q_u16(r3.add(p));
+            s0 = vfmaq_f32(s0, vcvt_f32_f16(vreinterpret_f16_u16(vget_low_u16(w0))), a0);
+            t0 = vfmaq_f32(
+                t0,
+                vcvt_f32_f16(vreinterpret_f16_u16(vget_high_u16(w0))),
+                a1,
+            );
+            s1 = vfmaq_f32(s1, vcvt_f32_f16(vreinterpret_f16_u16(vget_low_u16(w1))), a0);
+            t1 = vfmaq_f32(
+                t1,
+                vcvt_f32_f16(vreinterpret_f16_u16(vget_high_u16(w1))),
+                a1,
+            );
+            s2 = vfmaq_f32(s2, vcvt_f32_f16(vreinterpret_f16_u16(vget_low_u16(w2))), a0);
+            t2 = vfmaq_f32(
+                t2,
+                vcvt_f32_f16(vreinterpret_f16_u16(vget_high_u16(w2))),
+                a1,
+            );
+            s3 = vfmaq_f32(s3, vcvt_f32_f16(vreinterpret_f16_u16(vget_low_u16(w3))), a0);
+            t3 = vfmaq_f32(
+                t3,
+                vcvt_f32_f16(vreinterpret_f16_u16(vget_high_u16(w3))),
+                a1,
+            );
+            p += 8;
+        }
+        let v0 = vaddq_f32(s0, t0);
+        let v1 = vaddq_f32(s1, t1);
+        let v2 = vaddq_f32(s2, t2);
+        let v3 = vaddq_f32(s3, t3);
+        let mut sums = [0.0f32; 4];
+        vst1q_f32(
+            sums.as_mut_ptr(),
+            vpaddq_f32(vpaddq_f32(v0, v1), vpaddq_f32(v2, v3)),
+        );
+        while p < k {
+            let av = *a.add(p);
+            sums[0] = half::f16::from_bits(*r0.add(p))
+                .to_f32()
+                .mul_add(av, sums[0]);
+            sums[1] = half::f16::from_bits(*r1.add(p))
+                .to_f32()
+                .mul_add(av, sums[1]);
+            sums[2] = half::f16::from_bits(*r2.add(p))
+                .to_f32()
+                .mul_add(av, sums[2]);
+            sums[3] = half::f16::from_bits(*r3.add(p))
+                .to_f32()
+                .mul_add(av, sums[3]);
+            p += 1;
+        }
+        vst1q_f32(out, vld1q_f32(sums.as_ptr()));
+    }
+}
+
+#[cfg(target_arch = "aarch64")]
+fn gemv_half_nk_4row_aarch64(
+    format: HalfFormat,
+    a: &[f32],
+    w_bits: &[u16],
+    out: &mut [f32],
+    k: usize,
+    n: usize,
+) {
+    let use_neon = std::arch::is_aarch64_feature_detected!("neon")
+        && (format == HalfFormat::Bf16 || std::arch::is_aarch64_feature_detected!("fp16"));
+    if !use_neon {
+        super::half_gemv::gemv_half_nk(format, a, w_bits, out, k, n);
+        return;
+    }
+    let compute_chunk = |j0: usize, dst: &mut [f32]| {
+        let full4 = dst.len() / 4 * 4;
+        for local in (0..full4).step_by(4) {
+            let row = j0 + local;
+            // SAFETY: row + 3 < n, w_bits.len() == n * k, and NEON (+FP16 for F16) detected.
+            unsafe {
+                match format {
+                    HalfFormat::Bf16 => dot_4rows_bf16_neon(
+                        a.as_ptr(),
+                        w_bits.as_ptr().add(row * k),
+                        k,
+                        dst.as_mut_ptr().add(local),
+                    ),
+                    HalfFormat::F16 => dot_4rows_f16_neon(
+                        a.as_ptr(),
+                        w_bits.as_ptr().add(row * k),
+                        k,
+                        dst.as_mut_ptr().add(local),
+                    ),
+                }
+            }
+        }
+        for (off, slot) in dst[full4..].iter_mut().enumerate() {
+            let row = j0 + full4 + off;
+            let w_row = &w_bits[row * k..(row + 1) * k];
+            let mut sum = 0.0f32;
+            for (&av, &bits) in a.iter().zip(w_row) {
+                let wv = match format {
+                    HalfFormat::F16 => half::f16::from_bits(bits).to_f32(),
+                    HalfFormat::Bf16 => f32::from_bits((bits as u32) << 16),
+                };
+                sum = wv.mul_add(av, sum);
+            }
+            *slot = sum;
+        }
+    };
+    if k.saturating_mul(n) >= 32 * 1024
+        && let Some(spmd) = crate::decode_spmd::pools()
+    {
+        spmd.dispatch_output_rows_indexed(out, 4, &|_worker, j0, dst| {
+            compute_chunk(j0, dst);
+        });
+        return;
+    }
+    compute_chunk(0, out);
 }
 
 #[cfg(test)]

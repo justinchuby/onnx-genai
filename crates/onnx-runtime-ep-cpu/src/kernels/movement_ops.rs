@@ -38,6 +38,101 @@ pub(super) fn copy_shape_only(op: &str, input: &TensorView, output: &mut TensorM
         )));
     }
     if !input.dtype.is_sub_byte() {
+        let elem_bytes = input.dtype.byte_size();
+        let total_bytes = len.checked_mul(elem_bytes).ok_or_else(|| {
+            EpError::KernelFailed(format!("{op}: byte size overflows for {len} elements"))
+        })?;
+        // Fast zero-allocation copy when output is contiguous and disjoint from input:
+        // handles both contiguous input (single memcpy) and trailing-contiguous strided
+        // inputs (e.g. Transpose -> Reshape) via inner-row memcpy without a heap buffer.
+        if total_bytes == 0 {
+            return Ok(());
+        }
+        if output.is_contiguous()
+            && input.validate().is_ok()
+            && output.validate().is_ok()
+            && input.device.is_host_accessible()
+            && output.device.is_host_accessible()
+        {
+            if input.is_contiguous() {
+                let in_start = input.data_ptr::<u8>() as usize;
+                let in_end = in_start.saturating_add(total_bytes);
+                let out_start = output.data_ptr_mut::<u8>() as usize;
+                let out_end = out_start.saturating_add(total_bytes);
+                if !(out_start < in_end && in_start < out_end) {
+                    // SAFETY: validated disjoint contiguous host buffers of `total_bytes`.
+                    unsafe {
+                        std::ptr::copy_nonoverlapping(
+                            input.data_ptr::<u8>(),
+                            output.data_ptr_mut::<u8>(),
+                            total_bytes,
+                        );
+                    }
+                    return Ok(());
+                }
+            } else if let Some(&last_dim) = input.shape.last()
+                && input.strides.last() == Some(&1)
+                && last_dim > 0
+                && input.strides.iter().all(|&s| s >= 0)
+            {
+                let rank = input.shape.len();
+                let mut max_elem: usize = 0;
+                let mut overflow = false;
+                for (&dim, &stride) in input.shape.iter().zip(input.strides.iter()) {
+                    if let Some(span) = dim
+                        .saturating_sub(1)
+                        .checked_mul(stride as usize)
+                        .and_then(|s| max_elem.checked_add(s))
+                    {
+                        max_elem = span;
+                    } else {
+                        overflow = true;
+                        break;
+                    }
+                }
+                if !overflow
+                    && let Some(in_span) = max_elem
+                        .checked_add(1)
+                        .and_then(|e| e.checked_mul(elem_bytes))
+                {
+                    let in_start = input.data_ptr::<u8>() as usize;
+                    let in_end = in_start.saturating_add(in_span);
+                    let out_start = output.data_ptr_mut::<u8>() as usize;
+                    let out_end = out_start.saturating_add(total_bytes);
+                    if !(out_start < in_end && in_start < out_end) {
+                        let inner_bytes = last_dim * elem_bytes;
+                        let outer_rows = len / last_dim;
+                        let mut idx = [0usize; 16];
+                        if rank <= 16 {
+                            let src_base = input.data_ptr::<u8>();
+                            let dst_base = output.data_ptr_mut::<u8>();
+                            for r in 0..outer_rows {
+                                let mut elem_off = 0usize;
+                                for d in 0..rank - 1 {
+                                    elem_off += idx[d] * input.strides[d] as usize;
+                                }
+                                // SAFETY: disjoint validated host buffers; trailing axis has stride 1.
+                                unsafe {
+                                    std::ptr::copy_nonoverlapping(
+                                        src_base.add(elem_off * elem_bytes),
+                                        dst_base.add(r * inner_bytes),
+                                        inner_bytes,
+                                    );
+                                }
+                                for d in (0..rank - 1).rev() {
+                                    idx[d] += 1;
+                                    if idx[d] < input.shape[d] {
+                                        break;
+                                    }
+                                    idx[d] = 0;
+                                }
+                            }
+                            return Ok(());
+                        }
+                    }
+                }
+            }
+        }
         let bytes = to_dense_bytes(input)?;
         return write_dense_bytes(output, &bytes);
     }

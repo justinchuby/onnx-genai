@@ -761,6 +761,28 @@ fn binary_broadcast_contiguous(op: BinOp, inputs: &[TensorView], output: &mut Te
             }
             return true;
         }
+        (DenseOperand::Repeat(rep), DenseOperand::RowBroadcast { rows, inner })
+        | (DenseOperand::RowBroadcast { rows, inner }, DenseOperand::Repeat(rep))
+            if rep == inner && rows.checked_mul(inner) == Some(n) =>
+        {
+            let lhs_is_row = matches!(lhs_kind, DenseOperand::RowBroadcast { .. });
+            match output.dtype {
+                DataType::Float32 => binary_outer_broadcast_typed::<f32>(
+                    op, inputs, output, n, rows, inner, lhs_is_row,
+                ),
+                DataType::Float64 => binary_outer_broadcast_typed::<f64>(
+                    op, inputs, output, n, rows, inner, lhs_is_row,
+                ),
+                DataType::Float16 => binary_outer_broadcast_typed::<half::f16>(
+                    op, inputs, output, n, rows, inner, lhs_is_row,
+                ),
+                DataType::BFloat16 => binary_outer_broadcast_typed::<half::bf16>(
+                    op, inputs, output, n, rows, inner, lhs_is_row,
+                ),
+                _ => return false,
+            }
+            return true;
+        }
         (DenseOperand::RowBroadcast { .. }, _) | (_, DenseOperand::RowBroadcast { .. }) => {
             return false;
         }
@@ -784,6 +806,47 @@ fn kind_len(kind: DenseOperand, n: usize) -> usize {
         DenseOperand::Repeat(m) => m,
         DenseOperand::RowBroadcast { rows, .. } => rows,
     }
+}
+
+fn binary_outer_broadcast_typed<T: NumericElem>(
+    op: BinOp,
+    inputs: &[TensorView],
+    output: &mut TensorMut,
+    n: usize,
+    rows: usize,
+    inner: usize,
+    lhs_is_row: bool,
+) {
+    if n == 0 || inner == 0 {
+        return;
+    }
+    let (lhs_len, rhs_len) = if lhs_is_row {
+        (rows, inner)
+    } else {
+        (inner, rows)
+    };
+    // SAFETY: caller proved contiguous shapes matching `lhs_len`/`rhs_len`,
+    // contiguous output of `n = rows * inner` `T`s, matching dtypes, and no aliasing.
+    let lhs = unsafe { std::slice::from_raw_parts(inputs[0].data_ptr::<T>(), lhs_len) };
+    let rhs = unsafe { std::slice::from_raw_parts(inputs[1].data_ptr::<T>(), rhs_len) };
+    let out = unsafe { std::slice::from_raw_parts_mut(output.data_ptr_mut::<T>(), n) };
+    dispatch_binop!(op, fold => {
+        if lhs_is_row {
+            for (r, out_chunk) in out.chunks_exact_mut(inner).enumerate() {
+                let a = lhs[r].to_acc();
+                for (dst, &b) in out_chunk.iter_mut().zip(rhs) {
+                    *dst = T::from_acc(fold(a, b.to_acc()));
+                }
+            }
+        } else {
+            for (r, out_chunk) in out.chunks_exact_mut(inner).enumerate() {
+                let b = rhs[r].to_acc();
+                for (dst, &a) in out_chunk.iter_mut().zip(lhs) {
+                    *dst = T::from_acc(fold(a.to_acc(), b));
+                }
+            }
+        }
+    });
 }
 
 fn binary_row_broadcast_typed<T: NumericElem>(
@@ -2210,6 +2273,36 @@ mod dense_broadcast_equivalence_tests {
                 DataType::Float32,
             );
             assert_eq!(fast_rev, slow_rev, "lhs RowBroadcast {:?}", op.name());
+        }
+    }
+
+    #[test]
+    fn outer_product_repeat_and_row_broadcast_match_strided_bitwise() {
+        let vec_vals: Vec<f32> = (0..16).map(|i| (i as f32 - 7.5) * 0.25).collect();
+        let row_vals = [0.5f32, -1.25, 2.0, 0.125];
+        let v = Owned::f32(&[1, 1, 1, 16], &vec_vals);
+        let r = Owned::f32(&[1, 1, 4, 1], &row_vals);
+        let out_shape = [1, 1, 4, 16];
+        for op in [BinOp::Sub, BinOp::Mul, BinOp::Div] {
+            let fast = run(op, &v, &r, &out_shape, DataType::Float32);
+            let slow = run(
+                op,
+                &strided_f32(&[1, 1, 1, 16], &vec_vals),
+                &r,
+                &out_shape,
+                DataType::Float32,
+            );
+            assert_eq!(fast, slow, "Repeat x RowBroadcast {:?}", op.name());
+
+            let fast_rev = run(op, &r, &v, &out_shape, DataType::Float32);
+            let slow_rev = run(
+                op,
+                &r,
+                &strided_f32(&[1, 1, 1, 16], &vec_vals),
+                &out_shape,
+                DataType::Float32,
+            );
+            assert_eq!(fast_rev, slow_rev, "RowBroadcast x Repeat {:?}", op.name());
         }
     }
 
