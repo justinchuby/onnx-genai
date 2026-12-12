@@ -51,6 +51,8 @@ mod paged_gqa;
 mod parameter_bindings;
 mod prefix_window;
 mod request_bindings;
+#[cfg(test)]
+mod resident;
 pub(crate) mod sequence_state;
 pub use fixed_capacity_import::FixedCapacityHostDecoder;
 pub(crate) use parameter_bindings::{

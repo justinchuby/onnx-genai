@@ -25,7 +25,7 @@ static OrtStatus *stream_flush(OrtSyncStreamImpl *stream) {
     *pending += 1;
     return NULL;
 }
-static bool stream_aware(const OrtEpFactory *factory) { return mode == 4; }
+static bool stream_aware(const OrtEpFactory *factory) { return mode == 4 || mode == 5; }
 static OrtStatus *create_stream(OrtEpFactory *factory, const OrtMemoryDevice *device,
                                 const OrtKeyValuePairs *options, OrtSyncStreamImpl **out) {
     struct ResidentStream *stream = calloc(1, sizeof(*stream));
@@ -61,7 +61,7 @@ static OrtStatus *create_state(OrtNodeComputeInfo *info, OrtNodeComputeContext *
 }
 
 static OrtStatus *compute(OrtNodeComputeInfo *info, void *state, OrtKernelContext *context) {
-    if (mode == 4) {
+    if (mode == 4 || mode == 5) {
         const OrtValue *input;
         const void *seed;
         OrtValue *output;
@@ -70,12 +70,19 @@ static OrtStatus *compute(OrtNodeComputeInfo *info, void *state, OrtKernelContex
         CHECK(api->KernelContext_GetInput(context, 0, &input));
         CHECK(api->GetTensorData(input, &seed));
         CHECK(api->KernelContext_GetGPUComputeStream(context, &stream));
-        if (!stream || copies != 1 || *(const float *)seed != (resident_calls ? 8.f : 7.f))
+        if (!stream || (mode == 4 && (copies != 1 || *(const float *)seed != (resident_calls ? 8.f : 7.f))))
             return api->CreateStatus(ORT_FAIL, "fixture expected a single upload and a completed resident seed");
+        if (mode == 5 && copies != resident_calls + 1)
+            return api->CreateStatus(ORT_FAIL, "expected one seed upload and one logits readback per completed invocation");
         CHECK(api->KernelContext_GetOutput(context, 0, shape, 1, &output));
         CHECK(api->GetTensorMutableData(output, &value));
         *(float *)value = *(const float *)seed;
         ((struct ResidentStream *)stream)->pending = value;
+        if (mode == 5) {
+            CHECK(api->KernelContext_GetOutput(context, 1, shape, 1, &output));
+            CHECK(api->GetTensorMutableData(output, &value));
+            *(float *)value = *(const float *)seed;
+        }
         ++resident_calls;
         return NULL;
     }
@@ -252,8 +259,10 @@ static bool can_copy(const OrtDataTransferImpl *transfer, const OrtMemoryDevice 
                      const OrtMemoryDevice *dst) { return true; }
 static OrtStatus *copy(OrtDataTransferImpl *transfer, const OrtValue **src, OrtValue **dst,
                        OrtSyncStream **streams, size_t count) {
-    if (count != 1 || (mode == 4 ? !streams || !*streams || copies : streams != NULL))
+    if (count != 1 || (mode == 4 ? !streams || !*streams || copies : mode != 5 && streams != NULL))
         return api->CreateStatus(ORT_FAIL, "expected one synchronous boundary copy");
+    if (mode == 5 && ((copies == 0) != (streams && *streams)))
+        return api->CreateStatus(ORT_FAIL, "expected streamed seed upload followed by synchronous logits readbacks");
     const void *from;
     void *to;
     CHECK(api->GetTensorData(src[0], &from));
@@ -289,7 +298,8 @@ OrtStatus *CreateEpFactories(const char *name, const OrtApiBase *base,
     api = base->GetApi(ORT_API_VERSION);
     mode = name && !strcmp(name, "whole") ? 1 : name && !strcmp(name, "partial") ? 2 :
            name && !strcmp(name, "initializer") ? 3 :
-           name && !strcmp(name, "resident") ? 4 : 0;
+           name && !strcmp(name, "resident") ? 4 :
+           name && !strcmp(name, "resident-mixed") ? 5 : 0;
     copies = 0;
     *count = capacity ? 1 : 0;
     if (capacity)
