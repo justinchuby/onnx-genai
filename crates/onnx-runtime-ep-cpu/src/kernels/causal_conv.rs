@@ -538,6 +538,54 @@ mod tests {
         assert!(CausalConvWithStateFactory.create(&node, &[]).is_err());
     }
 
+    #[test]
+    #[ignore = "requires a fresh process with Rayon>1 and persistent decode workers"]
+    fn single_step_spmd_writes_direct_output_and_present_state() {
+        assert!(
+            rayon::current_num_threads() > 1,
+            "set RAYON_NUM_THREADS=2 before running this exact test"
+        );
+        let spmd = crate::decode_spmd::pools().expect(
+            "set ONNX_GENAI_CPU_DECODE_THREADS=2 and ONNX_GENAI_CPU_DECODE_PERSISTENT_POOL=1",
+        );
+        struct StopPools;
+        impl Drop for StopPools {
+            fn drop(&mut self) {
+                crate::decode_spmd::shutdown_pools();
+            }
+        }
+        let _stop_pools = StopPools;
+        let channels = 259;
+        let x_values: Vec<_> = (0..channels).map(|c| 0.25 + c as f32 / 1024.0).collect();
+        let x = Owned::f32(&[1, channels, 1], &x_values);
+        let weight = Owned::f32(&[channels, 1, 3], &[0.1, 0.2, 0.3].repeat(channels));
+        let bias = Owned::f32(&[channels], &vec![0.05; channels]);
+        let state = Owned::f32(&[1, channels, 2], &[1.0, 2.0].repeat(channels));
+        let preactivation: Vec<_> = x_values.iter().map(|&x| 0.55 + 0.3 * x).collect();
+        let expected_present: Vec<_> = x_values.iter().flat_map(|&x| [2.0, x]).collect();
+        for silu in [false, true] {
+            let mut y = Owned::f32(&[1, channels, 1], &vec![f32::NAN; channels]);
+            let mut present = Owned::f32(&[1, channels, 2], &vec![f32::NAN; channels * 2]);
+            let before = spmd.counters().dispatches;
+            kernel(silu)
+                .execute(
+                    &[x.view(), weight.view(), bias.view(), state.view()],
+                    &mut [y.view_mut(), present.view_mut()],
+                )
+                .unwrap();
+            assert!(
+                spmd.counters().dispatches > before,
+                "run this exact test alone with active persistent decode workers"
+            );
+            let mut expected = preactivation.clone();
+            if silu {
+                silu_f32_slice(&preactivation, &mut expected);
+            }
+            assert_close(&y.to_f32(), &expected, "SPMD direct output");
+            assert_eq!(present.to_f32(), expected_present);
+        }
+    }
+
     /// Persistent DeviceIoBindings may bind an input buffer onto an output
     /// buffer, so the direct-write decode path must stay correct when `y`
     /// aliases `x` or `present_state` aliases `past_state`. Both aliased runs
