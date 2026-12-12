@@ -39,7 +39,9 @@ typedef struct NxrtResidentKvApiV1 {
    * open binds the exact positive row count. 1: proved, 0: unsupported,
    * -1: invalid or failed. */
   int32_t (*describe_reader)(const NxrtResidentKvReaderV1*);
-  /* 1: opened, 0: unsupported binding, -1: invalid or failed. */
+  /* Verify the exact producer ports are stateless and the exact reader
+   * bindings are read-only before opening. Native will not run the bodies
+   * before this proof. 1: opened, 0: unsupported, -1: invalid or failed. */
   int32_t (*open)(const NxrtResidentKvBindingV1*, void** pair);
   void (*close)(void* pair);
   /* Both values MUST be the live outputs of the negotiated producer ports.

@@ -1,6 +1,6 @@
 use std::{ffi::c_void, mem::size_of, ptr, rc::Rc, sync::Arc};
 
-use onnx_runtime_ir::{DataType, Graph, ValueId, checked_expected_bytes};
+use onnx_runtime_ir::{DataType, Graph, ValueId, as_static_shape, checked_expected_bytes};
 
 use super::{
     ort_api,
@@ -10,12 +10,62 @@ use crate::abi::{
     PluginCompiledKernel, PluginExecutionPlan, PluginLibrary,
     device::{
         IntervalFixtureInput, IntervalFixtureUnbind, fixture_is_quarantined,
-        fp16_fixture_same_device, fp16_prefix_reader_rows, kernel_error,
+        fp16_fixture_same_device, fp16_prefix_reader_layout, kernel_error,
         read_interval_fixture_inputs, with_fp16_prefix_producer,
     },
     resident_kv::{self, Api, Binding, Reader},
 };
 use crate::{error::Result, provider::ExecutionProvider};
+
+// Cold compilation is proportional to admitted steps, never to cache capacity.
+const MAX_STATIC_READERS: usize = 16;
+
+#[derive(Clone, Copy)]
+struct PrefixSchedule {
+    steps: usize,
+    append_rows: usize,
+}
+
+impl PrefixSchedule {
+    fn admit(
+        capacity: usize,
+        append_rows: usize,
+        through_rows: usize,
+        supplied: usize,
+    ) -> Result<Option<Self>> {
+        if through_rows == 0 || through_rows > capacity {
+            return Err(kernel_error(format!(
+                "resident KV run requests {through_rows} rows; choose a positive whole-run limit within cache capacity {capacity}"
+            )));
+        }
+        let steps = through_rows / append_rows;
+        if !through_rows.is_multiple_of(append_rows)
+            || steps > MAX_STATIC_READERS
+            || supplied < steps
+        {
+            return Ok(None);
+        }
+        if supplied != steps {
+            return Err(kernel_error(format!(
+                "resident KV run requires exactly {steps} reader graphs through row {through_rows}; got {supplied}"
+            )));
+        }
+        Ok(Some(Self { steps, append_rows }))
+    }
+
+    fn covers(self, rows: &[i32]) -> Result<bool> {
+        if rows.windows(2).any(|pair| pair[0] >= pair[1]) {
+            return Err(kernel_error(
+                "resident KV reader graph prefix lengths must be unique and in increasing order",
+            ));
+        }
+        Ok(rows
+            .iter()
+            .copied()
+            .map(|n| n as usize)
+            .eq((1..=self.steps).map(|step| step * self.append_rows)))
+    }
+}
 
 /// An opt-in, thread-confined FP16 K/V pair bound to exact compiled graphs.
 pub struct PluginResidentKv {
@@ -38,20 +88,20 @@ impl GraphUpdates {
         plan: AppendPlan,
         library: &PluginLibrary,
         host: Arc<dyn ExecutionProvider>,
-    ) -> Result<Self> {
+    ) -> Result<Option<Self>> {
         let compile = |update: &Graph| {
-            PluginExecutionPlan::compile_tensor_body(
-                update,
-                None,
-                library,
-                None,
-                "FP16 resident update producer",
-                Arc::clone(&host),
-            )
-            .map(|(_, kernel)| kernel)
+            PluginExecutionPlan::compile_resident_body(update, library, Arc::clone(&host))
         };
-        let producers = [compile(&plan.updates[0])?, compile(&plan.updates[1])?];
-        Ok(Self { plan, producers })
+        let Some((_, key)) = compile(&plan.updates[0])? else {
+            return Ok(None);
+        };
+        let Some((_, value)) = compile(&plan.updates[1])? else {
+            return Ok(None);
+        };
+        Ok(Some(Self {
+            plan,
+            producers: [key, value],
+        }))
     }
 }
 
@@ -74,33 +124,63 @@ impl Drop for Lease {
 }
 
 impl PluginResidentKv {
-    /// Binds a canonical terminal paired append and one reader per supported
-    /// prefix shape. `None` leaves ordinary plugin dispatch available.
+    /// Binds a canonical terminal paired append and exact readers for the
+    /// entire requested run, through `through_rows` inclusive. Pass the
+    /// whole decoder run's limit, not an optimistic prefix of that limit.
+    /// At most 16 reader graphs are compiled. On `Ok(None)` select ordinary
+    /// execution for the whole run before any resident mutation.
     pub fn compile(
         append: &Graph,
         readers: &[&Graph],
+        through_rows: usize,
         library: &PluginLibrary,
         host: Arc<dyn ExecutionProvider>,
     ) -> Result<Option<Self>> {
-        if !library.device_execution || readers.is_empty() {
+        append.validate().map_err(|errors| {
+            kernel_error(format!(
+                "resident KV append graph is invalid: {errors:?}; repair its graph metadata before choosing an execution route"
+            ))
+        })?;
+        let Some(plan) = recognize(append, DataType::Float16) else {
+            return Ok(None);
+        };
+        let [_, heads, capacity, width] = plan.shape;
+        let Some(schedule) =
+            PrefixSchedule::admit(capacity, plan.rows, through_rows, readers.len())?
+        else {
+            return Ok(None);
+        };
+        if !library.device_execution {
             return Ok(None);
         }
         let Some(api) = resident_kv::load(&library.image)? else {
             return Ok(None);
         };
-        let Some(plan) = recognize(append, DataType::Float16) else {
-            return Ok(None);
-        };
-        let graph = GraphUpdates::compile(plan, library, Arc::clone(&host))?;
-        let [_, heads, capacity, width] = graph.plan.shape;
         let physical = [heads, capacity, width].map(i32::try_from);
         let [Ok(heads), Ok(capacity), Ok(width)] = physical else {
             return Err(kernel_error(
                 "resident KV geometry exceeds the v1 descriptor limits; use ordinary buffers",
             ));
         };
-        let mut compiled_readers = Vec::with_capacity(readers.len());
-        for reader in readers {
+        let physical = [heads, capacity, width];
+        let mut compiled_readers = Vec::with_capacity(schedule.steps);
+        let mut lengths = Vec::with_capacity(schedule.steps);
+        for (index, reader) in readers.iter().enumerate() {
+            reader.validate().map_err(|errors| {
+                kernel_error(format!(
+                    "resident KV reader graph {index} is invalid: {errors:?}; repair its graph metadata before choosing an execution route"
+                ))
+            })?;
+            if reader.inputs.iter().chain(&reader.outputs).any(|&id| {
+                !reader.value_shape_is_known(id)
+                    || reader
+                        .value(id)
+                        .tensor_shape()
+                        .and_then(|dims| as_static_shape(dims))
+                        .is_none()
+            }) {
+                return Ok(None);
+            }
             let Some((_, kernel)) = PluginExecutionPlan::compile_resident_reader(
                 reader,
                 library,
@@ -110,18 +190,67 @@ impl PluginResidentKv {
             else {
                 return Ok(None);
             };
+            lengths.push(fp16_prefix_reader_layout(&kernel.shared, physical)?.0);
             compiled_readers.push(kernel);
         }
+        if !schedule.covers(&lengths)? {
+            return Ok(None);
+        }
+        let Some(graph) = GraphUpdates::compile(plan, library, Arc::clone(&host))? else {
+            return Ok(None);
+        };
         Self::open(
             &graph,
             &compiled_readers.iter().collect::<Vec<_>>(),
-            [heads, capacity, width],
+            physical,
         )
     }
 
-    /// Runs the original bound producers and commits both K/V updates or neither.
-    /// `Ok(false)` means the provider did not submit a write.
-    pub fn append(
+    /// Preflights the exact next reader before submitting either write. A
+    /// declined submission returns an error with the existing prefix intact;
+    /// it does not switch execution modes. After an unproven submission,
+    /// neither this pair nor its cache may be reused.
+    pub fn step(
+        &mut self,
+        position: (ValueId, &[i64]),
+        sources: [(ValueId, &[u8]); 2],
+        mask: &[u8],
+        query: &[u8],
+    ) -> Result<Vec<u8>> {
+        let current = self.committed_rows()?;
+        let index = current as usize / self.graph.plan.rows;
+        let reader = self.readers.get(index).cloned().ok_or_else(|| {
+            kernel_error("resident KV run exhausted its admitted prefix lengths; start a new run using ordinary execution for a longer horizon")
+        })?;
+        let (rows, query_bytes) = fp16_prefix_reader_layout(&reader.shared, self.physical)?;
+        if usize::try_from(rows) != Ok(mask.len()) || query.len() != query_bytes {
+            return Err(kernel_error(format!(
+                "resident KV step at prefix {rows} expects {rows} visibility bytes and {query_bytes} query bytes; got {} and {}",
+                mask.len(),
+                query.len()
+            )));
+        }
+        if !self.append(position, sources)? {
+            return Err(kernel_error(
+                "resident KV provider declined before submitting the append; retry the same step after addressing the provider diagnostic",
+            ));
+        }
+        let result = self.attend(&reader, mask, query);
+        if result.is_err() {
+            // The write committed. Do not skip this failed read and advance
+            // the decoder again, even if the read failed before dispatch.
+            self.committed = None;
+        }
+        result
+    }
+
+    fn committed_rows(&self) -> Result<i32> {
+        self.committed.ok_or_else(|| {
+            kernel_error("resident KV pair is unavailable; restart the run rather than reusing either backing cache")
+        })
+    }
+
+    fn append(
         &mut self,
         position: (ValueId, &[i64]),
         sources: [(ValueId, &[u8]); 2],
@@ -129,8 +258,8 @@ impl PluginResidentKv {
         self.append_with(position, sources, || Ok(()))
     }
 
-    /// Runs a bound reader over exactly the committed prefix, returning only Y.
-    pub fn read(&mut self, reader_index: usize, mask: &[u8], query: &[u8]) -> Result<Vec<u8>> {
+    #[cfg(test)]
+    fn read(&mut self, reader_index: usize, mask: &[u8], query: &[u8]) -> Result<Vec<u8>> {
         let reader = self.readers.get(reader_index).cloned().ok_or_else(|| {
             kernel_error(format!(
                 "resident KV reader index {reader_index} is not registered"
@@ -171,8 +300,8 @@ impl PluginResidentKv {
         let specs = readers
             .iter()
             .map(|reader| {
-                fp16_prefix_reader_rows(&reader.shared, physical)
-                    .map(|rows| Reader::prefix(reader.shared.info, rows))
+                fp16_prefix_reader_layout(&reader.shared, physical)
+                    .map(|(rows, _)| Reader::prefix(reader.shared.info, rows))
             })
             .collect::<Result<Vec<_>>>()?;
         let binding = Binding {
@@ -213,9 +342,7 @@ impl PluginResidentKv {
         sources: [(ValueId, &[u8]); 2],
         before_append: impl FnOnce() -> Result<()>,
     ) -> Result<bool> {
-        let committed = self
-            .committed
-            .ok_or_else(|| kernel_error("the FP16 resident pair is quarantined"))?;
+        let committed = self.committed_rows()?;
         let [heads, capacity, width] = self.physical;
         let plan = &self.graph.plan;
         if sources.each_ref().map(|source| source.0) != plan.sources {
@@ -337,7 +464,7 @@ impl PluginResidentKv {
             .readers
             .iter()
             .any(|reader| std::sync::Arc::ptr_eq(&reader.shared, &attention.shared))
-            || usize::try_from(fp16_prefix_reader_rows(&attention.shared, self.physical)?)
+            || usize::try_from(fp16_prefix_reader_layout(&attention.shared, self.physical)?.0)
                 != Ok(mask.len())
         {
             return Err(kernel_error(format!(
@@ -392,6 +519,23 @@ mod tests {
     use std::path::Path;
 
     #[test]
+    fn resident_schedule_declines_uncovered_runs_and_rejects_invalid_metadata() {
+        assert!(
+            PrefixSchedule::admit(4096, 1, 4096, 4096)
+                .unwrap()
+                .is_none()
+        );
+        assert!(PrefixSchedule::admit(4096, 2, 3, 2).unwrap().is_none());
+        assert!(PrefixSchedule::admit(4096, 2, 6, 2).unwrap().is_none());
+        assert!(PrefixSchedule::admit(4, 1, 5, 5).is_err());
+        assert!(PrefixSchedule::admit(4, 1, 2, 3).is_err());
+        let schedule = PrefixSchedule::admit(4096, 2, 6, 3).unwrap().unwrap();
+        assert!(schedule.covers(&[2, 4, 6]).unwrap());
+        assert!(!schedule.covers(&[2, 5, 6]).unwrap());
+        assert!(schedule.covers(&[2, 2, 6]).is_err());
+    }
+
+    #[test]
     #[ignore = "requires NXRT_MLX_PLUGIN_PATH, device tensors and real Metal"]
     fn mlx_native_fp16_whole_prefix_attention() {
         registered_metal_lifecycle(false);
@@ -415,7 +559,7 @@ mod tests {
         assert!(resident_kv::load(&library.image).unwrap().is_none());
         let graph = paired_scatter_graph(DataType::Float16, [2, 4, 128]);
         assert!(
-            Prefix::compile(&graph, &[&graph], &library, interval_fixture_provider())
+            Prefix::compile(&graph, &[&graph], 1, &library, interval_fixture_provider())
                 .unwrap()
                 .is_none()
         );
@@ -437,16 +581,69 @@ mod tests {
         let (reader_two, _) = attention_reader(&library, [HEADS, 2, WIDTH]);
         let readers = [&reader_one, &reader_two];
         let mut graph = paired_scatter_graph(DataType::Float16, [HEADS, 4, WIDTH]);
-        let mut prefix = Prefix::compile(&graph, &readers, &library, interval_fixture_provider())
-            .unwrap()
-            .expect("use an opt-in registered FP16 pair");
+        let mut prefix =
+            Prefix::compile(&graph, &readers, 2, &library, interval_fixture_provider())
+                .unwrap()
+                .expect("use an opt-in registered FP16 pair");
         let complete = prefix.graph.clone();
         let first_reader = prefix.readers[0].clone();
         let second_reader = prefix.readers[1].clone();
+        let long = paired_scatter_graph(DataType::Float16, [HEADS, 4096, WIDTH]);
+        assert!(
+            Prefix::compile(
+                &long,
+                &vec![&reader_one; 4096],
+                4096,
+                &library,
+                interval_fixture_provider()
+            )
+            .unwrap()
+            .is_none()
+        );
+        let (reader_three, _) = attention_reader(&library, [HEADS, 3, WIDTH]);
+        let mut dynamic = reader_two.clone();
+        dynamic.mark_value_shape_unknown(dynamic.inputs[0]);
+        assert!(
+            Prefix::compile(
+                &graph,
+                &[&reader_one, &dynamic],
+                2,
+                &library,
+                interval_fixture_provider()
+            )
+            .unwrap()
+            .is_none()
+        );
+        let mut malformed = reader_two.clone();
+        malformed.remove_node(NodeId(3));
+        assert!(matches!(Prefix::compile(
+            &graph, &[&reader_one, &malformed], 2, &library, interval_fixture_provider()
+        ), Err(error) if error.to_string().contains("reader graph 1 is invalid")));
+        assert!(
+            Prefix::compile(
+                &graph,
+                &[&reader_one, &reader_three],
+                2,
+                &library,
+                interval_fixture_provider()
+            )
+            .unwrap()
+            .is_none()
+        );
+        assert!(
+            Prefix::compile(
+                &graph,
+                &[&reader_one, &reader_one],
+                2,
+                &library,
+                interval_fixture_provider()
+            )
+            .is_err()
+        );
         let key_shape = graph.node(NodeId(3)).inputs[1];
         graph.replace_input(NodeId(7), 1, key_shape);
         assert!(
-            Prefix::compile(&graph, &readers, &library, interval_fixture_provider())
+            Prefix::compile(&graph, &readers, 2, &library, interval_fixture_provider())
                 .unwrap()
                 .is_none()
         );
@@ -498,8 +695,7 @@ mod tests {
             );
             assert!(handles.iter().all(|handle| handle.is_null()));
         };
-        let check_replay = |prefix: &mut Prefix, reader_index, mask: &[u8]| {
-            let bytes = prefix.read(reader_index, mask, &query).unwrap();
+        let check_replay = |bytes: Vec<u8>, mask: &[u8]| {
             assert_eq!(bytes.len(), QUERY_HEADS * WIDTH * 4);
             let read_f32 = |bytes: &[u8], lane: usize| {
                 f32::from_ne_bytes(bytes[4 * lane..4 * lane + 4].try_into().unwrap())
@@ -584,8 +780,18 @@ mod tests {
                 .append((position, &[0]), [first_sources[1], first_sources[0]])
                 .is_err()
         );
-        assert!(prefix.append((position, &[0]), first_sources).unwrap());
-        check_replay(&mut prefix, 0, &[1]);
+        assert!(
+            prefix
+                .step((position, &[0]), first_sources, &[1], &query[..4])
+                .is_err()
+        );
+        assert_eq!(prefix.committed, Some(0));
+        check_replay(
+            prefix
+                .step((position, &[0]), first_sources, &[1], &query)
+                .unwrap(),
+            &[1],
+        );
         reject_provider_scope(&prefix, 2);
         {
             let pinned = prefix.acquire(&first_reader, 1).unwrap();
@@ -601,13 +807,32 @@ mod tests {
         }
         let short = [second_sources[0], (ports[1], &second[..8])];
         assert!(prefix.append((position, &[1]), short).is_err());
-        check_replay(&mut prefix, 0, &[1]);
-        assert!(prefix.append((position, &[1]), second_sources).unwrap());
+        check_replay(prefix.read(0, &[1], &query).unwrap(), &[1]);
+        assert!(
+            prefix
+                .step((position, &[1]), second_sources, &[1], &query)
+                .is_err()
+        );
+        assert_eq!(prefix.committed, Some(1));
+        check_replay(
+            prefix
+                .step((position, &[1]), second_sources, &[1, 1], &query)
+                .unwrap(),
+            &[1, 1],
+        );
         reject_provider_scope(&prefix, 1);
         reject_provider_scope(&prefix, 4);
         for mask in [[1, 1], [1, 0], [0, 1], [0, 0], [1, 1]] {
-            check_replay(&mut prefix, 1, &mask);
+            check_replay(prefix.read(1, &mask, &query).unwrap(), &mask);
         }
+        assert!(
+            prefix
+                .step((position, &[2]), second_sources, &[1, 1, 1], &query)
+                .unwrap_err()
+                .to_string()
+                .contains("exhausted")
+        );
+        assert_eq!(prefix.committed, Some(2));
 
         let (_, foreign_reader) = attention_reader(&library, [HEADS, 2, WIDTH]);
         assert!(prefix.acquire(&foreign_reader, 2).is_err());

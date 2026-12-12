@@ -1298,10 +1298,10 @@ pub(super) fn read_interval_fixture_inputs(
     Ok(unsafe { std::slice::from_raw_parts(bytes.ptr(), bytes.len()) }.to_vec())
 }
 
-pub(super) fn fp16_prefix_reader_rows(
+pub(super) fn fp16_prefix_reader_layout(
     shared: &Arc<PluginKernelShared>,
     physical: [i32; 3],
-) -> Result<i32> {
+) -> Result<(i32, usize)> {
     let fail = || {
         kernel_error(format!(
             "bind a single-output FP16 Attention reader whose K/V shapes match the registered BNSH geometry {physical:?}"
@@ -1329,6 +1329,8 @@ pub(super) fn fp16_prefix_reader_rows(
         || key.shape != value.shape
         || *query_width != *width
         || *heads == 0
+        || *rows == 0
+        || *query_heads == 0
         || *query_heads % *heads != 0
         || usize::try_from(physical[0]) != Ok(*heads)
         || usize::try_from(physical[2]) != Ok(*width)
@@ -1338,7 +1340,7 @@ pub(super) fn fp16_prefix_reader_rows(
     {
         return Err(fail());
     }
-    i32::try_from(*rows).map_err(|_| fail())
+    Ok((i32::try_from(*rows).map_err(|_| fail())?, query.len))
 }
 
 pub(super) fn fp16_fixture_same_device(

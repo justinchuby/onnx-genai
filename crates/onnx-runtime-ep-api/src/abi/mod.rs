@@ -468,29 +468,46 @@ impl PluginExecutionPlan {
         host_provider: Arc<dyn ExecutionProvider>,
         api: resident_kv::Api,
     ) -> Result<Option<(SubgraphClaim, PluginCompiledKernel)>> {
-        let (mut claims, plan) = Self::compile_checked(
-            graph,
-            None,
-            library,
-            None,
-            "resident KV reader".into(),
-            host_provider,
-            PluginClaimRequirement::CompleteTensorBody,
-            true,
-        )?;
-        let kernel = plan.kernel(0).ok_or_else(|| {
-            device::kernel_error("resident KV reader must compile as one complete device partition")
-        })?;
+        let Some((claim, kernel)) = Self::compile_resident_body(graph, library, host_provider)?
+        else {
+            return Ok(None);
+        };
         // The compiled kernel stays private to the negotiated pair. In particular
         // it cannot be obtained through the ordinary stateless Device entry point.
         let reader = resident_kv::Reader::prefix(kernel.shared.info, 0);
         match unsafe { (api.describe_reader)(&reader) } {
             0 => Ok(None),
-            1 => Ok(Some((claims.remove(0), kernel))),
+            1 => Ok(Some((claim, kernel))),
             status => Err(device::kernel_error(format!(
                 "resident KV SDK reader proof returned invalid status {status}; use ordinary buffers or update the plugin"
             ))),
         }
+    }
+
+    fn compile_resident_body(
+        graph: &Graph,
+        library: &PluginLibrary,
+        host_provider: Arc<dyn ExecutionProvider>,
+    ) -> Result<Option<(SubgraphClaim, PluginCompiledKernel)>> {
+        let (mut claims, plan) = Self::compile_checked(
+            graph,
+            None,
+            library,
+            None,
+            "resident KV tensor body".into(),
+            host_provider,
+            PluginClaimRequirement::CompleteTensorBody,
+            true,
+        )?;
+        if claims.is_empty() {
+            return Ok(None);
+        }
+        let kernel = plan.kernel(0).ok_or_else(|| {
+            device::kernel_error(
+                "resident KV compilation returned a claim with no kernel; update the plugin",
+            )
+        })?;
+        Ok(Some((claims.remove(0), kernel)))
     }
 
     fn compile_checked(
@@ -501,7 +518,7 @@ impl PluginExecutionPlan {
         device_label: String,
         host_provider: Arc<dyn ExecutionProvider>,
         requirement: PluginClaimRequirement,
-        resident_reader: bool,
+        resident_body: bool,
     ) -> Result<(Vec<SubgraphClaim>, Self)> {
         if host_provider.device_type() != onnx_runtime_ir::DeviceType::Cpu {
             return Err(EpError::KernelFailed(format!(
@@ -513,6 +530,18 @@ impl PluginExecutionPlan {
         let mut support = HostSupportInfo::default();
         let library_path = &library.path;
         let mut runtime = PluginRuntime::load_from_library(library, registration_name)?;
+        let declined = |runtime| {
+            Ok((
+                Vec::new(),
+                Self {
+                    inner: Arc::new(runtime),
+                    kernels: Vec::new(),
+                },
+            ))
+        };
+        if resident_body && runtime.device.is_none() {
+            return declined(runtime);
+        }
         let device_contract = runtime
             .device
             .as_ref()
@@ -547,6 +576,9 @@ impl PluginExecutionPlan {
             && !graph.initializers.is_empty()
             && !support.owns_initializers_for_complete_claim()
         {
+            if resident_body {
+                return declined(runtime);
+            }
             return Err(device::kernel_error(
                 "Device initializers require one complete claim with drop_constant_initializers; select a plugin that owns initializer storage after Compile",
             ));
@@ -567,6 +599,9 @@ impl PluginExecutionPlan {
                 || claims[0].input_values != graph.inputs
                 || claims[0].output_values != graph.outputs)
         {
+            if resident_body {
+                return declined(runtime);
+            }
             return Err(device::kernel_error(
                 "the plugin did not claim the complete graph with the same I/O order; select a complete device claim without CPU fallback",
             ));
@@ -707,7 +742,9 @@ impl PluginExecutionPlan {
         for (index, info) in infos.into_iter().enumerate() {
             // SAFETY: info is this pinned image's live, non-null Compile result.
             let semantic_state = unsafe { semantic_state::query(&semantic_api, info) };
-            if device_contract.is_some() && !resident_reader {
+            // Only the private resident-body path defers effect admission
+            // to the SDK. Those kernels cannot run before the pair opens.
+            if device_contract.is_some() && !resident_body {
                 semantic_state.require_stateless()?;
             }
             let create_state = unsafe { (*info).CreateState }.ok_or_else(|| EpError::EpLoadFailed {

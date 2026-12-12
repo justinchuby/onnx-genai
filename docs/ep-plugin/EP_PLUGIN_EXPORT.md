@@ -288,6 +288,16 @@ capability or a declined binding leaves ordinary plugin dispatch available.
 This opt-in API does not wire a decoder automatically or eliminate the
 full-prefix FP32 Cast materialization.
 
+Pass the **whole run's** maximum logical row count to `compile`. The v1
+static route admits at most 16 readers and requires one exact reader for
+every reachable committed length, in increasing order. A long run, an
+uncovered length, or a plugin that cannot prove a complete body returns
+`Ok(None)` before the resident pair is opened. Select ordinary execution
+for the entire run in that case; do not switch caches mid-run. Invalid
+metadata and runtime failures are errors, not fallback signals.
+`step` checks the next reader's visibility and query extents before
+appending, and returns the reader result only after the paired commit.
+
 ## 4. Dual-ABI Coexistence
 
 An EP simultaneously serves three consumers:
