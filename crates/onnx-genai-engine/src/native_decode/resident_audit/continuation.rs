@@ -370,7 +370,7 @@ pub(super) fn run_eager_control(
     native: &NativeDecodeSession,
     fused: &onnx_runtime_ir::Node,
     regions: &[Region],
-    token: u32,
+    tokens: (u32, Option<u32>),
 ) -> anyhow::Result<serde_json::Value> {
     let session = native.inference_session();
     let outer = session.graph();
@@ -391,9 +391,96 @@ pub(super) fn run_eager_control(
         fused.id
     );
     let graph = schedule::with_partition_constants(original, outer, session.initializer_store())?;
+    let outer_feedback: Vec<_> = outer
+        .outputs
+        .iter()
+        .copied()
+        .filter(|id| {
+            tokens.1.is_some()
+                && !graph.outputs.contains(id)
+                && outer
+                    .value(*id)
+                    .name
+                    .as_ref()
+                    .is_some_and(|present| native.present_to_past.contains_key(present))
+        })
+        .collect();
+    let (mut first, reference) = eager_step(
+        native,
+        &graph,
+        fused.id,
+        regions,
+        (tokens.0, 0),
+        None,
+        &outer_feedback,
+    )
+    .context("all-Host eager control at position 0")?;
+    if let Some(token) = tokens.1 {
+        let feedback = reference_feedback(outer, &native.present_to_past, reference)?;
+        for (past, tensor) in &feedback {
+            native
+                .state_bindings
+                .get(past)
+                .with_context(|| {
+                    format!("reference feedback input '{past}' has no Native state binding")
+                })?
+                .validate_shape(past, tensor.dtype, &tensor.shape, 1)?;
+        }
+        let (second, _) = eager_step(
+            native,
+            &graph,
+            fused.id,
+            regions,
+            (token, 1),
+            Some(feedback),
+            &outer_feedback,
+        )
+        .context("all-Host eager control at position 1 with original position-0 state")?;
+        first["next_step"] = second;
+    }
+    Ok(first)
+}
+
+fn reference_feedback(
+    graph: &Graph,
+    present_to_past: &HashMap<String, String>,
+    reference: Vec<(ValueId, Tensor)>,
+) -> anyhow::Result<HashMap<String, Tensor>> {
+    ensure!(
+        !present_to_past.is_empty(),
+        "nonempty-history control requires declared present-to-past feedback"
+    );
+    let mut unmatched: BTreeSet<_> = present_to_past.keys().collect();
+    let mut feedback = HashMap::with_capacity(present_to_past.len());
+    for (id, tensor) in reference {
+        if let Some(present) = graph.value(id).name.as_ref()
+            && let Some(past) = present_to_past.get(present)
+        {
+            ensure!(
+                unmatched.remove(present) && feedback.insert(past.clone(), tensor).is_none(),
+                "original reference maps multiple present outputs to outer input '{past}'"
+            );
+        }
+    }
+    ensure!(
+        unmatched.is_empty(),
+        "original partition and pinned outer prefix did not produce feedback outputs {unmatched:?}; capture the complete original state feedback"
+    );
+    Ok(feedback)
+}
+
+fn eager_step(
+    native: &NativeDecodeSession,
+    graph: &Graph,
+    partition: NodeId,
+    regions: &[Region],
+    (token, position): (u32, usize),
+    feedback: Option<HashMap<String, Tensor>>,
+    outer_feedback: &[ValueId],
+) -> anyhow::Result<(serde_json::Value, Vec<(ValueId, Tensor)>)> {
     let taps = BTreeMap::new();
     let plan = Plan::new(
-        &graph,
+        graph,
         regions,
         &taps,
         &graph.outputs,
@@ -402,30 +489,51 @@ pub(super) fn run_eager_control(
     ensure!(
         graph.inputs.iter().copied().collect::<BTreeSet<_>>()
             == plan.external.iter().copied().collect(),
-        "eager schedule and original Host partition {:?} disagree on external ValueIds",
-        fused.id
+        "eager schedule and original Host partition {partition:?} disagree on external ValueIds"
     );
-    let seeds = forward::prepare_stage_inputs(native, fused.id, &graph.inputs, token)?;
+    let feedback_ports = feedback.as_ref().map_or(0, |state| state.len());
+    ensure!(
+        outer_feedback.iter().all(|id| !graph.inputs.contains(id)),
+        "outer feedback overlaps partition {partition:?} inputs; capture that shared output without consuming its input binding"
+    );
+    let capture = graph
+        .inputs
+        .iter()
+        .chain(outer_feedback)
+        .copied()
+        .collect::<Vec<_>>();
+    let mut seeds =
+        forward::prepare_stage_inputs_at(native, partition, &capture, token, position, feedback)?;
+    let mut reference: Vec<_> = outer_feedback
+        .iter()
+        .map(|&id| {
+            seeds
+                .remove(&id)
+                .map(|tensor| (id, tensor))
+                .with_context(|| format!("pinned outer prefix did not capture feedback {id:?}"))
+        })
+        .collect::<anyhow::Result<_>>()?;
     let ordered = graph
         .inputs
         .iter()
         .map(|&id| (id, &seeds[&id]))
         .collect::<Vec<_>>();
+    let session = native.inference_session();
     let expected = session
-        .audit_run_original_host_partition(fused.id, &ordered)
+        .audit_run_original_host_partition(partition, &ordered)
         .context(
             "execute original unspecialized whole Host partition on captured boundary tensors",
         )?;
     let observed = plan.run(
         seeds,
         |_, region, inputs, outputs| {
-            execute_host_stage(session, &graph, fused.id, region, inputs, outputs)
+            execute_host_stage(session, graph, partition, region, inputs, outputs)
         },
         |stage| {
             execute_host_stage(
                 session,
-                &graph,
-                fused.id,
+                graph,
+                partition,
                 stage.region,
                 stage.host_inputs,
                 stage.outputs,
@@ -451,13 +559,19 @@ pub(super) fn run_eager_control(
             }))
         })
         .collect::<anyhow::Result<Vec<_>>>()?;
-    Ok(serde_json::json!({
-        "token": token, "position": 0, "stage_count": regions.len(),
-        "eager_barriers_run": regions.iter().filter(|region| region.resident).count(),
-        "reference": "original_installed_whole_host_partition_same_captured_inputs",
-        "runtime_inputs": graph.inputs.iter().map(|id| id.0).collect::<Vec<_>>(),
-        "outputs": comparison,
-    }))
+    reference.extend(graph.outputs.iter().copied().zip(expected));
+    Ok((
+        serde_json::json!({
+            "token": token, "position": position, "stage_count": regions.len(),
+            "eager_barriers_run": regions.iter().filter(|region| region.resident).count(),
+            "reference": "original_installed_whole_host_partition_same_captured_inputs",
+            "reference_feedback_ports": feedback_ports,
+            "outer_feedback_outputs": outer_feedback.iter().map(|id| id.0).collect::<Vec<_>>(),
+            "runtime_inputs": graph.inputs.iter().map(|id| id.0).collect::<Vec<_>>(),
+            "outputs": comparison,
+        }),
+        reference,
+    ))
 }
 
 fn compare(candidate: &Tensor, reference: &Tensor) -> anyhow::Result<(bool, f64)> {
@@ -518,6 +632,41 @@ mod tests {
 
     fn seed(value: f32) -> Tensor {
         Tensor::from_f32(&[1], &[value]).unwrap()
+    }
+
+    #[test]
+    fn eager_feedback_moves_only_exact_reference_state_ports() {
+        let mut graph = Graph::new();
+        let mut value = |name| graph.create_named_value(name, DataType::Float32, static_shape([1]));
+        let (logits, present_k, present_v) =
+            (value("logits"), value("present_k"), value("present_v"));
+        graph.set_outputs(vec![present_v, logits, present_k]);
+        let mapping = HashMap::from([
+            ("present_k".to_owned(), "past_k".to_owned()),
+            ("present_v".to_owned(), "past_v".to_owned()),
+        ]);
+        let k = seed(2.);
+        let k_ptr = k.try_as_host_bytes().unwrap().as_ptr();
+        let feedback = reference_feedback(
+            &graph,
+            &mapping,
+            vec![(present_v, seed(3.)), (logits, seed(9.)), (present_k, k)],
+        )
+        .unwrap();
+        assert_eq!(feedback.len(), 2);
+        assert_eq!(
+            feedback["past_k"].try_as_host_bytes().unwrap().as_ptr(),
+            k_ptr
+        );
+        assert_eq!(feedback["past_v"].try_as_slice_f32().unwrap(), [3.]);
+
+        let error = reference_feedback(
+            &graph,
+            &mapping,
+            vec![(present_v, seed(3.)), (logits, seed(9.))],
+        )
+        .unwrap_err();
+        assert!(error.to_string().contains("present_k"));
     }
 
     #[test]

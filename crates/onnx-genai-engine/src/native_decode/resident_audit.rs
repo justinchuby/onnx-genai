@@ -72,7 +72,7 @@ impl NativeDecodeSession {
         fused: &Node,
         compile_ordinary: bool,
         first_stage_token: Option<u32>,
-        eager_control_token: Option<u32>,
+        eager_control_tokens: Option<(u32, Option<u32>)>,
     ) -> (Vec<Value>, Value) {
         let outer = self.compiled_graph();
         let body_captures = body.captured_inputs_by_node();
@@ -299,9 +299,9 @@ impl NativeDecodeSession {
                             }
                         };
                     }
-                    if let Some(token) = eager_control_token {
+                    if let Some(tokens) = eager_control_tokens {
                         schedule["eager_host_control"] =
-                            match continuation::run_eager_control(self, fused, &regions, token) {
+                            match continuation::run_eager_control(self, fused, &regions, tokens) {
                                 Ok(result) => json!({"status": "executed", "result": result}),
                                 Err(error) => {
                                     json!({"status": "refused", "reason": format!("{error:#}")})
@@ -315,9 +315,14 @@ impl NativeDecodeSession {
         } else {
             json!({"refusal": format!("closed resident groups cover {} of {attention_count} Attention nodes", groups.len())})
         };
+        let scope = if schedule["eager_host_control"]["status"] == "executed" {
+            "all_host_staged_eager_control"
+        } else {
+            "validated_regions_no_execution"
+        };
         (
             reports,
-            json!({"partition": fused.id.0, "scope": "validated_regions_no_execution", "schedule": schedule}),
+            json!({"partition": fused.id.0, "scope": scope, "schedule": schedule}),
         )
     }
 }
