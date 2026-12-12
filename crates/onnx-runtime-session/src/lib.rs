@@ -1667,6 +1667,22 @@ impl InferenceSession {
         self.exec.weights()
     }
 
+    /// Ask the installed partition provider to compile one ordinary schedule
+    /// region. Discard its kernel; this does not install execution or state.
+    #[cfg(feature = "resident-kv-diagnostics")]
+    #[doc(hidden)]
+    pub fn audit_compile_plugin_region(
+        &self,
+        partition: onnx_runtime_ir::NodeId,
+        graph: &onnx_runtime_ir::Graph,
+        nodes: &[onnx_runtime_ir::NodeId],
+        inputs: &[onnx_runtime_ir::ValueId],
+        outputs: &[onnx_runtime_ir::ValueId],
+    ) -> Result<()> {
+        self.exec
+            .audit_compile_plugin_region(partition, graph, nodes, inputs, outputs)
+    }
+
     /// Primary entry point: load a model with auto device detection.
     pub fn load(path: impl AsRef<Path>) -> Result<Self> {
         Self::builder().model(path).build()

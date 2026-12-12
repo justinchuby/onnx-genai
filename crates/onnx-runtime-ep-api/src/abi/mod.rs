@@ -43,10 +43,10 @@ pub mod shared_tensor;
 mod weights;
 
 pub use device::{PluginDeviceInput, PluginDeviceTensor};
-pub use host::{PluginResidentKv, ResidentVisibility};
 #[cfg(feature = "resident-kv-diagnostics")]
 pub use host::audit_resident_update_extents;
 use host::{HostGraph, HostNode, HostSupportInfo, check_status};
+pub use host::{PluginResidentKv, ResidentVisibility};
 pub use runtime::PluginCompiledKernel;
 use runtime::{PluginKernelShared, PluginRuntime};
 
@@ -404,6 +404,54 @@ impl PluginCompilePolicy {
     }
 }
 
+#[cfg(feature = "resident-kv-diagnostics")]
+fn describe_tensor_body_coverage(graph: &Graph, claims: &[SubgraphClaim]) -> String {
+    use std::collections::{BTreeMap, BTreeSet};
+
+    let mut owners = BTreeMap::<_, BTreeSet<usize>>::new();
+    let claims: Vec<_> = claims
+        .iter()
+        .enumerate()
+        .map(|(index, claim)| {
+            let mut ids = Vec::new();
+            for &node in &claim.node_ids {
+                owners.entry(node).or_default().insert(index);
+                ids.push(node.0);
+            }
+            ids.sort_unstable();
+            ids
+        })
+        .collect();
+    let uncovered: Vec<_> = graph
+        .nodes
+        .keys()
+        .filter(|node| !owners.contains_key(node))
+        .map(|node| (node.0, graph.node(node).op_type.as_str()))
+        .collect();
+    let mut edges = BTreeSet::new();
+    let captures = graph.captured_inputs_by_node();
+    for (node, targets) in &owners {
+        for value in graph
+            .node(*node)
+            .input_values()
+            .chain(captures.get(node).into_iter().flatten().copied())
+        {
+            if let Some(sources) = graph.value(value).producer.and_then(|id| owners.get(&id)) {
+                for &source in sources {
+                    for &target in targets {
+                        if source != target {
+                            edges.insert((source, target, value.0));
+                        }
+                    }
+                }
+            }
+        }
+    }
+    format!(
+        " (node IDs by claim: {claims:?}; uncovered (node ID, op): {uncovered:?}; crossing (source claim, target claim, ValueId): {edges:?})"
+    )
+}
+
 impl PluginExecutionPlan {
     /// Load `library_path`, run capability discovery, compile the selected fused
     /// groups, and return the claims plus runnable kernels in the same order.
@@ -651,8 +699,12 @@ impl PluginExecutionPlan {
                     && graph.nodes.keys().all(|id| nodes.contains(&id))
             };
             if !complete {
+                #[cfg(feature = "resident-kv-diagnostics")]
+                let coverage = describe_tensor_body_coverage(graph, &claims);
+                #[cfg(not(feature = "resident-kv-diagnostics"))]
+                let coverage = "";
                 return Err(EpError::KernelFailed(format!(
-                    "plugin tensor body requires one complete claim for {} nodes, got {} claims; select a provider that supports the whole expert body instead of CPU fallback or split execution",
+                    "plugin tensor body requires one complete claim for {} nodes, got {} claims{coverage}; select a provider that supports the whole tensor body instead of CPU fallback or split execution",
                     graph.nodes.len(),
                     claims.len()
                 )));

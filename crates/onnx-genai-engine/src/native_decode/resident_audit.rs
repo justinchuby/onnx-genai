@@ -64,7 +64,12 @@ impl NativeDecodeSession {
     /// Inspect a one-row diagnostic specialization of the exact compiled claim.
     /// The internal Q and visibility values are not executable Session ports.
     #[doc(hidden)]
-    pub fn resident_outer_audit(&self, body: &Graph, fused: &Node) -> (Vec<Value>, Value) {
+    pub fn resident_outer_audit(
+        &self,
+        body: &Graph,
+        fused: &Node,
+        compile_ordinary: bool,
+    ) -> (Vec<Value>, Value) {
         let outer = self.compiled_graph();
         let body_captures = body.captured_inputs_by_node();
         let outer_captures = outer.captured_inputs_by_node();
@@ -219,7 +224,63 @@ impl NativeDecodeSession {
             .count();
         let schedule = if !groups.is_empty() && groups.len() == attention_count {
             match schedule::extract_schedule(body, groups) {
-                Ok(regions) => json!({"regions": regions}),
+                Ok(regions) => {
+                    let mut compiled = 0;
+                    let mut refused = 0;
+                    let compile_body = compile_ordinary.then(|| {
+                        schedule::with_partition_constants(
+                            body,
+                            outer,
+                            self.inference_session().initializer_store(),
+                        )
+                    });
+                    let reports: Vec<_> = regions
+                        .iter()
+                        .map(|region| {
+                            let mut report = region.report();
+                            if let Some(compile_body) =
+                                compile_body.as_ref().filter(|_| !region.resident)
+                            {
+                                let result = compile_body
+                                    .as_ref()
+                                    .map_err(|error| format!("{error:#}"))
+                                    .and_then(|compile_body| {
+                                        let inputs = region.runtime_inputs(compile_body);
+                                        report["runtime_inputs"] =
+                                            json!(inputs.iter().map(|id| id.0).collect::<Vec<_>>());
+                                        self.inference_session()
+                                            .audit_compile_plugin_region(
+                                                fused.id,
+                                                compile_body,
+                                                &region.nodes,
+                                                &inputs,
+                                                &region.outputs,
+                                            )
+                                            .map_err(|error| {
+                                                format!("{:#}", anyhow::Error::from(error))
+                                            })
+                                    });
+                                report["compile"] = match result {
+                                    Ok(()) => {
+                                        compiled += 1;
+                                        json!({"status": "compiled"})
+                                    }
+                                    Err(error) => {
+                                        refused += 1;
+                                        json!({"status": "refused", "reason": error})
+                                    }
+                                };
+                            }
+                            report
+                        })
+                        .collect();
+                    let mut schedule = json!({"regions": reports});
+                    if compile_ordinary {
+                        schedule["ordinary_compile"] =
+                            json!({"compiled": compiled, "refused": refused});
+                    }
+                    schedule
+                }
                 Err(reason) => json!({"refusal": reason}),
             }
         } else {

@@ -139,6 +139,8 @@ fn main() -> anyhow::Result<()> {
     let mut plan_only = false;
     #[cfg(feature = "resident-kv-diagnostics")]
     let mut resident_position = None;
+    #[cfg(feature = "resident-kv-diagnostics")]
+    let mut compile_ordinary = false;
     let mut rollback_check = false;
     let mut kv_storage = None;
     let mut benchmark = None;
@@ -181,6 +183,11 @@ fn main() -> anyhow::Result<()> {
                     "--resident-one-row requires one exact INT64 position input name"
                 );
                 resident_position = Some(args.remove(1));
+                args.remove(0);
+            }
+            #[cfg(feature = "resident-kv-diagnostics")]
+            Some("--resident-compile-ordinary") => {
+                compile_ordinary = true;
                 args.remove(0);
             }
             Some("--last-logits") => {
@@ -329,6 +336,11 @@ fn main() -> anyhow::Result<()> {
     ensure!(
         resident_position.is_none() || plan_only,
         "--resident-one-row is a diagnostic; use it with --plan-only"
+    );
+    #[cfg(feature = "resident-kv-diagnostics")]
+    ensure!(
+        !compile_ordinary || resident_position.is_some(),
+        "--resident-compile-ordinary needs --plan-only --resident-one-row POSITION_INPUT"
     );
     if offload_graph {
         ensure!(
@@ -510,7 +522,8 @@ fn main() -> anyhow::Result<()> {
                 .with_context(|| {
                     format!("specialize position port {name:?} in partition {}", id.0)
                 })?;
-            let (claims, schedule) = native.resident_outer_audit(&specialized, node);
+            let (claims, schedule) =
+                native.resident_outer_audit(&specialized, node, compile_ordinary);
             resident_outer_audit.extend(claims);
             resident_region_schedules.push(schedule);
             for report in onnx_runtime_ep_api::abi::audit_resident_update_extents(
@@ -578,6 +591,19 @@ fn main() -> anyhow::Result<()> {
     plan_file.write_all(&serde_json::to_vec_pretty(&serde_json::json!({"scope":"actual_compiled_native_graph_before_forward","placement":format!("{device:?}"),"load_wall_s":load_wall_s,"benchmark":benchmark,"provider":provider,"context_ceiling":context.get(),"gguf_kv_storage":gguf_kv_storage,"state_inputs":state_inputs,"state_outputs":state_outputs,"planned_prompt_ids":prompt,"planned_teacher_forced_id":(!greedy_feedback).then_some(teacher),"operators":operators,"packed_operators":packed,"plugin_partitions":partitions,"resident_outer_audit":resident_outer_audit,"resident_region_schedules":resident_region_schedules}))?)?;
     plan_file.flush()?;
     if plan_only {
+        #[cfg(feature = "resident-kv-diagnostics")]
+        if compile_ordinary {
+            let any_compiled = resident_region_schedules.iter().any(|partition| {
+                partition["schedule"]["ordinary_compile"]["compiled"]
+                    .as_u64()
+                    .is_some_and(|count| count > 0)
+            });
+            ensure!(
+                any_compiled,
+                "no ordinary resident-schedule stage compiled on its installed provider; see partition and stage refusals in {}",
+                plan_path.display()
+            );
+        }
         println!(
             "{}",
             serde_json::json!({"scope":"actual_compiled_native_graph_without_forward","plan":plan_path,"provider":provider})

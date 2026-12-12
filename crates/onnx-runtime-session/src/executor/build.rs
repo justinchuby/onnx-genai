@@ -1149,6 +1149,38 @@ fn validate_native_execution_resources(
 }
 
 impl Executor {
+    #[cfg(feature = "resident-kv-diagnostics")]
+    pub(crate) fn audit_compile_plugin_region(
+        &self,
+        partition: NodeId,
+        graph: &Graph,
+        nodes: &[NodeId],
+        inputs: &[ValueId],
+        outputs: &[ValueId],
+    ) -> Result<()> {
+        use onnx_runtime_ep_api::{GraphKernelScope, TensorBodyOutputStorage, TensorBodyRequest};
+
+        let fused = self.graph.try_node(partition).filter(|node| {
+            self.heterogeneous.is_none() && crate::plugin_shape_graph(node).is_some()
+        }).ok_or_else(|| SessionError::UnsupportedModel {
+            reason: format!("ordinary-region compile requires an installed plugin partition on one provider; select a compiled plugin partition instead of {partition:?}"),
+        })?;
+        // The fused-kernel lookup checks the original artifact's provider identity.
+        self.ep
+            .get_kernel(fused, &[], effective_opset(&self.graph, fused))?;
+        self.ep.get_tensor_body_kernel(TensorBodyRequest {
+            initializer_resolver: Some(&WeightStoreInitializerResolver(self.weights.as_ref())),
+            execution_resources: self.execution_resources.as_ref(),
+            output_storage: TensorBodyOutputStorage::CallerProvided,
+            scope: GraphKernelScope::Unscoped,
+            graph,
+            nodes,
+            inputs,
+            outputs,
+        })?;
+        Ok(())
+    }
+
     pub(crate) fn load_limits(&self) -> onnx_runtime_loader::OnnxLoadLimits {
         self.load_limits
     }

@@ -321,9 +321,17 @@ resolved decoder bindings, and the query/Bool visibility cut dependencies.
 For closed candidates it validates a dependency-ordered region extraction
 with explicit live boundaries. The schedule rejects a cut that would create
 a cycle and leaves unrelated operations after a resident barrier unless
-that barrier depends on them. Internal cut values are not exposed as
-executable Session ports; this diagnostic does not compile or run the
-extracted regions or establish resident decoder admission.
+that barrier depends on them. Add `--resident-compile-ordinary` to attempt
+each ordinary stage on the original partition's installed provider. The
+plan lists the stage's runtime ValueIds, successful compiles and exact
+refusals; the probe exits unsuccessfully if no ordinary stage compiles.
+Each attempt requires one complete plugin claim with no CPU fallback, shares
+the original initializer owners, and discards the resulting kernel. An
+immutable outer initializer exposed by the original fused ABI is retained
+behind its exact input ValueId rather than turned into a caller input. A
+split-claim refusal lists claim coverage and cross-claim ValueIds.
+Internal cut values are not exposed as Session ports. The probe never runs a
+stage, compiles a resident stage, or establishes resident decoder admission.
 
 The provider must declare the physical funding source for its pair before
 opening it. Native reserves two dense FP16 buffer lengths in the model's
