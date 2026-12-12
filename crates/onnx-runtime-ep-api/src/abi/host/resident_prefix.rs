@@ -612,6 +612,240 @@ mod tests {
     use std::path::Path;
 
     #[test]
+    #[ignore = "requires the MLX completion-test-probe image and real Metal"]
+    fn mlx_runtime_prefix_profile_reuses_one_host_boundary_kernel() {
+        use crate::{DevicePtr, DevicePtrMut, Kernel, TensorMut, TensorView};
+        use onnx_runtime_ir::{DeviceId, Dim, TensorData, WeightRef};
+
+        const WIDTH: usize = 128;
+        const CAPACITY: usize = 4;
+        let path = std::env::var_os("NXRT_MLX_PLUGIN_PATH").expect("set the proof image path");
+        let library = unsafe { PluginLibrary::open(Path::new(&path)).unwrap() };
+        let mut graph = Graph::new();
+        graph.opset_imports.insert(String::new(), 25);
+        let q_shape = [1, 2, 1, WIDTH];
+        let kv_shape = [1, 1, CAPACITY, WIDTH];
+        let mask_shape = [1, 1, 1, CAPACITY];
+        let q = graph.create_named_value("q", DataType::Float32, static_shape(q_shape));
+        let end = graph.create_named_value("live_rows", DataType::Int64, static_shape([1]));
+        let y = graph.create_named_value("y", DataType::Float32, static_shape(q_shape));
+        let mut literal = |name, value: i64| {
+            let id = graph.create_named_value(name, DataType::Int64, static_shape([1]));
+            graph.set_initializer(
+                id,
+                WeightRef::Inline(std::sync::Arc::new(TensorData::from_raw(
+                    DataType::Int64,
+                    vec![1],
+                    value.to_le_bytes().to_vec(),
+                ))),
+            );
+            id
+        };
+        let start = literal("start", 0);
+        let kv_axis = literal("kv_axis", 2);
+        let mask_axis = literal("mask_axis", 3);
+        let live = Dim::Symbolic(graph.create_symbol(None));
+        let mut runtime_inputs = vec![q, end];
+        let mut attention_inputs = vec![Some(q)];
+        for (name, source_dtype, cast_dtype, shape, axis, axis_value) in [
+            (
+                "k",
+                DataType::Float16,
+                DataType::Float32,
+                kv_shape,
+                2,
+                kv_axis,
+            ),
+            (
+                "v",
+                DataType::Float16,
+                DataType::Float32,
+                kv_shape,
+                2,
+                kv_axis,
+            ),
+            (
+                "visibility",
+                DataType::Bool,
+                DataType::Bool,
+                mask_shape,
+                3,
+                mask_axis,
+            ),
+        ] {
+            let source = graph.create_named_value(name, source_dtype, static_shape(shape));
+            let mut prefix_shape = static_shape(shape);
+            prefix_shape[axis] = live;
+            let slice = graph.create_value(source_dtype, prefix_shape.clone());
+            let cast = graph.create_value(cast_dtype, prefix_shape);
+            graph.insert_node(Node::new(
+                NodeId(0),
+                "Slice",
+                [source, start, end, axis_value].map(Some).to_vec(),
+                vec![slice],
+            ));
+            let mut cast_node = Node::new(NodeId(0), "Cast", vec![Some(slice)], vec![cast]);
+            cast_node
+                .attributes
+                .insert("to".into(), Attribute::Int(i64::from(cast_dtype.to_onnx())));
+            graph.insert_node(cast_node);
+            runtime_inputs.push(source);
+            attention_inputs.push(Some(cast));
+        }
+        graph.set_inputs(runtime_inputs.clone());
+        graph.set_outputs(vec![y]);
+        let mut attention = Node::new(NodeId(0), "Attention", attention_inputs, vec![y]);
+        attention
+            .attributes
+            .insert("softmax_precision".into(), Attribute::Int(1));
+        attention
+            .attributes
+            .insert("scale".into(), Attribute::Float(1.0));
+        graph.insert_node(attention);
+        graph.validate().unwrap();
+
+        let compile = |graph: &Graph| {
+            PluginExecutionPlan::compile_tensor_body(
+                graph,
+                None,
+                &library,
+                None,
+                "metal",
+                interval_fixture_provider(),
+            )
+            .unwrap()
+        };
+        let (claim, kernel) = compile(&graph);
+        assert_eq!(claim.node_ids.len(), 7);
+        let check = |kernel: &PluginCompiledKernel| {
+            let symbol = unsafe {
+                kernel.shared.runtime.lib.library()
+                .get::<unsafe extern "C" fn(*const onnx_genai_ort_sys::OrtNodeComputeInfo) -> i32>(
+                    b"nxrt_mlx_probe_runtime_prefix_reader_v1\0",
+                )
+            }
+            .unwrap();
+            unsafe { symbol(kernel.shared.info) }
+        };
+        assert_eq!(check(&kernel), 1);
+        assert!(kernel.shared.semantic_state.require_stateless().is_err());
+
+        let mut wrong_start = graph.clone();
+        wrong_start.set_initializer(
+            start,
+            WeightRef::Inline(std::sync::Arc::new(TensorData::from_raw(
+                DataType::Int64,
+                vec![1],
+                1i64.to_le_bytes().to_vec(),
+            ))),
+        );
+        let (_, invalid) = compile(&wrong_start);
+        assert_eq!(check(&invalid), 0);
+        let mut split_bounds = graph.clone();
+        let split_end =
+            split_bounds.create_named_value("other_live_rows", DataType::Int64, static_shape([1]));
+        split_bounds.add_input(split_end);
+        split_bounds.replace_input(NodeId(2), 2, Some(split_end));
+        let (_, invalid) = compile(&split_bounds);
+        assert_eq!(check(&invalid), 0);
+
+        let [k, v, visibility] = runtime_inputs[2..] else {
+            unreachable!()
+        };
+        let keys = [0u16; CAPACITY * WIDTH];
+        let values: [u16; CAPACITY * WIDTH] =
+            std::array::from_fn(|i| [0x4000, 0x4600, 0x4900, 0x5640][i / WIDTH]);
+        let q_bytes = [0.0f32; 2 * WIDTH];
+        let device = DeviceId::cpu();
+        fn view<'a>(
+            graph: &Graph,
+            id: ValueId,
+            ptr: *const c_void,
+            shape: &'a [usize],
+            strides: &'a [i64],
+        ) -> (ValueId, TensorView<'a>) {
+            (
+                id,
+                TensorView::new(
+                    DevicePtr(ptr),
+                    graph.value(id).dtype,
+                    shape,
+                    strides,
+                    DeviceId::cpu(),
+                ),
+            )
+        }
+        for (live, mask, expected) in [
+            (1i64, [1u8, 1, 1, 1], 2.0),
+            (2, [1, 1, 1, 1], 4.0),
+            (3, [1, 0, 1, 1], 6.0),
+            (2, [0, 0, 1, 1], 0.0),
+            (1, [1, 1, 1, 1], 2.0),
+        ] {
+            let views = [
+                view(
+                    &graph,
+                    q,
+                    q_bytes.as_ptr().cast(),
+                    &q_shape,
+                    &[2 * WIDTH as i64, WIDTH as i64, WIDTH as i64, 1],
+                ),
+                view(&graph, end, (&live as *const i64).cast(), &[1], &[1]),
+                view(
+                    &graph,
+                    k,
+                    keys.as_ptr().cast(),
+                    &kv_shape,
+                    &[
+                        (CAPACITY * WIDTH) as i64,
+                        (CAPACITY * WIDTH) as i64,
+                        WIDTH as i64,
+                        1,
+                    ],
+                ),
+                view(
+                    &graph,
+                    v,
+                    values.as_ptr().cast(),
+                    &kv_shape,
+                    &[
+                        (CAPACITY * WIDTH) as i64,
+                        (CAPACITY * WIDTH) as i64,
+                        WIDTH as i64,
+                        1,
+                    ],
+                ),
+                view(
+                    &graph,
+                    visibility,
+                    mask.as_ptr().cast(),
+                    &mask_shape,
+                    &[CAPACITY as i64, CAPACITY as i64, CAPACITY as i64, 1],
+                ),
+            ];
+            let inputs: Vec<_> = claim
+                .input_values
+                .iter()
+                .map(|id| views.iter().find(|(port, _)| port == id).unwrap().1)
+                .collect();
+            let mut result = [f32::NAN; 2 * WIDTH];
+            let mut output = [TensorMut::new(
+                DevicePtrMut(result.as_mut_ptr().cast()),
+                DataType::Float32,
+                &q_shape,
+                &[2 * WIDTH as i64, WIDTH as i64, WIDTH as i64, 1],
+                device,
+            )];
+            kernel.execute(&inputs, &mut output).unwrap();
+            assert!(
+                result.iter().all(|&n| (n - expected).abs() < 1e-5),
+                "{live}: {}",
+                result[0]
+            );
+        }
+    }
+
+    #[test]
     fn resident_schedule_declines_uncovered_runs_and_rejects_invalid_metadata() {
         assert!(
             PrefixSchedule::admit(4096, 1, 4096, 4096)
