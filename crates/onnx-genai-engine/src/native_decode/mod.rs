@@ -51,8 +51,6 @@ mod paged_gqa;
 mod parameter_bindings;
 mod prefix_window;
 mod request_bindings;
-mod resident_plugin_state;
-pub use resident_plugin_state::{NativeResidentPluginState, NativeResidentPluginTurn};
 pub(crate) mod sequence_state;
 pub use fixed_capacity_import::FixedCapacityHostDecoder;
 pub(crate) use parameter_bindings::{
