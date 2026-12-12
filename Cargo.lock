@@ -3253,6 +3253,7 @@ version = "0.1.0-dev.6"
 dependencies = [
  "libloading 0.8.9",
  "onnx-genai-ort-sys",
+ "onnx-runtime-cuda-memory",
  "onnx-runtime-ep-api",
  "onnx-runtime-ep-cuda",
  "onnx-runtime-ep-plugin",

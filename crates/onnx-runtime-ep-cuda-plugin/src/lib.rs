@@ -876,13 +876,13 @@ pub extern "C" fn nxrt_ep_reset_executed_node_count() {
 #[unsafe(no_mangle)]
 pub extern "C" fn nxrt_ep_reset_allocator_teardown_stats() {
     onnx_runtime_ep_cuda::provider::reset_allocator_release_observation();
-    onnx_runtime_ep_cuda::vmm_allocator::reset_global_vmm_stats();
+    onnx_runtime_cuda_memory::vmm_allocator::reset_global_vmm_stats();
 }
 
 #[cfg(feature = "cuda")]
 #[unsafe(no_mangle)]
 pub extern "C" fn nxrt_ep_cuda_committed_bytes() -> u64 {
-    onnx_runtime_ep_cuda::vmm_allocator::global_vmm_stats().committed_bytes
+    onnx_runtime_cuda_memory::vmm_allocator::global_vmm_stats().committed_bytes
 }
 
 #[cfg(feature = "cuda")]
