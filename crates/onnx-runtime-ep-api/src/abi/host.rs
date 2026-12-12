@@ -1590,6 +1590,9 @@ pub(super) fn ort_api() -> *const ort::OrtApi {
     static API: OnceLock<ort::OrtApi> = OnceLock::new();
     API.get_or_init(|| ort::OrtApi {
         CreateStatus: Some(host_create_status),
+        CreateCustomOpDomain: Some(host_create_custom_op_domain),
+        CustomOpDomain_Add: Some(host_custom_op_domain_add),
+        ReleaseCustomOpDomain: Some(host_release_custom_op_domain),
         GetErrorCode: Some(host_get_error_code),
         GetErrorMessage: Some(host_get_error_message),
         ReleaseStatus: Some(host_release_status),
@@ -1838,6 +1841,55 @@ unsafe extern "C" fn host_model_metadata_lookup(
 
 unsafe extern "C" fn host_get_ep_api() -> *const ort::OrtEpApi {
     ort_ep_api()
+}
+
+// The native bridge owns registration metadata, not ORT schema execution.
+// Operators are borrowed from the factory's image until it releases the domain.
+struct HostCustomOpDomain {
+    name: CString,
+    operators: Vec<*const ort::OrtCustomOp>,
+}
+
+unsafe extern "C" fn host_create_custom_op_domain(
+    name: *const std::ffi::c_char,
+    out: *mut *mut ort::OrtCustomOpDomain,
+) -> ort::OrtStatusPtr {
+    if out.is_null() {
+        return status_error("CreateCustomOpDomain: supply a writable output pointer");
+    }
+    unsafe { out.write(ptr::null_mut()) };
+    if name.is_null() {
+        return status_error("CreateCustomOpDomain: supply a NUL-terminated domain name");
+    }
+    let domain = HostCustomOpDomain {
+        name: unsafe { CStr::from_ptr(name) }.to_owned(),
+        operators: Vec::new(),
+    };
+    unsafe { out.write(Box::into_raw(Box::new(domain)).cast()) };
+    ptr::null_mut()
+}
+
+unsafe extern "C" fn host_custom_op_domain_add(
+    domain: *mut ort::OrtCustomOpDomain,
+    op: *const ort::OrtCustomOp,
+) -> ort::OrtStatusPtr {
+    let Some(domain) = (unsafe { domain.cast::<HostCustomOpDomain>().as_mut() }) else {
+        return status_error("CustomOpDomain_Add: supply a live domain from CreateCustomOpDomain");
+    };
+    if op.is_null() || domain.operators.contains(&op) {
+        return status_error(&format!(
+            "CustomOpDomain_Add: domain {:?} requires a non-null operator that has not already been registered",
+            domain.name
+        ));
+    }
+    domain.operators.push(op);
+    ptr::null_mut()
+}
+
+unsafe extern "C" fn host_release_custom_op_domain(domain: *mut ort::OrtCustomOpDomain) {
+    if !domain.is_null() {
+        drop(unsafe { Box::from_raw(domain.cast::<HostCustomOpDomain>()) });
+    }
 }
 
 pub(super) unsafe extern "C" fn host_create_status(

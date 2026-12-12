@@ -72,6 +72,10 @@ disposition per Session output. A stream-aware plugin completes the invocation
 once, then only `Host` outputs are copied back. `Resident` outputs retain their
 Device backing, and neither kind is returned if completion or readback fails.
 
+The native ORT bridge preserves custom-op domain registrations as factory-owned
+metadata. It does not execute ORT custom-op callbacks or register schemas in a
+stock ORT session; the plugin still attaches its schemas normally under ORT.
+
 For explicit Native Device configurations, bind a host governor to the selected
 ordinal with `GovernedDeviceMemory::new`, then pass it to
 `require_governed_factory`. The separate `nxrt_ep_create_governed_factory_v1`

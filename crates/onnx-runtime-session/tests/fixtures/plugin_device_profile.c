@@ -354,6 +354,9 @@ OrtStatus *nxrt_ep_validate_external_device_range_v1(
     return NULL;
 }
 
+static OrtCustomOpDomain *custom_domain;
+static const OrtCustomOp custom_op = {.version = ORT_API_VERSION};
+
 OrtStatus *CreateEpFactories(const char *name, const OrtApiBase *base,
                              const OrtLogger *logger, OrtEpFactory **out,
                              size_t capacity, size_t *count) {
@@ -369,7 +372,24 @@ OrtStatus *CreateEpFactories(const char *name, const OrtApiBase *base,
         .CreateSyncStreamForDevice = create_stream,
     };
     api = base->GetApi(ORT_API_VERSION);
-    mode = name && !strcmp(name, "whole") ? 1 : name && !strcmp(name, "partial") ? 2 :
+    if (name && (!strcmp(name, "domain-success") || !strcmp(name, "domain-add-failure"))) {
+        *count = 0;
+        if (custom_domain)
+            return api->CreateStatus(ORT_FAIL, "previous factory did not release its custom domain");
+        if (!api->CreateCustomOpDomain || !api->CustomOpDomain_Add || !api->ReleaseCustomOpDomain)
+            return api->CreateStatus(ORT_FAIL, "fixture host lacks custom-domain lifecycle");
+        OrtCustomOpDomain *domain = NULL;
+        CHECK(api->CreateCustomOpDomain("fixture.private", &domain));
+        OrtStatus *status = api->CustomOpDomain_Add(
+            domain, !strcmp(name, "domain-success") ? &custom_op : NULL);
+        if (status || !capacity) {
+            api->ReleaseCustomOpDomain(domain);
+            return status;
+        }
+        custom_domain = domain;
+    }
+    mode = name && (!strcmp(name, "whole") || !strcmp(name, "domain-success")) ? 1 :
+           name && !strcmp(name, "partial") ? 2 :
            name && !strcmp(name, "initializer") ? 3 :
            name && !strcmp(name, "resident") ? 4 :
            name && !strcmp(name, "resident-mixed") ? 5 :
@@ -381,4 +401,10 @@ OrtStatus *CreateEpFactories(const char *name, const OrtApiBase *base,
     return NULL;
 }
 
-OrtStatus *ReleaseEpFactory(OrtEpFactory *factory) { return NULL; }
+OrtStatus *ReleaseEpFactory(OrtEpFactory *factory) {
+    if (custom_domain) {
+        api->ReleaseCustomOpDomain(custom_domain);
+        custom_domain = NULL;
+    }
+    return NULL;
+}
