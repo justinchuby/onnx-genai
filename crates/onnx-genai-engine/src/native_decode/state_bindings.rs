@@ -1,17 +1,25 @@
 //! Once-resolved native state facts lowered from the canonical workflow.
 use super::*;
-use onnx_genai_metadata::{LiteralValue, ShapeRecurrence, StateKind, StateUpdate, TensorDimension};
+use onnx_genai_metadata::{
+    LiteralValue, ShapeRecurrence, StateAliasing, StateKind, StateUpdate, TensorDimension,
+};
 
 pub(super) struct NativeStateBindings(HashMap<String, NativeStateBinding>);
 pub(super) struct NativeStateBinding {
     pub update: StateUpdate,
     pub sequence_axis: Option<usize>,
+    pub exact_cpu_update: Option<ExactCpuUpdate>,
     batch_axis: Option<usize>,
     shape: Vec<Dim>,
     dtype: DataType,
     bounded: Option<(usize, usize)>,
     seed_shape: Vec<usize>,
     seed: SeedBytes,
+}
+#[derive(Clone, Copy)]
+pub(super) enum ExactCpuUpdate {
+    Append { token_axis: usize },
+    Replace,
 }
 enum SeedBytes {
     Scalar(Vec<u8>),
@@ -264,9 +272,32 @@ impl NativeStateBindings {
                     "state '{input}' append sequence axis is outside its actual rank"
                 );
             }
+            let aliasing = declared
+                .map(|(group, _)| group.aliasing)
+                .or_else(|| io.and_then(|abi| abi.aliasing))
+                .unwrap_or_default();
+            let exact_cpu_update = if aliasing == StateAliasing::Required {
+                None
+            } else {
+                match (&update, sequence_axis) {
+                    (StateUpdate::Append, Some(token_axis))
+                        if declared
+                            .is_none_or(|(group, _)| group.kind == StateKind::FullAttention) =>
+                    {
+                        Some(ExactCpuUpdate::Append { token_axis })
+                    }
+                    (StateUpdate::Replace, None)
+                        if declared.is_none_or(|(group, _)| group.kind == StateKind::Recurrent) =>
+                    {
+                        Some(ExactCpuUpdate::Replace)
+                    }
+                    _ => None,
+                }
+            };
             let binding = NativeStateBinding {
                 update,
                 sequence_axis,
+                exact_cpu_update,
                 batch_axis,
                 shape: effective_shape,
                 dtype: meta.dtype,

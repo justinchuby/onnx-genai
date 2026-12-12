@@ -1195,6 +1195,81 @@ fn native_verify_then_recurrent_commit_matches_accepted_prefix_replay() {
     }
 }
 
+#[test]
+fn cpu_hybrid_exact_checkpoint_resumes_pending_token_without_replay() -> anyhow::Result<()> {
+    use super::sequence_state::{MaterializedPosition, SequenceState};
+    use onnx_runtime_memory_api::Tier;
+
+    let mut decoder = NativeDecodeSession::from_session(state_coupled_hybrid_decoder())?;
+    let mut serial = NativeDecodeSession::from_session(state_coupled_hybrid_decoder())?;
+    let scope = decoder.fixture_state_scope(6)?;
+    decoder.bind_semantic_payload_scope(scope.clone())?;
+    let memory = scope.memory_governor();
+    let base = [1, 2];
+    decoder.decode_argmax(&base, 0)?;
+    serial.decode_argmax(&base, 0)?;
+    let tokens = crate::generation_payload::TokenIds::copy_from(
+        crate::ProcessorAllocationScope::standalone(64),
+        &[1, 2, 4],
+        crate::ProcessorAllocationRole::History,
+    )?;
+    let available_before_capture = memory.available(Tier::Host);
+    let checkpoint = SequenceState::capture(&mut decoder, tokens)?;
+    assert_eq!(memory.available(Tier::Host), available_before_capture);
+    let anchor = MaterializedPosition(2);
+    assert!(
+        checkpoint
+            .restore_for_continuation(&mut serial, anchor, &[1, 2, 4])
+            .unwrap_err()
+            .to_string()
+            .contains("different decoder")
+    );
+    let expected = serial.decode(&[4], 2)?;
+    for divergent_token in [6, 8] {
+        let len = decoder.current_len();
+        decoder.decode(&[divergent_token], len)?;
+        let before = decoder.current_len();
+        let before_state = recurrent_state_bytes(&decoder);
+        assert!(
+            checkpoint
+                .restore_for_continuation(&mut decoder, MaterializedPosition(1), &[1, 2, 4])
+                .is_err()
+        );
+        assert!(
+            checkpoint
+                .restore_for_continuation(&mut decoder, anchor, &[1, 2, 5])
+                .is_err()
+        );
+        assert_eq!(decoder.current_len(), before);
+        {
+            let _fault = fail_host_fixed_restore_at(1);
+            assert!(
+                checkpoint
+                    .restore_for_continuation(&mut decoder, anchor, &[1, 2, 4])
+                    .unwrap_err()
+                    .to_string()
+                    .contains("conditioning")
+            );
+            assert_eq!(decoder.current_len(), before);
+            assert_eq!(recurrent_state_bytes(&decoder), before_state);
+        }
+        let suffix = checkpoint.restore_for_continuation(&mut decoder, anchor, &[1, 2, 4])?;
+        assert_eq!(suffix, &[4]);
+        assert_eq!(decoder.decode(suffix, anchor.0)?[0], expected[0]);
+        assert_eq!(
+            recurrent_state_bytes(&decoder),
+            recurrent_state_bytes(&serial)
+        );
+        for (name, tensor) in &decoder.past {
+            assert_eq!(tensor.as_bytes(), serial.past[name].as_bytes(), "{name}");
+        }
+    }
+    let available_while_retained = memory.available(Tier::Host);
+    drop(checkpoint);
+    assert!(memory.available(Tier::Host) > available_while_retained);
+    Ok(())
+}
+
 /// A hybrid recurrent decoder whose `logits` DEPEND on the incoming (past)
 /// recurrent state: `logits[b,s,0] = input_ids[b,s] + reduce_sum(conv_state)`.
 ///
@@ -1205,7 +1280,7 @@ fn native_verify_then_recurrent_commit_matches_accepted_prefix_replay() {
 /// step from the correct committed state. This fixture makes that dependence
 /// observable so the regression below can assert the driver's snapshot→verify→
 /// restore contract is load-bearing for the emitted logits, not only the state.
-fn state_coupled_hybrid_decoder() -> InferenceSession {
+pub(crate) fn state_coupled_hybrid_decoder() -> InferenceSession {
     let mut graph = Graph::new();
     graph.opset_imports.insert(String::new(), 13);
     let batch = graph.intern_symbol("batch");
@@ -5370,7 +5445,15 @@ fn cuda_verification_only_marks_compatibility_metrics_unavailable() -> anyhow::R
 }
 
 fn request_static_decoder() -> NativeDecodeSession {
-    let mut graph = tiny_decoder(false).graph().clone();
+    request_static_decoder_from(tiny_decoder(false), &tiny_decoder_io(), false)
+}
+
+fn request_static_decoder_from(
+    session: InferenceSession,
+    io: &DecoderAbi,
+    expose_features: bool,
+) -> NativeDecodeSession {
+    let mut graph = session.graph().clone();
     let logits = graph
         .outputs
         .iter()
@@ -5392,11 +5475,12 @@ fn request_static_decoder() -> NativeDecodeSession {
     // Conditioning changes the actual KV payload, and continuation logits
     // observe that history. This detects stale conditioning via numeric output,
     // not only via the adapter's cursor metadata.
+    let kv_outputs = io.kv_outputs.as_ref().unwrap();
     let present_key = graph
         .outputs
         .iter()
         .copied()
-        .find(|&id| graph.value(id).name.as_deref() == Some("present.0.key"))
+        .find(|&id| graph.value(id).name.as_deref() == Some(kv_outputs[0].as_str()))
         .unwrap();
     let concat = graph.value(present_key).producer.unwrap();
     let current = graph.node(concat).inputs[1].unwrap();
@@ -5414,7 +5498,7 @@ fn request_static_decoder() -> NativeDecodeSession {
             .value(output)
             .name
             .as_deref()
-            .is_some_and(|name| name.starts_with("present.0."))
+            .is_some_and(|name| kv_outputs.iter().any(|output| output == name))
         {
             let producer = graph.value(output).producer.unwrap();
             let mut node = graph.node(producer).clone();
@@ -5427,7 +5511,9 @@ fn request_static_decoder() -> NativeDecodeSession {
         .inputs
         .iter()
         .copied()
-        .find(|&id| graph.value(id).name.as_deref() == Some("past_key_values.0.key"))
+        .find(|&id| {
+            graph.value(id).name.as_deref() == Some(io.kv_inputs.as_ref().unwrap()[0].as_str())
+        })
         .unwrap();
     let history_sum = graph.create_value(DataType::Float32, static_shape([]));
     insert_op(
@@ -5453,11 +5539,21 @@ fn request_static_decoder() -> NativeDecodeSession {
         logits,
         &[],
     );
-    let mut native = NativeDecodeSession::from_session_with_io(
-        InferenceSession::from_graph(graph).unwrap(),
-        &tiny_decoder_io(),
-    )
-    .unwrap();
+    if expose_features {
+        let features = graph.create_named_value(
+            "checkpoint_features",
+            DataType::Float32,
+            graph.value(logits).shape.clone(),
+        );
+        insert_op(&mut graph, "Identity", vec![logits], features, &[]);
+        graph.add_output(features);
+    }
+    let mut native =
+        NativeDecodeSession::from_session_with_io(InferenceSession::from_graph(graph).unwrap(), io)
+            .unwrap();
+    if expose_features {
+        native.conditioning_outputs = Arc::from(["checkpoint_features".to_string()]);
+    }
     // One live map, two retained boundaries, and their staged restore/forward
     // copies coexist in these request-conditioning fixtures.
     let state_scope = native.fixture_state_scope(6).unwrap();
@@ -5469,6 +5565,63 @@ fn static_scalar(value: f32) -> NativeRequestInputValues {
         "explicit.conditioning".into(),
         Tensor::from_f32(&[], &[value]).unwrap(),
     )])
+}
+
+#[test]
+fn cpu_hybrid_exact_checkpoint_restores_conditioning_outputs_with_identity() -> anyhow::Result<()> {
+    use super::sequence_state::{MaterializedPosition, SequenceState};
+
+    let mut io = tiny_decoder_io();
+    io.kv_inputs = Some(vec![
+        "past_key_values.1.key".into(),
+        "past_key_values.1.value".into(),
+    ]);
+    io.kv_outputs = Some(vec!["present.1.key".into(), "present.1.value".into()]);
+    io.state_pairs = Some(
+        ["conv_state", "recurrent_state"]
+            .map(|state| onnx_genai_metadata::LoopStatePair {
+                input: format!("past_key_values.0.{state}"),
+                output: format!("present.0.{state}"),
+            })
+            .to_vec(),
+    );
+    let mut native = request_static_decoder_from(state_coupled_hybrid_decoder(), &io, true);
+    let original = native.bind_request_inputs(&static_scalar(10.0))?;
+    let other = native.bind_request_inputs(&static_scalar(20.0))?;
+    let mut decoder = native.enter_request_bindings(original)?;
+    decoder.decode(&[2, 3], 0)?;
+    let features = decoder
+        .last_conditioning
+        .clone()
+        .context("missing checkpoint features")?;
+    let history = crate::generation_payload::TokenIds::copy_from(
+        crate::ProcessorAllocationScope::standalone(64),
+        &[2, 3],
+        crate::ProcessorAllocationRole::History,
+    )?;
+    let checkpoint = SequenceState::capture(&mut decoder, history)?;
+    assert!(
+        checkpoint
+            .restore_for_continuation(&mut decoder, MaterializedPosition(2), &[2, 3])
+            .unwrap_err()
+            .to_string()
+            .contains("no forward inputs")
+    );
+    decoder.decode(&[6], 2)?;
+    assert_ne!(decoder.last_conditioning.as_ref(), Some(&features));
+    checkpoint.restore_for_continuation(&mut decoder, MaterializedPosition(2), &[2, 3, 4])?;
+    assert_eq!(decoder.last_conditioning.as_ref(), Some(&features));
+    drop(decoder);
+    let mut decoder = native.enter_request_bindings(other)?;
+    decoder.decode(&[7], 0)?;
+    let live_features = decoder.last_conditioning.clone();
+    let error = checkpoint
+        .restore_for_continuation(&mut decoder, MaterializedPosition(2), &[2, 3, 4])
+        .unwrap_err();
+    assert!(error.to_string().contains("conditioning differs"));
+    assert_eq!(decoder.current_len(), 1);
+    assert_eq!(decoder.last_conditioning, live_features);
+    Ok(())
 }
 
 #[test]

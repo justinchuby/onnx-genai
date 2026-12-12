@@ -335,6 +335,10 @@ fn native_typed_nonzero_low_rank_seed_and_bounded_replace_coexist_with_append() 
     assert_eq!(n.past["counter"].to_vec_i64(), [7]);
     assert_eq!(n.past["table"].shape, [1, 0, 1]);
     let initial = content(&n);
+    let zero = super::sequence_state::SequenceState::capture(
+        &mut n,
+        crate::generation_payload::TokenIds::empty(),
+    )?;
     let error = n.decode(&(0..33).collect::<Vec<_>>(), 0).unwrap_err();
     assert!(error.to_string().contains("bounded maximum"), "{error:#}");
     assert_eq!(n.current_len(), 0);
@@ -369,6 +373,13 @@ fn native_typed_nonzero_low_rank_seed_and_bounded_replace_coexist_with_append() 
     assert!(!n.past.contains_key("past_kv"));
     n.decode(&[8], 0)?;
     assert_eq!(n.past["history"].to_vec_i64(), [90, 8]);
+    let suffix = zero.restore_for_continuation(
+        &mut n,
+        super::sequence_state::MaterializedPosition(0),
+        &[2, 3],
+    )?;
+    assert_eq!(content(&n), initial);
+    assert_eq!(n.decode(suffix, 0)?[0], [0., 187.]);
     Ok(())
 }
 #[test]
