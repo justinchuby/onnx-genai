@@ -8941,7 +8941,6 @@ impl MatMulNBitsKernel {
         )
     }
 
-    #[allow(clippy::too_many_arguments)]
     /// Attempt the opt-in Marlin int4 tensor-core GEMM for the M>1 path.
     ///
     /// Returns `Ok(Some(warm))` when the kernel launched (`warm == true` means
@@ -11576,7 +11575,6 @@ impl MatMulNBitsKernel {
         .map_err(|err| driver_err("launch MatMulNBits accuracy_level=4", err))
     }
 
-    #[allow(clippy::too_many_arguments)]
     /// Dequantize the int4/int8 weights to `[K, N]` fp16 and run the GEMM on
     /// cuBLASLt tensor cores.
     ///

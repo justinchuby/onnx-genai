@@ -284,8 +284,7 @@ fn compile_float(
     }
     let input_dims = bhwc(input_shape).ok_or_else(|| {
         EpError::KernelFailed(format!(
-            "ML Drift Slice input shape {:?} exceeds the device geometry",
-            input_shape
+            "ML Drift Slice input shape {input_shape:?} exceeds the device geometry"
         ))
     })?;
     builder::slice(&backend.builder_api, input_dims, starts, steps, counts)
@@ -341,9 +340,9 @@ MAIN_FUNCTION($0) {{
     shader.push_str(
         r#"
     int src = source * 2;
-    int4 packed = args.source.Read(0, 0, src / 4);
-    result[lane] = packed[src % 4];
-    result[lane + 1] = packed[src % 4 + 1];
+    int4 packed_word = args.source.Read(0, 0, src / 4);
+    result[lane] = packed_word[src % 4];
+    result[lane + 1] = packed_word[src % 4 + 1];
   }
   args.output.Write(result, 0, 0, slice);
 }

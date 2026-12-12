@@ -199,6 +199,31 @@ crates/onnx-runtime-ep-plugin/
     compute.rs      -- OrtNodeComputeInfo callback impls
 ```
 
+### Opt-in Native device I/O
+
+Native plugin calls remain Host-only by default. `PluginLibrary::with_device_execution()`
+opts into the experimental device profile. It discovers the system Metal GPU on
+Apple Silicon, calls the selected factory's `GetSupportedDevices`, and requires
+that the EP's default memory identity match a registered allocator, including
+alignment. The plugin must support synchronous Host-to-device and device-to-Host
+copies without a stream. `CreateState` receives the compiled fused-node name via
+`NodeComputeContext_NodeName`. Transfer implementations should use
+`GetTensorMutableData` for destinations.
+
+The profile requires one fully claimed node with concrete contiguous numeric
+I/O, one separate output, and an explicit stateless compute declaration. The
+runtime owns each opaque allocation token and never treats it as Host bytes.
+Upload, Compute, readback, and normal teardown happen on the calling thread.
+Only successful synchronous readback of the sole output into private Host
+staging permits publication. If completion is unproven, the caller's output is
+unchanged and the transaction's owners are quarantined until process exit;
+restart the process before retrying. This path does not support persistent
+device bindings, aliases, interval writes, or CPU fallback.
+The caller must opt in only for a plugin that keeps all work using these
+allocations and its Compute state within the sole output's readback dependency.
+This readback is not a device-wide fence. Governed execution resources and
+borrowed Host scratch are not supported in this profile.
+
 ## 4. Dual-ABI Coexistence
 
 An EP simultaneously serves three consumers:
