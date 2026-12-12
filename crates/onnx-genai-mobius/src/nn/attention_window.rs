@@ -118,6 +118,25 @@ impl PrefixWindowMask {
             width: SlidingWindowMask::new(width)?.width,
         })
     }
+
+    pub(crate) fn batched(
+        &self,
+        op: &mut OpBuilder<'_>,
+        input: super::PositionBiasInputs,
+    ) -> Result<Value> {
+        super::linear_distance_bias::validate(op, &input)?;
+        let (query, key) = super::linear_distance_bias::layout(op, input)?;
+        self.keep(op, &query, &key)
+    }
+
+    fn keep(&self, op: &mut OpBuilder<'_>, query: &Value, keys: &Value) -> Result<Value> {
+        let lower = op.onnx("Sub", &[query.into(), Input::I64(self.width)], &[])?;
+        let local = op.onnx("Greater", &[keys.into(), (&lower).into()], &[])?;
+        let prefix = op.onnx("Less", &[keys.into(), Input::I64(self.prefix)], &[])?;
+        let visible = op.onnx("Or", &[(&prefix).into(), (&local).into()], &[])?;
+        let causal = op.onnx("LessOrEqual", &[keys.into(), query.into()], &[])?;
+        op.onnx("And", &[(&visible).into(), (&causal).into()], &[])
+    }
 }
 
 impl Module for PrefixWindowMask {
@@ -143,21 +162,7 @@ impl Module for PrefixWindowMask {
             &[Input::Value(&input.query_positions), Input::Ints(&[1])],
             &[],
         )?;
-        let keys = Input::Value(&input.key_positions);
-        let lower = op.onnx("Sub", &[Input::Value(&query), Input::I64(self.width)], &[])?;
-        let local = op.onnx("Greater", &[keys, Input::Value(&lower)], &[])?;
-        let prefix = op.onnx(
-            "Less",
-            &[Input::Value(&input.key_positions), Input::I64(self.prefix)],
-            &[],
-        )?;
-        let visible = op.onnx("Or", &[Input::Value(&prefix), Input::Value(&local)], &[])?;
-        let causal = op.onnx(
-            "LessOrEqual",
-            &[Input::Value(&input.key_positions), Input::Value(&query)],
-            &[],
-        )?;
-        op.onnx("And", &[Input::Value(&visible), Input::Value(&causal)], &[])
+        self.keep(op, &query, &input.key_positions)
     }
 }
 

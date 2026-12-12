@@ -1,5 +1,172 @@
 // Metadata and cold graph preflight; real numerical/transaction tests are
 // separately discovered in existing Native integration/Engine modules.
+#[test]
+fn prefix_window_dense_export_executes_attention_with_discontinuous_history() -> Result<()> {
+    use onnx_runtime_session::{DevicePreference, InferenceSession, Tensor};
+
+    let mut def = position_definition(None, None);
+    causal(&mut def.layers[0]).mask = CausalMaskPolicy::PrefixWindow {
+        prefix: 2,
+        window: 3,
+    };
+    let exported = lower(&resolve(def, 4, 64)?, 1024, 4096)?;
+    let attention = exported
+        .graph
+        .nodes
+        .values()
+        .find(|node| node.op_type == "Attention")
+        .unwrap();
+    assert_eq!(
+        attention.attr("is_causal").and_then(Attribute::as_int),
+        Some(0)
+    );
+    let producer = |value| {
+        exported
+            .graph
+            .nodes
+            .values()
+            .find(|node| node.outputs.contains(&Some(value)))
+            .unwrap()
+    };
+    let mask = producer(attention.inputs[3].unwrap());
+    assert_eq!(mask.op_type, "And");
+    let union = producer(mask.inputs[0].unwrap());
+    assert_eq!(union.op_type, "Or");
+    assert_eq!(producer(union.inputs[0].unwrap()).op_type, "Less");
+    assert_eq!(producer(union.inputs[1].unwrap()).op_type, "Greater");
+    let causal = producer(mask.inputs[1].unwrap());
+    assert_eq!(causal.op_type, "LessOrEqual");
+    let history_layout = producer(causal.inputs[0].unwrap());
+    assert_eq!(history_layout.op_type, "Unsqueeze");
+    let history_cast = producer(history_layout.inputs[0].unwrap());
+    assert_eq!(history_cast.op_type, "Cast");
+    let history = producer(history_cast.inputs[0].unwrap());
+    assert_eq!(history.op_type, "Concat");
+    assert_eq!(
+        exported
+            .graph
+            .value(history.inputs[0].unwrap())
+            .name
+            .as_deref(),
+        Some("past_position_history")
+    );
+    assert_eq!(
+        exported
+            .graph
+            .value(history.inputs[1].unwrap())
+            .name
+            .as_deref(),
+        Some("position_ids")
+    );
+    assert!(
+        exported
+            .decoder
+            .state_pairs
+            .as_ref()
+            .unwrap()
+            .iter()
+            .any(|pair| pair.input == "past_position_history")
+    );
+
+    let mut graph = GraphBuilder::new(Limits {
+        max_nodes: 100,
+        max_inline_bytes: 4096,
+    });
+    let past = graph.symbol("past")?;
+    let query = graph.input("q", DataType::Float32, vec![1.into(), 2.into(), 1.into()])?;
+    let key = graph.input("k", DataType::Float32, vec![1.into(), 2.into(), 1.into()])?;
+    let value = graph.input("v", DataType::Float32, vec![1.into(), 2.into(), 1.into()])?;
+    let pk = graph.input(
+        "pk",
+        DataType::Float32,
+        vec![1.into(), 1.into(), past, 1.into()],
+    )?;
+    let pv = graph.input(
+        "pv",
+        DataType::Float32,
+        vec![1.into(), 1.into(), past, 1.into()],
+    )?;
+    let positions = graph.input("positions", DataType::Int32, vec![1.into(), 2.into()])?;
+    let history = graph.input("history", DataType::Int32, vec![1.into(), past])?;
+    let history = graph.ops().onnx(
+        "Concat",
+        &[(&history).into(), (&positions).into()],
+        &[("axis", Attribute::Int(1))],
+    )?;
+    let mask = nn::PrefixWindowMask::new(2, 3)?;
+    let (context, cache) = causal_attention(
+        &mut graph.ops(),
+        query,
+        key,
+        value,
+        KvValues { key: pk, value: pv },
+        CausalAttentionOptions {
+            query_heads: 1,
+            kv_heads: 1,
+            cache_dtype: DataType::Float32,
+            scale: None,
+            softcap: None,
+            mask: CausalAttentionMask::PrefixWindow {
+                mask: &mask,
+                positions: &positions,
+                history: &history,
+            },
+        },
+    )?;
+    graph.output("context", &context)?;
+    graph.output("present_key", &cache.key)?;
+    graph.output("present_value", &cache.value)?;
+    let mut session = InferenceSession::builder()
+        .model_graph_with_keyed_weights(graph.finish()?, vec![])
+        .device(DevicePreference::Cpu)
+        .option("optimization", "none")
+        .build()
+        .unwrap();
+    let run = |session: &mut InferenceSession, coordinates: &[i32], retained: &[f32]| {
+        let rows = retained.len();
+        let qk = Tensor::from_f32(&[1, 2, 1], &[0.; 2]).unwrap();
+        let v = Tensor::from_f32(&[1, 2, 1], &[7., 8.]).unwrap();
+        let pk = Tensor::zeros(DataType::Float32, vec![1, 1, rows, 1]).unwrap();
+        let pv = Tensor::from_f32(&[1, 1, rows, 1], retained).unwrap();
+        let coords = |values: &[i32]| {
+            Tensor::from_raw(
+                DataType::Int32,
+                vec![1, values.len()],
+                &values
+                    .iter()
+                    .flat_map(|x| x.to_ne_bytes())
+                    .collect::<Vec<_>>(),
+            )
+            .unwrap()
+        };
+        let outputs = session
+            .run(&[
+                ("q", &qk),
+                ("k", &qk),
+                ("v", &v),
+                ("pk", &pk),
+                ("pv", &pv),
+                ("positions", &coords(&[7, 8])),
+                ("history", &coords(coordinates)),
+            ])
+            .unwrap();
+        assert_eq!(outputs[2].shape, [1, 1, rows + 2, 1]);
+        outputs[0].try_as_slice_f32().unwrap().to_vec()
+    };
+    let dense = run(
+        &mut session,
+        &[0, 1, 2, 3, 4, 5, 6],
+        &[10., 20., 100., 200., 300., 5., 6.],
+    );
+    let retained = run(&mut session, &[0, 1, 5, 6], &[10., 20., 5., 6.]);
+    assert_eq!(dense.len(), 2);
+    for ((dense, retained), expected) in dense.into_iter().zip(retained).zip([9.6, 10.2]) {
+        assert!((dense - retained).abs() < 1e-5);
+        assert!((retained - expected).abs() < 1e-5);
+    }
+    Ok(())
+}
+
 fn position_definition(slopes: Option<Vec<f32>>, window: Option<usize>) -> DenseDefinition {
     let mut def = definition();
     def.position = PositionEncoding::None;
