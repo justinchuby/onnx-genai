@@ -504,6 +504,32 @@ pub(super) struct HostKernelContext<'a> {
     scratch: Option<Mutex<HostScratch<'a>>>,
 }
 
+pub(super) unsafe extern "C" fn bound_output_extent(
+    context: *const ort::OrtKernelContext,
+    slot: usize,
+    axis: usize,
+) -> i64 {
+    // SAFETY: the callback is valid only during Compute on the current Native context.
+    let Some(context) = (unsafe { context.cast::<HostKernelContext<'_>>().as_ref() }) else {
+        return -1;
+    };
+    let Some(output) = context.outputs.get(slot) else {
+        return -1;
+    };
+    if context.acquired_bound_outputs.is_none()
+        || !matches!(output.storage, HostOrtValueStorage::Borrowed { .. })
+    {
+        return -1;
+    }
+    output
+        .tensor
+        .dims
+        .as_ref()
+        .and_then(|dims| dims.get(axis))
+        .copied()
+        .unwrap_or(-1)
+}
+
 fn borrowed_output(output: &mut TensorMut<'_>) -> Result<HostOrtValue> {
     if !output.device.is_host_accessible() {
         return Err(EpError::KernelFailed(format!(

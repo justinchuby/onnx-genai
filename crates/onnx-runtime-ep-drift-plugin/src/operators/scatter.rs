@@ -98,6 +98,7 @@ pub(super) fn supports_elements(
         && fits(updates)
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn emit_checked(
     graph: &mut crate::drift::builder::Builder,
     node: &Node,

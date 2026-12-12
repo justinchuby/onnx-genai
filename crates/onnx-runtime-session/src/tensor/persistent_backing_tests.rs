@@ -572,6 +572,77 @@ fn completion_invalidation_is_shared_permanent_and_refuses_safe_access() {
     );
 }
 
+fn retained_cache_allocator(memory: &CpuBufferMemory) -> HostTensorAllocator {
+    let cpu = CpuExecutionProvider::initialized_with_resources(
+        CpuMemoryResources::default()
+            .with_buffer_memory(memory.clone())
+            .unwrap(),
+    )
+    .unwrap();
+    HostTensorAllocator::new(Arc::new(cpu)).unwrap()
+}
+
+#[test]
+fn quarantined_host_cache_rejects_fallible_clone_copy_and_sync() {
+    let fixture = fixture();
+    let allocator = retained_cache_allocator(&fixture.memory);
+    let bytes = [17; 64];
+    let source = Tensor::from_raw(DataType::Uint8, vec![64], &bytes).unwrap();
+    let mut state = allocator.prepare_retained_host_cache(source, 64).unwrap();
+    assert_eq!(state.try_clone().unwrap().as_bytes(), &bytes);
+    assert_eq!(allocator.copy_tensor(&state).unwrap().as_bytes(), &bytes);
+    state.sync().unwrap();
+
+    state.retained_host_owner().unwrap().invalidate_completion();
+    let assert_quarantined = |message: String| {
+        assert!(
+            message.contains("quarantined") && message.contains("fresh provider and cache"),
+            "{message}"
+        );
+    };
+    assert_quarantined(state.try_clone().unwrap_err().to_string());
+    assert_quarantined(allocator.copy_tensor(&state).unwrap_err().to_string());
+    assert_quarantined(state.sync().unwrap_err().to_string());
+    assert_quarantined(
+        crate::input::RunInput::raw_bytes(&&state)
+            .unwrap_err()
+            .to_string(),
+    );
+    assert_quarantined(state.try_as_host_bytes().unwrap_err().to_string());
+    assert_quarantined(state.unique_host_bytes_mut().unwrap_err().to_string());
+    assert_quarantined(state.into_owned_host_contiguous().unwrap_err().to_string());
+}
+
+#[test]
+fn retained_host_cache_requires_an_independent_copy_before_sequence_conversion() {
+    let fixture = fixture();
+    let allocator = retained_cache_allocator(&fixture.memory);
+    let bytes = [17; 64];
+    let cache = || {
+        let source = Tensor::from_raw(DataType::Uint8, vec![64], &bytes).unwrap();
+        allocator.prepare_retained_host_cache(source, 64).unwrap()
+    };
+    let state = cache();
+    assert!(state.retained_host_owner().is_some());
+    let independent = allocator.copy_tensor(&state).unwrap();
+    let error = crate::sequence::SeqTensor::new(state)
+        .unwrap_err()
+        .to_string();
+    assert!(
+        error.contains("HostTensorAllocator::copy_tensor"),
+        "{error}"
+    );
+    let sequence_element = crate::sequence::SeqTensor::new(independent).unwrap();
+    assert_eq!(sequence_element.as_bytes().unwrap(), &bytes);
+
+    let state = cache();
+    state.retained_host_owner().unwrap().invalidate_completion();
+    let error = crate::sequence::SeqTensor::new(state)
+        .unwrap_err()
+        .to_string();
+    assert!(error.contains("quarantined"), "{error}");
+}
+
 #[test]
 fn device_producers_reject_quarantined_destination_before_dispatch() {
     let Fixture {

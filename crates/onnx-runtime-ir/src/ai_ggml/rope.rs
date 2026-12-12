@@ -92,10 +92,10 @@ impl Mode {
         let mut theta = [1.; 4];
         for i in 0..count {
             let sector = if self.multistream() { i % period } else { 0 };
-            if self == Self::Vision {
-                if let Some(reset) = starts.iter().position(|&start| start == sector) {
-                    theta[reset] = 1.;
-                }
+            if self == Self::Vision
+                && let Some(reset) = starts.iter().position(|&start| start == sector)
+            {
+                theta[reset] = 1.;
             }
             let stream = match self {
                 Self::Normal | Self::Neox => 0,
@@ -198,7 +198,11 @@ pub(super) fn lower(graph: &mut Graph, node: &Node) -> Result<Node, String> {
     };
     let rotary = integer("rotary_dim", None)? as usize;
     let offset = integer("offset", Some(0))? as usize;
-    if rotary == 0 || rotary % 2 != 0 || offset % 2 != 0 || offset + rotary > *width {
+    if rotary == 0
+        || !rotary.is_multiple_of(2)
+        || !offset.is_multiple_of(2)
+        || offset + rotary > *width
+    {
         return Err(format!(
             "Rope rotary_dim must be positive and even, with an even offset and a range inside head width {width}"
         ));

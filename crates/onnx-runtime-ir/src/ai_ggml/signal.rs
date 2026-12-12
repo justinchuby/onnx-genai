@@ -87,7 +87,7 @@ pub(super) fn lower_embedding(graph: &mut Graph, node: &Node) -> Result<Node, St
         let phase = emit_float_node(graph, "Mul", 14, vec![Some(times), Some(frequencies)]);
         let cosine = emit_float_node(graph, "Cos", 7, vec![Some(phase)]);
         let sine = emit_float_node(graph, "Sin", 7, vec![Some(phase)]);
-        if dim % 2 == 0 {
+        if dim.is_multiple_of(2) {
             let mut concat = Node::new(
                 node.id,
                 "Concat",

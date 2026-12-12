@@ -65,13 +65,13 @@ MAIN_FUNCTION($0) {
   float4 sum = ucl::Init<float4>(0.0f);
   for (int k = lane * 4; k < inner; k += 128) {
     float4 x = args.left.Read(0, batch, k / 4);
-    for (int out = 0; out < 4; ++out) {
-      int column = 4 * slice + out;
+    for (int column_lane = 0; column_lane < 4; ++column_lane) {
+      int column = 4 * slice + column_lane;
       if (column >= args.output.Channels()) continue;
       float4 weight = args.right.Read(column, rhs_batch, k / 4);
-      sum[out] += x.x * weight.x;
-      if (k + 1 < inner) sum[out] += x.y * weight.y;
-      if (k + 2 < inner) sum[out] += x.z * weight.z;
+      sum[column_lane] += x.x * weight.x;
+      if (k + 1 < inner) sum[column_lane] += x.y * weight.y;
+      if (k + 2 < inner) sum[column_lane] += x.z * weight.z;
       if (k + 3 < inner) sum[out] += x.w * weight.w;
     }
   }

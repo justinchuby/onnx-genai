@@ -279,8 +279,8 @@ MAIN_FUNCTION($0) {{
     int element = slice * 2 + pair;
     if (element >= {count}) break;
     int word = element / 4;
-    uint packed = ucl::Reinterpret<int, uint>(args.src.Read(0, 0, word / 4)[word % 4]);
-    result[2 * pair] = ((packed >> (8 * (element % 4))) & 255u) != 0u ? 1 : 0;
+    uint packed_word = ucl::Reinterpret<int, uint>(args.src.Read(0, 0, word / 4)[word % 4]);
+    result[2 * pair] = ((packed_word >> (8 * (element % 4))) & 255u) != 0u ? 1 : 0;
   }}
   args.output.Write(result, 0, 0, slice);
 }}
@@ -575,10 +575,10 @@ const INT64_FLOAT_SHADER: &str = r#"
   for (int lane = 0; lane < 4; ++lane) {
     int element = slice * 4 + lane;
     if (element >= ELEMENT_COUNT) break;
-    int4 packed = args.src.Read(0, 0, element / 2);
+    int4 packed_word = args.src.Read(0, 0, element / 2);
     int word = 2 * (element % 2);
-    int lo_signed = packed[word];
-    int hi_signed = packed[word + 1];
+    int lo_signed = packed_word[word];
+    int hi_signed = packed_word[word + 1];
     if (hi_signed == (lo_signed < 0 ? -1 : 0)) {
       result[lane] = ucl::Convert<float>(lo_signed);
       continue;
