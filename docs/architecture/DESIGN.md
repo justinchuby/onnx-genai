@@ -49,6 +49,12 @@ the shared decoder and retires the old physical generation's capture, so
 retaining the checkpoint's device bytes alone cannot authorize later reuse of
 those capture bindings.
 
+For static CUDA weights, a cold decoder candidate acquires its own device
+claims from the same authority before construction. The original decoder
+keeps its claims without re-reserving them, and a failed candidate cannot
+change its bindings. This prepares ownership for parking; it does not yet
+switch or park sessions. Elastic weight-residency budgets are not transferable.
+
 For materialized CPU attention, an append buffer proves retention only when
 its token axis covers the entire cut. This includes global KV, MLA and
 sliding attention that has not evicted rows; a shorter sliding buffer does

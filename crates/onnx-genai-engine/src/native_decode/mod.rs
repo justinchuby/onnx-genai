@@ -246,6 +246,10 @@ pub struct NativeDecodeSession {
     fail_rewind_after: Option<usize>,
     // Last: imported maps/conditioning and executor backing release before grants.
     snapshot_funding: Option<NativeSnapshotFundingOwner>,
+    #[cfg(feature = "native-cuda")]
+    cuda_owner_recipe: Option<load::CudaOwnerLoadRecipe>,
+    #[cfg(feature = "native-cuda")]
+    cuda_owner_leases: Option<crate::engine::memory_plan::CudaOwnerLeases>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

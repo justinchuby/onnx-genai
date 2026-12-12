@@ -2258,6 +2258,10 @@ impl Engine {
                  totals will understate device use by one sequence's KV"
             ),
         }
+        #[cfg(feature = "native-cuda")]
+        if native_session.supports_independent_cuda_owner() {
+            native_session.attach_cuda_owner_leases(governor.plan().take_cuda_owner_leases());
+        }
         // Join the runtime and its execution providers to the engine's timeline.
         // Without this their spans are recorded into a disabled context and
         // `native.session_run` exports as one opaque block.
