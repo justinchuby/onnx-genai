@@ -664,8 +664,8 @@ impl PagedKvCache {
     /// the cold CPU tier, releasing hot residency without dropping any KV.
     ///
     /// This is the engine-side execution of a scheduler
-    /// `ScheduleDecision::preempt` entry. Each page is copied into a cold-tier
-    /// store transactionally, so [`restore_sequence`](Self::restore_sequence)
+    /// `ScheduleDecision::preempt` entry. All cold-tier copies are staged
+    /// before publication, so [`restore_sequence`](Self::restore_sequence)
     /// brings back byte-identical KV and a preempted-then-restored sequence
     /// decodes the same tokens as if it had never been preempted. Both stores
     /// are host-backed: "hot" and "cold" are declared residencies, not devices,
@@ -685,9 +685,7 @@ impl PagedKvCache {
     /// execution of a scheduler `ScheduleDecision::swap_in` entry. Returns the
     /// number of pages promoted.
     pub fn restore_sequence(&mut self, seq: SequenceId) -> Result<usize, KvError> {
-        let start = self.retained_start(seq)?;
-        let end = self.len(seq)?;
-        self.prefetch(seq, start, end)
+        self.page_table.restore_sequence_to_hot(seq)
     }
 
     /// Number of pages backing `seq` currently resident on the hot tier.
@@ -3054,6 +3052,21 @@ mod tests {
         assert_eq!(cache.sequence_hot_pages(seq), page_count);
         let after = cache.materialize_sequence(seq).unwrap();
         assert_eq!(after, before);
+
+        let mut uninterrupted =
+            PagedKvCache::new_with_layer_tensor_configs(2, KvDType::F32, configs.clone(), 8);
+        let reference = uninterrupted.create_sequence();
+        let next = hetero_token(&configs, tokens.len());
+        for token in tokens.iter().chain(std::iter::once(&next)) {
+            uninterrupted
+                .append_token_kv(reference, &borrowed_layers(token))
+                .unwrap();
+        }
+        cache.append_token_kv(seq, &borrowed_layers(&next)).unwrap();
+        assert_eq!(
+            cache.materialize_sequence(seq).unwrap(),
+            uninterrupted.materialize_sequence(reference).unwrap()
+        );
     }
 
     #[test]

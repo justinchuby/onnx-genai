@@ -4290,10 +4290,9 @@ impl Engine {
     /// bookkeeping: a `ScheduleDecision::preempt` entry evicts that sequence's
     /// paged KV off the hot tier (freeing residency for higher-priority work),
     /// and a `ScheduleDecision::swap_in` entry restores it before the sequence
-    /// runs again. Preemption only re-tags the pages' device tier; the KV data
-    /// is preserved in place, so a preempted-then-restored sequence resumes with
-    /// byte-identical KV and decodes the same tokens as if it had never been
-    /// preempted (see [`PagedKvCache::preempt_sequence`]).
+    /// runs again. Each sequence movement stages destination stores before
+    /// publication and preserves page identity and bytes (see
+    /// [`PagedKvCache::preempt_sequence`]).
     ///
     /// When the scheduler emits neither preemption nor swap-in (the common
     /// single-sequence / no-pressure path) this is a no-op, keeping normal

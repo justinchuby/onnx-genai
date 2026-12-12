@@ -710,23 +710,13 @@ impl Page {
         source.copy_to(self.store.as_mut())
     }
 
-    /// Transactionally migrate the complete physical payload to `target`.
-    ///
-    /// Allocation and copying finish before the owning store is replaced, so
-    /// any error leaves the source store and all logical page metadata intact.
-    fn migrate(
-        &mut self,
+    /// Copy the complete physical payload to a candidate destination store.
+    fn prepare_migration(
+        &self,
         target: Device,
         factory: &dyn KvPageStoreFactory,
-    ) -> Result<PageMigration, KvError> {
+    ) -> Result<(Box<dyn KvPageStore>, PageMigration), KvError> {
         let from = self.residency();
-        if from == target {
-            return Ok(PageMigration {
-                from,
-                to: target,
-                bytes_copied: 0,
-            });
-        }
         let storage_types = self.storage_type_summary();
         let migration_error = |error: KvError| KvError::StateMigrationFailed {
             page_id: self.id,
@@ -752,12 +742,14 @@ impl Page {
             .store
             .copy_to(replacement.as_mut())
             .map_err(migration_error)?;
-        self.store = replacement;
-        Ok(PageMigration {
-            from,
-            to: target,
-            bytes_copied,
-        })
+        Ok((
+            replacement,
+            PageMigration {
+                from,
+                to: target,
+                bytes_copied,
+            },
+        ))
     }
 
     fn storage_type_summary(&self) -> String {
@@ -1153,10 +1145,31 @@ impl PageTable {
         }
         let transient_bytes = factory.allocation_bytes(target, page.store_layout);
         let _transient_lease = self.reserve_transient(transient_bytes)?;
+        let (replacement, migration) = page.prepare_migration(target, factory.as_ref())?;
         self.pages
             .get_mut(&page_id)
-            .ok_or(KvError::PageNotFound(page_id))?
-            .migrate(target, factory.as_ref())
+            .expect("prepared page exists")
+            .store = replacement;
+        Ok(migration)
+    }
+
+    fn migrate_residency_set(
+        &mut self,
+        moves: impl IntoIterator<Item = (PageId, Device)>,
+    ) -> Result<(), KvError> {
+        let mut candidates = Vec::new();
+        for (id, target) in moves {
+            let page = self.pages.get(&id).ok_or(KvError::PageNotFound(id))?;
+            let factory = self.migration_factory.as_ref();
+            let lease =
+                self.reserve_transient(factory.allocation_bytes(target, page.store_layout))?;
+            let (store, _) = page.prepare_migration(target, factory)?;
+            candidates.push((id, store, lease));
+        }
+        for (id, store, _lease) in candidates {
+            self.pages.get_mut(&id).expect("prepared page exists").store = store;
+        }
+        Ok(())
     }
 
     fn reserve_transient(
@@ -1903,25 +1916,85 @@ impl PageTable {
     /// sequence or a retained prefix (`ref_count > 1`) are left resident so a
     /// preemption never steals KV still needed by a running peer.
     ///
-    /// Each page is copied transactionally into a cold-tier store. Returns the
-    /// number of pages demoted.
+    /// All replacement stores are prepared before moving any page.
     pub fn evict_sequence_to_cold(&mut self, seq: SequenceId) -> Result<usize, KvError> {
         let Some(page_ids) = self.sequences.get(&seq).cloned() else {
             return Ok(0);
         };
-        let mut demoted = 0;
-        for page_id in page_ids {
-            let should_demote = self.pages.get(&page_id).is_some_and(|page| {
-                page.ref_count <= 1 && matches!(page.residency(), Device::Gpu(_))
-            });
-            if should_demote {
-                self.migrate_page(page_id, Device::Cpu)?;
-                demoted += 1;
+        let mut moves = Vec::new();
+        for id in page_ids {
+            let page = self.pages.get(&id).ok_or(KvError::PageNotFound(id))?;
+            if page.ref_count <= 1 && matches!(page.residency(), Device::Gpu(_)) {
+                moves.push((id, Device::Cpu));
             }
         }
+        let demoted = moves.len();
+        self.migrate_residency_set(moves)?;
         self.stats.hot_evictions += demoted as u64;
         self.publish_counters();
         Ok(demoted)
+    }
+
+    /// Restore all retained pages together, or leave the prior residency intact.
+    pub(crate) fn restore_sequence_to_hot(&mut self, seq: SequenceId) -> Result<usize, KvError> {
+        let mut retained = self
+            .sequences
+            .get(&seq)
+            .ok_or(KvError::SequenceNotFound(seq))?
+            .clone();
+        retained.sort_unstable();
+        retained.dedup();
+        let mut promotions = Vec::new();
+        for &id in &retained {
+            let page = self.pages.get(&id).ok_or(KvError::PageNotFound(id))?;
+            if !matches!(page.residency(), Device::Gpu(_)) {
+                promotions.push((id, Device::Gpu(0)));
+            }
+        }
+        if retained.len() > self.hot_capacity {
+            return Err(KvError::OutOfMemory {
+                needed: retained.len(),
+                available: self.hot_capacity,
+            });
+        }
+        let count = promotions.len();
+        let evictions = self
+            .hot_used_count()
+            .saturating_add(count)
+            .saturating_sub(self.hot_capacity);
+        let mut victims: Vec<_> = if evictions == 0 {
+            Vec::new()
+        } else {
+            self.pages
+                .iter()
+                .filter_map(|(&id, page)| {
+                    (page.ref_count > 0
+                        && matches!(page.residency(), Device::Gpu(_))
+                        && retained.binary_search(&id).is_err())
+                    .then_some((page.last_access, id))
+                })
+                .collect()
+        };
+        victims.sort_unstable();
+        if victims.len() < evictions {
+            return Err(KvError::OutOfMemory {
+                needed: evictions,
+                available: victims.len(),
+            });
+        }
+        self.migrate_residency_set(
+            victims
+                .into_iter()
+                .take(evictions)
+                .map(|(_, id)| (id, Device::Cpu))
+                .chain(promotions),
+        )?;
+        for id in retained {
+            self.touch(id);
+        }
+        self.stats.hot_evictions += evictions as u64;
+        self.publish_counters();
+        Ok(count)
     }
 
     /// Number of pages backing `seq` currently resident on the hot tier.
@@ -1979,6 +2052,67 @@ impl PageTable {
 #[cfg(test)]
 mod migration_tests {
     use super::*;
+
+    #[derive(Debug, Default)]
+    struct FailSecondMigration(std::sync::atomic::AtomicUsize);
+
+    impl KvPageStoreFactory for FailSecondMigration {
+        fn allocation_bytes(&self, residency: Device, layout: PageStoreLayout) -> u64 {
+            HostPageStoreFactory.allocation_bytes(residency, layout)
+        }
+
+        fn create(
+            &self,
+            residency: Device,
+            layout: PageStoreLayout,
+        ) -> Result<Box<dyn KvPageStore>, KvError> {
+            if self.0.fetch_add(1, std::sync::atomic::Ordering::Relaxed) == 1 {
+                return Err(KvError::PageStoreAllocationFailed(
+                    "second page refused".into(),
+                ));
+            }
+            HostPageStoreFactory.create(residency, layout)
+        }
+    }
+
+    #[test]
+    fn later_page_refusal_keeps_the_sequence_in_its_source_tier() {
+        let (mut table, first) = mixed_table();
+        table.hot_capacity = 2;
+        let second = table.allocate(Device::Gpu(0)).unwrap();
+        table.create_sequence(1);
+        for id in [first, second] {
+            table.pages.get_mut(&id).unwrap().ref_count = 1;
+            table.push_page(1, id);
+        }
+        let before = [first, second].map(|id| snapshot(&table.pages[&id]));
+
+        table.set_migration_factory(Arc::new(FailSecondMigration::default()));
+        let error = table.evict_sequence_to_cold(1).unwrap_err();
+        assert!(error.to_string().contains("second page refused"));
+        assert_eq!(table.sequence_hot_pages(1), 2);
+        assert_eq!(table.stats.hot_evictions, 0);
+
+        table.set_migration_factory(Arc::new(HostPageStoreFactory));
+        assert_eq!(table.evict_sequence_to_cold(1).unwrap(), 2);
+        table.set_migration_factory(Arc::new(FailSecondMigration::default()));
+        assert!(
+            table
+                .restore_sequence_to_hot(1)
+                .unwrap_err()
+                .to_string()
+                .contains("second page refused")
+        );
+        assert_eq!(table.sequence_hot_pages(1), 0);
+
+        table.set_migration_factory(Arc::new(HostPageStoreFactory));
+        assert_eq!(table.restore_sequence_to_hot(1).unwrap(), 2);
+        assert_eq!(table.get_sequence(1).unwrap(), [first, second]);
+        assert_eq!(
+            [first, second].map(|id| snapshot(&table.pages[&id])),
+            before
+        );
+    }
 
     #[derive(Debug)]
     struct AllocationFailureFactory;
