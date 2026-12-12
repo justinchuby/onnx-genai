@@ -749,6 +749,7 @@ impl NativeTurnBaseline {
 #[derive(Clone, Copy)]
 enum NativeTurnPreparation {
     ResolvePromptPrefix,
+    AppendPrefill,
     ResetPhysicalState,
 }
 
@@ -802,14 +803,14 @@ impl NativeDecoderTurnParticipant {
                 "cannot admit Native owner retention: the physical decoder is unavailable; reload the model",
             )?;
             if native.supports_past_snapshots()
-                && (native.has_semantic_node_state()?
+                && (active_before != Some(session_id)
+                    || native.has_semantic_node_state()?
                     || super::native_proposer_state::NativeProposerState::requires_owner_retention(
                         engine.native_proposer.as_ref(),
                     )?)
             {
-                // A cold turn's abort resets the physical decoder. Fund the
-                // previous semantic owner before creating that abort authority,
-                // so admission refusal leaves its actual live boundary intact.
+                // Conditioning and abort can both reset the decoder. Capture
+                // its outgoing owner before either can change that boundary.
                 engine.retain_active_native_owner()?;
             }
         }
@@ -829,13 +830,14 @@ impl NativeDecoderTurnParticipant {
             // Prefix slicing can restore an append, but cannot undo a reset or
             // an overwrite. Generation re-evaluates a fully cached final token.
             let preserves_prefix =
-                matches!(preparation, NativeTurnPreparation::ResolvePromptPrefix)
+                !matches!(preparation, NativeTurnPreparation::ResetPhysicalState)
                     && native.request_conditioning_matches_materialized()
                     && engine
                         .native_sessions
                         .get(&session_id)
                         .is_some_and(|state| {
-                            prompt.len() > length
+                            (prompt.len() > length
+                                || matches!(preparation, NativeTurnPreparation::AppendPrefill))
                                 && common_prefix_len(&state.tokens, prompt) >= length
                         });
             if length > 0 && !preserves_prefix {
@@ -1934,10 +1936,12 @@ impl Engine {
             }
         };
 
-        // The prior cache remains active through read-only admission. Detach
-        // only when this cold participant is about to replace physical state.
-        self.native_active_session = None;
-        let begin_generation = {
+        let begin_generation = (|| {
+            self.prepare_native_semantic_owner(
+                NativeSessionTarget::CachedRequest(scheduler_session_id),
+                identity,
+            )?;
+            self.native_active_session = None;
             let native = self
                 .native_session
                 .as_mut()
@@ -1948,7 +1952,7 @@ impl Engine {
                 .prepare_request_conditioning()
                 .and_then(|()| native.reset())
                 .and_then(|()| native.bind_logical_state(turn.identity))
-        };
+        })();
         if let Err(error) = begin_generation {
             self.scheduler.complete(scheduler_session_id);
             return match turn.abort(self, crate::pipeline::TurnAbortReason::ExecutionFailure) {
@@ -2269,7 +2273,6 @@ impl Engine {
                 poison: None,
             },
         );
-        self.evict_native_sessions(id);
         Ok(id)
     }
 
@@ -2323,6 +2326,8 @@ impl Engine {
         {
             return Ok(id);
         }
+        // The private owner is provisional until publication. Evicting here
+        // could remove the physical owner before the turn can retain it.
         let id = self.create_native_session_state()?;
         self.native_default_session = Some(id);
         Ok(id)
@@ -2583,17 +2588,27 @@ impl Engine {
         let next_version = self.next_native_commit_version(session)?;
         self.admit_generate_request_with_scheduler(session, tokens.len(), 0, Priority::Normal)?;
         let result = (|| -> anyhow::Result<PrefillResult> {
-            let turn = NativeDecoderTurnParticipant::admit(
+            let preparation = if cold_start || !self.prefix_reuse_permitted() {
+                NativeTurnPreparation::ResetPhysicalState
+            } else {
+                NativeTurnPreparation::AppendPrefill
+            };
+            let turn = NativeDecoderTurnParticipant::admit_preparing(
                 self,
                 NativeSessionTarget::CachedRequest(session),
                 tokens,
+                preparation,
             )?;
             let result = (|| -> anyhow::Result<PrefillResult> {
+                let active_matches = self.native_active_session == Some(session);
+                self.prepare_native_semantic_owner(
+                    NativeSessionTarget::CachedRequest(session),
+                    identity,
+                )?;
                 self.establish_native_request_conditioning()?;
                 if let Some(callback) = admitted.as_mut() {
                     callback();
                 }
-                let active_matches = self.native_active_session == Some(session);
                 let prefix_reusable = self.prefix_reuse_permitted();
                 let prefix = self
                     .native_sessions
@@ -4223,7 +4238,9 @@ impl Engine {
         }
         #[cfg(feature = "native-backend")]
         if self.decode_backend == EngineDecodeBackend::Native {
-            return self.create_native_session_state();
+            let id = self.create_native_session_state()?;
+            self.evict_native_sessions(id);
+            return Ok(id);
         }
         let decode_state = self.new_target_decode_state()?;
         let id = self.kv_cache.create_sequence();
@@ -5750,7 +5767,7 @@ impl Engine {
 
     /// Retain the actual closed physical owner before a cold rollback guard
     /// could detach it. Immutable retained capsules share their original lease.
-    fn retain_active_native_owner(&mut self) -> anyhow::Result<()> {
+    pub(super) fn retain_active_native_owner(&mut self) -> anyhow::Result<()> {
         let Some(previous) = self.native_active_session else {
             return Ok(());
         };
@@ -5821,10 +5838,9 @@ impl Engine {
 
     /// Resolve retained physical/logical prompt state once, shared by atomic
     /// and streaming generation. This performs no new-token sampling/publication.
-    /// Transfer a logical graph owner before changing request conditioning.
-    /// Host-owned kernels retain the complete executable boundary, including
-    /// KV-only graphs when admitted. Ordinary graphs may discard an advisory
-    /// capsule under Host pressure; fork preparation never substitutes replay.
+    /// Install the destination after turn admission has retained the outgoing
+    /// boundary. Do not retry retention here: workspace preparation may have
+    /// already changed the physical request conditioning.
     fn prepare_native_semantic_owner(
         &mut self,
         target: NativeSessionTarget,
@@ -5841,7 +5857,6 @@ impl Engine {
         {
             return Ok(None);
         }
-        self.retain_active_native_owner()?;
         let native = self
             .native_session
             .as_mut()
@@ -9029,7 +9044,7 @@ mod tests {
             "{error:#}"
         );
         assert_eq!(engine.scheduler.running_count(), 0);
-        assert_eq!(engine.prefill(request)?.prefix_cache_hit_len, 0);
+        assert_eq!(engine.prefill(request)?.prefix_cache_hit_len, 3);
         let other = engine.create_session()?;
         let mut generation = GenerateRequest::new(GeneratePrompt::TokenIds(vec![4, 5, 6]));
         generation.options.max_new_tokens = 1;
@@ -9095,7 +9110,11 @@ mod tests {
             &(prompt)[..]
         );
         assert_eq!(engine.native_sessions[&session].last_access, access);
-        assert_eq!(engine.native_active_session, None);
+        assert_eq!(engine.native_active_session, Some(session));
+        assert_eq!(
+            engine.native_session.as_ref().unwrap().current_len(),
+            prompt.len()
+        );
         assert_eq!(engine.scheduler.running_count(), 0);
         engine.prefill(prefill_request(&prompt))?;
         assert_eq!(
@@ -10543,8 +10562,12 @@ mod native_owner_pressure_tests {
                 session_id: target,
                 generation: engine.native_sessions[&target].generation,
             };
-            let switched = engine
-                .prepare_native_semantic_owner(NativeSessionTarget::Conversation(target), identity);
+            let switched = engine.retain_active_native_owner().and_then(|()| {
+                engine.prepare_native_semantic_owner(
+                    NativeSessionTarget::Conversation(target),
+                    identity,
+                )
+            });
             if required {
                 assert!(
                     format!("{:#}", switched.unwrap_err())

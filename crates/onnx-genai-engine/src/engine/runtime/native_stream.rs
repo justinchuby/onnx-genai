@@ -300,6 +300,9 @@ impl Engine {
         };
         self.last_speculative_stats = SpeculativeStats::default();
         let result = (|| -> anyhow::Result<GenerateResult> {
+            if options.cold_start {
+                self.prepare_native_semantic_owner(target, identity)?;
+            }
             {
                 let native = self
                     .native_session
@@ -603,7 +606,7 @@ mod tests {
             u32::try_from(vocabulary["model"]["vocab"][word].as_u64().unwrap()).unwrap()
         };
         let prompt = vec![id("hello"), id("tok22")];
-        for route in 0..8 {
+        for route in 0..9 {
             let mut engine = Engine::from_dir(
                 &root,
                 EngineConfig {
@@ -612,10 +615,11 @@ mod tests {
                     ..Default::default()
                 },
             )?;
-            let named = matches!(route, 2 | 5)
+            let named = matches!(route, 2 | 5 | 8)
                 .then(|| engine.create_session())
                 .transpose()?;
             let mut observed = Vec::new();
+            let mut outgoing = None;
             for level in [-20.0, 0.0, -20.0] {
                 let inputs = || -> anyhow::Result<Vec<(String, Tensor)>> {
                     Ok(vec![(
@@ -685,10 +689,32 @@ mod tests {
                             assert_eq!(result.prompt_tokens, prompt.len());
                             engine.generate(request)
                         }
+                        8 if level == 0.0 => engine.generate(request),
+                        8 => engine.generate_in_session(named.unwrap(), request),
                         _ => unreachable!(),
                     }
                 })?;
                 assert_eq!(actual.token_ids, [expected], "route={route} level={level}");
+                if route == 8 {
+                    if observed.is_empty() {
+                        outgoing = Some(engine.native_session.as_mut().unwrap().snapshot_past()?);
+                    } else if level == 0.0 {
+                        let before = outgoing.as_ref().unwrap();
+                        let retained = engine.native_sessions[&named.unwrap()]
+                            .retained_execution
+                            .as_ref()
+                            .context(
+                                "conditioned owner must be retained before workspace preparation",
+                            )?
+                            .snapshot();
+                        assert_eq!(
+                            retained.conditioning_identity(),
+                            before.conditioning_identity()
+                        );
+                        assert_eq!(retained.len(), before.len());
+                        assert_eq!(retained.host_contents(), before.host_contents());
+                    }
+                }
                 observed.push(expected);
             }
             assert_ne!(
