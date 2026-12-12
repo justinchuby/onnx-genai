@@ -23,6 +23,9 @@ pub(crate) enum PreparedPrompt {
     Reused {
         tokens: usize,
     },
+    Exact {
+        tokens: usize,
+    },
     Evaluated {
         tokens: usize,
         elapsed: std::time::Duration,
@@ -31,19 +34,21 @@ pub(crate) enum PreparedPrompt {
 impl PreparedPrompt {
     pub(crate) fn tokens(self) -> usize {
         match self {
-            Self::Reused { tokens } | Self::Evaluated { tokens, .. } => tokens,
+            Self::Reused { tokens } | Self::Exact { tokens } | Self::Evaluated { tokens, .. } => {
+                tokens
+            }
         }
     }
     #[cfg(any(feature = "native-backend", test))]
     pub(crate) fn cached_tokens(self) -> usize {
         match self {
-            Self::Reused { tokens } => tokens,
+            Self::Reused { tokens } | Self::Exact { tokens } => tokens,
             Self::Evaluated { .. } => 0,
         }
     }
     fn elapsed(self) -> std::time::Duration {
         match self {
-            Self::Reused { .. } => std::time::Duration::ZERO,
+            Self::Reused { .. } | Self::Exact { .. } => std::time::Duration::ZERO,
             Self::Evaluated { elapsed, .. } => elapsed,
         }
     }

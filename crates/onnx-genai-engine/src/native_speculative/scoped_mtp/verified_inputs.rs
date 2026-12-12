@@ -1,4 +1,5 @@
 use super::target_anchor::MtpTargetAnchor;
+use crate::native_speculative::VerifiedTargetBranch;
 use crate::{TokenId, native_decode::NativeDecodeSession};
 use anyhow::Context;
 
@@ -13,18 +14,14 @@ impl<'a> VerifiedMtpInputs<'a> {
     pub(super) fn from_target(
         anchor: &MtpTargetAnchor,
         target: &mut NativeDecodeSession,
-        history: &'a [TokenId],
+        cut: &VerifiedTargetBranch<'a>,
         actually_forwarded: &[TokenId],
     ) -> anyhow::Result<Self> {
         anchor.validate_for_target(target)?;
         let start = anchor.history().values().len();
-        let materialized = target.current_len();
+        let materialized = cut.materialized.0;
         anyhow::ensure!(
-            materialized <= history.len() && history.len() - materialized <= 1,
-            "MTP verifier history and actual target cursor disagree; preserve explicit final-selected-token lag"
-        );
-        anyhow::ensure!(
-            start <= materialized && history[..start] == *anchor.history().values(),
+            start == cut.base.0 && cut.history.starts_with(anchor.history().values()),
             "MTP target branch does not extend its exact prepared anchor history; abort all proposal participants"
         );
         let proposed_end = start
@@ -33,7 +30,7 @@ impl<'a> VerifiedMtpInputs<'a> {
         // Intersect two actual physical traces. In particular, the last draft
         // prediction is not a head input merely because the target accepted it.
         let end = materialized.min(proposed_end);
-        let inputs = &history[start..end];
+        let inputs = &cut.history[start..end];
         anyhow::ensure!(
             inputs == &actually_forwarded[..inputs.len()],
             "verified MTP branch differs from the actual head input trace; replay from the complete anchor instead of retaining the rejected branch"

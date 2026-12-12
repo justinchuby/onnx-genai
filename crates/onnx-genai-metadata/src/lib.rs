@@ -54,10 +54,12 @@ pub use session_state::{
     SessionStateCarrier, SessionStateFacts, classify_session_state, session_group_aliases,
 };
 pub use state_plan::{
-    ResolvedStateCell, ResolvedStatePlan, StateCarrySource, StateCarrySourceKind, StateFinalWriter,
-    StateIdentity, StateLifecycle, StateReader, StateSemanticRole, StateServiceParticipation,
-    StateSnapshotParticipation, StateSource, StateTransactionParticipation, StateUpdateRelation,
-    StateWriter, resolve_state_plan, validate_state_plan,
+    ResolvedStateCell, ResolvedStateGroup, ResolvedStateGroupMember, ResolvedStatePlan,
+    ResolvedStatePort, StateCarrySource, StateCarrySourceKind, StateCoordinateAxis,
+    StateCoordinateDomain, StateFinalWriter, StateIdentity, StateLifecycle, StateReader,
+    StateSemanticRole, StateServiceParticipation, StateSnapshotParticipation, StateSource,
+    StateTransactionParticipation, StateUpdateRelation, StateWriter, resolve_state_plan,
+    validate_state_plan,
 };
 pub use tool_protocol::{
     MAX_TOOL_CALL_ID_BYTES, MAX_TOOL_CALLS, MAX_TOOL_NAME_BYTES, MAX_TOOL_PAYLOAD_BYTES, ToolCall,

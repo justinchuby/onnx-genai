@@ -1921,6 +1921,20 @@ impl<'a> WorkflowExecutionPlan<'a> {
                 engine.prepare_session_version_advance(session, self.session_turn_version.as_ref().context("named workflow plan lost its pre-admitted incarnation; rebuild the plan before execution")?)
             })
             .transpose()?;
+        let native_session = self
+            .session_id
+            .as_deref()
+            .filter(|_| engine.plan.decode_backend == EngineDecodeBackend::Native);
+        let encoder_producer = native_session
+            .map(|_| engine.encoder_producer())
+            .transpose()?
+            .flatten();
+        let mut encoder_sources = native_session
+            .map(|session| {
+                engine.prepare_encoder_sources(session, &values, row_plan.is_some(), false)
+            })
+            .transpose()?
+            .unwrap_or_default();
         // Admission snapshots the complete canonical plan before any state,
         // effect, or output publication can advance. The lease is deliberately
         // separate: a rejected lease has no transaction to abort.
@@ -1948,6 +1962,72 @@ impl<'a> WorkflowExecutionPlan<'a> {
             )
         };
         let mut transaction = transaction?;
+        // Finish preparing carried bindings before opening a component or host turn.
+        let mut carried_values = PipelineTensors::new();
+        if let Some(session_id) = self.session_id.as_ref() {
+            for (cell, carrier) in session_state.carried() {
+                let resolved = state_plan.cell(cell).with_context(|| {
+                    format!("resolved state plan has no session state '{cell}'")
+                })?;
+                let value = if resolved.transaction.required {
+                    let Some(TurnStateBaseline::Present(value)) = transaction.baseline_state(cell)
+                    else {
+                        continue;
+                    };
+                    clone_value(value)?
+                } else {
+                    let Some(value) = engine
+                        .worker
+                        .session_state
+                        .borrow()
+                        .get_cell(session_id, cell)
+                        .map(|value| clone_value(value))
+                        .transpose()?
+                    else {
+                        continue;
+                    };
+                    value
+                };
+                let value = if let Some(plan) = &row_plan {
+                    let state = &workflow.state[cell];
+                    super::row_state::gather_value_rows(&value, &state.contract.batch_layout, plan)
+                        .with_context(|| format!("apply row plan to session state '{cell}'"))?
+                } else {
+                    value
+                };
+                match carrier {
+                    onnx_genai_metadata::SessionStateCarrier::LoopCarry => {
+                        carried_values.insert(session_state_value_name(cell), value);
+                    }
+                    onnx_genai_metadata::SessionStateCarrier::StateServiceGroup => {
+                        for reader in &resolved.readers {
+                            if let onnx_genai_metadata::StateReader::ComponentPort {
+                                binding, ..
+                            } = reader
+                            {
+                                carried_values.insert(binding.clone(), clone_value(&value)?);
+                            }
+                        }
+                    }
+                    onnx_genai_metadata::SessionStateCarrier::PromptContinuation => {}
+                }
+            }
+        }
+        if let Some(WorkflowNode::Invoke {
+            component, inputs, ..
+        }) = encoder_producer
+        {
+            anyhow::ensure!(
+                !self.component_overrides.contains_key(component)
+                    && inputs
+                        .values()
+                        .all(|binding| !carried_values.contains_key(binding)),
+                "internal encoder producer cannot use component overrides or overlap carried bindings"
+            );
+        }
+        if encoder_producer.is_none() {
+            values.extend(std::mem::take(&mut carried_values));
+        }
         #[cfg(feature = "native-backend")]
         if let Some(set) = engine.backend.native_components.as_ref() {
             *component_turn =
@@ -1983,58 +2063,6 @@ impl<'a> WorkflowExecutionPlan<'a> {
             }
             return Err(error);
         }
-        if let Some(session_id) = self.session_id.as_ref() {
-            for (cell, carrier) in session_state.carried() {
-                let resolved = state_plan.cell(cell).with_context(|| {
-                    format!("resolved state plan has no session state '{cell}'")
-                })?;
-                let value = if resolved.transaction.required {
-                    let Some(TurnStateBaseline::Present(value)) = transaction.baseline_state(cell)
-                    else {
-                        continue;
-                    };
-                    clone_value(value)?
-                } else {
-                    let Some(value) = engine
-                        .worker
-                        .session_state
-                        .borrow()
-                        .get_cell(session_id, cell)
-                        .map(|value| clone_value(value))
-                        .transpose()?
-                    else {
-                        continue;
-                    };
-                    value
-                };
-                let value = if let Some(plan) = &row_plan {
-                    let state = workflow
-                        .state
-                        .get(cell)
-                        .expect("a classified state cell is declared");
-                    super::row_state::gather_value_rows(&value, &state.contract.batch_layout, plan)
-                        .with_context(|| format!("apply row plan to session state '{cell}'"))?
-                } else {
-                    value
-                };
-                match carrier {
-                    onnx_genai_metadata::SessionStateCarrier::LoopCarry => {
-                        values.insert(session_state_value_name(cell), value);
-                    }
-                    onnx_genai_metadata::SessionStateCarrier::StateServiceGroup => {
-                        for reader in &resolved.readers {
-                            let onnx_genai_metadata::StateReader::ComponentPort { binding, .. } =
-                                reader
-                            else {
-                                continue;
-                            };
-                            values.insert(binding.clone(), clone_value(&value)?);
-                        }
-                    }
-                    onnx_genai_metadata::SessionStateCarrier::PromptContinuation => {}
-                }
-            }
-        }
         // Request-aligned values now have the selected extent, not the
         // canonical extent recorded during preparation. Rebind symbols from
         // this transient execution view so a shrinking selection cannot keep
@@ -2058,20 +2086,54 @@ impl<'a> WorkflowExecutionPlan<'a> {
         };
         let mut emit_counts = HashMap::new();
         let mut final_state_refs = HashMap::new();
-        let result = engine.run_workflow_node(
-            &engine.plan.compiled_workflow.graph,
-            workflow,
-            &mut values,
-            &mut symbols,
-            &self.dynamic_symbols,
-            execution_request_count,
-            &mut emit_counts,
-            &mut final_state_refs,
-            &self.component_overrides,
-            &mut publication_journal,
-            &mut pass.telemetry,
-            host,
-        );
+        let mut producer_outputs = PipelineTensors::new();
+        let mut run_node = |node: &WorkflowNode, values: &mut PipelineTensors| {
+            engine.run_workflow_node(
+                node,
+                workflow,
+                values,
+                &mut symbols,
+                &self.dynamic_symbols,
+                execution_request_count,
+                &mut emit_counts,
+                &mut final_state_refs,
+                &self.component_overrides,
+                &mut publication_journal,
+                &mut pass.telemetry,
+                host,
+            )
+        };
+        let result = (|| {
+            if let (
+                Some(session),
+                Some(producer @ WorkflowNode::Invoke { outputs, .. }),
+                WorkflowNode::Sequence { nodes },
+            ) = (
+                native_session,
+                encoder_producer,
+                &engine.plan.compiled_workflow.graph,
+            ) {
+                run_node(producer, &mut values)?;
+                encoder_sources.extend(engine.prepare_encoder_sources(
+                    session,
+                    &values,
+                    row_plan.is_some(),
+                    true,
+                )?);
+                for binding in outputs.values() {
+                    if let Some(value) = values.get(binding) {
+                        producer_outputs.insert(binding.clone(), clone_value(value)?);
+                    }
+                }
+                values.extend(carried_values);
+                for node in &nodes[1..] {
+                    run_node(node, &mut values)?;
+                }
+                Ok(())
+            } else {
+                run_node(&engine.plan.compiled_workflow.graph, &mut values)
+            }
+        })();
         if let Err(error) = result {
             let outcome = abort_workflow_turn(
                 &mut publication_journal,
@@ -2228,7 +2290,22 @@ impl<'a> WorkflowExecutionPlan<'a> {
                         })?)?
                     }
                 };
-                transaction.stage_state(resolved.identity.clone(), &value)?;
+                if let Some(&source) = encoder_sources.get(cell) {
+                    engine.seal_encoder_state(
+                        cell,
+                        source,
+                        &value,
+                        &self.values,
+                        &producer_outputs,
+                    )?;
+                    transaction.stage_state_with_source(
+                        resolved.identity.clone(),
+                        &value,
+                        Some(source),
+                    )?;
+                } else {
+                    transaction.stage_state(resolved.identity.clone(), &value)?;
+                }
             }
             let mut advisory_updates = super::session_tables::StagedSessionWrites::new(
                 &engine.worker.session_allocation_scope,
@@ -8170,6 +8247,13 @@ steps:
     }
 
     fn test_runtime(workflow: WorkflowSpec) -> WorkflowRuntime {
+        test_runtime_with_backend(workflow, crate::EngineDecodeBackend::Ort)
+    }
+
+    fn test_runtime_with_backend(
+        workflow: WorkflowSpec,
+        backend: crate::EngineDecodeBackend,
+    ) -> WorkflowRuntime {
         let directory = onnx_genai_model_io::PipelineModelDirectory {
             root: std::path::PathBuf::from("."),
             metadata_path: None,
@@ -8189,7 +8273,7 @@ steps:
         WorkflowRuntime::hosted(
             std::path::PathBuf::from("."),
             workflow,
-            crate::EngineDecodeBackend::Ort,
+            backend,
             crate::MemoryStrategyPlan::unknown(0, None, "batch admission test"),
             onnx_genai_ort::PipelineModels::hosted(
                 directory,
@@ -8200,6 +8284,294 @@ steps:
             crate::ProcessorAllocationScope::standalone(16 * 1024 * 1024),
         )
         .expect("test runtime")
+    }
+
+    #[cfg(feature = "native-backend")]
+    #[test]
+    fn hosted_encoder_source_survives_decoder_rewind_and_refuses_source_switches()
+    -> anyhow::Result<()> {
+        exercise_hosted_encoder_source(false)
+    }
+
+    #[cfg(feature = "native-backend")]
+    #[test]
+    fn hosted_encoder_source_from_native_graph_is_checked_before_decoder() -> anyhow::Result<()> {
+        exercise_hosted_encoder_source(true)
+    }
+
+    #[cfg(feature = "native-backend")]
+    fn exercise_hosted_encoder_source(internal: bool) -> anyhow::Result<()> {
+        let spec = r#"
+manifest: {}
+inputs:
+  features:
+    contract: { dtype: int64, shape: [3] }
+    role: { kind: opaque }
+    source: { kind: application, name: features }
+  prompt:
+    contract: { dtype: int64, shape: [sequence] }
+    role: { kind: runtime, version: "1.0", role: prompt_tokens }
+    source: { kind: request }
+  bound:
+    contract: { dtype: int64, shape: [] }
+    role: { kind: opaque }
+    source: { kind: literal }
+    required: false
+    default: 16
+  active:
+    contract: { dtype: bool, shape: [] }
+    role: { kind: opaque }
+    source: { kind: literal }
+    required: false
+    default: true
+  done:
+    contract: { dtype: bool, shape: [] }
+    role: { kind: opaque }
+    source: { kind: literal }
+    required: false
+    default: false
+outputs:
+  tokens:
+    contract: { dtype: int64, shape: [generated] }
+    role: tokens
+    stage: pre_adapter
+components:
+  decoder:
+    implementation: { kind: binding }
+    contract: { id: test.source.decoder, version: "1" }
+    ports:
+      inputs: { memory: { dtype: int64, shape: [3] } }
+      outputs:
+        memory: { dtype: int64, shape: [3] }
+        token: { dtype: int64, shape: [1] }
+state:
+  memory:
+    contract: { dtype: int64, shape: [3] }
+    scope: session
+    initializer: features
+    recurrence: { kind: invariant }
+    management: runtime
+    release_boundary: session
+    service_group: source
+  history:
+    contract: { dtype: int64, shape: [sequence] }
+    scope: session
+    initializer: prompt
+    recurrence: { kind: bounded, axis: 0, max: bound }
+    management: runtime
+    release_boundary: session
+    session:
+      policy: exclusive
+      continuation: { kind: prompt_prefix, prompt_input: prompt, tokens_output: tokens }
+serving:
+  active: active
+  done: done
+  state_service:
+    groups:
+      source:
+        kind: cross_attention
+        layout: source_frames
+        sequence_axis: 0
+        update: { kind: replace }
+        ports:
+          decoder: { memory: { input: memory, output: memory } }
+steps:
+  - kind: invoke
+    component: decoder
+    inputs: { memory: features }
+    outputs: { memory: recorded, token: decoded }
+  - kind: emit
+    value: decoded
+    output: tokens
+    mode: append
+"#;
+        let spec = if internal {
+            spec.replace(
+                "components:\n  decoder:\n    implementation: { kind: binding }\n    contract: { id: test.source.decoder, version: \"1\" }",
+                "components:\n  encoder:\n    implementation: { kind: onnx, artifact: encoder.onnx.textproto }\n    ports:\n      inputs: { features: { dtype: int64, shape: [3] } }\n      outputs: { encoded: { dtype: int64, shape: [3] } }\n  decoder:\n    implementation: { kind: onnx, artifact: decoder.onnx.textproto }",
+            )
+            .replace("initializer: features", "initializer: encoded")
+            .replace("steps:\n", "steps:\n  - kind: invoke\n    component: encoder\n    inputs: { features: features }\n    outputs: { encoded: encoded }\n")
+            .replace("inputs: { memory: features }", "inputs: { memory: encoded }")
+            .replace("        memory: { dtype:", "        present: { dtype:")
+            .replace("input: memory, output: memory", "input: memory, output: present")
+            .replace("outputs: { memory: recorded", "outputs: { present: recorded")
+        } else {
+            spec.to_owned()
+        };
+        let workflow: WorkflowSpec = serde_yaml::from_str(&spec)?;
+        let mut runtime = test_runtime_with_backend(workflow, crate::EngineDecodeBackend::Native);
+        let models = tempfile::tempdir()?;
+        if internal {
+            use super::super::native_component::{NativeComponentSet, NativeComponentSources};
+            let encoder = models.path().join("encoder.onnx.textproto");
+            let decoder = models.path().join("decoder.onnx.textproto");
+            std::fs::write(
+                &encoder,
+                r#"
+ir_version: 9
+opset_import { version: 18 }
+graph {
+  name: "encoder"
+  input { name: "features" type { tensor_type { elem_type: 7 shape { dim { dim_value: 3 } } } } }
+  output { name: "encoded" type { tensor_type { elem_type: 7 shape { dim { dim_value: 3 } } } } }
+  initializer { name: "offset" data_type: 7 int64_data: 1 }
+  node { op_type: "Abs" input: "features" output: "magnitude" }
+  node { op_type: "Add" input: "magnitude" input: "offset" output: "encoded" }
+}
+"#,
+            )?;
+            std::fs::write(
+                &decoder,
+                r#"
+ir_version: 9
+opset_import { version: 18 }
+graph {
+  name: "decoder"
+  input { name: "memory" type { tensor_type { elem_type: 7 shape { dim { dim_value: 3 } } } } }
+  output { name: "present" type { tensor_type { elem_type: 7 shape { dim { dim_value: 3 } } } } }
+  output { name: "token" type { tensor_type { elem_type: 7 shape { dim { dim_value: 1 } } } } }
+  initializer { name: "index" data_type: 7 dims: 1 int64_data: 0 }
+  node { op_type: "Identity" input: "memory" output: "present" }
+  node { op_type: "Gather" input: "memory" input: "index" output: "token" }
+}
+"#,
+            )?;
+            let mut components = NativeComponentSet::load(
+                NativeComponentSources::Files {
+                    models: &BTreeMap::from([
+                        ("encoder".into(), encoder),
+                        ("decoder".into(), decoder),
+                    ]),
+                    weights: &Default::default(),
+                },
+                &crate::NativeDecodeDevice::Cpu,
+                Default::default(),
+                None,
+                &Default::default(),
+            )?;
+            components
+                .bind_semantic_payload_scope(runtime.worker.session_allocation_scope.clone())?;
+            runtime.backend.native_components = Some(std::cell::RefCell::new(components));
+        }
+        #[derive(Default)]
+        struct SourceHost {
+            invocations: usize,
+            node_boundaries: usize,
+        }
+        impl WorkflowNodeHost for SourceHost {
+            fn observe_boundary(&mut self, boundary: GenerationBoundary) -> anyhow::Result<()> {
+                if matches!(boundary, GenerationBoundary::BeforeWorkflowNode) {
+                    self.node_boundaries += 1;
+                }
+                Ok(())
+            }
+
+            fn hosted_contracts(&self) -> &'static [&'static str] {
+                &["test.source.decoder"]
+            }
+            fn execute_contract_node(
+                &mut self,
+                call: WorkflowNodeRequest<'_>,
+            ) -> anyhow::Result<bool> {
+                self.invocations += 1;
+                let source = clone_value(&call.values[&call.inputs["memory"]])?;
+                let token = source.to_vec_i64()?[0];
+                call.values.insert(call.outputs["memory"].clone(), source);
+                call.values.insert(
+                    call.outputs["token"].clone(),
+                    Value::from_slice_i64(&[token], &[1])?,
+                );
+                Ok(true)
+            }
+        }
+        fn run(
+            runtime: &WorkflowRuntime,
+            id: &str,
+            data: &[i64; 3],
+            host: &mut SourceHost,
+        ) -> anyhow::Result<Vec<i64>> {
+            let mut generation = GenerateRequest::new(GeneratePrompt::TokenIds(vec![1, 2]));
+            generation.options.max_new_tokens = 1;
+            let request = PipelineGenerateRequest::new(generation)
+                .with_session_id(id)
+                .with_input("features", Value::from_slice_i64(data, &[3])?);
+            let mut execution =
+                WorkflowExecutionPlan::new_hosted(runtime, request, host.hosted_contracts())?;
+            let (outputs, _) = execution.execute_retained_with_host(&mut Some(host))?;
+            Ok(outputs["tokens"].to_vec_i64()?)
+        }
+        let mut host = SourceHost::default();
+        let tokens = run(&runtime, "a", &[3, 5, 7], &mut host)?;
+        assert_eq!(tokens, [if internal { 4 } else { 3 }]);
+        let checkpoint = runtime.checkpoint_session("a")?;
+        let calls = host.invocations;
+        let boundaries = host.node_boundaries;
+        let error = run(&runtime, "a", &[4, 5, 7], &mut host).unwrap_err();
+        assert!(format!("{error:#}").contains("source changed"));
+        assert_eq!(host.invocations, calls);
+        assert_eq!(host.node_boundaries - boundaries, usize::from(internal));
+        assert_eq!(runtime.session_conversation_len("a"), Some(3));
+        runtime.rewind_encoder_session_decoder("a", 1)?;
+        assert_eq!(runtime.session_conversation_len("a"), Some(1));
+        assert_eq!(
+            runtime
+                .worker
+                .session_state
+                .borrow()
+                .get_cell("a", "memory")
+                .unwrap()
+                .to_vec_i64()?,
+            if internal { [4, 6, 8] } else { [3, 5, 7] }
+        );
+        // The real graph may map different request bytes to the same frozen
+        // encoder output. After rewind, only the output identifies the source.
+        let equivalent_input = if internal { [-3, -5, -7] } else { [3, 5, 7] };
+        assert_eq!(run(&runtime, "a", &equivalent_input, &mut host)?, tokens);
+        assert_eq!(runtime.session_conversation_len("a"), Some(4));
+        runtime.restore_session_checkpoint("a", &checkpoint)?;
+        assert_eq!(runtime.session_conversation_len("a"), Some(3));
+        if internal {
+            let calls = host.invocations;
+            assert!(
+                format!(
+                    "{:#}",
+                    run(&runtime, "a", &[-4, -5, -7], &mut host).unwrap_err()
+                )
+                .contains("source changed")
+            );
+            assert_eq!(host.invocations, calls);
+            assert_eq!(runtime.session_conversation_len("a"), Some(3));
+        }
+        runtime.reset_session_state("a")?;
+        run(&runtime, "a", &[4, 5, 7], &mut host)?;
+        assert!(
+            runtime
+                .restore_session_checkpoint("a", &checkpoint)
+                .unwrap_err()
+                .to_string()
+                .contains("source identity")
+        );
+        assert_eq!(
+            runtime
+                .worker
+                .session_state
+                .borrow()
+                .get_cell("a", "memory")
+                .unwrap()
+                .to_vec_i64()?,
+            if internal { [5, 6, 8] } else { [4, 5, 7] }
+        );
+        runtime.reset_session_state("a")?;
+        run(&runtime, "a", &[3, 5, 7], &mut host)?;
+        assert!(
+            runtime
+                .restore_session_checkpoint("a", &checkpoint)
+                .unwrap_err()
+                .to_string()
+                .contains("reset epoch")
+        );
+        Ok(())
     }
 
     fn run_test_node(

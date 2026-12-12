@@ -1055,15 +1055,13 @@ impl NativeDecodeSession {
             tails.len() == plans.len(),
             "compact Native verification omitted a KV binding; return all compiled outputs"
         );
-        let old_conditioning = self.last_conditioning.take();
-        let result = self.finalize_cpu_logits_and_hidden(
+        let (result, conditioning) = self.prepare_cpu_logits_and_hidden(
             logits,
             hidden,
             false,
             NativeCpuForwardPurpose::Generation,
-        );
-        let conditioning = std::mem::replace(&mut self.last_conditioning, old_conditioning);
-        let NativeCpuDecodeResult::Logits(logits) = result? else {
+        )?;
+        let NativeCpuDecodeResult::Logits(logits) = result else {
             unreachable!("compact verification requests all logits");
         };
         Ok(Some((
@@ -1238,6 +1236,27 @@ impl NativeDecodeSession {
 
         let mut owned = Vec::with_capacity(self.step_inputs.len());
         for binding in &self.step_inputs {
+            if let Some(compact) = self
+                .compact_gqa
+                .iter()
+                .find(|compact| binding.name == compact.positions || binding.name == compact.query)
+            {
+                anyhow::ensure!(
+                    !supplied.contains_key(binding.name.as_str()),
+                    "compact GQA position input '{}' is runtime-owned; remove the caller-supplied tensor",
+                    binding.name
+                );
+                let cursor = i64::try_from(past_len).context("compact GQA cursor exceeds Int64")?;
+                let tensor = if binding.name == compact.query {
+                    tensor::i64_tensor_with(&allocator, vec![], |_| cursor)?
+                } else {
+                    let rows = past_len.min(compact.max_rows);
+                    let start = i64::try_from(past_len - rows)?;
+                    tensor::i64_tensor_with(&allocator, vec![rows], |row| start + row as i64)?
+                };
+                owned.push((binding.name.clone(), tensor));
+                continue;
+            }
             if self
                 .request_bindings
                 .as_ref()
@@ -1332,16 +1351,16 @@ impl NativeDecodeSession {
     }
 
     /// Turn the raw logits / hidden outputs of a CPU forward pass into a decode
-    /// result: greedy argmax or full-logits extraction plus recording the
+    /// candidate: greedy argmax or full logits plus the owned
     /// declared hidden state. Shared by both CPU decode paths; per-mode KV
     /// output handling stays in each caller.
-    fn finalize_cpu_logits_and_hidden(
-        &mut self,
+    fn prepare_cpu_logits_and_hidden(
+        &self,
         logits: Option<Tensor>,
         mut hidden: std::collections::BTreeMap<String, Tensor>,
         greedy: bool,
         purpose: NativeCpuForwardPurpose<'_>,
-    ) -> anyhow::Result<NativeCpuDecodeResult> {
+    ) -> anyhow::Result<(NativeCpuDecodeResult, Option<NativeConditioningOutputs>)> {
         let logits = logits
             .with_context(|| format!("native decoder omitted logits output '{}'", self.logits))?;
         let result = if greedy {
@@ -1357,7 +1376,7 @@ impl NativeDecodeSession {
             }
             NativeCpuDecodeResult::Logits(logits)
         };
-        self.last_conditioning = if self.conditioning_outputs.is_empty() {
+        let conditioning = if self.conditioning_outputs.is_empty() {
             None
         } else {
             let tensors = self.conditioning_outputs.iter().map(|name| {
@@ -1381,7 +1400,7 @@ impl NativeDecodeSession {
                 }
             })
         };
-        Ok(result)
+        Ok((result, conditioning))
     }
 
     pub(crate) fn embedding_hidden_sequence(
@@ -1393,6 +1412,7 @@ impl NativeDecodeSession {
             self.cuda.is_none(),
             "native embedding extraction requires host-accessible outputs; select the native CPU device for this operation"
         );
+        self.check_fixed_attention_context(0, token_ids.len())?;
         let name = requested.or(self.hidden_output.as_deref()).with_context(|| format!(
             "model does not expose a usable per-token hidden-state output; declare hidden_output or EmbeddingOptions::hidden_state_output (available outputs: {:?})",
             self.session.outputs().iter().map(|output| &output.name).collect::<Vec<_>>()
@@ -1456,7 +1476,7 @@ impl NativeDecodeSession {
 
     /// Sequence positions come from the declared sequence input. An embedding
     /// producer may insert media rows without inventing tokenizer IDs.
-    fn invocation_sequence_rows(
+    pub(super) fn invocation_sequence_rows(
         &self,
         token_ids: &[TokenId],
         supplied: &[(String, Tensor)],
@@ -1607,12 +1627,14 @@ impl NativeDecodeSession {
             "external KV decoder returned an unbound auxiliary output; bind only a logits and KV decoder"
         );
         let logits = tensors.into_iter().nth(logit_index).flatten();
-        match self.finalize_cpu_logits_and_hidden(
+        let (result, conditioning) = self.prepare_cpu_logits_and_hidden(
             logits,
             Default::default(),
             false,
             NativeCpuForwardPurpose::Generation,
-        )? {
+        )?;
+        self.last_conditioning = conditioning;
+        match result {
             NativeCpuDecodeResult::Logits(logits) => Ok((logits, stats)),
             NativeCpuDecodeResult::Token(_) => unreachable!("full logits were requested"),
         }
@@ -1759,6 +1781,19 @@ impl NativeDecodeSession {
         undo: &mut Vec<(String, usize, Vec<u8>)>,
     ) -> anyhow::Result<NativeCpuDecodeResult> {
         let sequence_rows = self.invocation_sequence_rows(token_ids, supplied_inputs)?;
+        if !self.compact_gqa.is_empty() || self.prefix_window.is_some() {
+            anyhow::ensure!(
+                sequence_rows > 0 && past_len == self.current_len,
+                "compact Native CPU GQA requires nonempty forward rows at the current cursor {}; restore the exact checkpoint before continuing",
+                self.current_len
+            );
+            for compact in &self.compact_gqa {
+                compact.validate_cut(previous, past_len)?;
+            }
+            if let Some(prefix) = &self.prefix_window {
+                prefix.validate_cut(previous, past_len)?;
+            }
+        }
         let total_len = past_len
             .checked_add(sequence_rows)
             .context("native decode context length overflow")?;
@@ -1794,6 +1829,14 @@ impl NativeDecodeSession {
                     .map(|(name, tensor)| (name.as_str(), tensor.tensor())),
             )
             .collect::<Vec<_>>();
+        if let Some(prefix) = &self.prefix_window {
+            let positions = bindings
+                .iter()
+                .find(|(name, _)| *name == prefix.positions)
+                .context("prefix-window forward requires its declared absolute position input")?
+                .1;
+            prefix.validate_positions(positions, sequence_rows, |row| past_len + row)?;
+        }
         if let Some(frame) = &self.request_bindings {
             bindings.extend(
                 frame
@@ -1970,6 +2013,44 @@ impl NativeDecodeSession {
             } else if self.conditioning_outputs.contains(&metadata.name) {
                 hidden.insert(metadata.name.clone(), tensor);
             } else if let Some(past) = self.present_to_past.get(&metadata.name) {
+                if let Some(prefix) = self
+                    .prefix_window
+                    .as_ref()
+                    .filter(|binding| binding.contains(past))
+                {
+                    let allocator = tensor::host_tensors_for_session(&self.session)?;
+                    let retained = prefix.stage(&allocator, past, &tensor, past_len, total_len)?;
+                    let rank = retained.shape.len();
+                    next_past.insert_owned(past, retained, rank)?;
+                    continue;
+                }
+                if let Some(compact) = self
+                    .compact_gqa
+                    .iter()
+                    .find(|compact| compact.past.contains(past))
+                {
+                    anyhow::ensure!(
+                        tensor.shape.get(2) == Some(&sequence_rows),
+                        "compact GQA candidate '{}' does not cover every forward row; check the private output shape",
+                        metadata.name
+                    );
+                    let prior = bindings
+                        .iter()
+                        .find(|(name, _)| *name == past)
+                        .map(|(_, tensor)| *tensor)
+                        .with_context(|| {
+                            format!("compact GQA lost retained input '{past}' before publication")
+                        })?;
+                    let allocator = tensor::host_tensors_for_session(&self.session)?;
+                    let retained = paged_gqa::stage_compact_host_rows(
+                        &allocator,
+                        prior,
+                        &tensor,
+                        compact.max_rows,
+                    )?;
+                    next_past.insert_owned(past, retained, 4)?;
+                    continue;
+                }
                 // Canonical resolved bindings distinguish whole replacement
                 // from append, including low-rank and dynamically bounded state.
                 // Typed compressed records retain their separate transition rule.
@@ -2113,11 +2194,13 @@ impl NativeDecodeSession {
                 bail!("native decoder omitted present output '{present}'");
             }
         }
-        let result = self.finalize_cpu_logits_and_hidden(logits, hidden, greedy, purpose)?;
+        let (result, conditioning) =
+            self.prepare_cpu_logits_and_hidden(logits, hidden, greedy, purpose)?;
         drop(fetch_span);
 
         let _kv_span = onnx_genai_ort::prof_span!("native.kv_update");
         self.past = next_past.finish()?;
+        self.last_conditioning = conditioning;
         self.current_len = total_len;
         Ok(result)
     }
@@ -2311,9 +2394,11 @@ impl NativeDecodeSession {
                 );
             }
         }
-        let result = self.finalize_cpu_logits_and_hidden(logits, hidden, greedy, purpose)?;
+        let (result, conditioning) =
+            self.prepare_cpu_logits_and_hidden(logits, hidden, greedy, purpose)?;
         drop(fetch_span);
 
+        self.last_conditioning = conditioning;
         self.current_len = total_len;
         Ok(result)
     }
@@ -2322,6 +2407,31 @@ impl NativeDecodeSession {
 #[cfg(test)]
 mod fixed_kv_append_tests {
     use super::*;
+    use std::collections::BTreeMap;
+
+    #[test]
+    fn host_step_preparation_does_not_publish_conditioning() -> anyhow::Result<()> {
+        let session = super::super::tests::tiny_decoder(false);
+        let io = super::super::tests::tiny_decoder_io();
+        let mut decoder = NativeDecodeSession::from_session_with_io(session, &io)?;
+        decoder.conditioning_outputs = Arc::from(["features".to_owned()]);
+        let prepare = |decoder: &NativeDecodeSession, value| {
+            decoder.prepare_cpu_logits_and_hidden(
+                Some(Tensor::from_f32(&[1, 1, 2], &[0., 1.])?),
+                BTreeMap::from([("features".into(), Tensor::from_f32(&[1, 1, 1], &[value])?)]),
+                true,
+                NativeCpuForwardPurpose::Generation,
+            )
+        };
+        let (_, prior) = prepare(&decoder, 3.)?;
+        decoder.last_conditioning = prior;
+        let (_, discarded) = prepare(&decoder, 7.)?;
+        assert_eq!(discarded.as_ref().unwrap().get("features"), Some(&[7.][..]));
+        drop(discarded);
+        assert_eq!(decoder.conditioning_output("features"), Some(&[3.][..]));
+        assert_eq!(decoder.current_len(), 0);
+        Ok(())
+    }
 
     #[test]
     fn fixed_kv_append_uses_the_actual_position_and_checks_capacity() -> anyhow::Result<()> {

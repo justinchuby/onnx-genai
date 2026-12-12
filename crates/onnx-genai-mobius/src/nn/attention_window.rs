@@ -110,6 +110,86 @@ impl Module for SlidingWindowMask {
     }
 }
 
+/// Opt-in causal attention over leading token rows and a trailing window.
+/// The mask consumes absolute positions rather than inferring them from cache length.
+#[derive(Clone)]
+pub struct PrefixWindowMask {
+    prefix: i64,
+    width: i64,
+}
+
+pub struct PrefixWindowInputs {
+    /// Nonnegative int64 absolute query positions, in query row order.
+    pub query_positions: Value,
+    /// Nonnegative int64 absolute key positions, one per K/V row in storage order.
+    /// Include current keys and provide each logical token at most once.
+    pub key_positions: Value,
+}
+
+impl PrefixWindowMask {
+    /// Both counts must be positive; width includes the current query token.
+    pub fn new(prefix: usize, width: usize) -> Result<Self> {
+        let prefix = i64::try_from(prefix)
+            .ok()
+            .filter(|&n| n > 0)
+            .ok_or_else(|| {
+                MobiusError::InvalidArgument(
+                    "attention prefix length must be positive and fit int64".into(),
+                )
+            })?;
+        Ok(Self {
+            prefix,
+            width: SlidingWindowMask::new(width)?.width,
+        })
+    }
+
+    pub(crate) fn batched(
+        &self,
+        op: &mut OpBuilder<'_>,
+        input: super::PositionBiasInputs,
+    ) -> Result<Value> {
+        super::linear_distance_bias::validate(op, &input)?;
+        let (query, key) = super::linear_distance_bias::layout(op, input)?;
+        self.keep(op, &query, &key)
+    }
+
+    fn keep(&self, op: &mut OpBuilder<'_>, query: &Value, keys: &Value) -> Result<Value> {
+        let lower = op.onnx("Sub", &[query.into(), Input::I64(self.width)], &[])?;
+        let local = op.onnx("Greater", &[keys.into(), (&lower).into()], &[])?;
+        let prefix = op.onnx("Less", &[keys.into(), Input::I64(self.prefix)], &[])?;
+        let visible = op.onnx("Or", &[(&prefix).into(), (&local).into()], &[])?;
+        let causal = op.onnx("LessOrEqual", &[keys.into(), query.into()], &[])?;
+        op.onnx("And", &[(&visible).into(), (&causal).into()], &[])
+    }
+}
+
+impl Module for PrefixWindowMask {
+    type Inputs = PrefixWindowInputs;
+    /// Boolean `[query_rows, key_rows]` attention keep mask.
+    type Outputs = Value;
+
+    fn forward(&self, op: &mut OpBuilder<'_>, input: PrefixWindowInputs) -> Result<Value> {
+        for (role, value) in [
+            ("query", &input.query_positions),
+            ("key", &input.key_positions),
+        ] {
+            if !op.type_info(value)?.is_some_and(|info| {
+                info.rank() == 1 && info.dtype == onnx_runtime_ir::DataType::Int64
+            }) {
+                return Err(MobiusError::InvalidArgument(format!(
+                    "prefix-window mask {role} positions must be a rank-one int64 tensor of absolute token indices"
+                )));
+            }
+        }
+        let query = op.onnx(
+            "Unsqueeze",
+            &[Input::Value(&input.query_positions), Input::Ints(&[1])],
+            &[],
+        )?;
+        self.keep(op, &query, &input.key_positions)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

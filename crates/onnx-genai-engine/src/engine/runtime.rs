@@ -682,6 +682,8 @@ pub(crate) fn native_state_boundary<T>(
 
 #[cfg(feature = "native-backend")]
 pub(crate) struct NativeDecoderTurnParticipant {
+    #[cfg(feature = "native-cuda")]
+    cuda_owner_swap: Option<CudaOwnerSwapUndo>,
     output_authority: NativeTurnOutputAuthority,
     turn: crate::pipeline::TurnTransaction,
     session_id: SessionId,
@@ -694,6 +696,45 @@ pub(crate) struct NativeDecoderTurnParticipant {
     proposer_undo: Option<super::native_proposer_state::NativeProposerState>,
     speculative_stats: SpeculativeStats,
     connector_stats: ConnectorStats,
+}
+
+#[cfg(feature = "native-cuda")]
+struct CudaOwnerSwapUndo {
+    previous: SessionId,
+}
+
+#[cfg(feature = "native-cuda")]
+impl CudaOwnerSwapUndo {
+    fn publish(
+        engine: &mut Engine,
+        previous: SessionId,
+        target: SessionId,
+        candidate: crate::native_decode::NativeDecodeSession,
+    ) -> Self {
+        let outgoing = engine
+            .native_session
+            .replace(candidate)
+            .expect("admitted decoder");
+        engine
+            .native_sessions
+            .get_mut(&previous)
+            .expect("admitted owner")
+            .parked_cuda_owner = Some(Box::new(outgoing));
+        engine.native_active_session = Some(target);
+        Self { previous }
+    }
+
+    fn rollback(self, engine: &mut Engine) {
+        let outgoing = engine
+            .native_sessions
+            .get_mut(&self.previous)
+            .expect("the admitted turn retains its outgoing logical owner")
+            .parked_cuda_owner
+            .take()
+            .expect("the admitted turn retains its outgoing CUDA decoder");
+        engine.native_session = Some(*outgoing);
+        engine.native_active_session = Some(self.previous);
+    }
 }
 
 #[cfg(feature = "native-backend")]
@@ -716,12 +757,44 @@ impl NativeSessionTarget {
 #[cfg(feature = "native-backend")]
 struct NativePreparedSessionPrompt {
     prefix: crate::decode_loop::PreparedPrompt,
-    semantic_snapshot: Option<(usize, Arc<NativePrefixSnapshot>)>,
+    semantic_snapshot: Option<(Vec<TokenId>, Arc<NativePrefixSnapshot>)>,
+}
+
+#[cfg(feature = "native-backend")]
+fn native_semantic_prefix_key(
+    native: &crate::native_decode::NativeDecodeSession,
+    prefix: &[TokenId],
+) -> Vec<TokenId> {
+    let mut key = Vec::with_capacity(18 + prefix.len());
+    // The trie is engine-local. With file identity disabled the loaded
+    // artifact is still bound by the snapshot's unforgeable physical origin.
+    let conditioning = native.conditioning_identity();
+    for identity in [
+        native.state_identity.as_ref(),
+        conditioning.as_ref().map(|identity| identity.bytes()),
+    ] {
+        key.push(u32::from(identity.is_some()));
+        if let Some(bytes) = identity {
+            key.extend(
+                bytes
+                    .chunks_exact(4)
+                    .map(|word| u32::from_le_bytes([word[0], word[1], word[2], word[3]])),
+            );
+        }
+    }
+    key.extend_from_slice(prefix);
+    key
 }
 
 #[cfg(feature = "native-backend")]
 enum NativeTurnBaseline {
     Empty,
+    ExactCpu(crate::native_decode::sequence_state::SequenceState),
+    CudaPrefix {
+        length: usize,
+        checkpoint: crate::native_decode::RecurrentStateSnapshot,
+        conditioning: crate::native_decode::NativeConditioningCheckpoint,
+    },
     PreservedPrefix {
         length: usize,
         host_past: Option<crate::native_decode::NativeHostPastCheckpoint>,
@@ -739,7 +812,8 @@ impl NativeTurnBaseline {
     fn len(&self) -> Option<usize> {
         match self {
             Self::Empty => None,
-            Self::PreservedPrefix { length, .. } => Some(*length),
+            Self::ExactCpu(boundary) => Some(boundary.position()),
+            Self::PreservedPrefix { length, .. } | Self::CudaPrefix { length, .. } => Some(*length),
             Self::Complete { snapshot, .. } => Some(snapshot.len()),
         }
     }
@@ -749,6 +823,7 @@ impl NativeTurnBaseline {
 #[derive(Clone, Copy)]
 enum NativeTurnPreparation {
     ResolvePromptPrefix,
+    AppendPrefill,
     ResetPhysicalState,
 }
 
@@ -756,6 +831,50 @@ enum NativeTurnPreparation {
 impl NativeDecoderTurnParticipant {
     pub(crate) fn output_authority(&self) -> &NativeTurnOutputAuthority {
         &self.output_authority
+    }
+
+    fn retain_exact_cpu_baseline(
+        &mut self,
+        engine: &mut Engine,
+        prompt: &[TokenId],
+        prepared: &mut crate::decode_loop::PreparedPrompt,
+    ) -> anyhow::Result<()> {
+        use crate::native_decode::sequence_state::{MaterializedPosition, SequenceState};
+
+        if engine.native_active_session != Some(self.session_id)
+            || engine.native_proposer.is_some()
+            || !matches!(self.baseline, NativeTurnBaseline::PreservedPrefix { .. })
+        {
+            return Ok(());
+        }
+        let state = engine
+            .native_sessions
+            .get(&self.session_id)
+            .context("admitted Native continuation lost its logical session; reopen the session")?;
+        let native = engine
+            .native_session
+            .as_mut()
+            .context("admitted Native continuation lost its physical decoder; reload the model")?;
+        let length = native.current_len();
+        if length > 0
+            && self.baseline.len() == Some(length)
+            && matches!(prepared, crate::decode_loop::PreparedPrompt::Reused { tokens } if *tokens == length)
+            && state.ngram_checkpoint.is_none()
+            && prompt.len() > length
+            && matches!(state.tokens.len().checked_sub(length), Some(0 | 1))
+            && native.request_conditioning_matches_materialized()
+            && SequenceState::eligible(native)?
+            && prompt.starts_with(&state.tokens)
+        {
+            self.output_authority.ensure_native(native)?;
+            let checkpoint = SequenceState::capture(native, state.tokens.clone())?;
+            let suffix = checkpoint.continuation(native, MaterializedPosition(length), prompt)?;
+            *prepared = crate::decode_loop::PreparedPrompt::Exact {
+                tokens: prompt.len() - suffix.len(),
+            };
+            self.baseline = NativeTurnBaseline::ExactCpu(checkpoint);
+        }
+        Ok(())
     }
 
     fn admit(
@@ -792,6 +911,63 @@ impl NativeDecoderTurnParticipant {
     ) -> anyhow::Result<Self> {
         let session_id = target.id();
         let identity = engine.native_turn_identity(session_id)?;
+        #[cfg(feature = "native-cuda")]
+        {
+            anyhow::ensure!(
+                engine.native_sessions[&session_id]
+                    .parked_cuda_owner
+                    .is_none(),
+                "CUDA session {session_id} has a parked decoder; restore its checkpoint or reset the session before generating"
+            );
+            if let Some(previous) = engine.native_active_session
+                && previous != session_id
+                && engine.native_default_session != Some(previous)
+                && matches!(target, NativeSessionTarget::Conversation(_))
+                && engine
+                    .native_session
+                    .as_ref()
+                    .is_some_and(|native| native.supports_independent_cuda_owner())
+            {
+                anyhow::ensure!(
+                    engine.native_sessions[&session_id].tokens.is_empty(),
+                    "CUDA session {session_id} has history but no parked decoder; reset it before switching to a fresh physical owner"
+                );
+                anyhow::ensure!(
+                    engine.workflow.native_component_run_count().is_none(),
+                    "CUDA owner parking cannot retain auxiliary workflow participants; switch using a standalone decoder"
+                );
+                anyhow::ensure!(
+                    engine.native_proposer.is_none()
+                        && engine.draft.is_none()
+                        && engine.eagle3.is_none(),
+                    "CUDA owner switching cannot retain a shared proposer; close the active session or disable speculation before switching"
+                );
+                anyhow::ensure!(
+                    engine
+                        .native_sessions
+                        .values()
+                        .all(|state| state.parked_cuda_owner.is_none()),
+                    "CUDA owner switching supports one parked decoder; close or reset the parked session before switching"
+                );
+                let mut candidate = engine
+                    .native_session
+                    .as_ref()
+                    .expect("checked governed CUDA owner")
+                    .prepare_cuda_owner_candidate()?;
+                candidate.bind_logical_state(identity)?;
+                let undo = CudaOwnerSwapUndo::publish(engine, previous, session_id, candidate);
+                return match Self::admit_preparing(engine, target, prompt, preparation) {
+                    Ok(mut turn) => {
+                        turn.cuda_owner_swap = Some(undo);
+                        Ok(turn)
+                    }
+                    Err(error) => {
+                        undo.rollback(engine);
+                        Err(error)
+                    }
+                };
+            }
+        }
         let active_before = engine.native_active_session;
         if active_before.is_some()
             && (active_before != Some(session_id)
@@ -802,14 +978,14 @@ impl NativeDecoderTurnParticipant {
                 "cannot admit Native owner retention: the physical decoder is unavailable; reload the model",
             )?;
             if native.supports_past_snapshots()
-                && (native.has_semantic_node_state()?
+                && (active_before != Some(session_id)
+                    || native.has_semantic_node_state()?
                     || super::native_proposer_state::NativeProposerState::requires_owner_retention(
                         engine.native_proposer.as_ref(),
                     )?)
             {
-                // A cold turn's abort resets the physical decoder. Fund the
-                // previous semantic owner before creating that abort authority,
-                // so admission refusal leaves its actual live boundary intact.
+                // Conditioning and abort can both reset the decoder. Capture
+                // its outgoing owner before either can change that boundary.
                 engine.retain_active_native_owner()?;
             }
         }
@@ -829,13 +1005,14 @@ impl NativeDecoderTurnParticipant {
             // Prefix slicing can restore an append, but cannot undo a reset or
             // an overwrite. Generation re-evaluates a fully cached final token.
             let preserves_prefix =
-                matches!(preparation, NativeTurnPreparation::ResolvePromptPrefix)
+                !matches!(preparation, NativeTurnPreparation::ResetPhysicalState)
                     && native.request_conditioning_matches_materialized()
                     && engine
                         .native_sessions
                         .get(&session_id)
                         .is_some_and(|state| {
-                            prompt.len() > length
+                            (prompt.len() > length
+                                || matches!(preparation, NativeTurnPreparation::AppendPrefill))
                                 && common_prefix_len(&state.tokens, prompt) >= length
                         });
             if length > 0 && !preserves_prefix {
@@ -857,6 +1034,16 @@ impl NativeDecoderTurnParticipant {
                         .context("capture complete native state before prompt replacement")?,
                     _lease: lease,
                 }
+            } else if preserves_prefix
+                && let Some(checkpoint) = native
+                    .capture_cuda_turn_checkpoint()
+                    .context("capture stable CUDA state before native append")?
+            {
+                NativeTurnBaseline::CudaPrefix {
+                    length,
+                    checkpoint,
+                    conditioning: native.capture_conditioning_checkpoint(),
+                }
             } else {
                 let host_past = native.capture_host_past_checkpoint();
                 let recurrent = (host_past.is_none() && length > 0 && native.has_recurrent_state())
@@ -874,10 +1061,14 @@ impl NativeDecoderTurnParticipant {
         // Complete boundaries already own these bytes. Prefix-only and cold
         // boundaries still need semantic kernel undo independently of KV length.
         let node_undo = if !matches!(&baseline, NativeTurnBaseline::Complete { .. })
-            && native.supports_past_snapshots()
+            && (native.supports_past_snapshots()
+                || matches!(&baseline, NativeTurnBaseline::CudaPrefix { .. }))
         {
             let bytes = native.node_state_payload_bytes()?;
-            if bytes == 0 {
+            if bytes == 0
+                && (!matches!(&baseline, NativeTurnBaseline::CudaPrefix { .. })
+                    || !native.has_semantic_node_state()?)
+            {
                 None
             } else {
                 let lease = onnx_runtime_memory_governor::MemoryGovernor::reserve(
@@ -898,16 +1089,18 @@ impl NativeDecoderTurnParticipant {
         } else {
             None
         };
-        let proposer_undo = native
-            .supports_past_snapshots()
-            .then(|| {
-                super::native_proposer_state::NativeProposerState::capture(
-                    engine.native_proposer.as_ref(),
-                )
-            })
-            .transpose()
-            .context("admit the complete Native proposer undo boundary before executing a turn")?;
+        let proposer_undo = (native.supports_past_snapshots()
+            || matches!(&baseline, NativeTurnBaseline::CudaPrefix { .. }))
+        .then(|| {
+            super::native_proposer_state::NativeProposerState::capture(
+                engine.native_proposer.as_ref(),
+            )
+        })
+        .transpose()
+        .context("admit the complete Native proposer undo boundary before executing a turn")?;
         Ok(Self {
+            #[cfg(feature = "native-cuda")]
+            cuda_owner_swap: None,
             node_undo,
             proposer_undo,
             turn: crate::pipeline::TurnTransaction::admit_runtime_participant(
@@ -951,12 +1144,47 @@ impl NativeDecoderTurnParticipant {
         self.output_authority.turn.set(NativeOutputPhase::Aborted);
         engine.last_speculative_stats = self.speculative_stats;
         engine.connector.restore_stats(self.connector_stats);
+        #[cfg(feature = "native-cuda")]
+        if let Some(undo) = self.cuda_owner_swap.take() {
+            undo.rollback(engine);
+            return Ok(self.turn.abort(reason)?);
+        }
         let materialized_len = self.baseline.len();
+        let cuda_prefix = matches!(&self.baseline, NativeTurnBaseline::CudaPrefix { .. });
+        let restore_proposer = |engine: &Engine| {
+            native_state_boundary("proposer rollback", || {
+                self.proposer_undo.as_ref().map_or(Ok(()), |state| {
+                    state.rollback(
+                        engine.native_proposer.as_ref(),
+                        "Native turn proposer rollback failed",
+                    )
+                })
+            })
+        };
+        let early_proposer = cuda_prefix.then(|| restore_proposer(engine));
         let restored = native_state_boundary("target rollback", || {
             let native = engine.native_session.as_mut().context(
                 "cannot abort atomic native decoder turn: native decoder session is unavailable",
             )?;
             let restored = match self.baseline {
+                NativeTurnBaseline::CudaPrefix {
+                    checkpoint,
+                    conditioning,
+                    ..
+                } => {
+                    native.ensure_logical_state(self.identity)?;
+                    if let Some((saved, _lease)) = &self.node_undo {
+                        native.restore_node_states(saved)?;
+                    }
+                    if early_proposer.as_ref().is_some_and(Result::is_err) {
+                        return Ok(());
+                    }
+                    return native.restore_cuda_turn_checkpoint(&checkpoint, conditioning);
+                }
+                NativeTurnBaseline::ExactCpu(boundary) => {
+                    native.ensure_logical_state(self.identity)?;
+                    boundary.restore_aborted_turn(native, &self.output_authority)
+                }
                 NativeTurnBaseline::PreservedPrefix {
                     length,
                     host_past,
@@ -972,7 +1200,7 @@ impl NativeDecoderTurnParticipant {
                     } else {
                         native.rewind(length)
                     };
-                    restored.and_then(|()| native.restore_conditioning_checkpoint(conditioning))
+                    restored.and_then(|()| native.restore_conditioning_checkpoint(&conditioning))
                 }
                 NativeTurnBaseline::Complete { snapshot, _lease } => {
                     native.ensure_logical_state(self.identity)?;
@@ -990,14 +1218,7 @@ impl NativeDecoderTurnParticipant {
         });
         // Attempt both rollbacks even if one fails. A proposer is separately
         // mutable physical execution state, not a cache of the target's tokens.
-        let proposer_restored = native_state_boundary("proposer rollback", || {
-            self.proposer_undo.as_ref().map_or(Ok(()), |state| {
-                state.rollback(
-                    engine.native_proposer.as_ref(),
-                    "Native turn proposer rollback failed",
-                )
-            })
-        });
+        let proposer_restored = early_proposer.unwrap_or_else(|| restore_proposer(engine));
         let restored = match (restored, proposer_restored) {
             (Ok(()), Ok(())) => Ok(()),
             (Err(error), Ok(())) | (Ok(()), Err(error)) => Err(error),
@@ -1274,6 +1495,24 @@ impl SessionStore for NativeSessions<'_> {
         let engine = &mut *self.0;
         let identity = engine.ensure_native_session_dispatchable(id)?;
         let position = target.get();
+        let state = &engine.native_sessions[&id];
+        #[cfg(feature = "native-cuda")]
+        anyhow::ensure!(
+            state.parked_cuda_owner.is_none(),
+            "cannot rewind parked CUDA session {id}; resume it with its checkpoint or reset the session"
+        );
+        let next_revision = (position < state.tokens.len())
+            .then(|| engine.next_native_commit_version(id))
+            .transpose()?;
+        if engine.native_active_session != Some(id)
+            && let Some(boundary) = &state.retained_execution
+        {
+            anyhow::ensure!(
+                position >= boundary.snapshot().len(),
+                "cannot rewind dormant Native session {id} to {position}: its exact materialized boundary is {}; restore a checkpoint at the desired position",
+                boundary.snapshot().len()
+            );
+        }
         let materialized_len = if engine.native_active_session == Some(id) {
             engine
                 .native_session
@@ -1313,6 +1552,13 @@ impl SessionStore for NativeSessions<'_> {
         let last_access = engine.touch_native_session();
         if let Some(state) = engine.native_sessions.get_mut(&id) {
             state.last_access = last_access;
+            if let Some(revision) = next_revision {
+                state.commit_version = revision;
+                state.ngram_checkpoint = None;
+                if materialized_len.is_some_and(|length| position < length) {
+                    state.retained_execution = None;
+                }
+            }
         }
         Ok(())
     }
@@ -1357,6 +1603,10 @@ impl SessionStore for NativeSessions<'_> {
             .get_mut(&id)
             .expect("native session was preflighted before physical reset");
         state.retained_execution = None;
+        #[cfg(feature = "native-cuda")]
+        {
+            state.parked_cuda_owner = None;
+        }
         state.tokens.clear();
         state.ngram_checkpoint = None;
         state.last_access = last_access;
@@ -1934,10 +2184,12 @@ impl Engine {
             }
         };
 
-        // The prior cache remains active through read-only admission. Detach
-        // only when this cold participant is about to replace physical state.
-        self.native_active_session = None;
-        let begin_generation = {
+        let begin_generation = (|| {
+            self.prepare_native_semantic_owner(
+                NativeSessionTarget::CachedRequest(scheduler_session_id),
+                identity,
+            )?;
+            self.native_active_session = None;
             let native = self
                 .native_session
                 .as_mut()
@@ -1948,7 +2200,7 @@ impl Engine {
                 .prepare_request_conditioning()
                 .and_then(|()| native.reset())
                 .and_then(|()| native.bind_logical_state(turn.identity))
-        };
+        })();
         if let Err(error) = begin_generation {
             self.scheduler.complete(scheduler_session_id);
             return match turn.abort(self, crate::pipeline::TurnAbortReason::ExecutionFailure) {
@@ -2262,6 +2514,8 @@ impl Engine {
             NativeSessionState {
                 commit_version: super::model::NativeSessionCommitVersion::initial(),
                 retained_execution: None,
+                #[cfg(feature = "native-cuda")]
+                parked_cuda_owner: None,
                 tokens: TokenIds::default(),
                 ngram_checkpoint: None,
                 last_access,
@@ -2269,7 +2523,6 @@ impl Engine {
                 poison: None,
             },
         );
-        self.evict_native_sessions(id);
         Ok(id)
     }
 
@@ -2323,6 +2576,8 @@ impl Engine {
         {
             return Ok(id);
         }
+        // The private owner is provisional until publication. Evicting here
+        // could remove the physical owner before the turn can retain it.
         let id = self.create_native_session_state()?;
         self.native_default_session = Some(id);
         Ok(id)
@@ -2583,17 +2838,27 @@ impl Engine {
         let next_version = self.next_native_commit_version(session)?;
         self.admit_generate_request_with_scheduler(session, tokens.len(), 0, Priority::Normal)?;
         let result = (|| -> anyhow::Result<PrefillResult> {
-            let turn = NativeDecoderTurnParticipant::admit(
+            let preparation = if cold_start || !self.prefix_reuse_permitted() {
+                NativeTurnPreparation::ResetPhysicalState
+            } else {
+                NativeTurnPreparation::AppendPrefill
+            };
+            let turn = NativeDecoderTurnParticipant::admit_preparing(
                 self,
                 NativeSessionTarget::CachedRequest(session),
                 tokens,
+                preparation,
             )?;
             let result = (|| -> anyhow::Result<PrefillResult> {
+                let active_matches = self.native_active_session == Some(session);
+                self.prepare_native_semantic_owner(
+                    NativeSessionTarget::CachedRequest(session),
+                    identity,
+                )?;
                 self.establish_native_request_conditioning()?;
                 if let Some(callback) = admitted.as_mut() {
                     callback();
                 }
-                let active_matches = self.native_active_session == Some(session);
                 let prefix_reusable = self.prefix_reuse_permitted();
                 let prefix = self
                     .native_sessions
@@ -4167,10 +4432,9 @@ impl Engine {
     /// bookkeeping: a `ScheduleDecision::preempt` entry evicts that sequence's
     /// paged KV off the hot tier (freeing residency for higher-priority work),
     /// and a `ScheduleDecision::swap_in` entry restores it before the sequence
-    /// runs again. Preemption only re-tags the pages' device tier; the KV data
-    /// is preserved in place, so a preempted-then-restored sequence resumes with
-    /// byte-identical KV and decodes the same tokens as if it had never been
-    /// preempted (see [`PagedKvCache::preempt_sequence`]).
+    /// runs again. Each sequence movement stages destination stores before
+    /// publication and preserves page identity and bytes (see
+    /// [`PagedKvCache::preempt_sequence`]).
     ///
     /// When the scheduler emits neither preemption nor swap-in (the common
     /// single-sequence / no-pressure path) this is a no-op, keeping normal
@@ -4223,7 +4487,9 @@ impl Engine {
         }
         #[cfg(feature = "native-backend")]
         if self.decode_backend == EngineDecodeBackend::Native {
-            return self.create_native_session_state();
+            let id = self.create_native_session_state()?;
+            self.evict_native_sessions(id);
+            return Ok(id);
         }
         let decode_state = self.new_target_decode_state()?;
         let id = self.kv_cache.create_sequence();
@@ -4252,12 +4518,12 @@ impl Engine {
         Ok(id)
     }
 
-    /// Checkpoint the current logical token boundary for a persistent session.
+    /// Record the current logical token position for a persistent session.
     ///
     /// The returned checkpoint is intentionally small: restoring a session uses
     /// the same rewind machinery as speculative decoding and keeps prefix-cache
-    /// page ownership intact. Checkpoints are invalid after the session is
-    /// closed or reset.
+    /// page ownership intact. This is a rewind marker, not an executable
+    /// snapshot. Use `checkpoint_native_session` for exact Native restore.
     pub fn checkpoint_session(&self, session_id: SessionId) -> anyhow::Result<SessionCheckpoint> {
         #[cfg(feature = "native-backend")]
         if self.decode_backend == EngineDecodeBackend::Native {
@@ -4284,6 +4550,16 @@ impl Engine {
         tokens: RewindTokenCount,
     ) -> anyhow::Result<SessionPosition> {
         #[cfg(feature = "native-backend")]
+        if self.decode_backend == EngineDecodeBackend::Native && !self.holds_decode_core() {
+            let current = self.session_token_count(session_id)?;
+            let remaining = current.checked_sub(tokens.get()).with_context(|| {
+                format!("cannot rewind hosted session {session_id} by {} tokens from position {current}", tokens.get())
+            })?;
+            let position = SessionPosition::new(remaining);
+            self.rewind_session_to(session_id, position)?;
+            return Ok(position);
+        }
+        #[cfg(feature = "native-backend")]
         if self.decode_backend == EngineDecodeBackend::Native {
             return session_state::rewind_by(&mut NativeSessions(self), session_id, tokens.get());
         }
@@ -4301,6 +4577,21 @@ impl Engine {
         session_id: SessionId,
         position: SessionPosition,
     ) -> anyhow::Result<()> {
+        #[cfg(feature = "native-backend")]
+        if self.decode_backend == EngineDecodeBackend::Native && !self.holds_decode_core() {
+            let current = self.session_token_count(session_id)?;
+            anyhow::ensure!(
+                position.get() <= current,
+                "cannot rewind hosted session {session_id} from {current} to {}: choose an earlier decoder position",
+                position.get()
+            );
+            if position.get() != current {
+                self.workflow
+                    .rewind_encoder_session_decoder(&session_id.to_string(), position.get())?;
+                self.workflow_sessions.insert(session_id, position.get());
+            }
+            return Ok(());
+        }
         #[cfg(feature = "native-backend")]
         if self.decode_backend == EngineDecodeBackend::Native {
             return session_state::rewind_to(&mut NativeSessions(self), session_id, position);
@@ -4393,11 +4684,20 @@ impl Engine {
     /// the last turn produce".
     pub fn session_token_count(&self, session_id: SessionId) -> anyhow::Result<usize> {
         if !self.holds_decode_core() {
-            return self
+            let count = self
                 .workflow_sessions
                 .get(&session_id)
                 .copied()
-                .with_context(|| format!("session {session_id} not found"));
+                .with_context(|| format!("session {session_id} not found"))?;
+            if self.decode_backend == EngineDecodeBackend::Native
+                && self.workflow.has_session_encoder_source()
+            {
+                return Ok(self
+                    .workflow
+                    .session_conversation_len(&session_id.to_string())
+                    .unwrap_or(count));
+            }
+            return Ok(count);
         }
         #[cfg(feature = "native-backend")]
         if self.decode_backend == EngineDecodeBackend::Native {
@@ -5750,7 +6050,7 @@ impl Engine {
 
     /// Retain the actual closed physical owner before a cold rollback guard
     /// could detach it. Immutable retained capsules share their original lease.
-    fn retain_active_native_owner(&mut self) -> anyhow::Result<()> {
+    pub(super) fn retain_active_native_owner(&mut self) -> anyhow::Result<()> {
         let Some(previous) = self.native_active_session else {
             return Ok(());
         };
@@ -5821,10 +6121,9 @@ impl Engine {
 
     /// Resolve retained physical/logical prompt state once, shared by atomic
     /// and streaming generation. This performs no new-token sampling/publication.
-    /// Transfer a logical graph owner before changing request conditioning.
-    /// Host-owned kernels retain the complete executable boundary, including
-    /// KV-only graphs when admitted. Ordinary graphs may discard an advisory
-    /// capsule under Host pressure; fork preparation never substitutes replay.
+    /// Install the destination after turn admission has retained the outgoing
+    /// boundary. Do not retry retention here: workspace preparation may have
+    /// already changed the physical request conditioning.
     fn prepare_native_semantic_owner(
         &mut self,
         target: NativeSessionTarget,
@@ -5841,7 +6140,6 @@ impl Engine {
         {
             return Ok(None);
         }
-        self.retain_active_native_owner()?;
         let native = self
             .native_session
             .as_mut()
@@ -5900,11 +6198,6 @@ impl Engine {
     ) -> anyhow::Result<NativePreparedSessionPrompt> {
         let retained_owner = self.prepare_native_semantic_owner(target, identity)?;
         self.establish_native_request_conditioning()?;
-        let conditioning = self
-            .native_session
-            .as_ref()
-            .context("Native request conditioning participant is unavailable")?
-            .conditioning_identity();
         let session_id = target.id();
         let cached_request = matches!(target, NativeSessionTarget::CachedRequest(_));
         let mut pending_semantic_snapshot = None;
@@ -5948,47 +6241,43 @@ impl Engine {
             });
         let mut restored_prefix_len = None;
         let mut evaluated_semantic_prefix = None;
-        let mut should_store_semantic_snapshot = false;
+        let mut semantic_key = None;
         if !active_matches
             && supports_past_snapshots
             && let Some(boundary) = semantic_prefix_len
         {
+            let native = self
+                .native_session
+                .as_ref()
+                .context("Native prefix identity requires the loaded decoder")?;
+            let key = native_semantic_prefix_key(native, &prompt_tokens[..boundary]);
             self.native_recurrent_prefix_stats.lookups += 1;
-            if let Some((matched, snapshot)) = self
+            if let Some((_, snapshot)) = self
                 .prefix_cache
-                .lookup_snapshot::<NativePrefixSnapshot>(prompt_tokens)
-                .filter(|(matched, snapshot)| {
-                    *matched >= boundary
-                        && *matched < prompt_tokens.len()
-                        && snapshot.snapshot.conditioning_identity() == conditioning
-                })
+                .lookup_snapshot::<NativePrefixSnapshot>(&key)
+                .filter(|(matched, _)| *matched == key.len())
             {
                 let native = self
                     .native_session
                     .as_mut()
                     .context("native decoder session is unavailable")?;
-                match native.restore_past_snapshot(&snapshot.snapshot) {
-                    Ok(()) => {
-                        self.native_recurrent_prefix_stats.hits += 1;
-                        self.native_recurrent_prefix_stats.restored_tokens += matched as u64;
-                        restored_prefix_len = Some(matched);
-                    }
-                    Err(error) => {
-                        tracing::debug!(
-                            "skipping native recurrent prefix snapshot restore after failure: \
-                         {error:#}"
-                        );
-                    }
-                }
+                anyhow::ensure!(
+                    snapshot.loaded_identity == native.state_identity
+                        && snapshot.snapshot.conditioning_identity()
+                            == native.conditioning_identity(),
+                    "Native semantic prefix snapshot belongs to another loaded artifact or conditioning source; discard the cache before retrying"
+                );
+                native.restore_affine_host_snapshot(&snapshot.snapshot, &snapshot.origin)
+                    .context("restore an already funded Native semantic prefix; discard the cache if its origin or state is invalid")?;
+                self.native_recurrent_prefix_stats.hits += 1;
+                self.native_recurrent_prefix_stats.restored_tokens += boundary as u64;
+                restored_prefix_len = Some(boundary);
             } else {
-                should_store_semantic_snapshot = true;
+                semantic_key = Some((boundary, key));
             }
         }
 
-        if should_store_semantic_snapshot
-            && supports_past_snapshots
-            && let Some(boundary) = semantic_prefix_len
-        {
+        if let Some((boundary, key)) = semantic_key {
             if let Some(control) = control {
                 control.report_prompt_progress(crate::pipeline::PromptProgress {
                     total: prompt_tokens.len(),
@@ -6049,10 +6338,16 @@ impl Engine {
                         }
                     };
                     if let Some(lease) = lease {
+                        let native = self
+                            .native_session
+                            .as_ref()
+                            .context("publish Native prefix only for its loaded decoder")?;
                         pending_semantic_snapshot = Some((
-                            boundary,
+                            key,
                             Arc::new(NativePrefixSnapshot {
                                 snapshot,
+                                loaded_identity: native.state_identity,
+                                origin: Arc::clone(native.physical_output_origin()),
                                 _lease: lease,
                             }),
                         ));
@@ -6224,7 +6519,7 @@ impl Engine {
         options.max_new_tokens = scheduled.max_tokens;
         let mut staged_output =
             CommitOnlyTokenStager::new(native_output_stage_limit(options.max_new_tokens));
-        let turn = match NativeDecoderTurnParticipant::admit(self, target, &prompt_tokens) {
+        let mut turn = match NativeDecoderTurnParticipant::admit(self, target, &prompt_tokens) {
             Ok(turn) => turn,
             Err(error) => {
                 self.scheduler.complete(session_id);
@@ -6260,13 +6555,16 @@ impl Engine {
 
         let mut pending_semantic_snapshot = None;
         let result = (|| -> anyhow::Result<NativeBufferedExecution> {
-            let prepared = self.prepare_native_session_prompt(
+            let mut prepared = self.prepare_native_session_prompt(
                 target,
                 identity,
                 &prompt_tokens,
                 &options,
                 control,
             )?;
+            if matches!(target, NativeSessionTarget::Conversation(_)) && speculation.is_none() {
+                turn.retain_exact_cpu_baseline(self, &prompt_tokens, &mut prepared.prefix)?;
+            }
             pending_semantic_snapshot = prepared.semantic_snapshot;
 
             let mut result = {
@@ -6393,9 +6691,8 @@ impl Engine {
                     state.ngram_checkpoint = Some(map);
                 }
                 state.last_access = last_access;
-                if let Some((boundary, snapshot)) = pending_semantic_snapshot.take() {
-                    self.prefix_cache
-                        .insert_snapshot(&prompt_tokens[..boundary], snapshot);
+                if let Some((key, snapshot)) = pending_semantic_snapshot.take() {
+                    self.prefix_cache.insert_snapshot(&key, snapshot);
                     self.native_recurrent_prefix_stats.stores += 1;
                 }
                 if let Some(control) = control {
@@ -6700,6 +6997,61 @@ mod tests {
                 ..EngineConfig::default()
             },
         )
+    }
+
+    #[cfg(feature = "native-backend")]
+    #[test]
+    fn cpu_hybrid_exact_checkpoint_restores_aborted_admitted_turn() -> anyhow::Result<()> {
+        use crate::native_decode::{NativeDecodeSession, state_coupled_hybrid_decoder};
+
+        let mut engine = tiny_native_cold_engine()?;
+        let id = engine.create_session()?;
+        let mut decoder = NativeDecodeSession::from_session(state_coupled_hybrid_decoder())?;
+        decoder.decode(&[1, 2], 0)?;
+        engine.native_session = Some(decoder);
+        engine.native_active_session = Some(id);
+        engine
+            .native_sessions
+            .get_mut(&id)
+            .context("new session missing")?
+            .tokens = crate::TokenIds::copy_from(
+            crate::ProcessorAllocationScope::standalone(64),
+            &[1, 2, 4],
+            crate::ProcessorAllocationRole::History,
+        )?;
+        let baseline = engine
+            .native_session
+            .as_ref()
+            .unwrap()
+            .host_present_kv("past_key_values.1.key")
+            .context("initial append state missing")?;
+
+        let prompt = [1, 2, 4, 5];
+        let mut turn = NativeDecoderTurnParticipant::admit(
+            &mut engine,
+            NativeSessionTarget::Conversation(id),
+            &prompt,
+        )?;
+        let mut prepared = crate::decode_loop::PreparedPrompt::Reused { tokens: 2 };
+        turn.retain_exact_cpu_baseline(&mut engine, &prompt, &mut prepared)?;
+        assert!(matches!(
+            prepared,
+            crate::decode_loop::PreparedPrompt::Exact { tokens: 2 }
+        ));
+        assert!(matches!(turn.baseline, NativeTurnBaseline::ExactCpu(_)));
+        engine.native_session.as_mut().unwrap().decode(&[9], 2)?;
+        turn.abort(&mut engine, crate::pipeline::TurnAbortReason::Cancellation)?;
+        let decoder = engine.native_session.as_mut().unwrap();
+        assert_eq!(decoder.current_len(), 2);
+        assert_eq!(
+            decoder.host_present_kv("past_key_values.1.key"),
+            Some(baseline)
+        );
+        assert_eq!(engine.native_sessions[&id].tokens.as_slice(), &[1, 2, 4]);
+        let mut serial = NativeDecodeSession::from_session(state_coupled_hybrid_decoder())?;
+        serial.decode(&[1, 2], 0)?;
+        assert_eq!(decoder.decode(&[4], 2)?[0], serial.decode(&[4], 2)?[0]);
+        Ok(())
     }
 
     #[cfg(feature = "native-backend")]
@@ -7454,10 +7806,12 @@ mod tests {
             assert_eq!(engine.session_token_count(session)?, 0);
             assert_eq!(engine.scheduler.running_count(), 0);
             assert_eq!(engine.native_recurrent_prefix_stats.stores, 0);
+            let key =
+                native_semantic_prefix_key(engine.native_session.as_ref().unwrap(), &prompt[..3]);
             assert!(
                 engine
                     .prefix_cache
-                    .lookup_snapshot::<NativePrefixSnapshot>(&prompt)
+                    .lookup_snapshot::<NativePrefixSnapshot>(&key)
                     .is_none(),
                 "an aborted turn must not publish its provisional semantic prefix"
             );
@@ -7468,7 +7822,7 @@ mod tests {
             assert!(
                 engine
                     .prefix_cache
-                    .lookup_snapshot::<NativePrefixSnapshot>(&prompt)
+                    .lookup_snapshot::<NativePrefixSnapshot>(&key)
                     .is_some()
             );
             engine.close_session(session)?;
@@ -7542,6 +7896,68 @@ mod tests {
         let mut oracle = compressed_native_engine(directory.path(), true)?;
         request.options.semantic_prefix_len = None;
         assert_eq!(oracle.generate(request)?.token_ids, results[0]);
+        Ok(())
+    }
+
+    #[cfg(feature = "native-backend")]
+    #[test]
+    fn native_semantic_prefix_rejects_foreign_state_and_requires_exact_boundary()
+    -> anyhow::Result<()> {
+        let directory = tempfile::tempdir()?;
+        let mut source = compressed_native_engine(directory.path(), true)?;
+        let mut destination = compressed_native_engine(directory.path(), true)?;
+        let prompt = vec![1, 2, 3, 4, 5, 6, 7];
+        let mut request = GenerateRequest::new(GeneratePrompt::TokenIds(prompt.clone()));
+        request.options.max_new_tokens = 1;
+        request.options.greedy = true;
+        request.options.stop_on_eos = false;
+        request.options.semantic_prefix_len = Some(3);
+        let source_owner = source.create_session()?;
+        let expected = source
+            .generate_in_session(source_owner, request.clone())?
+            .token_ids;
+        let key = native_semantic_prefix_key(source.native_session.as_ref().unwrap(), &prompt[..3]);
+        let (_, foreign) = source
+            .prefix_cache
+            .lookup_snapshot::<NativePrefixSnapshot>(&key)
+            .unwrap();
+        destination.prefix_cache.insert_snapshot(&key, foreign);
+        let target = destination.create_session()?;
+        let error = destination
+            .generate_in_session(target, request.clone())
+            .unwrap_err();
+        assert!(
+            format!("{error:#}").contains("original physical owner"),
+            "{error:#}"
+        );
+        assert_eq!(destination.session_token_count(target)?, 0);
+        assert_eq!(destination.native_recurrent_prefix_stats.hits, 0);
+
+        request.options.semantic_prefix_len = Some(4);
+        let result = destination.generate_in_session(target, request.clone())?;
+        assert_eq!(
+            result.prefix_cache_hit_len, 0,
+            "three tokens cannot supply a four-token boundary"
+        );
+        assert_eq!(result.token_ids, expected);
+        let peer = destination.create_session()?;
+        let result = destination.generate_in_session(peer, request)?;
+        assert_eq!(result.prefix_cache_hit_len, 4);
+        assert_eq!(result.token_ids, expected);
+        let mut different =
+            GenerateRequest::new(GeneratePrompt::TokenIds(vec![1, 2, 0, 4, 5, 6, 7]));
+        different.options.max_new_tokens = 1;
+        different.options.greedy = true;
+        different.options.stop_on_eos = false;
+        different.options.semantic_prefix_len = Some(4);
+        let peer = destination.create_session()?;
+        assert_eq!(
+            destination
+                .generate_in_session(peer, different)?
+                .prefix_cache_hit_len,
+            0
+        );
+        assert_eq!(source.session_token_count(source_owner)?, prompt.len() + 1);
         Ok(())
     }
 
@@ -9029,7 +9445,7 @@ mod tests {
             "{error:#}"
         );
         assert_eq!(engine.scheduler.running_count(), 0);
-        assert_eq!(engine.prefill(request)?.prefix_cache_hit_len, 0);
+        assert_eq!(engine.prefill(request)?.prefix_cache_hit_len, 3);
         let other = engine.create_session()?;
         let mut generation = GenerateRequest::new(GeneratePrompt::TokenIds(vec![4, 5, 6]));
         generation.options.max_new_tokens = 1;
@@ -9095,7 +9511,11 @@ mod tests {
             &(prompt)[..]
         );
         assert_eq!(engine.native_sessions[&session].last_access, access);
-        assert_eq!(engine.native_active_session, None);
+        assert_eq!(engine.native_active_session, Some(session));
+        assert_eq!(
+            engine.native_session.as_ref().unwrap().current_len(),
+            prompt.len()
+        );
         assert_eq!(engine.scheduler.running_count(), 0);
         engine.prefill(prefill_request(&prompt))?;
         assert_eq!(
@@ -10368,6 +10788,55 @@ mod native_owner_pressure_tests {
         request
     }
 
+    #[cfg(feature = "native-cuda")]
+    #[test]
+    fn owner_swap_undo_reinstalls_original_decoder() -> anyhow::Result<()> {
+        let mut runtime = engine("tiny-native-engine")?;
+        let previous = runtime.create_session()?;
+        let target = runtime.create_session()?;
+        runtime.generate_in_session(previous, request([1, 2], 1))?;
+        let original = runtime
+            .native_session
+            .as_ref()
+            .context("original decoder")?;
+        let origin = original.physical_output_origin().clone();
+        let length = original.current_len();
+        let candidate = engine("tiny-native-engine")?
+            .native_session
+            .context("candidate decoder")?;
+        let undo = CudaOwnerSwapUndo::publish(&mut runtime, previous, target, candidate);
+        let mut turn = NativeDecoderTurnParticipant::admit(
+            &mut runtime,
+            NativeSessionTarget::Conversation(target),
+            &[1],
+        )?;
+        assert!(!std::sync::Arc::ptr_eq(
+            turn.output_authority.physical_origin(),
+            &origin
+        ));
+        turn.cuda_owner_swap = Some(undo);
+        turn.abort(
+            &mut runtime,
+            crate::pipeline::TurnAbortReason::ExecutionFailure,
+        )?;
+        let restored = runtime
+            .native_session
+            .as_ref()
+            .context("restored decoder")?;
+        assert!(std::sync::Arc::ptr_eq(
+            restored.physical_output_origin(),
+            &origin
+        ));
+        assert_eq!(restored.current_len(), length);
+        assert_eq!(runtime.native_active_session, Some(previous));
+        assert!(
+            runtime.native_sessions[&previous]
+                .parked_cuda_owner
+                .is_none()
+        );
+        Ok(())
+    }
+
     #[test]
     fn ordinary_native_load_does_not_silently_select_replay_payload_policy() -> anyhow::Result<()> {
         use onnx_runtime_memory_api::Tier;
@@ -10543,8 +11012,12 @@ mod native_owner_pressure_tests {
                 session_id: target,
                 generation: engine.native_sessions[&target].generation,
             };
-            let switched = engine
-                .prepare_native_semantic_owner(NativeSessionTarget::Conversation(target), identity);
+            let switched = engine.retain_active_native_owner().and_then(|()| {
+                engine.prepare_native_semantic_owner(
+                    NativeSessionTarget::Conversation(target),
+                    identity,
+                )
+            });
             if required {
                 assert!(
                     format!("{:#}", switched.unwrap_err())

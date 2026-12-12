@@ -1557,6 +1557,11 @@ pub(crate) fn build_cpu_registry_with_resources(
         onnx_runtime_ep_api::WorkspacePlanning::None,
         Box::new(group_query_attention::GroupQueryAttentionFactory),
     );
+    rec.register(
+        OpKey::new("CompactGroupQueryAttention", "nxrt.internal", 1),
+        onnx_runtime_ep_api::WorkspacePlanning::None,
+        Box::new(group_query_attention::CompactGqaFactory),
+    );
     // `com.microsoft::MultiHeadAttention` (opset 1): scaled dot-product
     // attention with separate Q/K/V inputs (value head size may differ from the
     // query/key head size), an optional Q/K/V bias, key_padding_mask, additive

@@ -656,7 +656,8 @@ pub(crate) fn package_execution_failure(capability: PackageExecutionError) -> Ap
         PackageExecutionError::ConversationOverBound { .. } => {
             ApiError::invalid_request(capability.to_string())
         }
-        PackageExecutionError::ExclusiveLeaseConflict { .. } => {
+        PackageExecutionError::ExclusiveLeaseConflict { .. }
+        | PackageExecutionError::SessionPlacementChanged { .. } => {
             ApiError::conflict(capability.to_string())
         }
     }

@@ -22,11 +22,11 @@ fn snapshot_error(source: SessionId, reason: impl std::fmt::Display) -> SessionF
 }
 
 impl Engine {
-    pub(super) fn prepare_native_session_fork(
+    pub(in crate::engine) fn plan_native_checkpoint(
         &mut self,
         source: SessionId,
         position: SessionPosition,
-    ) -> Result<SessionForkPlan, SessionForkError> {
+    ) -> Result<crate::engine::NativeSessionCheckpoint, SessionForkError> {
         let logical = self
             .native_sessions
             .get(&source)
@@ -41,7 +41,7 @@ impl Engine {
             return Err(snapshot_error(
                 source,
                 format!(
-                    "source generation {} is poisoned after rollback failure: {reason}; reset the source before forking",
+                    "source reset epoch {} is poisoned after rollback failure: {reason}; reset the source before capturing its state",
                     logical.generation
                 ),
             ));
@@ -65,6 +65,7 @@ impl Engine {
             )
         })?;
         let tokens = logical.tokens.clone();
+        let ngram = logical.ngram_checkpoint.clone();
         let source_generation = logical.generation;
         let source_version = logical.commit_version;
         let native = self.native_session.as_mut().ok_or_else(|| {
@@ -77,8 +78,6 @@ impl Engine {
                 reason: "this provider has no complete host-owned snapshot participant; select a host-state provider or implement an explicit device fork instead of replaying tokens or copying devices implicitly".into(),
             });
         }
-        let has_fixed_state = native.has_recurrent_state();
-        let has_kv = native.kv_layer_count() > 0;
         let boundary = if self.native_active_session == Some(source) {
             native
                 .ensure_logical_state_owner(crate::native_decode::NativeLogicalStateIdentity {
@@ -125,14 +124,6 @@ impl Engine {
             )
         } else if let Some(retained) = &logical.retained_execution {
             retained
-                .ensure_origin(native.physical_output_origin())
-                .map_err(|error| {
-                    snapshot_error(
-                        source,
-                        format!("validate dormant capsule provider: {error:#}"),
-                    )
-                })?;
-            retained
                 .proposer()
                 .validate(self.native_proposer.as_ref())
                 .map_err(|error| {
@@ -170,16 +161,53 @@ impl Engine {
             return Err(SessionForkError::UnsupportedParticipant {
                 participant: "native.complete_execution".into(), state: source.to_string(),
                 state_type: "inactive logical history without executable capsule".into(), backend: "native-host".into(),
-                reason: "the source has no retained executable boundary; restore an actual saved capsule or reset the conversation before forking; token replay cannot reproduce RNG/KV state".into(),
+                reason: "the source has no retained executable boundary; restore a saved checkpoint or reset the conversation before capturing its state; token replay cannot reproduce RNG/KV state".into(),
             });
         };
+        boundary
+            .prepare_host_cut(native, tokens.len())
+            .map_err(|error| {
+                snapshot_error(source, format!("validate complete Host cut: {error:#}"))
+            })?;
+        Ok(crate::engine::NativeSessionCheckpoint {
+            origin: self.session_fork_origin,
+            source,
+            epoch: source_generation,
+            revision: source_version,
+            tokens,
+            boundary: super::super::native_session_snapshot::NativeCheckpointBoundary::Host(
+                boundary,
+            ),
+            ngram,
+        })
+    }
+
+    pub(super) fn prepare_native_session_fork(
+        &mut self,
+        source: SessionId,
+        position: SessionPosition,
+    ) -> Result<SessionForkPlan, SessionForkError> {
+        let checkpoint = self.plan_native_checkpoint(source, position)?;
+        let native = self
+            .native_session
+            .as_ref()
+            .expect("planner admitted decoder");
+        let has_fixed_state = native.has_recurrent_state();
+        let has_kv = native.kv_layer_count() > 0;
+        let crate::engine::NativeSessionCheckpoint {
+            origin,
+            epoch: source_generation,
+            revision: source_version,
+            tokens,
+            boundary,
+            ..
+        } = checkpoint;
+        let super::super::native_session_snapshot::NativeCheckpointBoundary::Host(boundary) =
+            boundary
+        else {
+            unreachable!("native fork planner admits only host boundaries")
+        };
         let saved = boundary.snapshot();
-        if saved.len() > tokens.len() {
-            return Err(snapshot_error(
-                source,
-                "physical cursor exceeds logical history; reset or restore a consistent complete boundary",
-            ));
-        }
         let mut participants = vec![
             SessionForkParticipant::new(
                 SessionForkParticipantKind::LogicalPosition,
@@ -270,7 +298,7 @@ impl Engine {
             position,
             participants,
             prepared: PreparedSessionFork::Native(PreparedNativeFork {
-                origin: self.session_fork_origin,
+                origin,
                 source_generation,
                 source_version,
                 tokens,
@@ -330,6 +358,8 @@ impl Engine {
             NativeSessionState {
                 commit_version: NativeSessionCommitVersion::initial(),
                 retained_execution: Some(prepared.boundary),
+                #[cfg(feature = "native-cuda")]
+                parked_cuda_owner: None,
                 tokens: prepared.tokens,
                 ngram_checkpoint: None,
                 last_access,

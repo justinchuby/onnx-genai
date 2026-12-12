@@ -230,6 +230,7 @@ impl SessionStateTensor {
 /// Payload memory is retained by Value's actual opaque allocation owner.
 pub struct WorkflowStateValue {
     value: Value,
+    encoder_source: Option<super::encoder_source::EncoderSource>,
     scope: ProcessorAllocationScope,
     _descriptors: ProcessorExternalAdmission,
 }
@@ -248,6 +249,18 @@ impl std::ops::Deref for WorkflowStateValue {
     }
 }
 impl WorkflowStateValue {
+    pub(super) fn encoder_source(&self) -> Option<super::encoder_source::EncoderSource> {
+        self.encoder_source
+    }
+
+    pub(super) fn with_encoder_source(
+        mut self,
+        source: Option<super::encoder_source::EncoderSource>,
+    ) -> Self {
+        self.encoder_source = source;
+        self
+    }
+
     /// Decode directly into a numeric carrier whose owner is Send + Sync;
     /// never claim those traits for Value/ORT handles themselves.
     #[cfg(feature = "native-backend")]
@@ -346,6 +359,7 @@ impl WorkflowStateValue {
         descriptors.shrink_to(actual);
         Ok(Self {
             value,
+            encoder_source: None,
             scope,
             _descriptors: descriptors,
         })
@@ -388,7 +402,7 @@ impl WorkflowStateValue {
     }
     pub(super) fn try_clone(&self, scope: &ProcessorAllocationScope) -> anyhow::Result<Self> {
         if !self.scope.same_scope(scope) && self.value.is_host_accessible() {
-            return Self::capture(&self.value, scope);
+            return Ok(Self::capture(&self.value, scope)?.with_encoder_source(self.encoder_source));
         }
         let shape_bytes = self.value.owned_descriptor_allocation_bytes()?;
         let descriptors = scope
@@ -401,7 +415,7 @@ impl WorkflowStateValue {
             .value
             .try_alias_clone()
             .context("durable workflow state lost its actual backing owner; reload the worker")??;
-        Self::fund(descriptors, scope.clone(), view)
+        Ok(Self::fund(descriptors, scope.clone(), view)?.with_encoder_source(self.encoder_source))
     }
 }
 
