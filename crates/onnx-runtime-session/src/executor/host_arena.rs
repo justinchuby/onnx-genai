@@ -84,13 +84,13 @@ impl InitializerOwners {
 /// Old cache entries stay with this storage; a temporary cache shares only the
 /// original registered semantic-state registry and immutable constant owners.
 struct HostArenaStorage {
-    buffers: HashMap<ValueId, DeviceBuffer>,
-    buffer_shapes: HashMap<ValueId, Vec<usize>>,
+    buffers: FastMap<ValueId, DeviceBuffer>,
+    buffer_shapes: FastMap<ValueId, Vec<usize>>,
     parked_input_buffers: Vec<(ValueId, DeviceBuffer)>,
     capture_deferred_frees: Vec<DeviceBuffer>,
-    views: HashMap<ValueId, ValueView>,
-    pinned: HashSet<ValueId>,
-    shared_buffers: HashMap<ValueId, Arc<TensorBackingOwner>>,
+    views: FastMap<ValueId, ValueView>,
+    pinned: FastSet<ValueId>,
+    shared_buffers: FastMap<ValueId, Arc<TensorBackingOwner>>,
     sequences: HashMap<ValueId, SequenceValue>,
     optionals: HashMap<ValueId, Option<super::optional_ops::OptionalPayload>>,
     seq_elem_values: HashMap<ValueId, SeqTensor>,
@@ -668,8 +668,8 @@ impl Executor {
         // Prepare read-only aliases while their original owning arena is still
         // installed. Graph-input initializers can be overwritten and therefore
         // require a separate owned-staging implementation, never this alias.
-        let mut aliases = HashMap::new();
-        let mut alias_shapes = HashMap::new();
+        let mut aliases = FastMap::default();
+        let mut alias_shapes = FastMap::default();
         aliases
             .try_reserve(self.graph.initializers.len())
             .map_err(|error| {

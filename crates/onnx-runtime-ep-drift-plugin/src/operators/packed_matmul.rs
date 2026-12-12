@@ -2107,8 +2107,10 @@ pub(crate) fn emit_graph_q8_swiglu_router(
     let blocks = depth / 32;
     let swiglu_slices = columns / 4;
     let router_slices = router_cols / 4;
-    let total_router_sgs = router_slices + 1; // +1 simdgroup for scalar gate
-    let router_wgs = total_router_sgs.div_ceil(2);
+    // Give each router float4 slice and the scalar gate their own full 64-thread
+    // workgroup (8 iterations over inner_slices=512 instead of 64 iterations on
+    // 8 threads) so the router branch finishes in lockstep with the SwiGLU WGs.
+    let router_wgs = router_slices + 1;
     let total_wgs = swiglu_slices + router_wgs;
     let act_wire = builder.reshape(activation, [1, 1, 1, depth as i32])?;
     let sw_out_wire = Tensor::new([1, 1, 1, columns as i32], Scalar::F32)?;
@@ -2116,11 +2118,17 @@ pub(crate) fn emit_graph_q8_swiglu_router(
     let sc_out_wire = Tensor::new([1, 1, 1, 1], Scalar::F32)?;
     let sw_bhwc =
         super::bhwc(swiglu_out_shape).ok_or_else(|| invalid("SwiGLU output exceeds GPU limits"))?;
-    let read_router_w = if flat_router_weights {
-        "args.router_weights.Read(0, 0, column * inner_slices + k)"
-    } else {
-        "args.router_weights.Read(column, 0, k)"
+    let read_router_col = |c: &str| {
+        if flat_router_weights {
+            format!("args.router_weights.Read(0, 0, {c} * inner_slices + k)")
+        } else {
+            format!("args.router_weights.Read({c}, 0, k)")
+        }
     };
+    let rr0 = read_router_col("c0");
+    let rr1 = read_router_col("c1");
+    let rr2 = read_router_col("c2");
+    let rr3 = read_router_col("c3");
     let source = format!(
         r#"
 MAIN_FUNCTION($0) {{
@@ -2199,60 +2207,46 @@ MAIN_FUNCTION($0) {{
       args.out_swiglu.Write((gsum * sig) * usum, 0, 0, wg);
     }}
   }} else {{
-    int rslice = (wg - {swiglu_slices}) * 2 + sg;
-    if (rslice >= {total_router_sgs}) return;
-    bool is_scalar = rslice == {router_slices};
-    int column = is_scalar ? part / 8 : rslice * 4 + part / 8;
-    int tile_lane = part % 8;
+    int rslice = wg - {swiglu_slices};
     int inner_slices = args.x.Slices();
-    float sum = 0.0f;
-    if (is_scalar) {{
-      for (int first = 0; first < inner_slices; first += 8) {{
-        int k = first + tile_lane;
-        float partial = 0.0f;
-        if (column == 0 && k < inner_slices) {{
-          float4 weight = args.scalar_weights.Read(0, 0, k);
-          float4 x = args.x.Read(0, 0, k);
-          partial = dot(weight, x);
-        }}
-        float p1 = ucl::SubGroupShuffleDown(partial, 1u);
-        float p2 = ucl::SubGroupShuffleDown(partial, 2u);
-        float p3 = ucl::SubGroupShuffleDown(partial, 3u);
-        float p4 = ucl::SubGroupShuffleDown(partial, 4u);
-        float p5 = ucl::SubGroupShuffleDown(partial, 5u);
-        float p6 = ucl::SubGroupShuffleDown(partial, 6u);
-        float p7 = ucl::SubGroupShuffleDown(partial, 7u);
-        sum += partial;
-        sum += p1;
-        sum += p2;
-        sum += p3;
-        sum += p4;
-        sum += p5;
-        sum += p6;
-        sum += p7;
+    if (rslice == {router_slices}) {{
+      float partial = 0.0f;
+      for (int k = local; k < inner_slices; k += 64) {{
+        float4 weight = args.scalar_weights.Read(0, 0, k);
+        float4 x = args.x.Read(0, 0, k);
+        partial += dot(weight, x);
       }}
-      if (part == 0) {{
+      float s = ucl::SubGroupReduceAdd(partial);
+      if (part == 0) pg[sg].x = s;
+      ucl::SyncThreads<WorkGroup, Local>();
+      if (local == 0) {{
+        float sum = pg[0].x + pg[1].x;
         float gate_sig = 1.0f / (1.0f + exp(-sum));
         args.out_scalar.Write(float4(gate_sig, 0.0f, 0.0f, 0.0f), 0, 0, 0);
       }}
     }} else {{
-      if (column < {router_cols}) {{
-        for (int k = tile_lane; k < inner_slices; k += 8) {{
-          float4 weight = {read_router_w};
-          float4 x = args.x.Read(0, 0, k);
-          sum += dot(weight, x);
-        }}
+      int base_col = rslice * 4;
+      int c0 = base_col;
+      int c1 = min(base_col + 1, {router_cols} - 1);
+      int c2 = min(base_col + 2, {router_cols} - 1);
+      int c3 = min(base_col + 3, {router_cols} - 1);
+      float t0 = 0.0f, t1 = 0.0f, t2 = 0.0f, t3 = 0.0f;
+      for (int k = local; k < inner_slices; k += 64) {{
+        float4 x = args.x.Read(0, 0, k);
+        t0 += dot({rr0}, x);
+        t1 += dot({rr1}, x);
+        t2 += dot({rr2}, x);
+        t3 += dot({rr3}, x);
       }}
-      sum += ucl::SubGroupShuffleDown(sum, 4u);
-      sum += ucl::SubGroupShuffleDown(sum, 2u);
-      sum += ucl::SubGroupShuffleDown(sum, 1u);
-      float4 result;
-      result.x = ucl::SubGroupBroadcast(sum, 0u);
-      result.y = ucl::SubGroupBroadcast(sum, 8u);
-      result.z = ucl::SubGroupBroadcast(sum, 16u);
-      result.w = ucl::SubGroupBroadcast(sum, 24u);
-      if (part == 0) {{
-        args.out_router.Write(result, 0, 0, rslice);
+      float r0 = ucl::SubGroupReduceAdd(t0);
+      float r1 = ucl::SubGroupReduceAdd(t1);
+      float r2 = ucl::SubGroupReduceAdd(t2);
+      float r3 = ucl::SubGroupReduceAdd(t3);
+      if (part == 0) pg[sg] = float4(r0, r1, r2, r3);
+      ucl::SyncThreads<WorkGroup, Local>();
+      if (local == 0) {{
+        float4 sum = pg[0] + pg[1];
+        args.out_router.Write(sum, 0, 0, rslice);
       }}
     }}
   }}

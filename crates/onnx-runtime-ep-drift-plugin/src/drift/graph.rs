@@ -7598,17 +7598,24 @@ impl Kernel for SymbolicGraph {
         &self,
         inputs: &[onnx_runtime_ep_api::TensorMetadata<'_>],
     ) -> Result<Option<Vec<Vec<usize>>>> {
-        let bindings = self.bindings(inputs)?;
         let mut cache = self
             .specializations
             .lock()
             .map_err(|_| invalid("whole graph specialization lock is poisoned"))?;
+        let matches_profile = |profile: &Specialization| {
+            inputs.len() == profile.kernel.input_shapes.len()
+                && inputs.iter().zip(&profile.kernel.input_shapes).all(
+                    |(actual, (dtype, shape))| {
+                        actual.present && actual.dtype == *dtype && actual.shape == shape.as_slice()
+                    },
+                )
+        };
         if let Some(profile) = cache
             .current
             .iter()
             .chain(cache.prefill.iter())
             .chain(&cache.decode)
-            .find(|profile| profile.matches(inputs.iter().map(|input| input.shape)))
+            .find(|profile| matches_profile(profile))
         {
             return Ok(Some(
                 profile
@@ -7619,6 +7626,7 @@ impl Kernel for SymbolicGraph {
                     .collect(),
             ));
         }
+        let bindings = self.bindings(inputs)?;
         if let Some(pending) = &cache.pending
             && same_geometry(&pending.inputs, inputs.iter().map(|input| input.shape))
         {

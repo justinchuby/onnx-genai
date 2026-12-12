@@ -998,7 +998,7 @@ struct PendingInitializerBuffers<'a> {
     state: Option<InitializerBufferState<'a>>,
 }
 struct InitializerBufferState<'a> {
-    buffers: HashMap<ValueId, DeviceBuffer>,
+    buffers: FastMap<ValueId, DeviceBuffer>,
     ep: Arc<dyn ExecutionProvider>,
     transaction: &'a mut ExecutorArtifactBuildTransaction,
 }
@@ -1009,7 +1009,7 @@ impl<'a> PendingInitializerBuffers<'a> {
     ) -> Self {
         Self {
             state: Some(InitializerBufferState {
-                buffers: HashMap::new(),
+                buffers: FastMap::default(),
                 ep,
                 transaction,
             }),
@@ -1047,7 +1047,7 @@ impl<'a> PendingInitializerBuffers<'a> {
     fn into_parts(
         mut self,
     ) -> (
-        HashMap<ValueId, DeviceBuffer>,
+        FastMap<ValueId, DeviceBuffer>,
         &'a mut ExecutorArtifactBuildTransaction,
     ) {
         let state = self
@@ -1944,13 +1944,13 @@ impl Executor {
             kernel_shape_facts,
             capacity_pinned_kv_symbols: HashSet::new(),
             last_capture_failed_node: None,
-            views: HashMap::new(),
-            pinned: HashSet::new(),
+            views: FastMap::default(),
+            pinned: FastSet::default(),
             sequence_values,
             optional_values,
             optionals: HashMap::new(),
             activation_memory_plan: None,
-            shared_buffers: HashMap::new(),
+            shared_buffers: FastMap::default(),
             parked_input_buffers: Vec::new(),
             capture_deferred_frees: Vec::new(),
             sequences: HashMap::new(),
@@ -2398,12 +2398,12 @@ impl Executor {
         HashMap<ValueId, Option<Shape>>,
         HashMap<ValueId, DataType>,
         PendingInitializerBuffers<'a>,
-        HashMap<ValueId, Vec<usize>>,
+        FastMap<ValueId, Vec<usize>>,
     )> {
         let mut value_shapes: HashMap<ValueId, Option<Shape>> = HashMap::new();
         let mut value_dtypes: HashMap<ValueId, DataType> = HashMap::new();
         let mut buffers = PendingInitializerBuffers::new(Arc::clone(&ep), artifact_transaction);
-        let mut buffer_shapes: HashMap<ValueId, Vec<usize>> = HashMap::new();
+        let mut buffer_shapes: FastMap<ValueId, Vec<usize>> = FastMap::default();
 
         let init_align = TensorLayout::contiguous().alignment;
         let mut initializer_span = trace_span("session.initializer_buffers", "session");
