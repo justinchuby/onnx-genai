@@ -1042,86 +1042,133 @@ impl<'a> NativeSpeculativeDriver<'a> {
             staged.push(event);
             Ok(())
         };
-        stats.verification_steps += 1;
-        let mut matched = 0;
-        let mut terminal = None;
-        for (index, &candidate) in draft.iter().enumerate() {
-            let token =
-                self.select_target_token(&mut logits, state, prompt_tokens, options, chain)?;
-            let accepted = token == candidate;
-            if accepted {
-                matched += 1;
+        // Independent heads can reject a verified branch after real target
+        // forwards. Keep the materialized target boundary until both owners
+        // have accepted, and do not deliver any staged output before then.
+        // Device decoders still use the enclosing turn's device-aware undo.
+        let target_undo = if independent.is_some() && self.session.supports_past_snapshots() {
+            Some(self.session.capture_replay_boundary()?)
+        } else {
+            None
+        };
+        let mut independent = independent;
+        let verified = crate::engine::native_state_boundary(
+            "Native sequential verification",
+            || {
+                stats.verification_steps += 1;
+                let mut matched = 0;
+                let mut terminal = None;
+                for (index, &candidate) in draft.iter().enumerate() {
+                    let token = self.select_target_token(
+                        &mut logits,
+                        state,
+                        prompt_tokens,
+                        options,
+                        chain,
+                    )?;
+                    let accepted = token == candidate;
+                    if accepted {
+                        matched += 1;
+                    }
+                    terminal = commit_selected_token(
+                        crate::decode_loop::SelectionObservation::Deferred,
+                        state,
+                        prompt_tokens,
+                        token,
+                        options,
+                        chain,
+                        tokenizer,
+                        if stage_events { Some(&mut stage) } else { None },
+                        None,
+                    )?;
+                    if terminal.is_some() {
+                        break;
+                    }
+                    let emitted = state.generated_tokens.len();
+                    if !accepted
+                        || index + 1 == draft.len()
+                        || emitted >= options.max_new_tokens
+                        || reached_context_limit(prompt_len + emitted, options.max_context)
+                    {
+                        pending.push(token);
+                        break;
+                    }
+                    if let Some(control) = control {
+                        control.check(crate::GenerationBoundary::BeforeWorkflowNode)?;
+                    }
+                    let past = self.session.current_len();
+                    let _verification = crate::execution_metrics::verification(
+                        crate::execution_metrics::ExecutedTokens(1),
+                    );
+                    state
+                        .clock
+                        .begin_forward(prompt_len, state.prefix_cache_hit_len);
+                    let started = phase_profile.then(std::time::Instant::now);
+                    let rows = self.session.decode(&[token], past)?;
+                    anyhow::ensure!(
+                        rows.len() == 1 && !rows[0].is_empty(),
+                        "sequential Native verification requires one nonempty target logits row, received {}; repair the declared single-token decoder ABI",
+                        rows.len()
+                    );
+                    logits = rows.into_iter().next().expect("one row was validated");
+                    state.clock.finish_forward();
+                    if let Some(started) = started {
+                        self.execution.t_verify += started.elapsed().as_secs_f64() * 1e3;
+                        self.execution.n_verify += 1;
+                    }
+                    state.clock.pause_work();
+                    if let Some(control) = control {
+                        control.check(crate::GenerationBoundary::AfterDecoderForward)?;
+                    }
+                    state.clock.resume_work();
+                }
+                state.clock.pause_work();
+                if let Some(control) = control {
+                    control.check(crate::GenerationBoundary::AfterVerifier)?;
+                }
+                state.clock.resume_work();
+                if independent.is_some() {
+                    let committed = crate::TokenIds::copy_from_slices(
+                        chain.allocation_scope().clone(),
+                        prompt_tokens,
+                        &state.generated_tokens,
+                        crate::ProcessorAllocationRole::Scratch,
+                    )?;
+                    let started = phase_profile.then(std::time::Instant::now);
+                    let proposal = independent.take().expect("proposal is present");
+                    proposal.commit_verified(&committed, self.session).context(
+                        "commit the actual independent Native proposer accepted-input branch before token delivery",
+                    )?;
+                    if let Some(started) = started {
+                        self.execution.t_commit += started.elapsed().as_secs_f64() * 1e3;
+                    }
+                }
+                Ok((terminal, matched))
+            },
+        );
+        let (terminal, matched) = match verified {
+            Ok(result) => result,
+            Err(mut error) => {
+                if let Some(proposal) = independent
+                    && let Err(rollback) = crate::engine::native_state_boundary(
+                        "Native independent proposer rollback",
+                        || proposal.abort(),
+                    )
+                {
+                    error = error.context(format!("proposer rollback also failed: {rollback:#}; restore the enclosing turn's retained owner before retrying"));
+                }
+                if let Some(undo) = target_undo
+                    && let Err(rollback) = crate::engine::native_state_boundary(
+                        "Native sequential target rollback",
+                        || self.session.restore_replay_boundary(&undo),
+                    )
+                {
+                    error = error.context(format!("target rollback also failed: {rollback:#}; the enclosing turn must restore or quarantine this owner before reuse"));
+                }
+                return Err(error);
             }
-            terminal = commit_selected_token(
-                crate::decode_loop::SelectionObservation::Deferred,
-                state,
-                prompt_tokens,
-                token,
-                options,
-                chain,
-                tokenizer,
-                if stage_events { Some(&mut stage) } else { None },
-                None,
-            )?;
-            if terminal.is_some() {
-                break;
-            }
-            let emitted = state.generated_tokens.len();
-            if !accepted
-                || index + 1 == draft.len()
-                || emitted >= options.max_new_tokens
-                || reached_context_limit(prompt_len + emitted, options.max_context)
-            {
-                pending.push(token);
-                break;
-            }
-            if let Some(control) = control {
-                control.check(crate::GenerationBoundary::BeforeWorkflowNode)?;
-            }
-            let past = self.session.current_len();
-            let _verification =
-                crate::execution_metrics::verification(crate::execution_metrics::ExecutedTokens(1));
-            state
-                .clock
-                .begin_forward(prompt_len, state.prefix_cache_hit_len);
-            let started = phase_profile.then(std::time::Instant::now);
-            let rows = self.session.decode(&[token], past)?;
-            anyhow::ensure!(
-                rows.len() == 1 && !rows[0].is_empty(),
-                "sequential Native verification requires one nonempty target logits row, received {}; repair the declared single-token decoder ABI",
-                rows.len()
-            );
-            logits = rows.into_iter().next().expect("one row was validated");
-            state.clock.finish_forward();
-            if let Some(started) = started {
-                self.execution.t_verify += started.elapsed().as_secs_f64() * 1e3;
-                self.execution.n_verify += 1;
-            }
-            state.clock.pause_work();
-            if let Some(control) = control {
-                control.check(crate::GenerationBoundary::AfterDecoderForward)?;
-            }
-            state.clock.resume_work();
-        }
-        state.clock.pause_work();
-        if let Some(control) = control {
-            control.check(crate::GenerationBoundary::AfterVerifier)?;
-        }
-        state.clock.resume_work();
-        if let Some(proposal) = independent {
-            let committed = crate::TokenIds::copy_from_slices(
-                chain.allocation_scope().clone(),
-                prompt_tokens,
-                &state.generated_tokens,
-                crate::ProcessorAllocationRole::Scratch,
-            )?;
-            let started = phase_profile.then(std::time::Instant::now);
-            proposal.commit_verified(&committed,self.session)
-                .context("commit the actual independent Native proposer accepted-input branch before token delivery")?;
-            if let Some(started) = started {
-                self.execution.t_commit += started.elapsed().as_secs_f64() * 1e3;
-            }
-        }
+        };
+        drop(target_undo);
         self.record_acceptance(draft.prefix, matched, stats)?;
         state.clock.record_speculative(*stats);
         // Include actual accepted-branch compute, then stop the work clock

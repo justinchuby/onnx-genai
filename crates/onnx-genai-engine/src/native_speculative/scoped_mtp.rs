@@ -659,6 +659,26 @@ impl PreparedNativeMtpTransaction {
         history: &[TokenId],
         target: &mut NativeDecodeSession,
     ) -> anyhow::Result<()> {
+        let result = crate::engine::native_state_boundary("Native MTP accepted prefix", || {
+            self.prepare_verified(history, target)
+        });
+        if let Err(error) = result {
+            return match self.rollback() {
+                Ok(()) => Err(error),
+                Err(rollback) => Err(error.context(format!(
+                    "Native MTP rollback also failed: {rollback:#}; restore the complete owner or reload before retrying"
+                ))),
+            };
+        }
+        self.undo = None;
+        Ok(())
+    }
+
+    fn prepare_verified(
+        &mut self,
+        history: &[TokenId],
+        target: &mut NativeDecodeSession,
+    ) -> anyhow::Result<()> {
         self.anchor.validate_for_target(target)?;
         let base = self.anchor.history().values();
         let materialized = target.current_len();
@@ -686,8 +706,11 @@ impl PreparedNativeMtpTransaction {
                     .start
                     .checked_add(feedback.inputs().len())
                     .context("MTP accepted input cursor overflows")?;
-                let aligned =
-                    target_replay::replay_prefix(target, anchor, history, end, |_, _, _| Ok(()))?;
+                let aligned = if end == materialized {
+                    target_anchor::MtpTargetAnchor::capture(target, &history[..end])?
+                } else {
+                    target_replay::replay_prefix(target, anchor, history, end, |_, _, _| Ok(()))?
+                };
                 self.owner
                     .0
                     .try_borrow_mut()
@@ -707,7 +730,6 @@ impl PreparedNativeMtpTransaction {
             }
         }
         self.owner.0.try_borrow_mut().context("Native MTP owner is executing while completing its committed transaction; finish its head operation first")?.phase = NativeMtpPhase::Quiescent;
-        self.undo = None;
         Ok(())
     }
 }

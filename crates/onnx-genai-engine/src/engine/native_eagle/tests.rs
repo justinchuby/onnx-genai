@@ -366,6 +366,24 @@ fn eagle_rejected_prediction_replays_only_materialized_inputs_and_preserves_exac
 }
 
 #[test]
+fn eagle_zero_materialized_acceptance_retains_previous_head_boundary() -> anyhow::Result<()> {
+    let fixture = Fixture::new()?;
+    let executor = fixture.executor(0)?;
+    let mut target = fixture.decoder(0)?;
+    let context = [0, 1];
+    let seed = selected(&target.decode(&context, 0)?)?;
+    let before = executor.capture_state()?;
+    let proposal = executor.prepare_proposal(&context, 3, seed, &target, None)?;
+
+    // The target selected its seed but stopped before forwarding it.
+    proposal.commit_verified(&[0, 1, seed], &target)?;
+    assert_eq!(target.current_len(), context.len());
+    assert_eq!(executor.lock()?.completed_forwards, 2);
+    same(&executor.capture_state()?, &before)?;
+    Ok(())
+}
+
+#[test]
 fn eagle_fully_accepted_final_token_stays_pending_and_foreign_feedback_restores_complete_capsule()
 -> anyhow::Result<()> {
     let fixture = Fixture::new()?;
@@ -859,6 +877,49 @@ fn engine_actual_eagle_committed_batches_cancel_and_success_keep_complete_head_a
         }
     }
     Ok(())
+}
+
+#[test]
+fn engine_eagle_verifier_fault_discards_candidates_and_retries_like_clean_native()
+-> anyhow::Result<()> {
+    let target_fixture = Fixture::new()?;
+    let head_fixture = Fixture::new()?;
+    let target = package(&target_fixture)?;
+    let mut actual = engine(&target, Some(&head_fixture))?;
+    let mut reference = engine(&target, Some(&head_fixture))?;
+    let before = model(&actual)?.capture_state()?;
+    let control =
+        GenerationControl::from_cancellation_probe(|| false).with_checkpoint(|boundary| {
+            anyhow::ensure!(
+                boundary != GenerationBoundary::AfterVerifier,
+                "injected EAGLE verifier fault before accepted-prefix installation"
+            );
+            Ok(())
+        });
+    let mut published = Vec::new();
+    let error = actual
+        .generate_with_control_callbacks(
+            request(&[0, 1], 5),
+            control,
+            None,
+            Some(&mut |event| {
+                published.push(event.token_id);
+                Ok(())
+            }),
+        )
+        .unwrap_err();
+    assert!(format!("{error:#}").contains("injected EAGLE verifier fault"));
+    assert!(published.is_empty());
+    same(&model(&actual)?.capture_state()?, &before)?;
+    assert_eq!(
+        actual.generate(request(&[0, 1], 5))?.token_ids,
+        reference.generate(request(&[0, 1], 5))?.token_ids,
+    );
+    target_same(&mut actual, &mut reference)?;
+    same(
+        &model(&actual)?.capture_state()?,
+        &model(&reference)?.capture_state()?,
+    )
 }
 
 #[test]
