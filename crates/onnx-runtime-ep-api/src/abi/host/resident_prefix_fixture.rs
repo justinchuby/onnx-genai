@@ -237,26 +237,29 @@ impl Prefix<'_> {
     fn attend(
         &mut self,
         attention: &PluginCompiledKernel,
-        rows: i32,
+        mask: &[u8],
         query: &[u8],
     ) -> Result<Vec<u8>> {
+        let rows = i32::try_from(mask.len())
+            .map_err(|_| kernel_error("bind a visibility mask fitting the committed prefix"))?;
         let leases = self.acquire(rows)?.map(Rc::new);
-        self.read_leased(attention, rows, query, leases, false)
+        self.read_leased(attention, (mask, query), leases, false)
     }
 
     fn read_leased(
         &mut self,
         attention: &PluginCompiledKernel,
-        rows: i32,
-        query: &[u8],
+        (mask, query): (&[u8], &[u8]),
         leases: [Rc<Lease>; 2],
         lose_readback: bool,
     ) -> Result<Vec<u8>> {
         if !fp16_fixture_same_device(&self.attention.shared, &attention.shared)
-            || rows != fp16_prefix_reader_rows(&attention.shared, self.physical)?
+            || usize::try_from(fp16_prefix_reader_rows(&attention.shared, self.physical)?)
+                != Ok(mask.len())
         {
             return Err(kernel_error(format!(
-                "bind a compiled FP16 attention reader for {rows} rows on the prefix owner's registered device"
+                "bind a compiled Attention reader for {} visible positions on the prefix owner's registered device",
+                mask.len(),
             )));
         }
         let bind = self.api.bind_read;
@@ -275,7 +278,12 @@ impl Prefix<'_> {
             }))
         });
         let [key, value] = bindings;
-        let inputs = vec![key, IntervalFixtureInput::Host(query), value];
+        let inputs = vec![
+            key,
+            value,
+            IntervalFixtureInput::Host(mask),
+            IntervalFixtureInput::Host(query),
+        ];
         let result = read_interval_fixture_inputs(&attention.shared, inputs, || {
             if lose_readback {
                 return Err(kernel_error("injected FP16 reader failure before readback"));
@@ -293,7 +301,9 @@ impl Prefix<'_> {
 #[ignore = "requires NXRT_MLX_PLUGIN_PATH, device tensors and real Metal"]
 fn mlx_native_fp16_whole_prefix_attention() {
     const HEADS: usize = 2;
-    const WIDTH: usize = 32;
+    const QUERY_HEADS: usize = 4;
+    const WIDTH: usize = 128;
+    const PHYSICAL: [i32; 3] = [HEADS as i32, 4, WIDTH as i32];
     let path =
         std::env::var_os("NXRT_MLX_PLUGIN_PATH").expect("set the FP16 prefix MLX fixture path");
     let library = unsafe {
@@ -309,10 +319,10 @@ fn mlx_native_fp16_whole_prefix_attention() {
     graph.replace_input(NodeId(7), 1, key_shape);
     assert!(GraphUpdates::compile(&graph, &library).is_err());
     let (position, ports) = (complete.plan.position, complete.plan.sources);
-    assert!(Prefix::open(&second_reader, [2, 4, 31]).is_err());
-    assert!(Prefix::open(&second_reader, [1, 4, 32]).is_err());
-    assert!(Prefix::open(&second_reader, [2, 1, 32]).is_err());
-    let mut prefix = Prefix::open(&second_reader, [2, 4, 32])
+    assert!(Prefix::open(&second_reader, [PHYSICAL[0], 4, PHYSICAL[2] - 1]).is_err());
+    assert!(Prefix::open(&second_reader, [1, 4, PHYSICAL[2]]).is_err());
+    assert!(Prefix::open(&second_reader, [PHYSICAL[0], 1, PHYSICAL[2]]).is_err());
+    let mut prefix = Prefix::open(&second_reader, PHYSICAL)
         .unwrap()
         .expect("use an opt-in FP16 pair fixture");
     let fp16_heads = |words: [u16; 2]| {
@@ -323,7 +333,9 @@ fn mlx_native_fp16_whole_prefix_attention() {
             .collect::<Vec<_>>()
     };
     let zero = fp16_heads([0, 0]);
-    let query = fp16_heads([0x3c00; 2]);
+    let query = [1.0_f32; QUERY_HEADS * WIDTH]
+        .map(f32::to_ne_bytes)
+        .concat();
     let mut second_key = zero.clone();
     second_key[..2].copy_from_slice(&0x3800_u16.to_ne_bytes());
     second_key[WIDTH * 2..WIDTH * 2 + 2].copy_from_slice(&0xb800_u16.to_ne_bytes());
@@ -342,9 +354,12 @@ fn mlx_native_fp16_whole_prefix_attention() {
         );
         assert!(handles.iter().all(|handle| handle.is_null()));
     };
-    let check_replay = |prefix: &mut Prefix<'_>, reader, rows: i32| {
-        let bytes = prefix.attend(reader, rows, &query).unwrap();
-        assert_eq!(bytes.len(), HEADS * WIDTH * 2);
+    let check_replay = |prefix: &mut Prefix<'_>, reader, mask: &[u8]| {
+        let bytes = prefix.attend(reader, mask, &query).unwrap();
+        assert_eq!(bytes.len(), QUERY_HEADS * WIDTH * 4);
+        let read_f32 = |bytes: &[u8], lane: usize| {
+            f32::from_ne_bytes(bytes[4 * lane..4 * lane + 4].try_into().unwrap())
+        };
         let decode = |bytes: &[u8], lane: usize| {
             let bits = u16::from_ne_bytes(bytes[2 * lane..2 * lane + 2].try_into().unwrap());
             let exponent = i32::from((bits >> 10) & 31);
@@ -355,16 +370,13 @@ fn mlx_native_fp16_whole_prefix_attention() {
             } else {
                 (1.0 + fraction) * 2.0_f64.powi(exponent - 15)
             };
-            (
-                if bits >> 15 == 0 {
-                    magnitude
-                } else {
-                    -magnitude
-                },
-                exponent - 15,
-            )
+            if bits >> 15 == 0 {
+                magnitude
+            } else {
+                -magnitude
+            }
         };
-        let rows = rows as usize;
+        let rows = mask.len();
         // Independently replay the full-width replacements from the original
         // inputs using the fixture's Add(x, x), then attend over the live rows.
         let mut dense = [[[[0.0; WIDTH]; 4]; HEADS]; 2];
@@ -376,35 +388,44 @@ fn mlx_native_fp16_whole_prefix_attention() {
             for (plane, source) in dense.iter_mut().zip(sources) {
                 for (head, history) in plane.iter_mut().enumerate() {
                     for (lane, dst) in history[row].iter_mut().enumerate() {
-                        let (value, _) = decode(source.1, head * WIDTH + lane);
+                        let value = decode(source.1, head * WIDTH + lane);
                         *dst = value + value;
                     }
                 }
             }
         }
         let [keys, values] = dense;
-        for head in 0..HEADS {
-            let weights = keys[head][..rows]
+        for head in 0..QUERY_HEADS {
+            let kv_head = head / (QUERY_HEADS / HEADS);
+            let weights = keys[kv_head][..rows]
                 .iter()
-                .map(|key| {
+                .zip(mask)
+                .map(|(key, &visible)| {
+                    if visible == 0 {
+                        return 0.0;
+                    }
                     key.iter()
                         .enumerate()
-                        .map(|(lane, key)| decode(&query, head * WIDTH + lane).0 * key)
+                        .map(|(lane, key)| f64::from(read_f32(&query, head * WIDTH + lane)) * key)
                         .sum::<f64>()
                         .exp()
                 })
                 .collect::<Vec<_>>();
             let normalizer = weights.iter().sum::<f64>();
             for lane in 0..WIDTH {
-                let expected = weights
-                    .iter()
-                    .zip(&values[head])
-                    .map(|(weight, value)| weight * value[lane] / normalizer)
-                    .sum::<f64>();
-                let (actual, exp) = decode(&bytes, head * WIDTH + lane);
+                let expected = if normalizer == 0.0 {
+                    0.0
+                } else {
+                    weights
+                        .iter()
+                        .zip(&values[kv_head])
+                        .map(|(weight, value)| weight * value[lane] / normalizer)
+                        .sum::<f64>()
+                };
+                let actual = f64::from(read_f32(&bytes, head * WIDTH + lane));
                 assert!(
-                    (actual - expected).abs() <= 2.0_f64.powi(exp - 9),
-                    "FP16 head {head} lane {lane} after {rows} rows: {actual}, replay {expected}"
+                    (actual - expected).abs() <= 2e-5,
+                    "FP32 head {head} lane {lane} with visibility {mask:?}: {actual}, replay {expected}"
                 );
             }
         }
@@ -431,7 +452,7 @@ fn mlx_native_fp16_whole_prefix_attention() {
             .append(&complete, (position, &[0]), first_sources, false)
             .unwrap()
     );
-    check_replay(&mut prefix, &first_reader, 1);
+    check_replay(&mut prefix, &first_reader, &[1]);
     reject_provider_scope(&prefix, 2);
     {
         let _pinned = prefix.acquire(1).unwrap();
@@ -448,7 +469,7 @@ fn mlx_native_fp16_whole_prefix_attention() {
             .append(&complete, (position, &[1]), short, false)
             .is_err()
     );
-    check_replay(&mut prefix, &first_reader, 1);
+    check_replay(&mut prefix, &first_reader, &[1]);
     assert!(
         prefix
             .append(&complete, (position, &[1]), second_sources, false)
@@ -456,9 +477,11 @@ fn mlx_native_fp16_whole_prefix_attention() {
     );
     reject_provider_scope(&prefix, 1);
     reject_provider_scope(&prefix, 4);
-    check_replay(&mut prefix, &second_reader, 2);
+    for mask in [[1, 1], [1, 0], [0, 1], [0, 0], [1, 1]] {
+        check_replay(&mut prefix, &second_reader, &mask);
+    }
 
-    let mut read_fault_pair = Prefix::open(&first_reader, [2, 4, 32]).unwrap().unwrap();
+    let mut read_fault_pair = Prefix::open(&first_reader, PHYSICAL).unwrap().unwrap();
     assert!(
         read_fault_pair
             .append(&complete, (position, &[0]), first_sources, false)
@@ -469,13 +492,13 @@ fn mlx_native_fp16_whole_prefix_attention() {
     let failed_reader = attention_reader(&library, [HEADS, 1, WIDTH]);
     assert!(
         read_fault_pair
-            .read_leased(&failed_reader, 1, &query, leases, true)
+            .read_leased(&failed_reader, (&[1], &query), leases, true)
             .unwrap_err()
             .to_string()
             .contains("before readback")
     );
     assert!(pinned.iter().all(|lease| lease.strong_count() == 1));
-    assert!(read_fault_pair.attend(&first_reader, 1, &query).is_err());
+    assert!(read_fault_pair.attend(&first_reader, &[1], &query).is_err());
     assert!(
         read_fault_pair
             .append(&complete, (position, &[1]), second_sources, false)
@@ -505,72 +528,96 @@ fn attention_reader(
 ) -> PluginCompiledKernel {
     let mut graph = Graph::new();
     graph.opset_imports.insert(String::new(), 25);
-    let q = graph.create_named_value("q", DataType::Float16, static_shape([1, heads, 1, width]));
-    let k = graph.create_named_value(
-        "k",
-        DataType::Float16,
-        static_shape([1, heads, rows, width]),
-    );
-    let v = graph.create_named_value(
-        "v",
-        DataType::Float16,
-        static_shape([1, heads, rows, width]),
-    );
-    let y = graph.create_named_value("y", DataType::Float16, static_shape([1, heads, 1, width]));
-    for port in [k, q, v] {
+    let kv_shape = static_shape([1, heads, rows, width]);
+    let query_shape = static_shape([1, 2 * heads, 1, width]);
+    let mask_shape = static_shape([1, 1, 1, rows]);
+    let k = graph.create_named_value("k", DataType::Float16, kv_shape.clone());
+    let v = graph.create_named_value("v", DataType::Float16, kv_shape.clone());
+    let raw_mask = graph.create_named_value("visibility", DataType::Uint8, mask_shape.clone());
+    let q = graph.create_named_value("q", DataType::Float32, query_shape.clone());
+    let y = graph.create_named_value("y", DataType::Float32, query_shape);
+    for port in [k, v, raw_mask, q] {
         graph.add_input(port);
     }
     graph.add_output(y);
-    // The MLX semantic inventory has not audited the monolithic Attention
-    // op. Compile the equivalent scale-1 attention from audited stateless ops.
-    let kt = graph.create_named_value(
-        "kt",
-        DataType::Float16,
-        static_shape([1, heads, width, rows]),
-    );
-    let scores = graph.create_named_value(
-        "scores",
-        DataType::Float16,
-        static_shape([1, heads, 1, rows]),
-    );
-    let weights = graph.create_named_value(
-        "weights",
-        DataType::Float16,
-        static_shape([1, heads, 1, rows]),
-    );
-    let mut transpose = Node::new(NodeId(0), "Transpose", vec![Some(k)], vec![kt]);
-    transpose
-        .attributes
-        .insert("perm".into(), Attribute::Ints(vec![0, 1, 3, 2]));
-    graph.insert_node(transpose);
-    graph.insert_node(Node::new(
-        NodeId(1),
-        "MatMul",
-        vec![Some(q), Some(kt)],
-        vec![scores],
-    ));
-    graph.insert_node(Node::new(
-        NodeId(2),
-        "Softmax",
-        vec![Some(scores)],
-        vec![weights],
-    ));
-    graph.insert_node(Node::new(
+    let k32 = graph.create_named_value("k32", DataType::Float32, kv_shape.clone());
+    let v32 = graph.create_named_value("v32", DataType::Float32, kv_shape);
+    let mask = graph.create_named_value("mask", DataType::Bool, mask_shape);
+    // Native's numeric device boundary carries the visibility bytes; the
+    // ONNX Attention input is Bool, not an additive numeric mask.
+    for (id, input, output, to) in [(0, k, k32, 1), (1, v, v32, 1), (2, raw_mask, mask, 9)] {
+        let mut cast = Node::new(NodeId(id), "Cast", vec![Some(input)], vec![output]);
+        cast.attributes.insert("to".into(), Attribute::Int(to));
+        graph.insert_node(cast);
+    }
+    let mut attention = Node::new(
         NodeId(3),
-        "MatMul",
-        vec![Some(weights), Some(v)],
+        "Attention",
+        vec![Some(q), Some(k32), Some(v32), Some(mask)],
         vec![y],
-    ));
-    let (claim, attention) = PluginExecutionPlan::compile_tensor_body(
-        &graph,
-        None,
-        library,
-        None,
-        "FP16 whole resident prefix Attention",
-        interval_fixture_provider(),
-    )
-    .unwrap();
+    );
+    attention
+        .attributes
+        .insert("scale".into(), Attribute::Float(1.0));
+    attention
+        .attributes
+        .insert("softmax_precision".into(), Attribute::Int(1));
+    graph.insert_node(attention);
+    let compile = |graph: &Graph| {
+        PluginExecutionPlan::compile_tensor_body(
+            graph,
+            None,
+            library,
+            None,
+            "FP16 whole prefix ONNX Attention v25",
+            interval_fixture_provider(),
+        )
+    };
+    if rows == 2 {
+        let mut causal = graph.clone();
+        causal
+            .node_mut(NodeId(3))
+            .attributes
+            .insert("is_causal".into(), Attribute::Int(1));
+        assert!(matches!(compile(&causal), Err(error)
+            if error.to_string().contains("no stateless semantic audit")));
+
+        let mut diagnostic = graph.clone();
+        let logits = diagnostic.create_named_value(
+            "logits",
+            DataType::Float32,
+            static_shape([1, 2 * heads, 1, rows]),
+        );
+        let mut node = diagnostic.node(NodeId(3)).clone();
+        node.outputs.extend([None, None, Some(logits)]);
+        diagnostic.remove_node(NodeId(3));
+        diagnostic.insert_node(node);
+        diagnostic.add_output(logits);
+        assert!(compile(&diagnostic).is_err());
+
+        let mut with_past = graph.clone();
+        let past = ["past_k", "past_v"].map(|name| {
+            let port = with_past.create_named_value(
+                name,
+                DataType::Float32,
+                static_shape([1, heads, 1, width]),
+            );
+            with_past.add_input(port);
+            Some(port)
+        });
+        let mut node = with_past.node(NodeId(3)).clone();
+        node.inputs.extend(past);
+        with_past.remove_node(NodeId(3));
+        with_past.insert_node(node);
+        assert!(compile(&with_past).is_err());
+
+        let mut wrong_k_dtype = graph.clone();
+        wrong_k_dtype.remove_node(NodeId(0));
+        wrong_k_dtype.replace_input(NodeId(3), 1, Some(k));
+        assert!(compile(&wrong_k_dtype).is_err());
+    }
+    let (claim, attention) = compile(&graph).unwrap();
     assert_eq!(claim.node_ids, [NodeId(0), NodeId(1), NodeId(2), NodeId(3)]);
-    assert_eq!(claim.input_values, [k, q, v]);
+    assert_eq!(claim.input_values, [k, v, raw_mask, q]);
     attention
 }

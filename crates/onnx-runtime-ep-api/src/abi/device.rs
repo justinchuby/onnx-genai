@@ -1339,17 +1339,28 @@ pub(super) fn fp16_prefix_reader_rows(
         ))
     };
     let contract = shared.device_contract.as_ref().ok_or_else(fail)?;
-    let ([key, query, value], [output]) = (contract.inputs.as_slice(), contract.outputs.as_slice())
+    let ([key, value, mask, query], [output]) =
+        (contract.inputs.as_slice(), contract.outputs.as_slice())
     else {
         return Err(fail());
     };
     let [1, heads, rows, width] = key.shape.as_slice() else {
         return Err(fail());
     };
-    if [query, key, value, output]
-        .iter()
-        .any(|spec| spec.dtype != DataType::Float16)
+    let [1, query_heads, 1, query_width] = query.shape.as_slice() else {
+        return Err(fail());
+    };
+    if key.dtype != DataType::Float16
+        || value.dtype != DataType::Float16
+        || query.dtype != DataType::Float32
+        || output.dtype != DataType::Float32
+        || output.shape != query.shape
+        || mask.dtype != DataType::Uint8
+        || mask.shape != [1, 1, 1, *rows]
         || key.shape != value.shape
+        || *query_width != *width
+        || *heads == 0
+        || *query_heads % *heads != 0
         || usize::try_from(physical[0]) != Ok(*heads)
         || usize::try_from(physical[2]) != Ok(*width)
         || usize::try_from(physical[1]).is_ok_and(|capacity| capacity < *rows)

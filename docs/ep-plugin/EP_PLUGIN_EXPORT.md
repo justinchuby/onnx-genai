@@ -277,8 +277,12 @@ same provider image and registered memory identity, with capacity stride
 between heads. Neither gaps nor capacity suffix are visible. A definitely
 rejected append preserves the previous cursor and contents. An uncertain
 append or reader disables both owners; reader quarantine clears thread-local
-bindings but pins both backing leases. This fixture does not register a
-decoder capability or admit monolithic ONNX Attention.
+bindings but pins both backing leases. A separate test-only effect audit
+admits the single-output ONNX Attention v25 reader with FP32 Q and explicit
+K/V Casts to FP32. Boolean visibility is formed inside the graph from the
+numeric boundary. Past/present, diagnostic outputs, and other unaudited
+modes remain outside the profile. This does not register a decoder capability
+or eliminate the reader's full-prefix Casts.
 
 ## 4. Dual-ABI Coexistence
 
