@@ -315,6 +315,10 @@ static OrtStatus *discover(OrtEpFactory *factory, const OrtHardwareDevice *const
 static OrtStatus *create_ep(OrtEpFactory *factory, const OrtHardwareDevice *const *devices,
                             const OrtKeyValuePairs *const *metadata, size_t count,
                             const OrtSessionOptions *options, const OrtLogger *logger, OrtEp **ep) {
+    int staged = 0;
+    CHECK(api->HasSessionConfigEntry(options, "nxrt.internal.staged_device_partitions", &staged));
+    if (staged != (mode == 6))
+        return api->CreateStatus(ORT_FAIL, "staged profile marker disagreed with the fixture mode");
     if (count == 1 && api->HardwareDevice_Type(devices[0]) == OrtHardwareDeviceType_CPU)
         return api->CreateStatus(ORT_FAIL, "fixture reached Host CreateEp");
     if (count == 1 && devices[0] == advertised && api->HardwareDevice_DeviceId(devices[0]) == 7) {

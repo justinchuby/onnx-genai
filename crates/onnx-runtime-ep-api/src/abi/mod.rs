@@ -40,6 +40,7 @@ mod semantic_state;
 mod session_options;
 pub use governed::{ForeignDeviceGovernor, GovernedDeviceMemory, GovernedDeviceV1};
 pub use session_options::PluginSessionOptions;
+pub use session_options::STAGED_DEVICE_PARTITIONS;
 
 /// Native-only factory export. On failure return a host status and leave the
 /// output null; on success return one factory with a `ReleaseEpFactory` export.

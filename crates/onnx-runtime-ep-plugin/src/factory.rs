@@ -1005,7 +1005,7 @@ unsafe extern "C" fn factory_create_ep(
     _hardware: *const *const ort::OrtHardwareDevice,
     _metadata: *const *const ort::OrtKeyValuePairs,
     _num_devices: usize,
-    _session_options: *const ort::OrtSessionOptions,
+    session_options: *const ort::OrtSessionOptions,
     _logger: *const ort::OrtLogger,
     out_ep: *mut *mut ort::OrtEp,
 ) -> *mut ort::OrtStatus {
@@ -1060,6 +1060,23 @@ unsafe extern "C" fn factory_create_ep(
         exported_ep.workspace_execution = exported.workspace_execution.clone();
         exported_ep.capability_without_initializer_payloads =
             exported.capability_without_initializer_payloads;
+        if exported.capability_without_initializer_payloads && !session_options.is_null() {
+            let api = crate::status::host_api();
+            if let Some(has_entry) = unsafe { (*api).HasSessionConfigEntry } {
+                let mut enabled = 0;
+                let status = unsafe {
+                    has_entry(
+                        session_options,
+                        onnx_runtime_ep_api::abi::STAGED_DEVICE_PARTITIONS.as_ptr(),
+                        &mut enabled,
+                    )
+                };
+                if !status.is_null() {
+                    return status;
+                }
+                exported_ep.staged_device_partitions = enabled != 0;
+            }
+        }
         exported_ep.operator_exclusions = exported.operator_exclusions;
 
         let ep_ptr = Box::into_raw(exported_ep);

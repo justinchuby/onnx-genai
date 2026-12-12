@@ -22,6 +22,9 @@ pub struct PluginSessionOptions {
 
 const PRE_FACTORY_PREFIX: &str = "nxrt.pre_factory.";
 
+/// Host-owned CreateEp marker for the staged Device partition profile.
+pub const STAGED_DEVICE_PARTITIONS: &CStr = c"nxrt.internal.staged_device_partitions";
+
 impl std::fmt::Debug for PluginSessionOptions {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         // Generic provider options may contain credentials; never print values.
@@ -75,6 +78,18 @@ impl PluginSessionOptions {
 
     pub(super) fn as_ort(&self) -> *const ort::OrtSessionOptions {
         (self as *const Self).cast()
+    }
+
+    pub(super) fn with_staged_marker(mut self, enabled: bool) -> Self {
+        if !enabled && !self.entries.contains_key(STAGED_DEVICE_PARTITIONS) {
+            return self;
+        }
+        let entries = Arc::make_mut(&mut self.entries);
+        entries.remove(STAGED_DEVICE_PARTITIONS);
+        if enabled {
+            entries.insert(STAGED_DEVICE_PARTITIONS.to_owned(), c"1".to_owned());
+        }
+        self
     }
 }
 

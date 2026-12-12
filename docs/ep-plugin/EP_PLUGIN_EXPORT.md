@@ -58,6 +58,8 @@ it delegates unclaimed nodes to the native CPU provider passed to the
 constructor. A claim can omit an immutable dense initializer from runtime I/O
 only when that claim requests `drop_constant_initializers` and owns the weight
 after Compile. Claims with overridable initializer inputs remain ineligible.
+The governed Native CUDA plugin packs each accepted claim's owned weights into
+its own budgeted allocation; capability discovery does not read weight bytes.
 The profile does not expose resident tensors,
 selective output dispositions, or external producer bindings; those remain
 exclusive to the strict whole-session Device constructor.

@@ -309,6 +309,7 @@ pub struct ExportedEp {
     pub host_accessible: bool,
     pub(crate) workspace_execution: Option<crate::workspace::OrderedWorkspace>,
     pub(crate) capability_without_initializer_payloads: bool,
+    pub(crate) staged_device_partitions: bool,
 }
 
 /// Owns an `OrtKernelRegistry*` allocated via ORT's EP API.
@@ -451,6 +452,7 @@ impl ExportedEp {
             host_accessible: false,
             workspace_execution: None,
             capability_without_initializer_payloads: false,
+            staged_device_partitions: false,
         }
     }
 }
@@ -548,7 +550,10 @@ fn ep_get_capability_inner(
     let view = onnx_runtime_ir::GraphView::new(ir_graph, &cache);
     let owns_initializers = exported.capability_without_initializer_payloads
         && !reader.constant_initializer_names().is_empty();
-    if owns_initializers && reader.ownable_partition_initializers().is_none() {
+    if owns_initializers
+        && !exported.staged_device_partitions
+        && reader.ownable_partition_initializers().is_none()
+    {
         return ok_status();
     }
 
@@ -825,7 +830,9 @@ fn ep_get_capability_inner(
     } else {
         claims
     };
-    if owns_initializers && (claims.len() != 1 || claims[0].node_ids.len() != ir_graph.nodes.len())
+    if owns_initializers
+        && !exported.staged_device_partitions
+        && (claims.len() != 1 || claims[0].node_ids.len() != ir_graph.nodes.len())
     {
         return ok_status();
     }
@@ -834,7 +841,8 @@ fn ep_get_capability_inner(
         drop_constant_initializers: true,
     };
 
-    // Partial-GPU-claim gate (default OFF) — see #982.
+    // Stock ORT partial-GPU-claim gate (default OFF) — see #982.
+    // The governed Native staged profile supplies already-staged Device inputs.
     //
     // Executing an interspersed CPU/GPU partition (some claimed nodes on this
     // GPU EP, the rest on CPU, with tensors crossing the boundary) currently
@@ -855,7 +863,7 @@ fn ep_get_capability_inner(
     // partition, not specifically by `com.microsoft` nodes — which is why the
     // gate is expressed as "whole-graph-or-nothing for GPU EPs" rather than
     // "don't advertise com.microsoft".
-    if is_gpu_ep && !partial_gpu_claim_enabled() {
+    if is_gpu_ep && !exported.staged_device_partitions && !partial_gpu_claim_enabled() {
         let total_nodes = view.nodes().count();
         // Convex claims are disjoint, so summing lengths counts each claimed
         // node once.
@@ -894,6 +902,14 @@ fn ep_get_capability_inner(
 
     // Map our NodeId claims back to ORT node pointers.
     for claim in &claims {
+        let owns_claim_initializers = if exported.staged_device_partitions && owns_initializers {
+            match reader.staged_claim_initializer_ownership(claim) {
+                Some(owned) => owned,
+                None => continue,
+            }
+        } else {
+            owns_initializers
+        };
         let ort_node_ptrs: Vec<*const ort::OrtNode> = claim
             .node_ids
             .iter()
@@ -911,7 +927,7 @@ fn ep_get_capability_inner(
                 support,
                 ort_node_ptrs.as_ptr(),
                 ort_node_ptrs.len(),
-                if owns_initializers {
+                if owns_claim_initializers {
                     &initializer_fusion
                 } else {
                     ptr::null()
@@ -1254,11 +1270,11 @@ fn ep_compile_inner(
         {
             let Some(initializers) = reader
                 .ownable_partition_initializers()
-                .filter(|_| count == 1)
+                .filter(|_| count == 1 || exported.staged_device_partitions)
             else {
                 cleanup_partial_infos(out_infos, i);
                 return fail_status(
-                    "Compile: governed initializer ownership requires one complete partition without nested graphs and with immutable numeric host initializers",
+                    "Compile: governed initializer ownership requires a closed partition without nested graphs and with immutable numeric host initializers; select the staged Device profile for mixed graphs",
                 );
             };
             initializers
