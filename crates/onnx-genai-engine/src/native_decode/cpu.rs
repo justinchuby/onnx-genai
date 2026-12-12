@@ -55,13 +55,23 @@ impl FixedKvAppend {
 fn scoped_native_host_inputs<'input>(
     inputs: &[(&'input str, &'input Tensor)],
 ) -> anyhow::Result<Vec<(&'input str, onnx_runtime_session::HostTensorRef<'input>)>> {
-    inputs.iter().map(|&(name,tensor)| {
-        anyhow::ensure!(tensor.device().is_host_accessible() && tensor.layout.is_contiguous(&tensor.shape),
-            "Native scoped input '{name}' must have contiguous Host backing; gather/transfer explicitly before selecting the Native parameter capability");
-        let input=onnx_runtime_session::HostTensorRef::new(tensor.dtype,&tensor.shape,tensor.as_bytes())
-            .with_context(||format!("borrow Native input '{name}' {:?} {:?} for this synchronous forward",tensor.dtype,tensor.shape))?;
-        Ok((name,input))
-    }).collect()
+    inputs
+        .iter()
+        .map(|&(name, tensor)| {
+            let input = tensor
+                .try_as_host_bytes()
+                .and_then(|bytes| {
+                    onnx_runtime_session::HostTensorRef::new(tensor.dtype, &tensor.shape, bytes)
+                })
+                .with_context(|| {
+                    format!(
+                        "borrow Native input '{name}' {:?} {:?} for this synchronous forward",
+                        tensor.dtype, tensor.shape
+                    )
+                })?;
+            Ok((name, input))
+        })
+        .collect()
 }
 
 /// Explicit invocation lifetime, independent of model family or cache profile.
@@ -2408,6 +2418,23 @@ impl NativeDecodeSession {
 mod fixed_kv_append_tests {
     use super::*;
     use std::collections::BTreeMap;
+
+    #[test]
+    fn scoped_host_inputs_refuse_out_of_bounds_backing_without_panicking() -> anyhow::Result<()> {
+        let mut input = Tensor::from_f32(&[1], &[42.])?;
+        let bindings = scoped_native_host_inputs(&[("past_key", &input)])?;
+        assert_eq!(bindings[0].1.as_bytes().as_ptr(), input.as_bytes().as_ptr());
+
+        input.shape[0] = 2;
+        let error = scoped_native_host_inputs(&[("past_key", &input)]).unwrap_err();
+        let message = format!("{error:#}");
+        assert!(
+            message.contains("borrow Native input 'past_key'"),
+            "{message}"
+        );
+        assert!(message.contains("requires 8 logical bytes"), "{message}");
+        Ok(())
+    }
 
     #[test]
     fn host_step_preparation_does_not_publish_conditioning() -> anyhow::Result<()> {
