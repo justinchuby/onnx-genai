@@ -98,10 +98,10 @@ fn storage(dtype: DataType) -> Option<i32> {
 pub(super) struct Spec {
     dilation: Dilation,
     standard: bool,
-    silu: bool,
+    pub(crate) silu: bool,
     bias: bool,
     past: bool,
-    present: bool,
+    pub(crate) present: bool,
 }
 
 // A 32-lane SIMD group reduces one vector-aligned head without shared memory.
@@ -179,7 +179,7 @@ impl Spec {
         Ok(())
     }
 
-    fn geometry(
+    pub(crate) fn geometry(
         &self,
         x: &[usize],
         w: &[usize],

@@ -1541,7 +1541,19 @@ fn compile_graph(
     > = HashMap::new();
     let mut q8_half_pairs: HashMap<NodeId, Q8HalfPair> = HashMap::new();
     let mut q8_input_gated_projs: HashMap<NodeId, Q8VectorInputGate> = HashMap::new();
+    struct FusedConvLa {
+        conv_id: NodeId,
+        conv_x: ValueId,
+        conv_w: ValueId,
+        conv_past: ValueId,
+        conv_present: ValueId,
+        channels: i32,
+        q_eps_bits: u32,
+        k_eps_bits: u32,
+        value_view: Option<([i32; 3], bool)>,
+    }
     let mut fused_la_gated_rms: HashMap<NodeId, GatedRms> = HashMap::new();
+    let mut fused_conv_la: HashMap<NodeId, FusedConvLa> = HashMap::new();
     if subgroup && builder.supports_x_workgroup(32)? {
         for node in graph.nodes.values() {
             if skipped_views.contains(&node.id) || gated_norms.contains_key(&node.id) {
@@ -1881,6 +1893,229 @@ fn compile_graph(
                 }
             }
         }
+        // Fuse single-step CausalConvWithState + SiLU + Q/K L2 norm directly into
+        // single-step tiled LinearAttention + GatedRms (-30 dispatches on Qwen4).
+        if device_info.max_buffer_arguments >= 13 {
+            let mut matched_conv_la = Vec::new();
+            for &la_id in fused_la_gated_rms.keys() {
+                let Some(&la_pos) = order_pos.get(&la_id) else {
+                    continue;
+                };
+                let la = graph.node(la_id);
+                let Some(&[(q_in, q_eps, q_out), (k_in, k_eps, k_out)]) =
+                    paired_recurrent_l2.get(&la_id)
+                else {
+                    continue;
+                };
+                if !conv_norm_pairs.contains_key(&[q_in, k_in]) {
+                    continue;
+                }
+                if la.inputs.first().copied().flatten() != Some(q_out)
+                    || la.inputs.get(1).copied().flatten() != Some(k_out)
+                {
+                    continue;
+                }
+                let Some(la_v_in) = la.inputs.get(2).copied().flatten() else {
+                    continue;
+                };
+                // Trace q_in back: q_reshape <- slice0 <- transpose <- conv_out <- conv_id
+                let Some(q_reshape_id) = graph.value(q_in).producer else {
+                    continue;
+                };
+                let q_reshape = graph.node(q_reshape_id);
+                let Some(q_slice_out) = q_reshape.inputs.first().copied().flatten() else {
+                    continue;
+                };
+                let Some(q_slice_id) = graph.value(q_slice_out).producer else {
+                    continue;
+                };
+                let Some(tp_out) = graph.node(q_slice_id).inputs.first().copied().flatten() else {
+                    continue;
+                };
+                let Some(tp_id) = graph.value(tp_out).producer else {
+                    continue;
+                };
+                let Some(conv_out) = graph.node(tp_id).inputs.first().copied().flatten() else {
+                    continue;
+                };
+                let Some(conv_id) = graph.value(conv_out).producer else {
+                    continue;
+                };
+                if skipped_views.contains(&conv_id) {
+                    continue;
+                }
+                let conv_node = graph.node(conv_id);
+                let conv_opset = graph.effective_opset(conv_node).unwrap_or(0);
+                if !crate::causal_conv::matches(conv_node, conv_opset)
+                    || !conv_node.overload.is_empty()
+                    || conv_node.has_runtime_artifact()
+                    || conv_node
+                        .input_values()
+                        .chain(conv_node.output_values())
+                        .any(|vid| graph.value(vid).dtype != DataType::Float32)
+                {
+                    continue;
+                }
+                let Ok(conv_spec) = crate::causal_conv::Spec::parse(conv_node, conv_opset) else {
+                    continue;
+                };
+                if !conv_spec.silu || !conv_spec.present {
+                    continue;
+                }
+                let [Some(conv_x), Some(conv_w), None, Some(conv_past)] =
+                    conv_node.inputs.as_slice()
+                else {
+                    continue;
+                };
+                let [Some(conv_y), Some(conv_present)] = conv_node.outputs.as_slice() else {
+                    continue;
+                };
+                if *conv_y != conv_out {
+                    continue;
+                }
+                let (Ok(sx), Ok(sw), Ok(sp)) = (
+                    logical_shape(graph, *conv_x),
+                    logical_shape(graph, *conv_w),
+                    logical_shape(graph, *conv_past),
+                ) else {
+                    continue;
+                };
+                let Ok([batch, channels, length, taps, history, dilation]) =
+                    conv_spec.geometry(&sx, &sw, None, Some(&sp))
+                else {
+                    continue;
+                };
+                if batch != 1 || length != 1 || taps != 4 || history != 3 || dilation != 1 {
+                    continue;
+                }
+                let Some((tp_check, [(s0, v0, w0), (s1, v1, w1), (s2, v2, w2)])) =
+                    conv_channel_parts(graph, conv_out)
+                else {
+                    continue;
+                };
+                if tp_check != tp_id || s0 != q_slice_id || v0 != q_slice_out {
+                    continue;
+                }
+                let Some((qr_id, qr_out, [qh, qw])) = conv_part_reshape(graph, v0, w0) else {
+                    continue;
+                };
+                let Some((kr_id, kr_out, [kh, kw])) = conv_part_reshape(graph, v1, w1) else {
+                    continue;
+                };
+                let head_dim = crate::causal_conv::NORMALIZATION_HEAD_WIDTH;
+                if qr_id != q_reshape_id
+                    || qr_out != q_in
+                    || kr_out != k_in
+                    || qw != head_dim
+                    || kw != head_dim
+                {
+                    continue;
+                }
+                // Verify LA geometry matches head_dim=128 and total channels.
+                let Ok(la_past_shape) = logical_shape(graph, la.inputs[3].unwrap()) else {
+                    continue;
+                };
+                let [1, sh, dk, dv] = *la_past_shape.as_slice() else {
+                    continue;
+                };
+                if dk != head_dim as usize
+                    || dv != head_dim as usize
+                    || qh * head_dim != w0
+                    || kh * head_dim != w1
+                    || (sh as i32) * head_dim != w2
+                    || (w0 + w1 + w2) as usize != channels
+                {
+                    continue;
+                }
+                // Match V path: either direct `la_v_in == v2` or `packed_head_view`
+                // (`v2 -> [optional Reshape] -> Transpose([0,1,3,2,4]) -> Reshape -> la_v_in`).
+                let mut extra_skip = vec![conv_id, tp_id, s0, s1, s2, qr_id, kr_id];
+                let value_view = if la_v_in == v2 {
+                    if graph.outputs.contains(&v2) || graph.uses(v2).as_slice() != [(la_id, 2)] {
+                        continue;
+                    }
+                    None
+                } else if let Some((v_src, [vg, vc, vw])) = packed_head_view(graph, la_v_in)
+                    && vw == head_dim
+                    && vg * vc == sh as i32
+                    && !graph.outputs.contains(&la_v_in)
+                    && graph.uses(la_v_in).as_slice() == [(la_id, 2)]
+                {
+                    let la_opset = graph.effective_opset(la).unwrap_or(0);
+                    if !crate::linear_attention::Spec::parse(la, la_opset)
+                        .is_ok_and(|spec| spec.admits_value_head_view(vg, vc))
+                    {
+                        continue;
+                    }
+                    let v_out_reshape = graph.value(la_v_in).producer.unwrap();
+                    let v_perm_val = graph.node(v_out_reshape).inputs[0].unwrap();
+                    let v_perm_node = graph.value(v_perm_val).producer.unwrap();
+                    if graph.outputs.contains(&v_perm_val)
+                        || graph.uses(v_perm_val).as_slice() != [(v_out_reshape, 0)]
+                    {
+                        continue;
+                    }
+                    extra_skip.push(v_out_reshape);
+                    extra_skip.push(v_perm_node);
+                    if v_src == v2 {
+                        if graph.outputs.contains(&v2)
+                            || graph.uses(v2).as_slice() != [(v_perm_node, 0)]
+                        {
+                            continue;
+                        }
+                    } else if let Some(v_in_reshape) = graph.value(v_src).producer
+                        && graph.node(v_in_reshape).is_default_domain()
+                        && graph.node(v_in_reshape).op_type == "Reshape"
+                        && graph.node(v_in_reshape).inputs.first().copied().flatten() == Some(v2)
+                        && !graph.outputs.contains(&v_src)
+                        && graph.uses(v_src).as_slice() == [(v_perm_node, 0)]
+                        && !graph.outputs.contains(&v2)
+                        && graph.uses(v2).as_slice() == [(v_in_reshape, 0)]
+                    {
+                        extra_skip.push(v_in_reshape);
+                    } else {
+                        continue;
+                    }
+                    Some(([vg, vc, vw], true))
+                } else {
+                    continue;
+                };
+                // Ensure conv_present is not consumed before la_pos and all conv inputs are ready before la_pos.
+                let ready = |vid: ValueId| match graph.value(vid).producer {
+                    None => true,
+                    Some(pid) => order_pos.get(&pid).is_some_and(|&p| p < la_pos),
+                };
+                if !ready(*conv_x) || !ready(*conv_w) || !ready(*conv_past) {
+                    continue;
+                }
+                if graph
+                    .uses(*conv_present)
+                    .iter()
+                    .any(|&(consumer, _)| order_pos.get(&consumer).is_some_and(|&p| p <= la_pos))
+                {
+                    continue;
+                }
+                matched_conv_la.push((
+                    la_id,
+                    FusedConvLa {
+                        conv_id,
+                        conv_x: *conv_x,
+                        conv_w: *conv_w,
+                        conv_past: *conv_past,
+                        conv_present: *conv_present,
+                        channels: channels as i32,
+                        q_eps_bits: q_eps,
+                        k_eps_bits: k_eps,
+                        value_view,
+                    },
+                    extra_skip,
+                ));
+            }
+            for (la_id, fusion, skips) in matched_conv_la {
+                skipped_views.extend(skips);
+                fused_conv_la.insert(la_id, fusion);
+            }
+        }
         // Merge Q8SplitGate + Q8KvPair sharing the same activation into one 4-output shader.
         {
             let mut kv_by_act: HashMap<ValueId, NodeId> = HashMap::new();
@@ -2160,7 +2395,7 @@ fn compile_graph(
         }
         if graph_timer().is_some() {
             eprintln!(
-                "drift-q8-fusions swiglu={} scalar_gated={} split_gate={} kv_pair={} qkv_gate={} swiglu_router={} rotary_pair={} input_gated={} q8_half_pair={} la_gated_rms={} grouped_shared_down={}",
+                "drift-q8-fusions swiglu={} scalar_gated={} split_gate={} kv_pair={} qkv_gate={} swiglu_router={} rotary_pair={} input_gated={} q8_half_pair={} la_gated_rms={} conv_la={} grouped_shared_down={}",
                 q8_swiglu_pairs.len(),
                 q8_gated_projs.len(),
                 q8_split_gates.len(),
@@ -2171,6 +2406,7 @@ fn compile_graph(
                 q8_input_gated_projs.len(),
                 q8_half_pairs.len(),
                 fused_la_gated_rms.len(),
+                fused_conv_la.len(),
                 fused_grouped_shared_downs.len(),
             );
         }
@@ -3436,8 +3672,10 @@ MAIN_FUNCTION($0) {{
                     "whole-graph recurrence requires FP32 ports",
                 ));
             }
-            if let Some(&[(q, q_epsilon, q_out), (k, k_epsilon, k_out)]) =
-                paired_recurrent_l2.get(&node.id)
+            let conv_la_fusion = fused_conv_la.remove(&id);
+            if conv_la_fusion.is_none()
+                && let Some(&[(q, q_epsilon, q_out), (k, k_epsilon, k_out)]) =
+                    paired_recurrent_l2.get(&node.id)
                 && !values.contains_key(&q_out)
                 && !values.contains_key(&k_out)
             {
@@ -3468,6 +3706,9 @@ MAIN_FUNCTION($0) {{
                 .iter()
                 .enumerate()
                 .map(|(slot, slot_id)| {
+                    if conv_la_fusion.is_some() && slot < 3 {
+                        return Ok(None);
+                    }
                     let resolved = match (slot, &fused_plan) {
                         (4, Some(plan)) if plan.decay_source.is_some() => plan.decay_source,
                         (5, Some(plan)) if plan.beta_source.is_some() => plan.beta_source,
@@ -3599,24 +3840,68 @@ MAIN_FUNCTION($0) {{
             } else {
                 None
             };
-            let results = spec
+            let fused_conv = if let Some(ref cf) = conv_la_fusion {
+                let conv_x = if let Some(backing) = conv_prefixes.remove(&cf.conv_id) {
+                    backing
+                } else {
+                    let raw = bind_value(graph, &mut builder, &mut values, cf.conv_x)?;
+                    builder.reshape(&raw, [1, 1, 1, cf.channels])?
+                };
+                let raw_w = bind_value(graph, &mut builder, &mut values, cf.conv_w)?;
+                let stored_w = raw_w.storage_view()?;
+                let channel_weights = stored_w.shape() == [1, 1, cf.channels, 4];
+                let conv_w = if channel_weights {
+                    stored_w
+                } else {
+                    builder.reshape(&raw_w, [1, 1, 1, cf.channels * 4])?
+                };
+                let raw_past = bind_value(graph, &mut builder, &mut values, cf.conv_past)?;
+                let conv_past = builder.reshape(&raw_past, [1, 1, 1, cf.channels * 3])?;
+                Some(crate::linear_attention::FusedConv {
+                    x: conv_x,
+                    w: conv_w,
+                    past: conv_past,
+                    channel_weights,
+                    q_eps_bits: cf.q_eps_bits,
+                    k_eps_bits: cf.k_eps_bits,
+                })
+            } else {
+                None
+            };
+            let value_view = if let Some(ref cf) = conv_la_fusion {
+                cf.value_view
+            } else {
+                node.inputs
+                    .get(2)
+                    .copied()
+                    .flatten()
+                    .and_then(|id| recurrent_value_views.get(&id))
+                    .copied()
+            };
+            let mut results = spec
                 .emit_graph(
                     &mut builder,
                     &inputs,
                     &shapes,
                     &outputs,
                     transposes,
-                    node.inputs
-                        .get(2)
-                        .copied()
-                        .flatten()
-                        .and_then(|id| recurrent_value_views.get(&id))
-                        .copied(),
+                    value_view,
                     fused_gates,
                     fused_gated_rms,
+                    fused_conv,
                     subgroup,
                 )
                 .map_err(|error| unsupported(node, error))?;
+            if let Some(cf) = conv_la_fusion {
+                let conv_present_val = results.pop().expect("fused conv present output");
+                let target_shape = if let Some(layout) = recurrent_layouts.get(&cf.conv_present) {
+                    layout.shape()
+                } else {
+                    tensor(graph, cf.conv_present)?.shape()
+                };
+                let reshaped = builder.reshape(&conv_present_val, target_shape)?;
+                values.insert(cf.conv_present, reshaped);
+            }
             if let Some(fusion) = la_rms_fusion {
                 let mut iter = node.output_values().zip(results);
                 if let Some((out0_id, out0_val)) = iter.next() {
