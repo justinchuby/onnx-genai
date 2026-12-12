@@ -12,6 +12,7 @@ use super::ffi_helpers::MAX_PLUGIN_THREAD_STATES;
 use super::host::{
     HostKernelContext, check_compute_status, check_status, ort_api_base, release_status,
 };
+use super::memory_info;
 use crate::error::{EpError, Result};
 use crate::kernel::{ARG_BYTES, ARG_DEVICE, ARG_FLOPS, CAT_KERNEL_WORKER, Kernel};
 use crate::tensor::{TensorMut, TensorView};
@@ -79,7 +80,9 @@ impl PluginRuntime {
     fn require_host_memory_boundary(&self) -> Result<()> {
         // The plugin has successfully created its EP. Its optional default
         // memory device points to the descriptor owned by that live EP.
-        // Older EP structs end before GetDefaultMemoryDevice.
+        // Older EP structs end before GetDefaultMemoryDevice. The legacy
+        // Host profile does not discover OrtEpDevices or register allocators,
+        // so a missing explicit default retains the CPU boundary.
         if unsafe { (*self.ep).ort_version_supported } < 27 {
             return Ok(());
         }
@@ -92,14 +95,13 @@ impl PluginRuntime {
         if device.is_null() {
             return Ok(());
         }
-        match super::memory_info::memory_device(device) {
-            Some(desc)
-                if desc.kind == ort::OrtMemoryInfoDeviceType_CPU
-                    && desc.memory_type == ort::OrtDeviceMemoryType_DEFAULT => Ok(()),
+        let host = memory_info::host_cpu_memory_device();
+        match memory_info::memory_device(device) {
+            Some(desc) if desc == host => Ok(()),
             Some(desc) => Err(EpError::EpLoadFailed {
                 path: self.path.clone(),
                 reason: format!(
-                    "plugin selected non-Host default memory {desc:?}; this Native execution path has no plugin device allocator, transfer or completion bridge. Select the plugin's Host tensor boundary"
+                    "plugin selected non-Host default memory {desc:?}; Native exposes only {host:?} and has no plugin device allocator, transfer or completion bridge. Select the plugin's Host tensor boundary"
                 ),
             }),
             None => Err(EpError::EpLoadFailed {
@@ -559,6 +561,74 @@ mod factory_release_tests {
 mod memory_device_tests {
     use super::*;
 
+    #[cfg(unix)]
+    #[test]
+    #[cfg_attr(miri, ignore = "requires the OS dynamic loader")]
+    fn memory_boundary_accepts_only_the_exposed_host_device() {
+        #[repr(C)]
+        struct MemoryEp {
+            api: ort::OrtEp,
+            device: *const ort::OrtMemoryDevice,
+        }
+
+        unsafe extern "C" fn get_device(
+            ep: *const ort::OrtEp,
+            out: *mut *const ort::OrtMemoryDevice,
+        ) -> ort::OrtStatusPtr {
+            // SAFETY: The test passes the first field of a live MemoryEp and a writable out pointer.
+            unsafe { *out = (*ep.cast::<MemoryEp>()).device };
+            ptr::null_mut()
+        }
+
+        let mut factory = ort::OrtEpFactory::default();
+        let mut ep = MemoryEp {
+            api: ort::OrtEp {
+                ort_version_supported: ort::ORT_API_VERSION,
+                GetDefaultMemoryDevice: Some(get_device),
+                ..Default::default()
+            },
+            device: ptr::null(),
+        };
+        let library: libloading::Library = libloading::os::unix::Library::this().into();
+        let runtime = PluginRuntime {
+            path: "test-plugin".into(),
+            lib: super::super::code::NativeCodeImage::new(library),
+            factory: &mut factory,
+            ep: ptr::from_mut(&mut ep).cast(),
+            release_factory: None,
+            compute_infos: vec![],
+            initializer_owners: vec![],
+        };
+        // SAFETY: The test owns every fixture descriptor and releases it after the query.
+        unsafe {
+            for (vendor, id, alignment) in [(0, 0, 0), (1, 0, 0), (0, 1, 0), (0, 0, 64)] {
+                let mut info = ptr::null_mut();
+                assert!(
+                    memory_info::create(
+                        c"Test CPU".as_ptr(),
+                        ort::OrtMemoryInfoDeviceType_CPU,
+                        vendor,
+                        id,
+                        ort::OrtDeviceMemoryType_DEFAULT,
+                        alignment,
+                        ort::OrtDeviceAllocator,
+                        &mut info,
+                    )
+                    .is_null()
+                );
+                (*runtime.ep.cast::<MemoryEp>()).device = memory_info::device_from_info(info);
+                let result = runtime.require_host_memory_boundary();
+                memory_info::release(info);
+                if (vendor, id, alignment) == (0, 0, 0) {
+                    result.unwrap();
+                } else {
+                    let error = result.unwrap_err().to_string();
+                    assert!(error.contains("non-Host default memory"), "{error}");
+                }
+            }
+        }
+    }
+
     #[test]
     #[ignore = "requires NXRT_MLX_PLUGIN_PATH, ONNXRUNTIME_EP_MLX_DEVICE_TENSORS=1 and Metal"]
     fn mlx_device_memory_is_negotiated_but_not_mislabelled_host() {
@@ -572,8 +642,15 @@ mod memory_device_tests {
             Err(err) => err,
         };
         let message = err.to_string();
+        let mlx = memory_info::MemoryDevice {
+            kind: ort::OrtMemoryInfoDeviceType_GPU,
+            memory_type: ort::OrtDeviceMemoryType_DEFAULT,
+            vendor: 0x106b,
+            id: 0,
+            alignment: 64,
+        };
         assert!(
-            message.contains("selected non-Host default memory")
+            message.contains(&format!("selected non-Host default memory {mlx:?}"))
                 && message.contains("plugin device allocator, transfer or completion bridge"),
             "expected a negotiated MLX device refusal, got {message}"
         );

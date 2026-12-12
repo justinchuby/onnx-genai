@@ -5,8 +5,8 @@
 
 use std::collections::HashMap;
 use std::ffi::{CStr, CString, c_char};
+use std::ptr;
 use std::sync::{Mutex, OnceLock};
-use std::{cmp::Ordering, ptr};
 
 use onnx_genai_ort_sys as ort;
 
@@ -18,20 +18,19 @@ pub(super) struct MemoryDevice {
     pub(super) memory_type: ort::OrtDeviceMemoryType,
     pub(super) vendor: u32,
     pub(super) id: i32,
+    pub(super) alignment: usize,
 }
 
 struct MemoryInfo {
     device: MemoryDevice,
     name: &'static CStr,
     allocator: ort::OrtAllocatorType,
-    alignment: usize,
 }
 
 struct OwnedMemoryInfo {
     device: MemoryDevice,
     name: CString,
     allocator: ort::OrtAllocatorType,
-    alignment: usize,
 }
 
 static HOST: MemoryInfo = MemoryInfo {
@@ -40,10 +39,10 @@ static HOST: MemoryInfo = MemoryInfo {
         memory_type: ort::OrtDeviceMemoryType_DEFAULT,
         vendor: 0,
         id: 0,
+        alignment: 0,
     },
     name: c"Cpu",
     allocator: ort::OrtDeviceAllocator,
-    alignment: 0,
 };
 
 fn descriptors() -> &'static Mutex<HashMap<usize, Box<OwnedMemoryInfo>>> {
@@ -55,25 +54,24 @@ pub(super) fn host_cpu_memory_info() -> *const ort::OrtMemoryInfo {
     ptr::from_ref(&HOST).cast()
 }
 
+pub(super) fn host_cpu_memory_device() -> MemoryDevice {
+    HOST.device
+}
+
 fn inspect<R>(
     info: *const ort::OrtMemoryInfo,
-    f: impl FnOnce(MemoryDevice, &CStr, ort::OrtAllocatorType, usize) -> R,
+    f: impl FnOnce(MemoryDevice, &CStr, ort::OrtAllocatorType) -> R,
 ) -> Option<R> {
     if info == host_cpu_memory_info() {
-        return Some(f(HOST.device, HOST.name, HOST.allocator, HOST.alignment));
+        return Some(f(HOST.device, HOST.name, HOST.allocator));
     }
     let table = descriptors().lock().unwrap_or_else(|e| e.into_inner());
     let found = table.get(&(info as usize))?;
-    Some(f(
-        found.device,
-        &found.name,
-        found.allocator,
-        found.alignment,
-    ))
+    Some(f(found.device, &found.name, found.allocator))
 }
 
 pub(super) fn memory_device(device: *const ort::OrtMemoryDevice) -> Option<MemoryDevice> {
-    inspect(device.cast(), |descriptor, _, _, _| descriptor)
+    inspect(device.cast(), |descriptor, _, _| descriptor)
 }
 
 pub(super) unsafe extern "C" fn create(
@@ -93,6 +91,17 @@ pub(super) unsafe extern "C" fn create(
     }
     // SAFETY: the C ABI requires a writable out pointer.
     unsafe { *out = ptr::null_mut() };
+    if !matches!(
+        kind,
+        ort::OrtMemoryInfoDeviceType_CPU
+            | ort::OrtMemoryInfoDeviceType_GPU
+            | ort::OrtMemoryInfoDeviceType_FPGA
+            | ort::OrtMemoryInfoDeviceType_NPU
+    ) {
+        return status_error(&format!(
+            "CreateMemoryInfo_V2: unsupported device type {kind}; supply CPU, GPU, FPGA or NPU"
+        ));
+    }
     if name.is_null() || id < 0 || !(alignment == 0 || alignment.is_power_of_two()) {
         return status_error(
             "CreateMemoryInfo_V2: supply a name, nonnegative device id and zero or power-of-two alignment",
@@ -112,10 +121,10 @@ pub(super) unsafe extern "C" fn create(
             memory_type,
             vendor,
             id,
+            alignment,
         },
         name: name.to_owned(),
         allocator,
-        alignment,
     });
     let handle = ptr::from_ref(info.as_ref()).cast::<ort::OrtMemoryInfo>();
     descriptors()
@@ -190,7 +199,7 @@ pub(super) unsafe extern "C" fn info_name(
     info: *const ort::OrtMemoryInfo,
     out: *mut *const c_char,
 ) -> ort::OrtStatusPtr {
-    let name = inspect(info, |_, name, _, _| name.as_ptr());
+    let name = inspect(info, |_, name, _| name.as_ptr());
     if let Some(name) = name
         && !out.is_null()
     {
@@ -221,28 +230,14 @@ pub(super) unsafe extern "C" fn compare(
     // The returned pointers may be foreign, so inspect only the registry. Use
     // owned names to avoid holding the registry lock during the second lookup.
     let key = |info| {
-        inspect(info, |d, n, a, align| {
-            (
-                d.kind,
-                d.memory_type,
-                d.vendor,
-                d.id,
-                n.to_owned(),
-                a,
-                align,
-            )
+        inspect(info, |device, name, allocator| {
+            (device, name.to_owned(), allocator)
         })
     };
     if let (Some(a), Some(b)) = (key(left), key(right))
         && !out.is_null()
     {
-        unsafe {
-            *out = match a.cmp(&b) {
-                Ordering::Equal => 0,
-                Ordering::Less => -1,
-                Ordering::Greater => 1,
-            }
-        };
+        unsafe { *out = if a == b { 0 } else { -1 } };
         return ptr::null_mut();
     }
     status_error("CompareMemoryInfo: supply live Native memory-info handles and writable output")
@@ -251,6 +246,71 @@ pub(super) unsafe extern "C" fn compare(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn memory_comparisons_preserve_device_alignment_and_report_inequality_in_both_orders() {
+        let cpu = host_cpu_memory_info();
+        let mut equal = ptr::null_mut();
+        let mut aligned = ptr::null_mut();
+        // SAFETY: All output storage is writable and the created descriptors stay live.
+        unsafe {
+            for (info, alignment) in [(&mut equal, 0), (&mut aligned, 64)] {
+                assert!(
+                    create(
+                        c"Cpu".as_ptr(),
+                        ort::OrtMemoryInfoDeviceType_CPU,
+                        0,
+                        0,
+                        ort::OrtDeviceMemoryType_DEFAULT,
+                        alignment,
+                        ort::OrtDeviceAllocator,
+                        info,
+                    )
+                    .is_null()
+                );
+            }
+            assert!(devices_equal(
+                device_from_info(equal),
+                device_from_info(cpu)
+            ));
+            assert!(!devices_equal(
+                device_from_info(aligned),
+                device_from_info(cpu)
+            ));
+            for (left, right, expected) in [
+                (cpu, equal.cast_const(), 0),
+                (cpu, aligned.cast_const(), -1),
+                (aligned.cast_const(), cpu, -1),
+            ] {
+                let mut comparison = i32::MIN;
+                assert!(compare(left, right, &mut comparison).is_null());
+                assert_eq!(comparison, expected);
+            }
+            release(aligned);
+            release(equal);
+        }
+    }
+
+    #[test]
+    fn create_memory_info_rejects_unknown_device_types() {
+        let mut info = ptr::dangling_mut();
+        // SAFETY: The name and output pointer are live; an invalid enum must return a status.
+        unsafe {
+            let status = create(
+                c"Test".as_ptr(),
+                u32::MAX,
+                0,
+                0,
+                ort::OrtDeviceMemoryType_DEFAULT,
+                0,
+                ort::OrtDeviceAllocator,
+                &mut info,
+            );
+            assert!(!status.is_null());
+            assert!(info.is_null());
+            super::super::host::release_status(status);
+        }
+    }
 
     #[test]
     fn native_memory_info_preserves_device_identity_without_retyping_host_memory() {
