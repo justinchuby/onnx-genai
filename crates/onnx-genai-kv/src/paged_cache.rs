@@ -838,6 +838,39 @@ impl PagedKvCache {
         Ok(sink + (self.len(seq)? - window_start))
     }
 
+    /// Validate the two absolute row runs required at a candidate attention cut.
+    /// This proves coverage, not that any other participant can rewind there.
+    pub fn validate_attention_cut(
+        &self,
+        seq: SequenceId,
+        cut: usize,
+        required_sinks: usize,
+        required_window_start: usize,
+    ) -> Result<(), KvError> {
+        let len = self.len(seq)?;
+        if cut > len || required_sinks > cut || required_window_start > cut {
+            return Err(KvError::InvalidPosition {
+                position: cut.max(required_sinks).max(required_window_start),
+                length: len,
+            });
+        }
+        let sink_end = self.sink_len(seq)?;
+        let window_start = self.retained_start(seq)?;
+        // The middle gap is the only unavailable run below the live cursor.
+        // Both required intervals must avoid it, including a rollback window
+        // that starts before the gap even if its end is still retained.
+        for (start, end) in [(0, required_sinks), (required_window_start, cut)] {
+            let first_missing = start.max(sink_end);
+            if first_missing < end.min(window_start) {
+                return Err(KvError::PositionEvicted {
+                    position: first_missing,
+                    retained_start: window_start,
+                });
+            }
+        }
+        Ok(())
+    }
+
     /// Borrow one layer's contiguous f32 K/V row for a single head at absolute
     /// token `position`, reading it **in place** from the owning page.
     ///
@@ -1777,6 +1810,18 @@ mod tests {
         cache.apply_sliding_window_with_sinks(seq, 3, 2).unwrap();
         assert_eq!(cache.page_table.sequence_sink_len(seq), Some(2));
         let retained_start = cache.retained_start(seq).unwrap();
+        cache
+            .validate_attention_cut(seq, 10, 2, retained_start)
+            .unwrap();
+        assert!(matches!(
+            cache.validate_attention_cut(seq, 10, 3, retained_start),
+            Err(KvError::PositionEvicted { position: 2, .. })
+        ));
+        assert!(matches!(
+            cache.validate_attention_cut(seq, 9, 2, retained_start - 1),
+            Err(KvError::PositionEvicted { .. })
+        ));
+        cache.validate_attention_cut(seq, 2, 2, 2).unwrap();
         assert!(
             retained_start > 2,
             "gap must be open for the test to be meaningful"
