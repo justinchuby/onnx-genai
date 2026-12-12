@@ -341,6 +341,22 @@ impl NativeRetainedExecution {
     pub(crate) fn proposer(&self) -> &super::native_proposer_state::NativeProposerState {
         &self.0.proposer
     }
+    pub(crate) fn prepare_host_cut(
+        &self,
+        native: &mut crate::native_decode::NativeDecodeSession,
+        logical_len: usize,
+    ) -> anyhow::Result<()> {
+        self.ensure_origin(native.physical_output_origin())?;
+        anyhow::ensure!(
+            self.snapshot().len() <= logical_len,
+            "physical cursor exceeds logical history; reset or restore a consistent complete boundary"
+        );
+        crate::native_decode::sequence_state::SequenceState::validate_retained_host_cut(
+            native,
+            self.snapshot(),
+            logical_len,
+        )
+    }
     pub(crate) fn restore_exact(
         &self,
         native: &mut crate::native_decode::NativeDecodeSession,

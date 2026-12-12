@@ -310,12 +310,7 @@ impl Engine {
         )?;
         match &checkpoint.boundary {
             NativeCheckpointBoundary::Host(boundary) => {
-                boundary.ensure_origin(native.physical_output_origin())?;
-                crate::native_decode::sequence_state::SequenceState::validate_retained_host_cut(
-                    native,
-                    boundary.snapshot(),
-                    tokens.len(),
-                )?;
+                boundary.prepare_host_cut(native, tokens.len())?;
                 native.validate_past_snapshot(boundary.snapshot())?;
                 self.install_native_physical_boundary(target, boundary.proposer(), |native| {
                     boundary.restore_exact(native)
@@ -898,9 +893,13 @@ mod tests {
         let dormant = engine.checkpoint_native_session(source)?;
         assert_eq!(engine.native_active_session, Some(sibling));
         assert_same_physical(&mut engine, &before)?;
+        let fork = engine.prepare_session_fork(source, dormant.position())?;
+        let fork = engine.fork_session(fork)?;
+        assert_eq!(engine.native_active_session, Some(sibling));
         let mut plan = Some(engine.prepare_session_fork(source, dormant.position())?);
 
         let continuation = request(active.tokens.clone(), 3);
+        let fork_result = engine.generate_in_session(fork, continuation.clone())?;
         let NativeCheckpointBoundary::Host(active_boundary) = &active.boundary else {
             panic!("CPU checkpoint fixture must own a host boundary");
         };
@@ -921,6 +920,7 @@ mod tests {
                 active_boundary.snapshot().semantic_contents()
             );
             let result = engine.generate_in_session(source, continuation.clone())?;
+            assert_eq!(result.token_ids, fork_result.token_ids);
             assert_eq!(
                 expected.get_or_insert_with(|| result.token_ids.clone()),
                 &result.token_ids

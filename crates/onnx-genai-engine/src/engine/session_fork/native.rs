@@ -172,21 +172,11 @@ impl Engine {
                 reason: "the source has no retained executable boundary; restore a saved checkpoint or reset the conversation before capturing its state; token replay cannot reproduce RNG/KV state".into(),
             });
         };
-        let saved = boundary.snapshot();
-        if saved.len() > tokens.len() {
-            return Err(snapshot_error(
-                source,
-                "physical cursor exceeds logical history; reset or restore a consistent complete boundary",
-            ));
-        }
-        crate::native_decode::sequence_state::SequenceState::validate_retained_host_cut(
-            native,
-            saved,
-            tokens.len(),
-        )
-        .map_err(|error| {
-            snapshot_error(source, format!("validate complete Host cut: {error:#}"))
-        })?;
+        boundary
+            .prepare_host_cut(native, tokens.len())
+            .map_err(|error| {
+                snapshot_error(source, format!("validate complete Host cut: {error:#}"))
+            })?;
         Ok(crate::engine::NativeSessionCheckpoint {
             origin: self.session_fork_origin,
             source,
