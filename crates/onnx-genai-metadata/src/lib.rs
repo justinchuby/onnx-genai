@@ -35,7 +35,7 @@ pub mod validation;
 pub mod version;
 
 pub use cache::{CacheDependencies, cache_dependencies};
-pub use decoder_abi::decoder_abi;
+pub use decoder_abi::{decoder_abi, named_state_kv_layout};
 pub use graph_cardinality::{
     DecoderEvidence, GraphCardinality, WorkflowClassification, classify_workflow,
     is_single_decoder_workflow, sole_decoder_component,

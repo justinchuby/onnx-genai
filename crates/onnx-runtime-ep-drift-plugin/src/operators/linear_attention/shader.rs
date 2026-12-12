@@ -8,6 +8,7 @@ use super::{
 };
 use crate::region::builder::{self, Api, ShaderPort, WordFormat};
 
+#[allow(clippy::too_many_arguments)]
 pub(super) fn compile(
     api: &Api,
     geometry: [i32; 15],
@@ -907,10 +908,10 @@ MAIN_FUNCTION($0) {{
   if (head >= args.output.Width() || token >= args.output.Height() ||
       slice >= args.output.Slices()) return;
   float sum = 0.0f;
-  for (int packed = 0; packed < args.output.Slices(); ++packed) {{
-    float4 x = args.input.Read(head, token, packed);
+  for (int packed_word = 0; packed_word < args.output.Slices(); ++packed_word) {{
+    float4 x = args.input.Read(head, token, packed_word);
     for (int lane = 0; lane < 4; ++lane) {{
-      if (packed * 4 + lane < args.output.Channels()) sum += x[lane] * x[lane];
+      if (packed_word * 4 + lane < args.output.Channels()) sum += x[lane] * x[lane];
     }}
   }}
   float norm = sqrt(sum + {epsilon:e}f);

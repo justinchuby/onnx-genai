@@ -547,7 +547,7 @@ mod tests {
             manager.snapshot().unwrap().allocations[0].identity,
             original
         );
-        let (owner, dtype, shape, layout) = tensor.into_shared_parts();
+        let (owner, dtype, shape, layout) = tensor.into_shared_parts().unwrap();
         let buffer = owner.read_only_alias();
         let borrowed = Tensor::from_borrowed_parts_with_guard(
             owner.allocator().clone(),

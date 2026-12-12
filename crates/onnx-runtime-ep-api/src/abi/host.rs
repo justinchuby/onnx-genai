@@ -1,4 +1,6 @@
 use std::collections::{HashMap, HashSet};
+
+use super::memory_info::{self, host_cpu_memory_info};
 use std::ffi::{CStr, CString, c_char, c_void};
 use std::path::Path;
 use std::ptr;
@@ -144,15 +146,26 @@ pub(super) enum HostOrtValueStorage {
     },
     /// Original immutable bytes, including their actual map/grant/policy.
     Retained(onnx_runtime_ir::TensorBytes),
+    Staging(super::device::HostStaging),
+    Device(super::device::DeviceBuffer),
 }
 
 impl HostOrtValue {
+    pub(super) fn memory_info(&self) -> *const ort::OrtMemoryInfo {
+        match &self.storage {
+            HostOrtValueStorage::Device(buffer) => buffer.info,
+            _ => host_cpu_memory_info(),
+        }
+    }
+
     fn data_ptr(&self) -> *const c_void {
         match &self.storage {
             HostOrtValueStorage::Owned(data) => data.as_ptr().cast(),
             HostOrtValueStorage::Strings(_) => ptr::null(),
             HostOrtValueStorage::Borrowed { ptr, .. } => (*ptr).cast_const(),
             HostOrtValueStorage::Retained(bytes) => bytes.as_ptr().cast(),
+            HostOrtValueStorage::Staging(bytes) => bytes.ptr().cast(),
+            HostOrtValueStorage::Device(buffer) => buffer.token.cast_const(),
         }
     }
 
@@ -166,15 +179,19 @@ impl HostOrtValue {
             // refusing. The accessor turns this into an error status rather
             // than reporting success with a null pointer.
             HostOrtValueStorage::Retained(_) => ptr::null_mut(),
+            HostOrtValueStorage::Staging(bytes) => bytes.ptr().cast(),
+            HostOrtValueStorage::Device(buffer) => buffer.token,
         }
     }
 
-    fn byte_len(&self) -> usize {
+    pub(super) fn byte_len(&self) -> usize {
         match &self.storage {
             HostOrtValueStorage::Owned(data) => data.len(),
             HostOrtValueStorage::Strings(data) => data.iter().map(Vec::len).sum(),
             HostOrtValueStorage::Borrowed { len, .. } => *len,
             HostOrtValueStorage::Retained(bytes) => bytes.len(),
+            HostOrtValueStorage::Staging(bytes) => bytes.len(),
+            HostOrtValueStorage::Device(buffer) => buffer.len,
         }
     }
 }
@@ -502,6 +519,32 @@ pub(super) struct HostKernelContext<'a> {
     scratch: Option<Mutex<HostScratch<'a>>>,
 }
 
+pub(super) unsafe extern "C" fn bound_output_extent(
+    context: *const ort::OrtKernelContext,
+    slot: usize,
+    axis: usize,
+) -> i64 {
+    // SAFETY: the callback is valid only during Compute on the current Native context.
+    let Some(context) = (unsafe { context.cast::<HostKernelContext<'_>>().as_ref() }) else {
+        return -1;
+    };
+    let Some(output) = context.outputs.get(slot) else {
+        return -1;
+    };
+    if context.acquired_bound_outputs.is_none()
+        || !matches!(output.storage, HostOrtValueStorage::Borrowed { .. })
+    {
+        return -1;
+    }
+    output
+        .tensor
+        .dims
+        .as_ref()
+        .and_then(|dims| dims.get(axis))
+        .copied()
+        .unwrap_or(-1)
+}
+
 fn borrowed_output(output: &mut TensorMut<'_>) -> Result<HostOrtValue> {
     if !output.device.is_host_accessible() {
         return Err(EpError::KernelFailed(format!(
@@ -528,6 +571,30 @@ fn borrowed_output(output: &mut TensorMut<'_>) -> Result<HostOrtValue> {
 }
 
 impl<'a> HostKernelContext<'a> {
+    pub(super) fn device(
+        inputs: Vec<Option<HostOrtValue>>,
+        output: HostOrtValue,
+    ) -> HostKernelContext<'static> {
+        HostKernelContext {
+            input_views: InputViews::Borrowed(&[]),
+            inputs,
+            outputs: vec![output],
+            requested_outputs: None,
+            acquired_bound_outputs: Some(vec![false]),
+            scratch: None,
+            resources: None,
+            native_code: None,
+        }
+    }
+
+    pub(super) fn device_inputs_mut(&mut self) -> &mut [Option<HostOrtValue>] {
+        &mut self.inputs
+    }
+
+    pub(super) fn acquired_device_output(&self) -> Option<&HostOrtValue> {
+        self.acquired_bound_outputs.as_ref()?[0].then(|| &self.outputs[0])
+    }
+
     pub(super) fn new(inputs: &'a [TensorView<'a>], outputs: &mut [TensorMut<'_>]) -> Result<Self> {
         Self::new_with_bindings(inputs, outputs, &[])
     }
@@ -712,8 +779,15 @@ impl<'a> HostKernelContext<'a> {
         }
     }
 
+    fn input_count(&self) -> usize {
+        match &self.input_views {
+            InputViews::Borrowed(_) => self.inputs.len(),
+            InputViews::Bound { bindings, .. } => bindings.len(),
+        }
+    }
+
     pub(super) fn byte_size(&self) -> usize {
-        (0..self.input_views.len())
+        (0..self.input_count())
             .filter_map(|index| self.input_value(index))
             .map(HostOrtValue::byte_len)
             .chain(self.outputs.iter().map(HostOrtValue::byte_len))
@@ -735,6 +809,18 @@ pub(super) struct HostValueInfo {
 pub(super) struct HostOpAttr {
     name: CString,
     attr: Attribute,
+}
+
+pub(super) struct HostNodeComputeContext(pub(super) CString);
+
+unsafe extern "C" fn host_node_compute_context_name(
+    context: *const ort::OrtNodeComputeContext,
+) -> *const c_char {
+    if context.is_null() {
+        return ptr::null();
+    }
+    // SAFETY: the context borrows a live HostNodeComputeContext during CreateState.
+    unsafe { (*context.cast::<HostNodeComputeContext>()).0.as_ptr() }
 }
 
 #[repr(C)]
@@ -1353,6 +1439,10 @@ impl HostNode {
         });
         Ok(node)
     }
+
+    pub(super) fn compute_context(&self) -> HostNodeComputeContext {
+        HostNodeComputeContext(self.name.clone())
+    }
 }
 
 pub(super) fn dtype_to_ort(dtype: DataType) -> ort::ONNXTensorElementDataType {
@@ -1413,10 +1503,14 @@ pub(super) fn ort_api() -> *const ort::OrtApi {
         GetTensorData: Some(host_get_tensor_data),
         GetTensorSizeInBytes: Some(host_get_tensor_size_in_bytes),
         GetTensorMemoryInfo: Some(host_get_tensor_memory_info),
-        CompareMemoryInfo: Some(host_compare_memory_info),
-        MemoryInfoGetDeviceType: Some(host_memory_info_device_type),
-        MemoryInfoGetName: Some(host_memory_info_name),
-        MemoryInfoGetId: Some(host_memory_info_id),
+        CreateMemoryInfo_V2: Some(memory_info::create),
+        ReleaseMemoryInfo: Some(memory_info::release),
+        CompareMemoryInfo: Some(memory_info::compare),
+        MemoryInfoGetDeviceMemType: Some(memory_info::info_memory_type),
+        MemoryInfoGetVendorId: Some(memory_info::info_vendor),
+        MemoryInfoGetDeviceType: Some(memory_info::info_kind),
+        MemoryInfoGetName: Some(memory_info::info_name),
+        MemoryInfoGetId: Some(memory_info::info_id),
         GetStringTensorDataLength: Some(host_string_tensor_data_length),
         GetStringTensorContent: Some(host_string_tensor_content),
         ReleaseValue: Some(host_release_value),
@@ -1467,7 +1561,9 @@ pub(super) fn ort_api() -> *const ort::OrtApi {
         KernelContext_GetOutput: Some(host_kernel_context_get_output),
         KernelContext_GetInputCount: Some(host_kernel_context_input_count),
         KernelContext_GetOutputCount: Some(host_kernel_context_output_count),
-        HardwareDevice_Type: Some(host_hardware_device_type),
+        HardwareDevice_Type: Some(super::device::hardware_type),
+        HardwareDevice_VendorId: Some(super::device::hardware_vendor),
+        HardwareDevice_DeviceId: Some(super::device::hardware_id),
         ..Default::default()
     })
 }
@@ -1475,15 +1571,18 @@ pub(super) fn ort_api() -> *const ort::OrtApi {
 fn ort_ep_api() -> *const ort::OrtEpApi {
     static EP_API: OnceLock<ort::OrtEpApi> = OnceLock::new();
     EP_API.get_or_init(|| ort::OrtEpApi {
-        CreateEpDevice: Some(host_create_ep_device),
+        CreateEpDevice: Some(super::device::create_ep_device),
+        ReleaseEpDevice: Some(super::device::release_ep_device),
+        EpDevice_AddAllocatorInfo: Some(super::device::add_allocator_info),
+        NodeComputeContext_NodeName: Some(host_node_compute_context_name),
         EpGraphSupportInfo_AddNodesToFuse: Some(host_ep_graph_support_info_add_nodes_to_fuse),
-        MemoryInfo_GetMemoryDevice: Some(host_memory_info_get_memory_device),
+        MemoryInfo_GetMemoryDevice: Some(memory_info::device_from_info),
         Value_GetMemoryDevice: Some(host_value_get_memory_device),
-        MemoryDevice_AreEqual: Some(host_memory_devices_equal),
-        MemoryDevice_GetDeviceType: Some(host_memory_device_type),
-        MemoryDevice_GetMemoryType: Some(host_memory_device_memory_type),
-        MemoryDevice_GetVendorId: Some(host_memory_device_vendor_id),
-        MemoryDevice_GetDeviceId: Some(host_memory_device_id),
+        MemoryDevice_AreEqual: Some(memory_info::devices_equal),
+        MemoryDevice_GetDeviceType: Some(memory_info::kind),
+        MemoryDevice_GetMemoryType: Some(memory_info::memory_type),
+        MemoryDevice_GetVendorId: Some(memory_info::vendor),
+        MemoryDevice_GetDeviceId: Some(memory_info::device_id),
         ..Default::default()
     })
 }
@@ -1924,73 +2023,16 @@ unsafe extern "C" fn host_release_tensor_type_and_shape_info(
     }
 }
 
-// This bridge exposes host-accessible tensor views as CPU-addressable memory.
-// Device-native allocation and synchronization use the selected provider.
-struct HostMemoryDevice {
-    device_type: ort::OrtMemoryInfoDeviceType,
-    memory_type: ort::OrtDeviceMemoryType,
-    vendor_id: u32,
-    device_id: u32,
-}
-
-static HOST_CPU_MEMORY: HostMemoryDevice = HostMemoryDevice {
-    device_type: ort::OrtMemoryInfoDeviceType_CPU,
-    memory_type: ort::OrtDeviceMemoryType_DEFAULT,
-    vendor_id: 0,
-    device_id: 0,
-};
-
-fn host_cpu_memory_info() -> *const ort::OrtMemoryInfo {
-    std::ptr::from_ref(&HOST_CPU_MEMORY).cast()
-}
-
-unsafe extern "C" fn host_memory_info_get_memory_device(
-    info: *const ort::OrtMemoryInfo,
-) -> *const ort::OrtMemoryDevice {
-    if info == host_cpu_memory_info() {
-        info.cast()
-    } else {
-        ptr::null()
-    }
-}
-
 unsafe extern "C" fn host_value_get_memory_device(
     value: *const ort::OrtValue,
 ) -> *const ort::OrtMemoryDevice {
     if value.is_null() {
         ptr::null()
     } else {
-        host_cpu_memory_info().cast()
+        ort_value_from_ptr(value).memory_info().cast()
     }
 }
 
-unsafe extern "C" fn host_memory_devices_equal(
-    left: *const ort::OrtMemoryDevice,
-    right: *const ort::OrtMemoryDevice,
-) -> bool {
-    let cpu = host_cpu_memory_info().cast();
-    left == cpu && right == cpu
-}
-
-unsafe extern "C" fn host_memory_device_type(
-    _device: *const ort::OrtMemoryDevice,
-) -> ort::OrtMemoryInfoDeviceType {
-    HOST_CPU_MEMORY.device_type
-}
-
-unsafe extern "C" fn host_memory_device_memory_type(
-    _device: *const ort::OrtMemoryDevice,
-) -> ort::OrtDeviceMemoryType {
-    HOST_CPU_MEMORY.memory_type
-}
-
-unsafe extern "C" fn host_memory_device_vendor_id(_device: *const ort::OrtMemoryDevice) -> u32 {
-    HOST_CPU_MEMORY.vendor_id
-}
-
-unsafe extern "C" fn host_memory_device_id(_device: *const ort::OrtMemoryDevice) -> u32 {
-    HOST_CPU_MEMORY.device_id
-}
 unsafe extern "C" fn host_get_tensor_memory_info(
     value: *const ort::OrtValue,
     out: *mut *const ort::OrtMemoryInfo,
@@ -1999,27 +2041,10 @@ unsafe extern "C" fn host_get_tensor_memory_info(
         return status_error("GetTensorMemoryInfo: null value/output; pass live tensor storage");
     }
     unsafe {
-        *out = host_cpu_memory_info();
+        *out = ort_value_from_ptr(value).memory_info();
     }
     ptr::null_mut()
 }
-unsafe extern "C" fn host_compare_memory_info(
-    left: *const ort::OrtMemoryInfo,
-    right: *const ort::OrtMemoryInfo,
-    out: *mut i32,
-) -> ort::OrtStatusPtr {
-    let cpu = host_cpu_memory_info();
-    if left != cpu || right != cpu || out.is_null() {
-        return status_error(
-            "CompareMemoryInfo: this native Host bridge only accepts memory-info handles returned by its GetTensorMemoryInfo callback; use Host tensor boundaries and a valid comparison output",
-        );
-    }
-    unsafe {
-        *out = 0;
-    }
-    ptr::null_mut()
-}
-
 unsafe extern "C" fn host_kernel_context_get_scratch_buffer(
     context: *const ort::OrtKernelContext,
     info: *const ort::OrtMemoryInfo,
@@ -2064,41 +2089,6 @@ unsafe extern "C" fn host_kernel_context_get_scratch_buffer(
     result.unwrap_or_else(|_| status_error("KernelContext_GetScratchBuffer: Host scratch callback panicked; recreate the plugin execution plan and inspect its workspace provider"))
 }
 
-unsafe extern "C" fn host_memory_info_name(
-    info: *const ort::OrtMemoryInfo,
-    out: *mut *const c_char,
-) -> ort::OrtStatusPtr {
-    if info.is_null() || out.is_null() {
-        return status_error("MemoryInfoGetName: null memory info/output pointer");
-    }
-    unsafe {
-        *out = c"Cpu".as_ptr();
-    }
-    ptr::null_mut()
-}
-unsafe extern "C" fn host_memory_info_id(
-    info: *const ort::OrtMemoryInfo,
-    out: *mut i32,
-) -> ort::OrtStatusPtr {
-    if info.is_null() || out.is_null() {
-        return status_error("MemoryInfoGetId: null memory info/output pointer");
-    }
-    unsafe {
-        *out = HOST_CPU_MEMORY.device_id as i32;
-    }
-    ptr::null_mut()
-}
-
-unsafe extern "C" fn host_memory_info_device_type(
-    _info: *const ort::OrtMemoryInfo,
-    out: *mut ort::OrtMemoryInfoDeviceType,
-) {
-    if !out.is_null() {
-        unsafe {
-            *out = HOST_CPU_MEMORY.device_type;
-        }
-    }
-}
 unsafe extern "C" fn host_tensor_attribute(
     attribute: *const ort::OrtOpAttr,
     out: *mut *mut ort::OrtValue,
@@ -3014,7 +3004,7 @@ unsafe extern "C" fn host_kernel_context_get_input(
         );
     }
     let context = unsafe { &*(context.cast::<HostKernelContext>()) };
-    if index >= context.input_views.len() {
+    if index >= context.input_count() {
         return status_error(
             "KernelContext_GetInput failed: input index is out of range; fix the plugin compiled plan boundary",
         );
@@ -3035,7 +3025,7 @@ unsafe extern "C" fn host_kernel_context_input_count(
         return status_error("KernelContext_GetInputCount: null context/output pointer");
     }
     unsafe {
-        *out = (&*context.cast::<HostKernelContext>()).input_views.len();
+        *out = (&*context.cast::<HostKernelContext>()).input_count();
     }
     ptr::null_mut()
 }
@@ -3064,6 +3054,7 @@ unsafe extern "C" fn host_kernel_context_get_output(
             "KernelContext_GetOutput failed: null context/output pointer; fix the plugin compute callback",
         );
     }
+    unsafe { *out = ptr::null_mut() };
     let context = unsafe { &mut *(context.cast::<HostKernelContext>()) };
     let Some(value) = context.outputs.get_mut(index) else {
         return status_error(
@@ -3137,38 +3128,6 @@ unsafe extern "C" fn host_kernel_context_get_output(
     }
     unsafe {
         *out = (value as *mut HostOrtValue).cast::<ort::OrtValue>();
-    }
-    ptr::null_mut()
-}
-
-// A stable opaque CPU Host-device identity. Native plugins receive Host tensors;
-// accelerator discovery and contexts remain owned by their explicit backend.
-static CPU_HOST_DEVICE: u8 = 0;
-pub(super) fn cpu_hardware_device() -> *const ort::OrtHardwareDevice {
-    (&CPU_HOST_DEVICE as *const u8).cast()
-}
-
-unsafe extern "C" fn host_hardware_device_type(
-    _device: *const ort::OrtHardwareDevice,
-) -> ort::OrtHardwareDeviceType {
-    ort::OrtHardwareDeviceType_CPU
-}
-
-unsafe extern "C" fn host_create_ep_device(
-    _ep_factory: *mut ort::OrtEpFactory,
-    _hardware_device: *const ort::OrtHardwareDevice,
-    _ep_metadata: *const ort::OrtKeyValuePairs,
-    _ep_options: *const ort::OrtKeyValuePairs,
-    ep_device: *mut *mut ort::OrtEpDevice,
-) -> ort::OrtStatusPtr {
-    if ep_device.is_null() {
-        return status_error(
-            "CreateEpDevice failed: output pointer was null; fix the plugin to pass valid storage",
-        );
-    }
-    // SAFETY: output pointer is checked. Stage 1 never uses OrtEpDevice contents.
-    unsafe {
-        *ep_device = ptr::null_mut();
     }
     ptr::null_mut()
 }
@@ -3766,10 +3725,16 @@ mod tests {
     }
     unsafe extern "C" fn initializer_create_state(
         _: *mut ort::OrtNodeComputeInfo,
-        _: *mut ort::OrtNodeComputeContext,
+        context: *mut ort::OrtNodeComputeContext,
         _: *mut *mut c_void,
     ) -> ort::OrtStatusPtr {
-        ptr::null_mut()
+        let ep = unsafe { &*ort_ep_api() };
+        let name = unsafe { ep.NodeComputeContext_NodeName.unwrap()(context) };
+        if name.is_null() || unsafe { CStr::from_ptr(name) } != c"native_plugin_fused_0" {
+            status_error("CreateState fixture expected the compiled fused-node name")
+        } else {
+            ptr::null_mut()
+        }
     }
     unsafe extern "C" fn initializer_compute(
         _: *mut ort::OrtNodeComputeInfo,
@@ -3956,6 +3921,8 @@ mod tests {
                 ep: Box::into_raw(ep).cast(),
                 release_factory: Some(initializer_release_factory),
                 compute_infos: infos.clone(),
+                registered_device: None,
+                device: None,
             });
             let (provider, _) = scratch_provider(1024);
             let kernels: Vec<_> = infos
@@ -3969,6 +3936,9 @@ mod tests {
                             "test plugin has no semantic declaration".into(),
                         ),
                         create_state: initializer_create_state,
+                        compute_context: HostNode::fused(&graph, &claim, index)
+                            .unwrap()
+                            .compute_context(),
                         compute: initializer_compute,
                         release_state: Some(initializer_release_state),
                         states: Mutex::new(HashMap::from([(
@@ -3983,9 +3953,17 @@ mod tests {
                         resource_domain: None,
                         scratch_peak: Arc::new(AtomicUsize::new(0)),
                         input_bindings: Vec::new(),
+                        device_contract: None,
                     })
                 })
                 .collect();
+            let mut state = ptr::null_mut();
+            check_status(
+                Path::new("cold-fixture"),
+                "CreateState",
+                kernels[0].call_create_state(&mut state),
+            )
+            .unwrap();
             drop(host);
             drop(claimed);
             drop(graph);
@@ -4978,6 +4956,110 @@ mod tests {
             quarantined: Mutex::new(Vec::new()),
         });
         (provider, books)
+    }
+
+    #[test]
+    #[ignore = "requires NXRT_MLX_PLUGIN_PATH, ONNXRUNTIME_EP_MLX_DEVICE_TENSORS=1 and Metal"]
+    fn mlx_native_device_add_readback_and_quarantine() {
+        use crate::{DevicePtr, DevicePtrMut, Kernel};
+        use onnx_runtime_ir::{DeviceId, static_shape};
+
+        let path = std::env::var_os("NXRT_MLX_PLUGIN_PATH").expect("set NXRT_MLX_PLUGIN_PATH");
+        // SAFETY: the pinned MLX fixture submits only the Add result and its
+        // dependencies; its D2H transfer evaluates that array before returning.
+        let library = unsafe {
+            super::super::PluginLibrary::open(Path::new(&path))
+                .unwrap()
+                .with_device_execution()
+        };
+        let mut graph = Graph::new();
+        graph.opset_imports.insert(String::new(), 18);
+        let shape = [2, 3];
+        let strides = [3, 1];
+        let x = graph.create_named_value("x", DataType::Float32, static_shape(shape));
+        let y = graph.create_named_value("y", DataType::Float32, static_shape(shape));
+        graph.add_input(x);
+        graph.add_output(y);
+        graph.insert_node(Node::new(NodeId(0), "Add", vec![Some(x), Some(x)], vec![y]));
+        let (host, _) = scratch_provider(1024);
+        let (claim, kernel) = super::super::PluginExecutionPlan::compile_tensor_body(
+            &graph,
+            None,
+            &library,
+            None,
+            "device fixture",
+            host,
+        )
+        .unwrap();
+        assert_eq!(claim.node_ids, [NodeId(0)]);
+        let inputs = [1.0_f32, -2.0, 3.0, 4.0, 0.0, 9.0];
+        let run = |output: &mut [f32; 6], inject_failure| {
+            let inputs = [TensorView::new(
+                DevicePtr(inputs.as_ptr().cast()),
+                DataType::Float32,
+                &shape,
+                &strides,
+                DeviceId::cpu(),
+            )];
+            let mut outputs = [TensorMut::new(
+                DevicePtrMut(output.as_mut_ptr().cast()),
+                DataType::Float32,
+                &shape,
+                &strides,
+                DeviceId::cpu(),
+            )];
+            if inject_failure {
+                super::super::device::execute(
+                    &kernel.shared,
+                    kernel.shared.device_contract.as_ref().unwrap(),
+                    &inputs,
+                    &mut outputs,
+                    |staging| {
+                        let staging = ptr::from_mut(staging).cast();
+                        let mut data = ptr::null();
+                        let mut writable = ptr::null_mut();
+                        // Match the pinned MLX transfer's destination access.
+                        unsafe {
+                            assert!(host_get_tensor_data(staging, &mut data).is_null());
+                            assert!(host_get_tensor_mutable_data(staging, &mut writable).is_null());
+                            assert_eq!(data, writable.cast_const());
+                            data.cast_mut().cast::<f32>().write(91.0);
+                        }
+                        Err(EpError::KernelFailed(
+                            "injected post-submit readback failure".into(),
+                        ))
+                    },
+                )
+            } else {
+                kernel.execute(&inputs, &mut outputs)
+            }
+        };
+        let mut output = [f32::NAN; 6];
+        let runtime_owners = Arc::strong_count(&kernel.shared.runtime);
+        run(&mut output, false).unwrap();
+        assert_eq!(output, [2.0, -4.0, 6.0, 8.0, 0.0, 18.0]);
+        assert_eq!(Arc::strong_count(&kernel.shared.runtime), runtime_owners);
+        output.fill(73.0);
+        let error = run(&mut output, true).unwrap_err().to_string();
+        assert!(
+            error.contains("injected post-submit readback failure"),
+            "{error}"
+        );
+        assert!(error.contains("completion is unproven"), "{error}");
+        assert_eq!(output, [73.0; 6]);
+        let error = run(&mut output, false).unwrap_err().to_string();
+        assert!(
+            error.contains("previous submission has no completion receipt"),
+            "{error}"
+        );
+        assert_eq!(output, [73.0; 6]);
+        assert_eq!(kernel.shared.calls.load(Ordering::Relaxed), 1);
+        let pinned = Arc::downgrade(&kernel.shared.runtime);
+        drop(kernel);
+        assert!(
+            pinned.upgrade().is_some(),
+            "quarantine must retain the plugin runtime and code"
+        );
     }
 
     #[test]

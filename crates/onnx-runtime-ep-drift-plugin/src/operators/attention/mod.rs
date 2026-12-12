@@ -143,6 +143,7 @@ impl AttentionSpec {
         })
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn emit_graph(
         &self,
         builder: &mut crate::drift::builder::Builder,

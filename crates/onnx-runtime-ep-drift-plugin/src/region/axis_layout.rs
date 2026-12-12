@@ -163,13 +163,13 @@ MAIN_FUNCTION($0) {
   if (x >= args.output.Width() || y >= args.output.Height() || s >= args.output.Slices()) return;
   float4 value = args.source.Read(x, y, s, b);
   float4 norm = args.norm.Read(x, y, s, b);
-  float4 output;
+  float4 normalized;
   for (int lane = 0; lane < 4; ++lane) {
     float denominator = norm[lane];
     float tiny = ucl::Reinterpret<uint, float>(0x00800000u);
     if (denominator < tiny) denominator = tiny;
-    output[lane] = value[lane] / denominator;
+    normalized[lane] = value[lane] / denominator;
   }
-  args.output.Write(output, x, y, s, b);
+  args.output.Write(normalized, x, y, s, b);
 }
 "#;

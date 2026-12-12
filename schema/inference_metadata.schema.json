@@ -4053,6 +4053,11 @@
           "type": "string"
         },
         {
+          "const": "logits_indices",
+          "description": "Query-relative rows requested before vocabulary projection.",
+          "type": "string"
+        },
+        {
           "const": "logits",
           "description": "Unnormalized next-token scores.",
           "type": "string"

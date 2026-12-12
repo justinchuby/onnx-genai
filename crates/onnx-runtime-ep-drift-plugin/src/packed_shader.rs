@@ -1,17 +1,5 @@
 //! Shader code for reading original GGUF packed blocks.
 
-pub(super) fn read_byte(offset: &str) -> String {
-    format!(
-        "((ucl::Reinterpret<int, uint>(args.weights.Read(0, 0, ({offset}) / 16)[(({offset}) / 4) % 4]) >> ucl::Convert<uint>(8 * (({offset}) % 4))) & 255u)"
-    )
-}
-
-pub(super) fn read_half(name: &str, offset: usize) -> String {
-    let lo = read_byte(&format!("base + {offset}"));
-    let hi = read_byte(&format!("base + {}", offset + 1));
-    widen_half(name, &format!("{lo} | ({hi} << 8u)"))
-}
-
 pub(super) fn widen_half(name: &str, bits: &str) -> String {
     format!(
         r#"
