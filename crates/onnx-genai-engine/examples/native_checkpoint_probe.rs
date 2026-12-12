@@ -8,6 +8,55 @@ use onnx_genai_engine::{
 };
 use std::{collections::BTreeMap, io::Write, num::NonZeroUsize, path::PathBuf};
 
+#[cfg(feature = "staged-kv-tail-test-probe")]
+fn report_staged_kv_tail(graph: &onnx_runtime_ir::Graph) {
+    use onnx_runtime_session::{
+        plugin_host_kv_tail_rows, plugin_shape_graph, plugin_uses_kernel_sized_outputs_for_test,
+    };
+
+    for (id, node) in graph.nodes.iter() {
+        let Some(kernel_sized) = plugin_uses_kernel_sized_outputs_for_test(node) else {
+            continue;
+        };
+        let body = plugin_shape_graph(node).expect("a compiled claim must retain its shape graph");
+        let inputs = body
+            .inputs
+            .iter()
+            .filter_map(|&id| body.value(id).name.as_deref());
+        let outputs = body
+            .outputs
+            .iter()
+            .filter_map(|&id| body.value(id).name.as_deref());
+        let inputs: std::collections::BTreeSet<_> = inputs.collect();
+        let kv: Vec<_> = outputs
+            .filter_map(|present| {
+                let suffix = present.strip_prefix("present_state.")?;
+                if !suffix.ends_with(".fixed_key") && !suffix.ends_with(".fixed_value") {
+                    return None;
+                }
+                let past = format!("past_state.{suffix}");
+                let admits = inputs
+                    .contains(past.as_str())
+                    .then(|| plugin_host_kv_tail_rows(node, &past, present, "position_ids"))
+                    .flatten();
+                Some(serde_json::json!({"past":past,"present":present,"rows":admits}))
+            })
+            .collect();
+        println!(
+            "{}",
+            serde_json::json!({
+                "probe":"staged_kv_tail",
+                "partition":id.0,
+                "nodes":body.nodes.len(),
+                "kernel_sized_outputs":kernel_sized,
+                "position_ids_on_boundary":inputs.contains("position_ids"),
+                "output_count":body.outputs.len(),
+                "fixed_kv":kv,
+            })
+        );
+    }
+}
+
 /// A byte count is exact; MIN:PREFERRED explicitly permits a smaller arena.
 fn parse_arena_capacity(value: &str) -> anyhow::Result<onnx_runtime_ep_api::CapacityRange> {
     use onnx_runtime_ep_api::CapacityRange;
@@ -356,6 +405,8 @@ fn main() -> anyhow::Result<()> {
         .native_decode_session_mut()
         .context("requested Native checkpoint has no decoder session")?;
     let graph = native.compiled_graph();
+    #[cfg(feature = "staged-kv-tail-test-probe")]
+    report_staged_kv_tail(graph);
     let mut operators = BTreeMap::<String, usize>::new();
     let mut packed = Vec::new();
     for (_, node) in graph.nodes.iter() {
@@ -383,6 +434,7 @@ fn main() -> anyhow::Result<()> {
                         Attribute::String(value) => {
                             serde_json::json!(String::from_utf8_lossy(value))
                         }
+
                         _ => return None,
                     };
                     Some((name.clone(), value))

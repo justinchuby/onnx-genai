@@ -163,6 +163,15 @@ pub fn plugin_host_kv_tail_rows(
         .host_kv_tail_rows(input, output, positions)
 }
 
+#[cfg(feature = "staged-kv-tail-test-probe")]
+pub fn plugin_uses_kernel_sized_outputs_for_test(node: &Node) -> Option<bool> {
+    Some(
+        node.runtime_artifact::<PluginArtifact>()?
+            .kernel
+            .uses_kernel_sized_outputs_for_test(),
+    )
+}
+
 fn require_provider_identity(
     actual: &Arc<PluginIdentity>,
     expected: &Arc<PluginIdentity>,
