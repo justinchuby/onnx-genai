@@ -2307,6 +2307,12 @@ Injected repair failure publishes no token and permits a clean retry. Generic
 authored workflows stop at declared emission boundaries; candidate-tree and
 DFlash drivers truncate before accepted-state recomputation.
 
+For ordinary macOS one-row Host aliases, eligible fixed K/V seeds acquire
+registered backing at load and reset when a retained allocator is available.
+This lets an EP borrow the original cache even when the first forward aliases
+the seed rather than producing a separate present tensor. An EP that cannot
+import the backing keeps its existing copy path.
+
 The caller-sized Host KV opt-in `nxrt_query_host_retained_kv_tail_v1`
 verifies against original read-only history and stages separate draft-sized
 K/V outputs. It does not reinterpret kernel-sized `nxrt_query_host_kv_tail_v1`

@@ -917,9 +917,45 @@ impl NativeDecodeSession {
             let cpu = onnx_runtime_ep_cpu::CpuExecutionProvider::initialized_with_resources(
                 resources()?,
             )?;
-            self.retained_host_kv_allocator = Some(onnx_runtime_session::HostTensorAllocator::new(
-                Arc::new(cpu),
-            )?);
+            let allocator = onnx_runtime_session::HostTensorAllocator::new(Arc::new(cpu))?;
+            anyhow::ensure!(
+                self.current_len == 0,
+                "retained Host KV allocation must be configured before decoding; reset the Native decoder first"
+            );
+            // A single-row first forward can alias a seed and never return an
+            // independent present tensor for the ordinary retention path.
+            if self.past.iter().any(|(name, _)| {
+                self.state_bindings
+                    .get(name)
+                    .is_some_and(|binding| binding.single_slot_alias)
+            }) {
+                let mut staged = PendingPastMap::new(
+                    self.semantic_payload_scope.as_ref(),
+                    self.past.iter().map(|(name, state)| {
+                        let replace = self
+                            .state_bindings
+                            .get(name)
+                            .is_some_and(|binding| binding.single_slot_alias);
+                        Ok((name.as_str(), state.shape.len(), replace))
+                    }),
+                )?;
+                let alignment = cpu::retained_cache_alignment()?;
+                for (name, state) in self.past.iter() {
+                    if self
+                        .state_bindings
+                        .get(name)
+                        .is_some_and(|binding| binding.single_slot_alias)
+                        && let Some(retained) =
+                            allocator.try_copy_retained_host_cache(state, alignment)?
+                    {
+                        staged.insert_owned(name, retained, state.shape.len())?;
+                    } else {
+                        staged.insert_shared(name, Arc::clone(state));
+                    }
+                }
+                self.past = staged.finish()?;
+            }
+            self.retained_host_kv_allocator = Some(allocator);
         }
         Ok(())
     }
@@ -937,14 +973,18 @@ impl NativeDecodeSession {
             }),
         )?;
         for name in names {
-            let tensor = self
-                .state_bindings
-                .get(name)
-                .unwrap()
-                .seed(&self.session, 1)
-                .with_context(|| {
-                    format!("stage actual initial tensor for Native state '{name}'")
-                })?;
+            let binding = self.state_bindings.get(name).unwrap();
+            let tensor = binding.seed(&self.session, 1).with_context(|| {
+                format!("stage actual initial tensor for Native state '{name}'")
+            })?;
+            #[cfg(target_os = "macos")]
+            let tensor = if let Some(allocator) = &self.retained_host_kv_allocator
+                && binding.single_slot_alias
+            {
+                allocator.prepare_retained_host_cache(tensor, cpu::retained_cache_alignment()?)?
+            } else {
+                tensor
+            };
             let rank = tensor.shape.len();
             next.insert_owned(name, tensor, rank)?;
         }
@@ -1307,12 +1347,58 @@ pub(super) mod fixed_slot_tests {
     }
 
     #[cfg(target_os = "macos")]
-    pub(crate) fn compact_retained_verify_fixture()
-    -> anyhow::Result<(tempfile::TempDir, NativeDecodeSession)> {
+    fn retained_fixture_resources() -> anyhow::Result<onnx_runtime_ep_cpu::CpuMemoryResources> {
         use onnx_runtime_ep_cpu::{CpuBufferMemory, CpuMemoryResources};
         use onnx_runtime_memory_api::DeviceKey;
         use onnx_runtime_memory_governor::{LeaseLedger, LedgerGovernor, ProcessMemoryManager};
 
+        let manager = ProcessMemoryManager::new()?;
+        let books = Arc::new(LedgerGovernor::new(LeaseLedger::new_for_device(
+            DeviceKey::HOST,
+            0,
+            64 << 20,
+            0,
+        )));
+        let memory = CpuBufferMemory::governed(&manager, books)?;
+        Ok(CpuMemoryResources::default().with_buffer_memory(memory)?)
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn fixed_slot_seeds_are_retained_at_configuration_and_reset() -> anyhow::Result<()> {
+        let (_directory, mut decoder) = compact_hybrid_verify_fixture()?;
+        // Exercise initialization with the resolved fixed-slot fact, without
+        // changing the independent compact fixture's dispatch contract.
+        decoder
+            .state_bindings
+            .0
+            .get_mut("past")
+            .unwrap()
+            .single_slot_alias = true;
+        let original = Arc::clone(&decoder.past["past"]);
+        let counter = Arc::clone(&decoder.past["counter"]);
+        decoder.configure_retained_host_kv_allocator(retained_fixture_resources)?;
+
+        let retained = Arc::clone(&decoder.past["past"]);
+        let alignment = cpu::retained_cache_alignment()?;
+        assert!(!Arc::ptr_eq(&retained, &original));
+        assert!(Arc::ptr_eq(&decoder.past["counter"], &counter));
+        assert_eq!(retained.try_as_host_bytes()?, original.try_as_host_bytes()?);
+        assert!((retained.try_as_host_bytes()?.as_ptr() as usize).is_multiple_of(alignment));
+        drop(retained);
+
+        decoder.decode(&[2, 3], 0)?;
+        decoder.reset()?;
+        let reset = &decoder.past["past"];
+        assert_eq!(decoder.current_len(), 0);
+        assert_eq!(reset.try_as_host_bytes()?, original.try_as_host_bytes()?);
+        assert!((reset.try_as_host_bytes()?.as_ptr() as usize).is_multiple_of(alignment));
+        Ok(())
+    }
+
+    #[cfg(target_os = "macos")]
+    pub(crate) fn compact_retained_verify_fixture()
+    -> anyhow::Result<(tempfile::TempDir, NativeDecodeSession)> {
         let (directory, plugin) = fixture_plugin(true, true)?;
         let mut decoder =
             verify_fixture_decoder_with_carry_kind(plugin, true, StateKind::Recurrent, true)?;
@@ -1325,17 +1411,7 @@ pub(super) mod fixed_slot_tests {
         decoder.declare_target_verification(
             onnx_genai_metadata::TargetVerification::PrefixEquivalent,
         )?;
-        decoder.configure_retained_host_kv_allocator(|| {
-            let manager = ProcessMemoryManager::new()?;
-            let books = Arc::new(LedgerGovernor::new(LeaseLedger::new_for_device(
-                DeviceKey::HOST,
-                0,
-                64 << 20,
-                0,
-            )));
-            let memory = CpuBufferMemory::governed(&manager, books)?;
-            Ok(CpuMemoryResources::default().with_buffer_memory(memory)?)
-        })?;
+        decoder.configure_retained_host_kv_allocator(retained_fixture_resources)?;
         Ok((directory, decoder))
     }
 
