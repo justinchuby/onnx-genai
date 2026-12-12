@@ -299,6 +299,10 @@ for the entire run in that case; do not switch caches mid-run. Invalid
 metadata and runtime failures are errors, not fallback signals.
 `step` checks the next reader's visibility and query extents before
 appending, and returns the reader result only after the paired commit.
+It accepts either prefix-sized numeric visibility or canonical ONNX Bool
+bytes from a full-capacity row. For the latter, it borrows only the reader's
+prefix after proving all remaining slots are masked out. This does not by
+itself prove where the decoder obtains the Bool row.
 
 Build `native_checkpoint_probe` with `native-backend,resident-kv-diagnostics`
 and run it with `--plan-only` to report the exact extent proof for K/V

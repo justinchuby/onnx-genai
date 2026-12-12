@@ -43,7 +43,7 @@ pub mod shared_tensor;
 mod weights;
 
 pub use device::{PluginDeviceInput, PluginDeviceTensor};
-pub use host::PluginResidentKv;
+pub use host::{PluginResidentKv, ResidentVisibility};
 #[cfg(feature = "resident-kv-diagnostics")]
 pub use host::audit_resident_update_extents;
 use host::{HostGraph, HostNode, HostSupportInfo, check_status};

@@ -90,6 +90,46 @@ pub struct PluginResidentKv {
     uncertain: bool,
 }
 
+/// Visibility for the next single-query reader, in logical slot order.
+pub enum ResidentVisibility<'a> {
+    /// One numeric byte per committed slot after the append. Nonzero is visible.
+    Prefix(&'a [u8]),
+    /// The canonical ONNX Bool bytes from a full-capacity visibility row.
+    /// Slots outside the committed prefix must all be false.
+    FullCapacityBool(&'a [u8]),
+}
+
+impl<'a> ResidentVisibility<'a> {
+    fn prefix(self, rows: usize, capacity: usize) -> Result<&'a [u8]> {
+        match self {
+            Self::Prefix(mask) if mask.len() == rows => Ok(mask),
+            Self::Prefix(mask) => Err(kernel_error(format!(
+                "resident KV reader at prefix {rows} expects {rows} visibility bytes; got {}",
+                mask.len(),
+            ))),
+            Self::FullCapacityBool(mask) => {
+                if mask.len() != capacity {
+                    return Err(kernel_error(format!(
+                        "resident KV full visibility row expects {capacity} Bool bytes; got {}",
+                        mask.len(),
+                    )));
+                }
+                let (prefix, unused) = mask.split_at_checked(rows).ok_or_else(|| {
+                    kernel_error(format!(
+                        "resident KV reader prefix {rows} exceeds visibility capacity {capacity}"
+                    ))
+                })?;
+                if prefix.iter().any(|&byte| byte > 1) || unused.iter().any(|&byte| byte != 0) {
+                    return Err(kernel_error(format!(
+                        "resident KV full visibility row requires canonical Bool bytes and no visible slots at or beyond prefix {rows}; supply a mask for the exact next append"
+                    )));
+                }
+                Ok(prefix)
+            }
+        }
+    }
+}
+
 #[derive(Clone)]
 struct GraphUpdates {
     plan: AppendPlan,
@@ -237,7 +277,7 @@ impl PluginResidentKv {
         &mut self,
         position: (ValueId, &[i64]),
         sources: [(ValueId, &[u8]); 2],
-        mask: &[u8],
+        visibility: ResidentVisibility<'_>,
         query: &[u8],
     ) -> Result<Vec<u8>> {
         let current = self.committed_rows()?;
@@ -246,10 +286,10 @@ impl PluginResidentKv {
             kernel_error("resident KV run exhausted its admitted prefix lengths; start a new run using ordinary execution for a longer horizon")
         })?;
         let (rows, query_bytes) = fp16_prefix_reader_layout(&reader.shared, self.physical)?;
-        if usize::try_from(rows) != Ok(mask.len()) || query.len() != query_bytes {
+        let mask = visibility.prefix(rows as usize, self.physical[1] as usize)?;
+        if query.len() != query_bytes {
             return Err(kernel_error(format!(
-                "resident KV step at prefix {rows} expects {rows} visibility bytes and {query_bytes} query bytes; got {} and {}",
-                mask.len(),
+                "resident KV step at prefix {rows} expects {query_bytes} query bytes; got {}",
                 query.len()
             )));
         }
@@ -617,6 +657,35 @@ mod tests {
     }
 
     #[test]
+    fn full_capacity_bool_visibility_requires_an_invisible_suffix() {
+        let source = [0, 1, 0, 0];
+        let prefix = ResidentVisibility::FullCapacityBool(&source)
+            .prefix(2, 4)
+            .unwrap();
+        assert_eq!(prefix, &[0, 1]);
+        assert_eq!(prefix.as_ptr(), source.as_ptr());
+        assert!(
+            ResidentVisibility::FullCapacityBool(&source[..2])
+                .prefix(2, 4)
+                .is_err()
+        );
+        assert!(
+            ResidentVisibility::FullCapacityBool(&[0, 2, 0, 0])
+                .prefix(2, 4)
+                .is_err()
+        );
+        assert!(
+            ResidentVisibility::FullCapacityBool(&[0, 1, 1, 0])
+                .prefix(2, 4)
+                .is_err()
+        );
+        assert_eq!(
+            ResidentVisibility::Prefix(&[0, 2]).prefix(2, 4).unwrap(),
+            &[0, 2]
+        );
+    }
+
+    #[test]
     #[ignore = "requires NXRT_MLX_PLUGIN_PATH, device tensors and real Metal"]
     fn mlx_native_fp16_whole_prefix_attention() {
         registered_metal_lifecycle(false);
@@ -892,13 +961,23 @@ mod tests {
         );
         assert!(
             prefix
-                .step((position, &[0]), first_sources, &[1], &query[..4])
+                .step(
+                    (position, &[0]),
+                    first_sources,
+                    ResidentVisibility::Prefix(&[1]),
+                    &query[..4]
+                )
                 .is_err()
         );
         assert_eq!(prefix.committed, Some(0));
         check_replay(
             prefix
-                .step((position, &[0]), first_sources, &[1], &query)
+                .step(
+                    (position, &[0]),
+                    first_sources,
+                    ResidentVisibility::FullCapacityBool(&[1, 0, 0, 0]),
+                    &query,
+                )
                 .unwrap(),
             &[1],
         );
@@ -920,13 +999,33 @@ mod tests {
         check_replay(prefix.read(0, &[1], &query).unwrap(), &[1]);
         assert!(
             prefix
-                .step((position, &[1]), second_sources, &[1], &query)
+                .step(
+                    (position, &[1]),
+                    second_sources,
+                    ResidentVisibility::Prefix(&[1]),
+                    &query
+                )
+                .is_err()
+        );
+        assert!(
+            prefix
+                .step(
+                    (position, &[1]),
+                    second_sources,
+                    ResidentVisibility::FullCapacityBool(&[1, 1, 0, 1]),
+                    &query
+                )
                 .is_err()
         );
         assert_eq!(prefix.committed, Some(1));
         check_replay(
             prefix
-                .step((position, &[1]), second_sources, &[1, 1], &query)
+                .step(
+                    (position, &[1]),
+                    second_sources,
+                    ResidentVisibility::FullCapacityBool(&[1, 1, 0, 0]),
+                    &query,
+                )
                 .unwrap(),
             &[1, 1],
         );
@@ -937,7 +1036,12 @@ mod tests {
         }
         assert!(
             prefix
-                .step((position, &[2]), second_sources, &[1, 1, 1], &query)
+                .step(
+                    (position, &[2]),
+                    second_sources,
+                    ResidentVisibility::Prefix(&[1, 1, 1]),
+                    &query
+                )
                 .unwrap_err()
                 .to_string()
                 .contains("exhausted")
