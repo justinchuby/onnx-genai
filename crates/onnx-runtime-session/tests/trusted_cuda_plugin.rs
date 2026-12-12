@@ -247,7 +247,20 @@ fn governed_cuda_plugin_denies_then_runs_with_host_funding()
         assert_eq!(outputs[0].to_vec_f32(), [-1., 4., 1., 7.]);
     }
     drop(funded);
-    assert_eq!(ledger.used(Tier::Device), 0);
+    // CUDA retires sealed allocations on its release worker, even after the
+    // last session owner drops.
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+    loop {
+        let remaining = ledger.used(Tier::Device);
+        if remaining == 0 {
+            break;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "{remaining} Device bytes remain funded after waiting for CUDA retirement"
+        );
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
     Ok(())
 }
 #[test]

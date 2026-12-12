@@ -633,6 +633,8 @@ impl OutboundGraphReader {
 
     /// Initial owned-storage profile: one leaf kernel with bounded numeric
     /// constants that the Compile reader can materialize from host storage.
+    /// This profile intentionally shares the metadata reader's limits so
+    /// declarations alone suffice to admit the layout.
     pub(crate) fn ownable_leaf_initializers(&self) -> Option<Vec<ValueId>> {
         let graph = &self.graph;
         if graph.nodes.len() != 1 || !graph.subgraphs.is_empty() {
