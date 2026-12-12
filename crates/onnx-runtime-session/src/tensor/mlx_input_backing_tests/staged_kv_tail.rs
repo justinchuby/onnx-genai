@@ -6,7 +6,7 @@ const CAPACITY: usize = 8;
 const HEADS: usize = 2;
 const WIDTH: usize = 64;
 
-fn graph() -> Graph {
+fn graph(kernel_sized: bool) -> Graph {
     let mut g = Graph::new();
     g.ir_version = Some(11);
     g.opset_imports.insert(String::new(), 29);
@@ -93,8 +93,10 @@ fn graph() -> Graph {
         logits,
         None,
     );
-    // Unknown output geometry selects Native's kernel-sized allocation protocol.
-    g.mark_value_shape_unknown(logits);
+    if kernel_sized {
+        // Unknown output geometry selects Native's kernel-sized allocation protocol.
+        g.mark_value_shape_unknown(logits);
+    }
     g.add_output(logits);
     g
 }
@@ -186,7 +188,7 @@ fn mlx_staged_kv_tail_through_native() {
     let factory = NativeArenaFactory::load(&path).unwrap();
     let domain = cpu.resource_domain().unwrap().clone();
     let funding = domain.funding(DeviceKey::HOST).unwrap();
-    let build = |include_step| {
+    let build = |include_step, kernel_sized| {
         let resources = [
             ResourceClass::Weights,
             ResourceClass::SessionWorkspace,
@@ -217,7 +219,7 @@ fn mlx_staged_kv_tail_through_native() {
             .without_cpu_fallback(),
         );
         let session = crate::InferenceSession::builder()
-            .model_graph(graph(), Arc::new(WeightStore::new()))
+            .model_graph(graph(kernel_sized), Arc::new(WeightStore::new()))
             .execution_provider(plugin)
             .execution_resources(Arc::new(
                 ExecutionResources::new(domain.clone(), resources).unwrap(),
@@ -232,10 +234,14 @@ fn mlx_staged_kv_tail_through_native() {
             session.graph().nodes
         );
         let partition = session.graph().nodes.values().next().unwrap();
+        assert_eq!(
+            crate::plugin_uses_kernel_sized_outputs_for_test(partition),
+            Some(kernel_sized)
+        );
         for (past, present) in [("past_k", "present_k"), ("past_v", "present_v")] {
             assert_eq!(
                 crate::plugin_host_kv_tail_rows(partition, past, present, "positions"),
-                Some(2)
+                kernel_sized.then_some(2)
             );
             assert_eq!(
                 crate::plugin_host_kv_tail_rows(partition, past, present, "mask"),
@@ -244,7 +250,9 @@ fn mlx_staged_kv_tail_through_native() {
         }
         session
     };
-    let mut session = build(true);
+    let caller_sized = build(true, false);
+    drop(caller_sized);
+    let mut session = build(true, true);
     let bind_outputs = |session: &crate::InferenceSession, rows| {
         ["present_k", "present_v"].map(|name| {
             let shape = vec![1, HEADS, rows, WIDTH];
@@ -313,7 +321,7 @@ fn mlx_staged_kv_tail_through_native() {
         );
     }
 
-    let mut denied = build(false);
+    let mut denied = build(false, true);
     let mut buffers = bind_outputs(&denied, 2);
     let error = run(&mut denied, &history, 2, &[3., 5.], &mut buffers).unwrap_err();
     assert!(error.to_string().contains("StepWorkspace"), "{error}");

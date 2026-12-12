@@ -412,6 +412,12 @@ impl PluginCompiledKernel {
             .map(super::device::RegisteredDevice::ordinal)
     }
 
+    /// Inspect the allocation protocol selected for this compiled plan.
+    #[cfg(feature = "staged-kv-tail-test-probe")]
+    pub fn uses_kernel_sized_outputs_for_test(&self) -> bool {
+        self.shared.dynamic_output_dtypes.is_some()
+    }
+
     /// Maximum compact Host verification rows certified by this exact plan.
     pub fn host_kv_tail_rows(&self, input: &str, output: &str, positions: &str) -> Option<u32> {
         type BoundExtent = unsafe extern "C" fn(*const ort::OrtKernelContext, usize, usize) -> i64;
