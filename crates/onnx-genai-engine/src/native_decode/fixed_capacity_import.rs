@@ -303,9 +303,92 @@ fn bind(
     .map_err(|error| format!("{error:#}"))
 }
 
+#[derive(Clone, Copy)]
+enum CapacitySide {
+    Source,
+    Target,
+}
+
+fn state_fingerprints(
+    transfer: &TransferPlan,
+    decoder: &NativeDecodeSession,
+    cursor: usize,
+    side: CapacitySide,
+) -> anyhow::Result<Vec<(String, [u8; 32])>> {
+    use sha2::{Digest, Sha256};
+
+    anyhow::ensure!(
+        decoder.current_len() == cursor && decoder.past.len() == transfer.slots().len(),
+        "Qwen4 cursor or state inventory differs from the qualified cut at {cursor}"
+    );
+    decoder.past.require_host_completion()?;
+    let allocator = tensor::host_tensors_for_session(&decoder.session)?;
+    let mut fingerprints = Vec::new();
+    for slot in transfer.slots() {
+        let value = decoder.past.get(&slot.input).with_context(|| {
+            format!(
+                "Qwen4 cut at {cursor} is missing paired state '{}'",
+                slot.input
+            )
+        })?;
+        let shape = match side {
+            CapacitySide::Source => &slot.old_shape,
+            CapacitySide::Target => &slot.new_shape,
+        };
+        anyhow::ensure!(
+            &value.shape == shape
+                && value.layout.is_contiguous(&value.shape)
+                && value.device().is_host_accessible(),
+            "Qwen4 state '{}' does not have its qualified contiguous geometry at cursor {cursor}",
+            slot.input
+        );
+        let digest = match slot.axis {
+            Some(axis) => {
+                let prefix =
+                    tensor::prefix_slice(&allocator, value, axis, cursor).with_context(|| {
+                        format!("read committed prefix of Qwen4 state '{}'", slot.input)
+                    })?;
+                Sha256::digest(prefix.as_bytes())
+            }
+            None => Sha256::digest(value.as_bytes()),
+        };
+        fingerprints.push((slot.input.clone(), digest.into()));
+    }
+    let features = decoder
+        .last_conditioning
+        .as_ref()
+        .context("Qwen4 cut is missing its declared last hidden output")?;
+    anyhow::ensure!(
+        features.names().as_ref() == decoder.conditioning_outputs.as_ref()
+            && !features.names().is_empty(),
+        "Qwen4 cut hidden output inventory differs from the paired graph contract"
+    );
+    for name in features.names().iter() {
+        let mut digest = Sha256::new();
+        let values = features
+            .get(name)
+            .with_context(|| format!("Qwen4 cut missing hidden row '{name}'"))?;
+        for value in values {
+            digest.update(value.to_bits().to_le_bytes());
+        }
+        fingerprints.push((name.clone(), digest.finalize().into()));
+    }
+    Ok(fingerprints)
+}
+
 #[test]
 #[ignore = "opt-in original 35B checkpoint; set NXRT_REAL_QWEN4_GGUF and NXRT_REAL_QWEN4_HOST_BYTES"]
 fn real_qwen4_fixed_capacity_import_8_to_16() -> anyhow::Result<()> {
+    qualify_real_qwen4(false)
+}
+
+#[test]
+#[ignore = "opt-in original checkpoint arithmetic control; requires the same model and Host allowance"]
+fn real_qwen4_fixed_capacity_import_8_to_16_qk_control() -> anyhow::Result<()> {
+    qualify_real_qwen4(true)
+}
+
+fn qualify_real_qwen4(observe_qk: bool) -> anyhow::Result<()> {
     use crate::{Engine, EngineConfig, EngineDecodeBackend, ImportedKvStorage, NativeDecodeDevice};
     use onnx_genai_mobius::gguf::BuildOptions;
 
@@ -321,23 +404,36 @@ fn real_qwen4_fixed_capacity_import_8_to_16() -> anyhow::Result<()> {
         context_limit: NonZeroUsize::new(8),
         ..Default::default()
     };
-    config.gguf_import.kv_storage = ImportedKvStorage::Float16;
+    // The normal CPU prepare path admits the original mappings with a growing cache.
+    // Both executors under test are built below with the same fixed F16 profile.
+    config.gguf_import.kv_storage = ImportedKvStorage::Float32;
     config.limits.host_ram_limit = crate::ResourceLimit::Bytes(bytes);
-    eprintln!("admit pinned Qwen4 split GGUF; Host allowance {bytes} bytes");
-    let prepared = Engine::prepare_model_source(
-        Path::new(&path),
-        &config,
-        None,
-        crate::ModelLoadControl::uncancelled(),
-    )
-    .context("prepare original Qwen4 GGUF with explicit Native CPU Host admission")?;
-    let sources = prepared.admitted_gguf_sources_for_test()?;
     let pins: serde_json::Value = serde_json::from_str(include_str!(
         "../../../../docs/validation/2026-12-05-qwen4-full-native/validation.json"
     ))?;
     let expected = pins["source_files"]
         .as_array()
         .context("missing pinned Qwen4 shard inventory")?;
+    let selection = crate::GgufSourceSelection::exact(
+        expected
+            .iter()
+            .map(|entry| {
+                let name = entry["name"]
+                    .as_str()
+                    .context("missing pinned Qwen4 shard name")?;
+                Ok(Path::new(&path).join(name))
+            })
+            .collect::<anyhow::Result<Vec<_>>>()?,
+    )?;
+    eprintln!("admit pinned Qwen4 split GGUF; Host allowance {bytes} bytes");
+    let prepared = Engine::prepare_gguf_source(
+        &selection,
+        &config,
+        None,
+        crate::ModelLoadControl::uncancelled(),
+    )
+    .context("prepare original Qwen4 GGUF with explicit Native CPU Host admission")?;
+    let sources = prepared.admitted_gguf_sources_for_test()?;
     anyhow::ensure!(
         sources.len() == expected.len()
             && sources.iter().all(|source| {
@@ -365,6 +461,13 @@ fn real_qwen4_fixed_capacity_import_8_to_16() -> anyhow::Result<()> {
     .map_err(anyhow::Error::msg)
     .context("qualify the emitted fixed all-visible Qwen4 graphs")?;
     drop(prepared);
+    let pair = if observe_qk {
+        // CPU Attention's optional QK output selects the scalar reference
+        // arithmetic without changing the mask, positions, or prefill shape.
+        pair.with_qk_observers().map_err(anyhow::Error::msg)?
+    } else {
+        pair
+    };
 
     eprintln!("prepare the two qualified Native CPU fixed-capacity executors");
     let (plan, mut source, mut target) = PairedImport::prepare(&pair)?;
@@ -376,6 +479,8 @@ fn real_qwen4_fixed_capacity_import_8_to_16() -> anyhow::Result<()> {
     assert_eq!(prefix_rows.len(), history.len());
     drop(prefix_rows);
     assert_eq!(target.current_len(), 0);
+    let source_cut =
+        state_fingerprints(&plan.transfer, &source, history.len(), CapacitySide::Source)?;
     let cut = FixedCut::capture(
         &source,
         TokenIds::copy_from(
@@ -390,6 +495,16 @@ fn real_qwen4_fixed_capacity_import_8_to_16() -> anyhow::Result<()> {
     assert_eq!(target.current_len(), 8);
     drop(cut);
     drop(source);
+    let imported_cut =
+        state_fingerprints(&plan.transfer, &target, history.len(), CapacitySide::Target)?;
+    assert_eq!(
+        source_cut, imported_cut,
+        "staging changed the source's committed semantic state"
+    );
+    eprintln!(
+        "Qwen4 staging preserved all {} source state hashes at cursor 8",
+        source_cut.len()
+    );
 
     let continuation = |decoder: &mut NativeDecodeSession| -> anyhow::Result<Vec<Vec<u32>>> {
         suffix
@@ -421,23 +536,74 @@ fn real_qwen4_fixed_capacity_import_8_to_16() -> anyhow::Result<()> {
     assert_eq!(prefix_rows.len(), history.len());
     assert_eq!(oracle.current_len(), 8);
     drop(prefix_rows);
-    let expected = continuation(&mut oracle)?;
-    for (index, (got, want)) in actual.iter().zip(&expected).enumerate() {
-        if let Some((token, (a, b))) = got.iter().zip(want).enumerate().find(|(_, (a, b))| a != b) {
-            bail!(
-                "Qwen4 migration changed logit {token} at position {}: {:08x} vs {:08x}",
-                history.len() + index,
-                a,
-                b
-            );
+    let oracle_cut =
+        state_fingerprints(&plan.transfer, &oracle, history.len(), CapacitySide::Target)?;
+    assert_eq!(imported_cut.len(), oracle_cut.len());
+    let mut state_mismatches = 0;
+    for ((name, got), (want_name, want)) in imported_cut.iter().zip(&oracle_cut) {
+        assert_eq!(name, want_name);
+        if got != want {
+            if state_mismatches == 0 {
+                eprintln!(
+                    "first differing Qwen4 state '{name}' at cursor 8: migrated {got:02x?}, oracle {want:02x?}"
+                );
+            }
+            state_mismatches += 1;
         }
     }
-    assert_eq!(oracle.current_len(), 10);
     eprintln!(
-        "Qwen4 8->16: 248320 bitwise-equal logits at each of positions 8 and 9; final cursor 10"
+        "Qwen4 committed state at cursor 8: {state_mismatches}/{} hashes differ from the oracle",
+        imported_cut.len()
+    );
+    let expected = continuation(&mut oracle)?;
+    let mut logit_mismatches = 0;
+    for (index, (got, want)) in actual.iter().zip(&expected).enumerate() {
+        let (count, max_abs) =
+            got.iter()
+                .zip(want)
+                .fold((0, 0.0_f32), |(count, max_abs), (&a, &b)| {
+                    (
+                        count + usize::from(a != b),
+                        max_abs.max((f32::from_bits(a) - f32::from_bits(b)).abs()),
+                    )
+                });
+        eprintln!(
+            "Qwen4 position {}: {count}/{} logits differ bitwise, maximum absolute difference {max_abs}",
+            history.len() + index,
+            got.len()
+        );
+        logit_mismatches += count;
+    }
+    assert_eq!(oracle.current_len(), 10);
+    anyhow::ensure!(
+        state_mismatches == 0 && logit_mismatches == 0,
+        "Qwen4 8->16 is not exact against the larger replay oracle: {state_mismatches} state hashes and {logit_mismatches} logits differ; this pair is not qualified for live migration"
+    );
+    eprintln!(
+        "Qwen4 8->16: {} exact state hashes at cursor 8; 248320 bitwise-equal logits at each of positions 8 and 9; final cursor 10",
+        imported_cut.len()
     );
     Ok(())
 }
+
+#[test]
+fn qk_control_preserves_the_paired_fixture_prefill() -> anyhow::Result<()> {
+    let dir = tempfile::tempdir()?;
+    let weights = producer::open_fixture(dir.path());
+    let pair = CapacityPair::build(&weights, 8, 16)
+        .and_then(CapacityPair::with_qk_observers)
+        .map_err(anyhow::Error::msg)?;
+    let (plan, mut source, mut target) = PairedImport::prepare(&pair)?;
+    let history = [0, 1, 3, 2, 4, 5, 6, 1];
+    assert_eq!(source.decode(&history, 0)?.len(), history.len());
+    assert_eq!(target.decode(&history, 0)?.len(), history.len());
+    assert_eq!(
+        state_fingerprints(&plan.transfer, &source, history.len(), CapacitySide::Source)?,
+        state_fingerprints(&plan.transfer, &target, history.len(), CapacitySide::Target)?
+    );
+    Ok(())
+}
+
 #[test]
 fn fixed_capacity_import_preserves_committed_cut_and_continues_without_replay() -> anyhow::Result<()>
 {

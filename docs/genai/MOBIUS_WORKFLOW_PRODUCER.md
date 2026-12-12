@@ -273,7 +273,8 @@ For the opt-in original-checkpoint qualification, set `NXRT_REAL_QWEN4_GGUF`
 to the directory of the three pinned Q4_K_M shards in
 [`validation.json`](../validation/2026-12-05-qwen4-full-native/validation.json)
 and `NXRT_REAL_QWEN4_HOST_BYTES` to an explicit Host admission budget in bytes.
-Under the shared host lock, run the exact ignored test:
+Run the exact ignored test under the shared host lock and the local task
+queue, holding both across model load and execution:
 
 ```sh
 cargo test --offline -p onnx-genai-engine --no-default-features \
@@ -282,10 +283,24 @@ cargo test --offline -p onnx-genai-engine --no-default-features \
   -- --exact --ignored --nocapture
 ```
 
-The test prepares fixed all-visible Native CPU graphs from one admitted source
-and checks all logits at positions 8 and 9 against a fresh 16-slot executor, as
-well as the final cursor. It does not enable fixed attention on the normal CPU
-load path or add a runtime import API.
+The test prepares fixed all-visible Native CPU graphs from one admitted source.
+At cursor 8 it compares exact hashes of the source, imported, and independently
+replayed K/V prefixes, whole carries, and last hidden row, excluding unused
+capacity. It then compares all logits at positions 8 and 9 and the final cursor
+against the fresh 16-slot executor. A failed gate leaves live migration
+unqualified even when the import preserved the source bytes.
+
+On Apple Silicon with the pinned Q4_K_M checkpoint, staging preserved all
+83 source hashes. Independent 16-slot replay differed on 73 hashes, first
+at `past_state.4.gdn_conv`. At positions 8 and 9 respectively, 247,727 and
+247,730 of 248,320 logits differed bitwise, despite both cursors reaching
+10. The normal CPU attention path therefore does not qualify this pair.
+
+The separate `real_qwen4_fixed_capacity_import_8_to_16_qk_control` test uses the
+same protocol but requests the optional QK output from each Attention op so
+both graphs use scalar CPU attention arithmetic. Its result is diagnostic and
+cannot substitute for the uninstrumented qualification. Neither test enables
+fixed attention on the normal CPU load path or adds a runtime import API.
 
 ## FP8 KV cache
 

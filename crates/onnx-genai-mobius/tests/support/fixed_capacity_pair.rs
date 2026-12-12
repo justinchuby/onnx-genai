@@ -33,7 +33,7 @@ pub(super) fn open_fixture(dir: &std::path::Path) -> AdmittedWeightSource {
 }
 
 pub(super) struct CapacityPair {
-    sources: Vec<AdmittedWeightSource>,
+    keyed_files: Vec<KeyedWeightFile>,
     old: BuiltModel,
     new: BuiltModel,
 }
@@ -56,6 +56,53 @@ fn all_visible_fixed(model: &BuiltModel) -> bool {
 }
 
 impl CapacityPair {
+    #[allow(dead_code)] // Only the engine consumer runs the arithmetic control.
+    pub(super) fn with_qk_observers(mut self) -> Result<Self, String> {
+        for model in [&mut self.old, &mut self.new] {
+            let graph = &mut model.graph;
+            let attention = graph
+                .nodes
+                .values()
+                .filter(|node| node.domain.is_empty() && node.op_type == "Attention")
+                .map(|node| node.id)
+                .collect::<Vec<_>>();
+            if attention.is_empty() {
+                return Err("QK arithmetic control requires fixed Attention nodes".into());
+            }
+            for id in attention {
+                let mut node = graph.node(id).clone();
+                if node.outputs.len() != 1 {
+                    return Err(format!(
+                        "QK control expected one Attention output at {id:?}"
+                    ));
+                }
+                let shape = |index: usize| {
+                    node.inputs.get(index).copied().flatten().map(|value| {
+                        let value = graph.value(value);
+                        (value.dtype, value.shape.clone())
+                    }).filter(|(dtype, shape)| *dtype == DataType::Float32 && shape.len() == 4)
+                    .map(|(_, shape)| shape)
+                    .ok_or_else(|| format!("QK control requires rank-four Float32 Attention input {index} at {id:?}"))
+                };
+                let q = shape(0)?;
+                let k = shape(1)?;
+                let v = shape(2)?;
+                let qk = vec![q[0], q[1], q[2], k[2]];
+                for (suffix, shape) in [("key", k), ("value", v), ("qk", qk)] {
+                    let output = graph.create_named_value(
+                        &format!("capacity_control_{id:?}_{suffix}"),
+                        DataType::Float32,
+                        shape,
+                    );
+                    node.outputs.push(Some(output));
+                    graph.add_output(output);
+                }
+                graph.replace_node(id, node);
+            }
+        }
+        Ok(self)
+    }
+
     pub(super) fn build(
         source: &AdmittedWeightSource,
         old: usize,
@@ -117,7 +164,7 @@ impl CapacityPair {
                 .map_err(|error| error.to_string())
         };
         let pair = Self {
-            sources: sources.to_vec(),
+            keyed_files: group.keyed_files(),
             old: build(old)?,
             new: build(new)?,
         };
@@ -168,14 +215,7 @@ impl CapacityPair {
         bind(
             model,
             InferenceSession::builder()
-                .model_graph_with_keyed_weights(
-                    model.graph.clone(),
-                    self.sources
-                        .iter()
-                        .cloned()
-                        .map(KeyedWeightFile::gguf_source)
-                        .collect(),
-                )
+                .model_graph_with_keyed_weights(model.graph.clone(), self.keyed_files.clone())
                 .device(DevicePreference::Cpu)
                 .option("optimization", "none")
                 .build()
