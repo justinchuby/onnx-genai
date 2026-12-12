@@ -227,6 +227,7 @@ pub(super) struct GateStorage {
     pub shape: [i32; 4],
     pub transpose: Option<[i32; 2]>,
     pub tokens_in_width: bool,
+    pub channel_offset: i32,
 }
 
 pub(super) fn recurrent_program_with_gate_storage(
@@ -335,8 +336,13 @@ pub(super) fn recurrent_program_with_gate_storage(
         ));
     }
     if gates.decay_softplus {
-        inputs.push(port(c"dt_bias", [1, 1, state_heads, 1], None));
-        inputs.push(port(c"decay_multiplier", [1, 1, state_heads, 1], None));
+        let param_shape = if tiled_state && flat_state {
+            [1, 1, 1, state_heads]
+        } else {
+            [1, 1, state_heads, 1]
+        };
+        inputs.push(port(c"dt_bias", param_shape, None));
+        inputs.push(port(c"decay_multiplier", param_shape, None));
     }
     let mut outputs = vec![port(
         c"dst",
@@ -420,12 +426,17 @@ MAIN_FUNCTION($0) {{
                 format!("((({head}) % {groups}) * {channels} + ({head}) / {groups})")
             },
         );
+        let shifted = if storage.channel_offset == 0 {
+            index
+        } else {
+            format!("(({index}) + {})", storage.channel_offset)
+        };
         if storage.tokens_in_width {
-            format!("args.{name}.Read(token_row, 0, ({index}) / 4)[({index}) % 4]")
+            format!("args.{name}.Read(token_row, 0, ({shifted}) / 4)[({shifted}) % 4]")
         } else {
             let [_, _, _, channels] = storage.shape;
             format!(
-                "args.{name}.Read(({index}) / {channels}, token_row, (({index}) % {channels}) / 4)[(({index}) % {channels}) % 4]"
+                "args.{name}.Read(({shifted}) / {channels}, token_row, (({shifted}) % {channels}) / 4)[(({shifted}) % {channels}) % 4]"
             )
         }
     };
@@ -460,8 +471,6 @@ MAIN_FUNCTION($0) {{
         && decay == 1
         && beta != 0
         && query_group == 1
-        && !gates.decay_softplus
-        && !gates.beta_sigmoid
     {
         let parts = TILED_KEY_PARTS;
         let value_slices = TILED_VALUE_SLICES;
@@ -469,8 +478,39 @@ MAIN_FUNCTION($0) {{
         let beta_head = if beta == 2 { beta_head.as_str() } else { "0" };
         let beta_read = read_gate("beta", beta_head, beta_storage);
         let decay_read = read_gate("decay", &decay_head, decay_storage);
+        let factor_stmt = if gates.decay_softplus {
+            let decay_param_idx = decay_storage.and_then(|s| s.transpose).map_or_else(
+                || decay_head.clone(),
+                |[groups, channels]| {
+                    format!(
+                        "((({decay_head}) % {groups}) * {channels} + ({decay_head}) / {groups})"
+                    )
+                },
+            );
+            format!(
+                r#"
+  int decay_pidx = {decay_param_idx};
+  float alpha_raw = ({decay_read}) + args.dt_bias.Read(0, 0, decay_pidx / 4)[decay_pidx % 4];
+  float sp_tail = exp(-abs(alpha_raw));
+  float sp_corr = sp_tail < 0.0001f ? sp_tail * (1.0f - 0.5f * sp_tail) : log(1.0f + sp_tail);
+  float log_decay = (max(alpha_raw, 0.0f) + sp_corr) * args.decay_multiplier.Read(0, 0, decay_pidx / 4)[decay_pidx % 4];
+  float factor = exp(log_decay);"#
+            )
+        } else {
+            format!("  float factor = exp({decay_read});")
+        };
+        let beta_stmt = if gates.beta_sigmoid {
+            format!(
+                r#"
+    float raw_beta = {beta_read};
+    float beta_exp = exp(-abs(raw_beta));
+    float beta_rate = raw_beta >= 0.0f ? 1.0f / (1.0f + beta_exp) : beta_exp / (1.0f + beta_exp);"#
+            )
+        } else {
+            format!("    float beta_rate = {beta_read};")
+        };
         // Keep each value tile's prior state in registers and reduce the
-        // key axis within one SIMD group.
+        // key axis within one SIMD group (zero workgroup barriers).
         if key_width % TILED_KEY_PARTS == 0 && key_width / TILED_KEY_PARTS <= 16 {
             let parts = TILED_KEY_PARTS;
             let value_slices = 32 / parts;
@@ -500,7 +540,7 @@ MAIN_FUNCTION($0) {{
   int key_head = head / {k_repeat};
   int query_head = head / {query_repeat};
   float4 state[{key_tiles}];
-  float factor = exp({decay_read});
+  {factor_stmt}
   float4 retrieved = float4(0.0f);
   #pragma unroll
   for (int tile = 0; tile < {key_tiles}; ++tile) {{
@@ -512,21 +552,22 @@ MAIN_FUNCTION($0) {{
     }}
     state[tile] = prior;
     float key = args.k.Read(key_head, token_row, dim / 4)[dim % 4];
-    retrieved += prior * key;
+    retrieved = fma(prior, float4(key), retrieved);
   }}
   {retrieved_reduce}
   retrieved = simd_shuffle(retrieved, ushort(value_lane));
   float4 readout = float4(0.0f);
   if (slice < {slices}) {{
-    float4 update = ({value_read} - retrieved) * {beta_read};
+    {beta_stmt}
+    float4 update = ({value_read} - retrieved) * beta_rate;
     #pragma unroll
     for (int tile = 0; tile < {key_tiles}; ++tile) {{
       int dim = part + tile * {parts};
       int offset = (row * {key_width} + dim) * {slices} + slice;
       float key = args.k.Read(key_head, token_row, dim / 4)[dim % 4];
       float query = args.q.Read(query_head, token_row, dim / 4)[dim % 4];
-      float4 next = state[tile] + update * key;
-      readout += next * query;
+      float4 next = fma(update, float4(key), state[tile]);
+      readout = fma(next, float4(query), readout);
       args.present.Write(next, 0, 0, offset);
     }}
   }}
@@ -560,7 +601,7 @@ MAIN_FUNCTION($0) {{
   int head = row % {state_heads};
   int key_head = head / {k_repeat};
   int query_head = head / {query_repeat};
-  float factor = exp({decay_read});
+  {factor_stmt}
   float4 retrieved = ucl::Init<float4>(0.0f);
   if (slice < {slices}) {{
     for (int key_dim = part; key_dim < {key_width}; key_dim += {parts}) {{
@@ -574,7 +615,8 @@ MAIN_FUNCTION($0) {{
   ucl::SyncThreads<WorkGroup, Local>();
   if (part == 0 && slice < {slices}) {{
     for (int i = 1; i < {parts}; ++i) retrieved += partial[i * {value_slices} + v_lane];
-    delta[v_lane] = ({value_read} - retrieved) * {beta_read};
+    {beta_stmt}
+    delta[v_lane] = ({value_read} - retrieved) * beta_rate;
   }}
   ucl::SyncThreads<WorkGroup, Local>();
   float4 readout = ucl::Init<float4>(0.0f);

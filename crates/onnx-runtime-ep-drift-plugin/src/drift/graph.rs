@@ -1408,6 +1408,57 @@ fn compile_graph(
             eprintln!("drift-gated-rms count={}", gated_norms.len());
         }
     }
+    let mut q8_swiglu_pairs = HashMap::new();
+    let mut q8_gated_projs = HashMap::new();
+    if subgroup && builder.supports_x_workgroup(32)? {
+        for node in graph.nodes.values() {
+            if skipped_views.contains(&node.id) || gated_norms.contains_key(&node.id) {
+                continue;
+            }
+            if let Some(pair) = match_q8_swiglu_pair(graph, node, &skipped_views) {
+                skipped_views.extend([pair.gate_proj, pair.up_proj, pair.swish]);
+                q8_swiglu_pairs.insert(node.id, pair);
+            }
+        }
+        for node in graph.nodes.values() {
+            if skipped_views.contains(&node.id)
+                || gated_norms.contains_key(&node.id)
+                || q8_swiglu_pairs.contains_key(&node.id)
+            {
+                continue;
+            }
+            if let Some(gated) = match_q8_scalar_gate(graph, node, &skipped_views) {
+                skipped_views.insert(gated.proj);
+                q8_gated_projs.insert(node.id, gated);
+            }
+        }
+        if graph_timer().is_some() {
+            eprintln!(
+                "drift-q8-fusions swiglu={} scalar_gated={}",
+                q8_swiglu_pairs.len(),
+                q8_gated_projs.len()
+            );
+        }
+    }
+    let mut fused_recurrent_gates = HashMap::new();
+    if subgroup && builder.supports_x_workgroup(128)? {
+        for node in graph.nodes.values() {
+            let opset = graph.effective_opset(node).unwrap_or(0);
+            if !crate::linear_attention::matches(node, opset) {
+                continue;
+            }
+            if let Some(fused) = match_recurrent_gates(graph, node, &skipped_views) {
+                skipped_views.extend(fused.skipped.iter().copied());
+                fused_recurrent_gates.insert(node.id, fused);
+            }
+        }
+        if graph_timer().is_some() {
+            eprintln!(
+                "drift-fused-recurrent-gates count={}",
+                fused_recurrent_gates.len()
+            );
+        }
+    }
     let mut flat_norms = HashMap::new();
     if subgroup && builder.supports_x_workgroup(32)? {
         for node in graph.nodes.values() {
@@ -1693,8 +1744,50 @@ MAIN_FUNCTION($0) {{
                 &scale,
                 fusion.streams,
                 fusion.width,
+                subgroup,
             )?;
             values.insert(fusion.output, result);
+            continue;
+        }
+        if let Some(pair) = q8_swiglu_pairs.remove(&id) {
+            let input_shape = logical_shape(graph, pair.activation)?;
+            let output_shape = logical_shape(graph, pair.output)?;
+            let activation = bind_value(graph, &mut builder, &mut values, pair.activation)?;
+            let gate_weights = bind_value(graph, &mut builder, &mut values, pair.gate_weights)?;
+            let up_weights = bind_value(graph, &mut builder, &mut values, pair.up_weights)?;
+            let result = crate::packed_matmul::emit_graph_q8_swiglu(
+                &mut builder,
+                graph.node(pair.gate_proj),
+                graph.node(pair.up_proj),
+                &activation,
+                &gate_weights,
+                &up_weights,
+                &input_shape,
+                &output_shape,
+            )?;
+            values.insert(pair.output, result);
+            continue;
+        }
+        if let Some(gated) = q8_gated_projs.remove(&id) {
+            let input_shape = logical_shape(graph, gated.activation)?;
+            let weight_shape = logical_shape(graph, gated.weights)?;
+            let output_shape = logical_shape(graph, gated.output)?;
+            let activation = bind_value(graph, &mut builder, &mut values, gated.activation)?;
+            let weights = bind_value(graph, &mut builder, &mut values, gated.weights)?;
+            let gate_scalar = bind_value(graph, &mut builder, &mut values, gated.gate_scalar)?;
+            let result = crate::packed_matmul::emit_graph_with_gate(
+                &mut builder,
+                graph.node(gated.proj),
+                &activation,
+                &weights,
+                &input_shape,
+                (DataType::Uint8, &weight_shape),
+                &output_shape,
+                subgroup,
+                None,
+                Some(&gate_scalar),
+            )?;
+            values.insert(gated.output, result);
             continue;
         }
         if let Some(fusion) = gated_norms.remove(&id) {
@@ -2035,11 +2128,19 @@ MAIN_FUNCTION($0) {{
                     values.insert(output, builder.reshape(&normalized, logical)?);
                 }
             }
+            let fused_plan = fused_recurrent_gates.remove(&id);
             let inputs = node
                 .inputs
                 .iter()
-                .map(|slot| {
-                    slot.map(|id| bind_value(graph, &mut builder, &mut values, id))
+                .enumerate()
+                .map(|(slot, slot_id)| {
+                    let resolved = match (slot, &fused_plan) {
+                        (4, Some(plan)) if plan.decay_source.is_some() => plan.decay_source,
+                        (5, Some(plan)) if plan.beta_source.is_some() => plan.beta_source,
+                        _ => *slot_id,
+                    };
+                    resolved
+                        .map(|id| bind_value(graph, &mut builder, &mut values, id))
                         .transpose()
                 })
                 .collect::<Result<Vec<_>>>()?;
@@ -2062,26 +2163,52 @@ MAIN_FUNCTION($0) {{
                     Ok((logical_shape(graph, id)?, wire))
                 })
                 .collect::<Result<Vec<_>>>()?;
+            let mut transposes = [4, 5].map(|slot| {
+                node.inputs
+                    .get(slot)
+                    .copied()
+                    .flatten()
+                    .and_then(|id| gate_transposes.get(&id))
+                    .copied()
+            });
+            let fused_gates = if let Some(plan) = fused_plan {
+                if let Some(t) = plan.decay_transpose {
+                    transposes[0] = Some(t);
+                }
+                if let Some(t) = plan.beta_transpose {
+                    transposes[1] = Some(t);
+                }
+                let decay_softplus = plan
+                    .decay_params
+                    .map(|(dt, mult)| {
+                        Ok::<_, onnx_runtime_ep_api::EpError>((
+                            bind_value(graph, &mut builder, &mut values, dt)?,
+                            bind_value(graph, &mut builder, &mut values, mult)?,
+                        ))
+                    })
+                    .transpose()?;
+                Some(crate::linear_attention::FusedRecurrentGates {
+                    decay_softplus,
+                    beta_sigmoid: plan.beta_sigmoid,
+                    gate_offsets: [plan.decay_offset, plan.beta_offset],
+                })
+            } else {
+                None
+            };
             let results = spec
                 .emit_graph(
                     &mut builder,
                     &inputs,
                     &shapes,
                     &outputs,
-                    [4, 5].map(|slot| {
-                        node.inputs
-                            .get(slot)
-                            .copied()
-                            .flatten()
-                            .and_then(|id| gate_transposes.get(&id))
-                            .copied()
-                    }),
+                    transposes,
                     node.inputs
                         .get(2)
                         .copied()
                         .flatten()
                         .and_then(|id| recurrent_value_views.get(&id))
                         .copied(),
+                    fused_gates,
                     subgroup,
                 )
                 .map_err(|error| unsupported(node, error))?;
@@ -4001,6 +4128,448 @@ fn match_gated_rms(graph: &Graph, node: &Node) -> Option<GatedRms> {
 // Recognize a swap of two adjacent head axes followed by a flatten. The
 // packed dot can read each vector from the original head and lane.
 /// Match a private permutation of a sigmoid gate consumed by an elementwise product.
+struct Q8SwiGluPair {
+    activation: ValueId,
+    gate_weights: ValueId,
+    up_weights: ValueId,
+    output: ValueId,
+    gate_proj: NodeId,
+    up_proj: NodeId,
+    swish: NodeId,
+}
+
+fn match_q8_swiglu_pair(
+    graph: &Graph,
+    mul: &Node,
+    skipped: &std::collections::HashSet<NodeId>,
+) -> Option<Q8SwiGluPair> {
+    if !mul.is_default_domain()
+        || mul.op_type != "Mul"
+        || !mul.overload.is_empty()
+        || mul.has_runtime_artifact()
+        || !mul.attributes.is_empty()
+    {
+        return None;
+    }
+    let ([Some(a), Some(b)], [Some(output)]) = (mul.inputs.as_slice(), mul.outputs.as_slice())
+    else {
+        return None;
+    };
+    let producer = |id| graph.value(id).producer.and_then(|nid| graph.try_node(nid));
+    let private = |id, consumer, slot| {
+        !graph.outputs.contains(&id)
+            && !graph.value(id).is_graph_input
+            && graph.uses(id).as_slice() == [(consumer, slot)]
+    };
+    let is_q8_proj = |n: &Node| -> Option<(ValueId, ValueId, usize, usize)> {
+        if skipped.contains(&n.id)
+            || n.domain != onnx_runtime_ir::RUNTIME_DOMAIN
+            || n.op_type != onnx_runtime_ir::packed_matmul::OP
+            || n.version != Some(1)
+        {
+            return None;
+        }
+        let meta = onnx_runtime_ir::dequantize_packed::Metadata::from_node(n).ok()?;
+        let &[columns, depth] = meta.shape() else {
+            return None;
+        };
+        if meta.format() != onnx_runtime_ir::dequantize_packed::Format::Q8_0
+            || meta.dtype() != DataType::Float32
+            || depth / 32 <= crate::packed_matmul::BLOCKS_PER_PARTIAL
+        {
+            return None;
+        }
+        let [Some(x), Some(w)] = n.inputs.as_slice() else {
+            return None;
+        };
+        if graph.value(*w).dtype != DataType::Uint8 {
+            return None;
+        }
+        Some((*x, *w, columns, depth))
+    };
+    for (swish_slot, swish_val, up_slot, up_val) in [(0, *a, 1, *b), (1, *b, 0, *a)] {
+        if !private(swish_val, mul.id, swish_slot) || !private(up_val, mul.id, up_slot) {
+            continue;
+        }
+        let Some(swish) = producer(swish_val) else {
+            continue;
+        };
+        if skipped.contains(&swish.id)
+            || !swish.is_default_domain()
+            || swish.op_type != "Swish"
+            || !swish.overload.is_empty()
+            || swish.has_runtime_artifact()
+            || crate::elementwise::swish_alpha(swish, graph.effective_opset(swish).unwrap_or(0))
+                != Some(1.0)
+        {
+            continue;
+        }
+        let [Some(gate_val)] = swish.inputs.as_slice() else {
+            continue;
+        };
+        if !private(*gate_val, swish.id, 0) {
+            continue;
+        }
+        let (Some(gate_proj), Some(up_proj)) = (producer(*gate_val), producer(up_val)) else {
+            continue;
+        };
+        let (Some((gx, gw, gn, gk)), Some((ux, uw, un, uk))) =
+            (is_q8_proj(gate_proj), is_q8_proj(up_proj))
+        else {
+            continue;
+        };
+        if gx != ux || gn != un || gk != uk || gate_proj.id == up_proj.id {
+            continue;
+        }
+        let in_shape = logical_shape(graph, gx).ok()?;
+        let out_shape = logical_shape(graph, *output).ok()?;
+        let (&depth, prefix) = in_shape.split_last()?;
+        let (&cols, out_prefix) = out_shape.split_last()?;
+        let rows = onnx_runtime_ir::checked_numel(prefix)?;
+        if depth != gk || cols != gn || prefix != out_prefix || rows == 0 || rows > 8 {
+            continue;
+        }
+        return Some(Q8SwiGluPair {
+            activation: gx,
+            gate_weights: gw,
+            up_weights: uw,
+            output: *output,
+            gate_proj: gate_proj.id,
+            up_proj: up_proj.id,
+            swish: swish.id,
+        });
+    }
+    None
+}
+
+struct FusedRecurrentGatePlan {
+    decay_source: Option<ValueId>,
+    decay_offset: i32,
+    decay_transpose: Option<[i32; 2]>,
+    decay_params: Option<(ValueId, ValueId)>,
+    beta_source: Option<ValueId>,
+    beta_offset: i32,
+    beta_transpose: Option<[i32; 2]>,
+    beta_sigmoid: bool,
+    skipped: Vec<NodeId>,
+}
+
+fn match_recurrent_gates(
+    graph: &Graph,
+    recurrence: &Node,
+    already_skipped: &std::collections::HashSet<NodeId>,
+) -> Option<FusedRecurrentGatePlan> {
+    let opset = graph.effective_opset(recurrence).unwrap_or(0);
+    let spec = crate::linear_attention::Spec::parse(recurrence, opset).ok()?;
+    let q = recurrence.inputs.first().copied().flatten()?;
+    let [1, 1, _] = *logical_shape(graph, q).ok()?.as_slice() else {
+        return None;
+    };
+    let heads = spec.scalar_gate_heads(4)?;
+    if spec.scalar_gate_heads(5) != Some(heads) || heads % 4 != 0 {
+        return None;
+    }
+    let producer = |id| graph.value(id).producer.and_then(|nid| graph.try_node(nid));
+    let private_to = |id: ValueId, consumer: NodeId, slot: u32| {
+        !graph.outputs.contains(&id)
+            && !graph.value(id).is_graph_input
+            && graph.uses(id).as_slice() == [(consumer, slot)]
+    };
+    let plain = |n: &Node, op: &str| {
+        !already_skipped.contains(&n.id)
+            && n.is_default_domain()
+            && n.op_type == op
+            && n.overload.is_empty()
+            && !n.has_runtime_artifact()
+    };
+    // Strip optional head-order Reshape -> Transpose -> Reshape wrapping a [1, 1, heads] gate.
+    let strip_order = |mut val: ValueId,
+                       consumer: NodeId,
+                       slot: u32,
+                       skipped: &mut Vec<NodeId>|
+     -> (ValueId, Option<[i32; 2]>, NodeId, u32) {
+        if !private_to(val, consumer, slot) {
+            return (val, None, consumer, slot);
+        }
+        let Some(r2) = producer(val) else {
+            return (val, None, consumer, slot);
+        };
+        if plain(r2, "Reshape")
+            && let [Some(t_out), Some(_)] = r2.inputs.as_slice()
+            && private_to(*t_out, r2.id, 0)
+            && let Some(tr) = producer(*t_out)
+            && plain(tr, "Transpose")
+            && let [Some(r1_out)] = tr.inputs.as_slice()
+            && private_to(*r1_out, tr.id, 0)
+            && let Some(r1) = producer(*r1_out)
+            && plain(r1, "Reshape")
+            && let [Some(src), Some(_)] = r1.inputs.as_slice()
+            && logical_shape(graph, *src).ok().as_deref() == Some(&[1, 1, heads])
+        {
+            let perm = tr.attr("perm").and_then(|a| a.as_ints());
+            let gc = match (logical_shape(graph, *r1_out).ok().as_deref(), perm) {
+                (Some(&[1, 1, groups, channels, 1]), Some(&[0, 1, 3, 2, 4])) => {
+                    Some((groups, channels))
+                }
+                (Some(&[1, 1, groups, channels]), Some(&[0, 1, 3, 2])) => Some((groups, channels)),
+                _ => None,
+            };
+            if let Some((groups, channels)) = gc
+                && groups > 1
+                && channels > 1
+                && groups * channels == heads
+            {
+                skipped.extend([r2.id, tr.id, r1.id]);
+                val = *src;
+                return (val, Some([groups as i32, channels as i32]), r1.id, 0);
+            }
+        }
+        (val, None, consumer, slot)
+    };
+    // Optionally unwrap Slice(src, start, end, axis=-1) returning (src, start_offset).
+    let unwrap_slice =
+        |val: ValueId, consumer: NodeId, slot: u32, skipped: &mut Vec<NodeId>| -> (ValueId, i32) {
+            if !private_to(val, consumer, slot) {
+                return (val, 0);
+            }
+            let Some(sl) = producer(val) else {
+                return (val, 0);
+            };
+            if !plain(sl, "Slice") {
+                return (val, 0);
+            }
+            let Some(src) = sl.inputs.first().copied().flatten() else {
+                return (val, 0);
+            };
+            let (Ok(starts), Ok(ends), Ok(axes)) = (
+                constant_i64(graph, sl, 1),
+                constant_i64(graph, sl, 2),
+                constant_i64(graph, sl, 3),
+            ) else {
+                return (val, 0);
+            };
+            if sl.inputs.get(4).is_some_and(Option::is_some)
+                && constant_i64(graph, sl, 4).ok().as_deref() != Some(&[1])
+            {
+                return (val, 0);
+            }
+            if let ([start], [end], [axis]) = (starts.as_slice(), ends.as_slice(), axes.as_slice())
+                && (*axis == -1 || *axis == 2)
+                && *start >= 0
+                && *end - *start == heads as i64
+                && let Ok(src_shape) = logical_shape(graph, src)
+                && src_shape.len() == 3
+                && src_shape[0] == 1
+                && src_shape[1] == 1
+                && src_shape[2] >= *end as usize
+                && graph.value(src).dtype == DataType::Float32
+            {
+                skipped.push(sl.id);
+                return (src, *start as i32);
+            }
+            (val, 0)
+        };
+
+    let mut skipped = Vec::new();
+    let mut decay_source = None;
+    let mut decay_offset = 0;
+    let mut decay_transpose = None;
+    let mut decay_params = None;
+    if let Some(decay_val) = recurrence.inputs.get(4).copied().flatten() {
+        let mut d_skipped = Vec::new();
+        let (d_val, d_tr, d_cons, d_slot) =
+            strip_order(decay_val, recurrence.id, 4, &mut d_skipped);
+        if private_to(d_val, d_cons, d_slot)
+            && let Some(mul) = producer(d_val)
+            && plain(mul, "Mul")
+            && mul.attributes.is_empty()
+            && let [Some(ma), Some(mb)] = mul.inputs.as_slice()
+        {
+            for (sp_slot, sp_val, mult_val) in [(0u32, *ma, *mb), (1u32, *mb, *ma)] {
+                if !private_to(sp_val, mul.id, sp_slot)
+                    || logical_shape(graph, mult_val).ok().as_deref() != Some(&[heads])
+                    || graph.value(mult_val).dtype != DataType::Float32
+                {
+                    continue;
+                }
+                let Some(sp) = producer(sp_val) else {
+                    continue;
+                };
+                if !plain(sp, "Softplus") || !sp.attributes.is_empty() {
+                    continue;
+                }
+                let [Some(add_val)] = sp.inputs.as_slice() else {
+                    continue;
+                };
+                if !private_to(*add_val, sp.id, 0) {
+                    continue;
+                }
+                let Some(add) = producer(*add_val) else {
+                    continue;
+                };
+                if !plain(add, "Add") || !add.attributes.is_empty() {
+                    continue;
+                }
+                let [Some(aa), Some(ab)] = add.inputs.as_slice() else {
+                    continue;
+                };
+                for (a_slot, a_val, dt_val) in [(0u32, *aa, *ab), (1u32, *ab, *aa)] {
+                    if logical_shape(graph, dt_val).ok().as_deref() != Some(&[heads])
+                        || logical_shape(graph, a_val).ok().as_deref() != Some(&[1, 1, heads])
+                        || graph.value(dt_val).dtype != DataType::Float32
+                        || graph.value(a_val).dtype != DataType::Float32
+                    {
+                        continue;
+                    }
+                    d_skipped.extend([mul.id, sp.id, add.id]);
+                    let (src, off) = unwrap_slice(a_val, add.id, a_slot, &mut d_skipped);
+                    decay_source = Some(src);
+                    decay_offset = off;
+                    decay_transpose = d_tr;
+                    decay_params = Some((dt_val, mult_val));
+                    skipped.extend(d_skipped.iter().copied());
+                    break;
+                }
+                if decay_source.is_some() {
+                    break;
+                }
+            }
+        }
+    }
+
+    let mut beta_source = None;
+    let mut beta_offset = 0;
+    let mut beta_transpose = None;
+    let mut beta_sigmoid = false;
+    if let Some(beta_val) = recurrence.inputs.get(5).copied().flatten() {
+        let mut b_skipped = Vec::new();
+        let (b_val, b_tr, b_cons, b_slot) = strip_order(beta_val, recurrence.id, 5, &mut b_skipped);
+        if private_to(b_val, b_cons, b_slot)
+            && let Some(sig) = producer(b_val)
+            && plain(sig, "Sigmoid")
+            && sig.attributes.is_empty()
+            && let [Some(raw_b)] = sig.inputs.as_slice()
+            && logical_shape(graph, *raw_b).ok().as_deref() == Some(&[1, 1, heads])
+            && graph.value(*raw_b).dtype == DataType::Float32
+        {
+            b_skipped.push(sig.id);
+            let (src, off) = unwrap_slice(*raw_b, sig.id, 0, &mut b_skipped);
+            beta_source = Some(src);
+            beta_offset = off;
+            beta_transpose = b_tr;
+            beta_sigmoid = true;
+            skipped.extend(b_skipped);
+        }
+    }
+
+    if decay_source.is_none() && !beta_sigmoid {
+        return None;
+    }
+    Some(FusedRecurrentGatePlan {
+        decay_source,
+        decay_offset,
+        decay_transpose,
+        decay_params,
+        beta_source,
+        beta_offset,
+        beta_transpose,
+        beta_sigmoid,
+        skipped,
+    })
+}
+
+struct Q8ScalarGate {
+    activation: ValueId,
+    weights: ValueId,
+    gate_scalar: ValueId,
+    output: ValueId,
+    proj: NodeId,
+}
+
+fn match_q8_scalar_gate(
+    graph: &Graph,
+    mul: &Node,
+    skipped: &std::collections::HashSet<NodeId>,
+) -> Option<Q8ScalarGate> {
+    if !mul.is_default_domain()
+        || mul.op_type != "Mul"
+        || !mul.overload.is_empty()
+        || mul.has_runtime_artifact()
+        || !mul.attributes.is_empty()
+    {
+        return None;
+    }
+    let ([Some(a), Some(b)], [Some(output)]) = (mul.inputs.as_slice(), mul.outputs.as_slice())
+    else {
+        return None;
+    };
+    let producer = |id| graph.value(id).producer.and_then(|nid| graph.try_node(nid));
+    let private = |id, consumer, slot| {
+        !graph.outputs.contains(&id)
+            && !graph.value(id).is_graph_input
+            && graph.uses(id).as_slice() == [(consumer, slot)]
+    };
+    let out_shape = logical_shape(graph, *output).ok()?;
+    let (&cols, out_prefix) = out_shape.split_last()?;
+    let rows = onnx_runtime_ir::checked_numel(out_prefix)?;
+    if rows == 0 || rows > 8 {
+        return None;
+    }
+    for (proj_slot, proj_val, gate_val) in [(0, *a, *b), (1, *b, *a)] {
+        if !private(proj_val, mul.id, proj_slot) {
+            continue;
+        }
+        let Some(proj) = producer(proj_val) else {
+            continue;
+        };
+        if skipped.contains(&proj.id)
+            || proj.domain != onnx_runtime_ir::RUNTIME_DOMAIN
+            || proj.op_type != onnx_runtime_ir::packed_matmul::OP
+            || proj.version != Some(1)
+        {
+            continue;
+        }
+        let meta = onnx_runtime_ir::dequantize_packed::Metadata::from_node(proj).ok()?;
+        let &[n, k] = meta.shape() else {
+            continue;
+        };
+        if meta.format() != onnx_runtime_ir::dequantize_packed::Format::Q8_0
+            || meta.dtype() != DataType::Float32
+            || k / 32 <= crate::packed_matmul::BLOCKS_PER_PARTIAL
+            || n != cols
+        {
+            continue;
+        }
+        let [Some(x), Some(w)] = proj.inputs.as_slice() else {
+            continue;
+        };
+        if graph.value(*w).dtype != DataType::Uint8
+            || graph.value(gate_val).dtype != DataType::Float32
+        {
+            continue;
+        }
+        let in_shape = logical_shape(graph, *x).ok()?;
+        let gate_shape = logical_shape(graph, gate_val).ok()?;
+        let Some((&depth, in_prefix)) = in_shape.split_last() else {
+            continue;
+        };
+        let Some((&1, gate_prefix)) = gate_shape.split_last() else {
+            continue;
+        };
+        if depth != k || in_prefix != out_prefix || gate_prefix != out_prefix {
+            continue;
+        }
+        return Some(Q8ScalarGate {
+            activation: *x,
+            weights: *w,
+            gate_scalar: gate_val,
+            output: *output,
+            proj: proj.id,
+        });
+    }
+    None
+}
+
 #[allow(clippy::type_complexity)]
 fn permuted_sigmoid_gate(
     graph: &Graph,
@@ -4789,15 +5358,40 @@ fn emit(
         ("Swish", [x]) => {
             let alpha = crate::elementwise::swish_alpha(node, version)
                 .ok_or_else(|| unsupported(node, "invalid Swish signature or alpha"))?;
-            let scaled = if alpha == 1. {
-                x.clone()
+            let alpha_bits = alpha.to_bits();
+            let scale_expr = if alpha == 1.0 {
+                "float4 s = v;".to_owned()
             } else {
-                let scale =
-                    builder.constant(Tensor::new([1; 4], Scalar::F32)?, &alpha.to_le_bytes())?;
-                builder.binary(Binary::Mul, x, &scale)?
+                format!("float4 s = v * ucl::Reinterpret<uint, float>({alpha_bits}u);")
             };
-            let gate = builder.unary(Unary::Sigmoid, &scaled)?;
-            builder.binary(Binary::Mul, x, &gate)
+            let source = format!(
+                r#"
+MAIN_FUNCTION($0) {{
+  int linear_x = ucl::GetGlobalId<0>();
+  int y = ucl::GetGlobalId<1>();
+  int slice = ucl::GetGlobalId<2>();
+  int b = linear_x / args.output.Width();
+  int x = linear_x % args.output.Width();
+  if (b >= args.output.Batch() || y >= args.output.Height() || slice >= args.output.Slices()) return;
+  float4 v = args.input.Read(x, y, slice, b);
+  {scale_expr}
+  float4 e = exp(-abs(s));
+  float4 gate = select(e / (1.0f + e), 1.0f / (1.0f + e), s >= 0.0f);
+  args.output.Write(v * gate, x, y, slice, b);
+}}
+"#
+            );
+            // SAFETY: elementwise single-dispatch Swish reads and writes the same checked geometry.
+            let result = unsafe {
+                builder.shader(
+                    &source,
+                    &[(c"input", x)],
+                    &[(c"output", tensor(graph, output)?)],
+                    None,
+                    None,
+                )
+            }?;
+            Ok(result[0].clone())
         }
         ("Relu" | "Softplus" | "Cos" | "Sin", [x])
             if attributes.is_empty()
