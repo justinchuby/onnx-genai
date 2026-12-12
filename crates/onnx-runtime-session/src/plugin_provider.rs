@@ -220,6 +220,37 @@ fn artifact_kernel(
 }
 
 impl PluginExecutionProvider {
+    /// Submit the complete session partition with Host seeds or previously
+    /// completed resident bindings, in session input order. Outputs are returned
+    /// in session output order only after the plugin's completion fence.
+    ///
+    /// This does not publish logical state or mutate caller-owned bindings. A
+    /// state owner can keep its previous bindings until it commits the outputs.
+    pub fn run_resident_partition(
+        &self,
+        session: &crate::InferenceSession,
+        inputs: Vec<onnx_runtime_ep_api::abi::PluginDeviceInput<'_>>,
+    ) -> onnx_runtime_ep_api::Result<Vec<onnx_runtime_ep_api::abi::PluginDeviceTensor>> {
+        let error = |message: &str| EpError::KernelFailed(message.into());
+        if !matches!(self.identity.profile, PluginProfile::TrustedDevice { .. }) {
+            return Err(error("resident partition execution requires an explicitly trusted Device plugin"));
+        }
+        let graph = session.graph();
+        let mut nodes = graph.nodes.values();
+        let node = nodes.next().filter(|node| is_plugin_fused(node)).ok_or_else(|| {
+            error("resident partition execution requires a session lowered to one complete plugin partition")
+        })?;
+        if nodes.next().is_some()
+            || !node.inputs.iter().copied().eq(graph.inputs.iter().copied().map(Some))
+            || !node.outputs.iter().copied().eq(graph.outputs.iter().copied().map(Some))
+        {
+            return Err(error("resident partition boundary does not match the complete session input/output order; compile a standalone partition with matching ports"));
+        }
+        let kernel = artifact_kernel(node, &self.identity)?;
+        kernel.require_stateless_semantic_inventory()?;
+        kernel.execute_to_device_outputs(inputs)
+    }
+
     /// Create a plugin bridge. Names come from `ep_compat` metadata; the bridge
     /// itself does not special-case vendor/provider spellings.
     pub fn new(
@@ -1431,9 +1462,8 @@ mod domain_tests {
             let x = graph.create_named_value("x", DataType::Float32, static_shape([extent]));
             let y = graph.create_named_value("y", DataType::Float32, static_shape([extent]));
             let z = graph.create_named_value("z", DataType::Float32, static_shape([extent]));
-            graph.inputs = vec![x];
-            graph.outputs = vec![z];
-            graph.value_mut(z).is_graph_output = true;
+            graph.add_input(x);
+            graph.add_output(z);
             graph.insert_node(Node::new(NodeId(0), "Relu", vec![Some(x)], vec![y]));
             graph.insert_node(Node::new(NodeId(1), "Relu", vec![Some(y)], vec![z]));
             graph
@@ -1556,6 +1586,55 @@ mod domain_tests {
                 .execute(&[view(&x), view(&y)], &mut [output])
                 .unwrap();
             assert_eq!(result, expected);
+        }
+
+        use onnx_runtime_ep_api::abi::PluginDeviceInput;
+        let resident_provider = || {
+            // SAFETY: the fixture completes all work in Flush and retains no
+            // invocation pointers after the stream is released.
+            unsafe {
+                PluginExecutionProvider::new_trusted_device(
+                    library.clone(),
+                    Some("resident".into()),
+                    "fixture",
+                    "custom:42",
+                    cpu.clone(),
+                    Default::default(),
+                    true,
+                )
+            }
+            .map(Arc::new)
+            .unwrap()
+        };
+        let provider = resident_provider();
+        let mut resident_graph = graph(1);
+        resident_graph.opset_imports.insert(String::new(), 13);
+        let session = crate::InferenceSession::builder()
+            .model_graph(
+                resident_graph,
+                Arc::new(onnx_runtime_loader::WeightStore::new()),
+            )
+            .device(crate::DevicePreference::Cpu)
+            .execution_provider(provider.clone())
+            .build()
+            .unwrap();
+        let seed = 7_f32.to_ne_bytes();
+        assert!(
+            resident_provider()
+                .run_resident_partition(&session, vec![PluginDeviceInput::Host(&seed)])
+                .err()
+                .unwrap()
+                .to_string()
+                .contains("different provider instance")
+        );
+        let outputs = provider
+            .run_resident_partition(&session, vec![PluginDeviceInput::Host(&seed)])
+            .unwrap();
+        for _ in 0..2 {
+            let next = provider
+                .run_resident_partition(&session, vec![PluginDeviceInput::Resident(&outputs[0])])
+                .unwrap();
+            assert_eq!(next.len(), 1);
         }
         drop(kernel);
 
