@@ -2600,7 +2600,6 @@ dependencies = [
  "onnx-genai-metadata",
  "onnx-genai-model-io",
  "onnx-genai-server",
- "onnx-runtime-ep-cuda",
  "pyo3",
  "serde_json",
  "tempfile",

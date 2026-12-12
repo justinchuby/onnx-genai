@@ -50,30 +50,26 @@ native-backend = ["onnx-genai-server/native-backend"]
 # Native CUDA path: our hand-written CUDA EP (`onnx-runtime-ep-cuda`) and the
 # native backend that reaches it. A strict superset of `ort-cuda`. This is the
 # feature to use when measuring our own kernels.
-native-cuda = ["native-backend", "onnx-genai-server/native-cuda", "dep:onnx-runtime-ep-cuda"]
+native-cuda = ["native-backend", "onnx-genai-server/native-cuda", "onnx-genai-engine/native-cuda"]
 cuda-12060 = [
     "onnx-genai/cuda-12060",
     "onnx-genai-engine/cuda-12060",
     "onnx-genai-server/cuda-12060",
-    "onnx-runtime-ep-cuda?/cuda-12060",
 ]
 cuda-12080 = [
     "onnx-genai/cuda-12080",
     "onnx-genai-engine/cuda-12080",
     "onnx-genai-server/cuda-12080",
-    "onnx-runtime-ep-cuda?/cuda-12080",
 ]
 cuda-12090 = [
     "onnx-genai/cuda-12090",
     "onnx-genai-engine/cuda-12090",
     "onnx-genai-server/cuda-12090",
-    "onnx-runtime-ep-cuda?/cuda-12090",
 ]
 cuda-13000 = [
     "onnx-genai/cuda-13000",
     "onnx-genai-engine/cuda-13000",
     "onnx-genai-server/cuda-13000",
-    "onnx-runtime-ep-cuda?/cuda-13000",
 ]
 
 [dependencies]
@@ -82,7 +78,6 @@ onnx-genai = { path = "../onnx-genai", version = "=0.1.0-dev.6", default-feature
 serde_json = { workspace = true }
 onnx-genai-engine = { path = "../onnx-genai-engine", version = "=0.1.0-dev.6", default-features = false }
 onnx-genai-server = { path = "../onnx-genai-server", version = "=0.1.0-dev.6", default-features = false }
-onnx-runtime-ep-cuda = { path = "../onnx-runtime-ep-cuda", version = "=0.1.0-dev.6", optional = true, default-features = false }
 clap = { workspace = true }
 ctrlc = { workspace = true }
 anyhow = { workspace = true }
