@@ -614,7 +614,7 @@ mod tests {
     #[test]
     #[ignore = "requires the MLX completion-test-probe image and real Metal"]
     fn mlx_runtime_prefix_profile_reuses_one_host_boundary_kernel() {
-        check_runtime_prefix_profile(false);
+        check_runtime_prefix_profile(false, false);
     }
 
     #[test]
@@ -625,10 +625,18 @@ mod tests {
             Ok("1"),
             "enable the real device allocator for the registered append producers"
         );
-        check_runtime_prefix_profile(true);
+        check_runtime_prefix_profile(true, false);
     }
 
-    fn check_runtime_prefix_profile(run_owned: bool) {
+    #[test]
+    #[ignore = "requires the MLX completion-test-probe image and real Metal; run once per Device mode"]
+    fn mlx_prefix_reader_exceptional_profile() {
+        let mode = std::env::var("ONNXRUNTIME_EP_MLX_DEVICE_TENSORS").unwrap();
+        assert!(matches!(mode.as_str(), "0" | "1"));
+        check_runtime_prefix_profile(mode == "1", true);
+    }
+
+    fn check_runtime_prefix_profile(run_owned: bool, exceptional: bool) {
         use crate::{DevicePtr, DevicePtrMut, Kernel, TensorMut, TensorView};
         use onnx_runtime_ir::{DeviceId, Dim, TensorData, WeightRef};
 
@@ -636,12 +644,55 @@ mod tests {
         const CAPACITY: usize = 4;
         const DIRECT_CAPACITY: usize = 5;
         const DIRECT_SCALE: f32 = 0.375;
+        type Case = (
+            &'static str,
+            f32,
+            u16,
+            (u16, u16),
+            [u8; DIRECT_CAPACITY],
+            f32,
+        );
+        fn cases() -> impl Iterator<Item = Case> {
+            use std::f32::{INFINITY as INF, NAN};
+            [
+                ("K +Inf", INF, 0x7c00, (0x4000, 0x4400), [NAN, NAN]),
+                ("K -Inf", -INF, 0xfc00, (0x4000, 0x4400), [2.0, 0.0]),
+                ("K NaN", NAN, 0x7e00, (0x4000, 0x4400), [NAN, NAN]),
+                ("V +Inf", 0.0, 0, (0x7c00, 0x7c00), [INF, INF]),
+                ("V -Inf", 0.0, 0, (0xfc00, 0xfc00), [-INF, -INF]),
+                ("V NaN", 0.0, 0, (0x7e00, 0x7e00), [NAN, NAN]),
+                ("K -Inf + V NaN", -INF, 0xfc00, (0x7e00, 0x7e00), [NAN, NAN]),
+                (
+                    "K -Inf + V +Inf",
+                    -INF,
+                    0xfc00,
+                    (0x7c00, 0x7c00),
+                    [NAN, NAN],
+                ),
+                ("K overflow", 70_000.0, 0x7c00, (0x4000, 0x4400), [NAN, NAN]),
+            ]
+            .into_iter()
+            .flat_map(|(name, key, key_bits, value, [both, only_special])| {
+                [
+                    ([1, 1, 0, 0, 0], both),
+                    ([1, 0, 0, 0, 0], 2.0),
+                    ([0, 1, 0, 0, 0], only_special),
+                    ([0, 0, 0, 0, 0], 0.0),
+                ]
+                .into_iter()
+                .map(move |(mask, expected)| (name, key, key_bits, value, mask, expected))
+            })
+        }
         let path = std::env::var_os("NXRT_MLX_PLUGIN_PATH").expect("set the proof image path");
         let library = unsafe { PluginLibrary::open(Path::new(&path)).unwrap() };
         let mut graph = Graph::new();
         graph.opset_imports.insert(String::new(), 25);
-        let heads = if run_owned { 2 } else { 1 };
-        let capacity = if run_owned { DIRECT_CAPACITY } else { CAPACITY };
+        let heads = if run_owned || exceptional { 2 } else { 1 };
+        let capacity = if run_owned || exceptional {
+            DIRECT_CAPACITY
+        } else {
+            CAPACITY
+        };
         let q_shape = [1, 2 * heads, 1, WIDTH];
         let kv_shape = [1, heads, capacity, WIDTH];
         let mask_shape = [1, 1, 1, capacity];
@@ -719,7 +770,11 @@ mod tests {
             .insert("softmax_precision".into(), Attribute::Int(1));
         attention.attributes.insert(
             "scale".into(),
-            Attribute::Float(if run_owned { DIRECT_SCALE } else { 1.0 }),
+            Attribute::Float(if run_owned || exceptional {
+                DIRECT_SCALE
+            } else {
+                1.0
+            }),
         );
         graph.insert_node(attention);
         graph.validate().unwrap();
@@ -743,7 +798,7 @@ mod tests {
             // complete claim's first-use order, not the Host control's order.
             uint8.set_inputs(vec![k, end, v, visibility, q]);
             split_uint8.set_inputs(vec![k, end, v, visibility, split_end, q]);
-            check_scoped_owned_read(&path, &uint8, &split_uint8);
+            check_scoped_owned_read(&path, &uint8, &split_uint8, exceptional);
             return;
         }
 
@@ -758,6 +813,68 @@ mod tests {
             )
             .unwrap()
         };
+        if exceptional {
+            let (claim, kernel) = compile(&uint8);
+            assert_eq!(claim.node_ids.len(), 7);
+            let [_, _, k, v, visibility] = runtime_inputs[..] else {
+                unreachable!()
+            };
+            let output_strides = [4 * WIDTH as i64, WIDTH as i64, WIDTH as i64, 1];
+            let kv_stride = (DIRECT_CAPACITY * WIDTH) as i64;
+            let kv_strides = [2 * kv_stride, kv_stride, WIDTH as i64, 1];
+            let q_data = [0.25f32; 4 * WIDTH];
+            let live = 2i64;
+            for (name, _, key_bits, val, mask, expected) in cases() {
+                let mut kb = [0u16; 2 * DIRECT_CAPACITY * WIDTH];
+                let mut vb = kb;
+                for head in 0..2 {
+                    let offset = head * DIRECT_CAPACITY * WIDTH;
+                    kb[offset + WIDTH..offset + 2 * WIDTH].fill(key_bits);
+                    vb[offset..offset + WIDTH].fill(0x4000);
+                    vb[offset + WIDTH..offset + 2 * WIDTH].fill(val.1);
+                }
+                let views = [
+                    view(&uint8, q, q_data.as_ptr().cast(), &q_shape, &output_strides),
+                    view(&uint8, end, (&raw const live).cast(), &[1], &[1]),
+                    view(&uint8, k, kb.as_ptr().cast(), &kv_shape, &kv_strides),
+                    view(&uint8, v, vb.as_ptr().cast(), &kv_shape, &kv_strides),
+                    view(
+                        &uint8,
+                        visibility,
+                        mask.as_ptr().cast(),
+                        &mask_shape,
+                        &[5, 5, 5, 1],
+                    ),
+                ];
+                let inputs = claim
+                    .input_values
+                    .iter()
+                    .map(|id| views.iter().find(|(port, _)| port == id).unwrap().1)
+                    .collect::<Vec<_>>();
+                let mut result = [91.0f32; 4 * WIDTH];
+                kernel
+                    .execute(
+                        &inputs,
+                        &mut [TensorMut::new(
+                            DevicePtrMut(result.as_mut_ptr().cast()),
+                            DataType::Float32,
+                            &q_shape,
+                            &output_strides,
+                            DeviceId::cpu(),
+                        )],
+                    )
+                    .unwrap();
+                assert!(
+                    result
+                        .iter()
+                        .all(|&lane| lane == expected || (lane.is_nan() && expected.is_nan())),
+                    "eager {name} mask {:?}: expected {expected}, got {:?}",
+                    &mask[..2],
+                    &result[..4]
+                );
+            }
+            return;
+        }
         let (claim, kernel) = compile(&graph);
         assert_eq!(claim.node_ids.len(), 7);
         let check = |kernel: &PluginCompiledKernel| {
@@ -840,6 +957,7 @@ mod tests {
             path: &std::ffi::OsStr,
             reader_graph: &Graph,
             split_bounds: &Graph,
+            exceptional: bool,
         ) {
             use crate::{CapacityRange, resources::ExecutionResources};
             use onnx_genai_ort_sys::{OrtKernelContext, OrtNodeComputeInfo};
@@ -902,9 +1020,12 @@ mod tests {
             let baseline = books.used(Tier::Host);
             let resources = Arc::new(ExecutionResources::new(domain, vec![scope]).unwrap());
             let (static_reader, _) = attention_reader(&library, [HEADS, 1, WIDTH]);
-            let mut pair = Prefix::compile(&append, &[&static_reader], 1, &library, host)
-                .unwrap()
-                .expect("open the funded mixed producer pair");
+            let open = || {
+                Prefix::compile(&append, &[&static_reader], 1, &library, Arc::clone(&host))
+                    .unwrap()
+                    .expect("open the funded mixed producer pair")
+            };
+            let mut pair = open();
             assert!(fp16_fixture_same_device(
                 &pair.readers[0].shared,
                 &reader.shared
@@ -914,25 +1035,28 @@ mod tests {
             assert_eq!(unsafe { seal(pair.pair, invalid.shared.info) }, 0);
             assert_eq!(unsafe { seal(pair.pair, reader.shared.info) }, 1);
             let query: [f32; OUTPUT] = std::array::from_fn(|i| {
-                if matches!(i % WIDTH, 0 | 1 | 33 | 127) {
+                if exceptional {
+                    0.25
+                } else if matches!(i % WIDTH, 0 | 1 | 33 | 127) {
                     (i / WIDTH + 1) as f32 * if i % WIDTH == 33 { -0.5 } else { 0.25 }
                 } else {
                     0.0
                 }
             });
             let mut output = [91.0f32; OUTPUT];
-            let invoke = |pair: &mut Prefix,
-                          kernel: &PluginCompiledKernel,
-                          mask: &[u8],
-                          output: &mut [f32; OUTPUT],
-                          lose_join| {
+            let invoke_query = |pair: &mut Prefix,
+                                kernel: &PluginCompiledKernel,
+                                query: &[f32; OUTPUT],
+                                mask: &[u8],
+                                output: &mut [f32; OUTPUT],
+                                lose_join| {
                 let mut context = super::super::HostKernelContext::resource_only(
                     &resources,
                     &reader.shared.runtime.lib,
                 );
                 let request = Request {
                     query: query.as_ptr().cast(),
-                    query_bytes: size_of_val(&query),
+                    query_bytes: size_of_val(query),
                     mask: mask.as_ptr(),
                     mask_bytes: mask.len(),
                     output: output.as_mut_ptr().cast(),
@@ -956,6 +1080,64 @@ mod tests {
                 }
                 status
             };
+            let invoke = |pair: &mut Prefix,
+                          kernel: &PluginCompiledKernel,
+                          mask: &[u8],
+                          output: &mut [f32; OUTPUT],
+                          lose_join| {
+                invoke_query(pair, kernel, &query, mask, output, lose_join)
+            };
+            if exceptional {
+                assert!(pair.committed_rows().is_ok());
+                drop(pair);
+                for (name, special_key, _, special_value, mask, _) in cases() {
+                    let mut pair = open();
+                    assert_eq!(unsafe { seal(pair.pair, reader.shared.info) }, 1);
+                    let position = pair.graph.plan.position;
+                    let [key, value] = pair.graph.plan.sources;
+                    let key_bytes = 0.0f32.to_ne_bytes().repeat(HEADS * WIDTH);
+                    let value_bytes = 0x3c00u16.to_ne_bytes().repeat(HEADS * WIDTH);
+                    assert!(
+                        pair.append((position, &[0]), [(key, &key_bytes), (value, &value_bytes)])
+                            .unwrap()
+                    );
+                    assert_eq!(
+                        invoke(&mut pair, &reader, &[1, 0, 0, 0, 0], &mut output, false),
+                        1
+                    );
+                    let bad_key = special_key.to_ne_bytes().repeat(HEADS * WIDTH);
+                    let bad_value = special_value.0.to_ne_bytes().repeat(HEADS * WIDTH);
+                    assert!(
+                        !pair
+                            .append((position, &[1]), [(key, &bad_key), (value, &bad_value)])
+                            .unwrap(),
+                        "{name} must be declined before committing FP16 history"
+                    );
+                    assert_eq!(pair.committed_rows().unwrap(), 1);
+                    output.fill(91.0);
+                    assert_eq!(invoke(&mut pair, &reader, &mask, &mut output, false), 0);
+                    assert_eq!(output, [91.0; OUTPUT]);
+                    assert!(
+                        pair.append((position, &[1]), [(key, &key_bytes), (value, &value_bytes)])
+                            .unwrap()
+                    );
+                    for rejected in [f32::MAX, f32::INFINITY, f32::NEG_INFINITY, f32::NAN] {
+                        let mut bad_query = query;
+                        bad_query[0] = rejected;
+                        assert_eq!(
+                            invoke_query(&mut pair, &reader, &bad_query, &mask, &mut output, false),
+                            0
+                        );
+                        assert_eq!(output, [91.0; OUTPUT]);
+                    }
+                    assert_eq!(invoke(&mut pair, &reader, &mask, &mut output, false), 1);
+                    assert_eq!(
+                        output,
+                        [if mask[..2].contains(&1) { 2.0 } else { 0.0 }; OUTPUT]
+                    );
+                }
+                return;
+            }
             assert_eq!(
                 invoke(
                     &mut pair,

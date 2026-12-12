@@ -335,6 +335,10 @@ The direct proof binds the exact strided FP16 K/V views to one Metal
 primitive, with register-local widening instead of whole-prefix Casts.
 An independent scaled GQA reference checks finite results at successive
 committed rows, including sparse and all-masked Bool visibility.
+The separate eager Slice/Cast/Attention control exercises exceptional values.
+The direct fixture declines nonfinite completed FP16 producer rows before
+either append, and rejects queries that cannot guarantee finite dot/scale
+arithmetic before submitting the read. It does not scan committed history.
 Native lends a resource-only context for the funded Step arena and retains
 the actual arena owner alongside the pair on an unknown receipt. The
 prototype neither changes SDK v2 nor admits this route into a decoder.
