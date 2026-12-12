@@ -62,7 +62,7 @@ fn scoped_native_host_inputs<'input>(
 }
 
 #[cfg(target_os = "macos")]
-fn retained_cache_alignment() -> anyhow::Result<usize> {
+pub(super) fn retained_cache_alignment() -> anyhow::Result<usize> {
     // SAFETY: this sysconf query takes no pointer arguments.
     usize::try_from(unsafe { libc::sysconf(libc::_SC_PAGESIZE) })
         .context("query page alignment for the fixed Host KV allocation")
