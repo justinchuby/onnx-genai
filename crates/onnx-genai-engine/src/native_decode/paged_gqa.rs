@@ -87,6 +87,8 @@ impl CompactGqaBinding {
         }).collect()
     }
 
+    /// Compact every declared sliding group or leave the source unchanged.
+    /// Explicit full-attention groups retain their original graph and dense state.
     pub(super) fn lower_admitted_compact_gqa(
         source: &Graph,
         abi: &onnx_genai_metadata::DecoderAbi,
@@ -118,10 +120,17 @@ impl CompactGqaBinding {
         if abi.kv_ownership != Some(KvOwnership::Owned)
             || abi.state_groups.is_empty()
             || past_names.len() != present_names.len()
+            || past_names
+                .iter()
+                .collect::<std::collections::HashSet<_>>()
+                .len()
+                != past_names.len()
             || pairs.len() != present_names.len()
             || !abi.state_groups.iter().all(|group| {
-                group.kind == StateKind::SlidingAttention
-                    && group.aliasing == StateAliasing::Forbidden
+                matches!(
+                    group.kind,
+                    StateKind::SlidingAttention | StateKind::FullAttention
+                ) && group.aliasing == StateAliasing::Forbidden
                     && group.update == Some(StateUpdate::Append)
                     && group.sequence_axis == Some(2)
                     && group.ports.len() == 2
@@ -134,12 +143,29 @@ impl CompactGqaBinding {
         {
             return Ok(None);
         }
+        let sliding = abi
+            .state_groups
+            .iter()
+            .filter(|group| group.kind == StateKind::SlidingAttention);
+        let sliding_count = sliding.clone().count();
+        let sliding_outputs: std::collections::HashSet<_> = sliding
+            .flat_map(|group| group.ports.iter().map(|port| port.output.as_str()))
+            .collect();
         let nodes = source
             .nodes
             .values()
             .filter(|node| node.domain == "com.microsoft" && node.op_type == "GroupQueryAttention")
+            .filter(|node| {
+                node.outputs.iter().flatten().any(|&id| {
+                    source
+                        .value(id)
+                        .name
+                        .as_deref()
+                        .is_some_and(|name| sliding_outputs.contains(name))
+                })
+            })
             .collect::<Vec<_>>();
-        if nodes.len() != abi.state_groups.len() {
+        if sliding_count == 0 || nodes.len() != sliding_count {
             return Ok(None);
         }
         let mut graph = source.clone();
@@ -188,13 +214,14 @@ impl CompactGqaBinding {
             return Ok(false);
         };
         if !abi.state_groups.iter().any(|group| {
-            [*ck, *cv].iter().all(|output| {
-                graph
-                    .value(*output)
-                    .name
-                    .as_ref()
-                    .is_some_and(|name| group.ports.iter().any(|port| &port.output == name))
-            })
+            group.kind == onnx_genai_metadata::StateKind::SlidingAttention
+                && [*ck, *cv].iter().all(|output| {
+                    graph
+                        .value(*output)
+                        .name
+                        .as_ref()
+                        .is_some_and(|name| group.ports.iter().any(|port| &port.output == name))
+                })
         }) {
             return Ok(false);
         }
@@ -1318,16 +1345,15 @@ mod tests {
         Ok(())
     }
 
-    #[test]
-    fn compact_gqa_layers_keep_independent_windows_and_restore_jointly() -> Result<()> {
-        use super::super::{
-            NativeDecodeSession, PendingPastMap,
-            sequence_state::{MaterializedPosition, SequenceState},
-        };
+    fn two_layer_fixture() -> (
+        Graph,
+        onnx_genai_metadata::DecoderAbi,
+        [onnx_runtime_ir::NodeId; 2],
+        [onnx_runtime_ir::ValueId; 4],
+    ) {
         use onnx_runtime_ir::Attribute;
-        use onnx_runtime_session::{InferenceSession, Tensor};
 
-        let (mut graph, mut abi, first_node, [_, k, v, pk, pv, _, _, y, ck, cv]) =
+        let (mut graph, mut abi, first_node, [_, k, v, pk, pv, lengths, total, y, ck, cv]) =
             compact_gqa_fixture();
         let [pk2, pv2, y2, ck2, cv2] = [
             (pk, "pk2"),
@@ -1349,7 +1375,7 @@ mod tests {
         second
             .attributes
             .insert("local_window_size".into(), Attribute::Int(2));
-        graph.insert_node(second);
+        let second_node = graph.insert_node(second);
         abi.logits_output = Some("y2".into());
         abi.kv_inputs
             .as_mut()
@@ -1371,6 +1397,23 @@ mod tests {
             port.layer = Some(1);
         }
         abi.state_groups.push(second_group);
+        (
+            graph,
+            abi,
+            [first_node, second_node],
+            [pk, pk2, lengths, total],
+        )
+    }
+
+    #[test]
+    fn compact_gqa_layers_keep_independent_windows_and_restore_jointly() -> Result<()> {
+        use super::super::{
+            NativeDecodeSession, PendingPastMap,
+            sequence_state::{MaterializedPosition, SequenceState},
+        };
+        use onnx_runtime_session::{InferenceSession, Tensor};
+
+        let (graph, abi, _, [pk, pk2, _, _]) = two_layer_fixture();
         let mut crossed_abi = abi.clone();
         let (first, second) = crossed_abi.state_groups.split_at_mut(1);
         std::mem::swap(&mut first[0].ports[1], &mut second[0].ports[1]);
@@ -1461,6 +1504,112 @@ mod tests {
         assert_eq!(
             decoder.past["pv2"].try_as_slice_f32(),
             Some([15.].as_slice())
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn compact_gqa_and_dense_global_state_restore_together() -> Result<()> {
+        use super::super::{
+            NativeDecodeSession,
+            sequence_state::{MaterializedPosition, SequenceState},
+        };
+        use onnx_genai_metadata::StateKind;
+        use onnx_runtime_ir::{DataType, Dim};
+        use onnx_runtime_session::{InferenceSession, Tensor};
+
+        let (mut graph, mut abi, [local, global], [pk, pk2, lengths, total]) = two_layer_fixture();
+        abi.state_groups[1].kind = StateKind::FullAttention;
+        graph
+            .node_mut(global)
+            .attributes
+            .remove("local_window_size");
+        graph.opset_imports.insert("com.microsoft".into(), 1);
+        graph.value_mut(lengths).shape = vec![Dim::Static(1)];
+        graph.value_mut(lengths).dtype = DataType::Int32;
+        graph.value_mut(total).dtype = DataType::Int32;
+        graph.add_input(lengths);
+        graph.add_input(total);
+        let present = Dim::Symbolic(graph.create_symbol(None));
+        for node in [local, global] {
+            graph.node_mut(node).inputs.extend([None, None]);
+            graph.replace_input(node, 5, Some(lengths));
+            graph.replace_input(node, 6, Some(total));
+            for id in graph.node(node).outputs[1..].to_vec().into_iter().flatten() {
+                graph.value_mut(id).shape[2] = present;
+            }
+        }
+        let hybrid = CompactGqaBinding::lower_admitted_compact_gqa(&graph, &abi)?
+            .context("explicit local/global groups were not admitted")?;
+        assert_ne!(hybrid.value(pk).shape[2], hybrid.value(pk2).shape[2]);
+        assert_eq!(hybrid.node(global).inputs, graph.node(global).inputs);
+        assert_eq!(hybrid.node(global).domain, "com.microsoft");
+        let mut dense =
+            NativeDecodeSession::from_session_with_io(InferenceSession::from_graph(graph)?, &abi)?;
+        let mut hybrid =
+            NativeDecodeSession::from_session_with_io(InferenceSession::from_graph(hybrid)?, &abi)?;
+        assert_eq!(hybrid.compact_gqa.len(), 1);
+        let step =
+            |decoder: &mut NativeDecodeSession, cursor: usize, values: &[f32]| -> Result<_> {
+                let rows = values.len();
+                let end = i32::try_from(cursor + rows)?;
+                decoder.decode_next_logits_with_step_inputs(
+                    &[],
+                    cursor,
+                    &[
+                        (
+                            "q".into(),
+                            Tensor::from_f32(&[1, rows, 2], &vec![0.; rows * 2])?,
+                        ),
+                        (
+                            "k".into(),
+                            Tensor::from_f32(&[1, rows, 1], &vec![1.; rows])?,
+                        ),
+                        ("v".into(), Tensor::from_f32(&[1, rows, 1], values)?),
+                        (
+                            "positions".into(),
+                            Tensor::from_raw(DataType::Int32, vec![1], &(end - 1).to_ne_bytes())?,
+                        ),
+                        (
+                            "query".into(),
+                            Tensor::from_raw(DataType::Int32, vec![], &end.to_ne_bytes())?,
+                        ),
+                    ],
+                )
+            };
+        assert_eq!(
+            step(&mut hybrid, 0, &[3., 6., 9.])?.last(),
+            step(&mut dense, 0, &[3., 6., 9.])?.last()
+        );
+        assert_eq!(
+            hybrid.past["pv"].try_as_slice_f32(),
+            Some([6., 9.].as_slice())
+        );
+        assert_eq!(
+            hybrid.past["pv2"].try_as_slice_f32(),
+            Some([3., 6., 9.].as_slice())
+        );
+        let history = crate::TokenIds::copy_from(
+            crate::ProcessorAllocationScope::standalone(64),
+            &[0, 0, 0],
+            crate::ProcessorAllocationRole::History,
+        )?;
+        let checkpoint = SequenceState::capture(&mut hybrid, history)?;
+        let expected = step(&mut dense, 3, &[12., 15.])?;
+        assert_eq!(step(&mut hybrid, 3, &[12., 15.])?.last(), expected.last());
+        checkpoint.restore_for_continuation(&mut hybrid, MaterializedPosition(3), &[0, 0, 0, 0])?;
+        assert_eq!(
+            hybrid.past["pv"].try_as_slice_f32(),
+            Some([6., 9.].as_slice())
+        );
+        assert_eq!(
+            hybrid.past["pv2"].try_as_slice_f32(),
+            Some([3., 6., 9.].as_slice())
+        );
+        assert_eq!(step(&mut hybrid, 3, &[12., 15.])?.last(), expected.last());
+        assert_eq!(
+            hybrid.past["pv2"].try_as_slice_f32(),
+            Some([3., 6., 9., 12., 15.].as_slice())
         );
         Ok(())
     }
