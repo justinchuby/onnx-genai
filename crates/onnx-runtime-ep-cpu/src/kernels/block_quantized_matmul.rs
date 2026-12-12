@@ -2249,26 +2249,18 @@ unsafe fn dot_q8_0_8rows_neon_sdot_fp16(
             let bp6 = p6.add(boff);
             let bp7 = p7.add(boff);
 
-            let raw_a = [
-                u16::from_le_bytes([*bp0, *bp0.add(1)]),
-                u16::from_le_bytes([*bp1, *bp1.add(1)]),
-                u16::from_le_bytes([*bp2, *bp2.add(1)]),
-                u16::from_le_bytes([*bp3, *bp3.add(1)]),
-            ];
-            let raw_b = [
-                u16::from_le_bytes([*bp4, *bp4.add(1)]),
-                u16::from_le_bytes([*bp5, *bp5.add(1)]),
-                u16::from_le_bytes([*bp6, *bp6.add(1)]),
-                u16::from_le_bytes([*bp7, *bp7.add(1)]),
-            ];
-            let sc_a = vmulq_n_f32(
-                vcvt_f32_f16(vreinterpret_f16_u16(vld1_u16(raw_a.as_ptr()))),
-                xs,
-            );
-            let sc_b = vmulq_n_f32(
-                vcvt_f32_f16(vreinterpret_f16_u16(vld1_u16(raw_b.as_ptr()))),
-                xs,
-            );
+            let pack4_u16 =
+                |p0: *const u8, p1: *const u8, p2: *const u8, p3: *const u8| -> uint16x4_t {
+                    let s0 = u64::from(u16::from_le_bytes([*p0, *p0.add(1)]));
+                    let s1 = u64::from(u16::from_le_bytes([*p1, *p1.add(1)]));
+                    let s2 = u64::from(u16::from_le_bytes([*p2, *p2.add(1)]));
+                    let s3 = u64::from(u16::from_le_bytes([*p3, *p3.add(1)]));
+                    vreinterpret_u16_u64(vdup_n_u64(s0 | (s1 << 16) | (s2 << 32) | (s3 << 48)))
+                };
+            let u_a = pack4_u16(bp0, bp1, bp2, bp3);
+            let u_b = pack4_u16(bp4, bp5, bp6, bp7);
+            let sc_a = vmulq_n_f32(vcvt_f32_f16(vreinterpret_f16_u16(u_a)), xs);
+            let sc_b = vmulq_n_f32(vcvt_f32_f16(vreinterpret_f16_u16(u_b)), xs);
 
             macro_rules! dot_row_sdot {
                 ($bp:expr) => {{
