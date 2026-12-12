@@ -224,9 +224,8 @@ impl LegacyOrtEp {
     /// Load and instantiate an ORT plugin EP from `path`.
     ///
     /// `legacy.registration_name`, when present in `config`, is passed to the
-    /// plugin's `CreateEpFactories` entry point. This is the only loader option
-    /// interpreted by the loader. Other entries are copied to session options
-    /// for the plugin to interpret during CreateEp.
+    /// plugin's `CreateEpFactories` entry point. See [`PluginSessionOptions::new`]
+    /// for pre-factory configuration; ordinary entries are exposed during CreateEp.
     pub fn load(path: impl AsRef<Path>, config: &EpConfig) -> Result<Self> {
         let path = path.as_ref();
         let registration_name = config

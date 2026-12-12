@@ -181,6 +181,32 @@ impl PluginRuntime {
         let mut factories: [*mut ort::OrtEpFactory; 1] = [ptr::null_mut()];
         let mut num_factories = 0usize;
         let name_ptr = registration_name.map_or(ptr::null(), CStr::as_ptr);
+        let entries = &library.session_options.pre_factory;
+        if !entries.is_empty() {
+            type Configure =
+                unsafe extern "C" fn(*const *const c_char, *const *const c_char, usize) -> u32;
+            // SAFETY: Only explicitly configured trusted images are opened;
+            // this versioned hook borrows parallel NUL-terminated UTF-8 key
+            // and value arrays synchronously, returning zero on success.
+            let configure = unsafe {
+                lib.library()
+                    .get::<Configure>(b"nxrt_ep_configure_v1")
+            }
+            .map_err(|err| EpError::EpLoadFailed {
+                path: library_path.to_path_buf(),
+                reason: format!("pre-factory options require a plugin exporting nxrt_ep_configure_v1 ({err}); use a compatible plugin or remove the nxrt.pre_factory entries"),
+            })?;
+            let (keys, values): (Vec<_>, Vec<_>) =
+                entries.iter().map(|(key, value)| (key.as_ptr(), value.as_ptr())).unzip();
+            // SAFETY: Both arrays and their strings remain live for the call.
+            let code = unsafe { configure(keys.as_ptr(), values.as_ptr(), keys.len()) };
+            if code != 0 {
+                return Err(EpError::EpLoadFailed {
+                    path: library_path.to_path_buf(),
+                    reason: format!("plugin rejected pre-factory options {:?} (status {code}); check the plugin's supported keys, value formats and build features", entries.keys().collect::<Vec<_>>()),
+                });
+            }
+        }
         // SAFETY: Output pointers reference live stack storage and API base is static.
         let status = unsafe {
             create(
@@ -342,6 +368,16 @@ pub struct PluginCompiledKernel {
 }
 
 impl PluginCompiledKernel {
+    /// Ordinal of the hardware accepted by the plugin's device registration.
+    /// Host-profile plugins do not register execution hardware.
+    pub fn registered_device_ordinal(&self) -> Option<u32> {
+        self.shared
+            .runtime
+            .registered_device
+            .as_ref()
+            .map(super::device::RegisteredDevice::ordinal)
+    }
+
     /// Maximum compact Host verification rows certified by this exact plan.
     pub fn host_kv_tail_rows(&self, input: &str, output: &str, positions: &str) -> Option<u32> {
         type BoundExtent = unsafe extern "C" fn(*const ort::OrtKernelContext, usize, usize) -> i64;
@@ -495,10 +531,15 @@ impl PluginCompiledKernel {
                 )
                 .without_source();
             onnx_runtime_tracer::annotate_current_span_with(|| {
-                onnx_runtime_tracer::Args::new()
+                let args = onnx_runtime_tracer::Args::new()
                     .with(ARG_DEVICE, self.shared.device_label.to_string())
                     .with(ARG_BYTES, bytes as u64)
-                    .with(ARG_FLOPS, 0_u64)
+                    .with(ARG_FLOPS, 0_u64);
+                if let Some(index) = self.registered_device_ordinal() {
+                    args.with("device_index", u64::from(index))
+                } else {
+                    args
+                }
             });
             span
         });

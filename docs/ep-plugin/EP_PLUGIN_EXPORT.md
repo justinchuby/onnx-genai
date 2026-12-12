@@ -17,6 +17,20 @@
 > **Standing directive:** Extension contract §524 — every extension seam exposes
 > a stable dynamic C ABI **and** a first-class Rust trait, shipped in parallel.
 
+## Native pre-factory configuration
+
+Native hosts pass `nxrt.pre_factory.*` options to the optional
+`nxrt_ep_configure_v1(keys, values, count) -> uint32_t` export before
+`CreateEpFactories`. Keys and values are borrowed arrays of NUL-terminated
+UTF-8 strings. The host strips the prefix and does not forward these options
+as session configuration. Return zero to accept or nonzero to refuse loading.
+Plugins without pre-factory options do not need the export.
+
+The CUDA plugin accepts `nxrt.pre_factory.cuda.wheel_search_paths`, an ordered
+platform path list of absolute wheel roots (for example, Python site-packages
+directories). This must be configured before the first probe; it does not
+invalidate already loaded CUDA libraries or modify the process environment.
+
 ## TRUE NOW (verified 2026-08-10)
 
 These facts were verified personally by running the commands below on the branch.
