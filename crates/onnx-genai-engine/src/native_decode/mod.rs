@@ -168,6 +168,7 @@ pub struct NativeDecodeSession {
     kv_inputs: Vec<String>,
     present_to_past: HashMap<String, String>,
     state_bindings: state_bindings::NativeStateBindings,
+    fixed_attention_context: Option<usize>,
     /// Resolved CSA/HCA record transitions whose growth axis is a
     /// backend-owned compressed-record cursor, not the token count.
     ///
@@ -2638,6 +2639,12 @@ impl NativeDecodeSession {
                 self.current_len
             );
         }
+        if self.fixed_attention_context.is_some() {
+            self.check_fixed_attention_context(
+                past_len,
+                self.invocation_sequence_rows(token_ids, step_inputs)?,
+            )?;
+        }
         // A step input belongs to specific token positions, so it can only be
         // chunked when its leading sequence axis matches this step's tokens
         // (an `inputs_embeds` prefill is exactly that: one row per token). A
@@ -2669,6 +2676,19 @@ impl NativeDecodeSession {
             offset += slice.len();
         }
         Ok(logits)
+    }
+
+    fn check_fixed_attention_context(&self, past_len: usize, rows: usize) -> anyhow::Result<()> {
+        if let Some(limit) = self.fixed_attention_context {
+            anyhow::ensure!(
+                rows <= limit.saturating_sub(past_len) && past_len <= limit,
+                "Native Host decoder cannot append {rows} positions to {past_len} committed positions: \
+                 its prepared context limit is {limit} and the graph declares invariant replacement \
+                 attention state, not a migratable prefix. Shorten the input or prepare a new \
+                 decoder at a larger supported context and replay the history; live migration is unsupported."
+            );
+        }
+        Ok(())
     }
 
     /// One forward over `token_ids`, with no chunking.

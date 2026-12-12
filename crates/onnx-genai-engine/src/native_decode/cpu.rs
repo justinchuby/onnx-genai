@@ -993,7 +993,7 @@ impl NativeDecodeSession {
 
     /// Sequence positions come from the declared sequence input. An embedding
     /// producer may insert media rows without inventing tokenizer IDs.
-    fn invocation_sequence_rows(
+    pub(super) fn invocation_sequence_rows(
         &self,
         token_ids: &[TokenId],
         supplied: &[(String, Tensor)],
