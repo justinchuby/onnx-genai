@@ -1,0 +1,825 @@
+use std::{collections::HashSet, ffi::c_void, path::Path, ptr};
+
+use onnx_genai_ort_sys as ort;
+use onnx_runtime_ir::{
+    Attribute, DataType, Dim, Graph, Node, NodeId, TensorData, ValueId, WeightRef,
+    checked_expected_bytes, static_shape,
+};
+
+use super::{HostOrtValue, ort_api, tests::interval_fixture_provider};
+use crate::abi::{
+    PluginCompiledKernel, PluginExecutionPlan, PluginLibrary,
+    device::{
+        FixtureWriteInterval as Interval, IntervalFixtureInput::Host, IntervalFixtureUnbind,
+        execute_interval_fixture, kernel_error, read_interval_fixture,
+    },
+};
+use crate::error::Result;
+
+const APPEND: &[u8] = b"nxrt_mlx_onnx_resident_append_fixture_v1\0";
+const BASE: &[u8] = b"nxrt_mlx_onnx_interval_set_fixture_v1\0";
+
+#[repr(C)]
+struct AppendInput {
+    owner: *mut c_void,
+    intervals: *const Interval,
+    count: usize,
+}
+
+#[repr(C)]
+struct AppendApi {
+    submit: unsafe extern "C" fn(
+        *const AppendInput,
+        *const ort::OrtApi,
+        *const ort::OrtValue,
+        *const ort::OrtValue,
+        bool,
+        *mut *mut c_void,
+    ) -> i32,
+    scope:
+        unsafe extern "C" fn(*mut c_void, usize, *mut u64, *mut u64, *mut Interval, usize) -> usize,
+}
+
+#[repr(C)]
+struct BaseApi {
+    create: unsafe extern "C" fn(usize, *mut u64) -> *mut c_void,
+    destroy: unsafe extern "C" fn(*mut c_void),
+    _submit: unsafe extern "C" fn(
+        *mut c_void,
+        *const ort::OrtApi,
+        *const ort::OrtValue,
+        *const Interval,
+        usize,
+        *mut *mut c_void,
+    ) -> i32,
+    _scope: unsafe extern "C" fn(*mut c_void, *mut u64, *mut u64, *mut Interval, usize) -> usize,
+    wait: unsafe extern "C" fn(*mut c_void) -> i32,
+    release: unsafe extern "C" fn(*mut c_void),
+    snapshot: unsafe extern "C" fn(*mut c_void, *mut c_void, usize) -> i32,
+    gate: unsafe extern "C" fn(*mut c_void, bool) -> i32,
+    acquire_read:
+        unsafe extern "C" fn(*mut c_void, u64, u64, *const Interval, usize) -> *mut c_void,
+    release_read: unsafe extern "C" fn(*mut c_void),
+    bind_read: unsafe extern "C" fn(*const c_void, *mut c_void) -> i32,
+    unbind_read: extern "C" fn(),
+}
+
+struct Owner<'a> {
+    ptr: *mut c_void,
+    generation: u64,
+    api: &'a BaseApi,
+}
+
+impl Drop for Owner<'_> {
+    fn drop(&mut self) {
+        // The table borrows the loaded image; the native receipt retains uncertain backing.
+        unsafe {
+            (self.api.gate)(self.ptr, true);
+            (self.api.destroy)(self.ptr);
+        }
+    }
+}
+
+struct Receipt<'a>(*mut c_void, &'a BaseApi);
+impl Drop for Receipt<'_> {
+    fn drop(&mut self) {
+        unsafe { (self.1.release)(self.0) };
+    }
+}
+
+struct Lease(*mut c_void, unsafe extern "C" fn(*mut c_void));
+impl Drop for Lease {
+    fn drop(&mut self) {
+        unsafe { (self.1)(self.0) };
+    }
+}
+
+struct AppendPlan {
+    shape: [usize; 4],
+    rows: usize,
+    position: ValueId,
+    sources: [ValueId; 2],
+    updates: [Graph; 2],
+}
+
+fn recognize(graph: &Graph) -> Option<AppendPlan> {
+    // This fixture lowers only a closed terminal pair and closed update producers.
+    if graph.outputs.len() != 2
+        || !graph.subgraphs.is_empty()
+        || !graph.model_functions.is_empty()
+        || graph
+            .inputs
+            .iter()
+            .any(|id| graph.initializers.contains_key(id))
+    {
+        return None;
+    }
+    let producer = |value: ValueId, op: &str| {
+        let node = graph.node(graph.value(value).producer?);
+        (node.op_type == op
+            && node.is_default_domain()
+            && node.overload.is_empty()
+            && node.outputs == [Some(value)]
+            && !node.has_runtime_artifact()
+            && graph.effective_opset(node).is_some_and(|v| v >= 13))
+        .then_some(node)
+    };
+    let typed_shape = |value, dtype| {
+        let value = graph.value(value);
+        (value.tensor_dtype()? == dtype)
+            .then(|| value.tensor_shape())
+            .flatten()
+    };
+    let float_shape = |value| typed_shape(value, DataType::Float32);
+    let mut shared = None;
+    let mut updates = Vec::new();
+    let mut sources = Vec::new();
+    let mut boundary = Vec::new();
+    let mut selected = HashSet::new();
+    for &out in &graph.outputs {
+        let scatter = producer(out, "ScatterElements")?;
+        let [Some(history), Some(indices), Some(updates_id)] = scatter.inputs.as_slice() else {
+            return None;
+        };
+        if !matches!(scatter.attr("axis"), Some(Attribute::Int(2 | -2)))
+            || scatter.attributes.len() != 1
+            || graph
+                .nodes
+                .values()
+                .filter(|node| node.inputs.contains(&Some(*history)))
+                .count()
+                != 1
+        {
+            return None;
+        }
+        let [
+            Dim::Static(1),
+            Dim::Static(heads),
+            Dim::Static(capacity),
+            Dim::Static(width),
+        ] = float_shape(*history)?.as_slice()
+        else {
+            return None;
+        };
+        let [
+            Dim::Static(1),
+            Dim::Static(update_heads),
+            Dim::Static(rows),
+            Dim::Static(update_width),
+        ] = float_shape(*updates_id)?.as_slice()
+        else {
+            return None;
+        };
+        let shape = [1, *heads, *capacity, *width];
+        if [*heads, *width, *rows].contains(&0)
+            || rows > capacity
+            || heads != update_heads
+            || width != update_width
+            || float_shape(*history)? != float_shape(out)?
+            || typed_shape(*indices, DataType::Int64)? != float_shape(*updates_id)?
+        {
+            return None;
+        }
+        let expand = producer(*indices, "Expand")?;
+        let [Some(view), Some(size)] = expand.inputs.as_slice() else {
+            return None;
+        };
+        let unsqueeze = producer(*view, "Unsqueeze")?;
+        let [Some(position), Some(axes)] = unsqueeze.inputs.as_slice() else {
+            return None;
+        };
+        let resize = producer(*size, "Shape")?;
+        if !expand.attributes.is_empty()
+            || !unsqueeze.attributes.is_empty()
+            || !resize.attributes.is_empty()
+            || resize.inputs != [Some(*updates_id)]
+            || typed_shape(*size, DataType::Int64)? != &static_shape([4])
+            || typed_shape(*position, DataType::Int64)? != &static_shape([1, *rows])
+            || typed_shape(*view, DataType::Int64)? != &static_shape([1, 1, *rows, 1])
+        {
+            return None;
+        }
+        let WeightRef::Inline(axes_value) = graph.initializers.get(axes)? else {
+            return None;
+        };
+        let canonical_axes = [1_i64, 3].map(i64::to_le_bytes).concat();
+        if !graph.is_constant_initializer(*axes)
+            || axes_value.dtype != DataType::Int64
+            || axes_value.dims != [2]
+            || axes_value.data.as_slice() != canonical_axes
+        {
+            return None;
+        }
+        let geometry = (shape, *rows, *position, unsqueeze.id);
+        if shared
+            .replace(geometry)
+            .is_some_and(|prev| prev != geometry)
+        {
+            return None;
+        }
+        // The direct producer is isolated from the original graph, not substituted
+        // using matching metadata or a different tensor with the same dimensions.
+        let update_node = graph.node(graph.value(*updates_id).producer?);
+        let mut ports = update_node
+            .inputs
+            .iter()
+            .copied()
+            .collect::<Option<Vec<_>>>()?;
+        ports.dedup();
+        let [source] = ports.as_slice() else {
+            return None;
+        };
+        if update_node.has_runtime_artifact() || float_shape(*source)? != float_shape(*updates_id)?
+        {
+            return None;
+        }
+        selected.extend([
+            scatter.id,
+            expand.id,
+            unsqueeze.id,
+            resize.id,
+            update_node.id,
+        ]);
+        boundary.extend([*history, *source]);
+        sources.push(*source);
+        updates.push(
+            graph
+                .isolate_region(&[update_node.id], &ports, &[*updates_id])
+                .ok()?,
+        );
+    }
+    let (shape, rows, position, _) = shared?;
+    boundary.push(position);
+    let ports: HashSet<_> = graph.inputs.iter().copied().collect();
+    if selected.len() != graph.nodes.len()
+        || ports.len() != boundary.len()
+        || ports.len() != graph.inputs.len()
+        || ports != boundary.into_iter().collect()
+    {
+        return None;
+    }
+    Some(AppendPlan {
+        shape,
+        rows,
+        position,
+        sources: sources.try_into().ok()?,
+        updates: updates.try_into().ok()?,
+    })
+}
+
+struct Pair<'a> {
+    owners: [Owner<'a>; 2],
+    api: &'a AppendApi,
+    plan: AppendPlan,
+    kernels: [PluginCompiledKernel; 2],
+    next: Option<usize>,
+    publication: Option<(u64, [Vec<Interval>; 2])>,
+}
+
+impl Pair<'_> {
+    fn append(
+        &mut self,
+        position: (ValueId, &[i64]),
+        updates: [(ValueId, &[u8]); 2],
+        lose_commit: bool,
+    ) -> Result<()> {
+        let plan = &self.plan;
+        let kernels = &self.kernels;
+        let start = self
+            .next
+            .ok_or_else(|| kernel_error("both resident cache owners are quarantined"))?;
+        let end = start
+            .checked_add(plan.rows)
+            .filter(|&end| end <= plan.shape[2])
+            .ok_or_else(|| {
+                kernel_error("resident append exceeds capacity; use a fresh larger cache")
+            })?;
+        if position.0 != plan.position
+            || position.1.len() != plan.rows
+            || position
+                .1
+                .iter()
+                .zip(start..end)
+                .any(|(&actual, expected)| usize::try_from(actual) != Ok(expected))
+            || updates.each_ref().map(|binding| binding.0) != plan.sources
+        {
+            return Err(kernel_error(
+                "bind the exact shared contiguous append positions and compiled update ports",
+            ));
+        }
+        let mut tail_shape = plan.shape;
+        tail_shape[2] = plan.rows;
+        let expected = checked_expected_bytes(DataType::Float32, &tail_shape).ok_or_else(|| {
+            kernel_error("resident append update shape exceeds the addressable extent")
+        })?;
+        if updates.iter().any(|(_, input)| input.len() != expected) {
+            return Err(kernel_error(format!(
+                "bind both complete update sources; each requires {expected} bytes for {tail_shape:?}"
+            )));
+        }
+        let submission = self
+            .publication
+            .as_ref()
+            .map_or(Some(1), |(previous, _)| previous.checked_add(1))
+            .ok_or_else(|| {
+                kernel_error("resident append submission counter exhausted; use a fresh cache")
+            })?;
+        let owners = &self.owners;
+        let api = self.api;
+        let mut committed = None;
+        self.publication = None;
+        self.next = None;
+        execute_interval_fixture(
+            &kernels[0].shared,
+            vec![Host(updates[0].1)],
+            &plan.shape,
+            2,
+            start,
+            |key, keys| {
+                execute_interval_fixture(
+                    &kernels[1].shared,
+                    vec![Host(updates[1].1)],
+                    &plan.shape,
+                    2,
+                    start,
+                    |value, values| {
+                        write_pair(
+                            api,
+                            owners,
+                            [key, value],
+                            [keys, values],
+                            submission,
+                            lose_commit,
+                        )?;
+                        committed = Some((submission, [keys.to_vec(), values.to_vec()]));
+                        Ok(())
+                    },
+                )
+            },
+        )?;
+        self.publication = committed;
+        self.next = Some(end);
+        Ok(())
+    }
+
+    fn read(&self, index: usize) -> Result<Vec<u8>> {
+        let (submission, intervals) = self.publication.as_ref().ok_or_else(|| {
+            kernel_error("no paired resident append has a published completion receipt")
+        })?;
+        let owner = &self.owners[index];
+        let intervals = &intervals[index];
+        let table = owner.api;
+        let lease = unsafe {
+            (table.acquire_read)(
+                owner.ptr,
+                owner.generation,
+                *submission,
+                intervals.as_ptr(),
+                intervals.len(),
+            )
+        };
+        if lease.is_null() {
+            return Err(kernel_error(
+                "provider refused the matching paired resident read lease",
+            ));
+        }
+        let lease = Lease(lease, table.release_read);
+        let bind = table.bind_read;
+        let unbind = table.unbind_read;
+        read_interval_fixture(
+            &self.kernels[index].shared,
+            Box::new(move |token| {
+                if unsafe { bind(token, lease.0) } != 0 {
+                    return Err(kernel_error(
+                        "provider could not bind the paired resident read lease",
+                    ));
+                }
+                Ok(IntervalFixtureUnbind(Box::new(move || {
+                    let _keep_alive_through_unbind = &lease;
+                    unbind();
+                })))
+            }),
+        )
+    }
+}
+
+fn write_pair(
+    api: &AppendApi,
+    owners: &[Owner<'_>; 2],
+    outputs: [&HostOrtValue; 2],
+    intervals: [&[Interval]; 2],
+    submission: u64,
+    lose_commit: bool,
+) -> Result<()> {
+    let base = owners[0].api;
+    let build = |i: usize, list: &[Interval]| AppendInput {
+        owner: owners[i].ptr,
+        intervals: list.as_ptr(),
+        count: list.len(),
+    };
+    let enqueue = |inputs: &[AppendInput; 2], lose_commit, raw: &mut *mut c_void| unsafe {
+        (api.submit)(
+            inputs.as_ptr(),
+            ort_api(),
+            ptr::from_ref(outputs[0]).cast(),
+            ptr::from_ref(outputs[1]).cast(),
+            lose_commit,
+            raw,
+        )
+    };
+    let mut raw = ptr::null_mut();
+    let mut invalid = intervals[1].to_vec();
+    invalid[0].start = usize::MAX;
+    assert_eq!(
+        enqueue(
+            &[build(0, intervals[0]), build(1, &invalid)],
+            false,
+            &mut raw
+        ),
+        0
+    );
+    assert!(raw.is_null());
+    for owner in owners {
+        assert_eq!(unsafe { (base.gate)(owner.ptr, false) }, 0);
+    }
+    let requests = [build(0, intervals[0]), build(1, intervals[1])];
+    let status = enqueue(&requests, lose_commit, &mut raw);
+    if raw.is_null() {
+        return Err(kernel_error(
+            "Metal did not return a receipt for both resident owners",
+        ));
+    }
+    let receipt = Receipt(raw, base);
+    let mut matched = true;
+    for (index, owner) in owners.iter().enumerate() {
+        let expected = intervals[index];
+        let mut actual = vec![Interval::default(); expected.len()];
+        let (mut allocation, mut accepted) = (0, 0);
+        let count = unsafe {
+            (api.scope)(
+                receipt.0,
+                index,
+                &mut allocation,
+                &mut accepted,
+                actual.as_mut_ptr(),
+                actual.len(),
+            )
+        };
+        matched &= (allocation, accepted, count) == (owner.generation, submission, expected.len())
+            && actual == expected;
+        assert!(
+            unsafe {
+                (base.acquire_read)(
+                    owner.ptr,
+                    owner.generation,
+                    submission,
+                    expected.as_ptr(),
+                    expected.len(),
+                )
+            }
+            .is_null()
+        );
+    }
+    // Open both gates, but a failed commit report is not a receipt we can publish.
+    for owner in owners {
+        assert_eq!(unsafe { (base.gate)(owner.ptr, true) }, 0);
+    }
+    if status != 1 || !matched || unsafe { (base.wait)(receipt.0) } != 0 {
+        assert_eq!(enqueue(&requests, false, &mut raw), 0);
+        return Err(kernel_error(
+            "one Metal completion did not prove both exact append scopes; quarantine both owners",
+        ));
+    }
+    Ok(())
+}
+
+fn graph() -> Graph {
+    let mut graph = Graph::new();
+    graph.opset_imports.insert(String::new(), 18);
+    let pos = graph.create_named_value("positions", DataType::Int64, static_shape([1, 1]));
+    graph.add_input(pos);
+    let axes = graph.create_named_value("axes", DataType::Int64, static_shape([2]));
+    graph.set_initializer(
+        axes,
+        WeightRef::Inline(
+            TensorData::from_raw(
+                DataType::Int64,
+                vec![2],
+                [1_i64, 3].map(i64::to_le_bytes).concat(),
+            )
+            .into(),
+        ),
+    );
+    let view =
+        graph.create_named_value("position_view", DataType::Int64, static_shape([1, 1, 1, 1]));
+    graph.insert_node(Node::new(
+        NodeId(0),
+        "Unsqueeze",
+        vec![Some(pos), Some(axes)],
+        vec![view],
+    ));
+    for (port, label) in [(0, "key"), (1, "value")] {
+        let mut make =
+            |role, dtype, shape| graph.create_named_value(format!("{label}_{role}"), dtype, shape);
+        let history = make("history", DataType::Float32, static_shape([1, 2, 3, 2]));
+        let input = make("input", DataType::Float32, static_shape([1, 2, 1, 2]));
+        let updates = make("updates", DataType::Float32, static_shape([1, 2, 1, 2]));
+        let shape = make("shape", DataType::Int64, static_shape([4]));
+        let indices = make("indices", DataType::Int64, static_shape([1, 2, 1, 2]));
+        let out = make("present", DataType::Float32, static_shape([1, 2, 3, 2]));
+        graph.add_input(history);
+        graph.add_input(input);
+        graph.add_output(out);
+        let id = 1 + 4 * port;
+        for (offset, op, inputs, output) in [
+            (0, "Add", vec![Some(input), Some(input)], updates),
+            (1, "Shape", vec![Some(updates)], shape),
+            (2, "Expand", vec![Some(view), Some(shape)], indices),
+            (
+                3,
+                "ScatterElements",
+                vec![Some(history), Some(indices), Some(updates)],
+                out,
+            ),
+        ] {
+            let mut node = Node::new(NodeId(id + offset), op, inputs, vec![output]);
+            if offset == 3 {
+                node.attributes.insert("axis".into(), Attribute::Int(2));
+            }
+            graph.insert_node(node);
+        }
+    }
+    graph
+}
+
+#[test]
+fn canonical_pair_requires_shared_positions_and_the_exact_updates_shape() {
+    let model = graph();
+    assert!(recognize(&model).is_some());
+    let mut wrong_shape = model.clone();
+    let shape_of_key = wrong_shape.node(NodeId(3)).inputs[1];
+    wrong_shape.replace_input(NodeId(7), 1, shape_of_key);
+    assert!(recognize(&wrong_shape).is_none());
+    let mut partial_axis = model.clone();
+    partial_axis
+        .node_mut(NodeId(8))
+        .attributes
+        .insert("axis".into(), Attribute::Int(3));
+    assert!(recognize(&partial_axis).is_none());
+    let mut other_pos = model;
+    let other =
+        other_pos.create_named_value("different_positions", DataType::Int64, static_shape([1, 1]));
+    other_pos.add_input(other);
+    let view = other_pos.create_value(DataType::Int64, static_shape([1, 1, 1, 1]));
+    let axes = other_pos.node(NodeId(0)).inputs[1];
+    other_pos.insert_node(Node::new(
+        NodeId(9),
+        "Unsqueeze",
+        vec![Some(other), axes],
+        vec![view],
+    ));
+    other_pos.replace_input(NodeId(7), 0, Some(view));
+    assert!(recognize(&other_pos).is_none());
+}
+
+#[test]
+#[ignore = "requires NXRT_MLX_OLD_PLUGIN_PATH and real Metal"]
+fn mlx_native_ordinary_scatter_without_paired_append() {
+    use crate::{DevicePtr, DevicePtrMut, Kernel, TensorMut, TensorView};
+    use onnx_runtime_ir::DeviceId;
+
+    let path = std::env::var_os("NXRT_MLX_OLD_PLUGIN_PATH").expect("set old plugin path");
+    let library = unsafe {
+        PluginLibrary::open(Path::new(&path))
+            .unwrap()
+            .with_device_execution()
+    };
+    let mut body = graph();
+    let [pos, history, input, ..] = body.inputs.as_slice() else {
+        unreachable!()
+    };
+    // The claimed boundary follows first use: Unsqueeze, Add, then Scatter.
+    let ports = [*pos, *input, *history];
+    let axes = body.node(NodeId(0)).inputs[1].unwrap();
+    body.set_initializer(
+        axes,
+        WeightRef::Inline(
+            TensorData::from_raw(
+                DataType::Int64,
+                vec![2],
+                [0_i64, 3].map(i64::to_le_bytes).concat(),
+            )
+            .into(),
+        ),
+    );
+    assert!(
+        recognize(&body).is_none(),
+        "ordinary ORT broadcasting is valid but not admitted as BNSH append"
+    );
+    let mut body = body
+        .isolate_region(
+            &[NodeId(0), NodeId(1), NodeId(2), NodeId(3), NodeId(4)],
+            &[ports[0], ports[1], ports[2], axes],
+            &body.outputs[..1],
+        )
+        .unwrap();
+    body.set_inputs(ports.to_vec());
+    let (_, kernel) = PluginExecutionPlan::compile_tensor_body(
+        &body,
+        None,
+        &library,
+        None,
+        "ordinary unprojected ScatterElements",
+        interval_fixture_provider(),
+    )
+    .unwrap();
+    let image = &kernel.shared.runtime.lib;
+    assert!(
+        unsafe {
+            image
+                .library()
+                .get::<unsafe extern "C" fn() -> *const AppendApi>(APPEND)
+        }
+        .is_err()
+    );
+    let position = [1_i64];
+    let history = [91.0_f32; 12];
+    let source = [1.0_f32, 2.0, 3.0, 4.0];
+    let shape = [1, 2, 3, 2];
+    let strides = [12, 6, 2, 1];
+    let inputs = [
+        TensorView::new(
+            DevicePtr(position.as_ptr().cast()),
+            DataType::Int64,
+            &[1, 1],
+            &[1, 1],
+            DeviceId::cpu(),
+        ),
+        TensorView::new(
+            DevicePtr(source.as_ptr().cast()),
+            DataType::Float32,
+            &[1, 2, 1, 2],
+            &[4, 2, 2, 1],
+            DeviceId::cpu(),
+        ),
+        TensorView::new(
+            DevicePtr(history.as_ptr().cast()),
+            DataType::Float32,
+            &shape,
+            &strides,
+            DeviceId::cpu(),
+        ),
+    ];
+    let mut actual = [0.0_f32; 12];
+    let mut output = [TensorMut::new(
+        DevicePtrMut(actual.as_mut_ptr().cast()),
+        DataType::Float32,
+        &shape,
+        &strides,
+        DeviceId::cpu(),
+    )];
+    kernel.execute(&inputs, &mut output).unwrap();
+    assert_eq!(
+        actual,
+        [
+            91.0, 91.0, 2.0, 4.0, 91.0, 91.0, 91.0, 91.0, 6.0, 8.0, 91.0, 91.0
+        ]
+    );
+}
+
+#[test]
+#[ignore = "requires the paired fixture MLX dylib, device tensors and real Metal"]
+fn mlx_native_onnx_resident_paired_append_lifecycle() {
+    let path = std::env::var_os("NXRT_MLX_PLUGIN_PATH").expect("set paired fixture plugin path");
+    let library = unsafe {
+        PluginLibrary::open(Path::new(&path))
+            .unwrap()
+            .with_device_execution()
+    };
+    let plan = recognize(&graph()).unwrap();
+    let kernels = plan.updates.each_ref().map(|updates| {
+        let (claim, compiled) = PluginExecutionPlan::compile_tensor_body(
+            updates,
+            None,
+            &library,
+            None,
+            "paired resident update producer",
+            interval_fixture_provider(),
+        )
+        .unwrap();
+        assert_eq!(claim.node_ids.len(), 1);
+        compiled
+    });
+    let image = std::sync::Arc::clone(&kernels[0].shared.runtime.lib);
+    assert!(std::sync::Arc::ptr_eq(
+        &image,
+        &kernels[1].shared.runtime.lib
+    ));
+    let base = unsafe {
+        image
+            .library()
+            .get::<unsafe extern "C" fn() -> *const BaseApi>(BASE)
+            .unwrap()()
+        .as_ref()
+    }
+    .unwrap();
+    let api = unsafe {
+        image
+            .library()
+            .get::<unsafe extern "C" fn() -> *const AppendApi>(APPEND)
+            .unwrap()()
+        .as_ref()
+    }
+    .unwrap();
+    let (position, sources) = (plan.position, plan.sources);
+    let capacity = checked_expected_bytes(DataType::Float32, &plan.shape).unwrap();
+    let mut pair = Pair {
+        owners: std::array::from_fn(|_| {
+            let mut generation = 0;
+            let ptr = unsafe { (base.create)(capacity, &mut generation) };
+            assert!(!ptr.is_null());
+            Owner {
+                ptr,
+                generation,
+                api: base,
+            }
+        }),
+        api,
+        plan,
+        kernels,
+        next: Some(0),
+        publication: None,
+    };
+    let data = [
+        [1.0_f32, 2.0, 3.0, 4.0],
+        [5.0, 6.0, 7.0, 8.0],
+        [9.0, 10.0, 11.0, 12.0],
+        [13.0, 14.0, 15.0, 16.0],
+    ]
+    .map(|values| values.map(f32::to_ne_bytes).concat());
+    let bindings = |first: usize| {
+        [
+            (sources[0], data[first].as_slice()),
+            (sources[1], data[first + 1].as_slice()),
+        ]
+    };
+    assert!(pair.append((position, &[1]), bindings(0), false).is_err());
+    for (row, first) in [(0, 0), (1, 2)] {
+        let mut short_value = bindings(first);
+        short_value[1].1 = &short_value[1].1[..4];
+        assert!(pair.append((position, &[row]), short_value, false).is_err());
+        pair.append((position, &[row]), bindings(first), false)
+            .unwrap();
+        for index in 0..2 {
+            let bytes = pair.read(index).unwrap();
+            let actual = bytes
+                .chunks_exact(4)
+                .map(|lane| f32::from_ne_bytes(lane.try_into().unwrap()))
+                .collect::<Vec<_>>();
+            let expected = data[first + index]
+                .chunks_exact(4)
+                .map(|lane| 4.0 * f32::from_ne_bytes(lane.try_into().unwrap()))
+                .collect::<Vec<_>>();
+            assert_eq!(actual, expected);
+        }
+    }
+    for (index, owner) in pair.owners.iter().enumerate() {
+        let mut snapshot = [0.0_f32; 12];
+        assert_eq!(
+            unsafe { (base.snapshot)(owner.ptr, snapshot.as_mut_ptr().cast(), 48) },
+            0
+        );
+        let delta = 8.0 * index as f32;
+        assert_eq!(
+            snapshot,
+            [
+                2.0 + delta,
+                4.0 + delta,
+                18.0 + delta,
+                20.0 + delta,
+                91.0,
+                91.0,
+                6.0 + delta,
+                8.0 + delta,
+                22.0 + delta,
+                24.0 + delta,
+                91.0,
+                91.0
+            ]
+        );
+    }
+    let error = pair
+        .append((position, &[2]), bindings(0), true)
+        .unwrap_err();
+    assert!(error.to_string().contains("quarantined"), "{error}");
+    assert!(pair.append((position, &[2]), bindings(0), false).is_err());
+    for (index, owner) in pair.owners.iter().enumerate() {
+        assert!(pair.read(index).is_err());
+        let mut snapshot = [73.0_f32; 12];
+        assert_ne!(
+            unsafe { (base.snapshot)(owner.ptr, snapshot.as_mut_ptr().cast(), 48) },
+            0
+        );
+        assert_eq!(snapshot, [73.0; 12]);
+    }
+}

@@ -19,6 +19,9 @@ use crate::error::{EpError, Result};
 use crate::provider::EpId;
 use crate::tensor::{TensorMut, TensorView};
 
+#[cfg(test)]
+mod resident_append_fixture;
+
 #[repr(C)]
 pub(super) struct HostStatus {
     code: ort::OrtErrorCode,
@@ -5122,6 +5125,10 @@ mod tests {
             quarantined: Mutex::new(Vec::new()),
         });
         (provider, books)
+    }
+
+    pub(super) fn interval_fixture_provider() -> Arc<dyn crate::provider::ExecutionProvider> {
+        scratch_provider(1024).0
     }
 
     #[test]

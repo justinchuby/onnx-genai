@@ -260,6 +260,15 @@ Slice, and submits the exact packed rows through a feature-only Metal writer.
 It does not eliminate full Scatter materialization, establish a production
 K/V owner transaction, or advertise resident cache writes to ordinary plugins.
 
+The separate test-only paired append fixture recognizes a shared position
+`Unsqueeze`, an `Expand` driven by each update's `Shape`, and terminal
+full-width BNSH replacement Scatters. It executes only the two compiled
+update producers, sends their exact intervals to two distinct dedicated
+owners in one Metal command, and publishes both only after matching the
+command receipt. A second append uses the same owners; an uncertain commit
+quarantines both. This does not register a production capability or expand
+the public Device profile.
+
 ## 4. Dual-ABI Coexistence
 
 An EP simultaneously serves three consumers:

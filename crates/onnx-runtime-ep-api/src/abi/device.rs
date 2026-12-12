@@ -928,15 +928,17 @@ enum SubmissionInput<'a> {
     IntervalFixture(IntervalFixtureBind),
 }
 
-enum SubmissionCompletion {
+enum SubmissionCompletion<'a> {
     Readback(Vec<HostOrtValue>),
     Resident,
     #[cfg(test)]
-    IntervalFixture(Option<IntervalFixtureWrite>),
+    IntervalFixture(Option<IntervalFixtureWrite<'a>>),
+    #[cfg(not(test))]
+    _Borrow(std::marker::PhantomData<&'a ()>, std::convert::Infallible),
 }
 
 #[cfg(test)]
-type IntervalFixtureWrite = Box<dyn FnOnce(&HostOrtValue) -> Result<()>>;
+type IntervalFixtureWrite<'a> = Box<dyn FnOnce(&HostOrtValue) -> Result<()> + 'a>;
 
 #[cfg(test)]
 type IntervalFixtureBind = Box<dyn FnOnce(*const c_void) -> Result<IntervalFixtureUnbind>>;
@@ -969,7 +971,7 @@ fn submit(
     shared: &Arc<PluginKernelShared>,
     contract: &Partition,
     inputs: Vec<SubmissionInput<'_>>,
-    mut completion: SubmissionCompletion,
+    mut completion: SubmissionCompletion<'_>,
     before_readback: impl FnOnce(&mut [HostOrtValue]) -> Result<()>,
 ) -> Result<Vec<HostOrtValue>> {
     let readback = matches!(completion, SubmissionCompletion::Readback(_));
@@ -1131,6 +1133,8 @@ fn submit(
         SubmissionCompletion::Readback(staging) => staging,
         #[cfg(test)]
         SubmissionCompletion::IntervalFixture(_) => Vec::new(),
+        #[cfg(not(test))]
+        SubmissionCompletion::_Borrow(_, never) => match never {},
         SubmissionCompletion::Resident => context.take_device_outputs(),
     })
 }
@@ -1151,7 +1155,7 @@ pub(super) fn execute_interval_fixture(
     target_shape: &[usize],
     axis: usize,
     start: usize,
-    write: impl FnOnce(&HostOrtValue, &[FixtureWriteInterval]) -> Result<()> + 'static,
+    write: impl FnOnce(&HostOrtValue, &[FixtureWriteInterval]) -> Result<()>,
 ) -> Result<()> {
     let contract = shared
         .device_contract
@@ -1247,6 +1251,36 @@ pub(super) fn execute_interval_fixture(
         |_| unreachable!("interval fixture cannot perform a readback"),
     )?;
     Ok(())
+}
+
+#[cfg(test)]
+pub(super) fn read_interval_fixture(
+    shared: &Arc<PluginKernelShared>,
+    bind: IntervalFixtureBind,
+) -> Result<Vec<u8>> {
+    let contract = shared
+        .device_contract
+        .as_ref()
+        .ok_or_else(|| kernel_error("compile a Device reader for the interval fixture"))?;
+    let [output] = contract.outputs.as_slice() else {
+        return Err(kernel_error("bind a single Device reader output"));
+    };
+    if contract.inputs.len() != 1 {
+        return Err(kernel_error("bind one interval fixture read lease"));
+    }
+    let staging = output.value(HostOrtValueStorage::Staging(HostStaging::new(output)?))?;
+    let results = submit(
+        shared,
+        contract,
+        vec![SubmissionInput::IntervalFixture(bind)],
+        SubmissionCompletion::Readback(vec![staging]),
+        |_| Ok(()),
+    )?;
+    let HostOrtValueStorage::Staging(bytes) = &results[0].storage else {
+        unreachable!("the fixture reader owns private Host staging");
+    };
+    // SAFETY: `results` owns the staging allocation and readback initialized it.
+    Ok(unsafe { std::slice::from_raw_parts(bytes.ptr(), bytes.len()) }.to_vec())
 }
 
 pub(super) fn execute_to_device(
