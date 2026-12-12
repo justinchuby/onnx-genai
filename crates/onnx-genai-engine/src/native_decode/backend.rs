@@ -45,6 +45,10 @@ impl DecodeBackend for NativeDecodeSession {
         token_ids: &[TokenId],
         past_len: usize,
     ) -> anyhow::Result<Option<u32>> {
+        anyhow::ensure!(
+            !self.has_resident_plan(),
+            "trusted Device decoder requires the named Engine resident turn; use append-only conversation generation"
+        );
         if let Some(cuda) = &self.cuda {
             cuda.ensure_state_restore_healthy()?;
         }
@@ -336,6 +340,7 @@ pub(crate) struct NativeLoopState {
 pub(crate) struct NativeLoopAdapter<'a> {
     pub(crate) session: &'a mut NativeDecodeSession,
     pub(crate) state: &'a mut NativeLoopState,
+    pub(crate) resident: Option<&'a mut super::resident::ResidentCandidate>,
 }
 
 impl DecodeLoopBackend for NativeLoopAdapter<'_> {
@@ -457,6 +462,11 @@ impl DecodeLoopBackend for NativeLoopAdapter<'_> {
     }
 
     fn next_logits(&mut self) -> anyhow::Result<LogitsRow> {
+        if let Some(candidate) = &mut self.resident {
+            return self
+                .session
+                .resident_next_logits(candidate, &self.state.pending_tokens);
+        }
         let past_len = self.session.current_len();
         self.session
             .decode_next_logits_with_step_inputs(&self.state.pending_tokens, past_len, &[])?
@@ -465,12 +475,13 @@ impl DecodeLoopBackend for NativeLoopAdapter<'_> {
     }
 
     fn greedy_fastpath_supported(&self) -> bool {
-        self.session.cuda.is_none()
-            || self
-                .session
-                .cuda
-                .as_ref()
-                .is_some_and(DecodeCudaState::greedy_fastpath_supported)
+        self.resident.is_none()
+            && (self.session.cuda.is_none()
+                || self
+                    .session
+                    .cuda
+                    .as_ref()
+                    .is_some_and(DecodeCudaState::greedy_fastpath_supported))
     }
 
     fn next_token_greedy(&mut self) -> anyhow::Result<TokenId> {

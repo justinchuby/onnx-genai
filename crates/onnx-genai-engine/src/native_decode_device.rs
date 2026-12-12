@@ -169,7 +169,7 @@ impl NativeDecodeDevice {
     pub(crate) fn require_retained_state_support(&self) -> anyhow::Result<()> {
         anyhow::ensure!(
             !matches!(self, Self::TrustedDevicePlugin(_)),
-            "trusted Device plugins support only static stateless workflow components; select a Host plugin for decoder state or retained arenas"
+            "this execution path does not support trusted Device retained state; use buffered named-session decode for fixed replacement state, or select a Host plugin"
         );
         Ok(())
     }

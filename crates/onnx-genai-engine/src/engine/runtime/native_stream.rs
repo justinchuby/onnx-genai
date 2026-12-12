@@ -169,6 +169,7 @@ impl Engine {
         mut admission_callback: Option<&mut dyn FnMut()>,
         mut delivery: NativeStreamDelivery<'_, '_>,
     ) -> anyhow::Result<GenerateResult> {
+        self.require_nonresident_decoder("resumable streaming")?;
         let _decoded_text_control =
             crate::decoded_text_control::bind(Some(authority.generation_control()));
         self.workflow.discard_committed_output_publications();
