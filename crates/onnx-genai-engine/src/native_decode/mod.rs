@@ -1436,7 +1436,6 @@ impl NativeDecodeSession {
         snapshot: NativePastSnapshot,
     ) -> anyhow::Result<()> {
         self.ensure_full_snapshot_context(snapshot.conditioning_identity)?;
-        self.validate_conditioning_snapshot(&snapshot)?;
         self.restore_owned_past_snapshot_inner(snapshot)
     }
 

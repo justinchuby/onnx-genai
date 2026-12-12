@@ -124,14 +124,6 @@ impl Engine {
             )
         } else if let Some(retained) = &logical.retained_execution {
             retained
-                .ensure_origin(native.physical_output_origin())
-                .map_err(|error| {
-                    snapshot_error(
-                        source,
-                        format!("validate dormant capsule provider: {error:#}"),
-                    )
-                })?;
-            retained
                 .proposer()
                 .validate(self.native_proposer.as_ref())
                 .map_err(|error| {
