@@ -176,8 +176,11 @@ impl PluginLibrary {
 
     /// Opt in to opaque device I/O for a complete, static, stateless partition.
     /// Host I/O is staged synchronously; there is no CPU fallback or device aliasing.
+    /// Immutable dense initializers are available in Compile, not Compute.
     ///
     /// # Safety
+    /// If claiming with `drop_constant_initializers`, the plugin must copy or
+    /// upload needed initializer data into its own storage during Compile.
     /// A stream-aware plugin must submit invocation work to the supplied stream
     /// (or order it before that stream's `Flush` completes).
     /// A single-output plugin without stream support must order its synchronous
@@ -504,7 +507,22 @@ impl PluginExecutionPlan {
         };
         check_status(library_path, "OrtEp.GetCapability", status)?;
         support.exclude_runtime_artifacts(graph)?;
+        if device_contract.is_some()
+            && !graph.initializers.is_empty()
+            && !support.owns_initializers_for_complete_claim()
+        {
+            return Err(device::kernel_error(
+                "Device initializers require one complete claim with drop_constant_initializers; select a plugin that owns initializer storage after Compile",
+            ));
+        }
         let mut claims = support.into_claims(graph, EpId(0));
+        if device_contract.is_some() {
+            for claim in &mut claims {
+                claim
+                    .input_values
+                    .retain(|id| !graph.initializers.contains_key(id));
+            }
+        }
         if device_contract.is_some()
             && (claims.len() != 1
                 || claims[0].node_ids.len() != graph.nodes.len()
