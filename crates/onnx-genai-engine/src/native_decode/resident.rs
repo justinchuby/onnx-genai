@@ -345,13 +345,48 @@ pub(crate) fn fixture_decoder(
     governor: &crate::EngineResourceGovernor,
     growing: bool,
 ) -> anyhow::Result<(tempfile::TempDir, NativeDecodeSession)> {
+    let (directory, library) = tests::fixture_library()?;
+    // SAFETY: the fixture finishes transfer and compute before each stream is released.
+    let trusted = unsafe {
+        crate::TrustedDevicePlugin::new(
+            library,
+            Some(
+                if growing {
+                    "decoder-growing"
+                } else {
+                    "resident-mixed"
+                }
+                .into(),
+            ),
+            "fixture".into(),
+            "custom:42".into(),
+            Default::default(),
+            true,
+        )
+    };
+    // SAFETY: the growing fixture validates concrete output geometry before writing.
+    let trusted = if growing {
+        unsafe { trusted.with_explicit_device_extents() }
+    } else {
+        trusted
+    };
+    let decoder = load_resident_fixture(governor, directory.path(), growing, trusted)?;
+    Ok((directory, decoder))
+}
+
+#[cfg(all(test, any(target_os = "linux", target_os = "macos")))]
+pub(crate) fn load_resident_fixture(
+    governor: &crate::EngineResourceGovernor,
+    directory: &std::path::Path,
+    growing: bool,
+    trusted: crate::TrustedDevicePlugin,
+) -> anyhow::Result<NativeDecodeSession> {
     use onnx_genai_metadata::{
         BatchLayout, DecoderAbi, DecoderStateGroup, DecoderStateInitializer,
         DecoderStateInitializerOrigin, DecoderStatePort, LiteralValue, LoopStatePair, ScalarValue,
         ShapeRecurrence, StateAliasing, StateKind, StateUpdate, TensorContract, TensorDimension,
     };
-    let (directory, library) = tests::fixture_library()?;
-    let model = directory.path().join("decoder.onnx.textproto");
+    let model = directory.join("decoder.onnx.textproto");
     let text = r#"
         ir_version: 10
         opset_import { domain: "" version: 13 }
@@ -445,31 +480,7 @@ pub(crate) fn fixture_decoder(
         }],
         ..Default::default()
     };
-    // SAFETY: the fixture finishes transfer and compute before each stream is released.
-    let trusted = unsafe {
-        crate::TrustedDevicePlugin::new(
-            library,
-            Some(
-                if growing {
-                    "decoder-growing"
-                } else {
-                    "resident-mixed"
-                }
-                .into(),
-            ),
-            "fixture".into(),
-            "custom:42".into(),
-            Default::default(),
-            true,
-        )
-    };
-    // SAFETY: the growing fixture validates concrete output geometry before writing.
-    let trusted = if growing {
-        unsafe { trusted.with_explicit_device_extents() }
-    } else {
-        trusted
-    };
-    let decoder = NativeDecodeSession::load_with_resources(
+    NativeDecodeSession::load_with_resources(
         crate::native_model_source::NativeModelSource::File(model),
         crate::NativeDecodeDevice::TrustedDevicePlugin(trusted),
         NativeDecodeLoadOptions {
@@ -494,8 +505,7 @@ pub(crate) fn fixture_decoder(
             decode_precision: onnx_runtime_session::DecodePrecision::Model,
             decode_batch: Some(1),
         },
-    )?;
-    Ok((directory, decoder))
+    )
 }
 
 #[cfg(test)]

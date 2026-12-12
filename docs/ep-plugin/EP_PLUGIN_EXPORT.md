@@ -126,6 +126,18 @@ On a CUDA runner, build the producer separately with
 `NXRT_CUDA_PLUGIN_PATH` to the resulting library and run
 `cargo test -p onnx-runtime-session --test trusted_cuda_plugin governed_cuda_plugin_denies_then_runs_with_host_funding -- --ignored`.
 
+To exercise the Engine's named append-growing decoder on CUDA device 0, use
+the same trusted shared image and run:
+
+```sh
+cargo test --locked -p onnx-genai-engine --lib resident_named_growing_governed_cuda_shared_image -- --ignored
+```
+
+The test uses the real governed factory through the plugin ABI, not a linked
+CUDA EP. It covers empty history, cancellation before commit, retry, and
+settlement of the Device ledger after Engine drop. On a non-CUDA host, build
+the test with `--no-run` instead of running the ignored test.
+
 ## TRUE NOW (verified 2026-08-10)
 
 These facts were verified personally by running the commands below on the branch.
