@@ -281,8 +281,14 @@ impl NativeStateBindings {
             } else {
                 match (&update, sequence_axis) {
                     (StateUpdate::Append, Some(token_axis))
-                        if declared
-                            .is_none_or(|(group, _)| group.kind == StateKind::FullAttention) =>
+                        if declared.is_none_or(|(group, _)| {
+                            matches!(
+                                group.kind,
+                                StateKind::FullAttention
+                                    | StateKind::MultiLatentAttention
+                                    | StateKind::SlidingAttention
+                            )
+                        }) =>
                     {
                         Some(ExactCpuUpdate::Append { token_axis })
                     }

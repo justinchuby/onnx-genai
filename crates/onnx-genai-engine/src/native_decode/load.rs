@@ -1356,6 +1356,15 @@ impl NativeDecodeSession {
             request_bindings: None,
             parameter_inputs: Vec::new(),
             conditioning_identity: None,
+            exact_source_ports: io
+                .into_iter()
+                .flat_map(|abi| {
+                    abi.encoder_hidden_states_input
+                        .iter()
+                        .chain(abi.cross_kv_inputs.iter().flatten())
+                })
+                .cloned()
+                .collect(),
             logits,
             conditioning_outputs: hidden_output.iter().cloned().collect::<Vec<_>>().into(),
             hidden_output,

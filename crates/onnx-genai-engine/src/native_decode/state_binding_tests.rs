@@ -305,6 +305,10 @@ fn resolved_io(definition: DecoderAbi) -> anyhow::Result<DecoderAbi> {
         .context("lower actual typed state workflow into Native decode ABI")
 }
 fn native() -> anyhow::Result<NativeDecodeSession> {
+    native_from_io(io())
+}
+
+fn native_from_io(io: DecoderAbi) -> anyhow::Result<NativeDecodeSession> {
     let session = InferenceSession::builder()
         .model_graph(
             build_graph()?,
@@ -313,10 +317,47 @@ fn native() -> anyhow::Result<NativeDecodeSession> {
         .device(DevicePreference::Cpu)
         .option("optimization", "none")
         .build()?;
-    let mut native = NativeDecodeSession::from_session_with_io(session, &resolved_io(io())?)?;
+    let mut native = NativeDecodeSession::from_session_with_io(session, &resolved_io(io)?)?;
     let scope = native.fixture_state_scope(24)?;
     native.bind_semantic_payload_scope(scope)?;
     Ok(native)
+}
+#[test]
+fn sequence_state_dense_attention_families_require_a_complete_retained_interval()
+-> anyhow::Result<()> {
+    use super::sequence_state::{MaterializedPosition, SequenceState};
+
+    for kind in [
+        StateKind::FullAttention,
+        StateKind::MultiLatentAttention,
+        StateKind::SlidingAttention,
+    ] {
+        let mut abi = io();
+        abi.state_groups[0].kind = kind;
+        let mut decoder = native_from_io(abi.clone())?;
+        let mut oracle = native_from_io(abi)?;
+        decoder.decode(&[2, 3], 0)?;
+        oracle.decode(&[2, 3], 0)?;
+        let tokens = crate::TokenIds::copy_from(
+            crate::ProcessorAllocationScope::standalone(64),
+            &[2, 3, 4],
+            crate::ProcessorAllocationRole::History,
+        )?;
+        let exact = SequenceState::capture(&mut decoder, tokens.clone())?;
+        // A shorter physical tensor alone does not identify which rows survived.
+        decoder.current_len = 3;
+        let error = SequenceState::capture(&mut decoder, tokens)
+            .err()
+            .context("short attention history unexpectedly admitted")?;
+        assert!(error.to_string().contains("past_kv"), "{error:#}");
+        decoder.current_len = 2;
+        decoder.decode(&[7], 2)?;
+        let suffix =
+            exact.restore_for_continuation(&mut decoder, MaterializedPosition(2), &[2, 3, 4])?;
+        assert_eq!(decoder.decode(suffix, 2)?[0], oracle.decode(&[4], 2)?[0]);
+        assert_eq!(content(&decoder), content(&oracle));
+    }
+    Ok(())
 }
 fn content(native: &NativeDecodeSession) -> Vec<(String, Vec<usize>, Vec<u8>)> {
     let mut result = native
