@@ -520,7 +520,7 @@ fn main() -> anyhow::Result<()> {
         return Ok(());
     }
     if rollback_check {
-        return check_rejected_prefix(native, &prompt, teacher);
+        return check_rejected_prefix(native, &prefix, &prompt, teacher);
     }
     if let Some((warmups, runs, steps)) = benchmark {
         println!(
@@ -654,6 +654,7 @@ fn process_usage() -> Option<ProcessUsage> {
 
 fn check_rejected_prefix(
     native: &mut onnx_genai_engine::native_decode::NativeDecodeSession,
+    prefix: &std::path::Path,
     prompt: &[u32],
     teacher: u32,
 ) -> anyhow::Result<()> {
@@ -741,8 +742,8 @@ fn check_rejected_prefix(
         );
         for (i, (actual, expected)) in replayed.iter().zip(&reference).enumerate() {
             ensure!(
-                actual.len() == expected.len(),
-                "rollback changed vocabulary width at continuation row {i}"
+                !actual.is_empty() && actual.len() == expected.len(),
+                "rollback returned empty or mismatched vocabulary logits at continuation row {i}"
             );
             ensure!(
                 actual
@@ -753,6 +754,23 @@ fn check_rejected_prefix(
                 draft.len()
             );
         }
+        let artifact = PathBuf::from(format!("{}.rollback{accepted}.f32", prefix.display()));
+        let mut file = std::io::BufWriter::new(
+            std::fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(&artifact)
+                .with_context(|| {
+                    format!(
+                        "create fresh rollback continuation logits {}",
+                        artifact.display()
+                    )
+                })?,
+        );
+        for value in replayed.iter().flatten() {
+            file.write_all(&value.to_le_bytes())?;
+        }
+        file.flush()?;
         println!(
             "{}",
             serde_json::json!({
@@ -760,6 +778,8 @@ fn check_rejected_prefix(
                 "accepted":accepted, "rolled_back_next_len":rolled_back_next_len,
                 "clean_next_len":clean_next_len,
                 "vocab_logits":replayed.iter().map(Vec::len).sum::<usize>(),
+                "logits_widths":replayed.iter().map(Vec::len).collect::<Vec<_>>(),
+                "logits":artifact, "dtype":"little_endian_f32",
                 "continuation_rows":replayed.len(), "staged_tails_and_carries":staged, "bitwise":true
             })
         );
