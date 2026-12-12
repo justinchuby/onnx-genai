@@ -1762,6 +1762,15 @@ fn workflow_file_corrupt_inventory_checksum_eof_and_quota_refuse_without_mutatio
     let owner = engine.create_session()?;
     engine.generate_in_session(owner, tokens(&[2, 4, 3], 1))?;
     let original = workflow_file(&engine, owner)?;
+    let mut bad_version = original.clone();
+    bad_version[7] = b'2';
+    let mut reader = std::io::Cursor::new(&bad_version);
+    let error = engine
+        .restore_workflow_session_state(owner, &mut reader, Default::default())
+        .expect_err("unknown format version must not publish");
+    assert!(format!("{error:#}").contains("unsupported workflow state magic/version"));
+    assert_eq!(reader.position(), 8, "reject before reading identity");
+    assert_eq!(workflow_file(&engine, owner)?, original);
     let mut bad_checksum = original.clone();
     let last = bad_checksum.len() - 1;
     bad_checksum[last] ^= 1;
@@ -1871,8 +1880,8 @@ fn workflow_file_fixed_loaded_identity_and_local_restore_version_are_not_importe
     assert!(format!("{error:#}").contains("identity"));
     assert_eq!(
         input.position(),
-        56,
-        "wrong loaded identity refuses before payload admission"
+        40,
+        "wrong loaded identity refuses before inventory lengths or payload admission"
     );
     Ok(())
 }
@@ -1987,8 +1996,8 @@ fn workflow_file_identity_is_fixed_for_actual_artifacts_and_semantic_metadata() 
         assert!(format!("{error:#}").contains("package identity"));
         assert_eq!(
             reader.position(),
-            56,
-            "identity refusal precedes manifest and payload reads"
+            40,
+            "identity refusal precedes inventory lengths, manifest and payload reads"
         );
         assert_eq!(workflow_file(&destination, target)?, before);
     }
