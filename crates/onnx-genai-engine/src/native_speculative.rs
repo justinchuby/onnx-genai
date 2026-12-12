@@ -2160,7 +2160,7 @@ fn check_compact_driver_prefix_equivalence(mut decoder: NativeDecodeSession) -> 
 #[cfg(all(test, target_os = "macos", feature = "staged-kv-tail-test-probe"))]
 #[test]
 #[ignore = "requires generated token-only ONNX fixture, clean retained-tail MLX image, and Metal"]
-fn compact_driver_refuses_unaudited_mlx_token_decoder() -> anyhow::Result<()> {
+fn compact_driver_checks_mlx_token_decoder_inventory() -> anyhow::Result<()> {
     use onnx_genai_metadata::{
         BatchLayout, DecoderAbi, DecoderStateGroup, DecoderStateInitializer,
         DecoderStateInitializerOrigin, DecoderStatePort, KvOwnership, LiteralValue, LoopStatePair,
@@ -2184,6 +2184,15 @@ fn compact_driver_refuses_unaudited_mlx_token_decoder() -> anyhow::Result<()> {
         std::env::var_os("NXRT_MLX_TOKEN_DECODER_ONNX")
             .context("set generated token decoder path")?,
     );
+    let mode = std::env::var("NXRT_MLX_TOKEN_DECODER_EXPECT")?;
+    let (expect_selector, expect_driver) = match mode.as_str() {
+        "audited" => (true, true),
+        "unaudited" => (true, false),
+        "unavailable" => (false, false),
+        _ => {
+            anyhow::bail!("set NXRT_MLX_TOKEN_DECODER_EXPECT to audited, unaudited, or unavailable")
+        }
+    };
     let manager = ProcessMemoryManager::new()?;
     let resources = || -> anyhow::Result<CpuMemoryResources> {
         let ledger = Arc::new(LedgerGovernor::new(LeaseLedger::new_for_device(
@@ -2350,7 +2359,17 @@ fn compact_driver_refuses_unaudited_mlx_token_decoder() -> anyhow::Result<()> {
             .decode(&[token], pos)
             .with_context(|| format!("retained decoder single-token prefill at {pos}"))?;
     }
-    for (accepted, prefix) in prefixes.iter().enumerate() {
+    if !expect_selector {
+        assert!(
+            decoder
+                .stage_cpu_verify_tail(&draft, prompt.len())?
+                .is_none()
+        );
+        assert_eq!(decoder.current_len(), prompt.len());
+        assert_eq!(state(&decoder)?, prefixes[0]);
+        decoder.reset()?;
+    }
+    for (accepted, prefix) in prefixes.iter().enumerate().filter(|_| expect_selector) {
         let (rows, stage) = decoder
             .stage_cpu_verify_tail(&draft, prompt.len())?
             .context("normal Native decoder partitioning did not admit retained compact draft")?;
@@ -2400,21 +2419,30 @@ fn compact_driver_refuses_unaudited_mlx_token_decoder() -> anyhow::Result<()> {
         control: None,
         callback: None,
     };
-    let error = driver
-        .advance_block(&mut block)
-        .err()
-        .context("clean MLX image has not audited Attention's semantic state")?;
-    let reason = format!("{error:#}");
-    assert!(
-        reason.contains("inventory complete Native semantic participants")
-            && reason.contains("Attention at opset 29 has no stateless semantic audit"),
-        "{reason}"
-    );
+    let result = driver.advance_block(&mut block);
     assert_eq!(block.stats.proposed_tokens, 2);
-    assert_eq!(block.stats.accepted_tokens, 0);
-    assert_eq!(driver.execution.n_verify, 0);
-    assert_eq!(driver.session.current_len(), prompt.len());
-    assert_eq!(state(driver.session)?, prefixes[0]);
+    if expect_driver {
+        assert!(result?.is_none());
+        assert_eq!(block.stats.accepted_tokens, 1);
+        assert_eq!(driver.execution.n_verify, 1);
+        assert_eq!(block.pending, [63]);
+        assert_eq!(driver.session.current_len(), prompt.len() + 1);
+        assert_eq!(state(driver.session)?, prefixes[1]);
+    } else {
+        let error = result
+            .err()
+            .context("unaudited MLX plan entered verification")?;
+        let reason = format!("{error:#}");
+        assert!(
+            reason.contains("inventory complete Native semantic participants")
+                && reason.contains("Attention at opset 29 has no stateless semantic audit"),
+            "{reason}"
+        );
+        assert_eq!(block.stats.accepted_tokens, 0);
+        assert_eq!(driver.execution.n_verify, 0);
+        assert_eq!(driver.session.current_len(), prompt.len());
+        assert_eq!(state(driver.session)?, prefixes[0]);
+    }
     Ok(())
 }
 
