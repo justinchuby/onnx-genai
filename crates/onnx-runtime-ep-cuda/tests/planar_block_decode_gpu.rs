@@ -37,7 +37,7 @@ use onnx_runtime_ep_cpu::kernels::planar_block_quant::{
     FP4_MICROSCALE_BLOCK, FP4_PACK_FACTOR, PlanarBlockFormat, PlanarLayout, planar_block_matmul,
 };
 use onnx_runtime_ep_cuda::runtime::cuptr;
-use onnx_runtime_ep_cuda::vmm_allocator::CudaVmmAllocator;
+use onnx_runtime_cuda_memory::vmm_allocator::CudaVmmAllocator;
 use onnx_runtime_ep_cuda::{
     CudaExecutionProvider, PLANAR_FORMAT_BLOCK_FP8, PLANAR_FORMAT_FP4_PLANAR,
     PlanarActivationDtype, PlanarLinearDims, admit_planar_linear, launch_planar_linear,
