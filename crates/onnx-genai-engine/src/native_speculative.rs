@@ -1005,7 +1005,7 @@ impl<'a> NativeSpeculativeDriver<'a> {
         }
         if keep == 0 {
             self.session
-                .restore_conditioning_checkpoint(conditioning.clone())?;
+                .restore_conditioning_checkpoint(conditioning)?;
         }
         Ok(())
     }

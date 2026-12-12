@@ -5654,6 +5654,43 @@ fn static_scalar(value: f32) -> NativeRequestInputValues {
 }
 
 #[test]
+fn conditioning_rollback_prepares_on_original_owner_before_publication() -> anyhow::Result<()> {
+    let mut io = tiny_decoder_io();
+    io.encoder_hidden_states_input = Some("explicit.conditioning".into());
+    let mut native = request_static_decoder_from(tiny_decoder(false), &io, true);
+    let bindings = native.bind_request_inputs(&static_scalar(10.0))?;
+    let mut decoder = native.enter_request_bindings(bindings)?;
+    decoder.decode(&[2], 0)?;
+    let checkpoint = decoder.capture_conditioning_checkpoint();
+    let expected = decoder
+        .conditioning_output("checkpoint_features")
+        .unwrap()
+        .to_vec();
+    decoder.decode(&[3], 1)?;
+    let current = decoder
+        .conditioning_output("checkpoint_features")
+        .unwrap()
+        .to_vec();
+    assert_ne!(expected, current);
+    let foreign = request_static_decoder_from(tiny_decoder(false), &io, true);
+    let error = decoder
+        .restore_conditioning_checkpoint(&foreign.capture_conditioning_checkpoint())
+        .unwrap_err();
+    assert!(error.to_string().contains("another decoder/provider"));
+    assert_eq!(
+        decoder.conditioning_output("checkpoint_features"),
+        Some(current.as_slice())
+    );
+    decoder.restore_conditioning_checkpoint(&checkpoint)?;
+    assert_eq!(
+        decoder.conditioning_output("checkpoint_features"),
+        Some(expected.as_slice())
+    );
+    assert_eq!(decoder.current_len(), 2);
+    Ok(())
+}
+
+#[test]
 fn cpu_hybrid_exact_checkpoint_restores_conditioning_outputs_with_identity() -> anyhow::Result<()> {
     use super::sequence_state::{MaterializedPosition, SequenceState};
 

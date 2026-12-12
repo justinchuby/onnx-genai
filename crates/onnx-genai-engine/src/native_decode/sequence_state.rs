@@ -3,7 +3,7 @@ use super::state_bindings::ExactCpuUpdate;
 use super::*;
 use crate::generation_payload::TokenIds;
 
-trait StateGroup {
+pub(super) trait StateGroup {
     type Candidate;
 
     fn prepare_restore(&self, decoder: &NativeDecodeSession) -> anyhow::Result<Self::Candidate>;

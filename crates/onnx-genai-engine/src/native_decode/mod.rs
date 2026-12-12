@@ -3455,10 +3455,10 @@ impl NativeDecodeSession {
     }
     pub(crate) fn restore_conditioning_checkpoint(
         &mut self,
-        checkpoint: NativeConditioningCheckpoint,
+        checkpoint: &NativeConditioningCheckpoint,
     ) -> anyhow::Result<()> {
-        self.validate_conditioning_checkpoint(&checkpoint)?;
-        self.last_conditioning = checkpoint.outputs;
+        use sequence_state::StateGroup as _;
+        self.last_conditioning = checkpoint.prepare_restore(self)?;
         Ok(())
     }
 }

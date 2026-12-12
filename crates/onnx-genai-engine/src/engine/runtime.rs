@@ -1200,7 +1200,7 @@ impl NativeDecoderTurnParticipant {
                     } else {
                         native.rewind(length)
                     };
-                    restored.and_then(|()| native.restore_conditioning_checkpoint(conditioning))
+                    restored.and_then(|()| native.restore_conditioning_checkpoint(&conditioning))
                 }
                 NativeTurnBaseline::Complete { snapshot, _lease } => {
                     native.ensure_logical_state(self.identity)?;
