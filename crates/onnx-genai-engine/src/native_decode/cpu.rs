@@ -1369,8 +1369,8 @@ impl NativeDecodeSession {
         let sequence_rows = self.invocation_sequence_rows(token_ids, supplied_inputs)?;
         if let Some(compact) = &self.compact_gqa {
             anyhow::ensure!(
-                sequence_rows == 1 && past_len == self.current_len,
-                "compact Native CPU GQA requires one forward row at the current cursor {}; restore the exact checkpoint and execute serially",
+                sequence_rows > 0 && past_len == self.current_len,
+                "compact Native CPU GQA requires nonempty forward rows at the current cursor {}; restore the exact checkpoint before continuing",
                 self.current_len
             );
             compact.validate_cut(previous, past_len)?;
@@ -1589,6 +1589,11 @@ impl NativeDecodeSession {
                 if let Some(compact) = &self.compact_gqa
                     && compact.past.contains(past)
                 {
+                    anyhow::ensure!(
+                        tensor.shape.get(2) == Some(&sequence_rows),
+                        "compact GQA candidate '{}' does not cover every forward row; check the private output shape",
+                        metadata.name
+                    );
                     let prior = bindings
                         .iter()
                         .find(|(name, _)| *name == past)

@@ -30,7 +30,7 @@
 //!   inputs.
 //!
 //! Separately, the Native CPU binder lowers an explicitly declared single
-//! sliding-attention layer with single-row FP32 geometry to an internal graph
+//! sliding-attention layer with batch-one FP32 geometry to an internal graph
 //! operator. That binder retains a bounded, contiguous Host suffix rather than
 //! a dense absolute-length present tensor. The saved cursor and row count
 //! identify its absolute positions; pinned sinks and CUDA are not admitted.
@@ -156,10 +156,13 @@ impl CompactGqaBinding {
         let (Some(q_heads), Some(kv_heads)) = (heads("num_heads"), heads("kv_num_heads")) else {
             return Ok(None);
         };
-        let [_, _, Dim::Static(q_hidden)] = source.value(*q).shape.as_slice() else {
+        let [_, query_rows, Dim::Static(q_hidden)] = source.value(*q).shape.as_slice() else {
             return Ok(None);
         };
-        if *q_hidden == 0 || !q_hidden.is_multiple_of(q_heads) || !q_heads.is_multiple_of(kv_heads)
+        if *q_hidden == 0
+            || *query_rows == Dim::Static(0)
+            || !q_hidden.is_multiple_of(q_heads)
+            || !q_heads.is_multiple_of(kv_heads)
         {
             return Ok(None);
         }
@@ -178,7 +181,7 @@ impl CompactGqaBinding {
         if [q, k, v].iter().any(|&&id| {
             let value = source.value(id);
             value.dtype != DataType::Float32
-                || !matches!(value.shape.as_slice(), [Dim::Static(1), Dim::Static(1), Dim::Static(n)] if *n > 0)
+                || !matches!(value.shape.as_slice(), [Dim::Static(1), rows, Dim::Static(n)] if rows == query_rows && *n > 0)
         }) || [pk, pv].iter().any(|&&id| {
             let value = source.value(id);
             value.dtype != DataType::Float32
@@ -249,10 +252,17 @@ pub(super) fn stage_compact_host_rows(
             "compact GQA retained K/V must have shape [1, heads, rows, width]; restore a matching Host checkpoint"
         );
     };
+    let &[1, candidate_heads, candidate_rows, candidate_width] = candidate.shape.as_slice() else {
+        anyhow::bail!(
+            "compact GQA candidate K/V must have shape [1, heads, rows, width]; bind the private candidate outputs"
+        );
+    };
     anyhow::ensure!(
         previous.dtype == DataType::Float32
             && candidate.dtype == DataType::Float32
-            && candidate.shape == [1, heads, 1, width]
+            && candidate_heads == heads
+            && candidate_width == width
+            && candidate_rows > 0
             && rows <= max_rows,
         "compact GQA retained/candidate geometry or dtype does not match; use matching f32 Host state and a bounded retained cut"
     );
@@ -262,20 +272,23 @@ pub(super) fn stage_compact_host_rows(
     let candidate = candidate
         .try_as_slice_f32()
         .context("compact GQA candidate K/V requires contiguous Host f32 backing")?;
-    let kept = rows.min(max_rows.saturating_sub(1));
-    let next_rows = if max_rows == 0 { 0 } else { kept + 1 };
+    let total = rows
+        .checked_add(candidate_rows)
+        .context("compact GQA candidate window length overflows")?;
+    let next_rows = max_rows.min(total);
+    let first = total - next_rows;
     Ok(allocator.fill(
         DataType::Float32,
         vec![1, heads, next_rows, width],
         |bytes| {
             for (index, word) in bytes.chunks_exact_mut(4).enumerate() {
                 let head = index / (next_rows * width);
-                let row = index / width % next_rows;
+                let row = first + index / width % next_rows;
                 let dim = index % width;
-                let value = if row == kept {
-                    candidate[head * width + dim]
+                let value = if row >= rows {
+                    candidate[(head * candidate_rows + row - rows) * width + dim]
                 } else {
-                    previous[(head * rows + rows - kept + row) * width + dim]
+                    previous[(head * rows + row) * width + dim]
                 };
                 word.copy_from_slice(&value.to_le_bytes());
             }
@@ -352,10 +365,16 @@ pub(super) fn lower_exclusive_state_ports(
         );
     };
     let (q, k, v) = (*q, *k, *v);
+    let output = node.outputs[0].context("compact GQA must have a live attention output")?;
+    graph.value_mut(output).shape = graph.value(q).shape.clone();
     for (candidate, retained) in present.into_iter().zip(past) {
         let mut shape = graph.value(retained).shape.clone();
         anyhow::ensure!(shape.len() == 4, "compact GQA state must be rank four");
-        shape[2] = onnx_runtime_ir::Dim::Static(1);
+        shape[2] = *graph
+            .value(q)
+            .shape
+            .get(1)
+            .context("compact GQA query must declare its sequence axis")?;
         graph.value_mut(candidate).shape = shape;
     }
     node.domain = "nxrt.internal".into();
@@ -980,6 +999,10 @@ mod tests {
             id
         });
         let rows = Dim::Symbolic(graph.create_symbol(Some("retained_rows".into())));
+        let query_rows = Dim::Symbolic(graph.create_symbol(Some("forward_rows".into())));
+        for id in [values[0], values[1], values[2], values[7]] {
+            graph.value_mut(id).shape[1] = query_rows;
+        }
         graph.value_mut(values[3]).shape[2] = rows;
         graph.value_mut(values[4]).shape[2] = rows;
         graph.value_mut(values[5]).shape[0] = rows;
@@ -1132,6 +1155,37 @@ mod tests {
             outputs[0].try_as_slice_f32(),
             dense_outputs[0].try_as_slice_f32()
         );
+        let q = Tensor::from_f32(&[1, 3, 2], &[0.; 6])?;
+        let k = Tensor::from_f32(&[1, 3, 1], &[1.; 3])?;
+        let v = Tensor::from_f32(&[1, 3, 1], &[9., 12., 15.])?;
+        let compact_chunk = session.run(&[
+            ("q", &q),
+            ("k", &k),
+            ("v", &v),
+            ("pk", &prior[3]),
+            ("pv", &prior[4]),
+            ("__nxrt_compact_positions", &prior[5]),
+            ("__nxrt_compact_query", &prior[6]),
+        ])?;
+        let seq = Tensor::from_raw(DataType::Int32, vec![1], &14i32.to_le_bytes())?;
+        let total = Tensor::from_raw(DataType::Int32, vec![], &15i32.to_le_bytes())?;
+        let dense_chunk = dense_session.run(&[
+            ("q", &q),
+            ("k", &k),
+            ("v", &v),
+            ("pk", &dense_inputs[0]),
+            ("pv", &dense_inputs[1]),
+            ("positions", &seq),
+            ("query", &total),
+        ])?;
+        assert_eq!(
+            compact_chunk[0].try_as_slice_f32(),
+            dense_chunk[0].try_as_slice_f32()
+        );
+        assert_eq!(
+            compact_chunk[0].try_as_slice_f32(),
+            Some([6., 6., 9., 9., 12., 12.].as_slice())
+        );
         let rolled = stage_compact_host_rows(&allocator, &prior[4], &outputs[2], 2)?;
         assert_eq!(rolled.shape, [1, 1, 2, 1]);
         assert_eq!(rolled.try_as_slice_f32(), Some([6., 9.].as_slice()));
@@ -1143,20 +1197,26 @@ mod tests {
         };
         let mut decoder =
             NativeDecodeSession::from_session_with_io(InferenceSession::from_graph(graph)?, &abi)?;
-        let step = |decoder: &mut NativeDecodeSession, cursor, value| -> Result<_> {
+        let step = |decoder: &mut NativeDecodeSession, cursor, values: &[f32]| -> Result<_> {
+            let rows = values.len();
             decoder.decode_next_logits_with_step_inputs(
                 &[],
                 cursor,
                 &[
-                    ("q".into(), Tensor::from_f32(&[1, 1, 2], &[0., 0.])?),
-                    ("k".into(), Tensor::from_f32(&[1, 1, 1], &[1.])?),
-                    ("v".into(), Tensor::from_f32(&[1, 1, 1], &[value])?),
+                    (
+                        "q".into(),
+                        Tensor::from_f32(&[1, rows, 2], &vec![0.; rows * 2])?,
+                    ),
+                    (
+                        "k".into(),
+                        Tensor::from_f32(&[1, rows, 1], &vec![1.; rows])?,
+                    ),
+                    ("v".into(), Tensor::from_f32(&[1, rows, 1], values)?),
                 ],
             )
         };
-        for (cursor, value) in [3., 6., 9.].into_iter().enumerate() {
-            step(&mut decoder, cursor, value)?;
-        }
+        let prefill = step(&mut decoder, 0, &[3., 6., 9.])?;
+        assert_eq!(prefill.last(), Some([6., 6.].as_slice()));
         assert_eq!(
             decoder.past["pv"].try_as_slice_f32(),
             Some([6., 9.].as_slice())
@@ -1167,10 +1227,10 @@ mod tests {
             crate::ProcessorAllocationRole::History,
         )?;
         let checkpoint = SequenceState::capture(&mut decoder, history)?;
-        step(&mut decoder, 3, 12.)?;
+        let continuation = step(&mut decoder, 3, &[12., 15.])?;
         assert_eq!(
             decoder.past["pv"].try_as_slice_f32(),
-            Some([9., 12.].as_slice())
+            Some([12., 15.].as_slice())
         );
         assert!(
             decoder
@@ -1179,7 +1239,7 @@ mod tests {
                 .to_string()
                 .contains("evicted window rows")
         );
-        assert_eq!(decoder.current_len(), 4);
+        assert_eq!(decoder.current_len(), 5);
         checkpoint.restore_for_continuation(
             &mut decoder,
             MaterializedPosition(3),
@@ -1190,18 +1250,19 @@ mod tests {
             Some([6., 9.].as_slice())
         );
         let retained = std::mem::replace(&mut decoder.past, super::super::NativePastMap::empty());
-        let error = step(&mut decoder, 3, 15.)
+        let error = step(&mut decoder, 3, &[12., 15.])
             .err()
             .context("missing compact state was accepted")?;
         assert!(format!("{error:#}").contains("missing required rows"));
         assert_eq!(decoder.current_len(), 3);
         assert!(decoder.past.is_empty());
         decoder.past = retained;
-        let resumed = step(&mut decoder, 3, 15.)?;
-        assert_eq!(resumed.last(), Some([10., 10.].as_slice()));
+        let resumed = step(&mut decoder, 3, &[12., 15.])?;
+        assert_eq!(resumed.last(), Some([12., 12.].as_slice()));
+        assert_eq!(resumed.last(), continuation.last());
         assert_eq!(
             decoder.past["pv"].try_as_slice_f32(),
-            Some([9., 15.].as_slice())
+            Some([12., 15.].as_slice())
         );
         Ok(())
     }
