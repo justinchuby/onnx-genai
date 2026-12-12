@@ -49,9 +49,7 @@ impl FixedCapacityHostDecoder {
                 .fallback_execution_provider(provider.clone())
                 .execution_resources(execution_resources.clone())
                 .sibling_executor_storage(sibling_storage.clone());
-            let mut decoder = bind(model, builder.build()?)?;
-            decoder.bind_semantic_payload_scope(scope.clone())?;
-            Ok(decoder)
+            bind(model, builder.build()?, Some(scope.clone()))
         })?;
         Ok(Self {
             active,
@@ -373,6 +371,7 @@ impl PairedImport {
 fn bind(
     model: &onnx_genai_mobius::models::decoder::BuiltModel,
     session: InferenceSession,
+    scope: Option<crate::ProcessorAllocationScope>,
 ) -> anyhow::Result<NativeDecodeSession> {
     let mut decoder = NativeDecodeSession::from_session_with_cuda_options_and_io(
         session,
@@ -381,7 +380,7 @@ fn bind(
             ..Default::default()
         },
         Some(&model.decoder),
-        None,
+        scope,
     )?;
     anyhow::ensure!(
         decoder.fixed_attention_context == Some(model.max_sequence_length),
@@ -407,6 +406,7 @@ fn fixture_bind(
             .device(onnx_runtime_session::DevicePreference::Cpu)
             .option("optimization", "none")
             .build()?,
+        None,
     )
 }
 
@@ -696,7 +696,7 @@ fn qualify_real_qwen4(profile: AttentionProfile) -> anyhow::Result<()> {
 
     eprintln!("build fresh 16-slot oracle, replay its prefix, and compare every logit");
     let mut oracle = pair
-        .oracle(|model, session| bind(model, session).map_err(|error| format!("{error:#}")))
+        .oracle(|model, session| bind(model, session, None).map_err(|error| format!("{error:#}")))
         .map_err(anyhow::Error::msg)?;
     assert_eq!(oracle.current_len(), 0);
     let prefix_rows = oracle
@@ -810,7 +810,7 @@ fn exercise_synthetic_import(logical_prefix: bool) -> anyhow::Result<()> {
     };
     let (plan, mut source, mut target) = PairedImport::prepare(&pair, fixture_bind)?;
     let mut oracle = pair
-        .oracle(|model, session| bind(model, session).map_err(|error| format!("{error:#}")))
+        .oracle(|model, session| bind(model, session, None).map_err(|error| format!("{error:#}")))
         .map_err(anyhow::Error::msg)?;
     let scope = target.fixture_state_scope(3)?;
     let memory = scope.memory_governor();
@@ -928,6 +928,27 @@ fn fixed_capacity_producer_qualification() {
 }
 
 #[test]
+fn fixed_capacity_initial_state_refuses_unfunded_descriptors() -> anyhow::Result<()> {
+    let dir = tempfile::tempdir()?;
+    let source = producer::open_fixture(dir.path());
+    let pair = CapacityPair::build(&source, 8, 16)
+        .and_then(CapacityPair::with_logical_prefix)
+        .map_err(anyhow::Error::msg)?;
+    let scope = crate::ProcessorAllocationScope::standalone(0);
+    let error = pair
+        .oracle(|model, session| {
+            bind(model, session, Some(scope.clone())).map_err(|error| format!("{error:#}"))
+        })
+        .err()
+        .context("fixed-capacity decoder installed initial state with no descriptor budget")?;
+    assert!(
+        error.contains("admit the complete Native past map"),
+        "{error}"
+    );
+    Ok(())
+}
+
+#[test]
 fn exclusive_growth_keeps_other_owners_and_rejects_the_old_checkpoint() -> anyhow::Result<()> {
     let dir = tempfile::tempdir()?;
     let path = producer::write_fixture(dir.path());
@@ -966,6 +987,8 @@ fn exclusive_growth_keeps_other_owners_and_rejects_the_old_checkpoint() -> anyho
     let prepared = prepare(16)?;
     let mut active = prepared.open_fixed_capacity_host_decoder(initial, larger)?;
     let mut other = prepared.open_fixed_capacity_host_decoder(initial, larger)?;
+    assert!(active.active.past.descriptor_bytes()? > 0);
+    assert!(active.pending.as_ref().unwrap().1.past.descriptor_bytes()? > 0);
     let history = [0, 1, 3, 2, 4, 5, 6, 1];
     active.decode(&history)?;
     other.decode(&history[..6])?;
