@@ -67,6 +67,7 @@ fn fixed_slot_body(
     let scatter = producer_of(output)?;
     if !scatter.domain.is_empty()
         || scatter.op_type != "ScatterElements"
+        || !scatter.overload.is_empty()
         || !matches!(scatter.attributes.get("axis"), Some(Attribute::Int(2)))
         || scatter.attributes.get("reduction").is_some()
         || scatter.inputs.first().copied().flatten() != Some(input)
@@ -84,8 +85,10 @@ fn fixed_slot_body(
     let slot = unsqueeze.inputs.first().copied().flatten()?;
     (expand.domain.is_empty()
         && expand.op_type == "Expand"
+        && expand.overload.is_empty()
         && unsqueeze.domain.is_empty()
         && unsqueeze.op_type == "Unsqueeze"
+        && unsqueeze.overload.is_empty()
         && body.inputs.contains(&slot)
         && body.value(slot).name.as_deref() == Some(positions))
     .then_some(())
@@ -649,6 +652,11 @@ mod fixed_slot_tests {
         scatter.attributes.insert("axis".into(), Attribute::Int(2));
         body.insert_node(scatter);
         assert!(fixed_slot_body(&body, past, present, "positions").is_some());
+
+        let scatter = body.value(present).producer.unwrap();
+        body.node_mut(scatter).overload = "alternate".into();
+        assert!(fixed_slot_body(&body, past, present, "positions").is_none());
+        body.node_mut(scatter).overload.clear();
 
         let old_reader = body.create_value(DataType::Float16, static_shape([1, 2, 8, 4]));
         body.insert_node(Node::new(
