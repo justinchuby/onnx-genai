@@ -333,7 +333,7 @@ mod tests {
         unsafe {
             let status = create(
                 c"Test".as_ptr(),
-                u32::MAX,
+                ort::OrtMemoryInfoDeviceType::MAX,
                 0,
                 0,
                 ort::OrtDeviceMemoryType_DEFAULT,

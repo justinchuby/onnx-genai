@@ -86,6 +86,120 @@ fn trusted_cuda_plugin_executes_without_cpu_fallback() -> Result<(), Box<dyn std
 
 #[test]
 #[ignore = "requires an NVIDIA GPU and a separately built CUDA cdylib; set NXRT_CUDA_PLUGIN_PATH"]
+fn governed_cuda_plugin_denies_then_runs_with_host_funding()
+-> Result<(), Box<dyn std::error::Error>> {
+    use onnx_runtime_ep_api::abi::GovernedDeviceMemory;
+    use onnx_runtime_memory_api::{DeviceKey, MemoryError, MemoryRole, Tier};
+    use onnx_runtime_memory_governor::{
+        HolderId, LeaseAccounting, LeaseLedger, MemoryAuthorityId, MemoryGovernor, MemoryLease,
+    };
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    #[derive(Debug)]
+    struct Observed {
+        ledger: Arc<LeaseLedger>,
+        largest_claim: AtomicU64,
+    }
+    impl LeaseAccounting for Observed {
+        fn try_claim(&self, tier: Tier, bytes: u64, role: MemoryRole) -> Result<(), MemoryError> {
+            LeaseAccounting::try_claim(self.ledger.as_ref(), tier, bytes, role)?;
+            self.largest_claim.fetch_max(bytes, Ordering::Relaxed);
+            Ok(())
+        }
+
+        fn release(&self, tier: Tier, bytes: u64) {
+            LeaseAccounting::release(self.ledger.as_ref(), tier, bytes);
+        }
+    }
+    struct Governor(Arc<Observed>);
+    impl MemoryGovernor for Governor {
+        fn authority_id(&self, _: Tier) -> MemoryAuthorityId {
+            LeaseAccounting::authority_id(self.0.ledger.as_ref()).unwrap()
+        }
+
+        fn reserve(
+            &self,
+            tier: Tier,
+            bytes: u64,
+            role: MemoryRole,
+            holder: HolderId,
+        ) -> Result<MemoryLease, MemoryError> {
+            self.0.try_claim(tier, bytes, role)?;
+            Ok(MemoryLease::new(tier, bytes, role, holder, self.0.clone()))
+        }
+
+        fn available(&self, tier: Tier) -> u64 {
+            self.0.ledger.available(tier)
+        }
+
+        fn used(&self, tier: Tier) -> u64 {
+            self.0.ledger.used(tier)
+        }
+    }
+
+    let path = cuda_plugin_path()?;
+    let ledger = LeaseLedger::new_for_device(DeviceKey::device(0), 0, 0, 0);
+    let observed = Arc::new(Observed {
+        ledger: ledger.clone(),
+        largest_claim: AtomicU64::new(0),
+    });
+    let memory = GovernedDeviceMemory::new(0, Arc::new(Governor(observed.clone())))?;
+    let cpu = Arc::new(CpuExecutionProvider::initialized_with_resources(
+        Default::default(),
+    )?);
+    let build = || -> Result<InferenceSession, Box<dyn std::error::Error>> {
+        // SAFETY: the runner supplies a trusted image with synchronous readback.
+        let plugin = unsafe {
+            PluginExecutionProvider::new_trusted_device(
+                path.clone(),
+                None,
+                "cuda_ep",
+                "cuda:0",
+                cpu.clone(),
+                Default::default(),
+                true,
+            )
+        }?
+        .require_governed_factory(memory.clone())?;
+        Ok(InferenceSession::builder()
+            .model_graph(relu_graph(4), Default::default())
+            .execution_provider(Arc::new(plugin))
+            .fallback_execution_provider(cpu.clone())
+            .option("optimization", "none")
+            .build()?)
+    };
+
+    let input = Tensor::from_f32(&[4], &[-3., 2., -1., 5.])?;
+    {
+        let mut denied = build()?;
+        let error = denied
+            .run(&[("x", &input)])
+            .err()
+            .expect("zero budget must deny staging");
+        assert!(
+            format!("{error:#}").contains("allocator rejected"),
+            "{error:#}"
+        );
+        assert_eq!(ledger.used(Tier::Device), 0);
+        assert_eq!(observed.largest_claim.load(Ordering::Relaxed), 0);
+    }
+    ledger.set_limit(Tier::Device, 64 << 20);
+    let mut funded = build()?;
+    let nodes: Vec<_> = funded
+        .graph()
+        .nodes
+        .values()
+        .map(|n| n.op_type.as_str())
+        .collect();
+    assert_eq!(nodes, ["NativePluginFused"]);
+    assert_eq!(observed.largest_claim.load(Ordering::Relaxed), 0);
+    let outputs = funded.run(&[("x", &input)])?;
+    assert_eq!(outputs[0].to_vec_f32(), [0., 2., 0., 5.]);
+    assert!(observed.largest_claim.load(Ordering::Relaxed) >= 16);
+    Ok(())
+}
+#[test]
+#[ignore = "requires an NVIDIA GPU and a separately built CUDA cdylib; set NXRT_CUDA_PLUGIN_PATH"]
 fn trusted_cuda_plugin_reuses_resident_input() -> Result<(), Box<dyn std::error::Error>> {
     use onnx_runtime_ep_api::abi::{PluginDeviceInput, PluginExecutionPlan, PluginLibrary};
 
