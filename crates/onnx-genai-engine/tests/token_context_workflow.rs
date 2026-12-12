@@ -252,7 +252,6 @@ fn package_with_generic_feature_state(geometry: Geometry) -> anyhow::Result<Path
         recurrence: { kind: invariant }
         management: runtime
         release_boundary: session
-        service_group: generic_feature
       token_history:"#,
         1,
     );
@@ -263,22 +262,6 @@ fn package_with_generic_feature_state(geometry: Geometry) -> anyhow::Result<Path
         inputs: { feature_state: initial_generic_feature, delta: accepted_len }
         outputs: { next_feature: generic_feature }
       - { kind: emit, value: context.output, output: hidden_states, mode: replace }"#,
-        1,
-    );
-    document = document.replacen(
-        "        groups:\n          token_history:",
-        r#"        groups:
-          generic_feature:
-            kind: encoder
-            layout: b
-            update: { kind: replace }
-            capabilities: { snapshot: true, fork: true }
-            ports:
-              generic_feature:
-                generic_feature:
-                  input: feature_state
-                  output: next_feature
-          token_history:"#,
         1,
     );
     fs::write(root.join("inference_metadata.yaml"), document)?;
