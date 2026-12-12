@@ -858,8 +858,8 @@ mod tanh_c {
 
 /// `MlasLogisticConstants`, `onnxruntime/core/mlas/lib/logistic.cpp`.
 ///
-/// `x86_64`-only for the same reason as [`tanh_c`].
-#[cfg(target_arch = "x86_64")]
+/// Shared by the x86 AVX2 and ARM64 NEON implementations.
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
 mod logistic_c {
     pub(super) const LOWER: f32 = -18.0;
     pub(super) const UPPER: f32 = 18.0;
@@ -1144,7 +1144,13 @@ pub(crate) fn sqrt_f32_slice(input: &[f32], output: &mut [f32]) {
 
 /// `y = 1 / (1 + e^-x)`.
 pub(crate) fn sigmoid_f32_slice(input: &[f32], output: &mut [f32]) {
-    dispatch!(input, output, sigmoid_scalar, sigmoid_avx2);
+    dispatch!(
+        input,
+        output,
+        sigmoid_scalar,
+        sigmoid_avx2,
+        neon_erf::sigmoid
+    );
 }
 
 /// `y = e^x`.

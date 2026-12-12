@@ -3,7 +3,7 @@
 
 use std::arch::aarch64::*;
 
-use super::{FRAC_1_SQRT_2_F32, erf_c};
+use super::{FRAC_1_SQRT_2_F32, erf_c, logistic_c};
 
 #[cfg(test)]
 static ERF_NEON_TEST_HITS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
@@ -165,6 +165,45 @@ pub(super) unsafe fn erf(input: &[f32], output: &mut [f32]) {
     ERF_NEON_TEST_HITS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     // SAFETY: caller establishes NEON; map checks lengths and bounds all accesses.
     unsafe { map(input, output, |x| erf_lanes::<false>(x)) };
+}
+
+#[inline]
+#[target_feature(enable = "neon")]
+unsafe fn sigmoid_lanes(x: float32x4_t) -> float32x4_t {
+    // IEEE FMIN/FMAX propagate NaNs, matching `clamp_nan_preserving` on AVX2.
+    let v = vminq_f32(
+        vmaxq_f32(x, vdupq_n_f32(logistic_c::LOWER)),
+        vdupq_n_f32(logistic_c::UPPER),
+    );
+    let v2 = vmulq_f32(v, v);
+    let mut p = vfmaq_f32(
+        vdupq_n_f32(logistic_c::ALPHA_7),
+        v2,
+        vdupq_n_f32(logistic_c::ALPHA_9),
+    );
+    p = vfmaq_f32(vdupq_n_f32(logistic_c::ALPHA_5), p, v2);
+    p = vfmaq_f32(vdupq_n_f32(logistic_c::ALPHA_3), p, v2);
+    p = vfmaq_f32(vdupq_n_f32(logistic_c::ALPHA_1), p, v2);
+    p = vmulq_f32(p, v);
+
+    let mut q = vfmaq_f32(
+        vdupq_n_f32(logistic_c::BETA_8),
+        v2,
+        vdupq_n_f32(logistic_c::BETA_10),
+    );
+    q = vfmaq_f32(vdupq_n_f32(logistic_c::BETA_6), q, v2);
+    q = vfmaq_f32(vdupq_n_f32(logistic_c::BETA_4), q, v2);
+    q = vfmaq_f32(vdupq_n_f32(logistic_c::BETA_2), q, v2);
+    q = vfmaq_f32(vdupq_n_f32(logistic_c::BETA_0), q, v2);
+
+    let poly = vaddq_f32(vdivq_f32(p, q), vdupq_n_f32(0.5));
+    vminq_f32(vmaxq_f32(poly, vdupq_n_f32(0.0)), vdupq_n_f32(1.0))
+}
+
+#[target_feature(enable = "neon")]
+pub(super) unsafe fn sigmoid(input: &[f32], output: &mut [f32]) {
+    // SAFETY: caller establishes NEON; map checks lengths and bounds all accesses.
+    unsafe { map(input, output, |x| sigmoid_lanes(x)) };
 }
 
 #[target_feature(enable = "neon")]

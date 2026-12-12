@@ -309,6 +309,31 @@ pub(crate) fn gemv_half_nk(
 
     let simd = simd_available(format);
     let rows = |j0: usize, acc: &mut [f32]| {
+        #[cfg(target_arch = "aarch64")]
+        if simd {
+            let mut offset = 0;
+            while offset + 2 <= acc.len() {
+                let r0 = &b[(j0 + offset) * k..(j0 + offset + 1) * k];
+                let r1 = &b[(j0 + offset + 1) * k..(j0 + offset + 2) * k];
+                // SAFETY: `simd_available(format)` confirmed NEON (+ FP16 for f16)
+                // and both row slices have exact length `k`.
+                let (v0, v1) = match format {
+                    HalfFormat::F16 => unsafe { dot_2rows_simd_f16(a, r0, r1, k) },
+                    HalfFormat::Bf16 => unsafe { dot_2rows_simd_bf16(a, r0, r1, k) },
+                };
+                acc[offset] = v0;
+                acc[offset + 1] = v1;
+                offset += 2;
+            }
+            if offset < acc.len() {
+                let row = &b[(j0 + offset) * k..(j0 + offset + 1) * k];
+                acc[offset] = match format {
+                    HalfFormat::F16 => unsafe { dot_row_simd_f16(a, row, k) },
+                    HalfFormat::Bf16 => unsafe { dot_row_simd_bf16(a, row, k) },
+                };
+            }
+            return;
+        }
         for (offset, slot) in acc.iter_mut().enumerate() {
             let row = &b[(j0 + offset) * k..(j0 + offset) * k + k];
             *slot = if simd {
@@ -752,6 +777,71 @@ stripe_neon_fn!(
 stripe_neon_fn!(stripe_simd_bf16, "neon", HalfFormat::Bf16, widen8_bf16_neon);
 
 #[cfg(target_arch = "aarch64")]
+macro_rules! dot_2rows_neon_fn {
+    ($name:ident, $features:literal, $format:expr, $widen8:expr) => {
+        #[target_feature(enable = $features)]
+        unsafe fn $name(a: &[f32], r0: &[u16], r1: &[u16], k: usize) -> (f32, f32) {
+            use std::arch::aarch64::*;
+            let ap = a.as_ptr();
+            let b0 = r0.as_ptr();
+            let b1 = r1.as_ptr();
+            unsafe {
+                let mut lo0 = [vdupq_n_f32(0.0); 4];
+                let mut hi0 = [vdupq_n_f32(0.0); 4];
+                let mut lo1 = [vdupq_n_f32(0.0); 4];
+                let mut hi1 = [vdupq_n_f32(0.0); 4];
+                let mut p = 0;
+                while p + 32 <= k {
+                    for c in 0..4 {
+                        let a0 = vld1q_f32(ap.add(p + c * 8));
+                        let a1 = vld1q_f32(ap.add(p + c * 8 + 4));
+                        let (w0, w1) = $widen8(b0.add(p + c * 8));
+                        let (v0, v1) = $widen8(b1.add(p + c * 8));
+                        lo0[c] = vfmaq_f32(lo0[c], w0, a0);
+                        hi0[c] = vfmaq_f32(hi0[c], w1, a1);
+                        lo1[c] = vfmaq_f32(lo1[c], v0, a0);
+                        hi1[c] = vfmaq_f32(hi1[c], v1, a1);
+                    }
+                    p += 32;
+                }
+                while p + 8 <= k {
+                    let a0 = vld1q_f32(ap.add(p));
+                    let a1 = vld1q_f32(ap.add(p + 4));
+                    let (w0, w1) = $widen8(b0.add(p));
+                    let (v0, v1) = $widen8(b1.add(p));
+                    lo0[0] = vfmaq_f32(lo0[0], w0, a0);
+                    hi0[0] = vfmaq_f32(hi0[0], w1, a1);
+                    lo1[0] = vfmaq_f32(lo1[0], v0, a0);
+                    hi1[0] = vfmaq_f32(hi1[0], v1, a1);
+                    p += 8;
+                }
+                let reduce = |lo: [float32x4_t; 4], hi: [float32x4_t; 4]| {
+                    let clo = vaddq_f32(vaddq_f32(lo[0], lo[1]), vaddq_f32(lo[2], lo[3]));
+                    let chi = vaddq_f32(vaddq_f32(hi[0], hi[1]), vaddq_f32(hi[2], hi[3]));
+                    let mut lanes = [0.0f32; 8];
+                    vst1q_f32(lanes.as_mut_ptr(), clo);
+                    vst1q_f32(lanes.as_mut_ptr().add(4), chi);
+                    let mut total = 0.0f32;
+                    for lane in lanes {
+                        total += lane;
+                    }
+                    total
+                };
+                let mut t0 = reduce(lo0, hi0);
+                let mut t1 = reduce(lo1, hi1);
+                while p < k {
+                    let av = *ap.add(p);
+                    t0 = widen_scalar($format, *b0.add(p)).mul_add(av, t0);
+                    t1 = widen_scalar($format, *b1.add(p)).mul_add(av, t1);
+                    p += 1;
+                }
+                (t0, t1)
+            }
+        }
+    };
+}
+
+#[cfg(target_arch = "aarch64")]
 dot_row_neon_fn!(
     dot_row_simd_f16,
     "neon,fp16",
@@ -761,6 +851,20 @@ dot_row_neon_fn!(
 #[cfg(target_arch = "aarch64")]
 dot_row_neon_fn!(
     dot_row_simd_bf16,
+    "neon",
+    HalfFormat::Bf16,
+    widen8_bf16_neon
+);
+#[cfg(target_arch = "aarch64")]
+dot_2rows_neon_fn!(
+    dot_2rows_simd_f16,
+    "neon,fp16",
+    HalfFormat::F16,
+    widen8_f16_neon
+);
+#[cfg(target_arch = "aarch64")]
+dot_2rows_neon_fn!(
+    dot_2rows_simd_bf16,
     "neon",
     HalfFormat::Bf16,
     widen8_bf16_neon

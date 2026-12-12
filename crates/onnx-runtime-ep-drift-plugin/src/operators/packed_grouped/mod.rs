@@ -426,8 +426,14 @@ pub(crate) fn emit_graph(
             .as_ref()
             .is_some_and(|(up, _)| up.format() == Format::Q4K && expert_bytes(up) == bytes)
         && layout.k.is_multiple_of(Format::Q4K.block().0);
+    let slices = (columns as u32).div_ceil(4);
+    let sg_per_wg = if fast_q4k && slices >= 4 && graph.supports_x_workgroup(128)? {
+        4usize
+    } else {
+        1usize
+    };
     let source = if fast_q4k {
-        shader::fast_q4k_swiglu(bytes, layout.n, layout.k, route_row)
+        shader::fast_q4k_swiglu(bytes, layout.n, layout.k, route_row, sg_per_wg)
     } else if let Some((up, _)) = &up {
         shader::separate_swiglu(
             (metadata.format(), bytes),
@@ -458,8 +464,13 @@ pub(crate) fn emit_graph(
     ];
     ports.extend(up.as_ref().map(|(_, value)| (c"up_weights", value)));
     let projected = Tensor::new([1, 1, rows, columns], Scalar::F32)?;
-    let slices = (columns as u32).div_ceil(4);
-    let (grid, group) = if subgroup {
+    let (grid, group) = if fast_q4k {
+        let groups_z = slices.div_ceil(sg_per_wg as u32);
+        (
+            [32 * sg_per_wg as u32, rows as u32, groups_z],
+            Some([32 * sg_per_wg as u32, 1, 1]),
+        )
+    } else if subgroup {
         ([32, rows as u32, slices], Some([32, 1, 1]))
     } else {
         ([rows as u32, 1, slices], None)

@@ -121,17 +121,29 @@ pub(super) fn separate_swiglu(
     projection_source(&projections, true, 1, n, k, route_row, subgroup, false)
 }
 
-pub(super) fn fast_q4k_swiglu(bytes: usize, n: usize, k: usize, route_row: RouteRow) -> String {
+pub(super) fn fast_q4k_swiglu(
+    bytes: usize,
+    n: usize,
+    k: usize,
+    route_row: RouteRow,
+    sg_per_wg: usize,
+) -> String {
     let blocks = k / 256;
     let total_pairs = blocks * 4;
     let last_col = n - 1;
     let token = route_row.expression();
+    // Loop-order-flipped Q4_K SwiGLU matching `metal_q8_4col`: each word loads
+    // `xl`/`xh` once (only 2 float4 registers) and reuses them across all 4
+    // columns x 2 banks (8x reuse, zero barriers, zero threadgroup memory).
+    // Scales/mins are decoded after the 8-word dot loop to minimize live regs.
     format!(
         r#"
 MAIN_FUNCTION($0) {{
-  int tid = ucl::GetLocalId<0>();
+  int local = ucl::GetLocalId<0>();
+  int tid = local & 31;
+  int sg = local >> 5;
   int row = ucl::GetGlobalId<1>();
-  int slice = ucl::GetGlobalId<2>();
+  int slice = ucl::GetGroupId<2>() * {sg_per_wg} + sg;
   if (row >= args.output.Width() || slice >= args.output.Slices()) return;
   int4 route = args.routes.Read(0, 0, row / 2);
   int slot = 2 * (row % 2);
@@ -154,77 +166,76 @@ MAIN_FUNCTION($0) {{
     int s_off = (pair & 1) * 2;
     int hi_pair = pair >= 2 ? 1 : 0;
     int x_base = block * 64 + pair * 16;
-    float4 xl0 = args.x.Read(token, 0, x_base);
-    float4 xl1 = args.x.Read(token, 0, x_base + 1);
-    float4 xl2 = args.x.Read(token, 0, x_base + 2);
-    float4 xl3 = args.x.Read(token, 0, x_base + 3);
-    float4 xl4 = args.x.Read(token, 0, x_base + 4);
-    float4 xl5 = args.x.Read(token, 0, x_base + 5);
-    float4 xl6 = args.x.Read(token, 0, x_base + 6);
-    float4 xl7 = args.x.Read(token, 0, x_base + 7);
-    float4 xh0 = args.x.Read(token, 0, x_base + 8);
-    float4 xh1 = args.x.Read(token, 0, x_base + 9);
-    float4 xh2 = args.x.Read(token, 0, x_base + 10);
-    float4 xh3 = args.x.Read(token, 0, x_base + 11);
-    float4 xh4 = args.x.Read(token, 0, x_base + 12);
-    float4 xh5 = args.x.Read(token, 0, x_base + 13);
-    float4 xh6 = args.x.Read(token, 0, x_base + 14);
-    float4 xh7 = args.x.Read(token, 0, x_base + 15);
-    float4 sl = (xl0 + xl1) + (xl2 + xl3) + (xl4 + xl5) + (xl6 + xl7);
-    float4 sh = (xh0 + xh1) + (xh2 + xh3) + (xh4 + xh5) + (xh6 + xh7);
+    int q_off = 16 + pair * 32;
+    device const uchar* pg0 = w_gate + (c0 * {blocks} + block) * 144;
+    device const uchar* pg1 = w_gate + (c1 * {blocks} + block) * 144;
+    device const uchar* pg2 = w_gate + (c2 * {blocks} + block) * 144;
+    device const uchar* pg3 = w_gate + (c3 * {blocks} + block) * 144;
+    device const uchar* pu0 = w_up + (c0 * {blocks} + block) * 144;
+    device const uchar* pu1 = w_up + (c1 * {blocks} + block) * 144;
+    device const uchar* pu2 = w_up + (c2 * {blocks} + block) * 144;
+    device const uchar* pu3 = w_up + (c3 * {blocks} + block) * 144;
+    device const uint* qg0 = reinterpret_cast<device const uint*>(pg0 + q_off);
+    device const uint* qg1 = reinterpret_cast<device const uint*>(pg1 + q_off);
+    device const uint* qg2 = reinterpret_cast<device const uint*>(pg2 + q_off);
+    device const uint* qg3 = reinterpret_cast<device const uint*>(pg3 + q_off);
+    device const uint* qu0 = reinterpret_cast<device const uint*>(pu0 + q_off);
+    device const uint* qu1 = reinterpret_cast<device const uint*>(pu1 + q_off);
+    device const uint* qu2 = reinterpret_cast<device const uint*>(pu2 + q_off);
+    device const uint* qu3 = reinterpret_cast<device const uint*>(pu3 + q_off);
+    float4 sl = float4(0.0f);
+    float4 sh = float4(0.0f);
+    float dlg0 = 0.0f, dlg1 = 0.0f, dlg2 = 0.0f, dlg3 = 0.0f;
+    float dhg0 = 0.0f, dhg1 = 0.0f, dhg2 = 0.0f, dhg3 = 0.0f;
+    float dlu0 = 0.0f, dlu1 = 0.0f, dlu2 = 0.0f, dlu3 = 0.0f;
+    float dhu0 = 0.0f, dhu1 = 0.0f, dhu2 = 0.0f, dhu3 = 0.0f;
+    for (int w = 0; w < 8; ++w) {{
+      float4 xl = args.x.Read(token, 0, x_base + w);
+      float4 xh = args.x.Read(token, 0, x_base + 8 + w);
+      sl += xl;
+      sh += xh;
+      uint q;
+      q = qg0[w]; dlg0 += dot(xl, float4(as_type<uchar4>(q) & uchar4(15))); dhg0 += dot(xh, float4(as_type<uchar4>(q >> 4u) & uchar4(15)));
+      q = qg1[w]; dlg1 += dot(xl, float4(as_type<uchar4>(q) & uchar4(15))); dhg1 += dot(xh, float4(as_type<uchar4>(q >> 4u) & uchar4(15)));
+      q = qg2[w]; dlg2 += dot(xl, float4(as_type<uchar4>(q) & uchar4(15))); dhg2 += dot(xh, float4(as_type<uchar4>(q >> 4u) & uchar4(15)));
+      q = qg3[w]; dlg3 += dot(xl, float4(as_type<uchar4>(q) & uchar4(15))); dhg3 += dot(xh, float4(as_type<uchar4>(q >> 4u) & uchar4(15)));
+      q = qu0[w]; dlu0 += dot(xl, float4(as_type<uchar4>(q) & uchar4(15))); dhu0 += dot(xh, float4(as_type<uchar4>(q >> 4u) & uchar4(15)));
+      q = qu1[w]; dlu1 += dot(xl, float4(as_type<uchar4>(q) & uchar4(15))); dhu1 += dot(xh, float4(as_type<uchar4>(q >> 4u) & uchar4(15)));
+      q = qu2[w]; dlu2 += dot(xl, float4(as_type<uchar4>(q) & uchar4(15))); dhu2 += dot(xh, float4(as_type<uchar4>(q >> 4u) & uchar4(15)));
+      q = qu3[w]; dlu3 += dot(xl, float4(as_type<uchar4>(q) & uchar4(15))); dhu3 += dot(xh, float4(as_type<uchar4>(q >> 4u) & uchar4(15)));
+    }}
     float sum_lo = (sl.x + sl.y) + (sl.z + sl.w);
     float sum_hi = (sh.x + sh.y) + (sh.z + sh.w);
-    int cols[4] = {{c0, c1, c2, c3}};
-    float g_acc[4] = {{g0, g1, g2, g3}};
-    float u_acc[4] = {{u0, u1, u2, u3}};
-    for (int ci = 0; ci < 4; ++ci) {{
-      int b_off = (cols[ci] * {blocks} + block) * 144;
-      for (int bank = 0; bank < 2; ++bank) {{
-        device const uchar* p = (bank == 0 ? w_gate : w_up) + b_off;
-        half2 dm = half2(*reinterpret_cast<device const packed_half2*>(p));
-        float d = float(dm.x);
-        float dmin = float(dm.y);
-        uint sl0 = uint(p[4 + s_off]);
-        uint sl1 = uint(p[5 + s_off]);
-        uint ml0 = uint(p[8 + s_off]);
-        uint ml1 = uint(p[9 + s_off]);
-        uint sc0 = sl0 & 63u;
-        uint sc1 = sl1 & 63u;
-        uint m0 = ml0 & 63u;
-        uint m1 = ml1 & 63u;
-        if (hi_pair != 0) {{
-          uint h0 = uint(p[12 + s_off]);
-          uint h1 = uint(p[13 + s_off]);
-          sc0 = (h0 & 15u) | ((sl0 >> 6u) << 4u);
-          m0 = (h0 >> 4u) | ((ml0 >> 6u) << 4u);
-          sc1 = (h1 & 15u) | ((sl1 >> 6u) << 4u);
-          m1 = (h1 >> 4u) | ((ml1 >> 6u) << 4u);
-        }}
-        uint4 q0 = uint4(*reinterpret_cast<device const packed_uint4*>(p + 16 + pair * 32));
-        uint4 q1 = uint4(*reinterpret_cast<device const packed_uint4*>(p + 32 + pair * 32));
-        float dl = dot(xl0, float4(as_type<uchar4>(q0.x) & uchar4(15)))
-                 + dot(xl1, float4(as_type<uchar4>(q0.y) & uchar4(15)))
-                 + dot(xl2, float4(as_type<uchar4>(q0.z) & uchar4(15)))
-                 + dot(xl3, float4(as_type<uchar4>(q0.w) & uchar4(15)))
-                 + dot(xl4, float4(as_type<uchar4>(q1.x) & uchar4(15)))
-                 + dot(xl5, float4(as_type<uchar4>(q1.y) & uchar4(15)))
-                 + dot(xl6, float4(as_type<uchar4>(q1.z) & uchar4(15)))
-                 + dot(xl7, float4(as_type<uchar4>(q1.w) & uchar4(15)));
-        float dh = dot(xh0, float4(as_type<uchar4>(q0.x >> 4u) & uchar4(15)))
-                 + dot(xh1, float4(as_type<uchar4>(q0.y >> 4u) & uchar4(15)))
-                 + dot(xh2, float4(as_type<uchar4>(q0.z >> 4u) & uchar4(15)))
-                 + dot(xh3, float4(as_type<uchar4>(q0.w >> 4u) & uchar4(15)))
-                 + dot(xh4, float4(as_type<uchar4>(q1.x >> 4u) & uchar4(15)))
-                 + dot(xh5, float4(as_type<uchar4>(q1.y >> 4u) & uchar4(15)))
-                 + dot(xh6, float4(as_type<uchar4>(q1.z >> 4u) & uchar4(15)))
-                 + dot(xh7, float4(as_type<uchar4>(q1.w >> 4u) & uchar4(15)));
-        float contrib = fma(d * float(sc0), dl, -dmin * float(m0) * sum_lo)
-                      + fma(d * float(sc1), dh, -dmin * float(m1) * sum_hi);
-        if (bank == 0) g_acc[ci] += contrib; else u_acc[ci] += contrib;
+    device const uchar* ptrs[8] = {{pg0, pg1, pg2, pg3, pu0, pu1, pu2, pu3}};
+    float dls[8] = {{dlg0, dlg1, dlg2, dlg3, dlu0, dlu1, dlu2, dlu3}};
+    float dhs[8] = {{dhg0, dhg1, dhg2, dhg3, dhu0, dhu1, dhu2, dhu3}};
+    float res[8];
+    for (int k = 0; k < 8; ++k) {{
+      device const uchar* p = ptrs[k];
+      half2 dm = half2(*reinterpret_cast<device const packed_half2*>(p));
+      float d = float(dm.x);
+      float dmin = float(dm.y);
+      uint sl0 = uint(p[4 + s_off]);
+      uint sl1 = uint(p[5 + s_off]);
+      uint ml0 = uint(p[8 + s_off]);
+      uint ml1 = uint(p[9 + s_off]);
+      uint sc0 = sl0 & 63u;
+      uint sc1 = sl1 & 63u;
+      uint m0 = ml0 & 63u;
+      uint m1 = ml1 & 63u;
+      if (hi_pair != 0) {{
+        uint h0 = uint(p[12 + s_off]);
+        uint h1 = uint(p[13 + s_off]);
+        sc0 = (h0 & 15u) | ((sl0 >> 6u) << 4u);
+        m0 = (h0 >> 4u) | ((ml0 >> 6u) << 4u);
+        sc1 = (h1 & 15u) | ((sl1 >> 6u) << 4u);
+        m1 = (h1 >> 4u) | ((ml1 >> 6u) << 4u);
       }}
+      res[k] = fma(d * float(sc0), dls[k], -dmin * float(m0) * sum_lo)
+             + fma(d * float(sc1), dhs[k], -dmin * float(m1) * sum_hi);
     }}
-    g0 = g_acc[0]; g1 = g_acc[1]; g2 = g_acc[2]; g3 = g_acc[3];
-    u0 = u_acc[0]; u1 = u_acc[1]; u2 = u_acc[2]; u3 = u_acc[3];
+    g0 += res[0]; g1 += res[1]; g2 += res[2]; g3 += res[3];
+    u0 += res[4]; u1 += res[5]; u2 += res[6]; u3 += res[7];
   }}
   float4 gate_sum = float4(
       ucl::SubGroupReduceAdd(g0), ucl::SubGroupReduceAdd(g1),
@@ -281,30 +292,38 @@ MAIN_FUNCTION($0) {{
       int s_off = (pair & 1) * 2;
       int hi_pair = pair >= 2 ? 1 : 0;
       int x_base = block * 64 + pair * 16;
-      float4 xl0 = args.x.Read(token, 0, x_base);
-      float4 xl1 = args.x.Read(token, 0, x_base + 1);
-      float4 xl2 = args.x.Read(token, 0, x_base + 2);
-      float4 xl3 = args.x.Read(token, 0, x_base + 3);
-      float4 xl4 = args.x.Read(token, 0, x_base + 4);
-      float4 xl5 = args.x.Read(token, 0, x_base + 5);
-      float4 xl6 = args.x.Read(token, 0, x_base + 6);
-      float4 xl7 = args.x.Read(token, 0, x_base + 7);
-      float4 xh0 = args.x.Read(token, 0, x_base + 8);
-      float4 xh1 = args.x.Read(token, 0, x_base + 9);
-      float4 xh2 = args.x.Read(token, 0, x_base + 10);
-      float4 xh3 = args.x.Read(token, 0, x_base + 11);
-      float4 xh4 = args.x.Read(token, 0, x_base + 12);
-      float4 xh5 = args.x.Read(token, 0, x_base + 13);
-      float4 xh6 = args.x.Read(token, 0, x_base + 14);
-      float4 xh7 = args.x.Read(token, 0, x_base + 15);
-      float4 sl = (xl0 + xl1) + (xl2 + xl3) + (xl4 + xl5) + (xl6 + xl7);
-      float4 sh = (xh0 + xh1) + (xh2 + xh3) + (xh4 + xh5) + (xh6 + xh7);
+      int q_off = 16 + pair * 32;
+      device const uchar* p0 = w_exp + (c0 * {blocks} + block) * 144;
+      device const uchar* p1 = w_exp + (c1 * {blocks} + block) * 144;
+      device const uchar* p2 = w_exp + (c2 * {blocks} + block) * 144;
+      device const uchar* p3 = w_exp + (c3 * {blocks} + block) * 144;
+      device const uint* q0 = reinterpret_cast<device const uint*>(p0 + q_off);
+      device const uint* q1 = reinterpret_cast<device const uint*>(p1 + q_off);
+      device const uint* q2 = reinterpret_cast<device const uint*>(p2 + q_off);
+      device const uint* q3 = reinterpret_cast<device const uint*>(p3 + q_off);
+      float4 sl = float4(0.0f);
+      float4 sh = float4(0.0f);
+      float dl0 = 0.0f, dl1 = 0.0f, dl2 = 0.0f, dl3 = 0.0f;
+      float dh0 = 0.0f, dh1 = 0.0f, dh2 = 0.0f, dh3 = 0.0f;
+      for (int w = 0; w < 8; ++w) {{
+        float4 xl = args.x.Read(token, 0, x_base + w);
+        float4 xh = args.x.Read(token, 0, x_base + 8 + w);
+        sl += xl;
+        sh += xh;
+        uint q;
+        q = q0[w]; dl0 += dot(xl, float4(as_type<uchar4>(q) & uchar4(15))); dh0 += dot(xh, float4(as_type<uchar4>(q >> 4u) & uchar4(15)));
+        q = q1[w]; dl1 += dot(xl, float4(as_type<uchar4>(q) & uchar4(15))); dh1 += dot(xh, float4(as_type<uchar4>(q >> 4u) & uchar4(15)));
+        q = q2[w]; dl2 += dot(xl, float4(as_type<uchar4>(q) & uchar4(15))); dh2 += dot(xh, float4(as_type<uchar4>(q >> 4u) & uchar4(15)));
+        q = q3[w]; dl3 += dot(xl, float4(as_type<uchar4>(q) & uchar4(15))); dh3 += dot(xh, float4(as_type<uchar4>(q >> 4u) & uchar4(15)));
+      }}
       float sum_lo = (sl.x + sl.y) + (sl.z + sl.w);
       float sum_hi = (sh.x + sh.y) + (sh.z + sh.w);
-      int cols[4] = {{c0, c1, c2, c3}};
-      float acc[4] = {{a0, a1, a2, a3}};
+      device const uchar* ptrs[4] = {{p0, p1, p2, p3}};
+      float dls[4] = {{dl0, dl1, dl2, dl3}};
+      float dhs[4] = {{dh0, dh1, dh2, dh3}};
+      float res[4];
       for (int ci = 0; ci < 4; ++ci) {{
-        device const uchar* p = w_exp + (cols[ci] * {blocks} + block) * 144;
+        device const uchar* p = ptrs[ci];
         half2 dm = half2(*reinterpret_cast<device const packed_half2*>(p));
         float d = float(dm.x);
         float dmin = float(dm.y);
@@ -324,28 +343,10 @@ MAIN_FUNCTION($0) {{
           sc1 = (h1 & 15u) | ((sl1 >> 6u) << 4u);
           m1 = (h1 >> 4u) | ((ml1 >> 6u) << 4u);
         }}
-        uint4 q0 = uint4(*reinterpret_cast<device const packed_uint4*>(p + 16 + pair * 32));
-        uint4 q1 = uint4(*reinterpret_cast<device const packed_uint4*>(p + 32 + pair * 32));
-        float dl = dot(xl0, float4(as_type<uchar4>(q0.x) & uchar4(15)))
-                 + dot(xl1, float4(as_type<uchar4>(q0.y) & uchar4(15)))
-                 + dot(xl2, float4(as_type<uchar4>(q0.z) & uchar4(15)))
-                 + dot(xl3, float4(as_type<uchar4>(q0.w) & uchar4(15)))
-                 + dot(xl4, float4(as_type<uchar4>(q1.x) & uchar4(15)))
-                 + dot(xl5, float4(as_type<uchar4>(q1.y) & uchar4(15)))
-                 + dot(xl6, float4(as_type<uchar4>(q1.z) & uchar4(15)))
-                 + dot(xl7, float4(as_type<uchar4>(q1.w) & uchar4(15)));
-        float dh = dot(xh0, float4(as_type<uchar4>(q0.x >> 4u) & uchar4(15)))
-                 + dot(xh1, float4(as_type<uchar4>(q0.y >> 4u) & uchar4(15)))
-                 + dot(xh2, float4(as_type<uchar4>(q0.z >> 4u) & uchar4(15)))
-                 + dot(xh3, float4(as_type<uchar4>(q0.w >> 4u) & uchar4(15)))
-                 + dot(xh4, float4(as_type<uchar4>(q1.x >> 4u) & uchar4(15)))
-                 + dot(xh5, float4(as_type<uchar4>(q1.y >> 4u) & uchar4(15)))
-                 + dot(xh6, float4(as_type<uchar4>(q1.z >> 4u) & uchar4(15)))
-                 + dot(xh7, float4(as_type<uchar4>(q1.w >> 4u) & uchar4(15)));
-        acc[ci] += fma(d * float(sc0), dl, -dmin * float(m0) * sum_lo)
-                 + fma(d * float(sc1), dh, -dmin * float(m1) * sum_hi);
+        res[ci] = fma(d * float(sc0), dls[ci], -dmin * float(m0) * sum_lo)
+                + fma(d * float(sc1), dhs[ci], -dmin * float(m1) * sum_hi);
       }}
-      a0 = acc[0]; a1 = acc[1]; a2 = acc[2]; a3 = acc[3];
+      a0 += res[0]; a1 += res[1]; a2 += res[2]; a3 += res[3];
     }}
     a0 += ucl::SubGroupShuffleDown(a0, 4u); a0 += ucl::SubGroupShuffleDown(a0, 2u); a0 += ucl::SubGroupShuffleDown(a0, 1u);
     a1 += ucl::SubGroupShuffleDown(a1, 4u); a1 += ucl::SubGroupShuffleDown(a1, 2u); a1 += ucl::SubGroupShuffleDown(a1, 1u);

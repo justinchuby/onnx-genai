@@ -2062,7 +2062,7 @@ unsafe fn dot_q8_0_4rows_neon_fp16(
                 u16::from_le_bytes([*bp3, *bp3.add(1)]),
             ];
             let scales = vcvt_f32_f16(vreinterpret_f16_u16(vld1_u16(raw_scales.as_ptr())));
-            macro_rules! dot_row {
+            macro_rules! dot_row_vec {
                 ($bp:expr) => {{
                     let q_lo = vld1q_s8($bp.add(2).cast::<i8>());
                     let q_hi = vld1q_s8($bp.add(18).cast::<i8>());
@@ -2078,11 +2078,15 @@ unsafe fn dot_q8_0_4rows_neon_fp16(
                     d1 = vfmaq_f32(d1, x5, vcvtq_f32_s32(vmovl_high_s16(s45)));
                     d2 = vfmaq_f32(d2, x6, vcvtq_f32_s32(vmovl_s16(vget_low_s16(s67))));
                     d3 = vfmaq_f32(d3, x7, vcvtq_f32_s32(vmovl_high_s16(s67)));
-                    vaddvq_f32(vaddq_f32(vaddq_f32(d0, d1), vaddq_f32(d2, d3)))
+                    vaddq_f32(vaddq_f32(d0, d1), vaddq_f32(d2, d3))
                 }};
             }
-            let dots = [dot_row!(bp0), dot_row!(bp1), dot_row!(bp2), dot_row!(bp3)];
-            acc = vfmaq_f32(acc, scales, vld1q_f32(dots.as_ptr()));
+            let r0 = dot_row_vec!(bp0);
+            let r1 = dot_row_vec!(bp1);
+            let r2 = dot_row_vec!(bp2);
+            let r3 = dot_row_vec!(bp3);
+            let dots = vpaddq_f32(vpaddq_f32(r0, r1), vpaddq_f32(r2, r3));
+            acc = vfmaq_f32(acc, scales, dots);
         }
         vst1q_f32(out.as_mut_ptr(), acc);
     }

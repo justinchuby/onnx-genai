@@ -245,15 +245,51 @@ pub(crate) fn emit_checked(
         } else {
             update_count
         };
-        let updates = graph.reshape(updates, [1, 1, 1, update_width])?;
+        let stored_updates = updates.storage_view()?;
+        let grouped_updates = match stored_updates.shape() {
+            [1, 1, rows, channels]
+                if rows > 1
+                    && channels > 0
+                    && channels % 4 == 0
+                    && rows.checked_mul(channels) == Some(update_width) =>
+            {
+                Some(channels / 4)
+            }
+            _ => None,
+        };
+        let updates = if grouped_updates.is_some() {
+            stored_updates
+        } else {
+            graph.reshape(updates, [1, 1, 1, update_width])?
+        };
         let read_replacement = if narrow_updates {
             if dtype != DataType::Float16 {
                 return Err(invalid());
             }
-            crate::region::word_cast_shader::pack_f16_scatter_slice()
+            let base = crate::region::word_cast_shader::pack_f16_scatter_slice();
+            if let Some(row_slices) = grouped_updates {
+                base.replace(
+                    "args.values.Read(0, 0, 2 * source_slice + index / 4)[index % 4]",
+                    &format!(
+                        "args.values.Read((2 * source_slice + index / 4) / {row_slices}, 0, (2 * source_slice + index / 4) % {row_slices})[index % 4]"
+                    ),
+                )
+            } else {
+                base
+            }
         } else if single_vector_add {
-            "replacement = args.data.Read(0, 0, slice) + args.values.Read(0, 0, source_slice);"
-                .to_owned()
+            if let Some(row_slices) = grouped_updates {
+                format!(
+                    "replacement = args.data.Read(0, 0, slice) + args.values.Read(source_slice / {row_slices}, 0, source_slice % {row_slices});"
+                )
+            } else {
+                "replacement = args.data.Read(0, 0, slice) + args.values.Read(0, 0, source_slice);"
+                    .to_owned()
+            }
+        } else if let Some(row_slices) = grouped_updates {
+            format!(
+                "replacement = args.values.Read(source_slice / {row_slices}, 0, source_slice % {row_slices});"
+            )
         } else {
             "replacement = args.values.Read(0, 0, source_slice);".to_owned()
         };
