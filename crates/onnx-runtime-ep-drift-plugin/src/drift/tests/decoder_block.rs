@@ -5859,6 +5859,385 @@ fn metal_v5_whole_graph_rms_rotary_and_scatter_pair() -> anyhow::Result<()> {
 
 #[test]
 #[ignore = "requires a built Drift v5 Metal backend"]
+fn metal_v5_whole_graph_swiglu_router_and_rotary_pair() -> anyhow::Result<()> {
+    use onnx_runtime_ir::{
+        Attribute, DataType, Node, NodeId, RUNTIME_DOMAIN, WeightRef, static_shape,
+    };
+
+    let device = metal_device()?;
+    let add_i64 = |g: &mut onnx_runtime_ir::Graph, vals: &[i64]| {
+        let id = g.create_value(DataType::Int64, static_shape([vals.len()]));
+        let bytes: Vec<u8> = vals.iter().flat_map(|v| v.to_le_bytes()).collect();
+        g.initializers.insert(
+            id,
+            WeightRef::Inline(std::sync::Arc::new(onnx_runtime_ir::TensorData::from_raw(
+                DataType::Int64,
+                vec![vals.len()],
+                bytes,
+            ))),
+        );
+        id
+    };
+
+    // 1) Fused Q8SwiGluRouter: Q8 SwiGLU ([16, 1024]) + FP32 router ([16, 1024]) + FP32 sigmoid gate ([1, 1024]).
+    let depth = 1024usize;
+    let sw_cols = 16usize;
+    let rt_cols = 16usize;
+    let make_q8 = |cols: usize, seed: usize| {
+        let mut packed = vec![0_u8; cols * (depth / 32) * 34];
+        for (i, block) in packed.chunks_exact_mut(34).enumerate() {
+            let scale = 0.0625 * (1.0 + ((i + seed) % 3) as f32 * 0.5);
+            block[..2].copy_from_slice(&half::f16::from_f32(scale).to_bits().to_le_bytes());
+            for (j, q) in block[2..].iter_mut().enumerate() {
+                *q = ((((i * 5 + j * 3 + seed) % 15) as i8) - 7) as u8;
+            }
+        }
+        packed
+    };
+    let p_gate = make_q8(sw_cols, 1);
+    let p_up = make_q8(sw_cols, 3);
+    let w_rt: Vec<f32> = (0..rt_cols * depth)
+        .map(|i| (((i * 7 % 19) as f32) - 9.0) * 0.03)
+        .collect();
+    let w_sc: Vec<f32> = (0..depth)
+        .map(|i| (((i * 11 % 17) as f32) - 8.0) * 0.04)
+        .collect();
+    let x_in: Vec<f32> = (0..depth)
+        .map(|i| (((i * 13 % 23) as f32) - 11.0) * 0.05)
+        .collect();
+
+    let mut g = ir();
+    g.opset_imports.insert(String::new(), 29);
+    g.opset_imports.insert(RUNTIME_DOMAIN.into(), 1);
+    let x = g.create_value(DataType::Float32, static_shape([1, 1, depth]));
+    let wg = g.create_value(DataType::Uint8, static_shape([p_gate.len()]));
+    let wu = g.create_value(DataType::Uint8, static_shape([p_up.len()]));
+    let wr = g.create_value(DataType::Float32, static_shape([rt_cols, depth]));
+    let ws = g.create_value(DataType::Float32, static_shape([1, depth]));
+    for id in [x, wg, wu, wr, ws] {
+        g.add_input(id);
+    }
+    let wrt = g.create_value(DataType::Float32, static_shape([depth, rt_cols]));
+    let wst = g.create_value(DataType::Float32, static_shape([depth, 1]));
+    let rt_out = g.create_value(DataType::Float32, static_shape([1, 1, rt_cols]));
+    let sc_raw = g.create_value(DataType::Float32, static_shape([1, 1, 1]));
+    let sc_sig = g.create_value(DataType::Float32, static_shape([1, 1, 1]));
+    let mg = g.create_value(DataType::Float32, static_shape([1, 1, sw_cols]));
+    let mu = g.create_value(DataType::Float32, static_shape([1, 1, sw_cols]));
+    let sw_g = g.create_value(DataType::Float32, static_shape([1, 1, sw_cols]));
+    let sw_out = g.create_value(DataType::Float32, static_shape([1, 1, sw_cols]));
+
+    g.insert_node(Node::new(NodeId(0), "Transpose", vec![Some(wr)], vec![wrt]));
+    g.insert_node(Node::new(
+        NodeId(1),
+        "MatMul",
+        vec![Some(x), Some(wrt)],
+        vec![rt_out],
+    ));
+    g.insert_node(Node::new(NodeId(2), "Transpose", vec![Some(ws)], vec![wst]));
+    g.insert_node(Node::new(
+        NodeId(3),
+        "MatMul",
+        vec![Some(x), Some(wst)],
+        vec![sc_raw],
+    ));
+    g.insert_node(Node::new(
+        NodeId(4),
+        "Sigmoid",
+        vec![Some(sc_raw)],
+        vec![sc_sig],
+    ));
+    let add_q8 = |g: &mut onnx_runtime_ir::Graph, id: u32, w, out| {
+        let mut n = Node::new(
+            NodeId(id),
+            onnx_runtime_ir::packed_matmul::OP,
+            vec![Some(x), Some(w)],
+            vec![out],
+        );
+        n.domain = RUNTIME_DOMAIN.into();
+        n.version = Some(1);
+        n.attributes.insert(
+            "format".into(),
+            Attribute::String(
+                onnx_runtime_ir::dequantize_packed::Format::Q8_0
+                    .name()
+                    .into(),
+            ),
+        );
+        n.attributes.insert(
+            "shape".into(),
+            Attribute::Ints(vec![sw_cols as i64, depth as i64]),
+        );
+        g.insert_node(n);
+    };
+    add_q8(&mut g, 5, wg, mg);
+    add_q8(&mut g, 6, wu, mu);
+    g.insert_node(Node::new(NodeId(7), "Swish", vec![Some(mg)], vec![sw_g]));
+    g.insert_node(Node::new(
+        NodeId(8),
+        "Mul",
+        vec![Some(sw_g), Some(mu)],
+        vec![sw_out],
+    ));
+    for o in [sw_out, rt_out, sc_sig] {
+        g.add_output(o);
+    }
+
+    let exec = crate::drift::graph::compile(&device, &g)?;
+    let bx = shared(&device, &x_in)?;
+    let mut bwg = device.allocate(p_gate.len(), true)?;
+    bwg.host_bytes()?.copy_from_slice(&p_gate);
+    let mut bwu = device.allocate(p_up.len(), true)?;
+    bwu.host_bytes()?.copy_from_slice(&p_up);
+    let bwr = shared(&device, &w_rt)?;
+    let bws = shared(&device, &w_sc)?;
+    let mut o_sw = device.allocate(sw_cols * 4, true)?;
+    let mut o_rt = device.allocate(rt_cols * 4, true)?;
+    let mut o_sc = device.allocate(4, true)?;
+    device.execute(&[Dispatch {
+        executable: &exec,
+        inputs: &[
+            bx.span(0..x_in.len() * 4)?,
+            bwg.span(0..p_gate.len())?,
+            bwu.span(0..p_up.len())?,
+            bwr.span(0..w_rt.len() * 4)?,
+            bws.span(0..w_sc.len() * 4)?,
+        ],
+        outputs: &[
+            o_sw.span(0..sw_cols * 4)?,
+            o_rt.span(0..rt_cols * 4)?,
+            o_sc.span(0..4)?,
+        ],
+    }])?;
+
+    let ref_g = q8_reference(&p_gate, &x_in);
+    let ref_u = q8_reference(&p_up, &x_in);
+    let exp_sw: Vec<f32> = ref_g
+        .iter()
+        .zip(&ref_u)
+        .map(|(&gv, &uv)| (gv / (1.0 + (-gv).exp())) * uv)
+        .collect();
+    let exp_rt: Vec<f32> = (0..rt_cols)
+        .map(|c| {
+            (0..depth)
+                .map(|k| w_rt[c * depth + k] * x_in[k])
+                .sum::<f32>()
+        })
+        .collect();
+    let sc_dot: f32 = (0..depth).map(|k| w_sc[k] * x_in[k]).sum();
+    let exp_sc = [1.0f32 / (1.0 + (-sc_dot).exp())];
+    assert!(
+        max_abs_difference(o_sw.host_bytes()?, &exp_sw) < 1e-4,
+        "Q8SwiGluRouter SwiGLU mismatch"
+    );
+    assert!(
+        max_abs_difference(o_rt.host_bytes()?, &exp_rt) < 1e-4,
+        "Q8SwiGluRouter router mismatch"
+    );
+    assert!(
+        max_abs_difference(o_sc.host_bytes()?, &exp_sc) < 1e-5,
+        "Q8SwiGluRouter scalar gate mismatch"
+    );
+
+    // 2) Paired Q + K RMSNorm + RoPE sharing (cos, sin).
+    let (hq, hk, width, rotary) = (4usize, 2usize, 32usize, 16usize);
+    let half = rotary / 2;
+    let eps = 1e-5_f32;
+    let mut gr = ir();
+    gr.opset_imports.insert(String::new(), 29);
+    let xq = gr.create_value(DataType::Float32, static_shape([1, 1, hq, width]));
+    let xk = gr.create_value(DataType::Float32, static_shape([1, 1, hk, width]));
+    let sq = gr.create_value(DataType::Float32, static_shape([1, width]));
+    let sk = gr.create_value(DataType::Float32, static_shape([1, width]));
+    let cos = gr.create_value(DataType::Float32, static_shape([1, 1, rotary]));
+    let sin = gr.create_value(DataType::Float32, static_shape([1, 1, rotary]));
+    for id in [xq, xk, sq, sk, cos, sin] {
+        gr.add_input(id);
+    }
+    let ax_neg1 = add_i64(&mut gr, &[-1]);
+    let ax_2 = add_i64(&mut gr, &[2]);
+    let z0 = add_i64(&mut gr, &[0]);
+    let e_rot = add_i64(&mut gr, &[rotary as i64]);
+    let e_half = add_i64(&mut gr, &[half as i64]);
+    let e_width = add_i64(&mut gr, &[width as i64]);
+    let mut add_rms_rope = |base_id: u32, inp, sc, heads: usize| {
+        let normed = gr.create_value(DataType::Float32, static_shape([1, 1, heads, width]));
+        let front = gr.create_value(DataType::Float32, static_shape([1, 1, heads, rotary]));
+        let tail = gr.create_value(
+            DataType::Float32,
+            static_shape([1, 1, heads, width - rotary]),
+        );
+        let first = gr.create_value(DataType::Float32, static_shape([1, 1, heads, half]));
+        let second = gr.create_value(DataType::Float32, static_shape([1, 1, heads, half]));
+        let neg_s = gr.create_value(DataType::Float32, static_shape([1, 1, heads, half]));
+        let swapped = gr.create_value(DataType::Float32, static_shape([1, 1, heads, rotary]));
+        let cos4 = gr.create_value(DataType::Float32, static_shape([1, 1, 1, rotary]));
+        let sin4 = gr.create_value(DataType::Float32, static_shape([1, 1, 1, rotary]));
+        let prod = gr.create_value(DataType::Float32, static_shape([1, 1, heads, rotary]));
+        let cross = gr.create_value(DataType::Float32, static_shape([1, 1, heads, rotary]));
+        let rot = gr.create_value(DataType::Float32, static_shape([1, 1, heads, rotary]));
+        let out = gr.create_value(DataType::Float32, static_shape([1, 1, heads, width]));
+        let mut rn = Node::new(
+            NodeId(base_id),
+            "RMSNormalization",
+            vec![Some(inp), Some(sc)],
+            vec![normed],
+        );
+        rn.attributes.insert("axis".into(), Attribute::Int(-1));
+        rn.attributes
+            .insert("epsilon".into(), Attribute::Float(eps));
+        gr.insert_node(rn);
+        gr.insert_node(Node::new(
+            NodeId(base_id + 1),
+            "Slice",
+            vec![Some(normed), Some(z0), Some(e_rot), Some(ax_neg1)],
+            vec![front],
+        ));
+        gr.insert_node(Node::new(
+            NodeId(base_id + 2),
+            "Slice",
+            vec![Some(normed), Some(e_rot), Some(e_width), Some(ax_neg1)],
+            vec![tail],
+        ));
+        gr.insert_node(Node::new(
+            NodeId(base_id + 3),
+            "Slice",
+            vec![Some(front), Some(z0), Some(e_half), Some(ax_neg1)],
+            vec![first],
+        ));
+        gr.insert_node(Node::new(
+            NodeId(base_id + 4),
+            "Slice",
+            vec![Some(front), Some(e_half), Some(e_rot), Some(ax_neg1)],
+            vec![second],
+        ));
+        gr.insert_node(Node::new(
+            NodeId(base_id + 5),
+            "Neg",
+            vec![Some(second)],
+            vec![neg_s],
+        ));
+        let mut c1 = Node::new(
+            NodeId(base_id + 6),
+            "Concat",
+            vec![Some(neg_s), Some(first)],
+            vec![swapped],
+        );
+        c1.attributes.insert("axis".into(), Attribute::Int(-1));
+        gr.insert_node(c1);
+        gr.insert_node(Node::new(
+            NodeId(base_id + 7),
+            "Unsqueeze",
+            vec![Some(cos), Some(ax_2)],
+            vec![cos4],
+        ));
+        gr.insert_node(Node::new(
+            NodeId(base_id + 8),
+            "Unsqueeze",
+            vec![Some(sin), Some(ax_2)],
+            vec![sin4],
+        ));
+        gr.insert_node(Node::new(
+            NodeId(base_id + 9),
+            "Mul",
+            vec![Some(front), Some(cos4)],
+            vec![prod],
+        ));
+        gr.insert_node(Node::new(
+            NodeId(base_id + 10),
+            "Mul",
+            vec![Some(swapped), Some(sin4)],
+            vec![cross],
+        ));
+        gr.insert_node(Node::new(
+            NodeId(base_id + 11),
+            "Add",
+            vec![Some(prod), Some(cross)],
+            vec![rot],
+        ));
+        let mut c2 = Node::new(
+            NodeId(base_id + 12),
+            "Concat",
+            vec![Some(rot), Some(tail)],
+            vec![out],
+        );
+        c2.attributes.insert("axis".into(), Attribute::Int(-1));
+        gr.insert_node(c2);
+        out
+    };
+    let oq = add_rms_rope(0, xq, sq, hq);
+    let ok = add_rms_rope(20, xk, sk, hk);
+    gr.add_output(oq);
+    gr.add_output(ok);
+
+    let exec_r = crate::drift::graph::compile(&device, &gr)?;
+    let xqv: Vec<f32> = (0..hq * width)
+        .map(|i| ((i * 5 % 19) as f32 - 9.0) * 0.2)
+        .collect();
+    let xkv: Vec<f32> = (0..hk * width)
+        .map(|i| ((i * 7 % 17) as f32 - 8.0) * 0.2)
+        .collect();
+    let sqv: Vec<f32> = (0..width).map(|i| 0.5 + (i % 5) as f32 * 0.1).collect();
+    let skv: Vec<f32> = (0..width).map(|i| 0.6 + (i % 7) as f32 * 0.08).collect();
+    let cv: Vec<f32> = (0..rotary).map(|i| ((i as f32) * 0.19).cos()).collect();
+    let snv: Vec<f32> = (0..rotary).map(|i| ((i as f32) * 0.19).sin()).collect();
+    let bxq = shared(&device, &xqv)?;
+    let bxk = shared(&device, &xkv)?;
+    let bsq = shared(&device, &sqv)?;
+    let bsk = shared(&device, &skv)?;
+    let bc = shared(&device, &cv)?;
+    let bsn = shared(&device, &snv)?;
+    let mut out_q = device.allocate(hq * width * 4, true)?;
+    let mut out_k = device.allocate(hk * width * 4, true)?;
+    device.execute(&[Dispatch {
+        executable: &exec_r,
+        inputs: &[
+            bxq.span(0..xqv.len() * 4)?,
+            bxk.span(0..xkv.len() * 4)?,
+            bsq.span(0..sqv.len() * 4)?,
+            bsk.span(0..skv.len() * 4)?,
+            bc.span(0..cv.len() * 4)?,
+            bsn.span(0..snv.len() * 4)?,
+        ],
+        outputs: &[
+            out_q.span(0..hq * width * 4)?,
+            out_k.span(0..hk * width * 4)?,
+        ],
+    }])?;
+    let ref_rms_rope = |inp: &[f32], sc: &[f32], heads: usize| {
+        let mut exp = vec![0.0f32; heads * width];
+        for h in 0..heads {
+            let row = &inp[h * width..(h + 1) * width];
+            let rms_v = (row.iter().map(|v| v * v).sum::<f32>() / width as f32 + eps).sqrt();
+            let norm: Vec<f32> = row.iter().zip(sc).map(|(&v, &s)| (v / rms_v) * s).collect();
+            for j in 0..width {
+                exp[h * width + j] = if j < rotary {
+                    let other = if j < half {
+                        -norm[j + half]
+                    } else {
+                        norm[j - half]
+                    };
+                    norm[j] * cv[j] + other * snv[j]
+                } else {
+                    norm[j]
+                };
+            }
+        }
+        exp
+    };
+    assert!(
+        max_abs_difference(out_q.host_bytes()?, &ref_rms_rope(&xqv, &sqv, hq)) < 1e-4,
+        "RotaryRmsPair Q mismatch"
+    );
+    assert!(
+        max_abs_difference(out_k.host_bytes()?, &ref_rms_rope(&xkv, &skv, hk)) < 1e-4,
+        "RotaryRmsPair K mismatch"
+    );
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires a built Drift v5 Metal backend"]
 fn metal_v5_whole_graph_sliced_permuted_gated_rms() -> anyhow::Result<()> {
     use onnx_runtime_ir::{Attribute, DataType, Node, NodeId, WeightRef, static_shape};
 
