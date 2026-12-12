@@ -1607,6 +1607,217 @@ fn native_decoder_auto_derives_hybrid_state_io() {
 }
 
 #[test]
+fn fixed_attention_context_refusal_preserves_committed_history() -> anyhow::Result<()> {
+    use onnx_genai_metadata::{
+        BatchLayout, DecoderStateGroup, DecoderStateInitializer, DecoderStateInitializerOrigin,
+        DecoderStatePort, LiteralValue, LoopStatePair, ScalarValue, ShapeRecurrence, StateAliasing,
+        StateGroupCapabilities, StateReuse, TensorContract, TensorDimension,
+    };
+
+    fn decoder(capacity: usize) -> anyhow::Result<NativeDecodeSession> {
+        let mut graph = Graph::new();
+        graph.opset_imports.insert(String::new(), 11);
+        let batch = graph.intern_symbol("batch");
+        let rows = graph.intern_symbol("rows");
+        let step_shape = vec![batch.into(), rows.into()];
+        let scatter_shape = vec![batch.into(), rows.into(), 1.into()];
+        let state_shape = vec![batch.into(), capacity.into(), 1.into()];
+        let ids = graph.create_named_value("ids", DataType::Int64, step_shape.clone());
+        let positions = graph.create_named_value("positions", DataType::Int64, step_shape.clone());
+        let past = graph.create_named_value("history", DataType::Float32, state_shape.clone());
+        for input in [ids, positions, past] {
+            graph.add_input(input);
+        }
+        let row = graph.create_named_value("row", DataType::Float32, step_shape);
+        let updates = graph.create_named_value("updates", DataType::Float32, scatter_shape.clone());
+        let indices = graph.create_named_value("indices", DataType::Int64, scatter_shape);
+        let present = graph.create_named_value("updated", DataType::Float32, state_shape);
+        let logits =
+            graph.create_named_value("scores", DataType::Float32, vec![batch.into(), 1.into()]);
+        insert_op(
+            &mut graph,
+            "Cast",
+            vec![ids],
+            row,
+            &[("to", Attribute::Int(1))],
+        );
+        insert_op(
+            &mut graph,
+            "Unsqueeze",
+            vec![row],
+            updates,
+            &[("axes", Attribute::Ints(vec![2]))],
+        );
+        insert_op(
+            &mut graph,
+            "Unsqueeze",
+            vec![positions],
+            indices,
+            &[("axes", Attribute::Ints(vec![2]))],
+        );
+        insert_op(
+            &mut graph,
+            "ScatterElements",
+            vec![past, indices, updates],
+            present,
+            &[("axis", Attribute::Int(1))],
+        );
+        insert_op(
+            &mut graph,
+            "ReduceSum",
+            vec![present],
+            logits,
+            &[
+                ("axes", Attribute::Ints(vec![1])),
+                ("keepdims", Attribute::Int(0)),
+            ],
+        );
+        graph.add_output(logits);
+        graph.add_output(present);
+
+        let contract = TensorContract {
+            dtype: "float32".into(),
+            shape: vec![
+                TensorDimension::Symbol("batch".into()),
+                TensorDimension::Fixed(capacity as i64),
+                TensorDimension::Fixed(1),
+            ],
+            optional: false,
+            batch_layout: BatchLayout::RequestAligned { axis: 0 },
+            padding: Vec::new(),
+        };
+        let io = DecoderAbi {
+            sequence_source: Some(SequenceInputKind::TokenIds),
+            token_input: Some("ids".into()),
+            position_ids_input: Some("positions".into()),
+            logits_output: Some("scores".into()),
+            state_pairs: Some(vec![LoopStatePair {
+                input: "history".into(),
+                output: "updated".into(),
+            }]),
+            state_groups: vec![DecoderStateGroup {
+                name: "attention".into(),
+                kind: StateKind::FullAttention,
+                properties: None,
+                sequence_axis: None,
+                layout: "explicit".into(),
+                aliasing: StateAliasing::Forbidden,
+                update: Some(StateUpdate::Replace),
+                reuse: StateReuse {
+                    prefix_reusable: false,
+                    evictable_prefix: false,
+                },
+                capabilities: StateGroupCapabilities {
+                    rollback_positions: None,
+                    snapshot: true,
+                    fork: true,
+                    cascade: Default::default(),
+                },
+                ports: vec![DecoderStatePort {
+                    contract: contract.clone(),
+                    recurrence: ShapeRecurrence::Invariant,
+                    maximum_extent: None,
+                    initializer: Some(DecoderStateInitializer {
+                        origin: DecoderStateInitializerOrigin::Literal,
+                        contract,
+                        value: LiteralValue::Scalar(ScalarValue::Float(0.0)),
+                    }),
+                    role: None,
+                    layer: Some(0),
+                    batch_axis: Some(0),
+                    input: "history".into(),
+                    output: "updated".into(),
+                }],
+            }],
+            ..Default::default()
+        };
+        let mut decoder = NativeDecodeSession::from_session_with_cuda_options_and_io(
+            session_from_graph(graph),
+            NativeDecodeCudaOptions {
+                metadata_max_len: Some(capacity),
+                ..Default::default()
+            },
+            Some(&io),
+            None,
+        )?;
+        decoder.set_prefill_chunk_size(Some(1));
+        Ok(decoder)
+    }
+
+    let mut small = decoder(2)?;
+    let mut large = decoder(4)?;
+    assert_eq!(
+        small.decode(&[3], 0)?[0][0].to_bits(),
+        large.decode(&[3], 0)?[0][0].to_bits()
+    );
+    let before = recurrent_state_bytes(&small);
+    assert!(!before.is_empty());
+    for error in [
+        small
+            .decode(&[5, 7], 1)
+            .expect_err("logits must refuse before chunking"),
+        small
+            .decode_argmax(&[5, 7], 1)
+            .expect_err("argmax must refuse before chunking"),
+    ] {
+        let message = error.to_string();
+        assert!(
+            message.contains("append 2 positions to 1 committed positions"),
+            "{message}"
+        );
+        assert!(
+            message.contains("prepared context limit is 2")
+                && message.contains("replay the history"),
+            "{message}"
+        );
+    }
+    assert_eq!(small.current_len(), 1);
+    assert_eq!(recurrent_state_bytes(&small), before);
+    let last_small = small.decode(&[5], 1)?[0][0].to_bits();
+    assert_eq!(last_small, large.decode(&[5], 1)?[0][0].to_bits());
+    assert_eq!(last_small, 8.0_f32.to_bits());
+    assert_eq!(large.decode(&[7], 2)?[0][0].to_bits(), 15.0_f32.to_bits());
+    assert!(small.decode(&[7], 2).is_err());
+    assert_eq!(small.current_len(), 2);
+
+    let full = recurrent_state_bytes(&small);
+    assert_eq!(
+        small.embedding_hidden_sequence(&[3, 5], Some("scores"))?.1,
+        [8.0]
+    );
+    let batch = small.run_fused_batch_forward(&[3, 5, 7], 1)?;
+    assert_eq!(
+        batch.iter().map(|row| row[0]).collect::<Vec<_>>(),
+        [3.0, 5.0, 7.0]
+    );
+    for (error, range) in [
+        (
+            small
+                .embedding_hidden_sequence(&[3, 5, 7], Some("scores"))
+                .expect_err("embedding must refuse the first oversized sequence"),
+            "append 3 positions to 0 committed positions",
+        ),
+        (
+            small
+                .run_fused_batch_forward(&[7], 2)
+                .expect_err("fused batch must refuse a write past the last slot"),
+            "append 1 positions to 2 committed positions",
+        ),
+    ] {
+        let message = error.to_string();
+        assert!(
+            message.contains(range)
+                && message.contains("prepared context limit is 2")
+                && message.contains("replay the history"),
+            "{error:#}"
+        );
+    }
+    assert_eq!(small.current_len(), 2);
+    assert_eq!(recurrent_state_bytes(&small), full);
+    Ok(())
+}
+
+#[test]
 fn native_kv_mirror_gate_excludes_hybrid_recurrent_decoders() {
     // #695: prefix/KV-mirror reuse restores only attention KV. A hybrid
     // recurrent decoder's unmasked conv/recurrent state is NOT reconstructed

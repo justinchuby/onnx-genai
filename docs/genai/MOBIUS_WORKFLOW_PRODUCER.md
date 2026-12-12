@@ -232,6 +232,36 @@ ports in a group. Collapsing them into one group would invite a runtime to apply
 sliding-window eviction to the global layers, or to allocate caches for layers
 that borrow one.
 
+### Live capacity changes in Native Host
+
+For fixed attention exported as invariant `replace` state, the prepared graph
+owns the buffer shape. That contract does not identify a portable history
+prefix: there is no declared sequence axis or logical length for replacement
+ports. A new capacity can also change graph constants, attention lowering,
+and dependent state such as pooled records. Matching dtypes, layout names,
+or fresh-run logits are not evidence that the replacement tensors can be
+transferred. Unlike CUDA's elastic KV buffers, resizing storage alone does not
+leave this graph's binding contract intact.
+
+Native Host forwards (including embedding extraction and fused-batch probes)
+refuse work beyond the declared prepared context for these groups before
+executing any chunk. The last slot remains usable. To use
+a larger supported context, prepare a new decoder at that context and replay
+the history; this is not live migration.
+
+A live migration needs an explicit capacity family with a shared semantic
+identity and a transfer contract for every carried state port. Prefix ports
+must declare the layout, axis, logical lengths, and recurrence bounds;
+capacity-dependent auxiliary ports must declare how to translate or rebuild
+their state. Prepare and admit the target graph and storage while the original
+session still owns committed state. Copy only valid rows using both layouts'
+strides, initialize the new tail from the target contract, and preserve cursor,
+conditioning and invariant carries. Swapping the executor and state is one
+commit after all copies complete; failures leave the original owner intact.
+Snapshots and captured bindings must remain associated with the capacity
+family member that created them. Qualification requires bitwise continuation
+against a fresh larger run and fault injection before publication.
+
 ## FP8 KV cache
 
 FP8 KV storage is a property of the *attention operator*, not of the cache

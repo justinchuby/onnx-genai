@@ -1216,6 +1216,24 @@ impl NativeDecodeSession {
         compressed_state.verify_pairing(&present_to_past)?;
         let state_bindings =
             state_bindings::NativeStateBindings::resolve(&session, io, &present_to_past)?;
+        // Enforce the declared context; an invariant replacement does not
+        // identify any physical axis that we could resize or copy.
+        let fixed_attention_context = cuda_options.metadata_max_len.filter(|_| {
+            session.device_id().is_host_accessible()
+                && io.is_some_and(|io| {
+                    io.state_groups.iter().any(|group| {
+                        group.kind == onnx_genai_metadata::StateKind::FullAttention
+                            && group.update == Some(onnx_genai_metadata::StateUpdate::Replace)
+                            && !group.ports.is_empty()
+                            && group.ports.iter().all(|port| {
+                                matches!(
+                                    port.recurrence,
+                                    onnx_genai_metadata::ShapeRecurrence::Invariant
+                                ) && state_bindings.get(&port.input).is_some()
+                            })
+                    })
+                })
+        });
         fixed_state_inputs.extend(state_bindings.replacements().cloned());
         if !session.device_id().is_host_accessible() && state_bindings.requires_host_seed() {
             bail!(
@@ -1566,6 +1584,7 @@ impl NativeDecodeSession {
             kv_inputs,
             present_to_past,
             state_bindings,
+            fixed_attention_context,
             compressed_state,
             compressed_state_stats,
             past: NativePastMap::empty(),
