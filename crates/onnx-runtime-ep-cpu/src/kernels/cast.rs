@@ -181,6 +181,10 @@ impl KernelFactory for CastLikeFactory {
 }
 
 impl Kernel for CastKernel {
+    fn uses_workspace(&self) -> bool {
+        false
+    }
+
     fn execute(&self, inputs: &[TensorView], outputs: &mut [TensorMut]) -> Result<()> {
         check_arity("Cast", inputs, outputs, 1, 1, 1)?;
         let to = self.to.ok_or_else(|| {

@@ -183,6 +183,10 @@ impl KernelFactory for FlattenFactory {
 }
 
 impl Kernel for FlattenKernel {
+    fn uses_workspace(&self) -> bool {
+        false
+    }
+
     fn may_produce_views(&self, _input_dtypes: &[DataType]) -> bool {
         true
     }
@@ -246,6 +250,10 @@ impl KernelFactory for SqueezeFactory {
 }
 
 impl Kernel for SqueezeKernel {
+    fn uses_workspace(&self) -> bool {
+        false
+    }
+
     fn may_produce_views(&self, _input_dtypes: &[DataType]) -> bool {
         true
     }

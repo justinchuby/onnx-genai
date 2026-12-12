@@ -54,6 +54,10 @@ fn effective_strides(src_shape: &[usize], out_shape: &[usize]) -> Result<Vec<i64
 }
 
 impl Kernel for WhereKernel {
+    fn uses_workspace(&self) -> bool {
+        false
+    }
+
     fn execute(&self, inputs: &[TensorView], outputs: &mut [TensorMut]) -> Result<()> {
         check_arity("Where", inputs, outputs, 3, 3, 1)?;
         let (cond, x, y) = (&inputs[0], &inputs[1], &inputs[2]);

@@ -25,6 +25,10 @@ impl KernelFactory for ExpandFactory {
 }
 
 impl Kernel for ExpandKernel {
+    fn uses_workspace(&self) -> bool {
+        false
+    }
+
     fn execute(&self, inputs: &[TensorView], outputs: &mut [TensorMut]) -> Result<()> {
         // data + shape tensor; the shape tensor is consumed to build the output
         // view upstream, so only the data input is read here.

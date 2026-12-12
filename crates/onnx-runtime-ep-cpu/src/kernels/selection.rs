@@ -27,6 +27,10 @@ impl KernelFactory for ClipFactory {
     }
 }
 impl Kernel for ClipKernel {
+    fn uses_workspace(&self) -> bool {
+        false
+    }
+
     fn execute(&self, inputs: &[TensorView], outputs: &mut [TensorMut]) -> Result<()> {
         check_arity("Clip", inputs, outputs, 1, 3, 1)?;
         dispatch_arith!(inputs[0].dtype, "Clip", T => {
@@ -667,6 +671,10 @@ impl KernelFactory for TopKFactory {
     }
 }
 impl Kernel for TopKKernel {
+    fn uses_workspace(&self) -> bool {
+        false
+    }
+
     fn execute(&self, inputs: &[TensorView], outputs: &mut [TensorMut]) -> Result<()> {
         check_arity("TopK", inputs, outputs, 2, 2, 2)?;
         if outputs[1].dtype != DataType::Int64 {

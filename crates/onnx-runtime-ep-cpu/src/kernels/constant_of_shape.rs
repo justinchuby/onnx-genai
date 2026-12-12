@@ -65,6 +65,10 @@ fn decode_value(node: &Node) -> Result<(DataType, Vec<u8>)> {
 }
 
 impl Kernel for ConstantOfShapeKernel {
+    fn uses_workspace(&self) -> bool {
+        false
+    }
+
     fn execute(&self, inputs: &[TensorView], outputs: &mut [TensorMut]) -> Result<()> {
         check_arity("ConstantOfShape", inputs, outputs, 1, 1, 1)?;
         if inputs[0].shape.len() > 1 {

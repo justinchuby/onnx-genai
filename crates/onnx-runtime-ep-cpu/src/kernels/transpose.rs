@@ -179,6 +179,10 @@ fn collapse(in_shape: &[usize], perm: &[usize]) -> Collapsed {
 }
 
 impl Kernel for TransposeKernel {
+    fn uses_workspace(&self) -> bool {
+        false
+    }
+
     fn may_produce_views(&self, input_dtypes: &[DataType]) -> bool {
         input_dtypes
             .first()
