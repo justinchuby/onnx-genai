@@ -611,6 +611,117 @@ pub struct GroupQueryAttentionKernel {
 
 pub struct GroupQueryAttentionFactory;
 
+pub(super) struct CompactGqaFactory;
+
+struct CompactGqa(GroupQueryAttentionKernel);
+
+impl KernelFactory for CompactGqaFactory {
+    fn create(&self, node: &Node, _: &[Vec<usize>]) -> Result<Box<dyn Kernel>> {
+        let config = attributes_from_node(node)?;
+        if config.do_rotary || config.local_window_size <= 0 {
+            return Err(EpError::KernelFailed(
+                "compact CPU GQA requires externally positioned Q/K and a positive local window; keep the dense graph otherwise".into(),
+            ));
+        }
+        Ok(Box::new(CompactGqa(config)))
+    }
+}
+
+impl Kernel for CompactGqa {
+    fn execute(&self, inputs: &[TensorView], outputs: &mut [TensorMut]) -> Result<()> {
+        let reject = |reason: &str| {
+            EpError::KernelFailed(format!(
+                "compact CPU GQA: {reason}; bind matching retained rows and candidate outputs"
+            ))
+        };
+        let [q, k, v, past_k, past_v, slots, query] = inputs else {
+            return Err(reject(
+                "expected Q/K/V, retained K/V, positions and query position",
+            ));
+        };
+        let [y, candidate_k, candidate_v] = outputs else {
+            return Err(reject("expected attention and two candidate outputs"));
+        };
+        let c = &self.0;
+        let [1, 1, hidden] = q.shape else {
+            return Err(reject("Q must have shape [1, 1, hidden]"));
+        };
+        let d = hidden / c.num_heads;
+        let group = c.num_heads / c.kv_num_heads;
+        if d == 0 || !hidden.is_multiple_of(c.num_heads) {
+            return Err(reject("Q hidden extent does not divide into heads"));
+        }
+        let kv_shape = [1, 1, hidden / group];
+        let [rows] = slots.shape else {
+            return Err(reject("retained positions must be a vector"));
+        };
+        let past_shape = [1, c.kv_num_heads, *rows, d];
+        if k.shape != kv_shape
+            || v.shape != kv_shape
+            || past_k.shape != past_shape
+            || past_v.shape != past_shape
+            || y.shape != q.shape
+            || candidate_k.shape != kv_shape
+            || candidate_v.shape != kv_shape
+        {
+            return Err(reject("incompatible Q/K/V or retained/candidate geometry"));
+        }
+        let position = scalar_i64(query, "compact GQA query position")?;
+        let positions = to_dense_i64(slots)?;
+        let first = position.saturating_sub(c.local_window_size as usize - 1);
+        if positions.len() != position - first
+            || !positions
+                .iter()
+                .copied()
+                .eq((first..position).map(|pos| pos as i64))
+        {
+            return Err(reject(
+                "required absolute window positions are missing or out of order",
+            ));
+        }
+        let op = "compact CPU GQA";
+        let q = to_dense_f32_widen(op, q)?;
+        let k = to_dense_f32_widen(op, k)?;
+        let v = to_dense_f32_widen(op, v)?;
+        let past_k = to_dense_f32_widen(op, past_k)?;
+        let past_v = to_dense_f32_widen(op, past_v)?;
+        let mut result = vec![0.0; *hidden];
+        for head in 0..c.num_heads {
+            let kv_head = head / group;
+            fn row<'a>(
+                past: &'a [f32],
+                current: &'a [f32],
+                slot: usize,
+                rows: usize,
+                kv_head: usize,
+                d: usize,
+            ) -> &'a [f32] {
+                if slot == rows {
+                    &current[kv_head * d..(kv_head + 1) * d]
+                } else {
+                    let start = (kv_head * rows + slot) * d;
+                    &past[start..start + d]
+                }
+            }
+            super::sdpa::sdpa_decode_row_accessor(
+                &q[head * d..(head + 1) * d],
+                |slot| row(&past_k, &k, slot, *rows, kv_head, d),
+                |slot| row(&past_v, &v, slot, *rows, kv_head, d),
+                0,
+                rows + 1,
+                c.scale.unwrap_or_else(|| (d as f32).sqrt().recip()),
+                (c.softcap > 0.0).then_some(c.softcap),
+                SoftmaxExp::F64Intermediate,
+                None,
+                &mut result[head * d..(head + 1) * d],
+            );
+        }
+        write_dense_f32_narrow(op, y, &result)?;
+        write_dense_f32_narrow(op, candidate_k, &k)?;
+        write_dense_f32_narrow(op, candidate_v, &v)
+    }
+}
+
 /// Why this kernel cannot run a given `GroupQueryAttention` node, if it cannot.
 ///
 /// Must be answered at *claim* time. `GetCapability` consults only the dtype

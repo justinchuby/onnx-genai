@@ -698,6 +698,75 @@ mod tests {
     }
 
     #[test]
+    fn compact_gqa_executes_absolute_window_and_rejects_missing_rows() -> Result<()> {
+        use onnx_runtime_ir::{Attribute, DataType, Dim, Node};
+        use onnx_runtime_session::{InferenceSession, Tensor};
+
+        let mut graph = Graph::new();
+        graph.opset_imports.insert("nxrt.internal".into(), 1);
+        let io = [
+            ("q", DataType::Float32, vec![1, 1, 2]),
+            ("k", DataType::Float32, vec![1, 1, 1]),
+            ("v", DataType::Float32, vec![1, 1, 1]),
+            ("pk", DataType::Float32, vec![1, 1, 2, 1]),
+            ("pv", DataType::Float32, vec![1, 1, 2, 1]),
+            ("positions", DataType::Int64, vec![2]),
+            ("query", DataType::Int64, vec![]),
+            ("y", DataType::Float32, vec![1, 1, 2]),
+            ("ck", DataType::Float32, vec![1, 1, 1]),
+            ("cv", DataType::Float32, vec![1, 1, 1]),
+        ];
+        let values = io.map(|(name, dtype, shape)| {
+            let id = graph.create_value(dtype, shape.into_iter().map(Dim::Static).collect());
+            graph.value_mut(id).name = Some(name.into());
+            id
+        });
+        graph.set_inputs(values[..7].to_vec());
+        graph.set_outputs(values[7..].to_vec());
+        let mut node = Node::new(
+            NodeId(0),
+            "CompactGroupQueryAttention",
+            values[..7].iter().copied().map(Some).collect(),
+            values[7..].to_vec(),
+        );
+        node.domain = "nxrt.internal".into();
+        node.version = Some(1);
+        for (name, value) in [
+            ("num_heads", 2),
+            ("kv_num_heads", 1),
+            ("local_window_size", 3),
+        ] {
+            node.attributes.insert(name.into(), Attribute::Int(value));
+        }
+        graph.insert_node(node);
+        let mut session = InferenceSession::from_graph(graph)?;
+        let run_inputs = |positions: [i64; 2]| -> Result<[Tensor; 7]> {
+            Ok([
+                Tensor::from_f32(&[1, 1, 2], &[0., 0.])?,
+                Tensor::from_f32(&[1, 1, 1], &[1.])?,
+                Tensor::from_f32(&[1, 1, 1], &[9.])?,
+                Tensor::from_f32(&[1, 1, 2, 1], &[1., 1.])?,
+                Tensor::from_f32(&[1, 1, 2, 1], &[3., 6.])?,
+                Tensor::from_i64(&[2], &positions)?,
+                Tensor::from_i64(&[], &[12])?,
+            ])
+        };
+        let names = ["q", "k", "v", "pk", "pv", "positions", "query"];
+        let mut run = |positions| -> Result<_> {
+            let inputs = run_inputs(positions)?;
+            let bindings = std::array::from_fn::<_, 7, _>(|i| (names[i], &inputs[i]));
+            Ok(session.run(&bindings)?)
+        };
+        let error = run([9, 11]).unwrap_err();
+        assert!(format!("{error:#}").contains("required absolute window positions"));
+        let outputs = run([10, 11])?;
+        assert_eq!(outputs[0].try_as_slice_f32(), Some([6., 6.].as_slice()));
+        assert_eq!(outputs[1].try_as_slice_f32(), Some([1.].as_slice()));
+        assert_eq!(outputs[2].try_as_slice_f32(), Some([9.].as_slice()));
+        Ok(())
+    }
+
+    #[test]
     fn steady_decode_allocates_zero_present_buffers() {
         let _serial = serial();
         // The decisive Tier-B invariant: the paged decode step performs no fresh
