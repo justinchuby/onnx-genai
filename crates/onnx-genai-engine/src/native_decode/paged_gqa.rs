@@ -97,32 +97,35 @@ pub(super) fn lower_exclusive_state_ports(
     attention: NodeId,
     past: [ValueId; 2],
     present: [ValueId; 2],
+    positions: [ValueId; 2],
     state_outputs: &std::collections::HashMap<String, String>,
 ) -> Result<Graph> {
     prove_exclusive_state_ports(source, attention, past, present, state_outputs)?;
     let mut graph = source.clone();
     let mut node = graph.node(attention).clone();
+    let [Some(q), Some(k), Some(v), ..] = node.inputs.as_slice() else {
+        anyhow::bail!(
+            "compact GQA requires separate Q, K and V inputs; keep the packed form dense"
+        );
+    };
+    let (q, k, v) = (*q, *k, *v);
+    for (candidate, incoming) in present.into_iter().zip([k, v]) {
+        graph.value_mut(candidate).shape = graph.value(incoming).shape.clone();
+    }
     node.domain = "nxrt.internal".into();
-    node.op_type = "PagedGroupQueryAttention".into();
-    node.inputs.drain(3..5);
-    node.outputs.drain(1..3);
+    node.op_type = "CompactGroupQueryAttention".into();
+    node.version = Some(1);
+    node.inputs = [q, k, v, past[0], past[1], positions[0], positions[1]]
+        .into_iter()
+        .map(Some)
+        .collect();
+    graph.opset_imports.insert(node.domain.clone(), 1);
     graph.replace_node(attention, node);
-    graph.set_inputs(
-        graph
-            .inputs
-            .iter()
-            .copied()
-            .filter(|value| !past.contains(value))
-            .collect(),
-    );
-    graph.set_outputs(
-        graph
-            .outputs
-            .iter()
-            .copied()
-            .filter(|value| !present.contains(value))
-            .collect(),
-    );
+    for position in positions {
+        if !graph.inputs.contains(&position) {
+            graph.add_input(position);
+        }
+    }
     graph.validate().map_err(|errors| {
         anyhow::anyhow!(
             "internal compact GQA graph failed validation after detaching state ports: {errors:?}"
@@ -654,6 +657,10 @@ mod tests {
         let mut graph = Graph::new();
         let [q, k, v, pk, pv, nk, nv, y, extra] =
             std::array::from_fn(|_| graph.create_value(DataType::Float32, vec![]));
+        let positions = [
+            graph.create_value(DataType::Int64, vec![]),
+            graph.create_value(DataType::Int64, vec![]),
+        ];
         for input in [q, k, v] {
             graph.add_input(input);
         }
@@ -679,9 +686,13 @@ mod tests {
             prove_exclusive_state_ports(graph, attention, [pk, pv], [nk, nv], &pairs)
         };
         prove(&graph)?;
-        let lowered = lower_exclusive_state_ports(&graph, attention, [pk, pv], [nk, nv], &pairs)?;
-        assert_eq!(lowered.inputs, [q, k, v]);
-        assert_eq!(lowered.outputs, [y]);
+        let lowered =
+            lower_exclusive_state_ports(&graph, attention, [pk, pv], [nk, nv], positions, &pairs)?;
+        assert_eq!(
+            lowered.inputs,
+            [q, k, v, pk, pv, positions[0], positions[1]]
+        );
+        assert_eq!(lowered.outputs, [y, nk, nv]);
         assert_eq!(graph.inputs, [q, k, v, pk, pv]);
         assert_eq!(graph.outputs, [y, nk, nv]);
         for (port, name) in [(pk, "past_key"), (nv, "present_value")] {
@@ -703,7 +714,6 @@ mod tests {
         use onnx_runtime_session::{InferenceSession, Tensor};
 
         let mut graph = Graph::new();
-        graph.opset_imports.insert("nxrt.internal".into(), 1);
         let io = [
             ("q", DataType::Float32, vec![1, 1, 2]),
             ("k", DataType::Float32, vec![1, 1, 1]),
@@ -721,15 +731,15 @@ mod tests {
             graph.value_mut(id).name = Some(name.into());
             id
         });
-        graph.set_inputs(values[..7].to_vec());
+        graph.set_inputs(values[..5].to_vec());
         graph.set_outputs(values[7..].to_vec());
         let mut node = Node::new(
             NodeId(0),
-            "CompactGroupQueryAttention",
-            values[..7].iter().copied().map(Some).collect(),
+            "GroupQueryAttention",
+            values[..5].iter().copied().map(Some).collect(),
             values[7..].to_vec(),
         );
-        node.domain = "nxrt.internal".into();
+        node.domain = "com.microsoft".into();
         node.version = Some(1);
         for (name, value) in [
             ("num_heads", 2),
@@ -738,7 +748,18 @@ mod tests {
         ] {
             node.attributes.insert(name.into(), Attribute::Int(value));
         }
-        graph.insert_node(node);
+        let attention = graph.insert_node(node);
+        let graph = lower_exclusive_state_ports(
+            &graph,
+            attention,
+            [values[3], values[4]],
+            [values[8], values[9]],
+            [values[5], values[6]],
+            &std::collections::HashMap::from([
+                ("ck".into(), "pk".into()),
+                ("cv".into(), "pv".into()),
+            ]),
+        )?;
         let mut session = InferenceSession::from_graph(graph)?;
         let run_inputs = |positions: [i64; 2]| -> Result<[Tensor; 7]> {
             Ok([
