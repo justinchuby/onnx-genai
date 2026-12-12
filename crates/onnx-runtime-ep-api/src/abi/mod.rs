@@ -506,7 +506,9 @@ impl PluginExecutionPlan {
         let mut claims = support.into_claims(graph, EpId(0));
         if device_contract.is_some()
             && (claims.len() != 1
-                || claims[0].node_ids.len() != 1
+                || claims[0].node_ids.len() != graph.nodes.len()
+                || claims[0].node_ids.iter().copied().collect::<HashSet<_>>()
+                    != graph.nodes.keys().collect::<HashSet<_>>()
                 || claims[0].input_values != graph.inputs
                 || claims[0].output_values != graph.outputs)
         {
