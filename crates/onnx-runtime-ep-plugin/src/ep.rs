@@ -308,6 +308,7 @@ pub struct ExportedEp {
     /// built by a path that does not set it keeps the full memory-info scan.
     pub host_accessible: bool,
     pub(crate) workspace_execution: Option<crate::workspace::OrderedWorkspace>,
+    pub(crate) capability_without_initializer_payloads: bool,
 }
 
 /// Owns an `OrtKernelRegistry*` allocated via ORT's EP API.
@@ -449,6 +450,7 @@ impl ExportedEp {
             operator_exclusions: &[],
             host_accessible: false,
             workspace_execution: None,
+            capability_without_initializer_payloads: false,
         }
     }
 }
@@ -521,7 +523,13 @@ fn ep_get_capability_inner(
     }
 
     // Read ORT's graph into our IR-compatible structures.
-    let reader = match unsafe { OutboundGraphReader::from_ort_graph(graph) } {
+    let reader = match unsafe {
+        if exported.capability_without_initializer_payloads {
+            OutboundGraphReader::from_ort_graph_without_initializer_payloads(graph)
+        } else {
+            OutboundGraphReader::from_ort_graph(graph)
+        }
+    } {
         Ok(reader) => reader,
         Err(msg) => {
             return fail_status(&format!("GetCapability: failed to read ORT graph: {msg}"));
