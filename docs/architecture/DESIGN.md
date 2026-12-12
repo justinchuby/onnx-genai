@@ -47,6 +47,12 @@ preparation as exact restore. Their publication scopes differ: append rollback
 restores the rewindable KV cut, while conditioning-only rollback leaves the KV
 cursor unchanged.
 
+Native CPU can compact an explicitly opted-in prefix-window Attention when the
+graph proves exclusive ownership of its K/V and aligned absolute position
+history. Publication and exact restore validate the retained positions and
+commit the three tensors together. Graphs with shared or exposed history
+remain dense; `sink_tokens` and `head_sink` alone do not establish visibility.
+
 Eligible CUDA sessions can capture an independent, device-resident checkpoint
 for the active owner when the entire reported physical KV extent is mapped.
 Restore copies into the same live bindings after device
