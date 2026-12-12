@@ -264,6 +264,8 @@ impl Engine {
 #[cfg(feature = "native-backend")]
 pub(crate) struct NativePrefixSnapshot {
     pub(crate) snapshot: crate::native_decode::NativePastSnapshot,
+    pub(crate) loaded_identity: Option<[u8; 32]>,
+    pub(crate) origin: std::sync::Arc<()>,
     pub(crate) _lease: onnx_runtime_memory_governor::MemoryLease,
 }
 

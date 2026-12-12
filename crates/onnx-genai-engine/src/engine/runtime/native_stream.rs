@@ -503,9 +503,8 @@ impl Engine {
                             .as_ref()
                             .context("committed Native streaming cache is unavailable")?
                             .current_len();
-                        if let Some((boundary, snapshot)) = prepared.semantic_snapshot {
-                            self.prefix_cache
-                                .insert_snapshot(&prompt[..boundary], snapshot);
+                        if let Some((key, snapshot)) = prepared.semantic_snapshot {
+                            self.prefix_cache.insert_snapshot(&key, snapshot);
                             self.native_recurrent_prefix_stats.stores += 1;
                         }
                         self.evict_native_sessions(id);

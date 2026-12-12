@@ -716,7 +716,33 @@ impl NativeSessionTarget {
 #[cfg(feature = "native-backend")]
 struct NativePreparedSessionPrompt {
     prefix: crate::decode_loop::PreparedPrompt,
-    semantic_snapshot: Option<(usize, Arc<NativePrefixSnapshot>)>,
+    semantic_snapshot: Option<(Vec<TokenId>, Arc<NativePrefixSnapshot>)>,
+}
+
+#[cfg(feature = "native-backend")]
+fn native_semantic_prefix_key(
+    native: &crate::native_decode::NativeDecodeSession,
+    prefix: &[TokenId],
+) -> Vec<TokenId> {
+    let mut key = Vec::with_capacity(18 + prefix.len());
+    // The trie is engine-local. With file identity disabled the loaded
+    // artifact is still bound by the snapshot's unforgeable physical origin.
+    let conditioning = native.conditioning_identity();
+    for identity in [
+        native.state_identity.as_ref(),
+        conditioning.as_ref().map(|identity| identity.bytes()),
+    ] {
+        key.push(u32::from(identity.is_some()));
+        if let Some(bytes) = identity {
+            key.extend(
+                bytes
+                    .chunks_exact(4)
+                    .map(|word| u32::from_le_bytes([word[0], word[1], word[2], word[3]])),
+            );
+        }
+    }
+    key.extend_from_slice(prefix);
+    key
 }
 
 #[cfg(feature = "native-backend")]
@@ -6056,11 +6082,6 @@ impl Engine {
     ) -> anyhow::Result<NativePreparedSessionPrompt> {
         let retained_owner = self.prepare_native_semantic_owner(target, identity)?;
         self.establish_native_request_conditioning()?;
-        let conditioning = self
-            .native_session
-            .as_ref()
-            .context("Native request conditioning participant is unavailable")?
-            .conditioning_identity();
         let session_id = target.id();
         let cached_request = matches!(target, NativeSessionTarget::CachedRequest(_));
         let mut pending_semantic_snapshot = None;
@@ -6104,47 +6125,43 @@ impl Engine {
             });
         let mut restored_prefix_len = None;
         let mut evaluated_semantic_prefix = None;
-        let mut should_store_semantic_snapshot = false;
+        let mut semantic_key = None;
         if !active_matches
             && supports_past_snapshots
             && let Some(boundary) = semantic_prefix_len
         {
+            let native = self
+                .native_session
+                .as_ref()
+                .context("Native prefix identity requires the loaded decoder")?;
+            let key = native_semantic_prefix_key(native, &prompt_tokens[..boundary]);
             self.native_recurrent_prefix_stats.lookups += 1;
-            if let Some((matched, snapshot)) = self
+            if let Some((_, snapshot)) = self
                 .prefix_cache
-                .lookup_snapshot::<NativePrefixSnapshot>(prompt_tokens)
-                .filter(|(matched, snapshot)| {
-                    *matched >= boundary
-                        && *matched < prompt_tokens.len()
-                        && snapshot.snapshot.conditioning_identity() == conditioning
-                })
+                .lookup_snapshot::<NativePrefixSnapshot>(&key)
+                .filter(|(matched, _)| *matched == key.len())
             {
                 let native = self
                     .native_session
                     .as_mut()
                     .context("native decoder session is unavailable")?;
-                match native.restore_past_snapshot(&snapshot.snapshot) {
-                    Ok(()) => {
-                        self.native_recurrent_prefix_stats.hits += 1;
-                        self.native_recurrent_prefix_stats.restored_tokens += matched as u64;
-                        restored_prefix_len = Some(matched);
-                    }
-                    Err(error) => {
-                        tracing::debug!(
-                            "skipping native recurrent prefix snapshot restore after failure: \
-                         {error:#}"
-                        );
-                    }
-                }
+                anyhow::ensure!(
+                    snapshot.loaded_identity == native.state_identity
+                        && snapshot.snapshot.conditioning_identity()
+                            == native.conditioning_identity(),
+                    "Native semantic prefix snapshot belongs to another loaded artifact or conditioning source; discard the cache before retrying"
+                );
+                native.restore_affine_host_snapshot(&snapshot.snapshot, &snapshot.origin)
+                    .context("restore an already funded Native semantic prefix; discard the cache if its origin or state is invalid")?;
+                self.native_recurrent_prefix_stats.hits += 1;
+                self.native_recurrent_prefix_stats.restored_tokens += boundary as u64;
+                restored_prefix_len = Some(boundary);
             } else {
-                should_store_semantic_snapshot = true;
+                semantic_key = Some((boundary, key));
             }
         }
 
-        if should_store_semantic_snapshot
-            && supports_past_snapshots
-            && let Some(boundary) = semantic_prefix_len
-        {
+        if let Some((boundary, key)) = semantic_key {
             if let Some(control) = control {
                 control.report_prompt_progress(crate::pipeline::PromptProgress {
                     total: prompt_tokens.len(),
@@ -6205,10 +6222,16 @@ impl Engine {
                         }
                     };
                     if let Some(lease) = lease {
+                        let native = self
+                            .native_session
+                            .as_ref()
+                            .context("publish Native prefix only for its loaded decoder")?;
                         pending_semantic_snapshot = Some((
-                            boundary,
+                            key,
                             Arc::new(NativePrefixSnapshot {
                                 snapshot,
+                                loaded_identity: native.state_identity,
+                                origin: Arc::clone(native.physical_output_origin()),
                                 _lease: lease,
                             }),
                         ));
@@ -6552,9 +6575,8 @@ impl Engine {
                     state.ngram_checkpoint = Some(map);
                 }
                 state.last_access = last_access;
-                if let Some((boundary, snapshot)) = pending_semantic_snapshot.take() {
-                    self.prefix_cache
-                        .insert_snapshot(&prompt_tokens[..boundary], snapshot);
+                if let Some((key, snapshot)) = pending_semantic_snapshot.take() {
+                    self.prefix_cache.insert_snapshot(&key, snapshot);
                     self.native_recurrent_prefix_stats.stores += 1;
                 }
                 if let Some(control) = control {
@@ -7668,10 +7690,12 @@ mod tests {
             assert_eq!(engine.session_token_count(session)?, 0);
             assert_eq!(engine.scheduler.running_count(), 0);
             assert_eq!(engine.native_recurrent_prefix_stats.stores, 0);
+            let key =
+                native_semantic_prefix_key(engine.native_session.as_ref().unwrap(), &prompt[..3]);
             assert!(
                 engine
                     .prefix_cache
-                    .lookup_snapshot::<NativePrefixSnapshot>(&prompt)
+                    .lookup_snapshot::<NativePrefixSnapshot>(&key)
                     .is_none(),
                 "an aborted turn must not publish its provisional semantic prefix"
             );
@@ -7682,7 +7706,7 @@ mod tests {
             assert!(
                 engine
                     .prefix_cache
-                    .lookup_snapshot::<NativePrefixSnapshot>(&prompt)
+                    .lookup_snapshot::<NativePrefixSnapshot>(&key)
                     .is_some()
             );
             engine.close_session(session)?;
@@ -7756,6 +7780,68 @@ mod tests {
         let mut oracle = compressed_native_engine(directory.path(), true)?;
         request.options.semantic_prefix_len = None;
         assert_eq!(oracle.generate(request)?.token_ids, results[0]);
+        Ok(())
+    }
+
+    #[cfg(feature = "native-backend")]
+    #[test]
+    fn native_semantic_prefix_rejects_foreign_state_and_requires_exact_boundary()
+    -> anyhow::Result<()> {
+        let directory = tempfile::tempdir()?;
+        let mut source = compressed_native_engine(directory.path(), true)?;
+        let mut destination = compressed_native_engine(directory.path(), true)?;
+        let prompt = vec![1, 2, 3, 4, 5, 6, 7];
+        let mut request = GenerateRequest::new(GeneratePrompt::TokenIds(prompt.clone()));
+        request.options.max_new_tokens = 1;
+        request.options.greedy = true;
+        request.options.stop_on_eos = false;
+        request.options.semantic_prefix_len = Some(3);
+        let source_owner = source.create_session()?;
+        let expected = source
+            .generate_in_session(source_owner, request.clone())?
+            .token_ids;
+        let key = native_semantic_prefix_key(source.native_session.as_ref().unwrap(), &prompt[..3]);
+        let (_, foreign) = source
+            .prefix_cache
+            .lookup_snapshot::<NativePrefixSnapshot>(&key)
+            .unwrap();
+        destination.prefix_cache.insert_snapshot(&key, foreign);
+        let target = destination.create_session()?;
+        let error = destination
+            .generate_in_session(target, request.clone())
+            .unwrap_err();
+        assert!(
+            format!("{error:#}").contains("original physical owner"),
+            "{error:#}"
+        );
+        assert_eq!(destination.session_token_count(target)?, 0);
+        assert_eq!(destination.native_recurrent_prefix_stats.hits, 0);
+
+        request.options.semantic_prefix_len = Some(4);
+        let result = destination.generate_in_session(target, request.clone())?;
+        assert_eq!(
+            result.prefix_cache_hit_len, 0,
+            "three tokens cannot supply a four-token boundary"
+        );
+        assert_eq!(result.token_ids, expected);
+        let peer = destination.create_session()?;
+        let result = destination.generate_in_session(peer, request)?;
+        assert_eq!(result.prefix_cache_hit_len, 4);
+        assert_eq!(result.token_ids, expected);
+        let mut different =
+            GenerateRequest::new(GeneratePrompt::TokenIds(vec![1, 2, 0, 4, 5, 6, 7]));
+        different.options.max_new_tokens = 1;
+        different.options.greedy = true;
+        different.options.stop_on_eos = false;
+        different.options.semantic_prefix_len = Some(4);
+        let peer = destination.create_session()?;
+        assert_eq!(
+            destination
+                .generate_in_session(peer, different)?
+                .prefix_cache_hit_len,
+            0
+        );
+        assert_eq!(source.session_token_count(source_owner)?, prompt.len() + 1);
         Ok(())
     }
 

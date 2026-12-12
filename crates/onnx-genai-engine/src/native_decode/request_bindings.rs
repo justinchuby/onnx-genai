@@ -11,6 +11,12 @@ use std::ops::{Deref, DerefMut};
 #[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct NativeConditioningIdentity([u8; 32]);
 
+impl NativeConditioningIdentity {
+    pub(crate) fn bytes(&self) -> &[u8; 32] {
+        &self.0
+    }
+}
+
 /// Portable logical inputs. Binding copies their payload once into the selected
 /// decoder owner's governed Host allocation domain; foreign mutable aliases do
 /// not become immutable merely by placing their handles in an Arc.
