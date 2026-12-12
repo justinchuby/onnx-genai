@@ -1,8 +1,13 @@
 //! Producer-only proof: both graphs are built from one admitted source and one
 //! set of build inputs except for the context ceiling.
-use super::{admitted_source, fixture, options, seed as seed_state};
+#[path = "admitted_gguf_source.rs"]
+mod admitted_source;
+#[allow(dead_code)]
+#[path = "qwen4exp_fixture.rs"]
+mod fixture;
 use onnx_genai_metadata::{
-    ShapeRecurrence, StateKind, StatePortRole, StateUpdate, TensorDimension,
+    SequenceInputKind, ShapeRecurrence, StateAliasing, StateKind, StatePortRole, StateUpdate,
+    TensorDimension,
 };
 use onnx_genai_mobius::{
     builder::Limits,
@@ -11,11 +16,24 @@ use onnx_genai_mobius::{
 };
 use onnx_runtime_ir::DataType;
 use onnx_runtime_ir::graph_io::{GraphTensorInfo, ModelGraphInfo};
-use onnx_runtime_loader::{AdmittedGgufGroup, KeyedWeightFile};
-use onnx_runtime_session::{DevicePreference, InferenceSession, Tensor};
-use std::{collections::BTreeMap, num::NonZeroUsize};
+use onnx_runtime_loader::{AdmittedGgufGroup, AdmittedWeightSource, KeyedWeightFile};
+use onnx_runtime_session::{DevicePreference, InferenceSession};
+use std::num::NonZeroUsize;
 
-struct CapacityPair {
+pub(super) fn open_fixture(dir: &std::path::Path) -> AdmittedWeightSource {
+    let path = dir.join("fixed-capacities.gguf");
+    std::fs::write(
+        &path,
+        fixture::SyntheticQwen4Fixture::new()
+            .with_indexer_budget(2048, 4)
+            .single_file(),
+    )
+    .unwrap();
+    admitted_source::open(&path)
+}
+
+pub(super) struct CapacityPair {
+    source: AdmittedWeightSource,
     old: BuiltModel,
     new: BuiltModel,
 }
@@ -38,19 +56,34 @@ fn all_visible_fixed(model: &BuiltModel) -> bool {
 }
 
 impl CapacityPair {
-    fn build(source: &AdmittedGgufGroup<'_>, old: usize, new: usize) -> Result<Self, String> {
+    pub(super) fn build(
+        source: &AdmittedWeightSource,
+        old: usize,
+        new: usize,
+    ) -> Result<Self, String> {
         if old == 0 || old >= new {
             return Err(format!(
                 "invalid growth {old} -> {new}; choose increasing fixed capacities within the source and build limits"
             ));
         }
+        let group = AdmittedGgufGroup::from_sources(
+            std::slice::from_ref(source),
+            1,
+            source.bytes().len(),
+            || Ok(()),
+        )
+        .map_err(|error| error.to_string())?;
         let build = |capacity| {
             let options = BuildOptions {
                 context_limit: NonZeroUsize::new(capacity),
                 cache_dtype: DataType::Float16,
-                ..options()
+                sequence_source: SequenceInputKind::TokenIds,
+                max_layers: 8,
+                max_tensors: 1024,
+                max_nodes: 16384,
+                max_inline_bytes: 1024 * 1024,
             };
-            gguf::resolve(source, options, None)
+            gguf::resolve(&group, options, None)
                 .and_then(|resolved| {
                     resolved.build_with_qsa_profiles(
                         options.sequence_source,
@@ -66,6 +99,7 @@ impl CapacityPair {
                 .map_err(|error| error.to_string())
         };
         let pair = Self {
+            source: source.clone(),
             old: build(old)?,
             new: build(new)?,
         };
@@ -88,9 +122,50 @@ impl CapacityPair {
         Ok(pair)
     }
 
+    #[allow(dead_code)] // Only the engine consumer test binds executable sessions.
+    pub(super) fn prepare<T>(
+        &self,
+        mut bind: impl FnMut(&BuiltModel, InferenceSession) -> Result<T, String>,
+    ) -> Result<(TransferPlan, T, T, T), String> {
+        let plan = TransferPlan(self.plan()?);
+        let mut compile = |model: &BuiltModel| {
+            bind(
+                model,
+                InferenceSession::builder()
+                    .model_graph_with_keyed_weights(
+                        model.graph.clone(),
+                        vec![KeyedWeightFile::gguf_source(self.source.clone())],
+                    )
+                    .device(DevicePreference::Cpu)
+                    .option("optimization", "none")
+                    .build()
+                    .map_err(|error| error.to_string())?,
+            )
+        };
+        Ok((
+            plan,
+            compile(&self.old)?,
+            compile(&self.new)?,
+            compile(&self.new)?,
+        ))
+    }
+
     fn plan(&self) -> Result<Vec<Transfer>, String> {
         let old_io = self.old.graph_info().map_err(|e| e.to_string())?;
         let new_io = self.new.graph_info().map_err(|e| e.to_string())?;
+        if self.old.decoder.hidden_output != self.new.decoder.hidden_output
+            || self.old.decoder.hidden_output.as_ref().is_some_and(|name| {
+                let contract = |io: &ModelGraphInfo| {
+                    io.outputs
+                        .iter()
+                        .find(|p| &p.name == name)
+                        .map(|p| (p.dtype.clone(), p.dimensions.clone()))
+                };
+                contract(&old_io).is_none() || contract(&old_io) != contract(&new_io)
+            })
+        {
+            return Err("paired graphs disagree on the last hidden output contract".into());
+        }
         let old = &self.old.decoder.state_groups;
         let new = &self.new.decoder.state_groups;
         if old.len() != new.len() {
@@ -104,6 +179,8 @@ impl CapacityPair {
                 || src.ports.len() != dst.ports.len()
                 || src.update != Some(StateUpdate::Replace)
                 || src.update != dst.update
+                || src.aliasing == StateAliasing::Required
+                || dst.aliasing == StateAliasing::Required
             {
                 return Err(format!(
                     "state group {} changed its update or layout contract",
@@ -192,6 +269,7 @@ impl CapacityPair {
                 }
                 plan.push(Transfer {
                     input: a.input.clone(),
+                    output: a.output.clone(),
                     axis,
                     old_shape,
                     new_shape,
@@ -205,175 +283,35 @@ impl CapacityPair {
     }
 }
 
-struct Transfer {
-    input: String,
-    axis: Option<usize>,
-    old_shape: Vec<usize>,
-    new_shape: Vec<usize>,
-}
+#[allow(dead_code)] // Only the engine consumer test uses the sealed plan.
+pub(super) struct TransferPlan(Vec<Transfer>);
 
-type State = BTreeMap<String, Tensor>;
-
-fn translate(
-    plan: &[Transfer],
-    source: &State,
-    target_seed: &State,
-    history: &[i64],
-    target_prefix: &[i64],
-) -> Result<State, String> {
-    if history != target_prefix {
-        return Err(
-            "target prefix differs from the committed token history at contiguous positions".into(),
-        );
+#[allow(dead_code)]
+impl TransferPlan {
+    pub(super) fn slots(&self) -> &[Transfer] {
+        &self.0
     }
-    plan.iter()
-        .map(|port| {
-            let old = &source[&port.input];
-            let target = &target_seed[&port.input];
-            if old.shape != port.old_shape
-                || target.shape != port.new_shape
-                || old.dtype != target.dtype
-            {
-                return Err(format!(
-                    "state port {} does not match the paired geometry",
-                    port.input
-                ));
-            }
-            let Some(axis) = port.axis else {
-                return Ok((port.input.clone(), old.clone()));
-            };
-            if history.len() > old.shape[axis] {
-                return Err("committed prefix exceeds the source capacity".into());
-            }
-            let row = old.shape[axis + 1..].iter().product::<usize>()
-                * old
-                    .dtype
-                    .checked_storage_bytes(1)
-                    .expect("fixture has byte-addressable state");
-            let mut bytes = target.as_bytes().to_vec();
-            let old_stride = old.shape[axis] * row;
-            let new_stride = target.shape[axis] * row;
-            let prefix_bytes = history.len() * row;
-            for (src, dst) in old
-                .as_bytes()
-                .chunks_exact(old_stride)
-                .zip(bytes.chunks_exact_mut(new_stride))
-            {
-                dst[..prefix_bytes].copy_from_slice(&src[..prefix_bytes]);
-            }
-            let value = Tensor::from_raw(target.dtype, target.shape.clone(), &bytes)
-                .map_err(|e| e.to_string())?;
-            Ok((port.input.clone(), value))
-        })
-        .collect()
 }
 
-fn step(
-    session: &mut InferenceSession,
-    model: &BuiltModel,
-    state: &mut State,
-    start: usize,
-    ids: &[i64],
-) -> Vec<u8> {
-    let tokens = Tensor::from_i64(&[1, ids.len()], ids).unwrap();
-    let positions = Tensor::from_i64(
-        &[1, ids.len()],
-        &(start..start + ids.len())
-            .map(|pos| pos as i64)
-            .collect::<Vec<_>>(),
-    )
-    .unwrap();
-    let abi = &model.decoder;
-    let mut inputs = vec![
-        (abi.token_input.as_deref().unwrap(), &tokens),
-        (abi.position_ids_input.as_deref().unwrap(), &positions),
-    ];
-    inputs.extend(state.iter().map(|(name, tensor)| (name.as_str(), tensor)));
-    let outputs = session.run(&inputs).unwrap();
-    let mut outputs = session
-        .outputs()
-        .iter()
-        .map(|p| p.name.as_str())
-        .zip(outputs)
-        .collect::<BTreeMap<_, _>>();
-    for p in abi.state_groups.iter().flat_map(|g| &g.ports) {
-        state.insert(p.input.clone(), outputs.remove(p.output.as_str()).unwrap());
-    }
-    outputs[abi.logits_output.as_deref().unwrap()]
-        .as_bytes()
-        .to_vec()
+#[allow(dead_code)] // The producer test validates the plan without executing the copies.
+pub(super) struct Transfer {
+    pub(super) input: String,
+    pub(super) output: String,
+    pub(super) axis: Option<usize>,
+    pub(super) old_shape: Vec<usize>,
+    pub(super) new_shape: Vec<usize>,
 }
 
-#[test]
-fn fixed_capacity_producer_qualification() {
-    let dir = tempfile::tempdir().unwrap();
-    let path = dir.path().join("fixed-capacities.gguf");
-    std::fs::write(
-        &path,
-        fixture::SyntheticQwen4Fixture::new()
-            .with_indexer_budget(2048, 4)
-            .single_file(),
-    )
-    .unwrap();
-    let source = admitted_source::open(&path);
-    let group = AdmittedGgufGroup::from_sources(
-        std::slice::from_ref(&source),
-        1,
-        source.bytes().len(),
-        || Ok(()),
-    )
-    .unwrap();
-    let Err(profile) = CapacityPair::build(&group, 2051, 2052) else {
+#[allow(dead_code)] // Called by the Mobius producer test.
+pub(super) fn check_profile_and_geometry(dir: &std::path::Path) {
+    let source = open_fixture(dir);
+    let Err(profile) = CapacityPair::build(&source, 2051, 2052) else {
         panic!("dense-to-sparse switch cannot reconstruct indexer history")
     };
     assert!(profile.contains("pooled history"), "{profile}");
 
-    let mut pair = CapacityPair::build(&group, 8, 16).unwrap();
-    let plan = pair.plan().unwrap();
-    let compile = |model: &BuiltModel| {
-        InferenceSession::builder()
-            .model_graph_with_keyed_weights(
-                model.graph.clone(),
-                vec![KeyedWeightFile::gguf_source(source.clone())],
-            )
-            .device(DevicePreference::Cpu)
-            .option("optimization", "none")
-            .build()
-            .unwrap()
-    };
-    let (mut small, mut large, mut destination) =
-        (compile(&pair.old), compile(&pair.new), compile(&pair.new));
-    let (mut committed, mut oracle) =
-        (seed_state(&pair.old.decoder), seed_state(&pair.new.decoder));
-    let history = [0, 1, 3, 2, 4, 5, 6, 1];
-    for (pos, token) in history.iter().enumerate() {
-        let ids = std::slice::from_ref(token);
-        assert_eq!(
-            step(&mut small, &pair.old, &mut committed, pos, ids),
-            step(&mut large, &pair.new, &mut oracle, pos, ids)
-        );
-    }
-    let target_seed = seed_state(&pair.new.decoder);
-    let mut wrong = history;
-    wrong[7] = 0;
-    assert!(
-        translate(&plan, &committed, &target_seed, &history, &wrong)
-            .unwrap_err()
-            .contains("token history")
-    );
-    let mut migrated = translate(&plan, &committed, &target_seed, &history, &history).unwrap();
-    assert_eq!(migrated.len(), oracle.len());
-    for (name, tensor) in &migrated {
-        assert_eq!(tensor.as_bytes(), oracle[name].as_bytes(), "{name}");
-    }
-    for (pos, token) in [(8, 5), (9, 6)] {
-        assert_eq!(
-            step(&mut large, &pair.new, &mut oracle, pos, &[token]),
-            step(&mut destination, &pair.new, &mut migrated, pos, &[token]),
-            "continuation at position {pos}",
-        );
-    }
-
+    let mut pair = CapacityPair::build(&source, 8, 16).unwrap();
+    assert!(!pair.plan().unwrap().is_empty());
     let carry = &mut pair
         .new
         .decoder

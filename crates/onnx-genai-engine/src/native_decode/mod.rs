@@ -46,6 +46,9 @@ mod parameter_bindings;
 mod prefix_window;
 mod request_bindings;
 pub(crate) mod sequence_state;
+// Only the paired producer fixture can issue a cross-capacity plan today.
+#[cfg(test)]
+mod fixed_capacity_import;
 pub(crate) use parameter_bindings::{
     NativeLowRankFactors, NativeParameterResolver, NativeParameterTarget,
 };
