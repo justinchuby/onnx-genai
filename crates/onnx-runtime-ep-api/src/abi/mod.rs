@@ -162,9 +162,16 @@ pub struct PluginLibrary {
     path: std::path::PathBuf,
     image: Arc<code::NativeCodeImage>,
     session_options: PluginSessionOptions,
-    device_execution: bool,
+    execution: PluginExecution,
     empty_device_enumeration: bool,
     governed_device: Option<GovernedDeviceMemory>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum PluginExecution {
+    Host,
+    StrictDevice,
+    StagedDevice,
 }
 
 impl PluginLibrary {
@@ -214,7 +221,7 @@ impl PluginLibrary {
             path: path.to_path_buf(),
             image: code::NativeCodeImage::new(library),
             session_options: PluginSessionOptions::default(),
-            device_execution: false,
+            execution: PluginExecution::Host,
             empty_device_enumeration: false,
             governed_device: None,
         })
@@ -243,7 +250,16 @@ impl PluginLibrary {
     /// detached work that can outlive that readback. Readback is not a general
     /// device or stream fence.
     pub unsafe fn with_device_execution(mut self) -> Self {
-        self.device_execution = true;
+        self.execution = PluginExecution::StrictDevice;
+        self
+    }
+
+    /// Enable independently compiled Device partitions with Host-staged I/O only.
+    ///
+    /// # Safety
+    /// The trust and completion requirements of `with_device_execution` apply.
+    pub unsafe fn with_staged_device_partitions(mut self) -> Self {
+        self.execution = PluginExecution::StagedDevice;
         self
     }
 
@@ -546,6 +562,7 @@ impl PluginExecutionPlan {
         let device_contract = runtime
             .device
             .as_ref()
+            .filter(|_| library.execution == PluginExecution::StrictDevice)
             .map(|_| device::Partition::new(graph))
             .transpose()?;
         let host = HostGraph::new(
@@ -582,6 +599,29 @@ impl PluginExecutionPlan {
             ));
         }
         let mut claims = support.into_claims(graph, EpId(0));
+        let staged_contracts = if library.execution == PluginExecution::StagedDevice {
+            claims.retain(|claim| {
+                !claim
+                    .input_values
+                    .iter()
+                    .any(|id| graph.is_initializer(*id))
+            });
+            claims
+                .iter()
+                .map(|claim| {
+                    let region = graph
+                        .isolate_region(&claim.node_ids, &claim.input_values, &claim.output_values)
+                        .map_err(|error| {
+                            device::kernel_error(format!(
+                                "cannot isolate staged Device claim: {error}"
+                            ))
+                        })?;
+                    device::Partition::new(&region).map(device::Partition::staged_only)
+                })
+                .collect::<Result<Vec<_>>>()?
+        } else {
+            Vec::new()
+        };
         if device_contract.is_some() {
             for claim in &mut claims {
                 claim
@@ -647,6 +687,13 @@ impl PluginExecutionPlan {
             .iter()
             .map(|claim| output_allocation::kernel_sized_dtypes(graph, claim))
             .collect::<Result<Vec<_>>>()?;
+        if library.execution == PluginExecution::StagedDevice
+            && output_allocations.iter().any(Option::is_some)
+        {
+            return Err(device::kernel_error(
+                "staged Device claims require caller-sized outputs; leave kernel-sized outputs to a Host provider",
+            ));
+        }
 
         let compile = unsafe { (*runtime.ep).Compile }.ok_or_else(|| EpError::EpLoadFailed {
             path: library_path.to_path_buf(),
@@ -737,7 +784,8 @@ impl PluginExecutionPlan {
         for (index, info) in infos.into_iter().enumerate() {
             // SAFETY: info is this pinned image's live, non-null Compile result.
             let semantic_state = unsafe { semantic_state::query(&semantic_api, info) };
-            if device_contract.is_some() {
+            let contract = staged_contracts.get(index).or(device_contract.as_ref());
+            if contract.is_some() {
                 semantic_state.require_stateless()?;
             }
             let create_state = unsafe { (*info).CreateState }.ok_or_else(|| EpError::EpLoadFailed {
@@ -769,7 +817,7 @@ impl PluginExecutionPlan {
                 calls: AtomicU64::new(0),
                 device_label: Arc::clone(&device_label),
                 dynamic_output_dtypes: output_allocations[index].clone(),
-                device_contract: device_contract.clone(),
+                device_contract: contract.cloned(),
             }));
         }
         Ok((claims, Self { inner, kernels }))

@@ -617,9 +617,23 @@ impl TensorSpec {
 pub(super) struct Partition {
     inputs: Vec<TensorSpec>,
     outputs: Vec<TensorSpec>,
+    staged_only: bool,
 }
 
 impl Partition {
+    pub(super) fn staged_only(mut self) -> Self {
+        self.staged_only = true;
+        self
+    }
+
+    pub(super) fn require_resident(&self) -> Result<()> {
+        if self.staged_only {
+            return Err(kernel_error(
+                "staged Device partitions do not expose resident tensors or external bindings; use the strict Device profile",
+            ));
+        }
+        Ok(())
+    }
     pub(super) fn input_count(&self) -> usize {
         self.inputs.len()
     }
@@ -725,6 +739,7 @@ impl Partition {
             ));
         }
         Ok(Self {
+            staged_only: false,
             inputs: graph
                 .inputs
                 .iter()
@@ -1914,6 +1929,7 @@ mod tests {
                 scratch_peak: Default::default(),
                 input_bindings: vec![],
                 device_contract: Some(Partition {
+                    staged_only: false,
                     inputs: vec![TensorSpec {
                         dtype: DataType::Uint32,
                         shape: vec![1],

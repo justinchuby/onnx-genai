@@ -88,10 +88,23 @@ struct PluginIdentity {
 
 enum PluginProfile {
     Host,
-    TrustedDevice { empty_enumeration: bool },
+    TrustedDevice {
+        empty_enumeration: bool,
+        staged_partitions: bool,
+    },
 }
 
 impl PluginIdentity {
+    fn staged_partitions(&self) -> bool {
+        matches!(
+            self.profile,
+            PluginProfile::TrustedDevice {
+                staged_partitions: true,
+                ..
+            }
+        )
+    }
+
     fn library(&self) -> onnx_runtime_ep_api::Result<&PluginLibrary> {
         if let Some(library) = self.image.get() {
             return Ok(library);
@@ -99,9 +112,19 @@ impl PluginIdentity {
         // SAFETY: only explicitly configured trusted plugin images reach a provider.
         let mut library = unsafe { PluginLibrary::open(&self.path) }?
             .with_session_config(self.session_options.clone());
-        if let PluginProfile::TrustedDevice { empty_enumeration } = self.profile {
+        if let PluginProfile::TrustedDevice {
+            empty_enumeration,
+            staged_partitions,
+        } = self.profile
+        {
             // SAFETY: only the unsafe trusted-device constructor selects this profile.
-            library = unsafe { library.with_device_execution() };
+            library = unsafe {
+                if staged_partitions {
+                    library.with_staged_device_partitions()
+                } else {
+                    library.with_device_execution()
+                }
+            };
             if empty_enumeration {
                 library = library.with_empty_device_enumeration();
             }
@@ -394,6 +417,54 @@ impl PluginExecutionProvider {
         session_options: onnx_runtime_ep_api::abi::PluginSessionOptions,
         empty_enumeration: bool,
     ) -> onnx_runtime_ep_api::Result<Self> {
+        Self::new_trusted_device_with_mode(
+            library,
+            registration_name,
+            provider_name,
+            device_label,
+            cpu,
+            session_options,
+            empty_enumeration,
+            false,
+        )
+    }
+
+    /// Execute supported static, stateless Device regions with Host staging;
+    /// leave unclaimed nodes to the configured native CPU fallback.
+    ///
+    /// # Safety
+    /// The trust and completion requirements of `new_trusted_device` apply.
+    pub unsafe fn new_trusted_device_partitions(
+        library: PathBuf,
+        registration_name: Option<String>,
+        provider_name: impl Into<String>,
+        device_label: impl Into<String>,
+        cpu: Arc<dyn ExecutionProvider>,
+        session_options: onnx_runtime_ep_api::abi::PluginSessionOptions,
+        empty_enumeration: bool,
+    ) -> onnx_runtime_ep_api::Result<Self> {
+        Self::new_trusted_device_with_mode(
+            library,
+            registration_name,
+            provider_name,
+            device_label,
+            cpu,
+            session_options,
+            empty_enumeration,
+            true,
+        )
+    }
+
+    fn new_trusted_device_with_mode(
+        library: PathBuf,
+        registration_name: Option<String>,
+        provider_name: impl Into<String>,
+        device_label: impl Into<String>,
+        cpu: Arc<dyn ExecutionProvider>,
+        session_options: onnx_runtime_ep_api::abi::PluginSessionOptions,
+        empty_enumeration: bool,
+        staged_partitions: bool,
+    ) -> onnx_runtime_ep_api::Result<Self> {
         let mut provider = Self::new(
             library,
             registration_name,
@@ -401,12 +472,18 @@ impl PluginExecutionProvider {
             device_label,
             cpu,
             session_options,
-        )?
-        .without_cpu_fallback();
+        )?;
         Arc::get_mut(&mut provider.identity)
             .expect("new plugin identity has no shared owners")
-            .profile = PluginProfile::TrustedDevice { empty_enumeration };
-        Ok(provider)
+            .profile = PluginProfile::TrustedDevice {
+            empty_enumeration,
+            staged_partitions,
+        };
+        Ok(if staged_partitions {
+            provider
+        } else {
+            provider.without_cpu_fallback()
+        })
     }
 
     /// Require governed factory admission for a trusted Native Device provider.
@@ -1138,12 +1215,14 @@ impl OptimizationPass for PluginFusionPass {
                 .map_err(|error| OptimizerError::Fusion(error.to_string()))?;
         }
         use onnx_runtime_ep_api::abi::PluginClaimRequirement;
-        let requirement =
-            if self.allow_cpu_fallback && crate::hetero::contains_model_function_calls(graph) {
-                PluginClaimRequirement::AllowNoNodes
-            } else {
-                PluginClaimRequirement::AtLeastOneNode
-            };
+        let staged_partitions = self.identity.staged_partitions();
+        let requirement = if self.allow_cpu_fallback
+            && (staged_partitions || crate::hetero::contains_model_function_calls(graph))
+        {
+            PluginClaimRequirement::AllowNoNodes
+        } else {
+            PluginClaimRequirement::AtLeastOneNode
+        };
         let projected;
         let plugin_graph = if let Some(matcher) = self.function_matcher.as_ref()
             && has_model_function_catalog(graph)
@@ -1189,7 +1268,7 @@ impl OptimizationPass for PluginFusionPass {
                 continue;
             }
             let estimate = cost_model.estimate(graph, claim);
-            if self.allow_cpu_fallback && estimate.net_score < min_net_score {
+            if self.allow_cpu_fallback && !staged_partitions && estimate.net_score < min_net_score {
                 declined.push(ClaimDecisionAudit {
                     estimate: estimate.clone(),
                     reason: format!(
@@ -1239,7 +1318,9 @@ impl OptimizationPass for PluginFusionPass {
             groups.push((claim.node_ids.clone(), node));
             accepted.push(ClaimDecisionAudit {
                 estimate,
-                reason: if self.allow_cpu_fallback {
+                reason: if staged_partitions {
+                    "explicit staged Device partition"
+                } else if self.allow_cpu_fallback {
                     "estimated net benefit meets threshold"
                 } else {
                     "exclusive plugin execution requested"
@@ -1742,6 +1823,84 @@ mod domain_tests {
                 .build()?;
             Ok::<_, crate::SessionError>((session, provider))
         };
+        let mut mixed = graph(2);
+        mixed.opset_imports.insert(String::new(), 13);
+        mixed.node_mut(NodeId(1)).op_type = "Neg".into();
+        let staged = Arc::new(
+            unsafe {
+                PluginExecutionProvider::new_trusted_device_partitions(
+                    library.clone(),
+                    Some("staged".into()),
+                    "fixture",
+                    "custom:42",
+                    cpu.clone(),
+                    Default::default(),
+                    true,
+                )
+            }
+            .unwrap(),
+        );
+        let mut mixed_session = crate::InferenceSession::builder()
+            .model_graph(mixed, Arc::new(onnx_runtime_loader::WeightStore::new()))
+            .execution_providers(
+                crate::ExecutionProviderOrder::new(staged.clone()).then(cpu.clone()),
+            )
+            .fallback_execution_provider(cpu.clone())
+            .option("optimization", "none")
+            .build()
+            .unwrap();
+        assert_eq!(mixed_session.graph().nodes.len(), 2);
+        assert!(
+            mixed_session
+                .graph()
+                .nodes
+                .values()
+                .any(is_plugin_fused_node)
+        );
+        assert!(
+            mixed_session
+                .graph()
+                .nodes
+                .values()
+                .any(|node| node.op_type == "Neg")
+        );
+        let input = crate::Tensor::from_f32(&[2], &[-3., 2.]).unwrap();
+        // SAFETY: this test built the fixture above and owns its synchronous
+        // session; the counter is read only before and after the invocation.
+        let fixture = unsafe { libloading::Library::new(&library) }.unwrap();
+        let calls = unsafe {
+            fixture.get::<unsafe extern "C" fn() -> usize>(b"fixture_staged_compute_calls\0")
+        }
+        .unwrap();
+        assert_eq!(unsafe { calls() }, 0);
+        let output = mixed_session.run(&[("x", &input)]).unwrap();
+        assert_eq!(unsafe { calls() }, 1);
+        // The plugin computes x + 10, not Relu. The native Neg must then negate both values.
+        assert_eq!(output[0].to_vec_f32(), [-7., -12.]);
+        let fused = mixed_session
+            .graph()
+            .nodes
+            .values()
+            .find(|node| is_plugin_fused_node(node))
+            .unwrap();
+        let kernel = artifact_kernel(fused, &staged.identity).unwrap();
+        assert!(
+            kernel
+                .require_external_device_invocation()
+                .unwrap_err()
+                .to_string()
+                .contains("staged Device partitions")
+        );
+        assert!(
+            kernel
+                .execute_to_device_outputs(Vec::new())
+                .err()
+                .unwrap()
+                .to_string()
+                .contains("staged Device partitions")
+        );
+        drop(mixed_session);
+
         let (mut session, provider) = build_session(weighted, "initializer").unwrap();
         assert_eq!(session.device_id(), DeviceId::cpu());
         assert!(
