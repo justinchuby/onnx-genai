@@ -410,6 +410,15 @@ impl Geometry {
     }
 }
 
+/// Fused post-readout GatedRMS epilogue (`RMSNorm(out) * sigmoid(gate)`)
+/// executed inside the single-step tiled `LinearAttention` shader.
+pub(crate) struct FusedGatedRms {
+    pub scale: crate::drift::builder::Value,
+    pub gate: crate::drift::builder::Value,
+    pub gate_read: String,
+    pub epsilon: f32,
+}
+
 pub(crate) struct FusedRecurrentGates {
     pub(crate) decay_softplus: Option<(crate::drift::builder::Value, crate::drift::builder::Value)>,
     pub(crate) beta_sigmoid: bool,
@@ -1041,6 +1050,7 @@ impl Spec {
         gate_transposes: [Option<[i32; 2]>; 2],
         value_view: Option<([i32; 3], bool)>,
         fused_gates: Option<FusedRecurrentGates>,
+        fused_gated_rms: Option<FusedGatedRms>,
         subgroup: bool,
     ) -> Result<Vec<crate::drift::builder::Value>> {
         use crate::drift::builder::{Scalar, Tensor};
@@ -1175,13 +1185,26 @@ impl Spec {
             gates.groups[0] = groups;
             flat_value = flat;
         }
+        let rms_shader = fused_gated_rms
+            .as_ref()
+            .map(|gr| shader::FusedGatedRmsShader {
+                gate_shape: gr.gate.shape(),
+                gate_read: gr.gate_read.clone(),
+                epsilon: gr.epsilon,
+            });
+        let wg_needed = if rms_shader.is_some() {
+            512
+        } else {
+            shader::TILED_STATE_WORKGROUP
+        };
         let program = shader::recurrent_program_with_gate_storage(
             geom.descriptor,
             scale,
             gates,
             [&decay_storage, &beta_storage].map(|gate| gate.as_ref().map(|(_, storage)| *storage)),
             flat_value,
-            subgroup && builder.supports_x_workgroup(shader::TILED_STATE_WORKGROUP)?,
+            subgroup && builder.supports_x_workgroup(wg_needed)?,
+            rms_shader,
         )?;
         let enabled = [true, true, true, self.past, self.decay, self.beta];
         let mut input_values: Vec<Result<&crate::drift::builder::Value>> = enabled
@@ -1202,6 +1225,10 @@ impl Spec {
         if let Some((ref dt_bias, ref decay_mult)) = decay_params {
             input_values.push(Ok(dt_bias));
             input_values.push(Ok(decay_mult));
+        }
+        if let Some(ref gr) = fused_gated_rms {
+            input_values.push(Ok(&gr.scale));
+            input_values.push(Ok(&gr.gate));
         }
         let bindings = input_values
             .into_iter()

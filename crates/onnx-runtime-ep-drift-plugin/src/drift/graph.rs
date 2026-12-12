@@ -1513,7 +1513,9 @@ fn compile_graph(
     let mut q8_gated_projs = HashMap::new();
     let mut q8_split_gates = HashMap::new();
     let mut q8_kv_pairs = HashMap::new();
+    let mut q8_half_pairs: HashMap<NodeId, Q8HalfPair> = HashMap::new();
     let mut q8_input_gated_projs: HashMap<NodeId, Q8VectorInputGate> = HashMap::new();
+    let mut fused_la_gated_rms: HashMap<NodeId, GatedRms> = HashMap::new();
     if subgroup && builder.supports_x_workgroup(32)? {
         for node in graph.nodes.values() {
             if skipped_views.contains(&node.id) || gated_norms.contains_key(&node.id) {
@@ -1625,14 +1627,244 @@ fn compile_graph(
                 q8_input_gated_projs.insert(nid, ig);
             }
         }
+        // Match GDN `in_proj_qkvz` (Q8_0, N >= 2048) + `in_proj_ba` (BF16/F16, N <= 512)
+        // sharing the exact same single-row activation into one 2-output shader.
+        let order_pos: HashMap<NodeId, usize> = order
+            .iter()
+            .enumerate()
+            .map(|(idx, &nid)| (nid, idx))
+            .collect();
+        let mut q8_by_act: HashMap<(ValueId, usize), Vec<NodeId>> = HashMap::new();
+        let mut half_by_act: HashMap<(ValueId, usize), Vec<NodeId>> = HashMap::new();
+        for &nid in &order {
+            if skipped_views.contains(&nid)
+                || q8_split_gates.contains_key(&nid)
+                || q8_kv_pairs.contains_key(&nid)
+                || q8_input_gated_projs.contains_key(&nid)
+                || stream_tails.contains_key(&nid)
+            {
+                continue;
+            }
+            let node = graph.node(nid);
+            if node.domain != onnx_runtime_ir::RUNTIME_DOMAIN || node.version != Some(1) {
+                continue;
+            }
+            let ([Some(x), Some(w)], [Some(out)]) =
+                (node.inputs.as_slice(), node.outputs.as_slice())
+            else {
+                continue;
+            };
+            if graph.value(*x).dtype != DataType::Float32
+                || graph.value(*out).dtype != DataType::Float32
+                || graph.value(*w).producer.is_some()
+            {
+                continue;
+            }
+            let Ok(in_shape) = logical_shape(graph, *x) else {
+                continue;
+            };
+            let Some((&depth, prefix)) = in_shape.split_last() else {
+                continue;
+            };
+            if onnx_runtime_ir::checked_numel(prefix) != Some(1)
+                || !depth.is_multiple_of(32)
+                || depth / 32 <= crate::packed_matmul::BLOCKS_PER_PARTIAL
+            {
+                continue;
+            }
+            if node.op_type == onnx_runtime_ir::packed_matmul::OP
+                && graph.value(*w).dtype == DataType::Uint8
+                && let Ok(meta) = onnx_runtime_ir::dequantize_packed::Metadata::from_node(node)
+                && meta.format() == onnx_runtime_ir::dequantize_packed::Format::Q8_0
+                && meta.dtype() == DataType::Float32
+                && let &[n, k] = meta.shape()
+                && k == depth
+                && n >= 2048
+                && n.is_multiple_of(4)
+            {
+                q8_by_act.entry((*x, depth)).or_default().push(nid);
+            } else if node.op_type == onnx_runtime_ir::packed_matmul::HALF_OP
+                && matches!(
+                    graph.value(*w).dtype,
+                    DataType::BFloat16 | DataType::Float16
+                )
+                && let Ok(([n, k], _)) = onnx_runtime_ir::packed_matmul::half_metadata(node)
+                && k == depth
+                && n > 0
+                && n <= 512
+                && n.is_multiple_of(4)
+            {
+                half_by_act.entry((*x, depth)).or_default().push(nid);
+            }
+        }
+        for ((act, _depth), q8_ids) in q8_by_act {
+            if let ([q8_id], Some(half_ids)) = (q8_ids.as_slice(), half_by_act.get(&(act, _depth)))
+                && let [half_id] = half_ids.as_slice()
+            {
+                let (anchor, other) = if order_pos[q8_id] < order_pos[half_id] {
+                    (*q8_id, *half_id)
+                } else {
+                    (*half_id, *q8_id)
+                };
+                let nq = graph.node(*q8_id);
+                let nh = graph.node(*half_id);
+                skipped_views.insert(other);
+                q8_half_pairs.insert(
+                    anchor,
+                    Q8HalfPair {
+                        activation: act,
+                        q8_proj: *q8_id,
+                        half_proj: *half_id,
+                        q8_weights: nq.inputs[1].unwrap(),
+                        half_weights: nh.inputs[1].unwrap(),
+                        out_q8: nq.outputs[0].unwrap(),
+                        out_half: nh.outputs[0].unwrap(),
+                    },
+                );
+            }
+        }
+        // Fuse GDN `LinearAttention` single-step tiled readout with its immediately
+        // following `GatedRms` (`RMSNorm(out) * sigmoid(Z)`) into one 512-thread WG
+        // (keeping TILED_KEY_PARTS=16, key_tiles=8 = 32 float regs/thread).
+        if builder.supports_x_workgroup(512)? {
+            let mut matched_gn = Vec::new();
+            for (&gn_id, fusion) in &gated_norms {
+                // Unwrap optional private Reshape between LinearAttention output and RMSNorm input.
+                let (la_out, private_reshape) = if let Some(pid) =
+                    graph.value(fusion.input).producer
+                    && !skipped_views.contains(&pid)
+                    && !graph.outputs.contains(&fusion.input)
+                    && graph.uses(fusion.input).as_slice() == [(fusion.norm, 0)]
+                    && graph.node(pid).is_default_domain()
+                    && graph.node(pid).op_type == "Reshape"
+                    && graph.node(pid).overload.is_empty()
+                    && !graph.node(pid).has_runtime_artifact()
+                    && let [Some(src), Some(sh)] = graph.node(pid).inputs.as_slice()
+                    && graph.is_constant_initializer(*sh)
+                {
+                    (*src, Some(pid))
+                } else {
+                    (fusion.input, None)
+                };
+                let expected_use = match private_reshape {
+                    Some(rid) => (rid, 0u32),
+                    None => (fusion.norm, 0u32),
+                };
+                if graph.outputs.contains(&la_out)
+                    || graph.uses(la_out).as_slice() != [expected_use]
+                {
+                    continue;
+                }
+                let Some(la_id) = graph.value(la_out).producer else {
+                    continue;
+                };
+                let Some(&la_pos) = order_pos.get(&la_id) else {
+                    continue;
+                };
+                if skipped_views.contains(&la_id) || fused_la_gated_rms.contains_key(&la_id) {
+                    continue;
+                }
+                let la = graph.node(la_id);
+                let la_opset = graph.effective_opset(la).unwrap_or(0);
+                if !crate::linear_attention::matches(la, la_opset) {
+                    continue;
+                }
+                if la.outputs.first().copied().flatten() != Some(la_out) {
+                    continue;
+                }
+                let ready = |vid: ValueId| match graph.value(vid).producer {
+                    None => true,
+                    Some(pid) => order_pos.get(&pid).is_some_and(|&p| p < la_pos),
+                };
+                if !ready(fusion.scale) || !ready(fusion.gate) {
+                    continue;
+                }
+                // Check single-step decode geometry compatible with 256-thread tiled shader.
+                let Ok(gn_shape) = logical_shape(graph, fusion.input) else {
+                    continue;
+                };
+                let Some(&value_width) = gn_shape.last() else {
+                    continue;
+                };
+                let Ok(v_shape) = logical_shape(graph, la.inputs[2].unwrap()) else {
+                    continue;
+                };
+                let Ok(k_shape) = logical_shape(graph, la.inputs[1].unwrap()) else {
+                    continue;
+                };
+                let Ok(q_shape) = logical_shape(graph, la.inputs[0].unwrap()) else {
+                    continue;
+                };
+                let ([1, 1, _], [1, 1, _], [1, 1, _]) =
+                    (q_shape.as_slice(), k_shape.as_slice(), v_shape.as_slice())
+                else {
+                    continue;
+                };
+                let Ok(la_spec) = crate::linear_attention::Spec::parse(la, la_opset) else {
+                    continue;
+                };
+                let _ = la_spec;
+                let Ok(in_t) = tensor(graph, fusion.input) else {
+                    continue;
+                };
+                let [1, 1, heads, width] = in_t.shape() else {
+                    continue;
+                };
+                if width as usize != value_width
+                    || value_width == 0
+                    || !value_width.is_multiple_of(4)
+                    || value_width > 128
+                    || heads <= 0
+                    || la.inputs.get(3).and_then(|s| *s).is_none()
+                    || la.outputs.get(1).and_then(|s| *s).is_none()
+                    || la.outputs.len() > 2
+                {
+                    continue;
+                }
+                let Ok(past_shape) = logical_shape(graph, la.inputs[3].unwrap()) else {
+                    continue;
+                };
+                let [1, sh, dk, dv] = *past_shape.as_slice() else {
+                    continue;
+                };
+                let q_heads = if dk > 0 && q_shape[2].is_multiple_of(dk) {
+                    q_shape[2] / dk
+                } else {
+                    0
+                };
+                if sh != heads as usize
+                    || dv != value_width
+                    || dv < 32
+                    || dk < 64
+                    || !dk.is_multiple_of(8)
+                    || dk / 8 > 16
+                    || q_heads == 0
+                    || !sh.is_multiple_of(q_heads)
+                {
+                    continue;
+                }
+                matched_gn.push((gn_id, la_id, private_reshape));
+            }
+            for (gn_id, la_id, private_reshape) in matched_gn {
+                if let Some(fusion) = gated_norms.remove(&gn_id) {
+                    skipped_views.insert(gn_id);
+                    if let Some(rid) = private_reshape {
+                        skipped_views.insert(rid);
+                    }
+                    fused_la_gated_rms.insert(la_id, fusion);
+                }
+            }
+        }
         if graph_timer().is_some() {
             eprintln!(
-                "drift-q8-fusions swiglu={} scalar_gated={} split_gate={} kv_pair={} input_gated={}",
+                "drift-q8-fusions swiglu={} scalar_gated={} split_gate={} kv_pair={} input_gated={} q8_half_pair={} la_gated_rms={}",
                 q8_swiglu_pairs.len(),
                 q8_gated_projs.len(),
                 q8_split_gates.len(),
                 q8_kv_pairs.len(),
                 q8_input_gated_projs.len(),
+                q8_half_pairs.len(),
+                fused_la_gated_rms.len(),
             );
         }
     }
@@ -2185,6 +2417,28 @@ MAIN_FUNCTION($0) {{
             values.insert(kv.out_b, vb);
             continue;
         }
+        if let Some(qh) = q8_half_pairs.remove(&id) {
+            let input_shape = logical_shape(graph, qh.activation)?;
+            let activation = bind_value(graph, &mut builder, &mut values, qh.activation)?;
+            let q8_weights = bind_value(graph, &mut builder, &mut values, qh.q8_weights)?;
+            let half_weights = bind_value(graph, &mut builder, &mut values, qh.half_weights)?;
+            let out_q8_shape = tensor(graph, qh.out_q8)?.shape();
+            let out_half_shape = tensor(graph, qh.out_half)?.shape();
+            let (vq, vh) = crate::packed_matmul::emit_graph_q8_half_pair(
+                &mut builder,
+                graph.node(qh.q8_proj),
+                graph.node(qh.half_proj),
+                &activation,
+                &q8_weights,
+                &half_weights,
+                &input_shape,
+                out_q8_shape,
+                out_half_shape,
+            )?;
+            values.insert(qh.out_q8, vq);
+            values.insert(qh.out_half, vh);
+            continue;
+        }
         if let Some(pair) = q8_swiglu_pairs.remove(&id) {
             let input_shape = logical_shape(graph, pair.activation)?;
             let output_shape = logical_shape(graph, pair.output)?;
@@ -2675,6 +2929,76 @@ MAIN_FUNCTION($0) {{
             } else {
                 None
             };
+            let la_rms_fusion = fused_la_gated_rms.remove(&id);
+            let fused_gated_rms = if let Some(ref fusion) = la_rms_fusion {
+                let norm = graph.node(fusion.norm);
+                let gn_shape = logical_shape(graph, fusion.input)?;
+                let rms_spec = crate::layer_normalization::Spec::rms(
+                    norm,
+                    graph.effective_opset(norm).unwrap_or(0),
+                    gn_shape.len(),
+                )
+                .expect("matched RMSNormalization");
+                let scale_val = bind_value(graph, &mut builder, &mut values, fusion.scale)?;
+                let width = *gn_shape.last().unwrap() as i32;
+                let slices = width / 4;
+                let scale_wire = builder.reshape(&scale_val, [1, 1, 1, width])?;
+                let gate_val = bind_value(graph, &mut builder, &mut values, fusion.gate)?;
+                let (gate_port, gate_read) = if let Some([groups, channels, w]) = fusion.permuted {
+                    let heads = groups * channels;
+                    let layout = [1, 1, heads, w];
+                    let gate_sv = gate_val.storage_view()?;
+                    let slice_off = fusion.gate_slice_offset;
+                    let (gp, read) = match gate_sv.shape() {
+                        [1, 1, 1, words]
+                            if heads
+                                .checked_mul(w)
+                                .and_then(|n| slice_off.checked_mul(4)?.checked_add(n))
+                                .is_some_and(|end| end <= words) =>
+                        {
+                            let expr = if slice_off == 0 {
+                                format!("args.rms_gate.Read(0, 0, source_head * {slices} + slice)")
+                            } else {
+                                format!(
+                                    "args.rms_gate.Read(0, 0, {slice_off} + source_head * {slices} + slice)"
+                                )
+                            };
+                            (gate_sv, expr)
+                        }
+                        [1, h, ww, c] if slice_off == 0 && [h, ww, c] == [groups, channels, w] => (
+                            gate_sv,
+                            format!(
+                                "args.rms_gate.Read(source_head % {channels}, source_head / {channels}, slice)"
+                            ),
+                        ),
+                        _ => (
+                            builder.reshape(&gate_sv, layout)?,
+                            "args.rms_gate.Read(source_head, 0, slice)".to_owned(),
+                        ),
+                    };
+                    (
+                        gp,
+                        format!(
+                            "int source_head = (head % {groups}) * {channels} + head / {groups}; float4 gate = {read};"
+                        ),
+                    )
+                } else {
+                    let gn_t = tensor(graph, fusion.input)?;
+                    let gp = builder.reshape(&gate_val, gn_t.shape())?;
+                    (
+                        gp,
+                        "float4 gate = args.rms_gate.Read(head, token_row, slice);".to_owned(),
+                    )
+                };
+                Some(crate::linear_attention::FusedGatedRms {
+                    scale: scale_wire,
+                    gate: gate_port,
+                    gate_read,
+                    epsilon: rms_spec.epsilon_value(),
+                })
+            } else {
+                None
+            };
             let results = spec
                 .emit_graph(
                     &mut builder,
@@ -2689,10 +3013,22 @@ MAIN_FUNCTION($0) {{
                         .and_then(|id| recurrent_value_views.get(&id))
                         .copied(),
                     fused_gates,
+                    fused_gated_rms,
                     subgroup,
                 )
                 .map_err(|error| unsupported(node, error))?;
-            values.extend(node.output_values().zip(results));
+            if let Some(fusion) = la_rms_fusion {
+                let mut iter = node.output_values().zip(results);
+                if let Some((out0_id, out0_val)) = iter.next() {
+                    let target_shape = tensor(graph, fusion.output)?.shape();
+                    let reshaped = builder.reshape(&out0_val, target_shape)?;
+                    values.insert(fusion.output, reshaped);
+                    values.insert(out0_id, out0_val);
+                }
+                values.extend(iter);
+            } else {
+                values.extend(node.output_values().zip(results));
+            }
             continue;
         }
         if let Some(attention) =
@@ -5053,6 +5389,16 @@ struct Q8KvPair {
     weights_b: ValueId,
     out_a: ValueId,
     out_b: ValueId,
+}
+
+struct Q8HalfPair {
+    activation: ValueId,
+    q8_proj: NodeId,
+    half_proj: NodeId,
+    q8_weights: ValueId,
+    half_weights: ValueId,
+    out_q8: ValueId,
+    out_half: ValueId,
 }
 
 fn match_q8_split_gate(

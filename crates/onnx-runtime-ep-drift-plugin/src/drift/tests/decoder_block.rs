@@ -5196,6 +5196,324 @@ fn metal_v5_whole_graph_writeback_grouped_rms_and_q8_input_gate() -> anyhow::Res
 
 #[test]
 #[ignore = "requires a built Drift v5 Metal backend"]
+fn metal_v5_whole_graph_q8_half_pair_and_la_gated_rms() -> anyhow::Result<()> {
+    use onnx_runtime_ir::{
+        Attribute, DataType, Node, NodeId, RUNTIME_DOMAIN, WeightRef, static_shape,
+    };
+
+    let device = metal_device()?;
+    let add_i64 = |g: &mut onnx_runtime_ir::Graph, vals: &[i64]| {
+        let id = g.create_value(DataType::Int64, static_shape([vals.len()]));
+        let bytes: Vec<u8> = vals.iter().flat_map(|v| v.to_le_bytes()).collect();
+        g.initializers.insert(
+            id,
+            WeightRef::Inline(std::sync::Arc::new(onnx_runtime_ir::TensorData::from_raw(
+                DataType::Int64,
+                vec![vals.len()],
+                bytes,
+            ))),
+        );
+        id
+    };
+
+    // Test LinearAttention fused with GatedRms (single-step inverse-GQA decode:
+    // q_heads=2, k_heads=2, state_heads=4, d_k=16, d_v=16).
+    let qh = 2usize;
+    let kh = 2usize;
+    let sh = 4usize;
+    let dk = 64usize;
+    let dv = 128usize;
+    let eps = 1e-5_f32;
+    let scale_val = 1.0f32 / (dk as f32).sqrt();
+
+    let mut g = ir();
+    g.opset_imports.insert(String::new(), 29);
+    g.opset_imports.insert("com.microsoft".into(), 1);
+    let q = g.create_value(DataType::Float32, static_shape([1, 1, qh * dk]));
+    let k = g.create_value(DataType::Float32, static_shape([1, 1, kh * dk]));
+    let v = g.create_value(DataType::Float32, static_shape([1, 1, sh * dv]));
+    let past = g.create_value(DataType::Float32, static_shape([1, sh, dk, dv]));
+    let decay = g.create_value(DataType::Float32, static_shape([1, 1, sh]));
+    let beta = g.create_value(DataType::Float32, static_shape([1, 1, sh]));
+    let rms_scale = g.create_value(DataType::Float32, static_shape([dv]));
+    let gate = g.create_value(DataType::Float32, static_shape([1, 1, sh, dv]));
+    for id in [q, k, v, past, decay, beta, rms_scale, gate] {
+        g.add_input(id);
+    }
+    let la_out = g.create_value(DataType::Float32, static_shape([1, 1, sh * dv]));
+    let present = g.create_value(DataType::Float32, static_shape([1, sh, dk, dv]));
+    let la_4d = g.create_value(DataType::Float32, static_shape([1, 1, sh, dv]));
+    let normed = g.create_value(DataType::Float32, static_shape([1, 1, sh, dv]));
+    let sig_g = g.create_value(DataType::Float32, static_shape([1, 1, sh, dv]));
+    let out = g.create_value(DataType::Float32, static_shape([1, 1, sh, dv]));
+    let sh_4d = add_i64(&mut g, &[1, 1, sh as i64, dv as i64]);
+
+    let mut la = Node::new(
+        NodeId(0),
+        "LinearAttention",
+        vec![
+            Some(q),
+            Some(k),
+            Some(v),
+            Some(past),
+            Some(decay),
+            Some(beta),
+        ],
+        vec![la_out, present],
+    );
+    la.domain = "com.microsoft".into();
+    la.version = Some(1);
+    la.attributes
+        .insert("q_num_heads".into(), Attribute::Int(qh as i64));
+    la.attributes
+        .insert("kv_num_heads".into(), Attribute::Int(sh as i64));
+    la.attributes.insert(
+        "update_rule".into(),
+        Attribute::String("gated_delta".into()),
+    );
+    la.attributes
+        .insert("scale".into(), Attribute::Float(scale_val));
+    g.insert_node(la);
+    g.insert_node(Node::new(
+        NodeId(1),
+        "Reshape",
+        vec![Some(la_out), Some(sh_4d)],
+        vec![la_4d],
+    ));
+    let mut rms = Node::new(
+        NodeId(2),
+        "RMSNormalization",
+        vec![Some(la_4d), Some(rms_scale)],
+        vec![normed],
+    );
+    rms.attributes.insert("axis".into(), Attribute::Int(-1));
+    rms.attributes
+        .insert("epsilon".into(), Attribute::Float(eps));
+    g.insert_node(rms);
+    g.insert_node(Node::new(
+        NodeId(3),
+        "Sigmoid",
+        vec![Some(gate)],
+        vec![sig_g],
+    ));
+    g.insert_node(Node::new(
+        NodeId(4),
+        "Mul",
+        vec![Some(normed), Some(sig_g)],
+        vec![out],
+    ));
+    g.add_output(out);
+    g.add_output(present);
+
+    let exec = crate::drift::graph::compile(&device, &g)?;
+    let qv: Vec<f32> = (0..qh * dk)
+        .map(|i| ((i * 3 % 11) as f32 - 5.0) * 0.1)
+        .collect();
+    let kv: Vec<f32> = (0..kh * dk)
+        .map(|i| ((i * 5 % 13) as f32 - 6.0) * 0.1)
+        .collect();
+    let vv: Vec<f32> = (0..sh * dv)
+        .map(|i| ((i * 7 % 17) as f32 - 8.0) * 0.1)
+        .collect();
+    let pv: Vec<f32> = (0..sh * dk * dv)
+        .map(|i| ((i * 11 % 19) as f32 - 9.0) * 0.05)
+        .collect();
+    let decv = vec![-0.2_f32, -0.4, -0.1, -0.3];
+    let betv = vec![0.3_f32, 0.5, 0.7, 0.4];
+    let rscv: Vec<f32> = (0..dv).map(|i| 0.5 + i as f32 * 0.05).collect();
+    let gv: Vec<f32> = (0..sh * dv)
+        .map(|i| ((i * 13 % 23) as f32 - 11.0) * 0.2)
+        .collect();
+    let bq = shared(&device, &qv)?;
+    let bk = shared(&device, &kv)?;
+    let bv = shared(&device, &vv)?;
+    let bp = shared(&device, &pv)?;
+    let bd = shared(&device, &decv)?;
+    let bb = shared(&device, &betv)?;
+    let br = shared(&device, &rscv)?;
+    let bg = shared(&device, &gv)?;
+    let mut o_out = device.allocate(sh * dv * 4, true)?;
+    let mut o_pres = device.allocate(sh * dk * dv * 4, true)?;
+    device.execute(&[Dispatch {
+        executable: &exec,
+        inputs: &[
+            bq.span(0..qv.len() * 4)?,
+            bk.span(0..kv.len() * 4)?,
+            bv.span(0..vv.len() * 4)?,
+            bp.span(0..pv.len() * 4)?,
+            bd.span(0..decv.len() * 4)?,
+            bb.span(0..betv.len() * 4)?,
+            br.span(0..rscv.len() * 4)?,
+            bg.span(0..gv.len() * 4)?,
+        ],
+        outputs: &[
+            o_out.span(0..sh * dv * 4)?,
+            o_pres.span(0..sh * dk * dv * 4)?,
+        ],
+    }])?;
+
+    // Compute CPU reference for LinearAttention + GatedRms.
+    let mut exp_out = vec![0.0f32; sh * dv];
+    let mut exp_pres = vec![0.0f32; sh * dk * dv];
+    for h in 0..sh {
+        let kh_i = h / (sh / kh);
+        let qh_i = h / (sh / qh);
+        let factor = decv[h].exp();
+        let mut ret = vec![0.0f32; dv];
+        for i in 0..dk {
+            for j in 0..dv {
+                let s = pv[(h * dk + i) * dv + j] * factor;
+                ret[j] += s * kv[kh_i * dk + i];
+            }
+        }
+        let mut raw = vec![0.0f32; dv];
+        for i in 0..dk {
+            for j in 0..dv {
+                let upd = (vv[h * dv + j] - ret[j]) * betv[h];
+                let ns = pv[(h * dk + i) * dv + j] * factor + upd * kv[kh_i * dk + i];
+                exp_pres[(h * dk + i) * dv + j] = ns;
+                raw[j] += ns * qv[qh_i * dk + i];
+            }
+        }
+        let mut sq = 0.0f32;
+        for v_j in &mut raw {
+            *v_j *= scale_val;
+            sq += *v_j * *v_j;
+        }
+        let rms_v = (sq / dv as f32 + eps).sqrt();
+        for j in 0..dv {
+            let sig = 1.0 / (1.0 + (-gv[h * dv + j]).exp());
+            exp_out[h * dv + j] = (raw[j] / rms_v) * rscv[j] * sig;
+        }
+    }
+    let diff_out = max_abs_difference(o_out.host_bytes()?, &exp_out);
+    let diff_pres = max_abs_difference(o_pres.host_bytes()?, &exp_pres);
+    let got_out: Vec<f32> = o_out
+        .host_bytes()?
+        .chunks_exact(4)
+        .map(|b| f32::from_le_bytes(b.try_into().unwrap()))
+        .collect();
+    assert!(
+        diff_out < 1e-4 && diff_pres < 1e-4,
+        "LinearAttention + GatedRms mismatch: out={diff_out} pres={diff_pres}\ngot={:?}\nexp={:?}",
+        &got_out[..16],
+        &exp_out[..16]
+    );
+
+    // 2) Q8HalfPair: Q8_0 PackedMatMul (N=2048, K=512) + BF16 TransposedHalfMatMul (N=16, K=512).
+    let depth = 512usize;
+    let q8_cols = 2048usize;
+    let half_cols = 16usize;
+    let mut p_q8 = vec![0_u8; q8_cols * (depth / 32) * 34];
+    for (i, block) in p_q8.chunks_exact_mut(34).enumerate() {
+        let scale = 0.0625 * (1.0 + (i % 3) as f32 * 0.5);
+        block[..2].copy_from_slice(&half::f16::from_f32(scale).to_bits().to_le_bytes());
+        for (j, q) in block[2..].iter_mut().enumerate() {
+            *q = ((((i * 5 + j * 3) % 15) as i8) - 7) as u8;
+        }
+    }
+    let half_f32: Vec<f32> = (0..half_cols * depth)
+        .map(|i| (((i * 7 % 19) as f32) - 9.0) * 0.0625)
+        .collect();
+    let p_bf16: Vec<u8> = half_f32
+        .iter()
+        .flat_map(|&v| half::bf16::from_f32(v).to_bits().to_le_bytes())
+        .collect();
+    let act_v: Vec<f32> = (0..depth)
+        .map(|i| ((i * 11 % 23) as f32 - 11.0) / 32.0)
+        .collect();
+
+    let mut g2 = ir();
+    g2.opset_imports.insert(String::new(), 29);
+    g2.opset_imports.insert(RUNTIME_DOMAIN.into(), 1);
+    let x = g2.create_value(DataType::Float32, static_shape([1, 1, depth]));
+    let wq = g2.create_value(DataType::Uint8, static_shape([p_q8.len()]));
+    let wh = g2.create_value(DataType::BFloat16, static_shape([half_cols, depth]));
+    for id in [x, wq, wh] {
+        g2.add_input(id);
+    }
+    let oq = g2.create_value(DataType::Float32, static_shape([1, 1, q8_cols]));
+    let oh = g2.create_value(DataType::Float32, static_shape([1, 1, half_cols]));
+    let mut nq = Node::new(
+        NodeId(0),
+        onnx_runtime_ir::packed_matmul::OP,
+        vec![Some(x), Some(wq)],
+        vec![oq],
+    );
+    nq.domain = RUNTIME_DOMAIN.into();
+    nq.version = Some(1);
+    nq.attributes.insert(
+        "format".into(),
+        Attribute::String(
+            onnx_runtime_ir::dequantize_packed::Format::Q8_0
+                .name()
+                .into(),
+        ),
+    );
+    nq.attributes.insert(
+        "shape".into(),
+        Attribute::Ints(vec![q8_cols as i64, depth as i64]),
+    );
+    g2.insert_node(nq);
+    let cast_h = g2.create_value(DataType::Float32, static_shape([half_cols, depth]));
+    let rhs_h = g2.create_value(DataType::Float32, static_shape([depth, half_cols]));
+    let mut cast_node = Node::new(NodeId(1), "Cast", vec![Some(wh)], vec![cast_h]);
+    cast_node.attributes.insert("to".into(), Attribute::Int(1));
+    g2.insert_node(cast_node);
+    g2.insert_node(Node::new(
+        NodeId(2),
+        "Transpose",
+        vec![Some(cast_h)],
+        vec![rhs_h],
+    ));
+    g2.insert_node(Node::new(
+        NodeId(3),
+        "MatMul",
+        vec![Some(x), Some(rhs_h)],
+        vec![oh],
+    ));
+    g2.add_output(oq);
+    g2.add_output(oh);
+
+    let exec2 = crate::drift::graph::compile(&device, &g2)?;
+    let bx = shared(&device, &act_v)?;
+    let mut bwq = device.allocate(p_q8.len(), true)?;
+    bwq.host_bytes()?.copy_from_slice(&p_q8);
+    let mut bwh = device.allocate(p_bf16.len(), true)?;
+    bwh.host_bytes()?.copy_from_slice(&p_bf16);
+    let mut out_q = device.allocate(q8_cols * 4, true)?;
+    let mut out_h = device.allocate(half_cols * 4, true)?;
+    device.execute(&[Dispatch {
+        executable: &exec2,
+        inputs: &[
+            bx.span(0..depth * 4)?,
+            bwq.span(0..p_q8.len())?,
+            bwh.span(0..p_bf16.len())?,
+        ],
+        outputs: &[out_q.span(0..q8_cols * 4)?, out_h.span(0..half_cols * 4)?],
+    }])?;
+
+    let exp_q = q8_reference(&p_q8, &act_v);
+    let exp_h: Vec<f32> = (0..half_cols)
+        .map(|col| {
+            (0..depth)
+                .map(|k| half::bf16::from_f32(half_f32[col * depth + k]).to_f32() * act_v[k])
+                .sum()
+        })
+        .collect();
+    assert!(
+        max_abs_difference(out_q.host_bytes()?, &exp_q) < 1e-4,
+        "Q8HalfPair Q8 output mismatch"
+    );
+    assert!(
+        max_abs_difference(out_h.host_bytes()?, &exp_h) < 1e-4,
+        "Q8HalfPair BF16 output mismatch"
+    );
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires a built Drift v5 Metal backend"]
 fn metal_v5_whole_graph_sliced_permuted_gated_rms() -> anyhow::Result<()> {
     use onnx_runtime_ir::{Attribute, DataType, Node, NodeId, WeightRef, static_shape};
 
