@@ -267,6 +267,24 @@ struct DeviceAllocator {
     runtime: Arc<PluginRuntime>,
 }
 
+impl DeviceBuffer {
+    fn bind(self, runtime: &Arc<PluginRuntime>, spec: &TensorSpec) -> Result<HostOrtValue> {
+        if !Arc::ptr_eq(&self.allocator.runtime, runtime)
+            || !runtime
+                .device
+                .as_ref()
+                .is_some_and(|device| device.info == self.info)
+            || self.len != spec.len
+        {
+            return Err(kernel_error(format!(
+                "cannot bind {:?} {:?}: expected {} bytes from this plan's registered device allocator, got {} bytes; allocate the tensor from this plan",
+                spec.dtype, spec.shape, spec.len, self.len
+            )));
+        }
+        spec.value(HostOrtValueStorage::Device(self))
+    }
+}
+
 impl Drop for DeviceBuffer {
     fn drop(&mut self) {
         unsafe { (self.allocator.free)(self.allocator.raw, self.token) };
@@ -539,7 +557,7 @@ impl DeviceAllocator {
         spec: &TensorSpec,
         info: *const ort::OrtMemoryInfo,
         live: &mut HashSet<*mut c_void>,
-    ) -> Result<HostOrtValue> {
+    ) -> Result<DeviceBuffer> {
         let alloc = unsafe { (*self.raw).Alloc }.ok_or_else(|| {
             kernel_error("allocator has no Alloc callback; use a complete device plugin")
         })?;
@@ -555,12 +573,12 @@ impl DeviceAllocator {
                 "allocator returned the same live token twice; use an allocator that keeps input and output storage separate",
             ));
         }
-        spec.value(HostOrtValueStorage::Device(DeviceBuffer {
+        Ok(DeviceBuffer {
             token,
             len: spec.len,
             info,
             allocator: Rc::clone(self),
-        }))
+        })
     }
 }
 
@@ -724,9 +742,16 @@ pub(super) fn execute(
     let device_inputs = contract
         .inputs
         .iter()
-        .map(|spec| allocator.allocate(spec, boundary.info, &mut live).map(Some))
+        .map(|spec| {
+            allocator
+                .allocate(spec, boundary.info, &mut live)?
+                .bind(runtime, spec)
+                .map(Some)
+        })
         .collect::<Result<_>>()?;
-    let device_output = allocator.allocate(&contract.output, boundary.info, &mut live)?;
+    let device_output = allocator
+        .allocate(&contract.output, boundary.info, &mut live)?
+        .bind(runtime, &contract.output)?;
     let mut context = HostKernelContext::device(device_inputs, device_output);
     let state = State::create(shared)?;
     let submitted = (|| {
@@ -778,6 +803,79 @@ pub(super) fn execute(
 mod tests {
     use super::super::host;
     use super::*;
+
+    #[cfg(unix)]
+    #[test]
+    fn opaque_device_binding_keeps_exact_plan_alive_and_checks_extent() {
+        unsafe extern "C" fn free(_: *mut ort::OrtAllocator, _: *mut c_void) {}
+        unsafe extern "C" fn release(_: *mut ort::OrtEpFactory, _: *mut ort::OrtAllocator) {}
+
+        let mut info = ptr::null_mut();
+        assert!(
+            unsafe {
+                memory_info::create(
+                    c"Fake device".as_ptr(),
+                    ort::OrtMemoryInfoDeviceType_GPU,
+                    123,
+                    7,
+                    ort::OrtDeviceMemoryType_DEFAULT,
+                    64,
+                    ort::OrtDeviceAllocator,
+                    &mut info,
+                )
+            }
+            .is_null()
+        );
+        let image: libloading::Library = libloading::os::unix::Library::this().into();
+        let image = super::super::code::NativeCodeImage::new(image);
+        let runtime = || {
+            Arc::new(PluginRuntime {
+                initializer_owners: vec![],
+                path: "fake-device".into(),
+                lib: image.clone(),
+                factory: ptr::null_mut(),
+                ep: ptr::null_mut(),
+                release_factory: None,
+                compute_infos: vec![],
+                registered_device: None,
+                device: Some(DeviceBoundary {
+                    info,
+                    quarantined: Mutex::new(false),
+                }),
+            })
+        };
+        let owner = runtime();
+        let weak = Arc::downgrade(&owner);
+        let token = ptr::dangling_mut::<u8>().cast();
+        let buffer = |len| DeviceBuffer {
+            token,
+            len,
+            info,
+            allocator: Rc::new(DeviceAllocator {
+                raw: ptr::null_mut(),
+                release,
+                free,
+                runtime: owner.clone(),
+            }),
+        };
+        let spec = TensorSpec {
+            dtype: DataType::Float32,
+            shape: vec![1],
+            len: 4,
+        };
+        assert!(buffer(4).bind(&runtime(), &spec).is_err());
+        assert!(buffer(8).bind(&owner, &spec).is_err());
+        let value = buffer(4).bind(&owner, &spec).unwrap();
+        assert_eq!(value.memory_info(), info);
+        assert!(
+            matches!(&value.storage, HostOrtValueStorage::Device(storage) if storage.token == token)
+        );
+        drop(owner);
+        assert!(weak.upgrade().is_some());
+        drop(value);
+        assert!(weak.upgrade().is_none());
+        unsafe { memory_info::release(info) };
+    }
 
     #[test]
     fn registration_resolves_default_and_rejects_alignment_mismatch() {
