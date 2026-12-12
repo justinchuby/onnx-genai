@@ -900,18 +900,22 @@ impl NativeDecodeSession {
             let Some(tensor) = self.past.get(past) else {
                 return Ok(None);
             };
-            if !matches!(state.update, onnx_genai_metadata::StateUpdate::Replace) {
-                return Ok(None);
-            }
-            if !state.fixed_kv {
-                continue;
-            }
+            let limit = match state.verify_state {
+                state_bindings::VerifyState::CompactKv(limit) => limit as usize,
+                state_bindings::VerifyState::WholeReplacement => continue,
+                state_bindings::VerifyState::Unsupported => {
+                    tracing::debug!(
+                        past,
+                        present,
+                        "compact Native KV verification declined: state has neither a proven compact contract nor a declared whole-replacement carry"
+                    );
+                    return Ok(None);
+                }
+            };
             let &[1, heads, capacity, width] = tensor.shape.as_slice() else {
                 return Ok(None);
             };
-            if !state
-                .verify_tail_rows
-                .is_some_and(|limit| rows <= limit as usize)
+            if rows > limit
                 || total > capacity
                 || rows >= capacity
                 || heads == 0
@@ -919,8 +923,15 @@ impl NativeDecodeSession {
                 || tensor.dtype != DataType::Float16
                 || tensor.device() != self.session.device_id()
             {
-                tracing::debug!(past, present, rows, base, capacity, capability = ?state.verify_tail_rows,
-                    "compact Native KV verification declined: compiled contract or physical bounds do not cover this append");
+                tracing::debug!(
+                    past,
+                    present,
+                    rows,
+                    base,
+                    capacity,
+                    limit,
+                    "compact Native KV verification declined: compiled contract or physical bounds do not cover this append"
+                );
                 return Ok(None);
             }
             let Ok(bytes) = tensor.try_as_host_bytes() else {

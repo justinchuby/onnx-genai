@@ -8,14 +8,20 @@ pub(super) struct NativeStateBinding {
     pub update: StateUpdate,
     pub sequence_axis: Option<usize>,
     pub(super) single_slot_alias: bool,
-    pub(super) fixed_kv: bool,
-    pub(super) verify_tail_rows: Option<u32>,
+    pub(super) verify_state: VerifyState,
     batch_axis: Option<usize>,
     shape: Vec<Dim>,
     dtype: DataType,
     bounded: Option<(usize, usize)>,
     seed_shape: Vec<usize>,
     seed: SeedBytes,
+}
+
+#[derive(Clone, Copy)]
+pub(super) enum VerifyState {
+    CompactKv(u32),
+    WholeReplacement,
+    Unsupported,
 }
 enum SeedBytes {
     Scalar(Vec<u8>),
@@ -137,6 +143,11 @@ fn fixed_kv_body(
             let [Some(_), Some(update), Some(indices)] = scatter.inputs.as_slice() else {
                 return None;
             };
+            if !single_slot {
+                let gather = producer_of(*indices)?;
+                let positions = gather.inputs.first().copied().flatten()?;
+                complete_tail_shape(body, input, *update, positions)?;
+            }
             // Validate the writer's extent independently of the position shape:
             // TensorScatter starts at one scalar but can write many rows.
             if single_slot
@@ -184,11 +195,89 @@ fn fixed_kv_body(
             {
                 return None;
             }
-            unsqueeze.inputs.first().copied().flatten()?
+            let slot = unsqueeze.inputs.first().copied().flatten()?;
+            if !single_slot {
+                let [Some(_), Some(_), Some(updates)] = scatter.inputs.as_slice() else {
+                    return None;
+                };
+                complete_tail_shape(body, input, *updates, slot)?;
+                let [Some(_), Some(axes)] = unsqueeze.inputs.as_slice() else {
+                    return None;
+                };
+                let onnx_runtime_ir::WeightRef::Inline(axes_values) =
+                    constant_graph.initializers.get(axes)?
+                else {
+                    return None;
+                };
+                if !constant_graph.is_constant_initializer(*axes)
+                    || axes_values.dtype != DataType::Int64
+                    || axes_values.dims != [2]
+                    || axes_values.data.len() != 16
+                {
+                    return None;
+                }
+                let mut axes = [0; 2];
+                for (axis, bytes) in axes.iter_mut().zip(axes_values.data.chunks_exact(8)) {
+                    *axis = i64::from_le_bytes(bytes.try_into().ok()?);
+                    if *axis < 0 {
+                        *axis += 4;
+                    }
+                }
+                axes.sort_unstable();
+                if axes != [1, 3] {
+                    return None;
+                }
+                let [Some(_), Some(target)] = expand.inputs.as_slice() else {
+                    return None;
+                };
+                let shape = producer_of(*target)?;
+                if !shape.is_default_domain()
+                    || !shape.overload.is_empty()
+                    || shape.op_type != "Shape"
+                    || shape.inputs != [Some(*updates)]
+                    || !shape.attributes.is_empty()
+                {
+                    return None;
+                }
+            }
+            slot
         }
+
         _ => return None,
     };
     (body.inputs.contains(&slot) && body.value(slot).name.as_deref() == Some(positions))
+        .then_some(())
+}
+
+// BNSH candidate rows must use the decoder's position extent and cover
+// exactly the same batch, heads and channels as the retained history.
+fn complete_tail_shape(
+    body: &Graph,
+    history: ValueId,
+    updates: ValueId,
+    positions: ValueId,
+) -> Option<()> {
+    let history = body.value(history).tensor_shape()?;
+    let updates = body.value(updates).tensor_shape()?;
+    let positions = body.value(positions).tensor_shape()?;
+    let (
+        [Dim::Static(1), Dim::Static(heads), _, Dim::Static(width)],
+        [
+            Dim::Static(1),
+            Dim::Static(update_heads),
+            draft,
+            Dim::Static(update_width),
+        ],
+        [Dim::Static(1), positions_rows],
+    ) = (history.as_slice(), updates.as_slice(), positions.as_slice())
+    else {
+        return None;
+    };
+    (*heads != 0
+        && *width != 0
+        && heads == update_heads
+        && width == update_width
+        && draft == positions_rows)
         .then_some(())
 }
 
@@ -448,30 +537,47 @@ impl NativeStateBindings {
                                 | onnx_genai_metadata::StatePortRole::Value
                         )
                     )
-                    && group.layout == "head_major_bnsh"
                     && matches!(update, StateUpdate::Replace)
             });
             let positions = io.and_then(|io| io.position_ids_input.as_deref());
             let single_slot_alias = fixed_kv
                 && declared.is_some_and(|(group, _)| {
-                    group.aliasing == onnx_genai_metadata::StateAliasing::Permitted
+                    group.layout == "head_major_bnsh"
+                        && group.aliasing == onnx_genai_metadata::StateAliasing::Permitted
                 })
                 && positions.is_some_and(|positions| {
                     fixed_slot_partition(session.graph(), input, output, positions).is_some()
                 });
             let verify_tail_rows = positions
-                .filter(|_| fixed_kv && meta.dtype == DataType::Float16)
+                .filter(|_| {
+                    fixed_kv
+                        && meta.dtype == DataType::Float16
+                        && declared.is_some_and(|(group, _)| {
+                            onnx_genai_metadata::named_state_kv_layout(&group.layout)
+                                == Some(onnx_genai_metadata::KvCacheLayout::head_major_bnsh())
+                        })
+                })
                 .and_then(|positions| {
                     let node =
                         fixed_kv_partition(session.graph(), input, output, positions, false)?;
                     onnx_runtime_session::plugin_host_kv_tail_rows(node, input, output, positions)
                 });
+            let verify_state = match verify_tail_rows {
+                Some(rows) => VerifyState::CompactKv(rows),
+                None if matches!(update, StateUpdate::Replace)
+                    && declared.is_some_and(|(group, _)| {
+                        matches!(group.kind, StateKind::Recurrent | StateKind::Encoder)
+                    }) =>
+                {
+                    VerifyState::WholeReplacement
+                }
+                None => VerifyState::Unsupported,
+            };
             let binding = NativeStateBinding {
                 update,
                 sequence_axis,
                 single_slot_alias,
-                fixed_kv,
-                verify_tail_rows,
+                verify_state,
                 batch_axis,
                 shape: effective_shape,
                 dtype: meta.dtype,
@@ -959,7 +1065,7 @@ mod fixed_slot_tests {
     }
 
     #[cfg(unix)]
-    fn verify_fixture_graph(hybrid: bool) -> anyhow::Result<Graph> {
+    fn verify_fixture_graph(hybrid: bool, heads: usize) -> anyhow::Result<Graph> {
         use onnx_genai_mobius::builder::{GraphBuilder, Input, Limits};
 
         let mut graph = GraphBuilder::new(Limits {
@@ -980,22 +1086,26 @@ mod fixed_slot_tests {
         let mut ops = graph.ops();
         let f16 = ops.cast(&ids, DataType::Float16)?;
         let one_head = ops.onnx("Unsqueeze", &[(&f16).into(), Input::Ints(&[1, 3])], &[])?;
-        let two_heads = ops.onnx(
-            "Concat",
-            &[(&one_head).into(), (&one_head).into()],
-            &[("axis", Attribute::Int(1))],
-        )?;
+        let updates = if heads == 1 {
+            one_head
+        } else {
+            ops.onnx(
+                "Concat",
+                &[(&one_head).into(), (&one_head).into()],
+                &[("axis", Attribute::Int(1))],
+            )?
+        };
         let present = if hybrid {
             let indices = ops.onnx(
                 "Unsqueeze",
                 &[(&positions).into(), Input::Ints(&[1, 3])],
                 &[],
             )?;
-            let shape = ops.shape(&two_heads)?;
+            let shape = ops.shape(&updates)?;
             let indices = ops.onnx("Expand", &[(&indices).into(), (&shape).into()], &[])?;
             ops.onnx(
                 "ScatterElements",
-                &[(&past).into(), (&indices).into(), (&two_heads).into()],
+                &[(&past).into(), (&indices).into(), (&updates).into()],
                 &[("axis", Attribute::Int(2))],
             )?
         } else {
@@ -1006,7 +1116,7 @@ mod fixed_slot_tests {
             )?;
             ops.onnx(
                 "TensorScatter",
-                &[(&past).into(), (&two_heads).into(), (&offset).into()],
+                &[(&past).into(), (&updates).into(), (&offset).into()],
                 &[],
             )?
         };
@@ -1046,13 +1156,22 @@ mod fixed_slot_tests {
         plugin: Arc<onnx_runtime_session::PluginExecutionProvider>,
         hybrid: bool,
     ) -> anyhow::Result<NativeDecodeSession> {
+        verify_fixture_decoder_with_carry_kind(plugin, hybrid, StateKind::Recurrent)
+    }
+
+    #[cfg(unix)]
+    fn verify_fixture_decoder_with_carry_kind(
+        plugin: Arc<onnx_runtime_session::PluginExecutionProvider>,
+        hybrid: bool,
+        carry_kind: StateKind,
+    ) -> anyhow::Result<NativeDecodeSession> {
         use onnx_genai_metadata::{
             BatchLayout, DecoderStateGroup, DecoderStateInitializer, DecoderStateInitializerOrigin,
             DecoderStatePort, ScalarValue, StateAliasing, StatePortRole, TensorContract,
         };
         let session = InferenceSession::builder()
             .model_graph(
-                verify_fixture_graph(hybrid)?,
+                verify_fixture_graph(hybrid, 2)?,
                 Arc::new(onnx_runtime_loader::WeightStore::default()),
             )
             .execution_provider(plugin)
@@ -1105,7 +1224,11 @@ mod fixed_slot_tests {
                 update: Some(StateUpdate::Replace),
                 sequence_axis: None,
                 properties: None,
-                layout: "head_major_bnsh".into(),
+                layout: if carry_kind == StateKind::FullAttention {
+                    "head_major_bnsh".into()
+                } else {
+                    "bnsh".into()
+                },
                 aliasing: StateAliasing::Forbidden,
                 reuse: Default::default(),
                 capabilities: Default::default(),
@@ -1141,11 +1264,15 @@ mod fixed_slot_tests {
             }]);
             io.state_groups.push(DecoderStateGroup {
                 name: "counter".into(),
-                kind: StateKind::Recurrent,
+                kind: carry_kind,
                 update: Some(StateUpdate::Replace),
                 sequence_axis: None,
                 properties: None,
-                layout: "scalar_counter".into(),
+                layout: if carry_kind == StateKind::Recurrent {
+                    "scalar_counter".into()
+                } else {
+                    "bnsh".into()
+                },
                 aliasing: StateAliasing::Forbidden,
                 reuse: Default::default(),
                 capabilities: Default::default(),
@@ -1156,7 +1283,7 @@ mod fixed_slot_tests {
                     batch_axis: None,
                     recurrence: ShapeRecurrence::Invariant,
                     maximum_extent: None,
-                    role: None,
+                    role: (carry_kind == StateKind::FullAttention).then_some(StatePortRole::Value),
                     layer: Some(0),
                     initializer: Some(DecoderStateInitializer {
                         origin: DecoderStateInitializerOrigin::Literal,
@@ -1166,9 +1293,81 @@ mod fixed_slot_tests {
                 }],
             });
         }
+
         NativeDecodeSession::from_session_with_io(session, &io)
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn compact_host_verify_declines_mixed_attention_bindings() -> anyhow::Result<()> {
+        let (_directory, plugin) = fixture_plugin(true)?;
+        let mut decoder =
+            verify_fixture_decoder_with_carry_kind(plugin, true, StateKind::FullAttention)?;
+        assert!(matches!(
+            decoder.state_bindings.get("past").unwrap().verify_state,
+            VerifyState::CompactKv(3)
+        ));
+        assert!(matches!(
+            decoder.state_bindings.get("counter").unwrap().verify_state,
+            VerifyState::Unsupported
+        ));
+        decoder.decode(&[1, 2], 0)?;
+        let before = decoder.past.clone();
+        assert!(decoder.stage_cpu_verify_tail(&[3, 4], 2)?.is_none());
+        assert_eq!(decoder.current_len(), 2);
+        for (name, owner) in &before {
+            assert!(Arc::ptr_eq(owner, &decoder.past[name]));
+        }
+        assert_eq!(decoder.decode_verify(&[3, 4], 2)?.len(), 2);
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn compact_scatter_elements_requires_exact_index_coverage() -> anyhow::Result<()> {
+        for (heads, expected) in [(1, false), (2, true)] {
+            let graph = verify_fixture_graph(true, heads)?;
+            let past = graph
+                .inputs
+                .iter()
+                .copied()
+                .find(|&id| graph.value(id).name.as_deref() == Some("past"))
+                .unwrap();
+            let present = graph.outputs[0];
+            assert_eq!(
+                fixed_kv_body(&graph, &graph, past, present, "positions", false).is_some(),
+                expected
+            );
+            if expected {
+                let mut graph = graph;
+                let scatter = graph.node(graph.value(present).producer.unwrap());
+                let indices = scatter.inputs[1].unwrap();
+                let expand_id = graph.value(indices).producer.unwrap();
+                let expand = graph.node(expand_id);
+                let original_target = expand.inputs[1];
+                let unsqueeze =
+                    graph.node(graph.value(expand.inputs[0].unwrap()).producer.unwrap());
+                let axes = unsqueeze.inputs[1].unwrap();
+                let target =
+                    graph.create_value(DataType::Int64, onnx_runtime_ir::static_shape([4]));
+                graph.node_mut(expand_id).inputs[1] = Some(target);
+                assert!(fixed_kv_body(&graph, &graph, past, present, "positions", false).is_none());
+                graph.node_mut(expand_id).inputs[1] = original_target;
+                graph.set_initializer(
+                    axes,
+                    onnx_runtime_ir::WeightRef::Inline(Arc::new(
+                        onnx_runtime_ir::TensorData::from_raw(
+                            DataType::Int64,
+                            vec![2],
+                            [2i64, 3].into_iter().flat_map(i64::to_le_bytes).collect(),
+                        ),
+                    )),
+                );
+                assert!(fixed_kv_body(&graph, &graph, past, present, "positions", false).is_none());
+            }
+        }
+        Ok(())
+    }
     #[cfg(unix)]
     #[test]
     fn compact_host_verify_publishes_only_the_accepted_prefix() -> anyhow::Result<()> {

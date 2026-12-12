@@ -43,6 +43,9 @@ typedef int64_t (*NxrtHostBoundOutputExtentV1)(const struct OrtKernelContext* co
  *
  * Native v1 currently admits this contract on kernel-sized compiled
  * partitions whose full present output is terminal outside the partition.
+ * Every carried attention binding in the block must be admitted. The graph
+ * must prove that the update spans every head and channel for exactly the
+ * draft positions; an unproven or partial scatter uses ordinary full output.
  */
 uint32_t nxrt_query_host_kv_tail_v1(const struct OrtNodeComputeInfo* info,
                                     const char* past, const char* present,
