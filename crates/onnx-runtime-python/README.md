@@ -208,7 +208,7 @@ each NVIDIA component under `nvidia/<component>/lib` on Linux and
 
 The CUDA wheel workflow also bundles the CUDA EP plugin in `nxrt_plugins`,
 next to the `nxrt` package.
-Select it explicitly with `nxrt.InferenceSession(model, wheel_cuda_plugin=0)`
+Select it explicitly with `nxrt.InferenceSession(model, trusted_cuda_plugin=(None, 0))`
 on Linux or Windows. The plugin is resolved only beside the installed `nxrt`
 package; the working directory and other Python package roots are not searched
 for the plugin. Default provider selection still uses the existing CUDA
@@ -352,7 +352,7 @@ python -m pytest tests/test_genai.py
 For a stateless model compiled as one trusted Device partition with one
 static input and output, use
 `nxrt.InferenceSession(model, trusted_cuda_plugin=(plugin_path, device_ordinal))`
-or `nxrt.InferenceSession(model, wheel_cuda_plugin=device_ordinal)`, then call
+or set `plugin_path` to `None` to select the installed wheel plugin, then call
 `session.run_trusted_cuda_dlpack("input_name", producer)`. Pass only trusted
 native plugin code and trusted DLPack v1.0 producers. The producer must
 provide aligned, contiguous CUDA storage and order its writes on the supplied

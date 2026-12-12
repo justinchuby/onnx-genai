@@ -391,6 +391,8 @@ type TrustedCudaProvider = (
     u32,
 );
 
+type TrustedCudaPluginSpec = (Option<std::path::PathBuf>, u32);
+
 fn package_file_roots(file: &std::path::Path) -> impl Iterator<Item = &std::path::Path> {
     file.parent()
         .filter(|dir| dir.is_absolute())
@@ -443,14 +445,9 @@ fn installed_cuda_plugin(
 
 fn trusted_cuda_provider(
     py: Python<'_>,
-    explicit: Option<(std::path::PathBuf, u32)>,
-    wheel_ordinal: Option<u32>,
+    spec: Option<TrustedCudaPluginSpec>,
 ) -> PyResult<Option<TrustedCudaProvider>> {
-    let Some(ordinal) = explicit
-        .as_ref()
-        .map(|(_, ordinal)| *ordinal)
-        .or(wheel_ordinal)
-    else {
+    let Some((explicit_path, ordinal)) = spec else {
         return Ok(None);
     };
     let binary = if cfg!(target_os = "linux") {
@@ -471,12 +468,12 @@ fn trusted_cuda_provider(
             .and_then(|package| package.getattr("__file__"))
             .and_then(|file| file.extract::<std::path::PathBuf>())
             .map_err(|error| PyRuntimeError::new_err(format!(
-                "cannot locate the installed nxrt package for wheel_cuda_plugin: {error}; install the nxrt CUDA wheel or specify trusted_cuda_plugin explicitly"
+                "cannot locate the installed nxrt package: {error}; install the nxrt CUDA wheel or pass a path in trusted_cuda_plugin"
             )))?;
         installed_cuda_plugin(&file, binary)
     };
-    let (library, root) = match explicit {
-        Some((path, _)) => {
+    let (library, root) = match explicit_path {
+        Some(path) => {
             // Existing explicitly trusted plugins need not export the wheel
             // configuration hook. Use it only for the authenticated bundled image.
             match wheel() {
@@ -549,7 +546,19 @@ fn installed_cuda_plugin_requires_the_exact_adjacent_wheel_layout() {
     let package_file = package.join("__init__.py");
     fs::write(&package_file, "").unwrap();
     Python::initialize();
-    Python::attach(|_| {
+    Python::attach(|py| {
+        let wheel: TrustedCudaPluginSpec = (py.None(), 3_u32)
+            .into_pyobject(py)
+            .unwrap()
+            .extract()
+            .unwrap();
+        assert_eq!(wheel, (None, 3));
+        let explicit: TrustedCudaPluginSpec = ("my-plugin.so", 2_u32)
+            .into_pyobject(py)
+            .unwrap()
+            .extract()
+            .unwrap();
+        assert_eq!(explicit, (Some(PathBuf::from("my-plugin.so")), 2));
         for binary in [
             "libonnx_runtime_ep_cuda_plugin.so",
             "onnx_runtime_ep_cuda_plugin.dll",
@@ -597,28 +606,23 @@ impl InferenceSession {
     /// * `keyed_weights` — optional list of `(format, path, mapping)` tuples.
     ///   `format` is `"gguf"` or `"safetensors"`; `mapping` is a dictionary
     ///   from file keys to ONNX initializer names, or `None`.
+    /// * `trusted_cuda_plugin` — `(path, ordinal)` explicitly trusts a native
+    ///   CUDA plugin, or `(None, ordinal)` selects the installed CUDA wheel's plugin.
     #[new]
-    #[pyo3(signature = (path_or_bytes, providers=None, *, keyed_weights=None, trusted_cuda_plugin=None, wheel_cuda_plugin=None))]
+    #[pyo3(signature = (path_or_bytes, providers=None, *, keyed_weights=None, trusted_cuda_plugin=None))]
     fn new(
         py: Python<'_>,
         path_or_bytes: &Bound<'_, PyAny>,
         providers: Option<Vec<String>>,
         keyed_weights: Option<Vec<KeyedWeightSpec>>,
-        trusted_cuda_plugin: Option<(std::path::PathBuf, u32)>,
-        wheel_cuda_plugin: Option<u32>,
+        trusted_cuda_plugin: Option<TrustedCudaPluginSpec>,
     ) -> PyResult<Self> {
-        if trusted_cuda_plugin.is_some() && wheel_cuda_plugin.is_some() {
+        if trusted_cuda_plugin.is_some() && providers.is_some() {
             return Err(PyValueError::new_err(
-                "choose only one of trusted_cuda_plugin and wheel_cuda_plugin",
+                "trusted_cuda_plugin selects the only provider; omit providers",
             ));
         }
-        if (trusted_cuda_plugin.is_some() || wheel_cuda_plugin.is_some()) && providers.is_some() {
-            return Err(PyValueError::new_err(
-                "trusted_cuda_plugin or wheel_cuda_plugin selects the only provider; omit providers",
-            ));
-        }
-        let trusted_cuda_plugin =
-            trusted_cuda_provider(py, trusted_cuda_plugin, wheel_cuda_plugin)?;
+        let trusted_cuda_plugin = trusted_cuda_provider(py, trusted_cuda_plugin)?;
         let mut builder = RtSession::builder();
         let active_providers = if let Some((provider, ordinal)) = &trusted_cuda_plugin {
             builder = builder
@@ -712,7 +716,7 @@ impl InferenceSession {
     ) -> PyResult<Py<PyAny>> {
         let (provider, ordinal) = self.trusted_cuda_plugin.as_ref().ok_or_else(|| {
             PyValueError::new_err(
-                "run_trusted_cuda_dlpack requires trusted_cuda_plugin or wheel_cuda_plugin",
+                "run_trusted_cuda_dlpack requires an explicit trusted_cuda_plugin",
             )
         })?;
         let [input] = &self.inputs[..] else {
@@ -1465,7 +1469,7 @@ fn load(
         Some(p) => p,
         None => device_to_providers(device.as_deref())?,
     };
-    InferenceSession::new(py, path, Some(providers), None, None, None)
+    InferenceSession::new(py, path, Some(providers), None, None)
 }
 
 /// The numpy dtype *name* for a [`DataType`] (e.g. `"float32"`), falling back to
