@@ -4766,6 +4766,201 @@ fn metal_v5_whole_graph_q8_swiglu_and_scalar_gate() -> anyhow::Result<()> {
 
 #[test]
 #[ignore = "requires a built Drift v5 Metal backend"]
+fn metal_v5_whole_graph_q8_split_gate_and_kv_pair() -> anyhow::Result<()> {
+    use onnx_runtime_ir::{
+        Attribute, DataType, Node, NodeId, RUNTIME_DOMAIN, WeightRef, static_shape,
+    };
+
+    let device = metal_device()?;
+    let depth = 512usize;
+    let groups = 2usize;
+    let half_width = 8usize;
+    let total_q_cols = groups * 2 * half_width;
+    let kv_cols = 16usize;
+    let make_packed = |cols: usize, k: usize, seed: usize| {
+        let mut packed = vec![0_u8; cols * (k / 32) * 34];
+        for (i, block) in packed.chunks_exact_mut(34).enumerate() {
+            let scale = 0.0625 * (1.0 + ((i + seed) % 3) as f32 * 0.5);
+            block[..2].copy_from_slice(&half::f16::from_f32(scale).to_bits().to_le_bytes());
+            for (j, q) in block[2..].iter_mut().enumerate() {
+                *q = ((((i * 7 + j * 5 + seed) % 15) as i8) - 7) as u8;
+            }
+        }
+        packed
+    };
+    let p_q = make_packed(total_q_cols, depth, 5);
+    let p_k = make_packed(kv_cols, depth, 7);
+    let p_v = make_packed(kv_cols, depth, 11);
+    let input: Vec<f32> = (0..depth)
+        .map(|i| ((i * 13 % 29) as f32 - 14.0) / 64.0)
+        .collect();
+
+    let add_i64 = |g: &mut onnx_runtime_ir::Graph, vals: &[i64]| {
+        let id = g.create_value(DataType::Int64, static_shape([vals.len()]));
+        let bytes: Vec<u8> = vals.iter().flat_map(|v| v.to_le_bytes()).collect();
+        g.initializers.insert(
+            id,
+            WeightRef::Inline(std::sync::Arc::new(onnx_runtime_ir::TensorData::from_raw(
+                DataType::Int64,
+                vec![vals.len()],
+                bytes,
+            ))),
+        );
+        id
+    };
+    let add_packed_mm = |g: &mut onnx_runtime_ir::Graph, id: u32, act, w, out, cols, k| {
+        let mut n = Node::new(
+            NodeId(id),
+            onnx_runtime_ir::packed_matmul::OP,
+            vec![Some(act), Some(w)],
+            vec![out],
+        );
+        n.domain = RUNTIME_DOMAIN.into();
+        n.version = Some(1);
+        n.attributes.insert(
+            "format".into(),
+            Attribute::String(
+                onnx_runtime_ir::dequantize_packed::Format::Q8_0
+                    .name()
+                    .into(),
+            ),
+        );
+        n.attributes
+            .insert("shape".into(), Attribute::Ints(vec![cols as i64, k as i64]));
+        g.insert_node(n);
+    };
+
+    // Combined graph exercising Q8SplitGate (Q+gate split + flat sigmoid) and Q8KvPair (K+V pair).
+    let mut g = ir();
+    g.opset_imports.insert(String::new(), 29);
+    g.opset_imports.insert(RUNTIME_DOMAIN.into(), 1);
+    let x = g.create_value(DataType::Float32, static_shape([1, 1, depth]));
+    let wq = g.create_value(DataType::Uint8, static_shape([p_q.len()]));
+    let wk = g.create_value(DataType::Uint8, static_shape([p_k.len()]));
+    let wv = g.create_value(DataType::Uint8, static_shape([p_v.len()]));
+    for id in [x, wq, wk, wv] {
+        g.add_input(id);
+    }
+
+    let mq = g.create_value(DataType::Float32, static_shape([1, 1, total_q_cols]));
+    let rq = g.create_value(
+        DataType::Float32,
+        static_shape([1, 1, groups, 2 * half_width]),
+    );
+    let q_out = g.create_value(DataType::Float32, static_shape([1, 1, groups, half_width]));
+    let gate_s = g.create_value(DataType::Float32, static_shape([1, 1, groups, half_width]));
+    let gate_flat = g.create_value(DataType::Float32, static_shape([1, 1, groups * half_width]));
+    let gate_sig = g.create_value(DataType::Float32, static_shape([1, 1, groups * half_width]));
+    let shape_4d = add_i64(&mut g, &[1, 1, groups as i64, (2 * half_width) as i64]);
+    let s0_starts = add_i64(&mut g, &[0]);
+    let s0_ends = add_i64(&mut g, &[half_width as i64]);
+    let s1_starts = add_i64(&mut g, &[half_width as i64]);
+    let s1_ends = add_i64(&mut g, &[(2 * half_width) as i64]);
+    let slice_axes = add_i64(&mut g, &[3]);
+    let shape_flat = add_i64(&mut g, &[1, 1, (groups * half_width) as i64]);
+    add_packed_mm(&mut g, 0, x, wq, mq, total_q_cols, depth);
+    g.insert_node(Node::new(
+        NodeId(1),
+        "Reshape",
+        vec![Some(mq), Some(shape_4d)],
+        vec![rq],
+    ));
+    g.insert_node(Node::new(
+        NodeId(2),
+        "Slice",
+        vec![Some(rq), Some(s0_starts), Some(s0_ends), Some(slice_axes)],
+        vec![q_out],
+    ));
+    g.insert_node(Node::new(
+        NodeId(3),
+        "Slice",
+        vec![Some(rq), Some(s1_starts), Some(s1_ends), Some(slice_axes)],
+        vec![gate_s],
+    ));
+    g.insert_node(Node::new(
+        NodeId(4),
+        "Reshape",
+        vec![Some(gate_s), Some(shape_flat)],
+        vec![gate_flat],
+    ));
+    g.insert_node(Node::new(
+        NodeId(5),
+        "Sigmoid",
+        vec![Some(gate_flat)],
+        vec![gate_sig],
+    ));
+
+    let k_out = g.create_value(DataType::Float32, static_shape([1, 1, kv_cols]));
+    let v_out = g.create_value(DataType::Float32, static_shape([1, 1, kv_cols]));
+    add_packed_mm(&mut g, 6, x, wk, k_out, kv_cols, depth);
+    add_packed_mm(&mut g, 7, x, wv, v_out, kv_cols, depth);
+    for out in [q_out, gate_sig, k_out, v_out] {
+        g.add_output(out);
+    }
+
+    let exec = crate::drift::graph::compile(&device, &g)?;
+    let act = shared(&device, &input)?;
+    let mut wq_buf = device.allocate(p_q.len(), true)?;
+    wq_buf.host_bytes()?.copy_from_slice(&p_q);
+    let mut wk_buf = device.allocate(p_k.len(), true)?;
+    wk_buf.host_bytes()?.copy_from_slice(&p_k);
+    let mut wv_buf = device.allocate(p_v.len(), true)?;
+    wv_buf.host_bytes()?.copy_from_slice(&p_v);
+    let q_bytes = groups * half_width * 4;
+    let kv_bytes = kv_cols * 4;
+    let mut out_q = device.allocate(q_bytes, true)?;
+    let mut out_g = device.allocate(q_bytes, true)?;
+    let mut out_k = device.allocate(kv_bytes, true)?;
+    let mut out_v = device.allocate(kv_bytes, true)?;
+    device.execute(&[Dispatch {
+        executable: &exec,
+        inputs: &[
+            act.span(0..input.len() * 4)?,
+            wq_buf.span(0..p_q.len())?,
+            wk_buf.span(0..p_k.len())?,
+            wv_buf.span(0..p_v.len())?,
+        ],
+        outputs: &[
+            out_q.span(0..q_bytes)?,
+            out_g.span(0..q_bytes)?,
+            out_k.span(0..kv_bytes)?,
+            out_v.span(0..kv_bytes)?,
+        ],
+    }])?;
+
+    let ref_q_full = q8_reference(&p_q, &input);
+    let mut exp_q = Vec::with_capacity(groups * half_width);
+    let mut exp_g = Vec::with_capacity(groups * half_width);
+    for grp in 0..groups {
+        let base = grp * 2 * half_width;
+        exp_q.extend_from_slice(&ref_q_full[base..base + half_width]);
+        for &v in &ref_q_full[base + half_width..base + 2 * half_width] {
+            exp_g.push(1.0 / (1.0 + (-v).exp()));
+        }
+    }
+    let exp_k = q8_reference(&p_k, &input);
+    let exp_v = q8_reference(&p_v, &input);
+    assert!(
+        max_abs_difference(out_q.host_bytes()?, &exp_q) < 1e-4,
+        "Q8SplitGate Q output mismatch"
+    );
+    assert!(
+        max_abs_difference(out_g.host_bytes()?, &exp_g) < 1e-4,
+        "Q8SplitGate sigmoid gate mismatch"
+    );
+    assert!(
+        max_abs_difference(out_k.host_bytes()?, &exp_k) < 1e-4,
+        "Q8KvPair K output mismatch"
+    );
+    assert!(
+        max_abs_difference(out_v.host_bytes()?, &exp_v) < 1e-4,
+        "Q8KvPair V output mismatch"
+    );
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires a built Drift v5 Metal backend"]
 fn metal_v5_whole_graph_sliced_permuted_gated_rms() -> anyhow::Result<()> {
     use onnx_runtime_ir::{Attribute, DataType, Node, NodeId, WeightRef, static_shape};
 

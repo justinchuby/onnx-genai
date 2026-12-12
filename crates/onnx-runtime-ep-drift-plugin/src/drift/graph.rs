@@ -1511,6 +1511,8 @@ fn compile_graph(
     }
     let mut q8_swiglu_pairs = HashMap::new();
     let mut q8_gated_projs = HashMap::new();
+    let mut q8_split_gates = HashMap::new();
+    let mut q8_kv_pairs = HashMap::new();
     if subgroup && builder.supports_x_workgroup(32)? {
         for node in graph.nodes.values() {
             if skipped_views.contains(&node.id) || gated_norms.contains_key(&node.id) {
@@ -1533,11 +1535,92 @@ fn compile_graph(
                 q8_gated_projs.insert(node.id, gated);
             }
         }
+        // Match QSA Q+gate: single-row Q8_0 PackedMatMul -> Reshape([..., G, 2*W])
+        // -> Slice(0..W) & Slice(W..2*W) [+ optional Reshape + optional Sigmoid].
+        for node in graph.nodes.values() {
+            if skipped_views.contains(&node.id) {
+                continue;
+            }
+            if let Some(sg) = match_q8_split_gate(graph, node, &skipped_views) {
+                skipped_views.extend(sg.skipped.iter().copied());
+                q8_split_gates.insert(node.id, sg);
+            }
+        }
+        // Match QSA K + V: two single-row Q8_0 PackedMatMul nodes sharing one
+        // activation with identical [n, k] (n <= 1024, n % 4 == 0).
+        let mut by_act_nk: HashMap<(ValueId, usize, usize), Vec<NodeId>> = HashMap::new();
+        for &nid in &order {
+            if skipped_views.contains(&nid) || q8_split_gates.contains_key(&nid) {
+                continue;
+            }
+            let node = graph.node(nid);
+            if node.domain != onnx_runtime_ir::RUNTIME_DOMAIN
+                || node.op_type != onnx_runtime_ir::packed_matmul::OP
+                || node.version != Some(1)
+            {
+                continue;
+            }
+            let Ok(meta) = onnx_runtime_ir::dequantize_packed::Metadata::from_node(node) else {
+                continue;
+            };
+            let &[n, k] = meta.shape() else { continue };
+            if meta.format() != onnx_runtime_ir::dequantize_packed::Format::Q8_0
+                || meta.dtype() != DataType::Float32
+                || n == 0
+                || n > 1024
+                || !n.is_multiple_of(4)
+                || k / 32 <= crate::packed_matmul::BLOCKS_PER_PARTIAL
+            {
+                continue;
+            }
+            let ([Some(x), Some(w)], [Some(_)]) = (node.inputs.as_slice(), node.outputs.as_slice())
+            else {
+                continue;
+            };
+            if graph.value(*w).dtype != DataType::Uint8 {
+                continue;
+            }
+            let Ok(in_shape) = logical_shape(graph, *x) else {
+                continue;
+            };
+            let Some((&depth, prefix)) = in_shape.split_last() else {
+                continue;
+            };
+            if depth != k || onnx_runtime_ir::checked_numel(prefix) != Some(1) {
+                continue;
+            }
+            by_act_nk.entry((*x, n, k)).or_default().push(nid);
+        }
+        for ((act, _, _), ids) in by_act_nk {
+            if let [first, second] = ids.as_slice() {
+                let n1 = graph.node(*first);
+                let n2 = graph.node(*second);
+                let w1 = n1.inputs[1].unwrap();
+                let w2 = n2.inputs[1].unwrap();
+                let o1 = n1.outputs[0].unwrap();
+                let o2 = n2.outputs[0].unwrap();
+                skipped_views.insert(*second);
+                q8_kv_pairs.insert(
+                    *first,
+                    Q8KvPair {
+                        activation: act,
+                        proj_a: *first,
+                        proj_b: *second,
+                        weights_a: w1,
+                        weights_b: w2,
+                        out_a: o1,
+                        out_b: o2,
+                    },
+                );
+            }
+        }
         if graph_timer().is_some() {
             eprintln!(
-                "drift-q8-fusions swiglu={} scalar_gated={}",
+                "drift-q8-fusions swiglu={} scalar_gated={} split_gate={} kv_pair={}",
                 q8_swiglu_pairs.len(),
-                q8_gated_projs.len()
+                q8_gated_projs.len(),
+                q8_split_gates.len(),
+                q8_kv_pairs.len(),
             );
         }
     }
@@ -1897,6 +1980,51 @@ MAIN_FUNCTION($0) {{
                 subgroup,
             )?;
             values.insert(fusion.output, result);
+            continue;
+        }
+        if let Some(sg) = q8_split_gates.remove(&id) {
+            let input_shape = logical_shape(graph, sg.activation)?;
+            let activation = bind_value(graph, &mut builder, &mut values, sg.activation)?;
+            let weights = bind_value(graph, &mut builder, &mut values, sg.weights)?;
+            let out0_shape = tensor(graph, sg.out0)?.shape();
+            let out1_shape = tensor(graph, sg.out1)?.shape();
+            let (v0, v1) = crate::packed_matmul::emit_graph_q8_split_gate(
+                &mut builder,
+                node,
+                &activation,
+                &weights,
+                &input_shape,
+                sg.groups,
+                sg.half_width,
+                out0_shape,
+                out1_shape,
+                sg.out1_flat,
+                sg.apply_sigmoid,
+            )?;
+            values.insert(sg.out0, v0);
+            values.insert(sg.out1, v1);
+            continue;
+        }
+        if let Some(kv) = q8_kv_pairs.remove(&id) {
+            let input_shape = logical_shape(graph, kv.activation)?;
+            let activation = bind_value(graph, &mut builder, &mut values, kv.activation)?;
+            let weights_a = bind_value(graph, &mut builder, &mut values, kv.weights_a)?;
+            let weights_b = bind_value(graph, &mut builder, &mut values, kv.weights_b)?;
+            let out_a_shape = tensor(graph, kv.out_a)?.shape();
+            let out_b_shape = tensor(graph, kv.out_b)?.shape();
+            let (va, vb) = crate::packed_matmul::emit_graph_q8_kv_pair(
+                &mut builder,
+                graph.node(kv.proj_a),
+                graph.node(kv.proj_b),
+                &activation,
+                &weights_a,
+                &weights_b,
+                &input_shape,
+                out_a_shape,
+                out_b_shape,
+            )?;
+            values.insert(kv.out_a, va);
+            values.insert(kv.out_b, vb);
             continue;
         }
         if let Some(pair) = q8_swiglu_pairs.remove(&id) {
@@ -4720,6 +4848,203 @@ fn match_recurrent_gates(
         beta_transpose,
         beta_sigmoid,
         skipped,
+    })
+}
+
+struct Q8SplitGate {
+    activation: ValueId,
+    weights: ValueId,
+    groups: usize,
+    half_width: usize,
+    out0: ValueId,
+    out1: ValueId,
+    out1_flat: bool,
+    apply_sigmoid: bool,
+    skipped: Vec<NodeId>,
+}
+
+struct Q8KvPair {
+    activation: ValueId,
+    proj_a: NodeId,
+    proj_b: NodeId,
+    weights_a: ValueId,
+    weights_b: ValueId,
+    out_a: ValueId,
+    out_b: ValueId,
+}
+
+fn match_q8_split_gate(
+    graph: &Graph,
+    proj: &Node,
+    skipped: &std::collections::HashSet<NodeId>,
+) -> Option<Q8SplitGate> {
+    if skipped.contains(&proj.id)
+        || proj.domain != onnx_runtime_ir::RUNTIME_DOMAIN
+        || proj.op_type != onnx_runtime_ir::packed_matmul::OP
+        || proj.version != Some(1)
+    {
+        return None;
+    }
+    let meta = onnx_runtime_ir::dequantize_packed::Metadata::from_node(proj).ok()?;
+    let &[n, k] = meta.shape() else {
+        return None;
+    };
+    if meta.format() != onnx_runtime_ir::dequantize_packed::Format::Q8_0
+        || meta.dtype() != DataType::Float32
+        || k / 32 <= crate::packed_matmul::BLOCKS_PER_PARTIAL
+        || !n.is_multiple_of(8)
+    {
+        return None;
+    }
+    let ([Some(x), Some(w)], [Some(proj_out)]) = (proj.inputs.as_slice(), proj.outputs.as_slice())
+    else {
+        return None;
+    };
+    if graph.value(*w).dtype != DataType::Uint8 || graph.outputs.contains(proj_out) {
+        return None;
+    }
+    let in_shape = logical_shape(graph, *x).ok()?;
+    let (&depth, in_prefix) = in_shape.split_last()?;
+    if depth != k || onnx_runtime_ir::checked_numel(in_prefix) != Some(1) {
+        return None;
+    }
+    let uses = graph.uses(*proj_out);
+    let [(reshape_id, 0)] = uses.as_slice() else {
+        return None;
+    };
+    let reshape = graph.node(*reshape_id);
+    if skipped.contains(&reshape.id)
+        || !reshape.is_default_domain()
+        || reshape.op_type != "Reshape"
+        || !reshape.overload.is_empty()
+        || reshape.has_runtime_artifact()
+    {
+        return None;
+    }
+    let [Some(_), Some(shape_init)] = reshape.inputs.as_slice() else {
+        return None;
+    };
+    let [Some(grouped)] = reshape.outputs.as_slice() else {
+        return None;
+    };
+    if !graph.is_constant_initializer(*shape_init) || graph.outputs.contains(grouped) {
+        return None;
+    }
+    let grouped_shape = logical_shape(graph, *grouped).ok()?;
+    let [prefix @ .., groups, per_group] = grouped_shape.as_slice() else {
+        return None;
+    };
+    if onnx_runtime_ir::checked_numel(prefix) != Some(1)
+        || *groups < 2
+        || *per_group < 8
+        || !per_group.is_multiple_of(8)
+        || groups.checked_mul(*per_group) != Some(n)
+    {
+        return None;
+    }
+    let half_w = *per_group / 2;
+    let grouped_uses = graph.uses(*grouped);
+    if grouped_uses.len() != 2 || grouped_uses.iter().any(|&(_, slot)| slot != 0) {
+        return None;
+    }
+    let mut part0: Option<(NodeId, ValueId)> = None;
+    let mut part1: Option<(NodeId, ValueId)> = None;
+    let grouped_rank = grouped_shape.len() as i64;
+    for &(sl_id, _) in &grouped_uses {
+        let sl = graph.node(sl_id);
+        if skipped.contains(&sl.id)
+            || !sl.is_default_domain()
+            || sl.op_type != "Slice"
+            || !sl.overload.is_empty()
+            || sl.has_runtime_artifact()
+        {
+            return None;
+        }
+        let starts = constant_i64(graph, sl, 1).ok()?;
+        let ends = constant_i64(graph, sl, 2).ok()?;
+        let axes = constant_i64(graph, sl, 3).ok()?;
+        if sl.inputs.get(4).is_some_and(Option::is_some)
+            && constant_i64(graph, sl, 4).ok().as_deref() != Some(&[1])
+        {
+            return None;
+        }
+        let ([start], [end], [axis]) = (starts.as_slice(), ends.as_slice(), axes.as_slice()) else {
+            return None;
+        };
+        if *axis != -1 && *axis != grouped_rank - 1 {
+            return None;
+        }
+        let [Some(sl_out)] = sl.outputs.as_slice() else {
+            return None;
+        };
+        if *start == 0 && *end == half_w as i64 {
+            part0 = Some((sl.id, *sl_out));
+        } else if *start == half_w as i64 && *end == *per_group as i64 {
+            part1 = Some((sl.id, *sl_out));
+        } else {
+            return None;
+        }
+    }
+    let (sl0_id, mut out0) = part0?;
+    let (sl1_id, mut out1) = part1?;
+    let mut to_skip = vec![reshape.id, sl0_id, sl1_id];
+
+    // Optionally absorb a private trailing Reshape on out0 (e.g. [1,1,16,256] -> [1,1,4096] -> [1,1,16,256])
+    // only if it keeps the exact [1,1,groups,half_w] wire or flat wire.
+    let absorb_private_reshape = |val: &mut ValueId, skip: &mut Vec<NodeId>| {
+        if graph.outputs.contains(val) {
+            return;
+        }
+        let uses = graph.uses(*val);
+        if let [(rid, 0)] = uses.as_slice() {
+            let r = graph.node(*rid);
+            if !skipped.contains(&r.id)
+                && r.is_default_domain()
+                && r.op_type == "Reshape"
+                && r.overload.is_empty()
+                && !r.has_runtime_artifact()
+                && let [Some(_), Some(sh)] = r.inputs.as_slice()
+                && graph.is_constant_initializer(*sh)
+                && let [Some(next)] = r.outputs.as_slice()
+            {
+                skip.push(r.id);
+                *val = *next;
+            }
+        }
+    };
+    absorb_private_reshape(&mut out0, &mut to_skip);
+    absorb_private_reshape(&mut out1, &mut to_skip);
+
+    // Optionally absorb a private Sigmoid on out1 (the QSA attention gate!).
+    let mut apply_sigmoid = false;
+    if !graph.outputs.contains(&out1)
+        && let [(sig_id, 0)] = graph.uses(out1).as_slice()
+    {
+        let sig = graph.node(*sig_id);
+        if !skipped.contains(&sig.id)
+            && sig.is_default_domain()
+            && sig.op_type == "Sigmoid"
+            && sig.overload.is_empty()
+            && !sig.has_runtime_artifact()
+            && sig.attributes.is_empty()
+            && let [Some(sig_out)] = sig.outputs.as_slice()
+        {
+            to_skip.push(sig.id);
+            out1 = *sig_out;
+            apply_sigmoid = true;
+        }
+    }
+    let out1_flat = tensor(graph, out1).ok()?.shape() == [1, 1, 1, (*groups * half_w) as i32];
+    Some(Q8SplitGate {
+        activation: *x,
+        weights: *w,
+        groups: *groups,
+        half_width: half_w,
+        out0,
+        out1,
+        out1_flat,
+        apply_sigmoid,
+        skipped: to_skip,
     })
 }
 

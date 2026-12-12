@@ -65,349 +65,399 @@ unsafe fn decode_f16_pair_hw(b: *const u8) -> (f32, f32) {
     }
 }
 
-/// Direct NEON+FP16 register-decoded Q4_K 8-row projection (two independent
-/// 4-row accumulators sharing each activation vector load, streaming 16-byte
-/// `qs` halves on demand), bit-identical to `Bank::dot` (non-FMA IEEE-754
-/// `d_sc * q - dmin_m` and sequential `acc + w * x`).
+/// Transpose 4 rows x 16 u8 values into four `uint8x16_t` vectors where each
+/// 4-byte lane group holds `[row0, row1, row2, row3]` for consecutive `k`.
+#[inline]
+#[target_feature(enable = "neon")]
+unsafe fn transpose_4x16_u8(
+    v0: uint8x16_t,
+    v1: uint8x16_t,
+    v2: uint8x16_t,
+    v3: uint8x16_t,
+) -> [uint8x16_t; 4] {
+    let t0 = vzip1q_u8(v0, v1);
+    let t1 = vzip2q_u8(v0, v1);
+    let t2 = vzip1q_u8(v2, v3);
+    let t3 = vzip2q_u8(v2, v3);
+    [
+        vreinterpretq_u8_u16(vzip1q_u16(
+            vreinterpretq_u16_u8(t0),
+            vreinterpretq_u16_u8(t2),
+        )),
+        vreinterpretq_u8_u16(vzip2q_u16(
+            vreinterpretq_u16_u8(t0),
+            vreinterpretq_u16_u8(t2),
+        )),
+        vreinterpretq_u8_u16(vzip1q_u16(
+            vreinterpretq_u16_u8(t1),
+            vreinterpretq_u16_u8(t3),
+        )),
+        vreinterpretq_u8_u16(vzip2q_u16(
+            vreinterpretq_u16_u8(t1),
+            vreinterpretq_u16_u8(t3),
+        )),
+    ]
+}
+
+/// Decode one transposed 4-element k-slice (4 rows x 4 consecutive `k`) and
+/// accumulate into `acc` in strict non-FMA sequential order.
+#[inline]
+#[target_feature(enable = "neon")]
+unsafe fn accum_4x4_from_u8_col(
+    mut acc: float32x4_t,
+    c: uint8x16_t,
+    s_vec: float32x4_t,
+    m_vec: float32x4_t,
+    xv: float32x4_t,
+) -> float32x4_t {
+    let lo16 = vmovl_u8(vget_low_u8(c));
+    let hi16 = vmovl_high_u8(c);
+    let w0 = vsubq_f32(
+        vmulq_f32(vcvtq_f32_u32(vmovl_u16(vget_low_u16(lo16))), s_vec),
+        m_vec,
+    );
+    acc = vaddq_f32(acc, vmulq_laneq_f32::<0>(w0, xv));
+    let w1 = vsubq_f32(vmulq_f32(vcvtq_f32_u32(vmovl_high_u16(lo16)), s_vec), m_vec);
+    acc = vaddq_f32(acc, vmulq_laneq_f32::<1>(w1, xv));
+    let w2 = vsubq_f32(
+        vmulq_f32(vcvtq_f32_u32(vmovl_u16(vget_low_u16(hi16))), s_vec),
+        m_vec,
+    );
+    acc = vaddq_f32(acc, vmulq_laneq_f32::<2>(w2, xv));
+    let w3 = vsubq_f32(vmulq_f32(vcvtq_f32_u32(vmovl_high_u16(hi16)), s_vec), m_vec);
+    vaddq_f32(acc, vmulq_laneq_f32::<3>(w3, xv))
+}
+
+/// Interleaved 12-row (3 independent 4-row accumulators) Q4_K step over 16
+/// consecutive `k` elements: all three dependency chains advance in lockstep
+/// per `k` lane while sharing each `xv` load, breaking the 3-cycle `vaddq_f32`
+/// latency bottleneck while remaining bit-identical to `Bank::dot`.
+#[inline]
+#[target_feature(enable = "neon")]
+#[allow(clippy::too_many_arguments)]
+unsafe fn accum_q4k_12x16_interleaved(
+    mut acc_a: float32x4_t,
+    mut acc_b: float32x4_t,
+    mut acc_c: float32x4_t,
+    ca: [uint8x16_t; 4],
+    cb: [uint8x16_t; 4],
+    cc: [uint8x16_t; 4],
+    sa: float32x4_t,
+    ma: float32x4_t,
+    sb: float32x4_t,
+    mb: float32x4_t,
+    sc: float32x4_t,
+    mc: float32x4_t,
+    xptr: *const f32,
+) -> (float32x4_t, float32x4_t, float32x4_t) {
+    macro_rules! step_lane {
+        ($lane:literal, $qa:expr, $qb:expr, $qc:expr, $xv:expr) => {{
+            let wa = vsubq_f32(vmulq_f32(vcvtq_f32_u32($qa), sa), ma);
+            let wb = vsubq_f32(vmulq_f32(vcvtq_f32_u32($qb), sb), mb);
+            let wc = vsubq_f32(vmulq_f32(vcvtq_f32_u32($qc), sc), mc);
+            acc_a = vaddq_f32(acc_a, vmulq_laneq_f32::<$lane>(wa, $xv));
+            acc_b = vaddq_f32(acc_b, vmulq_laneq_f32::<$lane>(wb, $xv));
+            acc_c = vaddq_f32(acc_c, vmulq_laneq_f32::<$lane>(wc, $xv));
+        }};
+    }
+    unsafe {
+        for grp in 0..4 {
+            let xv = vld1q_f32(xptr.add(grp * 4));
+            let la = vmovl_u8(vget_low_u8(ca[grp]));
+            let lb = vmovl_u8(vget_low_u8(cb[grp]));
+            let lc = vmovl_u8(vget_low_u8(cc[grp]));
+            step_lane!(
+                0,
+                vmovl_u16(vget_low_u16(la)),
+                vmovl_u16(vget_low_u16(lb)),
+                vmovl_u16(vget_low_u16(lc)),
+                xv
+            );
+            step_lane!(
+                1,
+                vmovl_high_u16(la),
+                vmovl_high_u16(lb),
+                vmovl_high_u16(lc),
+                xv
+            );
+            let ha = vmovl_high_u8(ca[grp]);
+            let hb = vmovl_high_u8(cb[grp]);
+            let hc = vmovl_high_u8(cc[grp]);
+            step_lane!(
+                2,
+                vmovl_u16(vget_low_u16(ha)),
+                vmovl_u16(vget_low_u16(hb)),
+                vmovl_u16(vget_low_u16(hc)),
+                xv
+            );
+            step_lane!(
+                3,
+                vmovl_high_u16(ha),
+                vmovl_high_u16(hb),
+                vmovl_high_u16(hc),
+                xv
+            );
+        }
+    }
+    (acc_a, acc_b, acc_c)
+}
+
+/// Transpose 4 rows x 16 u8 nibbles into four `uint8x16_t` vectors where each
+/// 4-byte group holds `[row0, row1, row2, row3]` for consecutive `k`, then
+/// decode `w = s_vec * q - m_vec` and accumulate `acc = acc + w * x[k]` in
+/// strict non-FMA sequential order (bit-identical to `Bank::dot`).
+#[inline]
+#[target_feature(enable = "neon")]
+unsafe fn accum_q4k_4x16_u8_transposed(
+    mut acc: float32x4_t,
+    v0: uint8x16_t,
+    v1: uint8x16_t,
+    v2: uint8x16_t,
+    v3: uint8x16_t,
+    s_vec: float32x4_t,
+    m_vec: float32x4_t,
+    xptr: *const f32,
+) -> float32x4_t {
+    unsafe {
+        let cols = transpose_4x16_u8(v0, v1, v2, v3);
+        for (grp, &c) in cols.iter().enumerate() {
+            let xv = vld1q_f32(xptr.add(grp * 4));
+            acc = accum_4x4_from_u8_col(acc, c, s_vec, m_vec, xv);
+        }
+    }
+    acc
+}
+
+/// Direct NEON+FP16 byte-transposed Q4_K 12-row projection (three independent
+/// 4-row accumulators, 4x fewer transposes, 2 scale/min regs per 4 rows),
+/// bit-identical to `Bank::dot` (non-FMA `d_sc * q - dmin_m` and sequential
+/// `acc + w * x`).
 #[target_feature(enable = "neon,fp16")]
 unsafe fn project_q4_k_fp16(bank: &Bank<'_>, first: usize, input: &[f32], output: &mut [f32]) {
     let blocks = bank.depth / 256;
     let row_stride = blocks * 144;
-    let full8 = output.len() / 8 * 8;
+    let full12 = output.len() / 12 * 12;
     let full4 = output.len() / 4 * 4;
     let base = bank.data.as_ptr();
     let mask_lo = vdupq_n_u8(0x0f);
     unsafe {
-        for row in (0..full8).step_by(8) {
-            let r0 = base.add((first + row) * row_stride);
-            let r1 = base.add((first + row + 1) * row_stride);
-            let r2 = base.add((first + row + 2) * row_stride);
-            let r3 = base.add((first + row + 3) * row_stride);
-            let r4 = base.add((first + row + 4) * row_stride);
-            let r5 = base.add((first + row + 5) * row_stride);
-            let r6 = base.add((first + row + 6) * row_stride);
-            let r7 = base.add((first + row + 7) * row_stride);
+        let load_sm_vec = |b0: *const u8,
+                           b1: *const u8,
+                           b2: *const u8,
+                           b3: *const u8,
+                           d: [f32; 4],
+                           dm: [f32; 4],
+                           sub: usize|
+         -> (float32x4_t, float32x4_t) {
+            let (sc0, mn0) = q4k_subblock_sm(b0, sub);
+            let (sc1, mn1) = q4k_subblock_sm(b1, sub);
+            let (sc2, mn2) = q4k_subblock_sm(b2, sub);
+            let (sc3, mn3) = q4k_subblock_sm(b3, sub);
+            let sv = [d[0] * sc0, d[1] * sc1, d[2] * sc2, d[3] * sc3];
+            let mv = [dm[0] * mn0, dm[1] * mn1, dm[2] * mn2, dm[3] * mn3];
+            (vld1q_f32(sv.as_ptr()), vld1q_f32(mv.as_ptr()))
+        };
+        for row in (0..full12).step_by(12) {
+            let mut r = [std::ptr::null::<u8>(); 12];
+            for (i, ptr) in r.iter_mut().enumerate() {
+                *ptr = base.add((first + row + i) * row_stride);
+            }
             let mut acc_a = vdupq_n_f32(0.);
             let mut acc_b = vdupq_n_f32(0.);
+            let mut acc_c = vdupq_n_f32(0.);
             for block in 0..blocks {
-                let b0 = r0.add(block * 144);
-                let b1 = r1.add(block * 144);
-                let b2 = r2.add(block * 144);
-                let b3 = r3.add(block * 144);
-                let b4 = r4.add(block * 144);
-                let b5 = r5.add(block * 144);
-                let b6 = r6.add(block * 144);
-                let b7 = r7.add(block * 144);
-                let (d0, dm0) = decode_f16_pair_hw(b0);
-                let (d1, dm1) = decode_f16_pair_hw(b1);
-                let (d2, dm2) = decode_f16_pair_hw(b2);
-                let (d3, dm3) = decode_f16_pair_hw(b3);
-                let (d4, dm4) = decode_f16_pair_hw(b4);
-                let (d5, dm5) = decode_f16_pair_hw(b5);
-                let (d6, dm6) = decode_f16_pair_hw(b6);
-                let (d7, dm7) = decode_f16_pair_hw(b7);
-                let xb = input.as_ptr().add(block * 256);
-
-                macro_rules! run_half_16_x8 {
-                    ($v0:expr, $v1:expr, $v2:expr, $v3:expr,
-                     $v4:expr, $v5:expr, $v6:expr, $v7:expr, $xptr:expr,
-                     $s0:expr, $s1:expr, $s2:expr, $s3:expr,
-                     $s4:expr, $s5:expr, $s6:expr, $s7:expr,
-                     $vn0:expr, $vn1:expr, $vn2:expr, $vn3:expr,
-                     $vn4:expr, $vn5:expr, $vn6:expr, $vn7:expr) => {{
-                        let a0 = vmovl_u8(vget_low_u8($v0));
-                        let a1 = vmovl_u8(vget_low_u8($v1));
-                        let a2 = vmovl_u8(vget_low_u8($v2));
-                        let a3 = vmovl_u8(vget_low_u8($v3));
-                        let a4 = vmovl_u8(vget_low_u8($v4));
-                        let a5 = vmovl_u8(vget_low_u8($v5));
-                        let a6 = vmovl_u8(vget_low_u8($v6));
-                        let a7 = vmovl_u8(vget_low_u8($v7));
-
-                        let xv0 = vld1q_f32($xptr);
-                        acc_a = accum_4x4(
-                            acc_a,
-                            vsubq_f32(
-                                vmulq_n_f32(vcvtq_f32_u32(vmovl_u16(vget_low_u16(a0))), $s0),
-                                $vn0,
-                            ),
-                            vsubq_f32(
-                                vmulq_n_f32(vcvtq_f32_u32(vmovl_u16(vget_low_u16(a1))), $s1),
-                                $vn1,
-                            ),
-                            vsubq_f32(
-                                vmulq_n_f32(vcvtq_f32_u32(vmovl_u16(vget_low_u16(a2))), $s2),
-                                $vn2,
-                            ),
-                            vsubq_f32(
-                                vmulq_n_f32(vcvtq_f32_u32(vmovl_u16(vget_low_u16(a3))), $s3),
-                                $vn3,
-                            ),
-                            xv0,
-                        );
-                        acc_b = accum_4x4(
-                            acc_b,
-                            vsubq_f32(
-                                vmulq_n_f32(vcvtq_f32_u32(vmovl_u16(vget_low_u16(a4))), $s4),
-                                $vn4,
-                            ),
-                            vsubq_f32(
-                                vmulq_n_f32(vcvtq_f32_u32(vmovl_u16(vget_low_u16(a5))), $s5),
-                                $vn5,
-                            ),
-                            vsubq_f32(
-                                vmulq_n_f32(vcvtq_f32_u32(vmovl_u16(vget_low_u16(a6))), $s6),
-                                $vn6,
-                            ),
-                            vsubq_f32(
-                                vmulq_n_f32(vcvtq_f32_u32(vmovl_u16(vget_low_u16(a7))), $s7),
-                                $vn7,
-                            ),
-                            xv0,
-                        );
-
-                        let xv1 = vld1q_f32($xptr.add(4));
-                        acc_a = accum_4x4(
-                            acc_a,
-                            vsubq_f32(vmulq_n_f32(vcvtq_f32_u32(vmovl_high_u16(a0)), $s0), $vn0),
-                            vsubq_f32(vmulq_n_f32(vcvtq_f32_u32(vmovl_high_u16(a1)), $s1), $vn1),
-                            vsubq_f32(vmulq_n_f32(vcvtq_f32_u32(vmovl_high_u16(a2)), $s2), $vn2),
-                            vsubq_f32(vmulq_n_f32(vcvtq_f32_u32(vmovl_high_u16(a3)), $s3), $vn3),
-                            xv1,
-                        );
-                        acc_b = accum_4x4(
-                            acc_b,
-                            vsubq_f32(vmulq_n_f32(vcvtq_f32_u32(vmovl_high_u16(a4)), $s4), $vn4),
-                            vsubq_f32(vmulq_n_f32(vcvtq_f32_u32(vmovl_high_u16(a5)), $s5), $vn5),
-                            vsubq_f32(vmulq_n_f32(vcvtq_f32_u32(vmovl_high_u16(a6)), $s6), $vn6),
-                            vsubq_f32(vmulq_n_f32(vcvtq_f32_u32(vmovl_high_u16(a7)), $s7), $vn7),
-                            xv1,
-                        );
-
-                        let h0 = vmovl_high_u8($v0);
-                        let h1 = vmovl_high_u8($v1);
-                        let h2 = vmovl_high_u8($v2);
-                        let h3 = vmovl_high_u8($v3);
-                        let h4 = vmovl_high_u8($v4);
-                        let h5 = vmovl_high_u8($v5);
-                        let h6 = vmovl_high_u8($v6);
-                        let h7 = vmovl_high_u8($v7);
-
-                        let xv2 = vld1q_f32($xptr.add(8));
-                        acc_a = accum_4x4(
-                            acc_a,
-                            vsubq_f32(
-                                vmulq_n_f32(vcvtq_f32_u32(vmovl_u16(vget_low_u16(h0))), $s0),
-                                $vn0,
-                            ),
-                            vsubq_f32(
-                                vmulq_n_f32(vcvtq_f32_u32(vmovl_u16(vget_low_u16(h1))), $s1),
-                                $vn1,
-                            ),
-                            vsubq_f32(
-                                vmulq_n_f32(vcvtq_f32_u32(vmovl_u16(vget_low_u16(h2))), $s2),
-                                $vn2,
-                            ),
-                            vsubq_f32(
-                                vmulq_n_f32(vcvtq_f32_u32(vmovl_u16(vget_low_u16(h3))), $s3),
-                                $vn3,
-                            ),
-                            xv2,
-                        );
-                        acc_b = accum_4x4(
-                            acc_b,
-                            vsubq_f32(
-                                vmulq_n_f32(vcvtq_f32_u32(vmovl_u16(vget_low_u16(h4))), $s4),
-                                $vn4,
-                            ),
-                            vsubq_f32(
-                                vmulq_n_f32(vcvtq_f32_u32(vmovl_u16(vget_low_u16(h5))), $s5),
-                                $vn5,
-                            ),
-                            vsubq_f32(
-                                vmulq_n_f32(vcvtq_f32_u32(vmovl_u16(vget_low_u16(h6))), $s6),
-                                $vn6,
-                            ),
-                            vsubq_f32(
-                                vmulq_n_f32(vcvtq_f32_u32(vmovl_u16(vget_low_u16(h7))), $s7),
-                                $vn7,
-                            ),
-                            xv2,
-                        );
-
-                        let xv3 = vld1q_f32($xptr.add(12));
-                        acc_a = accum_4x4(
-                            acc_a,
-                            vsubq_f32(vmulq_n_f32(vcvtq_f32_u32(vmovl_high_u16(h0)), $s0), $vn0),
-                            vsubq_f32(vmulq_n_f32(vcvtq_f32_u32(vmovl_high_u16(h1)), $s1), $vn1),
-                            vsubq_f32(vmulq_n_f32(vcvtq_f32_u32(vmovl_high_u16(h2)), $s2), $vn2),
-                            vsubq_f32(vmulq_n_f32(vcvtq_f32_u32(vmovl_high_u16(h3)), $s3), $vn3),
-                            xv3,
-                        );
-                        acc_b = accum_4x4(
-                            acc_b,
-                            vsubq_f32(vmulq_n_f32(vcvtq_f32_u32(vmovl_high_u16(h4)), $s4), $vn4),
-                            vsubq_f32(vmulq_n_f32(vcvtq_f32_u32(vmovl_high_u16(h5)), $s5), $vn5),
-                            vsubq_f32(vmulq_n_f32(vcvtq_f32_u32(vmovl_high_u16(h6)), $s6), $vn6),
-                            vsubq_f32(vmulq_n_f32(vcvtq_f32_u32(vmovl_high_u16(h7)), $s7), $vn7),
-                            xv3,
-                        );
-                    }};
+                let boff = block * 144;
+                let mut b = [std::ptr::null::<u8>(); 12];
+                let mut d = [0.0f32; 12];
+                let mut dm = [0.0f32; 12];
+                for i in 0..12 {
+                    b[i] = r[i].add(boff);
+                    let (di, dmi) = decode_f16_pair_hw(b[i]);
+                    d[i] = di;
+                    dm[i] = dmi;
                 }
-
+                let xb = input.as_ptr().add(block * 256);
                 for pair in 0..4 {
                     let qs_off = 16 + pair * 32;
                     let xp_lo = xb.add(pair * 64);
-                    let (sc, mn) = q4k_subblock_sm(b0, pair * 2);
-                    let (d0_lo, vn0) = (d0 * sc, vdupq_n_f32(dm0 * mn));
-                    let (sc, mn) = q4k_subblock_sm(b1, pair * 2);
-                    let (d1_lo, vn1) = (d1 * sc, vdupq_n_f32(dm1 * mn));
-                    let (sc, mn) = q4k_subblock_sm(b2, pair * 2);
-                    let (d2_lo, vn2) = (d2 * sc, vdupq_n_f32(dm2 * mn));
-                    let (sc, mn) = q4k_subblock_sm(b3, pair * 2);
-                    let (d3_lo, vn3) = (d3 * sc, vdupq_n_f32(dm3 * mn));
-                    let (sc, mn) = q4k_subblock_sm(b4, pair * 2);
-                    let (d4_lo, vn4) = (d4 * sc, vdupq_n_f32(dm4 * mn));
-                    let (sc, mn) = q4k_subblock_sm(b5, pair * 2);
-                    let (d5_lo, vn5) = (d5 * sc, vdupq_n_f32(dm5 * mn));
-                    let (sc, mn) = q4k_subblock_sm(b6, pair * 2);
-                    let (d6_lo, vn6) = (d6 * sc, vdupq_n_f32(dm6 * mn));
-                    let (sc, mn) = q4k_subblock_sm(b7, pair * 2);
-                    let (d7_lo, vn7) = (d7 * sc, vdupq_n_f32(dm7 * mn));
-                    run_half_16_x8!(
-                        vandq_u8(vld1q_u8(b0.add(qs_off)), mask_lo),
-                        vandq_u8(vld1q_u8(b1.add(qs_off)), mask_lo),
-                        vandq_u8(vld1q_u8(b2.add(qs_off)), mask_lo),
-                        vandq_u8(vld1q_u8(b3.add(qs_off)), mask_lo),
-                        vandq_u8(vld1q_u8(b4.add(qs_off)), mask_lo),
-                        vandq_u8(vld1q_u8(b5.add(qs_off)), mask_lo),
-                        vandq_u8(vld1q_u8(b6.add(qs_off)), mask_lo),
-                        vandq_u8(vld1q_u8(b7.add(qs_off)), mask_lo),
-                        xp_lo,
-                        d0_lo,
-                        d1_lo,
-                        d2_lo,
-                        d3_lo,
-                        d4_lo,
-                        d5_lo,
-                        d6_lo,
-                        d7_lo,
-                        vn0,
-                        vn1,
-                        vn2,
-                        vn3,
-                        vn4,
-                        vn5,
-                        vn6,
-                        vn7
+                    let (sa, ma) = load_sm_vec(
+                        b[0],
+                        b[1],
+                        b[2],
+                        b[3],
+                        [d[0], d[1], d[2], d[3]],
+                        [dm[0], dm[1], dm[2], dm[3]],
+                        pair * 2,
                     );
-                    run_half_16_x8!(
-                        vandq_u8(vld1q_u8(b0.add(qs_off + 16)), mask_lo),
-                        vandq_u8(vld1q_u8(b1.add(qs_off + 16)), mask_lo),
-                        vandq_u8(vld1q_u8(b2.add(qs_off + 16)), mask_lo),
-                        vandq_u8(vld1q_u8(b3.add(qs_off + 16)), mask_lo),
-                        vandq_u8(vld1q_u8(b4.add(qs_off + 16)), mask_lo),
-                        vandq_u8(vld1q_u8(b5.add(qs_off + 16)), mask_lo),
-                        vandq_u8(vld1q_u8(b6.add(qs_off + 16)), mask_lo),
-                        vandq_u8(vld1q_u8(b7.add(qs_off + 16)), mask_lo),
-                        xp_lo.add(16),
-                        d0_lo,
-                        d1_lo,
-                        d2_lo,
-                        d3_lo,
-                        d4_lo,
-                        d5_lo,
-                        d6_lo,
-                        d7_lo,
-                        vn0,
-                        vn1,
-                        vn2,
-                        vn3,
-                        vn4,
-                        vn5,
-                        vn6,
-                        vn7
+                    let (sb, mb) = load_sm_vec(
+                        b[4],
+                        b[5],
+                        b[6],
+                        b[7],
+                        [d[4], d[5], d[6], d[7]],
+                        [dm[4], dm[5], dm[6], dm[7]],
+                        pair * 2,
                     );
+                    let (sc, mc) = load_sm_vec(
+                        b[8],
+                        b[9],
+                        b[10],
+                        b[11],
+                        [d[8], d[9], d[10], d[11]],
+                        [dm[8], dm[9], dm[10], dm[11]],
+                        pair * 2,
+                    );
+                    for half in 0..2 {
+                        let off = qs_off + half * 16;
+                        let xp = xp_lo.add(half * 16);
+                        let ca = transpose_4x16_u8(
+                            vandq_u8(vld1q_u8(b[0].add(off)), mask_lo),
+                            vandq_u8(vld1q_u8(b[1].add(off)), mask_lo),
+                            vandq_u8(vld1q_u8(b[2].add(off)), mask_lo),
+                            vandq_u8(vld1q_u8(b[3].add(off)), mask_lo),
+                        );
+                        let cb = transpose_4x16_u8(
+                            vandq_u8(vld1q_u8(b[4].add(off)), mask_lo),
+                            vandq_u8(vld1q_u8(b[5].add(off)), mask_lo),
+                            vandq_u8(vld1q_u8(b[6].add(off)), mask_lo),
+                            vandq_u8(vld1q_u8(b[7].add(off)), mask_lo),
+                        );
+                        let cc = transpose_4x16_u8(
+                            vandq_u8(vld1q_u8(b[8].add(off)), mask_lo),
+                            vandq_u8(vld1q_u8(b[9].add(off)), mask_lo),
+                            vandq_u8(vld1q_u8(b[10].add(off)), mask_lo),
+                            vandq_u8(vld1q_u8(b[11].add(off)), mask_lo),
+                        );
+                        (acc_a, acc_b, acc_c) = accum_q4k_12x16_interleaved(
+                            acc_a, acc_b, acc_c, ca, cb, cc, sa, ma, sb, mb, sc, mc, xp,
+                        );
+                    }
 
                     let xp_hi = xp_lo.add(32);
-                    let (sc, mn) = q4k_subblock_sm(b0, pair * 2 + 1);
-                    let (d0_hi, vn0) = (d0 * sc, vdupq_n_f32(dm0 * mn));
-                    let (sc, mn) = q4k_subblock_sm(b1, pair * 2 + 1);
-                    let (d1_hi, vn1) = (d1 * sc, vdupq_n_f32(dm1 * mn));
-                    let (sc, mn) = q4k_subblock_sm(b2, pair * 2 + 1);
-                    let (d2_hi, vn2) = (d2 * sc, vdupq_n_f32(dm2 * mn));
-                    let (sc, mn) = q4k_subblock_sm(b3, pair * 2 + 1);
-                    let (d3_hi, vn3) = (d3 * sc, vdupq_n_f32(dm3 * mn));
-                    let (sc, mn) = q4k_subblock_sm(b4, pair * 2 + 1);
-                    let (d4_hi, vn4) = (d4 * sc, vdupq_n_f32(dm4 * mn));
-                    let (sc, mn) = q4k_subblock_sm(b5, pair * 2 + 1);
-                    let (d5_hi, vn5) = (d5 * sc, vdupq_n_f32(dm5 * mn));
-                    let (sc, mn) = q4k_subblock_sm(b6, pair * 2 + 1);
-                    let (d6_hi, vn6) = (d6 * sc, vdupq_n_f32(dm6 * mn));
-                    let (sc, mn) = q4k_subblock_sm(b7, pair * 2 + 1);
-                    let (d7_hi, vn7) = (d7 * sc, vdupq_n_f32(dm7 * mn));
-                    run_half_16_x8!(
-                        vshrq_n_u8::<4>(vld1q_u8(b0.add(qs_off))),
-                        vshrq_n_u8::<4>(vld1q_u8(b1.add(qs_off))),
-                        vshrq_n_u8::<4>(vld1q_u8(b2.add(qs_off))),
-                        vshrq_n_u8::<4>(vld1q_u8(b3.add(qs_off))),
-                        vshrq_n_u8::<4>(vld1q_u8(b4.add(qs_off))),
-                        vshrq_n_u8::<4>(vld1q_u8(b5.add(qs_off))),
-                        vshrq_n_u8::<4>(vld1q_u8(b6.add(qs_off))),
-                        vshrq_n_u8::<4>(vld1q_u8(b7.add(qs_off))),
-                        xp_hi,
-                        d0_hi,
-                        d1_hi,
-                        d2_hi,
-                        d3_hi,
-                        d4_hi,
-                        d5_hi,
-                        d6_hi,
-                        d7_hi,
-                        vn0,
-                        vn1,
-                        vn2,
-                        vn3,
-                        vn4,
-                        vn5,
-                        vn6,
-                        vn7
+                    let (sa, ma) = load_sm_vec(
+                        b[0],
+                        b[1],
+                        b[2],
+                        b[3],
+                        [d[0], d[1], d[2], d[3]],
+                        [dm[0], dm[1], dm[2], dm[3]],
+                        pair * 2 + 1,
                     );
-                    run_half_16_x8!(
-                        vshrq_n_u8::<4>(vld1q_u8(b0.add(qs_off + 16))),
-                        vshrq_n_u8::<4>(vld1q_u8(b1.add(qs_off + 16))),
-                        vshrq_n_u8::<4>(vld1q_u8(b2.add(qs_off + 16))),
-                        vshrq_n_u8::<4>(vld1q_u8(b3.add(qs_off + 16))),
-                        vshrq_n_u8::<4>(vld1q_u8(b4.add(qs_off + 16))),
-                        vshrq_n_u8::<4>(vld1q_u8(b5.add(qs_off + 16))),
-                        vshrq_n_u8::<4>(vld1q_u8(b6.add(qs_off + 16))),
-                        vshrq_n_u8::<4>(vld1q_u8(b7.add(qs_off + 16))),
-                        xp_hi.add(16),
-                        d0_hi,
-                        d1_hi,
-                        d2_hi,
-                        d3_hi,
-                        d4_hi,
-                        d5_hi,
-                        d6_hi,
-                        d7_hi,
-                        vn0,
-                        vn1,
-                        vn2,
-                        vn3,
-                        vn4,
-                        vn5,
-                        vn6,
-                        vn7
+                    let (sb, mb) = load_sm_vec(
+                        b[4],
+                        b[5],
+                        b[6],
+                        b[7],
+                        [d[4], d[5], d[6], d[7]],
+                        [dm[4], dm[5], dm[6], dm[7]],
+                        pair * 2 + 1,
                     );
+                    let (sc, mc) = load_sm_vec(
+                        b[8],
+                        b[9],
+                        b[10],
+                        b[11],
+                        [d[8], d[9], d[10], d[11]],
+                        [dm[8], dm[9], dm[10], dm[11]],
+                        pair * 2 + 1,
+                    );
+                    for half in 0..2 {
+                        let off = qs_off + half * 16;
+                        let xp = xp_hi.add(half * 16);
+                        let ca = transpose_4x16_u8(
+                            vshrq_n_u8::<4>(vld1q_u8(b[0].add(off))),
+                            vshrq_n_u8::<4>(vld1q_u8(b[1].add(off))),
+                            vshrq_n_u8::<4>(vld1q_u8(b[2].add(off))),
+                            vshrq_n_u8::<4>(vld1q_u8(b[3].add(off))),
+                        );
+                        let cb = transpose_4x16_u8(
+                            vshrq_n_u8::<4>(vld1q_u8(b[4].add(off))),
+                            vshrq_n_u8::<4>(vld1q_u8(b[5].add(off))),
+                            vshrq_n_u8::<4>(vld1q_u8(b[6].add(off))),
+                            vshrq_n_u8::<4>(vld1q_u8(b[7].add(off))),
+                        );
+                        let cc = transpose_4x16_u8(
+                            vshrq_n_u8::<4>(vld1q_u8(b[8].add(off))),
+                            vshrq_n_u8::<4>(vld1q_u8(b[9].add(off))),
+                            vshrq_n_u8::<4>(vld1q_u8(b[10].add(off))),
+                            vshrq_n_u8::<4>(vld1q_u8(b[11].add(off))),
+                        );
+                        (acc_a, acc_b, acc_c) = accum_q4k_12x16_interleaved(
+                            acc_a, acc_b, acc_c, ca, cb, cc, sa, ma, sb, mb, sc, mc, xp,
+                        );
+                    }
                 }
             }
             vst1q_f32(output.as_mut_ptr().add(row), acc_a);
             vst1q_f32(output.as_mut_ptr().add(row + 4), acc_b);
+            vst1q_f32(output.as_mut_ptr().add(row + 8), acc_c);
         }
-    }
-    if full4 > full8 {
-        unsafe { project_q4_k(bank, first + full8, input, &mut output[full8..full4]) };
+        for row in (full12..full4).step_by(4) {
+            let r0 = base.add((first + row) * row_stride);
+            let r1 = base.add((first + row + 1) * row_stride);
+            let r2 = base.add((first + row + 2) * row_stride);
+            let r3 = base.add((first + row + 3) * row_stride);
+            let mut acc = vdupq_n_f32(0.);
+            for block in 0..blocks {
+                let boff = block * 144;
+                let (b0, b1, b2, b3) = (r0.add(boff), r1.add(boff), r2.add(boff), r3.add(boff));
+                let (d0, dm0) = decode_f16_pair_hw(b0);
+                let (d1, dm1) = decode_f16_pair_hw(b1);
+                let (d2, dm2) = decode_f16_pair_hw(b2);
+                let (d3, dm3) = decode_f16_pair_hw(b3);
+                let xb = input.as_ptr().add(block * 256);
+                for pair in 0..4 {
+                    let qs_off = 16 + pair * 32;
+                    let xp_lo = xb.add(pair * 64);
+                    let (sa, ma) = load_sm_vec(
+                        b0,
+                        b1,
+                        b2,
+                        b3,
+                        [d0, d1, d2, d3],
+                        [dm0, dm1, dm2, dm3],
+                        pair * 2,
+                    );
+                    for half in 0..2 {
+                        let off = qs_off + half * 16;
+                        acc = accum_q4k_4x16_u8_transposed(
+                            acc,
+                            vandq_u8(vld1q_u8(b0.add(off)), mask_lo),
+                            vandq_u8(vld1q_u8(b1.add(off)), mask_lo),
+                            vandq_u8(vld1q_u8(b2.add(off)), mask_lo),
+                            vandq_u8(vld1q_u8(b3.add(off)), mask_lo),
+                            sa,
+                            ma,
+                            xp_lo.add(half * 16),
+                        );
+                    }
+                    let xp_hi = xp_lo.add(32);
+                    let (sa, ma) = load_sm_vec(
+                        b0,
+                        b1,
+                        b2,
+                        b3,
+                        [d0, d1, d2, d3],
+                        [dm0, dm1, dm2, dm3],
+                        pair * 2 + 1,
+                    );
+                    for half in 0..2 {
+                        let off = qs_off + half * 16;
+                        acc = accum_q4k_4x16_u8_transposed(
+                            acc,
+                            vshrq_n_u8::<4>(vld1q_u8(b0.add(off))),
+                            vshrq_n_u8::<4>(vld1q_u8(b1.add(off))),
+                            vshrq_n_u8::<4>(vld1q_u8(b2.add(off))),
+                            vshrq_n_u8::<4>(vld1q_u8(b3.add(off))),
+                            sa,
+                            ma,
+                            xp_hi.add(half * 16),
+                        );
+                    }
+                }
+            }
+            vst1q_f32(output.as_mut_ptr().add(row), acc);
+        }
     }
     let mut scratch = [0.; 256];
     for (column, value) in output[full4..].iter_mut().enumerate() {
