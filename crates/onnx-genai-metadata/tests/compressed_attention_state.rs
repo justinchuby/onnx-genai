@@ -557,6 +557,18 @@ fn compressed_records_and_carries_are_attention_state() {
         .workflow;
     let plan = resolve_state_plan(workflow);
 
+    let records = plan.group("compressed_records.0").unwrap();
+    assert_eq!(
+        records.coordinate.unwrap().domain,
+        onnx_genai_metadata::StateCoordinateDomain::CompressedRecords
+    );
+    assert!(
+        plan.group("compressed_carries.0")
+            .unwrap()
+            .coordinate
+            .is_none()
+    );
+
     for state in ["compressed_records.0.kv", "compressed_carries.0.kv"] {
         assert_eq!(
             plan.cell(state)

@@ -8,8 +8,10 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use crate::schema::{
-    StateKind, StateManagement, StateReleaseBoundary, StateUpdate, TensorContract, WorkflowCarry,
-    WorkflowSpec, WorkflowStateClass, WorkflowStateScope, WorkflowStep,
+    ShapeRecurrence, StateAliasing, StateCheckpointContract, StateGroupContract,
+    StateGroupProperties, StateKind, StateManagement, StatePortAlias, StateReleaseBoundary,
+    StateReuse, StateUpdate, TensorContract, WorkflowCarry, WorkflowSpec, WorkflowStateClass,
+    WorkflowStateScope, WorkflowStep,
 };
 
 /// Stable semantic identity of one mutable workflow location.
@@ -111,6 +113,120 @@ pub struct StateServiceParticipation {
     pub cascade: BTreeSet<String>,
 }
 
+/// Meaning of a declared tensor axis, not a live runtime frontier.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum StateCoordinateDomain {
+    Sequence,
+    CompressedRecords,
+    EncoderSource,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct StateCoordinateAxis {
+    pub domain: StateCoordinateDomain,
+    pub axis: usize,
+}
+
+/// One component's declared graph ABI for a member cell.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ResolvedStatePort {
+    pub port: StatePortAlias,
+    pub aliasing: StateAliasing,
+}
+
+impl ResolvedStatePort {
+    /// An artifact output on a read-only port is never a successor.
+    pub fn successor(&self) -> Option<&str> {
+        if self.port.access.is_read_write() {
+            self.port.output.as_deref()
+        } else {
+            None
+        }
+    }
+}
+
+/// Manifest facts for one member cell, independent of any runtime allocation.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ResolvedStateGroupMember {
+    pub seed: StateSource,
+    pub recurrence: ShapeRecurrence,
+}
+
+/// Resolved manifest declaration. This is not a runtime participant inventory
+/// or proof that a particular backend implements the declared capabilities.
+/// As with the enclosing plan, validate the workflow before using it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ResolvedStateGroup {
+    /// Includes the group's declared lifecycle capabilities and cascade dependencies.
+    pub service: StateServiceParticipation,
+    pub coordinate: Option<StateCoordinateAxis>,
+    pub properties: Option<StateGroupProperties>,
+    pub layout: String,
+    pub update: StateUpdate,
+    pub logical_lengths: Option<StateIdentity>,
+    pub total_length: Option<String>,
+    pub reuse: StateReuse,
+    pub checkpoint: Option<StateCheckpointContract>,
+    pub members: BTreeMap<String, ResolvedStateGroupMember>,
+    /// Component -> semantic cell -> graph port contract.
+    pub ports: BTreeMap<String, BTreeMap<String, ResolvedStatePort>>,
+}
+
+impl ResolvedStateGroup {
+    fn new(name: &str, group: &StateGroupContract) -> Self {
+        let domain = match group.kind {
+            StateKind::CompressedAttention => StateCoordinateDomain::CompressedRecords,
+            StateKind::Encoder | StateKind::CrossAttention => StateCoordinateDomain::EncoderSource,
+            _ => StateCoordinateDomain::Sequence,
+        };
+        Self {
+            service: StateServiceParticipation {
+                group: name.to_owned(),
+                kind: group.kind,
+                rollback_positions: group.capabilities.rollback_positions,
+                snapshot: group.capabilities.snapshot,
+                fork: group.capabilities.fork,
+                cascade: group.capabilities.cascade.clone(),
+            },
+            coordinate: group
+                .sequence_axis
+                .map(|axis| StateCoordinateAxis { domain, axis }),
+            properties: group.properties.clone(),
+            layout: group.layout.clone(),
+            update: group.update.clone().unwrap_or(StateUpdate::Append),
+            logical_lengths: group.logical_lengths.clone().map(StateIdentity),
+            total_length: group.total_length.clone(),
+            reuse: group.reuse,
+            checkpoint: group.checkpoint.clone(),
+            members: BTreeMap::new(),
+            ports: group
+                .ports
+                .iter()
+                .map(|(component, ports)| {
+                    let ports = ports
+                        .iter()
+                        .map(|(cell, port)| {
+                            let aliasing = if port.access.is_read_write() {
+                                group.aliasing
+                            } else {
+                                StateAliasing::Forbidden
+                            };
+                            (
+                                cell.clone(),
+                                ResolvedStatePort {
+                                    port: port.clone(),
+                                    aliasing,
+                                },
+                            )
+                        })
+                        .collect();
+                    (component.clone(), ports)
+                })
+                .collect(),
+        }
+    }
+}
+
 /// Snapshot and fork eligibility of a cell's complete semantic value.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct StateSnapshotParticipation {
@@ -148,7 +264,7 @@ pub struct ResolvedStateCell {
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct ResolvedStatePlan {
     cells: BTreeMap<String, ResolvedStateCell>,
-    services: BTreeMap<String, StateServiceParticipation>,
+    groups: BTreeMap<String, ResolvedStateGroup>,
     carry_sources: BTreeMap<(String, String), StateCarrySource>,
     terminal_candidates: BTreeMap<String, BTreeSet<TerminalCandidate>>,
     flow_errors: Vec<String>,
@@ -171,13 +287,21 @@ impl ResolvedStatePlan {
     }
 
     pub fn service(&self, group: &str) -> Option<&StateServiceParticipation> {
-        self.services.get(group)
+        self.group(group).map(|group| &group.service)
     }
 
     pub fn services(&self) -> impl Iterator<Item = (&str, &StateServiceParticipation)> {
-        self.services
+        self.groups().map(|(name, group)| (name, &group.service))
+    }
+
+    pub fn group(&self, name: &str) -> Option<&ResolvedStateGroup> {
+        self.groups.get(name)
+    }
+
+    pub fn groups(&self) -> impl Iterator<Item = (&str, &ResolvedStateGroup)> {
+        self.groups
             .iter()
-            .map(|(group, service)| (group.as_str(), service))
+            .map(|(name, group)| (name.as_str(), group))
     }
 
     pub fn carry_source(&self, carry: &WorkflowCarry) -> Option<&StateCarrySource> {
@@ -231,22 +355,10 @@ pub fn resolve_state_plan(workflow: &WorkflowSpec) -> ResolvedStatePlan {
         .serving
         .as_ref()
         .map(|serving| &serving.state_service.groups);
-    let services = groups
+    let mut groups = groups
         .into_iter()
         .flat_map(|groups| groups.iter())
-        .map(|(name, group)| {
-            (
-                name.clone(),
-                StateServiceParticipation {
-                    group: name.clone(),
-                    kind: group.kind,
-                    rollback_positions: group.capabilities.rollback_positions,
-                    snapshot: group.capabilities.snapshot,
-                    fork: group.capabilities.fork,
-                    cascade: group.capabilities.cascade.clone(),
-                },
-            )
-        })
+        .map(|(name, group)| (name.clone(), ResolvedStateGroup::new(name, group)))
         .collect::<BTreeMap<_, _>>();
     let mut cells = BTreeMap::new();
 
@@ -267,44 +379,51 @@ pub fn resolve_state_plan(workflow: &WorkflowSpec) -> ResolvedStatePlan {
 
         let mut update = StateUpdateRelation::Replace;
         let mut snapshot = StateSnapshotParticipation::default();
-        let service = state
-            .service_group
-            .as_deref()
-            .and_then(|name| services.get(name))
-            .cloned();
+        let source = StateSource {
+            binding: state.initializer.clone(),
+        };
+        let mut service = None;
         if let Some(group) = state
             .service_group
             .as_deref()
-            .and_then(|name| groups.and_then(|groups| groups.get(name)))
+            .and_then(|name| groups.get_mut(name))
         {
-            update = match group.update.as_ref() {
-                Some(StateUpdate::Append) | None => StateUpdateRelation::Append,
-                Some(StateUpdate::Replace) => StateUpdateRelation::Replace,
-                Some(StateUpdate::IndexedScatter { .. }) => StateUpdateRelation::Indexed,
+            group.members.insert(
+                name.clone(),
+                ResolvedStateGroupMember {
+                    seed: source.clone(),
+                    recurrence: state.recurrence.clone(),
+                },
+            );
+            service = Some(group.service.clone());
+            update = match &group.update {
+                StateUpdate::Append => StateUpdateRelation::Append,
+                StateUpdate::Replace => StateUpdateRelation::Replace,
+                StateUpdate::IndexedScatter { .. } => StateUpdateRelation::Indexed,
             };
             snapshot = StateSnapshotParticipation {
-                snapshot: group.capabilities.snapshot,
-                fork: group.capabilities.fork,
+                snapshot: group.service.snapshot,
+                fork: group.service.fork,
             };
             for (component, aliases) in &group.ports {
                 let Some(alias) = aliases.get(name) else {
                     continue;
                 };
                 let read_bindings =
-                    component_port_bindings(&workflow.steps, component, &alias.input);
+                    component_port_bindings(&workflow.steps, component, &alias.port.input);
                 for binding in read_bindings {
                     readers.push(StateReader::ComponentPort {
                         component: component.clone(),
-                        port: alias.input.clone(),
+                        port: alias.port.input.clone(),
                         binding,
                     });
                 }
-                if let Some(port) = &alias.output {
+                if let Some(port) = alias.successor() {
                     for binding in component_port_bindings(&workflow.steps, component, port) {
                         writers.push(StateWriter {
                             id: format!("{component}:{port}:{binding}"),
                             component: Some(component.clone()),
-                            port: Some(port.clone()),
+                            port: Some(port.to_owned()),
                             binding,
                         });
                     }
@@ -389,9 +508,7 @@ pub fn resolve_state_plan(workflow: &WorkflowSpec) -> ResolvedStatePlan {
                     release: state.release_boundary,
                 },
                 service,
-                source: StateSource {
-                    binding: state.initializer.clone(),
-                },
+                source,
                 readers,
                 writers,
                 update,
@@ -405,7 +522,7 @@ pub fn resolve_state_plan(workflow: &WorkflowSpec) -> ResolvedStatePlan {
     }
     ResolvedStatePlan {
         cells,
-        services,
+        groups,
         carry_sources: flow.carry_sources,
         terminal_candidates: flow.terminal_candidates,
         flow_errors: flow.errors,
