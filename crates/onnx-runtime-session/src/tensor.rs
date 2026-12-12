@@ -2243,7 +2243,13 @@ impl Tensor {
 
     pub(crate) fn into_shared_parts(
         mut self,
-    ) -> (Arc<TensorBackingOwner>, DataType, Vec<usize>, TensorLayout) {
+    ) -> Result<(Arc<TensorBackingOwner>, DataType, Vec<usize>, TensorLayout)> {
+        self.require_host_cache_completion()?;
+        if self.retained_host_owner.is_some() {
+            return Err(SessionError::Internal(
+                "cannot transfer a retained Host KV cache as shared tensor storage: its raw buffer is only a view of the original allocation; copy it first with HostTensorAllocator::copy_tensor".into(),
+            ));
+        }
         let buffer = self
             .storage
             .take_raw()
@@ -2256,7 +2262,7 @@ impl Tensor {
         let dtype = self.dtype;
         let shape = std::mem::take(&mut self.shape);
         let layout = std::mem::take(&mut self.layout);
-        (storage, dtype, shape, layout)
+        Ok((storage, dtype, shape, layout))
     }
 
     /// The device this tensor lives on.

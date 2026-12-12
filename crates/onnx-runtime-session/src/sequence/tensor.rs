@@ -23,6 +23,8 @@ pub struct SeqTensor {
 
 impl SeqTensor {
     /// Wrap an existing session tensor in an immutable shared handle.
+    /// A retained Host KV cache must first be copied via
+    /// [`crate::HostTensorAllocator::copy_tensor`].
     pub fn new(tensor: Tensor) -> SequenceResult<Self> {
         if tensor.dtype == DataType::String {
             return Err(SequenceError::UnsupportedDtype {
@@ -30,7 +32,13 @@ impl SeqTensor {
                 dtype: tensor.dtype,
             });
         }
-        let (storage, dtype, shape, layout) = tensor.into_shared_parts();
+        let (storage, dtype, shape, layout) =
+            tensor
+                .into_shared_parts()
+                .map_err(|source| SequenceError::TensorCreation {
+                    op: "SequenceTensor",
+                    source,
+                })?;
         Ok(Self {
             storage,
             dtype,
