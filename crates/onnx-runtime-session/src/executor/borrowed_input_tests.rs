@@ -206,6 +206,42 @@ fn materialized_strided_input_does_not_inherit_the_original_backing() {
 }
 
 #[test]
+fn a_previously_created_host_loan_cannot_run_again_after_quarantine() {
+    let Fixture {
+        mut executor,
+        mut bindings,
+        ..
+    } = fixture();
+    let allocator = crate::HostTensorAllocator::new(executor.ep.clone()).unwrap();
+    let source = Tensor::from_raw(DataType::Uint8, vec![8, 8], &[7; 64]).unwrap();
+    let state = allocator.prepare_retained_host_cache(source, 64).unwrap();
+    let inputs = [
+        ("state", crate::HostTensorRef::from_tensor(&state).unwrap()),
+        (
+            "other",
+            crate::HostTensorRef::new(DataType::Uint8, &[8, 8], &[1; 64]).unwrap(),
+        ),
+    ];
+    let outputs = executor.run_scoped_host_inputs(&inputs).unwrap();
+    assert_eq!(outputs[0].as_bytes(), &[8; 64]);
+
+    state.retained_host_owner().unwrap().invalidate_completion();
+    assert!(inputs[0].1.try_as_bytes().is_err());
+    let plain_failure = executor.run_scoped_host_inputs(&inputs).err().unwrap();
+    let bound_failure = executor
+        .run_scoped_host_inputs_with_device_bindings(&inputs[..1], &mut bindings[1..])
+        .err()
+        .unwrap();
+    for error in [plain_failure, bound_failure] {
+        let message = error.to_string();
+        assert!(
+            message.contains("'state'") && message.contains("quarantined"),
+            "{message}"
+        );
+    }
+}
+
+#[test]
 fn nested_borrowed_capture_preserves_parent_source_and_plain_host_copy_has_none() {
     let Fixture {
         bindings,

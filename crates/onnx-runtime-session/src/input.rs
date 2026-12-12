@@ -50,6 +50,20 @@ impl<'a> HostTensorRef<'a> {
         })
     }
 
+    /// Borrow the original contiguous Host tensor without copying it.
+    /// If its backing was already certified for native retention, the view
+    /// carries that certificate. This neither promotes nor owns the allocation.
+    pub fn from_tensor(tensor: &'a Tensor) -> Result<Self> {
+        Ok(
+            Self::new(tensor.dtype, &tensor.shape, tensor.try_as_host_bytes()?)?
+                .with_retained_backing(
+                    tensor
+                        .retained_host_owner()
+                        .map(|owner| owner as &dyn onnx_runtime_ep_api::RetainedInputBacking),
+                ),
+        )
+    }
+
     /// Only genuine borrowed input adapters may carry this capability. Owned
     /// staging/materialization starts from new(), which deliberately has None.
     pub(crate) fn with_retained_backing(
@@ -72,8 +86,23 @@ impl<'a> HostTensorRef<'a> {
     pub fn shape(&self) -> &[usize] {
         self.shape
     }
+    /// Panics if the backing has been quarantined. Use [`Self::try_as_bytes`]
+    /// for views that may have been used by a provider.
     pub fn as_bytes(&self) -> &[u8] {
-        &self.backing[..self.logical_bytes]
+        self.try_as_bytes()
+            .expect("cannot access a quarantined Host tensor view")
+    }
+    pub fn try_as_bytes(&self) -> Result<&[u8]> {
+        if self
+            .retained_backing
+            .is_some_and(|owner| !owner.completion_is_valid())
+        {
+            return Err(EpError::InvalidTensorView {
+                reason: "Host tensor view backing is quarantined after unproven device completion; restart with a fresh provider and allocation".into(),
+            }
+            .into());
+        }
+        Ok(&self.backing[..self.logical_bytes])
     }
     pub fn backing_len(&self) -> usize {
         self.backing.len()
@@ -129,7 +158,7 @@ impl RunInput for HostTensorRef<'_> {
         None
     }
     fn raw_bytes(&self) -> Result<&[u8]> {
-        Ok(self.as_bytes())
+        self.try_as_bytes()
     }
 }
 
