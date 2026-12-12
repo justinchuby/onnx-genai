@@ -238,6 +238,15 @@ impl SessionRegistry {
         self.leases.acquire(binding, client_id)
     }
 
+    /// Lease a newly opened placement before it is published or discarded.
+    pub(crate) fn acquire_unpublished(
+        &self,
+        binding: ModelSessionPlacement,
+        client_id: &str,
+    ) -> Result<SessionLeaseGuard, PackageExecutionError> {
+        self.leases.acquire(binding, client_id)
+    }
+
     /// Bind a *fresh* client id to a conversation, evicting under pressure.
     ///
     /// Eviction is a mutation of somebody else's conversation, so the victim is

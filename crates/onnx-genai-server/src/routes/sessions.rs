@@ -29,7 +29,7 @@ pub(crate) async fn create_session(
             // rather than leaving the engine holding a conversation no client
             // can reach — its lease is uncontested, because nothing else has
             // ever seen this placement.
-            if let Ok(lease) = state.sessions.leases().acquire(binding, &client_id) {
+            if let Ok(lease) = state.sessions.acquire_unpublished(binding, &client_id) {
                 close_leased_session(&state.registry, lease).await?;
             }
             return Err(session_registry_failure(error));

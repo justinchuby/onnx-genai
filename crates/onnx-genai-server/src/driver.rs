@@ -306,12 +306,26 @@ pub(crate) enum DriverCommand {
         response: tokio::sync::oneshot::Sender<anyhow::Result<()>>,
     },
     #[cfg(feature = "native-backend")]
+    #[cfg_attr(
+        not(test),
+        expect(
+            dead_code,
+            reason = "worker relocation has no serving placement trigger yet"
+        )
+    )]
     ExportWorkflowSession {
         source: SessionLeaseGuard,
         limits: onnx_genai_engine::WorkflowStateFileLimits,
         response: oneshot::Sender<anyhow::Result<(SessionLeaseGuard, std::fs::File)>>,
     },
     #[cfg(feature = "native-backend")]
+    #[cfg_attr(
+        not(test),
+        expect(
+            dead_code,
+            reason = "worker relocation has no serving placement trigger yet"
+        )
+    )]
     ImportWorkflowSession {
         source: SessionLeaseGuard,
         registry: crate::session::SessionRegistry,
@@ -1837,6 +1851,13 @@ impl EngineDriver {
     /// Relocate an idle portable workflow through the existing worker queues.
     /// Once queued, the relocation owns its lease even if the caller disconnects.
     #[cfg(feature = "native-backend")]
+    #[cfg_attr(
+        not(test),
+        expect(
+            dead_code,
+            reason = "serving preemption only changes KV residency on the current worker"
+        )
+    )]
     pub(crate) async fn migrate_workflow_session(
         &self,
         registry: crate::session::SessionRegistry,
