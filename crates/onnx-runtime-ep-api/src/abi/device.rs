@@ -948,6 +948,10 @@ pub(super) fn execute(
 }
 
 #[cfg(test)]
+#[path = "device_interval_tests.rs"]
+mod interval_tests;
+
+#[cfg(test)]
 mod tests {
     use super::super::host;
     use super::*;
