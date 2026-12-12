@@ -434,9 +434,11 @@ fn main() -> anyhow::Result<()> {
                 .with_context(|| {
                     format!("specialize position port {name:?} in partition {}", id.0)
                 })?;
-            for report in
-                onnx_runtime_ep_api::abi::audit_resident_update_extents(&specialized, Some(port))
-            {
+            for report in onnx_runtime_ep_api::abi::audit_resident_update_extents(
+                &specialized,
+                Some(port),
+                Some((graph, node)),
+            ) {
                 eprintln!("resident one-row audit partition {}: {report}", id.0);
             }
         }
@@ -449,7 +451,7 @@ fn main() -> anyhow::Result<()> {
         let source = onnx_runtime_session::plugin_shape_graph(node)?;
         #[cfg(feature = "resident-kv-diagnostics")]
         if plan_only {
-            for report in onnx_runtime_ep_api::abi::audit_resident_update_extents(source, None) {
+            for report in onnx_runtime_ep_api::abi::audit_resident_update_extents(source, None, None) {
                 eprintln!("resident extent audit partition {}: {report}", id.0);
             }
         }
