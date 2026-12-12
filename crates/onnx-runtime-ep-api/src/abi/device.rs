@@ -1136,13 +1136,22 @@ fn submit(
 }
 
 #[cfg(test)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[repr(C)]
+pub(super) struct FixtureWriteInterval {
+    pub(super) source: usize,
+    pub(super) start: usize,
+    pub(super) bytes: usize,
+}
+
+#[cfg(test)]
 pub(super) fn execute_interval_fixture(
     shared: &Arc<PluginKernelShared>,
     input: IntervalFixtureInput<'_>,
     target_shape: &[usize],
     axis: usize,
     start: usize,
-    write: impl FnOnce(&HostOrtValue, std::ops::Range<usize>) -> Result<()> + 'static,
+    write: impl FnOnce(&HostOrtValue, &[FixtureWriteInterval]) -> Result<()> + 'static,
 ) -> Result<()> {
     let contract = shared
         .device_contract
@@ -1153,6 +1162,11 @@ pub(super) fn execute_interval_fixture(
             "the interval fixture requires one input and one output",
         ));
     };
+    if target_shape.len() != 4 || axis != 2 || output.dtype != DataType::Float32 {
+        return Err(kernel_error(
+            "the interval-set fixture requires a float32 BNSH sequence slice along axis 2",
+        ));
+    }
     let mut expected = target_shape.to_vec();
     let extent = checked_expected_bytes(output.dtype, target_shape)
         .ok_or_else(|| kernel_error("resident target extent overflows; reduce the target shape"))?;
@@ -1172,17 +1186,32 @@ pub(super) fn execute_interval_fixture(
             "bind an in-bounds slice matching the compiled output shape",
         ));
     }
-    if (start != 0 || rows != target_rows) && target_shape[..axis].iter().any(|&dim| dim != 1) {
+    let heads = target_shape[..axis].iter().product::<usize>();
+    let stride = output.len / heads / rows;
+    let chunk = rows * stride;
+    let intervals = (0..heads)
+        .map(|head| FixtureWriteInterval {
+            source: head * chunk,
+            start: (head * target_rows + start) * stride,
+            bytes: chunk,
+        })
+        .collect::<Vec<_>>();
+    if intervals.is_empty()
+        || stride == 0
+        || intervals.iter().any(|interval| {
+            interval.bytes % 4 != 0
+                || interval.start % 4 != 0
+                || interval.start > extent
+                || interval.bytes > extent - interval.start
+        })
+        || intervals
+            .windows(2)
+            .any(|pair| pair[0].start + pair[0].bytes > pair[1].start)
+    {
         return Err(kernel_error(
-            "the write is noncontiguous; provide an atomic write-set capability for multiple dense intervals",
+            "resident interval set must be aligned, disjoint, and in bounds",
         ));
     }
-    let stride = output.len / rows;
-    let output_len = output.len;
-    let offset = start
-        .checked_mul(stride)
-        .filter(|&offset| offset <= extent && output.len <= extent - offset)
-        .ok_or_else(|| kernel_error("resident write exceeds the declared target extent"))?;
     let input = match input {
         IntervalFixtureInput::Host(bytes) if bytes.len() == source.len => {
             stage_input(source, bytes)?
@@ -1199,7 +1228,7 @@ pub(super) fn execute_interval_fixture(
         contract,
         vec![input],
         SubmissionCompletion::IntervalFixture(Some(Box::new(move |value| {
-            write(value, offset..offset + output_len)
+            write(value, &intervals)
         }))),
         |_| unreachable!("interval fixture cannot perform a readback"),
     )?;
