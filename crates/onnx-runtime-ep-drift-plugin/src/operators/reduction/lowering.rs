@@ -334,6 +334,7 @@ pub(super) fn extreme_int64(
     )
 }
 
+#[allow(clippy::type_complexity)]
 pub(super) fn extreme_int64_source(
     input: &[usize],
     output: &[usize],

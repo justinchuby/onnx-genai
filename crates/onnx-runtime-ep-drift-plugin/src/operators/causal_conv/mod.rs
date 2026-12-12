@@ -552,7 +552,7 @@ impl Kernel for CausalConv {
         };
         let mut run = |destinations: &[*mut c_void]| -> Result<()> {
             // SAFETY: all live source and destination buffers match native port sizes.
-            let status = unsafe { graph.handle.run(&source_ptrs, &destinations, &mut message) };
+            let status = unsafe { graph.handle.run(&source_ptrs, destinations, &mut message) };
             if status == 0 {
                 Ok(())
             } else {

@@ -48,8 +48,7 @@ pub(super) fn validate_output(
         })
     {
         return Err(format!(
-            "declare {} output as {dtype:?} with shape {expected:?}",
-            op
+            "declare {op} output as {dtype:?} with shape {expected:?}"
         ));
     }
     Ok(())

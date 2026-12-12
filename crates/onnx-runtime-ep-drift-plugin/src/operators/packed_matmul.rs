@@ -151,6 +151,7 @@ pub(crate) fn accepts_graph(node: &Node) -> bool {
             .is_ok_and(|m| m.weights != DataType::Float32 && (m.n * m.row_bytes).is_multiple_of(4))
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn emit_graph(
     builder: &mut crate::drift::builder::Builder,
     node: &Node,

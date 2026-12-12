@@ -392,10 +392,12 @@ fn flag(value: i64) -> Option<bool> {
     }
 }
 
+type CompiledReduction = ([i32; 4], Vec<usize>, DataType, DeviceGraph);
+
 struct ReductionKernel {
     backend: Arc<Backend>,
     spec: Reduction,
-    graph: Mutex<Option<([i32; 4], Vec<usize>, DataType, DeviceGraph)>>,
+    graph: Mutex<Option<CompiledReduction>>,
 }
 
 impl Kernel for ReductionKernel {
@@ -576,6 +578,35 @@ impl Kernel for ReductionKernel {
     }
 }
 
+fn fill_empty(operation: Operation, output: &mut TensorMut<'_>) -> Result<()> {
+    let count = checked_numel(output.shape).ok_or_else(|| {
+        EpError::KernelFailed("ML Drift empty reduction output extent overflow".into())
+    })?;
+    let word = match (output.dtype, operation) {
+        (DataType::Int64, Operation::Max) => i64::MIN.to_le_bytes(),
+        (DataType::Int64, Operation::Min) => i64::MAX.to_le_bytes(),
+        _ => {
+            let value = match operation {
+                Operation::Product => 1.0,
+                Operation::Max | Operation::LogSum | Operation::LogSumExp => f32::NEG_INFINITY,
+                Operation::Min => f32::INFINITY,
+                Operation::Mean => f32::NAN,
+                _ => 0.0,
+            };
+            let bytes = value.to_le_bytes();
+            [bytes[0], bytes[1], bytes[2], bytes[3], 0, 0, 0, 0]
+        }
+    };
+    let width = output.dtype.byte_size();
+    // SAFETY: the caller checked the nonempty dense host output and its exact dtype.
+    let bytes =
+        unsafe { std::slice::from_raw_parts_mut(output.data_ptr_mut::<u8>(), count * width) };
+    for value in bytes.chunks_exact_mut(width) {
+        value.copy_from_slice(&word[..width]);
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -608,33 +639,4 @@ mod tests {
             assert_eq!(noop.plan(&[2, 3], &[]).unwrap(), ([0, 1, 0, 0], vec![2, 3]));
         }
     }
-}
-
-fn fill_empty(operation: Operation, output: &mut TensorMut<'_>) -> Result<()> {
-    let count = checked_numel(output.shape).ok_or_else(|| {
-        EpError::KernelFailed("ML Drift empty reduction output extent overflow".into())
-    })?;
-    let word = match (output.dtype, operation) {
-        (DataType::Int64, Operation::Max) => i64::MIN.to_le_bytes(),
-        (DataType::Int64, Operation::Min) => i64::MAX.to_le_bytes(),
-        _ => {
-            let value = match operation {
-                Operation::Product => 1.0,
-                Operation::Max | Operation::LogSum | Operation::LogSumExp => f32::NEG_INFINITY,
-                Operation::Min => f32::INFINITY,
-                Operation::Mean => f32::NAN,
-                _ => 0.0,
-            };
-            let bytes = value.to_le_bytes();
-            [bytes[0], bytes[1], bytes[2], bytes[3], 0, 0, 0, 0]
-        }
-    };
-    let width = output.dtype.byte_size();
-    // SAFETY: the caller checked the nonempty dense host output and its exact dtype.
-    let bytes =
-        unsafe { std::slice::from_raw_parts_mut(output.data_ptr_mut::<u8>(), count * width) };
-    for value in bytes.chunks_exact_mut(width) {
-        value.copy_from_slice(&word[..width]);
-    }
-    Ok(())
 }

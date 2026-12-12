@@ -8,6 +8,7 @@ use super::{
 };
 use crate::region::builder::{self, Api, ShaderPort, WordFormat};
 
+#[allow(clippy::too_many_arguments)]
 pub(super) fn compile(
     api: &Api,
     geometry: [i32; 15],

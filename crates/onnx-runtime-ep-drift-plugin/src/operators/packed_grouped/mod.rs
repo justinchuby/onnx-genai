@@ -200,6 +200,7 @@ MAIN_FUNCTION($0) {
 "#;
 
 /// Append a compressed-bank projection with device-produced routing to an existing graph.
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn emit_graph(
     graph: &mut crate::drift::builder::Builder,
     node: &Node,
@@ -312,7 +313,7 @@ pub(crate) fn emit_graph(
             ));
         }
     }
-    let words = extent(layout.routes.checked_mul(2).unwrap_or(usize::MAX))?;
+    let words = extent(layout.routes.saturating_mul(2))?;
     let rows = extent(layout.routes)?;
     let columns = extent(layout.n)?;
     let activation = graph.reshape(

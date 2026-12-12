@@ -1184,6 +1184,7 @@ fn shader_parameters(source: &str, parameters: &[(&str, i32)]) -> String {
         })
 }
 
+#[allow(clippy::too_many_arguments)]
 fn cache_rows(
     builder: &mut Builder<'_>,
     base: Value,

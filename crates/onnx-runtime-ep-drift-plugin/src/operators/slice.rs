@@ -284,8 +284,7 @@ fn compile_float(
     }
     let input_dims = bhwc(input_shape).ok_or_else(|| {
         EpError::KernelFailed(format!(
-            "ML Drift Slice input shape {:?} exceeds the device geometry",
-            input_shape
+            "ML Drift Slice input shape {input_shape:?} exceeds the device geometry"
         ))
     })?;
     builder::slice(&backend.builder_api, input_dims, starts, steps, counts)

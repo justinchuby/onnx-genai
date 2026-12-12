@@ -261,6 +261,7 @@ pub(crate) fn packed_row_chunks(node: &Node, limit: usize) -> Result<(usize, Vec
 pub(crate) const PACKED_ROW_CHUNK_LIMIT: usize = (i32::MAX - 3) as usize;
 
 /// Decode only the selected rows of a compressed table in the enclosing graph.
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn emit_graph_gather(
     builder: &mut crate::drift::builder::Builder,
     node: &Node,

@@ -498,9 +498,11 @@ MAIN_FUNCTION($0) {{
     )
 }
 
+type CompiledGather = ((bool, bool, i32, usize), DeviceGraph);
+
 pub(super) struct GatherKernel {
     pub(super) backend: Arc<Backend>,
-    pub(super) compiled: Mutex<Option<((bool, bool, i32, usize), DeviceGraph)>>,
+    pub(super) compiled: Mutex<Option<CompiledGather>>,
     pub(super) shape: GatherShape,
     pub(super) input_shapes: Vec<Vec<usize>>,
     pub(super) immutable_table: bool,
