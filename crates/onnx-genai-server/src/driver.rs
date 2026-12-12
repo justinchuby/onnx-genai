@@ -765,6 +765,36 @@ fn deliver_speech_event(events: &mpsc::Sender<SpeechEvent>, mut event: SpeechEve
     }
 }
 
+#[cfg(feature = "native-backend")]
+#[derive(Debug, thiserror::Error)]
+pub(crate) enum WorkflowMigrationError {
+    #[error("migration refused before publication; no placement change was made: {0:#}")]
+    Refused(#[source] anyhow::Error),
+    #[error(
+        "destination {destination:?} is committed but source {source_placement:?} retirement failed; use the destination and do not retry migration: {error:#}"
+    )]
+    RetirementFailed {
+        destination: SessionPlacement,
+        source_placement: SessionPlacement,
+        #[source]
+        error: anyhow::Error,
+    },
+    #[error(
+        "migration publication could not be confirmed; inspect placement before retrying: {0:#}"
+    )]
+    Uncertain(#[source] anyhow::Error),
+}
+
+#[cfg(feature = "native-backend")]
+fn migration_ack<T>(
+    result: Result<anyhow::Result<T>, oneshot::error::RecvError>,
+) -> Result<T, WorkflowMigrationError> {
+    result
+        .context("destination worker did not acknowledge publication")
+        .map_err(WorkflowMigrationError::Uncertain)?
+        .map_err(WorkflowMigrationError::Refused)
+}
+
 pub(crate) struct DriverGeneration {
     pub(crate) worker: WorkerId,
     pub(crate) admission: oneshot::Receiver<Result<(), DriverFailure>>,
@@ -1864,9 +1894,10 @@ impl EngineDriver {
         client_id: String,
         target: WorkerId,
         limits: onnx_genai_engine::WorkflowStateFileLimits,
-    ) -> anyhow::Result<SessionPlacement> {
+    ) -> Result<SessionPlacement, WorkflowMigrationError> {
         let driver = self.clone();
         tokio::spawn(async move {
+            let (from, imported) = async {
             let binding = registry.get(&client_id)?.context("migration source is not bound; create the serving session first")?;
             driver.validate_session_binding(&binding)?;
             let source = registry.acquire(binding.clone(), &client_id)?;
@@ -1884,12 +1915,16 @@ impl EngineDriver {
                 source, registry, client_id, reservation,
                 model_instance: driver.workers.model_instance(), file, limits, response,
             }).await.map_err(|_| anyhow::anyhow!("destination worker stopped before receiving the capsule; source was not retired"))?;
-            let (source, placement) = imported.await.context("destination worker did not acknowledge publication; inspect placement before retrying; source was not retired")??;
-            driver.close_session(source).await.with_context(|| format!(
-                "destination placement {placement:?} is committed, but source {from:?} could not be retired; do not retry migration"
-            ))?;
+            Ok((from, imported))
+            }.await.map_err(WorkflowMigrationError::Refused)?;
+            let (source, placement) = migration_ack(imported.await)?;
+            driver.close_session(source).await.map_err(|error| WorkflowMigrationError::RetirementFailed {
+                destination: placement,
+                source_placement: from,
+                error,
+            })?;
             Ok(placement)
-        }).await.context("serving workflow migration task stopped; inspect placement before retrying")?
+        }).await.context("serving workflow migration task stopped").map_err(WorkflowMigrationError::Uncertain)?
     }
 
     async fn enqueue_session_close(
@@ -4710,6 +4745,17 @@ mod admission_tests {
 
     #[cfg(feature = "native-backend")]
     #[tokio::test]
+    async fn portable_native_workflow_missing_ack_is_uncertain() {
+        let (response, imported) = oneshot::channel::<anyhow::Result<()>>();
+        drop(response);
+        assert!(matches!(
+            migration_ack(imported.await),
+            Err(WorkflowMigrationError::Uncertain(_))
+        ));
+    }
+
+    #[cfg(feature = "native-backend")]
+    #[tokio::test]
     async fn portable_native_workflow_migrates_between_two_real_serving_workers()
     -> anyhow::Result<()> {
         let path = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
@@ -4792,7 +4838,7 @@ mod admission_tests {
         );
         prompt.extend(prefix);
         prompt.push(1);
-        assert!(
+        assert!(matches!(
             driver
                 .migrate_workflow_session(
                     registry.clone(),
@@ -4803,9 +4849,9 @@ mod admission_tests {
                         ..Default::default()
                     },
                 )
-                .await
-                .is_err()
-        );
+                .await,
+            Err(WorkflowMigrationError::Refused(_))
+        ));
         assert_eq!(registry.get("moving")?, Some(binding.clone()));
         let count = driver.session_token_count(first).await?;
         assert!(count > 0);
@@ -4825,7 +4871,10 @@ mod admission_tests {
             })
             .await
             .map_err(|_| anyhow::anyhow!("destination worker stopped before refusal test"))?;
-        assert!(imported.await?.is_err());
+        assert!(matches!(
+            migration_ack(imported.await),
+            Err(WorkflowMigrationError::Refused(_))
+        ));
         assert_eq!(registry.get("moving")?, Some(binding.clone()));
         assert_eq!(driver.session_token_count(first).await?, count);
         assert_eq!(driver.worker_statuses()[1].worker.live_sessions, 1);
