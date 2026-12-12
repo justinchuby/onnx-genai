@@ -1642,6 +1642,25 @@ pub(super) fn match_ngram_hash(
     results
 }
 
+/// Match a single-token `NGramLookup` hash graph directly from its output
+/// `indices` value (used by `RowBinding` to evaluate indices on CPU in ~30 ns
+/// instead of spinning up a nested `InferenceSession`).
+pub(super) fn match_ngram_hash_for_indices(
+    graph: &Graph,
+    indices: ValueId,
+) -> Option<FusedNgramHash> {
+    let concat_id = graph.value(indices).producer?;
+    let order = graph.topological_order().ok()?;
+    let order_pos: HashMap<NodeId, usize> = order
+        .iter()
+        .enumerate()
+        .map(|(idx, &nid)| (nid, idx))
+        .collect();
+    let empty = HashSet::new();
+    let mut matched = match_ngram_hash(graph, &[concat_id], &order_pos, &empty);
+    (matched.len() == 1).then(|| matched.pop().unwrap().1)
+}
+
 pub(super) fn emit_ngram_hash(
     builder: &mut Builder,
     spec: &FusedNgramHash,
