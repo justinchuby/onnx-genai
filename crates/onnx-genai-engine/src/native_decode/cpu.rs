@@ -971,12 +971,20 @@ impl NativeDecodeSession {
             )
             .collect::<Vec<_>>();
         let inputs = scoped_native_host_inputs(&inputs)?;
-        let mut outputs = plans.iter().map(|(_, present, heads, _, width)| {
+        let mut outputs = Vec::with_capacity(plans.len());
+        for (_, present, heads, _, width) in &plans {
             let shape = vec![1, *heads, rows, *width];
-            self.session.allocate_device_output_binding(
-                present.clone(), DataType::Float16, shape.clone(), shape,
-            )
-        }).collect::<Result<Vec<_>, _>>().context("allocate draft-sized Native KV outputs; reduce speculative width or disable speculation")?;
+            let output = self
+                .session
+                .allocate_device_output_binding(
+                    present.clone(),
+                    DataType::Float16,
+                    shape.clone(),
+                    shape,
+                )
+                .context("allocate draft-sized Native KV outputs; reduce speculative width or disable speculation")?;
+            outputs.push(output);
+        }
         let forward = crate::execution_metrics::ForwardObservation::new(
             crate::execution_metrics::ExecutedTokens(rows),
             crate::execution_metrics::SequenceLength(total),

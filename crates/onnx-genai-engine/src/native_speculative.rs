@@ -1679,8 +1679,7 @@ impl<'a> NativeSpeculativeDriver<'a> {
         // needs the snapshot→restore→re-advance rebuild to a shorter prefix.
         let tc = phase_profile.then(std::time::Instant::now);
         if let Some(tail) = compact_tail {
-            self.session
-                .finish_cpu_verify_tail(tail, accepted)?;
+            self.session.finish_cpu_verify_tail(tail, accepted)?;
         } else if accepted == draft.len() {
             debug_assert_eq!(
                 self.session.current_len(),
