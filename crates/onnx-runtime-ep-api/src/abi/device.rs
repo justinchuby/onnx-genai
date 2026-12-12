@@ -329,8 +329,18 @@ impl RegisteredDevice {
 
 pub(super) struct DeviceBoundary {
     pub(super) info: *const ort::OrtMemoryInfo,
-    pub(super) quarantined: Mutex<bool>,
+    pub(super) transaction: Mutex<DeviceTransaction>,
 }
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum DeviceTransaction {
+    Idle,
+    Acquiring,
+    Quarantined,
+}
+
+type ValidateExternalRangeV1 =
+    unsafe extern "C" fn(*mut ort::OrtSyncStreamImpl, usize, usize) -> *mut ort::OrtStatus;
 
 pub(super) struct InvocationStream {
     pub(super) raw: *mut ort::OrtSyncStreamImpl,
@@ -339,6 +349,48 @@ pub(super) struct InvocationStream {
 }
 
 impl InvocationStream {
+    pub(super) fn validate_external_device_range(
+        &self,
+        runtime: &Arc<PluginRuntime>,
+        address: usize,
+        bytes: usize,
+    ) -> Result<()> {
+        self.validate_external_range_with(runtime, address, bytes, || {
+            unsafe {
+                self.runtime
+                    .lib
+                    .library()
+                    .get::<ValidateExternalRangeV1>(b"nxrt_ep_validate_external_device_range_v1\0")
+            }
+            .ok()
+            .map(|symbol| *symbol)
+        })
+    }
+
+    fn validate_external_range_with(
+        &self,
+        runtime: &Arc<PluginRuntime>,
+        address: usize,
+        bytes: usize,
+        negotiate: impl FnOnce() -> Option<ValidateExternalRangeV1>,
+    ) -> Result<()> {
+        if !Arc::ptr_eq(&self.runtime, runtime) {
+            return Err(kernel_error(
+                "external range requires the exact invocation runtime; use its retained stream",
+            ));
+        }
+        let validate = negotiate().ok_or_else(|| {
+            kernel_error(
+                "plugin lacks external device range validation v1; use plugin-owned storage",
+            )
+        })?;
+        super::host::check_status(
+            &runtime.path,
+            "nxrt_ep_validate_external_device_range_v1",
+            unsafe { validate(self.raw, address, bytes) },
+        )
+    }
+
     fn create(runtime: &Arc<PluginRuntime>, boundary: &DeviceBoundary) -> Result<Option<Self>> {
         let factory = unsafe { &*runtime.factory };
         if !factory
@@ -347,6 +399,7 @@ impl InvocationStream {
         {
             return Ok(None);
         }
+
         let mut raw = ptr::null_mut();
         let ep = unsafe { &*runtime.ep };
         let status = if ep.ort_version_supported >= 23
@@ -567,6 +620,10 @@ pub(super) struct Partition {
 }
 
 impl Partition {
+    pub(super) fn input_count(&self) -> usize {
+        self.inputs.len()
+    }
+
     pub(super) fn output_count(&self) -> usize {
         self.outputs.len()
     }
@@ -949,8 +1006,8 @@ impl Drop for HostStaging {
     clippy::mem_forget,
     reason = "unfenced device work may retain these owners until process exit"
 )]
-fn quarantine_submission(quarantined: &mut bool, owners: impl Sized, error: EpError) -> EpError {
-    *quarantined = true;
+fn quarantine_submission(transaction: &mut DeviceTransaction, owners: impl Sized, error: EpError) -> EpError {
+    *transaction = DeviceTransaction::Quarantined;
     // Without completion, owners must survive for the process lifetime.
     let _owners = std::mem::ManuallyDrop::new(owners);
     kernel_error(format!(
@@ -973,8 +1030,12 @@ fn compute_and_flush(
 }
 
 enum SubmissionInput<'a> {
-    Staged(HostOrtValue),
+    Staged(Option<HostOrtValue>),
     Resident(&'a HostOrtValue),
+    // The closure owns the producer and its code image before acquisition.
+    // It must order producer work on the given stream and return the address
+    // of a stable, nonaliasing view matching the compiled input spec.
+    External(Box<dyn FnMut(usize) -> Result<usize>>),
 }
 
 enum SubmissionCompletion {
@@ -988,7 +1049,7 @@ fn stage_input(spec: &TensorSpec, bytes: &[u8]) -> Result<SubmissionInput<'stati
     debug_assert_eq!(staging.len(), bytes.len());
     unsafe { ptr::copy_nonoverlapping(bytes.as_ptr(), staging.ptr(), bytes.len()) };
     spec.value(HostOrtValueStorage::Staging(staging))
-        .map(SubmissionInput::Staged)
+        .map(|value| SubmissionInput::Staged(Some(value)))
 }
 
 fn submit(
@@ -1003,15 +1064,24 @@ fn submit(
         || matches!(&completion, SubmissionCompletion::Selective(staging) if !staging.is_empty());
     let runtime = &shared.runtime;
     let boundary = runtime.device.as_ref().expect("device runtime");
-    let mut quarantined = boundary.quarantined.lock().map_err(|_| {
+    // Producers and unprocessed inputs must drop after the transaction guard.
+    let mut producers = Vec::new();
+    let mut inputs = inputs;
+    let mut transaction = boundary.transaction.lock().map_err(|_| {
         kernel_error(
             "transaction lock is poisoned; restart the process before using this device profile",
         )
     })?;
-    if *quarantined {
-        return Err(kernel_error(
-            "a previous submission has no completion receipt; this plan is quarantined, restart the process before retrying",
-        ));
+    match *transaction {
+        DeviceTransaction::Idle => {}
+        DeviceTransaction::Acquiring => {
+            return Err(kernel_error("Device invocation is reserved by an external producer; retry after its acquisition completes"));
+        }
+        DeviceTransaction::Quarantined => {
+            return Err(kernel_error(
+                "a previous submission has no completion receipt; this plan is quarantined, restart the process before retrying",
+            ));
+        }
     }
     let stream = InvocationStream::create(runtime, boundary)?;
     if stream.is_none() && (!legacy_readback || contract.output_count() > 1) {
@@ -1044,8 +1114,13 @@ fn submit(
     let allocator = DeviceAllocator::create(runtime, boundary.info)?;
     let mut uploads = Vec::new();
     let mut device_inputs = Vec::with_capacity(inputs.len());
-    for (index, (spec, input)) in contract.inputs.iter().zip(inputs).enumerate() {
+    for (index, (spec, input)) in contract.inputs.iter().zip(&mut inputs).enumerate() {
         let value = match input {
+            SubmissionInput::External(_) => {
+                producers.push(index);
+                device_inputs.push(None);
+                continue;
+            }
             SubmissionInput::Resident(value) => {
                 let HostOrtValueStorage::Resident(buffer) = &value.storage else {
                     unreachable!("resident tensor owns a Device allocation");
@@ -1053,7 +1128,7 @@ fn submit(
                 spec.value(HostOrtValueStorage::Resident(Rc::clone(buffer)))?
             }
             SubmissionInput::Staged(staging) => {
-                uploads.push((index, staging));
+                uploads.push((index, staging.take().expect("unprocessed staged input")));
                 allocator
                     .allocate(spec, boundary.info, &mut live)?
                     .bind(runtime, spec)?
@@ -1098,7 +1173,80 @@ fn submit(
         }));
     }
     let state = State::create(shared)?;
+    context.stream = stream;
+    if !producers.is_empty() {
+        let stream = context.stream.as_ref().ok_or_else(|| {
+            kernel_error("external producer requires a stream-aware Device invocation")
+        })?;
+        let get_handle = unsafe { (*stream.raw).GetHandle }.expect("validated stream");
+        let handle = unsafe { get_handle(stream.raw) } as usize;
+        if handle == 0 {
+            return Err(kernel_error(
+                "external producer requires a non-null native invocation stream",
+            ));
+        }
+        let mut addresses = Vec::with_capacity(producers.len());
+        *transaction = DeviceTransaction::Acquiring;
+        drop(transaction);
+        let acquired = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            for &index in &producers {
+                let SubmissionInput::External(producer) = &mut inputs[index] else {
+                    unreachable!("reserved producer input")
+                };
+                addresses.push((index, producer(handle)?));
+            }
+            Ok(())
+        }))
+        .unwrap_or_else(|_| Err(kernel_error("external producer panicked during stream acquisition")));
+        transaction = boundary.transaction.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let acquired = acquired.and_then(|()| {
+            for (index, address) in addresses {
+                let spec = &contract.inputs[index];
+                let stream = context.stream.as_ref().expect("retained stream");
+                stream.validate_external_device_range(runtime, address, spec.len)?;
+                let ptr = ptr::without_provenance_mut(address);
+                let scratch = context
+                    .device_scratch
+                    .as_mut()
+                    .expect("stream scratch")
+                    .get_mut();
+                if !scratch.live.insert(ptr) {
+                    return Err(kernel_error(
+                        "external producer address aliases another invocation binding",
+                    ));
+                }
+                context.device_inputs_mut()[index] =
+                    Some(spec.value(HostOrtValueStorage::ExternalDevice {
+                        ptr,
+                        len: spec.len,
+                        info: boundary.info,
+                    })?);
+            }
+            Ok(())
+        });
+        if let Err(error) = acquired {
+            return match context
+                .stream
+                .as_ref()
+                .expect("retained stream")
+                .flush(shared.index)
+            {
+                Ok(()) => {
+                    *transaction = DeviceTransaction::Idle;
+                    Err(error)
+                }
+                Err(fence) => Err(quarantine_submission(
+                    &mut transaction,
+                    (state, context, inputs),
+                    kernel_error(format!(
+                        "{error}; fencing external acquisition failed: {fence}"
+                    )),
+                )),
+            };
+        }
+    }
     let submitted = (|| {
+        let stream = context.stream.take();
         let uploaded: Result<()> = (|| {
             for (index, src) in &uploads {
                 transfer
@@ -1152,11 +1300,12 @@ fn submit(
     })();
     if let Err(error) = submitted {
         return Err(quarantine_submission(
-            &mut quarantined,
-            (state, context, transfer, uploads, completion),
+            &mut transaction,
+            (state, context, transfer, uploads, completion, inputs),
             error,
         ));
     }
+    *transaction = DeviceTransaction::Idle;
     shared
         .calls
         .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -1271,6 +1420,42 @@ fn submit_device_inputs(
         })
         .collect::<Result<_>>()?;
     submit(shared, contract, inputs, completion, |_| Ok(()))
+}
+
+pub(super) fn execute_external_to_device(
+    shared: &Arc<PluginKernelShared>,
+    contract: &Partition,
+    producer: Box<dyn FnMut(usize) -> Result<usize>>,
+) -> Result<PluginDeviceTensor> {
+    submit(
+        shared,
+        contract,
+        vec![SubmissionInput::External(producer)],
+        SubmissionCompletion::Resident,
+        |_| Ok(()),
+    )
+    .map(|mut outputs| resident_output(outputs.pop().expect("one compiled output")))
+}
+
+pub(super) fn execute_external_to_host(
+    shared: &Arc<PluginKernelShared>,
+    contract: &Partition,
+    producer: Box<dyn FnMut(usize) -> Result<usize>>,
+) -> Result<Vec<u8>> {
+    let spec = &contract.outputs[0];
+    let staging = spec.value(HostOrtValueStorage::Staging(HostStaging::new(spec)?))?;
+    let mut values = submit(
+        shared,
+        contract,
+        vec![SubmissionInput::External(producer)],
+        SubmissionCompletion::Selective(vec![(0, staging)]),
+        |_| Ok(()),
+    )?;
+    let HostOrtValueStorage::Staging(bytes) = values.pop().expect("one checked output").storage
+    else {
+        unreachable!("selected Host output");
+    };
+    Ok(unsafe { std::slice::from_raw_parts(bytes.ptr(), bytes.len()) }.to_vec())
 }
 
 pub(super) fn execute(
@@ -1428,6 +1613,7 @@ mod tests {
             api: ort::OrtSyncStreamImpl,
             pending: [*mut u32; 2],
             scratch: *mut u32,
+            producer: *mut u32,
         }
         unsafe extern "C" fn handle(raw: *mut ort::OrtSyncStreamImpl) -> *mut c_void {
             raw.cast()
@@ -1439,6 +1625,15 @@ mod tests {
             }
             let pending = unsafe { (*raw.cast::<Stream>()).pending };
             let scratch = unsafe { (*raw.cast::<Stream>()).scratch };
+            let producer = unsafe { (*raw.cast::<Stream>()).producer };
+            if !producer.is_null() {
+                if unsafe { *producer } != 42 {
+                    return status_error("external producer was not retained through flush");
+                }
+                if pending[0].is_null() {
+                    return ptr::null_mut();
+                }
+            }
             if scratch.is_null() || unsafe { *scratch } != SCRATCH_MARKER {
                 return status_error("fake compute scratch was not retained through flush");
             }
@@ -1470,6 +1665,7 @@ mod tests {
                     },
                     pending: [ptr::null_mut(); 2],
                     scratch: ptr::null_mut(),
+                    producer: ptr::null_mut(),
                 }))
                 .cast();
             }
@@ -1590,7 +1786,7 @@ mod tests {
                 }
                 if matches!(
                     super::super::ffi_helpers::ort_value_from_ptr(input).storage,
-                    HostOrtValueStorage::Resident(_)
+                    HostOrtValueStorage::Resident(_) | HostOrtValueStorage::ExternalDevice { .. }
                 ) {
                     let mut writable = ptr::null_mut();
                     let status = api.GetTensorMutableData.unwrap()(input.cast_mut(), &mut writable);
@@ -1745,7 +1941,7 @@ mod tests {
         let boundary = || {
             Some(DeviceBoundary {
                 info: memory,
-                quarantined: Mutex::new(false),
+                transaction: Mutex::new(DeviceTransaction::Idle),
             })
         };
         let owner = Arc::new(runtime(&mut factory, &mut ep, boundary()));
@@ -1906,14 +2102,15 @@ mod tests {
             .to_string();
         FAIL_READBACK.store(false, std::sync::atomic::Ordering::Relaxed);
         assert!(error.contains("fake readback failure"), "{error}");
-        assert!(
+        assert_eq!(
             *failed_runtime
                 .device
                 .as_ref()
                 .unwrap()
-                .quarantined
+                .transaction
                 .lock()
-                .unwrap()
+                .unwrap(),
+            DeviceTransaction::Quarantined,
         );
         assert_eq!(
             failed
@@ -1936,7 +2133,7 @@ mod tests {
                 .unwrap()
                 .to_string();
             assert!(error.contains(expected), "{error}");
-            assert!(*runtime.device.as_ref().unwrap().quarantined.lock().unwrap());
+            assert_eq!(*runtime.device.as_ref().unwrap().transaction.lock().unwrap(), DeviceTransaction::Quarantined);
             assert_eq!(
                 kernel
                     .shared
@@ -1967,10 +2164,100 @@ mod tests {
             error.contains("fake flush could not prove completion"),
             "{error}"
         );
-        assert!(*owner.device.as_ref().unwrap().quarantined.lock().unwrap());
+        assert_eq!(*owner.device.as_ref().unwrap().transaction.lock().unwrap(), DeviceTransaction::Quarantined);
         drop(first);
         assert_eq!(weak.strong_count(), 1, "quarantine retains the allocation");
         drop((multi, kernel, other, owner));
+        #[cfg(any(target_os = "macos", target_os = "linux"))]
+        {
+            let fixture = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+                .join("tests/fixtures/external_device_range.c");
+            let dylib = std::env::temp_dir().join(format!(
+                "nxrt-external-device-range-{}.so",
+                std::process::id()
+            ));
+            assert!(
+                std::process::Command::new("cc")
+                    .args(["-shared", "-fPIC"])
+                    .arg(fixture)
+                    .arg("-o")
+                    .arg(&dylib)
+                    .status()
+                    .unwrap()
+                    .success()
+            );
+            let library = unsafe { libloading::Library::new(&dylib) }.unwrap();
+            std::fs::remove_file(&dylib).unwrap();
+            let image = super::super::code::NativeCodeImage::new(library);
+            for (error, fail_fence) in [(false, false), (true, false), (false, true), (true, true)]
+            {
+                let mut exact = runtime(&mut factory, &mut ep, boundary());
+                exact.lib = image.clone();
+                let exact = Arc::new(exact);
+                let shared = shared(exact.clone(), 0);
+                let mut value = Rc::new(42_u32);
+                let address = Rc::get_mut(&mut value).unwrap() as *mut u32;
+                let weak = Rc::downgrade(&value);
+                let nested = shared.clone();
+                let producer = SubmissionInput::External(Box::new(move |handle| {
+                    assert_eq!(*value, 42);
+                    assert_eq!(
+                        *nested.runtime.device.as_ref().unwrap().transaction.try_lock().unwrap(),
+                        DeviceTransaction::Acquiring,
+                    );
+                    let nested_error = submit(
+                        &nested,
+                        nested.device_contract.as_ref().unwrap(),
+                        vec![],
+                        SubmissionCompletion::Resident,
+                        |_| Ok(()),
+                    )
+                    .err().expect("nested submission must reject the busy stream");
+                    assert!(nested_error.to_string().contains("reserved by an external producer"));
+                    unsafe { (*(handle as *mut Stream)).producer = address };
+                    if error {
+                        Err(kernel_error("fake producer enqueued then failed"))
+                    } else {
+                        Ok(address as usize)
+                    }
+                }));
+                FAIL_FLUSH.store(fail_fence, std::sync::atomic::Ordering::Relaxed);
+                let result = submit(
+                    &shared,
+                    shared.device_contract.as_ref().unwrap(),
+                    vec![producer],
+                    SubmissionCompletion::Resident,
+                    |_| Ok(()),
+                );
+                FAIL_FLUSH.store(false, std::sync::atomic::Ordering::Relaxed);
+                assert_eq!(
+                    *exact.device.as_ref().unwrap().transaction.lock().unwrap(),
+                    if fail_fence { DeviceTransaction::Quarantined } else { DeviceTransaction::Idle },
+                );
+                assert_eq!(weak.strong_count(), usize::from(fail_fence));
+                if error || fail_fence {
+                    let message = result.err().unwrap().to_string();
+                    if error {
+                        assert!(
+                            message.contains("fake producer enqueued then failed"),
+                            "{message}"
+                        );
+                    }
+                    if fail_fence {
+                        assert!(
+                            message.contains("fake flush could not prove completion"),
+                            "{message}"
+                        );
+                    }
+                } else {
+                    let outputs = result.unwrap();
+                    let HostOrtValueStorage::Device(buffer) = &outputs[0].storage else {
+                        unreachable!()
+                    };
+                    assert_eq!(unsafe { *buffer.token.cast::<u32>() }, 43);
+                }
+            }
+        }
         unsafe { memory_info::release(memory) };
     }
 
@@ -2089,17 +2376,22 @@ mod tests {
             stream.released.store(true, Ordering::Release);
         }
         let image: libloading::Library = libloading::os::unix::Library::this().into();
-        let runtime = Arc::new(PluginRuntime {
-            initializer_owners: vec![],
-            path: "fake-stream".into(),
-            lib: super::super::code::NativeCodeImage::new(image),
-            factory: ptr::null_mut(),
-            ep: ptr::null_mut(),
-            release_factory: None,
-            compute_infos: vec![],
-            registered_device: None,
-            device: None,
-        });
+        let image = super::super::code::NativeCodeImage::new(image);
+        let make_runtime = || {
+            Arc::new(PluginRuntime {
+                initializer_owners: vec![],
+                path: "fake-stream".into(),
+                lib: image.clone(),
+                factory: ptr::null_mut(),
+                ep: ptr::null_mut(),
+                release_factory: None,
+                compute_infos: vec![],
+                registered_device: None,
+                device: None,
+            })
+        };
+        let runtime = make_runtime();
+        let other_runtime = make_runtime();
         for fail in [false, true] {
             let released = Arc::new(AtomicBool::new(false));
             let raw = Box::into_raw(Box::new(FakeStream {
@@ -2130,6 +2422,47 @@ mod tests {
                 release,
                 runtime: runtime.clone(),
             });
+            let stream = context.stream.as_ref().unwrap();
+            assert!(
+                stream
+                    .validate_external_range_with(&other_runtime, 42, 4, || {
+                        panic!("must not negotiate across runtimes")
+                    })
+                    .unwrap_err()
+                    .to_string()
+                    .contains("exact invocation runtime")
+            );
+            assert!(
+                stream
+                    .validate_external_device_range(&runtime, 42, 4)
+                    .unwrap_err()
+                    .to_string()
+                    .contains("lacks external device range validation v1")
+            );
+            unsafe extern "C" fn validate(
+                raw: *mut ort::OrtSyncStreamImpl,
+                address: usize,
+                bytes: usize,
+            ) -> *mut ort::OrtStatus {
+                let stream = unsafe { &*raw.cast::<FakeStream>() };
+                if stream.table.GetHandle.is_some() && address == 42 && bytes == 4 {
+                    ptr::null_mut()
+                } else {
+                    status_error("unexpected invocation range")
+                }
+            }
+            assert!(
+                stream
+                    .validate_external_range_with(&runtime, 42, 4, || Some(validate))
+                    .is_ok()
+            );
+            assert!(
+                stream
+                    .validate_external_range_with(&runtime, 42, 3, || Some(validate))
+                    .unwrap_err()
+                    .to_string()
+                    .contains("unexpected invocation range")
+            );
             let result = compute_and_flush(&mut context, &runtime, 0, |context| unsafe {
                 let api = &*host::ort_api();
                 let mut sync = ptr::null_mut();
@@ -2145,9 +2478,10 @@ mod tests {
                 ptr::null_mut()
             });
             if fail {
-                let mut quarantined = false;
+                let mut quarantined = DeviceTransaction::Idle;
                 let error = quarantine_submission(&mut quarantined, context, result.unwrap_err());
-                assert!(quarantined && error.to_string().contains("OrtSyncStreamImpl.Flush"));
+                assert_eq!(quarantined, DeviceTransaction::Quarantined);
+                assert!(error.to_string().contains("OrtSyncStreamImpl.Flush"));
                 assert!(!released.load(Ordering::Acquire));
             } else {
                 result.unwrap();
@@ -2194,7 +2528,7 @@ mod tests {
                 registered_device: None,
                 device: Some(DeviceBoundary {
                     info,
-                    quarantined: Mutex::new(false),
+                    transaction: Mutex::new(DeviceTransaction::Idle),
                 }),
             })
         };

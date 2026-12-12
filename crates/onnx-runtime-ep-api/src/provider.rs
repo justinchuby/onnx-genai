@@ -1562,6 +1562,20 @@ impl WorkspaceUpgradeAttempts {
 
 /// The core EP interface. Every backend crate implements this (§4.1).
 pub trait ExecutionProvider: Send + Sync {
+    /// Validate metadata only for an external address on this provider's native stream.
+    /// This does not acquire ownership or establish producer ordering.
+    #[doc(hidden)]
+    fn validate_external_device_range(
+        &self,
+        _stream: usize,
+        _address: usize,
+        _bytes: usize,
+    ) -> Result<()> {
+        Err(crate::EpError::KernelFailed(
+            "provider does not validate external device ranges; use provider-owned storage".into(),
+        ))
+    }
+
     /// Cold query forwarded to the factory selected for this graph/node.
     /// Geometry alone supplies neither immutable backing proof nor residency.
     fn expert_bank_metadata(

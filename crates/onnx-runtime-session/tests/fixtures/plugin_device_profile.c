@@ -26,7 +26,7 @@ static OrtStatus *stream_flush(OrtSyncStreamImpl *stream) {
     *pending += 1;
     return NULL;
 }
-static bool stream_aware(const OrtEpFactory *factory) { return mode == 4 || mode == 5; }
+static bool stream_aware(const OrtEpFactory *factory) { return mode == 1 || mode == 4 || mode == 5; }
 static OrtStatus *create_stream(OrtEpFactory *factory, const OrtMemoryDevice *device,
                                 const OrtKeyValuePairs *options, OrtSyncStreamImpl **out) {
     struct ResidentStream *stream = calloc(1, sizeof(*stream));
@@ -62,6 +62,25 @@ static OrtStatus *create_state(OrtNodeComputeInfo *info, OrtNodeComputeContext *
 }
 
 static OrtStatus *compute(OrtNodeComputeInfo *info, void *state, OrtKernelContext *context) {
+    if (mode == 1) {
+        const OrtValue *input;
+        const void *src;
+        OrtValue *output;
+        void *dst, *stream;
+        int64_t shape[] = {2};
+        CHECK(api->KernelContext_GetInput(context, 0, &input));
+        CHECK(api->GetTensorData(input, &src));
+        CHECK(api->KernelContext_GetOutput(context, 0, shape, 1, &output));
+        CHECK(api->GetTensorMutableData(output, &dst));
+        CHECK(api->KernelContext_GetGPUComputeStream(context, &stream));
+        if (!stream)
+            return api->CreateStatus(ORT_FAIL, "fixture expected the external invocation stream");
+        if (((const float *)src)[0] != 5.0f || ((const float *)src)[1] != 2.0f)
+            return api->CreateStatus(ORT_FAIL, "fixture expected external input payload");
+        memcpy(dst, src, sizeof(float) * 2);
+        ((struct ResidentStream *)stream)->pending = dst;
+        return NULL;
+    }
     if (mode == 4 || mode == 5) {
         const OrtValue *input;
         const void *seed;
@@ -287,7 +306,7 @@ static OrtStatus *copy(OrtDataTransferImpl *transfer, const OrtValue **src, OrtV
     void *to;
     CHECK(api->GetTensorData(src[0], &from));
     CHECK(api->GetTensorMutableData(dst[0], &to));
-    size_t bytes = sizeof(float);
+    size_t bytes = sizeof(float) * (mode == 1 ? 2 : 1);
     if (mode == 5)
         CHECK(api->GetTensorSizeInBytes(src[0], &bytes));
     memcpy(to, from, bytes);
@@ -301,6 +320,13 @@ static OrtStatus *create_transfer(OrtEpFactory *factory, OrtDataTransferImpl **o
         .CopyTensors = copy, .Release = release_transfer,
     };
     *out = &transfer;
+    return NULL;
+}
+
+OrtStatus *nxrt_ep_validate_external_device_range_v1(
+    OrtSyncStreamImpl *stream, uintptr_t address, size_t bytes) {
+    if (!stream || stream->GetHandle != stream_handle || !address || bytes != 2 * sizeof(float))
+        return api->CreateStatus(ORT_FAIL, "fixture received the wrong stream or external range");
     return NULL;
 }
 

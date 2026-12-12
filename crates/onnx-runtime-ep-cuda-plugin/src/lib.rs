@@ -845,6 +845,28 @@ pub unsafe extern "C" fn ReleaseEpFactory(
 // Re-export panic_to_fail_status for tests (mirrors the macro pattern).
 pub use onnx_runtime_ep_plugin::panic_to_fail_status;
 
+/// Metadata-only validation for a live stream from this plugin image.
+///
+/// # Safety
+/// `stream` must be the live invocation stream returned by this plugin image.
+#[cfg(feature = "cuda")]
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn nxrt_ep_validate_external_device_range_v1(
+    stream: *mut onnx_runtime_ep_plugin::onnx_genai_ort_sys::OrtSyncStreamImpl,
+    address: usize,
+    bytes: usize,
+) -> *mut onnx_runtime_ep_plugin::onnx_genai_ort_sys::OrtStatus {
+    match std::panic::catch_unwind(|| unsafe {
+        onnx_runtime_ep_plugin::device::validate_external_device_range(stream, address, bytes)
+    }) {
+        Ok(Ok(())) => std::ptr::null_mut(),
+        Ok(Err(error)) => panic_to_fail_status(&error),
+        Err(_) => panic_to_fail_status(
+            "CUDA external range validation panicked; recreate the plugin runtime",
+        ),
+    }
+}
+
 /// Construct one CUDA factory using the Native host's Device leases.
 ///
 /// # Safety
