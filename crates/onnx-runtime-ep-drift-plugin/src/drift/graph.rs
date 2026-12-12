@@ -1530,6 +1530,8 @@ fn compile_graph(
     let mut q8_qkv_gates: HashMap<NodeId, (Q8SplitGate, Q8KvPair, NodeId)> = HashMap::new();
     let mut q8_swiglu_routers: HashMap<NodeId, (Q8SwiGluPair, [ProjectionPort; 2])> =
         HashMap::new();
+    let mut fused_grouped_shared_downs: HashMap<NodeId, (Q8ScalarGate, usize)> = HashMap::new();
+    let mut wb_combined_block: HashMap<NodeId, ValueId> = HashMap::new();
     let mut rotary_rms_pairs: HashMap<
         NodeId,
         (
@@ -2013,9 +2015,152 @@ fn compile_graph(
                 }
             }
         }
+        // Fuse FFN `shared_expert down + scalar gate` (`q8_gated_projs`) directly
+        // into `expert_weighted_down` (`PackedGroupedMatMul` Q4_K down mixture) when
+        // both feed the same 4-input `DriftStreamWriteback` (`-40` dispatches,
+        // overlapping 44 MB shared_down with MoE down and dropping `second_block`).
+        if builder.supports_x_workgroup(96)? {
+            // Map each output produced by `q8_swiglu_routers` to its anchor position.
+            let mut anchor_pos_by_val: HashMap<ValueId, usize> = HashMap::new();
+            for (&anchor_id, (sw, [wide, gate])) in &q8_swiglu_routers {
+                if let Some(&pos) = order_pos.get(&anchor_id) {
+                    anchor_pos_by_val.insert(sw.output, pos);
+                    anchor_pos_by_val.insert(wide.output, pos);
+                    anchor_pos_by_val.insert(gate.output, pos);
+                }
+            }
+            let val_pos = |vid: ValueId| -> Option<usize> {
+                if let Some(&p) = anchor_pos_by_val.get(&vid) {
+                    return Some(p);
+                }
+                match graph.value(vid).producer {
+                    None => Some(0),
+                    Some(pid) => order_pos.get(&pid).copied(),
+                }
+            };
+            let mut matched_sd = Vec::new();
+            for &wb_id in &order {
+                let wb = graph.node(wb_id);
+                if wb.domain != onnx_runtime_ir::RUNTIME_DOMAIN
+                    || wb.op_type != super::stream_writeback::OP
+                    || wb.version != Some(1)
+                {
+                    continue;
+                }
+                let [Some(_orig), Some(b0), Some(_gates), Some(b1)] = wb.inputs.as_slice() else {
+                    continue;
+                };
+                for &(moe_val, sh_val) in &[(*b0, *b1), (*b1, *b0)] {
+                    let Some(sh_id) = graph.value(sh_val).producer else {
+                        continue;
+                    };
+                    let Some(sh_gated) = q8_gated_projs.get(&sh_id) else {
+                        continue;
+                    };
+                    if graph.outputs.contains(&sh_val) || graph.uses(sh_val).len() != 1 {
+                        continue;
+                    }
+                    // Unwrap optional private Reshape on MoE down mixture output.
+                    let pg_out = if let Some(pid) = graph.value(moe_val).producer
+                        && !graph.outputs.contains(&moe_val)
+                        && graph.uses(moe_val).len() == 1
+                        && graph.node(pid).is_default_domain()
+                        && graph.node(pid).op_type == "Reshape"
+                        && graph.node(pid).overload.is_empty()
+                        && !graph.node(pid).has_runtime_artifact()
+                        && let [Some(src), Some(sh)] = graph.node(pid).inputs.as_slice()
+                        && graph.is_constant_initializer(*sh)
+                    {
+                        *src
+                    } else {
+                        moe_val
+                    };
+                    if graph.outputs.contains(&pg_out) || graph.uses(pg_out).len() != 1 {
+                        continue;
+                    }
+                    let Some(pg_id) = graph.value(pg_out).producer else {
+                        continue;
+                    };
+                    let Some(&pg_pos) = order_pos.get(&pg_id) else {
+                        continue;
+                    };
+                    if skipped_views.contains(&pg_id)
+                        || fused_grouped_shared_downs.contains_key(&pg_id)
+                    {
+                        continue;
+                    }
+                    let pg = graph.node(pg_id);
+                    if !crate::packed_grouped::accepts_graph(pg) || pg.inputs.len() != 6 {
+                        continue;
+                    }
+                    let Ok(act_shape) = logical_shape(graph, pg.inputs[0].unwrap()) else {
+                        continue;
+                    };
+                    let Ok(out_shape) = logical_shape(graph, pg_out) else {
+                        continue;
+                    };
+                    if act_shape.first().copied() != Some(1) {
+                        continue;
+                    }
+                    let Some(&width) = out_shape.last() else {
+                        continue;
+                    };
+                    let Ok(sh_in_shape) = logical_shape(graph, sh_gated.activation) else {
+                        continue;
+                    };
+                    let Ok(sh_out_shape) = logical_shape(graph, sh_gated.output) else {
+                        continue;
+                    };
+                    let Some((&sh_k, sh_in_p)) = sh_in_shape.split_last() else {
+                        continue;
+                    };
+                    if sh_out_shape.last().copied() != Some(width)
+                        || onnx_runtime_ir::checked_numel(sh_in_p) != Some(1)
+                        || sh_k == 0
+                        || !sh_k.is_multiple_of(32)
+                    {
+                        continue;
+                    }
+                    // Verify down bank is Q4_K and selections <= 8 and all shared inputs are ready before pg_id.
+                    let Ok(down_meta) = onnx_runtime_ir::dequantize_packed::Metadata::from_node(pg)
+                    else {
+                        continue;
+                    };
+                    if down_meta.format() != onnx_runtime_ir::dequantize_packed::Format::Q4K {
+                        continue;
+                    }
+                    if pg.attr("down_format").and_then(|v| v.as_str())
+                        != Some(onnx_runtime_ir::dequantize_packed::Format::Q4K.name())
+                    {
+                        continue;
+                    }
+                    let Some(sel) = pg.attr("mixture_selections").and_then(|v| v.as_int()) else {
+                        continue;
+                    };
+                    if !(1..=8).contains(&sel) {
+                        continue;
+                    }
+                    if val_pos(sh_gated.activation).is_none_or(|p| p >= pg_pos)
+                        || val_pos(sh_gated.weights).is_none_or(|p| p >= pg_pos)
+                        || val_pos(sh_gated.gate_scalar).is_none_or(|p| p >= pg_pos)
+                    {
+                        continue;
+                    }
+                    matched_sd.push((wb_id, pg_id, sh_id, moe_val, sh_k));
+                    break;
+                }
+            }
+            for (wb_id, pg_id, sh_id, moe_val, sh_k) in matched_sd {
+                if let Some(sh_gated) = q8_gated_projs.remove(&sh_id) {
+                    skipped_views.insert(sh_id);
+                    fused_grouped_shared_downs.insert(pg_id, (sh_gated, sh_k));
+                    wb_combined_block.insert(wb_id, moe_val);
+                }
+            }
+        }
         if graph_timer().is_some() {
             eprintln!(
-                "drift-q8-fusions swiglu={} scalar_gated={} split_gate={} kv_pair={} qkv_gate={} swiglu_router={} rotary_pair={} input_gated={} q8_half_pair={} la_gated_rms={}",
+                "drift-q8-fusions swiglu={} scalar_gated={} split_gate={} kv_pair={} qkv_gate={} swiglu_router={} rotary_pair={} input_gated={} q8_half_pair={} la_gated_rms={} grouped_shared_down={}",
                 q8_swiglu_pairs.len(),
                 q8_gated_projs.len(),
                 q8_split_gates.len(),
@@ -2026,6 +2171,7 @@ fn compile_graph(
                 q8_input_gated_projs.len(),
                 q8_half_pairs.len(),
                 fused_la_gated_rms.len(),
+                fused_grouped_shared_downs.len(),
             );
         }
     }
@@ -2310,7 +2456,8 @@ fn compile_graph(
         }
         let wb_gate_fusion = fused_writeback_gates.remove(&id);
         let wb_rms_fusion = fused_wb_rms.remove(&id);
-        if wb_gate_fusion.is_some() || wb_rms_fusion.is_some() {
+        let wb_combined = wb_combined_block.remove(&id);
+        if wb_gate_fusion.is_some() || wb_rms_fusion.is_some() || wb_combined.is_some() {
             let output = node
                 .outputs
                 .first()
@@ -2330,12 +2477,27 @@ fn compile_graph(
                 &mut values,
                 node.inputs[0].expect("stream writeback original"),
             )?;
-            let block = bind_value(
-                graph,
-                &mut builder,
-                &mut values,
-                node.inputs[1].expect("stream writeback block"),
-            )?;
+            let (block, second_block) = if let Some(combined_id) = wb_combined {
+                (
+                    bind_value(graph, &mut builder, &mut values, combined_id)?,
+                    None,
+                )
+            } else {
+                let block = bind_value(
+                    graph,
+                    &mut builder,
+                    &mut values,
+                    node.inputs[1].expect("stream writeback block"),
+                )?;
+                let second_block = node
+                    .inputs
+                    .get(3)
+                    .copied()
+                    .flatten()
+                    .map(|id| bind_value(graph, &mut builder, &mut values, id))
+                    .transpose()?;
+                (block, second_block)
+            };
             let (gates, gate_slice_opt) = match wb_gate_fusion {
                 Some((gate_src, gate_slice, divisor_bits, multiplier_bits)) => (
                     bind_value(graph, &mut builder, &mut values, gate_src)?,
@@ -2351,13 +2513,6 @@ fn compile_graph(
                     None,
                 ),
             };
-            let second_block = node
-                .inputs
-                .get(3)
-                .copied()
-                .flatten()
-                .map(|id| bind_value(graph, &mut builder, &mut values, id))
-                .transpose()?;
             if let Some(rms) = wb_rms_fusion {
                 let norm_node = graph.node(rms.norm);
                 let rank = logical_shape(graph, norm_node.inputs[0].unwrap())?.len();
@@ -3840,6 +3995,25 @@ MAIN_FUNCTION($0) {{
                 .zip(&shapes)
                 .map(|(&id, shape)| TensorMetadata::new(graph.value(id).dtype, shape, true))
                 .collect::<Vec<_>>();
+            let shared_down_vals = fused_grouped_shared_downs
+                .remove(&id)
+                .map(|(sh, sh_k)| {
+                    Ok::<_, onnx_runtime_ep_api::EpError>((
+                        bind_value(graph, &mut builder, &mut values, sh.activation)?,
+                        bind_value(graph, &mut builder, &mut values, sh.weights)?,
+                        bind_value(graph, &mut builder, &mut values, sh.gate_scalar)?,
+                        sh_k,
+                    ))
+                })
+                .transpose()?;
+            let shared_down = shared_down_vals.as_ref().map(|(sx, sw, sg, sh_k)| {
+                crate::packed_grouped::FusedSharedDown {
+                    x: sx,
+                    weights: sw,
+                    gate_scalar: sg,
+                    k: *sh_k,
+                }
+            });
             let (value, status) = crate::packed_grouped::emit_graph(
                 &mut builder,
                 node,
@@ -3849,6 +4023,7 @@ MAIN_FUNCTION($0) {{
                 expected,
                 subgroup,
                 ids.get(2).and_then(|id| topk_index_limits.get(id)).copied(),
+                shared_down,
             )
             .map_err(|error| unsupported(node, error))?;
             failed.extend(status);
