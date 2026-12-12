@@ -79,6 +79,7 @@ pub struct NativeCpuEngineWorkerFactory {
 
 #[derive(PartialEq, Eq)]
 enum NativeCpuWorkerProfile {
+    #[cfg(feature = "native-backend")]
     Decoder,
     #[cfg(feature = "native-backend")]
     PortableWorkflow([u8; 32]),
