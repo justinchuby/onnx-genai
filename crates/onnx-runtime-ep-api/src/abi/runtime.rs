@@ -420,6 +420,37 @@ pub struct PluginCompiledKernel {
 }
 
 impl PluginCompiledKernel {
+    /// Check that a Session can prepare a single-input external invocation.
+    #[doc(hidden)]
+    pub fn require_external_device_invocation(&self) -> Result<()> {
+        self.require_stateless_semantic_inventory()?;
+        let contract = self.shared.device_contract.as_ref().ok_or_else(|| {
+            super::device::kernel_error("external producer requires an opted-in Device plan")
+        })?;
+        if contract.input_count() != 1 || contract.output_count() != 1 {
+            return Err(super::device::kernel_error(
+                "external producer requires exactly one compiled input and output",
+            ));
+        }
+        Ok(())
+    }
+
+    /// Submit one external input on this stateless Device kernel's exact stream.
+    ///
+    /// # Safety
+    /// The producer must keep its allocation and deleter image in the callback
+    /// owner, order its accesses on the supplied stream, and return immutable,
+    /// nonaliasing storage of the compiled input's shape, alignment and dtype.
+    #[doc(hidden)]
+    pub unsafe fn execute_external_to_device(
+        &self,
+        producer: Box<dyn FnMut(usize) -> Result<usize>>,
+    ) -> Result<super::PluginDeviceTensor> {
+        self.require_external_device_invocation()?;
+        let contract = self.shared.device_contract.as_ref().expect("checked Device plan");
+        super::device::execute_external_to_device(&self.shared, contract, producer)
+    }
+
     /// Execute an opted-in, stream-aware Device kernel without output readback.
     /// Resident inputs are read-only and must come from this exact compiled
     /// runtime. The caller keeps its handles. A successful result is returned

@@ -598,8 +598,11 @@ before calling the producer, releases its transaction mutex during acquisition,
 and rejects nested submissions that would reuse the reserved stream. The producer is responsible for
 ordering its writes and retains its backing and deleter image until the
 invocation fences. An acquisition error still fences; if completion cannot be
-proved, the submission quarantines the producer and stream. No Python import
-path uses this extension.
+proved, the submission quarantines the producer and stream.
+Rust callers can opt in through `InferenceSession::prepare_external_device_invocation`
+for a named input of a trusted, stateless Device partition covering a complete
+one-input, one-output session. The returned plan retains the compiled runtime
+and can run outside the Session lock. No Python import path uses this extension.
 
 ## Present empty tensor storage
 

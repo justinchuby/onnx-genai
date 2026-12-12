@@ -125,6 +125,45 @@ struct PluginArtifact {
     provider: Arc<PluginIdentity>,
     shape_graph: Arc<Graph>,
 }
+
+/// Immutable execution authority for a one-input, one-output trusted Device session.
+pub struct ExternalDeviceInvocation {
+    kernel: PluginCompiledKernel,
+}
+
+impl ExternalDeviceInvocation {
+    /// Acquire the input on the invocation stream and return its completed resident output.
+    /// Call without holding a Session mutex or another lock the producer may reenter.
+    ///
+    /// # Safety
+    /// The producer must order all writes on the supplied native stream and return
+    /// a correctly typed and aligned, immutable, nonaliasing view matching the
+    /// named input. The callback must own the backing and deleter code image
+    /// through retirement, including when acquisition returns an error.
+    pub unsafe fn run(
+        &self,
+        producer: impl FnMut(usize) -> onnx_runtime_ep_api::Result<usize> + 'static,
+    ) -> crate::Result<onnx_runtime_ep_api::abi::PluginDeviceTensor> {
+        Ok(unsafe { self.kernel.execute_external_to_device(Box::new(producer)) }?)
+    }
+}
+
+pub(crate) fn external_device_invocation(graph: &Graph) -> crate::Result<ExternalDeviceInvocation> {
+    if let ([input], [output], 1) = (&graph.inputs[..], &graph.outputs[..], graph.nodes.len())
+        && let Some(node) = graph.nodes.values().next()
+        && node.inputs == [Some(*input)]
+        && node.outputs == [Some(*output)]
+        && let Some(artifact) = node.runtime_artifact::<PluginArtifact>()
+    {
+        artifact.kernel.require_external_device_invocation()?;
+        return Ok(ExternalDeviceInvocation {
+            kernel: artifact.kernel.clone(),
+        });
+    }
+    Err(crate::SessionError::Internal(
+        "external Device invocation requires one trusted, stateless plugin partition covering the entire one-input, one-output session".into(),
+    ))
+}
 /// Read-only source graph retained by an actual compiled plugin partition.
 ///
 /// Used for metadata replay and partition diagnostics. This is bound to the
@@ -1431,9 +1470,8 @@ mod domain_tests {
             let x = graph.create_named_value("x", DataType::Float32, static_shape([extent]));
             let y = graph.create_named_value("y", DataType::Float32, static_shape([extent]));
             let z = graph.create_named_value("z", DataType::Float32, static_shape([extent]));
-            graph.inputs = vec![x];
-            graph.outputs = vec![z];
-            graph.value_mut(z).is_graph_output = true;
+            graph.add_input(x);
+            graph.add_output(z);
             graph.insert_node(Node::new(NodeId(0), "Relu", vec![Some(x)], vec![y]));
             graph.insert_node(Node::new(NodeId(1), "Relu", vec![Some(y)], vec![z]));
             graph
@@ -1581,12 +1619,29 @@ mod domain_tests {
         };
         let mut session = build_session(weighted, "initializer").unwrap();
         assert_eq!(session.device_id(), DeviceId::cpu());
+        assert!(session.prepare_external_device_invocation("x").is_err());
         let x = crate::Tensor::from_f32(&[1], &[5.]).unwrap();
         let y = crate::Tensor::from_f32(&[1], &[2.]).unwrap();
         let outputs = session.run(&[("x", &x), ("y", &y)]).unwrap();
         assert_eq!(outputs[0].device(), DeviceId::cpu());
         assert_eq!(outputs[0].to_vec_f32(), vec![9.]);
         drop(session);
+
+        let session = Arc::new(std::sync::Mutex::new(build_session(valid.clone(), "whole").unwrap()));
+        let plan = {
+            let locked = session.lock().unwrap();
+            assert!(locked.prepare_external_device_invocation("missing").is_err());
+            locked.prepare_external_device_invocation("x").unwrap()
+        };
+        let payload = Box::new([5.0_f32, 2.0]);
+        unsafe {
+            plan.run(move |stream| {
+                assert_ne!(stream, 0);
+                assert!(session.try_lock().is_ok(), "producer must run outside the Session lock");
+                Ok(payload.as_ptr() as usize)
+            })
+        }
+        .unwrap();
 
         let error = build_session(valid, "partial").err().unwrap().to_string();
         assert!(

@@ -59,7 +59,7 @@ pub use onnx_runtime_loader::{
     EpContextDumpConfig, EpContextPartition, Model as EncoderModel, ModelMetadata,
 };
 pub use plugin_provider::{
-    PluginExecutionProvider, is_plugin_fused_node, plugin_host_kv_tail_rows,
+    ExternalDeviceInvocation, PluginExecutionProvider, is_plugin_fused_node, plugin_host_kv_tail_rows,
     plugin_host_retained_kv_tail_rows, plugin_shape_graph, plugin_supports_host_alias,
 };
 #[cfg(feature = "staged-kv-tail-test-probe")]
@@ -2700,6 +2700,15 @@ impl InferenceSession {
     /// choose the subgraphs it claims.
     pub fn graph(&self) -> &onnx_runtime_ir::Graph {
         self.exec.graph()
+    }
+
+    /// Prepare an independent invocation for a named input of a trusted Device
+    /// session. Release the Session lock before running the returned plan.
+    pub fn prepare_external_device_invocation(&self, input: &str) -> Result<ExternalDeviceInvocation> {
+        if !self.inputs.iter().any(|meta| meta.name == input) {
+            return Err(SessionError::InputNotFound { name: input.into() });
+        }
+        plugin_provider::external_device_invocation(self.graph())
     }
 
     /// Executor ownership identity used by provider lifecycle diagnostics.

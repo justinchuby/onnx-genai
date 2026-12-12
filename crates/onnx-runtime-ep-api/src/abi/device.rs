@@ -606,6 +606,10 @@ pub(super) struct Partition {
 }
 
 impl Partition {
+    pub(super) fn input_count(&self) -> usize {
+        self.inputs.len()
+    }
+
     pub(super) fn output_count(&self) -> usize {
         self.outputs.len()
     }
@@ -1017,7 +1021,6 @@ enum SubmissionInput<'a> {
     // The closure owns the producer and its code image before acquisition.
     // It must order producer work on the given stream and return the address
     // of a stable, nonaliasing view matching the compiled input spec.
-    #[allow(dead_code)] // No public producer adapter yet.
     External(Box<dyn FnMut(usize) -> Result<usize>>),
 }
 
@@ -1313,6 +1316,23 @@ pub(super) fn execute_to_device(
             ))),
         })
         .collect::<Result<_>>()?;
+    submit_resident(shared, contract, inputs)
+}
+
+pub(super) fn execute_external_to_device(
+    shared: &Arc<PluginKernelShared>,
+    contract: &Partition,
+    producer: Box<dyn FnMut(usize) -> Result<usize>>,
+) -> Result<PluginDeviceTensor> {
+    submit_resident(shared, contract, vec![SubmissionInput::External(producer)])
+        .map(|mut outputs| outputs.pop().expect("one compiled output"))
+}
+
+fn submit_resident(
+    shared: &Arc<PluginKernelShared>,
+    contract: &Partition,
+    inputs: Vec<SubmissionInput<'_>>,
+) -> Result<Vec<PluginDeviceTensor>> {
     submit(
         shared,
         contract,

@@ -32,6 +32,21 @@ static OrtStatus *create_state(OrtNodeComputeInfo *info, OrtNodeComputeContext *
 }
 
 static OrtStatus *compute(OrtNodeComputeInfo *info, void *state, OrtKernelContext *context) {
+    if (mode == 1) {
+        const OrtValue *input;
+        const void *src;
+        OrtValue *output;
+        void *dst;
+        int64_t shape[] = {2};
+        CHECK(api->KernelContext_GetInput(context, 0, &input));
+        CHECK(api->GetTensorData(input, &src));
+        CHECK(api->KernelContext_GetOutput(context, 0, shape, 1, &output));
+        CHECK(api->GetTensorMutableData(output, &dst));
+        if (((const float *)src)[0] != 5.0f || ((const float *)src)[1] != 2.0f)
+            return api->CreateStatus(ORT_FAIL, "fixture expected external input payload");
+        memcpy(dst, src, sizeof(float) * 2);
+        return NULL;
+    }
     if (mode == 3) {
         size_t count;
         const OrtValue *a, *b;
@@ -224,6 +239,28 @@ static OrtStatus *create_transfer(OrtEpFactory *factory, OrtDataTransferImpl **o
     return NULL;
 }
 
+static bool stream_aware(const OrtEpFactory *factory) { return mode == 1; }
+static void release_stream(OrtSyncStreamImpl *stream) { free(stream); }
+static void *stream_handle(OrtSyncStreamImpl *stream) { return stream; }
+static OrtStatus *flush(OrtSyncStreamImpl *stream) { return NULL; }
+static OrtStatus *create_stream(OrtEpFactory *factory, const OrtMemoryDevice *device,
+                               const OrtKeyValuePairs *options, OrtSyncStreamImpl **out) {
+    OrtSyncStreamImpl *stream = malloc(sizeof(*stream));
+    if (!stream)
+        return api->CreateStatus(ORT_FAIL, "fixture could not allocate stream");
+    *stream = (OrtSyncStreamImpl){.ort_version_supported = ORT_API_VERSION,
+        .Release = release_stream, .GetHandle = stream_handle, .Flush = flush};
+    *out = stream;
+    return NULL;
+}
+
+OrtStatus *nxrt_ep_validate_external_device_range_v1(
+    OrtSyncStreamImpl *stream, uintptr_t address, size_t bytes) {
+    if (!stream || stream->GetHandle != stream_handle || !address || bytes != 2 * sizeof(float))
+        return api->CreateStatus(ORT_FAIL, "fixture received the wrong stream or external range");
+    return NULL;
+}
+
 OrtStatus *CreateEpFactories(const char *name, const OrtApiBase *base,
                              const OrtLogger *logger, OrtEpFactory **out,
                              size_t capacity, size_t *count) {
@@ -235,6 +272,8 @@ OrtStatus *CreateEpFactories(const char *name, const OrtApiBase *base,
         .CreateAllocator = create_allocator,
         .ReleaseAllocator = release_allocator,
         .CreateDataTransfer = create_transfer,
+        .IsStreamAware = stream_aware,
+        .CreateSyncStreamForDevice = create_stream,
     };
     api = base->GetApi(ORT_API_VERSION);
     mode = name && !strcmp(name, "whole") ? 1 : name && !strcmp(name, "partial") ? 2 :
