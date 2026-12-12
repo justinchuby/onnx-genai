@@ -113,12 +113,15 @@ fn input<'a>(dtype: DataType, shape: &'a [usize], bytes: &'a [u8]) -> HostTensor
     HostTensorRef::new(dtype, shape, bytes).unwrap()
 }
 
-fn run(
+const PAIRS: &[(&str, &str)] = &[("past_k", "present_k"), ("past_v", "present_v")];
+
+fn run_with_pairs(
     session: &mut crate::InferenceSession,
     history: &[Vec<u8>; 2],
     base: usize,
     values: &[f32],
     bindings: &mut [DeviceIoBinding],
+    pairs: Option<&[(&str, &str)]>,
 ) -> crate::Result<DeviceBindingOutputs> {
     let rows = values.len();
     let keys = half_rows(rows, |h, r| h as f32 + values[r]);
@@ -150,7 +153,26 @@ fn run(
         ("q", input(DataType::Float32, &ts, &query)),
         ("mask", input(DataType::Bool, &ms, &mask)),
     ];
-    session.run_host_inputs_with_device_bindings(&inputs, bindings)
+    if let Some(pairs) = pairs {
+        session.run_host_inputs_with_caller_sized_kv_tails_for_test(
+            &inputs,
+            bindings,
+            pairs,
+            "positions",
+        )
+    } else {
+        session.run_host_inputs_with_device_bindings(&inputs, bindings)
+    }
+}
+
+fn run(
+    session: &mut crate::InferenceSession,
+    history: &[Vec<u8>; 2],
+    base: usize,
+    values: &[f32],
+    bindings: &mut [DeviceIoBinding],
+) -> crate::Result<DeviceBindingOutputs> {
+    run_with_pairs(session, history, base, values, bindings, None)
 }
 
 #[test]
@@ -250,9 +272,6 @@ fn mlx_staged_kv_tail_through_native() {
         }
         session
     };
-    let caller_sized = build(true, false);
-    drop(caller_sized);
-    let mut session = build(true, true);
     let bind_outputs = |session: &crate::InferenceSession, rows| {
         ["present_k", "present_v"].map(|name| {
             let shape = vec![1, HEADS, rows, WIDTH];
@@ -268,76 +287,144 @@ fn mlx_staged_kv_tail_through_native() {
         half_rows(CAPACITY, |h, r| (h * 8 + r) as f32),
         half_rows(CAPACITY, |h, r| (h * 16 + r) as f32),
     ];
-    let mut buffers = bind_outputs(&session, 2);
-    let staged = run(&mut session, &history, 2, &[3., 5.], &mut buffers).unwrap();
-    assert!(staged[0].is_none() && staged[1].is_none());
-    let tail = buffers.each_mut().map(|b| b.read_bytes().unwrap());
-    assert_eq!(tail[0], half_rows(2, |h, r| h as f32 + [3., 5.][r]));
-    assert_eq!(tail[1], half_rows(2, |h, r| (h * 8) as f32 + [3., 5.][r]));
-    let draft_logits = staged[2].as_ref().unwrap();
-    assert_eq!(
-        draft_logits.to_vec_f32(),
-        [1.0, 1.0, 11.0, 13.0]
-            .into_iter()
-            .flat_map(|value| std::iter::repeat_n(value, WIDTH))
-            .collect::<Vec<_>>()
-    );
-    let mut dense = bind_outputs(&session, CAPACITY);
-    let full = run(&mut session, &history, 2, &[3., 5.], &mut dense).unwrap();
-    assert_eq!(
-        draft_logits.as_bytes(),
-        full[2].as_ref().unwrap().as_bytes()
-    );
-    let first = run(&mut session, &history, 2, &[3.], &mut []).unwrap();
-    for h in 0..HEADS {
-        let row = WIDTH * 4;
-        assert_eq!(
-            &draft_logits.as_bytes()[h * 2 * row..h * 2 * row + row],
-            &first[2].as_ref().unwrap().as_bytes()[h * row..(h + 1) * row]
-        );
-    }
-    for accepted in [0, 1] {
-        let mut committed = history.clone();
-        for state in 0..2 {
-            for h in 0..HEADS {
-                let row = WIDTH * 2;
-                let dst = (h * CAPACITY + 2) * row;
-                let src = h * 2 * row;
-                committed[state][dst..dst + accepted * row]
-                    .copy_from_slice(&tail[state][src..src + accepted * row]);
+    for kernel_sized in [true, false] {
+        let pairs = (!kernel_sized).then_some(PAIRS);
+        let mut session = build(true, kernel_sized);
+        let mut buffers = bind_outputs(&session, 2);
+        if !kernel_sized {
+            let error = run(&mut session, &history, 2, &[3., 5.], &mut buffers).unwrap_err();
+            assert!(error.to_string().contains("present_"), "{error}");
+            for invalid in [&PAIRS[..1], &[("past_k", "present_v"), PAIRS[1]][..]] {
+                run_with_pairs(
+                    &mut session,
+                    &history,
+                    2,
+                    &[3., 5.],
+                    &mut buffers,
+                    Some(invalid),
+                )
+                .unwrap_err();
+                for out in &mut buffers {
+                    assert_eq!(out.read_bytes().unwrap(), vec![0xa5; HEADS * 2 * WIDTH * 2]);
+                }
+            }
+            let [compact_k, _] = bind_outputs(&session, 2);
+            let [_, full_v] = bind_outputs(&session, CAPACITY);
+            let mut mixed = [compact_k, full_v];
+            let error = run_with_pairs(
+                &mut session,
+                &history,
+                2,
+                &[3., 5.],
+                &mut mixed,
+                Some(&PAIRS[..1]),
+            )
+            .unwrap_err();
+            assert!(error.to_string().contains("both FP16 K/V"), "{error}");
+            for (out, rows) in mixed.iter_mut().zip([2, CAPACITY]) {
+                assert_eq!(
+                    out.read_bytes().unwrap(),
+                    vec![0xa5; HEADS * rows * WIDTH * 2]
+                );
+            }
+            let error = run_with_pairs(
+                &mut session,
+                &history,
+                CAPACITY - 1,
+                &[3., 5.],
+                &mut buffers,
+                pairs,
+            )
+            .unwrap_err();
+            assert!(error.to_string().contains("within capacity"), "{error}");
+            for out in &mut buffers {
+                assert_eq!(out.read_bytes().unwrap(), vec![0xa5; HEADS * 2 * WIDTH * 2]);
+            }
+            let shape = vec![1, HEADS, 1, WIDTH];
+            let logits = session
+                .allocate_device_output_binding("logits", DataType::Float32, shape.clone(), shape)
+                .unwrap();
+            let mut bad = Vec::from(bind_outputs(&session, 2));
+            bad.push(logits);
+            let error =
+                run_with_pairs(&mut session, &history, 2, &[3., 5.], &mut bad, pairs).unwrap_err();
+            assert!(error.to_string().contains("logits"), "{error}");
+            for out in &mut bad[..2] {
+                assert_eq!(out.read_bytes().unwrap(), vec![0xa5; HEADS * 2 * WIDTH * 2]);
             }
         }
-        let replay = if accepted == 0 {
-            history.clone()
-        } else {
-            [0, 1].map(|i| first[i].as_ref().unwrap().as_bytes().to_vec())
-        };
-        assert_eq!(committed, replay);
-        let actual = run(&mut session, &committed, 2 + accepted, &[7.], &mut []).unwrap();
-        let expected = run(&mut session, &replay, 2 + accepted, &[7.], &mut []).unwrap();
+        let staged =
+            run_with_pairs(&mut session, &history, 2, &[3., 5.], &mut buffers, pairs).unwrap();
+        assert!(staged[0].is_none() && staged[1].is_none());
+        let tail = buffers.each_mut().map(|b| b.read_bytes().unwrap());
+        assert_eq!(tail[0], half_rows(2, |h, r| h as f32 + [3., 5.][r]));
+        assert_eq!(tail[1], half_rows(2, |h, r| (h * 8) as f32 + [3., 5.][r]));
+        let draft_logits = staged[2].as_ref().unwrap();
         assert_eq!(
-            actual[2].as_ref().unwrap().as_bytes(),
-            expected[2].as_ref().unwrap().as_bytes()
+            draft_logits.to_vec_f32(),
+            [1.0, 1.0, 11.0, 13.0]
+                .into_iter()
+                .flat_map(|value| std::iter::repeat_n(value, WIDTH))
+                .collect::<Vec<_>>()
+        );
+        let mut dense = bind_outputs(&session, CAPACITY);
+        let full = run(&mut session, &history, 2, &[3., 5.], &mut dense).unwrap();
+        assert_eq!(
+            draft_logits.as_bytes(),
+            full[2].as_ref().unwrap().as_bytes()
+        );
+        let first = run(&mut session, &history, 2, &[3.], &mut []).unwrap();
+        for h in 0..HEADS {
+            let row = WIDTH * 4;
+            assert_eq!(
+                &draft_logits.as_bytes()[h * 2 * row..h * 2 * row + row],
+                &first[2].as_ref().unwrap().as_bytes()[h * row..(h + 1) * row]
+            );
+        }
+        for accepted in [0, 1] {
+            let mut committed = history.clone();
+            for state in 0..2 {
+                for h in 0..HEADS {
+                    let row = WIDTH * 2;
+                    let dst = (h * CAPACITY + 2) * row;
+                    let src = h * 2 * row;
+                    committed[state][dst..dst + accepted * row]
+                        .copy_from_slice(&tail[state][src..src + accepted * row]);
+                }
+            }
+            let replay = if accepted == 0 {
+                history.clone()
+            } else {
+                [0, 1].map(|i| first[i].as_ref().unwrap().as_bytes().to_vec())
+            };
+            assert_eq!(committed, replay);
+            let actual = run(&mut session, &committed, 2 + accepted, &[7.], &mut []).unwrap();
+            let expected = run(&mut session, &replay, 2 + accepted, &[7.], &mut []).unwrap();
+            assert_eq!(
+                actual[2].as_ref().unwrap().as_bytes(),
+                expected[2].as_ref().unwrap().as_bytes()
+            );
+        }
+
+        let mut denied = build(false, kernel_sized);
+        let mut buffers = bind_outputs(&denied, 2);
+        let error =
+            run_with_pairs(&mut denied, &history, 2, &[3., 5.], &mut buffers, pairs).unwrap_err();
+        assert!(error.to_string().contains("StepWorkspace"), "{error}");
+        for out in &mut buffers {
+            assert_eq!(out.read_bytes().unwrap(), vec![0xa5; HEADS * 2 * WIDTH * 2]);
+        }
+        drop(denied);
+        drop(session);
+        let events: Vec<serde_json::Value> =
+            serde_json::from_slice(&std::fs::read(&trace).unwrap()).unwrap();
+        assert_eq!(
+            events
+                .iter()
+                .filter(|e| e["name"] == "mlx.test_staged_kv_tail_publication")
+                .count(),
+            if kernel_sized { 1 } else { 2 },
+            "exactly one compact Compute per allocation protocol may publish"
         );
     }
-
-    let mut denied = build(false, true);
-    let mut buffers = bind_outputs(&denied, 2);
-    let error = run(&mut denied, &history, 2, &[3., 5.], &mut buffers).unwrap_err();
-    assert!(error.to_string().contains("StepWorkspace"), "{error}");
-    for out in &mut buffers {
-        assert_eq!(out.read_bytes().unwrap(), vec![0xa5; HEADS * 2 * WIDTH * 2]);
-    }
-    drop(denied);
-    drop(session);
-    let events: Vec<serde_json::Value> =
-        serde_json::from_slice(&std::fs::read(trace).unwrap()).unwrap();
-    assert_eq!(
-        events
-            .iter()
-            .filter(|e| e["name"] == "mlx.test_staged_kv_tail_publication")
-            .count(),
-        1,
-        "exactly one real compact Compute may publish"
-    );
 }

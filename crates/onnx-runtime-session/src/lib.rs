@@ -2017,6 +2017,22 @@ impl InferenceSession {
             .run_scoped_host_inputs_with_device_bindings(inputs, bindings)
     }
 
+    /// Evidence-only synchronous run with exact draft-shaped loans for named,
+    /// certified terminal K/V outputs on caller-sized plugin partitions. Other
+    /// outputs retain the ordinary caller-sized shape and allocation contract.
+    #[cfg(feature = "staged-kv-tail-test-probe")]
+    #[doc(hidden)]
+    pub fn run_host_inputs_with_caller_sized_kv_tails_for_test(
+        &mut self,
+        inputs: &[(&str, HostTensorRef<'_>)],
+        bindings: &mut [DeviceIoBinding],
+        pairs: &[(&str, &str)],
+        positions: &str,
+    ) -> Result<DeviceBindingOutputs> {
+        self.exec
+            .run_with_caller_sized_kv_tails_for_test(inputs, bindings, pairs, positions)
+    }
+
     /// Arm production BlockQuantizedMoE traffic before capture and hold
     /// exclusive session ownership through all observed phases.
     pub fn observe_block_quantized_moe_traffic(

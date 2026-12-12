@@ -172,6 +172,18 @@ pub fn plugin_uses_kernel_sized_outputs_for_test(node: &Node) -> Option<bool> {
     )
 }
 
+#[cfg(feature = "staged-kv-tail-test-probe")]
+pub(crate) fn plugin_staged_caller_sized_kv_tail_rows_for_test(
+    node: &Node,
+    input: &str,
+    output: &str,
+    positions: &str,
+) -> Option<u32> {
+    node.runtime_artifact::<PluginArtifact>()?
+        .kernel
+        .staged_caller_sized_kv_tail_rows_for_test(input, output, positions)
+}
+
 fn require_provider_identity(
     actual: &Arc<PluginIdentity>,
     expected: &Arc<PluginIdentity>,
