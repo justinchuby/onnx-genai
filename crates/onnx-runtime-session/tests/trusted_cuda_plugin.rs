@@ -6,29 +6,37 @@ use onnx_runtime_ep_cpu::CpuExecutionProvider;
 use onnx_runtime_ir::{DataType, Graph, Node, NodeId, static_shape};
 use onnx_runtime_session::{InferenceSession, PluginExecutionProvider, Tensor};
 
+fn cuda_plugin_path() -> Result<PathBuf, Box<dyn std::error::Error>> {
+    Ok(std::env::var_os("NXRT_CUDA_PLUGIN_PATH")
+        .map(PathBuf::from)
+        .ok_or("set NXRT_CUDA_PLUGIN_PATH to the separately built CUDA-enabled plugin cdylib")?
+        .canonicalize()?)
+}
+
+fn relu_graph(extent: usize) -> Graph {
+    let mut graph = Graph::new();
+    graph.opset_imports.insert(String::new(), 13);
+    let input = graph.create_named_value("x", DataType::Float32, static_shape([extent]));
+    let output = graph.create_named_value("y", DataType::Float32, static_shape([extent]));
+    graph.add_input(input);
+    graph.add_output(output);
+    graph.insert_node(Node::new(
+        NodeId(0),
+        "Relu",
+        vec![Some(input)],
+        vec![output],
+    ));
+    graph
+}
+
 #[test]
 #[ignore = "requires an NVIDIA GPU and a separately built CUDA cdylib; set NXRT_CUDA_PLUGIN_PATH"]
 fn trusted_cuda_plugin_executes_without_cpu_fallback() -> Result<(), Box<dyn std::error::Error>> {
-    let library = std::env::var_os("NXRT_CUDA_PLUGIN_PATH")
-        .map(PathBuf::from)
-        .ok_or("set NXRT_CUDA_PLUGIN_PATH to the separately built CUDA-enabled plugin cdylib")?
-        .canonicalize()?;
+    let library = cuda_plugin_path()?;
     let cpu = Arc::new(CpuExecutionProvider::initialized_with_resources(
         Default::default(),
     )?);
     let build = |library, extent| {
-        let mut graph = Graph::new();
-        graph.opset_imports.insert(String::new(), 13);
-        let input = graph.create_named_value("x", DataType::Float32, static_shape([extent]));
-        let output = graph.create_named_value("y", DataType::Float32, static_shape([extent]));
-        graph.add_input(input);
-        graph.add_output(output);
-        graph.insert_node(Node::new(
-            NodeId(0),
-            "Relu",
-            vec![Some(input)],
-            vec![output],
-        ));
         // SAFETY: the runner supplies a trusted CUDA plugin whose stream work
         // completes before synchronous readback returns the staged output.
         let plugin = unsafe {
@@ -44,7 +52,7 @@ fn trusted_cuda_plugin_executes_without_cpu_fallback() -> Result<(), Box<dyn std
         }
         .expect("configure the trusted CUDA Device profile");
         InferenceSession::builder()
-            .model_graph(graph, Default::default())
+            .model_graph(relu_graph(extent), Default::default())
             .execution_provider(Arc::new(plugin))
             .fallback_execution_provider(cpu.clone())
             .option("optimization", "none")
@@ -81,32 +89,22 @@ fn trusted_cuda_plugin_executes_without_cpu_fallback() -> Result<(), Box<dyn std
 fn trusted_cuda_plugin_reuses_resident_input() -> Result<(), Box<dyn std::error::Error>> {
     use onnx_runtime_ep_api::abi::{PluginDeviceInput, PluginExecutionPlan, PluginLibrary};
 
-    let path = std::env::var_os("NXRT_CUDA_PLUGIN_PATH")
-        .map(PathBuf::from)
-        .ok_or("set NXRT_CUDA_PLUGIN_PATH to the separately built CUDA-enabled plugin cdylib")?
-        .canonicalize()?;
+    let path = cuda_plugin_path()?;
     let cpu = Arc::new(CpuExecutionProvider::initialized_with_resources(
         Default::default(),
     )?);
-    let mut graph = Graph::new();
-    graph.opset_imports.insert(String::new(), 13);
-    let input = graph.create_named_value("x", DataType::Float32, static_shape([4]));
-    let output = graph.create_named_value("y", DataType::Float32, static_shape([4]));
-    graph.add_input(input);
-    graph.add_output(output);
-    graph.insert_node(Node::new(
-        NodeId(0),
-        "Relu",
-        vec![Some(input)],
-        vec![output],
-    ));
-
     // SAFETY: the runner supplies a trusted image whose CUDA work completes
     // on the invocation stream before Flush returns.
     let library = unsafe { PluginLibrary::open(&path)?.with_device_execution() }
         .with_empty_device_enumeration();
-    let (_, kernel) =
-        PluginExecutionPlan::compile_tensor_body(&graph, None, &library, None, "cuda:0", cpu)?;
+    let (_, kernel) = PluginExecutionPlan::compile_tensor_body(
+        &relu_graph(4),
+        None,
+        &library,
+        None,
+        "cuda:0",
+        cpu,
+    )?;
     let seed = [-3_f32, 2., -1., 5.].map(f32::to_ne_bytes).concat();
     let resident = kernel.execute_to_device(vec![PluginDeviceInput::Host(&seed)])?;
     let first = kernel.execute_to_device(vec![PluginDeviceInput::Resident(&resident)])?;
