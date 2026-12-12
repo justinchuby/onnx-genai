@@ -568,7 +568,7 @@ impl GemmKernel {
             && self.trans_b
             && self.alpha == 1.0
             && bias.is_none()
-            && k > 0
+            && k >= 32
             && output_elements == n
             && n > 0
             && matches!(&operation_plan.half, HalfExecution::Other)
@@ -664,6 +664,7 @@ impl GemmKernel {
             } else if m == 1
                 && !trans_a
                 && self.trans_b
+                && k >= 32
                 && inputs[0].dtype == DataType::Float32
                 && inputs[1].dtype == DataType::Float32
                 && inputs[0].is_contiguous()

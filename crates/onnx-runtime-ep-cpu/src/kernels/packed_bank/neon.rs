@@ -1135,9 +1135,58 @@ unsafe fn dot_4rows_nibble_sdot21(
     vaddq_s32(vaddq_s32(vshlq_n_s32::<14>(d2), vshlq_n_s32::<7>(d1)), d0)
 }
 
+/// Pure-NEON block-level decode of all 8 subblock `(scale, min)` byte planes
+/// across 4 Q4_K rows from 4 single `vld1q_u8(b + 4)` loads, avoiding 64
+/// scalar byte loads and 16 GP->NEON cross-domain transfers per block.
+#[inline]
+#[target_feature(enable = "neon")]
+unsafe fn decode_sm_block_4rows(
+    b0: *const u8,
+    b1: *const u8,
+    b2: *const u8,
+    b3: *const u8,
+) -> (uint8x16_t, uint8x16_t, uint8x16_t, uint8x16_t) {
+    unsafe {
+        let v0 = vld1q_u8(b0.add(4));
+        let v1 = vld1q_u8(b1.add(4));
+        let v2 = vld1q_u8(b2.add(4));
+        let v3 = vld1q_u8(b3.add(4));
+        let t01_lo = vzip1q_u8(v0, v1);
+        let t01_hi = vzip2q_u8(v0, v1);
+        let t23_lo = vzip1q_u8(v2, v3);
+        let t23_hi = vzip2q_u8(v2, v3);
+        let c0 = vreinterpretq_u8_u16(vzip1q_u16(
+            vreinterpretq_u16_u8(t01_lo),
+            vreinterpretq_u16_u8(t23_lo),
+        ));
+        let c1 = vreinterpretq_u8_u16(vzip2q_u16(
+            vreinterpretq_u16_u8(t01_lo),
+            vreinterpretq_u16_u8(t23_lo),
+        ));
+        let c2 = vreinterpretq_u8_u16(vzip1q_u16(
+            vreinterpretq_u16_u8(t01_hi),
+            vreinterpretq_u16_u8(t23_hi),
+        ));
+        let mask63 = vdupq_n_u8(63);
+        let mask15 = vdupq_n_u8(15);
+        let mask_top2 = vdupq_n_u8(0xc0);
+        let sc_lo4 = vandq_u8(c0, mask63);
+        let mn_lo4 = vandq_u8(c1, mask63);
+        let sc_hi4 = vorrq_u8(
+            vandq_u8(c2, mask15),
+            vshrq_n_u8::<2>(vandq_u8(c0, mask_top2)),
+        );
+        let mn_hi4 = vorrq_u8(
+            vshrq_n_u8::<4>(c2),
+            vshrq_n_u8::<2>(vandq_u8(c1, mask_top2)),
+        );
+        (sc_lo4, mn_lo4, sc_hi4, mn_hi4)
+    }
+}
+
 /// High-throughput zero-spill 4-row Q4_K projection using ARM64 `SDOT` on
 /// 21-bit radix-128 split activations (`~2.4e-7` precision, single `qs` load
-/// per pair, <=24 live NEON registers, 128-byte Apple Silicon prefetch).
+/// per pair, pure-NEON block-level scale decode, 128-byte Apple Silicon prefetch).
 #[target_feature(enable = "neon,fp16,dotprod")]
 pub(super) unsafe fn project_q4_k_sdot21_fp16(
     bank: &Bank<'_>,
@@ -1224,8 +1273,9 @@ pub(super) unsafe fn project_q4_k_sdot21_fp16(
                 let boff = block * 144;
                 let (b0, b1, b2, b3) = (r0.add(boff), r1.add(boff), r2.add(boff), r3.add(boff));
                 let (da, dma) = decode_f16_4rows(b0, b1, b2, b3);
+                let (sc_lo4, mn_lo4, sc_hi4, mn_hi4) = decode_sm_block_4rows(b0, b1, b2, b3);
                 macro_rules! run_pair4_sdot21 {
-                    ($pair:literal, $hi:literal) => {{
+                    ($pair:literal, $sc_u16:expr, $mn_u16:expr) => {{
                         let qs_off = 16 + $pair * 32;
                         let sb_lo = block * 8 + $pair * 2;
                         let sb_hi = sb_lo + 1;
@@ -1249,8 +1299,8 @@ pub(super) unsafe fn project_q4_k_sdot21_fp16(
                         let a0_1 = vld1q_s8(x_q0.add(xoff_lo + 16));
                         let xs_lo = *x_scales.add(sb_lo);
                         let ns_lo = *x_neg_sums.add(sb_lo);
-                        let (sa_lo, ma_lo) =
-                            load_sm_4rows::<$hi>(b0, b1, b2, b3, da, dma, $pair * 2);
+                        let sa_lo = vmulq_f32(da, vcvtq_f32_u32(vmovl_u16(vget_low_u16($sc_u16))));
+                        let ma_lo = vmulq_f32(dma, vcvtq_f32_u32(vmovl_u16(vget_low_u16($mn_u16))));
                         let dots_lo = dot_4rows_nibble_sdot21(
                             vandq_u8(q0a, mask_lo),
                             vandq_u8(q0b, mask_lo),
@@ -1279,8 +1329,8 @@ pub(super) unsafe fn project_q4_k_sdot21_fp16(
                         let a0_1 = vld1q_s8(x_q0.add(xoff_hi + 16));
                         let xs_hi = *x_scales.add(sb_hi);
                         let ns_hi = *x_neg_sums.add(sb_hi);
-                        let (sa_hi, ma_hi) =
-                            load_sm_4rows::<$hi>(b0, b1, b2, b3, da, dma, $pair * 2 + 1);
+                        let sa_hi = vmulq_f32(da, vcvtq_f32_u32(vmovl_high_u16($sc_u16)));
+                        let ma_hi = vmulq_f32(dma, vcvtq_f32_u32(vmovl_high_u16($mn_u16)));
                         let dots_hi = dot_4rows_nibble_sdot21(
                             vshrq_n_u8::<4>(q0a),
                             vshrq_n_u8::<4>(q0b),
@@ -1302,10 +1352,18 @@ pub(super) unsafe fn project_q4_k_sdot21_fp16(
                         acc1 = vfmaq_n_f32(acc1, ma_hi, ns_hi);
                     }};
                 }
-                run_pair4_sdot21!(0, false);
-                run_pair4_sdot21!(1, false);
-                run_pair4_sdot21!(2, true);
-                run_pair4_sdot21!(3, true);
+                let sc_01 = vmovl_u8(vget_low_u8(sc_lo4));
+                let mn_01 = vmovl_u8(vget_low_u8(mn_lo4));
+                run_pair4_sdot21!(0, sc_01, mn_01);
+                let sc_23 = vmovl_high_u8(sc_lo4);
+                let mn_23 = vmovl_high_u8(mn_lo4);
+                run_pair4_sdot21!(1, sc_23, mn_23);
+                let sc_45 = vmovl_u8(vget_low_u8(sc_hi4));
+                let mn_45 = vmovl_u8(vget_low_u8(mn_hi4));
+                run_pair4_sdot21!(2, sc_45, mn_45);
+                let sc_67 = vmovl_high_u8(sc_hi4);
+                let mn_67 = vmovl_high_u8(mn_hi4);
+                run_pair4_sdot21!(3, sc_67, mn_67);
             }
             vst1q_f32(output.as_mut_ptr().add(row), vaddq_f32(acc0, acc1));
         }
