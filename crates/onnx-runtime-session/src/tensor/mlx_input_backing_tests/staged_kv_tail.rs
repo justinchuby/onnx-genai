@@ -168,6 +168,66 @@ fn input<'a>(dtype: DataType, shape: &'a [usize], bytes: &'a [u8]) -> HostTensor
 
 const PAIRS: &[(&str, &str)] = &[("past_k", "present_k"), ("past_v", "present_v")];
 
+fn assert_caller_sized_ir(graph: &Graph) {
+    let value = |name| {
+        graph
+            .values
+            .iter()
+            .find_map(|(_, v)| (v.name.as_deref() == Some(name)).then_some(v))
+            .unwrap_or_else(|| panic!("compiled fixture lost value '{name}'"))
+    };
+    let check = |name, dtype, shape: &[Dim]| {
+        let value = value(name);
+        assert_eq!(value.tensor_dtype(), Some(dtype), "{name}");
+        assert_eq!(
+            value.tensor_shape().map(|s| s.as_slice()),
+            Some(shape),
+            "{name}"
+        );
+        value
+    };
+    let positions = value("positions");
+    let rows = positions.tensor_shape().unwrap()[1];
+    assert!(matches!(rows, Dim::Symbolic(_)));
+    check("positions", DataType::Int64, &[1.into(), rows]);
+    let tail = [1.into(), HEADS.into(), rows, WIDTH.into()];
+    let history = static_shape([1, HEADS, CAPACITY, WIDTH]);
+    for (past, candidate, cast, present) in [
+        ("past_k", "internal_k", "cast_k", "present_k"),
+        ("past_v", "internal_v", "cast_v", "present_v"),
+    ] {
+        let past = check(past, DataType::Float16, &history);
+        assert!(past.is_graph_input && graph.num_uses(past.id) == 1);
+        let candidate = check(candidate, DataType::Float16, &tail);
+        assert!(candidate.producer.is_some() && !candidate.is_graph_output);
+        let present = check(present, DataType::Float16, &history);
+        assert!(present.is_graph_output && graph.num_uses(present.id) == 1);
+        let cast = check(cast, DataType::Float32, &history);
+        assert!(!cast.is_graph_output && graph.num_uses(cast.id) == 1);
+    }
+    check("internal_q", DataType::Float32, &tail);
+    check("internal_attention", DataType::Float32, &tail);
+    assert!(check("logits", DataType::Float32, &tail).is_graph_output);
+    let mask_shape = [1.into(), HEADS.into(), rows, CAPACITY.into()];
+    let boundary_mask = check("mask", DataType::Bool, &mask_shape);
+    let exact_mask = check("internal_mask", DataType::Bool, &mask_shape);
+    let mut source = exact_mask;
+    for _ in 0..2 {
+        let node = graph.node(source.producer.unwrap());
+        assert_eq!(node.inputs.len(), 1);
+        source = graph.value(node.inputs[0].unwrap());
+    }
+    assert_eq!(source.id, boundary_mask.id);
+    assert!(boundary_mask.is_graph_input);
+}
+
+enum TailRoute<'a> {
+    Ordinary,
+    Probe(&'a [(&'a str, &'a str)]),
+    ProbeExposeUnused,
+    Retained,
+}
+
 fn run_with_pairs(
     session: &mut crate::InferenceSession,
     history: &[Vec<u8>; 2],
@@ -197,13 +257,31 @@ fn run_with_loans(
     bindings: &mut [DeviceIoBinding],
     pairs: Option<&[(&str, &str)]>,
 ) -> crate::Result<DeviceBindingOutputs> {
+    run_tail(
+        session,
+        history,
+        base,
+        values,
+        bindings,
+        pairs.map_or(TailRoute::Ordinary, TailRoute::Probe),
+    )
+}
+
+fn run_tail(
+    session: &mut crate::InferenceSession,
+    history: [HostTensorRef<'_>; 2],
+    base: usize,
+    values: &[f32],
+    bindings: &mut [DeviceIoBinding],
+    route: TailRoute<'_>,
+) -> crate::Result<DeviceBindingOutputs> {
     let rows = values.len();
     let keys = half_rows(rows, |h, r| h as f32 + values[r]);
     let vals = half_rows(rows, |h, r| (h * 8) as f32 + values[r]);
     let positions = (base..base + rows)
         .flat_map(|p| (p as i64).to_le_bytes())
         .collect::<Vec<_>>();
-    let mask = (0..HEADS * rows * CAPACITY)
+    let mut mask = (0..HEADS * rows * CAPACITY)
         .map(|i| {
             let visible = if i / (rows * CAPACITY) == 0 {
                 base - 1
@@ -213,6 +291,10 @@ fn run_with_loans(
             u8::from(i % CAPACITY == visible)
         })
         .collect::<Vec<_>>();
+    if matches!(route, TailRoute::ProbeExposeUnused) {
+        assert!(base + rows < CAPACITY);
+        mask[CAPACITY - 1] = 1;
+    }
     let query = vec![0; HEADS * rows * WIDTH * 4];
     let ts = [1, HEADS, rows, WIDTH];
     let ps = [1, rows];
@@ -226,15 +308,24 @@ fn run_with_loans(
         ("q", input(DataType::Float32, &ts, &query)),
         ("mask", input(DataType::Bool, &ms, &mask)),
     ];
-    if let Some(pairs) = pairs {
-        session.run_host_inputs_with_caller_sized_kv_tails_for_test(
+    match route {
+        TailRoute::Ordinary => session.run_host_inputs_with_device_bindings(&inputs, bindings),
+        TailRoute::Probe(pairs) => session.run_host_inputs_with_caller_sized_kv_tails_for_test(
             &inputs,
             bindings,
             pairs,
             "positions",
-        )
-    } else {
-        session.run_host_inputs_with_device_bindings(&inputs, bindings)
+        ),
+        TailRoute::ProbeExposeUnused => session
+            .run_host_inputs_with_caller_sized_kv_tails_for_test(
+                &inputs,
+                bindings,
+                PAIRS,
+                "positions",
+            ),
+        TailRoute::Retained => {
+            session.run_host_inputs_with_retained_kv_tails(&inputs, bindings, PAIRS, "positions")
+        }
     }
 }
 
@@ -262,6 +353,11 @@ fn mlx_staged_kv_tail_through_native() {
     assert!(unsafe {
         image
             .get::<unsafe extern "C" fn()>(b"nxrt_query_host_kv_tail_v1\0")
+            .is_err()
+    });
+    assert!(unsafe {
+        image
+            .get::<unsafe extern "C" fn()>(b"nxrt_query_host_retained_kv_tail_v1\0")
             .is_err()
     });
     let manager = ProcessMemoryManager::new().unwrap();
@@ -329,10 +425,14 @@ fn mlx_staged_kv_tail_through_native() {
             session.graph().nodes
         );
         let partition = session.graph().nodes.values().next().unwrap();
+        let compiled_graph = crate::plugin_shape_graph(partition).unwrap();
         assert_eq!(
-            crate::plugin_shape_graph(partition).unwrap().nodes.len(),
+            compiled_graph.nodes.len(),
             if kernel_sized { 10 } else { 20 }
         );
+        if !kernel_sized {
+            assert_caller_sized_ir(compiled_graph);
+        }
         assert_eq!(
             crate::plugin_uses_kernel_sized_outputs_for_test(partition),
             Some(kernel_sized)
@@ -375,33 +475,145 @@ fn mlx_staged_kv_tail_through_native() {
     ];
     let host_allocator = crate::HostTensorAllocator::new(cpu.clone()).unwrap();
     let page = usize::try_from(unsafe { libc::sysconf(libc::_SC_PAGESIZE) }).unwrap();
-    let retained_history = history.each_ref().map(|bytes| {
-        let source =
-            Tensor::from_raw(DataType::Float16, vec![1, HEADS, CAPACITY, WIDTH], bytes).unwrap();
-        host_allocator
-            .prepare_retained_host_cache(source, page)
-            .unwrap()
-    });
-    if std::env::var("NXRT_STAGED_KV_TAIL_EXACT_METAL_PROBE").as_deref() == Ok("fail") {
+    let make_retained = || {
+        history.each_ref().map(|bytes| {
+            let source =
+                Tensor::from_raw(DataType::Float16, vec![1, HEADS, CAPACITY, WIDTH], bytes)
+                    .unwrap();
+            host_allocator
+                .prepare_retained_host_cache(source, page)
+                .unwrap()
+        })
+    };
+    let retained_history = make_retained();
+    let exact = std::env::var("NXRT_STAGED_KV_TAIL_EXACT_METAL_PROBE");
+    if matches!(exact.as_deref(), Ok("1" | "fail" | "lost")) {
         let mut session = build(true, false);
-        let mut buffers = bind_outputs(&session, 2);
+        let mut buffers = Vec::from(bind_outputs(&session, 2));
+        let shape = vec![1, HEADS, 2, WIDTH];
+        let mut logits = session
+            .allocate_device_output_binding("logits", DataType::Float32, shape.clone(), shape)
+            .unwrap();
+        logits
+            .write_bytes(0, &vec![0xa5; HEADS * 2 * WIDTH * 4])
+            .unwrap();
+        buffers.push(logits);
+        let assert_sentinels = |outputs: &mut [DeviceIoBinding]| {
+            for (out, element_bytes) in outputs.iter_mut().zip([2, 2, 4]) {
+                assert_eq!(
+                    out.read_bytes().unwrap(),
+                    vec![0xa5; HEADS * 2 * WIDTH * element_bytes]
+                );
+            }
+        };
+        let err = run_with_pairs(
+            &mut session,
+            &history,
+            2,
+            &[3., 5.],
+            &mut buffers,
+            Some(PAIRS),
+        )
+        .unwrap_err();
+        assert!(
+            err.to_string().contains("requires original retained input"),
+            "{err}"
+        );
+        assert_sentinels(&mut buffers);
         let loans = retained_history
             .each_ref()
             .map(|tensor| HostTensorRef::from_tensor(tensor).unwrap());
-        let error = run_with_loans(&mut session, loans, 2, &[3., 5.], &mut buffers, Some(PAIRS))
-            .unwrap_err();
+        let error = run_tail(
+            &mut session,
+            loans,
+            2,
+            &[3., 5.],
+            &mut buffers,
+            TailRoute::Retained,
+        )
+        .unwrap_err();
         assert!(
             error
                 .to_string()
-                .contains("injected exact retained-tail failure after Metal commit"),
+                .contains("no caller-sized compact declaration"),
             "{error}"
         );
-        for out in &mut buffers {
-            assert_eq!(out.read_bytes().unwrap(), vec![0xa5; HEADS * 2 * WIDTH * 2]);
+        assert_sentinels(&mut buffers);
+        let error = run_tail(
+            &mut session,
+            loans,
+            2,
+            &[3., 5.],
+            &mut buffers,
+            TailRoute::ProbeExposeUnused,
+        )
+        .unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .contains("mask must hide future rows and unused history lanes"),
+            "{error}"
+        );
+        assert_sentinels(&mut buffers);
+        assert!(loans.iter().all(HostTensorRef::has_live_retained_backing));
+        let result = run_with_loans(&mut session, loans, 2, &[3., 5.], &mut buffers, Some(PAIRS));
+        if exact.as_deref() == Ok("1") {
+            let result = result.unwrap();
+            assert!(result.iter().all(Option::is_none));
+            assert_eq!(
+                buffers[0].read_bytes().unwrap(),
+                half_rows(2, |h, r| h as f32 + [3., 5.][r])
+            );
+            assert_eq!(
+                buffers[1].read_bytes().unwrap(),
+                half_rows(2, |h, r| (h * 8) as f32 + [3., 5.][r])
+            );
+        } else {
+            let error = result.unwrap_err();
+            let lost = exact.as_deref() == Ok("lost");
+            let expected = if lost {
+                "injected lost exact retained-tail receipt after Metal commit"
+            } else {
+                "injected exact retained-tail failure after Metal commit"
+            };
+            assert!(error.to_string().contains(expected), "{error}");
+            assert_sentinels(&mut buffers);
+            if lost {
+                for (tensor, loan) in retained_history.iter().zip(loans) {
+                    let error = tensor.try_as_host_bytes().unwrap_err().to_string();
+                    assert!(error.contains("quarantined"), "{error}");
+                    assert!(!loan.has_live_retained_backing());
+                    assert!(loan.try_as_bytes().is_err());
+                }
+                let fresh = make_retained();
+                let loans = fresh
+                    .each_ref()
+                    .map(|tensor| HostTensorRef::from_tensor(tensor).unwrap());
+                let error =
+                    run_with_loans(&mut session, loans, 2, &[3., 5.], &mut buffers, Some(PAIRS))
+                        .unwrap_err();
+                assert!(
+                    error.to_string().contains("compiled state is quarantined"),
+                    "{error}"
+                );
+                assert!(loans.iter().all(HostTensorRef::has_live_retained_backing));
+                assert_sentinels(&mut buffers);
+            } else {
+                for (tensor, expected) in retained_history.iter().zip(&history) {
+                    assert_eq!(tensor.try_as_host_bytes().unwrap(), expected);
+                }
+            }
         }
-        for (tensor, expected) in retained_history.iter().zip(&history) {
-            assert_eq!(tensor.try_as_host_bytes().unwrap(), expected);
-        }
+        drop(session);
+        let events: Vec<serde_json::Value> =
+            serde_json::from_slice(&std::fs::read(&trace).unwrap()).unwrap();
+        let count = |name| events.iter().filter(|e| e["name"] == name).count();
+        assert_eq!(count("mlx.test_staged_kv_tail_exact_submit"), 1);
+        assert_eq!(count("mlx.test_staged_kv_tail_attention"), 2);
+        assert_eq!(
+            count("mlx.test_staged_kv_tail_publication"),
+            usize::from(exact.as_deref() == Ok("1"))
+        );
         return;
     }
     for kernel_sized in [true, false] {

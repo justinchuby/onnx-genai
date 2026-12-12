@@ -73,19 +73,19 @@ fn scoped_native_host_input<'input>(
     tensor: &'input Tensor,
     retain_original: bool,
 ) -> anyhow::Result<(&'input str, onnx_runtime_session::HostTensorRef<'input>)> {
-    let input = if retain_original {
-        onnx_runtime_session::HostTensorRef::from_tensor(tensor)
-    } else {
-        tensor.try_as_host_bytes().and_then(|bytes| {
-            onnx_runtime_session::HostTensorRef::new(tensor.dtype, &tensor.shape, bytes)
-        })
-    }
-    .with_context(|| {
+    let borrow_context = || {
         format!(
             "borrow Native input '{name}' {:?} {:?} for this synchronous forward",
             tensor.dtype, tensor.shape
         )
-    })?;
+    };
+    let input = if retain_original {
+        onnx_runtime_session::HostTensorRef::from_tensor(tensor)
+    } else {
+        let bytes = tensor.try_as_host_bytes().with_context(borrow_context)?;
+        onnx_runtime_session::HostTensorRef::new(tensor.dtype, &tensor.shape, bytes)
+    }
+    .with_context(borrow_context)?;
     Ok((name, input))
 }
 
