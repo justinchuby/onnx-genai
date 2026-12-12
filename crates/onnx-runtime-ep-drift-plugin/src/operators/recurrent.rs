@@ -634,6 +634,7 @@ enum CellStage {
     Finish(Value),
 }
 
+#[allow(clippy::too_many_arguments)]
 fn cell(
     builder: &mut Builder<'_>,
     p: &Descriptor,

@@ -66,7 +66,7 @@ fn value(
     shape: Shape,
 ) -> onnx_runtime_ir::ValueId {
     graph.create_named_value(
-        &format!("block_value_{index}"),
+        format!("block_value_{index}"),
         onnx_runtime_ir::DataType::Float32,
         onnx_runtime_ir::static_shape(shape.map(|dim| dim as usize)),
     )
@@ -760,7 +760,7 @@ fn whole_graph_original_gguf_q8_projection() -> anyhow::Result<()> {
 #[test]
 #[ignore = "requires a built Drift v5 Metal backend"]
 fn metal_v5_decoder_cache_feeds_next_whole_graph_dispatch() -> anyhow::Result<()> {
-    use onnx_runtime_ir::{Attribute, DataType, Node, NodeId, TensorData, WeightRef, static_shape};
+    use onnx_runtime_ir::{DataType, Node, NodeId, TensorData, WeightRef, static_shape};
     use std::sync::Arc;
 
     let device = metal_device()?;
@@ -1392,6 +1392,7 @@ fn max_abs_difference(actual: &[u8], expected: &[f32]) -> f32 {
         .fold(0., f32::max)
 }
 
+#[allow(clippy::too_many_arguments)]
 fn add_gguf_mixer(
     graph: &mut onnx_runtime_ir::Graph,
     normalized: onnx_runtime_ir::ValueId,

@@ -183,16 +183,16 @@ MAIN_FUNCTION($0) {{
   int4 first = args.start.Read(0, 0, 0);
   uint lo = ucl::Reinterpret<int, uint>(first.x);
   uint hi = ucl::Reinterpret<int, uint>(first.y);
-  int4 output = ucl::Init<int4>(0);
+  int4 packed_range = ucl::Init<int4>(0);
   for (int lane = 0; lane < 2; ++lane) {{
     int index = slice * 2 + lane;
     if (index >= {count}) break;
     uint next_lo = lo + ucl::Convert<uint>(index);
     uint next_hi = hi + (next_lo < lo ? 1u : 0u);
-    output[lane * 2] = ucl::Reinterpret<uint, int>(next_lo);
-    output[lane * 2 + 1] = ucl::Reinterpret<uint, int>(next_hi);
+    packed_range[lane * 2] = ucl::Reinterpret<uint, int>(next_lo);
+    packed_range[lane * 2 + 1] = ucl::Reinterpret<uint, int>(next_hi);
   }}
-  args.output.Write(output, 0, 0, slice);
+  args.output.Write(packed_range, 0, 0, slice);
   if (slice == 0) {{
     int4 end = args.limit.Read(0, 0, 0);
     uint limit_lo = lo + {count}u;

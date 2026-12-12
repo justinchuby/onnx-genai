@@ -52,9 +52,9 @@ pub(super) fn convolution(
         for (int kx = 0; kx < {kw}; ++kx) {{
           {coordinates}
           if (iy < 0 || iy >= args.src.Width() || ix < 0 || ix >= args.src.Channels()) continue;
-          float sample = args.src.Read(iy, channel, ix / 4, b)[ix % 4];
+          float source_value = args.src.Read(iy, channel, ix / 4, b)[ix % 4];
           float weight = args.weights.Read(ky, filter_channel, kx / 4, filter_batch)[kx % 4];
-          sum += sample * weight;
+          sum += source_value * weight;
         }}
       }}
     }}
