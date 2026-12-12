@@ -100,6 +100,203 @@ impl Packed {
             )?
         };
         let plan = tiled.as_ref().map_or(&baseline, |plan| &plan.workspace);
+        let direct_eligible = rows.is_some()
+            && row_elements == 0
+            && self.q8.is_none()
+            && !self.skip_minus_one
+            && tiled.is_none()
+            && {
+                let r = |v: &TensorView<'_>| {
+                    let s = v.data_ptr::<u8>() as usize;
+                    s..s.saturating_add(v.byte_size())
+                };
+                crate::dtype::output_direct_write_eligible(
+                    &y[0],
+                    l.lanes,
+                    &[r(&x[0]), r(&x[1]), r(&x[2])],
+                )
+            };
+        if direct_eligible {
+            let rows = rows.expect("checked rows.is_some()");
+            // SAFETY: `plan.with_indices_only` validates the complete workspace
+            // binding before touching `indices`, and `output_direct_write_eligible`
+            // proved `y[0]` is a live contiguous Host f32 buffer disjoint from
+            // `x[0..3]`. `routes` is validated before writing a byte to `y[0]`.
+            return unsafe {
+                plan.with_indices_only(workspace, |indices| {
+                    let (routes, order) = indices.split_at_mut(l.routes);
+                    route_source
+                        .copy_with_skip(l.groups, routes, false)
+                        .map_err(|e| error(format!("group_indices input 2: {e}")))?;
+                    let bank = bank.read();
+                    let output =
+                        std::slice::from_raw_parts_mut(y[0].data_ptr_mut::<f32>(), l.lanes);
+                    let mut values = [0f32; 256];
+                    if let Some(slots) = slots {
+                        let work = routes.len().saturating_mul(l.n).saturating_mul(l.k);
+                        if work >= 64 * 1024 && rayon::current_num_threads() > 1 {
+                            let mut activations = Vec::with_capacity(routes.len());
+                            for route in 0..routes.len() {
+                                let token = route / l.selections;
+                                let slot = (route % l.selections) % slots;
+                                activations.push(rows.get(token * slots + slot, &mut [])?);
+                            }
+                            #[cfg(target_arch = "aarch64")]
+                            let mut q4k_sdot21_storage =
+                                crate::kernels::packed_bank::Split21Q4kBatch::new();
+                            #[cfg(target_arch = "aarch64")]
+                            let q4k_sdot21 = (bank.is_q4_k()
+                                && l.n >= 16
+                                && q4k_sdot21_storage.prepare_into(&activations))
+                            .then_some(&q4k_sdot21_storage);
+                            #[cfg(target_arch = "aarch64")]
+                            let q4k_factored = if q4k_sdot21.is_none()
+                                && bank.is_q4_k()
+                                && l.n >= 16
+                            {
+                                crate::kernels::packed_bank::FactoredQ4kBatch::prepare(&activations)
+                            } else {
+                                None
+                            };
+                            if let Some(spmd) = crate::decode_spmd::pools() {
+                                spmd.dispatch_output_rows_indexed(
+                                    output,
+                                    8,
+                                    &|_worker, start, mut dst| {
+                                        let mut pos = start;
+                                        while !dst.is_empty() {
+                                            let route = pos / l.n;
+                                            let col_off = pos % l.n;
+                                            let take = (l.n - col_off).min(dst.len());
+                                            let (head, tail) = dst.split_at_mut(take);
+                                            let expert = routes[route];
+                                            #[cfg(target_arch = "aarch64")]
+                                            if let Some(batch) = q4k_sdot21.as_ref() {
+                                                bank.project_q4_k_sdot21_serial(
+                                                    expert * l.n + col_off,
+                                                    batch,
+                                                    route,
+                                                    activations[route],
+                                                    head,
+                                                );
+                                                pos += take;
+                                                dst = tail;
+                                                continue;
+                                            }
+                                            #[cfg(target_arch = "aarch64")]
+                                            if let Some(batch) = q4k_factored.as_ref() {
+                                                bank.project_q4_k_factored_serial(
+                                                    expert * l.n + col_off,
+                                                    batch,
+                                                    route,
+                                                    activations[route],
+                                                    head,
+                                                );
+                                                pos += take;
+                                                dst = tail;
+                                                continue;
+                                            }
+                                            bank.project_serial(
+                                                expert * l.n + col_off,
+                                                activations[route],
+                                                head,
+                                            );
+                                            pos += take;
+                                            dst = tail;
+                                        }
+                                    },
+                                );
+                            } else {
+                                use rayon::prelude::*;
+                                let threads = rayon::current_num_threads().max(1);
+                                let target_chunk = (routes.len() * l.n)
+                                    .div_ceil(threads * 4)
+                                    .next_multiple_of(4)
+                                    .clamp(16, 256);
+                                let flat_chunk = if l.n.is_multiple_of(target_chunk) {
+                                    target_chunk
+                                } else if l.n.is_multiple_of(64) {
+                                    64
+                                } else if l.n.is_multiple_of(32) {
+                                    32
+                                } else {
+                                    l.n
+                                };
+                                let chunks_per_route = l.n / flat_chunk;
+                                output.par_chunks_mut(flat_chunk).enumerate().for_each(
+                                    |(task, dst)| {
+                                        let route = task / chunks_per_route;
+                                        let col_off = (task % chunks_per_route) * flat_chunk;
+                                        let expert = routes[route];
+                                        #[cfg(target_arch = "aarch64")]
+                                        if let Some(batch) = q4k_sdot21.as_ref() {
+                                            bank.project_q4_k_sdot21_serial(
+                                                expert * l.n + col_off,
+                                                batch,
+                                                route,
+                                                activations[route],
+                                                dst,
+                                            );
+                                            return;
+                                        }
+                                        #[cfg(target_arch = "aarch64")]
+                                        if let Some(batch) = q4k_factored.as_ref() {
+                                            bank.project_q4_k_factored_serial(
+                                                expert * l.n + col_off,
+                                                batch,
+                                                route,
+                                                activations[route],
+                                                dst,
+                                            );
+                                            return;
+                                        }
+                                        bank.project_serial(
+                                            expert * l.n + col_off,
+                                            activations[route],
+                                            dst,
+                                        );
+                                    },
+                                );
+                            }
+                        } else {
+                            for (route, (&expert, out)) in
+                                routes.iter().zip(output.chunks_exact_mut(l.n)).enumerate()
+                            {
+                                let token = route / l.selections;
+                                let slot = (route % l.selections) % slots;
+                                let activation = rows.get(token * slots + slot, &mut [])?;
+                                bank.project(expert * l.n, activation, out);
+                            }
+                        }
+                    } else if !order.is_empty() {
+                        Self::compute_groups(
+                            l,
+                            &bank,
+                            &TileRows::Borrowed {
+                                rows: &rows,
+                                start: 0,
+                                width: l.k,
+                            },
+                            routes,
+                            order,
+                            output,
+                            &mut values,
+                        )?;
+                    } else {
+                        for (token, outputs) in
+                            output.chunks_exact_mut(l.selections * l.n).enumerate()
+                        {
+                            let activation = rows.get(token, &mut [])?;
+                            for (selection, row) in outputs.chunks_exact_mut(l.n).enumerate() {
+                                let expert = routes[token * l.selections + selection];
+                                bank.project(expert * l.n, activation, row);
+                            }
+                        }
+                    }
+                    Ok(())
+                })
+            };
+        }
         // SAFETY: the execution owner lends exclusive Host backing disjoint
         // from tensors. Complete binding/initialization precedes value reads.
         unsafe {
@@ -532,6 +729,9 @@ impl Packed {
             } else {
                 let width = bank.block_width();
                 for column in 0..l.n {
+                    for &occurrence in occurrences {
+                        output[occurrence * l.n + column] = 0.0;
+                    }
                     for block in 0..l.k / width {
                         let weights = bank.decode_block(expert * l.n + column, block, values);
                         let offset = block * width;

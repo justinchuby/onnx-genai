@@ -43,6 +43,13 @@ impl<T: Copy + Default, const N: usize> TypedWorkspace<T, N> {
         }
     }
 
+    pub(super) fn validate_binding(&self, workspace: Option<WorkspaceView>) -> Result<()> {
+        self.layout
+            .bind(workspace)
+            .map(|_| ())
+            .map_err(|error| EpError::KernelFailed(format!("{}: {error}", self.op)))
+    }
+
     /// # Safety
     /// The caller proves that nonempty backing is live, Host-accessible and
     /// exclusively writable through the closure, disjoint from all other live
@@ -135,6 +142,26 @@ impl<T: Copy + Default, const N: usize> ValueIndexWorkspace<T, N> {
             ..WorkspaceRequirement::NONE
         }
     }
+    /// Validate the complete workspace binding and initialize only the `indices`
+    /// region when the caller writes outputs directly into a non-aliasing target
+    /// buffer (skipping `Y staging` zero-fill and copy).
+    ///
+    /// # Safety
+    /// Caller lends exclusive live Host backing, disjoint from all tensors.
+    pub(super) unsafe fn with_indices_only<R>(
+        &self,
+        view: Option<WorkspaceView>,
+        body: impl for<'a> FnOnce(&'a mut [usize]) -> Result<R>,
+    ) -> Result<R> {
+        let [_values, indices] = self
+            .layout
+            .bind(view)
+            .map_err(|e| EpError::KernelFailed(format!("{}: {e}", self.op)))?;
+        // SAFETY: complete outer layout validated before `indices` is initialized;
+        // caller proves lifetime, exclusivity and Host access.
+        unsafe { self.indices.with_buffers(Some(indices), |[i]| body(i)) }
+    }
+
     /// # Safety
     /// Caller lends exclusive live Host backing, disjoint from all tensors.
     /// Full binding precedes initialization; scratch cannot escape the closure.

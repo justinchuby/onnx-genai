@@ -323,6 +323,38 @@ impl RmsNormKernel {
                 .saturating_mul(4)
                 .saturating_add((geometry.groups as u64).saturating_mul(4))
         });
+        // Direct-write fast path when no secondary stats output is requested
+        // and `outputs[0]` is a non-aliasing contiguous Host f32 buffer: still
+        // validates workspace binding first so fail-closed contracts hold.
+        if geometry.count > 0 && !geometry.stats {
+            geometry.workspace.validate_binding(workspace)?;
+            let x = to_dense_f32_widen(op, &inputs[0])?;
+            let scale = to_dense_f32_widen(op, &inputs[1])?;
+            let x_start = x.as_ptr().cast::<u8>() as usize;
+            let x_range = x_start..x_start.saturating_add(std::mem::size_of_val(&*x));
+            let s_start = scale.as_ptr().cast::<u8>() as usize;
+            let s_range = s_start..s_start.saturating_add(std::mem::size_of_val(&*scale));
+            if crate::dtype::output_direct_write_eligible(
+                &outputs[0],
+                geometry.count,
+                &[x_range, s_range],
+            ) {
+                // SAFETY: `output_direct_write_eligible` proved `outputs[0]` is a
+                // live contiguous Host f32 buffer of `geometry.count` disjoint
+                // from `x` and `scale`.
+                let direct_y = unsafe {
+                    std::slice::from_raw_parts_mut(outputs[0].data_ptr_mut::<f32>(), geometry.count)
+                };
+                rms_norm_into(
+                    &geometry,
+                    self.epsilon,
+                    [&x, &scale],
+                    [inputs[0].shape, inputs[1].shape],
+                    [direct_y, &mut []],
+                );
+                return Ok(());
+            }
+        }
         // SAFETY: CPU execution owns exclusive live Host scratch through this
         // synchronous borrow. The descriptor validates and initializes all regions.
         unsafe {
