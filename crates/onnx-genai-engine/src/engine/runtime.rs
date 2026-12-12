@@ -722,6 +722,7 @@ struct NativePreparedSessionPrompt {
 #[cfg(feature = "native-backend")]
 enum NativeTurnBaseline {
     Empty,
+    ExactCpu(crate::native_decode::sequence_state::SequenceState),
     PreservedPrefix {
         length: usize,
         host_past: Option<crate::native_decode::NativeHostPastCheckpoint>,
@@ -739,6 +740,7 @@ impl NativeTurnBaseline {
     fn len(&self) -> Option<usize> {
         match self {
             Self::Empty => None,
+            Self::ExactCpu(boundary) => Some(boundary.position()),
             Self::PreservedPrefix { length, .. } => Some(*length),
             Self::Complete { snapshot, .. } => Some(snapshot.len()),
         }
@@ -756,6 +758,50 @@ enum NativeTurnPreparation {
 impl NativeDecoderTurnParticipant {
     pub(crate) fn output_authority(&self) -> &NativeTurnOutputAuthority {
         &self.output_authority
+    }
+
+    fn retain_exact_cpu_baseline(
+        &mut self,
+        engine: &mut Engine,
+        prompt: &[TokenId],
+        prepared: &mut crate::decode_loop::PreparedPrompt,
+    ) -> anyhow::Result<()> {
+        use crate::native_decode::sequence_state::{MaterializedPosition, SequenceState};
+
+        if engine.native_active_session != Some(self.session_id)
+            || engine.native_proposer.is_some()
+            || !matches!(self.baseline, NativeTurnBaseline::PreservedPrefix { .. })
+        {
+            return Ok(());
+        }
+        let state = engine
+            .native_sessions
+            .get(&self.session_id)
+            .context("admitted Native continuation lost its logical session; reopen the session")?;
+        let native = engine
+            .native_session
+            .as_mut()
+            .context("admitted Native continuation lost its physical decoder; reload the model")?;
+        let length = native.current_len();
+        if length > 0
+            && self.baseline.len() == Some(length)
+            && matches!(prepared, crate::decode_loop::PreparedPrompt::Reused { tokens } if *tokens == length)
+            && state.ngram_checkpoint.is_none()
+            && prompt.len() > length
+            && matches!(state.tokens.len().checked_sub(length), Some(0 | 1))
+            && native.request_conditioning_matches_materialized()
+            && SequenceState::eligible(native)?
+            && prompt.starts_with(&state.tokens)
+        {
+            self.output_authority.ensure_native(native)?;
+            let checkpoint = SequenceState::capture(native, state.tokens.clone())?;
+            let suffix = checkpoint.continuation(native, MaterializedPosition(length), prompt)?;
+            *prepared = crate::decode_loop::PreparedPrompt::Exact {
+                tokens: prompt.len() - suffix.len(),
+            };
+            self.baseline = NativeTurnBaseline::ExactCpu(checkpoint);
+        }
+        Ok(())
     }
 
     fn admit(
@@ -957,6 +1003,10 @@ impl NativeDecoderTurnParticipant {
                 "cannot abort atomic native decoder turn: native decoder session is unavailable",
             )?;
             let restored = match self.baseline {
+                NativeTurnBaseline::ExactCpu(boundary) => {
+                    native.ensure_logical_state(self.identity)?;
+                    boundary.restore_aborted_turn(native, &self.output_authority)
+                }
                 NativeTurnBaseline::PreservedPrefix {
                     length,
                     host_past,
@@ -6224,7 +6274,7 @@ impl Engine {
         options.max_new_tokens = scheduled.max_tokens;
         let mut staged_output =
             CommitOnlyTokenStager::new(native_output_stage_limit(options.max_new_tokens));
-        let turn = match NativeDecoderTurnParticipant::admit(self, target, &prompt_tokens) {
+        let mut turn = match NativeDecoderTurnParticipant::admit(self, target, &prompt_tokens) {
             Ok(turn) => turn,
             Err(error) => {
                 self.scheduler.complete(session_id);
@@ -6260,13 +6310,16 @@ impl Engine {
 
         let mut pending_semantic_snapshot = None;
         let result = (|| -> anyhow::Result<NativeBufferedExecution> {
-            let prepared = self.prepare_native_session_prompt(
+            let mut prepared = self.prepare_native_session_prompt(
                 target,
                 identity,
                 &prompt_tokens,
                 &options,
                 control,
             )?;
+            if matches!(target, NativeSessionTarget::Conversation(_)) && speculation.is_none() {
+                turn.retain_exact_cpu_baseline(self, &prompt_tokens, &mut prepared.prefix)?;
+            }
             pending_semantic_snapshot = prepared.semantic_snapshot;
 
             let mut result = {
@@ -6700,6 +6753,61 @@ mod tests {
                 ..EngineConfig::default()
             },
         )
+    }
+
+    #[cfg(feature = "native-backend")]
+    #[test]
+    fn cpu_hybrid_exact_checkpoint_restores_aborted_admitted_turn() -> anyhow::Result<()> {
+        use crate::native_decode::{NativeDecodeSession, state_coupled_hybrid_decoder};
+
+        let mut engine = tiny_native_cold_engine()?;
+        let id = engine.create_session()?;
+        let mut decoder = NativeDecodeSession::from_session(state_coupled_hybrid_decoder())?;
+        decoder.decode(&[1, 2], 0)?;
+        engine.native_session = Some(decoder);
+        engine.native_active_session = Some(id);
+        engine
+            .native_sessions
+            .get_mut(&id)
+            .context("new session missing")?
+            .tokens = crate::TokenIds::copy_from(
+            crate::ProcessorAllocationScope::standalone(64),
+            &[1, 2, 4],
+            crate::ProcessorAllocationRole::History,
+        )?;
+        let baseline = engine
+            .native_session
+            .as_ref()
+            .unwrap()
+            .host_present_kv("past_key_values.1.key")
+            .context("initial append state missing")?;
+
+        let prompt = [1, 2, 4, 5];
+        let mut turn = NativeDecoderTurnParticipant::admit(
+            &mut engine,
+            NativeSessionTarget::Conversation(id),
+            &prompt,
+        )?;
+        let mut prepared = crate::decode_loop::PreparedPrompt::Reused { tokens: 2 };
+        turn.retain_exact_cpu_baseline(&mut engine, &prompt, &mut prepared)?;
+        assert!(matches!(
+            prepared,
+            crate::decode_loop::PreparedPrompt::Exact { tokens: 2 }
+        ));
+        assert!(matches!(turn.baseline, NativeTurnBaseline::ExactCpu(_)));
+        engine.native_session.as_mut().unwrap().decode(&[9], 2)?;
+        turn.abort(&mut engine, crate::pipeline::TurnAbortReason::Cancellation)?;
+        let decoder = engine.native_session.as_mut().unwrap();
+        assert_eq!(decoder.current_len(), 2);
+        assert_eq!(
+            decoder.host_present_kv("past_key_values.1.key"),
+            Some(baseline)
+        );
+        assert_eq!(engine.native_sessions[&id].tokens.as_slice(), &[1, 2, 4]);
+        let mut serial = NativeDecodeSession::from_session(state_coupled_hybrid_decoder())?;
+        serial.decode(&[1, 2], 0)?;
+        assert_eq!(decoder.decode(&[4], 2)?[0], serial.decode(&[4], 2)?[0]);
+        Ok(())
     }
 
     #[cfg(feature = "native-backend")]

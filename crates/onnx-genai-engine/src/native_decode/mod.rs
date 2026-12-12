@@ -42,6 +42,7 @@ mod load;
 mod paged_gqa;
 mod parameter_bindings;
 mod request_bindings;
+pub(crate) mod sequence_state;
 pub(crate) use parameter_bindings::{
     NativeLowRankFactors, NativeParameterResolver, NativeParameterTarget,
 };
@@ -72,6 +73,8 @@ pub(crate) use tensor::recurrent_state_bytes_from_graph;
 mod hidden_tests;
 #[cfg(test)]
 mod tests;
+#[cfg(test)]
+pub(crate) use tests::state_coupled_hybrid_decoder;
 
 #[cfg(all(test, feature = "native-cuda"))]
 mod leverb_phase0_probe;
@@ -3005,25 +3008,34 @@ impl NativeDecodeSession {
         if prompt_tokens.is_empty() {
             bail!("native generation requires at least one prompt token");
         }
-        let resume_from = prefix.tokens().min(prompt_tokens.len());
-        if resume_from == 0 || resume_from > self.current_len {
-            // Full reset path — no valid KV prefix to reuse.
-            return self.generate_with_callback_and_staged_observer(
-                prompt_tokens,
-                options,
-                chain,
-                tokenizer,
-                runtime,
-                control,
-                staged_output_observer,
-                callback,
-                None,
+        let resume_from = if let PreparedPrompt::Exact { tokens } = prefix {
+            anyhow::ensure!(
+                tokens == self.current_len && tokens < prompt_tokens.len(),
+                "exact CPU continuation requires a nonempty suffix at materialized position {tokens}, but the decoder is at {} and the prompt has {} tokens; restore the original boundary and extend its logical prefix",
+                self.current_len,
+                prompt_tokens.len()
             );
-        }
-        // Rewind KV to resume_from if we've advanced beyond it (e.g. diverged prefix).
-        if self.current_len > resume_from {
-            self.rewind(resume_from)?;
-        }
+            tokens
+        } else {
+            let resume_from = prefix.tokens().min(prompt_tokens.len());
+            if resume_from == 0 || resume_from > self.current_len {
+                return self.generate_with_callback_and_staged_observer(
+                    prompt_tokens,
+                    options,
+                    chain,
+                    tokenizer,
+                    runtime,
+                    control,
+                    staged_output_observer,
+                    callback,
+                    None,
+                );
+            }
+            if self.current_len > resume_from {
+                self.rewind(resume_from)?;
+            }
+            resume_from
+        };
         NATIVE_SESSION_INCREMENTAL_PREFILL_TEST_HITS.fetch_add(1, AtomicOrdering::Relaxed);
 
         let new_tokens = &prompt_tokens[resume_from..];

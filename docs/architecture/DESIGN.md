@@ -23,6 +23,17 @@ speculative acceptance, codecs, and state transforms. Versioned adapters cover o
 stable tokenizer/media/request-binding ABIs, preferably implemented as ONNX custom
 ops.
 
+### Native CPU exact continuation
+
+The admitted Native decoder turn can retain a private exact boundary for
+materialized, replaceable CPU attention and recurrent state. The logical
+prefix includes the pending sampled token, if any; the materialized cursor
+does not. Continuation checks the full saved prefix and feeds only the suffix
+starting at the materialized cursor. The exact path does not replay a missing
+boundary. Its graph and conditioning roots retain their existing allocation
+owners and are published together after validation. It is not a portable
+checkpoint or a public session lifecycle API.
+
 ## Types and validation
 
 Tensor contracts declare dtype, rank, and symbolic shape. ONNX shape inference owns
