@@ -380,6 +380,25 @@ impl PluginCompiledKernel {
         let contract = self.shared.device_contract.as_ref().ok_or_else(|| {
             super::device::kernel_error("resident execution requires an opted-in Device plan")
         })?;
+        if contract.output_count() != 1 {
+            return Err(super::device::kernel_error(
+                "execute_to_device requires exactly one output; use execute_to_device_outputs",
+            ));
+        }
+        super::device::execute_to_device(&self.shared, contract, inputs)
+            .map(|mut outputs| outputs.pop().expect("one compiled output"))
+    }
+
+    /// Execute without readback and return all resident outputs in compiled
+    /// order. No output is returned until every binding has been acquired and
+    /// the common invocation stream has completed successfully.
+    pub fn execute_to_device_outputs(
+        &self,
+        inputs: Vec<super::PluginDeviceInput<'_>>,
+    ) -> Result<Vec<super::PluginDeviceTensor>> {
+        let contract = self.shared.device_contract.as_ref().ok_or_else(|| {
+            super::device::kernel_error("resident execution requires an opted-in Device plan")
+        })?;
         super::device::execute_to_device(&self.shared, contract, inputs)
     }
 

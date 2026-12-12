@@ -180,8 +180,9 @@ impl PluginLibrary {
     /// # Safety
     /// A stream-aware plugin must submit invocation work to the supplied stream
     /// (or order it before that stream's `Flush` completes).
-    /// The selected plugin must order its synchronous readback after the sole
-    /// output's producer on the calling thread. For an admitted partition it
+    /// A single-output plugin without stream support must order its synchronous
+    /// readback after the output's producer on the calling thread. Multiple
+    /// outputs require a stream completion proof. For an admitted partition it
     /// must not retain or use boundary allocations or Compute state in any
     /// detached work that can outlive that readback. Readback is not a general
     /// device or stream fence.
