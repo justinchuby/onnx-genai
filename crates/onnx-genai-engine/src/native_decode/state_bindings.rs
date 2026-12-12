@@ -52,7 +52,16 @@ fn fixed_slot_partition(
         .iter()
         .copied()
         .find(|&id| body.value(id).name.as_deref() == Some(present))?;
-    fixed_slot_body(body, input, output, positions)
+    fixed_slot_body(body, input, output, positions)?;
+    onnx_runtime_session::plugin_supports_host_alias(
+        graph.node(producer),
+        past,
+        present,
+        positions,
+        2,
+        1,
+    )
+    .then_some(())
 }
 
 fn fixed_slot_body(

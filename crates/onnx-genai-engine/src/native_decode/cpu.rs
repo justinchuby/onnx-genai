@@ -1288,17 +1288,30 @@ impl NativeDecodeSession {
         supplied_inputs: &[(String, Tensor)],
         purpose: NativeCpuForwardPurpose<'_>,
     ) -> anyhow::Result<NativeCpuDecodeResult> {
+        self.with_host_past(|decoder, previous, undo| {
+            decoder.decode_cpu_step(
+                token_ids,
+                past_len,
+                greedy,
+                supplied_inputs,
+                purpose,
+                previous,
+                undo,
+            )
+        })
+    }
+
+    fn with_host_past<T>(
+        &mut self,
+        execute: impl FnOnce(
+            &mut Self,
+            &mut NativePastMap,
+            &mut Vec<(String, usize, Vec<u8>)>,
+        ) -> anyhow::Result<T>,
+    ) -> anyhow::Result<T> {
         let mut previous = std::mem::replace(&mut self.past, NativePastMap::empty());
         let mut undo = Vec::new();
-        let result = self.decode_cpu_step(
-            token_ids,
-            past_len,
-            greedy,
-            supplied_inputs,
-            purpose,
-            &mut previous,
-            &mut undo,
-        );
+        let result = execute(self, &mut previous, &mut undo);
         if result.is_err() {
             if let Some(entries) = previous.exclusive_entries() {
                 for (name, offset, bytes) in undo {
@@ -1900,6 +1913,36 @@ mod fixed_kv_append_tests {
         assert!(FixedKvAppend::admit(&position(-1)?, 3, 4).is_none());
         let repeated = tensor::i64_tensor_with(&allocator, vec![1, 2], |_| 3)?;
         assert!(FixedKvAppend::admit(&repeated, 3, 4).is_none());
+        Ok(())
+    }
+    #[test]
+    fn failed_host_alias_write_restores_new_row_and_keeps_committed_cursor() -> anyhow::Result<()> {
+        let session = super::super::tests::tiny_decoder(false);
+        let io = super::super::tests::tiny_decoder_io();
+        let mut decoder = NativeDecodeSession::from_session_with_io(session, &io)?;
+        let name = "cache";
+        let mut map = PendingPastMap::new(None, [Ok((name, 4, true))])?;
+        let initial = [1., 2., 3., 4.];
+        map.insert_owned(name, Tensor::from_f32(&[1, 1, 4, 1], &initial)?, 4)?;
+        decoder.past = map.finish()?;
+        decoder.current_len = 2;
+
+        let result: anyhow::Result<()> = decoder.with_host_past(|_, prior, undo| {
+            let tensor = prior.exclusive_entries().unwrap().get_mut(name).unwrap();
+            let tensor = Arc::get_mut(tensor).unwrap().ready_mut().unwrap();
+            let bytes = tensor.unique_host_bytes_mut()?;
+            let range = 8..12;
+            undo.push((name.into(), range.start, bytes[range.clone()].to_vec()));
+            bytes[range].copy_from_slice(&99f32.to_le_bytes());
+            anyhow::bail!("fixture returns a failure after writing a permitted row")
+        });
+        assert!(result.is_err());
+        assert_eq!(decoder.current_len(), 2);
+        assert_eq!(decoder.past[name].to_vec_f32(), initial);
+        assert!(
+            decoder.past.exclusive_entries().is_some(),
+            "retry can borrow the restored cache"
+        );
         Ok(())
     }
 }
