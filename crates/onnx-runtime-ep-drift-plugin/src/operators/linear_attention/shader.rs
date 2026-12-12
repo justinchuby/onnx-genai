@@ -214,12 +214,18 @@ fn checked_product(a: i32, b: i32) -> Result<i32> {
         .ok_or_else(|| error("shader grid exceeds INT32 geometry"))
 }
 
+pub(super) struct FusedGatedRmsShader {
+    pub gate_shape: [i32; 4],
+    pub gate_read: String,
+    pub epsilon: f32,
+}
+
 pub(super) fn recurrent_program(
     geometry: [i32; 15],
     scale: f32,
     gates: GateInputs,
 ) -> Result<RecurrentProgram> {
-    recurrent_program_with_gate_storage(geometry, scale, gates, [None; 2], false, false)
+    recurrent_program_with_gate_storage(geometry, scale, gates, [None; 2], false, false, None)
 }
 
 #[derive(Clone, Copy)]
@@ -237,6 +243,7 @@ pub(super) fn recurrent_program_with_gate_storage(
     [decay_storage, beta_storage]: [Option<GateStorage>; 2],
     flat_value: bool,
     tiled_state: bool,
+    fused_gated_rms: Option<FusedGatedRmsShader>,
 ) -> Result<RecurrentProgram> {
     let [
         batch_count,
@@ -510,13 +517,21 @@ MAIN_FUNCTION($0) {{
             format!("    float beta_rate = {beta_read};")
         };
         // Keep each value tile's prior state in registers and reduce the
-        // key axis within one SIMD group (zero workgroup barriers).
-        if key_width % TILED_KEY_PARTS == 0 && key_width / TILED_KEY_PARTS <= 16 {
+        // key axis within one SIMD group (zero workgroup barriers unless
+        // fusing GatedRms across all value tiles of one head in one workgroup).
+        if let Some(gr) = fused_gated_rms {
             let parts = TILED_KEY_PARTS;
             let value_slices = 32 / parts;
-            let key_tiles = key_width / parts;
             let tiles = (slices + value_slices - 1) / value_slices;
-            let workgroups = (tiles + 3) / 4;
+            if key_width % parts != 0 || key_width / parts > 16 || tiles > 16 {
+                return Err(error(
+                    "fused GatedRms requires key_width % 16 == 0, key_width <= 256, and slices <= 32",
+                ));
+            }
+            let key_tiles = key_width / parts;
+            let wg_threads = (tiles * 32) as u32;
+            let eps_bits = gr.epsilon.to_bits();
+            let gate_read = gr.gate_read;
             let reduce = |value: &str| {
                 (0..parts.ilog2())
                     .map(|bit| {
@@ -527,6 +542,103 @@ MAIN_FUNCTION($0) {{
             };
             let retrieved_reduce = reduce("retrieved");
             let readout_reduce = reduce("readout");
+            inputs.push(port(c"rms_scale", [1, 1, 1, value_width], None));
+            inputs.push(port(c"rms_gate", gr.gate_shape, None));
+            let source = format!(
+                r#"
+MAIN_FUNCTION($0) {{
+  threadgroup float rms_partials[{tiles}];
+  int local_id = ucl::GetLocalId<0>();
+  int sg = local_id / 32;
+  int lane = local_id % 32;
+  int part = lane / {value_slices};
+  int value_lane = lane % {value_slices};
+  int slice = sg * {value_slices} + value_lane;
+  int row = ucl::GetGlobalId<1>();
+  int token_row = row / {state_heads};
+  int head = row % {state_heads};
+  int key_head = head / {k_repeat};
+  int query_head = head / {query_repeat};
+  float4 state[{key_tiles}];
+  {factor_stmt}
+  float4 retrieved = float4(0.0f);
+  #pragma unroll
+  for (int tile = 0; tile < {key_tiles}; ++tile) {{
+    int dim = part + tile * {parts};
+    float4 prior = float4(0.0f);
+    if (slice < {slices}) {{
+      int offset = (row * {key_width} + dim) * {slices} + slice;
+      prior = args.past.Read(0, 0, offset) * factor;
+    }}
+    state[tile] = prior;
+    float key = args.k.Read(key_head, token_row, dim / 4)[dim % 4];
+    retrieved = fma(prior, float4(key), retrieved);
+  }}
+  {retrieved_reduce}
+  retrieved = simd_shuffle(retrieved, ushort(value_lane));
+  float4 readout = float4(0.0f);
+  if (slice < {slices}) {{
+    {beta_stmt}
+    float4 update = ({value_read} - retrieved) * beta_rate;
+    #pragma unroll
+    for (int tile = 0; tile < {key_tiles}; ++tile) {{
+      int dim = part + tile * {parts};
+      int offset = (row * {key_width} + dim) * {slices} + slice;
+      float key = args.k.Read(key_head, token_row, dim / 4)[dim % 4];
+      float query = args.q.Read(query_head, token_row, dim / 4)[dim % 4];
+      float4 next = fma(update, float4(key), state[tile]);
+      readout = fma(next, float4(query), readout);
+      args.present.Write(next, 0, 0, offset);
+    }}
+  }}
+  {readout_reduce}
+  float4 result = (part == 0 && slice < {slices}) ? readout * {scale:e}f : float4(0.0f);
+  float sg_sq = ucl::SubGroupReduceAdd(dot(result, result));
+  if (lane == 0) rms_partials[sg] = sg_sq;
+  ucl::SyncThreads<WorkGroup, Local>();
+  if (part == 0 && slice < {slices}) {{
+    float total = 0.0f;
+    for (int s = 0; s < {tiles}; ++s) total += rms_partials[s];
+    float rms = sqrt(total / float({value_width}) + ucl::Reinterpret<uint, float>({eps_bits}u));
+    float4 rms_s = args.rms_scale.Read(0, 0, slice);
+    float4 gated_out;
+    {{
+      #pragma clang fp reassociate(off)
+      #pragma clang fp contract(off)
+      float4 normalized = (result / ucl::Init<float4>(rms)) * rms_s;
+      {gate_read}
+      float4 sigmoid = 1.0f / (1.0f + exp(-gate));
+      gated_out = normalized * sigmoid;
+    }}
+    args.dst.Write(gated_out, head, token_row, slice);
+  }}
+}}
+"#
+            );
+            return Ok(RecurrentProgram {
+                inputs,
+                outputs,
+                grid: [wg_threads as i32, rows, 1],
+                workgroup: Some([wg_threads, 1, 1]),
+                source,
+            });
+        }
+        if key_width % TILED_KEY_PARTS == 0 && key_width / TILED_KEY_PARTS <= 16 {
+            let parts = TILED_KEY_PARTS;
+            let value_slices = 32 / parts;
+            let key_tiles = key_width / parts;
+            let tiles = (slices + value_slices - 1) / value_slices;
+            let reduce = |value: &str| {
+                (0..parts.ilog2())
+                    .map(|bit| {
+                        let shift = value_slices << bit;
+                        format!("{value} += ucl::SubGroupShuffleDown({value}, {shift}u);\n")
+                    })
+                    .collect::<String>()
+            };
+            let retrieved_reduce = reduce("retrieved");
+            let readout_reduce = reduce("readout");
+            let workgroups = (tiles + 3) / 4;
             let source = format!(
                 r#"
 MAIN_FUNCTION($0) {{
@@ -650,6 +762,11 @@ MAIN_FUNCTION($0) {{
             workgroup: Some([TILED_STATE_WORKGROUP, 1, 1]),
             source,
         });
+    }
+    if fused_gated_rms.is_some() {
+        return Err(error(
+            "fused GatedRms requires the tiled single-step LinearAttention path",
+        ));
     }
     source.push_str(&format!("    float4 delta = {value_read};\n"));
     let decay_state = match decay {
