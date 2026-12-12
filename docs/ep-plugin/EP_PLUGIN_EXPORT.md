@@ -46,6 +46,13 @@ input and output staging. Decoder state, portable state files and private Host
 arenas are outside this profile. `NativeDecodeDevice::Plugin` remains the
 Host profile even when `require_full_graph` is set.
 
+For explicit Native Device configurations, `require_governed_factory(ordinal)`
+selects the separate `nxrt_ep_create_governed_factory_v1` admission handshake.
+This admission-only slice rejects rather than creating an ungoverned factory;
+the host lease ABI and producer accounting are not implemented. It never calls
+`CreateEpFactories` or the legacy pre-factory configuration hook in this mode.
+The default and ORT factory paths are unchanged.
+
 ## TRUE NOW (verified 2026-08-10)
 
 These facts were verified personally by running the commands below on the branch.

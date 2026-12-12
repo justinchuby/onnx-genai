@@ -38,6 +38,19 @@ mod runtime;
 mod semantic_state;
 mod session_options;
 pub use session_options::PluginSessionOptions;
+
+/// Native-only factory export. Nonzero return rejects creation and must leave
+/// the output null. The device ordinal is local to the selected plugin.
+pub const GOVERNED_FACTORY_V1: &[u8] = b"nxrt_ep_create_governed_factory_v1";
+
+/// V1 admission handshake. A producer must reject until it can honor the
+/// host-governed allocation contract; it must not delegate to its ORT export.
+pub type CreateGovernedFactoryV1 = unsafe extern "C" fn(
+    u32,
+    *const std::ffi::c_char,
+    *const onnx_genai_ort_sys::OrtApiBase,
+    *mut *mut onnx_genai_ort_sys::OrtEpFactory,
+) -> u32;
 pub mod shared_tensor;
 mod weights;
 
@@ -140,6 +153,7 @@ pub struct PluginLibrary {
     session_options: PluginSessionOptions,
     device_execution: bool,
     empty_device_enumeration: bool,
+    governed_device_ordinal: Option<u32>,
 }
 
 impl PluginLibrary {
@@ -164,6 +178,7 @@ impl PluginLibrary {
             session_options: PluginSessionOptions::default(),
             device_execution: false,
             empty_device_enumeration: false,
+            governed_device_ordinal: None,
         })
     }
 
@@ -202,6 +217,13 @@ impl PluginLibrary {
         self
     }
 
+    /// Require the Native-only governed factory for this plugin-local ordinal.
+    /// This never falls back to the ORT factory and requires the Device profile.
+    pub fn require_governed_factory(mut self, ordinal: u32) -> Self {
+        self.governed_device_ordinal = Some(ordinal);
+        self
+    }
+
     /// Read the optional function-candidacy callback from the pinned image.
     ///
     /// # Safety
@@ -222,6 +244,12 @@ impl PluginLibrary {
         &self,
         registration: Option<&CStr>,
     ) -> Result<Option<Arc<shared_tensor::PluginSharedTensorAllocator>>> {
+        if let Some(ordinal) = self.governed_device_ordinal {
+            return Err(EpError::EpLoadFailed {
+                path: self.path.clone(),
+                reason: format!("legacy shared allocation cannot honor Native governed device {ordinal}; use a host-lease-capable plugin and runtime"),
+            });
+        }
         shared_tensor::PluginSharedTensorAllocator::from_image(&self.image, registration)
     }
 }

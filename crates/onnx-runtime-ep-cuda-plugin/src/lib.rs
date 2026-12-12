@@ -789,6 +789,27 @@ pub unsafe extern "C" fn ReleaseEpFactory(
 // Re-export panic_to_fail_status for tests (mirrors the macro pattern).
 pub use onnx_runtime_ep_plugin::panic_to_fail_status;
 
+/// Reject Native governed admission until CUDA can retain host lease
+/// accounting across allocator teardown and quarantine.
+///
+/// # Safety
+/// `out` must be null or writable for one factory pointer.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn nxrt_ep_create_governed_factory_v1(
+    _ordinal: u32,
+    _name: *const std::ffi::c_char,
+    _api: *const onnx_runtime_ep_plugin::onnx_genai_ort_sys::OrtApiBase,
+    out: *mut *mut onnx_runtime_ep_plugin::onnx_genai_ort_sys::OrtEpFactory,
+) -> u32 {
+    if !out.is_null() {
+        unsafe { out.write(std::ptr::null_mut()) };
+    }
+    1
+}
+
+const _: onnx_runtime_ep_api::abi::CreateGovernedFactoryV1 =
+    nxrt_ep_create_governed_factory_v1;
+
 /// The diagnostic message emitted when the plugin is built **without** the
 /// `cuda` feature. This is the exact string passed to `panic_to_fail_status`
 /// on the fail-closed path in [`CreateEpFactories`]; it is defined here (rather

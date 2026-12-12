@@ -89,6 +89,7 @@ pub struct TrustedDevicePlugin {
     device_label: String,
     session_options: onnx_runtime_ep_api::abi::PluginSessionOptions,
     empty_enumeration: bool,
+    governed_device_ordinal: Option<u32>,
 }
 
 impl TrustedDevicePlugin {
@@ -116,7 +117,15 @@ impl TrustedDevicePlugin {
             device_label,
             session_options,
             empty_enumeration,
+            governed_device_ordinal: None,
         }
+    }
+
+    /// Require Native governed factory admission for this plugin-local ordinal.
+    /// Currently fails closed until host lease accounting is available.
+    pub fn require_governed_factory(mut self, ordinal: u32) -> Self {
+        self.governed_device_ordinal = Some(ordinal);
+        self
     }
 
     #[cfg(feature = "native-backend")]
@@ -135,7 +144,7 @@ impl TrustedDevicePlugin {
         cpu: std::sync::Arc<dyn onnx_runtime_ep_api::ExecutionProvider>,
     ) -> onnx_runtime_ep_api::Result<onnx_runtime_session::PluginExecutionProvider> {
         // SAFETY: Only the unsafe constructor can mint this immutable configuration.
-        unsafe {
+        let provider = unsafe {
             onnx_runtime_session::PluginExecutionProvider::new_trusted_device(
                 self.library.clone(),
                 self.registration_name.clone(),
@@ -145,6 +154,10 @@ impl TrustedDevicePlugin {
                 self.session_options.clone(),
                 self.empty_enumeration,
             )
+        }?;
+        match self.governed_device_ordinal {
+            Some(ordinal) => provider.require_governed_factory(ordinal),
+            None => Ok(provider),
         }
     }
 }

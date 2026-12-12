@@ -158,15 +158,6 @@ impl PluginRuntime {
             *mut usize,
         ) -> *mut ort::OrtStatus;
         type ReleaseEpFactory = unsafe extern "C" fn(*mut ort::OrtEpFactory) -> *mut ort::OrtStatus;
-        // SAFETY: Symbol types match ONNX Runtime's plugin EP C ABI.
-        let create = unsafe { lib.library().get::<CreateEpFactories>(b"CreateEpFactories") }.map_err(|err| {
-            EpError::EpLoadFailed {
-                path: library_path.to_path_buf(),
-                reason: format!(
-                    "CreateEpFactories symbol was not found ({err}); fix by using an ONNX Runtime plugin-EP library built against the plugin EP C ABI"
-                ),
-            }
-        })?;
         // SAFETY: Optional release symbol from the same plugin ABI.
         let release_factory = unsafe {
             lib.library()
@@ -178,6 +169,44 @@ impl PluginRuntime {
         let mut num_factories = 0usize;
         let name_ptr = registration_name.map_or(ptr::null(), CStr::as_ptr);
         let entries = &library.session_options.pre_factory;
+        if let Some(ordinal) = library.governed_device_ordinal {
+            let error = |reason| EpError::EpLoadFailed {
+                path: library_path.to_path_buf(),
+                reason,
+            };
+            if !library.device_execution || !entries.is_empty() {
+                return Err(error(
+                    "governed factory requires the trusted Native Device profile and no legacy pre-factory options; select that profile and remove nxrt.pre_factory entries".into(),
+                ));
+            }
+            // SAFETY: the explicitly trusted image exports this versioned signature.
+            let create = unsafe {
+                lib.library().get::<super::CreateGovernedFactoryV1>(super::GOVERNED_FACTORY_V1)
+            }
+            .map_err(|err| error(format!(
+                "governed factory for device {ordinal} requires nxrt_ep_create_governed_factory_v1 ({err}); use a plugin with Native governed allocation support"
+            )))?;
+            // V1 only supports capability rejection until the lease ABI exists.
+            // No producer can create an admissible factory with this handshake.
+            let code = unsafe { create(ordinal, name_ptr, ort_api_base(), &mut factories[0]) };
+            if let Some(release) = release_factory
+                && !factories[0].is_null()
+            {
+                release_status(unsafe { release(factories[0]) });
+            }
+            return Err(error(format!(
+                "Native governed factory for device {ordinal} unavailable (status {code}); use a host-lease-capable plugin and runtime, or explicitly select the ungoverned profile"
+            )));
+        }
+        // SAFETY: Symbol type matches ONNX Runtime's plugin EP C ABI.
+        let create = unsafe { lib.library().get::<CreateEpFactories>(b"CreateEpFactories") }.map_err(|err| {
+            EpError::EpLoadFailed {
+                path: library_path.to_path_buf(),
+                reason: format!(
+                    "CreateEpFactories symbol was not found ({err}); fix by using an ONNX Runtime plugin-EP library built against the plugin EP C ABI"
+                ),
+            }
+        })?;
         if !entries.is_empty() {
             type Configure =
                 unsafe extern "C" fn(*const *const c_char, *const *const c_char, usize) -> u32;
@@ -707,6 +736,52 @@ impl Kernel for PluginCompiledKernel {
 mod factory_release_tests {
     use super::*;
     use std::sync::atomic::AtomicUsize;
+
+    #[test]
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    #[cfg_attr(miri, ignore = "requires the OS dynamic loader and a C compiler")]
+    fn governed_factory_is_explicit_and_never_uses_the_legacy_export() {
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+        let dir = root.join("target").join(format!("governed-factory-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        struct Cleanup(std::path::PathBuf);
+        impl Drop for Cleanup {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_dir_all(&self.0);
+            }
+        }
+        let _cleanup = Cleanup(dir.clone());
+        for hook in [false, true] {
+            let path = dir.join(if hook { "versioned.so" } else { "legacy.so" });
+            assert!(std::process::Command::new("cc")
+                .args(["-shared", "-fPIC", if hook { "-DHAS_HOOK=1" } else { "-DHAS_HOOK=0" }])
+                .arg(root.join("tests/fixtures/wheel_roots.c"))
+                .arg("-o")
+                .arg(&path)
+                .status()
+                .unwrap()
+                .success());
+            let legacy = unsafe { super::super::PluginLibrary::open(&path) }.unwrap();
+            let error = |library: &super::super::PluginLibrary| {
+                PluginRuntime::create_factory(library, Some(c"fixture"))
+                    .err().expect("fixture must reject creation").to_string()
+            };
+            assert!(error(&legacy).contains("CreateEpFactories returned no factories"));
+            let requested = legacy.require_governed_factory(7);
+            assert!(error(&requested).contains("requires the trusted Native Device profile"));
+            let device = unsafe { requested.with_device_execution() };
+            let message = error(&device);
+            assert!(message.contains(if hook { "device 7 unavailable (status 73)" } else {
+                "device 7 requires nxrt_ep_create_governed_factory_v1"
+            }), "{message}");
+            if hook {
+                let malformed = device.require_governed_factory(8);
+                for _ in 0..2 {
+                    assert!(error(&malformed).contains("device 8 unavailable (status 0)"));
+                }
+            }
+        }
+    }
 
     #[repr(C)]
     struct Factory {
