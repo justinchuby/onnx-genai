@@ -84,7 +84,7 @@ strip = true
 build = "cp312-*"
 skip = "*-musllinux_*"
 test-requires = ["pytest>=7"]
-test-command = 'python "{project}/tests/python_wheel_smoke.py" "{project}/../../tests/fixtures/tiny-llm" && python -m pytest "{project}/tests/test_genai.py" -q'
+test-command = 'python "{package}/tests/python_wheel_smoke.py" "{project}/tests/fixtures/tiny-llm" && python -m pytest "{package}/tests/test_genai.py" -q'
 
 [tool.cibuildwheel.linux]
 # Linux wheel builds run inside a manylinux container, so provision bindgen's
