@@ -2646,6 +2646,7 @@ dependencies = [
  "onnx-genai-scheduler",
  "onnx-genai-tokenizers",
  "onnx-genai-toktrie-hf-tokenizers",
+ "onnx-runtime-cuda-memory",
  "onnx-runtime-ep-api",
  "onnx-runtime-ep-cpu",
  "onnx-runtime-ep-cuda",
