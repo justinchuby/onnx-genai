@@ -875,6 +875,16 @@ fn exercise_synthetic_import(logical_prefix: bool) -> anyhow::Result<()> {
         let error = plan.stage(&source, &cut, &mut target).unwrap_err();
         assert!(error.to_string().contains("failure at slot 1"), "{error:#}");
     }
+    {
+        let _pressure =
+            scope.reserve_external(before, crate::ProcessorAllocationRole::SemanticState)?;
+        let error = plan.stage(&source, &cut, &mut target).unwrap_err();
+        assert!(
+            format!("{error:#}").contains("admit the complete Native past map"),
+            "{error:#}"
+        );
+        assert_eq!(memory.available(onnx_runtime_memory_api::Tier::Host), 0);
+    }
     assert!(version.matches(&source.past));
     assert_eq!(state_bytes(&source), source_bytes);
     assert_eq!(source.current_len(), 8);
