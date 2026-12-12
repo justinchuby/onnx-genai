@@ -11,6 +11,7 @@ pub(super) struct NativeStateBinding {
     pub sequence_axis: Option<usize>,
     pub exact_cpu_update: Option<ExactCpuUpdate>,
     pub(super) single_slot_alias: bool,
+    pub(super) verify_state: VerifyState,
     batch_axis: Option<usize>,
     shape: Vec<Dim>,
     dtype: DataType,
@@ -23,6 +24,13 @@ pub(super) enum ExactCpuUpdate {
     Append { token_axis: usize },
     Replace,
 }
+
+#[derive(Clone, Copy)]
+pub(super) enum VerifyState {
+    CompactKv(u32),
+    WholeReplacement,
+    Unsupported,
+}
 enum SeedBytes {
     Scalar(Vec<u8>),
     Elements(Tensor),
@@ -34,12 +42,7 @@ fn private_incoming_use(graph: &Graph, input: ValueId) -> Option<(NodeId, u32)> 
         return None;
     };
     // Positional uses omit both graph returns and reads through lexical capture.
-    if graph.outputs.contains(&input)
-        || graph
-            .captured_inputs_by_node()
-            .values()
-            .any(|captures| captures.contains(&input))
-    {
+    if graph.outputs.contains(&input) || has_capture(graph, input) {
         return None;
     }
     Some((consumer, slot))
@@ -48,6 +51,18 @@ fn private_incoming_use(graph: &Graph, input: ValueId) -> Option<(NodeId, u32)> 
 // Admit only an actual compiled partition whose state output is a Scatter
 // of its own input. The only source of indices is the decoder's position port.
 fn fixed_slot_partition(graph: &Graph, past: &str, present: &str, positions: &str) -> Option<()> {
+    let producer = fixed_kv_partition(graph, past, present, positions, true)?;
+    onnx_runtime_session::plugin_supports_host_alias(producer, past, present, positions, 2, 1)
+        .then_some(())
+}
+
+fn fixed_kv_partition<'a>(
+    graph: &'a Graph,
+    past: &str,
+    present: &str,
+    positions: &str,
+    single_slot: bool,
+) -> Option<&'a onnx_runtime_ir::Node> {
     let past_id = graph
         .inputs
         .iter()
@@ -59,7 +74,10 @@ fn fixed_slot_partition(graph: &Graph, past: &str, present: &str, positions: &st
         .copied()
         .find(|&id| graph.value(id).name.as_deref() == Some(present))?;
     let producer = graph.value(present_id).producer?;
-    if private_incoming_use(graph, past_id)?.0 != producer {
+    if private_incoming_use(graph, past_id)?.0 != producer
+        || (!single_slot
+            && (!graph.value(present_id).consumers.is_empty() || has_capture(graph, present_id)))
+    {
         return None;
     }
     let body = onnx_runtime_session::plugin_shape_graph(graph.node(producer))?;
@@ -73,19 +91,34 @@ fn fixed_slot_partition(graph: &Graph, past: &str, present: &str, positions: &st
         .iter()
         .copied()
         .find(|&id| body.value(id).name.as_deref() == Some(present))?;
-    fixed_slot_body(body, input, output, positions)?;
-    onnx_runtime_session::plugin_supports_host_alias(
-        graph.node(producer),
-        past,
-        present,
-        positions,
-        2,
-        1,
-    )
-    .then_some(())
+    // The shape replay graph declares partition-boundary initializers as
+    // formal inputs. For compact verification, consult the executable graph
+    // to distinguish those constants from real overridable graph inputs.
+    let constant_graph = if single_slot { body } else { graph };
+    fixed_kv_body(body, constant_graph, input, output, positions, single_slot)?;
+    Some(graph.node(producer))
 }
 
+fn has_capture(graph: &Graph, value: ValueId) -> bool {
+    graph
+        .captured_inputs_by_node()
+        .values()
+        .any(|captures| captures.contains(&value))
+}
+
+#[cfg(test)]
 fn fixed_slot_body(body: &Graph, input: ValueId, output: ValueId, positions: &str) -> Option<()> {
+    fixed_kv_body(body, body, input, output, positions, true)
+}
+
+fn fixed_kv_body(
+    body: &Graph,
+    constant_graph: &Graph,
+    input: ValueId,
+    output: ValueId,
+    positions: &str,
+    single_slot: bool,
+) -> Option<()> {
     use onnx_runtime_ir::Attribute;
 
     let producer_of = |id| body.value(id).producer.map(|id| body.node(id));
@@ -118,12 +151,19 @@ fn fixed_slot_body(body: &Graph, input: ValueId, output: ValueId, positions: &st
             let [Some(_), Some(update), Some(indices)] = scatter.inputs.as_slice() else {
                 return None;
             };
+            if !single_slot {
+                let gather = producer_of(*indices)?;
+                let positions = gather.inputs.first().copied().flatten()?;
+                complete_tail_shape(body, input, *update, positions)?;
+            }
             // Validate the writer's extent independently of the position shape:
             // TensorScatter starts at one scalar but can write many rows.
-            if !matches!(
-                body.value(*update).tensor_shape()?.as_slice(),
-                [_, _, Dim::Static(1), _]
-            ) {
+            if single_slot
+                && !matches!(
+                    body.value(*update).tensor_shape()?.as_slice(),
+                    [_, _, Dim::Static(1), _]
+                )
+            {
                 return None;
             }
             let gather = producer_of(*indices)?;
@@ -131,7 +171,7 @@ fn fixed_slot_body(body: &Graph, input: ValueId, output: ValueId, positions: &st
                 return None;
             };
             let Some(onnx_runtime_ir::WeightRef::Inline(index_value)) =
-                body.initializers.get(index)
+                constant_graph.initializers.get(index)
             else {
                 return None;
             };
@@ -139,7 +179,7 @@ fn fixed_slot_body(body: &Graph, input: ValueId, output: ValueId, positions: &st
                 || gather.op_type != "Gather"
                 || !gather.overload.is_empty()
                 || !matches!(gather.attr("axis"), Some(Attribute::Int(1)))
-                || !body.is_constant_initializer(*index)
+                || !constant_graph.is_constant_initializer(*index)
                 || !index_value.dims.is_empty()
                 || index_value.dtype != DataType::Int64
                 || index_value.data.as_slice() != [0; 8]
@@ -163,11 +203,89 @@ fn fixed_slot_body(body: &Graph, input: ValueId, output: ValueId, positions: &st
             {
                 return None;
             }
-            unsqueeze.inputs.first().copied().flatten()?
+            let slot = unsqueeze.inputs.first().copied().flatten()?;
+            if !single_slot {
+                let [Some(_), Some(_), Some(updates)] = scatter.inputs.as_slice() else {
+                    return None;
+                };
+                complete_tail_shape(body, input, *updates, slot)?;
+                let [Some(_), Some(axes)] = unsqueeze.inputs.as_slice() else {
+                    return None;
+                };
+                let onnx_runtime_ir::WeightRef::Inline(axes_values) =
+                    constant_graph.initializers.get(axes)?
+                else {
+                    return None;
+                };
+                if !constant_graph.is_constant_initializer(*axes)
+                    || axes_values.dtype != DataType::Int64
+                    || axes_values.dims != [2]
+                    || axes_values.data.len() != 16
+                {
+                    return None;
+                }
+                let mut axes = [0; 2];
+                for (axis, bytes) in axes.iter_mut().zip(axes_values.data.chunks_exact(8)) {
+                    *axis = i64::from_le_bytes(bytes.try_into().ok()?);
+                    if *axis < 0 {
+                        *axis += 4;
+                    }
+                }
+                axes.sort_unstable();
+                if axes != [1, 3] {
+                    return None;
+                }
+                let [Some(_), Some(target)] = expand.inputs.as_slice() else {
+                    return None;
+                };
+                let shape = producer_of(*target)?;
+                if !shape.is_default_domain()
+                    || !shape.overload.is_empty()
+                    || shape.op_type != "Shape"
+                    || shape.inputs != [Some(*updates)]
+                    || !shape.attributes.is_empty()
+                {
+                    return None;
+                }
+            }
+            slot
         }
+
         _ => return None,
     };
     (body.inputs.contains(&slot) && body.value(slot).name.as_deref() == Some(positions))
+        .then_some(())
+}
+
+// BNSH candidate rows must use the decoder's position extent and cover
+// exactly the same batch, heads and channels as the retained history.
+fn complete_tail_shape(
+    body: &Graph,
+    history: ValueId,
+    updates: ValueId,
+    positions: ValueId,
+) -> Option<()> {
+    let history = body.value(history).tensor_shape()?;
+    let updates = body.value(updates).tensor_shape()?;
+    let positions = body.value(positions).tensor_shape()?;
+    let (
+        [Dim::Static(1), Dim::Static(heads), _, Dim::Static(width)],
+        [
+            Dim::Static(1),
+            Dim::Static(update_heads),
+            draft,
+            Dim::Static(update_width),
+        ],
+        [Dim::Static(1), positions_rows],
+    ) = (history.as_slice(), updates.as_slice(), positions.as_slice())
+    else {
+        return None;
+    };
+    (*heads != 0
+        && *width != 0
+        && heads == update_heads
+        && width == update_width
+        && draft == positions_rows)
         .then_some(())
 }
 
@@ -446,9 +564,8 @@ impl NativeStateBindings {
                     _ => None,
                 }
             };
-            let single_slot_alias = declared.is_some_and(|(group, port)| {
-                group.aliasing == onnx_genai_metadata::StateAliasing::Permitted
-                    && group.kind == StateKind::FullAttention
+            let fixed_kv = declared.is_some_and(|(group, port)| {
+                group.kind == StateKind::FullAttention
                     && matches!(
                         port.role,
                         Some(
@@ -456,20 +573,48 @@ impl NativeStateBindings {
                                 | onnx_genai_metadata::StatePortRole::Value
                         )
                     )
-                    && group.layout == "head_major_bnsh"
                     && matches!(update, StateUpdate::Replace)
-                    && io
-                        .and_then(|io| io.position_ids_input.as_deref())
-                        .is_some_and(|positions| {
-                            fixed_slot_partition(session.graph(), input, output, positions)
-                                .is_some()
-                        })
             });
+            let positions = io.and_then(|io| io.position_ids_input.as_deref());
+            let single_slot_alias = fixed_kv
+                && declared.is_some_and(|(group, _)| {
+                    group.layout == "head_major_bnsh"
+                        && group.aliasing == onnx_genai_metadata::StateAliasing::Permitted
+                })
+                && positions.is_some_and(|positions| {
+                    fixed_slot_partition(session.graph(), input, output, positions).is_some()
+                });
+            let verify_tail_rows = positions
+                .filter(|_| {
+                    fixed_kv
+                        && meta.dtype == DataType::Float16
+                        && declared.is_some_and(|(group, _)| {
+                            onnx_genai_metadata::named_state_kv_layout(&group.layout)
+                                == Some(onnx_genai_metadata::KvCacheLayout::head_major_bnsh())
+                        })
+                })
+                .and_then(|positions| {
+                    let node =
+                        fixed_kv_partition(session.graph(), input, output, positions, false)?;
+                    onnx_runtime_session::plugin_host_kv_tail_rows(node, input, output, positions)
+                });
+            let verify_state = match verify_tail_rows {
+                Some(rows) => VerifyState::CompactKv(rows),
+                None if matches!(update, StateUpdate::Replace)
+                    && declared.is_some_and(|(group, _)| {
+                        matches!(group.kind, StateKind::Recurrent | StateKind::Encoder)
+                    }) =>
+                {
+                    VerifyState::WholeReplacement
+                }
+                None => VerifyState::Unsupported,
+            };
             let binding = NativeStateBinding {
                 update,
                 sequence_axis,
                 exact_cpu_update,
                 single_slot_alias,
+                verify_state,
                 batch_axis,
                 shape: effective_shape,
                 dtype: meta.dtype,
@@ -868,9 +1013,12 @@ mod fixed_slot_tests {
     }
 
     #[cfg(unix)]
-    #[test]
-    fn undeclared_compiled_scatter_failure_does_not_expose_the_committed_cache()
-    -> anyhow::Result<()> {
+    fn fixture_plugin(
+        compact: bool,
+    ) -> anyhow::Result<(
+        tempfile::TempDir,
+        Arc<onnx_runtime_session::PluginExecutionProvider>,
+    )> {
         let directory = tempfile::tempdir()?;
         let library = directory
             .path()
@@ -878,7 +1026,13 @@ mod fixed_slot_tests {
         let manifest = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
         let headers = manifest.join("../onnx-genai-ort/ort-sys/third_party/onnxruntime/include");
         let source = manifest.join("src/native_decode/fixtures/host_alias_failure.c");
-        let output = std::process::Command::new("cc")
+        let mut cc = std::process::Command::new("cc");
+        if compact {
+            cc.arg("-DNXRT_VERIFY_TAIL_FIXTURE")
+                .arg("-I")
+                .arg(manifest.join("../onnx-runtime-ep-api/include"));
+        }
+        let output = cc
             .arg(if cfg!(target_os = "macos") {
                 "-dynamiclib"
             } else {
@@ -910,6 +1064,14 @@ mod fixed_slot_tests {
             )?
             .without_cpu_fallback(),
         );
+        Ok((directory, plugin))
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn undeclared_compiled_scatter_failure_does_not_expose_the_committed_cache()
+    -> anyhow::Result<()> {
+        let (_directory, plugin) = fixture_plugin(false)?;
         let (graph, _, _) = scatter_graph();
         let mut session = InferenceSession::builder()
             .model_graph(graph, Arc::new(onnx_runtime_loader::WeightStore::default()))
@@ -957,6 +1119,411 @@ mod fixed_slot_tests {
         assert_eq!(past.to_vec_f32(), history);
         assert_eq!(session.run(&inputs)?[0].to_vec_f32(), [1., 2., 17., 4.]);
         assert_eq!(past.to_vec_f32(), history);
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    fn verify_fixture_graph(hybrid: bool, heads: usize) -> anyhow::Result<Graph> {
+        use onnx_genai_mobius::builder::{GraphBuilder, Input, Limits};
+
+        let mut graph = GraphBuilder::new(Limits {
+            max_nodes: 24,
+            max_inline_bytes: 1024,
+        });
+        let time = graph.symbol("draft")?;
+        let ids = graph.input("ids", DataType::Int64, vec![1.into(), time])?;
+        let positions = graph.input("positions", DataType::Int64, vec![1.into(), time])?;
+        let past = graph.input(
+            "past",
+            DataType::Float16,
+            vec![1.into(), 2.into(), 8.into(), 1.into()],
+        )?;
+        let counter = hybrid
+            .then(|| graph.input("counter", DataType::Int64, vec![1.into()]))
+            .transpose()?;
+        let mut ops = graph.ops();
+        let f16 = ops.cast(&ids, DataType::Float16)?;
+        let one_head = ops.onnx("Unsqueeze", &[(&f16).into(), Input::Ints(&[1, 3])], &[])?;
+        let updates = if heads == 1 {
+            one_head
+        } else {
+            ops.onnx(
+                "Concat",
+                &[(&one_head).into(), (&one_head).into()],
+                &[("axis", Attribute::Int(1))],
+            )?
+        };
+        let present = if hybrid {
+            let indices = ops.onnx(
+                "Unsqueeze",
+                &[(&positions).into(), Input::Ints(&[1, 3])],
+                &[],
+            )?;
+            let shape = ops.shape(&updates)?;
+            let indices = ops.onnx("Expand", &[(&indices).into(), (&shape).into()], &[])?;
+            ops.onnx(
+                "ScatterElements",
+                &[(&past).into(), (&indices).into(), (&updates).into()],
+                &[("axis", Attribute::Int(2))],
+            )?
+        } else {
+            let offset = ops.onnx(
+                "Gather",
+                &[(&positions).into(), Input::I64(0)],
+                &[("axis", Attribute::Int(1))],
+            )?;
+            ops.onnx(
+                "TensorScatter",
+                &[(&past).into(), (&updates).into(), (&offset).into()],
+                &[],
+            )?
+        };
+        let nonzero = ops.onnx("NonZero", &[(&ids).into()], &[])?;
+        let indices = ops.onnx("Gather", &[(&nonzero).into(), Input::I64(0)], &[])?;
+        let mut fp32 = ops.cast(&indices, DataType::Float32)?;
+        let mut next_counter = None;
+        if let Some(counter) = &counter {
+            let offset = ops.cast(counter, DataType::Float32)?;
+            fp32 = ops.add(&fp32, &offset)?;
+            let dims = ops.shape(&ids)?;
+            let count = ops.onnx("Gather", &[(&dims).into(), Input::Ints(&[1])], &[])?;
+            next_counter = Some(ops.add(counter, &count)?);
+        }
+        let logit = ops.onnx("Unsqueeze", &[(&fp32).into(), Input::Ints(&[0, 2])], &[])?;
+        let logits = ops.onnx(
+            "Concat",
+            &[(&logit).into(), (&logit).into()],
+            &[("axis", Attribute::Int(2))],
+        )?;
+        graph.output("present", &present)?;
+        graph.output("logits", &logits)?;
+        if let Some(next_counter) = next_counter {
+            graph.output("next_counter", &next_counter)?;
+        }
+        let mut graph = graph.finish()?;
+        graph.opset_imports.insert(String::new(), 29);
+        let present = graph.outputs[0];
+        graph
+            .value_mut(present)
+            .set_tensor_facts(DataType::Float16, static_shape([1, 2, 8, 1]));
+        Ok(graph)
+    }
+
+    #[cfg(unix)]
+    fn verify_fixture_decoder(
+        plugin: Arc<onnx_runtime_session::PluginExecutionProvider>,
+        hybrid: bool,
+    ) -> anyhow::Result<NativeDecodeSession> {
+        verify_fixture_decoder_with_carry_kind(plugin, hybrid, StateKind::Recurrent)
+    }
+
+    #[cfg(unix)]
+    fn verify_fixture_decoder_with_carry_kind(
+        plugin: Arc<onnx_runtime_session::PluginExecutionProvider>,
+        hybrid: bool,
+        carry_kind: StateKind,
+    ) -> anyhow::Result<NativeDecodeSession> {
+        use onnx_genai_metadata::{
+            BatchLayout, DecoderStateGroup, DecoderStateInitializer, DecoderStateInitializerOrigin,
+            DecoderStatePort, ScalarValue, StateAliasing, StatePortRole, TensorContract,
+        };
+        let session = InferenceSession::builder()
+            .model_graph(
+                verify_fixture_graph(hybrid, 2)?,
+                Arc::new(onnx_runtime_loader::WeightStore::default()),
+            )
+            .execution_provider(plugin)
+            .option("optimization", "none")
+            .build()?;
+        let partition = fixed_kv_partition(session.graph(), "past", "present", "positions", false)
+            .with_context(|| {
+                let describe = |graph: &Graph| {
+                    graph.nodes.values().map(|node| {
+                        let names = |value| graph.value(value).name.as_deref().unwrap_or("unnamed");
+                        format!("{}({:?}) -> {:?}", node.op_type,
+                            node.inputs.iter().flatten().copied().map(names).collect::<Vec<_>>(),
+                            node.outputs.iter().flatten().copied().map(names).collect::<Vec<_>>())
+                    }).collect::<Vec<_>>()
+                };
+                format!("the fixture must have an isolated, positions-indexed compiled KV update: outer {:?}, body {:?}",
+                    describe(session.graph()),
+                    session.graph().nodes.values().filter_map(onnx_runtime_session::plugin_shape_graph).map(describe).collect::<Vec<_>>())
+            })?;
+        assert_eq!(
+            onnx_runtime_session::plugin_host_kv_tail_rows(
+                partition,
+                "past",
+                "present",
+                "positions"
+            ),
+            Some(3),
+            "the fixture must retain its kernel-sized boundary and opt in"
+        );
+        let contract = TensorContract {
+            dtype: "float16".into(),
+            shape: [1, 2, 8, 1]
+                .into_iter()
+                .map(TensorDimension::Fixed)
+                .collect(),
+            optional: false,
+            batch_layout: BatchLayout::RequestAligned { axis: 0 },
+            padding: vec![],
+        };
+        let mut io = DecoderAbi {
+            token_input: Some("ids".into()),
+            position_ids_input: Some("positions".into()),
+            logits_output: Some("logits".into()),
+            kv_ownership: Some(KvOwnership::Owned),
+            kv_inputs: Some(vec!["past".into()]),
+            kv_outputs: Some(vec!["present".into()]),
+            state_groups: vec![DecoderStateGroup {
+                name: "fixed-key".into(),
+                kind: StateKind::FullAttention,
+                update: Some(StateUpdate::Replace),
+                sequence_axis: None,
+                properties: None,
+                layout: if carry_kind == StateKind::FullAttention {
+                    "head_major_bnsh".into()
+                } else {
+                    "bnsh".into()
+                },
+                aliasing: StateAliasing::Forbidden,
+                reuse: Default::default(),
+                capabilities: Default::default(),
+                ports: vec![DecoderStatePort {
+                    input: "past".into(),
+                    output: "present".into(),
+                    contract: contract.clone(),
+                    batch_axis: Some(0),
+                    recurrence: ShapeRecurrence::Invariant,
+                    maximum_extent: None,
+                    role: Some(StatePortRole::Key),
+                    layer: Some(0),
+                    initializer: Some(DecoderStateInitializer {
+                        origin: DecoderStateInitializerOrigin::Literal,
+                        contract,
+                        value: LiteralValue::Scalar(ScalarValue::Float(0.)),
+                    }),
+                }],
+            }],
+            ..Default::default()
+        };
+        if hybrid {
+            let contract = TensorContract {
+                dtype: "int64".into(),
+                shape: vec![TensorDimension::Fixed(1)],
+                optional: false,
+                batch_layout: BatchLayout::Shared,
+                padding: vec![],
+            };
+            io.state_pairs = Some(vec![onnx_genai_metadata::LoopStatePair {
+                input: "counter".into(),
+                output: "next_counter".into(),
+            }]);
+            io.state_groups.push(DecoderStateGroup {
+                name: "counter".into(),
+                kind: carry_kind,
+                update: Some(StateUpdate::Replace),
+                sequence_axis: None,
+                properties: None,
+                layout: if carry_kind == StateKind::Recurrent {
+                    "scalar_counter".into()
+                } else {
+                    "bnsh".into()
+                },
+                aliasing: StateAliasing::Forbidden,
+                reuse: Default::default(),
+                capabilities: Default::default(),
+                ports: vec![DecoderStatePort {
+                    input: "counter".into(),
+                    output: "next_counter".into(),
+                    contract: contract.clone(),
+                    batch_axis: None,
+                    recurrence: ShapeRecurrence::Invariant,
+                    maximum_extent: None,
+                    role: (carry_kind == StateKind::FullAttention).then_some(StatePortRole::Value),
+                    layer: Some(0),
+                    initializer: Some(DecoderStateInitializer {
+                        origin: DecoderStateInitializerOrigin::Literal,
+                        contract,
+                        value: LiteralValue::Scalar(ScalarValue::Integer(10)),
+                    }),
+                }],
+            });
+        }
+
+        NativeDecodeSession::from_session_with_io(session, &io)
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn compact_host_verify_declines_mixed_attention_bindings() -> anyhow::Result<()> {
+        let (_directory, plugin) = fixture_plugin(true)?;
+        let mut decoder =
+            verify_fixture_decoder_with_carry_kind(plugin, true, StateKind::FullAttention)?;
+        assert!(matches!(
+            decoder.state_bindings.get("past").unwrap().verify_state,
+            VerifyState::CompactKv(3)
+        ));
+        assert!(matches!(
+            decoder.state_bindings.get("counter").unwrap().verify_state,
+            VerifyState::Unsupported
+        ));
+        decoder.decode(&[1, 2], 0)?;
+        let before = decoder.past.clone();
+        assert!(decoder.stage_cpu_verify_tail(&[3, 4], 2)?.is_none());
+        assert_eq!(decoder.current_len(), 2);
+        for (name, owner) in &before {
+            assert!(Arc::ptr_eq(owner, &decoder.past[name]));
+        }
+        assert_eq!(decoder.decode_verify(&[3, 4], 2)?.len(), 2);
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn compact_scatter_elements_requires_exact_index_coverage() -> anyhow::Result<()> {
+        for (heads, expected) in [(1, false), (2, true)] {
+            let graph = verify_fixture_graph(true, heads)?;
+            let past = graph
+                .inputs
+                .iter()
+                .copied()
+                .find(|&id| graph.value(id).name.as_deref() == Some("past"))
+                .unwrap();
+            let present = graph.outputs[0];
+            assert_eq!(
+                fixed_kv_body(&graph, &graph, past, present, "positions", false).is_some(),
+                expected
+            );
+            if expected {
+                let mut graph = graph;
+                let scatter = graph.node(graph.value(present).producer.unwrap());
+                let indices = scatter.inputs[1].unwrap();
+                let expand_id = graph.value(indices).producer.unwrap();
+                let expand = graph.node(expand_id);
+                let original_target = expand.inputs[1];
+                let unsqueeze =
+                    graph.node(graph.value(expand.inputs[0].unwrap()).producer.unwrap());
+                let axes = unsqueeze.inputs[1].unwrap();
+                let target =
+                    graph.create_value(DataType::Int64, onnx_runtime_ir::static_shape([4]));
+                graph.node_mut(expand_id).inputs[1] = Some(target);
+                assert!(fixed_kv_body(&graph, &graph, past, present, "positions", false).is_none());
+                graph.node_mut(expand_id).inputs[1] = original_target;
+                graph.set_initializer(
+                    axes,
+                    onnx_runtime_ir::WeightRef::Inline(Arc::new(
+                        onnx_runtime_ir::TensorData::from_raw(
+                            DataType::Int64,
+                            vec![2],
+                            [2i64, 3].into_iter().flat_map(i64::to_le_bytes).collect(),
+                        ),
+                    )),
+                );
+                assert!(fixed_kv_body(&graph, &graph, past, present, "positions", false).is_none());
+            }
+        }
+        Ok(())
+    }
+    #[cfg(unix)]
+    #[test]
+    fn compact_host_verify_publishes_only_the_accepted_prefix() -> anyhow::Result<()> {
+        let (_directory, plugin) = fixture_plugin(true)?;
+        let draft = [77, 4, 5];
+        for accepted in [0, 2, 3] {
+            let mut staged = verify_fixture_decoder(plugin.clone(), false)?;
+            let mut clean = verify_fixture_decoder(plugin.clone(), false)?;
+            staged.decode(&[1, 2], 0)?;
+            clean.decode(&[1, 2], 0)?;
+            let original = staged.past["past"].try_as_host_bytes()?.to_vec();
+            let retained = (accepted == 2).then(|| staged.past.clone());
+            let original_address = staged.past["past"].as_bytes().as_ptr();
+            let (rows, tail) = staged.stage_cpu_verify_tail(&draft, 2)?.context(
+                "the fixture rejects full verification and must admit its compact contract",
+            )?;
+            assert_eq!(staged.current_len(), 2);
+            assert_eq!(staged.past["past"].try_as_host_bytes()?, original);
+            for (index, token) in draft.iter().copied().enumerate().take(accepted) {
+                let reference = clean.decode(&[token], 2 + index)?;
+                assert!(
+                    rows[index]
+                        .iter()
+                        .zip(&reference[0])
+                        .all(|(a, b)| a.to_bits() == b.to_bits())
+                );
+            }
+            staged.finish_cpu_verify_tail(tail, accepted)?;
+            assert_eq!(staged.current_len(), 2 + accepted);
+            assert_eq!(
+                staged.past["past"].try_as_host_bytes()?,
+                clean.past["past"].try_as_host_bytes()?
+            );
+            if let Some(retained) = retained {
+                assert_eq!(retained["past"].try_as_host_bytes()?, original);
+            } else {
+                assert_eq!(staged.past["past"].as_bytes().as_ptr(), original_address);
+            }
+            let expected = clean.decode(&[6], 2 + accepted)?;
+            let actual = staged.decode(&[6], 2 + accepted)?;
+            assert!(
+                actual[0]
+                    .iter()
+                    .zip(&expected[0])
+                    .all(|(a, b)| a.to_bits() == b.to_bits())
+            );
+        }
+        let mut staged = verify_fixture_decoder(plugin, false)?;
+        staged.decode(&[1, 2], 0)?;
+        let original = staged.past["past"].try_as_host_bytes()?.to_vec();
+        assert!(staged.stage_cpu_verify_tail(&[3, 4, 5, 6], 2)?.is_none());
+        let Err(error) = staged.stage_cpu_verify_tail(&[99, 4], 2) else {
+            bail!("fixture should fail after obtaining and writing the compact output");
+        };
+        assert!(format!("{error:#}").contains("fixture failed after writing compact candidates"));
+        assert_eq!(staged.current_len(), 2);
+        assert_eq!(staged.past["past"].try_as_host_bytes()?, original);
+        let retained = staged.past.clone();
+        assert_eq!(staged.decode_verify(&[3, 4, 5, 6], 2)?.len(), 4);
+        assert_eq!(retained["past"].try_as_host_bytes()?, original);
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn compact_host_verify_replays_hybrid_state_atomically() -> anyhow::Result<()> {
+        let (_directory, plugin) = fixture_plugin(true)?;
+        let mut staged = verify_fixture_decoder(plugin.clone(), true)?;
+        let mut clean = verify_fixture_decoder(plugin, true)?;
+        staged.decode(&[1, 2], 0)?;
+        clean.decode(&[1, 2], 0)?;
+        let failed_draft = [77, 99, 5];
+        let (_, tail) = staged
+            .stage_cpu_verify_tail(&failed_draft, 2)?
+            .context("hybrid verify should stage KV and whole replacement state")?;
+        let error = staged.finish_cpu_verify_tail(tail, 2).unwrap_err();
+        assert!(format!("{error:#}").contains("fixture failed after writing compact candidates"));
+        assert_eq!(staged.current_len(), 2);
+        for name in ["past", "counter"] {
+            assert_eq!(staged.past[name].as_bytes(), clean.past[name].as_bytes());
+        }
+        let draft = [77, 4, 5];
+        let (_, tail) = staged
+            .stage_cpu_verify_tail(&draft, 2)?
+            .context("hybrid decoder should still admit compact KV after a completed failure")?;
+        staged.finish_cpu_verify_tail(tail, 2)?;
+        for (index, &token) in draft[..2].iter().enumerate() {
+            clean.decode(&[token], 2 + index)?;
+        }
+        for name in ["past", "counter"] {
+            assert_eq!(staged.past[name].as_bytes(), clean.past[name].as_bytes());
+        }
+        let actual = staged.decode(&[6], 4)?;
+        let expected = clean.decode(&[6], 4)?;
+        assert_eq!(
+            actual[0].iter().map(|x| x.to_bits()).collect::<Vec<_>>(),
+            expected[0].iter().map(|x| x.to_bits()).collect::<Vec<_>>()
+        );
         Ok(())
     }
 
