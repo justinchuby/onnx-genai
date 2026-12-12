@@ -76,9 +76,88 @@ pub enum NativeDecodeDevice {
         /// Some admits original mappings under the Engine's governed Host domain.
         plugin_host_resources: Option<NativePluginHostResources>,
     },
+    /// Strict Device execution for static, stateless workflow components only.
+    TrustedDevicePlugin(TrustedDevicePlugin),
+}
+
+/// An explicitly trusted plugin configuration for synchronous Device execution.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct TrustedDevicePlugin {
+    library: std::path::PathBuf,
+    registration_name: Option<String>,
+    provider_name: String,
+    device_label: String,
+    session_options: onnx_runtime_ep_api::abi::PluginSessionOptions,
+    empty_enumeration: bool,
+}
+
+impl TrustedDevicePlugin {
+    /// Bind a trusted image and its options to one Device profile.
+    ///
+    /// # Safety
+    /// The image loaded from `library` must be trusted for the lifetime of this
+    /// configuration and its clones. All invocation work must be ordered before
+    /// the supplied stream's flush (if applicable) and synchronous readback.
+    /// No detached work may retain boundary allocations or compute state past
+    /// readback. These guarantees must hold for the selected registration,
+    /// device and options.
+    pub unsafe fn new(
+        library: std::path::PathBuf,
+        registration_name: Option<String>,
+        provider_name: String,
+        device_label: String,
+        session_options: onnx_runtime_ep_api::abi::PluginSessionOptions,
+        empty_enumeration: bool,
+    ) -> Self {
+        Self {
+            library,
+            registration_name,
+            provider_name,
+            device_label,
+            session_options,
+            empty_enumeration,
+        }
+    }
+
+    #[cfg(feature = "native-backend")]
+    pub(crate) fn provider_name(&self) -> &str {
+        &self.provider_name
+    }
+
+    #[cfg(feature = "native-backend")]
+    pub(crate) fn library(&self) -> &std::path::Path {
+        &self.library
+    }
+
+    #[cfg(feature = "native-backend")]
+    pub(crate) fn execution_provider(
+        &self,
+        cpu: std::sync::Arc<dyn onnx_runtime_ep_api::ExecutionProvider>,
+    ) -> onnx_runtime_ep_api::Result<onnx_runtime_session::PluginExecutionProvider> {
+        // SAFETY: Only the unsafe constructor can mint this immutable configuration.
+        unsafe {
+            onnx_runtime_session::PluginExecutionProvider::new_trusted_device(
+                self.library.clone(),
+                self.registration_name.clone(),
+                self.provider_name.clone(),
+                self.device_label.clone(),
+                cpu,
+                self.session_options.clone(),
+                self.empty_enumeration,
+            )
+        }
+    }
 }
 
 impl NativeDecodeDevice {
+    #[cfg(feature = "native-backend")]
+    pub(crate) fn require_retained_state_support(&self) -> anyhow::Result<()> {
+        anyhow::ensure!(
+            !matches!(self, Self::TrustedDevicePlugin(_)),
+            "trusted Device plugins support only static stateless workflow components; select a Host plugin for decoder state or retained arenas"
+        );
+        Ok(())
+    }
     /// The CUDA device ordinal this decode session targets, if any.
     ///
     /// An unspecified index defaults to ordinal 0 (matching the load path,
@@ -92,7 +171,8 @@ impl NativeDecodeDevice {
             NativeDecodeDevice::Cuda { index } => Some(index.unwrap_or(0)),
             NativeDecodeDevice::Cpu
             | NativeDecodeDevice::HybridExperts { .. }
-            | NativeDecodeDevice::Plugin { .. } => None,
+            | NativeDecodeDevice::Plugin { .. }
+            | NativeDecodeDevice::TrustedDevicePlugin(_) => None,
         }
     }
 }

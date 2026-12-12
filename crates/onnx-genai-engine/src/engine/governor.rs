@@ -141,6 +141,14 @@ pub(crate) fn validate_native_decode_device(
 ) -> anyhow::Result<crate::native_decode::NativeDecodeDevice> {
     match device {
         crate::native_decode::NativeDecodeDevice::Cpu => Ok(device),
+        crate::native_decode::NativeDecodeDevice::TrustedDevicePlugin(ref plugin) => {
+            anyhow::ensure!(
+                plugin.library().is_file(),
+                "trusted Device plugin library '{}' is missing; configure the path to the trusted plugin image",
+                plugin.library().display()
+            );
+            Ok(device)
+        }
         crate::native_decode::NativeDecodeDevice::HybridExperts { .. } => {
             crate::native_decode_device::validate_hybrid_expert_configuration(&device)?;
             Ok(device)
