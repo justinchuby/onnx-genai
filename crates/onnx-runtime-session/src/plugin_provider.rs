@@ -231,9 +231,31 @@ impl PluginExecutionProvider {
         session: &crate::InferenceSession,
         inputs: Vec<onnx_runtime_ep_api::abi::PluginDeviceInput<'_>>,
     ) -> onnx_runtime_ep_api::Result<Vec<onnx_runtime_ep_api::abi::PluginDeviceTensor>> {
+        self.resident_partition_kernel(session)?
+            .execute_to_device_outputs(inputs)
+    }
+
+    /// Execute a trusted complete partition with an explicit disposition for
+    /// each Session output. This does not publish logical state.
+    pub fn run_partition_with_output_dispositions(
+        &self,
+        session: &crate::InferenceSession,
+        inputs: Vec<onnx_runtime_ep_api::abi::PluginDeviceInput<'_>>,
+        dispositions: &[onnx_runtime_ep_api::abi::PluginOutputDisposition],
+    ) -> onnx_runtime_ep_api::Result<Vec<onnx_runtime_ep_api::abi::PluginDeviceOutput>> {
+        self.resident_partition_kernel(session)?
+            .execute_with_output_dispositions(inputs, dispositions)
+    }
+
+    fn resident_partition_kernel(
+        &self,
+        session: &crate::InferenceSession,
+    ) -> onnx_runtime_ep_api::Result<PluginCompiledKernel> {
         let error = |message: &str| EpError::KernelFailed(message.into());
         if !matches!(self.identity.profile, PluginProfile::TrustedDevice { .. }) {
-            return Err(error("resident partition execution requires an explicitly trusted Device plugin"));
+            return Err(error(
+                "resident partition execution requires an explicitly trusted Device plugin",
+            ));
         }
         let graph = session.graph();
         let mut nodes = graph.nodes.values();
@@ -241,14 +263,24 @@ impl PluginExecutionProvider {
             error("resident partition execution requires a session lowered to one complete plugin partition")
         })?;
         if nodes.next().is_some()
-            || !node.inputs.iter().copied().eq(graph.inputs.iter().copied().map(Some))
-            || !node.outputs.iter().copied().eq(graph.outputs.iter().copied().map(Some))
+            || !node
+                .inputs
+                .iter()
+                .copied()
+                .eq(graph.inputs.iter().copied().map(Some))
+            || !node
+                .outputs
+                .iter()
+                .copied()
+                .eq(graph.outputs.iter().copied().map(Some))
         {
-            return Err(error("resident partition boundary does not match the complete session input/output order; compile a standalone partition with matching ports"));
+            return Err(error(
+                "resident partition boundary does not match the complete session input/output order; compile a standalone partition with matching ports",
+            ));
         }
         let kernel = artifact_kernel(node, &self.identity)?;
         kernel.require_stateless_semantic_inventory()?;
-        kernel.execute_to_device_outputs(inputs)
+        Ok(kernel)
     }
 
     /// Create a plugin bridge. Names come from `ep_compat` metadata; the bridge

@@ -54,6 +54,11 @@ runtime without Host readback. The caller retains its previous bindings and
 is responsible for publishing replacements through its state transaction.
 This does not change ordinary Engine dispatch or enable retained decoder state.
 
+For mixed outputs, `run_partition_with_output_dispositions` accepts one
+disposition per Session output. A stream-aware plugin completes the invocation
+once, then only `Host` outputs are copied back. `Resident` outputs retain their
+Device backing, and neither kind is returned if completion or readback fails.
+
 `NativeResidentPluginState` is an explicit, thread-local Engine participant
 for a fixed-shape partition whose outputs are all declared recurrent
 successors. The first turn supplies Host seeds; subsequent turns borrow the
