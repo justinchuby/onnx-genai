@@ -635,12 +635,6 @@ impl Span<'_> {
         }
         Ok(())
     }
-
-    fn overlaps(self, other: Self) -> bool {
-        self.buffer.handle.ptr() == other.buffer.handle.ptr()
-            && self.offset < other.offset + other.bytes
-            && other.offset < self.offset + self.bytes
-    }
 }
 
 pub(crate) struct Dispatch<'a> {
@@ -699,17 +693,50 @@ impl Dispatch<'_> {
         }
         let inputs = bind(self.inputs, &self.executable.inputs, "input")?;
         let outputs = bind(self.outputs, &self.executable.outputs, "output")?;
+        // Check writability and detect overlapping output spans in O(O log O + I log O)
+        // instead of O(O * (I + O)): sort output spans by (buffer_ptr, offset), check
+        // adjacent output pairs, then test each input against same-handle outputs with
+        // an MRU miss cache (most inputs share only 1-2 immutable weight handles).
+        let mut out_spans: Vec<(usize, usize, usize, usize)> =
+            Vec::with_capacity(self.outputs.len());
         for (index, &output) in self.outputs.iter().enumerate() {
             output.check_writable()?;
-            if self
-                .inputs
-                .iter()
-                .chain(&self.outputs[..index])
-                .any(|&other| output.overlaps(other))
-            {
+            let ptr = output.buffer.handle.ptr() as usize;
+            out_spans.push((ptr, output.offset, output.offset + output.bytes, index));
+        }
+        out_spans.sort_unstable_by_key(|&(ptr, off, _, _)| (ptr, off));
+        for pair in out_spans.windows(2) {
+            let (p0, _, e0, i0) = pair[0];
+            let (p1, s1, _, i1) = pair[1];
+            if p0 == p1 && s1 < e0 {
+                let later = i0.max(i1);
                 return Err(invalid(format!(
-                    "output {index} overlaps another bound span in the same dispatch"
+                    "output {later} overlaps another bound span in the same dispatch"
                 )));
+            }
+        }
+        let mut last_miss_ptr = 0usize;
+        for &input in self.inputs {
+            let ptr = input.buffer.handle.ptr() as usize;
+            if ptr == last_miss_ptr {
+                continue;
+            }
+            let pos = out_spans.partition_point(|&(p, _, _, _)| p < ptr);
+            if pos >= out_spans.len() || out_spans[pos].0 != ptr {
+                last_miss_ptr = ptr;
+                continue;
+            }
+            let in_start = input.offset;
+            let in_end = input.offset + input.bytes;
+            for &(p, out_start, out_end, out_idx) in &out_spans[pos..] {
+                if p != ptr {
+                    break;
+                }
+                if out_start < in_end && in_start < out_end {
+                    return Err(invalid(format!(
+                        "output {out_idx} overlaps another bound span in the same dispatch"
+                    )));
+                }
             }
         }
         Ok((inputs, outputs))
