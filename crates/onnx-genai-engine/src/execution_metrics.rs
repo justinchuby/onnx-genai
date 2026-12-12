@@ -1,5 +1,6 @@
 //! Execution-side Prometheus observations. This authority outlives model unload
 //! and transaction rollback; HTTP publication never creates compute events.
+
 use std::{
     cell::RefCell,
     marker::PhantomData,
@@ -10,6 +11,55 @@ use std::{
     },
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
+
+/// Snapshot of the native CUDA backend's process-wide weight-offload counters.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct CudaOffloadSnapshot {
+    pub page_ins: u64,
+    pub hits: u64,
+    pub evictions: u64,
+    pub materialize_ns: u64,
+    pub htod_ns: u64,
+    pub admit_sync_ns: u64,
+    pub staging_fill_bytes: u64,
+    pub staging_fill_regions: u64,
+    pub staging_fill_calls: u64,
+    pub materialize_fallback_calls: u64,
+    pub htod_bytes: u64,
+    pub vram_alloc_ns: u64,
+    pub vram_free_ns: u64,
+    pub budget_bytes: u64,
+    pub peak_resident_bytes: u64,
+    pub content_resident_bytes: u64,
+    pub mapped_physical_bytes: u64,
+    pub physical_owned_bytes: u64,
+}
+
+/// Read the native CUDA backend's current weight-offload counters.
+#[cfg(feature = "native-cuda")]
+pub fn cuda_offload_stats() -> CudaOffloadSnapshot {
+    let stats = onnx_runtime_ep_cuda::global_offload_stats();
+    CudaOffloadSnapshot {
+        page_ins: stats.page_ins,
+        hits: stats.hits,
+        evictions: stats.evictions,
+        materialize_ns: stats.materialize_ns,
+        htod_ns: stats.htod_ns,
+        admit_sync_ns: stats.admit_sync_ns,
+        staging_fill_bytes: stats.staging_fill_bytes,
+        staging_fill_regions: stats.staging_fill_regions,
+        staging_fill_calls: stats.staging_fill_calls,
+        materialize_fallback_calls: stats.materialize_fallback_calls,
+        htod_bytes: stats.htod_bytes,
+        vram_alloc_ns: stats.vram_alloc_ns,
+        vram_free_ns: stats.vram_free_ns,
+        budget_bytes: stats.budget_bytes,
+        peak_resident_bytes: stats.peak_resident_bytes,
+        content_resident_bytes: stats.content_resident_bytes,
+        mapped_physical_bytes: stats.mapped_physical_bytes,
+        physical_owned_bytes: stats.physical_owned_bytes,
+    }
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ExecutionClass {
