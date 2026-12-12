@@ -86,6 +86,81 @@ impl Module for SlidingWindowMask {
     }
 }
 
+/// Opt-in causal attention over leading token rows and a trailing window.
+/// The mask consumes absolute positions rather than inferring them from cache length.
+#[derive(Clone)]
+pub struct PrefixWindowMask {
+    prefix: i64,
+    width: i64,
+}
+
+pub struct PrefixWindowInputs {
+    /// Nonnegative int64 absolute query positions, in query row order.
+    pub query_positions: Value,
+    /// Nonnegative int64 absolute key positions, one per K/V row in storage order.
+    /// Include current keys and provide each logical token at most once.
+    pub key_positions: Value,
+}
+
+impl PrefixWindowMask {
+    /// Both counts must be positive; width includes the current query token.
+    pub fn new(prefix: usize, width: usize) -> Result<Self> {
+        let prefix = i64::try_from(prefix)
+            .ok()
+            .filter(|&n| n > 0)
+            .ok_or_else(|| {
+                MobiusError::InvalidArgument(
+                    "attention prefix length must be positive and fit int64".into(),
+                )
+            })?;
+        Ok(Self {
+            prefix,
+            width: SlidingWindowMask::new(width)?.width,
+        })
+    }
+}
+
+impl Module for PrefixWindowMask {
+    type Inputs = PrefixWindowInputs;
+    /// Boolean `[query_rows, key_rows]` attention keep mask.
+    type Outputs = Value;
+
+    fn forward(&self, op: &mut OpBuilder<'_>, input: PrefixWindowInputs) -> Result<Value> {
+        for (role, value) in [
+            ("query", &input.query_positions),
+            ("key", &input.key_positions),
+        ] {
+            if !op.type_info(value)?.is_some_and(|info| {
+                info.rank() == 1 && info.dtype == onnx_runtime_ir::DataType::Int64
+            }) {
+                return Err(MobiusError::InvalidArgument(format!(
+                    "prefix-window mask {role} positions must be a rank-one int64 tensor of absolute token indices"
+                )));
+            }
+        }
+        let query = op.onnx(
+            "Unsqueeze",
+            &[Input::Value(&input.query_positions), Input::Ints(&[1])],
+            &[],
+        )?;
+        let keys = Input::Value(&input.key_positions);
+        let lower = op.onnx("Sub", &[Input::Value(&query), Input::I64(self.width)], &[])?;
+        let local = op.onnx("Greater", &[keys, Input::Value(&lower)], &[])?;
+        let prefix = op.onnx(
+            "Less",
+            &[Input::Value(&input.key_positions), Input::I64(self.prefix)],
+            &[],
+        )?;
+        let visible = op.onnx("Or", &[Input::Value(&prefix), Input::Value(&local)], &[])?;
+        let causal = op.onnx(
+            "LessOrEqual",
+            &[Input::Value(&input.key_positions), Input::Value(&query)],
+            &[],
+        )?;
+        op.onnx("And", &[Input::Value(&visible), Input::Value(&causal)], &[])
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
