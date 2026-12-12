@@ -1,12 +1,174 @@
 //! Structural proof for the explicit Mobius prefix-window Attention boundary.
 
+use super::{NativePastMap, paged_gqa::RetainedRows};
 use anyhow::{Context, Result, ensure};
 use onnx_genai_metadata::{DecoderAbi, KvOwnership, StateAliasing, StateUpdate};
 use onnx_runtime_ir::{DataType, Dim, Graph, Node, ValueId, WeightRef};
+use onnx_runtime_session::{HostTensorAllocator, Tensor};
 
 pub(super) struct PrefixWindowProof {
     pub prefix: usize,
     pub window: usize,
+}
+
+pub(super) struct Binding {
+    kv: [String; 2],
+    history: String,
+    pub positions: String,
+    proof: PrefixWindowProof,
+}
+
+impl Binding {
+    pub fn resolve(graph: &Graph, abi: &DecoderAbi) -> Option<Self> {
+        graph
+            .nodes
+            .values()
+            .filter(|n| {
+                n.domain.is_empty()
+                    && n.op_type == "Attention"
+                    && n.inputs.get(3).is_some_and(Option::is_some)
+            })
+            .find_map(|node| {
+                let proof = match prove(graph, abi, node) {
+                    Ok(proof) => proof,
+                    Err(reason) => {
+                        tracing::debug!(%reason, "retaining dense Native Attention");
+                        return None;
+                    }
+                };
+                let kv = [
+                    abi.kv_inputs.as_ref()?[0].clone(),
+                    abi.kv_inputs.as_ref()?[1].clone(),
+                ];
+                let history = abi.state_pairs.as_ref()?[0].input.clone();
+                Some(Self {
+                    kv,
+                    history,
+                    positions: abi.position_ids_input.clone()?,
+                    proof,
+                })
+            })
+    }
+
+    pub fn contains(&self, port: &str) -> bool {
+        self.history == port || self.kv.iter().any(|name| name == port)
+    }
+
+    fn cut(&self, cursor: usize) -> RetainedRows {
+        RetainedRows::at(cursor, self.proof.prefix, self.proof.window - 1)
+    }
+
+    pub fn validate_cut(&self, state: &NativePastMap, cursor: usize) -> Result<()> {
+        let cut = self.cut(cursor);
+        for port in &self.kv {
+            ensure!(
+                state
+                    .get(port)
+                    .map_or(cursor == 0, |t| t.shape.get(2) == Some(&cut.len())),
+                "prefix-window '{port}' lacks the retained rows for cursor {cursor}; restore the matching checkpoint"
+            );
+        }
+        if let Some(history) = state.get(&self.history) {
+            self.validate_positions(history, cut.len(), |row| cut.position(row))?;
+        } else {
+            ensure!(
+                cursor == 0,
+                "prefix-window checkpoint has no coordinate history at cursor {cursor}"
+            );
+        }
+        Ok(())
+    }
+
+    pub fn validate_positions(
+        &self,
+        tensor: &Tensor,
+        rows: usize,
+        position: impl Fn(usize) -> usize,
+    ) -> Result<()> {
+        let bytes = tensor.try_as_host_bytes()?;
+        ensure!(
+            tensor.dtype == DataType::Int32
+                && tensor.shape == [1, rows]
+                && rows.checked_mul(4) == Some(bytes.len())
+                && bytes
+                    .chunks_exact(4)
+                    .enumerate()
+                    .all(|(row, bytes)| i32::try_from(position(row))
+                        .is_ok_and(|expected| bytes == expected.to_le_bytes())),
+            "prefix-window coordinate history disagrees with the absolute causal cut; supply sequential absolute positions or restore the matching checkpoint"
+        );
+        Ok(())
+    }
+
+    pub fn stage(
+        &self,
+        allocator: &HostTensorAllocator,
+        port: &str,
+        tensor: &Tensor,
+        cursor: usize,
+        end: usize,
+    ) -> Result<Tensor> {
+        let before = self.cut(cursor);
+        let after = self.cut(end);
+        let incoming = end - cursor;
+        let source_rows = before.len() + incoming;
+        let logical = |row| {
+            if row < before.len() {
+                before.position(row)
+            } else {
+                cursor + (row - before.len())
+            }
+        };
+        let source = |row| {
+            let position = after.position(row);
+            if position >= cursor {
+                Ok(before.len() + (position - cursor))
+            } else {
+                before.slot(position).context(
+                    "prefix-window output references an evicted row; restore the matching cut",
+                )
+            }
+        };
+        let mut shape = tensor.shape.clone();
+        let (axis, heads, row_bytes) = if port == self.history {
+            self.validate_positions(tensor, source_rows, logical)?;
+            (1, 1, 4)
+        } else {
+            let [1, heads, rows, width] = shape.as_slice() else {
+                anyhow::bail!("prefix-window present K/V '{port}' must be batch-one rank-four");
+            };
+            ensure!(
+                tensor.dtype == DataType::Float32 && *rows == source_rows,
+                "prefix-window present K/V '{port}' does not cover the aligned retained rows and append"
+            );
+            (
+                2,
+                *heads,
+                width
+                    .checked_mul(4)
+                    .context("prefix-window K/V row byte length overflows")?,
+            )
+        };
+        let bytes = tensor.try_as_host_bytes()?;
+        shape[axis] = after.len();
+        ensure!(
+            heads
+                .checked_mul(source_rows)
+                .and_then(|n| n.checked_mul(row_bytes))
+                == Some(bytes.len()),
+            "prefix-window '{port}' output backing does not match its declared retained shape"
+        );
+        Ok(allocator.fill(tensor.dtype, shape, |out| {
+            for head in 0..heads {
+                for row in 0..after.len() {
+                    let src = (head * source_rows + source(row)?) * row_bytes;
+                    let dst = (head * after.len() + row) * row_bytes;
+                    out[dst..dst + row_bytes].copy_from_slice(&bytes[src..src + row_bytes]);
+                }
+            }
+            Ok(())
+        })?)
+    }
 }
 
 fn op<'a>(graph: &'a Graph, output: ValueId, kind: &str, arity: usize) -> Result<&'a Node> {

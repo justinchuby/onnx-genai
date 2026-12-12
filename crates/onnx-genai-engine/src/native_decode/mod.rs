@@ -174,6 +174,7 @@ pub struct NativeDecodeSession {
     present_to_past: HashMap<String, String>,
     state_bindings: state_bindings::NativeStateBindings,
     compact_gqa: Vec<paged_gqa::CompactGqaBinding>,
+    prefix_window: Option<prefix_window::Binding>,
     /// Resolved CSA/HCA record transitions whose growth axis is a
     /// backend-owned compressed-record cursor, not the token count.
     ///
@@ -1846,6 +1847,7 @@ impl NativeDecodeSession {
         if self.cuda.is_some()
             || self.cpu_kv.is_some()
             || !self.compact_gqa.is_empty()
+            || self.prefix_window.is_some()
             || self.kv_inputs.is_empty()
             || self.has_recurrent_state()
         {
@@ -1943,7 +1945,7 @@ impl NativeDecodeSession {
         current_len: usize,
     ) -> anyhow::Result<()> {
         anyhow::ensure!(
-            self.compact_gqa.is_empty(),
+            self.compact_gqa.is_empty() && self.prefix_window.is_none(),
             "dense prefix seeding cannot restore compact Native CPU GQA; restore an exact retained window or reset and replay"
         );
         if self.cuda.is_some() || self.cpu_kv.is_some() {

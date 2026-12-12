@@ -1780,7 +1780,7 @@ impl NativeDecodeSession {
         undo: &mut Vec<(String, usize, Vec<u8>)>,
     ) -> anyhow::Result<NativeCpuDecodeResult> {
         let sequence_rows = self.invocation_sequence_rows(token_ids, supplied_inputs)?;
-        if !self.compact_gqa.is_empty() {
+        if !self.compact_gqa.is_empty() || self.prefix_window.is_some() {
             anyhow::ensure!(
                 sequence_rows > 0 && past_len == self.current_len,
                 "compact Native CPU GQA requires nonempty forward rows at the current cursor {}; restore the exact checkpoint before continuing",
@@ -1788,6 +1788,9 @@ impl NativeDecodeSession {
             );
             for compact in &self.compact_gqa {
                 compact.validate_cut(previous, past_len)?;
+            }
+            if let Some(prefix) = &self.prefix_window {
+                prefix.validate_cut(previous, past_len)?;
             }
         }
         let total_len = past_len
@@ -1825,6 +1828,14 @@ impl NativeDecodeSession {
                     .map(|(name, tensor)| (name.as_str(), tensor.tensor())),
             )
             .collect::<Vec<_>>();
+        if let Some(prefix) = &self.prefix_window {
+            let positions = bindings
+                .iter()
+                .find(|(name, _)| *name == prefix.positions)
+                .context("prefix-window forward requires its declared absolute position input")?
+                .1;
+            prefix.validate_positions(positions, sequence_rows, |row| past_len + row)?;
+        }
         if let Some(frame) = &self.request_bindings {
             bindings.extend(
                 frame
@@ -2001,6 +2012,17 @@ impl NativeDecodeSession {
             } else if self.conditioning_outputs.contains(&metadata.name) {
                 hidden.insert(metadata.name.clone(), tensor);
             } else if let Some(past) = self.present_to_past.get(&metadata.name) {
+                if let Some(prefix) = self
+                    .prefix_window
+                    .as_ref()
+                    .filter(|binding| binding.contains(past))
+                {
+                    let allocator = tensor::host_tensors_for_session(&self.session)?;
+                    let retained = prefix.stage(&allocator, past, &tensor, past_len, total_len)?;
+                    let rank = retained.shape.len();
+                    next_past.insert_owned(past, retained, rank)?;
+                    continue;
+                }
                 if let Some(compact) = self
                     .compact_gqa
                     .iter()

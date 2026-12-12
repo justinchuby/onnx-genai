@@ -93,28 +93,6 @@ impl CompactGqaBinding {
         source: &Graph,
         abi: &onnx_genai_metadata::DecoderAbi,
     ) -> Result<Option<Graph>> {
-        if abi
-            .state_pairs
-            .as_ref()
-            .is_some_and(|pairs| !pairs.is_empty())
-        {
-            for attention in source.nodes.values().filter(|node| {
-                node.domain.is_empty()
-                    && node.op_type == "Attention"
-                    && node.inputs.get(3).is_some_and(Option::is_some)
-            }) {
-                match super::prefix_window::prove(source, abi, attention) {
-                    Ok(proof) => tracing::debug!(
-                        prefix = proof.prefix,
-                        window = proof.window,
-                        "proved prefix-window graph boundary; retaining dense execution until aligned Host publication is available"
-                    ),
-                    Err(reason) => {
-                        tracing::debug!(%reason, "retaining dense prefix-window candidate")
-                    }
-                }
-            }
-        }
         use onnx_genai_metadata::{
             KvOwnership, SequenceInputKind, StateAliasing, StateKind, StateUpdate,
         };
@@ -337,14 +315,14 @@ impl CompactGqaBinding {
 }
 
 #[derive(Clone, Copy)]
-struct RetainedRows {
+pub(super) struct RetainedRows {
     prefix_end: usize,
     tail_start: usize,
     end: usize,
 }
 
 impl RetainedRows {
-    fn at(end: usize, prefix: usize, tail: usize) -> Self {
+    pub(super) fn at(end: usize, prefix: usize, tail: usize) -> Self {
         let prefix_end = prefix.min(end);
         Self {
             prefix_end,
@@ -353,11 +331,11 @@ impl RetainedRows {
         }
     }
 
-    fn len(self) -> usize {
+    pub(super) fn len(self) -> usize {
         self.prefix_end + (self.end - self.tail_start)
     }
 
-    fn position(self, slot: usize) -> usize {
+    pub(super) fn position(self, slot: usize) -> usize {
         if slot < self.prefix_end {
             slot
         } else {
@@ -365,7 +343,7 @@ impl RetainedRows {
         }
     }
 
-    fn slot(self, position: usize) -> Option<usize> {
+    pub(super) fn slot(self, position: usize) -> Option<usize> {
         if position < self.prefix_end {
             Some(position)
         } else if (self.tail_start..self.end).contains(&position) {
@@ -1691,7 +1669,7 @@ mod tests {
     }
 
     #[test]
-    fn prefix_window_proof_refuses_an_exposed_coordinate_view() -> Result<()> {
+    fn prefix_window_native_restore_matches_dense_and_refuses_exposed_history() -> Result<()> {
         use onnx_genai_mobius::builder::{GraphBuilder, Input, Limits};
         use onnx_runtime_ir::{Attribute, DataType};
         let (_, mut abi, _, _) = compact_gqa_fixture();
@@ -1700,6 +1678,32 @@ mod tests {
             input: "history".into(),
             output: "next_history".into(),
         }]);
+        use onnx_genai_metadata::{
+            LiteralValue, ShapeRecurrence, StateKind, StateUpdate, TensorDimension,
+        };
+        let mut history_group = abi.state_groups[0].clone();
+        history_group.name = "history".into();
+        history_group.kind = StateKind::Recurrent;
+        history_group.sequence_axis = None;
+        history_group.layout = "explicit".into();
+        history_group.update = Some(StateUpdate::Replace);
+        history_group.ports.truncate(1);
+        let port = &mut history_group.ports[0];
+        port.input = "history".into();
+        port.output = "next_history".into();
+        port.layer = None;
+        port.contract.dtype = "int32".into();
+        port.contract.shape = vec![TensorDimension::Fixed(1), TensorDimension::Any];
+        port.maximum_extent = Some(64);
+        port.recurrence = ShapeRecurrence::Bounded {
+            axis: 1,
+            max: String::new(),
+        };
+        let seed = port.initializer.as_mut().unwrap();
+        seed.contract = port.contract.clone();
+        seed.contract.shape[1] = TensorDimension::Fixed(0);
+        seed.value = LiteralValue::Elements(vec![]);
+        abi.state_groups.push(history_group);
         let mut builder = GraphBuilder::new(Limits {
             max_nodes: 100,
             max_inline_bytes: 4096,
@@ -1766,6 +1770,84 @@ mod tests {
             .id;
         let proof = super::super::prefix_window::prove(&graph, &abi, graph.node(attention))?;
         assert_eq!((proof.prefix, proof.window), (2, 3));
+        use super::super::{
+            NativeDecodeSession,
+            sequence_state::{MaterializedPosition, SequenceState},
+        };
+        use onnx_runtime_session::{InferenceSession, Tensor};
+        let session = |g| {
+            InferenceSession::builder()
+                .model_graph_with_keyed_weights(g, vec![])
+                .option("optimization", "basic")
+                .build()
+        };
+        let mut compact = NativeDecodeSession::from_session_with_io(session(graph.clone())?, &abi)?;
+        assert!(compact.prefix_window.is_some());
+        let mut dense_abi = abi.clone();
+        dense_abi.kv_ownership = None;
+        let mut dense =
+            NativeDecodeSession::from_session_with_io(session(graph.clone())?, &dense_abi)?;
+        assert!(dense.prefix_window.is_none());
+        let step =
+            |decoder: &mut NativeDecodeSession, cursor: usize, positions: [i32; 2]| -> Result<_> {
+                let values = [cursor as f32 + 1., cursor as f32 + 2.];
+                decoder.decode_next_logits_with_step_inputs(
+                    &[],
+                    cursor,
+                    &[
+                        ("q".into(), Tensor::from_f32(&[1, 2, 1], &[0.; 2])?),
+                        ("k".into(), Tensor::from_f32(&[1, 2, 1], &[0.; 2])?),
+                        ("v".into(), Tensor::from_f32(&[1, 2, 1], &values)?),
+                        (
+                            "positions".into(),
+                            Tensor::from_raw(
+                                DataType::Int32,
+                                vec![1, 2],
+                                &positions
+                                    .into_iter()
+                                    .flat_map(i32::to_le_bytes)
+                                    .collect::<Vec<_>>(),
+                            )?,
+                        ),
+                    ],
+                )
+            };
+        for cursor in [0, 2, 4] {
+            let p = [cursor as i32, cursor as i32 + 1];
+            assert_eq!(
+                step(&mut compact, cursor, p)?.last(),
+                step(&mut dense, cursor, p)?.last()
+            );
+        }
+        assert_eq!(
+            compact.past["pv"].try_as_slice_f32(),
+            Some([1., 2., 5., 6.].as_slice())
+        );
+        let checkpoint = SequenceState::capture(
+            &mut compact,
+            crate::TokenIds::copy_from(
+                crate::ProcessorAllocationScope::standalone(64),
+                &[0; 6],
+                crate::ProcessorAllocationRole::History,
+            )?,
+        )?;
+        let expected = step(&mut dense, 6, [6, 7])?;
+        assert_eq!(step(&mut compact, 6, [6, 7])?.last(), expected.last());
+        checkpoint.restore_for_continuation(&mut compact, MaterializedPosition(6), &[0; 7])?;
+        assert_eq!(
+            compact.past["history"].try_as_host_bytes()?,
+            [0i32, 1, 4, 5]
+                .into_iter()
+                .flat_map(i32::to_le_bytes)
+                .collect::<Vec<_>>(),
+        );
+        assert!(step(&mut compact, 6, [7, 8]).is_err());
+        assert_eq!(compact.current_len(), 6);
+        assert_eq!(
+            compact.past["pv"].try_as_slice_f32(),
+            Some([1., 2., 5., 6.].as_slice())
+        );
+        assert_eq!(step(&mut compact, 6, [6, 7])?.last(), expected.last());
         let causal = graph
             .nodes
             .values()
@@ -1776,6 +1858,7 @@ mod tests {
             .err()
             .context("exposed history view was accepted")?;
         assert!(error.to_string().contains("shared, exposed or captured"));
+        assert!(super::super::prefix_window::Binding::resolve(&graph, &abi).is_none());
         Ok(())
     }
 

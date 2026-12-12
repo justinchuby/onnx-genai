@@ -75,6 +75,9 @@ impl SequenceState {
         for compact in &decoder.compact_gqa {
             compact.validate_cut(&decoder.past, len)?;
         }
+        if let Some(prefix) = &decoder.prefix_window {
+            prefix.validate_cut(&decoder.past, len)?;
+        }
         anyhow::ensure!(
             len == 0
                 || decoder.exact_source_ports.is_empty()
@@ -107,6 +110,13 @@ impl SequenceState {
             "logical history has {logical_len} tokens at materialized position {len}; retain the exact prefix and at most one pending sampled token"
         );
         for (output, name) in &decoder.present_to_past {
+            if decoder
+                .prefix_window
+                .as_ref()
+                .is_some_and(|binding| binding.contains(name))
+            {
+                continue;
+            }
             if decoder
                 .compact_gqa
                 .iter()
@@ -202,9 +212,13 @@ impl SequenceState {
                 .is_empty()
             && decoder.present_to_past.iter().all(|(output, name)| {
                 decoder
-                    .compact_gqa
-                    .iter()
-                    .any(|compact| compact.past.contains(name))
+                    .prefix_window
+                    .as_ref()
+                    .is_some_and(|binding| binding.contains(name))
+                    || decoder
+                        .compact_gqa
+                        .iter()
+                        .any(|compact| compact.past.contains(name))
                     || decoder
                         .state_bindings
                         .get(name)
@@ -325,6 +339,9 @@ impl SequenceState {
         let graph = self.graph.prepare_restore(decoder)?;
         for compact in &decoder.compact_gqa {
             compact.validate_cut(&graph, self.position())?;
+        }
+        if let Some(prefix) = &decoder.prefix_window {
+            prefix.validate_cut(&graph, self.position())?;
         }
         let outputs = self.conditioning.prepare_restore(decoder)?;
         #[cfg(test)]

@@ -1510,6 +1510,15 @@ impl NativeDecodeSession {
             compressed_state_stats.telemetry_updates = u64::from(device_allocations > 0);
         }
         let compact_gqa = paged_gqa::CompactGqaBinding::resolve(session.graph())?;
+        let prefix_window = if session.device_id().device_type == DeviceType::Cpu
+            && cpu_kv.is_none()
+            && !has_plugin_fused
+            && compact_gqa.is_empty()
+        {
+            io.and_then(|abi| super::prefix_window::Binding::resolve(session.graph(), abi))
+        } else {
+            None
+        };
         for compact in &compact_gqa {
             anyhow::ensure!(
                 session.device_id().device_type == DeviceType::Cpu
@@ -1537,6 +1546,7 @@ impl NativeDecodeSession {
             cuda_owner_leases: None,
             session,
             compact_gqa,
+            prefix_window,
             step_inputs,
             request_bindings: None,
             parameter_inputs: Vec::new(),
