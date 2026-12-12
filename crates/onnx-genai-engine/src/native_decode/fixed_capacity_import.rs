@@ -524,7 +524,7 @@ fn qualify_real_qwen4(profile: AttentionProfile) -> anyhow::Result<()> {
     let mut config = EngineConfig {
         decode_backend: EngineDecodeBackend::Native,
         native_device: Some(NativeDecodeDevice::Cpu),
-        context_limit: NonZeroUsize::new(8),
+        context_limit: NonZeroUsize::new(16),
         ..Default::default()
     };
     // The normal CPU prepare path admits the original mappings with a growing cache.
@@ -921,26 +921,41 @@ fn fixed_capacity_producer_qualification() {
 fn exclusive_growth_keeps_other_owners_and_rejects_the_old_checkpoint() -> anyhow::Result<()> {
     let dir = tempfile::tempdir()?;
     let path = producer::write_fixture(dir.path());
-    let config = crate::EngineConfig {
-        decode_backend: crate::EngineDecodeBackend::Native,
-        native_device: Some(crate::NativeDecodeDevice::Cpu),
-        context_limit: NonZeroUsize::new(8),
-        ..Default::default()
-    };
-    let prepared = crate::Engine::prepare_model_source(
-        &path,
-        &config,
-        None,
-        crate::ModelLoadControl::uncancelled(),
-    )?;
-    let open = || {
-        prepared.open_fixed_capacity_host_decoder(
-            NonZeroUsize::new(8).unwrap(),
-            NonZeroUsize::new(16).unwrap(),
+    let prepare = |context| {
+        let config = crate::EngineConfig {
+            decode_backend: crate::EngineDecodeBackend::Native,
+            native_device: Some(crate::NativeDecodeDevice::Cpu),
+            context_limit: NonZeroUsize::new(context),
+            ..Default::default()
+        };
+        crate::Engine::prepare_model_source(
+            &path,
+            &config,
+            None,
+            crate::ModelLoadControl::uncancelled(),
         )
     };
-    let mut active = open()?;
-    let mut other = open()?;
+    let initial = NonZeroUsize::new(8).unwrap();
+    let larger = NonZeroUsize::new(16).unwrap();
+    let narrow = prepare(8)?;
+    let error = narrow
+        .open_fixed_capacity_host_decoder(initial, larger)
+        .err()
+        .context("8-slot admission incorrectly allowed growth to 16 slots")?
+        .to_string();
+    assert!(
+        error.contains("8 -> 16 exceeds the prepared context ceiling 8"),
+        "{error}"
+    );
+    assert!(
+        error.contains("prepare the model with a context limit of at least 16"),
+        "{error}"
+    );
+    drop(narrow);
+
+    let prepared = prepare(16)?;
+    let mut active = prepared.open_fixed_capacity_host_decoder(initial, larger)?;
+    let mut other = prepared.open_fixed_capacity_host_decoder(initial, larger)?;
     let history = [0, 1, 3, 2, 4, 5, 6, 1];
     active.decode(&history)?;
     other.decode(&history[..6])?;

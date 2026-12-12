@@ -56,7 +56,8 @@ impl PreparedModel {
 
     /// Opt in to a standalone all-visible, fixed-capacity Host decoder with one
     /// admitted growth transition. This owner is independent of every Engine
-    /// conversation. The default prepared graph is not changed.
+    /// conversation. The default prepared graph is not changed. The larger
+    /// capacity must fit within this model's prepared context ceiling.
     #[cfg(feature = "native-backend")]
     pub fn open_fixed_capacity_host_decoder(
         &self,
@@ -75,6 +76,11 @@ impl PreparedModel {
                 && imported.model_config_source.is_none()
                 && imported.image_geometry.is_none(),
             "fixed-capacity Host growth requires a Native CPU token-only GGUF without adapters, companion inputs, or custom model configuration; retain the ordinary decoder for this source"
+        );
+        ensure!(
+            larger.get() <= imported.effective_context,
+            "fixed-capacity Host growth {initial} -> {larger} exceeds the prepared context ceiling {}; prepare the model with a context limit of at least {larger}, or request a smaller destination within this ceiling",
+            imported.effective_context,
         );
         let mut options = imported.build_options;
         options.cache_dtype = onnx_runtime_ir::DataType::Float16;

@@ -251,12 +251,15 @@ history is not live migration.
 
 To opt in before decoding, open `PreparedModel::open_fixed_capacity_host_decoder`
 with the initial and larger capacities on an admitted, token-only Native CPU
-GGUF source. The returned `FixedCapacityHostDecoder` is an exclusive owner,
+GGUF source. Both capacities must fit within the prepared context ceiling:
+prepare for at least 16 to request 8→16. A destination beyond this ceiling
+is refused before reserving decoder resources. The returned
+`FixedCapacityHostDecoder` is an exclusive owner,
 separate from the reusable Engine decoder and all of its conversations. It
 binds both all-visible logical-prefix executors to the same admitted weights,
 Host memory authority and arithmetic profile, with FP16 K/V storage
-independently of the default prepared graph's cache choice. After at least one token is
-committed, call `grow()` once to activate the already prepared larger
+independently of the default prepared graph's cache choice. After at least one
+token is committed, call `grow()` once to activate the already prepared larger
 capacity without replay. Both executors and the temporary copied state must
 fit on that authority; failure leaves the current executor intact, and
 unused transitions can be retried. Other physical owners retain their
