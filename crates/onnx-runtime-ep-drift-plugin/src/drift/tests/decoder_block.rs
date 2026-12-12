@@ -5514,6 +5514,351 @@ fn metal_v5_whole_graph_q8_half_pair_and_la_gated_rms() -> anyhow::Result<()> {
 
 #[test]
 #[ignore = "requires a built Drift v5 Metal backend"]
+fn metal_v5_whole_graph_rms_rotary_and_scatter_pair() -> anyhow::Result<()> {
+    use onnx_runtime_ir::{Attribute, DataType, Node, NodeId, WeightRef, static_shape};
+
+    let device = metal_device()?;
+    let add_i64 = |g: &mut onnx_runtime_ir::Graph, vals: &[i64]| {
+        let id = g.create_value(DataType::Int64, static_shape([vals.len()]));
+        let bytes: Vec<u8> = vals.iter().flat_map(|v| v.to_le_bytes()).collect();
+        g.initializers.insert(
+            id,
+            WeightRef::Inline(std::sync::Arc::new(onnx_runtime_ir::TensorData::from_raw(
+                DataType::Int64,
+                vec![vals.len()],
+                bytes,
+            ))),
+        );
+        id
+    };
+
+    // 1) Fused RMSNormalization (with 5D singleton reshapes & [1, W] scale) + partial split-half RoPE.
+    let heads = 2usize;
+    let width = 32usize;
+    let rotary = 16usize;
+    let half = rotary / 2;
+    let eps = 1e-5_f32;
+    let mut g = ir();
+    g.opset_imports.insert(String::new(), 29);
+    let x_flat = g.create_value(DataType::Float32, static_shape([1, 1, heads * width]));
+    let scale = g.create_value(DataType::Float32, static_shape([1, width]));
+    let cos = g.create_value(DataType::Float32, static_shape([1, 1, rotary]));
+    let sin = g.create_value(DataType::Float32, static_shape([1, 1, rotary]));
+    for id in [x_flat, scale, cos, sin] {
+        g.add_input(id);
+    }
+    let sh_5d = add_i64(&mut g, &[1, 1, heads as i64, 1, width as i64]);
+    let sh_4d = add_i64(&mut g, &[1, 1, heads as i64, width as i64]);
+    let ax_neg1 = add_i64(&mut g, &[-1]);
+    let ax_2 = add_i64(&mut g, &[2]);
+    let z0 = add_i64(&mut g, &[0]);
+    let e_rot = add_i64(&mut g, &[rotary as i64]);
+    let e_half = add_i64(&mut g, &[half as i64]);
+    let e_width = add_i64(&mut g, &[width as i64]);
+
+    let x_5d = g.create_value(DataType::Float32, static_shape([1, 1, heads, 1, width]));
+    let rms_5d = g.create_value(DataType::Float32, static_shape([1, 1, heads, 1, width]));
+    let rms_4d = g.create_value(DataType::Float32, static_shape([1, 1, heads, width]));
+    let front = g.create_value(DataType::Float32, static_shape([1, 1, heads, rotary]));
+    let tail = g.create_value(
+        DataType::Float32,
+        static_shape([1, 1, heads, width - rotary]),
+    );
+    let first = g.create_value(DataType::Float32, static_shape([1, 1, heads, half]));
+    let second = g.create_value(DataType::Float32, static_shape([1, 1, heads, half]));
+    let neg_second = g.create_value(DataType::Float32, static_shape([1, 1, heads, half]));
+    let swapped = g.create_value(DataType::Float32, static_shape([1, 1, heads, rotary]));
+    let cos_4d = g.create_value(DataType::Float32, static_shape([1, 1, 1, rotary]));
+    let sin_4d = g.create_value(DataType::Float32, static_shape([1, 1, 1, rotary]));
+    let prod = g.create_value(DataType::Float32, static_shape([1, 1, heads, rotary]));
+    let cross = g.create_value(DataType::Float32, static_shape([1, 1, heads, rotary]));
+    let rot_out = g.create_value(DataType::Float32, static_shape([1, 1, heads, rotary]));
+    let full_out = g.create_value(DataType::Float32, static_shape([1, 1, heads, width]));
+
+    g.insert_node(Node::new(
+        NodeId(0),
+        "Reshape",
+        vec![Some(x_flat), Some(sh_5d)],
+        vec![x_5d],
+    ));
+    let mut rms = Node::new(
+        NodeId(1),
+        "RMSNormalization",
+        vec![Some(x_5d), Some(scale)],
+        vec![rms_5d],
+    );
+    rms.attributes.insert("axis".into(), Attribute::Int(-1));
+    rms.attributes
+        .insert("epsilon".into(), Attribute::Float(eps));
+    g.insert_node(rms);
+    g.insert_node(Node::new(
+        NodeId(2),
+        "Reshape",
+        vec![Some(rms_5d), Some(sh_4d)],
+        vec![rms_4d],
+    ));
+    g.insert_node(Node::new(
+        NodeId(3),
+        "Slice",
+        vec![Some(rms_4d), Some(z0), Some(e_rot), Some(ax_neg1)],
+        vec![front],
+    ));
+    g.insert_node(Node::new(
+        NodeId(4),
+        "Slice",
+        vec![Some(rms_4d), Some(e_rot), Some(e_width), Some(ax_neg1)],
+        vec![tail],
+    ));
+    g.insert_node(Node::new(
+        NodeId(5),
+        "Slice",
+        vec![Some(front), Some(z0), Some(e_half), Some(ax_neg1)],
+        vec![first],
+    ));
+    g.insert_node(Node::new(
+        NodeId(6),
+        "Slice",
+        vec![Some(front), Some(e_half), Some(e_rot), Some(ax_neg1)],
+        vec![second],
+    ));
+    g.insert_node(Node::new(
+        NodeId(7),
+        "Neg",
+        vec![Some(second)],
+        vec![neg_second],
+    ));
+    let mut cat_sw = Node::new(
+        NodeId(8),
+        "Concat",
+        vec![Some(neg_second), Some(first)],
+        vec![swapped],
+    );
+    cat_sw.attributes.insert("axis".into(), Attribute::Int(-1));
+    g.insert_node(cat_sw);
+    g.insert_node(Node::new(
+        NodeId(9),
+        "Unsqueeze",
+        vec![Some(cos), Some(ax_2)],
+        vec![cos_4d],
+    ));
+    g.insert_node(Node::new(
+        NodeId(10),
+        "Unsqueeze",
+        vec![Some(sin), Some(ax_2)],
+        vec![sin_4d],
+    ));
+    g.insert_node(Node::new(
+        NodeId(11),
+        "Mul",
+        vec![Some(front), Some(cos_4d)],
+        vec![prod],
+    ));
+    g.insert_node(Node::new(
+        NodeId(12),
+        "Mul",
+        vec![Some(swapped), Some(sin_4d)],
+        vec![cross],
+    ));
+    g.insert_node(Node::new(
+        NodeId(13),
+        "Add",
+        vec![Some(prod), Some(cross)],
+        vec![rot_out],
+    ));
+    let mut cat_out = Node::new(
+        NodeId(14),
+        "Concat",
+        vec![Some(rot_out), Some(tail)],
+        vec![full_out],
+    );
+    cat_out.attributes.insert("axis".into(), Attribute::Int(-1));
+    g.insert_node(cat_out);
+    g.add_output(full_out);
+
+    let exec = crate::drift::graph::compile(&device, &g)?;
+    let xv: Vec<f32> = (0..heads * width)
+        .map(|i| ((i * 5 % 19) as f32 - 9.0) * 0.2)
+        .collect();
+    let sv: Vec<f32> = (0..width).map(|i| 0.5 + (i % 7) as f32 * 0.1).collect();
+    let cv: Vec<f32> = (0..rotary).map(|i| ((i as f32) * 0.17).cos()).collect();
+    let snv: Vec<f32> = (0..rotary).map(|i| ((i as f32) * 0.17).sin()).collect();
+    let bx = shared(&device, &xv)?;
+    let bs = shared(&device, &sv)?;
+    let bc = shared(&device, &cv)?;
+    let bsn = shared(&device, &snv)?;
+    let mut o_rot = device.allocate(heads * width * 4, true)?;
+    device.execute(&[Dispatch {
+        executable: &exec,
+        inputs: &[
+            bx.span(0..xv.len() * 4)?,
+            bs.span(0..sv.len() * 4)?,
+            bc.span(0..cv.len() * 4)?,
+            bsn.span(0..snv.len() * 4)?,
+        ],
+        outputs: &[o_rot.span(0..heads * width * 4)?],
+    }])?;
+    let mut exp = vec![0.0f32; heads * width];
+    for h in 0..heads {
+        let row = &xv[h * width..(h + 1) * width];
+        let rms_v = (row.iter().map(|v| v * v).sum::<f32>() / width as f32 + eps).sqrt();
+        let norm: Vec<f32> = row
+            .iter()
+            .zip(&sv)
+            .map(|(&v, &s)| (v / rms_v) * s)
+            .collect();
+        for j in 0..width {
+            exp[h * width + j] = if j < rotary {
+                let other = if j < half {
+                    -norm[j + half]
+                } else {
+                    norm[j - half]
+                };
+                norm[j] * cv[j] + other * snv[j]
+            } else {
+                norm[j]
+            };
+        }
+    }
+    assert!(
+        max_abs_difference(o_rot.host_bytes()?, &exp) < 1e-4,
+        "Fused RMS+RoPE mismatch"
+    );
+
+    // 2) Paired ScatterElements (K + V single-token FP32 cache update).
+    let tokens = 4usize;
+    let dim = 8usize;
+    let mut gs = ir();
+    gs.opset_imports.insert(String::new(), 29);
+    let pk = gs.create_value(DataType::Float32, static_shape([1, heads, tokens, dim]));
+    let pv = gs.create_value(DataType::Float32, static_shape([1, heads, tokens, dim]));
+    let pos = gs.create_value(DataType::Int64, static_shape([1, 1, 1, 1]));
+    let uk = gs.create_value(DataType::Float32, static_shape([1, heads, 1, dim]));
+    let uv = gs.create_value(DataType::Float32, static_shape([1, heads, 1, dim]));
+    for id in [pk, pv, pos, uk, uv] {
+        gs.add_input(id);
+    }
+    let exp_shape = add_i64(&mut gs, &[1, heads as i64, 1, dim as i64]);
+    let idx_exp = gs.create_value(DataType::Int64, static_shape([1, heads, 1, dim]));
+    let ok = gs.create_value(DataType::Float32, static_shape([1, heads, tokens, dim]));
+    let ov = gs.create_value(DataType::Float32, static_shape([1, heads, tokens, dim]));
+    gs.insert_node(Node::new(
+        NodeId(0),
+        "Expand",
+        vec![Some(pos), Some(exp_shape)],
+        vec![idx_exp],
+    ));
+    let mut sc_k = Node::new(
+        NodeId(1),
+        "ScatterElements",
+        vec![Some(pk), Some(idx_exp), Some(uk)],
+        vec![ok],
+    );
+    sc_k.attributes.insert("axis".into(), Attribute::Int(2));
+    gs.insert_node(sc_k);
+    let mut sc_v = Node::new(
+        NodeId(2),
+        "ScatterElements",
+        vec![Some(pv), Some(idx_exp), Some(uv)],
+        vec![ov],
+    );
+    sc_v.attributes.insert("axis".into(), Attribute::Int(2));
+    gs.insert_node(sc_v);
+    gs.add_output(ok);
+    gs.add_output(ov);
+
+    let path = std::env::var_os(crate::BACKEND_PATH).unwrap();
+    let backend = crate::Backend::load(std::path::Path::new(&path))?;
+    let kernel_s = crate::drift::graph::prepare(backend.primitive_api.clone(), &gs)?;
+    let pkv: Vec<f32> = (0..heads * tokens * dim).map(|i| i as f32 * 0.1).collect();
+    let pvv: Vec<f32> = (0..heads * tokens * dim).map(|i| i as f32 * -0.1).collect();
+    let pos_val = [2_i64];
+    let ukv: Vec<f32> = (0..heads * dim).map(|i| 10.0 + i as f32).collect();
+    let uvv: Vec<f32> = (0..heads * dim).map(|i| -10.0 - i as f32).collect();
+    let mut out_k = vec![0.0_f32; pkv.len()];
+    let mut out_v = vec![0.0_f32; pvv.len()];
+    {
+        use onnx_runtime_ep_api::{DevicePtr, DevicePtrMut, TensorMut, TensorView};
+        use onnx_runtime_ir::DeviceId;
+        let cache_shape = [1, heads, tokens, dim];
+        let cache_strides = [
+            (heads * tokens * dim) as i64,
+            (tokens * dim) as i64,
+            dim as i64,
+            1_i64,
+        ];
+        let upd_shape = [1, heads, 1, dim];
+        let upd_strides = [(heads * dim) as i64, dim as i64, dim as i64, 1_i64];
+        kernel_s.execute(
+            &[
+                TensorView::new(
+                    DevicePtr(pkv.as_ptr().cast()),
+                    DataType::Float32,
+                    &cache_shape,
+                    &cache_strides,
+                    DeviceId::cpu(),
+                ),
+                TensorView::new(
+                    DevicePtr(pvv.as_ptr().cast()),
+                    DataType::Float32,
+                    &cache_shape,
+                    &cache_strides,
+                    DeviceId::cpu(),
+                ),
+                TensorView::new(
+                    DevicePtr(pos_val.as_ptr().cast()),
+                    DataType::Int64,
+                    &[1, 1, 1, 1],
+                    &[1, 1, 1, 1],
+                    DeviceId::cpu(),
+                ),
+                TensorView::new(
+                    DevicePtr(ukv.as_ptr().cast()),
+                    DataType::Float32,
+                    &upd_shape,
+                    &upd_strides,
+                    DeviceId::cpu(),
+                ),
+                TensorView::new(
+                    DevicePtr(uvv.as_ptr().cast()),
+                    DataType::Float32,
+                    &upd_shape,
+                    &upd_strides,
+                    DeviceId::cpu(),
+                ),
+            ],
+            &mut [
+                TensorMut::new(
+                    DevicePtrMut(out_k.as_mut_ptr().cast()),
+                    DataType::Float32,
+                    &cache_shape,
+                    &cache_strides,
+                    DeviceId::cpu(),
+                ),
+                TensorMut::new(
+                    DevicePtrMut(out_v.as_mut_ptr().cast()),
+                    DataType::Float32,
+                    &cache_shape,
+                    &cache_strides,
+                    DeviceId::cpu(),
+                ),
+            ],
+        )?;
+    }
+    let mut exp_k = pkv.clone();
+    let mut exp_v = pvv.clone();
+    for h in 0..heads {
+        for j in 0..dim {
+            exp_k[(h * tokens + 2) * dim + j] = ukv[h * dim + j];
+            exp_v[(h * tokens + 2) * dim + j] = uvv[h * dim + j];
+        }
+    }
+    assert_eq!(out_k, exp_k, "Paired scatter K mismatch");
+    assert_eq!(out_v, exp_v, "Paired scatter V mismatch");
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires a built Drift v5 Metal backend"]
 fn metal_v5_whole_graph_sliced_permuted_gated_rms() -> anyhow::Result<()> {
     use onnx_runtime_ir::{Attribute, DataType, Node, NodeId, WeightRef, static_shape};
 

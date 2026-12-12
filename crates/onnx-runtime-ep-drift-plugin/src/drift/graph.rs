@@ -1455,15 +1455,29 @@ fn compile_graph(
     let mut rotary_layouts = HashMap::new();
     let matcher = onnx_runtime_ir::pattern::MatchSession::new(graph)
         .map_err(|error| invalid(format!("indexing rotary layout patterns: {error}")))?;
+    let allow_rms_rotary = subgroup && builder.supports_x_workgroup(32)?;
+    let mut fused_rms_rotary_count = 0usize;
     for node in graph
         .nodes
         .values()
         .filter(|node| matches!(node.op_type.as_str(), "Concat" | "Add"))
     {
-        if let Some(layout) = super::rotary_layout::recognize(graph, node, &matcher) {
+        if let Some(layout) =
+            super::rotary_layout::recognize(graph, node, &matcher, allow_rms_rotary)
+        {
+            if layout.rms.is_some() {
+                fused_rms_rotary_count += 1;
+            }
             skipped_views.extend(layout.removed.iter().copied());
             rotary_layouts.insert(node.id, layout);
         }
+    }
+    if graph_timer().is_some() {
+        eprintln!(
+            "drift-rotary-layouts total={} fused_rms={}",
+            rotary_layouts.len(),
+            fused_rms_rotary_count
+        );
     }
     let fused_visibility_bound = parallel_mask_bounds && builder.supports_x_workgroup(128)?;
     let mut gated_norms = HashMap::new();
@@ -2007,6 +2021,109 @@ fn compile_graph(
             );
         }
     }
+    let mut scatter_pairs: HashMap<NodeId, (NodeId, NodeId)> = HashMap::new();
+    {
+        // Pair single-token KV `ScatterElements` nodes sharing identical index,
+        // axis, cache shape, update shape, dtype, and narrow_updates into one
+        // 2-output shader, anchoring on the later node in topological order so
+        // both updates are ready.
+        let order_pos: HashMap<NodeId, usize> = order
+            .iter()
+            .enumerate()
+            .map(|(idx, &nid)| (nid, idx))
+            .collect();
+        #[allow(clippy::type_complexity)]
+        let mut by_key: HashMap<
+            (ValueId, usize, Vec<usize>, Vec<usize>, DataType, bool),
+            Vec<NodeId>,
+        > = HashMap::new();
+        for &nid in &order {
+            if skipped_views.contains(&nid) {
+                continue;
+            }
+            let node = graph.node(nid);
+            let version = graph.effective_opset(node).unwrap_or(0);
+            if !node.is_default_domain()
+                || node.op_type != "ScatterElements"
+                || version < 11
+                || !node.overload.is_empty()
+                || node.has_runtime_artifact()
+            {
+                continue;
+            }
+            let ([Some(data), Some(indices), Some(updates)], [Some(output)]) =
+                (node.inputs.as_slice(), node.outputs.as_slice())
+            else {
+                continue;
+            };
+            let dtype = graph.value(*data).dtype;
+            let narrow = packed_update_casts.contains_key(updates);
+            if !matches!(
+                (dtype, narrow),
+                (DataType::Float16, true) | (DataType::Float32, false)
+            ) {
+                continue;
+            }
+            if node
+                .attr("reduction")
+                .and_then(|v| v.as_str())
+                .is_some_and(|r| r != "none")
+            {
+                continue;
+            }
+            let (Ok(shape), Ok(upd_shape)) =
+                (logical_shape(graph, *data), logical_shape(graph, *updates))
+            else {
+                continue;
+            };
+            let Some(axis) = crate::scatter::elements_axis(node, shape.len()) else {
+                continue;
+            };
+            // Resolve broadcast Expand on `indices` (which `broadcast_indices` records during lowering).
+            let idx_src = graph
+                .value(*indices)
+                .producer
+                .and_then(|pid| {
+                    let pn = graph.node(pid);
+                    scatter_index_expand(graph, pn, graph.effective_opset(pn).unwrap_or(0))
+                        .map(|(src, _, _)| src)
+                })
+                .unwrap_or(*indices);
+            let Ok(idx_shape) = logical_shape(graph, idx_src) else {
+                continue;
+            };
+            if onnx_runtime_ir::checked_numel(&idx_shape) != Some(1)
+                || upd_shape.get(axis).copied() != Some(1)
+                || shape != logical_shape(graph, *output).unwrap_or_default()
+            {
+                continue;
+            }
+            by_key
+                .entry((idx_src, axis, shape, upd_shape, dtype, narrow))
+                .or_default()
+                .push(nid);
+        }
+        for (_, ids) in by_key {
+            // Pair adjacent scatters within the same layer (each layer has 2: K and V).
+            for chunk in ids.chunks_exact(2) {
+                let (a, b) = (chunk[0], chunk[1]);
+                let out_a = graph.node(a).outputs[0].unwrap();
+                // Ensure no consumer of `a` runs before `b` in topological order.
+                let a_used_before_b = graph
+                    .consumers(out_a)
+                    .into_iter()
+                    .any(|cid| order_pos.get(&cid).is_some_and(|&p| p < order_pos[&b]));
+                if a_used_before_b {
+                    continue;
+                }
+                skipped_views.insert(a);
+                scatter_pairs.insert(b, (a, b));
+            }
+        }
+        if graph_timer().is_some() {
+            eprintln!("drift-scatter-pairs count={}", scatter_pairs.len());
+        }
+    }
     let mut visibility_bounds = HashMap::new();
     for id in order {
         let node = graph.node(id);
@@ -2152,10 +2269,23 @@ fn compile_graph(
             let input = bind_value(graph, &mut builder, &mut values, layout.input)?;
             let cos = bind_value(graph, &mut builder, &mut values, layout.cos)?;
             let sin = bind_value(graph, &mut builder, &mut values, layout.sin)?;
+            let rms_scale = layout
+                .rms
+                .as_ref()
+                .map(|r| bind_value(graph, &mut builder, &mut values, r.scale))
+                .transpose()?;
             let output = tensor(graph, layout.output)?;
-            let result =
-                super::rotary_layout::emit(&mut builder, &layout, &input, &cos, &sin, output)
-                    .map_err(|error| unsupported(node, error))?;
+            let result = super::rotary_layout::emit(
+                &mut builder,
+                &layout,
+                &input,
+                &cos,
+                &sin,
+                rms_scale.as_ref(),
+                output,
+                subgroup,
+            )
+            .map_err(|error| unsupported(node, error))?;
             values.insert(layout.output, result);
             continue;
         }
@@ -2437,6 +2567,64 @@ MAIN_FUNCTION($0) {{
             )?;
             values.insert(qh.out_q8, vq);
             values.insert(qh.out_half, vh);
+            continue;
+        }
+        if let Some((sa_id, sb_id)) = scatter_pairs.remove(&id) {
+            let na = graph.node(sa_id);
+            let nb = graph.node(sb_id);
+            let [Some(da), Some(ia), Some(ua)] = na.inputs.as_slice() else {
+                return Err(unsupported(na, "paired ScatterElements missing inputs"));
+            };
+            let [Some(db), Some(_ib), Some(ub)] = nb.inputs.as_slice() else {
+                return Err(unsupported(nb, "paired ScatterElements missing inputs"));
+            };
+            let out_a = na.outputs[0].expect("paired scatter output a");
+            let out_b = nb.outputs[0].expect("paired scatter output b");
+            let idx_src = broadcast_indices.get(ia).copied().unwrap_or(*ia);
+            let ua_src = packed_update_casts.get(ua).copied().unwrap_or(*ua);
+            let ub_src = packed_update_casts.get(ub).copied().unwrap_or(*ub);
+            let data_a = bind_value(graph, &mut builder, &mut values, *da)?;
+            let data_b = bind_value(graph, &mut builder, &mut values, *db)?;
+            let idx_val = bind_value(graph, &mut builder, &mut values, idx_src)?;
+            let upd_a = bind_value(graph, &mut builder, &mut values, ua_src)?;
+            let upd_b = bind_value(graph, &mut builder, &mut values, ub_src)?;
+            let shape = logical_shape(graph, *da)?;
+            let idx_shape = logical_shape(graph, idx_src)?;
+            let upd_shape = logical_shape(graph, *ua)?;
+            let axis = crate::scatter::elements_axis(na, shape.len())
+                .ok_or_else(|| unsupported(na, "invalid ScatterElements axis"))?;
+            let report_invalid =
+                checked_scatter_indices.insert((idx_src, axis, shape.clone(), upd_shape.clone()));
+            let exp_a = match flat_cache_layouts.get(&out_a) {
+                Some(wire) => *wire,
+                None => tensor(graph, out_a)?,
+            };
+            let exp_b = match flat_cache_layouts.get(&out_b) {
+                Some(wire) => *wire,
+                None => tensor(graph, out_b)?,
+            };
+            let (va, vb, status) = crate::scatter::emit_checked_pair(
+                &mut builder,
+                na,
+                graph.effective_opset(na).unwrap_or(0),
+                &data_a,
+                &data_b,
+                &idx_val,
+                &upd_a,
+                &upd_b,
+                &[shape, idx_shape, upd_shape],
+                graph.value(*da).dtype,
+                exp_a,
+                exp_b,
+                report_invalid,
+                packed_update_casts.contains_key(ua),
+            )
+            .map_err(|error| unsupported(nb, error))?;
+            if let Some(status) = status {
+                failed.push(status);
+            }
+            values.insert(out_a, va);
+            values.insert(out_b, vb);
             continue;
         }
         if let Some(pair) = q8_swiglu_pairs.remove(&id) {

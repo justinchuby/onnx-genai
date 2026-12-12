@@ -10,11 +10,17 @@ use super::{
     invalid,
 };
 
+pub(super) struct FusedRms {
+    pub(super) scale: ValueId,
+    pub(super) epsilon: f32,
+}
+
 pub(super) struct RotaryLayout {
     pub(super) input: ValueId,
     pub(super) cos: ValueId,
     pub(super) sin: ValueId,
     pub(super) output: ValueId,
+    pub(super) rms: Option<FusedRms>,
     rotary: usize,
     pub(super) removed: Vec<NodeId>,
 }
@@ -23,6 +29,7 @@ pub(super) fn recognize(
     graph: &Graph,
     root: &Node,
     matcher: &MatchSession,
+    allow_rms: bool,
 ) -> Option<RotaryLayout> {
     let producer = |id| graph.value(id).producer.and_then(|id| graph.try_node(id));
     let plain = |node: &Node, op: &str| {
@@ -174,29 +181,243 @@ pub(super) fn recognize(
     if matcher.first_escaping_use(&removed, &[*output]).is_some() {
         return None;
     }
+    // Fuse a private preceding `RMSNormalization` (e.g. QSA Q/K RMSNorm ->
+    // optional Reshape/no-op Transpose -> RoPE) when width <= 256 so one 32-lane
+    // simdgroup normalizes and rotates each head in registers + 1 KB threadgroup
+    // scratch without round-tripping through DRAM.
+    let mut final_input = input;
+    let mut fused_rms = None;
+    if allow_rms
+        && rows == 1
+        && width <= 256
+        && !graph.outputs.contains(&input)
+        && !graph.value(input).is_graph_input
+        && graph
+            .uses(input)
+            .iter()
+            .all(|&(consumer, _)| removed.contains(&consumer))
+    {
+        // Unwrap optional private Reshape / no-op Transpose([0,2,1,3]) between RMSNorm and RoPE.
+        let mut cur_val = input;
+        let mut mid_nodes = Vec::new();
+        for _ in 0..2 {
+            let Some(p) = producer(cur_val) else { break };
+            if !p.is_default_domain() || !p.overload.is_empty() || p.has_runtime_artifact() {
+                break;
+            }
+            if p.op_type == "Reshape"
+                && let [Some(src), Some(sh)] = p.inputs.as_slice()
+                && graph.is_constant_initializer(*sh)
+                && !graph.outputs.contains(src)
+                && !graph.value(*src).is_graph_input
+                && graph.uses(*src).as_slice() == [(p.id, 0)]
+                && graph.value(*src).dtype == DataType::Float32
+                && logical_shape(graph, *src)
+                    .ok()
+                    .and_then(|s| s.last().copied())
+                    == Some(width)
+            {
+                mid_nodes.push(p.id);
+                cur_val = *src;
+            } else if p.op_type == "Transpose"
+                && p.attr("perm").and_then(|v| v.as_ints()) == Some(&[0, 2, 1, 3])
+                && let [Some(src)] = p.inputs.as_slice()
+                && !graph.outputs.contains(src)
+                && !graph.value(*src).is_graph_input
+                && graph.uses(*src).as_slice() == [(p.id, 0)]
+                && matches!(
+                    logical_shape(graph, *src).ok().as_deref(),
+                    Some([1, _, 1, w] | [1, 1, _, w]) if *w == width
+                )
+            {
+                mid_nodes.push(p.id);
+                cur_val = *src;
+            } else {
+                break;
+            }
+        }
+        if let Some(norm) = producer(cur_val)
+            && norm.is_default_domain()
+            && norm.op_type == "RMSNormalization"
+            && norm.overload.is_empty()
+            && !norm.has_runtime_artifact()
+            && let [Some(rms_in), Some(rms_scale)] = norm.inputs.as_slice()
+            && let Ok(rms_in_shape) = logical_shape(graph, *rms_in)
+            && let Ok(rms_scale_shape) = logical_shape(graph, *rms_scale)
+            && let Some(spec) = crate::layer_normalization::Spec::rms(
+                norm,
+                graph.effective_opset(norm).unwrap_or(0),
+                rms_in_shape.len(),
+            )
+            && graph.value(*rms_in).dtype == DataType::Float32
+            && graph.value(*rms_scale).dtype == DataType::Float32
+            && rms_in_shape.last().copied() == Some(width)
+            && onnx_runtime_ir::checked_numel(&rms_in_shape) == Some(heads * width)
+            && rms_scale_shape.last().copied() == Some(width)
+            && onnx_runtime_ir::checked_numel(&rms_scale_shape) == Some(width)
+        {
+            removed.extend(mid_nodes);
+            removed.push(norm.id);
+            final_input = *rms_in;
+            // Also unwrap up to 2 private Reshapes on `rms_in` (e.g. [1,1,512]->[1,1,2,256]->[1,1,2,1,256]).
+            let mut consumer_id = norm.id;
+            for _ in 0..2 {
+                if !graph.outputs.contains(&final_input)
+                    && !graph.value(final_input).is_graph_input
+                    && graph.uses(final_input).as_slice() == [(consumer_id, 0)]
+                    && let Some(rsh) = producer(final_input)
+                    && rsh.is_default_domain()
+                    && rsh.op_type == "Reshape"
+                    && rsh.overload.is_empty()
+                    && !rsh.has_runtime_artifact()
+                    && let [Some(raw_in), Some(sh)] = rsh.inputs.as_slice()
+                    && graph.is_constant_initializer(*sh)
+                    && graph.value(*raw_in).dtype == DataType::Float32
+                    && let Ok(raw_shape) = logical_shape(graph, *raw_in)
+                    && onnx_runtime_ir::checked_numel(&raw_shape) == Some(heads * width)
+                    && matches!(
+                        raw_shape.as_slice(),
+                        [1, 1, total] if *total == heads * width
+                    ) | matches!(
+                        raw_shape.as_slice(),
+                        [1, 1, h, w] if *h == heads && *w == width
+                    )
+                {
+                    removed.push(rsh.id);
+                    consumer_id = rsh.id;
+                    final_input = *raw_in;
+                } else {
+                    break;
+                }
+            }
+            fused_rms = Some(FusedRms {
+                scale: *rms_scale,
+                epsilon: spec.epsilon_value(),
+            });
+        }
+    }
     Some(RotaryLayout {
-        input,
+        input: final_input,
         cos,
         sin,
         output: *output,
+        rms: fused_rms,
         rotary,
         removed,
     })
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(super) fn emit(
     builder: &mut Builder,
     layout: &RotaryLayout,
     input: &Value,
     cos: &Value,
     sin: &Value,
+    rms_scale: Option<&Value>,
     output: Tensor,
+    subgroup: bool,
 ) -> Result<Value> {
     let [1, rows, heads, width] = output.shape() else {
         return Err(invalid("rotary layout requires batch one"));
     };
     let rotating = layout.rotary / 4;
     let half = rotating / 2;
+    if let (Some(rms), Some(scale)) = (&layout.rms, rms_scale) {
+        if !subgroup
+            || rows != 1
+            || width > 256
+            || width % 4 != 0
+            || !builder.supports_x_workgroup(32)?
+        {
+            return Err(invalid(
+                "fused RMS+rotary requires subgroup support and single-row width <= 256",
+            ));
+        }
+        let slices = width / 4;
+        let stored = input.storage_view()?;
+        let flat_in = heads
+            .checked_mul(width)
+            .is_some_and(|total| stored.shape() == [1, 1, 1, total]);
+        let height_heads_in = !flat_in && stored.shape() == [1, heads, 1, width];
+        let width_heads_in = !flat_in && !height_heads_in && stored.shape() == [1, 1, heads, width];
+        let input_port = if flat_in || height_heads_in || width_heads_in {
+            stored
+        } else {
+            builder.reshape(input, [1, 1, heads, width])?
+        };
+        let read_in = |idx: &str| {
+            if flat_in {
+                format!("args.input.Read(0, 0, head * {slices} + ({idx}))")
+            } else if height_heads_in {
+                format!("args.input.Read(0, head, {idx})")
+            } else {
+                format!("args.input.Read(head, 0, {idx})")
+            }
+        };
+        let scale_wire = builder.reshape(scale, [1, 1, 1, width])?;
+        let r0 = read_in("lane");
+        let r1 = read_in("lane + 32");
+        let eps_bits = rms.epsilon.to_bits();
+        let code = format!(
+            r#"
+MAIN_FUNCTION($0) {{
+  threadgroup float4 norm_sh[{slices}];
+  int lane = ucl::GetLocalId<0>();
+  int head = ucl::GetGlobalId<1>();
+  if (head >= {heads}) return;
+  float4 v0 = lane < {slices} ? {r0} : float4(0.0f);
+  float4 v1 = lane + 32 < {slices} ? {r1} : float4(0.0f);
+  float total = ucl::SubGroupReduceAdd(dot(v0, v0) + dot(v1, v1));
+  float rms = sqrt(total / float({width}) + ucl::Reinterpret<uint, float>({eps_bits}u));
+  if (lane < {slices}) {{
+    norm_sh[lane] = (v0 / float4(rms)) * args.scale.Read(0, 0, lane);
+  }}
+  if (lane + 32 < {slices}) {{
+    norm_sh[lane + 32] = (v1 / float4(rms)) * args.scale.Read(0, 0, lane + 32);
+  }}
+  simdgroup_barrier(mem_flags::mem_threadgroup);
+  if (lane < {slices}) {{
+    float4 res = norm_sh[lane];
+    if (lane < {rotating}) {{
+      int other = (lane + {half}) % {rotating};
+      float4 rotated = norm_sh[other];
+      if (lane < {half}) rotated = -rotated;
+      res = res * args.cos.Read(0, 0, lane) + rotated * args.sin.Read(0, 0, lane);
+    }}
+    args.output.Write(res, head, 0, lane);
+  }}
+  if (lane + 32 < {slices}) {{
+    int s = lane + 32;
+    float4 res = norm_sh[s];
+    if (s < {rotating}) {{
+      int other = (s + {half}) % {rotating};
+      float4 rotated = norm_sh[other];
+      if (s < {half}) rotated = -rotated;
+      res = res * args.cos.Read(0, 0, s) + rotated * args.sin.Read(0, 0, s);
+    }}
+    args.output.Write(res, head, 0, s);
+  }}
+}}
+"#
+        );
+        // SAFETY: one 32-lane simdgroup per head covers all <= 64 float4 slices.
+        let mut result = unsafe {
+            builder.shader(
+                &code,
+                &[
+                    (c"input", &input_port),
+                    (c"scale", &scale_wire),
+                    (c"cos", cos),
+                    (c"sin", sin),
+                ],
+                &[(c"output", output)],
+                Some([32, heads as u32, 1]),
+                Some([32, 1, 1]),
+            )
+        }?;
+        return Ok(result.remove(0));
+    }
     let code = format!(
         r#"
 MAIN_FUNCTION($0) {{
