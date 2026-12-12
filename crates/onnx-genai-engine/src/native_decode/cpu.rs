@@ -57,21 +57,29 @@ fn scoped_native_host_inputs<'input>(
 ) -> anyhow::Result<Vec<(&'input str, onnx_runtime_session::HostTensorRef<'input>)>> {
     inputs
         .iter()
-        .map(|&(name, tensor)| {
-            let input = tensor
-                .try_as_host_bytes()
-                .and_then(|bytes| {
-                    onnx_runtime_session::HostTensorRef::new(tensor.dtype, &tensor.shape, bytes)
-                })
-                .with_context(|| {
-                    format!(
-                        "borrow Native input '{name}' {:?} {:?} for this synchronous forward",
-                        tensor.dtype, tensor.shape
-                    )
-                })?;
-            Ok((name, input))
-        })
+        .map(|&(name, tensor)| scoped_native_host_input(name, tensor, false))
         .collect()
+}
+
+fn scoped_native_host_input<'input>(
+    name: &'input str,
+    tensor: &'input Tensor,
+    retain_original: bool,
+) -> anyhow::Result<(&'input str, onnx_runtime_session::HostTensorRef<'input>)> {
+    let input = if retain_original {
+        onnx_runtime_session::HostTensorRef::from_tensor(tensor)
+    } else {
+        tensor.try_as_host_bytes().and_then(|bytes| {
+            onnx_runtime_session::HostTensorRef::new(tensor.dtype, &tensor.shape, bytes)
+        })
+    }
+    .with_context(|| {
+        format!(
+            "borrow Native input '{name}' {:?} {:?} for this synchronous forward",
+            tensor.dtype, tensor.shape
+        )
+    })?;
+    Ok((name, input))
 }
 
 /// Explicit invocation lifetime, independent of model family or cache profile.
@@ -979,8 +987,11 @@ impl NativeDecodeSession {
                     .iter()
                     .map(|(name, owner)| (name.as_str(), &***owner)),
             )
-            .collect::<Vec<_>>();
-        let inputs = scoped_native_host_inputs(&inputs)?;
+            .map(|(name, tensor)| {
+                let retain_original = plans.iter().any(|(past, ..)| past == name);
+                scoped_native_host_input(name, tensor, retain_original)
+            })
+            .collect::<anyhow::Result<Vec<_>>>()?;
         let mut outputs = Vec::with_capacity(plans.len());
         for (_, present, heads, _, width) in &plans {
             let shape = vec![1, *heads, rows, *width];

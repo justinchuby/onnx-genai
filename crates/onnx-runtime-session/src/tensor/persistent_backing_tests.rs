@@ -614,6 +614,41 @@ fn quarantined_host_cache_rejects_fallible_clone_copy_and_sync() {
 }
 
 #[test]
+fn host_tensor_ref_preserves_only_certified_original_backing() {
+    let fixture = fixture();
+    let allocator = retained_cache_allocator(&fixture.memory);
+    let bytes = [17; 64];
+    let source = Tensor::from_raw(DataType::Uint8, vec![64], &bytes).unwrap();
+    assert!(
+        crate::HostTensorRef::from_tensor(&source)
+            .unwrap()
+            .retained_backing()
+            .is_none()
+    );
+
+    let state = allocator.prepare_retained_host_cache(source, 64).unwrap();
+    let owner = state.retained_host_owner().unwrap();
+    let strong = Arc::strong_count(&owner.0);
+    let loan = crate::HostTensorRef::from_tensor(&state).unwrap();
+    assert_eq!(loan.as_bytes().as_ptr(), state.as_bytes().as_ptr());
+    assert_eq!(
+        loan.retained_backing().unwrap().identity(),
+        owner.identity()
+    );
+    assert_eq!(Arc::strong_count(&owner.0), strong);
+    let ordinary = crate::HostTensorRef::new(state.dtype, &state.shape, loan.as_bytes()).unwrap();
+    assert!(ordinary.retained_backing().is_none());
+
+    owner.invalidate_completion();
+    assert!(
+        crate::HostTensorRef::from_tensor(&state)
+            .unwrap_err()
+            .to_string()
+            .contains("quarantined")
+    );
+}
+
+#[test]
 fn retained_host_cache_requires_an_independent_copy_before_sequence_conversion() {
     let fixture = fixture();
     let allocator = retained_cache_allocator(&fixture.memory);
