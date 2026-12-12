@@ -39,6 +39,7 @@ mod shared_state_pool;
 mod state_binding_tests;
 mod state_bindings;
 use hidden::NativeConditioningOutputs;
+mod fixed_capacity_import;
 mod kv_commit;
 mod load;
 mod paged_gqa;
@@ -46,7 +47,6 @@ mod parameter_bindings;
 mod prefix_window;
 mod request_bindings;
 pub(crate) mod sequence_state;
-mod fixed_capacity_import;
 pub use fixed_capacity_import::FixedCapacityHostDecoder;
 pub(crate) use parameter_bindings::{
     NativeLowRankFactors, NativeParameterResolver, NativeParameterTarget,
