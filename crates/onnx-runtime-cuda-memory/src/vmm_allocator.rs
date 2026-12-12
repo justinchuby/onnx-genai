@@ -1551,7 +1551,7 @@ impl CudaVmmAllocator {
             let unmapped = arena.spans.settle_release_run(start..end, &report);
             if unmapped > 0 {
                 note_release(unmapped as usize);
-                self.give_back_lease(arena, unmapped as usize);
+                self.give_back_lease(arena, block_bytes(&report.settled) as usize);
             }
             result.merge(report);
         }
@@ -1959,7 +1959,7 @@ impl CudaVmmAllocator {
                 if unmapped > 0 {
                     arena.spans.committed = arena.spans.committed.saturating_sub(unmapped as usize);
                     note_release(unmapped as usize);
-                    self.give_back_lease(&mut arena, unmapped as usize);
+                    self.give_back_lease(&mut arena, block_bytes(&report.settled) as usize);
                 }
                 if let Some(live) = arena.spans.live.get_mut(&offset) {
                     for granule in &requested {
@@ -1989,7 +1989,6 @@ impl CudaVmmAllocator {
                 if unmapped > 0 {
                     arena.spans.committed = arena.spans.committed.saturating_sub(unmapped as usize);
                     note_release(unmapped as usize);
-                    self.give_back_lease(&mut arena, unmapped as usize);
                 }
                 let live = arena.spans.live.remove(&offset);
                 let mut retained = live.map(|live| live.committed).unwrap_or_default();
@@ -3015,14 +3014,17 @@ impl Drop for CudaVmmAllocator {
             );
         }
 
-        // The reservation's own `Drop` unmaps and frees every block it can, so
-        // the only thing left is to stop the ledger believing the granules are
-        // still held. Quarantined mappings are the exception: their unmap
-        // already failed once, so their bytes stay charged rather than being
-        // advertised as free memory the device does not actually have.
         let mut arena = self.lock();
         let held = (arena.spans.committed as u64).saturating_sub(quarantined_mapped);
-        arena.lease.shrink(held);
+        let charged = arena.lease.bytes();
+        if charged != 0 {
+            // Moving the charge to the backing does not require admission.
+            let lease = arena
+                .lease
+                .split_off(charged)
+                .expect("split full arena lease");
+            arena.reservation.attach_teardown_lease(lease);
+        }
         arena.spans.committed = quarantined_mapped as usize;
 
         // Keep the process-global counters honest. Without this the arena's
@@ -3031,17 +3033,6 @@ impl Drop for CudaVmmAllocator {
         // mapped.
         subtract_counted(&GLOBAL_COMMITTED_BYTES, held);
         subtract_counted(&GLOBAL_RESERVED_BYTES, reserved as u64);
-        if quarantined_mapped > 0 {
-            // The lease still owns the quarantined bytes; dropping it would
-            // hand them back to the governor as free memory the device may not
-            // actually have. Swap in a zero-byte sibling over the same
-            // accounting and leak the original, which is the same conservative
-            // choice the physical handle pool makes.
-            if let Ok(placeholder) = arena.lease.reserve_sibling(0) {
-                let retained = std::mem::replace(&mut arena.lease, placeholder);
-                std::mem::forget(retained);
-            }
-        }
     }
 }
 
