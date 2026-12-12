@@ -345,6 +345,13 @@ buffers. It compares four short committed prefixes against an eager Metal
 body with full-capacity ScatterElements, K/V Casts, and Bool-masked
 Attention. An omitted softmax precision resolves to FP32; an explicit
 FP16 precision is not sealed. This does not exercise Qwen4 or a 4096-step run.
+
+A separate test-only two-pair publication barrier passes the first joined
+result privately as the second reader's query. It publishes neither result
+nor the logical cursor until both reads join. An input refusal before any
+write permits retry; a second-stage refusal after the first pair advances
+disables the executor without replay. A lost second join retains only that
+pair and its Step scope; the known-complete first stage is released normally.
 Native lends a resource-only context for the funded Step arena and retains
 the actual arena owner alongside the pair on an unknown receipt. The
 prototype neither changes SDK v2 nor admits this route into a decoder.

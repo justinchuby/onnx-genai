@@ -611,10 +611,217 @@ mod tests {
     use onnx_runtime_memory_governor::MemoryGovernor;
     use std::path::Path;
 
+    struct PublicationStage {
+        pair: Prefix,
+        scope: Arc<crate::resources::ExecutionResources>,
+        reader: PluginCompiledKernel,
+    }
+
+    struct PublicationBarrier {
+        committed: i64,
+        stages: Option<[PublicationStage; 2]>,
+    }
+
+    #[derive(Debug, PartialEq, Eq)]
+    enum PublicationError {
+        Disabled,
+        InvalidInput(usize),
+        Append(usize),
+        Read(usize),
+    }
+
+    type ScopedRead<'a, const N: usize> = dyn Fn(
+            &mut Prefix,
+            &PluginCompiledKernel,
+            &Arc<crate::resources::ExecutionResources>,
+            &[f32; N],
+            &[u8],
+            &mut [f32; N],
+            bool,
+        ) -> i32
+        + 'a;
+
+    impl PublicationBarrier {
+        fn step<const N: usize, const CAP: usize>(
+            &mut self,
+            read: &ScopedRead<'_, N>,
+            query: &[f32; N],
+            masks: [&[u8; CAP]; 2],
+            sources: [(&[u8], &[u8]); 2],
+            lost_join: Option<usize>,
+            output: &mut [[f32; N]; 2],
+        ) -> std::result::Result<(), PublicationError> {
+            let Some(stages) = &mut self.stages else {
+                return Err(PublicationError::Disabled);
+            };
+            let validate_query = |query: &[f32; N]| {
+                // The synthetic profile uses bounded Q and V, so both the external
+                // Q and the dependent query are far inside the provider's FP32 bound.
+                query.iter().all(|&lane| lane.abs() <= 16.0)
+            };
+            for (index, mask) in masks.iter().enumerate() {
+                if mask.iter().any(|&byte| byte > 1) || (index == 0 && !validate_query(query)) {
+                    return Err(PublicationError::InvalidInput(index));
+                }
+            }
+            let mut staged = [[f32::NAN; N]; 2];
+            let mut advanced = false;
+            let result = (|| {
+                for (index, stage) in stages.iter_mut().enumerate() {
+                    let (before, tail) = staged.split_at_mut(index);
+                    let q = before.last().unwrap_or(query);
+                    if !validate_query(q) {
+                        return Err(PublicationError::InvalidInput(index));
+                    }
+                    assert_eq!(stage.pair.committed_rows().unwrap() as i64, self.committed);
+                    let position = stage.pair.graph.plan.position;
+                    let [k, v] = stage.pair.graph.plan.sources;
+                    let (key, value) = sources[index];
+                    let result = stage
+                        .pair
+                        .append((position, &[self.committed]), [(k, key), (v, value)]);
+                    if stage.pair.uncertain {
+                        let _ = ManuallyDrop::new((stage.scope.clone(), stage.reader.clone()));
+                    }
+                    advanced |=
+                        stage.pair.uncertain || stage.pair.committed != Some(self.committed as i32);
+                    if !matches!(result, Ok(true)) {
+                        return Err(PublicationError::Append(index));
+                    }
+                    if read(
+                        &mut stage.pair,
+                        &stage.reader,
+                        &stage.scope,
+                        q,
+                        masks[index],
+                        &mut tail[0],
+                        lost_join == Some(index),
+                    ) != 1
+                    {
+                        return Err(PublicationError::Read(index));
+                    }
+                }
+                Ok(())
+            })();
+            if result.is_ok() {
+                *output = staged;
+                self.committed += 1;
+            } else if advanced {
+                // A logical rollback cannot undo a joined append. Drop the known-complete
+                // owners and let each uncertain stage's existing fence retain its own grants.
+                self.stages = None;
+            }
+            result
+        }
+    }
+
+    fn check_publication_barrier<const D: usize, const N: usize, const CAP: usize>(
+        make_stage: impl Fn() -> PublicationStage,
+        read: impl Fn(
+            &mut Prefix,
+            &PluginCompiledKernel,
+            &Arc<crate::resources::ExecutionResources>,
+            &[f32; N],
+            &[u8],
+            &mut [f32; N],
+            bool,
+        ) -> i32,
+        books: &onnx_runtime_memory_governor::LedgerGovernor,
+        stage_bytes: u64,
+    ) {
+        use PublicationError::{Append, Disabled, InvalidInput, Read};
+        let baseline = books.used(Tier::Host);
+        let mut mask = [0u8; CAP];
+        mask[0] = 1;
+        let mut invalid_mask = mask;
+        invalid_mask[CAP - 1] = 2;
+        let key = 0.0f32.to_ne_bytes().repeat(2 * D);
+        let overflow = 70_000f32.to_ne_bytes().repeat(2 * D);
+        let v0 = 0x3c00u16.to_ne_bytes().repeat(2 * D);
+        let v1 = 0x4200u16.to_ne_bytes().repeat(2 * D);
+        let good = [(&key[..], &v0[..]), (&key[..], &v1[..])];
+        let query = [0.25; N];
+        let sentinel = [[91.0; N], [92.0; N]];
+        for lost_join in [None, Some(1)] {
+            let mut run = PublicationBarrier {
+                committed: 0,
+                stages: Some([make_stage(), make_stage()]),
+            };
+            assert_eq!(books.used(Tier::Host), baseline + 2 * stage_bytes);
+            let mut output = sentinel;
+            assert_eq!(
+                run.step(
+                    &read,
+                    &query,
+                    [&mask, &invalid_mask],
+                    good,
+                    None,
+                    &mut output
+                ),
+                Err(InvalidInput(1))
+            );
+            assert_eq!(run.committed, 0);
+            assert_eq!(output, sentinel);
+            assert!(
+                run.stages
+                    .as_ref()
+                    .unwrap()
+                    .iter()
+                    .all(|stage| stage.pair.committed == Some(0))
+            );
+            run.step(&read, &query, [&mask, &mask], good, None, &mut output)
+                .unwrap();
+            assert_eq!(run.committed, 1);
+            let published = [[2.0; N], [6.0; N]];
+            assert_eq!(output, published);
+
+            // Stage one joins a different output, but stage two either refuses its paired
+            // write before enqueue (post-Cast overflow) or loses its read join after enqueue.
+            mask[0] = 0;
+            mask[1] = 1;
+            let (sources, error, pinned) = if lost_join.is_none() {
+                (
+                    [(&key[..], &v1[..]), (&overflow[..], &v1[..])],
+                    Append(1),
+                    0,
+                )
+            } else {
+                (
+                    [(&key[..], &v1[..]), (&key[..], &v0[..])],
+                    Read(1),
+                    stage_bytes,
+                )
+            };
+            assert_eq!(
+                run.step(
+                    &read,
+                    &query,
+                    [&mask, &mask],
+                    sources,
+                    lost_join,
+                    &mut output
+                ),
+                Err(error)
+            );
+            assert_eq!(run.committed, 1);
+            assert_eq!(output, published);
+            assert_eq!(books.used(Tier::Host), baseline + pinned);
+            assert_eq!(
+                run.step(&read, &query, [&mask, &mask], good, None, &mut output),
+                Err(Disabled)
+            );
+            assert_eq!(output, published);
+            drop(run);
+            assert_eq!(books.used(Tier::Host), baseline + pinned);
+            mask[0] = 1;
+            mask[1] = 0;
+        }
+    }
+
     #[test]
     #[ignore = "requires the MLX completion-test-probe image and real Metal"]
     fn mlx_runtime_prefix_profile_reuses_one_host_boundary_kernel() {
-        check_runtime_prefix_profile(false, false, false);
+        check_runtime_prefix_profile(false, false, None);
     }
 
     #[test]
@@ -625,7 +832,7 @@ mod tests {
             Ok("1"),
             "enable the real device allocator for the registered append producers"
         );
-        check_runtime_prefix_profile(true, false, false);
+        check_runtime_prefix_profile(true, false, None);
     }
 
     #[test]
@@ -633,7 +840,7 @@ mod tests {
     fn mlx_prefix_reader_exceptional_profile() {
         let mode = std::env::var("ONNXRUNTIME_EP_MLX_DEVICE_TENSORS").unwrap();
         assert!(matches!(mode.as_str(), "0" | "1"));
-        check_runtime_prefix_profile(mode == "1", true, false);
+        check_runtime_prefix_profile(mode == "1", true, None);
     }
 
     #[test]
@@ -652,10 +859,34 @@ mod tests {
         }
         let mode = std::env::var("ONNXRUNTIME_EP_MLX_DEVICE_TENSORS").unwrap();
         assert!(matches!(mode.as_str(), "0" | "1"));
-        check_runtime_prefix_profile(mode == "1", false, true);
+        check_runtime_prefix_profile(mode == "1", false, Some(QwenGeometry::EagerComparison));
     }
 
-    fn check_runtime_prefix_profile(run_owned: bool, exceptional: bool, qwen_geometry: bool) {
+    #[derive(Clone, Copy)]
+    enum QwenGeometry {
+        EagerComparison,
+        PublicationBarrier,
+    }
+
+    #[test]
+    #[ignore = "requires the resource-enabled MLX probe and real Metal; synthetic two-pair publication"]
+    fn mlx_two_pair_decoder_publication_barrier() {
+        assert_eq!(
+            std::env::var("ONNXRUNTIME_EP_MLX_DEVICE_TENSORS").as_deref(),
+            Ok("1")
+        );
+        assert_eq!(
+            std::env::var("ONNXRUNTIME_EP_MLX_NO_GENERAL_COMPILE").as_deref(),
+            Ok("1")
+        );
+        check_runtime_prefix_profile(true, false, Some(QwenGeometry::PublicationBarrier));
+    }
+
+    fn check_runtime_prefix_profile(
+        run_owned: bool,
+        exceptional: bool,
+        geometry: Option<QwenGeometry>,
+    ) {
         use crate::{DevicePtr, DevicePtrMut, Kernel, TensorMut, TensorView};
         use onnx_runtime_ir::{DeviceId, Dim, TensorData, WeightRef};
 
@@ -667,6 +898,7 @@ mod tests {
         const QWEN_WIDTH: usize = 256;
         const QWEN_Q_HEADS: usize = 16;
         const QWEN_SCALE: f32 = 0.0625;
+        let qwen_geometry = geometry.is_some();
         const PATTERNS: [[u8; 5]; 4] = [
             [1, 1, 1, 1, 1],
             [1, 1, 1, 1, 1],
@@ -905,6 +1137,7 @@ mod tests {
                     &uint8,
                     &split_uint8,
                     false,
+                    matches!(geometry, Some(QwenGeometry::PublicationBarrier)),
                 );
             } else {
                 check_scoped_owned_read::<WIDTH, { 4 * WIDTH }, DIRECT_CAPACITY>(
@@ -912,6 +1145,7 @@ mod tests {
                     &uint8,
                     &split_uint8,
                     exceptional,
+                    false,
                 );
             }
             return;
@@ -1213,6 +1447,7 @@ mod tests {
             reader_graph: &Graph,
             split_bounds: &Graph,
             exceptional: bool,
+            barrier: bool,
         ) {
             use crate::{CapacityRange, resources::ExecutionResources};
             use onnx_genai_ort_sys::{OrtKernelContext, OrtNodeComputeInfo};
@@ -1242,7 +1477,7 @@ mod tests {
                     .unwrap()
                     .with_device_execution()
             };
-            let (host, books) = funded_interval_fixture_provider(16 * 1024 * 1024);
+            let (host, books) = funded_interval_fixture_provider(24 * 1024 * 1024);
             let compile = |graph| {
                 PluginExecutionPlan::compile_resident_body(graph, &library, Arc::clone(&host))
                     .unwrap()
@@ -1262,28 +1497,92 @@ mod tests {
             let append = mixed_paired_scatter_graph([HEADS, CAP, WIDTH]);
             let domain = host.resource_domain().unwrap().clone();
             let funding = domain.funding(DeviceKey::HOST).unwrap();
-            let scope = crate::abi::native_arena::NativeArenaFactory::load(Path::new(path))
-                .unwrap()
-                .prepare_scope(
-                    &funding,
-                    ResourceClass::StepWorkspace,
-                    CapacityRange::exact(1024 * 1024),
-                )
-                .unwrap();
-            let baseline = books.used(Tier::Host);
-            let resources = Arc::new(ExecutionResources::new(domain, vec![scope]).unwrap());
+            const STEP_BYTES: u64 = 1024 * 1024;
+            let arena =
+                crate::abi::native_arena::NativeArenaFactory::load(Path::new(path)).unwrap();
+            let make_resources = || {
+                let scope = arena
+                    .prepare_scope(
+                        &funding,
+                        ResourceClass::StepWorkspace,
+                        CapacityRange::exact(STEP_BYTES),
+                    )
+                    .unwrap();
+                Arc::new(ExecutionResources::new(domain.clone(), vec![scope]).unwrap())
+            };
             let (static_reader, _) = attention_reader(&library, [HEADS, 1, WIDTH]);
             let open = || {
                 Prefix::compile(&append, &[&static_reader], 1, &library, Arc::clone(&host))
                     .unwrap()
                     .expect("open the funded mixed producer pair")
             };
+            let invoke_scoped = |pair: &mut Prefix,
+                                 kernel: &PluginCompiledKernel,
+                                 resources: &Arc<ExecutionResources>,
+                                 query: &[f32; OUTPUT],
+                                 mask: &[u8],
+                                 output: &mut [f32; OUTPUT],
+                                 lose_join| {
+                let mut context = super::super::HostKernelContext::resource_only(
+                    resources,
+                    &kernel.shared.runtime.lib,
+                );
+                let request = Request {
+                    query: query.as_ptr().cast(),
+                    query_bytes: size_of_val(query),
+                    mask: mask.as_ptr(),
+                    mask_bytes: mask.len(),
+                    output: output.as_mut_ptr().cast(),
+                    output_bytes: size_of_val(output),
+                    lose_join,
+                };
+                let status = unsafe {
+                    read(
+                        pair.pair,
+                        kernel.shared.info,
+                        (&raw mut context).cast(),
+                        &request,
+                    )
+                };
+                if !matches!(status, 0 | 1) && !pair.uncertain {
+                    pair.uncertain = true;
+                    pair.committed = None;
+                    // Keep the resource grants and compiled reader, not the
+                    // borrowed call context or any request descriptors.
+                    let _ = ManuallyDrop::new((Arc::clone(resources), kernel.clone()));
+                }
+                status
+            };
+            let pair_bytes = (2 * HEADS * CAP * WIDTH * 2) as u64;
+            if barrier {
+                let make_stage = || {
+                    let (pair, scope, reader) = (open(), make_resources(), compile(reader_graph));
+                    assert!(fp16_fixture_same_device(
+                        &pair.readers[0].shared,
+                        &reader.shared
+                    ));
+                    assert_eq!(unsafe { seal(pair.pair, reader.shared.info) }, 1);
+                    PublicationStage {
+                        pair,
+                        scope,
+                        reader,
+                    }
+                };
+                check_publication_barrier::<WIDTH, OUTPUT, CAP>(
+                    make_stage,
+                    invoke_scoped,
+                    &books,
+                    pair_bytes + STEP_BYTES,
+                );
+                return;
+            }
+            let resources = make_resources();
+            let baseline = books.used(Tier::Host);
             let mut pair = open();
             assert!(fp16_fixture_same_device(
                 &pair.readers[0].shared,
                 &reader.shared
             ));
-            let pair_bytes = (2 * HEADS * CAP * WIDTH * 2) as u64;
             assert_eq!(books.used(Tier::Host), baseline + pair_bytes);
             assert_eq!(unsafe { seal(pair.pair, invalid.shared.info) }, 0);
             if CAP == QWEN_CAPACITY {
@@ -1308,35 +1607,7 @@ mod tests {
                                 mask: &[u8],
                                 output: &mut [f32; OUTPUT],
                                 lose_join| {
-                let mut context = super::super::HostKernelContext::resource_only(
-                    &resources,
-                    &reader.shared.runtime.lib,
-                );
-                let request = Request {
-                    query: query.as_ptr().cast(),
-                    query_bytes: size_of_val(query),
-                    mask: mask.as_ptr(),
-                    mask_bytes: mask.len(),
-                    output: output.as_mut_ptr().cast(),
-                    output_bytes: size_of_val(output),
-                    lose_join,
-                };
-                let status = unsafe {
-                    read(
-                        pair.pair,
-                        kernel.shared.info,
-                        (&raw mut context).cast(),
-                        &request,
-                    )
-                };
-                if !matches!(status, 0 | 1) && !pair.uncertain {
-                    pair.uncertain = true;
-                    pair.committed = None;
-                    // Keep the resource grants and compiled reader, not the
-                    // borrowed call context or any request descriptors.
-                    let _ = ManuallyDrop::new((Arc::clone(&resources), reader.clone()));
-                }
-                status
+                invoke_scoped(pair, kernel, &resources, query, mask, output, lose_join)
             };
             let invoke = |pair: &mut Prefix,
                           kernel: &PluginCompiledKernel,
