@@ -2,6 +2,180 @@ use super::*;
 use crate::NativePluginHostArenaCapacities;
 use std::collections::BTreeSet;
 
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+#[test]
+fn trusted_device_plugin_runs_static_engine_component_without_host_fallback() -> anyhow::Result<()> {
+    let crates = Path::new(env!("CARGO_MANIFEST_DIR")).join("..");
+    let root = tempfile::tempdir()?;
+    let library = root.path().join("fixture.so");
+    anyhow::ensure!(
+        std::process::Command::new("cc")
+            .args(["-shared", "-fPIC", "-I"])
+            .arg(crates.join("onnx-genai-ort/ort-sys/third_party/onnxruntime/include"))
+            .arg(crates.join("onnx-runtime-session/tests/fixtures/plugin_device_profile.c"))
+            .arg("-o")
+            .arg(&library)
+            .status()?
+            .success(),
+        "compile the synchronous fake Device plugin"
+    );
+    let path = root.path().join("component.onnx.textproto");
+    std::fs::write(
+        &path,
+        r#"
+        ir_version: 10
+        opset_import { domain: "" version: 13 }
+        graph {
+            name: "static-device-component"
+            node { input: "w" input: "x" output: "sum" op_type: "Add" }
+            node { input: "sum" input: "y" output: "out" op_type: "Sub" }
+            initializer { name: "w" data_type: 1 dims: 1 float_data: 6 }
+            input { name: "x" type { tensor_type { elem_type: 1 shape { dim { dim_value: 1 } } } } }
+            input { name: "y" type { tensor_type { elem_type: 1 shape { dim { dim_value: 1 } } } } }
+            output { name: "out" type { tensor_type { elem_type: 1 shape { dim { dim_value: 1 } } } } }
+        }
+        "#,
+    )?;
+    let load = |device| {
+        NativeComponentSet::load(
+            NativeComponentSources::Files {
+                models: &BTreeMap::from([("projection".into(), path.clone())]),
+                weights: &crate::keyed_weights::GraphWeightFiles::default(),
+            },
+            device,
+            Default::default(),
+            None,
+            &Default::default(),
+        )
+    };
+    let host = NativeDecodeDevice::Plugin {
+        library: library.clone(),
+        registration_name: Some("initializer".into()),
+        session_options: Default::default(),
+        provider_name: "custom:42".into(),
+        require_full_graph: true,
+        dimension_overrides: vec![],
+        plugin_host_resources: None,
+    };
+    let error = load(&host)
+        .err()
+        .expect("strict Host must not opt in to Device");
+    assert!(
+        format!("{error:#}").contains("fixture reached Host CreateEp"),
+        "{error:#}"
+    );
+    // SAFETY: The fixture copies and computes synchronously and never retains boundary buffers.
+    let device = NativeDecodeDevice::TrustedDevicePlugin(unsafe {
+        crate::TrustedDevicePlugin::new(
+            library,
+            Some("initializer".into()),
+            "fixture".into(),
+            "custom:42".into(),
+            Default::default(),
+            true,
+        )
+    });
+    let device = crate::engine::resolve_native_decode_device(Some(device), &Default::default())?;
+    let error =
+        crate::native_decode::NativeDecodeSession::load_with_io(&path, device.clone(), None, None)
+            .err()
+            .expect("decoder construction must reject a trusted Device profile");
+    assert!(error.to_string().contains("decoder state or retained arenas"));
+    let mut components = load(&device)?;
+    let x = Value::from_f32_slice_as(&[5.], &[1], DataType::Float32)?;
+    let y = Value::from_f32_slice_as(&[2.], &[1], DataType::Float32)?;
+    let mut run = |storage| {
+        components.run_component(
+            "projection",
+            &[("x", &x), ("y", &y)],
+            &BTreeMap::new(),
+            &BTreeMap::new(),
+            None,
+            storage,
+        )
+    };
+    let error = run(NativeHostInvocationStorage::PrivateScratch)
+        .err()
+        .expect("private scratch must not fall back to reusable storage");
+    assert!(
+        format!("{error:#}").contains("cannot use private Host arenas"),
+        "{error:#}"
+    );
+    for _ in 0..2 {
+        let output = run(NativeHostInvocationStorage::CompletedReusable)?;
+        assert_eq!(output[0].0, "out");
+        assert_eq!(output[0].1.to_vec_f32_lossy()?, [9.]);
+    }
+    drop(components);
+
+    std::fs::copy(
+        crates.join("../tests/fixtures/onnx_genai_workflows/transcription_features/tokenizer.json"),
+        root.path().join("tokenizer.json"),
+    )?;
+    std::fs::write(
+        root.path().join("inference_metadata.yaml"),
+        r#"
+schema_version: v1.16
+package:
+  tokenizer:
+    algorithm: word_level
+    vocab_size: 32
+    artifacts: [{location: tokenizer.json}]
+    special_tokens: {bos_token_id: 2, eos_token_id: [3]}
+pipeline:
+  workflow:
+    manifest: {}
+    publication_mode: commit_only
+    inputs:
+      x:
+        contract: {dtype: float32, shape: [1]}
+        role: {kind: opaque}
+        source: {kind: application, name: x}
+        externally_suppliable: true
+      y:
+        contract: {dtype: float32, shape: [1]}
+        role: {kind: opaque}
+        source: {kind: application, name: y}
+        externally_suppliable: true
+    outputs:
+      result:
+        contract: {dtype: float32, shape: [1]}
+        role: tensor
+        stage: pre_adapter
+        family: {kind: materialized}
+    components:
+      projection:
+        implementation: {kind: onnx, artifact: component.onnx.textproto}
+    steps:
+      - kind: invoke
+        component: projection
+        inputs: {x: x, y: y}
+        outputs: {out: projected}
+      - {kind: emit, value: projected, output: result, mode: replace}
+"#,
+    )?;
+    let config = crate::EngineConfig {
+        decode_backend: crate::EngineDecodeBackend::Native,
+        native_device: Some(device),
+        ..crate::fixture_engine_config()
+    };
+    let mut engine = crate::Engine::from_dir(root.path(), config)?;
+    let request = crate::PipelineGenerateRequest::new(crate::GenerateRequest::new(
+        crate::GeneratePrompt::TokenIds(vec![2]),
+    ))
+    .with_input("x", x)
+    .with_input("y", y);
+    assert_eq!(
+        engine
+            .run_pipeline_outputs(request)?
+            .aggregate("result")
+            .context("read the Device component output published by Engine")?
+            .to_vec_f32_lossy()?,
+        [9.]
+    );
+    Ok(())
+}
+
 #[test]
 #[ignore = "requires production resource-enabled MLX/Metal; set NXRT_MLX_PLUGIN_PATH"]
 fn component_loader_keeps_plugin_arenas_across_real_warm_invocations() -> anyhow::Result<()> {

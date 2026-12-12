@@ -144,6 +144,7 @@ impl<B: ExternalDeviceAllocation> NativeExternalKvDecoder<B> {
         shape_axes: Vec<(String, usize, NativeDecodeExtent)>,
         host_resources: CpuMemoryResources,
     ) -> anyhow::Result<Self> {
+        device.require_retained_state_support()?;
         let NativeDecodeDevice::Plugin {
             library,
             registration_name,

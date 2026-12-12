@@ -385,6 +385,7 @@ impl NativeDecodeSession {
                 precision: options.decode_precision,
                 batch: options.decode_batch,
             });
+        device.require_retained_state_support()?;
         anyhow::ensure!(
             options.parameter_overlay_sources.is_empty() || device == NativeDecodeDevice::Cpu,
             "ordinary Native parameter overlays require the Native CPU request-owned factor capability; select Native CPU or omit adapter discovery, rather than implicitly falling back across providers"
@@ -403,7 +404,9 @@ impl NativeDecodeSession {
         let preference = match device {
             NativeDecodeDevice::Cpu => DevicePreference::Cpu,
             NativeDecodeDevice::Cuda { index } => DevicePreference::Gpu { index },
-            NativeDecodeDevice::Plugin { .. } | NativeDecodeDevice::HybridExperts { .. } => {
+            NativeDecodeDevice::Plugin { .. }
+            | NativeDecodeDevice::TrustedDevicePlugin(_)
+            | NativeDecodeDevice::HybridExperts { .. } => {
                 DevicePreference::Cpu
             }
         };
@@ -761,6 +764,7 @@ impl NativeDecodeSession {
         >,
         #[cfg(not(feature = "native-cuda"))] _cuda_offload_policy: Option<()>,
     ) -> anyhow::Result<Self> {
+        device.require_retained_state_support()?;
         csa::refuse_compressed_records_on_cuda(
             io.map(|io| io.state_groups.as_slice()).unwrap_or_default(),
             matches!(&device, NativeDecodeDevice::Cuda { .. }),
@@ -784,7 +788,9 @@ impl NativeDecodeSession {
         let preference = match device {
             NativeDecodeDevice::Cpu => DevicePreference::Cpu,
             NativeDecodeDevice::Cuda { index } => DevicePreference::Gpu { index },
-            NativeDecodeDevice::Plugin { .. } | NativeDecodeDevice::HybridExperts { .. } => {
+            NativeDecodeDevice::Plugin { .. }
+            | NativeDecodeDevice::TrustedDevicePlugin(_)
+            | NativeDecodeDevice::HybridExperts { .. } => {
                 DevicePreference::Cpu
             }
         };

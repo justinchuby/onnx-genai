@@ -1772,6 +1772,21 @@ impl WorkflowRuntime {
             .as_ref()
             .and_then(|metadata| metadata.speculative.clone());
         let workflow = directory.spec.workflow;
+        #[cfg(feature = "native-backend")]
+        if let Some(device @ crate::NativeDecodeDevice::TrustedDevicePlugin(_)) = &native_device {
+            for program in std::iter::once(&workflow)
+                .chain(directory.spec.additional_workflows.values())
+            {
+                if !program.state.is_empty()
+                    || program.storage_policy == onnx_genai_metadata::WorkflowStoragePolicy::PrivateHost
+                {
+                    device.require_retained_state_support()?;
+                }
+            }
+            if config.native_state_files == crate::NativeStateFilePolicy::Required {
+                device.require_retained_state_support()?;
+            }
+        }
         let mut compiled_workflow = onnx_genai_metadata::compile_workflow(workflow.view())
             .map_err(|error| anyhow::anyhow!("Failed to lower workflow metadata: {error}"))?;
         let row_wise_outputs = workflow::workflow_row_wise_outputs(&compiled_workflow.graph);
