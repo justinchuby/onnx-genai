@@ -75,3 +75,45 @@ fn trusted_cuda_plugin_executes_without_cpu_fallback() -> Result<(), Box<dyn std
     assert!(error.to_string().contains("empty or oversized"), "{error}");
     Ok(())
 }
+
+#[test]
+#[ignore = "requires an NVIDIA GPU and a separately built CUDA cdylib; set NXRT_CUDA_PLUGIN_PATH"]
+fn trusted_cuda_plugin_reuses_resident_input() -> Result<(), Box<dyn std::error::Error>> {
+    use onnx_runtime_ep_api::abi::{PluginDeviceInput, PluginExecutionPlan, PluginLibrary};
+
+    let path = std::env::var_os("NXRT_CUDA_PLUGIN_PATH")
+        .map(PathBuf::from)
+        .ok_or("set NXRT_CUDA_PLUGIN_PATH to the separately built CUDA-enabled plugin cdylib")?
+        .canonicalize()?;
+    let cpu = Arc::new(CpuExecutionProvider::initialized_with_resources(
+        Default::default(),
+    )?);
+    let mut graph = Graph::new();
+    graph.opset_imports.insert(String::new(), 13);
+    let input = graph.create_named_value("x", DataType::Float32, static_shape([4]));
+    let output = graph.create_named_value("y", DataType::Float32, static_shape([4]));
+    graph.add_input(input);
+    graph.add_output(output);
+    graph.insert_node(Node::new(
+        NodeId(0),
+        "Relu",
+        vec![Some(input)],
+        vec![output],
+    ));
+
+    // SAFETY: the runner supplies a trusted image whose CUDA work completes
+    // on the invocation stream before Flush returns.
+    let library = unsafe { PluginLibrary::open(&path)?.with_device_execution() }
+        .with_empty_device_enumeration();
+    let (_, kernel) =
+        PluginExecutionPlan::compile_tensor_body(&graph, None, &library, None, "cuda:0", cpu)?;
+    let seed = [-3_f32, 2., -1., 5.].map(f32::to_ne_bytes).concat();
+    let resident = kernel.execute_to_device(vec![PluginDeviceInput::Host(&seed)])?;
+    let first = kernel.execute_to_device(vec![PluginDeviceInput::Resident(&resident)])?;
+    let second = kernel.execute_to_device(vec![PluginDeviceInput::Resident(&resident)])?;
+    // Both independently produced outputs can also serve as resident inputs.
+    for output in [&first, &second] {
+        kernel.execute_to_device(vec![PluginDeviceInput::Resident(output)])?;
+    }
+    Ok(())
+}
