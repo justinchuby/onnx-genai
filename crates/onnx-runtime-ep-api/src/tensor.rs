@@ -369,8 +369,7 @@ pub struct TensorMut<'a> {
     /// optional output). Kernels should skip dtype validation and treat
     /// writes as discarded.
     pub absent: bool,
-    #[cfg(feature = "staged-kv-tail-test-probe")]
-    pub(crate) staged_kv_tail: bool,
+    pub(crate) compact_kv_tail: bool,
     _marker: PhantomData<&'a mut ()>,
 }
 
@@ -392,16 +391,15 @@ impl<'a> TensorMut<'a> {
             byte_offset: 0,
             device,
             absent: false,
-            #[cfg(feature = "staged-kv-tail-test-probe")]
-            staged_kv_tail: false,
+            compact_kv_tail: false,
             _marker: PhantomData,
         }
     }
 
-    #[cfg(feature = "staged-kv-tail-test-probe")]
+    /// Mark a certified caller-sized compact output for extent reporting during Compute.
     #[doc(hidden)]
-    pub fn mark_staged_kv_tail_for_test(mut self) -> Self {
-        self.staged_kv_tail = true;
+    pub fn mark_compact_kv_tail(mut self) -> Self {
+        self.compact_kv_tail = true;
         self
     }
 

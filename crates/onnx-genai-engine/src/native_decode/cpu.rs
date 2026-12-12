@@ -61,6 +61,13 @@ fn scoped_native_host_inputs<'input>(
         .collect()
 }
 
+#[cfg(target_os = "macos")]
+fn retained_cache_alignment() -> anyhow::Result<usize> {
+    // SAFETY: this sysconf query takes no pointer arguments.
+    usize::try_from(unsafe { libc::sysconf(libc::_SC_PAGESIZE) })
+        .context("query page alignment for the fixed Host KV allocation")
+}
+
 fn scoped_native_host_input<'input>(
     name: &'input str,
     tensor: &'input Tensor,
@@ -1030,6 +1037,18 @@ impl NativeDecodeSession {
                 scoped_native_host_input(name, tensor, retain_original)
             })
             .collect::<anyhow::Result<Vec<_>>>()?;
+        if output_policy == Some(state_bindings::VerifyOutputPolicy::CallerSizedRetained) {
+            for (name, view) in &inputs {
+                if plans.iter().any(|(past, ..)| past == name) && !view.has_live_retained_backing()
+                {
+                    tracing::debug!(
+                        past = name,
+                        "compact Native KV verification declined: no live original retained Host backing"
+                    );
+                    return Ok(None);
+                }
+            }
+        }
         let mut outputs = Vec::with_capacity(plans.len());
         for (_, present, heads, _, width) in &plans {
             let shape = vec![1, *heads, rows, *width];
@@ -1049,28 +1068,34 @@ impl NativeDecodeSession {
             crate::execution_metrics::SequenceLength(total),
             crate::execution_metrics::ForwardRows(1),
         );
-        #[cfg(feature = "staged-kv-tail-test-probe")]
-        let result = if output_policy == Some(state_bindings::VerifyOutputPolicy::CallerSizedProbe)
-        {
-            let pairs: Vec<_> = plans
+        let pairs = || {
+            plans
                 .iter()
                 .map(|(past, present, ..)| (past.as_str(), present.as_str()))
-                .collect();
-            self.session
+                .collect::<Vec<_>>()
+        };
+        let result = match output_policy.expect("nonempty compact plans have a policy") {
+            state_bindings::VerifyOutputPolicy::CallerSizedRetained => {
+                self.session.run_host_inputs_with_retained_kv_tails(
+                    &inputs,
+                    &mut outputs,
+                    &pairs(),
+                    owned_position_name,
+                )
+            }
+            #[cfg(feature = "staged-kv-tail-test-probe")]
+            state_bindings::VerifyOutputPolicy::CallerSizedProbe => self
+                .session
                 .run_host_inputs_with_caller_sized_kv_tails_for_test(
                     &inputs,
                     &mut outputs,
-                    &pairs,
+                    &pairs(),
                     owned_position_name,
-                )
-        } else {
-            self.session
-                .run_host_inputs_with_device_bindings(&inputs, &mut outputs)
+                ),
+            state_bindings::VerifyOutputPolicy::KernelSized => self
+                .session
+                .run_host_inputs_with_device_bindings(&inputs, &mut outputs),
         };
-        #[cfg(not(feature = "staged-kv-tail-test-probe"))]
-        let result = self
-            .session
-            .run_host_inputs_with_device_bindings(&inputs, &mut outputs);
         let result = result
             .context("run Native compact KV verification; committed history was not lent for writing, recreate the provider if completion failed")?;
         forward.completed();
@@ -1326,7 +1351,24 @@ impl NativeDecodeSession {
                 next.insert_shared(&tail.past, Arc::clone(old));
             } else {
                 // An independently retained state version must remain immutable.
-                let mut copy = old.host_tensor_allocator()?.copy_tensor(old)?;
+                let allocator = old.host_tensor_allocator()?;
+                #[cfg(target_os = "macos")]
+                let mut copy = if self
+                    .state_bindings
+                    .get(&tail.past)
+                    .is_some_and(state_bindings::NativeStateBinding::has_retained_kv_tail)
+                {
+                    allocator
+                        .try_copy_retained_host_cache(old, retained_cache_alignment()?)?
+                        .with_context(|| format!(
+                            "copy shared KV history '{}' into retained Host storage; use a provider with registered Host allocations",
+                            tail.past
+                        ))?
+                } else {
+                    allocator.copy_tensor(old)?
+                };
+                #[cfg(not(target_os = "macos"))]
+                let mut copy = allocator.copy_tensor(old)?;
                 tail.publish(copy.unique_host_bytes_mut()?, base, rows, accepted);
                 next.insert_owned(&tail.past, copy, old.shape.len())?;
             }
@@ -2323,15 +2365,10 @@ impl NativeDecodeSession {
                     .len();
                 #[cfg(target_os = "macos")]
                 let tensor = if let Some(allocator) = &self.retained_host_kv_allocator
-                    && self
-                        .state_bindings
-                        .get(past)
-                        .is_some_and(|state| state.single_slot_alias)
-                {
-                    // SAFETY: this sysconf query takes no pointer arguments.
-                    let page = usize::try_from(unsafe { libc::sysconf(libc::_SC_PAGESIZE) })
-                        .context("query page alignment for the fixed Host KV allocation")?;
-                    allocator.prepare_retained_host_cache(tensor, page)?
+                    && self.state_bindings.get(past).is_some_and(|state| {
+                        state.wants_retained_host_cache(self.target_verification)
+                    }) {
+                    allocator.prepare_retained_host_cache(tensor, retained_cache_alignment()?)?
                 } else {
                     tensor
                 };

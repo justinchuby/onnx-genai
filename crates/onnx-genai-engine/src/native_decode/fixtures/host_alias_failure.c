@@ -24,17 +24,24 @@ static void ORT_API_CALL release_state(OrtNodeComputeInfo *info, void *state) {
 #ifdef NXRT_VERIFY_TAIL_FIXTURE
 #include "nxrt_host_kv_tail.h"
 #include "nxrt_semantic_state.h"
+#ifdef NXRT_RETAINED_VERIFY_TAIL_FIXTURE
+#include "nxrt_input_backing.h"
+#endif
 
+static OrtNodeComputeInfo compute_info;
 static NxrtHostBoundOutputExtentV1 bound_extent;
 static size_t past_index, ids_index, positions_index, present_index, logits_index;
 static size_t counter_index, next_counter_index;
 static int hybrid;
 
+#ifdef NXRT_RETAINED_VERIFY_TAIL_FIXTURE
+uint32_t nxrt_query_host_retained_kv_tail_v1(const OrtNodeComputeInfo *info,
+#else
 uint32_t nxrt_query_host_kv_tail_v1(const OrtNodeComputeInfo *info,
+#endif
     const char *past, const char *present, const char *positions,
     NxrtHostBoundOutputExtentV1 callback) {
-  (void)info;
-  if (strcmp(past, "past") || strcmp(present, "present") || strcmp(positions, "positions"))
+  if (info != &compute_info || strcmp(past, "past") || strcmp(present, "present") || strcmp(positions, "positions"))
     return 0;
   bound_extent = callback;
   return 3;
@@ -52,10 +59,7 @@ static OrtStatus *read_input(OrtKernelContext *ctx, size_t index, const void **b
   return api->GetTensorData(input, bytes);
 }
 
-static OrtStatus *ORT_API_CALL compute(OrtNodeComputeInfo *info, void *state,
-                                       OrtKernelContext *ctx) {
-  (void)info;
-  (void)state;
+static OrtStatus *verify_compute(OrtKernelContext *ctx) {
   const void *ids_data, *position_data, *past_data;
   size_t rows, position_count, past_count;
   TRY(read_input(ctx, ids_index, &ids_data, &rows));
@@ -67,6 +71,9 @@ static OrtStatus *ORT_API_CALL compute(OrtNodeComputeInfo *info, void *state,
       (size_t)positions[0] + rows > 8)
     return api->CreateStatus(ORT_FAIL, "fixture received invalid verification geometry");
   size_t base = (size_t)positions[0];
+  for (size_t i = 0; i < rows; ++i)
+    if (positions[i] != (int64_t)(base + i))
+      return api->CreateStatus(ORT_FAIL, "fixture requires contiguous append positions");
   int64_t counter = 0;
   if (hybrid) {
     const void *counter_data;
@@ -81,6 +88,10 @@ static OrtStatus *ORT_API_CALL compute(OrtNodeComputeInfo *info, void *state,
     return api->CreateStatus(ORT_FAIL, "fixture requires the exact draft extent");
   if (!compact && rows > 1 && ids[0] == 77)
     return api->CreateStatus(ORT_FAIL, "fixture forbids full-KV materialization for this draft");
+#ifdef NXRT_RETAINED_VERIFY_TAIL_FIXTURE
+  if (compact && ids[0] == 99)
+    return api->CreateStatus(ORT_FAIL, "retained fixture failed before publication");
+#endif
   int64_t present_dims[] = {1, 2, compact ? (int64_t)rows : 8, 1};
   int64_t logits_dims[] = {1, (int64_t)rows, 2};
   OrtValue *present_value = NULL, *logits_value = NULL;
@@ -117,6 +128,43 @@ static OrtStatus *ORT_API_CALL compute(OrtNodeComputeInfo *info, void *state,
   if (ids[0] == 99)
     return api->CreateStatus(ORT_FAIL, "fixture failed after writing compact candidates");
   return NULL;
+}
+
+static OrtStatus *ORT_API_CALL compute(OrtNodeComputeInfo *info, void *state,
+                                       OrtKernelContext *ctx) {
+  (void)info;
+  (void)state;
+#ifdef NXRT_RETAINED_VERIFY_TAIL_FIXTURE
+  if (bound_extent && bound_extent(ctx, present_index, 2) > 0) {
+    if (bound_extent(ctx, logits_index, 2) != -1 ||
+        (hybrid && bound_extent(ctx, next_counter_index, 0) != -1))
+      return api->CreateStatus(ORT_FAIL, "retained fixture saw a non-KV extent override");
+    const void *table = NULL;
+    TRY(api->GetExecutionProviderApi("nxrt.input_backing", NXRT_INPUT_BACKING_API_VERSION, &table));
+    const NxrtInputBackingApi *backing = table;
+    if (!backing || backing->version != NXRT_INPUT_BACKING_API_VERSION ||
+        backing->struct_size < sizeof(*backing))
+      return api->CreateStatus(ORT_FAIL, "retained fixture requires input backing API v2");
+    const void *past = NULL;
+    size_t past_count = 0;
+    TRY(read_input(ctx, past_index, &past, &past_count));
+    NxrtOwnedInputBacking *owner = NULL;
+    TRY(backing->retain_context_input(ctx, past_index, &owner));
+    if (!owner)
+      return api->CreateStatus(ORT_FAIL, "retained fixture did not receive an original history owner");
+    NxrtInputBackingInfo data = {.struct_size = sizeof(data)};
+    OrtStatus *status = backing->owned_info(owner, &data);
+    if (!status && (!data.present || data.range_bytes != past_count * sizeof(uint16_t) ||
+                    (const char *)data.base + data.origin_offset != past))
+      status = api->CreateStatus(ORT_FAIL, "retained fixture did not borrow the original history address");
+    if (!status) status = verify_compute(ctx);
+    OrtStatus *released = backing->release(owner);
+    if (!status) return released;
+    if (released) api->ReleaseStatus(released);
+    return status;
+  }
+#endif
+  return verify_compute(ctx);
 }
 #else
 static OrtStatus *ORT_API_CALL compute(OrtNodeComputeInfo *info, void *state,

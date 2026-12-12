@@ -271,24 +271,19 @@ impl Executor {
         inputs: &[(&str, crate::HostTensorRef<'_>)],
         bindings: &mut [DeviceIoBinding],
     ) -> Result<crate::DeviceBindingOutputs> {
-        self.run_scoped_bound_outputs(
-            inputs,
-            bindings,
-            #[cfg(feature = "staged-kv-tail-test-probe")]
-            Default::default(),
-        )
+        self.run_scoped_bound_outputs(inputs, bindings, Default::default())
     }
 
-    #[cfg(feature = "staged-kv-tail-test-probe")]
-    pub(crate) fn run_with_caller_sized_kv_tails_for_test(
+    pub(crate) fn run_with_caller_sized_kv_tails(
         &mut self,
         inputs: &[(&str, crate::HostTensorRef<'_>)],
         bindings: &mut [DeviceIoBinding],
         pairs: &[(&str, &str)],
         positions: &str,
+        require_retained: bool,
     ) -> Result<crate::DeviceBindingOutputs> {
         let invalid = |reason: String| SessionError::UnsupportedModel {
-            reason: format!("caller-sized compact KV fixture: {reason}"),
+            reason: format!("caller-sized compact KV: {reason}"),
         };
         let input = |name| {
             inputs
@@ -327,6 +322,19 @@ impl Executor {
                     "history '{past}' must be FP16 with nonempty heads and width and capacity larger than draft width {rows}"
                 )));
             }
+            if require_retained
+                && (!history.has_live_retained_backing()
+                    || !(history.try_as_bytes()?.as_ptr() as usize)
+                        .is_multiple_of(host_dtype_alignment(history.dtype()))
+                    || self
+                        .input_index
+                        .get(past)
+                        .is_none_or(|id| self.graph.outputs.contains(id)))
+            {
+                return Err(invalid(format!(
+                    "history '{past}' needs a live original aligned Host backing and cannot also be a graph output; use ordinary full output"
+                )));
+            }
             let expected = [1, heads, rows, width];
             let mut matching = bindings.iter().filter(|b| b.output_name() == Some(present));
             let exact = matching.next().is_some_and(|b| {
@@ -351,12 +359,28 @@ impl Executor {
             let terminal =
                 info.consumers.is_empty() && !captures.values().any(|ids| ids.contains(&value));
             let limit = info.producer.filter(|_| terminal).and_then(|producer| {
-                crate::plugin_provider::plugin_staged_caller_sized_kv_tail_rows_for_test(
-                    self.graph.node(producer),
-                    past,
-                    present,
-                    positions,
-                )
+                let node = self.graph.node(producer);
+                if require_retained {
+                    let history_value = *self.input_index.get(past)?;
+                    if !matches!(
+                        self.graph.value(history_value).consumers.uses().as_slice(),
+                        [(consumer, _)] if *consumer == producer
+                    ) || captures.values().any(|ids| ids.contains(&history_value))
+                    {
+                        return None;
+                    }
+                    return crate::plugin_host_retained_kv_tail_rows(
+                        node, past, present, positions,
+                    );
+                }
+                #[cfg(feature = "staged-kv-tail-test-probe")]
+                {
+                    crate::plugin_staged_caller_sized_kv_tail_rows_for_test(
+                        node, past, present, positions,
+                    )
+                }
+                #[cfg(not(feature = "staged-kv-tail-test-probe"))]
+                None
             });
             if !limit.is_some_and(|limit| rows <= limit as usize) {
                 return Err(invalid(format!(
@@ -379,19 +403,15 @@ impl Executor {
         &mut self,
         inputs: &[(&str, crate::HostTensorRef<'_>)],
         bindings: &mut [DeviceIoBinding],
-        #[cfg(feature = "staged-kv-tail-test-probe")] staged_tail_full_shapes: HashMap<
-            ValueId,
-            [usize; 4],
-        >,
+        compact_tail_full_shapes: HashMap<ValueId, [usize; 4]>,
     ) -> Result<crate::DeviceBindingOutputs> {
         if !self.ep.device_id().is_host_accessible() || self.heterogeneous.is_some() {
             return Err(SessionError::UnsupportedModel { reason:"scoped Host inputs with device bindings require one host-accessible provider; use an explicit Host executor or the owned device-input API".into() });
         }
         let submission = self.begin_device_validation_submission_for_bindings(bindings)?;
         let external = self.prepare_external_bindings(bindings)?;
-        #[cfg(feature = "staged-kv-tail-test-probe")]
         let external = ExternalBindings {
-            staged_tail_full_shapes,
+            compact_tail_full_shapes,
             ..external
         };
         let preserved = external.inputs.keys().copied().collect();

@@ -2042,9 +2042,28 @@ struct NativeSpeculativeBlock<'a, 'callback> {
 #[cfg(all(test, unix))]
 #[test]
 fn compact_driver_requires_declared_prefix_equivalence() -> anyhow::Result<()> {
+    let (_directory, decoder) = crate::native_decode::compact_hybrid_verify_fixture()?;
+    check_compact_driver_prefix_equivalence(decoder)
+}
+
+#[cfg(all(test, target_os = "macos"))]
+#[test]
+fn compact_driver_negotiates_retained_caller_sized_kv() -> anyhow::Result<()> {
+    let (_directory, mut decoder) = crate::native_decode::compact_retained_verify_fixture()?;
+    decoder.decode(&[2, 77, 77, 2], 0)?;
+    let error = decoder
+        .stage_cpu_verify_tail(&[99, 77], 4)
+        .err()
+        .context("the retained fixture must fail its compact invocation")?;
+    assert!(format!("{error:#}").contains("retained fixture failed before publication"));
+    assert_eq!(decoder.current_len(), 4);
+    check_compact_driver_prefix_equivalence(decoder)
+}
+
+#[cfg(all(test, unix))]
+fn check_compact_driver_prefix_equivalence(mut decoder: NativeDecodeSession) -> anyhow::Result<()> {
     use onnx_genai_metadata::TargetVerification;
 
-    let (_directory, mut decoder) = crate::native_decode::compact_hybrid_verify_fixture()?;
     let tokenizer = Tokenizer::from_file(
         std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
             .join("../../tests/fixtures/tiny-native-engine/tokenizer.json"),
@@ -2054,6 +2073,7 @@ fn compact_driver_requires_declared_prefix_equivalence() -> anyhow::Result<()> {
 
     // Qualify the exact proposal rows before exercising the package-declared
     // route. The fixture refuses this two-row proposal with full KV outputs.
+    decoder.reset()?;
     decoder.decode(&prompt, 0)?;
     let (batched, tail) = decoder
         .stage_cpu_verify_tail(&draft, prompt.len())?
@@ -2090,9 +2110,8 @@ fn compact_driver_requires_declared_prefix_equivalence() -> anyhow::Result<()> {
         ),
     ] {
         decoder.reset()?;
-        if let Some(declaration) = declaration {
-            decoder.declare_target_verification(declaration)?;
-        }
+        decoder
+            .declare_target_verification(declaration.unwrap_or(TargetVerification::Sequential))?;
         decoder.decode(&prompt[..3], 0)?;
         let chain = ProcessorChain::new(crate::ProcessorAllocationScope::standalone(1024 * 1024))
             .with_channel_delivery(delivery);

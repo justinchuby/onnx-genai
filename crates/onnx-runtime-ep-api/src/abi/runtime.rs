@@ -452,6 +452,24 @@ impl PluginCompiledKernel {
         )
     }
 
+    /// Maximum compact rows for caller-sized outputs with original retained Host history.
+    pub fn host_retained_kv_tail_rows(
+        &self,
+        input: &str,
+        output: &str,
+        positions: &str,
+    ) -> Option<u32> {
+        if self.shared.dynamic_output_dtypes.is_some() || self.shared.device_contract.is_some() {
+            return None;
+        }
+        self.query_host_kv_tail_rows(
+            b"nxrt_query_host_retained_kv_tail_v1\0",
+            input,
+            output,
+            positions,
+        )
+    }
+
     fn query_host_kv_tail_rows(
         &self,
         symbol: &[u8],
@@ -676,7 +694,7 @@ impl Kernel for PluginCompiledKernel {
             }
             return super::device::execute(&self.shared, contract, inputs, outputs, |_| Ok(()));
         }
-        let _context = self.compute(
+        let context = self.compute(
             if self.shared.input_bindings.is_empty() {
                 HostKernelContext::new(inputs, outputs)?
             } else {
@@ -684,8 +702,7 @@ impl Kernel for PluginCompiledKernel {
             },
             kernel_execution_context,
         )?;
-        #[cfg(feature = "staged-kv-tail-test-probe")]
-        _context.require_staged_tail_acquired()?;
+        context.require_compact_kv_outputs_acquired()?;
         Ok(())
     }
 

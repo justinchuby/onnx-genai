@@ -52,6 +52,30 @@ uint32_t nxrt_query_host_kv_tail_v1(const struct OrtNodeComputeInfo* info,
                                     const char* positions,
                                     NxrtHostBoundOutputExtentV1 bound_extent);
 
+/*
+ * Separate opt-in for caller-sized Host partitions. The same geometry,
+ * visibility, numerics and ordinary-output rules apply. The callback reports
+ * extents only for certified terminal slots opted in for this invocation.
+ *
+ * Compact Compute must use the original registered history, read-only and
+ * non-donatable, without copying it. Verify the input backing and exact
+ * geometry before enqueue. Independently retain the original via
+ * nxrt.input_backing for device accesses and join the exact submitted work
+ * before publishing any output. Never substitute copied or dense execution
+ * after dispatch. Ordinary Compute is unchanged.
+ *
+ * Do not give device work access to invocation-only inputs or to output loans
+ * whose completion cannot be proved. On unproven completion invalidate the
+ * affected registered originals and keep the independent owners and any
+ * provider-owned staging alive through the last possible access. Return an
+ * error without publication and disable the retained path for the affected
+ * plan; the caller must not retry on those owners.
+ * This does not change the return guarantee of nxrt_query_host_kv_tail_v1.
+ */
+uint32_t nxrt_query_host_retained_kv_tail_v1(
+    const struct OrtNodeComputeInfo* info, const char* past, const char* present,
+    const char* positions, NxrtHostBoundOutputExtentV1 bound_extent);
+
 #ifdef __cplusplus
 }
 #endif
