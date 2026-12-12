@@ -318,8 +318,12 @@ slot to an immutable outer initializer and checks its INT64 `[1,3]` payload
 before retaining that initializer in the diagnostic copy.
 The one-row plan also lists original and fused state uses, lexical captures,
 resolved decoder bindings, and the query/Bool visibility cut dependencies.
-Internal cut values are not exposed as executable Session ports.
-This diagnostic does not establish resident decoder or reader admission.
+For closed candidates it validates a dependency-ordered region extraction
+with explicit live boundaries. The schedule rejects a cut that would create
+a cycle and leaves unrelated operations after a resident barrier unless
+that barrier depends on them. Internal cut values are not exposed as
+executable Session ports; this diagnostic does not compile or run the
+extracted regions or establish resident decoder admission.
 
 The provider must declare the physical funding source for its pair before
 opening it. Native reserves two dense FP16 buffer lengths in the model's

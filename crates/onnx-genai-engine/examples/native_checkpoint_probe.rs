@@ -485,8 +485,12 @@ fn main() -> anyhow::Result<()> {
     // can audit packed source/consumer co-location before permitting forward.
     #[cfg(feature = "resident-kv-diagnostics")]
     let mut resident_outer_audit = Vec::new();
+    #[cfg(feature = "resident-kv-diagnostics")]
+    let mut resident_region_schedules = Vec::new();
     #[cfg(not(feature = "resident-kv-diagnostics"))]
     let resident_outer_audit: Vec<serde_json::Value> = Vec::new();
+    #[cfg(not(feature = "resident-kv-diagnostics"))]
+    let resident_region_schedules: Vec<serde_json::Value> = Vec::new();
     #[cfg(feature = "resident-kv-diagnostics")]
     if let Some(name) = resident_position.as_deref() {
         let mut matched = false;
@@ -506,7 +510,9 @@ fn main() -> anyhow::Result<()> {
                 .with_context(|| {
                     format!("specialize position port {name:?} in partition {}", id.0)
                 })?;
-            resident_outer_audit.extend(native.resident_outer_audit(&specialized, node));
+            let (claims, schedule) = native.resident_outer_audit(&specialized, node);
+            resident_outer_audit.extend(claims);
+            resident_region_schedules.push(schedule);
             for report in onnx_runtime_ep_api::abi::audit_resident_update_extents(
                 &specialized,
                 Some(port),
@@ -569,7 +575,7 @@ fn main() -> anyhow::Result<()> {
                 plan_path.display()
             )
         })?;
-    plan_file.write_all(&serde_json::to_vec_pretty(&serde_json::json!({"scope":"actual_compiled_native_graph_before_forward","placement":format!("{device:?}"),"load_wall_s":load_wall_s,"benchmark":benchmark,"provider":provider,"context_ceiling":context.get(),"gguf_kv_storage":gguf_kv_storage,"state_inputs":state_inputs,"state_outputs":state_outputs,"planned_prompt_ids":prompt,"planned_teacher_forced_id":(!greedy_feedback).then_some(teacher),"operators":operators,"packed_operators":packed,"plugin_partitions":partitions,"resident_outer_audit":resident_outer_audit}))?)?;
+    plan_file.write_all(&serde_json::to_vec_pretty(&serde_json::json!({"scope":"actual_compiled_native_graph_before_forward","placement":format!("{device:?}"),"load_wall_s":load_wall_s,"benchmark":benchmark,"provider":provider,"context_ceiling":context.get(),"gguf_kv_storage":gguf_kv_storage,"state_inputs":state_inputs,"state_outputs":state_outputs,"planned_prompt_ids":prompt,"planned_teacher_forced_id":(!greedy_feedback).then_some(teacher),"operators":operators,"packed_operators":packed,"plugin_partitions":partitions,"resident_outer_audit":resident_outer_audit,"resident_region_schedules":resident_region_schedules}))?)?;
     plan_file.flush()?;
     if plan_only {
         println!(

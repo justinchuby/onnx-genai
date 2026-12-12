@@ -4,6 +4,8 @@ use onnx_runtime_ir::{DataType, Dim, Graph, Node, NodeId, ValueId};
 use serde_json::{Value, json};
 use std::collections::{HashMap, HashSet};
 
+mod schedule;
+
 fn uses(graph: &Graph, value: ValueId) -> Vec<(u32, u32)> {
     graph
         .value(value)
@@ -62,7 +64,7 @@ impl NativeDecodeSession {
     /// Inspect a one-row diagnostic specialization of the exact compiled claim.
     /// The internal Q and visibility values are not executable Session ports.
     #[doc(hidden)]
-    pub fn resident_outer_audit(&self, body: &Graph, fused: &Node) -> Vec<Value> {
+    pub fn resident_outer_audit(&self, body: &Graph, fused: &Node) -> (Vec<Value>, Value) {
         let outer = self.compiled_graph();
         let body_captures = body.captured_inputs_by_node();
         let outer_captures = outer.captured_inputs_by_node();
@@ -80,7 +82,8 @@ impl NativeDecodeSession {
                 .copied()
                 .eq(body.outputs.iter().copied().map(Some));
         let history_names: HashSet<_> = self.present_to_past.values().map(String::as_str).collect();
-        body.nodes.values().filter_map(|attention| {
+        let mut groups = Vec::new();
+        let reports = body.nodes.values().filter_map(|attention| {
             if !attention.is_default_domain() || attention.op_type != "Attention" {
                 return None;
             }
@@ -142,7 +145,8 @@ impl NativeDecodeSession {
                 if paired != h.name.as_ref() || binding.is_none() {
                     refusal.push("resolved Native decoder bindings do not name this exact present/history pair");
                 }
-                Some(json!({
+                let closed = refusal.is_empty();
+                Some(([scatter.id, cast.id], closed, json!({
                     "scatter": scatter.id.0, "cast": cast.id.0,
                     "history": history.0, "present": present.0, "cast_value": operand.0,
                     "history_name": h.name, "present_name": p.name, "bound_history": paired,
@@ -153,9 +157,10 @@ impl NativeDecodeSession {
                     "outer_history_captures": outer_h_caps, "outer_present_captures": outer_p_caps,
                     "binding": binding.map(|b| b.diagnostic_facts()),
                     "refusals": refusal,
-                }))
+                })))
             };
-            let writers = [writer(*key, 1)?, writer(*value, 2)?];
+            let (key_nodes, key_closed, key_report) = writer(*key, 1)?;
+            let (value_nodes, value_closed, value_report) = writer(*value, 2)?;
             let visibility_history = body.value(*key).tensor_shape()
                 .and_then(|dims| dims.get(2))
                 .and_then(|dim| if let Dim::Static(n) = dim { Some(*n) } else { None });
@@ -185,22 +190,44 @@ impl NativeDecodeSession {
                     [1, 1, 1, length] if attention_slot == 3 => Some(*length) == visibility_history && *length > 0,
                     _ => false,
                 });
-                json!({
+                let exact = geometry && v.tensor_dtype() == Some(dtype);
+                (exact, json!({
                     "attention_slot": attention_slot, "value": id.0,
                     "producer": v.producer.map(|id| id.0),
                     "dtype": format!("{:?}", v.tensor_dtype()), "shape": shape,
                     "declared_shape": format!("{:?}", v.tensor_shape()),
-                    "exact_one_row_geometry": geometry && v.tensor_dtype() == Some(dtype),
+                    "exact_one_row_geometry": exact,
                     "fused_input": body.inputs.contains(&id), "fused_output": body.outputs.contains(&id),
                     "producer_nodes": body_nodes, "dependency_leaves": leaves,
-                })
+                }))
             };
+            let (query_exact, query) = cut(*query, 0, DataType::Float32);
+            let (visibility_exact, visibility) = cut(*visibility, 3, DataType::Bool);
+            if key_closed && value_closed && query_exact && visibility_exact {
+                groups.push(key_nodes.into_iter().chain(value_nodes).chain([attention.id]).collect());
+            }
             Some(json!({
                 "partition": fused.id.0, "attention": attention.id.0, "exact_fused_boundary": exact_boundary,
-                "writers": writers, "query": cut(*query, 0, DataType::Float32),
-                "visibility": cut(*visibility, 3, DataType::Bool),
+                "writers": [key_report, value_report], "query": query, "visibility": visibility,
                 "scope": "plan_only_no_executable_cut",
             }))
-        }).collect()
+        }).collect::<Vec<_>>();
+        let attention_count = body
+            .nodes
+            .values()
+            .filter(|node| node.is_default_domain() && node.op_type == "Attention")
+            .count();
+        let schedule = if !groups.is_empty() && groups.len() == attention_count {
+            match schedule::extract_schedule(body, groups) {
+                Ok(regions) => json!({"regions": regions}),
+                Err(reason) => json!({"refusal": reason}),
+            }
+        } else {
+            json!({"refusal": format!("closed resident groups cover {} of {attention_count} Attention nodes", groups.len())})
+        };
+        (
+            reports,
+            json!({"partition": fused.id.0, "scope": "validated_regions_no_execution", "schedule": schedule}),
+        )
     }
 }
