@@ -1,7 +1,78 @@
 #include "onnxruntime_c_api.h"
+#include <string.h>
 
 static const OrtApi *api;
 static OrtHardwareDevice *advertised;
+static int mode;
+
+static OrtStatus *capability(OrtEp *ep, const OrtGraph *graph, OrtEpGraphSupportInfo *support) {
+    const OrtNode *nodes[2];
+    size_t count;
+    OrtStatus *status = api->Graph_GetNumNodes(graph, &count);
+    if (status)
+        return status;
+    if (count != 2)
+        return api->CreateStatus(ORT_FAIL, "fixture expected two graph nodes");
+    status = api->Graph_GetNodes(graph, nodes, count);
+    if (status)
+        return status;
+    return api->GetEpApi()->EpGraphSupportInfo_AddNodesToFuse(support, nodes, mode == 2 ? 1 : count, NULL);
+}
+
+static OrtStatus *create_state(OrtNodeComputeInfo *info, OrtNodeComputeContext *context, void **state) {
+    *state = NULL;
+    return NULL;
+}
+
+static OrtStatus *compute(OrtNodeComputeInfo *info, void *state, OrtKernelContext *context) {
+    return api->CreateStatus(ORT_FAIL, "compile-only fixture");
+}
+
+static void release_state(OrtNodeComputeInfo *info, void *state) {}
+
+static OrtNodeComputeInfo info = {
+    .ort_version_supported = ORT_API_VERSION,
+    .CreateState = create_state,
+    .Compute = compute,
+    .ReleaseState = release_state,
+};
+
+static OrtStatus *compile(OrtEp *ep, const OrtGraph **graphs, const OrtNode **fused,
+                          size_t count, OrtNodeComputeInfo **infos, OrtNode **contexts) {
+    size_t nodes;
+    if (count != 1)
+        return api->CreateStatus(ORT_FAIL, "fixture expected one compiled region");
+    OrtStatus *status = api->Graph_GetNumNodes(graphs[0], &nodes);
+    if (status)
+        return status;
+    if (nodes != 2)
+        return api->CreateStatus(ORT_FAIL, "fixture expected both nodes in the compiled region");
+    infos[0] = &info;
+    return NULL;
+}
+
+static void release_infos(OrtEp *ep, OrtNodeComputeInfo **infos, size_t count) {}
+
+static int32_t semantic(const OrtNodeComputeInfo *actual, uint32_t *kind, char *error, size_t len) {
+    if (actual != &info)
+        return 1;
+    *kind = 1;
+    return 0;
+}
+
+struct SemanticApi {
+    uint32_t size, version;
+    int32_t (*query)(const OrtNodeComputeInfo *, uint32_t *, char *, size_t);
+};
+
+int32_t nxrt_get_semantic_state_api(uint32_t version, const struct SemanticApi **out,
+                                    char *error, size_t len) {
+    static const struct SemanticApi table = {sizeof(table), 1, semantic};
+    if (version != 1)
+        return 1;
+    *out = &table;
+    return 0;
+}
 
 static OrtStatus *discover(OrtEpFactory *factory, const OrtHardwareDevice *const *devices,
                            size_t count, OrtEpDevice **out, size_t capacity, size_t *written) {
@@ -14,6 +85,15 @@ static OrtStatus *discover(OrtEpFactory *factory, const OrtHardwareDevice *const
         return status;
     status = ep_api->CreateEpDevice(factory, advertised, NULL, NULL, out);
     ep_api->ReleaseHardwareDevice(advertised);
+    if (!status && mode) {
+        OrtMemoryInfo *memory = NULL;
+        status = api->CreateMemoryInfo_V2("Fixture", OrtMemoryInfoDeviceType_GPU, 42, 7,
+                                         OrtDeviceMemoryType_DEFAULT, 4, OrtDeviceAllocator, &memory);
+        if (!status) {
+            status = ep_api->EpDevice_AddAllocatorInfo(*out, memory);
+            api->ReleaseMemoryInfo(memory);
+        }
+    }
     *written = status ? 0 : 1;
     return status;
 }
@@ -23,8 +103,19 @@ static OrtStatus *create_ep(OrtEpFactory *factory, const OrtHardwareDevice *cons
                             const OrtSessionOptions *options, const OrtLogger *logger, OrtEp **ep) {
     if (count == 1 && api->HardwareDevice_Type(devices[0]) == OrtHardwareDeviceType_CPU)
         return api->CreateStatus(ORT_FAIL, "fixture reached Host CreateEp");
-    if (count == 1 && devices[0] == advertised && api->HardwareDevice_DeviceId(devices[0]) == 7)
+    if (count == 1 && devices[0] == advertised && api->HardwareDevice_DeviceId(devices[0]) == 7) {
+        if (mode) {
+            static OrtEp compiled = {
+                .ort_version_supported = ORT_API_VERSION,
+                .GetCapability = capability,
+                .Compile = compile,
+                .ReleaseNodeComputeInfos = release_infos,
+            };
+            *ep = &compiled;
+            return NULL;
+        }
         return api->CreateStatus(ORT_FAIL, "fixture reached Device CreateEp with its exact hardware");
+    }
     return api->CreateStatus(ORT_FAIL, "fixture received unexpected hardware");
 }
 
@@ -40,6 +131,7 @@ OrtStatus *CreateEpFactories(const char *name, const OrtApiBase *base,
         .ReleaseEp = release_ep,
     };
     api = base->GetApi(ORT_API_VERSION);
+    mode = name && !strcmp(name, "whole") ? 1 : name && !strcmp(name, "partial") ? 2 : 0;
     *count = capacity ? 1 : 0;
     if (capacity)
         *out = &factory;
