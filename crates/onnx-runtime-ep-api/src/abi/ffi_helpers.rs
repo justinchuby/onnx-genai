@@ -21,13 +21,13 @@ pub(super) fn value_ptr(value: &HostValueInfo) -> *const ort::OrtValueInfo {
     (value as *const HostValueInfo).cast::<ort::OrtValueInfo>()
 }
 
-pub(super) fn node_from_ptr<'a>(node: *const ort::OrtNode) -> &'a HostNode {
+pub(super) fn node_from_ptr<'a>(node: *const ort::OrtNode) -> &'a HostNode<'a> {
     // SAFETY: All OrtNode pointers handed to the plugin are casts of HostNode
     // references owned by HostGraph for the duration of the plugin call.
     unsafe { &*(node.cast::<HostNode>()) }
 }
 
-pub(super) fn value_from_ptr<'a>(value: *const ort::OrtValueInfo) -> &'a HostValueInfo {
+pub(super) fn value_from_ptr<'a>(value: *const ort::OrtValueInfo) -> &'a HostValueInfo<'a> {
     // SAFETY: All OrtValueInfo pointers handed to the plugin are casts of
     // HostValueInfo references owned by HostGraph for the duration of the call.
     unsafe { &*(value.cast::<HostValueInfo>()) }
@@ -63,7 +63,7 @@ pub(super) fn attr_from_ptr<'a>(attr: *const ort::OrtOpAttr) -> &'a HostOpAttr {
     unsafe { &*(attr.cast::<HostOpAttr>()) }
 }
 
-pub(super) fn graph_from_ptr<'a>(graph: *const ort::OrtGraph) -> &'a HostGraph {
+pub(super) fn graph_from_ptr<'a>(graph: *const ort::OrtGraph) -> &'a HostGraph<'a> {
     // SAFETY: OrtGraph pointers are casts of HostGraph references owned by the
     // caller and live for the duration of plugin capability discovery.
     unsafe { &*(graph.cast::<HostGraph>()) }

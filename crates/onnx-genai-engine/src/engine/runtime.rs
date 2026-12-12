@@ -4910,7 +4910,7 @@ impl Engine {
     pub fn vmm_arena_stats(&self) -> Option<crate::VmmArenaStats> {
         #[cfg(feature = "native-cuda")]
         {
-            let stats = onnx_runtime_ep_cuda::vmm_allocator::global_vmm_stats();
+            let stats = onnx_runtime_cuda_memory::vmm_allocator::global_vmm_stats();
             Some(crate::VmmArenaStats {
                 commits: stats.commits,
                 releases: stats.releases,

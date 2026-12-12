@@ -83,6 +83,7 @@ struct PluginIdentity {
     image: OnceLock<PluginLibrary>,
     session_options: onnx_runtime_ep_api::abi::PluginSessionOptions,
     profile: PluginProfile,
+    governed_device: Option<onnx_runtime_ep_api::abi::GovernedDeviceMemory>,
 }
 
 enum PluginProfile {
@@ -103,6 +104,9 @@ impl PluginIdentity {
             library = unsafe { library.with_device_execution() };
             if empty_enumeration {
                 library = library.with_empty_device_enumeration();
+            }
+            if let Some(memory) = &self.governed_device {
+                library = library.require_governed_factory(memory.clone());
             }
         }
         // Concurrent callers use whichever loaded image this provider pins
@@ -163,6 +167,40 @@ pub fn plugin_host_kv_tail_rows(
         .host_kv_tail_rows(input, output, positions)
 }
 
+/// Query the original-retained-history contract on an actual caller-sized plan.
+pub fn plugin_host_retained_kv_tail_rows(
+    node: &Node,
+    input: &str,
+    output: &str,
+    positions: &str,
+) -> Option<u32> {
+    node.runtime_artifact::<PluginArtifact>()?
+        .kernel
+        .host_retained_kv_tail_rows(input, output, positions)
+}
+
+#[cfg(feature = "staged-kv-tail-test-probe")]
+pub fn plugin_uses_kernel_sized_outputs_for_test(node: &Node) -> Option<bool> {
+    Some(
+        node.runtime_artifact::<PluginArtifact>()?
+            .kernel
+            .uses_kernel_sized_outputs_for_test(),
+    )
+}
+
+#[cfg(feature = "staged-kv-tail-test-probe")]
+#[doc(hidden)]
+pub fn plugin_staged_caller_sized_kv_tail_rows_for_test(
+    node: &Node,
+    input: &str,
+    output: &str,
+    positions: &str,
+) -> Option<u32> {
+    node.runtime_artifact::<PluginArtifact>()?
+        .kernel
+        .staged_caller_sized_kv_tail_rows_for_test(input, output, positions)
+}
+
 fn require_provider_identity(
     actual: &Arc<PluginIdentity>,
     expected: &Arc<PluginIdentity>,
@@ -217,6 +255,7 @@ impl PluginExecutionProvider {
                 image: OnceLock::new(),
                 session_options,
                 profile: PluginProfile::Host,
+                governed_device: None,
             }),
             function_matcher: std::sync::OnceLock::new(),
         })
@@ -256,6 +295,30 @@ impl PluginExecutionProvider {
             .expect("new plugin identity has no shared owners")
             .profile = PluginProfile::TrustedDevice { empty_enumeration };
         Ok(provider)
+    }
+
+    /// Require governed factory admission for a trusted Native Device provider.
+    /// Configure this immediately after construction, before loading the image.
+    pub fn require_governed_factory(
+        mut self,
+        memory: onnx_runtime_ep_api::abi::GovernedDeviceMemory,
+    ) -> onnx_runtime_ep_api::Result<Self> {
+        let error = || {
+            EpError::EpLoadFailed {
+            path: self.identity.path.clone(),
+            reason: "governed factory admission requires a fresh trusted Native Device provider; configure it before compiling or loading the image".into(),
+        }
+        };
+        if !matches!(self.identity.profile, PluginProfile::TrustedDevice { .. })
+            || self.identity.image.get().is_some()
+        {
+            return Err(error());
+        }
+        let error = error();
+        Arc::get_mut(&mut self.identity)
+            .ok_or(error)?
+            .governed_device = Some(memory);
+        Ok(self)
     }
 
     /// Discover the optional shared allocator attached to this provider's
@@ -1270,6 +1333,7 @@ mod domain_tests {
                 image: OnceLock::new(),
                 session_options: Default::default(),
                 profile: PluginProfile::Host,
+                governed_device: None,
             })
         };
         let provider = create_identity();
@@ -1525,7 +1589,10 @@ mod domain_tests {
         drop(session);
 
         let error = build_session(valid, "partial").err().unwrap().to_string();
-        assert!(error.contains("did not claim the complete graph"), "{error}");
+        assert!(
+            error.contains("did not claim the complete graph"),
+            "{error}"
+        );
     }
 
     #[test]

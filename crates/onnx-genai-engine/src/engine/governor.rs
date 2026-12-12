@@ -141,6 +141,14 @@ pub(crate) fn validate_native_decode_device(
 ) -> anyhow::Result<crate::native_decode::NativeDecodeDevice> {
     match device {
         crate::native_decode::NativeDecodeDevice::Cpu => Ok(device),
+        crate::native_decode::NativeDecodeDevice::TrustedDevicePlugin(ref plugin) => {
+            anyhow::ensure!(
+                plugin.library().is_file(),
+                "trusted Device plugin library '{}' is missing; configure the path to the trusted plugin image",
+                plugin.library().display()
+            );
+            Ok(device)
+        }
         crate::native_decode::NativeDecodeDevice::HybridExperts { .. } => {
             crate::native_decode_device::validate_hybrid_expert_configuration(&device)?;
             Ok(device)
@@ -278,6 +286,30 @@ impl HostPlanningDomain {
         &self,
     ) -> Arc<dyn onnx_runtime_memory_api::source_mapping::ExternalMappingAdmission> {
         self.host_sources.mapping_admission()
+    }
+
+    #[cfg(feature = "native-backend")]
+    pub(super) fn exclusive_cpu_resources(
+        &self,
+    ) -> anyhow::Result<(
+        onnx_runtime_ep_cpu::CpuMemoryResources,
+        crate::ProcessorAllocationScope,
+    )> {
+        use onnx_runtime_ep_cpu::{CpuBufferMemory, CpuMemoryResources, DerivedWeightMemory};
+        let memory: Arc<dyn onnx_runtime_memory_governor::MemoryGovernor + Send + Sync> =
+            Arc::new(self.local.clone());
+        let resources = CpuMemoryResources::new(
+            DerivedWeightMemory::governed(&self.local, Holder::CpuDerivedWeights.id())?,
+            Default::default(),
+        )?
+        .with_workspace_pool(onnx_runtime_memory_governor::HostWorkspacePool::governed(
+            &self.manager,
+            memory.clone(),
+        )?)?
+        .with_resource_domain(self.host_sources.domain().clone())?
+        .with_buffer_memory(CpuBufferMemory::governed(&self.manager, memory.clone())?)?;
+        let scope = crate::ProcessorAllocationScope::external_host(memory, &self.manager)?;
+        Ok((resources, scope))
     }
 }
 

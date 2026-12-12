@@ -26,20 +26,24 @@ fn metadata_element_type(dtype: ort::ONNXTensorElementDataType) -> Option<DataTy
 }
 
 fn metadata_layout(dtype: ort::ONNXTensorElementDataType, dims: &[i64]) -> Option<MetadataLayout> {
-    if dims.len() > MAX_METADATA_RANK {
+    let dtype = metadata_element_type(dtype)?;
+    let dims = dims
+        .iter()
+        .map(|&dim| usize::try_from(dim).ok())
+        .collect::<Option<Vec<_>>>()?;
+    bounded_metadata_layout(dtype, dims)
+}
+
+fn bounded_metadata_layout(dtype: DataType, dims: Vec<usize>) -> Option<MetadataLayout> {
+    if dims.len() > MAX_METADATA_RANK || dtype.bit_size() == 0 {
         return None;
     }
-    let dtype = metadata_element_type(dtype)?;
     // Every fixed-width scalar is bounded control/attribute data. Non-scalar
     // metadata retains the existing shape/numeric vector contract; do not copy
     // small packed banks or boolean masks merely because their byte count fits.
     if !dims.is_empty() && !matches!(dtype, DataType::Int64 | DataType::Float32) {
         return None;
     }
-    let dims = dims
-        .iter()
-        .map(|&dim| usize::try_from(dim).ok())
-        .collect::<Option<Vec<_>>>()?;
     let bytes = onnx_runtime_ir::checked_expected_bytes(dtype, &dims)?;
     (bytes <= MAX_METADATA_BYTES).then_some(MetadataLayout { dtype, dims, bytes })
 }
@@ -145,12 +149,23 @@ impl OutboundGraphReader {
     /// `graph_ptr` must be a valid `OrtGraph*` from ORT, and the host ORT API
     /// must have been initialized via [`crate::status::set_host_api`].
     pub unsafe fn from_ort_graph(graph_ptr: *const ort::OrtGraph) -> Result<Self, String> {
-        unsafe { Self::from_ort_graph_at_depth(graph_ptr, 0) }
+        unsafe { Self::from_ort_graph_at_depth(graph_ptr, 0, true) }
+    }
+
+    /// Read initializer declarations and provenance without requesting their values.
+    ///
+    /// # Safety
+    /// The same graph lifetime and host API requirements as `from_ort_graph` apply.
+    pub(crate) unsafe fn from_ort_graph_without_initializer_payloads(
+        graph_ptr: *const ort::OrtGraph,
+    ) -> Result<Self, String> {
+        unsafe { Self::from_ort_graph_at_depth(graph_ptr, 0, false) }
     }
 
     unsafe fn from_ort_graph_at_depth(
         graph_ptr: *const ort::OrtGraph,
         depth: usize,
+        read_initializer_payloads: bool,
     ) -> Result<Self, String> {
         if graph_ptr.is_null() {
             return Err("cannot read ORT graph: graph pointer is null; pass a live graph".into());
@@ -355,9 +370,14 @@ impl OutboundGraphReader {
                 .inspect_err(|reason| trace_metadata_failure("constant provenance", reason))
                 .unwrap_or_default();
         let initializer_metadata = unsafe {
-            Self::read_initializer_metadata(api, graph_ptr, &constant_initializer_names)
-                .inspect_err(|reason| trace_metadata_failure("numeric payload", reason))
-                .unwrap_or_default()
+            Self::read_initializer_metadata(
+                api,
+                graph_ptr,
+                &constant_initializer_names,
+                read_initializer_payloads,
+            )
+            .inspect_err(|reason| trace_metadata_failure("numeric payload", reason))
+            .unwrap_or_default()
         };
 
         let mut absent_output_dtypes = HashMap::new();
@@ -465,10 +485,12 @@ impl OutboundGraphReader {
                             "node #{i} graph attribute '{name}' is repeated; the ORT graph-name API cannot distinguish GRAPH-list elements losslessly; use native graph compilation"
                         ));
                     }
-                    let body_reader = unsafe { Self::from_ort_graph_at_depth(body, depth + 1) }
-                        .map_err(|reason| {
-                            format!("node #{i} ('{op_type}') subgraph '{name}': {reason}")
-                        })?;
+                    let body_reader = unsafe {
+                        Self::from_ort_graph_at_depth(body, depth + 1, read_initializer_payloads)
+                    }
+                    .map_err(|reason| {
+                        format!("node #{i} ('{op_type}') subgraph '{name}': {reason}")
+                    })?;
                     // Graph-backed EP matching receives complete owned bodies,
                     // including bounded constant facts from each lexical scope.
                     let body = body_reader.into_owned_body();
@@ -607,6 +629,53 @@ impl OutboundGraphReader {
     /// Get the IR graph for capability discovery.
     pub fn to_ir_graph(&self) -> &Graph {
         &self.graph
+    }
+
+    /// Owned-storage profile: a flat partition with bounded numeric
+    /// constants that the Compile reader can materialize from host storage.
+    /// This profile intentionally shares the metadata reader's limits so
+    /// declarations alone suffice to admit the layout.
+    pub(crate) fn ownable_partition_initializers(&self) -> Option<Vec<ValueId>> {
+        let graph = &self.graph;
+        if graph.nodes.is_empty() || !graph.subgraphs.is_empty() {
+            return None;
+        }
+        if !graph.outputs.iter().all(|id| {
+            graph
+                .value(*id)
+                .producer
+                .is_some_and(|id| graph.nodes.get(id).is_some())
+        }) {
+            return None;
+        }
+        let mut constants = Vec::new();
+        let mut seen = HashSet::new();
+        for id in graph.nodes.values().flat_map(|node| node.input_values()) {
+            let value = graph.value(id);
+            if value
+                .name
+                .as_ref()
+                .is_some_and(|name| self.constant_initializer_names.contains(name))
+            {
+                if graph.inputs.contains(&id) || !graph.initializers.contains_key(&id) {
+                    return None;
+                }
+                let dims = onnx_runtime_ir::as_static_shape(value.tensor_shape()?)?;
+                if bounded_metadata_layout(value.dtype, dims)?.bytes == 0 {
+                    return None;
+                }
+                if seen.insert(id) {
+                    constants.push(id);
+                }
+            } else if !graph.inputs.contains(&id)
+                && !value
+                    .producer
+                    .is_some_and(|id| graph.nodes.get(id).is_some())
+            {
+                return None;
+            }
+        }
+        (!constants.is_empty()).then_some(constants)
     }
 
     /// An absent slot can still have an authoritative ORT element type.
@@ -1318,8 +1387,9 @@ impl OutboundGraphReader {
         api: *const ort::OrtApi,
         graph: *const ort::OrtGraph,
         constants: &HashSet<String>,
+        read_payloads: bool,
     ) -> Result<HashMap<String, Arc<onnx_runtime_ir::TensorData>>, String> {
-        if constants.is_empty() {
+        if !read_payloads || constants.is_empty() {
             return Ok(HashMap::new());
         }
         let mut count = 0;
@@ -1706,7 +1776,85 @@ mod tests {
     use super::*;
 
     #[test]
-    fn metadata_import_does_not_touch_large_or_device_payloads() {
+    fn governed_partition_routes_shared_constant_and_internal_edge() {
+        use onnx_runtime_ir::{TensorData, WeightRef, static_shape};
+
+        let mut graph = Graph::new();
+        let x = graph.create_named_value("x", DataType::Float32, static_shape([4]));
+        let bias = graph.create_named_value("bias", DataType::Float32, static_shape([1]));
+        let y = graph.create_named_value("y", DataType::Float32, static_shape([4]));
+        let output = graph.create_named_value("output", DataType::Float32, static_shape([4]));
+        graph.add_input(x);
+        graph.add_output(output);
+        graph.set_initializer(
+            bias,
+            WeightRef::Unresolved {
+                dtype: DataType::Float32,
+                dims: vec![1],
+            },
+        );
+        graph.insert_node(Node::new(
+            NodeId(0),
+            "Add",
+            vec![Some(bias), Some(x)],
+            vec![y],
+        ));
+        graph.insert_node(Node::new(
+            NodeId(1),
+            "Add",
+            vec![Some(y), Some(bias)],
+            vec![output],
+        ));
+        let mut reader = OutboundGraphReader {
+            graph,
+            ort_index_to_node_id: vec![],
+            ort_node_ptrs: vec![],
+            initializer_metadata: HashMap::new(),
+            constant_initializer_names: HashSet::from(["bias".into()]),
+            absent_output_dtypes: HashMap::new(),
+        };
+        assert_eq!(reader.ownable_partition_initializers(), Some(vec![bias]));
+        let original = reader.to_ir_graph();
+        let plan = crate::weights::WeightPlan::new(original, original).unwrap();
+        let cache = onnx_runtime_ir::GraphViewCache::build(original).unwrap();
+        let view = onnx_runtime_ir::GraphView::new(original, &cache);
+        assert!(crate::ep::build_subgraph_routing(&view, original, &plan.slots).is_none());
+
+        let payloads = HashMap::from([(
+            "bias".into(),
+            Arc::new(TensorData::from_raw(
+                DataType::Float32,
+                vec![1],
+                2_f32.to_le_bytes().to_vec(),
+            )),
+        )]);
+        let seeded = crate::initializer_metadata::seed_metadata(original, &payloads);
+        let plan = crate::weights::WeightPlan::new(original, &seeded).unwrap();
+        let cache = onnx_runtime_ir::GraphViewCache::build(&seeded).unwrap();
+        let view = onnx_runtime_ir::GraphView::new(&seeded, &cache);
+        let routing = crate::ep::build_subgraph_routing(&view, &seeded, &plan.slots).unwrap();
+        assert!(matches!(
+            routing.input_sources[0].as_slice(),
+            [
+                crate::compute::NodeInputSource::Weight(0),
+                crate::compute::NodeInputSource::Ort(0)
+            ]
+        ));
+        assert!(matches!(
+            routing.input_sources[1].as_slice(),
+            [
+                crate::compute::NodeInputSource::Buffer(0),
+                crate::compute::NodeInputSource::Weight(0)
+            ]
+        ));
+        assert!(routing.single_kernel_input_slots().is_none());
+
+        reader.graph.add_input(bias);
+        assert!(reader.ownable_partition_initializers().is_none());
+    }
+
+    #[test]
+    fn governed_capability_skips_payload_lookup_even_for_small_host_constants() {
         use std::sync::atomic::{AtomicUsize, Ordering};
         struct Fixture {
             dtype: ort::ONNXTensorElementDataType,
@@ -1766,6 +1914,28 @@ mod tests {
             };
             ptr::null_mut()
         }
+        unsafe extern "C" fn count(
+            _: *const ort::OrtGraph,
+            out: *mut usize,
+        ) -> *mut ort::OrtStatus {
+            unsafe { *out = 1 };
+            ptr::null_mut()
+        }
+        unsafe extern "C" fn initializers(
+            graph: *const ort::OrtGraph,
+            out: *mut *const ort::OrtValueInfo,
+            _: usize,
+        ) -> *mut ort::OrtStatus {
+            unsafe { *out = graph.cast() };
+            ptr::null_mut()
+        }
+        unsafe extern "C" fn name(
+            _: *const ort::OrtValueInfo,
+            out: *mut *const std::ffi::c_char,
+        ) -> *mut ort::OrtStatus {
+            unsafe { *out = c"bias".as_ptr() };
+            ptr::null_mut()
+        }
         unsafe extern "C" fn memory(
             value: *const ort::OrtValue,
             out: *mut *const ort::OrtMemoryInfo,
@@ -1814,6 +1984,30 @@ mod tests {
         api.GetTensorTypeAndShape = Some(shape);
         api.ReleaseTensorTypeAndShapeInfo = Some(release);
         api.GetTensorData = Some(data);
+        api.Graph_GetNumInitializers = Some(count);
+        api.Graph_GetInitializers = Some(initializers);
+        api.GetValueInfoName = Some(name);
+        let bias = Fixture {
+            dtype: ort::ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT,
+            dims: vec![1],
+            device: ort::OrtMemoryInfoDeviceType_CPU,
+            data: [vec![0], 2_f32.to_ne_bytes().to_vec()].concat(),
+            initializer_reads: AtomicUsize::new(0),
+            data_reads: AtomicUsize::new(0),
+        };
+        let graph = (&bias as *const Fixture).cast();
+        let constants = HashSet::from(["bias".into()]);
+        let read = |payloads| unsafe {
+            OutboundGraphReader::read_initializer_metadata(&api, graph, &constants, payloads)
+                .unwrap()
+        };
+        assert!(read(false).is_empty());
+        assert_eq!(bias.initializer_reads.load(Ordering::Relaxed), 0);
+        assert_eq!(bias.data_reads.load(Ordering::Relaxed), 0);
+        assert_eq!(read(true)["bias"].data.as_ref(), &2_f32.to_le_bytes());
+        assert_eq!(bias.initializer_reads.load(Ordering::Relaxed), 1);
+        assert_eq!(bias.data_reads.load(Ordering::Relaxed), 1);
+
         for (dtype, dims, device, expected_reads) in [
             (
                 ort::ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT,
