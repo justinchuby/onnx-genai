@@ -29,6 +29,8 @@ pub(super) struct PluginRuntime {
     pub(super) release_factory:
         Option<unsafe extern "C" fn(*mut ort::OrtEpFactory) -> *mut ort::OrtStatus>,
     pub(super) compute_infos: Vec<*mut ort::OrtNodeComputeInfo>,
+    pub(super) registered_device: Option<super::device::RegisteredDevice>,
+    pub(super) device: Option<super::device::DeviceBoundary>,
 }
 
 unsafe impl Send for PluginRuntime {}
@@ -41,10 +43,25 @@ impl PluginRuntime {
     ) -> Result<Self> {
         let library_path = &library.path;
         let mut runtime = Self::create_factory(library, registration_name)?;
-        // Native calls expose Host tensors. The selected plugin owns its own
-        // accelerator context; advertise only the actual CPU Host device here.
-        // Never claim a device count with null arrays or invent GPU hardware.
-        let hardware = [super::host::cpu_hardware_device()];
+        if library.device_execution {
+            if unsafe { (*runtime.factory).ort_version_supported } < 23 {
+                return Err(runtime.load_error(
+                    "Native device execution requires ORT EP ABI 1.23 or newer for allocator and transfer callbacks; upgrade the plugin or select the Host profile",
+                ));
+            }
+            if runtime.release_factory.is_none()
+                || unsafe { (*runtime.factory).ReleaseEp }.is_none()
+            {
+                return Err(runtime.load_error(
+                    "Native device execution requires ReleaseEpFactory and ReleaseEp to own device lifetimes; use a complete device plugin",
+                ));
+            }
+            runtime.registered_device = Some(super::device::RegisteredDevice::open(&runtime)?);
+        }
+        let hardware = [runtime.registered_device.as_ref().map_or_else(
+            super::device::cpu_hardware_device,
+            super::device::RegisteredDevice::hardware,
+        )];
         let metadata = [ptr::null()];
         // SAFETY: the aligned arrays, immutable options and EP out-pointer
         // remain live for this synchronous CreateEp call.
@@ -73,42 +90,61 @@ impl PluginRuntime {
                 reason: "OrtEpFactory.CreateEp returned a null EP; check plugin Host-device support and session options".into(),
             });
         }
-        runtime.require_host_memory_boundary()?;
+        if let Some(registration) = &runtime.registered_device {
+            let explicit = runtime.default_memory_device()?;
+            let info = registration.resolve(explicit).ok_or_else(|| runtime.load_error(
+                &format!("default memory {explicit:?} does not match a registered device allocator (including alignment); use a plugin that registers its device default with EpDevice_AddAllocatorInfo"),
+            ))?;
+            if unsafe { (*runtime.factory).IsStreamAware }
+                .is_some_and(|f| unsafe { f(runtime.factory) })
+            {
+                return Err(runtime.load_error(
+                    "Native device execution does not bind streams; use the Host profile for a stream-aware plugin",
+                ));
+            }
+            runtime.device = Some(super::device::DeviceBoundary {
+                info,
+                quarantined: Mutex::new(false),
+            });
+        } else {
+            runtime.require_host_memory_boundary()?;
+        }
         Ok(runtime)
     }
 
-    fn require_host_memory_boundary(&self) -> Result<()> {
-        // The plugin has successfully created its EP. Its optional default
-        // memory device points to the descriptor owned by that live EP.
-        // Older EP structs end before GetDefaultMemoryDevice. The legacy
-        // Host profile does not discover OrtEpDevices or register allocators,
-        // so a missing explicit default retains the CPU boundary.
+    pub(super) fn load_error(&self, reason: &str) -> EpError {
+        EpError::EpLoadFailed {
+            path: self.path.clone(),
+            reason: reason.into(),
+        }
+    }
+
+    fn default_memory_device(&self) -> Result<Option<memory_info::MemoryDevice>> {
         if unsafe { (*self.ep).ort_version_supported } < 27 {
-            return Ok(());
+            return Ok(None);
         }
         let Some(get_default) = (unsafe { (*self.ep).GetDefaultMemoryDevice }) else {
-            return Ok(());
+            return Ok(None);
         };
         let mut device = ptr::null();
         let status = unsafe { get_default(self.ep, &mut device) };
         check_status(&self.path, "OrtEp.GetDefaultMemoryDevice", status)?;
         if device.is_null() {
-            return Ok(());
+            return Ok(None);
         }
+        memory_info::memory_device(device).map(Some).ok_or_else(|| self.load_error(
+            "plugin returned an unknown default memory descriptor; create it through Native's OrtApi",
+        ))
+    }
+
+    fn require_host_memory_boundary(&self) -> Result<()> {
         let host = memory_info::host_cpu_memory_device();
-        match memory_info::memory_device(device) {
-            Some(desc) if desc == host => Ok(()),
-            Some(desc) => Err(EpError::EpLoadFailed {
-                path: self.path.clone(),
-                reason: format!(
-                    "plugin selected non-Host default memory {desc:?}; Native exposes only {host:?} and has no plugin device allocator, transfer or completion bridge. Select the plugin's Host tensor boundary"
-                ),
-            }),
-            None => Err(EpError::EpLoadFailed {
-                path: self.path.clone(),
-                reason: "plugin returned an unknown default memory descriptor; create it through Native's OrtApi or select the Host tensor boundary".into(),
-            }),
+        if let Some(desc) = self.default_memory_device()?.filter(|&desc| desc != host) {
+            return Err(self.load_error(&format!(
+                "plugin selected non-Host default memory {desc:?}; the Native Host profile exposes only {host:?}. Select the plugin's Host boundary or explicitly opt in to Native device execution"
+            )));
         }
+        Ok(())
     }
 
     fn create_factory(
@@ -188,6 +224,8 @@ impl PluginRuntime {
             release_factory,
             compute_infos: Vec::new(),
             initializer_owners: Vec::new(),
+            registered_device: None,
+            device: None,
         })
     }
 }
@@ -212,6 +250,7 @@ impl Drop for PluginRuntime {
             {
                 release_ep(self.factory, self.ep);
             }
+            self.registered_device.take();
             if let Some(release_factory) = &self.release_factory {
                 let st = release_factory(self.factory);
                 if !st.is_null() {
@@ -226,6 +265,7 @@ pub(super) struct PluginKernelShared {
     pub(super) runtime: Arc<PluginRuntime>,
     pub(super) info: *mut ort::OrtNodeComputeInfo,
     pub(super) semantic_state: super::semantic_state::Declaration,
+    pub(super) compute_context: super::host::HostNodeComputeContext,
     pub(super) create_state: unsafe extern "C" fn(
         *mut ort::OrtNodeComputeInfo,
         *mut ort::OrtNodeComputeContext,
@@ -255,10 +295,20 @@ pub(super) struct PluginKernelShared {
     pub(super) resource_domain: Option<crate::resources::ResourceDomain>,
     pub(super) scratch_peak: Arc<AtomicUsize>,
     pub(super) input_bindings: Vec<super::host::ComputeInputBinding>,
+    pub(super) device_contract: Option<super::device::Partition>,
 }
 
 unsafe impl Send for PluginKernelShared {}
 unsafe impl Sync for PluginKernelShared {}
+
+impl PluginKernelShared {
+    pub(super) fn call_create_state(&self, state: &mut *mut c_void) -> ort::OrtStatusPtr {
+        // The ABI gives CreateState a mutable handle, but the host context
+        // only exposes the immutable fused name during this call.
+        let context = ptr::from_ref(&self.compute_context).cast_mut().cast();
+        unsafe { (self.create_state)(self.info, context, state) }
+    }
+}
 
 impl Drop for PluginKernelShared {
     /// Release every per-thread state.
@@ -422,13 +472,7 @@ impl PluginCompiledKernel {
                 )));
             }
             let mut state: *mut c_void = ptr::null_mut();
-            // SAFETY: `info` was allocated by the plugin and remains owned by
-            // `shared.runtime`; the native bridge does not expose a compute
-            // context to CreateState. Creating the state on the executing thread
-            // preserves plugins whose sessions are thread-affine.
-            let status = unsafe {
-                (self.shared.create_state)(self.shared.info, ptr::null_mut(), &mut state)
-            };
+            let status = self.shared.call_create_state(&mut state);
             check_status(
                 &self.shared.runtime.path,
                 "OrtNodeComputeInfo.CreateState",
@@ -490,15 +534,11 @@ impl PluginCompiledKernel {
 
 impl Kernel for PluginCompiledKernel {
     fn execute(&self, inputs: &[TensorView], outputs: &mut [TensorMut]) -> Result<()> {
-        self.compute(
-            if self.shared.input_bindings.is_empty() {
-                HostKernelContext::new(inputs, outputs)?
-            } else {
-                HostKernelContext::new_with_bindings(inputs, outputs, &self.shared.input_bindings)?
-            },
+        self.execute_in_context(
+            inputs,
+            outputs,
             crate::resources::KernelExecutionContext::new(None, None),
         )
-        .map(|_| ())
     }
 
     fn execute_in_context(
@@ -507,6 +547,16 @@ impl Kernel for PluginCompiledKernel {
         outputs: &mut [TensorMut],
         kernel_execution_context: crate::resources::KernelExecutionContext<'_>,
     ) -> Result<()> {
+        if let Some(contract) = &self.shared.device_contract {
+            if kernel_execution_context.resources().is_some()
+                || kernel_execution_context.workspace().is_some()
+            {
+                return Err(super::device::kernel_error(
+                    "this profile does not accept governed execution resources or borrowed scratch; use the Host profile for a governed session",
+                ));
+            }
+            return super::device::execute(&self.shared, contract, inputs, outputs, |_| Ok(()));
+        }
         self.compute(
             if self.shared.input_bindings.is_empty() {
                 HostKernelContext::new(inputs, outputs)?
@@ -628,6 +678,8 @@ mod factory_release_tests {
                 release_factory: Some(release_factory),
                 compute_infos: vec![],
                 initializer_owners: vec![],
+                registered_device: None,
+                device: None,
             };
             drop(runtime);
             assert_eq!(
@@ -679,6 +731,8 @@ mod memory_device_tests {
             release_factory: None,
             compute_infos: vec![],
             initializer_owners: vec![],
+            registered_device: None,
+            device: None,
         };
         // SAFETY: The test owns every fixture descriptor and releases it after the query.
         unsafe {
@@ -732,7 +786,7 @@ mod memory_device_tests {
         };
         assert!(
             message.contains(&format!("selected non-Host default memory {mlx:?}"))
-                && message.contains("plugin device allocator, transfer or completion bridge"),
+                && message.contains("explicitly opt in to Native device execution"),
             "expected a negotiated MLX device refusal, got {message}"
         );
     }
