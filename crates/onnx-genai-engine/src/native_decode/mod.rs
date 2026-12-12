@@ -936,6 +936,7 @@ impl NativeDecodeSession {
         if token_ids.is_empty() {
             bail!("run_fused_batch_forward requires at least one token");
         }
+        self.check_fixed_attention_context(past_len, 1)?;
         let batch = token_ids.len();
         if self.has_eager_step_inputs() {
             bail!(

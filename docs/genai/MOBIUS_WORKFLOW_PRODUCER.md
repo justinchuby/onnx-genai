@@ -243,8 +243,9 @@ or fresh-run logits are not evidence that the replacement tensors can be
 transferred. Unlike CUDA's elastic KV buffers, resizing storage alone does not
 leave this graph's binding contract intact.
 
-Native Host decode refuses an append beyond the declared prepared context for
-these groups before executing any chunk. The last slot remains usable. To use
+Native Host forwards (including embedding extraction and fused-batch probes)
+refuse work beyond the declared prepared context for these groups before
+executing any chunk. The last slot remains usable. To use
 a larger supported context, prepare a new decoder at that context and replay
 the history; this is not live migration.
 

@@ -1542,18 +1542,23 @@ fn fixed_attention_context_refusal_preserves_committed_history() -> anyhow::Resu
     fn decoder(capacity: usize) -> anyhow::Result<NativeDecodeSession> {
         let mut graph = Graph::new();
         graph.opset_imports.insert(String::new(), 11);
-        let ids = graph.create_named_value("ids", DataType::Int64, static_shape([1, 1]));
-        let positions =
-            graph.create_named_value("positions", DataType::Int64, static_shape([1, 1]));
-        let past =
-            graph.create_named_value("history", DataType::Float32, static_shape([1, capacity]));
+        let batch = graph.intern_symbol("batch");
+        let rows = graph.intern_symbol("rows");
+        let step_shape = vec![batch.into(), rows.into()];
+        let scatter_shape = vec![batch.into(), rows.into(), 1.into()];
+        let state_shape = vec![batch.into(), capacity.into(), 1.into()];
+        let ids = graph.create_named_value("ids", DataType::Int64, step_shape.clone());
+        let positions = graph.create_named_value("positions", DataType::Int64, step_shape.clone());
+        let past = graph.create_named_value("history", DataType::Float32, state_shape.clone());
         for input in [ids, positions, past] {
             graph.add_input(input);
         }
-        let row = graph.create_named_value("row", DataType::Float32, static_shape([1, 1]));
-        let present =
-            graph.create_named_value("updated", DataType::Float32, static_shape([1, capacity]));
-        let logits = graph.create_named_value("scores", DataType::Float32, static_shape([1, 1]));
+        let row = graph.create_named_value("row", DataType::Float32, step_shape);
+        let updates = graph.create_named_value("updates", DataType::Float32, scatter_shape.clone());
+        let indices = graph.create_named_value("indices", DataType::Int64, scatter_shape);
+        let present = graph.create_named_value("updated", DataType::Float32, state_shape);
+        let logits =
+            graph.create_named_value("scores", DataType::Float32, vec![batch.into(), 1.into()]);
         insert_op(
             &mut graph,
             "Cast",
@@ -1563,20 +1568,44 @@ fn fixed_attention_context_refusal_preserves_committed_history() -> anyhow::Resu
         );
         insert_op(
             &mut graph,
+            "Unsqueeze",
+            vec![row],
+            updates,
+            &[("axes", Attribute::Ints(vec![2]))],
+        );
+        insert_op(
+            &mut graph,
+            "Unsqueeze",
+            vec![positions],
+            indices,
+            &[("axes", Attribute::Ints(vec![2]))],
+        );
+        insert_op(
+            &mut graph,
             "ScatterElements",
-            vec![past, positions, row],
+            vec![past, indices, updates],
             present,
             &[("axis", Attribute::Int(1))],
         );
-        insert_op(&mut graph, "ReduceSum", vec![present], logits, &[]);
+        insert_op(
+            &mut graph,
+            "ReduceSum",
+            vec![present],
+            logits,
+            &[
+                ("axes", Attribute::Ints(vec![1])),
+                ("keepdims", Attribute::Int(0)),
+            ],
+        );
         graph.add_output(logits);
         graph.add_output(present);
 
         let contract = TensorContract {
             dtype: "float32".into(),
             shape: vec![
-                TensorDimension::Fixed(1),
+                TensorDimension::Symbol("batch".into()),
                 TensorDimension::Fixed(capacity as i64),
+                TensorDimension::Fixed(1),
             ],
             optional: false,
             batch_layout: BatchLayout::RequestAligned { axis: 0 },
@@ -1675,6 +1704,41 @@ fn fixed_attention_context_refusal_preserves_committed_history() -> anyhow::Resu
     assert_eq!(large.decode(&[7], 2)?[0][0].to_bits(), 15.0_f32.to_bits());
     assert!(small.decode(&[7], 2).is_err());
     assert_eq!(small.current_len(), 2);
+
+    let full = recurrent_state_bytes(&small);
+    assert_eq!(
+        small.embedding_hidden_sequence(&[3, 5], Some("scores"))?.1,
+        [8.0]
+    );
+    let batch = small.run_fused_batch_forward(&[3, 5, 7], 1)?;
+    assert_eq!(
+        batch.iter().map(|row| row[0]).collect::<Vec<_>>(),
+        [3.0, 5.0, 7.0]
+    );
+    for (error, range) in [
+        (
+            small
+                .embedding_hidden_sequence(&[3, 5, 7], Some("scores"))
+                .expect_err("embedding must refuse the first oversized sequence"),
+            "append 3 positions to 0 committed positions",
+        ),
+        (
+            small
+                .run_fused_batch_forward(&[7], 2)
+                .expect_err("fused batch must refuse a write past the last slot"),
+            "append 1 positions to 2 committed positions",
+        ),
+    ] {
+        let message = error.to_string();
+        assert!(
+            message.contains(range)
+                && message.contains("prepared context limit is 2")
+                && message.contains("replay the history"),
+            "{error:#}"
+        );
+    }
+    assert_eq!(small.current_len(), 2);
+    assert_eq!(recurrent_state_bytes(&small), full);
     Ok(())
 }
 

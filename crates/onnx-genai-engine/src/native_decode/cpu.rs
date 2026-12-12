@@ -930,6 +930,7 @@ impl NativeDecodeSession {
             self.cuda.is_none(),
             "native embedding extraction requires host-accessible outputs; select the native CPU device for this operation"
         );
+        self.check_fixed_attention_context(0, token_ids.len())?;
         let name = requested.or(self.hidden_output.as_deref()).with_context(|| format!(
             "model does not expose a usable per-token hidden-state output; declare hidden_output or EmbeddingOptions::hidden_state_output (available outputs: {:?})",
             self.session.outputs().iter().map(|output| &output.name).collect::<Vec<_>>()
