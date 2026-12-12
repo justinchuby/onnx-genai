@@ -1282,6 +1282,7 @@ fn paired_gguf_interpreted_worker_admits_without_portable_files() -> anyhow::Res
         Some(provider.clone()),
         ModelLoadControl::uncancelled(),
     )?;
+    let metadata_path = root.path().join("inference_metadata.json");
     {
         let imported = Arc::get_mut(
             Arc::get_mut(&mut prepared)
@@ -1346,28 +1347,26 @@ fn paired_gguf_interpreted_worker_admits_without_portable_files() -> anyhow::Res
         product.directory.spec.workflow = workflow;
         product.directory.spec.additional_workflows.clear();
         product.directory.preprocessing = None;
-        let metadata = product.directory.metadata.as_mut().unwrap();
-        metadata.pipeline = Some(product.directory.spec.clone());
-        metadata.preprocessing = None;
-        imported.metadata = metadata.clone();
+        let document = serde_json::json!({
+            "schema_version": imported.metadata.schema_version,
+            "pipeline": product.directory.spec,
+        });
+        std::fs::write(&metadata_path, serde_json::to_vec(&document)?)?;
+        let metadata = onnx_genai_metadata::load_metadata(&metadata_path)?;
+        product.directory.metadata = Some(metadata.clone());
+        product.directory.metadata_path = Some(metadata_path.clone());
+        imported.metadata = metadata;
         product.graphs = BTreeMap::from([("decoder".into(), graph)]);
         assert!(!product.uses_hosted_decoder());
         let mut identity = sha2::Sha256::new();
         crate::state_identity::part(&mut identity, &imported.identity);
-        crate::state_identity::canonical(
-            &mut identity,
-            &serde_json::to_value(&imported.metadata)?,
-        )?;
+        crate::state_identity::canonical(&mut identity, &document)?;
         imported.identity = identity.finalize().into();
     }
-    let directory = prepared
-        .import()
-        .unwrap()
-        .paired_workflow
-        .as_ref()
-        .unwrap()
-        .directory
-        .clone();
+    let directory = onnx_genai_model_io::ModelDirectory {
+        metadata_path: Some(metadata_path),
+        ..prepared.directory.clone()
+    };
     Arc::get_mut(&mut prepared).unwrap().directory = directory;
     let primary = Engine::from_prepared_with_memory_authority_provider(
         prepared.clone(),
