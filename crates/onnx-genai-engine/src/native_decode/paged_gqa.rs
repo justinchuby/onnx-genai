@@ -38,7 +38,98 @@
 use anyhow::{Context, Result};
 use onnx_genai_kv::{KvCacheOps, KvKind, LayerKv, PagedKvCache, SequenceId};
 use onnx_runtime_ep_cpu::kernels::sdpa::{SoftmaxExp, sdpa_decode_row, sdpa_decode_row_accessor};
+use onnx_runtime_ir::{Graph, NodeId, ValueId};
 use std::sync::atomic::{AtomicU64, Ordering};
+
+pub(super) fn prove_exclusive_state_ports(
+    graph: &Graph,
+    attention: NodeId,
+    past: [ValueId; 2],
+    present: [ValueId; 2],
+    state_outputs: &std::collections::HashMap<String, String>,
+) -> Result<()> {
+    let node = graph.node(attention);
+    let captures = graph.captured_inputs_by_node();
+    for (index, (input, output)) in past.into_iter().zip(present).enumerate() {
+        let input_name = graph
+            .value(input)
+            .name
+            .as_deref()
+            .context("compact GQA past port must have a declared name")?;
+        let output_name = graph
+            .value(output)
+            .name
+            .as_deref()
+            .context("compact GQA present port must have a declared name")?;
+        anyhow::ensure!(
+            state_outputs.get(output_name).map(String::as_str) == Some(input_name)
+                && state_outputs
+                    .values()
+                    .filter(|name| name.as_str() == input_name)
+                    .count()
+                    == 1,
+            "compact GQA requires an exclusive state pairing for '{output_name}' -> '{input_name}'; retain the dense graph for shared or undeclared state"
+        );
+        anyhow::ensure!(
+            graph.inputs.contains(&input)
+                && !graph.outputs.contains(&input)
+                && !graph.initializers.contains_key(&input)
+                && !graph.sparse_initializers.contains_key(&input)
+                && graph.uses(input) == [(attention, 3 + index as u32)],
+            "compact GQA past port '{input_name}' must be an unshared input consumed only by its GQA state slot; retain the dense graph"
+        );
+        anyhow::ensure!(
+            graph.outputs.contains(&output)
+                && !graph.inputs.contains(&output)
+                && node.outputs.get(1 + index) == Some(&Some(output))
+                && !graph.has_uses(output)
+                && !captures
+                    .values()
+                    .any(|values| values.contains(&input) || values.contains(&output)),
+            "compact GQA state pair '{input_name}' -> '{output_name}' must have no graph consumers or lexical captures beyond its GQA slot; retain the dense graph"
+        );
+    }
+    Ok(())
+}
+
+pub(super) fn lower_exclusive_state_ports(
+    source: &Graph,
+    attention: NodeId,
+    past: [ValueId; 2],
+    present: [ValueId; 2],
+    state_outputs: &std::collections::HashMap<String, String>,
+) -> Result<Graph> {
+    prove_exclusive_state_ports(source, attention, past, present, state_outputs)?;
+    let mut graph = source.clone();
+    let mut node = graph.node(attention).clone();
+    node.domain = "nxrt.internal".into();
+    node.op_type = "PagedGroupQueryAttention".into();
+    node.inputs.drain(3..5);
+    node.outputs.drain(1..3);
+    graph.replace_node(attention, node);
+    graph.set_inputs(
+        graph
+            .inputs
+            .iter()
+            .copied()
+            .filter(|value| !past.contains(value))
+            .collect(),
+    );
+    graph.set_outputs(
+        graph
+            .outputs
+            .iter()
+            .copied()
+            .filter(|value| !present.contains(value))
+            .collect(),
+    );
+    graph.validate().map_err(|errors| {
+        anyhow::anyhow!(
+            "internal compact GQA graph failed validation after detaching state ports: {errors:?}"
+        )
+    })?;
+    Ok(graph)
+}
 
 /// Count of full `present` K/V buffer allocations performed by GQA decode.
 ///
@@ -553,6 +644,56 @@ mod tests {
             .sum::<f32>()
             / 5.;
         assert!((output[0] - expected).abs() < 1e-5);
+        Ok(())
+    }
+
+    #[test]
+    fn compact_gqa_ports_must_be_exclusively_owned_by_the_state_binder() -> Result<()> {
+        use onnx_runtime_ir::{DataType, Node};
+
+        let mut graph = Graph::new();
+        let [q, k, v, pk, pv, nk, nv, y, extra] =
+            std::array::from_fn(|_| graph.create_value(DataType::Float32, vec![]));
+        for input in [q, k, v] {
+            graph.add_input(input);
+        }
+        graph.add_output(y);
+        let mut pairs = std::collections::HashMap::new();
+        for (past, present, past_name, present_name) in [
+            (pk, nk, "past_key", "present_key"),
+            (pv, nv, "past_value", "present_value"),
+        ] {
+            graph.value_mut(past).name = Some(past_name.into());
+            graph.value_mut(present).name = Some(present_name.into());
+            graph.add_input(past);
+            graph.add_output(present);
+            pairs.insert(present_name.into(), past_name.into());
+        }
+        let attention = graph.insert_node(Node::new(
+            NodeId(0),
+            "GroupQueryAttention",
+            vec![Some(q), Some(k), Some(v), Some(pk), Some(pv)],
+            vec![y, nk, nv],
+        ));
+        let prove = |graph: &Graph| {
+            prove_exclusive_state_ports(graph, attention, [pk, pv], [nk, nv], &pairs)
+        };
+        prove(&graph)?;
+        let lowered = lower_exclusive_state_ports(&graph, attention, [pk, pv], [nk, nv], &pairs)?;
+        assert_eq!(lowered.inputs, [q, k, v]);
+        assert_eq!(lowered.outputs, [y]);
+        assert_eq!(graph.inputs, [q, k, v, pk, pv]);
+        assert_eq!(graph.outputs, [y, nk, nv]);
+        for (port, name) in [(pk, "past_key"), (nv, "present_value")] {
+            let mut shared = graph.clone();
+            shared.insert_node(Node::new(
+                NodeId(0),
+                "Identity",
+                vec![Some(port)],
+                vec![extra],
+            ));
+            assert!(prove(&shared).unwrap_err().to_string().contains(name));
+        }
         Ok(())
     }
 
