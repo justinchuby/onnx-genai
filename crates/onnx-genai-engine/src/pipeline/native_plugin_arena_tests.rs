@@ -67,7 +67,7 @@ fn trusted_device_plugin_runs_static_engine_component_without_host_fallback() ->
     // SAFETY: The fixture copies and computes synchronously and never retains boundary buffers.
     let device = NativeDecodeDevice::TrustedDevicePlugin(unsafe {
         crate::TrustedDevicePlugin::new(
-            library,
+            library.clone(),
             Some("initializer".into()),
             "fixture".into(),
             "custom:42".into(),
@@ -173,6 +173,55 @@ pipeline:
             .to_vec_f32_lossy()?,
         [9.]
     );
+    drop(engine);
+
+    use crate::pipeline::{TurnAbortReason, TurnTransactionId, TurnTransactionOutcome};
+    std::fs::write(
+        &path,
+        r#"
+        ir_version: 10
+        opset_import { domain: "" version: 13 }
+        graph {
+            name: "resident-turn"
+            node { input: "past" output: "mid" op_type: "Relu" }
+            node { input: "mid" output: "present" op_type: "Relu" }
+            input { name: "past" type { tensor_type { elem_type: 1 shape { dim { dim_value: 1 } } } } }
+            output { name: "present" type { tensor_type { elem_type: 1 shape { dim { dim_value: 1 } } } } }
+        }
+        "#,
+    )?;
+    // SAFETY: the fixture holds its output pointer only through the synchronous
+    // invocation flush, after which the invocation releases the stream.
+    let plugin = unsafe {
+        crate::TrustedDevicePlugin::new(
+            library,
+            Some("resident-turn".into()),
+            "fixture".into(),
+            "custom:42".into(),
+            Default::default(),
+            true,
+        )
+    };
+    let mut state = crate::native_decode::NativeResidentPluginState::load(
+        &path,
+        &plugin,
+        &[("past", "present")],
+    )?;
+    let seed = 7_f32.to_ne_bytes();
+    assert!(matches!(
+        state.stage(TurnTransactionId(1), BTreeMap::from([("past", seed.as_slice())]))?.commit()?,
+        TurnTransactionOutcome::Committed { transaction: TurnTransactionId(1), .. }
+    ));
+    assert!(matches!(
+        state.stage(TurnTransactionId(2), BTreeMap::new())?.abort(TurnAbortReason::Cancellation)?,
+        TurnTransactionOutcome::AbortToBaseline {
+            transaction: TurnTransactionId(2),
+            reason: TurnAbortReason::Cancellation,
+            ..
+        }
+    ));
+    state.stage(TurnTransactionId(3), BTreeMap::new())?.commit()?;
+    state.stage(TurnTransactionId(4), BTreeMap::new())?.commit()?;
     Ok(())
 }
 

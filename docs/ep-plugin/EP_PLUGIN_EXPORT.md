@@ -54,6 +54,14 @@ runtime without Host readback. The caller retains its previous bindings and
 is responsible for publishing replacements through its state transaction.
 This does not change ordinary Engine dispatch or enable retained decoder state.
 
+`NativeResidentPluginState` is an explicit, thread-local Engine participant
+for a fixed-shape partition whose outputs are all declared recurrent
+successors. The first turn supplies Host seeds; subsequent turns borrow the
+last committed Device allocations. A staged turn resolves through the Engine
+turn transaction: commit replaces all owners, while abort leaves the previous
+bindings intact. This is not the ordinary decoder path and does not yet support
+mixed recurrent and user-facing outputs.
+
 For explicit Native Device configurations, bind a host governor to the selected
 ordinal with `GovernedDeviceMemory::new`, then pass it to
 `require_governed_factory`. The separate `nxrt_ep_create_governed_factory_v1`
