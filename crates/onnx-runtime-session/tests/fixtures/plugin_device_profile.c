@@ -242,7 +242,7 @@ static OrtStatus *compile(OrtEp *ep, const OrtGraph **graphs, const OrtNode **fu
         if (mode == 3 && strcmp(first, "out"))
             return api->CreateStatus(ORT_FAIL, "explicit output changed");
     }
-    if (mode == 3 || mode == 7) {
+    if (mode == 3 || mode == 6 || mode == 7) {
         size_t n;
         const OrtValueInfo *initializer;
         const OrtValue *value;
