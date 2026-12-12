@@ -279,6 +279,8 @@ pub(crate) struct NativeSessionState {
     /// A dormant logical owner's complete boundary. Token replay is insufficient
     /// when a graph has mutable semantic kernels (for example a seeded stream).
     pub(crate) retained_execution: Option<NativeRetainedExecution>,
+    #[cfg(feature = "native-cuda")]
+    pub(crate) parked_cuda_owner: Option<Box<crate::native_decode::NativeDecodeSession>>,
     /// Full token history of this session (prompt + generated tokens from all turns).
     pub(crate) tokens: TokenIds,
     /// A verified immutable Host proposer cache, never provisional feedback.

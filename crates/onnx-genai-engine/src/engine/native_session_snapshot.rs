@@ -245,6 +245,61 @@ impl Engine {
             logical.generation
         );
         let next_revision = self.next_native_commit_version(target)?;
+        #[cfg(feature = "native-cuda")]
+        if let NativeCheckpointBoundary::Cuda(boundary) = &checkpoint.boundary
+            && logical.parked_cuda_owner.is_some()
+        {
+            let previous = self.native_active_session;
+            anyhow::ensure!(
+                previous.is_none_or(|id| self.native_sessions.contains_key(&id))
+                    && (previous.is_none() || self.native_session.is_some()),
+                "cannot resume CUDA checkpoint for session {target}: the outgoing physical owner is unavailable; reload the model"
+            );
+            let tokens = checkpoint.tokens.clone();
+            let ngram = checkpoint.ngram.clone();
+            let logical = self
+                .native_sessions
+                .get_mut(&target)
+                .expect("validated session");
+            let parked = logical
+                .parked_cuda_owner
+                .as_mut()
+                .expect("validated parked owner");
+            let identity = crate::native_decode::NativeLogicalStateIdentity {
+                session_id: target,
+                generation: checkpoint.epoch,
+            };
+            if let Err(error) = parked.restore_cuda_session_boundary(identity, boundary) {
+                if parked.cuda_state_restore_poisoned() {
+                    logical.poison = Some(format!("{error:#}"));
+                }
+                return Err(error.context(format!(
+                    "restore parked CUDA checkpoint for session {target}"
+                )));
+            }
+            let incoming = logical
+                .parked_cuda_owner
+                .take()
+                .expect("restored parked decoder");
+            let outgoing = self.native_session.replace(*incoming);
+            if let Some(previous) = previous.filter(|&id| self.native_default_session != Some(id)) {
+                self.native_sessions
+                    .get_mut(&previous)
+                    .expect("validated outgoing session")
+                    .parked_cuda_owner = outgoing.map(Box::new);
+            }
+            let stamp = self.touch_native_session();
+            let logical = self
+                .native_sessions
+                .get_mut(&target)
+                .expect("validated session");
+            logical.tokens = tokens;
+            logical.ngram_checkpoint = ngram;
+            logical.commit_version = next_revision;
+            logical.last_access = stamp;
+            self.native_active_session = Some(target);
+            return Ok(());
+        }
         if matches!(&checkpoint.boundary, NativeCheckpointBoundary::Cuda(_)) {
             self.require_active_cuda_checkpoint_owner(target)?;
         }

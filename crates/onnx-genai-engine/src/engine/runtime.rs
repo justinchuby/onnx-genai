@@ -682,6 +682,8 @@ pub(crate) fn native_state_boundary<T>(
 
 #[cfg(feature = "native-backend")]
 pub(crate) struct NativeDecoderTurnParticipant {
+    #[cfg(feature = "native-cuda")]
+    cuda_owner_swap: Option<CudaOwnerSwapUndo>,
     output_authority: NativeTurnOutputAuthority,
     turn: crate::pipeline::TurnTransaction,
     session_id: SessionId,
@@ -694,6 +696,45 @@ pub(crate) struct NativeDecoderTurnParticipant {
     proposer_undo: Option<super::native_proposer_state::NativeProposerState>,
     speculative_stats: SpeculativeStats,
     connector_stats: ConnectorStats,
+}
+
+#[cfg(feature = "native-cuda")]
+struct CudaOwnerSwapUndo {
+    previous: SessionId,
+}
+
+#[cfg(feature = "native-cuda")]
+impl CudaOwnerSwapUndo {
+    fn publish(
+        engine: &mut Engine,
+        previous: SessionId,
+        target: SessionId,
+        candidate: crate::native_decode::NativeDecodeSession,
+    ) -> Self {
+        let outgoing = engine
+            .native_session
+            .replace(candidate)
+            .expect("admitted decoder");
+        engine
+            .native_sessions
+            .get_mut(&previous)
+            .expect("admitted owner")
+            .parked_cuda_owner = Some(Box::new(outgoing));
+        engine.native_active_session = Some(target);
+        Self { previous }
+    }
+
+    fn rollback(self, engine: &mut Engine) {
+        let outgoing = engine
+            .native_sessions
+            .get_mut(&self.previous)
+            .expect("the admitted turn retains its outgoing logical owner")
+            .parked_cuda_owner
+            .take()
+            .expect("the admitted turn retains its outgoing CUDA decoder");
+        engine.native_session = Some(*outgoing);
+        engine.native_active_session = Some(self.previous);
+    }
 }
 
 #[cfg(feature = "native-backend")]
@@ -870,6 +911,63 @@ impl NativeDecoderTurnParticipant {
     ) -> anyhow::Result<Self> {
         let session_id = target.id();
         let identity = engine.native_turn_identity(session_id)?;
+        #[cfg(feature = "native-cuda")]
+        {
+            anyhow::ensure!(
+                engine.native_sessions[&session_id]
+                    .parked_cuda_owner
+                    .is_none(),
+                "CUDA session {session_id} has a parked decoder; restore its checkpoint or reset the session before generating"
+            );
+            if let Some(previous) = engine.native_active_session
+                && previous != session_id
+                && engine.native_default_session != Some(previous)
+                && matches!(target, NativeSessionTarget::Conversation(_))
+                && engine
+                    .native_session
+                    .as_ref()
+                    .is_some_and(|native| native.supports_independent_cuda_owner())
+            {
+                anyhow::ensure!(
+                    engine.native_sessions[&session_id].tokens.is_empty(),
+                    "CUDA session {session_id} has history but no parked decoder; reset it before switching to a fresh physical owner"
+                );
+                anyhow::ensure!(
+                    engine.workflow.native_component_run_count().is_none(),
+                    "CUDA owner parking cannot retain auxiliary workflow participants; switch using a standalone decoder"
+                );
+                anyhow::ensure!(
+                    engine.native_proposer.is_none()
+                        && engine.draft.is_none()
+                        && engine.eagle3.is_none(),
+                    "CUDA owner switching cannot retain a shared proposer; close the active session or disable speculation before switching"
+                );
+                anyhow::ensure!(
+                    engine
+                        .native_sessions
+                        .values()
+                        .all(|state| state.parked_cuda_owner.is_none()),
+                    "CUDA owner switching supports one parked decoder; close or reset the parked session before switching"
+                );
+                let mut candidate = engine
+                    .native_session
+                    .as_ref()
+                    .expect("checked governed CUDA owner")
+                    .prepare_cuda_owner_candidate()?;
+                candidate.bind_logical_state(identity)?;
+                let undo = CudaOwnerSwapUndo::publish(engine, previous, session_id, candidate);
+                return match Self::admit_preparing(engine, target, prompt, preparation) {
+                    Ok(mut turn) => {
+                        turn.cuda_owner_swap = Some(undo);
+                        Ok(turn)
+                    }
+                    Err(error) => {
+                        undo.rollback(engine);
+                        Err(error)
+                    }
+                };
+            }
+        }
         let active_before = engine.native_active_session;
         if active_before.is_some()
             && (active_before != Some(session_id)
@@ -1001,6 +1099,8 @@ impl NativeDecoderTurnParticipant {
         .transpose()
         .context("admit the complete Native proposer undo boundary before executing a turn")?;
         Ok(Self {
+            #[cfg(feature = "native-cuda")]
+            cuda_owner_swap: None,
             node_undo,
             proposer_undo,
             turn: crate::pipeline::TurnTransaction::admit_runtime_participant(
@@ -1044,6 +1144,11 @@ impl NativeDecoderTurnParticipant {
         self.output_authority.turn.set(NativeOutputPhase::Aborted);
         engine.last_speculative_stats = self.speculative_stats;
         engine.connector.restore_stats(self.connector_stats);
+        #[cfg(feature = "native-cuda")]
+        if let Some(undo) = self.cuda_owner_swap.take() {
+            undo.rollback(engine);
+            return Ok(self.turn.abort(reason)?);
+        }
         let materialized_len = self.baseline.len();
         let cuda_prefix = matches!(&self.baseline, NativeTurnBaseline::CudaPrefix { .. });
         let restore_proposer = |engine: &Engine| {
@@ -1391,6 +1496,11 @@ impl SessionStore for NativeSessions<'_> {
         let identity = engine.ensure_native_session_dispatchable(id)?;
         let position = target.get();
         let state = &engine.native_sessions[&id];
+        #[cfg(feature = "native-cuda")]
+        anyhow::ensure!(
+            state.parked_cuda_owner.is_none(),
+            "cannot rewind parked CUDA session {id}; resume it with its checkpoint or reset the session"
+        );
         let next_revision = (position < state.tokens.len())
             .then(|| engine.next_native_commit_version(id))
             .transpose()?;
@@ -1493,6 +1603,10 @@ impl SessionStore for NativeSessions<'_> {
             .get_mut(&id)
             .expect("native session was preflighted before physical reset");
         state.retained_execution = None;
+        #[cfg(feature = "native-cuda")]
+        {
+            state.parked_cuda_owner = None;
+        }
         state.tokens.clear();
         state.ngram_checkpoint = None;
         state.last_access = last_access;
@@ -2400,6 +2514,8 @@ impl Engine {
             NativeSessionState {
                 commit_version: super::model::NativeSessionCommitVersion::initial(),
                 retained_execution: None,
+                #[cfg(feature = "native-cuda")]
+                parked_cuda_owner: None,
                 tokens: TokenIds::default(),
                 ngram_checkpoint: None,
                 last_access,
@@ -10670,6 +10786,55 @@ mod native_owner_pressure_tests {
         request.options.temperature = 0.0;
         request.options.stop_on_eos = false;
         request
+    }
+
+    #[cfg(feature = "native-cuda")]
+    #[test]
+    fn owner_swap_undo_reinstalls_original_decoder() -> anyhow::Result<()> {
+        let mut runtime = engine("tiny-native-engine")?;
+        let previous = runtime.create_session()?;
+        let target = runtime.create_session()?;
+        runtime.generate_in_session(previous, request([1, 2], 1))?;
+        let original = runtime
+            .native_session
+            .as_ref()
+            .context("original decoder")?;
+        let origin = original.physical_output_origin().clone();
+        let length = original.current_len();
+        let candidate = engine("tiny-native-engine")?
+            .native_session
+            .context("candidate decoder")?;
+        let undo = CudaOwnerSwapUndo::publish(&mut runtime, previous, target, candidate);
+        let mut turn = NativeDecoderTurnParticipant::admit(
+            &mut runtime,
+            NativeSessionTarget::Conversation(target),
+            &[1],
+        )?;
+        assert!(!std::sync::Arc::ptr_eq(
+            turn.output_authority.physical_origin(),
+            &origin
+        ));
+        turn.cuda_owner_swap = Some(undo);
+        turn.abort(
+            &mut runtime,
+            crate::pipeline::TurnAbortReason::ExecutionFailure,
+        )?;
+        let restored = runtime
+            .native_session
+            .as_ref()
+            .context("restored decoder")?;
+        assert!(std::sync::Arc::ptr_eq(
+            restored.physical_output_origin(),
+            &origin
+        ));
+        assert_eq!(restored.current_len(), length);
+        assert_eq!(runtime.native_active_session, Some(previous));
+        assert!(
+            runtime.native_sessions[&previous]
+                .parked_cuda_owner
+                .is_none()
+        );
+        Ok(())
     }
 
     #[test]

@@ -376,6 +376,8 @@ impl Engine {
             NativeSessionState {
                 commit_version: NativeSessionCommitVersion::initial(),
                 retained_execution: Some(prepared.boundary),
+                #[cfg(feature = "native-cuda")]
+                parked_cuda_owner: None,
                 tokens: prepared.tokens,
                 ngram_checkpoint: None,
                 last_access,

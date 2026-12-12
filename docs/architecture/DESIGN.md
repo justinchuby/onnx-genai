@@ -44,16 +44,17 @@ and logical rewind markers are separate from these owner-affine checkpoints.
 
 Eligible CUDA sessions can capture an independent, device-resident checkpoint
 for the active owner. Restore copies into the same live bindings after device
-admission; it does not reactivate dormant owners. A CUDA owner switch resets
-the shared decoder and retires the old physical generation's capture, so
-retaining the checkpoint's device bytes alone cannot authorize later reuse of
-those capture bindings.
+admission. A checkpoint can reactivate an eligible parked decoder only after
+restore succeeds in that decoder's original physical generation. Retaining
+device bytes alone cannot authorize reuse of retired capture bindings.
 
 For static CUDA weights, a cold decoder candidate acquires its own device
 claims from the same authority before construction. The original decoder
 keeps its claims without re-reserving them, and a failed candidate cannot
-change its bindings. This prepares ownership for parking; it does not yet
-switch or park sessions. Elastic weight-residency budgets are not transferable.
+change its bindings. Named turns can park one outgoing owner; an aborted
+first turn reinstalls it without a reset. Resume a parked owner by restoring
+its checkpoint, or release the parked decoder by resetting or closing the
+session. Elastic weight-residency budgets are not transferable.
 
 For materialized CPU attention, an append buffer proves retention only when
 its token axis covers the entire cut. This includes global KV, MLA and
