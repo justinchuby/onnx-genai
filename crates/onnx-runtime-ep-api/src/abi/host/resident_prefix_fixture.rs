@@ -1,14 +1,21 @@
-use std::{ffi::c_void, path::Path, ptr, sync::Arc};
+use std::{ffi::c_void, path::Path, ptr, rc::Rc, sync::Arc};
 
 use onnx_genai_ort_sys as ort;
-use onnx_runtime_ir::{Attribute, DataType, Graph, Node, NodeId, static_shape};
+use onnx_runtime_ir::{
+    Attribute, DataType, Graph, Node, NodeId, ValueId, checked_expected_bytes, static_shape,
+};
 
-use super::{ort_api, tests::interval_fixture_provider};
+use super::{
+    ort_api,
+    resident_append_fixture::{AppendPlan, paired_scatter_graph, recognize},
+    tests::interval_fixture_provider,
+};
 use crate::abi::{
     PluginCompiledKernel, PluginExecutionPlan, PluginLibrary,
     device::{
-        IntervalFixtureInput, IntervalFixtureUnbind, PrefixAppend, fp16_prefix_reader_rows,
-        kernel_error, read_interval_fixture_inputs, with_fp16_prefix_updates,
+        IntervalFixtureInput, IntervalFixtureUnbind, fixture_is_quarantined,
+        fp16_fixture_same_device, fp16_prefix_reader_rows, kernel_error,
+        read_interval_fixture_inputs, with_fp16_prefix_producer,
     },
 };
 use crate::error::Result;
@@ -39,11 +46,38 @@ type Query = unsafe extern "C" fn() -> *const Api;
 struct Prefix<'a> {
     pair: *mut c_void,
     api: &'a Api,
-    // All uploads and prefix consumption use this exact allocated runtime.
+    // Anchor the opt-in provider image and registered memory identity.
     attention: &'a PluginCompiledKernel,
     physical: [i32; 3],
-    attention_rows: i32,
     committed: Option<i32>,
+}
+
+struct GraphUpdates {
+    plan: AppendPlan,
+    producers: [PluginCompiledKernel; 2],
+}
+
+impl GraphUpdates {
+    fn compile(graph: &Graph, library: &PluginLibrary) -> Result<Self> {
+        let plan = recognize(graph, DataType::Float16).ok_or_else(|| {
+            kernel_error(
+                "bind a terminal FP16 ScatterElements pair with shared canonical positions",
+            )
+        })?;
+        let compile = |update: &Graph| {
+            PluginExecutionPlan::compile_tensor_body(
+                update,
+                None,
+                library,
+                None,
+                "FP16 resident update producer",
+                interval_fixture_provider(),
+            )
+            .map(|(_, kernel)| kernel)
+        };
+        let producers = [compile(&plan.updates[0])?, compile(&plan.updates[1])?];
+        Ok(Self { plan, producers })
+    }
 }
 
 impl Drop for Prefix<'_> {
@@ -76,7 +110,7 @@ impl Prefix<'_> {
         };
         let api = unsafe { query().as_ref() }
             .ok_or_else(|| kernel_error("the resident FP16 capability returned a null table"))?;
-        let attention_rows = fp16_prefix_reader_rows(&attention.shared, physical)?;
+        fp16_prefix_reader_rows(&attention.shared, physical)?;
         let [heads, capacity, width] = physical;
         let pair = unsafe { (api.create)(heads, capacity, width) };
         if pair.is_null() {
@@ -89,40 +123,95 @@ impl Prefix<'_> {
             api,
             attention,
             physical,
-            attention_rows,
             committed: Some(0),
         }))
     }
 
-    fn append(&mut self, start: i32, rows: i32, updates: [&[u8]; 2], fault: bool) -> Result<bool> {
+    fn append(
+        &mut self,
+        graph: &GraphUpdates,
+        position: (ValueId, &[i64]),
+        sources: [(ValueId, &[u8]); 2],
+        fault: bool,
+    ) -> Result<bool> {
         let committed = self
             .committed
             .ok_or_else(|| kernel_error("the FP16 resident pair is quarantined"))?;
         let [heads, capacity, width] = self.physical;
-        if start != committed || rows <= 0 || rows > capacity - start {
-            return Ok(false);
+        let plan = &graph.plan;
+        if plan.shape != [1, heads as usize, capacity as usize, width as usize]
+            || sources.each_ref().map(|source| source.0) != plan.sources
+            || graph
+                .producers
+                .iter()
+                .any(|producer| !fp16_fixture_same_device(&self.attention.shared, &producer.shared))
+        {
+            return Err(kernel_error(
+                "bind the exact compiled FP16 update ports and the prefix owner's registered device geometry",
+            ));
         }
-        let shape = [1, heads as usize, rows as usize, width as usize];
-        match with_fp16_prefix_updates(&self.attention.shared, shape, updates, |values| unsafe {
-            (self.api.append)(
-                self.pair,
-                start,
-                rows,
-                ort_api(),
-                ptr::from_ref(values[0]).cast(),
-                ptr::from_ref(values[1]).cast(),
-                fault,
-            )
-        })? {
-            PrefixAppend::Rejected => Ok(false),
-            PrefixAppend::Committed => {
-                self.committed = Some(start + rows);
+        let rows = i32::try_from(plan.rows)
+            .ok()
+            .filter(|&rows| rows > 0 && rows <= capacity - committed)
+            .ok_or_else(|| kernel_error("the FP16 append exceeds the reserved prefix capacity"))?;
+        let end = committed + rows;
+        if position.0 != plan.position
+            || position.1.len() != plan.rows
+            || !position
+                .1
+                .iter()
+                .copied()
+                .eq((committed..end).map(i64::from))
+        {
+            return Err(kernel_error(
+                "bind the shared graph position port with every contiguous position at the committed cursor",
+            ));
+        }
+        let shape = [1, heads as usize, plan.rows, width as usize];
+        let len = checked_expected_bytes(DataType::Float16, &shape)
+            .ok_or_else(|| kernel_error("the FP16 update extent exceeds addressable storage"))?;
+        if sources.iter().any(|(_, bytes)| bytes.len() != len) {
+            return Err(kernel_error(format!(
+                "bind both complete FP16 update sources: expected {len} bytes each for {shape:?}"
+            )));
+        }
+        let [key, value] = &graph.producers;
+        let mut status = None;
+        let produced = with_fp16_prefix_producer(&key.shared, shape, sources[0].1, |key| {
+            with_fp16_prefix_producer(&value.shared, shape, sources[1].1, |value| {
+                let result = unsafe {
+                    (self.api.append)(
+                        self.pair,
+                        committed,
+                        rows,
+                        ort_api(),
+                        ptr::from_ref(key).cast(),
+                        ptr::from_ref(value).cast(),
+                        fault,
+                    )
+                };
+                status = Some(result);
+                match result {
+                    0 | 1 => Ok(()),
+                    _ => Err(kernel_error(format!(
+                        "FP16 paired commit status {result} cannot prove the append; both owners are quarantined"
+                    ))),
+                }
+            })
+        });
+        if status.is_some_and(|result| !matches!(result, 0 | 1)) {
+            self.committed = None;
+        }
+        produced?;
+        match status {
+            Some(0) => Ok(false),
+            Some(1) => {
+                self.committed = Some(end);
                 Ok(true)
             }
-            PrefixAppend::Quarantined(error) => {
-                self.committed = None;
-                Err(error)
-            }
+            _ => Err(kernel_error(
+                "the compiled FP16 producers did not finish the paired append",
+            )),
         }
     }
 
@@ -145,31 +234,58 @@ impl Prefix<'_> {
         }))
     }
 
-    fn attend(&self, rows: i32, query: &[u8]) -> Result<Vec<u8>> {
-        if rows != self.attention_rows {
+    fn attend(
+        &mut self,
+        attention: &PluginCompiledKernel,
+        rows: i32,
+        query: &[u8],
+    ) -> Result<Vec<u8>> {
+        let leases = self.acquire(rows)?.map(Rc::new);
+        self.read_leased(attention, rows, query, leases, false)
+    }
+
+    fn read_leased(
+        &mut self,
+        attention: &PluginCompiledKernel,
+        rows: i32,
+        query: &[u8],
+        leases: [Rc<Lease>; 2],
+        lose_readback: bool,
+    ) -> Result<Vec<u8>> {
+        if !fp16_fixture_same_device(&self.attention.shared, &attention.shared)
+            || rows != fp16_prefix_reader_rows(&attention.shared, self.physical)?
+        {
             return Err(kernel_error(format!(
-                "the compiled Attention K/V binding expects {} rows, not {rows}",
-                self.attention_rows
+                "bind a compiled FP16 attention reader for {rows} rows on the prefix owner's registered device"
             )));
         }
         let bind = self.api.bind_read;
         let unbind = self.api.unbind_read;
-        let bindings = self.acquire(rows)?.map(|lease| {
+        let bindings = leases.map(|lease| {
             IntervalFixtureInput::Device(Box::new(move |token| {
                 if unsafe { bind(token, lease.ptr) } != 0 {
                     return Err(kernel_error(
                         "could not bind the FP16 prefix to the compiled K/V port",
                     ));
                 }
-                Ok(IntervalFixtureUnbind(Box::new(move || {
-                    let _keep_alive_through_unbind = &lease;
-                    unbind();
-                })))
+                Ok(IntervalFixtureUnbind(
+                    Box::new(move || unbind()),
+                    Some(Box::new(lease)),
+                ))
             }))
         });
         let [key, value] = bindings;
         let inputs = vec![key, IntervalFixtureInput::Host(query), value];
-        read_interval_fixture_inputs(&self.attention.shared, inputs)
+        let result = read_interval_fixture_inputs(&attention.shared, inputs, || {
+            if lose_readback {
+                return Err(kernel_error("injected FP16 reader failure before readback"));
+            }
+            Ok(())
+        });
+        if result.is_err() && fixture_is_quarantined(&attention.shared) {
+            self.committed = None;
+        }
+        result
     }
 }
 
@@ -185,23 +301,243 @@ fn mlx_native_fp16_whole_prefix_attention() {
             .unwrap()
             .with_device_execution()
     };
+    let first_reader = attention_reader(&library, [HEADS, 1, WIDTH]);
+    let second_reader = attention_reader(&library, [HEADS, 2, WIDTH]);
+    let mut graph = paired_scatter_graph(DataType::Float16, [HEADS, 4, WIDTH]);
+    let complete = GraphUpdates::compile(&graph, &library).unwrap();
+    let key_shape = graph.node(NodeId(3)).inputs[1];
+    graph.replace_input(NodeId(7), 1, key_shape);
+    assert!(GraphUpdates::compile(&graph, &library).is_err());
+    let (position, ports) = (complete.plan.position, complete.plan.sources);
+    assert!(Prefix::open(&second_reader, [2, 4, 31]).is_err());
+    assert!(Prefix::open(&second_reader, [1, 4, 32]).is_err());
+    assert!(Prefix::open(&second_reader, [2, 1, 32]).is_err());
+    let mut prefix = Prefix::open(&second_reader, [2, 4, 32])
+        .unwrap()
+        .expect("use an opt-in FP16 pair fixture");
+    let fp16_heads = |words: [u16; 2]| {
+        words
+            .into_iter()
+            .flat_map(|bits| std::iter::repeat_n(bits.to_ne_bytes(), WIDTH))
+            .flatten()
+            .collect::<Vec<_>>()
+    };
+    let zero = fp16_heads([0, 0]);
+    let query = fp16_heads([0x3c00; 2]);
+    let mut second_key = zero.clone();
+    second_key[..2].copy_from_slice(&0x3800_u16.to_ne_bytes());
+    second_key[WIDTH * 2..WIDTH * 2 + 2].copy_from_slice(&0xb800_u16.to_ne_bytes());
+    let first = fp16_heads([0x3c00, 0x4500]); // 1, 5 before Add
+    let second = fp16_heads([0x4200, 0x4700]); // 3, 7 before Add
+    let first_sources = [(ports[0], zero.as_slice()), (ports[1], first.as_slice())];
+    let second_sources = [
+        (ports[0], second_key.as_slice()),
+        (ports[1], second.as_slice()),
+    ];
+    let reject_provider_scope = |prefix: &Prefix<'_>, rows| {
+        let mut handles = [ptr::null_mut(); 2];
+        assert_ne!(
+            unsafe { (prefix.api.acquire)(prefix.pair, rows, handles.as_mut_ptr()) },
+            0
+        );
+        assert!(handles.iter().all(|handle| handle.is_null()));
+    };
+    let check_replay = |prefix: &mut Prefix<'_>, reader, rows: i32| {
+        let bytes = prefix.attend(reader, rows, &query).unwrap();
+        assert_eq!(bytes.len(), HEADS * WIDTH * 2);
+        let decode = |bytes: &[u8], lane: usize| {
+            let bits = u16::from_ne_bytes(bytes[2 * lane..2 * lane + 2].try_into().unwrap());
+            let exponent = i32::from((bits >> 10) & 31);
+            assert_ne!(exponent, 31, "nonfinite FP16 at lane {lane}");
+            let fraction = f64::from(bits & 1023) / 1024.0;
+            let magnitude = if exponent == 0 {
+                fraction * 2.0_f64.powi(-14)
+            } else {
+                (1.0 + fraction) * 2.0_f64.powi(exponent - 15)
+            };
+            (
+                if bits >> 15 == 0 {
+                    magnitude
+                } else {
+                    -magnitude
+                },
+                exponent - 15,
+            )
+        };
+        let rows = rows as usize;
+        // Independently replay the full-width replacements from the original
+        // inputs using the fixture's Add(x, x), then attend over the live rows.
+        let mut dense = [[[[0.0; WIDTH]; 4]; HEADS]; 2];
+        for (row, sources) in [first_sources, second_sources]
+            .iter()
+            .take(rows)
+            .enumerate()
+        {
+            for (plane, source) in dense.iter_mut().zip(sources) {
+                for (head, history) in plane.iter_mut().enumerate() {
+                    for (lane, dst) in history[row].iter_mut().enumerate() {
+                        let (value, _) = decode(source.1, head * WIDTH + lane);
+                        *dst = value + value;
+                    }
+                }
+            }
+        }
+        let [keys, values] = dense;
+        for head in 0..HEADS {
+            let weights = keys[head][..rows]
+                .iter()
+                .map(|key| {
+                    key.iter()
+                        .enumerate()
+                        .map(|(lane, key)| decode(&query, head * WIDTH + lane).0 * key)
+                        .sum::<f64>()
+                        .exp()
+                })
+                .collect::<Vec<_>>();
+            let normalizer = weights.iter().sum::<f64>();
+            for lane in 0..WIDTH {
+                let expected = weights
+                    .iter()
+                    .zip(&values[head])
+                    .map(|(weight, value)| weight * value[lane] / normalizer)
+                    .sum::<f64>();
+                let (actual, exp) = decode(&bytes, head * WIDTH + lane);
+                assert!(
+                    (actual - expected).abs() <= 2.0_f64.powi(exp - 9),
+                    "FP16 head {head} lane {lane} after {rows} rows: {actual}, replay {expected}"
+                );
+            }
+        }
+    };
+
+    assert!(prefix.acquire(0).is_err());
+    assert!(
+        prefix
+            .append(&complete, (position, &[1]), first_sources, false)
+            .is_err()
+    );
+    assert!(
+        prefix
+            .append(
+                &complete,
+                (position, &[0]),
+                [first_sources[1], first_sources[0]],
+                false
+            )
+            .is_err()
+    );
+    assert!(
+        prefix
+            .append(&complete, (position, &[0]), first_sources, false)
+            .unwrap()
+    );
+    check_replay(&mut prefix, &first_reader, 1);
+    reject_provider_scope(&prefix, 2);
+    {
+        let _pinned = prefix.acquire(1).unwrap();
+        assert!(
+            !prefix
+                .append(&complete, (position, &[1]), second_sources, false)
+                .unwrap()
+        );
+        assert_eq!(prefix.committed, Some(1));
+    }
+    let short = [second_sources[0], (ports[1], &second[..8])];
+    assert!(
+        prefix
+            .append(&complete, (position, &[1]), short, false)
+            .is_err()
+    );
+    check_replay(&mut prefix, &first_reader, 1);
+    assert!(
+        prefix
+            .append(&complete, (position, &[1]), second_sources, false)
+            .unwrap()
+    );
+    reject_provider_scope(&prefix, 1);
+    reject_provider_scope(&prefix, 4);
+    check_replay(&mut prefix, &second_reader, 2);
+
+    let mut read_fault_pair = Prefix::open(&first_reader, [2, 4, 32]).unwrap().unwrap();
+    assert!(
+        read_fault_pair
+            .append(&complete, (position, &[0]), first_sources, false)
+            .unwrap()
+    );
+    let leases = read_fault_pair.acquire(1).unwrap().map(Rc::new);
+    let pinned = leases.each_ref().map(Rc::downgrade);
+    let failed_reader = attention_reader(&library, [HEADS, 1, WIDTH]);
+    assert!(
+        read_fault_pair
+            .read_leased(&failed_reader, 1, &query, leases, true)
+            .unwrap_err()
+            .to_string()
+            .contains("before readback")
+    );
+    assert!(pinned.iter().all(|lease| lease.strong_count() == 1));
+    assert!(read_fault_pair.attend(&first_reader, 1, &query).is_err());
+    assert!(
+        read_fault_pair
+            .append(&complete, (position, &[1]), second_sources, false)
+            .is_err()
+    );
+    drop(read_fault_pair);
+    assert!(pinned.iter().all(|lease| lease.strong_count() == 1));
+    assert!(
+        prefix
+            .append(&complete, (position, &[2]), second_sources, true)
+            .unwrap_err()
+            .to_string()
+            .contains("quarantined")
+    );
+    assert!(prefix.acquire(2).is_err());
+    reject_provider_scope(&prefix, 2);
+    assert!(
+        prefix
+            .append(&complete, (position, &[2]), second_sources, false)
+            .is_err()
+    );
+}
+
+fn attention_reader(
+    library: &PluginLibrary,
+    [heads, rows, width]: [usize; 3],
+) -> PluginCompiledKernel {
     let mut graph = Graph::new();
     graph.opset_imports.insert(String::new(), 25);
-    let q = graph.create_named_value("q", DataType::Float16, static_shape([1, HEADS, 1, WIDTH]));
-    let k = graph.create_named_value("k", DataType::Float16, static_shape([1, HEADS, 2, WIDTH]));
-    let v = graph.create_named_value("v", DataType::Float16, static_shape([1, HEADS, 2, WIDTH]));
-    let y = graph.create_named_value("y", DataType::Float16, static_shape([1, HEADS, 1, WIDTH]));
+    let q = graph.create_named_value("q", DataType::Float16, static_shape([1, heads, 1, width]));
+    let k = graph.create_named_value(
+        "k",
+        DataType::Float16,
+        static_shape([1, heads, rows, width]),
+    );
+    let v = graph.create_named_value(
+        "v",
+        DataType::Float16,
+        static_shape([1, heads, rows, width]),
+    );
+    let y = graph.create_named_value("y", DataType::Float16, static_shape([1, heads, 1, width]));
     for port in [k, q, v] {
         graph.add_input(port);
     }
     graph.add_output(y);
     // The MLX semantic inventory has not audited the monolithic Attention
     // op. Compile the equivalent scale-1 attention from audited stateless ops.
-    let kt = graph.create_named_value("kt", DataType::Float16, static_shape([1, HEADS, WIDTH, 2]));
-    let scores =
-        graph.create_named_value("scores", DataType::Float16, static_shape([1, HEADS, 1, 2]));
-    let weights =
-        graph.create_named_value("weights", DataType::Float16, static_shape([1, HEADS, 1, 2]));
+    let kt = graph.create_named_value(
+        "kt",
+        DataType::Float16,
+        static_shape([1, heads, width, rows]),
+    );
+    let scores = graph.create_named_value(
+        "scores",
+        DataType::Float16,
+        static_shape([1, heads, 1, rows]),
+    );
+    let weights = graph.create_named_value(
+        "weights",
+        DataType::Float16,
+        static_shape([1, heads, 1, rows]),
+    );
     let mut transpose = Node::new(NodeId(0), "Transpose", vec![Some(k)], vec![kt]);
     transpose
         .attributes
@@ -228,7 +564,7 @@ fn mlx_native_fp16_whole_prefix_attention() {
     let (claim, attention) = PluginExecutionPlan::compile_tensor_body(
         &graph,
         None,
-        &library,
+        library,
         None,
         "FP16 whole resident prefix Attention",
         interval_fixture_provider(),
@@ -236,70 +572,5 @@ fn mlx_native_fp16_whole_prefix_attention() {
     .unwrap();
     assert_eq!(claim.node_ids, [NodeId(0), NodeId(1), NodeId(2), NodeId(3)]);
     assert_eq!(claim.input_values, [k, q, v]);
-    assert!(Prefix::open(&attention, [2, 4, 31]).is_err());
-    assert!(Prefix::open(&attention, [1, 4, 32]).is_err());
-    assert!(Prefix::open(&attention, [2, 1, 32]).is_err());
-    let mut prefix = Prefix::open(&attention, [2, 4, 32])
-        .unwrap()
-        .expect("use an opt-in FP16 pair fixture");
-    let fp16_heads = |words: [u16; 2]| {
-        words
-            .into_iter()
-            .flat_map(|bits| std::iter::repeat_n(bits.to_ne_bytes(), WIDTH))
-            .flatten()
-            .collect::<Vec<_>>()
-    };
-    let zero = fp16_heads([0, 0]);
-    let query = fp16_heads([0x3c00; 2]);
-    let mut second_key = zero.clone();
-    second_key[..2].copy_from_slice(&0x3c00_u16.to_ne_bytes());
-    second_key[WIDTH * 2..WIDTH * 2 + 2].copy_from_slice(&0xbc00_u16.to_ne_bytes());
-    let first = fp16_heads([0x4000, 0x4900]); // 2, 10
-    let second = fp16_heads([0x4600, 0x4b00]); // 6, 14
-    assert!(prefix.acquire(0).is_err());
-    assert!(!prefix.append(1, 1, [&zero, &first], false).unwrap());
-    assert!(prefix.append(0, 1, [&zero, &first], false).unwrap());
-    assert!(prefix.acquire(2).is_err());
-    let reject_provider_scope = |prefix: &Prefix<'_>, rows| {
-        let mut handles = [ptr::null_mut(); 2];
-        assert_ne!(
-            unsafe { (prefix.api.acquire)(prefix.pair, rows, handles.as_mut_ptr()) },
-            0
-        );
-        assert!(handles.iter().all(|handle| handle.is_null()));
-    };
-    reject_provider_scope(&prefix, 2);
-    {
-        let _pinned = prefix.acquire(1).unwrap();
-        assert!(!prefix.append(1, 1, [&second_key, &second], false).unwrap());
-        assert_eq!(prefix.committed, Some(1));
-    }
-    assert!(prefix.append(1, 1, [&zero, &second[..8]], false).is_err());
-    assert_eq!(prefix.committed, Some(1));
-    assert!(prefix.append(1, 1, [&second_key, &second], false).unwrap());
-    assert!(prefix.acquire(1).is_err());
-    reject_provider_scope(&prefix, 1);
-    reject_provider_scope(&prefix, 4);
-    // Scores are [0, 1] and [0, -1]; the two FP16 reference values are
-    // round((v0 + exp(score) * v1) / (1 + exp(score))). Both K and V matter.
-    let bytes = prefix.attend(2, &query).unwrap();
-    assert_eq!(bytes.len(), HEADS * WIDTH * 2);
-    for (lane, actual) in bytes.chunks_exact(2).enumerate() {
-        let actual = u16::from_ne_bytes(actual.try_into().unwrap());
-        let expected = [0x44ed, 0x498a][lane / WIDTH];
-        assert!(
-            actual.abs_diff(expected) <= 2,
-            "FP16 lane {lane}: {actual:#06x}, expected {expected:#06x}"
-        );
-    }
-    assert!(
-        prefix
-            .append(2, 1, [&zero, &second], true)
-            .unwrap_err()
-            .to_string()
-            .contains("quarantined")
-    );
-    assert!(prefix.acquire(2).is_err());
-    reject_provider_scope(&prefix, 2);
-    assert!(prefix.append(2, 1, [&zero, &second], false).is_err());
+    attention
 }

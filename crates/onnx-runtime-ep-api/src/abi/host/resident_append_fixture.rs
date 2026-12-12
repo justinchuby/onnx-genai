@@ -94,15 +94,15 @@ impl Drop for Lease {
     }
 }
 
-struct AppendPlan {
-    shape: [usize; 4],
-    rows: usize,
-    position: ValueId,
-    sources: [ValueId; 2],
-    updates: [Graph; 2],
+pub(super) struct AppendPlan {
+    pub(super) shape: [usize; 4],
+    pub(super) rows: usize,
+    pub(super) position: ValueId,
+    pub(super) sources: [ValueId; 2],
+    pub(super) updates: [Graph; 2],
 }
 
-fn recognize(graph: &Graph) -> Option<AppendPlan> {
+pub(super) fn recognize(graph: &Graph, dtype: DataType) -> Option<AppendPlan> {
     // This fixture lowers only a closed terminal pair and closed update producers.
     if graph.outputs.len() != 2
         || !graph.subgraphs.is_empty()
@@ -130,7 +130,7 @@ fn recognize(graph: &Graph) -> Option<AppendPlan> {
             .then(|| value.tensor_shape())
             .flatten()
     };
-    let float_shape = |value| typed_shape(value, DataType::Float32);
+    let float_shape = |value| typed_shape(value, dtype);
     let mut shared = None;
     let mut updates = Vec::new();
     let mut sources = Vec::new();
@@ -394,10 +394,10 @@ impl Pair<'_> {
                         "provider could not bind the paired resident read lease",
                     ));
                 }
-                Ok(IntervalFixtureUnbind(Box::new(move || {
-                    let _keep_alive_through_unbind = &lease;
-                    unbind();
-                })))
+                Ok(IntervalFixtureUnbind(
+                    Box::new(move || unbind()),
+                    Some(Box::new(lease)),
+                ))
             }),
         )
     }
@@ -494,6 +494,10 @@ fn write_pair(
 }
 
 fn graph() -> Graph {
+    paired_scatter_graph(DataType::Float32, [2, 3, 2])
+}
+
+pub(super) fn paired_scatter_graph(dtype: DataType, [heads, capacity, width]: [usize; 3]) -> Graph {
     let mut graph = Graph::new();
     graph.opset_imports.insert(String::new(), 18);
     let pos = graph.create_named_value("positions", DataType::Int64, static_shape([1, 1]));
@@ -521,12 +525,16 @@ fn graph() -> Graph {
     for (port, label) in [(0, "key"), (1, "value")] {
         let mut make =
             |role, dtype, shape| graph.create_named_value(format!("{label}_{role}"), dtype, shape);
-        let history = make("history", DataType::Float32, static_shape([1, 2, 3, 2]));
-        let input = make("input", DataType::Float32, static_shape([1, 2, 1, 2]));
-        let updates = make("updates", DataType::Float32, static_shape([1, 2, 1, 2]));
+        let history = make("history", dtype, static_shape([1, heads, capacity, width]));
+        let input = make("input", dtype, static_shape([1, heads, 1, width]));
+        let updates = make("updates", dtype, static_shape([1, heads, 1, width]));
         let shape = make("shape", DataType::Int64, static_shape([4]));
-        let indices = make("indices", DataType::Int64, static_shape([1, 2, 1, 2]));
-        let out = make("present", DataType::Float32, static_shape([1, 2, 3, 2]));
+        let indices = make(
+            "indices",
+            DataType::Int64,
+            static_shape([1, heads, 1, width]),
+        );
+        let out = make("present", dtype, static_shape([1, heads, capacity, width]));
         graph.add_input(history);
         graph.add_input(input);
         graph.add_output(out);
@@ -555,17 +563,17 @@ fn graph() -> Graph {
 #[test]
 fn canonical_pair_requires_shared_positions_and_the_exact_updates_shape() {
     let model = graph();
-    assert!(recognize(&model).is_some());
+    assert!(recognize(&model, DataType::Float32).is_some());
     let mut wrong_shape = model.clone();
     let shape_of_key = wrong_shape.node(NodeId(3)).inputs[1];
     wrong_shape.replace_input(NodeId(7), 1, shape_of_key);
-    assert!(recognize(&wrong_shape).is_none());
+    assert!(recognize(&wrong_shape, DataType::Float32).is_none());
     let mut partial_axis = model.clone();
     partial_axis
         .node_mut(NodeId(8))
         .attributes
         .insert("axis".into(), Attribute::Int(3));
-    assert!(recognize(&partial_axis).is_none());
+    assert!(recognize(&partial_axis, DataType::Float32).is_none());
     let mut other_pos = model;
     let other =
         other_pos.create_named_value("different_positions", DataType::Int64, static_shape([1, 1]));
@@ -579,7 +587,7 @@ fn canonical_pair_requires_shared_positions_and_the_exact_updates_shape() {
         vec![view],
     ));
     other_pos.replace_input(NodeId(7), 0, Some(view));
-    assert!(recognize(&other_pos).is_none());
+    assert!(recognize(&other_pos, DataType::Float32).is_none());
 }
 
 #[test]
@@ -613,7 +621,7 @@ fn mlx_native_ordinary_scatter_without_paired_append() {
         ),
     );
     assert!(
-        recognize(&body).is_none(),
+        recognize(&body, DataType::Float32).is_none(),
         "ordinary ORT broadcasting is valid but not admitted as BNSH append"
     );
     let mut body = body
@@ -696,7 +704,7 @@ fn mlx_native_onnx_resident_paired_append_lifecycle() {
             .unwrap()
             .with_device_execution()
     };
-    let plan = recognize(&graph()).unwrap();
+    let plan = recognize(&graph(), DataType::Float32).unwrap();
     let kernels = plan.updates.each_ref().map(|updates| {
         let (claim, compiled) = PluginExecutionPlan::compile_tensor_body(
             updates,

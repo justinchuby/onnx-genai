@@ -5737,9 +5737,11 @@ mod tests {
                     "could not bind the committed Metal read lease",
                 ));
             }
-            Ok(IntervalFixtureUnbind(Box::new(move || {
-                unsafe { ((*lease.0.table).unbind_read)() };
-            })))
+            let unbind = unsafe { (*lease.0.table).unbind_read };
+            Ok(IntervalFixtureUnbind(
+                Box::new(move || unbind()),
+                Some(Box::new(lease)),
+            ))
         }));
         let consumer = make_owner();
         run(
