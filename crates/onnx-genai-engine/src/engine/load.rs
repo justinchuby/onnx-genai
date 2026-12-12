@@ -2030,14 +2030,14 @@ impl Engine {
             })
             .transpose()?;
         let mut native_session = native_session;
-        #[cfg(target_os = "macos")]
-        native_session.configure_retained_host_kv_allocator(|| {
-            governor.managed_cpu_memory_resources(cache_retention.clone())
-        })?;
         native_session.declare_target_verification(metadata.model.as_ref().map_or(
             onnx_genai_metadata::TargetVerification::Sequential,
             |model| model.target_verification,
         ))?;
+        #[cfg(target_os = "macos")]
+        native_session.configure_retained_host_kv_allocator(|| {
+            governor.managed_cpu_memory_resources(cache_retention.clone())
+        })?;
         if config.native_state_files != crate::NativeStateFilePolicy::Disabled {
             anyhow::ensure!(
                 config.native_state_files != crate::NativeStateFilePolicy::Required

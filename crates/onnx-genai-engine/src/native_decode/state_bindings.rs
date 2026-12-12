@@ -27,9 +27,16 @@ pub(super) enum ExactCpuUpdate {
 
 #[derive(Clone, Copy)]
 pub(super) enum VerifyState {
-    CompactKv(u32),
+    CompactKv(u32, VerifyOutputPolicy),
     WholeReplacement,
     Unsupported,
+}
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum VerifyOutputPolicy {
+    KernelSized,
+    CallerSizedRetained,
+    #[cfg(feature = "staged-kv-tail-test-probe")]
+    CallerSizedProbe,
 }
 enum SeedBytes {
     Scalar(Vec<u8>),
@@ -51,7 +58,7 @@ fn private_incoming_use(graph: &Graph, input: ValueId) -> Option<(NodeId, u32)> 
 // Admit only an actual compiled partition whose state output is a Scatter
 // of its own input. The only source of indices is the decoder's position port.
 fn fixed_slot_partition(graph: &Graph, past: &str, present: &str, positions: &str) -> Option<()> {
-    let producer = fixed_kv_partition(graph, past, present, positions, true)?;
+    let producer = fixed_kv_partition(graph, past, present, positions, true, false)?;
     onnx_runtime_session::plugin_supports_host_alias(producer, past, present, positions, 2, 1)
         .then_some(())
 }
@@ -62,6 +69,7 @@ fn fixed_kv_partition<'a>(
     present: &str,
     positions: &str,
     single_slot: bool,
+    shared_tail_shape: bool,
 ) -> Option<&'a onnx_runtime_ir::Node> {
     let past_id = graph
         .inputs
@@ -95,7 +103,15 @@ fn fixed_kv_partition<'a>(
     // formal inputs. For compact verification, consult the executable graph
     // to distinguish those constants from real overridable graph inputs.
     let constant_graph = if single_slot { body } else { graph };
-    fixed_kv_body(body, constant_graph, input, output, positions, single_slot)?;
+    fixed_kv_body(
+        body,
+        constant_graph,
+        input,
+        output,
+        positions,
+        single_slot,
+        shared_tail_shape,
+    )?;
     Some(graph.node(producer))
 }
 
@@ -108,7 +124,7 @@ fn has_capture(graph: &Graph, value: ValueId) -> bool {
 
 #[cfg(test)]
 fn fixed_slot_body(body: &Graph, input: ValueId, output: ValueId, positions: &str) -> Option<()> {
-    fixed_kv_body(body, body, input, output, positions, true)
+    fixed_kv_body(body, body, input, output, positions, true, false)
 }
 
 fn fixed_kv_body(
@@ -118,6 +134,7 @@ fn fixed_kv_body(
     output: ValueId,
     positions: &str,
     single_slot: bool,
+    shared_tail_shape: bool,
 ) -> Option<()> {
     use onnx_runtime_ir::Attribute;
 
@@ -242,8 +259,17 @@ fn fixed_kv_body(
                 if !shape.is_default_domain()
                     || !shape.overload.is_empty()
                     || shape.op_type != "Shape"
-                    || shape.inputs != [Some(*updates)]
                     || !shape.attributes.is_empty()
+                {
+                    return None;
+                }
+                let [Some(shape_source)] = shape.inputs.as_slice() else {
+                    return None;
+                };
+                if shape_source != updates
+                    && (!shared_tail_shape
+                        || body.value(*shape_source).tensor_shape()?
+                            != body.value(*updates).tensor_shape()?)
                 {
                     return None;
                 }
@@ -584,7 +610,7 @@ impl NativeStateBindings {
                 && positions.is_some_and(|positions| {
                     fixed_slot_partition(session.graph(), input, output, positions).is_some()
                 });
-            let verify_tail_rows = positions
+            let verify_contract = positions
                 .filter(|_| {
                     fixed_kv
                         && meta.dtype == DataType::Float16
@@ -594,12 +620,35 @@ impl NativeStateBindings {
                         })
                 })
                 .and_then(|positions| {
+                    if let Some(rows) =
+                        fixed_kv_partition(session.graph(), input, output, positions, false, false)
+                            .and_then(|node| {
+                                onnx_runtime_session::plugin_host_kv_tail_rows(
+                                    node, input, output, positions,
+                                )
+                            })
+                    {
+                        return Some((rows, VerifyOutputPolicy::KernelSized));
+                    }
                     let node =
-                        fixed_kv_partition(session.graph(), input, output, positions, false)?;
-                    onnx_runtime_session::plugin_host_kv_tail_rows(node, input, output, positions)
+                        fixed_kv_partition(session.graph(), input, output, positions, false, true)?;
+                    if let Some(rows) = onnx_runtime_session::plugin_host_retained_kv_tail_rows(
+                        node, input, output, positions,
+                    ) {
+                        return Some((rows, VerifyOutputPolicy::CallerSizedRetained));
+                    }
+                    #[cfg(feature = "staged-kv-tail-test-probe")]
+                    {
+                        onnx_runtime_session::plugin_staged_caller_sized_kv_tail_rows_for_test(
+                            node, input, output, positions,
+                        )
+                        .map(|rows| (rows, VerifyOutputPolicy::CallerSizedProbe))
+                    }
+                    #[cfg(not(feature = "staged-kv-tail-test-probe"))]
+                    None
                 });
-            let verify_state = match verify_tail_rows {
-                Some(rows) => VerifyState::CompactKv(rows),
+            let verify_state = match verify_contract {
+                Some((rows, policy)) => VerifyState::CompactKv(rows, policy),
                 None if matches!(update, StateUpdate::Replace)
                     && declared.is_some_and(|(group, _)| {
                         matches!(group.kind, StateKind::Recurrent | StateKind::Encoder)
@@ -833,6 +882,26 @@ impl NativeStateBinding {
         Ok(())
     }
 }
+
+#[cfg(target_os = "macos")]
+impl NativeStateBinding {
+    pub(super) fn wants_retained_host_cache(
+        &self,
+        verification: onnx_genai_metadata::TargetVerification,
+    ) -> bool {
+        self.single_slot_alias
+            || (verification == onnx_genai_metadata::TargetVerification::PrefixEquivalent
+                && self.has_retained_kv_tail())
+    }
+
+    pub(super) fn has_retained_kv_tail(&self) -> bool {
+        matches!(
+            self.verify_state,
+            VerifyState::CompactKv(_, VerifyOutputPolicy::CallerSizedRetained)
+        )
+    }
+}
+
 impl NativeDecodeSession {
     #[cfg(target_os = "macos")]
     pub(crate) fn configure_retained_host_kv_allocator(
@@ -843,7 +912,7 @@ impl NativeDecodeSession {
             .state_bindings
             .0
             .values()
-            .any(|state| state.single_slot_alias)
+            .any(|state| state.wants_retained_host_cache(self.target_verification))
         {
             let cpu = onnx_runtime_ep_cpu::CpuExecutionProvider::initialized_with_resources(
                 resources()?,
@@ -884,7 +953,7 @@ impl NativeDecodeSession {
 }
 
 #[cfg(test)]
-mod fixed_slot_tests {
+pub(super) mod fixed_slot_tests {
     use super::*;
     use onnx_runtime_ir::{Attribute, GraphAttribute, Node, static_shape};
 
@@ -1015,6 +1084,7 @@ mod fixed_slot_tests {
     #[cfg(unix)]
     fn fixture_plugin(
         compact: bool,
+        retained: bool,
     ) -> anyhow::Result<(
         tempfile::TempDir,
         Arc<onnx_runtime_session::PluginExecutionProvider>,
@@ -1031,6 +1101,9 @@ mod fixed_slot_tests {
             cc.arg("-DNXRT_VERIFY_TAIL_FIXTURE")
                 .arg("-I")
                 .arg(manifest.join("../onnx-runtime-ep-api/include"));
+        }
+        if retained {
+            cc.arg("-DNXRT_RETAINED_VERIFY_TAIL_FIXTURE");
         }
         let output = cc
             .arg(if cfg!(target_os = "macos") {
@@ -1071,7 +1144,7 @@ mod fixed_slot_tests {
     #[test]
     fn undeclared_compiled_scatter_failure_does_not_expose_the_committed_cache()
     -> anyhow::Result<()> {
-        let (_directory, plugin) = fixture_plugin(false)?;
+        let (_directory, plugin) = fixture_plugin(false, false)?;
         let (graph, _, _) = scatter_graph();
         let mut session = InferenceSession::builder()
             .model_graph(graph, Arc::new(onnx_runtime_loader::WeightStore::default()))
@@ -1123,7 +1196,11 @@ mod fixed_slot_tests {
     }
 
     #[cfg(unix)]
-    fn verify_fixture_graph(hybrid: bool, heads: usize) -> anyhow::Result<Graph> {
+    fn verify_fixture_graph(
+        hybrid: bool,
+        heads: usize,
+        caller_sized: bool,
+    ) -> anyhow::Result<Graph> {
         use onnx_genai_mobius::builder::{GraphBuilder, Input, Limits};
 
         let mut graph = GraphBuilder::new(Limits {
@@ -1178,9 +1255,14 @@ mod fixed_slot_tests {
                 &[],
             )?
         };
-        let nonzero = ops.onnx("NonZero", &[(&ids).into()], &[])?;
-        let indices = ops.onnx("Gather", &[(&nonzero).into(), Input::I64(0)], &[])?;
-        let mut fp32 = ops.cast(&indices, DataType::Float32)?;
+        let mut fp32 = if caller_sized {
+            let flat = ops.onnx("Squeeze", &[(&ids).into(), Input::Ints(&[0])], &[])?;
+            ops.cast(&flat, DataType::Float32)?
+        } else {
+            let nonzero = ops.onnx("NonZero", &[(&ids).into()], &[])?;
+            let indices = ops.onnx("Gather", &[(&nonzero).into(), Input::I64(0)], &[])?;
+            ops.cast(&indices, DataType::Float32)?
+        };
         let mut next_counter = None;
         if let Some(counter) = &counter {
             let offset = ops.cast(counter, DataType::Float32)?;
@@ -1214,7 +1296,82 @@ mod fixed_slot_tests {
         plugin: Arc<onnx_runtime_session::PluginExecutionProvider>,
         hybrid: bool,
     ) -> anyhow::Result<NativeDecodeSession> {
-        verify_fixture_decoder_with_carry_kind(plugin, hybrid, StateKind::Recurrent)
+        verify_fixture_decoder_with_carry_kind(plugin, hybrid, StateKind::Recurrent, false)
+    }
+
+    #[cfg(unix)]
+    pub(crate) fn compact_hybrid_verify_fixture()
+    -> anyhow::Result<(tempfile::TempDir, NativeDecodeSession)> {
+        let (directory, plugin) = fixture_plugin(true, false)?;
+        Ok((directory, verify_fixture_decoder(plugin, true)?))
+    }
+
+    #[cfg(target_os = "macos")]
+    pub(crate) fn compact_retained_verify_fixture()
+    -> anyhow::Result<(tempfile::TempDir, NativeDecodeSession)> {
+        use onnx_runtime_ep_cpu::{CpuBufferMemory, CpuMemoryResources};
+        use onnx_runtime_memory_api::DeviceKey;
+        use onnx_runtime_memory_governor::{LeaseLedger, LedgerGovernor, ProcessMemoryManager};
+
+        let (directory, plugin) = fixture_plugin(true, true)?;
+        let mut decoder =
+            verify_fixture_decoder_with_carry_kind(plugin, true, StateKind::Recurrent, true)?;
+        decoder.decode(&[2, 77, 77, 2], 0)?;
+        // The compiled plan opted in, but this request has no registered owner.
+        // An eager full-output dispatch would fail the fixture's draft sentinel.
+        assert!(decoder.stage_cpu_verify_tail(&[77, 77], 4)?.is_none());
+        assert_eq!(decoder.current_len(), 4);
+        decoder.reset()?;
+        decoder.declare_target_verification(
+            onnx_genai_metadata::TargetVerification::PrefixEquivalent,
+        )?;
+        decoder.configure_retained_host_kv_allocator(|| {
+            let manager = ProcessMemoryManager::new()?;
+            let books = Arc::new(LedgerGovernor::new(LeaseLedger::new_for_device(
+                DeviceKey::HOST,
+                0,
+                64 << 20,
+                0,
+            )));
+            let memory = CpuBufferMemory::governed(&manager, books)?;
+            Ok(CpuMemoryResources::default().with_buffer_memory(memory)?)
+        })?;
+        Ok((directory, decoder))
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn compact_retained_kv_keeps_snapshot_and_can_verify_after_partial_commit() -> anyhow::Result<()>
+    {
+        let (_directory, mut decoder) = compact_retained_verify_fixture()?;
+        decoder.decode(&[2, 77, 77, 2], 0)?;
+        let saved = decoder.past.clone();
+        let original = saved["past"].try_as_host_bytes()?.to_vec();
+        let draft = [77, 4, 5];
+        let (_, stage) = decoder
+            .stage_cpu_verify_tail(&draft, 4)?
+            .context("retained fixture must stage its registered history")?;
+        // Two accepted rows force recurrent replay with a rollback owner.
+        decoder.finish_cpu_verify_tail(stage, 2)?;
+        assert_eq!(decoder.current_len(), 6);
+        assert_eq!(saved["past"].try_as_host_bytes()?, original);
+        let (actual, stage) = decoder.stage_cpu_verify_tail(&[6], 6)?.context(
+            "a committed copy-on-write version must stay registered for the next window",
+        )?;
+        decoder.finish_cpu_verify_tail(stage, 0)?;
+        decoder.reset()?;
+        decoder.decode(&[2, 77, 77, 2], 0)?;
+        decoder.decode(&[77], 4)?;
+        decoder.decode(&[4], 5)?;
+        let clean = decoder.decode(&[6], 6)?;
+        assert_eq!(actual[0].len(), clean[0].len());
+        assert!(
+            actual[0]
+                .iter()
+                .zip(&clean[0])
+                .all(|(a, b)| a.to_bits() == b.to_bits())
+        );
+        Ok(())
     }
 
     #[cfg(unix)]
@@ -1222,6 +1379,7 @@ mod fixed_slot_tests {
         plugin: Arc<onnx_runtime_session::PluginExecutionProvider>,
         hybrid: bool,
         carry_kind: StateKind,
+        caller_sized: bool,
     ) -> anyhow::Result<NativeDecodeSession> {
         use onnx_genai_metadata::{
             BatchLayout, DecoderStateGroup, DecoderStateInitializer, DecoderStateInitializerOrigin,
@@ -1229,13 +1387,13 @@ mod fixed_slot_tests {
         };
         let session = InferenceSession::builder()
             .model_graph(
-                verify_fixture_graph(hybrid, 2)?,
+                verify_fixture_graph(hybrid, 2, caller_sized)?,
                 Arc::new(onnx_runtime_loader::WeightStore::default()),
             )
             .execution_provider(plugin)
             .option("optimization", "none")
             .build()?;
-        let partition = fixed_kv_partition(session.graph(), "past", "present", "positions", false)
+        let partition = fixed_kv_partition(session.graph(), "past", "present", "positions", false, false)
             .with_context(|| {
                 let describe = |graph: &Graph| {
                     graph.nodes.values().map(|node| {
@@ -1256,8 +1414,16 @@ mod fixed_slot_tests {
                 "present",
                 "positions"
             ),
-            Some(3),
-            "the fixture must retain its kernel-sized boundary and opt in"
+            (!caller_sized).then_some(3)
+        );
+        assert_eq!(
+            onnx_runtime_session::plugin_host_retained_kv_tail_rows(
+                partition,
+                "past",
+                "present",
+                "positions",
+            ),
+            caller_sized.then_some(3),
         );
         let contract = TensorContract {
             dtype: "float16".into(),
@@ -1358,12 +1524,12 @@ mod fixed_slot_tests {
     #[cfg(unix)]
     #[test]
     fn compact_host_verify_declines_mixed_attention_bindings() -> anyhow::Result<()> {
-        let (_directory, plugin) = fixture_plugin(true)?;
+        let (_directory, plugin) = fixture_plugin(true, false)?;
         let mut decoder =
-            verify_fixture_decoder_with_carry_kind(plugin, true, StateKind::FullAttention)?;
+            verify_fixture_decoder_with_carry_kind(plugin, true, StateKind::FullAttention, false)?;
         assert!(matches!(
             decoder.state_bindings.get("past").unwrap().verify_state,
-            VerifyState::CompactKv(3)
+            VerifyState::CompactKv(3, VerifyOutputPolicy::KernelSized)
         ));
         assert!(matches!(
             decoder.state_bindings.get("counter").unwrap().verify_state,
@@ -1384,7 +1550,7 @@ mod fixed_slot_tests {
     #[test]
     fn compact_scatter_elements_requires_exact_index_coverage() -> anyhow::Result<()> {
         for (heads, expected) in [(1, false), (2, true)] {
-            let graph = verify_fixture_graph(true, heads)?;
+            let graph = verify_fixture_graph(true, heads, false)?;
             let past = graph
                 .inputs
                 .iter()
@@ -1393,23 +1559,49 @@ mod fixed_slot_tests {
                 .unwrap();
             let present = graph.outputs[0];
             assert_eq!(
-                fixed_kv_body(&graph, &graph, past, present, "positions", false).is_some(),
+                fixed_kv_body(&graph, &graph, past, present, "positions", false, false).is_some(),
                 expected
             );
             if expected {
                 let mut graph = graph;
                 let scatter = graph.node(graph.value(present).producer.unwrap());
                 let indices = scatter.inputs[1].unwrap();
+                let updates = scatter.inputs[2].unwrap();
                 let expand_id = graph.value(indices).producer.unwrap();
                 let expand = graph.node(expand_id);
                 let original_target = expand.inputs[1];
                 let unsqueeze =
                     graph.node(graph.value(expand.inputs[0].unwrap()).producer.unwrap());
                 let axes = unsqueeze.inputs[1].unwrap();
+                let shape_id = graph.value(original_target.unwrap()).producer.unwrap();
+                let update_shape = graph.value(updates).tensor_shape().unwrap().clone();
+                let equivalent = graph.create_value(DataType::Float32, update_shape);
+                graph.node_mut(shape_id).inputs[0] = Some(equivalent);
+                assert!(
+                    fixed_kv_body(&graph, &graph, past, present, "positions", false, false)
+                        .is_none()
+                );
+                assert!(
+                    fixed_kv_body(&graph, &graph, past, present, "positions", false, true)
+                        .is_some()
+                );
+                let narrow = graph.create_value(
+                    DataType::Float16,
+                    onnx_runtime_ir::static_shape([1, 1, 2, 2]),
+                );
+                graph.node_mut(shape_id).inputs[0] = Some(narrow);
+                assert!(
+                    fixed_kv_body(&graph, &graph, past, present, "positions", false, true)
+                        .is_none()
+                );
+                graph.node_mut(shape_id).inputs[0] = Some(updates);
                 let target =
                     graph.create_value(DataType::Int64, onnx_runtime_ir::static_shape([4]));
                 graph.node_mut(expand_id).inputs[1] = Some(target);
-                assert!(fixed_kv_body(&graph, &graph, past, present, "positions", false).is_none());
+                assert!(
+                    fixed_kv_body(&graph, &graph, past, present, "positions", false, false)
+                        .is_none()
+                );
                 graph.node_mut(expand_id).inputs[1] = original_target;
                 graph.set_initializer(
                     axes,
@@ -1421,7 +1613,10 @@ mod fixed_slot_tests {
                         ),
                     )),
                 );
-                assert!(fixed_kv_body(&graph, &graph, past, present, "positions", false).is_none());
+                assert!(
+                    fixed_kv_body(&graph, &graph, past, present, "positions", false, false)
+                        .is_none()
+                );
             }
         }
         Ok(())
@@ -1429,7 +1624,7 @@ mod fixed_slot_tests {
     #[cfg(unix)]
     #[test]
     fn compact_host_verify_publishes_only_the_accepted_prefix() -> anyhow::Result<()> {
-        let (_directory, plugin) = fixture_plugin(true)?;
+        let (_directory, plugin) = fixture_plugin(true, false)?;
         let draft = [77, 4, 5];
         for accepted in [0, 2, 3] {
             let mut staged = verify_fixture_decoder(plugin.clone(), false)?;
@@ -1492,7 +1687,7 @@ mod fixed_slot_tests {
     #[cfg(unix)]
     #[test]
     fn compact_host_verify_replays_hybrid_state_atomically() -> anyhow::Result<()> {
-        let (_directory, plugin) = fixture_plugin(true)?;
+        let (_directory, plugin) = fixture_plugin(true, false)?;
         let mut staged = verify_fixture_decoder(plugin.clone(), true)?;
         let mut clean = verify_fixture_decoder(plugin, true)?;
         staged.decode(&[1, 2], 0)?;
@@ -1524,6 +1719,34 @@ mod fixed_slot_tests {
             actual[0].iter().map(|x| x.to_bits()).collect::<Vec<_>>(),
             expected[0].iter().map(|x| x.to_bits()).collect::<Vec<_>>()
         );
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn compact_single_accepted_replay_preserves_only_unique_history_addresses() -> anyhow::Result<()>
+    {
+        let (_directory, plugin) = fixture_plugin(true, false)?;
+        for shared in [false, true] {
+            let mut decoder = verify_fixture_decoder(plugin.clone(), true)?;
+            decoder.decode(&[1, 2], 0)?;
+            let bytes = decoder.past["past"].as_bytes();
+            let address = bytes.as_ptr();
+            let before = bytes.to_vec();
+            let retained = shared
+                .then(|| decoder.snapshot_recurrent_state())
+                .transpose()?;
+            let (_, staged) = decoder.stage_cpu_verify_tail(&[77, 4], 2)?.unwrap();
+            decoder.finish_cpu_verify_tail(staged, 1)?;
+            assert_eq!(decoder.current_len(), 3);
+            assert_eq!(decoder.past["past"].as_bytes().as_ptr() == address, !shared);
+            assert_ne!(decoder.past["past"].as_bytes(), before);
+            if let Some(retained) = retained {
+                let host = retained.host.context("fixture needs a Host snapshot")?;
+                assert_eq!(host["past"].as_bytes().as_ptr(), address);
+                assert_eq!(host["past"].as_bytes(), before);
+            }
+        }
         Ok(())
     }
 

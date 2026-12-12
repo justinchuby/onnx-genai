@@ -163,6 +163,40 @@ pub fn plugin_host_kv_tail_rows(
         .host_kv_tail_rows(input, output, positions)
 }
 
+/// Query the original-retained-history contract on an actual caller-sized plan.
+pub fn plugin_host_retained_kv_tail_rows(
+    node: &Node,
+    input: &str,
+    output: &str,
+    positions: &str,
+) -> Option<u32> {
+    node.runtime_artifact::<PluginArtifact>()?
+        .kernel
+        .host_retained_kv_tail_rows(input, output, positions)
+}
+
+#[cfg(feature = "staged-kv-tail-test-probe")]
+pub fn plugin_uses_kernel_sized_outputs_for_test(node: &Node) -> Option<bool> {
+    Some(
+        node.runtime_artifact::<PluginArtifact>()?
+            .kernel
+            .uses_kernel_sized_outputs_for_test(),
+    )
+}
+
+#[cfg(feature = "staged-kv-tail-test-probe")]
+#[doc(hidden)]
+pub fn plugin_staged_caller_sized_kv_tail_rows_for_test(
+    node: &Node,
+    input: &str,
+    output: &str,
+    positions: &str,
+) -> Option<u32> {
+    node.runtime_artifact::<PluginArtifact>()?
+        .kernel
+        .staged_caller_sized_kv_tail_rows_for_test(input, output, positions)
+}
+
 fn require_provider_identity(
     actual: &Arc<PluginIdentity>,
     expected: &Arc<PluginIdentity>,
@@ -1525,7 +1559,10 @@ mod domain_tests {
         drop(session);
 
         let error = build_session(valid, "partial").err().unwrap().to_string();
-        assert!(error.contains("did not claim the complete graph"), "{error}");
+        assert!(
+            error.contains("did not claim the complete graph"),
+            "{error}"
+        );
     }
 
     #[test]

@@ -80,6 +80,12 @@ impl<'a> HostTensorRef<'a> {
         self.retained_backing
     }
 
+    /// Whether this view carries a live certificate for its original backing.
+    pub fn has_live_retained_backing(&self) -> bool {
+        self.retained_backing
+            .is_some_and(|owner| owner.completion_is_valid())
+    }
+
     pub fn dtype(&self) -> DataType {
         self.dtype
     }

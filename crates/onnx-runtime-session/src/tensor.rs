@@ -1720,8 +1720,20 @@ impl HostTensorAllocator {
     /// for a Metal read loan. Return the original when the allocation domain
     /// cannot retain an original Host owner.
     pub fn prepare_retained_host_cache(&self, source: Tensor, alignment: usize) -> Result<Tensor> {
+        Ok(self
+            .try_copy_retained_host_cache(&source, alignment)?
+            .unwrap_or(source))
+    }
+
+    /// Copy directly into registered storage without an intermediate dense
+    /// copy. An allocator unable to register the new original declines.
+    pub fn try_copy_retained_host_cache(
+        &self,
+        source: &Tensor,
+        alignment: usize,
+    ) -> Result<Option<Tensor>> {
         if self.host_payload_funding().is_none() {
-            return Ok(source);
+            return Ok(None);
         }
         let bytes = source.try_as_host_bytes()?;
         if !alignment.is_power_of_two() {
@@ -1736,7 +1748,7 @@ impl HostTensorAllocator {
                 SessionError::Internal("retained Host cache allocation extent overflows".into())
             })?;
         if capacity == 0 {
-            return Ok(source);
+            return Ok(None);
         }
         let registration = self.allocator.register_device_validation_owner()?;
         let buffer = self.allocator.allocate(capacity, alignment)?;
@@ -1746,7 +1758,7 @@ impl HostTensorAllocator {
             .is_some_and(|proof| std::ptr::eq(proof.buffer(), &buffer))
         {
             self.allocator.deallocate(buffer)?;
-            return Ok(source);
+            return Ok(None);
         }
         if !buffer.device().is_host_accessible()
             || buffer.len() < capacity
@@ -1780,7 +1792,7 @@ impl HostTensorAllocator {
             )
         }
         .expect("the registered allocation is non-null");
-        Ok(Tensor {
+        Ok(Some(Tensor {
             dtype: source.dtype,
             shape: source.shape.clone(),
             layout: TensorLayout::contiguous(),
@@ -1789,7 +1801,7 @@ impl HostTensorAllocator {
             allocator: Arc::clone(&self.allocator),
             import_guard: None,
             retained_host_owner: Some(owner),
-        })
+        }))
     }
 
     /// Ordinary-buffer proof supplied by the actual immutable provider.
