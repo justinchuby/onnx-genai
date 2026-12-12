@@ -983,7 +983,6 @@ impl BlockQuantizedMatMulKernel {
         };
         let Some((dense, dense_bytes, cache_budget)) = dense else {
             let packed = source.read(&mut packed_lane)?;
-            let result = output_staging.initialized_prefix(result_elements)?;
             #[cfg(target_arch = "aarch64")]
             if self.arithmetic == ActivationArithmetic::Float32
                 && matches!(
@@ -994,6 +993,43 @@ impl BlockQuantizedMatMulKernel {
                 && self.k.is_multiple_of(Q8_0_QK)
                 && std::arch::is_aarch64_feature_detected!("neon")
             {
+                let mut input_ranges = [0..0, 0..0, 0..0];
+                let mut range_count = 0usize;
+                let mut push_range = |ptr: *const u8, bytes: usize| {
+                    let start = ptr as usize;
+                    input_ranges[range_count] = start..start.saturating_add(bytes);
+                    range_count += 1;
+                };
+                push_range(packed.as_ptr(), packed.len());
+                push_range(
+                    activations.as_ptr().cast::<u8>(),
+                    std::mem::size_of_val(activations),
+                );
+                if let Some(b) = bias {
+                    push_range(b.as_ptr().cast::<u8>(), std::mem::size_of_val(b));
+                }
+                if result_elements > 0
+                    && crate::dtype::output_direct_write_eligible(
+                        &outputs[0],
+                        result_elements,
+                        &input_ranges[..range_count],
+                    )
+                {
+                    // SAFETY: `output_direct_write_eligible` proved `outputs[0]` is a
+                    // live contiguous Host f32 buffer of `result_elements` disjoint
+                    // from `packed`, `activations`, and `bias`.
+                    let direct = unsafe {
+                        std::slice::from_raw_parts_mut(
+                            outputs[0].data_ptr_mut::<f32>(),
+                            result_elements,
+                        )
+                    };
+                    unsafe {
+                        project_q8_0_f32_neon(packed, activations, m, self.k, self.n, bias, direct);
+                    }
+                    return Ok(());
+                }
+                let result = output_staging.initialized_prefix(result_elements)?;
                 // SAFETY: runtime NEON feature check passed; dimensions and
                 // packed/activation/output slice lengths were validated above.
                 unsafe {
@@ -1001,6 +1037,7 @@ impl BlockQuantizedMatMulKernel {
                 }
                 return write_dense_f32_narrow(OP, &mut outputs[0], result);
             }
+            let result = output_staging.initialized_prefix(result_elements)?;
             plan.project(
                 self.format,
                 packed,
