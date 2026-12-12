@@ -201,6 +201,12 @@ impl Packed {
                                 let slot = (route % l.selections) % slots;
                                 activations.push(rows.get(token * slots + slot, &mut [])?);
                             }
+                            #[cfg(target_arch = "aarch64")]
+                            let q4k_factored = if bank.is_q4_k() && l.n >= 16 {
+                                crate::kernels::packed_bank::FactoredQ4kBatch::prepare(&activations)
+                            } else {
+                                None
+                            };
                             if let Some(spmd) = crate::decode_spmd::pools() {
                                 spmd.dispatch_output_rows_indexed(
                                     output,
@@ -213,6 +219,19 @@ impl Packed {
                                             let take = (l.n - col_off).min(dst.len());
                                             let (head, tail) = dst.split_at_mut(take);
                                             let expert = routes[route];
+                                            #[cfg(target_arch = "aarch64")]
+                                            if let Some(batch) = q4k_factored.as_ref() {
+                                                bank.project_q4_k_factored_serial(
+                                                    expert * l.n + col_off,
+                                                    batch,
+                                                    route,
+                                                    activations[route],
+                                                    head,
+                                                );
+                                                pos += take;
+                                                dst = tail;
+                                                continue;
+                                            }
                                             bank.project_serial(
                                                 expert * l.n + col_off,
                                                 activations[route],
@@ -245,6 +264,17 @@ impl Packed {
                                         let route = task / chunks_per_route;
                                         let col_off = (task % chunks_per_route) * flat_chunk;
                                         let expert = routes[route];
+                                        #[cfg(target_arch = "aarch64")]
+                                        if let Some(batch) = q4k_factored.as_ref() {
+                                            bank.project_q4_k_factored_serial(
+                                                expert * l.n + col_off,
+                                                batch,
+                                                route,
+                                                activations[route],
+                                                dst,
+                                            );
+                                            return;
+                                        }
                                         bank.project_serial(
                                             expert * l.n + col_off,
                                             activations[route],
@@ -463,6 +493,12 @@ impl Packed {
                     }
                     &heap_rows
                 };
+                #[cfg(target_arch = "aarch64")]
+                let q4k_factored = if bank.is_q4_k() && l.n >= 16 {
+                    crate::kernels::packed_bank::FactoredQ4kBatch::prepare(token_rows)
+                } else {
+                    None
+                };
                 let spmd = if crate::kernels::decoded_projection::in_explicit_rayon_pool() {
                     None
                 } else {
@@ -485,6 +521,19 @@ impl Packed {
                                 pos,
                                 take,
                             );
+                            #[cfg(target_arch = "aarch64")]
+                            if let Some(batch) = q4k_factored.as_ref() {
+                                bank.project_q4_k_factored_serial(
+                                    expert * l.n + col_off,
+                                    batch,
+                                    token,
+                                    token_rows[token],
+                                    head,
+                                );
+                                pos += take;
+                                dst = tail;
+                                continue;
+                            }
                             bank.project_serial(expert * l.n + col_off, token_rows[token], head);
                             pos += take;
                             dst = tail;
@@ -531,6 +580,17 @@ impl Packed {
                         slot * l.n + col_start,
                         col_len,
                     );
+                    #[cfg(target_arch = "aarch64")]
+                    if let Some(batch) = q4k_factored.as_ref() {
+                        bank.project_q4_k_factored_serial(
+                            expert * l.n + col_start,
+                            batch,
+                            slot / l.selections,
+                            activation,
+                            out_slice,
+                        );
+                        return;
+                    }
                     bank.project_serial(expert * l.n + col_start, activation, out_slice);
                 };
 
@@ -565,6 +625,17 @@ impl Packed {
                                 route * l.n + col_off,
                                 dst.len(),
                             );
+                            #[cfg(target_arch = "aarch64")]
+                            if let Some(batch) = q4k_factored.as_ref() {
+                                bank.project_q4_k_factored_serial(
+                                    expert * l.n + col_off,
+                                    batch,
+                                    token,
+                                    token_rows[token],
+                                    dst,
+                                );
+                                return;
+                            }
                             bank.project_serial(expert * l.n + col_off, token_rows[token], dst);
                         });
                 } else {

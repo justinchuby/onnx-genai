@@ -798,6 +798,648 @@ unsafe fn project_q8_0(bank: &Bank<'_>, first: usize, input: &[f32], output: &mu
     }
 }
 
+/// Precomputed per-subblock negative sums (`-sum(x[s*32 .. (s+1)*32])`) for a
+/// batch of activation rows used by factored exact-FP32 Q4_K projections
+/// (`d_sc * dot_f32(q, x) + dmin_m * (-sum_x)`). Keeps decode batches with
+/// `rows * (K / 32) <= 512` completely stack-allocated with zero heap traffic.
+pub(crate) struct FactoredQ4kBatch {
+    stack_neg_sums: [f32; 512],
+    heap_neg_sums: Vec<f32>,
+    subblocks: usize,
+    use_stack: bool,
+}
+
+impl FactoredQ4kBatch {
+    /// Precompute `-sum(x)` per 32-element subblock for every activation row
+    /// when all inputs are finite and NEON + FP16 is available. Returns `None`
+    /// on non-finite input so callers fall back to exact sequential `Bank::dot`.
+    pub(crate) fn prepare(activations: &[&[f32]]) -> Option<Self> {
+        let first = activations.first()?;
+        if !first.len().is_multiple_of(256)
+            || !std::arch::is_aarch64_feature_detected!("neon")
+            || !std::arch::is_aarch64_feature_detected!("fp16")
+        {
+            return None;
+        }
+        let subblocks = first.len() / 32;
+        let total = activations.len().checked_mul(subblocks)?;
+        let mut stack_neg_sums = [0.0f32; 512];
+        let mut heap_neg_sums = Vec::new();
+        let use_stack = total <= stack_neg_sums.len();
+        let dst = if use_stack {
+            &mut stack_neg_sums[..total]
+        } else {
+            heap_neg_sums.resize(total, 0.0f32);
+            &mut heap_neg_sums[..]
+        };
+        for (idx, act) in activations.iter().enumerate() {
+            debug_assert_eq!(act.len(), first.len());
+            let row_dst = &mut dst[idx * subblocks..(idx + 1) * subblocks];
+            // SAFETY: NEON feature detected; `act.len() == subblocks * 32`.
+            if !unsafe { prepare_q4k_neg_sums_neon(act, subblocks, row_dst) } {
+                return None;
+            }
+        }
+        Some(Self {
+            stack_neg_sums,
+            heap_neg_sums,
+            subblocks,
+            use_stack,
+        })
+    }
+
+    #[inline(always)]
+    fn neg_sums_ptr(&self, row: usize) -> *const f32 {
+        let base = if self.use_stack {
+            self.stack_neg_sums.as_ptr()
+        } else {
+            self.heap_neg_sums.as_ptr()
+        };
+        // SAFETY: callers index only rows validated in `prepare`.
+        unsafe { base.add(row * self.subblocks) }
+    }
+}
+
+#[target_feature(enable = "neon")]
+unsafe fn prepare_q4k_neg_sums_neon(x: &[f32], subblocks: usize, dst: &mut [f32]) -> bool {
+    let v_exp_mask = vdupq_n_u32(0x7f80_0000);
+    let xp = x.as_ptr();
+    unsafe {
+        for s in 0..subblocks {
+            let base = xp.add(s * 32);
+            let v0 = vld1q_f32(base);
+            let v1 = vld1q_f32(base.add(4));
+            let v2 = vld1q_f32(base.add(8));
+            let v3 = vld1q_f32(base.add(12));
+            let v4 = vld1q_f32(base.add(16));
+            let v5 = vld1q_f32(base.add(20));
+            let v6 = vld1q_f32(base.add(24));
+            let v7 = vld1q_f32(base.add(28));
+            let nf0 = vceqq_u32(vandq_u32(vreinterpretq_u32_f32(v0), v_exp_mask), v_exp_mask);
+            let nf1 = vceqq_u32(vandq_u32(vreinterpretq_u32_f32(v1), v_exp_mask), v_exp_mask);
+            let nf2 = vceqq_u32(vandq_u32(vreinterpretq_u32_f32(v2), v_exp_mask), v_exp_mask);
+            let nf3 = vceqq_u32(vandq_u32(vreinterpretq_u32_f32(v3), v_exp_mask), v_exp_mask);
+            let nf4 = vceqq_u32(vandq_u32(vreinterpretq_u32_f32(v4), v_exp_mask), v_exp_mask);
+            let nf5 = vceqq_u32(vandq_u32(vreinterpretq_u32_f32(v5), v_exp_mask), v_exp_mask);
+            let nf6 = vceqq_u32(vandq_u32(vreinterpretq_u32_f32(v6), v_exp_mask), v_exp_mask);
+            let nf7 = vceqq_u32(vandq_u32(vreinterpretq_u32_f32(v7), v_exp_mask), v_exp_mask);
+            let any_nf = vorrq_u32(
+                vorrq_u32(vorrq_u32(nf0, nf1), vorrq_u32(nf2, nf3)),
+                vorrq_u32(vorrq_u32(nf4, nf5), vorrq_u32(nf6, nf7)),
+            );
+            if vmaxvq_u32(any_nf) != 0 {
+                return false;
+            }
+            let sum_v = vaddq_f32(
+                vaddq_f32(vaddq_f32(v0, v1), vaddq_f32(v2, v3)),
+                vaddq_f32(vaddq_f32(v4, v5), vaddq_f32(v6, v7)),
+            );
+            *dst.get_unchecked_mut(s) = -vaddvq_f32(sum_v);
+        }
+    }
+    true
+}
+
+/// High-throughput 8-row exact-FP32 factored Q4_K projection: computes
+/// `acc += d_sc * dot_f32(q, x) + dmin_m * (-sum_x)` per 32-element subblock
+/// with zero activation quantization error, zero transposes, and streaming
+/// prefetch across both multi-block and 2-block (`ffn_down_exps`) tiles.
+#[target_feature(enable = "neon,fp16")]
+pub(super) unsafe fn project_q4_k_factored_fp16(
+    bank: &Bank<'_>,
+    first: usize,
+    batch: &FactoredQ4kBatch,
+    batch_row: usize,
+    input: &[f32],
+    output: &mut [f32],
+) {
+    let blocks = bank.depth / 256;
+    let row_stride = blocks * 144;
+    let full8 = output.len() / 8 * 8;
+    let full4 = output.len() / 4 * 4;
+    let base = bank.data.as_ptr();
+    let xp = input.as_ptr();
+    let x_neg_sums = batch.neg_sums_ptr(batch_row);
+    let mask_lo = vdupq_n_u8(0x0f);
+
+    macro_rules! dot_nibble32_f32 {
+        ($u0:expr, $u1:expr, $x0:expr, $x1:expr, $x2:expr, $x3:expr, $x4:expr, $x5:expr, $x6:expr, $x7:expr) => {{
+            let lo0 = vmovl_u8(vget_low_u8($u0));
+            let hi0 = vmovl_high_u8($u0);
+            let lo1 = vmovl_u8(vget_low_u8($u1));
+            let hi1 = vmovl_high_u8($u1);
+            let mut s0 = vmulq_f32(vcvtq_f32_u32(vmovl_u16(vget_low_u16(lo0))), $x0);
+            let mut s1 = vmulq_f32(vcvtq_f32_u32(vmovl_high_u16(lo0)), $x1);
+            s0 = vfmaq_f32(s0, vcvtq_f32_u32(vmovl_u16(vget_low_u16(hi0))), $x2);
+            s1 = vfmaq_f32(s1, vcvtq_f32_u32(vmovl_high_u16(hi0)), $x3);
+            s0 = vfmaq_f32(s0, vcvtq_f32_u32(vmovl_u16(vget_low_u16(lo1))), $x4);
+            s1 = vfmaq_f32(s1, vcvtq_f32_u32(vmovl_high_u16(lo1)), $x5);
+            s0 = vfmaq_f32(s0, vcvtq_f32_u32(vmovl_u16(vget_low_u16(hi1))), $x6);
+            s1 = vfmaq_f32(s1, vcvtq_f32_u32(vmovl_high_u16(hi1)), $x7);
+            vaddq_f32(s0, s1)
+        }};
+    }
+
+    unsafe {
+        for row in (0..full8).step_by(8) {
+            let r0 = base.add((first + row) * row_stride);
+            let r1 = base.add((first + row + 1) * row_stride);
+            let r2 = base.add((first + row + 2) * row_stride);
+            let r3 = base.add((first + row + 3) * row_stride);
+            let r4 = base.add((first + row + 4) * row_stride);
+            let r5 = base.add((first + row + 5) * row_stride);
+            let r6 = base.add((first + row + 6) * row_stride);
+            let r7 = base.add((first + row + 7) * row_stride);
+            if blocks <= 2 && row + 8 < full8 {
+                let pf = 8 * row_stride;
+                std::arch::asm!(
+                    "prfm pldl1strm, [{p0}]",
+                    "prfm pldl1strm, [{p0}, #128]",
+                    "prfm pldl1strm, [{p1}]",
+                    "prfm pldl1strm, [{p1}, #128]",
+                    "prfm pldl1strm, [{p2}]",
+                    "prfm pldl1strm, [{p2}, #128]",
+                    "prfm pldl1strm, [{p3}]",
+                    "prfm pldl1strm, [{p3}, #128]",
+                    "prfm pldl1strm, [{p4}]",
+                    "prfm pldl1strm, [{p4}, #128]",
+                    "prfm pldl1strm, [{p5}]",
+                    "prfm pldl1strm, [{p5}, #128]",
+                    "prfm pldl1strm, [{p6}]",
+                    "prfm pldl1strm, [{p6}, #128]",
+                    "prfm pldl1strm, [{p7}]",
+                    "prfm pldl1strm, [{p7}, #128]",
+                    p0 = in(reg) r0.add(pf),
+                    p1 = in(reg) r1.add(pf),
+                    p2 = in(reg) r2.add(pf),
+                    p3 = in(reg) r3.add(pf),
+                    p4 = in(reg) r4.add(pf),
+                    p5 = in(reg) r5.add(pf),
+                    p6 = in(reg) r6.add(pf),
+                    p7 = in(reg) r7.add(pf),
+                    options(nostack, readonly, preserves_flags),
+                );
+            }
+            let mut acc_a0 = vdupq_n_f32(0.0);
+            let mut acc_a1 = vdupq_n_f32(0.0);
+            let mut acc_b0 = vdupq_n_f32(0.0);
+            let mut acc_b1 = vdupq_n_f32(0.0);
+            for block in 0..blocks {
+                if block + 2 < blocks {
+                    let pf = (block + 2) * 144;
+                    std::arch::asm!(
+                        "prfm pldl1strm, [{p0}]",
+                        "prfm pldl1strm, [{p0}, #64]",
+                        "prfm pldl1strm, [{p1}]",
+                        "prfm pldl1strm, [{p1}, #64]",
+                        "prfm pldl1strm, [{p2}]",
+                        "prfm pldl1strm, [{p2}, #64]",
+                        "prfm pldl1strm, [{p3}]",
+                        "prfm pldl1strm, [{p3}, #64]",
+                        "prfm pldl1strm, [{p4}]",
+                        "prfm pldl1strm, [{p4}, #64]",
+                        "prfm pldl1strm, [{p5}]",
+                        "prfm pldl1strm, [{p5}, #64]",
+                        "prfm pldl1strm, [{p6}]",
+                        "prfm pldl1strm, [{p6}, #64]",
+                        "prfm pldl1strm, [{p7}]",
+                        "prfm pldl1strm, [{p7}, #64]",
+                        p0 = in(reg) r0.add(pf),
+                        p1 = in(reg) r1.add(pf),
+                        p2 = in(reg) r2.add(pf),
+                        p3 = in(reg) r3.add(pf),
+                        p4 = in(reg) r4.add(pf),
+                        p5 = in(reg) r5.add(pf),
+                        p6 = in(reg) r6.add(pf),
+                        p7 = in(reg) r7.add(pf),
+                        options(nostack, readonly, preserves_flags),
+                    );
+                }
+                let boff = block * 144;
+                let (b0, b1, b2, b3) = (r0.add(boff), r1.add(boff), r2.add(boff), r3.add(boff));
+                let (b4, b5, b6, b7) = (r4.add(boff), r5.add(boff), r6.add(boff), r7.add(boff));
+                let (da, dma) = decode_f16_4rows(b0, b1, b2, b3);
+                let (db, dmb) = decode_f16_4rows(b4, b5, b6, b7);
+
+                macro_rules! run_pair_factored {
+                    ($pair:literal, $hi:literal) => {{
+                        let qs_off = 16 + $pair * 32;
+                        let sb_lo = block * 8 + $pair * 2;
+                        let sb_hi = sb_lo + 1;
+                        let x_lo = xp.add(sb_lo * 32);
+                        let x_hi = xp.add(sb_hi * 32);
+                        let ns_lo = *x_neg_sums.add(sb_lo);
+                        let ns_hi = *x_neg_sums.add(sb_hi);
+
+                        // Low nibbles across all 8 rows with x_lo[0..32] resident in 8 regs.
+                        let x0 = vld1q_f32(x_lo);
+                        let x1 = vld1q_f32(x_lo.add(4));
+                        let x2 = vld1q_f32(x_lo.add(8));
+                        let x3 = vld1q_f32(x_lo.add(12));
+                        let x4 = vld1q_f32(x_lo.add(16));
+                        let x5 = vld1q_f32(x_lo.add(20));
+                        let x6 = vld1q_f32(x_lo.add(24));
+                        let x7 = vld1q_f32(x_lo.add(28));
+                        let (sa_lo, ma_lo) =
+                            load_sm_4rows::<$hi>(b0, b1, b2, b3, da, dma, $pair * 2);
+                        let l0 = dot_nibble32_f32!(
+                            vandq_u8(vld1q_u8(b0.add(qs_off)), mask_lo),
+                            vandq_u8(vld1q_u8(b0.add(qs_off + 16)), mask_lo),
+                            x0,
+                            x1,
+                            x2,
+                            x3,
+                            x4,
+                            x5,
+                            x6,
+                            x7
+                        );
+                        let l1 = dot_nibble32_f32!(
+                            vandq_u8(vld1q_u8(b1.add(qs_off)), mask_lo),
+                            vandq_u8(vld1q_u8(b1.add(qs_off + 16)), mask_lo),
+                            x0,
+                            x1,
+                            x2,
+                            x3,
+                            x4,
+                            x5,
+                            x6,
+                            x7
+                        );
+                        let l2 = dot_nibble32_f32!(
+                            vandq_u8(vld1q_u8(b2.add(qs_off)), mask_lo),
+                            vandq_u8(vld1q_u8(b2.add(qs_off + 16)), mask_lo),
+                            x0,
+                            x1,
+                            x2,
+                            x3,
+                            x4,
+                            x5,
+                            x6,
+                            x7
+                        );
+                        let l3 = dot_nibble32_f32!(
+                            vandq_u8(vld1q_u8(b3.add(qs_off)), mask_lo),
+                            vandq_u8(vld1q_u8(b3.add(qs_off + 16)), mask_lo),
+                            x0,
+                            x1,
+                            x2,
+                            x3,
+                            x4,
+                            x5,
+                            x6,
+                            x7
+                        );
+                        let dots_a_lo = vpaddq_f32(vpaddq_f32(l0, l1), vpaddq_f32(l2, l3));
+                        acc_a0 = vfmaq_f32(acc_a0, sa_lo, dots_a_lo);
+                        acc_a0 = vfmaq_n_f32(acc_a0, ma_lo, ns_lo);
+
+                        let (sb_lo_v, mb_lo_v) =
+                            load_sm_4rows::<$hi>(b4, b5, b6, b7, db, dmb, $pair * 2);
+                        let l4 = dot_nibble32_f32!(
+                            vandq_u8(vld1q_u8(b4.add(qs_off)), mask_lo),
+                            vandq_u8(vld1q_u8(b4.add(qs_off + 16)), mask_lo),
+                            x0,
+                            x1,
+                            x2,
+                            x3,
+                            x4,
+                            x5,
+                            x6,
+                            x7
+                        );
+                        let l5 = dot_nibble32_f32!(
+                            vandq_u8(vld1q_u8(b5.add(qs_off)), mask_lo),
+                            vandq_u8(vld1q_u8(b5.add(qs_off + 16)), mask_lo),
+                            x0,
+                            x1,
+                            x2,
+                            x3,
+                            x4,
+                            x5,
+                            x6,
+                            x7
+                        );
+                        let l6 = dot_nibble32_f32!(
+                            vandq_u8(vld1q_u8(b6.add(qs_off)), mask_lo),
+                            vandq_u8(vld1q_u8(b6.add(qs_off + 16)), mask_lo),
+                            x0,
+                            x1,
+                            x2,
+                            x3,
+                            x4,
+                            x5,
+                            x6,
+                            x7
+                        );
+                        let l7 = dot_nibble32_f32!(
+                            vandq_u8(vld1q_u8(b7.add(qs_off)), mask_lo),
+                            vandq_u8(vld1q_u8(b7.add(qs_off + 16)), mask_lo),
+                            x0,
+                            x1,
+                            x2,
+                            x3,
+                            x4,
+                            x5,
+                            x6,
+                            x7
+                        );
+                        let dots_b_lo = vpaddq_f32(vpaddq_f32(l4, l5), vpaddq_f32(l6, l7));
+                        acc_b0 = vfmaq_f32(acc_b0, sb_lo_v, dots_b_lo);
+                        acc_b0 = vfmaq_n_f32(acc_b0, mb_lo_v, ns_lo);
+
+                        // High nibbles across all 8 rows with x_hi[0..32] resident in 8 regs.
+                        let x0 = vld1q_f32(x_hi);
+                        let x1 = vld1q_f32(x_hi.add(4));
+                        let x2 = vld1q_f32(x_hi.add(8));
+                        let x3 = vld1q_f32(x_hi.add(12));
+                        let x4 = vld1q_f32(x_hi.add(16));
+                        let x5 = vld1q_f32(x_hi.add(20));
+                        let x6 = vld1q_f32(x_hi.add(24));
+                        let x7 = vld1q_f32(x_hi.add(28));
+                        let (sa_hi, ma_hi) =
+                            load_sm_4rows::<$hi>(b0, b1, b2, b3, da, dma, $pair * 2 + 1);
+                        let h0 = dot_nibble32_f32!(
+                            vshrq_n_u8::<4>(vld1q_u8(b0.add(qs_off))),
+                            vshrq_n_u8::<4>(vld1q_u8(b0.add(qs_off + 16))),
+                            x0,
+                            x1,
+                            x2,
+                            x3,
+                            x4,
+                            x5,
+                            x6,
+                            x7
+                        );
+                        let h1 = dot_nibble32_f32!(
+                            vshrq_n_u8::<4>(vld1q_u8(b1.add(qs_off))),
+                            vshrq_n_u8::<4>(vld1q_u8(b1.add(qs_off + 16))),
+                            x0,
+                            x1,
+                            x2,
+                            x3,
+                            x4,
+                            x5,
+                            x6,
+                            x7
+                        );
+                        let h2 = dot_nibble32_f32!(
+                            vshrq_n_u8::<4>(vld1q_u8(b2.add(qs_off))),
+                            vshrq_n_u8::<4>(vld1q_u8(b2.add(qs_off + 16))),
+                            x0,
+                            x1,
+                            x2,
+                            x3,
+                            x4,
+                            x5,
+                            x6,
+                            x7
+                        );
+                        let h3 = dot_nibble32_f32!(
+                            vshrq_n_u8::<4>(vld1q_u8(b3.add(qs_off))),
+                            vshrq_n_u8::<4>(vld1q_u8(b3.add(qs_off + 16))),
+                            x0,
+                            x1,
+                            x2,
+                            x3,
+                            x4,
+                            x5,
+                            x6,
+                            x7
+                        );
+                        let dots_a_hi = vpaddq_f32(vpaddq_f32(h0, h1), vpaddq_f32(h2, h3));
+                        acc_a1 = vfmaq_f32(acc_a1, sa_hi, dots_a_hi);
+                        acc_a1 = vfmaq_n_f32(acc_a1, ma_hi, ns_hi);
+
+                        let (sb_hi_v, mb_hi_v) =
+                            load_sm_4rows::<$hi>(b4, b5, b6, b7, db, dmb, $pair * 2 + 1);
+                        let h4 = dot_nibble32_f32!(
+                            vshrq_n_u8::<4>(vld1q_u8(b4.add(qs_off))),
+                            vshrq_n_u8::<4>(vld1q_u8(b4.add(qs_off + 16))),
+                            x0,
+                            x1,
+                            x2,
+                            x3,
+                            x4,
+                            x5,
+                            x6,
+                            x7
+                        );
+                        let h5 = dot_nibble32_f32!(
+                            vshrq_n_u8::<4>(vld1q_u8(b5.add(qs_off))),
+                            vshrq_n_u8::<4>(vld1q_u8(b5.add(qs_off + 16))),
+                            x0,
+                            x1,
+                            x2,
+                            x3,
+                            x4,
+                            x5,
+                            x6,
+                            x7
+                        );
+                        let h6 = dot_nibble32_f32!(
+                            vshrq_n_u8::<4>(vld1q_u8(b6.add(qs_off))),
+                            vshrq_n_u8::<4>(vld1q_u8(b6.add(qs_off + 16))),
+                            x0,
+                            x1,
+                            x2,
+                            x3,
+                            x4,
+                            x5,
+                            x6,
+                            x7
+                        );
+                        let h7 = dot_nibble32_f32!(
+                            vshrq_n_u8::<4>(vld1q_u8(b7.add(qs_off))),
+                            vshrq_n_u8::<4>(vld1q_u8(b7.add(qs_off + 16))),
+                            x0,
+                            x1,
+                            x2,
+                            x3,
+                            x4,
+                            x5,
+                            x6,
+                            x7
+                        );
+                        let dots_b_hi = vpaddq_f32(vpaddq_f32(h4, h5), vpaddq_f32(h6, h7));
+                        acc_b1 = vfmaq_f32(acc_b1, sb_hi_v, dots_b_hi);
+                        acc_b1 = vfmaq_n_f32(acc_b1, mb_hi_v, ns_hi);
+                    }};
+                }
+                run_pair_factored!(0, false);
+                run_pair_factored!(1, false);
+                run_pair_factored!(2, true);
+                run_pair_factored!(3, true);
+            }
+            vst1q_f32(output.as_mut_ptr().add(row), vaddq_f32(acc_a0, acc_a1));
+            vst1q_f32(output.as_mut_ptr().add(row + 4), vaddq_f32(acc_b0, acc_b1));
+        }
+
+        for row in (full8..full4).step_by(4) {
+            let r0 = base.add((first + row) * row_stride);
+            let r1 = base.add((first + row + 1) * row_stride);
+            let r2 = base.add((first + row + 2) * row_stride);
+            let r3 = base.add((first + row + 3) * row_stride);
+            let mut acc0 = vdupq_n_f32(0.0);
+            let mut acc1 = vdupq_n_f32(0.0);
+            for block in 0..blocks {
+                let boff = block * 144;
+                let (b0, b1, b2, b3) = (r0.add(boff), r1.add(boff), r2.add(boff), r3.add(boff));
+                let (da, dma) = decode_f16_4rows(b0, b1, b2, b3);
+                macro_rules! run_pair4_factored {
+                    ($pair:literal, $hi:literal) => {{
+                        let qs_off = 16 + $pair * 32;
+                        let sb_lo = block * 8 + $pair * 2;
+                        let sb_hi = sb_lo + 1;
+                        let x_lo = xp.add(sb_lo * 32);
+                        let x_hi = xp.add(sb_hi * 32);
+                        let ns_lo = *x_neg_sums.add(sb_lo);
+                        let ns_hi = *x_neg_sums.add(sb_hi);
+                        let x0 = vld1q_f32(x_lo);
+                        let x1 = vld1q_f32(x_lo.add(4));
+                        let x2 = vld1q_f32(x_lo.add(8));
+                        let x3 = vld1q_f32(x_lo.add(12));
+                        let x4 = vld1q_f32(x_lo.add(16));
+                        let x5 = vld1q_f32(x_lo.add(20));
+                        let x6 = vld1q_f32(x_lo.add(24));
+                        let x7 = vld1q_f32(x_lo.add(28));
+                        let (sa_lo, ma_lo) =
+                            load_sm_4rows::<$hi>(b0, b1, b2, b3, da, dma, $pair * 2);
+                        let l0 = dot_nibble32_f32!(
+                            vandq_u8(vld1q_u8(b0.add(qs_off)), mask_lo),
+                            vandq_u8(vld1q_u8(b0.add(qs_off + 16)), mask_lo),
+                            x0,
+                            x1,
+                            x2,
+                            x3,
+                            x4,
+                            x5,
+                            x6,
+                            x7
+                        );
+                        let l1 = dot_nibble32_f32!(
+                            vandq_u8(vld1q_u8(b1.add(qs_off)), mask_lo),
+                            vandq_u8(vld1q_u8(b1.add(qs_off + 16)), mask_lo),
+                            x0,
+                            x1,
+                            x2,
+                            x3,
+                            x4,
+                            x5,
+                            x6,
+                            x7
+                        );
+                        let l2 = dot_nibble32_f32!(
+                            vandq_u8(vld1q_u8(b2.add(qs_off)), mask_lo),
+                            vandq_u8(vld1q_u8(b2.add(qs_off + 16)), mask_lo),
+                            x0,
+                            x1,
+                            x2,
+                            x3,
+                            x4,
+                            x5,
+                            x6,
+                            x7
+                        );
+                        let l3 = dot_nibble32_f32!(
+                            vandq_u8(vld1q_u8(b3.add(qs_off)), mask_lo),
+                            vandq_u8(vld1q_u8(b3.add(qs_off + 16)), mask_lo),
+                            x0,
+                            x1,
+                            x2,
+                            x3,
+                            x4,
+                            x5,
+                            x6,
+                            x7
+                        );
+                        acc0 = vfmaq_f32(
+                            acc0,
+                            sa_lo,
+                            vpaddq_f32(vpaddq_f32(l0, l1), vpaddq_f32(l2, l3)),
+                        );
+                        acc0 = vfmaq_n_f32(acc0, ma_lo, ns_lo);
+
+                        let x0 = vld1q_f32(x_hi);
+                        let x1 = vld1q_f32(x_hi.add(4));
+                        let x2 = vld1q_f32(x_hi.add(8));
+                        let x3 = vld1q_f32(x_hi.add(12));
+                        let x4 = vld1q_f32(x_hi.add(16));
+                        let x5 = vld1q_f32(x_hi.add(20));
+                        let x6 = vld1q_f32(x_hi.add(24));
+                        let x7 = vld1q_f32(x_hi.add(28));
+                        let (sa_hi, ma_hi) =
+                            load_sm_4rows::<$hi>(b0, b1, b2, b3, da, dma, $pair * 2 + 1);
+                        let h0 = dot_nibble32_f32!(
+                            vshrq_n_u8::<4>(vld1q_u8(b0.add(qs_off))),
+                            vshrq_n_u8::<4>(vld1q_u8(b0.add(qs_off + 16))),
+                            x0,
+                            x1,
+                            x2,
+                            x3,
+                            x4,
+                            x5,
+                            x6,
+                            x7
+                        );
+                        let h1 = dot_nibble32_f32!(
+                            vshrq_n_u8::<4>(vld1q_u8(b1.add(qs_off))),
+                            vshrq_n_u8::<4>(vld1q_u8(b1.add(qs_off + 16))),
+                            x0,
+                            x1,
+                            x2,
+                            x3,
+                            x4,
+                            x5,
+                            x6,
+                            x7
+                        );
+                        let h2 = dot_nibble32_f32!(
+                            vshrq_n_u8::<4>(vld1q_u8(b2.add(qs_off))),
+                            vshrq_n_u8::<4>(vld1q_u8(b2.add(qs_off + 16))),
+                            x0,
+                            x1,
+                            x2,
+                            x3,
+                            x4,
+                            x5,
+                            x6,
+                            x7
+                        );
+                        let h3 = dot_nibble32_f32!(
+                            vshrq_n_u8::<4>(vld1q_u8(b3.add(qs_off))),
+                            vshrq_n_u8::<4>(vld1q_u8(b3.add(qs_off + 16))),
+                            x0,
+                            x1,
+                            x2,
+                            x3,
+                            x4,
+                            x5,
+                            x6,
+                            x7
+                        );
+                        acc1 = vfmaq_f32(
+                            acc1,
+                            sa_hi,
+                            vpaddq_f32(vpaddq_f32(h0, h1), vpaddq_f32(h2, h3)),
+                        );
+                        acc1 = vfmaq_n_f32(acc1, ma_hi, ns_hi);
+                    }};
+                }
+                run_pair4_factored!(0, false);
+                run_pair4_factored!(1, false);
+                run_pair4_factored!(2, true);
+                run_pair4_factored!(3, true);
+            }
+            vst1q_f32(output.as_mut_ptr().add(row), vaddq_f32(acc0, acc1));
+        }
+    }
+    let mut scratch = [0.; 256];
+    for (column, value) in output[full4..].iter_mut().enumerate() {
+        *value = bank.dot(first + full4 + column, input, &mut scratch);
+    }
+}
+
 /// # Safety
 /// NEON must be available. The bank and activation obey the original dot's
 /// validated geometry and live immutable backing contract, including <=256

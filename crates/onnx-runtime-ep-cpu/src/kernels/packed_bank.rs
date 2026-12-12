@@ -9,6 +9,9 @@ mod avx2;
 #[cfg(target_arch = "aarch64")]
 mod neon;
 
+#[cfg(target_arch = "aarch64")]
+pub(super) use neon::FactoredQ4kBatch;
+
 pub(super) struct Prepared<'a> {
     view: &'a TensorView<'a>,
     metadata: &'a Metadata,
@@ -161,6 +164,31 @@ impl Bank<'_> {
         }
     }
 
+    #[cfg(target_arch = "aarch64")]
+    pub(super) fn is_q4_k(&self) -> bool {
+        self.format == Some(onnx_runtime_ir::dequantize_packed::Format::Q4K)
+    }
+
+    #[cfg(target_arch = "aarch64")]
+    pub(super) fn project_q4_k_factored_serial(
+        &self,
+        first: usize,
+        batch: &FactoredQ4kBatch,
+        batch_row: usize,
+        input: &[f32],
+        output: &mut [f32],
+    ) {
+        debug_assert!(self.is_q4_k());
+        assert_eq!(
+            input.len(),
+            self.depth,
+            "packed bank dot depth must match validated activation row"
+        );
+        // SAFETY: `FactoredQ4kBatch::prepare` verified NEON+FP16 and
+        // `self.is_q4_k()` guarantees width=256 and block_bytes=144.
+        unsafe { neon::project_q4_k_factored_fp16(self, first, batch, batch_row, input, output) };
+    }
+
     pub(super) fn dot(&self, row: usize, input: &[f32], scratch: &mut [f32; 256]) -> f32 {
         assert_eq!(
             input.len(),
@@ -296,6 +324,53 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[cfg(target_arch = "aarch64")]
+    #[test]
+    fn q4_k_factored_fp16_matches_reference_dot_and_rejects_nonfinite() {
+        let depth = 512;
+        let first = 3;
+        let columns = 21; // exercises 8-row, 4-row, and scalar tail paths
+        let (width, block_bytes) = Format::Q4K.block();
+        let mut data = vec![0u8; (first + columns) * (depth / width) * block_bytes];
+        for (i, block) in data.chunks_exact_mut(block_bytes).enumerate() {
+            for (lane, byte) in block.iter_mut().enumerate() {
+                *byte = (i * 37 + lane * 19) as u8;
+            }
+            block[..2].copy_from_slice(&0x3000u16.to_le_bytes());
+            block[2..4].copy_from_slice(&0x2800u16.to_le_bytes());
+        }
+        let bank = Bank {
+            data: &data,
+            depth,
+            width,
+            block_bytes,
+            format: Some(Format::Q4K),
+            decode: super::super::dequantize_packed::decoder(Format::Q4K),
+        };
+        let input: Vec<f32> = (0..depth).map(|i| (i as f32 - 257.0) / 128.0).collect();
+        let mut scratch = [0.0f32; 256];
+        let expected: Vec<f32> = (0..columns)
+            .map(|i| bank.dot(first + i, &input, &mut scratch))
+            .collect();
+        if let Some(batch) = FactoredQ4kBatch::prepare(&[&input]) {
+            let mut actual = vec![f32::NAN; columns];
+            bank.project_q4_k_factored_serial(first, &batch, 0, &input, &mut actual);
+            for (i, (&got, &want)) in actual.iter().zip(&expected).enumerate() {
+                let err = (got - want).abs();
+                let tol = 1e-4 + 1e-4 * want.abs();
+                assert!(
+                    err <= tol,
+                    "row {i}: got={got}, want={want}, err={err}, tol={tol}"
+                );
+            }
+        }
+        let mut bad = input;
+        bad[37] = f32::NAN;
+        assert!(FactoredQ4kBatch::prepare(&[&bad]).is_none());
+        bad[37] = f32::INFINITY;
+        assert!(FactoredQ4kBatch::prepare(&[&bad]).is_none());
     }
 
     #[test]
