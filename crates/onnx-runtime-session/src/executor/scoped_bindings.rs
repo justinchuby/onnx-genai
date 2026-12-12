@@ -51,7 +51,11 @@ impl<'exec, 'input, Source> ScopedBindings<'exec, 'input, Source> {
                     "scoped graph input '{name}' is bound more than once across Host inputs/device bindings; supply exactly one input owner per graph port"
                 )));
             }
-            let bytes = input.as_bytes();
+            let bytes = input
+                .try_as_bytes()
+                .map_err(|error| EpError::InvalidTensorView {
+                    reason: format!("scoped Host input '{name}' cannot be borrowed: {error}"),
+                })?;
             let alignment = host_dtype_alignment(input.dtype());
             // Match the ordinary run's read-only classification: an input that
             // is also a graph output needs owned staging, because output owners
