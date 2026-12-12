@@ -1597,6 +1597,30 @@ mod fixed_slot_tests {
         Ok(())
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn compact_single_accepted_replay_preserves_only_unique_history_addresses() -> anyhow::Result<()>
+    {
+        let (_directory, plugin) = fixture_plugin(true)?;
+        for shared in [false, true] {
+            let mut decoder = verify_fixture_decoder(plugin.clone(), true)?;
+            decoder.decode(&[1, 2], 0)?;
+            let bytes = decoder.past["past"].as_bytes();
+            let address = bytes.as_ptr();
+            let before = bytes.to_vec();
+            let retained = shared.then(|| decoder.past.clone());
+            let (_, staged) = decoder.stage_cpu_verify_tail(&[77, 4], 2)?.unwrap();
+            decoder.finish_cpu_verify_tail(staged, 1)?;
+            assert_eq!(decoder.current_len(), 3);
+            assert_eq!(decoder.past["past"].as_bytes().as_ptr() == address, !shared);
+            assert_ne!(decoder.past["past"].as_bytes(), before);
+            if let Some(retained) = retained {
+                assert_eq!(retained["past"].as_bytes(), before);
+            }
+        }
+        Ok(())
+    }
+
     #[test]
     fn fixed_slot_tensor_scatter_checks_the_actual_write_extent_and_mode() {
         for (rows, axis, mode, index, opset, expected) in [

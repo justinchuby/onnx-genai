@@ -657,6 +657,10 @@ fn check_rejected_prefix(
     prompt: &[u32],
     teacher: u32,
 ) -> anyhow::Result<()> {
+    #[cfg(feature = "staged-kv-tail-test-probe")]
+    if std::env::var("NXRT_STAGED_KV_TAIL_REPEAT_TEST").as_deref() == Ok("1") {
+        return check_repeated_staged_windows(native, prompt, teacher);
+    }
     let base = prompt.len();
     ensure!(
         native.has_recurrent_state_public(),
@@ -687,7 +691,7 @@ fn check_rejected_prefix(
         native.decode_next_logits(prompt, 0)?;
         #[cfg(feature = "staged-kv-tail-test-probe")]
         let staged = if std::env::var("NXRT_STAGED_KV_TAIL_TEST_PROBE").as_deref() == Ok("1") {
-            let (tails, carries) =
+            let (_, tails, carries) =
                 native.exercise_caller_sized_verify_for_test(&draft, accepted)?;
             ensure!(
                 tails > 0 && carries > 0,
@@ -721,8 +725,9 @@ fn check_rejected_prefix(
         for (index, token) in draft[..accepted].iter().enumerate() {
             #[cfg(feature = "staged-kv-tail-test-probe")]
             if let Some(expected_counts) = staged {
-                let counts =
+                let (_, tails, carries) =
                     native.exercise_caller_sized_verify_for_test(std::slice::from_ref(token), 1)?;
+                let counts = (tails, carries);
                 ensure!(
                     counts == expected_counts,
                     "clean staged replay used different output bindings: {counts:?} versus {expected_counts:?}"
@@ -761,6 +766,74 @@ fn check_rejected_prefix(
                 "clean_next_len":clean_next_len,
                 "vocab_logits":replayed.iter().map(Vec::len).sum::<usize>(),
                 "continuation_rows":replayed.len(), "staged_tails_and_carries":staged, "bitwise":true
+            })
+        );
+    }
+    Ok(())
+}
+
+#[cfg(feature = "staged-kv-tail-test-probe")]
+fn check_repeated_staged_windows(
+    native: &mut onnx_genai_engine::native_decode::NativeDecodeSession,
+    prompt: &[u32],
+    teacher: u32,
+) -> anyhow::Result<()> {
+    let pattern = [0, 1, 0, 1];
+    let draft = [teacher, prompt[0]];
+    let continuation = prompt[1 % prompt.len()];
+    let mut actual = Vec::new();
+    native.reset()?;
+    native.decode_next_logits(prompt, 0)?;
+    for (window, accepted) in pattern.into_iter().enumerate() {
+        let base = native.current_len();
+        println!(
+            "{}",
+            serde_json::json!({"phase":"repeated_staged_window_begin","window":window,"base":base,"accepted":accepted})
+        );
+        let (_, tails, carries) = native.exercise_caller_sized_verify_for_test(&draft, accepted)?;
+        ensure!(
+            tails > 0 && carries > 0 && native.current_len() == base + accepted,
+            "repeated compact verification must publish one exact accepted boundary and produce tails and carry"
+        );
+        let (rows, _, _) = native.exercise_caller_sized_verify_for_test(&[continuation], 1)?;
+        ensure!(
+            rows.len() == 1,
+            "expected exactly one repeated continuation logits row"
+        );
+        actual.push((base, native.current_len(), rows[0].to_vec(), tails, carries));
+    }
+
+    native.reset()?;
+    native.decode_next_logits(prompt, 0)?;
+    for (window, (accepted, (base, cursor, logits, tails, carries))) in
+        pattern.into_iter().zip(actual).enumerate()
+    {
+        ensure!(
+            native.current_len() == base,
+            "clean repeated replay started at the wrong cursor"
+        );
+        for token in &draft[..accepted] {
+            native.exercise_caller_sized_verify_for_test(std::slice::from_ref(token), 1)?;
+        }
+        let (reference, _, _) = native.exercise_caller_sized_verify_for_test(&[continuation], 1)?;
+        ensure!(
+            native.current_len() == cursor
+                && cursor == base + accepted + 1
+                && reference.len() == 1
+                && reference[0].len() == logits.len()
+                && logits
+                    .iter()
+                    .zip(&reference[0])
+                    .all(|(a, b)| a.is_finite() && a.to_bits() == b.to_bits()),
+            "repeated compact verification changed the cursor or logits at window {window}, base {base}, accepted {accepted}"
+        );
+        println!(
+            "{}",
+            serde_json::json!({
+                "phase":"repeated_staged_window", "window":window, "base":base,
+                "draft":draft.len(), "accepted":accepted, "cursor":cursor,
+                "clean_cursor":native.current_len(), "staged_tails_and_carries":[tails,carries],
+                "vocab_logits":logits.len(), "bitwise":true
             })
         );
     }

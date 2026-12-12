@@ -124,6 +124,32 @@ impl VerifyTailBinding {
     }
 }
 
+#[cfg(feature = "staged-kv-tail-test-probe")]
+fn trace_verify_commit(
+    tails: &[VerifyTailBinding],
+    base: usize,
+    rows: usize,
+    accepted: usize,
+    inplace: &HashSet<&str>,
+) {
+    if std::env::var("NXRT_STAGED_KV_TAIL_REPEAT_TEST").as_deref() != Ok("1") {
+        return;
+    }
+    for tail in tails {
+        let row = tail.heads * tail.row_bytes;
+        println!(
+            "{}",
+            serde_json::json!({
+                "phase":"staged_kv_commit", "binding":tail.past, "base":base,
+                "accepted":accepted, "draft":rows, "commit_bytes":row * accepted,
+                "history_copy_bytes":if accepted != 0 && !inplace.contains(tail.past.as_str()) {
+                    row * tail.capacity
+                } else { 0 }
+            })
+        );
+    }
+}
+
 impl NativeCpuVerifyTail<'_> {
     fn needs_prefix_replay(&self, accepted: usize) -> bool {
         accepted > 0
@@ -1140,7 +1166,7 @@ impl NativeDecodeSession {
         &mut self,
         draft: &[TokenId],
         accepted: usize,
-    ) -> anyhow::Result<(usize, usize)> {
+    ) -> anyhow::Result<(LogitsBatch, usize, usize)> {
         anyhow::ensure!(
             self.present_to_past
                 .values()
@@ -1164,11 +1190,30 @@ impl NativeDecodeSession {
                 "caller-sized staged verification cannot prove state '{past}' -> '{present}'; check the decoder state declarations and the compiled writer topology"
             );
         }
-        let (_, staged) = self.stage_cpu_verify_tail(draft, self.current_len)?
+        let (logits, staged) = self.stage_cpu_verify_tail(draft, self.current_len)?
             .context("caller-sized staged verification declined the real draft; inspect Native state admission and compiled output limits")?;
         let counts = (staged.tails.len(), staged.replacements.len());
+        let verify_unique = std::env::var("NXRT_STAGED_KV_TAIL_REPEAT_TEST").as_deref() == Ok("1");
+        let original: Vec<_> = if verify_unique {
+            staged
+                .tails
+                .iter()
+                .map(|tail| {
+                    let bytes = self.past[&tail.past].as_bytes();
+                    (tail.past.clone(), bytes.as_ptr())
+                })
+                .collect()
+        } else {
+            Vec::new()
+        };
         self.finish_cpu_verify_tail(staged, accepted)?;
-        Ok(counts)
+        for (binding, before) in original {
+            anyhow::ensure!(
+                self.past[&binding].as_bytes().as_ptr() == before,
+                "repeated compact verification replaced uniquely owned history '{binding}'; inspect the acceptance path for retained owners"
+            );
+        }
+        Ok((logits, counts.0, counts.1))
     }
 
     pub(crate) fn finish_cpu_verify_tail(
@@ -1186,6 +1231,13 @@ impl NativeDecodeSession {
         let base = stage.base;
         let accepted = &stage.draft[..accepted];
         drop(stage);
+        // One replay stage can fail before commit but cannot fail after any
+        // write. A rollback owner is needed only across multiple commits.
+        if accepted.len() == 1 {
+            let (_, tail) = self.stage_cpu_verify_tail(accepted, base)?
+                .context("compact Native KV verification could not replay the accepted row; check the provider's v1 row capability")?;
+            return self.commit_cpu_verify_tail(tail, 1);
+        }
         let history = self.past.clone();
         let conditioning = self.last_conditioning.clone();
         let result = (|| {
@@ -1241,6 +1293,8 @@ impl NativeDecodeSession {
         let rows = draft.len();
         drop(history);
         if accepted == 0 {
+            #[cfg(feature = "staged-kv-tail-test-probe")]
+            trace_verify_commit(&tails, base, rows, accepted, &HashSet::new());
             return Ok(());
         }
         let mut inplace = HashSet::new();
@@ -1302,6 +1356,8 @@ impl NativeDecodeSession {
         self.past = next;
         self.current_len = base + accepted;
         self.last_conditioning = conditioning;
+        #[cfg(feature = "staged-kv-tail-test-probe")]
+        trace_verify_commit(&tails, base, rows, accepted, &inplace);
         Ok(())
     }
 

@@ -2307,6 +2307,27 @@ Injected repair failure publishes no token and permits a clean retry. Generic
 authored workflows stop at declared emission boundaries; candidate-tree and
 DFlash drivers truncate before accepted-state recomputation.
 
+In exact mode, the experimental caller-sized Host KV probe verifies against
+the original read-only history and publishes separate draft-sized K/V outputs. A
+production opt-in needs a separate versioned query for the compiled partition;
+it must not reinterpret kernel-sized `nxrt_query_host_kv_tail_v1` or the
+one-row Host alias capability. It certifies every terminal K/V slot, leaving
+ordinary output metadata unchanged. Unsupported plans or invocations without
+the required original-input certificates take the ordinary path before
+Compute. After exact Compute starts, a failure is an error, not a dense retry.
+Only independently retained, non-donatable original inputs may reach the
+device. Raw caller loans must be finished on every return: terminal failure
+does not publish, and uncertain completion requires invalidating and retaining
+the affected owners and disabling the plan before any reuse. Host publication
+uses only completed results. The probe does not export a production query.
+
+Verification does not commit history. Rejection writes no K/V; a partial
+acceptance first replays the recurrent outputs. When only one row is accepted,
+replay can be staged before a single atomic commit, without creating an
+internal rollback owner. Only a uniquely owned writable history can receive
+in-place interval writes; independently retained snapshots stay immutable and
+multiple replay commits still need an independent rollback version.
+
 Local macOS CPU validation includes real Native/ORT buffered and callback
 generation, Native multi-token acceptance, continuous-row reuse, pure authored
 workflow execution, and actual candidate-tree/DFlash prefix commits and retry.
