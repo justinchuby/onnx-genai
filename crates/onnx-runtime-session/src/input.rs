@@ -50,6 +50,20 @@ impl<'a> HostTensorRef<'a> {
         })
     }
 
+    /// Borrow the original contiguous Host tensor without copying it.
+    /// If its backing was already certified for native retention, the view
+    /// carries that certificate. This neither promotes nor owns the allocation.
+    pub fn from_tensor(tensor: &'a Tensor) -> Result<Self> {
+        Ok(
+            Self::new(tensor.dtype, &tensor.shape, tensor.try_as_host_bytes()?)?
+                .with_retained_backing(
+                    tensor
+                        .retained_host_owner()
+                        .map(|owner| owner as &dyn onnx_runtime_ep_api::RetainedInputBacking),
+                ),
+        )
+    }
+
     /// Only genuine borrowed input adapters may carry this capability. Owned
     /// staging/materialization starts from new(), which deliberately has None.
     pub(crate) fn with_retained_backing(
