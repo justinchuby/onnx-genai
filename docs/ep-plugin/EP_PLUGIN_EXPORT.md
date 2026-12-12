@@ -344,6 +344,15 @@ not a trace from the full fused partition. Internal cut values are not exposed
 as Session ports; neither mode runs a resident stage or establishes resident
 decoder admission.
 
+The continuation adapter is internal to the diagnostic. It keeps Host tensors
+by their original ValueIds until their last consumer, rather than forwarding
+only the previous stage's outputs. A resident executor can request extra
+ordinary outputs for its append operands and return only the private values
+needed by later stages. Resident-only histories and completion are owned by
+that executor, not by the continuation table. The adapter can execute
+independent claims on the same installed Host provider, including a split
+final stage. The first-stage probe does not invoke this resident callback.
+
 The provider must declare the physical funding source for its pair before
 opening it. Native reserves two dense FP16 buffer lengths in the model's
 registered KV-cache authority. An unavailable authority or insufficient

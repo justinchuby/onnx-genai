@@ -1222,13 +1222,8 @@ impl Executor {
         partition: NodeId,
         request: onnx_runtime_ep_api::TensorBodyRequest<'_>,
         inputs: &[&Tensor],
+        independent: bool,
     ) -> Result<Vec<Tensor>> {
-        use onnx_runtime_ep_api::resources::KernelExecutionContext;
-        use onnx_runtime_ep_api::{
-            DevicePtr, DevicePtrMut, KernelSizedOutput, TensorMut, TensorView,
-        };
-        use onnx_runtime_ir::Dim;
-
         let refuse = |reason: String| SessionError::UnsupportedModel { reason };
         let fused = self.graph.try_node(partition).filter(|node| {
             self.heterogeneous.is_none() && crate::plugin_shape_graph(node).is_some()
@@ -1244,12 +1239,88 @@ impl Executor {
                 inputs.len()
             )));
         }
+        let resolver = WeightStoreInitializerResolver(self.weights.as_ref());
+        let request = onnx_runtime_ep_api::TensorBodyRequest {
+            initializer_resolver: Some(&resolver),
+            execution_resources: Some(resources),
+            ..request
+        };
+        if !independent {
+            let graph = request.graph;
+            let outputs = request.outputs;
+            let input_ids = request.inputs;
+            let kernel = self.ep.get_tensor_body_kernel(request)?;
+            return self.audit_execute_host_body(
+                graph,
+                input_ids,
+                outputs,
+                inputs,
+                kernel.as_ref(),
+                resources,
+            );
+        }
         let graph = request.graph;
         let outputs = request.outputs;
+        let supplied: HashMap<_, _> = request
+            .inputs
+            .iter()
+            .copied()
+            .zip(inputs.iter().copied())
+            .collect();
+        let mut produced = HashMap::new();
+        for body in self.ep.audit_compile_independent_host_bodies(request)? {
+            let inputs = body.inputs.iter().map(|id| {
+                supplied.get(id).copied().ok_or_else(|| refuse(format!(
+                    "independent Host claim {:?} needs missing stage input {id:?}; preserve the exact ValueId boundary", body.nodes
+                )))
+            }).collect::<Result<Vec<_>>>()?;
+            let tensors = self.audit_execute_host_body(
+                graph,
+                &body.inputs,
+                &body.outputs,
+                &inputs,
+                body.kernel.as_ref(),
+                resources,
+            )?;
+            for (id, tensor) in body.outputs.into_iter().zip(tensors) {
+                if produced.insert(id, tensor).is_some() {
+                    return Err(refuse(format!(
+                        "independent Host claims both produced {id:?}; require disjoint output boundaries"
+                    )));
+                }
+            }
+        }
+        outputs
+            .iter()
+            .map(|id| {
+                produced.remove(id).ok_or_else(|| refuse(format!(
+            "independent Host claims omitted stage output {id:?}; require complete output coverage"
+        )))
+            })
+            .collect()
+    }
+
+    #[cfg(feature = "resident-kv-diagnostics")]
+    fn audit_execute_host_body(
+        &self,
+        graph: &Graph,
+        input_ids: &[ValueId],
+        outputs: &[ValueId],
+        inputs: &[&Tensor],
+        kernel: &dyn onnx_runtime_ep_api::Kernel,
+        resources: &Arc<onnx_runtime_ep_api::resources::ExecutionResources>,
+    ) -> Result<Vec<Tensor>> {
+        use onnx_runtime_ep_api::resources::KernelExecutionContext;
+        use onnx_runtime_ep_api::{
+            DevicePtr, DevicePtrMut, KernelSizedOutput, TensorMut, TensorView,
+        };
+        use onnx_runtime_ir::Dim;
+
+        let refuse = |reason: String| SessionError::UnsupportedModel { reason };
         let mut dimensions = HashMap::new();
         let mut strides = vec![Vec::new(); inputs.len()];
         let mut views = Vec::new();
-        for ((&id, &tensor), strides) in request.inputs.iter().zip(inputs).zip(&mut strides) {
+        for ((&id, &tensor), strides) in input_ids.iter().zip(inputs).zip(&mut strides) {
             let value = graph.value(id);
             let shape = value.tensor_shape().ok_or_else(|| refuse(format!("stage input {id:?} has no declared tensor shape; supply the original input geometry")))?;
             if value.tensor_dtype() != Some(tensor.dtype)
@@ -1287,14 +1358,6 @@ impl Executor {
                 tensor.device(),
             ));
         }
-        let resolver = WeightStoreInitializerResolver(self.weights.as_ref());
-        let kernel = self
-            .ep
-            .get_tensor_body_kernel(onnx_runtime_ep_api::TensorBodyRequest {
-                initializer_resolver: Some(&resolver),
-                execution_resources: Some(resources),
-                ..request
-            })?;
         let execution = KernelExecutionContext::new(None, Some(resources.as_ref()));
         let allocator = self.host_tensor_allocator()?;
         let declared_type = |id| {
@@ -1391,7 +1454,10 @@ impl Executor {
                 nodes,
                 inputs,
                 outputs,
-            })?)
+            })?
+            .into_iter()
+            .map(|body| body.nodes)
+            .collect())
     }
 
     pub(crate) fn load_limits(&self) -> onnx_runtime_loader::OnnxLoadLimits {

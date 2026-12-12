@@ -645,7 +645,7 @@ impl PluginExecutionPlan {
     }
 
     /// Compile each independent Host claim of a complete diagnostic stage.
-    /// Return the exact node IDs of each successful compile, not runnable kernels.
+    /// Return the exact claim boundaries and pinned kernels.
     #[cfg(feature = "resident-kv-diagnostics")]
     #[doc(hidden)]
     pub fn audit_compile_independent_host_bodies(
@@ -655,8 +655,8 @@ impl PluginExecutionPlan {
         registration_name: Option<&CStr>,
         device_label: &str,
         host_provider: Arc<dyn ExecutionProvider>,
-    ) -> Result<Vec<Vec<NodeId>>> {
-        let (claims, _plan) = Self::compile_checked(
+    ) -> Result<Vec<(SubgraphClaim, PluginCompiledKernel)>> {
+        let (claims, plan) = Self::compile_checked(
             graph,
             initializer_resolver,
             library,
@@ -665,7 +665,19 @@ impl PluginExecutionPlan {
             host_provider,
             PluginCompilePolicy::IndependentHostBodies,
         )?;
-        Ok(claims.into_iter().map(|claim| claim.node_ids).collect())
+        claims
+            .into_iter()
+            .enumerate()
+            .map(|(index, claim)| {
+                let kernel = plan.kernel(index).ok_or_else(|| {
+                    EpError::KernelFailed(format!(
+                        "independent Host claim {:?} has no compiled kernel; check provider Compile outputs",
+                        claim.node_ids
+                    ))
+                })?;
+                Ok((claim, kernel))
+            })
+            .collect()
     }
 
     fn compile_resident_reader(

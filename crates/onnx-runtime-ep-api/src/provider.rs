@@ -1288,6 +1288,15 @@ pub struct TensorBodyRequest<'a> {
     pub outputs: &'a [ValueId],
 }
 
+#[cfg(feature = "resident-kv-diagnostics")]
+#[doc(hidden)]
+pub struct AuditHostBody {
+    pub nodes: Vec<NodeId>,
+    pub inputs: Vec<ValueId>,
+    pub outputs: Vec<ValueId>,
+    pub kernel: Box<dyn Kernel>,
+}
+
 impl TensorBodyRequest<'_> {
     /// Extract the source region with a fixed-width runtime boundary. Both
     /// native and plugin compilers consume this one preparation rule.
@@ -2999,14 +3008,13 @@ pub trait ExecutionProvider: Send + Sync {
         )))
     }
 
-    /// Compile-only validation of independently claimed Host bodies. The
-    /// provider returns only the original node IDs of successful compiles.
+    /// Compile independently claimed Host bodies on the installed provider.
     #[cfg(feature = "resident-kv-diagnostics")]
     #[doc(hidden)]
     fn audit_compile_independent_host_bodies(
         &self,
         request: TensorBodyRequest<'_>,
-    ) -> Result<Vec<Vec<NodeId>>> {
+    ) -> Result<Vec<AuditHostBody>> {
         Err(EpError::KernelFailed(format!(
             "provider '{}' does not support independent Host tensor-body diagnostics for nodes {:?}; select an installed Host plugin",
             self.name(),

@@ -4,6 +4,7 @@ use onnx_runtime_ir::{DataType, Dim, Graph, Node, NodeId, ValueId};
 use serde_json::{Value, json};
 use std::collections::{HashMap, HashSet};
 
+mod continuation;
 mod forward;
 mod schedule;
 

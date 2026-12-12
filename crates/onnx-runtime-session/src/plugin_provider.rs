@@ -634,15 +634,25 @@ impl ExecutionProvider for PluginExecutionProvider {
     fn audit_compile_independent_host_bodies(
         &self,
         request: onnx_runtime_ep_api::TensorBodyRequest<'_>,
-    ) -> onnx_runtime_ep_api::Result<Vec<Vec<NodeId>>> {
-        PluginExecutionPlan::audit_compile_independent_host_bodies(
+    ) -> onnx_runtime_ep_api::Result<Vec<onnx_runtime_ep_api::provider::AuditHostBody>> {
+        Ok(PluginExecutionPlan::audit_compile_independent_host_bodies(
             &request.isolate()?,
             request.initializer_resolver,
             self.identity.library()?,
             self.identity.registration.as_deref(),
             &self.device_label,
             self.cpu.clone(),
+        )?
+        .into_iter()
+        .map(
+            |(claim, kernel)| onnx_runtime_ep_api::provider::AuditHostBody {
+                nodes: claim.node_ids,
+                inputs: claim.input_values,
+                outputs: claim.output_values,
+                kernel: Box::new(kernel),
+            },
         )
+        .collect())
     }
 
     fn create_node_run_state(

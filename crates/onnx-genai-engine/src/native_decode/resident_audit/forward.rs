@@ -32,7 +32,7 @@ pub(super) fn run_first_stage(
         runtime_inputs == first.runtime_inputs(&reference),
         "one-row specialization changed the ordinary stage's runtime ValueIds; retain the exact source boundary"
     );
-    let inputs = first_stage_inputs(native, fused.id, &runtime_inputs, token)?;
+    let inputs = prepare_stage_inputs(native, fused.id, &runtime_inputs, token)?;
     let ordered = runtime_inputs
         .iter()
         .map(|value| &inputs[value])
@@ -40,16 +40,7 @@ pub(super) fn run_first_stage(
     let run = |graph| {
         session.audit_run_host_tensor_body(
             fused.id,
-            TensorBodyRequest {
-                graph,
-                nodes: &first.nodes,
-                inputs: &runtime_inputs,
-                outputs: &first.outputs,
-                initializer_resolver: None,
-                execution_resources: None,
-                output_storage: TensorBodyOutputStorage::CallerProvided,
-                scope: GraphKernelScope::Unscoped,
-            },
+            body_request(graph, first, &runtime_inputs, &first.outputs),
             &ordered,
         )
     };
@@ -122,7 +113,25 @@ pub(super) fn run_first_stage(
     }))
 }
 
-fn first_stage_inputs(
+pub(super) fn body_request<'a>(
+    graph: &'a Graph,
+    region: &'a schedule::Region,
+    inputs: &'a [ValueId],
+    outputs: &'a [ValueId],
+) -> TensorBodyRequest<'a> {
+    TensorBodyRequest {
+        graph,
+        nodes: &region.nodes,
+        inputs,
+        outputs,
+        initializer_resolver: None,
+        execution_resources: None,
+        output_storage: TensorBodyOutputStorage::CallerProvided,
+        scope: GraphKernelScope::Unscoped,
+    }
+}
+
+pub(super) fn prepare_stage_inputs(
     native: &NativeDecodeSession,
     excluded_partition: NodeId,
     runtime_inputs: &[ValueId],
@@ -197,7 +206,7 @@ fn first_stage_inputs(
             .collect::<anyhow::Result<Vec<_>>>()?;
         let result = session
             .audit_run_host_prefix(excluded_partition, prefix, &supplied)
-            .context("produce actual outer predecessor values for ordinary stage 0")?;
+            .context("produce actual outer predecessor values for the diagnostic schedule")?;
         ensure!(
             result.len() == computed.len(),
             "outer prefix returned the wrong number of stage inputs"
@@ -208,8 +217,9 @@ fn first_stage_inputs(
         runtime_inputs
             .iter()
             .all(|value| tensors.contains_key(value)),
-        "ordinary stage 0 is missing one or more exact ValueId inputs"
+        "diagnostic schedule is missing one or more exact external ValueId inputs"
     );
+    tensors.retain(|id, _| runtime_inputs.contains(id));
     Ok(tensors)
 }
 
