@@ -412,13 +412,7 @@ fn cpu_binding_partial_growth_retains_exact_owners_and_retry_does_not_regrow_suc
             .context("fixture descriptor capacity")?,
     )?;
     let payload = u64::try_from(capacity * 2 * DataType::Float32.byte_size())?;
-    let mut state = cpu::DecodeCpuKvState::from_parts_for_test(
-        bindings,
-        pairs,
-        DataType::Float32,
-        capacity,
-        live,
-    );
+    let mut state = cpu::DecodeCpuKvState::from_parts_for_test(bindings, pairs, capacity, live);
     state.bind_metadata_scope(&scope)?;
     let before = books.used(Tier::Host);
     let process_before = manager.process_used(Tier::Host);

@@ -46,10 +46,6 @@ pub(crate) struct DecodeCpuKvState {
     /// `(present, past)` port names, index-aligned with `bindings`, retained so
     /// a grown cache can be re-bound to the same ports.
     pairs: Vec<(String, String)>,
-    /// Element type of every KV binding. `new` currently binds only `Float32`
-    /// caches, but the growth path sizes its copies from this rather than
-    /// assuming 4 bytes, so widening that gate does not silently corrupt it.
-    dtype: DataType,
     pub(crate) max_len: usize,
     logical_len: usize,
     // All backing fields precede the grants that fund them.
@@ -438,7 +434,6 @@ impl DecodeCpuKvState {
         let mut binding_metadata = Vec::with_capacity(count);
         let mut bound_pairs = Vec::with_capacity(pairs.len());
         let mut bindings = Vec::with_capacity(pairs.len());
-        let mut kv_dtype = None;
         for (present, past) in pairs {
             let meta = session
                 .inputs()
@@ -454,7 +449,6 @@ impl DecodeCpuKvState {
             let physical_shape = geometry.physical.to_vec();
             let mut logical_shape = physical_shape.clone();
             logical_shape[2] = 0;
-            kv_dtype = Some(meta.dtype);
             let binding = session.allocate_device_binding(
                 past.clone(),
                 Some(present.clone()),
@@ -475,13 +469,11 @@ impl DecodeCpuKvState {
         if bindings.is_empty() {
             return Ok(None);
         }
-        let dtype = kv_dtype.context("bound KV pairs without an element type")?;
         let actual = Self::container_descriptor_bytes(&bindings, &bound_pairs, &binding_metadata)?;
         audit_cpu_metadata(&mut state_metadata, actual)?;
         Ok(Some(Self {
             bindings,
             pairs: bound_pairs,
-            dtype,
             max_len,
             logical_len: 0,
             binding_metadata,
@@ -525,7 +517,7 @@ impl DecodeCpuKvState {
         }
         let new_max = needed.max(self.max_len.saturating_mul(2));
         let live = live.min(self.max_len);
-        let (dtype, pairs) = (self.dtype, std::mem::take(&mut self.pairs));
+        let pairs = std::mem::take(&mut self.pairs);
         let mut bindings = std::mem::take(&mut self.bindings);
         let mut failure = None;
         for (index, binding) in bindings.iter_mut().enumerate() {
@@ -536,7 +528,6 @@ impl DecodeCpuKvState {
                 session,
                 binding,
                 &pairs[index],
-                dtype,
                 new_max,
                 live,
                 self.metadata_scope.as_ref(),
@@ -568,7 +559,6 @@ impl DecodeCpuKvState {
         session: &InferenceSession,
         binding: &mut DeviceIoBinding,
         (present, past): &(String, String),
-        dtype: DataType,
         capacity: usize,
         live: usize,
         metadata_scope: Option<&crate::ProcessorAllocationScope>,
@@ -581,8 +571,8 @@ impl DecodeCpuKvState {
         // separately admitted and retained until their backing is dropped.
         let _scratch = admit_cpu_metadata(metadata_scope, std::mem::size_of::<usize>())?;
         let physical = binding.physical_shape().to_vec();
-        let head_dim = physical[3];
-        let row_bytes = head_dim * dtype.byte_size();
+        let dtype = binding.dtype;
+        let row_bytes = physical[3] * dtype.byte_size();
         // Both the old binding and owned live-row staging remain funded
         // while the replacement is admitted and filled.
         let carried = PendingCpuKvRows::new(CpuKvSnapshotRows::capture(
@@ -622,7 +612,6 @@ impl DecodeCpuKvState {
     pub(crate) fn from_parts_for_test(
         bindings: Vec<DeviceIoBinding>,
         pairs: Vec<(String, String)>,
-        dtype: DataType,
         max_len: usize,
         logical_len: usize,
     ) -> Self {
@@ -630,7 +619,6 @@ impl DecodeCpuKvState {
         Self {
             bindings,
             pairs,
-            dtype,
             max_len,
             logical_len,
             binding_metadata,
