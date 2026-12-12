@@ -94,7 +94,7 @@ fn fixed_slot_body(body: &Graph, input: ValueId, output: ValueId, positions: &st
         || scatter.op_type != "ScatterElements"
         || !scatter.overload.is_empty()
         || !matches!(scatter.attributes.get("axis"), Some(Attribute::Int(2)))
-        || scatter.attributes.get("reduction").is_some()
+        || scatter.attributes.contains_key("reduction")
         || scatter.inputs.first().copied().flatten() != Some(input)
     {
         return None;
