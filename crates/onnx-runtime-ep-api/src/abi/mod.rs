@@ -28,6 +28,7 @@ mod code;
 mod ffi_helpers;
 mod host;
 pub mod input_backing;
+mod memory_info;
 pub mod model_function;
 pub mod native_arena;
 mod output_allocation;
