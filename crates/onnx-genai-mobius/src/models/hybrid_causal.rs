@@ -21,6 +21,7 @@ pub struct HybridCausalLMTask;
 impl HybridCausalLMTask {
     /// No padding/packed validity or embedding-only lexical-ID inference is
     /// implied. Rank2 text positions share the same coordinate on all mRoPE axes.
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn build(
         self,
         facts: &Qwen4ExpDefinition,

@@ -128,6 +128,7 @@ impl IndexedSparseAttention {
     }
 
     /// Updates fixed-capacity K/V and reads the supplied causal or sparse mask.
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn forward_fixed(
         &self,
         op: &mut OpBuilder<'_>,
@@ -186,7 +187,7 @@ impl IndexedSparseAttention {
             &[(&context).into()],
             &[("perm", Attribute::Ints(vec![0, 2, 1, 3]))],
         )?;
-        let context = op.reshape_to(&context, &[0, 0, self.q_width as i64])?;
+        let context = op.reshape_to(&context, &[0, 0, self.q_width])?;
         Ok([context, key, value])
     }
     pub(crate) fn forward_with_context(

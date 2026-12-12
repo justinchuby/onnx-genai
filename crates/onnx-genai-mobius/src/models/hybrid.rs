@@ -193,6 +193,7 @@ impl IndexedMixer {
             &[("axis", Attribute::Int(-1))],
         )
     }
+    #[allow(clippy::too_many_arguments)]
     fn forward(
         &self,
         op: &mut OpBuilder<'_>,

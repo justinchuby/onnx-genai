@@ -657,6 +657,7 @@ fn check_rejected_prefix(
     Ok(())
 }
 
+#[allow(clippy::too_many_arguments)]
 fn benchmark_forward(
     native: &mut onnx_genai_engine::native_decode::NativeDecodeSession,
     prefix: &std::path::Path,

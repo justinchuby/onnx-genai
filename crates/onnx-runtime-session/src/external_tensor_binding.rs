@@ -120,8 +120,9 @@ impl InferenceSession {
     /// Each allocation must belong to this Session's selected device and context,
     /// meet its alignment requirements, and have the requested read/write access.
     /// The provider must complete all accesses through these bindings before
-    /// returning, including on error or unwind. Use persistent bindings for
-    /// executions that can leave device work outstanding.
+    /// returning, including on error or unwind. A registered Host alias may
+    /// retain outstanding read-only work if the provider quarantines the
+    /// original owner before returning. No write may remain outstanding.
     pub unsafe fn run_with_external_tensor_bindings(
         &mut self,
         inputs: &[(&str, &Tensor)],
@@ -131,9 +132,14 @@ impl InferenceSession {
         for binding in external {
             // SAFETY: the owners remain borrowed and the caller guarantees device,
             // alignment and synchronous completion for all of these allocations.
-            bindings.push(unsafe {
-                self.device_binding_from_external_memory(binding.memory_spec(self)?)
-            }?);
+            let mut loan =
+                unsafe { self.device_binding_from_external_memory(binding.memory_spec(self)?) }?;
+            if let Access::Alias(_, state) = &binding.access
+                && let Some(owner) = state.retained_host_owner()
+            {
+                loan.retain_scoped_input_owner(owner);
+            }
+            bindings.push(loan);
         }
         let outputs = self
             .exec
