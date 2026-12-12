@@ -414,7 +414,7 @@ pub struct PluginDeviceTensor(HostOrtValue);
 pub enum PluginDeviceInput<'a> {
     /// Contiguous native-endian bytes of the compiled input's shape and dtype.
     Host(&'a [u8]),
-    Resident(PluginDeviceTensor),
+    Resident(&'a PluginDeviceTensor),
 }
 
 struct DeviceAllocator {
@@ -921,9 +921,9 @@ fn compute_and_flush(
     Ok(())
 }
 
-enum SubmissionInput {
+enum SubmissionInput<'a> {
     Staged(HostOrtValue),
-    Resident(HostOrtValue),
+    Resident(&'a HostOrtValue),
 }
 
 enum SubmissionCompletion {
@@ -931,7 +931,7 @@ enum SubmissionCompletion {
     Resident,
 }
 
-fn stage_input(spec: &TensorSpec, bytes: &[u8]) -> Result<SubmissionInput> {
+fn stage_input(spec: &TensorSpec, bytes: &[u8]) -> Result<SubmissionInput<'static>> {
     let staging = HostStaging::new(spec)?;
     debug_assert_eq!(staging.len(), bytes.len());
     unsafe { ptr::copy_nonoverlapping(bytes.as_ptr(), staging.ptr(), bytes.len()) };
@@ -942,7 +942,7 @@ fn stage_input(spec: &TensorSpec, bytes: &[u8]) -> Result<SubmissionInput> {
 fn submit(
     shared: &Arc<PluginKernelShared>,
     contract: &Partition,
-    inputs: Vec<SubmissionInput>,
+    inputs: Vec<SubmissionInput<'_>>,
     mut completion: SubmissionCompletion,
     before_readback: impl FnOnce(&mut [HostOrtValue]) -> Result<()>,
 ) -> Result<Vec<HostOrtValue>> {
@@ -968,7 +968,7 @@ fn submit(
     let mut live = HashSet::new();
     for (spec, input) in contract.inputs.iter().zip(&inputs) {
         if let SubmissionInput::Resident(value) = input {
-            let HostOrtValueStorage::Device(buffer) = &value.storage else {
+            let HostOrtValueStorage::Resident(buffer) = &value.storage else {
                 unreachable!("resident tensor owns a Device allocation");
             };
             let expected = HostTensorTypeAndShapeInfo::concrete(spec.dtype, &spec.shape)
@@ -992,7 +992,12 @@ fn submit(
     let mut device_inputs = Vec::with_capacity(inputs.len());
     for (index, (spec, input)) in contract.inputs.iter().zip(inputs).enumerate() {
         let value = match input {
-            SubmissionInput::Resident(value) => value,
+            SubmissionInput::Resident(value) => {
+                let HostOrtValueStorage::Resident(buffer) = &value.storage else {
+                    unreachable!("resident tensor owns a Device allocation");
+                };
+                spec.value(HostOrtValueStorage::Resident(Rc::clone(buffer)))?
+            }
             SubmissionInput::Staged(staging) => {
                 uploads.push((index, staging));
                 allocator
@@ -1124,7 +1129,20 @@ pub(super) fn execute_to_device(
         SubmissionCompletion::Resident,
         |_| Ok(()),
     )
-    .map(|values| values.into_iter().map(PluginDeviceTensor).collect())
+    .map(|values| {
+        values
+            .into_iter()
+            .map(|value| {
+                let HostOrtValueStorage::Device(buffer) = value.storage else {
+                    unreachable!("completed output owns a Device allocation");
+                };
+                PluginDeviceTensor(HostOrtValue {
+                    tensor: value.tensor,
+                    storage: HostOrtValueStorage::Resident(Rc::new(buffer)),
+                })
+            })
+            .collect()
+    })
 }
 
 pub(super) fn execute(
@@ -1283,6 +1301,9 @@ mod tests {
         }
         unsafe extern "C" fn flush(raw: *mut ort::OrtSyncStreamImpl) -> ort::OrtStatusPtr {
             FLUSHES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            if FAIL_FLUSH.load(std::sync::atomic::Ordering::Relaxed) {
+                return status_error("fake flush could not prove completion");
+            }
             let pending = unsafe { (*raw.cast::<Stream>()).pending };
             if pending[0].is_null() {
                 return status_error("fake compute did not submit to this stream");
@@ -1321,6 +1342,8 @@ mod tests {
         }
         static UPLOADS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
         static FLUSHES: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+        static FAIL_FLUSH: std::sync::atomic::AtomicBool =
+            std::sync::atomic::AtomicBool::new(false);
         static SYNCHRONOUS_COPIES: std::sync::atomic::AtomicUsize =
             std::sync::atomic::AtomicUsize::new(0);
         unsafe extern "C" fn can_copy(
@@ -1418,6 +1441,17 @@ mod tests {
                     if !status.is_null() {
                         return status;
                     }
+                }
+                if matches!(
+                    super::super::ffi_helpers::ort_value_from_ptr(input).storage,
+                    HostOrtValueStorage::Resident(_)
+                ) {
+                    let mut writable = ptr::null_mut();
+                    let status = api.GetTensorMutableData.unwrap()(input.cast_mut(), &mut writable);
+                    if status.is_null() || !writable.is_null() {
+                        return status_error("fake resident input was writable");
+                    }
+                    api.ReleaseStatus.unwrap()(status);
                 }
                 *dst.cast::<u32>() = *src.cast::<u32>();
                 (*stream.cast::<Stream>()).pending[0] = dst.cast();
@@ -1555,13 +1589,15 @@ mod tests {
         let first = kernel
             .execute_to_device(vec![PluginDeviceInput::Host(&42_u32.to_ne_bytes())])
             .unwrap();
-        let second = kernel
-            .execute_to_device(vec![PluginDeviceInput::Resident(first)])
-            .unwrap();
-        let HostOrtValueStorage::Device(buffer) = &second.0.storage else {
-            unreachable!()
-        };
-        assert_eq!(unsafe { *buffer.token.cast::<u32>() }, 44);
+        for _ in 0..2 {
+            let second = kernel
+                .execute_to_device(vec![PluginDeviceInput::Resident(&first)])
+                .unwrap();
+            let HostOrtValueStorage::Resident(buffer) = &second.0.storage else {
+                unreachable!()
+            };
+            assert_eq!(unsafe { *buffer.token.cast::<u32>() }, 44);
+        }
         assert_eq!(UPLOADS.load(std::sync::atomic::Ordering::Relaxed), 1);
         assert_eq!(
             SYNCHRONOUS_COPIES.load(std::sync::atomic::Ordering::Relaxed),
@@ -1602,7 +1638,7 @@ mod tests {
         };
         assert!(
             other
-                .execute_to_device(vec![PluginDeviceInput::Resident(second)])
+                .execute_to_device(vec![PluginDeviceInput::Resident(&first)])
                 .err()
                 .unwrap()
                 .to_string()
@@ -1624,7 +1660,7 @@ mod tests {
         let contents: Vec<_> = resident
             .iter()
             .map(|value| {
-                let HostOrtValueStorage::Device(buffer) = &value.0.storage else {
+                let HostOrtValueStorage::Resident(buffer) = &value.0.storage else {
                     unreachable!()
                 };
                 unsafe { *buffer.token.cast::<u32>() }
@@ -1663,6 +1699,25 @@ mod tests {
                 0
             );
         }
+        let HostOrtValueStorage::Resident(buffer) = &first.0.storage else {
+            unreachable!()
+        };
+        let weak = Rc::downgrade(buffer);
+        assert_eq!(weak.strong_count(), 1, "successful reuse releases its loan");
+        FAIL_FLUSH.store(true, std::sync::atomic::Ordering::Relaxed);
+        let error = kernel
+            .execute_to_device(vec![PluginDeviceInput::Resident(&first)])
+            .err()
+            .unwrap()
+            .to_string();
+        FAIL_FLUSH.store(false, std::sync::atomic::Ordering::Relaxed);
+        assert!(
+            error.contains("fake flush could not prove completion"),
+            "{error}"
+        );
+        assert!(*owner.device.as_ref().unwrap().quarantined.lock().unwrap());
+        drop(first);
+        assert_eq!(weak.strong_count(), 1, "quarantine retains the allocation");
         drop((multi, kernel, other, owner));
         unsafe { memory_info::release(memory) };
     }
