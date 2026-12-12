@@ -2920,8 +2920,8 @@ fn validate_ratio128_claim(
     input_dtypes: &[DataType],
     cache_format: &str,
 ) -> std::result::Result<(), String> {
-    for index in 11..19.min(node.inputs.len()) {
-        if node.inputs[index].is_some() {
+    for (index, input) in node.inputs.iter().enumerate().take(19).skip(11) {
+        if input.is_some() {
             return Err(format!(
                 "ratio-4-only input {index} is unsupported for ratio-128"
             ));

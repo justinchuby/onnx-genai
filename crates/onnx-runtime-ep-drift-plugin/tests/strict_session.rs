@@ -4475,7 +4475,7 @@ fn check_normalization(
     let mut session = build(high_rank)?;
     let scale = Tensor::from_f32(&[1, 2], &[1., 2.])?;
     for rows in [1, 2] {
-        let x = Tensor::from_f32(&[1, rows, 2, 1, 2], &vec![3., 4.].repeat(rows * 2))?;
+        let x = Tensor::from_f32(&[1, rows, 2, 1, 2], &[3., 4.].repeat(rows * 2))?;
         let y = session.run(&[("x", &x), ("scale", &scale)])?;
         let root = (12.5_f32 + 1e-5).sqrt();
         anyhow::ensure!(

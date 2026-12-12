@@ -393,6 +393,7 @@ fn view_params(node: &Node, rank: usize, required: usize) -> Result<(i64, Vec<i6
     Ok((offset, strides.to_vec()))
 }
 
+#[allow(clippy::too_many_arguments)]
 fn lower_view(
     graph: &mut Graph,
     node: &Node,

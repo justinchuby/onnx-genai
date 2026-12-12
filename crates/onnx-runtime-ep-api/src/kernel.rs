@@ -637,6 +637,8 @@ pub struct KernelSizedOutputMetadata {
 /// An executor-delivered kernel input. Existing EPs receive `Tensor` variants;
 /// an EP advertising the `nxrt` capability may receive a lazy `Weight` at the
 /// `pkg.nxrt._private::BlockQuantizedMoE` boundary.
+// Short-lived per-dispatch view; boxing the tensor arm would allocate per input.
+#[allow(clippy::large_enum_variant)]
 pub enum KernelInput<'a> {
     Tensor(TensorView<'a>),
     Weight(&'a WeightHandle),

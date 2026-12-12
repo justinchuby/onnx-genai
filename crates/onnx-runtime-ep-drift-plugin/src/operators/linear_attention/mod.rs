@@ -1025,6 +1025,7 @@ impl Spec {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn emit_graph(
         &self,
         builder: &mut crate::drift::builder::Builder,
@@ -1283,8 +1284,8 @@ impl Kernel for LinearAttention {
         let (k, v) = (input(1), input(2));
         let [q_shape, k_shape, v_shape] = if let Some(widths) = self.spec.convolution_qkv {
             unpacked_shapes = qkv_shapes(
-                &if self.spec.input_projections.is_some() {
-                    if !matches!(q.shape, [_, _, depth] if *depth == self.spec.stream.map_or(self.spec.input_projections.unwrap().qkv.depth, |stream| stream.up.depth))
+                &if let Some(projections) = self.spec.input_projections {
+                    if !matches!(q.shape, [_, _, depth] if *depth == self.spec.stream.map_or(projections.qkv.depth, |stream| stream.up.depth))
                     {
                         return Err(error(
                             "input projection activation requires matching [B,T,K]",
@@ -1663,7 +1664,7 @@ impl Kernel for LinearAttention {
         let banks = if self.shared_weights.is_some() {
             shared_bank_bytes.as_slice()
         } else {
-            weights.as_ref().map_or(&[][..], std::slice::from_ref)
+            weights.as_slice()
         };
         let mut destinations = vec![(y.data_ptr_mut::<u8>(), y.byte_size())];
         destinations.extend(
