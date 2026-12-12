@@ -209,6 +209,14 @@ MAIN_FUNCTION($0) {
 
 /// Append a compressed-bank projection with device-produced routing to an existing graph.
 #[allow(clippy::too_many_arguments)]
+pub(crate) struct FusedSharedDown<'a> {
+    pub x: &'a crate::drift::builder::Value,
+    pub weights: &'a crate::drift::builder::Value,
+    pub gate_scalar: &'a crate::drift::builder::Value,
+    pub k: usize,
+}
+
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn emit_graph(
     graph: &mut crate::drift::builder::Builder,
     node: &Node,
@@ -218,6 +226,7 @@ pub(crate) fn emit_graph(
     output: crate::drift::builder::Tensor,
     subgroup: bool,
     topk_index_limit: Option<usize>,
+    shared_down: Option<FusedSharedDown<'_>>,
 ) -> Result<(
     crate::drift::builder::Value,
     Option<crate::drift::builder::Value>,
@@ -513,47 +522,77 @@ pub(crate) fn emit_graph(
                 layout.selections.min(4)
             };
             let workgroup = groups as u32 * 32;
-            let parallel = groups > 1 && graph.supports_x_workgroup(workgroup)?;
-            let (source, threads) = if fast_down && (groups == 1 || parallel) {
-                (
-                    shader::fast_q4k_down_mixture(
-                        width as usize,
-                        layout.n,
-                        bytes,
-                        layout.selections,
-                    ),
-                    workgroup,
-                )
-            } else if parallel {
-                (
-                    shader::parallel_down_mixture(
-                        down.format(),
-                        width as usize,
-                        layout.n,
-                        bytes,
-                        layout.selections,
-                        groups,
-                    ),
-                    workgroup,
-                )
+            let shared_blocks = shared_down.as_ref().map(|s| s.k / 32);
+            let total_threads = if shared_blocks.is_some() {
+                workgroup + 32
             } else {
-                (
-                    shader::down_mixture(down.format(), width as usize, layout.n, bytes),
-                    32,
-                )
+                workgroup
             };
+            let parallel = (groups > 1 || shared_blocks.is_some())
+                && graph.supports_x_workgroup(total_threads)?;
+            if shared_down.is_some() && !(fast_down && parallel) {
+                return Err(invalid(
+                    "fused shared_down requires fast Q4_K down mixture with subgroup workgroup support",
+                ));
+            }
+            let (source, threads) =
+                if fast_down && (groups == 1 && shared_blocks.is_none() || parallel) {
+                    (
+                        shader::fast_q4k_down_mixture(
+                            width as usize,
+                            layout.n,
+                            bytes,
+                            layout.selections,
+                            shared_blocks,
+                        ),
+                        total_threads,
+                    )
+                } else if parallel {
+                    (
+                        shader::parallel_down_mixture(
+                            down.format(),
+                            width as usize,
+                            layout.n,
+                            bytes,
+                            layout.selections,
+                            groups,
+                        ),
+                        workgroup,
+                    )
+                } else {
+                    (
+                        shader::down_mixture(down.format(), width as usize, layout.n, bytes),
+                        32,
+                    )
+                };
+            let shared_x_wire = shared_down
+                .as_ref()
+                .map(|s| graph.reshape(s.x, [1, 1, extent(tokens)?, extent(s.k)?]))
+                .transpose()?;
+            let shared_gate_wire = shared_down
+                .as_ref()
+                .map(|s| graph.reshape(s.gate_scalar, [1, 1, extent(tokens)?, 1]))
+                .transpose()?;
+            let mut down_ports = vec![
+                (c"x", &value),
+                (c"weights", &weights),
+                (c"routes", &routes),
+                (c"coefficients", coefficients),
+            ];
+            if let (Some(sh), Some(sx), Some(sg)) =
+                (&shared_down, &shared_x_wire, &shared_gate_wire)
+            {
+                down_ports.push((c"shared_x", sx));
+                down_ports.push((c"shared_weights", sh.weights));
+                down_ports.push((c"shared_gate", sg));
+            }
             // SAFETY: the checked route table bounds every expert and activation
             // row. Each subgroup initializes its assigned shared entries before
             // the workgroup barrier. Only one lane publishes each output vector.
             let fused = unsafe {
                 graph.shader(
                     &source,
-                    &[
-                        (c"x", &value),
-                        (c"weights", &weights),
-                        (c"routes", &routes),
-                        (c"coefficients", coefficients),
-                    ],
+                    &down_ports,
                     &[(
                         c"output",
                         Tensor::new([1, 1, extent(tokens)?, width], Scalar::F32)?,
@@ -563,6 +602,11 @@ pub(crate) fn emit_graph(
                 )
             }?;
             return Ok((graph.reshape(&fused[0], output.shape())?, failed));
+        }
+        if shared_down.is_some() {
+            return Err(invalid(
+                "fused shared_down requires subgroup Q4_K mixture path",
+            ));
         }
         let source = shader::projection(
             down.format(),

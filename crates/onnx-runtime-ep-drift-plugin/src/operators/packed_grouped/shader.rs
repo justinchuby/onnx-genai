@@ -258,15 +258,64 @@ MAIN_FUNCTION($0) {{
     )
 }
 
-pub(super) fn fast_q4k_down_mixture(n: usize, k: usize, bytes: usize, selections: usize) -> String {
+pub(super) fn fast_q4k_down_mixture(
+    n: usize,
+    k: usize,
+    bytes: usize,
+    selections: usize,
+    shared_q8_blocks: Option<usize>,
+) -> String {
     let blocks = k / 256;
     let total_pairs = blocks * 4;
     let last_col = n - 1;
     let groups = selections.div_ceil(4).max(1);
+    let expert_threads = groups * 32;
+    let (shared_decl, shared_branch, shared_close, shared_add) = match shared_q8_blocks {
+        Some(sh_blocks) => (
+            "threadgroup float4 shared_output;",
+            format!(
+                r#"
+  if (local_id >= {expert_threads}) {{
+    struct Q8Block {{ half scale; packed_char4 values[8]; }};
+    int sh_lane = local_id - {expert_threads};
+    int col_off = sh_lane / 8;
+    int part8 = sh_lane % 8;
+    int col = min(base_col + col_off, {last_col});
+    device const Q8Block* bw =
+        reinterpret_cast<device const Q8Block*>(args.shared_weights.GetHandle()) + col * {sh_blocks};
+    float acc = 0.0f;
+    for (int b = part8; b < {sh_blocks}; b += 8) {{
+      device const Q8Block& blk = bw[b];
+      float d = 0.0f;
+      for (int word = 0; word < 8; ++word) {{
+        float4 xv = args.shared_x.Read(token_id, 0, b * 8 + word);
+        d += dot(xv, float4(blk.values[word]));
+      }}
+      acc = fma(float(blk.scale), d, acc);
+    }}
+    acc += ucl::SubGroupShuffleDown(acc, 4u);
+    acc += ucl::SubGroupShuffleDown(acc, 2u);
+    acc += ucl::SubGroupShuffleDown(acc, 1u);
+    float4 sh_val = float4(
+        ucl::SubGroupBroadcast(acc, 0u),
+        base_col + 1 < {n} ? ucl::SubGroupBroadcast(acc, 8u) : 0.0f,
+        base_col + 2 < {n} ? ucl::SubGroupBroadcast(acc, 16u) : 0.0f,
+        base_col + 3 < {n} ? ucl::SubGroupBroadcast(acc, 24u) : 0.0f);
+    if (sh_lane == 0) {{
+      shared_output = sh_val * args.shared_gate.Read(token_id, 0, 0).x;
+    }}
+  }} else {{"#
+            ),
+            "}",
+            "total += shared_output;",
+        ),
+        None => ("", String::new(), "", ""),
+    };
     format!(
         r#"
 MAIN_FUNCTION($0) {{
   threadgroup float4 expert_output[{selections}];
+  {shared_decl}
   int local_id = ucl::GetLocalId<0>();
   int lane8 = local_id % 8;
   int team = local_id / 8;
@@ -278,6 +327,7 @@ MAIN_FUNCTION($0) {{
   int c1 = min(base_col + 1, {last_col});
   int c2 = min(base_col + 2, {last_col});
   int c3 = min(base_col + 3, {last_col});
+  {shared_branch}
   device const uchar* base_weights =
       reinterpret_cast<device const uchar*>(args.weights.GetHandle());
   for (int selection = team; selection < {selections}; selection += {groups} * 4) {{
@@ -360,6 +410,7 @@ MAIN_FUNCTION($0) {{
           base_col + 3 < {n} ? a3 : 0.0f);
     }}
   }}
+  {shared_close}
   ucl::SyncThreads<WorkGroup, Local>();
   if (local_id == 0) {{
     float4 total = ucl::Init<float4>(0.0f);
@@ -370,6 +421,7 @@ MAIN_FUNCTION($0) {{
         total = fma(expert_output[pack + slot], ucl::Init<float4>(coefficients[slot]), total);
       }}
     }}
+    {shared_add}
     args.output.Write(total, token_id, 0, slice);
   }}
 }}

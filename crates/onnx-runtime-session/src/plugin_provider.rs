@@ -609,8 +609,8 @@ impl onnx_runtime_ep_api::Kernel for TensorBodyKernel {
         let workspace = kernel_execution_context.workspace();
 
         let inputs = self.inputs(inputs, outputs.len())?;
-        let mut loans: smallvec::SmallVec<[_; 4]> = outputs.iter_mut().map(Some).collect();
-        let mut ordered: smallvec::SmallVec<[_; 4]> = smallvec::SmallVec::new();
+        let mut loans: Vec<_> = outputs.iter_mut().map(Some).collect();
+        let mut ordered = Vec::with_capacity(self.output_order.len());
         for &slot in &self.output_order {
             let output = loans[slot].take().ok_or_else(|| {
                 EpError::KernelFailed(

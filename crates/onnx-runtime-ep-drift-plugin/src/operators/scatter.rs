@@ -446,6 +446,240 @@ MAIN_FUNCTION($0) {{
     Ok((result, failed))
 }
 
+/// Fuse two single-index `ScatterElements` updates sharing identical geometry,
+/// axis, dtype, and index tensor (e.g. QSA K and V cache updates) into one
+/// 2-output shader, cutting KV scatter dispatches in half (`-10` dispatches).
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn emit_checked_pair(
+    graph: &mut crate::drift::builder::Builder,
+    node_a: &Node,
+    opset: u64,
+    data_a: &crate::drift::builder::Value,
+    data_b: &crate::drift::builder::Value,
+    indices: &crate::drift::builder::Value,
+    updates_a: &crate::drift::builder::Value,
+    updates_b: &crate::drift::builder::Value,
+    shapes: &[Vec<usize>],
+    dtype: DataType,
+    output_a: crate::drift::builder::Tensor,
+    output_b: crate::drift::builder::Tensor,
+    report_invalid: bool,
+    narrow_updates: bool,
+) -> Result<(
+    crate::drift::builder::Value,
+    crate::drift::builder::Value,
+    Option<crate::drift::builder::Value>,
+)> {
+    use crate::drift::builder::{Scalar, Tensor};
+
+    let invalid = || {
+        EpError::KernelFailed(
+            "Drift paired ScatterElements requires matching single-index vector-aligned caches"
+                .into(),
+        )
+    };
+    let [shape, index_shape, update_shape] = shapes else {
+        return Err(invalid());
+    };
+    let axis = elements_axis(node_a, shape.len()).ok_or_else(invalid)?;
+    let reduction = ScatterReduction::parse(node_a, opset).map_err(EpError::KernelFailed)?;
+    let (scalar, word_width, ty) = match dtype {
+        DataType::Float32 if !narrow_updates => (Scalar::F32, 1_i32, "float4"),
+        DataType::Float16 if narrow_updates => (Scalar::I32, 1_i32, "int4"),
+        _ => return Err(invalid()),
+    };
+    let source_shape = super::bhwc(shape).ok_or_else(invalid)?;
+    let update_wire = super::bhwc(update_shape).ok_or_else(invalid)?;
+    let axis_bhwc = axis + 4 - shape.len();
+    let extent = source_shape[axis_bhwc];
+    let length = update_wire[axis_bhwc];
+    let count = |s: &[usize], limit| {
+        checked_numel(s)
+            .filter(|&n| n > 0 && n <= limit)
+            .map(|n| n as i32)
+            .ok_or_else(invalid)
+    };
+    let output_count = if dtype == DataType::Float16 {
+        let n = count(shape, (i32::MAX - 3) as usize)?;
+        if n % 8 != 0 {
+            return Err(invalid());
+        }
+        n / 2
+    } else {
+        let n = count(shape, (i32::MAX - 3) as usize)?;
+        if n % 4 != 0 {
+            return Err(invalid());
+        }
+        n
+    };
+    let index_count = count(index_shape, (i32::MAX - 3) as usize / 2)?;
+    let update_count = if dtype == DataType::Float16 {
+        let n = count(update_shape, (i32::MAX - 3) as usize)?;
+        if n % 8 != 0 {
+            return Err(invalid());
+        }
+        n / 2
+    } else {
+        let n = count(update_shape, (i32::MAX - 3) as usize)?;
+        if n % 4 != 0 {
+            return Err(invalid());
+        }
+        n
+    };
+    if reduction != ScatterReduction::None
+        || index_count != 1
+        || length != 1
+        || !shape
+            .iter()
+            .zip(update_shape)
+            .enumerate()
+            .all(|(dim, (ext, upd))| dim + 4 - shape.len() == axis_bhwc || ext == upd)
+    {
+        return Err(invalid());
+    }
+    let flat = Tensor::new([1, 1, 1, output_count * word_width], scalar)?;
+    let stride_words = if dtype == DataType::Float16 {
+        let raw_stride = source_shape[axis_bhwc + 1..].iter().product::<i32>();
+        if raw_stride % 8 != 0 {
+            return Err(invalid());
+        }
+        raw_stride / 2
+    } else {
+        let raw_stride = source_shape[axis_bhwc + 1..].iter().product::<i32>();
+        if raw_stride % 4 != 0 {
+            return Err(invalid());
+        }
+        raw_stride
+    };
+    let data_a = graph.reshape(data_a, flat.shape())?;
+    let data_b = graph.reshape(data_b, flat.shape())?;
+    let indices = graph.reshape(indices, [1, 1, 1, 2])?;
+    let update_width = if narrow_updates {
+        update_count
+            .checked_mul(2)
+            .filter(|&n| n <= i32::MAX - 3)
+            .ok_or_else(invalid)?
+    } else {
+        update_count
+    };
+    let bind_upd = |graph: &mut crate::drift::builder::Builder,
+                    upd: &crate::drift::builder::Value,
+                    port_name: &str|
+     -> Result<(crate::drift::builder::Value, String)> {
+        let stored = upd.storage_view()?;
+        let grouped = match stored.shape() {
+            [1, 1, rows, channels]
+                if rows > 1
+                    && channels > 0
+                    && channels % 4 == 0
+                    && rows.checked_mul(channels) == Some(update_width) =>
+            {
+                Some(channels / 4)
+            }
+            _ => None,
+        };
+        let port_val = if grouped.is_some() {
+            stored
+        } else {
+            graph.reshape(upd, [1, 1, 1, update_width])?
+        };
+        let expr = if narrow_updates {
+            let base = crate::region::word_cast_shader::pack_f16_scatter_slice()
+                .replace("args.values", &format!("args.{port_name}"));
+            if let Some(row_slices) = grouped {
+                base.replace(
+                    &format!("args.{port_name}.Read(0, 0, 2 * source_slice + index / 4)[index % 4]"),
+                    &format!(
+                        "args.{port_name}.Read((2 * source_slice + index / 4) / {row_slices}, 0, (2 * source_slice + index / 4) % {row_slices})[index % 4]"
+                    ),
+                )
+            } else {
+                base
+            }
+        } else if let Some(row_slices) = grouped {
+            format!(
+                "replacement = args.{port_name}.Read(source_slice / {row_slices}, 0, source_slice % {row_slices});"
+            )
+        } else {
+            format!("replacement = args.{port_name}.Read(0, 0, source_slice);")
+        };
+        Ok((port_val, expr))
+    };
+    let (upd_a, read_a) = bind_upd(graph, updates_a, "values_a")?;
+    let (upd_b, read_b) = bind_upd(graph, updates_b, "values_b")?;
+    let grid = super::region::builder::word_grid(output_count as usize);
+    let [gx, gy, _] = grid;
+    let stride = stride_words / 4;
+    let write_status = if report_invalid {
+        "if (slice == 0) args.failed.Write(float4(valid ? 0.0f : 1.0f), 0, 0, 0);"
+    } else {
+        ""
+    };
+    let shader = format!(
+        r#"
+MAIN_FUNCTION($0) {{
+  int x = ucl::GetGlobalId<0>();
+  int y = ucl::GetGlobalId<1>();
+  if (x >= {gx} || y >= {gy}) return;
+  int slice = (ucl::GetGlobalId<2>() * {gy} + y) * {gx} + x;
+  if (slice >= args.output_a.Slices()) return;
+  int4 index = args.indices.Read(0, 0, 0);
+  int selected = index.x;
+  bool valid = index.y == (selected < 0 ? -1 : 0)
+      && selected >= -{extent} && selected < {extent};
+  if (valid && selected < 0) selected += {extent};
+  bool hit = valid && (slice / {stride}) % {extent} == selected;
+  {ty} rep_a;
+  {ty} rep_b;
+  if (hit) {{
+    int row = slice / ({stride} * {extent});
+    int source_slice = row * {stride} + slice % {stride};
+    {{
+      {ty} replacement;
+      {read_a}
+      rep_a = replacement;
+    }}
+    {{
+      {ty} replacement;
+      {read_b}
+      rep_b = replacement;
+    }}
+  }} else {{
+    rep_a = args.data_a.Read(0, 0, slice);
+    rep_b = args.data_b.Read(0, 0, slice);
+  }}
+  args.output_a.Write(rep_a, 0, 0, slice);
+  args.output_b.Write(rep_b, 0, 0, slice);
+  {write_status}
+}}
+"#
+    );
+    let mut outputs = vec![(c"output_a", flat), (c"output_b", flat)];
+    if report_invalid {
+        outputs.push((c"failed", Tensor::new([1, 1, 1, 1], Scalar::F32)?));
+    }
+    // SAFETY: validated matched flat cache extents; every thread writes one disjoint slice of both caches.
+    let mut values = unsafe {
+        graph.shader(
+            &shader,
+            &[
+                (c"data_a", &data_a),
+                (c"data_b", &data_b),
+                (c"indices", &indices),
+                (c"values_a", &upd_a),
+                (c"values_b", &upd_b),
+            ],
+            &outputs,
+            Some(grid.map(|n| n as u32)),
+            None,
+        )
+    }?;
+    let status = report_invalid.then(|| values.pop().expect("scatter pair status output"));
+    let res_a = graph.reshape(&values[0], output_a.shape())?;
+    let res_b = graph.reshape(&values[1], output_b.shape())?;
+    Ok((res_a, res_b, status))
+}
+
 pub(super) fn prepare_elements(node: &Node, opset: u64, backend: Arc<Backend>) -> Box<dyn Kernel> {
     Box::new(DynamicElements {
         node: node.clone(),
