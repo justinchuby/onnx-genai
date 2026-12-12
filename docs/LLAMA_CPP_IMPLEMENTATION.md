@@ -2314,13 +2314,16 @@ or the one-row Host alias capability. It certifies every terminal K/V slot, leav
 ordinary output metadata unchanged. Unsupported plans or invocations without
 the required original-input certificates take the ordinary path before
 Compute. After exact Compute starts, a failure is an error, not a dense retry.
-Only independently retained, non-donatable original inputs may reach the
-device. Raw caller loans must be finished on every return: terminal failure
-does not publish, and uncertain completion requires invalidating and retaining
-the affected owners and disabling the plan before any reuse. Host publication
-uses only completed results. The compiled Native fixture exports the new
-query; the experimental Metal probe does not. This does not opt any model
-into batch verification.
+Only independently retained, non-donatable original history may reach the
+device; invocation-only inputs needed by device work use provider-owned staging.
+Terminal failure does not publish. Uncertain completion requires invalidating
+and retaining the affected owners and disabling the plan before any reuse.
+
+The separately built MLX `retained-kv-tail` adapter exports this query without
+test hooks and requires `NXRT_MLX_CANONICAL_RETAINED_TAIL=1` at runtime. An
+ordinary or legacy probe-only build does not export it. The audited adapter
+was verified with a token-only decoder at widths two and one. This capability
+does not make Qwen4 or any undeclared model eligible for batch verification.
 
 Verification does not commit history. Rejection writes no K/V; a partial
 acceptance first replays the recurrent outputs. When only one row is accepted,
