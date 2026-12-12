@@ -209,6 +209,8 @@ pub struct ReservationTeardownTicket {
     block_pools: HashMap<cu::CUmemGenericAllocationHandle, Arc<PhysicalHandlePool>>,
     blocks: Vec<MappedBlock>,
     quarantined: Vec<MappedBlock>,
+    /// Non-pooled physical ownership only. Pool-backed handles carry their
+    /// charge in the owning pool, including handles from a per-block pool.
     physical_lease: Option<MemoryLease>,
     #[cfg(any(test, feature = "gpu-tests"))]
     faults: Option<Arc<crate::release::DriverFaultPlan>>,
@@ -345,6 +347,8 @@ impl ReservationTeardownTicket {
         // by the deferred-release queue rather than by a caller's commit.
         let _section = crate::capture_gate::synchronizing_section();
         let mut retained_mapped = Vec::new();
+        // Previously unmapped handles in quarantine never enter the refund
+        // path: teardown has no proof that their physical ownership ended.
         let mut retained_unmapped = std::mem::take(&mut self.quarantined);
         let mut unmapped = 0_u64;
         let mut released = 0_u64;
@@ -2833,14 +2837,13 @@ impl CudaReservation {
         &self.blocks
     }
 
-    /// Move this reservation's exact teardown state into a ticket.
-    ///
-    /// After this the reservation owns nothing: no address range, no mapped
-    /// blocks, no quarantined blocks. Everything is the ticket's.
+    /// Keep the arena's non-pooled physical charge with its backing.
     pub(crate) fn attach_teardown_lease(&mut self, lease: MemoryLease) {
         self.physical_lease = Some(lease);
     }
 
+    /// Move the address range, mapped and quarantined blocks, and physical
+    /// lease out of the reservation and into the teardown ticket.
     fn take_teardown_ticket(&mut self) -> ReservationTeardownTicket {
         let ticket = ReservationTeardownTicket {
             base: self.base,

@@ -573,7 +573,8 @@ impl Spans {
 struct Arena {
     reservation: <CudaVirtualBacking as ReservationBacking>::Reservation,
     spans: Spans,
-    /// The ledger claim covering every committed granule.
+    /// The ledger claim covering non-pooled physical handles, even if an
+    /// unmap succeeded but disposal failed. Pools carry their own claims.
     ///
     /// Taken at construction at zero bytes so every commit is a `grow` on an
     /// existing claim. That keeps the governor out of this type: a lease is
@@ -1502,8 +1503,8 @@ impl CudaVmmAllocator {
     /// The two accounting axes are settled separately and each exactly once:
     ///
     /// * a block that is unmapped refunds the **mapped** axis (arena committed
-    ///   bytes, the process gauge, the arena lease when the backing is not
-    ///   pool-accounted) whether or not its handle could then be given back;
+    ///   bytes and the process gauge) whether or not its handle could then be
+    ///   given back;
     /// * a block whose handle could not be given back keeps its **owned**
     ///   bytes charged, in the pool or on the reservation, because the driver
     ///   has not confirmed the physical memory is gone.
@@ -1551,8 +1552,8 @@ impl CudaVmmAllocator {
             let unmapped = arena.spans.settle_release_run(start..end, &report);
             if unmapped > 0 {
                 note_release(unmapped as usize);
-                self.give_back_lease(arena, block_bytes(&report.settled) as usize);
             }
+            self.give_back_lease(arena, block_bytes(&report.settled) as usize);
             result.merge(report);
         }
         result
@@ -1959,8 +1960,8 @@ impl CudaVmmAllocator {
                 if unmapped > 0 {
                     arena.spans.committed = arena.spans.committed.saturating_sub(unmapped as usize);
                     note_release(unmapped as usize);
-                    self.give_back_lease(&mut arena, block_bytes(&report.settled) as usize);
                 }
+                self.give_back_lease(&mut arena, block_bytes(&report.settled) as usize);
                 if let Some(live) = arena.spans.live.get_mut(&offset) {
                     for granule in &requested {
                         live.committed.remove(granule);
