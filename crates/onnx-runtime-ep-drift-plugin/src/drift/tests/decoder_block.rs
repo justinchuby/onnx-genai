@@ -7115,6 +7115,210 @@ fn metal_v5_whole_graph_conv_la_gated_rms() -> anyhow::Result<()> {
 
 #[test]
 #[ignore = "requires a built Drift v5 Metal backend"]
+fn metal_v5_whole_graph_router_packed_grouped() -> anyhow::Result<()> {
+    use onnx_runtime_ir::{
+        Attribute, DataType, Node, NodeId, RUNTIME_DOMAIN, TensorData, WeightRef,
+        dequantize_packed::Format, static_shape,
+    };
+    use std::sync::Arc;
+
+    let device = metal_device()?;
+    let experts = 128usize;
+    let top_k = 4usize;
+    let hidden = 256usize;
+    let inter = 256usize;
+    let (q4k_w, q4k_b) = Format::Q4K.block();
+    let gate_bytes = experts * inter * (hidden / q4k_w) * q4k_b;
+    let down_bytes = experts * hidden * (inter / q4k_w) * q4k_b;
+
+    let build_graph = |export_weights: bool| -> onnx_runtime_ir::Graph {
+        let mut g = ir();
+        g.opset_imports.insert(String::new(), 29);
+        g.opset_imports.insert(RUNTIME_DOMAIN.into(), 1);
+        let x = g.create_value(DataType::Float32, static_shape([1, hidden]));
+        let scores = g.create_value(DataType::Float32, static_shape([1, experts]));
+        let w_gate = g.create_value(DataType::Uint8, static_shape([gate_bytes]));
+        let w_up = g.create_value(DataType::Uint8, static_shape([gate_bytes]));
+        let w_down = g.create_value(DataType::Uint8, static_shape([down_bytes]));
+        for id in [x, scores, w_gate, w_up, w_down] {
+            g.add_input(id);
+        }
+
+        let probs = g.create_value(DataType::Float32, static_shape([1, experts]));
+        let selected = g.create_value(DataType::Float32, static_shape([1, top_k]));
+        let indices = g.create_value(DataType::Int64, static_shape([1, top_k]));
+        let sum = g.create_value(DataType::Float32, static_shape([1, 1]));
+        let denom = g.create_value(DataType::Float32, static_shape([1, 1]));
+        let weights = g.create_value(DataType::Float32, static_shape([1, top_k]));
+        let out = g.create_value(DataType::Float32, static_shape([1, hidden]));
+
+        let mut constant = |dtype, dims: Vec<usize>, data: Vec<u8>| {
+            let v = g.create_value(dtype, static_shape(dims.iter().copied()));
+            g.set_initializer(
+                v,
+                WeightRef::Inline(Arc::new(TensorData::from_raw(dtype, dims, data))),
+            );
+            v
+        };
+        let k_val = constant(
+            DataType::Int64,
+            vec![1],
+            (top_k as i64).to_le_bytes().to_vec(),
+        );
+        let axis = constant(DataType::Int64, vec![1], 1_i64.to_le_bytes().to_vec());
+        let floor = constant(DataType::Float32, vec![], 1e-20_f32.to_le_bytes().to_vec());
+
+        g.insert_node(Node::new(
+            NodeId(0),
+            "Softmax",
+            vec![Some(scores)],
+            vec![probs],
+        ));
+        g.insert_node(Node::new(
+            NodeId(1),
+            "TopK",
+            vec![Some(probs), Some(k_val)],
+            vec![selected, indices],
+        ));
+        let mut rsum = Node::new(
+            NodeId(2),
+            "ReduceSum",
+            vec![Some(selected), Some(axis)],
+            vec![sum],
+        );
+        rsum.attributes.insert("keepdims".into(), Attribute::Int(1));
+        g.insert_node(rsum);
+        g.insert_node(Node::new(
+            NodeId(3),
+            "Clip",
+            vec![Some(sum), Some(floor)],
+            vec![denom],
+        ));
+        g.insert_node(Node::new(
+            NodeId(4),
+            "Div",
+            vec![Some(selected), Some(denom)],
+            vec![weights],
+        ));
+
+        let mut pg = Node::new(
+            NodeId(5),
+            onnx_runtime_ir::quantized_grouped::PACKED_EXPERT_MLP_OP,
+            vec![
+                Some(x),
+                Some(w_gate),
+                Some(indices),
+                Some(w_up),
+                Some(w_down),
+                Some(weights),
+            ],
+            vec![out],
+        );
+        pg.domain = RUNTIME_DOMAIN.into();
+        pg.version = Some(1);
+        pg.attributes
+            .insert("format".into(), Attribute::String("gguf:q4_k".into()));
+        pg.attributes.insert(
+            "shape".into(),
+            Attribute::Ints(vec![experts as i64, inter as i64, hidden as i64]),
+        );
+        pg.attributes
+            .insert("up_format".into(), Attribute::String("gguf:q4_k".into()));
+        pg.attributes.insert(
+            "up_shape".into(),
+            Attribute::Ints(vec![experts as i64, inter as i64, hidden as i64]),
+        );
+        pg.attributes
+            .insert("down_format".into(), Attribute::String("gguf:q4_k".into()));
+        pg.attributes.insert(
+            "down_shape".into(),
+            Attribute::Ints(vec![experts as i64, hidden as i64, inter as i64]),
+        );
+        pg.attributes
+            .insert("mixture_selections".into(), Attribute::Int(top_k as i64));
+        g.insert_node(pg);
+        g.add_output(out);
+        if export_weights {
+            g.add_output(weights);
+        }
+        g
+    };
+
+    let g_fused = build_graph(false);
+    let g_ref = build_graph(true);
+    let exe_fused = crate::drift::graph::compile(&device, &g_fused)?;
+    let exe_ref = crate::drift::graph::compile(&device, &g_ref)?;
+
+    let xv: Vec<f32> = (0..hidden)
+        .map(|i| ((i % 19) as f32 - 9.0) * 0.05)
+        .collect();
+    let sv: Vec<f32> = (0..experts)
+        .map(|i| (((i * 37) % 101) as f32 - 50.0) * 0.04)
+        .collect();
+    let make_q4k = |total_bytes: usize, seed: usize| -> Vec<u8> {
+        let mut buf = vec![0u8; total_bytes];
+        for (bi, blk) in buf.chunks_exact_mut(q4k_b).enumerate() {
+            for (li, byte) in blk.iter_mut().enumerate() {
+                *byte = ((bi * 29 + li * 17 + seed) % 251) as u8;
+            }
+            blk[..2].copy_from_slice(&0x2c00u16.to_le_bytes()); // small finite f16 scale
+            blk[2..4].copy_from_slice(&0x2800u16.to_le_bytes());
+        }
+        buf
+    };
+    let wg_bytes = make_q4k(gate_bytes, 3);
+    let wu_bytes = make_q4k(gate_bytes, 11);
+    let wd_bytes = make_q4k(down_bytes, 23);
+
+    let b_x = shared(&device, &xv)?;
+    let b_s = shared(&device, &sv)?;
+    let mut b_wg = device.allocate(gate_bytes, true)?;
+    b_wg.host_bytes()?.copy_from_slice(&wg_bytes);
+    let mut b_wu = device.allocate(gate_bytes, true)?;
+    b_wu.host_bytes()?.copy_from_slice(&wu_bytes);
+    let mut b_wd = device.allocate(down_bytes, true)?;
+    b_wd.host_bytes()?.copy_from_slice(&wd_bytes);
+
+    let mut out_fused = device.allocate(hidden * 4, true)?;
+    let mut out_ref = device.allocate(hidden * 4, true)?;
+    let out_w = device.allocate(top_k * 4, true)?;
+    device.execute(&[Dispatch {
+        executable: &exe_fused,
+        inputs: &[
+            b_x.span(0..hidden * 4)?,
+            b_s.span(0..experts * 4)?,
+            b_wg.span(0..gate_bytes)?,
+            b_wu.span(0..gate_bytes)?,
+            b_wd.span(0..down_bytes)?,
+        ],
+        outputs: &[out_fused.span(0..hidden * 4)?],
+    }])?;
+    device.execute(&[Dispatch {
+        executable: &exe_ref,
+        inputs: &[
+            b_x.span(0..hidden * 4)?,
+            b_s.span(0..experts * 4)?,
+            b_wg.span(0..gate_bytes)?,
+            b_wu.span(0..gate_bytes)?,
+            b_wd.span(0..down_bytes)?,
+        ],
+        outputs: &[out_ref.span(0..hidden * 4)?, out_w.span(0..top_k * 4)?],
+    }])?;
+    let ref_vals: Vec<f32> = out_ref
+        .host_bytes()?
+        .chunks_exact(4)
+        .map(|c| f32::from_le_bytes(c.try_into().unwrap()))
+        .collect();
+    let diff = max_abs_difference(out_fused.host_bytes()?, &ref_vals);
+    assert_eq!(
+        diff, 0.0,
+        "fused router+packed_grouped must be bit-exact to unfused (diff={diff})"
+    );
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires a built Drift v5 Metal backend"]
 fn metal_v5_whole_graph_rebinds_flat_shared_input() -> anyhow::Result<()> {
     use crate::drift::builder::Unary;
 

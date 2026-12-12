@@ -127,11 +127,100 @@ pub(super) fn fast_q4k_swiglu(
     k: usize,
     route_row: RouteRow,
     sg_per_wg: usize,
+    fused_router: Option<(usize, usize, f32)>,
 ) -> String {
     let blocks = k / 256;
     let total_pairs = blocks * 4;
     let last_col = n - 1;
     let token = route_row.expression();
+    let expert_prelude = if let Some((channels, top_k, floor)) = fused_router {
+        let groups = channels / 128;
+        let parts = groups * 4;
+        let floor_bits = floor.to_bits();
+        let float_order = crate::top_k::FLOAT_ORDER_SNIPPET;
+        format!(
+            r#"
+  threadgroup int tg_expert;
+  if (row >= args.output.Width()) return;
+  if (sg == 0) {{
+    int lane = tid;
+    float4 probs[{groups}];
+    float largest = -INFINITY;
+    for (int j = 0; j < {groups}; ++j) {{
+      float4 x = args.router_scores.Read(0, 0, lane + 32 * j);
+      probs[j] = x;
+      largest = max(largest, max(max(x.x, x.y), max(x.z, x.w)));
+    }}
+    largest = simd_max(largest);
+    float sum = 0.0f;
+    for (int j = 0; j < {groups}; ++j) {{
+      probs[j] = exp(probs[j] - largest);
+      sum += dot(probs[j], ucl::Init<float4>(1.0f));
+    }}
+    float inv = 1.0f / ucl::SubGroupReduceAdd(sum);
+    for (int j = 0; j < {groups}; ++j) probs[j] *= inv;
+    float chosen[{top_k}];
+    int indices[{top_k}];
+    int previous = -1;
+    uint previous_key = 0u;
+    for (int rank = 0; rank < {top_k}; ++rank) {{
+      uint best = 0u;
+      int id = {channels};
+      for (int part = 0; part < {parts}; ++part) {{
+        int index = (part / 4 * 32 + lane) * 4 + part % 4;
+        float prob = probs[part / 4][part % 4];
+        uint order_bits = ucl::Reinterpret<float, uint>(prob);
+        uint key;
+        {float_order}
+        if ((previous < 0 || key < previous_key || (key == previous_key && index > previous))
+            && (key > best || (key == best && index < id))) {{
+          best = key;
+          id = index;
+        }}
+      }}
+      uint group_best = simd_max(best);
+      int winner = simd_min(best == group_best ? id : {channels});
+      previous = winner;
+      previous_key = group_best;
+      uint bits = (group_best & 0x80000000u) != 0u ? group_best ^ 0x80000000u : ~group_best;
+      chosen[rank] = ucl::Reinterpret<uint, float>(bits);
+      indices[rank] = winner;
+    }}
+    if (lane == 0) {{
+      tg_expert = indices[row];
+      if (row == 0 && ucl::GetGroupId<2>() == 0) {{
+        float total = 0.0f;
+        for (int j = 0; j < {top_k}; j += 4) {{
+          float4 wrow = ucl::Init<float4>(chosen[j], chosen[j + 1], chosen[j + 2], chosen[j + 3]);
+          total += dot(wrow, ucl::Init<float4>(1.0f));
+        }}
+        float denom = max(total, ucl::Reinterpret<uint, float>({floor_bits}u));
+        for (int j = 0; j < {top_k}; j += 4) {{
+          float4 wrow = ucl::Init<float4>(chosen[j], chosen[j + 1], chosen[j + 2], chosen[j + 3]);
+          float4 weights = wrow / denom;
+          int4 low = ucl::Init<int4>(indices[j], 0, indices[j + 1], 0);
+          int4 high = ucl::Init<int4>(indices[j + 2], 0, indices[j + 3], 0);
+          args.router_weights.Write(weights, 0, 0, j / 4);
+          args.router_indices.Write(low, 0, 0, j / 2);
+          args.router_indices.Write(high, 0, 0, j / 2 + 1);
+        }}
+      }}
+    }}
+  }}
+  ucl::SyncThreads<WorkGroup, Local>();
+  if (slice >= args.output.Slices()) return;
+  int expert = tg_expert;
+"#
+        )
+    } else {
+        r#"
+  if (row >= args.output.Width() || slice >= args.output.Slices()) return;
+  int4 route = args.routes.Read(0, 0, row / 2);
+  int slot = 2 * (row % 2);
+  int expert = route[slot];
+"#
+        .to_owned()
+    };
     // Loop-order-flipped Q4_K SwiGLU matching `metal_q8_4col`: each word loads
     // `xl`/`xh` once (only 2 float4 registers) and reuses them across all 4
     // columns x 2 banks (8x reuse, zero barriers, zero threadgroup memory).
@@ -143,11 +232,7 @@ MAIN_FUNCTION($0) {{
   int tid = local & 31;
   int sg = local >> 5;
   int row = ucl::GetGlobalId<1>();
-  int slice = ucl::GetGroupId<2>() * {sg_per_wg} + sg;
-  if (row >= args.output.Width() || slice >= args.output.Slices()) return;
-  int4 route = args.routes.Read(0, 0, row / 2);
-  int slot = 2 * (row % 2);
-  int expert = route[slot];
+  int slice = ucl::GetGroupId<2>() * {sg_per_wg} + sg;{expert_prelude}
   int token = {token};
   int base_col = slice * 4;
   int c0 = base_col;

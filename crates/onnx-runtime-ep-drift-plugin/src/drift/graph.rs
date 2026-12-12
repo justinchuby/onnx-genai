@@ -1531,6 +1531,7 @@ fn compile_graph(
     let mut q8_swiglu_routers: HashMap<NodeId, (Q8SwiGluPair, [ProjectionPort; 2])> =
         HashMap::new();
     let mut fused_grouped_shared_downs: HashMap<NodeId, (Q8ScalarGate, usize)> = HashMap::new();
+    let mut fused_router_grouped: HashMap<NodeId, RouterProjection> = HashMap::new();
     let mut wb_combined_block: HashMap<NodeId, ValueId> = HashMap::new();
     let mut rotary_rms_pairs: HashMap<
         NodeId,
@@ -2393,9 +2394,78 @@ fn compile_graph(
                 }
             }
         }
+        // Fuse single-token `TopK` router (`Softmax + TopK + normalize`) directly
+        // into `fast_q4k_swiglu` when its weights and indices feed only one
+        // `PackedGrouped` Q4_K SwiGLU + down mixture node.
+        {
+            let mut matched_rg = Vec::new();
+            for (&topk_id, router) in &routers {
+                if graph.outputs.contains(&router.weights)
+                    || graph.outputs.contains(&router.indices)
+                {
+                    continue;
+                }
+                let Ok(score_shape) = logical_shape(graph, router.scores) else {
+                    continue;
+                };
+                if score_shape != [1, router.channels] {
+                    continue;
+                }
+                let [(pg_id, 2)] = *graph.uses(router.indices).as_slice() else {
+                    continue;
+                };
+                let [(pg_id_w, 5)] = *graph.uses(router.weights).as_slice() else {
+                    continue;
+                };
+                if pg_id != pg_id_w
+                    || skipped_views.contains(&pg_id)
+                    || fused_router_grouped.contains_key(&pg_id)
+                {
+                    continue;
+                }
+                let pg_node = graph.node(pg_id);
+                if !crate::packed_grouped::accepts_graph(pg_node)
+                    || pg_node.inputs.len() != 6
+                    || pg_node.outputs.len() != 1
+                {
+                    continue;
+                }
+                let Some(pg_out) = pg_node.outputs[0] else {
+                    continue;
+                };
+                if graph.value(pg_out).dtype != DataType::Float32 {
+                    continue;
+                }
+                let Some(act_id) = pg_node.inputs[0] else {
+                    continue;
+                };
+                let Ok(act_shape) = logical_shape(graph, act_id) else {
+                    continue;
+                };
+                if act_shape.first().copied() != Some(1) {
+                    continue;
+                }
+                if !crate::packed_grouped::can_fuse_router(
+                    pg_node,
+                    1,
+                    router.channels,
+                    router.k,
+                    subgroup,
+                ) {
+                    continue;
+                }
+                matched_rg.push((topk_id, pg_id));
+            }
+            for (topk_id, pg_id) in matched_rg {
+                if let Some(router) = routers.remove(&topk_id) {
+                    skipped_views.insert(topk_id);
+                    fused_router_grouped.insert(pg_id, router);
+                }
+            }
+        }
         if graph_timer().is_some() {
             eprintln!(
-                "drift-q8-fusions swiglu={} scalar_gated={} split_gate={} kv_pair={} qkv_gate={} swiglu_router={} rotary_pair={} input_gated={} q8_half_pair={} la_gated_rms={} conv_la={} grouped_shared_down={}",
+                "drift-q8-fusions swiglu={} scalar_gated={} split_gate={} kv_pair={} qkv_gate={} swiglu_router={} rotary_pair={} input_gated={} q8_half_pair={} la_gated_rms={} conv_la={} grouped_shared_down={} router_grouped={}",
                 q8_swiglu_pairs.len(),
                 q8_gated_projs.len(),
                 q8_split_gates.len(),
@@ -2408,6 +2478,7 @@ fn compile_graph(
                 fused_la_gated_rms.len(),
                 fused_conv_la.len(),
                 fused_grouped_shared_downs.len(),
+                fused_router_grouped.len(),
             );
         }
     }
@@ -2949,6 +3020,77 @@ fn compile_graph(
             values.insert(router.weights, pair[0].clone());
             values.insert(router.indices, pair[1].clone());
             topk_index_limits.insert(router.indices, router.channels);
+            continue;
+        }
+        if let Some(router) = fused_router_grouped.remove(&id) {
+            let [Some(output)] = node.outputs.as_slice() else {
+                return Err(unsupported(node, "expected one tensor output"));
+            };
+            let expected = match flat_cache_layouts.get(output) {
+                Some(wire) => *wire,
+                None => tensor(graph, *output)?,
+            };
+            let ids = node.input_values().collect::<Vec<_>>();
+            let shapes = ids
+                .iter()
+                .map(|&vid| logical_shape(graph, vid))
+                .collect::<Result<Vec<_>>>()?;
+            let facts = ids
+                .iter()
+                .zip(&shapes)
+                .map(|(&vid, shape)| TensorMetadata::new(graph.value(vid).dtype, shape, true))
+                .collect::<Vec<_>>();
+            let scores = bind_value(graph, &mut builder, &mut values, router.scores)?;
+            let mut pg_inputs = Vec::with_capacity(ids.len());
+            for (slot_idx, &vid) in ids.iter().enumerate() {
+                if slot_idx == 2 || slot_idx == 5 {
+                    pg_inputs.push(scores.clone());
+                } else {
+                    pg_inputs.push(
+                        bind_value(graph, &mut builder, &mut values, vid)
+                            .map_err(|error| unsupported(node, error))?,
+                    );
+                }
+            }
+            let shared_down_vals = fused_grouped_shared_downs
+                .remove(&id)
+                .map(|(sh, sh_k)| {
+                    Ok::<_, onnx_runtime_ep_api::EpError>((
+                        bind_value(graph, &mut builder, &mut values, sh.activation)?,
+                        bind_value(graph, &mut builder, &mut values, sh.weights)?,
+                        bind_value(graph, &mut builder, &mut values, sh.gate_scalar)?,
+                        sh_k,
+                    ))
+                })
+                .transpose()?;
+            let shared_down = shared_down_vals.as_ref().map(|(sx, sw, sg, sh_k)| {
+                crate::packed_grouped::FusedSharedDown {
+                    x: sx,
+                    weights: sw,
+                    gate_scalar: sg,
+                    k: *sh_k,
+                }
+            });
+            let (value, status) = crate::packed_grouped::emit_graph(
+                &mut builder,
+                node,
+                &pg_inputs,
+                &facts,
+                &logical_shape(graph, *output)?,
+                expected,
+                subgroup,
+                None,
+                shared_down,
+                Some(crate::packed_grouped::FusedRouter {
+                    scores: &scores,
+                    channels: router.channels,
+                    k: router.k,
+                    floor: router.floor,
+                }),
+            )
+            .map_err(|error| unsupported(node, error))?;
+            failed.extend(status);
+            values.insert(*output, value);
             continue;
         }
         if let Some((source, data, output, [groups, channels, width], _)) =
@@ -4309,6 +4451,7 @@ MAIN_FUNCTION($0) {{
                 subgroup,
                 ids.get(2).and_then(|id| topk_index_limits.get(id)).copied(),
                 shared_down,
+                None,
             )
             .map_err(|error| unsupported(node, error))?;
             failed.extend(status);
