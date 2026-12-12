@@ -876,18 +876,10 @@ fn check_dense_next_token_references(
     let base = prompt.len();
     native.reset()?;
     native.decode_next_logits(prompt, 0)?;
-    let step_rows = draft
-        .iter()
-        .enumerate()
-        .map(|(index, token)| {
-            let mut rows = native.decode_next_logits(&[*token], base + index)?;
-            ensure!(
-                rows.len() == 1 && native.current_len() == base + index + 1,
-                "next-token control returned the wrong row count or cursor at row {index}"
-            );
-            rows.pop().context("missing next-token control logits")
-        })
-        .collect::<anyhow::Result<Vec<_>>>()?;
+    let step_rows = dense_next_token_rows(native, draft, base, false)?;
+    native.reset()?;
+    native.decode_next_logits(prompt, 0)?;
+    let retained_rows = dense_next_token_rows(native, draft, base, true)?;
     let mut prefix = prompt.to_vec();
     for (index, (&token, next)) in draft.iter().zip(&step_rows).enumerate() {
         native.reset()?;
@@ -905,36 +897,81 @@ fn check_dense_next_token_references(
             ("batched_decode", &batch[index]),
             ("single_decode", sequential[index].as_slice()),
             ("fresh_prefix", fresh),
+            ("retained_snapshot", &retained_rows[index]),
         ] {
-            ensure!(
-                !next.is_empty() && other.len() == next.len(),
-                "next-token and {reference} vocabulary widths disagree at row {index}"
-            );
-            ensure!(
-                next.iter().chain(other).all(|value| value.is_finite()),
-                "nonfinite next-token or {reference} logits at row {index}"
-            );
-            let different = next
-                .iter()
-                .zip(other)
-                .filter(|(a, b)| a.to_bits() != b.to_bits())
-                .count();
-            let max_abs = next
-                .iter()
-                .zip(other)
-                .map(|(a, b)| (a - b).abs())
-                .fold(0.0f32, f32::max);
-            println!(
-                "{}",
-                serde_json::json!({
-                    "phase":"dense_next_token_control", "reference":reference,
-                    "position":base + index, "input_token":token, "vocab_logits":next.len(),
-                    "bitwise_differences":different, "max_abs":max_abs,
-                    "reference_argmax":verifier_argmax(other), "next_token_argmax":verifier_argmax(next)
-                })
-            );
+            report_dense_control(reference, base + index, token, other, next)?;
         }
+        report_dense_control(
+            "fresh_prefix_vs_retained",
+            base + index,
+            token,
+            fresh,
+            &retained_rows[index],
+        )?;
     }
+    Ok(())
+}
+
+#[cfg(feature = "staged-kv-tail-test-probe")]
+fn dense_next_token_rows(
+    native: &mut onnx_genai_engine::native_decode::NativeDecodeSession,
+    draft: &[u32],
+    base: usize,
+    retain_snapshot: bool,
+) -> anyhow::Result<Vec<onnx_genai_engine::LogitsRow>> {
+    draft
+        .iter()
+        .enumerate()
+        .map(|(index, token)| {
+            let snapshot = retain_snapshot
+                .then(|| native.snapshot_recurrent_state_public())
+                .transpose()?;
+            let mut rows = native.decode_next_logits(&[*token], base + index)?;
+            drop(snapshot);
+            ensure!(
+                rows.len() == 1 && native.current_len() == base + index + 1,
+                "next-token control returned the wrong row count or cursor at row {index}"
+            );
+            rows.pop().context("missing next-token control logits")
+        })
+        .collect()
+}
+
+#[cfg(feature = "staged-kv-tail-test-probe")]
+fn report_dense_control(
+    reference: &str,
+    position: usize,
+    token: u32,
+    other: &[f32],
+    next: &[f32],
+) -> anyhow::Result<()> {
+    ensure!(
+        !next.is_empty() && other.len() == next.len(),
+        "next-token and {reference} vocabulary widths disagree at position {position}"
+    );
+    ensure!(
+        next.iter().chain(other).all(|value| value.is_finite()),
+        "nonfinite next-token or {reference} logits at position {position}"
+    );
+    let different = next
+        .iter()
+        .zip(other)
+        .filter(|(a, b)| a.to_bits() != b.to_bits())
+        .count();
+    let max_abs = next
+        .iter()
+        .zip(other)
+        .map(|(a, b)| (a - b).abs())
+        .fold(0.0f32, f32::max);
+    println!(
+        "{}",
+        serde_json::json!({
+            "phase":"dense_next_token_control", "reference":reference,
+            "position":position, "input_token":token, "vocab_logits":next.len(),
+            "bitwise_differences":different, "max_abs":max_abs,
+            "reference_argmax":verifier_argmax(other), "next_token_argmax":verifier_argmax(next)
+        })
+    );
     Ok(())
 }
 
