@@ -709,11 +709,21 @@ mod tests {
         let error = engine
             .require_active_cuda_checkpoint_owner(source)
             .expect_err("dormant CUDA admission cannot reset or claim a different live owner");
-        assert!(error.to_string().contains(&format!("dormant session {source}")));
+        assert!(
+            error
+                .to_string()
+                .contains(&format!("dormant session {source}"))
+        );
         engine.require_active_cuda_checkpoint_owner(sibling)?;
         assert_eq!(engine.native_active_session, Some(sibling));
-        assert_eq!(engine.native_sessions[&source].commit_version, source_revision);
-        assert_eq!(engine.native_sessions[&sibling].commit_version, sibling_revision);
+        assert_eq!(
+            engine.native_sessions[&source].commit_version,
+            source_revision
+        );
+        assert_eq!(
+            engine.native_sessions[&sibling].commit_version,
+            sibling_revision
+        );
         assert_eq!(engine.native_access_counter, access_counter);
         assert_same_physical(&mut engine, &before)
     }
