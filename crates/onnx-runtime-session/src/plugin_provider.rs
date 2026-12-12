@@ -132,6 +132,17 @@ pub struct ExternalDeviceInvocation {
 }
 
 impl ExternalDeviceInvocation {
+    /// Acquire the input and synchronously read the completed output to Host.
+    ///
+    /// # Safety
+    /// The producer and caller must uphold the contract of [`Self::run`].
+    pub unsafe fn run_to_host(
+        &self,
+        producer: impl FnMut(usize) -> onnx_runtime_ep_api::Result<usize> + 'static,
+    ) -> crate::Result<Vec<u8>> {
+        Ok(unsafe { self.kernel.execute_external_to_host(Box::new(producer)) }?)
+    }
+
     /// Acquire the input on the invocation stream and return its completed resident output.
     /// Call without holding a Session mutex or another lock the producer may reenter.
     ///
@@ -1733,7 +1744,11 @@ mod domain_tests {
         };
         let (mut session, provider) = build_session(weighted, "initializer").unwrap();
         assert_eq!(session.device_id(), DeviceId::cpu());
-        assert!(provider.prepare_external_device_invocation(&session, "x").is_err());
+        assert!(
+            provider
+                .prepare_external_device_invocation(&session, "x")
+                .is_err()
+        );
         let x = crate::Tensor::from_f32(&[1], &[5.]).unwrap();
         let y = crate::Tensor::from_f32(&[1], &[2.]).unwrap();
         let outputs = session.run(&[("x", &x), ("y", &y)]).unwrap();
@@ -1745,23 +1760,42 @@ mod domain_tests {
         let session = Arc::new(std::sync::Mutex::new(session));
         let plan = {
             let locked = session.lock().unwrap();
-            assert!(provider.prepare_external_device_invocation(&locked, "missing").is_err());
+            assert!(
+                provider
+                    .prepare_external_device_invocation(&locked, "missing")
+                    .is_err()
+            );
             assert!(
                 resident_provider()
                     .prepare_external_device_invocation(&locked, "x")
-                    .err().unwrap().to_string().contains("different provider instance")
+                    .err()
+                    .unwrap()
+                    .to_string()
+                    .contains("different provider instance")
             );
-            provider.prepare_external_device_invocation(&locked, "x").unwrap()
+            provider
+                .prepare_external_device_invocation(&locked, "x")
+                .unwrap()
         };
         let payload = Box::new([5.0_f32, 2.0]);
         unsafe {
             plan.run(move |stream| {
                 assert_ne!(stream, 0);
-                assert!(session.try_lock().is_ok(), "producer must run outside the Session lock");
+                assert!(
+                    session.try_lock().is_ok(),
+                    "producer must run outside the Session lock"
+                );
                 Ok(payload.as_ptr() as usize)
             })
         }
         .unwrap();
+
+        let payload = Box::new([5.0_f32, 2.0]);
+        let bytes = unsafe { plan.run_to_host(move |_| Ok(payload.as_ptr() as usize)) }.unwrap();
+        assert_eq!(
+            bytes,
+            [6.0_f32.to_ne_bytes(), 2.0_f32.to_ne_bytes()].concat()
+        );
 
         let error = build_session(valid, "partial").err().unwrap().to_string();
         assert!(

@@ -1437,6 +1437,27 @@ pub(super) fn execute_external_to_device(
     .map(|mut outputs| resident_output(outputs.pop().expect("one compiled output")))
 }
 
+pub(super) fn execute_external_to_host(
+    shared: &Arc<PluginKernelShared>,
+    contract: &Partition,
+    producer: Box<dyn FnMut(usize) -> Result<usize>>,
+) -> Result<Vec<u8>> {
+    let spec = &contract.outputs[0];
+    let staging = spec.value(HostOrtValueStorage::Staging(HostStaging::new(spec)?))?;
+    let mut values = submit(
+        shared,
+        contract,
+        vec![SubmissionInput::External(producer)],
+        SubmissionCompletion::Selective(vec![(0, staging)]),
+        |_| Ok(()),
+    )?;
+    let HostOrtValueStorage::Staging(bytes) = values.pop().expect("one checked output").storage
+    else {
+        unreachable!("selected Host output");
+    };
+    Ok(unsafe { std::slice::from_raw_parts(bytes.ptr(), bytes.len()) }.to_vec())
+}
+
 pub(super) fn execute(
     shared: &Arc<PluginKernelShared>,
     contract: &Partition,

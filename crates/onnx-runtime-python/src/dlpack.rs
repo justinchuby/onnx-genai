@@ -617,6 +617,13 @@ enum ImportPlan {
 /// the capsule, builds the guard) only for `Commit`. The device-mapping decision
 /// is pure logic ([`dldevice_to_nxrt`]) and is unit-tested on CPU.
 fn plan_import(view: &onnx_runtime_dlpack::BorrowedDlpack<'_>) -> PyResult<ImportPlan> {
+    plan_import_for(view, cfg!(feature = "cuda"))
+}
+
+fn plan_import_for(
+    view: &onnx_runtime_dlpack::BorrowedDlpack<'_>,
+    cuda_available: bool,
+) -> PyResult<ImportPlan> {
     // Device is re-checked here defensively; the caller already gated on
     // `__dlpack_device__`, but the capsule's own device is authoritative.
     let device = match dldevice_to_nxrt(view.device.device_type, view.device.device_id) {
@@ -627,7 +634,7 @@ fn plan_import(view: &onnx_runtime_dlpack::BorrowedDlpack<'_>) -> PyResult<Impor
     // device allocator and to actually run on the device. Builds without the
     // `cuda` feature (e.g. this offline CPU dev machine) fall back to the copy
     // path so the default build never depends on a CUDA toolkit.
-    if device.device_type == DeviceType::Cuda && !cfg!(feature = "cuda") {
+    if device.device_type == DeviceType::Cuda && !cuda_available {
         return Ok(ImportPlan::Fallback);
     }
     // Unsupported dtype → defer to the copy path, which raises a `TypeError`
@@ -675,9 +682,13 @@ fn plan_import(view: &onnx_runtime_dlpack::BorrowedDlpack<'_>) -> PyResult<Impor
         None => return Ok(ImportPlan::Fallback),
     };
     // Fold the byte offset into the base pointer so nxrt sees element origin 0.
-    // SAFETY: the producer guarantees `data + byte_offset` is the first element
-    // of a `len`-byte allocation; we only compute the address (no deref).
-    let data = unsafe { (view.data as *mut u8).add(view.byte_offset as usize) as *mut c_void };
+    let Some(address) = usize::try_from(view.byte_offset)
+        .ok()
+        .and_then(|offset| (view.data as usize).checked_add(offset))
+    else {
+        return Ok(ImportPlan::Fallback);
+    };
+    let data = view.data.with_addr(address);
 
     // A truthful, power-of-two alignment we can guarantee: the element size
     // (1/2/4/8 for every supported dtype). Underclaiming is always sound.
@@ -702,6 +713,108 @@ fn plan_import(view: &onnx_runtime_dlpack::BorrowedDlpack<'_>) -> PyResult<Impor
         len,
         align,
     })
+}
+
+pub(crate) fn scoped_cuda_producer(
+    producer: Py<PyAny>,
+    ordinal: u32,
+    expected_dtype: DataType,
+    expected_shape: Vec<usize>,
+) -> impl FnMut(usize) -> onnx_runtime_ep_api::Result<usize> {
+    struct Retention {
+        owner: Option<GilDlpackVersionedGuard>,
+        capsule: Option<Py<PyAny>>,
+        producer: Py<PyAny>,
+    }
+    let mut retention = Retention {
+        owner: None,
+        capsule: None,
+        producer,
+    };
+    move |stream| {
+        let retention = &mut retention;
+        Python::attach(|py| {
+            let acquired = (|| -> PyResult<usize> {
+                if retention.capsule.is_some() {
+                    return Err(PyBufferError::new_err(
+                        "DLPack producer may only be acquired once",
+                    ));
+                }
+                let args = pyo3::types::PyDict::new(py);
+                args.set_item("stream", stream)?;
+                args.set_item("max_version", (1, 0))?;
+                retention.capsule = Some(
+                    retention
+                        .producer
+                        .bind(py)
+                        .call_method("__dlpack__", (), Some(&args))?
+                        .unbind(),
+                );
+                let raw = retention
+                    .capsule
+                    .as_ref()
+                    .expect("retained capsule")
+                    .as_ptr();
+                let managed = unsafe {
+                    if ffi::PyCapsule_IsValid(raw, DLTENSOR_VERSIONED.as_ptr()) != 1 {
+                        return Err(PyBufferError::new_err(
+                            "trusted CUDA inference requires a fresh DLPack v1 capsule",
+                        ));
+                    }
+                    ffi::PyCapsule_GetPointer(raw, DLTENSOR_VERSIONED.as_ptr())
+                        .cast::<onnx_runtime_dlpack::DLManagedTensorVersioned>()
+                };
+                if managed.is_null() {
+                    return Err(PyErr::fetch(py));
+                }
+                let tensor = unsafe { &*managed };
+                if tensor.version.major != 1
+                    || tensor.version.minor != 0
+                    || usize::try_from(tensor.dl_tensor.ndim).ok() != Some(expected_shape.len())
+                    || (!expected_shape.is_empty() && tensor.dl_tensor.shape.is_null())
+                {
+                    return Err(PyBufferError::new_err(
+                        "DLPack version or rank does not match the trusted inference input",
+                    ));
+                }
+                let view = unsafe { onnx_runtime_dlpack::borrowed_view_versioned(managed) };
+                let ImportPlan::Commit {
+                    device,
+                    dtype,
+                    shape,
+                    data,
+                    ..
+                } = plan_import_for(&view, true)?
+                else {
+                    return Err(PyBufferError::new_err(
+                        "trusted CUDA inference requires aligned, dense, nonempty DLPack storage",
+                    ));
+                };
+                if device != DeviceId::cuda(ordinal)
+                    || dtype != expected_dtype
+                    || shape != expected_shape
+                {
+                    return Err(PyBufferError::new_err(format!(
+                        "DLPack input {device:?} {dtype:?} {shape:?} does not match CUDA:{ordinal} {expected_dtype:?} {expected_shape:?}"
+                    )));
+                }
+                if unsafe { ffi::PyCapsule_SetName(raw, USED_DLTENSOR_VERSIONED.as_ptr()) } != 0 {
+                    return Err(PyErr::fetch(py));
+                }
+                retention.owner = Some(GilDlpackVersionedGuard {
+                    owner: unsafe {
+                        onnx_runtime_dlpack::ManagedTensorVersionedOwner::new(managed)
+                    },
+                });
+                Ok(data as usize)
+            })();
+            acquired.map_err(|error| {
+                onnx_runtime_ep_api::EpError::KernelFailed(format!(
+                    "CUDA DLPack acquisition failed: {error}"
+                ))
+            })
+        })
+    }
 }
 
 /// Resolve the [`ExecutionProvider`] a zero-copy imported tensor should carry as
@@ -1041,6 +1154,93 @@ mod device_mapping_tests {
         }
     }
 
+    #[test]
+    fn scoped_cuda_capsule_retains_success_and_rejection_until_retirement() {
+        use super::*;
+        use onnx_runtime_dlpack as dl;
+        use std::sync::{
+            Arc,
+            atomic::{AtomicUsize, Ordering},
+        };
+
+        struct Allocation {
+            value: f32,
+            drops: Arc<AtomicUsize>,
+        }
+        impl Drop for Allocation {
+            fn drop(&mut self) {
+                self.drops.fetch_add(1, Ordering::Relaxed);
+            }
+        }
+        Python::initialize();
+        Python::attach(|py| {
+            for expected in [vec![1], vec![2]] {
+                let drops = Arc::new(AtomicUsize::new(0));
+                let mut allocation = Box::new(Allocation {
+                    value: 5.0,
+                    drops: drops.clone(),
+                });
+                let address = std::ptr::from_mut(&mut allocation.value).cast();
+                let managed = unsafe {
+                    dl::export_versioned(
+                        allocation,
+                        address,
+                        dl::DLDevice {
+                            device_type: dl::DL_CUDA,
+                            device_id: 0,
+                        },
+                        dl::DLDataType {
+                            code: dl::DL_FLOAT,
+                            bits: 32,
+                            lanes: 1,
+                        },
+                        vec![1],
+                        vec![],
+                        0,
+                        true,
+                    )
+                };
+                let capsule = unsafe {
+                    Bound::from_owned_ptr(
+                        py,
+                        ffi::PyCapsule_New(
+                            managed.cast(),
+                            DLTENSOR_VERSIONED.as_ptr(),
+                            Some(dlpack_versioned_capsule_destructor),
+                        ),
+                    )
+                };
+                let producer = PyModule::from_code(
+                        py,
+                        c"def __dlpack__(*, stream, max_version):\n assert stream == 1234 and max_version == (1, 0)\n return globals().pop('capsule')\n",
+                        c"synthetic_producer.py",
+                        c"synthetic_producer",
+                    ).unwrap();
+                producer.setattr("capsule", capsule).unwrap();
+                let accepted = expected == [1];
+                let mut acquire = scoped_cuda_producer(
+                    producer.into_any().unbind(),
+                    0,
+                    DataType::Float32,
+                    expected,
+                );
+                let result = acquire(1234);
+                if accepted {
+                    assert_eq!(result.unwrap(), address as usize);
+                } else {
+                    assert!(
+                        result
+                            .unwrap_err()
+                            .to_string()
+                            .contains("does not match CUDA:0")
+                    );
+                }
+                assert_eq!(drops.load(Ordering::Relaxed), 0);
+                drop(acquire);
+                assert_eq!(drops.load(Ordering::Relaxed), 1);
+            }
+        });
+    }
     #[test]
     fn nxrt_cuda_maps_to_kdlcuda_with_ordinal() {
         for ord in [0u32, 1, 7] {
