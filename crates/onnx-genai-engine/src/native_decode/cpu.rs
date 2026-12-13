@@ -551,10 +551,11 @@ impl DecodeCpuKvState {
     }
 
     /// Build persistent CPU KV bindings, or `Ok(None)` when the model is not
-    /// eligible for the in-place path (any KV input that is not rank-4 f32 with a
-    /// static head geometry, e.g. an f16 cache). `present_to_past` must contain
-    /// only growable attention KV pairs — recurrent state pairs are handled by
-    /// the host copy path and their presence disables this fast path upstream.
+    /// eligible for the in-place path (any KV input that is not rank-4 f32 with
+    /// matching present/past dtypes and static head geometry). `present_to_past`
+    /// must contain only growable attention KV pairs — recurrent state pairs are
+    /// handled by the host copy path and their presence disables this fast path
+    /// upstream.
     pub(crate) fn new(
         session: &mut InferenceSession,
         present_to_past: &HashMap<String, String>,
@@ -564,15 +565,26 @@ impl DecodeCpuKvState {
         // Optional in-place eligibility reads the declared inventory without
         // allocating or consuming capacity for a profile that cannot be used.
         if !all_pasts_consumed_by_gqa(session.graph(), present_to_past.values()) {
+            tracing::debug!(
+                kv_pairs = present_to_past.len(),
+                "declining native CPU in-place KV cache: not all past KV inputs feed GroupQueryAttention"
+            );
             return Ok(None);
         }
-        for past in present_to_past.values() {
-            let meta = session
+        for (present, past) in present_to_past {
+            let past_meta = session
                 .inputs()
                 .iter()
                 .find(|meta| &meta.name == past)
                 .with_context(|| format!("missing native KV input metadata for '{past}'"))?;
-            if CpuKvBindingGeometry::resolve(meta, max_len).is_none() {
+            let present_meta = session.outputs().iter().find(|meta| &meta.name == present);
+            if let Err(reason) = CpuKvBindingGeometry::resolve(past_meta, present_meta, max_len) {
+                tracing::debug!(
+                    past = %past,
+                    present = %present,
+                    reason = %reason,
+                    "declining native CPU in-place KV cache"
+                );
                 return Ok(None);
             }
         }
@@ -600,13 +612,14 @@ impl DecodeCpuKvState {
         let mut bound_pairs = Vec::with_capacity(pairs.len());
         let mut bindings = Vec::with_capacity(pairs.len());
         for (present, past) in pairs {
-            let meta = session
+            let past_meta = session
                 .inputs()
                 .iter()
                 .find(|meta| meta.name == past)
                 .with_context(|| format!("missing native KV input metadata for '{past}'"))?;
-            let geometry = CpuKvBindingGeometry::resolve(meta, max_len)
-                .context("validated CPU KV geometry changed during binding construction; retain immutable graph I/O metadata")?;
+            let present_meta = session.outputs().iter().find(|meta| meta.name == present);
+            let geometry = CpuKvBindingGeometry::resolve(past_meta, present_meta, max_len)
+                .map_err(|reason| anyhow::anyhow!("validated CPU KV geometry changed during binding construction ({reason}); retain immutable graph I/O metadata"))?;
             let mut descriptor = admit_cpu_metadata(
                 metadata_scope,
                 binding_metadata_bound(&past, &present, geometry.physical.len())?,
@@ -617,7 +630,7 @@ impl DecodeCpuKvState {
             let binding = session.allocate_device_binding(
                 past.clone(),
                 Some(present.clone()),
-                meta.dtype,
+                past_meta.dtype,
                 physical_shape,
                 logical_shape,
             )?;
@@ -889,16 +902,38 @@ pub(crate) fn all_pasts_consumed_by_gqa<'a>(
 
 /// Resolved geometry of the CPU kernel's explicit rank-4 f32 in-place profile.
 /// This stack value owns no allocation and can be computed before admission.
-struct CpuKvBindingGeometry {
+pub(super) struct CpuKvBindingGeometry {
     physical: [usize; 4],
 }
 impl CpuKvBindingGeometry {
-    fn resolve(meta: &onnx_runtime_session::IoMeta, max_len: usize) -> Option<Self> {
-        if meta.dtype != DataType::Float32 || meta.shape.len() != 4 {
-            return None;
+    pub(super) fn resolve(
+        past: &onnx_runtime_session::IoMeta,
+        present: Option<&onnx_runtime_session::IoMeta>,
+        max_len: usize,
+    ) -> Result<Self, String> {
+        if past.dtype != DataType::Float32 {
+            return Err(format!(
+                "unsupported KV dtype {:?} (CPU in-place binding currently supports Float32)",
+                past.dtype
+            ));
+        }
+        let Some(present) = present else {
+            return Err("paired present KV output metadata is missing".to_string());
+        };
+        if present.dtype != past.dtype {
+            return Err(format!(
+                "present KV dtype {:?} does not match past KV dtype {:?}",
+                present.dtype, past.dtype
+            ));
+        }
+        if past.shape.len() != 4 {
+            return Err(format!(
+                "expected rank-4 KV shape [B, H, S, D], got rank {}",
+                past.shape.len()
+            ));
         }
         let mut physical = [0; 4];
-        for (axis, dim) in meta.shape.iter().copied().enumerate() {
+        for (axis, dim) in past.shape.iter().copied().enumerate() {
             physical[axis] = match axis {
                 0 => 1,
                 2 => max_len,
@@ -906,12 +941,14 @@ impl CpuKvBindingGeometry {
                     if let Dim::Static(value) = dim {
                         value
                     } else {
-                        return None;
+                        return Err(format!(
+                            "KV axis {axis} is dynamic ({dim:?}); in-place binding requires static head geometry"
+                        ));
                     }
                 }
             };
         }
-        Some(Self { physical })
+        Ok(Self { physical })
     }
 }
 

@@ -4653,6 +4653,61 @@ fn decode_cpu_kv_state_declines_non_gqa_model() {
 }
 
 #[test]
+fn cpu_kv_binding_geometry_reports_actionable_decline_reasons() {
+    use cpu::CpuKvBindingGeometry;
+    use onnx_runtime_session::IoMeta;
+
+    let make_meta = |name: &str, dtype: DataType, shape: Vec<Dim>| IoMeta {
+        name: name.to_string(),
+        dtype,
+        shape,
+    };
+    let rank4_static = vec![
+        Dim::Static(1),
+        Dim::Static(4),
+        Dim::Symbolic(onnx_runtime_ir::SymbolId(0)),
+        Dim::Static(64),
+    ];
+
+    let f32_past = make_meta("past.0.key", DataType::Float32, rank4_static.clone());
+    let f32_present = make_meta("present.0.key", DataType::Float32, rank4_static.clone());
+    assert!(CpuKvBindingGeometry::resolve(&f32_past, Some(&f32_present), 128).is_ok());
+
+    // Mixed encodings must be declined with a clear reason.
+    let f16_present = make_meta("present.0.key", DataType::Float16, rank4_static.clone());
+    let mixed_err = CpuKvBindingGeometry::resolve(&f32_past, Some(&f16_present), 128)
+        .err()
+        .expect("mixed f32/f16 must be declined");
+    assert!(mixed_err.contains("does not match"), "{mixed_err}");
+
+    // Unsupported dtype must explain why.
+    for dtype in [DataType::Float16, DataType::BFloat16, DataType::Int8] {
+        let past = make_meta("past.0.key", dtype, rank4_static.clone());
+        let present = make_meta("present.0.key", dtype, rank4_static.clone());
+        let dtype_err = CpuKvBindingGeometry::resolve(&past, Some(&present), 128)
+            .err()
+            .expect("non-f32 must be declined");
+        assert!(dtype_err.contains("unsupported KV dtype"), "{dtype_err}");
+    }
+
+    // Dynamic head dim must explain which axis failed.
+    let dyn_head = make_meta(
+        "past.0.key",
+        DataType::Float32,
+        vec![
+            Dim::Static(1),
+            Dim::Static(4),
+            Dim::Symbolic(onnx_runtime_ir::SymbolId(0)),
+            Dim::Symbolic(onnx_runtime_ir::SymbolId(1)),
+        ],
+    );
+    let dyn_err = CpuKvBindingGeometry::resolve(&dyn_head, Some(&dyn_head), 128)
+        .err()
+        .expect("dynamic head_dim must be declined");
+    assert!(dyn_err.contains("axis 3"), "{dyn_err}");
+}
+
+#[test]
 fn tiny_decoder_matches_across_inplace_env_toggle() {
     // The Concat model falls back to the copy path regardless of the opt-in
     // env var, so greedy decoding is identical whether the flag is on or off

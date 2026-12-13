@@ -395,7 +395,7 @@ fn build_from_bytes_with_weights(
 
     validate_ir(&graph)?;
     validate_loaded_model(&graph)?;
-    prepare_graph_for_execution(&mut graph)?;
+    prepare_graph_for_execution_without_infer(&mut graph)?;
     infer_shapes(&mut graph)?;
     // Serialized graphs can omit intermediate value types until inference.
     validate_topk_nodes(&graph)?;
@@ -413,6 +413,13 @@ fn build_from_bytes_with_weights(
 /// present output; absent trailing outputs do not require kernel buffers.
 /// Newly introduced scratch metadata is inferred, never copied from another slot.
 pub fn prepare_graph_for_execution(graph: &mut Graph) -> Result<(), LoaderError> {
+    if prepare_graph_for_execution_without_infer(graph)? {
+        infer_shapes(graph)?;
+    }
+    Ok(())
+}
+
+fn prepare_graph_for_execution_without_infer(graph: &mut Graph) -> Result<bool, LoaderError> {
     fn lower(graph: &mut Graph) -> Result<bool, LoaderError> {
         let mut changed = false;
         if graph.ir_version.is_some_and(|version| version < 4) {
@@ -486,10 +493,7 @@ pub fn prepare_graph_for_execution(graph: &mut Graph) -> Result<(), LoaderError>
     }
 
     validate_einsum_nodes_with_policy(graph, EinsumValidationPolicy::NativeRuntime)?;
-    if lower(graph)? {
-        infer_shapes(graph)?;
-    }
-    Ok(())
+    lower(graph)
 }
 
 fn build_source_ir_from_bytes_with_weights(
