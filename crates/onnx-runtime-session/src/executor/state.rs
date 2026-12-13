@@ -669,8 +669,13 @@ pub(crate) struct Executor {
     /// Persistent run metadata reused by device-bound eager execution.
     pub(super) scratch_external_bindings: ExternalBindings<'static>,
     pub(super) scratch_resolved_shapes: FastMap<ValueId, Vec<usize>>,
-    /// Stable value traversal order prepared once with the executor.
-    pub(super) all_value_ids: Vec<ValueId>,
+    /// Non-immutable-initializer, non-container value traversal order prepared
+    /// once with the executor for per-run buffer sizing.
+    pub(super) buffer_candidate_ids: Vec<ValueId>,
+    /// Precomputed `(original_ptr, original_len, ExternalMmapRegion)` for
+    /// immutable external-mmap initializers so hot-path input binding verifies
+    /// borrowed provenance in O(1) without hashing shard paths.
+    pub(super) immutable_mmap_provenance: FastMap<ValueId, (usize, usize, ExternalMmapRegion)>,
     /// F5 Stage 1 — master switch for the steady-state decode-plan memo. Default
     /// ON; disabled by `ONNX_GENAI_DECODE_MEMO=0`. Consulted on the top-level CPU
     /// eager decode path — including the normal persistent-KV-binding case.
@@ -2276,8 +2281,8 @@ pub(super) struct ExternalBindings<'input> {
     pub(super) host_inputs: &'input [(&'input str, crate::HostTensorRef<'input>)],
     pub(super) parent_sources: Option<&'input ExternalBindings<'input>>,
     pub(super) lifetime: RunBindingLifetime,
-    pub(super) inputs: HashMap<ValueId, ExternalValue>,
-    pub(super) outputs: HashMap<ValueId, ExternalValue>,
+    pub(super) inputs: FastMap<ValueId, ExternalValue>,
+    pub(super) outputs: FastMap<ValueId, ExternalValue>,
     pub(super) compact_tail_full_shapes: HashMap<ValueId, [usize; 4]>,
 }
 

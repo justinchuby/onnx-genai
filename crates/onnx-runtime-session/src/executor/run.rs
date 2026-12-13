@@ -717,13 +717,17 @@ impl Executor {
         resolved: &FastMap<ValueId, Vec<usize>>,
         stage2_excluded: Option<&HashSet<ValueId>>,
     ) -> Result<()> {
-        let mut external_values: SmallVec<[ValueId; 16]> = SmallVec::new();
-        for &vid in external.inputs.keys().chain(external.outputs.keys()) {
-            if !external_values.contains(&vid) {
-                external_values.push(vid);
+        for &vid in external.inputs.keys() {
+            if let Some(old) = self.buffers.remove(&vid) {
+                self.ep.deallocate(old)?;
             }
+            self.shared_buffers.remove(&vid);
+            self.buffer_shapes.remove(&vid);
         }
-        for &vid in &external_values {
+        for &vid in external.outputs.keys() {
+            if external.inputs.contains_key(&vid) {
+                continue;
+            }
             // A producer-less value bound only as an external *output* (a bare
             // initializer, or a value `ConstantFolding` collapsed to one
             // because it has no *node* consumer — only being a graph output
@@ -743,11 +747,10 @@ impl Executor {
             // this guard either way — `collect_run_outputs`'s seed-copy below
             // simply no-ops for it, same as before this fix, rather than
             // regressing anything.
-            if !external.inputs.contains_key(&vid)
-                && self
-                    .graph
-                    .try_value(vid)
-                    .is_some_and(|value| value.producer.is_none())
+            if self
+                .graph
+                .try_value(vid)
+                .is_some_and(|value| value.producer.is_none())
             {
                 continue;
             }
@@ -764,12 +767,16 @@ impl Executor {
                 // invariant partition (variant/JIT/external) — the invariant
                 // buffers are reused untouched from the rebuild step.
                 Some(invariant) => {
-                    let mut excluded = external_values.iter().copied().collect::<HashSet<_>>();
-                    excluded.extend(invariant.iter().copied());
-                    self.size_buffers_excluding(resolved, &excluded)?;
+                    self.size_buffers_filtered(resolved, |vid| {
+                        external.inputs.contains_key(&vid)
+                            || external.outputs.contains_key(&vid)
+                            || invariant.contains(&vid)
+                    })?;
                 }
                 None => {
-                    self.size_buffers_excluding_slice(resolved, &external_values)?;
+                    self.size_buffers_filtered(resolved, |vid| {
+                        external.inputs.contains_key(&vid) || external.outputs.contains_key(&vid)
+                    })?;
                 }
             }
         }

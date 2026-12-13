@@ -273,7 +273,7 @@ fn nested_borrowed_capture_preserves_parent_source_and_plain_host_copy_has_none(
     };
     let parent = ExternalBindings {
         host_inputs: &inputs,
-        inputs: HashMap::from([(values[0], metadata.clone())]),
+        inputs: FastMap::from_iter([(values[0], metadata.clone())]),
         ..Default::default()
     };
     let child_value = ValueId(77);
@@ -281,7 +281,7 @@ fn nested_borrowed_capture_preserves_parent_source_and_plain_host_copy_has_none(
     captured.backing_source = Some(RunBackingSource::ParentValue(values[0]));
     let child = ExternalBindings {
         parent_sources: Some(&parent),
-        inputs: HashMap::from([(child_value, captured)]),
+        inputs: FastMap::from_iter([(child_value, captured)]),
         ..Default::default()
     };
     let grandchild_value = ValueId(89);
@@ -289,7 +289,7 @@ fn nested_borrowed_capture_preserves_parent_source_and_plain_host_copy_has_none(
     captured_again.backing_source = Some(RunBackingSource::ParentValue(child_value));
     let grandchild = ExternalBindings {
         parent_sources: Some(&child),
-        inputs: HashMap::from([(grandchild_value, captured_again)]),
+        inputs: FastMap::from_iter([(grandchild_value, captured_again)]),
         ..Default::default()
     };
     assert_eq!(
@@ -304,7 +304,7 @@ fn nested_borrowed_capture_preserves_parent_source_and_plain_host_copy_has_none(
     let copied_inputs = [("state", copied)];
     let copy_scope = ExternalBindings {
         host_inputs: &copied_inputs,
-        inputs: HashMap::from([(values[0], metadata)]),
+        inputs: FastMap::from_iter([(values[0], metadata)]),
         ..Default::default()
     };
     assert!(copy_scope.input_backing(values[0]).is_none());
