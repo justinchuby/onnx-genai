@@ -170,6 +170,7 @@ pub(super) fn match_conditioned_ngram_gate(
 
     for (&conv_fid, conv_rms) in flat_norms {
         if claimed.contains(&conv_fid)
+            || conv_rms.tokens != 1
             || conv_rms.streams != 4
             || conv_rms.width % 4 != 0
             || conv_rms.width > 2048
@@ -879,7 +880,8 @@ pub(super) fn match_residual_add_rms(
     let mut claimed_outer: HashSet<NodeId> = HashSet::new();
 
     for (&flat_id, fusion) in flat_norms {
-        if fusion.streams != 4 || fusion.width % 4 != 0 || fusion.width > 2048 {
+        if fusion.tokens != 1 || fusion.streams != 4 || fusion.width % 4 != 0 || fusion.width > 2048
+        {
             continue;
         }
         let sum_out = fusion.input;

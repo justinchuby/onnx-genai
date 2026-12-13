@@ -2513,11 +2513,112 @@ fn compile_graph(
             );
         }
     }
+    let mut token_major_convs: HashMap<NodeId, (ValueId, ValueId)> = HashMap::new();
+    for node in graph.nodes.values() {
+        let opset = graph.effective_opset(node).unwrap_or(0);
+        if skipped_views.contains(&node.id)
+            || !crate::causal_conv::matches(node, opset)
+            || !node.overload.is_empty()
+            || node.has_runtime_artifact()
+        {
+            continue;
+        }
+        let Ok(spec) = crate::causal_conv::Spec::parse(node, opset) else {
+            continue;
+        };
+        if node
+            .input_values()
+            .chain(node.output_values())
+            .any(|id| graph.value(id).dtype != DataType::Float32)
+        {
+            continue;
+        }
+        let (Some(Some(x_id)), Some(Some(w_id)), Some(Some(y_id))) = (
+            node.inputs.first(),
+            node.inputs.get(1),
+            node.outputs.first(),
+        ) else {
+            continue;
+        };
+        let Ok(x_shape) = logical_shape(graph, *x_id) else {
+            continue;
+        };
+        let Ok(w_shape) = logical_shape(graph, *w_id) else {
+            continue;
+        };
+        let ([1, channels, length], [wc, 1, 4]) = (x_shape.as_slice(), w_shape.as_slice()) else {
+            continue;
+        };
+        if *wc != *channels
+            || *length < 2
+            || *channels % 4 != 0
+            || !spec.supports_single_token_prefix(4)
+            || spec
+                .geometry(
+                    &x_shape,
+                    &w_shape,
+                    None,
+                    node.inputs
+                        .get(3)
+                        .and_then(|s| s.and_then(|id| logical_shape(graph, id).ok()))
+                        .as_deref(),
+                )
+                .ok()
+                .is_none_or(|[b, _, _, k, h, d]| b != 1 || k != 4 || h != 3 || d != 1)
+        {
+            continue;
+        }
+        if graph.outputs.contains(x_id)
+            || graph.outputs.contains(y_id)
+            || graph.uses(*x_id).as_slice() != [(node.id, 0)]
+        {
+            continue;
+        }
+        let Some(in_tid) = graph.value(*x_id).producer else {
+            continue;
+        };
+        let y_uses = graph.uses(*y_id);
+        let &[(out_tid, 0)] = y_uses.as_slice() else {
+            continue;
+        };
+        if skipped_views.contains(&in_tid) || skipped_views.contains(&out_tid) {
+            continue;
+        }
+        let in_t = graph.node(in_tid);
+        let out_t = graph.node(out_tid);
+        let is_perm_021 = |n: &Node| {
+            n.is_default_domain()
+                && n.op_type == "Transpose"
+                && n.overload.is_empty()
+                && !n.has_runtime_artifact()
+                && n.attributes.len() == 1
+                && n.attr("perm").and_then(|a| a.as_ints()) == Some(&[0, 2, 1])
+        };
+        if !is_perm_021(in_t) || !is_perm_021(out_t) {
+            continue;
+        }
+        let ([Some(src_val)], [Some(out_val)]) = (in_t.inputs.as_slice(), out_t.outputs.as_slice())
+        else {
+            continue;
+        };
+        let expected_tm = [1, *length, *channels];
+        if logical_shape(graph, *src_val).ok().as_deref() != Some(expected_tm.as_slice())
+            || logical_shape(graph, *out_val).ok().as_deref() != Some(expected_tm.as_slice())
+        {
+            continue;
+        }
+        skipped_views.insert(in_tid);
+        skipped_views.insert(out_tid);
+        token_major_convs.insert(node.id, (*src_val, *out_val));
+    }
+
     let mut flat_norms = HashMap::new();
     let mut fused_wb_rms: HashMap<NodeId, FlatStreamRms> = HashMap::new();
     if subgroup && builder.supports_x_workgroup(32)? {
+        let supports_128 = builder.supports_x_workgroup(128)?;
         for node in graph.nodes.values() {
             if let Some(fusion) = match_flat_stream_rms(graph, node)
+                && (fusion.tokens == 1 || supports_128)
                 && !skipped_views.contains(&node.id)
                 && !skipped_views.contains(&fusion.norm)
             {
@@ -2529,8 +2630,8 @@ fn compile_graph(
             }
         }
         // Fuse `DriftStreamWriteback` with an immediately following `flat_grouped_rms`
-        // consuming its updated 4-stream residual (`[1, 1, 1, 4 * width]`, `width <= 2048`).
-        if builder.supports_x_workgroup(128)? {
+        // consuming its updated 4-stream residual (`[1, 1, tokens, 4 * width]`, `width <= 2048`).
+        if supports_128 {
             let order_pos: HashMap<NodeId, usize> = order
                 .iter()
                 .enumerate()
@@ -2561,7 +2662,7 @@ fn compile_graph(
                 let Ok(wb_tensor) = tensor(graph, fusion.input) else {
                     continue;
                 };
-                if wb_tensor.shape() != [1, 1, 1, fusion.streams * fusion.width] {
+                if wb_tensor.shape() != [1, 1, fusion.tokens, fusion.streams * fusion.width] {
                     continue;
                 }
                 let Ok(norm_tensor) = tensor(graph, fusion.output) else {
@@ -3434,6 +3535,7 @@ MAIN_FUNCTION($0) {{
                 &mut builder,
                 &input,
                 &scale,
+                fusion.tokens,
                 fusion.streams,
                 fusion.width,
                 subgroup,
@@ -3844,6 +3946,56 @@ MAIN_FUNCTION($0) {{
                     node,
                     "whole-graph convolution requires FP32 ports",
                 ));
+            }
+            if let Some((src_val, out_val)) = token_major_convs.remove(&id) {
+                let src = bind_value(graph, &mut builder, &mut values, src_val)?;
+                let weight = bind_value(
+                    graph,
+                    &mut builder,
+                    &mut values,
+                    node.inputs[1].expect("conv weight"),
+                )?;
+                let bias = node
+                    .inputs
+                    .get(2)
+                    .copied()
+                    .flatten()
+                    .map(|vid| bind_value(graph, &mut builder, &mut values, vid))
+                    .transpose()?;
+                let past = node
+                    .inputs
+                    .get(3)
+                    .copied()
+                    .flatten()
+                    .map(|vid| bind_value(graph, &mut builder, &mut values, vid))
+                    .transpose()?;
+                let shapes = node
+                    .inputs
+                    .iter()
+                    .map(|slot| {
+                        slot.map(|vid| logical_shape(graph, vid))
+                            .transpose()
+                            .map(Option::unwrap_or_default)
+                    })
+                    .collect::<Result<Vec<_>>>()?;
+                let mut results = spec
+                    .emit_graph_token_major(
+                        &mut builder,
+                        &src,
+                        &weight,
+                        bias.as_ref(),
+                        past.as_ref(),
+                        &shapes,
+                    )
+                    .map_err(|error| unsupported(node, error))?
+                    .into_iter();
+                values.insert(out_val, results.next().expect("token-major conv output"));
+                if let Some(Some(present_id)) = node.outputs.get(1)
+                    && let Some(present_val) = results.next()
+                {
+                    values.insert(*present_id, present_val);
+                }
+                continue;
             }
             let prefix = conv_prefixes.remove(&id);
             let inputs = node
@@ -5960,6 +6112,7 @@ pub(super) struct FlatStreamRms {
     pub(super) output: ValueId,
     pub(super) norm: NodeId,
     pub(super) private_input_view: Option<NodeId>,
+    pub(super) tokens: i32,
     pub(super) streams: i32,
     pub(super) width: i32,
 }
@@ -6016,15 +6169,16 @@ fn match_flat_stream_rms(graph: &Graph, flatten: &Node) -> Option<FlatStreamRms>
     {
         return None;
     }
-    let [1, 1, streams, width] = tensor(graph, *expanded).ok()?.shape() else {
+    let [1, tokens, streams, width] = tensor(graph, *expanded).ok()?.shape() else {
         return None;
     };
-    if streams < 2
+    if tokens < 1
+        || streams < 2
         || !(4..=2048).contains(&width)
         || width % 4 != 0
-        || tensor(graph, *normalized).ok()?.shape() != [1, 1, streams, width]
+        || tensor(graph, *normalized).ok()?.shape() != [1, tokens, streams, width]
         || tensor(graph, *scale).ok()?.shape() != [1, 1, streams, width]
-        || tensor(graph, *input).ok()?.shape() != [1, 1, 1, streams.checked_mul(width)?]
+        || tensor(graph, *input).ok()?.shape() != [1, 1, tokens, streams.checked_mul(width)?]
         || tensor(graph, *output).ok()?.shape() != tensor(graph, *input).ok()?.shape()
     {
         return None;
@@ -6036,6 +6190,7 @@ fn match_flat_stream_rms(graph: &Graph, flatten: &Node) -> Option<FlatStreamRms>
         scale: *scale,
         output: *output,
         norm: norm.id,
+        tokens,
         streams,
         width,
         private_input_view: (!graph.outputs.contains(expanded)
@@ -7749,7 +7904,98 @@ fn emit(
                     &logical_shape(graph, node.input_values().nth(1).unwrap())?.len(),
                 ) =>
         {
-            builder.matmul(a, b)
+            let a_sh = a.shape();
+            let b_sh = b.shape();
+            if a_sh[0] == 1
+                && a_sh[1] == 1
+                && b_sh[0] == 1
+                && b_sh[1] == 1
+                && a_sh[3] == b_sh[2]
+                && a_sh[2] >= 32
+                && a_sh[3] >= 64
+                && a_sh[3] % 32 == 0
+                && b_sh[3] >= 32
+                && b_sh[3] % 4 == 0
+                && builder.supports_tensor_ops()?
+                && builder.supports_x_workgroup(128)?
+            {
+                let rows = a_sh[2] as usize;
+                let k = a_sh[3] as usize;
+                let cols = b_sh[3] as usize;
+                let blocks = k / 32;
+                let source = format!(
+                    r#"
+MAIN_FUNCTION($0) {{
+  threadgroup float slab[1024];
+  threadgroup half* As = reinterpret_cast<threadgroup half*>(slab);
+  threadgroup half* Bs = As + 32 * 32;
+  int local = ucl::GetLocalId<0>();
+  int row0 = ucl::GetGroupId<1>() * 32;
+  int col0 = ucl::GetGroupId<2>() * 32;
+  int a_row = local >> 2;
+  int a_vec = local & 3;
+  int b_k = local >> 2;
+  int b_vec = local & 3;
+  int r_in = row0 + a_row;
+  int slice0 = col0 >> 2;
+  int b_slices = args.b.Slices();
+  auto tA = tensor<threadgroup half, dextents<int32_t, 2>, tensor_inline>(As, dextents<int32_t, 2>(32, 32));
+  auto tB = tensor<threadgroup half, dextents<int32_t, 2>, tensor_inline>(Bs, dextents<int32_t, 2>(32, 32));
+  mpp::tensor_ops::matmul2d<
+      mpp::tensor_ops::matmul2d_descriptor(32, 32, 32, false, false, false, mpp::tensor_ops::matmul2d_descriptor::mode::multiply_accumulate),
+      execution_simdgroups<4>> mm;
+  auto c0 = mm.get_destination_cooperative_tensor<decltype(tA), decltype(tB), float>();
+  for (int i = 0; i < c0.get_capacity(); ++i) {{
+    if (c0.is_valid_element(i)) c0[i] = 0.0f;
+  }}
+  int ao = a_row * 32 + a_vec * 8;
+  int bo = b_k * 32 + b_vec * 8;
+  for (int block = 0; block < {blocks}; ++block) {{
+    int k_slice = block * 8 + a_vec * 2;
+    *reinterpret_cast<threadgroup half4*>(As + ao) = half4((r_in < {rows}) ? args.a.Read(r_in, 0, k_slice) : float4(0.0f));
+    *reinterpret_cast<threadgroup half4*>(As + ao + 4) = half4((r_in < {rows}) ? args.a.Read(r_in, 0, k_slice + 1) : float4(0.0f));
+    int k_row = block * 32 + b_k;
+    int cs0 = slice0 + b_vec * 2;
+    int cs1 = cs0 + 1;
+    *reinterpret_cast<threadgroup half4*>(Bs + bo) = half4((cs0 < b_slices) ? args.b.Read(k_row, 0, cs0) : float4(0.0f));
+    *reinterpret_cast<threadgroup half4*>(Bs + bo + 4) = half4((cs1 < b_slices) ? args.b.Read(k_row, 0, cs1) : float4(0.0f));
+    ucl::SyncThreads<WorkGroup, Local>();
+    mm.run(tA, tB, c0);
+    ucl::SyncThreads<WorkGroup, Local>();
+  }}
+  auto tC = tensor<threadgroup float, dextents<int32_t, 2>, tensor_inline>(slab, dextents<int32_t, 2>(32, 32));
+  c0.store(tC);
+  ucl::SyncThreads<WorkGroup, Local>();
+  if (r_in < {rows}) {{
+    for (int p = 0; p < 2; ++p) {{
+      int s = slice0 + a_vec * 2 + p;
+      if (s < args.output.Slices()) {{
+        int off = a_row * 32 + (a_vec * 2 + p) * 4;
+        float4 out_v = *reinterpret_cast<threadgroup float4*>(slab + off);
+        args.output.Write(out_v, r_in, 0, s);
+      }}
+    }}
+  }}
+}}
+"#
+                );
+                // SAFETY: 128-thread workgroups cover disjoint 32x32 output tiles.
+                unsafe {
+                    builder.shader(
+                        &source,
+                        &[(c"a", a), (c"b", b)],
+                        &[(
+                            c"output",
+                            Tensor::new([1, 1, rows as i32, cols as i32], Scalar::F32)?,
+                        )],
+                        Some([128, rows.div_ceil(32) as u32, cols.div_ceil(32) as u32]),
+                        Some([128, 1, 1]),
+                    )
+                }
+                .map(|mut outs| outs.pop().expect("matmul output"))
+            } else {
+                builder.matmul(a, b)
+            }
         }
         (op @ ("Add" | "Mul" | "Sub" | "Div" | "Min" | "Max"), [a, b])
             if attributes.is_empty()
