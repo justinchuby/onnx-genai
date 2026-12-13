@@ -1548,9 +1548,7 @@ impl MatMulNBitsKernel {
                     return;
                 }
                 #[cfg(target_arch = "x86_64")]
-                if !matches!(dot_kernel, DotKernel::Scalar)
-                    && self.block_size.is_multiple_of(32)
-                {
+                if !matches!(dot_kernel, DotKernel::Scalar) && self.block_size.is_multiple_of(32) {
                     #[cfg(all(test, target_arch = "x86_64"))]
                     BORROWED_INT4_NBLOCK_TEST_CALLS.fetch_add(1, Ordering::Relaxed);
                     borrowed_affine_int4_matmul_nblock(
