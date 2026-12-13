@@ -9994,3 +9994,192 @@ fn metal_v5_sample_logits_greedy_and_topk_topp_matches_cpu() -> anyhow::Result<(
     assert_eq!(nf_nan, 1, "NaN logit must set non_finite flag");
     Ok(())
 }
+
+#[test]
+#[ignore = "requires a built Drift v5 Metal backend"]
+fn metal_v5_scatter_shared_1d_inverse_map_matches_reference() -> anyhow::Result<()> {
+    use onnx_runtime_ir::{Attribute, DataType, Node, NodeId, TensorData, static_shape};
+
+    let device = metal_device()?;
+    let (heads, extent, length, width) = (2usize, 32usize, 12usize, 16usize);
+    let shape_data = [1, heads, extent, width];
+    let shape_upd = [1, heads, length, width];
+    let shape_idx_1d = [1, 1, length, 1];
+
+    // Cover both reduction="none" (overwrite with negative & duplicate indices: last writer wins)
+    // and reduction="add" (duplicate indices sum in order, unique hits use O(1) path).
+    let indices_ok: Vec<i64> = vec![0, 5, -1, 5, 12, 0, 31, 7, 5, 19, 12, 2];
+    let indices_oob: Vec<i64> = vec![0, 5, 32, 1, 2, 3, 4, 5, 6, 7, 8, 9];
+    let data_f32: Vec<f32> = (0..heads * extent * width)
+        .map(|i| ((i * 7 + 3) % 29) as f32 * 0.25 - 2.0)
+        .collect();
+    let upd_f32: Vec<f32> = (0..heads * length * width)
+        .map(|i| ((i * 11 + 5) % 19) as f32 * 0.5 - 3.0)
+        .collect();
+
+    for (reduction, is_add) in [("none", false), ("add", true)] {
+        let mut graph = ir();
+        let d_id = graph.create_value(DataType::Float32, static_shape(shape_data));
+        let i_id = graph.create_value(DataType::Int64, static_shape(shape_idx_1d));
+        let u_id = graph.create_value(DataType::Float32, static_shape(shape_upd));
+        let exp_shape_id = graph.create_value(DataType::Int64, static_shape([4]));
+        graph.initializers.insert(
+            exp_shape_id,
+            onnx_runtime_ir::WeightRef::Inline(
+                TensorData::from_raw(
+                    DataType::Int64,
+                    vec![4],
+                    [1i64, heads as i64, length as i64, width as i64]
+                        .iter()
+                        .flat_map(|v| v.to_le_bytes())
+                        .collect(),
+                )
+                .into(),
+            ),
+        );
+        let i_exp = graph.create_value(DataType::Int64, static_shape(shape_upd));
+        let out_id = graph.create_value(DataType::Float32, static_shape(shape_data));
+        graph.add_input(d_id);
+        graph.add_input(i_id);
+        graph.add_input(u_id);
+        graph.add_output(out_id);
+        graph.insert_node(Node::new(
+            NodeId(0),
+            "Expand",
+            vec![Some(i_id), Some(exp_shape_id)],
+            vec![i_exp],
+        ));
+        let mut scatter = Node::new(
+            NodeId(1),
+            "ScatterElements",
+            vec![Some(d_id), Some(i_exp), Some(u_id)],
+            vec![out_id],
+        );
+        scatter.attributes.insert("axis".into(), Attribute::Int(2));
+        scatter.attributes.insert(
+            "reduction".into(),
+            Attribute::String(reduction.as_bytes().to_vec()),
+        );
+        graph.insert_node(scatter);
+
+        let path = std::env::var_os(crate::BACKEND_PATH).unwrap();
+        let backend = crate::Backend::load(std::path::Path::new(&path))?;
+        let kernel = crate::drift::graph::prepare(backend.primitive_api.clone(), &graph)?;
+
+        use onnx_runtime_ep_api::{DevicePtr, DevicePtrMut, TensorMut, TensorView};
+        use onnx_runtime_ir::DeviceId;
+        let cpu = DeviceId::cpu();
+        let stride_d = [
+            (heads * extent * width) as i64,
+            (extent * width) as i64,
+            width as i64,
+            1,
+        ];
+        let stride_u = [
+            (heads * length * width) as i64,
+            (length * width) as i64,
+            width as i64,
+            1,
+        ];
+        let stride_i = [length as i64, length as i64, 1, 1];
+        let mut actual = vec![0.0_f32; data_f32.len()];
+        kernel.execute(
+            &[
+                TensorView::new(
+                    DevicePtr(data_f32.as_ptr().cast()),
+                    DataType::Float32,
+                    &shape_data,
+                    &stride_d,
+                    cpu,
+                ),
+                TensorView::new(
+                    DevicePtr(indices_ok.as_ptr().cast()),
+                    DataType::Int64,
+                    &shape_idx_1d,
+                    &stride_i,
+                    cpu,
+                ),
+                TensorView::new(
+                    DevicePtr(upd_f32.as_ptr().cast()),
+                    DataType::Float32,
+                    &shape_upd,
+                    &stride_u,
+                    cpu,
+                ),
+            ],
+            &mut [TensorMut::new(
+                DevicePtrMut(actual.as_mut_ptr().cast()),
+                DataType::Float32,
+                &shape_data,
+                &stride_d,
+                cpu,
+            )],
+        )?;
+
+        let mut expected = data_f32.clone();
+        for h in 0..heads {
+            for (i, &raw) in indices_ok.iter().enumerate() {
+                let dst = if raw < 0 {
+                    (raw + extent as i64) as usize
+                } else {
+                    raw as usize
+                };
+                for c in 0..width {
+                    let doff = (h * extent + dst) * width + c;
+                    let uoff = (h * length + i) * width + c;
+                    if is_add {
+                        expected[doff] += upd_f32[uoff];
+                    } else {
+                        expected[doff] = upd_f32[uoff];
+                    }
+                }
+            }
+        }
+        let max_diff = actual
+            .iter()
+            .zip(&expected)
+            .map(|(a, b)| (a - b).abs())
+            .fold(0.0_f32, f32::max);
+        assert!(
+            max_diff < 1e-5,
+            "O(1) shared-1D ScatterElements ({reduction}) max_diff={max_diff}"
+        );
+
+        // Out-of-bounds index must fail execution.
+        let oob = kernel.execute(
+            &[
+                TensorView::new(
+                    DevicePtr(data_f32.as_ptr().cast()),
+                    DataType::Float32,
+                    &shape_data,
+                    &stride_d,
+                    cpu,
+                ),
+                TensorView::new(
+                    DevicePtr(indices_oob.as_ptr().cast()),
+                    DataType::Int64,
+                    &shape_idx_1d,
+                    &stride_i,
+                    cpu,
+                ),
+                TensorView::new(
+                    DevicePtr(upd_f32.as_ptr().cast()),
+                    DataType::Float32,
+                    &shape_upd,
+                    &stride_u,
+                    cpu,
+                ),
+            ],
+            &mut [TensorMut::new(
+                DevicePtrMut(actual.as_mut_ptr().cast()),
+                DataType::Float32,
+                &shape_data,
+                &stride_d,
+                cpu,
+            )],
+        );
+        assert!(oob.is_err(), "out-of-bounds index must fail ({reduction})");
+    }
+    let _ = device;
+    Ok(())
+}
