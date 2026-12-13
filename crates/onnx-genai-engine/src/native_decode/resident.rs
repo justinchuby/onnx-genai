@@ -180,11 +180,13 @@ impl NativeDecodeSession {
         candidate: &mut ResidentCandidate,
         pending: &[TokenId],
     ) -> anyhow::Result<LogitsRow> {
-        let plan = self
+        if let Some(growth) = self
             .resident_plan
             .as_ref()
-            .context("missing trusted Device decoder plan; reload the model")?;
-        if let Some(growth) = &plan.growth {
+            .context("missing trusted Device decoder plan; reload the model")?
+            .growth
+            .as_ref()
+        {
             let end = self.current_len.checked_add(pending.len()).context(
                 "trusted Device decoder suffix overflows its position; shorten the conversation",
             )?;
@@ -201,7 +203,10 @@ impl NativeDecodeSession {
                 "trusted Device recurrent owners and decoder cursor disagree at position {}; reload the decoder",
                 self.current_len
             );
-            let extents = plan
+            let extents = self
+                .resident_plan
+                .as_ref()
+                .context("missing trusted Device decoder plan; reload the model")?
                 .growth
                 .as_ref()
                 .map(|growth| growth.invocation(self.current_len, next));
@@ -218,6 +223,10 @@ impl NativeDecodeSession {
                     tensors.push((name.clone(), self.make_empty_past(name)?));
                 }
             }
+            let plan = self
+                .resident_plan
+                .as_ref()
+                .context("missing trusted Device decoder plan; reload the model")?;
             let bindings = self.session.inputs().iter().zip(&plan.replacements).map(|(input, slot)| {
                 let host = || tensors.iter().find(|(name, _)| *name == input.name)
                     .with_context(|| format!("trusted Device decoder input '{}' has no Host value; check decoder I/O metadata", input.name))
@@ -236,9 +245,12 @@ impl NativeDecodeSession {
                 plan.logits_slot,
                 extents.as_ref(),
             )?;
+            let logits_shape = plan.logits_shape.clone();
+            drop(bindings);
+            self.reclaim_cpu_step_inputs(tensors);
             let tensor = self.session.host_tensor_allocator()?.from_raw(
                 DataType::Float32,
-                plan.logits_shape.clone(),
+                logits_shape,
                 &bytes,
             )?;
             logits = LogitsBatch::from_host_rows(tensor::extract_logits(&tensor)?).pop();

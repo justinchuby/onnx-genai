@@ -4775,6 +4775,107 @@ fn cpu_kv_binding_geometry_admits_half_precision_and_reports_decline_reasons() {
 }
 
 #[test]
+fn cpu_step_input_cache_reuses_mask_and_single_step_buffers() -> anyhow::Result<()> {
+    let mut decoder = NativeDecodeSession::from_session_with_io(
+        tiny_decoder(false),
+        &tiny_decoder_io(),
+    )?;
+
+    // First single-token step allocates [1, 1] token, [1, 1] mask.
+    let step1 = decoder.prepare_cpu_step_inputs(&[7], 0, 1, &[], true)?;
+    let tok_ptr_1 = step1
+        .iter()
+        .find(|(n, _)| n == "input_ids")
+        .unwrap()
+        .1
+        .device_ptr();
+    assert_eq!(
+        step1
+            .iter()
+            .find(|(n, _)| n == "input_ids")
+            .unwrap()
+            .1
+            .to_vec_i64(),
+        vec![7]
+    );
+    decoder.reclaim_cpu_step_inputs(step1);
+
+    // Grow mask to length 4 -> allocates capacity 4; length 3 and 4 share it.
+    let step2 = decoder.prepare_cpu_step_inputs(&[11], 3, 4, &[], true)?;
+    let tok_ptr_2 = step2
+        .iter()
+        .find(|(n, _)| n == "input_ids")
+        .unwrap()
+        .1
+        .device_ptr();
+    assert_eq!(
+        tok_ptr_2, tok_ptr_1,
+        "single-token input_ids buffer must be reused in place"
+    );
+    assert_eq!(
+        step2
+            .iter()
+            .find(|(n, _)| n == "input_ids")
+            .unwrap()
+            .1
+            .to_vec_i64(),
+        vec![11]
+    );
+    let mask_ptr_cap4 = step2
+        .iter()
+        .find(|(n, _)| n == "attention_mask")
+        .unwrap()
+        .1
+        .device_ptr();
+    assert_eq!(
+        step2
+            .iter()
+            .find(|(n, _)| n == "attention_mask")
+            .unwrap()
+            .1
+            .to_vec_i64(),
+        vec![1, 1, 1, 1]
+    );
+    decoder.reclaim_cpu_step_inputs(step2);
+
+    // Length 3 <= capacity 4: reuses the exact same attention_mask backing pointer!
+    let step3 = decoder.prepare_cpu_step_inputs(&[13], 2, 3, &[], true)?;
+    let mask3 = &step3
+        .iter()
+        .find(|(n, _)| n == "attention_mask")
+        .unwrap()
+        .1;
+    assert_eq!(mask3.device_ptr(), mask_ptr_cap4);
+    assert_eq!(mask3.shape, vec![1, 3]);
+    assert_eq!(mask3.to_vec_i64(), vec![1, 1, 1]);
+    decoder.reclaim_cpu_step_inputs(step3);
+
+    // Length 5 > capacity 4: doubles capacity to 8, so lengths 5..=8 share one backing.
+    let step4 = decoder.prepare_cpu_step_inputs(&[17], 4, 5, &[], true)?;
+    let mask_ptr_cap8 = step4
+        .iter()
+        .find(|(n, _)| n == "attention_mask")
+        .unwrap()
+        .1
+        .device_ptr();
+    decoder.reclaim_cpu_step_inputs(step4);
+
+    let step5 = decoder.prepare_cpu_step_inputs(&[19], 7, 8, &[], true)?;
+    let mask5 = &step5
+        .iter()
+        .find(|(n, _)| n == "attention_mask")
+        .unwrap()
+        .1;
+    assert_eq!(mask5.device_ptr(), mask_ptr_cap8);
+    assert_eq!(mask5.to_vec_i64(), vec![1; 8]);
+    decoder.reclaim_cpu_step_inputs(step5);
+
+    // Reset releases cached buffers cleanly.
+    decoder.reset()?;
+    Ok(())
+}
+
+#[test]
 fn tiny_decoder_matches_across_inplace_env_toggle() {
     // The Concat model falls back to the copy path regardless of the opt-in
     // env var, so greedy decoding is identical whether the flag is on or off

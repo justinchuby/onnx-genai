@@ -208,6 +208,7 @@ pub struct NativeDecodeSession {
     past: NativePastMap,
     cuda: Option<DecodeCudaState>,
     cpu_kv: Option<DecodeCpuKvState>,
+    cpu_step_cache: cpu::CpuStepInputCache,
     trace: TraceContext,
     pub(crate) current_len: usize,
     last_conditioning: Option<NativeConditioningOutputs>,
@@ -3008,6 +3009,7 @@ impl NativeDecodeSession {
         }
         self.rewind(0)?;
         self.shared_state_pool = None;
+        self.cpu_step_cache.clear();
         Ok(())
     }
 

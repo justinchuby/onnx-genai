@@ -3924,12 +3924,12 @@ pub fn with_decode_pool_scope<R: Send>(
     if !spmd_pool_eligible {
         return with_dense_decode_pool_scope(f);
     }
-    // The persistent SPMD pool is the default (unset or `=1`). Precedence:
-    // explicit numa-split env > persistent SPMD > flat + auto-compact. The
-    // "mutually exclusive" diagnostic below is scoped to users who set both.
+    static NUMA_SPLIT_ENV_REQUESTED: OnceLock<bool> = OnceLock::new();
     let both_requested = crate::decode_spmd::is_forced()
-        && std::env::var(crate::decode_affinity::DECODE_AFFINITY_ENV)
-            .is_ok_and(|value| value.trim() == "numa-split");
+        && *NUMA_SPLIT_ENV_REQUESTED.get_or_init(|| {
+            std::env::var(crate::decode_affinity::DECODE_AFFINITY_ENV)
+                .is_ok_and(|value| value.trim() == "numa-split")
+        });
     // `numa-split`: run the forward on the dispatcher pool and let each M=1
     // projection fan its output rows out across the per-node sub-pools. The
     // decode-residency flag is set too, so the inner `with_decode_pool` calls

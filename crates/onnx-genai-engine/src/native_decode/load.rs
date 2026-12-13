@@ -1631,6 +1631,7 @@ impl NativeDecodeSession {
             past: NativePastMap::empty(),
             cuda,
             cpu_kv,
+            cpu_step_cache: cpu::CpuStepInputCache::default(),
             trace: TraceContext::noop(),
             current_len: 0,
             last_conditioning: None,

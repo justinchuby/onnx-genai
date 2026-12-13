@@ -197,6 +197,166 @@ pub(crate) const DEFAULT_CPU_KV_MAX_LEN: usize = 4096;
 /// Persistent in-place CPU KV cache — the CPU analogue of [`DecodeCudaState`]'s
 /// present==past device bindings.
 ///
+/// Reusable per-session host step input buffers for Native CPU decode.
+///
+/// Avoids rebuilding the `O(context)` all-ones `attention_mask` and small
+/// single-token `input_ids`/`position_ids`/`logits_indices` tensors on every
+/// decode step. All allocations come from the session's `HostTensorAllocator`
+/// and are released on [`Self::clear`] (called by `NativeDecodeSession::reset`)
+/// and on session drop.
+#[derive(Default)]
+pub(super) struct CpuStepInputCache {
+    ones_mask: Option<Arc<Tensor>>,
+    last_logits_index: Option<Arc<Tensor>>,
+    single_token: Option<Tensor>,
+    single_position: Option<Tensor>,
+}
+
+impl CpuStepInputCache {
+    pub(super) fn clear(&mut self) {
+        self.ones_mask = None;
+        self.last_logits_index = None;
+        self.single_token = None;
+        self.single_position = None;
+    }
+
+    fn attention_mask(
+        &mut self,
+        allocator: &onnx_runtime_session::HostTensorAllocator,
+        total_len: usize,
+    ) -> anyhow::Result<Tensor> {
+        let current_cap = self.ones_mask.as_ref().map_or(0, |t| t.numel());
+        if total_len > current_cap {
+            // Release the undersized mask before allocating its replacement so
+            // tight Host budgets never have to hold both buffers simultaneously.
+            self.ones_mask = None;
+            // Allocate exact `total_len` on the first call (respecting tight
+            // memory budgets), then double on subsequent growths for amortized
+            // O(1) allocation cost across long decodes.
+            let target_cap = if current_cap == 0 {
+                total_len
+            } else {
+                current_cap.saturating_mul(2).max(total_len)
+            };
+            let grown = match tensor::i64_tensor_with(allocator, vec![1, target_cap], |_| 1) {
+                Ok(tensor) => tensor,
+                Err(_) if target_cap > total_len => {
+                    tensor::i64_tensor_with(allocator, vec![1, total_len], |_| 1)?
+                }
+                Err(error) => return Err(error),
+            };
+            self.ones_mask = Some(Arc::new(grown));
+        }
+        let backing = self
+            .ones_mask
+            .as_ref()
+            .expect("ones_mask backing was initialized above");
+        Ok(Tensor::borrowed_prefix_view(backing, vec![1, total_len])?)
+    }
+
+    fn last_logits_index(
+        &mut self,
+        allocator: &onnx_runtime_session::HostTensorAllocator,
+    ) -> anyhow::Result<Tensor> {
+        if self.last_logits_index.is_none() {
+            let tensor = tensor::i64_tensor_with(allocator, vec![1], |_| -1)?;
+            self.last_logits_index = Some(Arc::new(tensor));
+        }
+        let backing = self
+            .last_logits_index
+            .as_ref()
+            .expect("last_logits_index backing was initialized above");
+        Ok(Tensor::borrowed_prefix_view(backing, vec![1])?)
+    }
+
+    fn single_token(
+        &mut self,
+        allocator: &onnx_runtime_session::HostTensorAllocator,
+        token: TokenId,
+    ) -> anyhow::Result<Tensor> {
+        if let Some(mut tensor) = self.single_token.take()
+            && tensor.dtype == DataType::Int64
+            && tensor.shape == [1, 1]
+            && let Ok(bytes) = tensor.unique_host_bytes_mut()
+        {
+            bytes.copy_from_slice(&i64::from(token).to_le_bytes());
+            return Ok(tensor);
+        }
+        tensor::i64_tensor_with(allocator, vec![1, 1], |_| i64::from(token))
+    }
+
+    fn single_position(
+        &mut self,
+        allocator: &onnx_runtime_session::HostTensorAllocator,
+        rank: usize,
+        dtype: DataType,
+        name: &str,
+        position: usize,
+    ) -> anyhow::Result<Tensor> {
+        let pos_i64 = i64::try_from(position).context("position id exceeds i64 range")?;
+        anyhow::ensure!(
+            matches!(dtype, DataType::Int32 | DataType::Int64),
+            "Native position input '{name}' requires Int32 or Int64, got {dtype:?}; correct the graph dtype"
+        );
+        anyhow::ensure!(
+            dtype != DataType::Int32 || i32::try_from(pos_i64).is_ok(),
+            "Native position input '{name}' declared Int32 cannot represent range [{pos_i64}, {pos_i64}]; require coordinates within [{}, {}] or use an Int64 graph port",
+            i32::MIN,
+            i32::MAX
+        );
+        let dims = if rank == 1 {
+            vec![1, 1]
+        } else {
+            vec![rank, 1, 1]
+        };
+        if let Some(mut tensor) = self.single_position.take()
+            && tensor.dtype == dtype
+            && tensor.shape == dims
+            && let Ok(bytes) = tensor.unique_host_bytes_mut()
+        {
+            if dtype == DataType::Int64 {
+                let le = pos_i64.to_le_bytes();
+                for chunk in bytes.chunks_exact_mut(8) {
+                    chunk.copy_from_slice(&le);
+                }
+            } else {
+                let le = (pos_i64 as i32).to_le_bytes();
+                for chunk in bytes.chunks_exact_mut(4) {
+                    chunk.copy_from_slice(&le);
+                }
+            }
+            return Ok(tensor);
+        }
+        tensor::position_tensor_with(allocator, dims, dtype, name, pos_i64, pos_i64, |_| pos_i64)
+    }
+
+    fn reclaim(
+        &mut self,
+        owned: Vec<(String, Tensor)>,
+        token_port: Option<&str>,
+        position_port: Option<&str>,
+        position_rank: usize,
+        position_dtype: DataType,
+    ) {
+        for (name, tensor) in owned {
+            if self.single_token.is_none()
+                && token_port == Some(name.as_str())
+                && tensor.dtype == DataType::Int64
+                && tensor.shape == [1, 1]
+            {
+                self.single_token = Some(tensor);
+            } else if self.single_position.is_none()
+                && position_port == Some(name.as_str())
+                && tensor.dtype == position_dtype
+                && ((position_rank == 1 && tensor.shape == [1, 1])
+                    || (position_rank > 1 && tensor.shape == [position_rank, 1, 1]))
+            {
+                self.single_position = Some(tensor);
+            }
+        }
+    }
+}
+
 /// Each growable attention KV pair is bound to ONE persistent host buffer of
 /// full physical capacity `[1, H, max_len, Dh]`, with the present output aliased
 /// onto the past input. The CPU GroupQueryAttention kernel detects that aliasing
@@ -1051,7 +1211,10 @@ impl NativeDecodeSession {
         let Some(history) = self.past.version() else {
             return Ok(None);
         };
-        let Some(position_name) = self.step_input_name(NativeStepInputSource::PositionIds) else {
+        let Some(position_name) = self
+            .step_input_name(NativeStepInputSource::PositionIds)
+            .map(str::to_owned)
+        else {
             return Ok(None);
         };
         let total = base.checked_add(rows).context(
@@ -1125,7 +1288,7 @@ impl NativeDecodeSession {
         }
         let owned = self.prepare_cpu_step_inputs(draft, base, total, &[], false)?;
         let Some((owned_position_name, positions)) =
-            owned.iter().find(|(name, _)| name == position_name)
+            owned.iter().find(|(name, _)| name == &position_name)
         else {
             tracing::debug!(
                 "compact Native KV verification declined: prepared inputs omit position input '{position_name}'"
@@ -1523,12 +1686,31 @@ impl NativeDecodeSession {
     /// port. KV inputs are appended by the caller: `decode_cpu` adds growable
     /// host past tensors, while `decode_cpu_inplace` binds them on-device.
     pub(super) fn prepare_cpu_step_inputs(
-        &self,
+        &mut self,
         token_ids: &[TokenId],
         past_len: usize,
         total_len: usize,
         supplied_inputs: &[(String, Tensor)],
         last_logits: bool,
+    ) -> anyhow::Result<Vec<(String, Tensor)>> {
+        self.prepare_cpu_step_inputs_with_cache(
+            token_ids,
+            past_len,
+            total_len,
+            supplied_inputs,
+            last_logits,
+            true,
+        )
+    }
+
+    fn prepare_cpu_step_inputs_with_cache(
+        &mut self,
+        token_ids: &[TokenId],
+        past_len: usize,
+        total_len: usize,
+        supplied_inputs: &[(String, Tensor)],
+        last_logits: bool,
+        use_step_cache: bool,
     ) -> anyhow::Result<Vec<(String, Tensor)>> {
         self.ensure_request_binding_scope()?;
         let allocator = tensor::host_tensors_for_session(&self.session)?;
@@ -1584,24 +1766,61 @@ impl NativeDecodeSession {
             }
             let tensor = match binding.source {
                 NativeStepInputSource::TokenIds => {
-                    tensor::i64_tensor_with(&allocator, vec![1, token_ids.len()], |index| i64::from(token_ids[index]))
-                        .with_context(|| format!("construct native CPU token input '{}'", binding.name))?
+                    if use_step_cache && token_ids.len() == 1 {
+                        self.cpu_step_cache.single_token(&allocator, token_ids[0])
+                    } else {
+                        tensor::i64_tensor_with(&allocator, vec![1, token_ids.len()], |index| {
+                            i64::from(token_ids[index])
+                        })
+                    }
+                    .with_context(|| format!("construct native CPU token input '{}'", binding.name))?
                 }
                 NativeStepInputSource::AttentionMask => {
-                    tensor::i64_tensor_with(&allocator, vec![1, total_len], |_| 1)
-                        .with_context(|| format!("construct native CPU attention-mask input '{}'", binding.name))?
+                    if use_step_cache {
+                        self.cpu_step_cache.attention_mask(&allocator, total_len)
+                    } else {
+                        tensor::i64_tensor_with(&allocator, vec![1, total_len], |_| 1)
+                    }
+                    .with_context(|| {
+                        format!(
+                            "construct native CPU attention-mask input '{}'",
+                            binding.name
+                        )
+                    })?
                 }
                 NativeStepInputSource::PositionIds => {
                     match supplied.remove(binding.name.as_str()) {
                         Some(source) => self.build_routed_positions(source, total_len - past_len),
+                        None if use_step_cache && total_len.checked_sub(past_len) == Some(1) => {
+                            self.cpu_step_cache.single_position(
+                                &allocator,
+                                self.position_rank,
+                                self.position_dtype,
+                                &binding.name,
+                                past_len,
+                            )
+                        }
                         None => self.build_step_positions(past_len, total_len),
-                    }.with_context(|| format!("construct native CPU position input '{}'", binding.name))?
+                    }
+                    .with_context(|| {
+                        format!("construct native CPU position input '{}'", binding.name)
+                    })?
                 }
                 NativeStepInputSource::LogitsIndices => {
-                    let rows = if last_logits { 1 } else { total_len - past_len };
-                    tensor::i64_tensor_with(&allocator, vec![rows], |index| {
-                        if last_logits { -1 } else { index as i64 }
-                    }).with_context(|| format!("construct native CPU logits-indices input '{}'", binding.name))?
+                    if use_step_cache && last_logits {
+                        self.cpu_step_cache.last_logits_index(&allocator)
+                    } else {
+                        let rows = if last_logits { 1 } else { total_len - past_len };
+                        tensor::i64_tensor_with(&allocator, vec![rows], |index| {
+                            if last_logits { -1 } else { index as i64 }
+                        })
+                    }
+                    .with_context(|| {
+                        format!(
+                            "construct native CPU logits-indices input '{}'",
+                            binding.name
+                        )
+                    })?
                 }
                 NativeStepInputSource::InputsEmbeds => supplied
                     .remove(binding.name.as_str())
@@ -1636,6 +1855,22 @@ impl NativeDecodeSession {
             );
         }
         Ok(owned)
+    }
+
+    pub(super) fn reclaim_cpu_step_inputs(&mut self, owned: Vec<(String, Tensor)>) {
+        let token_port = self
+            .step_input_name(NativeStepInputSource::TokenIds)
+            .map(str::to_owned);
+        let position_port = self
+            .step_input_name(NativeStepInputSource::PositionIds)
+            .map(str::to_owned);
+        self.cpu_step_cache.reclaim(
+            owned,
+            token_port.as_deref(),
+            position_port.as_deref(),
+            self.position_rank,
+            self.position_dtype,
+        );
     }
 
     fn pending_historical_token(
@@ -2162,12 +2397,14 @@ impl NativeDecodeSession {
         } else {
             sequence_rows
         };
-        let mut owned = self.prepare_cpu_step_inputs(
+        let use_step_cache = !matches!(purpose, NativeCpuForwardPurpose::HistoricalReplay(_));
+        let mut owned = self.prepare_cpu_step_inputs_with_cache(
             token_ids,
             past_len,
             total_len,
             supplied_inputs,
             last_logits,
+            use_step_cache,
         )?;
         owned.reserve(self.kv_inputs.len());
         for name in &self.kv_inputs {
@@ -2552,6 +2789,12 @@ impl NativeDecodeSession {
         drop(fetch_span);
 
         let _kv_span = onnx_genai_ort::prof_span!("native.kv_update");
+        drop(bindings);
+        if use_step_cache {
+            self.reclaim_cpu_step_inputs(owned);
+        } else {
+            drop(owned);
+        }
         self.past = next_past.finish()?;
         self.last_conditioning = conditioning;
         self.current_len = total_len;
@@ -2621,13 +2864,15 @@ impl NativeDecodeSession {
         let prepare_span = onnx_genai_ort::prof_span!("native.prepare_inputs");
         // The KV ports are device-bound (present==past), so only the generated
         // and routed non-KV step inputs are fed as fresh host tensors here.
-        let mut owned = self.prepare_cpu_step_inputs(
+        let use_step_cache = !matches!(purpose, NativeCpuForwardPurpose::HistoricalReplay(_));
+        let mut owned = self.prepare_cpu_step_inputs_with_cache(
             token_ids,
             past_len,
             total_len,
             supplied_inputs,
             !matches!(selection, NativeCpuSelection::Logits)
                 || matches!(purpose, NativeCpuForwardPurpose::NextToken),
+            use_step_cache,
         )?;
         let pending_token = self.pending_historical_token(&mut owned, purpose);
         let mut bindings = owned
@@ -2773,6 +3018,13 @@ impl NativeDecodeSession {
         let (result, conditioning) =
             self.prepare_cpu_logits_and_hidden_with_selection(logits, hidden, selection, purpose)?;
         drop(fetch_span);
+        drop(scoped_inputs);
+        drop(bindings);
+        if use_step_cache {
+            self.reclaim_cpu_step_inputs(owned);
+        } else {
+            drop(owned);
+        }
 
         self.last_conditioning = conditioning;
         self.current_len = total_len;
