@@ -1098,12 +1098,51 @@ impl BlockQuantizedMultiMatMulKernel {
             }
         };
 
+        // On aarch64, standalone Float32 Q8_0 routes through `project_q8_0_f32_neon`
+        // (15-bit SDOT8/SDOT4 reductions whose rounding depends on bank width and
+        // chunk partition). Run matching banks through that exact helper so fused
+        // multi-matmul matches standalone `BlockQuantizedMatMul` bit for bit.
+        #[cfg_attr(not(target_arch = "aarch64"), allow(unused_mut))]
+        let mut neon_done = [false; MAX_MULTI_BANKS];
+        #[cfg(target_arch = "aarch64")]
+        for b in 0..num_banks {
+            if self.integer[b].is_none()
+                && super::block_quantized_matmul::uses_q8_0_f32_neon(self.formats[b], self.k)
+            {
+                let out_slice =
+                    unsafe { std::slice::from_raw_parts_mut(bank_ptrs[b].0, rows * self.ns[b]) };
+                unsafe {
+                    super::block_quantized_matmul::project_q8_0_f32_neon(
+                        &weights[b],
+                        &x,
+                        rows,
+                        self.k,
+                        self.ns[b],
+                        biases[b].as_deref(),
+                        out_slice,
+                    );
+                }
+                neon_done[b] = true;
+            }
+        }
+
         let shard_limit = current_shard_limit();
-        let chunk_cols = choose_fused_col_chunk(self.total_n, rows, self.k, shard_limit);
+        let remaining_n: usize = (0..num_banks)
+            .filter(|&b| !neon_done[b])
+            .map(|b| self.ns[b])
+            .sum();
+        let chunk_cols = if remaining_n > 0 {
+            choose_fused_col_chunk(remaining_n, rows, self.k, shard_limit)
+        } else {
+            None
+        };
 
         if let Some(tile_width) = chunk_cols {
-            let mut tiles = Vec::with_capacity(self.total_n.div_ceil(tile_width) + num_banks);
+            let mut tiles = Vec::with_capacity(remaining_n.div_ceil(tile_width) + num_banks);
             for (b, &n_b) in self.ns.iter().enumerate() {
+                if neon_done[b] {
+                    continue;
+                }
                 let mut col = 0usize;
                 while col < n_b {
                     let len = (n_b - col).min(tile_width);
@@ -1126,6 +1165,9 @@ impl BlockQuantizedMultiMatMulKernel {
             }
         } else {
             for (b, &n) in self.ns.iter().enumerate() {
+                if neon_done[b] {
+                    continue;
+                }
                 project_tile(b, 0, n)?;
             }
         }
@@ -1671,12 +1713,15 @@ impl BlockQuantizedSwiGluKernel {
             let mut silu_tile = [0.0f32; ROW_STEP * SUB_COLS];
             let ptr = stage1_send;
 
-            for row_base in (0..rows).step_by(ROW_STEP) {
-                let mr = (rows - row_base).min(ROW_STEP);
-                let mut c0 = col_start;
-                let col_end = col_start + col_len;
-                while c0 < col_end {
-                    let sub = (col_end - c0).min(SUB_COLS);
+            // Keep each `SUB_COLS`-wide weight strip of `w_gate` and `w_up` L2-resident
+            // across all activation rows instead of re-streaming the full column chunk
+            // from DRAM on every `ROW_STEP` tile during prefill.
+            let mut c0 = col_start;
+            let col_end = col_start + col_len;
+            while c0 < col_end {
+                let sub = (col_end - c0).min(SUB_COLS);
+                for row_base in (0..rows).step_by(ROW_STEP) {
+                    let mr = (rows - row_base).min(ROW_STEP);
                     let tile_elems = mr * sub;
                     // `gate_tile` and `up_tile` each hold `ROW_STEP * SUB_COLS >= mr * sub`.
                     project_tile(
@@ -1716,8 +1761,8 @@ impl BlockQuantizedSwiGluKernel {
                             dst_row[c] = s_row[c] * u_row[c];
                         }
                     }
-                    c0 += sub;
                 }
+                c0 += sub;
             }
             Ok(())
         };

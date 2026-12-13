@@ -132,7 +132,16 @@ unsafe fn f16_to_f32_scalar_hw(bits: u16) -> f32 {
 #[inline]
 #[target_feature(enable = "avx2,f16c")]
 unsafe fn f16x4_to_f32(b: [u16; 4]) -> __m128 {
-    let packed = _mm_set_epi16(0, 0, 0, 0, b[3] as i16, b[2] as i16, b[1] as i16, b[0] as i16);
+    let packed = _mm_set_epi16(
+        0,
+        0,
+        0,
+        0,
+        b[3] as i16,
+        b[2] as i16,
+        b[1] as i16,
+        b[0] as i16,
+    );
     _mm_cvtph_ps(packed)
 }
 
@@ -179,8 +188,7 @@ unsafe fn features8_dot_vnni(
     let mut sums = _mm256_setzero_ps();
     for (block, activation) in activations.chunks_exact(ACTIVATION_BYTES).enumerate() {
         let off = block * w_bytes;
-        let w_blocks: [&[u8]; FEATURES8] =
-            std::array::from_fn(|i| &weights[i][off..off + w_bytes]);
+        let w_blocks: [&[u8]; FEATURES8] = std::array::from_fn(|i| &weights[i][off..off + w_bytes]);
         let s_bits: [u16; FEATURES8] = std::array::from_fn(|i| read_u16_le(w_blocks[i]));
         if s_bits.iter().any(|&b| is_f16_nonfinite(b)) {
             nonfinite_weight_error(format, first_feature, &weights, activations)?;
@@ -193,9 +201,7 @@ unsafe fn features8_dot_vnni(
                 let w = _mm256_loadu_si256(w_blocks[i].as_ptr().add(2).cast());
                 signed_dot_vnni(w, a)
             }),
-            DotFormat::Q4_0 => {
-                std::array::from_fn(|i| unsafe { q4_0_dot_vnni(w_blocks[i], a) })
-            }
+            DotFormat::Q4_0 => std::array::from_fn(|i| unsafe { q4_0_dot_vnni(w_blocks[i], a) }),
         };
         let dots = unsafe { hsum8(partials) };
         let scales = _mm256_mul_ps(w_scales, act_scale);
@@ -217,8 +223,7 @@ unsafe fn features8_dot_avx2_f16c(
     let mut sums = _mm256_setzero_ps();
     for (block, activation) in activations.chunks_exact(ACTIVATION_BYTES).enumerate() {
         let off = block * w_bytes;
-        let w_blocks: [&[u8]; FEATURES8] =
-            std::array::from_fn(|i| &weights[i][off..off + w_bytes]);
+        let w_blocks: [&[u8]; FEATURES8] = std::array::from_fn(|i| &weights[i][off..off + w_bytes]);
         let s_bits: [u16; FEATURES8] = std::array::from_fn(|i| read_u16_le(w_blocks[i]));
         if s_bits.iter().any(|&b| is_f16_nonfinite(b)) {
             nonfinite_weight_error(format, first_feature, &weights, activations)?;
@@ -231,9 +236,7 @@ unsafe fn features8_dot_avx2_f16c(
                 let w = _mm256_loadu_si256(w_blocks[i].as_ptr().add(2).cast());
                 signed_dot_avx2(w, a)
             }),
-            DotFormat::Q4_0 => {
-                std::array::from_fn(|i| unsafe { q4_0_dot_avx2(w_blocks[i], a) })
-            }
+            DotFormat::Q4_0 => std::array::from_fn(|i| unsafe { q4_0_dot_avx2(w_blocks[i], a) }),
         };
         let dots = unsafe { hsum8(partials) };
         let scales = _mm256_mul_ps(w_scales, act_scale);
@@ -255,8 +258,7 @@ unsafe fn features8_dot_avx2(
     let mut sums = _mm256_setzero_ps();
     for (block, activation) in activations.chunks_exact(ACTIVATION_BYTES).enumerate() {
         let off = block * w_bytes;
-        let w_blocks: [&[u8]; FEATURES8] =
-            std::array::from_fn(|i| &weights[i][off..off + w_bytes]);
+        let w_blocks: [&[u8]; FEATURES8] = std::array::from_fn(|i| &weights[i][off..off + w_bytes]);
         let s_bits: [u16; FEATURES8] = std::array::from_fn(|i| read_u16_le(w_blocks[i]));
         if s_bits.iter().any(|&b| is_f16_nonfinite(b)) {
             nonfinite_weight_error(format, first_feature, &weights, activations)?;
@@ -271,9 +273,7 @@ unsafe fn features8_dot_avx2(
                 let w = _mm256_loadu_si256(w_blocks[i].as_ptr().add(2).cast());
                 signed_dot_avx2(w, a)
             }),
-            DotFormat::Q4_0 => {
-                std::array::from_fn(|i| unsafe { q4_0_dot_avx2(w_blocks[i], a) })
-            }
+            DotFormat::Q4_0 => std::array::from_fn(|i| unsafe { q4_0_dot_avx2(w_blocks[i], a) }),
         };
         let dots = unsafe { hsum8(partials) };
         let scales = _mm256_mul_ps(w_scales, act_scale);
@@ -317,8 +317,7 @@ unsafe fn features4_dot_vnni(
     let mut sums = _mm_setzero_ps();
     for (block, activation) in activations.chunks_exact(ACTIVATION_BYTES).enumerate() {
         let off = block * w_bytes;
-        let w_blocks: [&[u8]; FEATURES4] =
-            std::array::from_fn(|i| &weights[i][off..off + w_bytes]);
+        let w_blocks: [&[u8]; FEATURES4] = std::array::from_fn(|i| &weights[i][off..off + w_bytes]);
         let s_bits: [u16; FEATURES4] = std::array::from_fn(|i| read_u16_le(w_blocks[i]));
         if s_bits.iter().any(|&b| is_f16_nonfinite(b)) {
             nonfinite_weight_error(format, first_feature, &weights, activations)?;
@@ -331,9 +330,7 @@ unsafe fn features4_dot_vnni(
                 let w = _mm256_loadu_si256(w_blocks[i].as_ptr().add(2).cast());
                 signed_dot_vnni(w, a)
             }),
-            DotFormat::Q4_0 => {
-                std::array::from_fn(|i| unsafe { q4_0_dot_vnni(w_blocks[i], a) })
-            }
+            DotFormat::Q4_0 => std::array::from_fn(|i| unsafe { q4_0_dot_vnni(w_blocks[i], a) }),
         };
         let dots = unsafe { hsum4(p0, p1, p2, p3) };
         let scales = _mm_mul_ps(w_scales, act_scale);
@@ -355,8 +352,7 @@ unsafe fn features4_dot_avx2_f16c(
     let mut sums = _mm_setzero_ps();
     for (block, activation) in activations.chunks_exact(ACTIVATION_BYTES).enumerate() {
         let off = block * w_bytes;
-        let w_blocks: [&[u8]; FEATURES4] =
-            std::array::from_fn(|i| &weights[i][off..off + w_bytes]);
+        let w_blocks: [&[u8]; FEATURES4] = std::array::from_fn(|i| &weights[i][off..off + w_bytes]);
         let s_bits: [u16; FEATURES4] = std::array::from_fn(|i| read_u16_le(w_blocks[i]));
         if s_bits.iter().any(|&b| is_f16_nonfinite(b)) {
             nonfinite_weight_error(format, first_feature, &weights, activations)?;
@@ -369,9 +365,7 @@ unsafe fn features4_dot_avx2_f16c(
                 let w = _mm256_loadu_si256(w_blocks[i].as_ptr().add(2).cast());
                 signed_dot_avx2(w, a)
             }),
-            DotFormat::Q4_0 => {
-                std::array::from_fn(|i| unsafe { q4_0_dot_avx2(w_blocks[i], a) })
-            }
+            DotFormat::Q4_0 => std::array::from_fn(|i| unsafe { q4_0_dot_avx2(w_blocks[i], a) }),
         };
         let dots = unsafe { hsum4(p0, p1, p2, p3) };
         let scales = _mm_mul_ps(w_scales, act_scale);
@@ -393,8 +387,7 @@ unsafe fn features4_dot_avx2(
     let mut sums = _mm_setzero_ps();
     for (block, activation) in activations.chunks_exact(ACTIVATION_BYTES).enumerate() {
         let off = block * w_bytes;
-        let w_blocks: [&[u8]; FEATURES4] =
-            std::array::from_fn(|i| &weights[i][off..off + w_bytes]);
+        let w_blocks: [&[u8]; FEATURES4] = std::array::from_fn(|i| &weights[i][off..off + w_bytes]);
         let s_bits: [u16; FEATURES4] = std::array::from_fn(|i| read_u16_le(w_blocks[i]));
         if s_bits.iter().any(|&b| is_f16_nonfinite(b)) {
             nonfinite_weight_error(format, first_feature, &weights, activations)?;
@@ -409,9 +402,7 @@ unsafe fn features4_dot_avx2(
                 let w = _mm256_loadu_si256(w_blocks[i].as_ptr().add(2).cast());
                 signed_dot_avx2(w, a)
             }),
-            DotFormat::Q4_0 => {
-                std::array::from_fn(|i| unsafe { q4_0_dot_avx2(w_blocks[i], a) })
-            }
+            DotFormat::Q4_0 => std::array::from_fn(|i| unsafe { q4_0_dot_avx2(w_blocks[i], a) }),
         };
         let dots = unsafe { hsum4(p0, p1, p2, p3) };
         let scales = _mm_mul_ps(w_scales, act_scale);
@@ -470,8 +461,9 @@ unsafe fn rows4_features4_dot_vnni(
         let a_scales_vec = unsafe { f16x4_to_f32(a_sbits) };
         let mut a_scales = [0.0f32; super::TILE_ROWS];
         unsafe { _mm_storeu_ps(a_scales.as_mut_ptr(), a_scales_vec) };
-        let a_vecs: [__m256i; super::TILE_ROWS] =
-            std::array::from_fn(|r| unsafe { _mm256_loadu_si256(a_blocks[r].as_ptr().add(2).cast()) });
+        let a_vecs: [__m256i; super::TILE_ROWS] = std::array::from_fn(|r| unsafe {
+            _mm256_loadu_si256(a_blocks[r].as_ptr().add(2).cast())
+        });
         match format {
             DotFormat::Q8_0 => {
                 let w_vecs: [__m256i; FEATURES4] = std::array::from_fn(|i| unsafe {
@@ -546,8 +538,9 @@ unsafe fn rows4_features4_dot_avx2_f16c(
         let a_scales_vec = unsafe { f16x4_to_f32(a_sbits) };
         let mut a_scales = [0.0f32; super::TILE_ROWS];
         unsafe { _mm_storeu_ps(a_scales.as_mut_ptr(), a_scales_vec) };
-        let a_vecs: [__m256i; super::TILE_ROWS] =
-            std::array::from_fn(|r| unsafe { _mm256_loadu_si256(a_blocks[r].as_ptr().add(2).cast()) });
+        let a_vecs: [__m256i; super::TILE_ROWS] = std::array::from_fn(|r| unsafe {
+            _mm256_loadu_si256(a_blocks[r].as_ptr().add(2).cast())
+        });
         match format {
             DotFormat::Q8_0 => {
                 let w_vecs: [__m256i; FEATURES4] = std::array::from_fn(|i| unsafe {
@@ -586,9 +579,10 @@ unsafe fn rows4_features4_dot_avx2_f16c(
                 });
                 for r in 0..super::TILE_ROWS {
                     let av = a_vecs[r];
-                    let a_sum8 = _mm256_slli_epi32::<3>(
-                        _mm256_madd_epi16(_mm256_maddubs_epi16(ones_b, av), ones16),
-                    );
+                    let a_sum8 = _mm256_slli_epi32::<3>(_mm256_madd_epi16(
+                        _mm256_maddubs_epi16(ones_b, av),
+                        ones16,
+                    ));
                     let p0 = _mm256_sub_epi32(
                         _mm256_madd_epi16(_mm256_maddubs_epi16(q_vecs[0], av), ones16),
                         a_sum8,

@@ -37,7 +37,10 @@ struct StoredTensor<'a> {
 /// (`strides[3] == 1 && strides[2] == dim`) with non-negative outer strides
 /// so each `(batch, head)` slab can be borrowed zero-copy even when the KV
 /// cache has a larger capacity stride along `heads`.
-fn strided_bhsd_borrow_span(view: &TensorView<'_>, elem_align: usize) -> Option<(usize, usize, usize)> {
+fn strided_bhsd_borrow_span(
+    view: &TensorView<'_>,
+    elem_align: usize,
+) -> Option<(usize, usize, usize)> {
     if view.shape.len() != 4 || view.strides.len() != 4 {
         return None;
     }
@@ -148,9 +151,8 @@ impl<'a> StoredTensor<'a> {
                     {
                         // SAFETY: validated Host half storage; `span` covers every
                         // `(b, h, 0..seq, 0..dim)` element in bounds with aligned pointer.
-                        let slice = unsafe {
-                            std::slice::from_raw_parts(view.data_ptr::<u16>(), span)
-                        };
+                        let slice =
+                            unsafe { std::slice::from_raw_parts(view.data_ptr::<u16>(), span) };
                         let data = if view.dtype == DataType::Float16 {
                             Storage::F16(Cow::Borrowed(slice))
                         } else {
@@ -168,9 +170,8 @@ impl<'a> StoredTensor<'a> {
                 DataType::Float32 => {
                     if let Some((s0, s1, span)) = strided_bhsd_borrow_span(view, align_of::<f32>())
                     {
-                        let slice = unsafe {
-                            std::slice::from_raw_parts(view.data_ptr::<f32>(), span)
-                        };
+                        let slice =
+                            unsafe { std::slice::from_raw_parts(view.data_ptr::<f32>(), span) };
                         return Ok(Self {
                             data: Storage::F32(Cow::Borrowed(slice)),
                             shape,
@@ -333,16 +334,16 @@ impl<'a> Cache<'a> {
             if std::ptr::eq(src.as_ptr(), dst.as_ptr()) {
                 return;
             }
-            if !src.iter().any(|&v| (v & 0x7c00) == 0x7c00 && (v & 0x03ff) != 0) {
+            // Branchless reduction auto-vectorizes cleanly to 16-wide SIMD comparisons.
+            let has_nan = src
+                .iter()
+                .fold(false, |acc, &v| acc | ((v & 0x7fff) > 0x7c00));
+            if !has_nan {
                 dst.copy_from_slice(src);
                 return;
             }
             for (d, &v) in dst.iter_mut().zip(src) {
-                *d = if (v & 0x7c00) == 0x7c00 && (v & 0x03ff) != 0 {
-                    v | 0x0200
-                } else {
-                    v
-                };
+                *d = if (v & 0x7fff) > 0x7c00 { v | 0x0200 } else { v };
             }
         }
         #[inline]
@@ -351,16 +352,15 @@ impl<'a> Cache<'a> {
             if std::ptr::eq(src.as_ptr(), dst.as_ptr()) {
                 return;
             }
-            if !src.iter().any(|&v| (v & 0x7f80) == 0x7f80 && (v & 0x007f) != 0) {
+            let has_nan = src
+                .iter()
+                .fold(false, |acc, &v| acc | ((v & 0x7fff) > 0x7f80));
+            if !has_nan {
                 dst.copy_from_slice(src);
                 return;
             }
             for (d, &v) in dst.iter_mut().zip(src) {
-                *d = if (v & 0x7f80) == 0x7f80 && (v & 0x007f) != 0 {
-                    v | 0x0040
-                } else {
-                    v
-                };
+                *d = if (v & 0x7fff) > 0x7f80 { v | 0x0040 } else { v };
             }
         }
         #[inline]
@@ -373,7 +373,7 @@ impl<'a> Cache<'a> {
 
         let total_slabs = batch * heads;
         let total_bytes = out.numel() * self.dtype.storage_bytes(1);
-        let parallel = total_slabs > 1 && total_bytes >= 64 * 1024;
+        let parallel = total_slabs > 1 && total_bytes >= 512 * 1024;
         #[derive(Clone, Copy)]
         struct SendPtr(*mut u8);
         // SAFETY: each `(b, h)` slab writes strictly disjoint output ranges
@@ -471,11 +471,15 @@ impl<'a> Cache<'a> {
         };
 
         if parallel {
-            crate::task_runtime::for_each_range(total_slabs, 1, |start, end| {
-                for slab in start..end {
-                    run_slab(slab);
-                }
-            });
+            if let Some(spmd) = crate::decode_spmd::pools() {
+                spmd.dispatch_index_tasks(total_slabs, &run_slab);
+            } else {
+                crate::task_runtime::for_each_range(total_slabs, 1, |start, end| {
+                    for slab in start..end {
+                        run_slab(slab);
+                    }
+                });
+            }
         } else {
             for slab in 0..total_slabs {
                 run_slab(slab);

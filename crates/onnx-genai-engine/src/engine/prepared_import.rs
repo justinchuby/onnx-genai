@@ -822,7 +822,11 @@ impl PreparedImport {
         let module = gguf::resolve(&group, options, decoder_config)
             .context("resolve original GGUF semantic roles once")?;
         let source_context = module.source_context();
-        let logits_indices = (matches!(device, crate::NativeDecodeDevice::Plugin { .. })
+        let logits_indices = (matches!(
+            device,
+            crate::NativeDecodeDevice::Plugin { .. } | crate::NativeDecodeDevice::Cpu
+        ) && sequence_source
+            == onnx_genai_metadata::SequenceInputKind::TokenIds
             && module.supports_logits_indices())
         .then_some("logits_indices");
         let fixed_qsa = matches!(&device, crate::NativeDecodeDevice::Plugin { provider_name, .. } if provider_name == "metal")

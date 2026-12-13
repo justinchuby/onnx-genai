@@ -387,9 +387,11 @@ where
 
 /// A contiguous set of complete decoded output columns. `start` counts
 /// features, not f32 elements. Callbacks must not enter a nested scheduler.
+#[cfg(test)]
 pub(super) type DecodedShard<'a> = dyn Fn(usize, &mut [f32]) -> Result<()> + Sync + 'a;
 
 /// Reuse native workers unless the caller explicitly selected a Rayon pool.
+#[cfg(test)]
 pub(super) fn dispatch_decoded_columns(
     columns: &mut [f32],
     rows: usize,

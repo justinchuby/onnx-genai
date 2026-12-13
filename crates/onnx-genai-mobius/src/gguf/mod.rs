@@ -225,7 +225,10 @@ impl ResolvedDecoder {
     }
 
     pub fn supports_logits_indices(&self) -> bool {
-        matches!(self.model, ResolvedKind::Hybrid { .. })
+        matches!(
+            self.model,
+            ResolvedKind::Hybrid { .. } | ResolvedKind::Lfm3(_)
+        )
     }
 
     /// A declared index port selects query rows before the vocabulary
@@ -281,7 +284,7 @@ impl ResolvedDecoder {
                 model::CausalLMTask { options: task }.build(module, limits)
             }
             ResolvedKind::Sequential(module) => module.build(task, limits),
-            ResolvedKind::Lfm3(module) => module.build(task, limits),
+            ResolvedKind::Lfm3(module) => module.build(task, limits, logits_indices_input),
             ResolvedKind::Hybrid {
                 facts,
                 module,

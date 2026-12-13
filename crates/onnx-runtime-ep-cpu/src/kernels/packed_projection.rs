@@ -415,6 +415,7 @@ impl IntegerRowDot {
             |row: usize| &activations[row * activation_stride..(row + 1) * activation_stride];
         match self.kind {
             IntegerKind::Q8K(format) => {
+                let tile_gemm16 = format.tile_gemm16_dot();
                 let tile_gemm8 = format.tile_gemm8_dot();
                 let tile_gemm4 = format.tile_gemm4_dot();
                 let tile_dot = format.tile_dot();
@@ -423,6 +424,17 @@ impl IntegerRowDot {
                 while feature + q8_k::TILE <= features.end {
                     let tile = std::array::from_fn(|lane| weights(feature + lane));
                     let mut row = 0;
+                    if let Some(gemm16) = tile_gemm16 {
+                        while row + q8_k::GEMM_ROWS16 <= rows {
+                            let a16 = std::array::from_fn(|offset| activation(row + offset));
+                            for (offset, dots) in gemm16(tile, a16).into_iter().enumerate() {
+                                for (lane, dot) in dots.into_iter().enumerate() {
+                                    emit(row + offset, feature + lane, dot);
+                                }
+                            }
+                            row += q8_k::GEMM_ROWS16;
+                        }
+                    }
                     if let Some(gemm8) = tile_gemm8 {
                         while row + q8_k::GEMM_ROWS8 <= rows {
                             let a8 = std::array::from_fn(|offset| activation(row + offset));
@@ -562,7 +574,7 @@ impl IntegerRowDot {
         features: std::ops::Range<usize>,
         mut emit: impl FnMut(usize, usize, f32),
     ) -> Result<()> {
-        use q8_k::{GEMM_ROWS, GEMM_ROWS8, ROWS8};
+        use q8_k::{GEMM_ROWS, GEMM_ROWS8, GEMM_ROWS16, ROWS8};
         let blocks = activation_stride / q8_k::ACTIVATION_BYTES;
         let group_stride = blocks * q8_k::Q4_K_ROWS8_BYTES;
         if !matches!(self.kind, IntegerKind::Q8K(q8_k::KFormat::Q4K))
@@ -581,6 +593,7 @@ impl IntegerRowDot {
         let rows8_dot = q8_k::rows8_dot();
         let rows8_gemm_dot = q8_k::rows8_gemm_dot();
         let rows8_gemm8_dot = q8_k::rows8_gemm8_dot();
+        let rows8_gemm16_dot = q8_k::rows8_gemm16_dot();
         let grouped = n / ROWS8 * ROWS8;
         let activation =
             |row: usize| &activations[row * activation_stride..(row + 1) * activation_stride];
@@ -589,6 +602,17 @@ impl IntegerRowDot {
             if feature.is_multiple_of(ROWS8) && feature + ROWS8 <= features.end.min(grouped) {
                 let group = &rows8[feature / ROWS8 * group_stride..][..group_stride];
                 let mut row = 0;
+                if let Some(gemm16) = rows8_gemm16_dot {
+                    while row + GEMM_ROWS16 <= rows {
+                        let tile = std::array::from_fn(|offset| activation(row + offset));
+                        for (offset, dots) in gemm16(group, tile).into_iter().enumerate() {
+                            for (lane, dot) in dots.into_iter().enumerate() {
+                                emit(row + offset, feature + lane, dot);
+                            }
+                        }
+                        row += GEMM_ROWS16;
+                    }
+                }
                 if let Some(gemm8) = rows8_gemm8_dot {
                     while row + GEMM_ROWS8 <= rows {
                         let tile = std::array::from_fn(|offset| activation(row + offset));

@@ -28,15 +28,18 @@ pub(super) type TileDot = fn([&[u8]; TILE], &[u8]) -> [f32; TILE];
 
 /// Output rows in one persistent Q4_K group (see [`repack_q4_k_rows8`]).
 pub(super) const ROWS8: usize = 8;
-/// Activation rows sharing each rows8 weight decode in the prefill GEMM tile.
+/// Activation rows sharing each weight decode in the prefill GEMM tiles.
 pub(super) const GEMM_ROWS: usize = 4;
-/// Wide-register (AVX-512) prefill GEMM activation tile height.
 pub(super) const GEMM_ROWS8: usize = 8;
+pub(super) const GEMM_ROWS16: usize = 16;
 
 pub(super) type Rows8GemmDot = fn(&[u8], [&[u8]; GEMM_ROWS]) -> [[f32; ROWS8]; GEMM_ROWS];
 pub(super) type Rows8Gemm8Dot = fn(&[u8], [&[u8]; GEMM_ROWS8]) -> [[f32; ROWS8]; GEMM_ROWS8];
+pub(super) type Rows8Gemm16Dot = fn(&[u8], [&[u8]; GEMM_ROWS16]) -> [[f32; ROWS8]; GEMM_ROWS16];
 pub(super) type TileGemm4Dot = fn([&[u8]; TILE], [&[u8]; GEMM_ROWS]) -> [[f32; TILE]; GEMM_ROWS];
 pub(super) type TileGemm8Dot = fn([&[u8]; TILE], [&[u8]; GEMM_ROWS8]) -> [[f32; TILE]; GEMM_ROWS8];
+pub(super) type TileGemm16Dot =
+    fn([&[u8]; TILE], [&[u8]; GEMM_ROWS16]) -> [[f32; TILE]; GEMM_ROWS16];
 /// One 8-row Q4_K super-block group: `d: f32[8]`, `dmin: f32[8]` (exact f16
 /// widening), unpacked 6-bit `scales: u8[8 sub][8 row]`, `mins: u8[8 sub][8 row]`,
 /// then each row's 128 original quant bytes.
@@ -195,6 +198,14 @@ pub(super) fn rows8_gemm8_dot() -> Option<Rows8Gemm8Dot> {
     None
 }
 
+pub(super) fn rows8_gemm16_dot() -> Option<Rows8Gemm16Dot> {
+    #[cfg(target_arch = "x86_64")]
+    if has_avx512_vnni() {
+        return Some(q4_k_rows8_gemm16_avx512_dispatch);
+    }
+    None
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum KFormat {
     Q4K,
@@ -287,6 +298,17 @@ impl KFormat {
             return Some(match self {
                 Self::Q4K => q4_k_tile_gemm8_avx512_dispatch,
                 Self::Q6K => q6_k_tile_gemm8_avx512_dispatch,
+            });
+        }
+        None
+    }
+
+    pub(super) fn tile_gemm16_dot(self) -> Option<TileGemm16Dot> {
+        #[cfg(target_arch = "x86_64")]
+        if has_avx512_vnni() {
+            return Some(match self {
+                Self::Q4K => q4_k_tile_gemm16_avx512_dispatch,
+                Self::Q6K => q6_k_tile_gemm16_avx512_dispatch,
             });
         }
         None
@@ -873,10 +895,22 @@ mod avx2 {
             let f1 = unsafe { _mm256_loadu_ps(values.as_ptr().add(base + 8)) };
             let r0 = _mm256_castps_si256(_mm256_add_ps(_mm256_mul_ps(f0, v_iscale), v_magic));
             let r1 = _mm256_castps_si256(_mm256_add_ps(_mm256_mul_ps(f1, v_iscale), v_magic));
-            let q0 = _mm256_min_epi32(_mm256_sub_epi32(_mm256_and_si256(r0, v_mask), v_bias), v_max);
-            let q1 = _mm256_min_epi32(_mm256_sub_epi32(_mm256_and_si256(r1, v_mask), v_bias), v_max);
-            let p16_lo = _mm_packs_epi32(_mm256_castsi256_si128(q0), _mm256_extracti128_si256::<1>(q0));
-            let p16_hi = _mm_packs_epi32(_mm256_castsi256_si128(q1), _mm256_extracti128_si256::<1>(q1));
+            let q0 = _mm256_min_epi32(
+                _mm256_sub_epi32(_mm256_and_si256(r0, v_mask), v_bias),
+                v_max,
+            );
+            let q1 = _mm256_min_epi32(
+                _mm256_sub_epi32(_mm256_and_si256(r1, v_mask), v_bias),
+                v_max,
+            );
+            let p16_lo = _mm_packs_epi32(
+                _mm256_castsi256_si128(q0),
+                _mm256_extracti128_si256::<1>(q0),
+            );
+            let p16_hi = _mm_packs_epi32(
+                _mm256_castsi256_si128(q1),
+                _mm256_extracti128_si256::<1>(q1),
+            );
             let p8 = _mm_packs_epi16(p16_lo, p16_hi);
             unsafe { _mm_storeu_si128(codes.as_mut_ptr().add(base).cast(), p8) };
             let s16 = _mm_maddubs_epi16(ones128, p8);
@@ -956,8 +990,8 @@ mod avx2 {
                     }
                 }
                 for r in 0..GEMM_ROWS {
-                    let scaled = unsafe { horizontal_sum(accs[r]) }
-                        - q6_k_offset(weight, act_blocks[r]);
+                    let scaled =
+                        unsafe { horizontal_sum(accs[r]) } - q6_k_offset(weight, act_blocks[r]);
                     sums[r][row] += q6_k_combine(weight, act_blocks[r], scaled);
                 }
             }
@@ -1075,6 +1109,22 @@ mod avx512_vnni {
         _mm256_add_epi32(_mm512_castsi512_si256(v), _mm512_extracti64x4_epi64::<1>(v))
     }
 
+    /// Vectorized `32 * sum_{g=0..15} (scales[g] as i8) * bsums[g]`, bit-identical
+    /// to `q6_k_offset`.
+    #[inline]
+    #[target_feature(enable = "avx2")]
+    unsafe fn q6_k_offset_avx2(scales: &[u8], activation: &[u8]) -> i32 {
+        let s16 = _mm256_cvtepi8_epi16(unsafe { _mm_loadu_si128(scales.as_ptr().cast()) });
+        let bsums = unsafe { load256(activation, 4 + QK_K) };
+        let prod = _mm256_madd_epi16(s16, bsums);
+        let lo = _mm256_castsi256_si128(prod);
+        let hi = _mm256_extracti128_si256::<1>(prod);
+        let s = _mm_add_epi32(lo, hi);
+        let s = _mm_add_epi32(s, _mm_shuffle_epi32::<0b0100_1110>(s));
+        let s = _mm_add_epi32(s, _mm_shuffle_epi32::<0b1011_0001>(s));
+        32 * _mm_cvtsi128_si32(s)
+    }
+
     #[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512vnni")]
     pub(super) unsafe fn q4_k_row(weights: &[u8], activations: &[u8]) -> f32 {
         let mut sum = 0f32;
@@ -1093,8 +1143,7 @@ mod avx512_vnni {
                 let q4_64 = _mm512_inserti64x4::<1>(_mm512_castsi256_si512(low), high);
                 let act_64 = unsafe { load512(activation, 4 + 64 * pair) };
                 let sv = unsafe { pack_scales_pair_i16(scales[2 * pair], scales[2 * pair + 1]) };
-                let prod = _mm512_madd_epi16(_mm512_maddubs_epi16(q4_64, act_64), sv);
-                acc = _mm512_add_epi32(acc, prod);
+                acc = _mm512_dpwssd_epi32(acc, _mm512_maddubs_epi16(q4_64, act_64), sv);
             }
             let scaled = _mm512_reduce_add_epi32(acc);
             let minimum = q4_k_minimum_sum(activation, &mins);
@@ -1127,8 +1176,7 @@ mod avx512_vnni {
                             block[ROWS8_SCALES + 16 * pair + 8 + lane],
                         )
                     };
-                    let prod = _mm512_madd_epi16(_mm512_maddubs_epi16(q4_64, act_64), sv);
-                    *acc = _mm512_add_epi32(*acc, prod);
+                    *acc = _mm512_dpwssd_epi32(*acc, _mm512_maddubs_epi16(q4_64, act_64), sv);
                 }
             }
             let a0 = unsafe { fold512_to_256(accs[0]) };
@@ -1172,9 +1220,293 @@ mod avx512_vnni {
         out
     }
 
-    /// Generic `M` activation rows x 8 repacked Q4_K weight rows on AVX-512.
-    /// Uses 512-bit `maddubs_epi16 + madd_epi16` (Ports 0+1, 2x higher throughput
-    /// than 512-bit `vpmulld`) and vectorized 8-lane `hsum8` per activation row.
+    #[inline]
+    #[target_feature(enable = "avx512f,avx512vl,avx2")]
+    unsafe fn hsum4_512_to_128(a0: __m512i, a1: __m512i, a2: __m512i, a3: __m512i) -> __m128i {
+        let f0 = unsafe { fold512_to_256(a0) };
+        let f1 = unsafe { fold512_to_256(a1) };
+        let f2 = unsafe { fold512_to_256(a2) };
+        let f3 = unsafe { fold512_to_256(a3) };
+        let u = _mm256_hadd_epi32(_mm256_hadd_epi32(f0, f1), _mm256_hadd_epi32(f2, f3));
+        _mm_add_epi32(_mm256_castsi256_si128(u), _mm256_extracti128_si256::<1>(u))
+    }
+
+    /// Zero-spill 4x4 register-blocked AVX-512 VNNI prefill microkernel for 4
+    /// activation rows x 8 repacked Q4_K weight rows.
+    ///
+    /// Processes two 4-lane halves (`0..4` then `4..8`) holding 16 ZMM
+    /// accumulators + 4 ZMM activations in registers (22/32 ZMMs total),
+    /// loading each activation chunk once per 4 weight lanes with zero stack
+    /// spills and in-register 4-lane horizontal reductions.
+    #[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512vnni")]
+    pub(super) unsafe fn q4_k_rows8_gemm(
+        group: &[u8],
+        activations: [&[u8]; GEMM_ROWS],
+    ) -> [[f32; ROWS8]; GEMM_ROWS] {
+        let nibbles = _mm256_set1_epi8(0x0f);
+        let ones = _mm256_set1_epi16(1);
+        let zero = _mm512_setzero_si512();
+        let mut sums = [_mm256_setzero_ps(); GEMM_ROWS];
+        for (index, block) in group.chunks_exact(Q4_K_ROWS8_BYTES).enumerate() {
+            let rows: [&[u8]; GEMM_ROWS] = std::array::from_fn(|row| {
+                &activations[row][index * ACTIVATION_BYTES..][..ACTIVATION_BYTES]
+            });
+
+            // First half: weight lanes 0..4 against all 4 activation rows.
+            let mut acc_lo = [[zero; 4]; GEMM_ROWS];
+            for pair in 0..4 {
+                let a0 = unsafe { load512(rows[0], 4 + 64 * pair) };
+                let a1 = unsafe { load512(rows[1], 4 + 64 * pair) };
+                let a2 = unsafe { load512(rows[2], 4 + 64 * pair) };
+                let a3 = unsafe { load512(rows[3], 4 + 64 * pair) };
+                for lane in 0..4 {
+                    let packed = unsafe { load256(block, ROWS8_QUANTS + 128 * lane + 32 * pair) };
+                    let low = _mm256_and_si256(packed, nibbles);
+                    let high = _mm256_and_si256(_mm256_srli_epi16::<4>(packed), nibbles);
+                    let q4_64 = _mm512_inserti64x4::<1>(_mm512_castsi256_si512(low), high);
+                    let sv = unsafe {
+                        pack_scales_pair_i16(
+                            block[ROWS8_SCALES + 16 * pair + lane],
+                            block[ROWS8_SCALES + 16 * pair + 8 + lane],
+                        )
+                    };
+                    acc_lo[0][lane] =
+                        _mm512_dpwssd_epi32(acc_lo[0][lane], _mm512_maddubs_epi16(q4_64, a0), sv);
+                    acc_lo[1][lane] =
+                        _mm512_dpwssd_epi32(acc_lo[1][lane], _mm512_maddubs_epi16(q4_64, a1), sv);
+                    acc_lo[2][lane] =
+                        _mm512_dpwssd_epi32(acc_lo[2][lane], _mm512_maddubs_epi16(q4_64, a2), sv);
+                    acc_lo[3][lane] =
+                        _mm512_dpwssd_epi32(acc_lo[3][lane], _mm512_maddubs_epi16(q4_64, a3), sv);
+                }
+            }
+            let lo_scaled: [__m128i; GEMM_ROWS] = std::array::from_fn(|r| unsafe {
+                hsum4_512_to_128(acc_lo[r][0], acc_lo[r][1], acc_lo[r][2], acc_lo[r][3])
+            });
+
+            // Second half: weight lanes 4..8 against all 4 activation rows.
+            let mut acc_hi = [[zero; 4]; GEMM_ROWS];
+            for pair in 0..4 {
+                let a0 = unsafe { load512(rows[0], 4 + 64 * pair) };
+                let a1 = unsafe { load512(rows[1], 4 + 64 * pair) };
+                let a2 = unsafe { load512(rows[2], 4 + 64 * pair) };
+                let a3 = unsafe { load512(rows[3], 4 + 64 * pair) };
+                for l in 0..4 {
+                    let lane = 4 + l;
+                    let packed = unsafe { load256(block, ROWS8_QUANTS + 128 * lane + 32 * pair) };
+                    let low = _mm256_and_si256(packed, nibbles);
+                    let high = _mm256_and_si256(_mm256_srli_epi16::<4>(packed), nibbles);
+                    let q4_64 = _mm512_inserti64x4::<1>(_mm512_castsi256_si512(low), high);
+                    let sv = unsafe {
+                        pack_scales_pair_i16(
+                            block[ROWS8_SCALES + 16 * pair + lane],
+                            block[ROWS8_SCALES + 16 * pair + 8 + lane],
+                        )
+                    };
+                    acc_hi[0][l] =
+                        _mm512_dpwssd_epi32(acc_hi[0][l], _mm512_maddubs_epi16(q4_64, a0), sv);
+                    acc_hi[1][l] =
+                        _mm512_dpwssd_epi32(acc_hi[1][l], _mm512_maddubs_epi16(q4_64, a1), sv);
+                    acc_hi[2][l] =
+                        _mm512_dpwssd_epi32(acc_hi[2][l], _mm512_maddubs_epi16(q4_64, a2), sv);
+                    acc_hi[3][l] =
+                        _mm512_dpwssd_epi32(acc_hi[3][l], _mm512_maddubs_epi16(q4_64, a3), sv);
+                }
+            }
+            let hi_scaled: [__m128i; GEMM_ROWS] = std::array::from_fn(|r| unsafe {
+                hsum4_512_to_128(acc_hi[r][0], acc_hi[r][1], acc_hi[r][2], acc_hi[r][3])
+            });
+
+            let (d, dmin) = unsafe {
+                (
+                    _mm256_loadu_ps(block.as_ptr().cast()),
+                    _mm256_loadu_ps(block.as_ptr().add(32).cast()),
+                )
+            };
+            let mins_vec: [__m256i; 8] = std::array::from_fn(|sub| {
+                _mm256_cvtepu8_epi32(unsafe {
+                    _mm_loadl_epi64(block.as_ptr().add(ROWS8_MINS + 8 * sub).cast())
+                })
+            });
+            for r in 0..GEMM_ROWS {
+                let scaled = _mm256_set_m128i(hi_scaled[r], lo_scaled[r]);
+                let pair_sums = _mm256_madd_epi16(unsafe { load256(rows[r], 4 + QK_K) }, ones);
+                let mut minimum = _mm256_setzero_si256();
+                for (sub, &mins) in mins_vec.iter().enumerate() {
+                    let sum = _mm256_permutevar8x32_epi32(pair_sums, _mm256_set1_epi32(sub as i32));
+                    minimum = _mm256_add_epi32(minimum, _mm256_mullo_epi32(mins, sum));
+                }
+                let d_act = _mm256_set1_ps(activation_scale(rows[r]));
+                let term = _mm256_sub_ps(
+                    _mm256_mul_ps(_mm256_mul_ps(d_act, d), _mm256_cvtepi32_ps(scaled)),
+                    _mm256_mul_ps(_mm256_mul_ps(d_act, dmin), _mm256_cvtepi32_ps(minimum)),
+                );
+                sums[r] = _mm256_add_ps(sums[r], term);
+            }
+        }
+        let mut out = [[0f32; ROWS8]; GEMM_ROWS];
+        for (target, sum) in out.iter_mut().zip(sums) {
+            unsafe { _mm256_storeu_ps(target.as_mut_ptr(), sum) };
+        }
+        out
+    }
+
+    /// Zero-spill 4x4 register-blocked AVX-512 VNNI prefill microkernel for 4
+    /// activation rows x 4 non-repacked Q4_K weight rows.
+    #[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512vnni")]
+    pub(super) unsafe fn q4_k_tile_gemm4(
+        weights: [&[u8]; TILE],
+        activations: [&[u8]; GEMM_ROWS],
+    ) -> [[f32; TILE]; GEMM_ROWS] {
+        let mut sums = [[0f32; TILE]; GEMM_ROWS];
+        let nibbles = _mm256_set1_epi8(0x0f);
+        let zero = _mm512_setzero_si512();
+        let blocks = activations[0].len() / ACTIVATION_BYTES;
+        for block in 0..blocks {
+            let rows: [&[u8]; GEMM_ROWS] = std::array::from_fn(|r| {
+                &activations[r][block * ACTIVATION_BYTES..(block + 1) * ACTIVATION_BYTES]
+            });
+            let w_blocks: [&[u8]; TILE] =
+                std::array::from_fn(|w| &weights[w][block * Q4_K_BYTES..(block + 1) * Q4_K_BYTES]);
+            let unpacked: [([u8; 8], [u8; 8]); TILE] =
+                std::array::from_fn(|w| q4_k_scales(w_blocks[w]));
+            let mut accs = [[zero; TILE]; GEMM_ROWS];
+            for pair in 0..4 {
+                let a0 = unsafe { load512(rows[0], 4 + 64 * pair) };
+                let a1 = unsafe { load512(rows[1], 4 + 64 * pair) };
+                let a2 = unsafe { load512(rows[2], 4 + 64 * pair) };
+                let a3 = unsafe { load512(rows[3], 4 + 64 * pair) };
+                for w in 0..TILE {
+                    let packed = unsafe { load256(w_blocks[w], 16 + 32 * pair) };
+                    let low = _mm256_and_si256(packed, nibbles);
+                    let high = _mm256_and_si256(_mm256_srli_epi16::<4>(packed), nibbles);
+                    let q4_64 = _mm512_inserti64x4::<1>(_mm512_castsi256_si512(low), high);
+                    let sv = unsafe {
+                        pack_scales_pair_i16(unpacked[w].0[2 * pair], unpacked[w].0[2 * pair + 1])
+                    };
+                    accs[0][w] =
+                        _mm512_dpwssd_epi32(accs[0][w], _mm512_maddubs_epi16(q4_64, a0), sv);
+                    accs[1][w] =
+                        _mm512_dpwssd_epi32(accs[1][w], _mm512_maddubs_epi16(q4_64, a1), sv);
+                    accs[2][w] =
+                        _mm512_dpwssd_epi32(accs[2][w], _mm512_maddubs_epi16(q4_64, a2), sv);
+                    accs[3][w] =
+                        _mm512_dpwssd_epi32(accs[3][w], _mm512_maddubs_epi16(q4_64, a3), sv);
+                }
+            }
+            for r in 0..GEMM_ROWS {
+                let mut scaled = [0i32; TILE];
+                let reduced =
+                    unsafe { hsum4_512_to_128(accs[r][0], accs[r][1], accs[r][2], accs[r][3]) };
+                unsafe { _mm_storeu_si128(scaled.as_mut_ptr().cast(), reduced) };
+                for w in 0..TILE {
+                    let minimum = q4_k_minimum_sum(rows[r], &unpacked[w].1);
+                    sums[r][w] += q4_k_combine(w_blocks[w], rows[r], scaled[w], minimum);
+                }
+            }
+        }
+        sums
+    }
+
+    /// Zero-spill 4x4 register-blocked AVX-512 VNNI prefill microkernel for 4
+    /// activation rows x 4 Q6_K weight rows: loads each activation half once
+    /// across all 4 weight rows, fuses scale MAC via `vpdpwssd`, and uses
+    /// 4-lane `hsum4_512_to_128` + vectorized `q6_k_offset_avx2`.
+    #[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512vnni")]
+    pub(super) unsafe fn q6_k_tile_gemm4(
+        weights: [&[u8]; TILE],
+        activations: [&[u8]; GEMM_ROWS],
+    ) -> [[f32; TILE]; GEMM_ROWS] {
+        let mut sums = [[0f32; TILE]; GEMM_ROWS];
+        let nibbles512 = _mm512_set1_epi8(0x0f);
+        let pairs256 = _mm256_set1_epi8(3);
+        let zero = _mm512_setzero_si512();
+        let blocks = activations[0].len() / ACTIVATION_BYTES;
+        for block in 0..blocks {
+            let rows: [&[u8]; GEMM_ROWS] = std::array::from_fn(|r| {
+                &activations[r][block * ACTIVATION_BYTES..(block + 1) * ACTIVATION_BYTES]
+            });
+            let w_blocks: [&[u8]; TILE] =
+                std::array::from_fn(|w| &weights[w][block * Q6_K_BYTES..(block + 1) * Q6_K_BYTES]);
+            let mut accs = [[zero; TILE]; GEMM_ROWS];
+            for half in 0..2 {
+                let a0_01 = unsafe { load512(rows[0], 4 + 128 * half) };
+                let a1_01 = unsafe { load512(rows[1], 4 + 128 * half) };
+                let a2_01 = unsafe { load512(rows[2], 4 + 128 * half) };
+                let a3_01 = unsafe { load512(rows[3], 4 + 128 * half) };
+                for w in 0..TILE {
+                    let weight = w_blocks[w];
+                    let scales = &weight[192..208];
+                    let low_64 = unsafe { load512(weight, 64 * half) };
+                    let high = unsafe { load256(weight, 128 + 32 * half) };
+                    let h0 = _mm256_slli_epi16::<4>(_mm256_and_si256(high, pairs256));
+                    let h1 = _mm256_slli_epi16::<4>(_mm256_and_si256(
+                        _mm256_srli_epi16::<2>(high),
+                        pairs256,
+                    ));
+                    let h01 = _mm512_inserti64x4::<1>(_mm512_castsi256_si512(h0), h1);
+                    let q01 = _mm512_or_si512(_mm512_and_si512(low_64, nibbles512), h01);
+                    let s01 = unsafe { pack_q6_scales4_i16(scales, 8 * half) };
+                    accs[0][w] =
+                        _mm512_dpwssd_epi32(accs[0][w], _mm512_maddubs_epi16(q01, a0_01), s01);
+                    accs[1][w] =
+                        _mm512_dpwssd_epi32(accs[1][w], _mm512_maddubs_epi16(q01, a1_01), s01);
+                    accs[2][w] =
+                        _mm512_dpwssd_epi32(accs[2][w], _mm512_maddubs_epi16(q01, a2_01), s01);
+                    accs[3][w] =
+                        _mm512_dpwssd_epi32(accs[3][w], _mm512_maddubs_epi16(q01, a3_01), s01);
+                }
+
+                let a0_23 = unsafe { load512(rows[0], 4 + 128 * half + 64) };
+                let a1_23 = unsafe { load512(rows[1], 4 + 128 * half + 64) };
+                let a2_23 = unsafe { load512(rows[2], 4 + 128 * half + 64) };
+                let a3_23 = unsafe { load512(rows[3], 4 + 128 * half + 64) };
+                for w in 0..TILE {
+                    let weight = w_blocks[w];
+                    let scales = &weight[192..208];
+                    let low_64 = unsafe { load512(weight, 64 * half) };
+                    let high = unsafe { load256(weight, 128 + 32 * half) };
+                    let h2 = _mm256_slli_epi16::<4>(_mm256_and_si256(
+                        _mm256_srli_epi16::<4>(high),
+                        pairs256,
+                    ));
+                    let h3 = _mm256_slli_epi16::<4>(_mm256_and_si256(
+                        _mm256_srli_epi16::<6>(high),
+                        pairs256,
+                    ));
+                    let h23 = _mm512_inserti64x4::<1>(_mm512_castsi256_si512(h2), h3);
+                    let q23 = _mm512_or_si512(
+                        _mm512_and_si512(_mm512_srli_epi16::<4>(low_64), nibbles512),
+                        h23,
+                    );
+                    let s23 = unsafe { pack_q6_scales4_i16(scales, 8 * half + 4) };
+                    accs[0][w] =
+                        _mm512_dpwssd_epi32(accs[0][w], _mm512_maddubs_epi16(q23, a0_23), s23);
+                    accs[1][w] =
+                        _mm512_dpwssd_epi32(accs[1][w], _mm512_maddubs_epi16(q23, a1_23), s23);
+                    accs[2][w] =
+                        _mm512_dpwssd_epi32(accs[2][w], _mm512_maddubs_epi16(q23, a2_23), s23);
+                    accs[3][w] =
+                        _mm512_dpwssd_epi32(accs[3][w], _mm512_maddubs_epi16(q23, a3_23), s23);
+                }
+            }
+            for r in 0..GEMM_ROWS {
+                let mut scaled = [0i32; TILE];
+                let reduced =
+                    unsafe { hsum4_512_to_128(accs[r][0], accs[r][1], accs[r][2], accs[r][3]) };
+                unsafe { _mm_storeu_si128(scaled.as_mut_ptr().cast(), reduced) };
+                for w in 0..TILE {
+                    let weight = w_blocks[w];
+                    let s = scaled[w] - unsafe { q6_k_offset_avx2(&weight[192..208], rows[r]) };
+                    sums[r][w] += q6_k_combine(weight, rows[r], s);
+                }
+            }
+        }
+        sums
+    }
+
+    /// Wide `M`-row AVX-512 VNNI prefill microkernel for 8 repacked Q4_K weight
+    /// rows (amortizes weight & scale unpacking across `M = 8` or `16` rows).
     #[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512vnni")]
     pub(super) unsafe fn q4_k_rows8_gemm_m<const M: usize>(
         group: &[u8],
@@ -1204,8 +1536,7 @@ mod avx512_vnni {
                     };
                     for (sum, activation) in lane_sums.iter_mut().zip(rows) {
                         let act_64 = unsafe { load512(activation, 4 + 64 * pair) };
-                        let prod = _mm512_madd_epi16(_mm512_maddubs_epi16(q4_64, act_64), sv);
-                        *sum = _mm512_add_epi32(*sum, prod);
+                        *sum = _mm512_dpwssd_epi32(*sum, _mm512_maddubs_epi16(q4_64, act_64), sv);
                     }
                 }
                 for (row, sum) in lane_sums.into_iter().enumerate() {
@@ -1218,6 +1549,11 @@ mod avx512_vnni {
                     _mm256_loadu_ps(block.as_ptr().add(32).cast()),
                 )
             };
+            let mins_vec: [__m256i; 8] = std::array::from_fn(|sub| {
+                _mm256_cvtepu8_epi32(unsafe {
+                    _mm_loadl_epi64(block.as_ptr().add(ROWS8_MINS + 8 * sub).cast())
+                })
+            });
             for ((total, accs), activation) in sums.iter_mut().zip(folded).zip(rows) {
                 let [a0, a1, a2, a3, a4, a5, a6, a7] = accs;
                 let u0 = _mm256_hadd_epi32(_mm256_hadd_epi32(a0, a1), _mm256_hadd_epi32(a2, a3));
@@ -1228,10 +1564,7 @@ mod avx512_vnni {
                 );
                 let pair_sums = _mm256_madd_epi16(unsafe { load256(activation, 4 + QK_K) }, ones);
                 let mut minimum = _mm256_setzero_si256();
-                for sub in 0..8 {
-                    let mins = _mm256_cvtepu8_epi32(unsafe {
-                        _mm_loadl_epi64(block.as_ptr().add(ROWS8_MINS + 8 * sub).cast())
-                    });
+                for (sub, &mins) in mins_vec.iter().enumerate() {
                     let sum = _mm256_permutevar8x32_epi32(pair_sums, _mm256_set1_epi32(sub as i32));
                     minimum = _mm256_add_epi32(minimum, _mm256_mullo_epi32(mins, sum));
                 }
@@ -1250,7 +1583,6 @@ mod avx512_vnni {
         out
     }
 
-    /// Generic `M` activation rows x `TILE` non-repacked Q4_K weight rows.
     #[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512vnni")]
     pub(super) unsafe fn q4_k_tile_gemm_m<const M: usize>(
         weights: [&[u8]; TILE],
@@ -1277,8 +1609,7 @@ mod avx512_vnni {
                         unsafe { pack_scales_pair_i16(scales[2 * pair], scales[2 * pair + 1]) };
                     for (acc, act) in accs.iter_mut().zip(rows) {
                         let act_64 = unsafe { load512(act, 4 + 64 * pair) };
-                        let prod = _mm512_madd_epi16(_mm512_maddubs_epi16(q4_64, act_64), sv);
-                        *acc = _mm512_add_epi32(*acc, prod);
+                        *acc = _mm512_dpwssd_epi32(*acc, _mm512_maddubs_epi16(q4_64, act_64), sv);
                     }
                 }
                 for r in 0..M {
@@ -1291,9 +1622,6 @@ mod avx512_vnni {
         sums
     }
 
-    /// Generic `M` activation rows x `TILE` Q6_K weight rows on AVX-512.
-    /// Uses 512-bit `maddubs_epi16 + madd_epi16` (max pair sum 16,128 < i16::MAX,
-    /// exact i32 without Port-0 `vpmulld`).
     #[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512vnni")]
     pub(super) unsafe fn q6_k_tile_gemm_m<const M: usize>(
         weights: [&[u8]; TILE],
@@ -1340,26 +1668,18 @@ mod avx512_vnni {
                     for (acc, act) in accs.iter_mut().zip(rows) {
                         let act_01 = unsafe { load512(act, 4 + 128 * half) };
                         let act_23 = unsafe { load512(act, 4 + 128 * half + 64) };
-                        let p01 = _mm512_madd_epi16(_mm512_maddubs_epi16(q01, act_01), s01);
-                        let p23 = _mm512_madd_epi16(_mm512_maddubs_epi16(q23, act_23), s23);
-                        *acc = _mm512_add_epi32(*acc, _mm512_add_epi32(p01, p23));
+                        let a = _mm512_dpwssd_epi32(*acc, _mm512_maddubs_epi16(q01, act_01), s01);
+                        *acc = _mm512_dpwssd_epi32(a, _mm512_maddubs_epi16(q23, act_23), s23);
                     }
                 }
                 for r in 0..M {
-                    let scaled = _mm512_reduce_add_epi32(accs[r]) - q6_k_offset(weight, rows[r]);
+                    let scaled = _mm512_reduce_add_epi32(accs[r])
+                        - unsafe { q6_k_offset_avx2(scales, rows[r]) };
                     sums[r][row] += q6_k_combine(weight, rows[r], scaled);
                 }
             }
         }
         sums
-    }
-
-    #[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512vnni")]
-    pub(super) unsafe fn q4_k_rows8_gemm(
-        group: &[u8],
-        activations: [&[u8]; GEMM_ROWS],
-    ) -> [[f32; ROWS8]; GEMM_ROWS] {
-        unsafe { q4_k_rows8_gemm_m::<GEMM_ROWS>(group, activations) }
     }
 
     #[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512vnni")]
@@ -1384,8 +1704,8 @@ mod avx512_vnni {
                     let scales = &unpacked[row].0;
                     let sv =
                         unsafe { pack_scales_pair_i16(scales[2 * pair], scales[2 * pair + 1]) };
-                    let prod = _mm512_madd_epi16(_mm512_maddubs_epi16(q4_64, act_64), sv);
-                    accs[row] = _mm512_add_epi32(accs[row], prod);
+                    accs[row] =
+                        _mm512_dpwssd_epi32(accs[row], _mm512_maddubs_epi16(q4_64, act_64), sv);
                 }
             }
             for row in 0..TILE {
@@ -1441,14 +1761,13 @@ mod avx512_vnni {
 
                     let s01 = unsafe { pack_q6_scales4_i16(scales, 8 * half) };
                     let s23 = unsafe { pack_q6_scales4_i16(scales, 8 * half + 4) };
-                    let p01 = _mm512_madd_epi16(_mm512_maddubs_epi16(q01, act_01), s01);
-                    let p23 = _mm512_madd_epi16(_mm512_maddubs_epi16(q23, act_23), s23);
-                    accs[row] = _mm512_add_epi32(accs[row], _mm512_add_epi32(p01, p23));
+                    let a = _mm512_dpwssd_epi32(accs[row], _mm512_maddubs_epi16(q01, act_01), s01);
+                    accs[row] = _mm512_dpwssd_epi32(a, _mm512_maddubs_epi16(q23, act_23), s23);
                 }
             }
             for row in 0..TILE {
-                let scaled =
-                    _mm512_reduce_add_epi32(accs[row]) - q6_k_offset(blocks[row], activation);
+                let scaled = _mm512_reduce_add_epi32(accs[row])
+                    - unsafe { q6_k_offset_avx2(&blocks[row][192..208], activation) };
                 sums[row] += q6_k_combine(blocks[row], activation, scaled);
             }
         }
@@ -1497,11 +1816,11 @@ mod avx512_vnni {
 
                 let s01 = unsafe { pack_q6_scales4_i16(scales, 8 * half) };
                 let s23 = unsafe { pack_q6_scales4_i16(scales, 8 * half + 4) };
-                let p01 = _mm512_madd_epi16(_mm512_maddubs_epi16(q01, act_01), s01);
-                let p23 = _mm512_madd_epi16(_mm512_maddubs_epi16(q23, act_23), s23);
-                acc = _mm512_add_epi32(acc, _mm512_add_epi32(p01, p23));
+                let a = _mm512_dpwssd_epi32(acc, _mm512_maddubs_epi16(q01, act_01), s01);
+                acc = _mm512_dpwssd_epi32(a, _mm512_maddubs_epi16(q23, act_23), s23);
             }
-            let scaled = _mm512_reduce_add_epi32(acc) - q6_k_offset(weight, activation);
+            let scaled =
+                _mm512_reduce_add_epi32(acc) - unsafe { q6_k_offset_avx2(scales, activation) };
             sum += q6_k_combine(weight, activation, scaled);
         }
         sum
@@ -1550,11 +1869,20 @@ fn q4_k_rows8_gemm8_avx512_dispatch(
 }
 
 #[cfg(target_arch = "x86_64")]
+fn q4_k_rows8_gemm16_avx512_dispatch(
+    group: &[u8],
+    activations: [&[u8]; GEMM_ROWS16],
+) -> [[f32; ROWS8]; GEMM_ROWS16] {
+    unsafe { avx512_vnni::q4_k_rows8_gemm_m::<GEMM_ROWS16>(group, activations) }
+}
+
+#[cfg(target_arch = "x86_64")]
 fn q4_k_tile_gemm4_avx512_dispatch(
     weights: [&[u8]; TILE],
     activations: [&[u8]; GEMM_ROWS],
 ) -> [[f32; TILE]; GEMM_ROWS] {
-    unsafe { avx512_vnni::q4_k_tile_gemm_m::<GEMM_ROWS>(weights, activations) }
+    // SAFETY: selected only after runtime AVX-512 VNNI detection.
+    unsafe { avx512_vnni::q4_k_tile_gemm4(weights, activations) }
 }
 
 #[cfg(target_arch = "x86_64")]
@@ -1566,11 +1894,20 @@ fn q4_k_tile_gemm8_avx512_dispatch(
 }
 
 #[cfg(target_arch = "x86_64")]
+fn q4_k_tile_gemm16_avx512_dispatch(
+    weights: [&[u8]; TILE],
+    activations: [&[u8]; GEMM_ROWS16],
+) -> [[f32; TILE]; GEMM_ROWS16] {
+    unsafe { avx512_vnni::q4_k_tile_gemm_m::<GEMM_ROWS16>(weights, activations) }
+}
+
+#[cfg(target_arch = "x86_64")]
 fn q6_k_tile_gemm4_avx512_dispatch(
     weights: [&[u8]; TILE],
     activations: [&[u8]; GEMM_ROWS],
 ) -> [[f32; TILE]; GEMM_ROWS] {
-    unsafe { avx512_vnni::q6_k_tile_gemm_m::<GEMM_ROWS>(weights, activations) }
+    // SAFETY: selected only after runtime AVX-512 VNNI detection.
+    unsafe { avx512_vnni::q6_k_tile_gemm4(weights, activations) }
 }
 
 #[cfg(target_arch = "x86_64")]
@@ -1579,6 +1916,14 @@ fn q6_k_tile_gemm8_avx512_dispatch(
     activations: [&[u8]; GEMM_ROWS8],
 ) -> [[f32; TILE]; GEMM_ROWS8] {
     unsafe { avx512_vnni::q6_k_tile_gemm_m::<GEMM_ROWS8>(weights, activations) }
+}
+
+#[cfg(target_arch = "x86_64")]
+fn q6_k_tile_gemm16_avx512_dispatch(
+    weights: [&[u8]; TILE],
+    activations: [&[u8]; GEMM_ROWS16],
+) -> [[f32; TILE]; GEMM_ROWS16] {
+    unsafe { avx512_vnni::q6_k_tile_gemm_m::<GEMM_ROWS16>(weights, activations) }
 }
 
 #[cfg(target_arch = "x86_64")]

@@ -33,7 +33,10 @@ struct LogMelSetupCache(Mutex<Option<(LogMelConfig, Arc<LogMelExtractor>)>>);
 static LOG_MEL_SETUP: LogMelSetupCache = LogMelSetupCache(Mutex::new(None));
 
 impl LogMelSetupCache {
-    fn get_or_build(&self, config: LogMelConfig) -> Result<Arc<LogMelExtractor>, AudioPreprocessError> {
+    fn get_or_build(
+        &self,
+        config: LogMelConfig,
+    ) -> Result<Arc<LogMelExtractor>, AudioPreprocessError> {
         if config.n_fft > MAX_CACHED_MEL_FFT_LEN || config.n_mels > MAX_CACHED_MEL_BINS {
             return Ok(Arc::new(LogMelExtractor::from_config(config)?));
         }

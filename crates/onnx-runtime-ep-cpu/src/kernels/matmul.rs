@@ -11207,6 +11207,18 @@ mod weight_cache_accounting {
                 )
             }
 
+            onnx_runtime_ir::packed_matmul::OP | onnx_runtime_ir::packed_matmul::HALF_OP => {
+                NoWeightCache(
+                    "reads packed or pre-transposed half weights directly without MatMulPrepack caching",
+                )
+            }
+            "ArgSort" | "CountEqual" | "GeluErf" | "GeluQuick" | "GetRowsBack"
+            | "GgmlPackedAdd" | "GgmlPackedCpy" | "Im2ColBack" | "L2Norm" | "Norm"
+            | "Pool2dBack" | "RepeatBack" | "RmsNorm" | "RmsNormBack" | "RmsNormMul" | "Sgn"
+            | "Step" | "SumRows" | "Trunc" | "Upscale" | "Xielu" => NoWeightCache(
+                "pkg.gguf elementwise, normalization, movement, and backward ops retain no transposed weight cache",
+            ),
+
             onnx_runtime_ir::storage_attention::OP => NoWeightCache(
                 "retains only attention metadata; uses execution-local tiles and explicit KV inputs/outputs",
             ),

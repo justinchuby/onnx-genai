@@ -1231,13 +1231,7 @@ impl BlockQuantizedMatMulKernel {
             let packed = source.read(&mut packed_lane)?;
             #[cfg(target_arch = "aarch64")]
             if self.arithmetic == ActivationArithmetic::Float32
-                && matches!(
-                    self.format,
-                    BlockFormat::Q8_0
-                        | BlockFormat::Onnx(onnx_runtime_ir::dequantize_packed::Format::Q8_0)
-                )
-                && self.k.is_multiple_of(Q8_0_QK)
-                && std::arch::is_aarch64_feature_detected!("neon")
+                && uses_q8_0_f32_neon(self.format, self.k)
             {
                 let mut input_ranges = [0..0, 0..0, 0..0];
                 let mut range_count = 0usize;
@@ -3200,7 +3194,16 @@ fn quantize_activation_split15_into(
 }
 
 #[cfg(target_arch = "aarch64")]
-unsafe fn project_q8_0_f32_neon(
+pub(super) fn uses_q8_0_f32_neon(format: BlockFormat, k: usize) -> bool {
+    matches!(
+        format,
+        BlockFormat::Q8_0 | BlockFormat::Onnx(onnx_runtime_ir::dequantize_packed::Format::Q8_0)
+    ) && k.is_multiple_of(Q8_0_QK)
+        && std::arch::is_aarch64_feature_detected!("neon")
+}
+
+#[cfg(target_arch = "aarch64")]
+pub(super) unsafe fn project_q8_0_f32_neon(
     packed: &[u8],
     activations: &[f32],
     rows: usize,

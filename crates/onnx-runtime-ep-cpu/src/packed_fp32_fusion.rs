@@ -60,7 +60,6 @@ const MICROSOFT_DOMAIN: &str = "com.microsoft";
 const BLOCK_LAYOUT_VERSION_ATTR: &str = "block_layout_version";
 const BLOCK_LAYOUT_VERSION: i64 = 1;
 const STREAM_DECODED_ROWS_ATTR: &str = "_nxrt_stream_decoded_rows";
-const LEGACY_ARITHMETIC_DECL_ATTR: &str = "_nxrt_activation_arithmetic";
 
 fn is_float_compute_dtype(dtype: DataType) -> bool {
     matches!(
@@ -247,7 +246,6 @@ impl ParsedFp32Bqmm {
                     | ACTIVATION_ARITHMETIC_ATTR
                     | BLOCK_LAYOUT_VERSION_ATTR
                     | STREAM_DECODED_ROWS_ATTR
-                    | LEGACY_ARITHMETIC_DECL_ATTR
             ) {
                 return None;
             }

@@ -4243,7 +4243,7 @@ mod tests {
         assert_eq!(
             reg.len(),
             PHASE1_OPS.len()
-                + 158
+                + 160
                 + 9 // Fixed pkg.gguf movement, selection, geometry and backward ops.
                 + onnx_runtime_ir::ai_ggml::reduction::Reduction::ALL.len()
                 + onnx_runtime_ir::ai_ggml::normalization::Kind::ALL.len()

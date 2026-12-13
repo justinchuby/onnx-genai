@@ -194,7 +194,12 @@ enum BoundMixer<'a> {
 }
 
 impl Lfm3 {
-    pub(crate) fn build(&self, task: TaskOptions, limits: Limits) -> Result<BuiltModel> {
+    pub(crate) fn build(
+        &self,
+        task: TaskOptions,
+        limits: Limits,
+        logits_indices_input: Option<&str>,
+    ) -> Result<BuiltModel> {
         let context = task.effective_context(self.context);
         let mut graph = GraphBuilder::new(limits);
         let tokens = graph.symbol("tokens")?;
@@ -209,6 +214,12 @@ impl Lfm3 {
             )?,
         };
         let positions = graph.input("position_ids", DataType::Int64, vec![1.into(), tokens])?;
+        let logits_indices = if let Some(name) = logits_indices_input {
+            let rows = graph.symbol("logits_rows")?;
+            Some(graph.input(name, DataType::Int64, vec![rows])?)
+        } else {
+            None
+        };
         let mut groups = Vec::new();
         let mut mixers = Vec::new();
         for (i, layer) in self.layers.iter().enumerate() {
@@ -295,7 +306,16 @@ impl Lfm3 {
             hidden = op.add(&hidden, &y)?;
         }
         let hidden = self.final_norm.forward(&mut op, hidden)?;
-        let logits = self.output.forward(&mut op, hidden.clone())?;
+        let logits_hidden = if let Some(indices) = &logits_indices {
+            op.onnx(
+                "Gather",
+                &[(&hidden).into(), indices.into()],
+                &[("axis", onnx_runtime_ir::Attribute::Int(1))],
+            )?
+        } else {
+            hidden.clone()
+        };
+        let logits = self.output.forward(&mut op, logits_hidden)?;
         graph.output("logits", &logits)?;
         graph.output("last_hidden_state", &hidden)?;
         for (p, present) in presents {
@@ -315,6 +335,7 @@ impl Lfm3 {
             .cloned()
             .partition(|p| p.role.is_some());
         let mut decoder = head_major_decoder_abi(task.sequence_source, &kv);
+        decoder.logits_indices_input = logits_indices_input.map(str::to_owned);
         decoder.state_groups = groups;
         decoder.state_pairs = Some(
             recurrent

@@ -616,6 +616,83 @@ fn rejects_inconsistent_lfm3_roles_and_noncausal_profiles() {
 }
 
 #[test]
+fn native_lfm3_logits_indices_selects_requested_rows_and_preserves_full_hidden() {
+    let fixture = Fixture::new(false);
+    let bytes = fixture.bytes();
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("original.gguf");
+    std::fs::write(&path, &bytes).unwrap();
+    let original = source::open(&path);
+    let group =
+        AdmittedGgufGroup::from_sources(std::slice::from_ref(&original), 1, bytes.len(), || Ok(()))
+            .unwrap();
+    let opts = options();
+    let resolved = gguf::resolve(&group, opts, None).unwrap();
+    assert!(resolved.supports_logits_indices());
+    let built = resolved
+        .build_with_logits_indices(
+            opts.sequence_source,
+            onnx_genai_mobius::builder::Limits {
+                max_nodes: opts.max_nodes,
+                max_inline_bytes: opts.max_inline_bytes,
+            },
+            Some("logits_indices"),
+        )
+        .unwrap();
+    assert_eq!(
+        built.decoder.logits_indices_input.as_deref(),
+        Some("logits_indices")
+    );
+    let mut session = InferenceSession::builder()
+        .model_graph_with_keyed_weights(built.graph, vec![KeyedWeightFile::gguf_source(original)])
+        .device(DevicePreference::Cpu)
+        .option("optimization", "none")
+        .build()
+        .unwrap();
+    let names: Vec<_> = session.outputs().iter().map(|p| p.name.clone()).collect();
+    let ids = Tensor::from_i64(&[1, IDS.len()], &IDS).unwrap();
+    let pos = Tensor::from_i64(&[1, POSITIONS.len()], &POSITIONS).unwrap();
+    let last_idx = Tensor::from_i64(&[1], &[-1]).unwrap();
+    let sc = Tensor::zeros(DataType::Float32, vec![1, H, KERNEL - 1]).unwrap();
+    let k1 = Tensor::zeros(DataType::Float32, vec![1, 1, 0, 4]).unwrap();
+    let v1 = Tensor::zeros(DataType::Float32, vec![1, 1, 0, 4]).unwrap();
+    let k2 = Tensor::zeros(DataType::Float32, vec![1, 1, 0, 6]).unwrap();
+    let v2 = Tensor::zeros(DataType::Float32, vec![1, 1, 0, 6]).unwrap();
+    let actual: BTreeMap<_, _> = names
+        .iter()
+        .cloned()
+        .zip(
+            session
+                .run(&[
+                    ("input_ids", &ids),
+                    ("position_ids", &pos),
+                    ("logits_indices", &last_idx),
+                    ("past_state.0.shortconv", &sc),
+                    ("past_key_values.1.key", &k1),
+                    ("past_key_values.1.value", &v1),
+                    ("past_state.2.key", &k2),
+                    ("past_state.2.value", &v2),
+                ])
+                .unwrap(),
+        )
+        .collect();
+    let expected = fixture.expected(IDS.len(), WINDOW, DataType::Float32);
+    assert_eq!(actual["logits"].shape, vec![1, 1, VOCAB]);
+    assert_eq!(actual["last_hidden_state"].shape, vec![1, IDS.len(), H]);
+    let last_expected = &expected["logits"][(IDS.len() - 1) * VOCAB..];
+    for (&got, &want) in actual["logits"].to_vec_f32().iter().zip(last_expected) {
+        assert!((got - want).abs() <= 0.0004 * (1. + want.abs()));
+    }
+    for (&got, &want) in actual["last_hidden_state"]
+        .to_vec_f32()
+        .iter()
+        .zip(&expected["last_hidden_state"])
+    {
+        assert!((got - want).abs() <= 0.0004 * (1. + want.abs()));
+    }
+}
+
+#[test]
 #[ignore = "requires the original LiquidAI LFM3-1.7B Q4_K_M checkpoint in LFM3_GGUF"]
 fn vendor_lfm3_q4_k_m_prefill_and_cached_decode_keep_weights_packed() {
     let path = std::env::var_os("LFM3_GGUF").expect("set LFM3_GGUF to the original vendor file");

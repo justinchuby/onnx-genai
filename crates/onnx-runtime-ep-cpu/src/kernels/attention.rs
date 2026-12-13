@@ -53,8 +53,8 @@ use onnx_runtime_ir::{DataType, Node};
 
 use super::check_arity;
 use super::sdpa::{
-    AttnBias, NoMask, QkCapture, QkCaptureStage, ScaleMode, SdpaConfig, SdpaTensors, StoragePlan,
-    StorageTensors, sdpa_f32, sdpa_f32_windowed, sdpa_storage,
+    AttnBias, NoBias, NoMask, QkCapture, QkCaptureStage, ScaleMode, SdpaConfig, SdpaTensors,
+    StoragePlan, StorageTensors, sdpa_f32, sdpa_f32_windowed, sdpa_storage,
 };
 use crate::dtype::{to_dense_f32_widen, write_dense_f32_narrow};
 
@@ -847,6 +847,7 @@ impl AttentionKernel {
             pad_limits: &pad_limits,
         };
         let mut bounds = Vec::new();
+        let mut storage_bounds_exact = false;
         if self.window.is_active() {
             bounds.reserve(batch * q_seq);
             for b in 0..batch {
@@ -861,22 +862,90 @@ impl AttentionKernel {
                     ));
                 }
             }
-        } else if self.is_causal && q_seq > 1 && matches!(operands, AttentionKv::Storage { .. }) {
-            // Bound causal prefill to `[0, min(valid, offset + i + 1))` so
-            // `sdpa_storage` skips the masked upper triangle completely.
+        } else if matches!(operands, AttentionKv::Storage { .. })
+            && (self.is_causal
+                || pad_limits.iter().any(Option::is_some)
+                || matches!(mask, Mask::Bool { .. }))
+        {
+            // Bound `sdpa_storage` to the active `[lo, hi)` key range per `(b, i)`.
             bounds.reserve(batch * q_seq);
             for b in 0..batch {
                 let valid = pad_limits[b].map_or(total_seq, |limit| {
                     (limit.max(0) as u64).min(total_seq as u64) as usize
                 });
                 for i in 0..q_seq {
-                    let end = offsets[b]
-                        .saturating_add(i as i64)
-                        .saturating_add(1)
-                        .max(0) as usize;
-                    bounds.push((0, end.min(valid)));
+                    let end = if self.is_causal {
+                        (offsets[b].saturating_add(i as i64).saturating_add(1).max(0) as usize)
+                            .min(valid)
+                    } else {
+                        valid
+                    };
+                    bounds.push((0, end));
                 }
             }
+        }
+        if matches!(operands, AttentionKv::Storage { .. }) && !bounds.is_empty() {
+            storage_bounds_exact = match &mask {
+                Mask::None => true,
+                Mask::Bool { data, shape } if shape.len() < 3 || shape[shape.len() - 3] == 1 => {
+                    // Tighten each `(b, i)` range against a head-broadcast boolean mask
+                    // (e.g. causal or sliding-window mask). When every row's active
+                    // region is a single contiguous `true` run, `bounds` completely
+                    // captures all masking so `sdpa_storage` can skip `bias.at()`.
+                    let mut all_contiguous = true;
+                    let mut tightened = bounds.clone();
+                    let last_dim = shape.last().copied().unwrap_or(total_seq);
+                    let row_limit = if !shape.is_empty() && last_dim < total_seq {
+                        last_dim
+                    } else {
+                        total_seq
+                    };
+                    for b in 0..batch {
+                        for i in 0..q_seq {
+                            let (lo, hi) = tightened[b * q_seq + i];
+                            let hi = hi.min(row_limit);
+                            if lo >= hi {
+                                tightened[b * q_seq + i] = (0, 0);
+                                continue;
+                            }
+                            let mut first_true = None;
+                            let mut last_true = 0usize;
+                            let mut seen_false_after_true = false;
+                            let mut hole = false;
+                            for j in lo..hi {
+                                if Mask::lookup_bool(data, shape, b, 0, i, j) {
+                                    if seen_false_after_true {
+                                        hole = true;
+                                        break;
+                                    }
+                                    if first_true.is_none() {
+                                        first_true = Some(j);
+                                    }
+                                    last_true = j;
+                                } else if first_true.is_some() {
+                                    seen_false_after_true = true;
+                                }
+                            }
+                            if hole {
+                                all_contiguous = false;
+                                break;
+                            }
+                            tightened[b * q_seq + i] = match first_true {
+                                Some(start) => (start, last_true + 1),
+                                None => (0, 0),
+                            };
+                        }
+                        if !all_contiguous {
+                            break;
+                        }
+                    }
+                    if all_contiguous {
+                        bounds = tightened;
+                    }
+                    all_contiguous
+                }
+                _ => false,
+            };
         }
         let window_bias = WindowMaskBias {
             mask: &mask,
@@ -953,7 +1022,9 @@ impl AttentionKernel {
                     v: value,
                     compute_precision: *compute,
                 };
-                let bias: &dyn AttnBias = if self.window.is_active() {
+                let bias: &dyn AttnBias = if storage_bounds_exact && !want_qk {
+                    &NoBias
+                } else if self.window.is_active() {
                     &window_bias
                 } else {
                     &bias
