@@ -262,7 +262,11 @@ impl Executor {
             && activation_memory_planning_enabled();
         self.prepare_run_storage(external, &resolved, stage2.excluded.as_ref())?;
         self.restore_omitted_initializer_inputs(external)?;
-        self.bind_run_inputs(inputs, stage2.excluded.is_none())?;
+        let stage2_pinned_sources = stage2
+            .plan
+            .as_ref()
+            .map_or(&[][..], |plan| plan.pinned_sources.as_slice());
+        self.bind_run_inputs(inputs, stage2_pinned_sources)?;
         drop(_phase_setup);
 
         // From here on a borrowed input handle may be installed in `buffers`;
@@ -801,7 +805,7 @@ impl Executor {
     fn bind_run_inputs<I: RunInput>(
         &mut self,
         inputs: &[(&str, I)],
-        borrow_ok: bool,
+        stage2_pinned_sources: &[ValueId],
     ) -> Result<()> {
         // --- Bind input bytes into their (now correctly sized) buffers ------
         // Every graph input reaches its kernel one of two ways. When the EP's
@@ -814,9 +818,10 @@ impl Executor {
         // byte counter rather than being folded into the setup bucket.
         let _s = phase_span!("run_scoped.bind_inputs");
         // A memoized (Stage-2) view plan retains views whose source is a buffer
-        // pointer and asserts that pointer is stable across runs. A borrowed
-        // input's address changes whenever the caller hands us a different
-        // tensor, so leave those runs on the copy path.
+        // pointer and asserts that pointer is stable across runs. Keep only the
+        // specific inputs referenced by `stage2_pinned_sources` on the copy
+        // path; unreferenced inputs (such as large recurrent/KV states) can
+        // still be borrowed zero-copy.
         let borrow_align = TensorLayout::contiguous().alignment;
         let mut input_bytes = 0usize;
         let mut borrowed_bytes = 0usize;
@@ -832,7 +837,7 @@ impl Executor {
                 .buffers
                 .get_mut(&vid)
                 .expect("input value has a buffer");
-            if borrow_ok
+            if !stage2_pinned_sources.contains(&vid)
                 && !bytes.is_empty()
                 && bytes.len() == buf.len()
                 // Take the device from the *buffer*, not from `self.ep`: in a

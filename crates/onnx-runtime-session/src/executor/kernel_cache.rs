@@ -1238,6 +1238,12 @@ impl CachedKernel {
 #[derive(Default)]
 pub(crate) struct KernelCache {
     pub(super) entries: FastMap<KernelKey, CachedKernel>,
+    /// Per-node key index mirroring `entries` so eviction and graph-rebind
+    /// lookup stay O(variants_per_node) instead of scanning the full cache.
+    /// Verified against `entries.len()` via `indexed_entry_count` so direct
+    /// mutations to `entries` self-heal cleanly.
+    node_keys: FastMap<u32, smallvec::SmallVec<[KernelKey; 4]>>,
+    indexed_entry_count: usize,
     /// Node-scoped immutable owners survive every compiled variant. Keep
     /// load-time provider ownership distinct from the kernel's shared memo.
     pub(super) constant_states: HashMap<NodeId, NodeConstantStates>,
@@ -1449,6 +1455,44 @@ impl KernelCache {
         kernel.last_used.store(self.tick(), Ordering::Relaxed);
     }
 
+    fn ensure_node_index(&mut self) {
+        if self.indexed_entry_count == self.entries.len() {
+            return;
+        }
+        self.node_keys.clear();
+        for key in self.entries.keys() {
+            self.node_keys
+                .entry(key.node)
+                .or_default()
+                .push(key.clone());
+        }
+        self.indexed_entry_count = self.entries.len();
+    }
+
+    fn insert_entry(&mut self, key: KernelKey, cached: CachedKernel) {
+        self.ensure_node_index();
+        let node = key.node;
+        if self.entries.insert(key.clone(), cached).is_none() {
+            self.node_keys.entry(node).or_default().push(key);
+            self.indexed_entry_count += 1;
+        }
+    }
+
+    fn remove_entry(&mut self, key: &KernelKey) -> Option<CachedKernel> {
+        self.ensure_node_index();
+        let removed = self.entries.remove(key)?;
+        if let Some(keys) = self.node_keys.get_mut(&key.node) {
+            if let Some(pos) = keys.iter().position(|existing| existing == key) {
+                keys.swap_remove(pos);
+            }
+            if keys.is_empty() {
+                self.node_keys.remove(&key.node);
+            }
+        }
+        self.indexed_entry_count -= 1;
+        Some(removed)
+    }
+
     /// Drop the least recently used variants of `node` beyond the per-node bound.
     ///
     /// A kernel's device workspaces are freed by its `Drop`, so the EP's captured
@@ -1462,13 +1506,22 @@ impl KernelCache {
         ep: &dyn ExecutionProvider,
         graph_tokens: [Option<DeviceGraphToken>; DeviceGraphSlot::COUNT],
     ) -> Result<()> {
+        self.ensure_node_index();
         let bound = variants_per_node();
-        let mut variants = self
-            .entries
+        let Some(keys) = self.node_keys.get(&node) else {
+            return Ok(());
+        };
+        if keys.len() <= bound {
+            return Ok(());
+        }
+        let mut variants: smallvec::SmallVec<[(u64, KernelKey); 8]> = keys
             .iter()
-            .filter(|(key, _)| key.node == node)
-            .map(|(key, cached)| (cached.last_used.load(Ordering::Relaxed), key.clone()))
-            .collect::<Vec<_>>();
+            .filter_map(|key| {
+                self.entries
+                    .get(key)
+                    .map(|cached| (cached.last_used.load(Ordering::Relaxed), key.clone()))
+            })
+            .collect();
         if variants.len() <= bound {
             return Ok(());
         }
@@ -1483,8 +1536,9 @@ impl KernelCache {
             ep.reset_owned_device_graph(token)?;
         }
         for (_, key) in variants.into_iter().take(surplus) {
-            self.entries.remove(&key);
-            self.evictions += 1;
+            if self.remove_entry(&key).is_some() {
+                self.evictions += 1;
+            }
         }
         Ok(())
     }
@@ -1589,24 +1643,35 @@ impl KernelCache {
                     constant_values,
                 )
             });
-            let rebind = graph_context.as_ref().and_then(|context| {
-                self.entries
-                    .iter()
-                    .filter(|(old, cached)| {
-                        old.node == key.node
-                            && old.shape_facts == key.shape_facts
-                            && cached
+            let rebind = if let Some(context) = graph_context.as_ref() {
+                self.ensure_node_index();
+                self.node_keys.get(&key.node).and_then(|keys| {
+                    keys.iter()
+                        .filter_map(|old| {
+                            if old.shape_facts != key.shape_facts {
+                                return None;
+                            }
+                            let cached = self.entries.get(old)?;
+                            if cached
                                 .graph_rebind
                                 .as_ref()
                                 .is_some_and(|previous| previous.matches(context))
-                            && cached
-                                .kernel
-                                .check_input_shape_rebind(&old.shapes, input_shapes)
-                                .is_ok()
-                    })
-                    .max_by_key(|(_, cached)| cached.last_used.load(Ordering::Relaxed))
-                    .map(|(old, _)| old.clone())
-            });
+                                && cached
+                                    .kernel
+                                    .check_input_shape_rebind(&old.shapes, input_shapes)
+                                    .is_ok()
+                            {
+                                Some((old, cached.last_used.load(Ordering::Relaxed)))
+                            } else {
+                                None
+                            }
+                        })
+                        .max_by_key(|(_, used)| *used)
+                        .map(|(old, _)| old.clone())
+                })
+            } else {
+                None
+            };
             if let Some(previous) = rebind {
                 // Retire captures before changing any cache or readiness state.
                 // A reset failure preserves the old binding and workspace memo.
@@ -1614,14 +1679,13 @@ impl KernelCache {
                     ep.reset_owned_device_graph(token)?;
                 }
                 let mut cached = self
-                    .entries
-                    .remove(&previous)
+                    .remove_entry(&previous)
                     .expect("selected live rebind candidate");
                 // Dropping subscribers revokes every old workspace collection.
                 // The same kernel and its immutable/state owners remain intact.
                 *cached.workspace.get_mut() = None;
                 self.touch_entry(&cached);
-                self.entries.insert(key.clone(), cached);
+                self.insert_entry(key.clone(), cached);
                 self.misses = next_misses;
                 artifact_readiness.advance_to(next_readiness);
             } else {
@@ -1749,7 +1813,7 @@ impl KernelCache {
                 let mut cached = CachedKernel::new(kernel);
                 cached.graph_rebind = graph_rebind;
                 self.touch_entry(&cached);
-                self.entries.insert(key.clone(), cached);
+                self.insert_entry(key.clone(), cached);
                 self.misses = next_misses;
                 // Kernel creation is the single publication chokepoint for
                 // executor-scoped provider artifacts. Invalidate permission here,
