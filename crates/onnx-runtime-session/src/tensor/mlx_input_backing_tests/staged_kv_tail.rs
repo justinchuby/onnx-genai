@@ -650,15 +650,18 @@ fn mlx_staged_kv_tail_through_native() {
         .collect();
         let plugin = Arc::new(
             crate::PluginExecutionProvider::new(
-                path.clone().into(),
-                None,
-                "mlx_staged_tail_fixture",
-                "mlx",
+                crate::NativePluginSpec::host(
+                    path.clone().into(),
+                    None,
+                    "mlx_staged_tail_fixture",
+                    "mlx",
+                    Default::default(),
+                    crate::HostPluginPlacement::Exclusive,
+                )
+                .unwrap(),
                 cpu.clone(),
-                Default::default(),
             )
-            .unwrap()
-            .without_cpu_fallback(),
+            .unwrap(),
         );
         let session = crate::InferenceSession::builder()
             .model_graph(

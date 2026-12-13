@@ -32,17 +32,17 @@ fn provider() -> anyhow::Result<Arc<PluginExecutionProvider>> {
             .context("set NXRT_ML_DRIFT_TEST_PLUGIN to the built Drift plugin")?,
     );
     let device = std::env::var("NXRT_ML_DRIFT_TEST_DEVICE").unwrap_or_else(|_| "metal".into());
-    Ok(Arc::new(
-        PluginExecutionProvider::new(
+    Ok(Arc::new(PluginExecutionProvider::new(
+        onnx_runtime_session::NativePluginSpec::host(
             plugin,
             Some(format!("ml_drift:{device}")),
             "ml_drift",
             &device,
-            Arc::new(CpuExecutionProvider::new()?),
             Default::default(),
-        )?
-        .without_cpu_fallback(),
-    ))
+            onnx_runtime_session::HostPluginPlacement::Exclusive,
+        )?,
+        Arc::new(CpuExecutionProvider::new()?),
+    )?))
 }
 
 #[test]

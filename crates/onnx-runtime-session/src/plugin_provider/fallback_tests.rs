@@ -156,14 +156,18 @@ impl ExecutionProvider for Fallback {
         Ok(())
     }
 }
-fn provider(cpu: Arc<Fallback>) -> PluginExecutionProvider {
+fn provider(cpu: Arc<Fallback>, placement: crate::HostPluginPlacement) -> PluginExecutionProvider {
     PluginExecutionProvider::new(
-        PathBuf::from("not-loaded-plugin.dylib"),
-        None,
-        "test",
-        "test",
+        crate::NativePluginSpec::host(
+            "not-loaded-plugin.dylib".into(),
+            None,
+            "test",
+            "test",
+            Default::default(),
+            placement,
+        )
+        .unwrap(),
         cpu,
-        Default::default(),
     )
     .unwrap()
 }
@@ -186,7 +190,7 @@ fn graph() -> (Graph, NodeId) {
 fn fallback_graph_claim_preserves_original_boundary_and_executor_scope() {
     let (graph, id) = graph();
     let cpu = Fallback::new(vec![id]);
-    let wrapper = provider(cpu.clone());
+    let wrapper = provider(cpu.clone(), crate::HostPluginPlacement::AllowCpuFallback);
     assert_eq!(wrapper.claim_graph(&graph).unwrap(), [id]);
     assert!(matches!(
         wrapper.nested_graph_policy(),
@@ -244,7 +248,7 @@ fn fallback_graph_claim_preserves_original_boundary_and_executor_scope() {
 fn fallback_graph_claim_rejects_duplicates_missing_and_plugin_owned_nodes() {
     let (mut graph, id) = graph();
     let cpu = Fallback::new(vec![id, id]);
-    let wrapper = provider(cpu.clone());
+    let wrapper = provider(cpu.clone(), crate::HostPluginPlacement::AllowCpuFallback);
     assert!(
         wrapper
             .claim_graph(&graph)
@@ -275,7 +279,7 @@ fn fallback_graph_claim_rejects_duplicates_missing_and_plugin_owned_nodes() {
 #[test]
 fn fallback_passes_run_once_on_each_side_of_plugin_partition() {
     let cpu = Fallback::new(vec![]);
-    let wrapper = provider(cpu.clone());
+    let wrapper = provider(cpu.clone(), crate::HostPluginPlacement::AllowCpuFallback);
     assert!(wrapper.partition_preparation_passes().is_empty());
     let passes = wrapper.custom_passes();
     assert_eq!(
@@ -287,7 +291,7 @@ fn fallback_passes_run_once_on_each_side_of_plugin_partition() {
         pass.run(&mut graph, &PassContext::new()).unwrap();
     }
     assert_eq!(*cpu.phases.lock().unwrap(), ["prepare", "compute"]);
-    let strict = provider(cpu).without_cpu_fallback();
+    let strict = provider(cpu, crate::HostPluginPlacement::Exclusive);
     assert_eq!(
         strict
             .custom_passes()
@@ -302,7 +306,7 @@ fn fallback_passes_run_once_on_each_side_of_plugin_partition() {
 fn strict_plugin_never_claims_or_compiles_fallback_graph_nodes() {
     let (graph, id) = graph();
     let cpu = Fallback::new(vec![id]);
-    let wrapper = provider(cpu.clone()).without_cpu_fallback();
+    let wrapper = provider(cpu.clone(), crate::HostPluginPlacement::Exclusive);
     assert!(wrapper.claim_graph(&graph).unwrap().is_empty());
     let node = graph.node(id);
     let error = wrapper

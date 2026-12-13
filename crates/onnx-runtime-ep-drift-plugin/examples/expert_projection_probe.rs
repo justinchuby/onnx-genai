@@ -85,17 +85,17 @@ fn main() -> anyhow::Result<()> {
         .attributes
         .insert("transB".into(), Attribute::Int(1));
     graph.insert_node(projection);
-    let provider = Arc::new(
-        PluginExecutionProvider::new(
+    let provider = Arc::new(PluginExecutionProvider::new(
+        onnx_runtime_session::NativePluginSpec::host(
             PathBuf::from(plugin),
             Some("ml_drift:metal".into()),
             "ml_drift",
             "metal",
-            cpu.clone(),
             Default::default(),
-        )?
-        .without_cpu_fallback(),
-    );
+            onnx_runtime_session::HostPluginPlacement::Exclusive,
+        )?,
+        cpu.clone(),
+    )?);
     let mut session = InferenceSession::builder()
         .model_graph(graph, Arc::new(store))
         .execution_provider(provider)

@@ -1,27 +1,22 @@
 # Runtime fork and rewind API
 
-## API landed
+This note records the original fork/rewind design. The API list below reflects
+the current logical position contract; later execution-state capabilities are
+documented in [Native session state](../../NATIVE_SESSION_STATE.md).
 
-`onnx-genai-engine` now exposes persistent-session rewind primitives:
+## API
 
-- `Engine::checkpoint_session(session_id) -> SessionCheckpoint`
-- `Engine::restore_session(checkpoint)`
+- `Engine::session_position(session_id) -> SessionPosition`
 - `Engine::rewind_session_by(session_id, RewindTokenCount) -> SessionPosition`
 - `Engine::rewind_session_to(session_id, SessionPosition)`
 - `Engine::prepare_session_fork(source, SessionPosition) -> SessionForkPlan`
 - `Engine::fork_session(SessionForkPlan) -> SessionId`
 
-`SessionCheckpoint` is a small public token-boundary handle:
-
-```rust
-pub struct SessionCheckpoint {
-    pub session_id: SessionId,
-    pub position: SessionPosition,
-}
-```
-
 `SessionPosition` and `RewindTokenCount` are newtypes, not bare `usize`, so
 callers must opt into absolute-vs-relative token-boundary conversion.
+A saved position does not identify a session, a history, or a workflow
+revision. Rewind truncates the named session's live history, not the history
+from which a caller originally read the coordinate.
 
 `SessionForkPlan` is a consuming capability and an inspectable participant list.
 Admission deep-clones every fallible value and validates every backend before a
@@ -85,16 +80,16 @@ paged KV uses CoW pages and can fork a retained earlier committed position when
 no non-position-addressable participant is present. Static/shared-buffer and
 native participants without clone/import support fail before child creation.
 
-## Backend support matrix
+## Backend support at the time of the original design
 
-| Decode path | Rewind | Fork |
+| Decode path | Rewind at the time | Fork at the time |
 |---|---|---|
 | Native single-session backend | Not supported by persistent-session APIs | Declined before child: no per-session native snapshot/import participant |
 | ORT static-cache/shared-buffer runner | Cursor rewind only where supported | Declined before child: fixed mutable buffers expose no clone/import |
 | ORT ZeroCopyRebind PastPresent runner | Backend-specific | Current committed position; exported KV and fixed state are cloned |
 | ORT sliding-window/materialized paged KV | Supported only to retained positions | Current or retained historical committed position; CoW pages |
 | Draft/speculative session state | Rewound alongside target | Forked as one transitive target/draft cascade when every participant admits |
-| Interpreted workflow state | Checkpoint adapter/runtime dependent | Current committed boundary; semantic values, effects, and output baselines clone together |
+| Interpreted workflow state | Runtime dependent | Current committed boundary; semantic values, effects, and output baselines clone together |
 
 ## REPL integration notes
 

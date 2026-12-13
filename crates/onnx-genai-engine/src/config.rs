@@ -1010,12 +1010,11 @@ pub enum SpeculativeMode {
 /// Identifier for a persistent generation session.
 pub type SessionId = SequenceId;
 
-/// Absolute committed logical position within a persistent session.
+/// Absolute logical token coordinate within a persistent session.
 ///
-/// This is a token boundary for autoregressive sessions and a committed
-/// invocation boundary for a generic stateful workflow that declares no token
-/// continuation. Newtyping positions keeps APIs from accepting an arbitrary
-/// `usize` where a session boundary is required.
+/// A position does not identify a session, its history, or a committed workflow
+/// invocation. Equal positions can describe different states, and a position
+/// alone does not establish that its owner can rewind to it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub struct SessionPosition(usize);
 
@@ -1045,19 +1044,6 @@ impl RewindTokenCount {
     pub const fn get(self) -> usize {
         self.0
     }
-}
-
-/// Opaque checkpoint for a persistent generation session.
-///
-/// The checkpoint records the logical token boundary that can later be passed to
-/// [`Engine::restore_session`](crate::Engine::restore_session). It is only valid
-/// for the session that produced it.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct SessionCheckpoint {
-    /// Session whose logical token stream was checkpointed.
-    pub session_id: SessionId,
-    /// Logical token position retained by the checkpoint.
-    pub position: SessionPosition,
 }
 
 /// Distributed KV connector backend selection (DESIGN §38, K3).

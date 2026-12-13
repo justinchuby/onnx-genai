@@ -11,6 +11,8 @@
 //! `native-backend` was off, which is how a CUDA-only CI job started failing on
 //! a type it never uses.
 
+pub use onnx_runtime_ep_api::abi::StrictDevicePluginSpec;
+
 /// Explicit retained Host capacities for one native plugin session.
 ///
 /// Minimum capacity is required; preferred capacity is a single non-reclaiming
@@ -76,109 +78,9 @@ pub enum NativeDecodeDevice {
         /// Some admits original mappings under the Engine's governed Host domain.
         plugin_host_resources: Option<NativePluginHostResources>,
     },
-    /// Strict Device execution for static, stateless workflow components only.
-    TrustedDevicePlugin(TrustedDevicePlugin),
-}
-
-/// An explicitly trusted plugin configuration for synchronous Device execution.
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub struct TrustedDevicePlugin {
-    library: std::path::PathBuf,
-    registration_name: Option<String>,
-    provider_name: String,
-    device_label: String,
-    session_options: onnx_runtime_ep_api::abi::PluginSessionOptions,
-    empty_enumeration: bool,
-    explicit_device_extents: bool,
-    governed_device: Option<onnx_runtime_ep_api::abi::GovernedDeviceMemory>,
-}
-
-impl TrustedDevicePlugin {
-    /// Bind a trusted image and its options to one Device profile.
-    ///
-    /// # Safety
-    /// The image loaded from `library` must be trusted for the lifetime of this
-    /// configuration and its clones. All invocation work must be ordered before
-    /// the supplied stream's flush (if applicable) and synchronous readback.
-    /// No detached work may retain boundary allocations or compute state past
-    /// readback. These guarantees must hold for the selected registration,
-    /// device and options.
-    pub unsafe fn new(
-        library: std::path::PathBuf,
-        registration_name: Option<String>,
-        provider_name: String,
-        device_label: String,
-        session_options: onnx_runtime_ep_api::abi::PluginSessionOptions,
-        empty_enumeration: bool,
-    ) -> Self {
-        Self {
-            library,
-            registration_name,
-            provider_name,
-            device_label,
-            session_options,
-            empty_enumeration,
-            explicit_device_extents: false,
-            governed_device: None,
-        }
-    }
-
-    /// Allow authored append-growing state to use symbolic Device geometry.
-    ///
-    /// # Safety
-    /// The selected plugin must compile symbolic boundaries and validate concrete
-    /// output shapes before writing, as required by the explicit Device ABI.
-    pub unsafe fn with_explicit_device_extents(mut self) -> Self {
-        self.explicit_device_extents = true;
-        self
-    }
-
-    #[cfg(feature = "native-backend")]
-    pub(crate) fn explicit_device_extents(&self) -> bool {
-        self.explicit_device_extents
-    }
-
-    /// Require a Native factory funded by this explicitly bound host authority.
-    pub fn require_governed_factory(
-        mut self,
-        memory: onnx_runtime_ep_api::abi::GovernedDeviceMemory,
-    ) -> Self {
-        self.governed_device = Some(memory);
-        self
-    }
-
-    #[cfg(feature = "native-backend")]
-    pub(crate) fn provider_name(&self) -> &str {
-        &self.provider_name
-    }
-
-    #[cfg(feature = "native-backend")]
-    pub(crate) fn library(&self) -> &std::path::Path {
-        &self.library
-    }
-
-    #[cfg(feature = "native-backend")]
-    pub(crate) fn execution_provider(
-        &self,
-        cpu: std::sync::Arc<dyn onnx_runtime_ep_api::ExecutionProvider>,
-    ) -> onnx_runtime_ep_api::Result<onnx_runtime_session::PluginExecutionProvider> {
-        // SAFETY: Only the unsafe constructor can mint this immutable configuration.
-        let provider = unsafe {
-            onnx_runtime_session::PluginExecutionProvider::new_trusted_device(
-                self.library.clone(),
-                self.registration_name.clone(),
-                self.provider_name.clone(),
-                self.device_label.clone(),
-                cpu,
-                self.session_options.clone(),
-                self.empty_enumeration,
-            )
-        }?;
-        match &self.governed_device {
-            Some(memory) => provider.require_governed_factory(memory.clone()),
-            None => Ok(provider),
-        }
-    }
+    /// Strict Device execution for static workflow components or explicitly
+    /// authored buffered decoder state.
+    TrustedDevicePlugin(StrictDevicePluginSpec),
 }
 
 impl NativeDecodeDevice {
@@ -243,14 +145,16 @@ pub(crate) fn hybrid_expert_execution_provider(
     )?
         .context("hybrid expert placement requires actual plugin Host arenas and original mapped-source funding")?;
     let target = onnx_runtime_session::PluginExecutionProvider::new(
-        library.clone(),
-        registration_name.clone(),
-        provider_name.clone(),
-        device_label.clone(),
+        onnx_runtime_session::NativePluginSpec::host(
+            library.clone(),
+            registration_name.clone(),
+            provider_name.clone(),
+            device_label.clone(),
+            session_options.clone(),
+            onnx_runtime_session::HostPluginPlacement::Exclusive,
+        )?,
         cpu.clone(),
-        session_options.clone(),
-    ).with_context(|| format!("initialize strict hybrid expert target {provider_name:?} on {device_label:?} from '{}'", library.display()))?
-        .without_cpu_fallback();
+    ).with_context(|| format!("initialize strict hybrid expert target {provider_name:?} on {device_label:?} from '{}'", library.display()))?;
     let provider = cpu
         .fork_with_all_expert_body_provider(
             std::sync::Arc::new(target),
@@ -260,12 +164,15 @@ pub(crate) fn hybrid_expert_execution_provider(
     let provider: std::sync::Arc<dyn onnx_runtime_ep_api::ExecutionProvider> = if *offload_graph {
         std::sync::Arc::new(
             onnx_runtime_session::PluginExecutionProvider::new(
-                library.clone(),
-                registration_name.clone(),
-                provider_name.clone(),
-                device_label.clone(),
+                onnx_runtime_session::NativePluginSpec::host(
+                    library.clone(),
+                    registration_name.clone(),
+                    provider_name.clone(),
+                    device_label.clone(),
+                    session_options.clone(),
+                    onnx_runtime_session::HostPluginPlacement::AllowCpuFallback,
+                )?,
                 provider,
-                session_options.clone(),
             ).with_context(|| format!(
                 "initialize graph offload for hybrid target {provider_name:?} on {device_label:?} from '{}'",
                 library.display()
@@ -313,19 +220,22 @@ pub(crate) fn plugin_execution_provider(
     cpu: std::sync::Arc<dyn onnx_runtime_ep_api::ExecutionProvider>,
     session_options: onnx_runtime_ep_api::abi::PluginSessionOptions,
 ) -> onnx_runtime_ep_api::Result<onnx_runtime_session::PluginExecutionProvider> {
-    let provider = onnx_runtime_session::PluginExecutionProvider::new(
-        library,
-        registration_name,
-        provider_name.clone(),
-        provider_name,
+    use onnx_runtime_session::HostPluginPlacement;
+    onnx_runtime_session::PluginExecutionProvider::new(
+        onnx_runtime_session::NativePluginSpec::host(
+            library,
+            registration_name,
+            provider_name.clone(),
+            provider_name,
+            session_options,
+            if require_full_graph {
+                HostPluginPlacement::Exclusive
+            } else {
+                HostPluginPlacement::AllowCpuFallback
+            },
+        )?,
         cpu,
-        session_options,
-    )?;
-    Ok(if require_full_graph {
-        provider.without_cpu_fallback()
-    } else {
-        provider
-    })
+    )
 }
 
 #[cfg(feature = "native-backend")]

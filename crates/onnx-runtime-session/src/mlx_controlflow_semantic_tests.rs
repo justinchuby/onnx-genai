@@ -14,8 +14,19 @@ fn plugin() -> Arc<PluginExecutionProvider> {
         ),
     );
     Arc::new(
-        PluginExecutionProvider::new(library.into(), None, "mlx", "mlx", cpu, Default::default())
+        PluginExecutionProvider::new(
+            crate::NativePluginSpec::host(
+                library.into(),
+                None,
+                "mlx",
+                "mlx",
+                Default::default(),
+                crate::HostPluginPlacement::AllowCpuFallback,
+            )
             .unwrap(),
+            cpu,
+        )
+        .unwrap(),
     )
 }
 fn session(graph: Graph, ep: Arc<PluginExecutionProvider>) -> InferenceSession {

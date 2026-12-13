@@ -301,14 +301,16 @@ fn compile_region(
     }
     let nodes = region.nodes.len();
     let provider = PluginExecutionProvider::new(
-        plugin,
-        Some("ml_drift:metal".into()),
-        "ml_drift",
-        "metal",
+        onnx_runtime_session::NativePluginSpec::host(
+            plugin,
+            Some("ml_drift:metal".into()),
+            "ml_drift",
+            "metal",
+            Default::default(),
+            onnx_runtime_session::HostPluginPlacement::Exclusive,
+        )?,
         Arc::new(CpuExecutionProvider::new()?),
-        Default::default(),
-    )?
-    .without_cpu_fallback();
+    )?;
     let mut build = InferenceSession::builder()
         .model_graph(region, Arc::new(Default::default()))
         .execution_provider(Arc::new(provider));

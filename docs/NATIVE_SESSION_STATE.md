@@ -33,6 +33,23 @@ materialized state and rewind capability. Non-addressable recurrent state can
 continue along its live prefix, but an unsupported rewind is refused rather than
 replaying arbitrary state or pretending a logical token count restored execution.
 
+`Engine::session_position(session)` reads a `SessionPosition`, a logical token
+coordinate. It does not record token IDs, materialized KV, or an invocation
+revision. `rewind_session_to(session, position)` or `rewind_session_by` truncates
+the current history when supported; at the same coordinate, a divergent history
+remains divergent. Hosted conversations report their declared prompt
+continuation length. Other workflows report counted generated tokens, which may
+stay unchanged across committed turns. Only supported Native hosted profiles can
+truncate replayed decoder history while retaining frozen encoder state.
+
+Use `checkpoint_native_session` and `restore_native_session_checkpoint` for a
+supported exact Native boundary on its original live session and reset epoch.
+`checkpoint_workflow_session` and `restore_workflow_session_checkpoint` capture
+and restore declared semantic workflow cells under their own contract; they
+are not generic snapshots of every execution participant. A token position
+does not substitute for either checkpoint, an owner-affine snapshot, or a
+portable state file.
+
 The ordinary Native-core frame includes every loaded independent Native MTP,
 Draft or CPU Eagle participant even when the request used explicit speculation
 `None`. MTP kernels retain their declared proposal-local or session-retained

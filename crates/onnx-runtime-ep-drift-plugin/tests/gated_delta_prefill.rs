@@ -63,17 +63,17 @@ fn graph(n: usize, heads: usize, query_heads: usize, width: usize) -> Graph {
 #[ignore = "requires matched Metal Drift plugin and native libraries"]
 fn benchmark() -> anyhow::Result<()> {
     let plugin = PathBuf::from(std::env::var_os("NXRT_ML_DRIFT_TEST_PLUGIN").unwrap());
-    let ep = Arc::new(
-        PluginExecutionProvider::new(
+    let ep = Arc::new(PluginExecutionProvider::new(
+        onnx_runtime_session::NativePluginSpec::host(
             plugin,
             Some("ml_drift:metal".into()),
             "ml_drift",
             "metal",
-            Arc::new(CpuExecutionProvider::new()?),
             Default::default(),
-        )?
-        .without_cpu_fallback(),
-    );
+            onnx_runtime_session::HostPluginPlacement::Exclusive,
+        )?,
+        Arc::new(CpuExecutionProvider::new()?),
+    )?);
     let lengths =
         std::env::var("NXRT_GDN_BENCH_LENGTHS").unwrap_or_else(|_| "1,64,256,1024,2048".into());
     let output_dir = std::env::var_os("NXRT_GDN_OUTPUTS").map(PathBuf::from);

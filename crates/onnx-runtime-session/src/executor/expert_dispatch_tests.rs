@@ -133,12 +133,16 @@ pub(super) fn check_affine_expert_source(use_mlx: bool, funded: bool) {
             .expect("set NXRT_MLX_PLUGIN_PATH to the real MLX plugin library");
         Arc::new(
             crate::PluginExecutionProvider::new(
-                path.into(),
-                None,
-                "mlx_affine",
-                "mlx",
+                crate::NativePluginSpec::host(
+                    path.into(),
+                    None,
+                    "mlx_affine",
+                    "mlx",
+                    Default::default(),
+                    crate::HostPluginPlacement::AllowCpuFallback,
+                )
+                .unwrap(),
                 host.clone(),
-                Default::default(),
             )
             .unwrap(),
         )

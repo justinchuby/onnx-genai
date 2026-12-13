@@ -876,6 +876,41 @@ mod tests {
     }
 
     #[test]
+    fn native_session_position_truncates_live_history_without_restoring_saved_state()
+    -> anyhow::Result<()> {
+        let mut engine = engine("tiny-native-engine")?;
+        let source = engine.create_session()?;
+        assert_eq!(engine.session_position(source)?, SessionPosition::new(0));
+        engine.generate_in_session(source, request([0, 0], 2))?;
+        let saved_position = engine.session_position(source)?;
+        let saved = engine.checkpoint_native_session(source)?;
+        assert_eq!(saved_position, saved.position());
+
+        engine.rewind_session_to(source, SessionPosition::new(1))?;
+        let mut append = request([1], 3);
+        append.options.session_prompt_mode = crate::SessionPromptMode::Append;
+        engine.generate_in_session(source, append)?;
+        let live_history = engine.native_sessions[&source].tokens.clone();
+        assert!(live_history.len() > saved_position.get());
+
+        engine.rewind_session_to(source, saved_position)?;
+        assert_eq!(engine.session_position(source)?, saved_position);
+        assert_eq!(
+            engine.native_sessions[&source].tokens,
+            live_history[..saved_position.get()]
+        );
+        assert_ne!(engine.native_sessions[&source].tokens, saved.tokens);
+
+        engine.restore_native_session_checkpoint(&saved)?;
+        assert_eq!(engine.session_position(source)?, saved_position);
+        assert_eq!(engine.native_sessions[&source].tokens, saved.tokens);
+        let NativeCheckpointBoundary::Host(boundary) = &saved.boundary else {
+            panic!("CPU checkpoint fixture must own a host boundary");
+        };
+        assert_same_physical(&mut engine, boundary.snapshot())
+    }
+
+    #[test]
     fn native_session_checkpoint_reuses_active_and_dormant_exact_boundaries() -> anyhow::Result<()>
     {
         let mut engine = engine("tiny-native-random-state")?;

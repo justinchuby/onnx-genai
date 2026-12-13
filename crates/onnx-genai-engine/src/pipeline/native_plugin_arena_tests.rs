@@ -6,6 +6,9 @@ use std::collections::BTreeSet;
 #[test]
 fn trusted_device_plugin_runs_static_engine_component_without_host_fallback() -> anyhow::Result<()>
 {
+    use onnx_runtime_session::{
+        PluginDeviceEnumeration, PluginDeviceFactory, PluginDeviceGeometry,
+    };
     let crates = Path::new(env!("CARGO_MANIFEST_DIR")).join("..");
     let root = tempfile::tempdir()?;
     let library = root.path().join("fixture.so");
@@ -66,16 +69,32 @@ fn trusted_device_plugin_runs_static_engine_component_without_host_fallback() ->
         "{error:#}"
     );
     // SAFETY: The fixture copies and computes synchronously and never retains boundary buffers.
-    let device = NativeDecodeDevice::TrustedDevicePlugin(unsafe {
-        crate::TrustedDevicePlugin::new(
+    let strict_spec = |library, geometry| unsafe {
+        crate::StrictDevicePluginSpec::new(
             library,
             Some("initializer".into()),
-            "fixture".into(),
-            "custom:42".into(),
+            "fixture",
+            onnx_runtime_ir::DeviceType::Custom(42),
             Default::default(),
-            true,
+            PluginDeviceFactory::Standard(PluginDeviceEnumeration::Plugin),
+            geometry,
         )
-    });
+    };
+    let symbolic = NativeDecodeDevice::TrustedDevicePlugin(strict_spec(
+        root.path().join("must-not-load.so"),
+        PluginDeviceGeometry::Symbolic,
+    )?);
+    let error = load(&symbolic)
+        .err()
+        .expect("workflow must reject symbolic geometry before loading the plugin");
+    assert!(
+        format!("{error:#}").contains("requires Strict Device with Static geometry"),
+        "{error:#}"
+    );
+    let device = NativeDecodeDevice::TrustedDevicePlugin(strict_spec(
+        library,
+        PluginDeviceGeometry::Static,
+    )?);
     let device = crate::engine::resolve_native_decode_device(Some(device), &Default::default())?;
     let error =
         crate::native_decode::NativeDecodeSession::load_with_io(&path, device.clone(), None, None)
@@ -84,7 +103,8 @@ fn trusted_device_plugin_runs_static_engine_component_without_host_fallback() ->
     assert!(
         error
             .to_string()
-            .contains("decoder state or retained arenas")
+            .contains("does not support trusted Device retained state"),
+        "{error:#}"
     );
     let mut components = load(&device)?;
     let x = Value::from_f32_slice_as(&[5.], &[1], DataType::Float32)?;
@@ -323,12 +343,15 @@ fn shared_plugin_provider_keeps_each_graphs_actual_compiled_artifact() -> anyhow
         onnx_runtime_ep_cpu::CpuExecutionProvider::initialized_with_resources(Default::default())?,
     );
     let plugin = Arc::new(onnx_runtime_session::PluginExecutionProvider::new(
-        library,
-        None,
-        "shared_semantic_plugin",
-        "mlx",
+        onnx_runtime_session::NativePluginSpec::host(
+            library,
+            None,
+            "shared_semantic_plugin",
+            "mlx",
+            Default::default(),
+            onnx_runtime_session::HostPluginPlacement::AllowCpuFallback,
+        )?,
         cpu.clone(),
-        Default::default(),
     )?);
     let build = |path: &Path| {
         InferenceSession::builder()

@@ -18,14 +18,16 @@ fn rejects_stale_region_backend() -> anyhow::Result<()> {
     );
     let device = std::env::var("NXRT_ML_DRIFT_TEST_DEVICE").unwrap_or_else(|_| "metal".into());
     let provider = PluginExecutionProvider::new(
-        plugin,
-        Some(format!("ml_drift:{device}")),
-        "ml_drift",
-        &device,
+        onnx_runtime_session::NativePluginSpec::host(
+            plugin,
+            Some(format!("ml_drift:{device}")),
+            "ml_drift",
+            &device,
+            Default::default(),
+            onnx_runtime_session::HostPluginPlacement::Exclusive,
+        )?,
         Arc::new(CpuExecutionProvider::new()?),
-        Default::default(),
-    )?
-    .without_cpu_fallback();
+    )?;
     let mut graph = Graph::new();
     graph.opset_imports.insert(String::new(), 18);
     let left = graph.create_named_value("left", DataType::Float32, static_shape([1, 1]));

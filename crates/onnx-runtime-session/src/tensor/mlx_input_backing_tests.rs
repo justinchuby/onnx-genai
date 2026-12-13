@@ -203,12 +203,16 @@ fn check(compiled: bool) {
     let resources = Arc::new(ExecutionResources::new(domain, scopes).unwrap());
     let plugin = Arc::new(
         crate::PluginExecutionProvider::new(
-            path.into(),
-            None,
-            "registered_input_fixture",
-            "mlx",
+            crate::NativePluginSpec::host(
+                path.into(),
+                None,
+                "registered_input_fixture",
+                "mlx",
+                Default::default(),
+                crate::HostPluginPlacement::AllowCpuFallback,
+            )
+            .unwrap(),
             cpu.clone(),
-            Default::default(),
         )
         .unwrap(),
     );
@@ -398,15 +402,18 @@ fn mlx_fixed_scatter_copies_only_one_aliased_row() {
     );
     let plugin = Arc::new(
         crate::PluginExecutionProvider::new(
-            path.into(),
-            None,
-            "mlx_scatter_fixture",
-            "metal",
+            crate::NativePluginSpec::host(
+                path.into(),
+                None,
+                "mlx_scatter_fixture",
+                "metal",
+                Default::default(),
+                crate::HostPluginPlacement::Exclusive,
+            )
+            .unwrap(),
             cpu.clone(),
-            Default::default(),
         )
-        .unwrap()
-        .without_cpu_fallback(),
+        .unwrap(),
     );
     let mut session = crate::InferenceSession::builder()
         .model_graph(g, Arc::new(WeightStore::new()))
@@ -593,15 +600,18 @@ fn mlx_linear_tensor_scatter_publishes_only_the_aliased_interval() {
     let cpu = Arc::new(CpuExecutionProvider::new().unwrap());
     let plugin = Arc::new(
         crate::PluginExecutionProvider::new(
-            path.into(),
-            None,
-            "mlx_tensor_scatter_fixture",
-            "metal",
+            crate::NativePluginSpec::host(
+                path.into(),
+                None,
+                "mlx_tensor_scatter_fixture",
+                "metal",
+                Default::default(),
+                crate::HostPluginPlacement::Exclusive,
+            )
+            .unwrap(),
             cpu,
-            Default::default(),
         )
-        .unwrap()
-        .without_cpu_fallback(),
+        .unwrap(),
     );
     let mut session = crate::InferenceSession::builder()
         .model_graph(graph, Arc::new(WeightStore::new()))
@@ -807,12 +817,16 @@ fn completion_gate(mode: u32, scoped: bool) {
         );
         let plugin = Arc::new(
             crate::PluginExecutionProvider::new(
-                worker_path.clone(),
-                None,
-                "completion_gate_fixture",
-                "mlx",
+                crate::NativePluginSpec::host(
+                    worker_path.clone(),
+                    None,
+                    "completion_gate_fixture",
+                    "mlx",
+                    Default::default(),
+                    crate::HostPluginPlacement::AllowCpuFallback,
+                )
+                .unwrap(),
                 cpu.clone(),
-                Default::default(),
             )
             .unwrap(),
         );

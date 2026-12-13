@@ -12,6 +12,9 @@ static size_t staged_compute_calls;
 size_t fixture_staged_compute_calls(void) { return staged_compute_calls; }
 static size_t resident_calls;
 static size_t resident_uploads, resident_readbacks;
+static size_t stream_creations;
+
+size_t fixture_device_stream_creations(void) { return stream_creations; }
 
 #define CHECK(call) do { OrtStatus *s = (call); if (s) return s; } while (0)
 
@@ -40,6 +43,7 @@ static OrtStatus *create_stream(OrtEpFactory *factory, const OrtMemoryDevice *de
         .Flush = stream_flush, .Release = stream_release,
     };
     *out = &stream->api;
+    ++stream_creations;
     return NULL;
 }
 

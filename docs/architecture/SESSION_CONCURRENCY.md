@@ -1221,10 +1221,8 @@ long generations. Three consequences:
 | `reset_session` | `session.worker` | Mutating: takes the lease. A reset racing a live turn is a conflict, not a truncation |
 | `close_session` | `session.worker` | Mutating: takes the lease. Closing under a live turn is a conflict; the caller cancels first (§6) then closes |
 | `fork_session` | Source `session.worker`, and the fork **stays on that worker** | Forced: a fork shares paged-KV pages copy-on-write with its source, and pages live in one worker's `PageTable` |
-| `checkpoint_session` | `session.worker`, read-only | Takes no exclusive lease; a checkpoint concurrent with a turn is refused rather than allowed to capture a half-written conversation |
-| `restore_session` | checkpoint's **existing** worker placement | Mutating: takes the lease. Restore is a rewind of a live session, not a create — see below |
-| `rewind_session_by`, `rewind_session_to` | `session.worker` | Mutating: take the lease. Both are `&mut self` (`engine/runtime.rs:1590-1594`, `:1608-1612`) and truncate the session's KV |
-| `session_token_count`, `session_prefill_carry` | `session.worker`, read-only | These are `&self` today (`engine/runtime.rs:1742,1788`) and remain read-only queries |
+| `rewind_session_by`, `rewind_session_to` | `session.worker` | Mutating: take the lease. May truncate the current logical history only when the execution profile admits it |
+| `session_position`, `session_token_count`, `session_prefill_carry` | `session.worker`, read-only | Report the committed token coordinate, its raw count, or the prefill carry; none captures execution state |
 
 **What of this table is routed today.** The HTTP surface exposes four
 of these operations: `create_session` (`POST /v1/sessions`), sessionful and
@@ -1233,15 +1231,12 @@ sessionless `generate` (the completion routes), and `close_session`
 (`POST /v1/sessions/{id}/fork`). They follow the table —
 close takes the lease, a sessionful generate takes it, a sessionless one does
 not, and fork holds the source lease and places the child on the same worker.
-`session_token_count`/`session_prefill_carry` remain read-only queries,
-with the carry read now performed under the calling turn's own lease so it cannot
-observe a conversation another turn is rewriting. `reset_session`,
-`rewind_session_by`/`rewind_session_to`, `checkpoint_session` and
-`restore_session` have **no route and no driver command**: they are `&mut Engine`
-methods reachable only from the worker thread that owns the engine, so there is
-no routing-layer caller for the lease to guard. They are not exempt from the
-table — they are unrouted, and the phase that routes them takes the lease in the
-same place `close_session` does. §12.1's test 5 (reset racing a turn) is
+The token queries remain read-only, with the carry read performed under the
+calling turn's own lease so it cannot observe a conversation another turn is
+rewriting. `session_position`, `reset_session`, and both rewind methods have
+**no session route and no driver command**. They are local engine methods; if
+routed in the future, mutations take the lease in the same place `close_session`
+does. §12.1's test 5 (reset racing a turn) is
 therefore deferred with them; the close-racing-a-turn case, which is the same
 shape, is covered instead.
 
@@ -1295,7 +1290,7 @@ by an insertion nets to zero, an insertion below the bound counts one, an
 explicit close counts one departure exactly once, and a refusal, which mutates
 nothing, counts nothing.
 
-Three routing rules deserve their reasons stated.
+Two routing rules deserve their reasons stated.
 
 **Reset and close take the lease.** They are mutations of the conversation, and
 `reset_session`'s own comment describes exactly the state a concurrent turn
@@ -1312,53 +1307,15 @@ on the source worker. This is not a simplification: copy-on-write over a
 `PageTable` requires source and child in one table, while non-KV semantic state,
 effects, and output baselines are cloned before the child is published.
 
-**Checkpoint is read-only but not lease-free.** It observes the conversation, so
-it must not observe it mid-write. It does not *hold* the exclusive lease for its
-duration in a way that would make checkpointing block generation; it fails fast
-if the lease is held, matching the retryable contract
-(`capability.rs:57-61`).
-
-**Restore routes by the checkpoint's own session id, and checkpoints are not
-portable across worker counts.** `SessionCheckpoint` is deliberately small — it
-is `{ session_id: SessionId, position: SessionPosition }` (`config.rs:433-438`) —
-and `restore_session` is a thin wrapper that forwards to the rewind machinery for
-*that* session:
-
-```rust
-pub fn restore_session(&mut self, checkpoint: SessionCheckpoint) -> anyhow::Result<()> {
-    self.rewind_session_to(checkpoint.session_id, checkpoint.position)
-}
-```
-— `engine/runtime.rs:1580-1582`
-
-So restore is not "create a session from a snapshot". It is a rewind of a session
-that is still alive, whose KV pages and prefix-cache references still exist on
-one worker, and whose own doc comment says as much: restoring *"uses the same
-rewind machinery as speculative decoding and keeps prefix-cache page ownership
-intact"* (`engine/runtime.rs:1564-1569`). Routing it anywhere but
-`checkpoint.session_id`'s existing shard would target a page table that does not
-contain the session at all.
-
-Three consequences follow, and all three are normative:
-
-1. **Restore takes the exclusive lease**, because it mutates the conversation's
-   logical length exactly as `rewind_session_to` does.
-2. **A checkpoint is only meaningful while its session is live.** The doc comment
-   already says *"Checkpoints are invalid after the session is closed or reset"*
-   (`engine/runtime.rs:1568-1569`); the shard model adds that it is also invalid
-   after its owning worker is lost (§7), and that case returns the same typed
-   worker-failure error rather than a confusing "session not found".
-3. **Checkpoints are not portable across worker counts, and must not be made to
-   look portable.** A `SessionCheckpoint` carries a `SessionId`, and once
-   `SessionId` encodes a `ShardIndex` (§4.1) a checkpoint minted under `W = 4`
-   names a shard that may not exist under `W = 2`. Because the type is public,
-   this must be a typed refusal — a checkpoint whose shard is out of range for
-   the current pool is rejected naming the checkpoint's shard and the current
-   `W`, never silently remapped onto a different worker. Remapping would attach a
-   conversation's logical position to a page table that never held it. If
-   cross-`W` portability is wanted later it needs a real serialized snapshot of
-   the KV state, which is a different feature with a different cost, and §14
-   records it as an open question rather than implying this design provides it.
+**A logical position is not saved state.** `session_position` returns a
+`SessionPosition` with no session identity, history, or workflow revision. An
+explicit rewind targets the named session's live history at that coordinate,
+which may differ from the history that produced it. Hosted workflows without
+declared prompt continuation report counted generated tokens, not the number of
+committed turns; even a constant position does not identify a committed state.
+The profile must admit actual truncation. Exact Native checkpoints, workflow
+checkpoints, owner-affine captures, and supported portable state files have
+separate contracts; see [Native session state](../NATIVE_SESSION_STATE.md).
 
 ### 5.1 Server-side identity is unaffected
 
@@ -1495,9 +1452,8 @@ recreated. Silently recreating it would report a lost conversation as a success,
 which is the same class of dishonesty as answering a busy session with a slow
 200 instead of a 409.
 
-Any `SessionCheckpoint` naming a session on the dead shard becomes invalid with
-it, and is refused by the same typed worker-failure error rather than by a
-"session not found" that would suggest the id was never real (§5).
+A saved logical position cannot recover a session lost with its worker. A rewind
+still names a live session and obeys the same worker-failure policy (§5).
 
 Whether the pool degrades to `W-1` or the engine fails as a whole is an operator
 policy with a stated default: **degrade**, because a serving process that keeps
@@ -1776,8 +1732,8 @@ sufficient.
    shared across threads at all. Even if that were fixed, a read lock would buy
    nothing: almost every session operation takes `&mut self` —
    `create_session` (`engine/runtime.rs:1501`), `reset_session` (`:1662`),
-   `close_session` (`:1716`), `rewind_session_by` (`:1590`), `rewind_session_to`
-   (`:1608`), `restore_session` (`:1580`), `fork_session` (`:1638`), and
+   `close_session` (`:1716`),    `rewind_session_by` (`:1590`), `rewind_session_to`
+   (`:1608`), `fork_session` (`:1638`), and
    `generate_in_session` (`:1138-1139`) — so they would all need the write lock
    regardless.
 
@@ -2392,13 +2348,10 @@ rows in flight.
    prefix. A host-side shared prefix store that each worker materializes from is
    possible and is out of scope here; §12.3's measurement is what would justify
    it.
-5. **Checkpoint portability across worker counts.** `SessionCheckpoint` carries
-   only `{ session_id, position }` (`config.rs:433-438`) and restore is a rewind
-   of a live session rather than a reconstruction. The server does not yet
-   expose checkpoint/restore routing; when it does, the placement must travel
-   beside the checkpoint and a missing owner must be refused, never migrated.
-   Portable checkpoints would require serializing KV state, which is a
-   different feature and is not silently approximated here.
+5. **Session recovery across worker counts.** A logical position is not a
+   migration or recovery format. An owner-affine capture cannot be routed to a
+   replacement worker. Cross-owner recovery would require a compatible
+   portable state file and explicit server routing, not rewind.
 6. **§3.5's environment lifetime option.** Whether `Session` grows a structural
    `Arc<Environment>` or the process-global `OnceLock` stays with a documented
    scope rule is left to implementation, because the answer depends on how much
