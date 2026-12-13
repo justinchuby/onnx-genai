@@ -749,45 +749,60 @@ impl Packed {
                 }
                 let out_ptr = SendMutPtr(output.as_mut_ptr());
                 let order_ref: &[usize] = &*order;
-                tasks
-                    .into_par_iter()
-                    .for_each(|(expert, start, end, col_off, take)| {
-                        let first_row = expert * l.n + col_off;
-                        for &occ in &order_ref[start..end] {
-                            let token = occ / l.selections;
-                            // SAFETY: every `(occ, col_off..col_off+take)` pair is unique
-                            // across all tasks and within `0..routes.len() * l.n == output.len()`.
-                            let dst = unsafe {
-                                std::slice::from_raw_parts_mut(
-                                    out_ptr.ptr().add(occ * l.n + col_off),
-                                    take,
-                                )
-                            };
-                            #[cfg(target_arch = "aarch64")]
-                            if let Some(batch) = q4k_sdot21.as_ref() {
-                                bank.project_q4_k_sdot21_serial(
-                                    first_row,
-                                    batch,
-                                    token,
-                                    activations[token],
-                                    dst,
-                                );
-                                continue;
+                let run_task = |task_idx: usize| {
+                    let (expert, start, end, col_off, take) = tasks[task_idx];
+                    let first_row = expert * l.n + col_off;
+                    for &occ in &order_ref[start..end] {
+                        let token = occ / l.selections;
+                        // SAFETY: every `(occ, col_off..col_off+take)` pair is unique
+                        // across all tasks and within `0..routes.len() * l.n == output.len()`.
+                        let dst = unsafe {
+                            std::slice::from_raw_parts_mut(
+                                out_ptr.ptr().add(occ * l.n + col_off),
+                                take,
+                            )
+                        };
+                        #[cfg(target_arch = "aarch64")]
+                        if let Some(batch) = q4k_sdot21.as_ref() {
+                            bank.project_q4_k_sdot21_serial(
+                                first_row,
+                                batch,
+                                token,
+                                activations[token],
+                                dst,
+                            );
+                            continue;
+                        }
+                        #[cfg(target_arch = "aarch64")]
+                        if let Some(batch) = q4k_factored.as_ref() {
+                            bank.project_q4_k_factored_serial(
+                                first_row,
+                                batch,
+                                token,
+                                activations[token],
+                                dst,
+                            );
+                            continue;
+                        }
+                        bank.project_serial(first_row, activations[token], dst);
+                    }
+                };
+                if let Some(spmd) = crate::decode_spmd::pools() {
+                    let next = std::sync::atomic::AtomicUsize::new(0);
+                    let total = tasks.len();
+                    let workers = spmd.total_workers().min(total);
+                    spmd.dispatch_index_tasks(workers, &|_| {
+                        loop {
+                            let idx = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                            if idx >= total {
+                                break;
                             }
-                            #[cfg(target_arch = "aarch64")]
-                            if let Some(batch) = q4k_factored.as_ref() {
-                                bank.project_q4_k_factored_serial(
-                                    first_row,
-                                    batch,
-                                    token,
-                                    activations[token],
-                                    dst,
-                                );
-                                continue;
-                            }
-                            bank.project_serial(first_row, activations[token], dst);
+                            run_task(idx);
                         }
                     });
+                } else {
+                    (0..tasks.len()).into_par_iter().for_each(run_task);
+                }
             }
             return Ok(());
         }

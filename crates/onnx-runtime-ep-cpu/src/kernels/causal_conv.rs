@@ -391,17 +391,44 @@ impl Kernel for CausalConvWithStateKernel {
         // Depthwise: every (batch, channel) is fully independent. `window`
         // slides over `[state | x]`; the accumulation order matches ORT's inner
         // `for k in 0..K` loop so the pre-activation values are bit-comparable.
-        for b in 0..batch {
-            for c in 0..channels {
-                let x_row = &x[(b * channels + c) * length..(b * channels + c) * length + length];
-                let w_row = &weight[c * kernel_size..c * kernel_size + kernel_size];
-                let bias_c = bias.as_ref().map_or(0.0, |bv| bv[c]);
-                let state_row = state
-                    .as_ref()
-                    .map(|sv| &sv[(b * channels + c) * pad..(b * channels + c) * pad + pad]);
-
-                let out_row =
-                    &mut out[(b * channels + c) * length..(b * channels + c) * length + length];
+        let total_rows = batch * channels;
+        let use_parallel_rows = total_rows > 1
+            && length > 0
+            && total_rows.saturating_mul(length) >= 16 * 1024
+            && (crate::decode_spmd::pools().is_some() || rayon::current_num_threads() > 1);
+        let apply_silu_fused = self.activation == ConvActivation::Silu
+            && !out.is_empty()
+            && !(self.standard
+                && matches!(inputs[0].dtype, DataType::Float16 | DataType::BFloat16));
+        if use_parallel_rows {
+            use rayon::prelude::*;
+            #[derive(Clone, Copy)]
+            struct MutPtr(*mut f32);
+            impl MutPtr {
+                #[inline]
+                fn ptr(self) -> *mut f32 {
+                    self.0
+                }
+            }
+            // SAFETY: each `bc` worker owns its disjoint `out_row` and `present_row`.
+            unsafe impl Send for MutPtr {}
+            unsafe impl Sync for MutPtr {}
+            let out_ptr = MutPtr(out.as_mut_ptr());
+            let present_ptr = present.as_deref_mut().map(|p| MutPtr(p.as_mut_ptr()));
+            let x_ref = &x;
+            let w_ref = &weight;
+            let bias_ref = bias.as_deref();
+            let state_ref = state.as_deref();
+            let run_channel = |bc: usize| {
+                let c = bc % channels;
+                let x_row = &x_ref[bc * length..(bc + 1) * length];
+                let w_row = &w_ref[c * kernel_size..(c + 1) * kernel_size];
+                let bias_c = bias_ref.map_or(0.0, |bv| bv[c]);
+                let state_row = state_ref.map(|sv| &sv[bc * pad..(bc + 1) * pad]);
+                // SAFETY: disjoint `[bc * length .. (bc + 1) * length]` per `bc`.
+                let out_row = unsafe {
+                    std::slice::from_raw_parts_mut(out_ptr.ptr().add(bc * length), length)
+                };
                 if dilation == 1 && length == 1 {
                     let mut acc = bias_c;
                     for (k, &w) in w_row[..pad].iter().enumerate() {
@@ -414,26 +441,106 @@ impl Kernel for CausalConvWithStateKernel {
                 } else {
                     convolve_row::<true>(out_row, x_row, w_row, state_row, bias_c, pad, dilation);
                 }
-
-                // present_state = last `pad` frames of `[state | x]`.
-                if let Some(present) = present.as_deref_mut() {
+                if let Some(pp) = present_ptr
+                    && pad > 0
+                {
+                    // SAFETY: disjoint `[bc * pad .. (bc + 1) * pad]` per `bc`.
                     let present_row =
-                        &mut present[(b * channels + c) * pad..(b * channels + c) * pad + pad];
-                    if length == 1 && pad > 0 {
+                        unsafe { std::slice::from_raw_parts_mut(pp.ptr().add(bc * pad), pad) };
+                    if length == 1 {
                         for (slot, source) in present_row[..pad - 1].iter_mut().zip(1..pad) {
                             *slot = state_row.map_or(0.0, |s| s[source]);
                         }
                         present_row[pad - 1] = x_row[0];
                     } else {
                         for (p, slot) in present_row.iter_mut().enumerate() {
-                            // Global index into the virtual sequence of the p-th tail
-                            // frame: (pad + L) - pad + p = L + p.
                             let pos = length + p;
                             *slot = if pos < pad {
                                 state_row.map_or(0.0, |s| s[pos])
                             } else {
                                 x_row[pos - pad]
                             };
+                        }
+                    }
+                }
+                if apply_silu_fused {
+                    let mut pre = [0.0f32; 256];
+                    let mut off = 0usize;
+                    while off < length {
+                        let take = (length - off).min(pre.len());
+                        pre[..take].copy_from_slice(&out_row[off..off + take]);
+                        silu_f32_slice(&pre[..take], &mut out_row[off..off + take]);
+                        off += take;
+                    }
+                }
+            };
+            if let Some(spmd) = crate::decode_spmd::pools() {
+                spmd.dispatch_index_tasks(total_rows, &run_channel);
+            } else {
+                (0..total_rows).into_par_iter().for_each(run_channel);
+            }
+            if apply_silu_fused {
+                if !direct_out {
+                    write_dense_f32_narrow("CausalConvWithState", &mut primary_output[0], out)?;
+                }
+                if !direct_present
+                    && let (Some(output), Some(present)) =
+                        (present_outputs.first_mut(), present.as_deref())
+                {
+                    write_dense_f32_narrow("CausalConvWithState", output, present)?;
+                }
+                return Ok(());
+            }
+        } else {
+            for b in 0..batch {
+                for c in 0..channels {
+                    let x_row =
+                        &x[(b * channels + c) * length..(b * channels + c) * length + length];
+                    let w_row = &weight[c * kernel_size..c * kernel_size + kernel_size];
+                    let bias_c = bias.as_ref().map_or(0.0, |bv| bv[c]);
+                    let state_row = state
+                        .as_ref()
+                        .map(|sv| &sv[(b * channels + c) * pad..(b * channels + c) * pad + pad]);
+
+                    let out_row =
+                        &mut out[(b * channels + c) * length..(b * channels + c) * length + length];
+                    if dilation == 1 && length == 1 {
+                        let mut acc = bias_c;
+                        for (k, &w) in w_row[..pad].iter().enumerate() {
+                            acc += w * state_row.map_or(0.0, |s| s[k]);
+                        }
+                        acc += w_row[pad] * x_row[0];
+                        out_row[0] = acc;
+                    } else if dilation == 1 {
+                        convolve_row::<false>(
+                            out_row, x_row, w_row, state_row, bias_c, pad, dilation,
+                        );
+                    } else {
+                        convolve_row::<true>(
+                            out_row, x_row, w_row, state_row, bias_c, pad, dilation,
+                        );
+                    }
+
+                    // present_state = last `pad` frames of `[state | x]`.
+                    if let Some(present) = present.as_deref_mut() {
+                        let present_row =
+                            &mut present[(b * channels + c) * pad..(b * channels + c) * pad + pad];
+                        if length == 1 && pad > 0 {
+                            for (slot, source) in present_row[..pad - 1].iter_mut().zip(1..pad) {
+                                *slot = state_row.map_or(0.0, |s| s[source]);
+                            }
+                            present_row[pad - 1] = x_row[0];
+                        } else {
+                            for (p, slot) in present_row.iter_mut().enumerate() {
+                                // Global index into the virtual sequence of the p-th tail
+                                // frame: (pad + L) - pad + p = L + p.
+                                let pos = length + p;
+                                *slot = if pos < pad {
+                                    state_row.map_or(0.0, |s| s[pos])
+                                } else {
+                                    x_row[pos - pad]
+                                };
+                            }
                         }
                     }
                 }

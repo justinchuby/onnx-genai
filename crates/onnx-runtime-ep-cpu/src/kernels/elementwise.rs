@@ -346,19 +346,31 @@ fn binary_contiguous(op: BinOp, inputs: &[TensorView], output: &mut TensorMut) -
     let bytes = output.byte_size();
     let output_start = output.data_ptr_mut::<u8>() as usize;
     let output_end = output_start.saturating_add(bytes);
-    if inputs.iter().any(|input| {
+    // Exact-start overlap (`input_start == output_start`) is safe for
+    // elementwise loops because element `i` is read before `out[i]` is written;
+    // reject only partial overlaps.
+    let mut exact_alias = false;
+    for input in inputs {
         let input_start = input.data_ptr::<u8>() as usize;
         let input_end = input_start.saturating_add(bytes);
-        output_start < input_end && input_start < output_end
-    }) {
-        return false;
+        if output_start < input_end && input_start < output_end {
+            if input_start == output_start {
+                exact_alias = true;
+            } else {
+                return false;
+            }
+        }
     }
 
     match output.dtype {
-        DataType::Float32 => binary_contiguous_typed::<f32>(op, inputs, output, n),
-        DataType::Float64 => binary_contiguous_typed::<f64>(op, inputs, output, n),
-        DataType::Float16 => binary_contiguous_typed::<half::f16>(op, inputs, output, n),
-        DataType::BFloat16 => binary_contiguous_typed::<half::bf16>(op, inputs, output, n),
+        DataType::Float32 => binary_contiguous_typed::<f32>(op, inputs, output, n, exact_alias),
+        DataType::Float64 => binary_contiguous_typed::<f64>(op, inputs, output, n, exact_alias),
+        DataType::Float16 => {
+            binary_contiguous_typed::<half::f16>(op, inputs, output, n, exact_alias)
+        }
+        DataType::BFloat16 => {
+            binary_contiguous_typed::<half::bf16>(op, inputs, output, n, exact_alias)
+        }
         _ => return false,
     }
     true
@@ -369,7 +381,27 @@ fn binary_contiguous_typed<T: NumericElem>(
     inputs: &[TensorView],
     output: &mut TensorMut,
     n: usize,
+    exact_alias: bool,
 ) {
+    if exact_alias {
+        let lhs_ptr = inputs[0].data_ptr::<T>();
+        let rhs_ptr = inputs[1].data_ptr::<T>();
+        let out_ptr = output.data_ptr_mut::<T>();
+        // SAFETY: caller proved equal contiguous shapes spanning `n` `T`s and
+        // any overlap is exact-start (`ptr == out_ptr`), so reading element `i`
+        // before writing `out_ptr.add(i)` is race- and alias-free without
+        // forming overlapping Rust references.
+        dispatch_binop!(op, fold => {
+            for i in 0..n {
+                unsafe {
+                    let a = (*lhs_ptr.add(i)).to_acc();
+                    let b = (*rhs_ptr.add(i)).to_acc();
+                    *out_ptr.add(i) = T::from_acc(fold(a, b));
+                }
+            }
+        });
+        return;
+    }
     // SAFETY: the caller proved equal contiguous shapes (each pointer spans n
     // Ts), matching dtypes, and no output/input aliasing.
     let lhs = unsafe { std::slice::from_raw_parts(inputs[0].data_ptr::<T>(), n) };
@@ -649,12 +681,20 @@ enum DenseOperand {
     /// with `rows * inner == output.numel()`. Covers per-stream and per-head
     /// scalar gates such as `[1, 1, 4, 2048] * [1, 1, 4, 1]`.
     RowBroadcast { rows: usize, inner: usize },
+    /// One interior broadcast axis of size 1 (`[B..., 1, K...]` against
+    /// `[B..., repeat, K...]`) with `batch * repeat * block == output.numel()`.
+    /// Covers multi-token hyper-connection mixing such as `[1, S, 1, 4, 2048]`
+    /// against `[1, S, 4, 4, 2048]`.
+    BatchRepeat {
+        batch: usize,
+        repeat: usize,
+        block: usize,
+    },
 }
 
 /// Classify `view` against a **row-major contiguous** output shape, or `None`
-/// when the broadcast is not a simple suffix repeat or trailing-unit row
-/// broadcast (e.g. an interior size-1 axis such as `[B, 1, C]`, which needs
-/// the general strided walk).
+/// when the broadcast is not a simple suffix repeat, trailing-unit row
+/// broadcast, or single interior-axis repeat.
 fn dense_operand(view: &TensorView, out_shape: &[usize]) -> Option<DenseOperand> {
     if !view.is_contiguous() {
         return None;
@@ -672,31 +712,69 @@ fn dense_operand(view: &TensorView, out_shape: &[usize]) -> Option<DenseOperand>
     if tail.len() <= out_shape.len() && tail == &out_shape[out_shape.len() - tail.len()..] {
         return Some(DenseOperand::Repeat(tail.iter().product()));
     }
-    // Trailing unit axes with an exact outer prefix: right-align `view.shape`
-    // against `out_shape`, locate the last non-unit axis, and check that every
-    // axis up to and including it matches `out_shape`.
     if view.shape.len() > out_shape.len() {
         return None;
     }
     let pad = out_shape.len() - view.shape.len();
-    let last_non_one = view.shape.iter().rposition(|&d| d != 1)?;
-    let split = pad + last_non_one + 1;
-    if split == out_shape.len() {
-        return None;
+    // Trailing unit axes with an exact outer prefix: right-align `view.shape`
+    // against `out_shape`, locate the last non-unit axis, and check that every
+    // axis up to and including it matches `out_shape`.
+    if let Some(last_non_one) = view.shape.iter().rposition(|&d| d != 1) {
+        let split = pad + last_non_one + 1;
+        if split < out_shape.len()
+            && (0..split).all(|axis| {
+                let view_dim = if axis < pad {
+                    1
+                } else {
+                    view.shape[axis - pad]
+                };
+                view_dim == out_shape[axis]
+            })
+        {
+            let rows = out_shape[..split].iter().product();
+            let inner = out_shape[split..].iter().product();
+            return Some(DenseOperand::RowBroadcast { rows, inner });
+        }
     }
-    for (axis, &out_dim) in out_shape[..split].iter().enumerate() {
+    // Single contiguous run of interior broadcast axes (`[B..., 1.., K...]`
+    // against `[B..., R.., K...]`).
+    let mut bcast_start = None;
+    let mut bcast_end = 0usize;
+    for (axis, &out_dim) in out_shape.iter().enumerate() {
         let view_dim = if axis < pad {
             1
         } else {
             view.shape[axis - pad]
         };
-        if view_dim != out_dim {
+        if view_dim == out_dim {
+            continue;
+        }
+        if view_dim != 1 {
             return None;
         }
+        match bcast_start {
+            None => {
+                bcast_start = Some(axis);
+                bcast_end = axis + 1;
+            }
+            Some(_) if axis == bcast_end => {
+                bcast_end = axis + 1;
+            }
+            Some(_) => return None,
+        }
     }
-    let rows = out_shape[..split].iter().product();
-    let inner = out_shape[split..].iter().product();
-    Some(DenseOperand::RowBroadcast { rows, inner })
+    let start = bcast_start?;
+    let batch: usize = out_shape[..start].iter().product();
+    let repeat: usize = out_shape[start..bcast_end].iter().product();
+    let block: usize = out_shape[bcast_end..].iter().product();
+    if batch > 1 && repeat > 1 && block > 0 {
+        return Some(DenseOperand::BatchRepeat {
+            batch,
+            repeat,
+            block,
+        });
+    }
+    None
 }
 
 /// Fast path for strictly-binary `Sub`/`Mul`/`Div` where the operands broadcast
@@ -787,7 +865,109 @@ fn binary_broadcast_contiguous(op: BinOp, inputs: &[TensorView], output: &mut Te
             }
             return true;
         }
-        (DenseOperand::RowBroadcast { .. }, _) | (_, DenseOperand::RowBroadcast { .. }) => {
+        (
+            DenseOperand::RowBroadcast { rows, inner },
+            DenseOperand::BatchRepeat {
+                batch,
+                repeat,
+                block,
+            },
+        )
+        | (
+            DenseOperand::BatchRepeat {
+                batch,
+                repeat,
+                block,
+            },
+            DenseOperand::RowBroadcast { rows, inner },
+        ) if inner != 0
+            && block.is_multiple_of(inner)
+            && batch
+                .checked_mul(repeat)
+                .and_then(|br| br.checked_mul(block / inner))
+                == Some(rows)
+            && rows.checked_mul(inner) == Some(n) =>
+        {
+            let lhs_is_row = matches!(lhs_kind, DenseOperand::RowBroadcast { .. });
+            match output.dtype {
+                DataType::Float32 => binary_batched_outer_broadcast_typed::<f32>(
+                    op, inputs, output, batch, repeat, block, inner, lhs_is_row,
+                ),
+                DataType::Float64 => binary_batched_outer_broadcast_typed::<f64>(
+                    op, inputs, output, batch, repeat, block, inner, lhs_is_row,
+                ),
+                DataType::Float16 => binary_batched_outer_broadcast_typed::<half::f16>(
+                    op, inputs, output, batch, repeat, block, inner, lhs_is_row,
+                ),
+                DataType::BFloat16 => binary_batched_outer_broadcast_typed::<half::bf16>(
+                    op, inputs, output, batch, repeat, block, inner, lhs_is_row,
+                ),
+                _ => return false,
+            }
+            return true;
+        }
+        (
+            DenseOperand::Full,
+            DenseOperand::BatchRepeat {
+                batch,
+                repeat,
+                block,
+            },
+        )
+        | (
+            DenseOperand::BatchRepeat {
+                batch,
+                repeat,
+                block,
+            },
+            DenseOperand::Full,
+        ) => {
+            let lhs_is_full = matches!(lhs_kind, DenseOperand::Full);
+            match output.dtype {
+                DataType::Float32 => binary_full_batch_repeat_typed::<f32>(
+                    op,
+                    inputs,
+                    output,
+                    batch,
+                    repeat,
+                    block,
+                    lhs_is_full,
+                ),
+                DataType::Float64 => binary_full_batch_repeat_typed::<f64>(
+                    op,
+                    inputs,
+                    output,
+                    batch,
+                    repeat,
+                    block,
+                    lhs_is_full,
+                ),
+                DataType::Float16 => binary_full_batch_repeat_typed::<half::f16>(
+                    op,
+                    inputs,
+                    output,
+                    batch,
+                    repeat,
+                    block,
+                    lhs_is_full,
+                ),
+                DataType::BFloat16 => binary_full_batch_repeat_typed::<half::bf16>(
+                    op,
+                    inputs,
+                    output,
+                    batch,
+                    repeat,
+                    block,
+                    lhs_is_full,
+                ),
+                _ => return false,
+            }
+            return true;
+        }
+        (DenseOperand::RowBroadcast { .. }, _)
+        | (_, DenseOperand::RowBroadcast { .. })
+        | (DenseOperand::BatchRepeat { .. }, _)
+        | (_, DenseOperand::BatchRepeat { .. }) => {
             return false;
         }
         _ => {}
@@ -809,7 +989,150 @@ fn kind_len(kind: DenseOperand, n: usize) -> usize {
         DenseOperand::Full => n,
         DenseOperand::Repeat(m) => m,
         DenseOperand::RowBroadcast { rows, .. } => rows,
+        DenseOperand::BatchRepeat { batch, block, .. } => batch * block,
     }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn binary_batched_outer_broadcast_typed<T: NumericElem + Send + Sync>(
+    op: BinOp,
+    inputs: &[TensorView],
+    output: &mut TensorMut,
+    batch: usize,
+    repeat: usize,
+    block: usize,
+    inner: usize,
+    lhs_is_row: bool,
+) {
+    let sub_rows = block / inner;
+    let rows = batch * repeat * sub_rows;
+    let n = rows * inner;
+    if n == 0 {
+        return;
+    }
+    let (row_view, rep_view) = if lhs_is_row {
+        (&inputs[0], &inputs[1])
+    } else {
+        (&inputs[1], &inputs[0])
+    };
+    // SAFETY: caller proved contiguous shapes matching `rows` and `batch * block`,
+    // contiguous output of `n` `T`s, matching dtypes, and no aliasing.
+    let row_slice = unsafe { std::slice::from_raw_parts(row_view.data_ptr::<T>(), rows) };
+    let rep_slice = unsafe { std::slice::from_raw_parts(rep_view.data_ptr::<T>(), batch * block) };
+    let out = unsafe { std::slice::from_raw_parts_mut(output.data_ptr_mut::<T>(), n) };
+    let batch_stride = repeat * block;
+    let run_batch = |b: usize, out_b: &mut [T]| {
+        let rep_b = &rep_slice[b * block..(b + 1) * block];
+        let row_b = &row_slice[b * repeat * sub_rows..(b + 1) * repeat * sub_rows];
+        dispatch_binop!(op, fold => {
+            for r in 0..repeat {
+                for sr in 0..sub_rows {
+                    let s = row_b[r * sub_rows + sr].to_acc();
+                    let src = &rep_b[sr * inner..(sr + 1) * inner];
+                    let dst = &mut out_b[(r * sub_rows + sr) * inner..(r * sub_rows + sr + 1) * inner];
+                    if lhs_is_row {
+                        for (o, &v) in dst.iter_mut().zip(src) {
+                            *o = T::from_acc(fold(s, v.to_acc()));
+                        }
+                    } else {
+                        for (o, &v) in dst.iter_mut().zip(src) {
+                            *o = T::from_acc(fold(v.to_acc(), s));
+                        }
+                    }
+                }
+            }
+        });
+    };
+    dispatch_batch_chunks(out, batch, batch_stride, n, run_batch);
+}
+
+fn dispatch_batch_chunks<T: Send + Sync, F: Fn(usize, &mut [T]) + Sync>(
+    out: &mut [T],
+    batch: usize,
+    batch_stride: usize,
+    n: usize,
+    run_batch: F,
+) {
+    use rayon::prelude::*;
+    if n >= 262_144 && batch >= 4 {
+        if let Some(spmd) = crate::decode_spmd::pools() {
+            struct MutPtr<U>(*mut U);
+            impl<U> MutPtr<U> {
+                #[inline]
+                fn ptr(&self) -> *mut U {
+                    self.0
+                }
+            }
+            // SAFETY: each `b` accesses a strictly disjoint `[b*batch_stride..(b+1)*batch_stride]` slice.
+            unsafe impl<U: Send> Send for MutPtr<U> {}
+            unsafe impl<U: Sync> Sync for MutPtr<U> {}
+            let out_ptr = MutPtr(out.as_mut_ptr());
+            spmd.dispatch_index_tasks(batch, &|b| {
+                let out_b = unsafe {
+                    std::slice::from_raw_parts_mut(
+                        out_ptr.ptr().add(b * batch_stride),
+                        batch_stride,
+                    )
+                };
+                run_batch(b, out_b);
+            });
+            return;
+        }
+        if rayon::current_num_threads() > 1 {
+            out.par_chunks_exact_mut(batch_stride)
+                .enumerate()
+                .for_each(|(b, out_b)| run_batch(b, out_b));
+            return;
+        }
+    }
+    for (b, out_b) in out.chunks_exact_mut(batch_stride).enumerate() {
+        run_batch(b, out_b);
+    }
+}
+
+fn binary_full_batch_repeat_typed<T: NumericElem + Send + Sync>(
+    op: BinOp,
+    inputs: &[TensorView],
+    output: &mut TensorMut,
+    batch: usize,
+    repeat: usize,
+    block: usize,
+    lhs_is_full: bool,
+) {
+    let batch_stride = repeat * block;
+    let n = batch * batch_stride;
+    if n == 0 {
+        return;
+    }
+    let (full_view, rep_view) = if lhs_is_full {
+        (&inputs[0], &inputs[1])
+    } else {
+        (&inputs[1], &inputs[0])
+    };
+    // SAFETY: caller proved contiguous shapes, matching dtypes, and no aliasing.
+    let full_slice = unsafe { std::slice::from_raw_parts(full_view.data_ptr::<T>(), n) };
+    let rep_slice = unsafe { std::slice::from_raw_parts(rep_view.data_ptr::<T>(), batch * block) };
+    let out = unsafe { std::slice::from_raw_parts_mut(output.data_ptr_mut::<T>(), n) };
+    let run_batch = |b: usize, out_b: &mut [T]| {
+        let rep_b = &rep_slice[b * block..(b + 1) * block];
+        let full_b = &full_slice[b * batch_stride..(b + 1) * batch_stride];
+        dispatch_binop!(op, fold => {
+            for r in 0..repeat {
+                let src = &full_b[r * block..(r + 1) * block];
+                let dst = &mut out_b[r * block..(r + 1) * block];
+                if lhs_is_full {
+                    for ((o, &a), &v) in dst.iter_mut().zip(src).zip(rep_b) {
+                        *o = T::from_acc(fold(a.to_acc(), v.to_acc()));
+                    }
+                } else {
+                    for ((o, &a), &v) in dst.iter_mut().zip(src).zip(rep_b) {
+                        *o = T::from_acc(fold(v.to_acc(), a.to_acc()));
+                    }
+                }
+            }
+        });
+    };
+    dispatch_batch_chunks(out, batch, batch_stride, n, run_batch);
 }
 
 fn binary_outer_broadcast_typed<T: NumericElem>(
@@ -2245,15 +2568,50 @@ mod dense_broadcast_equivalence_tests {
         }
     }
 
-    /// A true interior size-1 axis (such as `[2, 1, 3]` against `[2, 4, 3]`) is
-    /// neither a suffix repeat nor a trailing-unit row broadcast, so it must
-    /// decline to the general walk. Trailing-unit row broadcasts (`[2, 1]`
-    /// against `[2, 3]` and `[1, 1, 4, 1]` against `[1, 1, 4, 8]`) take the
-    /// `RowBroadcast` fast path and remain bitwise identical to the strided walk.
+    /// A single interior size-1 axis (`[2, 1, 3]` against `[2, 4, 3]`, or
+    /// `[1, S, 1, 4, C]` against `[1, S, 4, 4, C]`) maps to `BatchRepeat` and
+    /// matches the general strided walk bit-for-bit; non-contiguous multi-gap
+    /// broadcasts (`[2, 1, 3, 1]` against `[2, 4, 3, 5]`) decline to the
+    /// general walk. Trailing-unit row broadcasts (`[2, 1]` against `[2, 3]`)
+    /// take `RowBroadcast` and match bit-for-bit.
     #[test]
     fn interior_unit_axis_is_declined_and_still_broadcasts_correctly() {
+        let multi_gap = Owned::f32(&[2, 1, 3, 1], &[1., 2., 3., 4., 5., 6.]);
+        assert!(dense_operand(&multi_gap.view(), &[2, 4, 3, 5]).is_none());
+
         let interior = Owned::f32(&[2, 1, 3], &[1., 2., 3., 4., 5., 6.]);
-        assert!(dense_operand(&interior.view(), &[2, 4, 3]).is_none());
+        assert_eq!(
+            dense_operand(&interior.view(), &[2, 4, 3]),
+            Some(DenseOperand::BatchRepeat {
+                batch: 2,
+                repeat: 4,
+                block: 3,
+            })
+        );
+        // Hyper-connection prefill Mul shape: [1, 8, 4, 4, 1] * [1, 8, 1, 4, 16].
+        let hc_row = Owned::f32(
+            &[1, 8, 4, 4, 1],
+            &(0..128)
+                .map(|i| (i as f32 - 64.0) * 0.05)
+                .collect::<Vec<_>>(),
+        );
+        let hc_rep = Owned::f32(
+            &[1, 8, 1, 4, 16],
+            &(0..512)
+                .map(|i| (i as f32) * 0.01 - 2.0)
+                .collect::<Vec<_>>(),
+        );
+        for op in [BinOp::Sub, BinOp::Mul, BinOp::Div] {
+            let fast = run(op, &hc_row, &hc_rep, &[1, 8, 4, 4, 16], DataType::Float32);
+            let slow = run(
+                op,
+                &hc_row,
+                &strided_f32(&[1, 8, 1, 4, 16], &hc_rep.to_f32()),
+                &[1, 8, 4, 4, 16],
+                DataType::Float32,
+            );
+            assert_eq!(fast, slow, "BatchedOuterBroadcast {:?}", op.name());
+        }
 
         let l = Owned::f32(&[2, 3], &[1., 2., 3., 4., 5., 6.]);
         let r = Owned::f32(&[2, 1], &[10., 20.]);
