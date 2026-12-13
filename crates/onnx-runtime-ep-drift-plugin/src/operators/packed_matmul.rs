@@ -421,25 +421,40 @@ pub(crate) fn emit_graph_with_gate(
         } else {
             1
         };
-        let read_x = if let Some([groups, channels, head_width]) = head_view {
+        let read_x_pair = if let Some([groups, channels, head_width]) = head_view {
             let head_slices = head_width / 4;
             format!(
-                "int activation_slice = block * 8 + word; int head = activation_slice / {head_slices}; \
-                 int source_head = (head % {groups}) * {channels} + head / {groups}; \
-                 float4 x = args.x.Read(source_head, 0, activation_slice % {head_slices});"
+                "int s0 = block * 8 + w_lane * 2; \
+                 int h0 = s0 / {head_slices}; \
+                 int sh0 = (h0 % {groups}) * {channels} + h0 / {groups}; \
+                 float4 x0 = args.x.Read(sh0, 0, s0 % {head_slices}); \
+                 int s1 = s0 + 1; \
+                 int h1 = s1 / {head_slices}; \
+                 int sh1 = (h1 % {groups}) * {channels} + h1 / {groups}; \
+                 float4 x1 = args.x.Read(sh1, 0, s1 % {head_slices});"
             )
         } else if input_gate.is_some() {
             match direct_act_layout {
                 Some((true, hs)) => format!(
-                    "int s = block * 8 + word; float4 x = args.x.Read(0, s / {hs}, s % {hs}) * args.in_gate.Read(0, 0, s);"
+                    "int s0 = block * 8 + w_lane * 2; int s1 = s0 + 1; \
+                     float4 x0 = args.x.Read(0, s0 / {hs}, s0 % {hs}) * args.in_gate.Read(0, 0, s0); \
+                     float4 x1 = args.x.Read(0, s1 / {hs}, s1 % {hs}) * args.in_gate.Read(0, 0, s1);"
                 ),
                 Some((false, hs)) => format!(
-                    "int s = block * 8 + word; float4 x = args.x.Read(s / {hs}, 0, s % {hs}) * args.in_gate.Read(0, 0, s);"
+                    "int s0 = block * 8 + w_lane * 2; int s1 = s0 + 1; \
+                     float4 x0 = args.x.Read(s0 / {hs}, 0, s0 % {hs}) * args.in_gate.Read(0, 0, s0); \
+                     float4 x1 = args.x.Read(s1 / {hs}, 0, s1 % {hs}) * args.in_gate.Read(0, 0, s1);"
                 ),
-                None => "int s = block * 8 + word; float4 x = args.x.Read(row, 0, s) * args.in_gate.Read(0, 0, s);".to_owned(),
+                None => "int s0 = block * 8 + w_lane * 2; int s1 = s0 + 1; \
+                         float4 x0 = args.x.Read(row, 0, s0) * args.in_gate.Read(0, 0, s0); \
+                         float4 x1 = args.x.Read(row, 0, s1) * args.in_gate.Read(0, 0, s1);"
+                    .to_owned(),
             }
         } else {
-            "float4 x = args.x.Read(row, 0, block * 8 + word);".to_owned()
+            "int s0 = block * 8 + w_lane * 2; \
+             float4 x0 = args.x.Read(row, 0, s0); \
+             float4 x1 = args.x.Read(row, 0, s0 + 1);"
+                .to_owned()
         };
         let has_gate = scalar_sigmoid_gate.is_some();
         let (grid, group, source) = if sg_per_slice == 1 {
@@ -453,14 +468,14 @@ pub(crate) fn emit_graph_with_gate(
             (
                 Some([wg_threads, rows as u32, groups_z]),
                 Some([wg_threads, 1, 1]),
-                metal_q8_4col(columns, blocks, sg_per_wg, &read_x, has_gate),
+                metal_q8_4col(columns, blocks, sg_per_wg, &read_x_pair, has_gate),
             )
         } else {
             let wg_threads = (sg_per_slice * 32) as u32;
             (
                 Some([wg_threads, rows as u32, slices as u32]),
                 Some([wg_threads, 1, 1]),
-                metal_q8_4col_split(columns, blocks, sg_per_slice, &read_x, has_gate),
+                metal_q8_4col_split(columns, blocks, sg_per_slice, &read_x_pair, has_gate),
             )
         };
         let gate_wire = scalar_sigmoid_gate
@@ -995,7 +1010,7 @@ fn metal_q8_4col(
     columns: usize,
     blocks: usize,
     sg_per_wg: usize,
-    read_x: &str,
+    read_x_pair: &str,
     has_gate: bool,
 ) -> String {
     let last_col = columns - 1;
@@ -1007,10 +1022,12 @@ fn metal_q8_4col(
     format!(
         r#"
 MAIN_FUNCTION($0) {{
-  struct Q8Block {{ half scale; packed_char4 values[8]; }};
+  struct Q8Block {{ half scale; packed_ushort4 values[4]; }};
   int local = ucl::GetLocalId<0>();
-  int part = local % 32;
-  int sg = local / 32;
+  int part = local & 31;
+  int b_lane = part >> 2;
+  int w_lane = part & 3;
+  int sg = local >> 5;
   int row = ucl::GetGlobalId<1>();
   int slice = ucl::GetGroupId<2>() * {sg_per_wg} + sg;
   if (row >= args.output.Width() || slice >= args.output.Slices()) return;
@@ -1026,23 +1043,20 @@ MAIN_FUNCTION($0) {{
   device const Q8Block* w2 = weights + c2 * {blocks};
   device const Q8Block* w3 = weights + c3 * {blocks};
   float t0 = 0.0f, t1 = 0.0f, t2 = 0.0f, t3 = 0.0f;
-  for (int block = part; block < {blocks}; block += 32) {{
+  for (int block = b_lane; block < {blocks}; block += 8) {{
+    {read_x_pair}
     device const Q8Block& b0 = w0[block];
+    ushort4 u0 = ushort4(b0.values[w_lane]);
+    t0 = fma(float(b0.scale), dot(x0, float4(as_type<char4>(u0.xy))) + dot(x1, float4(as_type<char4>(u0.zw))), t0);
     device const Q8Block& b1 = w1[block];
+    ushort4 u1 = ushort4(b1.values[w_lane]);
+    t1 = fma(float(b1.scale), dot(x0, float4(as_type<char4>(u1.xy))) + dot(x1, float4(as_type<char4>(u1.zw))), t1);
     device const Q8Block& b2 = w2[block];
+    ushort4 u2 = ushort4(b2.values[w_lane]);
+    t2 = fma(float(b2.scale), dot(x0, float4(as_type<char4>(u2.xy))) + dot(x1, float4(as_type<char4>(u2.zw))), t2);
     device const Q8Block& b3 = w3[block];
-    float d0 = 0.0f, d1 = 0.0f, d2 = 0.0f, d3 = 0.0f;
-    for (int word = 0; word < 8; ++word) {{
-      {read_x}
-      d0 += dot(x, float4(b0.values[word]));
-      d1 += dot(x, float4(b1.values[word]));
-      d2 += dot(x, float4(b2.values[word]));
-      d3 += dot(x, float4(b3.values[word]));
-    }}
-    t0 = fma(float(b0.scale), d0, t0);
-    t1 = fma(float(b1.scale), d1, t1);
-    t2 = fma(float(b2.scale), d2, t2);
-    t3 = fma(float(b3.scale), d3, t3);
+    ushort4 u3 = ushort4(b3.values[w_lane]);
+    t3 = fma(float(b3.scale), dot(x0, float4(as_type<char4>(u3.xy))) + dot(x1, float4(as_type<char4>(u3.zw))), t3);
   }}
   float r0 = ucl::SubGroupReduceAdd(t0);
   float r1 = ucl::SubGroupReduceAdd(t1);
@@ -1066,11 +1080,11 @@ fn metal_q8_4col_split(
     columns: usize,
     blocks: usize,
     sg_per_slice: usize,
-    read_x: &str,
+    read_x_pair: &str,
     has_gate: bool,
 ) -> String {
     let last_col = columns - 1;
-    let stride = sg_per_slice * 32;
+    let block_stride = sg_per_slice * 8;
     let gate_epilogue = if has_gate {
         "result *= args.gate.Read(row, 0, 0).x;"
     } else {
@@ -1079,11 +1093,13 @@ fn metal_q8_4col_split(
     format!(
         r#"
 MAIN_FUNCTION($0) {{
-  struct Q8Block {{ half scale; packed_char4 values[8]; }};
+  struct Q8Block {{ half scale; packed_ushort4 values[4]; }};
   threadgroup float4 partials[{sg_per_slice}];
   int local = ucl::GetLocalId<0>();
-  int part = local % 32;
-  int sg = local / 32;
+  int part = local & 31;
+  int sg = local >> 5;
+  int b_lane = local >> 2;
+  int w_lane = local & 3;
   int row = ucl::GetGlobalId<1>();
   int slice = ucl::GetGlobalId<2>();
   if (row >= args.output.Width() || slice >= args.output.Slices()) return;
@@ -1099,23 +1115,20 @@ MAIN_FUNCTION($0) {{
   device const Q8Block* w2 = weights + c2 * {blocks};
   device const Q8Block* w3 = weights + c3 * {blocks};
   float t0 = 0.0f, t1 = 0.0f, t2 = 0.0f, t3 = 0.0f;
-  for (int block = local; block < {blocks}; block += {stride}) {{
+  for (int block = b_lane; block < {blocks}; block += {block_stride}) {{
+    {read_x_pair}
     device const Q8Block& b0 = w0[block];
+    ushort4 u0 = ushort4(b0.values[w_lane]);
+    t0 = fma(float(b0.scale), dot(x0, float4(as_type<char4>(u0.xy))) + dot(x1, float4(as_type<char4>(u0.zw))), t0);
     device const Q8Block& b1 = w1[block];
+    ushort4 u1 = ushort4(b1.values[w_lane]);
+    t1 = fma(float(b1.scale), dot(x0, float4(as_type<char4>(u1.xy))) + dot(x1, float4(as_type<char4>(u1.zw))), t1);
     device const Q8Block& b2 = w2[block];
+    ushort4 u2 = ushort4(b2.values[w_lane]);
+    t2 = fma(float(b2.scale), dot(x0, float4(as_type<char4>(u2.xy))) + dot(x1, float4(as_type<char4>(u2.zw))), t2);
     device const Q8Block& b3 = w3[block];
-    float d0 = 0.0f, d1 = 0.0f, d2 = 0.0f, d3 = 0.0f;
-    for (int word = 0; word < 8; ++word) {{
-      {read_x}
-      d0 += dot(x, float4(b0.values[word]));
-      d1 += dot(x, float4(b1.values[word]));
-      d2 += dot(x, float4(b2.values[word]));
-      d3 += dot(x, float4(b3.values[word]));
-    }}
-    t0 = fma(float(b0.scale), d0, t0);
-    t1 = fma(float(b1.scale), d1, t1);
-    t2 = fma(float(b2.scale), d2, t2);
-    t3 = fma(float(b3.scale), d3, t3);
+    ushort4 u3 = ushort4(b3.values[w_lane]);
+    t3 = fma(float(b3.scale), dot(x0, float4(as_type<char4>(u3.xy))) + dot(x1, float4(as_type<char4>(u3.zw))), t3);
   }}
   float r0 = ucl::SubGroupReduceAdd(t0);
   float r1 = ucl::SubGroupReduceAdd(t1);
@@ -1495,10 +1508,12 @@ pub(crate) fn emit_graph_q8_qkv_gate(
     let source = format!(
         r#"
 MAIN_FUNCTION($0) {{
-  struct Q8Block {{ half scale; packed_char4 values[8]; }};
+  struct Q8Block {{ half scale; packed_ushort4 values[4]; }};
   int local = ucl::GetLocalId<0>();
-  int part = local % 32;
-  int sg = local / 32;
+  int part = local & 31;
+  int b_lane = part >> 2;
+  int w_lane = part & 3;
+  int sg = local >> 5;
   int slice = ucl::GetGroupId<2>() * {sg_per_wg} + sg;
   if (slice >= {total_slices}) return;
   device const Q8Block* weights;
@@ -1519,23 +1534,22 @@ MAIN_FUNCTION($0) {{
   device const Q8Block* w2 = weights + (base_col + 2) * {blocks};
   device const Q8Block* w3 = weights + (base_col + 3) * {blocks};
   float t0 = 0.0f, t1 = 0.0f, t2 = 0.0f, t3 = 0.0f;
-  for (int block = part; block < {blocks}; block += 32) {{
+  for (int block = b_lane; block < {blocks}; block += 8) {{
+    int s0 = block * 8 + w_lane * 2;
+    float4 x0 = args.x.Read(0, 0, s0);
+    float4 x1 = args.x.Read(0, 0, s0 + 1);
     device const Q8Block& b0 = w0[block];
+    ushort4 u0 = ushort4(b0.values[w_lane]);
+    t0 = fma(float(b0.scale), dot(x0, float4(as_type<char4>(u0.xy))) + dot(x1, float4(as_type<char4>(u0.zw))), t0);
     device const Q8Block& b1 = w1[block];
+    ushort4 u1 = ushort4(b1.values[w_lane]);
+    t1 = fma(float(b1.scale), dot(x0, float4(as_type<char4>(u1.xy))) + dot(x1, float4(as_type<char4>(u1.zw))), t1);
     device const Q8Block& b2 = w2[block];
+    ushort4 u2 = ushort4(b2.values[w_lane]);
+    t2 = fma(float(b2.scale), dot(x0, float4(as_type<char4>(u2.xy))) + dot(x1, float4(as_type<char4>(u2.zw))), t2);
     device const Q8Block& b3 = w3[block];
-    float d0 = 0.0f, d1 = 0.0f, d2 = 0.0f, d3 = 0.0f;
-    for (int word = 0; word < 8; ++word) {{
-      float4 x = args.x.Read(0, 0, block * 8 + word);
-      d0 += dot(x, float4(b0.values[word]));
-      d1 += dot(x, float4(b1.values[word]));
-      d2 += dot(x, float4(b2.values[word]));
-      d3 += dot(x, float4(b3.values[word]));
-    }}
-    t0 = fma(float(b0.scale), d0, t0);
-    t1 = fma(float(b1.scale), d1, t1);
-    t2 = fma(float(b2.scale), d2, t2);
-    t3 = fma(float(b3.scale), d3, t3);
+    ushort4 u3 = ushort4(b3.values[w_lane]);
+    t3 = fma(float(b3.scale), dot(x0, float4(as_type<char4>(u3.xy))) + dot(x1, float4(as_type<char4>(u3.zw))), t3);
   }}
   float r0 = ucl::SubGroupReduceAdd(t0);
   float r1 = ucl::SubGroupReduceAdd(t1);
@@ -1789,13 +1803,15 @@ pub(crate) fn emit_graph_q8_half_pair(
     let source = format!(
         r#"
 MAIN_FUNCTION($0) {{
-  struct Q8Block {{ half scale; packed_char4 values[8]; }};
+  struct Q8Block {{ half scale; packed_ushort4 values[4]; }};
   int local = ucl::GetLocalId<0>();
-  int part = local % 32;
-  int sg = local / 32;
+  int part = local & 31;
+  int sg = local >> 5;
   int slice = ucl::GetGroupId<2>() * {sg_per_wg} + sg;
   if (slice >= {total_slices}) return;
   if (slice < {q8_slices}) {{
+    int b_lane = part >> 2;
+    int w_lane = part & 3;
     int base_col = slice * 4;
     device const Q8Block* weights =
         reinterpret_cast<device const Q8Block*>(args.w_q8.GetHandle());
@@ -1804,23 +1820,22 @@ MAIN_FUNCTION($0) {{
     device const Q8Block* w2 = weights + (base_col + 2) * {blocks};
     device const Q8Block* w3 = weights + (base_col + 3) * {blocks};
     float t0 = 0.0f, t1 = 0.0f, t2 = 0.0f, t3 = 0.0f;
-    for (int block = part; block < {blocks}; block += 32) {{
+    for (int block = b_lane; block < {blocks}; block += 8) {{
+      int s0 = block * 8 + w_lane * 2;
+      float4 x0 = args.x.Read(0, 0, s0);
+      float4 x1 = args.x.Read(0, 0, s0 + 1);
       device const Q8Block& b0 = w0[block];
+      ushort4 u0 = ushort4(b0.values[w_lane]);
+      t0 = fma(float(b0.scale), dot(x0, float4(as_type<char4>(u0.xy))) + dot(x1, float4(as_type<char4>(u0.zw))), t0);
       device const Q8Block& b1 = w1[block];
+      ushort4 u1 = ushort4(b1.values[w_lane]);
+      t1 = fma(float(b1.scale), dot(x0, float4(as_type<char4>(u1.xy))) + dot(x1, float4(as_type<char4>(u1.zw))), t1);
       device const Q8Block& b2 = w2[block];
+      ushort4 u2 = ushort4(b2.values[w_lane]);
+      t2 = fma(float(b2.scale), dot(x0, float4(as_type<char4>(u2.xy))) + dot(x1, float4(as_type<char4>(u2.zw))), t2);
       device const Q8Block& b3 = w3[block];
-      float d0 = 0.0f, d1 = 0.0f, d2 = 0.0f, d3 = 0.0f;
-      for (int word = 0; word < 8; ++word) {{
-        float4 x = args.x.Read(0, 0, block * 8 + word);
-        d0 += dot(x, float4(b0.values[word]));
-        d1 += dot(x, float4(b1.values[word]));
-        d2 += dot(x, float4(b2.values[word]));
-        d3 += dot(x, float4(b3.values[word]));
-      }}
-      t0 = fma(float(b0.scale), d0, t0);
-      t1 = fma(float(b1.scale), d1, t1);
-      t2 = fma(float(b2.scale), d2, t2);
-      t3 = fma(float(b3.scale), d3, t3);
+      ushort4 u3 = ushort4(b3.values[w_lane]);
+      t3 = fma(float(b3.scale), dot(x0, float4(as_type<char4>(u3.xy))) + dot(x1, float4(as_type<char4>(u3.zw))), t3);
     }}
     float r0 = ucl::SubGroupReduceAdd(t0);
     float r1 = ucl::SubGroupReduceAdd(t1);
@@ -2132,14 +2147,16 @@ pub(crate) fn emit_graph_q8_swiglu_router(
     let source = format!(
         r#"
 MAIN_FUNCTION($0) {{
-  struct Q8Block {{ half scale; packed_char4 values[8]; }};
+  struct Q8Block {{ half scale; packed_ushort4 values[4]; }};
   threadgroup float4 pg[2];
   threadgroup float4 pu[2];
   int local = ucl::GetLocalId<0>();
-  int part = local % 32;
-  int sg = local / 32;
+  int part = local & 31;
+  int sg = local >> 5;
   int wg = ucl::GetGroupId<2>();
   if (wg < {swiglu_slices}) {{
+    int b_lane = local >> 2;
+    int w_lane = local & 3;
     int base_col = wg * 4;
     device const Q8Block* gw =
         reinterpret_cast<device const Q8Block*>(args.gate_weights.GetHandle());
@@ -2155,36 +2172,34 @@ MAIN_FUNCTION($0) {{
     device const Q8Block* u3 = uw + (base_col + 3) * {blocks};
     float tg0 = 0.0f, tg1 = 0.0f, tg2 = 0.0f, tg3 = 0.0f;
     float tu0 = 0.0f, tu1 = 0.0f, tu2 = 0.0f, tu3 = 0.0f;
-    for (int block = local; block < {blocks}; block += 64) {{
+    for (int block = b_lane; block < {blocks}; block += 16) {{
+      int s0 = block * 8 + w_lane * 2;
+      float4 x0 = args.x.Read(0, 0, s0);
+      float4 x1 = args.x.Read(0, 0, s0 + 1);
       device const Q8Block& bg0 = g0[block];
+      ushort4 vg0 = ushort4(bg0.values[w_lane]);
+      tg0 = fma(float(bg0.scale), dot(x0, float4(as_type<char4>(vg0.xy))) + dot(x1, float4(as_type<char4>(vg0.zw))), tg0);
       device const Q8Block& bg1 = g1[block];
+      ushort4 vg1 = ushort4(bg1.values[w_lane]);
+      tg1 = fma(float(bg1.scale), dot(x0, float4(as_type<char4>(vg1.xy))) + dot(x1, float4(as_type<char4>(vg1.zw))), tg1);
       device const Q8Block& bg2 = g2[block];
+      ushort4 vg2 = ushort4(bg2.values[w_lane]);
+      tg2 = fma(float(bg2.scale), dot(x0, float4(as_type<char4>(vg2.xy))) + dot(x1, float4(as_type<char4>(vg2.zw))), tg2);
       device const Q8Block& bg3 = g3[block];
+      ushort4 vg3 = ushort4(bg3.values[w_lane]);
+      tg3 = fma(float(bg3.scale), dot(x0, float4(as_type<char4>(vg3.xy))) + dot(x1, float4(as_type<char4>(vg3.zw))), tg3);
       device const Q8Block& bu0 = u0[block];
+      ushort4 vu0 = ushort4(bu0.values[w_lane]);
+      tu0 = fma(float(bu0.scale), dot(x0, float4(as_type<char4>(vu0.xy))) + dot(x1, float4(as_type<char4>(vu0.zw))), tu0);
       device const Q8Block& bu1 = u1[block];
+      ushort4 vu1 = ushort4(bu1.values[w_lane]);
+      tu1 = fma(float(bu1.scale), dot(x0, float4(as_type<char4>(vu1.xy))) + dot(x1, float4(as_type<char4>(vu1.zw))), tu1);
       device const Q8Block& bu2 = u2[block];
+      ushort4 vu2 = ushort4(bu2.values[w_lane]);
+      tu2 = fma(float(bu2.scale), dot(x0, float4(as_type<char4>(vu2.xy))) + dot(x1, float4(as_type<char4>(vu2.zw))), tu2);
       device const Q8Block& bu3 = u3[block];
-      float dg0 = 0.0f, dg1 = 0.0f, dg2 = 0.0f, dg3 = 0.0f;
-      float du0 = 0.0f, du1 = 0.0f, du2 = 0.0f, du3 = 0.0f;
-      for (int word = 0; word < 8; ++word) {{
-        float4 x = args.x.Read(0, 0, block * 8 + word);
-        dg0 += dot(x, float4(bg0.values[word]));
-        dg1 += dot(x, float4(bg1.values[word]));
-        dg2 += dot(x, float4(bg2.values[word]));
-        dg3 += dot(x, float4(bg3.values[word]));
-        du0 += dot(x, float4(bu0.values[word]));
-        du1 += dot(x, float4(bu1.values[word]));
-        du2 += dot(x, float4(bu2.values[word]));
-        du3 += dot(x, float4(bu3.values[word]));
-      }}
-      tg0 = fma(float(bg0.scale), dg0, tg0);
-      tg1 = fma(float(bg1.scale), dg1, tg1);
-      tg2 = fma(float(bg2.scale), dg2, tg2);
-      tg3 = fma(float(bg3.scale), dg3, tg3);
-      tu0 = fma(float(bu0.scale), du0, tu0);
-      tu1 = fma(float(bu1.scale), du1, tu1);
-      tu2 = fma(float(bu2.scale), du2, tu2);
-      tu3 = fma(float(bu3.scale), du3, tu3);
+      ushort4 vu3 = ushort4(bu3.values[w_lane]);
+      tu3 = fma(float(bu3.scale), dot(x0, float4(as_type<char4>(vu3.xy))) + dot(x1, float4(as_type<char4>(vu3.zw))), tu3);
     }}
     float rg0 = ucl::SubGroupReduceAdd(tg0);
     float rg1 = ucl::SubGroupReduceAdd(tg1);

@@ -1002,7 +1002,7 @@ MAIN_FUNCTION($0) {{
             // (16x fewer exp()s), gathers all 4 channel logits via intra-simdgroup
             // shuffles, and evaluates all 4 stream gates + residual reads in parallel.
             let blocks = self.depth / 32;
-            let (x_cache, read_x_word) = if self.input_epilogue.is_some() {
+            let (x_cache, read_x_pair) = if self.input_epilogue.is_some() {
                 let compute_i = read_x_expr("i");
                 (
                     format!(
@@ -1015,12 +1015,14 @@ MAIN_FUNCTION($0) {{
   }}
   ucl::SyncThreads<WorkGroup, Local>();"#
                     ),
-                    "float4 x_val = x_sh[block * 8 + word];".to_owned(),
+                    "int s0 = block * 8 + w_lane * 2; float4 x0 = x_sh[s0]; float4 x1 = x_sh[s0 + 1];"
+                        .to_owned(),
                 )
             } else {
                 (
                     String::new(),
-                    "float4 x_val = args.x.Read(0, 0, block * 8 + word);".to_owned(),
+                    "int s0 = block * 8 + w_lane * 2; float4 x0 = args.x.Read(0, 0, s0); float4 x1 = args.x.Read(0, 0, s0 + 1);"
+                        .to_owned(),
                 )
             };
             (
@@ -1031,32 +1033,40 @@ MAIN_FUNCTION($0) {{
   threadgroup float4 stream_sum[4];
   int local = ucl::GetLocalId<0>();
   {x_cache}
-  int part = local & 7;
+  int lane = local & 31;
+  int b_lane = lane >> 2;
+  int w_lane = lane & 3;
   int stream = local >> 5;
-  int channel = (local >> 3) & 3;
   int slice = ucl::GetGlobalId<2>();
-  int column = stream * {width} + slice * 4 + channel;
-  struct Q8Block {{ half scale; packed_char4 values[8]; }};
-  device const Q8Block* blocks =
-      reinterpret_cast<device const Q8Block*>(args.weights.GetHandle()) + column * {blocks};
-  float total = 0.0f;
-  for (int block = part; block < {blocks}; block += 8) {{
-    device const Q8Block& entry = blocks[block];
-    float block_dot = 0.0f;
-    for (int word = 0; word < 8; ++word) {{
-      {read_x_word}
-      block_dot += dot(x_val, float4(entry.values[word]));
-    }}
-    total = fma(float(entry.scale), block_dot, total);
+  int base_col = stream * {width} + slice * 4;
+  struct Q8Block {{ half scale; packed_ushort4 values[4]; }};
+  device const Q8Block* weights =
+      reinterpret_cast<device const Q8Block*>(args.weights.GetHandle());
+  device const Q8Block* w0 = weights + base_col * {blocks};
+  device const Q8Block* w1 = weights + (base_col + 1) * {blocks};
+  device const Q8Block* w2 = weights + (base_col + 2) * {blocks};
+  device const Q8Block* w3 = weights + (base_col + 3) * {blocks};
+  float t0 = 0.0f, t1 = 0.0f, t2 = 0.0f, t3 = 0.0f;
+  for (int block = b_lane; block < {blocks}; block += 8) {{
+    {read_x_pair}
+    device const Q8Block& b0 = w0[block];
+    ushort4 u0 = ushort4(b0.values[w_lane]);
+    t0 = fma(float(b0.scale), dot(x0, float4(as_type<char4>(u0.xy))) + dot(x1, float4(as_type<char4>(u0.zw))), t0);
+    device const Q8Block& b1 = w1[block];
+    ushort4 u1 = ushort4(b1.values[w_lane]);
+    t1 = fma(float(b1.scale), dot(x0, float4(as_type<char4>(u1.xy))) + dot(x1, float4(as_type<char4>(u1.zw))), t1);
+    device const Q8Block& b2 = w2[block];
+    ushort4 u2 = ushort4(b2.values[w_lane]);
+    t2 = fma(float(b2.scale), dot(x0, float4(as_type<char4>(u2.xy))) + dot(x1, float4(as_type<char4>(u2.zw))), t2);
+    device const Q8Block& b3 = w3[block];
+    ushort4 u3 = ushort4(b3.values[w_lane]);
+    t3 = fma(float(b3.scale), dot(x0, float4(as_type<char4>(u3.xy))) + dot(x1, float4(as_type<char4>(u3.zw))), t3);
   }}
-  total += ucl::SubGroupShuffleDown(total, 4u);
-  total += ucl::SubGroupShuffleDown(total, 2u);
-  total += ucl::SubGroupShuffleDown(total, 1u);
-  float l0 = total;
-  float l1 = ucl::SubGroupShuffleDown(total, 8u);
-  float l2 = ucl::SubGroupShuffleDown(total, 16u);
-  float l3 = ucl::SubGroupShuffleDown(total, 24u);
-  if ((local & 31) == 0) {{
+  float l0 = ucl::SubGroupReduceAdd(t0);
+  float l1 = ucl::SubGroupReduceAdd(t1);
+  float l2 = ucl::SubGroupReduceAdd(t2);
+  float l3 = ucl::SubGroupReduceAdd(t3);
+  if (lane == 0) {{
     float4 logits = float4(l0, l1, l2, l3);
     float4 gate = 1.0f / (1.0f + exp(-logits));
     float4 residual = args.residual.Read(0, 0, stream * args.output.Slices() + slice);
