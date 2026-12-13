@@ -260,8 +260,8 @@ impl PluginLibrary {
     pub unsafe fn open_native(spec: &NativePluginSpec) -> Result<Self> {
         // SAFETY: the caller chooses and trusts the native image. Only the
         // unsafe spec constructors can select the Device contracts below.
-        let library = unsafe { Self::open(spec.library()) }?
-            .with_session_config(spec.options.clone());
+        let library =
+            unsafe { Self::open(spec.library()) }?.with_session_config(spec.options.clone());
         let (library, factory) = match spec.profile() {
             NativePluginProfile::Host(_) => return Ok(library),
             NativePluginProfile::StagedDevice(factory) => {
@@ -276,7 +276,9 @@ impl PluginLibrary {
             PluginDeviceFactory::Standard(PluginDeviceEnumeration::Plugin) => {
                 library.with_empty_device_enumeration()
             }
-            PluginDeviceFactory::Governed(memory) => library.require_governed_factory(memory.clone()),
+            PluginDeviceFactory::Governed(memory) => {
+                library.require_governed_factory(memory.clone())
+            }
         })
     }
 }
@@ -296,6 +298,10 @@ mod tests {
             HostPluginPlacement::Exclusive,
         )
         .unwrap_err();
-        assert!(error.to_string().contains("registration name contains an interior NUL"));
+        assert!(
+            error
+                .to_string()
+                .contains("registration name contains an interior NUL")
+        );
     }
 }

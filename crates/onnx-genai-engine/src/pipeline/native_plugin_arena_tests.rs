@@ -101,7 +101,9 @@ fn trusted_device_plugin_runs_static_engine_component_without_host_fallback() ->
             .err()
             .expect("decoder construction must reject a trusted Device profile");
     assert!(
-        error.to_string().contains("does not support trusted Device retained state"),
+        error
+            .to_string()
+            .contains("does not support trusted Device retained state"),
         "{error:#}"
     );
     let mut components = load(&device)?;
