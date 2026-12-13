@@ -470,6 +470,10 @@ impl AttnBias for WindowMaskBias<'_> {
 }
 
 impl Kernel for AttentionKernel {
+    fn uses_workspace(&self) -> bool {
+        false
+    }
+
     fn execute(&self, inputs: &[TensorView], outputs: &mut [TensorMut]) -> Result<()> {
         check_arity("Attention", inputs, outputs, 3, 7, 1)?;
 

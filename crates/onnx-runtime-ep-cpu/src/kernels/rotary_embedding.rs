@@ -296,6 +296,10 @@ fn rotary_kernel_from_node(node: &Node, contrib: bool) -> Result<Box<dyn Kernel>
 }
 
 impl Kernel for RotaryEmbeddingKernel {
+    fn uses_workspace(&self) -> bool {
+        false
+    }
+
     fn execute(&self, inputs: &[TensorView], outputs: &mut [TensorMut]) -> Result<()> {
         check_arity("RotaryEmbedding", inputs, outputs, 3, 4, 1)?;
         // Input order differs between the standard and contrib ops.
