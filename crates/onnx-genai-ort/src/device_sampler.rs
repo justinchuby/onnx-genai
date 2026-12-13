@@ -435,6 +435,7 @@ __device__ __forceinline__ int blk_count(int v) {
 // logits, so top-p and min-p operate on the renormalized post-top-k
 // distribution rather than on independent thresholds over the full vocabulary.
 __device__ void finish_row(float* w, int vocab, float m,
+                           float divisor, int temp_last,
                            int top_k, float top_p, float min_p, float rng,
                            int* out, int row) {
     int tid = threadIdx.x;
@@ -575,6 +576,38 @@ __device__ void finish_row(float* w, int vocab, float m,
         }
     }
 
+    // ---------- temperature-last (llama.cpp default order) -------------------
+    // When `temp_last != 0`, top-k / top-p / min-p ran on raw logits; now scale
+    // surviving logits by `1 / divisor` before the final categorical softmax.
+    if (temp_last != 0 && divisor != 1.0f) {
+        float lmax = NEG_INF;
+        for (int i = tid; i < vocab; i += BLOCK) {
+            float z = w[i];
+            if (z != NEG_INF) {
+                z /= divisor;
+                w[i] = z;
+                if (z > lmax) lmax = z;
+            }
+        }
+        m = blk_max(lmax);
+        if (m == NEG_INF) { if (tid == 0) out[row] = 0; return; }
+        if (m == POS_INF) {
+            __shared__ int smin_t[BLOCK];
+            int lidx = 0x7fffffff;
+            for (int i = tid; i < vocab; i += BLOCK) {
+                if (w[i] == POS_INF && i < lidx) lidx = i;
+            }
+            smin_t[tid] = lidx;
+            __syncthreads();
+            for (int off = BLOCK >> 1; off > 0; off >>= 1) {
+                if (tid < off && smin_t[tid + off] < smin_t[tid]) smin_t[tid] = smin_t[tid + off];
+                __syncthreads();
+            }
+            if (tid == 0) out[row] = (smin_t[0] == 0x7fffffff) ? 0 : smin_t[0];
+            return;
+        }
+    }
+
     // ---------- final: fresh softmax over survivors + inverse-CDF draw --------
     // Mirrors host `sample_categorical` over the masked logits: recompute the
     // softmax weights, then walk in index order returning the first token whose
@@ -612,7 +645,7 @@ __device__ void finish_row(float* w, int vocab, float m,
 
 extern "C" __global__ void sample_f16(const unsigned short* x, int rows, int vocab,
                                        float* work, float temperature, int top_k,
-                                       float top_p, float min_p, float rng, int* out) {
+                                       float top_p, float min_p, float rng, int temp_last, int* out) {
     int row = blockIdx.x;
     if (row >= rows) return;
     const unsigned short* r = x + (size_t)row * (size_t)vocab;
@@ -622,16 +655,21 @@ extern "C" __global__ void sample_f16(const unsigned short* x, int rows, int voc
     float lmax = NEG_INF;
     for (int i = threadIdx.x; i < vocab; i += BLOCK) {
         float v = h2f(r[i]);
-        if (v == v) { v /= divisor; w[i] = v; if (v > lmax) lmax = v; }
-        else { w[i] = NEG_INF; }
+        if (v == v) {
+            if (temp_last == 0) v /= divisor;
+            w[i] = v;
+            if (v > lmax) lmax = v;
+        } else {
+            w[i] = NEG_INF;
+        }
     }
     float m = blk_max(lmax);
-    finish_row(w, vocab, m, top_k, top_p, min_p, rng, out, row);
+    finish_row(w, vocab, m, divisor, temp_last, top_k, top_p, min_p, rng, out, row);
 }
 
 extern "C" __global__ void sample_bf16(const unsigned short* x, int rows, int vocab,
                                         float* work, float temperature, int top_k,
-                                        float top_p, float min_p, float rng, int* out) {
+                                        float top_p, float min_p, float rng, int temp_last, int* out) {
     int row = blockIdx.x;
     if (row >= rows) return;
     const unsigned short* r = x + (size_t)row * (size_t)vocab;
@@ -641,16 +679,21 @@ extern "C" __global__ void sample_bf16(const unsigned short* x, int rows, int vo
     float lmax = NEG_INF;
     for (int i = threadIdx.x; i < vocab; i += BLOCK) {
         float v = bf2f(r[i]);
-        if (v == v) { v /= divisor; w[i] = v; if (v > lmax) lmax = v; }
-        else { w[i] = NEG_INF; }
+        if (v == v) {
+            if (temp_last == 0) v /= divisor;
+            w[i] = v;
+            if (v > lmax) lmax = v;
+        } else {
+            w[i] = NEG_INF;
+        }
     }
     float m = blk_max(lmax);
-    finish_row(w, vocab, m, top_k, top_p, min_p, rng, out, row);
+    finish_row(w, vocab, m, divisor, temp_last, top_k, top_p, min_p, rng, out, row);
 }
 
 extern "C" __global__ void sample_f32(const float* x, int rows, int vocab,
                                        float* work, float temperature, int top_k,
-                                       float top_p, float min_p, float rng, int* out) {
+                                       float top_p, float min_p, float rng, int temp_last, int* out) {
     int row = blockIdx.x;
     if (row >= rows) return;
     const float* r = x + (size_t)row * (size_t)vocab;
@@ -660,11 +703,16 @@ extern "C" __global__ void sample_f32(const float* x, int rows, int vocab,
     float lmax = NEG_INF;
     for (int i = threadIdx.x; i < vocab; i += BLOCK) {
         float v = r[i];
-        if (v == v) { v /= divisor; w[i] = v; if (v > lmax) lmax = v; }
-        else { w[i] = NEG_INF; }
+        if (v == v) {
+            if (temp_last == 0) v /= divisor;
+            w[i] = v;
+            if (v > lmax) lmax = v;
+        } else {
+            w[i] = NEG_INF;
+        }
     }
     float m = blk_max(lmax);
-    finish_row(w, vocab, m, top_k, top_p, min_p, rng, out, row);
+    finish_row(w, vocab, m, divisor, temp_last, top_k, top_p, min_p, rng, out, row);
 }
 "#;
 
@@ -1098,6 +1146,7 @@ impl CudaSampler {
         } else {
             params.rng_value
         };
+        let temp_last_i: i32 = i32::from(params.temperature_last);
         let cfg = LaunchConfig {
             grid_dim: (rows_i as u32, 1, 1),
             block_dim: (BLOCK, 1, 1),
@@ -1114,6 +1163,7 @@ impl CudaSampler {
             .arg(&top_p)
             .arg(&min_p)
             .arg(&rng)
+            .arg(&temp_last_i)
             .arg(&out.ptr);
         // SAFETY: `func` is the compiled sample entry; the argument list matches
         // its (const T*, int, int, float*, float, int, float, float, float, int*)
@@ -2275,6 +2325,7 @@ mod tests {
             min_p,
             greedy: false,
             rng_value: rng,
+            temperature_last: false,
         }
     }
 
