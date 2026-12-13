@@ -504,6 +504,95 @@ pub(crate) fn emit_graph(
             .as_ref()
             .is_some_and(|(up, _)| up.format() == Format::Q4K && expert_bytes(up) == bytes)
         && layout.k.is_multiple_of(Format::Q4K.block().0);
+    // Multi-token prefill: bin routes by expert and run 32x32x32
+    // simdgroup_float8x8 Q4_K GEMMs for gate+up SwiGLU and down projection so
+    // each active expert's Q4_K weights are read once per 32 routed tokens
+    // instead of once per token.
+    if fast_q4k
+        && tokens >= 16
+        && fused_router.is_none()
+        && shared_down.is_none()
+        && layout.groups <= 512
+        && layout.n >= 32
+        && layout.selections <= 8
+        && let (Some((down_meta, down_weights)), Some(coefficients), Some((_, up_weights))) =
+            (&down, &coefficients, &up)
+        && down_meta.format() == Format::Q4K
+        && expert_bytes(down_meta).is_multiple_of(4)
+        && layout.n.is_multiple_of(Format::Q4K.block().0)
+        && down_meta.shape()[1] >= 32
+        && graph.supports_x_workgroup(256)?
+    {
+        let width = extent(down_meta.shape()[1])?;
+        let down_bytes = expert_bytes(down_meta);
+        let routes_val = routes.as_ref().expect("routes prepared");
+        let bin_source = shader::q4k_bin_routes(rows as usize, layout.groups, route_row);
+        let binned = unsafe {
+            graph.shader(
+                &bin_source,
+                &[(c"routes", routes_val)],
+                &[
+                    (c"sorted", Tensor::new([1, 1, rows, 4], Scalar::I32)?),
+                    (
+                        c"meta",
+                        Tensor::new([1, 1, extent(layout.groups)?, 4], Scalar::I32)?,
+                    ),
+                ],
+                Some([256, 1, 1]),
+                Some([256, 1, 1]),
+            )
+        }?;
+        let sorted = &binned[0];
+        let meta = &binned[1];
+
+        let swiglu_source = shader::q4k_swiglu_grouped_32x32(bytes, layout.n, layout.k);
+        let hidden = unsafe {
+            graph.shader(
+                &swiglu_source,
+                &[
+                    (c"x", &activation),
+                    (c"weights", &bank),
+                    (c"up_weights", up_weights),
+                    (c"sorted", sorted),
+                    (c"meta", meta),
+                ],
+                &[(c"output", Tensor::new([1, 1, rows, columns], Scalar::F32)?)],
+                Some([128, layout.groups as u32, (layout.n as u32).div_ceil(32)]),
+                Some([128, 1, 1]),
+            )
+        }?;
+
+        let down_source = shader::q4k_down_grouped_32x32(down_bytes, width as usize, layout.n);
+        let down_rows = unsafe {
+            graph.shader(
+                &down_source,
+                &[
+                    (c"x", &hidden[0]),
+                    (c"weights", down_weights),
+                    (c"sorted", sorted),
+                    (c"meta", meta),
+                ],
+                &[(c"output", Tensor::new([1, 1, rows, width], Scalar::F32)?)],
+                Some([128, layout.groups as u32, (width as u32).div_ceil(32)]),
+                Some([128, 1, 1]),
+            )
+        }?;
+
+        let reduce_source = shader::weighted_mixture_reduce(layout.selections);
+        let mixed = unsafe {
+            graph.shader(
+                &reduce_source,
+                &[(c"x", &down_rows[0]), (c"coefficients", coefficients)],
+                &[(
+                    c"output",
+                    Tensor::new([1, 1, extent(tokens)?, width], Scalar::F32)?,
+                )],
+                Some([tokens as u32, 1, (width as u32).div_ceil(4)]),
+                None,
+            )
+        }?;
+        return Ok((graph.reshape(&mixed[0], output.shape())?, failed));
+    }
     if let Some(fr) = &fused_router {
         if !fast_q4k
             || tokens != 1

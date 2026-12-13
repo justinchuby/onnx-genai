@@ -327,7 +327,7 @@ impl RmsNormKernel {
                 .saturating_add((geometry.groups as u64).saturating_mul(4))
         });
         // Validate workspace geometry up front before reading inputs or touching outputs.
-        let _bound = geometry.workspace.bind_regions(workspace)?;
+        geometry.workspace.validate_binding(workspace)?;
         if geometry.count == 0 {
             return Ok(());
         }
@@ -353,7 +353,6 @@ impl RmsNormKernel {
             );
             return Ok(());
         }
-
         // SAFETY: CPU execution owns exclusive live Host scratch through this
         // synchronous borrow. The descriptor validates and initializes all regions.
         unsafe {

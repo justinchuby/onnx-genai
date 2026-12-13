@@ -2939,6 +2939,32 @@ impl MatMulKernel {
             validate_f32_widen_input("MatMul empty B", &inputs[1])?;
             return Ok(());
         }
+        // Fast path for unbatched M=1, N=1 contiguous aligned F32 dot product
+        // (e.g. MoE shared-expert scalar gate `[1, 1, K] x [K, 1]`): avoids
+        // prepack cache lookup, transpose materialization, and parallel GEMV.
+        if geom.m == 1
+            && geom.n == 1
+            && geom.k >= 32
+            && numel(&geom.batch_shape) <= 1
+            && inputs[0].dtype == onnx_runtime_ir::DataType::Float32
+            && inputs[1].dtype == onnx_runtime_ir::DataType::Float32
+            && inputs[0].is_contiguous()
+            && inputs[1].is_contiguous()
+            && inputs[0].numel() == geom.k
+            && inputs[1].numel() == geom.k
+            && inputs[0].device.is_host_accessible()
+            && inputs[1].device.is_host_accessible()
+            && inputs[0].data_ptr::<f32>().is_aligned()
+            && inputs[1].data_ptr::<f32>().is_aligned()
+        {
+            inputs[0].validate()?;
+            inputs[1].validate()?;
+            // SAFETY: validated host-accessible contiguous aligned f32 slices of length geom.k.
+            let a = unsafe { std::slice::from_raw_parts(inputs[0].data_ptr::<f32>(), geom.k) };
+            let b = unsafe { std::slice::from_raw_parts(inputs[1].data_ptr::<f32>(), geom.k) };
+            out[0] = dot_f32_scalar_or_neon(a, b);
+            return Ok(());
+        }
         // FP16 storage GEMV: when B is a constant Float16 weight and M=1
         // (decode), GEMV directly from the f16 mmap'd data — reading 2 bytes
         // per weight instead of 4, halving memory bandwidth. This MUST be
@@ -3953,6 +3979,63 @@ fn matmul_prepacked_into(
         out,
         execution,
     )
+}
+
+#[inline]
+fn dot_f32_scalar_or_neon(a: &[f32], b: &[f32]) -> f32 {
+    #[cfg(target_arch = "aarch64")]
+    if std::arch::is_aarch64_feature_detected!("neon") {
+        // SAFETY: NEON detected and slices have equal length.
+        return unsafe { dot_f32_neon_1x1(a, b) };
+    }
+    let mut s0 = 0.0f32;
+    let mut s1 = 0.0f32;
+    let mut s2 = 0.0f32;
+    let mut s3 = 0.0f32;
+    let mut i = 0usize;
+    let n = a.len();
+    while i + 4 <= n {
+        s0 = a[i].mul_add(b[i], s0);
+        s1 = a[i + 1].mul_add(b[i + 1], s1);
+        s2 = a[i + 2].mul_add(b[i + 2], s2);
+        s3 = a[i + 3].mul_add(b[i + 3], s3);
+        i += 4;
+    }
+    let mut sum = (s0 + s1) + (s2 + s3);
+    while i < n {
+        sum = a[i].mul_add(b[i], sum);
+        i += 1;
+    }
+    sum
+}
+
+#[cfg(target_arch = "aarch64")]
+#[target_feature(enable = "neon")]
+unsafe fn dot_f32_neon_1x1(a: &[f32], b: &[f32]) -> f32 {
+    use std::arch::aarch64::*;
+    let n = a.len();
+    let ap = a.as_ptr();
+    let bp = b.as_ptr();
+    let mut s0 = vdupq_n_f32(0.0);
+    let mut s1 = vdupq_n_f32(0.0);
+    let mut s2 = vdupq_n_f32(0.0);
+    let mut s3 = vdupq_n_f32(0.0);
+    let mut i = 0usize;
+    unsafe {
+        while i + 16 <= n {
+            s0 = vfmaq_f32(s0, vld1q_f32(ap.add(i)), vld1q_f32(bp.add(i)));
+            s1 = vfmaq_f32(s1, vld1q_f32(ap.add(i + 4)), vld1q_f32(bp.add(i + 4)));
+            s2 = vfmaq_f32(s2, vld1q_f32(ap.add(i + 8)), vld1q_f32(bp.add(i + 8)));
+            s3 = vfmaq_f32(s3, vld1q_f32(ap.add(i + 12)), vld1q_f32(bp.add(i + 12)));
+            i += 16;
+        }
+        let mut sum = vaddvq_f32(vaddq_f32(vaddq_f32(s0, s1), vaddq_f32(s2, s3)));
+        while i < n {
+            sum = (*ap.add(i)).mul_add(*bp.add(i), sum);
+            i += 1;
+        }
+        sum
+    }
 }
 
 /// Shared owned-vector GEMM: allocate the result buffer and GEMM into it.

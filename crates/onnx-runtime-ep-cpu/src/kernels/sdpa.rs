@@ -1598,22 +1598,21 @@ fn sdpa_f32_accelerate(
     };
 
     let tile_v = q_seq * v_head_size;
-    y.par_chunks_mut(tile_v)
-        .enumerate()
-        .for_each(|(bh, y_tile)| {
-            let b = bh / num_heads;
-            let n = bh % num_heads;
-            let kv_n = n / heads_per_kv;
+    let total_heads = batch * num_heads;
+    let head_body = |bh: usize, y_tile: &mut [f32]| {
+        let b = bh / num_heads;
+        let n = bh % num_heads;
+        let kv_n = n / heads_per_kv;
 
-            let q_off = ((b * num_heads + n) * q_seq) * head_size;
-            let k_off = ((b * num_kv_heads + kv_n) * kv_seq) * head_size;
-            let v_off = ((b * num_kv_heads + kv_n) * kv_seq) * v_head_size;
-            let q_tile = &q[q_off..q_off + q_seq * head_size];
-            let k_tile = &k[k_off..k_off + kv_seq * head_size];
-            let v_tile = &v[v_off..v_off + kv_seq * v_head_size];
+        let q_off = ((b * num_heads + n) * q_seq) * head_size;
+        let k_off = ((b * num_kv_heads + kv_n) * kv_seq) * head_size;
+        let v_off = ((b * num_kv_heads + kv_n) * kv_seq) * v_head_size;
+        let q_tile = &q[q_off..q_off + q_seq * head_size];
+        let k_tile = &k[k_off..k_off + kv_seq * head_size];
+        let v_tile = &v[v_off..v_off + kv_seq * v_head_size];
 
+        let mut run_head = |logits: &mut [f32]| {
             // logits[q_seq, kv_seq] = alpha · Q[q_seq, head_size] · K[kv_seq, head_size]ᵀ
-            let mut logits = vec![0.0f32; q_seq * kv_seq];
             unsafe {
                 cblas_sgemm(
                     CBLAS_ROW_MAJOR,
@@ -1671,7 +1670,36 @@ fn sdpa_f32_accelerate(
                     v_head_size as i32,
                 );
             }
-        });
+        };
+
+        if q_seq == 1 {
+            with_row_scores(|scores| {
+                if scores.len() < kv_seq {
+                    scores.resize(kv_seq, 0.0);
+                }
+                run_head(&mut scores[..kv_seq]);
+            });
+        } else {
+            let mut logits = vec![0.0f32; q_seq * kv_seq];
+            run_head(&mut logits);
+        }
+    };
+
+    // Under an active decode scope, dispatch across the hot persistent SPMD
+    // workers instead of waking Rayon and contending for the same cores.
+    if crate::kernels::matmul_nbits::decode_pool_active() {
+        crate::kernels::matmul_nbits::decode_parallel_output_row_blocks(
+            y,
+            tile_v,
+            total_heads,
+            head_body,
+        );
+        return;
+    }
+
+    y.par_chunks_mut(tile_v)
+        .enumerate()
+        .for_each(|(bh, y_tile)| head_body(bh, y_tile));
 }
 
 #[cfg(test)]

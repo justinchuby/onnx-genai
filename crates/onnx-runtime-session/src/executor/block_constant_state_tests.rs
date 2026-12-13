@@ -167,7 +167,6 @@ fn block_weight_state_is_node_scoped_across_shapes_eviction_and_sessions() {
             // Retire every compiled variant, not merely the coldest shape.
             // The independent node state must keep its single funded payload.
             executor.cache.entries.clear();
-            executor.cache.last_used.clear();
             executor.kernel_bindings.fill(None);
             assert_eq!(
                 books.used(Tier::Host),

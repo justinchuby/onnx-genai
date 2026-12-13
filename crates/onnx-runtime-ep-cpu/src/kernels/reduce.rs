@@ -52,6 +52,10 @@ impl KernelFactory for ReduceMeanFactory {
 }
 
 impl Kernel for ReduceMeanKernel {
+    fn uses_workspace(&self) -> bool {
+        false
+    }
+
     fn execute(&self, inputs: &[TensorView], outputs: &mut [TensorMut]) -> Result<()> {
         // Opset ≥ 18 adds the optional `axes` input; opset ≤ 17 has data only.
         check_arity("ReduceMean", inputs, outputs, 1, 2, 1)?;

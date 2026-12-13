@@ -1851,7 +1851,6 @@ impl Executor {
             Self::classify_special_values(&graph, &order);
         let optional_values =
             optional_ops::classify_optional_values(&graph, &order, &mut sequence_values)?;
-        let all_value_ids = value_shapes.keys().copied().collect();
 
         // 3) Build the structural per-node plan.
         let plan = Self::build_node_plan(
@@ -1868,7 +1867,38 @@ impl Executor {
         let (input_index, required_inputs, name_index) = Self::build_name_indexes(&graph);
         let supplied_host_inputs =
             super::input_presence::SuppliedHostInputs::with_capacity(required_inputs.len());
-        let overridable_inputs = graph.overridable_initializer_inputs().collect();
+        let overridable_inputs: super::initializer_defaults::OverridableInputs =
+            graph.overridable_initializer_inputs().collect();
+        let buffer_candidate_ids: Vec<ValueId> = value_shapes
+            .keys()
+            .copied()
+            .filter(|vid| {
+                !(graph.initializers.contains_key(vid) && !overridable_inputs.contains(vid))
+                    && !sequence_values.contains(vid)
+                    && !optional_values.contains_key(vid)
+            })
+            .collect();
+        let graph_output_set: FastSet<ValueId> = graph.outputs.iter().copied().collect();
+        let mut immutable_mmap_provenance = FastMap::default();
+        for (&vid, weight) in &graph.initializers {
+            if is_immutable_initializer(&graph, vid)
+                && let Some(original) = weights.bytes(weight)
+                && let Some((mapping_id, offset, len)) = weights.external_mmap_provenance(weight)
+            {
+                immutable_mmap_provenance.insert(
+                    vid,
+                    (
+                        original.as_ptr() as usize,
+                        original.len(),
+                        ExternalMmapRegion {
+                            mapping_id,
+                            offset,
+                            len,
+                        },
+                    ),
+                );
+            }
+        }
 
         let workspace_inventory =
             super::bindings::collect_workspace_inventory(ep.as_ref(), &graph, &plan)?;
@@ -1964,7 +1994,9 @@ impl Executor {
             scratch_materialized_inputs: Vec::new(),
             scratch_external_bindings: ExternalBindings::default(),
             scratch_resolved_shapes: FastMap::default(),
-            all_value_ids,
+            buffer_candidate_ids,
+            graph_output_set,
+            immutable_mmap_provenance,
             decode_memo_enabled: decode_memo_env_enabled(),
             decode_memo_verify: cfg!(debug_assertions) || decode_memo_verify_env_enabled(),
             decode_memo: None,
@@ -1982,6 +2014,9 @@ impl Executor {
             decode_view_plan_disabled: false,
             compute_in_place_enabled: compute_in_place_env_enabled(),
             release_dead_values_enabled: false,
+            streaming_transient_run: false,
+            streaming_view_refcounts: FastMap::default(),
+            streaming_dead_view_roots: FastSet::default(),
             compute_in_place_alias_count: 0,
             scan_inline_single_trip_enabled: scan_inline_single_trip_env_enabled(),
             scan_inline_single_trip_count: 0,
@@ -3315,6 +3350,7 @@ impl Executor {
         self.size_buffers_excluding(resolved, &HashSet::new())
     }
 
+    #[cfg(test)]
     pub(super) fn size_buffers_excluding(
         &mut self,
         resolved: &FastMap<ValueId, Vec<usize>>,
@@ -3331,22 +3367,44 @@ impl Executor {
         self.size_buffers_filtered(resolved, |vid| excluded.contains(&vid))
     }
 
-    fn size_buffers_filtered(
+    pub(super) fn size_boundary_buffers(
+        &mut self,
+        resolved: &FastMap<ValueId, Vec<usize>>,
+        external: &ExternalBindings<'_>,
+    ) -> Result<()> {
+        for index in 0..self.buffer_candidate_ids.len() {
+            let vid = self.buffer_candidate_ids[index];
+            if external.inputs.contains_key(&vid) || external.outputs.contains_key(&vid) {
+                continue;
+            }
+            if !self.graph_output_set.contains(&vid)
+                && self
+                    .graph
+                    .try_value(vid)
+                    .is_some_and(|value| value.producer.is_some())
+            {
+                continue;
+            }
+            let dtype = self.value_dtypes[&vid];
+            if dtype == DataType::String {
+                continue;
+            }
+            let Some(dims) = resolved.get(&vid) else {
+                continue;
+            };
+            self.ensure_buffer(vid, dtype, dims)?;
+        }
+        Ok(())
+    }
+
+    pub(super) fn size_buffers_filtered(
         &mut self,
         resolved: &FastMap<ValueId, Vec<usize>>,
         excluded: impl Fn(ValueId) -> bool,
     ) -> Result<()> {
-        for index in 0..self.all_value_ids.len() {
-            let vid = self.all_value_ids[index];
-            if (self.graph.initializers.contains_key(&vid)
-                && !self.overridable_inputs.contains(&vid))
-                || excluded(vid)
-            {
-                continue;
-            }
-            // Sequence-typed values own no tensor buffer (their list lives in
-            // `sequences` at run time), so never size one for them.
-            if self.is_container_value(vid) {
+        for index in 0..self.buffer_candidate_ids.len() {
+            let vid = self.buffer_candidate_ids[index];
+            if excluded(vid) {
                 continue;
             }
             let dtype = self.value_dtypes[&vid];

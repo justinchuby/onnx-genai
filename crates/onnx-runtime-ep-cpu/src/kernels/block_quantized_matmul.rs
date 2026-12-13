@@ -721,14 +721,13 @@ impl Kernel for BlockQuantizedMatMulKernel {
         let staging = InputStaging::for_sources(rows, &activation, bias.as_ref());
         let mut prepared = self.plan_workspace(rows, packed_bytes, staging)?;
         let requirement = prepared.requirement();
-        // Stream Q8_0 directly with NEON on memory-bound decode projections
-        // (dense f32 >= 64 KiB, exceeding L1) instead of expanding into the
-        // shared dense cache: 3.76x less DRAM traffic and zero cache thrashing.
-        let direct_neon_q8_decode = {
+        // Stream Q8_0 directly with NEON (and L1-tiled multi-row sdot for
+        // prefill) instead of expanding into 3.76x larger dense f32 buffers
+        // that thrash the weight cache and bloat RSS.
+        let direct_neon_q8 = {
             #[cfg(target_arch = "aarch64")]
             {
                 rows > 0
-                    && rows <= 4
                     && self.arithmetic == ActivationArithmetic::Float32
                     && matches!(
                         self.format,
@@ -745,7 +744,7 @@ impl Kernel for BlockQuantizedMatMulKernel {
             }
         };
         let dense = if rows > 0
-            && !direct_neon_q8_decode
+            && !direct_neon_q8
             && self.arithmetic == ActivationArithmetic::Float32
             && requirement.capacity.minimum() > 0
         {
@@ -1230,17 +1229,79 @@ impl BlockQuantizedMatMulKernel {
         };
         let Some((dense, dense_bytes, cache_budget)) = dense else {
             let packed = source.read(&mut packed_lane)?;
-            if matches!(self.arithmetic, ActivationArithmetic::Float32) {
-                let read_ranges = [
-                    crate::dtype::slice_byte_range(activations),
-                    crate::dtype::slice_byte_range(packed),
-                    bias.map_or(0..0, crate::dtype::slice_byte_range),
-                ];
-                if crate::dtype::output_direct_write_eligible(
+            #[cfg(target_arch = "aarch64")]
+            if self.arithmetic == ActivationArithmetic::Float32
+                && matches!(
+                    self.format,
+                    BlockFormat::Q8_0
+                        | BlockFormat::Onnx(onnx_runtime_ir::dequantize_packed::Format::Q8_0)
+                )
+                && self.k.is_multiple_of(Q8_0_QK)
+                && std::arch::is_aarch64_feature_detected!("neon")
+            {
+                let mut input_ranges = [0..0, 0..0, 0..0];
+                let mut range_count = 0usize;
+                let mut push_range = |ptr: *const u8, bytes: usize| {
+                    let start = ptr as usize;
+                    input_ranges[range_count] = start..start.saturating_add(bytes);
+                    range_count += 1;
+                };
+                push_range(packed.as_ptr(), packed.len());
+                push_range(
+                    activations.as_ptr().cast::<u8>(),
+                    std::mem::size_of_val(activations),
+                );
+                if let Some(b) = bias {
+                    push_range(b.as_ptr().cast::<u8>(), std::mem::size_of_val(b));
+                }
+                if result_elements > 0
+                    && crate::dtype::output_direct_write_eligible(
+                        &outputs[0],
+                        result_elements,
+                        &input_ranges[..range_count],
+                    )
+                {
+                    // SAFETY: `output_direct_write_eligible` proved `outputs[0]` is a
+                    // live contiguous Host f32 buffer of `result_elements` disjoint
+                    // from `packed`, `activations`, and `bias`.
+                    let direct = unsafe {
+                        std::slice::from_raw_parts_mut(
+                            outputs[0].data_ptr_mut::<f32>(),
+                            result_elements,
+                        )
+                    };
+                    unsafe {
+                        project_q8_0_f32_neon(packed, activations, m, self.k, self.n, bias, direct);
+                    }
+                    #[cfg(test)]
+                    output_workspace_tests::record_q8_0_neon_return();
+                    self.node_state.epilogue.apply_in_place(direct);
+                    return Ok(());
+                }
+                let result = output_staging.initialized_prefix(result_elements)?;
+                // SAFETY: runtime NEON feature check passed; dimensions and
+                // packed/activation/output slice lengths were validated above.
+                unsafe {
+                    project_q8_0_f32_neon(packed, activations, m, self.k, self.n, bias, result);
+                }
+                #[cfg(test)]
+                output_workspace_tests::record_q8_0_neon_return();
+                self.node_state.epilogue.apply_in_place(result);
+                return write_dense_f32_narrow(OP, &mut outputs[0], result);
+            }
+            let read_ranges = [
+                crate::dtype::slice_byte_range(activations),
+                crate::dtype::slice_byte_range(packed),
+                bias.map_or(0..0, crate::dtype::slice_byte_range),
+            ];
+            let can_direct_write = result_elements > 0
+                && crate::dtype::output_direct_write_eligible(
                     &outputs[0],
                     result_elements,
                     &read_ranges,
-                ) {
+                );
+            if let Some(rows8) = self.rows8_weight(&inputs[1], &source, packed)? {
+                if can_direct_write {
                     // SAFETY: `output_direct_write_eligible` proved `outputs[0]` is a
                     // host-accessible, aligned, contiguous Float32 buffer of `result_elements`
                     // elements disjoint from `activations`, `packed`, and `bias`.
@@ -1250,9 +1311,10 @@ impl BlockQuantizedMatMulKernel {
                             result_elements,
                         )
                     };
-                    plan.project(
+                    packed_projection::q8_k_rows8::project(
                         self.format,
                         packed,
+                        rows8.as_slice(),
                         activations,
                         m,
                         self.k,
@@ -1264,9 +1326,7 @@ impl BlockQuantizedMatMulKernel {
                     self.node_state.epilogue.apply_in_place(direct_out);
                     return Ok(());
                 }
-            }
-            let result = output_staging.initialized_prefix(result_elements)?;
-            if let Some(rows8) = self.rows8_weight(&inputs[1], &source, packed)? {
+                let result = output_staging.initialized_prefix(result_elements)?;
                 packed_projection::q8_k_rows8::project(
                     self.format,
                     packed,
@@ -1279,28 +1339,34 @@ impl BlockQuantizedMatMulKernel {
                     &mut scratch,
                     result,
                 )?;
-                return write_dense_f32_narrow(OP, &mut outputs[0], result);
-            }
-            #[cfg(target_arch = "aarch64")]
-            if self.arithmetic == ActivationArithmetic::Float32
-                && matches!(
-                    self.format,
-                    BlockFormat::Q8_0
-                        | BlockFormat::Onnx(onnx_runtime_ir::dequantize_packed::Format::Q8_0)
-                )
-                && self.k.is_multiple_of(Q8_0_QK)
-                && std::arch::is_aarch64_feature_detected!("neon")
-            {
-                // SAFETY: runtime NEON feature check passed; dimensions and
-                // packed/activation/output slice lengths were validated above.
-                unsafe {
-                    project_q8_0_f32_neon(packed, activations, m, self.k, self.n, bias, result);
-                }
-                #[cfg(test)]
-                output_workspace_tests::record_q8_0_neon_return();
                 self.node_state.epilogue.apply_in_place(result);
                 return write_dense_f32_narrow(OP, &mut outputs[0], result);
             }
+            if can_direct_write {
+                // SAFETY: `output_direct_write_eligible` proved `outputs[0]` is a
+                // host-accessible, aligned, contiguous Float32 buffer of `result_elements`
+                // elements disjoint from `activations`, `packed`, and `bias`.
+                let direct_out = unsafe {
+                    std::slice::from_raw_parts_mut(
+                        outputs[0].data_ptr_mut::<f32>(),
+                        result_elements,
+                    )
+                };
+                plan.project(
+                    self.format,
+                    packed,
+                    activations,
+                    m,
+                    self.k,
+                    self.n,
+                    bias,
+                    &mut scratch,
+                    direct_out,
+                )?;
+                self.node_state.epilogue.apply_in_place(direct_out);
+                return Ok(());
+            }
+            let result = output_staging.initialized_prefix(result_elements)?;
             plan.project(
                 self.format,
                 packed,
@@ -2728,6 +2794,7 @@ unsafe fn dot_q8_0_8rows_neon_sdot_fp16(
     x_hi: *const i8,
     x_lo: *const i8,
     blocks: usize,
+    has_next_tile: bool,
     out_a: &mut [f32; 4],
     out_b: &mut [f32; 4],
 ) {
@@ -2779,35 +2846,62 @@ unsafe fn dot_q8_0_8rows_neon_sdot_fp16(
             let sc_a = vmulq_n_f32(vcvt_f32_f16(vreinterpret_f16_u16(u_a)), xs);
             let sc_b = vmulq_n_f32(vcvt_f32_f16(vreinterpret_f16_u16(u_b)), xs);
 
-            macro_rules! dot_row_sdot {
-                ($bp:expr) => {{
-                    let q0 = vld1q_s8($bp.add(2).cast::<i8>());
-                    let q1 = vld1q_s8($bp.add(18).cast::<i8>());
-                    let hi = vdotq_s32(vdotq_s32(zero, q0, xh0), q1, xh1);
-                    let lo = vdotq_s32(vdotq_s32(zero, q0, xl0), q1, xl1);
-                    vaddq_s32(vshlq_n_s32::<8>(hi), lo)
+            macro_rules! dot_4rows_sdot {
+                ($r0:expr, $r1:expr, $r2:expr, $r3:expr) => {{
+                    let q0a = vld1q_s8($r0.add(2).cast::<i8>());
+                    let q0b = vld1q_s8($r0.add(18).cast::<i8>());
+                    let q1a = vld1q_s8($r1.add(2).cast::<i8>());
+                    let q1b = vld1q_s8($r1.add(18).cast::<i8>());
+                    let q2a = vld1q_s8($r2.add(2).cast::<i8>());
+                    let q2b = vld1q_s8($r2.add(18).cast::<i8>());
+                    let q3a = vld1q_s8($r3.add(2).cast::<i8>());
+                    let q3b = vld1q_s8($r3.add(18).cast::<i8>());
+                    let h0 = vdotq_s32(vdotq_s32(zero, q0a, xh0), q0b, xh1);
+                    let h1 = vdotq_s32(vdotq_s32(zero, q1a, xh0), q1b, xh1);
+                    let h2 = vdotq_s32(vdotq_s32(zero, q2a, xh0), q2b, xh1);
+                    let h3 = vdotq_s32(vdotq_s32(zero, q3a, xh0), q3b, xh1);
+                    let hi4 = vpaddq_s32(vpaddq_s32(h0, h1), vpaddq_s32(h2, h3));
+                    let l0 = vdotq_s32(vdotq_s32(zero, q0a, xl0), q0b, xl1);
+                    let l1 = vdotq_s32(vdotq_s32(zero, q1a, xl0), q1b, xl1);
+                    let l2 = vdotq_s32(vdotq_s32(zero, q2a, xl0), q2b, xl1);
+                    let l3 = vdotq_s32(vdotq_s32(zero, q3a, xl0), q3b, xl1);
+                    let lo4 = vpaddq_s32(vpaddq_s32(l0, l1), vpaddq_s32(l2, l3));
+                    vaddq_s32(vshlq_n_s32::<8>(hi4), lo4)
                 }};
             }
-            let r0 = dot_row_sdot!(bp0);
-            let r1 = dot_row_sdot!(bp1);
-            let r2 = dot_row_sdot!(bp2);
-            let r3 = dot_row_sdot!(bp3);
-            let dots_a = vpaddq_s32(vpaddq_s32(r0, r1), vpaddq_s32(r2, r3));
+            let dots_a = dot_4rows_sdot!(bp0, bp1, bp2, bp3);
             $acc_a = vfmaq_f32($acc_a, sc_a, vcvtq_f32_s32(dots_a));
 
-            let r4 = dot_row_sdot!(bp4);
-            let r5 = dot_row_sdot!(bp5);
-            let r6 = dot_row_sdot!(bp6);
-            let r7 = dot_row_sdot!(bp7);
-            let dots_b = vpaddq_s32(vpaddq_s32(r4, r5), vpaddq_s32(r6, r7));
+            let dots_b = dot_4rows_sdot!(bp4, bp5, bp6, bp7);
             $acc_b = vfmaq_f32($acc_b, sc_b, vcvtq_f32_s32(dots_b));
         }};
     }
     unsafe {
         let mut b = 0usize;
         while b + 2 <= blocks {
-            if b + 6 < blocks {
-                let pf = (b + 6) * Q8_0_BLOCK_BYTES;
+            if b + 8 < blocks {
+                let pf = (b + 8) * Q8_0_BLOCK_BYTES;
+                std::arch::asm!(
+                    "prfm pldl1strm, [{p0}]",
+                    "prfm pldl1strm, [{p1}]",
+                    "prfm pldl1strm, [{p2}]",
+                    "prfm pldl1strm, [{p3}]",
+                    "prfm pldl1strm, [{p4}]",
+                    "prfm pldl1strm, [{p5}]",
+                    "prfm pldl1strm, [{p6}]",
+                    "prfm pldl1strm, [{p7}]",
+                    p0 = in(reg) p0.add(pf),
+                    p1 = in(reg) p1.add(pf),
+                    p2 = in(reg) p2.add(pf),
+                    p3 = in(reg) p3.add(pf),
+                    p4 = in(reg) p4.add(pf),
+                    p5 = in(reg) p5.add(pf),
+                    p6 = in(reg) p6.add(pf),
+                    p7 = in(reg) p7.add(pf),
+                    options(nostack, readonly, preserves_flags),
+                );
+            } else if has_next_tile && blocks >= 8 {
+                let pf = 8 * row_stride + (b + 8 - blocks) * Q8_0_BLOCK_BYTES;
                 std::arch::asm!(
                     "prfm pldl1strm, [{p0}]",
                     "prfm pldl1strm, [{p1}]",
@@ -2856,48 +2950,81 @@ unsafe fn dot_q8_0_4rows_neon_sdot_fp16(
     let p1 = unsafe { packed.add(row_stride) };
     let p2 = unsafe { packed.add(row_stride * 2) };
     let p3 = unsafe { packed.add(row_stride * 3) };
-    let mut acc = vdupq_n_f32(0.0);
+    let mut acc0 = vdupq_n_f32(0.0);
+    let mut acc1 = vdupq_n_f32(0.0);
     let zero = vdupq_n_s32(0);
-    unsafe {
-        for b in 0..blocks {
-            let xoff = b * 32;
+    #[inline(always)]
+    unsafe fn pack4_u16(p0: *const u8, p1: *const u8, p2: *const u8, p3: *const u8) -> uint16x4_t {
+        unsafe {
+            let s0 = u64::from(u16::from_le(p0.cast::<u16>().read_unaligned()));
+            let s1 = u64::from(u16::from_le(p1.cast::<u16>().read_unaligned()));
+            let s2 = u64::from(u16::from_le(p2.cast::<u16>().read_unaligned()));
+            let s3 = u64::from(u16::from_le(p3.cast::<u16>().read_unaligned()));
+            vreinterpret_u16_u64(vdup_n_u64(s0 | (s1 << 16) | (s2 << 32) | (s3 << 48)))
+        }
+    }
+    macro_rules! step_block4 {
+        ($b:expr, $acc:expr) => {{
+            let xoff = $b * 32;
             let xh0 = vld1q_s8(x_hi.add(xoff));
             let xh1 = vld1q_s8(x_hi.add(xoff + 16));
             let xl0 = vld1q_s8(x_lo.add(xoff));
             let xl1 = vld1q_s8(x_lo.add(xoff + 16));
-            let xs = *x_scales.add(b);
-            let boff = b * Q8_0_BLOCK_BYTES;
+            let xs = *x_scales.add($b);
+            let boff = $b * Q8_0_BLOCK_BYTES;
             let bp0 = p0.add(boff);
             let bp1 = p1.add(boff);
             let bp2 = p2.add(boff);
             let bp3 = p3.add(boff);
-            let raw_scales = [
-                u16::from_le_bytes([*bp0, *bp0.add(1)]),
-                u16::from_le_bytes([*bp1, *bp1.add(1)]),
-                u16::from_le_bytes([*bp2, *bp2.add(1)]),
-                u16::from_le_bytes([*bp3, *bp3.add(1)]),
-            ];
-            let scales = vmulq_n_f32(
-                vcvt_f32_f16(vreinterpret_f16_u16(vld1_u16(raw_scales.as_ptr()))),
-                xs,
-            );
-            macro_rules! dot_row_sdot {
-                ($bp:expr) => {{
-                    let q0 = vld1q_s8($bp.add(2).cast::<i8>());
-                    let q1 = vld1q_s8($bp.add(18).cast::<i8>());
-                    let hi = vdotq_s32(vdotq_s32(zero, q0, xh0), q1, xh1);
-                    let lo = vdotq_s32(vdotq_s32(zero, q0, xl0), q1, xl1);
-                    vaddq_s32(vshlq_n_s32::<8>(hi), lo)
-                }};
+            let u = pack4_u16(bp0, bp1, bp2, bp3);
+            let scales = vmulq_n_f32(vcvt_f32_f16(vreinterpret_f16_u16(u)), xs);
+            let q0a = vld1q_s8(bp0.add(2).cast::<i8>());
+            let q0b = vld1q_s8(bp0.add(18).cast::<i8>());
+            let q1a = vld1q_s8(bp1.add(2).cast::<i8>());
+            let q1b = vld1q_s8(bp1.add(18).cast::<i8>());
+            let q2a = vld1q_s8(bp2.add(2).cast::<i8>());
+            let q2b = vld1q_s8(bp2.add(18).cast::<i8>());
+            let q3a = vld1q_s8(bp3.add(2).cast::<i8>());
+            let q3b = vld1q_s8(bp3.add(18).cast::<i8>());
+            let h0 = vdotq_s32(vdotq_s32(zero, q0a, xh0), q0b, xh1);
+            let h1 = vdotq_s32(vdotq_s32(zero, q1a, xh0), q1b, xh1);
+            let h2 = vdotq_s32(vdotq_s32(zero, q2a, xh0), q2b, xh1);
+            let h3 = vdotq_s32(vdotq_s32(zero, q3a, xh0), q3b, xh1);
+            let hi4 = vpaddq_s32(vpaddq_s32(h0, h1), vpaddq_s32(h2, h3));
+            let l0 = vdotq_s32(vdotq_s32(zero, q0a, xl0), q0b, xl1);
+            let l1 = vdotq_s32(vdotq_s32(zero, q1a, xl0), q1b, xl1);
+            let l2 = vdotq_s32(vdotq_s32(zero, q2a, xl0), q2b, xl1);
+            let l3 = vdotq_s32(vdotq_s32(zero, q3a, xl0), q3b, xl1);
+            let lo4 = vpaddq_s32(vpaddq_s32(l0, l1), vpaddq_s32(l2, l3));
+            let dots = vaddq_s32(vshlq_n_s32::<8>(hi4), lo4);
+            $acc = vfmaq_f32($acc, scales, vcvtq_f32_s32(dots));
+        }};
+    }
+    unsafe {
+        let mut b = 0usize;
+        while b + 2 <= blocks {
+            if b + 8 < blocks {
+                let pf = (b + 8) * Q8_0_BLOCK_BYTES;
+                std::arch::asm!(
+                    "prfm pldl1strm, [{p0}]",
+                    "prfm pldl1strm, [{p1}]",
+                    "prfm pldl1strm, [{p2}]",
+                    "prfm pldl1strm, [{p3}]",
+                    p0 = in(reg) p0.add(pf),
+                    p1 = in(reg) p1.add(pf),
+                    p2 = in(reg) p2.add(pf),
+                    p3 = in(reg) p3.add(pf),
+                    options(nostack, readonly, preserves_flags),
+                );
             }
-            let r0 = dot_row_sdot!(bp0);
-            let r1 = dot_row_sdot!(bp1);
-            let r2 = dot_row_sdot!(bp2);
-            let r3 = dot_row_sdot!(bp3);
-            let dots = vpaddq_s32(vpaddq_s32(r0, r1), vpaddq_s32(r2, r3));
-            acc = vfmaq_f32(acc, scales, vcvtq_f32_s32(dots));
+            step_block4!(b, acc0);
+            step_block4!(b + 1, acc1);
+            b += 2;
         }
-        vst1q_f32(out.as_mut_ptr(), acc);
+        if b < blocks {
+            step_block4!(b, acc0);
+        }
+        vst1q_f32(out.as_mut_ptr(), vaddq_f32(acc0, acc1));
     }
 }
 
@@ -3087,6 +3214,127 @@ unsafe fn project_q8_0_f32_neon(
     let has_dotprod = has_fp16 && std::arch::is_aarch64_feature_detected!("dotprod");
     let chunk_cols = n.div_ceil(threads * 4).next_multiple_of(4).clamp(16, 256);
     let parallel = n.saturating_mul(k) >= 32 * 1024 && threads > 1;
+    if rows >= 2 && has_dotprod && n >= 16 {
+        // Multi-token prefill: quantize all activation rows once, then run a
+        // single parallel pass over 32-column (128-byte cache-line-aligned) tiles
+        // keeping 8 Q8_0 weight rows (~17–70 KiB) L1D-hot across every token.
+        let mut xs_all = vec![0.0f32; rows * blocks];
+        let mut xh_all = vec![0i8; rows * blocks * Q8_0_QK];
+        let mut xl_all = vec![0i8; rows * blocks * Q8_0_QK];
+        let mut all_finite = true;
+        for r in 0..rows {
+            let x = &activations[r * k..(r + 1) * k];
+            if !quantize_activation_split15_into(
+                x,
+                blocks,
+                &mut xs_all[r * blocks..(r + 1) * blocks],
+                &mut xh_all[r * blocks * Q8_0_QK..(r + 1) * blocks * Q8_0_QK],
+                &mut xl_all[r * blocks * Q8_0_QK..(r + 1) * blocks * Q8_0_QK],
+            ) {
+                all_finite = false;
+                break;
+            }
+        }
+        if all_finite {
+            #[derive(Clone, Copy)]
+            struct SyncMutPtr(*mut f32);
+            // SAFETY: workers write strictly disjoint column tiles `col_start..col_end`
+            // within each output row `r * n`.
+            unsafe impl Send for SyncMutPtr {}
+            unsafe impl Sync for SyncMutPtr {}
+
+            let out_ptr = SyncMutPtr(output.as_mut_ptr());
+            let tile_cols = 32usize; // 128 B output alignment = 1 Apple Silicon cache line
+            let num_tiles = n.div_ceil(tile_cols);
+            let run_tile = |tile: usize| {
+                let col_start = tile * tile_cols;
+                let take = (n - col_start).min(tile_cols);
+                let full8 = take / 8 * 8;
+                let full4 = take / 4 * 4;
+                let mut tmp_a = [0.0f32; 4];
+                let mut tmp_b = [0.0f32; 4];
+                let out_base = out_ptr;
+                for local in (0..full8).step_by(8) {
+                    let col = col_start + local;
+                    let w_ptr = unsafe { packed.as_ptr().add(col * row_stride) };
+                    for r in 0..rows {
+                        unsafe {
+                            dot_q8_0_8rows_neon_sdot_fp16(
+                                w_ptr,
+                                row_stride,
+                                xs_all.as_ptr().add(r * blocks),
+                                xh_all.as_ptr().add(r * blocks * Q8_0_QK),
+                                xl_all.as_ptr().add(r * blocks * Q8_0_QK),
+                                blocks,
+                                false,
+                                &mut tmp_a,
+                                &mut tmp_b,
+                            );
+                            let dst = out_base.0.add(r * n + col);
+                            if let Some(b) = bias {
+                                for i in 0..4 {
+                                    *dst.add(i) = tmp_a[i] + b[col + i];
+                                    *dst.add(4 + i) = tmp_b[i] + b[col + 4 + i];
+                                }
+                            } else {
+                                std::ptr::copy_nonoverlapping(tmp_a.as_ptr(), dst, 4);
+                                std::ptr::copy_nonoverlapping(tmp_b.as_ptr(), dst.add(4), 4);
+                            }
+                        }
+                    }
+                }
+                if full4 > full8 {
+                    let col = col_start + full8;
+                    let w_ptr = unsafe { packed.as_ptr().add(col * row_stride) };
+                    for r in 0..rows {
+                        unsafe {
+                            dot_q8_0_4rows_neon_sdot_fp16(
+                                w_ptr,
+                                row_stride,
+                                xs_all.as_ptr().add(r * blocks),
+                                xh_all.as_ptr().add(r * blocks * Q8_0_QK),
+                                xl_all.as_ptr().add(r * blocks * Q8_0_QK),
+                                blocks,
+                                &mut tmp_a,
+                            );
+                            let dst = out_base.0.add(r * n + col);
+                            if let Some(b) = bias {
+                                for i in 0..4 {
+                                    *dst.add(i) = tmp_a[i] + b[col + i];
+                                }
+                            } else {
+                                std::ptr::copy_nonoverlapping(tmp_a.as_ptr(), dst, 4);
+                            }
+                        }
+                    }
+                }
+                for offset in full4..take {
+                    let col = col_start + offset;
+                    let w_ptr = unsafe { packed.as_ptr().add(col * row_stride) };
+                    let b_val = bias.map_or(0.0, |b| b[col]);
+                    for r in 0..rows {
+                        unsafe {
+                            let val =
+                                dot_q8_0_1row_neon(w_ptr, activations.as_ptr().add(r * k), blocks);
+                            *out_base.0.add(r * n + col) = val + b_val;
+                        }
+                    }
+                }
+            };
+            if parallel && num_tiles > 1 {
+                if let Some(spmd) = crate::decode_spmd::pools() {
+                    spmd.dispatch_index_tasks(num_tiles, &run_tile);
+                } else {
+                    (0..num_tiles).into_par_iter().for_each(run_tile);
+                }
+            } else {
+                for tile in 0..num_tiles {
+                    run_tile(tile);
+                }
+            }
+            return;
+        }
+    }
     let mut stack_scales = [0.0f32; STACK_BLOCKS];
     let mut stack_hi = [0i8; STACK_BLOCKS * 32];
     let mut stack_lo = [0i8; STACK_BLOCKS * 32];
@@ -3137,6 +3385,7 @@ unsafe fn project_q8_0_f32_neon(
                             xh_slice.as_ptr(),
                             xl_slice.as_ptr(),
                             blocks,
+                            local + 8 < full8,
                             &mut tmp_a,
                             &mut tmp_b,
                         );
@@ -3229,7 +3478,8 @@ unsafe fn project_q8_0_f32_neon(
         };
         if parallel {
             if let Some(spmd) = crate::decode_spmd::pools() {
-                spmd.dispatch_output_rows_indexed(y, 8, &|_worker, col_start, dst| {
+                let grain = if y.len() <= 512 { 4 } else { 8 };
+                spmd.dispatch_output_rows_indexed(y, grain, &|_worker, col_start, dst| {
                     compute_chunk(col_start, dst);
                 });
             } else {

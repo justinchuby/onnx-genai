@@ -2543,18 +2543,19 @@ fn build_identity_capture_fixture() -> (Executor, Vec<KernelKey>, FastMap<ValueI
         .plan
         .iter()
         .enumerate()
-        .map(|(pi, plan)| KernelKey {
-            node: plan.node_id.0,
-            shape_facts: executor.kernel_shape_facts[pi],
-            shapes: plan
-                .inputs
-                .iter()
-                .map(|input| {
-                    input
-                        .map(|value| resolved[&value].clone())
-                        .unwrap_or_default()
-                })
-                .collect(),
+        .map(|(pi, plan)| {
+            KernelKey::new(
+                plan.node_id.0,
+                plan.inputs
+                    .iter()
+                    .map(|input| {
+                        input
+                            .map(|value| resolved[&value].clone())
+                            .unwrap_or_default()
+                    })
+                    .collect(),
+                executor.kernel_shape_facts[pi],
+            )
         })
         .collect::<Vec<_>>();
     (executor, keys, resolved)
@@ -2798,11 +2799,11 @@ fn ep_structural_plan_plus_executor_kernel_checks_matches_legacy_declines() {
                 "data-dependent input shape was unresolved before capture",
             ));
         };
-        let key = KernelKey {
-            node: plan.node_id.0,
-            shape_facts: executor.kernel_shape_facts[pi],
-            shapes: input_shapes,
-        };
+        let key = KernelKey::new(
+            plan.node_id.0,
+            input_shapes,
+            executor.kernel_shape_facts[pi],
+        );
         let Some(kernel) = executor.cache.entries.get(&key) else {
             return Some(CaptureDecline::node(
                 plan.node_id,
@@ -2860,18 +2861,19 @@ fn ep_structural_plan_plus_executor_kernel_checks_matches_legacy_declines() {
         .plan
         .iter()
         .enumerate()
-        .map(|(pi, plan)| KernelKey {
-            node: plan.node_id.0,
-            shape_facts: executor.kernel_shape_facts[pi],
-            shapes: plan
-                .inputs
-                .iter()
-                .map(|input| {
-                    input
-                        .map(|value| resolved[&value].clone())
-                        .unwrap_or_default()
-                })
-                .collect(),
+        .map(|(pi, plan)| {
+            KernelKey::new(
+                plan.node_id.0,
+                plan.inputs
+                    .iter()
+                    .map(|input| {
+                        input
+                            .map(|value| resolved[&value].clone())
+                            .unwrap_or_default()
+                    })
+                    .collect(),
+                executor.kernel_shape_facts[pi],
+            )
         })
         .collect::<Vec<_>>();
 
@@ -10988,7 +10990,6 @@ fn static_preparation_reaches_first_kernels_and_keeps_unrecognized_owners_alive(
                 // Retiring every compiled kernel must retain both distinct
                 // owner roles, not overwrite the provider's opaque preparation.
                 executor.cache.entries.clear();
-                executor.cache.last_used.clear();
                 executor.kernel_bindings.fill(None);
                 assert!(
                     probe
@@ -21297,16 +21298,8 @@ fn capacity_pinning_changes_shape_facts_without_changing_concrete_shapes() {
     assert_eq!(after.evolution, ShapeEvolution::Stable);
     assert!(after.capture_eligible);
     let shape = vec![vec![1, 1, 16, 8]];
-    let before_key = KernelKey {
-        node: 0,
-        shapes: shape.clone(),
-        shape_facts: before,
-    };
-    let after_key = KernelKey {
-        node: 0,
-        shapes: shape,
-        shape_facts: after,
-    };
+    let before_key = KernelKey::new(0, shape.clone(), before);
+    let after_key = KernelKey::new(0, shape, after);
     assert_ne!(before_key, after_key);
 }
 
@@ -22163,4 +22156,68 @@ fn ensure_buffer_names_unresolved_dtype_without_claiming_shape_overflow() {
         message.contains("Undefined") && message.contains("type inference"),
         "{message}"
     );
+}
+
+#[test]
+fn streaming_transient_run_reclaims_view_roots_and_preserves_output() {
+    use onnx_runtime_ir::{TensorData, WeightRef};
+
+    let mut graph = Graph::new();
+    graph.opset_imports.insert(String::new(), 17);
+    let x = graph.create_named_value("x", DataType::Float32, static_shape([2, 4]));
+    let bias = graph.create_named_value("bias", DataType::Float32, static_shape([2, 4]));
+    let shape_id = graph.create_named_value("shape", DataType::Int64, static_shape([2]));
+    let added = graph.create_value(DataType::Float32, static_shape([2, 4]));
+    let reshaped = graph.create_value(DataType::Float32, static_shape([4, 2]));
+    let out = graph.create_named_value("y", DataType::Float32, static_shape([4, 2]));
+    graph.add_input(x);
+    graph.add_input(bias);
+    graph.add_output(out);
+    let shape_bytes: Vec<u8> = [4i64, 2i64].iter().flat_map(|v| v.to_le_bytes()).collect();
+    graph.set_initializer(
+        shape_id,
+        WeightRef::Inline(Arc::new(TensorData::from_raw(
+            DataType::Int64,
+            vec![2],
+            shape_bytes,
+        ))),
+    );
+    graph.insert_node(Node::new(
+        NodeId(0),
+        "Add",
+        vec![Some(x), Some(bias)],
+        vec![added],
+    ));
+    graph.insert_node(Node::new(
+        NodeId(1),
+        "Reshape",
+        vec![Some(added), Some(shape_id)],
+        vec![reshaped],
+    ));
+    graph.insert_node(Node::new(
+        NodeId(2),
+        "Add",
+        vec![Some(reshaped), Some(reshaped)],
+        vec![out],
+    ));
+
+    let mut session = crate::InferenceSession::from_graph(graph).unwrap();
+    session.set_release_dead_values(true);
+    let tx = Tensor::from_f32(&[2, 4], &[1., 2., 3., 4., 5., 6., 7., 8.]).unwrap();
+    let tb = Tensor::from_f32(&[2, 4], &[10.; 8]).unwrap();
+    let outputs = session.run(&[("x", &tx), ("bias", &tb)]).unwrap();
+    let got: Vec<f32> = outputs[0]
+        .as_bytes()
+        .chunks_exact(4)
+        .map(|b| f32::from_le_bytes(b.try_into().unwrap()))
+        .collect();
+    assert_eq!(got, vec![22., 24., 26., 28., 30., 32., 34., 36.]);
+    // Verify `added` (the view root of `reshaped`) was released once `reshaped`
+    // died, rather than staying pinned in `buffers`.
+    assert!(
+        !session.exec.buffers.contains_key(&added),
+        "view root `added` should be released once its last view dies"
+    );
+    assert!(session.exec.streaming_view_refcounts.is_empty());
+    assert!(session.exec.streaming_dead_view_roots.is_empty());
 }

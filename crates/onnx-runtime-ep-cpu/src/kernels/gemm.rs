@@ -563,6 +563,54 @@ impl GemmKernel {
         });
         let operation_plan = self.layout_plan(&metadata, Some(inputs))?;
         let regions = operation_plan.bind(workspace)?;
+        if m == 1
+            && !trans_a
+            && self.trans_b
+            && self.alpha == 1.0
+            && bias.is_none()
+            && k >= 32
+            && output_elements == n
+            && n > 0
+            && matches!(&operation_plan.half, HalfExecution::Other)
+            && inputs[0].dtype == DataType::Float32
+            && inputs[1].dtype == DataType::Float32
+            && outputs[0].dtype == DataType::Float32
+            && inputs[0].is_contiguous()
+            && inputs[1].is_contiguous()
+            && outputs[0].is_contiguous()
+            && inputs[0].numel() == k
+            && inputs[1].numel() == k.saturating_mul(n)
+            && outputs[0].numel() == n
+            && inputs[0].device.is_host_accessible()
+            && inputs[1].device.is_host_accessible()
+            && outputs[0].device.is_host_accessible()
+            && inputs[0].data_ptr::<f32>().is_aligned()
+            && inputs[1].data_ptr::<f32>().is_aligned()
+            && outputs[0].data_ptr_mut::<f32>().is_aligned()
+        {
+            let out_start = outputs[0].data_ptr_mut::<u8>() as usize;
+            let out_end = out_start.saturating_add(outputs[0].byte_size());
+            let disjoint = inputs[..2].iter().all(|inp| {
+                let s = inp.data_ptr::<u8>() as usize;
+                let e = s.saturating_add(inp.byte_size());
+                !(out_start < e && s < out_end)
+            });
+            if disjoint {
+                inputs[0].validate()?;
+                inputs[1].validate()?;
+                outputs[0].validate()?;
+                // SAFETY: validated contiguous aligned non-aliasing Float32 slices.
+                let (a_slice, b_slice, y_slice) = unsafe {
+                    (
+                        std::slice::from_raw_parts(inputs[0].data_ptr::<f32>(), k),
+                        std::slice::from_raw_parts(inputs[1].data_ptr::<f32>(), n * k),
+                        std::slice::from_raw_parts_mut(outputs[0].data_ptr_mut::<f32>(), n),
+                    )
+                };
+                gemv_f32_nk_fast(a_slice, b_slice, y_slice, k, n);
+                return Ok(());
+            }
+        }
         // SAFETY: the complete outer bind proves region 3 exclusive and
         // disjoint from operand transposes and the half/native packing phase.
         let [mut result_scratch] = unsafe {
@@ -616,6 +664,7 @@ impl GemmKernel {
             } else if m == 1
                 && !trans_a
                 && self.trans_b
+                && k >= 32
                 && inputs[0].dtype == DataType::Float32
                 && inputs[1].dtype == DataType::Float32
                 && inputs[0].is_contiguous()
@@ -810,6 +859,20 @@ unsafe fn gemv_f32_nk_neon(a: &[f32], b: &[f32], row_start: usize, dst: &mut [f3
             let mut s3b = vdupq_n_f32(0.0);
             let mut i = 0;
             while i + 8 <= k {
+                if i + 64 < k {
+                    let pf = i + 64;
+                    std::arch::asm!(
+                        "prfm pldl1strm, [{p0}]",
+                        "prfm pldl1strm, [{p1}]",
+                        "prfm pldl1strm, [{p2}]",
+                        "prfm pldl1strm, [{p3}]",
+                        p0 = in(reg) p0.add(pf),
+                        p1 = in(reg) p1.add(pf),
+                        p2 = in(reg) p2.add(pf),
+                        p3 = in(reg) p3.add(pf),
+                        options(nostack, readonly, preserves_flags),
+                    );
+                }
                 let xa = vld1q_f32(ap.add(i));
                 let xb = vld1q_f32(ap.add(i + 4));
                 s0a = vfmaq_f32(s0a, xa, vld1q_f32(p0.add(i)));

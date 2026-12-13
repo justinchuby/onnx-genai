@@ -153,6 +153,10 @@ reduce_factory!(ReduceLogSumFactory, ReduceOp::LogSum);
 reduce_factory!(ReduceLogSumExpFactory, ReduceOp::LogSumExp);
 
 impl Kernel for ReduceKernel {
+    fn uses_workspace(&self) -> bool {
+        false
+    }
+
     fn execute(&self, inputs: &[TensorView], outputs: &mut [TensorMut]) -> Result<()> {
         check_arity(self.op.name(), inputs, outputs, 1, 2, 1)?;
         if matches!(self.op, ReduceOp::Max | ReduceOp::Min) && inputs[0].dtype == DataType::Bool {

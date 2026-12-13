@@ -94,6 +94,10 @@ fn scalar_bytes(dtype: DataType, val: f64) -> Vec<u8> {
 }
 
 impl Kernel for PadKernel {
+    fn uses_workspace(&self) -> bool {
+        false
+    }
+
     fn execute(&self, inputs: &[TensorView], outputs: &mut [TensorMut]) -> Result<()> {
         if inputs.is_empty() || inputs.len() > 4 {
             return Err(EpError::KernelFailed(format!(

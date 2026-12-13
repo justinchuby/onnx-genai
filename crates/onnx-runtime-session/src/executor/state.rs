@@ -664,13 +664,21 @@ pub(crate) struct Executor {
     /// Bounded per-executor dispatch metadata reused by fixed-shape runs.
     pub(super) scratch_input_infos: Vec<InInfo>,
     pub(super) scratch_output_shapes: Vec<Vec<usize>>,
-    pub(super) scratch_output_strides: Vec<Vec<i64>>,
+    pub(super) scratch_output_strides: Vec<SmallVec<[i64; 6]>>,
     pub(super) scratch_materialized_inputs: Vec<Option<(Vec<u8>, Vec<i64>)>>,
     /// Persistent run metadata reused by device-bound eager execution.
     pub(super) scratch_external_bindings: ExternalBindings<'static>,
     pub(super) scratch_resolved_shapes: FastMap<ValueId, Vec<usize>>,
-    /// Stable value traversal order prepared once with the executor.
-    pub(super) all_value_ids: Vec<ValueId>,
+    /// Non-immutable-initializer, non-container value traversal order prepared
+    /// once with the executor for per-run buffer sizing.
+    pub(super) buffer_candidate_ids: Vec<ValueId>,
+    /// O(1) membership set for `graph.outputs` (avoids O(outputs) linear scans
+    /// in per-node in-place aliasing and input borrowing checks).
+    pub(super) graph_output_set: FastSet<ValueId>,
+    /// Precomputed `(original_ptr, original_len, ExternalMmapRegion)` for
+    /// immutable external-mmap initializers so hot-path input binding verifies
+    /// borrowed provenance in O(1) without hashing shard paths.
+    pub(super) immutable_mmap_provenance: FastMap<ValueId, (usize, usize, ExternalMmapRegion)>,
     /// F5 Stage 1 — master switch for the steady-state decode-plan memo. Default
     /// ON; disabled by `ONNX_GENAI_DECODE_MEMO=0`. Consulted on the top-level CPU
     /// eager decode path — including the normal persistent-KV-binding case.
@@ -741,6 +749,15 @@ pub(crate) struct Executor {
     /// this alone. Prompt-phase component graphs never capture and are where the
     /// resident set actually hurts, so they turn it on.
     pub(super) release_dead_values_enabled: bool,
+    /// Active only during a single large-footprint eager host run (e.g.
+    /// multi-token CPU prefill) whose estimated intermediate activations exceed
+    /// the transient streaming threshold. Skips upfront pre-allocation of
+    /// internal node outputs, tracks exact view-source refcounts so view roots
+    /// are reclaimed as soon as their last viewer dies, and sweeps any residual
+    /// internal prefill buffers before returning to steady decode.
+    pub(super) streaming_transient_run: bool,
+    pub(super) streaming_view_refcounts: FastMap<ValueId, usize>,
+    pub(super) streaming_dead_view_roots: FastSet<ValueId>,
     /// Successful dead-input buffer aliases, retained for parity/safety tests.
     pub(super) compute_in_place_alias_count: u64,
     /// Opt-in (default OFF) master switch for the single-trip `Scan` inline
@@ -2276,8 +2293,8 @@ pub(super) struct ExternalBindings<'input> {
     pub(super) host_inputs: &'input [(&'input str, crate::HostTensorRef<'input>)],
     pub(super) parent_sources: Option<&'input ExternalBindings<'input>>,
     pub(super) lifetime: RunBindingLifetime,
-    pub(super) inputs: HashMap<ValueId, ExternalValue>,
-    pub(super) outputs: HashMap<ValueId, ExternalValue>,
+    pub(super) inputs: FastMap<ValueId, ExternalValue>,
+    pub(super) outputs: FastMap<ValueId, ExternalValue>,
     pub(super) compact_tail_full_shapes: HashMap<ValueId, [usize; 4]>,
 }
 

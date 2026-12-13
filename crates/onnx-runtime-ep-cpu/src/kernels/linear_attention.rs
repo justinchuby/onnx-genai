@@ -138,6 +138,10 @@ impl KernelFactory for LinearAttentionFactory {
 }
 
 impl Kernel for LinearAttentionKernel {
+    fn uses_workspace(&self) -> bool {
+        false
+    }
+
     fn execute(&self, inputs: &[TensorView], outputs: &mut [TensorMut]) -> Result<()> {
         // query, key, value required; past_state, decay, beta optional.
         check_arity("LinearAttention", inputs, outputs, 3, 6, 1)?;
@@ -545,6 +549,78 @@ impl Kernel for LinearAttentionKernel {
                         );
                     });
             }
+        } else if batch * state_heads > 1
+            && (crate::decode_spmd::pools().is_some() || rayon::current_num_threads() > 1)
+            && batch * state_heads * seq * d_k * d_v >= 64 * 1024
+        {
+            use rayon::prelude::*;
+            #[derive(Clone, Copy)]
+            struct MutPtr(*mut f32);
+            impl MutPtr {
+                #[inline]
+                fn ptr(self) -> *mut f32 {
+                    self.0
+                }
+            }
+            // SAFETY: each (b, h_kv) task owns its disjoint state slice and
+            // writes strictly disjoint head columns of `output` and `trajectory`.
+            unsafe impl Send for MutPtr {}
+            unsafe impl Sync for MutPtr {}
+            let state_ptr = MutPtr(state.as_mut_ptr());
+            let out_ptr = MutPtr(output.as_mut_ptr());
+            let out_len = output.len();
+            let traj_ptr = trajectory
+                .as_deref_mut()
+                .map(|t| (MutPtr(t.as_mut_ptr()), t.len()));
+            let q_ref = &q;
+            let k_ref = &k;
+            let v_ref = &v;
+            let decay_ref = decay_data.as_deref();
+            let beta_ref = beta_data.as_deref();
+            let run_head = |idx: usize| {
+                let b = idx / state_heads;
+                let h_kv = idx % state_heads;
+                let h_k = h_kv / kv_per_k_head;
+                let mut stack_ret = [0.0f32; 256];
+                let mut heap_ret;
+                let retrieved: &mut [f32] = if d_v <= stack_ret.len() {
+                    &mut stack_ret[..d_v]
+                } else {
+                    heap_ret = vec![0.0f32; d_v];
+                    &mut heap_ret
+                };
+                // SAFETY: each `idx` owns a disjoint `state_per_head` slice in
+                // `state`, writes only its own head slot in `output`, and its
+                // own `(row * state_heads + h_kv)` slice in `trajectory`.
+                unsafe {
+                    let head_state = std::slice::from_raw_parts_mut(
+                        state_ptr.ptr().add(idx * state_per_head),
+                        state_per_head,
+                    );
+                    process_head_raw(
+                        head_state,
+                        q_ref,
+                        k_ref,
+                        v_ref,
+                        decay_ref,
+                        beta_ref,
+                        out_ptr.ptr(),
+                        out_len,
+                        traj_ptr.map(|(p, l)| (p.ptr(), l)),
+                        retrieved,
+                        b,
+                        h_kv,
+                        h_k,
+                        &params,
+                    );
+                }
+            };
+            let total_heads = batch * state_heads;
+            if let Some(spmd) = crate::decode_spmd::pools() {
+                spmd.dispatch_index_tasks(total_heads, &run_head);
+            } else {
+                (0..total_heads).into_par_iter().for_each(run_head);
+            }
         } else {
             let mut retrieved = vec![0.0f32; d_v];
             for b in 0..batch {
@@ -882,6 +958,178 @@ unsafe fn axpy_slice_neon(dst: &mut [f32], src: &[f32], alpha: f32) {
 /// Process one `(batch, kv_head)` pair across all timesteps, updating `state`
 /// in place and writing the corresponding query-head output rows. The step
 /// order (decay → retrieval → delta/linear update → readout) matches ORT so the
+/// Multi-token head update writing only to this head's disjoint slices inside
+/// `output_ptr` and `trajectory_ptr`, enabling Rayon parallelism across heads
+/// without creating overlapping `&mut [f32]` references. Also fuses decay +
+/// retrieval and delta-update + single-head readout sweeps over `state` to
+/// halve L1/L2 state traffic during prefill.
+///
+/// # Safety
+/// Every concurrent caller must hold a unique `(batch_idx, h_kv)` pair within
+/// `0..batch * state_heads`, `output_ptr` must be valid for `output_len` f32s,
+/// and any `trajectory_ptr` must be valid for its reported length.
+#[allow(clippy::too_many_arguments)]
+unsafe fn process_head_raw(
+    state: &mut [f32],
+    q: &[f32],
+    k: &[f32],
+    v: &[f32],
+    decay: Option<&[f32]>,
+    beta: Option<&[f32]>,
+    output_ptr: *mut f32,
+    output_len: usize,
+    trajectory: Option<(*mut f32, usize)>,
+    retrieved: &mut [f32],
+    batch_idx: usize,
+    h_kv: usize,
+    h_k: usize,
+    p: &HeadParams,
+) {
+    let d_k = p.d_k;
+    let d_v = p.d_v;
+    let single_readout = p.heads_per_group <= 1;
+    let inv_q_head = if p.heads_per_group == 0 {
+        h_kv / (p.state_heads / p.q_num_heads)
+    } else {
+        h_kv * p.heads_per_group
+    };
+    let single_out_head = if p.heads_per_group > 0 {
+        inv_q_head
+    } else {
+        h_kv
+    };
+
+    for t in 0..p.seq {
+        let row = batch_idx * p.seq + t;
+        let kt = &k[row * (p.n_k_heads * d_k) + h_k * d_k..][..d_k];
+        let vt = &v[row * (p.state_heads * d_v) + h_kv * d_v..][..d_v];
+
+        // Pass 1: Fused decay + retrieval (single sweep over [d_k, d_v] state).
+        if p.needs_delta {
+            retrieved.fill(0.0);
+        }
+        if p.needs_decay {
+            let decay = decay.expect("decay presence validated");
+            if p.decay_per_key_dim {
+                let gt = &decay[row * (p.state_heads * d_k) + h_kv * d_k..][..d_k];
+                for i in 0..d_k {
+                    let exp_g = gt[i].exp();
+                    let s_row = &mut state[i * d_v..(i + 1) * d_v];
+                    if p.needs_delta {
+                        let ki = kt[i];
+                        for (s, r) in s_row.iter_mut().zip(retrieved.iter_mut()) {
+                            let ns = *s * exp_g;
+                            *s = ns;
+                            *r += ns * ki;
+                        }
+                    } else {
+                        for s in s_row.iter_mut() {
+                            *s *= exp_g;
+                        }
+                    }
+                }
+            } else {
+                let exp_g = decay[row * p.state_heads + h_kv].exp();
+                if p.needs_delta {
+                    for i in 0..d_k {
+                        let ki = kt[i];
+                        let s_row = &mut state[i * d_v..(i + 1) * d_v];
+                        for (s, r) in s_row.iter_mut().zip(retrieved.iter_mut()) {
+                            let ns = *s * exp_g;
+                            *s = ns;
+                            *r += ns * ki;
+                        }
+                    }
+                } else {
+                    for s in state.iter_mut() {
+                        *s *= exp_g;
+                    }
+                }
+            }
+        } else if p.needs_delta {
+            for (i, &ki) in kt.iter().enumerate() {
+                let s_row = &state[i * d_v..(i + 1) * d_v];
+                for (r, &s) in retrieved.iter_mut().zip(s_row) {
+                    *r += s * ki;
+                }
+            }
+        }
+
+        if p.needs_delta {
+            let bt = if p.beta_per_head {
+                beta.expect("beta presence validated")[row * p.state_heads + h_kv]
+            } else {
+                beta.expect("beta presence validated")[row]
+            };
+            for (r, &vv) in retrieved.iter_mut().zip(vt.iter()) {
+                *r = bt * (vv - *r);
+            }
+        }
+
+        // Pass 2: Fused update + readout when there is 1 query head per state head.
+        let update_vec: &[f32] = if p.needs_delta { retrieved } else { vt };
+        if single_readout {
+            let qt = &q[row * (p.q_num_heads * d_k) + inv_q_head * d_k..][..d_k];
+            let out_off = row * p.output_hidden + single_out_head * d_v;
+            debug_assert!(out_off + d_v <= output_len);
+            // SAFETY: unique (row, single_out_head) slice owned by this head task.
+            let ot = unsafe { std::slice::from_raw_parts_mut(output_ptr.add(out_off), d_v) };
+            ot.fill(0.0);
+            for i in 0..d_k {
+                let ki = kt[i];
+                let qi = qt[i];
+                let s_row = &mut state[i * d_v..(i + 1) * d_v];
+                for ((s, &u), o) in s_row.iter_mut().zip(update_vec).zip(ot.iter_mut()) {
+                    let ns = *s + ki * u;
+                    *s = ns;
+                    *o += qi * ns;
+                }
+            }
+            for o in ot.iter_mut() {
+                *o *= p.scale;
+            }
+            if let Some((t_ptr, t_len)) = trajectory {
+                let offset = (row * p.state_heads + h_kv) * state.len();
+                debug_assert!(offset + state.len() <= t_len);
+                // SAFETY: unique (row, h_kv) trajectory slice owned by this head task.
+                let dst = unsafe { std::slice::from_raw_parts_mut(t_ptr.add(offset), state.len()) };
+                dst.copy_from_slice(state);
+            }
+        } else {
+            for i in 0..d_k {
+                let ki = kt[i];
+                let s_row = &mut state[i * d_v..(i + 1) * d_v];
+                for (s, &u) in s_row.iter_mut().zip(update_vec) {
+                    *s += ki * u;
+                }
+            }
+            if let Some((t_ptr, t_len)) = trajectory {
+                let offset = (row * p.state_heads + h_kv) * state.len();
+                debug_assert!(offset + state.len() <= t_len);
+                let dst = unsafe { std::slice::from_raw_parts_mut(t_ptr.add(offset), state.len()) };
+                dst.copy_from_slice(state);
+            }
+            for g in 0..p.heads_per_group {
+                let h_q = h_kv * p.heads_per_group + g;
+                let qt = &q[row * (p.q_num_heads * d_k) + h_q * d_k..][..d_k];
+                let out_off = row * p.output_hidden + h_q * d_v;
+                debug_assert!(out_off + d_v <= output_len);
+                let ot = unsafe { std::slice::from_raw_parts_mut(output_ptr.add(out_off), d_v) };
+                ot.fill(0.0);
+                for (i, &qi) in qt.iter().enumerate() {
+                    let s_row = &state[i * d_v..(i + 1) * d_v];
+                    for (o, &s) in ot.iter_mut().zip(s_row) {
+                        *o += qi * s;
+                    }
+                }
+                for o in ot.iter_mut() {
+                    *o *= p.scale;
+                }
+            }
+        }
+    }
+}
+
 /// arithmetic is bit-comparable.
 #[allow(clippy::too_many_arguments)]
 fn process_head(

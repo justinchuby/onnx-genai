@@ -103,6 +103,10 @@ pub static ADD_SCALAR_TEST_HITS: std::sync::atomic::AtomicU64 =
 static ADD_DENSE_TEST_HITS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 
 impl Kernel for AddKernel {
+    fn uses_workspace(&self) -> bool {
+        false
+    }
+
     fn execute(&self, inputs: &[TensorView], outputs: &mut [TensorMut]) -> Result<()> {
         check_arity("Add", inputs, outputs, 2, 2, 1)?;
         // Validate at the operator boundary before either native fast
@@ -195,33 +199,39 @@ fn add_vdsp_f32(inputs: &[TensorView], output: &mut TensorMut) -> Result<bool> {
     {
         return Ok(false);
     }
-    // Alias check: output must not overlap either input.
+    // Alias check: vDSP_vadd supports exact-start in-place (C == A or C == B);
+    // reject only partial overlaps.
     let output_start = output.data_ptr_mut::<u8>() as usize;
     let output_end = output_start.saturating_add(output.byte_size());
     if inputs.iter().any(|input| {
         let start = input.data_ptr::<u8>() as usize;
         let end = start.saturating_add(input.byte_size());
-        output_start < end && start < output_end
+        output_start < end && start < output_end && start != output_start
     }) {
         return Ok(false);
     }
+    let n = output.numel();
+    let out_ptr = output.data_ptr_mut::<f32>();
+    if !out_ptr.is_aligned() {
+        return Ok(false);
+    }
+    let lhs_ptr = inputs[0].data_ptr::<f32>();
+    let rhs_ptr = inputs[1].data_ptr::<f32>();
+    if lhs_ptr.is_aligned() && rhs_ptr.is_aligned() {
+        // SAFETY: AddKernel::execute validated host-accessible contiguous f32
+        // storage for both inputs and output with equal shapes, alignment, and
+        // non-aliasing above.
+        unsafe {
+            vDSP_vadd(lhs_ptr, 1, rhs_ptr, 1, out_ptr, 1, n as u64);
+        }
+        return Ok(true);
+    }
     let left = to_dense_f32_widen("Add", &inputs[0])?;
     let right = to_dense_f32_widen("Add", &inputs[1])?;
-    let n = output.numel();
-    // SAFETY: validated contiguous Float32 output with numel matching both inputs.
-    let out_slice = unsafe { std::slice::from_raw_parts_mut(output.data_ptr_mut::<f32>(), n) };
     // SAFETY: vDSP_vadd reads `n` floats from each source (stride 1) and writes
     // `n` floats to the output. All three pointers are valid for `n` f32s.
     unsafe {
-        vDSP_vadd(
-            left.as_ptr(),
-            1,
-            right.as_ptr(),
-            1,
-            out_slice.as_mut_ptr(),
-            1,
-            n as u64,
-        );
+        vDSP_vadd(left.as_ptr(), 1, right.as_ptr(), 1, out_ptr, 1, n as u64);
     }
     Ok(true)
 }
@@ -624,21 +634,25 @@ mod tests {
         }
     }
 
-    /// The decline side of the same predicate: an interior unit axis is not a
-    /// right-aligned suffix, so the fast path must refuse it outright (and leave
-    /// the output untouched) rather than compute a wrong answer.
+    /// The decline side of the same predicate: a non-contiguous multi-gap
+    /// broadcast (`[2, 1, 3, 1]` against `[2, 4, 3, 5]`) is declined by the
+    /// dense fast path (leaving the output untouched) and handled by the
+    /// general broadcast walk.
     #[test]
     fn add_interior_broadcast_is_declined_by_the_dense_fast_path() {
-        let a = Owned::f32(&[2, 3], &[1., 2., 3., 4., 5., 6.]);
-        let b = Owned::f32(&[2, 1], &[10., 20.]);
-        let mut out = Owned::zeros_f32(&[2, 3]);
+        let a = Owned::f32(
+            &[2, 4, 3, 5],
+            &(0..120).map(|i| i as f32).collect::<Vec<_>>(),
+        );
+        let b = Owned::f32(&[2, 1, 3, 1], &[10., 20., 30., 40., 50., 60.]);
+        let mut out = Owned::zeros_f32(&[2, 4, 3, 5]);
         assert!(
             !crate::kernels::elementwise::add_dense_fast_path(
                 &[a.view(), b.view()],
                 &mut out.view_mut()
             ),
-            "interior-axis broadcast was accepted by the dense fast path"
+            "multi-gap broadcast was accepted by the dense fast path"
         );
-        assert_eq!(out.to_f32(), vec![0.; 6]);
+        assert_eq!(out.to_f32(), vec![0.; 120]);
     }
 }

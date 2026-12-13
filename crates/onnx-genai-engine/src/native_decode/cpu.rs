@@ -1562,7 +1562,7 @@ impl NativeDecodeSession {
                 logits,
                 &tensor::host_tensors_for_session(&self.session)?,
             )?;
-            if logits.iter().flatten().any(|value| !value.is_finite()) {
+            if has_non_finite_logits(&logits) {
                 bail!("native decoder produced non-finite logits");
             }
             NativeCpuDecodeResult::Logits(logits)
@@ -1839,6 +1839,8 @@ impl NativeDecodeSession {
         scope: &crate::ProcessorAllocationScope,
         present_to_past: &HashMap<String, String>,
         state_bindings: &state_bindings::NativeStateBindings,
+        logits_name: &str,
+        logits_rows: usize,
         total_len: usize,
         pool: Option<&shared_state_pool::Pool>,
         states: &mut [(&str, &str, &mut Tensor)],
@@ -1848,13 +1850,34 @@ impl NativeDecodeSession {
             if states.iter().any(|(_, present, _)| *present == output.name) {
                 continue;
             }
-            let Some(state) = present_to_past
+            let (dtype, shape, fixed, role) = if let Some(state) = present_to_past
                 .get(&output.name)
                 .and_then(|past| state_bindings.get(past))
-            else {
-                continue;
-            };
-            let Some((dtype, shape)) = state.shared_output_shape(total_len, allocator) else {
+            {
+                let Some((dtype, shape)) = state.shared_output_shape(total_len, allocator) else {
+                    continue;
+                };
+                let fixed = matches!(state.update, onnx_genai_metadata::StateUpdate::Replace);
+                (
+                    dtype,
+                    shape,
+                    fixed,
+                    crate::ProcessorAllocationRole::SemanticState,
+                )
+            } else if output.name == logits_name
+                && logits_rows == 1
+                && allocator.supports_dtype(output.dtype)
+            {
+                let Some(shape) = single_row_logits_shape(&output.shape) else {
+                    continue;
+                };
+                (
+                    output.dtype,
+                    shape,
+                    true,
+                    crate::ProcessorAllocationRole::Output,
+                )
+            } else {
                 continue;
             };
             let Some(bytes) =
@@ -1862,13 +1885,9 @@ impl NativeDecodeSession {
             else {
                 continue;
             };
-            let fixed = matches!(state.update, onnx_genai_metadata::StateUpdate::Replace);
             let buffer =
                 shared_state_pool::Buffer::acquire(pool.filter(|_| fixed), slot, bytes, || {
-                    let funding = scope.reserve_external(
-                        u64::try_from(bytes)?,
-                        crate::ProcessorAllocationRole::SemanticState,
-                    )?;
+                    let funding = scope.reserve_external(u64::try_from(bytes)?, role)?;
                     Ok((allocator.allocate(dtype, &shape)?, funding))
                 })?;
             scratch.push((slot, output.name.clone(), dtype, shape, buffer));
@@ -1997,12 +2016,22 @@ impl NativeDecodeSession {
             }),
         )?;
         let prepare_span = onnx_genai_ort::prof_span!("native.prepare_inputs");
+        let last_logits = greedy || matches!(purpose, NativeCpuForwardPurpose::NextToken);
+        let logits_rows = if last_logits
+            && self
+                .step_input_name(NativeStepInputSource::LogitsIndices)
+                .is_some()
+        {
+            1
+        } else {
+            sequence_rows
+        };
         let mut owned = self.prepare_cpu_step_inputs(
             token_ids,
             past_len,
             total_len,
             supplied_inputs,
-            greedy || matches!(purpose, NativeCpuForwardPurpose::NextToken),
+            last_logits,
         )?;
         owned.reserve(self.kv_inputs.len());
         for name in &self.kv_inputs {
@@ -2135,6 +2164,8 @@ impl NativeDecodeSession {
                                 scope,
                                 &self.present_to_past,
                                 &self.state_bindings,
+                                &self.logits,
+                                logits_rows,
                                 total_len,
                                 shared_pool,
                                 &mut states,
@@ -2588,6 +2619,42 @@ impl NativeDecodeSession {
         self.current_len = total_len;
         Ok(result)
     }
+}
+
+fn single_row_logits_shape(declared: &[onnx_runtime_ir::Dim]) -> Option<Vec<usize>> {
+    use onnx_runtime_ir::Dim;
+    match declared {
+        [
+            Dim::Static(1),
+            Dim::Symbolic(_) | Dim::Static(1),
+            Dim::Static(vocab),
+        ] if *vocab > 0 => Some(vec![1, 1, *vocab]),
+        [Dim::Symbolic(_) | Dim::Static(1), Dim::Static(vocab)] if *vocab > 0 => {
+            Some(vec![1, *vocab])
+        }
+        [Dim::Static(vocab)] if *vocab > 0 => Some(vec![*vocab]),
+        _ => None,
+    }
+}
+
+fn has_non_finite_logits(logits: &LogitsBatch) -> bool {
+    const EXP_MASK: u32 = 0x7f80_0000;
+    for row in logits.iter() {
+        let mut chunks = row.chunks_exact(8);
+        for chunk in &mut chunks {
+            let mut non_finite = 0u32;
+            for &v in chunk {
+                non_finite |= u32::from((v.to_bits() & EXP_MASK) == EXP_MASK);
+            }
+            if non_finite != 0 {
+                return true;
+            }
+        }
+        if chunks.remainder().iter().any(|v| !v.is_finite()) {
+            return true;
+        }
+    }
+    false
 }
 
 #[cfg(test)]

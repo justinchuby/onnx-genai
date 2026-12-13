@@ -232,9 +232,9 @@ impl AttentionSpec {
         // Limit unbounded scans to 1 KiB. A shared bound can admit a larger
         // scratch row without scanning its invisible tail.
         let max_keys = if mask_limit.is_some() {
-            bounded_decode_keys
+            bounded_decode_keys.max(131_072)
         } else {
-            256
+            131_072
         };
         let fuse_scores = metal_subgroup
             && batch == 1
@@ -253,17 +253,31 @@ impl AttentionSpec {
             && matches!(geometry.mask, Some([1, 1, 1, width]) if width == keys)
             && builder.supports_x_workgroup(workspace)?;
         let mut output = if fuse_scores {
-            lowering::score_softmax_value_decode(
-                builder,
-                query,
-                key.clone(),
-                mask.expect("fused decode needs a bool mask").tensor,
-                f32::from_bits(scale as u32),
-                mask_limit,
-                key_layout,
-                value.clone(),
-                value_layout,
-            )?
+            if keys > 256 {
+                lowering::score_softmax_value_decode_split_k(
+                    builder,
+                    query,
+                    key.clone(),
+                    mask.expect("fused decode needs a bool mask").tensor,
+                    f32::from_bits(scale as u32),
+                    mask_limit,
+                    key_layout,
+                    value.clone(),
+                    value_layout,
+                )?
+            } else {
+                lowering::score_softmax_value_decode(
+                    builder,
+                    query,
+                    key.clone(),
+                    mask.expect("fused decode needs a bool mask").tensor,
+                    f32::from_bits(scale as u32),
+                    mask_limit,
+                    key_layout,
+                    value.clone(),
+                    value_layout,
+                )?
+            }
         } else {
             let logits = lowering::scores_with_flat_key(
                 builder,

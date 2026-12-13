@@ -271,36 +271,22 @@ std::shared_ptr<MetalSharedTensor> LookupSharedTensor(const void *address) {
   return it == registry.entries.end() ? nullptr : it->second.lock();
 }
 
-void LookupSharedOutputs(void *const *outputs, size_t count,
-                         std::vector<std::shared_ptr<MetalSharedTensor>> &resolved) {
-  resolved.assign(count, nullptr);
-  if (count == 0) return;
+void LookupSharedIndices(
+    void *const *outputs, const std::vector<size_t> &output_indices,
+    const void *const *inputs, const std::vector<size_t> &input_indices,
+    std::vector<std::shared_ptr<MetalSharedTensor>> &resolved_outputs,
+    std::vector<std::shared_ptr<MetalSharedTensor>> &resolved_inputs) {
+  if (output_indices.empty() && input_indices.empty()) return;
   auto &registry = SharedTensorRegistry();
   std::lock_guard<std::mutex> lock(registry.mutex);
   if (registry.entries.empty()) return;
-  for (size_t i = 0; i < count; ++i) {
+  for (size_t i : output_indices) {
     const auto it = registry.entries.find(outputs[i]);
-    if (it != registry.entries.end()) resolved[i] = it->second.lock();
+    if (it != registry.entries.end()) resolved_outputs[i] = it->second.lock();
   }
-}
-
-void LookupUnmappedSharedInputs(
-    const void *const *inputs, size_t count,
-    std::span<const MappedInput> mappings,
-    std::vector<std::shared_ptr<MetalSharedTensor>> &resolved) {
-  resolved.assign(count, nullptr);
-  if (count == 0) return;
-  auto &registry = SharedTensorRegistry();
-  std::lock_guard<std::mutex> lock(registry.mutex);
-  if (registry.entries.empty()) return;
-  auto next_mapping = mappings.begin();
-  for (size_t i = 0; i < count; ++i) {
-    if (next_mapping != mappings.end() && next_mapping->input_index == i) {
-      ++next_mapping;
-      continue;
-    }
+  for (size_t i : input_indices) {
     const auto it = registry.entries.find(inputs[i]);
-    if (it != registry.entries.end()) resolved[i] = it->second.lock();
+    if (it != registry.entries.end()) resolved_inputs[i] = it->second.lock();
   }
 }
 
@@ -314,6 +300,56 @@ struct SharedCopy {
   ml_drift::metal::GPUResourcesWithValue::BufferParameter packed;
   uint64_t packed_bytes;
 };
+
+constexpr size_t kMinStagedBytes = 64 * 1024;
+// Borrowed flat inputs can avoid repeated copies below the staging threshold.
+constexpr size_t kMinBorrowableInputBytes = 4 * 1024;
+
+bool CanApplySharedCopyOnHost(const SharedCopy &copy) {
+  return copy.packed_bytes <= kMinBorrowableInputBytes && copy.logical &&
+         copy.logical->buffer &&
+         copy.logical->buffer.storageMode == MTLStorageModeShared &&
+         copy.logical->Data() != nullptr && copy.packed.handle &&
+         copy.packed.handle.storageMode == MTLStorageModeShared &&
+         copy.packed.handle.contents != nullptr;
+}
+
+void ApplySharedCopyOnHost(const SharedCopy &copy) {
+  const auto &p = copy.params;
+  auto *logical = static_cast<uint32_t *>(copy.logical->Data());
+  auto *packed = reinterpret_cast<uint32_t *>(
+      static_cast<uint8_t *>(copy.packed.handle.contents) + copy.packed.offset);
+  if (p.vectorized && p.height == 1 && p.width == 1 &&
+      (p.channels <= 4 || p.slice_stride == 4) &&
+      (p.count <= p.channels || p.batch_stride == p.channels)) {
+    const size_t bytes = size_t(p.count) * sizeof(uint32_t);
+    if (p.pack) {
+      std::memcpy(packed, logical, bytes);
+    } else {
+      std::memcpy(logical, packed, bytes);
+    }
+    return;
+  }
+  const uint32_t row_channels =
+      p.pack ? ((p.channels + 3u) / 4u * 4u) : p.channels;
+  for (uint32_t index = 0; index < p.count; ++index) {
+    const uint32_t channel = index % row_channels;
+    const uint32_t row = index / row_channels;
+    const uint32_t x = row % p.width;
+    const uint32_t y = (row / p.width) % p.height;
+    const uint32_t b = row / p.width / p.height;
+    const uint32_t packed_index = b * p.batch_stride + y * p.height_stride +
+                                  x * p.width_stride +
+                                  (channel / 4u) * p.slice_stride +
+                                  (channel % 4u);
+    if (p.pack) {
+      packed[packed_index] =
+          channel < p.channels ? logical[row * p.channels + channel] : 0u;
+    } else {
+      logical[index] = packed[packed_index];
+    }
+  }
+}
 
 SharedCopy PrepareSharedCopy(std::shared_ptr<MetalSharedTensor> shared,
                              const MetalDevice &device,
@@ -686,32 +722,65 @@ struct MappedTensorBinding final : HostImportBinding {
 
 // A long-lived MetalSharedTensor can keep an external port bound across
 // consecutive runs without restoring to an idle descriptor after every step.
-// Dropping the shared tensor invalidates the binding under backend_mutex
-// before its backing buffer can be reclaimed.
+// Keeps a 2-slot cache so ping-pong KV/state buffers switch with a single
+// SetTensor call and zero mutex attach/detach or CreateTensorSharedBuffer churn.
+// Dropping any attached shared tensor invalidates the binding under
+// backend_mutex before its backing buffer can be reclaimed.
 struct SharedPortBinding final : HostImportBinding {
-  SharedPortBinding(ml_drift::metal::InferenceContext &inference, bool &valid,
-                    const std::shared_ptr<std::mutex> &backend_mutex,
-                    const std::shared_ptr<MetalSharedTensor> &owner,
-                    const void *address, size_t bytes)
-      : binding(inference, valid), backend_mutex(backend_mutex), owner(owner),
-        address(address), bytes(bytes) {}
+  struct Slot {
+    std::weak_ptr<MetalSharedTensor> owner;
+    const void *address = nullptr;
+    size_t bytes = 0;
+    ml_drift::metal::MetalSpatialTensor borrowed;
 
-  bool Matches(const std::shared_ptr<MetalSharedTensor> &shared,
-               size_t size) const {
-    return binding.idle && shared && address == shared->Data() &&
-           bytes == size && !owner.owner_before(shared) &&
-           !shared.owner_before(owner);
+    bool Matches(const std::shared_ptr<MetalSharedTensor> &shared,
+                 size_t size) const {
+      return shared && address == shared->Data() && bytes == size &&
+             !owner.owner_before(shared) && !shared.owner_before(owner);
+    }
+
+    void Clear(HostImportBinding *key) noexcept {
+      if (auto shared = owner.lock()) shared->DetachBinding(key);
+      owner.reset();
+      address = nullptr;
+      bytes = 0;
+      borrowed = ml_drift::metal::MetalSpatialTensor{};
+    }
+  };
+
+  std::shared_ptr<MetalSharedTensor> MatchByPointer(const void *data,
+                                                    size_t size) const {
+    if (active_slot >= 0) {
+      const auto &active = slots[active_slot];
+      if (active.address == data && active.bytes == size)
+        return active.owner.lock();
+      const auto &other = slots[1 - active_slot];
+      if (other.address == data && other.bytes == size)
+        return other.owner.lock();
+    }
+    return nullptr;
+  }
+
+  SharedPortBinding(ml_drift::metal::InferenceContext &inference, bool &valid,
+                    const std::shared_ptr<std::mutex> &backend_mutex)
+      : binding(inference, valid), backend_mutex(backend_mutex) {}
+
+  bool MatchesActive(const std::shared_ptr<MetalSharedTensor> &shared,
+                     size_t size) const {
+    return binding.idle && active_slot >= 0 &&
+           slots[active_slot].Matches(shared, size);
   }
 
   // Must be called with *backend_mutex held.
   void InvalidateLocked() noexcept {
-    if (auto shared = owner.lock()) shared->DetachBinding(this);
-    owner.reset();
     try {
       (void)binding.Restore();
     } catch (...) {
       binding.valid = false;
     }
+    slots[0].Clear(this);
+    slots[1].Clear(this);
+    active_slot = -1;
     binding.borrowed = ml_drift::metal::MetalSpatialTensor{};
   }
 
@@ -723,19 +792,15 @@ struct SharedPortBinding final : HostImportBinding {
   }
 
   ~SharedPortBinding() override {
-    if (binding.idle || !owner.expired()) Invalidate();
+    if (binding.idle || !slots[0].owner.expired() || !slots[1].owner.expired())
+      Invalidate();
   }
 
   ScopedTensorBinding binding;
   std::weak_ptr<std::mutex> backend_mutex;
-  std::weak_ptr<MetalSharedTensor> owner;
-  const void *address;
-  size_t bytes;
+  std::array<Slot, 2> slots;
+  int active_slot = -1;
 };
-
-constexpr size_t kMinStagedBytes = 64 * 1024;
-// Borrowed flat inputs can avoid repeated copies below the staging threshold.
-constexpr size_t kMinBorrowableInputBytes = 4 * 1024;
 
 class MetalBackend final : public Backend {
 public:
@@ -743,10 +808,16 @@ public:
   ~MetalBackend() override {
     if (binding_mutex_) {
       std::lock_guard<std::mutex> lock(*binding_mutex_);
-      for (auto &[_, entry] : shared_bindings_) {
-        if (entry) entry->InvalidateLocked();
+      for (auto &[_, port] : external_ports_) {
+        if (!port) continue;
+        if (port->shared) {
+          port->shared->InvalidateLocked();
+          port->shared.reset();
+        }
+        port->mapped.reset();
       }
-      shared_bindings_.clear();
+      cached_input_ports_.clear();
+      cached_output_ports_.clear();
     }
     binding_mutex_.reset();
   }
@@ -834,8 +905,10 @@ public:
             register_flat_port(id, kMinBorrowableInputBytes, /*allow_dense_shape=*/false);
         }
       }
+      const bool want_concurrent =
+          std::getenv("NXRT_DRIFT_METAL_CONCURRENT_GRAPH") != nullptr;
       std::vector<bool> known_dispatches;
-      if (std::getenv("NXRT_DRIFT_METAL_CONCURRENT_GRAPH") && model.subgraphs.empty()) {
+      if (model.subgraphs.empty()) {
         known_dispatches.reserve(model.nodes.size());
         for (const auto &node : model.nodes) {
           if (!node.gpu_operation) {
@@ -864,15 +937,15 @@ public:
       Check("Compile ML Drift Metal graph",
             inference_.InitFromGpuModel(compile_options, &model, &environment_));
       for (const auto &[id, descriptor] : compile_options.external_mutable_tensors) {
-        auto idle = std::make_unique<ml_drift::metal::MetalSpatialTensor>();
+        auto port = std::make_unique<ExternalPort>();
         Check("Create idle ML Drift Metal port",
-              ml_drift::metal::CreateTensorSharedBuffer(nil, descriptor, idle.get()));
-        Check("Install idle ML Drift Metal port", inference_.SetTensor(id, idle.get()));
-        external_ports_.emplace(id, std::move(idle));
+              ml_drift::metal::CreateTensorSharedBuffer(nil, descriptor, &port->idle));
+        Check("Install idle ML Drift Metal port", inference_.SetTensor(id, &port->idle));
+        external_ports_.emplace(id, std::move(port));
       }
       if (!known_dispatches.empty()) {
         FindStableInputStorage(model, known_dispatches);
-        PlanConcurrentRanges(model, known_dispatches);
+        if (want_concurrent) PlanConcurrentRanges(model, known_dispatches);
       }
     }
   }
@@ -927,10 +1000,11 @@ public:
                 external != graph->external_ports_.end()) {
                 // Use stable graph-owned storage even if this executable
                 // appears again with different logical buffers.
-                graph->ForgetMappedBinding(ids[i]);
-                graph->ForgetSharedBindingLocked(ids[i]);
+                auto &ext = *external->second;
+                graph->ForgetMappedBindingLocked(ext);
+                graph->ForgetSharedBindingLocked(ext);
                 graph->copied_imports_.erase(ids[i]);
-                graph->EnsureOwnedPort(ids[i], *external->second, ports[i],
+                graph->EnsureOwnedPort(ids[i], ext.idle, ports[i],
                                        shared->buffer.length);
             }
             graph->stable_imports_.erase(ids[i]);
@@ -996,10 +1070,11 @@ public:
       const auto found = external_ports_.find(id);
       if (found == external_ports_.end() || bytes < kMinStagedBytes)
         return nullptr;
-      ForgetMappedBinding(id);
-      ForgetSharedBindingLocked(id);
+      auto &ext = *found->second;
+      ForgetMappedBindingLocked(ext);
+      ForgetSharedBindingLocked(ext);
       copied_imports_.erase(id);
-      auto target = EnsureOwnedPort(id, *found->second, port, bytes);
+      auto target = EnsureOwnedPort(id, ext.idle, port, bytes);
       return static_cast<uint8_t *>(target.handle.contents) + target.offset;
     }
   }
@@ -1019,48 +1094,68 @@ public:
       const auto begin = trace ? Clock::now() : Clock::time_point{};
       std::vector<MetalUpload> uploads;
       size_t mapped_inputs = 0;
-      std::vector<std::shared_ptr<MetalSharedTensor>> retained_shared_inputs, retained_shared_outputs;
       size_t filled_inputs = 0;
       std::vector<SharedCopy> shared_inputs, shared_outputs;
+      std::vector<SharedCopy> host_shared_inputs, host_shared_outputs;
       struct PendingStableImport {
         size_t slot;
         CopiedImport mapping;
       };
       std::vector<PendingStableImport> pending_stable_imports;
-      std::vector<bool> has_shared_output(output_ids.size(), false);
-      std::vector<bool> has_staged_output(output_ids.size(), false);
-      std::vector<std::optional<ml_drift::metal::GPUResourcesWithValue::BufferParameter>>
-          flat_outputs(output_ids.size());
+      // Clear member scratch containers on every exit path so no MetalSharedTensor
+      // reference outlives RunMapped.
+      struct ScratchGuard {
+        MetalBackend &self;
+        ~ScratchGuard() {
+          self.shared_output_lookup_.clear();
+          self.shared_input_lookup_.clear();
+          self.retained_shared_inputs_.clear();
+          self.retained_shared_outputs_.clear();
+        }
+      } scratch_guard{*this};
+      auto &retained_shared_inputs = retained_shared_inputs_;
+      auto &retained_shared_outputs = retained_shared_outputs_;
+      auto &has_shared_output = has_shared_output_;
+      auto &has_staged_output = has_staged_output_;
+      auto &flat_outputs = flat_outputs_;
+      has_shared_output.assign(output_ids.size(), 0);
+      has_staged_output.assign(output_ids.size(), 0);
+      flat_outputs.assign(output_ids.size(), std::nullopt);
       // Bindings hold tensor addresses until the command buffer completes.
       std::deque<ScopedTensorBinding> borrowed_ports;
       output_staging_.resize(output_ids.size());
       input_staging_.resize(input_ids.size());
-      std::vector<std::shared_ptr<MetalSharedTensor>> shared_output_lookup;
-      LookupSharedOutputs(outputs, output_ids.size(), shared_output_lookup);
+      ResolvePortCache(output_ids, cached_output_ports_);
+      ResolvePortCache(input_ids, cached_input_ports_);
+      LookupSharedPortsLocked(output_ports, outputs, input_ports, inputs,
+                              mappings);
       for (size_t i = 0; i < output_ids.size(); ++i) {
         const auto &port = output_ports[i];
         const size_t bytes = size_t(port.shape.DimensionsProduct()) * sizeof(uint32_t);
-        auto shared = std::move(shared_output_lookup[i]);
-        if (auto external = external_ports_.find(output_ids[i]);
-            external != external_ports_.end()) {
-          auto &idle = *external->second;
+        auto shared = std::move(shared_output_lookup_[i]);
+        if (auto *ext = cached_output_ports_[i].second) {
           if (shared && shared->device.get() == device_.get() &&
               shared->buffer.length == bytes) {
             output_staging_[i].reset();
-            BindSharedPortLocked(output_ids[i], idle, shared, bytes,
+            BindSharedPortLocked(output_ids[i], *ext, shared, bytes,
                                  /*is_input=*/false);
             retained_shared_outputs.push_back(std::move(shared));
-            has_shared_output[i] = true;
+            has_shared_output[i] = 1;
             continue;
           }
-          ForgetSharedBindingLocked(output_ids[i]);
-          EnsureOwnedPort(output_ids[i], idle, port, bytes);
+          ForgetSharedBindingLocked(*ext);
+          EnsureOwnedPort(output_ids[i], ext->idle, port, bytes);
         }
         if (shared) {
-          shared_outputs.push_back(PrepareSharedCopy(
+          auto copy = PrepareSharedCopy(
               std::move(shared), *device_, inference_.GetTensor(output_ids[i]),
-              port, false));
-          has_shared_output[i] = true;
+              port, false);
+          if (CanApplySharedCopyOnHost(copy)) {
+            host_shared_outputs.push_back(std::move(copy));
+          } else {
+            shared_outputs.push_back(std::move(copy));
+          }
+          has_shared_output[i] = 1;
           continue;
         }
         // Large slice-major outputs otherwise require a scalar CPU unpack.
@@ -1076,7 +1171,7 @@ public:
           if (staging) {
             shared_outputs.push_back(PrepareSharedCopy(
                 staging, *device_, tensor, output_ports[i], false));
-            has_staged_output[i] = true;
+            has_staged_output[i] = 1;
           }
         }
       }
@@ -1085,9 +1180,6 @@ public:
       size_t host_mapped_fallback_bytes = 0;
       size_t reused_import_bytes = 0;
       size_t packed_input_bytes = 0;
-      std::vector<std::shared_ptr<MetalSharedTensor>> shared_input_lookup;
-      LookupUnmappedSharedInputs(inputs, input_ids.size(), mappings,
-                                 shared_input_lookup);
       auto next_mapping = mappings.begin();
       for (size_t i = 0; i < input_ids.size(); ++i) {
         const auto& port = input_ports[i];
@@ -1096,29 +1188,27 @@ public:
                 ? &*next_mapping++
                 : nullptr;
         const size_t bytes = size_t(port.shape.DimensionsProduct()) * sizeof(uint32_t);
-        if (auto external = external_ports_.find(input_ids[i]);
-            external != external_ports_.end()) {
-          auto &idle = *external->second;
+        if (auto *ext = cached_input_ports_[i].second) {
+          auto &idle = ext->idle;
           const auto id = input_ids[i];
-          if (auto previous = mapped_bindings_.find(id);
-              previous != mapped_bindings_.end()) {
-            if (previous->second->Matches(mapping, inputs[i], bytes)) {
+          if (ext->mapped) {
+            if (ext->mapped->Matches(mapping, inputs[i], bytes)) {
               ++mapped_inputs;
               continue;
             }
-            ForgetMappedBinding(id);
+            ForgetMappedBindingLocked(*ext);
           }
           if (!mapping) {
-            if (auto &shared = shared_input_lookup[i];
+            if (auto &shared = shared_input_lookup_[i];
                 shared && shared->device.get() == device_.get() &&
                 shared->buffer.length == bytes) {
               input_staging_[i].reset();
-              BindSharedPortLocked(id, idle, shared, bytes, /*is_input=*/true);
+              BindSharedPortLocked(id, *ext, shared, bytes, /*is_input=*/true);
               retained_shared_inputs.push_back(std::move(shared));
               continue;
             }
           }
-          ForgetSharedBindingLocked(id);
+          ForgetSharedBindingLocked(*ext);
           auto descriptor = idle.GetDescriptor();
           auto imported = mapping ? ImportFlatInput(device_->device, *mapping,
                                                     inputs[i], bytes)
@@ -1152,7 +1242,7 @@ public:
                       ml_drift::metal::CreateTensorSharedBuffer(
                           nil, descriptor, &idle));
               }
-              mapped_bindings_.emplace(id, std::move(persistent));
+              ext->mapped = std::move(persistent);
             }
             mapped_inputs += mapping != nullptr;
             continue;
@@ -1197,9 +1287,15 @@ public:
         }
         // An immutable host import may alias a larger registered allocation.
         // If it could not be borrowed directly, upload exactly this port.
-        if (auto shared = mapping ? nullptr : std::move(shared_input_lookup[i])) {
-          shared_inputs.push_back(PrepareSharedCopy(std::move(shared), *device_,
-                                                    tensor, port, true));
+        if (auto shared = mapping ? nullptr : std::move(shared_input_lookup_[i])) {
+          auto copy = PrepareSharedCopy(std::move(shared), *device_,
+                                        tensor, port, true);
+          if (CanApplySharedCopyOnHost(copy)) {
+            ApplySharedCopyOnHost(copy);
+            host_shared_inputs.push_back(std::move(copy));
+          } else {
+            shared_inputs.push_back(std::move(copy));
+          }
           continue;
         }
         // Copy a large host input once into reusable shared storage. The
@@ -1218,6 +1314,10 @@ public:
               ++filled_inputs;
             else {
               std::memcpy(storage, inputs[i], bytes);
+              if (stable && mapping && mapping->cache) {
+                stable_imports_.insert_or_assign(
+                    input_id, CopiedImport{*mapping->cache, inputs[i], nullptr});
+              }
               if (trace) {
                 host_input_bytes += bytes;
                 if (mapping) host_mapped_fallback_bytes += bytes;
@@ -1305,6 +1405,10 @@ public:
           std::memcpy(static_cast<uint8_t *>(target.handle.contents) +
                           target.offset,
                       packed.data(), packed.size());
+          if (stable && mapping && mapping->cache) {
+            stable_imports_.insert_or_assign(
+                input_id, CopiedImport{*mapping->cache, inputs[i], nullptr});
+          }
         } else {
           id<MTLBuffer> staging =
               [device_->device newBufferWithBytes:packed.data()
@@ -1494,6 +1598,12 @@ public:
         copy.logical->reads.fetch_add(1, std::memory_order_relaxed);
       for (const auto &copy : shared_outputs)
         copy.logical->writes.fetch_add(1, std::memory_order_relaxed);
+      for (const auto &copy : host_shared_inputs)
+        copy.logical->reads.fetch_add(1, std::memory_order_relaxed);
+      for (const auto &copy : host_shared_outputs) {
+        ApplySharedCopyOnHost(copy);
+        copy.logical->writes.fetch_add(1, std::memory_order_relaxed);
+      }
       for (size_t i = 0; i < output_ids.size(); ++i) {
         if (has_shared_output[i])
           continue;
@@ -1719,7 +1829,6 @@ private:
       inputs.emplace_back(input, *bytes);
     }
     for (const auto &[input, bytes] : inputs) {
-      if (bytes.end - bytes.begin < kMinStagedBytes) continue;
       if (std::none_of(writes.begin(), writes.end(),
                        [&](const Span &write) { return bytes.Overlaps(write); }) &&
           std::none_of(inputs.begin(), inputs.end(), [&](const auto &other) {
@@ -1752,81 +1861,165 @@ private:
     return *target;
   }
 
-  void ForgetMappedBinding(ml_drift::ValueId id) {
-    mapped_bindings_.erase(id);
+  struct ExternalPort {
+    ml_drift::metal::MetalSpatialTensor idle;
+    std::shared_ptr<MappedTensorBinding> mapped;
+    std::shared_ptr<SharedPortBinding> shared;
+  };
+
+  void ResolvePortCache(
+      const std::vector<ml_drift::ValueId> &ids,
+      std::vector<std::pair<ml_drift::ValueId, ExternalPort *>> &cache) {
+    if (cache.size() == ids.size()) {
+      bool match = true;
+      for (size_t i = 0; i < ids.size(); ++i) {
+        if (cache[i].first != ids[i]) {
+          match = false;
+          break;
+        }
+      }
+      if (match) return;
+    }
+    cache.resize(ids.size());
+    for (size_t i = 0; i < ids.size(); ++i) {
+      const auto it = external_ports_.find(ids[i]);
+      cache[i] = {ids[i], it == external_ports_.end() ? nullptr : it->second.get()};
+    }
+  }
+
+  void ForgetMappedBindingLocked(ExternalPort &ext) {
+    ext.mapped.reset();
     if (!bindings_valid_)
       throw std::runtime_error("ML Drift Metal port binding is invalid; recreate the graph");
   }
 
   // Must be called with *binding_mutex_ held.
-  void ForgetSharedBindingLocked(ml_drift::ValueId id) {
-    auto it = shared_bindings_.find(id);
-    if (it != shared_bindings_.end()) {
-      if (it->second) it->second->InvalidateLocked();
-      shared_bindings_.erase(it);
+  void LookupSharedPortsLocked(const std::vector<TensorPort> &output_ports,
+                               void *const *outputs,
+                               const std::vector<TensorPort> &input_ports,
+                               const void *const *inputs,
+                               std::span<const MappedInput> mappings) {
+    shared_output_lookup_.assign(output_ports.size(), nullptr);
+    shared_input_lookup_.assign(input_ports.size(), nullptr);
+    unresolved_shared_outputs_.clear();
+    unresolved_shared_inputs_.clear();
+    for (size_t i = 0; i < output_ports.size(); ++i) {
+      if (auto *ext = cached_output_ports_[i].second; ext && ext->shared) {
+        const size_t bytes =
+            size_t(output_ports[i].shape.DimensionsProduct()) * sizeof(uint32_t);
+        if (auto cached = ext->shared->MatchByPointer(outputs[i], bytes)) {
+          shared_output_lookup_[i] = std::move(cached);
+          continue;
+        }
+      }
+      unresolved_shared_outputs_.push_back(i);
+    }
+    auto next_mapping = mappings.begin();
+    for (size_t i = 0; i < input_ports.size(); ++i) {
+      if (next_mapping != mappings.end() && next_mapping->input_index == i) {
+        ++next_mapping;
+        continue;
+      }
+      if (auto *ext = cached_input_ports_[i].second; ext && ext->shared) {
+        const size_t bytes =
+            size_t(input_ports[i].shape.DimensionsProduct()) * sizeof(uint32_t);
+        if (auto cached = ext->shared->MatchByPointer(inputs[i], bytes)) {
+          shared_input_lookup_[i] = std::move(cached);
+          continue;
+        }
+      }
+      unresolved_shared_inputs_.push_back(i);
+    }
+    LookupSharedIndices(outputs, unresolved_shared_outputs_, inputs,
+                        unresolved_shared_inputs_, shared_output_lookup_,
+                        shared_input_lookup_);
+  }
+
+  // Must be called with *binding_mutex_ held.
+  void ForgetSharedBindingLocked(ExternalPort &ext) {
+    if (ext.shared) {
+      ext.shared->InvalidateLocked();
+      ext.shared.reset();
     }
     if (!bindings_valid_)
       throw std::runtime_error("ML Drift Metal port binding is invalid; recreate the graph");
   }
 
   // Must be called with *binding_mutex_ held.
-  void BindSharedPortLocked(ml_drift::ValueId id,
-                            ml_drift::metal::MetalSpatialTensor &idle,
+  void BindSharedPortLocked(ml_drift::ValueId id, ExternalPort &ext,
                             const std::shared_ptr<MetalSharedTensor> &shared,
                             size_t bytes, bool is_input) {
-    auto it = shared_bindings_.find(id);
-    if (it != shared_bindings_.end() && it->second) {
-      auto &entry = *it->second;
-      if (entry.Matches(shared, bytes)) return;
-      if (entry.binding.idle) {
-        // Rebind in-place (e.g. ping-pong KV/state buffers) with one SetTensor
-        // call instead of Restore(idle) + SetTensor(new).
-        if (auto old = entry.owner.lock()) old->DetachBinding(&entry);
-        entry.owner = shared;
-        entry.address = shared->Data();
-        entry.bytes = bytes;
-        shared->AttachBinding(&entry, it->second);
+    auto &idle = ext.idle;
+    if (ext.shared) {
+      auto &entry = *ext.shared;
+      if (entry.MatchesActive(shared, bytes)) return;
+      if (entry.binding.idle && entry.active_slot >= 0) {
+        const int other = 1 - entry.active_slot;
+        if (entry.slots[other].Matches(shared, bytes)) {
+          // Ping-pong fast path: alternate slot is already attached and wrapped.
+          if (is_input && entry.binding.release_owned_buffer)
+            copied_imports_.erase(id);
+          bindings_valid_ = false;
+          Check(is_input ? "Bind borrowed ML Drift Metal input"
+                         : "Bind borrowed ML Drift Metal output",
+                inference_.SetTensor(id, &entry.slots[other].borrowed));
+          entry.active_slot = other;
+          bindings_valid_ = true;
+          return;
+        }
+        // Populate or replace the inactive slot without disturbing the active one
+        // until SetTensor succeeds.
+        entry.slots[other].Clear(&entry);
         if (is_input && entry.binding.release_owned_buffer)
           copied_imports_.erase(id);
         bindings_valid_ = false;
         Check(is_input ? "Create borrowed ML Drift Metal input"
                        : "Create borrowed ML Drift Metal output",
               ml_drift::metal::CreateTensorSharedBuffer(
-                  shared->buffer, idle.GetDescriptor(), &entry.binding.borrowed));
+                  shared->buffer, idle.GetDescriptor(),
+                  &entry.slots[other].borrowed));
         Check(is_input ? "Bind borrowed ML Drift Metal input"
                        : "Bind borrowed ML Drift Metal output",
-              inference_.SetTensor(id, &entry.binding.borrowed));
+              inference_.SetTensor(id, &entry.slots[other].borrowed));
+        entry.slots[other].owner = shared;
+        entry.slots[other].address = shared->Data();
+        entry.slots[other].bytes = bytes;
+        shared->AttachBinding(&entry, ext.shared);
+        entry.active_slot = other;
         bindings_valid_ = true;
         return;
       }
-      shared_bindings_.erase(it);
+      ext.shared.reset();
     }
 
     // Attach backend_mutex only after SetTensor succeeds so unwinding on error
     // lets ~ScopedTensorBinding restore directly without re-locking *binding_mutex_.
     auto persistent = std::make_shared<SharedPortBinding>(
-        inference_, bindings_valid_, std::shared_ptr<std::mutex>{}, shared,
-        shared->Data(), bytes);
+        inference_, bindings_valid_, std::shared_ptr<std::mutex>{});
     auto descriptor = idle.GetDescriptor();
     const bool release_owned = is_input ? (idle.GetBufferHandle() != nil) : true;
     if (is_input && release_owned) copied_imports_.erase(id);
     Check(is_input ? "Create borrowed ML Drift Metal input"
                    : "Create borrowed ML Drift Metal output",
           ml_drift::metal::CreateTensorSharedBuffer(
-              shared->buffer, descriptor, &persistent->binding.borrowed));
+              shared->buffer, descriptor, &persistent->slots[0].borrowed));
     persistent->binding.id = id;
     persistent->binding.idle = &idle;
     persistent->binding.release_owned_buffer = release_owned;
     Check(is_input ? "Bind borrowed ML Drift Metal input"
                    : "Bind borrowed ML Drift Metal output",
-          inference_.SetTensor(id, &persistent->binding.borrowed));
+          inference_.SetTensor(id, &persistent->slots[0].borrowed));
     if (release_owned && idle.GetBufferHandle() != nil) {
       Check("Release owned ML Drift Metal port buffer",
             ml_drift::metal::CreateTensorSharedBuffer(nil, descriptor, &idle));
     }
+    persistent->slots[0].owner = shared;
+    persistent->slots[0].address = shared->Data();
+    persistent->slots[0].bytes = bytes;
+    persistent->active_slot = 0;
     persistent->backend_mutex = binding_mutex_;
     shared->AttachBinding(persistent.get(), persistent);
-    shared_bindings_.emplace(id, std::move(persistent));
+    ext.shared = std::move(persistent);
   }
 
   void EnsureStaging(size_t bytes, std::shared_ptr<MetalSharedTensor> &staging) {
@@ -1842,8 +2035,20 @@ private:
   std::shared_ptr<MetalDevice> device_;
   ml_drift::metal::Environment environment_;
   id<MTLCommandQueue> range_queue_ = nil;
-  std::unordered_map<ml_drift::ValueId,
-                     std::unique_ptr<ml_drift::metal::MetalSpatialTensor>> external_ports_;
+  std::unordered_map<ml_drift::ValueId, std::unique_ptr<ExternalPort>>
+      external_ports_;
+  std::vector<std::pair<ml_drift::ValueId, ExternalPort *>> cached_input_ports_;
+  std::vector<std::pair<ml_drift::ValueId, ExternalPort *>> cached_output_ports_;
+  std::vector<std::shared_ptr<MetalSharedTensor>> shared_output_lookup_;
+  std::vector<std::shared_ptr<MetalSharedTensor>> shared_input_lookup_;
+  std::vector<size_t> unresolved_shared_outputs_;
+  std::vector<size_t> unresolved_shared_inputs_;
+  std::vector<std::shared_ptr<MetalSharedTensor>> retained_shared_inputs_;
+  std::vector<std::shared_ptr<MetalSharedTensor>> retained_shared_outputs_;
+  std::vector<uint8_t> has_shared_output_;
+  std::vector<uint8_t> has_staged_output_;
+  std::vector<std::optional<ml_drift::metal::GPUResourcesWithValue::BufferParameter>>
+      flat_outputs_;
   // The executable owns the copied bytes. The weak import identity only
   // certifies which immutable input populated the graph-owned tensor.
   struct CopiedImport {
@@ -1875,10 +2080,6 @@ private:
   ml_drift::metal::InferenceContext inference_;
   bool bindings_valid_ = true;
   std::shared_ptr<std::mutex> binding_mutex_ = std::make_shared<std::mutex>();
-  std::unordered_map<ml_drift::ValueId, std::shared_ptr<MappedTensorBinding>>
-      mapped_bindings_;
-  std::unordered_map<ml_drift::ValueId, std::shared_ptr<SharedPortBinding>>
-      shared_bindings_;
   size_t timing_graph_nodes_ = 0;
   std::string timing_first_op_, timing_last_op_;
   std::vector<std::shared_ptr<MetalSharedTensor>> input_staging_;

@@ -144,6 +144,208 @@ impl Packed {
             )?
         };
         let plan = tiled.as_ref().map_or(&baseline, |plan| &plan.workspace);
+        let direct_eligible = rows.is_some()
+            && row_elements == 0
+            && self.integer.is_none()
+            && !self.skip_minus_one
+            && tiled.is_none()
+            && {
+                let r = |v: &TensorView<'_>| {
+                    let s = v.data_ptr::<u8>() as usize;
+                    s..s.saturating_add(v.byte_size())
+                };
+                crate::dtype::output_direct_write_eligible(
+                    &y[0],
+                    l.lanes,
+                    &[r(&x[0]), r(&x[1]), r(&x[2])],
+                )
+            };
+        if direct_eligible {
+            let rows = rows.expect("checked rows.is_some()");
+            // SAFETY: `plan.with_indices_only` validates the complete workspace
+            // binding before touching `indices`, and `output_direct_write_eligible`
+            // proved `y[0]` is a live contiguous Host f32 buffer disjoint from
+            // `x[0..3]`. `routes` is validated before writing a byte to `y[0]`.
+            return unsafe {
+                plan.with_indices_only(workspace, |indices| {
+                    let (routes, order) = indices.split_at_mut(l.routes);
+                    route_source
+                        .copy_with_skip(l.groups, routes, false)
+                        .map_err(|e| error(format!("group_indices input 2: {e}")))?;
+                    let bank = bank.read();
+                    let output =
+                        std::slice::from_raw_parts_mut(y[0].data_ptr_mut::<f32>(), l.lanes);
+                    let mut values = [0f32; 256];
+                    if let Some(slots) = slots {
+                        let work = routes.len().saturating_mul(l.n).saturating_mul(l.k);
+                        if work >= 64 * 1024 && rayon::current_num_threads() > 1 {
+                            let tokens = routes.len() / l.selections;
+                            let unique_count = tokens * slots;
+                            let mut unique_acts: smallvec::SmallVec<[&[f32]; 8]> =
+                                smallvec::SmallVec::with_capacity(unique_count);
+                            for idx in 0..unique_count {
+                                unique_acts.push(rows.get(idx, &mut [])?);
+                            }
+                            #[cfg(target_arch = "aarch64")]
+                            let mut q4k_sdot21_storage =
+                                crate::kernels::packed_bank::Split21Q4kBatch::new();
+                            #[cfg(target_arch = "aarch64")]
+                            let q4k_sdot21 = (bank.is_q4_k()
+                                && l.n >= 16
+                                && q4k_sdot21_storage.prepare_into(&unique_acts))
+                            .then_some(&q4k_sdot21_storage);
+                            #[cfg(target_arch = "aarch64")]
+                            let q4k_factored = if q4k_sdot21.is_none()
+                                && bank.is_q4_k()
+                                && l.n >= 16
+                            {
+                                crate::kernels::packed_bank::FactoredQ4kBatch::prepare(&unique_acts)
+                            } else {
+                                None
+                            };
+                            if let Some(spmd) = crate::decode_spmd::pools() {
+                                spmd.dispatch_output_rows_indexed(
+                                    output,
+                                    8,
+                                    &|_worker, start, mut dst| {
+                                        let mut pos = start;
+                                        while !dst.is_empty() {
+                                            let route = pos / l.n;
+                                            let col_off = pos % l.n;
+                                            let take = (l.n - col_off).min(dst.len());
+                                            let (head, tail) = dst.split_at_mut(take);
+                                            let expert = routes[route];
+                                            let act_idx = (route / l.selections) * slots
+                                                + (route % l.selections) % slots;
+                                            #[cfg(target_arch = "aarch64")]
+                                            if let Some(batch) = q4k_sdot21.as_ref() {
+                                                bank.project_q4_k_sdot21_serial(
+                                                    expert * l.n + col_off,
+                                                    batch,
+                                                    act_idx,
+                                                    unique_acts[act_idx],
+                                                    head,
+                                                );
+                                                pos += take;
+                                                dst = tail;
+                                                continue;
+                                            }
+                                            #[cfg(target_arch = "aarch64")]
+                                            if let Some(batch) = q4k_factored.as_ref() {
+                                                bank.project_q4_k_factored_serial(
+                                                    expert * l.n + col_off,
+                                                    batch,
+                                                    act_idx,
+                                                    unique_acts[act_idx],
+                                                    head,
+                                                );
+                                                pos += take;
+                                                dst = tail;
+                                                continue;
+                                            }
+                                            bank.project_serial(
+                                                expert * l.n + col_off,
+                                                unique_acts[act_idx],
+                                                head,
+                                            );
+                                            pos += take;
+                                            dst = tail;
+                                        }
+                                    },
+                                );
+                            } else {
+                                use rayon::prelude::*;
+                                let threads = rayon::current_num_threads().max(1);
+                                let target_chunk = (routes.len() * l.n)
+                                    .div_ceil(threads * 4)
+                                    .next_multiple_of(4)
+                                    .clamp(16, 256);
+                                let flat_chunk = if l.n.is_multiple_of(target_chunk) {
+                                    target_chunk
+                                } else if l.n.is_multiple_of(64) {
+                                    64
+                                } else if l.n.is_multiple_of(32) {
+                                    32
+                                } else {
+                                    l.n
+                                };
+                                let chunks_per_route = l.n / flat_chunk;
+                                output.par_chunks_mut(flat_chunk).enumerate().for_each(
+                                    |(task, dst)| {
+                                        let route = task / chunks_per_route;
+                                        let col_off = (task % chunks_per_route) * flat_chunk;
+                                        let expert = routes[route];
+                                        let act_idx = (route / l.selections) * slots
+                                            + (route % l.selections) % slots;
+                                        #[cfg(target_arch = "aarch64")]
+                                        if let Some(batch) = q4k_sdot21.as_ref() {
+                                            bank.project_q4_k_sdot21_serial(
+                                                expert * l.n + col_off,
+                                                batch,
+                                                act_idx,
+                                                unique_acts[act_idx],
+                                                dst,
+                                            );
+                                            return;
+                                        }
+                                        #[cfg(target_arch = "aarch64")]
+                                        if let Some(batch) = q4k_factored.as_ref() {
+                                            bank.project_q4_k_factored_serial(
+                                                expert * l.n + col_off,
+                                                batch,
+                                                act_idx,
+                                                unique_acts[act_idx],
+                                                dst,
+                                            );
+                                            return;
+                                        }
+                                        bank.project_serial(
+                                            expert * l.n + col_off,
+                                            unique_acts[act_idx],
+                                            dst,
+                                        );
+                                    },
+                                );
+                            }
+                        } else {
+                            for (route, (&expert, out)) in
+                                routes.iter().zip(output.chunks_exact_mut(l.n)).enumerate()
+                            {
+                                let token = route / l.selections;
+                                let slot = (route % l.selections) % slots;
+                                let activation = rows.get(token * slots + slot, &mut [])?;
+                                bank.project(expert * l.n, activation, out);
+                            }
+                        }
+                    } else if !order.is_empty() {
+                        Self::compute_groups(
+                            l,
+                            &bank,
+                            &TileRows::Borrowed {
+                                rows: &rows,
+                                start: 0,
+                                width: l.k,
+                            },
+                            routes,
+                            order,
+                            output,
+                            &mut values,
+                        )?;
+                    } else {
+                        for (token, outputs) in
+                            output.chunks_exact_mut(l.selections * l.n).enumerate()
+                        {
+                            let activation = rows.get(token, &mut [])?;
+                            for (selection, row) in outputs.chunks_exact_mut(l.n).enumerate() {
+                                let expert = routes[token * l.selections + selection];
+                                bank.project(expert * l.n, activation, row);
+                            }
+                        }
+                    }
+                    Ok(())
+                })
+            };
+        }
         // SAFETY: the execution owner lends exclusive Host backing disjoint
         // from tensors. Complete binding/initialization precedes value reads.
         unsafe {
@@ -195,11 +397,12 @@ impl Packed {
                             && work >= 64 * 1024
                             && rayon::current_num_threads() > 1
                         {
-                            let mut activations = Vec::with_capacity(routes.len());
-                            for route in 0..routes.len() {
-                                let token = route / l.selections;
-                                let slot = (route % l.selections) % slots;
-                                activations.push(rows.get(token * slots + slot, &mut [])?);
+                            let tokens = routes.len() / l.selections;
+                            let unique_count = tokens * slots;
+                            let mut unique_acts: smallvec::SmallVec<[&[f32]; 8]> =
+                                smallvec::SmallVec::with_capacity(unique_count);
+                            for idx in 0..unique_count {
+                                unique_acts.push(rows.get(idx, &mut [])?);
                             }
                             #[cfg(target_arch = "aarch64")]
                             let mut q4k_sdot21_storage =
@@ -207,14 +410,14 @@ impl Packed {
                             #[cfg(target_arch = "aarch64")]
                             let q4k_sdot21 = (bank.is_q4_k()
                                 && l.n >= 16
-                                && q4k_sdot21_storage.prepare_into(&activations))
+                                && q4k_sdot21_storage.prepare_into(&unique_acts))
                             .then_some(&q4k_sdot21_storage);
                             #[cfg(target_arch = "aarch64")]
                             let q4k_factored = if q4k_sdot21.is_none()
                                 && bank.is_q4_k()
                                 && l.n >= 16
                             {
-                                crate::kernels::packed_bank::FactoredQ4kBatch::prepare(&activations)
+                                crate::kernels::packed_bank::FactoredQ4kBatch::prepare(&unique_acts)
                             } else {
                                 None
                             };
@@ -230,13 +433,15 @@ impl Packed {
                                             let take = (l.n - col_off).min(dst.len());
                                             let (head, tail) = dst.split_at_mut(take);
                                             let expert = routes[route];
+                                            let act_idx = (route / l.selections) * slots
+                                                + (route % l.selections) % slots;
                                             #[cfg(target_arch = "aarch64")]
                                             if let Some(batch) = q4k_sdot21.as_ref() {
                                                 bank.project_q4_k_sdot21_serial(
                                                     expert * l.n + col_off,
                                                     batch,
-                                                    route,
-                                                    activations[route],
+                                                    act_idx,
+                                                    unique_acts[act_idx],
                                                     head,
                                                 );
                                                 pos += take;
@@ -248,8 +453,8 @@ impl Packed {
                                                 bank.project_q4_k_factored_serial(
                                                     expert * l.n + col_off,
                                                     batch,
-                                                    route,
-                                                    activations[route],
+                                                    act_idx,
+                                                    unique_acts[act_idx],
                                                     head,
                                                 );
                                                 pos += take;
@@ -258,7 +463,7 @@ impl Packed {
                                             }
                                             bank.project_serial(
                                                 expert * l.n + col_off,
-                                                activations[route],
+                                                unique_acts[act_idx],
                                                 head,
                                             );
                                             pos += take;
@@ -288,13 +493,15 @@ impl Packed {
                                         let route = task / chunks_per_route;
                                         let col_off = (task % chunks_per_route) * flat_chunk;
                                         let expert = routes[route];
+                                        let act_idx = (route / l.selections) * slots
+                                            + (route % l.selections) % slots;
                                         #[cfg(target_arch = "aarch64")]
                                         if let Some(batch) = q4k_sdot21.as_ref() {
                                             bank.project_q4_k_sdot21_serial(
                                                 expert * l.n + col_off,
                                                 batch,
-                                                route,
-                                                activations[route],
+                                                act_idx,
+                                                unique_acts[act_idx],
                                                 dst,
                                             );
                                             return;
@@ -304,15 +511,15 @@ impl Packed {
                                             bank.project_q4_k_factored_serial(
                                                 expert * l.n + col_off,
                                                 batch,
-                                                route,
-                                                activations[route],
+                                                act_idx,
+                                                unique_acts[act_idx],
                                                 dst,
                                             );
                                             return;
                                         }
                                         bank.project_serial(
                                             expert * l.n + col_off,
-                                            activations[route],
+                                            unique_acts[act_idx],
                                             dst,
                                         );
                                     },
@@ -499,52 +706,47 @@ impl Packed {
             *slot = index;
         }
         order.sort_unstable_by_key(|&index| routes[index]);
-        if !order
+        let has_duplicates = order
             .windows(2)
-            .any(|pair| routes[pair[0]] == routes[pair[1]])
-        {
-            let total_slots = order.len();
-            let pool_width = crate::kernels::decoded_projection::active_projection_pool_width();
-            if total_slots > 1
-                && l.n > 0
-                && pool_width > 1
-                && total_slots.saturating_mul(l.n).saturating_mul(l.k) >= 64 * 1024
-            {
-                // Flatten `(slot, 64-col chunk)` across all distinct experts (e.g. LFM3
-                // Depthformer's 12 codebooks) into one single parallel fan-out rather
-                // than paying `total_slots` separate fork-join barriers.
-                let num_tokens = total_slots / l.selections;
-                let mut stack_rows: [&[f32]; 32] = [&[]; 32];
-                let mut heap_rows: Vec<&[f32]> = Vec::new();
-                let token_rows: &[&[f32]] = if num_tokens <= stack_rows.len() {
-                    for (t, slot) in stack_rows[..num_tokens].iter_mut().enumerate() {
-                        *slot = rows.get(t)?;
-                    }
-                    &stack_rows[..num_tokens]
-                } else {
-                    heap_rows.reserve_exact(num_tokens);
-                    for t in 0..num_tokens {
-                        heap_rows.push(rows.get(t)?);
-                    }
-                    &heap_rows
-                };
-                #[cfg(target_arch = "aarch64")]
-                let mut q4k_sdot21_storage = crate::kernels::packed_bank::Split21Q4kBatch::new();
-                #[cfg(target_arch = "aarch64")]
-                let q4k_sdot21 =
-                    (bank.is_q4_k() && l.n >= 16 && q4k_sdot21_storage.prepare_into(token_rows))
-                        .then_some(&q4k_sdot21_storage);
-                #[cfg(target_arch = "aarch64")]
-                let q4k_factored = if q4k_sdot21.is_none() && bank.is_q4_k() && l.n >= 16 {
-                    crate::kernels::packed_bank::FactoredQ4kBatch::prepare(token_rows)
-                } else {
-                    None
-                };
-                let spmd = if crate::kernels::decoded_projection::in_explicit_rayon_pool() {
-                    None
-                } else {
-                    crate::decode_spmd::pools()
-                };
+            .any(|pair| routes[pair[0]] == routes[pair[1]]);
+        let total_slots = order.len();
+        let pool_width = crate::kernels::decoded_projection::active_projection_pool_width();
+        let work = total_slots.saturating_mul(l.n).saturating_mul(l.k);
+        if total_slots > 1 && l.n > 0 && pool_width > 1 && work >= 64 * 1024 {
+            let num_tokens = total_slots / l.selections;
+            let mut stack_rows: [&[f32]; 32] = [&[]; 32];
+            let mut heap_rows: Vec<&[f32]> = Vec::new();
+            let token_rows: &[&[f32]] = if num_tokens <= stack_rows.len() {
+                for (t, slot) in stack_rows[..num_tokens].iter_mut().enumerate() {
+                    *slot = rows.get(t)?;
+                }
+                &stack_rows[..num_tokens]
+            } else {
+                heap_rows.reserve_exact(num_tokens);
+                for t in 0..num_tokens {
+                    heap_rows.push(rows.get(t)?);
+                }
+                &heap_rows
+            };
+            #[cfg(target_arch = "aarch64")]
+            let mut q4k_sdot21_storage = crate::kernels::packed_bank::Split21Q4kBatch::new();
+            #[cfg(target_arch = "aarch64")]
+            let q4k_sdot21 =
+                (bank.is_q4_k() && l.n >= 16 && q4k_sdot21_storage.prepare_into(token_rows))
+                    .then_some(&q4k_sdot21_storage);
+            #[cfg(target_arch = "aarch64")]
+            let q4k_factored = if q4k_sdot21.is_none() && bank.is_q4_k() && l.n >= 16 {
+                crate::kernels::packed_bank::FactoredQ4kBatch::prepare(token_rows)
+            } else {
+                None
+            };
+            let explicit_rayon = crate::kernels::decoded_projection::in_explicit_rayon_pool();
+            let spmd = if explicit_rayon {
+                None
+            } else {
+                crate::decode_spmd::pools()
+            };
+            if !has_duplicates {
                 if let Some(spmd) = spmd {
                     spmd.dispatch_output_rows_indexed(output, 8, &|_worker, start, mut dst| {
                         let mut pos = start;
@@ -721,9 +923,109 @@ impl Packed {
                         }
                     });
                 }
-                return Ok(());
-            }
+            } else {
+                // Multi-token prefill with repeated experts: partition into
+                // `(expert, occurrence_range, col_chunk)` tasks so each expert's
+                // weight tile stays resident in L1/L2 across all tokens routed
+                // to it while running parallel SIMD projections.
+                use rayon::prelude::*;
+                #[derive(Clone, Copy)]
+                struct SendMutPtr(*mut f32);
+                impl SendMutPtr {
+                    #[inline]
+                    fn ptr(self) -> *mut f32 {
+                        self.0
+                    }
+                }
+                // SAFETY: each task writes strictly disjoint `(occ, col_off..col_off+take)`
+                // slices because `order` is a permutation of `0..routes.len()` and
+                // column tiles partition `0..l.n`.
+                unsafe impl Send for SendMutPtr {}
+                unsafe impl Sync for SendMutPtr {}
 
+                let col_chunk = if l.n >= 64 { 64 } else { l.n };
+                let col_tiles = l.n.div_ceil(col_chunk);
+                let mut tasks: Vec<(usize, usize, usize, usize, usize)> = Vec::new();
+                let mut start = 0;
+                while start < order.len() {
+                    let expert = routes[order[start]];
+                    let mut end = start + 1;
+                    while end < order.len() && routes[order[end]] == expert {
+                        end += 1;
+                    }
+                    for tile in 0..col_tiles {
+                        let col_off = tile * col_chunk;
+                        let take = (l.n - col_off).min(col_chunk);
+                        tasks.push((expert, start, end, col_off, take));
+                    }
+                    start = end;
+                }
+                let out_ptr = SendMutPtr(output.as_mut_ptr());
+                let order_ref: &[usize] = &*order;
+                let run_task = |task_idx: usize| {
+                    let (expert, start, end, col_off, take) = tasks[task_idx];
+                    let first_row = expert * l.n + col_off;
+                    for &occ in &order_ref[start..end] {
+                        let token = occ / l.selections;
+                        // SAFETY: every `(occ, col_off..col_off+take)` pair is unique
+                        // across all tasks and within `0..routes.len() * l.n == output.len()`.
+                        let dst = unsafe {
+                            std::slice::from_raw_parts_mut(
+                                out_ptr.ptr().add(occ * l.n + col_off),
+                                take,
+                            )
+                        };
+                        #[cfg(target_arch = "aarch64")]
+                        if let Some(batch) = q4k_sdot21.as_ref() {
+                            bank.project_q4_k_sdot21_serial(
+                                first_row,
+                                batch,
+                                token,
+                                token_rows[token],
+                                dst,
+                            );
+                            continue;
+                        }
+                        #[cfg(target_arch = "aarch64")]
+                        if let Some(batch) = q4k_factored.as_ref() {
+                            bank.project_q4_k_factored_serial(
+                                first_row,
+                                batch,
+                                token,
+                                token_rows[token],
+                                dst,
+                            );
+                            continue;
+                        }
+                        bank.project_serial(first_row, token_rows[token], dst);
+                    }
+                };
+                if let Some(spmd) = spmd {
+                    let next = std::sync::atomic::AtomicUsize::new(0);
+                    let total = tasks.len();
+                    let workers = spmd.total_workers().min(total);
+                    spmd.dispatch_index_tasks(workers, &|_| {
+                        loop {
+                            let idx = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                            if idx >= total {
+                                break;
+                            }
+                            run_task(idx);
+                        }
+                    });
+                } else if explicit_rayon {
+                    (0..tasks.len()).into_par_iter().for_each(run_task);
+                } else {
+                    crate::task_runtime::for_each_range(tasks.len(), 1, |start, end| {
+                        for idx in start..end {
+                            run_task(idx);
+                        }
+                    });
+                }
+            }
+            return Ok(());
+        }
+        if !has_duplicates {
             for (token, outputs) in output.chunks_exact_mut(l.selections * l.n).enumerate() {
                 let activation = rows.get(token)?;
                 for (selection, row) in outputs.chunks_exact_mut(l.n).enumerate() {
@@ -758,6 +1060,9 @@ impl Packed {
             } else {
                 let width = bank.block_width();
                 for column in 0..l.n {
+                    for &occurrence in occurrences {
+                        output[occurrence * l.n + column] = 0.0;
+                    }
                     for block in 0..l.k / width {
                         let weights = bank.decode_block(expert * l.n + column, block, values);
                         let offset = block * width;

@@ -255,14 +255,38 @@ impl Executor {
             self.artifact_config,
             artifact_requirement.as_ref(),
         )?;
+        let streaming_transient = self
+            .should_stream_transient_buffers(&resolved, external, mode, nested)
+            || (self.release_dead_values_enabled
+                && !nested
+                && mode == RunMode::Eager
+                && self.ep.device_id().is_host_accessible());
+        let decode_memo_eligible = decode_memo_eligible && !streaming_transient;
         let stage2 = self.restore_stage2_plan(&mut resolved, decode_memo_eligible);
         let measure_activation_plan = !nested
             && mode == RunMode::Eager
             && stage2.plan.is_none()
             && activation_memory_planning_enabled();
-        self.prepare_run_storage(external, &resolved, stage2.excluded.as_ref())?;
-        self.restore_omitted_initializer_inputs(external)?;
-        self.bind_run_inputs(inputs, stage2.excluded.is_none())?;
+        self.streaming_transient_run = streaming_transient;
+        if streaming_transient {
+            self.streaming_view_refcounts.clear();
+            self.streaming_dead_view_roots.clear();
+        }
+        let prep_result = (|| -> Result<()> {
+            self.prepare_run_storage(external, &resolved, stage2.excluded.as_ref())?;
+            self.restore_omitted_initializer_inputs(external)?;
+            let stage2_pinned_sources = stage2
+                .plan
+                .as_ref()
+                .map_or(&[][..], |plan| plan.pinned_sources.as_slice());
+            self.bind_run_inputs(inputs, stage2_pinned_sources)
+        })();
+        if let Err(err) = prep_result {
+            if streaming_transient {
+                self.finish_streaming_transient_run(external);
+            }
+            return Err(err);
+        }
         drop(_phase_setup);
 
         // From here on a borrowed input handle may be installed in `buffers`;
@@ -307,6 +331,9 @@ impl Executor {
             submission.disarm();
         }
         let unbound = self.unbind_borrowed_inputs();
+        if streaming_transient {
+            self.finish_streaming_transient_run(external);
+        }
         self.string_values.clear();
         if !decode_memo_eligible {
             self.scratch_resolved_shapes = resolved;
@@ -709,6 +736,98 @@ impl Executor {
         }
     }
 
+    /// Decide whether this eager host run has a large enough transient
+    /// intermediate footprint (`> 256 MiB`, e.g. multi-token CPU prefill) to
+    /// stream intermediates lazily and reclaim them as they die instead of
+    /// pre-allocating every layer up front. Steady single-token decode (~55 MiB)
+    /// stays well below the threshold and retains its resident buffer set.
+    fn should_stream_transient_buffers(
+        &self,
+        resolved: &FastMap<ValueId, Vec<usize>>,
+        external: &ExternalBindings<'_>,
+        mode: RunMode,
+        nested: bool,
+    ) -> bool {
+        const TRANSIENT_STREAMING_THRESHOLD_BYTES: usize = 256 * 1024 * 1024;
+        if nested
+            || mode != RunMode::Eager
+            || !self.ep.device_id().is_host_accessible()
+            || self.buffer_candidate_ids.is_empty()
+        {
+            return false;
+        }
+        let mut total_bytes = 0usize;
+        for &vid in &self.buffer_candidate_ids {
+            if external.inputs.contains_key(&vid)
+                || external.outputs.contains_key(&vid)
+                || self.graph_output_set.contains(&vid)
+            {
+                continue;
+            }
+            if !self
+                .graph
+                .try_value(vid)
+                .is_some_and(|value| value.producer.is_some())
+            {
+                continue;
+            }
+            let dtype = self.value_dtypes[&vid];
+            if dtype == DataType::String {
+                continue;
+            }
+            let Some(dims) = resolved.get(&vid) else {
+                continue;
+            };
+            let elems = dims
+                .iter()
+                .try_fold(1usize, |acc, &d| acc.checked_mul(d))
+                .unwrap_or(usize::MAX);
+            let elem_bytes = dtype.byte_size();
+            let bytes = elems.saturating_mul(elem_bytes);
+            total_bytes = total_bytes.saturating_add(bytes);
+            if total_bytes > TRANSIENT_STREAMING_THRESHOLD_BYTES {
+                return true;
+            }
+        }
+        false
+    }
+
+    /// Tear down per-run transient streaming state and free any remaining
+    /// owned internal intermediate buffers (e.g. unused outputs of multi-output
+    /// ops) so oversized prefill buffers do not remain resident during decode.
+    fn finish_streaming_transient_run(&mut self, external: &ExternalBindings<'_>) {
+        self.streaming_transient_run = false;
+        self.streaming_view_refcounts.clear();
+        self.streaming_dead_view_roots.clear();
+        let to_free: Vec<ValueId> = self
+            .buffers
+            .iter()
+            .filter_map(|(&vid, buf)| {
+                if buf.is_borrowed()
+                    || external.inputs.contains_key(&vid)
+                    || external.outputs.contains_key(&vid)
+                    || self.graph_output_set.contains(&vid)
+                    || self.shared_buffers.contains_key(&vid)
+                    || self.seq_elem_values.contains_key(&vid)
+                {
+                    return None;
+                }
+                let producer = self.graph.try_value(vid)?.producer?;
+                if self.if_last_predicate.contains_key(&producer) {
+                    return None;
+                }
+                Some(vid)
+            })
+            .collect();
+        for vid in to_free {
+            if let Some(buffer) = self.buffers.remove(&vid) {
+                self.buffer_shapes.remove(&vid);
+                self.pinned.remove(&vid);
+                let _ = self.ep.deallocate(buffer);
+            }
+        }
+    }
+
     /// Materialize backing only: no input payload upload, borrowed input handle,
     /// runtime-value read or kernel execution occurs in this phase.
     pub(super) fn prepare_run_storage(
@@ -717,13 +836,17 @@ impl Executor {
         resolved: &FastMap<ValueId, Vec<usize>>,
         stage2_excluded: Option<&HashSet<ValueId>>,
     ) -> Result<()> {
-        let mut external_values: SmallVec<[ValueId; 16]> = SmallVec::new();
-        for &vid in external.inputs.keys().chain(external.outputs.keys()) {
-            if !external_values.contains(&vid) {
-                external_values.push(vid);
+        for &vid in external.inputs.keys() {
+            if let Some(old) = self.buffers.remove(&vid) {
+                self.ep.deallocate(old)?;
             }
+            self.shared_buffers.remove(&vid);
+            self.buffer_shapes.remove(&vid);
         }
-        for &vid in &external_values {
+        for &vid in external.outputs.keys() {
+            if external.inputs.contains_key(&vid) {
+                continue;
+            }
             // A producer-less value bound only as an external *output* (a bare
             // initializer, or a value `ConstantFolding` collapsed to one
             // because it has no *node* consumer — only being a graph output
@@ -743,11 +866,10 @@ impl Executor {
             // this guard either way — `collect_run_outputs`'s seed-copy below
             // simply no-ops for it, same as before this fix, rather than
             // regressing anything.
-            if !external.inputs.contains_key(&vid)
-                && self
-                    .graph
-                    .try_value(vid)
-                    .is_some_and(|value| value.producer.is_none())
+            if self
+                .graph
+                .try_value(vid)
+                .is_some_and(|value| value.producer.is_none())
             {
                 continue;
             }
@@ -764,12 +886,21 @@ impl Executor {
                 // invariant partition (variant/JIT/external) — the invariant
                 // buffers are reused untouched from the rebuild step.
                 Some(invariant) => {
-                    let mut excluded = external_values.iter().copied().collect::<HashSet<_>>();
-                    excluded.extend(invariant.iter().copied());
-                    self.size_buffers_excluding(resolved, &excluded)?;
+                    self.size_buffers_filtered(resolved, |vid| {
+                        external.inputs.contains_key(&vid)
+                            || external.outputs.contains_key(&vid)
+                            || invariant.contains(&vid)
+                    })?;
                 }
                 None => {
-                    self.size_buffers_excluding_slice(resolved, &external_values)?;
+                    if self.streaming_transient_run || self.release_dead_values_enabled {
+                        self.size_boundary_buffers(resolved, external)?;
+                    } else {
+                        self.size_buffers_filtered(resolved, |vid| {
+                            external.inputs.contains_key(&vid)
+                                || external.outputs.contains_key(&vid)
+                        })?;
+                    }
                 }
             }
         }
@@ -794,7 +925,7 @@ impl Executor {
     fn bind_run_inputs<I: RunInput>(
         &mut self,
         inputs: &[(&str, I)],
-        borrow_ok: bool,
+        stage2_pinned_sources: &[ValueId],
     ) -> Result<()> {
         // --- Bind input bytes into their (now correctly sized) buffers ------
         // Every graph input reaches its kernel one of two ways. When the EP's
@@ -807,9 +938,10 @@ impl Executor {
         // byte counter rather than being folded into the setup bucket.
         let _s = phase_span!("run_scoped.bind_inputs");
         // A memoized (Stage-2) view plan retains views whose source is a buffer
-        // pointer and asserts that pointer is stable across runs. A borrowed
-        // input's address changes whenever the caller hands us a different
-        // tensor, so leave those runs on the copy path.
+        // pointer and asserts that pointer is stable across runs. Keep only the
+        // specific inputs referenced by `stage2_pinned_sources` on the copy
+        // path; unreferenced inputs (such as large recurrent/KV states) can
+        // still be borrowed zero-copy.
         let borrow_align = TensorLayout::contiguous().alignment;
         let mut input_bytes = 0usize;
         let mut borrowed_bytes = 0usize;
@@ -825,7 +957,7 @@ impl Executor {
                 .buffers
                 .get_mut(&vid)
                 .expect("input value has a buffer");
-            if borrow_ok
+            if !stage2_pinned_sources.contains(&vid)
                 && !bytes.is_empty()
                 && bytes.len() == buf.len()
                 // Take the device from the *buffer*, not from `self.ep`: in a
@@ -838,7 +970,7 @@ impl Executor {
                 // A graph output's buffer can be *moved* out to the caller
                 // (`try_move_host_output`), which would hand back — and later
                 // free — memory this executor does not own.
-                && !self.graph.outputs.contains(&vid)
+                && !self.graph_output_set.contains(&vid)
                 // Activation-memory planning can alias another value's storage
                 // onto this one, and that other value is written.
                 && !self.shared_buffers.contains_key(&vid)

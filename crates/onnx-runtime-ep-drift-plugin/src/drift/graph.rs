@@ -2613,11 +2613,57 @@ fn compile_graph(
                 }
             }
         }
+    }
+    let mut fused_ngram_gates: HashMap<NodeId, super::prologue_fusion::FusedConditionedNgramGate> =
+        HashMap::new();
+    let mut fused_residual_add_rms: HashMap<NodeId, super::prologue_fusion::FusedResidualAddRms> =
+        HashMap::new();
+    let mut fused_ngram_hashes: HashMap<NodeId, super::prologue_fusion::FusedNgramHash> =
+        HashMap::new();
+    {
+        let order_pos: HashMap<NodeId, usize> = order
+            .iter()
+            .enumerate()
+            .map(|(idx, &nid)| (nid, idx))
+            .collect();
+        if subgroup && builder.supports_x_workgroup(128)? {
+            for (anchor, spec) in super::prologue_fusion::match_conditioned_ngram_gate(
+                graph,
+                &flat_norms,
+                &order_pos,
+                &skipped_views,
+            ) {
+                for &fid in &spec.consumed_flat_norms {
+                    flat_norms.remove(&fid);
+                }
+                skipped_views.extend(spec.skipped.iter().copied());
+                fused_ngram_gates.insert(anchor, spec);
+            }
+            for (anchor, spec) in super::prologue_fusion::match_residual_add_rms(
+                graph,
+                &flat_norms,
+                &order_pos,
+                &skipped_views,
+            ) {
+                flat_norms.remove(&spec.flat_id);
+                skipped_views.extend(spec.skipped.iter().copied());
+                fused_residual_add_rms.insert(anchor, spec);
+            }
+        }
+        for (anchor, spec) in
+            super::prologue_fusion::match_ngram_hash(graph, &order, &order_pos, &skipped_views)
+        {
+            skipped_views.extend(spec.skipped.iter().copied());
+            fused_ngram_hashes.insert(anchor, spec);
+        }
         if graph_timer().is_some() {
             eprintln!(
-                "drift-flat-stream-rms standalone={} fused_with_writeback={}",
+                "drift-flat-stream-rms standalone={} fused_with_writeback={} ngram_gate={} residual_add_rms={} ngram_hash={}",
                 flat_norms.len(),
-                fused_wb_rms.len()
+                fused_wb_rms.len(),
+                fused_ngram_gates.len(),
+                fused_residual_add_rms.len(),
+                fused_ngram_hashes.len(),
             );
         }
     }
@@ -3268,6 +3314,72 @@ MAIN_FUNCTION($0) {{
             )?;
             values.insert(*normalized, result[0].clone());
             values.insert(*gate, result[1].clone());
+            continue;
+        }
+        if let Some(spec) = fused_ngram_gates.remove(&id) {
+            let keys_raw = bind_value(graph, &mut builder, &mut values, spec.keys_raw)?;
+            let scale_k = bind_value(graph, &mut builder, &mut values, spec.scale_k)?;
+            let query_src = bind_value(graph, &mut builder, &mut values, spec.query_src)?;
+            let scale_q = match spec.query_norm {
+                Some((sq, _)) => Some(bind_value(graph, &mut builder, &mut values, sq)?),
+                None => None,
+            };
+            let values_in = bind_value(graph, &mut builder, &mut values, spec.values)?;
+            let scale_c = bind_value(graph, &mut builder, &mut values, spec.scale_c)?;
+            let raw_t = tensor(graph, spec.raw_out)?;
+            let norm_t = tensor(graph, spec.norm_out)?;
+            let (raw_v, norm_v) = super::prologue_fusion::emit_conditioned_ngram_gate(
+                &mut builder,
+                &spec,
+                &keys_raw,
+                &scale_k,
+                &query_src,
+                scale_q.as_ref(),
+                &values_in,
+                &scale_c,
+                raw_t,
+                norm_t,
+            )?;
+            values.insert(spec.raw_out, raw_v);
+            values.insert(spec.norm_out, norm_v);
+            continue;
+        }
+        if let Some(spec) = fused_residual_add_rms.remove(&id) {
+            let inner_a = bind_value(graph, &mut builder, &mut values, spec.inner_a)?;
+            let inner_b = bind_value(graph, &mut builder, &mut values, spec.inner_b)?;
+            let outer_other = bind_value(graph, &mut builder, &mut values, spec.outer_other)?;
+            let scale = bind_value(graph, &mut builder, &mut values, spec.scale)?;
+            let sum_t = tensor(graph, spec.sum_out)?;
+            let norm_t = tensor(graph, spec.norm_out)?;
+            let (sum_v, norm_v) = super::prologue_fusion::emit_residual_add_rms(
+                &mut builder,
+                &spec,
+                &inner_a,
+                &inner_b,
+                &outer_other,
+                &scale,
+                sum_t,
+                norm_t,
+            )?;
+            values.insert(spec.sum_out, sum_v);
+            values.insert(spec.norm_out, norm_v);
+            continue;
+        }
+        if let Some(spec) = fused_ngram_hashes.remove(&id) {
+            let past = bind_value(graph, &mut builder, &mut values, spec.past_tokens)?;
+            let toks = bind_value(graph, &mut builder, &mut values, spec.token_ids)?;
+            let pres_t = tensor(graph, spec.present_tokens)?;
+            let idx_t = tensor(graph, spec.indices)?;
+            let (pres_v, idx_v) = super::prologue_fusion::emit_ngram_hash(
+                &mut builder,
+                &spec,
+                &past,
+                &toks,
+                pres_t,
+                idx_t,
+            )?;
+            values.insert(spec.present_tokens, pres_v);
+            values.insert(spec.indices, idx_v);
             continue;
         }
         if let Some(fusion) = flat_norms.remove(&id) {
@@ -5805,14 +5917,14 @@ fn emit_selection(
     Ok(Some(result[0].clone()))
 }
 
-struct FlatStreamRms {
-    input: ValueId,
-    scale: ValueId,
-    output: ValueId,
-    norm: NodeId,
-    private_input_view: Option<NodeId>,
-    streams: i32,
-    width: i32,
+pub(super) struct FlatStreamRms {
+    pub(super) input: ValueId,
+    pub(super) scale: ValueId,
+    pub(super) output: ValueId,
+    pub(super) norm: NodeId,
+    pub(super) private_input_view: Option<NodeId>,
+    pub(super) streams: i32,
+    pub(super) width: i32,
 }
 
 fn match_flat_stream_rms(graph: &Graph, flatten: &Node) -> Option<FlatStreamRms> {
@@ -7674,7 +7786,8 @@ MAIN_FUNCTION($0) {{
   {scale_expr}
   float4 e = exp(-abs(s));
   float4 gate = select(e / (1.0f + e), 1.0f / (1.0f + e), s >= 0.0f);
-  args.output.Write(v * gate, x, y, slice, b);
+  float4 result = v * gate;
+  args.output.Write(result, x, y, slice, b);
 }}
 "#
             );

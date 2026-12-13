@@ -104,6 +104,10 @@ impl KernelFactory for RangeFactory {
     }
 }
 impl Kernel for RangeKernel {
+    fn uses_workspace(&self) -> bool {
+        false
+    }
+
     fn execute(&self, inputs: &[TensorView], outputs: &mut [TensorMut]) -> Result<()> {
         execute_range(inputs, outputs, None)
     }

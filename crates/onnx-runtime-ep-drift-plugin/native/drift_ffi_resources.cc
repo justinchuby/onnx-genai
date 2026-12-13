@@ -134,28 +134,45 @@ void CheckDisjoint(const std::vector<Binding> &bindings) {
   struct Interval {
     uintptr_t start;
     uintptr_t end;
-    bool write;
   };
-  std::vector<Interval> intervals;
-  intervals.reserve(bindings.size());
+  std::vector<Interval> outputs;
+  outputs.reserve(bindings.size());
   for (const auto &binding : bindings) {
+    if (!binding.write) continue;
     const auto start = reinterpret_cast<uintptr_t>(binding.data);
-    intervals.push_back({start, start + binding.bytes, binding.write});
+    outputs.push_back({start, start + binding.bytes});
   }
-  std::sort(intervals.begin(), intervals.end(),
+  if (outputs.empty()) return;
+  std::sort(outputs.begin(), outputs.end(),
             [](const Interval &a, const Interval &b) {
               return a.start < b.start;
             });
-  uintptr_t input_end = 0, output_end = 0;
-  for (const auto &range : intervals) {
-    if (range.start < output_end || (range.write && range.start < input_end)) {
+  uintptr_t max_out_end = outputs[0].end;
+  for (size_t i = 1; i < outputs.size(); ++i) {
+    if (outputs[i].start < outputs[i - 1].end) {
       throw std::invalid_argument(
           "ML Drift dispatch output spans must not overlap another input or output");
     }
-    if (range.write) {
-      output_end = range.end;
-    } else {
-      input_end = std::max(input_end, range.end);
+    if (outputs[i].end > max_out_end) max_out_end = outputs[i].end;
+  }
+  const uintptr_t min_out_start = outputs.front().start;
+  for (const auto &binding : bindings) {
+    if (binding.write || binding.bytes == 0) continue;
+    const auto start = reinterpret_cast<uintptr_t>(binding.data);
+    const auto end = start + binding.bytes;
+    if (end <= min_out_start || start >= max_out_end) continue;
+    const auto it = std::upper_bound(
+        outputs.begin(), outputs.end(), start,
+        [](uintptr_t value, const Interval &interval) {
+          return value < interval.start;
+        });
+    if (it != outputs.begin() && std::prev(it)->end > start) {
+      throw std::invalid_argument(
+          "ML Drift dispatch output spans must not overlap another input or output");
+    }
+    if (it != outputs.end() && it->start < end) {
+      throw std::invalid_argument(
+          "ML Drift dispatch output spans must not overlap another input or output");
     }
   }
 }

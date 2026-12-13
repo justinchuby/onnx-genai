@@ -185,18 +185,8 @@ math_factory!(TanFactory, MathOp::Tan);
 impl UnaryMathKernel {
     fn execute_f32(&self, inputs: &[TensorView], outputs: &mut [TensorMut]) -> Result<()> {
         let name = self.op.name();
-        let x = to_dense_f32_widen(name, &inputs[0])?;
         let op = self.op;
-        // Vectorised on AVX2+FMA; falls back to `MathOp::apply`'s exact scalar
-        // form otherwise. See `kernels::simd_activations`.
-        //
-        // Every arm resolves the operation *before* the element loop. The
-        // catch-all deliberately re-binds `op` so `apply`'s 24-arm `match` is
-        // still per-element there — but only for the libm-backed transcendentals
-        // where a call dominates the dispatch anyway. The ops that are one or
-        // two instructions get their own arm, because for those the per-element
-        // `match` was the entire cost (`Neg` measured 0.049x of ORT).
-        simd_activations::write_mapped!(name, &mut outputs[0], &x, |x, y| match op {
+        let run_slice = |x: &[f32], y: &mut [f32]| match op {
             MathOp::Sigmoid => simd_activations::sigmoid_f32_slice(x, y),
             MathOp::Exp => simd_activations::exp_f32_slice(x, y),
             MathOp::Neg => simd_activations::neg_f32_slice(x, y),
@@ -213,11 +203,46 @@ impl UnaryMathKernel {
                     *o = op.apply(v);
                 }
             }
-        })
+        };
+        // Zero-copy fast path for contiguous aligned non-aliasing Float32 tensors.
+        let inp = &inputs[0];
+        let out = &mut outputs[0];
+        if inp.dtype == DataType::Float32
+            && out.dtype == DataType::Float32
+            && inp.shape == out.shape
+            && inp.strides == out.strides
+            && onnx_runtime_ir::is_dense(inp.shape, inp.strides)
+            && inp.device.is_host_accessible()
+            && out.device.is_host_accessible()
+            && inp.data_ptr::<f32>().is_aligned()
+            && out.data_ptr_mut::<f32>().is_aligned()
+        {
+            let n = out.numel();
+            let bytes = n.saturating_mul(std::mem::size_of::<f32>());
+            let in_start = inp.data_ptr::<f32>() as usize;
+            let in_end = in_start.saturating_add(bytes);
+            let out_start = out.data_ptr_mut::<f32>() as usize;
+            let out_end = out_start.saturating_add(bytes);
+            if !(out_start < in_end && in_start < out_end) {
+                inp.validate()?;
+                out.validate()?;
+                // SAFETY: validated contiguous aligned non-aliasing Float32 slices of length n.
+                let x = unsafe { std::slice::from_raw_parts(inp.data_ptr::<f32>(), n) };
+                let y = unsafe { std::slice::from_raw_parts_mut(out.data_ptr_mut::<f32>(), n) };
+                run_slice(x, y);
+                return Ok(());
+            }
+        }
+        let x = to_dense_f32_widen(name, &inputs[0])?;
+        simd_activations::write_mapped!(name, &mut outputs[0], &x, |x, y| run_slice(x, y))
     }
 }
 
 impl Kernel for UnaryMathKernel {
+    fn uses_workspace(&self) -> bool {
+        false
+    }
+
     fn execute(&self, inputs: &[TensorView], outputs: &mut [TensorMut]) -> Result<()> {
         check_arity(self.op.name(), inputs, outputs, 1, 1, 1)?;
         if let Some(opset) = self.opset

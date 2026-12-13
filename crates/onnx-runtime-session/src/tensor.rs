@@ -386,6 +386,9 @@ pub struct Tensor {
     /// crate (the Python binding) — this crate only stores and drops it, so it
     /// stays free of DLPack ABI knowledge.
     import_guard: Option<Box<dyn core::any::Any + Send + Sync>>,
+    /// True only when `import_guard` exclusively owns a writable host-accessible
+    /// allocation adopted via `HostTensorAllocator::adopt_plugin_output`.
+    writable_guard: bool,
     retained_host_owner: Option<PersistentInputBacking>,
 }
 
@@ -1706,14 +1709,16 @@ impl HostTensorAllocator {
                 layout.alignment,
             )
         };
-        Ok(Tensor::from_borrowed_parts_with_guard(
+        let mut tensor = Tensor::from_borrowed_parts_with_guard(
             Arc::clone(&self.allocator),
             dtype,
             shape,
             layout,
             buffer,
             Box::new((allocation, funding)),
-        ))
+        );
+        tensor.writable_guard = true;
+        Ok(tensor)
     }
 
     /// Copy a fixed Host cache into page-aligned, registered storage suitable
@@ -1800,6 +1805,7 @@ impl HostTensorAllocator {
             storage: TensorStorage::Raw(Some(view)),
             allocator: Arc::clone(&self.allocator),
             import_guard: None,
+            writable_guard: false,
             retained_host_owner: Some(owner),
         }))
     }
@@ -2065,7 +2071,9 @@ impl Tensor {
     /// Borrow the bytes of an exclusively owned numeric Host allocation.
     pub fn unique_host_bytes_mut(&mut self) -> Result<&mut [u8]> {
         self.require_host_cache_completion()?;
-        if !self.device.is_host_accessible() || self.import_guard.is_some() {
+        if !self.device.is_host_accessible()
+            || (self.import_guard.is_some() && !self.writable_guard)
+        {
             return Err(SessionError::Internal("mutable host backing requires a uniquely owned host allocation without foreign import guards".into()));
         }
         let expected = checked_expected_bytes(self.dtype, &self.shape).ok_or_else(|| {
@@ -2079,7 +2087,9 @@ impl Tensor {
                 "mutable numeric host backing requires raw tensor storage".into(),
             )
         })?;
-        if (buffer.is_borrowed() && self.retained_host_owner.is_none()) || buffer.len() < expected {
+        if (buffer.is_borrowed() && self.retained_host_owner.is_none() && !self.writable_guard)
+            || buffer.len() < expected
+        {
             return Err(SessionError::Internal(
                 "mutable host backing cannot borrow foreign memory or exceed owned capacity".into(),
             ));
@@ -2187,6 +2197,7 @@ impl Tensor {
             storage: TensorStorage::Raw(Some(buffer)),
             allocator,
             import_guard: None,
+            writable_guard: false,
             retained_host_owner: None,
         }
     }
@@ -2241,6 +2252,7 @@ impl Tensor {
             storage: TensorStorage::Strings(Arc::new(values)),
             allocator,
             import_guard: None,
+            writable_guard: false,
             retained_host_owner: None,
         })
     }
@@ -2326,6 +2338,7 @@ impl Tensor {
             storage: TensorStorage::Raw(Some(buffer)),
             allocator,
             import_guard: Some(guard),
+            writable_guard: false,
             retained_host_owner: None,
         }
     }
@@ -2386,6 +2399,7 @@ impl Tensor {
                 storage: TensorStorage::Strings(Arc::clone(values)),
                 allocator: Arc::clone(&self.allocator),
                 import_guard: None,
+                writable_guard: false,
                 retained_host_owner: None,
             });
         }

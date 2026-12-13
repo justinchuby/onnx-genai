@@ -976,6 +976,10 @@ impl AttentionKernel {
 }
 
 impl Kernel for AttentionKernel {
+    fn uses_workspace(&self) -> bool {
+        self.storage.is_some()
+    }
+
     fn workspace_requirement(
         &self,
         inputs: &[TensorMetadata<'_>],

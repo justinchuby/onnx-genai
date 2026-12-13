@@ -104,7 +104,7 @@ struct HostArenaStorage {
     scratch_input_shapes: Vec<Vec<usize>>,
     scratch_input_infos: Vec<InInfo>,
     scratch_output_shapes: Vec<Vec<usize>>,
-    scratch_output_strides: Vec<Vec<i64>>,
+    scratch_output_strides: Vec<SmallVec<[i64; 6]>>,
     scratch_materialized_inputs: Vec<Option<(Vec<u8>, Vec<i64>)>>,
     scratch_external_bindings: ExternalBindings<'static>,
     scratch_resolved_shapes: FastMap<ValueId, Vec<usize>>,
