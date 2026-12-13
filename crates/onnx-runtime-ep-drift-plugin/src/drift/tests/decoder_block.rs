@@ -8964,7 +8964,7 @@ fn metal_v5_swish_followed_by_mul_compiles_and_matches() -> anyhow::Result<()> {
 #[test]
 #[ignore = "requires the primitive Drift Metal backend"]
 fn metal_v5_split_k_flash_decode_matches_reference() -> anyhow::Result<()> {
-    use onnx_runtime_ir::{Attribute, DataType, Node, NodeId, static_shape};
+    use onnx_runtime_ir::{DataType, Node, NodeId, static_shape};
 
     let device = metal_device()?;
     let (heads, kv_heads, keys, dim) = (4usize, 2usize, 512usize, 64usize);
