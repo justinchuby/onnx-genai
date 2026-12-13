@@ -338,6 +338,105 @@ pub struct MatMulNBitsKernel {
     dense_weights: Arc<WeightCache<NBitsDenseKey>>,
     weight_memory: DerivedWeightMemory,
     native_packs: Arc<NativePackCaches>,
+    shared_pack_registry: Arc<SharedNBitsPackRegistry>,
+    /// Retains the registry entry while this kernel is alive so sibling
+    /// sessions/workers sharing `CpuMemoryResources` can upgrade its `Weak`.
+    shared_pack_entry: Option<Arc<SharedNBitsEntry>>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+struct NBitsPackIdentity {
+    packed_ptr: usize,
+    packed_bytes: usize,
+    scales_ptr: usize,
+    scales_bytes: usize,
+    scales_dtype: DataType,
+    zp_ptr: usize,
+    zp_bytes: usize,
+    zp_dtype: DataType,
+    g_idx_ptr: usize,
+    g_idx_bytes: usize,
+    g_idx_dtype: DataType,
+    k: usize,
+    n: usize,
+    bits: usize,
+    block_size: usize,
+    accuracy_level: i64,
+    round_affine_weights: bool,
+    dense_byte_limit: usize,
+}
+
+struct SharedNBitsEntry {
+    caches: Arc<NativePackCaches>,
+    dense_weights: Arc<WeightCache<NBitsDenseKey>>,
+    packed_owner: onnx_runtime_ep_api::ImmutableConstantOwner,
+    scales_owner: onnx_runtime_ep_api::ImmutableConstantOwner,
+    zp_owner: Option<onnx_runtime_ep_api::ImmutableConstantOwner>,
+    g_idx_owner: Option<onnx_runtime_ep_api::ImmutableConstantOwner>,
+}
+
+impl SharedNBitsEntry {
+    fn matches_owners(
+        &self,
+        packed: &onnx_runtime_ep_api::ImmutableConstantOwner,
+        scales: &onnx_runtime_ep_api::ImmutableConstantOwner,
+        zp: Option<&onnx_runtime_ep_api::ImmutableConstantOwner>,
+        g_idx: Option<&onnx_runtime_ep_api::ImmutableConstantOwner>,
+    ) -> bool {
+        let opt_match = |a: Option<&onnx_runtime_ep_api::ImmutableConstantOwner>,
+                         b: Option<&onnx_runtime_ep_api::ImmutableConstantOwner>| match (a, b) {
+            (None, None) => true,
+            (Some(a), Some(b)) => a.matches(b),
+            _ => false,
+        };
+        self.packed_owner.matches(packed)
+            && self.scales_owner.matches(scales)
+            && opt_match(self.zp_owner.as_ref(), zp)
+            && opt_match(self.g_idx_owner.as_ref(), g_idx)
+    }
+}
+
+/// Process-local weak index sharing immutable `MatMulNBits` derived packs
+/// across sessions and parallel CPU workers that share one [`CpuMemoryResources`]
+/// derived-weight authority and immutable initializer backing.
+///
+/// Storing only `Weak` pointers plus [`ImmutableConstantOwner`] weak proofs
+/// guarantees that:
+/// 1. When all kernels for a weight drop, the entry expires and every governed
+///    byte returns to `DerivedWeightMemory`.
+/// 2. Lookup succeeds only when the exact same `Arc`-owned initializer store
+///    is still alive at those addresses, ruling out ABA pointer reuse.
+#[derive(Default)]
+pub(crate) struct SharedNBitsPackRegistry {
+    entries: std::sync::Mutex<
+        std::collections::HashMap<NBitsPackIdentity, std::sync::Weak<SharedNBitsEntry>>,
+    >,
+}
+
+impl SharedNBitsPackRegistry {
+    fn get_or_insert(
+        &self,
+        key: NBitsPackIdentity,
+        packed_owner: &onnx_runtime_ep_api::ImmutableConstantOwner,
+        scales_owner: &onnx_runtime_ep_api::ImmutableConstantOwner,
+        zp_owner: Option<&onnx_runtime_ep_api::ImmutableConstantOwner>,
+        g_idx_owner: Option<&onnx_runtime_ep_api::ImmutableConstantOwner>,
+        create: impl FnOnce() -> SharedNBitsEntry,
+    ) -> Arc<SharedNBitsEntry> {
+        let mut entries = self
+            .entries
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(existing) = entries.get(&key).and_then(std::sync::Weak::upgrade)
+            && existing.matches_owners(packed_owner, scales_owner, zp_owner, g_idx_owner)
+        {
+            return existing;
+        }
+        entries.retain(|_, weak| weak.strong_count() > 0);
+        let entry = Arc::new(create());
+        entries.insert(key, Arc::downgrade(&entry));
+        entry
+    }
 }
 
 /// One node's native layout slots and cold-fill gate. Shape variants share
@@ -376,12 +475,12 @@ struct NBitsWeightParameters {
     bits: usize,
     block_size: usize,
     accuracy_level: i64,
+    round_affine_weights: bool,
     constant_inputs: [bool; 5],
     dense_byte_limit: usize,
 }
 struct SharedNBitsWeightState {
     caches: Arc<NativePackCaches>,
-
     dense_weights: Arc<WeightCache<NBitsDenseKey>>,
     memory: DerivedWeightMemory,
     parameters: NBitsWeightParameters,
@@ -1030,6 +1129,8 @@ impl KernelFactory for MatMulNBitsFactory {
             )),
             weight_memory: self.resources.weight_memory().clone(),
             native_packs: Arc::new(NativePackCaches::new(self.resources.weight_memory())),
+            shared_pack_registry: Arc::clone(self.resources.nbits_pack_registry()),
+            shared_pack_entry: None,
         }))
     }
 }
@@ -1041,11 +1142,99 @@ impl Kernel for MatMulNBitsKernel {
         }
     }
 
+    fn prepare_constant_inputs(
+        &mut self,
+        constants: &[Option<onnx_runtime_ep_api::KernelConstantInput<'_>>],
+        _provider: &dyn onnx_runtime_ep_api::ExecutionProvider,
+    ) -> Result<()> {
+        if !self.constant_inputs[1] || !self.constant_inputs[2] {
+            return Ok(());
+        }
+        let (Some(packed), Some(scales)) = (
+            constants.get(1).and_then(Option::as_ref),
+            constants.get(2).and_then(Option::as_ref),
+        ) else {
+            return Ok(());
+        };
+        if packed.bytes.is_empty() || scales.bytes.is_empty() {
+            return Ok(());
+        }
+        // Only enroll constants certified by a live `Arc`-owned immutable
+        // backing (e.g. a session's `WeightStore`). Bare borrowed slices stay
+        // on the per-kernel cache path so address reuse cannot cause ABA hits.
+        let (Some(packed_owner), Some(scales_owner)) = (
+            packed.immutable_owner.as_ref().filter(|o| o.is_alive()),
+            scales.immutable_owner.as_ref().filter(|o| o.is_alive()),
+        ) else {
+            return Ok(());
+        };
+        let zp = constants.get(3).and_then(Option::as_ref);
+        if zp.is_some() && !self.constant_inputs[3] {
+            return Ok(());
+        }
+        let zp_owner = match zp {
+            Some(z) => match z.immutable_owner.as_ref().filter(|o| o.is_alive()) {
+                Some(owner) => Some(owner),
+                None => return Ok(()),
+            },
+            None => None,
+        };
+        let g_idx = constants.get(4).and_then(Option::as_ref);
+        if g_idx.is_some() && !self.constant_inputs[4] {
+            return Ok(());
+        }
+        let g_idx_owner = match g_idx {
+            Some(g) => match g.immutable_owner.as_ref().filter(|o| o.is_alive()) {
+                Some(owner) => Some(owner),
+                None => return Ok(()),
+            },
+            None => None,
+        };
+        let identity = NBitsPackIdentity {
+            packed_ptr: packed.bytes.as_ptr() as usize,
+            packed_bytes: packed.bytes.len(),
+            scales_ptr: scales.bytes.as_ptr() as usize,
+            scales_bytes: scales.bytes.len(),
+            scales_dtype: scales.dtype,
+            zp_ptr: zp.map_or(0, |z| z.bytes.as_ptr() as usize),
+            zp_bytes: zp.map_or(0, |z| z.bytes.len()),
+            zp_dtype: zp.map_or(DataType::Undefined, |z| z.dtype),
+            g_idx_ptr: g_idx.map_or(0, |g| g.bytes.as_ptr() as usize),
+            g_idx_bytes: g_idx.map_or(0, |g| g.bytes.len()),
+            g_idx_dtype: g_idx.map_or(DataType::Undefined, |g| g.dtype),
+            k: self.k,
+            n: self.n,
+            bits: self.bits,
+            block_size: self.block_size,
+            accuracy_level: self.accuracy_level,
+            round_affine_weights: self.round_affine_weights,
+            dense_byte_limit: self.dense_weights.byte_limit(),
+        };
+        let entry = self.shared_pack_registry.get_or_insert(
+            identity,
+            packed_owner,
+            scales_owner,
+            zp_owner,
+            g_idx_owner,
+            || SharedNBitsEntry {
+                caches: Arc::clone(&self.native_packs),
+                dense_weights: Arc::clone(&self.dense_weights),
+                packed_owner: packed_owner.clone(),
+                scales_owner: scales_owner.clone(),
+                zp_owner: zp_owner.cloned(),
+                g_idx_owner: g_idx_owner.cloned(),
+            },
+        );
+        self.native_packs = Arc::clone(&entry.caches);
+        self.dense_weights = Arc::clone(&entry.dense_weights);
+        self.shared_pack_entry = Some(entry);
+        Ok(())
+    }
+
     fn shareable_constant_state(&self) -> Option<Arc<dyn std::any::Any + Send + Sync>> {
         let parameters = self.shareable_weight_parameters()?;
         Some(Arc::new(SharedNBitsWeightState {
             caches: self.native_packs.clone(),
-
             dense_weights: self.dense_weights.clone(),
             memory: self.weight_memory.clone(),
             parameters,
@@ -1068,8 +1257,8 @@ impl Kernel for MatMulNBitsKernel {
             ));
         }
         self.native_packs = shared.caches.clone();
-
         self.dense_weights = shared.dense_weights.clone();
+        self.shared_pack_entry = None;
         Ok(true)
     }
 
@@ -1851,6 +2040,7 @@ impl MatMulNBitsKernel {
             bits: self.bits,
             block_size: self.block_size,
             accuracy_level: self.accuracy_level,
+            round_affine_weights: self.round_affine_weights,
             constant_inputs: self.constant_inputs,
             dense_byte_limit: self.dense_weights.byte_limit(),
         })
@@ -12124,7 +12314,191 @@ mod tests {
             dense_weights: Arc::new(WeightCache::default()),
             weight_memory: DerivedWeightMemory::default(),
             native_packs: Arc::new(NativePackCaches::new(&DerivedWeightMemory::default())),
+            shared_pack_registry: Arc::new(SharedNBitsPackRegistry::default()),
+            shared_pack_entry: None,
         }
+    }
+
+    #[test]
+    fn shared_nbits_pack_registry_shares_packs_across_ep_instances_and_releases_on_drop() {
+        use onnx_runtime_ep_api::{
+            ExecutionProvider, ImmutableConstantOwner, KernelConstantInput,
+        };
+        use onnx_runtime_ir::{Attribute, DataType, Node, NodeId};
+        use onnx_runtime_memory_api::Tier;
+        use onnx_runtime_memory_governor::{HolderId, LeaseLedger, LedgerGovernor, MemoryGovernor};
+
+        let governor = LedgerGovernor::new(LeaseLedger::new(0, 16 * 1024 * 1024, 0));
+        let derived =
+            DerivedWeightMemory::governed(&governor, HolderId::new(19)).expect("derived memory");
+        let primary_resources = crate::CpuMemoryResources::new(
+            derived,
+            crate::CpuWeightCacheLimits {
+                dense_bytes: 4 * 1024 * 1024,
+                expert_bytes: 0,
+            },
+        )
+        .expect("primary resources");
+        let worker_resources = primary_resources.clone_derived_weight_caches();
+
+        let ep_a = crate::CpuExecutionProvider::with_resources(primary_resources)
+            .expect("primary CPU EP");
+        let ep_b = crate::CpuExecutionProvider::with_resources(worker_resources)
+            .expect("worker CPU EP");
+
+        let (k, n, block_size) = (128usize, 32usize, 32usize);
+        let blocks = k.div_ceil(block_size);
+        let weights: Vec<f32> = (0..n * k)
+            .map(|i| ((i * 19 % 47) as f32 - 23.0) / 12.0)
+            .collect();
+        let a_vals: Vec<f32> = (0..k)
+            .map(|i| ((i * 17 % 43) as f32 - 21.0) / 13.0)
+            .collect();
+        let (packed, scales_f32, zps, _) = quantize(&weights, n, k, block_size, true);
+        // Use Float16 scales so even AVX2-without-VNNI hosts build a governed
+        // derived pack rather than borrowing raw f32 wire scales directly.
+        let scales_f16: Vec<u16> = scales_f32
+            .iter()
+            .map(|&v| half::f16::from_f32(v).to_bits())
+            .collect();
+        let scales_bytes: Vec<u8> = scales_f16
+            .iter()
+            .flat_map(|bits| bits.to_le_bytes())
+            .collect();
+        let backing_owner = Arc::new(());
+        let owner = ImmutableConstantOwner::from_arc(&backing_owner);
+        let b = Owned::u8(&[n, blocks, block_size / 2], &packed);
+        let scales_t = Owned::f16(&[n, blocks], &scales_f32);
+        let zp_t = Owned::u8(&[n, blocks.div_ceil(2)], zps.as_ref().unwrap());
+        let a_t = Owned::f32(&[1, k], &a_vals);
+
+        let mut node = Node::new(NodeId(0), "MatMulNBits", vec![], vec![]);
+        node.domain = "com.microsoft".to_string();
+        node.attributes.insert("K".into(), Attribute::Int(k as i64));
+        node.attributes.insert("N".into(), Attribute::Int(n as i64));
+        node.attributes.insert("bits".into(), Attribute::Int(4));
+        node.attributes
+            .insert("block_size".into(), Attribute::Int(block_size as i64));
+        node.attributes
+            .insert("accuracy_level".into(), Attribute::Int(4));
+        let in_shapes = [
+            vec![1, k],
+            vec![n, blocks, block_size / 2],
+            vec![n, blocks],
+            vec![n, blocks.div_ceil(2)],
+        ];
+        let mut kernel_a = ep_a
+            .get_kernel(&node, &in_shapes, 1)
+            .expect("create kernel A");
+        let mut kernel_b = ep_b
+            .get_kernel(&node, &in_shapes, 1)
+            .expect("create kernel B");
+
+        let constants = [
+            None,
+            Some(KernelConstantInput {
+                dtype: DataType::Uint8,
+                shape: &[n, blocks, block_size / 2],
+                bytes: &packed,
+                immutable_owner: Some(owner.clone()),
+            }),
+            Some(KernelConstantInput {
+                dtype: DataType::Float16,
+                shape: &[n, blocks],
+                bytes: &scales_bytes,
+                immutable_owner: Some(owner.clone()),
+            }),
+            Some(KernelConstantInput {
+                dtype: DataType::Uint8,
+                shape: &[n, blocks.div_ceil(2)],
+                bytes: zps.as_ref().unwrap(),
+                immutable_owner: Some(owner),
+            }),
+        ];
+        kernel_a.set_constant_inputs(&[false, true, true, true]);
+        kernel_b.set_constant_inputs(&[false, true, true, true]);
+        kernel_a.prepare_constant_inputs(&constants, &ep_a).unwrap();
+        kernel_b.prepare_constant_inputs(&constants, &ep_b).unwrap();
+
+        let mut y_a = Owned::zeros_f32(&[1, n]);
+        let mut y_b = Owned::zeros_f32(&[1, n]);
+        let views = [a_t.view(), b.view(), scales_t.view(), zp_t.view()];
+        kernel_a
+            .execute_prepared(&views, &mut [y_a.view_mut()])
+            .unwrap();
+        let after_a = governor.used(Tier::Host);
+        assert!(
+            after_a > 0,
+            "first worker must populate governed packed weight cache"
+        );
+
+        // Second EP instance executes the same constant weight and must reuse
+        // the first worker's packed cache with zero additional derived-weight bytes.
+        kernel_b
+            .execute_prepared(&views, &mut [y_b.view_mut()])
+            .unwrap();
+        let after_b = governor.used(Tier::Host);
+        assert_eq!(
+            after_b, after_a,
+            "sibling worker must share packed weights instead of doubling Host usage"
+        );
+        assert_eq!(y_a.to_f32(), y_b.to_f32());
+
+        // Negative control (ABA guard): a kernel prepared with bare borrowed
+        // slices (`immutable_owner: None`) must NOT enroll in or reuse the
+        // shared registry, keeping its own per-kernel pack cache.
+        let mut kernel_borrowed = ep_b
+            .get_kernel(&node, &in_shapes, 1)
+            .expect("create borrowed kernel");
+        let borrowed_constants = [
+            None,
+            Some(KernelConstantInput {
+                dtype: DataType::Uint8,
+                shape: &[n, blocks, block_size / 2],
+                bytes: &packed,
+                immutable_owner: None,
+            }),
+            Some(KernelConstantInput {
+                dtype: DataType::Float16,
+                shape: &[n, blocks],
+                bytes: &scales_bytes,
+                immutable_owner: None,
+            }),
+            Some(KernelConstantInput {
+                dtype: DataType::Uint8,
+                shape: &[n, blocks.div_ceil(2)],
+                bytes: zps.as_ref().unwrap(),
+                immutable_owner: None,
+            }),
+        ];
+        kernel_borrowed.set_constant_inputs(&[false, true, true, true]);
+        kernel_borrowed
+            .prepare_constant_inputs(&borrowed_constants, &ep_b)
+            .unwrap();
+        let mut y_borrowed = Owned::zeros_f32(&[1, n]);
+        kernel_borrowed
+            .execute_prepared(&views, &mut [y_borrowed.view_mut()])
+            .unwrap();
+        assert_eq!(
+            governor.used(Tier::Host),
+            after_a * 2,
+            "bare borrowed constant inputs must stay isolated from the shared pack registry"
+        );
+        drop(kernel_borrowed);
+        assert_eq!(governor.used(Tier::Host), after_a);
+
+        // Dropping only the first kernel keeps the shared pack alive for the second.
+        drop(kernel_a);
+        assert_eq!(governor.used(Tier::Host), after_a);
+
+        // Dropping the last kernel releases every governed derived-weight byte.
+        drop(kernel_b);
+        assert_eq!(
+            governor.used(Tier::Host),
+            0,
+            "dropping all kernels must expire Weak registry entries and release every grant"
+        );
+        drop(backing_owner);
     }
 
     /// [`test_kernel`] with `bits = 8`, for tests that need to call a

@@ -2987,6 +2987,13 @@ impl NativeDecodeSession {
         self.rewind_inner(target_len)
     }
 
+    pub(crate) fn bound_model_source(&self) -> crate::native_model_source::NativeModelSource {
+        crate::native_model_source::NativeModelSource::BoundGraph {
+            graph: Box::new(self.session.graph().clone()),
+            weights: Arc::clone(self.session.initializer_store()),
+        }
+    }
+
     pub fn reset(&mut self) -> anyhow::Result<()> {
         anyhow::ensure!(
             !self.has_resident_plan() || self.current_len == 0,

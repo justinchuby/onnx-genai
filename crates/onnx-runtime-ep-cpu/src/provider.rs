@@ -2036,6 +2036,7 @@ mod tests {
                 dtype: onnx_runtime_ir::DataType::Float32,
                 shape: &[1],
                 bytes: &bytes,
+                immutable_owner: None,
             }),
         ];
         for (domain, opset, expected) in [

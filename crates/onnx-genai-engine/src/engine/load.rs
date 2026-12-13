@@ -22,6 +22,8 @@ fn session_options_with_load_limits(limits: onnx_runtime_loader::OnnxLoadLimits)
 struct NativeLoadAuthority<'a> {
     provider: Option<&'a SharedMemoryAuthorityProvider>,
     domain: &'a DeviceCompatibilityDomain,
+    shared_cpu_derived_weights: Option<&'a onnx_runtime_ep_cpu::CpuMemoryResources>,
+    shared_decoder_source: Option<crate::native_model_source::NativeModelSource>,
 }
 
 /// Typed refusal for an ORT session-worker configuration the loaded engine
@@ -75,6 +77,10 @@ pub struct NativeCpuEngineWorkerFactory {
     path: std::path::PathBuf,
     config: EngineConfig,
     authorities: SharedMemoryAuthorityProvider,
+    #[cfg(feature = "native-backend")]
+    shared_cpu_derived_weights: onnx_runtime_ep_cpu::CpuMemoryResources,
+    #[cfg(feature = "native-backend")]
+    shared_decoder_source: Option<crate::native_model_source::NativeModelSource>,
 }
 
 #[derive(PartialEq, Eq)]
@@ -88,10 +94,16 @@ enum NativeCpuWorkerProfile {
 impl NativeCpuEngineWorkerFactory {
     pub fn build_worker(&self) -> anyhow::Result<Engine> {
         let engine = match &self.prepared {
-            Some(prepared) => Engine::from_prepared_with_memory_authority_provider(
+            Some(prepared) => Engine::from_prepared_impl(
                 Arc::clone(prepared),
                 self.config.clone(),
-                Arc::clone(&self.authorities),
+                SessionOptions::default(),
+                false,
+                Some(Arc::clone(&self.authorities)),
+                #[cfg(feature = "native-backend")]
+                Some(&self.shared_cpu_derived_weights),
+                #[cfg(feature = "native-backend")]
+                self.shared_decoder_source.clone(),
             ),
             None => Engine::from_dir_with_memory_authority_provider(
                 &self.path,
@@ -183,6 +195,22 @@ impl Engine {
         // because an environment override changed during startup.
         config.decode_backend = EngineDecodeBackend::Native;
         config.native_device = Some(crate::NativeDecodeDevice::Cpu);
+        // Share the already-loaded ordinary ONNX `(graph, Arc<WeightStore>)`
+        // across sibling CPU workers so they reuse the same immutable
+        // initializer addresses and share derived `MatMulNBits` packs.
+        #[cfg(feature = "native-backend")]
+        let shared_decoder_source = if config.startup_lora.is_empty()
+            && self
+                ._prepared_model
+                .as_ref()
+                .is_some_and(|p| !p.is_imported() && p.hosted_workflow().is_none())
+        {
+            self.native_session
+                .as_ref()
+                .map(crate::native_decode::NativeDecodeSession::bound_model_source)
+        } else {
+            None
+        };
         Ok(NativeCpuEngineWorkerFactory {
             profile,
             prepared: self._prepared_model.clone(),
@@ -190,6 +218,13 @@ impl Engine {
             path,
             config,
             authorities,
+            #[cfg(feature = "native-backend")]
+            shared_cpu_derived_weights: self
+                .governor
+                .cpu_memory_resources(onnx_runtime_ep_cpu::CpuCacheRetention::default())
+                .clone_derived_weight_caches(),
+            #[cfg(feature = "native-backend")]
+            shared_decoder_source,
         })
     }
 }
@@ -702,6 +737,10 @@ impl Engine {
                 session_options,
                 programmatic,
                 provider,
+                #[cfg(feature = "native-backend")]
+                None,
+                #[cfg(feature = "native-backend")]
+                None,
             );
         }
         if !Self::decode_core_covers_declared_workflow(
@@ -803,7 +842,17 @@ impl Engine {
         prepared: Arc<PreparedModel>,
         config: EngineConfig,
     ) -> anyhow::Result<Self> {
-        Self::from_prepared_impl(prepared, config, SessionOptions::default(), false, None)
+        Self::from_prepared_impl(
+            prepared,
+            config,
+            SessionOptions::default(),
+            false,
+            None,
+            #[cfg(feature = "native-backend")]
+            None,
+            #[cfg(feature = "native-backend")]
+            None,
+        )
     }
 
     pub fn from_prepared_with_memory_authority_provider(
@@ -817,6 +866,10 @@ impl Engine {
             SessionOptions::default(),
             false,
             Some(provider),
+            #[cfg(feature = "native-backend")]
+            None,
+            #[cfg(feature = "native-backend")]
+            None,
         )
     }
 
@@ -845,15 +898,24 @@ impl Engine {
             session_options,
             session_options_are_programmatic,
             authority_provider,
+            #[cfg(feature = "native-backend")]
+            None,
+            #[cfg(feature = "native-backend")]
+            None,
         )
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn from_prepared_impl(
         prepared: Arc<PreparedModel>,
         config: EngineConfig,
         session_options: SessionOptions,
         session_options_are_programmatic: bool,
         authority_provider: Option<SharedMemoryAuthorityProvider>,
+        #[cfg(feature = "native-backend")]
+        shared_cpu_derived_weights: Option<&onnx_runtime_ep_cpu::CpuMemoryResources>,
+        #[cfg(feature = "native-backend")]
+        shared_decoder_source: Option<crate::native_model_source::NativeModelSource>,
     ) -> anyhow::Result<Self> {
         let config = admit_native_only_device_backend(config)?;
         prepared.validate_authority(&config, authority_provider.as_ref())?;
@@ -966,6 +1028,10 @@ impl Engine {
                 session_options,
                 session_options_are_programmatic,
                 authority_provider,
+                #[cfg(feature = "native-backend")]
+                shared_cpu_derived_weights,
+                #[cfg(feature = "native-backend")]
+                shared_decoder_source,
             )
         };
         match result {
@@ -992,12 +1058,17 @@ impl Engine {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn from_prepared_inner(
         prepared: Arc<PreparedModel>,
         mut config: EngineConfig,
         mut session_options: SessionOptions,
         session_options_are_programmatic: bool,
         authority_provider: Option<SharedMemoryAuthorityProvider>,
+        #[cfg(feature = "native-backend")]
+        shared_cpu_derived_weights: Option<&onnx_runtime_ep_cpu::CpuMemoryResources>,
+        #[cfg(feature = "native-backend")]
+        shared_decoder_source: Option<crate::native_model_source::NativeModelSource>,
     ) -> anyhow::Result<Self> {
         session_options.onnx_load_limits = config.onnx_load_limits;
         let model_directory = prepared.model_directory().clone();
@@ -1087,6 +1158,8 @@ impl Engine {
                     NativeLoadAuthority {
                         provider: authority_provider.as_ref(),
                         domain: &domain,
+                        shared_cpu_derived_weights,
+                        shared_decoder_source,
                     },
                     &prepared,
                 );
@@ -1452,6 +1525,8 @@ impl Engine {
         let NativeLoadAuthority {
             provider: authority_provider,
             domain: authority_domain,
+            shared_cpu_derived_weights,
+            shared_decoder_source,
         } = authority;
         anyhow::ensure!(
             !matches!(config.speculative_mode, SpeculativeMode::DraftModel)
@@ -1894,7 +1969,7 @@ impl Engine {
         );
         let governor = Arc::new({
             let _span = onnx_genai_ort::prof_span!("engine.resource_governor");
-            EngineResourceGovernor::new_with_authority_and_reservation(
+            EngineResourceGovernor::new_with_shared_cpu_derived_weights(
                 config.limits.clone(),
                 config.allow_runtime_override,
                 governor_kv_config,
@@ -1904,6 +1979,7 @@ impl Engine {
                 authority_provider,
                 Some(authority_domain),
                 host_planning,
+                shared_cpu_derived_weights,
             )
             .context("initialize Native Resource Governor/process admission; release Host owners or increase the configured memory budget")?
         });
@@ -1986,8 +2062,9 @@ impl Engine {
         };
         let native_session = {
             let _span = onnx_genai_ort::prof_span!("engine.native_session_load");
+            let decoder_source = shared_decoder_source.unwrap_or_else(|| prepared.native_source());
             crate::native_decode::NativeDecodeSession::load_with_resources(
-                prepared.native_source(),
+                decoder_source,
                 native_device.clone(),
                 crate::native_decode::NativeDecodeLoadOptions {
                     onnx_load_limits: &config.onnx_load_limits,
