@@ -30,7 +30,10 @@ impl std::fmt::Debug for PluginSessionOptions {
         // Generic provider options may contain credentials; never print values.
         f.debug_struct("PluginSessionOptions")
             .field("keys", &self.entries.keys().collect::<Vec<_>>())
-            .field("pre_factory_keys", &self.pre_factory.keys().collect::<Vec<_>>())
+            .field(
+                "pre_factory_keys",
+                &self.pre_factory.keys().collect::<Vec<_>>(),
+            )
             .finish()
     }
 }
@@ -191,7 +194,10 @@ mod tests {
         assert!(!strict.entries.contains_key(STAGED_DEVICE_PARTITIONS));
         let staged = supplied.with_staged_marker(true);
         assert_eq!(
-            staged.entries.get(STAGED_DEVICE_PARTITIONS).map(CString::as_c_str),
+            staged
+                .entries
+                .get(STAGED_DEVICE_PARTITIONS)
+                .map(CString::as_c_str),
             Some(c"1")
         );
     }

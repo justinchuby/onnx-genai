@@ -2775,6 +2775,7 @@ dependencies = [
  "onnx-genai-metadata",
  "onnx-genai-minijinja",
  "onnx-genai-minijinja-contrib",
+ "onnx-genai-preprocess",
  "onnx-runtime-ep-cpu",
  "onnx-runtime-ir",
  "onnx-runtime-loader",

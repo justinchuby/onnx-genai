@@ -353,14 +353,14 @@ fn module_foreign_input_refuses_before_coarse_node_limit_then_native_retry() {
         .input("foreign", DataType::Float32, vec![2.into(), 2.into()])
         .unwrap();
     let mut task = GraphBuilder::new(Limits {
-        max_nodes: 2,
+        max_nodes: 1,
         max_inline_bytes: 0,
     });
     let input = task
         .input("input", DataType::Float32, vec![2.into(), 2.into()])
         .unwrap();
-    // All public nn entries must reject a foreign origin before loading a
-    // parameter, adding a transpose, or consuming this two-node allowance.
+    // All public nn entries must reject a foreign origin without registering
+    // a parameter or consuming the retry's one-node allowance.
     for error in [
         modules
             .linear
@@ -392,7 +392,7 @@ fn module_foreign_input_refuses_before_coarse_node_limit_then_native_retry() {
     let output = linear.forward(&mut task.ops(), input).unwrap();
     task.output("linear", &output).unwrap();
     let graph = task.finish().unwrap();
-    assert_eq!(graph.num_nodes(), 2, "only healthy transpose and MatMul");
+    assert_eq!(graph.num_nodes(), 1, "only the retry's Gemm");
     assert_eq!(graph.initializers.len(), 1, "only healthy source parameter");
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("parameters.safetensors");
@@ -417,7 +417,7 @@ fn module_foreign_input_refuses_before_coarse_node_limit_then_native_retry() {
 fn unpacked_parameter_geometry_refuses_before_registration_then_native_retry() {
     let fixture = Fixture::new(DataType::Float32);
     let mut task = GraphBuilder::new(Limits {
-        max_nodes: 2,
+        max_nodes: 1,
         max_inline_bytes: 0,
     });
     let input = task
@@ -439,12 +439,12 @@ fn unpacked_parameter_geometry_refuses_before_registration_then_native_retry() {
     assert!(RmsNorm::new(bad_scale.clone(), 0.00001, DataType::Float32).is_err());
     assert!(LayerNorm::new(bad_scale, None, 0.00001, DataType::Float32).is_err());
     // Same source key now realizes with its correct descriptor, without a
-    // rejected initializer or operation consuming the two-node bound.
+    // rejected initializer or operation consuming the one-node bound.
     let linear = Linear::new(fixture.parameter("up"), None, DataType::Float32).unwrap();
     let output = linear.forward(&mut task.ops(), input).unwrap();
     task.output("linear", &output).unwrap();
     let graph = task.finish().unwrap();
-    assert_eq!(graph.num_nodes(), 2, "only healthy transpose and MatMul");
+    assert_eq!(graph.num_nodes(), 1, "only the retry's Gemm");
     assert_eq!(graph.initializers.len(), 1, "only healthy source parameter");
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("parameters.safetensors");

@@ -3,10 +3,14 @@
 use super::*;
 
 /// Explicit Native-only profiles cannot be silently ignored by ORT.
-pub(crate) fn admit_native_only_device_backend(config: EngineConfig) -> anyhow::Result<EngineConfig> {
+pub(crate) fn admit_native_only_device_backend(
+    config: EngineConfig,
+) -> anyhow::Result<EngineConfig> {
     let profile = match config.native_device {
         Some(crate::NativeDecodeDevice::HybridExperts { .. }) => "hybrid expert offloading",
-        Some(crate::NativeDecodeDevice::TrustedDevicePlugin(_)) => "trusted Device plugin execution",
+        Some(crate::NativeDecodeDevice::TrustedDevicePlugin(_)) => {
+            "trusted Device plugin execution"
+        }
         _ => return Ok(config),
     };
     anyhow::ensure!(

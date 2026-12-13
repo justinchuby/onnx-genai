@@ -15,6 +15,10 @@ pub struct WindowInputs {
     pub past_key: Value,
 }
 impl SlidingWindowMask {
+    pub fn width(&self) -> usize {
+        self.width as usize
+    }
+
     /// Width includes the current token. Full attention is represented by no
     /// module, never by a zero-width or unbounded fabricated attribute.
     pub fn new(width: usize) -> Result<Self> {
@@ -27,6 +31,26 @@ impl SlidingWindowMask {
                 )
             })?;
         Ok(Self { width })
+    }
+
+    /// Retain the newest window after attention has consumed the whole chunk.
+    /// Trimming before attention would discard keys needed by earlier queries.
+    pub fn retain_cache(&self, op: &mut OpBuilder<'_>, cache: &Value) -> Result<Value> {
+        if op.type_info(cache)?.map(|info| info.rank()) != Some(4) {
+            return Err(MobiusError::InvalidArgument(
+                "local cache retention requires rank 4 [B,H,S,D]; supply the canonical Attention present key or value".into(),
+            ));
+        }
+        op.onnx(
+            "Slice",
+            &[
+                cache.into(),
+                Input::Ints(&[-self.width]),
+                Input::Ints(&[i64::MAX]),
+                Input::Ints(&[2]),
+            ],
+            &[],
+        )
     }
 }
 impl Module for SlidingWindowMask {

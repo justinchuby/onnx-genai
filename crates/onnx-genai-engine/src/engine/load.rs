@@ -22,6 +22,8 @@ fn session_options_with_load_limits(limits: onnx_runtime_loader::OnnxLoadLimits)
 struct NativeLoadAuthority<'a> {
     provider: Option<&'a SharedMemoryAuthorityProvider>,
     domain: &'a DeviceCompatibilityDomain,
+    shared_cpu_derived_weights: Option<&'a onnx_runtime_ep_cpu::CpuMemoryResources>,
+    shared_decoder_source: Option<crate::native_model_source::NativeModelSource>,
 }
 
 /// Typed refusal for an ORT session-worker configuration the loaded engine
@@ -75,6 +77,10 @@ pub struct NativeCpuEngineWorkerFactory {
     path: std::path::PathBuf,
     config: EngineConfig,
     authorities: SharedMemoryAuthorityProvider,
+    #[cfg(feature = "native-backend")]
+    shared_cpu_derived_weights: onnx_runtime_ep_cpu::CpuMemoryResources,
+    #[cfg(feature = "native-backend")]
+    shared_decoder_source: Option<crate::native_model_source::NativeModelSource>,
 }
 
 #[derive(PartialEq, Eq)]
@@ -82,16 +88,24 @@ enum NativeCpuWorkerProfile {
     #[cfg(feature = "native-backend")]
     Decoder,
     #[cfg(feature = "native-backend")]
+    PreparedPair([u8; 32]),
+    #[cfg(feature = "native-backend")]
     PortableWorkflow([u8; 32]),
 }
 
 impl NativeCpuEngineWorkerFactory {
     pub fn build_worker(&self) -> anyhow::Result<Engine> {
         let engine = match &self.prepared {
-            Some(prepared) => Engine::from_prepared_with_memory_authority_provider(
+            Some(prepared) => Engine::from_prepared_impl(
                 Arc::clone(prepared),
                 self.config.clone(),
-                Arc::clone(&self.authorities),
+                SessionOptions::default(),
+                false,
+                Some(Arc::clone(&self.authorities)),
+                #[cfg(feature = "native-backend")]
+                Some(&self.shared_cpu_derived_weights),
+                #[cfg(feature = "native-backend")]
+                self.shared_decoder_source.clone(),
             ),
             None => Engine::from_dir_with_memory_authority_provider(
                 &self.path,
@@ -102,7 +116,7 @@ impl NativeCpuEngineWorkerFactory {
         .context("load an independently owned Native CPU worker from its shared prepared source")?;
         anyhow::ensure!(
             engine.native_cpu_worker_profile()? == self.profile,
-            "Native CPU worker loaded a different execution profile or portable workflow package identity; restore the original immutable model sources before starting parallel serving"
+            "Native CPU worker loaded a different execution profile, prepared source identity or portable workflow package identity; restore the original immutable model sources before starting parallel serving"
         );
         let actual = engine.startup_source_fingerprint()?;
         anyhow::ensure!(
@@ -127,27 +141,32 @@ impl Engine {
 
     fn native_cpu_worker_profile(&self) -> anyhow::Result<NativeCpuWorkerProfile> {
         #[cfg(feature = "native-backend")]
+        if let Some((imported, workflow)) = self
+            ._prepared_model
+            .as_ref()
+            .and_then(|prepared| prepared.import())
+            .and_then(|imported| {
+                imported
+                    .paired_workflow
+                    .as_ref()
+                    .map(|workflow| (imported, workflow))
+            })
+        {
+            anyhow::ensure!(
+                self.decode_backend == EngineDecodeBackend::Native
+                    && imported.device == crate::NativeDecodeDevice::Cpu
+                    && (!workflow.uses_hosted_decoder() || self.holds_decode_core())
+                    && self.workflow.native_component_run_count().is_some(),
+                "parallel prepared GGUF owners require their sealed Native CPU component sessions; reload the same admitted paired source with CPU execution"
+            );
+            return Ok(NativeCpuWorkerProfile::PreparedPair(imported.identity));
+        }
+        #[cfg(feature = "native-backend")]
         if !self.holds_decode_core() {
             return self
                 .workflow_file_identity()
                 .map(NativeCpuWorkerProfile::PortableWorkflow)
                 .context("parallel interpreted Native workers require a portable Native CPU workflow; enable exact workflow state files or use --parallel 1");
-        }
-        #[cfg(feature = "native-backend")]
-        if let Some(imported) = self
-            ._prepared_model
-            .as_ref()
-            .and_then(|prepared| prepared.import())
-            && imported.paired_workflow.is_some()
-        {
-            anyhow::ensure!(
-                self.decode_backend == EngineDecodeBackend::Native
-                    && imported.device == crate::NativeDecodeDevice::Cpu
-                    && self.holds_decode_core()
-                    && self.workflow.native_component_run_count().is_some(),
-                "parallel prepared image owners require their sealed Native CPU component sessions; reload the same admitted paired source with CPU execution"
-            );
-            return Ok(NativeCpuWorkerProfile::Decoder);
         }
         anyhow::ensure!(
             self.decode_backend == EngineDecodeBackend::Native && self.holds_decode_core(),
@@ -183,6 +202,22 @@ impl Engine {
         // because an environment override changed during startup.
         config.decode_backend = EngineDecodeBackend::Native;
         config.native_device = Some(crate::NativeDecodeDevice::Cpu);
+        // Share the already-loaded ordinary ONNX `(graph, Arc<WeightStore>)`
+        // across sibling CPU workers so they reuse the same immutable
+        // initializer addresses and share derived `MatMulNBits` packs.
+        #[cfg(feature = "native-backend")]
+        let shared_decoder_source = if config.startup_lora.is_empty()
+            && self
+                ._prepared_model
+                .as_ref()
+                .is_some_and(|p| !p.is_imported() && p.hosted_workflow().is_none())
+        {
+            self.native_session
+                .as_ref()
+                .map(crate::native_decode::NativeDecodeSession::bound_model_source)
+        } else {
+            None
+        };
         Ok(NativeCpuEngineWorkerFactory {
             profile,
             prepared: self._prepared_model.clone(),
@@ -190,6 +225,13 @@ impl Engine {
             path,
             config,
             authorities,
+            #[cfg(feature = "native-backend")]
+            shared_cpu_derived_weights: self
+                .governor
+                .cpu_memory_resources(onnx_runtime_ep_cpu::CpuCacheRetention::default())
+                .clone_derived_weight_caches(),
+            #[cfg(feature = "native-backend")]
+            shared_decoder_source,
         })
     }
 }
@@ -676,6 +718,11 @@ impl Engine {
         programmatic: bool,
         provider: Option<SharedMemoryAuthorityProvider>,
     ) -> anyhow::Result<Self> {
+        anyhow::ensure!(
+            !model_dir.is_dir() || !config.gguf_import.has_source_configs(),
+            "model directory {} has no GGUF source configuration consumer; remove --hf-config/--gguf-source-config or select an original GGUF instead of an authored package",
+            model_dir.display()
+        );
         let config = admit_startup_lora_backend(admit_native_only_device_backend(config)?)?;
         let selection = package_selection_from_session_options(
             &session_options,
@@ -702,6 +749,10 @@ impl Engine {
                 session_options,
                 programmatic,
                 provider,
+                #[cfg(feature = "native-backend")]
+                None,
+                #[cfg(feature = "native-backend")]
+                None,
             );
         }
         if !Self::decode_core_covers_declared_workflow(
@@ -803,7 +854,17 @@ impl Engine {
         prepared: Arc<PreparedModel>,
         config: EngineConfig,
     ) -> anyhow::Result<Self> {
-        Self::from_prepared_impl(prepared, config, SessionOptions::default(), false, None)
+        Self::from_prepared_impl(
+            prepared,
+            config,
+            SessionOptions::default(),
+            false,
+            None,
+            #[cfg(feature = "native-backend")]
+            None,
+            #[cfg(feature = "native-backend")]
+            None,
+        )
     }
 
     pub fn from_prepared_with_memory_authority_provider(
@@ -817,6 +878,10 @@ impl Engine {
             SessionOptions::default(),
             false,
             Some(provider),
+            #[cfg(feature = "native-backend")]
+            None,
+            #[cfg(feature = "native-backend")]
+            None,
         )
     }
 
@@ -845,15 +910,26 @@ impl Engine {
             session_options,
             session_options_are_programmatic,
             authority_provider,
+            #[cfg(feature = "native-backend")]
+            None,
+            #[cfg(feature = "native-backend")]
+            None,
         )
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn from_prepared_impl(
         prepared: Arc<PreparedModel>,
         config: EngineConfig,
         session_options: SessionOptions,
         session_options_are_programmatic: bool,
         authority_provider: Option<SharedMemoryAuthorityProvider>,
+        #[cfg(feature = "native-backend")] shared_cpu_derived_weights: Option<
+            &onnx_runtime_ep_cpu::CpuMemoryResources,
+        >,
+        #[cfg(feature = "native-backend")] shared_decoder_source: Option<
+            crate::native_model_source::NativeModelSource,
+        >,
     ) -> anyhow::Result<Self> {
         let config = admit_native_only_device_backend(config)?;
         prepared.validate_authority(&config, authority_provider.as_ref())?;
@@ -909,6 +985,30 @@ impl Engine {
             (config, shared_kv)
         };
         prepared.checkpoint(crate::ModelLoadPhase::LoadSession)?;
+        #[cfg(feature = "native-backend")]
+        if let Some((imported, product)) = prepared.import().and_then(|imported| {
+            imported
+                .paired_workflow
+                .as_ref()
+                .filter(|product| !product.uses_hosted_decoder())
+                .map(|product| (imported, product))
+        }) {
+            let (workflow, governor) = crate::pipeline::WorkflowRuntime::interpreted_prepared(
+                product,
+                &config,
+                imported.device.clone(),
+                authority_provider.as_ref(),
+                imported.planning.clone(),
+            )?;
+            let mut engine = Self::from_workflow(workflow, governor, config.context_limit)?;
+            #[cfg(feature = "workflow-test-support")]
+            {
+                engine.workflow_selection_test_gate = config.workflow_selection_test_gate;
+            }
+            engine._prepared_model = Some(Arc::clone(&prepared));
+            prepared.checkpoint(crate::ModelLoadPhase::PublishModel)?;
+            return Ok(engine);
+        }
         let selection = package_selection_from_session_options(
             &session_options,
             config.package_variant.as_deref(),
@@ -966,6 +1066,10 @@ impl Engine {
                 session_options,
                 session_options_are_programmatic,
                 authority_provider,
+                #[cfg(feature = "native-backend")]
+                shared_cpu_derived_weights,
+                #[cfg(feature = "native-backend")]
+                shared_decoder_source,
             )
         };
         match result {
@@ -992,12 +1096,19 @@ impl Engine {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn from_prepared_inner(
         prepared: Arc<PreparedModel>,
         mut config: EngineConfig,
         mut session_options: SessionOptions,
         session_options_are_programmatic: bool,
         authority_provider: Option<SharedMemoryAuthorityProvider>,
+        #[cfg(feature = "native-backend")] shared_cpu_derived_weights: Option<
+            &onnx_runtime_ep_cpu::CpuMemoryResources,
+        >,
+        #[cfg(feature = "native-backend")] shared_decoder_source: Option<
+            crate::native_model_source::NativeModelSource,
+        >,
     ) -> anyhow::Result<Self> {
         session_options.onnx_load_limits = config.onnx_load_limits;
         let model_directory = prepared.model_directory().clone();
@@ -1087,6 +1198,8 @@ impl Engine {
                     NativeLoadAuthority {
                         provider: authority_provider.as_ref(),
                         domain: &domain,
+                        shared_cpu_derived_weights,
+                        shared_decoder_source,
                     },
                     &prepared,
                 );
@@ -1452,6 +1565,8 @@ impl Engine {
         let NativeLoadAuthority {
             provider: authority_provider,
             domain: authority_domain,
+            shared_cpu_derived_weights,
+            shared_decoder_source,
         } = authority;
         anyhow::ensure!(
             !matches!(config.speculative_mode, SpeculativeMode::DraftModel)
@@ -1738,15 +1853,7 @@ impl Engine {
         // Apple also by `MatMul`). We ask the CPU EP to predict its bytes from
         // the same graph and fold them into the resident total, so the single
         // admission verdict below governs it alongside the other two.
-        let retained_bytes = |graph: &onnx_runtime_ir::Graph| {
-            onnx_runtime_ep_cpu::planned_nbits_retained_bytes(graph)
-                .saturating_add(onnx_runtime_ep_cpu::weight_transpose_cache_predicted_bytes(
-                    graph,
-                ))
-                .saturating_add(onnx_runtime_ep_cpu::matmul_dense_cache_predicted_bytes(
-                    graph,
-                ))
-        };
+        let retained_bytes = cpu_weight_cache_predicted_bytes;
         let mut resident_f32_cache_bytes = if native_cuda_load {
             0
         } else if let Some(planning) = &cpu_planning {
@@ -1894,7 +2001,7 @@ impl Engine {
         );
         let governor = Arc::new({
             let _span = onnx_genai_ort::prof_span!("engine.resource_governor");
-            EngineResourceGovernor::new_with_authority_and_reservation(
+            EngineResourceGovernor::new_with_shared_cpu_derived_weights(
                 config.limits.clone(),
                 config.allow_runtime_override,
                 governor_kv_config,
@@ -1904,6 +2011,7 @@ impl Engine {
                 authority_provider,
                 Some(authority_domain),
                 host_planning,
+                shared_cpu_derived_weights,
             )
             .context("initialize Native Resource Governor/process admission; release Host owners or increase the configured memory budget")?
         });
@@ -1986,8 +2094,9 @@ impl Engine {
         };
         let native_session = {
             let _span = onnx_genai_ort::prof_span!("engine.native_session_load");
+            let decoder_source = shared_decoder_source.unwrap_or_else(|| prepared.native_source());
             crate::native_decode::NativeDecodeSession::load_with_resources(
-                prepared.native_source(),
+                decoder_source,
                 native_device.clone(),
                 crate::native_decode::NativeDecodeLoadOptions {
                     onnx_load_limits: &config.onnx_load_limits,

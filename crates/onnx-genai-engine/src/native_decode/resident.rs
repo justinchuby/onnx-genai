@@ -193,11 +193,13 @@ impl NativeDecodeSession {
         candidate: &mut ResidentCandidate,
         pending: &[TokenId],
     ) -> anyhow::Result<LogitsRow> {
-        let plan = self
+        if let Some(growth) = self
             .resident_plan
             .as_ref()
-            .context("missing trusted Device decoder plan; reload the model")?;
-        if let Some(growth) = &plan.growth {
+            .context("missing trusted Device decoder plan; reload the model")?
+            .growth
+            .as_ref()
+        {
             let end = self.current_len.checked_add(pending.len()).context(
                 "trusted Device decoder suffix overflows its position; shorten the conversation",
             )?;
@@ -214,10 +216,6 @@ impl NativeDecodeSession {
                 "trusted Device recurrent owners and decoder cursor disagree at position {}; reload the decoder",
                 self.current_len
             );
-            let extents = plan
-                .growth
-                .as_ref()
-                .map(|growth| growth.invocation(self.current_len, next));
             self.check_fixed_attention_context(self.current_len, 1)?;
             let mut tensors = self.prepare_cpu_step_inputs(
                 std::slice::from_ref(token),
@@ -231,6 +229,14 @@ impl NativeDecodeSession {
                     tensors.push((name.clone(), self.make_empty_past(name)?));
                 }
             }
+            let plan = self
+                .resident_plan
+                .as_ref()
+                .context("missing trusted Device decoder plan; reload the model")?;
+            let extents = plan
+                .growth
+                .as_ref()
+                .map(|growth| growth.invocation(self.current_len, next));
             let bindings = plan.inputs.iter().map(|(port, slot)| {
                 let host = || tensors.iter().find(|(name, _)| name == port)
                     .with_context(|| format!("trusted Device decoder input '{port}' has no Host value; check decoder I/O metadata"))
@@ -243,9 +249,12 @@ impl NativeDecodeSession {
                 }
             }).collect::<anyhow::Result<Vec<_>>>()?;
             let bytes = candidate.step(plan, &bindings, extents.as_ref())?;
+            let logits_shape = plan.logits_shape.clone();
+            drop(bindings);
+            self.reclaim_cpu_step_inputs(tensors);
             let tensor = self.session.host_tensor_allocator()?.from_raw(
                 DataType::Float32,
-                plan.logits_shape.clone(),
+                logits_shape,
                 &bytes,
             )?;
             logits = LogitsBatch::from_host_rows(tensor::extract_logits(&tensor)?).pop();

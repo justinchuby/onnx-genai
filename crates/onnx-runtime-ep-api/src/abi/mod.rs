@@ -92,10 +92,6 @@ pub struct OrtGraphView<'view, 'graph> {
 }
 
 /// Disjoint-set forest used to fuse supported nodes into convex partitions.
-///
-/// Union is deterministic (union by size, lowest index wins ties) so capability
-/// claims stay stable across runs, and `find` avoids path compression so the
-/// structure can be shared behind `&self` and cheaply cloned for trial merges.
 #[derive(Clone)]
 struct UnionFind {
     parent: Vec<usize>,
@@ -117,8 +113,17 @@ impl UnionFind {
         node
     }
 
+    fn find_mut(&mut self, mut node: usize) -> usize {
+        while self.parent[node] != node {
+            let grand = self.parent[self.parent[node]];
+            self.parent[node] = grand;
+            node = grand;
+        }
+        node
+    }
+
     fn union(&mut self, a: usize, b: usize) {
-        let (root_a, root_b) = (self.find(a), self.find(b));
+        let (root_a, root_b) = (self.find_mut(a), self.find_mut(b));
         if root_a == root_b {
             return;
         }
@@ -129,8 +134,238 @@ impl UnionFind {
         } else {
             (root_b, root_a)
         };
+        self.union_into(root, child);
+    }
+
+    fn union_into(&mut self, root: usize, child: usize) {
+        debug_assert_eq!(self.parent[root], root);
+        debug_assert_eq!(self.parent[child], child);
+        debug_assert_ne!(root, child);
         self.parent[child] = root;
         self.size[root] += self.size[child];
+    }
+}
+
+/// Incremental condensed DAG with a dynamic topological order over active
+/// partition representatives.
+///
+/// Contracting an existing edge `u -> v` introduces a cycle if and only if
+/// there is another directed path `u -> w -> ... -> v` of length >= 2. Keeping
+/// a valid topological order `pos` lets the check prune every vertex with
+/// `pos[x] >= pos[v]`, and either `out_degree(u) == 1` or `in_degree(v) == 1`
+/// resolves both the cycle check and the topological order update in O(1).
+struct CondensedDag {
+    partitions: UnionFind,
+    out_edges: Vec<HashSet<usize>>,
+    in_edges: Vec<HashSet<usize>>,
+    order: Vec<Option<usize>>,
+    pos: Vec<usize>,
+    visited_stamp: Vec<u32>,
+    stamp: u32,
+    dfs_stack: Vec<usize>,
+    reorder_slots: Vec<usize>,
+    b_nodes: Vec<usize>,
+    f_nodes: Vec<usize>,
+}
+
+impl CondensedDag {
+    fn from_partitions(view: &GraphView<'_>, mut partitions: UnionFind) -> Option<Self> {
+        let count = view.nodes().len();
+        let mut out_edges = vec![HashSet::new(); count];
+        let mut in_edges = vec![HashSet::new(); count];
+        let mut active = vec![false; count];
+        let mut active_count = 0usize;
+
+        for node in view.nodes() {
+            let rep = partitions.find_mut(node.as_usize());
+            if !active[rep] {
+                active[rep] = true;
+                active_count += 1;
+            }
+        }
+        for node in view.nodes() {
+            let from = partitions.find_mut(node.as_usize());
+            for &output in view.node_outputs(node).iter().flatten() {
+                for consumer in view.dependent_nodes(output) {
+                    let to = partitions.find_mut(consumer.as_usize());
+                    if from != to && out_edges[from].insert(to) {
+                        in_edges[to].insert(from);
+                    }
+                }
+            }
+        }
+
+        // One Kahn pass checks acyclicity and initializes the dynamic
+        // topological order.
+        let mut in_degree = vec![0usize; count];
+        let mut ready = Vec::new();
+        for rep in 0..count {
+            if active[rep] {
+                let deg = in_edges[rep].len();
+                in_degree[rep] = deg;
+                if deg == 0 {
+                    ready.push(rep);
+                }
+            }
+        }
+        let mut order = Vec::with_capacity(active_count);
+        let mut pos = vec![0usize; count];
+        while let Some(vertex) = ready.pop() {
+            pos[vertex] = order.len();
+            order.push(Some(vertex));
+            for &child in &out_edges[vertex] {
+                in_degree[child] -= 1;
+                if in_degree[child] == 0 {
+                    ready.push(child);
+                }
+            }
+        }
+        if order.len() != active_count {
+            return None;
+        }
+
+        Some(Self {
+            partitions,
+            out_edges,
+            in_edges,
+            order,
+            pos,
+            visited_stamp: vec![0; count],
+            stamp: 0,
+            dfs_stack: Vec::new(),
+            reorder_slots: Vec::new(),
+            b_nodes: Vec::new(),
+            f_nodes: Vec::new(),
+        })
+    }
+
+    /// Merge the partitions containing `left` and `right` (connected by a
+    /// directed edge `left -> right`) if and only if the merge keeps the
+    /// condensed graph acyclic.
+    fn try_merge(&mut self, left: NodeIndex, right: NodeIndex) -> bool {
+        let u = self.partitions.find_mut(left.as_usize());
+        let v = self.partitions.find_mut(right.as_usize());
+        if u == v {
+            return false;
+        }
+
+        let u_pos = self.pos[u];
+        let v_pos = self.pos[v];
+        debug_assert!(u_pos < v_pos, "condensed edge u -> v violates topo order");
+
+        let deg_u = self.out_edges[u].len() + self.in_edges[u].len();
+        let deg_v = self.out_edges[v].len() + self.in_edges[v].len();
+        let (winner, absorbed) = if deg_u > deg_v || (deg_u == deg_v && u < v) {
+            (u, v)
+        } else {
+            (v, u)
+        };
+
+        if self.out_edges[u].len() == 1 {
+            // `u` has no outgoing edge other than `u -> v`, so no node in
+            // `(u_pos, v_pos)` is reachable from `u`.
+            self.order[u_pos] = None;
+            self.order[v_pos] = Some(winner);
+            self.pos[winner] = v_pos;
+        } else if self.in_edges[v].len() == 1 {
+            // `v` has no incoming edge other than `u -> v`, so no node in
+            // `(u_pos, v_pos)` can reach `v`.
+            self.order[v_pos] = None;
+            self.order[u_pos] = Some(winner);
+            self.pos[winner] = u_pos;
+        } else {
+            self.stamp = self.stamp.wrapping_add(1);
+            if self.stamp == 0 {
+                self.visited_stamp.fill(0);
+                self.stamp = 1;
+            }
+            let stamp = self.stamp;
+            self.dfs_stack.clear();
+            for &w in &self.out_edges[u] {
+                if w != v && self.pos[w] < v_pos && self.visited_stamp[w] != stamp {
+                    self.visited_stamp[w] = stamp;
+                    self.dfs_stack.push(w);
+                }
+            }
+            let has_forward = !self.dfs_stack.is_empty();
+            while let Some(curr) = self.dfs_stack.pop() {
+                for &next in &self.out_edges[curr] {
+                    if next == v {
+                        return false;
+                    }
+                    if self.pos[next] < v_pos && self.visited_stamp[next] != stamp {
+                        self.visited_stamp[next] = stamp;
+                        self.dfs_stack.push(next);
+                    }
+                }
+            }
+            if !has_forward {
+                self.order[u_pos] = None;
+                self.order[v_pos] = Some(winner);
+                self.pos[winner] = v_pos;
+            } else {
+                // Partition active nodes in `(u_pos, v_pos)` into `B` (not
+                // reachable from `u`) and `F` (reachable from `u`), then place
+                // `B, winner, F` into the occupied slots `[u_pos, v_pos)` and
+                // release `v_pos`.
+                self.reorder_slots.clear();
+                self.b_nodes.clear();
+                self.f_nodes.clear();
+                self.reorder_slots.push(u_pos);
+                for slot in (u_pos + 1)..v_pos {
+                    if let Some(node) = self.order[slot] {
+                        self.reorder_slots.push(slot);
+                        if self.visited_stamp[node] == stamp {
+                            self.f_nodes.push(node);
+                        } else {
+                            self.b_nodes.push(node);
+                        }
+                    }
+                }
+                self.order[v_pos] = None;
+                let mut slot_iter = self.reorder_slots.iter().copied();
+                for &node in &self.b_nodes {
+                    let slot = slot_iter.next().expect("slot count matches active nodes");
+                    self.order[slot] = Some(node);
+                    self.pos[node] = slot;
+                }
+                let winner_slot = slot_iter.next().expect("slot count matches active nodes");
+                self.order[winner_slot] = Some(winner);
+                self.pos[winner] = winner_slot;
+                for &node in &self.f_nodes {
+                    let slot = slot_iter.next().expect("slot count matches active nodes");
+                    self.order[slot] = Some(node);
+                    self.pos[node] = slot;
+                }
+                debug_assert!(slot_iter.next().is_none());
+            }
+        }
+
+        // Contract edge `(u, v)` and redirect `absorbed`'s incident edges onto
+        // `winner` (small-to-large).
+        self.out_edges[u].remove(&v);
+        self.in_edges[v].remove(&u);
+        self.partitions.union_into(winner, absorbed);
+
+        let moved_out = std::mem::take(&mut self.out_edges[absorbed]);
+        for succ in moved_out {
+            self.in_edges[succ].remove(&absorbed);
+            if succ != winner && self.out_edges[winner].insert(succ) {
+                self.in_edges[succ].insert(winner);
+            }
+        }
+        let moved_in = std::mem::take(&mut self.in_edges[absorbed]);
+        for pred in moved_in {
+            self.out_edges[pred].remove(&absorbed);
+            if pred != winner && self.in_edges[winner].insert(pred) {
+                self.out_edges[pred].insert(winner);
+            }
+        }
+        true
+    }
+
+    fn into_partitions(self) -> UnionFind {
+        self.partitions
     }
 }
 
@@ -1022,10 +1257,8 @@ impl<'view, 'graph> OrtGraphView<'view, 'graph> {
                 partitions.union(first, node);
             }
         }
-        if !self.condensed_graph_is_acyclic(&partitions) {
-            return None;
-        }
-        let mut grouped = self.group_claimed_nodes(&membership, partitions);
+        let dag = CondensedDag::from_partitions(self.view, partitions)?;
+        let mut grouped = self.group_claimed_nodes_with_dag(&membership, dag);
         for claim in &mut grouped {
             claim.ep_id = ep;
         }
@@ -1036,6 +1269,48 @@ impl<'view, 'graph> OrtGraphView<'view, 'graph> {
         &self,
         membership: &[bool],
         mut partitions: UnionFind,
+    ) -> Vec<SubgraphClaim> {
+        let mut dag: Option<CondensedDag> = None;
+        for node in self.view.nodes() {
+            if !membership[node.as_usize()] {
+                continue;
+            }
+            for &output in self.view.node_outputs(node).iter().flatten() {
+                for neighbor in self.view.dependent_nodes(output) {
+                    if !membership[neighbor.as_usize()] {
+                        continue;
+                    }
+                    let state = match &mut dag {
+                        Some(state) => state,
+                        None => {
+                            if partitions.find_mut(node.as_usize())
+                                == partitions.find_mut(neighbor.as_usize())
+                            {
+                                continue;
+                            }
+                            let Some(built) =
+                                CondensedDag::from_partitions(self.view, partitions.clone())
+                            else {
+                                return Vec::new();
+                            };
+                            dag.insert(built)
+                        }
+                    };
+                    state.try_merge(node, neighbor);
+                }
+            }
+        }
+        let partitions = match dag {
+            Some(dag) => dag.into_partitions(),
+            None => partitions,
+        };
+        self.emit_partition_claims(membership, &partitions)
+    }
+
+    fn group_claimed_nodes_with_dag(
+        &self,
+        membership: &[bool],
+        mut dag: CondensedDag,
     ) -> Vec<SubgraphClaim> {
         // Fuse adjacent supported nodes, but only when the merge keeps the
         // partition convex. Two supported nodes may share a claim only if
@@ -1049,18 +1324,22 @@ impl<'view, 'graph> OrtGraphView<'view, 'graph> {
             }
             for &output in self.view.node_outputs(node).iter().flatten() {
                 for neighbor in self.view.dependent_nodes(output) {
-                    if !membership[neighbor.as_usize()]
-                        || partitions.find(node.as_usize()) == partitions.find(neighbor.as_usize())
-                    {
+                    if !membership[neighbor.as_usize()] {
                         continue;
                     }
-                    if self.merge_preserves_convexity(&partitions, node, neighbor) {
-                        partitions.union(node.as_usize(), neighbor.as_usize());
-                    }
+                    dag.try_merge(node, neighbor);
                 }
             }
         }
+        let partitions = dag.into_partitions();
+        self.emit_partition_claims(membership, &partitions)
+    }
 
+    fn emit_partition_claims(
+        &self,
+        membership: &[bool],
+        partitions: &UnionFind,
+    ) -> Vec<SubgraphClaim> {
         // Emit one claim per partition, ordered by first (topological) node and
         // with deterministic node membership.
         let mut order = Vec::new();
@@ -1086,83 +1365,22 @@ impl<'view, 'graph> OrtGraphView<'view, 'graph> {
             .collect()
     }
 
-    /// Whether fusing the partitions containing `left` and `right` keeps every
-    /// claim convex, i.e. the condensed graph (partition representatives as
-    /// vertices, cross-partition value dependencies as edges) stays acyclic. A
-    /// cycle would mean a directed path leaves the fused claim and returns to
-    /// it, which is unschedulable.
-    fn merge_preserves_convexity(
-        &self,
-        partitions: &UnionFind,
-        left: NodeIndex,
-        right: NodeIndex,
-    ) -> bool {
-        let mut trial = partitions.clone();
-        trial.union(left.as_usize(), right.as_usize());
-        self.condensed_graph_is_acyclic(&trial)
-    }
-
-    /// Kahn's algorithm over the condensed graph whose vertices are the current
-    /// partition representatives and whose edges follow the original graph's
-    /// value dependencies across partitions.
-    fn condensed_graph_is_acyclic(&self, partitions: &UnionFind) -> bool {
-        let mut edges: HashSet<(usize, usize)> = HashSet::new();
-        let mut successors: HashMap<usize, Vec<usize>> = HashMap::new();
-        let mut in_degree: HashMap<usize, usize> = HashMap::new();
-
-        for node in self.view.nodes() {
-            in_degree
-                .entry(partitions.find(node.as_usize()))
-                .or_insert(0);
-        }
-        for node in self.view.nodes() {
-            let from = partitions.find(node.as_usize());
-            for &output in self.view.node_outputs(node).iter().flatten() {
-                for consumer in self.view.dependent_nodes(output) {
-                    let to = partitions.find(consumer.as_usize());
-                    if from != to && edges.insert((from, to)) {
-                        successors.entry(from).or_default().push(to);
-                        *in_degree.entry(to).or_insert(0) += 1;
-                    }
-                }
-            }
-        }
-
-        let mut ready: Vec<usize> = in_degree
-            .iter()
-            .filter(|&(_, &degree)| degree == 0)
-            .map(|(&vertex, _)| vertex)
-            .collect();
-        let mut resolved = 0usize;
-        while let Some(vertex) = ready.pop() {
-            resolved += 1;
-            if let Some(children) = successors.get(&vertex) {
-                for &child in children {
-                    let degree = in_degree.get_mut(&child).expect("edge target is a vertex");
-                    *degree -= 1;
-                    if *degree == 0 {
-                        ready.push(child);
-                    }
-                }
-            }
-        }
-        resolved == in_degree.len()
-    }
-
     fn claim_for_component(&self, nodes: &[NodeIndex]) -> SubgraphClaim {
         let mut membership = vec![false; self.view.nodes().len()];
         for &node in nodes {
             membership[node.as_usize()] = true;
         }
         let mut inputs = Vec::<ValueIndex>::new();
+        let mut seen_inputs = HashSet::<ValueIndex>::new();
         let mut outputs = Vec::<ValueIndex>::new();
+        let mut seen_outputs = HashSet::<ValueIndex>::new();
         for &node in nodes {
             for input in self.view.node_dependencies(node) {
                 if self
                     .view
                     .producer(input)
                     .is_none_or(|producer| !membership[producer.as_usize()])
-                    && !inputs.contains(&input)
+                    && seen_inputs.insert(input)
                 {
                     inputs.push(input);
                 }
@@ -1173,7 +1391,7 @@ impl<'view, 'graph> OrtGraphView<'view, 'graph> {
                     .dependent_nodes(output)
                     .any(|user| !membership[user.as_usize()]);
                 if (crosses_partition || self.view.value(output).is_graph_output)
-                    && !outputs.contains(&output)
+                    && seen_outputs.insert(output)
                 {
                     outputs.push(output);
                 }
@@ -1229,5 +1447,230 @@ impl<'view, 'graph> OrtGraphView<'view, 'graph> {
         };
         check_status(&library.path, "OrtEp.GetCapability", status)?;
         Ok(support.into_claims(graph, EpId(0)))
+    }
+}
+
+#[cfg(test)]
+mod convex_partition_tests {
+    use super::*;
+    use onnx_runtime_ir::{DataType, Dim, Graph, GraphView, GraphViewCache, Node, NodeId, ValueId};
+
+    /// Reference O(A*(N+E)) convex partitioning oracle using full Kahn's
+    /// algorithm on every trial merge.
+    fn reference_kahn_partitions(
+        view: &GraphView<'_>,
+        membership: &[bool],
+        mut partitions: UnionFind,
+    ) -> Option<Vec<Vec<NodeId>>> {
+        let is_acyclic = |uf: &UnionFind| -> bool {
+            let mut edges: HashSet<(usize, usize)> = HashSet::new();
+            let mut successors: HashMap<usize, Vec<usize>> = HashMap::new();
+            let mut in_degree: HashMap<usize, usize> = HashMap::new();
+            for node in view.nodes() {
+                in_degree.entry(uf.find(node.as_usize())).or_insert(0);
+            }
+            for node in view.nodes() {
+                let from = uf.find(node.as_usize());
+                for &output in view.node_outputs(node).iter().flatten() {
+                    for consumer in view.dependent_nodes(output) {
+                        let to = uf.find(consumer.as_usize());
+                        if from != to && edges.insert((from, to)) {
+                            successors.entry(from).or_default().push(to);
+                            *in_degree.entry(to).or_insert(0) += 1;
+                        }
+                    }
+                }
+            }
+            let mut ready: Vec<usize> = in_degree
+                .iter()
+                .filter(|&(_, &deg)| deg == 0)
+                .map(|(&v, _)| v)
+                .collect();
+            let mut resolved = 0usize;
+            while let Some(v) = ready.pop() {
+                resolved += 1;
+                if let Some(children) = successors.get(&v) {
+                    for &c in children {
+                        let d = in_degree.get_mut(&c).unwrap();
+                        *d -= 1;
+                        if *d == 0 {
+                            ready.push(c);
+                        }
+                    }
+                }
+            }
+            resolved == in_degree.len()
+        };
+
+        if !is_acyclic(&partitions) {
+            return None;
+        }
+        for node in view.nodes() {
+            if !membership[node.as_usize()] {
+                continue;
+            }
+            for &output in view.node_outputs(node).iter().flatten() {
+                for neighbor in view.dependent_nodes(output) {
+                    if !membership[neighbor.as_usize()]
+                        || partitions.find(node.as_usize()) == partitions.find(neighbor.as_usize())
+                    {
+                        continue;
+                    }
+                    let mut trial = partitions.clone();
+                    trial.union(node.as_usize(), neighbor.as_usize());
+                    if is_acyclic(&trial) {
+                        partitions.union(node.as_usize(), neighbor.as_usize());
+                    }
+                }
+            }
+        }
+
+        let mut order = Vec::new();
+        let mut components: HashMap<usize, Vec<NodeId>> = HashMap::new();
+        for node in view.nodes() {
+            if !membership[node.as_usize()] {
+                continue;
+            }
+            let root = partitions.find(node.as_usize());
+            let component = components.entry(root).or_default();
+            if component.is_empty() {
+                order.push(root);
+            }
+            component.push(view.node_id(node));
+        }
+        Some(
+            order
+                .into_iter()
+                .map(|root| {
+                    let mut c = components.remove(&root).unwrap();
+                    c.sort_unstable();
+                    c
+                })
+                .collect(),
+        )
+    }
+
+    fn build_dag(node_count: usize, edges: &[(usize, usize)]) -> Graph {
+        let mut graph = Graph::new();
+        let root_in = graph.create_named_value("in", DataType::Float32, vec![Dim::Static(1)]);
+        graph.inputs.push(root_in);
+        let mut outputs: Vec<ValueId> = Vec::with_capacity(node_count);
+        for i in 0..node_count {
+            let mut inputs: Vec<Option<ValueId>> = edges
+                .iter()
+                .filter(|&&(_, dst)| dst == i)
+                .map(|&(src, _)| Some(outputs[src]))
+                .collect();
+            if inputs.is_empty() {
+                inputs.push(Some(root_in));
+            }
+            let out =
+                graph.create_named_value(format!("v{i}"), DataType::Float32, vec![Dim::Static(1)]);
+            graph.insert_node(Node::new(NodeId(i as u32), "Add", inputs, vec![out]));
+            outputs.push(out);
+        }
+        if let Some(&last) = outputs.last() {
+            graph.outputs.push(last);
+        }
+        graph
+    }
+
+    #[test]
+    fn incremental_convex_partitioning_matches_kahn_oracle_on_diamond_and_random_dags() {
+        // Explicit diamond: 0 -> 1 (excluded) -> 2, and 0 -> 2.
+        // Merging 0 and 2 must be rejected because 0 -> 1 -> 2 leaves and re-enters.
+        let diamond = build_dag(3, &[(0, 1), (1, 2), (0, 2)]);
+        let cache = GraphViewCache::build(&diamond).unwrap();
+        let view = GraphView::new(&diamond, &cache);
+        let ort_view = OrtGraphView::new(&view);
+        let membership = vec![true, false, true];
+        let actual: Vec<Vec<NodeId>> = ort_view
+            .group_claimed_nodes(&membership, UnionFind::new(3))
+            .into_iter()
+            .map(|c| c.node_ids)
+            .collect();
+        let expected = reference_kahn_partitions(&view, &membership, UnionFind::new(3)).unwrap();
+        assert_eq!(actual, expected);
+        assert_eq!(actual.len(), 2, "0 and 2 must remain in separate claims");
+
+        // Pseudo-random dense DAGs exercising general-case DFS + dynamic
+        // topological-order reordering (`B, winner, F`).
+        let mut state: u64 = 0x5EED_CAFE_1234_5678;
+        let mut next_u64 = || {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            state
+        };
+
+        for trial in 0..40 {
+            let n = 12 + (trial % 18);
+            let mut edges = Vec::new();
+            for src in 0..n {
+                for dst in (src + 1)..n {
+                    if (next_u64() % 5) == 0 {
+                        edges.push((src, dst));
+                    }
+                }
+            }
+            let graph = build_dag(n, &edges);
+            let cache = GraphViewCache::build(&graph).unwrap();
+            let view = GraphView::new(&graph, &cache);
+            let ort_view = OrtGraphView::new(&view);
+            let membership: Vec<bool> = (0..n).map(|_| (next_u64() % 3) != 0).collect();
+
+            let actual: Vec<Vec<NodeId>> = ort_view
+                .group_claimed_nodes(&membership, UnionFind::new(n))
+                .into_iter()
+                .map(|c| c.node_ids)
+                .collect();
+            let expected =
+                reference_kahn_partitions(&view, &membership, UnionFind::new(n)).unwrap();
+            assert_eq!(actual, expected, "mismatch on random DAG trial {trial}");
+        }
+    }
+
+    #[test]
+    fn coalesce_claims_rejects_non_convex_initial_partition() {
+        // 0 -> 1 -> 2: pre-grouping {0, 2} leaves 1 outside and forms a cycle.
+        let chain = build_dag(3, &[(0, 1), (1, 2)]);
+        let cache = GraphViewCache::build(&chain).unwrap();
+        let view = GraphView::new(&chain, &cache);
+        let ort_view = OrtGraphView::new(&view);
+        let nodes: Vec<NodeId> = view.nodes().map(|n| view.node_id(n)).collect();
+        let cyclic_claim = SubgraphClaim {
+            ep_id: EpId(1),
+            node_ids: vec![nodes[0], nodes[2]],
+            input_values: vec![],
+            output_values: vec![],
+            meta_def: None,
+        };
+        assert!(ort_view.coalesce_claims(&[cyclic_claim]).is_none());
+    }
+
+    #[test]
+    fn incremental_convex_partitioning_handles_large_residual_graph() {
+        // 2,000-node residual chain with periodic excluded nodes.
+        let n = 2000;
+        let mut edges = Vec::with_capacity(n * 2);
+        for i in 0..(n - 1) {
+            edges.push((i, i + 1));
+            if i + 4 < n && i % 4 == 0 {
+                edges.push((i, i + 4));
+            }
+        }
+        let graph = build_dag(n, &edges);
+        let cache = GraphViewCache::build(&graph).unwrap();
+        let view = GraphView::new(&graph, &cache);
+        let ort_view = OrtGraphView::new(&view);
+        // Exclude every 20th node so partitions split cleanly around exclusions.
+        let membership: Vec<bool> = (0..n).map(|i| i % 20 != 10).collect();
+        let claims = ort_view.group_claimed_nodes(&membership, UnionFind::new(n));
+        // Every excluded node splits the chain; with skip edges of stride 4
+        // crossing excluded nodes at 10, 30, ..., nodes before and after an
+        // excluded node must stay in separate convex claims.
+        let claimed_count: usize = claims.iter().map(|c| c.node_ids.len()).sum();
+        assert_eq!(claimed_count, membership.iter().filter(|&&m| m).count());
+        assert!(claims.len() >= n / 20);
     }
 }

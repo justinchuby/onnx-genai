@@ -1061,6 +1061,7 @@ impl RebindFixture {
                 dtype: DataType::Float32,
                 shape: &[4],
                 bytes: &self.constants,
+                immutable_owner: None,
             }),
         ];
         let node = self.graph.node(self.node);

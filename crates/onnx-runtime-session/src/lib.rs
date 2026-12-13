@@ -64,8 +64,9 @@ pub use onnx_runtime_loader::{
     EpContextDumpConfig, EpContextPartition, Model as EncoderModel, ModelMetadata,
 };
 pub use plugin_provider::{
-    ExternalDeviceInvocation, PluginExecutionProvider, is_plugin_fused_node, plugin_host_kv_tail_rows,
-    plugin_host_retained_kv_tail_rows, plugin_shape_graph, plugin_supports_host_alias,
+    ExternalDeviceInvocation, PluginExecutionProvider, is_plugin_fused_node,
+    plugin_host_kv_tail_rows, plugin_host_retained_kv_tail_rows, plugin_shape_graph,
+    plugin_supports_host_alias,
 };
 #[cfg(feature = "staged-kv-tail-test-probe")]
 pub use plugin_provider::{

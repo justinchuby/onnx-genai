@@ -103,24 +103,6 @@ pub(crate) trait DeviceSampler: Send {
 /// then a shared-memory tree reduction, so this is also the shared-array width.
 pub(crate) const BLOCK: u32 = 1024;
 
-/// Whether to issue a device-wide `cuCtxSynchronize` before reading the logits.
-/// ORT's built-in CUDA EP synchronizes its compute stream at the end of each
-/// `Run`, so by the time we regain control the logits are already visible and
-/// this wait returns immediately (measured: no per-token cost). It is kept on by
-/// default as a correctness guard against any ORT configuration that leaves the
-/// stream running asynchronously; set `ONNX_GENAI_ARGMAX_CTX_SYNC=0` to drop it.
-fn ctx_sync_enabled() -> bool {
-    // Cached after the first read: this is on the per-token decode hot path, so
-    // re-reading the environment (which allocates a `String`) every call would
-    // add avoidable per-token overhead. The setting is process-static.
-    static CTX_SYNC: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *CTX_SYNC.get_or_init(|| {
-        std::env::var("ONNX_GENAI_ARGMAX_CTX_SYNC")
-            .map(|v| v != "0" && !v.is_empty())
-            .unwrap_or(true)
-    })
-}
-
 /// NVRTC source: three argmax entry points (f16 / bf16 / f32). Each launches
 /// **one block per row** (`blockIdx.x` selects the row) and reduces that row's
 /// `vocab` contiguous elements to the index of its maximum, ignoring NaN and
@@ -453,6 +435,7 @@ __device__ __forceinline__ int blk_count(int v) {
 // logits, so top-p and min-p operate on the renormalized post-top-k
 // distribution rather than on independent thresholds over the full vocabulary.
 __device__ void finish_row(float* w, int vocab, float m,
+                           float divisor, int temp_last,
                            int top_k, float top_p, float min_p, float rng,
                            int* out, int row) {
     int tid = threadIdx.x;
@@ -593,6 +576,38 @@ __device__ void finish_row(float* w, int vocab, float m,
         }
     }
 
+    // ---------- temperature-last (llama.cpp default order) -------------------
+    // When `temp_last != 0`, top-k / top-p / min-p ran on raw logits; now scale
+    // surviving logits by `1 / divisor` before the final categorical softmax.
+    if (temp_last != 0 && divisor != 1.0f) {
+        float lmax = NEG_INF;
+        for (int i = tid; i < vocab; i += BLOCK) {
+            float z = w[i];
+            if (z != NEG_INF) {
+                z /= divisor;
+                w[i] = z;
+                if (z > lmax) lmax = z;
+            }
+        }
+        m = blk_max(lmax);
+        if (m == NEG_INF) { if (tid == 0) out[row] = 0; return; }
+        if (m == POS_INF) {
+            __shared__ int smin_t[BLOCK];
+            int lidx = 0x7fffffff;
+            for (int i = tid; i < vocab; i += BLOCK) {
+                if (w[i] == POS_INF && i < lidx) lidx = i;
+            }
+            smin_t[tid] = lidx;
+            __syncthreads();
+            for (int off = BLOCK >> 1; off > 0; off >>= 1) {
+                if (tid < off && smin_t[tid + off] < smin_t[tid]) smin_t[tid] = smin_t[tid + off];
+                __syncthreads();
+            }
+            if (tid == 0) out[row] = (smin_t[0] == 0x7fffffff) ? 0 : smin_t[0];
+            return;
+        }
+    }
+
     // ---------- final: fresh softmax over survivors + inverse-CDF draw --------
     // Mirrors host `sample_categorical` over the masked logits: recompute the
     // softmax weights, then walk in index order returning the first token whose
@@ -630,7 +645,7 @@ __device__ void finish_row(float* w, int vocab, float m,
 
 extern "C" __global__ void sample_f16(const unsigned short* x, int rows, int vocab,
                                        float* work, float temperature, int top_k,
-                                       float top_p, float min_p, float rng, int* out) {
+                                       float top_p, float min_p, float rng, int temp_last, int* out) {
     int row = blockIdx.x;
     if (row >= rows) return;
     const unsigned short* r = x + (size_t)row * (size_t)vocab;
@@ -640,16 +655,21 @@ extern "C" __global__ void sample_f16(const unsigned short* x, int rows, int voc
     float lmax = NEG_INF;
     for (int i = threadIdx.x; i < vocab; i += BLOCK) {
         float v = h2f(r[i]);
-        if (v == v) { v /= divisor; w[i] = v; if (v > lmax) lmax = v; }
-        else { w[i] = NEG_INF; }
+        if (v == v) {
+            if (temp_last == 0) v /= divisor;
+            w[i] = v;
+            if (v > lmax) lmax = v;
+        } else {
+            w[i] = NEG_INF;
+        }
     }
     float m = blk_max(lmax);
-    finish_row(w, vocab, m, top_k, top_p, min_p, rng, out, row);
+    finish_row(w, vocab, m, divisor, temp_last, top_k, top_p, min_p, rng, out, row);
 }
 
 extern "C" __global__ void sample_bf16(const unsigned short* x, int rows, int vocab,
                                         float* work, float temperature, int top_k,
-                                        float top_p, float min_p, float rng, int* out) {
+                                        float top_p, float min_p, float rng, int temp_last, int* out) {
     int row = blockIdx.x;
     if (row >= rows) return;
     const unsigned short* r = x + (size_t)row * (size_t)vocab;
@@ -659,16 +679,21 @@ extern "C" __global__ void sample_bf16(const unsigned short* x, int rows, int vo
     float lmax = NEG_INF;
     for (int i = threadIdx.x; i < vocab; i += BLOCK) {
         float v = bf2f(r[i]);
-        if (v == v) { v /= divisor; w[i] = v; if (v > lmax) lmax = v; }
-        else { w[i] = NEG_INF; }
+        if (v == v) {
+            if (temp_last == 0) v /= divisor;
+            w[i] = v;
+            if (v > lmax) lmax = v;
+        } else {
+            w[i] = NEG_INF;
+        }
     }
     float m = blk_max(lmax);
-    finish_row(w, vocab, m, top_k, top_p, min_p, rng, out, row);
+    finish_row(w, vocab, m, divisor, temp_last, top_k, top_p, min_p, rng, out, row);
 }
 
 extern "C" __global__ void sample_f32(const float* x, int rows, int vocab,
                                        float* work, float temperature, int top_k,
-                                       float top_p, float min_p, float rng, int* out) {
+                                       float top_p, float min_p, float rng, int temp_last, int* out) {
     int row = blockIdx.x;
     if (row >= rows) return;
     const float* r = x + (size_t)row * (size_t)vocab;
@@ -678,11 +703,16 @@ extern "C" __global__ void sample_f32(const float* x, int rows, int vocab,
     float lmax = NEG_INF;
     for (int i = threadIdx.x; i < vocab; i += BLOCK) {
         float v = r[i];
-        if (v == v) { v /= divisor; w[i] = v; if (v > lmax) lmax = v; }
-        else { w[i] = NEG_INF; }
+        if (v == v) {
+            if (temp_last == 0) v /= divisor;
+            w[i] = v;
+            if (v > lmax) lmax = v;
+        } else {
+            w[i] = NEG_INF;
+        }
     }
     float m = blk_max(lmax);
-    finish_row(w, vocab, m, top_k, top_p, min_p, rng, out, row);
+    finish_row(w, vocab, m, divisor, temp_last, top_k, top_p, min_p, rng, out, row);
 }
 "#;
 
@@ -933,14 +963,9 @@ impl CudaSampler {
             .bind_to_thread()
             .map_err(|e| OrtError::Cuda(format!("bind context: {e:?}")))?;
         // ORT's CUDA EP synchronizes its compute stream at the end of each
-        // `Run`, so by the time control returns here the logits are fully
-        // written and visible. This device-wide wait is therefore normally a
-        // no-op guard (see `ctx_sync_enabled`); it can be disabled via
-        // `ONNX_GENAI_ARGMAX_CTX_SYNC=0`.
-        if ctx_sync_enabled() {
-            cudarc::driver::result::ctx::synchronize()
-                .map_err(|e| OrtError::Cuda(format!("ctx synchronize: {e:?}")))?;
-        }
+        // `Run`, so this device-wide wait is a zero-cost correctness guard.
+        cudarc::driver::result::ctx::synchronize()
+            .map_err(|e| OrtError::Cuda(format!("ctx synchronize: {e:?}")))?;
         out.ensure(rows)?;
 
         let func = match dtype {
@@ -1084,10 +1109,8 @@ impl CudaSampler {
         self.ctx
             .bind_to_thread()
             .map_err(|e| OrtError::Cuda(format!("bind context: {e:?}")))?;
-        if ctx_sync_enabled() {
-            cudarc::driver::result::ctx::synchronize()
-                .map_err(|e| OrtError::Cuda(format!("ctx synchronize: {e:?}")))?;
-        }
+        cudarc::driver::result::ctx::synchronize()
+            .map_err(|e| OrtError::Cuda(format!("ctx synchronize: {e:?}")))?;
         out.ensure(rows)?;
         let work_slots = rows
             .checked_mul(vocab)
@@ -1123,6 +1146,7 @@ impl CudaSampler {
         } else {
             params.rng_value
         };
+        let temp_last_i: i32 = i32::from(params.temperature_last);
         let cfg = LaunchConfig {
             grid_dim: (rows_i as u32, 1, 1),
             block_dim: (BLOCK, 1, 1),
@@ -1139,6 +1163,7 @@ impl CudaSampler {
             .arg(&top_p)
             .arg(&min_p)
             .arg(&rng)
+            .arg(&temp_last_i)
             .arg(&out.ptr);
         // SAFETY: `func` is the compiled sample entry; the argument list matches
         // its (const T*, int, int, float*, float, int, float, float, float, int*)
@@ -1233,10 +1258,8 @@ impl DeviceSampler for CudaSampler {
         self.ctx
             .bind_to_thread()
             .map_err(|e| OrtError::Cuda(format!("bind context: {e:?}")))?;
-        if ctx_sync_enabled() {
-            cudarc::driver::result::ctx::synchronize()
-                .map_err(|e| OrtError::Cuda(format!("ctx synchronize: {e:?}")))?;
-        }
+        cudarc::driver::result::ctx::synchronize()
+            .map_err(|e| OrtError::Cuda(format!("ctx synchronize: {e:?}")))?;
         let want = len
             .checked_mul(dtype_size(dtype)?)
             .ok_or_else(|| OrtError::Cuda("logits byte size overflow".into()))?;
@@ -2302,6 +2325,7 @@ mod tests {
             min_p,
             greedy: false,
             rng_value: rng,
+            temperature_last: false,
         }
     }
 

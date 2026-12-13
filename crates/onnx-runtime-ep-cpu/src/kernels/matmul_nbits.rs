@@ -338,6 +338,106 @@ pub struct MatMulNBitsKernel {
     dense_weights: Arc<WeightCache<NBitsDenseKey>>,
     weight_memory: DerivedWeightMemory,
     native_packs: Arc<NativePackCaches>,
+    shared_pack_registry: Arc<SharedNBitsPackRegistry>,
+    /// Retains the registry entry while this kernel is alive so sibling
+    /// sessions/workers sharing `CpuMemoryResources` can upgrade its `Weak`.
+    shared_pack_entry: Option<Arc<SharedNBitsEntry>>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+struct NBitsPackIdentity {
+    packed_ptr: usize,
+    packed_bytes: usize,
+    scales_ptr: usize,
+    scales_bytes: usize,
+    scales_dtype: DataType,
+    zp_ptr: usize,
+    zp_bytes: usize,
+    zp_dtype: DataType,
+    g_idx_ptr: usize,
+    g_idx_bytes: usize,
+    g_idx_dtype: DataType,
+    k: usize,
+    n: usize,
+    bits: usize,
+    block_size: usize,
+    accuracy_level: i64,
+    round_affine_weights: bool,
+    dense_byte_limit: usize,
+}
+
+struct SharedNBitsEntry {
+    caches: Arc<NativePackCaches>,
+    dense_weights: Arc<WeightCache<NBitsDenseKey>>,
+    packed_owner: onnx_runtime_ep_api::ImmutableConstantOwner,
+    scales_owner: onnx_runtime_ep_api::ImmutableConstantOwner,
+    zp_owner: Option<onnx_runtime_ep_api::ImmutableConstantOwner>,
+    g_idx_owner: Option<onnx_runtime_ep_api::ImmutableConstantOwner>,
+}
+
+impl SharedNBitsEntry {
+    fn matches_owners(
+        &self,
+        packed: &onnx_runtime_ep_api::ImmutableConstantOwner,
+        scales: &onnx_runtime_ep_api::ImmutableConstantOwner,
+        zp: Option<&onnx_runtime_ep_api::ImmutableConstantOwner>,
+        g_idx: Option<&onnx_runtime_ep_api::ImmutableConstantOwner>,
+    ) -> bool {
+        let opt_match =
+            |a: Option<&onnx_runtime_ep_api::ImmutableConstantOwner>,
+             b: Option<&onnx_runtime_ep_api::ImmutableConstantOwner>| match (a, b) {
+                (None, None) => true,
+                (Some(a), Some(b)) => a.matches(b),
+                _ => false,
+            };
+        self.packed_owner.matches(packed)
+            && self.scales_owner.matches(scales)
+            && opt_match(self.zp_owner.as_ref(), zp)
+            && opt_match(self.g_idx_owner.as_ref(), g_idx)
+    }
+}
+
+/// Process-local weak index sharing immutable `MatMulNBits` derived packs
+/// across sessions and parallel CPU workers that share one [`CpuMemoryResources`]
+/// derived-weight authority and immutable initializer backing.
+///
+/// Storing only `Weak` pointers plus [`ImmutableConstantOwner`] weak proofs
+/// guarantees that:
+/// 1. When all kernels for a weight drop, the entry expires and every governed
+///    byte returns to `DerivedWeightMemory`.
+/// 2. Lookup succeeds only when the exact same `Arc`-owned initializer store
+///    is still alive at those addresses, ruling out ABA pointer reuse.
+#[derive(Default)]
+pub(crate) struct SharedNBitsPackRegistry {
+    entries: std::sync::Mutex<
+        std::collections::HashMap<NBitsPackIdentity, std::sync::Weak<SharedNBitsEntry>>,
+    >,
+}
+
+impl SharedNBitsPackRegistry {
+    fn get_or_insert(
+        &self,
+        key: NBitsPackIdentity,
+        packed_owner: &onnx_runtime_ep_api::ImmutableConstantOwner,
+        scales_owner: &onnx_runtime_ep_api::ImmutableConstantOwner,
+        zp_owner: Option<&onnx_runtime_ep_api::ImmutableConstantOwner>,
+        g_idx_owner: Option<&onnx_runtime_ep_api::ImmutableConstantOwner>,
+        create: impl FnOnce() -> SharedNBitsEntry,
+    ) -> Arc<SharedNBitsEntry> {
+        let mut entries = self
+            .entries
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(existing) = entries.get(&key).and_then(std::sync::Weak::upgrade)
+            && existing.matches_owners(packed_owner, scales_owner, zp_owner, g_idx_owner)
+        {
+            return existing;
+        }
+        entries.retain(|_, weak| weak.strong_count() > 0);
+        let entry = Arc::new(create());
+        entries.insert(key, Arc::downgrade(&entry));
+        entry
+    }
 }
 
 /// One node's native layout slots and cold-fill gate. Shape variants share
@@ -376,12 +476,12 @@ struct NBitsWeightParameters {
     bits: usize,
     block_size: usize,
     accuracy_level: i64,
+    round_affine_weights: bool,
     constant_inputs: [bool; 5],
     dense_byte_limit: usize,
 }
 struct SharedNBitsWeightState {
     caches: Arc<NativePackCaches>,
-
     dense_weights: Arc<WeightCache<NBitsDenseKey>>,
     memory: DerivedWeightMemory,
     parameters: NBitsWeightParameters,
@@ -1030,6 +1130,8 @@ impl KernelFactory for MatMulNBitsFactory {
             )),
             weight_memory: self.resources.weight_memory().clone(),
             native_packs: Arc::new(NativePackCaches::new(self.resources.weight_memory())),
+            shared_pack_registry: Arc::clone(self.resources.nbits_pack_registry()),
+            shared_pack_entry: None,
         }))
     }
 }
@@ -1041,11 +1143,99 @@ impl Kernel for MatMulNBitsKernel {
         }
     }
 
+    fn prepare_constant_inputs(
+        &mut self,
+        constants: &[Option<onnx_runtime_ep_api::KernelConstantInput<'_>>],
+        _provider: &dyn onnx_runtime_ep_api::ExecutionProvider,
+    ) -> Result<()> {
+        if !self.constant_inputs[1] || !self.constant_inputs[2] {
+            return Ok(());
+        }
+        let (Some(packed), Some(scales)) = (
+            constants.get(1).and_then(Option::as_ref),
+            constants.get(2).and_then(Option::as_ref),
+        ) else {
+            return Ok(());
+        };
+        if packed.bytes.is_empty() || scales.bytes.is_empty() {
+            return Ok(());
+        }
+        // Only enroll constants certified by a live `Arc`-owned immutable
+        // backing (e.g. a session's `WeightStore`). Bare borrowed slices stay
+        // on the per-kernel cache path so address reuse cannot cause ABA hits.
+        let (Some(packed_owner), Some(scales_owner)) = (
+            packed.immutable_owner.as_ref().filter(|o| o.is_alive()),
+            scales.immutable_owner.as_ref().filter(|o| o.is_alive()),
+        ) else {
+            return Ok(());
+        };
+        let zp = constants.get(3).and_then(Option::as_ref);
+        if zp.is_some() && !self.constant_inputs[3] {
+            return Ok(());
+        }
+        let zp_owner = match zp {
+            Some(z) => match z.immutable_owner.as_ref().filter(|o| o.is_alive()) {
+                Some(owner) => Some(owner),
+                None => return Ok(()),
+            },
+            None => None,
+        };
+        let g_idx = constants.get(4).and_then(Option::as_ref);
+        if g_idx.is_some() && !self.constant_inputs[4] {
+            return Ok(());
+        }
+        let g_idx_owner = match g_idx {
+            Some(g) => match g.immutable_owner.as_ref().filter(|o| o.is_alive()) {
+                Some(owner) => Some(owner),
+                None => return Ok(()),
+            },
+            None => None,
+        };
+        let identity = NBitsPackIdentity {
+            packed_ptr: packed.bytes.as_ptr() as usize,
+            packed_bytes: packed.bytes.len(),
+            scales_ptr: scales.bytes.as_ptr() as usize,
+            scales_bytes: scales.bytes.len(),
+            scales_dtype: scales.dtype,
+            zp_ptr: zp.map_or(0, |z| z.bytes.as_ptr() as usize),
+            zp_bytes: zp.map_or(0, |z| z.bytes.len()),
+            zp_dtype: zp.map_or(DataType::Undefined, |z| z.dtype),
+            g_idx_ptr: g_idx.map_or(0, |g| g.bytes.as_ptr() as usize),
+            g_idx_bytes: g_idx.map_or(0, |g| g.bytes.len()),
+            g_idx_dtype: g_idx.map_or(DataType::Undefined, |g| g.dtype),
+            k: self.k,
+            n: self.n,
+            bits: self.bits,
+            block_size: self.block_size,
+            accuracy_level: self.accuracy_level,
+            round_affine_weights: self.round_affine_weights,
+            dense_byte_limit: self.dense_weights.byte_limit(),
+        };
+        let entry = self.shared_pack_registry.get_or_insert(
+            identity,
+            packed_owner,
+            scales_owner,
+            zp_owner,
+            g_idx_owner,
+            || SharedNBitsEntry {
+                caches: Arc::clone(&self.native_packs),
+                dense_weights: Arc::clone(&self.dense_weights),
+                packed_owner: packed_owner.clone(),
+                scales_owner: scales_owner.clone(),
+                zp_owner: zp_owner.cloned(),
+                g_idx_owner: g_idx_owner.cloned(),
+            },
+        );
+        self.native_packs = Arc::clone(&entry.caches);
+        self.dense_weights = Arc::clone(&entry.dense_weights);
+        self.shared_pack_entry = Some(entry);
+        Ok(())
+    }
+
     fn shareable_constant_state(&self) -> Option<Arc<dyn std::any::Any + Send + Sync>> {
         let parameters = self.shareable_weight_parameters()?;
         Some(Arc::new(SharedNBitsWeightState {
             caches: self.native_packs.clone(),
-
             dense_weights: self.dense_weights.clone(),
             memory: self.weight_memory.clone(),
             parameters,
@@ -1068,8 +1258,8 @@ impl Kernel for MatMulNBitsKernel {
             ));
         }
         self.native_packs = shared.caches.clone();
-
         self.dense_weights = shared.dense_weights.clone();
+        self.shared_pack_entry = None;
         Ok(true)
     }
 
@@ -1338,8 +1528,7 @@ impl MatMulNBitsKernel {
             // `m >= 2` and so is unreachable here by construction.
             let run_borrowed_int4 = || {
                 #[cfg(target_arch = "x86_64")]
-                if borrowed_int4_prefill_block_enabled()
-                    && m >= 2
+                if m >= 2
                     && !matches!(dot_kernel, DotKernel::Scalar)
                     && self.block_size.is_multiple_of(32)
                 {
@@ -1359,8 +1548,7 @@ impl MatMulNBitsKernel {
                     return;
                 }
                 #[cfg(target_arch = "x86_64")]
-                if borrowed_int4_nblock_enabled()
-                    && !matches!(dot_kernel, DotKernel::Scalar)
+                if !matches!(dot_kernel, DotKernel::Scalar)
                     && self.block_size.is_multiple_of(32)
                 {
                     #[cfg(all(test, target_arch = "x86_64"))]
@@ -1638,7 +1826,6 @@ impl MatMulNBitsKernel {
             } else if int8_compute_allowed
                 && dot_kernel.uses_n16_sdot_direct()
                 && self.block_size == 128
-                && activation_quant_group() == 32
             {
                 let prepared_weight = self.load_native_weight(
                     &self.native_packs.packed_u8_n16_weight,
@@ -1668,8 +1855,7 @@ impl MatMulNBitsKernel {
                     zero_points,
                 )?;
                 let weight_u8 = &*prepared_weight;
-                let int16_activation = eight_bit_int16_activation()
-                    && reduced_precision_activation_allowed(self.accuracy_level);
+                let int16_activation = reduced_precision_activation_allowed(self.accuracy_level);
                 with_decode_pool(|| {
                     if int16_activation {
                         // int16-activation fast path: quantize the activation to
@@ -1851,6 +2037,7 @@ impl MatMulNBitsKernel {
             bits: self.bits,
             block_size: self.block_size,
             accuracy_level: self.accuracy_level,
+            round_affine_weights: self.round_affine_weights,
             constant_inputs: self.constant_inputs,
             dense_byte_limit: self.dense_weights.byte_limit(),
         })
@@ -2462,10 +2649,16 @@ fn dequantize_nbits_value(
     .dequantized_value(depth)
 }
 
+fn decode_threads_env() -> Option<&'static str> {
+    static VALUE: OnceLock<Option<String>> = OnceLock::new();
+    VALUE
+        .get_or_init(|| std::env::var(DECODE_THREADS_ENV).ok())
+        .as_deref()
+}
+
 fn configured_decode_threads() -> Option<usize> {
-    let value = std::env::var(DECODE_THREADS_ENV).ok();
     let available = available_parallelism();
-    resolve_decode_threads_with_override(decode_threads_override(), value.as_deref(), available)
+    resolve_decode_threads_with_override(decode_threads_override(), decode_threads_env(), available)
 }
 
 /// The worker count for the persistent SPMD decode pool ([`crate::decode_spmd`]).
@@ -2487,9 +2680,9 @@ pub fn configured_persistent_decode_threads() -> Option<usize> {
 pub(crate) fn configured_persistent_decode_threads_with_allowed(
     allowed: Option<&[usize]>,
 ) -> Option<usize> {
-    let value = std::env::var(DECODE_THREADS_ENV).ok();
+    let value = decode_threads_env();
     let available = available_parallelism();
-    let uses_default = persistent_decode_threads_are_automatic_for(value.as_deref());
+    let uses_default = persistent_decode_threads_are_automatic_for(value);
     let allowed_physical_cores = crate::core_topology::host()
         .map(|topology| {
             allowed.map_or_else(
@@ -2500,7 +2693,7 @@ pub(crate) fn configured_persistent_decode_threads_with_allowed(
         .filter(|&cores| cores > 0);
     let threads = resolve_persistent_decode_threads_with_override(
         decode_threads_override(),
-        value.as_deref(),
+        value,
         available,
         allowed_physical_cores,
     );
@@ -2538,8 +2731,7 @@ pub(crate) fn configured_persistent_decode_threads_with_allowed(
 }
 
 pub(crate) fn persistent_decode_threads_are_automatic() -> bool {
-    let value = std::env::var(DECODE_THREADS_ENV).ok();
-    persistent_decode_threads_are_automatic_for(value.as_deref())
+    persistent_decode_threads_are_automatic_for(decode_threads_env())
 }
 
 fn persistent_decode_threads_are_automatic_for(raw: Option<&str>) -> bool {
@@ -2608,8 +2800,7 @@ fn decode_threads_override() -> Option<usize> {
 /// request to *not* size a pool from this knob.
 pub fn decode_thread_budget() -> Option<usize> {
     decode_threads_override().or_else(|| {
-        std::env::var(DECODE_THREADS_ENV)
-            .ok()?
+        decode_threads_env()?
             .parse::<usize>()
             .ok()
             .filter(|threads| *threads > 0)
@@ -2869,10 +3060,9 @@ pub(crate) fn try_bound_process_to_decode_budget() -> std::result::Result<(), St
     if PROCESS_BUDGET_BOUND.set(()).is_err() {
         return Ok(());
     }
-    let raw = std::env::var(DECODE_THREADS_ENV).ok();
     let available = available_parallelism();
     let Some(threads) =
-        resolve_rayon_global_threads(decode_threads_override(), raw.as_deref(), available)
+        resolve_rayon_global_threads(decode_threads_override(), decode_threads_env(), available)
     else {
         return Ok(());
     };
@@ -3020,6 +3210,52 @@ fn available_parallelism() -> usize {
         .unwrap_or(1)
 }
 
+/// Resolve the lazy decode width for [`with_decode_pool_lazy`] without
+/// repeating env reads or unnecessary OS queries.
+///
+/// Once `DECODE_POOL` is built, its width is fixed for the process lifetime and
+/// returned directly. Explicit `ONNX_GENAI_CPU_DECODE_THREADS=0` opt-out (with
+/// no programmatic override) also short-circuits in O(1). On non-Linux hosts
+/// (no per-thread affinity mask), the pre-build width is cached per thread; on
+/// Linux, pre-build calls read live `available_parallelism()` so same-thread
+/// affinity mask changes are always respected.
+fn lazy_decode_threads() -> Option<usize> {
+    if let Some(Ok(pool)) = DECODE_POOL.get() {
+        return pool.as_ref().map(rayon::ThreadPool::current_num_threads);
+    }
+    let override_raw = DECODE_THREADS_OVERRIDE.load(Ordering::Acquire);
+    let override_threads =
+        std::num::NonZeroUsize::new(override_raw).map(std::num::NonZeroUsize::get);
+    let env_val = decode_threads_env();
+    if override_threads.is_none() && env_val == Some("0") {
+        return None;
+    }
+    #[cfg(target_os = "linux")]
+    {
+        resolve_decode_threads_with_override(override_threads, env_val, available_parallelism())
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        thread_local! {
+            static CACHE: Cell<Option<(usize, Option<usize>)>> = const { Cell::new(None) };
+        }
+        CACHE.with(|cell| {
+            if let Some((cached_override, width)) = cell.get()
+                && cached_override == override_raw
+            {
+                return width;
+            }
+            let width = resolve_decode_threads_with_override(
+                override_threads,
+                env_val,
+                available_parallelism(),
+            );
+            cell.set(Some((override_raw, width)));
+            width
+        })
+    }
+}
+
 /// Choose a bounded decode pool from the host's logical CPU count.
 ///
 /// Decode projections are small and bandwidth-bound, so worker demand grows
@@ -3112,11 +3348,10 @@ fn resolve_dense_decode_threads_with_override(
 }
 
 fn configured_dense_decode_threads() -> Option<usize> {
-    let value = std::env::var(DECODE_THREADS_ENV).ok();
     let available = available_parallelism();
     resolve_dense_decode_threads_with_override(
         decode_threads_override(),
-        value.as_deref(),
+        decode_threads_env(),
         available,
     )
 }
@@ -3231,7 +3466,7 @@ fn with_decode_pool_lazy<T: Send>(operation: impl FnOnce() -> T + Send) -> Resul
     if let Some(Err(message)) = DECODE_POOL.get() {
         return Err(error(message.clone()));
     }
-    let Some(width) = configured_decode_threads() else {
+    let Some(width) = lazy_decode_threads() else {
         // No bounded decode pool configured; `with_decode_pool` would run the
         // operation inline on the global pool, so do exactly that.
         return Ok(operation());
@@ -3877,12 +4112,12 @@ pub fn with_decode_pool_scope<R: Send>(
     if !spmd_pool_eligible {
         return with_dense_decode_pool_scope(f);
     }
-    // The persistent SPMD pool is the default (unset or `=1`). Precedence:
-    // explicit numa-split env > persistent SPMD > flat + auto-compact. The
-    // "mutually exclusive" diagnostic below is scoped to users who set both.
+    static NUMA_SPLIT_ENV_REQUESTED: OnceLock<bool> = OnceLock::new();
     let both_requested = crate::decode_spmd::is_forced()
-        && std::env::var(crate::decode_affinity::DECODE_AFFINITY_ENV)
-            .is_ok_and(|value| value.trim() == "numa-split");
+        && *NUMA_SPLIT_ENV_REQUESTED.get_or_init(|| {
+            std::env::var(crate::decode_affinity::DECODE_AFFINITY_ENV)
+                .is_ok_and(|value| value.trim() == "numa-split")
+        });
     // `numa-split`: run the forward on the dispatcher pool and let each M=1
     // projection fan its output rows out across the per-node sub-pools. The
     // decode-residency flag is set too, so the inner `with_decode_pool` calls
@@ -5242,7 +5477,6 @@ fn n16_sdot_u8_i16_matmul_m1(
     dot_kernel: DotKernel,
 ) {
     debug_assert_eq!(block_size, 128);
-    debug_assert_eq!(activation_quant_group(), 32);
     let k_blocks = k.div_ceil(block_size);
     let k_groups_32 = k.div_ceil(32);
     debug_assert_eq!(activation.len(), k);
@@ -5888,17 +6122,6 @@ fn borrowed_scales<'a>(view: &TensorView<'a>) -> Option<BorrowedScales<'a>> {
 /// 1 to group 4. At `m == 1` each activation vector is loaded once and fed to
 /// four columns' FMAs, so the load count per useful FMA drops 4x. That also
 /// matches #1104's independently measured 1.46x end-to-end on a 14B model.
-#[cfg(target_arch = "x86_64")]
-fn borrowed_int4_nblock_enabled() -> bool {
-    std::env::var("ONNX_GENAI_CPU_MM_INT4_NBLK")
-        .ok()
-        .map(|value| {
-            let value = value.trim();
-            value.is_empty() || (value != "0" && !value.eq_ignore_ascii_case("off"))
-        })
-        .unwrap_or(true)
-}
-
 /// Register-blocked borrowed int4 matmul. Reads the *same* zero-copy mmap int4
 /// layout as [`borrowed_affine_int4_matmul`] (no repack, no resident copy), but
 /// processes up to four output columns together with four independent f32
@@ -6368,74 +6591,7 @@ fn int4_prefill_gebp_min_rows(packed_weight_bytes: usize, block_size: usize) -> 
 /// row-serial path if a host ever disagrees. Read-only env probe -- production
 /// never mutates it at runtime.
 #[cfg(target_arch = "x86_64")]
-fn int4_prefill_gebp_enabled() -> bool {
-    std::env::var("ONNX_GENAI_CPU_MM_INT4_GEBP")
-        .ok()
-        .map(|value| {
-            let value = value.trim();
-            value.is_empty() || (value != "0" && !value.eq_ignore_ascii_case("off"))
-        })
-        .unwrap_or(true)
-}
-
-/// Row count from which the fused-dequant GEBP takes over the **8-bit**
-/// prefill.
-///
-/// The 4-bit threshold ([`INT4_PREFILL_GEBP_MIN_ROWS`]) is a crossover against
-/// the row-serial *borrowed* kernel, which reads each packed byte once per row
-/// and so is genuinely cheaper at `m = 2`. There is no such competitor at
-/// 8 bits: the route this replaces materializes the entire `k * n` weight as
-/// f32 on every call regardless of `m`, so its cost is dominated by a term that
-/// does not shrink as rows are removed. Measured at `k = n = 3584`, the fused
-/// route is 17.0x faster at the smallest multi-row shape it can take
-/// (`m = 2`: 0.90 ms against 15.25 ms) and the ratio only grows from there, so
-/// the threshold is the GEBP's own lower bound rather than a crossover.
-/// `m = 1` never reaches here -- it is claimed earlier by the 8-bit decode
-/// GEMV -- so 2 is the smallest value this constant can express.
-///
-/// Derived in `benches/int8_prefill_route_ab.rs`; see
-/// `docs/benchmarks/2026-08-19-int8-prefill-gebp.md`.
-#[cfg(target_arch = "x86_64")]
 const INT8_PREFILL_GEBP_MIN_ROWS: usize = 2;
-
-/// Kill switch for the fused-dequant 8-bit prefill GEBP. Default **on**, like
-/// its 4-bit sibling: the route it replaces re-materializes the whole weight as
-/// f32 per call, so the burden of proof is on keeping that, not on removing it.
-/// Set `ONNX_GENAI_CPU_MM_INT8_GEBP=0` (or `off`) to fall back. Read-only env
-/// probe -- production never mutates it at runtime.
-#[cfg(target_arch = "x86_64")]
-fn int8_prefill_gebp_enabled() -> bool {
-    std::env::var("ONNX_GENAI_CPU_MM_INT8_GEBP")
-        .ok()
-        .map(|value| {
-            let value = value.trim();
-            value.is_empty() || (value != "0" && !value.eq_ignore_ascii_case("off"))
-        })
-        .unwrap_or(true)
-}
-
-/// Kill switch for the structural, column-blocked borrowed int4 prefill matmul
-/// (issues #1117 and #1435). `0`/`off` reverts multi-row activations to the
-/// row-serial path; unset or anything else keeps the blocked path.
-///
-/// **Default on.** It shipped off — "until the win is measured" — and then
-/// nothing measured it, so for its whole life the toggle meant the code was
-/// dead in every build anyone ran. The win is now measured: on the llama3-8b
-/// QKV cell (`k = 4096`, `n = 6144`, `m = 8`) at 32 threads, native-alone,
-/// 6.90 ms -> 1.11 ms, and the path is bit-identical to the one it replaces, so
-/// there is nothing left for the default to protect. The switch stays only so a
-/// bisect has something to flip. Read-only env probe -- production never
-/// mutates it at runtime.
-#[cfg(target_arch = "x86_64")]
-fn borrowed_int4_prefill_block_enabled() -> bool {
-    std::env::var("ONNX_GENAI_CPU_MM_INT4_PREFILL")
-        .ok()
-        .map(|value| {
-            let value = value.trim();
-            value.is_empty() || (value != "0" && !value.eq_ignore_ascii_case("off"))
-        })
-        .unwrap_or(true)
-}
 
 /// Activation rows a single [`borrowed_int4_rowblock_avx2`] call accumulates at
 /// once.
@@ -6843,31 +6999,6 @@ fn borrowed_affine_int4_matmul(
 /// `OnceLock`, mirroring `arm64_int4_direct_enabled`, so the per-token decode
 /// path never takes the process-wide env lock or allocates.
 #[cfg(target_arch = "x86_64")]
-fn int4_borrowed_simd_enabled() -> bool {
-    static ENABLED: OnceLock<bool> = OnceLock::new();
-    *ENABLED.get_or_init(|| {
-        std::env::var("ONNX_GENAI_CPU_DISABLE_INT4_SIMD").map_or(true, |value| {
-            let value = value.trim();
-            value.is_empty() || value == "0"
-        })
-    })
-}
-
-/// Dispatch one int4 borrowed-path block dot (`sum(activation[j] * nibble[j])`,
-/// nibbles as raw `0..=15`) to the widest available x86 SIMD f32 kernel.
-///
-/// `activation.len()` must equal the (full) block length and be a multiple of
-/// 32; `packed` holds `activation.len() / 2` bytes in the same low-then-high
-/// nibble interleave the scalar loop reads. Returns `None` for
-/// [`DotKernel::Scalar`] (no AVX2) so the caller keeps the scalar reference.
-///
-/// This is the f32 analogue of the aarch64 `affine_int4_block32_dot_neon`
-/// route: the per-block scale and the zero-point correction stay in the caller,
-/// so symmetric (`zero_points = None`, implicit midpoint 8) and asymmetric
-/// weights both work unchanged. The nibble unpack and the multiply-accumulate
-/// are vectorised; nothing dequantised outlives the call, so the #979
-/// zero-copy footprint is preserved.
-#[cfg(target_arch = "x86_64")]
 #[inline]
 fn borrowed_int4_block_dot_x86(
     activation: &[f32],
@@ -6876,11 +7007,6 @@ fn borrowed_int4_block_dot_x86(
 ) -> Option<f32> {
     debug_assert_eq!(activation.len() % 32, 0);
     debug_assert_eq!(packed.len(), activation.len() / 2);
-    if !int4_borrowed_simd_enabled() {
-        // A/B escape hatch: fall back to the scalar reference loop so the SIMD
-        // path can be diffed against it in the same binary (issue #994).
-        return None;
-    }
     // Both arms consume the *same* natural-order activation, so unlike
     // `int4_dot_row` this dispatcher is layout-agnostic and a clamp is directly
     // correct: an unrunnable request is answered by the host's own kernel (or
@@ -8484,25 +8610,6 @@ fn reduced_precision_activation_allowed(accuracy_level: i64) -> bool {
     accuracy_level >= 2
 }
 
-/// Whether the 8-bit decode GEMV may use the int16-activation fast path at all.
-///
-/// Default **on**, but subject to [`reduced_precision_activation_allowed`]:
-/// this is the measurement/kill switch, not the precision policy. Opt out
-/// (restore the fp32-activation [`gemv_nk_u8`]) with
-/// `ONNX_GENAI_CPU_8BIT_ACT=fp32` (also accepts `f32`, `0`, `off`), used for
-/// A/B before/after measurement. This never enables int8-activation, which is
-/// ORT's fast-but-wrong path (it flips qwen3's near-tie token 1479 -> 3988).
-fn eight_bit_int16_activation() -> bool {
-    static ENABLED: OnceLock<bool> = OnceLock::new();
-    *ENABLED.get_or_init(|| match std::env::var("ONNX_GENAI_CPU_8BIT_ACT") {
-        Ok(value) => {
-            let value = value.trim().to_ascii_lowercase();
-            !matches!(value.as_str(), "fp32" | "f32" | "0" | "off" | "false")
-        }
-        Err(_) => true,
-    })
-}
-
 /// Quantize one K-block of `f32` activations to symmetric int16 with a single
 /// per-block scale, returning that scale.
 ///
@@ -8516,25 +8623,9 @@ fn quantize_block_i16(activation: &[f32], out: &mut [i16]) -> f32 {
 }
 
 /// Activation quantization granularity (elements per int16 scale) for the 8-bit
-/// int16-activation decode path.
-///
-/// A *massive activation channel* forces a large per-group scale that coarsens
-/// its group-mates; a finer group confines that loss to fewer neighbors, so a
-/// razor-thin logit stays on the fp32 side. 32 (finer than the typical 128
-/// weight block) keeps qwen3-0.6b byte-identical to the fp32 oracle. Overridable
-/// with `ONNX_GENAI_CPU_8BIT_ACT_QGROUP` (rounded up to a multiple of 16, min
-/// 16) for tuning. Groups nest inside the weight block (a divisor when both are
-/// powers of two), so each group carries exactly one weight scale.
-fn activation_quant_group() -> usize {
-    static GROUP: OnceLock<usize> = OnceLock::new();
-    *GROUP.get_or_init(|| {
-        let requested = std::env::var("ONNX_GENAI_CPU_8BIT_ACT_QGROUP")
-            .ok()
-            .and_then(|value| value.trim().parse::<usize>().ok())
-            .unwrap_or(32);
-        requested.max(16).div_ceil(16) * 16
-    })
-}
+/// int16-activation decode path. 32 nests inside typical 128-element weight
+/// blocks and confines massive activation channels to narrow groups.
+const ACTIVATION_QUANT_GROUP: usize = 32;
 
 /// 8-bit decode GEMV with an int16-quantized activation (fast path).
 ///
@@ -8563,7 +8654,7 @@ fn gemv_nk_u8_i16(
     let k_blocks = k.div_ceil(block_size);
     debug_assert_eq!(scales.len(), n * k_blocks);
     debug_assert_eq!(scaled_zero_points.len(), n * k_blocks);
-    let group = activation_quant_group().min(block_size.max(1));
+    let group = ACTIVATION_QUANT_GROUP.min(block_size.max(1));
     let k_groups = k.div_ceil(group);
 
     // Quantize the activation once (shared across every output row): per-group
@@ -9545,11 +9636,7 @@ mod tests {
         // Entry points that reach a probe counter indirectly, through dispatch
         // rather than by incrementing one themselves. These cannot be derived
         // from a `fetch_add` and so are still named by hand.
-        const PERTURBS_INDIRECT: [&str; 3] = [
-            ".execute_prepared(",
-            ".execute_in_context(",
-            "borrowed_int4_prefill_block_enabled(",
-        ];
+        const PERTURBS_INDIRECT: [&str; 2] = [".execute_prepared(", ".execute_in_context("];
 
         // Every production function that increments a probe counter, derived
         // from the source rather than listed by hand.
@@ -10241,9 +10328,6 @@ mod tests {
     #[cfg(target_arch = "x86_64")]
     fn dense_nbits_refusal_keeps_fused_gebp_reachable() {
         let _probe = lock_dispatch_probe();
-        if !int8_prefill_gebp_enabled() {
-            return;
-        }
         if !std::arch::is_x86_feature_detected!("avx2")
             || !std::arch::is_x86_feature_detected!("fma")
         {
@@ -12074,7 +12158,190 @@ mod tests {
             dense_weights: Arc::new(WeightCache::default()),
             weight_memory: DerivedWeightMemory::default(),
             native_packs: Arc::new(NativePackCaches::new(&DerivedWeightMemory::default())),
+            shared_pack_registry: Arc::new(SharedNBitsPackRegistry::default()),
+            shared_pack_entry: None,
         }
+    }
+
+    #[test]
+    fn shared_nbits_pack_registry_shares_packs_across_ep_instances_and_releases_on_drop() {
+        let _probe = lock_dispatch_probe();
+        use onnx_runtime_ep_api::{ExecutionProvider, ImmutableConstantOwner, KernelConstantInput};
+        use onnx_runtime_ir::{Attribute, DataType, Node, NodeId};
+        use onnx_runtime_memory_api::Tier;
+        use onnx_runtime_memory_governor::{HolderId, LeaseLedger, LedgerGovernor, MemoryGovernor};
+
+        let governor = LedgerGovernor::new(LeaseLedger::new(0, 16 * 1024 * 1024, 0));
+        let derived =
+            DerivedWeightMemory::governed(&governor, HolderId::new(19)).expect("derived memory");
+        let primary_resources = crate::CpuMemoryResources::new(
+            derived,
+            crate::CpuWeightCacheLimits {
+                dense_bytes: 4 * 1024 * 1024,
+                expert_bytes: 0,
+            },
+        )
+        .expect("primary resources");
+        let worker_resources = primary_resources.clone_derived_weight_caches();
+
+        let ep_a =
+            crate::CpuExecutionProvider::with_resources(primary_resources).expect("primary CPU EP");
+        let ep_b =
+            crate::CpuExecutionProvider::with_resources(worker_resources).expect("worker CPU EP");
+
+        let (k, n, block_size) = (128usize, 32usize, 32usize);
+        let blocks = k.div_ceil(block_size);
+        let weights: Vec<f32> = (0..n * k)
+            .map(|i| ((i * 19 % 47) as f32 - 23.0) / 12.0)
+            .collect();
+        let a_vals: Vec<f32> = (0..k)
+            .map(|i| ((i * 17 % 43) as f32 - 21.0) / 13.0)
+            .collect();
+        let (packed, scales_f32, zps, _) = quantize(&weights, n, k, block_size, true);
+        // Use Float16 scales so even AVX2-without-VNNI hosts build a governed
+        // derived pack rather than borrowing raw f32 wire scales directly.
+        let scales_f16: Vec<u16> = scales_f32
+            .iter()
+            .map(|&v| half::f16::from_f32(v).to_bits())
+            .collect();
+        let scales_bytes: Vec<u8> = scales_f16
+            .iter()
+            .flat_map(|bits| bits.to_le_bytes())
+            .collect();
+        let backing_owner = Arc::new(());
+        let owner = ImmutableConstantOwner::from_arc(&backing_owner);
+        let b = Owned::u8(&[n, blocks, block_size / 2], &packed);
+        let scales_t = Owned::f16(&[n, blocks], &scales_f32);
+        let zp_t = Owned::u8(&[n, blocks.div_ceil(2)], zps.as_ref().unwrap());
+        let a_t = Owned::f32(&[1, k], &a_vals);
+
+        let mut node = Node::new(NodeId(0), "MatMulNBits", vec![], vec![]);
+        node.domain = "com.microsoft".to_string();
+        node.attributes.insert("K".into(), Attribute::Int(k as i64));
+        node.attributes.insert("N".into(), Attribute::Int(n as i64));
+        node.attributes.insert("bits".into(), Attribute::Int(4));
+        node.attributes
+            .insert("block_size".into(), Attribute::Int(block_size as i64));
+        node.attributes
+            .insert("accuracy_level".into(), Attribute::Int(4));
+        let in_shapes = [
+            vec![1, k],
+            vec![n, blocks, block_size / 2],
+            vec![n, blocks],
+            vec![n, blocks.div_ceil(2)],
+        ];
+        let mut kernel_a = ep_a
+            .get_kernel(&node, &in_shapes, 1)
+            .expect("create kernel A");
+        let mut kernel_b = ep_b
+            .get_kernel(&node, &in_shapes, 1)
+            .expect("create kernel B");
+
+        let constants = [
+            None,
+            Some(KernelConstantInput {
+                dtype: DataType::Uint8,
+                shape: &[n, blocks, block_size / 2],
+                bytes: &packed,
+                immutable_owner: Some(owner.clone()),
+            }),
+            Some(KernelConstantInput {
+                dtype: DataType::Float16,
+                shape: &[n, blocks],
+                bytes: &scales_bytes,
+                immutable_owner: Some(owner.clone()),
+            }),
+            Some(KernelConstantInput {
+                dtype: DataType::Uint8,
+                shape: &[n, blocks.div_ceil(2)],
+                bytes: zps.as_ref().unwrap(),
+                immutable_owner: Some(owner),
+            }),
+        ];
+        kernel_a.set_constant_inputs(&[false, true, true, true]);
+        kernel_b.set_constant_inputs(&[false, true, true, true]);
+        kernel_a.prepare_constant_inputs(&constants, &ep_a).unwrap();
+        kernel_b.prepare_constant_inputs(&constants, &ep_b).unwrap();
+
+        let mut y_a = Owned::zeros_f32(&[1, n]);
+        let mut y_b = Owned::zeros_f32(&[1, n]);
+        let views = [a_t.view(), b.view(), scales_t.view(), zp_t.view()];
+        kernel_a
+            .execute_prepared(&views, &mut [y_a.view_mut()])
+            .unwrap();
+        let after_a = governor.used(Tier::Host);
+        assert!(
+            after_a > 0,
+            "first worker must populate governed packed weight cache"
+        );
+
+        // Second EP instance executes the same constant weight and must reuse
+        // the first worker's packed cache with zero additional derived-weight bytes.
+        kernel_b
+            .execute_prepared(&views, &mut [y_b.view_mut()])
+            .unwrap();
+        let after_b = governor.used(Tier::Host);
+        assert_eq!(
+            after_b, after_a,
+            "sibling worker must share packed weights instead of doubling Host usage"
+        );
+        assert_eq!(y_a.to_f32(), y_b.to_f32());
+
+        // Negative control (ABA guard): a kernel prepared with bare borrowed
+        // slices (`immutable_owner: None`) must NOT enroll in or reuse the
+        // shared registry, keeping its own per-kernel pack cache.
+        let mut kernel_borrowed = ep_b
+            .get_kernel(&node, &in_shapes, 1)
+            .expect("create borrowed kernel");
+        let borrowed_constants = [
+            None,
+            Some(KernelConstantInput {
+                dtype: DataType::Uint8,
+                shape: &[n, blocks, block_size / 2],
+                bytes: &packed,
+                immutable_owner: None,
+            }),
+            Some(KernelConstantInput {
+                dtype: DataType::Float16,
+                shape: &[n, blocks],
+                bytes: &scales_bytes,
+                immutable_owner: None,
+            }),
+            Some(KernelConstantInput {
+                dtype: DataType::Uint8,
+                shape: &[n, blocks.div_ceil(2)],
+                bytes: zps.as_ref().unwrap(),
+                immutable_owner: None,
+            }),
+        ];
+        kernel_borrowed.set_constant_inputs(&[false, true, true, true]);
+        kernel_borrowed
+            .prepare_constant_inputs(&borrowed_constants, &ep_b)
+            .unwrap();
+        let mut y_borrowed = Owned::zeros_f32(&[1, n]);
+        kernel_borrowed
+            .execute_prepared(&views, &mut [y_borrowed.view_mut()])
+            .unwrap();
+        assert_eq!(
+            governor.used(Tier::Host),
+            after_a * 2,
+            "bare borrowed constant inputs must stay isolated from the shared pack registry"
+        );
+        drop(kernel_borrowed);
+        assert_eq!(governor.used(Tier::Host), after_a);
+
+        // Dropping only the first kernel keeps the shared pack alive for the second.
+        drop(kernel_a);
+        assert_eq!(governor.used(Tier::Host), after_a);
+
+        // Dropping the last kernel releases every governed derived-weight byte.
+        drop(kernel_b);
+        assert_eq!(
+            governor.used(Tier::Host),
+            0,
+            "dropping all kernels must expire Weak registry entries and release every grant"
+        );
+        drop(backing_owner);
     }
 
     /// [`test_kernel`] with `bits = 8`, for tests that need to call a
@@ -13295,29 +13562,6 @@ mod tests {
                     rowblock_out[0]
                 );
             }
-        }
-    }
-
-    /// The blocked prefill ships on. It spent its whole life behind a
-    /// default-off toggle "until the win is measured", which meant the code was
-    /// dead in every build anyone actually ran — the exact failure mode that
-    /// hid #1080's f16 fix behind a `mlas` feature gate. Now that it is
-    /// measured, the default is the thing worth pinning.
-    #[cfg(target_arch = "x86_64")]
-    #[test]
-    fn the_blocked_int4_prefill_is_on_by_default() {
-        let _guard = lock_dispatch_probe();
-        let mut env = crate::test_support::EnvVarGuard::unset("ONNX_GENAI_CPU_MM_INT4_PREFILL");
-        assert!(
-            borrowed_int4_prefill_block_enabled(),
-            "the blocked int4 prefill must be enabled when the variable is unset"
-        );
-        for value in ["0", "off", "OFF"] {
-            env.set_var("ONNX_GENAI_CPU_MM_INT4_PREFILL", value);
-            assert!(
-                !borrowed_int4_prefill_block_enabled(),
-                "{value:?} must disable the blocked int4 prefill"
-            );
         }
     }
 
@@ -15540,9 +15784,7 @@ mod tests {
         }
         let dot_kernel = selected_dot_kernel();
         dot_kernel.uses_kai_sdot_direct(8, block_size)
-            || (dot_kernel.uses_n16_sdot_direct()
-                && block_size == 128
-                && activation_quant_group() == 32)
+            || (dot_kernel.uses_n16_sdot_direct() && block_size == 128)
     }
 
     #[test]
@@ -16003,14 +16245,12 @@ mod tests {
         }
         // Falsifier: if this ever stops holding, the int16 path is no longer
         // reachable here and the assertions above have gone vacuous.
-        if eight_bit_int16_activation() {
-            assert!(
-                reduced_error >= fp32_error * 20.0,
-                "int16 activation path is not being exercised at accuracy_level=2 \
-                 (fp32 error {fp32_error}, reduced-precision error {reduced_error}): \
-                 the fp32 assertions above are now vacuous"
-            );
-        }
+        assert!(
+            reduced_error >= fp32_error * 20.0,
+            "int16 activation path is not being exercised at accuracy_level=2 \
+             (fp32 error {fp32_error}, reduced-precision error {reduced_error}): \
+             the fp32 assertions above are now vacuous"
+        );
     }
 
     /// Qwen3-0.6B CPU int8/block-128 regression: the production `execute` path
@@ -18121,66 +18361,6 @@ mod tests {
         }
     }
 
-    /// The kill switch switches.
-    ///
-    /// [`INT8_PREFILL_GEBP_MIN_ROWS`] is 2, so every prefill this kernel sees
-    /// is eligible; the only way back to the previous `dequantize_weight(Kn)` +
-    /// `gemm` route is `ONNX_GENAI_CPU_MM_INT8_GEBP=0`. A knob documented as a
-    /// fallback that no longer reaches the fallback is worse than no knob, so
-    /// assert the counter stays put *and* the numbers still land.
-    #[test]
-    #[cfg(target_arch = "x86_64")]
-    fn matmulnbits_int8_gebp_kill_switch_restores_the_dequant_route() {
-        let _probe = lock_dispatch_probe();
-        let (k, n, block_size, m) = (96usize, 20usize, 32usize, 8usize);
-        let blocks = k.div_ceil(block_size);
-        let weights: Vec<f32> = (0..n * k)
-            .map(|i| ((i * 19 % 37) as f32 - 9.0) / 10.0)
-            .collect();
-        let (packed, scales, _, dequantized) = quantize_8bit(&weights, n, k, block_size, false);
-        let activations: Vec<f32> = (0..m * k)
-            .map(|i| ((i * 7 % 23) as f32 - 5.0) / 8.0)
-            .collect();
-        let (graph, node) = model_node(
-            &[m, k],
-            &[n, blocks, block_size],
-            &[n, blocks],
-            None,
-            &[m, n],
-            k,
-            n,
-            block_size,
-        );
-        let mut graph = graph;
-        graph
-            .node_mut(node)
-            .attributes
-            .insert("bits".into(), Attribute::Int(8));
-        let model = Model::new(&graph);
-        let kernel = CpuExecutionProvider::new()
-            .unwrap()
-            .get_kernel(model.graph.node(node), &[], 1)
-            .expect("bits=8 kernel must build");
-        let a = Owned::f32(&[m, k], &activations);
-        let b = Owned::u8(&[n, blocks, block_size], &packed);
-        let scales_tensor = Owned::f32(&[n, blocks], &scales);
-        let mut y = Owned::zeros_f32(&[m, n]);
-
-        let _env = crate::test_support::EnvVarGuard::set("ONNX_GENAI_CPU_MM_INT8_GEBP", "0");
-        let before = INT8_PREFILL_GEBP_TEST_CALLS.load(Ordering::Relaxed);
-        let executed = kernel.execute_prepared(
-            &[a.view(), b.view(), scales_tensor.view()],
-            &mut [y.view_mut()],
-        );
-        let after = INT8_PREFILL_GEBP_TEST_CALLS.load(Ordering::Relaxed);
-        executed.unwrap();
-        assert_eq!(
-            after, before,
-            "the kill switch must send this prefill back to dequantize_weight(Kn)"
-        );
-        assert_close(&y.to_f32(), &reference(&a.to_f32(), &dequantized, m, k, n));
-    }
-
     /// Decode is not diverted to the GEBP.
     ///
     /// This is routing, not a threshold: `m == 1` is claimed by the 8-bit
@@ -18317,7 +18497,7 @@ mod tests {
                 .map(|i| ((i * 19 % 37) as f32 - 9.0) / 10.0)
                 .collect();
             for &asymmetric in &[false, true] {
-                let (packed, scales, zero_points, _) =
+                let (packed, scales, zero_points, dequantized) =
                     quantize_8bit(&weights, n, k, block_size, asymmetric);
                 let zp_shape = [n, blocks];
                 for &m in &[2usize, 7, 19] {
@@ -18363,26 +18543,22 @@ mod tests {
                     assert_eq!(
                         INT8_PREFILL_GEBP_TEST_CALLS.load(Ordering::Relaxed),
                         before + 1,
-                        "k={k} n={n} m={m}: the first arm must be the fused GEBP, or \
-                         this comparison is vacuous"
+                        "k={k} n={n} m={m}: prefill must take the fused GEBP route"
                     );
-
-                    let _env =
-                        crate::test_support::EnvVarGuard::set("ONNX_GENAI_CPU_MM_INT8_GEBP", "0");
-                    let mut dequant = Owned::zeros_f32(&[m, n]);
-                    let executed = kernel.execute_prepared(&inputs, &mut [dequant.view_mut()]);
-                    executed.unwrap();
-                    assert_eq!(
-                        INT8_PREFILL_GEBP_TEST_CALLS.load(Ordering::Relaxed),
-                        before + 1,
-                        "k={k} n={n} m={m}: the second arm must be the dequant route"
+                    let mut dequant = vec![0.0f32; m * n];
+                    crate::kernels::matmul::x86_sgemm::sgemm_simd_nt(
+                        &activations,
+                        &dequantized,
+                        &mut dequant,
+                        m,
+                        k,
+                        n,
                     );
-
                     assert_eq!(
                         fused.to_f32(),
-                        dequant.to_f32(),
+                        dequant,
                         "k={k} n={n} m={m} asymmetric={asymmetric}: the fused pack must \
-                         reproduce the dequantize-then-GEMM bytes exactly"
+                         reproduce the packed f32 SGEMM over dequantized weights bit-for-bit"
                     );
                 }
             }
@@ -18998,16 +19174,6 @@ mod tests {
                     DotKernel::arm64_kai_sdot_direct_enabled(),
                     !cfg!(any(target_os = "macos", target_os = "ios")),
                     "the KleidiAI SDOT gate must match its documented per-OS production default"
-                );
-            }
-        }
-        #[cfg(target_arch = "x86_64")]
-        {
-            // Mirror image: on by default, disabled via the escape hatch.
-            if std::env::var_os("ONNX_GENAI_CPU_DISABLE_INT4_SIMD").is_none() {
-                assert!(
-                    int4_borrowed_simd_enabled(),
-                    "the x86 borrowed int4 SIMD path is on by default"
                 );
             }
         }

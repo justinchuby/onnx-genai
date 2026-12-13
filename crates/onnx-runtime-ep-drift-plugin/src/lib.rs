@@ -151,6 +151,8 @@ mod reverse_sequence;
 mod roi_align;
 #[path = "operators/rotary.rs"]
 mod rotary;
+#[path = "operators/sample_logits.rs"]
+mod sample_logits;
 #[path = "operators/sampler.rs"]
 mod sampler;
 #[path = "operators/scatter.rs"]
@@ -1349,6 +1351,26 @@ impl ExecutionProvider for DriftProvider {
                 output_layouts: vec![TensorLayout::contiguous()],
             };
         }
+        if sample_logits::matches(node) {
+            if self.backend.name != "metal" {
+                return KernelMatch::unsupported("ML Drift SampleLogits requires Metal");
+            }
+            return if sample_logits::admit(shapes, dtypes) {
+                KernelMatch::Supported {
+                    workspace_planning: WorkspacePlanning::Metadata,
+                    cost: onnx_runtime_ep_api::Cost::ZERO,
+                    required_input_layouts: Some(vec![
+                        TensorLayout::contiguous();
+                        node.inputs.len()
+                    ]),
+                    output_layouts: vec![TensorLayout::contiguous()],
+                }
+            } else {
+                KernelMatch::unsupported(
+                    "SampleLogits requires single-row FP32 logits and [6] FP32 params",
+                )
+            };
+        }
         if packed_matmul::parallel::matches(node) {
             if self.backend.name != "metal" {
                 return KernelMatch::unsupported("ML Drift parallel PackedMatMul requires Metal");
@@ -2261,6 +2283,9 @@ impl ExecutionProvider for DriftProvider {
         }
         if packed_codecs::is_packing(node, opset) {
             return packed_codecs::prepare_packing(node, Arc::clone(&self.backend));
+        }
+        if sample_logits::matches(node) {
+            return sample_logits::prepare(node, Arc::clone(&self.backend));
         }
         if packed_matmul::parallel::matches(node) {
             return packed_matmul::parallel::prepare(node, Arc::clone(&self.backend));

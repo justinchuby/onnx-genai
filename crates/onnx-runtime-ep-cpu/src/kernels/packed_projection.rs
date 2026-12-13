@@ -1,6 +1,6 @@
 //! Shared explicit packed-projection arithmetic and caller-lane demand.
 use super::block_quantized_matmul::{BlockFormat, linear_packed_prepared, projection_plan};
-use super::decoded_projection::{DecodedProjectionPlan, ProjectionScratch, rayon_decoded_columns};
+use super::decoded_projection::{DecodedProjectionPlan, ProjectionScratch};
 use onnx_runtime_ep_api::{EpError, Result, WorkspaceLayout};
 use onnx_runtime_ir::packed_arithmetic::ActivationArithmetic;
 
@@ -14,22 +14,28 @@ fn error(message: impl Into<String>) -> EpError {
 pub(super) enum PackedProjectionPlan {
     Float32(DecodedProjectionPlan),
     Q8_0,
+    Q8K,
 }
 impl PackedProjectionPlan {
     pub(super) fn for_current_pool(arithmetic: ActivationArithmetic) -> Self {
         match arithmetic {
             ActivationArithmetic::Float32 => Self::Float32(projection_plan()),
             ActivationArithmetic::Q8_0 => Self::Q8_0,
+            ActivationArithmetic::Q8K => Self::Q8K,
         }
     }
     pub(super) fn layout(self, rows: usize, k: usize, n: usize) -> Result<WorkspaceLayout<2>> {
         match self {
             Self::Float32(plan) => plan.layout(rows, k, n),
-            Self::Q8_0 => {
-                let (columns, bytes) = q8_geometry(rows, k, n)?;
+            Self::Q8_0 | Self::Q8K => {
+                let (columns, bytes) = if matches!(self, Self::Q8K) {
+                    q8_k::geometry(rows, k, n)?
+                } else {
+                    q8_geometry(rows, k, n)?
+                };
                 let invalid = || {
                     error(format!(
-                        "q8_0 projection workspace exceeds addressable capacity for rows={rows} K={k} N={n}; reduce projection dimensions"
+                        "packed integer projection workspace exceeds addressable capacity for rows={rows} K={k} N={n}; reduce projection dimensions"
                     ))
                 };
                 WorkspaceLayout::new([
@@ -46,7 +52,7 @@ impl PackedProjectionPlan {
     ) -> Result<std::alloc::Layout> {
         match self {
             Self::Float32(plan) => plan.maximum_layout(rows, projections),
-            Self::Q8_0 => {
+            Self::Q8_0 | Self::Q8K => {
                 let mut bytes = 0;
                 let mut alignment = 1;
                 for (k, n) in projections {
@@ -54,7 +60,7 @@ impl PackedProjectionPlan {
                     bytes = bytes.max(layout.bytes());
                     alignment = alignment.max(layout.alignment());
                 }
-                std::alloc::Layout::from_size_align(bytes,alignment).map_err(|_|error("q8_0 serial projection workspace exceeds addressable capacity; reduce batch dimensions"))
+                std::alloc::Layout::from_size_align(bytes,alignment).map_err(|_|error("packed integer serial projection workspace exceeds addressable capacity; reduce batch dimensions"))
             }
         }
     }
@@ -76,7 +82,47 @@ impl PackedProjectionPlan {
                 format, packed, input, rows, k, n, bias, plan, scratch, output,
             ),
             Self::Q8_0 => project_q8(format, packed, input, rows, k, n, bias, scratch, output),
+            Self::Q8K => q8_k::project(format, packed, input, rows, k, n, bias, scratch, output),
         }
+    }
+}
+
+/// Persistent-weight rows8 support for explicit q8_k Q4_K projections.
+pub(super) mod q8_k_rows8 {
+    use super::*;
+
+    /// Repacked byte count when `format`/`n` admit rows8, else `None`.
+    pub(in crate::kernels) fn bytes(format: BlockFormat, k: usize, n: usize) -> Option<usize> {
+        (q8_k::KFormat::from_format(format).ok() == Some(q8_k::KFormat::Q4K)
+            && n >= q8_k::ROWS8
+            && k != 0)
+            .then(|| q8_k::q4_k_rows8_bytes(k, n))
+            .flatten()
+    }
+    pub(in crate::kernels) fn repack(
+        packed: &[u8],
+        k: usize,
+        n: usize,
+        target: &mut [u8],
+    ) -> Result<()> {
+        q8_k::repack_q4_k_rows8(packed, k, n, target)
+    }
+    #[allow(clippy::too_many_arguments)]
+    pub(in crate::kernels) fn project(
+        format: BlockFormat,
+        packed: &[u8],
+        rows8: &[u8],
+        input: &[f32],
+        rows: usize,
+        k: usize,
+        n: usize,
+        bias: Option<&[f32]>,
+        scratch: &mut ProjectionScratch<'_>,
+        output: &mut [f32],
+    ) -> Result<()> {
+        q8_k::project_rows8(
+            format, packed, rows8, input, rows, k, n, bias, scratch, output,
+        )
     }
 }
 
@@ -121,8 +167,14 @@ impl DotFormat {
     }
 }
 pub(super) fn validate_format(arithmetic: ActivationArithmetic, format: BlockFormat) -> Result<()> {
-    if arithmetic == ActivationArithmetic::Q8_0 {
-        DotFormat::from_format(format)?;
+    match arithmetic {
+        ActivationArithmetic::Float32 => {}
+        ActivationArithmetic::Q8_0 => {
+            DotFormat::from_format(format)?;
+        }
+        ActivationArithmetic::Q8K => {
+            q8_k::KFormat::from_format(format)?;
+        }
     }
     Ok(())
 }
@@ -155,19 +207,27 @@ fn prepare_activations<'a>(
     k: usize,
     bytes: &'a mut [u8],
 ) -> Result<&'a [u8]> {
-    let blocks = k.div_ceil(QK);
+    let stride = k.div_ceil(QK) * ACTIVATION_BYTES;
     for row in 0..rows {
-        for block in 0..blocks {
-            let start = row * k + block * QK;
-            let values = &input[start..(start + QK).min((row + 1) * k)];
-            let target = &mut bytes[(row * blocks + block) * ACTIVATION_BYTES
-                ..(row * blocks + block + 1) * ACTIVATION_BYTES];
-            quantize_activation_block(values, target, row, block)?;
-            #[cfg(test)]
-            ACTIVATION_CONVERSIONS.with(|v| v.set(v.get() + 1));
-        }
+        quantize_q8_0_row(
+            row,
+            &input[row * k..(row + 1) * k],
+            &mut bytes[row * stride..(row + 1) * stride],
+        )?;
     }
     Ok(bytes)
+}
+
+fn quantize_q8_0_row(row: usize, values: &[f32], bytes: &mut [u8]) -> Result<()> {
+    let k = values.len();
+    for block in 0..k.div_ceil(QK) {
+        let values = &values[block * QK..(block * QK + QK).min(k)];
+        let target = &mut bytes[block * ACTIVATION_BYTES..(block + 1) * ACTIVATION_BYTES];
+        quantize_activation_block(values, target, row, block)?;
+        #[cfg(test)]
+        ACTIVATION_CONVERSIONS.with(|v| v.set(v.get() + 1));
+    }
+    Ok(())
 }
 
 pub(super) fn quantize_activation_block(
@@ -206,14 +266,56 @@ pub(super) fn quantize_activation_block(
     Ok(())
 }
 
-impl DotFormat {
-    pub(super) fn scaled_dot(
-        self,
-        weight: &[u8],
-        activation: &[u8],
-        feature: usize,
-        block: usize,
-    ) -> Result<f32> {
+/// One output feature: scaled i32 block dots accumulated in block order from
+/// +0, before any bias. AVX2 hosts compute the same exact block integers.
+fn q8_0_row_dot(
+    format: DotFormat,
+    feature: usize,
+    weights: &[u8],
+    activations: &[u8],
+) -> Result<f32> {
+    #[cfg(target_arch = "x86_64")]
+    if std::arch::is_x86_feature_detected!("avx2") {
+        // SAFETY: AVX2 support was detected at runtime.
+        return unsafe { q8_0_avx2::row_dot(format, feature, weights, activations) };
+    }
+    q8_0_row_dot_scalar(format, feature, weights, activations)
+}
+
+/// Activation rows per Q8_0/Q4_0 weight-row tile (tinyBLAS-style GEMM reuse).
+const TILE_ROWS: usize = 4;
+
+/// [`TILE_ROWS`] outputs for one weight row, each bit-identical to
+/// [`q8_0_row_dot`] on the same activation row.
+fn q8_0_rows4_dot(
+    format: DotFormat,
+    feature: usize,
+    weights: &[u8],
+    activations: [&[u8]; TILE_ROWS],
+) -> Result<[f32; TILE_ROWS]> {
+    #[cfg(target_arch = "x86_64")]
+    if std::arch::is_x86_feature_detected!("avx2") {
+        // SAFETY: AVX2 support was detected at runtime.
+        return unsafe { q8_0_avx2::rows4_dot(format, feature, weights, activations) };
+    }
+    let mut sums = [0f32; TILE_ROWS];
+    for (sum, activation) in sums.iter_mut().zip(activations) {
+        *sum = q8_0_row_dot_scalar(format, feature, weights, activation)?;
+    }
+    Ok(sums)
+}
+fn q8_0_row_dot_scalar(
+    format: DotFormat,
+    feature: usize,
+    weights: &[u8],
+    activations: &[u8],
+) -> Result<f32> {
+    let mut sum = 0.;
+    for (block, (weight, activation)) in weights
+        .chunks_exact(format.bytes())
+        .zip(activations.chunks_exact(ACTIVATION_BYTES))
+        .enumerate()
+    {
         let scale = half::f16::from_le_bytes([weight[0], weight[1]]).to_f32();
         if !scale.is_finite() {
             return Err(error(format!(
@@ -221,7 +323,395 @@ impl DotFormat {
             )));
         }
         let activation_scale = half::f16::from_le_bytes([activation[0], activation[1]]).to_f32();
-        Ok(self.dot(weight, activation) as f32 * (scale * activation_scale))
+        sum += format.dot(weight, activation) as f32 * (scale * activation_scale);
+    }
+    Ok(sum)
+}
+
+#[derive(Clone, Copy, Debug)]
+enum IntegerKind {
+    Q8_0(DotFormat),
+    Q8K(q8_k::KFormat),
+}
+
+/// Quantize-once activation rows and per-output-row integer dots for one
+/// explicit activation arithmetic and weight format. Consumers outside
+/// BlockQuantizedMatMul (grouped selected-bank heads, fused projections) reuse
+/// exactly these primitives, so each output equals the corresponding
+/// BlockQuantizedMatMul integer result bit for bit (bias excluded).
+#[derive(Clone, Copy, Debug)]
+pub(super) struct IntegerRowDot {
+    kind: IntegerKind,
+}
+impl IntegerRowDot {
+    /// `None` for float32; an actionable error when the arithmetic does not
+    /// implement `format`.
+    pub(super) fn new(
+        arithmetic: ActivationArithmetic,
+        format: BlockFormat,
+    ) -> Result<Option<Self>> {
+        let kind = match arithmetic {
+            ActivationArithmetic::Float32 => return Ok(None),
+            ActivationArithmetic::Q8_0 => IntegerKind::Q8_0(DotFormat::from_format(format)?),
+            ActivationArithmetic::Q8K => IntegerKind::Q8K(q8_k::KFormat::from_format(format)?),
+        };
+        Ok(Some(Self { kind }))
+    }
+    pub(super) fn arithmetic(self) -> ActivationArithmetic {
+        match self.kind {
+            IntegerKind::Q8_0(_) => ActivationArithmetic::Q8_0,
+            IntegerKind::Q8K(_) => ActivationArithmetic::Q8K,
+        }
+    }
+    /// Quantized bytes for one activation row of depth `k`.
+    pub(super) fn activation_bytes(self, k: usize) -> Option<usize> {
+        match self.kind {
+            IntegerKind::Q8_0(_) => k.div_ceil(QK).checked_mul(ACTIVATION_BYTES),
+            IntegerKind::Q8K(_) => k.div_ceil(q8_k::QK_K).checked_mul(q8_k::ACTIVATION_BYTES),
+        }
+    }
+    /// Quantize one activation row; `target` has exactly
+    /// [`Self::activation_bytes`] bytes and is fully overwritten on success.
+    pub(super) fn quantize(self, row: usize, values: &[f32], target: &mut [u8]) -> Result<()> {
+        if Some(target.len()) != self.activation_bytes(values.len()) {
+            return Err(error(format!(
+                "{} activation row {row} has {} quantized bytes for K={}; bind the exact quantized row workspace",
+                self.arithmetic().name(),
+                target.len(),
+                values.len()
+            )));
+        }
+        match self.kind {
+            IntegerKind::Q8_0(_) => quantize_q8_0_row(row, values, target),
+            IntegerKind::Q8K(_) => q8_k::quantize_row(row, values, target),
+        }
+    }
+    /// Integer dot of one encoded weight row with one quantized activation row.
+    #[cfg(test)]
+    pub(super) fn dot(self, feature: usize, weights: &[u8], activation: &[u8]) -> Result<f32> {
+        match self.kind {
+            IntegerKind::Q8_0(format) => q8_0_row_dot(format, feature, weights, activation),
+            IntegerKind::Q8K(format) => Ok(format.row_dot()(weights, activation)),
+        }
+    }
+    /// Integer outputs for features `features` over `rows` quantized
+    /// activation rows, reusing the same register tiles as
+    /// BlockQuantizedMatMul (q8_k: 4 weight rows per activation load; q8_0:
+    /// 4 activation rows per weight row). Every `emit(row, feature, dot)`
+    /// value is bit-identical to [`Self::dot`] (bias excluded).
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn strip(
+        self,
+        packed: &[u8],
+        row_bytes: usize,
+        activations: &[u8],
+        activation_stride: usize,
+        rows: usize,
+        features: std::ops::Range<usize>,
+        mut emit: impl FnMut(usize, usize, f32),
+    ) -> Result<()> {
+        let weights = |feature: usize| &packed[feature * row_bytes..(feature + 1) * row_bytes];
+        let activation =
+            |row: usize| &activations[row * activation_stride..(row + 1) * activation_stride];
+        match self.kind {
+            IntegerKind::Q8K(format) => {
+                let tile_gemm16 = format.tile_gemm16_dot();
+                let tile_gemm8 = format.tile_gemm8_dot();
+                let tile_gemm4 = format.tile_gemm4_dot();
+                let tile_dot = format.tile_dot();
+                let row_dot = format.row_dot();
+                let mut feature = features.start;
+                while feature + q8_k::TILE <= features.end {
+                    let tile = std::array::from_fn(|lane| weights(feature + lane));
+                    let mut row = 0;
+                    if let Some(gemm16) = tile_gemm16 {
+                        while row + q8_k::GEMM_ROWS16 <= rows {
+                            let a16 = std::array::from_fn(|offset| activation(row + offset));
+                            for (offset, dots) in gemm16(tile, a16).into_iter().enumerate() {
+                                for (lane, dot) in dots.into_iter().enumerate() {
+                                    emit(row + offset, feature + lane, dot);
+                                }
+                            }
+                            row += q8_k::GEMM_ROWS16;
+                        }
+                    }
+                    if let Some(gemm8) = tile_gemm8 {
+                        while row + q8_k::GEMM_ROWS8 <= rows {
+                            let a8 = std::array::from_fn(|offset| activation(row + offset));
+                            for (offset, dots) in gemm8(tile, a8).into_iter().enumerate() {
+                                for (lane, dot) in dots.into_iter().enumerate() {
+                                    emit(row + offset, feature + lane, dot);
+                                }
+                            }
+                            row += q8_k::GEMM_ROWS8;
+                        }
+                    }
+                    if let Some(gemm4) = tile_gemm4 {
+                        while row + q8_k::GEMM_ROWS <= rows {
+                            let a4 = std::array::from_fn(|offset| activation(row + offset));
+                            for (offset, dots) in gemm4(tile, a4).into_iter().enumerate() {
+                                for (lane, dot) in dots.into_iter().enumerate() {
+                                    emit(row + offset, feature + lane, dot);
+                                }
+                            }
+                            row += q8_k::GEMM_ROWS;
+                        }
+                    }
+                    for row in row..rows {
+                        for (lane, dot) in tile_dot(tile, activation(row)).into_iter().enumerate() {
+                            emit(row, feature + lane, dot);
+                        }
+                    }
+                    feature += q8_k::TILE;
+                }
+                for feature in feature..features.end {
+                    for row in 0..rows {
+                        emit(row, feature, row_dot(weights(feature), activation(row)));
+                    }
+                }
+            }
+            IntegerKind::Q8_0(format) => {
+                #[cfg(target_arch = "x86_64")]
+                let has_avx2 = std::arch::is_x86_feature_detected!("avx2");
+                #[cfg(not(target_arch = "x86_64"))]
+                let has_avx2 = false;
+
+                #[cfg_attr(not(target_arch = "x86_64"), allow(unused_mut))]
+                let mut feature = features.start;
+                if has_avx2 {
+                    #[cfg(target_arch = "x86_64")]
+                    {
+                        if rows == 1 {
+                            let act = activation(0);
+                            while feature + q8_0_avx2::FEATURES8 <= features.end {
+                                let w8 = std::array::from_fn(|i| weights(feature + i));
+                                let dots = q8_0_avx2::features8_dot(format, feature, w8, act)?;
+                                for (i, dot) in dots.into_iter().enumerate() {
+                                    emit(0, feature + i, dot);
+                                }
+                                feature += q8_0_avx2::FEATURES8;
+                            }
+                            while feature + q8_0_avx2::FEATURES4 <= features.end {
+                                let w4 = std::array::from_fn(|i| weights(feature + i));
+                                let dots = q8_0_avx2::features4_dot(format, feature, w4, act)?;
+                                for (i, dot) in dots.into_iter().enumerate() {
+                                    emit(0, feature + i, dot);
+                                }
+                                feature += q8_0_avx2::FEATURES4;
+                            }
+                        } else {
+                            while feature + q8_0_avx2::FEATURES4 <= features.end {
+                                let w4 = std::array::from_fn(|i| weights(feature + i));
+                                let mut row = 0;
+                                while row + TILE_ROWS <= rows {
+                                    let a4 = std::array::from_fn(|r| activation(row + r));
+                                    let tile =
+                                        q8_0_avx2::rows4_features4_dot(format, feature, w4, a4)?;
+                                    for (r, row_dots) in tile.into_iter().enumerate() {
+                                        for (i, dot) in row_dots.into_iter().enumerate() {
+                                            emit(row + r, feature + i, dot);
+                                        }
+                                    }
+                                    row += TILE_ROWS;
+                                }
+                                for row in row..rows {
+                                    let dots = q8_0_avx2::features4_dot(
+                                        format,
+                                        feature,
+                                        w4,
+                                        activation(row),
+                                    )?;
+                                    for (i, dot) in dots.into_iter().enumerate() {
+                                        emit(row, feature + i, dot);
+                                    }
+                                }
+                                feature += q8_0_avx2::FEATURES4;
+                            }
+                        }
+                    }
+                }
+                for feature in feature..features.end {
+                    let w = weights(feature);
+                    let mut row = 0;
+                    while row + TILE_ROWS <= rows {
+                        let tile = std::array::from_fn(|offset| activation(row + offset));
+                        for (offset, dot) in q8_0_rows4_dot(format, feature, w, tile)?
+                            .into_iter()
+                            .enumerate()
+                        {
+                            emit(row + offset, feature, dot);
+                        }
+                        row += TILE_ROWS;
+                    }
+                    for row in row..rows {
+                        emit(
+                            row,
+                            feature,
+                            q8_0_row_dot(format, feature, w, activation(row))?,
+                        );
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+    /// [`Self::strip`] for a q8_k Q4_K weight with its persistent
+    /// [`q8_k_rows8::repack`] form `rows8` (`n` total output features): full
+    /// 8-aligned groups inside `features` use the rows8 kernel (4-activation-row
+    /// GEMM tiles, single-row tails), every other feature uses [`Self::strip`]
+    /// up to the next group boundary, exactly as standalone
+    /// BlockQuantizedMatMul `project_rows8`. Every emitted value is
+    /// bit-identical to [`Self::dot`].
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn strip_rows8(
+        self,
+        packed: &[u8],
+        rows8: &[u8],
+        row_bytes: usize,
+        n: usize,
+        activations: &[u8],
+        activation_stride: usize,
+        rows: usize,
+        features: std::ops::Range<usize>,
+        mut emit: impl FnMut(usize, usize, f32),
+    ) -> Result<()> {
+        use q8_k::{GEMM_ROWS, GEMM_ROWS8, GEMM_ROWS16, ROWS8};
+        let blocks = activation_stride / q8_k::ACTIVATION_BYTES;
+        let group_stride = blocks * q8_k::Q4_K_ROWS8_BYTES;
+        if !matches!(self.kind, IntegerKind::Q8K(q8_k::KFormat::Q4K))
+            || blocks == 0
+            || activation_stride != blocks * q8_k::ACTIVATION_BYTES
+            || (n / ROWS8).checked_mul(group_stride) != Some(rows8.len())
+            || features.end > n
+        {
+            return Err(error(format!(
+                "rows8 strip requires q8_k activations against a gguf:q4_k weight and its {}-byte repack for N={n}, features {features:?}; got {} arithmetic over {} repacked bytes with activation stride {activation_stride}; repack with q8_k_rows8::repack or use IntegerRowDot::strip",
+                (n / ROWS8).saturating_mul(group_stride),
+                self.arithmetic().name(),
+                rows8.len()
+            )));
+        }
+        let rows8_dot = q8_k::rows8_dot();
+        let rows8_gemm_dot = q8_k::rows8_gemm_dot();
+        let rows8_gemm8_dot = q8_k::rows8_gemm8_dot();
+        let rows8_gemm16_dot = q8_k::rows8_gemm16_dot();
+        let grouped = n / ROWS8 * ROWS8;
+        let activation =
+            |row: usize| &activations[row * activation_stride..(row + 1) * activation_stride];
+        let mut feature = features.start;
+        while feature < features.end {
+            if feature.is_multiple_of(ROWS8) && feature + ROWS8 <= features.end.min(grouped) {
+                let group = &rows8[feature / ROWS8 * group_stride..][..group_stride];
+                let mut row = 0;
+                if let Some(gemm16) = rows8_gemm16_dot {
+                    while row + GEMM_ROWS16 <= rows {
+                        let tile = std::array::from_fn(|offset| activation(row + offset));
+                        for (offset, dots) in gemm16(group, tile).into_iter().enumerate() {
+                            for (lane, dot) in dots.into_iter().enumerate() {
+                                emit(row + offset, feature + lane, dot);
+                            }
+                        }
+                        row += GEMM_ROWS16;
+                    }
+                }
+                if let Some(gemm8) = rows8_gemm8_dot {
+                    while row + GEMM_ROWS8 <= rows {
+                        let tile = std::array::from_fn(|offset| activation(row + offset));
+                        for (offset, dots) in gemm8(group, tile).into_iter().enumerate() {
+                            for (lane, dot) in dots.into_iter().enumerate() {
+                                emit(row + offset, feature + lane, dot);
+                            }
+                        }
+                        row += GEMM_ROWS8;
+                    }
+                }
+                while row + GEMM_ROWS <= rows {
+                    let tile = std::array::from_fn(|offset| activation(row + offset));
+                    for (offset, dots) in rows8_gemm_dot(group, tile).into_iter().enumerate() {
+                        for (lane, dot) in dots.into_iter().enumerate() {
+                            emit(row + offset, feature + lane, dot);
+                        }
+                    }
+                    row += GEMM_ROWS;
+                }
+                for row in row..rows {
+                    for (lane, dot) in rows8_dot(group, activation(row)).into_iter().enumerate() {
+                        emit(row, feature + lane, dot);
+                    }
+                }
+                feature += ROWS8;
+                continue;
+            }
+            let stop = features.end.min((feature / ROWS8 + 1) * ROWS8);
+            self.strip(
+                packed,
+                row_bytes,
+                activations,
+                activation_stride,
+                rows,
+                feature..stop,
+                &mut emit,
+            )?;
+            feature = stop;
+        }
+        Ok(())
+    }
+}
+
+/// Dispatch disjoint column strips `[first..first+count]` writing directly into
+/// row-major `output[rows, n]` without allocating or transposing a column-major
+/// staging buffer. Aligns shard boundaries to multiples of 8 (or 16 for wide N)
+/// so rows8 groups and cache lines never split across workers.
+pub(super) fn dispatch_row_major_columns(
+    output: &mut [f32],
+    rows: usize,
+    n: usize,
+    compute: &(dyn Fn(usize, usize, *mut f32) -> Result<()> + Sync),
+) -> Result<()> {
+    if output.is_empty() || rows == 0 || n == 0 {
+        return Ok(());
+    }
+    let width = crate::kernels::decoded_projection::active_projection_pool_width();
+    if width <= 1 || n <= 8 {
+        return compute(0, n, output.as_mut_ptr());
+    }
+    let per_shard = n.div_ceil(width).next_multiple_of(8).min(n);
+    let shards = n.div_ceil(per_shard);
+    if shards <= 1 {
+        return compute(0, n, output.as_mut_ptr());
+    }
+    #[derive(Clone, Copy)]
+    struct SendPtr(*mut f32);
+    // SAFETY: each shard writes exclusively to disjoint columns `first..first+count`
+    // in every row `0..rows` of `output`.
+    unsafe impl Send for SendPtr {}
+    unsafe impl Sync for SendPtr {}
+
+    let ptr = SendPtr(output.as_mut_ptr());
+    if crate::kernels::decoded_projection::in_explicit_rayon_pool() {
+        use rayon::prelude::*;
+        return (0..shards).into_par_iter().try_for_each(|shard| {
+            let first = shard * per_shard;
+            let count = (n - first).min(per_shard);
+            let p = ptr;
+            compute(first, count, p.0)
+        });
+    }
+    let failure = std::sync::Mutex::new(None);
+    crate::task_runtime::for_each_range(shards, 1, |start, end| {
+        let p = ptr;
+        for shard in start..end {
+            let first = shard * per_shard;
+            let count = (n - first).min(per_shard);
+            if let Err(err) = compute(first, count, p.0) {
+                failure.lock().unwrap().get_or_insert(err);
+                return;
+            }
+        }
+    });
+    match failure.into_inner().unwrap() {
+        Some(err) => Err(err),
+        None => Ok(()),
     }
 }
 
@@ -251,52 +741,46 @@ fn project_q8(
             "q8_0 projection storage does not match rows={rows}, K={k}, N={n}; supply exact activation, packed weight, output and bias lengths"
         )));
     }
-    let (column_count, activation_bytes) = q8_geometry(rows, k, n)?;
-    let (column_major, activation_storage) =
-        scratch.split_initialized_bytes(column_count, activation_bytes)?;
+    let (_, activation_bytes) = q8_geometry(rows, k, n)?;
+    let (_, activation_storage) = scratch.split_initialized_bytes(0, activation_bytes)?;
     if output.is_empty() {
         return Ok(());
     }
     let activations = prepare_activations(input, rows, k, activation_storage)?;
-    let transpose = rows > 1 && n > 1;
-    let columns = if transpose {
-        &mut *column_major
-    } else {
-        &mut *output
+    let activation_stride = blocks * ACTIVATION_BYTES;
+    let dot = IntegerRowDot {
+        kind: IntegerKind::Q8_0(format),
     };
-    rayon_decoded_columns(columns, rows, &|first, columns| {
-        for (local, values) in columns.chunks_exact_mut(rows).enumerate() {
-            let feature = first + local;
-            for (row, value) in values.iter_mut().enumerate() {
-                let mut sum = 0.;
-                for block in 0..blocks {
-                    let weight = &packed[feature * stride + block * format.bytes()
-                        ..feature * stride + (block + 1) * format.bytes()];
-                    let activation = &activations[(row * blocks + block) * ACTIVATION_BYTES
-                        ..(row * blocks + block + 1) * ACTIVATION_BYTES];
-                    sum += format.scaled_dot(weight, activation, feature, block)?;
+    dispatch_row_major_columns(output, rows, n, &|first, count, out_ptr| {
+        dot.strip(
+            packed,
+            stride,
+            activations,
+            activation_stride,
+            rows,
+            first..first + count,
+            |row, feature, val| {
+                let b = bias.map_or(0., |b| b[feature]);
+                // SAFETY: disjoint columns `first..first+count` across `0..rows`.
+                unsafe {
+                    *out_ptr.add(row * n + feature) = val + b;
                 }
-                *value = sum + bias.map_or(0., |bias| bias[feature]);
-            }
-        }
-        Ok(())
+            },
+        )
     })?;
-    if transpose {
-        for (row, target) in output.chunks_exact_mut(n).enumerate() {
-            for (feature, value) in target.iter_mut().enumerate() {
-                *value = column_major[feature * rows + row];
-            }
-        }
-    }
     onnx_runtime_ep_api::record_kernel_variant!(
         "packed_projection.q8_0",
-        "grouped Q8 activation integer dots: rows={rows}, K={k}, N={n}"
+        "grouped Q8 activation integer dots (direct row-major): rows={rows}, K={k}, N={n}"
     );
     Ok(())
 }
 
 #[cfg(test)]
 thread_local! { static ACTIVATION_CONVERSIONS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) }; }
+#[cfg(target_arch = "x86_64")]
+mod q8_0_avx2;
+mod q8_k;
+
 #[cfg(test)]
 mod tests;
 

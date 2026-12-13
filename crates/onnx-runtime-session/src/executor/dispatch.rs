@@ -246,25 +246,6 @@ fn refill_in_info(
     Ok(())
 }
 
-/// Whether GroupQueryAttention with capacity-bound (persistently bound, aliased
-/// in-place) present-KV outputs sizes its present shape from the host-known
-/// past-KV physical capacity instead of reading `seqlens_k`/`total_sequence_length`
-/// back to host per layer. On by default — this removes the dominant blocking
-/// scalar-D2H cost of eager decode (the present extent equals the fixed capacity,
-/// so the read-back is redundant). Disable via `ONNX_GENAI_GQA_SHAPE_ONDEVICE=0`
-/// to restore the always-read-back path (escape hatch for debugging).
-fn gqa_shape_capacity_bound_enabled() -> bool {
-    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ENABLED.get_or_init(|| {
-        std::env::var("ONNX_GENAI_GQA_SHAPE_ONDEVICE")
-            .ok()
-            .as_deref()
-            .map(str::trim)
-            .map(str::to_ascii_lowercase)
-            .is_none_or(|v| !matches!(v.as_str(), "0" | "false" | "off" | "no"))
-    })
-}
-
 struct WeightStoreRegionSource<'a>(&'a onnx_runtime_loader::weights::WeightStore);
 
 impl MmapRegionSource for WeightStoreRegionSource<'_> {
@@ -1413,7 +1394,7 @@ impl Executor {
             let geometry = Geometry::from_node(node, x.len()).map_err(invalid)?;
             let explicit = inputs.get(2).copied().flatten().map(|value| {
                 rules::validate_control_shape(x.len(), &input_shapes[2]).map_err(invalid)?;
-                self.shape_input_i64(value, &input_shapes[2], input_dtypes[2]).ok_or_else(|| {
+                self.shape_input_i64(value, &input_shapes[2], input_dtypes[2], external).ok_or_else(|| {
                     invalid("MaxUnpool: cannot read output_shape; supply an accessible rank-1 Int64 shape tensor".into())
                 })
             }).transpose()?;
@@ -1448,7 +1429,6 @@ impl Executor {
             // GQA node whose present outputs are NOT capacity-bound (e.g. a
             // growing `past ⧺ current` cache) still reads `total_sequence_length`.
             let gqa_present_capacity_bound = is_gqa
-                && gqa_shape_capacity_bound_enabled()
                 && !external.outputs.is_empty()
                 && outputs
                     .get(1)
@@ -1519,9 +1499,19 @@ impl Executor {
                         }
                         v.and_then(|vid| {
                             if node.is_default_domain() && node.op_type == "Compress" && i == 1 {
-                                self.compress_condition_i64(vid, &input_shapes[i], input_dtypes[i])
+                                self.compress_condition_i64(
+                                    vid,
+                                    &input_shapes[i],
+                                    input_dtypes[i],
+                                    external,
+                                )
                             } else {
-                                self.shape_input_i64(vid, &input_shapes[i], input_dtypes[i])
+                                self.shape_input_i64(
+                                    vid,
+                                    &input_shapes[i],
+                                    input_dtypes[i],
+                                    external,
+                                )
                             }
                         })
                     })
@@ -1536,9 +1526,9 @@ impl Executor {
                     }
                     v.and_then(|vid| {
                         if node.is_default_domain() && node.op_type == "NonMaxSuppression" {
-                            self.nms_input_f64(vid, &input_shapes[i], input_dtypes[i])
+                            self.nms_input_f64(vid, &input_shapes[i], input_dtypes[i], external)
                         } else {
-                            self.shape_input_f64(vid, &input_shapes[i], input_dtypes[i])
+                            self.shape_input_f64(vid, &input_shapes[i], input_dtypes[i], external)
                         }
                     })
                 })
@@ -2027,25 +2017,14 @@ impl Executor {
         vid: ValueId,
         shape: &[usize],
         dtype: DataType,
+        external: &ExternalBindings<'_>,
     ) -> Option<Vec<i64>> {
         if !bounded_shape_input(dtype, shape) {
             return None;
         }
         let max_bytes = MAX_SHAPE_DATA_ELEMS.checked_mul(dtype.byte_size())?;
-        if let Some(view) = self.views.get(&vid) {
-            let source = self.buffers.get(&view.source)?;
-            if source.len() > max_bytes {
-                return None;
-            }
-        }
-        if self
-            .seq_elem_values
-            .get(&vid)
-            .is_some_and(|elem| elem.root_len() > max_bytes)
-        {
-            return None;
-        }
-        self.input_i64(vid, shape, dtype)
+        let bytes = self.shape_input_bytes(vid, shape, dtype, Some(max_bytes), external)?;
+        bytes_as_i64(&bytes, dtype)
     }
 
     fn compress_condition_i64(
@@ -2053,25 +2032,14 @@ impl Executor {
         vid: ValueId,
         shape: &[usize],
         dtype: DataType,
+        external: &ExternalBindings<'_>,
     ) -> Option<Vec<i64>> {
         if !bounded_compress_condition(dtype, shape) {
             return None;
         }
         let max_bytes = shape[0].checked_mul(dtype.byte_size())?;
-        if let Some(view) = self.views.get(&vid) {
-            let source = self.buffers.get(&view.source)?;
-            if source.len() > max_bytes {
-                return None;
-            }
-        }
-        if self
-            .seq_elem_values
-            .get(&vid)
-            .is_some_and(|elem| elem.root_len() > max_bytes)
-        {
-            return None;
-        }
-        self.input_i64(vid, shape, dtype)
+        let bytes = self.shape_input_bytes(vid, shape, dtype, Some(max_bytes), external)?;
+        bytes_as_i64(&bytes, dtype)
     }
 
     pub(super) fn shape_input_f64(
@@ -2079,6 +2047,7 @@ impl Executor {
         vid: ValueId,
         shape: &[usize],
         dtype: DataType,
+        external: &ExternalBindings<'_>,
     ) -> Option<Vec<f64>> {
         if !matches!(dtype, DataType::Float32 | DataType::Float64)
             || shape.len() > 1
@@ -2090,20 +2059,7 @@ impl Executor {
             return None;
         }
         let max_bytes = MAX_SHAPE_DATA_ELEMS.checked_mul(dtype.byte_size())?;
-        if let Some(view) = self.views.get(&vid) {
-            let source = self.buffers.get(&view.source)?;
-            if source.len() > max_bytes {
-                return None;
-            }
-        }
-        if self
-            .seq_elem_values
-            .get(&vid)
-            .is_some_and(|elem| elem.root_len() > max_bytes)
-        {
-            return None;
-        }
-        let bytes = self.contiguous_bytes(vid, shape, dtype).ok()?;
+        let bytes = self.shape_input_bytes(vid, shape, dtype, Some(max_bytes), external)?;
         bytes_as_f64(&bytes, dtype)
     }
 
@@ -2116,12 +2072,65 @@ impl Executor {
         vid: ValueId,
         shape: &[usize],
         dtype: DataType,
+        external: &ExternalBindings<'_>,
     ) -> Option<Vec<f64>> {
         if dtype != DataType::Float32 {
             return None;
         }
-        let bytes = self.contiguous_bytes(vid, shape, dtype).ok()?;
+        let bytes = self.shape_input_bytes(vid, shape, dtype, None, external)?;
         bytes_as_f64(&bytes, dtype)
+    }
+
+    fn shape_input_bytes(
+        &self,
+        vid: ValueId,
+        shape: &[usize],
+        dtype: DataType,
+        max_bytes: Option<usize>,
+        external: &ExternalBindings<'_>,
+    ) -> Option<Vec<u8>> {
+        let binding = |value| {
+            external
+                .inputs
+                .get(&value)
+                .or_else(|| external.outputs.get(&value))
+        };
+        let source = binding(vid)
+            .map(|source| (source, source.strides.as_deref(), 0))
+            .or_else(|| {
+                let view = self.views.get(&vid)?;
+                Some((
+                    binding(view.source)?,
+                    Some(view.strides.as_slice()),
+                    view.byte_offset,
+                ))
+            });
+        if let Some((source, strides, offset)) = source {
+            if max_bytes.is_some_and(|limit| source.len > limit) {
+                return None;
+            }
+            // Scoped loans deliberately have no executor-owned staging. Read
+            // the same live binding (and view geometry) that the kernel sees.
+            let tensor = self
+                .materialize_external_tensor(source, dtype, shape.to_vec(), strides, offset)
+                .ok()?;
+            return Some(tensor.as_bytes().to_vec());
+        }
+        if let Some(limit) = max_bytes {
+            if let Some(view) = self.views.get(&vid)
+                && self.buffers.get(&view.source)?.len() > limit
+            {
+                return None;
+            }
+            if self
+                .seq_elem_values
+                .get(&vid)
+                .is_some_and(|elem| elem.root_len() > limit)
+            {
+                return None;
+            }
+        }
+        self.contiguous_bytes(vid, shape, dtype).ok()
     }
 }
 

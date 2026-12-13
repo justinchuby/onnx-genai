@@ -57,10 +57,12 @@ pub mod dispatch_ledger;
 pub mod dtype;
 pub mod kernels;
 pub mod optimizer;
+pub mod packed_fp32_fusion;
 pub(crate) mod persistent_pool_width;
 pub mod provider;
 mod resources;
 mod scoped_scratch;
+pub mod storage_attention_fusion;
 pub mod strided;
 pub mod task_runtime;
 #[cfg(test)]

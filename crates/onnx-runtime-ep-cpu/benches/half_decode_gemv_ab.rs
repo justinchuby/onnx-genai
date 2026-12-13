@@ -228,11 +228,6 @@ fn main() {
         ],
     };
     println!(
-        "half_gemv={} half_gebp={}",
-        std::env::var("ONNX_GENAI_CPU_MM_HALF_GEMV").unwrap_or_else(|_| "default(on)".into()),
-        std::env::var("ONNX_GENAI_CPU_MM_HALF_GEBP").unwrap_or_else(|_| "default(on)".into())
-    );
-    println!(
         "{:>6} {:>8} {:>6} {:>7} {:>10} {:>10} {:>9} {:>8} {:>10} {:>18}",
         "dtype", "shape", "k", "n", "cold_ms", "steady_ms", "GB/s", "gflops", "max_rel", "digest"
     );

@@ -458,3 +458,51 @@ impl InferenceSession {
     pub fn register_custom_ops(path: &Path) -> Result<()>;
 }
 ```
+
+## 9. Native CPU storage-aware attention
+
+The CPU claim path can lower standard `Attention` with explicit half-storage
+load/store boundaries to `pkg.nxrt._private::StorageAttention` version 1. This
+does not relax standard ONNX Q/K type relationships. The private operator keeps
+Float32 queries, results, debug QK outputs and accumulation, while each K/V
+cache independently retains Float32, Float16 or BFloat16 storage. Current and
+past storage types must agree per cache.
+
+The lowering preserves public cache value identities and redirects `Shape` and
+`Size` consumers to equivalent storage tensors. Actual Float32 consumers retain
+their casts. A published Float32 present cache or incompatible store consumer
+prevents that storage-boundary rewrite.
+
+The kernel reads past/current cache segments without a whole-cache Float32
+decode or concatenation, reuses bounded conversion tiles across grouped query
+heads, and writes newly owned present tensors in their declared storage type.
+Existing histories are not mutated.
+
+Independent query rows share a bounded set of tasks, including batch-one MQA
+where a KV-head-only partition would remain serial. Each task reuses its
+conversion tiles within the query range; capture retains the full-KV scalar
+path. Dispatch uses the active resident decode pool or the existing task
+runtime, not a second pool.
+
+The private kernel declares its checked per-task score/query/K/V workspace
+through the standard preparation hooks. The executor/provider owns and reuses
+the governed high-water allocation across calls, lending disjoint slots only
+for the synchronous invocation. Missing, short or misaligned workspace fails
+before output commit; there is no kernel-global/thread-local cache or
+whole-kernel scratch lock. Input normalization, mask/output staging and owned
+present-cache construction remain separate from this tiled workspace; this
+does not claim allocation-free execution.
+
+`ONNX_GENAI_ATTENTION_KV_COMPUTE_DTYPE` is captured when the CPU pass is created:
+`storage` (default) retains operand precision and leaves all-Float32 attention on
+its existing fast path. Explicit `float32`, `float16` or `bfloat16` selects the
+storage-aware path and its temporary K/V arithmetic representation for eligible
+Float32-query attention. Temporary rounding never narrows Q or changes retained
+encoder, codec or recurrent history types. Unknown policy values fail session
+optimization.
+
+Lowered nodes record `source_opset` as the resolved implemented Attention schema
+revision (23, 24 or 25), separately from private version 1, and
+`kv_compute_dtype` as ONNX dtype 0 (storage), 1 (Float32), 10 (Float16), or 16
+(BFloat16). Causal/window/mask, softcap, GQA and QK-capture attributes retain their
+source meanings.

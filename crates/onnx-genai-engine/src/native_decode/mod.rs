@@ -208,6 +208,7 @@ pub struct NativeDecodeSession {
     past: NativePastMap,
     cuda: Option<DecodeCudaState>,
     cpu_kv: Option<DecodeCpuKvState>,
+    cpu_step_cache: cpu::CpuStepInputCache,
     trace: TraceContext,
     pub(crate) current_len: usize,
     last_conditioning: Option<NativeConditioningOutputs>,
@@ -2986,6 +2987,13 @@ impl NativeDecodeSession {
         self.rewind_inner(target_len)
     }
 
+    pub(crate) fn bound_model_source(&self) -> crate::native_model_source::NativeModelSource {
+        crate::native_model_source::NativeModelSource::BoundGraph {
+            graph: Box::new(self.session.graph().clone()),
+            weights: Arc::clone(self.session.initializer_store()),
+        }
+    }
+
     pub fn reset(&mut self) -> anyhow::Result<()> {
         anyhow::ensure!(
             !self.has_resident_plan() || self.current_len == 0,
@@ -3008,6 +3016,7 @@ impl NativeDecodeSession {
         }
         self.rewind(0)?;
         self.shared_state_pool = None;
+        self.cpu_step_cache.clear();
         Ok(())
     }
 

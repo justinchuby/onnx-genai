@@ -9,6 +9,7 @@ use anyhow::Context as _;
 pub struct ProcessorWorkspace {
     scope: ProcessorAllocationScope,
     constraint: Option<crate::PreparedConstraint>,
+    prepared_logits_len: Option<usize>,
     floats: Vec<Option<ProcessorArray<f32>>>,
     indices: Vec<Option<ProcessorArray<usize>>>,
     flags: Vec<Option<ProcessorArray<bool>>>,
@@ -19,14 +20,29 @@ impl ProcessorWorkspace {
         Self {
             scope: scope.clone(),
             constraint: None,
+            prepared_logits_len: None,
             floats: Vec::new(),
             indices: Vec::new(),
             flags: Vec::new(),
             tokens: Vec::new(),
         }
     }
-    pub(crate) fn set_constraint(&mut self, prepared: crate::PreparedConstraint) {
+    pub(crate) fn set_constraint(
+        &mut self,
+        prepared: crate::PreparedConstraint,
+        logits_len: usize,
+    ) {
         self.constraint = Some(prepared);
+        self.prepared_logits_len = Some(logits_len);
+    }
+    pub(crate) fn validate_prepared_logits_len(&self, logits_len: usize) -> anyhow::Result<()> {
+        if let Some(expected) = self.prepared_logits_len {
+            anyhow::ensure!(
+                expected == logits_len,
+                "constraint workspace was prepared for {expected} candidate logits, not {logits_len}; prepare the processor for this exact logits row width"
+            );
+        }
+        Ok(())
     }
     pub(crate) fn take_constraint(&mut self) -> anyhow::Result<crate::PreparedConstraint> {
         self.constraint.take().context("constraint workspace was not prepared or was consumed twice; prepare the same processor step before execution")

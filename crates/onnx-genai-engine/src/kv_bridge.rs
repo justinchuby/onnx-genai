@@ -470,42 +470,30 @@ pub(crate) fn mirror_present_kv_to_pages(
         .enumerate()
         .map(|(idx, name)| (name.as_str(), idx))
         .collect::<HashMap<_, _>>();
-    let layer_data = kv_model
+    let layer_indices = kv_model
         .layers
         .iter()
         .map(|layer| {
-            let key = outputs[*output_lookup
+            let key_idx = *output_lookup
                 .get(layer.key_present.as_str())
-                .with_context(|| format!("missing output '{}'", layer.key_present))?]
-            .to_vec_f32_lossy()?;
-            let key_shape = outputs[*output_lookup
-                .get(layer.key_present.as_str())
-                .with_context(|| format!("missing output '{}'", layer.key_present))?]
-            .shape()
-            .to_vec();
-            let value = outputs[*output_lookup
+                .with_context(|| format!("missing output '{}'", layer.key_present))?;
+            let value_idx = *output_lookup
                 .get(layer.value_present.as_str())
-                .with_context(|| format!("missing output '{}'", layer.value_present))?]
-            .to_vec_f32_lossy()?;
-            let value_shape = outputs[*output_lookup
-                .get(layer.value_present.as_str())
-                .with_context(|| format!("missing output '{}'", layer.value_present))?]
-            .shape()
-            .to_vec();
-            Ok((key, key_shape, value, value_shape))
+                .with_context(|| format!("missing output '{}'", layer.value_present))?;
+            Ok((key_idx, value_idx))
         })
         .collect::<anyhow::Result<Vec<_>>>()?;
 
     for offset in 0..input_len {
         let token_pos = past_len + offset;
-        let owned_layers = layer_data
+        let owned_layers = layer_indices
             .iter()
             .enumerate()
-            .map(|(layer_idx, (key, key_shape, value, value_shape))| {
+            .map(|(layer_idx, &(key_idx, value_idx))| {
                 let layer_config = kv_model.layer_tensor_config(layer_idx);
                 Ok((
-                    extract_present_token(key, key_shape, layer_config, token_pos)?,
-                    extract_present_token(value, value_shape, layer_config, token_pos)?,
+                    extract_present_token_from_value(&outputs[key_idx], layer_config, token_pos)?,
+                    extract_present_token_from_value(&outputs[value_idx], layer_config, token_pos)?,
                 ))
             })
             .collect::<anyhow::Result<Vec<(Vec<f32>, Vec<f32>)>>>()?;
@@ -526,6 +514,104 @@ pub(crate) fn mirror_present_kv_to_pages(
     Ok(())
 }
 
+/// Extract a single token's `[num_kv_heads * head_dim]` slice directly from a
+/// host-resident `Value`'s raw bytes without copying or widening the full
+/// `[0..past_len + input_len]` cache.
+pub(crate) fn extract_present_token_from_value(
+    value: &Value,
+    config: PageTensorConfig,
+    token_pos: usize,
+) -> anyhow::Result<Vec<f32>> {
+    let shape = value.shape();
+    let dtype = value.dtype();
+    let raw = value
+        .as_raw_bytes()
+        .with_context(|| format!("read host present KV tensor ({dtype:?} {shape:?})"))?;
+    let elem_bytes = match dtype {
+        DataType::Float32 => 4usize,
+        DataType::Float16 | DataType::BFloat16 => 2usize,
+        other => anyhow::bail!(
+            "cannot mirror {other:?} present KV tensor to f32 pages; expected Float32, Float16, or BFloat16"
+        ),
+    };
+    let axes = kv_tensor_axes(shape, config, token_pos)?;
+    let strides = row_major_strides(shape);
+    let head_stride = strides[axes.head];
+    let seq_offset = token_pos
+        .checked_mul(strides[axes.sequence])
+        .context("present KV sequence offset overflow")?;
+    let dim_stride = strides[axes.head_dim];
+    let numel = raw.len() / elem_bytes;
+    let mut token = Vec::with_capacity(config.num_kv_heads * config.head_dim);
+
+    let decode_elem = |flat: usize| -> anyhow::Result<f32> {
+        anyhow::ensure!(flat < numel, "present KV tensor index out of bounds");
+        let off = flat * elem_bytes;
+        Ok(match dtype {
+            DataType::Float32 => {
+                f32::from_le_bytes([raw[off], raw[off + 1], raw[off + 2], raw[off + 3]])
+            }
+            DataType::Float16 => {
+                half::f16::from_bits(u16::from_le_bytes([raw[off], raw[off + 1]])).to_f32()
+            }
+            DataType::BFloat16 => {
+                half::bf16::from_bits(u16::from_le_bytes([raw[off], raw[off + 1]])).to_f32()
+            }
+            _ => unreachable!("checked above"),
+        })
+    };
+
+    for head in 0..config.num_kv_heads {
+        let base = seq_offset
+            .checked_add(
+                head.checked_mul(head_stride)
+                    .context("present KV head offset overflow")?,
+            )
+            .context("present KV base offset overflow")?;
+        if dim_stride == 1 {
+            let end = base
+                .checked_add(config.head_dim)
+                .context("present KV head_dim end overflow")?;
+            anyhow::ensure!(end <= numel, "present KV tensor index out of bounds");
+            let slice = &raw[base * elem_bytes..end * elem_bytes];
+            match dtype {
+                DataType::Float32 => {
+                    for chunk in slice.chunks_exact(4) {
+                        token.push(f32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]));
+                    }
+                }
+                DataType::Float16 => {
+                    for chunk in slice.chunks_exact(2) {
+                        token.push(
+                            half::f16::from_bits(u16::from_le_bytes([chunk[0], chunk[1]])).to_f32(),
+                        );
+                    }
+                }
+                DataType::BFloat16 => {
+                    for chunk in slice.chunks_exact(2) {
+                        token.push(
+                            half::bf16::from_bits(u16::from_le_bytes([chunk[0], chunk[1]]))
+                                .to_f32(),
+                        );
+                    }
+                }
+                _ => unreachable!("checked above"),
+            }
+        } else {
+            for dim in 0..config.head_dim {
+                let flat = base
+                    .checked_add(
+                        dim.checked_mul(dim_stride)
+                            .context("present KV dim offset overflow")?,
+                    )
+                    .context("present KV flat index overflow")?;
+                token.push(decode_elem(flat)?);
+            }
+        }
+    }
+    Ok(token)
+}
+
 pub(crate) fn extract_present_token(
     data: &[f32],
     shape: &[i64],
@@ -534,23 +620,41 @@ pub(crate) fn extract_present_token(
 ) -> anyhow::Result<Vec<f32>> {
     let axes = kv_tensor_axes(shape, config, token_pos)?;
     let strides = row_major_strides(shape);
+    let head_stride = strides[axes.head];
+    let seq_offset = token_pos
+        .checked_mul(strides[axes.sequence])
+        .context("present KV sequence offset overflow")?;
+    let dim_stride = strides[axes.head_dim];
     let mut token = Vec::with_capacity(config.num_kv_heads * config.head_dim);
     for head in 0..config.num_kv_heads {
-        for dim in 0..config.head_dim {
-            let mut indices = vec![0_usize; shape.len()];
-            indices[axes.head] = head;
-            indices[axes.sequence] = token_pos;
-            indices[axes.head_dim] = dim;
-            let flat = indices
-                .iter()
-                .zip(strides.iter())
-                .map(|(idx, stride)| idx * stride)
-                .sum::<usize>();
-            token.push(
-                *data
-                    .get(flat)
-                    .context("present KV tensor index out of bounds")?,
-            );
+        let base = seq_offset
+            .checked_add(
+                head.checked_mul(head_stride)
+                    .context("present KV head offset overflow")?,
+            )
+            .context("present KV base offset overflow")?;
+        if dim_stride == 1 {
+            let end = base
+                .checked_add(config.head_dim)
+                .context("present KV head_dim end overflow")?;
+            let slice = data
+                .get(base..end)
+                .context("present KV tensor index out of bounds")?;
+            token.extend_from_slice(slice);
+        } else {
+            for dim in 0..config.head_dim {
+                let flat = base
+                    .checked_add(
+                        dim.checked_mul(dim_stride)
+                            .context("present KV dim offset overflow")?,
+                    )
+                    .context("present KV flat index overflow")?;
+                token.push(
+                    *data
+                        .get(flat)
+                        .context("present KV tensor index out of bounds")?,
+                );
+            }
         }
     }
     Ok(token)
@@ -1782,6 +1886,62 @@ mod tests {
                 .to_string()
                 .contains("index out of bounds")
         );
+    }
+
+    #[test]
+    fn extracts_tokens_from_present_value_across_dtypes_without_full_widening() -> anyhow::Result<()>
+    {
+        let config = PageTensorConfig {
+            num_layers: 1,
+            num_kv_heads: 2,
+            head_dim: 2,
+            page_size: 2,
+            dtype: KvDType::F32,
+        };
+        let shape = [1_i64, 2, 3, 2];
+        let f32_data: Vec<f32> = (0..12).map(|v| (v as f32) * 0.5 - 1.5).collect();
+        let expected = extract_present_token(&f32_data, &shape, config, 2)?;
+
+        let f32_val = Value::from_vec_f32(f32_data.clone(), &shape)?;
+        assert_eq!(
+            extract_present_token_from_value(&f32_val, config, 2)?,
+            expected
+        );
+
+        let f16_bits: Vec<u16> = f32_data
+            .iter()
+            .map(|&v| half::f16::from_f32(v).to_bits())
+            .collect();
+        let f16_val = Value::from_vec_f16_bits(f16_bits, &shape)?;
+        let f16_expected: Vec<f32> = expected
+            .iter()
+            .map(|&v| half::f16::from_f32(v).to_f32())
+            .collect();
+        assert_eq!(
+            extract_present_token_from_value(&f16_val, config, 2)?,
+            f16_expected
+        );
+
+        let bf16_bits: Vec<u16> = f32_data
+            .iter()
+            .map(|&v| half::bf16::from_f32(v).to_bits())
+            .collect();
+        let bf16_val = Value::from_vec_bf16_bits(bf16_bits, &shape)?;
+        let bf16_expected: Vec<f32> = expected
+            .iter()
+            .map(|&v| half::bf16::from_f32(v).to_f32())
+            .collect();
+        assert_eq!(
+            extract_present_token_from_value(&bf16_val, config, 2)?,
+            bf16_expected
+        );
+
+        // Unsupported dtype fails with an actionable message.
+        let i64_val = Value::from_vec_i64(vec![0; 12], &shape)?;
+        let err = extract_present_token_from_value(&i64_val, config, 2)
+            .expect_err("Int64 present KV must be rejected");
+        assert!(err.to_string().contains("cannot mirror"), "{err}");
+        Ok(())
     }
 
     fn mirrors_present_append_range_into_paged_cache() -> anyhow::Result<()> {

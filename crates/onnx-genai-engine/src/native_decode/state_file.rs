@@ -300,8 +300,19 @@ impl NativeDecodeSession {
         let validated_nodes = validated.nodes;
         let payload_len = layout.payload_bytes()?;
         let allocator = self.session.host_tensor_allocator()?;
+        let target_cpu = self.cpu_kv.as_ref();
+        let cpu_entry_count = target_cpu.map_or(0, |cpu| cpu.state_layout().count());
+        let past_map_count = if target_cpu.is_some() {
+            layout.past.len()
+        } else {
+            layout
+                .past
+                .len()
+                .checked_add(layout.cpu.as_ref().map_or(0, Vec::len))
+                .context("Native target past tensor count overflows")?
+        };
         let row_metadata = times(
-            layout.cpu.as_ref().map_or(0, Vec::len) as u64,
+            cpu_entry_count as u64,
             std::mem::size_of::<cpu::CpuKvSnapshotEntry>() as u64,
         )?;
         let semantic_bytes = layout
@@ -328,7 +339,7 @@ impl NativeDecodeSession {
                             .and_then(|bytes| bytes.checked_add(4 * std::mem::size_of::<usize>() as u64))
                             .context("Native read-container header size overflows; reduce the imported state")?,
                         times(
-                            layout.past.len() as u64,
+                            past_map_count as u64,
                             (std::mem::size_of::<(String, onnx_runtime_session::PendingHostTensor)>() as u64)
                                 .checked_add(std::mem::size_of::<(String, Arc<super::past_state::NativePastTensor>)>() as u64)
                                 .and_then(|bytes| bytes.checked_mul(4))
@@ -339,8 +350,58 @@ impl NativeDecodeSession {
                 )?,
             )?,
         )?;
-        let mut past = HashMap::with_capacity(layout.past.len());
+        let mut past = HashMap::with_capacity(past_map_count);
+        let import_past_to_cpu = target_cpu.is_some() && layout.cpu.is_none();
+        let cpu_slots: HashMap<&str, (usize, (String, String))> = if import_past_to_cpu {
+            target_cpu
+                .expect("checked above")
+                .state_layout()
+                .enumerate()
+                .map(|(idx, (pair, _, _))| (pair.1.as_str(), (idx, pair.clone())))
+                .collect()
+        } else {
+            HashMap::new()
+        };
+        let mut imported_cpu_entries: Vec<Option<cpu::CpuKvSnapshotEntry>> = if import_past_to_cpu {
+            (0..cpu_entry_count).map(|_| None).collect()
+        } else {
+            Vec::new()
+        };
         for spec in layout.past {
+            if let Some(&(idx, ref pair)) = cpu_slots.get(spec.name.as_str()) {
+                let kind = dtype(spec.dtype)?;
+                anyhow::ensure!(
+                    spec.shape.len() == 4,
+                    "Native state tensor '{}' must be rank-4 to import into CPU KV storage",
+                    spec.name
+                );
+                let blocks = spec.shape[0]
+                    .checked_mul(spec.shape[1])
+                    .context("Native CPU KV batch/head extent overflows")?;
+                let row_size = spec.shape[2]
+                    .checked_mul(spec.shape[3])
+                    .and_then(|n| n.checked_mul(kind.byte_size()))
+                    .context("Native CPU KV live row byte size overflows")?;
+                let mut rows = cpu::CpuKvSnapshotRows::read_candidate(
+                    &allocator,
+                    blocks,
+                    row_size,
+                    publication.clone(),
+                )?;
+                rows.fill(|row| {
+                    reader.read_exact(row).context(
+                        "read complete Native CPU KV row payload; restore an intact state file",
+                    )?;
+                    Ok(())
+                })?;
+                imported_cpu_entries[idx] = Some(cpu::CpuKvSnapshotEntry {
+                    pair: pair.clone(),
+                    shape: spec.shape,
+                    dtype: kind,
+                    rows,
+                });
+                continue;
+            }
             let mut read = Ok(());
             let tensor=onnx_runtime_session::PendingHostTensor::new(allocator.fill(dtype(spec.dtype)?,spec.shape,|bytes| {
                 read=reader.read_exact(bytes);
@@ -355,14 +416,13 @@ impl NativeDecodeSession {
             })?;
             past.insert(spec.name, tensor);
         }
-        let cpu_kv = layout
-            .cpu
-            .map(|entries| -> anyhow::Result<_> {
+        let cpu_kv = match (layout.cpu, target_cpu) {
+            (Some(entries), Some(_)) => {
                 let mut decoded = Vec::with_capacity(entries.len());
                 for spec in entries {
                     let (blocks, row_size) = spec.rows()?;
                     let mut rows = cpu::CpuKvSnapshotRows::read_candidate(
-                        &self.session.host_tensor_allocator()?,
+                        &allocator,
                         blocks,
                         usize::try_from(row_size).context("Native CPU KV live row exceeds host address space; restore a smaller state")?,
                         publication.clone(),
@@ -380,12 +440,83 @@ impl NativeDecodeSession {
                         rows,
                     });
                 }
-                Ok(cpu::CpuKvSnapshot {
+                Some(cpu::CpuKvSnapshot {
                     logical_len: layout.len,
                     entries: decoded,
                 })
-            })
-            .transpose()?;
+            }
+            (Some(entries), None) => {
+                // Cross-mode restore: file saved in-place CPU KV rows, target
+                // executor uses the host-copy past map. The payload bytes are
+                // already contiguous `[1, H, layout.len, D]`.
+                for spec in entries {
+                    let mut read = Ok(());
+                    let tensor = onnx_runtime_session::PendingHostTensor::new(
+                        allocator
+                            .fill(dtype(spec.dtype)?, spec.shape, |bytes| {
+                                read = reader.read_exact(bytes);
+                                Ok(())
+                            })
+                            .with_context(|| {
+                                format!(
+                                    "admit imported Native CPU KV tensor '{}' before reading; release Host headroom or restore a smaller state",
+                                    spec.pair.1
+                                )
+                            })?,
+                    );
+                    read.with_context(|| {
+                        format!(
+                            "read complete Native CPU KV tensor '{}'; restore an intact file",
+                            spec.pair.1
+                        )
+                    })?;
+                    past.insert(spec.pair.1, tensor);
+                }
+                None
+            }
+            (None, Some(cpu)) => {
+                // Cross-mode restore: file saved host-copy `past` tensors,
+                // target executor uses persistent in-place CPU KV bindings.
+                let mut entries = Vec::with_capacity(cpu_entry_count);
+                for (slot, (pair, phys_shape, kind)) in
+                    imported_cpu_entries.into_iter().zip(cpu.state_layout())
+                {
+                    let entry = match slot {
+                        Some(entry) => entry,
+                        None => {
+                            anyhow::ensure!(
+                                layout.len == 0,
+                                "Native state file is missing CPU KV tensor '{}'; restore an intact file",
+                                pair.1
+                            );
+                            let mut shape = phys_shape.to_vec();
+                            shape[2] = 0;
+                            let blocks = phys_shape[0]
+                                .checked_mul(phys_shape[1])
+                                .context("Native CPU KV batch/head extent overflows")?;
+                            let rows = cpu::CpuKvSnapshotRows::read_candidate(
+                                &allocator,
+                                blocks,
+                                0,
+                                publication.clone(),
+                            )?;
+                            cpu::CpuKvSnapshotEntry {
+                                pair: pair.clone(),
+                                shape,
+                                dtype: kind,
+                                rows,
+                            }
+                        }
+                    };
+                    entries.push(entry);
+                }
+                Some(cpu::CpuKvSnapshot {
+                    logical_len: layout.len,
+                    entries,
+                })
+            }
+            (None, None) => None,
+        };
         let last_conditioning = layout.hidden.as_ref().map(|specs| -> anyhow::Result<_> {
             let len = specs.iter().try_fold(0usize, |n, spec| n.checked_add(spec.width).context("Native conditioning feature count overflows"))?;
             let mut offsets = onnx_runtime_session::PendingHostArray::new(allocator.array::<u64>(specs.len().checked_add(1).context("Native conditioning offset count overflows")?)
@@ -519,19 +650,58 @@ impl NativeDecodeSession {
             "Native file contains unrecognized semantic participants; restore its original graph"
         );
         let expected_cpu = self.cpu_kv.as_ref();
-        anyhow::ensure!(
-            layout.cpu.is_some() == expected_cpu.is_some(),
-            "Native state CPU KV storage mode differs from this executor; load with the original state storage configuration"
-        );
         let mut expected = self
             .present_to_past
             .values()
             .map(String::as_str)
             .collect::<HashSet<_>>();
-        if let Some(cpu) = expected_cpu {
-            for (pair, _, _) in cpu.state_layout() {
-                expected.remove(pair.1.as_str());
+        match (&layout.cpu, expected_cpu) {
+            (Some(_), Some(cpu)) => {
+                for (pair, _, _) in cpu.state_layout() {
+                    expected.remove(pair.1.as_str());
+                }
             }
+            (Some(specs), None) => {
+                // Cross-mode restore: validate every in-place CPU KV binding
+                // against the model's declared ports and remove it from the
+                // remaining `layout.past` inventory.
+                for spec in specs {
+                    anyhow::ensure!(
+                        self.present_to_past.get(&spec.pair.0).map(String::as_str)
+                            == Some(spec.pair.1.as_str())
+                            && expected.remove(spec.pair.1.as_str()),
+                        "Native state CPU KV binding {:?} is unexpected or duplicated for this model; restore an intact file",
+                        spec.pair
+                    );
+                    let kind = dtype(spec.dtype)?;
+                    let meta = self
+                        .session
+                        .inputs()
+                        .iter()
+                        .find(|m| m.name == spec.pair.1)
+                        .with_context(|| {
+                            format!(
+                                "Native state port '{}' is absent from the loaded model",
+                                spec.pair.1
+                            )
+                        })?;
+                    anyhow::ensure!(
+                        meta.dtype == kind
+                            && meta.shape.len() == 4
+                            && spec.shape.len() == 4
+                            && spec.shape[0] == 1
+                            && spec.shape[2] == layout.len
+                            && meta.shape.iter().enumerate().all(|(i, dim)| match dim {
+                                Dim::Static(n) => spec.shape[i] == *n,
+                                Dim::Symbolic(_) => matches!(i, 0 | 2),
+                            }),
+                        "Native state CPU KV binding {:?} has mismatched dtype/geometry/cursor for this model; load its original model",
+                        spec.pair
+                    );
+                    spec.rows()?;
+                }
+            }
+            (None, Some(_)) | (None, None) => {}
         }
         if layout.len == 0 {
             expected.retain(|name| {
@@ -573,6 +743,29 @@ impl NativeDecodeSession {
                 "Native state tensor '{}' dtype/rank differs from declared model port; load its original model",
                 spec.name
             );
+            // Cross-mode host-copy -> in-place CPU KV preflight: verify exact
+            // destination binding geometry (`batch == 1`, static heads/dim,
+            // exact dtype and `layout.len`) before reserving or reading bytes.
+            if layout.cpu.is_none()
+                && let Some(cpu) = expected_cpu
+                && let Some((_, phys_shape, cpu_kind)) =
+                    cpu.state_layout().find(|(pair, _, _)| pair.1 == spec.name)
+            {
+                anyhow::ensure!(
+                    kind == cpu_kind
+                        && spec.shape.len() == 4
+                        && phys_shape.len() == 4
+                        && spec.shape[2] == layout.len
+                        && spec
+                            .shape
+                            .iter()
+                            .zip(phys_shape)
+                            .enumerate()
+                            .all(|(i, (a, b))| i == 2 || a == b),
+                    "Native state tensor '{}' does not match destination CPU KV binding geometry/dtype; restore a compatible state file",
+                    spec.name
+                );
+            }
             let facts = csa::RecordTensorFacts::contiguous(kind, &spec.shape);
             if let Some(record) = self.compressed_state.record_for_past(&spec.name) {
                 csa::validate_record_transition(record, facts, facts, layout.len, layout.len, 1)?;

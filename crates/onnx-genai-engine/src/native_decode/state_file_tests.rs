@@ -264,6 +264,72 @@ fn state_file_restores_live_cpu_rows_into_a_smaller_initial_capacity() -> anyhow
     Ok(())
 }
 
+#[test]
+fn state_file_cross_mode_restores_between_inplace_and_host_copy_cpu_kv() -> anyhow::Result<()> {
+    let root = path("tiny-native-scalar-gqa");
+
+    // 1. Save from an in-place CPU KV executor, restore into a host-copy executor.
+    let mut inplace_engine = load(&root)?;
+    assert!(
+        inplace_engine
+            .native_session
+            .as_ref()
+            .unwrap()
+            .cpu_kv
+            .is_some()
+    );
+    let src = inplace_engine.create_session()?;
+    inplace_engine.generate_in_session(src, request(vec![0], 4))?;
+    let inplace_file = save(&mut inplace_engine, src)?;
+    let tokens = inplace_engine.native_sessions[&src].tokens.clone();
+    let expected = inplace_engine
+        .generate_in_session(src, request(tokens.clone(), 2))?
+        .token_ids;
+    drop(inplace_engine);
+
+    let mut copy_engine = load(&root)?;
+    copy_engine.native_session.as_mut().unwrap().cpu_kv = None;
+    let copy_target = copy_engine.create_session()?;
+    copy_engine.restore_native_session_state(
+        copy_target,
+        &mut inplace_file.as_slice(),
+        NativeStateFileLimits::default(),
+    )?;
+    // 2. Save from the host-copy executor, verify continuation matches, then
+    //    restore that host-copy file back into a fresh in-place executor.
+    let copy_file = save(&mut copy_engine, copy_target)?;
+    assert_eq!(
+        copy_engine
+            .generate_in_session(copy_target, request(tokens.clone(), 2))?
+            .token_ids,
+        expected
+    );
+    drop(copy_engine);
+
+    let mut restored_inplace = load(&root)?;
+    assert!(
+        restored_inplace
+            .native_session
+            .as_ref()
+            .unwrap()
+            .cpu_kv
+            .is_some()
+    );
+    let inplace_target = restored_inplace.create_session()?;
+    restored_inplace.restore_native_session_state(
+        inplace_target,
+        &mut copy_file.as_slice(),
+        NativeStateFileLimits::default(),
+    )?;
+    assert_eq!(
+        restored_inplace
+            .generate_in_session(inplace_target, request(tokens, 2))?
+            .token_ids,
+        expected
+    );
+    Ok(())
+}
+
 fn edit_manifest(
     file: &[u8],
     edit: impl FnOnce(&mut serde_json::Value),

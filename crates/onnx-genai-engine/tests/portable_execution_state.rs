@@ -355,7 +355,7 @@ fn nested_package() -> anyhow::Result<tempfile::TempDir> {
         }
     }
     let model = temporary.path().join("model.onnx.textproto");
-    let mut text = std::fs::read_to_string(&model)?;
+    let mut text = std::fs::read_to_string(&model)?.replace("\r\n", "\n");
     let start = text
         .find("  node {\n    output: \"logits\"\n    name: \"semantic-random-stream\"")
         .expect("the authored fixture has one explicit logits stream");

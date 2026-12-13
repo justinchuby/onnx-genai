@@ -9,7 +9,7 @@ use onnx_genai_metadata::{
     RealtimeMode,
     realtime::{RealtimeContract, RealtimeOperation, realtime_contract},
 };
-use onnx_genai_model_io::Value;
+use onnx_genai_model_io::{DataType, Value};
 
 /// One admitted native quantum. Audio is mono normalized PCM at the contract's
 /// input rate; token inputs have already been assembled with package prompting.
@@ -40,6 +40,9 @@ pub struct RealtimeOutput {
     pub tokens: Vec<u32>,
     pub audio: Vec<f32>,
     pub done: bool,
+    /// Model-authored termination provenance; absent for workflows that do not
+    /// distinguish natural completion from reaching the supplied allowance.
+    pub output_limit_reached: Option<bool>,
     pub needs_input: bool,
     /// Counts for this quantum, not a fabricated duration-based estimate.
     pub prompt_tokens: usize,
@@ -516,6 +519,14 @@ impl RealtimeSession<'_> {
         &self.contract
     }
 
+    /// Snapshot synchronous workflow-stage timing without ending the session.
+    /// These engine counters exclude transport and client playback buffering.
+    pub fn workflow_performance_diagnostic(
+        &self,
+    ) -> crate::pipeline::WorkflowPerformanceDiagnostic {
+        self.engine.workflow_performance_diagnostic()
+    }
+
     pub fn step(
         &mut self,
         input: RealtimeInput<'_>,
@@ -800,12 +811,32 @@ impl RealtimeSession<'_> {
                 );
             }
             let done = done.to_vec_bool()?[0];
+            let output_limit_reached = if self.contract.output("output_limit_reached").is_some() {
+                let reached = value("output_limit_reached")?;
+                ensure!(
+                    reached.dtype() == DataType::Bool && reached.shape().is_empty(),
+                    "realtime output_limit_reached must be a bool scalar, got {:?} {:?}; bind the workflow's scalar termination-provenance flag",
+                    reached.dtype(),
+                    reached.shape()
+                );
+                let reached = reached.to_vec_bool()?[0];
+                ensure!(
+                    !reached
+                        || (done
+                            && operation != RealtimeOperation::Cancel
+                            && matches!(budget, RealtimeTokenBudget::Remaining(limit) if u64::try_from(output_tokens)? == limit)),
+                    "realtime output_limit_reached requires a terminal non-cancel quantum consuming its remaining allowance; report the actual model stop cause"
+                );
+                Some(reached)
+            } else {
+                None
+            };
             if let Some(grammar) = self.grammar.as_mut() {
                 grammar.history.commit_tokens(prepared_history.take().context("realtime grammar lost its staged history admission; prepare before invoking the native quantum")?,&tokens)?;
                 grammar.text_ended |= tokens
                     .last()
                     .is_some_and(|token| grammar.endings.contains(token));
-                let at_response_limit = matches!(budget, RealtimeTokenBudget::Remaining(limit) if u64::try_from(output_tokens)? == limit);
+                let at_response_limit = output_limit_reached.unwrap_or(matches!(budget, RealtimeTokenBudget::Remaining(limit) if u64::try_from(output_tokens)? == limit));
                 if done
                     && operation != RealtimeOperation::Cancel
                     && !grammar.text_ended
@@ -824,6 +855,7 @@ impl RealtimeSession<'_> {
                 tokens,
                 audio,
                 done,
+                output_limit_reached,
                 needs_input,
                 prompt_tokens: count("prompt_tokens")?,
                 output_tokens,
@@ -1715,6 +1747,86 @@ mod tests {
             assert!(!output.needs_input);
         }
         assert!(session.grammar.is_none());
+        Ok(())
+    }
+
+    #[test]
+    fn native_realtime_limit_provenance_requires_a_terminal_fully_consumed_allowance()
+    -> anyhow::Result<()> {
+        let root = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../../tests/fixtures/onnx_genai_workflows/realtime-constrained");
+        for (claim, terminal, budget, constrained, valid) in [
+            (true, true, RealtimeTokenBudget::Remaining(1), false, true),
+            (false, true, RealtimeTokenBudget::Remaining(1), false, true),
+            (true, true, RealtimeTokenBudget::Remaining(2), false, false),
+            (true, true, RealtimeTokenBudget::Unlimited, false, false),
+            (true, false, RealtimeTokenBudget::Remaining(1), false, false),
+            (true, true, RealtimeTokenBudget::Remaining(1), true, true),
+            (false, true, RealtimeTokenBudget::Remaining(1), true, false),
+        ] {
+            let package = tempfile::tempdir()?;
+            std::fs::copy(
+                root.join("tokenizer.json"),
+                package.path().join("tokenizer.json"),
+            )?;
+            let mut metadata: serde_yaml::Value = serde_yaml::from_str(&std::fs::read_to_string(
+                root.join("inference_metadata.yaml"),
+            )?)?;
+            metadata["profiles"]["live"]["outputs"]["output_limit_reached"] = "limited".into();
+            let workflow = &mut metadata["pipeline"]["workflow"];
+            workflow["outputs"]["limited"] = workflow["outputs"]["done"].clone();
+            workflow["steps"][0]["outputs"]["limited"] = "chunk.limited".into();
+            workflow["steps"]
+                .as_sequence_mut()
+                .unwrap()
+                .push(serde_yaml::from_str(
+                    "{kind: emit, value: chunk.limited, output: limited, mode: replace}",
+                )?);
+            std::fs::write(
+                package.path().join("inference_metadata.yaml"),
+                serde_yaml::to_string(&metadata)?,
+            )?;
+            let mut graph = std::fs::read_to_string(root.join("model.onnx.textproto"))?
+                .replace("graph { name: \"stateful_realtime_quantum\"", &format!(
+                    "graph {{ name: \"stateful_realtime_quantum\"\ninitializer {{ name: \"limit_claim\" data_type: 9 int32_data: {} }}\nnode {{ input: \"responding\" input: \"limit_claim\" output: \"limited\" op_type: \"And\" }}\noutput {{ name: \"limited\" type {{ tensor_type {{ elem_type: 9 shape {{}} }} }} }}",
+                    i32::from(claim)));
+            if !terminal {
+                graph = graph.replace(
+                    "node { input: \"responding\" input: \"cancelling\" output: \"done\" op_type: \"Or\" }",
+                    "node { input: \"cancelling\" output: \"done\" op_type: \"Identity\" }");
+            }
+            std::fs::write(package.path().join("model.onnx.textproto"), graph)?;
+            let mut engine = Engine::from_dir(package.path(), crate::fixture_engine_config())?;
+            let (mut session, initial) = engine.open_realtime_session(
+                RealtimeMode::Realtime,
+                &[],
+                TextResources::default(),
+                crate::GenerationControl::new(),
+            )?;
+            assert_eq!(initial.output_limit_reached, Some(false));
+            if constrained {
+                session.set_constraint(Some(crate::GenerateConstraint::Regex {
+                    pattern: "hello world".into(),
+                    prefix: String::new(),
+                }))?;
+            }
+            let result = session.step(
+                RealtimeInput::Generate(&[4]),
+                budget,
+                crate::GenerationControl::new(),
+            );
+            if valid {
+                assert_eq!(result?.output_limit_reached, Some(claim));
+            } else {
+                let failure = result.unwrap_err();
+                let diagnostic = if constrained && !claim {
+                    "constrained grammar"
+                } else {
+                    "output_limit_reached"
+                };
+                assert!(failure.to_string().contains(diagnostic), "{failure:#}");
+            }
+        }
         Ok(())
     }
 

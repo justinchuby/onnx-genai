@@ -147,10 +147,6 @@ fn main() {
         _ => vec![1, 8, 64, 256],
     };
     println!(
-        "half_gebp={}",
-        std::env::var("ONNX_GENAI_CPU_MM_HALF_GEBP").unwrap_or_else(|_| "default(on)".into())
-    );
-    println!(
         "{:>6} {:>6} {:>6} {:>5} {:>10} {:>10} {:>10} {:>10} {:>18}",
         "dtype", "k", "n", "m", "cold_ms", "steady_ms", "gflops", "max_rel", "digest"
     );

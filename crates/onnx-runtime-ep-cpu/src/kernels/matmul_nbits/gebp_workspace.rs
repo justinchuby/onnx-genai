@@ -42,13 +42,8 @@ impl<'a> QuantWorkspace<'a> {
                     )
                     && kernel.block_size.is_multiple_of(2)
                     && crate::backend::has_simd_x86()
-                    && int4_prefill_gebp_enabled()
             }
-            8 => {
-                m >= INT8_PREFILL_GEBP_MIN_ROWS
-                    && crate::backend::has_simd_x86()
-                    && int8_prefill_gebp_enabled()
-            }
+            8 => m >= INT8_PREFILL_GEBP_MIN_ROWS && crate::backend::has_simd_x86(),
             _ => false,
         };
         if !eligible {

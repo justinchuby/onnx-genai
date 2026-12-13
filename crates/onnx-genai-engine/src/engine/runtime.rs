@@ -7108,7 +7108,10 @@ mod tests {
         Ok(())
     }
 
-    #[cfg(all(feature = "native-backend", any(target_os = "linux", target_os = "macos")))]
+    #[cfg(all(
+        feature = "native-backend",
+        any(target_os = "linux", target_os = "macos")
+    ))]
     fn check_resident_named_turn(growing: bool) -> anyhow::Result<()> {
         let mut engine = tiny_native_cold_engine()?;
         let (_directory, decoder) =
@@ -7117,7 +7120,10 @@ mod tests {
         exercise_resident_named_turn(&mut engine, growing)
     }
 
-    #[cfg(all(feature = "native-backend", any(target_os = "linux", target_os = "macos")))]
+    #[cfg(all(
+        feature = "native-backend",
+        any(target_os = "linux", target_os = "macos")
+    ))]
     #[test]
     #[ignore = "requires NVIDIA CUDA device 0 and a trusted CUDA cdylib; set NXRT_CUDA_PLUGIN_PATH"]
     fn resident_named_growing_governed_cuda_shared_image() -> anyhow::Result<()> {
@@ -7175,7 +7181,10 @@ mod tests {
         Ok(())
     }
 
-    #[cfg(all(feature = "native-backend", any(target_os = "linux", target_os = "macos")))]
+    #[cfg(all(
+        feature = "native-backend",
+        any(target_os = "linux", target_os = "macos")
+    ))]
     fn exercise_resident_named_turn(engine: &mut Engine, growing: bool) -> anyhow::Result<()> {
         use crate::pipeline::{GenerationBoundary, GenerationControl, StreamingGenerationControl};
 
@@ -7266,7 +7275,10 @@ mod tests {
             let mut over_limit = request(12);
             over_limit.prompt = vec![12, 13].into();
             let error = engine.generate_in_session(owner, over_limit).unwrap_err();
-            assert!(format!("{error:#}").contains("above its authored maximum"), "{error:#}");
+            assert!(
+                format!("{error:#}").contains("above its authored maximum"),
+                "{error:#}"
+            );
             assert_eq!(engine.native_session.as_ref().unwrap().current_len(), 3);
             assert_eq!(engine.session_token_count(owner)?, 4);
             let continued = engine.generate_in_session(owner, request(12))?;

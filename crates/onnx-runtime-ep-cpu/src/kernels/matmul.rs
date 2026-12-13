@@ -3289,24 +3289,11 @@ fn output_overlaps_input(
 /// the weight-transpose cache.
 #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
 pub(crate) fn half_decode_gemv_enabled() -> bool {
-    // Gated identically to the thread-local below rather than on bare `test`:
-    // the two are equivalent only because this function is already x86-only, and
-    // adding a non-x86 arm should not silently reference a symbol that does not
-    // exist there.
     #[cfg(all(test, any(target_arch = "x86", target_arch = "x86_64")))]
     if let Some(forced) = HALF_DECODE_GEMV_OVERRIDE.with(std::cell::Cell::get) {
         return forced;
     }
-    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ENABLED.get_or_init(|| {
-        std::env::var("ONNX_GENAI_CPU_MM_HALF_GEMV")
-            .ok()
-            .map(|value| {
-                let value = value.trim();
-                value.is_empty() || (value != "0" && !value.eq_ignore_ascii_case("off"))
-            })
-            .unwrap_or(true)
-    })
+    true
 }
 
 #[cfg(all(test, any(target_arch = "x86", target_arch = "x86_64")))]
@@ -3599,28 +3586,6 @@ fn half_prefill_gebp_selected(format: HalfFormat, m: usize, k: usize, n: usize) 
 /// fork/join stops paying at the same scale.
 #[cfg(target_arch = "x86_64")]
 const HALF_PREFILL_GEBP_MIN_WEIGHT: usize = 1_048_576;
-
-/// Whether the fused widen-pack prefill GEBP is enabled. On by default;
-/// `ONNX_GENAI_CPU_MM_HALF_GEBP=0` (or `off`) restores the blocked half GEMM
-/// for the whole process, so a regression can be bisected in the field without
-/// a rebuild. Read-only env probe -- production never mutates it at runtime.
-///
-/// Read once and cached, like `x86_bf16::native_available`: the doc says "for
-/// the whole process", and a `OnceLock` is what makes that literally true
-/// rather than "for every call that happens to read the same value".
-#[cfg(target_arch = "x86_64")]
-fn half_prefill_gebp_enabled() -> bool {
-    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ENABLED.get_or_init(|| {
-        std::env::var("ONNX_GENAI_CPU_MM_HALF_GEBP")
-            .ok()
-            .map(|value| {
-                let value = value.trim();
-                value.is_empty() || (value != "0" && !value.eq_ignore_ascii_case("off"))
-            })
-            .unwrap_or(true)
-    })
-}
 
 #[cfg(all(test, target_arch = "x86_64"))]
 thread_local! {
@@ -6988,6 +6953,7 @@ mod tests {
                                 dtype: b.dtype,
                                 shape: &b.shape,
                                 bytes: &b.bytes,
+                                immutable_owner: None,
                             }),
                         ],
                     )
@@ -8402,9 +8368,8 @@ mod tests {
                     };
                     let expect_native_bf16 =
                         format == HalfFormat::Bf16 && x86_bf16::native_available();
-                    let expect_gebp = !expect_native_bf16
-                        && half_prefill_gebp_selected(format, m, k, n)
-                        && half_prefill_gebp_enabled();
+                    let expect_gebp =
+                        !expect_native_bf16 && half_prefill_gebp_selected(format, m, k, n);
                     let want = (u64::from(expect_gebp), u64::from(expect_native_bf16));
                     assert_eq!(
                         (half_prefill_gebp_calls(), half_native_bf16_calls()),
@@ -11155,6 +11120,9 @@ mod weight_cache_accounting {
             | "DynamicQuantizeMatMul"
             | "MatMulIntegerToFloat"
             | "BlockQuantizedMatMul"
+            | "BlockQuantizedMultiMatMul"
+            | "BlockQuantizedSwiGLU"
+            | "BlockQuantizedShortConv"
             | "BlockQuantizedMoE"
             | "GatherBlockQuantized" => {
                 NoWeightCache("owns a separately governed packed-weight cache")
@@ -11202,6 +11170,25 @@ mod weight_cache_accounting {
                     "borrows expert banks and decodes dot products into execution-local scratch without retaining transposes",
                 )
             }
+
+            onnx_runtime_ir::packed_matmul::OP | onnx_runtime_ir::packed_matmul::HALF_OP => {
+                NoWeightCache(
+                    "reads packed or pre-transposed half weights directly without MatMulPrepack caching",
+                )
+            }
+            "ArgSort" | "CountEqual" | "GeluErf" | "GeluQuick" | "GetRowsBack"
+            | "GgmlPackedAdd" | "GgmlPackedCpy" | "Im2ColBack" | "L2Norm" | "Norm"
+            | "Pool2dBack" | "RepeatBack" | "RmsNorm" | "RmsNormBack" | "RmsNormMul" | "Sgn"
+            | "Step" | "SumRows" | "Trunc" | "Upscale" | "Xielu" => NoWeightCache(
+                "pkg.gguf elementwise, normalization, movement, and backward ops retain no transposed weight cache",
+            ),
+
+            onnx_runtime_ir::storage_attention::OP => NoWeightCache(
+                "retains only attention metadata; uses execution-local tiles and explicit KV inputs/outputs",
+            ),
+            "CompactGroupQueryAttention" => NoWeightCache(
+                "retains only parsed attention attributes; SDPA and candidate KV buffers are execution-local",
+            ),
 
             // Attention/MoE fusions call the shared GEMM on *activations*
             // (Q·K^T, ·V), whose operands are not graph-constant, so no
