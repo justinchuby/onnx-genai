@@ -1549,16 +1549,14 @@ impl NativeDecodeSession {
                 .and_then(|abi| super::prefix_window::Binding::resolve(session.graph(), abi))
                 .is_none()
         {
-            match cpu_inplace_kv_max_len_from_env()? {
-                Some(max_len) => DecodeCpuKvState::new_storage_attention(
-                    &mut session,
-                    &present_to_past,
-                    &state_bindings,
-                    max_len,
-                    state_scope.as_ref(),
-                )?,
-                None => None,
-            }
+            let max_len = cpu_inplace_kv_max_len_from_env()?;
+            DecodeCpuKvState::new_storage_attention(
+                &mut session,
+                &present_to_past,
+                &state_bindings,
+                max_len,
+                state_scope.as_ref(),
+            )?
         } else {
             cpu_kv
         };
