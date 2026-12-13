@@ -173,19 +173,30 @@ impl TopK {
         const SORT_THREADS: u32 = 128;
         if subgroup
             && b == 1
-            && (512..=2048).contains(&channels)
+            && channels >= 512
             && (w as u32) <= u32::MAX / SORT_THREADS
             && requested >= 64
+            && (channels <= 2048 || requested <= 1024)
             && constant_tail_start.is_none_or(|start| start >= 64)
             && builder.supports_x_workgroup(SORT_THREADS)?
         {
-            let source = workgroup_selection_source(
-                self.largest,
-                k,
-                channels,
-                SORT_THREADS,
-                constant_tail_start,
-            );
+            let source = if channels <= 2048 {
+                workgroup_selection_source(
+                    self.largest,
+                    k,
+                    channels,
+                    SORT_THREADS,
+                    constant_tail_start,
+                )
+            } else {
+                workgroup_rolling_selection_source(
+                    self.largest,
+                    k,
+                    channels,
+                    SORT_THREADS,
+                    constant_tail_start,
+                )
+            };
             // SAFETY: a group owns one output row. Pairing makes each sort
             // stage disjoint, and barriers separate read/write stages.
             let pair = unsafe {
@@ -698,6 +709,215 @@ MAIN_FUNCTION($0) {{
       args.indices.Write(low, 0, 0, slice * 2);
       if (slice * 2 + 1 < args.indices.Slices()) args.indices.Write(high, 0, 0, slice * 2 + 1);
     }}
+  }}
+}}
+"#
+    )
+}
+
+fn workgroup_rolling_selection_source(
+    largest: bool,
+    k: i32,
+    channels: i32,
+    threads: u32,
+    constant_tail_start: Option<usize>,
+) -> String {
+    let slot_k = (k as u32).next_power_of_two().max(64);
+    let buf_slots = slot_k * 2;
+    let invert = if largest { "" } else { "key = ~key;" };
+    let (prefix_setup, find_tail, read_index) = if let Some(tail) = constant_tail_start {
+        let setup = format!(
+            r#"
+  threadgroup int ends[{threads}];
+  uint tail_payload = ucl::Reinterpret<float, uint>(args.src.Read(x, y, {tail} / 4)[{tail} % 4]);
+  int prefix_end = 0;
+  for (int slice = local; slice < args.src.Slices(); slice += {threads}) {{
+    float4 payload = args.src.Read(x, y, slice);
+    for (int lane = 0; lane < 4; ++lane) {{
+      int index = slice * 4 + lane;
+      if (index < {channels} && ucl::Reinterpret<float, uint>(payload[lane]) != tail_payload) {{
+        prefix_end = max(prefix_end, index + 1);
+      }}
+    }}
+  }}
+  ends[local] = prefix_end;
+  ucl::SyncThreads<WorkGroup, Local>();
+  for (int stride = {threads} / 2; stride > 0; stride /= 2) {{
+    if (local < stride) ends[local] = max(ends[local], ends[local + stride]);
+    ucl::SyncThreads<WorkGroup, Local>();
+  }}
+  int limit = ends[0];
+"#
+        );
+        let find = format!(
+            r#"
+  uint key;
+  uint order_bits = tail_payload;
+  {FLOAT_ORDER}
+  {invert}
+  int kept = min(limit, {slot_k});
+  int before_tail = 0;
+  int end = kept;
+  while (before_tail < end) {{
+    int mid = (before_tail + end) / 2;
+    if (keys[mid] >= key) before_tail = mid + 1;
+    else end = mid;
+  }}
+"#
+        );
+        let read = format!(
+            r#"
+      int index;
+      if (rank < before_tail) index = indices[rank];
+      else if (rank < before_tail + {channels} - limit) index = limit + rank - before_tail;
+      else index = indices[rank - ({channels} - limit)];
+"#
+        );
+        (setup, find, read)
+    } else {
+        (
+            format!("  int limit = {channels};\n"),
+            String::new(),
+            "int index = indices[rank];".to_owned(),
+        )
+    };
+    format!(
+        r#"
+MAIN_FUNCTION($0) {{
+  threadgroup uint keys[{buf_slots}];
+  threadgroup int indices[{buf_slots}];
+  int local = ucl::GetLocalId<0>();
+  int x = ucl::GetGlobalId<0>() / {threads};
+  int y = ucl::GetGlobalId<1>();
+  if (x >= args.src.Width() || y >= args.src.Height()) return;
+  {prefix_setup}
+  // Load chunk 0 ([0..slot_k]) and bitonic-sort descending.
+  for (int slice = local; slice < {slot_k} / 4; slice += {threads}) {{
+    float4 payload = (slice * 4 < limit) ? args.src.Read(x, y, slice) : ucl::Init<float4>(0.0f);
+    for (int lane = 0; lane < 4; ++lane) {{
+      int index = slice * 4 + lane;
+      bool valid = index < limit;
+      uint key;
+      uint order_bits = ucl::Reinterpret<float, uint>(payload[lane]);
+      {FLOAT_ORDER}
+      {invert}
+      keys[index] = valid ? key : 0u;
+      indices[index] = valid ? index : {channels};
+    }}
+  }}
+  ucl::SyncThreads<WorkGroup, Local>();
+  if (limit > 1) {{
+    for (int width = 2; width <= {slot_k}; width *= 2) {{
+      for (int stride = width / 2; stride > 0; stride /= 2) {{
+        for (int pair = local; pair < {slot_k} / 2; pair += {threads}) {{
+          int left = pair + (pair / stride) * stride;
+          int right = left + stride;
+          uint a = keys[left];
+          uint b = keys[right];
+          int ia = indices[left];
+          int ib = indices[right];
+          bool right_wins = b > a || (b == a && ib < ia);
+          bool descending = (left & width) == 0;
+          if (right_wins == descending) {{
+            keys[left] = b;
+            keys[right] = a;
+            indices[left] = ib;
+            indices[right] = ia;
+          }}
+        }}
+        ucl::SyncThreads<WorkGroup, Local>();
+      }}
+    }}
+  }}
+  // Stream each remaining slot_k chunk: sort ascending into [slot_k..2*slot_k],
+  // then bitonic-merge top slot_k back into [0..slot_k] descending.
+  for (int base = {slot_k}; base < limit; base += {slot_k}) {{
+    int base_slice = base / 4;
+    for (int slice = local; slice < {slot_k} / 4; slice += {threads}) {{
+      int idx0 = base + slice * 4;
+      float4 payload = (idx0 < limit) ? args.src.Read(x, y, base_slice + slice) : ucl::Init<float4>(0.0f);
+      for (int lane = 0; lane < 4; ++lane) {{
+        int index = idx0 + lane;
+        bool valid = index < limit;
+        uint key;
+        uint order_bits = ucl::Reinterpret<float, uint>(payload[lane]);
+        {FLOAT_ORDER}
+        {invert}
+        int dst = {slot_k} + slice * 4 + lane;
+        keys[dst] = valid ? key : 0u;
+        indices[dst] = valid ? index : {channels};
+      }}
+    }}
+    ucl::SyncThreads<WorkGroup, Local>();
+    for (int width = 2; width <= {slot_k}; width *= 2) {{
+      for (int stride = width / 2; stride > 0; stride /= 2) {{
+        for (int pair = local; pair < {slot_k} / 2; pair += {threads}) {{
+          int lp = pair + (pair / stride) * stride;
+          int left = {slot_k} + lp;
+          int right = left + stride;
+          uint a = keys[left];
+          uint b = keys[right];
+          int ia = indices[left];
+          int ib = indices[right];
+          bool right_wins = b > a || (b == a && ib < ia);
+          bool descending = (lp & width) != 0;
+          if (right_wins == descending) {{
+            keys[left] = b;
+            keys[right] = a;
+            indices[left] = ib;
+            indices[right] = ia;
+          }}
+        }}
+        ucl::SyncThreads<WorkGroup, Local>();
+      }}
+    }}
+    // Bitonic merge step 1 (stride = slot_k): keep winners in [0..slot_k].
+    for (int j = local; j < {slot_k}; j += {threads}) {{
+      uint a = keys[j];
+      uint b = keys[{slot_k} + j];
+      int ia = indices[j];
+      int ib = indices[{slot_k} + j];
+      if (b > a || (b == a && ib < ia)) {{
+        keys[j] = b;
+        indices[j] = ib;
+      }}
+    }}
+    ucl::SyncThreads<WorkGroup, Local>();
+    // Bitonic merge step 2: restore [0..slot_k] to descending order.
+    for (int stride = {slot_k} / 2; stride > 0; stride /= 2) {{
+      for (int pair = local; pair < {slot_k} / 2; pair += {threads}) {{
+        int left = pair + (pair / stride) * stride;
+        int right = left + stride;
+        uint a = keys[left];
+        uint b = keys[right];
+        int ia = indices[left];
+        int ib = indices[right];
+        if (b > a || (b == a && ib < ia)) {{
+          keys[left] = b;
+          keys[right] = a;
+          indices[left] = ib;
+          indices[right] = ia;
+        }}
+      }}
+      ucl::SyncThreads<WorkGroup, Local>();
+    }}
+  }}
+  {find_tail}
+  for (int slice = local; slice < args.values.Slices(); slice += {threads}) {{
+    float4 values = ucl::Init<float4>(0.0f);
+    int4 low = ucl::Init<int4>(0);
+    int4 high = ucl::Init<int4>(0);
+    for (int lane = 0; lane < 4; ++lane) {{
+      int rank = slice * 4 + lane;
+      if (rank >= {k}) break;
+      {read_index}
+      values[lane] = args.src.Read(x, y, index / 4)[index % 4];
+      if (lane < 2) low[lane * 2] = index;
+      else high[(lane - 2) * 2] = index;
+    }}
+    args.values.Write(values, x, y, slice);
+    args.indices.Write(low, x, y, slice * 2);
+    if (slice * 2 + 1 < args.indices.Slices()) args.indices.Write(high, x, y, slice * 2 + 1);
   }}
 }}
 "#

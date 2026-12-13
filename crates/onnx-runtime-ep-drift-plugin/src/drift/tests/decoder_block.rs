@@ -9308,3 +9308,80 @@ fn metal_v5_linear_attention_prefill_tiled_matches_reference() -> anyhow::Result
     );
     Ok(())
 }
+
+#[test]
+#[ignore = "requires a built Drift v5 Metal backend"]
+fn metal_v5_topk_rolling_large_channels_matches_reference() -> anyhow::Result<()> {
+    use onnx_runtime_ir::{Attribute, DataType, Node, NodeId, TensorData, WeightRef, static_shape};
+
+    let device = metal_device()?;
+    for (channels, k, masked_from) in [(4096usize, 512usize, 2600usize), (8192, 1024, 4100)] {
+        let mut graph = ir();
+        graph.opset_imports.insert(String::new(), 23);
+        let src_id = graph.create_value(DataType::Float32, static_shape([1, 1, channels]));
+        let k_id = graph.create_value(DataType::Int64, static_shape([1]));
+        graph.set_initializer(
+            k_id,
+            WeightRef::Inline(
+                TensorData::from_raw(DataType::Int64, vec![1], (k as i64).to_le_bytes().to_vec())
+                    .into(),
+            ),
+        );
+        let val_id = graph.create_value(DataType::Float32, static_shape([1, 1, k]));
+        let idx_id = graph.create_value(DataType::Int64, static_shape([1, 1, k]));
+        graph.add_input(src_id);
+        graph.add_output(val_id);
+        graph.add_output(idx_id);
+        let mut topk = Node::new(
+            NodeId(0),
+            "TopK",
+            vec![Some(src_id), Some(k_id)],
+            vec![val_id, idx_id],
+        );
+        topk.attributes.insert("axis".into(), Attribute::Int(-1));
+        topk.attributes.insert("largest".into(), Attribute::Int(1));
+        topk.attributes.insert("sorted".into(), Attribute::Int(1));
+        graph.insert_node(topk);
+
+        let executable = crate::drift::graph::compile(&device, &graph)?;
+        // Include exact ties and a masked -inf suffix to exercise tie-breaking
+        // and multi-chunk bitonic rolling merges.
+        let scores: Vec<f32> = (0..channels)
+            .map(|i| {
+                if i >= masked_from {
+                    f32::NEG_INFINITY
+                } else {
+                    (((i * 97 + 13) % 251) as f32 - 125.0) * 0.25
+                }
+            })
+            .collect();
+        let mut order: Vec<usize> = (0..channels).collect();
+        order.sort_by(|&a, &b| scores[b].total_cmp(&scores[a]).then_with(|| a.cmp(&b)));
+        let expected_vals: Vec<f32> = order[..k].iter().map(|&i| scores[i]).collect();
+        let expected_idx: Vec<i64> = order[..k].iter().map(|&i| i as i64).collect();
+
+        let bsrc = shared(&device, &scores)?;
+        let mut bval = device.allocate(k * 4, true)?;
+        let mut bidx = device.allocate(k * 8, true)?;
+        device.execute(&[Dispatch {
+            executable: &executable,
+            inputs: &[bsrc.span(0..scores.len() * 4)?],
+            outputs: &[bval.span(0..k * 4)?, bidx.span(0..k * 8)?],
+        }])?;
+        assert_eq!(
+            max_abs_difference(bval.host_bytes()?, &expected_vals),
+            0.0,
+            "rolling TopK values mismatch for channels={channels}, k={k}"
+        );
+        let got_idx: Vec<i64> = bidx
+            .host_bytes()?
+            .chunks_exact(8)
+            .map(|b| i64::from_le_bytes(b.try_into().unwrap()))
+            .collect();
+        assert_eq!(
+            got_idx, expected_idx,
+            "rolling TopK indices mismatch for channels={channels}, k={k}"
+        );
+    }
+    Ok(())
+}
