@@ -613,6 +613,10 @@ struct Job {
 struct NodeSense {
     wake: AtomicU32,
     ops: AtomicU32,
+    /// Number of workers currently committed to parking on `wake`.
+    /// Maintained with a two-sided `SeqCst` handshake so `publish` skips the
+    /// futex `wake_all` syscall when all workers are actively spinning.
+    parked: AtomicU32,
     /// Nanoseconds since [`profile_epoch`] at which the current op was
     /// published, written by the dispatcher only while
     /// [`SharedState::profile_workers`] is set.
@@ -944,8 +948,13 @@ impl SharedState {
             // Ordered before the wake bump so a worker that observes the wake
             // (Acquire) also observes this.
             sense.0.ops.fetch_add(1, Ordering::Release);
-            sense.0.wake.fetch_add(1, Ordering::Release);
-            atomic_wait::wake_all(&sense.0.wake);
+            // `SeqCst` pairs with the worker's `parked.fetch_add(1, SeqCst)` +
+            // `wake.load(SeqCst)` re-check so no worker can enter futex sleep
+            // without `publish` observing `parked != 0`.
+            sense.0.wake.fetch_add(1, Ordering::SeqCst);
+            if sense.0.parked.load(Ordering::SeqCst) != 0 {
+                atomic_wait::wake_all(&sense.0.wake);
+            }
         }
     }
 
@@ -1107,7 +1116,8 @@ impl SharedState {
         blocktime: Duration,
     ) -> u32 {
         let counters = &self.worker_counters[global_index].0;
-        let sense = &self.node_sense[node].0.wake;
+        let node_sense = &self.node_sense[node].0;
+        let sense = &node_sense.wake;
         // Phase 1: bounded active spin (blocktime), spin_loop ramping into yield.
         let mut spins = 0u32;
         let start = Instant::now();
@@ -1200,7 +1210,14 @@ impl SharedState {
         // "phase 2 means parked") silently drops an observation, which is how
         // this branch was found -- the accounting identity failed under a loaded
         // runner, where the race is wide enough to hit.
+        struct ParkGuard<'a>(&'a AtomicU32);
+        impl Drop for ParkGuard<'_> {
+            fn drop(&mut self) {
+                self.0.fetch_sub(1, Ordering::AcqRel);
+            }
+        }
         let mut parked = false;
+        let mut _park_guard: Option<ParkGuard<'_>> = None;
         loop {
             let current = sense.load(Ordering::Acquire);
             if current != last_seen {
@@ -1214,7 +1231,21 @@ impl SharedState {
             if self.shutdown.load(Ordering::Acquire) {
                 return current;
             }
-            if parked {
+            if _park_guard.is_none() {
+                node_sense.parked.fetch_add(1, Ordering::SeqCst);
+                _park_guard = Some(ParkGuard(&node_sense.parked));
+                // Re-check `sense` and `shutdown` after publishing `parked`
+                // with `SeqCst` so `publish` cannot skip `wake_all` while we
+                // commit to sleeping.
+                let recheck = sense.load(Ordering::SeqCst);
+                if recheck != last_seen {
+                    counters.spin_hits.fetch_add(1, Ordering::Relaxed);
+                    return recheck;
+                }
+                if self.shutdown.load(Ordering::SeqCst) {
+                    return recheck;
+                }
+            } else {
                 // Woken with the sense unchanged: a spurious futex wake, or a
                 // `wake_all` aimed at a sibling that had not yet re-armed.
                 counters.spurious_wakes.fetch_add(1, Ordering::Relaxed);
