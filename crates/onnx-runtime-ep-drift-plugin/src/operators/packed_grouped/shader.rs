@@ -362,8 +362,10 @@ pub(super) fn fast_q4k_down_mixture(
             format!(
                 r#"
   if (local_id >= {expert_threads}) {{
-    struct Q8Block {{ half scale; packed_char4 values[8]; }};
+    struct Q8Block {{ half scale; packed_ushort4 values[4]; }};
     int sh_lane = local_id - {expert_threads};
+    int b_lane = sh_lane >> 2;
+    int w_lane = sh_lane & 3;
     device const Q8Block* bw =
         reinterpret_cast<device const Q8Block*>(args.shared_weights.GetHandle());
     device const Q8Block* bw0 = bw + c0 * {sh_blocks};
@@ -371,23 +373,22 @@ pub(super) fn fast_q4k_down_mixture(
     device const Q8Block* bw2 = bw + c2 * {sh_blocks};
     device const Q8Block* bw3 = bw + c3 * {sh_blocks};
     float s0 = 0.0f, s1 = 0.0f, s2 = 0.0f, s3 = 0.0f;
-    for (int b = sh_lane; b < {sh_blocks}; b += 32) {{
+    for (int b = b_lane; b < {sh_blocks}; b += 8) {{
+      int s_idx = b * 8 + w_lane * 2;
+      float4 x0 = args.shared_x.Read(token_id, 0, s_idx);
+      float4 x1 = args.shared_x.Read(token_id, 0, s_idx + 1);
       device const Q8Block& b0 = bw0[b];
+      ushort4 u0 = ushort4(b0.values[w_lane]);
+      s0 = fma(float(b0.scale), dot(x0, float4(as_type<char4>(u0.xy))) + dot(x1, float4(as_type<char4>(u0.zw))), s0);
       device const Q8Block& b1 = bw1[b];
+      ushort4 u1 = ushort4(b1.values[w_lane]);
+      s1 = fma(float(b1.scale), dot(x0, float4(as_type<char4>(u1.xy))) + dot(x1, float4(as_type<char4>(u1.zw))), s1);
       device const Q8Block& b2 = bw2[b];
+      ushort4 u2 = ushort4(b2.values[w_lane]);
+      s2 = fma(float(b2.scale), dot(x0, float4(as_type<char4>(u2.xy))) + dot(x1, float4(as_type<char4>(u2.zw))), s2);
       device const Q8Block& b3 = bw3[b];
-      float d0 = 0.0f, d1 = 0.0f, d2 = 0.0f, d3 = 0.0f;
-      for (int word = 0; word < 8; ++word) {{
-        float4 xv = args.shared_x.Read(token_id, 0, b * 8 + word);
-        d0 += dot(xv, float4(b0.values[word]));
-        d1 += dot(xv, float4(b1.values[word]));
-        d2 += dot(xv, float4(b2.values[word]));
-        d3 += dot(xv, float4(b3.values[word]));
-      }}
-      s0 = fma(float(b0.scale), d0, s0);
-      s1 = fma(float(b1.scale), d1, s1);
-      s2 = fma(float(b2.scale), d2, s2);
-      s3 = fma(float(b3.scale), d3, s3);
+      ushort4 u3 = ushort4(b3.values[w_lane]);
+      s3 = fma(float(b3.scale), dot(x0, float4(as_type<char4>(u3.xy))) + dot(x1, float4(as_type<char4>(u3.zw))), s3);
     }}
     float4 sh_val = float4(
         ucl::SubGroupReduceAdd(s0),
