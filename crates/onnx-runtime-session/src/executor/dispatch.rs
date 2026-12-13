@@ -1834,70 +1834,57 @@ impl Executor {
                     (root, ext)
                 }
             };
-            let (root_len, base_ptr, device, backing, root_strides) =
-                if let Some(value) = external_root {
-                    (
-                        value.len,
-                        value.ptr as *const std::ffi::c_void,
-                        value.device,
-                        TensorBacking::Opaque,
-                        value.strides.as_deref(),
-                    )
-                } else if let Some(buf) = self.buffers.get(&root) {
-                    let backing = if buf.is_borrowed() {
-                        self.graph
-                            .initializers
-                            .get(&root)
-                            // Mutable inputs and private-arena aliases of owned copies
-                            // may also be borrowed. Only the exact original storage
-                            // alias carries this initializer's mapped provenance.
-                            .filter(|weight| {
-                                is_immutable_initializer(&self.graph, root)
-                                    && self.weights.bytes(weight).is_some_and(|original| {
-                                        std::ptr::eq(original.as_ptr().cast(), buf.as_ptr())
-                                            && original.len() == buf.len()
-                                    })
-                            })
-                            .and_then(|weight| self.weights.external_mmap_provenance(weight))
-                            .map(|(mapping_id, offset, len)| {
-                                TensorBacking::ExternalMmap(ExternalMmapRegion {
-                                    mapping_id,
-                                    offset,
-                                    len,
-                                })
-                            })
-                            .unwrap_or(TensorBacking::Opaque)
-                    } else {
-                        TensorBacking::Opaque
-                    };
-                    (buf.len(), buf.as_ptr(), buf.device(), backing, None)
-                } else if view.is_none()
-                    && self.graph.initializers.contains_key(&vid)
-                    && self
-                        .ep
-                        .prepares_immutable_constant(self.graph.node(self.plan[pi].node_id), i)
-                {
-                    refill_in_info(
-                        info,
-                        true,
-                        input_dtypes[i],
-                        &input_shapes[i],
-                        None,
-                        0,
-                        std::ptr::null(),
-                        self.ep.device_id(),
-                        TensorBacking::Opaque,
-                        0,
-                        false,
-                        true,
-                    )?;
-                    continue;
+            let (root_len, base_ptr, device, backing, root_strides) = if let Some(value) =
+                external_root
+            {
+                (
+                    value.len,
+                    value.ptr as *const std::ffi::c_void,
+                    value.device,
+                    TensorBacking::Opaque,
+                    value.strides.as_deref(),
+                )
+            } else if let Some(buf) = self.buffers.get(&root) {
+                let backing = if buf.is_borrowed() {
+                    // Mutable inputs and private-arena aliases of owned copies
+                    // may also be borrowed. Only the exact original storage
+                    // alias carries this immutable initializer's mapped provenance.
+                    self.immutable_mmap_provenance
+                        .get(&root)
+                        .filter(|&&(ptr, len, _)| ptr == buf.as_ptr() as usize && len == buf.len())
+                        .map(|&(_, _, region)| TensorBacking::ExternalMmap(region))
+                        .unwrap_or(TensorBacking::Opaque)
                 } else {
-                    return Err(SessionError::Internal(format!(
-                        "missing buffer for input value#{}",
-                        vid.0
-                    )));
+                    TensorBacking::Opaque
                 };
+                (buf.len(), buf.as_ptr(), buf.device(), backing, None)
+            } else if view.is_none()
+                && self.graph.initializers.contains_key(&vid)
+                && self
+                    .ep
+                    .prepares_immutable_constant(self.graph.node(self.plan[pi].node_id), i)
+            {
+                refill_in_info(
+                    info,
+                    true,
+                    input_dtypes[i],
+                    &input_shapes[i],
+                    None,
+                    0,
+                    std::ptr::null(),
+                    self.ep.device_id(),
+                    TensorBacking::Opaque,
+                    0,
+                    false,
+                    true,
+                )?;
+                continue;
+            } else {
+                return Err(SessionError::Internal(format!(
+                    "missing buffer for input value#{}",
+                    vid.0
+                )));
+            };
             let shape = view.map_or(input_shapes[i].as_slice(), |view| view.shape.as_slice());
             let strides = view.map(|view| view.strides.as_slice()).or(root_strides);
             let byte_offset = view.map_or(0, |view| view.byte_offset);

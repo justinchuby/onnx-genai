@@ -394,13 +394,14 @@ impl WeightStore {
         })
     }
     fn mapped_file(&self, path: &Path) -> Option<&MappedFile> {
-        self.mmaps
-            .get(
-                self.mapping_aliases
-                    .get(path)
-                    .map_or(path, PathBuf::as_path),
-            )
-            .map(Arc::as_ref)
+        let resolved = if self.mapping_aliases.is_empty() {
+            path
+        } else {
+            self.mapping_aliases
+                .get(path)
+                .map_or(path, PathBuf::as_path)
+        };
+        self.mmaps.get(resolved).map(Arc::as_ref)
     }
     /// Total bytes of external-data file currently mapped by this store.
     ///
