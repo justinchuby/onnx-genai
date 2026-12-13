@@ -4,18 +4,19 @@ use std::{cell::RefCell, rc::Rc};
 
 use anyhow::{Context, ensure};
 use onnx_genai_metadata::{ShapeRecurrence, StateUpdate};
-use onnx_runtime_ep_api::abi::{
-    PluginDeviceInput, PluginDeviceOutput, PluginDeviceTensor, PluginOutputDisposition,
-};
 use onnx_runtime_ir::SymbolId;
-use onnx_runtime_session::{InferenceSession, PluginExecutionProvider};
+use onnx_runtime_session::{
+    PluginDeviceInput, PluginDeviceOutput, PluginDeviceTensor, PluginExecutionProvider,
+    PluginOutputDisposition, PreparedDeviceInvocation,
+};
 
 use super::*;
 
 pub(super) struct ResidentPlan {
-    provider: Arc<PluginExecutionProvider>,
-    replacements: Vec<Option<usize>>,
+    invocation: PreparedDeviceInvocation,
+    inputs: Vec<(String, Option<usize>)>,
     logits_slot: usize,
+    resident_count: usize,
     logits_shape: Vec<usize>,
     growth: Option<Growth>,
 }
@@ -72,7 +73,7 @@ impl Growth {
 impl NativeDecodeSession {
     pub(super) fn configure_resident_plan(
         &mut self,
-        provider: Arc<PluginExecutionProvider>,
+        provider: &PluginExecutionProvider,
         io: &onnx_genai_metadata::DecoderAbi,
         explicit_extents: bool,
     ) -> anyhow::Result<()> {
@@ -161,10 +162,22 @@ impl NativeDecodeSession {
             !explicit_extents || !growth.symbols.is_empty(),
             "explicit Device geometry requires at least one authored append-growing state port; use the fixed Device profile for invariant replacements"
         );
+        let mut dispositions = vec![PluginOutputDisposition::Resident; outputs.len()];
+        dispositions[logits_slot] = PluginOutputDisposition::Host;
+        let invocation = provider
+            .prepare_resident_invocation(&self.session, &dispositions)
+            .context("prepare the complete trusted Device decoder invocation; check plugin support and decoder I/O metadata")?;
         self.resident_plan = Some(ResidentPlan {
-            provider,
-            replacements,
+            invocation,
+            inputs: self
+                .session
+                .inputs()
+                .iter()
+                .map(|port| port.name.clone())
+                .zip(replacements)
+                .collect(),
             logits_slot,
+            resident_count: self.kv_inputs.len(),
             logits_shape,
             growth: explicit_extents.then_some(growth),
         });
@@ -218,9 +231,9 @@ impl NativeDecodeSession {
                     tensors.push((name.clone(), self.make_empty_past(name)?));
                 }
             }
-            let bindings = self.session.inputs().iter().zip(&plan.replacements).map(|(input, slot)| {
-                let host = || tensors.iter().find(|(name, _)| *name == input.name)
-                    .with_context(|| format!("trusted Device decoder input '{}' has no Host value; check decoder I/O metadata", input.name))
+            let bindings = plan.inputs.iter().map(|(port, slot)| {
+                let host = || tensors.iter().find(|(name, _)| name == port)
+                    .with_context(|| format!("trusted Device decoder input '{port}' has no Host value; check decoder I/O metadata"))
                     .and_then(|(_, tensor)| Ok(tensor.try_as_host_bytes()?));
                 match slot {
                     None => Ok(ResidentBinding::Host(host()?)),
@@ -229,13 +242,7 @@ impl NativeDecodeSession {
                     }),
                 }
             }).collect::<anyhow::Result<Vec<_>>>()?;
-            let bytes = candidate.step(
-                &plan.provider,
-                &self.session,
-                &bindings,
-                plan.logits_slot,
-                extents.as_ref(),
-            )?;
+            let bytes = candidate.step(plan, &bindings, extents.as_ref())?;
             let tensor = self.session.host_tensor_allocator()?.from_raw(
                 DataType::Float32,
                 plan.logits_shape.clone(),
@@ -269,7 +276,7 @@ impl ResidentState {
     }
 }
 
-pub(crate) enum ResidentBinding<'a> {
+enum ResidentBinding<'a> {
     Host(&'a [u8]),
     Replacement { index: usize, seed: &'a [u8] },
 }
@@ -280,27 +287,19 @@ impl ResidentCandidate {
     }
 
     /// `index` addresses resident successors in Session output order, excluding logits.
-    pub(crate) fn step(
+    fn step(
         &mut self,
-        provider: &PluginExecutionProvider,
-        session: &InferenceSession,
+        plan: &ResidentPlan,
         bindings: &[ResidentBinding<'_>],
-        logits_slot: usize,
         extents: Option<&HashMap<SymbolId, usize>>,
     ) -> anyhow::Result<Vec<u8>> {
-        let output_count = session.outputs().len();
-        ensure!(
-            logits_slot < output_count,
-            "resolved logits slot {logits_slot} is outside the trusted decoder's {output_count} outputs; check decoder I/O metadata"
-        );
-        let mut dispositions = vec![PluginOutputDisposition::Resident; output_count];
-        dispositions[logits_slot] = PluginOutputDisposition::Host;
+        let resident_count = plan.resident_count;
         let inputs = bindings
             .iter()
             .map(|binding| match *binding {
                 ResidentBinding::Host(bytes) => Ok(PluginDeviceInput::Host(bytes)),
                 ResidentBinding::Replacement { index, seed } => {
-                    ensure!(index < output_count - 1, "replacement index {index} does not name a resident decoder output; check decoder I/O metadata");
+                    ensure!(index < resident_count, "replacement index {index} does not name a resident decoder output; check decoder I/O metadata");
                     match &self.current {
                         None => Ok(PluginDeviceInput::Host(seed)),
                         Some(current) => current
@@ -311,17 +310,14 @@ impl ResidentCandidate {
                 }
             })
             .collect::<anyhow::Result<Vec<_>>>()?;
-        let outputs = match extents {
-            Some(extents) => provider.run_partition_with_extents(session, extents, inputs, &dispositions),
-            None => provider.run_partition_with_output_dispositions(session, inputs, &dispositions),
-        }
+        let outputs = plan.invocation.run(inputs, extents)
             .context("execute trusted resident decoder partition; check Device plugin support for the complete decoder graph")?;
         let mut logits = None;
-        let mut successors = Vec::with_capacity(output_count - 1);
+        let mut successors = Vec::with_capacity(resident_count);
         for (slot, output) in outputs.into_iter().enumerate() {
             match output {
-                PluginDeviceOutput::Host(bytes) if slot == logits_slot => logits = Some(bytes),
-                PluginDeviceOutput::Resident(owner) if slot != logits_slot => {
+                PluginDeviceOutput::Host(bytes) if slot == plan.logits_slot => logits = Some(bytes),
+                PluginDeviceOutput::Resident(owner) if slot != plan.logits_slot => {
                     successors.push(owner)
                 }
                 _ => anyhow::bail!(
@@ -332,7 +328,7 @@ impl ResidentCandidate {
         let logits = logits
             .context("trusted decoder omitted resolved logits; check plugin output bindings")?;
         ensure!(
-            successors.len() == output_count - 1,
+            successors.len() == resident_count,
             "trusted decoder omitted recurrent successors; check plugin output bindings"
         );
         self.current = Some(Rc::new(successors));
@@ -538,7 +534,7 @@ mod tests {
     #[test]
     fn resident_plugin_handoff_abort_and_commit() -> anyhow::Result<()> {
         use onnx_runtime_session::{
-            PluginDeviceEnumeration, PluginDeviceFactory, PluginDeviceGeometry,
+            InferenceSession, PluginDeviceEnumeration, PluginDeviceFactory, PluginDeviceGeometry,
         };
         let (directory, library) = fixture_library()?;
         let cpu = Arc::new(
@@ -580,6 +576,21 @@ mod tests {
             .device(onnx_runtime_session::DevicePreference::Cpu)
             .execution_provider(provider.clone())
             .build()?;
+        let plan = ResidentPlan {
+            invocation: provider.prepare_resident_invocation(
+                &session,
+                &[
+                    PluginOutputDisposition::Resident,
+                    PluginOutputDisposition::Host,
+                ],
+            )?,
+            inputs: vec![("state".into(), Some(0))],
+            logits_slot: 1,
+            resident_count: 1,
+            logits_shape: vec![1],
+            growth: None,
+        };
+        drop(session);
         let seed = 7_f32.to_ne_bytes();
         let bindings = [ResidentBinding::Replacement {
             index: 0,
@@ -587,29 +598,18 @@ mod tests {
         }];
         let state = ResidentState::default();
         let mut first = state.begin();
-        assert_eq!(first.step(&provider, &session, &bindings, 1, None)?, seed);
+        assert_eq!(first.step(&plan, &bindings, None)?, seed);
         first.commit();
         {
             let mut abort = state.begin();
-            assert_eq!(
-                abort.step(&provider, &session, &bindings, 1, None)?,
-                8_f32.to_ne_bytes()
-            );
-            assert_eq!(
-                abort.step(&provider, &session, &bindings, 1, None)?,
-                9_f32.to_ne_bytes()
-            );
+            assert_eq!(abort.step(&plan, &bindings, None)?, 8_f32.to_ne_bytes());
+            assert_eq!(abort.step(&plan, &bindings, None)?, 9_f32.to_ne_bytes());
         }
         let mut retry = state.begin();
-        assert_eq!(
-            retry.step(&provider, &session, &bindings, 1, None)?,
-            8_f32.to_ne_bytes()
-        );
+        assert_eq!(retry.step(&plan, &bindings, None)?, 8_f32.to_ne_bytes());
         retry.commit();
         assert_eq!(
-            state
-                .begin()
-                .step(&provider, &session, &bindings, 1, None)?,
+            state.begin().step(&plan, &bindings, None)?,
             9_f32.to_ne_bytes()
         );
         Ok(())

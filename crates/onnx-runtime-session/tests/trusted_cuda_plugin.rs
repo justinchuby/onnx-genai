@@ -294,7 +294,10 @@ fn governed_cuda_plugin_denies_then_runs_with_host_funding()
 #[test]
 #[ignore = "requires an NVIDIA GPU and a separately built CUDA cdylib; set NXRT_CUDA_PLUGIN_PATH"]
 fn trusted_cuda_plugin_reuses_resident_input() -> Result<(), Box<dyn std::error::Error>> {
-    use onnx_runtime_ep_api::abi::{PluginDeviceInput, PluginExecutionPlan, PluginLibrary};
+    use onnx_runtime_ep_api::abi::{
+        PluginDeviceInput, PluginDeviceOutput, PluginExecutionPlan, PluginLibrary,
+        PluginOutputDisposition,
+    };
 
     let path = cuda_plugin_path()?;
     let cpu = Arc::new(CpuExecutionProvider::initialized_with_resources(
@@ -313,12 +316,21 @@ fn trusted_cuda_plugin_reuses_resident_input() -> Result<(), Box<dyn std::error:
         cpu,
     )?;
     let seed = [-3_f32, 2., -1., 5.].map(f32::to_ne_bytes).concat();
-    let resident = kernel.execute_to_device(vec![PluginDeviceInput::Host(&seed)])?;
-    let first = kernel.execute_to_device(vec![PluginDeviceInput::Resident(&resident)])?;
-    let second = kernel.execute_to_device(vec![PluginDeviceInput::Resident(&resident)])?;
+    let invocation = kernel.prepare_device_invocation(&[PluginOutputDisposition::Resident])?;
+    let run = |input| {
+        let mut outputs = invocation.run(vec![input], None)?;
+        assert_eq!(outputs.len(), 1);
+        let Some(PluginDeviceOutput::Resident(output)) = outputs.pop() else {
+            panic!("expected a resident output");
+        };
+        Ok::<_, onnx_runtime_ep_api::EpError>(output)
+    };
+    let resident = run(PluginDeviceInput::Host(&seed))?;
+    let first = run(PluginDeviceInput::Resident(&resident))?;
+    let second = run(PluginDeviceInput::Resident(&resident))?;
     // Both independently produced outputs can also serve as resident inputs.
     for output in [&first, &second] {
-        kernel.execute_to_device(vec![PluginDeviceInput::Resident(output)])?;
+        run(PluginDeviceInput::Resident(output))?;
     }
     Ok(())
 }

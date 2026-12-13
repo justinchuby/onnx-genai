@@ -663,7 +663,36 @@ impl DeviceContract {
         match self {
             Self::Static(partition) => Ok(partition),
             Self::Explicit(_) => Err(kernel_error(
-                "this Device plan requires explicit invocation extents; use execute_with_extents",
+                "this Device plan requires explicit invocation extents; prepare a Device invocation and supply the symbol bindings",
+            )),
+        }
+    }
+
+    pub(super) fn resident_output_count(&self) -> Result<usize> {
+        match self {
+            Self::Static(partition) => {
+                partition.require_resident()?;
+                Ok(partition.output_count())
+            }
+            Self::Explicit(template) => Ok(template.outputs.len()),
+        }
+    }
+
+    pub(super) fn invocation_partition(
+        &self,
+        extents: Option<&HashMap<SymbolId, usize>>,
+    ) -> Result<std::borrow::Cow<'_, Partition>> {
+        use std::borrow::Cow;
+        match (self, extents) {
+            (Self::Static(partition), None) => Ok(Cow::Borrowed(partition)),
+            (Self::Explicit(template), Some(extents)) => {
+                template.resolve(extents, true).map(Cow::Owned)
+            }
+            (Self::Static(_), Some(_)) => Err(kernel_error(
+                "static Device invocation does not accept extents; omit the symbol bindings",
+            )),
+            (Self::Explicit(_), None) => Err(kernel_error(
+                "this Device plan requires explicit invocation extents; supply the symbol bindings",
             )),
         }
     }
@@ -1426,15 +1455,6 @@ fn submit(
     })
 }
 
-pub(super) fn execute_to_device(
-    shared: &Arc<PluginKernelShared>,
-    contract: &Partition,
-    inputs: Vec<PluginDeviceInput<'_>>,
-) -> Result<Vec<PluginDeviceTensor>> {
-    submit_device_inputs(shared, contract, inputs, SubmissionCompletion::Resident)
-        .map(|values| values.into_iter().map(resident_output).collect())
-}
-
 fn resident_output(value: HostOrtValue) -> PluginDeviceTensor {
     let HostOrtValueStorage::Device(buffer) = value.storage else {
         unreachable!("completed resident output owns a Device allocation");
@@ -1445,37 +1465,28 @@ fn resident_output(value: HostOrtValue) -> PluginDeviceTensor {
     })
 }
 
-pub(super) fn execute_with_dispositions(
+pub(super) fn execute_prepared_device(
     shared: &Arc<PluginKernelShared>,
     contract: &Partition,
     inputs: Vec<PluginDeviceInput<'_>>,
-    dispositions: &[PluginOutputDisposition],
+    host_slots: &[usize],
 ) -> Result<Vec<PluginDeviceOutput>> {
-    if dispositions.len() != contract.output_count() {
-        return Err(kernel_error(format!(
-            "expected {} output dispositions, got {}; specify one disposition per compiled port",
-            contract.output_count(),
-            dispositions.len()
-        )));
-    }
-    let staging = dispositions
-        .iter()
-        .zip(&contract.outputs)
-        .enumerate()
-        .filter(|(_, (disposition, _))| **disposition == PluginOutputDisposition::Host)
-        .map(|(index, (_, spec))| {
-            Ok((
-                index,
-                spec.value(HostOrtValueStorage::Staging(HostStaging::new(spec)?))?,
-            ))
-        })
-        .collect::<Result<Vec<_>>>()?;
-    let values = submit_device_inputs(
-        shared,
-        contract,
-        inputs,
-        SubmissionCompletion::Selective(staging),
-    )?;
+    let completion = if host_slots.is_empty() {
+        SubmissionCompletion::Resident
+    } else {
+        let staging = host_slots
+            .iter()
+            .map(|&index| {
+                let spec = &contract.outputs[index];
+                Ok((
+                    index,
+                    spec.value(HostOrtValueStorage::Staging(HostStaging::new(spec)?))?,
+                ))
+            })
+            .collect::<Result<Vec<_>>>()?;
+        SubmissionCompletion::Selective(staging)
+    };
+    let values = submit_device_inputs(shared, contract, inputs, completion)?;
     Ok(values
         .into_iter()
         .map(|value| match &value.storage {
@@ -2052,14 +2063,23 @@ mod tests {
         let kernel = super::super::PluginCompiledKernel {
             shared: shared(owner.clone(), 0),
         };
-        let first = kernel
-            .execute_to_device(vec![PluginDeviceInput::Host(&42_u32.to_ne_bytes())])
+        let resident_only = [PluginOutputDisposition::Resident; 2];
+        let invocation = kernel
+            .prepare_device_invocation(&resident_only[..1])
             .unwrap();
+        let run_single = |input| {
+            let mut outputs = invocation.run(vec![input], None)?;
+            assert_eq!(outputs.len(), 1);
+            let Some(PluginDeviceOutput::Resident(output)) = outputs.pop() else {
+                panic!("expected a resident output");
+            };
+            Ok::<_, EpError>(output)
+        };
+        let seed = 42_u32.to_ne_bytes();
+        let first = run_single(PluginDeviceInput::Host(&seed)).unwrap();
         assert_eq!(SCRATCH_FREES.load(std::sync::atomic::Ordering::Relaxed), 1);
         for _ in 0..2 {
-            let second = kernel
-                .execute_to_device(vec![PluginDeviceInput::Resident(&first)])
-                .unwrap();
+            let second = run_single(PluginDeviceInput::Resident(&first)).unwrap();
             let HostOrtValueStorage::Resident(buffer) = &second.0.storage else {
                 unreachable!()
             };
@@ -2111,7 +2131,9 @@ mod tests {
         };
         assert!(
             other
-                .execute_to_device(vec![PluginDeviceInput::Resident(&first)])
+                .prepare_device_invocation(&resident_only[..1])
+                .unwrap()
+                .run(vec![PluginDeviceInput::Resident(&first)], None)
                 .err()
                 .unwrap()
                 .to_string()
@@ -2123,16 +2145,24 @@ mod tests {
         let seed = 7_u32.to_ne_bytes();
         assert!(
             multi
-                .execute_to_device(vec![PluginDeviceInput::Host(&seed)])
-                .is_err()
+                .prepare_device_invocation(&resident_only[..1])
+                .err()
+                .unwrap()
+                .to_string()
+                .contains("expected 2 output dispositions")
         );
         let flushes = FLUSHES.load(std::sync::atomic::Ordering::Relaxed);
         let resident = multi
-            .execute_to_device_outputs(vec![PluginDeviceInput::Host(&seed)])
+            .prepare_device_invocation(&resident_only)
+            .unwrap()
+            .run(vec![PluginDeviceInput::Host(&seed)], None)
             .unwrap();
         let contents: Vec<_> = resident
             .iter()
-            .map(|value| {
+            .map(|output| {
+                let PluginDeviceOutput::Resident(value) = output else {
+                    panic!("expected a resident output");
+                };
                 let HostOrtValueStorage::Resident(buffer) = &value.0.storage else {
                     unreachable!()
                 };
@@ -2156,16 +2186,9 @@ mod tests {
         let flushes = FLUSHES.load(std::sync::atomic::Ordering::Relaxed);
         let copies = SYNCHRONOUS_COPIES.load(std::sync::atomic::Ordering::Relaxed);
         let uploads = UPLOADS.load(std::sync::atomic::Ordering::Relaxed);
-        assert!(
-            multi
-                .execute_with_output_dispositions(
-                    vec![PluginDeviceInput::Host(&seed)],
-                    &dispositions[..1]
-                )
-                .is_err()
-        );
-        let mixed = multi
-            .execute_with_output_dispositions(vec![PluginDeviceInput::Host(&seed)], &dispositions)
+        let mixed_plan = multi.prepare_device_invocation(&dispositions).unwrap();
+        let mixed = mixed_plan
+            .run(vec![PluginDeviceInput::Host(&seed)], None)
             .unwrap();
         let [
             PluginDeviceOutput::Resident(retained),
@@ -2183,11 +2206,8 @@ mod tests {
             SYNCHRONOUS_COPIES.load(std::sync::atomic::Ordering::Relaxed),
             copies + 1
         );
-        let next = multi
-            .execute_with_output_dispositions(
-                vec![PluginDeviceInput::Resident(retained)],
-                &dispositions,
-            )
+        let next = mixed_plan
+            .run(vec![PluginDeviceInput::Resident(retained)], None)
             .unwrap();
         assert!(
             matches!(&next[1], PluginDeviceOutput::Host(bytes) if bytes == &19_u32.to_ne_bytes())
@@ -2206,7 +2226,9 @@ mod tests {
         };
         FAIL_READBACK.store(true, std::sync::atomic::Ordering::Relaxed);
         let error = failed
-            .execute_with_output_dispositions(vec![PluginDeviceInput::Host(&seed)], &dispositions)
+            .prepare_device_invocation(&dispositions)
+            .unwrap()
+            .run(vec![PluginDeviceInput::Host(&seed)], None)
             .err()
             .unwrap()
             .to_string();
@@ -2238,7 +2260,9 @@ mod tests {
                 shared: shared(runtime.clone(), mode),
             };
             let error = kernel
-                .execute_to_device_outputs(vec![PluginDeviceInput::Host(&seed)])
+                .prepare_device_invocation(&resident_only)
+                .unwrap()
+                .run(vec![PluginDeviceInput::Host(&seed)], None)
                 .err()
                 .unwrap()
                 .to_string();
@@ -2259,8 +2283,8 @@ mod tests {
         assert_eq!(weak.strong_count(), 1, "successful reuse releases its loan");
         let scratch_frees = SCRATCH_FREES.load(std::sync::atomic::Ordering::Relaxed);
         FAIL_FLUSH.store(true, std::sync::atomic::Ordering::Relaxed);
-        let error = kernel
-            .execute_to_device(vec![PluginDeviceInput::Resident(&first)])
+        let error = invocation
+            .run(vec![PluginDeviceInput::Resident(&first)], None)
             .err()
             .unwrap()
             .to_string();

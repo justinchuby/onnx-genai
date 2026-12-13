@@ -57,7 +57,8 @@ pub use cpu_workers::CpuWorkerPlan;
 pub use external_tensor_binding::ExternalTensorBinding;
 pub use onnx_runtime_ep_api::abi::{
     HostPluginPlacement, NativePluginProfile, NativePluginSpec, PluginDeviceEnumeration,
-    PluginDeviceFactory, PluginDeviceGeometry, StrictDevicePluginSpec,
+    PluginDeviceFactory, PluginDeviceGeometry, PluginDeviceInput, PluginDeviceOutput,
+    PluginDeviceTensor, PluginOutputDisposition, PreparedDeviceInvocation, StrictDevicePluginSpec,
 };
 pub use onnx_runtime_loader::{
     EpContextDumpConfig, EpContextPartition, Model as EncoderModel, ModelMetadata,

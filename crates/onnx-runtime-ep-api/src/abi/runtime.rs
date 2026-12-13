@@ -423,6 +423,36 @@ pub struct PluginCompiledKernel {
     pub(super) shared: Arc<PluginKernelShared>,
 }
 
+/// An invocation bound to one compiled Device kernel and one output policy.
+/// Preparation does not allocate Device buffers or publish logical state.
+pub struct PreparedDeviceInvocation {
+    kernel: PluginCompiledKernel,
+    host_slots: Box<[usize]>,
+}
+
+impl PreparedDeviceInvocation {
+    /// Run with Host seeds or read-only residents in compiled input order.
+    ///
+    /// For symbolic geometry, supply extents for every boundary symbol from
+    /// the caller's shape contract; this checks bindings, not shape equations.
+    /// A zero-length input is valid for symbolic geometry and skips upload.
+    /// Outputs must be nonempty. Nothing is returned until the invocation
+    /// fence and every selected readback succeed.
+    pub fn run(
+        &self,
+        inputs: Vec<super::PluginDeviceInput<'_>>,
+        extents: Option<&HashMap<onnx_runtime_ir::SymbolId, usize>>,
+    ) -> Result<Vec<super::PluginDeviceOutput>> {
+        let shared = &self.kernel.shared;
+        let partition = shared
+            .device_contract
+            .as_ref()
+            .expect("prepared Device invocation")
+            .invocation_partition(extents)?;
+        super::device::execute_prepared_device(shared, &partition, inputs, &self.host_slots)
+    }
+}
+
 impl PluginCompiledKernel {
     /// Like `execute_external_to_device`, with explicit synchronous Host readback.
     ///
@@ -485,90 +515,38 @@ impl PluginCompiledKernel {
         super::device::execute_external_to_device(&self.shared, contract, producer)
     }
 
-    /// Complete one stream-aware invocation and read back only the selected
-    /// outputs. No output is published until the common fence and every
-    /// selected readback succeed.
-    pub fn execute_with_output_dispositions(
+    /// Fix the output disposition of a reusable, stateless Device invocation.
+    /// This accepts only a strict Device kernel; prepare from the owning
+    /// Session when using Session port order.
+    pub fn prepare_device_invocation(
         &self,
-        inputs: Vec<super::PluginDeviceInput<'_>>,
         dispositions: &[super::PluginOutputDisposition],
-    ) -> Result<Vec<super::PluginDeviceOutput>> {
+    ) -> Result<PreparedDeviceInvocation> {
+        self.require_stateless_semantic_inventory()?;
         let contract = self
             .shared
             .device_contract
             .as_ref()
             .ok_or_else(|| {
-                super::device::kernel_error("selective completion requires an opted-in Device plan")
-            })?
-            .static_partition()?;
-        contract.require_resident()?;
-        super::device::execute_with_dispositions(&self.shared, contract, inputs, dispositions)
-    }
-
-    /// Resolve and allocate the complete invocation boundary before enqueue.
-    /// The caller must derive output-only extents from the graph's shape
-    /// contract; this method checks bindings, not operator shape equations.
-    /// An empty Host input uses a Device allocation but does not upload bytes.
-    /// Output allocations must remain nonempty.
-    pub fn execute_with_extents(
-        &self,
-        extents: &HashMap<onnx_runtime_ir::SymbolId, usize>,
-        inputs: Vec<super::PluginDeviceInput<'_>>,
-        dispositions: &[super::PluginOutputDisposition],
-    ) -> Result<Vec<super::PluginDeviceOutput>> {
-        let Some(super::device::DeviceContract::Explicit(template)) = &self.shared.device_contract
-        else {
-            return Err(super::device::kernel_error(
-                "invocation extents require compile_with_explicit_device_extents",
-            ));
-        };
-        let contract = template.resolve(extents, true)?;
-        super::device::execute_with_dispositions(&self.shared, &contract, inputs, dispositions)
-    }
-
-    /// Execute an opted-in, stream-aware Device kernel without output readback.
-    /// Resident inputs are read-only and must come from this exact compiled
-    /// runtime. The caller keeps its handles. A successful result is returned
-    /// only after the invocation stream has completed.
-    pub fn execute_to_device(
-        &self,
-        inputs: Vec<super::PluginDeviceInput<'_>>,
-    ) -> Result<super::PluginDeviceTensor> {
-        let contract = self
-            .shared
-            .device_contract
-            .as_ref()
-            .ok_or_else(|| {
-                super::device::kernel_error("resident execution requires an opted-in Device plan")
-            })?
-            .static_partition()?;
-        contract.require_resident()?;
-        if contract.output_count() != 1 {
-            return Err(super::device::kernel_error(
-                "execute_to_device requires exactly one output; use execute_to_device_outputs",
-            ));
+                super::device::kernel_error("resident invocation requires an opted-in Device plan; select the strict Device profile")
+            })?;
+        let output_count = contract.resident_output_count()?;
+        if dispositions.len() != output_count {
+            return Err(super::device::kernel_error(format!(
+                "expected {output_count} output dispositions, got {}; specify one disposition per compiled port",
+                dispositions.len(),
+            )));
         }
-        super::device::execute_to_device(&self.shared, contract, inputs)
-            .map(|mut outputs| outputs.pop().expect("one compiled output"))
-    }
-
-    /// Execute without readback and return all resident outputs in compiled
-    /// order. No output is returned until every binding has been acquired and
-    /// the common invocation stream has completed successfully.
-    pub fn execute_to_device_outputs(
-        &self,
-        inputs: Vec<super::PluginDeviceInput<'_>>,
-    ) -> Result<Vec<super::PluginDeviceTensor>> {
-        let contract = self
-            .shared
-            .device_contract
-            .as_ref()
-            .ok_or_else(|| {
-                super::device::kernel_error("resident execution requires an opted-in Device plan")
-            })?
-            .static_partition()?;
-        contract.require_resident()?;
-        super::device::execute_to_device(&self.shared, contract, inputs)
+        Ok(PreparedDeviceInvocation {
+            kernel: self.clone(),
+            host_slots: dispositions
+                .iter()
+                .enumerate()
+                .filter_map(|(slot, disposition)| {
+                    (*disposition == super::PluginOutputDisposition::Host).then_some(slot)
+                })
+                .collect(),
+        })
     }
 
     /// Ordinal of the hardware accepted by the plugin's device registration.

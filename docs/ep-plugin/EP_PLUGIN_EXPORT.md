@@ -70,31 +70,35 @@ The profile does not expose resident tensors,
 selective output dispositions, or external producer bindings; those remain
 exclusive to the strict whole-session Device constructor.
 
-For an explicit resident dispatch, `PluginExecutionProvider::run_resident_partition`
-accepts a Session lowered to one complete Device partition owned by that
-provider. It returns opaque, thread-local output owners only after the
-invocation fence; those owners can be borrowed as inputs to the same compiled
-runtime without Host readback. The caller retains its previous bindings and
-is responsible for publishing replacements through its state transaction.
-This does not change default Engine dispatch.
+For explicit resident dispatch, call
+`PluginExecutionProvider::prepare_resident_invocation` once on a Session
+lowered to one complete strict Device partition owned by that provider.
+Specify one fixed `Host` or `Resident` disposition per `session.outputs()`
+port. The resulting `PreparedDeviceInvocation` retains the exact compiled
+artifact without borrowing the Session. Call `run` with inputs in
+`session.inputs()` order; inputs can be Host bytes or borrowed resident
+tensors from the same compiled runtime with matching geometry.
 
-For mixed outputs, `run_partition_with_output_dispositions` accepts one
-disposition per Session output. A stream-aware plugin completes the invocation
-once, then only `Host` outputs are copied back. `Resident` outputs retain their
-Device backing, and neither kind is returned if completion or readback fails.
+The plugin fences each invocation, then copies back only `Host` outputs.
+`Resident` outputs keep their Device backing in opaque, thread-local owners.
+Neither kind is returned if completion or readback fails. A successful `run`
+returns candidate outputs; the caller retains previous bindings and publishes
+replacements only through its own state transaction. Default Engine dispatch
+is unchanged.
 
 The native ORT bridge preserves custom-op domain registrations as factory-owned
 metadata. It does not execute ORT custom-op callbacks or register schemas in a
 stock ORT session; the plugin still attaches its schemas normally under ORT.
 
-At the lower-level ABI, trusted plugins that support symbolic compilation can
+When compiling directly through the Rust ABI bridge, use
+`PluginCompiledKernel::prepare_device_invocation` and supply bindings in
+compiled port order. Trusted plugins that support symbolic compilation can
 opt in through `PluginExecutionPlan::compile_with_explicit_device_extents`.
-`PluginCompiledKernel::execute_with_extents` resolves one symbol map across the
-complete boundary before submission, keeping initializers static. Callers must
-provide output-only extents from a known shape contract; this API does not
-infer graph shape equations. Explicit invocations can pass an empty Host input
-without an upload; outputs must still be nonempty. Ordinary Session and Engine
-Device admission is unchanged.
+For symbolic geometry, each `run` resolves a single extent map across the
+complete boundary, keeping initializers static. Callers must provide
+output-only extents from a known shape contract; this API does not infer graph
+shape equations. A zero-length Host seed is not uploaded, but outputs must be
+nonempty. For static geometry, omit the extent map.
 
 For explicit Native Device configurations, bind a host governor to the selected
 ordinal with `GovernedDeviceMemory::new`, then select

@@ -624,7 +624,7 @@ impl NativeDecodeSession {
         native.cpu_owner_isolation = cpu_owner_isolation;
         if let Some((provider, explicit_extents)) = resident_provider {
             native.configure_resident_plan(
-                provider,
+                &provider,
                 options
                     .io
                     .context("trusted Device decoder is missing authored decoder I/O metadata")?,

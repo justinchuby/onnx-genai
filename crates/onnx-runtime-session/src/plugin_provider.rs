@@ -2,8 +2,8 @@ use std::collections::HashSet;
 use std::sync::{Arc, OnceLock};
 
 use onnx_runtime_ep_api::abi::{
-    NativePluginProfile, NativePluginSpec, PluginLibrary,
-    shared_tensor::PluginSharedTensorAllocator,
+    NativePluginProfile, NativePluginSpec, PluginLibrary, PluginOutputDisposition,
+    PreparedDeviceInvocation, shared_tensor::PluginSharedTensorAllocator,
 };
 use onnx_runtime_ep_api::{
     CaptureRegionShapeStatus, DeviceBuffer, EpConfig, EpError, ExecutionProvider, Fence,
@@ -220,9 +220,16 @@ fn artifact_kernel(
     node: &Node,
     provider: &Arc<PluginIdentity>,
 ) -> onnx_runtime_ep_api::Result<PluginCompiledKernel> {
+    Ok(artifact_for_provider(node, provider)?.kernel.clone())
+}
+
+fn artifact_for_provider<'a>(
+    node: &'a Node,
+    provider: &Arc<PluginIdentity>,
+) -> onnx_runtime_ep_api::Result<&'a PluginArtifact> {
     let artifact = node.runtime_artifact::<PluginArtifact>().ok_or_else(|| EpError::KernelFailed("plugin fused node has no actual native runtime artifact; model-supplied fusion attributes cannot select a compiled kernel".into()))?;
     require_provider_identity(&artifact.provider, provider)?;
-    Ok(artifact.kernel.clone())
+    Ok(artifact)
 }
 
 impl PluginExecutionProvider {
@@ -240,54 +247,46 @@ impl PluginExecutionProvider {
         if !session.inputs().iter().any(|meta| meta.name == input) {
             return Err(crate::SessionError::InputNotFound { name: input.into() });
         }
-        let kernel = self.resident_partition_kernel(session)?;
-        kernel.require_external_device_invocation()?;
-        Ok(ExternalDeviceInvocation { kernel })
+        let artifact = self.resident_partition_artifact(session)?;
+        artifact.kernel.require_external_device_invocation()?;
+        Ok(ExternalDeviceInvocation {
+            kernel: artifact.kernel.clone(),
+        })
     }
 
-    /// Submit the complete session partition with Host seeds or previously
-    /// completed resident bindings, in session input order. Outputs are returned
-    /// in session output order only after the plugin's completion fence.
+    /// Bind this Session's complete strict Device partition to a fixed output
+    /// policy. `dispositions` follows `session.outputs()`; the prepared handle
+    /// accepts inputs in `session.inputs()` order and does not borrow the Session.
     ///
-    /// This does not publish logical state or mutate caller-owned bindings. A
-    /// state owner can keep its previous bindings until it commits the outputs.
-    pub fn run_resident_partition(
+    /// Invoking the handle does not publish logical state. Preserve prior
+    /// resident bindings until the enclosing state transaction commits.
+    pub fn prepare_resident_invocation(
         &self,
         session: &crate::InferenceSession,
-        inputs: Vec<onnx_runtime_ep_api::abi::PluginDeviceInput<'_>>,
-    ) -> onnx_runtime_ep_api::Result<Vec<onnx_runtime_ep_api::abi::PluginDeviceTensor>> {
-        self.resident_partition_kernel(session)?
-            .execute_to_device_outputs(inputs)
+        dispositions: &[PluginOutputDisposition],
+    ) -> onnx_runtime_ep_api::Result<PreparedDeviceInvocation> {
+        let artifact = self.resident_partition_artifact(session)?;
+        let compiled = &artifact.shape_graph;
+        let names_match = |values: &[onnx_runtime_ir::ValueId], ports: &[crate::IoMeta]| {
+            values
+                .iter()
+                .map(|&value| compiled.value(value).name.as_deref())
+                .eq(ports.iter().map(|port| Some(port.name.as_str())))
+        };
+        if !names_match(&compiled.inputs, session.inputs())
+            || !names_match(&compiled.outputs, session.outputs())
+        {
+            return Err(EpError::KernelFailed(
+                "resident invocation requires Session ports in compiled partition order; rebuild the Session without remapping the compiled boundary".into(),
+            ));
+        }
+        artifact.kernel.prepare_device_invocation(dispositions)
     }
 
-    /// Execute a trusted complete partition with an explicit disposition for
-    /// each Session output. This does not publish logical state.
-    pub fn run_partition_with_output_dispositions(
+    fn resident_partition_artifact<'a>(
         &self,
-        session: &crate::InferenceSession,
-        inputs: Vec<onnx_runtime_ep_api::abi::PluginDeviceInput<'_>>,
-        dispositions: &[onnx_runtime_ep_api::abi::PluginOutputDisposition],
-    ) -> onnx_runtime_ep_api::Result<Vec<onnx_runtime_ep_api::abi::PluginDeviceOutput>> {
-        self.resident_partition_kernel(session)?
-            .execute_with_output_dispositions(inputs, dispositions)
-    }
-
-    /// Execute an explicitly shaped complete Device partition without publishing state.
-    pub fn run_partition_with_extents(
-        &self,
-        session: &crate::InferenceSession,
-        extents: &std::collections::HashMap<onnx_runtime_ir::SymbolId, usize>,
-        inputs: Vec<onnx_runtime_ep_api::abi::PluginDeviceInput<'_>>,
-        dispositions: &[onnx_runtime_ep_api::abi::PluginOutputDisposition],
-    ) -> onnx_runtime_ep_api::Result<Vec<onnx_runtime_ep_api::abi::PluginDeviceOutput>> {
-        self.resident_partition_kernel(session)?
-            .execute_with_extents(extents, inputs, dispositions)
-    }
-
-    fn resident_partition_kernel(
-        &self,
-        session: &crate::InferenceSession,
-    ) -> onnx_runtime_ep_api::Result<PluginCompiledKernel> {
+        session: &'a crate::InferenceSession,
+    ) -> onnx_runtime_ep_api::Result<&'a PluginArtifact> {
         let error = |message: &str| EpError::KernelFailed(message.into());
         if matches!(self.identity.spec.profile(), NativePluginProfile::Host(_)) {
             return Err(error(
@@ -315,9 +314,7 @@ impl PluginExecutionProvider {
                 "resident partition boundary does not match the complete session input/output order; compile a standalone partition with matching ports",
             ));
         }
-        let kernel = artifact_kernel(node, &self.identity)?;
-        kernel.require_stateless_semantic_inventory()?;
-        Ok(kernel)
+        artifact_for_provider(node, &self.identity)
     }
 
     /// Bind a cold plugin spec to the CPU provider used for Host staging and,
@@ -1615,6 +1612,7 @@ mod domain_tests {
             use onnx_runtime_ir::Dim;
             use std::collections::HashMap;
             let mut graph = Graph::new();
+            graph.opset_imports.insert(String::new(), 13);
             let past = graph.intern_symbol("past");
             let present = graph.intern_symbol("present");
             let input =
@@ -1642,12 +1640,14 @@ mod domain_tests {
                 vec![Some(input), Some(weight)],
                 vec![sum],
             ));
-            graph.insert_node(Node::new(
+            let mut concat = Node::new(
                 NodeId(1),
                 "Concat",
                 vec![Some(sum), Some(weight)],
                 vec![output],
-            ));
+            );
+            concat.attributes.insert("axis".into(), Attribute::Int(0));
+            graph.insert_node(concat);
             assert!(
                 compile(&graph, c"explicit-extents")
                     .err()
@@ -1675,82 +1675,120 @@ mod domain_tests {
                     .to_string()
                     .contains("require strict Device")
             );
-            // SAFETY: same fixture, now with the required strict Device profile.
-            let (_, kernel) = unsafe {
-                PluginExecutionPlan::compile_with_explicit_device_extents(
-                    &graph,
-                    None,
-                    &image,
-                    Some(c"explicit-extents"),
-                    "custom:42",
-                    cpu.clone(),
+            // SAFETY: the fixture completes all stream work and validates
+            // the concrete output geometry before writing.
+            let spec = unsafe {
+                StrictDevicePluginSpec::new(
+                    library.clone(),
+                    Some("explicit-extents".into()),
+                    "fixture",
+                    DeviceType::Custom(42),
+                    Default::default(),
+                    PluginDeviceFactory::Standard(PluginDeviceEnumeration::Plugin),
+                    PluginDeviceGeometry::Symbolic,
                 )
+            }
+            .unwrap();
+            let provider = Arc::new(PluginExecutionProvider::new(spec, cpu.clone()).unwrap());
+            let build = || {
+                crate::InferenceSession::builder()
+                    .model_graph(graph.clone(), Default::default())
+                    .device(crate::DevicePreference::Cpu)
+                    .execution_provider(provider.clone())
+                    .option("optimization", "none")
+                    .build()
+                    .unwrap()
+            };
+            let session = build();
+            let other = build();
+            let resident = provider
+                .prepare_resident_invocation(&session, &[PluginOutputDisposition::Resident])
+                .unwrap();
+            let readback = provider
+                .prepare_resident_invocation(&session, &[PluginOutputDisposition::Host])
+                .unwrap();
+            let foreign = provider
+                .prepare_resident_invocation(&other, &[PluginOutputDisposition::Resident])
+                .unwrap();
+            drop((session, other));
+            // SAFETY: this test built the fixture and reads its counter only
+            // between synchronous invocations.
+            let fixture = unsafe { libloading::Library::new(&library) }.unwrap();
+            let streams = unsafe {
+                fixture.get::<unsafe extern "C" fn() -> usize>(b"fixture_device_stream_creations\0")
             }
             .unwrap();
             let seed = 7_f32.to_ne_bytes();
             let first = HashMap::from([(past, 1), (present, 2)]);
+            let before = unsafe { streams() };
             assert!(
-                kernel
-                    .execute_with_output_dispositions(
-                        vec![PluginDeviceInput::Host(&seed)],
-                        &[PluginOutputDisposition::Resident],
-                    )
+                resident
+                    .run(vec![PluginDeviceInput::Host(&seed)], None)
                     .err()
                     .unwrap()
                     .to_string()
                     .contains("requires explicit invocation extents")
             );
-            let mut initial = kernel
-                .execute_with_extents(
-                    &HashMap::from([(past, 0), (present, 1)]),
+            assert!(
+                resident
+                    .run(
+                        vec![PluginDeviceInput::Host(&[])],
+                        Some(&HashMap::from([(past, 0)]))
+                    )
+                    .err()
+                    .unwrap()
+                    .to_string()
+                    .contains("unresolved symbol")
+            );
+            assert_eq!(unsafe { streams() }, before);
+            let mut initial = resident
+                .run(
                     vec![PluginDeviceInput::Host(&[])],
-                    &[PluginOutputDisposition::Resident],
+                    Some(&HashMap::from([(past, 0), (present, 1)])),
                 )
                 .unwrap();
             let PluginDeviceOutput::Resident(initial) = initial.remove(0) else {
                 panic!("expected resident output")
             };
-            let mut outputs = kernel
-                .execute_with_extents(
-                    &first,
-                    vec![PluginDeviceInput::Resident(&initial)],
-                    &[PluginOutputDisposition::Resident],
-                )
+            let mut outputs = resident
+                .run(vec![PluginDeviceInput::Resident(&initial)], Some(&first))
                 .unwrap();
             let PluginDeviceOutput::Resident(owner) = outputs.remove(0) else {
                 panic!("expected resident output")
             };
             let next = HashMap::from([(past, 2), (present, 3)]);
+            let before = unsafe { streams() };
             assert!(
-                kernel
-                    .execute_with_extents(
-                        &first,
-                        vec![PluginDeviceInput::Resident(&owner)],
-                        &[PluginOutputDisposition::Host],
-                    )
+                readback
+                    .run(vec![PluginDeviceInput::Resident(&owner)], Some(&first))
                     .err()
                     .unwrap()
                     .to_string()
                     .contains("distinct completed")
             );
             assert!(
-                kernel
-                    .execute_with_extents(
-                        &next,
-                        vec![PluginDeviceInput::Host(&seed)],
-                        &[PluginOutputDisposition::Host],
-                    )
+                foreign
+                    .run(vec![PluginDeviceInput::Resident(&owner)], Some(&next))
+                    .err()
+                    .unwrap()
+                    .to_string()
+                    .contains("this exact runtime")
+            );
+            assert!(
+                readback
+                    .run(vec![PluginDeviceInput::Host(&seed)], Some(&next))
                     .err()
                     .unwrap()
                     .to_string()
                     .contains("Host input 0 needs 8 bytes")
             );
-            let outputs = kernel
-                .execute_with_extents(
-                    &next,
-                    vec![PluginDeviceInput::Resident(&owner)],
-                    &[PluginOutputDisposition::Host],
-                )
+            assert_eq!(
+                unsafe { streams() },
+                before,
+                "invalid bindings must not create an invocation stream"
+            );
+            let outputs = readback
+                .run(vec![PluginDeviceInput::Resident(&owner)], Some(&next))
                 .unwrap();
             let expected: Vec<_> = [21_f32, 12., 6.]
                 .into_iter()
@@ -1779,24 +1817,31 @@ mod domain_tests {
             .build()
             .unwrap();
         let seed = 7_f32.to_ne_bytes();
+        let dispositions = [PluginOutputDisposition::Resident];
         assert!(
             resident_provider()
-                .run_resident_partition(&session, vec![PluginDeviceInput::Host(&seed)])
+                .prepare_resident_invocation(&session, &dispositions)
                 .err()
                 .unwrap()
                 .to_string()
                 .contains("different provider instance")
         );
-        let outputs = provider
-            .run_resident_partition(&session, vec![PluginDeviceInput::Host(&seed)])
+        let plan = provider
+            .prepare_resident_invocation(&session, &dispositions)
             .unwrap();
+        let outputs = plan
+            .run(vec![PluginDeviceInput::Host(&seed)], None)
+            .unwrap();
+        let [PluginDeviceOutput::Resident(output)] = outputs.as_slice() else {
+            panic!("expected a resident output");
+        };
         for _ in 0..2 {
-            let next = provider
-                .run_resident_partition(&session, vec![PluginDeviceInput::Resident(&outputs[0])])
+            let next = plan
+                .run(vec![PluginDeviceInput::Resident(output)], None)
                 .unwrap();
             assert_eq!(next.len(), 1);
         }
-        drop(kernel);
+        drop((plan, kernel));
 
         let build_session = |mut graph: Graph, registration: &str| {
             graph.opset_imports.insert(String::new(), 24);
@@ -1896,7 +1941,7 @@ mod domain_tests {
         );
         assert!(
             kernel
-                .execute_to_device_outputs(Vec::new())
+                .prepare_device_invocation(&dispositions)
                 .err()
                 .unwrap()
                 .to_string()

@@ -73,7 +73,7 @@ pub use device::{
     PluginDeviceInput, PluginDeviceOutput, PluginDeviceTensor, PluginOutputDisposition,
 };
 use host::{HostGraph, HostNode, HostSupportInfo, check_status};
-pub use runtime::PluginCompiledKernel;
+pub use runtime::{PluginCompiledKernel, PreparedDeviceInvocation};
 use runtime::{PluginKernelShared, PluginRuntime};
 
 /// Optional plugin ABI extension for model-local function candidacy before inlining.
