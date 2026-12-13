@@ -973,9 +973,25 @@ unsafe fn run_range_f16_direct(
             for key in b_lo..b_hi {
                 let idx = key - b_lo;
                 let p = [s0[idx], s1[idx], s2[idx], s3[idx]];
-                if p[0] != 0.0 || p[1] != 0.0 || p[2] != 0.0 || p[3] != 0.0 {
+                if p[0] != 0.0 && p[1] != 0.0 && p[2] != 0.0 && p[3] != 0.0 {
                     let v_f16 = t.v.f16_row(batch, kv_head, key).expect("f16 V cache");
                     unsafe { axpy4_f32_f16(o0, o1, o2, o3, p, v_f16) };
+                } else if p[0] != 0.0 || p[1] != 0.0 || p[2] != 0.0 || p[3] != 0.0 {
+                    // Never evaluate `0.0 * V` for a masked row so non-finite V values
+                    // visible only to other queries cannot poison masked rows with NaN.
+                    let v_f16 = t.v.f16_row(batch, kv_head, key).expect("f16 V cache");
+                    if p[0] != 0.0 {
+                        unsafe { axpy_f32_f16(o0, p[0], v_f16) };
+                    }
+                    if p[1] != 0.0 {
+                        unsafe { axpy_f32_f16(o1, p[1], v_f16) };
+                    }
+                    if p[2] != 0.0 {
+                        unsafe { axpy_f32_f16(o2, p[2], v_f16) };
+                    }
+                    if p[3] != 0.0 {
+                        unsafe { axpy_f32_f16(o3, p[3], v_f16) };
+                    }
                 }
             }
             r += 4;
@@ -1231,6 +1247,71 @@ mod tests {
             }
             assert_eq!(k.bytes, original_k);
             assert_eq!(v.bytes, original_v);
+        }
+    }
+
+    #[test]
+    fn f16_four_row_causal_prefill_does_not_poison_masked_rows_with_nonfinite_v() {
+        let (batch, heads, kv_heads, seq, dim) = (1, 1, 1, 4, 8);
+        let q = vec![0.5f32; batch * heads * seq * dim];
+        let k = Owned::f16(&[batch, kv_heads, seq, dim], &vec![0.25f32; seq * dim]);
+        let mut v_vals = vec![1.0f32; seq * dim];
+        // Place +inf and NaN in token 3 (visible only to query 3, masked for queries 0..3).
+        v_vals[3 * dim] = f32::INFINITY;
+        v_vals[3 * dim + 1] = f32::NAN;
+        let v = Owned::f16(&[batch, kv_heads, seq, dim], &v_vals);
+        let (kv, vv) = (k.view(), v.view());
+        let cache_k = Cache::new(&kv, None, "K", None).unwrap();
+        let cache_v = Cache::new(&vv, None, "V", None).unwrap();
+        let bounds: Vec<_> = (0..seq).map(|i| (0, i + 1)).collect();
+        let cfg = SdpaConfig {
+            scale: ScaleMode::SplitSqrt(1.0 / (dim as f32).sqrt()),
+            softcap: None,
+            causal: false,
+            past_seq: 0,
+            causal_fill: f32::NEG_INFINITY,
+        };
+        let tensors = StorageTensors {
+            q: &q,
+            num_heads: heads,
+            q_seq: seq,
+            k: &cache_k,
+            v: &cache_v,
+            compute_precision: KvComputePrecision::Storage,
+        };
+        let plan = StoragePlan::new(
+            [batch, heads, seq, dim],
+            cache_k.shape(),
+            cache_v.shape(),
+            false,
+        )
+        .unwrap();
+        let bytes = plan.requirement().capacity.minimum() as usize;
+        let mut backing = vec![0u64; bytes.div_ceil(8)];
+        let mut y = vec![0.0f32; seq * dim];
+        execute_plan(
+            &plan,
+            &tensors,
+            &cfg,
+            &super::super::NoBias,
+            &mut y,
+            None,
+            &bounds,
+            Some(WorkspaceView::new(
+                DevicePtrMut(backing.as_mut_ptr().cast()),
+                bytes,
+            )),
+        )
+        .unwrap();
+        // Queries 0, 1, 2 must never see token 3's +inf/NaN value.
+        for q_idx in 0..3 {
+            for d in 0..dim {
+                let got = y[q_idx * dim + d];
+                assert!(
+                    got.is_finite() && (got - 1.0).abs() <= 1e-5,
+                    "query {q_idx} dim {d} was poisoned: {got}"
+                );
+            }
         }
     }
 }

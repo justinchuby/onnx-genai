@@ -1100,13 +1100,20 @@ impl BlockQuantizedMultiMatMulKernel {
 
         // On aarch64, standalone Float32 Q8_0 routes through `project_q8_0_f32_neon`
         // (15-bit SDOT8/SDOT4 reductions whose rounding depends on bank width and
-        // chunk partition). Run matching banks through that exact helper so fused
-        // multi-matmul matches standalone `BlockQuantizedMatMul` bit for bit.
+        // chunk partition) whenever it does not take the dense weight cache
+        // (`workspace.is_none()`, non-constant weights, or `K * N >= 16_384`).
+        // Mirror that exact selection rule so fused multi-matmul preserves
+        // standalone `BlockQuantizedMatMul` arithmetic bit for bit.
         #[cfg_attr(not(target_arch = "aarch64"), allow(unused_mut))]
         let mut neon_done = [false; MAX_MULTI_BANKS];
         #[cfg(target_arch = "aarch64")]
         for b in 0..num_banks {
+            let weight_slot = 1 + 2 * b;
+            let standalone_uses_neon = workspace.is_none()
+                || !constant_slot(&self.constant_inputs, weight_slot)
+                || self.k.saturating_mul(self.ns[b]) >= 16 * 1024;
             if self.integer[b].is_none()
+                && standalone_uses_neon
                 && super::block_quantized_matmul::uses_q8_0_f32_neon(self.formats[b], self.k)
             {
                 let out_slice =

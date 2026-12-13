@@ -382,6 +382,53 @@ impl<'a> Cache<'a> {
         unsafe impl Sync for SendPtr {}
 
         let out_ptr = SendPtr(out.data_ptr_mut::<u8>());
+        let elem_align = match self.dtype {
+            DataType::Float32 => align_of::<f32>(),
+            DataType::Float16 | DataType::BFloat16 => align_of::<u16>(),
+            _ => 1,
+        };
+        let out_aligned = (out_ptr.0 as usize).is_multiple_of(elem_align);
+
+        // Unaligned-safe fallback for valid Host outputs whose base address is
+        // not aligned to the element type; preserves exact sNaN quieting.
+        #[inline]
+        unsafe fn write_unaligned_f32(src: &[f32], dst: *mut u8) {
+            // SAFETY: caller verified `dst` has `src.len() * 4` valid bytes.
+            unsafe {
+                std::ptr::copy_nonoverlapping(
+                    src.as_ptr().cast::<u8>(),
+                    dst,
+                    std::mem::size_of_val(src),
+                );
+            }
+        }
+        #[inline]
+        unsafe fn write_unaligned_half(src: &[u16], dst: *mut u8, exp_mask: u16, quiet_bit: u16) {
+            let has_nan = src
+                .iter()
+                .fold(false, |acc, &v| acc | ((v & 0x7fff) > exp_mask));
+            if !has_nan {
+                // SAFETY: caller verified `dst` has `src.len() * 2` valid bytes.
+                unsafe {
+                    std::ptr::copy_nonoverlapping(
+                        src.as_ptr().cast::<u8>(),
+                        dst,
+                        std::mem::size_of_val(src),
+                    );
+                }
+                return;
+            }
+            for (i, &v) in src.iter().enumerate() {
+                let q = if (v & 0x7fff) > exp_mask {
+                    v | quiet_bit
+                } else {
+                    v
+                };
+                // SAFETY: `dst` has `src.len() * 2` valid bytes.
+                unsafe { std::ptr::write_unaligned(dst.add(i * 2).cast::<u16>(), q) };
+            }
+        }
+
         let write_slab = |src: &StoredTensor<'_>, dst_offset_elems: usize, slab: usize| {
             let [_, h_count, s_count, d_count] = src.shape;
             if s_count == 0 {
@@ -390,71 +437,143 @@ impl<'a> Cache<'a> {
             let b = slab / heads;
             let h = slab % heads;
             let ptr = out_ptr;
+            let base_elem = ((b * heads + h) * seq + dst_offset_elems) * dim;
             match &src.data {
                 Storage::F32(data) => {
-                    // SAFETY: disjoint slab `((b * heads + h) * seq + dst_offset_elems) * dim`.
-                    let dst = unsafe {
-                        std::slice::from_raw_parts_mut(
-                            ptr.0
-                                .cast::<f32>()
-                                .add(((b * heads + h) * seq + dst_offset_elems) * dim),
-                            s_count * d_count,
-                        )
-                    };
-                    if !src.sequence_major {
-                        let src_off = b * src.batch_stride + h * src.head_stride;
-                        copy_f32_quieting(&data[src_off..src_off + s_count * d_count], dst);
+                    if out_aligned {
+                        // SAFETY: aligned disjoint slab `base_elem..base_elem + s_count * d_count`.
+                        let dst = unsafe {
+                            std::slice::from_raw_parts_mut(
+                                ptr.0.cast::<f32>().add(base_elem),
+                                s_count * d_count,
+                            )
+                        };
+                        if !src.sequence_major {
+                            let src_off = b * src.batch_stride + h * src.head_stride;
+                            copy_f32_quieting(&data[src_off..src_off + s_count * d_count], dst);
+                        } else {
+                            for s in 0..s_count {
+                                let src_off = ((b * s_count + s) * h_count + h) * d_count;
+                                copy_f32_quieting(
+                                    &data[src_off..src_off + d_count],
+                                    &mut dst[s * d_count..(s + 1) * d_count],
+                                );
+                            }
+                        }
                     } else {
-                        for s in 0..s_count {
-                            let src_off = ((b * s_count + s) * h_count + h) * d_count;
-                            copy_f32_quieting(
-                                &data[src_off..src_off + d_count],
-                                &mut dst[s * d_count..(s + 1) * d_count],
-                            );
+                        let dst_bytes = unsafe { ptr.0.add(base_elem * 4) };
+                        if !src.sequence_major {
+                            let src_off = b * src.batch_stride + h * src.head_stride;
+                            unsafe {
+                                write_unaligned_f32(
+                                    &data[src_off..src_off + s_count * d_count],
+                                    dst_bytes,
+                                );
+                            }
+                        } else {
+                            for s in 0..s_count {
+                                let src_off = ((b * s_count + s) * h_count + h) * d_count;
+                                unsafe {
+                                    write_unaligned_f32(
+                                        &data[src_off..src_off + d_count],
+                                        dst_bytes.add(s * d_count * 4),
+                                    );
+                                }
+                            }
                         }
                     }
                 }
                 Storage::F16(data) => {
-                    let dst = unsafe {
-                        std::slice::from_raw_parts_mut(
-                            ptr.0
-                                .cast::<u16>()
-                                .add(((b * heads + h) * seq + dst_offset_elems) * dim),
-                            s_count * d_count,
-                        )
-                    };
-                    if !src.sequence_major {
-                        let src_off = b * src.batch_stride + h * src.head_stride;
-                        copy_f16_quieting(&data[src_off..src_off + s_count * d_count], dst);
+                    if out_aligned {
+                        let dst = unsafe {
+                            std::slice::from_raw_parts_mut(
+                                ptr.0.cast::<u16>().add(base_elem),
+                                s_count * d_count,
+                            )
+                        };
+                        if !src.sequence_major {
+                            let src_off = b * src.batch_stride + h * src.head_stride;
+                            copy_f16_quieting(&data[src_off..src_off + s_count * d_count], dst);
+                        } else {
+                            for s in 0..s_count {
+                                let src_off = ((b * s_count + s) * h_count + h) * d_count;
+                                copy_f16_quieting(
+                                    &data[src_off..src_off + d_count],
+                                    &mut dst[s * d_count..(s + 1) * d_count],
+                                );
+                            }
+                        }
                     } else {
-                        for s in 0..s_count {
-                            let src_off = ((b * s_count + s) * h_count + h) * d_count;
-                            copy_f16_quieting(
-                                &data[src_off..src_off + d_count],
-                                &mut dst[s * d_count..(s + 1) * d_count],
-                            );
+                        let dst_bytes = unsafe { ptr.0.add(base_elem * 2) };
+                        if !src.sequence_major {
+                            let src_off = b * src.batch_stride + h * src.head_stride;
+                            unsafe {
+                                write_unaligned_half(
+                                    &data[src_off..src_off + s_count * d_count],
+                                    dst_bytes,
+                                    0x7c00,
+                                    0x0200,
+                                );
+                            }
+                        } else {
+                            for s in 0..s_count {
+                                let src_off = ((b * s_count + s) * h_count + h) * d_count;
+                                unsafe {
+                                    write_unaligned_half(
+                                        &data[src_off..src_off + d_count],
+                                        dst_bytes.add(s * d_count * 2),
+                                        0x7c00,
+                                        0x0200,
+                                    );
+                                }
+                            }
                         }
                     }
                 }
                 Storage::Bf16(data) => {
-                    let dst = unsafe {
-                        std::slice::from_raw_parts_mut(
-                            ptr.0
-                                .cast::<u16>()
-                                .add(((b * heads + h) * seq + dst_offset_elems) * dim),
-                            s_count * d_count,
-                        )
-                    };
-                    if !src.sequence_major {
-                        let src_off = b * src.batch_stride + h * src.head_stride;
-                        copy_bf16_quieting(&data[src_off..src_off + s_count * d_count], dst);
+                    if out_aligned {
+                        let dst = unsafe {
+                            std::slice::from_raw_parts_mut(
+                                ptr.0.cast::<u16>().add(base_elem),
+                                s_count * d_count,
+                            )
+                        };
+                        if !src.sequence_major {
+                            let src_off = b * src.batch_stride + h * src.head_stride;
+                            copy_bf16_quieting(&data[src_off..src_off + s_count * d_count], dst);
+                        } else {
+                            for s in 0..s_count {
+                                let src_off = ((b * s_count + s) * h_count + h) * d_count;
+                                copy_bf16_quieting(
+                                    &data[src_off..src_off + d_count],
+                                    &mut dst[s * d_count..(s + 1) * d_count],
+                                );
+                            }
+                        }
                     } else {
-                        for s in 0..s_count {
-                            let src_off = ((b * s_count + s) * h_count + h) * d_count;
-                            copy_bf16_quieting(
-                                &data[src_off..src_off + d_count],
-                                &mut dst[s * d_count..(s + 1) * d_count],
-                            );
+                        let dst_bytes = unsafe { ptr.0.add(base_elem * 2) };
+                        if !src.sequence_major {
+                            let src_off = b * src.batch_stride + h * src.head_stride;
+                            unsafe {
+                                write_unaligned_half(
+                                    &data[src_off..src_off + s_count * d_count],
+                                    dst_bytes,
+                                    0x7f80,
+                                    0x0040,
+                                );
+                            }
+                        } else {
+                            for s in 0..s_count {
+                                let src_off = ((b * s_count + s) * h_count + h) * d_count;
+                                unsafe {
+                                    write_unaligned_half(
+                                        &data[src_off..src_off + d_count],
+                                        dst_bytes.add(s * d_count * 2),
+                                        0x7f80,
+                                        0x0040,
+                                    );
+                                }
+                            }
                         }
                     }
                 }
@@ -642,5 +761,36 @@ mod tests {
             .to_string();
         assert!(error.contains("past cache"));
         assert!(error.contains("matching storage dtypes"));
+    }
+
+    #[test]
+    fn write_present_handles_unaligned_host_output_with_nan_quieting() {
+        let f16_bits: [u16; 8] = [
+            0x3c00, 0x4000, 0x7d01, 0xbc00, 0x4200, 0x7e02, 0x0000, 0xfe03,
+        ];
+        let past = Owned::f16_bits(&[1, 1, 2, 4], &f16_bits);
+        let cur = Owned::f16_bits(&[1, 1, 1, 4], &[0x3c00, 0x7d05, 0x4000, 0x4400]);
+        let (pv, cv) = (past.view(), cur.view());
+        let cache = Cache::new(&cv, Some(&pv), "K", None).unwrap();
+
+        let mut aligned = Owned::zeros(DataType::Float16, &[1, 1, 3, 4]);
+        cache.write_present(&mut aligned.view_mut()).unwrap();
+
+        // Force an odd (1-byte-offset) unaligned destination pointer.
+        let mut raw = vec![0xAAu8; aligned.bytes.len() + 3];
+        let unaligned_ptr = unsafe { raw.as_mut_ptr().add(1) };
+        let shape = [1usize, 1, 3, 4];
+        let strides = [12i64, 12, 4, 1];
+        let mut unaligned_out = TensorMut::new(
+            onnx_runtime_ep_api::DevicePtrMut(unaligned_ptr.cast()),
+            DataType::Float16,
+            &shape,
+            &strides,
+            onnx_runtime_ir::DeviceId::cpu(),
+        );
+        cache.write_present(&mut unaligned_out).unwrap();
+        assert_eq!(&raw[1..1 + aligned.bytes.len()], &aligned.bytes[..]);
+        assert_eq!(raw[0], 0xAA);
+        assert_eq!(raw[1 + aligned.bytes.len()], 0xAA);
     }
 }
