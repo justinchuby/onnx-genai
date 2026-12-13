@@ -72,6 +72,33 @@ pub(super) fn resolve_runtime_elementwise_into(
 /// Model-agnostic: it dispatches on the op type alone. Returns `None` for ops
 /// this executor cannot resolve dynamically, which surfaces as
 /// [`SessionError::UnresolvedShape`] exactly as before.
+fn broadcast_vec(a: &[usize], b: &[usize]) -> Option<Vec<usize>> {
+    let rank = a.len().max(b.len());
+    let mut out = vec![0usize; rank];
+    for i in 0..rank {
+        let da = if i + a.len() >= rank {
+            a[i + a.len() - rank]
+        } else {
+            1
+        };
+        let db = if i + b.len() >= rank {
+            b[i + b.len() - rank]
+        } else {
+            1
+        };
+        out[i] = if da == db {
+            da
+        } else if da == 1 {
+            db
+        } else if db == 1 {
+            da
+        } else {
+            return None;
+        };
+    }
+    Some(out)
+}
+
 pub(super) fn dynamic_output_shapes(
     node: &Node,
     input_shapes: &[Vec<usize>],
@@ -347,6 +374,202 @@ pub(super) fn dynamic_output_shapes(
                 shapes.push(present);
             }
             Some(shapes)
+        }
+        "Cast" | "Sigmoid" | "Relu" | "Neg" | "Abs" | "Sqrt" | "Exp" | "Log" | "Tanh"
+        | "Softplus" | "Floor" | "Ceil" | "Not" | "Identity" | "Softmax" | "Reciprocal" | "Sin"
+        | "Cos" | "Erf" | "Gelu" | "Silu"
+            if node.is_default_domain() && node.outputs.len() == 1 =>
+        {
+            Some(vec![input_shapes.first()?.clone()])
+        }
+        "Add" | "Sub" | "Mul" | "Div" | "Pow" | "Mod" | "Equal" | "Less" | "LessOrEqual"
+        | "Greater" | "GreaterOrEqual" | "And" | "Or" | "Xor" | "BitwiseAnd" | "BitwiseOr"
+        | "BitwiseXor"
+            if node.is_default_domain() && input_shapes.len() == 2 && node.outputs.len() == 1 =>
+        {
+            Some(vec![broadcast_vec(&input_shapes[0], &input_shapes[1])?])
+        }
+        "Where"
+            if node.is_default_domain() && input_shapes.len() == 3 && node.outputs.len() == 1 =>
+        {
+            let tmp = broadcast_vec(&input_shapes[0], &input_shapes[1])?;
+            Some(vec![broadcast_vec(&tmp, &input_shapes[2])?])
+        }
+        "Concat" if node.is_default_domain() && !input_shapes.is_empty() => {
+            let first = &input_shapes[0];
+            let rank = first.len();
+            let raw_axis = node.attr("axis")?.as_int()?;
+            let axis = if raw_axis < 0 {
+                raw_axis + rank as i64
+            } else {
+                raw_axis
+            };
+            let axis = usize::try_from(axis).ok()?;
+            if axis >= rank {
+                return None;
+            }
+            let mut out = first.clone();
+            for s in &input_shapes[1..] {
+                if s.len() != rank {
+                    return None;
+                }
+                for (d, (&a, &b)) in out.iter().zip(s.iter()).enumerate() {
+                    if d != axis && a != b {
+                        return None;
+                    }
+                }
+                out[axis] = out[axis].checked_add(s[axis])?;
+            }
+            Some(vec![out])
+        }
+        "Transpose" if node.is_default_domain() && input_shapes.len() == 1 => {
+            let data = &input_shapes[0];
+            let rank = data.len();
+            if let Some(perm) = node.attr("perm").and_then(Attribute::as_ints) {
+                if perm.len() != rank {
+                    return None;
+                }
+                let mut out = Vec::with_capacity(rank);
+                for &p in perm {
+                    let idx = usize::try_from(p).ok()?;
+                    if idx >= rank {
+                        return None;
+                    }
+                    out.push(data[idx]);
+                }
+                Some(vec![out])
+            } else {
+                Some(vec![data.iter().copied().rev().collect()])
+            }
+        }
+        "Gather" if node.is_default_domain() && input_shapes.len() == 2 => {
+            let data = &input_shapes[0];
+            let indices = &input_shapes[1];
+            let rank = data.len();
+            let raw_axis = node.attr("axis").and_then(Attribute::as_int).unwrap_or(0);
+            let axis = if raw_axis < 0 {
+                raw_axis + rank as i64
+            } else {
+                raw_axis
+            };
+            let axis = usize::try_from(axis).ok()?;
+            if axis >= rank {
+                return None;
+            }
+            let mut out = Vec::with_capacity(rank - 1 + indices.len());
+            out.extend_from_slice(&data[..axis]);
+            out.extend_from_slice(indices);
+            out.extend_from_slice(&data[axis + 1..]);
+            Some(vec![out])
+        }
+        "Shape"
+            if node.is_default_domain()
+                && input_shapes.len() == 1
+                && node.attr("start").is_none()
+                && node.attr("end").is_none() =>
+        {
+            Some(vec![vec![input_shapes[0].len()]])
+        }
+        "Reshape" if node.is_default_domain() && input_shapes.len() == 2 => {
+            let data = &input_shapes[0];
+            let target = input_values.get(1)?.as_ref()?;
+            let allowzero = node
+                .attr("allowzero")
+                .and_then(Attribute::as_int)
+                .unwrap_or(0)
+                != 0;
+            let total: usize = data.iter().try_fold(1usize, |acc, &d| acc.checked_mul(d))?;
+            let mut out = Vec::with_capacity(target.len());
+            let mut infer_idx: Option<usize> = None;
+            let mut known_prod: usize = 1;
+            for (i, &dim) in target.iter().enumerate() {
+                if dim == -1 {
+                    if infer_idx.is_some() {
+                        return None;
+                    }
+                    infer_idx = Some(i);
+                    out.push(0);
+                } else if dim == 0 && !allowzero {
+                    let copied = *data.get(i)?;
+                    known_prod = known_prod.checked_mul(copied)?;
+                    out.push(copied);
+                } else {
+                    let d = usize::try_from(dim).ok()?;
+                    known_prod = known_prod.checked_mul(d)?;
+                    out.push(d);
+                }
+            }
+            if let Some(idx) = infer_idx {
+                if known_prod == 0 || !total.is_multiple_of(known_prod) {
+                    return None;
+                }
+                out[idx] = total / known_prod;
+            } else if known_prod != total {
+                return None;
+            }
+            Some(vec![out])
+        }
+        "Expand" if node.is_default_domain() && input_shapes.len() == 2 => {
+            let target_vals = input_values.get(1)?.as_ref()?;
+            let target: smallvec::SmallVec<[usize; 6]> = target_vals
+                .iter()
+                .map(|&d| usize::try_from(d).ok())
+                .collect::<Option<_>>()?;
+            Some(vec![broadcast_vec(&input_shapes[0], &target)?])
+        }
+        "Unsqueeze" if node.is_default_domain() && opset >= 13 && input_shapes.len() == 2 => {
+            let data = &input_shapes[0];
+            let raw_axes = input_values.get(1)?.as_ref()?;
+            let out_rank = data.len() + raw_axes.len();
+            let mut axes: smallvec::SmallVec<[usize; 6]> = raw_axes
+                .iter()
+                .map(|&a| {
+                    let norm = if a < 0 { a + out_rank as i64 } else { a };
+                    usize::try_from(norm).ok().filter(|&x| x < out_rank)
+                })
+                .collect::<Option<_>>()?;
+            axes.sort_unstable();
+            if axes.windows(2).any(|w| w[0] == w[1]) {
+                return None;
+            }
+            let mut out = Vec::with_capacity(out_rank);
+            let mut in_i = 0usize;
+            let mut ax_i = 0usize;
+            for d in 0..out_rank {
+                if ax_i < axes.len() && axes[ax_i] == d {
+                    out.push(1);
+                    ax_i += 1;
+                } else {
+                    out.push(data[in_i]);
+                    in_i += 1;
+                }
+            }
+            Some(vec![out])
+        }
+        "Squeeze" if node.is_default_domain() && opset >= 13 && !input_shapes.is_empty() => {
+            let data = &input_shapes[0];
+            let rank = data.len();
+            if let Some(raw_axes) = input_values.get(1).and_then(|v| v.as_ref()) {
+                let mut drop_mask: smallvec::SmallVec<[bool; 8]> = smallvec::smallvec![false; rank];
+                for &a in raw_axes {
+                    let norm = if a < 0 { a + rank as i64 } else { a };
+                    let idx = usize::try_from(norm).ok()?;
+                    if idx >= rank || drop_mask[idx] || data[idx] != 1 {
+                        return None;
+                    }
+                    drop_mask[idx] = true;
+                }
+                let out: Vec<usize> = data
+                    .iter()
+                    .enumerate()
+                    .filter_map(|(i, &d)| (!drop_mask[i]).then_some(d))
+                    .collect();
+                Some(vec![out])
+            } else if node.inputs.len() == 1 || node.inputs.get(1).is_none_or(Option::is_none) {
+                Some(vec![data.iter().copied().filter(|&d| d != 1).collect()])
+            } else {
+                None
+            }
         }
         _ => {
             // Re-run the standard, opset-aware shape rule with the concrete

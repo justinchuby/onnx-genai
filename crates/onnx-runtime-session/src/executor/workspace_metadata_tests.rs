@@ -228,11 +228,7 @@ fn failed_query_never_publishes_and_preserves_a_previous_successful_key() {
 fn removing_and_recreating_the_same_kernel_key_never_inherits_a_memo() {
     let observed = Arc::new(Observations::default());
     let mut cache = KernelCache::default();
-    let key = KernelKey {
-        node: 7,
-        shapes: vec![vec![2]],
-        shape_facts: KernelShapeFacts::default(),
-    };
+    let key = KernelKey::new(7, vec![vec![2]], KernelShapeFacts::default());
     cache.entries.insert(
         key.clone(),
         entry(WorkspacePreparation::Ready(requirement(64)), &observed),
@@ -383,11 +379,7 @@ fn scope_evidence_is_lazy_and_survives_metadata_keys_without_retaining_kernels()
 fn scope_evidence_expires_on_same_key_rebuild_and_mutable_reconfiguration() {
     let observed = Arc::new(Observations::default());
     let mut cache = KernelCache::default();
-    let key = KernelKey {
-        node: 7,
-        shapes: vec![vec![2]],
-        shape_facts: KernelShapeFacts::default(),
-    };
+    let key = KernelKey::new(7, vec![vec![2]], KernelShapeFacts::default());
     cache.entries.insert(
         key.clone(),
         entry(WorkspacePreparation::Ready(requirement(64)), &observed),
@@ -472,11 +464,7 @@ fn scope_subscriptions_prune_abandoned_candidates_and_deduplicate_registration()
 fn replaced_site_membership_ignores_delayed_same_key_instance_drop() {
     let observed = Arc::new(Observations::default());
     let mut cache = KernelCache::default();
-    let key = KernelKey {
-        node: 7,
-        shapes: vec![vec![2]],
-        shape_facts: KernelShapeFacts::default(),
-    };
+    let key = KernelKey::new(7, vec![vec![2]], KernelShapeFacts::default());
     cache.entries.insert(
         key.clone(),
         entry(WorkspacePreparation::Ready(requirement(64)), &observed),
@@ -780,11 +768,7 @@ fn membership_patch_unwind_revokes_staged_subscriptions_before_publication() {
     let mut candidate = WorkspaceCollectionBuilder::default();
     let mut updates = Vec::new();
     for (index, site) in sites.into_iter().enumerate() {
-        let key = KernelKey {
-            node: index as u32,
-            shapes: vec![vec![2]],
-            shape_facts: KernelShapeFacts::default(),
-        };
+        let key = KernelKey::new(index as u32, vec![vec![2]], KernelShapeFacts::default());
         cache.entries.insert(
             key.clone(),
             entry(WorkspacePreparation::Ready(requirement(32)), &observed),
