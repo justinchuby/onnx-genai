@@ -246,25 +246,6 @@ fn refill_in_info(
     Ok(())
 }
 
-/// Whether GroupQueryAttention with capacity-bound (persistently bound, aliased
-/// in-place) present-KV outputs sizes its present shape from the host-known
-/// past-KV physical capacity instead of reading `seqlens_k`/`total_sequence_length`
-/// back to host per layer. On by default — this removes the dominant blocking
-/// scalar-D2H cost of eager decode (the present extent equals the fixed capacity,
-/// so the read-back is redundant). Disable via `ONNX_GENAI_GQA_SHAPE_ONDEVICE=0`
-/// to restore the always-read-back path (escape hatch for debugging).
-fn gqa_shape_capacity_bound_enabled() -> bool {
-    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ENABLED.get_or_init(|| {
-        std::env::var("ONNX_GENAI_GQA_SHAPE_ONDEVICE")
-            .ok()
-            .as_deref()
-            .map(str::trim)
-            .map(str::to_ascii_lowercase)
-            .is_none_or(|v| !matches!(v.as_str(), "0" | "false" | "off" | "no"))
-    })
-}
-
 struct WeightStoreRegionSource<'a>(&'a onnx_runtime_loader::weights::WeightStore);
 
 impl MmapRegionSource for WeightStoreRegionSource<'_> {
@@ -1448,7 +1429,6 @@ impl Executor {
             // GQA node whose present outputs are NOT capacity-bound (e.g. a
             // growing `past ⧺ current` cache) still reads `total_sequence_length`.
             let gqa_present_capacity_bound = is_gqa
-                && gqa_shape_capacity_bound_enabled()
                 && !external.outputs.is_empty()
                 && outputs
                     .get(1)

@@ -12,16 +12,6 @@ use crate::session_owner::OrtSessionOwner;
 /// already holds — which corrupts ORT's per-id CUDA-graph bookkeeping.
 static NEXT_CAPTURE_GRAPH_ID: std::sync::atomic::AtomicI32 = std::sync::atomic::AtomicI32::new(1);
 
-#[cfg(feature = "cuda")]
-fn device_argmax_enabled() -> bool {
-    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ENABLED.get_or_init(|| {
-        std::env::var("ONNX_GENAI_DEVICE_ARGMAX")
-            .map(|value| value != "0")
-            .unwrap_or(true)
-    })
-}
-
 fn next_capture_graph_id() -> i32 {
     // Ids must be unique across concurrently-live sessions and strictly positive
     // so they never collide with the `-1` no-capture sentinel. Masking off the
@@ -635,9 +625,8 @@ impl<'a> DecodeSession<'a> {
             let captured = self.mode == DecodeKvMode::SharedBuffer
                 && self.session.graph_capture()
                 && !self.graph_capture_disabled;
-            let device_logits = device_argmax_enabled()
-                && self.session.cuda_device_id().is_some()
-                && self.kv_allocator.is_some();
+            let device_logits =
+                self.session.cuda_device_id().is_some() && self.kv_allocator.is_some();
             captured && device_logits
         }
         #[cfg(not(feature = "cuda"))]
@@ -1052,9 +1041,7 @@ impl<'a> DecodeSession<'a> {
         let logits;
         #[cfg(feature = "cuda")]
         {
-            // Default on; `ONNX_GENAI_DEVICE_ARGMAX=0` forces the host argmax
-            // path (CPU logits + full-vocab device->host copy) for A/B testing.
-            if device_argmax_enabled() && self.session.cuda_device_id().is_some() {
+            if self.session.cuda_device_id().is_some() {
                 if let Some(allocator) = self.kv_allocator.as_ref() {
                     logits = Value::empty_in(&[1, 1, vocab], logits_dtype, allocator)?;
                     logits_on_device = true;

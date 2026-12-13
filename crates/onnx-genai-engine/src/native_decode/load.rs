@@ -1515,32 +1515,22 @@ impl NativeDecodeSession {
 
         // Persistent in-place CPU KV: eligible only for pure-attention decoders
         // (no recurrent state pairs, which are replaced wholesale each step and
-        // cannot be appended in place) running on the CPU device. Gated behind
-        // `ONNX_GENAI_CPU_INPLACE_KV` (default on; set to 0 to force the legacy
-        // host round-trip). Any ineligible KV geometry disables it transparently.
+        // cannot be appended in place) running on the CPU device. Any ineligible
+        // KV geometry declines transparently with debug diagnostics.
         let cpu_kv = if session.device_id().device_type != DeviceType::Cuda
             && state_bindings.replacements().next().is_none()
             && state_pairs.is_empty()
         {
-            match cpu_inplace_kv_max_len_from_env()? {
-                Some(max_len) => {
-                    let mut span = onnx_genai_ort::prof_span!("native.cpu_kv_alloc");
-                    span.set_arg("max_len", max_len as u64);
-                    span.set_arg("kv_pairs", present_to_past.len() as u64);
-                    DecodeCpuKvState::new(
-                        &mut session,
-                        &present_to_past,
-                        max_len,
-                        state_scope.as_ref(),
-                    )?
-                }
-                None => {
-                    tracing::debug!(
-                        "declining native CPU in-place KV cache: disabled by ONNX_GENAI_CPU_INPLACE_KV"
-                    );
-                    None
-                }
-            }
+            let max_len = cpu_inplace_kv_max_len_from_env()?;
+            let mut span = onnx_genai_ort::prof_span!("native.cpu_kv_alloc");
+            span.set_arg("max_len", max_len as u64);
+            span.set_arg("kv_pairs", present_to_past.len() as u64);
+            DecodeCpuKvState::new(
+                &mut session,
+                &present_to_past,
+                max_len,
+                state_scope.as_ref(),
+            )?
         } else {
             if session.device_id().device_type != DeviceType::Cuda && !present_to_past.is_empty() {
                 tracing::debug!(
