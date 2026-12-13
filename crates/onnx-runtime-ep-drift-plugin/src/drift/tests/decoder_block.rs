@@ -9085,3 +9085,226 @@ fn metal_v5_split_k_flash_decode_matches_reference() -> anyhow::Result<()> {
     );
     Ok(())
 }
+
+#[test]
+#[ignore = "requires a built Drift v5 Metal backend"]
+fn metal_v5_q8_prefill_gemm_matches_reference() -> anyhow::Result<()> {
+    use onnx_runtime_ir::{
+        Attribute, DataType, Node, NodeId, RUNTIME_DOMAIN, dequantize_packed::Format,
+        packed_matmul::OP, static_shape,
+    };
+
+    let device = metal_device()?;
+    let depth = 128usize;
+    let blocks = depth / 32;
+    let cols = 40usize; // Non-multiple of 32 to cover tail masking in 32x32 simdgroup GEMM.
+
+    let mut weights_bytes = Vec::with_capacity(cols * blocks * 34);
+    let mut weights_f32 = vec![0.0f32; cols * depth];
+    for c in 0..cols {
+        for b in 0..blocks {
+            let scale = half::f16::from_f32(0.02 + ((c * 7 + b * 3) % 11) as f32 * 0.005);
+            weights_bytes.extend_from_slice(&scale.to_bits().to_le_bytes());
+            let scale_f = scale.to_f32();
+            for i in 0..32 {
+                let q = (((c * 13 + b * 17 + i * 5) % 21) as i8) - 10;
+                weights_bytes.push(q as u8);
+                weights_f32[c * depth + b * 32 + i] = q as f32 * scale_f;
+            }
+        }
+    }
+    let mut bw = device.allocate(weights_bytes.len(), true)?;
+    bw.host_bytes()?.copy_from_slice(&weights_bytes);
+
+    // Exercise both tile_m=8 (rows=16) and simdgroup_float8x8 32x32 with tail rows (rows=100).
+    for rows in [16usize, 100usize] {
+        let mut graph = ir();
+        graph.opset_imports.insert(RUNTIME_DOMAIN.into(), 1);
+        let x_id = graph.create_value(DataType::Float32, static_shape([1, rows, depth]));
+        let w_id = graph.create_value(DataType::Uint8, static_shape([weights_bytes.len()]));
+        let y_id = graph.create_value(DataType::Float32, static_shape([1, rows, cols]));
+        graph.add_input(x_id);
+        graph.add_input(w_id);
+        graph.add_output(y_id);
+        let mut node = Node::new(NodeId(0), OP, vec![Some(x_id), Some(w_id)], vec![y_id]);
+        node.domain = RUNTIME_DOMAIN.into();
+        node.version = Some(1);
+        node.attributes.insert(
+            "shape".into(),
+            Attribute::Ints(vec![cols as i64, depth as i64]),
+        );
+        node.attributes.insert(
+            "format".into(),
+            Attribute::String(Format::Q8_0.name().into()),
+        );
+        graph.insert_node(node);
+
+        let executable = crate::drift::graph::compile(&device, &graph)?;
+        let vx: Vec<f32> = (0..rows * depth)
+            .map(|i| (((i * 37) % 19) as f32 - 9.0) * 0.1)
+            .collect();
+        let mut expected = vec![0.0f32; rows * cols];
+        for r in 0..rows {
+            for c in 0..cols {
+                let mut acc = 0.0f32;
+                for k in 0..depth {
+                    acc += vx[r * depth + k] * weights_f32[c * depth + k];
+                }
+                expected[r * cols + c] = acc;
+            }
+        }
+        let bx = shared(&device, &vx)?;
+        let mut by = device.allocate(rows * cols * 4, true)?;
+        device.execute(&[Dispatch {
+            executable: &executable,
+            inputs: &[bx.span(0..vx.len() * 4)?, bw.span(0..weights_bytes.len())?],
+            outputs: &[by.span(0..rows * cols * 4)?],
+        }])?;
+        assert!(
+            max_abs_difference(by.host_bytes()?, &expected) < 1e-4,
+            "Q8_0 prefill GEMM mismatch for rows={rows}"
+        );
+    }
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires a built Drift v5 Metal backend"]
+fn metal_v5_linear_attention_prefill_tiled_matches_reference() -> anyhow::Result<()> {
+    use onnx_runtime_ir::{Attribute, DataType, Node, NodeId, static_shape};
+
+    let device = metal_device()?;
+    let (seq, heads, dk, dv) = (16usize, 4usize, 128usize, 128usize);
+    let scale = 1.0f32 / (dk as f32).sqrt();
+
+    let mut graph = ir();
+    graph.opset_imports.insert(String::new(), 23);
+    graph.opset_imports.insert("com.microsoft".into(), 1);
+    let q_id = graph.create_value(DataType::Float32, static_shape([1, seq, heads * dk]));
+    let k_id = graph.create_value(DataType::Float32, static_shape([1, seq, heads * dk]));
+    let v_id = graph.create_value(DataType::Float32, static_shape([1, seq, heads * dv]));
+    let past_id = graph.create_value(DataType::Float32, static_shape([1, heads, dk, dv]));
+    let decay_id = graph.create_value(DataType::Float32, static_shape([1, seq, heads]));
+    let beta_id = graph.create_value(DataType::Float32, static_shape([1, seq, heads]));
+    let out_id = graph.create_value(DataType::Float32, static_shape([1, seq, heads * dv]));
+    let present_id = graph.create_value(DataType::Float32, static_shape([1, heads, dk, dv]));
+    for id in [q_id, k_id, v_id, past_id, decay_id, beta_id] {
+        graph.add_input(id);
+    }
+    graph.add_output(out_id);
+    graph.add_output(present_id);
+    let mut la = Node::new(
+        NodeId(0),
+        "LinearAttention",
+        vec![
+            Some(q_id),
+            Some(k_id),
+            Some(v_id),
+            Some(past_id),
+            Some(decay_id),
+            Some(beta_id),
+        ],
+        vec![out_id, present_id],
+    );
+    la.domain = "com.microsoft".into();
+    la.version = Some(1);
+    la.attributes
+        .insert("q_num_heads".into(), Attribute::Int(heads as i64));
+    la.attributes
+        .insert("kv_num_heads".into(), Attribute::Int(heads as i64));
+    la.attributes.insert(
+        "update_rule".into(),
+        Attribute::String("gated_delta".into()),
+    );
+    la.attributes
+        .insert("scale".into(), Attribute::Float(scale));
+    graph.insert_node(la);
+
+    let executable = crate::drift::graph::compile(&device, &graph)?;
+    let vq: Vec<f32> = (0..seq * heads * dk)
+        .map(|i| (((i * 17) % 13) as f32 - 6.0) * 0.04)
+        .collect();
+    let vk: Vec<f32> = (0..seq * heads * dk)
+        .map(|i| (((i * 23) % 11) as f32 - 5.0) * 0.04)
+        .collect();
+    let vv: Vec<f32> = (0..seq * heads * dv)
+        .map(|i| (((i * 29) % 15) as f32 - 7.0) * 0.05)
+        .collect();
+    let vpast: Vec<f32> = (0..heads * dk * dv)
+        .map(|i| (((i * 31) % 9) as f32 - 4.0) * 0.02)
+        .collect();
+    let vdecay: Vec<f32> = (0..seq * heads)
+        .map(|i| -0.05 - ((i * 7) % 5) as f32 * 0.03)
+        .collect();
+    let vbeta: Vec<f32> = (0..seq * heads)
+        .map(|i| 0.1 + ((i * 11) % 7) as f32 * 0.05)
+        .collect();
+
+    let mut expected_state = vpast.clone();
+    let mut expected_out = vec![0.0f32; seq * heads * dv];
+    for t in 0..seq {
+        for h in 0..heads {
+            let factor = vdecay[t * heads + h].exp();
+            let beta = vbeta[t * heads + h];
+            let st_base = h * dk * dv;
+            let mut retrieved = vec![0.0f32; dv];
+            for d in 0..dk {
+                let k = vk[(t * heads + h) * dk + d];
+                for j in 0..dv {
+                    let s = expected_state[st_base + d * dv + j] * factor;
+                    expected_state[st_base + d * dv + j] = s;
+                    retrieved[j] += s * k;
+                }
+            }
+            let mut update = vec![0.0f32; dv];
+            for j in 0..dv {
+                update[j] = (vv[(t * heads + h) * dv + j] - retrieved[j]) * beta;
+            }
+            for d in 0..dk {
+                let k = vk[(t * heads + h) * dk + d];
+                let q = vq[(t * heads + h) * dk + d];
+                for j in 0..dv {
+                    let s = expected_state[st_base + d * dv + j] + update[j] * k;
+                    expected_state[st_base + d * dv + j] = s;
+                    expected_out[(t * heads + h) * dv + j] += s * q;
+                }
+            }
+            for j in 0..dv {
+                expected_out[(t * heads + h) * dv + j] *= scale;
+            }
+        }
+    }
+
+    let bq = shared(&device, &vq)?;
+    let bk = shared(&device, &vk)?;
+    let bv = shared(&device, &vv)?;
+    let bp = shared(&device, &vpast)?;
+    let bd = shared(&device, &vdecay)?;
+    let bb = shared(&device, &vbeta)?;
+    let mut bo = device.allocate(expected_out.len() * 4, true)?;
+    let mut bpres = device.allocate(expected_state.len() * 4, true)?;
+    device.execute(&[Dispatch {
+        executable: &executable,
+        inputs: &[
+            bq.span(0..vq.len() * 4)?,
+            bk.span(0..vk.len() * 4)?,
+            bv.span(0..vv.len() * 4)?,
+            bp.span(0..vpast.len() * 4)?,
+            bd.span(0..vdecay.len() * 4)?,
+            bb.span(0..vbeta.len() * 4)?,
+        ],
+        outputs: &[
+            bo.span(0..expected_out.len() * 4)?,
+            bpres.span(0..expected_state.len() * 4)?,
+        ],
+    }])?;
+    assert!(
+        max_abs_difference(bo.host_bytes()?, &expected_out) < 1e-4,
+        "Tiled LinearAttention prefill output mismatch"
+    );
+    assert!(
+        max_abs_difference(bpres.host_bytes()?, &expected_state) < 1e-4,
+        "Tiled LinearAttention prefill present state mismatch"
+    );
+    Ok(())
+}
