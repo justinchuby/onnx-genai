@@ -609,8 +609,8 @@ MAIN_FUNCTION($0) {{
     float4 product = {multiply};
     sum += product;
   }}
-  args.output.Write(sum * ucl::Reinterpret<uint, float>({multiplier}u),
-                    x_coord, y, slice, batch);
+  float4 result = sum * ucl::Reinterpret<uint, float>({multiplier}u);
+  args.output.Write(result, x_coord, y, slice, batch);
 }}
 "#
     );
@@ -1486,7 +1486,7 @@ pub(super) fn emit_projection_slices(
   args.normalized.Write(result, 0, 0, slice);
 "#
     } else {
-        "args.normalized.Write(args.input.Read(0, 0, slice) / divisor, 0, 0, slice);"
+        "float4 divided = args.input.Read(0, 0, slice) / divisor;\n  args.normalized.Write(divided, 0, 0, slice);"
     };
     let source = format!(
         r#"
