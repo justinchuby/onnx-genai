@@ -37,12 +37,44 @@ pub struct KernelShapeFacts {
 /// One immutable graph initializer supplied during kernel preparation.
 ///
 /// `bytes` borrows the session's inline storage or read-only external mmap; no
+/// Weak identity proof for an immutable constant backing allocation (such as a
+/// session's shared `Arc<WeightStore>`).
+///
+/// Storing a `Weak` neither extends the backing's lifetime nor keeps memory
+/// alive, yet proves at lookup time (`matches`) that the exact same immutable
+/// backing is still live at the recorded addresses — ruling out ABA pointer
+/// reuse.
+#[derive(Clone, Debug)]
+pub struct ImmutableConstantOwner(std::sync::Weak<dyn std::any::Any + Send + Sync>);
+
+impl ImmutableConstantOwner {
+    /// Capture a weak identity proof from an `Arc`-owned immutable backing.
+    pub fn from_arc<T: Send + Sync + 'static>(owner: &Arc<T>) -> Self {
+        let erased: Arc<dyn std::any::Any + Send + Sync> = Arc::<T>::clone(owner);
+        Self(Arc::downgrade(&erased))
+    }
+
+    /// True while the underlying immutable backing is still alive.
+    pub fn is_alive(&self) -> bool {
+        self.0.strong_count() > 0
+    }
+
+    /// True iff both handles refer to the exact same still-live backing object.
+    pub fn matches(&self, other: &Self) -> bool {
+        self.is_alive() && std::sync::Weak::ptr_eq(&self.0, &other.0)
+    }
+}
+
 /// copy is made to construct this descriptor.
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Debug)]
 pub struct KernelConstantInput<'a> {
     pub dtype: DataType,
     pub shape: &'a [usize],
     pub bytes: &'a [u8],
+    /// Optional weak owner proof certifying that `bytes` comes from a shared
+    /// immutable backing (e.g. `Arc<WeightStore>`) rather than a temporary
+    /// borrowed slice. Cross-session pack sharing requires this proof.
+    pub immutable_owner: Option<ImmutableConstantOwner>,
 }
 
 /// A cost estimate for running a kernel, consumed by the placement cost model

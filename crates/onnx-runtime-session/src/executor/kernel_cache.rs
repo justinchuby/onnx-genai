@@ -33,10 +33,11 @@ pub(super) struct NodeConstantStates {
 
 pub(super) fn resolve_kernel_constant_inputs<'a>(
     graph: &'a Graph,
-    weights: &'a onnx_runtime_loader::WeightStore,
+    weights: &'a Arc<onnx_runtime_loader::WeightStore>,
     inputs: &[Option<ValueId>],
     input_shapes: &'a [Vec<usize>],
 ) -> Result<Vec<Option<KernelConstantInput<'a>>>> {
+    let owner = onnx_runtime_ep_api::ImmutableConstantOwner::from_arc(weights);
     inputs
         .iter()
         .enumerate()
@@ -68,6 +69,7 @@ pub(super) fn resolve_kernel_constant_inputs<'a>(
                 dtype: graph.value(*value).dtype,
                 shape,
                 bytes,
+                immutable_owner: Some(owner.clone()),
             }))
         })
         .collect()

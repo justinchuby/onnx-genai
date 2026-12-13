@@ -6988,6 +6988,7 @@ mod tests {
                                 dtype: b.dtype,
                                 shape: &b.shape,
                                 bytes: &b.bytes,
+                                immutable_owner: None,
                             }),
                         ],
                     )
