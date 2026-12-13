@@ -2813,11 +2813,13 @@ impl NativeDecodeSession {
         let chunkable_step_inputs = step_inputs
             .iter()
             .all(|(_, tensor)| sequence_aligned_rows(tensor) == Some(token_ids.len()));
-        let Some(chunk) = self
-            .prefill_chunk_size
-            .map(NonZeroUsize::get)
-            .filter(|&chunk| chunkable_step_inputs && token_ids.len() > chunk)
-        else {
+        let Some(chunk) = effective_prefill_chunk_size(
+            self.prefill_chunk_size,
+            self.has_plugin_fused,
+            matches!(purpose, cpu::NativeCpuForwardPurpose::HistoricalReplay(_)),
+            token_ids.len(),
+        )
+        .filter(|_| chunkable_step_inputs) else {
             return self.decode_forward(token_ids, past_len, step_inputs, purpose);
         };
         // Only the final chunk's logits continue the prompt; the earlier
@@ -3375,6 +3377,30 @@ pub(crate) fn accept_eager_workspace_preparation(
     }
 }
 
+/// Whole-graph plugin sessions (e.g. Drift Metal) keep intermediate activations
+/// live across the partition; above 2560 prompt tokens, a single forward can
+/// spill past the GPU working set. Chunk long prompts into 2048-token forwards
+/// when no explicit chunk size was configured.
+const DEFAULT_PLUGIN_PREFILL_CHUNK_SIZE: usize = 2048;
+const DEFAULT_PLUGIN_PREFILL_CHUNK_THRESHOLD: usize = 2560;
+
+fn effective_prefill_chunk_size(
+    explicit: Option<NonZeroUsize>,
+    has_plugin_fused: bool,
+    is_historical_replay: bool,
+    prompt_len: usize,
+) -> Option<usize> {
+    explicit
+        .map(NonZeroUsize::get)
+        .or_else(|| {
+            (has_plugin_fused
+                && !is_historical_replay
+                && prompt_len > DEFAULT_PLUGIN_PREFILL_CHUNK_THRESHOLD)
+                .then_some(DEFAULT_PLUGIN_PREFILL_CHUNK_SIZE)
+        })
+        .filter(|&chunk| prompt_len > chunk)
+}
+
 #[cfg(test)]
 mod prefill_chunk_tests {
     use super::*;
@@ -3430,6 +3456,25 @@ mod prefill_chunk_tests {
         assert!(
             error.to_string().contains("cannot take"),
             "unexpected error: {error}"
+        );
+    }
+
+    #[test]
+    fn plugin_sessions_default_chunk_long_prompts_without_affecting_short_or_replay() {
+        // Short/medium prompts stay whole; >2560 tokens default to 2048-token chunks.
+        assert_eq!(effective_prefill_chunk_size(None, true, false, 2048), None);
+        assert_eq!(effective_prefill_chunk_size(None, true, false, 2560), None);
+        assert_eq!(
+            effective_prefill_chunk_size(None, true, false, 4096),
+            Some(2048)
+        );
+        // Non-plugin sessions and historical replays do not auto-chunk.
+        assert_eq!(effective_prefill_chunk_size(None, false, false, 4096), None);
+        assert_eq!(effective_prefill_chunk_size(None, true, true, 4096), None);
+        // Explicit metadata chunk size always takes precedence.
+        assert_eq!(
+            effective_prefill_chunk_size(NonZeroUsize::new(512), true, false, 1024),
+            Some(512)
         );
     }
 }
