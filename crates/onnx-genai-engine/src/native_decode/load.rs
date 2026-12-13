@@ -1554,6 +1554,28 @@ impl NativeDecodeSession {
 
         let has_plugin_fused = graph_has_plugin_fused(session.graph());
         let uses_decode_pool = graph_uses_decode_pool(session.graph());
+        let compact_gqa = paged_gqa::CompactGqaBinding::resolve(session.graph())?;
+        let cpu_kv = if cpu_kv.is_none()
+            && session.device_id().device_type != DeviceType::Cuda
+            && !has_plugin_fused
+            && compact_gqa.is_empty()
+            && io
+                .and_then(|abi| super::prefix_window::Binding::resolve(session.graph(), abi))
+                .is_none()
+        {
+            match cpu_inplace_kv_max_len_from_env()? {
+                Some(max_len) => DecodeCpuKvState::new_storage_attention(
+                    &mut session,
+                    &present_to_past,
+                    &state_bindings,
+                    max_len,
+                    state_scope.as_ref(),
+                )?,
+                None => None,
+            }
+        } else {
+            cpu_kv
+        };
         let mut compressed_state_stats = CompressedStatePathStats {
             manifest_lookups: u64::from(!compressed_state.is_empty()),
             ..CompressedStatePathStats::default()
@@ -1567,7 +1589,6 @@ impl NativeDecodeSession {
             compressed_state_stats.device_zero_fill_bytes = device_zero_fill_bytes;
             compressed_state_stats.telemetry_updates = u64::from(device_allocations > 0);
         }
-        let compact_gqa = paged_gqa::CompactGqaBinding::resolve(session.graph())?;
         let prefix_window = if session.device_id().device_type == DeviceType::Cpu
             && cpu_kv.is_none()
             && !has_plugin_fused
@@ -1655,7 +1676,7 @@ impl NativeDecodeSession {
             #[cfg(test)]
             fail_rewind_after: None,
         };
-        if decoder.session.device_id().is_host_accessible() && decoder.cpu_kv.is_none() {
+        if decoder.session.device_id().is_host_accessible() {
             decoder.past = decoder.initial_replacement_map()?;
         }
         Ok(decoder)

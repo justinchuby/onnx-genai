@@ -347,6 +347,75 @@ impl<'a> AttentionKv<'a> {
     }
 }
 
+struct QView<'a> {
+    data: std::borrow::Cow<'a, [f32]>,
+    batch: usize,
+    heads: usize,
+    seq: usize,
+    dim: usize,
+}
+
+/// Zero-copy borrowed (for contiguous rank-4 Host Float32) or dense transposed
+/// `[batch, heads, seq, dim]` view for Q, avoiding 4 MB per-layer heap
+/// allocations on prefill.
+fn q_to_bhsd<'a>(view: &'a TensorView<'_>, num_heads: Option<usize>) -> Result<QView<'a>> {
+    let shape = view.shape;
+    match shape.len() {
+        4 => {
+            let (batch, heads, seq, dim) = (shape[0], shape[1], shape[2], shape[3]);
+            let data = to_dense_f32_widen("Attention", view)?;
+            Ok(QView {
+                data,
+                batch,
+                heads,
+                seq,
+                dim,
+            })
+        }
+        3 => {
+            let heads = num_heads.ok_or_else(|| {
+                EpError::KernelFailed(
+                    "Attention: 3D Q input requires the corresponding q_num_heads attribute".into(),
+                )
+            })?;
+            if heads == 0 {
+                return Err(EpError::KernelFailed(
+                    "Attention: Q num_heads must be > 0".into(),
+                ));
+            }
+            let (batch, seq, hidden) = (shape[0], shape[1], shape[2]);
+            if hidden % heads != 0 {
+                return Err(EpError::KernelFailed(format!(
+                    "Attention: 3D Q hidden size {hidden} is not divisible by num_heads {heads}"
+                )));
+            }
+            let dim = hidden / heads;
+            let src = to_dense_f32_widen("Attention", view)?;
+            let mut data = vec![0.0f32; batch * heads * seq * dim];
+            for b in 0..batch {
+                for s in 0..seq {
+                    let src_row = (b * seq + s) * heads * dim;
+                    for h in 0..heads {
+                        let dst_off = ((b * heads + h) * seq + s) * dim;
+                        data[dst_off..dst_off + dim]
+                            .copy_from_slice(&src[src_row + h * dim..src_row + (h + 1) * dim]);
+                    }
+                }
+            }
+            Ok(QView {
+                data: std::borrow::Cow::Owned(data),
+                batch,
+                heads,
+                seq,
+                dim,
+            })
+        }
+        other => Err(EpError::KernelFailed(format!(
+            "Attention: Q must be rank 3 or 4, got rank {other}"
+        ))),
+    }
+}
+
 /// Materialize a Q/K/V input into a dense `[batch, heads, seq, dim]` f32 buffer.
 ///
 /// A 4D input `(batch, heads, seq, dim)` is read as-is. A 3D input
@@ -671,7 +740,13 @@ impl AttentionKernel {
             self.q_num_heads.is_some(),
             self.kv_num_heads.is_some(),
         )?;
-        let q = to_bhsd(&inputs[0], "Q", self.q_num_heads)?;
+        let QView {
+            data: q_data,
+            batch: q_batch,
+            heads: q_heads,
+            seq: q_seq,
+            dim: head_size,
+        } = q_to_bhsd(&inputs[0], self.q_num_heads)?;
 
         // Optional past KV cache (inputs 4 and 5). They must be used together.
         // Presence is decided by input-slot binding (a null "absent" view for an
@@ -707,11 +782,11 @@ impl AttentionKernel {
         }
         let nonpad_kv_seqlen: Option<Vec<i64>> = if has_nonpad {
             let seqlen = super::to_dense_i64(&inputs[6])?;
-            if seqlen.len() != q.batch {
+            if seqlen.len() != q_batch {
                 return Err(EpError::KernelFailed(format!(
                     "Attention: nonpad_kv_seqlen length {} must equal batch_size {}",
                     seqlen.len(),
-                    q.batch
+                    q_batch
                 )));
             }
             Some(seqlen)
@@ -731,10 +806,7 @@ impl AttentionKernel {
             [value_batch, value_heads, value_seq, v_head_size],
         ) = operands.shapes();
 
-        let batch = q.batch;
-        let q_heads = q.heads;
-        let q_seq = q.seq;
-        let head_size = q.dim;
+        let batch = q_batch;
 
         if key_dim != head_size {
             return Err(EpError::KernelFailed(format!(
@@ -965,7 +1037,61 @@ impl AttentionKernel {
             past_seq: 0,
             causal_fill: f32::NEG_INFINITY,
         };
-        let mut y = vec![0.0f32; batch * q_heads * q_seq * v_head_size];
+        let y_len = batch * q_heads * q_seq * v_head_size;
+        outputs[0].validate()?;
+        let direct_rank4_out = q_rank == 4
+            && outputs[0].dtype == DataType::Float32
+            && outputs[0].is_contiguous()
+            && outputs[0].device.is_host_accessible()
+            && outputs[0].numel() == y_len
+            && (outputs[0].data_ptr_mut::<u8>() as usize).is_multiple_of(align_of::<f32>())
+            && {
+                let out_start = outputs[0].data_ptr_mut::<u8>() as usize;
+                let out_end = out_start.checked_add(y_len.saturating_mul(size_of::<f32>()));
+                let disjoint_range = |start: usize, bytes: usize| {
+                    let (Some(out_end), Some(end)) = (out_end, start.checked_add(bytes)) else {
+                        return false;
+                    };
+                    out_end <= start || end <= out_start
+                };
+                let input_disjoint = |v: &TensorView<'_>| {
+                    if v.is_absent() || v.numel() == 0 || !v.device.is_host_accessible() {
+                        return true;
+                    }
+                    if v.shape.len() != v.strides.len() {
+                        return false;
+                    }
+                    let mut last_elem = 0usize;
+                    for (&dim, &stride) in v.shape.iter().zip(v.strides.iter()) {
+                        let Ok(s) = usize::try_from(stride) else {
+                            return false;
+                        };
+                        let Some(term) = (dim - 1).checked_mul(s) else {
+                            return false;
+                        };
+                        let Some(next) = last_elem.checked_add(term) else {
+                            return false;
+                        };
+                        last_elem = next;
+                    }
+                    let Some(span_bytes) = last_elem
+                        .checked_add(1)
+                        .and_then(|n| n.checked_mul(v.dtype.byte_size()))
+                    else {
+                        return false;
+                    };
+                    disjoint_range(v.data_ptr::<u8>() as usize, span_bytes)
+                };
+                disjoint_range(
+                    q_data.as_ptr() as usize,
+                    q_data.len().saturating_mul(size_of::<f32>()),
+                ) && inputs.iter().skip(1).all(input_disjoint)
+            };
+        let mut y_owned = if direct_rank4_out {
+            Vec::new()
+        } else {
+            vec![0.0f32; y_len]
+        };
         // qk_matmul_output buffer, produced only when a 4th output is present.
         // `qk_matmul_output_mode` has the same meaning across opsets 23–26: 0 =
         // raw (scaled) QK, 1 = after softcap (before mask), 2 = after
@@ -989,69 +1115,102 @@ impl AttentionKernel {
             }
         });
 
-        match &operands {
-            AttentionKv::Dense { key, value } => {
-                let tensors = SdpaTensors {
-                    q: &q.data,
-                    k: &key.data,
-                    v: &value.data,
-                    batch,
-                    num_heads: q_heads,
-                    num_kv_heads: kv_heads,
-                    q_seq,
-                    kv_seq: total_seq,
-                    head_size,
-                    v_head_size,
-                };
-                if self.window.is_active() {
-                    sdpa_f32_windowed(&tensors, &cfg, &window_bias, &mut y, qk_cap, &bounds);
-                } else {
-                    sdpa_f32(&tensors, &cfg, &bias, &NoMask, &mut y, qk_cap);
+        {
+            let y: &mut [f32] = if direct_rank4_out {
+                // SAFETY: validated aligned, contiguous, Host Float32 output buffer
+                // disjoint from `q_data`.
+                unsafe { std::slice::from_raw_parts_mut(outputs[0].data_ptr_mut::<f32>(), y_len) }
+            } else {
+                &mut y_owned
+            };
+            match &operands {
+                AttentionKv::Dense { key, value } => {
+                    let tensors = SdpaTensors {
+                        q: &q_data,
+                        k: &key.data,
+                        v: &value.data,
+                        batch,
+                        num_heads: q_heads,
+                        num_kv_heads: kv_heads,
+                        q_seq,
+                        kv_seq: total_seq,
+                        head_size,
+                        v_head_size,
+                    };
+                    if self.window.is_active() {
+                        sdpa_f32_windowed(&tensors, &cfg, &window_bias, y, qk_cap, &bounds);
+                    } else {
+                        sdpa_f32(&tensors, &cfg, &bias, &NoMask, y, qk_cap);
+                    }
                 }
-            }
-            AttentionKv::Storage {
-                key,
-                value,
-                compute,
-            } => {
-                let tensors = StorageTensors {
-                    q: &q.data,
-                    num_heads: q_heads,
-                    q_seq,
-                    k: key,
-                    v: value,
-                    compute_precision: *compute,
-                };
-                let bias: &dyn AttnBias = if storage_bounds_exact && !want_qk {
-                    &NoBias
-                } else if self.window.is_active() {
-                    &window_bias
-                } else {
-                    &bias
-                };
-                sdpa_storage(&tensors, &cfg, bias, &mut y, qk_cap, &bounds, workspace)?;
+                AttentionKv::Storage {
+                    key,
+                    value,
+                    compute,
+                } => {
+                    let tensors = StorageTensors {
+                        q: &q_data,
+                        num_heads: q_heads,
+                        q_seq,
+                        k: key,
+                        v: value,
+                        compute_precision: *compute,
+                    };
+                    let bias: &dyn AttnBias = if storage_bounds_exact && !want_qk {
+                        &NoBias
+                    } else if self.window.is_active() {
+                        &window_bias
+                    } else {
+                        &bias
+                    };
+                    sdpa_storage(&tensors, &cfg, bias, y, qk_cap, &bounds, workspace)?;
+                }
             }
         }
 
         // Write Y, reshaping back to the rank of Q.
-        if q_rank == 3 {
+        if direct_rank4_out {
+            // Already written directly into `outputs[0]`.
+        } else if q_rank == 3 {
             // (batch, q_heads, q_seq, v_head_size) → (batch, q_seq, q_heads·v)
             let hidden = q_heads * v_head_size;
-            let mut y3 = vec![0.0f32; batch * q_seq * hidden];
-            for b in 0..batch {
-                for h in 0..q_heads {
+            let total_elems = batch * q_seq * hidden;
+            if outputs[0].dtype == DataType::Float32
+                && outputs[0].is_contiguous()
+                && outputs[0].device.is_host_accessible()
+                && outputs[0].numel() == total_elems
+                && (outputs[0].data_ptr_mut::<u8>() as usize).is_multiple_of(align_of::<f32>())
+            {
+                // SAFETY: validated aligned contiguous Host Float32 output buffer.
+                let out_f32 = unsafe {
+                    std::slice::from_raw_parts_mut(outputs[0].data_ptr_mut::<f32>(), total_elems)
+                };
+                for b in 0..batch {
                     for s in 0..q_seq {
-                        for c in 0..v_head_size {
-                            let src = ((b * q_heads + h) * q_seq + s) * v_head_size + c;
-                            let dst = (b * q_seq + s) * hidden + h * v_head_size + c;
-                            y3[dst] = y[src];
+                        let dst_row = &mut out_f32[(b * q_seq + s) * hidden..][..hidden];
+                        for h in 0..q_heads {
+                            let src = ((b * q_heads + h) * q_seq + s) * v_head_size;
+                            dst_row[h * v_head_size..(h + 1) * v_head_size]
+                                .copy_from_slice(&y_owned[src..src + v_head_size]);
                         }
                     }
                 }
+            } else {
+                let mut y3 = vec![0.0f32; total_elems];
+                for b in 0..batch {
+                    for s in 0..q_seq {
+                        let dst_row = &mut y3[(b * q_seq + s) * hidden..][..hidden];
+                        for h in 0..q_heads {
+                            let src = ((b * q_heads + h) * q_seq + s) * v_head_size;
+                            dst_row[h * v_head_size..(h + 1) * v_head_size]
+                                .copy_from_slice(&y_owned[src..src + v_head_size]);
+                        }
+                    }
+                }
+                write_dense_f32_narrow("Attention", &mut outputs[0], &y3)?;
             }
-            write_dense_f32_narrow("Attention", &mut outputs[0], &y3)?;
         } else {
-            write_dense_f32_narrow("Attention", &mut outputs[0], &y)?;
+            write_dense_f32_narrow("Attention", &mut outputs[0], &y_owned)?;
         }
 
         operands.write_present(outputs)?;

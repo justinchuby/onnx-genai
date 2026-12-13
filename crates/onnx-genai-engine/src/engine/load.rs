@@ -2176,14 +2176,29 @@ impl Engine {
         // length. The flat ORT pipeline has read this metadata since chunked
         // prefill was introduced; the native backend ignored it, so a model that
         // declared a chunk size got it honored on one backend only.
-        native_session.set_prefill_chunk_size(
-            metadata
-                .model
-                .as_ref()
-                .and_then(|model| model.runtime_configurable.as_ref())
-                .and_then(|runtime| runtime.chunked_prefill.as_ref())
-                .and_then(|chunked| chunked.chunk_size),
-        );
+        // On Native CPU without an explicit metadata chunk size, default to 512
+        // tokens (overridable via `ONNX_GENAI_CPU_PREFILL_CHUNK_SIZE`, `0` disables)
+        // so long-context prompts keep intermediate activations L3-resident and
+        // bound peak RSS instead of allocating monolithic multi-thousand-token scratch.
+        let metadata_chunk = metadata
+            .model
+            .as_ref()
+            .and_then(|model| model.runtime_configurable.as_ref())
+            .and_then(|runtime| runtime.chunked_prefill.as_ref())
+            .and_then(|chunked| chunked.chunk_size);
+        let effective_chunk = match metadata_chunk {
+            Some(size) => Some(size),
+            None if native_session.inference_session().device_id().device_type
+                == onnx_runtime_ir::DeviceType::Cpu =>
+            {
+                match std::env::var("ONNX_GENAI_CPU_PREFILL_CHUNK_SIZE") {
+                    Ok(raw) => raw.trim().parse::<usize>().ok().filter(|&n| n > 0),
+                    Err(_) => Some(512),
+                }
+            }
+            None => None,
+        };
+        native_session.set_prefill_chunk_size(effective_chunk);
         #[cfg(feature = "native-cuda")]
         let cuda_offload_policy = reconcile_cuda_offload_budget_after_native_load(
             &native_session,

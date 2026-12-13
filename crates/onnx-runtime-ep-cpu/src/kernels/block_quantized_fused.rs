@@ -339,7 +339,8 @@ impl<'a> QuantizedActivations<'a> {
 }
 
 /// Quantize `rows` activation rows of depth `k` under `dot`'s arithmetic into
-/// exactly `rows * stride` bytes of `target`.
+/// exactly `rows * stride` bytes of `target`. Runs in parallel across workers
+/// during multi-row prefill while preserving deterministic error reporting.
 fn quantize_rows_into(
     dot: IntegerRowDot,
     x: &[f32],
@@ -348,15 +349,48 @@ fn quantize_rows_into(
     stride: usize,
     target: &mut [u8],
 ) -> Result<()> {
-    if stride > 0 {
-        for (row, (values, target)) in x
-            .chunks_exact(k)
-            .zip(target.chunks_exact_mut(stride))
-            .take(rows)
-            .enumerate()
-        {
-            dot.quantize(row, values, target)?;
+    if stride == 0 || rows == 0 {
+        return Ok(());
+    }
+    let shard_limit = current_shard_limit();
+    if rows >= 8 && rows.saturating_mul(k) >= 32 * 1024 && shard_limit > 1 {
+        let rows_per_tile = rows.div_ceil(shard_limit).max(4);
+        let num_tiles = rows.div_ceil(rows_per_tile);
+        let target_base = target.as_mut_ptr() as usize;
+        let first_err = std::sync::Mutex::new(None::<(usize, EpError)>);
+        run_bounded_fused_tiles(shard_limit, num_tiles, |tile_idx| {
+            let r_start = tile_idx * rows_per_tile;
+            let r_end = (r_start + rows_per_tile).min(rows);
+            for row in r_start..r_end {
+                let values = &x[row * k..(row + 1) * k];
+                // SAFETY: tiles partition `0..rows` into strictly disjoint `stride`-byte spans.
+                let dst = unsafe {
+                    std::slice::from_raw_parts_mut(
+                        (target_base as *mut u8).add(row * stride),
+                        stride,
+                    )
+                };
+                if let Err(e) = dot.quantize(row, values, dst) {
+                    let mut guard = first_err.lock().unwrap();
+                    if guard.as_ref().is_none_or(|(prev, _)| row < *prev) {
+                        *guard = Some((row, e));
+                    }
+                    break;
+                }
+            }
+        });
+        if let Some((_, e)) = first_err.into_inner().unwrap() {
+            return Err(e);
         }
+        return Ok(());
+    }
+    for (row, (values, target)) in x
+        .chunks_exact(k)
+        .zip(target.chunks_exact_mut(stride))
+        .take(rows)
+        .enumerate()
+    {
+        dot.quantize(row, values, target)?;
     }
     Ok(())
 }
@@ -1580,18 +1614,30 @@ impl BlockQuantizedSwiGluKernel {
         let mut fallback_hidden = Vec::new();
         let mut fallback_out = Vec::new();
         let mut fallback_quantized = Vec::new();
-        let (hidden_slice, out_staging_opt, quantized_storage): (
-            &mut [f32],
-            Option<&mut [f32]>,
+        // Stage 1 writes every element of `hidden_ptr` via raw pointer writes
+        // before Stage 2 forms `&[f32]`, and Stage 2 writes every element of
+        // `out_ptr` before reading it, avoiding multi-megabyte single-threaded
+        // workspace zero-fills on every prefill layer.
+        let (hidden_ptr, out_staging_ptr, quantized_storage): (
+            *mut f32,
+            Option<*mut f32>,
             &mut [u8],
         ) = if let Some(ws) = workspace {
             let [h_reg, o_reg, q_reg] = ws_layout.bind(Some(ws))?;
-            // SAFETY: `WorkspaceLayout::bind` provides disjoint aligned regions.
-            let h = unsafe { init_workspace_f32(h_reg, hidden_elems) };
+            let h = if hidden_elems > 0 {
+                h_reg.ptr().0.cast::<f32>()
+            } else {
+                std::ptr::NonNull::<f32>::dangling().as_ptr()
+            };
             let o = if direct_out {
                 None
+            } else if self.has_down && rows == 1 && self.integer.get(2).copied().flatten().is_none()
+            {
+                // One-row float32 Stage 2 forms `&mut [f32]` on the destination;
+                // pre-initialize this single-row staging slice (tiny, O(N)).
+                Some(unsafe { init_workspace_f32(o_reg, out_elems) }.as_mut_ptr())
             } else {
-                Some(unsafe { init_workspace_f32(o_reg, out_elems) })
+                Some(o_reg.ptr().0.cast::<f32>())
             };
             // SAFETY: `q_reg` is disjoint and holds `quantized_len` bytes.
             let q = unsafe { init_workspace_bytes(q_reg, quantized_len) };
@@ -1605,8 +1651,8 @@ impl BlockQuantizedSwiGluKernel {
             }
             fallback_quantized.resize(quantized_len, 0);
             (
-                fallback_hidden.as_mut_slice(),
-                (!direct_out).then_some(fallback_out.as_mut_slice()),
+                fallback_hidden.as_mut_ptr(),
+                (!direct_out).then_some(fallback_out.as_mut_ptr()),
                 fallback_quantized.as_mut_slice(),
             )
         };
@@ -1614,14 +1660,10 @@ impl BlockQuantizedSwiGluKernel {
         let out_ptr = if direct_out {
             outputs[0].data_ptr_mut::<f32>()
         } else {
-            out_staging_opt.as_ref().unwrap().as_ptr().cast_mut()
+            out_staging_ptr.unwrap()
         };
 
-        let stage1_dst_ptr = if self.has_down {
-            hidden_slice.as_mut_ptr()
-        } else {
-            out_ptr
-        };
+        let stage1_dst_ptr = if self.has_down { hidden_ptr } else { out_ptr };
         let stage1_send = SendMutPtr(stage1_dst_ptr);
         let shard_limit = current_shard_limit();
 
@@ -1755,17 +1797,17 @@ impl BlockQuantizedSwiGluKernel {
                     )?;
                     silu_f32_chunk(&gate_tile[..tile_elems], &mut silu_tile[..tile_elems]);
                     for r in 0..mr {
-                        // SAFETY: Each tile owns disjoint columns `c0..c0 + sub` in every row.
-                        let dst_row = unsafe {
-                            std::slice::from_raw_parts_mut(
-                                ptr.0.add((row_base + r) * self.n_ff + c0),
-                                sub,
-                            )
-                        };
                         let s_row = &silu_tile[r * sub..(r + 1) * sub];
                         let u_row = &up_tile[r * sub..(r + 1) * sub];
-                        for c in 0..sub {
-                            dst_row[c] = s_row[c] * u_row[c];
+                        let row_off = (row_base + r) * self.n_ff + c0;
+                        // SAFETY: Each tile owns disjoint columns `c0..c0 + sub`
+                        // in every row; raw pointer writes initialize every float
+                        // without requiring pre-zeroing.
+                        unsafe {
+                            let dst = ptr.0.add(row_off);
+                            for c in 0..sub {
+                                dst.add(c).write(s_row[c] * u_row[c]);
+                            }
                         }
                     }
                 }
@@ -1797,6 +1839,13 @@ impl BlockQuantizedSwiGluKernel {
         }
 
         // Stage 2: Optional `down` projection directly from L2-hot `hidden_slice` into `out_ptr`.
+        // SAFETY: Stage 1 above completed without error and initialized every
+        // element of `0..hidden_elems` in `hidden_ptr`.
+        let hidden_slice: &[f32] = if hidden_elems > 0 {
+            unsafe { std::slice::from_raw_parts(hidden_ptr, hidden_elems) }
+        } else {
+            &[]
+        };
         // An integer down bank quantizes the freshly produced hidden intermediate.
         if let (Some(fmt_down), Some(w_down_bytes), Some(Some(down_dot))) = (
             self.fmt_down,
@@ -1887,7 +1936,14 @@ impl BlockQuantizedSwiGluKernel {
             }
         }
 
-        if let Some(staged) = out_staging_opt {
+        if let Some(staged_ptr) = out_staging_ptr {
+            // SAFETY: Stage 1 (when `!has_down`) or Stage 2 (when `has_down`)
+            // initialized every element of `0..out_elems` in `staged_ptr`.
+            let staged = if out_elems > 0 {
+                unsafe { std::slice::from_raw_parts(staged_ptr, out_elems) }
+            } else {
+                &[]
+            };
             write_dense_f32_narrow(OP_SWIGLU, &mut outputs[0], staged)?;
         }
         Ok(())
