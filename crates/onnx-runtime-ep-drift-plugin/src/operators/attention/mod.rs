@@ -252,6 +252,29 @@ impl AttentionSpec {
             && vd % 4 == 0
             && matches!(geometry.mask, Some([1, 1, 1, width]) if width == keys)
             && builder.supports_x_workgroup(workspace)?;
+        let total_keys = keys + past;
+        let flash_prefill = metal_subgroup
+            && batch == 1
+            && queries >= 4
+            && window <= 0
+            && f32::from_bits(softcap as u32) == 0.0
+            && scalar == 0
+            && depth % 4 == 0
+            && (4..=512).contains(&depth)
+            && total_keys % 4 == 0
+            && (4..=512).contains(&vd)
+            && vd % 4 == 0
+            && ((bool_mask
+                && !self.causal
+                && matches!(
+                    geometry.mask,
+                    Some([1, mh, mq, mk])
+                        if (mh == 1 || mh == qh)
+                            && (mq == 1 || mq == queries)
+                            && mk == total_keys
+                ))
+                || (self.causal && mask.is_none()))
+            && builder.supports_x_workgroup(128)?;
         let mut output = if fuse_scores {
             if keys > 256 {
                 lowering::score_softmax_value_decode_split_k(
@@ -278,6 +301,26 @@ impl AttentionSpec {
                     value_layout,
                 )?
             }
+        } else if flash_prefill {
+            let mask_info = mask.as_ref().map(|m| {
+                (
+                    m.tensor.clone(),
+                    m.heads,
+                    geometry.mask.expect("mask geometry")[2],
+                )
+            });
+            lowering::score_softmax_value_prefill(
+                builder,
+                query,
+                key.clone(),
+                value.clone(),
+                mask_info,
+                self.causal,
+                past,
+                f32::from_bits(scale as u32),
+                key_layout,
+                value_layout,
+            )?
         } else {
             let logits = lowering::scores_with_flat_key(
                 builder,
