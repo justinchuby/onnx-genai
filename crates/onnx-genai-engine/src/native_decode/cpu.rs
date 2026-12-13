@@ -551,11 +551,12 @@ impl DecodeCpuKvState {
     }
 
     /// Build persistent CPU KV bindings, or `Ok(None)` when the model is not
-    /// eligible for the in-place path (any KV input that is not rank-4 f32 with
-    /// matching present/past dtypes and static head geometry). `present_to_past`
-    /// must contain only growable attention KV pairs — recurrent state pairs are
-    /// handled by the host copy path and their presence disables this fast path
-    /// upstream.
+    /// eligible for the in-place path (any KV input that is not rank-4
+    /// f32/f16/bf16 with matching present/past dtypes, static head geometry,
+    /// and exclusive `com.microsoft::GroupQueryAttention` past/present
+    /// consumers). `present_to_past` must contain only growable attention KV
+    /// pairs — recurrent state pairs are handled by the host copy path and
+    /// their presence disables this fast path upstream.
     pub(crate) fn new(
         session: &mut InferenceSession,
         present_to_past: &HashMap<String, String>,
@@ -564,10 +565,11 @@ impl DecodeCpuKvState {
     ) -> anyhow::Result<Option<Self>> {
         // Optional in-place eligibility reads the declared inventory without
         // allocating or consuming capacity for a profile that cannot be used.
-        if !all_pasts_consumed_by_gqa(session.graph(), present_to_past.values()) {
+        if let Err(reason) = all_pasts_consumed_by_gqa(session.graph(), present_to_past) {
             tracing::debug!(
                 kv_pairs = present_to_past.len(),
-                "declining native CPU in-place KV cache: not all past KV inputs feed GroupQueryAttention"
+                reason = %reason,
+                "declining native CPU in-place KV cache"
             );
             return Ok(None);
         }
@@ -680,10 +682,9 @@ impl DecodeCpuKvState {
     /// field so the rows actually preserved are the caller's decision, and
     /// clamped so a stale value cannot read past the buffer it is leaving.
     ///
-    /// On failure every binding is returned to `self` and `max_len` is left at
-    /// the old value, which stays true as the invariant "`max_len` is a lower
-    /// bound on every binding's capacity" — bindings already grown simply have
-    /// spare room. A retry re-reads each binding's own capacity and converges.
+    /// On failure no binding is replaced and `max_len` stays at the old value,
+    /// so every K/V pair keeps identical physical capacity and GQA never sees
+    /// mismatched extents after a failed grow or restore.
     pub(crate) fn grow_to(
         &mut self,
         session: &InferenceSession,
@@ -695,38 +696,27 @@ impl DecodeCpuKvState {
         }
         let new_max = needed.max(self.max_len.saturating_mul(2));
         let live = live.min(self.max_len);
-        let pairs = std::mem::take(&mut self.pairs);
-        let mut bindings = std::mem::take(&mut self.bindings);
-        let mut failure = None;
-        for (index, binding) in bindings.iter_mut().enumerate() {
+        // Stage every replacement before publishing any of them so a mid-loop
+        // allocation failure leaves all live K/V bindings at identical capacity.
+        let mut staged: Vec<(usize, DeviceIoBinding, Option<crate::ProcessorExternalAdmission>)> =
+            Vec::with_capacity(self.bindings.len());
+        for (index, binding) in self.bindings.iter_mut().enumerate() {
             if binding.physical_shape()[2] >= new_max {
                 continue;
             }
-            match Self::regrow(
+            let (replacement, metadata) = Self::regrow(
                 session,
                 binding,
-                &pairs[index],
+                &self.pairs[index],
                 new_max,
                 live,
                 self.metadata_scope.as_ref(),
-            ) {
-                Ok((replacement, metadata)) => {
-                    *binding = replacement;
-                    self.binding_metadata[index] = metadata;
-                }
-                Err(error) => {
-                    failure = Some(error);
-                    break;
-                }
-            }
+            )?;
+            staged.push((index, replacement, metadata));
         }
-        // Restored unconditionally: an early return that left `self.bindings`
-        // empty would make the next `grow_to` a silent no-op returning `Ok`
-        // with no KV bound at all.
-        self.bindings = bindings;
-        self.pairs = pairs;
-        if let Some(error) = failure {
-            return Err(error);
+        for (index, replacement, metadata) in staged {
+            self.bindings[index] = replacement;
+            self.binding_metadata[index] = metadata;
         }
         self.max_len = new_max;
         Ok(())
@@ -879,29 +869,106 @@ pub(crate) fn cpu_inplace_kv_max_len_from_env() -> anyhow::Result<Option<usize>>
     }
 }
 
-/// True when every `past` KV input name feeds at least one `GroupQueryAttention`
-/// node — the only CPU kernel that implements the append-only in-place path. The
-/// persistent present==past binding is safe to apply only under this condition;
-/// any other producer (e.g. a plain `Concat`) requires the host copy path.
-pub(crate) fn all_pasts_consumed_by_gqa<'a>(
+/// Verify every `(present, past)` KV pair is exclusively consumed and produced
+/// by `com.microsoft::GroupQueryAttention` at its physical-capacity past/present
+/// slots (`inputs[3] -> outputs[1]` for key, `inputs[4] -> outputs[2]` for
+/// value).
+///
+/// Checking *every* consumer of `past` (not just "at least one GQA node") is
+/// load-bearing: an extra logical-shape consumer (e.g. `Shape` on `past_key`
+/// alone) causes the executor to expose logical extent 0 on K while exposing
+/// physical capacity on V, which GQA rejects as mismatched cache extents.
+pub(crate) fn all_pasts_consumed_by_gqa(
     graph: &onnx_runtime_ir::Graph,
-    past_names: impl IntoIterator<Item = &'a String>,
-) -> bool {
-    let mut seen = false;
-    let covered = past_names.into_iter().all(|past| {
-        seen = true;
-        graph
-            .nodes
-            .values()
-            .filter(|node| node.op_type == "GroupQueryAttention")
-            .flat_map(|node| node.inputs.iter().copied().flatten())
-            .any(|id| graph.value(id).name.as_deref() == Some(past.as_str()))
-    });
-    seen && covered
+    present_to_past: &HashMap<String, String>,
+) -> Result<(), String> {
+    if present_to_past.is_empty() {
+        return Err("decoder has no growable KV pairs".to_string());
+    }
+    fn subgraph_mentions_name(graph: &onnx_runtime_ir::Graph, name: &str) -> bool {
+        graph.subgraphs.values().any(|sub| {
+            sub.values
+                .values()
+                .any(|v| v.name.as_deref() == Some(name))
+                || subgraph_mentions_name(sub, name)
+        })
+    }
+    let mut matched_gqa: HashMap<onnx_runtime_ir::NodeId, (bool, bool)> = HashMap::new();
+    for (present, past) in present_to_past {
+        let Some(&past_id) = graph
+            .inputs
+            .iter()
+            .find(|&&id| graph.value(id).name.as_deref() == Some(past.as_str()))
+        else {
+            return Err(format!("past KV '{past}' is not a top-level graph input"));
+        };
+        if graph.outputs.contains(&past_id) {
+            return Err(format!(
+                "past KV '{past}' is also a graph output and cannot alias physical capacity"
+            ));
+        }
+        if subgraph_mentions_name(graph, past) {
+            return Err(format!(
+                "past KV '{past}' is referenced by a nested subgraph and cannot alias physical capacity"
+            ));
+        }
+        let Some(&present_id) = graph
+            .outputs
+            .iter()
+            .find(|&&id| graph.value(id).name.as_deref() == Some(present.as_str()))
+        else {
+            return Err(format!(
+                "present KV '{present}' is not a top-level graph output"
+            ));
+        };
+        if !graph.uses(present_id).is_empty() || subgraph_mentions_name(graph, present) {
+            return Err(format!(
+                "present KV '{present}' has internal or nested-subgraph consumers that may expect logical length"
+            ));
+        }
+        let uses = graph.uses(past_id);
+        let &[(consumer_id, slot)] = uses.as_slice() else {
+            return Err(format!(
+                "past KV '{past}' has {} consumers; in-place binding requires a single owning GroupQueryAttention consumer",
+                uses.len()
+            ));
+        };
+        let node = graph.node(consumer_id);
+        if node.domain != "com.microsoft"
+            || node.op_type != "GroupQueryAttention"
+            || !matches!(slot, 3 | 4)
+        {
+            return Err(format!(
+                "past KV '{past}' is consumed by {}::{} at slot {slot}, which requires logical length",
+                node.domain, node.op_type
+            ));
+        }
+        let expected_output_slot = if slot == 3 { 1 } else { 2 };
+        if node.outputs.get(expected_output_slot).copied().flatten() != Some(present_id) {
+            return Err(format!(
+                "present KV '{present}' is not produced by the GroupQueryAttention node consuming '{past}'"
+            ));
+        }
+        let entry = matched_gqa.entry(consumer_id).or_insert((false, false));
+        if slot == 3 {
+            entry.0 = true;
+        } else {
+            entry.1 = true;
+        }
+    }
+    for (node_id, (has_k, has_v)) in matched_gqa {
+        if !(has_k && has_v) {
+            return Err(format!(
+                "GroupQueryAttention node {node_id:?} binds only one side of its KV cache (key={has_k}, value={has_v}); in-place binding requires both K and V"
+            ));
+        }
+    }
+    Ok(())
 }
 
-/// Resolved geometry of the CPU kernel's explicit rank-4 f32 in-place profile.
-/// This stack value owns no allocation and can be computed before admission.
+/// Resolved geometry of the CPU kernel's explicit rank-4 f32/f16/bf16 in-place
+/// profile. This stack value owns no allocation and can be computed before
+/// admission.
 pub(super) struct CpuKvBindingGeometry {
     physical: [usize; 4],
 }
@@ -911,9 +978,12 @@ impl CpuKvBindingGeometry {
         present: Option<&onnx_runtime_session::IoMeta>,
         max_len: usize,
     ) -> Result<Self, String> {
-        if past.dtype != DataType::Float32 {
+        if !matches!(
+            past.dtype,
+            DataType::Float32 | DataType::Float16 | DataType::BFloat16
+        ) {
             return Err(format!(
-                "unsupported KV dtype {:?} (CPU in-place binding currently supports Float32)",
+                "unsupported KV dtype {:?} (expected Float32, Float16, or BFloat16)",
                 past.dtype
             ));
         }
