@@ -97,7 +97,7 @@ impl KernelFactory for MoEFactory {
     fn create(&self, node: &Node, _input_shapes: &[Vec<usize>]) -> Result<Box<dyn Kernel>> {
         Ok(Box::new(MoEKernel {
             attributes: float_moe_attributes(node)?,
-            grouped_min_work: grouped_min_work(),
+            grouped_min_work: MOE_GROUPED_MIN_WORK,
         }))
     }
 }
@@ -798,15 +798,6 @@ fn projection_work_units(rows: usize, fc1_size: usize, hidden: usize, inter: usi
     (rows as u64)
         .saturating_mul(hidden as u64)
         .saturating_mul((fc1_size as u64).saturating_add(inter as u64))
-}
-
-fn grouped_min_work() -> u64 {
-    // Read once per kernel, never process-global: later environment changes
-    // apply to newly created kernels, not already prepared workspace plans.
-    std::env::var("ONNX_GENAI_MOE_GROUPED_MIN_WORK")
-        .ok()
-        .and_then(|v| v.trim().parse::<u64>().ok())
-        .unwrap_or(MOE_GROUPED_MIN_WORK)
 }
 
 /// The per-expert driver: gather each expert's rows into the shared lane, run

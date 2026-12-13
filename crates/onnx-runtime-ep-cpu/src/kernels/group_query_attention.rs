@@ -90,20 +90,6 @@ const SPLIT_MIN_KV: usize = 1536;
 // rows.
 const SPLIT_MIN_CHUNK: usize = 512;
 
-/// Whether flash-decoding KV splitting is enabled (default on). Set
-/// `ONNX_GENAI_ATTENTION_SPLIT=0` (or `false`/`off`) to force the per-head decode
-/// path — used to A/B the split against the baseline on the same binary.
-fn attention_split_enabled() -> bool {
-    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ENABLED.get_or_init(|| match std::env::var("ONNX_GENAI_ATTENTION_SPLIT") {
-        Ok(value) => !matches!(
-            value.trim().to_ascii_lowercase().as_str(),
-            "0" | "false" | "off"
-        ),
-        Err(_) => true,
-    })
-}
-
 /// Count of decode attention forwards that engaged the flash-decoding split
 /// path. Cheap observability for A/B runs; read via [`attention_split_count`].
 static ATTENTION_SPLIT_COUNT: std::sync::atomic::AtomicUsize =
@@ -437,20 +423,6 @@ fn parse_cache_size(raw: &str) -> Option<usize> {
     digits.parse::<usize>().ok()?.checked_mul(scale)
 }
 
-/// Test/calibration override for [`group_fused_min_kv_bytes`], in bytes.
-/// `ONNX_GENAI_GQA_GROUP_FUSED_MIN_KV_BYTES=0` forces the traffic gate open,
-/// which is how the crossover below was measured on a new host.
-fn group_fused_min_kv_bytes_override() -> Option<usize> {
-    static OVERRIDE: std::sync::OnceLock<Option<usize>> = std::sync::OnceLock::new();
-    *OVERRIDE.get_or_init(|| {
-        std::env::var("ONNX_GENAI_GQA_GROUP_FUSED_MIN_KV_BYTES")
-            .ok()?
-            .trim()
-            .parse::<usize>()
-            .ok()
-    })
-}
-
 /// Attended KV bytes per KV head (K and V, at the f32 width SDPA reads) below
 /// which KV-group fusion is not worth taking.
 ///
@@ -530,9 +502,6 @@ fn group_fused_min_kv_bytes(fused_tasks: usize) -> usize {
         if pinned != 0 {
             return pinned;
         }
-    }
-    if let Some(bytes) = group_fused_min_kv_bytes_override() {
-        return bytes;
     }
     min_kv_bytes_for(last_level_cache_bytes(), fused_tasks)
 }
@@ -2275,8 +2244,7 @@ impl Kernel for GroupQueryAttentionKernel {
         // each head's window into `split_count` contiguous KV chunks so those
         // idle cores stream the KV cache in parallel, then combine the per-chunk
         // softmax partials with the online-rescale reduction.
-        let split_count = if attention_split_enabled()
-            && attention_rows >= 1
+        let split_count = if attention_rows >= 1
             && worker_count > attention_rows
             && total_sequence_length >= SPLIT_MIN_KV
         {

@@ -3208,12 +3208,7 @@ mod half_decode_route_bench {
             .ok()
             .and_then(|v| v.parse().ok())
             .unwrap_or(25);
-        println!(
-            "gemv={} gebp={} threads={}",
-            std::env::var("ONNX_GENAI_CPU_MM_HALF_GEMV").unwrap_or_else(|_| "default(on)".into()),
-            std::env::var("ONNX_GENAI_CPU_MM_HALF_GEBP").unwrap_or_else(|_| "default(on)".into()),
-            rayon::current_num_threads()
-        );
+        println!("threads={}", rayon::current_num_threads());
         let dtype = match std::env::var("PROBE_DTYPE").as_deref() {
             Ok("bf16") => DataType::BFloat16,
             _ => DataType::Float16,

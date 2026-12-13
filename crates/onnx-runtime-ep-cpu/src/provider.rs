@@ -472,52 +472,22 @@ impl CpuExecutionProvider {
 /// measured win, and one whole step clear of the 2 MiB cliff rather than
 /// balanced on it. The 3 MiB win is knowingly left on the floor to buy that
 /// margin.
-///
-/// `ONNX_GENAI_HOST_COPY_PARALLEL_MIN_BYTES` overrides it, which is how the
-/// ladder above was swept; `0` disables the parallel path entirely.
 const HOST_COPY_PARALLEL_MIN_BYTES: usize = 4 << 20;
-
-/// Parse an override string. Split out so it can be tested without touching
-/// process-global state.
-fn parse_host_copy_threshold(raw: Option<&str>) -> Option<usize> {
-    raw?.trim().parse::<usize>().ok()
-}
 
 #[cfg(test)]
 thread_local! {
     /// Per-thread threshold override for tests.
-    ///
-    /// Tests must not use the environment variable: `cargo test` runs a
-    /// binary's tests on parallel threads, and `set_var` racing another
-    /// thread's `getenv` is a data race that Rust 2024 explicitly forbids.
-    /// A thread-local is race-free and needs no test serialisation.
     static TEST_HOST_COPY_THRESHOLD: std::cell::Cell<Option<usize>> =
         const { std::cell::Cell::new(None) };
 }
 
-/// The active threshold, honouring the environment override.
-///
-/// The environment is read exactly once per process and cached, so this is a
-/// relaxed atomic load on every copy rather than a locked `getenv` plus a
-/// `String` allocation. That matters: the small-copy path this function gates
-/// is 4.8 us for a 0.125 MiB decode input, and an `env::var` miss is ~72 ns
-/// against it - on the path the change is supposed to leave alone. Caching is
-/// correct for the sweep that produced the table above because that sweep runs
-/// one process per arm.
+/// Active parallel host-copy threshold.
 fn host_copy_parallel_min_bytes() -> usize {
     #[cfg(test)]
     if let Some(forced) = TEST_HOST_COPY_THRESHOLD.with(std::cell::Cell::get) {
         return forced;
     }
-    static CACHED: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
-    *CACHED.get_or_init(|| {
-        parse_host_copy_threshold(
-            std::env::var("ONNX_GENAI_HOST_COPY_PARALLEL_MIN_BYTES")
-                .ok()
-                .as_deref(),
-        )
-        .unwrap_or(HOST_COPY_PARALLEL_MIN_BYTES)
-    })
+    HOST_COPY_PARALLEL_MIN_BYTES
 }
 
 /// Workers available to a host copy: the decode budget, never the raw machine.
@@ -1554,7 +1524,6 @@ mod host_copy_tests {
     use super::{
         HOST_COPY_PARALLEL_MIN_BYTES, PARALLEL_HOST_COPIES, TEST_HOST_COPY_THRESHOLD,
         copy_host_bytes, host_copy_parallel_min_bytes, host_copy_workers,
-        parse_host_copy_threshold,
     };
     use onnx_runtime_ep_api::{DeviceType, ExecutionProvider};
 
@@ -1652,16 +1621,6 @@ mod host_copy_tests {
     /// what it does not, or the ladder that produced the table above measured
     /// nothing. Tested on the parser rather than through the environment so it
     /// cannot race a concurrently running test.
-    #[test]
-    fn the_override_parser_accepts_what_the_sweep_passes_it() {
-        assert_eq!(parse_host_copy_threshold(Some("12345")), Some(12345));
-        assert_eq!(parse_host_copy_threshold(Some("  0  ")), Some(0));
-        assert_eq!(parse_host_copy_threshold(None), None);
-        assert_eq!(parse_host_copy_threshold(Some("")), None);
-        assert_eq!(parse_host_copy_threshold(Some("-1")), None);
-        assert_eq!(parse_host_copy_threshold(Some("4MiB")), None);
-    }
-
     /// A forced threshold has to actually reach `copy_host_bytes`, or every
     /// other test here is measuring the default and proving nothing.
     #[test]
@@ -1669,9 +1628,7 @@ mod host_copy_tests {
         with_threshold(12345, || {
             assert_eq!(host_copy_parallel_min_bytes(), 12345);
         });
-        if std::env::var_os("ONNX_GENAI_HOST_COPY_PARALLEL_MIN_BYTES").is_none() {
-            assert_eq!(host_copy_parallel_min_bytes(), HOST_COPY_PARALLEL_MIN_BYTES);
-        }
+        assert_eq!(host_copy_parallel_min_bytes(), HOST_COPY_PARALLEL_MIN_BYTES);
     }
 
     /// The fan-out is capped at the width the ladder was measured with,
