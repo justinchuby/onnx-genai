@@ -2462,10 +2462,16 @@ fn dequantize_nbits_value(
     .dequantized_value(depth)
 }
 
+fn decode_threads_env() -> Option<&'static str> {
+    static VALUE: OnceLock<Option<String>> = OnceLock::new();
+    VALUE
+        .get_or_init(|| std::env::var(DECODE_THREADS_ENV).ok())
+        .as_deref()
+}
+
 fn configured_decode_threads() -> Option<usize> {
-    let value = std::env::var(DECODE_THREADS_ENV).ok();
     let available = available_parallelism();
-    resolve_decode_threads_with_override(decode_threads_override(), value.as_deref(), available)
+    resolve_decode_threads_with_override(decode_threads_override(), decode_threads_env(), available)
 }
 
 /// The worker count for the persistent SPMD decode pool ([`crate::decode_spmd`]).
@@ -2487,9 +2493,9 @@ pub fn configured_persistent_decode_threads() -> Option<usize> {
 pub(crate) fn configured_persistent_decode_threads_with_allowed(
     allowed: Option<&[usize]>,
 ) -> Option<usize> {
-    let value = std::env::var(DECODE_THREADS_ENV).ok();
+    let value = decode_threads_env();
     let available = available_parallelism();
-    let uses_default = persistent_decode_threads_are_automatic_for(value.as_deref());
+    let uses_default = persistent_decode_threads_are_automatic_for(value);
     let allowed_physical_cores = crate::core_topology::host()
         .map(|topology| {
             allowed.map_or_else(
@@ -2500,7 +2506,7 @@ pub(crate) fn configured_persistent_decode_threads_with_allowed(
         .filter(|&cores| cores > 0);
     let threads = resolve_persistent_decode_threads_with_override(
         decode_threads_override(),
-        value.as_deref(),
+        value,
         available,
         allowed_physical_cores,
     );
@@ -2538,8 +2544,7 @@ pub(crate) fn configured_persistent_decode_threads_with_allowed(
 }
 
 pub(crate) fn persistent_decode_threads_are_automatic() -> bool {
-    let value = std::env::var(DECODE_THREADS_ENV).ok();
-    persistent_decode_threads_are_automatic_for(value.as_deref())
+    persistent_decode_threads_are_automatic_for(decode_threads_env())
 }
 
 fn persistent_decode_threads_are_automatic_for(raw: Option<&str>) -> bool {
@@ -2608,8 +2613,7 @@ fn decode_threads_override() -> Option<usize> {
 /// request to *not* size a pool from this knob.
 pub fn decode_thread_budget() -> Option<usize> {
     decode_threads_override().or_else(|| {
-        std::env::var(DECODE_THREADS_ENV)
-            .ok()?
+        decode_threads_env()?
             .parse::<usize>()
             .ok()
             .filter(|threads| *threads > 0)
@@ -2869,10 +2873,9 @@ pub(crate) fn try_bound_process_to_decode_budget() -> std::result::Result<(), St
     if PROCESS_BUDGET_BOUND.set(()).is_err() {
         return Ok(());
     }
-    let raw = std::env::var(DECODE_THREADS_ENV).ok();
     let available = available_parallelism();
     let Some(threads) =
-        resolve_rayon_global_threads(decode_threads_override(), raw.as_deref(), available)
+        resolve_rayon_global_threads(decode_threads_override(), decode_threads_env(), available)
     else {
         return Ok(());
     };
@@ -3020,6 +3023,51 @@ fn available_parallelism() -> usize {
         .unwrap_or(1)
 }
 
+/// Resolve the lazy decode width for [`with_decode_pool_lazy`] without
+/// repeating env reads or unnecessary OS queries.
+///
+/// Once `DECODE_POOL` is built, its width is fixed for the process lifetime and
+/// returned directly. Explicit `ONNX_GENAI_CPU_DECODE_THREADS=0` opt-out (with
+/// no programmatic override) also short-circuits in O(1). On non-Linux hosts
+/// (no per-thread affinity mask), the pre-build width is cached per thread; on
+/// Linux, pre-build calls read live `available_parallelism()` so same-thread
+/// affinity mask changes are always respected.
+fn lazy_decode_threads() -> Option<usize> {
+    if let Some(Ok(pool)) = DECODE_POOL.get() {
+        return pool.as_ref().map(rayon::ThreadPool::current_num_threads);
+    }
+    let override_raw = DECODE_THREADS_OVERRIDE.load(Ordering::Acquire);
+    let override_threads = std::num::NonZeroUsize::new(override_raw).map(std::num::NonZeroUsize::get);
+    let env_val = decode_threads_env();
+    if override_threads.is_none() && env_val == Some("0") {
+        return None;
+    }
+    #[cfg(target_os = "linux")]
+    {
+        resolve_decode_threads_with_override(override_threads, env_val, available_parallelism())
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        thread_local! {
+            static CACHE: Cell<Option<(usize, Option<usize>)>> = const { Cell::new(None) };
+        }
+        CACHE.with(|cell| {
+            if let Some((cached_override, width)) = cell.get()
+                && cached_override == override_raw
+            {
+                return width;
+            }
+            let width = resolve_decode_threads_with_override(
+                override_threads,
+                env_val,
+                available_parallelism(),
+            );
+            cell.set(Some((override_raw, width)));
+            width
+        })
+    }
+}
+
 /// Choose a bounded decode pool from the host's logical CPU count.
 ///
 /// Decode projections are small and bandwidth-bound, so worker demand grows
@@ -3112,11 +3160,10 @@ fn resolve_dense_decode_threads_with_override(
 }
 
 fn configured_dense_decode_threads() -> Option<usize> {
-    let value = std::env::var(DECODE_THREADS_ENV).ok();
     let available = available_parallelism();
     resolve_dense_decode_threads_with_override(
         decode_threads_override(),
-        value.as_deref(),
+        decode_threads_env(),
         available,
     )
 }
@@ -3231,7 +3278,7 @@ fn with_decode_pool_lazy<T: Send>(operation: impl FnOnce() -> T + Send) -> Resul
     if let Some(Err(message)) = DECODE_POOL.get() {
         return Err(error(message.clone()));
     }
-    let Some(width) = configured_decode_threads() else {
+    let Some(width) = lazy_decode_threads() else {
         // No bounded decode pool configured; `with_decode_pool` would run the
         // operation inline on the global pool, so do exactly that.
         return Ok(operation());
@@ -5890,13 +5937,16 @@ fn borrowed_scales<'a>(view: &TensorView<'a>) -> Option<BorrowedScales<'a>> {
 /// matches #1104's independently measured 1.46x end-to-end on a 14B model.
 #[cfg(target_arch = "x86_64")]
 fn borrowed_int4_nblock_enabled() -> bool {
-    std::env::var("ONNX_GENAI_CPU_MM_INT4_NBLK")
-        .ok()
-        .map(|value| {
-            let value = value.trim();
-            value.is_empty() || (value != "0" && !value.eq_ignore_ascii_case("off"))
-        })
-        .unwrap_or(true)
+    static ENABLED: OnceLock<bool> = OnceLock::new();
+    *ENABLED.get_or_init(|| {
+        std::env::var("ONNX_GENAI_CPU_MM_INT4_NBLK")
+            .ok()
+            .map(|value| {
+                let value = value.trim();
+                value.is_empty() || (value != "0" && !value.eq_ignore_ascii_case("off"))
+            })
+            .unwrap_or(true)
+    })
 }
 
 /// Register-blocked borrowed int4 matmul. Reads the *same* zero-copy mmap int4

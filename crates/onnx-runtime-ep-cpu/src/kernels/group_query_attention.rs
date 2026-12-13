@@ -2453,28 +2453,37 @@ impl Kernel for GroupQueryAttentionKernel {
                 }
             }
         }
-        let mut output = vec![0.0; y_bhsd.len()];
         #[cfg(feature = "gqa_phase_profile")]
         {
             drop(_attn_phase);
         }
         #[cfg(feature = "gqa_phase_profile")]
         let _out_phase = phase_prof::Phase::start(&phase_prof::OUT_NS);
-        for b in 0..q.batch {
-            for s in 0..q.seq {
-                for h in 0..self.num_heads {
-                    for d in 0..v.dim {
-                        output[((b * q.seq + s) * self.num_heads + h) * v.dim + d] =
-                            y_bhsd[((b * self.num_heads + h) * q.seq + s) * v.dim + d];
+        // When `q.seq == 1` or `self.num_heads == 1`, `[B, H, S, D]` and
+        // `[B, S, H, D]` have identical memory order, so write straight from
+        // `y_bhsd` without allocating a copy.
+        let transposed_output;
+        let output: &[f32] = if q.seq == 1 || self.num_heads == 1 {
+            &y_bhsd
+        } else {
+            let mut reordered = vec![0.0; y_bhsd.len()];
+            for b in 0..q.batch {
+                for s in 0..q.seq {
+                    for h in 0..self.num_heads {
+                        let dst = ((b * q.seq + s) * self.num_heads + h) * v.dim;
+                        let src = ((b * self.num_heads + h) * q.seq + s) * v.dim;
+                        reordered[dst..dst + v.dim].copy_from_slice(&y_bhsd[src..src + v.dim]);
                     }
                 }
             }
-        }
+            transposed_output = reordered;
+            &transposed_output
+        };
         let decode_fast_write = q.seq == 1 && k.seq == 1;
         if decode_fast_write {
-            write_decode_output(&mut outputs[0], &output)?;
+            write_decode_output(&mut outputs[0], output)?;
         } else {
-            write_dense_f32_narrow("GroupQueryAttention", &mut outputs[0], &output)?;
+            write_dense_f32_narrow("GroupQueryAttention", &mut outputs[0], output)?;
         }
         // In the in-place, half-precision append and direct-write paths the
         // present outputs ARE the buffers we just filled, so re-emitting them

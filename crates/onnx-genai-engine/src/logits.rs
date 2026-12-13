@@ -473,7 +473,7 @@ impl ProcessorChain {
         if let Some(transforms) = &mut self.device_transforms {
             if let Some(transform) = processor.device_sampling_transform() {
                 transforms.push(transform);
-            } else {
+            } else if !processor.only_observes_committed_output() {
                 self.device_transforms = None;
             }
         }
@@ -511,8 +511,14 @@ impl ProcessorChain {
             self.processors
                 .iter()
                 .try_fold(Vec::new(), |mut transforms, processor| {
-                    transforms.push(processor.device_sampling_transform()?);
-                    Some(transforms)
+                    if let Some(transform) = processor.device_sampling_transform() {
+                        transforms.push(transform);
+                        Some(transforms)
+                    } else if processor.only_observes_committed_output() {
+                        Some(transforms)
+                    } else {
+                        None
+                    }
                 })
         };
         true

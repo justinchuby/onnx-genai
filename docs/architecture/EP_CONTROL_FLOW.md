@@ -231,9 +231,11 @@ immutable returned payloads, and borrowed ORT scratch are separate variants.
 Subsequent nodes read returned payloads directly. Mutable output construction
 rejects an immutable prior result. At the last reader, vectors return to the
 existing pool, returned owners release through their original allocator, and
-ORT retains responsibility for scratch. Final ORT outputs still require their
-normal copy into caller-owned output storage; this removes the intermediate
-Tensor-to-Vec copy, not all control-flow output transport.
+ORT retains responsibility for scratch. Fixed-shape outputs write directly into
+ORT-allocated output tensors (`crates/onnx-runtime-ep-plugin/src/compute.rs`);
+only kernel-sized outputs whose shape the kernel computes at run time require a
+materialization copy into caller-owned output storage. This removes the
+intermediate Tensor-to-Vec copy, not all dynamic-shape output transport.
 
 For independently placed expert programs that retain native routing and final
 publication inside control flow, see [Routed expert bodies](ROUTED_EXPERT_BODIES.md).
