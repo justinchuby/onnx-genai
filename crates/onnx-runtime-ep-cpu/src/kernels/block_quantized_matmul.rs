@@ -493,14 +493,13 @@ impl Kernel for BlockQuantizedMatMulKernel {
         let staging = InputStaging::for_sources(rows, &activation, bias.as_ref());
         let mut prepared = self.plan_workspace(rows, packed_bytes, staging)?;
         let requirement = prepared.requirement();
-        // Stream Q8_0 directly with NEON on memory-bound decode projections
-        // (dense f32 >= 64 KiB, exceeding L1) instead of expanding into the
-        // shared dense cache: 3.76x less DRAM traffic and zero cache thrashing.
-        let direct_neon_q8_decode = {
+        // Stream Q8_0 directly with NEON (and L1-tiled multi-row sdot for
+        // prefill) instead of expanding into 3.76x larger dense f32 buffers
+        // that thrash the weight cache and bloat RSS.
+        let direct_neon_q8 = {
             #[cfg(target_arch = "aarch64")]
             {
                 rows > 0
-                    && rows <= 4
                     && self.arithmetic == ActivationArithmetic::Float32
                     && matches!(
                         self.format,
@@ -517,7 +516,7 @@ impl Kernel for BlockQuantizedMatMulKernel {
             }
         };
         let dense = if rows > 0
-            && !direct_neon_q8_decode
+            && !direct_neon_q8
             && self.arithmetic == ActivationArithmetic::Float32
             && requirement.capacity.minimum() > 0
         {
@@ -2671,6 +2670,127 @@ unsafe fn project_q8_0_f32_neon(
     let has_dotprod = has_fp16 && std::arch::is_aarch64_feature_detected!("dotprod");
     let chunk_cols = n.div_ceil(threads * 4).next_multiple_of(4).clamp(16, 256);
     let parallel = n.saturating_mul(k) >= 32 * 1024 && threads > 1;
+    if rows >= 2 && has_dotprod && n >= 16 {
+        // Multi-token prefill: quantize all activation rows once, then run a
+        // single Rayon pass over 32-column (128-byte cache-line-aligned) tiles
+        // keeping 8 Q8_0 weight rows (~17–70 KiB) L1D-hot across every token.
+        let mut xs_all = vec![0.0f32; rows * blocks];
+        let mut xh_all = vec![0i8; rows * blocks * Q8_0_QK];
+        let mut xl_all = vec![0i8; rows * blocks * Q8_0_QK];
+        let mut all_finite = true;
+        for r in 0..rows {
+            let x = &activations[r * k..(r + 1) * k];
+            if !quantize_activation_split15_into(
+                x,
+                blocks,
+                &mut xs_all[r * blocks..(r + 1) * blocks],
+                &mut xh_all[r * blocks * Q8_0_QK..(r + 1) * blocks * Q8_0_QK],
+                &mut xl_all[r * blocks * Q8_0_QK..(r + 1) * blocks * Q8_0_QK],
+            ) {
+                all_finite = false;
+                break;
+            }
+        }
+        if all_finite {
+            #[derive(Clone, Copy)]
+            struct SyncMutPtr(*mut f32);
+            // SAFETY: workers write strictly disjoint column tiles `col_start..col_end`
+            // within each output row `r * n`.
+            unsafe impl Send for SyncMutPtr {}
+            unsafe impl Sync for SyncMutPtr {}
+
+            let out_ptr = SyncMutPtr(output.as_mut_ptr());
+            let tile_cols = 32usize; // 128 B output alignment = 1 Apple Silicon cache line
+            let num_tiles = n.div_ceil(tile_cols);
+            let run_tile = |tile: usize| {
+                let col_start = tile * tile_cols;
+                let take = (n - col_start).min(tile_cols);
+                let full8 = take / 8 * 8;
+                let full4 = take / 4 * 4;
+                let mut tmp_a = [0.0f32; 4];
+                let mut tmp_b = [0.0f32; 4];
+                let out_base = out_ptr;
+                for local in (0..full8).step_by(8) {
+                    let col = col_start + local;
+                    let w_ptr = unsafe { packed.as_ptr().add(col * row_stride) };
+                    for r in 0..rows {
+                        unsafe {
+                            dot_q8_0_8rows_neon_sdot_fp16(
+                                w_ptr,
+                                row_stride,
+                                xs_all.as_ptr().add(r * blocks),
+                                xh_all.as_ptr().add(r * blocks * Q8_0_QK),
+                                xl_all.as_ptr().add(r * blocks * Q8_0_QK),
+                                blocks,
+                                false,
+                                &mut tmp_a,
+                                &mut tmp_b,
+                            );
+                            let dst = out_base.0.add(r * n + col);
+                            if let Some(b) = bias {
+                                for i in 0..4 {
+                                    *dst.add(i) = tmp_a[i] + b[col + i];
+                                    *dst.add(4 + i) = tmp_b[i] + b[col + 4 + i];
+                                }
+                            } else {
+                                std::ptr::copy_nonoverlapping(tmp_a.as_ptr(), dst, 4);
+                                std::ptr::copy_nonoverlapping(tmp_b.as_ptr(), dst.add(4), 4);
+                            }
+                        }
+                    }
+                }
+                if full4 > full8 {
+                    let col = col_start + full8;
+                    let w_ptr = unsafe { packed.as_ptr().add(col * row_stride) };
+                    for r in 0..rows {
+                        unsafe {
+                            dot_q8_0_4rows_neon_sdot_fp16(
+                                w_ptr,
+                                row_stride,
+                                xs_all.as_ptr().add(r * blocks),
+                                xh_all.as_ptr().add(r * blocks * Q8_0_QK),
+                                xl_all.as_ptr().add(r * blocks * Q8_0_QK),
+                                blocks,
+                                &mut tmp_a,
+                            );
+                            let dst = out_base.0.add(r * n + col);
+                            if let Some(b) = bias {
+                                for i in 0..4 {
+                                    *dst.add(i) = tmp_a[i] + b[col + i];
+                                }
+                            } else {
+                                std::ptr::copy_nonoverlapping(tmp_a.as_ptr(), dst, 4);
+                            }
+                        }
+                    }
+                }
+                for offset in full4..take {
+                    let col = col_start + offset;
+                    let w_ptr = unsafe { packed.as_ptr().add(col * row_stride) };
+                    let b_val = bias.map_or(0.0, |b| b[col]);
+                    for r in 0..rows {
+                        unsafe {
+                            let val =
+                                dot_q8_0_1row_neon(w_ptr, activations.as_ptr().add(r * k), blocks);
+                            *out_base.0.add(r * n + col) = val + b_val;
+                        }
+                    }
+                }
+            };
+            if parallel && num_tiles > 1 {
+                if let Some(spmd) = crate::decode_spmd::pools() {
+                    spmd.dispatch_index_tasks(num_tiles, &run_tile);
+                } else {
+                    (0..num_tiles).into_par_iter().for_each(run_tile);
+                }
+            } else {
+                for tile in 0..num_tiles {
+                    run_tile(tile);
+                }
+            }
+            return;
+        }
+    }
     let mut stack_scales = std::mem::MaybeUninit::<[f32; STACK_BLOCKS]>::uninit();
     let mut stack_hi = std::mem::MaybeUninit::<[i8; STACK_BLOCKS * 32]>::uninit();
     let mut stack_lo = std::mem::MaybeUninit::<[i8; STACK_BLOCKS * 32]>::uninit();

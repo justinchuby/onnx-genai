@@ -317,6 +317,47 @@ impl Kernel for HalfWeightMatMul {
             // contiguous Host f32 buffer of `out_elems` disjoint from `x` and `w`.
             let direct_out =
                 unsafe { std::slice::from_raw_parts_mut(y.data_ptr_mut::<f32>(), out_elems) };
+            #[cfg(target_arch = "aarch64")]
+            if rows_count >= 2
+                && rows_count
+                    .saturating_mul(self.width)
+                    .saturating_mul(self.depth)
+                    >= 64 * 1024
+                && (crate::decode_spmd::pools().is_some() || rayon::current_num_threads() > 1)
+            {
+                use rayon::prelude::*;
+                #[derive(Clone, Copy)]
+                struct MutPtr(*mut f32);
+                impl MutPtr {
+                    #[inline]
+                    fn ptr(self) -> *mut f32 {
+                        self.0
+                    }
+                }
+                // SAFETY: each `row` owns its disjoint `[row * width .. (row + 1) * width]` slice.
+                unsafe impl Send for MutPtr {}
+                unsafe impl Sync for MutPtr {}
+                let out_ptr = MutPtr(direct_out.as_mut_ptr());
+                let x_flat = unsafe {
+                    std::slice::from_raw_parts(x.data_ptr::<f32>(), rows_count * self.depth)
+                };
+                let width = self.width;
+                let depth = self.depth;
+                let run_row = |row: usize| {
+                    let activation = &x_flat[row * depth..(row + 1) * depth];
+                    // SAFETY: disjoint `[row * width .. (row + 1) * width]` per `row`.
+                    let out = unsafe {
+                        std::slice::from_raw_parts_mut(out_ptr.ptr().add(row * width), width)
+                    };
+                    gemv_half_nk_4row_aarch64_serial(format, activation, w_bits, out, depth, width);
+                };
+                if let Some(spmd) = crate::decode_spmd::pools() {
+                    spmd.dispatch_index_tasks(rows_count, &run_row);
+                } else {
+                    (0..rows_count).into_par_iter().for_each(run_row);
+                }
+                return Ok(());
+            }
             for (row, out) in direct_out.chunks_exact_mut(self.width).enumerate() {
                 let activation = x_rows.get(row, &mut [])?;
                 #[cfg(target_arch = "aarch64")]
@@ -767,6 +808,77 @@ fn gemv_half_nk_4row_aarch64(
         return;
     }
     compute_chunk(0, out);
+}
+
+#[cfg(target_arch = "aarch64")]
+fn gemv_half_nk_4row_aarch64_serial(
+    format: HalfFormat,
+    a: &[f32],
+    w_bits: &[u16],
+    out: &mut [f32],
+    k: usize,
+    n: usize,
+) {
+    let mut local = 0usize;
+    if format == HalfFormat::Bf16 {
+        let full8 = n / 8 * 8;
+        while local < full8 {
+            // SAFETY: local + 7 < n, w_bits.len() == n * k, and NEON detected.
+            unsafe {
+                dot_8rows_bf16_neon(
+                    a.as_ptr(),
+                    w_bits.as_ptr().add(local * k),
+                    k,
+                    out.as_mut_ptr().add(local),
+                );
+            }
+            local += 8;
+        }
+    }
+    let full4 = n / 4 * 4;
+    let f16_hw = format == HalfFormat::F16 && std::arch::is_aarch64_feature_detected!("fp16");
+    while local < full4 {
+        // SAFETY: local + 3 < n, w_bits.len() == n * k.
+        unsafe {
+            match format {
+                HalfFormat::Bf16 => dot_4rows_bf16_neon(
+                    a.as_ptr(),
+                    w_bits.as_ptr().add(local * k),
+                    k,
+                    out.as_mut_ptr().add(local),
+                ),
+                HalfFormat::F16 if f16_hw => dot_4rows_f16_neon(
+                    a.as_ptr(),
+                    w_bits.as_ptr().add(local * k),
+                    k,
+                    out.as_mut_ptr().add(local),
+                ),
+                HalfFormat::F16 => {
+                    for off in 0..4 {
+                        let w_row = &w_bits[(local + off) * k..(local + off + 1) * k];
+                        let mut sum = 0.0f32;
+                        for (&av, &bits) in a.iter().zip(w_row) {
+                            sum = half::f16::from_bits(bits).to_f32().mul_add(av, sum);
+                        }
+                        out[local + off] = sum;
+                    }
+                }
+            }
+        }
+        local += 4;
+    }
+    for (offset, slot) in out[full4..].iter_mut().enumerate() {
+        let w_row = &w_bits[(full4 + offset) * k..(full4 + offset + 1) * k];
+        let mut sum = 0.0f32;
+        for (&av, &bits) in a.iter().zip(w_row) {
+            let wv = match format {
+                HalfFormat::F16 => half::f16::from_bits(bits).to_f32(),
+                HalfFormat::Bf16 => f32::from_bits((bits as u32) << 16),
+            };
+            sum = wv.mul_add(av, sum);
+        }
+        *slot = sum;
+    }
 }
 
 #[cfg(test)]
