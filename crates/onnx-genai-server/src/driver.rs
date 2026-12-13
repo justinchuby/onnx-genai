@@ -19,6 +19,7 @@ use onnx_genai_engine::{
 use tokio::sync::{OwnedSemaphorePermit, Semaphore, mpsc, oneshot};
 
 use crate::image_generation::{ImageExecutionRequest, ProducedImage};
+use crate::world_model::{ProducedTensor, ProducedWorldOutput, WorldExecutionRequest};
 use crate::lease::{ModelKey, ModelSessionPlacement, SessionLeaseGuard};
 use crate::metrics::GenerationMetrics;
 use crate::multimodal::MultimodalInput;
@@ -392,6 +393,11 @@ pub(crate) enum DriverCommand {
         reply: oneshot::Sender<anyhow::Result<ProducedImage>>,
         permit: WorkerPermit,
         track_metrics: bool,
+    },
+    RunWorldWorkflow {
+        request: Box<WorldExecutionRequest>,
+        reply: oneshot::Sender<anyhow::Result<ProducedWorldOutput>>,
+        permit: WorkerPermit,
     },
     GenerateFim {
         tokens: Vec<u32>,
@@ -2395,6 +2401,30 @@ impl EngineDriver {
             .map_err(|_| GenerateSubmitError::DriverStopped)
     }
 
+    pub(crate) async fn run_world_workflow(
+        &self,
+        request: WorldExecutionRequest,
+    ) -> Result<anyhow::Result<ProducedWorldOutput>, GenerateSubmitError> {
+        let (commands, permit) = self.reserve_stateless_command()?;
+        let (reply, receiver) = oneshot::channel();
+        crate::metrics::generation_queued();
+        if commands
+            .send(DriverCommand::RunWorldWorkflow {
+                request: Box::new(request),
+                reply,
+                permit,
+            })
+            .await
+            .is_err()
+        {
+            crate::metrics::generation_queue_cancelled();
+            return Err(GenerateSubmitError::DriverStopped);
+        }
+        receiver
+            .await
+            .map_err(|_| GenerateSubmitError::DriverStopped)
+    }
+
     pub(crate) fn warmup_image(&self, request: ImageExecutionRequest) -> anyhow::Result<()> {
         let (commands, permit) = self
             .reserve_stateless_command()
@@ -3216,6 +3246,7 @@ fn deferred_permit_holder_count(deferred: &VecDeque<DriverCommand>) -> usize {
                 command,
                 DriverCommand::Generate { .. }
                     | DriverCommand::GenerateImage { .. }
+                    | DriverCommand::RunWorldWorkflow { .. }
                     | DriverCommand::GenerateFim { .. }
                     | DriverCommand::SynthesizeSpeech { .. }
                     | DriverCommand::Embed { .. }
@@ -3484,6 +3515,7 @@ fn handle_driver_command(
         | DriverCommand::ScorePair { permit, .. }
         | DriverCommand::Embed { permit, .. }
         | DriverCommand::GenerateImage { permit, .. }
+        | DriverCommand::RunWorldWorkflow { permit, .. }
         | DriverCommand::SynthesizeSpeech { permit, .. } => permit.start(),
         _ => {}
     }
@@ -3509,6 +3541,7 @@ fn handle_driver_command(
         }
         DriverCommand::Transcribe { .. }
         | DriverCommand::GenerateImage { .. }
+        | DriverCommand::RunWorldWorkflow { .. }
         | DriverCommand::SynthesizeSpeech { .. } => {
             onnx_genai_engine::execution_metrics::ExecutionClass::Multimodal
         }
@@ -3820,6 +3853,41 @@ fn handle_driver_command(
                 Ok(ProducedImage {
                     values: image.to_vec_f32_lossy()?,
                     shape: image.shape().to_vec(),
+                })
+            })();
+            complete_driver_reply(engine, completion, reply, result, (_permit, _metrics));
+        }
+        DriverCommand::RunWorldWorkflow {
+            request,
+            reply,
+            permit: _permit,
+        } => {
+            let _metrics = GenerationMetrics::start();
+            let result = (|| {
+                let workflow_name = request.workflow_name.clone();
+                let image_name = request.image_output_name.clone();
+                let video_name = request.video_output_name.clone();
+                let audio_name = request.audio_output_name.clone();
+                let action_name = request.action_output_name.clone();
+                let outputs = engine
+                    .run_named_pipeline_outputs(workflow_name.as_deref(), request.into_pipeline()?)?;
+                let extract = |name: Option<String>| -> anyhow::Result<Option<ProducedTensor>> {
+                    let Some(name) = name else {
+                        return Ok(None);
+                    };
+                    let Some(value) = engine.structured_output_for_name(&outputs, &name) else {
+                        return Ok(None);
+                    };
+                    Ok(Some(ProducedTensor {
+                        values: value.to_vec_f32_lossy()?,
+                        shape: value.shape().to_vec(),
+                    }))
+                };
+                Ok(ProducedWorldOutput {
+                    image: extract(image_name)?,
+                    video: extract(video_name)?,
+                    audio: extract(audio_name)?,
+                    action: extract(action_name)?,
                 })
             })();
             complete_driver_reply(engine, completion, reply, result, (_permit, _metrics));

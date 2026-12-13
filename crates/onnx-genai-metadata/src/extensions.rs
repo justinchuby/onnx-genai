@@ -671,6 +671,10 @@ pub const CORE_CONFORMANCE: &[(SchemaVersion, &str)] = &[
         SchemaVersion::new(1, 26),
         "Named workflows share one canonical component and adapter registry, select their actual interfaces explicitly, and retain independent mutable execution state. Prepared Graph components require admitted graph and original weight capabilities rather than fabricated ONNX files; ordinary file packages retain actual artifacts.",
     ),
+    (
+        crate::version::WORLD_MODEL_WORKFLOW_SCHEMA_VERSION,
+        "World-model, video+audio, and robotics policy workflows declare generic runtime input roles (num_frames, fps, enable_audio, action_input, action_domain_id, action_chunk_size, condition_frame_indices, video_media), observable present_as guards on video_media/action_input, required pixel value_range on video outputs, and the action output role without hardcoding model families.",
+    ),
 ];
 
 /// Look up a built-in extension by its exact declared identity and version.

@@ -4501,6 +4501,46 @@
           "type": "string"
         },
         {
+          "const": "num_frames",
+          "description": "Number of output video frames (1 for still image synthesis).",
+          "type": "string"
+        },
+        {
+          "const": "fps",
+          "description": "Target video frame rate in frames per second for temporal position encoding and audio alignment.",
+          "type": "string"
+        },
+        {
+          "const": "enable_audio",
+          "description": "Boolean toggle controlling whether optional joint audio synthesis and decoding run.",
+          "type": "string"
+        },
+        {
+          "const": "action_input",
+          "description": "Conditioning action trajectory tensor (e.g. `[batch, steps, action_dim]` or `[steps, action_dim]`).",
+          "type": "string"
+        },
+        {
+          "const": "action_domain_id",
+          "description": "Integer embodiment or action-space domain index for domain-aware action projections.",
+          "type": "string"
+        },
+        {
+          "const": "action_chunk_size",
+          "description": "Number of action transition steps to generate or condition on.",
+          "type": "string"
+        },
+        {
+          "const": "condition_frame_indices",
+          "description": "Integer latent-frame indices held clean as conditioning frames during video/world rollout.",
+          "type": "string"
+        },
+        {
+          "const": "video_media",
+          "description": "Encoded video clip or pre-decoded video frame sequence distinct from single-image `Media`.",
+          "type": "string"
+        },
+        {
           "const": "row_selection",
           "description": "Runtime-minted gather of source batch positions for beam or speculative\nrow expansion. Values are positions inside the current batch, never\nscheduler slots, request IDs, or epochs.",
           "type": "string"
@@ -7390,6 +7430,11 @@
         {
           "const": "video",
           "description": "A frame sequence. Distinct from `Image` because a consumer has to know\nthe value carries a temporal axis and may be published incrementally.",
+          "type": "string"
+        },
+        {
+          "const": "action",
+          "description": "Numeric action trajectory chunk predicted by a policy or inverse-dynamics workflow.",
           "type": "string"
         }
       ]

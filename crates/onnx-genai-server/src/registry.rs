@@ -68,6 +68,7 @@ pub(crate) struct ModelHandle {
     pub(crate) multimodal: Option<MultimodalSpecs>,
     pub(crate) speech: Option<crate::speech::SpeechCapability>,
     pub(crate) image_pipeline: Option<ImagePipelineSpec>,
+    pub(crate) world_model: Option<crate::world_model::WorldModelSpec>,
     pub(crate) response_template: Option<Arc<response_template::ResponseTemplate>>,
     /// Epoch-millisecond timestamp of the last call to `ModelRegistry::resolve`.
     /// Initialised to construction time; updated on every resolve for LRU eviction.
@@ -98,6 +99,7 @@ pub(crate) struct ModelHandleParts {
     pub(crate) multimodal: Option<MultimodalSpecs>,
     pub(crate) speech: Option<crate::speech::SpeechCapability>,
     pub(crate) image_pipeline: Option<ImagePipelineSpec>,
+    pub(crate) world_model: Option<crate::world_model::WorldModelSpec>,
 }
 
 impl ModelHandle {
@@ -117,6 +119,7 @@ impl ModelHandle {
             multimodal,
             speech,
             image_pipeline,
+            world_model,
         } = parts;
         // The only place a routable model gets its id, so it is also the only
         // place the engine learns which model's sessions it owns. Everything
@@ -139,6 +142,7 @@ impl ModelHandle {
             multimodal,
             speech,
             image_pipeline,
+            world_model,
             response_template,
             last_request_at: AtomicU64::new(now_millis()),
             warmed: AtomicBool::new(false),
@@ -2493,6 +2497,7 @@ mod tests {
             multimodal: None,
             speech: None,
             image_pipeline: None,
+            world_model: None,
             response_template: None,
             last_request_at: AtomicU64::new(last_request_at),
             warmed: AtomicBool::new(false),
@@ -2530,6 +2535,7 @@ mod tests {
             multimodal: None,
             speech: None,
             image_pipeline: None,
+            world_model: None,
         });
 
         assert!(

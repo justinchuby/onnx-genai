@@ -2653,6 +2653,26 @@ fn validate_workflow(
                  present_as predicate"
             ));
         }
+        if matches!(
+            input.role,
+            crate::schema::SemanticInputRole::Runtime {
+                role: crate::schema::RuntimeInputRole::NumFrames
+                    | crate::schema::RuntimeInputRole::Fps
+                    | crate::schema::RuntimeInputRole::EnableAudio
+                    | crate::schema::RuntimeInputRole::ActionInput
+                    | crate::schema::RuntimeInputRole::ActionDomainId
+                    | crate::schema::RuntimeInputRole::ActionChunkSize
+                    | crate::schema::RuntimeInputRole::ConditionFrameIndices
+                    | crate::schema::RuntimeInputRole::VideoMedia,
+                ..
+            }
+        ) && let Err(error) = crate::version::gate_feature_use(
+            version,
+            crate::version::SchemaFeature::WorldModelWorkflows,
+            &format!("pipeline.workflow.inputs.{name}.role"),
+        ) {
+            errors.push(error);
+        }
         if let Some(present_as) = &input.present_as {
             if input.required {
                 errors.push(format!(
@@ -2680,6 +2700,8 @@ fn validate_workflow(
                     input.role,
                     crate::schema::SemanticInputRole::Runtime {
                         role: crate::schema::RuntimeInputRole::Media
+                            | crate::schema::RuntimeInputRole::VideoMedia
+                            | crate::schema::RuntimeInputRole::ActionInput
                             | crate::schema::RuntimeInputRole::Constraint
                             | crate::schema::RuntimeInputRole::SessionId,
                         ..
@@ -2688,7 +2710,8 @@ fn validate_workflow(
             {
                 errors.push(format!(
                     "workflow request input '{name}' can use present_as only with media, \
-                     constraint, or session_id roles whose absence is observable"
+                     video_media, action_input, constraint, or session_id roles whose absence is \
+                     observable"
                 ));
             }
             if present_as.trim().is_empty() {
@@ -2773,13 +2796,33 @@ fn validate_workflow(
                 }
             }
         }
+        if output.role == crate::schema::WorkflowOutputRole::Action
+            && let Err(error) = crate::version::gate_feature_use(
+                version,
+                crate::version::SchemaFeature::WorldModelWorkflows,
+                &format!("pipeline.workflow.outputs.{name}.role"),
+            )
+        {
+            errors.push(error);
+        }
         match (&output.role, output.value_range) {
             (crate::schema::WorkflowOutputRole::Image, None) => errors.push(format!(
                 "workflow image output '{name}' must declare value_range"
             )),
-            (crate::schema::WorkflowOutputRole::Image, Some(_)) => {}
+            (crate::schema::WorkflowOutputRole::Video, None)
+                if version >= crate::version::WORLD_MODEL_WORKFLOW_SCHEMA_VERSION =>
+            {
+                errors.push(format!(
+                    "workflow video output '{name}' must declare value_range"
+                ));
+            }
+            (
+                crate::schema::WorkflowOutputRole::Image | crate::schema::WorkflowOutputRole::Video,
+                Some(_),
+            )
+            | (crate::schema::WorkflowOutputRole::Video, None) => {}
             (_, Some(_)) => errors.push(format!(
-                "workflow non-image output '{name}' cannot declare image value_range"
+                "workflow non-visual output '{name}' cannot declare pixel value_range"
             )),
             (_, None) => {}
         }

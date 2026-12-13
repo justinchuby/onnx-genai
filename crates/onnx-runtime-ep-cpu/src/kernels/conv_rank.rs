@@ -18,15 +18,15 @@ pub(super) fn concrete_rejection(shapes: &[Vec<usize>]) -> Option<String> {
 }
 
 fn rank_rejection(x: Option<usize>, w: Option<usize>) -> Option<String> {
-    if x.is_some_and(|rank| !matches!(rank, 3 | 4))
-        || w.is_some_and(|rank| !matches!(rank, 3 | 4))
+    if x.is_some_and(|rank| !matches!(rank, 3 | 4 | 5))
+        || w.is_some_and(|rank| !matches!(rank, 3 | 4 | 5))
         || matches!((x, w), (Some(x), Some(w)) if x != w)
     {
         let rank = |value: Option<usize>| {
             value.map_or_else(|| "unknown".into(), |value| value.to_string())
         };
         Some(format!(
-            "Conv: requires matching rank-3 NCL or rank-4 NCHW tensors; got X rank={}, W rank={}",
+            "Conv: requires matching rank-3 NCL, rank-4 NCHW, or rank-5 NCDHW tensors; got X rank={}, W rank={}",
             rank(x),
             rank(w),
         ))

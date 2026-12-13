@@ -1516,7 +1516,13 @@ pub(crate) fn score_softmax_value_prefill(
     let [b, heads, queries, depth] = query.shape();
     let [_, kv_heads, keys, _] = flat_key.map_or_else(|| key.shape(), |(shape, _)| shape);
     let [_, _, _, vd] = flat_value.map_or_else(|| value.shape(), |(shape, _)| shape);
-    if b != 1 || queries < 4 || depth % 4 != 0 || vd % 4 != 0 || keys % 4 != 0 {
+    if b != 1
+        || queries < 4
+        || depth % 4 != 0
+        || vd % 4 != 0
+        || keys <= 0
+        || (mask.is_some() && keys % 4 != 0)
+    {
         return Err(EpError::KernelFailed(
             "FlashAttention prefill requires batch=1, queries>=4, and aligned head/key dimensions"
                 .into(),
@@ -1551,7 +1557,9 @@ pub(crate) fn score_softmax_value_prefill(
     }
     let q_per_lane = d_slices.div_ceil(32);
     let v_per_lane = v_slices.div_ceil(32);
-    let scale_lit = literal(scale);
+    // Split scale across Q and K before the dot product to prevent intermediate
+    // FP32 overflow on large finite Q/K magnitudes with small scale.
+    let half_scale_lit = literal(scale.sqrt());
 
     let read_key = match flat_key {
         Some((_, storage)) => {
@@ -1598,9 +1606,15 @@ pub(crate) fn score_softmax_value_prefill(
             .to_owned(),
         )
     } else {
-        return Err(EpError::KernelFailed(
-            "FlashAttention prefill requires a boolean mask or causal flag".into(),
-        ));
+        // Full bidirectional unmasked attention (DiT / MoT generation / ViT).
+        (
+            format!("{keys}"),
+            r#"
+    int t_lim = min(16, k_end - t0);
+    uint valid_mask = (t_lim >= 16) ? 0xffffu : ((1u << t_lim) - 1u);
+"#
+            .to_owned(),
+        )
     };
 
     let source = format!(
@@ -1617,7 +1631,7 @@ MAIN_FUNCTION($0) {{
   #pragma unroll
   for (int i = 0; i < {q_per_lane}; ++i) {{
     int s = tid + i * 32;
-    q_reg[i] = (s < {d_slices}) ? args.query.Read(q, head, s, 0) : float4(0.0f);
+    q_reg[i] = (s < {d_slices}) ? (args.query.Read(q, head, s, 0) * {half_scale_lit}) : float4(0.0f);
   }}
   float4 o_reg[{v_per_lane}];
   #pragma unroll
@@ -1638,11 +1652,11 @@ MAIN_FUNCTION($0) {{
       for (int i = 0; i < {q_per_lane}; ++i) {{
         int s = tid + i * 32;
         if (s < {d_slices}) {{
-          float4 kv = {read_key};
+          float4 kv = ({read_key}) * {half_scale_lit};
           dot_part += dot(q_reg[i], kv);
         }}
       }}
-      float score = simd_sum(dot_part) * {scale_lit};
+      float score = simd_sum(dot_part);
       float m_new = max(m_i, score);
       float alpha = (m_i == -INFINITY) ? 0.0f : ((m_new == m_i) ? 1.0f : exp(m_i - m_new));
       float p = (score == m_new && isinf(m_new) && m_new > 0.0f) ? 1.0f : exp(score - m_new);
@@ -1739,9 +1753,7 @@ fn score_softmax_value_prefill_m4(
             format!("(qr < {queries}) && (t <= {causal_offset} + qr)"),
         )
     } else {
-        return Err(EpError::KernelFailed(
-            "FlashAttention prefill requires a boolean mask or causal flag".into(),
-        ));
+        (format!("{keys}"), format!("(qr < {queries})"))
     };
 
     let source = format!(
