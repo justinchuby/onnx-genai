@@ -3288,6 +3288,31 @@ MAIN_FUNCTION($0) {{
         {
             continue;
         }
+        if crate::sample_logits::matches(node) {
+            let [Some(logits_id), Some(params_id)] = node.inputs.as_slice() else {
+                return Err(unsupported(
+                    node,
+                    "SampleLogits expects logits and params inputs",
+                ));
+            };
+            let [Some(out_id)] = node.outputs.as_slice() else {
+                return Err(unsupported(node, "SampleLogits expects one output"));
+            };
+            let logits_shape = logical_shape(graph, *logits_id)?;
+            let vocab = onnx_runtime_ir::sample_logits::single_row_vocab(&logits_shape)
+                .ok_or_else(|| unsupported(node, "SampleLogits requires single-row logits"))?;
+            let logits_v = bind_value(graph, &mut builder, &mut values, *logits_id)?;
+            let params_v = bind_value(graph, &mut builder, &mut values, *params_id)?;
+            let out_v = crate::sample_logits::emit_graph(
+                &mut builder,
+                &logits_v,
+                &params_v,
+                vocab,
+                subgroup,
+            )?;
+            values.insert(*out_id, out_v);
+            continue;
+        }
         if node.domain == onnx_runtime_ir::RUNTIME_DOMAIN
             && node.op_type == super::stream_writeback::PROJECTION_SLICES_OP
             && node.version == Some(1)

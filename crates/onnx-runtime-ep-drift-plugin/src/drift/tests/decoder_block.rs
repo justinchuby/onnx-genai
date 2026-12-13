@@ -9770,3 +9770,145 @@ fn metal_v5_flash_prefill_attention_matches_reference() -> anyhow::Result<()> {
     );
     Ok(())
 }
+
+#[test]
+#[ignore = "requires a built Drift v5 Metal backend"]
+fn metal_v5_sample_logits_greedy_and_topk_topp_matches_cpu() -> anyhow::Result<()> {
+    use onnx_runtime_ir::{
+        DataType, Node, NodeId, RUNTIME_DOMAIN,
+        sample_logits::{self, PARAMS_LEN, RESULT_LEN},
+        static_shape,
+    };
+
+    let device = metal_device()?;
+    let vocab = 248_320usize; // Exact Qwen4-35B-A3B vocab size!
+
+    let mut graph = ir();
+    graph.opset_imports.insert(RUNTIME_DOMAIN.into(), 1);
+    let l_id = graph.create_value(DataType::Float32, static_shape([1, vocab]));
+    let p_id = graph.create_value(DataType::Float32, static_shape([PARAMS_LEN]));
+    let r_id = graph.create_value(DataType::Int32, static_shape([RESULT_LEN]));
+    graph.add_input(l_id);
+    graph.add_input(p_id);
+    graph.add_output(r_id);
+    let mut n = Node::new(
+        NodeId(0),
+        sample_logits::OP,
+        vec![Some(l_id), Some(p_id)],
+        vec![r_id],
+    );
+    n.domain = RUNTIME_DOMAIN.into();
+    n.version = Some(1);
+    graph.insert_node(n);
+
+    let executable = crate::drift::graph::compile(&device, &graph)?;
+
+    // Build realistic 248K logits with a sharp top cluster + an exact tie for greedy.
+    let mut logits: Vec<f32> = (0..vocab)
+        .map(|i| (((i * 37 + 13) % 1009) as f32) * 0.01 - 5.0)
+        .collect();
+    // Plant exact peak tie at 12_345 and 199_999 (smallest index 12_345 must win!).
+    logits[12_345] = 18.5;
+    logits[199_999] = 18.5;
+    logits[50_000] = 18.1;
+    logits[77_777] = 17.8;
+    logits[240_000] = 17.4;
+
+    let bl = shared(&device, &logits)?;
+    let mut bp = device.allocate(PARAMS_LEN * 4, true)?;
+    let mut br = device.allocate(RESULT_LEN * 4, true)?;
+
+    let mut run = |params: [f32; PARAMS_LEN]| -> anyhow::Result<(i32, i32)> {
+        bp.host_bytes()?.copy_from_slice(
+            &params
+                .iter()
+                .flat_map(|v| v.to_le_bytes())
+                .collect::<Vec<_>>(),
+        );
+        device.execute(&[Dispatch {
+            executable: &executable,
+            inputs: &[bl.span(0..logits.len() * 4)?, bp.span(0..PARAMS_LEN * 4)?],
+            outputs: &[br.span(0..RESULT_LEN * 4)?],
+        }])?;
+        let out = br.host_bytes()?;
+        let tok = i32::from_le_bytes(out[0..4].try_into().unwrap());
+        let nf = i32::from_le_bytes(out[4..8].try_into().unwrap());
+        Ok((tok, nf))
+    };
+
+    // 1. Greedy argmax + tie-break (lowest index 12_345 wins).
+    let (tok, nf) = run(sample_logits::encode_params(0.0, 0, 1.0, 0.0, true, 0.5))?;
+    assert_eq!((tok, nf), (12_345, 0), "greedy argmax mismatch");
+
+    // 2. Stochastic Temperature=0.7, TopK=40, TopP=0.95, MinP=0.05 across multiple RNG values.
+    let (temp, top_k, top_p, min_p) = (0.7_f32, 40usize, 0.95_f32, 0.05_f32);
+    let mut order: Vec<usize> = (0..vocab).collect();
+    order.sort_by(|&a, &b| logits[b].total_cmp(&logits[a]).then_with(|| a.cmp(&b)));
+    let top: Vec<(usize, f32)> = order[..top_k]
+        .iter()
+        .map(|&i| (i, logits[i] / temp))
+        .collect();
+    let max_v = top[0].1;
+    let w: Vec<f32> = top.iter().map(|&(_, v)| (v - max_v).exp()).collect();
+    let sum_w: f32 = w.iter().sum();
+    let mut p_count = top.len();
+    let mut cum = 0.0_f32;
+    for (i, &wi) in w.iter().enumerate() {
+        cum += wi / sum_w;
+        if cum >= top_p {
+            p_count = i + 1;
+            break;
+        }
+    }
+    let mut surv: Vec<(usize, f32)> = top[..p_count]
+        .iter()
+        .zip(&w[..p_count])
+        .enumerate()
+        .filter(|&(i, (_, &wi))| wi >= min_p || i == 0)
+        .map(|(_, (&(id, _), &wi))| (id, wi))
+        .collect();
+    surv.sort_by_key(|&(id, _)| id);
+    let final_sum: f32 = surv.iter().map(|&(_, wi)| wi).sum();
+
+    for rng in [0.0_f32, 0.15, 0.45, 0.72, 0.99] {
+        let mut c = 0.0_f32;
+        let mut expected_tok = surv.last().unwrap().0 as i32;
+        for &(id, wi) in &surv {
+            c += wi / final_sum;
+            if rng < c {
+                expected_tok = id as i32;
+                break;
+            }
+        }
+        let (got_tok, got_nf) = run(sample_logits::encode_params(
+            temp, top_k, top_p, min_p, false, rng,
+        ))?;
+        assert_eq!(
+            (got_tok, got_nf),
+            (expected_tok, 0),
+            "stochastic SampleLogits mismatch at rng={rng}"
+        );
+    }
+
+    // 3. Non-finite detection.
+    drop(run);
+    logits[123_456] = f32::NAN;
+    let bl_nan = shared(&device, &logits)?;
+    bp.host_bytes()?.copy_from_slice(
+        &sample_logits::encode_params(0.7, 40, 0.95, 0.05, false, 0.5)
+            .iter()
+            .flat_map(|v| v.to_le_bytes())
+            .collect::<Vec<_>>(),
+    );
+    device.execute(&[Dispatch {
+        executable: &executable,
+        inputs: &[
+            bl_nan.span(0..logits.len() * 4)?,
+            bp.span(0..PARAMS_LEN * 4)?,
+        ],
+        outputs: &[br.span(0..RESULT_LEN * 4)?],
+    }])?;
+    let nf_nan = i32::from_le_bytes(br.host_bytes()?[4..8].try_into().unwrap());
+    assert_eq!(nf_nan, 1, "NaN logit must set non_finite flag");
+    Ok(())
+}

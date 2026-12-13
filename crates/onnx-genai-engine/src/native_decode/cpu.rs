@@ -952,6 +952,13 @@ impl CpuKvBindingGeometry {
     }
 }
 
+#[derive(Clone, Copy)]
+pub(super) enum NativeCpuSelection<'a> {
+    Logits,
+    Greedy,
+    Sampled(&'a onnx_genai_ort::DeviceSampleParams),
+}
+
 impl NativeDecodeSession {
     /// No committed state changes until the caller accepts a prefix.
     pub(crate) fn stage_cpu_verify_tail<'draft>(
@@ -1585,24 +1592,46 @@ impl NativeDecodeSession {
     fn prepare_cpu_logits_and_hidden(
         &self,
         logits: Option<Tensor>,
-        mut hidden: std::collections::BTreeMap<String, Tensor>,
+        hidden: std::collections::BTreeMap<String, Tensor>,
         greedy: bool,
+        purpose: NativeCpuForwardPurpose<'_>,
+    ) -> anyhow::Result<(NativeCpuDecodeResult, Option<NativeConditioningOutputs>)> {
+        let selection = if greedy {
+            NativeCpuSelection::Greedy
+        } else {
+            NativeCpuSelection::Logits
+        };
+        self.prepare_cpu_logits_and_hidden_with_selection(logits, hidden, selection, purpose)
+    }
+
+    fn prepare_cpu_logits_and_hidden_with_selection(
+        &self,
+        logits: Option<Tensor>,
+        mut hidden: std::collections::BTreeMap<String, Tensor>,
+        selection: NativeCpuSelection<'_>,
         purpose: NativeCpuForwardPurpose<'_>,
     ) -> anyhow::Result<(NativeCpuDecodeResult, Option<NativeConditioningOutputs>)> {
         let logits = logits
             .with_context(|| format!("native decoder omitted logits output '{}'", self.logits))?;
-        let result = if greedy {
-            let _sampling_span = onnx_genai_ort::prof_span!("native.sampling");
-            NativeCpuDecodeResult::Token(argmax_logits_tensor(&logits)?)
-        } else {
-            let logits = tensor::extract_owned_logits(
-                logits,
-                &tensor::host_tensors_for_session(&self.session)?,
-            )?;
-            if has_non_finite_logits(&logits) {
-                bail!("native decoder produced non-finite logits");
+        let result = match selection {
+            NativeCpuSelection::Greedy => {
+                let _sampling_span = onnx_genai_ort::prof_span!("native.sampling");
+                NativeCpuDecodeResult::Token(argmax_logits_tensor(&logits)?)
             }
-            NativeCpuDecodeResult::Logits(logits)
+            NativeCpuSelection::Sampled(params) => {
+                let _sampling_span = onnx_genai_ort::prof_span!("native.sampling");
+                NativeCpuDecodeResult::Token(tensor::sample_logits_tensor(&logits, params)?)
+            }
+            NativeCpuSelection::Logits => {
+                let logits = tensor::extract_owned_logits(
+                    logits,
+                    &tensor::host_tensors_for_session(&self.session)?,
+                )?;
+                if has_non_finite_logits(&logits) {
+                    bail!("native decoder produced non-finite logits");
+                }
+                NativeCpuDecodeResult::Logits(logits)
+            }
         };
         let conditioning = if self.conditioning_outputs.is_empty() {
             None
@@ -2475,6 +2504,28 @@ impl NativeDecodeSession {
         supplied_inputs: &[(String, Tensor)],
         purpose: NativeCpuForwardPurpose<'_>,
     ) -> anyhow::Result<NativeCpuDecodeResult> {
+        let selection = if greedy {
+            NativeCpuSelection::Greedy
+        } else {
+            NativeCpuSelection::Logits
+        };
+        self.decode_cpu_inplace_with_selection(
+            token_ids,
+            past_len,
+            selection,
+            supplied_inputs,
+            purpose,
+        )
+    }
+
+    pub(super) fn decode_cpu_inplace_with_selection(
+        &mut self,
+        token_ids: &[TokenId],
+        past_len: usize,
+        selection: NativeCpuSelection<'_>,
+        supplied_inputs: &[(String, Tensor)],
+        purpose: NativeCpuForwardPurpose<'_>,
+    ) -> anyhow::Result<NativeCpuDecodeResult> {
         let sequence_rows = self.invocation_sequence_rows(token_ids, supplied_inputs)?;
         let total_len = past_len
             .checked_add(sequence_rows)
@@ -2505,7 +2556,8 @@ impl NativeDecodeSession {
             past_len,
             total_len,
             supplied_inputs,
-            greedy || matches!(purpose, NativeCpuForwardPurpose::NextToken),
+            !matches!(selection, NativeCpuSelection::Logits)
+                || matches!(purpose, NativeCpuForwardPurpose::NextToken),
         )?;
         let pending_token = self.pending_historical_token(&mut owned, purpose);
         let mut bindings = owned
@@ -2649,7 +2701,7 @@ impl NativeDecodeSession {
             }
         }
         let (result, conditioning) =
-            self.prepare_cpu_logits_and_hidden(logits, hidden, greedy, purpose)?;
+            self.prepare_cpu_logits_and_hidden_with_selection(logits, hidden, selection, purpose)?;
         drop(fetch_span);
 
         self.last_conditioning = conditioning;

@@ -521,4 +521,31 @@ impl DecodeLoopBackend for NativeLoopAdapter<'_> {
         self.state.pending_tokens.push(token_id);
         Ok(())
     }
+
+    fn sampled_fastpath_supported(&self) -> bool {
+        self.resident.is_none() && self.session.cuda.is_none() && self.session.cpu_kv.is_some()
+    }
+
+    fn next_token_sampled(
+        &mut self,
+        params: &onnx_genai_ort::DeviceSampleParams,
+    ) -> anyhow::Result<Option<TokenId>> {
+        if self.state.pending_tokens.len() != 1 || !tensor::supports_fast_sample(params) {
+            return Ok(None);
+        }
+        let past_len = self.session.current_len();
+        self.session.check_fixed_attention_context(past_len, 1)?;
+        self.session
+            .maybe_enable_decode_inline(&self.state.pending_tokens);
+        match self.session.decode_cpu_inplace_with_selection(
+            &self.state.pending_tokens,
+            past_len,
+            cpu::NativeCpuSelection::Sampled(params),
+            &[],
+            cpu::NativeCpuForwardPurpose::Generation,
+        )? {
+            NativeCpuDecodeResult::Token(token) => Ok(Some(token)),
+            NativeCpuDecodeResult::Logits(_) => unreachable!("sampled token decode requested"),
+        }
+    }
 }
