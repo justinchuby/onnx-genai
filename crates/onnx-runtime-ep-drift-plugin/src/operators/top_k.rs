@@ -831,7 +831,13 @@ MAIN_FUNCTION($0) {{
   }}
   // Stream each remaining slot_k chunk: sort ascending into [slot_k..2*slot_k],
   // then bitonic-merge top slot_k back into [0..slot_k] descending.
+  threadgroup int tg_hit[4];
+  int sg = local >> 5;
+  int sg_lane = local & 31;
   for (int base = {slot_k}; base < limit; base += {slot_k}) {{
+    uint thresh_k = keys[{k} - 1];
+    int thresh_i = indices[{k} - 1];
+    int hit = 0;
     int base_slice = base / 4;
     for (int slice = local; slice < {slot_k} / 4; slice += {threads}) {{
       int idx0 = base + slice * 4;
@@ -846,9 +852,16 @@ MAIN_FUNCTION($0) {{
         int dst = {slot_k} + slice * 4 + lane;
         keys[dst] = valid ? key : 0u;
         indices[dst] = valid ? index : {channels};
+        if (valid && (key > thresh_k || (key == thresh_k && index < thresh_i))) hit = 1;
       }}
     }}
+    int sg_h = simd_max(hit);
+    if (sg_lane == 0) tg_hit[sg] = sg_h;
     ucl::SyncThreads<WorkGroup, Local>();
+    if ((tg_hit[0] | tg_hit[1] | tg_hit[2] | tg_hit[3]) == 0) {{
+      ucl::SyncThreads<WorkGroup, Local>();
+      continue;
+    }}
     for (int width = 2; width <= {slot_k}; width *= 2) {{
       for (int stride = width / 2; stride > 0; stride /= 2) {{
         for (int pair = local; pair < {slot_k} / 2; pair += {threads}) {{

@@ -10205,3 +10205,216 @@ fn metal_v5_scatter_shared_1d_inverse_map_matches_reference() -> anyhow::Result<
     let _ = device;
     Ok(())
 }
+
+#[test]
+#[ignore = "requires a built Drift v5 Metal backend"]
+fn metal_v5_packed_rhs_prefill_lightning_indexer_matches_reference() -> anyhow::Result<()> {
+    use onnx_runtime_ir::{Attribute, DataType, Node, NodeId, TensorData, WeightRef, static_shape};
+
+    let device = metal_device()?;
+    let (queries, heads, keys, depth) = (24usize, 4usize, 32usize, 128usize);
+    let scale = (depth as f32).sqrt();
+
+    let mut graph = ir();
+    let q_id = graph.create_value(DataType::Float32, static_shape([1, queries, heads, depth]));
+    let pool_id = graph.create_value(DataType::Float16, static_shape([1, keys, depth]));
+    let mask_i64 = graph.create_value(DataType::Int64, static_shape([1, queries, keys]));
+    let zero_i64 = graph.create_value(DataType::Int64, static_shape([]));
+    let mask_id = graph.create_value(DataType::Bool, static_shape([1, queries, keys]));
+    let widened = graph.create_value(DataType::Float32, static_shape([1, keys, depth]));
+    let transposed = graph.create_value(DataType::Float32, static_shape([1, depth, keys]));
+    let rhs = graph.create_value(DataType::Float32, static_shape([1, 1, depth, keys]));
+    let dots = graph.create_value(DataType::Float32, static_shape([1, queries, heads, keys]));
+    let relu = graph.create_value(DataType::Float32, static_shape([1, queries, heads, keys]));
+    let sum = graph.create_value(DataType::Float32, static_shape([1, queries, keys]));
+    let scaled = graph.create_value(DataType::Float32, static_shape([1, queries, keys]));
+    let out_id = graph.create_value(DataType::Float32, static_shape([1, queries, keys]));
+
+    let axes1 = graph.create_value(DataType::Int64, static_shape([1]));
+    let axes2 = graph.create_value(DataType::Int64, static_shape([1]));
+    let scale_id = graph.create_value(DataType::Float32, static_shape([]));
+    let ninf_id = graph.create_value(DataType::Float32, static_shape([]));
+    graph.initializers.insert(
+        zero_i64,
+        WeightRef::Inline(
+            TensorData::from_raw(DataType::Int64, vec![], 0i64.to_le_bytes().to_vec()).into(),
+        ),
+    );
+    graph.initializers.insert(
+        axes1,
+        WeightRef::Inline(
+            TensorData::from_raw(DataType::Int64, vec![1], 1i64.to_le_bytes().to_vec()).into(),
+        ),
+    );
+    graph.initializers.insert(
+        axes2,
+        WeightRef::Inline(
+            TensorData::from_raw(DataType::Int64, vec![1], 2i64.to_le_bytes().to_vec()).into(),
+        ),
+    );
+    graph.initializers.insert(
+        scale_id,
+        WeightRef::Inline(
+            TensorData::from_raw(DataType::Float32, vec![], scale.to_le_bytes().to_vec()).into(),
+        ),
+    );
+    graph.initializers.insert(
+        ninf_id,
+        WeightRef::Inline(
+            TensorData::from_raw(
+                DataType::Float32,
+                vec![],
+                f32::NEG_INFINITY.to_le_bytes().to_vec(),
+            )
+            .into(),
+        ),
+    );
+    graph.add_input(q_id);
+    graph.add_input(pool_id);
+    graph.add_input(mask_i64);
+    graph.add_output(out_id);
+
+    graph.insert_node(Node::new(
+        NodeId(8),
+        "Greater",
+        vec![Some(mask_i64), Some(zero_i64)],
+        vec![mask_id],
+    ));
+    let mut cast = Node::new(NodeId(0), "Cast", vec![Some(pool_id)], vec![widened]);
+    cast.attributes
+        .insert("to".into(), Attribute::Int(DataType::Float32 as i64));
+    graph.insert_node(cast);
+    let mut tr = Node::new(
+        NodeId(1),
+        "Transpose",
+        vec![Some(widened)],
+        vec![transposed],
+    );
+    tr.attributes
+        .insert("perm".into(), Attribute::Ints(vec![0, 2, 1]));
+    graph.insert_node(tr);
+    graph.insert_node(Node::new(
+        NodeId(2),
+        "Unsqueeze",
+        vec![Some(transposed), Some(axes1)],
+        vec![rhs],
+    ));
+    graph.insert_node(Node::new(
+        NodeId(3),
+        "MatMul",
+        vec![Some(q_id), Some(rhs)],
+        vec![dots],
+    ));
+    graph.insert_node(Node::new(NodeId(4), "Relu", vec![Some(dots)], vec![relu]));
+    let mut rsum = Node::new(
+        NodeId(5),
+        "ReduceSum",
+        vec![Some(relu), Some(axes2)],
+        vec![sum],
+    );
+    rsum.attributes.insert("keepdims".into(), Attribute::Int(0));
+    graph.insert_node(rsum);
+    graph.insert_node(Node::new(
+        NodeId(6),
+        "Div",
+        vec![Some(sum), Some(scale_id)],
+        vec![scaled],
+    ));
+    graph.insert_node(Node::new(
+        NodeId(7),
+        "Where",
+        vec![Some(mask_id), Some(scaled), Some(ninf_id)],
+        vec![out_id],
+    ));
+
+    let path = std::env::var_os(crate::BACKEND_PATH).unwrap();
+    let backend = crate::Backend::load(std::path::Path::new(&path))?;
+    let kernel = crate::drift::graph::prepare(backend.primitive_api.clone(), &graph)?;
+
+    let vq: Vec<f32> = (0..queries * heads * depth)
+        .map(|i| (((i * 19 + 7) % 29) as f32 - 14.0) * 0.08)
+        .collect();
+    let vk_f16: Vec<u16> = (0..keys * depth)
+        .map(|i| half::f16::from_f32((((i * 13 + 5) % 23) as f32 - 11.0) * 0.07).to_bits())
+        .collect();
+    // Causal mask with empty tail keys >= 20 to exercise early-exit fast path.
+    let vmask: Vec<i64> = (0..queries * keys)
+        .map(|idx| {
+            let q = idx / keys;
+            let k = idx % keys;
+            i64::from(k < 20 && k <= q)
+        })
+        .collect();
+
+    use onnx_runtime_ep_api::{DevicePtr, DevicePtrMut, TensorMut, TensorView};
+    use onnx_runtime_ir::DeviceId;
+    let cpu = DeviceId::cpu();
+    let mut actual = vec![0.0_f32; queries * keys];
+    kernel.execute(
+        &[
+            TensorView::new(
+                DevicePtr(vq.as_ptr().cast()),
+                DataType::Float32,
+                &[1, queries, heads, depth],
+                &[
+                    (queries * heads * depth) as i64,
+                    (heads * depth) as i64,
+                    depth as i64,
+                    1,
+                ],
+                cpu,
+            ),
+            TensorView::new(
+                DevicePtr(vk_f16.as_ptr().cast()),
+                DataType::Float16,
+                &[1, keys, depth],
+                &[(keys * depth) as i64, depth as i64, 1],
+                cpu,
+            ),
+            TensorView::new(
+                DevicePtr(vmask.as_ptr().cast()),
+                DataType::Int64,
+                &[1, queries, keys],
+                &[(queries * keys) as i64, keys as i64, 1],
+                cpu,
+            ),
+        ],
+        &mut [TensorMut::new(
+            DevicePtrMut(actual.as_mut_ptr().cast()),
+            DataType::Float32,
+            &[1, queries, keys],
+            &[(queries * keys) as i64, keys as i64, 1],
+            cpu,
+        )],
+    )?;
+
+    for q in 0..queries {
+        for k in 0..keys {
+            let got = actual[q * keys + k];
+            if vmask[q * keys + k] == 0 {
+                assert!(
+                    got == f32::NEG_INFINITY,
+                    "masked ({q},{k}) expected -inf, got {got}"
+                );
+            } else {
+                let mut total = 0.0_f32;
+                for h in 0..heads {
+                    let mut dot = 0.0_f32;
+                    for d in 0..depth {
+                        let qv = vq[((q * heads) + h) * depth + d];
+                        let kv = half::f16::from_bits(vk_f16[k * depth + d]).to_f32();
+                        dot += qv * kv;
+                    }
+                    total += dot.max(0.0);
+                }
+                let expected = total / scale;
+                assert!(
+                    (got - expected).abs() < 1e-4,
+                    "lightning indexer mismatch at ({q},{k}): got={got} expected={expected}"
+                );
+            }
+        }
+    }
+    let _ = device;
+    Ok(())
+}
