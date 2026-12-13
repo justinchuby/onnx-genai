@@ -1623,24 +1623,19 @@ impl GroupQueryAttentionKernel {
         }
     }
     /// Append the current step into an aliased half-precision `present == past`
-    /// cache and widen the resulting history into f32 attention scratch.
-    ///
-    /// Replaces `fill_present` + the trailing narrow for half-precision aliased
-    /// caches. Two passes become one and a half:
+    /// cache and build compact f32 attention scratch sized to `attn_seq_len`
+    /// (`total_sequence_length`), rather than full physical cache capacity.
     ///
     /// * **append** — narrow only the `cur.seq` new rows per (batch, kv-head)
-    ///   into the cache at `[past_len, total)`. O(new tokens), not O(history).
-    ///   The prefix `[0, past_len)` is already resident from earlier steps and is
-    ///   never rewritten, which is the entire point of the aliased binding.
-    /// * **widen** — read `[0, total)` back out as f32 for the attention core and
-    ///   zero the unattended tail, exactly matching `fill_present`'s contract so
-    ///   every downstream reader sees an identically-shaped buffer.
-    ///
-    /// The eliminated pass is the full-history narrow the generic output writer
-    /// used to perform. Numerically the append is a no-op change: the new rows
-    /// go through the same round-to-nearest-even conversion the output writer
-    /// applied, and the history keeps whatever bits the previous step wrote —
-    /// which are precisely the bits the previous step's output writer produced.
+    ///   into the persistent cache at `[past_len, total)`. O(new tokens), not
+    ///   O(history). The prefix `[0, past_len)` is already resident from earlier
+    ///   steps and is never rewritten.
+    /// * **widen** — widen only historical `[0, past_len)` rows from the
+    ///   persistent cache into `scratch` (strided by `attn_seq_len`), then copy
+    ///   the current step's unrounded FP32 `[past_len, total)` rows directly
+    ///   from `k`/`v` (matching `fill_present` bit-for-bit, including fused
+    ///   RoPE). Any ragged batch tail `[total, attn_seq_len)` is zeroed; for
+    ///   batch 1 `total == attn_seq_len`, so zero tail bytes are written.
     ///
     /// # Safety
     ///
@@ -1659,19 +1654,20 @@ impl GroupQueryAttentionKernel {
         k: &Bhsd,
         v: &Bhsd,
         past_lengths: &[usize],
-        totals: &[usize],
         present_sequence_length: usize,
+        attn_seq_len: usize,
         cache_dim: usize,
     ) {
         let rows = past_lengths.len() * self.kv_num_heads;
-        let row_len = present_sequence_length * cache_dim;
+        let cap_row_len = present_sequence_length * cache_dim;
+        let attn_row_len = attn_seq_len * cache_dim;
 
-        // Pass 1: append. Single-threaded on purpose — in decode this is one
-        // token per (batch, kv-head), far below any fan-out threshold, and the
-        // parallel machinery below would cost more than the copy.
+        // Pass 1: append only the new rows into the persistent half-precision
+        // cache. Single-threaded on purpose — in decode this is one token per
+        // (batch, kv-head), far below any fan-out threshold.
         for row_index in 0..rows {
             let b = row_index / self.kv_num_heads;
-            let dst_cur = row_index * row_len + past_lengths[b] * cache_dim;
+            let dst_cur = row_index * cap_row_len + past_lengths[b] * cache_dim;
             for (cur, half) in [(k, &mut *half_k), (v, &mut *half_v)] {
                 let cur_row_len = cur.seq * cache_dim;
                 let src_cur = row_index * cur_row_len;
@@ -1682,41 +1678,47 @@ impl GroupQueryAttentionKernel {
             }
         }
 
-        // Pass 2: widen the attended history back out for the attention core.
-        // Read-only over the cache, so the row fan-out needs no aliasing proof
-        // beyond the disjoint destination ranges it already guarantees.
+        // Pass 2: build compact f32 attention scratch of stride `attn_row_len`.
+        // Historical `[0, past_len)` comes from the persistent cache; current
+        // `[past_len, total)` comes from the unrounded FP32 `k`/`v` so fused
+        // RoPE matches `fill_present` bit-for-bit. `scratch` is zero-initialized
+        // by the caller so any ragged `[total, attn_seq_len)` tail is already 0.
         let src_k: &[u16] = half_k;
         let src_v: &[u16] = half_v;
-        let widen_row = |row_index: usize, dst: &mut [f32], src: &[u16]| {
+        let widen_row = |row_index: usize, dst: &mut [f32], src: &[u16], cur: &Bhsd| {
             let b = row_index / self.kv_num_heads;
-            let valid = totals[b] * cache_dim;
-            let base = row_index * row_len;
-            kind.widen_into(&src[base..base + valid], &mut dst[..valid]);
-            if valid < row_len {
-                dst[valid..row_len].fill(0.0);
+            let past_elems = past_lengths[b] * cache_dim;
+            let cur_elems = cur.seq * cache_dim;
+            if past_elems > 0 {
+                let src_base = row_index * cap_row_len;
+                kind.widen_into(&src[src_base..src_base + past_elems], &mut dst[..past_elems]);
             }
+            let src_cur = row_index * cur_elems;
+            dst[past_elems..past_elems + cur_elems]
+                .copy_from_slice(&cur.data[src_cur..src_cur + cur_elems]);
         };
 
         let workers = crate::kernels::matmul_nbits::active_decode_worker_count().max(1);
-        let per_worker_bytes = row_len * size_of::<f32>() * rows.div_ceil(workers.min(rows.max(1)));
+        let per_worker_bytes =
+            attn_row_len * size_of::<f32>() * rows.div_ceil(workers.min(rows.max(1)));
         if rows > 1 && workers > 1 && per_worker_bytes >= min_parallel_present_bytes_per_worker() {
             crate::kernels::matmul_nbits::decode_parallel_output_row_blocks(
                 scratch_k,
-                row_len,
+                attn_row_len,
                 rows,
-                |row_index, dst| widen_row(row_index, dst, src_k),
+                |row_index, dst| widen_row(row_index, dst, src_k, k),
             );
             crate::kernels::matmul_nbits::decode_parallel_output_row_blocks(
                 scratch_v,
-                row_len,
+                attn_row_len,
                 rows,
-                |row_index, dst| widen_row(row_index, dst, src_v),
+                |row_index, dst| widen_row(row_index, dst, src_v, v),
             );
         } else {
             for row_index in 0..rows {
-                let base = row_index * row_len;
-                widen_row(row_index, &mut scratch_k[base..base + row_len], src_k);
-                widen_row(row_index, &mut scratch_v[base..base + row_len], src_v);
+                let base = row_index * attn_row_len;
+                widen_row(row_index, &mut scratch_k[base..base + attn_row_len], src_k, k);
+                widen_row(row_index, &mut scratch_v[base..base + attn_row_len], src_v, v);
             }
         }
     }
@@ -2005,7 +2007,7 @@ impl Kernel for GroupQueryAttentionKernel {
         };
         let owned_present_k: Vec<f32>;
         let owned_present_v: Vec<f32>;
-        let (present_k, present_v): (&[f32], &[f32]) = if in_place {
+        let (present_k, present_v, attn_seq_len): (&[f32], &[f32], usize) = if in_place {
             let pk_ptr = outputs[1].data_ptr_mut::<f32>();
             let pv_ptr = outputs[2].data_ptr_mut::<f32>();
             // Release the immutable past borrows before mutating the aliased
@@ -2035,7 +2037,7 @@ impl Kernel for GroupQueryAttentionKernel {
                         .copy_from_slice(&v.data[src_cur..src_cur + cur]);
                 }
             }
-            (&*present_k, &*present_v)
+            (&*present_k, &*present_v, present_sequence_length)
         } else if let Some(kind) = inplace_half {
             PRESENT_INPLACE_HALF_CALLS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             let pk_ptr = outputs[1].data_ptr_mut::<u16>();
@@ -2050,21 +2052,17 @@ impl Kernel for GroupQueryAttentionKernel {
             // structurally aliased with inputs[3]/[4] and disjoint from each
             // other. They are the graph outputs, exclusively owned by this
             // kernel invocation. `append_and_widen_half` writes only the current
-            // [past_len, total) rows and reads only [0, total), which prior steps
-            // (and the append itself) have initialised — never the unattended
-            // capacity beyond `total`.
+            // [past_len, total) rows and reads only [0, past_len), which prior
+            // steps have initialised — never the unattended capacity beyond
+            // `total`.
             let half_k = unsafe { std::slice::from_raw_parts_mut(pk_ptr, present_len) };
             let half_v = unsafe { std::slice::from_raw_parts_mut(pv_ptr, present_len) };
-            let mut scratch_k = Vec::<f32>::with_capacity(present_len);
-            let mut scratch_v = Vec::<f32>::with_capacity(present_len);
-            // SAFETY: `append_and_widen_half` writes all `present_len` elements
-            // of both buffers — the widened [0, total) history plus the zeroed
-            // tail cover [0, present_sequence_length) for every (batch, kv-head)
-            // — before attention reads them.
-            unsafe {
-                scratch_k.set_len(present_len);
-                scratch_v.set_len(present_len);
-            }
+            // Compact attention scratch to the live `total_sequence_length`
+            // rather than full physical capacity `present_sequence_length`.
+            let attn_seq_len = total_sequence_length;
+            let attn_len = q.batch * self.kv_num_heads * attn_seq_len * cache_dim;
+            let mut scratch_k = vec![0.0f32; attn_len];
+            let mut scratch_v = vec![0.0f32; attn_len];
             self.append_and_widen_half(
                 kind,
                 half_k,
@@ -2074,13 +2072,13 @@ impl Kernel for GroupQueryAttentionKernel {
                 &k,
                 &v,
                 &past_lengths,
-                &totals,
                 present_sequence_length,
+                attn_seq_len,
                 cache_dim,
             );
             owned_present_k = scratch_k;
             owned_present_v = scratch_v;
-            (&owned_present_k[..], &owned_present_v[..])
+            (&owned_present_k[..], &owned_present_v[..], attn_seq_len)
         } else if direct_present {
             PRESENT_DIRECT_CALLS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             // No present==past binding, but the graph's present outputs are
@@ -2108,7 +2106,7 @@ impl Kernel for GroupQueryAttentionKernel {
                 present_sequence_length,
                 cache_dim,
             );
-            (&*present_k, &*present_v)
+            (&*present_k, &*present_v, present_sequence_length)
         } else {
             PRESENT_SCRATCH_CALLS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             // `fill_present` writes every attended row and explicitly zeroes the
@@ -2137,7 +2135,11 @@ impl Kernel for GroupQueryAttentionKernel {
             );
             owned_present_k = present_k;
             owned_present_v = present_v;
-            (&owned_present_k[..], &owned_present_v[..])
+            (
+                &owned_present_k[..],
+                &owned_present_v[..],
+                present_sequence_length,
+            )
         };
 
         let scale = self
@@ -2163,16 +2165,15 @@ impl Kernel for GroupQueryAttentionKernel {
             };
             let q_base = ((b * self.num_heads + qh) * q.seq + qs) * cache_dim;
             let q_row = &q.data[q_base..q_base + cache_dim];
-            let kv_head_base = (b * self.kv_num_heads + kvh) * present_sequence_length;
-            let k_head = &present_k
-                [kv_head_base * cache_dim..(kv_head_base + present_sequence_length) * cache_dim];
-            let v_head =
-                &present_v[kv_head_base * v.dim..(kv_head_base + present_sequence_length) * v.dim];
+            let kv_head_base = (b * self.kv_num_heads + kvh) * attn_seq_len;
+            let k_head =
+                &present_k[kv_head_base * cache_dim..(kv_head_base + attn_seq_len) * cache_dim];
+            let v_head = &present_v[kv_head_base * v.dim..(kv_head_base + attn_seq_len) * v.dim];
             sdpa_decode_row(
                 q_row,
                 k_head,
                 v_head,
-                present_sequence_length,
+                attn_seq_len,
                 local_start,
                 causal_limit + 1,
                 scale,
@@ -2231,16 +2232,15 @@ impl Kernel for GroupQueryAttentionKernel {
             };
             let q_base = (b * self.num_heads + kvh * group) * cache_dim;
             let q_group = &q.data[q_base..q_base + group * cache_dim];
-            let kv_head_base = (b * self.kv_num_heads + kvh) * present_sequence_length;
-            let k_head = &present_k
-                [kv_head_base * cache_dim..(kv_head_base + present_sequence_length) * cache_dim];
-            let v_head =
-                &present_v[kv_head_base * v.dim..(kv_head_base + present_sequence_length) * v.dim];
+            let kv_head_base = (b * self.kv_num_heads + kvh) * attn_seq_len;
+            let k_head =
+                &present_k[kv_head_base * cache_dim..(kv_head_base + attn_seq_len) * cache_dim];
+            let v_head = &present_v[kv_head_base * v.dim..(kv_head_base + attn_seq_len) * v.dim];
             sdpa_decode_group(
                 q_group,
                 k_head,
                 v_head,
-                present_sequence_length,
+                attn_seq_len,
                 group,
                 cache_dim,
                 v.dim,
@@ -2312,11 +2312,11 @@ impl Kernel for GroupQueryAttentionKernel {
                     split_chunk_bounds(local_start, causal_limit + 1, split_count, chunk);
                 let q_base = ((b * self.num_heads + qh) * q.seq + qs) * cache_dim;
                 let q_row = &q.data[q_base..q_base + cache_dim];
-                let kv_head_base = (b * self.kv_num_heads + kvh) * present_sequence_length;
-                let k_head = &present_k[kv_head_base * cache_dim
-                    ..(kv_head_base + present_sequence_length) * cache_dim];
-                let v_head = &present_v[kv_head_base * v_head_size
-                    ..(kv_head_base + present_sequence_length) * v_head_size];
+                let kv_head_base = (b * self.kv_num_heads + kvh) * attn_seq_len;
+                let k_head =
+                    &present_k[kv_head_base * cache_dim..(kv_head_base + attn_seq_len) * cache_dim];
+                let v_head = &present_v
+                    [kv_head_base * v_head_size..(kv_head_base + attn_seq_len) * v_head_size];
                 // SAFETY: this task owns slot `task_index` exclusively (each
                 // index runs once), so these writes never alias another task.
                 let partial_output = unsafe {
@@ -2329,7 +2329,7 @@ impl Kernel for GroupQueryAttentionKernel {
                     q_row,
                     k_head,
                     v_head,
-                    present_sequence_length,
+                    attn_seq_len,
                     chunk_lo,
                     chunk_hi,
                     scale,
@@ -5777,6 +5777,152 @@ mod tests {
     #[test]
     fn inplace_half_bf16_decode_matches_copy_path() {
         half_decode_matches_copy_path(HalfKv::Bf16);
+    }
+
+    #[test]
+    fn inplace_half_with_fused_rope_matches_copy_path_bit_exact() {
+        // Fused RoPE rotates current K in f32 before attention. The half
+        // in-place path must attend over those unrounded f32 current rows
+        // (matching `fill_present` bit-for-bit) while narrowing them into the
+        // persistent half-precision cache.
+        for kind in [HalfKv::F16, HalfKv::Bf16] {
+            let kernel = gqa_kernel(&[("do_rotary", Attribute::Int(1))]);
+            let dt = kind.dtype();
+            let cpu = onnx_runtime_ir::DeviceId::cpu();
+            let past = 2usize;
+            let total = 3usize;
+            let capacity = 16usize;
+
+            let q = vec![0.37, -0.83, 1.19, 0.23, -0.41, 0.91, -0.67, 0.53];
+            let cur_k = vec![0.73, -0.29, 0.61, 0.89];
+            let cur_v = vec![0.31, -0.47, 0.79, -0.13];
+            let past_k_f32 = vec![0.25, -0.5, 0.75, 0.125, -0.625, 0.375, 0.5, -0.25];
+            let past_v_f32 = vec![0.5, 0.25, -0.75, 0.125, 0.875, -0.375, 0.25, 0.625];
+            let mut past_k_bits = vec![0u16; past_k_f32.len()];
+            let mut past_v_bits = vec![0u16; past_v_f32.len()];
+            kind.narrow_into(&past_k_f32, &mut past_k_bits);
+            kind.narrow_into(&past_v_f32, &mut past_v_bits);
+
+            let cos_vals: Vec<f32> = (0..total * (IP_DIM / 2))
+                .map(|i| (0.37 * (i as f32 + 1.0)).cos())
+                .collect();
+            let sin_vals: Vec<f32> = (0..total * (IP_DIM / 2))
+                .map(|i| (0.37 * (i as f32 + 1.0)).sin())
+                .collect();
+
+            // Copy path: separate past [1, KV, past, D] and present [1, KV, total, D].
+            let q_in = Owned::f32(&[1, 1, IP_NUM_HEADS * IP_DIM], &q);
+            let ck_in = Owned::f32(&[1, 1, IP_KV_HEADS * IP_DIM], &cur_k);
+            let cv_in = Owned::f32(&[1, 1, IP_KV_HEADS * IP_DIM], &cur_v);
+            let seqlens = Owned::i32(&[1], &[(total - 1) as i32]);
+            let tsl = Owned::i32(&[], &[total as i32]);
+            let cos = Owned::f32(&[total, IP_DIM / 2], &cos_vals);
+            let sin = Owned::f32(&[total, IP_DIM / 2], &sin_vals);
+            let past_shape = [1usize, IP_KV_HEADS, past, IP_DIM];
+            let past_strides = compute_contiguous_strides(&past_shape).unwrap();
+            let present_shape = [1usize, IP_KV_HEADS, total, IP_DIM];
+            let present_strides = compute_contiguous_strides(&present_shape).unwrap();
+            let mut copy_out = Owned::zeros_f32(&[1, 1, IP_NUM_HEADS * IP_DIM]);
+            let mut copy_pk = vec![0u16; IP_KV_HEADS * total * IP_DIM];
+            let mut copy_pv = vec![0u16; IP_KV_HEADS * total * IP_DIM];
+            kernel
+                .execute(
+                    &[
+                        q_in.view(),
+                        ck_in.view(),
+                        cv_in.view(),
+                        TensorView::new(
+                            DevicePtr(past_k_bits.as_ptr() as *const _),
+                            dt,
+                            &past_shape,
+                            &past_strides,
+                            cpu,
+                        ),
+                        TensorView::new(
+                            DevicePtr(past_v_bits.as_ptr() as *const _),
+                            dt,
+                            &past_shape,
+                            &past_strides,
+                            cpu,
+                        ),
+                        seqlens.view(),
+                        tsl.view(),
+                        cos.view(),
+                        sin.view(),
+                    ],
+                    &mut [
+                        copy_out.view_mut(),
+                        TensorMut::new(
+                            DevicePtrMut(copy_pk.as_mut_ptr() as *mut _),
+                            dt,
+                            &present_shape,
+                            &present_strides,
+                            cpu,
+                        ),
+                        TensorMut::new(
+                            DevicePtrMut(copy_pv.as_mut_ptr() as *mut _),
+                            dt,
+                            &present_shape,
+                            &present_strides,
+                            cpu,
+                        ),
+                    ],
+                )
+                .unwrap();
+
+            // In-place half path with spare capacity [1, KV, capacity, D].
+            let mut kbuf = build_capacity_buffer_half(kind, capacity, past, &past_k_f32, 7.5);
+            let mut vbuf = build_capacity_buffer_half(kind, capacity, past, &past_v_f32, 7.5);
+            let cap_shape = [1usize, IP_KV_HEADS, capacity, IP_DIM];
+            let cap_strides = compute_contiguous_strides(&cap_shape).unwrap();
+            let mut ip_out = Owned::zeros_f32(&[1, 1, IP_NUM_HEADS * IP_DIM]);
+            let k_ptr = kbuf.as_mut_ptr() as *mut std::ffi::c_void;
+            let v_ptr = vbuf.as_mut_ptr() as *mut std::ffi::c_void;
+            let before = present_inplace_half_count();
+            kernel
+                .execute(
+                    &[
+                        q_in.view(),
+                        ck_in.view(),
+                        cv_in.view(),
+                        TensorView::new(DevicePtr(k_ptr), dt, &cap_shape, &cap_strides, cpu),
+                        TensorView::new(DevicePtr(v_ptr), dt, &cap_shape, &cap_strides, cpu),
+                        seqlens.view(),
+                        tsl.view(),
+                        cos.view(),
+                        sin.view(),
+                    ],
+                    &mut [
+                        ip_out.view_mut(),
+                        TensorMut::new(DevicePtrMut(k_ptr), dt, &cap_shape, &cap_strides, cpu),
+                        TensorMut::new(DevicePtrMut(v_ptr), dt, &cap_shape, &cap_strides, cpu),
+                    ],
+                )
+                .unwrap();
+            assert!(
+                present_inplace_half_count() > before,
+                "half in-place path must fire for {kind:?} fused RoPE"
+            );
+            assert_eq!(
+                ip_out.to_f32().iter().map(|x| x.to_bits()).collect::<Vec<_>>(),
+                copy_out
+                    .to_f32()
+                    .iter()
+                    .map(|x| x.to_bits())
+                    .collect::<Vec<_>>(),
+                "{kind:?} fused-RoPE attention output must be bit-identical to copy path"
+            );
+            assert_eq!(
+                head_prefix_half(kind, &kbuf, capacity, total),
+                head_prefix_half(kind, &copy_pk, total, total),
+                "{kind:?} fused-RoPE cached keys must match copy path"
+            );
+            assert_eq!(
+                head_prefix_half(kind, &vbuf, capacity, total),
+                head_prefix_half(kind, &copy_pv, total, total),
+                "{kind:?} fused-RoPE cached values must match copy path"
+            );
+        }
     }
 
     /// The load-bearing claim of the append path: a decode step must rewrite
