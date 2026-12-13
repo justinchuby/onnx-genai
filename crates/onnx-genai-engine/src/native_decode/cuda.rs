@@ -1565,24 +1565,6 @@ const PREFILL_QUERY_WIDTH_STEPS: usize = 3;
 /// `cap` is the declared prefill chunk width, which is the largest width this
 /// model is willing to run at; a forward wider than that is left alone, since it
 /// already amortizes its compile over enough work to not matter.
-/// Whether query-axis prefill padding is enabled at all.
-///
-/// Padding trades duplicated arithmetic for a smaller set of compiled shapes,
-/// and which side wins depends on the model and the request mix. The switch
-/// exists so the trade can be measured against the same binary rather than
-/// argued about.
-fn prefill_query_padding_enabled() -> bool {
-    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ENABLED.get_or_init(|| {
-        !matches!(
-            std::env::var("ONNX_GENAI_PREFILL_QUERY_PADDING")
-                .unwrap_or_default()
-                .as_str(),
-            "0" | "off" | "false"
-        )
-    })
-}
-
 fn prefill_query_width(rows: usize, cap: usize) -> usize {
     if rows <= 1 || cap == 0 || rows > cap {
         return rows;
@@ -1653,10 +1635,7 @@ impl NativeDecodeSession {
     /// the padded rows land beyond the logical length, where the next forward
     /// overwrites them.
     fn padded_prefill_plan(&self, token_ids: &[TokenId]) -> Option<(Vec<TokenId>, usize)> {
-        if !self.prefill_query_padding
-            || !prefill_query_padding_enabled()
-            || self.has_recurrent_state()
-        {
+        if !self.prefill_query_padding || self.has_recurrent_state() {
             return None;
         }
         let cap = self.prefill_chunk_size.map(NonZeroUsize::get).unwrap_or(0);

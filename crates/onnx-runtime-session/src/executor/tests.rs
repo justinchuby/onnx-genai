@@ -14091,55 +14091,6 @@ fn decode_memo_run(exec: &mut Executor, batch: usize, seq: usize) -> Vec<Vec<f32
         .collect()
 }
 
-/// The default-ON master switch (Ripley's authoritative GO): the memo is
-/// enabled unless `ONNX_GENAI_DECODE_MEMO` is an explicit OFF value
-/// (`0`/`false`/`off`, case-insensitive, whitespace-trimmed). Unset, empty,
-/// and unrecognized values all fail safe toward the validated fast path (ON).
-#[test]
-fn decode_memo_env_default_on_unless_explicitly_disabled() {
-    use std::ffi::OsString;
-    use std::sync::{Mutex, OnceLock};
-
-    static ENV_LOCK: OnceLock<Mutex<()>> = OnceLock::new();
-    let _env_guard = ENV_LOCK
-        .get_or_init(|| Mutex::new(()))
-        .lock()
-        .expect("decode-memo env lock");
-
-    struct RestoreEnv(Option<OsString>);
-    impl Drop for RestoreEnv {
-        fn drop(&mut self) {
-            match self.0.take() {
-                // SAFETY: this test serializes all env mutations via ENV_LOCK.
-                Some(value) => unsafe { std::env::set_var("ONNX_GENAI_DECODE_MEMO", value) },
-                None => unsafe { std::env::remove_var("ONNX_GENAI_DECODE_MEMO") },
-            }
-        }
-    }
-    let _restore = RestoreEnv(std::env::var_os("ONNX_GENAI_DECODE_MEMO"));
-
-    // Unset ⇒ ON (default).
-    // SAFETY: guarded by ENV_LOCK above.
-    unsafe { std::env::remove_var("ONNX_GENAI_DECODE_MEMO") };
-    assert!(decode_memo_env_enabled(), "unset must default ON");
-
-    // Explicit OFF values (case-insensitive, trimmed) ⇒ OFF.
-    for off in ["0", "false", "off", "FALSE", "Off", "  0  ", "\tOFF\n"] {
-        // SAFETY: guarded by ENV_LOCK above.
-        unsafe { std::env::set_var("ONNX_GENAI_DECODE_MEMO", off) };
-        assert!(!decode_memo_env_enabled(), "{off:?} must disable the memo");
-    }
-
-    // Explicit ON values and any unrecognized/empty value ⇒ ON (fail-safe).
-    for on in [
-        "1", "true", "on", "ON", "True", " on ", "", "  ", "yes", "2", "banana",
-    ] {
-        // SAFETY: guarded by ENV_LOCK above.
-        unsafe { std::env::set_var("ONNX_GENAI_DECODE_MEMO", on) };
-        assert!(decode_memo_env_enabled(), "{on:?} must keep the memo ON");
-    }
-}
-
 /// Plan-invalidation unit test (F5 Stage 1 merge gate #2): prefill→decode
 /// rebuilds (signature changed), pure length growth replays (signature
 /// stable), and a batch change rebuilds.

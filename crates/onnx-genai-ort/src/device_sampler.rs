@@ -103,24 +103,6 @@ pub(crate) trait DeviceSampler: Send {
 /// then a shared-memory tree reduction, so this is also the shared-array width.
 pub(crate) const BLOCK: u32 = 1024;
 
-/// Whether to issue a device-wide `cuCtxSynchronize` before reading the logits.
-/// ORT's built-in CUDA EP synchronizes its compute stream at the end of each
-/// `Run`, so by the time we regain control the logits are already visible and
-/// this wait returns immediately (measured: no per-token cost). It is kept on by
-/// default as a correctness guard against any ORT configuration that leaves the
-/// stream running asynchronously; set `ONNX_GENAI_ARGMAX_CTX_SYNC=0` to drop it.
-fn ctx_sync_enabled() -> bool {
-    // Cached after the first read: this is on the per-token decode hot path, so
-    // re-reading the environment (which allocates a `String`) every call would
-    // add avoidable per-token overhead. The setting is process-static.
-    static CTX_SYNC: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *CTX_SYNC.get_or_init(|| {
-        std::env::var("ONNX_GENAI_ARGMAX_CTX_SYNC")
-            .map(|v| v != "0" && !v.is_empty())
-            .unwrap_or(true)
-    })
-}
-
 /// NVRTC source: three argmax entry points (f16 / bf16 / f32). Each launches
 /// **one block per row** (`blockIdx.x` selects the row) and reduces that row's
 /// `vocab` contiguous elements to the index of its maximum, ignoring NaN and
@@ -933,14 +915,9 @@ impl CudaSampler {
             .bind_to_thread()
             .map_err(|e| OrtError::Cuda(format!("bind context: {e:?}")))?;
         // ORT's CUDA EP synchronizes its compute stream at the end of each
-        // `Run`, so by the time control returns here the logits are fully
-        // written and visible. This device-wide wait is therefore normally a
-        // no-op guard (see `ctx_sync_enabled`); it can be disabled via
-        // `ONNX_GENAI_ARGMAX_CTX_SYNC=0`.
-        if ctx_sync_enabled() {
-            cudarc::driver::result::ctx::synchronize()
-                .map_err(|e| OrtError::Cuda(format!("ctx synchronize: {e:?}")))?;
-        }
+        // `Run`, so this device-wide wait is a zero-cost correctness guard.
+        cudarc::driver::result::ctx::synchronize()
+            .map_err(|e| OrtError::Cuda(format!("ctx synchronize: {e:?}")))?;
         out.ensure(rows)?;
 
         let func = match dtype {
@@ -1084,10 +1061,8 @@ impl CudaSampler {
         self.ctx
             .bind_to_thread()
             .map_err(|e| OrtError::Cuda(format!("bind context: {e:?}")))?;
-        if ctx_sync_enabled() {
-            cudarc::driver::result::ctx::synchronize()
-                .map_err(|e| OrtError::Cuda(format!("ctx synchronize: {e:?}")))?;
-        }
+        cudarc::driver::result::ctx::synchronize()
+            .map_err(|e| OrtError::Cuda(format!("ctx synchronize: {e:?}")))?;
         out.ensure(rows)?;
         let work_slots = rows
             .checked_mul(vocab)
@@ -1233,10 +1208,8 @@ impl DeviceSampler for CudaSampler {
         self.ctx
             .bind_to_thread()
             .map_err(|e| OrtError::Cuda(format!("bind context: {e:?}")))?;
-        if ctx_sync_enabled() {
-            cudarc::driver::result::ctx::synchronize()
-                .map_err(|e| OrtError::Cuda(format!("ctx synchronize: {e:?}")))?;
-        }
+        cudarc::driver::result::ctx::synchronize()
+            .map_err(|e| OrtError::Cuda(format!("ctx synchronize: {e:?}")))?;
         let want = len
             .checked_mul(dtype_size(dtype)?)
             .ok_or_else(|| OrtError::Cuda("logits byte size overflow".into()))?;

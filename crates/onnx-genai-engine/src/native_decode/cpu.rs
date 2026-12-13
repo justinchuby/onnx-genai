@@ -1010,13 +1010,8 @@ fn block_offset(block: usize, capacity: usize, row_bytes: usize) -> usize {
 }
 
 /// Read the persistent CPU KV cache capacity override, falling back to
-/// [`DEFAULT_CPU_KV_MAX_LEN`]. Returns `Ok(None)` when the in-place path is
-/// disabled via `ONNX_GENAI_CPU_INPLACE_KV=0`.
-pub(crate) fn cpu_inplace_kv_max_len_from_env() -> anyhow::Result<Option<usize>> {
-    match std::env::var("ONNX_GENAI_CPU_INPLACE_KV") {
-        Ok(value) if matches!(value.trim(), "0" | "off" | "false" | "no") => return Ok(None),
-        _ => {}
-    }
+/// [`DEFAULT_CPU_KV_MAX_LEN`].
+pub(crate) fn cpu_inplace_kv_max_len_from_env() -> anyhow::Result<usize> {
     match std::env::var("ONNX_GENAI_CPU_KV_MAX_LEN") {
         Ok(value) => {
             let parsed = value.trim().parse::<usize>().with_context(|| {
@@ -1025,9 +1020,9 @@ pub(crate) fn cpu_inplace_kv_max_len_from_env() -> anyhow::Result<Option<usize>>
             if parsed == 0 {
                 bail!("ONNX_GENAI_CPU_KV_MAX_LEN must be greater than zero");
             }
-            Ok(Some(parsed))
+            Ok(parsed)
         }
-        Err(std::env::VarError::NotPresent) => Ok(Some(DEFAULT_CPU_KV_MAX_LEN)),
+        Err(std::env::VarError::NotPresent) => Ok(DEFAULT_CPU_KV_MAX_LEN),
         Err(error) => Err(error).context("read ONNX_GENAI_CPU_KV_MAX_LEN"),
     }
 }
