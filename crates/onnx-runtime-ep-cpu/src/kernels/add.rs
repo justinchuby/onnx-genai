@@ -199,13 +199,14 @@ fn add_vdsp_f32(inputs: &[TensorView], output: &mut TensorMut) -> Result<bool> {
     {
         return Ok(false);
     }
-    // Alias check: output must not overlap either input.
+    // Alias check: vDSP_vadd supports exact-start in-place (C == A or C == B);
+    // reject only partial overlaps.
     let output_start = output.data_ptr_mut::<u8>() as usize;
     let output_end = output_start.saturating_add(output.byte_size());
     if inputs.iter().any(|input| {
         let start = input.data_ptr::<u8>() as usize;
         let end = start.saturating_add(input.byte_size());
-        output_start < end && start < output_end
+        output_start < end && start < output_end && start != output_start
     }) {
         return Ok(false);
     }
@@ -633,21 +634,25 @@ mod tests {
         }
     }
 
-    /// The decline side of the same predicate: an interior unit axis is not a
-    /// right-aligned suffix, so the fast path must refuse it outright (and leave
-    /// the output untouched) rather than compute a wrong answer.
+    /// The decline side of the same predicate: a non-contiguous multi-gap
+    /// broadcast (`[2, 1, 3, 1]` against `[2, 4, 3, 5]`) is declined by the
+    /// dense fast path (leaving the output untouched) and handled by the
+    /// general broadcast walk.
     #[test]
     fn add_interior_broadcast_is_declined_by_the_dense_fast_path() {
-        let a = Owned::f32(&[2, 3], &[1., 2., 3., 4., 5., 6.]);
-        let b = Owned::f32(&[2, 1], &[10., 20.]);
-        let mut out = Owned::zeros_f32(&[2, 3]);
+        let a = Owned::f32(
+            &[2, 4, 3, 5],
+            &(0..120).map(|i| i as f32).collect::<Vec<_>>(),
+        );
+        let b = Owned::f32(&[2, 1, 3, 1], &[10., 20., 30., 40., 50., 60.]);
+        let mut out = Owned::zeros_f32(&[2, 4, 3, 5]);
         assert!(
             !crate::kernels::elementwise::add_dense_fast_path(
                 &[a.view(), b.view()],
                 &mut out.view_mut()
             ),
-            "interior-axis broadcast was accepted by the dense fast path"
+            "multi-gap broadcast was accepted by the dense fast path"
         );
-        assert_eq!(out.to_f32(), vec![0.; 6]);
+        assert_eq!(out.to_f32(), vec![0.; 120]);
     }
 }

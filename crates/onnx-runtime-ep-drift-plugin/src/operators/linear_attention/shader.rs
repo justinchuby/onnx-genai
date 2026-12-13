@@ -873,6 +873,154 @@ MAIN_FUNCTION($0) {{
             workgroup: Some([TILED_STATE_WORKGROUP, 1, 1]),
             source,
         });
+    } else if tiled_state
+        && sequence > 1
+        && window == 0
+        && !trajectory
+        && !flat_value
+        && activation.is_none()
+        && state_format.is_none()
+        && decay == 1
+        && beta != 0
+        && query_group == 1
+        && key_width % TILED_KEY_PARTS == 0
+        && key_width / TILED_KEY_PARTS <= 16
+        && slices >= TILED_VALUE_SLICES
+        && fused_gated_rms.is_none()
+        && fused_conv.is_none()
+    {
+        // Multi-token prefill tiled-state kernel: split key_width across 16
+        // lanes per value slice so each lane keeps `key_width / 16` (8) float4
+        // state entries in registers across the entire sequence with zero
+        // thread-local stack spill and 16x higher parallelism than the scalar
+        // `float4 state[key_width]` path.
+        let parts = TILED_KEY_PARTS;
+        let value_slices = 32 / parts;
+        let key_tiles = key_width / parts;
+        let tiles = (slices + value_slices - 1) / value_slices;
+        let group = TILED_STATE_WORKGROUP as i32;
+        let workgroups = (tiles + 3) / 4;
+        let reduce = |value: &str| {
+            (0..parts.ilog2())
+                .map(|bit| {
+                    let shift = value_slices << bit;
+                    format!("{value} += ucl::SubGroupShuffleDown({value}, {shift}u);\n")
+                })
+                .collect::<String>()
+        };
+        let retrieved_reduce = reduce("retrieved");
+        let readout_reduce = reduce("readout");
+        let beta_head_str = if beta == 2 { beta_head.as_str() } else { "0" };
+        let beta_read = read_gate("beta", beta_head_str, beta_storage);
+        let decay_read = read_gate("decay", &decay_head, decay_storage);
+        let factor_stmt = if gates.decay_softplus {
+            format!(
+                r#"
+    int decay_index = {decay_head};
+    float alpha = args.decay.Read(decay_index, token_row, 0).x + args.dt_bias.Read(decay_index, 0, 0).x;
+    float tail = exp(-abs(alpha));
+    float correction = tail < 0.0001f ? tail * (1.0f - 0.5f * tail) : log(1.0f + tail);
+    float log_decay = (max(alpha, 0.0f) + correction) * args.decay_multiplier.Read(decay_index, 0, 0).x;
+    float factor = exp(log_decay);"#
+            )
+        } else {
+            format!("    float factor = exp({decay_read});")
+        };
+        let beta_stmt = if gates.beta_sigmoid {
+            format!(
+                r#"
+    float raw_beta = {beta_read};
+    float beta_exp = exp(-abs(raw_beta));
+    float beta_rate = raw_beta >= 0.0f ? 1.0f / (1.0f + beta_exp) : beta_exp / (1.0f + beta_exp);"#
+            )
+        } else {
+            format!("    float beta_rate = {beta_read};")
+        };
+        let load_past = if past {
+            "state[tile] = (slice < slices) ? args.past.Read(dim, row, slice) : float4(0.0f);"
+        } else {
+            "state[tile] = float4(0.0f);"
+        };
+        let store_present = if present {
+            format!(
+                r#"
+  if (slice < {slices}) {{
+    #pragma unroll
+    for (int tile = 0; tile < {key_tiles}; ++tile) {{
+      int dim = part + tile * {parts};
+      float4 st_out = state[tile];
+      args.present.Write(st_out, dim, row, slice);
+    }}
+  }}"#
+            )
+        } else {
+            String::new()
+        };
+        let source = format!(
+            r#"
+MAIN_FUNCTION($0) {{
+  const int slices = {slices};
+  int lane = ucl::GetLocalId<0>() % 32;
+  int part = lane / {value_slices};
+  int value_lane = lane % {value_slices};
+  int slice = (ucl::GetGlobalId<0>() / 32) * {value_slices} + value_lane;
+  int row = ucl::GetGlobalId<1>();
+  int batch_index = row / {state_heads};
+  int head = row % {state_heads};
+  int key_head = head / {k_repeat};
+  int query_head = head / {query_repeat};
+  float4 state[{key_tiles}];
+  #pragma unroll
+  for (int tile = 0; tile < {key_tiles}; ++tile) {{
+    int dim = part + tile * {parts};
+    {load_past}
+  }}
+  for (int time = 0; time < {sequence}; ++time) {{
+    int token_row = batch_index * {sequence} + time;
+    {factor_stmt}
+    float k_val[{key_tiles}];
+    float4 retrieved = float4(0.0f);
+    #pragma unroll
+    for (int tile = 0; tile < {key_tiles}; ++tile) {{
+      int dim = part + tile * {parts};
+      float4 prior = state[tile] * factor;
+      state[tile] = prior;
+      float key = args.k.Read(key_head, token_row, dim / 4)[dim % 4];
+      k_val[tile] = key;
+      retrieved = fma(prior, float4(key), retrieved);
+    }}
+    {retrieved_reduce}
+    retrieved = simd_shuffle(retrieved, ushort(value_lane));
+    float4 readout = float4(0.0f);
+    if (slice < {slices}) {{
+      {beta_stmt}
+      float4 update = ({value_read} - retrieved) * beta_rate;
+      #pragma unroll
+      for (int tile = 0; tile < {key_tiles}; ++tile) {{
+        int dim = part + tile * {parts};
+        float query = args.q.Read(query_head, token_row, dim / 4)[dim % 4];
+        float4 next = fma(update, float4(k_val[tile]), state[tile]);
+        state[tile] = next;
+        readout = fma(next, float4(query), readout);
+      }}
+    }}
+    {readout_reduce}
+    if (part == 0 && slice < {slices}) {{
+      float4 result = readout * {scale:e}f;
+      args.dst.Write(result, head, token_row, slice);
+    }}
+  }}
+  {store_present}
+}}
+"#
+        );
+        return Ok(RecurrentProgram {
+            inputs,
+            outputs,
+            grid: [product(workgroups, group)?, rows, 1],
+            workgroup: Some([TILED_STATE_WORKGROUP, 1, 1]),
+            source,
+        });
     }
     if fused_gated_rms.is_some() || fused_conv.is_some() {
         return Err(error(

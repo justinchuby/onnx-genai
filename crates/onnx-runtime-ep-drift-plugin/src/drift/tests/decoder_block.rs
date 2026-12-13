@@ -8960,3 +8960,428 @@ fn metal_v5_swish_followed_by_mul_compiles_and_matches() -> anyhow::Result<()> {
     );
     Ok(())
 }
+
+#[test]
+#[ignore = "requires the primitive Drift Metal backend"]
+fn metal_v5_split_k_flash_decode_matches_reference() -> anyhow::Result<()> {
+    use onnx_runtime_ir::{DataType, Node, NodeId, static_shape};
+
+    let device = metal_device()?;
+    let (heads, kv_heads, keys, dim) = (4usize, 2usize, 512usize, 64usize);
+    let mut graph = ir();
+    graph.opset_imports.insert(String::new(), 23);
+    let q = graph.create_value(DataType::Float32, static_shape([1, heads, 1, dim]));
+    let k = graph.create_value(DataType::Float32, static_shape([1, kv_heads, keys, dim]));
+    let v = graph.create_value(DataType::Float32, static_shape([1, kv_heads, keys, dim]));
+    let mask_f32 = graph.create_value(DataType::Float32, static_shape([1, 1, 1, keys]));
+    let zero = graph.create_value(DataType::Float32, static_shape([1]));
+    graph.set_initializer(
+        zero,
+        onnx_runtime_ir::WeightRef::Inline(
+            onnx_runtime_ir::TensorData::from_raw(
+                DataType::Float32,
+                vec![1],
+                0.0f32.to_le_bytes().to_vec(),
+            )
+            .into(),
+        ),
+    );
+    let mask = graph.create_value(DataType::Bool, static_shape([1, 1, 1, keys]));
+    let out = graph.create_value(DataType::Float32, static_shape([1, heads, 1, dim]));
+    for id in [q, k, v, mask_f32] {
+        graph.add_input(id);
+    }
+    graph.insert_node(Node::new(
+        NodeId(0),
+        "Greater",
+        vec![Some(mask_f32), Some(zero)],
+        vec![mask],
+    ));
+    let node = Node::new(
+        NodeId(1),
+        "Attention",
+        vec![Some(q), Some(k), Some(v), Some(mask)],
+        vec![out],
+    );
+    graph.insert_node(node);
+    graph.add_output(out);
+
+    let executable = crate::drift::graph::compile(&device, &graph)?;
+    let scale = 1.0f32 / (dim as f32).sqrt();
+    let vq: Vec<f32> = (0..heads * dim)
+        .map(|i| ((i * 7 % 23) as f32 - 11.0) * 0.1)
+        .collect();
+    let vk: Vec<f32> = (0..kv_heads * keys * dim)
+        .map(|i| ((i * 11 % 29) as f32 - 14.0) * 0.08)
+        .collect();
+    let vv: Vec<f32> = (0..kv_heads * keys * dim)
+        .map(|i| ((i * 5 % 19) as f32 - 9.0) * 0.12)
+        .collect();
+    // Sparse mask touching multiple splits with gaps (empty 16-token tiles).
+    let mask_bools: Vec<bool> = (0..keys)
+        .map(|t| (t < 37) || (160..210).contains(&t) || (410..465).contains(&t))
+        .collect();
+    let mask_words: Vec<f32> = mask_bools
+        .iter()
+        .map(|&b| if b { 1.0 } else { 0.0 })
+        .collect();
+
+    let mut expected = vec![0.0f32; heads * dim];
+    let group = heads / kv_heads;
+    for h in 0..heads {
+        let kh = h / group;
+        let q_row = &vq[h * dim..(h + 1) * dim];
+        let mut scores = vec![f32::NEG_INFINITY; keys];
+        let mut max_s = f32::NEG_INFINITY;
+        for t in 0..keys {
+            if !mask_bools[t] {
+                continue;
+            }
+            let k_row = &vk[(kh * keys + t) * dim..(kh * keys + t + 1) * dim];
+            let s: f32 = q_row.iter().zip(k_row).map(|(&a, &b)| a * b).sum::<f32>() * scale;
+            scores[t] = s;
+            if s > max_s {
+                max_s = s;
+            }
+        }
+        let mut denom = 0.0f32;
+        let mut probs = vec![0.0f32; keys];
+        for t in 0..keys {
+            if mask_bools[t] {
+                let p = (scores[t] - max_s).exp();
+                probs[t] = p;
+                denom += p;
+            }
+        }
+        for d in 0..dim {
+            let mut acc = 0.0f32;
+            for t in 0..keys {
+                if probs[t] != 0.0 {
+                    acc += (probs[t] / denom) * vv[(kh * keys + t) * dim + d];
+                }
+            }
+            expected[h * dim + d] = acc;
+        }
+    }
+
+    let bq = shared(&device, &vq)?;
+    let bk = shared(&device, &vk)?;
+    let bv = shared(&device, &vv)?;
+    let bm = shared(&device, &mask_words)?;
+    let mut bo = device.allocate(heads * dim * 4, true)?;
+    device.execute(&[Dispatch {
+        executable: &executable,
+        inputs: &[
+            bq.span(0..vq.len() * 4)?,
+            bk.span(0..vk.len() * 4)?,
+            bv.span(0..vv.len() * 4)?,
+            bm.span(0..mask_words.len() * 4)?,
+        ],
+        outputs: &[bo.span(0..heads * dim * 4)?],
+    }])?;
+    assert!(
+        max_abs_difference(bo.host_bytes()?, &expected) < 1e-4,
+        "Split-K FlashDecoding output mismatch"
+    );
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires a built Drift v5 Metal backend"]
+fn metal_v5_q8_prefill_gemm_matches_reference() -> anyhow::Result<()> {
+    use onnx_runtime_ir::{
+        Attribute, DataType, Node, NodeId, RUNTIME_DOMAIN, dequantize_packed::Format,
+        packed_matmul::OP, static_shape,
+    };
+
+    let device = metal_device()?;
+    let depth = 128usize;
+    let blocks = depth / 32;
+    let cols = 40usize; // Non-multiple of 32 to cover tail masking in 32x32 simdgroup GEMM.
+
+    let mut weights_bytes = Vec::with_capacity(cols * blocks * 34);
+    let mut weights_f32 = vec![0.0f32; cols * depth];
+    for c in 0..cols {
+        for b in 0..blocks {
+            let scale = half::f16::from_f32(0.02 + ((c * 7 + b * 3) % 11) as f32 * 0.005);
+            weights_bytes.extend_from_slice(&scale.to_bits().to_le_bytes());
+            let scale_f = scale.to_f32();
+            for i in 0..32 {
+                let q = (((c * 13 + b * 17 + i * 5) % 21) as i8) - 10;
+                weights_bytes.push(q as u8);
+                weights_f32[c * depth + b * 32 + i] = q as f32 * scale_f;
+            }
+        }
+    }
+    let mut bw = device.allocate(weights_bytes.len(), true)?;
+    bw.host_bytes()?.copy_from_slice(&weights_bytes);
+
+    // Exercise both tile_m=8 (rows=16) and simdgroup_float8x8 32x32 with tail rows (rows=100).
+    for rows in [16usize, 100usize] {
+        let mut graph = ir();
+        graph.opset_imports.insert(RUNTIME_DOMAIN.into(), 1);
+        let x_id = graph.create_value(DataType::Float32, static_shape([1, rows, depth]));
+        let w_id = graph.create_value(DataType::Uint8, static_shape([weights_bytes.len()]));
+        let y_id = graph.create_value(DataType::Float32, static_shape([1, rows, cols]));
+        graph.add_input(x_id);
+        graph.add_input(w_id);
+        graph.add_output(y_id);
+        let mut node = Node::new(NodeId(0), OP, vec![Some(x_id), Some(w_id)], vec![y_id]);
+        node.domain = RUNTIME_DOMAIN.into();
+        node.version = Some(1);
+        node.attributes.insert(
+            "shape".into(),
+            Attribute::Ints(vec![cols as i64, depth as i64]),
+        );
+        node.attributes.insert(
+            "format".into(),
+            Attribute::String(Format::Q8_0.name().into()),
+        );
+        graph.insert_node(node);
+
+        let executable = crate::drift::graph::compile(&device, &graph)?;
+        let vx: Vec<f32> = (0..rows * depth)
+            .map(|i| (((i * 37) % 19) as f32 - 9.0) * 0.1)
+            .collect();
+        let mut expected = vec![0.0f32; rows * cols];
+        for r in 0..rows {
+            for c in 0..cols {
+                let mut acc = 0.0f32;
+                for k in 0..depth {
+                    acc += vx[r * depth + k] * weights_f32[c * depth + k];
+                }
+                expected[r * cols + c] = acc;
+            }
+        }
+        let bx = shared(&device, &vx)?;
+        let mut by = device.allocate(rows * cols * 4, true)?;
+        device.execute(&[Dispatch {
+            executable: &executable,
+            inputs: &[bx.span(0..vx.len() * 4)?, bw.span(0..weights_bytes.len())?],
+            outputs: &[by.span(0..rows * cols * 4)?],
+        }])?;
+        assert!(
+            max_abs_difference(by.host_bytes()?, &expected) < 1e-4,
+            "Q8_0 prefill GEMM mismatch for rows={rows}"
+        );
+    }
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires a built Drift v5 Metal backend"]
+fn metal_v5_linear_attention_prefill_tiled_matches_reference() -> anyhow::Result<()> {
+    use onnx_runtime_ir::{Attribute, DataType, Node, NodeId, static_shape};
+
+    let device = metal_device()?;
+    let (seq, heads, dk, dv) = (16usize, 4usize, 128usize, 128usize);
+    let scale = 1.0f32 / (dk as f32).sqrt();
+
+    let mut graph = ir();
+    graph.opset_imports.insert(String::new(), 23);
+    graph.opset_imports.insert("com.microsoft".into(), 1);
+    let q_id = graph.create_value(DataType::Float32, static_shape([1, seq, heads * dk]));
+    let k_id = graph.create_value(DataType::Float32, static_shape([1, seq, heads * dk]));
+    let v_id = graph.create_value(DataType::Float32, static_shape([1, seq, heads * dv]));
+    let past_id = graph.create_value(DataType::Float32, static_shape([1, heads, dk, dv]));
+    let decay_id = graph.create_value(DataType::Float32, static_shape([1, seq, heads]));
+    let beta_id = graph.create_value(DataType::Float32, static_shape([1, seq, heads]));
+    let out_id = graph.create_value(DataType::Float32, static_shape([1, seq, heads * dv]));
+    let present_id = graph.create_value(DataType::Float32, static_shape([1, heads, dk, dv]));
+    for id in [q_id, k_id, v_id, past_id, decay_id, beta_id] {
+        graph.add_input(id);
+    }
+    graph.add_output(out_id);
+    graph.add_output(present_id);
+    let mut la = Node::new(
+        NodeId(0),
+        "LinearAttention",
+        vec![
+            Some(q_id),
+            Some(k_id),
+            Some(v_id),
+            Some(past_id),
+            Some(decay_id),
+            Some(beta_id),
+        ],
+        vec![out_id, present_id],
+    );
+    la.domain = "com.microsoft".into();
+    la.version = Some(1);
+    la.attributes
+        .insert("q_num_heads".into(), Attribute::Int(heads as i64));
+    la.attributes
+        .insert("kv_num_heads".into(), Attribute::Int(heads as i64));
+    la.attributes.insert(
+        "update_rule".into(),
+        Attribute::String("gated_delta".into()),
+    );
+    la.attributes
+        .insert("scale".into(), Attribute::Float(scale));
+    graph.insert_node(la);
+
+    let executable = crate::drift::graph::compile(&device, &graph)?;
+    let vq: Vec<f32> = (0..seq * heads * dk)
+        .map(|i| (((i * 17) % 13) as f32 - 6.0) * 0.04)
+        .collect();
+    let vk: Vec<f32> = (0..seq * heads * dk)
+        .map(|i| (((i * 23) % 11) as f32 - 5.0) * 0.04)
+        .collect();
+    let vv: Vec<f32> = (0..seq * heads * dv)
+        .map(|i| (((i * 29) % 15) as f32 - 7.0) * 0.05)
+        .collect();
+    let vpast: Vec<f32> = (0..heads * dk * dv)
+        .map(|i| (((i * 31) % 9) as f32 - 4.0) * 0.02)
+        .collect();
+    let vdecay: Vec<f32> = (0..seq * heads)
+        .map(|i| -0.05 - ((i * 7) % 5) as f32 * 0.03)
+        .collect();
+    let vbeta: Vec<f32> = (0..seq * heads)
+        .map(|i| 0.1 + ((i * 11) % 7) as f32 * 0.05)
+        .collect();
+
+    let mut expected_state = vpast.clone();
+    let mut expected_out = vec![0.0f32; seq * heads * dv];
+    for t in 0..seq {
+        for h in 0..heads {
+            let factor = vdecay[t * heads + h].exp();
+            let beta = vbeta[t * heads + h];
+            let st_base = h * dk * dv;
+            let mut retrieved = vec![0.0f32; dv];
+            for d in 0..dk {
+                let k = vk[(t * heads + h) * dk + d];
+                for j in 0..dv {
+                    let s = expected_state[st_base + d * dv + j] * factor;
+                    expected_state[st_base + d * dv + j] = s;
+                    retrieved[j] += s * k;
+                }
+            }
+            let mut update = vec![0.0f32; dv];
+            for j in 0..dv {
+                update[j] = (vv[(t * heads + h) * dv + j] - retrieved[j]) * beta;
+            }
+            for d in 0..dk {
+                let k = vk[(t * heads + h) * dk + d];
+                let q = vq[(t * heads + h) * dk + d];
+                for j in 0..dv {
+                    let s = expected_state[st_base + d * dv + j] + update[j] * k;
+                    expected_state[st_base + d * dv + j] = s;
+                    expected_out[(t * heads + h) * dv + j] += s * q;
+                }
+            }
+            for j in 0..dv {
+                expected_out[(t * heads + h) * dv + j] *= scale;
+            }
+        }
+    }
+
+    let bq = shared(&device, &vq)?;
+    let bk = shared(&device, &vk)?;
+    let bv = shared(&device, &vv)?;
+    let bp = shared(&device, &vpast)?;
+    let bd = shared(&device, &vdecay)?;
+    let bb = shared(&device, &vbeta)?;
+    let mut bo = device.allocate(expected_out.len() * 4, true)?;
+    let mut bpres = device.allocate(expected_state.len() * 4, true)?;
+    device.execute(&[Dispatch {
+        executable: &executable,
+        inputs: &[
+            bq.span(0..vq.len() * 4)?,
+            bk.span(0..vk.len() * 4)?,
+            bv.span(0..vv.len() * 4)?,
+            bp.span(0..vpast.len() * 4)?,
+            bd.span(0..vdecay.len() * 4)?,
+            bb.span(0..vbeta.len() * 4)?,
+        ],
+        outputs: &[
+            bo.span(0..expected_out.len() * 4)?,
+            bpres.span(0..expected_state.len() * 4)?,
+        ],
+    }])?;
+    assert!(
+        max_abs_difference(bo.host_bytes()?, &expected_out) < 1e-4,
+        "Tiled LinearAttention prefill output mismatch"
+    );
+    assert!(
+        max_abs_difference(bpres.host_bytes()?, &expected_state) < 1e-4,
+        "Tiled LinearAttention prefill present state mismatch"
+    );
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires a built Drift v5 Metal backend"]
+fn metal_v5_topk_rolling_large_channels_matches_reference() -> anyhow::Result<()> {
+    use onnx_runtime_ir::{Attribute, DataType, Node, NodeId, TensorData, WeightRef, static_shape};
+
+    let device = metal_device()?;
+    for (channels, k, masked_from) in [(4096usize, 512usize, 2600usize), (8192, 1024, 4100)] {
+        let mut graph = ir();
+        graph.opset_imports.insert(String::new(), 23);
+        let src_id = graph.create_value(DataType::Float32, static_shape([1, 1, channels]));
+        let k_id = graph.create_value(DataType::Int64, static_shape([1]));
+        graph.set_initializer(
+            k_id,
+            WeightRef::Inline(
+                TensorData::from_raw(DataType::Int64, vec![1], (k as i64).to_le_bytes().to_vec())
+                    .into(),
+            ),
+        );
+        let val_id = graph.create_value(DataType::Float32, static_shape([1, 1, k]));
+        let idx_id = graph.create_value(DataType::Int64, static_shape([1, 1, k]));
+        graph.add_input(src_id);
+        graph.add_output(val_id);
+        graph.add_output(idx_id);
+        let mut topk = Node::new(
+            NodeId(0),
+            "TopK",
+            vec![Some(src_id), Some(k_id)],
+            vec![val_id, idx_id],
+        );
+        topk.attributes.insert("axis".into(), Attribute::Int(-1));
+        topk.attributes.insert("largest".into(), Attribute::Int(1));
+        topk.attributes.insert("sorted".into(), Attribute::Int(1));
+        graph.insert_node(topk);
+
+        let executable = crate::drift::graph::compile(&device, &graph)?;
+        // Include exact ties and a masked -inf suffix to exercise tie-breaking
+        // and multi-chunk bitonic rolling merges.
+        let scores: Vec<f32> = (0..channels)
+            .map(|i| {
+                if i >= masked_from {
+                    f32::NEG_INFINITY
+                } else {
+                    (((i * 97 + 13) % 251) as f32 - 125.0) * 0.25
+                }
+            })
+            .collect();
+        let mut order: Vec<usize> = (0..channels).collect();
+        order.sort_by(|&a, &b| scores[b].total_cmp(&scores[a]).then_with(|| a.cmp(&b)));
+        let expected_vals: Vec<f32> = order[..k].iter().map(|&i| scores[i]).collect();
+        let expected_idx: Vec<i64> = order[..k].iter().map(|&i| i as i64).collect();
+
+        let bsrc = shared(&device, &scores)?;
+        let mut bval = device.allocate(k * 4, true)?;
+        let mut bidx = device.allocate(k * 8, true)?;
+        device.execute(&[Dispatch {
+            executable: &executable,
+            inputs: &[bsrc.span(0..scores.len() * 4)?],
+            outputs: &[bval.span(0..k * 4)?, bidx.span(0..k * 8)?],
+        }])?;
+        assert_eq!(
+            max_abs_difference(bval.host_bytes()?, &expected_vals),
+            0.0,
+            "rolling TopK values mismatch for channels={channels}, k={k}"
+        );
+        let got_idx: Vec<i64> = bidx
+            .host_bytes()?
+            .chunks_exact(8)
+            .map(|b| i64::from_le_bytes(b.try_into().unwrap()))
+            .collect();
+        assert_eq!(
+            got_idx, expected_idx,
+            "rolling TopK indices mismatch for channels={channels}, k={k}"
+        );
+    }
+    Ok(())
+}

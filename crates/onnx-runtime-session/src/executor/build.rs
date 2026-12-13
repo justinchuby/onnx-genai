@@ -2014,6 +2014,9 @@ impl Executor {
             decode_view_plan_disabled: false,
             compute_in_place_enabled: compute_in_place_env_enabled(),
             release_dead_values_enabled: false,
+            streaming_transient_run: false,
+            streaming_view_refcounts: FastMap::default(),
+            streaming_dead_view_roots: FastSet::default(),
             compute_in_place_alias_count: 0,
             scan_inline_single_trip_enabled: scan_inline_single_trip_env_enabled(),
             scan_inline_single_trip_count: 0,
@@ -3362,6 +3365,36 @@ impl Executor {
         excluded: &[ValueId],
     ) -> Result<()> {
         self.size_buffers_filtered(resolved, |vid| excluded.contains(&vid))
+    }
+
+    pub(super) fn size_boundary_buffers(
+        &mut self,
+        resolved: &FastMap<ValueId, Vec<usize>>,
+        external: &ExternalBindings<'_>,
+    ) -> Result<()> {
+        for index in 0..self.buffer_candidate_ids.len() {
+            let vid = self.buffer_candidate_ids[index];
+            if external.inputs.contains_key(&vid) || external.outputs.contains_key(&vid) {
+                continue;
+            }
+            if !self.graph_output_set.contains(&vid)
+                && self
+                    .graph
+                    .try_value(vid)
+                    .is_some_and(|value| value.producer.is_some())
+            {
+                continue;
+            }
+            let dtype = self.value_dtypes[&vid];
+            if dtype == DataType::String {
+                continue;
+            }
+            let Some(dims) = resolved.get(&vid) else {
+                continue;
+            };
+            self.ensure_buffer(vid, dtype, dims)?;
+        }
+        Ok(())
     }
 
     pub(super) fn size_buffers_filtered(

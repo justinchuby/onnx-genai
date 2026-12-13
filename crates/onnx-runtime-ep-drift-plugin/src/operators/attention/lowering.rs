@@ -1150,6 +1150,348 @@ MAIN_FUNCTION($0) {{
     Ok(outputs[0].clone())
 }
 
+/// 2-dispatch Split-K FlashDecoding with online softmax for long-context
+/// single-query attention (`keys > 256`). Uses O(1) threadgroup SRAM
+/// regardless of context length and fans out across `(heads * splits)`
+/// workgroups to saturate wide GPUs while skipping masked 16-token tiles.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn score_softmax_value_decode_split_k(
+    builder: &mut crate::drift::builder::Builder,
+    query: crate::drift::builder::Value,
+    key: crate::drift::builder::Value,
+    mask: crate::drift::builder::Value,
+    scale: f32,
+    mask_limit: Option<crate::drift::builder::Value>,
+    flat_key: Option<([i32; 4], super::FlatCache)>,
+    value: crate::drift::builder::Value,
+    flat_value: Option<([i32; 4], super::FlatCache)>,
+) -> Result<crate::drift::builder::Value> {
+    use crate::drift::builder::{Scalar, Tensor};
+    let [b, heads, q, depth] = query.shape();
+    let stored_query = query.storage_view()?;
+    let width_major_query = b == 1 && q == 1 && stored_query.shape() == [1, 1, heads, depth];
+    let query_port = if width_major_query {
+        stored_query
+    } else {
+        query
+    };
+    let read_query = if width_major_query {
+        "args.query.Read(y, 0, d, 0)"
+    } else {
+        "args.query.Read(0, y, d, 0)"
+    };
+    let [_, kh, keys, width] = flat_value.map_or_else(|| value.shape(), |(shape, _)| shape);
+    let root_scale = literal(scale.sqrt());
+    let negative_infinity = literal(f32::NEG_INFINITY);
+    let read_key = flat_key.map_or_else(
+        || "args.key.Read(token, value_head, d, 0)".to_owned(),
+        |(_, storage)| {
+            flat_cache_read(
+                "key",
+                &format!("value_head * {keys} + token"),
+                "d",
+                depth,
+                storage,
+            )
+        },
+    );
+    let read_value = flat_value.map_or_else(
+        || "args.values.Read(token, value_head, vl, 0)".to_owned(),
+        |(_, storage)| {
+            flat_cache_read(
+                "values",
+                &format!("value_head * {keys} + token"),
+                "vl",
+                width,
+                storage,
+            )
+        },
+    );
+    let head_group = heads / kh;
+    let d_slices = (depth / 4) as usize;
+    let v_slices = (width / 4) as usize;
+    let v_group_size = ((v_slices + 31) / 32) * 32;
+    let wg_threads = if v_group_size <= 64 && builder.supports_x_workgroup(128)? {
+        128usize
+    } else {
+        v_group_size
+    };
+    let v_groups = wg_threads / v_group_size;
+    let num_sg = wg_threads / 32;
+    let blocks = (keys / 4) as usize;
+    let splits: usize = if keys >= 2048 {
+        16
+    } else if keys >= 1024 {
+        8
+    } else {
+        4
+    };
+    let use_q_sh = d_slices <= 128;
+    let q_sh_decl = if use_q_sh {
+        format!("  threadgroup float4 q_sh[{d_slices}];\n")
+    } else {
+        String::new()
+    };
+    let q_sh_load = if use_q_sh {
+        format!(
+            "  for (int d = slice; d < {d_slices}; d += {wg_threads}) {{\n    q_sh[d] = {read_query} * {root_scale};\n  }}\n  ucl::SyncThreads<WorkGroup, Local>();\n"
+        )
+    } else {
+        String::new()
+    };
+    let load_q = if use_q_sh {
+        "q_sh[d]".to_owned()
+    } else {
+        format!("({read_query} * {root_scale})")
+    };
+    let active_expr = if mask_limit.is_some() {
+        format!("min(args.limit.Read(0, 0, 0, 0).x, {blocks})")
+    } else {
+        blocks.to_string()
+    };
+    let v_merge_decl = if v_groups > 1 {
+        format!("  threadgroup float4 v_merge[{v_slices}];\n")
+    } else {
+        String::new()
+    };
+    let v_merge_code = if v_groups == 2 {
+        format!(
+            r#"
+  if (vg == 1 && vl < {v_slices}) v_merge[vl] = acc;
+  ucl::SyncThreads<WorkGroup, Local>();
+  if (vg == 0 && vl < {v_slices}) {{
+    float4 merged = acc + v_merge[vl];
+    args.partial_out.Write(merged, split_id, y, vl, 0);
+  }}"#
+        )
+    } else if v_groups > 2 {
+        format!(
+            r#"
+  for (int g = 1; g < {v_groups}; ++g) {{
+    if (vg == g && vl < {v_slices}) v_merge[vl] = acc;
+    ucl::SyncThreads<WorkGroup, Local>();
+    if (vg == 0 && vl < {v_slices}) acc += v_merge[vl];
+    ucl::SyncThreads<WorkGroup, Local>();
+  }}
+  if (vg == 0 && vl < {v_slices}) {{
+    args.partial_out.Write(acc, split_id, y, vl, 0);
+  }}"#
+        )
+    } else {
+        format!(
+            r#"
+  if (vl < {v_slices}) {{
+    args.partial_out.Write(acc, split_id, y, vl, 0);
+  }}"#
+        )
+    };
+
+    let split_source = format!(
+        r#"
+MAIN_FUNCTION($0) {{
+{q_sh_decl}{v_merge_decl}  threadgroup float tile_scores[16];
+  int y = ucl::GetGlobalId<1>();
+  int split_id = ucl::GetGroupId<0>();
+  int slice = ucl::GetLocalId<0>();
+  int sg = slice >> 5;
+  int lane = slice & 31;
+  int vg = slice / {v_group_size};
+  int vl = slice % {v_group_size};
+  int value_head = y / {head_group};
+
+  int active_blocks = {active_expr};
+  int blocks_per_split = (active_blocks + {splits} - 1) / {splits};
+  int b_start = split_id * blocks_per_split;
+  int b_end = min(b_start + blocks_per_split, active_blocks);
+  int t_start = b_start * 4;
+  int t_end = b_end * 4;
+
+  if (t_start >= t_end) {{
+    if (vg == 0 && vl < {v_slices}) {{
+      float4 zero_v = ucl::Init<float4>(0.0f);
+      args.partial_out.Write(zero_v, split_id, y, vl, 0);
+    }}
+    if (slice == 0) {{
+      float4 empty_ml = float4({negative_infinity}, 0.0f, 0.0f, 0.0f);
+      args.partial_ml.Write(empty_ml, split_id, y, 0, 0);
+    }}
+    return;
+  }}
+
+{q_sh_load}  float4 acc = ucl::Init<float4>(0.0f);
+  float m_cur = {negative_infinity};
+  float l_cur = 0.0f;
+  int any_cur = 0;
+  int has_nan = 0;
+  float nan_val = 0.0f;
+
+  for (int t0 = t_start; t0 < t_end; t0 += 16) {{
+    int tile_len = min(16, t_end - t0);
+    for (int ti = sg; ti < tile_len; ti += {num_sg}) {{
+      int token = t0 + ti;
+      int4 visible = args.mask.Read(0, 0, token >> 2, 0);
+      if (visible[token & 3] != 0) {{
+        float partial = 0.0f;
+        for (int d = lane; d < {d_slices}; d += 32) {{
+          float4 qv = {load_q};
+          float4 kv = {read_key} * {root_scale};
+          partial += dot(qv, kv);
+        }}
+        float sc = ucl::SubGroupReduceAdd(partial);
+        if (lane == 0) tile_scores[ti] = sc;
+      }} else {{
+        if (lane == 0) tile_scores[ti] = {negative_infinity};
+      }}
+    }}
+    ucl::SyncThreads<WorkGroup, Local>();
+
+    float m_tile = {negative_infinity};
+    int tile_any = 0;
+    for (int ti = 0; ti < tile_len; ++ti) {{
+      float sc = tile_scores[ti];
+      uint bits = ucl::Reinterpret<float, uint>(sc);
+      if ((bits & 0x7fffffffu) > 0x7f800000u) {{
+        has_nan = 1;
+        nan_val = sc;
+        break;
+      }}
+      if (bits != 0xff800000u) {{
+        if (!tile_any || sc > m_tile) m_tile = sc;
+        tile_any = 1;
+      }}
+    }}
+    if (has_nan != 0) break;
+    if (tile_any != 0) {{
+      float m_new = any_cur != 0 ? max(m_cur, m_tile) : m_tile;
+      bool m_new_inf = ucl::Reinterpret<float, uint>(m_new) == 0x7f800000u;
+      float scale_old = any_cur == 0 ? 0.0f : (m_new_inf ? (m_cur == m_new ? 1.0f : 0.0f) : exp(m_cur - m_new));
+      acc *= scale_old;
+      float tile_sum = 0.0f;
+      for (int ti = 0; ti < tile_len; ++ti) {{
+        float sc = tile_scores[ti];
+        uint bits = ucl::Reinterpret<float, uint>(sc);
+        if (bits != 0xff800000u) {{
+          tile_sum += m_new_inf ? (sc == m_new ? 1.0f : 0.0f) : exp(sc - m_new);
+        }}
+      }}
+      if (vl < {v_slices}) {{
+        for (int ti = vg; ti < tile_len; ti += {v_groups}) {{
+          float sc = tile_scores[ti];
+          uint bits = ucl::Reinterpret<float, uint>(sc);
+          if (bits != 0xff800000u) {{
+            float w = m_new_inf ? (sc == m_new ? 1.0f : 0.0f) : exp(sc - m_new);
+            if (w != 0.0f) {{
+              int token = t0 + ti;
+              acc = fma(float4(w), {read_value}, acc);
+            }}
+          }}
+        }}
+      }}
+      l_cur = l_cur * scale_old + tile_sum;
+      m_cur = m_new;
+      any_cur = 1;
+    }}
+    ucl::SyncThreads<WorkGroup, Local>();
+  }}
+{v_merge_code}
+  if (slice == 0) {{
+    float4 ml = float4(m_cur, l_cur, has_nan != 0 ? nan_val : (any_cur != 0 ? 1.0f : 0.0f), has_nan != 0 ? 1.0f : 0.0f);
+    args.partial_ml.Write(ml, split_id, y, 0, 0);
+  }}
+}}
+"#
+    );
+
+    let partial_out_desc = Tensor::new([1, heads, splits as i32, width], Scalar::F32)?;
+    let partial_ml_desc = Tensor::new([1, heads, splits as i32, 4], Scalar::F32)?;
+    let mut split_inputs = vec![
+        (c"query", &query_port),
+        (c"key", &key),
+        (c"mask", &mask),
+        (c"values", &value),
+    ];
+    if let Some(limit) = &mask_limit {
+        split_inputs.push((c"limit", limit));
+    }
+    let split_outputs = unsafe {
+        builder.shader(
+            &split_source,
+            &split_inputs,
+            &[
+                (c"partial_out", partial_out_desc),
+                (c"partial_ml", partial_ml_desc),
+            ],
+            Some([(wg_threads * splits) as u32, heads as u32, 1]),
+            Some([wg_threads as u32, 1, 1]),
+        )?
+    };
+    let partial_out = &split_outputs[0];
+    let partial_ml = &split_outputs[1];
+
+    let reduce_source = format!(
+        r#"
+MAIN_FUNCTION($0) {{
+  int vl = ucl::GetLocalId<0>();
+  int y = ucl::GetGlobalId<1>();
+  if (vl >= {v_slices}) return;
+
+  float m_global = {negative_infinity};
+  int any_valid = 0;
+  int any_nan = 0;
+  float nan_val = 0.0f;
+  for (int sp = 0; sp < {splits}; ++sp) {{
+    float4 ml = args.partial_ml.Read(sp, y, 0, 0);
+    if (ml.w != 0.0f) {{
+      any_nan = 1;
+      nan_val = ml.z;
+      break;
+    }}
+    if (ml.z != 0.0f) {{
+      if (!any_valid || ml.x > m_global) m_global = ml.x;
+      any_valid = 1;
+    }}
+  }}
+  if (any_nan != 0) {{
+    float4 nan_out = float4(nan_val);
+    args.output.Write(nan_out, 0, y, vl, 0);
+    return;
+  }}
+  if (any_valid == 0) {{
+    float4 zero_out = ucl::Init<float4>(0.0f);
+    args.output.Write(zero_out, 0, y, vl, 0);
+    return;
+  }}
+  bool m_inf = ucl::Reinterpret<float, uint>(m_global) == 0x7f800000u;
+  float l_tot = 0.0f;
+  float4 sum = ucl::Init<float4>(0.0f);
+  for (int sp = 0; sp < {splits}; ++sp) {{
+    float4 ml = args.partial_ml.Read(sp, y, 0, 0);
+    if (ml.z != 0.0f) {{
+      float sc = m_inf ? (ml.x == m_global ? 1.0f : 0.0f) : exp(ml.x - m_global);
+      l_tot += ml.y * sc;
+      if (sc != 0.0f) {{
+        sum = fma(float4(sc), args.partial_out.Read(sp, y, vl, 0), sum);
+      }}
+    }}
+  }}
+  float4 out = l_tot > 0.0f ? (sum / l_tot) : ucl::Init<float4>(0.0f);
+  args.output.Write(out, 0, y, vl, 0);
+}}
+"#
+    );
+    let output = Tensor::new([b, heads, q, width], Scalar::F32)?;
+    let reduced = unsafe {
+        builder.shader(
+            &reduce_source,
+            &[(c"partial_out", partial_out), (c"partial_ml", partial_ml)],
+            &[(c"output", output)],
+            Some([v_group_size as u32, heads as u32, 1]),
+            Some([v_group_size as u32, 1, 1]),
+        )?
+    };
+    Ok(reduced[0].clone())
+}
+
 pub(crate) fn values<B: AttentionBuilder>(
     builder: &mut B,
     probabilities: B::Port,
