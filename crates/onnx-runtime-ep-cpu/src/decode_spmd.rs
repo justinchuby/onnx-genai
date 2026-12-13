@@ -553,21 +553,6 @@ const DISPATCHER_SPIN_BEFORE_YIELD: u32 = 1 << 12;
 /// latency a park pays to replace it.
 const DEFAULT_DISPATCHER_YIELDS_BEFORE_PARK: u32 = 128;
 
-/// Env override for [`DEFAULT_DISPATCHER_YIELDS_BEFORE_PARK`]. `0` parks as soon
-/// as the spin budget is exhausted; a very large value restores the historical
-/// never-park behaviour. Latched once per process, like the blocktime.
-const DISPATCHER_YIELDS_ENV: &str = "ONNX_GENAI_CPU_DECODE_DISPATCHER_YIELDS";
-
-fn dispatcher_yields_before_park() -> u32 {
-    static V: OnceLock<u32> = OnceLock::new();
-    *V.get_or_init(|| {
-        std::env::var(DISPATCHER_YIELDS_ENV)
-            .ok()
-            .and_then(|raw| raw.trim().parse::<u32>().ok())
-            .unwrap_or(DEFAULT_DISPATCHER_YIELDS_BEFORE_PARK)
-    })
-}
-
 const DEFAULT_STEAL_TILES_PER_WORKER_NATIVE: usize = 4;
 /// Minimum output columns in one dynamic tile. Keeps native/KAI GEMV calls
 /// coarse enough that the extra atomic `fetch_add` scheduling is amortized.
@@ -999,7 +984,7 @@ impl SharedState {
     /// `completion_sense` until the last worker retires the op. The yield budget
     /// is [`dispatcher_yields_before_park`].
     fn wait(&self) {
-        self.wait_with_yield_budget(dispatcher_yields_before_park());
+        self.wait_with_yield_budget(DEFAULT_DISPATCHER_YIELDS_BEFORE_PARK);
     }
 
     fn wait_with_yield_budget(&self, yield_budget: u32) {
@@ -1931,14 +1916,10 @@ fn decode_schedule_with_allowed(node_count: usize, allowed: Option<&[usize]>) ->
     )
 }
 
-fn steal_tiles_per_worker_override() -> Option<usize> {
-    static TILES: OnceLock<Option<usize>> = OnceLock::new();
-    *TILES.get_or_init(|| {
-        std::env::var("ONNX_GENAI_CPU_DECODE_STEAL_TILES_PER_WORKER")
-            .ok()
-            .and_then(|value| value.trim().parse::<usize>().ok())
-            .filter(|&value| value > 0)
-    })
+#[cfg(test)]
+thread_local! {
+    static TEST_STEAL_TILES_PER_WORKER: std::cell::Cell<Option<usize>> =
+        const { std::cell::Cell::new(None) };
 }
 
 impl SpmdDecodePools {
@@ -3142,9 +3123,11 @@ impl SpmdDecodePools {
     }
 
     fn work_stealing_segments_aligned(&self, n: usize, align: usize) -> Vec<(usize, usize)> {
-        let tiles_per_worker = steal_tiles_per_worker_override()
-            .unwrap_or_else(|| self.default_steal_tiles_per_worker());
-        self.work_stealing_segments_with_tiles(n, align, tiles_per_worker)
+        #[cfg(test)]
+        if let Some(forced) = TEST_STEAL_TILES_PER_WORKER.with(std::cell::Cell::get) {
+            return self.work_stealing_segments_with_tiles(n, align, forced);
+        }
+        self.work_stealing_segments_with_tiles(n, align, self.default_steal_tiles_per_worker())
     }
 
     /// The tile table for `tiles_per_worker` tiles per lane.
@@ -3805,8 +3788,7 @@ pub fn decode_schedule_label() -> String {
     if !pool.uses_work_stealing() {
         return "fixed".to_string();
     }
-    let tiles =
-        steal_tiles_per_worker_override().unwrap_or_else(|| pool.default_steal_tiles_per_worker());
+    let tiles = pool.default_steal_tiles_per_worker();
     format!("steal-native:{tiles}")
 }
 
@@ -5408,32 +5390,15 @@ pub(crate) fn auto_record_sample(path: AutoPath, elapsed: Duration) {
 #[cfg(test)]
 mod tests {
     #[test]
-    #[cfg_attr(miri, ignore = "requires a fresh process for the tile environment")]
     fn scratch_capacity_stays_worker_bounded_with_many_stealable_tiles() {
-        let result = std::process::Command::new(std::env::current_exe().unwrap())
-            .args([
-                "--exact",
-                "decode_spmd::tests::scratch_many_tiles_child",
-                "--ignored",
-                "--test-threads=1",
-            ])
-            .env("NXRT_SCRATCH_TILES_CHILD", "1")
-            .env("ONNX_GENAI_CPU_DECODE_STEAL_TILES_PER_WORKER", "64")
-            .output()
-            .unwrap();
-        assert!(
-            result.status.success(),
-            "{}{}",
-            String::from_utf8_lossy(&result.stdout),
-            String::from_utf8_lossy(&result.stderr)
-        );
-        assert!(String::from_utf8_lossy(&result.stdout).contains("1 passed"));
-    }
-
-    #[test]
-    #[ignore = "launched by the many-tile capacity test"]
-    fn scratch_many_tiles_child() {
-        assert!(std::env::var_os("NXRT_SCRATCH_TILES_CHILD").is_some());
+        struct Reset;
+        impl Drop for Reset {
+            fn drop(&mut self) {
+                TEST_STEAL_TILES_PER_WORKER.with(|c| c.set(None));
+            }
+        }
+        TEST_STEAL_TILES_PER_WORKER.with(|c| c.set(Some(64)));
+        let _reset = Reset;
         let pool = single_group_pool_with_schedule(4, DecodeSchedule::Steal);
         let tiles = pool.work_stealing_segments_aligned(4099, 1);
         assert!(tiles.len() > pool.total_workers() * 4);
