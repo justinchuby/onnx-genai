@@ -1878,6 +1878,7 @@ impl Executor {
                     && !optional_values.contains_key(vid)
             })
             .collect();
+        let graph_output_set: FastSet<ValueId> = graph.outputs.iter().copied().collect();
         let mut immutable_mmap_provenance = FastMap::default();
         for (&vid, weight) in &graph.initializers {
             if is_immutable_initializer(&graph, vid)
@@ -1994,6 +1995,7 @@ impl Executor {
             scratch_external_bindings: ExternalBindings::default(),
             scratch_resolved_shapes: FastMap::default(),
             buffer_candidate_ids,
+            graph_output_set,
             immutable_mmap_provenance,
             decode_memo_enabled: decode_memo_env_enabled(),
             decode_memo_verify: cfg!(debug_assertions) || decode_memo_verify_env_enabled(),

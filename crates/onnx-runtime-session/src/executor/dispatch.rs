@@ -1201,8 +1201,8 @@ impl Executor {
                 inplace_dead_inputs
                     .iter()
                     .enumerate()
-                    .find_map(|(index, dead)| {
-                        if !*dead {
+                    .find_map(|(index, &dead)| {
+                        if !dead || !kernel.can_run_in_place(index) {
                             return None;
                         }
                         let vid = inputs[index]?;
@@ -1210,7 +1210,6 @@ impl Executor {
                         (info.byte_offset == 0
                             && info.dtype == output_dtypes[0]
                             && info.shape.as_slice() == output_shapes[0].as_slice()
-                            && kernel.can_run_in_place(index)
                             && onnx_runtime_ir::is_contiguous(&info.shape, &info.strides)
                             && (external.inputs.is_empty() || !external.inputs.contains_key(&vid))
                             && (external.outputs.is_empty() || !external.outputs.contains_key(&vid))
@@ -1220,7 +1219,7 @@ impl Executor {
                                 || !ctx.shared_buffers.contains_key(&vid))
                             && (self.seq_elem_values.is_empty()
                                 || !self.seq_elem_values.contains_key(&vid))
-                            && !ctx.graph.outputs.contains(&vid)
+                            && !self.graph_output_set.contains(&vid)
                             // A borrowed buffer aliases the caller's own input
                             // tensor for this run (`prepare_run_buffers`). Running
                             // in place would write through it, mutating memory

@@ -850,7 +850,7 @@ impl Executor {
                 // A graph output's buffer can be *moved* out to the caller
                 // (`try_move_host_output`), which would hand back — and later
                 // free — memory this executor does not own.
-                && !self.graph.outputs.contains(&vid)
+                && !self.graph_output_set.contains(&vid)
                 // Activation-memory planning can alias another value's storage
                 // onto this one, and that other value is written.
                 && !self.shared_buffers.contains_key(&vid)

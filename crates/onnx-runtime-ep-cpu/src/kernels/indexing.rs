@@ -372,6 +372,10 @@ fn scatter_unsupported_reason(
 }
 
 impl Kernel for ScatterNDKernel {
+    fn uses_workspace(&self) -> bool {
+        false
+    }
+
     fn execute(&self, inputs: &[TensorView], outputs: &mut [TensorMut]) -> Result<()> {
         check_arity("ScatterND", inputs, outputs, 3, 3, 1)?;
         dispatch_arith!(inputs[0].dtype, "ScatterND", T => {
@@ -403,6 +407,10 @@ impl KernelFactory for ScatterElementsFactory {
     }
 }
 impl Kernel for ScatterElementsKernel {
+    fn uses_workspace(&self) -> bool {
+        false
+    }
+
     fn execute(&self, inputs: &[TensorView], outputs: &mut [TensorMut]) -> Result<()> {
         check_arity("ScatterElements", inputs, outputs, 3, 3, 1)?;
         dispatch_arith!(inputs[0].dtype, "ScatterElements", T => {

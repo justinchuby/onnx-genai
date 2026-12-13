@@ -672,6 +672,9 @@ pub(crate) struct Executor {
     /// Non-immutable-initializer, non-container value traversal order prepared
     /// once with the executor for per-run buffer sizing.
     pub(super) buffer_candidate_ids: Vec<ValueId>,
+    /// O(1) membership set for `graph.outputs` (avoids O(outputs) linear scans
+    /// in per-node in-place aliasing and input borrowing checks).
+    pub(super) graph_output_set: FastSet<ValueId>,
     /// Precomputed `(original_ptr, original_len, ExternalMmapRegion)` for
     /// immutable external-mmap initializers so hot-path input binding verifies
     /// borrowed provenance in O(1) without hashing shard paths.
