@@ -50,6 +50,7 @@ pub struct PluginSharedTensorAllocator {
     release_tensor: Release,
     release_allocator: Release,
     supports_float16: bool,
+    supports_float8_e4m3fn: bool,
     _image: Arc<super::code::NativeCodeImage>,
 }
 
@@ -104,11 +105,17 @@ impl PluginSharedTensorAllocator {
         };
         // SAFETY: the optional callback takes the live, discovered allocator
         // context. No allocations can race with capability discovery.
-        let supports_float16 = unsafe {
-            image
+        let (supports_float16, supports_float8_e4m3fn) = unsafe {
+            match image
                 .library()
                 .get::<SupportsDtype>(b"nxrt_shared_tensor_supports_dtype\0")
-                .is_ok_and(|supports| supports(context.as_ptr(), DataType::Float16.to_onnx()) == 1)
+            {
+                Ok(supports) => (
+                    supports(context.as_ptr(), DataType::Float16.to_onnx()) == 1,
+                    supports(context.as_ptr(), DataType::Float8E4M3FN.to_onnx()) == 1,
+                ),
+                Err(_) => (false, false),
+            }
         };
         Ok(Some(Arc::new(Self {
             context: Mutex::new(context),
@@ -116,12 +123,15 @@ impl PluginSharedTensorAllocator {
             release_tensor,
             release_allocator,
             supports_float16,
+            supports_float8_e4m3fn,
             _image: Arc::clone(image),
         })))
     }
 
     pub fn supports_dtype(&self, dtype: DataType) -> bool {
-        dtype == DataType::Float32 || (dtype == DataType::Float16 && self.supports_float16)
+        dtype == DataType::Float32
+            || (dtype == DataType::Float16 && self.supports_float16)
+            || (dtype == DataType::Float8E4M3FN && self.supports_float8_e4m3fn)
     }
 
     pub fn allocate(

@@ -31,10 +31,11 @@ pub(super) struct AttentionSpec {
     present: bool,
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) enum FlatCache {
     Float32,
     PackedF16,
+    PackedF8E4M3,
 }
 
 impl AttentionSpec {

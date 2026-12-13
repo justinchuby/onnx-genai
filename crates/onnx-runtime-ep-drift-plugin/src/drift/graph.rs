@@ -42,6 +42,7 @@ pub(crate) fn admits_source(graph: &Graph) -> bool {
                     DataType::Float32
                         | DataType::Float16
                         | DataType::BFloat16
+                        | DataType::Float8E4M3FN
                         | DataType::Int64
                         | DataType::Uint8
                 )
@@ -429,17 +430,22 @@ fn packed_attention_casts(graph: &Graph) -> HashMap<ValueId, ValueId> {
         let ([Some(input)], [Some(output)]) = (cast.inputs.as_slice(), cast.outputs.as_slice()) else {
             return None;
         };
+        let in_dtype = graph.value(*input).dtype;
+        let align = match in_dtype {
+            DataType::Float16 => 8,
+            DataType::Float8E4M3FN => 16,
+            _ => return None,
+        };
         if cast.has_runtime_artifact()
             || !cast.overload.is_empty()
             || crate::cast::cast_target(cast, graph.effective_opset(cast)?) != Some(DataType::Float32)
-            || graph.value(*input).dtype != DataType::Float16
             || graph.value(*output).dtype != DataType::Float32
             || graph.outputs.contains(output)
         {
             return None;
         }
         let shape = logical_shape(graph, *input).ok()?;
-        if !matches!(shape.as_slice(), [1, _, _, width] if *width > 0 && width.is_multiple_of(8))
+        if !matches!(shape.as_slice(), [1, _, _, width] if *width > 0 && width.is_multiple_of(align))
             || shape != logical_shape(graph, *output).ok()?
         {
             return None;
@@ -2819,7 +2825,7 @@ fn compile_graph(
             let narrow = packed_update_casts.contains_key(updates);
             if !matches!(
                 (dtype, narrow),
-                (DataType::Float16, true) | (DataType::Float32, false)
+                (DataType::Float16 | DataType::Float8E4M3FN, true) | (DataType::Float32, false)
             ) {
                 continue;
             }
@@ -3365,6 +3371,7 @@ MAIN_FUNCTION($0) {{
                 &mut builder,
                 &left,
                 &right,
+                pattern.right_dtype,
                 tensor(graph, output)?,
                 pattern.relu.is_some(),
                 sum.is_some(),
@@ -4454,8 +4461,13 @@ MAIN_FUNCTION($0) {{
                     bool_mask,
                     [1, 2].map(|slot| {
                         let id = node.inputs.get(slot).copied().flatten()?;
-                        if packed_cache_casts.contains_key(&id) {
-                            Some(crate::attention::FlatCache::PackedF16)
+                        if let Some(&src) = packed_cache_casts.get(&id) {
+                            match graph.value(src).dtype {
+                                DataType::Float8E4M3FN => {
+                                    Some(crate::attention::FlatCache::PackedF8E4M3)
+                                }
+                                _ => Some(crate::attention::FlatCache::PackedF16),
+                            }
                         } else {
                             flat_cache_layouts
                                 .contains_key(&id)
@@ -4813,7 +4825,11 @@ MAIN_FUNCTION($0) {{
             && let [Some(data), Some(indices), Some(updates)] = node.inputs.as_slice()
             && matches!(
                 graph.value(*data).dtype,
-                DataType::Float32 | DataType::Float16 | DataType::BFloat16 | DataType::Int64
+                DataType::Float32
+                    | DataType::Float16
+                    | DataType::BFloat16
+                    | DataType::Float8E4M3FN
+                    | DataType::Int64
             )
             && graph.value(*indices).dtype == DataType::Int64
             && graph.value(*updates).dtype == graph.value(*data).dtype
@@ -5090,6 +5106,18 @@ pub(super) fn tensor(graph: &Graph, id: ValueId) -> Result<Tensor> {
                 })?;
             Tensor::new(words, Scalar::I32)
         }
+        DataType::Float8E4M3FN if cfg!(target_endian = "little") => {
+            let words = onnx_runtime_ir::checked_numel(&shape)
+                .filter(|&elements| elements % 4 == 0)
+                .map(|elements| elements / 4)
+                .and_then(|words| crate::bhwc(&[words]))
+                .ok_or_else(|| {
+                    invalid(format!(
+                        "FP8 value {id:?} requires 4-byte word-aligned GPU storage"
+                    ))
+                })?;
+            Tensor::new(words, Scalar::I32)
+        }
         DataType::Uint8
             if cfg!(target_endian = "little")
                 && matches!(shape.as_slice(), [bytes] if bytes % 4 == 0) =>
@@ -5152,9 +5180,15 @@ fn packed_scatter_casts(graph: &Graph) -> HashMap<ValueId, ValueId> {
             else {
                 return None;
             };
+            let narrow_dtype = graph.value(*data).dtype;
+            let align = match narrow_dtype {
+                DataType::Float16 => 8,
+                DataType::Float8E4M3FN => 16,
+                _ => return None,
+            };
             if [data, updates, output]
                 .into_iter()
-                .any(|&id| graph.value(id).dtype != DataType::Float16)
+                .any(|&id| graph.value(id).dtype != narrow_dtype)
                 || graph.outputs.contains(updates)
                 || graph.uses(*updates).as_slice() != [(node.id, 2)]
             {
@@ -5171,7 +5205,7 @@ fn packed_scatter_casts(graph: &Graph) -> HashMap<ValueId, ValueId> {
                 || cast.has_runtime_artifact()
                 || !cast.overload.is_empty()
                 || crate::cast::cast_target(cast, graph.effective_opset(cast)?)
-                    != Some(DataType::Float16)
+                    != Some(narrow_dtype)
             {
                 return None;
             }
@@ -5182,7 +5216,7 @@ fn packed_scatter_casts(graph: &Graph) -> HashMap<ValueId, ValueId> {
                 || data_shape.len() != update_shape.len()
                 || !data_shape
                     .last()
-                    .is_some_and(|&n| n > 0 && n.is_multiple_of(8))
+                    .is_some_and(|&n| n > 0 && n.is_multiple_of(align))
                 || update_shape[axis] != 1
                 || data_shape
                     .iter()
@@ -7651,15 +7685,21 @@ fn emit(
             )
             .map_err(|error| unsupported(node, error));
         }
-        if let (DataType::Float32, half @ (DataType::Float16 | DataType::BFloat16))
-        | (half @ (DataType::Float16 | DataType::BFloat16), DataType::Float32) = (dtype, target)
+        if let (
+            DataType::Float32,
+            narrow @ (DataType::Float16 | DataType::BFloat16 | DataType::Float8E4M3FN),
+        )
+        | (
+            narrow @ (DataType::Float16 | DataType::BFloat16 | DataType::Float8E4M3FN),
+            DataType::Float32,
+        ) = (dtype, target)
         {
             let count = onnx_runtime_ir::checked_numel(&shape)
                 .ok_or_else(|| unsupported(node, "Cast element count overflows"))?;
             return crate::cast::emit_graph_packed_float(
                 builder,
                 input,
-                half,
+                narrow,
                 tensor(graph, output)?,
                 count,
                 target == DataType::Float32,
@@ -8217,7 +8257,10 @@ fn mapped_weight_slots(graph: &Graph) -> Vec<usize> {
             (graph.initializers.contains_key(&id)
                 || matches!(
                     graph.value(id).dtype,
-                    DataType::Uint8 | DataType::BFloat16 | DataType::Float16
+                    DataType::Uint8
+                        | DataType::BFloat16
+                        | DataType::Float16
+                        | DataType::Float8E4M3FN
                 ))
             .then_some(slot)
         })

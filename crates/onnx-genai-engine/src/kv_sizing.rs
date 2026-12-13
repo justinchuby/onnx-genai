@@ -19,6 +19,7 @@ pub(crate) enum KvStorageType {
     Float32,
     Float16,
     BFloat16,
+    Float8E4M3Fn,
 }
 
 impl KvStorageType {
@@ -26,6 +27,7 @@ impl KvStorageType {
         let width = match self {
             Self::Float32 => 4,
             Self::Float16 | Self::BFloat16 => 2,
+            Self::Float8E4M3Fn => 1,
         };
         elements
             .checked_mul(width)

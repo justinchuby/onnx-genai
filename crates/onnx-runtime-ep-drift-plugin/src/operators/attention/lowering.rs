@@ -565,6 +565,16 @@ fn flat_cache_read(
                 "ucl::Convert<float4>(ucl::Reinterpret<int2, half4>((({slice} & 1) == 0) ? {words}.xy : {words}.zw))"
             )
         }
+        super::FlatCache::PackedF8E4M3 => {
+            let word = format!(
+                "ucl::Reinterpret<int, uint>(args.{tensor}.Read(0, 0, ({row}) * {} + ({slice}) / 4, 0)[({slice}) & 3])",
+                channels / 16
+            );
+            format!(
+                "float4({})",
+                crate::region::word_cast_shader::unpack_f8e4m3_u32_to_half4_expr(&word)
+            )
+        }
     }
 }
 
@@ -1537,8 +1547,12 @@ pub(crate) fn score_softmax_value_prefill(
         && depth % 32 == 0
         && (32..=256).contains(&vd)
         && vd % 32 == 0
-        && matches!(flat_key, Some((_, super::FlatCache::PackedF16)))
-        && matches!(flat_value, Some((_, super::FlatCache::PackedF16)))
+        && let (Some((_, kf)), Some((_, vf))) = (flat_key, flat_value)
+        && kf == vf
+        && matches!(
+            kf,
+            super::FlatCache::PackedF16 | super::FlatCache::PackedF8E4M3
+        )
     {
         return score_softmax_value_prefill_m4(
             builder,
@@ -1553,6 +1567,7 @@ pub(crate) fn score_softmax_value_prefill(
             keys,
             depth,
             vd,
+            kf == super::FlatCache::PackedF8E4M3,
         );
     }
     let q_per_lane = d_slices.div_ceil(32);
@@ -1712,7 +1727,8 @@ MAIN_FUNCTION($0) {{
 }
 
 /// Metal 4 Neural Accelerator (`mpp::tensor_ops::matmul2d`) FlashAttention-2
-/// prefill kernel over `FlatCache::PackedF16` KV caches (`BQ=16, BC=32`).
+/// prefill kernel over `FlatCache::PackedF16` or `FlatCache::PackedF8E4M3` KV
+/// caches (`BQ=16, BC=32`).
 #[allow(clippy::too_many_arguments)]
 fn score_softmax_value_prefill_m4(
     builder: &mut crate::drift::builder::Builder,
@@ -1727,6 +1743,7 @@ fn score_softmax_value_prefill_m4(
     keys: i32,
     depth: i32,
     vd: i32,
+    fp8: bool,
 ) -> Result<crate::drift::builder::Value> {
     use crate::drift::builder::{Scalar, Tensor};
     let [_, heads, queries, _] = query.shape();
@@ -1735,8 +1752,64 @@ fn score_softmax_value_prefill_m4(
     let sq_floats = (16 * depth) / 2;
     let ss_offset = sq_floats;
     let sp_offset = ss_offset + 16 * 32;
-    let slab_floats = (sp_offset + (16 * 32) / 2).max(16 * vd);
+    let skv_offset = sp_offset + (16 * 32) / 2;
+    let main_floats = if fp8 {
+        skv_offset + (32 * depth.max(vd)) / 2
+    } else {
+        skv_offset
+    };
+    let slab_floats = main_floats.max(16 * vd);
     let scale_lit = literal(scale);
+
+    let (kv_decls, qk_run, pv_run) = if fp8 {
+        let decode_k =
+            crate::region::word_cast_shader::unpack_f8e4m3_u32_to_half4_expr("k_tile[idx]");
+        let decode_v =
+            crate::region::word_cast_shader::unpack_f8e4m3_u32_to_half4_expr("v_tile[idx]");
+        (
+            format!(
+                r#"  threadgroup half* skv = reinterpret_cast<threadgroup half*>(slab + {skv_offset});
+  device const uint* k_head = (device const uint*)(args.key.GetHandle()) + (ulong(kh) * {keys}) * {d_slices};
+  device const uint* v_head = (device const uint*)(args.value.GetHandle()) + (ulong(kh) * {keys}) * {v_slices};
+  auto tk = tensor<threadgroup half, dextents<int32_t, 2>, tensor_inline>(skv, dextents<int32_t, 2>({depth}, 32));
+  auto tv = tensor<threadgroup half, dextents<int32_t, 2>, tensor_inline>(skv, dextents<int32_t, 2>({vd}, 32));
+  auto co = mm_pv.get_destination_cooperative_tensor<decltype(tp), decltype(tv), float>();"#
+            ),
+            format!(
+                r#"    device const uint* k_tile = k_head + ulong(t0) * {d_slices};
+    for (int idx = local; idx < 32 * {d_slices}; idx += 128) {{
+      *reinterpret_cast<threadgroup half4*>(skv + idx * 4) = {decode_k};
+    }}
+    ucl::SyncThreads<WorkGroup, Local>();
+    mm_qk.run(tq, tk, ts);"#
+            ),
+            format!(
+                r#"    device const uint* v_tile = v_head + ulong(t0) * {v_slices};
+    for (int idx = local; idx < 32 * {v_slices}; idx += 128) {{
+      *reinterpret_cast<threadgroup half4*>(skv + idx * 4) = {decode_v};
+    }}
+    ucl::SyncThreads<WorkGroup, Local>();
+    mm_pv.run(tp, tv, co);"#
+            ),
+        )
+    } else {
+        (
+            format!(
+                r#"  device half* k_head = (device half*)(args.key.GetHandle()) + (ulong(kh) * {keys}) * {depth};
+  device half* v_head = (device half*)(args.value.GetHandle()) + (ulong(kh) * {keys}) * {vd};
+  auto tv0 = tensor(v_head, dextents<int32_t, 2>({vd}, 32));
+  auto co = mm_pv.get_destination_cooperative_tensor<decltype(tp), decltype(tv0), float>();"#
+            ),
+            format!(
+                r#"    auto tk = tensor(k_head + ulong(t0) * {depth}, dextents<int32_t, 2>({depth}, 32));
+    mm_qk.run(tq, tk, ts);"#
+            ),
+            format!(
+                r#"    auto tv = tensor(v_head + ulong(t0) * {vd}, dextents<int32_t, 2>({vd}, 32));
+    mm_pv.run(tp, tv, co);"#
+            ),
+        )
+    };
 
     let (k_end_expr, valid_expr) = if let Some((_, mh, mq)) = mask {
         let mh_expr = if mh == 1 { "0" } else { "head" };
@@ -1789,10 +1862,7 @@ MAIN_FUNCTION($0) {{
   mpp::tensor_ops::matmul2d<
       mpp::tensor_ops::matmul2d_descriptor(16, {vd}, 32, false, false, false, mpp::tensor_ops::matmul2d_descriptor::mode::multiply_accumulate),
       execution_simdgroups<4>> mm_pv;
-  device half* k_head = (device half*)(args.key.GetHandle()) + (ulong(kh) * {keys}) * {depth};
-  device half* v_head = (device half*)(args.value.GetHandle()) + (ulong(kh) * {keys}) * {vd};
-  auto tv0 = tensor(v_head, dextents<int32_t, 2>({vd}, 32));
-  auto co = mm_pv.get_destination_cooperative_tensor<decltype(tp), decltype(tv0), float>();
+{kv_decls}
   for (int i = 0; i < co.get_capacity(); ++i) {{
     if (co.is_valid_element(i)) co[i] = 0.0f;
   }}
@@ -1824,8 +1894,7 @@ MAIN_FUNCTION($0) {{
       ucl::SyncThreads<WorkGroup, Local>();
       continue;
     }}
-    auto tk = tensor(k_head + ulong(t0) * {depth}, dextents<int32_t, 2>({depth}, 32));
-    mm_qk.run(tq, tk, ts);
+{qk_run}
     ucl::SyncThreads<WorkGroup, Local>();
     uint rescale_sg = 0u;
     #pragma unroll
@@ -1853,8 +1922,7 @@ MAIN_FUNCTION($0) {{
         }}
       }}
     }}
-    auto tv = tensor(v_head + ulong(t0) * {vd}, dextents<int32_t, 2>({vd}, 32));
-    mm_pv.run(tp, tv, co);
+{pv_run}
     ucl::SyncThreads<WorkGroup, Local>();
   }}
   #pragma unroll

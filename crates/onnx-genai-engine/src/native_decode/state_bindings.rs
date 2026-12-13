@@ -613,7 +613,7 @@ impl NativeStateBindings {
             let verify_contract = positions
                 .filter(|_| {
                     fixed_kv
-                        && meta.dtype == DataType::Float16
+                        && matches!(meta.dtype, DataType::Float16 | DataType::Float8E4M3FN)
                         && declared.is_some_and(|(group, _)| {
                             onnx_genai_metadata::named_state_kv_layout(&group.layout)
                                 == Some(onnx_genai_metadata::KvCacheLayout::head_major_bnsh())
