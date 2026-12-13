@@ -2679,8 +2679,14 @@ impl WorkflowRuntime {
     /// `None` means the package declares no prompt continuation, so there is no
     /// conversation length to report and the caller keeps its own count.
     pub(crate) fn session_conversation_len(&self, session_id: &str) -> Option<usize> {
-        self.session_conversation(session_id)
-            .map(|conversation| conversation.len())
+        let cell = self.session_continuation_cell()?;
+        Some(
+            self.worker
+                .session_state
+                .borrow()
+                .get_cell(session_id, cell)
+                .map_or(0, |value| value.numel()),
+        )
     }
 
     /// Whether this package continues a conversation by putting it in front of

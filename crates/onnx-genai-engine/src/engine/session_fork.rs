@@ -295,15 +295,8 @@ impl Engine {
         &self,
         source: SessionId,
     ) -> Result<usize, SessionForkError> {
-        let committed_tokens = self
-            .workflow_sessions
-            .get(&source)
-            .copied()
-            .ok_or(SessionForkError::SessionNotFound { session: source })?;
-        Ok(self
-            .workflow
-            .session_conversation_len(&source.to_string())
-            .unwrap_or(committed_tokens))
+        super::runtime::hosted_logical_len(self, source)
+            .ok_or(SessionForkError::SessionNotFound { session: source })
     }
 
     fn prepare_workflow_session_fork(

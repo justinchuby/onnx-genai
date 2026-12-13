@@ -265,6 +265,64 @@ fn third_turn_matches_the_single_shot_conversation() -> anyhow::Result<()> {
     Ok(())
 }
 
+#[cfg(feature = "native-backend")]
+#[test]
+fn hosted_session_position_tracks_committed_history_without_promising_rewind() -> anyhow::Result<()>
+{
+    let mut engine = Engine::from_dir(
+        &decoder_package(),
+        EngineConfig {
+            decode_backend: EngineDecodeBackend::Native,
+            ..EngineConfig::default()
+        },
+    )?;
+    let owner = engine.create_session()?;
+    assert_eq!(engine.session_position(owner)?, SessionPosition::new(0));
+
+    let prompt = [2, 4, 6, 3];
+    let first = engine.generate_in_session(owner, tokens(&prompt, 2))?;
+    let expected: Vec<_> = prompt.into_iter().chain(first.token_ids).collect();
+    let saved = engine.session_position(owner)?;
+    assert_eq!(saved.get(), expected.len());
+    let workflow_id = owner.to_string();
+    let checkpoint = engine.checkpoint_workflow_session(&workflow_id)?;
+
+    engine.generate_in_session(owner, tokens(&[5, 7], 1))?;
+    let before = engine.session_position(owner)?;
+    assert!(before > saved);
+    let history = engine.session_conversation(owner)?;
+    let plan = engine.prepare_session_fork(owner, before)?;
+
+    let future = SessionPosition::new(before.get() + 1);
+    let error = engine.rewind_session_to(owner, future).unwrap_err();
+    assert!(format!("{error:#}").contains("current length is"));
+
+    let error = engine
+        .rewind_session_by(
+            owner,
+            onnx_genai_engine::RewindTokenCount::new(before.get() - saved.get()),
+        )
+        .expect_err("ordinary hosted prompt continuation does not support token rewind");
+    assert!(format!("{error:#}").contains("frozen encoder state"));
+    assert_eq!(engine.session_position(owner)?, before);
+    assert_eq!(engine.session_conversation(owner)?, history);
+    // Both rejections must leave the committed invocation revision alone too.
+    let child = engine.fork_session(plan)?;
+    assert_eq!(engine.session_conversation(child)?, history);
+
+    engine.restore_workflow_session_checkpoint(&workflow_id, &checkpoint)?;
+    assert_eq!(engine.session_conversation(owner)?, Some(expected));
+    assert_eq!(engine.session_position(owner)?, saved);
+    assert_eq!(engine.session_token_count(owner)?, saved.get());
+
+    engine.reset_session(owner)?;
+    assert_eq!(engine.session_position(owner)?, SessionPosition::new(0));
+    engine.close_session(owner)?;
+    let error = engine.session_position(owner).unwrap_err();
+    assert!(format!("{error:#}").contains("not found"));
+    Ok(())
+}
+
 /// A second turn is decoded against a cache the first turn filled, and the
 /// prompt it was decoded from says so.
 ///
@@ -1581,14 +1639,16 @@ fn native_component_only_workflow_fork_rejects_a_stale_turn_at_the_same_token_po
         || PipelineGenerateRequest::new(tokens(&[2, 4, 3], 1)).with_session_id(owner.to_string());
     let first = engine.run_pipeline_outputs(request())?;
     assert_eq!(values(&first)?, vec![1]);
+    let position = engine.session_position(owner)?;
     assert_eq!(
-        engine.session_token_count(owner)?,
-        0,
+        position,
+        SessionPosition::new(0),
         "a tensor emission is not a committed logical token position"
     );
-    let stale = engine.prepare_session_fork(owner, SessionPosition::new(0))?;
+    let stale = engine.prepare_session_fork(owner, position)?;
     let second = engine.run_pipeline_outputs(request())?;
     assert_eq!(values(&second)?, vec![0]);
+    assert_eq!(engine.session_position(owner)?, position);
     assert!(
         matches!(
             engine.fork_session(stale),
@@ -1598,7 +1658,7 @@ fn native_component_only_workflow_fork_rejects_a_stale_turn_at_the_same_token_po
     );
     // A current fork at zero remains valid; a turn counter cannot stand in for
     // the logical token cursor of this non-token package.
-    let current = engine.prepare_session_fork(owner, SessionPosition::new(0))?;
+    let current = engine.prepare_session_fork(owner, position)?;
     let child = engine.fork_session(current)?;
     let child_output = engine.run_pipeline_outputs(
         PipelineGenerateRequest::new(tokens(&[2, 4, 3], 1)).with_session_id(child.to_string()),

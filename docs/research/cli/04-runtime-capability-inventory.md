@@ -96,7 +96,7 @@ CLI today has only `/reset`, which clears CLI history/attachments (`crates/onnx-
 
 **REPL shape:** `/checkpoint [name]`, `/rewind --tokens N`, `/rewind --to <checkpoint|turn>`, `/undo-turn`. Real undo should rewind KV to the previous turn boundary, not just drop chat messages.
 
-Cost/constraints: rewind is O(pages removed) plus runner mutation or past reload. Rewinding ORT KV without paged materialization can fail (`crates/onnx-genai-engine/src/kv_bridge.rs:484-486`). Sliding-window evicted gaps are unavailable. **Needs new runtime API** (`rewind_session`, public checkpoints/boundaries). Effort **M/L**.
+Cost/constraints: rewind is O(pages removed) plus runner mutation or past reload. Rewinding ORT KV without paged materialization can fail (`crates/onnx-genai-engine/src/kv_bridge.rs:484-486`). Sliding-window evicted gaps are unavailable. The engine now exposes `session_position`, `rewind_session_to`, and `rewind_session_by`. A named REPL bookmark can store a coordinate for truncation, not recreate a saved history; see the [fork and rewind API](06-fork-rewind-api.md).
 
 ## 4. Prefix caching / radix reuse / page visibility
 

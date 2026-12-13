@@ -58,9 +58,9 @@ pub use crate::config::{
     NgramModMaximumDraft, NgramModMinimumDraft, NgramSimpleConfig, PrefillRequest, PrefillResult,
     PrioritizedGenerateRequest, PrioritizedGenerateResult, RecurrentPrefixCacheStats,
     RewindTokenCount, SamplerSequence, SamplerStage, SamplingOverrides, ScheduledGenerateArrival,
-    SessionCheckpoint, SessionId, SessionPosition, SessionPromptMode, SpeculativeMode,
-    TokenLogprob, ToolCallPolicy, TopLogprobs, WeightAccessPattern, WeightPlacementReport,
-    XtcConfig, parse_device_policy, parse_resource_limit,
+    SessionId, SessionPosition, SessionPromptMode, SpeculativeMode, TokenLogprob, ToolCallPolicy,
+    TopLogprobs, WeightAccessPattern, WeightPlacementReport, XtcConfig, parse_device_policy,
+    parse_resource_limit,
 };
 pub use crate::connector_bridge::{ConnectorLookupOutcome, ConnectorStats};
 pub(crate) use crate::speculative::{
@@ -150,6 +150,7 @@ pub(crate) use speculative_load::*;
 #[cfg(test)]
 mod tests {
     use super::*;
+    use super::{runtime::OrtSessions, session_state::rewind_to};
     use crate::decode_loop::logprob_for_token;
     use crate::logits::ProcessorContext;
     use crate::processors::{
@@ -836,9 +837,14 @@ mod tests {
         sessions.insert(session_id, state);
         let mut engine = model_free_rewind_test_engine(kv_cache, sessions)?;
 
-        let error = engine
-            .rewind_session_to(session_id, SessionPosition::new(2))
-            .expect_err("evicted sliding-window rewind must fail");
+        // The model-free fixture has no decode core. Exercise the ORT store
+        // directly without requiring an ORT runtime to load a decoder.
+        let error = rewind_to(
+            &mut OrtSessions(&mut engine),
+            session_id,
+            SessionPosition::new(2),
+        )
+        .expect_err("evicted sliding-window rewind must fail");
 
         assert!(
             error.to_string().contains("were evicted"),
@@ -868,9 +874,12 @@ mod tests {
         sessions.insert(session_id, state);
         let mut engine = model_free_rewind_test_engine(kv_cache, sessions)?;
 
-        let error = engine
-            .rewind_session_to(session_id, SessionPosition::new(1))
-            .expect_err("ORT-owned KV without paged materialization must fail");
+        let error = rewind_to(
+            &mut OrtSessions(&mut engine),
+            session_id,
+            SessionPosition::new(1),
+        )
+        .expect_err("ORT-owned KV without paged materialization must fail");
 
         assert!(
             error
@@ -907,9 +916,12 @@ mod tests {
         sessions.insert(session_id, state);
         let mut engine = model_free_rewind_test_engine(kv_cache, sessions)?;
 
-        let error = engine
-            .rewind_session_to(session_id, SessionPosition::new(2))
-            .expect_err("runner-backed rewind must fail closed");
+        let error = rewind_to(
+            &mut OrtSessions(&mut engine),
+            session_id,
+            SessionPosition::new(2),
+        )
+        .expect_err("runner-backed rewind must fail closed");
 
         assert!(
             error.to_string().contains("runner-backed decoder state"),
@@ -2374,8 +2386,7 @@ mod tests {
     }
 
     #[test]
-    fn tiny_fixture_session_rewind_to_checkpoint_reports_unsupported_runner_state()
-    -> anyhow::Result<()> {
+    fn tiny_fixture_session_rewind_reports_unsupported_runner_state() -> anyhow::Result<()> {
         let fixture = Path::new(env!("CARGO_MANIFEST_DIR"))
             .join("../../tests/fixtures/tiny-llm")
             .canonicalize()?;
@@ -2391,7 +2402,7 @@ mod tests {
             ModelDecodePath::PastPresent { .. }
         ));
         let session_id = engine.create_session()?;
-        let checkpoint = engine.checkpoint_session(session_id)?;
+        let initial = engine.session_position(session_id)?;
 
         let mut request = GenerateRequest::new(GeneratePrompt::TokenIds(vec![2, 4, 3]));
         request.options.max_new_tokens = 4;
@@ -2400,14 +2411,14 @@ mod tests {
 
         let first = engine.generate_in_session(session_id, request.clone())?;
         let first_count = engine.session_token_count(session_id)?;
-        assert!(first_count > checkpoint.position.get());
+        assert!(first_count > initial.get());
 
         let error = engine
-            .restore_session(checkpoint)
+            .rewind_session_to(session_id, initial)
             .expect_err("PastPresent runner-backed session rewind is not supported");
         assert!(
             error.to_string().contains("runner-backed decoder state"),
-            "unexpected restore error: {error:#}"
+            "unexpected rewind error: {error:#}"
         );
         assert_eq!(
             engine.session_token_count(session_id)?,
