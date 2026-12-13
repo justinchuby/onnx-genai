@@ -7786,7 +7786,8 @@ MAIN_FUNCTION($0) {{
   {scale_expr}
   float4 e = exp(-abs(s));
   float4 gate = select(e / (1.0f + e), 1.0f / (1.0f + e), s >= 0.0f);
-  args.output.Write(v * gate, x, y, slice, b);
+  float4 result = v * gate;
+  args.output.Write(result, x, y, slice, b);
 }}
 "#
             );

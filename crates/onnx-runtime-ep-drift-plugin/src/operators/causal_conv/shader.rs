@@ -10,7 +10,8 @@ MAIN_FUNCTION($0) {
   int slice = ucl::GetGlobalId<2>();
   if (slice >= args.output.Slices()) return;
   float4 x = args.input.Read(0, 0, slice);
-  args.output.Write(x / (1.0f + exp(-x)), 0, 0, slice);
+  float4 result = x / (1.0f + exp(-x));
+  args.output.Write(result, 0, 0, slice);
 }
 "#;
 
