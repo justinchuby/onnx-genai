@@ -11,6 +11,7 @@ pub(super) struct NativeStateBinding {
     pub sequence_axis: Option<usize>,
     pub exact_cpu_update: Option<ExactCpuUpdate>,
     pub(super) single_slot_alias: bool,
+    pub(super) multi_slot_alias_producer: Option<NodeId>,
     pub(super) verify_state: VerifyState,
     batch_axis: Option<usize>,
     shape: Vec<Dim>,
@@ -61,6 +62,83 @@ fn fixed_slot_partition(graph: &Graph, past: &str, present: &str, positions: &st
     let producer = fixed_kv_partition(graph, past, present, positions, true, false)?;
     onnx_runtime_session::plugin_supports_host_alias(producer, past, present, positions, 2, 1)
         .then_some(())
+}
+
+// Admit contiguous multi-row host aliasing (e.g. prefill chunks) on a compiled
+// partition whose ScatterElements broadcasts `[B, S]` positions to `[B, 1, S, 1]`
+// along axis 2; returns the compiled partition producer NodeId so callers query
+// `nxrt_query_host_alias_v1` with the exact runtime row count.
+fn fixed_multi_slot_partition(
+    graph: &Graph,
+    past: &str,
+    present: &str,
+    positions: &str,
+) -> Option<NodeId> {
+    use onnx_runtime_ir::Attribute;
+
+    let producer = fixed_kv_partition(graph, past, present, positions, true, false)?;
+    let body = onnx_runtime_session::plugin_shape_graph(producer)?;
+    let output = body
+        .outputs
+        .iter()
+        .copied()
+        .find(|&id| body.value(id).name.as_deref() == Some(present))?;
+    let scatter = body.node(body.value(output).producer?);
+    if scatter.op_type != "ScatterElements" {
+        return None;
+    }
+    let [Some(_), Some(indices), Some(_)] = scatter.inputs.as_slice() else {
+        return None;
+    };
+    let expand = body.node(body.value(*indices).producer?);
+    let unsqueezed = expand.inputs.first().copied().flatten()?;
+    let unsqueeze = body.node(body.value(unsqueezed).producer?);
+    let mut axes: Vec<i64> = if let Some(Attribute::Ints(values)) = unsqueeze.attr("axes") {
+        values.clone()
+    } else if let Some(Some(axes_id)) = unsqueeze.inputs.get(1) {
+        let decode_i64 = |td: &onnx_runtime_ir::TensorData| -> Option<Vec<i64>> {
+            (td.dtype == DataType::Int64 && td.data.len().is_multiple_of(8)).then(|| {
+                td.data
+                    .chunks_exact(8)
+                    .map(|c| i64::from_le_bytes(c.try_into().unwrap()))
+                    .collect()
+            })
+        };
+        if let Some(onnx_runtime_ir::WeightRef::Inline(td)) = body.initializers.get(axes_id) {
+            decode_i64(td)?
+        } else if let Some(pid) = body.value(*axes_id).producer
+            && body.node(pid).op_type == "Constant"
+            && let Some(Attribute::Tensor(td)) = body.node(pid).attr("value")
+        {
+            decode_i64(td)?
+        } else if let Some(name) = body.value(*axes_id).name.as_deref()
+            && let Some(outer_id) = graph
+                .initializers
+                .keys()
+                .copied()
+                .find(|&id| graph.value(id).name.as_deref() == Some(name))
+            && let Some(onnx_runtime_ir::WeightRef::Inline(td)) = graph.initializers.get(&outer_id)
+        {
+            decode_i64(td)?
+        } else {
+            return None;
+        }
+    } else {
+        return None;
+    };
+    if axes.len() != 2 {
+        return None;
+    }
+    for axis in &mut axes {
+        if *axis < 0 {
+            *axis += 4;
+        }
+    }
+    axes.sort_unstable();
+    if axes != [1, 3] {
+        return None;
+    }
+    Some(producer.id)
 }
 
 fn fixed_kv_partition<'a>(
@@ -610,6 +688,13 @@ impl NativeStateBindings {
                 && positions.is_some_and(|positions| {
                     fixed_slot_partition(session.graph(), input, output, positions).is_some()
                 });
+            let multi_slot_alias_producer = if single_slot_alias {
+                positions.and_then(|positions| {
+                    fixed_multi_slot_partition(session.graph(), input, output, positions)
+                })
+            } else {
+                None
+            };
             let verify_contract = positions
                 .filter(|_| {
                     fixed_kv
@@ -663,6 +748,7 @@ impl NativeStateBindings {
                 sequence_axis,
                 exact_cpu_update,
                 single_slot_alias,
+                multi_slot_alias_producer,
                 verify_state,
                 batch_axis,
                 shape: effective_shape,
@@ -789,21 +875,49 @@ impl NativeStateBinding {
         }
         Ok(())
     }
+    pub(super) fn seed_shape(&self) -> &[usize] {
+        &self.seed_shape
+    }
+
+    pub(super) fn dtype(&self) -> DataType {
+        self.dtype
+    }
+
+    pub(super) fn is_zero_seed(&self) -> bool {
+        match &self.seed {
+            SeedBytes::Scalar(pattern) => pattern.iter().all(|&byte| byte == 0),
+            SeedBytes::Elements(tensor) => tensor.as_bytes().iter().all(|&byte| byte == 0),
+        }
+    }
+
+    pub(super) fn write_seed(&self, output: &mut [u8]) -> anyhow::Result<()> {
+        match &self.seed {
+            SeedBytes::Scalar(pattern) => {
+                for chunk in output.chunks_exact_mut(pattern.len()) {
+                    chunk.copy_from_slice(pattern);
+                }
+            }
+            SeedBytes::Elements(bytes) => {
+                let bytes = bytes.as_bytes();
+                anyhow::ensure!(
+                    output.len() == bytes.len(),
+                    "explicit state initializer elements cannot be broadcast to a different batch; declare a scalar seed or the exact admitted batch"
+                );
+                output.copy_from_slice(bytes);
+            }
+        }
+        Ok(())
+    }
+
     pub fn seed(&self, session: &InferenceSession, batch: usize) -> anyhow::Result<Tensor> {
         let mut shape = self.seed_shape.clone();
         if let Some(axis) = self.batch_axis {
             shape[axis] = batch;
         }
         let allocator = tensor::host_tensors_for_session(session)?;
-        Ok(allocator.fill(self.dtype,shape,|output|{
-            match &self.seed {
-                SeedBytes::Scalar(pattern)=>{for chunk in output.chunks_exact_mut(pattern.len()){chunk.copy_from_slice(pattern);}},
-                SeedBytes::Elements(bytes)=>{
-                    let bytes=bytes.as_bytes();
-                    if output.len()!=bytes.len(){return Err(std::io::Error::other("explicit state initializer elements cannot be broadcast to a different batch; declare a scalar seed or the exact admitted batch").into());}
-                    output.copy_from_slice(bytes);
-                }
-            }Ok(())
+        Ok(allocator.fill(self.dtype, shape, |output| {
+            self.write_seed(output)
+                .map_err(Box::<dyn std::error::Error + Send + Sync>::from)
         })?)
     }
 }
@@ -908,6 +1022,12 @@ impl NativeDecodeSession {
         &mut self,
         resources: impl FnOnce() -> anyhow::Result<onnx_runtime_ep_cpu::CpuMemoryResources>,
     ) -> anyhow::Result<()> {
+        // Plugin sessions with a shared device tensor allocator (e.g. Drift Metal)
+        // already allocate page-aligned zero-copy shared buffers; copying them
+        // into a CPU allocator would break Metal shared-buffer identity.
+        if self.shared_state_allocator.is_some() {
+            return Ok(());
+        }
         if self
             .state_bindings
             .0
@@ -974,21 +1094,118 @@ impl NativeDecodeSession {
         )?;
         for name in names {
             let binding = self.state_bindings.get(name).unwrap();
-            let tensor = binding.seed(&self.session, 1).with_context(|| {
-                format!("stage actual initial tensor for Native state '{name}'")
-            })?;
-            #[cfg(target_os = "macos")]
-            let tensor = if let Some(allocator) = &self.retained_host_kv_allocator
-                && binding.single_slot_alias
+            let tensor = if self.has_plugin_fused
+                && let (Some(allocator), Some(scope)) =
+                    (&self.shared_state_allocator, &self.semantic_payload_scope)
+                && let Some((dtype, shape)) = binding.shared_output_shape(0, allocator)
+                && shape == binding.seed_shape
+                && let Some(bytes) = onnx_runtime_ir::checked_expected_bytes(dtype, &shape)
+                    .filter(|&bytes| bytes > 0)
             {
-                allocator.prepare_retained_host_cache(tensor, cpu::retained_cache_alignment()?)?
+                use onnx_runtime_ep_api::ExternalDeviceAllocation;
+                let host = self.session.host_tensor_allocator()?;
+                let buffer = shared_state_pool::Buffer::acquire(None, 0, bytes, || {
+                    let funding = scope.reserve_external(
+                        u64::try_from(bytes)?,
+                        crate::ProcessorAllocationRole::SemanticState,
+                    )?;
+                    Ok((allocator.allocate(dtype, &shape)?, funding))
+                })?;
+                // Touch/zero every page of the MetalSharedTensor once at load
+                // time so Apple Paravirtual Metal maps the backing pages before
+                // GPU command submission instead of hitting a ~200x per-submit
+                // paravirtual page-fault cliff on unfaulted shared buffers.
+                // SAFETY: `buffer` is exclusively owned and `bytes` wide.
+                let dst = unsafe {
+                    std::slice::from_raw_parts_mut(buffer.address().as_ptr().cast::<u8>(), bytes)
+                };
+                binding.write_seed(dst)?;
+                // SAFETY: the entire `bytes` backing was initialized above.
+                unsafe { host.adopt_plugin_output(dtype, shape, buffer, ()) }?
             } else {
+                let tensor = binding.seed(&self.session, 1).with_context(|| {
+                    format!("stage actual initial tensor for Native state '{name}'")
+                })?;
+                #[cfg(target_os = "macos")]
+                let tensor = if let Some(allocator) = &self.retained_host_kv_allocator
+                    && binding.single_slot_alias
+                {
+                    allocator
+                        .prepare_retained_host_cache(tensor, cpu::retained_cache_alignment()?)?
+                } else {
+                    tensor
+                };
                 tensor
             };
             let rank = tensor.shape.len();
             next.insert_owned(name, tensor, rank)?;
         }
         next.finish()
+    }
+
+    pub(super) fn try_reset_shared_past_in_place(&mut self) -> anyhow::Result<bool> {
+        if !self.has_plugin_fused
+            || self.shared_state_allocator.is_none()
+            || !self.past.has_exclusive_entries()
+        {
+            return Ok(false);
+        }
+        let replacement_count = self.state_bindings.replacements().count();
+        if replacement_count == 0 || self.past.len() != replacement_count {
+            return Ok(false);
+        }
+        let Some(entries) = self.past.exclusive_entries() else {
+            return Ok(false);
+        };
+        // Validate every entry before mutating anything so rollback is automatic.
+        for name in self.state_bindings.replacements() {
+            let binding = self.state_bindings.get(name).unwrap();
+            let Some(owner) = entries.get_mut(name) else {
+                return Ok(false);
+            };
+            let Some(tensor) =
+                Arc::get_mut(owner).and_then(past_state::NativePastTensor::ready_mut)
+            else {
+                return Ok(false);
+            };
+            if tensor.dtype != binding.dtype()
+                || tensor.shape != binding.seed_shape()
+                || !tensor.layout.is_contiguous(&tensor.shape)
+                || tensor.unique_host_bytes_mut().is_err()
+            {
+                return Ok(false);
+            }
+        }
+        let dirty_rows = self.kv_dirty_rows;
+        for (name, owner) in entries.iter_mut() {
+            let binding = self.state_bindings.get(name).unwrap();
+            let tensor = Arc::get_mut(owner)
+                .and_then(past_state::NativePastTensor::ready_mut)
+                .expect("validated exclusive state tensor");
+            let shape = tensor.shape.clone();
+            let elem_bytes = tensor.dtype.byte_size();
+            let bytes = tensor
+                .unique_host_bytes_mut()
+                .expect("validated writable state tensor");
+            if binding.single_slot_alias
+                && binding.is_zero_seed()
+                && let &[1, heads, capacity, width] = shape.as_slice()
+            {
+                let clear_rows = dirty_rows.min(capacity);
+                if clear_rows > 0 {
+                    let row_bytes = width * elem_bytes;
+                    let head_bytes = capacity * row_bytes;
+                    let span_bytes = clear_rows * row_bytes;
+                    for head in 0..heads {
+                        let start = head * head_bytes;
+                        bytes[start..start + span_bytes].fill(0);
+                    }
+                }
+            } else {
+                binding.write_seed(bytes)?;
+            }
+        }
+        Ok(true)
     }
 }
 

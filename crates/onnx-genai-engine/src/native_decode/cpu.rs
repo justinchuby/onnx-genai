@@ -4,29 +4,46 @@ use super::*;
 /// cursor comes from the actual bound position tensor. Admission neither
 /// publishes the outgoing version nor authorizes asynchronous writes.
 struct FixedKvAppend {
-    row: usize,
+    start_row: usize,
+    row_count: usize,
 }
 
 impl FixedKvAppend {
     fn admit(positions: &Tensor, committed_len: usize, next_len: usize) -> Option<Self> {
-        if positions.shape != [1, 1]
+        let &[1, rows] = positions.shape.as_slice() else {
+            return None;
+        };
+        if rows == 0
             || !positions.layout.is_contiguous(&positions.shape)
-            || committed_len.checked_add(1)? != next_len
+            || committed_len.checked_add(rows)? != next_len
         {
             return None;
         }
         let bytes = positions.try_as_host_bytes().ok()?;
-        let index = match positions.dtype {
-            DataType::Int32 => i64::from(i32::from_le_bytes(bytes.try_into().ok()?)),
-            DataType::Int64 => i64::from_le_bytes(bytes.try_into().ok()?),
+        let matches = |(offset, pos): (usize, i64)| {
+            usize::try_from(pos).ok() == committed_len.checked_add(offset)
+        };
+        let valid = match positions.dtype {
+            DataType::Int32 => bytes
+                .chunks_exact(4)
+                .map(|chunk| i64::from(i32::from_le_bytes(chunk.try_into().unwrap())))
+                .enumerate()
+                .all(matches),
+            DataType::Int64 => bytes
+                .chunks_exact(8)
+                .map(|chunk| i64::from_le_bytes(chunk.try_into().unwrap()))
+                .enumerate()
+                .all(matches),
             _ => return None,
         };
-        let row = usize::try_from(index).ok()?;
-        (row == committed_len).then_some(Self { row })
+        valid.then_some(Self {
+            start_row: committed_len,
+            row_count: rows,
+        })
     }
 
-    /// Covers exactly one new row in each head. Check the entire backing
-    /// before lending any mutable range to the synchronous binding.
+    /// Covers exactly `row_count` contiguous new rows in each head. Check the
+    /// entire backing before lending any mutable range to the synchronous binding.
     fn byte_ranges(
         &self,
         shape: &[usize],
@@ -36,18 +53,23 @@ impl FixedKvAppend {
         let &[1, heads, capacity, width] = shape else {
             return None;
         };
-        if self.row >= capacity || heads == 0 || width == 0 || element_bytes == 0 {
+        if self.start_row.checked_add(self.row_count)? > capacity
+            || heads == 0
+            || width == 0
+            || element_bytes == 0
+        {
             return None;
         }
         let row_bytes = width.checked_mul(element_bytes)?;
+        let span_bytes = self.row_count.checked_mul(row_bytes)?;
         let head_bytes = capacity.checked_mul(row_bytes)?;
         if heads.checked_mul(head_bytes)? != backing_bytes {
             return None;
         }
-        let start = self.row * row_bytes;
+        let start = self.start_row * row_bytes;
         Some((0..heads).map(move |head| {
             let offset = head * head_bytes + start;
-            offset..offset + row_bytes
+            offset..offset + span_bytes
         }))
     }
 }
@@ -1670,6 +1692,7 @@ impl NativeDecodeSession {
         }
         self.past = next;
         self.current_len = base + accepted;
+        self.kv_dirty_rows = usize::MAX;
         self.last_conditioning = conditioning;
         #[cfg(feature = "staged-kv-tail-test-probe")]
         trace_verify_commit(&tails, base, rows, accepted, &inplace);
@@ -2435,15 +2458,17 @@ impl NativeDecodeSession {
             );
         }
         bindings.reserve(previous.len());
+        let position_port_name = self.step_input_name(NativeStepInputSource::PositionIds);
         let append = (self.has_plugin_fused
             && !self.has_request_static_inputs()
             && supplied_inputs.is_empty()
             && past_len == self.current_len
             && !matches!(purpose, NativeCpuForwardPurpose::HistoricalReplay(_)))
-        .then(|| self.step_input_name(NativeStepInputSource::PositionIds))
+        .then_some(position_port_name)
         .flatten()
         .and_then(|name| bindings.iter().find(|(input, _)| *input == name))
         .and_then(|(_, positions)| FixedKvAppend::admit(positions, self.current_len, total_len));
+        let contiguous_append = append.is_some();
         let mut bound = Vec::new();
         if let Some(append) = append
             && previous.has_exclusive_entries()
@@ -2451,6 +2476,7 @@ impl NativeDecodeSession {
             let entries = previous
                 .exclusive_entries()
                 .expect("exclusivity was checked");
+            let session_graph = self.session.graph();
             for (name, owner) in entries {
                 let present = self
                     .present_to_past
@@ -2459,7 +2485,28 @@ impl NativeDecodeSession {
                 let tensor = self
                     .state_bindings
                     .get(name)
-                    .filter(|state| state.single_slot_alias)
+                    .filter(|state| {
+                        if append.row_count == 1 {
+                            state.single_slot_alias
+                        } else {
+                            let (Some(producer), Some(present), Some(positions), Ok(rows)) = (
+                                state.multi_slot_alias_producer,
+                                present,
+                                position_port_name,
+                                u32::try_from(append.row_count),
+                            ) else {
+                                return false;
+                            };
+                            onnx_runtime_session::plugin_supports_host_alias(
+                                session_graph.node(producer),
+                                name,
+                                present,
+                                positions,
+                                2,
+                                rows,
+                            )
+                        }
+                    })
                     .and_then(|_| Arc::get_mut(owner))
                     .and_then(past_state::NativePastTensor::ready_mut);
                 if let (Some(present), Some(tensor)) = (present, tensor)
@@ -2794,6 +2841,11 @@ impl NativeDecodeSession {
         self.past = next_past.finish()?;
         self.last_conditioning = conditioning;
         self.current_len = total_len;
+        if contiguous_append {
+            self.kv_dirty_rows = self.kv_dirty_rows.max(total_len);
+        } else {
+            self.kv_dirty_rows = usize::MAX;
+        }
         Ok(result)
     }
 
@@ -3130,6 +3182,18 @@ mod fixed_kv_append_tests {
         assert!(FixedKvAppend::admit(&position(-1)?, 3, 4).is_none());
         let repeated = tensor::i64_tensor_with(&allocator, vec![1, 2], |_| 3)?;
         assert!(FixedKvAppend::admit(&repeated, 3, 4).is_none());
+        assert!(FixedKvAppend::admit(&repeated, 3, 5).is_none());
+        let contiguous = tensor::i64_tensor_with(&allocator, vec![1, 3], |i| 3 + i as i64)?;
+        let multi = FixedKvAppend::admit(&contiguous, 3, 6).context("three contiguous rows")?;
+        let multi_ranges = multi
+            .byte_ranges(&[1, 2, 8, 5], 2, 160)
+            .context("two heads x 3 contiguous rows")?
+            .collect::<Vec<_>>();
+        assert_eq!(multi_ranges, [30..60, 110..140]);
+        assert!(multi.byte_ranges(&[1, 2, 5, 5], 2, 100).is_none());
+        let gapped =
+            tensor::i64_tensor_with(&allocator, vec![1, 2], |i| if i == 0 { 3 } else { 5 })?;
+        assert!(FixedKvAppend::admit(&gapped, 3, 5).is_none());
         Ok(())
     }
     #[test]

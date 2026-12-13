@@ -108,6 +108,48 @@ pub unsafe extern "C" fn nxrt_get_semantic_state_api(
     0
 }
 
+/// Cold query declared by `onnx-runtime-ep-api/include/nxrt_host_alias.h`:
+/// return 1 when the compiled partition can safely update `[slot, slot + rows)`
+/// on `axis` in place when `input` and `output` share an exclusive Host buffer.
+///
+/// # Safety
+/// `info` must be a live compute-info from this plugin image and the C strings
+/// must be valid NUL-terminated UTF-8 for the duration of the call.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn nxrt_query_host_alias_v1(
+    info: *const OrtNodeComputeInfo,
+    input: *const c_char,
+    output: *const c_char,
+    slot: *const c_char,
+    axis: u32,
+    rows: u32,
+) -> i32 {
+    if info.is_null() || input.is_null() || output.is_null() || slot.is_null() {
+        return 0;
+    }
+    // SAFETY: the ABI supplies valid NUL-terminated strings and live compute-info.
+    let (Ok(input), Ok(output), Ok(slot)) = (
+        unsafe { std::ffi::CStr::from_ptr(input) }.to_str(),
+        unsafe { std::ffi::CStr::from_ptr(output) }.to_str(),
+        unsafe { std::ffi::CStr::from_ptr(slot) }.to_str(),
+    ) else {
+        return 0;
+    };
+    let info = unsafe { &*info.cast::<ExportedComputeInfo>() };
+    if info.entries.len() != 1 {
+        return 0;
+    }
+    let Some(symbolic) = info.entries[0]
+        .kernel
+        .as_ref()
+        .as_any()
+        .downcast_ref::<crate::drift::graph::SymbolicGraph>()
+    else {
+        return 0;
+    };
+    i32::from(symbolic.supports_host_alias(input, output, slot, axis, rows))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

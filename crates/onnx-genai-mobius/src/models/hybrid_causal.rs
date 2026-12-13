@@ -43,9 +43,8 @@ impl HybridCausalLMTask {
         let fixed_qsa = prefer_fixed_qsa
             && module.fixed_qsa_eligible(context)
             && context <= limits.max_inline_bytes / std::mem::size_of::<i64>();
-        let fixed_sparse_qsa = prefer_fixed_sparse_qsa
-            && !fixed_qsa
-            && context <= limits.max_inline_bytes / std::mem::size_of::<i64>();
+        let fixed_sparse_qsa =
+            prefer_fixed_sparse_qsa && !fixed_qsa && context > 0 && i64::try_from(context).is_ok();
         let fixed_kv = fixed_qsa || fixed_sparse_qsa;
         if matches!(cache_dtype, DataType::Float16 | DataType::Float8E4M3FN) && !fixed_kv {
             return Err(invalid(
