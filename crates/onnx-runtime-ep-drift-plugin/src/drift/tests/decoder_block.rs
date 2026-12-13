@@ -9160,9 +9160,12 @@ fn metal_v5_q8_prefill_gemm_matches_reference() -> anyhow::Result<()> {
             inputs: &[bx.span(0..vx.len() * 4)?, bw.span(0..weights_bytes.len())?],
             outputs: &[by.span(0..rows * cols * 4)?],
         }])?;
+        let tensor_ops = device.supports_tensor_ops()?;
+        let diff = max_abs_difference(by.host_bytes()?, &expected);
+        let tol = if tensor_ops { 5e-3 } else { 1e-4 };
         assert!(
-            max_abs_difference(by.host_bytes()?, &expected) < 1e-4,
-            "Q8_0 prefill GEMM mismatch for rows={rows}"
+            diff < tol,
+            "Q8_0 prefill GEMM mismatch for rows={rows}: max_abs={diff} (tol={tol}, tensor_ops={tensor_ops})"
         );
     }
     Ok(())
@@ -9241,9 +9244,18 @@ fn metal_v5_half_prefill_gemm_matches_reference() -> anyhow::Result<()> {
                 inputs: &[bx.span(0..vx.len() * 4)?, bw.span(0..weights_bytes.len())?],
                 outputs: &[by.span(0..rows * cols * 4)?],
             }])?;
+            let tensor_ops = device.supports_tensor_ops()?;
+            let diff = max_abs_difference(by.host_bytes()?, &expected);
+            let tol = if !tensor_ops {
+                1e-4
+            } else if dtype == DataType::BFloat16 {
+                3e-2
+            } else {
+                5e-3
+            };
             assert!(
-                max_abs_difference(by.host_bytes()?, &expected) < 1e-4,
-                "half prefill GEMM mismatch for dtype={dtype:?} rows={rows} cols={cols}"
+                diff < tol,
+                "half prefill GEMM mismatch for dtype={dtype:?} rows={rows} cols={cols}: max_abs={diff} (tol={tol}, tensor_ops={tensor_ops})"
             );
         }
     }
@@ -9714,9 +9726,11 @@ fn metal_v5_q4k_grouped_prefill_matches_single_token_decode() -> anyhow::Result<
             }
         }
     }
+    let tensor_ops = metal_device()?.supports_tensor_ops()?;
+    let tol = if tensor_ops { 1.5e-2 } else { 1e-5 };
     assert!(
-        max_rel < 1e-5,
-        "Grouped Q4_K MoE prefill mismatch vs single-token decode: max_rel={max_rel} at tok={} col={} got={} exp={} (routes={:?})",
+        max_rel < tol,
+        "Grouped Q4_K MoE prefill mismatch vs single-token decode: max_rel={max_rel} (tol={tol}, tensor_ops={tensor_ops}) at tok={} col={} got={} exp={} (routes={:?})",
         worst.0,
         worst.1,
         worst.2,

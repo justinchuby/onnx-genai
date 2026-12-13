@@ -154,6 +154,10 @@ impl Builder {
         Ok(threads <= info.max_threads_per_group && threads <= info.max_group_size[0])
     }
 
+    pub(crate) fn supports_tensor_ops(&self) -> Result<bool> {
+        self.device.supports_tensor_ops()
+    }
+
     fn check_open(&self) -> Result<()> {
         if self.poisoned {
             Err(invalid(
