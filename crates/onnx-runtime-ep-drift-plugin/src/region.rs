@@ -2323,6 +2323,7 @@ impl BiasGelu {
 
 pub(super) struct Conv2d {
     inputs: Vec<[i32; 4]>,
+    output_bhwc: [i32; 4],
     output: Vec<usize>,
     geometry: [i32; 8],
 }
@@ -2341,13 +2342,13 @@ impl Conv2d {
         let [input, weights, bias @ ..] = shapes else {
             return None;
         };
-        let [batch, channels, height, width] = input.as_slice() else {
-            return None;
-        };
-        let [filters, filter_channels, kernel_h, kernel_w] = weights.as_slice() else {
-            return None;
-        };
-        if bias.len() > 1 || bias.first().is_some_and(|shape| shape != &[*filters]) {
+        let (is_1d, batch, channels, height, width, filters, filter_channels, kernel_h, kernel_w) =
+            match (input.as_slice(), weights.as_slice()) {
+                ([b, c, l], [f, fc, kl]) => (true, *b, *c, 1usize, *l, *f, *fc, 1usize, *kl),
+                ([b, c, h, w], [f, fc, kh, kw]) => (false, *b, *c, *h, *w, *f, *fc, *kh, *kw),
+                _ => return None,
+            };
+        if bias.len() > 1 || bias.first().is_some_and(|shape| shape != &[filters]) {
             return None;
         }
         let mut strides = [1, 1];
@@ -2358,25 +2359,41 @@ impl Conv2d {
             match key.as_str() {
                 "auto_pad" if value.as_str() == Some("NOTSET") => {}
                 "group" => groups = usize::try_from(value.as_int()?).ok()?,
-                "kernel_shape" if value.as_ints()? == [*kernel_h as i64, *kernel_w as i64] => {}
-                "strides" => strides = conv_attr(value, 1)?,
-                "dilations" => dilations = conv_attr(value, 1)?,
-                "pads" => pads = conv_attr(value, 0)?,
+                "kernel_shape" if is_1d && value.as_ints()? == [kernel_w as i64] => {}
+                "kernel_shape"
+                    if !is_1d && value.as_ints()? == [kernel_h as i64, kernel_w as i64] => {}
+                "strides" if is_1d => {
+                    let [sw] = conv_attr::<1>(value, 1)?;
+                    strides = [1, sw];
+                }
+                "strides" if !is_1d => strides = conv_attr(value, 1)?,
+                "dilations" if is_1d => {
+                    let [dw] = conv_attr::<1>(value, 1)?;
+                    dilations = [1, dw];
+                }
+                "dilations" if !is_1d => dilations = conv_attr(value, 1)?,
+                "pads" if is_1d => {
+                    let [pl, pr] = conv_attr::<2>(value, 0)?;
+                    pads = [0, pl, 0, pr];
+                }
+                "pads" if !is_1d => pads = conv_attr(value, 0)?,
                 _ => return None,
             }
         }
-        if groups == 0 || filter_channels.checked_mul(groups)? != *channels || filters % groups != 0
+        if groups == 0 || filter_channels.checked_mul(groups)? != channels || filters % groups != 0
         {
             return None;
         }
-        let inputs = shapes
-            .iter()
-            .map(|shape| bhwc(shape))
-            .collect::<Option<_>>()?;
-        let mut output = vec![*batch, *filters];
-        for (axis, (&extent, &kernel)) in [height, width]
+        let mut inputs = vec![
+            bhwc(&[batch, channels, height, width])?,
+            bhwc(&[filters, filter_channels, kernel_h, kernel_w])?,
+        ];
+        if bias.len() == 1 {
+            inputs.push(bhwc(&[filters])?);
+        }
+        let mut out_hw = [0usize; 2];
+        for (axis, (extent, kernel)) in [(height, kernel_h), (width, kernel_w)]
             .into_iter()
-            .zip([kernel_h, kernel_w])
             .enumerate()
         {
             let stride = strides[axis] as usize;
@@ -2390,14 +2407,20 @@ impl Conv2d {
                 .checked_add(1)?;
             i32::try_from(padded).ok()?;
             i32::try_from(effective).ok()?;
-            output.push(padded.checked_sub(effective)? / stride + 1);
+            out_hw[axis] = padded.checked_sub(effective)? / stride + 1;
         }
-        bhwc(&output)?;
+        let output_bhwc = bhwc(&[batch, filters, out_hw[0], out_hw[1]])?;
+        let output = if is_1d {
+            vec![batch, filters, out_hw[1]]
+        } else {
+            vec![batch, filters, out_hw[0], out_hw[1]]
+        };
         let [sh, sw] = strides;
         let [dh, dw] = dilations;
         let [pt, pl, pb, pr] = pads;
         Some(Self {
             inputs,
+            output_bhwc,
             output,
             geometry: [sh, sw, dh, dw, pt, pl, pb, pr],
         })
@@ -2408,9 +2431,7 @@ impl Conv2d {
         backend: &Arc<Backend>,
         shapes: &[Vec<usize>],
     ) -> Result<Box<dyn Kernel>> {
-        let output = bhwc(&self.output).ok_or_else(|| {
-            EpError::KernelFailed("ML Drift Conv output exceeds backend capacity".into())
-        })?;
+        let output = self.output_bhwc;
         let mut program = RegionProgram::new(self.inputs);
         let conv = program.emit(42, 0, 1, output, self.geometry);
         let result = if shapes.len() == 3 {
@@ -2420,6 +2441,165 @@ impl Conv2d {
             conv
         };
         program.compile(backend, shapes, self.output, result, "compile Conv")
+    }
+}
+
+/// Native Metal 3D convolution (`NCDHW`) operating on zero-copy `[B, C, D*H, W]` buffers.
+pub(super) struct Conv3d {
+    batch: i32,
+    ic: i32,
+    oc: i32,
+    ic_g: i32,
+    groups: i32,
+    in_dhw: [i32; 3],
+    k_dhw: [i32; 3],
+    out_dhw: [i32; 3],
+    strides: [i32; 3],
+    dilations: [i32; 3],
+    pads: [i32; 3],
+    output: Vec<usize>,
+    has_bias: bool,
+}
+
+impl Conv3d {
+    pub(super) fn new(node: &Node, opset: u64, shapes: &[Vec<usize>]) -> Option<Self> {
+        if node.op_type != "Conv"
+            || !node.is_default_domain()
+            || opset == 0
+            || node.outputs.len() != 1
+            || node.inputs.len() != shapes.len()
+            || node.inputs.iter().any(Option::is_none)
+        {
+            return None;
+        }
+        let [input, weights, bias @ ..] = shapes else {
+            return None;
+        };
+        let [batch, channels, id, ih, iw] = input.as_slice() else {
+            return None;
+        };
+        let [filters, filter_channels, kd, kh, kw] = weights.as_slice() else {
+            return None;
+        };
+        if bias.len() > 1 || bias.first().is_some_and(|shape| shape != &[*filters]) {
+            return None;
+        }
+        let mut strides = [1, 1, 1];
+        let mut dilations = [1, 1, 1];
+        let mut pads = [0, 0, 0, 0, 0, 0];
+        let mut groups = 1usize;
+        for (key, value) in &node.attributes {
+            match key.as_str() {
+                "auto_pad" if value.as_str() == Some("NOTSET") => {}
+                "group" => groups = usize::try_from(value.as_int()?).ok()?,
+                "kernel_shape"
+                    if value.as_ints()? == [*kd as i64, *kh as i64, *kw as i64] => {}
+                "strides" => strides = conv_attr(value, 1)?,
+                "dilations" => dilations = conv_attr(value, 1)?,
+                "pads" => pads = conv_attr(value, 0)?,
+                _ => return None,
+            }
+        }
+        if groups == 0 || filter_channels.checked_mul(groups)? != *channels || filters % groups != 0
+        {
+            return None;
+        }
+        let mut out_dhw_usize = [0usize; 3];
+        for (axis, (&extent, &kernel)) in [id, ih, iw]
+            .into_iter()
+            .zip([kd, kh, kw])
+            .enumerate()
+        {
+            let stride = strides[axis] as usize;
+            let dilation = dilations[axis] as usize;
+            let padded = extent
+                .checked_add(pads[axis] as usize)?
+                .checked_add(pads[axis + 3] as usize)?;
+            let effective = kernel
+                .checked_sub(1)?
+                .checked_mul(dilation)?
+                .checked_add(1)?;
+            i32::try_from(padded).ok()?;
+            i32::try_from(effective).ok()?;
+            out_dhw_usize[axis] = padded.checked_sub(effective)? / stride + 1;
+        }
+        let [od, oh, ow] = out_dhw_usize;
+        let in_dh = id.checked_mul(*ih)?;
+        let k_dh = kd.checked_mul(*kh)?;
+        let out_dh = od.checked_mul(oh)?;
+        bhwc(&[*batch, *channels, in_dh, *iw])?;
+        bhwc(&[*filters, *filter_channels, k_dh, *kw])?;
+        bhwc(&[*batch, *filters, out_dh, ow])?;
+        Some(Self {
+            batch: i32::try_from(*batch).ok()?,
+            ic: i32::try_from(*channels).ok()?,
+            oc: i32::try_from(*filters).ok()?,
+            ic_g: i32::try_from(*filter_channels).ok()?,
+            groups: i32::try_from(groups).ok()?,
+            in_dhw: [
+                i32::try_from(*id).ok()?,
+                i32::try_from(*ih).ok()?,
+                i32::try_from(*iw).ok()?,
+            ],
+            k_dhw: [
+                i32::try_from(*kd).ok()?,
+                i32::try_from(*kh).ok()?,
+                i32::try_from(*kw).ok()?,
+            ],
+            out_dhw: [
+                i32::try_from(od).ok()?,
+                i32::try_from(oh).ok()?,
+                i32::try_from(ow).ok()?,
+            ],
+            strides,
+            dilations,
+            pads: [pads[0], pads[1], pads[2]],
+            output: vec![*batch, *filters, od, oh, ow],
+            has_bias: bias.len() == 1,
+        })
+    }
+
+    pub(super) fn compile(
+        self,
+        backend: &Arc<Backend>,
+        shapes: &[Vec<usize>],
+    ) -> Result<Box<dyn Kernel>> {
+        let mut builder = builder::Builder::new(&backend.builder_api)?;
+        let src = builder.float_input([
+            self.batch,
+            self.ic,
+            self.in_dhw[0] * self.in_dhw[1],
+            self.in_dhw[2],
+        ])?;
+        let weights = builder.float_input([
+            self.oc,
+            self.ic_g,
+            self.k_dhw[0] * self.k_dhw[1],
+            self.k_dhw[2],
+        ])?;
+        let bias = self
+            .has_bias
+            .then(|| builder.float_input([1, self.oc, 1, 1]))
+            .transpose()?;
+        let result = spatial::convolution_3d(
+            &mut builder,
+            src,
+            weights,
+            bias,
+            self.in_dhw,
+            self.k_dhw,
+            self.out_dhw,
+            self.strides,
+            self.dilations,
+            self.pads,
+            self.groups,
+        )?;
+        let handle = builder.finish(&[result])?;
+        Ok(Box::new(super::DriftKernel {
+            handle,
+            output_shapes: vec![Some(self.output)],
+            input_shapes: shapes.to_vec(),
+        }))
     }
 }
 
@@ -3118,6 +3298,7 @@ impl Kernel for CenterCropPadKernel {
 
 pub(super) struct Deconvolution {
     inputs: Vec<[i32; 4]>,
+    output_bhwc: [i32; 4],
     output: Vec<usize>,
     geometry: [i32; 8],
 }
@@ -3133,22 +3314,74 @@ impl Deconvolution {
         let [input, weights, bias @ ..] = shapes else {
             return None;
         };
+        if let ([b, c_in, in_len], [w_in, c_out_g, kw]) = (input.as_slice(), weights.as_slice()) {
+            // 1D ConvTranspose promoted zero-copy to [B, C, 1, L].
+            let mut strides = 1i32;
+            let mut dilations = 1i32;
+            let mut pads = [0i32, 0i32];
+            let mut output_padding = 0i32;
+            let mut groups = 1usize;
+            for (key, value) in &node.attributes {
+                match key.as_str() {
+                    "auto_pad" if value.as_str() == Some("NOTSET") => {}
+                    "group" => groups = usize::try_from(value.as_int()?).ok()?,
+                    "kernel_shape" if value.as_ints()? == [*kw as i64] => {}
+                    "strides" => [strides] = conv_attr::<1>(value, 1)?,
+                    "dilations" => [dilations] = conv_attr::<1>(value, 1)?,
+                    "pads" => pads = conv_attr::<2>(value, 0)?,
+                    "output_padding" => [output_padding] = conv_attr::<1>(value, 0)?,
+                    _ => return None,
+                }
+            }
+            if groups == 0 || *w_in != *c_in || *c_in % groups != 0 || *c_out_g == 0 || *kw == 0 {
+                return None;
+            }
+            if output_padding >= strides && output_padding >= dilations {
+                return None;
+            }
+            let c_out = c_out_g.checked_mul(groups)?;
+            if bias.len() > 1 || bias.first().is_some_and(|shape| shape != &[c_out]) {
+                return None;
+            }
+            let eff_k = (*kw - 1)
+                .checked_mul(dilations as usize)?
+                .checked_add(1)?;
+            let base = (strides as usize)
+                .checked_mul(in_len.checked_sub(1)?)?
+                .checked_add(output_padding as usize)?
+                .checked_add(eff_k)?;
+            let out_len = base.checked_sub((pads[0] + pads[1]) as usize)?;
+            let mut inputs = vec![
+                bhwc(&[*b, *c_in, 1, *in_len])?,
+                bhwc(&[*w_in, *c_out_g, 1, *kw])?,
+            ];
+            if bias.len() == 1 {
+                inputs.push(bhwc(&[c_out])?);
+            }
+            let output_bhwc = bhwc(&[*b, c_out, 1, out_len])?;
+            return Some(Self {
+                inputs,
+                output_bhwc,
+                output: vec![*b, c_out, out_len],
+                geometry: [1, strides, 1, dilations, 0, pads[0], 0, pads[1]],
+            });
+        }
         let spec = onnx_runtime_ir::conv::Transpose2d::parse(node).ok()?;
         let output = spec.output_shape(input, weights).ok()?;
         if bias.len() > 1 || bias.first().is_some_and(|shape| shape != &[output[1]]) {
             return None;
         }
-        bhwc(&output)?;
+        let output_bhwc = bhwc(&output)?;
         let [sh, sw] = spec.strides;
-        let [oh, ow] = spec.output_padding;
         let [pt, pl, pb, pr] = spec.pads;
         Some(Self {
             inputs: shapes
                 .iter()
                 .map(|shape| bhwc(shape))
                 .collect::<Option<_>>()?,
+            output_bhwc,
             output: output.to_vec(),
-            geometry: [sh, sw, oh, ow, pt, pl, pb, pr],
+            geometry: [sh, sw, 1, 1, pt, pl, pb, pr],
         })
     }
 
@@ -3157,9 +3390,7 @@ impl Deconvolution {
         backend: &Arc<Backend>,
         shapes: &[Vec<usize>],
     ) -> Result<Box<dyn Kernel>> {
-        let output = bhwc(&self.output).ok_or_else(|| {
-            EpError::KernelFailed("ML Drift ConvTranspose output exceeds backend capacity".into())
-        })?;
+        let output = self.output_bhwc;
         let mut program = RegionProgram::new(self.inputs);
         let conv = program.emit(56, 0, 1, output, self.geometry);
         let result = if shapes.len() == 3 {
@@ -3177,3 +3408,74 @@ impl Deconvolution {
         )
     }
 }
+
+#[cfg(test)]
+mod world_model_spatial_tests {
+    use super::*;
+    use onnx_runtime_ir::ValueId;
+
+    #[test]
+    fn conv_1d_and_3d_admit_audio_and_video_vae_geometries() {
+        // 1D dilated audio ConvNeXt (AVAE)
+        let mut node_1d = Node::new(
+            NodeId(0),
+            "Conv",
+            vec![Some(ValueId(0)), Some(ValueId(1)), Some(ValueId(2))],
+            vec![ValueId(3)],
+        );
+        node_1d.attributes.insert("dilations".into(), Attribute::Ints(vec![3]));
+        node_1d.attributes.insert("pads".into(), Attribute::Ints(vec![9, 9]));
+        let c1d = Conv2d::new(&node_1d, 24, &[vec![1, 64, 32], vec![64, 64, 7], vec![64]])
+            .expect("1D dilated Conv should be admitted");
+        assert_eq!(c1d.output, vec![1, 64, 32]);
+        assert_eq!(c1d.output_bhwc, [1, 64, 1, 32]);
+        assert_eq!(c1d.geometry, [1, 1, 1, 3, 0, 9, 0, 9]);
+
+        // 3D causal video VAE Conv (Wan2.2: asymmetric temporal padding [2, 1, 1, 0, 1, 1])
+        let mut node_3d = Node::new(
+            NodeId(1),
+            "Conv",
+            vec![Some(ValueId(0)), Some(ValueId(1)), Some(ValueId(2))],
+            vec![ValueId(3)],
+        );
+        node_3d
+            .attributes
+            .insert("pads".into(), Attribute::Ints(vec![2, 1, 1, 0, 1, 1]));
+        let c3d = Conv3d::new(
+            &node_3d,
+            24,
+            &[vec![1, 48, 5, 16, 16], vec![128, 48, 3, 3, 3], vec![128]],
+        )
+        .expect("3D causal Conv should be admitted");
+        assert_eq!(c3d.output, vec![1, 128, 5, 16, 16]);
+        assert_eq!(c3d.in_dhw, [5, 16, 16]);
+        assert_eq!(c3d.k_dhw, [3, 3, 3]);
+        assert_eq!(c3d.pads, [2, 1, 1]);
+        assert!(c3d.has_bias);
+    }
+
+    #[test]
+    fn conv_transpose_1d_admits_oobleck_audio_decoder_geometry() {
+        // Oobleck decoder block: stride=5, kernel=10, pad=3, output_padding=1
+        let mut node = Node::new(
+            NodeId(0),
+            "ConvTranspose",
+            vec![Some(ValueId(0)), Some(ValueId(1)), Some(ValueId(2))],
+            vec![ValueId(3)],
+        );
+        node.attributes.insert("strides".into(), Attribute::Ints(vec![5]));
+        node.attributes.insert("pads".into(), Attribute::Ints(vec![3, 3]));
+        node.attributes
+            .insert("output_padding".into(), Attribute::Ints(vec![1]));
+        let deconv = Deconvolution::new(
+            &node,
+            &[vec![1, 64, 10], vec![64, 32, 10], vec![32]],
+        )
+        .expect("1D ConvTranspose with output_padding should be admitted");
+        // (10 - 1) * 5 + 1 + 10 - 6 = 50
+        assert_eq!(deconv.output, vec![1, 32, 50]);
+        assert_eq!(deconv.output_bhwc, [1, 32, 1, 50]);
+        assert_eq!(deconv.geometry, [1, 5, 1, 1, 0, 3, 0, 3]);
+    }
+}
+

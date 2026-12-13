@@ -334,6 +334,7 @@ MAIN_FUNCTION($0) {{
   float min_p = p0.w;
   bool is_greedy = (p1.x != 0.0f) || (temp <= 0.0f) || (top_k == 1);
   float rng_val = clamp(p1.y, 0.0f, 1.0f);
+  bool temp_last = (p1.z != 0.0f);
   if (top_k > {TOPK_SLOTS}) top_k = {TOPK_SLOTS};
   if (top_k < 1) top_k = 1;
 
@@ -408,7 +409,9 @@ MAIN_FUNCTION($0) {{
     }}
   }}
 
-  // Apply Temperature -> TopP -> MinP -> ascending-id categorical draw on thread 0 (<= 64 items).
+  // Apply filters + categorical draw on thread 0 (<= 64 items):
+  // - temp_last == false: Temperature -> TopP -> MinP -> Categorical
+  // - temp_last == true:  TopP -> MinP -> Temperature -> Categorical (llama.cpp default)
   if (local == 0) {{
     float vals[{TOPK_SLOTS}];
     int ids[{TOPK_SLOTS}];
@@ -419,7 +422,7 @@ MAIN_FUNCTION($0) {{
       uint k = tg_keys[i];
       uint bits = (k & 0x80000000u) != 0u ? (k ^ 0x80000000u) : ~k;
       float v = ucl::Reinterpret<uint, float>(bits);
-      if (temp != 1.0f) v /= temp;
+      if (!temp_last && temp != 1.0f) v /= temp;
       vals[count] = v;
       ids[count] = id;
       count += 1;
@@ -448,15 +451,27 @@ MAIN_FUNCTION($0) {{
         }}
       }}
     }}
-    // Min-P truncation relative to max probability (weights[0] == 1.0).
+    // Min-P truncation relative to post-TopP renormalized max probability.
+    float p_sum = 0.0f;
+    for (int i = 0; i < p_count; ++i) p_sum += weights[i];
+    float min_p_thresh = (min_p > 0.0f && p_sum > 0.0f) ? (min(min_p, 1.0f) * (weights[0] / p_sum)) : 0.0f;
     int surv_ids[{TOPK_SLOTS}];
+    float surv_vals[{TOPK_SLOTS}];
     float surv_w[{TOPK_SLOTS}];
     int surv = 0;
     for (int i = 0; i < p_count; ++i) {{
-      if (min_p <= 0.0f || weights[i] >= min_p || surv == 0) {{
+      float prob = (p_sum > 0.0f) ? (weights[i] / p_sum) : 0.0f;
+      if (min_p <= 0.0f || prob >= min_p_thresh || surv == 0) {{
         surv_ids[surv] = ids[i];
+        surv_vals[surv] = vals[i];
         surv_w[surv] = weights[i];
         surv += 1;
+      }}
+    }}
+    if (temp_last && temp != 1.0f) {{
+      float max_s = surv_vals[0] / temp;
+      for (int i = 0; i < surv; ++i) {{
+        surv_w[i] = exp(surv_vals[i] / temp - max_s);
       }}
     }}
     // Sort survivors by ascending token ID to match CPU `sample_categorical` order.

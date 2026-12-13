@@ -313,17 +313,17 @@ fn strict_metal(
     let plugin = PathBuf::from(
         std::env::var_os("NXRT_ML_DRIFT_TEST_PLUGIN").context("set NXRT_ML_DRIFT_TEST_PLUGIN")?,
     );
-    Ok(Arc::new(
-        PluginExecutionProvider::new(
+    Ok(Arc::new(PluginExecutionProvider::new(
+        onnx_runtime_session::NativePluginSpec::host(
             plugin,
             Some("ml_drift:metal".into()),
             "ml_drift",
             "metal",
-            cpu,
             Default::default(),
-        )?
-        .without_cpu_fallback(),
-    ))
+            onnx_runtime_session::HostPluginPlacement::Exclusive,
+        )?,
+        cpu,
+    )?))
 }
 
 #[test]
@@ -10157,12 +10157,15 @@ fn gguf_local_mul_mat_declined_metal() -> anyhow::Result<()> {
         std::env::var_os("NXRT_ML_DRIFT_TEST_PLUGIN").context("set NXRT_ML_DRIFT_TEST_PLUGIN")?,
     );
     let provider = PluginExecutionProvider::new(
-        plugin,
-        Some("ml_drift:metal".into()),
-        "ml_drift",
-        "metal",
+        onnx_runtime_session::NativePluginSpec::host(
+            plugin,
+            Some("ml_drift:metal".into()),
+            "ml_drift",
+            "metal",
+            Default::default(),
+            onnx_runtime_session::HostPluginPlacement::AllowCpuFallback,
+        )?,
         Arc::new(CpuExecutionProvider::new()?),
-        Default::default(),
     )?;
     check_gguf_local_mul_mat(Arc::new(provider), false, true)
 }

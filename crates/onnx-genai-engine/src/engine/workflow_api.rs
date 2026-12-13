@@ -292,6 +292,27 @@ impl Engine {
         self.workflow_runtime_mut().run_pipeline_outputs(request)
     }
 
+    /// Execute either the root workflow (`None`) or a named sibling program
+    /// declared in `pipeline.additional_workflows` (`Some(name)`), sharing the
+    /// loaded component weights while preserving independent per-program state.
+    pub fn run_named_pipeline_outputs(
+        &mut self,
+        workflow_name: Option<&str>,
+        request: PipelineGenerateRequest,
+    ) -> anyhow::Result<PipelineOutputs> {
+        match workflow_name {
+            None => self.run_pipeline_outputs(request),
+            Some(name) => {
+                self.reject_candidate_tree_raw_workflow_api("Engine::run_named_pipeline_outputs")?;
+                self.reject_dflash_raw_workflow_api("Engine::run_named_pipeline_outputs")?;
+                let request = self.apply_pipeline_request_defaults(request)?;
+                crate::execution_metrics::uncovered_operation();
+                self.workflow_runtime()
+                    .run_named_program_outputs(name, request)
+            }
+        }
+    }
+
     /// Execute an authored generation workflow and preserve its structured
     /// outputs (for example codec PCM), using the canonical request-local host.
     /// Independent policy streams require an explicit per-policy contract.
@@ -628,6 +649,16 @@ impl Engine {
         role: onnx_genai_metadata::WorkflowOutputRole,
     ) -> Option<&'a onnx_genai_model_io::Value> {
         self.workflow.structured_output_for_role(outputs, role)
+    }
+
+    /// Return the aggregate output or first row-wise output for an exact
+    /// declared workflow output name.
+    pub fn structured_output_for_name<'a>(
+        &self,
+        outputs: &'a PipelineOutputs,
+        name: &str,
+    ) -> Option<&'a onnx_genai_model_io::Value> {
+        self.workflow.structured_output_for_name(outputs, name)
     }
 
     pub fn output_rows_for_role<'a>(

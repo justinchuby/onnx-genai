@@ -3,8 +3,13 @@
 use std::{path::PathBuf, sync::Arc};
 
 use onnx_runtime_ep_cpu::CpuExecutionProvider;
-use onnx_runtime_ir::{DataType, Graph, Node, NodeId, TensorData, WeightRef, static_shape};
-use onnx_runtime_session::{InferenceSession, PluginExecutionProvider, Tensor};
+use onnx_runtime_ir::{
+    DataType, DeviceType, Graph, Node, NodeId, TensorData, WeightRef, static_shape,
+};
+use onnx_runtime_session::{
+    InferenceSession, PluginDeviceEnumeration, PluginDeviceFactory, PluginDeviceGeometry,
+    PluginExecutionProvider, StrictDevicePluginSpec, Tensor,
+};
 
 fn cuda_plugin_path() -> Result<PathBuf, Box<dyn std::error::Error>> {
     Ok(std::env::var_os("NXRT_CUDA_PLUGIN_PATH")
@@ -39,18 +44,20 @@ fn trusted_cuda_plugin_executes_without_cpu_fallback() -> Result<(), Box<dyn std
     let build = |library, extent| {
         // SAFETY: the runner supplies a trusted CUDA plugin whose stream work
         // completes before synchronous readback returns the staged output.
-        let plugin = unsafe {
-            PluginExecutionProvider::new_trusted_device(
+        let spec = unsafe {
+            StrictDevicePluginSpec::new(
                 library,
                 None,
                 "cuda_ep",
-                "cuda:0",
-                cpu.clone(),
+                DeviceType::Cuda,
                 Default::default(),
-                true,
+                PluginDeviceFactory::Standard(PluginDeviceEnumeration::Plugin),
+                PluginDeviceGeometry::Static,
             )
         }
         .expect("configure the trusted CUDA Device profile");
+        let plugin = PluginExecutionProvider::new(spec, cpu.clone())
+            .expect("bind trusted CUDA Device provider to CPU staging");
         InferenceSession::builder()
             .model_graph(relu_graph(extent), Default::default())
             .execution_provider(Arc::new(plugin))
@@ -149,18 +156,18 @@ fn governed_cuda_plugin_denies_then_runs_with_host_funding()
     )?);
     let build = |graph| -> Result<InferenceSession, Box<dyn std::error::Error>> {
         // SAFETY: the runner supplies a trusted image with synchronous readback.
-        let plugin = unsafe {
-            PluginExecutionProvider::new_trusted_device(
+        let spec = unsafe {
+            StrictDevicePluginSpec::new(
                 path.clone(),
                 None,
                 "cuda_ep",
-                "cuda:0",
-                cpu.clone(),
+                DeviceType::Cuda,
                 Default::default(),
-                true,
+                PluginDeviceFactory::Governed(memory.clone()),
+                PluginDeviceGeometry::Static,
             )
-        }?
-        .require_governed_factory(memory.clone())?;
+        }?;
+        let plugin = PluginExecutionProvider::new(spec, cpu.clone())?;
         Ok(InferenceSession::builder()
             .model_graph(graph, Default::default())
             .execution_provider(Arc::new(plugin))
@@ -287,7 +294,10 @@ fn governed_cuda_plugin_denies_then_runs_with_host_funding()
 #[test]
 #[ignore = "requires an NVIDIA GPU and a separately built CUDA cdylib; set NXRT_CUDA_PLUGIN_PATH"]
 fn trusted_cuda_plugin_reuses_resident_input() -> Result<(), Box<dyn std::error::Error>> {
-    use onnx_runtime_ep_api::abi::{PluginDeviceInput, PluginExecutionPlan, PluginLibrary};
+    use onnx_runtime_ep_api::abi::{
+        PluginDeviceInput, PluginDeviceOutput, PluginExecutionPlan, PluginLibrary,
+        PluginOutputDisposition,
+    };
 
     let path = cuda_plugin_path()?;
     let cpu = Arc::new(CpuExecutionProvider::initialized_with_resources(
@@ -306,12 +316,21 @@ fn trusted_cuda_plugin_reuses_resident_input() -> Result<(), Box<dyn std::error:
         cpu,
     )?;
     let seed = [-3_f32, 2., -1., 5.].map(f32::to_ne_bytes).concat();
-    let resident = kernel.execute_to_device(vec![PluginDeviceInput::Host(&seed)])?;
-    let first = kernel.execute_to_device(vec![PluginDeviceInput::Resident(&resident)])?;
-    let second = kernel.execute_to_device(vec![PluginDeviceInput::Resident(&resident)])?;
+    let invocation = kernel.prepare_device_invocation(&[PluginOutputDisposition::Resident])?;
+    let run = |input| {
+        let mut outputs = invocation.run(vec![input], None)?;
+        assert_eq!(outputs.len(), 1);
+        let Some(PluginDeviceOutput::Resident(output)) = outputs.pop() else {
+            panic!("expected a resident output");
+        };
+        Ok::<_, onnx_runtime_ep_api::EpError>(output)
+    };
+    let resident = run(PluginDeviceInput::Host(&seed))?;
+    let first = run(PluginDeviceInput::Resident(&resident))?;
+    let second = run(PluginDeviceInput::Resident(&resident))?;
     // Both independently produced outputs can also serve as resident inputs.
     for output in [&first, &second] {
-        kernel.execute_to_device(vec![PluginDeviceInput::Resident(output)])?;
+        run(PluginDeviceInput::Resident(output))?;
     }
     Ok(())
 }

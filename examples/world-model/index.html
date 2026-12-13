@@ -1,0 +1,1094 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>Omnimodal World Model Studio — onnx-genai</title>
+  <style>
+    :root {
+      --bg: #0b0f17;
+      --surface: #121826;
+      --surface-2: #192235;
+      --border: #26324a;
+      --text: #e6edf7;
+      --muted: #93a4c3;
+      --accent: #3b82f6;
+      --accent-2: #22c55e;
+      --warn: #f59e0b;
+      --err: #ef4444;
+      --radius: 10px;
+      --mono: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+      --sans: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+    }
+    * { box-sizing: border-box; }
+    body {
+      margin: 0;
+      font-family: var(--sans);
+      background: var(--bg);
+      color: var(--text);
+      line-height: 1.45;
+    }
+    header {
+      position: sticky;
+      top: 0;
+      z-index: 10;
+      background: rgba(11, 15, 23, 0.94);
+      backdrop-filter: blur(8px);
+      border-bottom: 1px solid var(--border);
+      padding: 12px 20px;
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      gap: 12px;
+      justify-content: space-between;
+    }
+    .brand {
+      display: flex;
+      align-items: center;
+      gap: 10px;
+      font-weight: 600;
+      font-size: 16px;
+    }
+    .badge {
+      font-size: 11px;
+      font-family: var(--mono);
+      padding: 2px 8px;
+      border-radius: 999px;
+      border: 1px solid var(--border);
+      background: var(--surface-2);
+      color: var(--muted);
+    }
+    .badge.ok { border-color: #166534; color: #86efac; background: #052e16; }
+    .badge.err { border-color: #7f1d1d; color: #fca5a5; background: #2c0b0e; }
+    .server-bar {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      gap: 8px;
+    }
+    .server-bar input, .server-bar select {
+      background: var(--surface);
+      border: 1px solid var(--border);
+      color: var(--text);
+      border-radius: 7px;
+      padding: 6px 10px;
+      font-size: 13px;
+    }
+    .server-bar input[type="url"] { width: 220px; font-family: var(--mono); }
+    .server-bar input[type="password"] { width: 150px; }
+    button {
+      background: var(--accent);
+      color: #fff;
+      border: 0;
+      border-radius: 7px;
+      padding: 7px 14px;
+      font-size: 13px;
+      font-weight: 500;
+      cursor: pointer;
+    }
+    button:hover { filter: brightness(1.08); }
+    button:disabled { opacity: 0.55; cursor: not-allowed; }
+    button.secondary {
+      background: var(--surface-2);
+      color: var(--text);
+      border: 1px solid var(--border);
+    }
+    nav.tabs {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 6px;
+      padding: 12px 20px 0;
+      border-bottom: 1px solid var(--border);
+      background: var(--surface);
+    }
+    nav.tabs button.tab {
+      background: transparent;
+      color: var(--muted);
+      border: 1px solid transparent;
+      border-bottom: 0;
+      border-radius: 8px 8px 0 0;
+      padding: 9px 14px;
+      font-size: 13px;
+    }
+    nav.tabs button.tab.active {
+      background: var(--bg);
+      color: var(--text);
+      border-color: var(--border);
+      font-weight: 600;
+    }
+    main {
+      max-width: 1320px;
+      margin: 0 auto;
+      padding: 20px;
+    }
+    .panel { display: none; }
+    .panel.active { display: grid; grid-template-columns: minmax(340px, 440px) 1fr; gap: 20px; }
+    @media (max-width: 900px) { .panel.active { grid-template-columns: 1fr; } }
+    .card {
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: var(--radius);
+      padding: 16px;
+      display: flex;
+      flex-direction: column;
+      gap: 12px;
+    }
+    .card h2 {
+      margin: 0;
+      font-size: 15px;
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+    }
+    .route-pill {
+      font-family: var(--mono);
+      font-size: 11px;
+      color: #93c5fd;
+      background: #172554;
+      border: 1px solid #1d4ed8;
+      border-radius: 5px;
+      padding: 2px 7px;
+    }
+    label {
+      display: flex;
+      flex-direction: column;
+      gap: 4px;
+      font-size: 12px;
+      color: var(--muted);
+    }
+    label.inline {
+      flex-direction: row;
+      align-items: center;
+      gap: 8px;
+      color: var(--text);
+      font-size: 13px;
+    }
+    input[type="text"], input[type="number"], select, textarea {
+      width: 100%;
+      background: var(--bg);
+      border: 1px solid var(--border);
+      color: var(--text);
+      border-radius: 7px;
+      padding: 8px 10px;
+      font-size: 13px;
+      font-family: var(--sans);
+    }
+    textarea { min-height: 78px; resize: vertical; }
+    textarea.mono { font-family: var(--mono); font-size: 12px; }
+    .row { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 10px; }
+    .row-3 { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 10px; }
+    .actions-bar { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; }
+    .output-stage {
+      min-height: 360px;
+      display: flex;
+      flex-direction: column;
+      gap: 12px;
+    }
+    .media-box {
+      background: var(--bg);
+      border: 1px solid var(--border);
+      border-radius: 8px;
+      padding: 12px;
+      min-height: 220px;
+      display: flex;
+      flex-direction: column;
+      align-items: center;
+      justify-content: center;
+      gap: 10px;
+    }
+    .media-box img, .media-box video {
+      max-width: 100%;
+      max-height: 460px;
+      border-radius: 6px;
+      background: #000;
+    }
+    .media-box audio { width: 100%; }
+    pre.json-out {
+      margin: 0;
+      background: var(--bg);
+      border: 1px solid var(--border);
+      border-radius: 8px;
+      padding: 10px;
+      font-family: var(--mono);
+      font-size: 12px;
+      max-height: 260px;
+      overflow: auto;
+      white-space: pre-wrap;
+      word-break: break-word;
+    }
+    .status-line {
+      font-family: var(--mono);
+      font-size: 12px;
+      color: var(--muted);
+    }
+    .status-line.err { color: #fca5a5; }
+    .status-line.ok { color: #86efac; }
+    .progress-track {
+      width: 100%;
+      height: 6px;
+      border-radius: 999px;
+      background: var(--surface-2);
+      overflow: hidden;
+    }
+    .progress-bar {
+      height: 100%;
+      width: 0%;
+      background: linear-gradient(90deg, var(--accent), var(--accent-2));
+      transition: width 0.2s ease;
+    }
+    .chat-log {
+      flex: 1;
+      min-height: 280px;
+      max-height: 480px;
+      overflow-y: auto;
+      background: var(--bg);
+      border: 1px solid var(--border);
+      border-radius: 8px;
+      padding: 12px;
+      display: flex;
+      flex-direction: column;
+      gap: 10px;
+    }
+    .msg {
+      padding: 9px 12px;
+      border-radius: 8px;
+      font-size: 13px;
+      white-space: pre-wrap;
+      max-width: 90%;
+    }
+    .msg.user { align-self: flex-end; background: #1e3a8a; }
+    .msg.assistant { align-self: flex-start; background: var(--surface-2); border: 1px solid var(--border); }
+    canvas.action-chart {
+      width: 100%;
+      height: 220px;
+      background: var(--bg);
+      border: 1px solid var(--border);
+      border-radius: 8px;
+    }
+  </style>
+</head>
+<body>
+  <header>
+    <div class="brand">
+      <span>Omnimodal World Model Studio</span>
+      <span id="healthBadge" class="badge">disconnected</span>
+    </div>
+    <div class="server-bar">
+      <input id="serverUrl" type="url" value="http://127.0.0.1:8080" aria-label="Server URL" placeholder="http://127.0.0.1:8080" />
+      <select id="modelSelect" aria-label="Model"><option value="">(default model)</option></select>
+      <input id="apiKey" type="password" aria-label="Optional API key" placeholder="API key (optional)" autocomplete="off" />
+      <button id="connectBtn" class="secondary" type="button">Check server</button>
+    </div>
+  </header>
+
+  <nav class="tabs" role="tablist">
+    <button class="tab active" data-tab="nim" role="tab" aria-selected="true">Unified NIM (/v1/infer)</button>
+    <button class="tab" data-tab="videos" role="tab" aria-selected="false">Video + Audio (/v1/videos)</button>
+    <button class="tab" data-tab="images" role="tab" aria-selected="false">Images (/v1/images/generations)</button>
+    <button class="tab" data-tab="actions" role="tab" aria-selected="false">Action Policy (/v1/actions/generations)</button>
+    <button class="tab" data-tab="chat" role="tab" aria-selected="false">Reasoner Chat (/v1/chat/completions)</button>
+  </nav>
+
+  <main>
+    <!-- TAB 1: Unified NIM /v1/infer -->
+    <section id="tab-nim" class="panel active">
+      <div class="card">
+        <h2>NVIDIA NIM Unified Route <span class="route-pill">POST /v1/infer</span></h2>
+        <label>Mode (<code>model_mode</code>)
+          <select id="nimMode">
+            <option value="">auto (infer from payload)</option>
+            <option value="t2i">t2i — Text to Image</option>
+            <option value="t2v">t2v — Text to Video</option>
+            <option value="i2v">i2v — Image to Video</option>
+            <option value="v2v">v2v — Video to Video</option>
+            <option value="sim_transfer">sim_transfer — Sim-to-Real Transfer</option>
+            <option value="policy">policy — Visual Action Policy</option>
+            <option value="forward_dynamics">forward_dynamics — Action-Conditioned Video Rollout</option>
+            <option value="inverse_dynamics">inverse_dynamics — Video to Action Inference</option>
+            <option value="reason">reason — Multimodal Reasoning</option>
+          </select>
+        </label>
+        <label>Prompt
+          <textarea id="nimPrompt" placeholder="A robot arm picks up a red mug on a sunlit workbench."></textarea>
+        </label>
+        <label>Negative prompt (optional)
+          <input id="nimNegPrompt" type="text" placeholder="blurry, distorted, low quality" />
+        </label>
+        <div class="row-3">
+          <label>Size <input id="nimSize" type="text" value="1280x720" placeholder="1280x720" /></label>
+          <label>Frames <input id="nimFrames" type="number" min="1" value="17" /></label>
+          <label>FPS <input id="nimFps" type="number" min="1" step="0.5" value="24" /></label>
+        </div>
+        <div class="row-3">
+          <label>Steps <input id="nimSteps" type="number" min="1" value="20" /></label>
+          <label>Guidance <input id="nimGuidance" type="number" step="0.5" value="6.0" /></label>
+          <label>Seed <input id="nimSeed" type="number" value="42" /></label>
+        </div>
+        <label class="inline"><input id="nimAudio" type="checkbox" /> Enable synchronized 48 kHz stereo audio (<code>enable_sound</code>)</label>
+        <label>Reference Image / Video (optional)
+          <input id="nimRefFile" type="file" accept="image/*,video/*" />
+        </label>
+        <div class="row">
+          <label>Action Embodiment Domain ID
+            <select id="nimDomain">
+              <option value="">(none)</option>
+              <option value="1">1 — av (9D Autonomous Vehicle)</option>
+              <option value="2">2 — camera_pose (9D Camera)</option>
+              <option value="8">8 — droid_lerobot (10D Franka)</option>
+              <option value="6">6 — umi (10D UMI)</option>
+              <option value="12">12 — robomind-franka-dual (20D Dual Arm)</option>
+              <option value="15">15 — agibotworld (29D Humanoid)</option>
+              <option value="3">3 — hand_pose (57D Egocentric Hands)</option>
+            </select>
+          </label>
+          <label>Action Chunk Size <input id="nimChunkSize" type="number" min="1" value="16" /></label>
+        </div>
+        <label>Conditioning Action Trajectory JSON (optional, for <code>forward_dynamics</code>)
+          <textarea id="nimActionJson" class="mono" placeholder='[[0.01, 0.0, 0.0, 1, 0, 0, 0, 1, 0]]'></textarea>
+        </label>
+        <div class="actions-bar">
+          <button id="nimRunBtn" type="button">Run /v1/infer</button>
+          <span id="nimStatus" class="status-line">Ready</span>
+        </div>
+      </div>
+      <div class="card output-stage">
+        <h2>NIM Result Envelope</h2>
+        <div id="nimMediaBox" class="media-box"><span class="status-line">Generated image, MP4 video, audio, or reasoning text will appear here.</span></div>
+        <pre id="nimRawJson" class="json-out">{}</pre>
+      </div>
+    </section>
+
+    <!-- TAB 2: Video Studio (/v1/videos & /v1/videos/sync) -->
+    <section id="tab-videos" class="panel">
+      <div class="card">
+        <h2>Video + Audio Generation <span class="route-pill">POST /v1/videos</span></h2>
+        <div class="row">
+          <label>Delivery mode
+            <select id="vidDelivery">
+              <option value="async">Async Job Queue (POST /v1/videos + poll)</option>
+              <option value="sync">Direct Sync Stream (POST /v1/videos/sync)</option>
+            </select>
+          </label>
+          <label>Request encoding
+            <select id="vidEncoding">
+              <option value="json">application/json</option>
+              <option value="multipart">multipart/form-data</option>
+            </select>
+          </label>
+        </div>
+        <label>Prompt
+          <textarea id="vidPrompt" placeholder="Waves crash softly against a basalt cliff at sunset, cinematic 24fps."></textarea>
+        </label>
+        <div class="row-3">
+          <label>Size <input id="vidSize" type="text" value="1280x720" /></label>
+          <label>Seconds <input id="vidSeconds" type="number" min="0.2" step="0.5" value="2" /></label>
+          <label>FPS <input id="vidFps" type="number" min="1" value="24" /></label>
+        </div>
+        <div class="row-3">
+          <label>Steps <input id="vidSteps" type="number" min="1" value="20" /></label>
+          <label>Guidance <input id="vidGuidance" type="number" step="0.5" value="6.0" /></label>
+          <label>Seed <input id="vidSeed" type="number" value="0" /></label>
+        </div>
+        <label class="inline"><input id="vidAudio" type="checkbox" checked /> Mux 48 kHz stereo audio track into MP4</label>
+        <label>Input reference image or video (I2V / V2V, optional)
+          <input id="vidRefFile" type="file" accept="image/*,video/*" />
+        </label>
+        <div class="actions-bar">
+          <button id="vidRunBtn" type="button">Generate Video</button>
+          <span id="vidStatus" class="status-line">Ready</span>
+        </div>
+        <div class="progress-track"><div id="vidProgress" class="progress-bar"></div></div>
+      </div>
+      <div class="card output-stage">
+        <h2>Video Playback &amp; Job Metadata</h2>
+        <div id="vidMediaBox" class="media-box"><span class="status-line">MP4 stream will render here with controls and download link.</span></div>
+        <pre id="vidRawJson" class="json-out">{}</pre>
+      </div>
+    </section>
+
+    <!-- TAB 3: Image Generation (/v1/images/generations) -->
+    <section id="tab-images" class="panel">
+      <div class="card">
+        <h2>Text-to-Image <span class="route-pill">POST /v1/images/generations</span></h2>
+        <label>Prompt
+          <textarea id="imgPrompt" placeholder="A photorealistic studio macro of a glass prism refracting light onto brushed aluminum."></textarea>
+        </label>
+        <div class="row-3">
+          <label>Size <input id="imgSize" type="text" value="1024x1024" /></label>
+          <label>Format
+            <select id="imgFormat">
+              <option value="png">png</option>
+              <option value="jpeg">jpeg</option>
+            </select>
+          </label>
+          <label>Count (n) <input id="imgCount" type="number" min="1" max="4" value="1" /></label>
+        </div>
+        <div class="actions-bar">
+          <button id="imgRunBtn" type="button">Generate Image</button>
+          <span id="imgStatus" class="status-line">Ready</span>
+        </div>
+      </div>
+      <div class="card output-stage">
+        <h2>Generated Images</h2>
+        <div id="imgMediaBox" class="media-box"><span class="status-line">Generated PNG/JPEG images will appear here.</span></div>
+        <pre id="imgRawJson" class="json-out">{}</pre>
+      </div>
+    </section>
+
+    <!-- TAB 4: Robotics Action Policy (/v1/actions/generations) -->
+    <section id="tab-actions" class="panel">
+      <div class="card">
+        <h2>Robotics Action Policy <span class="route-pill">POST /v1/actions/generations</span></h2>
+        <div class="row">
+          <label>Mode
+            <select id="actMode">
+              <option value="policy">policy (observation -> action chunk)</option>
+              <option value="forward_dynamics">forward_dynamics (image + actions -> video)</option>
+              <option value="inverse_dynamics">inverse_dynamics (video -> action chunk)</option>
+            </select>
+          </label>
+          <label>Embodiment Domain ID
+            <select id="actDomain">
+              <option value="1">1 — av (9D)</option>
+              <option value="2">2 — camera_pose (9D)</option>
+              <option value="8">8 — droid_lerobot (10D)</option>
+              <option value="6">6 — umi (10D)</option>
+              <option value="12">12 — robomind-franka-dual (20D)</option>
+              <option value="15">15 — agibotworld (29D)</option>
+              <option value="3">3 — hand_pose (57D)</option>
+            </select>
+          </label>
+        </div>
+        <label>Task Instruction / Prompt
+          <textarea id="actPrompt" placeholder="Grasp the blue cup and place it on the wooden tray."></textarea>
+        </label>
+        <div class="row-3">
+          <label>Chunk size <input id="actChunkSize" type="number" min="1" value="16" /></label>
+          <label>Steps <input id="actSteps" type="number" min="1" value="20" /></label>
+          <label>Seed <input id="actSeed" type="number" value="0" /></label>
+        </div>
+        <label class="inline"><input id="actReturnVideo" type="checkbox" checked /> Return predicted rollout video alongside actions</label>
+        <label>Observation Image or Video
+          <input id="actObsFile" type="file" accept="image/*,video/*" />
+        </label>
+        <label>Input Actions / Robot State JSON (for <code>forward_dynamics</code>)
+          <textarea id="actInputJson" class="mono" placeholder='[[0.0, 0.01, 0.0, 1, 0, 0, 0, 1, 0]]'></textarea>
+        </label>
+        <div class="actions-bar">
+          <button id="actRunBtn" type="button">Predict Actions</button>
+          <span id="actStatus" class="status-line">Ready</span>
+        </div>
+      </div>
+      <div class="card output-stage">
+        <h2>Predicted Action Trajectory</h2>
+        <canvas id="actCanvas" class="action-chart" width="640" height="220"></canvas>
+        <div id="actVideoBox" class="media-box" style="min-height: 120px;"><span class="status-line">Optional predicted rollout video appears here.</span></div>
+        <pre id="actRawJson" class="json-out">{}</pre>
+      </div>
+    </section>
+
+    <!-- TAB 5: Multimodal Reasoner Chat (/v1/chat/completions) -->
+    <section id="tab-chat" class="panel">
+      <div class="card">
+        <h2>Multimodal Reasoner <span class="route-pill">POST /v1/chat/completions</span></h2>
+        <label>System Prompt (optional)
+          <input id="chatSystem" type="text" placeholder="You are a helpful physical AI world reasoner." />
+        </label>
+        <label>User Message
+          <textarea id="chatInput" placeholder="Describe the physical interactions and spatial layout in this scene."></textarea>
+        </label>
+        <label>Attach Image (optional)
+          <input id="chatImageFile" type="file" accept="image/*" />
+        </label>
+        <div class="row">
+          <label>Max tokens <input id="chatMaxTokens" type="number" min="1" value="512" /></label>
+          <label>Temperature <input id="chatTemp" type="number" min="0" max="2" step="0.1" value="0.2" /></label>
+        </div>
+        <div class="actions-bar">
+          <button id="chatSendBtn" type="button">Send</button>
+          <button id="chatClearBtn" class="secondary" type="button">Clear history</button>
+          <span id="chatStatus" class="status-line">Ready</span>
+        </div>
+      </div>
+      <div class="card output-stage">
+        <h2>Conversation</h2>
+        <div id="chatLog" class="chat-log"></div>
+      </div>
+    </section>
+  </main>
+
+  <script>
+    (() => {
+      const $ = (id) => document.getElementById(id);
+      const chatHistory = [];
+      let activeObjectUrls = [];
+
+      function revokeObjectUrls() {
+        for (const u of activeObjectUrls) URL.revokeObjectURL(u);
+        activeObjectUrls = [];
+      }
+
+      function baseUrl() {
+        return $("serverUrl").value.trim().replace(/\/+$/, "");
+      }
+
+      function selectedModel() {
+        return $("modelSelect").value || "";
+      }
+
+      function authHeaders(extra = {}) {
+        const headers = { ...extra };
+        const key = $("apiKey").value.trim();
+        if (key) headers["Authorization"] = `Bearer ${key}`;
+        return headers;
+      }
+
+      function setStatus(id, text, cls = "") {
+        const el = $(id);
+        el.textContent = text;
+        el.className = `status-line ${cls}`.trim();
+      }
+
+      async function fileToDataUrl(file) {
+        return new Promise((resolve, reject) => {
+          const reader = new FileReader();
+          reader.onload = () => resolve(String(reader.result));
+          reader.onerror = () => reject(reader.error || new Error("file read failed"));
+          reader.readAsDataURL(file);
+        });
+      }
+
+      function downloadLink(blobOrUrl, filename, label) {
+        const a = document.createElement("a");
+        a.href = typeof blobOrUrl === "string" ? blobOrUrl : (() => {
+          const u = URL.createObjectURL(blobOrUrl);
+          activeObjectUrls.push(u);
+          return u;
+        })();
+        a.download = filename;
+        a.textContent = label;
+        a.style.color = "#93c5fd";
+        a.style.fontSize = "12px";
+        return a;
+      }
+
+      function b64ToBlob(b64, mime) {
+        const bin = atob(b64);
+        const bytes = new Uint8Array(bin.length);
+        for (let i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i);
+        return new Blob([bytes], { type: mime });
+      }
+
+      function renderActionChart(canvas, chunks) {
+        const ctx = canvas.getContext("2d");
+        const w = canvas.width, h = canvas.height;
+        ctx.clearRect(0, 0, w, h);
+        ctx.fillStyle = "#0b0f17";
+        ctx.fillRect(0, 0, w, h);
+        if (!Array.isArray(chunks) || chunks.length === 0 || !Array.isArray(chunks[0])) {
+          ctx.fillStyle = "#93a4c3";
+          ctx.font = "12px monospace";
+          ctx.fillText("No numeric action trajectory emitted.", 16, h / 2);
+          return;
+        }
+        const steps = chunks.length;
+        const dims = Math.min(chunks[0].length, 10);
+        let minV = Infinity, maxV = -Infinity;
+        for (let t = 0; t < steps; t++) {
+          for (let d = 0; d < dims; d++) {
+            const v = Number(chunks[t][d]);
+            if (Number.isFinite(v)) {
+              if (v < minV) minV = v;
+              if (v > maxV) maxV = v;
+            }
+          }
+        }
+        if (!Number.isFinite(minV) || minV === maxV) { minV = -1; maxV = 1; }
+        const pad = 24;
+        const colors = ["#3b82f6", "#22c55e", "#f59e0b", "#ef4444", "#a855f7", "#06b6d4", "#ec4899", "#eab308", "#14b8a6", "#f97316"];
+        ctx.strokeStyle = "#26324a";
+        ctx.beginPath();
+        ctx.moveTo(pad, h - pad);
+        ctx.lineTo(w - pad, h - pad);
+        ctx.moveTo(pad, pad);
+        ctx.lineTo(pad, h - pad);
+        ctx.stroke();
+
+        for (let d = 0; d < dims; d++) {
+          ctx.strokeStyle = colors[d % colors.length];
+          ctx.lineWidth = 1.8;
+          ctx.beginPath();
+          for (let t = 0; t < steps; t++) {
+            const x = pad + (steps === 1 ? (w - 2 * pad) / 2 : (t / (steps - 1)) * (w - 2 * pad));
+            const norm = (Number(chunks[t][d]) - minV) / (maxV - minV);
+            const y = h - pad - norm * (h - 2 * pad);
+            if (t === 0) ctx.moveTo(x, y); else ctx.lineTo(x, y);
+          }
+          ctx.stroke();
+        }
+        ctx.fillStyle = "#93a4c3";
+        ctx.font = "11px monospace";
+        ctx.fillText(`steps=${steps}, dims=${chunks[0].length} (showing ${dims}), range=[${minV.toFixed(3)}, ${maxV.toFixed(3)}]`, pad, 15);
+      }
+
+      // Tabs
+      document.querySelectorAll("nav.tabs button.tab").forEach((btn) => {
+        btn.addEventListener("click", () => {
+          document.querySelectorAll("nav.tabs button.tab").forEach((b) => {
+            b.classList.remove("active");
+            b.setAttribute("aria-selected", "false");
+          });
+          document.querySelectorAll("main section.panel").forEach((p) => p.classList.remove("active"));
+          btn.classList.add("active");
+          btn.setAttribute("aria-selected", "true");
+          $(`tab-${btn.dataset.tab}`).classList.add("active");
+        });
+      });
+
+      // Server discovery
+      async function refreshServer() {
+        const badge = $("healthBadge");
+        badge.textContent = "checking...";
+        badge.className = "badge";
+        try {
+          const [healthRes, modelsRes] = await Promise.all([
+            fetch(`${baseUrl()}/health`, { headers: authHeaders() }),
+            fetch(`${baseUrl()}/v1/models`, { headers: authHeaders() }),
+          ]);
+          if (!healthRes.ok) throw new Error(`/health HTTP ${healthRes.status}`);
+          badge.textContent = "connected";
+          badge.className = "badge ok";
+          if (modelsRes.ok) {
+            const data = await modelsRes.json();
+            const sel = $("modelSelect");
+            const prev = sel.value;
+            sel.innerHTML = "";
+            const list = Array.isArray(data.data) ? data.data : [];
+            if (list.length === 0) {
+              sel.innerHTML = '<option value="">(default model)</option>';
+            } else {
+              for (const item of list) {
+                const opt = document.createElement("option");
+                opt.value = item.id;
+                opt.textContent = item.id;
+                sel.appendChild(opt);
+              }
+              if (prev && list.some((m) => m.id === prev)) sel.value = prev;
+            }
+          }
+        } catch (err) {
+          badge.textContent = `offline: ${err.message}`;
+          badge.className = "badge err";
+        }
+      }
+      $("connectBtn").addEventListener("click", refreshServer);
+
+      // 1. NIM /v1/infer
+      $("nimRunBtn").addEventListener("click", async () => {
+        revokeObjectUrls();
+        const btn = $("nimRunBtn");
+        btn.disabled = true;
+        setStatus("nimStatus", "Running /v1/infer...");
+        const t0 = performance.now();
+        try {
+          const payload = {
+            model: selectedModel(),
+            prompt: $("nimPrompt").value,
+            negative_prompt: $("nimNegPrompt").value,
+            size: $("nimSize").value.trim() || undefined,
+            num_frames: Number($("nimFrames").value) || undefined,
+            fps: Number($("nimFps").value) || undefined,
+            steps: Number($("nimSteps").value) || undefined,
+            guidance_scale: Number($("nimGuidance").value) || undefined,
+            seed: Number($("nimSeed").value),
+            enable_sound: $("nimAudio").checked,
+          };
+          const mode = $("nimMode").value;
+          if (mode) payload.model_mode = mode;
+
+          const file = $("nimRefFile").files[0];
+          if (file) {
+            const dataUrl = await fileToDataUrl(file);
+            if (file.type.startsWith("video/") || mode === "sim_transfer" || mode === "v2v" || mode === "inverse_dynamics") {
+              if (mode === "sim_transfer") {
+                payload.transfer = { video: dataUrl };
+              } else {
+                payload.video = dataUrl;
+              }
+            } else {
+              payload.image = dataUrl;
+            }
+          }
+
+          const domain = $("nimDomain").value;
+          const actRaw = $("nimActionJson").value.trim();
+          if (domain || actRaw || ["policy", "forward_dynamics", "inverse_dynamics"].includes(mode)) {
+            payload.action_params = {
+              mode: ["policy", "forward_dynamics", "inverse_dynamics"].includes(mode) ? mode : undefined,
+              domain_id: domain !== "" ? Number(domain) : undefined,
+              chunk_size: Number($("nimChunkSize").value) || undefined,
+              actions: actRaw ? JSON.parse(actRaw) : undefined,
+              return_video: true,
+            };
+          }
+
+          const res = await fetch(`${baseUrl()}/v1/infer`, {
+            method: "POST",
+            headers: authHeaders({ "Content-Type": "application/json" }),
+            body: JSON.stringify(payload),
+          });
+          const data = await res.json();
+          if (!res.ok) throw new Error(data?.error?.message || `HTTP ${res.status}`);
+
+          const displayCopy = JSON.parse(JSON.stringify(data));
+          if (displayCopy.media?.b64) displayCopy.media.b64 = `<base64 ${data.media.b64.length} chars>`;
+          if (displayCopy.media?.audio_b64) displayCopy.media.audio_b64 = `<base64 ${data.media.audio_b64.length} chars>`;
+          $("nimRawJson").textContent = JSON.stringify(displayCopy, null, 2);
+
+          const box = $("nimMediaBox");
+          box.innerHTML = "";
+          if (data.media?.mime_type?.startsWith("image/")) {
+            const img = document.createElement("img");
+            img.src = `data:${data.media.mime_type};base64,${data.media.b64}`;
+            box.appendChild(img);
+            box.appendChild(downloadLink(b64ToBlob(data.media.b64, data.media.mime_type), "nim_output.png", "Download image"));
+          } else if (data.media?.mime_type === "video/mp4") {
+            const blob = b64ToBlob(data.media.b64, "video/mp4");
+            const url = URL.createObjectURL(blob);
+            activeObjectUrls.push(url);
+            const video = document.createElement("video");
+            video.src = url;
+            video.controls = true;
+            video.loop = true;
+            box.appendChild(video);
+            box.appendChild(downloadLink(url, "nim_output.mp4", "Download MP4"));
+          }
+          if (data.media?.audio_b64) {
+            const audio = document.createElement("audio");
+            audio.controls = true;
+            audio.src = `data:${data.media.audio_mime_type || "audio/wav"};base64,${data.media.audio_b64}`;
+            box.appendChild(audio);
+          }
+          if (data.actions?.actions) {
+            const c = document.createElement("canvas");
+            c.className = "action-chart";
+            c.width = 640;
+            c.height = 200;
+            box.appendChild(c);
+            renderActionChart(c, data.actions.actions);
+          }
+          if (data.text) {
+            const pre = document.createElement("pre");
+            pre.className = "json-out";
+            pre.style.width = "100%";
+            pre.textContent = data.text;
+            box.appendChild(pre);
+          }
+          setStatus("nimStatus", `Done (${data.mode}) in ${((performance.now() - t0) / 1000).toFixed(2)}s`, "ok");
+        } catch (err) {
+          setStatus("nimStatus", `Error: ${err.message}`, "err");
+        } finally {
+          btn.disabled = false;
+        }
+      });
+
+      // 2. Video Studio (/v1/videos async + /v1/videos/sync)
+      $("vidRunBtn").addEventListener("click", async () => {
+        revokeObjectUrls();
+        const btn = $("vidRunBtn");
+        btn.disabled = true;
+        $("vidProgress").style.width = "10%";
+        const delivery = $("vidDelivery").value;
+        const encoding = $("vidEncoding").value;
+        const endpoint = delivery === "sync" ? "/v1/videos/sync" : "/v1/videos";
+        setStatus("vidStatus", `Submitting ${endpoint} (${encoding})...`);
+        const t0 = performance.now();
+        try {
+          const refFile = $("vidRefFile").files[0];
+          let fetchOpts;
+          if (encoding === "multipart") {
+            const form = new FormData();
+            form.append("model", selectedModel());
+            form.append("prompt", $("vidPrompt").value);
+            form.append("size", $("vidSize").value.trim());
+            form.append("seconds", $("vidSeconds").value);
+            form.append("fps", $("vidFps").value);
+            form.append("steps", $("vidSteps").value);
+            form.append("guidance_scale", $("vidGuidance").value);
+            form.append("seed", $("vidSeed").value);
+            form.append("enable_audio", String($("vidAudio").checked));
+            if (refFile) form.append("input_reference", refFile, refFile.name);
+            fetchOpts = { method: "POST", headers: authHeaders(), body: form };
+          } else {
+            const payload = {
+              model: selectedModel(),
+              prompt: $("vidPrompt").value,
+              size: $("vidSize").value.trim() || undefined,
+              seconds: Number($("vidSeconds").value) || undefined,
+              fps: Number($("vidFps").value) || undefined,
+              steps: Number($("vidSteps").value) || undefined,
+              guidance_scale: Number($("vidGuidance").value) || undefined,
+              seed: Number($("vidSeed").value),
+              enable_audio: $("vidAudio").checked,
+            };
+            if (refFile) payload.input_reference = await fileToDataUrl(refFile);
+            fetchOpts = {
+              method: "POST",
+              headers: authHeaders({ "Content-Type": "application/json" }),
+              body: JSON.stringify(payload),
+            };
+          }
+
+          let mp4Blob;
+          if (delivery === "sync") {
+            const res = await fetch(`${baseUrl()}${endpoint}`, fetchOpts);
+            if (!res.ok) {
+              const errData = await res.json().catch(() => ({}));
+              throw new Error(errData?.error?.message || `HTTP ${res.status}`);
+            }
+            mp4Blob = await res.blob();
+            $("vidProgress").style.width = "100%";
+            $("vidRawJson").textContent = JSON.stringify({
+              route: endpoint,
+              content_type: res.headers.get("content-type"),
+              width: res.headers.get("x-video-width"),
+              height: res.headers.get("x-video-height"),
+              frames: res.headers.get("x-video-frames"),
+              fps: res.headers.get("x-video-fps"),
+              audio_sample_rate: res.headers.get("x-audio-sample-rate"),
+              bytes: mp4Blob.size,
+            }, null, 2);
+          } else {
+            const createRes = await fetch(`${baseUrl()}${endpoint}`, fetchOpts);
+            const job = await createRes.json();
+            if (!createRes.ok) throw new Error(job?.error?.message || `HTTP ${createRes.status}`);
+            $("vidRawJson").textContent = JSON.stringify(job, null, 2);
+            let latest = job;
+            while (latest.status === "queued" || latest.status === "in_progress") {
+              setStatus("vidStatus", `Job ${latest.id}: ${latest.status} (${latest.progress || 0}%)...`);
+              $("vidProgress").style.width = `${Math.max(15, latest.progress || 15)}%`;
+              await new Promise((r) => setTimeout(r, 400));
+              const pollRes = await fetch(`${baseUrl()}/v1/videos/${encodeURIComponent(latest.id)}`, {
+                headers: authHeaders(),
+              });
+              latest = await pollRes.json();
+              $("vidRawJson").textContent = JSON.stringify(latest, null, 2);
+              if (!pollRes.ok) throw new Error(latest?.error?.message || `Poll HTTP ${pollRes.status}`);
+            }
+            if (latest.status !== "completed") {
+              throw new Error(latest?.error?.message || `Job ended with status '${latest.status}'`);
+            }
+            $("vidProgress").style.width = "100%";
+            const contentRes = await fetch(`${baseUrl()}/v1/videos/${encodeURIComponent(latest.id)}/content`, {
+              headers: authHeaders(),
+            });
+            if (!contentRes.ok) throw new Error(`Content download HTTP ${contentRes.status}`);
+            mp4Blob = await contentRes.blob();
+          }
+
+          const url = URL.createObjectURL(mp4Blob);
+          activeObjectUrls.push(url);
+          const box = $("vidMediaBox");
+          box.innerHTML = "";
+          const video = document.createElement("video");
+          video.src = url;
+          video.controls = true;
+          video.loop = true;
+          box.appendChild(video);
+          box.appendChild(downloadLink(url, "generated_video.mp4", `Download MP4 (${(mp4Blob.size / 1024).toFixed(1)} KB)`));
+          setStatus("vidStatus", `Completed in ${((performance.now() - t0) / 1000).toFixed(2)}s`, "ok");
+        } catch (err) {
+          $("vidProgress").style.width = "0%";
+          setStatus("vidStatus", `Error: ${err.message}`, "err");
+        } finally {
+          btn.disabled = false;
+        }
+      });
+
+      // 3. Images (/v1/images/generations)
+      $("imgRunBtn").addEventListener("click", async () => {
+        const btn = $("imgRunBtn");
+        btn.disabled = true;
+        setStatus("imgStatus", "Generating image...");
+        const t0 = performance.now();
+        try {
+          const fmt = $("imgFormat").value;
+          const res = await fetch(`${baseUrl()}/v1/images/generations`, {
+            method: "POST",
+            headers: authHeaders({ "Content-Type": "application/json" }),
+            body: JSON.stringify({
+              model: selectedModel(),
+              prompt: $("imgPrompt").value,
+              size: $("imgSize").value.trim() || undefined,
+              n: Number($("imgCount").value) || 1,
+              response_format: "b64_json",
+              output_format: fmt,
+            }),
+          });
+          const data = await res.json();
+          if (!res.ok) throw new Error(data?.error?.message || `HTTP ${res.status}`);
+          const box = $("imgMediaBox");
+          box.innerHTML = "";
+          const mime = fmt === "jpeg" ? "image/jpeg" : "image/png";
+          (data.data || []).forEach((item, idx) => {
+            const img = document.createElement("img");
+            img.src = `data:${mime};base64,${item.b64_json}`;
+            box.appendChild(img);
+            box.appendChild(downloadLink(b64ToBlob(item.b64_json, mime), `image_${idx + 1}.${fmt}`, `Download image #${idx + 1}`));
+          });
+          $("imgRawJson").textContent = JSON.stringify({
+            created: data.created,
+            count: (data.data || []).length,
+            format: fmt,
+          }, null, 2);
+          setStatus("imgStatus", `Done in ${((performance.now() - t0) / 1000).toFixed(2)}s`, "ok");
+        } catch (err) {
+          setStatus("imgStatus", `Error: ${err.message}`, "err");
+        } finally {
+          btn.disabled = false;
+        }
+      });
+
+      // 4. Action Policy (/v1/actions/generations)
+      $("actRunBtn").addEventListener("click", async () => {
+        revokeObjectUrls();
+        const btn = $("actRunBtn");
+        btn.disabled = true;
+        setStatus("actStatus", "Running /v1/actions/generations...");
+        const t0 = performance.now();
+        try {
+          const mode = $("actMode").value;
+          const payload = {
+            model: selectedModel(),
+            prompt: $("actPrompt").value,
+            mode,
+            domain_id: Number($("actDomain").value),
+            chunk_size: Number($("actChunkSize").value) || 16,
+            steps: Number($("actSteps").value) || 20,
+            seed: Number($("actSeed").value) || 0,
+            return_video: $("actReturnVideo").checked,
+          };
+          const rawActs = $("actInputJson").value.trim();
+          if (rawActs) payload.actions = JSON.parse(rawActs);
+          const obsFile = $("actObsFile").files[0];
+          if (obsFile) {
+            const dataUrl = await fileToDataUrl(obsFile);
+            if (obsFile.type.startsWith("video/") || mode === "inverse_dynamics") {
+              payload.video = dataUrl;
+            } else {
+              payload.image = dataUrl;
+            }
+          }
+          const res = await fetch(`${baseUrl()}/v1/actions/generations`, {
+            method: "POST",
+            headers: authHeaders({ "Content-Type": "application/json" }),
+            body: JSON.stringify(payload),
+          });
+          const data = await res.json();
+          if (!res.ok) throw new Error(data?.error?.message || `HTTP ${res.status}`);
+          const first = (data.data || [])[0];
+          renderActionChart($("actCanvas"), first?.actions || []);
+          const vBox = $("actVideoBox");
+          vBox.innerHTML = "";
+          if (first?.video_b64) {
+            const url = URL.createObjectURL(b64ToBlob(first.video_b64, "video/mp4"));
+            activeObjectUrls.push(url);
+            const v = document.createElement("video");
+            v.src = url;
+            v.controls = true;
+            v.loop = true;
+            vBox.appendChild(v);
+            vBox.appendChild(downloadLink(url, "action_rollout.mp4", "Download rollout MP4"));
+          } else {
+            vBox.innerHTML = '<span class="status-line">No rollout video returned for this request.</span>';
+          }
+          const copy = JSON.parse(JSON.stringify(data));
+          if (copy.data?.[0]?.video_b64) copy.data[0].video_b64 = `<base64 ${first.video_b64.length} chars>`;
+          $("actRawJson").textContent = JSON.stringify(copy, null, 2);
+          setStatus("actStatus", `Predicted ${first?.chunk_size || 0}x${first?.action_dim || 0} in ${((performance.now() - t0) / 1000).toFixed(2)}s`, "ok");
+        } catch (err) {
+          setStatus("actStatus", `Error: ${err.message}`, "err");
+        } finally {
+          btn.disabled = false;
+        }
+      });
+
+      // 5. Multimodal Reasoner Chat (/v1/chat/completions)
+      function renderChatLog() {
+        const log = $("chatLog");
+        log.innerHTML = "";
+        for (const msg of chatHistory) {
+          const div = document.createElement("div");
+          div.className = `msg ${msg.role}`;
+          div.textContent = typeof msg.content === "string"
+            ? msg.content
+            : msg.content.map((p) => p.type === "text" ? p.text : `[${p.type}]`).join("\n");
+          log.appendChild(div);
+        }
+        log.scrollTop = log.scrollHeight;
+      }
+
+      $("chatClearBtn").addEventListener("click", () => {
+        chatHistory.length = 0;
+        renderChatLog();
+        setStatus("chatStatus", "History cleared");
+      });
+
+      $("chatSendBtn").addEventListener("click", async () => {
+        const text = $("chatInput").value.trim();
+        const imgFile = $("chatImageFile").files[0];
+        if (!text && !imgFile) return;
+        const btn = $("chatSendBtn");
+        btn.disabled = true;
+        setStatus("chatStatus", "Thinking...");
+        try {
+          let content;
+          if (imgFile) {
+            const url = await fileToDataUrl(imgFile);
+            content = [
+              { type: "image_url", image_url: { url } },
+              ...(text ? [{ type: "text", text }] : []),
+            ];
+          } else {
+            content = text;
+          }
+          chatHistory.push({ role: "user", content });
+          $("chatInput").value = "";
+          $("chatImageFile").value = "";
+          renderChatLog();
+
+          const messages = [];
+          const sys = $("chatSystem").value.trim();
+          if (sys) messages.push({ role: "system", content: sys });
+          messages.push(...chatHistory);
+
+          const res = await fetch(`${baseUrl()}/v1/chat/completions`, {
+            method: "POST",
+            headers: authHeaders({ "Content-Type": "application/json" }),
+            body: JSON.stringify({
+              model: selectedModel(),
+              messages,
+              max_tokens: Number($("chatMaxTokens").value) || 512,
+              temperature: Number($("chatTemp").value),
+              stream: false,
+            }),
+          });
+          const data = await res.json();
+          if (!res.ok) throw new Error(data?.error?.message || `HTTP ${res.status}`);
+          const reply = data?.choices?.[0]?.message?.content ?? "";
+          chatHistory.push({ role: "assistant", content: reply });
+          renderChatLog();
+          setStatus("chatStatus", "Done", "ok");
+        } catch (err) {
+          setStatus("chatStatus", `Error: ${err.message}`, "err");
+        } finally {
+          btn.disabled = false;
+        }
+      });
+
+      refreshServer();
+    })();
+  </script>
+</body>
+</html>

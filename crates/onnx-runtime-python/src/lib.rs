@@ -510,18 +510,24 @@ fn trusted_cuda_provider(
     };
     // The user explicitly opted in to the supplied native image or the
     // fixed, package-owned image resolved above.
-    let provider = unsafe {
-        onnx_runtime_session::PluginExecutionProvider::new_trusted_device(
+    use onnx_runtime_session::{
+        PluginDeviceEnumeration, PluginDeviceFactory, PluginDeviceGeometry,
+        PluginExecutionProvider, StrictDevicePluginSpec,
+    };
+    let spec = unsafe {
+        StrictDevicePluginSpec::new(
             library,
             None,
             "cuda_ep",
-            format!("cuda:{ordinal}"),
-            onnx_runtime_session::cpu_allocator(),
+            onnx_runtime_ir::DeviceType::Cuda,
             options,
-            true,
+            PluginDeviceFactory::Standard(PluginDeviceEnumeration::Plugin),
+            PluginDeviceGeometry::Static,
         )
     }
     .map_err(|error| PyRuntimeError::new_err(error.to_string()))?;
+    let provider = PluginExecutionProvider::new(spec, onnx_runtime_session::cpu_allocator())
+        .map_err(|error| PyRuntimeError::new_err(error.to_string()))?;
     Ok(Some((std::sync::Arc::new(provider), ordinal)))
 }
 

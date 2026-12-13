@@ -135,15 +135,16 @@ pub(super) fn run() -> Result<(), Box<dyn Error>> {
         .zip(EXPECTED_TOKENS)
     {
         let provider = PluginExecutionProvider::new(
-            PathBuf::from("/plugins/onnx_runtime_ep_drift_plugin.wasm"),
-            Some("ml_drift:webgpu".into()),
-            "webgpu",
-            "webgpu",
+            onnx_runtime_session::NativePluginSpec::host(
+                PathBuf::from("/plugins/onnx_runtime_ep_drift_plugin.wasm"),
+                Some("ml_drift:webgpu".into()),
+                "webgpu",
+                "webgpu",
+                Default::default(),
+                onnx_runtime_session::HostPluginPlacement::Exclusive,
+            )?,
             Arc::new(CpuExecutionProvider::new()?),
-
-            Default::default(),
-        )?
-        .without_cpu_fallback();
+        )?;
         let mut builder = InferenceSession::builder()
             .option("optimization", "basic")
             .model(MODEL)

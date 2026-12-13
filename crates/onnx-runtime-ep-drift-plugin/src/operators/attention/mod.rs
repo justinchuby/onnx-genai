@@ -261,7 +261,8 @@ impl AttentionSpec {
             && scalar == 0
             && depth % 4 == 0
             && (4..=512).contains(&depth)
-            && total_keys % 4 == 0
+            && total_keys > 0
+            && (mask.is_none() || total_keys % 4 == 0)
             && (4..=512).contains(&vd)
             && vd % 4 == 0
             && ((bool_mask
@@ -273,7 +274,7 @@ impl AttentionSpec {
                             && (mq == 1 || mq == queries)
                             && mk == total_keys
                 ))
-                || (self.causal && mask.is_none()))
+                || mask.is_none())
             && builder.supports_x_workgroup(128)?;
         let mut output = if fuse_scores {
             if keys > 256 {

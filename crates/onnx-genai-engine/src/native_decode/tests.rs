@@ -4873,54 +4873,19 @@ fn cpu_step_input_cache_reuses_mask_and_single_step_buffers() -> anyhow::Result<
 }
 
 #[test]
-fn tiny_decoder_matches_across_inplace_env_toggle() {
-    // The Concat model falls back to the copy path regardless of the opt-in
-    // env var, so greedy decoding is identical whether the flag is on or off
-    // — proving the gate prevents any behavioural change on ineligible models.
-    let _guard = env_lock()
-        .lock()
-        .unwrap_or_else(|poison| poison.into_inner());
-    let run = |value: &str| -> LogitsBatch {
-        // SAFETY: serialized by `env_lock`; restored below.
-        unsafe { std::env::set_var("ONNX_GENAI_CPU_INPLACE_KV", value) };
-        let mut session = NativeDecodeSession::from_session_with_cuda_kv_max_len_and_io(
-            tiny_decoder(false),
-            None,
-            Some(&tiny_decoder_io()),
-        )
-        .expect("load decoder");
-        let prefill = session.decode(&[1, 2, 3], 0).expect("prefill");
-        let step = session.decode(&[4], 3).expect("decode step");
-        unsafe { std::env::remove_var("ONNX_GENAI_CPU_INPLACE_KV") };
-        LogitsBatch::from_rows(prefill.into_iter().chain(step).collect())
-    };
-    let on = run("1");
-    let off = run("0");
-    assert_eq!(on, off, "in-place env toggle must not change Concat decode");
-}
-
-#[test]
 fn cpu_inplace_kv_max_len_env_parsing() {
     let _guard = env_lock()
         .lock()
         .unwrap_or_else(|poison| poison.into_inner());
     // SAFETY: serialized by `env_lock`; each case restores the environment.
-    unsafe { std::env::remove_var("ONNX_GENAI_CPU_INPLACE_KV") };
     unsafe { std::env::remove_var("ONNX_GENAI_CPU_KV_MAX_LEN") };
     assert_eq!(
         cpu_inplace_kv_max_len_from_env().expect("default"),
-        Some(DEFAULT_CPU_KV_MAX_LEN)
+        DEFAULT_CPU_KV_MAX_LEN
     );
-
-    unsafe { std::env::set_var("ONNX_GENAI_CPU_INPLACE_KV", "0") };
-    assert_eq!(cpu_inplace_kv_max_len_from_env().expect("disabled"), None);
-    unsafe { std::env::set_var("ONNX_GENAI_CPU_INPLACE_KV", "1") };
 
     unsafe { std::env::set_var("ONNX_GENAI_CPU_KV_MAX_LEN", "2048") };
-    assert_eq!(
-        cpu_inplace_kv_max_len_from_env().expect("custom"),
-        Some(2048)
-    );
+    assert_eq!(cpu_inplace_kv_max_len_from_env().expect("custom"), 2048);
 
     unsafe { std::env::set_var("ONNX_GENAI_CPU_KV_MAX_LEN", "0") };
     assert!(cpu_inplace_kv_max_len_from_env().is_err(), "zero rejected");
@@ -4931,7 +4896,6 @@ fn cpu_inplace_kv_max_len_env_parsing() {
         "garbage rejected"
     );
 
-    unsafe { std::env::remove_var("ONNX_GENAI_CPU_INPLACE_KV") };
     unsafe { std::env::remove_var("ONNX_GENAI_CPU_KV_MAX_LEN") };
 }
 

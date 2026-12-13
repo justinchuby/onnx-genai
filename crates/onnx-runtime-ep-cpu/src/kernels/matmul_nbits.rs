@@ -1528,8 +1528,7 @@ impl MatMulNBitsKernel {
             // `m >= 2` and so is unreachable here by construction.
             let run_borrowed_int4 = || {
                 #[cfg(target_arch = "x86_64")]
-                if borrowed_int4_prefill_block_enabled()
-                    && m >= 2
+                if m >= 2
                     && !matches!(dot_kernel, DotKernel::Scalar)
                     && self.block_size.is_multiple_of(32)
                 {
@@ -1549,10 +1548,7 @@ impl MatMulNBitsKernel {
                     return;
                 }
                 #[cfg(target_arch = "x86_64")]
-                if borrowed_int4_nblock_enabled()
-                    && !matches!(dot_kernel, DotKernel::Scalar)
-                    && self.block_size.is_multiple_of(32)
-                {
+                if !matches!(dot_kernel, DotKernel::Scalar) && self.block_size.is_multiple_of(32) {
                     #[cfg(all(test, target_arch = "x86_64"))]
                     BORROWED_INT4_NBLOCK_TEST_CALLS.fetch_add(1, Ordering::Relaxed);
                     borrowed_affine_int4_matmul_nblock(
@@ -1828,7 +1824,6 @@ impl MatMulNBitsKernel {
             } else if int8_compute_allowed
                 && dot_kernel.uses_n16_sdot_direct()
                 && self.block_size == 128
-                && activation_quant_group() == 32
             {
                 let prepared_weight = self.load_native_weight(
                     &self.native_packs.packed_u8_n16_weight,
@@ -1858,8 +1853,7 @@ impl MatMulNBitsKernel {
                     zero_points,
                 )?;
                 let weight_u8 = &*prepared_weight;
-                let int16_activation = eight_bit_int16_activation()
-                    && reduced_precision_activation_allowed(self.accuracy_level);
+                let int16_activation = reduced_precision_activation_allowed(self.accuracy_level);
                 with_decode_pool(|| {
                     if int16_activation {
                         // int16-activation fast path: quantize the activation to
@@ -5481,7 +5475,6 @@ fn n16_sdot_u8_i16_matmul_m1(
     dot_kernel: DotKernel,
 ) {
     debug_assert_eq!(block_size, 128);
-    debug_assert_eq!(activation_quant_group(), 32);
     let k_blocks = k.div_ceil(block_size);
     let k_groups_32 = k.div_ceil(32);
     debug_assert_eq!(activation.len(), k);
@@ -6127,20 +6120,6 @@ fn borrowed_scales<'a>(view: &TensorView<'a>) -> Option<BorrowedScales<'a>> {
 /// 1 to group 4. At `m == 1` each activation vector is loaded once and fed to
 /// four columns' FMAs, so the load count per useful FMA drops 4x. That also
 /// matches #1104's independently measured 1.46x end-to-end on a 14B model.
-#[cfg(target_arch = "x86_64")]
-fn borrowed_int4_nblock_enabled() -> bool {
-    static ENABLED: OnceLock<bool> = OnceLock::new();
-    *ENABLED.get_or_init(|| {
-        std::env::var("ONNX_GENAI_CPU_MM_INT4_NBLK")
-            .ok()
-            .map(|value| {
-                let value = value.trim();
-                value.is_empty() || (value != "0" && !value.eq_ignore_ascii_case("off"))
-            })
-            .unwrap_or(true)
-    })
-}
-
 /// Register-blocked borrowed int4 matmul. Reads the *same* zero-copy mmap int4
 /// layout as [`borrowed_affine_int4_matmul`] (no repack, no resident copy), but
 /// processes up to four output columns together with four independent f32
@@ -6610,74 +6589,7 @@ fn int4_prefill_gebp_min_rows(packed_weight_bytes: usize, block_size: usize) -> 
 /// row-serial path if a host ever disagrees. Read-only env probe -- production
 /// never mutates it at runtime.
 #[cfg(target_arch = "x86_64")]
-fn int4_prefill_gebp_enabled() -> bool {
-    std::env::var("ONNX_GENAI_CPU_MM_INT4_GEBP")
-        .ok()
-        .map(|value| {
-            let value = value.trim();
-            value.is_empty() || (value != "0" && !value.eq_ignore_ascii_case("off"))
-        })
-        .unwrap_or(true)
-}
-
-/// Row count from which the fused-dequant GEBP takes over the **8-bit**
-/// prefill.
-///
-/// The 4-bit threshold ([`INT4_PREFILL_GEBP_MIN_ROWS`]) is a crossover against
-/// the row-serial *borrowed* kernel, which reads each packed byte once per row
-/// and so is genuinely cheaper at `m = 2`. There is no such competitor at
-/// 8 bits: the route this replaces materializes the entire `k * n` weight as
-/// f32 on every call regardless of `m`, so its cost is dominated by a term that
-/// does not shrink as rows are removed. Measured at `k = n = 3584`, the fused
-/// route is 17.0x faster at the smallest multi-row shape it can take
-/// (`m = 2`: 0.90 ms against 15.25 ms) and the ratio only grows from there, so
-/// the threshold is the GEBP's own lower bound rather than a crossover.
-/// `m = 1` never reaches here -- it is claimed earlier by the 8-bit decode
-/// GEMV -- so 2 is the smallest value this constant can express.
-///
-/// Derived in `benches/int8_prefill_route_ab.rs`; see
-/// `docs/benchmarks/2026-08-19-int8-prefill-gebp.md`.
-#[cfg(target_arch = "x86_64")]
 const INT8_PREFILL_GEBP_MIN_ROWS: usize = 2;
-
-/// Kill switch for the fused-dequant 8-bit prefill GEBP. Default **on**, like
-/// its 4-bit sibling: the route it replaces re-materializes the whole weight as
-/// f32 per call, so the burden of proof is on keeping that, not on removing it.
-/// Set `ONNX_GENAI_CPU_MM_INT8_GEBP=0` (or `off`) to fall back. Read-only env
-/// probe -- production never mutates it at runtime.
-#[cfg(target_arch = "x86_64")]
-fn int8_prefill_gebp_enabled() -> bool {
-    std::env::var("ONNX_GENAI_CPU_MM_INT8_GEBP")
-        .ok()
-        .map(|value| {
-            let value = value.trim();
-            value.is_empty() || (value != "0" && !value.eq_ignore_ascii_case("off"))
-        })
-        .unwrap_or(true)
-}
-
-/// Kill switch for the structural, column-blocked borrowed int4 prefill matmul
-/// (issues #1117 and #1435). `0`/`off` reverts multi-row activations to the
-/// row-serial path; unset or anything else keeps the blocked path.
-///
-/// **Default on.** It shipped off — "until the win is measured" — and then
-/// nothing measured it, so for its whole life the toggle meant the code was
-/// dead in every build anyone ran. The win is now measured: on the llama3-8b
-/// QKV cell (`k = 4096`, `n = 6144`, `m = 8`) at 32 threads, native-alone,
-/// 6.90 ms -> 1.11 ms, and the path is bit-identical to the one it replaces, so
-/// there is nothing left for the default to protect. The switch stays only so a
-/// bisect has something to flip. Read-only env probe -- production never
-/// mutates it at runtime.
-#[cfg(target_arch = "x86_64")]
-fn borrowed_int4_prefill_block_enabled() -> bool {
-    std::env::var("ONNX_GENAI_CPU_MM_INT4_PREFILL")
-        .ok()
-        .map(|value| {
-            let value = value.trim();
-            value.is_empty() || (value != "0" && !value.eq_ignore_ascii_case("off"))
-        })
-        .unwrap_or(true)
-}
 
 /// Activation rows a single [`borrowed_int4_rowblock_avx2`] call accumulates at
 /// once.
@@ -7085,31 +6997,6 @@ fn borrowed_affine_int4_matmul(
 /// `OnceLock`, mirroring `arm64_int4_direct_enabled`, so the per-token decode
 /// path never takes the process-wide env lock or allocates.
 #[cfg(target_arch = "x86_64")]
-fn int4_borrowed_simd_enabled() -> bool {
-    static ENABLED: OnceLock<bool> = OnceLock::new();
-    *ENABLED.get_or_init(|| {
-        std::env::var("ONNX_GENAI_CPU_DISABLE_INT4_SIMD").map_or(true, |value| {
-            let value = value.trim();
-            value.is_empty() || value == "0"
-        })
-    })
-}
-
-/// Dispatch one int4 borrowed-path block dot (`sum(activation[j] * nibble[j])`,
-/// nibbles as raw `0..=15`) to the widest available x86 SIMD f32 kernel.
-///
-/// `activation.len()` must equal the (full) block length and be a multiple of
-/// 32; `packed` holds `activation.len() / 2` bytes in the same low-then-high
-/// nibble interleave the scalar loop reads. Returns `None` for
-/// [`DotKernel::Scalar`] (no AVX2) so the caller keeps the scalar reference.
-///
-/// This is the f32 analogue of the aarch64 `affine_int4_block32_dot_neon`
-/// route: the per-block scale and the zero-point correction stay in the caller,
-/// so symmetric (`zero_points = None`, implicit midpoint 8) and asymmetric
-/// weights both work unchanged. The nibble unpack and the multiply-accumulate
-/// are vectorised; nothing dequantised outlives the call, so the #979
-/// zero-copy footprint is preserved.
-#[cfg(target_arch = "x86_64")]
 #[inline]
 fn borrowed_int4_block_dot_x86(
     activation: &[f32],
@@ -7118,11 +7005,6 @@ fn borrowed_int4_block_dot_x86(
 ) -> Option<f32> {
     debug_assert_eq!(activation.len() % 32, 0);
     debug_assert_eq!(packed.len(), activation.len() / 2);
-    if !int4_borrowed_simd_enabled() {
-        // A/B escape hatch: fall back to the scalar reference loop so the SIMD
-        // path can be diffed against it in the same binary (issue #994).
-        return None;
-    }
     // Both arms consume the *same* natural-order activation, so unlike
     // `int4_dot_row` this dispatcher is layout-agnostic and a clamp is directly
     // correct: an unrunnable request is answered by the host's own kernel (or
@@ -8726,25 +8608,6 @@ fn reduced_precision_activation_allowed(accuracy_level: i64) -> bool {
     accuracy_level >= 2
 }
 
-/// Whether the 8-bit decode GEMV may use the int16-activation fast path at all.
-///
-/// Default **on**, but subject to [`reduced_precision_activation_allowed`]:
-/// this is the measurement/kill switch, not the precision policy. Opt out
-/// (restore the fp32-activation [`gemv_nk_u8`]) with
-/// `ONNX_GENAI_CPU_8BIT_ACT=fp32` (also accepts `f32`, `0`, `off`), used for
-/// A/B before/after measurement. This never enables int8-activation, which is
-/// ORT's fast-but-wrong path (it flips qwen3's near-tie token 1479 -> 3988).
-fn eight_bit_int16_activation() -> bool {
-    static ENABLED: OnceLock<bool> = OnceLock::new();
-    *ENABLED.get_or_init(|| match std::env::var("ONNX_GENAI_CPU_8BIT_ACT") {
-        Ok(value) => {
-            let value = value.trim().to_ascii_lowercase();
-            !matches!(value.as_str(), "fp32" | "f32" | "0" | "off" | "false")
-        }
-        Err(_) => true,
-    })
-}
-
 /// Quantize one K-block of `f32` activations to symmetric int16 with a single
 /// per-block scale, returning that scale.
 ///
@@ -8758,25 +8621,9 @@ fn quantize_block_i16(activation: &[f32], out: &mut [i16]) -> f32 {
 }
 
 /// Activation quantization granularity (elements per int16 scale) for the 8-bit
-/// int16-activation decode path.
-///
-/// A *massive activation channel* forces a large per-group scale that coarsens
-/// its group-mates; a finer group confines that loss to fewer neighbors, so a
-/// razor-thin logit stays on the fp32 side. 32 (finer than the typical 128
-/// weight block) keeps qwen3-0.6b byte-identical to the fp32 oracle. Overridable
-/// with `ONNX_GENAI_CPU_8BIT_ACT_QGROUP` (rounded up to a multiple of 16, min
-/// 16) for tuning. Groups nest inside the weight block (a divisor when both are
-/// powers of two), so each group carries exactly one weight scale.
-fn activation_quant_group() -> usize {
-    static GROUP: OnceLock<usize> = OnceLock::new();
-    *GROUP.get_or_init(|| {
-        let requested = std::env::var("ONNX_GENAI_CPU_8BIT_ACT_QGROUP")
-            .ok()
-            .and_then(|value| value.trim().parse::<usize>().ok())
-            .unwrap_or(32);
-        requested.max(16).div_ceil(16) * 16
-    })
-}
+/// int16-activation decode path. 32 nests inside typical 128-element weight
+/// blocks and confines massive activation channels to narrow groups.
+const ACTIVATION_QUANT_GROUP: usize = 32;
 
 /// 8-bit decode GEMV with an int16-quantized activation (fast path).
 ///
@@ -8805,7 +8652,7 @@ fn gemv_nk_u8_i16(
     let k_blocks = k.div_ceil(block_size);
     debug_assert_eq!(scales.len(), n * k_blocks);
     debug_assert_eq!(scaled_zero_points.len(), n * k_blocks);
-    let group = activation_quant_group().min(block_size.max(1));
+    let group = ACTIVATION_QUANT_GROUP.min(block_size.max(1));
     let k_groups = k.div_ceil(group);
 
     // Quantize the activation once (shared across every output row): per-group
@@ -9787,11 +9634,7 @@ mod tests {
         // Entry points that reach a probe counter indirectly, through dispatch
         // rather than by incrementing one themselves. These cannot be derived
         // from a `fetch_add` and so are still named by hand.
-        const PERTURBS_INDIRECT: [&str; 3] = [
-            ".execute_prepared(",
-            ".execute_in_context(",
-            "borrowed_int4_prefill_block_enabled(",
-        ];
+        const PERTURBS_INDIRECT: [&str; 2] = [".execute_prepared(", ".execute_in_context("];
 
         // Every production function that increments a probe counter, derived
         // from the source rather than listed by hand.
@@ -10483,9 +10326,6 @@ mod tests {
     #[cfg(target_arch = "x86_64")]
     fn dense_nbits_refusal_keeps_fused_gebp_reachable() {
         let _probe = lock_dispatch_probe();
-        if !int8_prefill_gebp_enabled() {
-            return;
-        }
         if !std::arch::is_x86_feature_detected!("avx2")
             || !std::arch::is_x86_feature_detected!("fma")
         {
@@ -12323,6 +12163,7 @@ mod tests {
 
     #[test]
     fn shared_nbits_pack_registry_shares_packs_across_ep_instances_and_releases_on_drop() {
+        let _probe = lock_dispatch_probe();
         use onnx_runtime_ep_api::{ExecutionProvider, ImmutableConstantOwner, KernelConstantInput};
         use onnx_runtime_ir::{Attribute, DataType, Node, NodeId};
         use onnx_runtime_memory_api::Tier;
@@ -13719,29 +13560,6 @@ mod tests {
                     rowblock_out[0]
                 );
             }
-        }
-    }
-
-    /// The blocked prefill ships on. It spent its whole life behind a
-    /// default-off toggle "until the win is measured", which meant the code was
-    /// dead in every build anyone actually ran — the exact failure mode that
-    /// hid #1080's f16 fix behind a `mlas` feature gate. Now that it is
-    /// measured, the default is the thing worth pinning.
-    #[cfg(target_arch = "x86_64")]
-    #[test]
-    fn the_blocked_int4_prefill_is_on_by_default() {
-        let _guard = lock_dispatch_probe();
-        let mut env = crate::test_support::EnvVarGuard::unset("ONNX_GENAI_CPU_MM_INT4_PREFILL");
-        assert!(
-            borrowed_int4_prefill_block_enabled(),
-            "the blocked int4 prefill must be enabled when the variable is unset"
-        );
-        for value in ["0", "off", "OFF"] {
-            env.set_var("ONNX_GENAI_CPU_MM_INT4_PREFILL", value);
-            assert!(
-                !borrowed_int4_prefill_block_enabled(),
-                "{value:?} must disable the blocked int4 prefill"
-            );
         }
     }
 
@@ -15964,9 +15782,7 @@ mod tests {
         }
         let dot_kernel = selected_dot_kernel();
         dot_kernel.uses_kai_sdot_direct(8, block_size)
-            || (dot_kernel.uses_n16_sdot_direct()
-                && block_size == 128
-                && activation_quant_group() == 32)
+            || (dot_kernel.uses_n16_sdot_direct() && block_size == 128)
     }
 
     #[test]
@@ -16427,14 +16243,12 @@ mod tests {
         }
         // Falsifier: if this ever stops holding, the int16 path is no longer
         // reachable here and the assertions above have gone vacuous.
-        if eight_bit_int16_activation() {
-            assert!(
-                reduced_error >= fp32_error * 20.0,
-                "int16 activation path is not being exercised at accuracy_level=2 \
-                 (fp32 error {fp32_error}, reduced-precision error {reduced_error}): \
-                 the fp32 assertions above are now vacuous"
-            );
-        }
+        assert!(
+            reduced_error >= fp32_error * 20.0,
+            "int16 activation path is not being exercised at accuracy_level=2 \
+             (fp32 error {fp32_error}, reduced-precision error {reduced_error}): \
+             the fp32 assertions above are now vacuous"
+        );
     }
 
     /// Qwen3-0.6B CPU int8/block-128 regression: the production `execute` path
@@ -18545,66 +18359,6 @@ mod tests {
         }
     }
 
-    /// The kill switch switches.
-    ///
-    /// [`INT8_PREFILL_GEBP_MIN_ROWS`] is 2, so every prefill this kernel sees
-    /// is eligible; the only way back to the previous `dequantize_weight(Kn)` +
-    /// `gemm` route is `ONNX_GENAI_CPU_MM_INT8_GEBP=0`. A knob documented as a
-    /// fallback that no longer reaches the fallback is worse than no knob, so
-    /// assert the counter stays put *and* the numbers still land.
-    #[test]
-    #[cfg(target_arch = "x86_64")]
-    fn matmulnbits_int8_gebp_kill_switch_restores_the_dequant_route() {
-        let _probe = lock_dispatch_probe();
-        let (k, n, block_size, m) = (96usize, 20usize, 32usize, 8usize);
-        let blocks = k.div_ceil(block_size);
-        let weights: Vec<f32> = (0..n * k)
-            .map(|i| ((i * 19 % 37) as f32 - 9.0) / 10.0)
-            .collect();
-        let (packed, scales, _, dequantized) = quantize_8bit(&weights, n, k, block_size, false);
-        let activations: Vec<f32> = (0..m * k)
-            .map(|i| ((i * 7 % 23) as f32 - 5.0) / 8.0)
-            .collect();
-        let (graph, node) = model_node(
-            &[m, k],
-            &[n, blocks, block_size],
-            &[n, blocks],
-            None,
-            &[m, n],
-            k,
-            n,
-            block_size,
-        );
-        let mut graph = graph;
-        graph
-            .node_mut(node)
-            .attributes
-            .insert("bits".into(), Attribute::Int(8));
-        let model = Model::new(&graph);
-        let kernel = CpuExecutionProvider::new()
-            .unwrap()
-            .get_kernel(model.graph.node(node), &[], 1)
-            .expect("bits=8 kernel must build");
-        let a = Owned::f32(&[m, k], &activations);
-        let b = Owned::u8(&[n, blocks, block_size], &packed);
-        let scales_tensor = Owned::f32(&[n, blocks], &scales);
-        let mut y = Owned::zeros_f32(&[m, n]);
-
-        let _env = crate::test_support::EnvVarGuard::set("ONNX_GENAI_CPU_MM_INT8_GEBP", "0");
-        let before = INT8_PREFILL_GEBP_TEST_CALLS.load(Ordering::Relaxed);
-        let executed = kernel.execute_prepared(
-            &[a.view(), b.view(), scales_tensor.view()],
-            &mut [y.view_mut()],
-        );
-        let after = INT8_PREFILL_GEBP_TEST_CALLS.load(Ordering::Relaxed);
-        executed.unwrap();
-        assert_eq!(
-            after, before,
-            "the kill switch must send this prefill back to dequantize_weight(Kn)"
-        );
-        assert_close(&y.to_f32(), &reference(&a.to_f32(), &dequantized, m, k, n));
-    }
-
     /// Decode is not diverted to the GEBP.
     ///
     /// This is routing, not a threshold: `m == 1` is claimed by the 8-bit
@@ -18741,7 +18495,7 @@ mod tests {
                 .map(|i| ((i * 19 % 37) as f32 - 9.0) / 10.0)
                 .collect();
             for &asymmetric in &[false, true] {
-                let (packed, scales, zero_points, _) =
+                let (packed, scales, zero_points, dequantized) =
                     quantize_8bit(&weights, n, k, block_size, asymmetric);
                 let zp_shape = [n, blocks];
                 for &m in &[2usize, 7, 19] {
@@ -18787,26 +18541,22 @@ mod tests {
                     assert_eq!(
                         INT8_PREFILL_GEBP_TEST_CALLS.load(Ordering::Relaxed),
                         before + 1,
-                        "k={k} n={n} m={m}: the first arm must be the fused GEBP, or \
-                         this comparison is vacuous"
+                        "k={k} n={n} m={m}: prefill must take the fused GEBP route"
                     );
-
-                    let _env =
-                        crate::test_support::EnvVarGuard::set("ONNX_GENAI_CPU_MM_INT8_GEBP", "0");
-                    let mut dequant = Owned::zeros_f32(&[m, n]);
-                    let executed = kernel.execute_prepared(&inputs, &mut [dequant.view_mut()]);
-                    executed.unwrap();
-                    assert_eq!(
-                        INT8_PREFILL_GEBP_TEST_CALLS.load(Ordering::Relaxed),
-                        before + 1,
-                        "k={k} n={n} m={m}: the second arm must be the dequant route"
+                    let mut dequant = vec![0.0f32; m * n];
+                    crate::kernels::matmul::x86_sgemm::sgemm_simd_nt(
+                        &activations,
+                        &dequantized,
+                        &mut dequant,
+                        m,
+                        k,
+                        n,
                     );
-
                     assert_eq!(
                         fused.to_f32(),
-                        dequant.to_f32(),
+                        dequant,
                         "k={k} n={n} m={m} asymmetric={asymmetric}: the fused pack must \
-                         reproduce the dequantize-then-GEMM bytes exactly"
+                         reproduce the packed f32 SGEMM over dequantized weights bit-for-bit"
                     );
                 }
             }
@@ -19422,16 +19172,6 @@ mod tests {
                     DotKernel::arm64_kai_sdot_direct_enabled(),
                     !cfg!(any(target_os = "macos", target_os = "ios")),
                     "the KleidiAI SDOT gate must match its documented per-OS production default"
-                );
-            }
-        }
-        #[cfg(target_arch = "x86_64")]
-        {
-            // Mirror image: on by default, disabled via the escape hatch.
-            if std::env::var_os("ONNX_GENAI_CPU_DISABLE_INT4_SIMD").is_none() {
-                assert!(
-                    int4_borrowed_simd_enabled(),
-                    "the x86 borrowed int4 SIMD path is on by default"
                 );
             }
         }

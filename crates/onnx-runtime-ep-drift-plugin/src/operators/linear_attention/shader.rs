@@ -314,8 +314,26 @@ pub(super) fn recurrent_program_with_gate_storage(
         ),
     ];
     // An aligned flat FP32 state uses the same byte order on the host and
-    // in a Drift buffer. Prefill retains the spatial layout.
-    let flat_state = sequence == 1 && window == 0 && state_format.is_none() && value_width % 4 == 0;
+    // in a Drift buffer, avoiding host/device repacking on both decode and
+    // simd_sum prefill.
+    let prefill_simd_sum = tiled_state
+        && sequence > 1
+        && window == 0
+        && !trajectory
+        && !flat_value
+        && activation.is_none()
+        && state_format.is_none()
+        && decay == 1
+        && beta != 0
+        && query_group == 1
+        && key_width == 128
+        && value_width % 4 == 0
+        && fused_gated_rms.is_none()
+        && fused_conv.is_none();
+    let flat_state = (sequence == 1 || prefill_simd_sum)
+        && window == 0
+        && state_format.is_none()
+        && value_width % 4 == 0;
     let state = if flat_state {
         [
             1,
@@ -480,6 +498,7 @@ MAIN_FUNCTION($0) {{
     };
     if tiled_state
         && flat_state
+        && sequence == 1
         && past
         && present
         && !trajectory
@@ -871,6 +890,153 @@ MAIN_FUNCTION($0) {{
             outputs,
             grid: [product(tiles, group)?, rows, 1],
             workgroup: Some([TILED_STATE_WORKGROUP, 1, 1]),
+            source,
+        });
+    } else if prefill_simd_sum {
+        // High-occupancy simd_sum prefill kernel for key_width == 128:
+        // each simdgroup (32 lanes) covers all 128 key dimensions via coalesced
+        // float4 loads (k4, q4) and owns 1 value slice (4 channels) in 16
+        // state registers with zero threadgroup barriers. Uses flat_state so
+        // past/present recurrent states stay zero-copy on Metal.
+        let sgs_per_wg = 2i32;
+        let group = sgs_per_wg * 32;
+        let workgroups = (slices + sgs_per_wg - 1) / sgs_per_wg;
+        let beta_head_str = if beta == 2 { beta_head.as_str() } else { "0" };
+        let beta_read = read_gate("beta", beta_head_str, beta_storage);
+        let decay_read = read_gate("decay", &decay_head, decay_storage);
+        let (decay_prelude, factor_stmt) = if gates.decay_softplus {
+            let decay_param_idx = decay_storage.and_then(|s| s.transpose).map_or_else(
+                || decay_head.clone(),
+                |[groups, channels]| {
+                    format!(
+                        "((({decay_head}) % {groups}) * {channels} + ({decay_head}) / {groups})"
+                    )
+                },
+            );
+            (
+                format!(
+                    r#"
+  int decay_pidx = {decay_param_idx};
+  float dt_bias_val = args.dt_bias.Read(0, 0, decay_pidx / 4)[decay_pidx % 4];
+  float decay_mult_val = args.decay_multiplier.Read(0, 0, decay_pidx / 4)[decay_pidx % 4];"#
+                ),
+                format!(
+                    r#"
+    float alpha = ({decay_read}) + dt_bias_val;
+    float tail = exp(-abs(alpha));
+    float correction = tail < 0.0001f ? tail * (1.0f - 0.5f * tail) : log(1.0f + tail);
+    float factor = exp((max(alpha, 0.0f) + correction) * decay_mult_val);"#
+                ),
+            )
+        } else {
+            (
+                String::new(),
+                format!("    float factor = exp({decay_read});"),
+            )
+        };
+        let beta_stmt = if gates.beta_sigmoid {
+            format!(
+                r#"
+    float raw_beta = {beta_read};
+    float beta_exp = exp(-abs(raw_beta));
+    float beta_rate = raw_beta >= 0.0f ? 1.0f / (1.0f + beta_exp) : beta_exp / (1.0f + beta_exp);"#
+            )
+        } else {
+            format!("    float beta_rate = {beta_read};")
+        };
+        let load_past = if past {
+            format!(
+                r#"
+  int st_base = (row * 128 + lane * 4) * {slices} + slice;
+  float4 p0 = args.past.Read(0, 0, st_base);
+  float4 p1 = args.past.Read(0, 0, st_base + {slices});
+  float4 p2 = args.past.Read(0, 0, st_base + 2 * {slices});
+  float4 p3 = args.past.Read(0, 0, st_base + 3 * {slices});
+  float4 st0 = float4(p0.x, p1.x, p2.x, p3.x);
+  float4 st1 = float4(p0.y, p1.y, p2.y, p3.y);
+  float4 st2 = float4(p0.z, p1.z, p2.z, p3.z);
+  float4 st3 = float4(p0.w, p1.w, p2.w, p3.w);"#
+            )
+        } else {
+            r#"
+  float4 st0 = float4(0.0f);
+  float4 st1 = float4(0.0f);
+  float4 st2 = float4(0.0f);
+  float4 st3 = float4(0.0f);"#
+                .to_owned()
+        };
+        let store_present = if present {
+            format!(
+                r#"
+  int st_out_base = (row * 128 + lane * 4) * {slices} + slice;
+  float4 w0 = float4(st0.x, st1.x, st2.x, st3.x);
+  float4 w1 = float4(st0.y, st1.y, st2.y, st3.y);
+  float4 w2 = float4(st0.z, st1.z, st2.z, st3.z);
+  float4 w3 = float4(st0.w, st1.w, st2.w, st3.w);
+  args.present.Write(w0, 0, 0, st_out_base);
+  args.present.Write(w1, 0, 0, st_out_base + {slices});
+  args.present.Write(w2, 0, 0, st_out_base + 2 * {slices});
+  args.present.Write(w3, 0, 0, st_out_base + 3 * {slices});"#
+            )
+        } else {
+            String::new()
+        };
+        let source = format!(
+            r#"
+MAIN_FUNCTION($0) {{
+  int local_id = ucl::GetLocalId<0>();
+  int sg = local_id >> 5;
+  int lane = local_id & 31;
+  int slice = ucl::GetGroupId<0>() * {sgs_per_wg} + sg;
+  if (slice >= {slices}) return;
+  int row = ucl::GetGlobalId<1>();
+  int batch_index = row / {state_heads};
+  int head = row % {state_heads};
+  int key_head = head / {k_repeat};
+  int query_head = head / {query_repeat};
+{decay_prelude}
+{load_past}
+  for (int time = 0; time < {sequence}; ++time) {{
+    int token_row = batch_index * {sequence} + time;
+    {factor_stmt}
+    {beta_stmt}
+    float4 k4 = args.k.Read(key_head, token_row, lane);
+    float4 q4 = args.q.Read(query_head, token_row, lane);
+    st0 *= factor;
+    st1 *= factor;
+    st2 *= factor;
+    st3 *= factor;
+    float4 sk = float4(
+      simd_sum(dot(st0, k4)),
+      simd_sum(dot(st1, k4)),
+      simd_sum(dot(st2, k4)),
+      simd_sum(dot(st3, k4))
+    );
+    float4 upd = ({value_read} - sk) * beta_rate;
+    st0 = fma(k4, float4(upd.x), st0);
+    st1 = fma(k4, float4(upd.y), st1);
+    st2 = fma(k4, float4(upd.z), st2);
+    st3 = fma(k4, float4(upd.w), st3);
+    float4 y = float4(
+      simd_sum(dot(st0, q4)),
+      simd_sum(dot(st1, q4)),
+      simd_sum(dot(st2, q4)),
+      simd_sum(dot(st3, q4))
+    );
+    if (lane == 0) {{
+      float4 res = y * {scale:e}f;
+      args.dst.Write(res, head, token_row, slice);
+    }}
+  }}
+{store_present}
+}}
+"#
+        );
+        return Ok(RecurrentProgram {
+            inputs,
+            outputs,
+            grid: [product(workgroups, group)?, rows, 1],
+            workgroup: Some([group as u32, 1, 1]),
             source,
         });
     } else if tiled_state

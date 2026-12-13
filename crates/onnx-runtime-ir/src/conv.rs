@@ -10,6 +10,129 @@ pub const SCHEMA_BF16_SINCE_OPSET: u64 = 22;
 pub const SCHEMA_PRE_BF16_DTYPES: &[DataType] = &[DataType::Float32, DataType::Float16];
 pub const DTYPES: &[DataType] = &[DataType::Float32, DataType::Float16, DataType::BFloat16];
 
+/// Explicit 1D/2D/3D transposed convolution geometry shared by plugin ABI and EPs.
+#[derive(Clone, Debug)]
+pub struct TransposeNd {
+    pub strides: Vec<i32>,
+    pub dilations: Vec<i32>,
+    pub pads: Vec<i32>,
+    pub output_padding: Vec<i32>,
+    pub group: usize,
+    kernel: Option<Vec<i32>>,
+}
+
+impl TransposeNd {
+    pub fn parse(node: &crate::Node, spatial_rank: usize) -> Result<Self, &'static str> {
+        if node.op_type != "ConvTranspose" || !node.is_default_domain() {
+            return Err("expected the standard ConvTranspose operator");
+        }
+        if !(1..=3).contains(&spatial_rank) {
+            return Err("ConvTranspose spatial rank must be 1, 2, or 3");
+        }
+        let mut spec = Self {
+            strides: vec![1; spatial_rank],
+            dilations: vec![1; spatial_rank],
+            pads: vec![0; spatial_rank * 2],
+            output_padding: vec![0; spatial_rank],
+            group: 1,
+            kernel: None,
+        };
+        let parse_vec = |value: &crate::Attribute, expected: usize, minimum: i32| -> Result<Vec<i32>, &'static str> {
+            let ints = value
+                .as_ints()
+                .ok_or("ConvTranspose spatial attribute must be an integer list")?;
+            if ints.len() != expected {
+                return Err("ConvTranspose spatial attribute has the wrong rank");
+            }
+            let mut out = Vec::with_capacity(expected);
+            for &src in ints {
+                let v = i32::try_from(src)
+                    .ok()
+                    .filter(|&x| x >= minimum)
+                    .ok_or("ConvTranspose spatial attribute exceeds the supported integer range")?;
+                out.push(v);
+            }
+            Ok(out)
+        };
+        for (key, value) in &node.attributes {
+            match key.as_str() {
+                "auto_pad" if value.as_str() == Some("NOTSET") => {}
+                "dilations" => spec.dilations = parse_vec(value, spatial_rank, 1)?,
+                "kernel_shape" => spec.kernel = Some(parse_vec(value, spatial_rank, 1)?),
+                "strides" => spec.strides = parse_vec(value, spatial_rank, 1)?,
+                "pads" => spec.pads = parse_vec(value, spatial_rank * 2, 0)?,
+                "output_padding" => spec.output_padding = parse_vec(value, spatial_rank, 0)?,
+                "group" => {
+                    spec.group = value
+                        .as_int()
+                        .and_then(|value| usize::try_from(value).ok())
+                        .filter(|&value| value > 0)
+                        .ok_or("ConvTranspose group must be positive")?
+                }
+                _ => {
+                    return Err(
+                        "ConvTranspose requires explicit padding and inferred output shape",
+                    );
+                }
+            }
+        }
+        for axis in 0..spatial_rank {
+            if spec.output_padding[axis] >= spec.strides[axis]
+                && spec.output_padding[axis] >= spec.dilations[axis]
+            {
+                return Err(
+                    "ConvTranspose output_padding must be smaller than stride or dilation",
+                );
+            }
+        }
+        Ok(spec)
+    }
+
+    pub fn output_shape(
+        &self,
+        input: &[usize],
+        weights: &[usize],
+    ) -> Result<Vec<usize>, &'static str> {
+        let rank = self.strides.len();
+        if input.len() != rank + 2 || weights.len() != rank + 2 {
+            return Err("ConvTranspose input and weights must match declared spatial rank");
+        }
+        let batch = input[0];
+        let channels = input[1];
+        let expected_channels = weights[0];
+        let per_group = weights[1];
+        if channels != expected_channels || !channels.is_multiple_of(self.group) {
+            return Err(
+                "ConvTranspose input channels must match weights and be divisible by group",
+            );
+        }
+        if let Some(kernel) = &self.kernel
+            && kernel.iter().zip(&weights[2..]).any(|(&k, &w)| k as usize != w)
+        {
+            return Err("ConvTranspose kernel_shape differs from the weights");
+        }
+        let filters = per_group
+            .checked_mul(self.group)
+            .ok_or("ConvTranspose filter count overflows")?;
+        let mut out = Vec::with_capacity(rank + 2);
+        out.push(batch);
+        out.push(filters);
+        for axis in 0..rank {
+            let eff_k = i128::from(self.dilations[axis]) * (weights[axis + 2] as i128 - 1) + 1;
+            let extent = (input[axis + 2] as i128 - 1) * i128::from(self.strides[axis])
+                + eff_k
+                + i128::from(self.output_padding[axis])
+                - i128::from(self.pads[axis])
+                - i128::from(self.pads[axis + rank]);
+            out.push(
+                usize::try_from(extent)
+                    .map_err(|_| "ConvTranspose spatial extent is invalid")?,
+            );
+        }
+        Ok(out)
+    }
+}
+
 /// Explicit two-dimensional transposed convolution with unit dilation.
 #[derive(Clone, Copy, Debug)]
 pub struct Transpose2d {

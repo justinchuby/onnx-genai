@@ -844,12 +844,15 @@ fn session(c: &Config, files: &Files) -> Result<SessionCase> {
         .collect::<std::result::Result<Vec<_>, _>>()?;
         let resources = Arc::new(ExecutionResources::new(domain, scopes)?);
         let plugin = Arc::new(PluginExecutionProvider::new(
-            path.clone(),
-            None,
-            "mlx_expert_calibration",
-            "mlx",
+            onnx_runtime_session::NativePluginSpec::host(
+                path.clone(),
+                None,
+                "mlx_expert_calibration",
+                "mlx",
+                Default::default(),
+                onnx_runtime_session::HostPluginPlacement::AllowCpuFallback,
+            )?,
             host.clone(),
-            Default::default(),
         )?);
         let (cpu, target) = if c.arm == "cpu" {
             (ExpertCostEstimate::new(0, 0), ExpertCostEstimate::new(1, 1))

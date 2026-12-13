@@ -65,6 +65,7 @@ mod speech;
 mod speech_request;
 mod speech_sampling;
 pub(crate) mod transports;
+mod world;
 
 pub(crate) use admin::prometheus_metrics;
 pub(crate) use admin::{
@@ -84,6 +85,10 @@ pub(crate) use images::{
 pub(crate) use multimodal::audio_transcriptions;
 pub(crate) use sessions::{create_session, delete_session, fork_session};
 pub(crate) use speech::audio_speech;
+pub(crate) use world::{
+    action_generations, create_video_job, create_video_sync, get_video_job, get_video_job_content,
+    nim_infer,
+};
 
 const SESSION_ID_HEADER: &str = "x-session-id";
 const MAX_SESSION_ID_LEN: usize = 128;
@@ -476,6 +481,10 @@ pub(crate) const CONFLICT_ERROR_KIND: &str = "conflict_error";
 pub(crate) const INVALID_REQUEST_ERROR_KIND: &str = "invalid_request_error";
 
 impl ApiError {
+    pub(crate) fn message_text(&self) -> String {
+        self.message.clone()
+    }
+
     fn with_startup_constraint(
         mut self,
         selected: Option<&crate::OutputConstraintDefault>,

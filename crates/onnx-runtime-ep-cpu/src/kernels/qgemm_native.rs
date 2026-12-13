@@ -262,15 +262,7 @@ const PARALLEL_MIN_WORK: usize = 1 << 16;
 /// restores the historical `m <= MR`.
 #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
 fn fused_max_rows() -> usize {
-    use std::sync::OnceLock;
-    static ROWS: OnceLock<usize> = OnceLock::new();
-    *ROWS.get_or_init(|| {
-        std::env::var("ONNX_GENAI_CPU_QGEMM_FUSED_ROWS")
-            .ok()
-            .and_then(|value| value.trim().parse::<usize>().ok())
-            .map(|rows| if rows == 0 { MR } else { rows })
-            .unwrap_or(FUSED_MAX_ROWS)
-    })
+    FUSED_MAX_ROWS
 }
 
 /// Default for [`fused_max_rows`]. See that function for the derivation.

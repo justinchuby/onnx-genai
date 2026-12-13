@@ -374,6 +374,10 @@ impl Device {
         Ok(unsafe { info.assume_init() })
     }
 
+    pub(crate) fn supports_tensor_ops(&self) -> Result<bool> {
+        Ok(self.info()?.capabilities & u64::from(ffi::NXRT_DRIFT_FFI_TENSOR_OPS) != 0)
+    }
+
     pub(crate) fn allocate(&self, bytes: usize, host_visible: bool) -> Result<Buffer<'static>> {
         if bytes == 0 || bytes > isize::MAX as usize {
             return Err(invalid(

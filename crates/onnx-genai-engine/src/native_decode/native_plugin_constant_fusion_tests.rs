@@ -113,12 +113,15 @@ fn native_session(
     )?
     .context("explicit MLX arenas must publish a resource envelope")?;
     let plugin = Arc::new(PluginExecutionProvider::new(
-        library,
-        None,
-        "mlx",
-        "mlx",
+        onnx_runtime_session::NativePluginSpec::host(
+            library,
+            None,
+            "mlx",
+            "mlx",
+            Default::default(),
+            onnx_runtime_session::HostPluginPlacement::AllowCpuFallback,
+        )?,
         Arc::clone(&cpu),
-        Default::default(),
     )?);
     let bytes = onnx_runtime_loader::encode_model_proto(&onnx_runtime_loader::Model::new(&graph))?
         .encode_to_vec();

@@ -254,8 +254,8 @@ MAIN_FUNCTION($0) {{
 }
 
 /// Fuse `DriftStreamWriteback` with its immediately following `flat_grouped_rms`
-/// on the updated 4-stream residual (`[1, 1, 1, streams * width]`, `width <= 2048`),
-/// writing both `raw_out` and `norm_out` from one 128-thread-per-stream pass so
+/// on the updated 4-stream residual (`[1, 1, tokens, streams * width]`, `width <= 2048`),
+/// writing both `raw_out` and `norm_out` from one 128-thread-per-(token, stream) pass so
 /// the updated stream stays in registers instead of round-tripping through DRAM.
 #[allow(clippy::too_many_arguments)]
 pub(super) fn emit_with_grouped_rms(
@@ -274,7 +274,8 @@ pub(super) fn emit_with_grouped_rms(
     epsilon: f32,
 ) -> Result<(Value, Value)> {
     let slices = width / 4;
-    if streams != 4 || width % 4 != 0 || slices > 512 {
+    let tokens = output.shape()[2];
+    if streams != 4 || width % 4 != 0 || slices > 512 || tokens < 1 {
         return Err(super::invalid(
             "fused stream writeback + grouped RMS requires 4 streams with width <= 2048",
         ));
@@ -290,7 +291,7 @@ pub(super) fn emit_with_grouped_rms(
         "orig + product"
     };
     let combine = if second_block.is_some() {
-        "blk += args.second_block.Read(0, 0, s);"
+        "blk += args.second_block.Read(row, 0, s);"
     } else {
         ""
     };
@@ -301,14 +302,14 @@ pub(super) fn emit_with_grouped_rms(
   {{
     #pragma clang fp reassociate(off)
     #pragma clang fp contract(off)
-    float4 divided = args.gates.Read(0, 0, {gate_slice}) / ucl::Reinterpret<uint, float>({divisor_bits}u);
+    float4 divided = args.gates.Read(row, 0, {gate_slice}) / ucl::Reinterpret<uint, float>({divisor_bits}u);
     float4 sig = 1.0f / (1.0f + exp(-divided));
     gate_vec = sig * ucl::Reinterpret<uint, float>({multiplier_bits}u);
   }}
   float gate = gate_vec[stream];"#
         )
     } else {
-        "float gate = args.gates.Read(0, 0, 0)[stream];".to_owned()
+        "float gate = args.gates.Read(row, 0, 0)[stream];".to_owned()
     };
     let stored_scale = scale.storage_view()?;
     let flat_scale = streams
@@ -331,12 +332,12 @@ pub(super) fn emit_with_grouped_rms(
         format!(
             r#"if ({idx} < {slices}) {{
     int s = {idx};
-    float4 blk = args.block.Read(0, 0, s);
+    float4 blk = args.block.Read(row, 0, s);
     {combine}
-    float4 orig = args.original.Read(0, 0, base + s);
+    float4 orig = args.original.Read(row, 0, base + s);
     float4 product = {multiply};
     {vname} = {add};
-    args.output.Write({vname}, 0, 0, base + s);
+    args.output.Write({vname}, row, 0, base + s);
     sum += {vname} * {vname};
   }}"#
         )
@@ -352,6 +353,7 @@ MAIN_FUNCTION($0) {{
   int local = ucl::GetLocalId<0>();
   int lane = local % 32;
   int sg = local / 32;
+  int row = ucl::GetGroupId<1>();
   int stream = ucl::GetGroupId<2>();
   int base = stream * {slices};
   {read_gate}
@@ -375,7 +377,7 @@ MAIN_FUNCTION($0) {{
       #pragma clang fp contract(off)
       result = (v0 / inv) * sc;
     }}
-    args.norm_output.Write(result, 0, 0, base + local);
+    args.norm_output.Write(result, row, 0, base + local);
   }}
   if (local + 128 < {slices}) {{
     float4 sc = {rs1};
@@ -385,7 +387,7 @@ MAIN_FUNCTION($0) {{
       #pragma clang fp contract(off)
       result = (v1 / inv) * sc;
     }}
-    args.norm_output.Write(result, 0, 0, base + local + 128);
+    args.norm_output.Write(result, row, 0, base + local + 128);
   }}
   if (local + 256 < {slices}) {{
     float4 sc = {rs2};
@@ -395,7 +397,7 @@ MAIN_FUNCTION($0) {{
       #pragma clang fp contract(off)
       result = (v2 / inv) * sc;
     }}
-    args.norm_output.Write(result, 0, 0, base + local + 256);
+    args.norm_output.Write(result, row, 0, base + local + 256);
   }}
   if (local + 384 < {slices}) {{
     float4 sc = {rs3};
@@ -405,7 +407,7 @@ MAIN_FUNCTION($0) {{
       #pragma clang fp contract(off)
       result = (v3 / inv) * sc;
     }}
-    args.norm_output.Write(result, 0, 0, base + local + 384);
+    args.norm_output.Write(result, row, 0, base + local + 384);
   }}
 }}
 "#
@@ -417,14 +419,14 @@ MAIN_FUNCTION($0) {{
         (c"scale", scale_port),
     ];
     ports.extend(second_block.map(|value| (c"second_block", value)));
-    // SAFETY: 4 workgroups (1 per stream) x 128 threads cover all 4*slices
-    // disjoint float4 lanes across both raw and normalized outputs.
+    // SAFETY: `tokens * 4` workgroups x 128 threads cover all disjoint
+    // `(row, stream, slice)` lanes across both raw and normalized outputs.
     let mut out = unsafe {
         builder.shader(
             &source,
             &ports,
             &[(c"output", output), (c"norm_output", norm_output)],
-            Some([128, 1, streams as u32]),
+            Some([128, tokens as u32, streams as u32]),
             Some([128, 1, 1]),
         )?
     };

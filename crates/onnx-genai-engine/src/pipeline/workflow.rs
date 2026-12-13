@@ -5411,7 +5411,15 @@ fn workflow_request_value(
         | RuntimeInputRole::GuidanceScale
         | RuntimeInputRole::Width
         | RuntimeInputRole::Height
-        | RuntimeInputRole::DenoisingStrength => Ok(None),
+        | RuntimeInputRole::DenoisingStrength
+        | RuntimeInputRole::NumFrames
+        | RuntimeInputRole::Fps
+        | RuntimeInputRole::EnableAudio
+        | RuntimeInputRole::ActionInput
+        | RuntimeInputRole::ActionDomainId
+        | RuntimeInputRole::ActionChunkSize
+        | RuntimeInputRole::ConditionFrameIndices
+        | RuntimeInputRole::VideoMedia => Ok(None),
         RuntimeInputRole::MaxIterations | RuntimeInputRole::MaxOutputTokens => {
             scalar_i64(request.options.max_new_tokens as i64).map(Some)
         }

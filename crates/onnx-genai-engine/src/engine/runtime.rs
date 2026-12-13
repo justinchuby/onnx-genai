@@ -32,13 +32,33 @@ fn retained_prefix_cache_tokens(cache: &mut PrefixCache, tokens: &[TokenId]) -> 
     snapshot.max(paged)
 }
 
-/// Logical token length of an ORT-backed session, the single source of the
-/// "session not found" answer for the ORT arm of the shared session policy.
+impl SessionLen for Engine {
+    fn logical_len(&self, id: SessionId) -> Option<usize> {
+        if !self.holds_decode_core() {
+            return hosted_logical_len(self, id);
+        }
+        #[cfg(feature = "native-backend")]
+        if self.decode_backend == EngineDecodeBackend::Native {
+            return native_logical_len(self, id);
+        }
+        ort_logical_len(self, id)
+    }
+}
+
+pub(super) fn hosted_logical_len(engine: &Engine, id: SessionId) -> Option<usize> {
+    let counted_tokens = *engine.workflow_sessions.get(&id)?;
+    Some(
+        engine
+            .workflow
+            .session_conversation_len(&id.to_string())
+            .unwrap_or(counted_tokens),
+    )
+}
+
 fn ort_logical_len(engine: &Engine, id: SessionId) -> Option<usize> {
     engine.sessions.get(&id).map(|state| state.tokens.len())
 }
 
-/// Logical token length of a native-backed session.
 #[cfg(feature = "native-backend")]
 fn native_logical_len(engine: &Engine, id: SessionId) -> Option<usize> {
     engine
@@ -1331,21 +1351,62 @@ impl NativeDecoderTurnParticipant {
     }
 }
 
-/// The ORT backend as a [`SessionStore`]: a session in `Engine::sessions`, its
-/// paged KV sequence, its scheduler entry, and any aligned draft state.
-struct OrtSessions<'a>(&'a mut Engine);
+/// Hosted sessions keep executable state in workflow-owned cells.
+struct HostedSessions<'a>(&'a mut Engine);
 
-/// Read-only view of the ORT backend for `&self` policy calls (checkpoint,
-/// token count), which need only the logical length.
-struct OrtSessionsRef<'a>(&'a Engine);
-
-impl SessionLen for OrtSessions<'_> {
+impl SessionLen for HostedSessions<'_> {
     fn logical_len(&self, id: SessionId) -> Option<usize> {
-        ort_logical_len(self.0, id)
+        hosted_logical_len(self.0, id)
     }
 }
 
-impl SessionLen for OrtSessionsRef<'_> {
+impl SessionStore for HostedSessions<'_> {
+    fn validate_rewind(&self, _id: SessionId, _target: CheckedPosition) -> anyhow::Result<()> {
+        // The workflow checks its committed participants before staging any writes.
+        Ok(())
+    }
+
+    fn rewind(&mut self, id: SessionId, target: CheckedPosition) -> anyhow::Result<()> {
+        #[cfg(feature = "native-backend")]
+        if self.0.decode_backend == EngineDecodeBackend::Native {
+            if target.get() != target.current().get() {
+                self.0
+                    .workflow
+                    .rewind_encoder_session_decoder(&id.to_string(), target.get())?;
+                self.0.workflow_sessions.insert(id, target.get());
+            }
+            return Ok(());
+        }
+        anyhow::bail!(
+            "cannot rewind hosted session {id} from token {} to {}: token rewind requires a supported Native workflow; use a workflow checkpoint or reset the session",
+            target.current().get(),
+            target.get()
+        )
+    }
+
+    fn reset(&mut self, id: SessionId) -> anyhow::Result<()> {
+        let count = self
+            .0
+            .workflow_sessions
+            .get_mut(&id)
+            .context("workflow session disappeared during reset")?;
+        self.0.workflow.reset_session_state(&id.to_string())?;
+        *count = 0;
+        Ok(())
+    }
+
+    fn close(&mut self, id: SessionId) -> anyhow::Result<()> {
+        self.0.workflow.forget_session(&id.to_string())?;
+        self.0.workflow_sessions.remove(&id);
+        Ok(())
+    }
+}
+
+/// The ORT backend as a [`SessionStore`]: a session in `Engine::sessions`, its
+/// paged KV sequence, its scheduler entry, and any aligned draft state.
+pub(super) struct OrtSessions<'a>(pub(super) &'a mut Engine);
+
+impl SessionLen for OrtSessions<'_> {
     fn logical_len(&self, id: SessionId) -> Option<usize> {
         ort_logical_len(self.0, id)
     }
@@ -1470,10 +1531,6 @@ impl SessionStore for OrtSessions<'_> {
 #[cfg(feature = "native-backend")]
 struct NativeSessions<'a>(&'a mut Engine);
 
-/// Read-only view of the native backend for `&self` policy calls.
-#[cfg(feature = "native-backend")]
-struct NativeSessionsRef<'a>(&'a Engine);
-
 /// Commit a logical rewind only after any required materialized-state rewind.
 ///
 /// A target at or beyond the decoder cursor removes only unmaterialized logical
@@ -1531,13 +1588,6 @@ fn healthy_native_identity(
 
 #[cfg(feature = "native-backend")]
 impl SessionLen for NativeSessions<'_> {
-    fn logical_len(&self, id: SessionId) -> Option<usize> {
-        native_logical_len(self.0, id)
-    }
-}
-
-#[cfg(feature = "native-backend")]
-impl SessionLen for NativeSessionsRef<'_> {
     fn logical_len(&self, id: SessionId) -> Option<usize> {
         native_logical_len(self.0, id)
     }
@@ -4595,24 +4645,14 @@ impl Engine {
         Ok(id)
     }
 
-    /// Record the current logical token position for a persistent session.
+    /// Read the current logical token coordinate for a persistent session.
     ///
-    /// The returned checkpoint is intentionally small: restoring a session uses
-    /// the same rewind machinery as speculative decoding and keeps prefix-cache
-    /// page ownership intact. This is a rewind marker, not an executable
-    /// snapshot. Use `checkpoint_native_session` for exact Native restore.
-    pub fn checkpoint_session(&self, session_id: SessionId) -> anyhow::Result<SessionCheckpoint> {
-        #[cfg(feature = "native-backend")]
-        if self.decode_backend == EngineDecodeBackend::Native {
-            return session_state::checkpoint(&NativeSessionsRef(self), session_id);
-        }
-        self.require_ort_backend("session checkpoints")?;
-        session_state::checkpoint(&OrtSessionsRef(self), session_id)
-    }
-
-    /// Restore a persistent session to a previously checkpointed token boundary.
-    pub fn restore_session(&mut self, checkpoint: SessionCheckpoint) -> anyhow::Result<()> {
-        self.rewind_session_to(checkpoint.session_id, checkpoint.position)
+    /// This counts prompt and generated tokens in the committed decode history
+    /// or declared workflow conversation. A workflow without a declared prompt
+    /// continuation reports its counted generated tokens, not an invocation
+    /// revision. The coordinate neither saves state nor guarantees rewind support.
+    pub fn session_position(&self, session_id: SessionId) -> anyhow::Result<SessionPosition> {
+        session_state::position(self, session_id)
     }
 
     /// Rewind a persistent session by `tokens` logical tokens.
@@ -4626,48 +4666,31 @@ impl Engine {
         session_id: SessionId,
         tokens: RewindTokenCount,
     ) -> anyhow::Result<SessionPosition> {
-        #[cfg(feature = "native-backend")]
-        if self.decode_backend == EngineDecodeBackend::Native && !self.holds_decode_core() {
-            let current = self.session_token_count(session_id)?;
-            let remaining = current.checked_sub(tokens.get()).with_context(|| {
-                format!("cannot rewind hosted session {session_id} by {} tokens from position {current}", tokens.get())
-            })?;
-            let position = SessionPosition::new(remaining);
-            self.rewind_session_to(session_id, position)?;
-            return Ok(position);
+        if !self.holds_decode_core() {
+            return session_state::rewind_by(&mut HostedSessions(self), session_id, tokens);
         }
         #[cfg(feature = "native-backend")]
         if self.decode_backend == EngineDecodeBackend::Native {
-            return session_state::rewind_by(&mut NativeSessions(self), session_id, tokens.get());
+            return session_state::rewind_by(&mut NativeSessions(self), session_id, tokens);
         }
         self.require_ort_backend("session rewind")?;
-        session_state::rewind_by(&mut OrtSessions(self), session_id, tokens.get())
+        session_state::rewind_by(&mut OrtSessions(self), session_id, tokens)
     }
 
     /// Rewind a persistent session to an absolute logical token position.
     ///
     /// Rewind reuses the same KV truncation path as speculative decoding, after
     /// validating the requested target against the logical length and backend KV
-    /// support so rejected rewinds leave the session untouched.
+    /// support. Hosted workflows can truncate only when their Native runtime
+    /// supports replaying the decoder history with frozen encoder state. A
+    /// rewind truncates the current history; it does not restore an earlier one.
     pub fn rewind_session_to(
         &mut self,
         session_id: SessionId,
         position: SessionPosition,
     ) -> anyhow::Result<()> {
-        #[cfg(feature = "native-backend")]
-        if self.decode_backend == EngineDecodeBackend::Native && !self.holds_decode_core() {
-            let current = self.session_token_count(session_id)?;
-            anyhow::ensure!(
-                position.get() <= current,
-                "cannot rewind hosted session {session_id} from {current} to {}: choose an earlier decoder position",
-                position.get()
-            );
-            if position.get() != current {
-                self.workflow
-                    .rewind_encoder_session_decoder(&session_id.to_string(), position.get())?;
-                self.workflow_sessions.insert(session_id, position.get());
-            }
-            return Ok(());
+        if !self.holds_decode_core() {
+            return session_state::rewind_to(&mut HostedSessions(self), session_id, position);
         }
         #[cfg(feature = "native-backend")]
         if self.decode_backend == EngineDecodeBackend::Native {
@@ -4684,15 +4707,7 @@ impl Engine {
         // interpreted package that is exactly its session-scoped cells, so the
         // lease is dropped and the token count returns to zero.
         if !self.holds_decode_core() {
-            anyhow::ensure!(
-                self.workflow_sessions.contains_key(&session_id),
-                "session {session_id} not found"
-            );
-            self.workflow.reset_session_state(&session_id.to_string())?;
-            if let Some(count) = self.workflow_sessions.get_mut(&session_id) {
-                *count = 0;
-            }
-            return Ok(());
+            return session_state::reset(&mut HostedSessions(self), session_id);
         }
         #[cfg(feature = "native-backend")]
         if self.decode_backend == EngineDecodeBackend::Native {
@@ -4734,13 +4749,7 @@ impl Engine {
     /// Close a persistent session and free its associated state.
     pub fn close_session(&mut self, session_id: SessionId) -> anyhow::Result<()> {
         if !self.holds_decode_core() {
-            anyhow::ensure!(
-                self.workflow_sessions.contains_key(&session_id),
-                "session {session_id} not found"
-            );
-            self.workflow.forget_session(&session_id.to_string())?;
-            self.workflow_sessions.remove(&session_id);
-            return Ok(());
+            return session_state::close(&mut HostedSessions(self), session_id);
         }
         #[cfg(feature = "native-backend")]
         if self.decode_backend == EngineDecodeBackend::Native {
@@ -4750,38 +4759,9 @@ impl Engine {
         session_state::close(&mut OrtSessions(self), session_id)
     }
 
-    /// Logical tokens this session's conversation holds — prompts and
-    /// generations alike, oldest turn first.
-    ///
-    /// One meaning for every backend. A decode core reports the tokens its KV
-    /// sequence covers; an interpreted package reports the length of the
-    /// conversation its workflow declares, or, for a package whose session state
-    /// is not a token conversation, the tokens its turns have generated. In
-    /// every case it is "how much has this session heard", never "how much did
-    /// the last turn produce".
+    /// Logical token count, as reported by [`Self::session_position`].
     pub fn session_token_count(&self, session_id: SessionId) -> anyhow::Result<usize> {
-        if !self.holds_decode_core() {
-            let count = self
-                .workflow_sessions
-                .get(&session_id)
-                .copied()
-                .with_context(|| format!("session {session_id} not found"))?;
-            if self.decode_backend == EngineDecodeBackend::Native
-                && self.workflow.has_session_encoder_source()
-            {
-                return Ok(self
-                    .workflow
-                    .session_conversation_len(&session_id.to_string())
-                    .unwrap_or(count));
-            }
-            return Ok(count);
-        }
-        #[cfg(feature = "native-backend")]
-        if self.decode_backend == EngineDecodeBackend::Native {
-            return session_state::token_count(&NativeSessionsRef(self), session_id);
-        }
-        self.require_ort_backend("persistent sessions")?;
-        session_state::token_count(&OrtSessionsRef(self), session_id)
+        self.session_position(session_id).map(SessionPosition::get)
     }
 
     /// Whether the loaded package continues a conversation by putting it in
@@ -7147,6 +7127,7 @@ mod tests {
     #[test]
     #[ignore = "requires NVIDIA CUDA device 0 and a trusted CUDA cdylib; set NXRT_CUDA_PLUGIN_PATH"]
     fn resident_named_growing_governed_cuda_shared_image() -> anyhow::Result<()> {
+        use onnx_runtime_session::{PluginDeviceFactory, PluginDeviceGeometry};
         let path = std::env::var_os("NXRT_CUDA_PLUGIN_PATH").context(
             "set NXRT_CUDA_PLUGIN_PATH to the separately built CUDA-enabled plugin cdylib",
         )?;
@@ -7160,17 +7141,16 @@ mod tests {
         // SAFETY: the runner supplies the trusted CUDA plugin. Its Cast/Concat
         // path checks concrete output geometry and fences work before readback.
         let trusted = unsafe {
-            crate::TrustedDevicePlugin::new(
+            crate::StrictDevicePluginSpec::new(
                 library,
                 None,
-                "cuda_ep".into(),
-                "cuda:0".into(),
+                "cuda_ep",
+                onnx_runtime_ir::DeviceType::Cuda,
                 Default::default(),
-                true,
-            )
-            .with_explicit_device_extents()
-        }
-        .require_governed_factory(memory);
+                PluginDeviceFactory::Governed(memory),
+                PluginDeviceGeometry::Symbolic,
+            )?
+        };
         let directory = tempfile::tempdir()?;
         let mut engine = tiny_native_cold_engine()?;
         engine.native_session = Some(crate::native_decode::resident::load_resident_fixture(

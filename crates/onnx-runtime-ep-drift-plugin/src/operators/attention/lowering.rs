@@ -1516,7 +1516,13 @@ pub(crate) fn score_softmax_value_prefill(
     let [b, heads, queries, depth] = query.shape();
     let [_, kv_heads, keys, _] = flat_key.map_or_else(|| key.shape(), |(shape, _)| shape);
     let [_, _, _, vd] = flat_value.map_or_else(|| value.shape(), |(shape, _)| shape);
-    if b != 1 || queries < 4 || depth % 4 != 0 || vd % 4 != 0 || keys % 4 != 0 {
+    if b != 1
+        || queries < 4
+        || depth % 4 != 0
+        || vd % 4 != 0
+        || keys <= 0
+        || (mask.is_some() && keys % 4 != 0)
+    {
         return Err(EpError::KernelFailed(
             "FlashAttention prefill requires batch=1, queries>=4, and aligned head/key dimensions"
                 .into(),
@@ -1524,9 +1530,36 @@ pub(crate) fn score_softmax_value_prefill(
     }
     let d_slices = (depth / 4) as usize;
     let v_slices = (vd / 4) as usize;
+    if builder.supports_tensor_ops()?
+        && queries >= 16
+        && keys % 32 == 0
+        && (32..=256).contains(&depth)
+        && depth % 32 == 0
+        && (32..=256).contains(&vd)
+        && vd % 32 == 0
+        && matches!(flat_key, Some((_, super::FlatCache::PackedF16)))
+        && matches!(flat_value, Some((_, super::FlatCache::PackedF16)))
+    {
+        return score_softmax_value_prefill_m4(
+            builder,
+            query,
+            key,
+            value,
+            mask,
+            causal,
+            causal_offset,
+            scale,
+            kv_heads,
+            keys,
+            depth,
+            vd,
+        );
+    }
     let q_per_lane = d_slices.div_ceil(32);
     let v_per_lane = v_slices.div_ceil(32);
-    let scale_lit = literal(scale);
+    // Split scale across Q and K before the dot product to prevent intermediate
+    // FP32 overflow on large finite Q/K magnitudes with small scale.
+    let half_scale_lit = literal(scale.sqrt());
 
     let read_key = match flat_key {
         Some((_, storage)) => {
@@ -1573,9 +1606,15 @@ pub(crate) fn score_softmax_value_prefill(
             .to_owned(),
         )
     } else {
-        return Err(EpError::KernelFailed(
-            "FlashAttention prefill requires a boolean mask or causal flag".into(),
-        ));
+        // Full bidirectional unmasked attention (DiT / MoT generation / ViT).
+        (
+            format!("{keys}"),
+            r#"
+    int t_lim = min(16, k_end - t0);
+    uint valid_mask = (t_lim >= 16) ? 0xffffu : ((1u << t_lim) - 1u);
+"#
+            .to_owned(),
+        )
     };
 
     let source = format!(
@@ -1592,7 +1631,7 @@ MAIN_FUNCTION($0) {{
   #pragma unroll
   for (int i = 0; i < {q_per_lane}; ++i) {{
     int s = tid + i * 32;
-    q_reg[i] = (s < {d_slices}) ? args.query.Read(q, head, s, 0) : float4(0.0f);
+    q_reg[i] = (s < {d_slices}) ? (args.query.Read(q, head, s, 0) * {half_scale_lit}) : float4(0.0f);
   }}
   float4 o_reg[{v_per_lane}];
   #pragma unroll
@@ -1613,11 +1652,11 @@ MAIN_FUNCTION($0) {{
       for (int i = 0; i < {q_per_lane}; ++i) {{
         int s = tid + i * 32;
         if (s < {d_slices}) {{
-          float4 kv = {read_key};
+          float4 kv = ({read_key}) * {half_scale_lit};
           dot_part += dot(q_reg[i], kv);
         }}
       }}
-      float score = simd_sum(dot_part) * {scale_lit};
+      float score = simd_sum(dot_part);
       float m_new = max(m_i, score);
       float alpha = (m_i == -INFINITY) ? 0.0f : ((m_new == m_i) ? 1.0f : exp(m_i - m_new));
       float p = (score == m_new && isinf(m_new) && m_new > 0.0f) ? 1.0f : exp(score - m_new);
@@ -1670,6 +1709,205 @@ MAIN_FUNCTION($0) {{
         .into_iter()
         .next()
         .expect("FlashAttention prefill output"))
+}
+
+/// Metal 4 Neural Accelerator (`mpp::tensor_ops::matmul2d`) FlashAttention-2
+/// prefill kernel over `FlatCache::PackedF16` KV caches (`BQ=16, BC=32`).
+#[allow(clippy::too_many_arguments)]
+fn score_softmax_value_prefill_m4(
+    builder: &mut crate::drift::builder::Builder,
+    query: crate::drift::builder::Value,
+    key: crate::drift::builder::Value,
+    value: crate::drift::builder::Value,
+    mask: Option<(crate::drift::builder::Value, i32, i32)>,
+    causal: bool,
+    causal_offset: i32,
+    scale: f32,
+    kv_heads: i32,
+    keys: i32,
+    depth: i32,
+    vd: i32,
+) -> Result<crate::drift::builder::Value> {
+    use crate::drift::builder::{Scalar, Tensor};
+    let [_, heads, queries, _] = query.shape();
+    let d_slices = depth / 4;
+    let v_slices = vd / 4;
+    let sq_floats = (16 * depth) / 2;
+    let ss_offset = sq_floats;
+    let sp_offset = ss_offset + 16 * 32;
+    let slab_floats = (sp_offset + (16 * 32) / 2).max(16 * vd);
+    let scale_lit = literal(scale);
+
+    let (k_end_expr, valid_expr) = if let Some((_, mh, mq)) = mask {
+        let mh_expr = if mh == 1 { "0" } else { "head" };
+        let mq_expr = if mq == 1 { "0" } else { "qr" };
+        (
+            format!("{keys}"),
+            format!(
+                "(qr < {queries}) && (args.mask.Read({mq_expr}, {mh_expr}, t >> 2, 0)[t & 3] != 0)"
+            ),
+        )
+    } else if causal {
+        (
+            format!("min({keys}, ({causal_offset} + q0 + 16 + 31) & ~31)"),
+            format!("(qr < {queries}) && (t <= {causal_offset} + qr)"),
+        )
+    } else {
+        (format!("{keys}"), format!("(qr < {queries})"))
+    };
+
+    let source = format!(
+        r#"
+MAIN_FUNCTION($0) {{
+  threadgroup float slab[{slab_floats}];
+  threadgroup float sr[16];
+  threadgroup uint tg_any[4];
+  threadgroup uint tg_rescale[4];
+  threadgroup half* sq = reinterpret_cast<threadgroup half*>(slab);
+  threadgroup float* ss = slab + {ss_offset};
+  threadgroup half* sp = reinterpret_cast<threadgroup half*>(slab + {sp_offset});
+  int local = ucl::GetLocalId<0>();
+  int sg = local >> 5;
+  int lane = local & 31;
+  int q0 = ucl::GetGroupId<1>() * 16;
+  int head = ucl::GetGroupId<2>();
+  if (q0 >= {queries} || head >= {heads}) return;
+  int kh = (head * {kv_heads}) / {heads};
+  for (int idx = local; idx < 16 * {d_slices}; idx += 128) {{
+    int j = idx / {d_slices};
+    int s = idx % {d_slices};
+    int qr = q0 + j;
+    float4 qv = (qr < {queries}) ? (args.query.Read(qr, head, s, 0) * {scale_lit}) : float4(0.0f);
+    *reinterpret_cast<threadgroup half4*>(sq + idx * 4) = half4(qv);
+  }}
+  auto tq = tensor<threadgroup half, dextents<int32_t, 2>, tensor_inline>(sq, dextents<int32_t, 2>({depth}, 16));
+  auto ts = tensor<threadgroup float, dextents<int32_t, 2>, tensor_inline>(ss, dextents<int32_t, 2>(32, 16));
+  auto tp = tensor<threadgroup half, dextents<int32_t, 2>, tensor_inline>(sp, dextents<int32_t, 2>(32, 16));
+  mpp::tensor_ops::matmul2d<
+      mpp::tensor_ops::matmul2d_descriptor(16, 32, {depth}, false, true, false, mpp::tensor_ops::matmul2d_descriptor::mode::multiply),
+      execution_simdgroups<4>> mm_qk;
+  mpp::tensor_ops::matmul2d<
+      mpp::tensor_ops::matmul2d_descriptor(16, {vd}, 32, false, false, false, mpp::tensor_ops::matmul2d_descriptor::mode::multiply_accumulate),
+      execution_simdgroups<4>> mm_pv;
+  device half* k_head = (device half*)(args.key.GetHandle()) + (ulong(kh) * {keys}) * {depth};
+  device half* v_head = (device half*)(args.value.GetHandle()) + (ulong(kh) * {keys}) * {vd};
+  auto tv0 = tensor(v_head, dextents<int32_t, 2>({vd}, 32));
+  auto co = mm_pv.get_destination_cooperative_tensor<decltype(tp), decltype(tv0), float>();
+  for (int i = 0; i < co.get_capacity(); ++i) {{
+    if (co.is_valid_element(i)) co[i] = 0.0f;
+  }}
+  float M[4];
+  float L[4];
+  #pragma unroll
+  for (int jj = 0; jj < 4; ++jj) {{
+    M[jj] = -INFINITY;
+    L[jj] = 0.0f;
+  }}
+  ucl::SyncThreads<WorkGroup, Local>();
+  int k_end = {k_end_expr};
+  for (int t0 = 0; t0 < k_end; t0 += 32) {{
+    int t = t0 + lane;
+    bool valid_k[4];
+    uint any_sg = 0u;
+    #pragma unroll
+    for (int jj = 0; jj < 4; ++jj) {{
+      int j = jj * 4 + sg;
+      int qr = q0 + j;
+      bool v = {valid_expr};
+      valid_k[jj] = v;
+      any_sg |= (v ? 1u : 0u);
+    }}
+    any_sg = simd_or(any_sg);
+    if (lane == 0) tg_any[sg] = any_sg;
+    ucl::SyncThreads<WorkGroup, Local>();
+    if ((tg_any[0] | tg_any[1] | tg_any[2] | tg_any[3]) == 0u) {{
+      ucl::SyncThreads<WorkGroup, Local>();
+      continue;
+    }}
+    auto tk = tensor(k_head + ulong(t0) * {depth}, dextents<int32_t, 2>({depth}, 32));
+    mm_qk.run(tq, tk, ts);
+    ucl::SyncThreads<WorkGroup, Local>();
+    uint rescale_sg = 0u;
+    #pragma unroll
+    for (int jj = 0; jj < 4; ++jj) {{
+      int j = jj * 4 + sg;
+      float s = valid_k[jj] ? ss[j * 32 + lane] : -INFINITY;
+      float m = simd_max(s);
+      float ms = 1.0f;
+      if (m > M[jj]) {{
+        ms = (M[jj] == -INFINITY) ? 0.0f : exp(M[jj] - m);
+        M[jj] = m;
+        rescale_sg = 1u;
+      }}
+      half p = (s == -INFINITY) ? 0.0h : half(exp(s - M[jj]));
+      sp[j * 32 + lane] = p;
+      L[jj] = L[jj] * ms + simd_sum(float(p));
+      if (lane == 0) sr[j] = ms;
+    }}
+    if (lane == 0) tg_rescale[sg] = rescale_sg;
+    ucl::SyncThreads<WorkGroup, Local>();
+    if ((tg_rescale[0] | tg_rescale[1] | tg_rescale[2] | tg_rescale[3]) != 0u) {{
+      for (int i = 0; i < co.get_capacity(); ++i) {{
+        if (co.is_valid_element(i)) {{
+          co[i] *= sr[co.get_multidimensional_index(i)[1]];
+        }}
+      }}
+    }}
+    auto tv = tensor(v_head + ulong(t0) * {vd}, dextents<int32_t, 2>({vd}, 32));
+    mm_pv.run(tp, tv, co);
+    ucl::SyncThreads<WorkGroup, Local>();
+  }}
+  #pragma unroll
+  for (int jj = 0; jj < 4; ++jj) {{
+    int j = jj * 4 + sg;
+    if (lane == 0) sr[j] = (L[jj] > 0.0f) ? (1.0f / L[jj]) : 0.0f;
+  }}
+  ucl::SyncThreads<WorkGroup, Local>();
+  for (int i = 0; i < co.get_capacity(); ++i) {{
+    if (co.is_valid_element(i)) {{
+      co[i] *= sr[co.get_multidimensional_index(i)[1]];
+    }}
+  }}
+  auto tO = tensor<threadgroup float, dextents<int32_t, 2>, tensor_inline>(slab, dextents<int32_t, 2>({vd}, 16));
+  co.store(tO);
+  ucl::SyncThreads<WorkGroup, Local>();
+  for (int idx = local; idx < 16 * {v_slices}; idx += 128) {{
+    int j = idx / {v_slices};
+    int s = idx % {v_slices};
+    int qr = q0 + j;
+    if (qr < {queries}) {{
+      float4 out_v = *reinterpret_cast<threadgroup float4*>(slab + idx * 4);
+      args.output.Write(out_v, qr, head, s, 0);
+    }}
+  }}
+}}
+"#
+    );
+
+    let mut ports = vec![(c"query", &query), (c"key", &key), (c"value", &value)];
+    let mask_val;
+    if let Some((m, _, _)) = mask {
+        mask_val = m;
+        ports.push((c"mask", &mask_val));
+    }
+    // SAFETY: validated aligned PackedF16 KV and query/mask extents; each
+    // workgroup writes its disjoint 16-query tile of [1, heads, queries, vd].
+    let out = unsafe {
+        builder.shader(
+            &source,
+            &ports,
+            &[(
+                c"output",
+                Tensor::new([1, heads, queries, vd], Scalar::F32)?,
+            )],
+            Some([128, (queries as u32).div_ceil(16), heads as u32]),
+            Some([128, 1, 1]),
+        )
+    }?;
+    Ok(out
+        .into_iter()
+        .next()
+        .expect("Metal 4 FlashAttention prefill output"))
 }
 
 pub(crate) fn values<B: AttentionBuilder>(

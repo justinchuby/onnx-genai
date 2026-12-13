@@ -400,6 +400,194 @@ impl Spec {
         Ok(results)
     }
 
+    /// Token-major multi-token convolution (`x: [1, 1, S, C]`, `C % 4 == 0`,
+    /// `taps == 4`, `dilation == 1`, `S >= 2`), fusing input/output `[0,2,1]`
+    /// transposes and present-state capture into a single coalesced `float4`
+    /// shader.
+    pub(crate) fn emit_graph_token_major(
+        &self,
+        builder: &mut crate::drift::builder::Builder,
+        x: &crate::drift::builder::Value,
+        weight: &crate::drift::builder::Value,
+        bias: Option<&crate::drift::builder::Value>,
+        past: Option<&crate::drift::builder::Value>,
+        shapes: &[Vec<usize>],
+    ) -> Result<Vec<crate::drift::builder::Value>> {
+        use crate::drift::builder::{Scalar, Tensor};
+
+        let [batch, channels, length, taps, history, dilation] = self
+            .geometry(
+                &shapes[0],
+                &shapes[1],
+                bias.map(|_| shapes[2].as_slice()),
+                past.map(|_| shapes[3].as_slice()),
+            )?
+            .map(|n| n as i32);
+        if batch != 1
+            || length < 2
+            || channels % 4 != 0
+            || taps != 4
+            || history != 3
+            || dilation != 1
+        {
+            return Err(error(
+                "token-major convolution requires batch=1, length>=2, C%4==0, taps=4, dilation=1",
+            ));
+        }
+        let slices = channels / 4;
+        let flat = |count| [1, 1, 1, count];
+        let x_tm = builder.reshape(x, [1, 1, length, channels])?;
+        let stored_weight = weight.storage_view()?;
+        let channel_weights = stored_weight.shape() == [1, 1, channels, taps];
+        let weight = if channel_weights {
+            stored_weight
+        } else {
+            builder.reshape(weight, flat(channels * taps))?
+        };
+        let bias = bias
+            .map(|value| builder.reshape(value, flat(channels)))
+            .transpose()?;
+        let flat_past = past
+            .map(|value| builder.reshape(value, flat(channels * history)))
+            .transpose()?;
+        let mut ports = vec![(c"x", &x_tm), (c"w", &weight)];
+        ports.extend(bias.as_ref().map(|value| (c"bias", value)));
+        ports.extend(flat_past.as_ref().map(|value| (c"past", value)));
+        let read_w = |off: i32| {
+            if channel_weights {
+                format!("args.w.Read(cbase + {off}, 0, 0)")
+            } else {
+                format!("args.w.Read(0, 0, cbase + {off})")
+            }
+        };
+        let (rw0, rw1, rw2, rw3) = (read_w(0), read_w(1), read_w(2), read_w(3));
+        let bias_expr = if bias.is_some() {
+            "args.bias.Read(0, 0, s)"
+        } else {
+            "float4(0.0f)"
+        };
+        let load_past = if flat_past.is_some() {
+            r#"
+    float4 h0 = args.past.Read(0, 0, s * 3);
+    float4 h1 = args.past.Read(0, 0, s * 3 + 1);
+    float4 h2 = args.past.Read(0, 0, s * 3 + 2);
+    float4 p0 = float4(h0.x, h0.w, h1.z, h2.y);
+    float4 p1 = float4(h0.y, h1.x, h1.w, h2.z);
+    float4 p2 = float4(h0.z, h1.y, h2.x, h2.w);"#
+        } else {
+            r#"
+    float4 p0 = float4(0.0f);
+    float4 p1 = float4(0.0f);
+    float4 p2 = float4(0.0f);"#
+        };
+        let silu_stmt = if self.silu {
+            "acc = acc / (1.0f + exp(-acc));"
+        } else {
+            ""
+        };
+        let save_present = if self.present {
+            let len_tail = if length >= 3 {
+                format!(
+                    r#"
+    float4 n0 = args.x.Read({l3}, 0, s);
+    float4 n1 = args.x.Read({l2}, 0, s);
+    float4 n2 = args.x.Read({l1}, 0, s);"#,
+                    l3 = length - 3,
+                    l2 = length - 2,
+                    l1 = length - 1,
+                )
+            } else {
+                // length == 2: one sample from past (p2) + two from x.
+                format!(
+                    r#"{load_past}
+    float4 n0 = p2;
+    float4 n1 = args.x.Read(0, 0, s);
+    float4 n2 = args.x.Read(1, 0, s);"#
+                )
+            };
+            format!(
+                r#"
+  if (t == 0) {{{len_tail}
+    float4 o0 = float4(n0.x, n1.x, n2.x, n0.y);
+    float4 o1 = float4(n1.y, n2.y, n0.z, n1.z);
+    float4 o2 = float4(n2.z, n0.w, n1.w, n2.w);
+    args.present.Write(o0, 0, 0, s * 3);
+    args.present.Write(o1, 0, 0, s * 3 + 1);
+    args.present.Write(o2, 0, 0, s * 3 + 2);
+  }}"#
+            )
+        } else {
+            String::new()
+        };
+        let source = format!(
+            r#"
+MAIN_FUNCTION($0) {{
+  int t = ucl::GetGlobalId<0>();
+  int s = ucl::GetGlobalId<2>();
+  if (t >= {length} || s >= {slices}) return;
+  int cbase = s * 4;
+  float4 cw0 = {rw0};
+  float4 cw1 = {rw1};
+  float4 cw2 = {rw2};
+  float4 cw3 = {rw3};
+  float4 w0 = float4(cw0.x, cw1.x, cw2.x, cw3.x);
+  float4 w1 = float4(cw0.y, cw1.y, cw2.y, cw3.y);
+  float4 w2 = float4(cw0.z, cw1.z, cw2.z, cw3.z);
+  float4 w3 = float4(cw0.w, cw1.w, cw2.w, cw3.w);
+  float4 x0, x1, x2, x3;
+  if (t >= 3) {{
+    x0 = args.x.Read(t - 3, 0, s);
+    x1 = args.x.Read(t - 2, 0, s);
+    x2 = args.x.Read(t - 1, 0, s);
+    x3 = args.x.Read(t, 0, s);
+  }} else {{{load_past}
+    if (t == 0) {{
+      x0 = p0; x1 = p1; x2 = p2; x3 = args.x.Read(0, 0, s);
+    }} else if (t == 1) {{
+      x0 = p1; x1 = p2; x2 = args.x.Read(0, 0, s); x3 = args.x.Read(1, 0, s);
+    }} else {{
+      x0 = p2; x1 = args.x.Read(0, 0, s); x2 = args.x.Read(1, 0, s); x3 = args.x.Read(2, 0, s);
+    }}
+  }}
+  float4 acc = {bias_expr};
+  acc += x0 * w0;
+  acc += x1 * w1;
+  acc += x2 * w2;
+  acc += x3 * w3;
+  {silu_stmt}
+  args.dst.Write(acc, t, 0, s);{save_present}
+}}
+"#
+        );
+        let mut targets = vec![(c"dst", Tensor::new([1, 1, length, channels], Scalar::F32)?)];
+        if self.present {
+            targets.push((
+                c"present",
+                Tensor::new(flat(channels * history), Scalar::F32)?,
+            ));
+        }
+        // SAFETY: each (t, s) thread covers one unique float4 output slice of
+        // [1, 1, length, channels], and t == 0 writes unique history slices.
+        let mut out = unsafe {
+            builder.shader(
+                &source,
+                &ports,
+                &targets,
+                Some([length as u32, 1, slices as u32]),
+                None,
+            )
+        }?
+        .into_iter();
+        let mut results = vec![out.next().expect("token-major conv output")];
+        if self.present {
+            results.push(builder.reshape(
+                &out.next().expect("token-major conv present"),
+                [1, 1, channels, history],
+            )?);
+        }
+        Ok(results)
+    }
+
     pub(super) fn prepare(self, backend: Arc<Backend>) -> Box<dyn Kernel> {
         Box::new(CausalConv {
             backend,

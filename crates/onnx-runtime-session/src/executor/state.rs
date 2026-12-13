@@ -2118,38 +2118,6 @@ pub(super) fn shape_references_any(shape: &Shape, symbols: &HashSet<SymbolId>) -
         .any(|d| matches!(d, Dim::Symbolic(s) if symbols.contains(s)))
 }
 
-/// Whether the decode-plan memo master switch (`ONNX_GENAI_DECODE_MEMO`) is on.
-/// Default ON; set `ONNX_GENAI_DECODE_MEMO=0` to disable.
-///
-/// The explicit OFF values are `0`, `false`, and `off` (case-insensitive,
-/// surrounding whitespace trimmed). Every other state — unset, empty, or an
-/// unrecognized value — enables the memo, so parsing fails safe toward the
-/// validated fast path (worst case: rebuild every step, no speedup, never
-/// wrong). Ripley's authoritative A/B recorded 0 token flips and a non-negative
-/// speedup at every tested core count, so default-ON is token-exact by
-/// construction.
-pub(super) fn decode_memo_env_enabled() -> bool {
-    match std::env::var("ONNX_GENAI_DECODE_MEMO") {
-        Ok(value) => !matches!(
-            value.trim().to_ascii_lowercase().as_str(),
-            "0" | "false" | "off"
-        ),
-        Err(_) => true,
-    }
-}
-
-/// Whether graph-level compute-in-place aliasing is enabled. Default ON; setting
-/// `ONNX_GENAI_COMPUTE_IN_PLACE=0` retains the fully out-of-place reference path.
-pub(super) fn compute_in_place_env_enabled() -> bool {
-    match std::env::var("ONNX_GENAI_COMPUTE_IN_PLACE") {
-        Ok(value) => !matches!(
-            value.trim().to_ascii_lowercase().as_str(),
-            "0" | "false" | "off"
-        ),
-        Err(_) => true,
-    }
-}
-
 /// Whether the opt-in per-step replay verification (`ONNX_GENAI_DECODE_MEMO_VERIFY`)
 /// is set. Always on under `debug_assertions`.
 pub(super) fn decode_memo_verify_env_enabled() -> bool {

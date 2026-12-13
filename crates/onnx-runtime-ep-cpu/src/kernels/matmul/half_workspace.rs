@@ -76,7 +76,7 @@ impl TileRoute {
             });
         }
         #[cfg(target_arch = "x86_64")]
-        if half_prefill_gebp_selected(format, m, k, n) && half_prefill_gebp_enabled() {
+        if half_prefill_gebp_selected(format, m, k, n) {
             return Ok(Self::Gebp {
                 plan: x86_sgemm::HalfPlan::new(format, m, k, n)?,
             });

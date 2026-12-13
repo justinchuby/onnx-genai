@@ -55,6 +55,11 @@ pub use node_execution_state::{NodeExecutionStateGraphStep, NodeExecutionStatePa
 mod workspace;
 pub use cpu_workers::CpuWorkerPlan;
 pub use external_tensor_binding::ExternalTensorBinding;
+pub use onnx_runtime_ep_api::abi::{
+    HostPluginPlacement, NativePluginProfile, NativePluginSpec, PluginDeviceEnumeration,
+    PluginDeviceFactory, PluginDeviceGeometry, PluginDeviceInput, PluginDeviceOutput,
+    PluginDeviceTensor, PluginOutputDisposition, PreparedDeviceInvocation, StrictDevicePluginSpec,
+};
 pub use onnx_runtime_loader::{
     EpContextDumpConfig, EpContextPartition, Model as EncoderModel, ModelMetadata,
 };
@@ -853,10 +858,9 @@ impl SessionBuilder {
     /// Use an explicitly constructed execution provider instead of selecting
     /// a built-in provider from [`Self::device`].
     ///
-    /// For an explicitly trusted Device plugin (including CUDA), construct a
-    /// [`PluginExecutionProvider::new_trusted_device`] and, if required, attach
-    /// governed allocation with [`PluginExecutionProvider::require_governed_factory`]
-    /// before passing it here. This bypasses built-in CUDA construction; an
+    /// For an explicitly trusted Device plugin (including CUDA), bind a
+    /// [`StrictDevicePluginSpec`] to a CPU staging provider using
+    /// [`PluginExecutionProvider::new`]. This bypasses built-in CUDA construction; an
     /// exclusive plugin's load or claim failure does not select another provider.
     /// The session still exposes host-staged inputs and outputs, not resident
     /// allocations on the plugin's execution device.

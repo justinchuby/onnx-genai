@@ -1458,17 +1458,21 @@ fn whole_graph_control_flow_executes_through_native_plugin_session() {
     };
     let workspace_before = f.counter("nxrt_mock_shared_ep_control_flow_workspace_executed");
     let provider = PluginExecutionProvider::new(
-        f.plugin_path.clone(),
-        Some("nxrt_mock_compile_only".into()),
-        "nxrt_shared_mock_ep",
-        "cpu",
+        onnx_runtime_session::NativePluginSpec::host(
+            f.plugin_path.clone(),
+            Some("nxrt_mock_compile_only".into()),
+            "nxrt_shared_mock_ep",
+            "cpu",
+            Default::default(),
+            onnx_runtime_session::HostPluginPlacement::AllowCpuFallback,
+        )
+        .unwrap(),
         std::sync::Arc::new(
             onnx_runtime_ep_cpu::CpuExecutionProvider::initialized_with_resources(
                 Default::default(),
             )
             .expect("initialize configured plugin CPU fallback"),
         ),
-        Default::default(),
     )
     .unwrap();
     let bytes =

@@ -140,11 +140,11 @@ pub use engine::{
     OrtEngineWorkerFactory, OrtSessionWorkerLoadError, PackageExecutionError, PrefillRequest,
     PrefillResult, PrioritizedGenerateRequest, PrioritizedGenerateResult, RewindTokenCount,
     RuntimeSamplingUnavailableReason, SamplerSequence, SamplerStage, SamplingOverrides,
-    ScheduledGenerateArrival, SessionCheckpoint, SessionForkError, SessionForkParticipant,
-    SessionForkParticipantKind, SessionForkPlan, SessionId, SessionPosition, SessionPrefillCarry,
-    SessionPromptMode, SpeculativeMode, TokenLogprob, ToolCallPolicy, TopLogprobs,
-    WeightAccessPattern, WeightPlacementReport, XtcConfig, package_execution_error,
-    parse_device_policy, parse_resource_limit, resolve_device_vram_limit_bytes,
+    ScheduledGenerateArrival, SessionForkError, SessionForkParticipant, SessionForkParticipantKind,
+    SessionForkPlan, SessionId, SessionPosition, SessionPrefillCarry, SessionPromptMode,
+    SpeculativeMode, TokenLogprob, ToolCallPolicy, TopLogprobs, WeightAccessPattern,
+    WeightPlacementReport, XtcConfig, package_execution_error, parse_device_policy,
+    parse_resource_limit, resolve_device_vram_limit_bytes,
 };
 pub use fim::{FimConfig, InfillOrder};
 pub use logits::{
@@ -168,7 +168,7 @@ pub use native_decode::{
 };
 pub use native_decode_device::{
     NativeDecodeDevice, NativePluginHostArenaCapacities, NativePluginHostResources,
-    TrustedDevicePlugin,
+    StrictDevicePluginSpec,
 };
 pub use onnx_genai_kv::{
     Applicability, CachePriority, KvDType, KvNotApplicable, KvTelemetry, KvTelemetrySnapshot,

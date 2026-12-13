@@ -179,8 +179,8 @@ pub enum ShapeInference {
         keepdims: bool,
         noop_with_empty_axes: bool,
     },
-    /// NCHW transposed convolution with explicit spatial parameters.
-    ConvTranspose(onnx_runtime_ir::conv::Transpose2d),
+    /// 1D/2D/3D transposed convolution with explicit spatial parameters.
+    ConvTranspose(onnx_runtime_ir::conv::TransposeNd),
     /// Conv with explicit spatial axis rules.
     Conv {
         out_channels: usize,
@@ -812,7 +812,11 @@ impl ShapeInference {
 
             // ── Conv ──────────────────────────────────────────────────────
             "ConvTranspose" => {
-                match onnx_runtime_ir::conv::Transpose2d::parse(node) {
+                let spatial_rank = input_shapes
+                    .first()
+                    .and_then(|s| s.len().checked_sub(2))
+                    .unwrap_or(2);
+                match onnx_runtime_ir::conv::TransposeNd::parse(node, spatial_rank) {
                     Ok(spec) => Self::ConvTranspose(spec),
                     Err(reason) => Self::Declined {
                         op_type: op.into(), domain: domain.into(),

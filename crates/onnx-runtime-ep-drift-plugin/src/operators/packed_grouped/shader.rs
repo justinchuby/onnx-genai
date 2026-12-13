@@ -125,6 +125,7 @@ pub(super) fn q4k_bin_routes(
     rows: usize,
     groups: usize,
     max_tiles: usize,
+    tile_m: usize,
     route_row: RouteRow,
 ) -> String {
     let token_expr = route_row.expression();
@@ -151,8 +152,8 @@ MAIN_FUNCTION($0) {{
     for (int e = 0; e < {groups}; ++e) {{
       uint c = atomic_load_explicit(&tg_counts[e], memory_order_relaxed);
       atomic_store_explicit(&tg_counts[e], sum, memory_order_relaxed);
-      for (int off = 0; off < int(c); off += 32) {{
-        int take = min(32, int(c) - off);
+      for (int off = 0; off < int(c); off += {tile_m}) {{
+        int take = min({tile_m}, int(c) - off);
         int4 tinfo = int4(e, int(sum) + off, take, 0);
         args.tiles.Write(tinfo, tile_idx, 0, 0);
         tile_idx += 1;
@@ -304,23 +305,25 @@ MAIN_FUNCTION($0) {{
       Bu[kb + 4][b_col] = vub.x; Bu[kb + 5][b_col] = vub.y;
       Bu[kb + 6][b_col] = vub.z; Bu[kb + 7][b_col] = vub.w;
       ucl::SyncThreads<WorkGroup, Local>();
-      #pragma unroll
-      for (int kk = 0; kk < 32; kk += 8) {{
-        simdgroup_float8x8 a0, a1, bg0, bg1, bu0, bu1;
-        simdgroup_load(a0, &As[sg_m * 16 + 0][kk], 36);
-        simdgroup_load(a1, &As[sg_m * 16 + 8][kk], 36);
-        simdgroup_load(bg0, &Bg[kk][sg_n * 16 + 0], 36);
-        simdgroup_load(bg1, &Bg[kk][sg_n * 16 + 8], 36);
-        simdgroup_load(bu0, &Bu[kk][sg_n * 16 + 0], 36);
-        simdgroup_load(bu1, &Bu[kk][sg_n * 16 + 8], 36);
-        simdgroup_multiply_accumulate(cg00, a0, bg0, cg00);
-        simdgroup_multiply_accumulate(cg01, a0, bg1, cg01);
-        simdgroup_multiply_accumulate(cg10, a1, bg0, cg10);
-        simdgroup_multiply_accumulate(cg11, a1, bg1, cg11);
-        simdgroup_multiply_accumulate(cu00, a0, bu0, cu00);
-        simdgroup_multiply_accumulate(cu01, a0, bu1, cu01);
-        simdgroup_multiply_accumulate(cu10, a1, bu0, cu10);
-        simdgroup_multiply_accumulate(cu11, a1, bu1, cu11);
+      if (sg_m == 0 || m_count > 16) {{
+        #pragma unroll
+        for (int kk = 0; kk < 32; kk += 8) {{
+          simdgroup_float8x8 a0, a1, bg0, bg1, bu0, bu1;
+          simdgroup_load(a0, &As[sg_m * 16 + 0][kk], 36);
+          simdgroup_load(a1, &As[sg_m * 16 + 8][kk], 36);
+          simdgroup_load(bg0, &Bg[kk][sg_n * 16 + 0], 36);
+          simdgroup_load(bg1, &Bg[kk][sg_n * 16 + 8], 36);
+          simdgroup_load(bu0, &Bu[kk][sg_n * 16 + 0], 36);
+          simdgroup_load(bu1, &Bu[kk][sg_n * 16 + 8], 36);
+          simdgroup_multiply_accumulate(cg00, a0, bg0, cg00);
+          simdgroup_multiply_accumulate(cg01, a0, bg1, cg01);
+          simdgroup_multiply_accumulate(cg10, a1, bg0, cg10);
+          simdgroup_multiply_accumulate(cg11, a1, bg1, cg11);
+          simdgroup_multiply_accumulate(cu00, a0, bu0, cu00);
+          simdgroup_multiply_accumulate(cu01, a0, bu1, cu01);
+          simdgroup_multiply_accumulate(cu10, a1, bu0, cu10);
+          simdgroup_multiply_accumulate(cu11, a1, bu1, cu11);
+        }}
       }}
       ucl::SyncThreads<WorkGroup, Local>();
       // Sub-block hi
@@ -347,23 +350,25 @@ MAIN_FUNCTION($0) {{
       Bu[kb + 4][b_col] = vub.x; Bu[kb + 5][b_col] = vub.y;
       Bu[kb + 6][b_col] = vub.z; Bu[kb + 7][b_col] = vub.w;
       ucl::SyncThreads<WorkGroup, Local>();
-      #pragma unroll
-      for (int kk = 0; kk < 32; kk += 8) {{
-        simdgroup_float8x8 a0, a1, bg0, bg1, bu0, bu1;
-        simdgroup_load(a0, &As[sg_m * 16 + 0][kk], 36);
-        simdgroup_load(a1, &As[sg_m * 16 + 8][kk], 36);
-        simdgroup_load(bg0, &Bg[kk][sg_n * 16 + 0], 36);
-        simdgroup_load(bg1, &Bg[kk][sg_n * 16 + 8], 36);
-        simdgroup_load(bu0, &Bu[kk][sg_n * 16 + 0], 36);
-        simdgroup_load(bu1, &Bu[kk][sg_n * 16 + 8], 36);
-        simdgroup_multiply_accumulate(cg00, a0, bg0, cg00);
-        simdgroup_multiply_accumulate(cg01, a0, bg1, cg01);
-        simdgroup_multiply_accumulate(cg10, a1, bg0, cg10);
-        simdgroup_multiply_accumulate(cg11, a1, bg1, cg11);
-        simdgroup_multiply_accumulate(cu00, a0, bu0, cu00);
-        simdgroup_multiply_accumulate(cu01, a0, bu1, cu01);
-        simdgroup_multiply_accumulate(cu10, a1, bu0, cu10);
-        simdgroup_multiply_accumulate(cu11, a1, bu1, cu11);
+      if (sg_m == 0 || m_count > 16) {{
+        #pragma unroll
+        for (int kk = 0; kk < 32; kk += 8) {{
+          simdgroup_float8x8 a0, a1, bg0, bg1, bu0, bu1;
+          simdgroup_load(a0, &As[sg_m * 16 + 0][kk], 36);
+          simdgroup_load(a1, &As[sg_m * 16 + 8][kk], 36);
+          simdgroup_load(bg0, &Bg[kk][sg_n * 16 + 0], 36);
+          simdgroup_load(bg1, &Bg[kk][sg_n * 16 + 8], 36);
+          simdgroup_load(bu0, &Bu[kk][sg_n * 16 + 0], 36);
+          simdgroup_load(bu1, &Bu[kk][sg_n * 16 + 8], 36);
+          simdgroup_multiply_accumulate(cg00, a0, bg0, cg00);
+          simdgroup_multiply_accumulate(cg01, a0, bg1, cg01);
+          simdgroup_multiply_accumulate(cg10, a1, bg0, cg10);
+          simdgroup_multiply_accumulate(cg11, a1, bg1, cg11);
+          simdgroup_multiply_accumulate(cu00, a0, bu0, cu00);
+          simdgroup_multiply_accumulate(cu01, a0, bu1, cu01);
+          simdgroup_multiply_accumulate(cu10, a1, bu0, cu10);
+          simdgroup_multiply_accumulate(cu11, a1, bu1, cu11);
+        }}
       }}
       ucl::SyncThreads<WorkGroup, Local>();
     }}
@@ -501,23 +506,25 @@ MAIN_FUNCTION($0) {{
       Bs[kb + 4][b_col1] = vb.x; Bs[kb + 5][b_col1] = vb.y;
       Bs[kb + 6][b_col1] = vb.z; Bs[kb + 7][b_col1] = vb.w;
       ucl::SyncThreads<WorkGroup, Local>();
-      #pragma unroll
-      for (int kk = 0; kk < 32; kk += 8) {{
-        simdgroup_float8x8 a0, a1, b0, b1, b2, b3;
-        simdgroup_load(a0, &As[sg_m * 16 + 0][kk], 36);
-        simdgroup_load(a1, &As[sg_m * 16 + 8][kk], 36);
-        simdgroup_load(b0, &Bs[kk][sg_n * 32 + 0], 68);
-        simdgroup_load(b1, &Bs[kk][sg_n * 32 + 8], 68);
-        simdgroup_load(b2, &Bs[kk][sg_n * 32 + 16], 68);
-        simdgroup_load(b3, &Bs[kk][sg_n * 32 + 24], 68);
-        simdgroup_multiply_accumulate(c00, a0, b0, c00);
-        simdgroup_multiply_accumulate(c01, a0, b1, c01);
-        simdgroup_multiply_accumulate(c02, a0, b2, c02);
-        simdgroup_multiply_accumulate(c03, a0, b3, c03);
-        simdgroup_multiply_accumulate(c10, a1, b0, c10);
-        simdgroup_multiply_accumulate(c11, a1, b1, c11);
-        simdgroup_multiply_accumulate(c12, a1, b2, c12);
-        simdgroup_multiply_accumulate(c13, a1, b3, c13);
+      if (sg_m == 0 || m_count > 16) {{
+        #pragma unroll
+        for (int kk = 0; kk < 32; kk += 8) {{
+          simdgroup_float8x8 a0, a1, b0, b1, b2, b3;
+          simdgroup_load(a0, &As[sg_m * 16 + 0][kk], 36);
+          simdgroup_load(a1, &As[sg_m * 16 + 8][kk], 36);
+          simdgroup_load(b0, &Bs[kk][sg_n * 32 + 0], 68);
+          simdgroup_load(b1, &Bs[kk][sg_n * 32 + 8], 68);
+          simdgroup_load(b2, &Bs[kk][sg_n * 32 + 16], 68);
+          simdgroup_load(b3, &Bs[kk][sg_n * 32 + 24], 68);
+          simdgroup_multiply_accumulate(c00, a0, b0, c00);
+          simdgroup_multiply_accumulate(c01, a0, b1, c01);
+          simdgroup_multiply_accumulate(c02, a0, b2, c02);
+          simdgroup_multiply_accumulate(c03, a0, b3, c03);
+          simdgroup_multiply_accumulate(c10, a1, b0, c10);
+          simdgroup_multiply_accumulate(c11, a1, b1, c11);
+          simdgroup_multiply_accumulate(c12, a1, b2, c12);
+          simdgroup_multiply_accumulate(c13, a1, b3, c13);
+        }}
       }}
       ucl::SyncThreads<WorkGroup, Local>();
       // Sub-block hi
@@ -542,23 +549,25 @@ MAIN_FUNCTION($0) {{
       Bs[kb + 4][b_col1] = vb.x; Bs[kb + 5][b_col1] = vb.y;
       Bs[kb + 6][b_col1] = vb.z; Bs[kb + 7][b_col1] = vb.w;
       ucl::SyncThreads<WorkGroup, Local>();
-      #pragma unroll
-      for (int kk = 0; kk < 32; kk += 8) {{
-        simdgroup_float8x8 a0, a1, b0, b1, b2, b3;
-        simdgroup_load(a0, &As[sg_m * 16 + 0][kk], 36);
-        simdgroup_load(a1, &As[sg_m * 16 + 8][kk], 36);
-        simdgroup_load(b0, &Bs[kk][sg_n * 32 + 0], 68);
-        simdgroup_load(b1, &Bs[kk][sg_n * 32 + 8], 68);
-        simdgroup_load(b2, &Bs[kk][sg_n * 32 + 16], 68);
-        simdgroup_load(b3, &Bs[kk][sg_n * 32 + 24], 68);
-        simdgroup_multiply_accumulate(c00, a0, b0, c00);
-        simdgroup_multiply_accumulate(c01, a0, b1, c01);
-        simdgroup_multiply_accumulate(c02, a0, b2, c02);
-        simdgroup_multiply_accumulate(c03, a0, b3, c03);
-        simdgroup_multiply_accumulate(c10, a1, b0, c10);
-        simdgroup_multiply_accumulate(c11, a1, b1, c11);
-        simdgroup_multiply_accumulate(c12, a1, b2, c12);
-        simdgroup_multiply_accumulate(c13, a1, b3, c13);
+      if (sg_m == 0 || m_count > 16) {{
+        #pragma unroll
+        for (int kk = 0; kk < 32; kk += 8) {{
+          simdgroup_float8x8 a0, a1, b0, b1, b2, b3;
+          simdgroup_load(a0, &As[sg_m * 16 + 0][kk], 36);
+          simdgroup_load(a1, &As[sg_m * 16 + 8][kk], 36);
+          simdgroup_load(b0, &Bs[kk][sg_n * 32 + 0], 68);
+          simdgroup_load(b1, &Bs[kk][sg_n * 32 + 8], 68);
+          simdgroup_load(b2, &Bs[kk][sg_n * 32 + 16], 68);
+          simdgroup_load(b3, &Bs[kk][sg_n * 32 + 24], 68);
+          simdgroup_multiply_accumulate(c00, a0, b0, c00);
+          simdgroup_multiply_accumulate(c01, a0, b1, c01);
+          simdgroup_multiply_accumulate(c02, a0, b2, c02);
+          simdgroup_multiply_accumulate(c03, a0, b3, c03);
+          simdgroup_multiply_accumulate(c10, a1, b0, c10);
+          simdgroup_multiply_accumulate(c11, a1, b1, c11);
+          simdgroup_multiply_accumulate(c12, a1, b2, c12);
+          simdgroup_multiply_accumulate(c13, a1, b3, c13);
+        }}
       }}
       ucl::SyncThreads<WorkGroup, Local>();
     }}
@@ -579,6 +588,378 @@ MAIN_FUNCTION($0) {{
       if (s < args.output.Slices()) {{
         int c = (a_vec * 4 + p) * 4;
         float4 out_v = float4(Bs[a_row][c], Bs[a_row][c + 1], Bs[a_row][c + 2], Bs[a_row][c + 3]);
+        args.output.Write(out_v, r_in, 0, s);
+      }}
+    }}
+  }}
+}}
+"#
+    )
+}
+
+pub(super) fn q4k_swiglu_grouped_m4_32x64(bytes: usize, n: usize, k: usize) -> String {
+    let blocks = k / 256;
+    let last_col = n - 1;
+    format!(
+        r#"
+MAIN_FUNCTION($0) {{
+  threadgroup int tg_row[32];
+  threadgroup int tg_tok[32];
+  // 10.24 KB shared slab: As[32*32] (2 KB) + Bg[64*32] (4 KB) + Bu[64*32] (4 KB) in half,
+  // reused at epilogue as two [16*64] float tiles (8 KB).
+  threadgroup float slab[2560];
+  threadgroup half* As = reinterpret_cast<threadgroup half*>(slab);
+  threadgroup half* Bg = As + 32 * 32;
+  threadgroup half* Bu = Bg + 64 * 32;
+  int local = ucl::GetLocalId<0>();
+  int4 tinfo = args.tiles.Read(ucl::GetGroupId<1>(), 0, 0);
+  int expert = tinfo.x;
+  int start = tinfo.y;
+  int m_count = tinfo.z;
+  if (m_count <= 0) return;
+  bool has_hi = m_count > 16;
+  int col0 = ucl::GetGroupId<2>() * 64;
+  int a_row = local >> 2;
+  int a_vec = local & 3;
+  int b_col0 = local >> 2;
+  int b_col1 = b_col0 + 32;
+  int w_lane = local & 3;
+  int c_clamped0 = min(col0 + b_col0, {last_col});
+  bool c_valid0 = (col0 + b_col0) < {n};
+  int c_clamped1 = min(col0 + b_col1, {last_col});
+  bool c_valid1 = (col0 + b_col1) < {n};
+  device const uchar* w_gate =
+      reinterpret_cast<device const uchar*>(args.weights.GetHandle()) + expert * {bytes};
+  device const uchar* w_up =
+      reinterpret_cast<device const uchar*>(args.up_weights.GetHandle()) + expert * {bytes};
+  int slice0 = col0 >> 2;
+  int kb = w_lane * 8;
+  int ak = a_vec * 8;
+  if (local < 32) {{
+    if (local < m_count) {{
+      int4 entry = args.sorted.Read(start + local, 0, 0);
+      tg_row[local] = entry.x;
+      tg_tok[local] = entry.y;
+    }} else {{
+      tg_row[local] = 0;
+      tg_tok[local] = 0;
+    }}
+  }}
+  ucl::SyncThreads<WorkGroup, Local>();
+  int r_tok = tg_tok[a_row];
+  bool r_valid = a_row < m_count;
+  auto tA0 = tensor<threadgroup half, dextents<int32_t, 2>, tensor_inline>(As, dextents<int32_t, 2>(32, 16));
+  auto tA1 = tensor<threadgroup half, dextents<int32_t, 2>, tensor_inline>(As + 16 * 32, dextents<int32_t, 2>(32, 16));
+  auto tBg = tensor<threadgroup half, dextents<int32_t, 2>, tensor_inline>(Bg, dextents<int32_t, 2>(32, 64));
+  auto tBu = tensor<threadgroup half, dextents<int32_t, 2>, tensor_inline>(Bu, dextents<int32_t, 2>(32, 64));
+  mpp::tensor_ops::matmul2d<
+      mpp::tensor_ops::matmul2d_descriptor(16, 64, 32, false, true, false, mpp::tensor_ops::matmul2d_descriptor::mode::multiply_accumulate),
+      execution_simdgroups<4>> mm;
+  auto cg0 = mm.get_destination_cooperative_tensor<decltype(tA0), decltype(tBg), float>();
+  auto cu0 = mm.get_destination_cooperative_tensor<decltype(tA0), decltype(tBu), float>();
+  auto cg1 = mm.get_destination_cooperative_tensor<decltype(tA1), decltype(tBg), float>();
+  auto cu1 = mm.get_destination_cooperative_tensor<decltype(tA1), decltype(tBu), float>();
+  for (int i = 0; i < cg0.get_capacity(); ++i) {{
+    if (cg0.is_valid_element(i)) {{ cg0[i] = 0.0f; cu0[i] = 0.0f; cg1[i] = 0.0f; cu1[i] = 0.0f; }}
+  }}
+  int ao = a_row * 32 + ak;
+  int bo0 = b_col0 * 32 + kb;
+  int bo1 = b_col1 * 32 + kb;
+  for (int block = 0; block < {blocks}; ++block) {{
+    device const uchar* pg0 = w_gate + (c_clamped0 * {blocks} + block) * 144;
+    device const uchar* pu0 = w_up + (c_clamped0 * {blocks} + block) * 144;
+    device const uchar* pg1 = w_gate + (c_clamped1 * {blocks} + block) * 144;
+    device const uchar* pu1 = w_up + (c_clamped1 * {blocks} + block) * 144;
+    uint4 hg0 = uint4(*reinterpret_cast<device const packed_uint4*>(pg0));
+    uint4 hu0 = uint4(*reinterpret_cast<device const packed_uint4*>(pu0));
+    uint4 hg1 = uint4(*reinterpret_cast<device const packed_uint4*>(pg1));
+    uint4 hu1 = uint4(*reinterpret_cast<device const packed_uint4*>(pu1));
+    half2 dmg0 = as_type<half2>(hg0.x);
+    float dg0 = c_valid0 ? float(dmg0.x) : 0.0f, dgm0 = c_valid0 ? -float(dmg0.y) : 0.0f;
+    half2 dmu0 = as_type<half2>(hu0.x);
+    float du0 = c_valid0 ? float(dmu0.x) : 0.0f, dum0 = c_valid0 ? -float(dmu0.y) : 0.0f;
+    half2 dmg1 = as_type<half2>(hg1.x);
+    float dg1 = c_valid1 ? float(dmg1.x) : 0.0f, dgm1 = c_valid1 ? -float(dmg1.y) : 0.0f;
+    half2 dmu1 = as_type<half2>(hu1.x);
+    float du1 = c_valid1 ? float(dmu1.x) : 0.0f, dum1 = c_valid1 ? -float(dmu1.y) : 0.0f;
+    for (int pair = 0; pair < 4; ++pair) {{
+      uint shift = uint((pair & 1) * 2) * 8u;
+      int hi_pair = pair >= 2 ? 1 : 0;
+      uint gsl0a = (hg0.y >> shift) & 255u, gsl1a = (hg0.y >> (shift + 8u)) & 255u;
+      uint gml0a = (hg0.z >> shift) & 255u, gml1a = (hg0.z >> (shift + 8u)) & 255u;
+      uint gsc0a = gsl0a & 63u, gsc1a = gsl1a & 63u, gm0a = gml0a & 63u, gm1a = gml1a & 63u;
+      if (hi_pair != 0) {{
+        uint h0 = (hg0.w >> shift) & 255u, h1 = (hg0.w >> (shift + 8u)) & 255u;
+        gsc0a = (h0 & 15u) | ((gsl0a >> 6u) << 4u); gm0a = (h0 >> 4u) | ((gml0a >> 6u) << 4u);
+        gsc1a = (h1 & 15u) | ((gsl1a >> 6u) << 4u); gm1a = (h1 >> 4u) | ((gml1a >> 6u) << 4u);
+      }}
+      uint usl0a = (hu0.y >> shift) & 255u, usl1a = (hu0.y >> (shift + 8u)) & 255u;
+      uint uml0a = (hu0.z >> shift) & 255u, uml1a = (hu0.z >> (shift + 8u)) & 255u;
+      uint usc0a = usl0a & 63u, usc1a = usl1a & 63u, um0a = uml0a & 63u, um1a = uml1a & 63u;
+      if (hi_pair != 0) {{
+        uint h0 = (hu0.w >> shift) & 255u, h1 = (hu0.w >> (shift + 8u)) & 255u;
+        usc0a = (h0 & 15u) | ((usl0a >> 6u) << 4u); um0a = (h0 >> 4u) | ((uml0a >> 6u) << 4u);
+        usc1a = (h1 & 15u) | ((usl1a >> 6u) << 4u); um1a = (h1 >> 4u) | ((uml1a >> 6u) << 4u);
+      }}
+      uint gsl0b = (hg1.y >> shift) & 255u, gsl1b = (hg1.y >> (shift + 8u)) & 255u;
+      uint gml0b = (hg1.z >> shift) & 255u, gml1b = (hg1.z >> (shift + 8u)) & 255u;
+      uint gsc0b = gsl0b & 63u, gsc1b = gsl1b & 63u, gm0b = gml0b & 63u, gm1b = gml1b & 63u;
+      if (hi_pair != 0) {{
+        uint h0 = (hg1.w >> shift) & 255u, h1 = (hg1.w >> (shift + 8u)) & 255u;
+        gsc0b = (h0 & 15u) | ((gsl0b >> 6u) << 4u); gm0b = (h0 >> 4u) | ((gml0b >> 6u) << 4u);
+        gsc1b = (h1 & 15u) | ((gsl1b >> 6u) << 4u); gm1b = (h1 >> 4u) | ((gml1b >> 6u) << 4u);
+      }}
+      uint usl0b = (hu1.y >> shift) & 255u, usl1b = (hu1.y >> (shift + 8u)) & 255u;
+      uint uml0b = (hu1.z >> shift) & 255u, uml1b = (hu1.z >> (shift + 8u)) & 255u;
+      uint usc0b = usl0b & 63u, usc1b = usl1b & 63u, um0b = uml0b & 63u, um1b = uml1b & 63u;
+      if (hi_pair != 0) {{
+        uint h0 = (hu1.w >> shift) & 255u, h1 = (hu1.w >> (shift + 8u)) & 255u;
+        usc0b = (h0 & 15u) | ((usl0b >> 6u) << 4u); um0b = (h0 >> 4u) | ((uml0b >> 6u) << 4u);
+        usc1b = (h1 & 15u) | ((usl1b >> 6u) << 4u); um1b = (h1 >> 4u) | ((uml1b >> 6u) << 4u);
+      }}
+      device const uint* qgp0 = reinterpret_cast<device const uint*>(pg0 + 16 + pair * 32);
+      uint qg0a = qgp0[w_lane * 2], qg1a = qgp0[w_lane * 2 + 1];
+      device const uint* qup0 = reinterpret_cast<device const uint*>(pu0 + 16 + pair * 32);
+      uint qu0a = qup0[w_lane * 2], qu1a = qup0[w_lane * 2 + 1];
+      device const uint* qgp1 = reinterpret_cast<device const uint*>(pg1 + 16 + pair * 32);
+      uint qg0b = qgp1[w_lane * 2], qg1b = qgp1[w_lane * 2 + 1];
+      device const uint* qup1 = reinterpret_cast<device const uint*>(pu1 + 16 + pair * 32);
+      uint qu0b = qup1[w_lane * 2], qu1b = qup1[w_lane * 2 + 1];
+      int k_base_slice = block * 64 + pair * 16;
+      // Sub-block lo: coalesced row-major half4 stores into As, Bg, Bu!
+      *reinterpret_cast<threadgroup half4*>(As + ao) = half4(r_valid ? args.x.Read(r_tok, 0, k_base_slice + a_vec * 2) : float4(0.0f));
+      *reinterpret_cast<threadgroup half4*>(As + ao + 4) = half4(r_valid ? args.x.Read(r_tok, 0, k_base_slice + a_vec * 2 + 1) : float4(0.0f));
+      float s = dg0 * float(gsc0a), mn = dgm0 * float(gm0a);
+      *reinterpret_cast<threadgroup half4*>(Bg + bo0) = half4(fma(float4(as_type<uchar4>(qg0a) & uchar4(15)), s, mn));
+      *reinterpret_cast<threadgroup half4*>(Bg + bo0 + 4) = half4(fma(float4(as_type<uchar4>(qg1a) & uchar4(15)), s, mn));
+      s = du0 * float(usc0a); mn = dum0 * float(um0a);
+      *reinterpret_cast<threadgroup half4*>(Bu + bo0) = half4(fma(float4(as_type<uchar4>(qu0a) & uchar4(15)), s, mn));
+      *reinterpret_cast<threadgroup half4*>(Bu + bo0 + 4) = half4(fma(float4(as_type<uchar4>(qu1a) & uchar4(15)), s, mn));
+      s = dg1 * float(gsc0b); mn = dgm1 * float(gm0b);
+      *reinterpret_cast<threadgroup half4*>(Bg + bo1) = half4(fma(float4(as_type<uchar4>(qg0b) & uchar4(15)), s, mn));
+      *reinterpret_cast<threadgroup half4*>(Bg + bo1 + 4) = half4(fma(float4(as_type<uchar4>(qg1b) & uchar4(15)), s, mn));
+      s = du1 * float(usc0b); mn = dum1 * float(um0b);
+      *reinterpret_cast<threadgroup half4*>(Bu + bo1) = half4(fma(float4(as_type<uchar4>(qu0b) & uchar4(15)), s, mn));
+      *reinterpret_cast<threadgroup half4*>(Bu + bo1 + 4) = half4(fma(float4(as_type<uchar4>(qu1b) & uchar4(15)), s, mn));
+      ucl::SyncThreads<WorkGroup, Local>();
+      mm.run(tA0, tBg, cg0);
+      mm.run(tA0, tBu, cu0);
+      if (has_hi) {{
+        mm.run(tA1, tBg, cg1);
+        mm.run(tA1, tBu, cu1);
+      }}
+      ucl::SyncThreads<WorkGroup, Local>();
+      // Sub-block hi
+      *reinterpret_cast<threadgroup half4*>(As + ao) = half4(r_valid ? args.x.Read(r_tok, 0, k_base_slice + 8 + a_vec * 2) : float4(0.0f));
+      *reinterpret_cast<threadgroup half4*>(As + ao + 4) = half4(r_valid ? args.x.Read(r_tok, 0, k_base_slice + 8 + a_vec * 2 + 1) : float4(0.0f));
+      s = dg0 * float(gsc1a); mn = dgm0 * float(gm1a);
+      *reinterpret_cast<threadgroup half4*>(Bg + bo0) = half4(fma(float4(as_type<uchar4>(qg0a >> 4u) & uchar4(15)), s, mn));
+      *reinterpret_cast<threadgroup half4*>(Bg + bo0 + 4) = half4(fma(float4(as_type<uchar4>(qg1a >> 4u) & uchar4(15)), s, mn));
+      s = du0 * float(usc1a); mn = dum0 * float(um1a);
+      *reinterpret_cast<threadgroup half4*>(Bu + bo0) = half4(fma(float4(as_type<uchar4>(qu0a >> 4u) & uchar4(15)), s, mn));
+      *reinterpret_cast<threadgroup half4*>(Bu + bo0 + 4) = half4(fma(float4(as_type<uchar4>(qu1a >> 4u) & uchar4(15)), s, mn));
+      s = dg1 * float(gsc1b); mn = dgm1 * float(gm1b);
+      *reinterpret_cast<threadgroup half4*>(Bg + bo1) = half4(fma(float4(as_type<uchar4>(qg0b >> 4u) & uchar4(15)), s, mn));
+      *reinterpret_cast<threadgroup half4*>(Bg + bo1 + 4) = half4(fma(float4(as_type<uchar4>(qg1b >> 4u) & uchar4(15)), s, mn));
+      s = du1 * float(usc1b); mn = dum1 * float(um1b);
+      *reinterpret_cast<threadgroup half4*>(Bu + bo1) = half4(fma(float4(as_type<uchar4>(qu0b >> 4u) & uchar4(15)), s, mn));
+      *reinterpret_cast<threadgroup half4*>(Bu + bo1 + 4) = half4(fma(float4(as_type<uchar4>(qu1b >> 4u) & uchar4(15)), s, mn));
+      ucl::SyncThreads<WorkGroup, Local>();
+      mm.run(tA0, tBg, cg0);
+      mm.run(tA0, tBu, cu0);
+      if (has_hi) {{
+        mm.run(tA1, tBg, cg1);
+        mm.run(tA1, tBu, cu1);
+      }}
+      ucl::SyncThreads<WorkGroup, Local>();
+    }}
+  }}
+  threadgroup float* Og = slab;
+  threadgroup float* Ou = slab + 16 * 64;
+  auto tOg = tensor<threadgroup float, dextents<int32_t, 2>, tensor_inline>(Og, dextents<int32_t, 2>(64, 16));
+  auto tOu = tensor<threadgroup float, dextents<int32_t, 2>, tensor_inline>(Ou, dextents<int32_t, 2>(64, 16));
+  cg0.store(tOg);
+  cu0.store(tOu);
+  ucl::SyncThreads<WorkGroup, Local>();
+  int erow = local >> 3;
+  int evec = local & 7;
+  if (erow < min(m_count, 16)) {{
+    int out_row = tg_row[erow];
+    for (int p = 0; p < 2; ++p) {{
+      int s = slice0 + evec * 2 + p;
+      if (s < args.output.Slices()) {{
+        int c_off = (evec * 2 + p) * 4;
+        float4 result;
+        for (int lane = 0; lane < 4; ++lane) {{
+          float gate = Og[erow * 64 + c_off + lane];
+          float up = Ou[erow * 64 + c_off + lane];
+          {SWIGLU_LANE}
+          if (col0 + c_off + lane >= {n}) result[lane] = 0.0f;
+        }}
+        args.output.Write(result, out_row, 0, s);
+      }}
+    }}
+  }}
+  if (has_hi) {{
+    ucl::SyncThreads<WorkGroup, Local>();
+    cg1.store(tOg);
+    cu1.store(tOu);
+    ucl::SyncThreads<WorkGroup, Local>();
+    if (16 + erow < m_count) {{
+      int out_row = tg_row[16 + erow];
+      for (int p = 0; p < 2; ++p) {{
+        int s = slice0 + evec * 2 + p;
+        if (s < args.output.Slices()) {{
+          int c_off = (evec * 2 + p) * 4;
+          float4 result;
+          for (int lane = 0; lane < 4; ++lane) {{
+            float gate = Og[erow * 64 + c_off + lane];
+            float up = Ou[erow * 64 + c_off + lane];
+            {SWIGLU_LANE}
+            if (col0 + c_off + lane >= {n}) result[lane] = 0.0f;
+          }}
+          args.output.Write(result, out_row, 0, s);
+        }}
+      }}
+    }}
+  }}
+}}
+"#
+    )
+}
+
+pub(super) fn q4k_down_grouped_m4_32x64(bytes: usize, n: usize, k: usize) -> String {
+    let blocks = k / 256;
+    let last_col = n - 1;
+    format!(
+        r#"
+MAIN_FUNCTION($0) {{
+  threadgroup int tg_row[32];
+  // 8.0 KB shared slab: As[32*32] (2 KB) + Bs[64*32] (4 KB) in half;
+  // reused at epilogue for all [32*64] float outputs (8 KB) in one pass!
+  threadgroup float slab[2048];
+  threadgroup half* As = reinterpret_cast<threadgroup half*>(slab);
+  threadgroup half* Bs = As + 32 * 32;
+  int local = ucl::GetLocalId<0>();
+  int4 tinfo = args.tiles.Read(ucl::GetGroupId<1>(), 0, 0);
+  int expert = tinfo.x;
+  int start = tinfo.y;
+  int m_count = tinfo.z;
+  if (m_count <= 0) return;
+  bool has_hi = m_count > 16;
+  int col0 = ucl::GetGroupId<2>() * 64;
+  int a_row = local >> 2;
+  int a_vec = local & 3;
+  int b_col0 = local >> 2;
+  int b_col1 = b_col0 + 32;
+  int w_lane = local & 3;
+  int c_clamped0 = min(col0 + b_col0, {last_col});
+  bool c_valid0 = (col0 + b_col0) < {n};
+  int c_clamped1 = min(col0 + b_col1, {last_col});
+  bool c_valid1 = (col0 + b_col1) < {n};
+  device const uchar* w_down =
+      reinterpret_cast<device const uchar*>(args.weights.GetHandle()) + expert * {bytes};
+  int slice0 = col0 >> 2;
+  int kb = w_lane * 8;
+  int ak = a_vec * 8;
+  if (local < 32) {{
+    if (local < m_count) {{
+      tg_row[local] = args.sorted.Read(start + local, 0, 0).x;
+    }} else {{
+      tg_row[local] = 0;
+    }}
+  }}
+  ucl::SyncThreads<WorkGroup, Local>();
+  int r_in = tg_row[a_row];
+  bool r_valid = a_row < m_count;
+  auto tA0 = tensor<threadgroup half, dextents<int32_t, 2>, tensor_inline>(As, dextents<int32_t, 2>(32, 16));
+  auto tA1 = tensor<threadgroup half, dextents<int32_t, 2>, tensor_inline>(As + 16 * 32, dextents<int32_t, 2>(32, 16));
+  auto tB = tensor<threadgroup half, dextents<int32_t, 2>, tensor_inline>(Bs, dextents<int32_t, 2>(32, 64));
+  mpp::tensor_ops::matmul2d<
+      mpp::tensor_ops::matmul2d_descriptor(16, 64, 32, false, true, false, mpp::tensor_ops::matmul2d_descriptor::mode::multiply_accumulate),
+      execution_simdgroups<4>> mm;
+  auto c0 = mm.get_destination_cooperative_tensor<decltype(tA0), decltype(tB), float>();
+  auto c1 = mm.get_destination_cooperative_tensor<decltype(tA1), decltype(tB), float>();
+  for (int i = 0; i < c0.get_capacity(); ++i) {{
+    if (c0.is_valid_element(i)) {{ c0[i] = 0.0f; c1[i] = 0.0f; }}
+  }}
+  int ao = a_row * 32 + ak;
+  int bo0 = b_col0 * 32 + kb;
+  int bo1 = b_col1 * 32 + kb;
+  for (int block = 0; block < {blocks}; ++block) {{
+    device const uchar* pd0 = w_down + (c_clamped0 * {blocks} + block) * 144;
+    device const uchar* pd1 = w_down + (c_clamped1 * {blocks} + block) * 144;
+    uint4 hd0 = uint4(*reinterpret_cast<device const packed_uint4*>(pd0));
+    uint4 hd1 = uint4(*reinterpret_cast<device const packed_uint4*>(pd1));
+    half2 dm0 = as_type<half2>(hd0.x);
+    float d0 = c_valid0 ? float(dm0.x) : 0.0f, dmin0 = c_valid0 ? -float(dm0.y) : 0.0f;
+    half2 dm1 = as_type<half2>(hd1.x);
+    float d1 = c_valid1 ? float(dm1.x) : 0.0f, dmin1 = c_valid1 ? -float(dm1.y) : 0.0f;
+    for (int pair = 0; pair < 4; ++pair) {{
+      uint shift = uint((pair & 1) * 2) * 8u;
+      int hi_pair = pair >= 2 ? 1 : 0;
+      uint sl0a = (hd0.y >> shift) & 255u, sl1a = (hd0.y >> (shift + 8u)) & 255u;
+      uint ml0a = (hd0.z >> shift) & 255u, ml1a = (hd0.z >> (shift + 8u)) & 255u;
+      uint sc0a = sl0a & 63u, sc1a = sl1a & 63u, m0a = ml0a & 63u, m1a = ml1a & 63u;
+      if (hi_pair != 0) {{
+        uint h0 = (hd0.w >> shift) & 255u, h1 = (hd0.w >> (shift + 8u)) & 255u;
+        sc0a = (h0 & 15u) | ((sl0a >> 6u) << 4u); m0a = (h0 >> 4u) | ((ml0a >> 6u) << 4u);
+        sc1a = (h1 & 15u) | ((sl1a >> 6u) << 4u); m1a = (h1 >> 4u) | ((ml1a >> 6u) << 4u);
+      }}
+      uint sl0b = (hd1.y >> shift) & 255u, sl1b = (hd1.y >> (shift + 8u)) & 255u;
+      uint ml0b = (hd1.z >> shift) & 255u, ml1b = (hd1.z >> (shift + 8u)) & 255u;
+      uint sc0b = sl0b & 63u, sc1b = sl1b & 63u, m0b = ml0b & 63u, m1b = ml1b & 63u;
+      if (hi_pair != 0) {{
+        uint h0 = (hd1.w >> shift) & 255u, h1 = (hd1.w >> (shift + 8u)) & 255u;
+        sc0b = (h0 & 15u) | ((sl0b >> 6u) << 4u); m0b = (h0 >> 4u) | ((ml0b >> 6u) << 4u);
+        sc1b = (h1 & 15u) | ((sl1b >> 6u) << 4u); m1b = (h1 >> 4u) | ((ml1b >> 6u) << 4u);
+      }}
+      device const uint* qp0 = reinterpret_cast<device const uint*>(pd0 + 16 + pair * 32);
+      uint q0a = qp0[w_lane * 2], q1a = qp0[w_lane * 2 + 1];
+      device const uint* qp1 = reinterpret_cast<device const uint*>(pd1 + 16 + pair * 32);
+      uint q0b = qp1[w_lane * 2], q1b = qp1[w_lane * 2 + 1];
+      int k_base_slice = block * 64 + pair * 16;
+      // Sub-block lo
+      *reinterpret_cast<threadgroup half4*>(As + ao) = half4(r_valid ? args.x.Read(r_in, 0, k_base_slice + a_vec * 2) : float4(0.0f));
+      *reinterpret_cast<threadgroup half4*>(As + ao + 4) = half4(r_valid ? args.x.Read(r_in, 0, k_base_slice + a_vec * 2 + 1) : float4(0.0f));
+      float s0a = d0 * float(sc0a), mn0a = dmin0 * float(m0a);
+      *reinterpret_cast<threadgroup half4*>(Bs + bo0) = half4(fma(float4(as_type<uchar4>(q0a) & uchar4(15)), s0a, mn0a));
+      *reinterpret_cast<threadgroup half4*>(Bs + bo0 + 4) = half4(fma(float4(as_type<uchar4>(q1a) & uchar4(15)), s0a, mn0a));
+      float s0b = d1 * float(sc0b), mn0b = dmin1 * float(m0b);
+      *reinterpret_cast<threadgroup half4*>(Bs + bo1) = half4(fma(float4(as_type<uchar4>(q0b) & uchar4(15)), s0b, mn0b));
+      *reinterpret_cast<threadgroup half4*>(Bs + bo1 + 4) = half4(fma(float4(as_type<uchar4>(q1b) & uchar4(15)), s0b, mn0b));
+      ucl::SyncThreads<WorkGroup, Local>();
+      mm.run(tA0, tB, c0);
+      if (has_hi) mm.run(tA1, tB, c1);
+      ucl::SyncThreads<WorkGroup, Local>();
+      // Sub-block hi
+      *reinterpret_cast<threadgroup half4*>(As + ao) = half4(r_valid ? args.x.Read(r_in, 0, k_base_slice + 8 + a_vec * 2) : float4(0.0f));
+      *reinterpret_cast<threadgroup half4*>(As + ao + 4) = half4(r_valid ? args.x.Read(r_in, 0, k_base_slice + 8 + a_vec * 2 + 1) : float4(0.0f));
+      float s1a = d0 * float(sc1a), mn1a = dmin0 * float(m1a);
+      *reinterpret_cast<threadgroup half4*>(Bs + bo0) = half4(fma(float4(as_type<uchar4>(q0a >> 4u) & uchar4(15)), s1a, mn1a));
+      *reinterpret_cast<threadgroup half4*>(Bs + bo0 + 4) = half4(fma(float4(as_type<uchar4>(q1a >> 4u) & uchar4(15)), s1a, mn1a));
+      float s1b = d1 * float(sc1b), mn1b = dmin1 * float(m1b);
+      *reinterpret_cast<threadgroup half4*>(Bs + bo1) = half4(fma(float4(as_type<uchar4>(q0b >> 4u) & uchar4(15)), s1b, mn1b));
+      *reinterpret_cast<threadgroup half4*>(Bs + bo1 + 4) = half4(fma(float4(as_type<uchar4>(q1b >> 4u) & uchar4(15)), s1b, mn1b));
+      ucl::SyncThreads<WorkGroup, Local>();
+      mm.run(tA0, tB, c0);
+      if (has_hi) mm.run(tA1, tB, c1);
+      ucl::SyncThreads<WorkGroup, Local>();
+    }}
+  }}
+  auto tC0 = tensor<threadgroup float, dextents<int32_t, 2>, tensor_inline>(slab, dextents<int32_t, 2>(64, 16));
+  c0.store(tC0);
+  if (has_hi) {{
+    auto tC1 = tensor<threadgroup float, dextents<int32_t, 2>, tensor_inline>(slab + 16 * 64, dextents<int32_t, 2>(64, 16));
+    c1.store(tC1);
+  }}
+  ucl::SyncThreads<WorkGroup, Local>();
+  if (r_valid) {{
+    for (int p = 0; p < 4; ++p) {{
+      int s = slice0 + a_vec * 4 + p;
+      if (s < args.output.Slices()) {{
+        int off = a_row * 64 + (a_vec * 4 + p) * 4;
+        float4 out_v = *reinterpret_cast<threadgroup float4*>(slab + off);
         args.output.Write(out_v, r_in, 0, s);
       }}
     }}

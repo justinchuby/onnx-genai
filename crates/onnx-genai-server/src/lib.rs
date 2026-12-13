@@ -49,6 +49,7 @@ mod model_cache;
 mod model_hub;
 mod model_management;
 mod models_config;
+mod mp4_mux;
 pub mod multimodal;
 mod ping;
 pub use ping::SsePingInterval;
@@ -71,9 +72,11 @@ mod state;
 mod timings;
 mod tool_protocol;
 mod types;
+mod video_jobs;
 mod webui;
 mod worker;
 mod worker_backing;
+mod world_model;
 
 pub use cli::{ServeArgs, ServeInvocation, run_serve};
 pub use models_config::{ModelSpec, ModelsConfig, from_models_dir};
@@ -219,6 +222,24 @@ pub fn app(state: AppState) -> Router {
         .route(
             "/v1/images/generations",
             post(routes::openai_images).layer(DefaultBodyLimit::max(MEDIA_UPLOAD_BODY_LIMIT)),
+        )
+        .route(
+            "/v1/infer",
+            post(routes::nim_infer).layer(DefaultBodyLimit::max(MEDIA_UPLOAD_BODY_LIMIT)),
+        )
+        .route(
+            "/v1/videos",
+            post(routes::create_video_job).layer(DefaultBodyLimit::max(MEDIA_UPLOAD_BODY_LIMIT)),
+        )
+        .route(
+            "/v1/videos/sync",
+            post(routes::create_video_sync).layer(DefaultBodyLimit::max(MEDIA_UPLOAD_BODY_LIMIT)),
+        )
+        .route("/v1/videos/{id}", get(routes::get_video_job))
+        .route("/v1/videos/{id}/content", get(routes::get_video_job_content))
+        .route(
+            "/v1/actions/generations",
+            post(routes::action_generations).layer(DefaultBodyLimit::max(MEDIA_UPLOAD_BODY_LIMIT)),
         )
         .route(
             "/sdapi/v1/txt2img",

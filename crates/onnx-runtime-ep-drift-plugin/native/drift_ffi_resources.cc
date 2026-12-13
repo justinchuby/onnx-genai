@@ -330,6 +330,9 @@ NxrtDriftStatus DeviceInfo(const NxrtDriftDevice *device,
       if (gpu.IsWaveSizeEqualTo32() && gpu.metal_info.IsMslVersionEqualOrHigher(2)) {
         out->capabilities |= NXRT_DRIFT_FFI_SUBGROUP_32;
       }
+      if (gpu.metal_info.IsMslVersionEqualOrHigher(4)) {
+        out->capabilities |= NXRT_DRIFT_FFI_TENSOR_OPS;
+      }
     }
     if (backend.SupportsSharedBatch()) {
       out->capabilities |= NXRT_DRIFT_FFI_ORDERED_BATCH;

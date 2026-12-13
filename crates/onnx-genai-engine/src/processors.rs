@@ -732,26 +732,43 @@ fn flattened_device_transforms(
     )
 }
 
-pub(crate) fn is_device_portable_chain(chain: &ProcessorChain) -> bool {
+/// Check whether a chain's device-portable transforms match either supported
+/// ordering:
+/// - `Some(false)`: `Temperature -> TopK -> TopP -> MinP` (temperature first)
+/// - `Some(true)`:  `TopK -> TopP -> MinP -> Temperature` (`llama.cpp` /
+///   `SamplerSequence::DEFAULT` order)
+/// - `None`: non-portable or unsupported stage interleaving.
+pub(crate) fn device_portable_temperature_last(chain: &ProcessorChain) -> Option<bool> {
     use crate::logits::DeviceSamplingTransform as Transform;
-    let Some(transforms) = flattened_device_transforms(chain) else {
-        return false;
-    };
-    let mut previous = None;
-    for transform in transforms {
-        let rank = match transform {
-            Transform::Temperature(_) => 0,
-            Transform::TopK(_) => 1,
-            Transform::TopP(_) => 2,
-            Transform::MinP(_) => 3,
-            Transform::TopKTopP { .. } => unreachable!("fused transforms expanded above"),
-        };
-        if previous.is_some_and(|previous| previous >= rank) {
-            return false;
+    let transforms: Vec<_> = flattened_device_transforms(chain)?.collect();
+    let check_order = |temp_rank: u8| -> bool {
+        let mut previous = None;
+        for &transform in &transforms {
+            let rank = match transform {
+                Transform::Temperature(_) => temp_rank,
+                Transform::TopK(_) => 1,
+                Transform::TopP(_) => 2,
+                Transform::MinP(_) => 3,
+                Transform::TopKTopP { .. } => unreachable!("fused transforms expanded above"),
+            };
+            if previous.is_some_and(|previous| previous >= rank) {
+                return false;
+            }
+            previous = Some(rank);
         }
-        previous = Some(rank);
+        true
+    };
+    if check_order(0) {
+        Some(false)
+    } else if check_order(4) {
+        Some(true)
+    } else {
+        None
     }
-    true
+}
+
+pub(crate) fn is_device_portable_chain(chain: &ProcessorChain) -> bool {
+    device_portable_temperature_last(chain).is_some()
 }
 
 fn device_pipeline_matches_options(chain: &ProcessorChain, options: &GenerateOptions) -> bool {
@@ -759,13 +776,15 @@ fn device_pipeline_matches_options(chain: &ProcessorChain, options: &GenerateOpt
     let Some(actual) = flattened_device_transforms(chain) else {
         return false;
     };
-    let expected = [
-        (options.temperature != 1.0).then_some(Transform::Temperature(options.temperature)),
-        (options.top_k > 0).then_some(Transform::TopK(options.top_k)),
-        (options.top_p < 1.0).then_some(Transform::TopP(options.top_p)),
-        (options.min_p > 0.0).then_some(Transform::MinP(options.min_p)),
-    ];
-    actual.into_iter().eq(expected.into_iter().flatten())
+    let actual: Vec<_> = actual.collect();
+    let temp = (options.temperature != 1.0).then_some(Transform::Temperature(options.temperature));
+    let top_k = (options.top_k > 0).then_some(Transform::TopK(options.top_k));
+    let top_p = (options.top_p < 1.0).then_some(Transform::TopP(options.top_p));
+    let min_p = (options.min_p > 0.0).then_some(Transform::MinP(options.min_p));
+    let temp_first = [temp, top_k, top_p, min_p];
+    let temp_last = [top_k, top_p, min_p, temp];
+    actual.iter().copied().eq(temp_first.into_iter().flatten())
+        || actual.iter().copied().eq(temp_last.into_iter().flatten())
 }
 
 /// How a single request's next token can be selected: entirely on the device
@@ -1980,9 +1999,11 @@ mod ordered_sampler_tests {
             device_sampling_plan(&fixed, &ordered, false, true, true),
             DeviceSamplingPlan::Sampled
         );
-        let reverse = options(vec![SamplerStage::TopP, SamplerStage::Temperature]);
-        let chain = build_processor_chain(
-            &reverse,
+        assert_eq!(device_portable_temperature_last(&fixed), Some(false));
+        // llama.cpp / SamplerSequence::DEFAULT order: TopP -> Temperature is also device-portable.
+        let llama_order = options(vec![SamplerStage::TopP, SamplerStage::Temperature]);
+        let llama_chain = build_processor_chain(
+            &llama_order,
             None,
             false,
             None,
@@ -1992,7 +2013,39 @@ mod ordered_sampler_tests {
         )
         .unwrap();
         assert_eq!(
-            device_sampling_plan(&chain, &reverse, false, true, true),
+            device_sampling_plan(&llama_chain, &llama_order, false, true, true),
+            DeviceSamplingPlan::Sampled
+        );
+        assert_eq!(device_portable_temperature_last(&llama_chain), Some(true));
+        // Interleaved Temperature between filters (TopK -> Temperature -> TopP) or
+        // reversed filters (MinP -> TopP) must remain on Host.
+        let interleaved = GenerateOptions {
+            greedy: false,
+            temperature: 0.7,
+            top_k: 40,
+            top_p: 0.9,
+            sampler_order: Some(
+                SamplerSequence::new(vec![
+                    SamplerStage::TopK,
+                    SamplerStage::Temperature,
+                    SamplerStage::TopP,
+                ])
+                .unwrap(),
+            ),
+            ..Default::default()
+        };
+        let interleaved_chain = build_processor_chain(
+            &interleaved,
+            None,
+            false,
+            None,
+            crate::ProcessorAllocationScope::standalone(1024 * 1024 * 1024),
+            None,
+            None,
+        )
+        .unwrap();
+        assert_eq!(
+            device_sampling_plan(&interleaved_chain, &interleaved, false, true, true),
             DeviceSamplingPlan::Host
         );
         let mut wrong_params = ProcessorChain::new(crate::ProcessorAllocationScope::standalone(
@@ -2051,8 +2104,9 @@ mod ordered_sampler_tests {
         assert_eq!(chain.names(), vec!["top_k", "temperature"]);
         assert_eq!(
             device_sampling_plan(&chain, &options, false, true, true),
-            DeviceSamplingPlan::Host
+            DeviceSamplingPlan::Sampled
         );
+        assert_eq!(device_portable_temperature_last(&chain), Some(true));
         // Positive real scaling preserves ranks, but f32 division can merge
         // unequal logits. Moving temperature ahead of an exactly-k tie quota
         // would choose token 0 instead of the original maximum at token 1.
@@ -2119,8 +2173,9 @@ mod ordered_sampler_tests {
         assert_eq!(chain.names(), vec!["top_k_top_p", "temperature"]);
         assert_eq!(
             device_sampling_plan(&chain, &options, false, true, true),
-            DeviceSamplingPlan::Host
+            DeviceSamplingPlan::Sampled
         );
+        assert_eq!(device_portable_temperature_last(&chain), Some(true));
     }
     #[test]
     fn sampler_dynamic_entropy_uses_compacted_candidates_but_preserves_mask_only_cardinality() {

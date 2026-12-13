@@ -1,69 +1,46 @@
-//! The single persistent-session state policy, shared by every decode backend.
-//!
-//! Both backends answer the same questions about a persistent session: does it
-//! exist, how many logical tokens does it hold, is a rewind target in bounds,
-//! and what token boundary does a checkpoint record? Only the *mechanism*
-//! differs. The ORT backend keeps its session in `Engine::sessions` alongside a
-//! paged KV cache, a scheduler entry, and optional draft state; the native
-//! backend keeps only a token history in `Engine::native_sessions` plus a single
-//! in-process decoder it rewinds. That difference belongs in [`SessionStore`],
-//! and nowhere else.
-//!
-//! Keeping the policy in one place is not tidiness. When it lived in two, the
-//! copies drifted risk was real and concrete: the `checked_sub` bound check and
-//! its error string were duplicated *verbatim* between the native and ORT arms
-//! of `rewind_session_by`, the `position > current` bound check and its string
-//! between the two arms of `rewind_session_to`, and the "session {id} not found"
-//! lookup across every method. A silent divergence in any of these would not
-//! crash — it would reject a valid rewind, accept an out-of-bounds one, or emit
-//! a different error than a caller's test expects, on exactly one backend.
-//!
-//! This mirrors [`super::prefix_reuse`], which unified the KV *length* policy
-//! the same way: one pure decision, one trait for the mechanism, one DRY guard.
+//! Shared persistent-session lookup and logical rewind bounds. The decode
+//! cores and hosted workflows provide the state and execution-specific rewind
+//! checks through [`SessionStore`].
 
-use crate::config::{SessionCheckpoint, SessionId, SessionPosition};
+use crate::config::{RewindTokenCount, SessionId, SessionPosition};
 use anyhow::Context;
 
-/// A rewind target that has already been bound-checked against the session's
-/// logical length by [`rewind_to`].
-///
-/// This is the DRY mechanism, not decoration. The field is private and the only
-/// constructor lives in this module, so a new backend **cannot produce a rewind
-/// target at all** without going through the shared bound check — the exact
-/// mistake that produced two verbatim copies of that bound check in the first
-/// place is now a compile error rather than a review catch.
-///
-/// If you find yourself wanting another constructor, that is the signal to stop:
-/// you are about to add a second copy of the bound-check policy. Route the new
-/// backend through [`rewind_to`] instead, so every backend gets the same check.
+/// A rewind target that has already been checked against the session's
+/// logical length.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) struct CheckedPosition(usize);
+pub(crate) struct CheckedPosition {
+    target: SessionPosition,
+    current: SessionPosition,
+}
 
 impl CheckedPosition {
     /// The bound-checked absolute token boundary this rewind targets.
     pub(crate) fn get(self) -> usize {
-        self.0
+        self.target.get()
+    }
+
+    /// The logical boundary that was used to check the target.
+    pub(crate) fn current(self) -> SessionPosition {
+        self.current
     }
 }
 
-/// Read side of a persistent session: the logical token vector's length is the
-/// single source of the "session not found" answer that every method needs.
+/// Read side of a persistent session.
 pub(crate) trait SessionLen {
-    /// Logical tokens retained by `id`, or `None` when the session is unknown.
+    /// Logical token length for `id`, or `None` when the session is unknown.
     fn logical_len(&self, id: SessionId) -> Option<usize>;
 }
 
 /// The backend-specific half of session state: everything that touches KV,
 /// scheduler, or decoder mechanism. The shared policy owns the lookup, the
-/// bound checks, the error text, and the checkpoint arithmetic; a `SessionStore`
+/// bound checks, the error text, and the rewind arithmetic; a `SessionStore`
 /// owns only the mechanism, and its methods are handed inputs the policy has
 /// already validated.
 pub(crate) trait SessionStore: SessionLen {
     /// Check whether a rewind to `target` is admissible **without mutating
-    /// anything**, so a rejected rewind leaves the session untouched. The ORT
-    /// backend validates that its decode runner and any draft state can honour
-    /// the truncation here; the native backend always admits and clamps in
-    /// [`SessionStore::rewind`].
+    /// anything**, so a rejected rewind leaves the session untouched. A
+    /// backend may also perform checks inside [`SessionStore::rewind`] before
+    /// applying the truncation.
     fn validate_rewind(&self, id: SessionId, target: CheckedPosition) -> anyhow::Result<()>;
 
     /// Truncate the session's logical tokens and backend KV to `target`.
@@ -80,66 +57,61 @@ pub(crate) trait SessionStore: SessionLen {
 
 /// The single source of the "session {id} not found" lookup and message.
 ///
-/// Every policy function starts here, so the observable not-found text lives in
-/// exactly one place across both backends.
+/// Every policy function starts here.
 fn require_session<S: SessionLen + ?Sized>(store: &S, id: SessionId) -> anyhow::Result<usize> {
     store
         .logical_len(id)
         .with_context(|| format!("session {id} not found"))
 }
 
-/// Record the current logical token boundary as a checkpoint.
-pub(crate) fn checkpoint<S: SessionLen + ?Sized>(
+/// Read the current logical token coordinate.
+pub(crate) fn position<S: SessionLen + ?Sized>(
     store: &S,
     id: SessionId,
-) -> anyhow::Result<SessionCheckpoint> {
-    let len = require_session(store, id)?;
-    Ok(SessionCheckpoint {
-        session_id: id,
-        position: SessionPosition::new(len),
-    })
-}
-
-/// Number of logical tokens retained by a session.
-pub(crate) fn token_count<S: SessionLen + ?Sized>(
-    store: &S,
-    id: SessionId,
-) -> anyhow::Result<usize> {
-    require_session(store, id)
+) -> anyhow::Result<SessionPosition> {
+    require_session(store, id).map(SessionPosition::new)
 }
 
 /// Rewind a session by `tokens` logical tokens, returning the new position.
 pub(crate) fn rewind_by<S: SessionStore + ?Sized>(
     store: &mut S,
     id: SessionId,
-    tokens: usize,
+    tokens: RewindTokenCount,
 ) -> anyhow::Result<SessionPosition> {
-    let current = require_session(store, id)?;
-    let target = current.checked_sub(tokens).with_context(|| {
-        format!("cannot rewind session {id} by {tokens} tokens from length {current}")
+    let current = position(store, id)?;
+    let tokens = tokens.get();
+    let target = current.get().checked_sub(tokens).with_context(|| {
+        format!(
+            "cannot rewind session {id} by {tokens} tokens from length {}",
+            current.get()
+        )
     })?;
-    let position = SessionPosition::new(target);
-    rewind_to(store, id, position)?;
-    Ok(position)
+    let target = SessionPosition::new(target);
+    apply_rewind(store, id, CheckedPosition { target, current })?;
+    Ok(target)
 }
 
 /// Rewind a session to an absolute logical token position.
-///
-/// This is the *only* producer of a [`CheckedPosition`]: the bound check that
-/// gates it cannot be skipped or reimplemented by a backend.
 pub(crate) fn rewind_to<S: SessionStore + ?Sized>(
     store: &mut S,
     id: SessionId,
-    position: SessionPosition,
+    target: SessionPosition,
 ) -> anyhow::Result<()> {
-    let requested = position.get();
-    let current = require_session(store, id)?;
-    if requested > current {
-        anyhow::bail!(
-            "cannot rewind session {id} to token {requested}; current length is {current}"
-        );
-    }
-    let target = CheckedPosition(requested);
+    let current = position(store, id)?;
+    anyhow::ensure!(
+        target <= current,
+        "cannot rewind session {id} to token {}; current length is {}",
+        target.get(),
+        current.get()
+    );
+    apply_rewind(store, id, CheckedPosition { target, current })
+}
+
+fn apply_rewind(
+    store: &mut (impl SessionStore + ?Sized),
+    id: SessionId,
+    target: CheckedPosition,
+) -> anyhow::Result<()> {
     store.validate_rewind(id, target)?;
     store.rewind(id, target)
 }
@@ -221,15 +193,11 @@ mod tests {
 
     #[test]
     fn a_missing_session_is_reported_the_same_way_everywhere() {
-        let store = FakeStore::default();
-        for message in [
-            checkpoint(&store, sid(1)).unwrap_err().to_string(),
-            token_count(&store, sid(1)).unwrap_err().to_string(),
-        ] {
-            assert_eq!(message, "session 1 not found");
-        }
-
         let mut store = FakeStore::default();
+        assert_eq!(
+            position(&store, sid(1)).unwrap_err().to_string(),
+            "session 1 not found"
+        );
         assert_eq!(
             reset(&mut store, sid(1)).unwrap_err().to_string(),
             "session 1 not found"
@@ -245,19 +213,11 @@ mod tests {
             "session 1 not found"
         );
         assert_eq!(
-            rewind_by(&mut store, sid(1), 0).unwrap_err().to_string(),
+            rewind_by(&mut store, sid(1), RewindTokenCount::new(0))
+                .unwrap_err()
+                .to_string(),
             "session 1 not found"
         );
-    }
-
-    #[test]
-    fn a_checkpoint_records_the_logical_length() {
-        let store = FakeStore::with_session(sid(7), 5);
-        assert_eq!(
-            checkpoint(&store, sid(7)).unwrap().position,
-            SessionPosition::new(5)
-        );
-        assert_eq!(token_count(&store, sid(7)).unwrap(), 5);
     }
 
     #[test]
@@ -276,7 +236,9 @@ mod tests {
     fn rewinding_by_more_than_the_length_is_rejected_with_the_shared_message() {
         let mut store = FakeStore::with_session(sid(3), 4);
         assert_eq!(
-            rewind_by(&mut store, sid(3), 5).unwrap_err().to_string(),
+            rewind_by(&mut store, sid(3), RewindTokenCount::new(5))
+                .unwrap_err()
+                .to_string(),
             "cannot rewind session 3 by 5 tokens from length 4"
         );
         assert_eq!(store.rewound_to, None);
@@ -292,7 +254,7 @@ mod tests {
     #[test]
     fn rewind_by_converts_to_an_absolute_target() {
         let mut store = FakeStore::with_session(sid(3), 8);
-        let position = rewind_by(&mut store, sid(3), 3).unwrap();
+        let position = rewind_by(&mut store, sid(3), RewindTokenCount::new(3)).unwrap();
         assert_eq!(position, SessionPosition::new(5));
         assert_eq!(store.rewound_to, Some(5));
     }

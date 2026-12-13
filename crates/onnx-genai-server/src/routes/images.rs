@@ -317,12 +317,9 @@ pub(crate) async fn openai_images(
             "`response_format: url` is unsupported because this server has no persistent image asset store; use `b64_json`",
         ));
     }
-    if matches!(
-        request.output_format,
-        Some(OpenAiOutputFormat::Jpeg | OpenAiOutputFormat::Webp)
-    ) {
+    if matches!(request.output_format, Some(OpenAiOutputFormat::Webp)) {
         return Err(ApiError::invalid_request(
-            "only `output_format: png` is supported by the loaded image encoder",
+            "only `output_format: png` and `output_format: jpeg` are supported by the loaded image encoder",
         ));
     }
     if matches!(request.background, Some(OpenAiBackground::Transparent)) {
@@ -339,7 +336,47 @@ pub(crate) async fn openai_images(
         tracing::info!(user, "OpenAI image generation request attribution");
     }
 
+    let encoded_format = match request.output_format {
+        Some(OpenAiOutputFormat::Jpeg) => ImageFormat::Jpeg,
+        _ => ImageFormat::Png,
+    };
+
     let handle = resolve_model(&state.registry, &request.model).await?;
+    if handle.image_pipeline.is_none() && handle.world_model.is_some() {
+        let forwarded_inputs: BTreeMap<String, super::world::WorldApplicationTensor> = request
+            .application_inputs
+            .iter()
+            .map(|(k, v)| {
+                (
+                    k.clone(),
+                    super::world::WorldApplicationTensor {
+                        dtype: v.dtype.clone(),
+                        shape: v.shape.clone(),
+                        data_b64: v.data_b64.clone(),
+                    },
+                )
+            })
+            .collect();
+        let mut data = Vec::with_capacity(request.n);
+        for index in 0..request.n {
+            let encoded = super::world::execute_world_image_for_openai(
+                &handle,
+                &request.prompt,
+                request.size.as_deref(),
+                Some(index as i64),
+                encoded_format,
+                &forwarded_inputs,
+            )
+            .await?;
+            data.push(OpenAiImageData {
+                b64_json: STANDARD.encode(encoded),
+            });
+        }
+        return Ok(Json(OpenAiImageResponse {
+            created: now_unix(),
+            data,
+        }));
+    }
     let spec = image_spec(&handle, request.application_inputs.is_empty())?;
     let (width, height) = request
         .size
@@ -365,9 +402,9 @@ pub(crate) async fn openai_images(
             denoising_strength: None,
             application_inputs: request.application_inputs.clone(),
         };
-        let png = execute(&handle, spec, &normalized).await?;
+        let encoded = execute_with_format(&handle, spec, &normalized, encoded_format).await?;
         data.push(OpenAiImageData {
-            b64_json: STANDARD.encode(png),
+            b64_json: STANDARD.encode(encoded),
         });
     }
     Ok(Json(OpenAiImageResponse {
@@ -543,6 +580,15 @@ async fn execute(
     spec: &ImagePipelineSpec,
     normalized: &NormalizedMediaRequest,
 ) -> Result<Vec<u8>, ApiError> {
+    execute_with_format(handle, spec, normalized, ImageFormat::Png).await
+}
+
+async fn execute_with_format(
+    handle: &crate::registry::ModelHandle,
+    spec: &ImagePipelineSpec,
+    normalized: &NormalizedMediaRequest,
+    format: ImageFormat,
+) -> Result<Vec<u8>, ApiError> {
     let pipeline_request = lower(handle, spec, normalized)?;
     let image = handle
         .engine
@@ -550,7 +596,19 @@ async fn execute(
         .await
         .map_err(map_generate_submit_error)?
         .map_err(|error| ApiError::internal(format!("image generation failed: {error:#}")))?;
-    encode_png(image, spec.output_value_range)
+    match format {
+        ImageFormat::Png => encode_png(image, spec.output_value_range),
+        other => {
+            let seq = crate::mp4_mux::extract_rgb_frames(
+                &image.values,
+                &image.shape,
+                spec.output_value_range,
+            )
+            .map_err(|error| ApiError::internal(format!("image decoding failed: {error:#}")))?;
+            crate::mp4_mux::encode_rgb_image(seq.width, seq.height, &seq.frames[0], other)
+                .map_err(|error| ApiError::internal(format!("image encoding failed: {error:#}")))
+        }
+    }
 }
 
 fn lower(

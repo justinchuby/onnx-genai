@@ -152,12 +152,10 @@ fn main() {
         Ok("wide") => vec![(3584, 3584)],
         _ => vec![(2048, 2048), (3584, 3584), (4096, 11008)],
     };
-    let gebp = std::env::var("ONNX_GENAI_CPU_MM_INT8_GEBP").unwrap_or_else(|_| "default".into());
-    let other_arm = if gebp == "0" { "1" } else { "0" };
-    println!("int8_gebp={gebp} threads={}", rayon::current_num_threads());
+    println!("threads={}", rayon::current_num_threads());
     println!(
-        "{:>6} {:>6} {:>5} {:>10} {:>10} {:>9} {:>9} {:>10} {:>20}",
-        "k", "n", "m", "cold_ms", "steady_ms", "gflops", "max_rel", "xarm", "digest"
+        "{:>6} {:>6} {:>5} {:>10} {:>10} {:>9} {:>9} {:>20}",
+        "k", "n", "m", "cold_ms", "steady_ms", "gflops", "max_rel", "digest"
     );
     for &(k, n) in shapes.iter() {
         let blocks = k.div_ceil(block_size);
@@ -233,44 +231,11 @@ fn main() {
                 let rel = (have - want).abs() / (1.0 + want.abs());
                 max_rel = max_rel.max(rel);
             }
-            // Cross-arm conformance: run the *other* route in this same
-            // process and compare the full output, so the numbers reported
-            // above are provably the ones the timed route produced.
-            // SAFETY: single-threaded here; no worker is reading the
-            // environment while this executes.
-            unsafe { std::env::set_var("ONNX_GENAI_CPU_MM_INT8_GEBP", other_arm) };
-            let mut other_out = Tensor::zeros(common::FloatDType::F32, &[m, n]);
-            let mut other_kernel = common::PreparedKernel::new(
-                &provider,
-                build_kernel(&provider, k, n, block_size, m),
-                &ins,
-                &[other_out.view_mut()],
-            );
-            other_kernel
-                .execute(&ins, &mut [other_out.view_mut()])
-                .expect("execute");
-            match gebp.as_str() {
-                "default" => unsafe { std::env::remove_var("ONNX_GENAI_CPU_MM_INT8_GEBP") },
-                value => unsafe { std::env::set_var("ONNX_GENAI_CPU_MM_INT8_GEBP", value) },
-            }
-            let other = other_out.to_f32();
-            let xarm = got
-                .iter()
-                .zip(other.iter())
-                .map(|(a, b)| f64::from((a - b).abs()) / (1.0 + f64::from(b.abs())))
-                .fold(0.0f64, f64::max);
-            let bitexact = got == other;
-            let xarm = if bitexact {
-                "bitexact".to_string()
-            } else {
-                format!("{xarm:.1e}")
-            };
-
             let gflops = (2.0 * m as f64 * k as f64 * n as f64) / (steady * 1e6);
             let digest = digest(&got);
             println!(
                 "{k:>6} {n:>6} {m:>5} {cold:>10.3} {steady:>10.3} {gflops:>9.2} \
-                 {max_rel:>9.2e} {xarm:>10} {digest:>20}"
+                 {max_rel:>9.2e} {digest:>20}"
             );
         }
     }
