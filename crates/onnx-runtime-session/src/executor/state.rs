@@ -749,6 +749,15 @@ pub(crate) struct Executor {
     /// this alone. Prompt-phase component graphs never capture and are where the
     /// resident set actually hurts, so they turn it on.
     pub(super) release_dead_values_enabled: bool,
+    /// Active only during a single large-footprint eager host run (e.g.
+    /// multi-token CPU prefill) whose estimated intermediate activations exceed
+    /// the transient streaming threshold. Skips upfront pre-allocation of
+    /// internal node outputs, tracks exact view-source refcounts so view roots
+    /// are reclaimed as soon as their last viewer dies, and sweeps any residual
+    /// internal prefill buffers before returning to steady decode.
+    pub(super) streaming_transient_run: bool,
+    pub(super) streaming_view_refcounts: FastMap<ValueId, usize>,
+    pub(super) streaming_dead_view_roots: FastSet<ValueId>,
     /// Successful dead-input buffer aliases, retained for parity/safety tests.
     pub(super) compute_in_place_alias_count: u64,
     /// Opt-in (default OFF) master switch for the single-trip `Scan` inline
