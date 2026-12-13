@@ -104,6 +104,7 @@ pub mod quantized_matmul;
 pub mod range;
 pub mod roi_align;
 pub mod routed_moe;
+pub mod sample_logits;
 pub mod scatter;
 pub mod space_depth;
 pub mod split;

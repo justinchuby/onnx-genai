@@ -300,6 +300,303 @@ pub(crate) fn argmax_logits_tensor(tensor: &Tensor) -> anyhow::Result<TokenId> {
     Ok(best_index as TokenId)
 }
 
+/// Maximum `top_k` handled by the zero-copy single-pass host sampler fast path.
+pub(crate) const MAX_FAST_SAMPLE_TOP_K: usize = 256;
+
+/// Zero-copy single-pass sampler over a logits [`Tensor`] matching the
+/// canonical `Temperature -> TopK -> TopP -> MinP -> sample_categorical`
+/// pipeline bit-for-bit without allocating a vocabulary-sized copy.
+///
+/// Supports greedy (`greedy || temperature <= 0 || top_k == 1`) and bounded
+/// top-k (`2..=256`); callers should check `supports_fast_sample(params)` first.
+pub(crate) fn supports_fast_sample(params: &onnx_genai_ort::DeviceSampleParams) -> bool {
+    params.greedy
+        || params.temperature <= 0.0
+        || (1..=MAX_FAST_SAMPLE_TOP_K).contains(&params.top_k)
+}
+
+pub(crate) fn sample_logits_tensor(
+    tensor: &Tensor,
+    params: &onnx_genai_ort::DeviceSampleParams,
+) -> anyhow::Result<TokenId> {
+    if params.greedy || params.temperature <= 0.0 || params.top_k == 1 {
+        return argmax_logits_tensor(tensor);
+    }
+    let (value_count, vocab) = match tensor.shape.as_slice() {
+        [vocab] if *vocab > 0 => (*vocab, *vocab),
+        [seq, vocab] if *seq > 0 && *vocab > 0 => (seq * vocab, *vocab),
+        [batch, seq, vocab] if *batch > 0 && *seq > 0 && *vocab > 0 => (seq * vocab, *vocab),
+        shape => bail!("unsupported logits tensor shape: {shape:?}"),
+    };
+    let row_start = value_count - vocab;
+    let k = params.top_k.min(vocab);
+    if tensor.dtype == DataType::Float32
+        && let Some(values) = tensor.try_as_slice_f32()
+    {
+        if values.len() < value_count {
+            bail!(
+                "native logits tensor shape {:?} requires {value_count} values, but only {} were readable",
+                tensor.shape,
+                values.len()
+            );
+        }
+        let all = &values[..value_count];
+        if has_non_finite_slice(all) {
+            bail!("native decoder produced non-finite logits");
+        }
+        return Ok(sample_topk_slice_f32(&all[row_start..], k, params));
+    }
+    // Fallback for F16/BF16 or unaligned F32: widen once to f32.
+    let mut row = Vec::with_capacity(vocab);
+    let mut seen = 0usize;
+    let mut push = |v: f32| -> anyhow::Result<()> {
+        if !v.is_finite() {
+            bail!("native decoder produced non-finite logits");
+        }
+        if seen >= row_start {
+            row.push(v);
+        }
+        seen += 1;
+        Ok(())
+    };
+    match tensor.dtype {
+        DataType::Float32 => {
+            for bytes in tensor
+                .as_bytes()
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .take(value_count)
+            {
+                push(f32::from_le_bytes(*bytes))?;
+            }
+        }
+        DataType::Float16 => {
+            for bytes in tensor
+                .as_bytes()
+                .as_chunks::<2>()
+                .0
+                .iter()
+                .take(value_count)
+            {
+                push(half::f16::from_le_bytes(*bytes).to_f32())?;
+            }
+        }
+        DataType::BFloat16 => {
+            for bytes in tensor
+                .as_bytes()
+                .as_chunks::<2>()
+                .0
+                .iter()
+                .take(value_count)
+            {
+                push(half::bf16::from_le_bytes(*bytes).to_f32())?;
+            }
+        }
+        dtype => bail!("native logits must be Float32, Float16, or BFloat16, got {dtype:?}"),
+    }
+    if seen != value_count {
+        bail!(
+            "native logits tensor shape {:?} requires {value_count} values, but only {seen} were readable",
+            tensor.shape
+        );
+    }
+    Ok(sample_topk_slice_f32(&row, k, params))
+}
+
+#[inline]
+fn has_non_finite_slice(values: &[f32]) -> bool {
+    const EXP_MASK: u32 = 0x7f80_0000;
+    let (chunks, tail) = values.as_chunks::<8>();
+    for chunk in chunks {
+        let mut bad = false;
+        for &v in chunk {
+            bad |= (v.to_bits() & EXP_MASK) == EXP_MASK;
+        }
+        if bad {
+            return true;
+        }
+    }
+    tail.iter().any(|&v| (v.to_bits() & EXP_MASK) == EXP_MASK)
+}
+
+/// Threshold-skipping single-pass `Temperature -> TopK -> TopP -> MinP -> Categorical`
+/// sampler over a finite `f32` logits row.
+fn sample_topk_slice_f32(
+    row: &[f32],
+    k: usize,
+    params: &onnx_genai_ort::DeviceSampleParams,
+) -> TokenId {
+    use std::cmp::Ordering;
+    // Min-heap of the top `k` items where "worse" sits at heap[0]: smaller
+    // logit is worse, and on exact ties larger token index is worse (so lower
+    // token index wins ties, matching TopKProcessor / sample_greedy).
+    #[inline]
+    fn worse_than(a: (f32, usize), b: (f32, usize)) -> bool {
+        a.0 < b.0 || (a.0 == b.0 && a.1 > b.1)
+    }
+    #[inline]
+    fn sift_down(heap: &mut [(f32, usize)], mut i: usize) {
+        let len = heap.len();
+        loop {
+            let left = i * 2 + 1;
+            if left >= len {
+                break;
+            }
+            let right = left + 1;
+            let smallest = if right < len && worse_than(heap[right], heap[left]) {
+                right
+            } else {
+                left
+            };
+            if worse_than(heap[smallest], heap[i]) {
+                heap.swap(i, smallest);
+                i = smallest;
+            } else {
+                break;
+            }
+        }
+    }
+
+    let mut heap: Vec<(f32, usize)> = Vec::with_capacity(k);
+    for (idx, &v) in row.iter().enumerate().take(k) {
+        heap.push((v, idx));
+    }
+    for i in (0..heap.len() / 2).rev() {
+        sift_down(&mut heap, i);
+    }
+    let mut thresh = heap[0];
+    for (idx, &v) in row.iter().enumerate().skip(k) {
+        if v > thresh.0 || (v == thresh.0 && idx < thresh.1) {
+            heap[0] = (v, idx);
+            sift_down(&mut heap, 0);
+            thresh = heap[0];
+        }
+    }
+    // Sort top-k descending (higher logit first, lower index first on tie).
+    heap.sort_unstable_by(|a, b| {
+        b.0.partial_cmp(&a.0)
+            .unwrap_or(Ordering::Equal)
+            .then_with(|| a.1.cmp(&b.1))
+    });
+    let temp = params.temperature;
+    if temp != 1.0 {
+        for item in &mut heap {
+            item.0 /= temp;
+        }
+    }
+    let max_v = heap[0].0;
+    let mut weights: Vec<f32> = heap.iter().map(|&(v, _)| (v - max_v).exp()).collect();
+    let sum_w: f32 = weights.iter().sum();
+    let mut p_count = heap.len();
+    if params.top_p < 1.0 && sum_w > 0.0 {
+        let mut cum = 0.0_f32;
+        for (i, &w) in weights.iter().enumerate() {
+            cum += w / sum_w;
+            if cum >= params.top_p {
+                p_count = i + 1;
+                break;
+            }
+        }
+    }
+    let mut survivors: Vec<(usize, f32)> = Vec::with_capacity(p_count);
+    for i in 0..p_count {
+        let w = weights[i];
+        if params.min_p <= 0.0 || w >= params.min_p || survivors.is_empty() {
+            survivors.push((heap[i].1, w));
+        }
+    }
+    // Sort survivors by ascending token ID to match `sample_categorical`.
+    survivors.sort_unstable_by_key(|&(id, _)| id);
+    let final_sum: f32 = survivors.iter().map(|&(_, w)| w).sum();
+    let target = params.rng_value.clamp(0.0, 1.0);
+    if final_sum > 0.0 {
+        let mut cum = 0.0_f32;
+        for &(id, w) in &survivors {
+            cum += w / final_sum;
+            if target < cum {
+                return id as TokenId;
+            }
+        }
+    }
+    // Guard against unused mutable binding lint if weights isn't mutated.
+    weights.clear();
+    survivors.last().map_or(0, |&(id, _)| id as TokenId)
+}
+
+#[cfg(test)]
+mod sample_logits_tests {
+    use super::*;
+    use crate::logits::{
+        MinPProcessor, ProcessorContext, TemperatureProcessor, TopKProcessor, TopPProcessor,
+    };
+    use crate::sampling::sample_categorical;
+
+    #[test]
+    fn sample_logits_tensor_matches_processor_chain_and_rejects_nan() {
+        let vocab = 4_096usize;
+        let mut logits: Vec<f32> = (0..vocab)
+            .map(|i| (((i * 37 + 13) % 503) as f32) * 0.02 - 5.0)
+            .collect();
+        logits[123] = 14.25;
+        logits[2_999] = 14.25; // exact tie: lower index 123 must win
+        logits[777] = 13.9;
+        logits[2_048] = 13.5;
+        let tensor = Tensor::from_f32(&[1, 1, vocab], &logits).unwrap();
+
+        // 1. Greedy tie-break
+        let greedy_params = onnx_genai_ort::DeviceSampleParams {
+            temperature: 0.0,
+            top_k: 0,
+            top_p: 1.0,
+            min_p: 0.0,
+            greedy: true,
+            rng_value: 0.5,
+        };
+        assert_eq!(sample_logits_tensor(&tensor, &greedy_params).unwrap(), 123);
+
+        // 2. Stochastic Temperature -> TopK -> TopP -> MinP -> sample_categorical
+        let scope = crate::ProcessorAllocationScope::standalone(64 * 1024 * 1024);
+        let mut chain = crate::logits::ProcessorChain::new(scope);
+        chain.add(Box::new(TemperatureProcessor {
+            temperature: 0.7,
+            dynamic: None,
+        }));
+        chain.add(Box::new(TopKProcessor { top_k: 40 }));
+        chain.add(Box::new(TopPProcessor { top_p: 0.95 }));
+        chain.add(Box::new(MinPProcessor { min_p: 0.05 }));
+        let ctx = ProcessorContext::default();
+        for rng_value in [0.0_f32, 0.12, 0.37, 0.68, 0.99] {
+            let params = onnx_genai_ort::DeviceSampleParams {
+                temperature: 0.7,
+                top_k: 40,
+                top_p: 0.95,
+                min_p: 0.05,
+                greedy: false,
+                rng_value,
+            };
+            let got = sample_logits_tensor(&tensor, &params).unwrap();
+            let mut work = logits.clone();
+            chain.process(&mut work, &ctx).unwrap();
+            let expected = sample_categorical(&work, rng_value);
+            assert_eq!(got, expected, "mismatch at rng_value={rng_value}");
+        }
+
+        // 3. Non-finite rejection
+        logits[1_024] = f32::NAN;
+        let nan_tensor = Tensor::from_f32(&[1, 1, vocab], &logits).unwrap();
+        let params = onnx_genai_ort::DeviceSampleParams {
+            temperature: 0.7,
+            top_k: 40,
+            top_p: 0.95,
+            min_p: 0.05,
+            greedy: false,
+            rng_value: 0.5,
+        };
+        assert!(sample_logits_tensor(&nan_tensor, &params).is_err());
+    }
+}
+
 fn argmax_finite_half_values<H>(
     halves: &[H],
     value_count: usize,
