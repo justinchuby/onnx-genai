@@ -785,9 +785,11 @@ pub(crate) enum DeviceSamplingPlan {
     /// (temperature / top-k / top-p / min-p) on the device.
     Sampled,
     /// The row needs the full host logits: a history-dependent processor
-    /// (repetition/frequency/presence penalty, grammar, stop sequences), a
-    /// `top_logprobs` request, a custom sampler, a non-portable chain, or a
-    /// backend that cannot sample on the device.
+    /// (repetition/frequency/presence penalty, grammar), a `top_logprobs`
+    /// request, a custom sampler, a non-portable chain, or a backend that
+    /// cannot sample on the device. Output-only observers (stop sequences,
+    /// prediction time limits, indentation limits) inspect committed tokens
+    /// after sampling and do not disqualify the device path.
     Host,
 }
 
@@ -1373,6 +1375,104 @@ mod device_portability_tests {
             DeviceSamplingPlan::Greedy,
             "the stop-sequence processor never touches logits"
         );
+    }
+
+    #[test]
+    fn a_sampled_chat_request_with_output_observers_plans_device_sampling() {
+        let base_cases = [
+            // Default sampler order with temperature=1.0 and fused top_k+top_p.
+            GenerateOptions {
+                greedy: false,
+                temperature: 1.0,
+                top_k: 40,
+                top_p: 0.9,
+                min_p: 0.05,
+                stop_sequences: vec![crate::logits::StopSequence::Text("<|end|>".into())],
+                max_prediction_time: Some(std::time::Duration::from_secs(5)),
+                ..Default::default()
+            },
+            // Explicit device sampler order with temperature != 1.0.
+            GenerateOptions {
+                greedy: false,
+                temperature: 0.7,
+                top_k: 40,
+                top_p: 0.9,
+                min_p: 0.05,
+                sampler_order: Some(
+                    SamplerSequence::new(vec![
+                        SamplerStage::Temperature,
+                        SamplerStage::TopK,
+                        SamplerStage::TopP,
+                        SamplerStage::MinP,
+                    ])
+                    .unwrap(),
+                ),
+                stop_sequences: vec![crate::logits::StopSequence::Text("<|end|>".into())],
+                max_prediction_time: Some(std::time::Duration::from_secs(5)),
+                ..Default::default()
+            },
+        ];
+        for options in base_cases {
+            let mut chain = build_processor_chain(
+                &options,
+                None,
+                false,
+                None,
+                crate::ProcessorAllocationScope::standalone(1024 * 1024 * 1024),
+                None,
+                None,
+            )
+            .expect("options build a chain");
+            chain.add(Box::new(crate::indentation::IndentationLimit::new(
+                2,
+                options.stop_sequences.clone(),
+            )));
+            assert!(
+                chain.names().contains(&"stop_sequence"),
+                "stop_sequence observer must remain installed"
+            );
+            assert!(
+                chain.names().contains(&"prediction_time_limit"),
+                "prediction_time_limit observer must remain installed"
+            );
+            assert!(
+                chain.names().contains(&"indentation_limit"),
+                "indentation_limit observer must remain installed"
+            );
+            assert!(
+                is_device_portable_chain(&chain),
+                "output-only observers must not disqualify device transforms"
+            );
+            assert_eq!(
+                device_sampling_plan(&chain, &options, false, true, true),
+                DeviceSamplingPlan::Sampled,
+                "sampled decoding with stop/output observers should stay on device"
+            );
+
+            // Adding a history-dependent penalty alongside stop sequences must
+            // still force Host sampling.
+            let mut with_penalty = options.clone();
+            with_penalty.repetition_penalty = 1.1;
+            if let Some(order) = &with_penalty.sampler_order {
+                let mut stages = vec![SamplerStage::Penalties];
+                stages.extend_from_slice(order.stages());
+                with_penalty.sampler_order = Some(SamplerSequence::new(stages).unwrap());
+            }
+            let penalty_chain = build_processor_chain(
+                &with_penalty,
+                None,
+                false,
+                None,
+                crate::ProcessorAllocationScope::standalone(1024 * 1024 * 1024),
+                None,
+                None,
+            )
+            .expect("options build a chain");
+            assert_eq!(
+                device_sampling_plan(&penalty_chain, &with_penalty, false, true, true),
+                DeviceSamplingPlan::Host
+            );
+        }
     }
 
     /// Negative control: a processor that survives greedy *and* rewrites logits

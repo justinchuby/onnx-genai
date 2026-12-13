@@ -4570,51 +4570,108 @@ fn native_logits_shapes_match_ort_semantics() {
     );
 }
 
-/// Build a rank-4 growable KV input consumed by a `GroupQueryAttention`
-/// node. The node is never executed — these tests only inspect graph
-/// topology through [`all_pasts_consumed_by_gqa`].
-fn graph_with_gqa_consuming_past(past_name: &str) -> Graph {
+/// Build a rank-4 growable KV pair consumed by a `com.microsoft::GroupQueryAttention`
+/// node at its past_key/past_value slots (`inputs[3]` / `inputs[4]`) producing
+/// `present.0.key` / `present.0.value` at `outputs[1]` / `outputs[2]`.
+fn graph_with_gqa_consuming_past(
+    past_key_name: &str,
+    present_key_name: &str,
+    past_val_name: &str,
+    present_val_name: &str,
+    add_shape_consumer: bool,
+) -> Graph {
     let mut graph = Graph::new();
     graph.opset_imports.insert(String::new(), 11);
+    graph.opset_imports.insert("com.microsoft".to_string(), 1);
     let batch = graph.intern_symbol("batch");
     let past = graph.intern_symbol("past");
+    let q = graph.create_named_value("q", DataType::Float32, vec![batch.into(), 1.into(), 1.into()]);
     let past_key = graph.create_named_value(
-        past_name,
+        past_key_name,
         DataType::Float32,
         vec![batch.into(), 1.into(), past.into(), 1.into()],
     );
+    let past_val = graph.create_named_value(
+        past_val_name,
+        DataType::Float32,
+        vec![batch.into(), 1.into(), past.into(), 1.into()],
+    );
+    graph.add_input(q);
     graph.add_input(past_key);
-    let present = graph.create_named_value(
-        "present.0.key",
+    graph.add_input(past_val);
+    let attn_out =
+        graph.create_named_value("attn_out", DataType::Float32, vec![batch.into(), 1.into(), 1.into()]);
+    let present_key = graph.create_named_value(
+        present_key_name,
         DataType::Float32,
         vec![batch.into(), 1.into(), past.into(), 1.into()],
     );
-    insert_op(
-        &mut graph,
-        "GroupQueryAttention",
-        vec![past_key],
-        present,
-        &[],
+    let present_val = graph.create_named_value(
+        present_val_name,
+        DataType::Float32,
+        vec![batch.into(), 1.into(), past.into(), 1.into()],
     );
-    graph.add_output(present);
+    let mut node = onnx_runtime_ir::Node::new(
+        onnx_runtime_ir::NodeId(0),
+        "GroupQueryAttention",
+        vec![Some(q), None, None, Some(past_key), Some(past_val)],
+        vec![attn_out, present_key, present_val],
+    );
+    node.domain = "com.microsoft".to_string();
+    graph.insert_node(node);
+    if add_shape_consumer {
+        let shape_out = graph.create_named_value("past_shape", DataType::Int64, vec![4.into()]);
+        graph.insert_node(onnx_runtime_ir::Node::new(
+            onnx_runtime_ir::NodeId(1),
+            "Shape",
+            vec![Some(past_key)],
+            vec![shape_out],
+        ));
+        graph.add_output(shape_out);
+    }
+    graph.add_output(present_key);
+    graph.add_output(present_val);
     graph
 }
 
 #[test]
-fn all_pasts_consumed_by_gqa_true_only_when_every_past_feeds_gqa() {
-    let past = "past_key_values.0.key".to_string();
-    let gqa_graph = graph_with_gqa_consuming_past(&past);
-    assert!(all_pasts_consumed_by_gqa(
-        &gqa_graph,
-        std::slice::from_ref(&past)
-    ));
+fn all_pasts_consumed_by_gqa_true_only_when_every_past_exclusively_feeds_gqa() {
+    let past_k = "past_key_values.0.key".to_string();
+    let present_k = "present.0.key".to_string();
+    let past_v = "past_key_values.0.value".to_string();
+    let present_v = "present.0.value".to_string();
+    let gqa_graph = graph_with_gqa_consuming_past(&past_k, &present_k, &past_v, &present_v, false);
+    let valid_pairs = HashMap::from([
+        (present_k.clone(), past_k.clone()),
+        (present_v.clone(), past_v.clone()),
+    ]);
+    assert!(all_pasts_consumed_by_gqa(&gqa_graph, &valid_pairs).is_ok());
+
+    // Binding only one side (K without V) must be declined so GQA never sees
+    // physical capacity on K and logical length on V.
+    let key_only = HashMap::from([(present_k.clone(), past_k.clone())]);
+    let one_sided_err = all_pasts_consumed_by_gqa(&gqa_graph, &key_only)
+        .expect_err("one-sided K-only binding must decline in-place KV");
+    assert!(one_sided_err.contains("only one side"), "{one_sided_err}");
+
     // A past that no GQA node consumes must not enable the in-place path.
-    assert!(!all_pasts_consumed_by_gqa(
-        &gqa_graph,
-        &["past_key_values.0.value".to_string()]
-    ));
+    let missing_pairs = HashMap::from([(
+        "present.1.value".to_string(),
+        "past_key_values.1.value".to_string(),
+    )]);
+    assert!(all_pasts_consumed_by_gqa(&gqa_graph, &missing_pairs).is_err());
+
     // Empty pair sets are never eligible.
-    assert!(!all_pasts_consumed_by_gqa(&gqa_graph, &[]));
+    assert!(all_pasts_consumed_by_gqa(&gqa_graph, &HashMap::new()).is_err());
+
+    // An extra logical-shape consumer (e.g. `Shape` on `past_key`) must
+    // decline in-place binding so K and V never disagree on logical vs
+    // physical sequence extent.
+    let extra_consumer_graph =
+        graph_with_gqa_consuming_past(&past_k, &present_k, &past_v, &present_v, true);
+    let err = all_pasts_consumed_by_gqa(&extra_consumer_graph, &valid_pairs)
+        .expect_err("Shape consumer on past_key must decline in-place KV");
+    assert!(err.contains("2 consumers"), "{err}");
 }
 
 #[test]
@@ -4622,11 +4679,17 @@ fn all_pasts_consumed_by_gqa_false_for_concat_producer() {
     // The `tiny_decoder` builds present KV with a plain `Concat`, which has
     // no append-aware in-place path, so the gate must decline it.
     let session = tiny_decoder(false);
-    let pasts = vec![
-        "past_key_values.0.key".to_string(),
-        "past_key_values.0.value".to_string(),
-    ];
-    assert!(!all_pasts_consumed_by_gqa(session.graph(), &pasts));
+    let pairs = HashMap::from([
+        (
+            "present.0.key".to_string(),
+            "past_key_values.0.key".to_string(),
+        ),
+        (
+            "present.0.value".to_string(),
+            "past_key_values.0.value".to_string(),
+        ),
+    ]);
+    assert!(all_pasts_consumed_by_gqa(session.graph(), &pairs).is_err());
 }
 
 #[test]
@@ -4650,6 +4713,166 @@ fn decode_cpu_kv_state_declines_non_gqa_model() {
         state.is_none(),
         "Concat producer must not take in-place path"
     );
+}
+
+#[test]
+fn cpu_kv_binding_geometry_admits_half_precision_and_reports_decline_reasons() {
+    use cpu::CpuKvBindingGeometry;
+    use onnx_runtime_session::IoMeta;
+
+    let make_meta = |name: &str, dtype: DataType, shape: Vec<Dim>| IoMeta {
+        name: name.to_string(),
+        dtype,
+        shape,
+    };
+    let rank4_static = vec![
+        Dim::Static(1),
+        Dim::Static(4),
+        Dim::Symbolic(onnx_runtime_ir::SymbolId(0)),
+        Dim::Static(64),
+    ];
+
+    for dtype in [DataType::Float32, DataType::Float16, DataType::BFloat16] {
+        let past = make_meta("past.0.key", dtype, rank4_static.clone());
+        let present = make_meta("present.0.key", dtype, rank4_static.clone());
+        assert!(
+            CpuKvBindingGeometry::resolve(&past, Some(&present), 128).is_ok(),
+            "dtype {dtype:?} must be admitted for CPU in-place KV"
+        );
+    }
+
+    // Mixed encodings must be declined with a clear reason.
+    let f16_past = make_meta("past.0.key", DataType::Float16, rank4_static.clone());
+    let bf16_present = make_meta("present.0.key", DataType::BFloat16, rank4_static.clone());
+    let mixed_err = CpuKvBindingGeometry::resolve(&f16_past, Some(&bf16_present), 128)
+        .err()
+        .expect("mixed f16/bf16 must be declined");
+    assert!(mixed_err.contains("does not match"), "{mixed_err}");
+
+    // Unsupported dtype must explain why.
+    let i8_past = make_meta("past.0.key", DataType::Int8, rank4_static.clone());
+    let i8_present = make_meta("present.0.key", DataType::Int8, rank4_static.clone());
+    let dtype_err = CpuKvBindingGeometry::resolve(&i8_past, Some(&i8_present), 128)
+        .err()
+        .expect("Int8 must be declined");
+    assert!(dtype_err.contains("unsupported KV dtype"), "{dtype_err}");
+
+    // Dynamic head dim must explain which axis failed.
+    let dyn_head = make_meta(
+        "past.0.key",
+        DataType::Float16,
+        vec![
+            Dim::Static(1),
+            Dim::Static(4),
+            Dim::Symbolic(onnx_runtime_ir::SymbolId(0)),
+            Dim::Symbolic(onnx_runtime_ir::SymbolId(1)),
+        ],
+    );
+    let dyn_err = CpuKvBindingGeometry::resolve(&dyn_head, Some(&dyn_head), 128)
+        .err()
+        .expect("dynamic head_dim must be declined");
+    assert!(dyn_err.contains("axis 3"), "{dyn_err}");
+}
+
+#[test]
+fn cpu_step_input_cache_reuses_mask_and_single_step_buffers() -> anyhow::Result<()> {
+    let mut decoder = NativeDecodeSession::from_session_with_io(
+        tiny_decoder(false),
+        &tiny_decoder_io(),
+    )?;
+
+    // First single-token step allocates [1, 1] token, [1, 1] mask.
+    let step1 = decoder.prepare_cpu_step_inputs(&[7], 0, 1, &[], true)?;
+    let tok_ptr_1 = step1
+        .iter()
+        .find(|(n, _)| n == "input_ids")
+        .unwrap()
+        .1
+        .device_ptr();
+    assert_eq!(
+        step1
+            .iter()
+            .find(|(n, _)| n == "input_ids")
+            .unwrap()
+            .1
+            .to_vec_i64(),
+        vec![7]
+    );
+    decoder.reclaim_cpu_step_inputs(step1);
+
+    // Grow mask to length 4 -> allocates capacity 4; length 3 and 4 share it.
+    let step2 = decoder.prepare_cpu_step_inputs(&[11], 3, 4, &[], true)?;
+    let tok_ptr_2 = step2
+        .iter()
+        .find(|(n, _)| n == "input_ids")
+        .unwrap()
+        .1
+        .device_ptr();
+    assert_eq!(
+        tok_ptr_2, tok_ptr_1,
+        "single-token input_ids buffer must be reused in place"
+    );
+    assert_eq!(
+        step2
+            .iter()
+            .find(|(n, _)| n == "input_ids")
+            .unwrap()
+            .1
+            .to_vec_i64(),
+        vec![11]
+    );
+    let mask_ptr_cap4 = step2
+        .iter()
+        .find(|(n, _)| n == "attention_mask")
+        .unwrap()
+        .1
+        .device_ptr();
+    assert_eq!(
+        step2
+            .iter()
+            .find(|(n, _)| n == "attention_mask")
+            .unwrap()
+            .1
+            .to_vec_i64(),
+        vec![1, 1, 1, 1]
+    );
+    decoder.reclaim_cpu_step_inputs(step2);
+
+    // Length 3 <= capacity 4: reuses the exact same attention_mask backing pointer!
+    let step3 = decoder.prepare_cpu_step_inputs(&[13], 2, 3, &[], true)?;
+    let mask3 = &step3
+        .iter()
+        .find(|(n, _)| n == "attention_mask")
+        .unwrap()
+        .1;
+    assert_eq!(mask3.device_ptr(), mask_ptr_cap4);
+    assert_eq!(mask3.shape, vec![1, 3]);
+    assert_eq!(mask3.to_vec_i64(), vec![1, 1, 1]);
+    decoder.reclaim_cpu_step_inputs(step3);
+
+    // Length 5 > capacity 4: doubles capacity to 8, so lengths 5..=8 share one backing.
+    let step4 = decoder.prepare_cpu_step_inputs(&[17], 4, 5, &[], true)?;
+    let mask_ptr_cap8 = step4
+        .iter()
+        .find(|(n, _)| n == "attention_mask")
+        .unwrap()
+        .1
+        .device_ptr();
+    decoder.reclaim_cpu_step_inputs(step4);
+
+    let step5 = decoder.prepare_cpu_step_inputs(&[19], 7, 8, &[], true)?;
+    let mask5 = &step5
+        .iter()
+        .find(|(n, _)| n == "attention_mask")
+        .unwrap()
+        .1;
+    assert_eq!(mask5.device_ptr(), mask_ptr_cap8);
+    assert_eq!(mask5.to_vec_i64(), vec![1; 8]);
+    decoder.reclaim_cpu_step_inputs(step5);
+
+    // Reset releases cached buffers cleanly.
+    decoder.reset()?;
+    Ok(())
 }
 
 #[test]

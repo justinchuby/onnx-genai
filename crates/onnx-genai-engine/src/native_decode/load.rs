@@ -1534,9 +1534,21 @@ impl NativeDecodeSession {
                         state_scope.as_ref(),
                     )?
                 }
-                None => None,
+                None => {
+                    tracing::debug!(
+                        "declining native CPU in-place KV cache: disabled by ONNX_GENAI_CPU_INPLACE_KV"
+                    );
+                    None
+                }
             }
         } else {
+            if session.device_id().device_type != DeviceType::Cuda && !present_to_past.is_empty() {
+                tracing::debug!(
+                    replacement_states = state_bindings.replacements().count(),
+                    recurrent_state_pairs = state_pairs.len(),
+                    "declining native CPU in-place KV cache: decoder has recurrent or replacement state pairs"
+                );
+            }
             None
         };
 
@@ -1619,6 +1631,7 @@ impl NativeDecodeSession {
             past: NativePastMap::empty(),
             cuda,
             cpu_kv,
+            cpu_step_cache: cpu::CpuStepInputCache::default(),
             trace: TraceContext::noop(),
             current_len: 0,
             last_conditioning: None,

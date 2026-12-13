@@ -414,12 +414,16 @@ fn cpu_binding_partial_growth_retains_exact_owners_and_retry_does_not_regrow_suc
     let payload = u64::try_from(capacity * 2 * DataType::Float32.byte_size())?;
     let mut state = cpu::DecodeCpuKvState::from_parts_for_test(bindings, pairs, capacity, live);
     state.bind_metadata_scope(&scope)?;
+    let first_owner = state.binding_for_test(0).device_ptr();
+    let second_owner = state.binding_for_test(1).device_ptr();
+    let first_rows = state.binding_for_test(0).read_bytes()?;
+    let second_rows = state.binding_for_test(1).read_bytes()?;
     let before = books.used(Tier::Host);
     let process_before = manager.process_used(Tier::Host);
     let process_limit = manager.process_limit(Tier::Host);
-    // First growth peak is old live-row staging + doubled replacement +
-    // replacement descriptor + one OwnedHostArray shape. After its publication
-    // the second growth needs one additional old-payload quantum and must fail.
+    // Staging keeps the first replacement alive while the second grows, so
+    // capping at one growth peak makes the second allocation fail cleanly and
+    // roll back without publishing mismatched K/V capacities.
     manager.set_process_limit(
         Tier::Host,
         process_before + 3 * payload + descriptors + std::mem::size_of::<usize>() as u64,
@@ -434,17 +438,24 @@ fn cpu_binding_partial_growth_retains_exact_owners_and_retry_does_not_regrow_suc
         "{error:#}"
     );
     assert_eq!(state.max_len, capacity);
-    assert_eq!(state.binding_for_test(0).physical_shape()[2], capacity * 2);
+    assert_eq!(state.binding_for_test(0).physical_shape()[2], capacity);
     assert_eq!(state.binding_for_test(1).physical_shape()[2], capacity);
+    assert_eq!(state.binding_for_test(0).device_ptr(), first_owner);
+    assert_eq!(state.binding_for_test(1).device_ptr(), second_owner);
+    assert_eq!(state.binding_for_test(0).read_bytes()?, first_rows);
+    assert_eq!(state.binding_for_test(1).read_bytes()?, second_rows);
+    // The dropped staged replacement (2 * payload) may sit idle in the host
+    // payload cache until trimmed; no active grant remains leaked.
+    assert_eq!(memory.retained_bytes(), 2 * payload);
+    assert_eq!(books.used(Tier::Host), before + 2 * payload);
+    assert_eq!(manager.process_used(Tier::Host), process_before + 2 * payload);
+    assert_eq!(memory.trim_idle(u64::MAX)?, 2 * payload);
     assert_eq!(
         books.used(Tier::Host),
-        before + payload,
-        "only the published larger binding remains charged after failure"
+        before,
+        "failed atomic growth must release all staged allocations once idle cache is trimmed"
     );
-    assert_eq!(manager.process_used(Tier::Host), process_before + payload);
-    let first_owner = state.binding_for_test(0).device_ptr();
-    let first_rows = state.binding_for_test(0).read_bytes()?;
-    let second_rows = state.binding_for_test(1).read_bytes()?;
+    assert_eq!(manager.process_used(Tier::Host), process_before);
     let first_shape = state.binding_for_test(0).logical_shape().to_vec();
     let second_shape = state.binding_for_test(1).logical_shape().to_vec();
     assert!(state.set_logical_len(capacity + 1).is_err());
@@ -456,28 +467,30 @@ fn cpu_binding_partial_growth_retains_exact_owners_and_retry_does_not_regrow_suc
     assert_eq!(state.binding_for_test(1).logical_shape(), second_shape);
     assert_eq!(
         books.used(Tier::Host),
-        before + payload,
+        before,
         "logical validation never allocates replacement shapes"
     );
     state.grow_to(session, capacity + 1, live)?;
-    assert_eq!(
-        state.binding_for_test(0).device_ptr(),
-        first_owner,
-        "retry must reuse the already funded successful growth"
-    );
-    assert_eq!(state.binding_for_test(0).read_bytes()?, first_rows);
+    assert_eq!(state.max_len, capacity * 2);
+    assert_eq!(state.binding_for_test(0).physical_shape()[2], capacity * 2);
+    assert_eq!(state.binding_for_test(1).physical_shape()[2], capacity * 2);
+    let first = state.binding_for_test(0).read_bytes()?;
+    assert_eq!(&first[..first_rows.len()], &first_rows);
     let second = state.binding_for_test(1).read_bytes()?;
     assert_eq!(&second[..second_rows.len()], &second_rows);
-    // Retry has now fully succeeded. Only the replaced, formerly published
-    // second binding may be reusable; private carried rows were retired above.
-    assert_eq!(memory.retained_bytes(), payload);
-    assert_eq!(books.used(Tier::Host), before + 3 * payload);
+    // Retry has now fully succeeded. Both replaced, formerly published bindings
+    // (2 * payload) may be reusable; private carried rows were retired above.
+    assert_eq!(memory.retained_bytes(), 2 * payload);
+    assert_eq!(books.used(Tier::Host), before + 4 * payload);
     assert_eq!(
         manager.process_used(Tier::Host),
-        process_before + 3 * payload
+        process_before + 4 * payload
     );
-    assert_eq!(memory.trim_idle(u64::MAX)?, payload);
-    assert_eq!(state.binding_for_test(0).read_bytes()?, first_rows);
+    assert_eq!(memory.trim_idle(u64::MAX)?, 2 * payload);
+    assert_eq!(
+        &state.binding_for_test(0).read_bytes()?[..first_rows.len()],
+        &first_rows
+    );
     assert_eq!(
         &state.binding_for_test(1).read_bytes()?[..second_rows.len()],
         &second_rows

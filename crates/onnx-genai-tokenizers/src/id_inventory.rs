@@ -33,7 +33,14 @@ impl TokenIdInventory {
         self.position(id).is_some()
     }
     pub fn position(&self, id: u32) -> Option<usize> {
-        self.ids.binary_search(&id).ok()
+        let index = id as usize;
+        if index < self.prefix {
+            return Some(index);
+        }
+        self.ids[self.prefix..]
+            .binary_search(&id)
+            .ok()
+            .map(|offset| self.prefix + offset)
     }
     pub fn contiguous_prefix_len(&self) -> usize {
         self.prefix
@@ -56,5 +63,10 @@ mod tests {
         assert_eq!(ids.extent(), 1u64 << 32);
         assert!(ids.contains(40));
         assert!(!ids.contains(3));
+        assert_eq!(ids.position(0), Some(0));
+        assert_eq!(ids.position(2), Some(2));
+        assert_eq!(ids.position(3), None);
+        assert_eq!(ids.position(40), Some(3));
+        assert_eq!(ids.position(u32::MAX), Some(4));
     }
 }

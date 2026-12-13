@@ -2343,6 +2343,55 @@ impl Tensor {
         }
     }
 
+    /// Borrow a read-only contiguous prefix of an owned Host tensor with a new
+    /// shape whose byte length does not exceed `source`'s backing.
+    ///
+    /// Keeps `source` alive via an `Arc` lifetime guard without allocating
+    /// payload memory.
+    pub fn borrowed_prefix_view(source: &Arc<Self>, shape: Vec<usize>) -> Result<Self> {
+        let bytes = source.try_as_host_bytes()?;
+        let src_buf = source.buffer();
+        if src_buf.is_borrowed() || source.retained_host_owner.is_some() {
+            return Err(SessionError::Internal(
+                "Tensor::borrowed_prefix_view requires an owned, non-retained Host tensor; materialize an owned copy before borrowing a prefix view"
+                    .into(),
+            ));
+        }
+        let expected = checked_expected_bytes(source.dtype, &shape).ok_or_else(|| {
+            SessionError::ShapeOverflow {
+                value: "borrowed prefix view".into(),
+                dims: shape.clone(),
+            }
+        })?;
+        if expected > bytes.len() {
+            return Err(SessionError::Internal(format!(
+                "Tensor::borrowed_prefix_view: requested shape {shape:?} ({expected} bytes) exceeds source backing ({} bytes); supply a larger backing tensor",
+                bytes.len()
+            )));
+        }
+        let layout = TensorLayout::contiguous();
+        // SAFETY: `Arc::clone(source)` is stored in `import_guard` and keeps
+        // the owned, immutable Host backing alive for the returned read-only
+        // (`writable_guard = false`) Tensor. `src_buf.as_ptr()` is non-null and
+        // valid for at least `bytes.len() >= expected` bytes.
+        let buffer = unsafe {
+            DeviceBuffer::from_borrowed_parts(
+                src_buf.as_ptr() as *mut std::ffi::c_void,
+                source.device,
+                expected,
+                src_buf.alignment(),
+            )
+        };
+        Ok(Self::from_borrowed_parts_with_guard(
+            Arc::clone(&source.allocator),
+            source.dtype,
+            shape,
+            layout,
+            buffer,
+            Box::new(Arc::clone(source)),
+        ))
+    }
+
     /// Number of elements.
     pub fn numel(&self) -> usize {
         self.shape.iter().product()
@@ -2869,6 +2918,27 @@ mod tests {
         assert!(
             values.iter().all(|value| *value == 0.0),
             "zeros() returned {values:?}"
+        );
+    }
+
+    #[test]
+    fn borrowed_prefix_view_shares_backing_and_rejects_oversized_shape() {
+        let backing = Arc::new(Tensor::from_i64(&[1, 8], &[1, 2, 3, 4, 5, 6, 7, 8]).unwrap());
+        let view = Tensor::borrowed_prefix_view(&backing, vec![1, 5]).unwrap();
+        assert_eq!(view.shape, vec![1, 5]);
+        assert_eq!(view.device_ptr(), backing.device_ptr());
+        assert_eq!(view.to_vec_i64(), vec![1, 2, 3, 4, 5]);
+        assert_eq!(view.try_as_host_bytes().unwrap().len(), 5 * 8);
+        assert!(Tensor::borrowed_prefix_view(&backing, vec![1, 0]).unwrap().try_as_host_bytes().unwrap().is_empty());
+        let err = Tensor::borrowed_prefix_view(&backing, vec![1, 9])
+            .expect_err("prefix view larger than backing must fail");
+        assert!(err.to_string().contains("exceeds source backing"), "{err}");
+        let view_arc = Arc::new(view);
+        let borrowed_err = Tensor::borrowed_prefix_view(&view_arc, vec![1, 2])
+            .expect_err("prefix view of a borrowed source must fail");
+        assert!(
+            borrowed_err.to_string().contains("owned, non-retained"),
+            "{borrowed_err}"
         );
     }
 

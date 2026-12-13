@@ -2084,6 +2084,11 @@ impl Executor {
                             dtype: weight.dtype(),
                             shape: exec.buffer_shapes.get(&value)?,
                             bytes,
+                            immutable_owner: Some(
+                                onnx_runtime_ep_api::ImmutableConstantOwner::from_arc(
+                                    &exec.weights,
+                                ),
+                            ),
                         })
                     })
                     .collect::<Vec<_>>();

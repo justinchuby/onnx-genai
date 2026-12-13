@@ -4,8 +4,11 @@ Audit date: 2026-07-17
 
 This is a historical performance snapshot. The unused `claim_nodes` hook described
 below has since been replaced by executable whole-graph claims; see
-[EP control-flow execution](../architecture/EP_CONTROL_FLOW.md). Its measurements
-do not describe the current claim/compiler architecture.
+[EP control-flow execution](../architecture/EP_CONTROL_FLOW.md). The ranked
+quadratic hotspots listed below (shape-inference `visible_scope`, constant
+folding worklist, EPContext batched splicing, indexed `OpRegistry`, and
+`supports_op` avoiding kernel construction) have also since been resolved. Its
+measurements do not describe the current claim/compiler architecture.
 
 ## Verdict
 

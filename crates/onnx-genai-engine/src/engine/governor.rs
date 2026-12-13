@@ -424,6 +424,39 @@ impl EngineResourceGovernor {
     // Budget/device inputs and an optional already-funded planning domain
     // are separate capabilities. Component callers without early payloads
     // resolve fresh local books; Native CPU consumes its original domain.
+    #[cfg(feature = "native-backend")]
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn new_with_shared_cpu_derived_weights(
+        limits: ResourceLimits,
+        allow_runtime_override: bool,
+        kv_config: ModelKvConfig,
+        model_weights_bytes: u64,
+        reservation_bytes: u64,
+        cuda_device_index: Option<u32>,
+        provider: Option<&SharedMemoryAuthorityProvider>,
+        domain: Option<&DeviceCompatibilityDomain>,
+        host_planning: Option<HostPlanningDomain>,
+        shared_cpu_derived_weights: Option<&onnx_runtime_ep_cpu::CpuMemoryResources>,
+    ) -> Result<Self, ResourceError> {
+        let capacities = host_planning.as_ref().map_or_else(
+            || capacity_providers_for_device(&limits, cuda_device_index),
+            |planning| planning.capacities.clone(),
+        );
+        Self::new_with_capacities_authority_and_cpu_weights(
+            limits,
+            allow_runtime_override,
+            capacities,
+            kv_config,
+            (model_weights_bytes, reservation_bytes),
+            GovernorMemorySource::Resolve {
+                provider,
+                domain,
+                host_planning,
+            },
+            shared_cpu_derived_weights,
+        )
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn new_with_authority_and_reservation(
         limits: ResourceLimits,
@@ -461,6 +494,29 @@ impl EngineResourceGovernor {
         kv_config: ModelKvConfig,
         model_weight_bytes: (u64, u64),
         source: GovernorMemorySource<'_>,
+    ) -> Result<Self, ResourceError> {
+        Self::new_with_capacities_authority_and_cpu_weights(
+            limits,
+            allow_runtime_override,
+            capacities,
+            kv_config,
+            model_weight_bytes,
+            source,
+            #[cfg(feature = "native-backend")]
+            None,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn new_with_capacities_authority_and_cpu_weights(
+        limits: ResourceLimits,
+        allow_runtime_override: bool,
+        capacities: CapacityProviders,
+        kv_config: ModelKvConfig,
+        model_weight_bytes: (u64, u64),
+        source: GovernorMemorySource<'_>,
+        #[cfg(feature = "native-backend")]
+        shared_cpu_derived_weights: Option<&onnx_runtime_ep_cpu::CpuMemoryResources>,
     ) -> Result<Self, ResourceError> {
         let (model_weights_bytes, reservation_bytes) = model_weight_bytes;
         // Captured before `capacities` is consumed by `ResourceGovernor::new`
@@ -726,28 +782,44 @@ impl EngineResourceGovernor {
             })?,
         };
         #[cfg(feature = "native-backend")]
-        let derived_weight_memory = onnx_runtime_ep_cpu::DerivedWeightMemory::governed(
-            &memory,
-            Holder::CpuDerivedWeights.id(),
-        )
-        .map_err(|source| {
-            ResourceError::memory_grant(
-                "construct the native CPU derived-weight grant source",
-                source,
-            )
-        })?;
+        let base_cpu_resources = match shared_cpu_derived_weights.filter(|shared| {
+            shared.host_authority_id()
+                == Some(onnx_runtime_memory_governor::MemoryGovernor::authority_id(
+                    &memory,
+                    onnx_runtime_memory_api::Tier::Host,
+                ))
+                && shared.weight_cache_limits().expert_bytes == weight_offload_host_budget
+        }) {
+            Some(shared) => shared.clone_derived_weight_caches(),
+            None => {
+                let derived_weight_memory = onnx_runtime_ep_cpu::DerivedWeightMemory::governed(
+                    &memory,
+                    Holder::CpuDerivedWeights.id(),
+                )
+                .map_err(|source| {
+                    ResourceError::memory_grant(
+                        "construct the native CPU derived-weight grant source",
+                        source,
+                    )
+                })?;
+                onnx_runtime_ep_cpu::CpuMemoryResources::new(
+                    derived_weight_memory,
+                    onnx_runtime_ep_cpu::CpuWeightCacheLimits {
+                        expert_bytes: weight_offload_host_budget,
+                        ..Default::default()
+                    },
+                )
+                .map_err(|source| {
+                    ResourceError::memory_grant(
+                        "construct native CPU weight retention resources",
+                        source,
+                    )
+                })?
+            }
+        };
         #[cfg(feature = "native-backend")]
-        let cpu_resources = onnx_runtime_ep_cpu::CpuMemoryResources::new(
-            derived_weight_memory,
-            onnx_runtime_ep_cpu::CpuWeightCacheLimits {
-                expert_bytes: weight_offload_host_budget,
-                ..Default::default()
-            },
-        )
-        .map_err(|source| {
-            ResourceError::memory_grant("construct native CPU weight retention resources", source)
-        })?
-        .with_workspace_pool(
+        let cpu_resources = base_cpu_resources
+            .with_workspace_pool(
             onnx_runtime_memory_governor::HostWorkspacePool::governed(
                 &process_memory_manager,
                 Arc::new(memory.clone()),

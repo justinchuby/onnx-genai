@@ -1492,6 +1492,186 @@ MAIN_FUNCTION($0) {{
     Ok(reduced[0].clone())
 }
 
+/// Single-dispatch FlashAttention-2 prefill kernel for multi-query Metal
+/// attention (`queries >= 4`, `depth <= 512`, `vd <= 512`).
+///
+/// Each 128-thread workgroup runs 4 simdgroups (1 simdgroup = 1 query row,
+/// sharing L1 K/V cache across adjacent queries) with online softmax in
+/// registers, zero threadgroup memory, zero workgroup barriers, zero O(S*K)
+/// score matrix DRAM traffic, and 16-key tile skipping on bool/causal masks.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn score_softmax_value_prefill(
+    builder: &mut crate::drift::builder::Builder,
+    query: crate::drift::builder::Value,
+    key: crate::drift::builder::Value,
+    value: crate::drift::builder::Value,
+    mask: Option<(crate::drift::builder::Value, i32, i32)>,
+    causal: bool,
+    causal_offset: i32,
+    scale: f32,
+    flat_key: Option<([i32; 4], super::FlatCache)>,
+    flat_value: Option<([i32; 4], super::FlatCache)>,
+) -> Result<crate::drift::builder::Value> {
+    use crate::drift::builder::{Scalar, Tensor};
+    let [b, heads, queries, depth] = query.shape();
+    let [_, kv_heads, keys, _] = flat_key.map_or_else(|| key.shape(), |(shape, _)| shape);
+    let [_, _, _, vd] = flat_value.map_or_else(|| value.shape(), |(shape, _)| shape);
+    if b != 1 || queries < 4 || depth % 4 != 0 || vd % 4 != 0 || keys % 4 != 0 {
+        return Err(EpError::KernelFailed(
+            "FlashAttention prefill requires batch=1, queries>=4, and aligned head/key dimensions"
+                .into(),
+        ));
+    }
+    let d_slices = (depth / 4) as usize;
+    let v_slices = (vd / 4) as usize;
+    let q_per_lane = d_slices.div_ceil(32);
+    let v_per_lane = v_slices.div_ceil(32);
+    let scale_lit = literal(scale);
+
+    let read_key = match flat_key {
+        Some((_, storage)) => {
+            flat_cache_read("key", &format!("kh * {keys} + t"), "s", depth, storage)
+        }
+        None => "args.key.Read(t, kh, s, 0)".into(),
+    };
+    let read_value = match flat_value {
+        Some((_, storage)) => {
+            flat_cache_read("value", &format!("kh * {keys} + t"), "s", vd, storage)
+        }
+        None => "args.value.Read(t, kh, s, 0)".into(),
+    };
+
+    let (tile_loop_bound, tile_mask_build) = if let Some((_, mh, mq)) = mask {
+        let mh_expr = if mh == 1 { "0" } else { "head" };
+        let mq_expr = if mq == 1 { "0" } else { "q" };
+        (
+            format!("{keys}"),
+            format!(
+                r#"
+    uint valid_mask = 0u;
+    int t_lim = min(16, {keys} - t0);
+    int m_slices = (t_lim + 3) / 4;
+    for (int ms = 0; ms < m_slices; ++ms) {{
+      int4 mv = args.mask.Read({mq_expr}, {mh_expr}, (t0 >> 2) + ms, 0);
+      int base = ms * 4;
+      if (base + 0 < t_lim && mv.x != 0) valid_mask |= (1u << (base + 0));
+      if (base + 1 < t_lim && mv.y != 0) valid_mask |= (1u << (base + 1));
+      if (base + 2 < t_lim && mv.z != 0) valid_mask |= (1u << (base + 2));
+      if (base + 3 < t_lim && mv.w != 0) valid_mask |= (1u << (base + 3));
+    }}
+    if (valid_mask == 0u) continue;
+"#
+            ),
+        )
+    } else if causal {
+        (
+            format!("min({keys}, {causal_offset} + q + 1)"),
+            r#"
+    int t_lim = min(16, k_end - t0);
+    uint valid_mask = (t_lim >= 16) ? 0xffffu : ((1u << t_lim) - 1u);
+"#
+            .to_owned(),
+        )
+    } else {
+        return Err(EpError::KernelFailed(
+            "FlashAttention prefill requires a boolean mask or causal flag".into(),
+        ));
+    };
+
+    let source = format!(
+        r#"
+MAIN_FUNCTION($0) {{
+  int local = ucl::GetLocalId<0>();
+  int sg = local >> 5;
+  int tid = local & 31;
+  int q = ucl::GetGroupId<1>() * 4 + sg;
+  int head = ucl::GetGroupId<2>();
+  if (q >= {queries} || head >= {heads}) return;
+  int kh = (head * {kv_heads}) / {heads};
+  float4 q_reg[{q_per_lane}];
+  #pragma unroll
+  for (int i = 0; i < {q_per_lane}; ++i) {{
+    int s = tid + i * 32;
+    q_reg[i] = (s < {d_slices}) ? args.query.Read(q, head, s, 0) : float4(0.0f);
+  }}
+  float4 o_reg[{v_per_lane}];
+  #pragma unroll
+  for (int i = 0; i < {v_per_lane}; ++i) {{
+    o_reg[i] = float4(0.0f);
+  }}
+  float m_i = -INFINITY;
+  float l_i = 0.0f;
+  int k_end = {tile_loop_bound};
+  for (int t0 = 0; t0 < k_end; t0 += 16) {{
+{tile_mask_build}
+    while (valid_mask != 0u) {{
+      int dt = int(ctz(valid_mask));
+      valid_mask &= (valid_mask - 1u);
+      int t = t0 + dt;
+      float dot_part = 0.0f;
+      #pragma unroll
+      for (int i = 0; i < {q_per_lane}; ++i) {{
+        int s = tid + i * 32;
+        if (s < {d_slices}) {{
+          float4 kv = {read_key};
+          dot_part += dot(q_reg[i], kv);
+        }}
+      }}
+      float score = simd_sum(dot_part) * {scale_lit};
+      float m_new = max(m_i, score);
+      float alpha = (m_i == -INFINITY) ? 0.0f : ((m_new == m_i) ? 1.0f : exp(m_i - m_new));
+      float p = (score == m_new && isinf(m_new) && m_new > 0.0f) ? 1.0f : exp(score - m_new);
+      l_i = fma(l_i, alpha, p);
+      m_i = m_new;
+      #pragma unroll
+      for (int i = 0; i < {v_per_lane}; ++i) {{
+        int s = tid + i * 32;
+        if (s < {v_slices}) {{
+          float4 vv = {read_value};
+          o_reg[i] = fma(vv, float4(p), o_reg[i] * alpha);
+        }}
+      }}
+    }}
+  }}
+  float inv_l = (l_i > 0.0f) ? (1.0f / l_i) : 0.0f;
+  #pragma unroll
+  for (int i = 0; i < {v_per_lane}; ++i) {{
+    int s = tid + i * 32;
+    if (s < {v_slices}) {{
+      float4 out_v = o_reg[i] * inv_l;
+      args.output.Write(out_v, q, head, s, 0);
+    }}
+  }}
+}}
+"#
+    );
+
+    let mut ports = vec![(c"query", &query), (c"key", &key), (c"value", &value)];
+    let mask_val;
+    if let Some((m, _, _)) = mask {
+        mask_val = m;
+        ports.push((c"mask", &mask_val));
+    }
+    // SAFETY: validated aligned Q/K/V/mask extents; each simdgroup writes its
+    // unique (q, head, s) slice within [1, heads, queries, vd].
+    let out = unsafe {
+        builder.shader(
+            &source,
+            &ports,
+            &[(
+                c"output",
+                Tensor::new([1, heads, queries, vd], Scalar::F32)?,
+            )],
+            Some([128, (queries as u32).div_ceil(4), heads as u32]),
+            Some([128, 1, 1]),
+        )
+    }?;
+    Ok(out
+        .into_iter()
+        .next()
+        .expect("FlashAttention prefill output"))
+}
+
 pub(crate) fn values<B: AttentionBuilder>(
     builder: &mut B,
     probabilities: B::Port,

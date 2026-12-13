@@ -86,6 +86,7 @@ impl Default for CpuWeightCacheLimits {
 #[derive(Clone)]
 pub struct CpuMemoryResources {
     host_cache: WeightOffloadHostCache,
+    nbits_pack_registry: Arc<crate::kernels::matmul_nbits::SharedNBitsPackRegistry>,
     dense_bytes: usize,
     cache_retention: CpuCacheRetention,
     workspace: Option<onnx_runtime_memory_governor::HostWorkspacePool>,
@@ -118,12 +119,43 @@ impl CpuMemoryResources {
             })?;
         Ok(Self {
             host_cache,
+            nbits_pack_registry: Arc::new(
+                crate::kernels::matmul_nbits::SharedNBitsPackRegistry::default(),
+            ),
             dense_bytes: limits.dense_bytes,
             cache_retention: CpuCacheRetention::default(),
             workspace: None,
             buffers: None,
             native_domain: None,
         })
+    }
+
+    /// Clone only the derived-weight grant source, pressure domain, QMoE host
+    /// cache, and shared `MatMulNBits` pack registry, leaving workspace,
+    /// ordinary buffers, and native mapping domain unbound so a sibling worker
+    /// attaches and validates its own process-manager funding.
+    pub fn clone_derived_weight_caches(&self) -> Self {
+        Self {
+            host_cache: self.host_cache.clone(),
+            nbits_pack_registry: Arc::clone(&self.nbits_pack_registry),
+            dense_bytes: self.dense_bytes,
+            cache_retention: self.cache_retention.clone(),
+            workspace: None,
+            buffers: None,
+            native_domain: None,
+        }
+    }
+
+    pub(crate) fn nbits_pack_registry(
+        &self,
+    ) -> &Arc<crate::kernels::matmul_nbits::SharedNBitsPackRegistry> {
+        &self.nbits_pack_registry
+    }
+
+    /// Host memory authority backing this resource handle's derived-weight
+    /// caches, if governed.
+    pub fn host_authority_id(&self) -> Option<MemoryAuthorityId> {
+        self.weight_memory().host_authority_id()
     }
 
     /// Capture the legacy planned-family retention verdict before registry construction.

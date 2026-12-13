@@ -101,6 +101,32 @@ pub trait Constraint: Send + Sync {
         prepared: &mut crate::PreparedConstraint,
     ) -> anyhow::Result<()>;
 
+    /// Whether [`apply_to_logits`](Self::apply_to_logits) masks a dense
+    /// vocabulary slice directly without requiring a caller-allocated `bool`
+    /// flag buffer. Constraints returning `true` must implement
+    /// [`apply_to_logits`](Self::apply_to_logits).
+    fn supports_direct_logit_mask(&self) -> bool {
+        false
+    }
+
+    /// Mask `logits` in place directly (setting disallowed entries to `-inf`).
+    ///
+    /// Called by [`ConstraintProcessor`] whenever
+    /// [`supports_direct_logit_mask`](Self::supports_direct_logit_mask) returns
+    /// `true`.
+    fn apply_to_logits(
+        &self,
+        _logits: &mut [f32],
+        _context: &ProcessorContext,
+        _eos_token_ids: &[TokenId],
+        _prepared: &mut crate::PreparedConstraint,
+    ) -> anyhow::Result<()> {
+        anyhow::bail!(
+            "{} advertised direct logit masking without implementing apply_to_logits",
+            self.name()
+        )
+    }
+
     /// Whether accepting a selected token can change constraint validity before
     /// another mask is requested (for example, lazy grammar activation).
     fn needs_selection_feedback(&self) -> bool {
@@ -473,7 +499,7 @@ impl ProcessorChain {
         if let Some(transforms) = &mut self.device_transforms {
             if let Some(transform) = processor.device_sampling_transform() {
                 transforms.push(transform);
-            } else {
+            } else if !processor.only_observes_committed_output() {
                 self.device_transforms = None;
             }
         }
@@ -511,8 +537,14 @@ impl ProcessorChain {
             self.processors
                 .iter()
                 .try_fold(Vec::new(), |mut transforms, processor| {
-                    transforms.push(processor.device_sampling_transform()?);
-                    Some(transforms)
+                    if let Some(transform) = processor.device_sampling_transform() {
+                        transforms.push(transform);
+                        Some(transforms)
+                    } else if processor.only_observes_committed_output() {
+                        Some(transforms)
+                    } else {
+                        None
+                    }
                 })
         };
         true
@@ -821,8 +853,13 @@ impl LogitProcessor for ConstraintProcessor {
     ) -> anyhow::Result<ProcessorWorkspace> {
         // Validate token ID geometry before admitting or mutating parser state.
         TokenCandidateSource::vocabulary(&self.token_texts, &self.eos_token_ids, logits_len)?;
-        let mut workspace = ProcessorWorkspace::allocate(scope, &[], &[], &[logits_len], &[])?;
-        workspace.set_constraint(self.constraint.prepare(context, scope)?);
+        let flags: &[usize] = if self.constraint.supports_direct_logit_mask() {
+            &[]
+        } else {
+            &[logits_len]
+        };
+        let mut workspace = ProcessorWorkspace::allocate(scope, &[], &[], flags, &[])?;
+        workspace.set_constraint(self.constraint.prepare(context, scope)?, logits_len);
         Ok(workspace)
     }
     fn process(
@@ -831,10 +868,32 @@ impl LogitProcessor for ConstraintProcessor {
         context: &ProcessorContext,
         workspace: &mut ProcessorWorkspace,
     ) -> anyhow::Result<()> {
-        let mut mask = workspace.take_flags(0)?;
         let candidates =
             TokenCandidateSource::vocabulary(&self.token_texts, &self.eos_token_ids, logits.len())?;
+        if self.constraint.supports_direct_logit_mask() {
+            workspace.validate_prepared_logits_len(logits.len())?;
+            let mut prepared = workspace.take_constraint()?;
+            prepared.validate_context(context)?;
+            self.constraint
+                .apply_to_logits(logits, context, &self.eos_token_ids, &mut prepared)
+                .with_context(|| {
+                    format!(
+                        "{} could not compute a token mask at generated offset {}",
+                        self.constraint.name(),
+                        context.generated_tokens.len()
+                    )
+                })?;
+            anyhow::ensure!(
+                logits.iter().any(|logit| logit.is_finite()),
+                "{} leaves no finite selectable token at generated offset {}; verify the tokenizer vocabulary can continue the grammar and relax incompatible token bans or constraints",
+                self.constraint.name(),
+                context.generated_tokens.len()
+            );
+            return Ok(());
+        }
+        let mut mask = workspace.take_flags(0)?;
         candidates.validate_mask(mask.as_slice())?;
+        workspace.validate_prepared_logits_len(logits.len())?;
         let mut prepared = workspace.take_constraint()?;
         prepared.validate_context(context)?;
         self.constraint
@@ -1207,53 +1266,17 @@ fn top_level_grammar(
     }
 }
 
-impl Constraint for LlguidanceConstraint {
-    fn prepare(
+impl LlguidanceConstraint {
+    /// Synchronize parser state to `context.generated_tokens`, ensure the
+    /// current step's mask/stop result is computed, and invoke `apply`. Any
+    /// failure resets the parser so callers never observe a half-committed
+    /// state.
+    fn with_synced_step<R>(
         &self,
         context: &ProcessorContext,
-        scope: &ProcessorAllocationScope,
-    ) -> anyhow::Result<crate::PreparedConstraint> {
-        let inner = self.inner.lock().map_err(|_| {
-            anyhow::anyhow!(
-                "{} parser lock is poisoned; restart this generation with a fresh grammar state",
-                self.name()
-            )
-        })?;
-        anyhow::ensure!(
-            context.generated_tokens.len() <= self.max_history_tokens,
-            "llguidance generated history exceeds explicit limit {}; remain within the request limit or prepare an unlimited realtime constraint",
-            self.max_history_tokens
-        );
-        let needed = if context.generated_tokens.len() < self.max_history_tokens {
-            context.generated_tokens.len() + 1
-        } else {
-            context.generated_tokens.len()
-        };
-        let history = if needed > inner.committed_tokens.len() {
-            let capacity = needed
-                .checked_next_power_of_two()
-                .unwrap_or(needed)
-                .min(self.max_history_tokens);
-            Some(crate::processor_memory::PendingProcessorArray::new(scope.allocate(capacity,ProcessorAllocationRole::History).context("admit llguidance committed token history before mask/state mutation; release Host headroom or shorten the request")?))
-        } else {
-            None
-        };
-        Ok(crate::PreparedConstraint::with_history(
-            context,
-            scope,
-            self.identity.clone(),
-            history,
-        ))
-    }
-
-    fn allowed_next_tokens(
-        &self,
-        context: &ProcessorContext,
-        candidates: TokenCandidateSource<'_>,
-        allowed: &mut [bool],
         prepared: &mut crate::PreparedConstraint,
-    ) -> anyhow::Result<()> {
-        candidates.validate_mask(allowed)?;
+        apply: impl FnOnce(&mut LlguidanceState) -> anyhow::Result<R>,
+    ) -> anyhow::Result<R> {
         let replacement = prepared.take_history(context, &self.identity)?;
         let history = context.generated_tokens;
         let mut inner = self.inner.lock().map_err(|_| {
@@ -1282,7 +1305,7 @@ impl Constraint for LlguidanceConstraint {
         if !history.starts_with(&inner.committed_tokens.as_slice()[..inner.committed_len]) {
             inner.reset();
         }
-        let result = (|| -> anyhow::Result<()> {
+        let result = (|| -> anyhow::Result<R> {
             for &token in &history[inner.committed_len..] {
                 anyhow::ensure!(
                     (token as usize) < self.sampled_vocab_size
@@ -1342,6 +1365,212 @@ impl Constraint for LlguidanceConstraint {
                     history.len()
                 )
             })?;
+            apply(&mut inner)
+        })();
+        if result.is_err() {
+            inner.reset();
+        }
+        result
+    }
+}
+
+impl Constraint for LlguidanceConstraint {
+    fn prepare(
+        &self,
+        context: &ProcessorContext,
+        scope: &ProcessorAllocationScope,
+    ) -> anyhow::Result<crate::PreparedConstraint> {
+        let inner = self.inner.lock().map_err(|_| {
+            anyhow::anyhow!(
+                "{} parser lock is poisoned; restart this generation with a fresh grammar state",
+                self.name()
+            )
+        })?;
+        anyhow::ensure!(
+            context.generated_tokens.len() <= self.max_history_tokens,
+            "llguidance generated history exceeds explicit limit {}; remain within the request limit or prepare an unlimited realtime constraint",
+            self.max_history_tokens
+        );
+        let needed = if context.generated_tokens.len() < self.max_history_tokens {
+            context.generated_tokens.len() + 1
+        } else {
+            context.generated_tokens.len()
+        };
+        let history = if needed > inner.committed_tokens.len() {
+            let capacity = needed
+                .checked_next_power_of_two()
+                .unwrap_or(needed)
+                .min(self.max_history_tokens);
+            Some(crate::processor_memory::PendingProcessorArray::new(scope.allocate(capacity,ProcessorAllocationRole::History).context("admit llguidance committed token history before mask/state mutation; release Host headroom or shorten the request")?))
+        } else {
+            None
+        };
+        Ok(crate::PreparedConstraint::with_history(
+            context,
+            scope,
+            self.identity.clone(),
+            history,
+        ))
+    }
+
+    fn supports_direct_logit_mask(&self) -> bool {
+        true
+    }
+
+    fn apply_to_logits(
+        &self,
+        logits: &mut [f32],
+        context: &ProcessorContext,
+        eos_token_ids: &[TokenId],
+        prepared: &mut crate::PreparedConstraint,
+    ) -> anyhow::Result<()> {
+        self.with_synced_step(context, prepared, |inner| {
+            let is_sampled_eos = |idx: usize| -> bool {
+                idx < self.sampled_vocab_size
+                    && TokenId::try_from(idx).is_ok_and(|id| {
+                        eos_token_ids.contains(&id) && self.sampled_token_ids.contains(id)
+                    })
+            };
+            if inner.constraint.step_result().is_stop() {
+                // Zero-allocation stop mask: preserve only valid sampled EOS slots.
+                for (idx, slot) in logits.iter_mut().enumerate() {
+                    if !is_sampled_eos(idx) {
+                        *slot = f32::NEG_INFINITY;
+                    }
+                }
+                return Ok(());
+            }
+            let completion_only = self.completion_only_eos.is_some();
+            let eos_allowed = !completion_only || inner.constraint.parser.is_accepting();
+            let step = inner.constraint.step_result();
+            let mask = step.sample_mask.as_ref().with_context(|| {
+                format!(
+                    "{} returned neither a stop nor a sampling mask; use a grammar compatible with ordinary token sampling",
+                    self.name()
+                )
+            })?;
+
+            // Precompute an O(1) range guard for completion_only_eos overrides
+            // so the 32-token word loop allocates nothing and avoids scanning
+            // `eos_token_ids` on words that contain no EOS ID.
+            let eos_range = if completion_only && !eos_token_ids.is_empty() {
+                let mut min_id = usize::MAX;
+                let mut max_id = 0usize;
+                for &eos in eos_token_ids {
+                    let idx = eos as usize;
+                    if idx < logits.len()
+                        && idx < self.sampled_vocab_size
+                        && self.sampled_token_ids.contains(eos)
+                    {
+                        min_id = min_id.min(idx);
+                        max_id = max_id.max(idx);
+                    }
+                }
+                (min_id <= max_id).then_some((min_id, max_id))
+            } else {
+                None
+            };
+            let eos_override_mask = |base: usize, len: usize| -> u32 {
+                let Some((min_id, max_id)) = eos_range else {
+                    return 0;
+                };
+                if base + len <= min_id || base > max_id {
+                    return 0;
+                }
+                let mut bits = 0u32;
+                for &eos in eos_token_ids {
+                    let idx = eos as usize;
+                    if idx >= base
+                        && idx < base + len
+                        && idx < self.sampled_vocab_size
+                        && self.sampled_token_ids.contains(eos)
+                    {
+                        bits |= 1u32 << (idx - base);
+                    }
+                }
+                bits
+            };
+
+            let words = mask.as_slice();
+            let vocab_limit = logits.len().min(self.sampled_vocab_size).min(mask.len());
+            let dense_limit = vocab_limit
+                .min(self.sampled_token_ids.contiguous_prefix_len())
+                .min(words.len().saturating_mul(32));
+            let full_words = dense_limit / 32;
+            for (word_idx, chunk) in logits[..full_words * 32].chunks_exact_mut(32).enumerate() {
+                let mut word = words[word_idx];
+                let eos_bits = eos_override_mask(word_idx * 32, 32);
+                if eos_bits != 0 {
+                    if eos_allowed {
+                        word |= eos_bits;
+                    } else {
+                        word &= !eos_bits;
+                    }
+                }
+                if word == 0 {
+                    chunk.fill(f32::NEG_INFINITY);
+                } else if word != u32::MAX {
+                    let mut disallowed = !word;
+                    while disallowed != 0 {
+                        let bit = disallowed.trailing_zeros() as usize;
+                        chunk[bit] = f32::NEG_INFINITY;
+                        disallowed &= disallowed - 1;
+                    }
+                }
+            }
+            if full_words * 32 < dense_limit {
+                let base = full_words * 32;
+                let rem = dense_limit - base;
+                let mut word = words[full_words];
+                let eos_bits = eos_override_mask(base, rem);
+                if eos_bits != 0 {
+                    if eos_allowed {
+                        word |= eos_bits;
+                    } else {
+                        word &= !eos_bits;
+                    }
+                }
+                for (bit, slot) in logits[base..dense_limit].iter_mut().enumerate() {
+                    if (word & (1u32 << bit)) == 0 {
+                        *slot = f32::NEG_INFINITY;
+                    }
+                }
+            }
+            for (offset, slot) in logits[dense_limit..vocab_limit].iter_mut().enumerate() {
+                let idx = dense_limit + offset;
+                let allowed = if completion_only && is_sampled_eos(idx) {
+                    eos_allowed
+                } else {
+                    self.sampled_token_ids.contains(idx as TokenId) && mask.get(idx)
+                };
+                if !allowed {
+                    *slot = f32::NEG_INFINITY;
+                }
+            }
+            if vocab_limit < logits.len() {
+                if completion_only && eos_allowed && eos_range.is_some_and(|(_, max_id)| max_id >= vocab_limit) {
+                    for (offset, slot) in logits[vocab_limit..].iter_mut().enumerate() {
+                        if !is_sampled_eos(vocab_limit + offset) {
+                            *slot = f32::NEG_INFINITY;
+                        }
+                    }
+                } else {
+                    logits[vocab_limit..].fill(f32::NEG_INFINITY);
+                }
+            }
+            Ok(())
+        })
+    }
+
+    fn allowed_next_tokens(
+        &self,
+        context: &ProcessorContext,
+        candidates: TokenCandidateSource<'_>,
+        allowed: &mut [bool],
+        prepared: &mut crate::PreparedConstraint,
+    ) -> anyhow::Result<()> {
+        candidates.validate_mask(allowed)?;
+        self.with_synced_step(context, prepared, |inner| {
             if inner.constraint.step_result().is_stop() {
                 for (target, candidate) in allowed.iter_mut().zip(candidates.iter()) {
                     *target = (candidate.token_id as usize) < self.sampled_vocab_size
@@ -1353,7 +1582,12 @@ impl Constraint for LlguidanceConstraint {
             let eos_allowed =
                 self.completion_only_eos.is_none() || inner.constraint.parser.is_accepting();
             let step = inner.constraint.step_result();
-            let mask=step.sample_mask.as_ref().with_context(||format!("{} returned neither a stop nor a sampling mask; use a grammar compatible with ordinary token sampling",self.name()))?;
+            let mask = step.sample_mask.as_ref().with_context(|| {
+                format!(
+                    "{} returned neither a stop nor a sampling mask; use a grammar compatible with ordinary token sampling",
+                    self.name()
+                )
+            })?;
             for (target, candidate) in allowed.iter_mut().zip(candidates.iter()) {
                 let index = candidate.token_id as usize;
                 *target = index < self.sampled_vocab_size
@@ -1365,11 +1599,7 @@ impl Constraint for LlguidanceConstraint {
                     };
             }
             Ok(())
-        })();
-        if result.is_err() {
-            inner.reset();
-        }
-        result
+        })
     }
 
     fn name(&self) -> &str {
@@ -6880,6 +7110,118 @@ payload: %json {"type":"object","properties":{"n":{"const":1}},"required":["n"],
             .mask_owned_for_test(&ProcessorContext::default(), &candidates)
             .unwrap();
         assert!(rewind[0] && !rewind[4], "{rewind:?}");
+    }
+
+    #[test]
+    fn llguidance_direct_logit_mask_matches_allowed_next_tokens_across_words_stops_and_tail() {
+        // 75-token vocabulary spanning 2 full 32-bit words + 11-bit partial
+        // word, plus 7 extra trailing logit slots beyond `sampled_vocab_size`.
+        let mut token_bytes: Vec<Vec<u8>> = (0..74)
+            .map(|i| match i {
+                0 => b"{".to_vec(),
+                35 => b"\"ok\":1}".to_vec(),
+                70 => b"\"ok\":2}".to_vec(),
+                _ => format!("bad_{i}").into_bytes(),
+            })
+            .collect();
+        let eos_id = 74u32;
+        token_bytes.push(b"<eos>".to_vec());
+        let vocab_len = token_bytes.len();
+        let logits_len = vocab_len + 7;
+
+        let schema = r#"{"type":"object","properties":{"ok":{"type":"integer"}},"required":["ok"],"additionalProperties":false}"#;
+        let scope = crate::ProcessorAllocationScope::standalone(8 * 1024 * 1024);
+
+        let build_pair = || {
+            let direct = LlguidanceConstraint::from_token_bytes(
+                GrammarConstraintKind::JsonSchema,
+                schema,
+                token_bytes.clone(),
+                &[eos_id],
+                "",
+                &scope,
+                64,
+            )
+            .unwrap();
+            let reference = LlguidanceConstraint::from_token_bytes(
+                GrammarConstraintKind::JsonSchema,
+                schema,
+                token_bytes.clone(),
+                &[eos_id],
+                "",
+                &scope,
+                64,
+            )
+            .unwrap();
+            (direct, reference)
+        };
+
+        let (mut direct, mut reference) = build_pair();
+        // Exercise both standard mode and completion_only_eos mode across
+        // initial, mid-parse, and stop/accepting states.
+        for completion_only in [false, true] {
+            if completion_only {
+                direct.completion_only_eos = Some(vec![eos_id]);
+                reference.completion_only_eos = Some(vec![eos_id]);
+            }
+            for history in [&[][..], &[0][..], &[0, 35][..]] {
+                let context = ProcessorContext {
+                    generated_tokens: history,
+                    ..Default::default()
+                };
+                let base_logits: Vec<f32> = (0..logits_len)
+                    .map(|i| (i as f32) * 0.25 - 5.0)
+                    .collect();
+
+                let mut direct_logits = base_logits.clone();
+                let mut prep_direct = direct.prepare(&context, &scope).unwrap();
+                assert!(direct.supports_direct_logit_mask());
+                direct
+                    .apply_to_logits(&mut direct_logits, &context, &[eos_id], &mut prep_direct)
+                    .unwrap();
+
+                let texts: Vec<Option<String>> = vec![None; logits_len];
+                let eos_ids = [eos_id];
+                let candidates =
+                    TokenCandidateSource::vocabulary(&texts, &eos_ids, logits_len).unwrap();
+                let mut allowed = vec![false; logits_len];
+                let mut prep_ref = reference.prepare(&context, &scope).unwrap();
+                reference
+                    .allowed_next_tokens(&context, candidates, &mut allowed, &mut prep_ref)
+                    .unwrap();
+                let mut ref_logits = base_logits;
+                for (logit, &ok) in ref_logits.iter_mut().zip(&allowed) {
+                    if !ok {
+                        *logit = f32::NEG_INFINITY;
+                    }
+                }
+                assert_eq!(
+                    direct_logits
+                        .iter()
+                        .map(|x| x.to_bits())
+                        .collect::<Vec<_>>(),
+                    ref_logits.iter().map(|x| x.to_bits()).collect::<Vec<_>>(),
+                    "direct bitmask diverged for completion_only={completion_only} history={history:?}"
+                );
+            }
+        }
+
+        // Standalone ConstraintProcessor must reject mismatched prepared width
+        // on the direct-mask path before mutating logits.
+        let (standalone, _) = build_pair();
+        let processor = ConstraintProcessor::new(
+            Box::new(standalone),
+            vec![None; logits_len],
+            vec![eos_id],
+        );
+        let ctx = ProcessorContext::default();
+        let mut ws = processor.prepare(logits_len, &ctx, &scope).unwrap();
+        let mut wrong_width = vec![1.5f32; logits_len - 1];
+        let err = processor
+            .process(&mut wrong_width, &ctx, &mut ws)
+            .expect_err("mismatched prepared logits width must fail");
+        assert!(err.to_string().contains("prepared for"), "{err:#}");
+        assert_eq!(wrong_width, vec![1.5f32; logits_len - 1]);
     }
 
     #[derive(Debug, thiserror::Error)]

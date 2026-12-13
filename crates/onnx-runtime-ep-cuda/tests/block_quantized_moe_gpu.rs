@@ -548,6 +548,7 @@ fn prepare_gpu_kernel(
                     dtype: input.dtype,
                     shape: &input.shape,
                     bytes: &input.bytes,
+                    immutable_owner: None,
                 }
             })
         })
@@ -2072,6 +2073,7 @@ mod route_telemetry_impl {
                         dtype: input.dtype,
                         shape: &input.shape,
                         bytes: &input.bytes,
+                        immutable_owner: None,
                     }
                 })
             })
