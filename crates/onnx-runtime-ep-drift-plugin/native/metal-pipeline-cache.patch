@@ -493,3 +493,119 @@
      if (absl::c_any_of(nodes_[i].optional_tag,
                         [&](int t) { return !enabled_tags_.contains(t); })) {
        continue;
+--- a/ml_drift/metal/common.mm
++++ b/ml_drift/metal/common.mm
+@@ -18,7 +18,10 @@
+ #import <Metal/Metal.h>
+ 
+ #include <Availability.h>
++#include <cstdlib>
+ #include <map>
++#include <mutex>
++#include <unordered_map>
+ #include <string>
+ #include <utility>
+ #include <vector>
+@@ -144,7 +147,25 @@
+   }
+   [options setPreprocessorMacros:macros_dict];
+   NSError* error = nil;
+-  NSString* code_ns = [NSString stringWithCString:code.c_str()
++  std::string patched_code;
++  const std::string* effective_code = &code;
++  if (code.find("mpp::tensor_ops") != std::string::npos &&
++      code.find("MetalPerformancePrimitives") == std::string::npos) {
++    patched_code = code;
++    const std::string anchor = "#include <metal_stdlib>\n";
++    const std::string tensor_inc =
++        "#include <metal_stdlib>\n"
++        "#include <metal_tensor>\n"
++        "#include <MetalPerformancePrimitives/MetalPerformancePrimitives.h>\n";
++    const size_t pos = patched_code.find(anchor);
++    if (pos != std::string::npos) {
++      patched_code.replace(pos, anchor.size(), tensor_inc);
++    } else {
++      patched_code = tensor_inc + patched_code;
++    }
++    effective_code = &patched_code;
++  }
++  NSString* code_ns = [NSString stringWithCString:effective_code->c_str()
+                                          encoding:[NSString defaultCStringEncoding]];
+   id<MTLLibrary> library = [device newLibraryWithSource:code_ns options:options error:&error];
+   if (!library) {
+@@ -166,14 +187,9 @@
+ }  // namespace
+ 
+ MetalLanguageVersion ToMetalLanguageVersion(MTLLanguageVersion version) {
+-#if __MAC_OS_X_VERSION_MAX_ALLOWED >= 260000 || __IPHONE_OS_VERSION_MAX_ALLOWED >= 260000 || \
+-    __TV_OS_VERSION_MAX_ALLOWED >= 260000
+-  if (@available(macOS 26.0, iOS 26.0, tvOS 26.0, *)) {
+-    if (version == MTLLanguageVersion4_0) {
+-      return MetalLanguageVersion::kMetal4_0;
+-    }
+-  }
+-#endif
++  if (static_cast<NSUInteger>(version) == (4u << 16)) {
++    return MetalLanguageVersion::kMetal4_0;
++  }
+   if (@available(macOS 15.0, iOS 18.0, tvOS 18.0, *)) {
+     if (version == MTLLanguageVersion3_2) {
+       return MetalLanguageVersion::kMetal3_2;
+@@ -268,6 +284,57 @@
+     }
+   }
+ #endif
++  if (std::getenv("NXRT_DRIFT_METAL_DISABLE_TENSOR") == nullptr &&
++      static_cast<NSUInteger>(max_supported_version) < (4u << 16)) {
++    static std::mutex probe_mutex;
++    static std::unordered_map<uint64_t, bool> probe_cache;
++    const uint64_t dev_id = device.registryID;
++    bool supports_m4 = false;
++    bool found = false;
++    {
++      std::lock_guard<std::mutex> lock(probe_mutex);
++      auto it = probe_cache.find(dev_id);
++      if (it != probe_cache.end()) {
++        supports_m4 = it->second;
++        found = true;
++      }
++    }
++    if (!found) {
++      @autoreleasepool {
++        NSString* probe_src =
++            @"#include <metal_stdlib>\n"
++            @"#include <metal_tensor>\n"
++            @"#include <MetalPerformancePrimitives/MetalPerformancePrimitives.h>\n"
++            @"using namespace metal;\n"
++            @"using namespace mpp::tensor_ops;\n"
++            @"kernel void nxrt_m4_probe(device float* out [[buffer(0)]]) {\n"
++            @"  threadgroup half sa[256]; threadgroup half sb[256]; threadgroup float sc[256];\n"
++            @"  auto tA = tensor<threadgroup half, dextents<int32_t, 2>, tensor_inline>(sa, dextents<int32_t, 2>(16, 16));\n"
++            @"  auto tB = tensor<threadgroup half, dextents<int32_t, 2>, tensor_inline>(sb, dextents<int32_t, 2>(16, 16));\n"
++            @"  auto tC = tensor<threadgroup float, dextents<int32_t, 2>, tensor_inline>(sc, dextents<int32_t, 2>(16, 16));\n"
++            @"  matmul2d<matmul2d_descriptor(16, 16, 16, false, true, false, matmul2d_descriptor::mode::multiply), execution_simdgroups<4>> mm;\n"
++            @"  auto cT = mm.get_destination_cooperative_tensor<decltype(tA), decltype(tB), float>();\n"
++            @"  mm.run(tA, tB, cT); cT.store(tC); out[0] = sc[0];\n"
++            @"}\n";
++        MTLCompileOptions* opts = [[MTLCompileOptions alloc] init];
++        [opts setLanguageVersion:static_cast<MTLLanguageVersion>(4u << 16)];
++        NSError* err = nil;
++        id<MTLLibrary> lib = [device newLibraryWithSource:probe_src options:opts error:&err];
++        if (lib != nil) {
++          id<MTLFunction> fn = [lib newFunctionWithName:@"nxrt_m4_probe"];
++          if (fn != nil) {
++            id<MTLComputePipelineState> pso = [device newComputePipelineStateWithFunction:fn error:&err];
++            supports_m4 = (pso != nil);
++          }
++        }
++      }
++      std::lock_guard<std::mutex> lock(probe_mutex);
++      probe_cache[dev_id] = supports_m4;
++    }
++    if (supports_m4) {
++      max_supported_version = static_cast<MTLLanguageVersion>(4u << 16);
++    }
++  }
+   return max_supported_version;
+ }
+ 
