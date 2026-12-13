@@ -30,7 +30,7 @@ export ONNX_GENAI_EP="plugin:$PWD/target/release/libonnx_runtime_ep_drift_plugin
 export ONNX_GENAI_ORT_SESSION_OPTIONS='session.disable_cpu_ep_fallback=1'
 ```
 
-Use `PluginExecutionProvider::without_cpu_fallback()` for the same strict
+Use `HostPluginPlacement::Exclusive` in `NativePluginSpec::host` for the same strict
 placement policy in Rust.
 
 ## Verify on Metal

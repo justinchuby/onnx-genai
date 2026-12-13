@@ -7141,6 +7141,7 @@ mod tests {
     #[test]
     #[ignore = "requires NVIDIA CUDA device 0 and a trusted CUDA cdylib; set NXRT_CUDA_PLUGIN_PATH"]
     fn resident_named_growing_governed_cuda_shared_image() -> anyhow::Result<()> {
+        use onnx_runtime_session::{PluginDeviceFactory, PluginDeviceGeometry};
         let path = std::env::var_os("NXRT_CUDA_PLUGIN_PATH").context(
             "set NXRT_CUDA_PLUGIN_PATH to the separately built CUDA-enabled plugin cdylib",
         )?;
@@ -7154,17 +7155,16 @@ mod tests {
         // SAFETY: the runner supplies the trusted CUDA plugin. Its Cast/Concat
         // path checks concrete output geometry and fences work before readback.
         let trusted = unsafe {
-            crate::TrustedDevicePlugin::new(
+            crate::StrictDevicePluginSpec::new(
                 library,
                 None,
-                "cuda_ep".into(),
-                "cuda:0".into(),
+                "cuda_ep",
+                onnx_runtime_ir::DeviceType::Cuda,
                 Default::default(),
-                true,
-            )
-            .with_explicit_device_extents()
-        }
-        .require_governed_factory(memory);
+                PluginDeviceFactory::Governed(memory),
+                PluginDeviceGeometry::Symbolic,
+            )?
+        };
         let directory = tempfile::tempdir()?;
         let mut engine = tiny_native_cold_engine()?;
         engine.native_session = Some(crate::native_decode::resident::load_resident_fixture(

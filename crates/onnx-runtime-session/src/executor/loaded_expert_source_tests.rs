@@ -329,12 +329,16 @@ fn check_loaded_sources(q4: bool) {
     let envelope = Arc::new(ExecutionResources::new(domain, scopes).unwrap());
     let plugin = Arc::new(
         crate::PluginExecutionProvider::new(
-            plugin_path.into(),
-            None,
-            "mlx_loaded_experts",
-            "mlx",
+            crate::NativePluginSpec::host(
+                plugin_path.into(),
+                None,
+                "mlx_loaded_experts",
+                "mlx",
+                Default::default(),
+                crate::HostPluginPlacement::AllowCpuFallback,
+            )
+            .unwrap(),
             host.clone(),
-            Default::default(),
         )
         .unwrap(),
     );

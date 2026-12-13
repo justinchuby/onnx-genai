@@ -31,22 +31,24 @@ platform path list of absolute wheel roots (for example, Python site-packages
 directories). This must be configured before the first probe; it does not
 invalidate already loaded CUDA libraries or modify the process environment.
 
-Rust hosts can opt into device execution with
-`PluginExecutionProvider::new_trusted_device`. The caller must verify the
-plugin's documented stream, completion, and resource-lifetime guarantees.
-This entry point disables CPU fallback and can explicitly allow plugins to
-report hardware when the host supplies no device candidates. The ordinary
-constructor still uses the Host profile.
+Rust hosts configure a cold `NativePluginSpec` and bind it to CPU staging with
+`PluginExecutionProvider::new`. `NativePluginSpec::host` takes an explicit
+`HostPluginPlacement` policy. `StrictDevicePluginSpec::new` requires complete
+Device coverage with no CPU fallback; its unsafe contract includes the plugin's
+stream, completion and resource-lifetime guarantees. A standard Device factory
+explicitly selects platform discovery or plugin enumeration without host
+candidates. The configured Device type describes placement; the registered
+hardware supplies the actual ordinal.
 
 For Native Engine workflows, set `EngineConfig::native_device` to
-`NativeDecodeDevice::TrustedDevicePlugin` with a configuration created by
-`unsafe { TrustedDevicePlugin::new(...) }`. This selects the same strict
+`NativeDecodeDevice::TrustedDevicePlugin` with a `StrictDevicePluginSpec`.
+Workflows require `PluginDeviceGeometry::Static`. This selects the same strict
 Session path for complete, static, stateless components with synchronous Host
 input and output staging. The same opt-in supports buffered named-session
 decoding for one append-only conversation with authored, fixed replacement
 state. The Engine runs one token per invocation, reads back only logits, and
-publishes recurrent owners on the enclosing turn's commit. An additional
-unsafe `with_explicit_device_extents` opt-in supports authored append-growing
+publishes recurrent owners on the enclosing turn's commit.
+`PluginDeviceGeometry::Symbolic` supports authored append-growing
 state with a zero-history seed, distinct symbolic history and successor
 extents, a resolved literal maximum, and static non-growing axes. The Engine
 checks the pending suffix against the maximum before submitting any of it.
@@ -55,7 +57,7 @@ and private Host arenas are outside this profile.
 `NativeDecodeDevice::Plugin` remains the Host profile even when
 `require_full_graph` is set.
 
-For mixed graphs, `PluginExecutionProvider::new_trusted_device_partitions`
+For mixed graphs, `NativePluginSpec::staged_device`
 allows individually closed, static, stateless Device claims with caller-sized
 outputs and Host-staged boundaries. Put it first in `ExecutionProviderOrder`;
 it delegates unclaimed nodes to the native CPU provider passed to the
@@ -95,8 +97,8 @@ without an upload; outputs must still be nonempty. Ordinary Session and Engine
 Device admission is unchanged.
 
 For explicit Native Device configurations, bind a host governor to the selected
-ordinal with `GovernedDeviceMemory::new`, then pass it to
-`require_governed_factory`. The separate `nxrt_ep_create_governed_factory_v1`
+ordinal with `GovernedDeviceMemory::new`, then select
+`PluginDeviceFactory::Governed`. The separate `nxrt_ep_create_governed_factory_v1`
 export receives an opaque Device context and host-owned lease callbacks.
 The plugin enumerates its bound hardware without platform candidates. CUDA
 requires authority-managed VMM in this profile and disables weight offload

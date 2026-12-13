@@ -118,12 +118,16 @@ fn check_dynamic_selection(use_mlx: bool, choice: Choice, direct: bool) {
             let resources = Arc::new(ExecutionResources::new(domain, scopes).unwrap());
             let plugin = Arc::new(
                 crate::PluginExecutionProvider::new(
-                    path.into(),
-                    None,
-                    "mlx_dynamic_experts",
-                    "mlx",
+                    crate::NativePluginSpec::host(
+                        path.into(),
+                        None,
+                        "mlx_dynamic_experts",
+                        "mlx",
+                        Default::default(),
+                        crate::HostPluginPlacement::AllowCpuFallback,
+                    )
+                    .unwrap(),
                     host.clone(),
-                    Default::default(),
                 )
                 .unwrap(),
             );

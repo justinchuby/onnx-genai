@@ -716,15 +716,18 @@ fn hardware_session(
     let name = std::env::var("NXRT_HYBRID_MOE_TEST_PROVIDER").unwrap_or_else(|_| "ml_drift".into());
     let plugin = Arc::new(
         crate::PluginExecutionProvider::new(
-            path,
-            None,
-            &name,
-            &device,
+            crate::NativePluginSpec::host(
+                path,
+                None,
+                &name,
+                &device,
+                Default::default(),
+                crate::HostPluginPlacement::Exclusive,
+            )
+            .unwrap(),
             host.clone(),
-            Default::default(),
         )
-        .unwrap()
-        .without_cpu_fallback(),
+        .unwrap(),
     );
     let observation = Arc::new(Observation::default());
     let target = Arc::new(Target {

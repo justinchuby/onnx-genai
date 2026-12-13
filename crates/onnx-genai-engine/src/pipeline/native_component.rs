@@ -1145,7 +1145,7 @@ fn native_device_label(device: &NativeDecodeDevice) -> String {
             format!("native-plugin:{provider_name}")
         }
         NativeDecodeDevice::TrustedDevicePlugin(plugin) => {
-            format!("native-plugin:{}", plugin.provider_name())
+            format!("native-plugin:{}", plugin.spec().provider_name())
         }
         NativeDecodeDevice::HybridExperts {
             provider_name,
@@ -1172,6 +1172,12 @@ fn load_native_component(
     >,
     limits: &onnx_runtime_loader::OnnxLoadLimits,
 ) -> anyhow::Result<NativeComponent> {
+    if let NativeDecodeDevice::TrustedDevicePlugin(plugin) = device {
+        anyhow::ensure!(
+            !plugin.spec().profile().uses_symbolic_geometry(),
+            "trusted Device workflow component '{component}' requires Strict Device with Static geometry; use symbolic geometry only for an authored buffered decoder"
+        );
+    }
     let governed_host = cpu_resources.buffer_memory().is_some();
     let host = Arc::new(
         onnx_runtime_ep_cpu::CpuExecutionProvider::initialized_with_resources(cpu_resources)
@@ -1267,7 +1273,11 @@ fn load_native_component(
             );
         }
         NativeDecodeDevice::TrustedDevicePlugin(plugin) => {
-            let ep = plugin.execution_provider(Arc::clone(&cpu)).with_context(|| {
+            let ep = onnx_runtime_session::PluginExecutionProvider::new(
+                plugin.clone(),
+                Arc::clone(&cpu),
+            )
+            .with_context(|| {
                 format!("initialize the trusted Device plugin for component '{component}'")
             })?;
             builder = builder

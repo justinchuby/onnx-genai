@@ -345,10 +345,14 @@ pub(crate) fn fixture_decoder(
     governor: &crate::EngineResourceGovernor,
     growing: bool,
 ) -> anyhow::Result<(tempfile::TempDir, NativeDecodeSession)> {
+    use onnx_runtime_session::{
+        PluginDeviceEnumeration, PluginDeviceFactory, PluginDeviceGeometry,
+    };
     let (directory, library) = tests::fixture_library()?;
     // SAFETY: the fixture finishes transfer and compute before each stream is released.
+    // The growing fixture validates concrete output geometry before writing.
     let trusted = unsafe {
-        crate::TrustedDevicePlugin::new(
+        crate::StrictDevicePluginSpec::new(
             library,
             Some(
                 if growing {
@@ -358,17 +362,16 @@ pub(crate) fn fixture_decoder(
                 }
                 .into(),
             ),
-            "fixture".into(),
-            "custom:42".into(),
+            "fixture",
+            onnx_runtime_ir::DeviceType::Custom(42),
             Default::default(),
-            true,
-        )
-    };
-    // SAFETY: the growing fixture validates concrete output geometry before writing.
-    let trusted = if growing {
-        unsafe { trusted.with_explicit_device_extents() }
-    } else {
-        trusted
+            PluginDeviceFactory::Standard(PluginDeviceEnumeration::Plugin),
+            if growing {
+                PluginDeviceGeometry::Symbolic
+            } else {
+                PluginDeviceGeometry::Static
+            },
+        )?
     };
     let decoder = load_resident_fixture(governor, directory.path(), growing, trusted)?;
     Ok((directory, decoder))
@@ -379,7 +382,7 @@ pub(crate) fn load_resident_fixture(
     governor: &crate::EngineResourceGovernor,
     directory: &std::path::Path,
     growing: bool,
-    trusted: crate::TrustedDevicePlugin,
+    trusted: crate::StrictDevicePluginSpec,
 ) -> anyhow::Result<NativeDecodeSession> {
     use onnx_genai_metadata::{
         BatchLayout, DecoderAbi, DecoderStateGroup, DecoderStateInitializer,
@@ -534,6 +537,9 @@ mod tests {
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     #[test]
     fn resident_plugin_handoff_abort_and_commit() -> anyhow::Result<()> {
+        use onnx_runtime_session::{
+            PluginDeviceEnumeration, PluginDeviceFactory, PluginDeviceGeometry,
+        };
         let (directory, library) = fixture_library()?;
         let cpu = Arc::new(
             onnx_runtime_ep_cpu::CpuExecutionProvider::initialized_with_resources(
@@ -541,17 +547,18 @@ mod tests {
             )?,
         );
         // SAFETY: the fixture finishes transfer and compute before each stream is released.
-        let provider = Arc::new(unsafe {
-            PluginExecutionProvider::new_trusted_device(
+        let spec = unsafe {
+            crate::StrictDevicePluginSpec::new(
                 library,
                 Some("resident-mixed".into()),
                 "fixture",
-                "custom:42",
-                cpu,
+                onnx_runtime_ir::DeviceType::Custom(42),
                 Default::default(),
-                true,
+                PluginDeviceFactory::Standard(PluginDeviceEnumeration::Plugin),
+                PluginDeviceGeometry::Static,
             )?
-        });
+        };
+        let provider = Arc::new(PluginExecutionProvider::new(spec, cpu)?);
         let model = directory.path().join("decoder.onnx.textproto");
         std::fs::write(
             &model,

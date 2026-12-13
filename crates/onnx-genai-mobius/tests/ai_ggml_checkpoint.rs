@@ -71,12 +71,16 @@ fn compare_fused_experts(checkpoint_env: &str, reference_env: &str, selections: 
         quantized_grouped::PACKED_SWIGLU_OP,
     ] {
         let provider = PluginExecutionProvider::new(
-            plugin.clone(),
-            Some("ml_drift:metal".into()),
-            "ml_drift",
-            "metal",
+            onnx_runtime_session::NativePluginSpec::host(
+                plugin.clone(),
+                Some("ml_drift:metal".into()),
+                "ml_drift",
+                "metal",
+                Default::default(),
+                onnx_runtime_session::HostPluginPlacement::AllowCpuFallback,
+            )
+            .unwrap(),
             Arc::new(CpuExecutionProvider::new().unwrap()),
-            Default::default(),
         )
         .unwrap();
         let grouped = if fusion == quantized_grouped::PACKED_EXPERT_MLP_OP {

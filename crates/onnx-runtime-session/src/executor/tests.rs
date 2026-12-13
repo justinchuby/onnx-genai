@@ -16258,12 +16258,16 @@ fn check_qlinear_prepared_graph_peak(plugin_fallback: bool) {
     let provider = if plugin_fallback {
         Arc::new(
             crate::PluginExecutionProvider::new(
-                "unused-plugin-library".into(),
-                None,
-                "test-plugin",
-                "cpu",
+                crate::NativePluginSpec::host(
+                    "unused-plugin-library".into(),
+                    None,
+                    "test-plugin",
+                    "cpu",
+                    Default::default(),
+                    crate::HostPluginPlacement::AllowCpuFallback,
+                )
+                .unwrap(),
                 cpu.clone(),
-                Default::default(),
             )
             .unwrap(),
         ) as Arc<dyn ExecutionProvider>

@@ -2224,17 +2224,17 @@ fn compact_driver_checks_mlx_token_decoder_inventory() -> anyhow::Result<()> {
         .into_iter()
         .map(|class| factory.prepare_scope(&funding, class, CapacityRange::exact(8 << 20)))
         .collect::<Result<Vec<_>, _>>()?;
-        let plugin = Arc::new(
-            PluginExecutionProvider::new(
+        let plugin = Arc::new(PluginExecutionProvider::new(
+            onnx_runtime_session::NativePluginSpec::host(
                 path.clone(),
                 None,
                 "mlx_token_decoder_fixture",
                 "mlx",
-                cpu,
                 Default::default(),
-            )?
-            .without_cpu_fallback(),
-        );
+                onnx_runtime_session::HostPluginPlacement::Exclusive,
+            )?,
+            cpu,
+        )?);
         let session = InferenceSession::builder()
             .model(&model)
             .execution_provider(plugin)

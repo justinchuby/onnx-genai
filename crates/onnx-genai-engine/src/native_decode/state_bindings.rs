@@ -1166,17 +1166,17 @@ pub(super) mod fixed_slot_tests {
         );
 
         let cpu = Arc::new(onnx_runtime_ep_cpu::CpuExecutionProvider::new()?);
-        let plugin = Arc::new(
-            onnx_runtime_session::PluginExecutionProvider::new(
+        let plugin = Arc::new(onnx_runtime_session::PluginExecutionProvider::new(
+            onnx_runtime_session::NativePluginSpec::host(
                 library,
                 None,
                 "HostAliasFailureFixture",
                 "cpu",
-                cpu,
                 Default::default(),
-            )?
-            .without_cpu_fallback(),
-        );
+                onnx_runtime_session::HostPluginPlacement::Exclusive,
+            )?,
+            cpu,
+        )?);
         Ok((directory, plugin))
     }
 

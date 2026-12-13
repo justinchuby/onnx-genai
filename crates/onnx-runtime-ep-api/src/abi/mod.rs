@@ -33,12 +33,17 @@ pub mod input_backing;
 mod memory_info;
 pub mod model_function;
 pub mod native_arena;
+mod native_spec;
 mod output_allocation;
 pub mod resources;
 mod runtime;
 mod semantic_state;
 mod session_options;
 pub use governed::{ForeignDeviceGovernor, GovernedDeviceMemory, GovernedDeviceV1};
+pub use native_spec::{
+    HostPluginPlacement, NativePluginProfile, NativePluginSpec, PluginDeviceEnumeration,
+    PluginDeviceFactory, PluginDeviceGeometry, StrictDevicePluginSpec,
+};
 pub use session_options::PluginSessionOptions;
 pub use session_options::STAGED_DEVICE_PARTITIONS;
 

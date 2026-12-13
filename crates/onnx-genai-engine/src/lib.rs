@@ -168,7 +168,7 @@ pub use native_decode::{
 };
 pub use native_decode_device::{
     NativeDecodeDevice, NativePluginHostArenaCapacities, NativePluginHostResources,
-    TrustedDevicePlugin,
+    StrictDevicePluginSpec,
 };
 pub use onnx_genai_kv::{
     Applicability, CachePriority, KvDType, KvNotApplicable, KvTelemetry, KvTelemetrySnapshot,

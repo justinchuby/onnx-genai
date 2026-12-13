@@ -1144,12 +1144,16 @@ fn mlx_tensor_body_executes_runtime_experts_without_cpu_fallback() {
         .expect("set NXRT_MLX_PLUGIN_PATH to the real MLX plugin library");
     let host = provider(Arc::new(WeightStore::new()));
     let ep = crate::PluginExecutionProvider::new(
-        path.into(),
-        None,
-        "mlx_test",
-        "mlx",
+        crate::NativePluginSpec::host(
+            path.into(),
+            None,
+            "mlx_test",
+            "mlx",
+            Default::default(),
+            crate::HostPluginPlacement::AllowCpuFallback,
+        )
+        .unwrap(),
         host.clone(),
-        Default::default(),
     )
     .unwrap();
     let mut graph = Graph::new();
@@ -1410,19 +1414,22 @@ fn mlx_plugin_rejects_invalid_cold_configuration() {
         Arc::new(CpuExecutionProvider::initialized_with_resources(Default::default()).unwrap());
     for strict in [false, true] {
         let ep = crate::PluginExecutionProvider::new(
-            path.clone().into(),
-            None,
-            "mlx",
-            "mlx",
+            crate::NativePluginSpec::host(
+                path.clone().into(),
+                None,
+                "mlx",
+                "mlx",
+                options.clone(),
+                if strict {
+                    crate::HostPluginPlacement::Exclusive
+                } else {
+                    crate::HostPluginPlacement::AllowCpuFallback
+                },
+            )
+            .unwrap(),
             cpu.clone(),
-            options.clone(),
         )
         .unwrap();
-        let ep = if strict {
-            ep.without_cpu_fallback()
-        } else {
-            ep
-        };
         let error = crate::InferenceSession::builder()
             .model_graph(graph.clone(), Arc::new(WeightStore::new()))
             .execution_provider(Arc::new(ep))
@@ -1437,15 +1444,18 @@ fn mlx_plugin_rejects_invalid_cold_configuration() {
         );
     }
     let ep = crate::PluginExecutionProvider::new(
-        path.into(),
-        None,
-        "mlx",
-        "mlx",
+        crate::NativePluginSpec::host(
+            path.into(),
+            None,
+            "mlx",
+            "mlx",
+            Default::default(),
+            crate::HostPluginPlacement::Exclusive,
+        )
+        .unwrap(),
         cpu,
-        Default::default(),
     )
-    .unwrap()
-    .without_cpu_fallback();
+    .unwrap();
     let mut healthy = crate::InferenceSession::builder()
         .model_graph(graph, Arc::new(WeightStore::new()))
         .execution_provider(Arc::new(ep))
@@ -1593,15 +1603,18 @@ fn check_whole_packed_moe(
     };
     let ep = Arc::new(
         crate::PluginExecutionProvider::new(
-            path.into(),
-            None,
-            "mlx_whole_moe",
-            "mlx",
+            crate::NativePluginSpec::host(
+                path.into(),
+                None,
+                "mlx_whole_moe",
+                "mlx",
+                session_options,
+                crate::HostPluginPlacement::Exclusive,
+            )
+            .unwrap(),
             host,
-            session_options,
         )
-        .unwrap()
-        .without_cpu_fallback(),
+        .unwrap(),
     );
     let mut reference =
         crate::InferenceSession::from_graph(unfused_reference(&reference_graph, fixture.banks))

@@ -949,6 +949,10 @@ mod factory_release_tests {
     #[cfg(any(target_os = "macos", target_os = "linux"))]
     #[cfg_attr(miri, ignore = "requires the OS dynamic loader and a C compiler")]
     fn governed_factory_is_explicit_and_never_uses_the_legacy_export() {
+        use super::super::{
+            PluginDeviceFactory, PluginDeviceGeometry, PluginLibrary, StrictDevicePluginSpec,
+        };
+        use onnx_runtime_ir::DeviceType;
         use onnx_runtime_memory_api::{DeviceKey, Tier};
         use onnx_runtime_memory_governor::{LeaseLedger, LedgerGovernor};
         let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
@@ -992,21 +996,35 @@ mod factory_release_tests {
             let weak = Arc::downgrade(&governor);
             assert!(super::super::GovernedDeviceMemory::new(8, governor.clone()).is_err());
             let memory = super::super::GovernedDeviceMemory::new(7, governor).unwrap();
-            let requested = legacy.require_governed_factory(memory);
+            let requested = legacy.require_governed_factory(memory.clone());
             assert!(error(&requested).contains("requires the trusted Native Device profile"));
-            let device = unsafe { requested.with_device_execution() };
-            let options = |roots: &str| {
-                super::super::PluginSessionOptions::new([(
+            drop(requested);
+            let open = |roots: &str, memory| {
+                let options = super::super::PluginSessionOptions::new([(
                     "nxrt.pre_factory.fixture.roots".into(),
                     roots.into(),
                 )])
-                .unwrap()
+                .unwrap();
+                // SAFETY: the fixture is built above and rejects execution.
+                let spec = unsafe {
+                    StrictDevicePluginSpec::new(
+                        path.clone(),
+                        Some("fixture".into()),
+                        "fixture",
+                        DeviceType::Custom(0),
+                        options,
+                        PluginDeviceFactory::Governed(memory),
+                        PluginDeviceGeometry::Static,
+                    )
+                }
+                .unwrap();
+                unsafe { PluginLibrary::open_native(spec.spec()) }.unwrap()
             };
             if hook {
-                let invalid = device.clone().with_session_config(options("/wrong"));
+                let invalid = open("/wrong", memory.clone());
                 assert!(error(&invalid).contains("plugin rejected pre-factory options"));
             }
-            let device = device.with_session_config(options("/wheel-b:/wheel-a"));
+            let device = open("/wheel-b:/wheel-a", memory);
             let message = error(&device);
             assert!(
                 message.contains(if hook {
