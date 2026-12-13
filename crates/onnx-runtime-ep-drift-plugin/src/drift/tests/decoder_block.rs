@@ -9170,6 +9170,88 @@ fn metal_v5_q8_prefill_gemm_matches_reference() -> anyhow::Result<()> {
 
 #[test]
 #[ignore = "requires a built Drift v5 Metal backend"]
+fn metal_v5_half_prefill_gemm_matches_reference() -> anyhow::Result<()> {
+    use onnx_runtime_ir::{
+        Attribute, DataType, Node, NodeId, RUNTIME_DOMAIN, packed_matmul::HALF_OP, static_shape,
+    };
+
+    let device = metal_device()?;
+    let depth = 128usize;
+
+    for dtype in [DataType::BFloat16, DataType::Float16] {
+        // Exercise both simdgroup_64x32 (rows=70, cols=40: tail rows & cols)
+        // and narrow prefill (rows=11, cols=1 and cols=5).
+        for (rows, cols) in [(70usize, 40usize), (11usize, 1usize), (11usize, 5usize)] {
+            let mut weights_bytes = Vec::with_capacity(cols * depth * 2);
+            let mut weights_f32 = vec![0.0f32; cols * depth];
+            for c in 0..cols {
+                for k in 0..depth {
+                    let raw = (((c * 17 + k * 13) % 23) as f32 - 11.0) * 0.05;
+                    let (bits, exact) = if dtype == DataType::BFloat16 {
+                        let b = half::bf16::from_f32(raw);
+                        (b.to_bits(), b.to_f32())
+                    } else {
+                        let h = half::f16::from_f32(raw);
+                        (h.to_bits(), h.to_f32())
+                    };
+                    weights_bytes.extend_from_slice(&bits.to_le_bytes());
+                    weights_f32[c * depth + k] = exact;
+                }
+            }
+            let mut bw = device.allocate(weights_bytes.len(), true)?;
+            bw.host_bytes()?.copy_from_slice(&weights_bytes);
+
+            let mut graph = ir();
+            graph.opset_imports.insert(RUNTIME_DOMAIN.into(), 1);
+            let x_id = graph.create_value(DataType::Float32, static_shape([1, rows, depth]));
+            let w_id = graph.create_value(dtype, static_shape([cols, depth]));
+            let y_id = graph.create_value(DataType::Float32, static_shape([1, rows, cols]));
+            graph.add_input(x_id);
+            graph.add_input(w_id);
+            graph.add_output(y_id);
+            let mut node = Node::new(NodeId(0), HALF_OP, vec![Some(x_id), Some(w_id)], vec![y_id]);
+            node.domain = RUNTIME_DOMAIN.into();
+            node.version = Some(1);
+            node.attributes.insert(
+                "shape".into(),
+                Attribute::Ints(vec![cols as i64, depth as i64]),
+            );
+            node.attributes
+                .insert("weight_dtype".into(), Attribute::Int(dtype as i64));
+            graph.insert_node(node);
+
+            let executable = crate::drift::graph::compile(&device, &graph)?;
+            let vx: Vec<f32> = (0..rows * depth)
+                .map(|i| (((i * 29 + 3) % 19) as f32 - 9.0) * 0.1)
+                .collect();
+            let mut expected = vec![0.0f32; rows * cols];
+            for r in 0..rows {
+                for c in 0..cols {
+                    let mut acc = 0.0f32;
+                    for k in 0..depth {
+                        acc += vx[r * depth + k] * weights_f32[c * depth + k];
+                    }
+                    expected[r * cols + c] = acc;
+                }
+            }
+            let bx = shared(&device, &vx)?;
+            let mut by = device.allocate(rows * cols * 4, true)?;
+            device.execute(&[Dispatch {
+                executable: &executable,
+                inputs: &[bx.span(0..vx.len() * 4)?, bw.span(0..weights_bytes.len())?],
+                outputs: &[by.span(0..rows * cols * 4)?],
+            }])?;
+            assert!(
+                max_abs_difference(by.host_bytes()?, &expected) < 1e-4,
+                "half prefill GEMM mismatch for dtype={dtype:?} rows={rows} cols={cols}"
+            );
+        }
+    }
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires a built Drift v5 Metal backend"]
 fn metal_v5_linear_attention_prefill_tiled_matches_reference() -> anyhow::Result<()> {
     use onnx_runtime_ir::{Attribute, DataType, Node, NodeId, static_shape};
 
@@ -9396,7 +9478,7 @@ fn metal_v5_q4k_grouped_prefill_matches_single_token_decode() -> anyhow::Result<
 
     let _ = metal_device()?;
     let (tokens, groups, selections, k, inter, width) =
-        (40usize, 8usize, 2usize, 256usize, 256usize, 64usize);
+        (40usize, 8usize, 2usize, 256usize, 256usize, 72usize);
 
     let make_q4k_bank = |n_experts: usize, rows: usize, cols: usize, seed: usize| {
         let blocks_per_row = cols / 256;
