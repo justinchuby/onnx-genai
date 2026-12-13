@@ -2543,18 +2543,19 @@ fn build_identity_capture_fixture() -> (Executor, Vec<KernelKey>, FastMap<ValueI
         .plan
         .iter()
         .enumerate()
-        .map(|(pi, plan)| KernelKey {
-            node: plan.node_id.0,
-            shape_facts: executor.kernel_shape_facts[pi],
-            shapes: plan
-                .inputs
-                .iter()
-                .map(|input| {
-                    input
-                        .map(|value| resolved[&value].clone())
-                        .unwrap_or_default()
-                })
-                .collect(),
+        .map(|(pi, plan)| {
+            KernelKey::new(
+                plan.node_id.0,
+                plan.inputs
+                    .iter()
+                    .map(|input| {
+                        input
+                            .map(|value| resolved[&value].clone())
+                            .unwrap_or_default()
+                    })
+                    .collect(),
+                executor.kernel_shape_facts[pi],
+            )
         })
         .collect::<Vec<_>>();
     (executor, keys, resolved)
@@ -2798,11 +2799,11 @@ fn ep_structural_plan_plus_executor_kernel_checks_matches_legacy_declines() {
                 "data-dependent input shape was unresolved before capture",
             ));
         };
-        let key = KernelKey {
-            node: plan.node_id.0,
-            shape_facts: executor.kernel_shape_facts[pi],
-            shapes: input_shapes,
-        };
+        let key = KernelKey::new(
+            plan.node_id.0,
+            input_shapes,
+            executor.kernel_shape_facts[pi],
+        );
         let Some(kernel) = executor.cache.entries.get(&key) else {
             return Some(CaptureDecline::node(
                 plan.node_id,
@@ -2860,18 +2861,19 @@ fn ep_structural_plan_plus_executor_kernel_checks_matches_legacy_declines() {
         .plan
         .iter()
         .enumerate()
-        .map(|(pi, plan)| KernelKey {
-            node: plan.node_id.0,
-            shape_facts: executor.kernel_shape_facts[pi],
-            shapes: plan
-                .inputs
-                .iter()
-                .map(|input| {
-                    input
-                        .map(|value| resolved[&value].clone())
-                        .unwrap_or_default()
-                })
-                .collect(),
+        .map(|(pi, plan)| {
+            KernelKey::new(
+                plan.node_id.0,
+                plan.inputs
+                    .iter()
+                    .map(|input| {
+                        input
+                            .map(|value| resolved[&value].clone())
+                            .unwrap_or_default()
+                    })
+                    .collect(),
+                executor.kernel_shape_facts[pi],
+            )
         })
         .collect::<Vec<_>>();
 
@@ -21186,16 +21188,8 @@ fn capacity_pinning_changes_shape_facts_without_changing_concrete_shapes() {
     assert_eq!(after.evolution, ShapeEvolution::Stable);
     assert!(after.capture_eligible);
     let shape = vec![vec![1, 1, 16, 8]];
-    let before_key = KernelKey {
-        node: 0,
-        shapes: shape.clone(),
-        shape_facts: before,
-    };
-    let after_key = KernelKey {
-        node: 0,
-        shapes: shape,
-        shape_facts: after,
-    };
+    let before_key = KernelKey::new(0, shape.clone(), before);
+    let after_key = KernelKey::new(0, shape, after);
     assert_ne!(before_key, after_key);
 }
 

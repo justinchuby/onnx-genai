@@ -739,11 +739,7 @@ impl Executor {
                 })
             })
             .collect();
-        let key = KernelKey {
-            node: plan.node_id.0,
-            shapes: input_shapes,
-            shape_facts: self.kernel_shape_facts[pi],
-        };
+        let key = KernelKey::new(plan.node_id.0, input_shapes, self.kernel_shape_facts[pi]);
         let Some(kernel) = self.cache.entries.get(&key) else {
             return Some(CaptureDecline::node(
                 plan.node_id,
@@ -852,11 +848,7 @@ impl Executor {
                         plan.node_id.0
                     ))
                 })?;
-            let key = KernelKey {
-                node: plan.node_id.0,
-                shapes: input_shapes,
-                shape_facts: self.kernel_shape_facts[pi],
-            };
+            let key = KernelKey::new(plan.node_id.0, input_shapes, self.kernel_shape_facts[pi]);
             let kernel = self.cache.entries.get(&key).ok_or_else(|| {
                 SessionError::Internal(format!(
                     "segment kernel node {} was not warmed before capture",

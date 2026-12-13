@@ -878,19 +878,19 @@ impl Executor {
         }
 
         let opset = effective_opset(ctx.graph, node);
-        let compiled = {
+        let compiled: &super::kernel_cache::CachedKernel = {
             let _s = phase_span!("exec_kernel.get_kernel");
-            // Pre-bound fast path: if the binding exists and shapes match, skip
-            // the HashMap-key allocation entirely. This is the hot path during
-            // steady-state decode — shapes are fixed, so every call after warmup
-            // hits here. The binding is populated on miss (below) or at build.
-            let prebound = kernel_bindings[pi]
+            // Single-lookup prebound fast path: check `get_prebound` once and
+            // fall through to `get_or_create` only on a genuine miss/eviction.
+            let hit_ptr: Option<*const super::kernel_cache::CachedKernel> = kernel_bindings[pi]
                 .as_ref()
-                .is_some_and(|binding| cache.has_prebound(binding, input_shapes, shape_facts));
-            if !prebound {
-                // No binding yet (first dispatch of this node for a symbolic
-                // graph), or the shape changed. Compute constants and go through
-                // get_or_create before taking the immutable hot-path borrow.
+                .and_then(|binding| cache.get_prebound(binding, input_shapes, shape_facts))
+                .map(|compiled| compiled as *const super::kernel_cache::CachedKernel);
+            if let Some(ptr) = hit_ptr {
+                // SAFETY: `cache` is not mutated on this branch and remains
+                // pinned for the rest of `exec_kernel_node`.
+                unsafe { &*ptr }
+            } else {
                 let constant_inputs: Vec<bool> = inputs
                     .iter()
                     .map(|input| {
@@ -904,7 +904,7 @@ impl Executor {
                     .collect();
                 let constant_values =
                     resolve_kernel_constant_inputs(ctx.graph, weights, inputs, input_shapes)?;
-                let (_, key) = cache.get_or_create(
+                let (compiled, key) = cache.get_or_create(
                     node_id,
                     node,
                     input_shapes,
@@ -934,16 +934,8 @@ impl Executor {
                     }),
                 )?;
                 kernel_bindings[pi] = Some(key);
+                compiled
             }
-            cache
-                .get_prebound(
-                    kernel_bindings[pi]
-                        .as_ref()
-                        .expect("kernel binding installed before lookup"),
-                    input_shapes,
-                    shape_facts,
-                )
-                .expect("kernel binding resolved immediately before lookup")
         };
         let kernel = compiled.kernel();
         // Preflight cannot compile a node whose inputs become concrete only
@@ -1418,27 +1410,80 @@ impl Executor {
                 && outputs
                     .get(1)
                     .is_some_and(|vid| external.outputs.contains_key(vid));
+            let skip_all_i64 = node.is_default_domain()
+                && matches!(
+                    node.op_type.as_str(),
+                    "Concat"
+                        | "Transpose"
+                        | "Gather"
+                        | "Shape"
+                        | "Where"
+                        | "Cast"
+                        | "Sigmoid"
+                        | "Relu"
+                        | "Neg"
+                        | "Abs"
+                        | "Sqrt"
+                        | "Exp"
+                        | "Log"
+                        | "Tanh"
+                        | "Softplus"
+                        | "Floor"
+                        | "Ceil"
+                        | "Not"
+                        | "Identity"
+                        | "Softmax"
+                        | "Reciprocal"
+                        | "Sin"
+                        | "Cos"
+                        | "Erf"
+                        | "Gelu"
+                        | "Silu"
+                        | "Add"
+                        | "Sub"
+                        | "Mul"
+                        | "Div"
+                        | "Pow"
+                        | "Mod"
+                        | "Equal"
+                        | "Less"
+                        | "LessOrEqual"
+                        | "Greater"
+                        | "GreaterOrEqual"
+                        | "And"
+                        | "Or"
+                        | "Xor"
+                        | "BitwiseAnd"
+                        | "BitwiseOr"
+                        | "BitwiseXor"
+                );
             let skip_data_input0 = node.is_default_domain()
                 && matches!(
                     node.op_type.as_str(),
                     "Reshape" | "Slice" | "Unsqueeze" | "Squeeze" | "Expand" | "Tile"
                 );
-            let input_values: SmallVec<[Option<Vec<i64>>; 6]> = inputs
-                .iter()
-                .enumerate()
-                .map(|(i, v)| {
-                    if gqa_present_capacity_bound || (skip_data_input0 && i == 0) {
-                        return None;
-                    }
-                    v.and_then(|vid| {
-                        if node.is_default_domain() && node.op_type == "Compress" && i == 1 {
-                            self.compress_condition_i64(vid, &input_shapes[i], input_dtypes[i])
-                        } else {
-                            self.shape_input_i64(vid, &input_shapes[i], input_dtypes[i])
+            let input_values: SmallVec<[Option<Vec<i64>>; 6]> = if gqa_present_capacity_bound
+                || skip_all_i64
+            {
+                SmallVec::new()
+            } else {
+                inputs
+                    .iter()
+                    .enumerate()
+                    .map(|(i, v)| {
+                        if skip_data_input0 && i == 0 {
+                            return None;
                         }
+                        v.and_then(|vid| {
+                            if node.is_default_domain() && node.op_type == "Compress" && i == 1 {
+                                self.compress_condition_i64(vid, &input_shapes[i], input_dtypes[i])
+                            } else {
+                                self.shape_input_i64(vid, &input_shapes[i], input_dtypes[i])
+                            }
+                        })
                     })
-                })
-                .collect();
+                    .collect()
+            };
             let input_float_values: SmallVec<[Option<Vec<f64>>; 6]> = inputs
                 .iter()
                 .enumerate()
