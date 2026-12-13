@@ -45,6 +45,10 @@ pub struct DeviceSampleParams {
     pub greedy: bool,
     /// Uniform draw in `[0, 1)` used for the categorical pick when `!greedy`.
     pub rng_value: f32,
+    /// When true, apply `TopK -> TopP -> MinP -> Temperature` (`llama.cpp` /
+    /// `SamplerSequence::DEFAULT` order); when false, apply
+    /// `Temperature -> TopK -> TopP -> MinP`.
+    pub temperature_last: bool,
 }
 
 impl DeviceSampleParams {
@@ -57,6 +61,7 @@ impl DeviceSampleParams {
             min_p: 0.0,
             greedy: true,
             rng_value: 0.0,
+            temperature_last: false,
         }
     }
 }

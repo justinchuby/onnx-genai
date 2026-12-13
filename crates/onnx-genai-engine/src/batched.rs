@@ -1279,6 +1279,10 @@ impl<'a> ContinuousBatchManager<'a> {
                     // so the seeded token stream is identical whether the row is
                     // routed to the device or the host.
                     rng_value: preview_rng.value_for(&row.options),
+                    temperature_last: crate::processors::device_portable_temperature_last(
+                        &row.chain,
+                    )
+                    .unwrap_or(false),
                 };
                 let token = device_sample_row(logits, buf_index, &params)?;
                 row.state.rng = preview_rng;

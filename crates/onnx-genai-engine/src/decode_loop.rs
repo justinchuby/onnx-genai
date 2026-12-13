@@ -401,6 +401,8 @@ fn forward_step_inner<B: DecodeLoopBackend + ?Sized>(
                 min_p: options.min_p,
                 greedy: false,
                 rng_value: preview_rng.value_for(options),
+                temperature_last: crate::processors::device_portable_temperature_last(chain)
+                    .unwrap_or(false),
             }
         });
     if let Some(params) = sampled_params.as_ref() {

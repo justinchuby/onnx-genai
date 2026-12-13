@@ -9919,57 +9919,79 @@ fn metal_v5_sample_logits_greedy_and_topk_topp_matches_cpu() -> anyhow::Result<(
     };
 
     // 1. Greedy argmax + tie-break (lowest index 12_345 wins).
-    let (tok, nf) = run(sample_logits::encode_params(0.0, 0, 1.0, 0.0, true, 0.5))?;
+    let (tok, nf) = run(sample_logits::encode_params(
+        0.0, 0, 1.0, 0.0, true, 0.5, false,
+    ))?;
     assert_eq!((tok, nf), (12_345, 0), "greedy argmax mismatch");
 
-    // 2. Stochastic Temperature=0.7, TopK=40, TopP=0.95, MinP=0.05 across multiple RNG values.
+    // 2. Stochastic Temperature=0.7, TopK=40, TopP=0.95, MinP=0.05 across multiple RNG values
+    //    for both TemperatureFirst and llama.cpp default (TemperatureLast) orders.
     let (temp, top_k, top_p, min_p) = (0.7_f32, 40usize, 0.95_f32, 0.05_f32);
     let mut order: Vec<usize> = (0..vocab).collect();
     order.sort_by(|&a, &b| logits[b].total_cmp(&logits[a]).then_with(|| a.cmp(&b)));
-    let top: Vec<(usize, f32)> = order[..top_k]
-        .iter()
-        .map(|&i| (i, logits[i] / temp))
-        .collect();
-    let max_v = top[0].1;
-    let w: Vec<f32> = top.iter().map(|&(_, v)| (v - max_v).exp()).collect();
-    let sum_w: f32 = w.iter().sum();
-    let mut p_count = top.len();
-    let mut cum = 0.0_f32;
-    for (i, &wi) in w.iter().enumerate() {
-        cum += wi / sum_w;
-        if cum >= top_p {
-            p_count = i + 1;
-            break;
-        }
-    }
-    let mut surv: Vec<(usize, f32)> = top[..p_count]
-        .iter()
-        .zip(&w[..p_count])
-        .enumerate()
-        .filter(|&(i, (_, &wi))| wi >= min_p || i == 0)
-        .map(|(_, (&(id, _), &wi))| (id, wi))
-        .collect();
-    surv.sort_by_key(|&(id, _)| id);
-    let final_sum: f32 = surv.iter().map(|&(_, wi)| wi).sum();
-
-    for rng in [0.0_f32, 0.15, 0.45, 0.72, 0.99] {
-        let mut c = 0.0_f32;
-        let mut expected_tok = surv.last().unwrap().0 as i32;
-        for &(id, wi) in &surv {
-            c += wi / final_sum;
-            if rng < c {
-                expected_tok = id as i32;
+    for temp_last in [false, true] {
+        let top: Vec<(usize, f32)> = order[..top_k]
+            .iter()
+            .map(|&i| {
+                (
+                    i,
+                    if temp_last {
+                        logits[i]
+                    } else {
+                        logits[i] / temp
+                    },
+                )
+            })
+            .collect();
+        let max_v = top[0].1;
+        let w: Vec<f32> = top.iter().map(|&(_, v)| (v - max_v).exp()).collect();
+        let sum_w: f32 = w.iter().sum();
+        let mut p_count = top.len();
+        let mut cum = 0.0_f32;
+        for (i, &wi) in w.iter().enumerate() {
+            cum += wi / sum_w;
+            if cum >= top_p {
+                p_count = i + 1;
                 break;
             }
         }
-        let (got_tok, got_nf) = run(sample_logits::encode_params(
-            temp, top_k, top_p, min_p, false, rng,
-        ))?;
-        assert_eq!(
-            (got_tok, got_nf),
-            (expected_tok, 0),
-            "stochastic SampleLogits mismatch at rng={rng}"
-        );
+        let p_sum: f32 = w[..p_count].iter().sum();
+        let min_p_thresh = min_p.min(1.0) * (w[0] / p_sum);
+        let mut surv: Vec<(usize, f32, f32)> = top[..p_count]
+            .iter()
+            .zip(&w[..p_count])
+            .enumerate()
+            .filter(|&(i, (_, &wi))| (wi / p_sum) >= min_p_thresh || i == 0)
+            .map(|(_, (&(id, v), &wi))| (id, v, wi))
+            .collect();
+        if temp_last {
+            let max_s = surv[0].1 / temp;
+            for item in &mut surv {
+                item.2 = (item.1 / temp - max_s).exp();
+            }
+        }
+        surv.sort_by_key(|&(id, _, _)| id);
+        let final_sum: f32 = surv.iter().map(|&(_, _, wi)| wi).sum();
+
+        for rng in [0.0_f32, 0.15, 0.45, 0.72, 0.99] {
+            let mut c = 0.0_f32;
+            let mut expected_tok = surv.last().unwrap().0 as i32;
+            for &(id, _, wi) in &surv {
+                c += wi / final_sum;
+                if rng < c {
+                    expected_tok = id as i32;
+                    break;
+                }
+            }
+            let (got_tok, got_nf) = run(sample_logits::encode_params(
+                temp, top_k, top_p, min_p, false, rng, temp_last,
+            ))?;
+            assert_eq!(
+                (got_tok, got_nf),
+                (expected_tok, 0),
+                "stochastic SampleLogits mismatch at temp_last={temp_last} rng={rng}"
+            );
+        }
     }
 
     // 3. Non-finite detection.
@@ -9977,7 +9999,7 @@ fn metal_v5_sample_logits_greedy_and_topk_topp_matches_cpu() -> anyhow::Result<(
     logits[123_456] = f32::NAN;
     let bl_nan = shared(&device, &logits)?;
     bp.host_bytes()?.copy_from_slice(
-        &sample_logits::encode_params(0.7, 40, 0.95, 0.05, false, 0.5)
+        &sample_logits::encode_params(0.7, 40, 0.95, 0.05, false, 0.5, true)
             .iter()
             .flat_map(|v| v.to_le_bytes())
             .collect::<Vec<_>>(),
