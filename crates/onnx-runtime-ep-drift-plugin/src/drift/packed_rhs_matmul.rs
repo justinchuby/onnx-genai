@@ -29,7 +29,7 @@ impl Match {
         let [1, 1, rhs_depth, keys] = *shape(*rhs)?.as_slice() else {
             return None;
         };
-        if !(1..=16).contains(&queries)
+        if !(1..=16384).contains(&queries)
             || heads == 0
             || keys == 0
             || depth == 0
@@ -260,13 +260,145 @@ pub(super) fn emit(
         return Err(super::invalid("packed broadcast MatMul requires batch one"));
     };
     let keys = output.shape()[3];
+    // Prefill lightning-indexer fast path (`queries >= 16`, `sum_heads`, masked):
+    // tile 16 queries per 128-thread workgroup so each 4-key FP16 slice is
+    // loaded once into 2 KB threadgroup SRAM and reused 16x across queries,
+    // with instant early-exit when all 16 queries are masked out.
+    if queries >= 16
+        && sum_heads
+        && let Some((mask_val, scale)) = mask
+        && depth <= 256
+        && builder.supports_x_workgroup(128)?
+    {
+        let d_slices = depth / 4;
+        let epilogue = if relu {
+            "float val = max(partial, 0.0f);"
+        } else {
+            "float val = partial;"
+        };
+        let source = format!(
+            r#"
+MAIN_FUNCTION($0) {{
+  threadgroup float4 K_sh[4][{d_slices}];
+  threadgroup int tg_any[4];
+  int local = ucl::GetLocalId<0>();
+  int sg = local >> 5;
+  int lane = local & 31;
+  int q_base = ucl::GetGroupId<1>() * 16;
+  int slice = ucl::GetGroupId<2>();
+  int key_base = slice * 4;
+  float neg_inf = ucl::Reinterpret<uint, float>(0xff800000u);
+  int4 vq[4];
+  int any_valid = 0;
+  for (int qi = 0; qi < 4; ++qi) {{
+    int q = q_base + sg * 4 + qi;
+    if (q < {queries}) {{
+      vq[qi] = args.mask.Read(q, 0, slice);
+      any_valid |= (vq[qi].x | vq[qi].y | vq[qi].z | vq[qi].w);
+    }} else {{
+      vq[qi] = int4(0);
+    }}
+  }}
+  if (lane == 0) tg_any[sg] = any_valid;
+  ucl::SyncThreads<WorkGroup, Local>();
+  if ((tg_any[0] | tg_any[1] | tg_any[2] | tg_any[3]) == 0) {{
+    if (lane == 0) {{
+      for (int qi = 0; qi < 4; ++qi) {{
+        int q = q_base + sg * 4 + qi;
+        if (q < {queries}) args.output.Write(float4(neg_inf), q, 0, slice);
+      }}
+    }}
+    return;
+  }}
+  // Cooperatively load the 4 FP16 keys into K_sh[4][d_slices].
+  int total_k = 4 * {d_slices};
+  for (int idx = local; idx < total_k; idx += 128) {{
+    int ki = idx / {d_slices};
+    int ch = idx % {d_slices};
+    int kpos = key_base + ki;
+    if (kpos < {keys}) {{
+      int4 words = args.right.Read(0, 0, kpos * ({depth} / 8) + ch / 2);
+      int2 pair = (ch & 1) == 0 ? words.xy : words.zw;
+      K_sh[ki][ch] = ucl::Convert<float4>(ucl::Reinterpret<int2, half4>(pair));
+    }} else {{
+      K_sh[ki][ch] = float4(0.0f);
+    }}
+  }}
+  ucl::SyncThreads<WorkGroup, Local>();
+  int ki = lane >> 3;
+  int ch0 = lane & 7;
+  int kpos = key_base + ki;
+  for (int qi = 0; qi < 4; ++qi) {{
+    int q = q_base + sg * 4 + qi;
+    if (q >= {queries}) break;
+    int4 valid = vq[qi];
+    if ((valid.x | valid.y | valid.z | valid.w) == 0) {{
+      if (lane == 0) args.output.Write(float4(neg_inf), q, 0, slice);
+      continue;
+    }}
+    bool k_live = (kpos < {keys}) && (valid[ki] != 0);
+    float total_k = 0.0f;
+    for (int h = 0; h < {heads}; ++h) {{
+      float partial = 0.0f;
+      if (k_live) {{
+        for (int ch = ch0; ch < {d_slices}; ch += 8) {{
+          partial += dot(args.left.Read(h, q, ch), K_sh[ki][ch]);
+        }}
+      }}
+      partial += ucl::SubGroupShuffleDown(partial, 4u);
+      partial += ucl::SubGroupShuffleDown(partial, 2u);
+      partial += ucl::SubGroupShuffleDown(partial, 1u);
+      {epilogue}
+      total_k += val;
+    }}
+    float4 total = ucl::Init<float4>(
+        ucl::SubGroupBroadcast(total_k, 0u), ucl::SubGroupBroadcast(total_k, 8u),
+        ucl::SubGroupBroadcast(total_k, 16u), ucl::SubGroupBroadcast(total_k, 24u));
+    if (lane == 0) {{
+      for (int i = 0; i < 4; ++i) {{
+        total[i] = valid[i] != 0 ? total[i] / {scale:.9e}f : neg_inf;
+      }}
+      args.output.Write(total, q, 0, slice);
+    }}
+  }}
+}}
+"#
+        );
+        // SAFETY: validated aligned shapes; each workgroup owns 16 disjoint queries
+        // and 1 4-key slice; K_sh holds 4 * d_slices float4s within 4 KB SRAM.
+        let mut result = unsafe {
+            builder.shader(
+                &source,
+                &[(c"left", left), (c"right", right), (c"mask", mask_val)],
+                &[(c"output", output)],
+                Some([
+                    128,
+                    (queries as u32).div_ceil(16),
+                    (keys as u32).div_ceil(4),
+                ]),
+                Some([128, 1, 1]),
+            )
+        }?;
+        return Ok(result.remove(0));
+    }
+
     let condition = if mask.is_some() {
         format!("key < {keys} && valid[lane / 8] != 0")
     } else {
         format!("key < {keys}")
     };
     let read_mask = if mask.is_some() {
-        "int4 valid = args.mask.Read(query, 0, slice);"
+        if sum_heads {
+            r#"int4 valid = args.mask.Read(query, 0, slice);
+  if ((valid.x | valid.y | valid.z | valid.w) == 0) {
+    if (ucl::GetLocalId<0>() == 0) {
+      args.output.Write(float4(ucl::Reinterpret<uint, float>(0xff800000u)), query, 0, slice);
+    }
+    return;
+  }"#
+        } else {
+            "int4 valid = args.mask.Read(query, 0, slice);"
+        }
     } else {
         ""
     };

@@ -1043,8 +1043,6 @@ fn compile_graph(
     if subgroup && builder.supports_x_workgroup(32)? {
         for node in graph.nodes.values() {
             if let Some(pattern) = super::packed_rhs_matmul::Match::recognize(graph, node) {
-                skipped_views.extend(pattern.views);
-                skipped_views.extend(pattern.relu.map(|(id, _)| id));
                 let sum = pattern.relu.and_then(|(_, activated)| {
                     super::packed_rhs_matmul::private_head_sum(graph, activated)
                 });
@@ -1052,20 +1050,34 @@ fn compile_graph(
                     && let [1, _, heads, _] = tensor(graph, pattern.left)?.shape()
                     && builder.supports_x_workgroup(heads as u32 * 32)?
                 {
-                    skipped_views.insert(sum.0);
-                    Some(sum.1)
+                    Some(sum)
                 } else {
                     None
                 };
-                let masked =
-                    sum.and_then(|output| super::packed_rhs_matmul::masked_scores(graph, output));
+                let masked = sum
+                    .and_then(|(_, output)| super::packed_rhs_matmul::masked_scores(graph, output));
+                let queries = logical_shape(graph, pattern.left)?
+                    .get(1)
+                    .copied()
+                    .unwrap_or(0);
+                // Wide queries (> 16) only use packed_rhs_matmul when the full
+                // masked head-sum lightning indexer matches so unmasked GEMMs keep
+                // their tiled matmul path.
+                if queries > 16 && masked.is_none() {
+                    continue;
+                }
+                skipped_views.extend(pattern.views);
+                skipped_views.extend(pattern.relu.map(|(id, _)| id));
+                if let Some((sum_id, _)) = sum {
+                    skipped_views.insert(sum_id);
+                }
                 let dispatch = if let Some(masked) = &masked {
                     skipped_views.extend([node.id, masked.divide]);
                     masked.select
                 } else {
                     node.id
                 };
-                packed_rhs_matmuls.insert(dispatch, (pattern, sum, masked));
+                packed_rhs_matmuls.insert(dispatch, (pattern, sum.map(|(_, out)| out), masked));
             }
         }
     }
@@ -2782,7 +2794,7 @@ fn compile_graph(
             && graph.value(*source).dtype == DataType::Int64
             && graph.value(*output).dtype == DataType::Bool
             && let [1, 1, width] = logical_shape(graph, *output)?.as_slice()
-            && (1025..=bounded_decode_keys).contains(width)
+            && (1025..=65_536).contains(width)
             && width.is_multiple_of(4)
             && graph.consumers(*output).into_iter().any(|id| {
                 let view = graph.node(id);
@@ -4248,7 +4260,7 @@ MAIN_FUNCTION($0) {{
                 && (graph.uses(mask).len() > 1
                     || (parallel_mask_bounds
                         && keys.is_multiple_of(4)
-                        && (1025..=bounded_decode_keys).contains(&keys)))
+                        && (1025..=65_536).contains(&keys)))
                 && matches!(shapes[0].as_slice(), [1, _, 1, _])
                 && matches!(shapes[1].as_slice(), [1, _, width, _] if *width == keys)
                 && node.inputs.get(4).is_none_or(Option::is_none)
