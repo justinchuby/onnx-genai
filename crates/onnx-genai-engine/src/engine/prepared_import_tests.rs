@@ -2919,7 +2919,8 @@ fn fixed_sparse_qsa_defaults_to_bounded_context_with_an_override() {
     use std::ffi::OsStr;
     assert!(!prefer_fixed_sparse_qsa(0, None));
     assert!(prefer_fixed_sparse_qsa(4096, None));
-    assert!(!prefer_fixed_sparse_qsa(4097, None));
+    assert!(prefer_fixed_sparse_qsa(16384, None));
+    assert!(!prefer_fixed_sparse_qsa(16385, None));
     assert!(!prefer_fixed_sparse_qsa(4096, Some(OsStr::new("0"))));
-    assert!(prefer_fixed_sparse_qsa(8192, Some(OsStr::new("1"))));
+    assert!(prefer_fixed_sparse_qsa(32768, Some(OsStr::new("1"))));
 }
