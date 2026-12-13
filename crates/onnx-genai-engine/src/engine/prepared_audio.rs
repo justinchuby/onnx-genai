@@ -168,7 +168,12 @@ const PROMPT: &str = r#"{%- if operation == "session_start" -%}
     {%- endif -%}
 {%- endif -%}"#;
 
-fn profile(bos: &str, mel: omni::PcmMel, output_rate: u32) -> anyhow::Result<TaskProfile> {
+fn profile(
+    bos: &str,
+    mel: omni::PcmMel,
+    output_rate: u32,
+    max_sequence_length: usize,
+) -> anyhow::Result<TaskProfile> {
     Ok(TaskProfile {
         kind: "realtime".into(),
         version: "1".into(),
@@ -197,10 +202,7 @@ fn profile(bos: &str, mel: omni::PcmMel, output_rate: u32) -> anyhow::Result<Tas
             languages: RealtimeSelections::Unsupported,
             modes: vec![RealtimeMode::Realtime],
             input_sample_rate_hz: mel.sample_rate,
-            input_frame_samples: mel
-                .hop_length
-                .checked_mul(mel.encoder_stride)
-                .context("processor mel hop length × encoder stride overflows PCM frame extent")?,
+            input_frame_samples: turn_audio_chunk_samples(&mel, max_sequence_length)?,
             output_sample_rate_hz: Some(output_rate),
             inputs: RealtimeInputs {
                 operation: "request.operation".into(),
@@ -212,6 +214,28 @@ fn profile(bos: &str, mel: omni::PcmMel, output_rate: u32) -> anyhow::Result<Tas
         }),
         generation_affecting: true,
     })
+}
+
+pub(super) fn turn_audio_chunk_samples(
+    mel: &omni::PcmMel,
+    max_sequence_length: usize,
+) -> anyhow::Result<usize> {
+    let frame_stride = mel
+        .hop_length
+        .checked_mul(mel.encoder_stride)
+        .context("processor mel hop length × encoder stride overflows PCM frame extent")?;
+    anyhow::ensure!(
+        frame_stride > 0,
+        "processor mel hop length × encoder stride must be positive"
+    );
+    let target_four_sec = usize::try_from(mel.sample_rate)
+        .context("processor mel sample rate exceeds host address space")?
+        .saturating_mul(4);
+    let max_tokens = (max_sequence_length / 4).clamp(1, 64);
+    let max_by_context = frame_stride.saturating_mul(max_tokens);
+    let target = target_four_sec.min(max_by_context).max(frame_stride);
+    let frames = (target / frame_stride).max(1);
+    Ok(frames * frame_stride)
 }
 
 pub(super) fn graph_component(
@@ -410,7 +434,7 @@ pub(super) fn attach(
     facts.insert(
         "profiles".into(),
         serde_json::json!({
-            "realtime": profile(&bos, semantics.mel, semantics.synthesis.sample_rate)?,
+            "realtime": profile(&bos, semantics.mel, semantics.synthesis.sample_rate, decoder.max_sequence_length)?,
         }),
     );
     let tokens = imported

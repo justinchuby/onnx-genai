@@ -1,6 +1,6 @@
 use std::borrow::Cow;
 
-use onnx_runtime_ep_api::{DevicePtrMut, EpError, Result, TensorMut, TensorView};
+use onnx_runtime_ep_api::{EpError, Result, TensorMut, TensorView};
 use onnx_runtime_ir::DataType;
 
 use crate::dtype::{
@@ -29,6 +29,35 @@ struct StoredTensor<'a> {
     data: Storage<'a>,
     shape: [usize; 4],
     sequence_major: bool,
+    batch_stride: usize,
+    head_stride: usize,
+}
+
+/// Check if a 4D rank-4 BHSD tensor has contiguous `(seq, dim)` head slabs
+/// (`strides[3] == 1 && strides[2] == dim`) with non-negative outer strides
+/// so each `(batch, head)` slab can be borrowed zero-copy even when the KV
+/// cache has a larger capacity stride along `heads`.
+fn strided_bhsd_borrow_span(view: &TensorView<'_>, elem_align: usize) -> Option<(usize, usize, usize)> {
+    if view.shape.len() != 4 || view.strides.len() != 4 {
+        return None;
+    }
+    let [batch, heads, seq, dim] = [view.shape[0], view.shape[1], view.shape[2], view.shape[3]];
+    if batch == 0 || heads == 0 || seq == 0 || dim == 0 {
+        return None;
+    }
+    if view.strides[3] != 1 || view.strides[2] != dim as i64 {
+        return None;
+    }
+    let s0 = usize::try_from(view.strides[0]).ok()?;
+    let s1 = usize::try_from(view.strides[1]).ok()?;
+    if !(view.data_ptr::<u8>() as usize).is_multiple_of(elem_align) {
+        return None;
+    }
+    let last_head_end = (batch - 1)
+        .checked_mul(s0)?
+        .checked_add((heads - 1).checked_mul(s1)?)?
+        .checked_add(seq.checked_mul(dim)?)?;
+    Some((s0, s1, last_head_end))
 }
 
 pub(super) fn tensor_shape(
@@ -109,6 +138,51 @@ impl<'a> StoredTensor<'a> {
     fn new(view: &'a TensorView<'_>, name: &str, heads: Option<usize>) -> Result<Self> {
         validate_f32_widen_input("StorageAttention", view)?;
         let (shape, sequence_major) = tensor_shape(view.shape, name, heads)?;
+        let [_, h_count, s_count, d_count] = shape;
+        let default_head_stride = s_count * d_count;
+        let default_batch_stride = h_count * default_head_stride;
+        if !sequence_major {
+            match view.dtype {
+                DataType::Float16 | DataType::BFloat16 => {
+                    if let Some((s0, s1, span)) = strided_bhsd_borrow_span(view, align_of::<u16>())
+                    {
+                        // SAFETY: validated Host half storage; `span` covers every
+                        // `(b, h, 0..seq, 0..dim)` element in bounds with aligned pointer.
+                        let slice = unsafe {
+                            std::slice::from_raw_parts(view.data_ptr::<u16>(), span)
+                        };
+                        let data = if view.dtype == DataType::Float16 {
+                            Storage::F16(Cow::Borrowed(slice))
+                        } else {
+                            Storage::Bf16(Cow::Borrowed(slice))
+                        };
+                        return Ok(Self {
+                            data,
+                            shape,
+                            sequence_major: false,
+                            batch_stride: s0,
+                            head_stride: s1,
+                        });
+                    }
+                }
+                DataType::Float32 => {
+                    if let Some((s0, s1, span)) = strided_bhsd_borrow_span(view, align_of::<f32>())
+                    {
+                        let slice = unsafe {
+                            std::slice::from_raw_parts(view.data_ptr::<f32>(), span)
+                        };
+                        return Ok(Self {
+                            data: Storage::F32(Cow::Borrowed(slice)),
+                            shape,
+                            sequence_major: false,
+                            batch_stride: s0,
+                            head_stride: s1,
+                        });
+                    }
+                }
+                _ => {}
+            }
+        }
         let data = match view.dtype {
             DataType::Float16 => Storage::F16(half_bits(view)?),
             DataType::BFloat16 => Storage::Bf16(half_bits(view)?),
@@ -123,18 +197,34 @@ impl<'a> StoredTensor<'a> {
             data,
             shape,
             sequence_major,
+            batch_stride: default_batch_stride,
+            head_stride: default_head_stride,
         })
     }
 
-    fn read_row(&self, batch: usize, head: usize, seq: usize, out: &mut [f32]) {
+    #[inline]
+    fn row_offset(&self, batch: usize, head: usize, seq: usize) -> usize {
         let [_, heads, sequences, dim] = self.shape;
-        debug_assert_eq!(out.len(), dim);
-        let row = if self.sequence_major {
-            (batch * sequences + seq) * heads + head
+        if self.sequence_major {
+            ((batch * sequences + seq) * heads + head) * dim
         } else {
-            (batch * heads + head) * sequences + seq
+            batch * self.batch_stride + head * self.head_stride + seq * dim
+        }
+    }
+
+    #[inline]
+    fn f16_row(&self, batch: usize, head: usize, seq: usize) -> Option<&[u16]> {
+        let Storage::F16(data) = &self.data else {
+            return None;
         };
-        self.data.read(row * dim, out);
+        let dim = self.shape[3];
+        let off = self.row_offset(batch, head, seq);
+        Some(&data[off..off + dim])
+    }
+
+    fn read_row(&self, batch: usize, head: usize, seq: usize, out: &mut [f32]) {
+        debug_assert_eq!(out.len(), self.shape[3]);
+        self.data.read(self.row_offset(batch, head, seq), out);
     }
 }
 
@@ -189,6 +279,20 @@ impl<'a> Cache<'a> {
         self.past.as_ref().map_or(0, |past| past.shape[2])
     }
 
+    pub(crate) fn is_f16(&self) -> bool {
+        self.dtype == DataType::Float16
+    }
+
+    #[inline]
+    pub(crate) fn f16_row(&self, batch: usize, head: usize, seq: usize) -> Option<&[u16]> {
+        if let Some(past) = &self.past
+            && seq < past.shape[2]
+        {
+            return past.f16_row(batch, head, seq);
+        }
+        self.current.f16_row(batch, head, seq - self.past_seq())
+    }
+
     pub(crate) fn read_row(&self, batch: usize, head: usize, seq: usize, out: &mut [f32]) {
         if let Some(past) = &self.past
             && seq < past.shape[2]
@@ -217,29 +321,164 @@ impl<'a> Cache<'a> {
         if out.numel() == 0 {
             return Ok(());
         }
-        let shape = [dim];
-        let strides = [1];
-        let element_bytes = self.dtype.storage_bytes(1);
-        let origin = out.data_ptr_mut::<u8>();
-        let mut row = vec![0.; dim];
-        for b in 0..batch {
-            for h in 0..heads {
-                for s in 0..seq {
-                    self.read_row(b, h, s, &mut row);
-                    let offset = ((b * heads + h) * seq + s) * dim * element_bytes;
-                    let mut destination = TensorMut::new(
-                        DevicePtrMut(origin.wrapping_add(offset).cast()),
-                        self.dtype,
-                        &shape,
-                        &strides,
-                        out.device,
-                    );
-                    crate::dtype::write_dense_f32_narrow(
-                        "StorageAttention present cache",
-                        &mut destination,
-                        &row,
-                    )?;
+        let past_seq = self.past_seq();
+        let cur_seq = self.current.shape[2];
+
+        // Copy raw storage elements directly per `(batch, head)` slab, quieting
+        // signaling NaNs in half formats so bit-exactness with widen->narrow holds
+        // without per-row F16<->F32 conversions or heap allocations.
+        #[inline]
+        fn copy_f16_quieting(src: &[u16], dst: &mut [u16]) {
+            debug_assert_eq!(src.len(), dst.len());
+            if std::ptr::eq(src.as_ptr(), dst.as_ptr()) {
+                return;
+            }
+            if !src.iter().any(|&v| (v & 0x7c00) == 0x7c00 && (v & 0x03ff) != 0) {
+                dst.copy_from_slice(src);
+                return;
+            }
+            for (d, &v) in dst.iter_mut().zip(src) {
+                *d = if (v & 0x7c00) == 0x7c00 && (v & 0x03ff) != 0 {
+                    v | 0x0200
+                } else {
+                    v
+                };
+            }
+        }
+        #[inline]
+        fn copy_bf16_quieting(src: &[u16], dst: &mut [u16]) {
+            debug_assert_eq!(src.len(), dst.len());
+            if std::ptr::eq(src.as_ptr(), dst.as_ptr()) {
+                return;
+            }
+            if !src.iter().any(|&v| (v & 0x7f80) == 0x7f80 && (v & 0x007f) != 0) {
+                dst.copy_from_slice(src);
+                return;
+            }
+            for (d, &v) in dst.iter_mut().zip(src) {
+                *d = if (v & 0x7f80) == 0x7f80 && (v & 0x007f) != 0 {
+                    v | 0x0040
+                } else {
+                    v
+                };
+            }
+        }
+        #[inline]
+        fn copy_f32_quieting(src: &[f32], dst: &mut [f32]) {
+            if std::ptr::eq(src.as_ptr(), dst.as_ptr()) {
+                return;
+            }
+            dst.copy_from_slice(src);
+        }
+
+        let total_slabs = batch * heads;
+        let total_bytes = out.numel() * self.dtype.storage_bytes(1);
+        let parallel = total_slabs > 1 && total_bytes >= 64 * 1024;
+        #[derive(Clone, Copy)]
+        struct SendPtr(*mut u8);
+        // SAFETY: each `(b, h)` slab writes strictly disjoint output ranges
+        // `((b * heads + h) * seq * dim .. + seq * dim)`.
+        unsafe impl Send for SendPtr {}
+        unsafe impl Sync for SendPtr {}
+
+        let out_ptr = SendPtr(out.data_ptr_mut::<u8>());
+        let write_slab = |src: &StoredTensor<'_>, dst_offset_elems: usize, slab: usize| {
+            let [_, h_count, s_count, d_count] = src.shape;
+            if s_count == 0 {
+                return;
+            }
+            let b = slab / heads;
+            let h = slab % heads;
+            let ptr = out_ptr;
+            match &src.data {
+                Storage::F32(data) => {
+                    // SAFETY: disjoint slab `((b * heads + h) * seq + dst_offset_elems) * dim`.
+                    let dst = unsafe {
+                        std::slice::from_raw_parts_mut(
+                            ptr.0
+                                .cast::<f32>()
+                                .add(((b * heads + h) * seq + dst_offset_elems) * dim),
+                            s_count * d_count,
+                        )
+                    };
+                    if !src.sequence_major {
+                        let src_off = b * src.batch_stride + h * src.head_stride;
+                        copy_f32_quieting(&data[src_off..src_off + s_count * d_count], dst);
+                    } else {
+                        for s in 0..s_count {
+                            let src_off = ((b * s_count + s) * h_count + h) * d_count;
+                            copy_f32_quieting(
+                                &data[src_off..src_off + d_count],
+                                &mut dst[s * d_count..(s + 1) * d_count],
+                            );
+                        }
+                    }
                 }
+                Storage::F16(data) => {
+                    let dst = unsafe {
+                        std::slice::from_raw_parts_mut(
+                            ptr.0
+                                .cast::<u16>()
+                                .add(((b * heads + h) * seq + dst_offset_elems) * dim),
+                            s_count * d_count,
+                        )
+                    };
+                    if !src.sequence_major {
+                        let src_off = b * src.batch_stride + h * src.head_stride;
+                        copy_f16_quieting(&data[src_off..src_off + s_count * d_count], dst);
+                    } else {
+                        for s in 0..s_count {
+                            let src_off = ((b * s_count + s) * h_count + h) * d_count;
+                            copy_f16_quieting(
+                                &data[src_off..src_off + d_count],
+                                &mut dst[s * d_count..(s + 1) * d_count],
+                            );
+                        }
+                    }
+                }
+                Storage::Bf16(data) => {
+                    let dst = unsafe {
+                        std::slice::from_raw_parts_mut(
+                            ptr.0
+                                .cast::<u16>()
+                                .add(((b * heads + h) * seq + dst_offset_elems) * dim),
+                            s_count * d_count,
+                        )
+                    };
+                    if !src.sequence_major {
+                        let src_off = b * src.batch_stride + h * src.head_stride;
+                        copy_bf16_quieting(&data[src_off..src_off + s_count * d_count], dst);
+                    } else {
+                        for s in 0..s_count {
+                            let src_off = ((b * s_count + s) * h_count + h) * d_count;
+                            copy_bf16_quieting(
+                                &data[src_off..src_off + d_count],
+                                &mut dst[s * d_count..(s + 1) * d_count],
+                            );
+                        }
+                    }
+                }
+            }
+        };
+
+        let run_slab = |slab: usize| {
+            if let Some(past) = &self.past {
+                write_slab(past, 0, slab);
+            }
+            if cur_seq > 0 {
+                write_slab(&self.current, past_seq, slab);
+            }
+        };
+
+        if parallel {
+            crate::task_runtime::for_each_range(total_slabs, 1, |start, end| {
+                for slab in start..end {
+                    run_slab(slab);
+                }
+            });
+        } else {
+            for slab in 0..total_slabs {
+                run_slab(slab);
             }
         }
         Ok(())

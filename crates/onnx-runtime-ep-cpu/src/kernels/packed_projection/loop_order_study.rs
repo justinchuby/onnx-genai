@@ -1,5 +1,6 @@
 //! Test-only loop-order experiment. Production continues to use project_q8.
 use super::*;
+use crate::kernels::decoded_projection::dispatch_decoded_columns;
 #[cfg(target_os = "macos")]
 use std::hint::black_box;
 #[cfg(target_os = "macos")]

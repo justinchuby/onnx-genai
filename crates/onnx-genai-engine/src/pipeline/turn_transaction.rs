@@ -470,6 +470,19 @@ impl TurnTransaction {
     ) -> Result<(), TurnTransactionCommitError> {
         self.ensure_open("stage semantic state")?;
         let scope = self.workflow_scope.as_ref().context("cannot stage workflow state through a runtime-only participant; admit through the owning workflow first")?;
+        // An unchanged cell carried through the step shares the exact backing
+        // pointer, shape, and dtype of its already-admitted baseline entry.
+        // Keeping that entry avoids re-allocating and copying unchanged KV,
+        // conv, encoder, and codec state tensors on every single quantum step.
+        if let Some(TurnStateBaseline::Present(existing)) = self.staged_states.get_mut(&state)
+            && existing.same_host_backing(value)
+        {
+            if existing.encoder_source() != source {
+                let updated = existing.try_clone(scope)?.with_encoder_source(source);
+                *existing = updated;
+            }
+            return Ok(());
+        }
         let value = WorkflowStateValue::capture(value, scope).with_context(|| {
             format!("admit durable semantic state '{}' before staging", state.0)
         })?;

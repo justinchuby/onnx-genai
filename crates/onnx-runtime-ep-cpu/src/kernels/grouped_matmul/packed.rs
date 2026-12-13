@@ -647,10 +647,18 @@ impl Packed {
                 let row = token * slots + (slot % l.selections) % slots;
                 let activation = &quantized[row * stride..(row + 1) * stride];
                 let first = routes[slot] * l.n + column;
-                for (column, value) in values[offset..offset + count].iter_mut().enumerate() {
-                    let feature = first + column;
-                    *value = integer.dot(feature, bank.row_bytes(feature), activation)?;
-                }
+                let dst = &mut values[offset..offset + count];
+                integer.strip(
+                    bank.bytes(),
+                    bank.row_stride(),
+                    activation,
+                    stride,
+                    1,
+                    first..first + count,
+                    |_, feature, val| {
+                        dst[feature - first] = val;
+                    },
+                )?;
                 offset += count;
             }
             Ok(())

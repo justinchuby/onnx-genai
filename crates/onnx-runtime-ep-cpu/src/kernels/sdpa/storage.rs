@@ -225,6 +225,55 @@ fn execute_plan(
             y.len()
         )));
     }
+    #[cfg(target_arch = "x86_64")]
+    if capture.is_none()
+        && t.k.is_f16()
+        && t.v.is_f16()
+        && matches!(
+            t.compute_precision,
+            KvComputePrecision::Storage | KvComputePrecision::Float32
+        )
+        && crate::dtype::f16c::available()
+        && std::arch::is_x86_feature_detected!("fma")
+    {
+        // Validate workspace geometry without zero-filling unused K/V staging tiles.
+        plan.workspace.validate_binding(workspace)?;
+        if plan.partitions.count == 0 {
+            return Ok(());
+        }
+        if plan.partitions.count == 1 {
+            // SAFETY: runtime detected avx2 + fma + f16c.
+            unsafe {
+                run_range_f16_direct(t, cfg, bias, 0..plan.partitions.rows, y, bounds);
+            }
+            return Ok(());
+        }
+        let base = y.as_mut_ptr() as usize;
+        let body = |task: usize| {
+            let range = plan.partitions.range(task);
+            let width = t.v.shape()[3];
+            // SAFETY: partitions cover strictly disjoint output rows.
+            unsafe {
+                let output = std::slice::from_raw_parts_mut(
+                    (base as *mut f32).add(range.start * width),
+                    range.len() * width,
+                );
+                run_range_f16_direct(t, cfg, bias, range, output, bounds);
+            }
+        };
+        if let Some(spmd) = crate::decode_spmd::pools() {
+            spmd.dispatch_index_tasks(plan.partitions.count, &body);
+        } else if crate::kernels::matmul_nbits::decode_pool_active() {
+            crate::kernels::matmul_nbits::decode_parallel_index_tasks(plan.partitions.count, body);
+        } else {
+            crate::task_runtime::for_each_range(plan.partitions.count, 1, |start, end| {
+                for task in start..end {
+                    body(task);
+                }
+            });
+        }
+        return Ok(());
+    }
     // SAFETY: the executor lends exclusive live Host workspace disjoint from
     // inputs/outputs. The complete layout binds before initialization or dispatch.
     unsafe {
@@ -267,7 +316,9 @@ fn execute_plan(
                     run_range(plan, t, cfg, bias, range, output, None, bounds, scratch)
                 });
             };
-            if crate::kernels::matmul_nbits::decode_pool_active() {
+            if let Some(spmd) = crate::decode_spmd::pools() {
+                spmd.dispatch_index_tasks(plan.partitions.count, &body);
+            } else if crate::kernels::matmul_nbits::decode_pool_active() {
                 crate::kernels::matmul_nbits::decode_parallel_index_tasks(
                     plan.partitions.count,
                     body,
@@ -379,8 +430,10 @@ fn run_group(
                 );
             }
             round_compute(keys, t.compute_precision);
-            for value in keys.iter_mut() {
-                *value *= operand_scale;
+            if operand_scale != 1.0 {
+                for value in keys.iter_mut() {
+                    *value *= operand_scale;
+                }
             }
             for row in 0..count {
                 let head = first_head + (first + row) / t.q_seq;
@@ -460,6 +513,161 @@ fn run_group(
                         axpy_f32(out, probability, value);
                     }
                 }
+            }
+        }
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2,fma,f16c")]
+unsafe fn dot_f32_f16_scaled(q: &[f32], k_f16: &[u16], k_scale: f32) -> f32 {
+    use std::arch::x86_64::*;
+    let n = q.len();
+    let v_scale = _mm256_set1_ps(k_scale);
+    let mut acc0 = _mm256_setzero_ps();
+    let mut acc1 = _mm256_setzero_ps();
+    let mut acc2 = _mm256_setzero_ps();
+    let mut acc3 = _mm256_setzero_ps();
+    let mut j = 0usize;
+    unsafe {
+        while j + 32 <= n {
+            let k0 = _mm256_mul_ps(_mm256_cvtph_ps(_mm_loadu_si128(k_f16.as_ptr().add(j).cast())), v_scale);
+            let k1 = _mm256_mul_ps(_mm256_cvtph_ps(_mm_loadu_si128(k_f16.as_ptr().add(j + 8).cast())), v_scale);
+            let k2 = _mm256_mul_ps(_mm256_cvtph_ps(_mm_loadu_si128(k_f16.as_ptr().add(j + 16).cast())), v_scale);
+            let k3 = _mm256_mul_ps(_mm256_cvtph_ps(_mm_loadu_si128(k_f16.as_ptr().add(j + 24).cast())), v_scale);
+            acc0 = _mm256_fmadd_ps(_mm256_loadu_ps(q.as_ptr().add(j)), k0, acc0);
+            acc1 = _mm256_fmadd_ps(_mm256_loadu_ps(q.as_ptr().add(j + 8)), k1, acc1);
+            acc2 = _mm256_fmadd_ps(_mm256_loadu_ps(q.as_ptr().add(j + 16)), k2, acc2);
+            acc3 = _mm256_fmadd_ps(_mm256_loadu_ps(q.as_ptr().add(j + 24)), k3, acc3);
+            j += 32;
+        }
+        while j + 8 <= n {
+            let kv = _mm256_mul_ps(_mm256_cvtph_ps(_mm_loadu_si128(k_f16.as_ptr().add(j).cast())), v_scale);
+            acc0 = _mm256_fmadd_ps(_mm256_loadu_ps(q.as_ptr().add(j)), kv, acc0);
+            j += 8;
+        }
+        let sum256 = _mm256_add_ps(_mm256_add_ps(acc0, acc1), _mm256_add_ps(acc2, acc3));
+        let lo = _mm256_castps256_ps128(sum256);
+        let hi = _mm256_extractf128_ps::<1>(sum256);
+        let s = _mm_add_ps(lo, hi);
+        let s = _mm_add_ps(s, _mm_movehl_ps(s, s));
+        let s = _mm_add_ss(s, _mm_shuffle_ps::<0x55>(s, s));
+        let mut total = _mm_cvtss_f32(s);
+        while j < n {
+            let kv = _mm_cvtss_f32(_mm_cvtph_ps(_mm_cvtsi32_si128(i32::from(*k_f16.get_unchecked(j))))) * k_scale;
+            total += *q.get_unchecked(j) * kv;
+            j += 1;
+        }
+        total
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2,fma,f16c")]
+unsafe fn axpy_f32_f16(out: &mut [f32], prob: f32, v_f16: &[u16]) {
+    use std::arch::x86_64::*;
+    let n = out.len();
+    let vp = _mm256_set1_ps(prob);
+    let mut j = 0usize;
+    unsafe {
+        while j + 32 <= n {
+            let v0 = _mm256_cvtph_ps(_mm_loadu_si128(v_f16.as_ptr().add(j).cast()));
+            let v1 = _mm256_cvtph_ps(_mm_loadu_si128(v_f16.as_ptr().add(j + 8).cast()));
+            let v2 = _mm256_cvtph_ps(_mm_loadu_si128(v_f16.as_ptr().add(j + 16).cast()));
+            let v3 = _mm256_cvtph_ps(_mm_loadu_si128(v_f16.as_ptr().add(j + 24).cast()));
+            let o0 = _mm256_fmadd_ps(vp, v0, _mm256_loadu_ps(out.as_ptr().add(j)));
+            let o1 = _mm256_fmadd_ps(vp, v1, _mm256_loadu_ps(out.as_ptr().add(j + 8)));
+            let o2 = _mm256_fmadd_ps(vp, v2, _mm256_loadu_ps(out.as_ptr().add(j + 16)));
+            let o3 = _mm256_fmadd_ps(vp, v3, _mm256_loadu_ps(out.as_ptr().add(j + 24)));
+            _mm256_storeu_ps(out.as_mut_ptr().add(j), o0);
+            _mm256_storeu_ps(out.as_mut_ptr().add(j + 8), o1);
+            _mm256_storeu_ps(out.as_mut_ptr().add(j + 16), o2);
+            _mm256_storeu_ps(out.as_mut_ptr().add(j + 24), o3);
+            j += 32;
+        }
+        while j + 8 <= n {
+            let vv = _mm256_cvtph_ps(_mm_loadu_si128(v_f16.as_ptr().add(j).cast()));
+            let ov = _mm256_fmadd_ps(vp, vv, _mm256_loadu_ps(out.as_ptr().add(j)));
+            _mm256_storeu_ps(out.as_mut_ptr().add(j), ov);
+            j += 8;
+        }
+        while j < n {
+            let vv = _mm_cvtss_f32(_mm_cvtph_ps(_mm_cvtsi32_si128(i32::from(*v_f16.get_unchecked(j)))));
+            *out.get_unchecked_mut(j) += prob * vv;
+            j += 1;
+        }
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2,fma,f16c")]
+unsafe fn run_range_f16_direct(
+    t: &StorageTensors<'_>,
+    cfg: &SdpaConfig,
+    bias: &dyn AttnBias,
+    range: std::ops::Range<usize>,
+    output: &mut [f32],
+    bounds: &[(usize, usize)],
+) {
+    let [_, kv_heads, kv_seq, head_size] = t.k.shape();
+    let v_head_size = t.v.shape()[3];
+    let group = t.num_heads / kv_heads;
+    let group_rows = group * t.q_seq;
+    let (post_scale, operand_scale) = match cfg.scale {
+        ScaleMode::PostDot(scale) => (scale, 1.0f32),
+        ScaleMode::SplitSqrt(scale) => (1.0f32, scale.sqrt()),
+    };
+    output.fill(0.0);
+    let mut q_stack = [0.0f32; 256];
+    let mut q_heap = Vec::new();
+    let q_scaled: &mut [f32] = if head_size <= q_stack.len() {
+        &mut q_stack[..head_size]
+    } else {
+        q_heap.resize(head_size, 0.0);
+        &mut q_heap
+    };
+    let mut scores = Vec::with_capacity(kv_seq);
+    for r in range.clone() {
+        let index = r / group_rows;
+        let in_group = r % group_rows;
+        let batch = index / kv_heads;
+        let kv_head = index % kv_heads;
+        let head = kv_head * group + in_group / t.q_seq;
+        let query = in_group % t.q_seq;
+        let (lo, hi) = if bounds.is_empty() {
+            (0, kv_seq)
+        } else {
+            bounds[batch * t.q_seq + query]
+        };
+        let span = hi.saturating_sub(lo);
+        if span == 0 {
+            continue;
+        }
+        let q_off = ((batch * t.num_heads + head) * t.q_seq + query) * head_size;
+        for col in 0..head_size {
+            q_scaled[col] = t.q[q_off + col] * operand_scale;
+        }
+        scores.resize(span, 0.0);
+        for key in lo..hi {
+            let k_f16 = t.k.f16_row(batch, kv_head, key).expect("f16 K cache");
+            let mut score = unsafe { dot_f32_f16_scaled(q_scaled, k_f16, operand_scale) } * post_scale;
+            if let Some(softcap) = cfg.softcap {
+                score = softcap * (score / softcap).tanh();
+            }
+            score += bias.at(batch, head, query, key);
+            if cfg.causal && key > cfg.past_seq.saturating_add(query) {
+                score = cfg.causal_fill;
+            }
+            scores[key - lo] = score;
+        }
+        softmax_in_place(&mut scores[..span], SoftmaxExp::F32);
+        let out_off = (r - range.start) * v_head_size;
+        let out_row = &mut output[out_off..out_off + v_head_size];
+        for key in lo..hi {
+            let prob = scores[key - lo];
+            if prob != 0.0 {
+                let v_f16 = t.v.f16_row(batch, kv_head, key).expect("f16 V cache");
+                unsafe { axpy_f32_f16(out_row, prob, v_f16) };
             }
         }
     }

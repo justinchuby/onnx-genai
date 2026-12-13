@@ -861,6 +861,22 @@ impl AttentionKernel {
                     ));
                 }
             }
+        } else if self.is_causal && q_seq > 1 && matches!(operands, AttentionKv::Storage { .. }) {
+            // Bound causal prefill to `[0, min(valid, offset + i + 1))` so
+            // `sdpa_storage` skips the masked upper triangle completely.
+            bounds.reserve(batch * q_seq);
+            for b in 0..batch {
+                let valid = pad_limits[b].map_or(total_seq, |limit| {
+                    (limit.max(0) as u64).min(total_seq as u64) as usize
+                });
+                for i in 0..q_seq {
+                    let end = offsets[b]
+                        .saturating_add(i as i64)
+                        .saturating_add(1)
+                        .max(0) as usize;
+                    bounds.push((0, end.min(valid)));
+                }
+            }
         }
         let window_bias = WindowMaskBias {
             mask: &mask,

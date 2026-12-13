@@ -1294,7 +1294,10 @@ impl BlockQuantizedMatMulKernel {
                 crate::dtype::slice_byte_range(packed),
                 bias.map_or(0..0, crate::dtype::slice_byte_range),
             ];
-            let can_direct_write = result_elements > 0
+            let can_direct_write = matches!(
+                self.arithmetic,
+                ActivationArithmetic::Float32 | ActivationArithmetic::Q8K
+            ) && result_elements > 0
                 && crate::dtype::output_direct_write_eligible(
                     &outputs[0],
                     result_elements,

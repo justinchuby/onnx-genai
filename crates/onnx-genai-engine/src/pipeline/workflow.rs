@@ -3394,25 +3394,43 @@ impl WorkflowRuntime {
                     }
                 }
 
+                let mut phi_sources: Vec<(&String, &str)> = Vec::with_capacity(outputs.len());
+                let mut source_uses: HashMap<&str, usize> = HashMap::with_capacity(outputs.len());
                 for (output, phi) in outputs {
                     let source = if is_default {
-                        phi.default.as_ref().with_context(|| {
+                        phi.default.as_deref().with_context(|| {
                             format!("workflow branch output '{output}' has no default value")
                         })?
                     } else {
-                        phi.cases.get(&key).with_context(|| {
+                        phi.cases.get(&key).map(String::as_str).with_context(|| {
                             format!(
                                 "workflow branch output '{output}' has no value for case '{key}'"
                             )
                         })?
                     };
-                    let value = branch_values.get(source).with_context(|| {
-                        format!(
-                            "workflow branch output '{output}' selected unavailable value \
-                             '{source}'"
-                        )
-                    })?;
-                    values.insert(output.clone(), clone_value(value)?);
+                    *source_uses.entry(source).or_default() += 1;
+                    phi_sources.push((output, source));
+                }
+                for (output, source) in phi_sources {
+                    let remaining = source_uses.get_mut(source).expect("counted above");
+                    *remaining -= 1;
+                    let moved = if *remaining == 0 {
+                        branch_values.remove(source).with_context(|| {
+                            format!(
+                                "workflow branch output '{output}' selected unavailable value \
+                                 '{source}'"
+                            )
+                        })?
+                    } else {
+                        let value = branch_values.get(source).with_context(|| {
+                            format!(
+                                "workflow branch output '{output}' selected unavailable value \
+                                 '{source}'"
+                            )
+                        })?;
+                        clone_value(value)?
+                    };
+                    values.insert(output.clone(), moved);
                     telemetry.execution.alias(source, output);
                     for (cell, state_ref) in &branch_state_refs {
                         if state_ref == source {

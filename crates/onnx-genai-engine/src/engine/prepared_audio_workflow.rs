@@ -428,7 +428,9 @@ impl Program<'_> {
             ),
             (
                 "max_chunk_samples",
-                ScalarValue::Integer(i64::from(m.sample_rate) * 2),
+                ScalarValue::Integer(i64::try_from(
+                    super::prepared_audio::turn_audio_chunk_samples(m, self.context)?,
+                )?),
             ),
         ];
         let out = self.adapter(

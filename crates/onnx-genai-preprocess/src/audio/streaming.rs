@@ -15,7 +15,7 @@ fn invalid(message: impl Into<String>) -> AudioPreprocessError {
 /// Uncentered log-mel analysis. Only unfinished windows and stride groups survive
 /// a call; the caller resamples transport audio to the declared rate first.
 pub struct StreamingLogMel {
-    extractor: LogMelExtractor,
+    extractor: Arc<LogMelExtractor>,
     pending: Vec<f32>,
     alignment: usize,
     limit: usize,
@@ -23,6 +23,30 @@ pub struct StreamingLogMel {
     divisor: f32,
     started: bool,
     finished: bool,
+}
+
+const MAX_CACHED_MEL_FFT_LEN: usize = 8192;
+const MAX_CACHED_MEL_BINS: usize = 512;
+
+struct LogMelSetupCache(Mutex<Option<(LogMelConfig, Arc<LogMelExtractor>)>>);
+
+static LOG_MEL_SETUP: LogMelSetupCache = LogMelSetupCache(Mutex::new(None));
+
+impl LogMelSetupCache {
+    fn get_or_build(&self, config: LogMelConfig) -> Result<Arc<LogMelExtractor>, AudioPreprocessError> {
+        if config.n_fft > MAX_CACHED_MEL_FFT_LEN || config.n_mels > MAX_CACHED_MEL_BINS {
+            return Ok(Arc::new(LogMelExtractor::from_config(config)?));
+        }
+        let mut guard = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some((cached_cfg, cached)) = guard.as_ref()
+            && *cached_cfg == config
+        {
+            return Ok(Arc::clone(cached));
+        }
+        let built = Arc::new(LogMelExtractor::from_config(config)?);
+        *guard = Some((config, Arc::clone(&built)));
+        Ok(built)
+    }
 }
 
 /// Portable utterance state; analysis configuration is owned by the workflow.
@@ -80,7 +104,7 @@ impl StreamingLogMel {
             .filter(|&n| n <= isize::MAX as usize)
             .ok_or_else(|| invalid("streaming mel alignment times hop exceeds host capacity; reduce alignment or hop"))?;
         Ok(Self {
-            extractor: LogMelExtractor::from_config(config)?,
+            extractor: LOG_MEL_SETUP.get_or_build(config)?,
             pending: Vec::new(),
             alignment: frame_alignment.get(),
             limit: max_chunk_samples.get(),

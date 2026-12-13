@@ -60,7 +60,7 @@ pub(super) fn linear_packed_prepared_fused(
     })?;
     if output.len() != expected_out {
         return Err(error(format!(
-            "streamed projection destination has {} elements, expected {expected_out} for [{rows},{out_features}]",
+            "streamed projection destination geometry mismatch: has {} elements, expected {expected_out} for [{rows},{out_features}]",
             output.len()
         )));
     }

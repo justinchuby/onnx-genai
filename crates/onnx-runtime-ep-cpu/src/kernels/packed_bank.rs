@@ -76,10 +76,16 @@ impl Bank<'_> {
         self.width
     }
 
-    /// Encoded bytes of one complete output row (all K blocks).
-    pub(super) fn row_bytes(&self, row: usize) -> &[u8] {
-        let stride = self.depth / self.width * self.block_bytes;
-        &self.data[row * stride..(row + 1) * stride]
+    /// Contiguous packed weight backing across all rows.
+    #[inline]
+    pub(super) fn bytes(&self) -> &[u8] {
+        self.data
+    }
+
+    /// Byte stride of one complete output row (all K blocks).
+    #[inline]
+    pub(super) fn row_stride(&self) -> usize {
+        self.depth / self.width * self.block_bytes
     }
 
     fn encoded_block(&self, row: usize, block: usize) -> &[u8] {
