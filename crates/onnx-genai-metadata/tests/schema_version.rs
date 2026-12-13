@@ -125,28 +125,28 @@ fn the_constant_an_emitter_stamps_is_the_one_it_already_stamped() {
         INITIAL_SCHEMA_VERSION
     );
     assert_eq!(INITIAL_SCHEMA_VERSION.to_string(), "v1.0");
-    assert_eq!(SUPPORTED_SCHEMA_VERSION.to_string(), "v1.26");
+    assert_eq!(SUPPORTED_SCHEMA_VERSION.to_string(), "v1.27");
 }
 
 #[test]
 fn a_newer_document_is_refused_by_version_rather_than_by_the_first_field_it_uses() {
     // This is the whole point of reading the version first. The document below
-    // is well formed at 1.27 and merely unreadable here; without the gate the
+    // is well formed at 1.28 and merely unreadable here; without the gate the
     // reader would report `unknown field` and send someone hunting for a typo.
     let document =
-        format!("schema_version: \"1.27\"\nfuture_section: {{ shape: circular }}\n{PLAIN}");
-    let error = parse_metadata(&document, Some("yaml")).expect_err("1.27 is newer than this build");
+        format!("schema_version: \"1.28\"\nfuture_section: {{ shape: circular }}\n{PLAIN}");
+    let error = parse_metadata(&document, Some("yaml")).expect_err("1.28 is newer than this build");
     let unsupported = match &error {
         MetadataError::UnsupportedSchema(unsupported) => unsupported,
         other => panic!("future schema must be typed unsupported, got {other:?}"),
     };
     assert_eq!(unsupported.family, SchemaFamily::InferenceMetadata);
-    assert_eq!(unsupported.observed, SchemaVersion::new(1, 27));
+    assert_eq!(unsupported.observed, SchemaVersion::new(1, 28));
     assert_eq!(unsupported.supported, SUPPORTED_SCHEMA_VERSIONS);
     assert_eq!(unsupported.document, SchemaDocumentContext::InMemory);
     let error = error.to_string();
     assert!(
-        error.contains("schema version v1.27") && error.contains("reads up to v1.26"),
+        error.contains("schema version v1.28") && error.contains("reads up to v1.27"),
         "{error}"
     );
     assert!(
@@ -530,10 +530,10 @@ fn the_gate_is_on_the_path_a_file_takes() {
     // the real file entry point rather than the string one.
     let directory = tempfile::tempdir().expect("temporary directory");
     let path = directory.path().join("inference_metadata.yaml");
-    std::fs::write(&path, with_version(PLAIN, Some("1.27"))).expect("write the document");
+    std::fs::write(&path, with_version(PLAIN, Some("1.28"))).expect("write the document");
     let error =
-        onnx_genai_metadata::load_metadata(&path).expect_err("1.27 is newer than this build");
-    assert!(error.to_string().contains("reads up to v1.26"), "{error}");
+        onnx_genai_metadata::load_metadata(&path).expect_err("1.28 is newer than this build");
+    assert!(error.to_string().contains("reads up to v1.27"), "{error}");
 
     std::fs::write(&path, with_version(PLAIN, Some("v1"))).expect("write the document");
     onnx_genai_metadata::load_metadata(&path).expect("an old spelling still loads from a file");
@@ -544,9 +544,9 @@ fn the_gate_is_on_the_path_a_document_built_in_memory_takes() {
     // A lowering that builds its own document is exactly as capable of stamping
     // a version it does not mean as a file on disk is.
     let mut document = serde_json::json!({ "model": { "vocab_size": 32000 } });
-    document["schema_version"] = serde_json::json!("1.27");
-    let error = parse_metadata_json(&document).expect_err("1.27 is newer than this build");
-    assert!(error.to_string().contains("reads up to v1.26"), "{error}");
+    document["schema_version"] = serde_json::json!("1.28");
+    let error = parse_metadata_json(&document).expect_err("1.28 is newer than this build");
+    assert!(error.to_string().contains("reads up to v1.27"), "{error}");
 
     document["schema_version"] = serde_json::json!(SCHEMA_VERSION);
     parse_metadata_json(&document).expect("the canonical base version parses");
@@ -633,7 +633,7 @@ fn the_canonical_spelling_of_a_new_batching_document_carries_the_v() {
     // the newer one would leave one schema with two house styles.
     assert_eq!(SCHEMA_VERSION, "v1");
     assert_eq!(version::BATCHING_SCHEMA_VERSION.to_string(), "v1.1");
-    assert_eq!(SUPPORTED_SCHEMA_VERSION.to_string(), "v1.26");
+    assert_eq!(SUPPORTED_SCHEMA_VERSION.to_string(), "v1.27");
 
     // And it is the spelling the document is *told* to write, not merely one the
     // reader tolerates.
@@ -738,7 +738,7 @@ fn image_feature_port_roles_require_their_exact_core_floor_without_an_optional_f
         .remove("image_pixels");
     validate_metadata(&parse_metadata_json(&document).unwrap())
         .expect("absence of the new role does not force an old document to upgrade");
-    document["schema_version"] = serde_json::json!("v1.27");
+    document["schema_version"] = serde_json::json!("v1.28");
     document["future_nonexistent_field"] = serde_json::json!(true);
     assert!(
         matches!(
@@ -959,3 +959,128 @@ fn null_named_program_map_keeps_its_typed_error_without_a_false_feature_gate() {
         );
     }
 }
+
+#[test]
+fn world_model_roles_and_video_value_range_require_v1_27_and_validate() {
+    let body = r#"
+pipeline:
+  workflow:
+    manifest: {}
+    publication_mode: commit_only
+    inputs:
+      num_frames:
+        contract: { dtype: int64, shape: [1] }
+        role: { kind: runtime, version: "1.0", role: num_frames }
+        source: { kind: request }
+        required: false
+        default: 17
+      fps:
+        contract: { dtype: float32, shape: [1] }
+        role: { kind: runtime, version: "1.0", role: fps }
+        source: { kind: request }
+        required: false
+        default: 24.0
+      enable_audio:
+        contract: { dtype: bool, shape: [1] }
+        role: { kind: runtime, version: "1.0", role: enable_audio }
+        source: { kind: request }
+        required: false
+        default: false
+      action_in:
+        contract: { dtype: float32, shape: [1, steps, 64], batch_layout: { kind: request_aligned, axis: 0 } }
+        role: { kind: runtime, version: "1.0", role: action_input }
+        source: { kind: request }
+        required: false
+        present_as: has_action
+      action_domain:
+        contract: { dtype: int64, shape: [1] }
+        role: { kind: runtime, version: "1.0", role: action_domain_id }
+        source: { kind: request }
+        required: false
+        default: 0
+      video_ref:
+        contract: { dtype: uint8, shape: [video_bytes] }
+        role: { kind: runtime, version: "1.0", role: video_media }
+        source: { kind: request }
+        required: false
+        present_as: has_video
+    outputs:
+      video:
+        contract: { dtype: float32, shape: [1, 3, frames, height, width], batch_layout: { kind: request_aligned, axis: 0 } }
+        role: video
+        family: { kind: materialized }
+        value_range: negative_one_to_one
+        stage: pre_adapter
+      audio:
+        contract: { dtype: float32, shape: [1, 2, samples], batch_layout: { kind: request_aligned, axis: 0 } }
+        role: audio
+        family: { kind: materialized }
+        stage: pre_adapter
+        media:
+          container: raw
+          encoding: pcm_f32_le
+          sample_rate_hz: 48000
+          channels: 2
+      actions:
+        contract: { dtype: float32, shape: [1, steps, 64], batch_layout: { kind: request_aligned, axis: 0 } }
+        role: action
+        family: { kind: materialized }
+        stage: pre_adapter
+    components:
+      world_gen:
+        implementation: { kind: onnx, artifact: world.onnx }
+        ports:
+          inputs:
+            num_frames: { dtype: int64, shape: [1] }
+            fps: { dtype: float32, shape: [1] }
+            enable_audio: { dtype: bool, shape: [1] }
+            action_domain: { dtype: int64, shape: [1] }
+          outputs:
+            video: { dtype: float32, shape: [1, 3, frames, height, width], batch_layout: { kind: request_aligned, axis: 0 } }
+            audio: { dtype: float32, shape: [1, 2, samples], batch_layout: { kind: request_aligned, axis: 0 } }
+            actions: { dtype: float32, shape: [1, steps, 64], batch_layout: { kind: request_aligned, axis: 0 } }
+    steps:
+      - kind: invoke
+        component: world_gen
+        inputs: { num_frames: num_frames, fps: fps, enable_audio: enable_audio, action_domain: action_domain }
+        outputs: { video: v_out, audio: a_out, actions: act_out }
+      - kind: emit
+        value: v_out
+        output: video
+        mode: replace
+      - kind: emit
+        value: a_out
+        output: audio
+        mode: replace
+      - kind: emit
+        value: act_out
+        output: actions
+        mode: replace
+"#;
+
+    let old = parse_metadata(&format!("schema_version: \"v1.26\"\n{body}"), Some("yaml"))
+        .expect("typed parse succeeds before semantic version gating");
+    let errors = validate_metadata(&old).expect_err("v1.26 must reject v1.27 world-model roles");
+    let joined = errors.join("\n");
+    assert!(joined.contains("v1.27"), "{joined}");
+
+    let current = parse_metadata(&format!("schema_version: \"v1.27\"\n{body}"), Some("yaml"))
+        .expect("v1.27 world-model metadata parses");
+    validate_metadata(&current).expect("v1.27 world-model metadata validates cleanly");
+
+    let missing_range = body.replace("        value_range: negative_one_to_one\n", "");
+    let missing_range = parse_metadata(
+        &format!("schema_version: \"v1.27\"\n{missing_range}"),
+        Some("yaml"),
+    )
+    .expect("parses");
+    let errors = validate_metadata(&missing_range)
+        .expect_err("video output without value_range must be rejected");
+    assert!(
+        errors
+            .join("\n")
+            .contains("workflow video output 'video' must declare value_range"),
+        "{errors:?}"
+    );
+}
+

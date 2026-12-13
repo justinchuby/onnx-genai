@@ -3239,14 +3239,14 @@ mod tests {
     fn conv_claim_and_factory_share_the_registered_rank_boundary() {
         let ep = CpuExecutionProvider::new().unwrap();
         let node = Node::new(NodeId(0), "Conv", vec![], vec![]);
-        for rank in [2, 5] {
+        for rank in [2, 6] {
             let shapes = vec![onnx_runtime_ir::static_shape(vec![2; rank]); 2];
             let claim = ep.supports_op(&node, 18, &shapes, &[DataType::Float32; 2], &[]);
             let reason = claim
                 .reason()
                 .expect("unsupported ranks must fail during claim");
             assert!(
-                reason.contains("matching rank-3 NCL or rank-4 NCHW"),
+                reason.contains("matching rank-3 NCL, rank-4 NCHW, or rank-5 NCDHW"),
                 "{reason}"
             );
             let concrete = vec![vec![2; rank]; 2];

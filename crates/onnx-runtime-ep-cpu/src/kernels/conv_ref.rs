@@ -72,8 +72,14 @@ pub struct ConvKernel {
     w_shape: Vec<usize>,
     output_shape: Vec<usize>,
     group: usize,
-    geometry: Conv2dGeometry,
+    geometry: ConvGeometry,
     relu: bool,
+}
+
+#[derive(Clone, Copy)]
+enum ConvGeometry {
+    D2(Conv2dGeometry),
+    D3(Conv3dGeometry),
 }
 
 /// Factory-resolved physical geometry. Logical rank-3 I/O remains NCL, while
@@ -86,6 +92,17 @@ struct Conv2dGeometry {
     strides: [usize; 2],
     dilations: [usize; 2],
     pads: [usize; 4],
+}
+
+/// Factory-resolved 3D physical geometry for rank-5 NCDHW video/volumetric convolutions.
+#[derive(Clone, Copy)]
+struct Conv3dGeometry {
+    x: [usize; 5],
+    w: [usize; 5],
+    output: [usize; 5],
+    strides: [usize; 3],
+    dilations: [usize; 3],
+    pads: [usize; 6],
 }
 
 fn positive_attribute(node: &Node, name: &str, rank: usize, default: usize) -> Result<Vec<usize>> {
@@ -266,17 +283,16 @@ impl KernelFactory for ConvFactory {
             Some("Relu")
         );
         let geometry = if spatial_rank == 1 {
-            Conv2dGeometry {
+            ConvGeometry::D2(Conv2dGeometry {
                 x: [x_shape[0], x_shape[1], 1, x_shape[2]],
                 w: [w_shape[0], w_shape[1], 1, w_shape[2]],
                 output: [output_shape[0], output_shape[1], 1, output_shape[2]],
                 strides: [1, strides[0]],
                 dilations: [1, dilations[0]],
                 pads: [0, pads[0], 0, pads[1]],
-            }
-        } else {
-            // The matching rank-3/rank-4 check above leaves only 2D here.
-            Conv2dGeometry {
+            })
+        } else if spatial_rank == 2 {
+            ConvGeometry::D2(Conv2dGeometry {
                 x: [x_shape[0], x_shape[1], x_shape[2], x_shape[3]],
                 w: [w_shape[0], w_shape[1], w_shape[2], w_shape[3]],
                 output: [
@@ -288,7 +304,23 @@ impl KernelFactory for ConvFactory {
                 strides: [strides[0], strides[1]],
                 dilations: [dilations[0], dilations[1]],
                 pads: [pads[0], pads[1], pads[2], pads[3]],
-            }
+            })
+        } else {
+            // The matching rank-3/rank-4/rank-5 check above leaves only 3D here.
+            ConvGeometry::D3(Conv3dGeometry {
+                x: [x_shape[0], x_shape[1], x_shape[2], x_shape[3], x_shape[4]],
+                w: [w_shape[0], w_shape[1], w_shape[2], w_shape[3], w_shape[4]],
+                output: [
+                    output_shape[0],
+                    output_shape[1],
+                    output_shape[2],
+                    output_shape[3],
+                    output_shape[4],
+                ],
+                strides: [strides[0], strides[1], strides[2]],
+                dilations: [dilations[0], dilations[1], dilations[2]],
+                pads: [pads[0], pads[1], pads[2], pads[3], pads[4], pads[5]],
+            })
         };
         Ok(Box::new(ConvKernel {
             backend: self.backend,
@@ -378,28 +410,31 @@ impl ConvKernel {
             .map(|value| to_dense_f32_widen(OP, value))
             .transpose()?;
 
-        // Try Tier 1 (BNNS) for undilated convolutions, unless the pointwise
+        // Try Tier 1 (BNNS) for undilated 1D/2D convolutions, unless the pointwise
         // guard below says BNNS would lose. See skip_bnns_for_pointwise_1x1.
         #[cfg(any(target_os = "macos", target_os = "ios"))]
         {
-            if matches!(
-                &plan,
-                workspace::Plan::Gemm {
-                    bnns: workspace::BnnsAttempt::Eligible,
-                    ..
-                }
-            ) && let Some(result) = bnns::bnns_conv_execute(
-                &x,
-                &weights,
-                bias.as_deref(),
-                &self.geometry.x,
-                &self.geometry.w,
-                &self.geometry.output,
-                &self.geometry.strides,
-                &self.geometry.pads,
-                1,
-                self.relu,
-            ) {
+            if let ConvGeometry::D2(g2) = &self.geometry
+                && matches!(
+                    &plan,
+                    workspace::Plan::Gemm {
+                        bnns: workspace::BnnsAttempt::Eligible,
+                        ..
+                    }
+                )
+                && let Some(result) = bnns::bnns_conv_execute(
+                    &x,
+                    &weights,
+                    bias.as_deref(),
+                    &g2.x,
+                    &g2.w,
+                    &g2.output,
+                    &g2.strides,
+                    &g2.pads,
+                    1,
+                    self.relu,
+                )
+            {
                 CONV_BNNS_TEST_HITS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                 #[cfg(test)]
                 APPLE_CONV_LAST_DISPATCH.with(|route| route.set(Some(AppleConvDispatch::Bnns)));
@@ -415,18 +450,20 @@ impl ConvKernel {
         // (M=1, K=kernel_size per group), so the im2col expansion costs more in
         // memory traffic than it saves in arithmetic density.
         #[cfg(target_arch = "aarch64")]
-        if matches!(plan, workspace::Plan::Depthwise) {
+        if let ConvGeometry::D2(g2) = &self.geometry
+            && matches!(plan, workspace::Plan::Depthwise)
+        {
             CONV_NEON_DEPTHWISE_TEST_HITS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             let result = neon_depthwise::depthwise_conv_execute(
                 &x,
                 &weights,
                 bias.as_deref(),
-                &self.geometry.x,
-                &self.geometry.w,
-                &self.geometry.output,
-                &self.geometry.strides,
-                &self.geometry.dilations,
-                &self.geometry.pads,
+                &g2.x,
+                &g2.w,
+                &g2.output,
+                &g2.strides,
+                &g2.dilations,
+                &g2.pads,
                 self.relu,
             );
             write_dense_f32_narrow(OP, &mut outputs[0], &result)?;
@@ -825,7 +862,81 @@ fn im2col(
     }
 }
 
-/// One GEMM driver for ordinary and grouped convolution. Pointwise geometry
+/// 3D im2col for rank-5 NCDHW convolutions (e.g. causal video VAEs).
+/// Hoists depth/height bounds outside the inner width loop and copies contiguous
+/// spans whenever `sw == 1`.
+#[allow(clippy::too_many_arguments)]
+fn im2col_3d(
+    input: &[f32],
+    c: usize,
+    id: usize,
+    ih: usize,
+    iw: usize,
+    kd: usize,
+    kh: usize,
+    kw: usize,
+    strides: &[usize; 3],
+    dilations: &[usize; 3],
+    pads: &[usize; 6],
+    od: usize,
+    oh: usize,
+    ow: usize,
+    col: &mut [f32],
+) {
+    let (pd, pt, pl) = (pads[0], pads[1], pads[2]);
+    let (sd, sh, sw) = (strides[0], strides[1], strides[2]);
+    let (dd, dh, dw) = (dilations[0], dilations[1], dilations[2]);
+    let plane_in = ih * iw;
+    let vol_in = id * plane_in;
+    let plane_out = oh * ow;
+    let mut idx = 0;
+    for ch in 0..c {
+        let co = ch * vol_in;
+        for kd_i in 0..kd {
+            let kernel_d = kd_i * dd;
+            for kh_i in 0..kh {
+                let kernel_h = kh_i * dh;
+                for kw_i in 0..kw {
+                    let kernel_w = kw_i * dw;
+                    let begin = pl.saturating_sub(kernel_w).div_ceil(sw).min(ow);
+                    let end = (pl + iw).saturating_sub(kernel_w).div_ceil(sw).min(ow);
+                    for o_d in 0..od {
+                        let i_d = (o_d * sd + kernel_d).wrapping_sub(pd);
+                        if i_d >= id || begin == end {
+                            col[idx..idx + plane_out].fill(0.0);
+                            idx += plane_out;
+                            continue;
+                        }
+                        let depth_base = co + i_d * plane_in;
+                        for o_h in 0..oh {
+                            let row = &mut col[idx..idx + ow];
+                            idx += ow;
+                            let i_h = (o_h * sh + kernel_h).wrapping_sub(pt);
+                            if i_h >= ih {
+                                row.fill(0.0);
+                                continue;
+                            }
+                            row[..begin].fill(0.0);
+                            row[end..].fill(0.0);
+                            let input_row = &input[depth_base + i_h * iw..][..iw];
+                            let first = begin * sw + kernel_w - pl;
+                            let valid = &mut row[begin..end];
+                            if sw == 1 {
+                                valid.copy_from_slice(&input_row[first..first + valid.len()]);
+                            } else {
+                                for (offset, value) in valid.iter_mut().enumerate() {
+                                    *value = input_row[first + offset * sw];
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// One GEMM driver for ordinary, grouped, 2D, and 3D convolution. Pointwise geometry
 /// borrows each group's input directly; other geometry reuses one im2col buffer
 /// across every batch and group. Output stays staged until all work succeeds.
 fn convolution_gemm_execute(
@@ -839,26 +950,27 @@ fn convolution_gemm_execute(
     if plan.output_len == 0 {
         return Ok(vec![]);
     }
-    let g = plan.geometry;
+    let geometry = plan.geometry;
     let group = plan.group;
+    let (batch, ic, oc, in_spatial) = match &geometry {
+        ConvGeometry::D2(g) => (g.x[0], g.x[1], g.w[0], g.x[2] * g.x[3]),
+        ConvGeometry::D3(g) => (g.x[0], g.x[1], g.w[0], g.x[2] * g.x[3] * g.x[4]),
+    };
     if x.len() != plan.input_len
         || weights.len() != plan.weight_len
-        || bias.is_some_and(|v| v.len() != g.w[0])
+        || bias.is_some_and(|v| v.len() != oc)
     {
         return Err(EpError::KernelFailed(format!(
-            "Conv GEMM prepared X/W/B lengths ({}/{}/{:?}) do not match geometry X={:?}, W={:?}; preserve the complete prepared tensors",
+            "Conv GEMM prepared X/W/B lengths ({}/{}/{:?}) do not match prepared sizes ({}/{}/{}); preserve the complete prepared tensors",
             x.len(),
             weights.len(),
             bias.map(<[f32]>::len),
-            g.x,
-            g.w
+            plan.input_len,
+            plan.weight_len,
+            oc,
         )));
     }
-    let (batch, ic, ih, iw) = (g.x[0], g.x[1], g.x[2], g.x[3]);
-    let (oc, kh, kw) = (g.w[0], g.w[2], g.w[3]);
-    let (oh, ow) = (g.output[2], g.output[3]);
     let (m, k, n) = (plan.m, plan.k, plan.n);
-    let (strides, dilations, pads) = (&g.strides, &g.dilations, &g.pads);
     let ic_per_group = ic / group;
     let oc_per_group = m;
     let is_1x1 = plan.pointwise;
@@ -866,8 +978,8 @@ fn convolution_gemm_execute(
     let mut output = vec![0.0f32; plan.output_len];
     for b in 0..batch {
         for g in 0..group {
-            let x_offset = b * ic * ih * iw + g * ic_per_group * ih * iw;
-            let x_group = &x[x_offset..][..ic_per_group * ih * iw];
+            let x_offset = b * ic * in_spatial + g * ic_per_group * in_spatial;
+            let x_group = &x[x_offset..][..ic_per_group * in_spatial];
             let w_offset = g * oc_per_group * k;
             let w_group = &weights[w_offset..][..oc_per_group * k];
             let o_offset = b * oc * n + g * oc_per_group * n;
@@ -877,20 +989,39 @@ fn convolution_gemm_execute(
                     phase.run_f32(w_group, x_group, o_group)?;
                 }
             } else {
-                im2col(
-                    x_group,
-                    ic_per_group,
-                    ih,
-                    iw,
-                    kh,
-                    kw,
-                    strides,
-                    dilations,
-                    pads,
-                    oh,
-                    ow,
-                    col,
-                );
+                match &geometry {
+                    ConvGeometry::D2(g2) => im2col(
+                        x_group,
+                        ic_per_group,
+                        g2.x[2],
+                        g2.x[3],
+                        g2.w[2],
+                        g2.w[3],
+                        &g2.strides,
+                        &g2.dilations,
+                        &g2.pads,
+                        g2.output[2],
+                        g2.output[3],
+                        col,
+                    ),
+                    ConvGeometry::D3(g3) => im2col_3d(
+                        x_group,
+                        ic_per_group,
+                        g3.x[2],
+                        g3.x[3],
+                        g3.x[4],
+                        g3.w[2],
+                        g3.w[3],
+                        g3.w[4],
+                        &g3.strides,
+                        &g3.dilations,
+                        &g3.pads,
+                        g3.output[2],
+                        g3.output[3],
+                        g3.output[4],
+                        col,
+                    ),
+                }
                 if k != 0 {
                     phase.run_f32(w_group, col, o_group)?;
                 }
@@ -1327,8 +1458,11 @@ impl GemmFixture {
             dilations: dilations.try_into().unwrap(),
             pads: pads.try_into().unwrap(),
         };
-        let plan =
-            workspace::GemmPlan::new(&g, group, crate::backend::CpuBackend::from_env().unwrap())?;
+        let plan = workspace::GemmPlan::new(
+            ConvGeometry::D2(g),
+            group,
+            crate::backend::CpuBackend::from_env().unwrap(),
+        )?;
         let backing = vec![0u128; (plan.requirement().capacity.preferred() as usize).div_ceil(16)];
         Ok(Self { plan, backing })
     }
@@ -2025,7 +2159,7 @@ mod tests {
         for (x, w) in [
             (vec![], vec![]),
             (vec![1, 2], vec![3, 2]),
-            (vec![1, 2, 3, 4, 5], vec![3, 2, 1, 1, 1]),
+            (vec![1, 2, 3, 4, 5, 6], vec![3, 2, 1, 1, 1, 1]),
             (vec![1, 2, 3], vec![3, 2, 1, 1]),
         ] {
             let error = ConvFactory::new(crate::backend::CpuBackend::from_env().unwrap())
@@ -2034,7 +2168,7 @@ mod tests {
                 .expect("unsupported logical ranks must fail at the factory")
                 .to_string();
             assert!(
-                error.contains("matching rank-3 NCL or rank-4 NCHW"),
+                error.contains("matching rank-3 NCL, rank-4 NCHW, or rank-5 NCDHW"),
                 "{error}"
             );
             assert!(error.contains(&format!("X={x:?}, W={w:?}")), "{error}");
@@ -2062,12 +2196,15 @@ mod tests {
         assert_eq!(kernel.x_shape, [2, 6, 9]);
         assert_eq!(kernel.w_shape, [4, 3, 3]);
         assert_eq!(kernel.output_shape, [2, 4, 3]);
-        assert_eq!(kernel.geometry.x, [2, 6, 1, 9]);
-        assert_eq!(kernel.geometry.w, [4, 3, 1, 3]);
-        assert_eq!(kernel.geometry.output, [2, 4, 1, 3]);
-        assert_eq!(kernel.geometry.strides, [1, 2]);
-        assert_eq!(kernel.geometry.dilations, [1, 3]);
-        assert_eq!(kernel.geometry.pads, [0, 1, 0, 2]);
+        let ConvGeometry::D2(g2) = kernel.geometry else {
+            panic!("expected 2D physical geometry for 1D Conv");
+        };
+        assert_eq!(g2.x, [2, 6, 1, 9]);
+        assert_eq!(g2.w, [4, 3, 1, 3]);
+        assert_eq!(g2.output, [2, 4, 1, 3]);
+        assert_eq!(g2.strides, [1, 2]);
+        assert_eq!(g2.dilations, [1, 3]);
+        assert_eq!(g2.pads, [0, 1, 0, 2]);
         node.attributes
             .insert("strides".into(), Attribute::Ints(vec![2, 1]));
         node.attributes
@@ -2082,13 +2219,194 @@ mod tests {
             .as_any()
             .downcast_ref::<ConvKernel>()
             .unwrap();
-        assert_eq!(kernel.x_shape, kernel.geometry.x);
-        assert_eq!(kernel.w_shape, kernel.geometry.w);
-        assert_eq!(kernel.output_shape, kernel.geometry.output);
-        assert_eq!(kernel.geometry.output, [1, 4, 4, 8]);
-        assert_eq!(kernel.geometry.strides, [2, 1]);
-        assert_eq!(kernel.geometry.dilations, [2, 2]);
-        assert_eq!(kernel.geometry.pads, [1, 0, 2, 3]);
+        let ConvGeometry::D2(g2) = kernel.geometry else {
+            panic!("expected 2D physical geometry for 2D Conv");
+        };
+        assert_eq!(kernel.x_shape, g2.x);
+        assert_eq!(kernel.w_shape, g2.w);
+        assert_eq!(kernel.output_shape, g2.output);
+        assert_eq!(g2.output, [1, 4, 4, 8]);
+        assert_eq!(g2.strides, [2, 1]);
+        assert_eq!(g2.dilations, [2, 2]);
+        assert_eq!(g2.pads, [1, 0, 2, 3]);
+    }
+
+    #[test]
+    fn conv3d_ncdhw_matches_exact_reference_across_causal_pointwise_grouped_and_strided() {
+        #[allow(clippy::too_many_arguments)]
+        fn naive_conv3d(
+            x: &[f32],
+            w: &[f32],
+            b: Option<&[f32]>,
+            x_shape: [usize; 5],
+            w_shape: [usize; 5],
+            y_shape: [usize; 5],
+            strides: [usize; 3],
+            dilations: [usize; 3],
+            pads: [usize; 6],
+            group: usize,
+        ) -> Vec<f32> {
+            let [n, ic, id, ih, iw] = x_shape;
+            let [oc, ic_g, kd, kh, kw] = w_shape;
+            let [_, _, od, oh, ow] = y_shape;
+            let oc_g = oc / group;
+            let mut y = vec![0.0f32; n * oc * od * oh * ow];
+            for bi in 0..n {
+                for g in 0..group {
+                    for o in 0..oc_g {
+                        let oc_idx = g * oc_g + o;
+                        let bias_val = b.map_or(0.0, |bv| bv[oc_idx]);
+                        for d in 0..od {
+                            for h in 0..oh {
+                                for ww in 0..ow {
+                                    let mut acc = bias_val;
+                                    for c in 0..ic_g {
+                                        let ic_idx = g * ic_g + c;
+                                        for fz in 0..kd {
+                                            let iz = (d * strides[0] + fz * dilations[0]) as isize
+                                                - pads[0] as isize;
+                                            if iz < 0 || iz >= id as isize {
+                                                continue;
+                                            }
+                                            for fy in 0..kh {
+                                                let iy = (h * strides[1] + fy * dilations[1])
+                                                    as isize
+                                                    - pads[1] as isize;
+                                                if iy < 0 || iy >= ih as isize {
+                                                    continue;
+                                                }
+                                                for fx in 0..kw {
+                                                    let ix = (ww * strides[2] + fx * dilations[2])
+                                                        as isize
+                                                        - pads[2] as isize;
+                                                    if ix < 0 || ix >= iw as isize {
+                                                        continue;
+                                                    }
+                                                    let x_idx = (((bi * ic + ic_idx) * id
+                                                        + iz as usize)
+                                                        * ih
+                                                        + iy as usize)
+                                                        * iw
+                                                        + ix as usize;
+                                                    let w_idx = (((oc_idx * ic_g + c) * kd + fz)
+                                                        * kh
+                                                        + fy)
+                                                        * kw
+                                                        + fx;
+                                                    acc += x[x_idx] * w[w_idx];
+                                                }
+                                            }
+                                        }
+                                    }
+                                    let y_idx =
+                                        (((bi * oc + oc_idx) * od + d) * oh + h) * ow + ww;
+                                    y[y_idx] = acc;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            y
+        }
+
+        let backend = crate::backend::CpuBackend::from_env().unwrap();
+        let factory = ConvFactory::new(backend);
+
+        // Case 1: Causal 3x3x3 conv (Wan2.2 VAE style: asymmetric temporal pad [2, 1, 1, 0, 1, 1])
+        // Case 2: Pointwise 1x1x1 shortcut conv
+        // Case 3: Grouped strided + dilated 3D conv
+        let cases = [
+            (
+                [2, 4, 3, 4, 5],
+                [6, 4, 3, 3, 3],
+                [1, 1, 1],
+                [1, 1, 1],
+                [2, 1, 1, 0, 1, 1],
+                1usize,
+                [2, 6, 3, 4, 5],
+            ),
+            (
+                [1, 8, 2, 3, 4],
+                [12, 8, 1, 1, 1],
+                [1, 1, 1],
+                [1, 1, 1],
+                [0, 0, 0, 0, 0, 0],
+                1usize,
+                [1, 12, 2, 3, 4],
+            ),
+            (
+                [1, 4, 5, 5, 6],
+                [6, 2, 2, 2, 3],
+                [2, 1, 2],
+                [1, 2, 1],
+                [0, 1, 1, 1, 1, 0],
+                2usize,
+                [1, 6, 3, 5, 3],
+            ),
+        ];
+
+        for (case_idx, (x_shape, w_shape, strides, dilations, pads, group, y_shape)) in
+            cases.into_iter().enumerate()
+        {
+            let mut node = Node::new(NodeId(0), OP, vec![], vec![]);
+            node.attributes
+                .insert("group".into(), Attribute::Int(group as i64));
+            node.attributes.insert(
+                "strides".into(),
+                Attribute::Ints(strides.iter().map(|&v| v as i64).collect()),
+            );
+            node.attributes.insert(
+                "dilations".into(),
+                Attribute::Ints(dilations.iter().map(|&v| v as i64).collect()),
+            );
+            node.attributes.insert(
+                "pads".into(),
+                Attribute::Ints(pads.iter().map(|&v| v as i64).collect()),
+            );
+            let x_vals: Vec<f32> = (0..numel(&x_shape))
+                .map(|i| ((i * 17 + 3) % 23) as f32 * 0.1 - 1.0)
+                .collect();
+            let w_vals: Vec<f32> = (0..numel(&w_shape))
+                .map(|i| ((i * 13 + 5) % 19) as f32 * 0.08 - 0.7)
+                .collect();
+            let b_vals: Vec<f32> = (0..w_shape[0])
+                .map(|i| i as f32 * 0.15 - 0.4)
+                .collect();
+            let expected = naive_conv3d(
+                &x_vals,
+                &w_vals,
+                Some(&b_vals),
+                x_shape,
+                w_shape,
+                y_shape,
+                strides,
+                dilations,
+                pads,
+                group,
+            );
+            let kernel = factory
+                .create(&node, &[x_shape.to_vec(), w_shape.to_vec(), vec![w_shape[0]]])
+                .unwrap();
+            let x = Owned::f32(&x_shape, &x_vals);
+            let w = Owned::f32(&w_shape, &w_vals);
+            let b = Owned::f32(&[w_shape[0]], &b_vals);
+            let mut y = Owned::zeros_f32(&y_shape);
+            crate::kernels::testutil::PreparedTestKernel::execute_prepared(
+                kernel.as_ref(),
+                &[x.view(), w.view(), b.view()],
+                &mut [y.view_mut()],
+            )
+            .unwrap();
+            let actual = y.to_f32();
+            assert_eq!(actual.len(), expected.len(), "case {case_idx}");
+            for (idx, (&a, &e)) in actual.iter().zip(&expected).enumerate() {
+                assert!(
+                    (a - e).abs() < 1e-4,
+                    "case {case_idx} index {idx}: actual={a}, expected={e}"
+                );
+            }
+        }
     }
 
     #[test]

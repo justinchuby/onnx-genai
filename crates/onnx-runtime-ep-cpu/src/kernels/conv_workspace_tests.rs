@@ -13,11 +13,14 @@ fn grouped() -> (Box<dyn Kernel>, Conv2dGeometry) {
     let kernel = ConvFactory::new(crate::backend::CpuBackend::from_env().unwrap())
         .create(&node, &[vec![2, 4, 5, 7], vec![6, 2, 2, 3]])
         .unwrap();
-    let g = kernel
+    let ConvGeometry::D2(g) = kernel
         .as_any()
         .downcast_ref::<ConvKernel>()
         .unwrap()
-        .geometry;
+        .geometry
+    else {
+        panic!("expected 2D geometry");
+    };
     (kernel, g)
 }
 #[test]
@@ -394,7 +397,9 @@ fn fallible_bnns_attempt_keeps_untouched_or_funded_complete_fallback() {
             .create(&node, &[vec![1, 3, 5, 5], vec![2, 3, 3, 3]])
             .unwrap();
         let concrete = kernel.as_any().downcast_ref::<ConvKernel>().unwrap();
-        let g = concrete.geometry;
+        let ConvGeometry::D2(g) = concrete.geometry else {
+            panic!("expected 2D geometry");
+        };
         assert!(matches!(
             workspace::Plan::new(concrete).unwrap(),
             workspace::Plan::Gemm {

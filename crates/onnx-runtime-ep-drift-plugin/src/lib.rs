@@ -2144,7 +2144,9 @@ impl ExecutionProvider for DriftProvider {
                 return float_inputs && region::Activation::new(node, opset, shapes).is_some();
             }
             if node.op_type == "Conv" {
-                return float_inputs && region::Conv2d::new(node, opset, shapes).is_some();
+                return float_inputs
+                    && (region::Conv2d::new(node, opset, shapes).is_some()
+                        || region::Conv3d::new(node, opset, shapes).is_some());
             }
             if matches!(node.op_type.as_str(), "DepthToSpace" | "SpaceToDepth") {
                 return transpose::FlatTranspose::space_depth(node, opset, shapes)
@@ -2657,6 +2659,9 @@ impl ExecutionProvider for DriftProvider {
             return activation.compile(&self.backend, shapes);
         }
         if let Some(convolution) = region::Conv2d::new(node, opset, shapes) {
+            return convolution.compile(&self.backend, shapes);
+        }
+        if let Some(convolution) = region::Conv3d::new(node, opset, shapes) {
             return convolution.compile(&self.backend, shapes);
         }
         if let Some(permutation) = transpose::FlatTranspose::space_depth(node, opset, shapes) {

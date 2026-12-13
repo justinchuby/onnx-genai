@@ -1,5 +1,13 @@
 # Examples
 
+## Omnimodal World Model Studio
+
+[`world-model/index.html`](world-model/index.html) is a self-contained browser
+workbench driving `POST /v1/infer` (NVIDIA NIM), `POST /v1/videos` (+ async job
+polling and `POST /v1/videos/sync` MP4 + 48 kHz audio streaming),
+`POST /v1/images/generations`, `POST /v1/actions/generations`, and
+`POST /v1/chat/completions`. See [`world-model/README.md`](world-model/README.md).
+
 ## Realtime text and microphone client
 
 [`realtime/index.html`](realtime/index.html) is a self-contained browser client

@@ -4408,35 +4408,53 @@ impl WorkflowRuntime {
         let mut names = std::collections::BTreeSet::new();
         collect_program_components(&workflow.steps, &mut names);
         #[cfg(feature = "native-backend")]
-        let native_components = {
-            let prepared = if let Some(source) =
-                self.worker.hosted_program_sources.borrow().as_ref()
-            {
-                source.subset(&names)
+        let (native_components, share_ort_sessions) = {
+            if let Some(source) = self.worker.hosted_program_sources.borrow().as_ref() {
+                let prepared = source.subset(&names);
+                for name in &names {
+                    if matches!(
+                        &workflow.components[name].implementation,
+                        ComponentImplementation::Onnx { .. } | ComponentImplementation::Graph
+                    ) {
+                        anyhow::ensure!(
+                            prepared.contains(name),
+                            "named workflow component '{name}' has no original loaded graph/weight owner; include it in the package's admitted component inventory before publication"
+                        );
+                    }
+                }
+                (Some(RefCell::new(prepared.build()?)), false)
             } else if let Some(source) = self.backend.native_components.as_ref() {
-                source.borrow().prepare_program_sources(&names)?
+                let prepared = source.borrow().prepare_program_sources(&names)?;
+                for name in &names {
+                    if matches!(
+                        &workflow.components[name].implementation,
+                        ComponentImplementation::Onnx { .. } | ComponentImplementation::Graph
+                    ) {
+                        anyhow::ensure!(
+                            prepared.contains(name),
+                            "named workflow component '{name}' has no original loaded graph/weight owner; include it in the package's admitted component inventory before publication"
+                        );
+                    }
+                }
+                (Some(RefCell::new(prepared.build()?)), false)
+            } else if !self.backend.models.sessions.is_empty() {
+                (None, true)
             } else {
                 anyhow::bail!(
                     "named workflow has no admitted loaded graph/weight source inventory; reload through the Native Engine source loader"
                 );
-            };
-            for name in &names {
-                if matches!(
-                    &workflow.components[name].implementation,
-                    ComponentImplementation::Onnx { .. } | ComponentImplementation::Graph
-                ) {
-                    anyhow::ensure!(
-                        prepared.contains(name),
-                        "named workflow component '{name}' has no original loaded graph/weight owner; include it in the package's admitted component inventory before publication"
-                    );
-                }
             }
-            Some(RefCell::new(prepared.build()?))
         };
         #[cfg(feature = "native-backend")]
         {
             directory.spec.workflow = workflow.clone();
-            let mut models = self.backend.models.session_free_sibling(directory);
+            let mut models = if share_ort_sessions {
+                self.backend
+                    .models
+                    .shared_session_sibling(directory, &names)
+            } else {
+                self.backend.models.session_free_sibling(directory)
+            };
             if let Some(set) = &native_components {
                 models
                     .graph_io_metadata

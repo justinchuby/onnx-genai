@@ -411,6 +411,7 @@ pub struct AppState {
     pub(crate) sessions: SessionRegistry,
     pub(crate) completion_controls: crate::completion_control::CompletionControls,
     pub(crate) slot_storage: Option<Arc<crate::slot_storage::SlotStorage>>,
+    pub(crate) video_jobs: crate::video_jobs::VideoJobStore,
     pub(crate) config: ServerConfig,
 }
 
@@ -811,6 +812,7 @@ impl AppState {
             completion_controls: crate::completion_control::CompletionControls::new(
                 config.max_queue_depth,
             ),
+            video_jobs: crate::video_jobs::VideoJobStore::new(),
             config,
         })
     }
@@ -1407,6 +1409,7 @@ fn build_selected_handle(
         multimodal,
         speech: None,
         image_pipeline: None,
+        world_model: None,
     });
     if let Some(prepared) = &publication_prepared {
         prepared.checkpoint(onnx_genai_engine::ModelLoadPhase::PublishModel)?;
@@ -1443,6 +1446,7 @@ fn build_pipeline_handle(
     }
 
     let image_pipeline = crate::image_generation::ImagePipelineSpec::from_pipeline(&directory.spec);
+    let world_model = crate::world_model::WorldModelSpec::from_pipeline(&directory.spec);
     let metadata_path = onnx_genai_metadata::find_metadata_path(model_dir);
     let (tool_protocol, tool_protocol_metadata_path) =
         resolve_tool_protocol(directory.metadata.as_ref(), metadata_path.as_deref())?;
@@ -1554,6 +1558,7 @@ fn build_pipeline_handle(
         multimodal: Some(multimodal),
         speech,
         image_pipeline,
+        world_model,
     }))
 }
 

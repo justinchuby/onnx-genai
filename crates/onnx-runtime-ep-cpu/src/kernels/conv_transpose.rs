@@ -4,7 +4,10 @@ use onnx_runtime_ep_api::{EpError, Kernel, KernelFactory, Result, TensorMut, Ten
 use onnx_runtime_ir::{Attribute, DataType, Node};
 
 use crate::dispatch_float;
-use crate::dtype::{ComputeDomain, NumericElem, to_dense, write_dense};
+use crate::dtype::{
+    ComputeDomain, NumericElem, to_dense, to_dense_f32_widen, write_dense, write_dense_f32_narrow,
+};
+use crate::kernels::matmul::operation::OperationPlan;
 use crate::strided::numel;
 
 use super::check_arity;
@@ -241,6 +244,179 @@ impl ConvTransposeKernel {
         Ok((output, pads))
     }
 
+    fn execute_1d_gemm(
+        &self,
+        inputs: &[TensorView],
+        outputs: &mut [TensorMut],
+    ) -> Result<()> {
+        let x_shape = inputs[0].shape;
+        let w_shape = inputs[1].shape;
+        let input_len = x_shape[2];
+        let (output_spatial, pads) = self.output_geometry(&[input_len])?;
+        let output_len = output_spatial[0];
+        let output_channels = w_shape[1]
+            .checked_mul(self.group)
+            .ok_or_else(|| EpError::KernelFailed("ConvTranspose: channel count overflow".into()))?;
+        let expected = [x_shape[0], output_channels, output_len];
+        if outputs[0].shape != expected {
+            return Err(EpError::KernelFailed(format!(
+                "ConvTranspose: output shape {:?}, expected {expected:?}",
+                outputs[0].shape
+            )));
+        }
+        if inputs[0].dtype != inputs[1].dtype || outputs[0].dtype != inputs[0].dtype {
+            return Err(EpError::KernelFailed(
+                "ConvTranspose: X, W, and Y must have the same dtype".into(),
+            ));
+        }
+        let bias = inputs
+            .get(2)
+            .filter(|view| view.dtype != DataType::Undefined);
+        if bias.is_some_and(|bias| bias.dtype != inputs[0].dtype || bias.shape != [output_channels])
+        {
+            return Err(EpError::KernelFailed(format!(
+                "ConvTranspose: B must have shape [{output_channels}] and match X dtype"
+            )));
+        }
+
+        let x = to_dense_f32_widen("ConvTranspose", &inputs[0])?;
+        let w = to_dense_f32_widen("ConvTranspose", &inputs[1])?;
+        let bias = bias
+            .map(|view| to_dense_f32_widen("ConvTranspose", view))
+            .transpose()?;
+
+        let batch = x_shape[0];
+        let total_output = numel(&expected);
+        if total_output == 0 {
+            return write_dense_f32_narrow("ConvTranspose", &mut outputs[0], &[]);
+        }
+
+        let ic = x_shape[1];
+        let ic_g = ic / self.group;
+        let oc_g = w_shape[1];
+        let kw = self.kernel_shape[0];
+        let stride = self.strides[0];
+        let dilation = self.dilations[0];
+        let pad_left = pads[0];
+        let m = oc_g * kw;
+        let k = ic_g;
+        let n = input_len;
+
+        let mut output = vec![0.0f32; total_output];
+        if let Some(bias) = &bias {
+            for b in 0..batch {
+                for (oc_idx, &bv) in bias.iter().enumerate() {
+                    let start = (b * output_channels + oc_idx) * output_len;
+                    output[start..start + output_len].fill(bv);
+                }
+            }
+        }
+
+        if n > 0 && k > 0 && m > 0 {
+            // Keep the col scratch matrix strictly bounded (<= 4 MiB) by tiling along the
+            // input spatial axis `n`. If even a single column exceeds the bound, fall back
+            // to the direct zero-scratch path instead of allocating unbounded memory.
+            const MAX_COL_BYTES: usize = 4 * 1024 * 1024;
+            let bytes_per_col = m.saturating_mul(std::mem::size_of::<f32>());
+            if bytes_per_col == 0 || bytes_per_col > MAX_COL_BYTES {
+                return dispatch_float!(inputs[0].dtype, "ConvTranspose", T => {
+                    self.execute_typed::<T>(inputs, outputs)
+                });
+            }
+            let tile_n = (MAX_COL_BYTES / bytes_per_col).clamp(1, n);
+            let backend = crate::backend::CpuBackend::detect();
+            let mut w_t = vec![0.0f32; m * k];
+            let mut col = vec![0.0f32; m * tile_n];
+            let mut x_tile = if tile_n < n {
+                vec![0.0f32; k * tile_n]
+            } else {
+                Vec::new()
+            };
+            let out_len_i64 = output_len as i64;
+            let full_plan = OperationPlan::f32_shapes(&[m, k], &[k, tile_n], backend)?;
+            let mut full_bound = unsafe { full_plan.bind(None) }?;
+            let rem_n = n % tile_n;
+            let mut tail_plan_holder = if rem_n > 0 {
+                Some(OperationPlan::f32_shapes(&[m, k], &[k, rem_n], backend)?)
+            } else {
+                None
+            };
+
+            for g in 0..self.group {
+                // Transpose group weight [ic_g, oc_g * kw] -> [oc_g * kw, ic_g] once across batches.
+                let w_base = g * ic_g * m;
+                for c in 0..k {
+                    let src_row = &w[w_base + c * m..w_base + (c + 1) * m];
+                    for row in 0..m {
+                        w_t[row * k + c] = src_row[row];
+                    }
+                }
+                for b in 0..batch {
+                    let x_base = (b * ic + g * ic_g) * n;
+                    let x_group = &x[x_base..x_base + k * n];
+                    let mut n0 = 0usize;
+                    while n0 < n {
+                        let cur_n = (n - n0).min(tile_n);
+                        let col_slice = &mut col[..m * cur_n];
+                        let x_src: &[f32] = if cur_n == n {
+                            x_group
+                        } else {
+                            for c in 0..k {
+                                x_tile[c * cur_n..(c + 1) * cur_n]
+                                    .copy_from_slice(&x_group[c * n + n0..c * n + n0 + cur_n]);
+                            }
+                            &x_tile[..k * cur_n]
+                        };
+                        if cur_n == tile_n {
+                            full_bound.run_f32(&w_t, x_src, col_slice)?;
+                        } else {
+                            let plan = tail_plan_holder
+                                .as_mut()
+                                .expect("tail plan prepared for remainder tile");
+                            let mut tail_bound = unsafe { plan.bind(None) }?;
+                            tail_bound.run_f32(&w_t, x_src, col_slice)?;
+                        }
+
+                        // Zero-allocation 1D col2im scatter-add for tile [n0..n0 + cur_n).
+                        for o in 0..oc_g {
+                            let out_ch = g * oc_g + o;
+                            let out_slice = &mut output
+                                [(b * output_channels + out_ch) * output_len..][..output_len];
+                            for ki in 0..kw {
+                                let col_row = &col_slice[(o * kw + ki) * cur_n..][..cur_n];
+                                let k_off = (ki * dilation) as i64 - pad_left;
+                                let global_start = if k_off < 0 {
+                                    ((-k_off) as usize).div_ceil(stride)
+                                } else {
+                                    0
+                                };
+                                let global_end = if k_off >= out_len_i64 {
+                                    0
+                                } else {
+                                    (((out_len_i64 - 1 - k_off) as usize) / stride + 1).min(n)
+                                };
+                                let local_start = global_start.saturating_sub(n0).min(cur_n);
+                                let local_end = global_end.saturating_sub(n0).min(cur_n);
+                                if local_start < local_end {
+                                    for (idx, &val) in
+                                        col_row[local_start..local_end].iter().enumerate()
+                                    {
+                                        let global_i = n0 + local_start + idx;
+                                        let out_pos = (global_i * stride) as i64 + k_off;
+                                        out_slice[out_pos as usize] += val;
+                                    }
+                                }
+                            }
+                        }
+                        n0 += cur_n;
+                    }
+                }
+            }
+        }
+
+        write_dense_f32_narrow("ConvTranspose", &mut outputs[0], &output)
+    }
+
     fn execute_typed<T: NumericElem>(
         &self,
         inputs: &[TensorView],
@@ -309,7 +485,7 @@ impl ConvTransposeKernel {
                         .to_acc();
                     for kernel_flat in 0..kernel_size {
                         let kernel_coordinates = coordinates(kernel_flat, &self.kernel_shape);
-                        let mut output_coordinates = Vec::with_capacity(rank);
+                        let mut output_coordinates = [0usize; 3];
                         let mut in_bounds = true;
                         for axis in 0..rank {
                             let coordinate = input_coordinates[axis] as i64
@@ -320,12 +496,13 @@ impl ConvTransposeKernel {
                                 in_bounds = false;
                                 break;
                             }
-                            output_coordinates.push(coordinate as usize);
+                            output_coordinates[axis] = coordinate as usize;
                         }
                         if !in_bounds {
                             continue;
                         }
-                        let output_spatial_offset = offset(&output_coordinates, &output_spatial);
+                        let output_spatial_offset =
+                            offset(&output_coordinates[..rank], &output_spatial);
                         for output_in_group in 0..output_channels_per_group {
                             let output_channel =
                                 group * output_channels_per_group + output_in_group;
@@ -365,6 +542,14 @@ impl Kernel for ConvTransposeKernel {
                 "ConvTranspose: W must be [C_in, C_out/group, kernel...] and C_in must be divisible by group"
                     .into(),
             ));
+        }
+        if x_shape.len() == 3
+            && matches!(
+                inputs[0].dtype,
+                DataType::Float32 | DataType::Float16 | DataType::BFloat16
+            )
+        {
+            return self.execute_1d_gemm(inputs, outputs);
         }
         dispatch_float!(inputs[0].dtype, "ConvTranspose", T => {
             self.execute_typed::<T>(inputs, outputs)
@@ -479,6 +664,52 @@ mod tests {
             .execute(&[x.view(), w.view()], &mut [y.view_mut()])
             .unwrap();
         assert_eq!(y.to_f32(), vec![1., 3., 6., 5., 3.]);
+    }
+
+    #[test]
+    fn conv_transpose_1d_gemm_col2im_matches_typed_reference_for_oobleck_strides_and_groups() {
+        // Exercises audio decoder ConvTranspose1d geometry: stride=5 with output_padding=1,
+        // padding=ceil(stride/2)=3, kernel=2*stride=10, plus grouped dilated case.
+        for (batch, ic, oc_g, group, in_len, stride, dilation, pad, out_pad, kernel_w) in [
+            (2usize, 8usize, 4usize, 1usize, 7usize, 5usize, 1usize, 3i64, 1usize, 10usize),
+            (1, 6, 3, 2, 9, 4, 2, 2, 0, 8),
+            (1, 4, 6, 1, 5, 8, 1, 4, 0, 16),
+        ] {
+            let k = ConvTransposeKernel {
+                auto_pad: AutoPad::NotSet,
+                dilations: vec![dilation],
+                group,
+                kernel_shape: vec![kernel_w],
+                output_padding: vec![out_pad],
+                output_shape: None,
+                pads: vec![pad, pad],
+                strides: vec![stride],
+            };
+            let (out_spatial, _) = k.output_geometry(&[in_len]).unwrap();
+            let oc = oc_g * group;
+            let x_vals: Vec<f32> = (0..batch * ic * in_len)
+                .map(|i| ((i * 19 + 7) % 29) as f32 * 0.09 - 1.1)
+                .collect();
+            let w_vals: Vec<f32> = (0..ic * oc_g * kernel_w)
+                .map(|i| ((i * 11 + 3) % 23) as f32 * 0.07 - 0.8)
+                .collect();
+            let b_vals: Vec<f32> = (0..oc).map(|i| i as f32 * 0.12 - 0.3).collect();
+            let x = Owned::f32(&[batch, ic, in_len], &x_vals);
+            let w = Owned::f32(&[ic, oc_g, kernel_w], &w_vals);
+            let b = Owned::f32(&[oc], &b_vals);
+            let mut fast = Owned::zeros_f32(&[batch, oc, out_spatial[0]]);
+            let mut reference = Owned::zeros_f32(&[batch, oc, out_spatial[0]]);
+            k.execute_1d_gemm(&[x.view(), w.view(), b.view()], &mut [fast.view_mut()])
+                .unwrap();
+            k.execute_typed::<f32>(&[x.view(), w.view(), b.view()], &mut [reference.view_mut()])
+                .unwrap();
+            for (idx, (&a, &e)) in fast.to_f32().iter().zip(reference.to_f32().iter()).enumerate() {
+                assert!(
+                    (a - e).abs() < 1e-4,
+                    "stride={stride} group={group} idx={idx}: fast={a}, ref={e}"
+                );
+            }
+        }
     }
 
     #[test]

@@ -217,6 +217,30 @@ impl PipelineModels {
             environment: OnceLock::new(),
         }
     }
+
+    /// Program-local metadata holder reusing immutable `Arc<Session>` entries
+    /// for components explicitly referenced by a named sibling workflow.
+    pub fn shared_session_sibling(
+        &self,
+        directory: PipelineModelDirectory,
+        components: &std::collections::BTreeSet<String>,
+    ) -> Self {
+        let sessions = self
+            .sessions
+            .iter()
+            .filter(|(name, _)| components.contains(name.as_str()))
+            .map(|(name, session)| (name.clone(), Arc::clone(session)))
+            .collect();
+        Self {
+            sessions,
+            graph_io_metadata: self.graph_io_metadata.clone(),
+            tokenizers: self.tokenizers.clone(),
+            shared_tokenizer: self.shared_tokenizer.clone(),
+            directory,
+            session_options: self.session_options.clone(),
+            environment: OnceLock::new(),
+        }
+    }
     /// Return a component-specific tokenizer, falling back to the shared tokenizer.
     pub fn tokenizer_for(&self, component: &str) -> Option<&Tokenizer> {
         self.tokenizers

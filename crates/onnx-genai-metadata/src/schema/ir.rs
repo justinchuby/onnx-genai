@@ -1045,6 +1045,22 @@ pub enum RuntimeInputRole {
     Width,
     Height,
     DenoisingStrength,
+    /// Number of output video frames (1 for still image synthesis).
+    NumFrames,
+    /// Target video frame rate in frames per second for temporal position encoding and audio alignment.
+    Fps,
+    /// Boolean toggle controlling whether optional joint audio synthesis and decoding run.
+    EnableAudio,
+    /// Conditioning action trajectory tensor (e.g. `[batch, steps, action_dim]` or `[steps, action_dim]`).
+    ActionInput,
+    /// Integer embodiment or action-space domain index for domain-aware action projections.
+    ActionDomainId,
+    /// Number of action transition steps to generate or condition on.
+    ActionChunkSize,
+    /// Integer latent-frame indices held clean as conditioning frames during video/world rollout.
+    ConditionFrameIndices,
+    /// Encoded video clip or pre-decoded video frame sequence distinct from single-image `Media`.
+    VideoMedia,
     SamplingTemperature,
     SamplingTopK,
     SamplingTopP,
@@ -1241,6 +1257,8 @@ pub enum WorkflowOutputRole {
     /// the value carries a temporal axis and may be published incrementally.
     Video,
     Audio,
+    /// Numeric action trajectory chunk predicted by a policy or inverse-dynamics workflow.
+    Action,
     Tensor,
     Event,
 }

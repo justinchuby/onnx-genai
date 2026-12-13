@@ -46,29 +46,42 @@ fn count(shape: &[usize], name: &str) -> Result<usize> {
 }
 impl Plan {
     pub(super) fn new(kernel: &ConvKernel) -> Result<Self> {
-        let g = &kernel.geometry;
-        if count(&g.output, "output")? == 0 {
-            return Ok(Self::Empty);
+        match &kernel.geometry {
+            ConvGeometry::D2(g) => {
+                if count(&g.output, "output")? == 0 {
+                    return Ok(Self::Empty);
+                }
+                #[cfg(target_arch = "aarch64")]
+                if kernel.group > 1 && g.w[1] == 1 && kernel.group == g.x[1] && g.w[0] == g.x[1] {
+                    return Ok(Self::Depthwise);
+                }
+                #[cfg(any(target_os = "macos", target_os = "ios"))]
+                let bnns = if skip_bnns_for_pointwise_1x1(&g.w, &g.output) {
+                    BnnsAttempt::PointwiseBypass
+                // A zero contraction is only the bias/ReLU epilogue; keep empty
+                // source descriptors out of the fallible backend convolution attempt.
+                } else if kernel.group == 1 && g.w[1] != 0 && g.dilations.iter().all(|&d| d == 1) {
+                    BnnsAttempt::Eligible
+                } else {
+                    BnnsAttempt::Ineligible
+                };
+                Ok(Self::Gemm {
+                    matrix: GemmPlan::new(ConvGeometry::D2(*g), kernel.group, kernel.backend)?,
+                    #[cfg(any(target_os = "macos", target_os = "ios"))]
+                    bnns,
+                })
+            }
+            ConvGeometry::D3(g) => {
+                if count(&g.output, "output")? == 0 {
+                    return Ok(Self::Empty);
+                }
+                Ok(Self::Gemm {
+                    matrix: GemmPlan::new(ConvGeometry::D3(*g), kernel.group, kernel.backend)?,
+                    #[cfg(any(target_os = "macos", target_os = "ios"))]
+                    bnns: BnnsAttempt::Ineligible,
+                })
+            }
         }
-        #[cfg(target_arch = "aarch64")]
-        if kernel.group > 1 && g.w[1] == 1 && kernel.group == g.x[1] && g.w[0] == g.x[1] {
-            return Ok(Self::Depthwise);
-        }
-        #[cfg(any(target_os = "macos", target_os = "ios"))]
-        let bnns = if skip_bnns_for_pointwise_1x1(&g.w, &g.output) {
-            BnnsAttempt::PointwiseBypass
-        // A zero contraction is only the bias/ReLU epilogue; keep empty
-        // source descriptors out of the fallible backend convolution attempt.
-        } else if kernel.group == 1 && g.w[1] != 0 && g.dilations.iter().all(|&d| d == 1) {
-            BnnsAttempt::Eligible
-        } else {
-            BnnsAttempt::Ineligible
-        };
-        Ok(Self::Gemm {
-            matrix: GemmPlan::new(g, kernel.group, kernel.backend)?,
-            #[cfg(any(target_os = "macos", target_os = "ios"))]
-            bnns,
-        })
     }
     pub(super) fn requirement(&self) -> WorkspaceRequirement {
         match self {
@@ -79,7 +92,7 @@ impl Plan {
 }
 
 pub(super) struct GemmPlan {
-    pub(super) geometry: Conv2dGeometry,
+    pub(super) geometry: ConvGeometry,
     pub(super) group: usize,
     pub(super) input_len: usize,
     pub(super) weight_len: usize,
@@ -100,20 +113,38 @@ pub(super) struct BoundGemm<'p, 's> {
 }
 impl GemmPlan {
     pub(super) fn new(
-        g: &Conv2dGeometry,
+        geometry: ConvGeometry,
         group: usize,
         backend: crate::backend::CpuBackend,
     ) -> Result<Self> {
-        let input_len = count(&g.x, "input")?;
-        let weight_len = count(&g.w, "weights")?;
-        let output_len = count(&g.output, "output")?;
-        let m = g.w[0] / group;
-        let k = count(&[g.w[1], g.w[2], g.w[3]], "contraction matrix")?;
-        let n = count(&g.output[2..], "output spatial matrix")?;
-        let pointwise = g.w[2..] == [1, 1]
-            && g.strides == [1, 1]
-            && g.dilations == [1, 1]
-            && g.pads == [0, 0, 0, 0];
+        let (input_len, weight_len, output_len, m, k, n, pointwise) = match &geometry {
+            ConvGeometry::D2(g) => {
+                let input_len = count(&g.x, "input")?;
+                let weight_len = count(&g.w, "weights")?;
+                let output_len = count(&g.output, "output")?;
+                let m = g.w[0] / group;
+                let k = count(&[g.w[1], g.w[2], g.w[3]], "contraction matrix")?;
+                let n = count(&g.output[2..], "output spatial matrix")?;
+                let pointwise = g.w[2..] == [1, 1]
+                    && g.strides == [1, 1]
+                    && g.dilations == [1, 1]
+                    && g.pads == [0, 0, 0, 0];
+                (input_len, weight_len, output_len, m, k, n, pointwise)
+            }
+            ConvGeometry::D3(g) => {
+                let input_len = count(&g.x, "input")?;
+                let weight_len = count(&g.w, "weights")?;
+                let output_len = count(&g.output, "output")?;
+                let m = g.w[0] / group;
+                let k = count(&[g.w[1], g.w[2], g.w[3], g.w[4]], "contraction matrix")?;
+                let n = count(&g.output[2..], "output spatial matrix")?;
+                let pointwise = g.w[2..] == [1, 1, 1]
+                    && g.strides == [1, 1, 1]
+                    && g.dilations == [1, 1, 1]
+                    && g.pads == [0, 0, 0, 0, 0, 0];
+                (input_len, weight_len, output_len, m, k, n, pointwise)
+            }
+        };
         let col_len = if pointwise || output_len == 0 {
             0
         } else {
@@ -135,7 +166,7 @@ impl GemmPlan {
             .and_then(|region| WorkspaceLayout::new([col, region]).ok())
             .unwrap_or(minimum);
         Ok(Self {
-            geometry: *g,
+            geometry,
             group,
             input_len,
             weight_len,
