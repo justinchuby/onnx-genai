@@ -352,6 +352,169 @@ MAIN_FUNCTION($0) {{
     if narrow_updates {
         return Err(invalid());
     }
+    // Multi-row shared-1D-index fast path: replace O(extent * length) per-slice
+    // linear index scans with a single-workgroup O(extent + length) inverse map
+    // `(last_i, count, first_i)` + O(1) gather-scatter (with exact sequential
+    // fallback only for target slots with duplicate `Add` hits).
+    if (vector_update || single_vector_add)
+        && length > 1
+        && index_count == length
+        && index_wire[axis] == length
+        && stride_words % 4 == 0
+        && extent < i32::MAX - 3
+        && shape
+            .iter()
+            .zip(update_shape)
+            .enumerate()
+            .all(|(dim, (ext, upd))| dim + 4 - shape.len() == axis || ext == upd)
+        && graph.supports_x_workgroup(256)?
+    {
+        let data = graph.reshape(data, flat.shape())?;
+        let indices = graph.reshape(indices, [1, 1, 1, index_count * 2])?;
+        let updates = graph.reshape(updates, [1, 1, 1, update_count * word_width])?;
+        let inv_shader = format!(
+            r#"
+MAIN_FUNCTION($0) {{
+  int local = ucl::GetLocalId<0>();
+  device atomic_int* inv = reinterpret_cast<device atomic_int*>(args.inv.GetHandle());
+  for (int t = local; t < {extent}; t += 256) {{
+    int base = args.inv.GetAddress(t, 0, 0) * 4;
+    atomic_store_explicit(&inv[base + 0], -1, memory_order_relaxed);
+    atomic_store_explicit(&inv[base + 1], 0, memory_order_relaxed);
+    atomic_store_explicit(&inv[base + 2], {length}, memory_order_relaxed);
+    atomic_store_explicit(&inv[base + 3], 0, memory_order_relaxed);
+  }}
+  if (local == 0) {{
+    int fbase = args.inv.GetAddress({extent}, 0, 0) * 4;
+    atomic_store_explicit(&inv[fbase + 0], 0, memory_order_relaxed);
+    atomic_store_explicit(&inv[fbase + 1], 0, memory_order_relaxed);
+    atomic_store_explicit(&inv[fbase + 2], 0, memory_order_relaxed);
+    atomic_store_explicit(&inv[fbase + 3], 0, memory_order_relaxed);
+  }}
+  threadgroup_barrier(mem_flags::mem_device);
+  int fbase = args.inv.GetAddress({extent}, 0, 0) * 4;
+  for (int i = local; i < {length}; i += 256) {{
+    int packed = i * 2;
+    int4 idx = args.indices.Read(0, 0, packed / 4);
+    int sel = idx[packed % 4];
+    int hi = idx[(packed + 1) % 4];
+    bool valid = (hi == (sel < 0 ? -1 : 0)) && (sel >= -{extent}) && (sel < {extent});
+    if (!valid) {{
+      atomic_fetch_or_explicit(&inv[fbase + 0], 1, memory_order_relaxed);
+    }} else {{
+      if (sel < 0) sel += {extent};
+      int base = args.inv.GetAddress(sel, 0, 0) * 4;
+      atomic_fetch_max_explicit(&inv[base + 0], i, memory_order_relaxed);
+      atomic_fetch_add_explicit(&inv[base + 1], 1, memory_order_relaxed);
+      atomic_fetch_min_explicit(&inv[base + 2], i, memory_order_relaxed);
+    }}
+  }}
+  threadgroup_barrier(mem_flags::mem_device);
+}}
+"#
+        );
+        // SAFETY: `inv` has `extent + 1` int4 slots (`0..extent` for targets, `extent` for
+        // out-of-bounds flag); a single 256-thread workgroup initializes and fills it with
+        // device-scope barriers before the scatter shader reads it.
+        let inv = unsafe {
+            graph.shader(
+                &inv_shader,
+                &[(c"indices", &indices)],
+                &[(c"inv", Tensor::new([1, 1, extent + 1, 4], Scalar::I32)?)],
+                Some([256, 1, 1]),
+                Some([256, 1, 1]),
+            )
+        }?[0]
+            .clone();
+
+        let grid = super::region::builder::word_grid(output_count as usize);
+        let [gx, gy, _] = grid;
+        let stride = stride_words / 4;
+        let write_status = if report_invalid {
+            format!(
+                "if (slice == 0) {{ args.failed.Write(float4(args.inv.Read({extent}, 0, 0).x != 0 ? 1.0f : 0.0f), 0, 0, 0); }}"
+            )
+        } else {
+            String::new()
+        };
+        let body = if vector_update {
+            format!(
+                r#"
+  {ty} result;
+  if (info.x >= 0) {{
+    int outer = slice / ({stride} * {extent});
+    int src_slice = outer * ({stride} * {length}) + info.x * {stride} + slice % {stride};
+    result = args.values.Read(0, 0, src_slice);
+  }} else {{
+    result = args.data.Read(0, 0, slice);
+  }}
+"#
+            )
+        } else {
+            format!(
+                r#"
+  {ty} result = args.data.Read(0, 0, slice);
+  if (info.y == 1) {{
+    int outer = slice / ({stride} * {extent});
+    int src_slice = outer * ({stride} * {length}) + info.x * {stride} + slice % {stride};
+    result += args.values.Read(0, 0, src_slice);
+  }} else if (info.y > 1) {{
+    int outer = slice / ({stride} * {extent});
+    int inner = slice % {stride};
+    for (int i = info.z; i <= info.x; ++i) {{
+      int packed = i * 2;
+      int4 idx = args.indices.Read(0, 0, packed / 4);
+      int sel = idx[packed % 4];
+      int hi = idx[(packed + 1) % 4];
+      if (hi == (sel < 0 ? -1 : 0) && sel >= -{extent} && sel < {extent}) {{
+        if (sel < 0) sel += {extent};
+        if (sel == target) {{
+          result += args.values.Read(0, 0, outer * ({stride} * {length}) + i * {stride} + inner);
+        }}
+      }}
+    }}
+  }}
+"#
+            )
+        };
+        let scatter_shader = format!(
+            r#"
+MAIN_FUNCTION($0) {{
+  int x = ucl::GetGlobalId<0>();
+  int y = ucl::GetGlobalId<1>();
+  if (x >= {gx} || y >= {gy}) return;
+  int slice = (ucl::GetGlobalId<2>() * {gy} + y) * {gx} + x;
+  if (slice >= args.output.Slices()) return;
+  int target = (slice / {stride}) % {extent};
+  int4 info = args.inv.Read(target, 0, 0);
+  {body}
+  args.output.Write(result, 0, 0, slice);
+  {write_status}
+}}
+"#
+        );
+        let mut outputs = vec![(c"output", flat)];
+        if report_invalid {
+            outputs.push((c"failed", Tensor::new([1, 1, 1, 1], Scalar::F32)?));
+        }
+        let mut shader_inputs = vec![(c"data", &data), (c"inv", &inv), (c"values", &updates)];
+        if single_vector_add {
+            shader_inputs.push((c"indices", &indices));
+        }
+        // SAFETY: validated flat tensor sizes and shared 1D index bounds; each thread
+        // writes one disjoint output slice.
+        let mut values = unsafe {
+            graph.shader(
+                &scatter_shader,
+                &shader_inputs,
+                &outputs,
+                Some(grid.map(|n| n as u32)),
+                None,
+            )
+        }?;
+        let failed = values.pop_if(|_| report_invalid);
+        return Ok((graph.reshape(&values[0], output.shape())?, failed));
+    }
     // Every position on the scatter axis checks the same list of indices.
     // If a four-word invocation cannot straddle that axis, only the first
     // position needs to materialize its flags.
