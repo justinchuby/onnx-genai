@@ -381,6 +381,45 @@ pub(crate) fn emit_graph_with_gate(
                 )
             }?[0]
                 .clone()
+        } else if subgroup
+            && rows >= 4
+            && depth.is_multiple_of(32)
+            && columns >= 8
+            && builder.supports_x_workgroup(128)?
+        {
+            let row_tiles = rows.div_ceil(64) as u32;
+            let col_tiles = columns.div_ceil(32) as u32;
+            let source = metal_half_gemm_simdgroup_64x32(matrix.weights, rows, columns, depth / 32);
+            // SAFETY: validated packed BF16/F16 weight layout and aligned depth.
+            unsafe {
+                builder.shader(
+                    &source,
+                    &[(c"x", &activation), (c"weights", weights)],
+                    &[(c"output", Tensor::new(output_wire, Scalar::F32)?)],
+                    Some([128, row_tiles, col_tiles]),
+                    Some([128, 1, 1]),
+                )
+            }?[0]
+                .clone()
+        } else if subgroup
+            && rows >= 4
+            && depth.is_multiple_of(8)
+            && columns < 8
+            && builder.supports_x_workgroup(128)?
+        {
+            let row_groups = rows.div_ceil(4) as u32;
+            let source = metal_half_gemm_narrow(matrix.weights, rows, columns, depth);
+            // SAFETY: validated packed BF16/F16 weight layout and aligned depth.
+            unsafe {
+                builder.shader(
+                    &source,
+                    &[(c"x", &activation), (c"weights", weights)],
+                    &[(c"output", Tensor::new(output_wire, Scalar::F32)?)],
+                    Some([128, row_groups, 1]),
+                    Some([128, 1, 1]),
+                )
+            }?[0]
+                .clone()
         } else {
             // SAFETY: half_transpose emits a checked [K,N] matrix from the validated packed words.
             let rhs = unsafe {
@@ -412,9 +451,9 @@ pub(crate) fn emit_graph_with_gate(
         && scalar_sigmoid_gate.is_none()
         && builder.supports_x_workgroup(128)?
     {
-        let row_tiles = rows.div_ceil(32) as u32;
+        let row_tiles = rows.div_ceil(64) as u32;
         let col_tiles = columns.div_ceil(32) as u32;
-        let source = metal_q8_gemm_simdgroup_32x32(rows, columns, blocks);
+        let source = metal_q8_gemm_simdgroup_64x32(rows, columns, blocks);
         // SAFETY: validated dense Q8_0 weight layout and row/column extents.
         let result = unsafe {
             builder.shader(
@@ -1061,49 +1100,52 @@ MAIN_FUNCTION($0) {{
     )
 }
 
-fn metal_q8_gemm_simdgroup_32x32(rows: usize, columns: usize, blocks: usize) -> String {
+fn metal_q8_gemm_simdgroup_64x32(rows: usize, columns: usize, blocks: usize) -> String {
     let last_col = columns - 1;
     format!(
         r#"
 MAIN_FUNCTION($0) {{
   struct Q8Block {{ half scale; packed_ushort4 values[4]; }};
-  threadgroup float As[32][36];
+  threadgroup float As[64][36];
   threadgroup float Bs[32][36];
   int local = ucl::GetLocalId<0>();
   int sg = local >> 5;
-  int sg_m = sg >> 1;
-  int sg_n = sg & 1;
-  int row0 = ucl::GetGroupId<1>() * 32;
+  int row0 = ucl::GetGroupId<1>() * 64;
   int col0 = ucl::GetGroupId<2>() * 32;
   int a_row = local >> 2;
   int a_vec = local & 3;
   int b_col = local >> 2;
   int w_lane = local & 3;
-  int r_in = row0 + a_row;
+  int r_in0 = row0 + a_row;
+  int r_in1 = row0 + a_row + 32;
   int c_clamped = min(col0 + b_col, {last_col});
   bool c_valid = (col0 + b_col) < {columns};
   device const Q8Block* weights =
       reinterpret_cast<device const Q8Block*>(args.weights.GetHandle());
   device const Q8Block* w_col = weights + c_clamped * {blocks};
-  simdgroup_float8x8 c00(0.0f);
-  simdgroup_float8x8 c01(0.0f);
-  simdgroup_float8x8 c10(0.0f);
-  simdgroup_float8x8 c11(0.0f);
+  simdgroup_float8x8 c00(0.0f), c01(0.0f), c02(0.0f), c03(0.0f);
+  simdgroup_float8x8 c10(0.0f), c11(0.0f), c12(0.0f), c13(0.0f);
+  int ak = a_vec * 8;
+  int kb = w_lane * 8;
   for (int block = 0; block < {blocks}; ++block) {{
     int k_slice = block * 8 + a_vec * 2;
-    float4 x0 = (r_in < {rows}) ? args.x.Read(r_in, 0, k_slice) : float4(0.0f);
-    float4 x1 = (r_in < {rows}) ? args.x.Read(r_in, 0, k_slice + 1) : float4(0.0f);
-    int ak = a_vec * 8;
-    As[a_row][ak + 0] = x0.x; As[a_row][ak + 1] = x0.y;
-    As[a_row][ak + 2] = x0.z; As[a_row][ak + 3] = x0.w;
-    As[a_row][ak + 4] = x1.x; As[a_row][ak + 5] = x1.y;
-    As[a_row][ak + 6] = x1.z; As[a_row][ak + 7] = x1.w;
+    float4 x0a = (r_in0 < {rows}) ? args.x.Read(r_in0, 0, k_slice) : float4(0.0f);
+    float4 x0b = (r_in0 < {rows}) ? args.x.Read(r_in0, 0, k_slice + 1) : float4(0.0f);
+    As[a_row][ak + 0] = x0a.x; As[a_row][ak + 1] = x0a.y;
+    As[a_row][ak + 2] = x0a.z; As[a_row][ak + 3] = x0a.w;
+    As[a_row][ak + 4] = x0b.x; As[a_row][ak + 5] = x0b.y;
+    As[a_row][ak + 6] = x0b.z; As[a_row][ak + 7] = x0b.w;
+    float4 x1a = (r_in1 < {rows}) ? args.x.Read(r_in1, 0, k_slice) : float4(0.0f);
+    float4 x1b = (r_in1 < {rows}) ? args.x.Read(r_in1, 0, k_slice + 1) : float4(0.0f);
+    As[a_row + 32][ak + 0] = x1a.x; As[a_row + 32][ak + 1] = x1a.y;
+    As[a_row + 32][ak + 2] = x1a.z; As[a_row + 32][ak + 3] = x1a.w;
+    As[a_row + 32][ak + 4] = x1b.x; As[a_row + 32][ak + 5] = x1b.y;
+    As[a_row + 32][ak + 6] = x1b.z; As[a_row + 32][ak + 7] = x1b.w;
     device const Q8Block& blk = w_col[block];
     float sc = c_valid ? float(blk.scale) : 0.0f;
     ushort4 u = ushort4(blk.values[w_lane]);
     float4 va = float4(as_type<char4>(u.xy)) * sc;
     float4 vb = float4(as_type<char4>(u.zw)) * sc;
-    int kb = w_lane * 8;
     Bs[kb + 0][b_col] = va.x; Bs[kb + 1][b_col] = va.y;
     Bs[kb + 2][b_col] = va.z; Bs[kb + 3][b_col] = va.w;
     Bs[kb + 4][b_col] = vb.x; Bs[kb + 5][b_col] = vb.y;
@@ -1111,35 +1153,55 @@ MAIN_FUNCTION($0) {{
     ucl::SyncThreads<WorkGroup, Local>();
     #pragma unroll
     for (int kk = 0; kk < 32; kk += 8) {{
-      simdgroup_float8x8 a0, a1, b0, b1;
-      simdgroup_load(a0, &As[sg_m * 16 + 0][kk], 36);
-      simdgroup_load(a1, &As[sg_m * 16 + 8][kk], 36);
-      simdgroup_load(b0, &Bs[kk][sg_n * 16 + 0], 36);
-      simdgroup_load(b1, &Bs[kk][sg_n * 16 + 8], 36);
+      simdgroup_float8x8 a0, a1, b0, b1, b2, b3;
+      simdgroup_load(a0, &As[sg * 16 + 0][kk], 36);
+      simdgroup_load(a1, &As[sg * 16 + 8][kk], 36);
+      simdgroup_load(b0, &Bs[kk][0], 36);
+      simdgroup_load(b1, &Bs[kk][8], 36);
+      simdgroup_load(b2, &Bs[kk][16], 36);
+      simdgroup_load(b3, &Bs[kk][24], 36);
       simdgroup_multiply_accumulate(c00, a0, b0, c00);
       simdgroup_multiply_accumulate(c01, a0, b1, c01);
+      simdgroup_multiply_accumulate(c02, a0, b2, c02);
+      simdgroup_multiply_accumulate(c03, a0, b3, c03);
       simdgroup_multiply_accumulate(c10, a1, b0, c10);
       simdgroup_multiply_accumulate(c11, a1, b1, c11);
+      simdgroup_multiply_accumulate(c12, a1, b2, c12);
+      simdgroup_multiply_accumulate(c13, a1, b3, c13);
     }}
     ucl::SyncThreads<WorkGroup, Local>();
   }}
-  simdgroup_store(c00, &As[sg_m * 16 + 0][sg_n * 16 + 0], 36);
-  simdgroup_store(c01, &As[sg_m * 16 + 0][sg_n * 16 + 8], 36);
-  simdgroup_store(c10, &As[sg_m * 16 + 8][sg_n * 16 + 0], 36);
-  simdgroup_store(c11, &As[sg_m * 16 + 8][sg_n * 16 + 8], 36);
+  simdgroup_store(c00, &As[sg * 16 + 0][0], 36);
+  simdgroup_store(c01, &As[sg * 16 + 0][8], 36);
+  simdgroup_store(c02, &As[sg * 16 + 0][16], 36);
+  simdgroup_store(c03, &As[sg * 16 + 0][24], 36);
+  simdgroup_store(c10, &As[sg * 16 + 8][0], 36);
+  simdgroup_store(c11, &As[sg * 16 + 8][8], 36);
+  simdgroup_store(c12, &As[sg * 16 + 8][16], 36);
+  simdgroup_store(c13, &As[sg * 16 + 8][24], 36);
   ucl::SyncThreads<WorkGroup, Local>();
   int slice0 = col0 >> 2;
-  if (r_in < {rows}) {{
-    int s0 = slice0 + a_vec * 2;
-    int c0 = a_vec * 8;
+  int s0 = slice0 + a_vec * 2;
+  int s1 = s0 + 1;
+  int c0 = a_vec * 8;
+  if (r_in0 < {rows}) {{
     if (s0 < args.output.Slices()) {{
       float4 out0 = float4(As[a_row][c0], As[a_row][c0 + 1], As[a_row][c0 + 2], As[a_row][c0 + 3]);
-      args.output.Write(out0, r_in, 0, s0);
+      args.output.Write(out0, r_in0, 0, s0);
     }}
-    int s1 = s0 + 1;
     if (s1 < args.output.Slices()) {{
       float4 out1 = float4(As[a_row][c0 + 4], As[a_row][c0 + 5], As[a_row][c0 + 6], As[a_row][c0 + 7]);
-      args.output.Write(out1, r_in, 0, s1);
+      args.output.Write(out1, r_in0, 0, s1);
+    }}
+  }}
+  if (r_in1 < {rows}) {{
+    if (s0 < args.output.Slices()) {{
+      float4 out0 = float4(As[a_row + 32][c0], As[a_row + 32][c0 + 1], As[a_row + 32][c0 + 2], As[a_row + 32][c0 + 3]);
+      args.output.Write(out0, r_in1, 0, s0);
+    }}
+    if (s1 < args.output.Slices()) {{
+      float4 out1 = float4(As[a_row + 32][c0 + 4], As[a_row + 32][c0 + 5], As[a_row + 32][c0 + 6], As[a_row + 32][c0 + 7]);
+      args.output.Write(out1, r_in1, 0, s1);
     }}
   }}
 }}
@@ -1374,6 +1436,176 @@ MAIN_FUNCTION($0) {{
         base_col + 3 < {columns} ? sum.w : 0.0f);
     {gate_epilogue}
     args.output.Write(result, row, 0, slice);
+  }}
+}}
+"#
+    )
+}
+
+fn metal_half_gemm_simdgroup_64x32(
+    dtype: DataType,
+    rows: usize,
+    columns: usize,
+    blocks: usize,
+) -> String {
+    let last_col = columns - 1;
+    let vec4 = blocks * 8;
+    let widen = |v: &str| {
+        if dtype == DataType::BFloat16 {
+            format!("as_type<float4>(uint4({v}) << 16u)")
+        } else {
+            format!("float4(as_type<half4>({v}))")
+        }
+    };
+    let wa = widen("ushort4(w_col[w_idx])");
+    let wb = widen("ushort4(w_col[w_idx + 1])");
+    format!(
+        r#"
+MAIN_FUNCTION($0) {{
+  threadgroup float As[64][36];
+  threadgroup float Bs[32][36];
+  int local = ucl::GetLocalId<0>();
+  int sg = local >> 5;
+  int row0 = ucl::GetGroupId<1>() * 64;
+  int col0 = ucl::GetGroupId<2>() * 32;
+  int a_row = local >> 2;
+  int a_vec = local & 3;
+  int b_col = local >> 2;
+  int w_lane = local & 3;
+  int r_in0 = row0 + a_row;
+  int r_in1 = row0 + a_row + 32;
+  int c_clamped = min(col0 + b_col, {last_col});
+  bool c_valid = (col0 + b_col) < {columns};
+  device const packed_ushort4* weights =
+      reinterpret_cast<device const packed_ushort4*>(args.weights.GetHandle());
+  device const packed_ushort4* w_col = weights + c_clamped * {vec4};
+  simdgroup_float8x8 c00(0.0f), c01(0.0f), c02(0.0f), c03(0.0f);
+  simdgroup_float8x8 c10(0.0f), c11(0.0f), c12(0.0f), c13(0.0f);
+  int ak = a_vec * 8;
+  int kb = w_lane * 8;
+  for (int block = 0; block < {blocks}; ++block) {{
+    int k_slice = block * 8 + a_vec * 2;
+    float4 x0a = (r_in0 < {rows}) ? args.x.Read(r_in0, 0, k_slice) : float4(0.0f);
+    float4 x0b = (r_in0 < {rows}) ? args.x.Read(r_in0, 0, k_slice + 1) : float4(0.0f);
+    As[a_row][ak + 0] = x0a.x; As[a_row][ak + 1] = x0a.y;
+    As[a_row][ak + 2] = x0a.z; As[a_row][ak + 3] = x0a.w;
+    As[a_row][ak + 4] = x0b.x; As[a_row][ak + 5] = x0b.y;
+    As[a_row][ak + 6] = x0b.z; As[a_row][ak + 7] = x0b.w;
+    float4 x1a = (r_in1 < {rows}) ? args.x.Read(r_in1, 0, k_slice) : float4(0.0f);
+    float4 x1b = (r_in1 < {rows}) ? args.x.Read(r_in1, 0, k_slice + 1) : float4(0.0f);
+    As[a_row + 32][ak + 0] = x1a.x; As[a_row + 32][ak + 1] = x1a.y;
+    As[a_row + 32][ak + 2] = x1a.z; As[a_row + 32][ak + 3] = x1a.w;
+    As[a_row + 32][ak + 4] = x1b.x; As[a_row + 32][ak + 5] = x1b.y;
+    As[a_row + 32][ak + 6] = x1b.z; As[a_row + 32][ak + 7] = x1b.w;
+    int w_idx = block * 8 + w_lane * 2;
+    float4 va = c_valid ? {wa} : float4(0.0f);
+    float4 vb = c_valid ? {wb} : float4(0.0f);
+    Bs[kb + 0][b_col] = va.x; Bs[kb + 1][b_col] = va.y;
+    Bs[kb + 2][b_col] = va.z; Bs[kb + 3][b_col] = va.w;
+    Bs[kb + 4][b_col] = vb.x; Bs[kb + 5][b_col] = vb.y;
+    Bs[kb + 6][b_col] = vb.z; Bs[kb + 7][b_col] = vb.w;
+    ucl::SyncThreads<WorkGroup, Local>();
+    #pragma unroll
+    for (int kk = 0; kk < 32; kk += 8) {{
+      simdgroup_float8x8 a0, a1, b0, b1, b2, b3;
+      simdgroup_load(a0, &As[sg * 16 + 0][kk], 36);
+      simdgroup_load(a1, &As[sg * 16 + 8][kk], 36);
+      simdgroup_load(b0, &Bs[kk][0], 36);
+      simdgroup_load(b1, &Bs[kk][8], 36);
+      simdgroup_load(b2, &Bs[kk][16], 36);
+      simdgroup_load(b3, &Bs[kk][24], 36);
+      simdgroup_multiply_accumulate(c00, a0, b0, c00);
+      simdgroup_multiply_accumulate(c01, a0, b1, c01);
+      simdgroup_multiply_accumulate(c02, a0, b2, c02);
+      simdgroup_multiply_accumulate(c03, a0, b3, c03);
+      simdgroup_multiply_accumulate(c10, a1, b0, c10);
+      simdgroup_multiply_accumulate(c11, a1, b1, c11);
+      simdgroup_multiply_accumulate(c12, a1, b2, c12);
+      simdgroup_multiply_accumulate(c13, a1, b3, c13);
+    }}
+    ucl::SyncThreads<WorkGroup, Local>();
+  }}
+  simdgroup_store(c00, &As[sg * 16 + 0][0], 36);
+  simdgroup_store(c01, &As[sg * 16 + 0][8], 36);
+  simdgroup_store(c02, &As[sg * 16 + 0][16], 36);
+  simdgroup_store(c03, &As[sg * 16 + 0][24], 36);
+  simdgroup_store(c10, &As[sg * 16 + 8][0], 36);
+  simdgroup_store(c11, &As[sg * 16 + 8][8], 36);
+  simdgroup_store(c12, &As[sg * 16 + 8][16], 36);
+  simdgroup_store(c13, &As[sg * 16 + 8][24], 36);
+  ucl::SyncThreads<WorkGroup, Local>();
+  int slice0 = col0 >> 2;
+  int s0 = slice0 + a_vec * 2;
+  int s1 = s0 + 1;
+  int c0 = a_vec * 8;
+  if (r_in0 < {rows}) {{
+    if (s0 < args.output.Slices()) {{
+      float4 out0 = float4(As[a_row][c0], As[a_row][c0 + 1], As[a_row][c0 + 2], As[a_row][c0 + 3]);
+      args.output.Write(out0, r_in0, 0, s0);
+    }}
+    if (s1 < args.output.Slices()) {{
+      float4 out1 = float4(As[a_row][c0 + 4], As[a_row][c0 + 5], As[a_row][c0 + 6], As[a_row][c0 + 7]);
+      args.output.Write(out1, r_in0, 0, s1);
+    }}
+  }}
+  if (r_in1 < {rows}) {{
+    if (s0 < args.output.Slices()) {{
+      float4 out0 = float4(As[a_row + 32][c0], As[a_row + 32][c0 + 1], As[a_row + 32][c0 + 2], As[a_row + 32][c0 + 3]);
+      args.output.Write(out0, r_in1, 0, s0);
+    }}
+    if (s1 < args.output.Slices()) {{
+      float4 out1 = float4(As[a_row + 32][c0 + 4], As[a_row + 32][c0 + 5], As[a_row + 32][c0 + 6], As[a_row + 32][c0 + 7]);
+      args.output.Write(out1, r_in1, 0, s1);
+    }}
+  }}
+}}
+"#
+    )
+}
+
+fn metal_half_gemm_narrow(dtype: DataType, rows: usize, columns: usize, depth: usize) -> String {
+    let vec4 = depth / 4;
+    let vec8 = depth / 8;
+    let widen = |v: &str| {
+        if dtype == DataType::BFloat16 {
+            format!("as_type<float4>(uint4({v}) << 16u)")
+        } else {
+            format!("float4(as_type<half4>({v}))")
+        }
+    };
+    let wa = widen("ushort4(w_col[idx2])");
+    let wb = widen("ushort4(w_col[idx2 + 1])");
+    format!(
+        r#"
+MAIN_FUNCTION($0) {{
+  int local = ucl::GetLocalId<0>();
+  int lane = local & 31;
+  int sg = local >> 5;
+  int row = ucl::GetGroupId<1>() * 4 + sg;
+  if (row >= {rows}) return;
+  device const packed_ushort4* weights =
+      reinterpret_cast<device const packed_ushort4*>(args.weights.GetHandle());
+  float acc[8];
+  for (int c = 0; c < {columns}; ++c) acc[c] = 0.0f;
+  for (int i = lane; i < {vec8}; i += 32) {{
+    int idx2 = i * 2;
+    float4 x0 = args.x.Read(row, 0, idx2);
+    float4 x1 = args.x.Read(row, 0, idx2 + 1);
+    for (int c = 0; c < {columns}; ++c) {{
+      device const packed_ushort4* w_col = weights + c * {vec4};
+      acc[c] += dot(x0, {wa}) + dot(x1, {wb});
+    }}
+  }}
+  float out_v[8];
+  for (int c = 0; c < 8; ++c) out_v[c] = 0.0f;
+  for (int c = 0; c < {columns}; ++c) {{
+    out_v[c] = ucl::SubGroupReduceAdd(acc[c]);
+  }}
+  if (lane == 0) {{
+    args.output.Write(float4(out_v[0], out_v[1], out_v[2], out_v[3]), row, 0, 0);
+    if ({columns} > 4) {{
+      args.output.Write(float4(out_v[4], out_v[5], out_v[6], out_v[7]), row, 0, 1);
+    }}
   }}
 }}
 "#
