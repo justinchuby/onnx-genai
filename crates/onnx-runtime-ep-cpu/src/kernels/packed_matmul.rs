@@ -756,7 +756,11 @@ fn gemv_half_nk_4row_aarch64(
     if k.saturating_mul(n) >= 32 * 1024
         && let Some(spmd) = crate::decode_spmd::pools()
     {
-        let grain = if format == HalfFormat::Bf16 { 8 } else { 4 };
+        let grain = if format == HalfFormat::Bf16 && n > 256 {
+            8
+        } else {
+            4
+        };
         spmd.dispatch_output_rows_indexed(out, grain, &|_worker, j0, dst| {
             compute_chunk(j0, dst);
         });
