@@ -1066,9 +1066,9 @@ fn config_selections(
         }).collect()
 }
 
-// Fixed sparse state reserves its full context on session start. Limit the
-// default to the validated Metal decode capacity (Split-K FlashDecoding +
-// rolling bitonic TopK validated through 16K).
+// Fixed sparse state reserves its full context on session start. Supports
+// validated Metal decode capacities up to 1M (1,048,576) with Split-K
+// FlashDecoding, rolling bitonic TopK, zero-SRAM visibility, and FP8/FP16 KV.
 fn prefer_fixed_sparse_qsa(context: usize, override_value: Option<&std::ffi::OsStr>) -> bool {
-    override_value.map_or((1..=16384).contains(&context), |value| value != "0")
+    override_value.map_or((1..=1_048_576).contains(&context), |value| value != "0")
 }

@@ -220,7 +220,7 @@ impl AttentionSpec {
                 })
             })
             .transpose()?;
-        let bound = bool_mask && queries == 1 && (128..=65536).contains(&keys);
+        let bound = bool_mask && queries == 1 && (128..=1_048_576).contains(&keys);
         let mask_limit = mask_limit.filter(|_| {
             bound
                 && past == 0
@@ -233,9 +233,9 @@ impl AttentionSpec {
         // Limit unbounded scans to 1 KiB. A shared bound can admit a larger
         // scratch row without scanning its invisible tail.
         let max_keys = if mask_limit.is_some() {
-            bounded_decode_keys.max(131_072)
+            bounded_decode_keys.max(1_048_576)
         } else {
-            131_072
+            1_048_576
         };
         let fuse_scores = metal_subgroup
             && batch == 1

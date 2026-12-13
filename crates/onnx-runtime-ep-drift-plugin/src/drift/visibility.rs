@@ -8,7 +8,8 @@ use super::Result;
 use super::builder::{Builder, Tensor, Value};
 
 pub(super) const OP: &str = "DriftIndexVisibility";
-const MAX_WIDTH: usize = 65_536;
+const MAX_THREADGROUP_WIDTH: usize = 65_536;
+const MAX_WIDTH: usize = 1_048_576;
 
 pub(super) struct Fuse;
 
@@ -212,8 +213,9 @@ pub(super) fn emit_mask(
     if bound {
         outputs.push((c"limit", Tensor::new([1; 4], super::builder::Scalar::I32)?));
     }
-    let shader = format!(
-        r#"
+    let shader = if (width as usize) <= MAX_THREADGROUP_WIDTH {
+        format!(
+            r#"
 MAIN_FUNCTION($0) {{
   threadgroup atomic_uint visible[{words}];
   int local = ucl::GetLocalId<0>();
@@ -247,7 +249,42 @@ MAIN_FUNCTION($0) {{
   }}
 }}
 "#
-    );
+        )
+    } else {
+        // Large widths (64K..1M) exceed Metal's 32 KiB threadgroup memory limit
+        // for a workgroup bitmap. Clear the row directly in device memory, sync
+        // at device scope, then mark the <= count active positions idempotently.
+        format!(
+            r#"
+MAIN_FUNCTION($0) {{
+  int local = ucl::GetLocalId<0>();
+  int row = ucl::GetGlobalId<1>();
+  {bound_init}
+  device int4* out_v4 = reinterpret_cast<device int4*>(args.output.GetHandle());
+  for (int slice = local; slice < args.output.Slices(); slice += {THREADS}) {{
+    out_v4[args.output.GetAddress(row, 0, slice)] = int4(0);
+  }}
+  threadgroup_barrier(mem_flags::mem_device | mem_flags::mem_threadgroup);
+  device atomic_int* out_i32 = reinterpret_cast<device atomic_int*>(args.output.GetHandle());
+  for (int slice = local; slice < args.indices.Slices(); slice += {THREADS}) {{
+    int4 ranks = args.indices.Read(row, 0, slice);
+    for (int lane = 0; lane < 4; lane += 2) {{
+      int rank = ranks[lane];
+      if (slice * 2 + lane / 2 < {count} && ranks[lane + 1] == 0 &&
+          rank >= 0 && rank < {width}) {{
+        {track}
+        int addr = args.output.GetAddress(row, 0, rank / 4) * 4 + (rank & 3);
+        atomic_store_explicit(&out_i32[addr], 1, memory_order_relaxed);
+      }}
+    }}
+  }}
+  {reduce}
+  ucl::SyncThreads<WorkGroup, Local>();
+  {publish}
+}}
+"#
+        )
+    };
     // SAFETY: one workgroup owns a row. Signed INT64 indices outside the
     // output width are skipped before indexing the workgroup bitmap.
     let mut values = unsafe {

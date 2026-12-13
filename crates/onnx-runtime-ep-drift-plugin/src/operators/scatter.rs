@@ -623,16 +623,227 @@ MAIN_FUNCTION($0) {{
     Ok((result, failed))
 }
 
+/// In-place `ScatterElements` update into an aliased live Metal buffer (`data`
+/// is omitted from shader inputs because `output` already holds the committed
+/// cache in unified memory; only the validated `[selected, selected+1)` rows
+/// for each of the `length >= 1` update rows are written).
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn emit_checked_in_place(
+    graph: &mut crate::drift::builder::Builder,
+    node: &Node,
+    opset: u64,
+    indices: &crate::drift::builder::Value,
+    updates: &crate::drift::builder::Value,
+    shapes: &[Vec<usize>],
+    dtype: DataType,
+    output: crate::drift::builder::Tensor,
+    report_invalid: bool,
+    narrow_updates: bool,
+) -> Result<(
+    crate::drift::builder::Value,
+    Option<crate::drift::builder::Value>,
+)> {
+    use crate::drift::builder::{Reduction, Scalar, Tensor};
+
+    let invalid = || {
+        EpError::KernelFailed(
+            "Drift in-place ScatterElements requires contiguous 1D-indexed vector-aligned overwrite"
+                .into(),
+        )
+    };
+    let [shape, index_shape, update_shape] = shapes else {
+        return Err(invalid());
+    };
+    let axis = elements_axis(node, shape.len()).ok_or_else(invalid)?;
+    let reduction = ScatterReduction::parse(node, opset).map_err(EpError::KernelFailed)?;
+    let (scalar, ty, elem_align, elem_div) = match dtype {
+        DataType::Float32 if !narrow_updates => (Scalar::F32, "float4", 4i32, 1i32),
+        DataType::Float16 if narrow_updates => (Scalar::I32, "int4", 8i32, 2i32),
+        DataType::Float8E4M3FN if narrow_updates => (Scalar::I32, "int4", 16i32, 4i32),
+        _ => return Err(invalid()),
+    };
+    let source_shape = super::bhwc(shape).ok_or_else(invalid)?;
+    let update_wire = super::bhwc(update_shape).ok_or_else(invalid)?;
+    let axis_bhwc = axis + 4 - shape.len();
+    let extent = source_shape[axis_bhwc];
+    let length = update_wire[axis_bhwc];
+    let count = |s: &[usize], limit| {
+        checked_numel(s)
+            .filter(|&n| n > 0 && n <= limit)
+            .map(|n| n as i32)
+            .ok_or_else(invalid)
+    };
+    let output_count = {
+        let n = count(shape, (i32::MAX - 3) as usize)?;
+        if n % elem_align != 0 {
+            return Err(invalid());
+        }
+        n / elem_div
+    };
+    let index_count = count(index_shape, (i32::MAX - 3) as usize / 2)?;
+    let update_count = {
+        let n = count(update_shape, (i32::MAX - 3) as usize)?;
+        if n % elem_align != 0 {
+            return Err(invalid());
+        }
+        n / elem_div
+    };
+    if reduction != ScatterReduction::None
+        || length < 1
+        || index_count != length
+        || !shape
+            .iter()
+            .zip(update_shape)
+            .enumerate()
+            .all(|(dim, (ext, upd))| dim + 4 - shape.len() == axis_bhwc || ext == upd)
+    {
+        return Err(invalid());
+    }
+    let flat = Tensor::new([1, 1, 1, output_count], scalar)?;
+    let stride_words = {
+        let raw_stride = source_shape[axis_bhwc + 1..].iter().product::<i32>();
+        if raw_stride % elem_align != 0 {
+            return Err(invalid());
+        }
+        raw_stride / elem_div
+    };
+    let stride = stride_words / 4;
+    let total_slices = update_count / 4;
+    let indices = graph.reshape(indices, [1, 1, 1, 2 * length])?;
+    let update_width = if narrow_updates {
+        update_count
+            .checked_mul(elem_div)
+            .filter(|&n| n <= i32::MAX - 3)
+            .ok_or_else(invalid)?
+    } else {
+        update_count
+    };
+    let stored = updates.storage_view()?;
+    let grouped = match stored.shape() {
+        [1, 1, rows, channels]
+            if rows > 1
+                && channels > 0
+                && channels % 4 == 0
+                && rows.checked_mul(channels) == Some(update_width) =>
+        {
+            Some(channels / 4)
+        }
+        _ => None,
+    };
+    let upd_port = if grouped.is_some() {
+        stored
+    } else {
+        graph.reshape(updates, [1, 1, 1, update_width])?
+    };
+    let read_replacement = if narrow_updates {
+        let base = if dtype == DataType::Float8E4M3FN {
+            crate::region::word_cast_shader::pack_f8e4m3_scatter_slice()
+        } else {
+            crate::region::word_cast_shader::pack_f16_scatter_slice()
+        };
+        if let Some(row_ch_slices) = grouped {
+            base.replace(
+                &format!(
+                    "args.values.Read(0, 0, {elem_div} * source_slice + index / 4)[index % 4]"
+                ),
+                &format!(
+                    "args.values.Read(({elem_div} * source_slice + index / 4) / {row_ch_slices}, 0, ({elem_div} * source_slice + index / 4) % {row_ch_slices})[index % 4]"
+                ),
+            )
+        } else {
+            base
+        }
+    } else if let Some(row_ch_slices) = grouped {
+        format!(
+            "replacement = args.values.Read(source_slice / {row_ch_slices}, 0, source_slice % {row_ch_slices});"
+        )
+    } else {
+        "replacement = args.values.Read(0, 0, source_slice);".to_owned()
+    };
+    let grid = super::region::builder::word_grid(update_count as usize);
+    let [gx, gy, _] = grid;
+    let write_status = if !report_invalid {
+        ""
+    } else if length == 1 {
+        "if (slice == 0) args.failed.Write(float4(valid ? 0.0f : 1.0f), 0, 0, 0);"
+    } else {
+        "if (head == 0 && inner == 0) args.failed.Write(float4(valid ? 0.0f : 1.0f), 0, 0, u);"
+    };
+    let shader = format!(
+        r#"
+MAIN_FUNCTION($0) {{
+  int x = ucl::GetGlobalId<0>();
+  int y = ucl::GetGlobalId<1>();
+  if (x >= {gx} || y >= {gy}) return;
+  int slice = (ucl::GetGlobalId<2>() * {gy} + y) * {gx} + x;
+  if (slice >= {total_slices}) return;
+  int inner = slice % {stride};
+  int row_and_head = slice / {stride};
+  int u = row_and_head % {length};
+  int head = row_and_head / {length};
+  int4 idx_vec = args.indices.Read(0, 0, u / 2);
+  int selected = (u % 2 == 0) ? idx_vec.x : idx_vec.z;
+  int hi = (u % 2 == 0) ? idx_vec.y : idx_vec.w;
+  bool valid = hi == (selected < 0 ? -1 : 0)
+      && selected >= -{extent} && selected < {extent};
+  if (valid && selected < 0) selected += {extent};
+  if (valid) {{
+    int target_slice = (head * {extent} + selected) * {stride} + inner;
+    int source_slice = slice;
+    {ty} replacement;
+    {read_replacement}
+    args.output.Write(replacement, 0, 0, target_slice);
+  }}
+  {write_status}
+}}
+"#
+    );
+    let mut outputs = vec![(c"output", flat)];
+    if report_invalid {
+        let failed_channels = if length == 1 { 1 } else { length * 4 };
+        outputs.push((
+            c"failed",
+            Tensor::new([1, 1, 1, failed_channels], Scalar::F32)?,
+        ));
+    }
+    // SAFETY: `output` aliases the caller's live MetalSharedTensor; only the
+    // validated rows `[selected, selected+1)` are written on success, and zero
+    // bytes are written for any out-of-bounds index.
+    let mut values = unsafe {
+        graph.shader(
+            &shader,
+            &[(c"indices", &indices), (c"values", &upd_port)],
+            &outputs,
+            Some(grid.map(|n| n as u32)),
+            None,
+        )
+    }?;
+    let status = if report_invalid {
+        let raw = values.pop().expect("in-place scatter status output");
+        Some(if length == 1 {
+            raw
+        } else {
+            graph.reduce(Reduction::Max, &raw, 1 << 3)?
+        })
+    } else {
+        None
+    };
+    let res = graph.reshape(&values[0], output.shape())?;
+    Ok((res, status))
+}
+
 /// Fuse two single-index `ScatterElements` updates sharing identical geometry,
 /// axis, dtype, and index tensor (e.g. QSA K and V cache updates) into one
 /// 2-output shader, cutting KV scatter dispatches in half (`-10` dispatches).
+/// When `data_a` / `data_b` are `None` (`in_place`), writes only the single
+/// updated row directly into the caller's aliased `MetalSharedTensor` outputs.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn emit_checked_pair(
     graph: &mut crate::drift::builder::Builder,
     node_a: &Node,
     opset: u64,
-    data_a: &crate::drift::builder::Value,
-    data_b: &crate::drift::builder::Value,
+    data_a: Option<&crate::drift::builder::Value>,
+    data_b: Option<&crate::drift::builder::Value>,
     indices: &crate::drift::builder::Value,
     updates_a: &crate::drift::builder::Value,
     updates_b: &crate::drift::builder::Value,
@@ -647,11 +858,11 @@ pub(crate) fn emit_checked_pair(
     crate::drift::builder::Value,
     Option<crate::drift::builder::Value>,
 )> {
-    use crate::drift::builder::{Scalar, Tensor};
+    use crate::drift::builder::{Reduction, Scalar, Tensor};
 
     let invalid = || {
         EpError::KernelFailed(
-            "Drift paired ScatterElements requires matching single-index vector-aligned caches"
+            "Drift paired ScatterElements requires matching 1D-indexed vector-aligned caches"
                 .into(),
         )
     };
@@ -698,9 +909,14 @@ pub(crate) fn emit_checked_pair(
         }
         n / elem_div
     };
+    let in_place = data_a.is_none() && data_b.is_none();
+    if data_a.is_some() != data_b.is_some() {
+        return Err(invalid());
+    }
     if reduction != ScatterReduction::None
-        || index_count != 1
-        || length != 1
+        || length < 1
+        || index_count != length
+        || (!in_place && length != 1)
         || !shape
             .iter()
             .zip(update_shape)
@@ -717,9 +933,7 @@ pub(crate) fn emit_checked_pair(
         }
         raw_stride / elem_div
     };
-    let data_a = graph.reshape(data_a, flat.shape())?;
-    let data_b = graph.reshape(data_b, flat.shape())?;
-    let indices = graph.reshape(indices, [1, 1, 1, 2])?;
+    let indices = graph.reshape(indices, [1, 1, 1, 2 * length])?;
     let update_width = if narrow_updates {
         update_count
             .checked_mul(elem_div)
@@ -779,16 +993,92 @@ pub(crate) fn emit_checked_pair(
     };
     let (upd_a, read_a) = bind_upd(graph, updates_a, "values_a")?;
     let (upd_b, read_b) = bind_upd(graph, updates_b, "values_b")?;
-    let grid = super::region::builder::word_grid(output_count as usize);
-    let [gx, gy, _] = grid;
     let stride = stride_words / 4;
-    let write_status = if report_invalid {
+    let write_status = if !report_invalid {
+        ""
+    } else if !in_place || length == 1 {
         "if (slice == 0) args.failed.Write(float4(valid ? 0.0f : 1.0f), 0, 0, 0);"
     } else {
-        ""
+        "if (head == 0 && inner == 0) args.failed.Write(float4(valid ? 0.0f : 1.0f), 0, 0, u);"
     };
-    let shader = format!(
-        r#"
+    let mut outputs = vec![(c"output_a", flat), (c"output_b", flat)];
+    if report_invalid {
+        let failed_channels = if in_place && length > 1 {
+            length * 4
+        } else {
+            1
+        };
+        outputs.push((
+            c"failed",
+            Tensor::new([1, 1, 1, failed_channels], Scalar::F32)?,
+        ));
+    }
+    let mut values = if in_place {
+        let total_slices = update_count / 4;
+        let grid = super::region::builder::word_grid(update_count as usize);
+        let [gx, gy, _] = grid;
+        let shader = format!(
+            r#"
+MAIN_FUNCTION($0) {{
+  int x = ucl::GetGlobalId<0>();
+  int y = ucl::GetGlobalId<1>();
+  if (x >= {gx} || y >= {gy}) return;
+  int slice = (ucl::GetGlobalId<2>() * {gy} + y) * {gx} + x;
+  if (slice >= {total_slices}) return;
+  int inner = slice % {stride};
+  int row_and_head = slice / {stride};
+  int u = row_and_head % {length};
+  int head = row_and_head / {length};
+  int4 idx_vec = args.indices.Read(0, 0, u / 2);
+  int selected = (u % 2 == 0) ? idx_vec.x : idx_vec.z;
+  int hi = (u % 2 == 0) ? idx_vec.y : idx_vec.w;
+  bool valid = hi == (selected < 0 ? -1 : 0)
+      && selected >= -{extent} && selected < {extent};
+  if (valid && selected < 0) selected += {extent};
+  if (valid) {{
+    int target_slice = (head * {extent} + selected) * {stride} + inner;
+    int source_slice = slice;
+    {ty} rep_a;
+    {ty} rep_b;
+    {{
+      {ty} replacement;
+      {read_a}
+      rep_a = replacement;
+    }}
+    {{
+      {ty} replacement;
+      {read_b}
+      rep_b = replacement;
+    }}
+    args.output_a.Write(rep_a, 0, 0, target_slice);
+    args.output_b.Write(rep_b, 0, 0, target_slice);
+  }}
+  {write_status}
+}}
+"#
+        );
+        // SAFETY: `output_a` and `output_b` alias the caller's live MetalSharedTensor
+        // buffers; only validated rows are written on success and 0 bytes on OOB.
+        unsafe {
+            graph.shader(
+                &shader,
+                &[
+                    (c"indices", &indices),
+                    (c"values_a", &upd_a),
+                    (c"values_b", &upd_b),
+                ],
+                &outputs,
+                Some(grid.map(|n| n as u32)),
+                None,
+            )
+        }?
+    } else {
+        let data_a = graph.reshape(data_a.expect("data_a"), flat.shape())?;
+        let data_b = graph.reshape(data_b.expect("data_b"), flat.shape())?;
+        let grid = super::region::builder::word_grid(output_count as usize);
+        let [gx, gy, _] = grid;
+        let shader = format!(
+            r#"
 MAIN_FUNCTION($0) {{
   int x = ucl::GetGlobalId<0>();
   int y = ucl::GetGlobalId<1>();
@@ -825,28 +1115,34 @@ MAIN_FUNCTION($0) {{
   {write_status}
 }}
 "#
-    );
-    let mut outputs = vec![(c"output_a", flat), (c"output_b", flat)];
-    if report_invalid {
-        outputs.push((c"failed", Tensor::new([1, 1, 1, 1], Scalar::F32)?));
-    }
-    // SAFETY: validated matched flat cache extents; every thread writes one disjoint slice of both caches.
-    let mut values = unsafe {
-        graph.shader(
-            &shader,
-            &[
-                (c"data_a", &data_a),
-                (c"data_b", &data_b),
-                (c"indices", &indices),
-                (c"values_a", &upd_a),
-                (c"values_b", &upd_b),
-            ],
-            &outputs,
-            Some(grid.map(|n| n as u32)),
-            None,
-        )
-    }?;
-    let status = report_invalid.then(|| values.pop().expect("scatter pair status output"));
+        );
+        // SAFETY: validated matched flat cache extents; every thread writes one disjoint slice of both caches.
+        unsafe {
+            graph.shader(
+                &shader,
+                &[
+                    (c"data_a", &data_a),
+                    (c"data_b", &data_b),
+                    (c"indices", &indices),
+                    (c"values_a", &upd_a),
+                    (c"values_b", &upd_b),
+                ],
+                &outputs,
+                Some(grid.map(|n| n as u32)),
+                None,
+            )
+        }?
+    };
+    let status = if report_invalid {
+        let raw = values.pop().expect("scatter pair status output");
+        Some(if in_place && length > 1 {
+            graph.reduce(Reduction::Max, &raw, 1 << 3)?
+        } else {
+            raw
+        })
+    } else {
+        None
+    };
     let res_a = graph.reshape(&values[0], output_a.shape())?;
     let res_b = graph.reshape(&values[1], output_b.shape())?;
     Ok((res_a, res_b, status))

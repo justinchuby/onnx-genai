@@ -168,6 +168,7 @@ pub struct NativeDecodeSession {
     shared_state_allocator:
         Option<Arc<onnx_runtime_ep_api::abi::shared_tensor::PluginSharedTensorAllocator>>,
     shared_state_pool: Option<shared_state_pool::Pool>,
+    kv_dirty_rows: usize,
     session: InferenceSession,
     resident_plan: Option<resident::ResidentPlan>,
     pub(crate) state_identity: Option<[u8; 32]>,
@@ -1400,6 +1401,7 @@ impl NativeDecodeSession {
         self.restore_node_states(&snapshot.node_states)?;
         self.past = restored;
         self.current_len = snapshot.len;
+        self.kv_dirty_rows = usize::MAX;
         self.last_conditioning = snapshot.last_conditioning.clone();
         self.conditioning_identity = snapshot.conditioning_identity;
         self.snapshot_funding = snapshot.snapshot_funding.clone();
@@ -1434,6 +1436,7 @@ impl NativeDecodeSession {
         self.restore_node_states(&snapshot.node_states)?;
         self.past = snapshot.past.clone();
         self.current_len = snapshot.len;
+        self.kv_dirty_rows = usize::MAX;
         self.last_conditioning = snapshot.last_conditioning.clone();
         self.conditioning_identity = snapshot.conditioning_identity;
         self.snapshot_funding = snapshot.snapshot_funding.clone();
@@ -1479,6 +1482,7 @@ impl NativeDecodeSession {
         }
         self.past = snapshot.past;
         self.current_len = snapshot.len;
+        self.kv_dirty_rows = usize::MAX;
         self.last_conditioning = snapshot.last_conditioning;
         self.conditioning_identity = snapshot.conditioning_identity;
         self.snapshot_funding = snapshot.snapshot_funding;
@@ -1622,6 +1626,7 @@ impl NativeDecodeSession {
                 }
             }
             self.past = restored.finish()?;
+            self.kv_dirty_rows = usize::MAX;
             return Ok(());
         }
         bail!("recurrent snapshot carried neither host nor device state");
@@ -1771,6 +1776,7 @@ impl NativeDecodeSession {
         let restored = self.stage_host_state_restore(snapshot, target_len)?;
         self.past = restored;
         self.current_len = target_len;
+        self.kv_dirty_rows = usize::MAX;
         if target_len == 0 {
             self.last_conditioning = None;
         }
@@ -2002,6 +2008,7 @@ impl NativeDecodeSession {
         }
         self.past = staged.finish()?;
         self.current_len = current_len;
+        self.kv_dirty_rows = usize::MAX;
         Ok(())
     }
 
@@ -2817,6 +2824,7 @@ impl NativeDecodeSession {
             self.prefill_chunk_size,
             self.has_plugin_fused,
             matches!(purpose, cpu::NativeCpuForwardPurpose::HistoricalReplay(_)),
+            self.fixed_attention_context,
             token_ids.len(),
         )
         .filter(|_| chunkable_step_inputs) else {
@@ -3378,25 +3386,39 @@ pub(crate) fn accept_eager_workspace_preparation(
 }
 
 /// Whole-graph plugin sessions (e.g. Drift Metal) keep intermediate activations
-/// live across the partition; above 2560 prompt tokens, a single forward can
-/// spill past the GPU working set. Chunk long prompts into 2048-token forwards
-/// when no explicit chunk size was configured.
+/// live across the partition; above 2560 prompt tokens (or at fixed contexts
+/// above 32K where the `[1, 1, chunk, ctx]` i32 boolean mask grows with `ctx`),
+/// chunk prefill so mask scratch stays within 256 MiB and below `i32::MAX`.
 const DEFAULT_PLUGIN_PREFILL_CHUNK_SIZE: usize = 2048;
 const DEFAULT_PLUGIN_PREFILL_CHUNK_THRESHOLD: usize = 2560;
+const DEFAULT_PLUGIN_MASK_SCRATCH_BYTES: usize = 256 * 1024 * 1024;
 
 fn effective_prefill_chunk_size(
     explicit: Option<NonZeroUsize>,
     has_plugin_fused: bool,
     is_historical_replay: bool,
+    fixed_attention_context: Option<usize>,
     prompt_len: usize,
 ) -> Option<usize> {
     explicit
         .map(NonZeroUsize::get)
         .or_else(|| {
-            (has_plugin_fused
-                && !is_historical_replay
-                && prompt_len > DEFAULT_PLUGIN_PREFILL_CHUNK_THRESHOLD)
-                .then_some(DEFAULT_PLUGIN_PREFILL_CHUNK_SIZE)
+            if !has_plugin_fused || is_historical_replay {
+                return None;
+            }
+            let mask_cap = fixed_attention_context
+                .filter(|&ctx| ctx > 32_768)
+                .map(|ctx| {
+                    let rows = DEFAULT_PLUGIN_MASK_SCRATCH_BYTES / ctx.saturating_mul(4).max(1);
+                    (rows.clamp(64, DEFAULT_PLUGIN_PREFILL_CHUNK_SIZE) / 64) * 64
+                });
+            match mask_cap {
+                Some(cap) => Some(cap),
+                None if prompt_len > DEFAULT_PLUGIN_PREFILL_CHUNK_THRESHOLD => {
+                    Some(DEFAULT_PLUGIN_PREFILL_CHUNK_SIZE)
+                }
+                None => None,
+            }
         })
         .filter(|&chunk| prompt_len > chunk)
 }
@@ -3461,19 +3483,46 @@ mod prefill_chunk_tests {
 
     #[test]
     fn plugin_sessions_default_chunk_long_prompts_without_affecting_short_or_replay() {
-        // Short/medium prompts stay whole; >2560 tokens default to 2048-token chunks.
-        assert_eq!(effective_prefill_chunk_size(None, true, false, 2048), None);
-        assert_eq!(effective_prefill_chunk_size(None, true, false, 2560), None);
+        // Short/medium prompts at <= 32K context stay whole; >2560 tokens default to 2048.
         assert_eq!(
-            effective_prefill_chunk_size(None, true, false, 4096),
+            effective_prefill_chunk_size(None, true, false, Some(8192), 2048),
+            None
+        );
+        assert_eq!(
+            effective_prefill_chunk_size(None, true, false, Some(8192), 2560),
+            None
+        );
+        assert_eq!(
+            effective_prefill_chunk_size(None, true, false, Some(8192), 4096),
             Some(2048)
         );
+        // Ultra-long fixed contexts (64K..1M) bound mask scratch to <= 256 MiB.
+        assert_eq!(
+            effective_prefill_chunk_size(None, true, false, Some(131_072), 1024),
+            Some(512)
+        );
+        assert_eq!(
+            effective_prefill_chunk_size(None, true, false, Some(1_048_576), 256),
+            Some(64)
+        );
         // Non-plugin sessions and historical replays do not auto-chunk.
-        assert_eq!(effective_prefill_chunk_size(None, false, false, 4096), None);
-        assert_eq!(effective_prefill_chunk_size(None, true, true, 4096), None);
+        assert_eq!(
+            effective_prefill_chunk_size(None, false, false, Some(1_048_576), 4096),
+            None
+        );
+        assert_eq!(
+            effective_prefill_chunk_size(None, true, true, Some(1_048_576), 4096),
+            None
+        );
         // Explicit metadata chunk size always takes precedence.
         assert_eq!(
-            effective_prefill_chunk_size(NonZeroUsize::new(512), true, false, 1024),
+            effective_prefill_chunk_size(
+                NonZeroUsize::new(512),
+                true,
+                false,
+                Some(1_048_576),
+                1024
+            ),
             Some(512)
         );
     }
@@ -3542,6 +3591,7 @@ impl NativeDecodeSession {
         }
         self.past = past;
         self.current_len = checkpoint.len;
+        self.kv_dirty_rows = usize::MAX;
         Ok(())
     }
 }

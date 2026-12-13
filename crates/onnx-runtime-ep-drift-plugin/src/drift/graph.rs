@@ -19,8 +19,12 @@ use super::{
 
 #[cfg(test)]
 pub(crate) fn compile(device: &Device, graph: &Graph) -> Result<Executable> {
-    let (executable, checked, _, _) =
-        compile_graph(device, graph, crate::packed_codecs::PACKED_ROW_CHUNK_LIMIT)?;
+    let (executable, checked, _, _) = compile_graph(
+        device,
+        graph,
+        crate::packed_codecs::PACKED_ROW_CHUNK_LIMIT,
+        &[],
+    )?;
     if checked {
         return Err(invalid(
             "use the checked graph kernel for bounds-checked indexing",
@@ -869,6 +873,7 @@ fn compile_graph(
     device: &Device,
     graph: &Graph,
     chunk_limit: usize,
+    aliased_outputs: &[bool],
 ) -> Result<(
     Executable,
     bool,
@@ -1035,7 +1040,97 @@ fn compile_graph(
     let tail_layouts = super::tail_state::TailLayouts::recognize(graph)?;
 
     let packed_cache_casts = packed_attention_casts(graph);
-    let packed_update_casts = packed_scatter_casts(graph);
+    let packed_update_casts = packed_scatter_casts(graph, aliased_outputs);
+    // Identify single-row fixed-KV ScatterElements whose input and output alias
+    // the exact same live MetalSharedTensor so we can omit the input port and
+    // update only the single target row in place (O(head_dim) instead of O(ctx)).
+    let mut aliased_inputs: std::collections::HashSet<ValueId> = std::collections::HashSet::new();
+    let mut in_place_scatter_outputs: std::collections::HashSet<ValueId> =
+        std::collections::HashSet::new();
+    for (out_slot, &out_id) in graph.outputs.iter().enumerate() {
+        if !aliased_outputs.get(out_slot).copied().unwrap_or(false) {
+            continue;
+        }
+        let Some(prod_id) = graph.value(out_id).producer else {
+            continue;
+        };
+        let prod = graph.node(prod_id);
+        let opset = graph.effective_opset(prod).unwrap_or(0);
+        if !crate::scatter::is_scatter_elements(prod, opset)
+            || !prod.overload.is_empty()
+            || prod.has_runtime_artifact()
+            || prod
+                .attr("reduction")
+                .and_then(|v| v.as_str())
+                .is_some_and(|r| r != "none")
+        {
+            continue;
+        }
+        let [Some(data), Some(indices), Some(updates)] = prod.inputs.as_slice() else {
+            continue;
+        };
+        if !graph.inputs.contains(data)
+            || graph.outputs.contains(data)
+            || graph.consumers(*data).as_slice() != [prod_id]
+        {
+            continue;
+        }
+        let dtype = graph.value(*data).dtype;
+        let narrow = packed_update_casts.contains_key(updates);
+        if !matches!(
+            (dtype, narrow),
+            (DataType::Float16 | DataType::Float8E4M3FN, true) | (DataType::Float32, false)
+        ) {
+            continue;
+        }
+        let (Ok(shape), Ok(upd_shape)) =
+            (logical_shape(graph, *data), logical_shape(graph, *updates))
+        else {
+            continue;
+        };
+        let Some(axis) = crate::scatter::elements_axis(prod, shape.len()) else {
+            continue;
+        };
+        let idx_src = graph
+            .value(*indices)
+            .producer
+            .and_then(|pid| {
+                let pn = graph.node(pid);
+                scatter_index_expand(graph, pn, graph.effective_opset(pn).unwrap_or(0))
+                    .map(|(src, _, _)| src)
+            })
+            .unwrap_or(*indices);
+        let Ok(idx_shape) = logical_shape(graph, idx_src) else {
+            continue;
+        };
+        let upd_rows = upd_shape.get(axis).copied().unwrap_or(0);
+        let direct_metal_unified = cfg!(all(target_os = "macos", target_arch = "aarch64"))
+            && device_info.capabilities
+                & u64::from(
+                    ffi::NXRT_DRIFT_FFI_HOST_VISIBLE
+                        | ffi::NXRT_DRIFT_FFI_IMPORT_HOST
+                        | ffi::NXRT_DRIFT_FFI_THREAD_TRANSFER,
+                )
+                == u64::from(
+                    ffi::NXRT_DRIFT_FFI_HOST_VISIBLE
+                        | ffi::NXRT_DRIFT_FFI_IMPORT_HOST
+                        | ffi::NXRT_DRIFT_FFI_THREAD_TRANSFER,
+                );
+        let lowered_output = flat_cache_layouts
+            .get(&out_id)
+            .copied()
+            .or_else(|| tensor(graph, out_id).ok());
+        let flat_output = lowered_output.is_some_and(|t| matches!(t.shape(), [1, 1, 1, _]));
+        if direct_metal_unified
+            && flat_output
+            && upd_rows >= 1
+            && onnx_runtime_ir::checked_numel(&idx_shape) == Some(upd_rows)
+            && shape == logical_shape(graph, out_id).unwrap_or_default()
+        {
+            aliased_inputs.insert(*data);
+            in_place_scatter_outputs.insert(out_id);
+        }
+    }
     let gate_views = recurrent_gate_transposes(graph)?;
     let mut gate_transposes = HashMap::new();
     let mut builder = device.builder()?;
@@ -1320,6 +1415,9 @@ fn compile_graph(
             }
             chunked.insert(id, (ports, None));
         } else {
+            if aliased_inputs.contains(&id) {
+                continue;
+            }
             if let Some(&descriptor) = tail_layouts.inputs.get(&id) {
                 bindings.push((slot, 0..descriptor.bytes));
                 values.insert(id, builder.input(descriptor)?);
@@ -2799,7 +2897,7 @@ fn compile_graph(
             .collect();
         #[allow(clippy::type_complexity)]
         let mut by_key: HashMap<
-            (ValueId, usize, Vec<usize>, Vec<usize>, DataType, bool),
+            (ValueId, usize, Vec<usize>, Vec<usize>, DataType, bool, bool),
             Vec<NodeId>,
         > = HashMap::new();
         for &nid in &order {
@@ -2857,14 +2955,17 @@ fn compile_graph(
             let Ok(idx_shape) = logical_shape(graph, idx_src) else {
                 continue;
             };
-            if onnx_runtime_ir::checked_numel(&idx_shape) != Some(1)
-                || upd_shape.get(axis).copied() != Some(1)
+            let in_place = in_place_scatter_outputs.contains(output);
+            let upd_rows = upd_shape.get(axis).copied().unwrap_or(0);
+            if upd_rows == 0
+                || onnx_runtime_ir::checked_numel(&idx_shape) != Some(upd_rows)
+                || (!in_place && upd_rows != 1)
                 || shape != logical_shape(graph, *output).unwrap_or_default()
             {
                 continue;
             }
             by_key
-                .entry((idx_src, axis, shape, upd_shape, dtype, narrow))
+                .entry((idx_src, axis, shape, upd_shape, dtype, narrow, in_place))
                 .or_default()
                 .push(nid);
         }
@@ -2901,7 +3002,7 @@ fn compile_graph(
             && graph.value(*source).dtype == DataType::Int64
             && graph.value(*output).dtype == DataType::Bool
             && let [1, 1, width] = logical_shape(graph, *output)?.as_slice()
-            && (1025..=65_536).contains(width)
+            && (1025..=1_048_576).contains(width)
             && width.is_multiple_of(4)
             && graph.consumers(*output).into_iter().any(|id| {
                 let view = graph.node(id);
@@ -3631,8 +3732,18 @@ MAIN_FUNCTION($0) {{
             let idx_src = broadcast_indices.get(ia).copied().unwrap_or(*ia);
             let ua_src = packed_update_casts.get(ua).copied().unwrap_or(*ua);
             let ub_src = packed_update_casts.get(ub).copied().unwrap_or(*ub);
-            let data_a = bind_value(graph, &mut builder, &mut values, *da)?;
-            let data_b = bind_value(graph, &mut builder, &mut values, *db)?;
+            let in_place = in_place_scatter_outputs.contains(&out_a)
+                && in_place_scatter_outputs.contains(&out_b);
+            let data_a = if in_place {
+                None
+            } else {
+                Some(bind_value(graph, &mut builder, &mut values, *da)?)
+            };
+            let data_b = if in_place {
+                None
+            } else {
+                Some(bind_value(graph, &mut builder, &mut values, *db)?)
+            };
             let idx_val = bind_value(graph, &mut builder, &mut values, idx_src)?;
             let upd_a = bind_value(graph, &mut builder, &mut values, ua_src)?;
             let upd_b = bind_value(graph, &mut builder, &mut values, ub_src)?;
@@ -3655,8 +3766,8 @@ MAIN_FUNCTION($0) {{
                 &mut builder,
                 na,
                 graph.effective_opset(na).unwrap_or(0),
-                &data_a,
-                &data_b,
+                data_a.as_ref(),
+                data_b.as_ref(),
                 &idx_val,
                 &upd_a,
                 &upd_b,
@@ -4415,11 +4526,11 @@ MAIN_FUNCTION($0) {{
             let limit = if bool_mask
                 && let Some(mask) = node.inputs.get(3).copied().flatten()
                 && let [1, 1, 1, keys] = *shapes[3].as_slice()
-                && (1024..=65536).contains(&keys)
+                && (1024..=1_048_576).contains(&keys)
                 && (graph.uses(mask).len() > 1
                     || (parallel_mask_bounds
                         && keys.is_multiple_of(4)
-                        && (1025..=65_536).contains(&keys)))
+                        && (1025..=1_048_576).contains(&keys)))
                 && matches!(shapes[0].as_slice(), [1, _, 1, _])
                 && matches!(shapes[1].as_slice(), [1, _, width, _] if *width == keys)
                 && node.inputs.get(4).is_none_or(Option::is_none)
@@ -4646,7 +4757,14 @@ MAIN_FUNCTION($0) {{
         } else {
             &node.inputs
         };
+        let skip_in_place_data = matches!(
+            node.outputs.as_slice(),
+            [Some(out_id)] if in_place_scatter_outputs.contains(out_id)
+        );
         for (index, slot) in operands.iter().enumerate() {
+            if index == 0 && skip_in_place_data {
+                continue;
+            }
             if index == 0
                 && let Some((source, _)) = &projection_view
             {
@@ -4860,17 +4978,32 @@ MAIN_FUNCTION($0) {{
                 shape.clone(),
                 update_shape.clone(),
             ));
-            let (value, status) = crate::scatter::emit_checked(
-                &mut builder,
-                node,
-                version,
-                &inputs,
-                &[shape, logical_shape(graph, index_source)?, update_shape],
-                graph.value(*data).dtype,
-                expected,
-                report_invalid,
-                packed_update_casts.contains_key(updates),
-            )
+            let (value, status) = if in_place_scatter_outputs.contains(output) {
+                crate::scatter::emit_checked_in_place(
+                    &mut builder,
+                    node,
+                    version,
+                    &inputs[0],
+                    &inputs[1],
+                    &[shape, logical_shape(graph, index_source)?, update_shape],
+                    graph.value(*data).dtype,
+                    expected,
+                    report_invalid,
+                    packed_update_casts.contains_key(updates),
+                )
+            } else {
+                crate::scatter::emit_checked(
+                    &mut builder,
+                    node,
+                    version,
+                    &inputs,
+                    &[shape, logical_shape(graph, index_source)?, update_shape],
+                    graph.value(*data).dtype,
+                    expected,
+                    report_invalid,
+                    packed_update_casts.contains_key(updates),
+                )
+            }
             .map_err(|error| unsupported(node, error))?;
             if let Some(status) = status {
                 Some((value, status))
@@ -5159,7 +5292,7 @@ fn is_static_view(node: &Node) -> bool {
 
 // Match the scalar-index, aligned overwrite path before eliding a private
 // Cast. The scatter shader then narrows only the replacement row.
-fn packed_scatter_casts(graph: &Graph) -> HashMap<ValueId, ValueId> {
+fn packed_scatter_casts(graph: &Graph, aliased_outputs: &[bool]) -> HashMap<ValueId, ValueId> {
     graph
         .nodes
         .values()
@@ -5212,12 +5345,19 @@ fn packed_scatter_casts(graph: &Graph) -> HashMap<ValueId, ValueId> {
             let data_shape = logical_shape(graph, *data).ok()?;
             let update_shape = logical_shape(graph, *updates).ok()?;
             let axis = crate::scatter::elements_axis(node, data_shape.len())?;
+            let is_aliased = graph
+                .outputs
+                .iter()
+                .position(|&id| id == *output)
+                .is_some_and(|slot| aliased_outputs.get(slot).copied().unwrap_or(false));
+            let upd_rows = *update_shape.get(axis)?;
             if axis + 1 >= data_shape.len()
                 || data_shape.len() != update_shape.len()
                 || !data_shape
                     .last()
                     .is_some_and(|&n| n > 0 && n.is_multiple_of(align))
-                || update_shape[axis] != 1
+                || upd_rows == 0
+                || (!is_aliased && upd_rows != 1)
                 || data_shape
                     .iter()
                     .zip(&update_shape)
@@ -5233,8 +5373,12 @@ fn packed_scatter_casts(graph: &Graph) -> HashMap<ValueId, ValueId> {
             let (index_source, _, _) =
                 scatter_index_expand(graph, expand, graph.effective_opset(expand)?)?;
             let index_shape = logical_shape(graph, index_source).ok()?;
-            (index_shape.len() == update_shape.len() && index_shape.iter().all(|&n| n == 1))
-                .then_some((*updates, *source))
+            let index_ok = index_shape.len() == update_shape.len()
+                && index_shape
+                    .iter()
+                    .enumerate()
+                    .all(|(i, &n)| if i == axis { n == upd_rows } else { n == 1 });
+            index_ok.then_some((*updates, *source))
         })
         .collect()
 }
@@ -8234,12 +8378,18 @@ pub(crate) fn prepare(api: Api, graph: &Graph) -> Result<Box<dyn Kernel>> {
             infer_shapes(&mut concrete)?;
             return prepare_concrete(api, &concrete);
         }
+        let host_alias_pairs = if api.borrow_host_buffer.is_some() {
+            discover_host_alias_pairs(graph)
+        } else {
+            Vec::new()
+        };
         return Ok(Box::new(SymbolicGraph {
             mapped_slots: if api.table().import_host_buffer.is_some() {
                 mapped_weight_slots(graph)
             } else {
                 Vec::new()
             },
+            host_alias_pairs,
             api,
             graph: graph.clone(),
             specializations: Mutex::new(Specializations::default()),
@@ -8267,11 +8417,117 @@ fn mapped_weight_slots(graph: &Graph) -> Vec<usize> {
         .collect()
 }
 
-struct SymbolicGraph {
+/// Discover fixed-capacity axis-2 `ScatterElements` state pairs `(in_slot, out_slot, slot_input)`
+/// in the symbolic partition graph that are safe for single-row in-place host aliasing.
+fn discover_host_alias_pairs(graph: &Graph) -> Vec<(usize, usize, ValueId)> {
+    let mut pairs = Vec::new();
+    for (out_slot, &out_id) in graph.outputs.iter().enumerate() {
+        let Some(prod_id) = graph.value(out_id).producer else {
+            continue;
+        };
+        let prod = graph.node(prod_id);
+        let opset = graph.effective_opset(prod).unwrap_or(0);
+        if !crate::scatter::is_scatter_elements(prod, opset)
+            || !prod.overload.is_empty()
+            || prod.has_runtime_artifact()
+            || prod
+                .attr("reduction")
+                .and_then(|v| v.as_str())
+                .is_some_and(|r| r != "none")
+        {
+            continue;
+        }
+        let [Some(data), Some(indices), Some(updates)] = prod.inputs.as_slice() else {
+            continue;
+        };
+        let Some(in_slot) = graph.inputs.iter().position(|&id| id == *data) else {
+            continue;
+        };
+        if graph.outputs.contains(data) || graph.consumers(*data).as_slice() != [prod_id] {
+            continue;
+        }
+        let dtype = graph.value(*data).dtype;
+        let align = match dtype {
+            DataType::Float32 => 4usize,
+            DataType::Float16 => 8,
+            DataType::Float8E4M3FN => 16,
+            _ => continue,
+        };
+        if graph.value(out_id).dtype != dtype || graph.value(*updates).dtype != dtype {
+            continue;
+        }
+        let Some(shape) = graph.value(*data).tensor_shape() else {
+            continue;
+        };
+        if shape.len() != 4 || crate::scatter::elements_axis(prod, 4) != Some(2) {
+            continue;
+        }
+        if !shape[3]
+            .as_static()
+            .is_some_and(|w| w > 0 && w.is_multiple_of(align))
+        {
+            continue;
+        }
+        // Trace `indices` back through Expand/Unsqueeze/Reshape to its root graph input.
+        let mut cur = *indices;
+        for _ in 0..4 {
+            let Some(pid) = graph.value(cur).producer else {
+                break;
+            };
+            let pn = graph.node(pid);
+            if pn.is_default_domain()
+                && matches!(pn.op_type.as_str(), "Expand" | "Unsqueeze" | "Reshape")
+                && let Some(Some(src)) = pn.inputs.first()
+            {
+                cur = *src;
+            } else {
+                break;
+            }
+        }
+        if graph.inputs.contains(&cur) {
+            pairs.push((in_slot, out_slot, cur));
+        }
+    }
+    pairs
+}
+
+pub(crate) struct SymbolicGraph {
     mapped_slots: Vec<usize>,
+    host_alias_pairs: Vec<(usize, usize, ValueId)>,
     api: Api,
     graph: Graph,
     specializations: Mutex<Specializations>,
+}
+
+impl SymbolicGraph {
+    pub(crate) fn supports_host_alias(
+        &self,
+        input: &str,
+        output: &str,
+        slot: &str,
+        axis: u32,
+        rows: u32,
+    ) -> bool {
+        if !cfg!(all(target_os = "macos", target_arch = "aarch64"))
+            || axis != 2
+            || rows == 0
+            || self.api.borrow_host_buffer.is_none()
+        {
+            return false;
+        }
+        self.host_alias_pairs
+            .iter()
+            .any(|&(in_slot, out_slot, slot_id)| {
+                self.graph.value(self.graph.inputs[in_slot]).name.as_deref() == Some(input)
+                    && self
+                        .graph
+                        .value(self.graph.outputs[out_slot])
+                        .name
+                        .as_deref()
+                        == Some(output)
+                    && self.graph.value(slot_id).name.as_deref() == Some(slot)
+            })
+    }
 }
 
 // Keep short decode geometries warm across requests. Never retain one
@@ -8299,6 +8555,7 @@ fn same_geometry<'a>(saved: &[Vec<usize>], shapes: impl Iterator<Item = &'a [usi
 
 struct Specialization {
     inputs: Vec<Vec<usize>>,
+    aliased_outputs: Vec<bool>,
     // A populated value certifies a single-query attention or recurrent
     // geometry and records the maximum growing past length, if any.
     decode_past: Option<usize>,
@@ -8306,15 +8563,24 @@ struct Specialization {
 }
 
 impl Specialization {
-    fn matches<'a>(&self, shapes: impl Iterator<Item = &'a [usize]>) -> bool {
-        same_geometry(&self.inputs, shapes)
+    fn matches<'a>(
+        &self,
+        shapes: impl Iterator<Item = &'a [usize]>,
+        aliased_outputs: &[bool],
+    ) -> bool {
+        self.aliased_outputs == aliased_outputs && same_geometry(&self.inputs, shapes)
     }
 }
 
 impl Specializations {
-    fn take(&mut self, inputs: &[TensorView<'_>]) -> Option<Specialization> {
-        let matches =
-            |profile: &Specialization| profile.matches(inputs.iter().map(|input| input.shape));
+    fn take(
+        &mut self,
+        inputs: &[TensorView<'_>],
+        aliased_outputs: &[bool],
+    ) -> Option<Specialization> {
+        let matches = |profile: &Specialization| {
+            profile.matches(inputs.iter().map(|input| input.shape), aliased_outputs)
+        };
         if let Some(index) = self.prefill.iter().position(matches) {
             return Some(self.prefill.remove(index));
         }
@@ -8538,17 +8804,31 @@ impl Kernel for SymbolicGraph {
     }
 
     fn execute(&self, inputs: &[TensorView<'_>], outputs: &mut [TensorMut<'_>]) -> Result<()> {
+        let mut aliased_outputs = vec![false; outputs.len()];
+        // Mirror `kMinBorrowableInputBytes` in `metal_backend.mm`: only outputs
+        // of at least 4 KiB are registered as external zero-copy Metal ports.
+        const MIN_EXTERNAL_PORT_BYTES: usize = 4 * 1024;
+        for &(in_slot, out_slot, _) in &self.host_alias_pairs {
+            if let (Some(inp), Some(out)) = (inputs.get(in_slot), outputs.get_mut(out_slot))
+                && out.byte_size() >= MIN_EXTERNAL_PORT_BYTES
+                && inp.byte_size() == out.byte_size()
+                && std::ptr::eq(inp.data_ptr::<u8>(), out.data_ptr_mut::<u8>())
+                && crate::shared_tensor::is_scratch_output(out)
+            {
+                aliased_outputs[out_slot] = true;
+            }
+        }
         let mut cache = self
             .specializations
             .lock()
             .map_err(|_| invalid("whole graph specialization lock is poisoned"))?;
         if let Some(current) = cache.current.as_ref()
-            && current.matches(inputs.iter().map(|input| input.shape))
+            && current.matches(inputs.iter().map(|input| input.shape), &aliased_outputs)
         {
             return current.kernel.execute(inputs, outputs);
         }
 
-        let mut next = if let Some(next) = cache.take(inputs) {
+        let mut next = if let Some(next) = cache.take(inputs, &aliased_outputs) {
             if graph_timer().is_some() {
                 eprintln!(
                     "drift-graph-cache-hit single_query={}",
@@ -8602,7 +8882,9 @@ impl Kernel for SymbolicGraph {
                     device,
                     &graph,
                     crate::packed_codecs::PACKED_ROW_CHUNK_LIMIT,
+                    &aliased_outputs,
                 )?,
+                aliased_outputs,
             }
         };
         if let Some(mut previous) = cache.current.take() {
@@ -8653,10 +8935,20 @@ pub(super) fn prepare_concrete_with_chunk_limit(
     chunk_limit: usize,
 ) -> Result<Box<dyn Kernel>> {
     let device = Device::open_device(api, 0)?;
-    Ok(Box::new(prepare_graph_kernel(device, graph, chunk_limit)?))
+    Ok(Box::new(prepare_graph_kernel(
+        device,
+        graph,
+        chunk_limit,
+        &[],
+    )?))
 }
 
-fn prepare_graph_kernel(device: Device, graph: &Graph, chunk_limit: usize) -> Result<GraphKernel> {
+fn prepare_graph_kernel(
+    device: Device,
+    graph: &Graph,
+    chunk_limit: usize,
+    aliased_outputs: &[bool],
+) -> Result<GraphKernel> {
     let required = ffi::NXRT_DRIFT_FFI_THREAD_TRANSFER | ffi::NXRT_DRIFT_FFI_HOST_VISIBLE;
     let capabilities = device.info()?.capabilities;
     if capabilities & u64::from(required) != u64::from(required) {
@@ -8684,7 +8976,8 @@ fn prepare_graph_kernel(device: Device, graph: &Graph, chunk_limit: usize) -> Re
         input_meta.into_iter().map(|(d, s, _)| (d, s)).collect();
     let output_shapes: Vec<(DataType, Vec<usize>)> =
         output_meta.into_iter().map(|(d, s, _)| (d, s)).collect();
-    let (executable, checked, bindings, row_bindings) = compile_graph(&device, graph, chunk_limit)?;
+    let (executable, checked, bindings, row_bindings) =
+        compile_graph(&device, graph, chunk_limit, aliased_outputs)?;
     let import_host = capabilities & u64::from(ffi::NXRT_DRIFT_FFI_IMPORT_HOST) != 0;
     let mapped_slots = if import_host {
         mapped_weight_slots(graph)
@@ -9088,6 +9381,10 @@ impl Kernel for GraphKernel {
                     || imported.is_some()
                     || input.byte_size() == 0
                     || self.is_compact_bank[slot]
+                    || self
+                        .bindings
+                        .binary_search_by_key(&slot, |(s, _)| *s)
+                        .is_err()
                     || (has_reusable_states && reusable_states.contains_key(&slot))
                 {
                     return Ok(None);

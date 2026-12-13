@@ -581,7 +581,7 @@ impl NativeDecodeSession {
             &session,
             options.key_sequence_lengths_policy,
         )?;
-        let mut native = Self::from_session_with_cuda_options_and_io(
+        let mut native = Self::from_session_with_shared_allocator(
             session,
             NativeDecodeCudaOptions {
                 kv_max_len: None,
@@ -613,6 +613,7 @@ impl NativeDecodeSession {
             },
             options.io,
             Some(options.state_scope),
+            shared_state_allocator,
         )?;
         native.program_context = Some(program_context);
         #[cfg(feature = "native-cuda")]
@@ -620,7 +621,6 @@ impl NativeDecodeSession {
             native.cuda_owner_recipe = cuda_owner_recipe;
         }
         native.parameter_inputs = parameter_inputs;
-        native.shared_state_allocator = shared_state_allocator;
         native.cpu_owner_isolation = cpu_owner_isolation;
         if let Some((provider, explicit_extents)) = resident_provider {
             native.configure_resident_plan(
@@ -1001,10 +1001,22 @@ impl NativeDecodeSession {
     }
 
     pub(crate) fn from_session_with_cuda_options_and_io(
+        session: InferenceSession,
+        cuda_options: NativeDecodeCudaOptions,
+        io: Option<&DecoderAbi>,
+        state_scope: Option<crate::ProcessorAllocationScope>,
+    ) -> anyhow::Result<Self> {
+        Self::from_session_with_shared_allocator(session, cuda_options, io, state_scope, None)
+    }
+
+    fn from_session_with_shared_allocator(
         mut session: InferenceSession,
         cuda_options: NativeDecodeCudaOptions,
         io: Option<&DecoderAbi>,
         state_scope: Option<crate::ProcessorAllocationScope>,
+        shared_state_allocator: Option<
+            Arc<onnx_runtime_ep_api::abi::shared_tensor::PluginSharedTensorAllocator>,
+        >,
     ) -> anyhow::Result<Self> {
         // Auto-derive a decoder I/O spec from the graph ports when the model
         // package declares none. Declared `io` always wins; this fallback is
@@ -1581,8 +1593,9 @@ impl NativeDecodeSession {
             physical_output_origin: Arc::new(()),
             cpu_owner_isolation: false,
             semantic_payload_scope: state_scope,
-            shared_state_allocator: None,
+            shared_state_allocator,
             shared_state_pool: None,
+            kv_dirty_rows: 0,
             snapshot_funding: None,
             #[cfg(feature = "native-cuda")]
             cuda_owner_recipe: None,
