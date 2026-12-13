@@ -534,7 +534,7 @@ impl Executor {
             .map(|(tensor, _)| tensor)
     }
 
-    fn materialize_external_tensor(
+    pub(super) fn materialize_external_tensor(
         &self,
         source: &ExternalValue,
         dtype: DataType,

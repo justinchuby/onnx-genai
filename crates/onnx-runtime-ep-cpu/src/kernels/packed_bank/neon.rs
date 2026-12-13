@@ -802,10 +802,10 @@ const Q4K_SDOT21_STACK_SUBBLOCKS: usize = 128;
 /// signed precision per 32-element subblock) so each 32-weight Q4_K subblock
 /// needs only 4 `vdotq_s32` instructions and one shift-add.
 pub(crate) struct Split21Q4kBatch {
-    stack_scales: std::mem::MaybeUninit<[f32; Q4K_SDOT21_STACK_SUBBLOCKS]>,
-    stack_neg_sums: std::mem::MaybeUninit<[f32; Q4K_SDOT21_STACK_SUBBLOCKS]>,
-    stack_q1: std::mem::MaybeUninit<[i8; Q4K_SDOT21_STACK_SUBBLOCKS * 32]>,
-    stack_q0: std::mem::MaybeUninit<[i8; Q4K_SDOT21_STACK_SUBBLOCKS * 32]>,
+    stack_scales: [f32; Q4K_SDOT21_STACK_SUBBLOCKS],
+    stack_neg_sums: [f32; Q4K_SDOT21_STACK_SUBBLOCKS],
+    stack_q1: [i8; Q4K_SDOT21_STACK_SUBBLOCKS * 32],
+    stack_q0: [i8; Q4K_SDOT21_STACK_SUBBLOCKS * 32],
     heap_scales: Vec<f32>,
     heap_neg_sums: Vec<f32>,
     heap_q1: Vec<i8>,
@@ -818,10 +818,10 @@ impl Split21Q4kBatch {
     #[inline]
     pub(crate) fn new() -> Self {
         Self {
-            stack_scales: std::mem::MaybeUninit::uninit(),
-            stack_neg_sums: std::mem::MaybeUninit::uninit(),
-            stack_q1: std::mem::MaybeUninit::uninit(),
-            stack_q0: std::mem::MaybeUninit::uninit(),
+            stack_scales: [0.0; Q4K_SDOT21_STACK_SUBBLOCKS],
+            stack_neg_sums: [0.0; Q4K_SDOT21_STACK_SUBBLOCKS],
+            stack_q1: [0; Q4K_SDOT21_STACK_SUBBLOCKS * 32],
+            stack_q0: [0; Q4K_SDOT21_STACK_SUBBLOCKS * 32],
             heap_scales: Vec::new(),
             heap_neg_sums: Vec::new(),
             heap_q1: Vec::new(),
@@ -851,29 +851,12 @@ impl Split21Q4kBatch {
         };
         let use_stack = total <= Q4K_SDOT21_STACK_SUBBLOCKS;
         let (scales_dst, neg_dst, q1_dst, q0_dst) = if use_stack {
-            // SAFETY: `quantize_activation_split16_q4k_neon` only writes to
-            // these slices before returning `true`, initializing all `total`
-            // subblocks / `total_elems` elements prior to any read.
-            unsafe {
-                (
-                    std::slice::from_raw_parts_mut(
-                        self.stack_scales.as_mut_ptr().cast::<f32>(),
-                        total,
-                    ),
-                    std::slice::from_raw_parts_mut(
-                        self.stack_neg_sums.as_mut_ptr().cast::<f32>(),
-                        total,
-                    ),
-                    std::slice::from_raw_parts_mut(
-                        self.stack_q1.as_mut_ptr().cast::<i8>(),
-                        total_elems,
-                    ),
-                    std::slice::from_raw_parts_mut(
-                        self.stack_q0.as_mut_ptr().cast::<i8>(),
-                        total_elems,
-                    ),
-                )
-            }
+            (
+                &mut self.stack_scales[..total],
+                &mut self.stack_neg_sums[..total],
+                &mut self.stack_q1[..total_elems],
+                &mut self.stack_q0[..total_elems],
+            )
         } else {
             self.heap_scales.resize(total, 0.0f32);
             self.heap_neg_sums.resize(total, 0.0f32);
@@ -916,10 +899,10 @@ impl Split21Q4kBatch {
         if self.use_stack {
             unsafe {
                 (
-                    self.stack_scales.as_ptr().cast::<f32>().add(sb_off),
-                    self.stack_neg_sums.as_ptr().cast::<f32>().add(sb_off),
-                    self.stack_q1.as_ptr().cast::<i8>().add(el_off),
-                    self.stack_q0.as_ptr().cast::<i8>().add(el_off),
+                    self.stack_scales.as_ptr().add(sb_off),
+                    self.stack_neg_sums.as_ptr().add(sb_off),
+                    self.stack_q1.as_ptr().add(el_off),
+                    self.stack_q0.as_ptr().add(el_off),
                 )
             }
         } else {

@@ -235,6 +235,7 @@ pub(super) struct PackedFactory(pub Arc<CudaRuntime>);
 
 impl KernelFactory for PackedFactory {
     fn create(&self, node: &Node, _: &[Vec<usize>]) -> Result<Box<dyn Kernel>> {
+        super::packed_arithmetic::validate(node)?;
         Ok(Box::new(Packed {
             metadata: Metadata::from_node(node).map_err(|detail| {
                 EpError::KernelFailed(format!("cuda_ep PackedGroupedMatMul: {detail}"))

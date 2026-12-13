@@ -124,6 +124,22 @@ impl Conversation {
             self.pending_calls.clear();
         }
     }
+    pub(super) fn validate_audio_append(&self, mode: RealtimeMode) -> Result<(), ProtocolError> {
+        if mode == RealtimeMode::Realtime && self.active.is_some() {
+            return Err(ProtocolError::invalid(
+                "input_audio_buffer.append: a turn-based response is active; cancel or finish it before appending the next audio turn",
+            ));
+        }
+        Ok(())
+    }
+    pub(super) fn validate_audio_clear(&self, mode: RealtimeMode) -> Result<(), ProtocolError> {
+        if mode == RealtimeMode::Realtime && self.audio_uncommitted {
+            return Err(ProtocolError::invalid(
+                "input_audio_buffer.clear cannot undo audio already admitted to a turn-based model; commit the audio before continuing, or reconnect to discard its model context",
+            ));
+        }
+        Ok(())
+    }
     /// Upstream acknowledges clear without undoing already ingested audio.
     pub(super) fn clear_audio(&self) -> Value {
         json!({"type":"input_audio_buffer.cleared"})
@@ -161,6 +177,11 @@ impl Conversation {
         if settings.mode != RealtimeMode::Realtime {
             return Err(ProtocolError::invalid(
                 "conversation.item.create only accepts text user messages in a turn-based realtime session",
+            ));
+        }
+        if self.active.is_some() || self.audio_uncommitted {
+            return Err(ProtocolError::invalid(
+                "conversation.item.create: finish or cancel the active response and commit any uncommitted audio before sending a text turn",
             ));
         }
         self.started = true;

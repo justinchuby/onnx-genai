@@ -29,8 +29,8 @@
 //!
 //! `activation` is one of `none` (passthrough), `silu` or `swish` (both apply
 //! `x·sigmoid(x)`; the op has no learnable Swish β, so they are identical). The
-//! SiLU pass reuses the shared MLAS-backed [`silu_f32_slice`], matching ORT's
-//! fused SiLU numerics (RULES.md §4).
+//! SiLU pass reuses the shared native [`silu_f32_slice`] and writes its result
+//! directly to an eligible output buffer.
 //!
 //! Compute is in `f32` (ORT's CPU kernel is `float`-only); `f16`/`bf16`
 //! activations are widened to `f32` and the results narrowed back so the kernel
@@ -242,25 +242,31 @@ impl Kernel for CausalConvWithStateKernel {
         // disjoint from every widened input we read; otherwise compute into an
         // owned buffer and copy out at the end. `weight`/`bias` are read too and
         // included defensively; a `Cow::Owned` widen never overlaps.
-        let read_ranges: Vec<_> = [Some(&*x), Some(&*weight), bias.as_deref(), state.as_deref()]
-            .into_iter()
-            .flatten()
-            .map(slice_byte_range)
-            .collect();
+        let read_ranges = [Some(&*x), Some(&*weight), bias.as_deref(), state.as_deref()]
+            .map(|input| input.map_or(0..0, slice_byte_range));
 
         let direct_out =
             out_len != 0 && output_direct_write_eligible(&primary_output[0], out_len, &read_ranges);
-        let mut owned_out;
-        let out: &mut [f32] = if direct_out {
+        let direct_output = if direct_out {
             // SAFETY: `output_direct_write_eligible` proved the buffer is a
             // host-accessible contiguous Float32 tensor of exactly `out_len`
             // elements whose byte range does not alias any input we read.
-            unsafe {
+            Some(unsafe {
                 std::slice::from_raw_parts_mut(primary_output[0].data_ptr_mut::<f32>(), out_len)
-            }
+            })
         } else {
-            owned_out = vec![0.0f32; out_len];
-            &mut owned_out
+            None
+        };
+        let activate = self.activation == ConvActivation::Silu && out_len != 0;
+        let mut owned_out;
+        let (out, activation_destination) = match direct_output {
+            Some(output) if !activate => (output, None),
+            output => {
+                // SiLU takes disjoint slices. Keep the preactivation in
+                // scratch so SiLU can write the final result without a copy.
+                owned_out = vec![0.0f32; out_len];
+                (owned_out.as_mut_slice(), output)
+            }
         };
 
         let present_len = if !present_outputs.is_empty() && pad != 0 {
@@ -297,7 +303,7 @@ impl Kernel for CausalConvWithStateKernel {
 
         // Fast parallel decode path for single-step depthwise conv (`B=1, L=1,
         // dilation=1`): fuses conv + state shift + optional SiLU per chunk across
-        // SPMD workers with zero intermediate heap allocation.
+        // SPMD workers.
         if batch == 1
             && length == 1
             && dilation == 1
@@ -306,6 +312,8 @@ impl Kernel for CausalConvWithStateKernel {
             && rayon::current_num_threads() > 1
             && let Some(spmd) = crate::decode_spmd::pools()
         {
+            // This path applies SiLU itself, so bypass the generic activation scratch.
+            let out = activation_destination.unwrap_or(out);
             #[derive(Clone, Copy)]
             struct MutPtr(*mut f32);
             impl MutPtr {
@@ -388,7 +396,9 @@ impl Kernel for CausalConvWithStateKernel {
             return Ok(());
         }
 
-        // Depthwise: every (batch, channel) is fully independent. `window`
+        let new_history = pad.min(length);
+        let retained_history = pad - new_history;
+        // Depthwise: every (batch, channel) is fully independent. The window
         // slides over `[state | x]`; the accumulation order matches ORT's inner
         // `for k in 0..K` loop so the pre-activation values are bit-comparable.
         let total_rows = batch * channels;
@@ -447,21 +457,13 @@ impl Kernel for CausalConvWithStateKernel {
                     // SAFETY: disjoint `[bc * pad .. (bc + 1) * pad]` per `bc`.
                     let present_row =
                         unsafe { std::slice::from_raw_parts_mut(pp.ptr().add(bc * pad), pad) };
-                    if length == 1 {
-                        for (slot, source) in present_row[..pad - 1].iter_mut().zip(1..pad) {
-                            *slot = state_row.map_or(0.0, |s| s[source]);
-                        }
-                        present_row[pad - 1] = x_row[0];
+                    let (old, new) = present_row.split_at_mut(retained_history);
+                    if let Some(state) = state_row {
+                        old.copy_from_slice(&state[new_history..]);
                     } else {
-                        for (p, slot) in present_row.iter_mut().enumerate() {
-                            let pos = length + p;
-                            *slot = if pos < pad {
-                                state_row.map_or(0.0, |s| s[pos])
-                            } else {
-                                x_row[pos - pad]
-                            };
-                        }
+                        old.fill(0.0);
                     }
+                    new.copy_from_slice(&x_row[length - new_history..]);
                 }
                 if apply_silu_fused {
                     let mut pre = [0.0f32; 256];
@@ -547,7 +549,7 @@ impl Kernel for CausalConvWithStateKernel {
             }
         }
 
-        if self.activation == ConvActivation::Silu && !out.is_empty() {
+        if activate {
             if self.standard {
                 match inputs[0].dtype {
                     DataType::Float16 => out
@@ -559,14 +561,14 @@ impl Kernel for CausalConvWithStateKernel {
                     _ => {}
                 }
             }
-            // SiLU over the dense output (MLAS fused SiLU where available,
-            // matching ORT's activation numerics).
-            let mut activated = vec![0.0f32; out.len()];
-            silu_f32_slice(out, &mut activated);
-            out.copy_from_slice(&activated);
-        }
-
-        if !direct_out {
+            if let Some(output) = activation_destination {
+                silu_f32_slice(out, output);
+            } else {
+                let mut activated = vec![0.0f32; out_len];
+                silu_f32_slice(out, &mut activated);
+                write_dense_f32_narrow("CausalConvWithState", &mut primary_output[0], &activated)?;
+            }
+        } else if !direct_out {
             write_dense_f32_narrow("CausalConvWithState", &mut primary_output[0], out)?;
         }
         if !direct_present
@@ -649,6 +651,54 @@ mod tests {
         assert!(CausalConvWithStateFactory.create(&node, &[]).is_err());
     }
 
+    #[test]
+    #[ignore = "requires a fresh process with Rayon>1 and persistent decode workers"]
+    fn single_step_spmd_writes_direct_output_and_present_state() {
+        assert!(
+            rayon::current_num_threads() > 1,
+            "set RAYON_NUM_THREADS=2 before running this exact test"
+        );
+        let spmd = crate::decode_spmd::pools().expect(
+            "set ONNX_GENAI_CPU_DECODE_THREADS=2 and ONNX_GENAI_CPU_DECODE_PERSISTENT_POOL=1",
+        );
+        struct StopPools;
+        impl Drop for StopPools {
+            fn drop(&mut self) {
+                crate::decode_spmd::shutdown_pools();
+            }
+        }
+        let _stop_pools = StopPools;
+        let channels = 259;
+        let x_values: Vec<_> = (0..channels).map(|c| 0.25 + c as f32 / 1024.0).collect();
+        let x = Owned::f32(&[1, channels, 1], &x_values);
+        let weight = Owned::f32(&[channels, 1, 3], &[0.1, 0.2, 0.3].repeat(channels));
+        let bias = Owned::f32(&[channels], &vec![0.05; channels]);
+        let state = Owned::f32(&[1, channels, 2], &[1.0, 2.0].repeat(channels));
+        let preactivation: Vec<_> = x_values.iter().map(|&x| 0.55 + 0.3 * x).collect();
+        let expected_present: Vec<_> = x_values.iter().flat_map(|&x| [2.0, x]).collect();
+        for silu in [false, true] {
+            let mut y = Owned::f32(&[1, channels, 1], &vec![f32::NAN; channels]);
+            let mut present = Owned::f32(&[1, channels, 2], &vec![f32::NAN; channels * 2]);
+            let before = spmd.counters().dispatches;
+            kernel(silu)
+                .execute(
+                    &[x.view(), weight.view(), bias.view(), state.view()],
+                    &mut [y.view_mut(), present.view_mut()],
+                )
+                .unwrap();
+            assert!(
+                spmd.counters().dispatches > before,
+                "run this exact test alone with active persistent decode workers"
+            );
+            let mut expected = preactivation.clone();
+            if silu {
+                silu_f32_slice(&preactivation, &mut expected);
+            }
+            assert_close(&y.to_f32(), &expected, "SPMD direct output");
+            assert_eq!(present.to_f32(), expected_present);
+        }
+    }
+
     /// Persistent DeviceIoBindings may bind an input buffer onto an output
     /// buffer, so the direct-write decode path must stay correct when `y`
     /// aliases `x` or `present_state` aliases `past_state`. Both aliased runs
@@ -685,6 +735,7 @@ mod tests {
                 .unwrap();
             (y.to_f32(), present.to_f32())
         };
+        assert_eq!(present_ref, [2.0, 0.5, 4.0, -1.5]);
 
         let f32c = DataType::Float32;
         let cpu = DeviceId::cpu();

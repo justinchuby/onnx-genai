@@ -1,6 +1,10 @@
 //! Shared model topologies selected by explicit input frontends.
+pub mod audio_codec;
+pub mod causal_audio;
+mod causal_stack;
 pub mod clip;
 pub mod dense;
+pub mod depthformer;
 pub mod embedding;
 pub mod hybrid;
 

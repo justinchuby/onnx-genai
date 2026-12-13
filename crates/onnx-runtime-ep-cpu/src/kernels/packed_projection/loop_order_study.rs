@@ -1,5 +1,6 @@
 //! Test-only loop-order experiment. Production continues to use project_q8.
 use super::*;
+use crate::kernels::decoded_projection::dispatch_decoded_columns;
 #[cfg(target_os = "macos")]
 use std::hint::black_box;
 #[cfg(target_os = "macos")]
@@ -44,7 +45,7 @@ fn block_first(
     } else {
         &mut *output
     };
-    rayon_decoded_columns(columns, rows, &|first, columns| {
+    dispatch_decoded_columns(columns, rows, &|first, columns| {
         for (local, values) in columns.chunks_exact_mut(rows).enumerate() {
             let feature = first + local;
             values.fill(0.);

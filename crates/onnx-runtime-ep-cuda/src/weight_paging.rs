@@ -45,15 +45,15 @@ use onnx_runtime_ep_api::{
 use onnx_runtime_ir::{DataType, DeviceId, DeviceType, NodeId, ValueId};
 use onnx_runtime_memory_api::{AllocationReleaseState, Tier, VirtualBacking};
 
-use onnx_runtime_cuda_memory::deferred_release::{
-    CudaDeferredReleaseQueue, DeferredActionOutcome, DeferredReleaseAction, RetainedOwnership,
-};
 use crate::pinned_pool::{PinnedStagingPool, PooledStaging};
 use crate::prefill_double_buffer::{
     CudaPrefillError, CudaPrefillTransfer, LayerTicket, PrefillDoubleBuffer, PrefillLayerRequest,
     PrefillReject,
 };
 use crate::runtime::{CopyCompleted, CudaRuntime, FailedHtodCompletion, PinnedStaging, raw_ptr};
+use onnx_runtime_cuda_memory::deferred_release::{
+    CudaDeferredReleaseQueue, DeferredActionOutcome, DeferredReleaseAction, RetainedOwnership,
+};
 
 /// Alignment for stable-VA weight slots (issue #716). The VMM arena rounds
 /// commits to the 2 MiB device granule (#776) regardless, so this only governs

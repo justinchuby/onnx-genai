@@ -15,6 +15,9 @@ pub struct GgufImportPolicy {
     /// Explicit original HF model configuration; never discovered or downloaded.
     /// Its typed source frontend may supplement missing semantic facts only.
     pub hf_config: Option<std::path::PathBuf>,
+    /// Explicit original JSON sources consumed by a paired source frontend.
+    /// Keys name semantic source roles, never files discovered beside weights.
+    pub auxiliary_configs: std::collections::BTreeMap<String, std::path::PathBuf>,
     pub kv_storage: ImportedKvStorage,
     pub graph_bytes: NonZeroUsize,
     pub header_bytes: NonZeroUsize,
@@ -26,6 +29,7 @@ impl Default for GgufImportPolicy {
     fn default() -> Self {
         Self {
             hf_config: None,
+            auxiliary_configs: Default::default(),
             kv_storage: ImportedKvStorage::Float32,
             graph_bytes: NonZeroUsize::new(1024 * 1024).unwrap(),
             header_bytes: NonZeroUsize::new(64 * 1024 * 1024).unwrap(),
@@ -33,5 +37,12 @@ impl Default for GgufImportPolicy {
             metadata_bytes: NonZeroUsize::new(1024 * 1024).unwrap(),
             max_fact_values: NonZeroUsize::new(1024 * 1024).unwrap(),
         }
+    }
+}
+
+impl GgufImportPolicy {
+    /// Whether an explicit JSON source requires a bare GGUF consumer.
+    pub fn has_source_configs(&self) -> bool {
+        self.hf_config.is_some() || !self.auxiliary_configs.is_empty()
     }
 }

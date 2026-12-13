@@ -515,8 +515,9 @@ impl EngineResourceGovernor {
         kv_config: ModelKvConfig,
         model_weight_bytes: (u64, u64),
         source: GovernorMemorySource<'_>,
-        #[cfg(feature = "native-backend")]
-        shared_cpu_derived_weights: Option<&onnx_runtime_ep_cpu::CpuMemoryResources>,
+        #[cfg(feature = "native-backend")] shared_cpu_derived_weights: Option<
+            &onnx_runtime_ep_cpu::CpuMemoryResources,
+        >,
     ) -> Result<Self, ResourceError> {
         let (model_weights_bytes, reservation_bytes) = model_weight_bytes;
         // Captured before `capacities` is consumed by `ResourceGovernor::new`
@@ -820,27 +821,30 @@ impl EngineResourceGovernor {
         #[cfg(feature = "native-backend")]
         let cpu_resources = base_cpu_resources
             .with_workspace_pool(
-            onnx_runtime_memory_governor::HostWorkspacePool::governed(
-                &process_memory_manager,
-                Arc::new(memory.clone()),
+                onnx_runtime_memory_governor::HostWorkspacePool::governed(
+                    &process_memory_manager,
+                    Arc::new(memory.clone()),
+                )
+                .map_err(|source| {
+                    ResourceError::initialization(
+                        "construct shared Host execution workspace resources",
+                        Box::new(source),
+                    )
+                })?,
             )
             .map_err(|source| {
-                ResourceError::initialization(
-                    "construct shared Host execution workspace resources",
-                    Box::new(source),
+                ResourceError::memory_grant(
+                    "attach shared Host execution workspace resources",
+                    source,
                 )
-            })?,
-        )
-        .map_err(|source| {
-            ResourceError::memory_grant("attach shared Host execution workspace resources", source)
-        })?
-        .with_resource_domain(host_sources.domain().clone())
-        .map_err(|source| {
-            ResourceError::memory_grant(
-                "bind original Host mapping domain to CPU resources",
-                source,
-            )
-        })?;
+            })?
+            .with_resource_domain(host_sources.domain().clone())
+            .map_err(|source| {
+                ResourceError::memory_grant(
+                    "bind original Host mapping domain to CPU resources",
+                    source,
+                )
+            })?;
         Ok(Self {
             inner,
             allow_runtime_override,

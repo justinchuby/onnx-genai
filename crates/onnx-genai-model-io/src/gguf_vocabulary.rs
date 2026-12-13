@@ -37,6 +37,7 @@ fn profile(name: &str) -> Result<Profile> {
         ),
         "llama3" | "llama-v3" | "llama-bpe" | "falcon3" | "falcon-h1" | "midm-2.0"
         | "jina-v5-nano" => (&[LLAMA3], true, true, true),
+        "lfm2" => (&[LLAMA3], true, true, false),
         "qwen2" | "deepseek-r1-qwen" | "kormo" | "f2llmv2" | "domyn-edge" | "hunyuan" => {
             (&[QWEN2], false, false, false)
         }
@@ -558,7 +559,7 @@ pub(super) fn load(facts: &Facts<'_>, origin: &str) -> Result<super::LoadedGgufT
 }
 
 #[cfg(test)]
-mod qwen4_profile_tests {
+mod byte_bpe_profile_tests {
     use super::*;
     fn tokenizer(name: &str) -> Result<Tokenizer> {
         let p = profile(name)?;
@@ -568,7 +569,7 @@ mod qwen4_profile_tests {
             "pre_tokenizer":{"type":"Sequence","pretokenizers":pre},
             "decoder":{"type":"ByteLevel","add_prefix_space":false,"trim_offsets":false,"use_regex":false},
             "post_processor":null,"model":{"type":"BPE","dropout":null,"unk_token":null,"continuing_subword_prefix":"","end_of_word_suffix":"","fuse_unk":false,"byte_fallback":false,
-            "ignore_merges":p.ignore_merges,"vocab":{"a":0,"b":1,"ab":2},"merges":[]}});
+            "ignore_merges":p.ignore_merges,"vocab":{"a":0,"b":1,"ab":2,"1":3,"2":4,"3":5,"123":6},"merges":[]}});
         Tokenizer::from_json_bytes(
             &serde_json::to_vec(&document).unwrap(),
             "explicit GGUF pre-tokenizer control",
@@ -589,6 +590,20 @@ mod qwen4_profile_tests {
         assert_eq!(tokenizer("qwen35")?.encode("ab")?, vec![0, 1]);
         assert!(profile("unknown-pre-profile").is_err());
         assert_eq!(tokenizer("qwen4")?.encode("ab")?, vec![2]);
+        Ok(())
+    }
+
+    #[test]
+    fn lfm2_profile_keeps_trained_digit_blocks_and_does_not_clean_spaces() -> Result<()> {
+        let lfm2 = tokenizer("lfm2")?;
+        assert_eq!(lfm2.encode("123123")?, vec![6, 6]);
+        assert_eq!(lfm2.decode(&[6, 6])?, "123123");
+        assert!(profile("lfm2")?.add_bos);
+        assert!(!profile("lfm2")?.clean_spaces);
+        assert_eq!(
+            tokenizer("qwen4")?.encode("123123")?,
+            vec![3, 4, 5, 3, 4, 5]
+        );
         Ok(())
     }
 }

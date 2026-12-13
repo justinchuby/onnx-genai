@@ -147,6 +147,28 @@ fn silu_is_applied_after_the_bias() {
 }
 
 #[test]
+fn narrow_silu_rounds_the_preactivation_before_activating() {
+    let shape = [1, 1, 1];
+    let kernel = make_kernel(
+        "CausalConvWithState",
+        [("activation", Attribute::String(b"silu".to_vec()))],
+        &[shape.to_vec(), shape.to_vec()],
+        27,
+    );
+    // Both dtypes produce a different final value if SiLU sees the unrounded
+    // f32 product instead of the convolution result rounded to the input dtype.
+    for (dtype, expected) in [(FloatDType::F16, 0.721_679_7), (FloatDType::Bf16, 0.71875)] {
+        let input = Tensor::floats(dtype, &shape, &[0.9]);
+        let weight = Tensor::floats(dtype, &shape, &[1.1]);
+        let mut output = Tensor::zeros(dtype, &shape);
+        kernel
+            .execute(&[input.view(), weight.view()], &mut [output.view_mut()])
+            .unwrap();
+        assert_eq!(output.to_f32(), [expected], "{}", dtype.name());
+    }
+}
+
+#[test]
 fn swish_is_the_same_function_as_silu() {
     // The spec names both spellings for one function, so a model using either
     // must decode identically.
@@ -235,7 +257,7 @@ fn causal_conv_opset29_keeps_raw_history_across_short_empty_and_long_chunks() {
             shapes.extend([vec![], state_shape.to_vec()]);
         }
         let mut output = Tensor::zeros(FloatDType::F32, &x_shape);
-        let mut present = Tensor::zeros(FloatDType::F32, &state_shape);
+        let mut present = Tensor::floats(FloatDType::F32, &state_shape, &[99.0; 4]);
         make_kernel(
             "CausalConvWithState",
             [("dilation", Attribute::Int(2))],

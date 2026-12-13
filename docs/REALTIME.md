@@ -33,6 +33,15 @@ quantum's actual usage, including codec/token expansion. All are materialized
 quantum, including control operations. Input PCM is normalized to [-1, 1]. Output PCM must be finite; PCM16
 encoding saturates finite model peaks using llama-server's symmetric 32767 scale.
 
+An optional `output_limit_reached` bool scalar carries model-authored terminal
+provenance. True means this non-cancel quantum ended because it consumed the
+remaining finite allowance, rather than because the model finished naturally.
+It requires `done=true` and usage exactly equal to that allowance. False on a
+terminal quantum preserves natural completion even when EOS consumes the last
+allowed slot; counters alone cannot distinguish that boundary. Original LFM3-Omni
+counts shared text-token/audio-frame iterations, including control slots, not
+just visible text tokens.
+
 | Operation | int64 value | Meaning |
 | --- | --- | --- |
 | StartRealtime | 0 | Initialize turn-based realtime state using initial prompt IDs |
@@ -92,6 +101,25 @@ object. PCM16 output follows llama-server's symmetric 32767 scaling; input is
 little-endian PCM16 normalized by 32768. Invalid odd byte counts are rejected
 with a contextual input error.
 
+`response.done.response.stop_reason` is a server extension: `model` for workflow
+completion, `max_output_tokens` for explicit allowance exhaustion, `cancelled`
+for user cancellation, or `output_limit_reached` when a legacy workflow ends at
+the allowance boundary without enough provenance to distinguish EOS from a
+forced stop. The existing `status=completed` for output limits is retained for
+compatibility; it must not be interpreted as proof of natural EOS. Budget-limited
+PCM includes the workflow's valid synthesis tail and can be played; cancelled or
+failed audio must be discarded.
+
+The original-GGUF audio workflow keeps backbone KV/short-convolution state and
+positions across ordinary turns. Each new user item prefills only its new
+content plus the previous assistant's trained closure. Encoder/input state
+resets per utterance; codec, overlap-add, repetition history and audio RNG reset
+per response. The imported profile uses its declared initial audio seed (zero
+for this source workflow), not the ordinary text-completion CLI sampler.
+`RealtimeSession::workflow_performance_diagnostic` snapshots synchronous native
+workflow-stage counters without closing that retained session; transport and
+client full-response playback buffering are outside those counters.
+
 The PCM framer bounds both queued source bytes and resampling expansion before
 allocating output, including the filter's pending tail. Message boundaries keep
 the same rational sampling clock; commit flushes the final partial native frame.
@@ -113,6 +141,15 @@ outstanding external tool calls. Auto-commit consumes its input turn once;
 stale response completions and repeated/unmatched tool results fail explicitly.
 Duplex opens from audio with no ordinary generation cap. Transcription requires
 a committed audio item and uses its own response lifecycle. These transitions drive the native conditioning bridge and WebSocket runner.
+
+Turn-based sessions reject new text or audio while a response is active, and
+reject text while audio is uncommitted, before advancing native state. Finish or
+cancel the response and commit the audio before starting the next turn. Since
+audio is ingested incrementally, `input_audio_buffer.clear` cannot undo an
+uncommitted turn-based input: it returns a recoverable `invalid_request_error`
+instead of acknowledging a reset that did not happen. Commit to continue, or
+reconnect to discard model context. Duplex and transcription retain their
+existing input lifecycle.
 
 `realtime.prompt_template` uses the canonical bounded Jinja renderer. Its context
 includes `operation` (`session_start`, `user_text`, `tool_result`,

@@ -400,6 +400,15 @@ impl WorkflowStateValue {
         let view = value.try_alias_clone().context("device workflow state has no owning provider; retain an explicit admitted device participant")??;
         Self::fund(descriptors, scope.clone(), view)
     }
+    pub(super) fn same_host_backing(&self, other: &Value) -> bool {
+        self.value.dtype() == other.dtype()
+            && self.value.shape() == other.shape()
+            && matches!(
+                (self.value.as_raw_bytes(), other.as_raw_bytes()),
+                (Ok(a), Ok(b)) if a.len() == b.len() && a.as_ptr() == b.as_ptr()
+            )
+    }
+
     pub(super) fn try_clone(&self, scope: &ProcessorAllocationScope) -> anyhow::Result<Self> {
         if !self.scope.same_scope(scope) && self.value.is_host_accessible() {
             return Ok(Self::capture(&self.value, scope)?.with_encoder_source(self.encoder_source));

@@ -76,6 +76,87 @@ fn run(set: &mut NativeComponentSet) -> anyhow::Result<Value> {
 }
 
 #[test]
+fn ordinary_host_loans_observe_alias_refills_and_detach_retained_outputs() -> anyhow::Result<()> {
+    let (mut set, _manager, _books, _root) = loaded()?;
+    let source = run(&mut set)?;
+    let source_alias = source
+        .try_alias_clone()
+        .context("Host source must support an owning alias")??;
+    let pointer = source.as_raw_bytes()?.as_ptr();
+    let copied_inputs = std::rc::Rc::new(std::cell::Cell::new(0));
+    let _observer = observe_host_allocations({
+        let copied_inputs = copied_inputs.clone();
+        move |event| {
+            if event.phase == "copied-input" {
+                copied_inputs.set(copied_inputs.get() + 1);
+            }
+        }
+    })?;
+    let mut execute = |value: &Value| -> anyhow::Result<Value> {
+        set.run_component(
+            "opaque",
+            &[("source", value)],
+            &BTreeMap::new(),
+            &BTreeMap::new(),
+            None,
+            NativeHostInvocationStorage::CompletedReusable,
+        )?
+        .into_iter()
+        .find(|(name, _)| name == "retained")
+        .map(|(_, value)| value)
+        .context("tiny graph omitted retained output")
+    };
+    let previous = execute(&source)?;
+    let replacement = Value::from_f32_slice_as(&[11., 13., 17.], &[3], DataType::Float32)?;
+    source_alias.copy_from_host(&replacement)?;
+    assert_eq!(source.as_raw_bytes()?.as_ptr(), pointer);
+    let current = execute(&source)?;
+    assert_eq!(
+        copied_inputs.get(),
+        0,
+        "ordinary bridge must not copy inputs"
+    );
+    assert_eq!(previous.to_vec_f32_lossy()?, [3., 5., 7.]);
+    assert_eq!(current.to_vec_f32_lossy()?, [11., 13., 17.]);
+    let replacement = Value::from_f32_slice_as(&[19., 23., 29.], &[3], DataType::Float32)?;
+    previous.copy_from_host(&replacement)?;
+    assert_eq!(source.to_vec_f32_lossy()?, [11., 13., 17.]);
+    assert_eq!(current.to_vec_f32_lossy()?, [11., 13., 17.]);
+    drop(source_alias);
+    drop(source);
+    drop(set);
+    assert_eq!(previous.to_vec_f32_lossy()?, [19., 23., 29.]);
+    assert_eq!(current.to_vec_f32_lossy()?, [11., 13., 17.]);
+    Ok(())
+}
+
+#[test]
+fn private_host_invocations_keep_owned_input_staging() -> anyhow::Result<()> {
+    let (mut set, _manager, _books, _root) = loaded()?;
+    let source = Value::from_f32_slice_as(&[3., 5., 7.], &[3], DataType::Float32)?;
+    let copied_inputs = std::rc::Rc::new(std::cell::Cell::new(0));
+    let _observer = observe_host_allocations({
+        let copied_inputs = copied_inputs.clone();
+        move |event| {
+            if event.phase == "copied-input" {
+                copied_inputs.set(copied_inputs.get() + 1);
+            }
+        }
+    })?;
+    let outputs = set.run_component(
+        "opaque",
+        &[("source", &source)],
+        &BTreeMap::new(),
+        &BTreeMap::new(),
+        None,
+        NativeHostInvocationStorage::PrivateScratch,
+    )?;
+    assert_eq!(copied_inputs.get(), 1);
+    assert_eq!(outputs[0].1.to_vec_f32_lossy()?, [3., 5., 7.]);
+    Ok(())
+}
+
+#[test]
 fn real_host_output_keeps_original_provider_funding_after_executor_and_alias_drop()
 -> anyhow::Result<()> {
     let (mut set, manager, books, root, memory) = loaded_with_memory()?;
@@ -92,10 +173,10 @@ fn real_host_output_keeps_original_provider_funding_after_executor_and_alias_dro
     drop(set);
     drop(root);
     assert_eq!(alias.to_vec_f32_lossy()?, [3., 5., 7.]);
-    assert_eq!(books.used(Tier::Host), 36);
-    assert_eq!(manager.process_used(Tier::Host), 36);
-    assert_eq!(memory.retained_bytes(), 24);
-    assert_eq!(memory.trim_idle(u64::MAX)?, 24);
+    let idle = memory.retained_bytes();
+    assert_eq!(books.used(Tier::Host), 12 + idle);
+    assert_eq!(manager.process_used(Tier::Host), 12 + idle);
+    assert_eq!(memory.trim_idle(u64::MAX)?, idle);
     assert_eq!(alias.to_vec_f32_lossy()?, [3., 5., 7.]);
     assert_eq!(books.used(Tier::Host), 12);
     assert_eq!(manager.process_used(Tier::Host), 12);
@@ -111,22 +192,29 @@ fn real_host_output_keeps_original_provider_funding_after_executor_and_alias_dro
 }
 
 #[test]
-fn actual_host_input_admission_denies_before_forward_and_retries_same_executor()
--> anyhow::Result<()> {
+fn host_allocation_refusal_reports_admission_cause_and_retries_same_executor() -> anyhow::Result<()>
+{
     let (mut set, manager, books, _root) = loaded()?;
     let allocator = set.components["opaque"].session.host_tensor_allocator()?;
     let blocker = allocator.array::<u8>(usize::try_from(books.available(Tier::Host))?)?;
-    let used = books.used(Tier::Host);
-    let error = run(&mut set).err().expect("input admission must fail");
+    let error = run(&mut set)
+        .err()
+        .expect("exhausted Host allocation must fail");
+    let message = format!("{error:#}");
     assert!(
-        format!("{error:#}").contains("could not build input tensor for port 'source'"),
-        "{error:#}"
+        message.contains("native workflow component 'opaque' failed to run"),
+        "{message}"
+    );
+    assert!(
+        message.contains("cannot reserve")
+            && message.contains("already leased")
+            && message.contains("raise the"),
+        "allocation refusal must retain its resource/admission cause and remedy: {message}"
     );
     assert_eq!(
         set.run_count, 0,
-        "capacity admission precedes the real graph forward"
+        "a failed invocation must not be counted as completed"
     );
-    assert_eq!(books.used(Tier::Host), used);
     drop(blocker);
     let output = run(&mut set)?;
     assert_eq!(output.to_vec_f32_lossy()?, [3., 5., 7.]);

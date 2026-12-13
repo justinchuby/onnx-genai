@@ -39,6 +39,95 @@ Float32/Float16/Bfloat16 graph KV storage separately from the paged logical F32
 codec. Input embedding capacity, output logits width and tokenizer inventory
 remain independent; input-only IDs are legal when their real embedding row exists.
 
+For LFM3, the selected graph KV storage applies to attention keys and values,
+not short-convolution history. Keys are rounded after normalization/RoPE and
+values after projection, before attention; attention accumulation remains
+Float32. Short-convolution history and audio-component state remain Float32.
+Float32 is still the default; select `ImportedKvStorage::Float16` explicitly
+(`--gguf-kv-storage f16` on `nxrt serve` and the other model-loading commands, or
+`ONNX_GENAI_GGUF_KV_STORAGE`) to use half-precision backbone KV. That flag sets
+the authored graph cache storage for every bare-GGUF model in the invocation;
+`models-preset` rejects it per model. It is distinct from `--kv-cache-dtype`,
+which selects the paged logical mirror codec and must remain `f32` for bare
+GGUF. The native CPU EP can lower compatible attention subgraphs to
+storage-aware kernels that read retained Float16/Bfloat16 KV directly and
+accumulate in Float32 with bounded tiled scratch. Other paths retain the
+canonical graph casts. Half-sized retained state alone is not a speedup claim.
+
+Native CPU packed projections default to Float32 activation arithmetic.
+Set `ONNX_GENAI_CPU_PACKED_ACTIVATION_ARITHMETIC=q8_k,q8_0` before starting the
+process to opt into integer activation dots: Q8_K for supported Q4_K/Q6_K
+weights, then Q8_0 for supported Q4_0/Q8_0 weights. Each projection selects
+the first implemented choice; other weight formats retain Float32 arithmetic.
+Invalid or duplicate choices fail admission. This policy is independent of
+`--gguf-kv-storage f16`; both choices can change generated output and must be
+included in correctness and performance comparisons.
+
+## Realtime audio companion
+
+For a supported realtime audio GGUF and its matching original `mmproj`, supply
+the semantic JSON files explicitly. For example, with the LFM3-Omni sources:
+
+```sh
+nxrt serve model.gguf --backend native --device cpu \
+  --mmproj mmproj.gguf --hf-config config.json \
+  --gguf-source-config processor=processor_config.json \
+  --gguf-source-config audio_codec=audio_tokenizer/config.json \
+  --gguf-source-config audio_codec_math=codec-math.json
+```
+
+`codec-math.json` supplies the two scalar facts not serialized by the original
+codec config: `{"rope_base":1000000,"epsilon":0.00001}` for the released
+LFM3-Omni codec recipe. The server exposes the profile at `/v1/realtime` with
+explicit audio commits; this profile does not advertise Duplex or live
+Transcription mode, and it rejects external tool results. Request
+`output_modalities: ["audio"]` for speech or
+`["text", "audio"]` for interleaved text and speech. Select exactly one file per
+role; the loader never discovers nearby JSON files or downloads them. These
+options apply to this serve invocation, not to per-model INI preset entries.
+
+The current profile admits text and audio, not image/video, voice/language
+selection, external tool results, live transcription or full duplex. Incoming
+audio is prefilled incrementally; generation starts after commit. Original
+packed weights remain shared across the encoder, decoder, depthformer and
+codec graphs. Sliding attention and DSP tails are bounded; the vocabulary head
+runs only for text slots. Cancellation discards unfinished PCM and analysis
+tails, and the next turn closes any interrupted conversation wrappers.
+
+Original Q4_K_M backbone plus Q8_0 projector acceptance exercises a spoken
+arithmetic question yielding `Four.` and PCM, repeated mixed text/audio quotas,
+and text recovery after cancellation. Run the opt-in
+`gguf_realtime_native` and `lfm3_omni_realtime` tests with the original sources;
+the latter requires `LFM3_OMNI_PCM16`, a 16 kHz mono PCM16 spoken question
+containing "What is two plus two?".
+
+This is incremental streaming support, not a CPU realtime-speed or llama.cpp
+performance-parity claim. Earlier Float32-activation CPU profiles identified
+packed projections as the dominant graph-execution cost. Complete packed blocks
+decode directly into
+bounded row scratch; only partial tails need an intermediate block. Original
+source tests log greedy token IDs, PCM bit hashes and dense-expansion counts
+to check that optimizations preserve output and packed weight execution.
+Q4_K and Q6_K decoding select AVX2 at runtime on capable x86-64 CPUs and retain
+portable decoding elsewhere. These paths preserve float32 dequantization
+arithmetic unless integer activation arithmetic is explicitly selected; neither
+path implies inference parity.
+
+CPU Q8_K projection repacks share immutable node-scoped storage across concrete
+activation shapes, including fused projection banks. Retiring a compiled shape
+does not rebuild its constant weight repacks; admission, original weight identity
+and allocation authority still govern reuse. This does not share mutable
+conversation state or change the selected arithmetic.
+
+Measure first visible text, first completed word, first PCM, full-buffer-ready
+and response completion separately. Report actual shared slots and audio
+amount, worker/affinity settings, KV precision and background load alongside
+timings; a budget-limited reply is not natural completion. The browser demo
+buffers complete responses before playback, which is separate from the model's
+first-PCM latency. Short audio-only prompts can have substantial leading
+silence; general perceptual speech-quality parity has not been established.
+GPU support and uncontended performance remain unverified for this profile.
+
 ## Source and execution ownership
 
 Preparation opens the confined regular source once and retains its original

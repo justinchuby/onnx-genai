@@ -5,10 +5,10 @@ use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
 use cudarc::driver::{CudaContext, sys as cu};
-use onnx_runtime_cuda_memory::vmm_allocator::CudaVmmAllocator;
 use onnx_runtime_cuda_memory::deferred_release::{
     CudaDeferredReleaseQueue, ReleaseFence, ReleaseFenceSource, ReleaseObserver,
 };
+use onnx_runtime_cuda_memory::vmm_allocator::CudaVmmAllocator;
 use onnx_runtime_memory_api::{
     AllocationReleaseOutcome, BindingError, DeviceAllocator, DeviceKey, MemoryRole, Tier,
 };

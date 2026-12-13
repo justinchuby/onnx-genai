@@ -77,19 +77,8 @@ impl<T: Copy + Default, const N: usize> TypedWorkspace<T, N> {
             // proves alignment and disjointness. Initialize fresh raw backing
             // before forming typed references. Empty slices use aligned dangling.
             unsafe {
-                if len > 0 {
-                    let default_val = T::default();
-                    let default_bytes = std::slice::from_raw_parts(
-                        std::ptr::from_ref(&default_val).cast::<u8>(),
-                        std::mem::size_of::<T>(),
-                    );
-                    if default_bytes.iter().all(|&b| b == 0) {
-                        std::ptr::write_bytes(pointer, 0, len);
-                    } else {
-                        for index in 0..len {
-                            pointer.add(index).write(default_val);
-                        }
-                    }
+                for index in 0..len {
+                    pointer.add(index).write(T::default());
                 }
                 std::slice::from_raw_parts_mut(pointer, len)
             }

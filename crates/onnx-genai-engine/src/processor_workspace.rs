@@ -27,7 +27,11 @@ impl ProcessorWorkspace {
             tokens: Vec::new(),
         }
     }
-    pub(crate) fn set_constraint(&mut self, prepared: crate::PreparedConstraint, logits_len: usize) {
+    pub(crate) fn set_constraint(
+        &mut self,
+        prepared: crate::PreparedConstraint,
+        logits_len: usize,
+    ) {
         self.constraint = Some(prepared);
         self.prepared_logits_len = Some(logits_len);
     }

@@ -4,7 +4,8 @@ use std::collections::BTreeSet;
 
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 #[test]
-fn trusted_device_plugin_runs_static_engine_component_without_host_fallback() -> anyhow::Result<()> {
+fn trusted_device_plugin_runs_static_engine_component_without_host_fallback() -> anyhow::Result<()>
+{
     let crates = Path::new(env!("CARGO_MANIFEST_DIR")).join("..");
     let root = tempfile::tempdir()?;
     let library = root.path().join("fixture.so");
@@ -80,7 +81,11 @@ fn trusted_device_plugin_runs_static_engine_component_without_host_fallback() ->
         crate::native_decode::NativeDecodeSession::load_with_io(&path, device.clone(), None, None)
             .err()
             .expect("decoder construction must reject a trusted Device profile");
-    assert!(error.to_string().contains("decoder state or retained arenas"));
+    assert!(
+        error
+            .to_string()
+            .contains("decoder state or retained arenas")
+    );
     let mut components = load(&device)?;
     let x = Value::from_f32_slice_as(&[5.], &[1], DataType::Float32)?;
     let y = Value::from_f32_slice_as(&[2.], &[1], DataType::Float32)?;

@@ -362,8 +362,7 @@ impl NativeDecodeSession {
         } else {
             HashMap::new()
         };
-        let mut imported_cpu_entries: Vec<Option<cpu::CpuKvSnapshotEntry>> = if import_past_to_cpu
-        {
+        let mut imported_cpu_entries: Vec<Option<cpu::CpuKvSnapshotEntry>> = if import_past_to_cpu {
             (0..cpu_entry_count).map(|_| None).collect()
         } else {
             Vec::new()
@@ -692,14 +691,10 @@ impl NativeDecodeSession {
                             && spec.shape.len() == 4
                             && spec.shape[0] == 1
                             && spec.shape[2] == layout.len
-                            && meta
-                                .shape
-                                .iter()
-                                .enumerate()
-                                .all(|(i, dim)| match dim {
-                                    Dim::Static(n) => spec.shape[i] == *n,
-                                    Dim::Symbolic(_) => matches!(i, 0 | 2),
-                                }),
+                            && meta.shape.iter().enumerate().all(|(i, dim)| match dim {
+                                Dim::Static(n) => spec.shape[i] == *n,
+                                Dim::Symbolic(_) => matches!(i, 0 | 2),
+                            }),
                         "Native state CPU KV binding {:?} has mismatched dtype/geometry/cursor for this model; load its original model",
                         spec.pair
                     );
@@ -753,9 +748,8 @@ impl NativeDecodeSession {
             // exact dtype and `layout.len`) before reserving or reading bytes.
             if layout.cpu.is_none()
                 && let Some(cpu) = expected_cpu
-                && let Some((_, phys_shape, cpu_kind)) = cpu
-                    .state_layout()
-                    .find(|(pair, _, _)| pair.1 == spec.name)
+                && let Some((_, phys_shape, cpu_kind)) =
+                    cpu.state_layout().find(|(pair, _, _)| pair.1 == spec.name)
             {
                 anyhow::ensure!(
                     kind == cpu_kind

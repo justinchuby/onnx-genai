@@ -267,6 +267,7 @@ pub const VIDEO_PREPROCESS_V1: ExtensionId = ExtensionId::new("onnx-genai.video-
 pub const AUDIO_PREPROCESS_V1: ExtensionId = ExtensionId::new("onnx-genai.audio-preprocess", "1");
 pub const AUDIO_PREPROCESS_V2: ExtensionId = ExtensionId::new("onnx-genai.audio-preprocess", "2");
 pub const TEXT_ASSEMBLY_V1: ExtensionId = ExtensionId::new("onnx-genai.text-assembly", "1");
+pub const STREAMING_AUDIO_V1: ExtensionId = ExtensionId::new("onnx-genai.streaming-audio", "1");
 pub const ADAPTERS_V1: ExtensionId = ExtensionId::new("onnx-genai.adapters", "1");
 pub const ADAPTERS_JSON_V1: ExtensionId = ExtensionId::new("onnx-genai.adapters.json", "1");
 pub const ORT_LORA_ADAPTER_V1: ExtensionId = ExtensionId::new("onnxruntime.lora-adapter", "1");
@@ -472,6 +473,16 @@ pub const BUILTIN_EXTENSIONS: &[ExtensionDescriptor] = &[
         declaration: "pipeline.workflow.components.<name>.implementation { kind: adapter }",
         normative_reference: "§7",
         admission_consumer: "onnx_genai_engine::pipeline::workflow",
+        fallback: FallbackClass::SemanticRequired,
+        status: SupportStatus::Implemented,
+    },
+    ExtensionDescriptor {
+        id: STREAMING_AUDIO_V1,
+        surface: ExtensionSurface::ComponentAdapter,
+        schema_floor: crate::version::REALTIME_SCHEMA_VERSION,
+        declaration: "pipeline.workflow.components.<name>.implementation { kind: adapter }",
+        normative_reference: "docs/genai/MOBIUS_WORKFLOW_PRODUCER.md#streaming-audio; tensor state and explicit scalar parameters",
+        admission_consumer: "onnx_genai_engine::pipeline::workflow::streaming_audio",
         fallback: FallbackClass::SemanticRequired,
         status: SupportStatus::Implemented,
     },

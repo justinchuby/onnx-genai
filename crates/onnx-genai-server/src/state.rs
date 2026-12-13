@@ -1923,7 +1923,7 @@ fn authored_capacity_advertisement_intersects_global_and_preset_before_handle_pu
 
 #[cfg(test)]
 #[test]
-fn explicit_hf_config_per_model_policy_reaches_every_cold_loader_without_discovery() {
+fn explicit_gguf_source_configs_reach_every_cold_loader_without_discovery() {
     let mut spec = ModelSpec {
         id: "not-opened".into(),
         path: std::sync::Arc::from(std::path::Path::new("/missing/original.gguf")),
@@ -1937,10 +1937,26 @@ fn explicit_hf_config_per_model_policy_reaches_every_cold_loader_without_discove
     };
     let mut global = ServerConfig::default();
     global.engine_config.gguf_import.hf_config = Some("global.json".into());
+    global
+        .engine_config
+        .gguf_import
+        .auxiliary_configs
+        .insert("processor".into(), "explicit processor.json".into());
+    global.engine_config.gguf_import.kv_storage = onnx_genai_engine::ImportedKvStorage::Float16;
     let selected = selected_model_config(&spec, &global).unwrap();
+    assert_eq!(
+        selected.engine_config.gguf_import.kv_storage,
+        onnx_genai_engine::ImportedKvStorage::Float16,
+        "invocation-wide graph KV storage survives per-model and cold-load placement selection"
+    );
     assert_eq!(
         selected.engine_config.gguf_import.hf_config.as_deref(),
         Some(std::path::Path::new("original model/config.json"))
+    );
+    assert_eq!(
+        selected.engine_config.gguf_import.auxiliary_configs,
+        global.engine_config.gguf_import.auxiliary_configs,
+        "invocation-wide source roles survive per-model and cold-load placement selection"
     );
     spec.preset = Some(crate::ModelPresetRuntime::default());
     assert_eq!(

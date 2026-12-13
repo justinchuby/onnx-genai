@@ -1,5 +1,6 @@
-//! Inventory test: every op the CPU EP registers a kernel for must have a
-//! shape rule, or be on an explicit allowlist of ops that do not.
+//! Inventory test: every CPU kernel eligible for the shipped ORT plugin must
+//! have a shape rule, or be on an explicit allowlist of shape-inference gaps.
+//! Standalone-only kernels use the shared factory exclusions instead.
 //!
 //! `GetCapability` runs a fail-closed filter that drops any claim containing a
 //! node whose [`ShapeInference::for_node`] returns `Declined`, and that match
@@ -534,8 +535,23 @@ fn registered_op_versions() -> std::collections::BTreeMap<(String, String), Vec<
 }
 
 #[test]
+fn compact_gqa_stays_native_only_without_an_ort_shape_rule() {
+    use onnx_runtime_ep_plugin::ep::{SHIPPED_ORT_EXCLUSIONS, first_excluded_revision};
+
+    let domain = "nxrt.internal";
+    let op = "CompactGroupQueryAttention";
+    assert!(registered_ops().contains(&(domain.into(), op.into())));
+    assert!(declines_at(op, domain, &[1]));
+    assert_eq!(
+        first_excluded_revision(SHIPPED_ORT_EXCLUSIONS, domain, op),
+        Some(0),
+        "CompactGQA needs the Native retained-state binder; exclude every ORT revision"
+    );
+}
+
+#[test]
 fn every_registered_op_has_a_shape_rule_or_is_a_known_gap() {
-    use onnx_runtime_ep_plugin::ep::{NATIVE_RANDOM_EXCLUSIONS, first_excluded_revision};
+    use onnx_runtime_ep_plugin::ep::{SHIPPED_ORT_EXCLUSIONS, first_excluded_revision};
 
     let (_, descriptors) = onnx_runtime_ep_cpu::build_cpu_registry_with_descriptors().unwrap();
     let raw_abi_ops: std::collections::BTreeSet<_> = descriptors
@@ -549,7 +565,7 @@ fn every_registered_op_has_a_shape_rule_or_is_a_known_gap() {
         .into_iter()
         .filter(|(key, _)| raw_abi_ops.contains(key))
         .filter(|((domain, op), _)| {
-            first_excluded_revision(NATIVE_RANDOM_EXCLUSIONS, domain, op) != Some(0)
+            first_excluded_revision(SHIPPED_ORT_EXCLUSIONS, domain, op) != Some(0)
         })
         .filter(|((domain, op), versions)| declines_at(op, domain, versions))
         .map(|(key, _)| key)

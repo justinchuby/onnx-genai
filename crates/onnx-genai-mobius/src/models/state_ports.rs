@@ -36,6 +36,7 @@ pub(crate) fn port(
     let contract_dtype = match dtype {
         DataType::Int64 => "int64",
         DataType::Float16 => "float16",
+        DataType::BFloat16 => "bfloat16",
         DataType::Float32 => "float32",
         _ => return Err(invalid(format!("unsupported state storage type {dtype:?}"))),
     };

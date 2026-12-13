@@ -11156,6 +11156,9 @@ mod weight_cache_accounting {
             | "DynamicQuantizeMatMul"
             | "MatMulIntegerToFloat"
             | "BlockQuantizedMatMul"
+            | "BlockQuantizedMultiMatMul"
+            | "BlockQuantizedSwiGLU"
+            | "BlockQuantizedShortConv"
             | "BlockQuantizedMoE"
             | "GatherBlockQuantized" => {
                 NoWeightCache("owns a separately governed packed-weight cache")
@@ -11203,6 +11206,25 @@ mod weight_cache_accounting {
                     "borrows expert banks and decodes dot products into execution-local scratch without retaining transposes",
                 )
             }
+
+            onnx_runtime_ir::packed_matmul::OP | onnx_runtime_ir::packed_matmul::HALF_OP => {
+                NoWeightCache(
+                    "reads packed or pre-transposed half weights directly without MatMulPrepack caching",
+                )
+            }
+            "ArgSort" | "CountEqual" | "GeluErf" | "GeluQuick" | "GetRowsBack"
+            | "GgmlPackedAdd" | "GgmlPackedCpy" | "Im2ColBack" | "L2Norm" | "Norm"
+            | "Pool2dBack" | "RepeatBack" | "RmsNorm" | "RmsNormBack" | "RmsNormMul" | "Sgn"
+            | "Step" | "SumRows" | "Trunc" | "Upscale" | "Xielu" => NoWeightCache(
+                "pkg.gguf elementwise, normalization, movement, and backward ops retain no transposed weight cache",
+            ),
+
+            onnx_runtime_ir::storage_attention::OP => NoWeightCache(
+                "retains only attention metadata; uses execution-local tiles and explicit KV inputs/outputs",
+            ),
+            "CompactGroupQueryAttention" => NoWeightCache(
+                "retains only parsed attention attributes; SDPA and candidate KV buffers are execution-local",
+            ),
 
             // Attention/MoE fusions call the shared GEMM on *activations*
             // (Q·K^T, ·V), whose operands are not graph-constant, so no

@@ -858,8 +858,11 @@ impl DecodeCpuKvState {
         let live = live.min(self.max_len);
         // Stage every replacement before publishing any of them so a mid-loop
         // allocation failure leaves all live K/V bindings at identical capacity.
-        let mut staged: Vec<(usize, DeviceIoBinding, Option<crate::ProcessorExternalAdmission>)> =
-            Vec::with_capacity(self.bindings.len());
+        let mut staged: Vec<(
+            usize,
+            DeviceIoBinding,
+            Option<crate::ProcessorExternalAdmission>,
+        )> = Vec::with_capacity(self.bindings.len());
         for (index, binding) in self.bindings.iter_mut().enumerate() {
             if binding.physical_shape()[2] >= new_max {
                 continue;
@@ -1047,9 +1050,7 @@ pub(crate) fn all_pasts_consumed_by_gqa(
     }
     fn subgraph_mentions_name(graph: &onnx_runtime_ir::Graph, name: &str) -> bool {
         graph.subgraphs.values().any(|sub| {
-            sub.values
-                .values()
-                .any(|v| v.name.as_deref() == Some(name))
+            sub.values.values().any(|v| v.name.as_deref() == Some(name))
                 || subgraph_mentions_name(sub, name)
         })
     }

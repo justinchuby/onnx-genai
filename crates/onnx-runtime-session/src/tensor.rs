@@ -2929,7 +2929,13 @@ mod tests {
         assert_eq!(view.device_ptr(), backing.device_ptr());
         assert_eq!(view.to_vec_i64(), vec![1, 2, 3, 4, 5]);
         assert_eq!(view.try_as_host_bytes().unwrap().len(), 5 * 8);
-        assert!(Tensor::borrowed_prefix_view(&backing, vec![1, 0]).unwrap().try_as_host_bytes().unwrap().is_empty());
+        assert!(
+            Tensor::borrowed_prefix_view(&backing, vec![1, 0])
+                .unwrap()
+                .try_as_host_bytes()
+                .unwrap()
+                .is_empty()
+        );
         let err = Tensor::borrowed_prefix_view(&backing, vec![1, 9])
             .expect_err("prefix view larger than backing must fail");
         assert!(err.to_string().contains("exceeds source backing"), "{err}");

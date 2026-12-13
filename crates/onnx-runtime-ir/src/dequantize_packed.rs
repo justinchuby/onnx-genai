@@ -31,6 +31,17 @@ pub fn validate_claim(node: &Node, shapes: &[Shape], dtypes: &[DataType]) -> Res
         return Err("expected exactly one packed input x and one decoded output y".into());
     }
     let metadata = Metadata::from_node(node)?;
+    // A standalone decode has no activation operand. A declaration that asks
+    // for integer activations is only honored by a fused projection, so an
+    // unfused decode must refuse it rather than silently compute float32.
+    let arithmetic = crate::packed_arithmetic::ActivationArithmetic::from_node(node)?;
+    if arithmetic != crate::packed_arithmetic::ActivationArithmetic::Float32 {
+        return Err(format!(
+            "DequantizePacked declares activation_arithmetic='{}' but was not fused into a packed projection that implements it for format {}; remove the declaration (float32) or use an execution provider whose packed projection lowering admits this format and arithmetic",
+            arithmetic.name(),
+            metadata.format().name()
+        ));
+    }
     if let Some(&dtype) = dtypes.first()
         && dtype != DataType::Undefined
     {

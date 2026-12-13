@@ -1691,7 +1691,10 @@ impl GroupQueryAttentionKernel {
             let cur_elems = cur.seq * cache_dim;
             if past_elems > 0 {
                 let src_base = row_index * cap_row_len;
-                kind.widen_into(&src[src_base..src_base + past_elems], &mut dst[..past_elems]);
+                kind.widen_into(
+                    &src[src_base..src_base + past_elems],
+                    &mut dst[..past_elems],
+                );
             }
             let src_cur = row_index * cur_elems;
             dst[past_elems..past_elems + cur_elems]
@@ -1717,8 +1720,18 @@ impl GroupQueryAttentionKernel {
         } else {
             for row_index in 0..rows {
                 let base = row_index * attn_row_len;
-                widen_row(row_index, &mut scratch_k[base..base + attn_row_len], src_k, k);
-                widen_row(row_index, &mut scratch_v[base..base + attn_row_len], src_v, v);
+                widen_row(
+                    row_index,
+                    &mut scratch_k[base..base + attn_row_len],
+                    src_k,
+                    k,
+                );
+                widen_row(
+                    row_index,
+                    &mut scratch_v[base..base + attn_row_len],
+                    src_v,
+                    v,
+                );
             }
         }
     }
@@ -5904,7 +5917,11 @@ mod tests {
                 "half in-place path must fire for {kind:?} fused RoPE"
             );
             assert_eq!(
-                ip_out.to_f32().iter().map(|x| x.to_bits()).collect::<Vec<_>>(),
+                ip_out
+                    .to_f32()
+                    .iter()
+                    .map(|x| x.to_bits())
+                    .collect::<Vec<_>>(),
                 copy_out
                     .to_f32()
                     .iter()

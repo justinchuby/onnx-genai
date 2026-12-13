@@ -531,7 +531,7 @@ impl BlockQuantizedMoEKernel {
         // A dense resident set must fit as a whole: separately admitting
         // projections can evict an Arc still held by this expert call and
         // hide its live expansion outside the cache's resident-byte count.
-        let dense_bytes = if self.arithmetic == ActivationArithmetic::Q8_0 {
+        let dense_bytes = if self.arithmetic != ActivationArithmetic::Float32 {
             0
         } else {
             fc1_size
@@ -688,10 +688,15 @@ impl BlockQuantizedMoEKernel {
         }
         // One annotation describes the whole node; a mixed operation must not
         // report only the final expert's path.
-        if self.arithmetic == ActivationArithmetic::Q8_0 {
+        if self.arithmetic != ActivationArithmetic::Float32 {
             onnx_runtime_ep_api::record_kernel_variant!(
-                "block_moe.q8_0",
-                "{streamed_experts} compressed integer-dot expert sets; explicit q8_0 activation arithmetic"
+                if self.arithmetic == ActivationArithmetic::Q8_0 {
+                    "block_moe.q8_0"
+                } else {
+                    "block_moe.q8_k"
+                },
+                "{streamed_experts} compressed integer-dot expert sets; explicit {} activation arithmetic",
+                self.arithmetic.name()
             );
         } else if streamed_experts == 0 {
             onnx_runtime_ep_api::record_kernel_variant!(

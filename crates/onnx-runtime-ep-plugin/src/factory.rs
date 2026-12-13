@@ -823,7 +823,10 @@ unsafe extern "C" fn factory_get_supported_devices(
         let support = &exported.device_support;
         let bound_ordinal = if num_in == 0 {
             exported.shared_ep.as_ref().map(|ep| {
-                ep.lock().unwrap_or_else(std::sync::PoisonError::into_inner).device_id().index
+                ep.lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .device_id()
+                    .index
             })
         } else {
             None
@@ -841,17 +844,28 @@ unsafe extern "C" fn factory_get_supported_devices(
         }
         let created = if num_in == 0 {
             let (Some(id), Some(vendor_name), Some(create), Some(release)) = (
-                bound_ordinal.filter(|_| support.vendor_id != 0 && support.serves(ort::OrtHardwareDeviceType_GPU)),
+                bound_ordinal.filter(|_| {
+                    support.vendor_id != 0 && support.serves(ort::OrtHardwareDeviceType_GPU)
+                }),
                 exported.bound_hardware_vendor,
                 unsafe { (*ep_api).CreateHardwareDevice },
                 unsafe { (*ep_api).ReleaseHardwareDevice },
             ) else {
                 return ok_status();
             };
-            let mut owned = CreatedHardware { raw: ptr::null_mut(), release };
+            let mut owned = CreatedHardware {
+                raw: ptr::null_mut(),
+                release,
+            };
             let status = unsafe {
-                create(ort::OrtHardwareDeviceType_GPU, support.vendor_id, id,
-                    vendor_name.as_ptr(), ptr::null(), &mut owned.raw)
+                create(
+                    ort::OrtHardwareDeviceType_GPU,
+                    support.vendor_id,
+                    id,
+                    vendor_name.as_ptr(),
+                    ptr::null(),
+                    &mut owned.raw,
+                )
             };
             if !status.is_null() {
                 return status;
@@ -892,7 +906,9 @@ unsafe extern "C" fn factory_get_supported_devices(
             }
             let ordinal = if let Some(bound) = bound_ordinal {
                 let Ok(ordinal) = i32::try_from(bound) else {
-                    return fail_status("GetSupportedDevices: bound device ordinal exceeds the allocator ABI limit");
+                    return fail_status(
+                        "GetSupportedDevices: bound device ordinal exceeds the allocator ABI limit",
+                    );
                 };
                 ordinal
             } else {
@@ -962,7 +978,10 @@ unsafe extern "C" fn factory_get_supported_devices(
             let Some(release) = (unsafe { (*api).ReleaseMemoryInfo }) else {
                 return fail_status("GetSupportedDevices: ReleaseMemoryInfo not available");
             };
-            let mut mem_info = FactoryMemoryInfo { raw: ptr::null_mut(), release };
+            let mut mem_info = FactoryMemoryInfo {
+                raw: ptr::null_mut(),
+                release,
+            };
             let status = unsafe {
                 create_mem_info_v2(
                     alloc_name.as_ptr(),
@@ -987,8 +1006,11 @@ unsafe extern "C" fn factory_get_supported_devices(
             if !status.is_null() {
                 return status;
             }
-            exported.registered_memory_info.lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner).push(mem_info);
+            exported
+                .registered_memory_info
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .push(mem_info);
 
             unsafe { *out_devices.add(count) = ep_device };
             count += 1;
@@ -1058,12 +1080,13 @@ unsafe extern "C" fn factory_create_ep(
         let mut exported_ep = exported_ep;
         exported_ep.host_accessible = exported.device_support.host_accessible;
         exported_ep.workspace_execution = exported.workspace_execution.clone();
-        exported_ep.governed_initializer_ownership =
-            exported.governed_initializer_ownership;
+        exported_ep.governed_initializer_ownership = exported.governed_initializer_ownership;
         if exported.governed_initializer_ownership && !session_options.is_null() {
             let api = crate::status::host_api();
             let Some(has_entry) = (unsafe { (*api).HasSessionConfigEntry }) else {
-                return fail_status("CreateEp: governed initializer ownership requires HasSessionConfigEntry; use a Native host that supports Device partition profiles");
+                return fail_status(
+                    "CreateEp: governed initializer ownership requires HasSessionConfigEntry; use a Native host that supports Device partition profiles",
+                );
             };
             let key = onnx_runtime_ep_api::abi::STAGED_DEVICE_PARTITIONS.as_ptr();
             let mut present = 0;
@@ -1073,7 +1096,9 @@ unsafe extern "C" fn factory_create_ep(
             }
             if present != 0 {
                 let Some(get_entry) = (unsafe { (*api).GetSessionConfigEntry }) else {
-                    return fail_status("CreateEp: staged Device partitions require GetSessionConfigEntry; use an updated Native host");
+                    return fail_status(
+                        "CreateEp: staged Device partitions require GetSessionConfigEntry; use an updated Native host",
+                    );
                 };
                 let mut value = [0u8; 2];
                 let mut size = value.len();
@@ -1084,7 +1109,9 @@ unsafe extern "C" fn factory_create_ep(
                     return status;
                 }
                 if size != 2 || value != *b"1\0" {
-                    return fail_status("CreateEp: invalid Native staged Device profile marker; select the staged Device constructor instead of supplying the reserved session option");
+                    return fail_status(
+                        "CreateEp: invalid Native staged Device profile marker; select the staged Device constructor instead of supplying the reserved session option",
+                    );
                 }
                 exported_ep.staged_device_partitions = true;
             }
@@ -1646,6 +1673,40 @@ mod tests {
             assert!(claims.iter().any(|claim| claim.node_ids == [before]));
             assert!(claims.iter().any(|claim| claim.node_ids == [after]));
         }
+    }
+
+    #[test]
+    fn compact_gqa_is_not_advertised_to_ort() {
+        use crate::ep::{KernelRegistryEntry, SHIPPED_ORT_EXCLUSIONS};
+
+        let mut entries = [
+            ("nxrt.internal", "CompactGroupQueryAttention"),
+            ("test.custom", "CompactGroupQueryAttention"),
+            ("nxrt.internal", "Identity"),
+            ("com.microsoft", "GroupQueryAttention"),
+        ]
+        .map(|(domain, op_type)| KernelRegistryEntry {
+            domain,
+            op_type,
+            since_version: 1,
+            end_version: i32::MAX,
+            supported_dtypes: &[DataType::Float32],
+            input_dtype_constraints: &[],
+            output_dtype_constraints: &[],
+        })
+        .to_vec();
+        apply_operator_exclusions(&mut entries, SHIPPED_ORT_EXCLUSIONS);
+        assert_eq!(
+            entries
+                .iter()
+                .map(|entry| (entry.domain, entry.op_type))
+                .collect::<Vec<_>>(),
+            [
+                ("test.custom", "CompactGroupQueryAttention"),
+                ("nxrt.internal", "Identity"),
+                ("com.microsoft", "GroupQueryAttention"),
+            ],
+        );
     }
 
     #[test]

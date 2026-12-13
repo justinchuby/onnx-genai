@@ -270,7 +270,14 @@ fn state_file_cross_mode_restores_between_inplace_and_host_copy_cpu_kv() -> anyh
 
     // 1. Save from an in-place CPU KV executor, restore into a host-copy executor.
     let mut inplace_engine = load(&root)?;
-    assert!(inplace_engine.native_session.as_ref().unwrap().cpu_kv.is_some());
+    assert!(
+        inplace_engine
+            .native_session
+            .as_ref()
+            .unwrap()
+            .cpu_kv
+            .is_some()
+    );
     let src = inplace_engine.create_session()?;
     inplace_engine.generate_in_session(src, request(vec![0], 4))?;
     let inplace_file = save(&mut inplace_engine, src)?;
@@ -300,7 +307,14 @@ fn state_file_cross_mode_restores_between_inplace_and_host_copy_cpu_kv() -> anyh
     drop(copy_engine);
 
     let mut restored_inplace = load(&root)?;
-    assert!(restored_inplace.native_session.as_ref().unwrap().cpu_kv.is_some());
+    assert!(
+        restored_inplace
+            .native_session
+            .as_ref()
+            .unwrap()
+            .cpu_kv
+            .is_some()
+    );
     let inplace_target = restored_inplace.create_session()?;
     restored_inplace.restore_native_session_state(
         inplace_target,
