@@ -8912,3 +8912,51 @@ fn metal_v5_whole_graph_prologue_fusions() -> anyhow::Result<()> {
     );
     Ok(())
 }
+
+#[test]
+#[ignore = "requires the primitive Drift Metal backend"]
+fn metal_v5_swish_followed_by_mul_compiles_and_matches() -> anyhow::Result<()> {
+    use onnx_runtime_ir::{DataType, Node, NodeId, static_shape};
+
+    let device = metal_device()?;
+    let mut graph = ir();
+    graph.opset_imports.insert(String::new(), 24);
+    let shape = static_shape([1, 16, 64]);
+    let x = graph.create_value(DataType::Float32, shape.clone());
+    let y = graph.create_value(DataType::Float32, shape.clone());
+    let sw = graph.create_value(DataType::Float32, shape.clone());
+    let out = graph.create_value(DataType::Float32, shape);
+    graph.add_input(x);
+    graph.add_input(y);
+    graph.insert_node(Node::new(NodeId(0), "Swish", vec![Some(x)], vec![sw]));
+    graph.insert_node(Node::new(
+        NodeId(1),
+        "Mul",
+        vec![Some(sw), Some(y)],
+        vec![out],
+    ));
+    graph.add_output(out);
+
+    let executable = crate::drift::graph::compile(&device, &graph)?;
+    let n = 16 * 64;
+    let vx: Vec<f32> = (0..n).map(|i| ((i % 29) as f32 - 14.0) * 0.25).collect();
+    let vy: Vec<f32> = (0..n).map(|i| ((i % 17) as f32 - 8.0) * 0.15).collect();
+    let expected: Vec<f32> = vx
+        .iter()
+        .zip(&vy)
+        .map(|(&a, &b)| (a / (1.0 + (-a).exp())) * b)
+        .collect();
+    let bx = shared(&device, &vx)?;
+    let by = shared(&device, &vy)?;
+    let mut bo = device.allocate(n * 4, true)?;
+    device.execute(&[Dispatch {
+        executable: &executable,
+        inputs: &[bx.span(0..n * 4)?, by.span(0..n * 4)?],
+        outputs: &[bo.span(0..n * 4)?],
+    }])?;
+    assert!(
+        max_abs_difference(bo.host_bytes()?, &expected) < 1e-5,
+        "Swish -> Mul linked Metal output mismatch"
+    );
+    Ok(())
+}

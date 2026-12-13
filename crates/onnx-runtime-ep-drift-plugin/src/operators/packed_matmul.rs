@@ -1842,7 +1842,8 @@ MAIN_FUNCTION($0) {{
     float r2 = ucl::SubGroupReduceAdd(t2);
     float r3 = ucl::SubGroupReduceAdd(t3);
     if (part == 0) {{
-      args.out_q8.Write(float4(r0, r1, r2, r3), 0, 0, slice);
+      float4 out_val = float4(r0, r1, r2, r3);
+      args.out_q8.Write(out_val, 0, 0, slice);
     }}
   }} else {{
     int hs = slice - {q8_slices};
@@ -1868,7 +1869,8 @@ MAIN_FUNCTION($0) {{
     float r2 = ucl::SubGroupReduceAdd((a2.x + a2.y) + (a2.z + a2.w));
     float r3 = ucl::SubGroupReduceAdd((a3.x + a3.y) + (a3.z + a3.w));
     if (part == 0) {{
-      args.out_half.Write(float4(r0, r1, r2, r3), 0, 0, hs);
+      float4 out_val = float4(r0, r1, r2, r3);
+      args.out_half.Write(out_val, 0, 0, hs);
     }}
   }}
 }}
@@ -2219,7 +2221,8 @@ MAIN_FUNCTION($0) {{
       float4 usum = pu[0] + pu[1];
       float4 ge = exp(-abs(gsum));
       float4 sig = select(ge / (1.0f + ge), 1.0f / (1.0f + ge), gsum >= 0.0f);
-      args.out_swiglu.Write((gsum * sig) * usum, 0, 0, wg);
+      float4 swiglu_out = (gsum * sig) * usum;
+      args.out_swiglu.Write(swiglu_out, 0, 0, wg);
     }}
   }} else {{
     int rslice = wg - {swiglu_slices};
@@ -2237,7 +2240,8 @@ MAIN_FUNCTION($0) {{
       if (local == 0) {{
         float sum = pg[0].x + pg[1].x;
         float gate_sig = 1.0f / (1.0f + exp(-sum));
-        args.out_scalar.Write(float4(gate_sig, 0.0f, 0.0f, 0.0f), 0, 0, 0);
+        float4 gate_out = float4(gate_sig, 0.0f, 0.0f, 0.0f);
+        args.out_scalar.Write(gate_out, 0, 0, 0);
       }}
     }} else {{
       int base_col = rslice * 4;

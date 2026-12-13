@@ -961,7 +961,9 @@ MAIN_FUNCTION($0) {{
     }
     source.push_str("    }\n");
     if query_group == 1 {
-        source.push_str("    args.dst.Write(readout * scale, head, token_row, slice);\n");
+        source.push_str(
+            "    float4 scaled = readout * scale;\n    args.dst.Write(scaled, head, token_row, slice);\n",
+        );
     } else {
         source.push_str(
             r#"
@@ -973,7 +975,8 @@ MAIN_FUNCTION($0) {{
         float query = args.q.Read(query_head, token_row, key_dim / 4)[key_dim % 4];
         readout += state[key_dim] * query;
       }
-      args.dst.Write(readout * scale, output_head, token_row, slice);
+      float4 scaled = readout * scale;
+      args.dst.Write(scaled, output_head, token_row, slice);
     }
 "#,
         );
@@ -1185,7 +1188,8 @@ MAIN_FUNCTION($0) {{
     }}
   }}
   float norm = sqrt(sum + {epsilon:e}f);
-  args.output.Write(args.input.Read(head, token, slice) / norm, head, token, slice);
+  float4 normalized = args.input.Read(head, token, slice) / norm;
+  args.output.Write(normalized, head, token, slice);
 }}
 "#
     )
