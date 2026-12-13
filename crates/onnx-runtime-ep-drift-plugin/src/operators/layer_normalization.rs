@@ -329,11 +329,13 @@ MAIN_FUNCTION($0) {{
         builder.unary(Unary::Sqrt, &stable)
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn emit_flat_grouped_rms(
         &self,
         builder: &mut crate::drift::builder::Builder,
         x: &crate::drift::builder::Value,
         scale: &crate::drift::builder::Value,
+        tokens: i32,
         streams: i32,
         width: i32,
         subgroup: bool,
@@ -342,16 +344,16 @@ MAIN_FUNCTION($0) {{
         let slices = width / 4;
         if subgroup && width % 4 == 0 && builder.supports_x_workgroup(128)? {
             // Consume underlying storage directly when `x` or `scale` carries a
-            // pending `[1, 1, streams, width] <-> [1, 1, 1, streams * width]`
+            // pending `[1, tokens, streams, width] <-> [1, 1, tokens, streams * width]`
             // reshape, avoiding 80 GPU reshape dispatches across 40 layers.
             let stored_x = x.storage_view()?;
-            let grouped_x = stored_x.shape() == [1, 1, streams, width];
+            let grouped_x = stored_x.shape() == [1, tokens, streams, width];
             let x_port = if grouped_x { &stored_x } else { x };
             let read_x = |idx: &str| {
                 if grouped_x {
-                    format!("args.input.Read(stream, 0, {idx})")
+                    format!("args.input.Read(stream, row, {idx})")
                 } else {
-                    format!("args.input.Read(0, 0, base + {idx})")
+                    format!("args.input.Read(row, 0, base + {idx})")
                 }
             };
             let stored_scale = scale.storage_view()?;
@@ -366,9 +368,9 @@ MAIN_FUNCTION($0) {{
                     format!("args.scale.Read(stream, 0, {idx})")
                 }
             };
-            // 128 threads (4 simdgroups) per stream: for width <= 2048 (<=512
-            // float4 slices), keep all <=4 input vectors in registers so input
-            // is loaded once from global memory instead of twice.
+            // 128 threads (4 simdgroups) per (token, stream): for width <= 2048
+            // (<=512 float4 slices), keep all <=4 input vectors in registers so
+            // input is loaded once from global memory instead of twice.
             let reg_cached = slices <= 512;
             let rx0 = read_x("local");
             let rx1 = read_x("local + 128");
@@ -403,7 +405,7 @@ MAIN_FUNCTION($0) {{
       #pragma clang fp contract(off)
       result = (v0 / inv) * sc;
     }}
-    args.output.Write(result, 0, 0, base + local);
+    args.output.Write(result, row, 0, base + local);
   }}
   if (local + 128 < {slices}) {{
     float4 sc = {rs1};
@@ -413,7 +415,7 @@ MAIN_FUNCTION($0) {{
       #pragma clang fp contract(off)
       result = (v1 / inv) * sc;
     }}
-    args.output.Write(result, 0, 0, base + local + 128);
+    args.output.Write(result, row, 0, base + local + 128);
   }}
   if (local + 256 < {slices}) {{
     float4 sc = {rs2};
@@ -423,7 +425,7 @@ MAIN_FUNCTION($0) {{
       #pragma clang fp contract(off)
       result = (v2 / inv) * sc;
     }}
-    args.output.Write(result, 0, 0, base + local + 256);
+    args.output.Write(result, row, 0, base + local + 256);
   }}
   if (local + 384 < {slices}) {{
     float4 sc = {rs3};
@@ -433,7 +435,7 @@ MAIN_FUNCTION($0) {{
       #pragma clang fp contract(off)
       result = (v3 / inv) * sc;
     }}
-    args.output.Write(result, 0, 0, base + local + 384);
+    args.output.Write(result, row, 0, base + local + 384);
   }}
 "#,
                     epsilon = self.epsilon.to_bits()
@@ -461,7 +463,7 @@ MAIN_FUNCTION($0) {{
       #pragma clang fp contract(off)
       result = (value / inv) * sc;
     }}
-    args.output.Write(result, 0, 0, base + s);
+    args.output.Write(result, row, 0, base + s);
   }}
 "#,
                     epsilon = self.epsilon.to_bits()
@@ -474,21 +476,21 @@ MAIN_FUNCTION($0) {{
   int local = ucl::GetLocalId<0>();
   int lane = local % 32;
   int sg = local / 32;
-  int stream = ucl::GetGlobalId<1>();
-  if (stream >= {streams}) return;
+  int row = ucl::GetGroupId<1>();
+  int stream = ucl::GetGroupId<2>();
   int base = stream * {slices};
   {body}
 }}
 "#
             );
-            // SAFETY: each 128-thread workgroup owns one disjoint stream of
-            // `slices` float4 vectors, reading either flat or grouped storage.
+            // SAFETY: each 128-thread workgroup owns one disjoint (token, stream)
+            // of `slices` float4 vectors, reading either flat or grouped storage.
             return Ok(unsafe {
                 builder.shader(
                     &source,
                     &[(c"input", x_port), (c"scale", scale_port)],
                     &[(c"output", Tensor::new(x.shape(), Scalar::F32)?)],
-                    Some([128, streams as u32, 1]),
+                    Some([128, tokens as u32, streams as u32]),
                     Some([128, 1, 1]),
                 )
             }?[0]
