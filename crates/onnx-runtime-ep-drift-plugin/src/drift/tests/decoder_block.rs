@@ -9643,3 +9643,130 @@ fn metal_v5_q4k_grouped_prefill_matches_single_token_decode() -> anyhow::Result<
     );
     Ok(())
 }
+
+#[test]
+#[ignore = "requires a built Drift v5 Metal backend"]
+fn metal_v5_flash_prefill_attention_matches_reference() -> anyhow::Result<()> {
+    use onnx_runtime_ir::{Attribute, DataType, Node, NodeId, TensorData, WeightRef, static_shape};
+
+    let device = metal_device()?;
+    let (heads, kv_heads, queries, keys, dim) = (4usize, 2usize, 18usize, 64usize, 128usize);
+    let scale = 1.0f32 / (dim as f32).sqrt();
+
+    let mut graph = ir();
+    graph.opset_imports.insert(String::new(), 23);
+    let q_id = graph.create_value(DataType::Float32, static_shape([1, heads, queries, dim]));
+    let k_id = graph.create_value(DataType::Float32, static_shape([1, kv_heads, keys, dim]));
+    let v_id = graph.create_value(DataType::Float32, static_shape([1, kv_heads, keys, dim]));
+    let m_f32_id = graph.create_value(DataType::Float32, static_shape([1, 1, queries, keys]));
+    let zero_id = graph.create_value(DataType::Float32, static_shape([1]));
+    graph.set_initializer(
+        zero_id,
+        WeightRef::Inline(
+            TensorData::from_raw(DataType::Float32, vec![1], 0.0f32.to_le_bytes().to_vec()).into(),
+        ),
+    );
+    let m_bool_id = graph.create_value(DataType::Bool, static_shape([1, 1, queries, keys]));
+    let out_id = graph.create_value(DataType::Float32, static_shape([1, heads, queries, dim]));
+    for id in [q_id, k_id, v_id, m_f32_id] {
+        graph.add_input(id);
+    }
+    graph.add_output(out_id);
+    graph.insert_node(Node::new(
+        NodeId(0),
+        "Greater",
+        vec![Some(m_f32_id), Some(zero_id)],
+        vec![m_bool_id],
+    ));
+    let mut attn = Node::new(
+        NodeId(1),
+        "Attention",
+        vec![Some(q_id), Some(k_id), Some(v_id), Some(m_bool_id)],
+        vec![out_id],
+    );
+    attn.attributes
+        .insert("scale".into(), Attribute::Float(scale));
+    graph.insert_node(attn);
+
+    let executable = crate::drift::graph::compile(&device, &graph)?;
+    let vq: Vec<f32> = (0..heads * queries * dim)
+        .map(|i| (((i * 17 + 3) % 19) as f32 - 9.0) * 0.06)
+        .collect();
+    let vk: Vec<f32> = (0..kv_heads * keys * dim)
+        .map(|i| (((i * 23 + 7) % 17) as f32 - 8.0) * 0.06)
+        .collect();
+    let vv: Vec<f32> = (0..kv_heads * keys * dim)
+        .map(|i| (((i * 29 + 11) % 21) as f32 - 10.0) * 0.05)
+        .collect();
+    // Causal + sparse holes + one fully-masked query row (q=0 has 0 valid keys -> 0 output).
+    let mut mask_f32 = vec![0.0f32; queries * keys];
+    for q in 1..queries {
+        for t in 0..keys {
+            if t <= q * 3 && (t % 5 != 3) {
+                mask_f32[q * keys + t] = 1.0;
+            }
+        }
+    }
+
+    let mut expected = vec![0.0f32; heads * queries * dim];
+    for h in 0..heads {
+        let kh = (h * kv_heads) / heads;
+        for q in 0..queries {
+            let mut max_s = f32::NEG_INFINITY;
+            let mut scores = vec![f32::NEG_INFINITY; keys];
+            for t in 0..keys {
+                if mask_f32[q * keys + t] == 0.0 {
+                    continue;
+                }
+                let q_row = &vq[(h * queries + q) * dim..][..dim];
+                let k_row = &vk[(kh * keys + t) * dim..][..dim];
+                let s: f32 = q_row.iter().zip(k_row).map(|(&a, &b)| a * b).sum::<f32>() * scale;
+                scores[t] = s;
+                if s > max_s {
+                    max_s = s;
+                }
+            }
+            let mut denom = 0.0f32;
+            let mut probs = vec![0.0f32; keys];
+            for t in 0..keys {
+                if mask_f32[q * keys + t] != 0.0 {
+                    let p = (scores[t] - max_s).exp();
+                    probs[t] = p;
+                    denom += p;
+                }
+            }
+            if denom > 0.0 {
+                for d in 0..dim {
+                    let mut acc = 0.0f32;
+                    for t in 0..keys {
+                        if probs[t] != 0.0 {
+                            acc += (probs[t] / denom) * vv[(kh * keys + t) * dim + d];
+                        }
+                    }
+                    expected[(h * queries + q) * dim + d] = acc;
+                }
+            }
+        }
+    }
+
+    let bq = shared(&device, &vq)?;
+    let bk = shared(&device, &vk)?;
+    let bv = shared(&device, &vv)?;
+    let bm = shared(&device, &mask_f32)?;
+    let mut bo = device.allocate(expected.len() * 4, true)?;
+    device.execute(&[Dispatch {
+        executable: &executable,
+        inputs: &[
+            bq.span(0..vq.len() * 4)?,
+            bk.span(0..vk.len() * 4)?,
+            bv.span(0..vv.len() * 4)?,
+            bm.span(0..mask_f32.len() * 4)?,
+        ],
+        outputs: &[bo.span(0..expected.len() * 4)?],
+    }])?;
+    assert!(
+        max_abs_difference(bo.host_bytes()?, &expected) < 1e-4,
+        "FlashAttention prefill output mismatch"
+    );
+    Ok(())
+}
