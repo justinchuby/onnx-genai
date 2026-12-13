@@ -8,6 +8,7 @@ use super::builder::{Builder, Tensor, Value};
 pub(super) struct Match {
     pub(super) left: ValueId,
     pub(super) right: ValueId,
+    pub(super) right_dtype: DataType,
     pub(super) views: [NodeId; 3],
     pub(super) relu: Option<(NodeId, ValueId)>,
 }
@@ -63,8 +64,14 @@ impl Match {
         let [Some(right)] = cast.inputs.as_slice() else {
             return None;
         };
+        let right_dtype = graph.value(*right).dtype;
+        let align = match right_dtype {
+            DataType::Float16 => 8,
+            DataType::Float8E4M3FN => 16,
+            _ => return None,
+        };
         if crate::cast::cast_target(cast, graph.effective_opset(cast)?) != Some(DataType::Float32)
-            || graph.value(*right).dtype != DataType::Float16
+            || !depth.is_multiple_of(align)
             || shape(*right)?.as_slice() != [1, keys, depth]
             || shape(*widened)?.as_slice() != [1, keys, depth]
         {
@@ -74,6 +81,7 @@ impl Match {
         Some(Self {
             left: *left,
             right: *right,
+            right_dtype,
             views: [cast.id, transpose.id, expand.id],
             relu: private_relu(graph, *output),
         })
@@ -251,6 +259,7 @@ pub(super) fn emit(
     builder: &mut Builder,
     left: &Value,
     right: &Value,
+    right_dtype: DataType,
     output: Tensor,
     relu: bool,
     sum_heads: bool,
@@ -260,8 +269,23 @@ pub(super) fn emit(
         return Err(super::invalid("packed broadcast MatMul requires batch one"));
     };
     let keys = output.shape()[3];
+    let read_rhs_slice = |key_expr: &str, ch_expr: &str| {
+        if right_dtype == DataType::Float8E4M3FN {
+            let word = format!(
+                "ucl::Reinterpret<int, uint>(args.right.Read(0, 0, ({key_expr}) * ({depth} / 16) + ({ch_expr}) / 4)[({ch_expr}) & 3])"
+            );
+            format!(
+                "float4({})",
+                crate::region::word_cast_shader::unpack_f8e4m3_u32_to_half4_expr(&word)
+            )
+        } else {
+            format!(
+                "ucl::Convert<float4>(ucl::Reinterpret<int2, half4>((({ch_expr}) & 1) == 0 ? args.right.Read(0, 0, ({key_expr}) * ({depth} / 8) + ({ch_expr}) / 2).xy : args.right.Read(0, 0, ({key_expr}) * ({depth} / 8) + ({ch_expr}) / 2).zw))"
+            )
+        }
+    };
     // Prefill lightning-indexer fast path (`queries >= 16`, `sum_heads`, masked):
-    // tile 16 queries per 128-thread workgroup so each 4-key FP16 slice is
+    // tile 16 queries per 128-thread workgroup so each 4-key packed slice is
     // loaded once into 2 KB threadgroup SRAM and reused 16x across queries,
     // with instant early-exit when all 16 queries are masked out.
     if queries >= 16
@@ -271,6 +295,7 @@ pub(super) fn emit(
         && builder.supports_x_workgroup(128)?
     {
         let d_slices = depth / 4;
+        let load_k = read_rhs_slice("kpos", "ch");
         let epilogue = if relu {
             "float val = max(partial, 0.0f);"
         } else {
@@ -310,16 +335,14 @@ MAIN_FUNCTION($0) {{
     }}
     return;
   }}
-  // Cooperatively load the 4 FP16 keys into K_sh[4][d_slices].
+  // Cooperatively load the 4 packed keys into K_sh[4][d_slices].
   int total_k = 4 * {d_slices};
   for (int idx = local; idx < total_k; idx += 128) {{
     int ki = idx / {d_slices};
     int ch = idx % {d_slices};
     int kpos = key_base + ki;
     if (kpos < {keys}) {{
-      int4 words = args.right.Read(0, 0, kpos * ({depth} / 8) + ch / 2);
-      int2 pair = (ch & 1) == 0 ? words.xy : words.zw;
-      K_sh[ki][ch] = ucl::Convert<float4>(ucl::Reinterpret<int2, half4>(pair));
+      K_sh[ki][ch] = {load_k};
     }} else {{
       K_sh[ki][ch] = float4(0.0f);
     }}
@@ -448,6 +471,7 @@ MAIN_FUNCTION($0) {{
     } else {
         ""
     };
+    let decode_rhs = read_rhs_slice("key", "channel");
     let source = format!(
         r#"
 MAIN_FUNCTION($0) {{
@@ -460,9 +484,7 @@ MAIN_FUNCTION($0) {{
   float partial = 0.0f;
   if ({condition}) {{
     for (int channel = lane % 8; channel < {depth} / 4; channel += 8) {{
-      int4 words = args.right.Read(0, 0, key * ({depth} / 8) + channel / 2);
-      int2 pair = (channel & 1) == 0 ? words.xy : words.zw;
-      float4 k = ucl::Convert<float4>(ucl::Reinterpret<int2, half4>(pair));
+      float4 k = {decode_rhs};
       partial += dot(args.left.Read(head, query, channel), k);
     }}
   }}

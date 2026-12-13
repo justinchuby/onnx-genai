@@ -1127,6 +1127,7 @@ pub(crate) enum ProjectionOutputs<'a> {
 pub(crate) enum WordFormat {
     Float16 = 1,
     BFloat16 = 2,
+    Float8E4M3Fn = 3,
 }
 
 pub(crate) struct ShaderPort<'a> {

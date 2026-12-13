@@ -143,21 +143,27 @@ pub(crate) fn emit_checked(
     let reduction = ScatterReduction::parse(node, opset)
         .map_err(|error| EpError::KernelFailed(error.to_string()))?;
     let packed_half = matches!(dtype, DataType::Float16 | DataType::BFloat16);
+    let packed_fp8 = dtype == DataType::Float8E4M3FN;
+    let packed_narrow = packed_half || packed_fp8;
     let packed_shapes;
-    let (shape, update_shape) = if packed_half {
+    let (shape, update_shape) = if packed_narrow {
+        let align = if packed_fp8 { 16 } else { 8 };
+        let divisor = if packed_fp8 { 4 } else { 2 };
         if reduction != ScatterReduction::None
             || axis + 1 == shape.len()
             || shape.last() != update_shape.last()
-            || !shape.last().is_some_and(|&n| n > 0 && n.is_multiple_of(8))
+            || !shape
+                .last()
+                .is_some_and(|&n| n > 0 && n.is_multiple_of(align))
             || index_shape.last() != Some(&1)
         {
             return Err(EpError::KernelFailed(
-                "packed half ScatterElements requires overwrite with a shared index per aligned row".into(),
+                "packed narrow ScatterElements requires overwrite with a shared index per aligned row".into(),
             ));
         }
         packed_shapes = [shape, update_shape].map(|logical| {
             let mut words = logical.clone();
-            *words.last_mut().expect("validated channel axis") /= 2;
+            *words.last_mut().expect("validated channel axis") /= divisor;
             words
         });
         (&packed_shapes[0], &packed_shapes[1])
@@ -166,13 +172,13 @@ pub(crate) fn emit_checked(
     };
     let (word_width, scalar, ty) = match dtype {
         DataType::Float32 => (1, Scalar::F32, "float4"),
-        DataType::Float16 | DataType::BFloat16 => (1, Scalar::I32, "int4"),
+        DataType::Float16 | DataType::BFloat16 | DataType::Float8E4M3FN => (1, Scalar::I32, "int4"),
         DataType::Int64 => (2, Scalar::I32, "int4"),
         _ => return Err(invalid()),
     };
     // A channel-broadcast index selects the same destination for all four
     // words of an aligned FP32 slice.
-    let aligned_update = (dtype == DataType::Float32 || packed_half)
+    let aligned_update = (dtype == DataType::Float32 || packed_narrow)
         && axis + 1 < shape.len()
         && shape
             .last()
@@ -183,11 +189,10 @@ pub(crate) fn emit_checked(
     let single_vector_add =
         aligned_update && dtype == DataType::Float32 && reduction == ScatterReduction::Add;
     let update = match (dtype, reduction) {
-        (DataType::Float32 | DataType::Float16 | DataType::BFloat16, ScatterReduction::None)
-            if vector_update =>
-        {
-            "result = args.values.Read(0, 0, element / 4);".to_owned()
-        }
+        (
+            DataType::Float32 | DataType::Float16 | DataType::BFloat16 | DataType::Float8E4M3FN,
+            ScatterReduction::None,
+        ) if vector_update => "result = args.values.Read(0, 0, element / 4);".to_owned(),
         (DataType::Float32, ScatterReduction::None) => {
             "result[lane] = args.values.Read(0, 0, element / 4)[element % 4];".to_owned()
         }
@@ -238,8 +243,13 @@ pub(crate) fn emit_checked(
         let data = graph.reshape(data, flat.shape())?;
         let indices = graph.reshape(indices, [1, 1, 1, 2])?;
         let update_width = if narrow_updates {
+            let factor = if dtype == DataType::Float8E4M3FN {
+                4
+            } else {
+                2
+            };
             update_count
-                .checked_mul(2)
+                .checked_mul(factor)
                 .filter(|&n| n <= i32::MAX - 3)
                 .ok_or_else(invalid)?
         } else {
@@ -263,15 +273,19 @@ pub(crate) fn emit_checked(
             graph.reshape(updates, [1, 1, 1, update_width])?
         };
         let read_replacement = if narrow_updates {
-            if dtype != DataType::Float16 {
-                return Err(invalid());
-            }
-            let base = crate::region::word_cast_shader::pack_f16_scatter_slice();
+            let (base, factor) = match dtype {
+                DataType::Float16 => (crate::region::word_cast_shader::pack_f16_scatter_slice(), 2),
+                DataType::Float8E4M3FN => (
+                    crate::region::word_cast_shader::pack_f8e4m3_scatter_slice(),
+                    4,
+                ),
+                _ => return Err(invalid()),
+            };
             if let Some(row_slices) = grouped_updates {
                 base.replace(
-                    "args.values.Read(0, 0, 2 * source_slice + index / 4)[index % 4]",
+                    &format!("args.values.Read(0, 0, {factor} * source_slice + index / 4)[index % 4]"),
                     &format!(
-                        "args.values.Read((2 * source_slice + index / 4) / {row_slices}, 0, (2 * source_slice + index / 4) % {row_slices})[index % 4]"
+                        "args.values.Read(({factor} * source_slice + index / 4) / {row_slices}, 0, ({factor} * source_slice + index / 4) % {row_slices})[index % 4]"
                     ),
                 )
             } else {
@@ -648,7 +662,9 @@ pub(crate) fn emit_checked_pair(
     let reduction = ScatterReduction::parse(node_a, opset).map_err(EpError::KernelFailed)?;
     let (scalar, word_width, ty) = match dtype {
         DataType::Float32 if !narrow_updates => (Scalar::F32, 1_i32, "float4"),
-        DataType::Float16 if narrow_updates => (Scalar::I32, 1_i32, "int4"),
+        DataType::Float16 | DataType::Float8E4M3FN if narrow_updates => {
+            (Scalar::I32, 1_i32, "int4")
+        }
         _ => return Err(invalid()),
     };
     let source_shape = super::bhwc(shape).ok_or_else(invalid)?;
@@ -662,32 +678,25 @@ pub(crate) fn emit_checked_pair(
             .map(|n| n as i32)
             .ok_or_else(invalid)
     };
-    let output_count = if dtype == DataType::Float16 {
+    let (elem_align, elem_div) = match dtype {
+        DataType::Float8E4M3FN => (16, 4),
+        DataType::Float16 => (8, 2),
+        _ => (4, 1),
+    };
+    let output_count = {
         let n = count(shape, (i32::MAX - 3) as usize)?;
-        if n % 8 != 0 {
+        if n % elem_align != 0 {
             return Err(invalid());
         }
-        n / 2
-    } else {
-        let n = count(shape, (i32::MAX - 3) as usize)?;
-        if n % 4 != 0 {
-            return Err(invalid());
-        }
-        n
+        n / elem_div
     };
     let index_count = count(index_shape, (i32::MAX - 3) as usize / 2)?;
-    let update_count = if dtype == DataType::Float16 {
+    let update_count = {
         let n = count(update_shape, (i32::MAX - 3) as usize)?;
-        if n % 8 != 0 {
+        if n % elem_align != 0 {
             return Err(invalid());
         }
-        n / 2
-    } else {
-        let n = count(update_shape, (i32::MAX - 3) as usize)?;
-        if n % 4 != 0 {
-            return Err(invalid());
-        }
-        n
+        n / elem_div
     };
     if reduction != ScatterReduction::None
         || index_count != 1
@@ -701,25 +710,19 @@ pub(crate) fn emit_checked_pair(
         return Err(invalid());
     }
     let flat = Tensor::new([1, 1, 1, output_count * word_width], scalar)?;
-    let stride_words = if dtype == DataType::Float16 {
+    let stride_words = {
         let raw_stride = source_shape[axis_bhwc + 1..].iter().product::<i32>();
-        if raw_stride % 8 != 0 {
+        if raw_stride % elem_align != 0 {
             return Err(invalid());
         }
-        raw_stride / 2
-    } else {
-        let raw_stride = source_shape[axis_bhwc + 1..].iter().product::<i32>();
-        if raw_stride % 4 != 0 {
-            return Err(invalid());
-        }
-        raw_stride
+        raw_stride / elem_div
     };
     let data_a = graph.reshape(data_a, flat.shape())?;
     let data_b = graph.reshape(data_b, flat.shape())?;
     let indices = graph.reshape(indices, [1, 1, 1, 2])?;
     let update_width = if narrow_updates {
         update_count
-            .checked_mul(2)
+            .checked_mul(elem_div)
             .filter(|&n| n <= i32::MAX - 3)
             .ok_or_else(invalid)?
     } else {
@@ -747,13 +750,19 @@ pub(crate) fn emit_checked_pair(
             graph.reshape(upd, [1, 1, 1, update_width])?
         };
         let expr = if narrow_updates {
-            let base = crate::region::word_cast_shader::pack_f16_scatter_slice()
-                .replace("args.values", &format!("args.{port_name}"));
+            let base = if dtype == DataType::Float8E4M3FN {
+                crate::region::word_cast_shader::pack_f8e4m3_scatter_slice()
+            } else {
+                crate::region::word_cast_shader::pack_f16_scatter_slice()
+            }
+            .replace("args.values", &format!("args.{port_name}"));
             if let Some(row_slices) = grouped {
                 base.replace(
-                    &format!("args.{port_name}.Read(0, 0, 2 * source_slice + index / 4)[index % 4]"),
                     &format!(
-                        "args.{port_name}.Read((2 * source_slice + index / 4) / {row_slices}, 0, (2 * source_slice + index / 4) % {row_slices})[index % 4]"
+                        "args.{port_name}.Read(0, 0, {elem_div} * source_slice + index / 4)[index % 4]"
+                    ),
+                    &format!(
+                        "args.{port_name}.Read(({elem_div} * source_slice + index / 4) / {row_slices}, 0, ({elem_div} * source_slice + index / 4) % {row_slices})[index % 4]"
                     ),
                 )
             } else {

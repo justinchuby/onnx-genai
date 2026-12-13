@@ -7485,6 +7485,7 @@ fn metal_broadcast_matmul_reads_packed_f16_rows() -> anyhow::Result<()> {
         &mut builder,
         &left,
         &right,
+        onnx_runtime_ir::DataType::Float16,
         descriptor,
         false,
         false,
@@ -7494,6 +7495,7 @@ fn metal_broadcast_matmul_reads_packed_f16_rows() -> anyhow::Result<()> {
         &mut builder,
         &left,
         &right,
+        onnx_runtime_ir::DataType::Float16,
         descriptor,
         true,
         false,
@@ -7503,6 +7505,7 @@ fn metal_broadcast_matmul_reads_packed_f16_rows() -> anyhow::Result<()> {
         &mut builder,
         &left,
         &right,
+        onnx_runtime_ir::DataType::Float16,
         Tensor::new([1, 1, 2, 9], Scalar::F32)?,
         true,
         true,
@@ -7513,6 +7516,7 @@ fn metal_broadcast_matmul_reads_packed_f16_rows() -> anyhow::Result<()> {
         &mut builder,
         &left,
         &right,
+        onnx_runtime_ir::DataType::Float16,
         Tensor::new([1, 1, 2, 9], Scalar::F32)?,
         true,
         true,
@@ -10841,6 +10845,298 @@ fn metal_v5_attention_prefill_m4_packed_f16_matches_reference() -> anyhow::Resul
     assert!(
         max_diff < tol,
         "PackedF16 prefill Attention mismatch: max_diff={max_diff} (tol={tol}, tensor_ops={tensor_ops})"
+    );
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires a built Drift v5 Metal backend"]
+fn metal_v5_fp8_e4m3fn_cast_and_attention_prefill_matches_reference() -> anyhow::Result<()> {
+    use onnx_runtime_ep_api::float8_cast::{CastAttributes, Float8};
+    use onnx_runtime_ep_api::{DevicePtr, DevicePtrMut, TensorMut, TensorView};
+    use onnx_runtime_ir::{
+        Attribute, DataType, DeviceId, Node, NodeId, TensorData, WeightRef, static_shape,
+    };
+
+    let device = metal_device()?;
+    let opts =
+        CastAttributes::defaults(19).resolve("Cast", DataType::Float32, DataType::Float8E4M3FN)?;
+
+    // 1. Exhaustive bit-exact Float32 -> Float8E4M3FN -> Float32 round-trip across
+    //    all 256 FP8 codes plus saturation, +/-Inf, ties-to-even, and NaN.
+    let mut inputs_f32: Vec<f32> = (0u8..=255u8)
+        .map(|code| Float8::E4M3FN.decode(code) as f32)
+        .collect();
+    inputs_f32.extend_from_slice(&[
+        500.0,
+        -500.0,
+        f32::INFINITY,
+        f32::NEG_INFINITY,
+        f32::NAN,
+        0.0009765625, // exact 2^-10 halfway to smallest subnormal -> ties to 0
+        0.0009766,    // slightly above 2^-10 -> rounds to 0x01
+        464.0,        // saturates to 448.0 (0x7e)
+    ]);
+    while inputs_f32.len() % 16 != 0 {
+        inputs_f32.push(0.0);
+    }
+    let n = inputs_f32.len();
+    let mut cast_graph = ir();
+    cast_graph.opset_imports.insert("".into(), 23);
+    let x_id = cast_graph.create_value(DataType::Float32, static_shape([1, n]));
+    let f8_id = cast_graph.create_value(DataType::Float8E4M3FN, static_shape([1, n]));
+    let y_id = cast_graph.create_value(DataType::Float32, static_shape([1, n]));
+    cast_graph.add_input(x_id);
+    cast_graph.add_output(f8_id);
+    cast_graph.add_output(y_id);
+    let mut c_pack = Node::new(NodeId(0), "Cast", vec![Some(x_id)], vec![f8_id]);
+    c_pack
+        .attributes
+        .insert("to".into(), Attribute::Int(DataType::Float8E4M3FN as i64));
+    cast_graph.insert_node(c_pack);
+    let mut c_unpack = Node::new(NodeId(1), "Cast", vec![Some(f8_id)], vec![y_id]);
+    c_unpack
+        .attributes
+        .insert("to".into(), Attribute::Int(DataType::Float32 as i64));
+    cast_graph.insert_node(c_unpack);
+
+    let path = std::env::var_os(crate::BACKEND_PATH).unwrap();
+    let backend = crate::Backend::load(std::path::Path::new(&path))?;
+    let cast_kernel = crate::drift::graph::prepare(backend.primitive_api.clone(), &cast_graph)?;
+    let cpu = DeviceId::cpu();
+    let mut got_f8 = vec![0u8; n];
+    let mut got_f32 = vec![0.0f32; n];
+    cast_kernel.execute(
+        &[TensorView::new(
+            DevicePtr(inputs_f32.as_ptr().cast()),
+            DataType::Float32,
+            &[1, n],
+            &[n as i64, 1],
+            cpu,
+        )],
+        &mut [
+            TensorMut::new(
+                DevicePtrMut(got_f8.as_mut_ptr().cast()),
+                DataType::Float8E4M3FN,
+                &[1, n],
+                &[n as i64, 1],
+                cpu,
+            ),
+            TensorMut::new(
+                DevicePtrMut(got_f32.as_mut_ptr().cast()),
+                DataType::Float32,
+                &[1, n],
+                &[n as i64, 1],
+                cpu,
+            ),
+        ],
+    )?;
+    for (idx, &v) in inputs_f32.iter().enumerate() {
+        let exp_code = Float8::E4M3FN.encode(v as f64, opts);
+        let exp_f32 = Float8::E4M3FN.decode(exp_code) as f32;
+        if exp_f32.is_nan() {
+            assert_eq!(got_f8[idx] & 0x7f, 0x7f, "NaN code mismatch at {idx}");
+            assert!(got_f32[idx].is_nan(), "NaN unpack mismatch at {idx}");
+        } else {
+            assert_eq!(
+                got_f8[idx], exp_code,
+                "FP8 pack mismatch at {idx} (input={v}): got=0x{:02x} exp=0x{:02x}",
+                got_f8[idx], exp_code
+            );
+            assert_eq!(
+                got_f32[idx].to_bits(),
+                exp_f32.to_bits(),
+                "FP8 unpack mismatch at {idx} (code=0x{exp_code:02x}): got={} exp={}",
+                got_f32[idx],
+                exp_f32
+            );
+        }
+    }
+
+    // 2. PackedF8E4M3 Metal 4 FlashAttention-2 prefill (queries=20, keys=64, depth=64).
+    let (heads, kv_heads, queries, keys, depth) = (4usize, 2usize, 20usize, 64usize, 64usize);
+    let scale = 1.0f32 / (depth as f32).sqrt();
+    let mut graph = ir();
+    graph.opset_imports.insert("".into(), 23);
+    let q_id = graph.create_value(DataType::Float32, static_shape([1, heads, queries, depth]));
+    let k_f8 = graph.create_value(
+        DataType::Float8E4M3FN,
+        static_shape([1, kv_heads, keys, depth]),
+    );
+    let v_f8 = graph.create_value(
+        DataType::Float8E4M3FN,
+        static_shape([1, kv_heads, keys, depth]),
+    );
+    let mask_i64 = graph.create_value(DataType::Int64, static_shape([1, 1, queries, keys]));
+    let zero_i64 = graph.create_value(DataType::Int64, static_shape([]));
+    let mask_bool = graph.create_value(DataType::Bool, static_shape([1, 1, queries, keys]));
+    let k_f32 = graph.create_value(DataType::Float32, static_shape([1, kv_heads, keys, depth]));
+    let v_f32 = graph.create_value(DataType::Float32, static_shape([1, kv_heads, keys, depth]));
+    let out_id = graph.create_value(DataType::Float32, static_shape([1, heads, queries, depth]));
+    graph.initializers.insert(
+        zero_i64,
+        WeightRef::Inline(
+            TensorData::from_raw(DataType::Int64, vec![], 0i64.to_le_bytes().to_vec()).into(),
+        ),
+    );
+    graph.add_input(q_id);
+    graph.add_input(k_f8);
+    graph.add_input(v_f8);
+    graph.add_input(mask_i64);
+    graph.add_output(out_id);
+    graph.insert_node(Node::new(
+        NodeId(0),
+        "Greater",
+        vec![Some(mask_i64), Some(zero_i64)],
+        vec![mask_bool],
+    ));
+    let mut ck = Node::new(NodeId(1), "Cast", vec![Some(k_f8)], vec![k_f32]);
+    ck.attributes
+        .insert("to".into(), Attribute::Int(DataType::Float32 as i64));
+    graph.insert_node(ck);
+    let mut cv = Node::new(NodeId(2), "Cast", vec![Some(v_f8)], vec![v_f32]);
+    cv.attributes
+        .insert("to".into(), Attribute::Int(DataType::Float32 as i64));
+    graph.insert_node(cv);
+    let mut attn = Node::new(
+        NodeId(3),
+        "Attention",
+        vec![Some(q_id), Some(k_f32), Some(v_f32), Some(mask_bool)],
+        vec![out_id],
+    );
+    attn.attributes
+        .insert("scale".into(), Attribute::Float(scale));
+    graph.insert_node(attn);
+
+    let kernel = crate::drift::graph::prepare(backend.primitive_api.clone(), &graph)?;
+    let vq: Vec<f32> = (0..heads * queries * depth)
+        .map(|i| (((i * 19 + 5) % 23) as f32 - 11.0) * 0.08)
+        .collect();
+    let vk: Vec<u8> = (0..kv_heads * keys * depth)
+        .map(|i| Float8::E4M3FN.encode((((i * 13 + 7) % 19) as f64 - 9.0) * 0.07, opts))
+        .collect();
+    let vv: Vec<u8> = (0..kv_heads * keys * depth)
+        .map(|i| Float8::E4M3FN.encode((((i * 17 + 3) % 21) as f64 - 10.0) * 0.06, opts))
+        .collect();
+    let vmask: Vec<i64> = (0..queries * keys)
+        .map(|idx| i64::from((idx % keys) <= (idx / keys)))
+        .collect();
+    let mut actual = vec![0.0_f32; heads * queries * depth];
+    kernel.execute(
+        &[
+            TensorView::new(
+                DevicePtr(vq.as_ptr().cast()),
+                DataType::Float32,
+                &[1, heads, queries, depth],
+                &[
+                    (heads * queries * depth) as i64,
+                    (queries * depth) as i64,
+                    depth as i64,
+                    1,
+                ],
+                cpu,
+            ),
+            TensorView::new(
+                DevicePtr(vk.as_ptr().cast()),
+                DataType::Float8E4M3FN,
+                &[1, kv_heads, keys, depth],
+                &[
+                    (kv_heads * keys * depth) as i64,
+                    (keys * depth) as i64,
+                    depth as i64,
+                    1,
+                ],
+                cpu,
+            ),
+            TensorView::new(
+                DevicePtr(vv.as_ptr().cast()),
+                DataType::Float8E4M3FN,
+                &[1, kv_heads, keys, depth],
+                &[
+                    (kv_heads * keys * depth) as i64,
+                    (keys * depth) as i64,
+                    depth as i64,
+                    1,
+                ],
+                cpu,
+            ),
+            TensorView::new(
+                DevicePtr(vmask.as_ptr().cast()),
+                DataType::Int64,
+                &[1, 1, queries, keys],
+                &[
+                    (queries * keys) as i64,
+                    (queries * keys) as i64,
+                    keys as i64,
+                    1,
+                ],
+                cpu,
+            ),
+        ],
+        &mut [TensorMut::new(
+            DevicePtrMut(actual.as_mut_ptr().cast()),
+            DataType::Float32,
+            &[1, heads, queries, depth],
+            &[
+                (heads * queries * depth) as i64,
+                (queries * depth) as i64,
+                depth as i64,
+                1,
+            ],
+            cpu,
+        )],
+    )?;
+    let mut expected = vec![0.0f32; heads * queries * depth];
+    for h in 0..heads {
+        let kh = (h * kv_heads) / heads;
+        for q in 0..queries {
+            let mut scores = vec![f32::NEG_INFINITY; keys];
+            let mut max_s = f32::NEG_INFINITY;
+            for k in 0..keys {
+                if vmask[q * keys + k] == 0 {
+                    continue;
+                }
+                let mut dot = 0.0f32;
+                for d in 0..depth {
+                    let qv = vq[(h * queries + q) * depth + d];
+                    let kv = Float8::E4M3FN.decode(vk[(kh * keys + k) * depth + d]) as f32;
+                    dot += qv * kv;
+                }
+                let s = dot * scale;
+                scores[k] = s;
+                max_s = max_s.max(s);
+            }
+            let mut sum = 0.0f32;
+            for s in &mut scores {
+                if s.is_finite() {
+                    *s = (*s - max_s).exp();
+                    sum += *s;
+                } else {
+                    *s = 0.0;
+                }
+            }
+            for d in 0..depth {
+                let mut acc = 0.0f32;
+                for (k, &w) in scores.iter().enumerate() {
+                    if w > 0.0 {
+                        let vv_f = Float8::E4M3FN.decode(vv[(kh * keys + k) * depth + d]) as f32;
+                        acc += (w / sum) * vv_f;
+                    }
+                }
+                expected[(h * queries + q) * depth + d] = acc;
+            }
+        }
+    }
+    let tensor_ops = device.supports_tensor_ops()?;
+    let tol = if tensor_ops { 2e-3 } else { 1e-4 };
+    let max_diff = actual
+        .iter()
+        .zip(&expected)
+        .map(|(a, b)| (a - b).abs())
+        .fold(0.0f32, f32::max);
+    assert!(
+        max_diff < tol,
+        "PackedF8E4M3 prefill Attention mismatch: max_diff={max_diff} (tol={tol}, tensor_ops={tensor_ops})"
     );
     Ok(())
 }

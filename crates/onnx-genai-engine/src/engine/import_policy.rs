@@ -7,6 +7,7 @@ pub enum ImportedKvStorage {
     Float32,
     Float16,
     Bfloat16,
+    Float8E4M3Fn,
 }
 /// Bare GGUF in-memory construction limits. These bound major scratch and logical
 /// third-party constructor inputs; they do not claim aggregate Host/RSS coverage.

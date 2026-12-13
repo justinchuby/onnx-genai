@@ -792,12 +792,13 @@ impl PreparedImport {
             .is_some_and(crate::tokenization::has_byte_decoder);
         ensure!(
             config.kv_cache_dtype == KvDType::F32,
-            "bare GGUF import requires the F32 logical paged KV codec; select kv_cache_dtype=F32 and use gguf_import.kv_storage for explicit F32/F16/BF16 graph storage"
+            "bare GGUF import requires the F32 logical paged KV codec; select kv_cache_dtype=F32 and use gguf_import.kv_storage for explicit F32/F16/BF16/FP8 graph storage"
         );
         let dtype = match policy.kv_storage {
             super::ImportedKvStorage::Float32 => onnx_runtime_ir::DataType::Float32,
             super::ImportedKvStorage::Float16 => onnx_runtime_ir::DataType::Float16,
             super::ImportedKvStorage::Bfloat16 => onnx_runtime_ir::DataType::BFloat16,
+            super::ImportedKvStorage::Float8E4M3Fn => onnx_runtime_ir::DataType::Float8E4M3FN,
         };
         checkpoint(ModelLoadPhase::BuildGraph)?;
         let sequence_source = if config.mmproj.is_some() {

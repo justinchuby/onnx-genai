@@ -130,7 +130,10 @@ fn parse_kv_storage(value: &str) -> anyhow::Result<ImportedKvStorage> {
         "float32" => Ok(ImportedKvStorage::Float32),
         "float16" => Ok(ImportedKvStorage::Float16),
         "bfloat16" => Ok(ImportedKvStorage::Bfloat16),
-        _ => anyhow::bail!("invalid GGUF K/V storage {value:?}; use float32, float16, or bfloat16"),
+        "float8e4m3fn" | "fp8" | "f8" => Ok(ImportedKvStorage::Float8E4M3Fn),
+        _ => anyhow::bail!(
+            "invalid GGUF K/V storage {value:?}; use float32, float16, bfloat16, or float8e4m3fn (fp8)"
+        ),
     }
 }
 
@@ -398,6 +401,7 @@ fn main() -> anyhow::Result<()> {
         ImportedKvStorage::Float32 => "float32",
         ImportedKvStorage::Float16 => "float16",
         ImportedKvStorage::Bfloat16 => "bfloat16",
+        ImportedKvStorage::Float8E4M3Fn => "float8e4m3fn",
     };
     let load_begin = std::time::Instant::now();
     let mut engine = Engine::from_dir(std::path::Path::new(&args[0]), config).context(

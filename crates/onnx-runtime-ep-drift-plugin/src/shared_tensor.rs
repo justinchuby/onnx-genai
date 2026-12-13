@@ -269,6 +269,7 @@ fn shared_element_size(dtype: i32) -> Option<usize> {
     match dtype {
         dtype if dtype == DataType::Float32.to_onnx() => Some(size_of::<f32>()),
         dtype if dtype == DataType::Float16.to_onnx() => Some(size_of::<u16>()),
+        dtype if dtype == DataType::Float8E4M3FN.to_onnx() => Some(size_of::<u8>()),
         _ => None,
     }
 }
