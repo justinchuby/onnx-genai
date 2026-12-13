@@ -8960,3 +8960,128 @@ fn metal_v5_swish_followed_by_mul_compiles_and_matches() -> anyhow::Result<()> {
     );
     Ok(())
 }
+
+#[test]
+#[ignore = "requires the primitive Drift Metal backend"]
+fn metal_v5_split_k_flash_decode_matches_reference() -> anyhow::Result<()> {
+    use onnx_runtime_ir::{Attribute, DataType, Node, NodeId, static_shape};
+
+    let device = metal_device()?;
+    let (heads, kv_heads, keys, dim) = (4usize, 2usize, 512usize, 64usize);
+    let mut graph = ir();
+    graph.opset_imports.insert(String::new(), 23);
+    let q = graph.create_value(DataType::Float32, static_shape([1, heads, 1, dim]));
+    let k = graph.create_value(DataType::Float32, static_shape([1, kv_heads, keys, dim]));
+    let v = graph.create_value(DataType::Float32, static_shape([1, kv_heads, keys, dim]));
+    let mask_f32 = graph.create_value(DataType::Float32, static_shape([1, 1, 1, keys]));
+    let zero = graph.create_value(DataType::Float32, static_shape([1]));
+    graph.set_initializer(
+        zero,
+        onnx_runtime_ir::WeightRef::Inline(
+            onnx_runtime_ir::TensorData::from_raw(
+                DataType::Float32,
+                vec![1],
+                0.0f32.to_le_bytes().to_vec(),
+            )
+            .into(),
+        ),
+    );
+    let mask = graph.create_value(DataType::Bool, static_shape([1, 1, 1, keys]));
+    let out = graph.create_value(DataType::Float32, static_shape([1, heads, 1, dim]));
+    for id in [q, k, v, mask_f32] {
+        graph.add_input(id);
+    }
+    graph.insert_node(Node::new(
+        NodeId(0),
+        "Greater",
+        vec![Some(mask_f32), Some(zero)],
+        vec![mask],
+    ));
+    let node = Node::new(
+        NodeId(1),
+        "Attention",
+        vec![Some(q), Some(k), Some(v), Some(mask)],
+        vec![out],
+    );
+    graph.insert_node(node);
+    graph.add_output(out);
+
+    let executable = crate::drift::graph::compile(&device, &graph)?;
+    let scale = 1.0f32 / (dim as f32).sqrt();
+    let vq: Vec<f32> = (0..heads * dim)
+        .map(|i| ((i * 7 % 23) as f32 - 11.0) * 0.1)
+        .collect();
+    let vk: Vec<f32> = (0..kv_heads * keys * dim)
+        .map(|i| ((i * 11 % 29) as f32 - 14.0) * 0.08)
+        .collect();
+    let vv: Vec<f32> = (0..kv_heads * keys * dim)
+        .map(|i| ((i * 5 % 19) as f32 - 9.0) * 0.12)
+        .collect();
+    // Sparse mask touching multiple splits with gaps (empty 16-token tiles).
+    let mask_bools: Vec<bool> = (0..keys)
+        .map(|t| (t < 37) || (160..210).contains(&t) || (410..465).contains(&t))
+        .collect();
+    let mask_words: Vec<f32> = mask_bools
+        .iter()
+        .map(|&b| if b { 1.0 } else { 0.0 })
+        .collect();
+
+    let mut expected = vec![0.0f32; heads * dim];
+    let group = heads / kv_heads;
+    for h in 0..heads {
+        let kh = h / group;
+        let q_row = &vq[h * dim..(h + 1) * dim];
+        let mut scores = vec![f32::NEG_INFINITY; keys];
+        let mut max_s = f32::NEG_INFINITY;
+        for t in 0..keys {
+            if !mask_bools[t] {
+                continue;
+            }
+            let k_row = &vk[(kh * keys + t) * dim..(kh * keys + t + 1) * dim];
+            let s: f32 = q_row.iter().zip(k_row).map(|(&a, &b)| a * b).sum::<f32>() * scale;
+            scores[t] = s;
+            if s > max_s {
+                max_s = s;
+            }
+        }
+        let mut denom = 0.0f32;
+        let mut probs = vec![0.0f32; keys];
+        for t in 0..keys {
+            if mask_bools[t] {
+                let p = (scores[t] - max_s).exp();
+                probs[t] = p;
+                denom += p;
+            }
+        }
+        for d in 0..dim {
+            let mut acc = 0.0f32;
+            for t in 0..keys {
+                if probs[t] != 0.0 {
+                    acc += (probs[t] / denom) * vv[(kh * keys + t) * dim + d];
+                }
+            }
+            expected[h * dim + d] = acc;
+        }
+    }
+
+    let bq = shared(&device, &vq)?;
+    let bk = shared(&device, &vk)?;
+    let bv = shared(&device, &vv)?;
+    let bm = shared(&device, &mask_words)?;
+    let mut bo = device.allocate(heads * dim * 4, true)?;
+    device.execute(&[Dispatch {
+        executable: &executable,
+        inputs: &[
+            bq.span(0..vq.len() * 4)?,
+            bk.span(0..vk.len() * 4)?,
+            bv.span(0..vv.len() * 4)?,
+            bm.span(0..mask_words.len() * 4)?,
+        ],
+        outputs: &[bo.span(0..heads * dim * 4)?],
+    }])?;
+    assert!(
+        max_abs_difference(bo.host_bytes()?, &expected) < 1e-4,
+        "Split-K FlashDecoding output mismatch"
+    );
+    Ok(())
+}
