@@ -9385,3 +9385,261 @@ fn metal_v5_topk_rolling_large_channels_matches_reference() -> anyhow::Result<()
     }
     Ok(())
 }
+
+#[test]
+#[ignore = "requires a built Drift v5 Metal backend"]
+fn metal_v5_q4k_grouped_prefill_matches_single_token_decode() -> anyhow::Result<()> {
+    use onnx_runtime_ir::{
+        Attribute, DataType, Node, NodeId, RUNTIME_DOMAIN, dequantize_packed::Format,
+        quantized_grouped::PACKED_EXPERT_MLP_OP, static_shape,
+    };
+
+    let _ = metal_device()?;
+    let (tokens, groups, selections, k, inter, width) =
+        (40usize, 8usize, 2usize, 256usize, 256usize, 64usize);
+
+    let make_q4k_bank = |n_experts: usize, rows: usize, cols: usize, seed: usize| {
+        let blocks_per_row = cols / 256;
+        let mut out = vec![0_u8; n_experts * rows * blocks_per_row * 144];
+        for (i, blk) in out.chunks_exact_mut(144).enumerate() {
+            let d = 0.05 * (1.0 + ((i + seed) % 5) as f32 * 0.2);
+            let dm = 0.025 * (1.0 + ((i + seed) % 3) as f32 * 0.3);
+            blk[0..2].copy_from_slice(&half::f16::from_f32(d).to_bits().to_le_bytes());
+            blk[2..4].copy_from_slice(&half::f16::from_f32(dm).to_bits().to_le_bytes());
+            for (j, slot) in blk[4..16].iter_mut().enumerate() {
+                *slot = ((i * 7 + (j + 3) * 5 + seed) % 41) as u8;
+            }
+            for (j, slot) in blk[16..144].iter_mut().enumerate() {
+                *slot = (((i * 11 + (j + 13) * 9 + seed) % 251) & 0xff) as u8;
+            }
+        }
+        out
+    };
+    let p_gate = make_q4k_bank(groups, inter, k, 1);
+    let p_up = make_q4k_bank(groups, inter, k, 2);
+    let p_down = make_q4k_bank(groups, width, inter, 3);
+
+    let build_graph = |n_tok: usize| {
+        let mut g = ir();
+        g.opset_imports.insert(String::new(), 29);
+        g.opset_imports.insert(RUNTIME_DOMAIN.into(), 1);
+        let x = g.create_value(DataType::Float32, static_shape([n_tok, k]));
+        let w_gate = g.create_value(DataType::Uint8, static_shape([p_gate.len()]));
+        let w_up = g.create_value(DataType::Uint8, static_shape([p_up.len()]));
+        let w_down = g.create_value(DataType::Uint8, static_shape([p_down.len()]));
+        let routes = g.create_value(DataType::Int64, static_shape([n_tok, selections]));
+        let coeffs = g.create_value(DataType::Float32, static_shape([n_tok, selections]));
+        let y = g.create_value(DataType::Float32, static_shape([n_tok, width]));
+        for id in [x, w_gate, routes, w_up, w_down, coeffs] {
+            g.add_input(id);
+        }
+        g.add_output(y);
+        let mut mlp = Node::new(
+            NodeId(0),
+            PACKED_EXPERT_MLP_OP,
+            vec![
+                Some(x),
+                Some(w_gate),
+                Some(routes),
+                Some(w_up),
+                Some(w_down),
+                Some(coeffs),
+            ],
+            vec![y],
+        );
+        mlp.domain = RUNTIME_DOMAIN.into();
+        mlp.version = Some(1);
+        mlp.attributes.insert(
+            "format".into(),
+            Attribute::String(Format::Q4K.name().into()),
+        );
+        mlp.attributes.insert(
+            "shape".into(),
+            Attribute::Ints(vec![groups as i64, inter as i64, k as i64]),
+        );
+        mlp.attributes.insert(
+            "up_format".into(),
+            Attribute::String(Format::Q4K.name().into()),
+        );
+        mlp.attributes.insert(
+            "down_format".into(),
+            Attribute::String(Format::Q4K.name().into()),
+        );
+        mlp.attributes.insert(
+            "down_shape".into(),
+            Attribute::Ints(vec![groups as i64, width as i64, inter as i64]),
+        );
+        mlp.attributes.insert(
+            "mixture_selections".into(),
+            Attribute::Int(selections as i64),
+        );
+        g.insert_node(mlp);
+        g
+    };
+
+    let path = std::env::var_os(crate::BACKEND_PATH).unwrap();
+    let backend = crate::Backend::load(std::path::Path::new(&path))?;
+    let kernel_batched =
+        crate::drift::graph::prepare(backend.primitive_api.clone(), &build_graph(tokens))?;
+    let kernel_single =
+        crate::drift::graph::prepare(backend.primitive_api.clone(), &build_graph(1))?;
+
+    let vx: Vec<f32> = (0..tokens * k)
+        .map(|i| (((i * 19 + 5) % 23) as f32 - 11.0) * 0.05)
+        .collect();
+    // Route tokens with intentional hot experts (>32 hits on expert 0 -> multi-tile!)
+    // and empty experts (0 hits on expert 7).
+    let mut vroutes = Vec::with_capacity(tokens * selections);
+    let mut vcoeffs = Vec::with_capacity(tokens * selections);
+    for t in 0..tokens {
+        let e0 = if t < 35 { 0i64 } else { ((t % 6) + 1) as i64 };
+        let e1 = ((t % 6) + 1) as i64;
+        vroutes.push(e0);
+        vroutes.push(e1);
+        let c0 = 0.6 + (t % 5) as f32 * 0.05;
+        vcoeffs.push(c0);
+        vcoeffs.push(1.0 - c0);
+    }
+
+    use onnx_runtime_ep_api::{DevicePtr, DevicePtrMut, TensorMut, TensorView};
+    use onnx_runtime_ir::DeviceId;
+    let cpu = DeviceId::cpu();
+    let s_pg = [p_gate.len()];
+    let s_pu = [p_up.len()];
+    let s_pd = [p_down.len()];
+    let mut actual = vec![0.0_f32; tokens * width];
+    kernel_batched.execute(
+        &[
+            TensorView::new(
+                DevicePtr(vx.as_ptr().cast()),
+                DataType::Float32,
+                &[tokens, k],
+                &[k as i64, 1],
+                cpu,
+            ),
+            TensorView::new(
+                DevicePtr(p_gate.as_ptr().cast()),
+                DataType::Uint8,
+                &s_pg,
+                &[1],
+                cpu,
+            ),
+            TensorView::new(
+                DevicePtr(vroutes.as_ptr().cast()),
+                DataType::Int64,
+                &[tokens, selections],
+                &[selections as i64, 1],
+                cpu,
+            ),
+            TensorView::new(
+                DevicePtr(p_up.as_ptr().cast()),
+                DataType::Uint8,
+                &s_pu,
+                &[1],
+                cpu,
+            ),
+            TensorView::new(
+                DevicePtr(p_down.as_ptr().cast()),
+                DataType::Uint8,
+                &s_pd,
+                &[1],
+                cpu,
+            ),
+            TensorView::new(
+                DevicePtr(vcoeffs.as_ptr().cast()),
+                DataType::Float32,
+                &[tokens, selections],
+                &[selections as i64, 1],
+                cpu,
+            ),
+        ],
+        &mut [TensorMut::new(
+            DevicePtrMut(actual.as_mut_ptr().cast()),
+            DataType::Float32,
+            &[tokens, width],
+            &[width as i64, 1],
+            cpu,
+        )],
+    )?;
+
+    // Compare every token against single-token decode path.
+    let mut expected = vec![0.0_f32; tokens * width];
+    for t in 0..tokens {
+        kernel_single.execute(
+            &[
+                TensorView::new(
+                    DevicePtr(vx[t * k..].as_ptr().cast()),
+                    DataType::Float32,
+                    &[1, k],
+                    &[k as i64, 1],
+                    cpu,
+                ),
+                TensorView::new(
+                    DevicePtr(p_gate.as_ptr().cast()),
+                    DataType::Uint8,
+                    &s_pg,
+                    &[1],
+                    cpu,
+                ),
+                TensorView::new(
+                    DevicePtr(vroutes[t * selections..].as_ptr().cast()),
+                    DataType::Int64,
+                    &[1, selections],
+                    &[selections as i64, 1],
+                    cpu,
+                ),
+                TensorView::new(
+                    DevicePtr(p_up.as_ptr().cast()),
+                    DataType::Uint8,
+                    &s_pu,
+                    &[1],
+                    cpu,
+                ),
+                TensorView::new(
+                    DevicePtr(p_down.as_ptr().cast()),
+                    DataType::Uint8,
+                    &s_pd,
+                    &[1],
+                    cpu,
+                ),
+                TensorView::new(
+                    DevicePtr(vcoeffs[t * selections..].as_ptr().cast()),
+                    DataType::Float32,
+                    &[1, selections],
+                    &[selections as i64, 1],
+                    cpu,
+                ),
+            ],
+            &mut [TensorMut::new(
+                DevicePtrMut(expected[t * width..].as_mut_ptr().cast()),
+                DataType::Float32,
+                &[1, width],
+                &[width as i64, 1],
+                cpu,
+            )],
+        )?;
+    }
+    let mut max_rel = 0.0_f32;
+    let mut worst = (0usize, 0usize, 0.0_f32, 0.0_f32);
+    for t in 0..tokens {
+        for j in 0..width {
+            let a = actual[t * width + j];
+            let b = expected[t * width + j];
+            let rel = (a - b).abs() / (1.0 + b.abs());
+            if rel > max_rel {
+                max_rel = rel;
+                worst = (t, j, a, b);
+            }
+        }
+    }
+    assert!(
+        max_rel < 1e-5,
+        "Grouped Q4_K MoE prefill mismatch vs single-token decode: max_rel={max_rel} at tok={} col={} got={} exp={} (routes={:?})",
+        worst.0,
+        worst.1,
+        worst.2,
+        worst.3,
+        &vroutes[worst.0 * selections..(worst.0 + 1) * selections],
+    );
+    Ok(())
+}
