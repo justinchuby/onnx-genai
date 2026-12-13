@@ -452,11 +452,74 @@ impl Executor {
     /// still be resident. Measured cost of the conservative choice on the
     /// vision encoder is 36 MiB out of ~12 GB reclaimed, which does not buy an
     /// aliasing analysis that has to be right across runs.
+    fn try_release_dead_buffer(&mut self, vid: ValueId, external: &ExternalBindings<'_>) {
+        if external.inputs.contains_key(&vid)
+            || external.outputs.contains_key(&vid)
+            || self.graph_output_set.contains(&vid)
+            || self.shared_buffers.contains_key(&vid)
+            || self.seq_elem_values.contains_key(&vid)
+        {
+            return;
+        }
+        // Only free values produced by a node in this graph (never graph inputs
+        // or initializers), and never free outputs of a memoized `If`.
+        let Some(producer) = self.graph.try_value(vid).and_then(|value| value.producer) else {
+            return;
+        };
+        if self.if_last_predicate.contains_key(&producer) {
+            return;
+        }
+        if self.buffers.get(&vid).is_some_and(|b| b.is_borrowed()) {
+            return;
+        }
+        if let Some(buffer) = self.buffers.remove(&vid) {
+            self.buffer_shapes.remove(&vid);
+            let _ = self.ep.deallocate(buffer);
+        }
+    }
+
     fn release_dead_values(&mut self, pi: usize, external: &ExternalBindings<'_>) {
-        if !self.release_dead_values_enabled {
+        if !self.release_dead_values_enabled && !self.streaming_transient_run {
             return;
         }
         let dead = std::mem::take(&mut self.plan[pi].dead_after);
+        if self.streaming_transient_run {
+            for &vid in &dead {
+                self.string_values.remove(&vid);
+                if let Some(view) = self.views.remove(&vid) {
+                    let root = view.source;
+                    let remaining =
+                        if let Some(count) = self.streaming_view_refcounts.get_mut(&root) {
+                            *count = count.saturating_sub(1);
+                            *count
+                        } else {
+                            0
+                        };
+                    if remaining == 0 {
+                        self.streaming_view_refcounts.remove(&root);
+                        self.pinned.remove(&root);
+                        if self.streaming_dead_view_roots.remove(&root) {
+                            self.try_release_dead_buffer(root, external);
+                        }
+                    }
+                    continue;
+                }
+                if self
+                    .streaming_view_refcounts
+                    .get(&vid)
+                    .copied()
+                    .unwrap_or(0)
+                    > 0
+                {
+                    self.streaming_dead_view_roots.insert(vid);
+                    continue;
+                }
+                self.pinned.remove(&vid);
+                self.try_release_dead_buffer(vid, external);
+            }
+            self.plan[pi].dead_after = dead;
+            return;
+        }
         for &vid in &dead {
             self.string_values.remove(&vid);
             if external.inputs.contains_key(&vid)
@@ -468,28 +531,7 @@ impl Executor {
             {
                 continue;
             }
-            // A memoized loop-invariant `If` skips its branch on later runs and
-            // serves the outputs straight from the buffers the first run left
-            // resident (see `exec_if`), and the memo outlives an eager run.
-            // Freeing one of those outputs turns the next skip into a missing
-            // buffer. `try_move_host_output` declines for the same reason.
-            if let Some(producer) = self.graph.try_value(vid).and_then(|value| value.producer)
-                && self.if_last_predicate.contains_key(&producer)
-            {
-                continue;
-            }
-            // A borrowed buffer aliases memory this session does not own.
-            if self.buffers.get(&vid).is_some_and(|b| b.is_borrowed()) {
-                continue;
-            }
-            // `DeviceBuffer` is a bare handle with no `Drop`: dropping it
-            // strands the allocation, so the owning EP has to free it.
-            if let Some(buffer) = self.buffers.remove(&vid) {
-                // The reuse fast path treats a surviving shape entry as proof
-                // the allocation is still there, so it has to go with it.
-                self.buffer_shapes.remove(&vid);
-                let _ = self.ep.deallocate(buffer);
-            }
+            self.try_release_dead_buffer(vid, external);
         }
         self.plan[pi].dead_after = dead;
     }
@@ -841,6 +883,8 @@ impl Executor {
             shared_buffers: &mut self.shared_buffers,
             views_meta: &mut self.views,
             pinned: &mut self.pinned,
+            streaming_transient_run: self.streaming_transient_run,
+            streaming_view_refcounts: &mut self.streaming_view_refcounts,
             capture_deferred_frees: &mut self.capture_deferred_frees,
             capturing: matches!(capture, OpCaptureTrace::Captured),
             persistent_workspace: &mut workspace_owners.persistent,
@@ -2256,6 +2300,8 @@ struct KernelDispatchContext<'a> {
     shared_buffers: &'a mut FastMap<ValueId, Arc<TensorBackingOwner>>,
     views_meta: &'a mut FastMap<ValueId, ValueView>,
     pinned: &'a mut FastSet<ValueId>,
+    streaming_transient_run: bool,
+    streaming_view_refcounts: &'a mut FastMap<ValueId, usize>,
     /// Stale view-owner buffers parked here instead of freed while a captured
     /// segment is being recorded (freeing synchronizes, which stream capture
     /// forbids). Flushed by the caller once capture closes. See
@@ -2368,11 +2414,18 @@ impl KernelDispatchContext<'_> {
                 ovid.0
             );
             if let Some(existing) = self.views_meta.get_mut(&ovid) {
+                let prev_root = existing.source;
                 existing.source = root;
                 existing.shape.clear();
                 existing.shape.extend_from_slice(&spec.shape);
                 existing.strides = spec.strides;
                 existing.byte_offset = spec.byte_offset;
+                if self.streaming_transient_run && prev_root != root {
+                    if let Some(count) = self.streaming_view_refcounts.get_mut(&prev_root) {
+                        *count = count.saturating_sub(1);
+                    }
+                    *self.streaming_view_refcounts.entry(root).or_insert(0) += 1;
+                }
             } else {
                 if let Some(old) = self.buffers.remove(&ovid) {
                     // Freeing synchronizes the copy stream (pooled unmap), which is
@@ -2398,6 +2451,9 @@ impl KernelDispatchContext<'_> {
                         byte_offset: spec.byte_offset,
                     },
                 );
+                if self.streaming_transient_run {
+                    *self.streaming_view_refcounts.entry(root).or_insert(0) += 1;
+                }
             }
             self.pinned.insert(root);
             if let Some(entry) = resolved.get_mut(&ovid) {
