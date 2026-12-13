@@ -580,7 +580,10 @@ impl NativeComponentSet {
 
     fn require_component_host_arena(&self, component: &str) -> anyhow::Result<()> {
         anyhow::ensure!(
-            !matches!(self.reload.device, NativeDecodeDevice::TrustedDevicePlugin(_)),
+            !matches!(
+                self.reload.device,
+                NativeDecodeDevice::TrustedDevicePlugin(_)
+            ),
             "trusted Device component '{component}' cannot use private Host arenas; select a Host plugin or reusable workflow storage"
         );
         Ok(())
@@ -1340,9 +1343,11 @@ fn load_native_component(
             );
         }
         NativeDecodeDevice::TrustedDevicePlugin(plugin) => {
-            let ep = plugin.execution_provider(Arc::clone(&cpu)).with_context(|| {
-                format!("initialize the trusted Device plugin for component '{component}'")
-            })?;
+            let ep = plugin
+                .execution_provider(Arc::clone(&cpu))
+                .with_context(|| {
+                    format!("initialize the trusted Device plugin for component '{component}'")
+                })?;
             builder = builder
                 .device(DevicePreference::Cpu)
                 .execution_provider(Arc::new(ep));

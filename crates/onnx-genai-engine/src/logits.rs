@@ -7169,9 +7169,8 @@ payload: %json {"type":"object","properties":{"n":{"const":1}},"required":["n"],
                     generated_tokens: history,
                     ..Default::default()
                 };
-                let base_logits: Vec<f32> = (0..logits_len)
-                    .map(|i| (i as f32) * 0.25 - 5.0)
-                    .collect();
+                let base_logits: Vec<f32> =
+                    (0..logits_len).map(|i| (i as f32) * 0.25 - 5.0).collect();
 
                 let mut direct_logits = base_logits.clone();
                 let mut prep_direct = direct.prepare(&context, &scope).unwrap();
@@ -7209,11 +7208,8 @@ payload: %json {"type":"object","properties":{"n":{"const":1}},"required":["n"],
         // Standalone ConstraintProcessor must reject mismatched prepared width
         // on the direct-mask path before mutating logits.
         let (standalone, _) = build_pair();
-        let processor = ConstraintProcessor::new(
-            Box::new(standalone),
-            vec![None; logits_len],
-            vec![eos_id],
-        );
+        let processor =
+            ConstraintProcessor::new(Box::new(standalone), vec![None; logits_len], vec![eos_id]);
         let ctx = ProcessorContext::default();
         let mut ws = processor.prepare(logits_len, &ctx, &scope).unwrap();
         let mut wrong_width = vec![1.5f32; logits_len - 1];

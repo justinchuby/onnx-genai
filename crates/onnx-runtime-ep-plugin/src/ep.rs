@@ -555,8 +555,8 @@ fn ep_get_capability_inner(
         }
     };
     let view = onnx_runtime_ir::GraphView::new(ir_graph, &cache);
-    let owns_initializers = exported.governed_initializer_ownership
-        && !reader.constant_initializer_names().is_empty();
+    let owns_initializers =
+        exported.governed_initializer_ownership && !reader.constant_initializer_names().is_empty();
     if owns_initializers
         && !exported.staged_device_partitions
         && reader.ownable_partition_initializers().is_none()

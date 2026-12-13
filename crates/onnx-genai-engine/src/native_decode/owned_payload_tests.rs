@@ -448,7 +448,10 @@ fn cpu_binding_partial_growth_retains_exact_owners_and_retry_does_not_regrow_suc
     // payload cache until trimmed; no active grant remains leaked.
     assert_eq!(memory.retained_bytes(), 2 * payload);
     assert_eq!(books.used(Tier::Host), before + 2 * payload);
-    assert_eq!(manager.process_used(Tier::Host), process_before + 2 * payload);
+    assert_eq!(
+        manager.process_used(Tier::Host),
+        process_before + 2 * payload
+    );
     assert_eq!(memory.trim_idle(u64::MAX)?, 2 * payload);
     assert_eq!(
         books.used(Tier::Host),

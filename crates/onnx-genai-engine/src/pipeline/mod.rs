@@ -1898,11 +1898,12 @@ impl WorkflowRuntime {
         let workflow = directory.spec.workflow;
         #[cfg(feature = "native-backend")]
         if let Some(device @ crate::NativeDecodeDevice::TrustedDevicePlugin(_)) = &native_device {
-            for program in std::iter::once(&workflow)
-                .chain(directory.spec.additional_workflows.values())
+            for program in
+                std::iter::once(&workflow).chain(directory.spec.additional_workflows.values())
             {
                 if !program.state.is_empty()
-                    || program.storage_policy == onnx_genai_metadata::WorkflowStoragePolicy::PrivateHost
+                    || program.storage_policy
+                        == onnx_genai_metadata::WorkflowStoragePolicy::PrivateHost
                 {
                     device.require_retained_state_support()?;
                 }

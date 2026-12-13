@@ -26,21 +26,36 @@ fn explicit_wheel_roots_reach_the_plugin_before_factory_creation() {
         ..Default::default()
     };
     for has_hook in [false, true] {
-        let plugin = dir.join(if has_hook { "configured.so" } else { "plain.so" });
+        let plugin = dir.join(if has_hook {
+            "configured.so"
+        } else {
+            "plain.so"
+        });
         let status = Command::new("cc")
             .args(["-shared", "-fPIC"])
-            .arg(if has_hook { "-DHAS_HOOK=1" } else { "-DHAS_HOOK=0" })
+            .arg(if has_hook {
+                "-DHAS_HOOK=1"
+            } else {
+                "-DHAS_HOOK=0"
+            })
             .arg(&source)
             .arg("-o")
             .arg(&plugin)
             .status()
             .expect("run C compiler for plugin fixture");
         assert!(status.success());
-        let error = |config: &EpConfig| LegacyOrtEp::load(&plugin, config).err().unwrap().to_string();
+        let error = |config: &EpConfig| {
+            LegacyOrtEp::load(&plugin, config)
+                .err()
+                .unwrap()
+                .to_string()
+        };
         if has_hook {
             assert!(error(&config).contains("plugin factory requires ORT API version 0"));
         } else {
-            assert!(error(&EpConfig::default()).contains("CreateEpFactories returned no factories"));
+            assert!(
+                error(&EpConfig::default()).contains("CreateEpFactories returned no factories")
+            );
             assert!(error(&config).contains("require a plugin exporting nxrt_ep_configure_v1"));
         }
     }

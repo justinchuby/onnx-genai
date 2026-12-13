@@ -213,6 +213,7 @@ impl<'a> StoredTensor<'a> {
         }
     }
 
+    #[cfg(target_arch = "x86_64")]
     #[inline]
     fn f16_row(&self, batch: usize, head: usize, seq: usize) -> Option<&[u16]> {
         let Storage::F16(data) = &self.data else {
@@ -280,10 +281,12 @@ impl<'a> Cache<'a> {
         self.past.as_ref().map_or(0, |past| past.shape[2])
     }
 
+    #[cfg(target_arch = "x86_64")]
     pub(crate) fn is_f16(&self) -> bool {
         self.dtype == DataType::Float16
     }
 
+    #[cfg(target_arch = "x86_64")]
     #[inline]
     pub(crate) fn f16_row(&self, batch: usize, head: usize, seq: usize) -> Option<&[u16]> {
         if let Some(past) = &self.past

@@ -4585,7 +4585,11 @@ fn graph_with_gqa_consuming_past(
     graph.opset_imports.insert("com.microsoft".to_string(), 1);
     let batch = graph.intern_symbol("batch");
     let past = graph.intern_symbol("past");
-    let q = graph.create_named_value("q", DataType::Float32, vec![batch.into(), 1.into(), 1.into()]);
+    let q = graph.create_named_value(
+        "q",
+        DataType::Float32,
+        vec![batch.into(), 1.into(), 1.into()],
+    );
     let past_key = graph.create_named_value(
         past_key_name,
         DataType::Float32,
@@ -4599,8 +4603,11 @@ fn graph_with_gqa_consuming_past(
     graph.add_input(q);
     graph.add_input(past_key);
     graph.add_input(past_val);
-    let attn_out =
-        graph.create_named_value("attn_out", DataType::Float32, vec![batch.into(), 1.into(), 1.into()]);
+    let attn_out = graph.create_named_value(
+        "attn_out",
+        DataType::Float32,
+        vec![batch.into(), 1.into(), 1.into()],
+    );
     let present_key = graph.create_named_value(
         present_key_name,
         DataType::Float32,
@@ -4776,10 +4783,8 @@ fn cpu_kv_binding_geometry_admits_half_precision_and_reports_decline_reasons() {
 
 #[test]
 fn cpu_step_input_cache_reuses_mask_and_single_step_buffers() -> anyhow::Result<()> {
-    let mut decoder = NativeDecodeSession::from_session_with_io(
-        tiny_decoder(false),
-        &tiny_decoder_io(),
-    )?;
+    let mut decoder =
+        NativeDecodeSession::from_session_with_io(tiny_decoder(false), &tiny_decoder_io())?;
 
     // First single-token step allocates [1, 1] token, [1, 1] mask.
     let step1 = decoder.prepare_cpu_step_inputs(&[7], 0, 1, &[], true)?;
@@ -4840,11 +4845,7 @@ fn cpu_step_input_cache_reuses_mask_and_single_step_buffers() -> anyhow::Result<
 
     // Length 3 <= capacity 4: reuses the exact same attention_mask backing pointer!
     let step3 = decoder.prepare_cpu_step_inputs(&[13], 2, 3, &[], true)?;
-    let mask3 = &step3
-        .iter()
-        .find(|(n, _)| n == "attention_mask")
-        .unwrap()
-        .1;
+    let mask3 = &step3.iter().find(|(n, _)| n == "attention_mask").unwrap().1;
     assert_eq!(mask3.device_ptr(), mask_ptr_cap4);
     assert_eq!(mask3.shape, vec![1, 3]);
     assert_eq!(mask3.to_vec_i64(), vec![1, 1, 1]);
@@ -4861,11 +4862,7 @@ fn cpu_step_input_cache_reuses_mask_and_single_step_buffers() -> anyhow::Result<
     decoder.reclaim_cpu_step_inputs(step4);
 
     let step5 = decoder.prepare_cpu_step_inputs(&[19], 7, 8, &[], true)?;
-    let mask5 = &step5
-        .iter()
-        .find(|(n, _)| n == "attention_mask")
-        .unwrap()
-        .1;
+    let mask5 = &step5.iter().find(|(n, _)| n == "attention_mask").unwrap().1;
     assert_eq!(mask5.device_ptr(), mask_ptr_cap8);
     assert_eq!(mask5.to_vec_i64(), vec![1; 8]);
     decoder.reclaim_cpu_step_inputs(step5);

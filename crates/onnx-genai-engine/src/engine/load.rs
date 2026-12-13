@@ -924,10 +924,12 @@ impl Engine {
         session_options: SessionOptions,
         session_options_are_programmatic: bool,
         authority_provider: Option<SharedMemoryAuthorityProvider>,
-        #[cfg(feature = "native-backend")]
-        shared_cpu_derived_weights: Option<&onnx_runtime_ep_cpu::CpuMemoryResources>,
-        #[cfg(feature = "native-backend")]
-        shared_decoder_source: Option<crate::native_model_source::NativeModelSource>,
+        #[cfg(feature = "native-backend")] shared_cpu_derived_weights: Option<
+            &onnx_runtime_ep_cpu::CpuMemoryResources,
+        >,
+        #[cfg(feature = "native-backend")] shared_decoder_source: Option<
+            crate::native_model_source::NativeModelSource,
+        >,
     ) -> anyhow::Result<Self> {
         let config = admit_native_only_device_backend(config)?;
         prepared.validate_authority(&config, authority_provider.as_ref())?;
@@ -1101,10 +1103,12 @@ impl Engine {
         mut session_options: SessionOptions,
         session_options_are_programmatic: bool,
         authority_provider: Option<SharedMemoryAuthorityProvider>,
-        #[cfg(feature = "native-backend")]
-        shared_cpu_derived_weights: Option<&onnx_runtime_ep_cpu::CpuMemoryResources>,
-        #[cfg(feature = "native-backend")]
-        shared_decoder_source: Option<crate::native_model_source::NativeModelSource>,
+        #[cfg(feature = "native-backend")] shared_cpu_derived_weights: Option<
+            &onnx_runtime_ep_cpu::CpuMemoryResources,
+        >,
+        #[cfg(feature = "native-backend")] shared_decoder_source: Option<
+            crate::native_model_source::NativeModelSource,
+        >,
     ) -> anyhow::Result<Self> {
         session_options.onnx_load_limits = config.onnx_load_limits;
         let model_directory = prepared.model_directory().clone();

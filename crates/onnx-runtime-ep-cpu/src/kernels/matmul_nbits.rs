@@ -383,12 +383,13 @@ impl SharedNBitsEntry {
         zp: Option<&onnx_runtime_ep_api::ImmutableConstantOwner>,
         g_idx: Option<&onnx_runtime_ep_api::ImmutableConstantOwner>,
     ) -> bool {
-        let opt_match = |a: Option<&onnx_runtime_ep_api::ImmutableConstantOwner>,
-                         b: Option<&onnx_runtime_ep_api::ImmutableConstantOwner>| match (a, b) {
-            (None, None) => true,
-            (Some(a), Some(b)) => a.matches(b),
-            _ => false,
-        };
+        let opt_match =
+            |a: Option<&onnx_runtime_ep_api::ImmutableConstantOwner>,
+             b: Option<&onnx_runtime_ep_api::ImmutableConstantOwner>| match (a, b) {
+                (None, None) => true,
+                (Some(a), Some(b)) => a.matches(b),
+                _ => false,
+            };
         self.packed_owner.matches(packed)
             && self.scales_owner.matches(scales)
             && opt_match(self.zp_owner.as_ref(), zp)
@@ -3227,7 +3228,8 @@ fn lazy_decode_threads() -> Option<usize> {
         return pool.as_ref().map(rayon::ThreadPool::current_num_threads);
     }
     let override_raw = DECODE_THREADS_OVERRIDE.load(Ordering::Acquire);
-    let override_threads = std::num::NonZeroUsize::new(override_raw).map(std::num::NonZeroUsize::get);
+    let override_threads =
+        std::num::NonZeroUsize::new(override_raw).map(std::num::NonZeroUsize::get);
     let env_val = decode_threads_env();
     if override_threads.is_none() && env_val == Some("0") {
         return None;
@@ -12321,9 +12323,7 @@ mod tests {
 
     #[test]
     fn shared_nbits_pack_registry_shares_packs_across_ep_instances_and_releases_on_drop() {
-        use onnx_runtime_ep_api::{
-            ExecutionProvider, ImmutableConstantOwner, KernelConstantInput,
-        };
+        use onnx_runtime_ep_api::{ExecutionProvider, ImmutableConstantOwner, KernelConstantInput};
         use onnx_runtime_ir::{Attribute, DataType, Node, NodeId};
         use onnx_runtime_memory_api::Tier;
         use onnx_runtime_memory_governor::{HolderId, LeaseLedger, LedgerGovernor, MemoryGovernor};
@@ -12341,10 +12341,10 @@ mod tests {
         .expect("primary resources");
         let worker_resources = primary_resources.clone_derived_weight_caches();
 
-        let ep_a = crate::CpuExecutionProvider::with_resources(primary_resources)
-            .expect("primary CPU EP");
-        let ep_b = crate::CpuExecutionProvider::with_resources(worker_resources)
-            .expect("worker CPU EP");
+        let ep_a =
+            crate::CpuExecutionProvider::with_resources(primary_resources).expect("primary CPU EP");
+        let ep_b =
+            crate::CpuExecutionProvider::with_resources(worker_resources).expect("worker CPU EP");
 
         let (k, n, block_size) = (128usize, 32usize, 32usize);
         let blocks = k.div_ceil(block_size);

@@ -476,6 +476,7 @@ impl IntegerRowDot {
                 #[cfg(not(target_arch = "x86_64"))]
                 let has_avx2 = false;
 
+                #[cfg_attr(not(target_arch = "x86_64"), allow(unused_mut))]
                 let mut feature = features.start;
                 if has_avx2 {
                     #[cfg(target_arch = "x86_64")]

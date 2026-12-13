@@ -505,7 +505,9 @@ impl DeviceScratch {
         if memory_info::identity(info)
             .is_none_or(|identity| Some(identity) != memory_info::identity(self.info))
         {
-            return Err(kernel_error("scratch memory descriptor differs from the registered device; request scratch on this invocation's device"));
+            return Err(kernel_error(
+                "scratch memory descriptor differs from the registered device; request scratch on this invocation's device",
+            ));
         }
         let buffer = self.allocator.allocate(
             &TensorSpec {
@@ -800,7 +802,6 @@ impl PartitionTemplate {
             ));
         }
         Ok(Self {
-
             inputs: graph
                 .inputs
                 .iter()
@@ -1104,7 +1105,11 @@ impl Drop for HostStaging {
     clippy::mem_forget,
     reason = "unfenced device work may retain these owners until process exit"
 )]
-fn quarantine_submission(transaction: &mut DeviceTransaction, owners: impl Sized, error: EpError) -> EpError {
+fn quarantine_submission(
+    transaction: &mut DeviceTransaction,
+    owners: impl Sized,
+    error: EpError,
+) -> EpError {
     *transaction = DeviceTransaction::Quarantined;
     // Without completion, owners must survive for the process lifetime.
     let _owners = std::mem::ManuallyDrop::new(owners);
@@ -1174,7 +1179,9 @@ fn submit(
     match *transaction {
         DeviceTransaction::Idle => {}
         DeviceTransaction::Acquiring => {
-            return Err(kernel_error("Device invocation is reserved by an external producer; retry after its acquisition completes"));
+            return Err(kernel_error(
+                "Device invocation is reserved by an external producer; retry after its acquisition completes",
+            ));
         }
         DeviceTransaction::Quarantined => {
             return Err(kernel_error(
@@ -1299,8 +1306,15 @@ fn submit(
             }
             Ok(())
         }))
-        .unwrap_or_else(|_| Err(kernel_error("external producer panicked during stream acquisition")));
-        transaction = boundary.transaction.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        .unwrap_or_else(|_| {
+            Err(kernel_error(
+                "external producer panicked during stream acquisition",
+            ))
+        });
+        transaction = boundary
+            .transaction
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         let acquired = acquired.and_then(|()| {
             for (index, address) in addresses {
                 let spec = &contract.inputs[index];
@@ -2243,7 +2257,10 @@ mod tests {
                 .unwrap()
                 .to_string();
             assert!(error.contains(expected), "{error}");
-            assert_eq!(*runtime.device.as_ref().unwrap().transaction.lock().unwrap(), DeviceTransaction::Quarantined);
+            assert_eq!(
+                *runtime.device.as_ref().unwrap().transaction.lock().unwrap(),
+                DeviceTransaction::Quarantined
+            );
             assert_eq!(
                 kernel
                     .shared
@@ -2274,7 +2291,10 @@ mod tests {
             error.contains("fake flush could not prove completion"),
             "{error}"
         );
-        assert_eq!(*owner.device.as_ref().unwrap().transaction.lock().unwrap(), DeviceTransaction::Quarantined);
+        assert_eq!(
+            *owner.device.as_ref().unwrap().transaction.lock().unwrap(),
+            DeviceTransaction::Quarantined
+        );
         drop(first);
         assert_eq!(weak.strong_count(), 1, "quarantine retains the allocation");
         drop((multi, kernel, other, owner));
@@ -2331,8 +2351,13 @@ mod tests {
             let image = retained.image.clone();
             let mut missing = retained;
             missing.image = super::super::code::NativeCodeImage::current_process();
-            assert!(missing.fence_cuda_legacy_stream(3, None).unwrap_err().to_string()
-                .contains("fence v1 unavailable"));
+            assert!(
+                missing
+                    .fence_cuda_legacy_stream(3, None)
+                    .unwrap_err()
+                    .to_string()
+                    .contains("fence v1 unavailable")
+            );
             for (error, fail_fence) in [(false, false), (true, false), (false, true), (true, true)]
             {
                 let mut exact = runtime(&mut factory, &mut ep, boundary());
@@ -2346,7 +2371,14 @@ mod tests {
                 let producer = SubmissionInput::External(Box::new(move |handle| {
                     assert_eq!(*value, 42);
                     assert_eq!(
-                        *nested.runtime.device.as_ref().unwrap().transaction.try_lock().unwrap(),
+                        *nested
+                            .runtime
+                            .device
+                            .as_ref()
+                            .unwrap()
+                            .transaction
+                            .try_lock()
+                            .unwrap(),
                         DeviceTransaction::Acquiring,
                     );
                     let nested_error = submit(
@@ -2361,8 +2393,13 @@ mod tests {
                         SubmissionCompletion::Resident,
                         |_| Ok(()),
                     )
-                    .err().expect("nested submission must reject the busy stream");
-                    assert!(nested_error.to_string().contains("reserved by an external producer"));
+                    .err()
+                    .expect("nested submission must reject the busy stream");
+                    assert!(
+                        nested_error
+                            .to_string()
+                            .contains("reserved by an external producer")
+                    );
                     unsafe { (*(handle as *mut Stream)).producer = address };
                     if error {
                         Err(kernel_error("fake producer enqueued then failed"))
@@ -2386,7 +2423,11 @@ mod tests {
                 FAIL_FLUSH.store(false, std::sync::atomic::Ordering::Relaxed);
                 assert_eq!(
                     *exact.device.as_ref().unwrap().transaction.lock().unwrap(),
-                    if fail_fence { DeviceTransaction::Quarantined } else { DeviceTransaction::Idle },
+                    if fail_fence {
+                        DeviceTransaction::Quarantined
+                    } else {
+                        DeviceTransaction::Idle
+                    },
                 );
                 assert_eq!(weak.strong_count(), usize::from(fail_fence));
                 if error || fail_fence {
