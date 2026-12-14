@@ -376,7 +376,7 @@ pub(super) fn static_packed_gather_window(
     (byte_range.len() <= limit && byte_range.len().is_multiple_of(4)).then_some((byte_range, start))
 }
 
-fn recurrent_boundary_layouts(graph: &Graph) -> Result<HashMap<ValueId, Tensor>> {
+fn recurrent_boundary_layouts(graph: &Graph, subgroup: bool) -> Result<HashMap<ValueId, Tensor>> {
     let mut layouts = HashMap::new();
     for node in graph.nodes.values() {
         let opset = graph.effective_opset(node).unwrap_or(0);
@@ -388,19 +388,100 @@ fn recurrent_boundary_layouts(graph: &Graph) -> Result<HashMap<ValueId, Tensor>>
         {
             continue;
         }
-        let past = node.inputs.get(3).copied().flatten().filter(|id| {
-            graph.inputs.contains(id)
-                && !graph.outputs.contains(id)
-                && graph.consumers(*id).as_slice() == [node.id]
-                && node.input_values().filter(|other| other == id).count() == 1
-        });
-        let present = node
-            .outputs
-            .get(1)
-            .copied()
-            .flatten()
-            .filter(|id| graph.outputs.contains(id) && graph.consumers(*id).is_empty());
         if convolution {
+            let valid_gather = node
+                .inputs
+                .first()
+                .copied()
+                .flatten()
+                .zip(node.inputs.get(1).copied().flatten())
+                .zip(node.inputs.get(3).copied().flatten())
+                .and_then(|((x_id, w_id), past_id)| {
+                    let spec = crate::causal_conv::Spec::parse(node, opset).ok()?;
+                    let x_shape = logical_shape(graph, x_id).ok()?;
+                    let w_shape = logical_shape(graph, w_id).ok()?;
+                    let past_shape = logical_shape(graph, past_id).ok()?;
+                    let [1, channels, length] = *x_shape.as_slice() else {
+                        return None;
+                    };
+                    let [wc, 1, 4] = *w_shape.as_slice() else {
+                        return None;
+                    };
+                    if wc != channels
+                        || length < 2
+                        || channels % 4 != 0
+                        || !spec.supports_single_token_prefix(4)
+                        || spec
+                            .geometry(&x_shape, &w_shape, None, Some(&past_shape))
+                            .ok()
+                            .is_none_or(|[b, _, _, k, h, d]| b != 1 || k != 4 || h != 3 || d != 1)
+                    {
+                        return None;
+                    }
+                    let y_id = node.outputs.first().copied().flatten()?;
+                    if graph.outputs.contains(&x_id) || graph.outputs.contains(&y_id) {
+                        return None;
+                    }
+                    if node
+                        .input_values()
+                        .chain(node.output_values())
+                        .any(|id| graph.value(id).dtype != DataType::Float32)
+                    {
+                        return None;
+                    }
+                    let in_t = graph.node(graph.value(x_id).producer?);
+                    let &[(out_tid, 0)] = graph.uses(y_id).as_slice() else {
+                        return None;
+                    };
+                    let out_t = graph.node(out_tid);
+                    let is_perm_021 = |n: &Node| {
+                        n.is_default_domain()
+                            && n.op_type == "Transpose"
+                            && n.overload.is_empty()
+                            && !n.has_runtime_artifact()
+                            && n.attributes.len() == 1
+                            && n.attr("perm").and_then(|a| a.as_ints()) == Some(&[0, 2, 1])
+                    };
+                    if !is_perm_021(in_t) || !is_perm_021(out_t) {
+                        return None;
+                    }
+                    let ([Some(src_val)], [Some(out_val)]) =
+                        (in_t.inputs.as_slice(), out_t.outputs.as_slice())
+                    else {
+                        return None;
+                    };
+                    let expected_tm = [1, length, channels];
+                    if logical_shape(graph, *src_val).ok().as_deref()
+                        != Some(expected_tm.as_slice())
+                        || logical_shape(graph, *out_val).ok().as_deref()
+                            != Some(expected_tm.as_slice())
+                    {
+                        return None;
+                    }
+                    match_conv_valid_gather(graph, node, x_id, past_id, 3)
+                })
+                .filter(|(vt_id, ..)| graph.value(*vt_id).name.as_deref() == Some("valid_tokens"));
+            let past = node.inputs.get(3).copied().flatten().filter(|id| {
+                if !graph.inputs.contains(id)
+                    || graph.outputs.contains(id)
+                    || node.input_values().filter(|other| other == id).count() != 1
+                {
+                    return false;
+                }
+                let consumers = graph.consumers(*id);
+                if consumers.as_slice() == [node.id] {
+                    return true;
+                }
+                valid_gather.is_some_and(|(_, _, concat_id, _, _)| {
+                    consumers.len() == 2
+                        && consumers.contains(&node.id)
+                        && consumers.contains(&concat_id)
+                })
+            });
+            let present = valid_gather
+                .map(|(_, gather_out, ..)| gather_out)
+                .or_else(|| node.outputs.get(1).copied().flatten())
+                .filter(|id| graph.outputs.contains(id) && graph.consumers(*id).is_empty());
             for id in past.into_iter().chain(present) {
                 let shape = logical_shape(graph, id)?;
                 if graph.value(id).dtype == DataType::Float32
@@ -413,6 +494,18 @@ fn recurrent_boundary_layouts(graph: &Graph) -> Result<HashMap<ValueId, Tensor>>
                 }
             }
         } else {
+            let past = node.inputs.get(3).copied().flatten().filter(|id| {
+                graph.inputs.contains(id)
+                    && !graph.outputs.contains(id)
+                    && graph.consumers(*id).as_slice() == [node.id]
+                    && node.input_values().filter(|other| other == id).count() == 1
+            });
+            let present = node
+                .outputs
+                .get(1)
+                .copied()
+                .flatten()
+                .filter(|id| graph.outputs.contains(id) && graph.consumers(*id).is_empty());
             let spec = crate::linear_attention::Spec::parse(node, opset)
                 .map_err(|error| unsupported(node, error))?;
             let Some(query) = node.inputs.first().copied().flatten() else {
@@ -422,7 +515,7 @@ fn recurrent_boundary_layouts(graph: &Graph) -> Result<HashMap<ValueId, Tensor>>
             for id in past.into_iter().chain(present) {
                 if graph.value(id).dtype == DataType::Float32
                     && let Some(wire) =
-                        spec.graph_state_wire(&query_shape, &logical_shape(graph, id)?)
+                        spec.graph_state_wire(&query_shape, &logical_shape(graph, id)?, subgroup)
                 {
                     layouts.insert(id, Tensor::new(wire, Scalar::F32)?);
                 }
@@ -1763,7 +1856,7 @@ fn compile_graph(
         .map_err(|error| invalid(format!("ONNX graph order: {error:?}")))?;
     let matcher = MatchSession::new(graph)
         .map_err(|error| invalid(format!("indexing Drift whole-graph IR patterns: {error}")))?;
-    let recurrent_layouts = recurrent_boundary_layouts(graph)?;
+    let recurrent_layouts = recurrent_boundary_layouts(graph, subgroup)?;
     let flat_cache_layouts = flat_scatter_cache_layouts(graph)?;
     let tail_layouts = super::tail_state::TailLayouts::recognize(graph)?;
 
@@ -3324,26 +3417,8 @@ fn compile_graph(
             );
         }
     }
-    let mut fused_recurrent_gates = HashMap::new();
-    if subgroup && builder.supports_x_workgroup(128)? {
-        for node in graph.nodes.values() {
-            let opset = graph.effective_opset(node).unwrap_or(0);
-            if !crate::linear_attention::matches(node, opset) {
-                continue;
-            }
-            if let Some(fused) = match_recurrent_gates(graph, node, &skipped_views) {
-                skipped_views.extend(fused.skipped.iter().copied());
-                fused_recurrent_gates.insert(node.id, fused);
-            }
-        }
-        if graph_timer().is_some() {
-            eprintln!(
-                "drift-fused-recurrent-gates count={}",
-                fused_recurrent_gates.len()
-            );
-        }
-    }
     let mut la_valid_tokens: HashMap<NodeId, (ValueId, ValueId, ValueId)> = HashMap::new();
+    let mut la_valid_where_consumers: HashMap<NodeId, (NodeId, NodeId)> = HashMap::new();
     let mut valid_mask_candidates: Vec<(ValueId, Vec<NodeId>)> = Vec::new();
     for node in graph.nodes.values() {
         let Some(pair) = match_la_valid_where_pair(graph, node, Some(&skipped_views)) else {
@@ -3352,6 +3427,7 @@ fn compile_graph(
         skipped_views.insert(pair.decay_where);
         skipped_views.insert(pair.beta_where);
         la_valid_tokens.insert(node.id, (pair.vt_id, pair.decay_inner, pair.beta_inner));
+        la_valid_where_consumers.insert(node.id, (pair.decay_where, pair.beta_where));
         valid_mask_candidates.push((pair.mask_id, pair.mask_nodes));
     }
     for (mask_id, mask_nodes) in valid_mask_candidates {
@@ -3373,6 +3449,32 @@ fn compile_graph(
                     skipped_views.insert(nid);
                 }
             }
+        }
+    }
+    let mut fused_recurrent_gates = HashMap::new();
+    if subgroup && builder.supports_x_workgroup(128)? {
+        for node in graph.nodes.values() {
+            let opset = graph.effective_opset(node).unwrap_or(0);
+            if !crate::linear_attention::matches(node, opset) {
+                continue;
+            }
+            let override_gates = la_valid_tokens
+                .get(&node.id)
+                .zip(la_valid_where_consumers.get(&node.id))
+                .map(|(&(_, d_inner, b_inner), &(d_where, b_where))| {
+                    ((d_inner, d_where, 1u32), (b_inner, b_where, 1u32))
+                });
+            if let Some(fused) = match_recurrent_gates(graph, node, &skipped_views, override_gates)
+            {
+                skipped_views.extend(fused.skipped.iter().copied());
+                fused_recurrent_gates.insert(node.id, fused);
+            }
+        }
+        if graph_timer().is_some() {
+            eprintln!(
+                "drift-fused-recurrent-gates count={}",
+                fused_recurrent_gates.len()
+            );
         }
     }
     struct TokenMajorConv {
@@ -7551,13 +7653,26 @@ fn match_recurrent_gates(
     graph: &Graph,
     recurrence: &Node,
     already_skipped: &std::collections::HashSet<NodeId>,
+    override_gates: Option<((ValueId, NodeId, u32), (ValueId, NodeId, u32))>,
 ) -> Option<FusedRecurrentGatePlan> {
     let opset = graph.effective_opset(recurrence).unwrap_or(0);
     let spec = crate::linear_attention::Spec::parse(recurrence, opset).ok()?;
     let q = recurrence.inputs.first().copied().flatten()?;
-    let [1, 1, _] = *logical_shape(graph, q).ok()?.as_slice() else {
+    let [1, seq, _] = *logical_shape(graph, q).ok()?.as_slice() else {
         return None;
     };
+    if seq == 0 {
+        return None;
+    }
+    if seq > 1 {
+        // Multi-token fused gate lowering uses the `prefill_simd_sum` path;
+        // share its exact eligibility predicate with `graph_state_wire`.
+        let past_id = recurrence.inputs.get(3).copied().flatten()?;
+        let past_shape = logical_shape(graph, past_id).ok()?;
+        if !spec.supports_prefill_simd_sum(&past_shape) {
+            return None;
+        }
+    }
     let heads = spec.scalar_gate_heads(4)?;
     if spec.scalar_gate_heads(5) != Some(heads) || heads % 4 != 0 {
         return None;
@@ -7575,7 +7690,7 @@ fn match_recurrent_gates(
             && n.overload.is_empty()
             && !n.has_runtime_artifact()
     };
-    // Strip optional head-order Reshape -> Transpose -> Reshape wrapping a [1, 1, heads] gate.
+    // Strip optional head-order Reshape -> Transpose -> Reshape wrapping a [1, seq, heads] gate.
     let strip_order = |mut val: ValueId,
                        consumer: NodeId,
                        slot: u32,
@@ -7597,14 +7712,16 @@ fn match_recurrent_gates(
             && let Some(r1) = producer(*r1_out)
             && plain(r1, "Reshape")
             && let [Some(src), Some(_)] = r1.inputs.as_slice()
-            && logical_shape(graph, *src).ok().as_deref() == Some(&[1, 1, heads])
+            && logical_shape(graph, *src).ok().as_deref() == Some(&[1, seq, heads])
         {
             let perm = tr.attr("perm").and_then(|a| a.as_ints());
             let gc = match (logical_shape(graph, *r1_out).ok().as_deref(), perm) {
-                (Some(&[1, 1, groups, channels, 1]), Some(&[0, 1, 3, 2, 4])) => {
+                (Some(&[1, r, groups, channels, 1]), Some(&[0, 1, 3, 2, 4])) if r == seq => {
                     Some((groups, channels))
                 }
-                (Some(&[1, 1, groups, channels]), Some(&[0, 1, 3, 2])) => Some((groups, channels)),
+                (Some(&[1, r, groups, channels]), Some(&[0, 1, 3, 2])) if r == seq => {
+                    Some((groups, channels))
+                }
                 _ => None,
             };
             if let Some((groups, channels)) = gc
@@ -7653,7 +7770,7 @@ fn match_recurrent_gates(
                 && let Ok(src_shape) = logical_shape(graph, src)
                 && src_shape.len() == 3
                 && src_shape[0] == 1
-                && src_shape[1] == 1
+                && src_shape[1] == seq
                 && src_shape[2] >= *end as usize
                 && graph.value(src).dtype == DataType::Float32
             {
@@ -7668,10 +7785,18 @@ fn match_recurrent_gates(
     let mut decay_offset = 0;
     let mut decay_transpose = None;
     let mut decay_params = None;
-    if let Some(decay_val) = recurrence.inputs.get(4).copied().flatten() {
+    let decay_entry = override_gates.map(|(d, _)| d).or_else(|| {
+        recurrence
+            .inputs
+            .get(4)
+            .copied()
+            .flatten()
+            .map(|v| (v, recurrence.id, 4u32))
+    });
+    if let Some((decay_val, decay_consumer, decay_slot)) = decay_entry {
         let mut d_skipped = Vec::new();
         let (d_val, d_tr, d_cons, d_slot) =
-            strip_order(decay_val, recurrence.id, 4, &mut d_skipped);
+            strip_order(decay_val, decay_consumer, decay_slot, &mut d_skipped);
         if private_to(d_val, d_cons, d_slot)
             && let Some(mul) = producer(d_val)
             && plain(mul, "Mul")
@@ -7708,7 +7833,7 @@ fn match_recurrent_gates(
                 };
                 for (a_slot, a_val, dt_val) in [(0u32, *aa, *ab), (1u32, *ab, *aa)] {
                     if logical_shape(graph, dt_val).ok().as_deref() != Some(&[heads])
-                        || logical_shape(graph, a_val).ok().as_deref() != Some(&[1, 1, heads])
+                        || logical_shape(graph, a_val).ok().as_deref() != Some(&[1, seq, heads])
                         || graph.value(dt_val).dtype != DataType::Float32
                         || graph.value(a_val).dtype != DataType::Float32
                     {
@@ -7734,15 +7859,24 @@ fn match_recurrent_gates(
     let mut beta_offset = 0;
     let mut beta_transpose = None;
     let mut beta_sigmoid = false;
-    if let Some(beta_val) = recurrence.inputs.get(5).copied().flatten() {
+    let beta_entry = override_gates.map(|(_, b)| b).or_else(|| {
+        recurrence
+            .inputs
+            .get(5)
+            .copied()
+            .flatten()
+            .map(|v| (v, recurrence.id, 5u32))
+    });
+    if let Some((beta_val, beta_consumer, beta_slot)) = beta_entry {
         let mut b_skipped = Vec::new();
-        let (b_val, b_tr, b_cons, b_slot) = strip_order(beta_val, recurrence.id, 5, &mut b_skipped);
+        let (b_val, b_tr, b_cons, b_slot) =
+            strip_order(beta_val, beta_consumer, beta_slot, &mut b_skipped);
         if private_to(b_val, b_cons, b_slot)
             && let Some(sig) = producer(b_val)
             && plain(sig, "Sigmoid")
             && sig.attributes.is_empty()
             && let [Some(raw_b)] = sig.inputs.as_slice()
-            && logical_shape(graph, *raw_b).ok().as_deref() == Some(&[1, 1, heads])
+            && logical_shape(graph, *raw_b).ok().as_deref() == Some(&[1, seq, heads])
             && graph.value(*raw_b).dtype == DataType::Float32
         {
             b_skipped.push(sig.id);
@@ -9838,7 +9972,8 @@ fn prepare_graph_kernel(
         .iter()
         .map(|&id| graph.initializers.contains_key(&id))
         .collect();
-    let state_layouts = recurrent_boundary_layouts(graph)?;
+    let subgroup = capabilities & u64::from(ffi::NXRT_DRIFT_FFI_SUBGROUP_32) != 0;
+    let state_layouts = recurrent_boundary_layouts(graph, subgroup)?;
     let boundary_pair = |node: &Node, input_port, output_port| {
         let past = node.inputs.get(input_port).copied().flatten()?;
         let present = node.outputs.get(output_port).copied().flatten()?;
