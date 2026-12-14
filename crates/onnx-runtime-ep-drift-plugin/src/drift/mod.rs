@@ -12,11 +12,16 @@ use std::{
 use mldrift_sys::v5 as ffi;
 use onnx_runtime_ep_api::{EpError, Result};
 
+/// Private operator domain for Drift whole-graph internal fused operators.
+/// Kept distinct from shared `pkg.nxrt._private` cross-EP operators.
+pub(crate) const DRIFT_DOMAIN: &str = "pkg.nxrt._private.drift";
+
 pub(crate) mod builder;
 pub(crate) mod graph;
 mod packed_rhs_matmul;
 mod prologue_fusion;
 mod rank_lookup;
+pub(crate) mod rewrite;
 mod rotary_layout;
 mod row_binding;
 pub(crate) mod session_graph;

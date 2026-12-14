@@ -581,7 +581,7 @@ impl NativeDecodeSession {
             &session,
             options.key_sequence_lengths_policy,
         )?;
-        let mut native = Self::from_session_with_cuda_options_and_io(
+        let mut native = Self::from_session_with_shared_allocator(
             session,
             NativeDecodeCudaOptions {
                 kv_max_len: None,
@@ -613,6 +613,7 @@ impl NativeDecodeSession {
             },
             options.io,
             Some(options.state_scope),
+            shared_state_allocator,
         )?;
         native.program_context = Some(program_context);
         #[cfg(feature = "native-cuda")]
@@ -620,7 +621,6 @@ impl NativeDecodeSession {
             native.cuda_owner_recipe = cuda_owner_recipe;
         }
         native.parameter_inputs = parameter_inputs;
-        native.shared_state_allocator = shared_state_allocator;
         native.cpu_owner_isolation = cpu_owner_isolation;
         if let Some((provider, explicit_extents)) = resident_provider {
             native.configure_resident_plan(
@@ -1001,10 +1001,22 @@ impl NativeDecodeSession {
     }
 
     pub(crate) fn from_session_with_cuda_options_and_io(
+        session: InferenceSession,
+        cuda_options: NativeDecodeCudaOptions,
+        io: Option<&DecoderAbi>,
+        state_scope: Option<crate::ProcessorAllocationScope>,
+    ) -> anyhow::Result<Self> {
+        Self::from_session_with_shared_allocator(session, cuda_options, io, state_scope, None)
+    }
+
+    fn from_session_with_shared_allocator(
         mut session: InferenceSession,
         cuda_options: NativeDecodeCudaOptions,
         io: Option<&DecoderAbi>,
         state_scope: Option<crate::ProcessorAllocationScope>,
+        shared_state_allocator: Option<
+            Arc<onnx_runtime_ep_api::abi::shared_tensor::PluginSharedTensorAllocator>,
+        >,
     ) -> anyhow::Result<Self> {
         // Auto-derive a decoder I/O spec from the graph ports when the model
         // package declares none. Declared `io` always wins; this fallback is
@@ -1574,6 +1586,46 @@ impl NativeDecodeSession {
                 "private compact GQA requires paired Host state ports on the non-aliasing Native CPU path; lower an admitted sliding-attention decoder"
             );
         }
+        let has_sparse_indexed_attention = has_plugin_fused && {
+            let mut saw_attention = false;
+            let mut all_sparse = true;
+            for node in session.graph().nodes.values() {
+                let Some(body) = onnx_runtime_session::plugin_shape_graph(node) else {
+                    continue;
+                };
+                for attn in body.nodes.values() {
+                    if !attn.is_default_domain() || attn.op_type != "Attention" {
+                        continue;
+                    }
+                    saw_attention = true;
+                    let is_sparse_vis = attn
+                        .inputs
+                        .get(3)
+                        .copied()
+                        .flatten()
+                        .and_then(|mask| body.value(mask).producer)
+                        .map(|pid| body.node(pid))
+                        .filter(|unsq| unsq.is_default_domain() && unsq.op_type == "Unsqueeze")
+                        .and_then(|unsq| unsq.inputs.first().copied().flatten())
+                        .and_then(|vis| body.value(vis).producer)
+                        .map(|pid| body.node(pid))
+                        .filter(|gt| gt.is_default_domain() && gt.op_type == "Greater")
+                        .and_then(|gt| gt.inputs.first().copied().flatten())
+                        .and_then(|cnt| body.value(cnt).producer)
+                        .map(|pid| body.node(pid))
+                        .is_some_and(|sc| {
+                            sc.is_default_domain()
+                                && sc.op_type == "ScatterElements"
+                                && sc.attr("reduction").and_then(|v| v.as_str()) == Some("add")
+                        });
+                    if !is_sparse_vis {
+                        all_sparse = false;
+                        break;
+                    }
+                }
+            }
+            saw_attention && all_sparse
+        };
         let mut decoder = Self {
             program_context: None,
             target_verification: onnx_genai_metadata::TargetVerification::Sequential,
@@ -1581,8 +1633,9 @@ impl NativeDecodeSession {
             physical_output_origin: Arc::new(()),
             cpu_owner_isolation: false,
             semantic_payload_scope: state_scope,
-            shared_state_allocator: None,
+            shared_state_allocator,
             shared_state_pool: None,
+            kv_dirty_rows: 0,
             snapshot_funding: None,
             #[cfg(feature = "native-cuda")]
             cuda_owner_recipe: None,
@@ -1623,6 +1676,7 @@ impl NativeDecodeSession {
             last_conditioning: None,
             uses_decode_pool,
             has_plugin_fused,
+            has_sparse_indexed_attention,
             #[cfg(target_os = "macos")]
             retained_host_kv_allocator: None,
             position_rank,

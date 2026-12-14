@@ -164,8 +164,13 @@ impl IndexedSparseAttention {
         let cache_dtype = op
             .type_info(past_key)?
             .map(|ty| ty.dtype)
-            .filter(|dtype| matches!(dtype, DataType::Float16 | DataType::Float32))
-            .ok_or_else(|| invalid("fixed QSA requires F16 or FP32 K/V"))?;
+            .filter(|dtype| {
+                matches!(
+                    dtype,
+                    DataType::Float16 | DataType::Float8E4M3FN | DataType::Float32
+                )
+            })
+            .ok_or_else(|| invalid("fixed QSA requires FP8, F16, or FP32 K/V"))?;
         let key = op.cast(&key, cache_dtype)?;
         let value = op.cast(&value, cache_dtype)?;
         let key = update(op, past_key, &key)?;
@@ -251,7 +256,8 @@ impl IndexedSparseAttention {
             .type_info(&input.past_value)?
             .ok_or_else(|| invalid("indexed past value needs actual shape contract"))?;
         if !(key.dtype == DataType::Float32
-            || (fixed_positions.is_some() && key.dtype == DataType::Float16))
+            || (fixed_positions.is_some()
+                && matches!(key.dtype, DataType::Float16 | DataType::Float8E4M3FN)))
             || value.dtype != key.dtype
             || key.rank() != 4
             || key.shape != value.shape

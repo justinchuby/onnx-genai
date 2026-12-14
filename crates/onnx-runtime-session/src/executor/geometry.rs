@@ -525,30 +525,366 @@ pub(super) fn kernel_input_uses_padded_capacity(node: &Node, input_index: usize)
         && matches!(node.op_type.as_str(), "Shape" | "ReduceSum")
 }
 
+#[cfg(test)]
 pub(super) fn binding_shape_result_is_observed(graph: &Graph, input: ValueId) -> bool {
-    let shape_outputs = graph
-        .nodes
-        .iter()
-        .filter(|(_, node)| {
-            node.is_default_domain()
-                && node.op_type == "Shape"
-                && node.inputs.first().copied().flatten() == Some(input)
-        })
-        .flat_map(|(_, node)| node.output_values())
-        .collect::<HashSet<_>>();
-    if shape_outputs.is_empty() {
-        return false;
+    MaskConeIndex::new(graph).binding_shape_result_is_observed(graph, input)
+}
+
+/// Reusable O(V + E) graph incidence index for mask-cone and input-binding
+/// capacity policy queries. Built once per `Executor` construction (and once
+/// per `kv_capacity_write_eligible_concats` pass) so per-input policy checks
+/// never rebuild whole-graph consumer/producer hash maps.
+pub(super) struct MaskConeIndex {
+    consumers: FastMap<ValueId, Vec<(NodeId, usize)>>,
+    producer: FastMap<ValueId, NodeId>,
+    graph_inputs: FastSet<ValueId>,
+    graph_outputs: FastSet<ValueId>,
+}
+
+impl MaskConeIndex {
+    pub(super) fn new(graph: &Graph) -> Self {
+        let mut consumers: FastMap<ValueId, Vec<(NodeId, usize)>> = FastMap::default();
+        let mut producer: FastMap<ValueId, NodeId> = FastMap::default();
+        consumers.reserve(graph.values.len());
+        producer.reserve(graph.values.len());
+        for (node_id, node) in graph.nodes.iter() {
+            for (slot, value) in node.inputs.iter().enumerate() {
+                if let Some(vid) = value {
+                    consumers.entry(*vid).or_default().push((node_id, slot));
+                }
+            }
+            for out in node.output_values() {
+                producer.insert(out, node_id);
+            }
+        }
+        let graph_inputs: FastSet<ValueId> = graph.inputs.iter().copied().collect();
+        let graph_outputs: FastSet<ValueId> = graph.outputs.iter().copied().collect();
+        Self {
+            consumers,
+            producer,
+            graph_inputs,
+            graph_outputs,
+        }
     }
-    graph
-        .outputs
-        .iter()
-        .any(|output| shape_outputs.contains(output))
-        || graph.nodes.iter().any(|(_, node)| {
-            node.inputs
-                .iter()
+
+    pub(super) fn binding_shape_result_is_observed(&self, graph: &Graph, input: ValueId) -> bool {
+        let Some(direct) = self.consumers.get(&input) else {
+            return false;
+        };
+        for &(node_id, slot) in direct {
+            if slot != 0 {
+                continue;
+            }
+            let node = graph.node(node_id);
+            if node.is_default_domain() && node.op_type == "Shape" {
+                for out in node.output_values() {
+                    if self.graph_outputs.contains(&out) || self.consumers.contains_key(&out) {
+                        return true;
+                    }
+                }
+            }
+        }
+        false
+    }
+
+    pub(super) fn mask_binding_feeds_capacity_form_attention(
+        &self,
+        graph: &Graph,
+        mask: ValueId,
+    ) -> bool {
+        self.mask_cone_walk(graph, mask, ShapeConsumptionPolicy::Disqualify)
+            .is_ok()
+    }
+
+    pub(super) fn mask_binding_feeds_additive_causal_builder(
+        &self,
+        graph: &Graph,
+        mask: ValueId,
+    ) -> bool {
+        self.mask_cone_walk(graph, mask, ShapeConsumptionPolicy::Allow)
+            .is_ok()
+    }
+
+    fn is_kv_cache_growth_concat(&self, node: &Node) -> bool {
+        ((node.is_default_domain() && node.op_type == "Concat")
+            || (node.domain == KV_CAPACITY_APPEND_DOMAIN && node.op_type == KV_CAPACITY_APPEND_OP))
+            && node
+                .inputs
+                .first()
+                .copied()
                 .flatten()
-                .any(|input| shape_outputs.contains(input))
-        })
+                .is_some_and(|input| self.graph_inputs.contains(&input))
+            && node
+                .outputs
+                .first()
+                .copied()
+                .flatten()
+                .is_some_and(|output| self.graph_outputs.contains(&output))
+    }
+
+    fn kv_cache_growth_concat_source(&self, graph: &Graph, value: ValueId) -> Option<NodeId> {
+        use std::collections::VecDeque;
+
+        let mut seen: FastSet<ValueId> = FastSet::default();
+        let mut frontier: VecDeque<ValueId> = VecDeque::new();
+        frontier.push_back(value);
+        while let Some(current) = frontier.pop_front() {
+            if !seen.insert(current) {
+                continue;
+            }
+            let Some(&node_id) = self.producer.get(&current) else {
+                continue;
+            };
+            let node = graph.node(node_id);
+            if self.is_kv_cache_growth_concat(node) {
+                return Some(node_id);
+            }
+            if node.is_default_domain() && node.op_type == "MatMul" {
+                if let Some(Some(rhs)) = node.inputs.get(1) {
+                    frontier.push_back(*rhs);
+                }
+                continue;
+            }
+            if is_shape_preserving_relabel_op(node) {
+                for input in node.inputs.iter().flatten() {
+                    frontier.push_back(*input);
+                }
+            }
+        }
+        None
+    }
+
+    fn derives_from_kv_cache_growth(&self, graph: &Graph, value: ValueId) -> bool {
+        self.kv_cache_growth_concat_source(graph, value).is_some()
+    }
+
+    fn forward_shape_preserving_matmul_consumers(
+        &self,
+        graph: &Graph,
+        start: ValueId,
+    ) -> Vec<(NodeId, usize)> {
+        use std::collections::VecDeque;
+
+        let mut seen: FastSet<ValueId> = FastSet::default();
+        let mut frontier: VecDeque<ValueId> = VecDeque::new();
+        frontier.push_back(start);
+        let mut hits = Vec::new();
+        while let Some(value) = frontier.pop_front() {
+            if !seen.insert(value) {
+                continue;
+            }
+            for &(node_id, slot) in self.consumers.get(&value).map_or(&[][..], Vec::as_slice) {
+                let node = graph.node(node_id);
+                if node.is_default_domain() && node.op_type == "MatMul" {
+                    hits.push((node_id, slot));
+                    continue;
+                }
+                if is_shape_preserving_relabel_op(node) {
+                    frontier.extend(node.output_values());
+                }
+            }
+        }
+        hits
+    }
+
+    fn expand_target_is_mask_derived(&self, graph: &Graph, expand: &Node, mask: ValueId) -> bool {
+        use std::collections::VecDeque;
+
+        let Some(Some(target)) = expand.inputs.get(1).copied() else {
+            return false;
+        };
+        let mut seen: FastSet<ValueId> = FastSet::default();
+        let mut frontier: VecDeque<ValueId> = VecDeque::new();
+        frontier.push_back(target);
+        while let Some(value) = frontier.pop_front() {
+            if !seen.insert(value) {
+                continue;
+            }
+            let Some(&node_id) = self.producer.get(&value) else {
+                continue;
+            };
+            let node = graph.node(node_id);
+            if node.op_type == "Shape" && node.inputs.first().copied().flatten() == Some(mask) {
+                return true;
+            }
+            for input in node.inputs.iter().flatten() {
+                frontier.push_back(*input);
+            }
+        }
+        false
+    }
+
+    fn classify_mask_consumer(
+        &self,
+        graph: &Graph,
+        node: &Node,
+        slot: usize,
+        mask: ValueId,
+        shape_policy: ShapeConsumptionPolicy,
+    ) -> ConsumerRole {
+        if is_capacity_form_attention_mask_input(node, slot) {
+            return ConsumerRole::Sink;
+        }
+        if kernel_input_uses_padded_capacity(node, slot) {
+            if node.op_type == "Shape" && shape_policy == ShapeConsumptionPolicy::Disqualify {
+                let consumed = node
+                    .output_values()
+                    .any(|out| self.consumers.contains_key(&out));
+                if consumed {
+                    return ConsumerRole::Mixes(format!(
+                        "{} output is consumed, so the padded max_len would leak into \
+                         width-sensitive arithmetic (the prefill query-position window)",
+                        describe_node(node)
+                    ));
+                }
+            }
+            return ConsumerRole::InvariantLeaf;
+        }
+        if node.is_default_domain() && node.op_type == "Expand" && slot == 0 {
+            return if self.expand_target_is_mask_derived(graph, node, mask) {
+                ConsumerRole::Propagate
+            } else {
+                ConsumerRole::Mixes(format!(
+                    "{}[input {slot}] broadcasts the mask to a target shape not derived from \
+                     Shape(mask), so the frozen width would not match the target",
+                    describe_node(node)
+                ))
+            };
+        }
+        if is_additive_mask_builder_op(node) {
+            return ConsumerRole::Propagate;
+        }
+        if node.is_default_domain() && node.op_type == "Add" && node.inputs.len() == 2 {
+            let other = node.inputs[1 - slot];
+            return if other.is_some_and(|value| self.derives_from_kv_cache_growth(graph, value)) {
+                ConsumerRole::Propagate
+            } else {
+                ConsumerRole::Mixes(format!(
+                    "{}[input {slot}] adds the mask to an operand that does not itself derive \
+                     from a KV-cache append, so freezing would compare max_len against a value \
+                     still at its logical length",
+                    describe_node(node)
+                ))
+            };
+        }
+        if node.is_default_domain() && node.op_type == "Concat" {
+            let independent = node.inputs.iter().enumerate().all(|(i, input)| {
+                i == slot
+                    || input.is_none_or(|value| !self.derives_from_kv_cache_growth(graph, value))
+            });
+            return if independent {
+                ConsumerRole::Propagate
+            } else {
+                ConsumerRole::Mixes(format!(
+                    "{}[input {slot}] concatenates the mask-derived value with an operand that \
+                     also derives from a KV-cache append, so the two would not stay the same \
+                     size once the mask is frozen",
+                    describe_node(node)
+                ))
+            };
+        }
+        if node.is_default_domain() && node.op_type == "Softmax" {
+            let axis = node.attr("axis").and_then(Attribute::as_int);
+            let normalizes_length_axis = match axis {
+                Some(-1) => true,
+                Some(_) => false,
+                None => effective_opset(graph, node) >= 13,
+            };
+            return if normalizes_length_axis {
+                ConsumerRole::Sink
+            } else {
+                ConsumerRole::Mixes(format!(
+                    "{} normalizes over an axis other than the last (or defaults to opset <= 12's \
+                     axis=1 coerce-to-2D semantics, which is not confirmed to be the last axis \
+                     alone), so it would not neutralise the mask's padded lanes before a \
+                     non-padding-aware consumer",
+                    describe_node(node)
+                ))
+            };
+        }
+        ConsumerRole::Mixes(format!(
+            "{}[input {slot}] is outside the additive causal-mask builder set, so it \
+             sources the mask length axis from another value",
+            describe_node(node)
+        ))
+    }
+
+    pub(super) fn mask_cone_walk(
+        &self,
+        graph: &Graph,
+        mask: ValueId,
+        shape_policy: ShapeConsumptionPolicy,
+    ) -> std::result::Result<HashSet<NodeId>, String> {
+        use std::collections::VecDeque;
+
+        let mut visited: FastSet<ValueId> = FastSet::default();
+        let mut frontier: VecDeque<ValueId> = VecDeque::new();
+        frontier.push_back(mask);
+        let mut reached_attention = false;
+        let mut score_role_concats: HashSet<NodeId> = HashSet::new();
+        let mut sink_softmax_outputs: Vec<ValueId> = Vec::new();
+        while let Some(value) = frontier.pop_front() {
+            if !visited.insert(value) {
+                continue;
+            }
+            if self.graph_outputs.contains(&value) {
+                return Err(format!(
+                    "mask-derived value {value:?} escapes as a graph output, so freezing the mask \
+                     to physical width would leak the padded max_len to whatever consumes it"
+                ));
+            }
+            for &(node_id, slot) in self.consumers.get(&value).map_or(&[][..], Vec::as_slice) {
+                let node = graph.node(node_id);
+                match self.classify_mask_consumer(graph, node, slot, mask, shape_policy) {
+                    ConsumerRole::Sink => {
+                        reached_attention = true;
+                        if node.is_default_domain() && node.op_type == "Softmax" {
+                            sink_softmax_outputs.extend(node.output_values());
+                        }
+                    }
+                    ConsumerRole::InvariantLeaf => {}
+                    ConsumerRole::Propagate => {
+                        if node.is_default_domain()
+                            && node.op_type == "Add"
+                            && node.inputs.len() == 2
+                        {
+                            let other = node.inputs[1 - slot];
+                            if let Some(concat_id) = other
+                                .and_then(|value| self.kv_cache_growth_concat_source(graph, value))
+                            {
+                                score_role_concats.insert(concat_id);
+                            }
+                        }
+                        frontier.extend(node.output_values());
+                    }
+                    ConsumerRole::Mixes(reason) => return Err(reason),
+                }
+            }
+        }
+        if !reached_attention {
+            return Err(String::from(
+                "the mask cone never reached a capacity-form Attention mask input",
+            ));
+        }
+        let mut eligible = score_role_concats;
+        for output in sink_softmax_outputs {
+            for (matmul_id, probs_slot) in
+                self.forward_shape_preserving_matmul_consumers(graph, output)
+            {
+                let matmul = graph.node(matmul_id);
+                if matmul.inputs.len() != 2 {
+                    continue;
+                }
+                let Some(other) = matmul.inputs[1 - probs_slot] else {
+                    continue;
+                };
+                if let Some(concat_id) = self.kv_cache_growth_concat_source(graph, other) {
+                    eligible.insert(concat_id);
+                }
+            }
+        }
+        Ok(eligible)
+    }
 }
 
 /// Name a consumer that is *not* padded-capacity-safe, for attribution. Returns
@@ -576,15 +912,15 @@ pub(super) fn describe_non_padded_consumer(node: &Node, input_index: usize) -> O
 /// and `Concat` appending a fixed-size extra column — are deliberately
 /// **absent** from this unconditional set: whether they are safe depends on
 /// where their *other* operand's length axis comes from, which
-/// [`classify_mask_consumer`] decides case-by-case via
-/// [`derives_from_kv_cache_growth`] rather than blessing every `Add`/`Concat`
+/// [`MaskConeIndex::classify_mask_consumer`] decides case-by-case via
+/// [`MaskConeIndex::derives_from_kv_cache_growth`] rather than blessing every `Add`/`Concat`
 /// here. GLM-5.2's indexer `Add` mixes the mask with a logical-width score
 /// sourced from neither the mask nor a KV-cache append, so it is still
 /// disqualified by that per-case check (freezing must never leak `max_len`
 /// into a logical-width computation). Only ops that are *always* safe
 /// regardless of their other operand's provenance are listed here; anything
 /// else disqualifies the binding conservatively unless a narrower rule in
-/// [`classify_mask_consumer`] applies.
+/// [`MaskConeIndex::classify_mask_consumer`] applies.
 pub(super) fn is_additive_mask_builder_op(node: &Node) -> bool {
     node.is_default_domain()
         && matches!(
@@ -647,7 +983,7 @@ pub(super) const KV_CAPACITY_APPEND_OP: &str = "KvCacheCapacityAppend";
 /// `GroupQueryAttention` / `pkg.nxrt._private::IndexShare`), and continues to match
 /// after the CUDA-only rewrite swaps the node for its capacity-write form —
 /// otherwise the mask-cone walk's `Add`-rule provenance check
-/// ([`derives_from_kv_cache_growth`]) would stop recognizing its own
+/// ([`MaskConeIndex::derives_from_kv_cache_growth`]) would stop recognizing its own
 /// rewritten output on the very graph the rewrite was proven safe for.
 ///
 /// The KV-cache manager binds *both* ends of this edge — the past input and
@@ -655,7 +991,7 @@ pub(super) const KV_CAPACITY_APPEND_OP: &str = "KvCacheCapacityAppend";
 /// (see `dispatch.rs`'s "Fixed-capacity KV widening", which recognizes this
 /// same predicate to keep the tracked present shape consistent with that
 /// binding). A value whose length axis structurally derives from this node's
-/// output (see [`derives_from_kv_cache_growth`]) is therefore exactly as
+/// output (see [`MaskConeIndex::derives_from_kv_cache_growth`]) is therefore exactly as
 /// capacity-consistent as `present.*` itself, which is what lets a mask that
 /// combines with such a value stay sound once frozen to physical width.
 pub(super) fn is_kv_cache_growth_concat(graph: &Graph, node: &Node) -> bool {
@@ -677,8 +1013,8 @@ pub(super) fn is_kv_cache_growth_concat(graph: &Graph, node: &Node) -> bool {
 
 /// The shape-relabelling/scaling op set that carries an operand's length axis
 /// through unchanged, shared by both the backward provenance walk
-/// ([`kv_cache_growth_concat_source`]) and the forward value-role walk
-/// ([`forward_shape_preserving_matmul_consumers`]): `Transpose`, `Reshape`,
+/// ([`MaskConeIndex::kv_cache_growth_concat_source`]) and the forward value-role walk
+/// ([`MaskConeIndex::forward_shape_preserving_matmul_consumers`]): `Transpose`, `Reshape`,
 /// `Unsqueeze`, `Squeeze`, `Cast`, `Mul`, `Div`, `Slice`, `Expand`. One list,
 /// walked in whichever direction the question needs, rather than a second
 /// allowlist that could drift from this one.
@@ -698,162 +1034,15 @@ fn is_shape_preserving_relabel_op(node: &Node) -> bool {
         )
 }
 
-/// Bounded backward walk: does `value`'s length axis structurally derive from
-/// an [`is_kv_cache_growth_concat`] node's output? Returns the source node so
-/// callers that need to name *which* append it came from (the S3
-/// capacity-write rewrite) do not have to re-walk to recover it.
-///
-/// Descends through [`is_shape_preserving_relabel_op`], following *every*
-/// input, since for these ops no operand introduces a length axis foreign to
-/// the one already being traced: an auxiliary shape/axes/scalar operand is
-/// either a dead end or itself a legitimate `Shape(present.*)` read, which is
-/// the same signal reached from the other side.
-///
-/// `MatMul` gets a narrower, semantics-derived rule: only input 1 is
-/// followed, because ONNX defines a `MatMul` output's trailing axis as input
-/// 1's trailing axis. Following input 0 as well (e.g. the query projection in
-/// `Q @ Kᵀ`) would let an unrelated operand's provenance stand in for the one
-/// that actually determines the result's length axis — restricting to input 1
-/// is what keeps this a general structural fact about `MatMul`, not a
-/// `Q`/`K`-specific convention.
-pub(super) fn kv_cache_growth_concat_source(graph: &Graph, value: ValueId) -> Option<NodeId> {
-    use std::collections::{HashMap, HashSet, VecDeque};
-
-    let mut producer: HashMap<ValueId, NodeId> = HashMap::new();
-    for (node_id, node) in graph.nodes.iter() {
-        for out in node.output_values() {
-            producer.insert(out, node_id);
-        }
-    }
-
-    let mut seen: HashSet<ValueId> = HashSet::new();
-    let mut frontier: VecDeque<ValueId> = VecDeque::new();
-    frontier.push_back(value);
-    while let Some(current) = frontier.pop_front() {
-        if !seen.insert(current) {
-            continue;
-        }
-        let Some(&node_id) = producer.get(&current) else {
-            continue;
-        };
-        let node = graph.node(node_id);
-        if is_kv_cache_growth_concat(graph, node) {
-            return Some(node_id);
-        }
-        if node.is_default_domain() && node.op_type == "MatMul" {
-            if let Some(Some(rhs)) = node.inputs.get(1) {
-                frontier.push_back(*rhs);
-            }
-            continue;
-        }
-        if is_shape_preserving_relabel_op(node) {
-            for input in node.inputs.iter().flatten() {
-                frontier.push_back(*input);
-            }
-        }
-    }
-    None
-}
-
-/// Whether `value`'s length axis structurally derives from an
-/// [`is_kv_cache_growth_concat`] node's output. See
-/// [`kv_cache_growth_concat_source`] for the walk and its rationale.
-pub(super) fn derives_from_kv_cache_growth(graph: &Graph, value: ValueId) -> bool {
-    kv_cache_growth_concat_source(graph, value).is_some()
-}
-
-/// Forward walk from a proven-safe `Softmax` sink's output, through
-/// [`is_shape_preserving_relabel_op`], collecting every `MatMul` node it
-/// reaches and which input slot the traced value occupies there.
-///
-/// This is the value-role counterpart of [`kv_cache_growth_concat_source`]'s
-/// backward walk: the same op set, walked forward from the softmax output
-/// instead of backward from a score operand, because a proven-safe softmax's
-/// exact-zero padded probabilities are what make the *other* `MatMul` operand
-/// (the "V" of `probs @ V`) safe regardless of its padded content — so the
-/// question here is "where does this probability value get multiplied",
-/// which is naturally asked forward. `MatMul` is a traversal terminus (not
-/// followed through) because the identity of "this is still the mask's
-/// length axis" ends at the matmul; the caller inspects the *other* operand.
-fn forward_shape_preserving_matmul_consumers(
-    graph: &Graph,
-    start: ValueId,
-) -> Vec<(NodeId, usize)> {
-    use std::collections::{HashSet, VecDeque};
-
-    let mut consumers: std::collections::HashMap<ValueId, Vec<(NodeId, usize)>> =
-        std::collections::HashMap::new();
-    for (node_id, node) in graph.nodes.iter() {
-        for (slot, value) in node.inputs.iter().enumerate() {
-            if let Some(vid) = value {
-                consumers.entry(*vid).or_default().push((node_id, slot));
-            }
-        }
-    }
-
-    let mut seen: HashSet<ValueId> = HashSet::new();
-    let mut frontier: VecDeque<ValueId> = VecDeque::new();
-    frontier.push_back(start);
-    let mut hits = Vec::new();
-    while let Some(value) = frontier.pop_front() {
-        if !seen.insert(value) {
-            continue;
-        }
-        for &(node_id, slot) in consumers.get(&value).map_or(&[][..], Vec::as_slice) {
-            let node = graph.node(node_id);
-            if node.is_default_domain() && node.op_type == "MatMul" {
-                hits.push((node_id, slot));
-                continue;
-            }
-            if is_shape_preserving_relabel_op(node) {
-                frontier.extend(node.output_values());
-            }
-        }
-    }
-    hits
-}
-
-/// Structural pattern-match: is `mask` an attention-mask binding whose entire
-/// transitive consumer cone is the standard additive causal-mask builder, with
-/// every leaf a capacity-form `Attention` mask input (input 3)?
-///
-/// Walks forward from the binding over graph edges. Each consumer must be one of:
-/// - a physical-extent shape read (`Shape`/`ReduceSum`, a safe leaf),
-/// - a capacity-form `Attention` mask input (a valid leaf — the `Attention` op
-///   itself is not traversed),
-/// - an additive-mask-builder op (traversed onward to its outputs),
-///
-/// otherwise the binding is disqualified (returns `false`). Requires at least one
-/// capacity-form `Attention` leaf, so a mask that only feeds shape reads — or
-/// escapes as a graph output — is never blessed by this path. Because the builder
-/// op set ([`is_additive_mask_builder_op`]) excludes broadcasting logical-width
-/// combiners (e.g. `Add`), GLM-5.2's indexer mask cone is rejected here and keeps
-/// exposing its logical valid length.
-///
-/// When this holds, freezing the mask to physical (padded) width is byte-identical
-/// to the logical-width mask: valid columns are width-invariant and padded columns
-/// are forced to `-inf` by the padding branch — exactly the physical-width additive
-/// mask a capacity-form `Attention` is designed to consume — which is what lets the
-/// decode step keep a fixed-capacity, capture-stable mask binding.
+#[cfg(test)]
 pub(super) fn mask_binding_feeds_capacity_form_attention(graph: &Graph, mask: ValueId) -> bool {
-    mask_cone_rejection(graph, mask, ShapeConsumptionPolicy::Disqualify).is_none()
-}
-
-/// Why the mask cone failed to classify as padded-capacity-safe, or `None` when
-/// it succeeded. The predicates answer yes/no; bring-up needs the reason, so the
-/// walk records it rather than leaving it to be re-derived from the graph.
-pub(super) fn mask_cone_rejection(
-    graph: &Graph,
-    mask: ValueId,
-    shape_policy: ShapeConsumptionPolicy,
-) -> Option<String> {
-    mask_binding_feeds_capacity_form_attention_impl(graph, mask, shape_policy).err()
+    MaskConeIndex::new(graph).mask_binding_feeds_capacity_form_attention(graph, mask)
 }
 
 /// Whether `mask` feeds *only* the standard additive causal-mask builder cone
 /// terminating at capacity-form `Attention` leaves, **allowing** the builder's
 /// window arithmetic to consume `Shape(mask)` (the DeepSeek-V2-Lite shape, which
-/// [`mask_binding_feeds_capacity_form_attention`] disqualifies from *static*
+/// [`MaskConeIndex::mask_binding_feeds_capacity_form_attention`] disqualifies from *static*
 /// freezing because `Shape(mask)` leaks the padded width into the multi-token
 /// prefill query-position `Slice`).
 ///
@@ -902,13 +1091,10 @@ pub(super) fn mask_binding_feeds_additive_causal_builder(graph: &Graph, mask: Va
 /// the results — cheap at load-time graph sizes, and keeps this analysis
 /// decoupled from how the engine layer happens to order its device bindings.
 pub(super) fn kv_capacity_write_eligible_concats(graph: &Graph) -> HashSet<NodeId> {
+    let index = MaskConeIndex::new(graph);
     let mut eligible = HashSet::new();
     for &input in &graph.inputs {
-        if let Ok(concats) = mask_binding_feeds_capacity_form_attention_impl(
-            graph,
-            input,
-            ShapeConsumptionPolicy::Allow,
-        ) {
+        if let Ok(concats) = index.mask_cone_walk(graph, input, ShapeConsumptionPolicy::Allow) {
             eligible.extend(concats);
         }
     }
@@ -963,284 +1149,12 @@ enum ConsumerRole {
     Mixes(String),
 }
 
-fn classify_mask_consumer(
-    graph: &Graph,
-    node: &Node,
-    slot: usize,
-    mask: ValueId,
-    consumers: &std::collections::HashMap<ValueId, Vec<(NodeId, usize)>>,
-    shape_policy: ShapeConsumptionPolicy,
-) -> ConsumerRole {
-    if is_capacity_form_attention_mask_input(node, slot) {
-        return ConsumerRole::Sink;
-    }
-    if kernel_input_uses_padded_capacity(node, slot) {
-        // `ReduceSum` is unconditionally padding-invariant. `Shape` returns the
-        // *physical* width, so it is only a safe leaf while its result is a dead
-        // end; once consumed, the padded `max_len` enters width arithmetic. That
-        // is fatal for multi-token prefill (the query-position window
-        // `Slice(CumSum(mask), Shape-q_seq, Shape)` selects the wrong rows), but
-        // harmless at `q_seq == 1`, where the window saturates to the same
-        // position for any width >= the valid length — hence the policy split.
-        if node.op_type == "Shape" && shape_policy == ShapeConsumptionPolicy::Disqualify {
-            let consumed = node.output_values().any(|out| consumers.contains_key(&out));
-            if consumed {
-                return ConsumerRole::Mixes(format!(
-                    "{} output is consumed, so the padded max_len would leak into \
-                     width-sensitive arithmetic (the prefill query-position window)",
-                    describe_node(node)
-                ));
-            }
-        }
-        return ConsumerRole::InvariantLeaf;
-    }
-    // `Expand` sets its output width from the *shape operand*, not from the mask.
-    // The substitution therefore stays uniform only when that operand is itself
-    // mask-derived: freezing the mask makes `Shape(mask)` report `max_len` too,
-    // and the mask is broadcast to exactly its own frozen width. Sourced from
-    // anywhere else, a frozen `max_len`-wide mask could not broadcast at all.
-    if node.is_default_domain() && node.op_type == "Expand" && slot == 0 {
-        return if expand_target_is_mask_derived(graph, node, mask) {
-            ConsumerRole::Propagate
-        } else {
-            ConsumerRole::Mixes(format!(
-                "{}[input {slot}] broadcasts the mask to a target shape not derived from \
-                 Shape(mask), so the frozen width would not match the target",
-                describe_node(node)
-            ))
-        };
-    }
-    if is_additive_mask_builder_op(node) {
-        return ConsumerRole::Propagate;
-    }
-    // A decomposed attention score combines the additive mask with the raw
-    // `Q @ Kᵀ` score via `Add` rather than an in-op `Attention`/`GroupQuery
-    // Attention` cache. The substitution stays uniform through this `Add`
-    // exactly when the *other* operand's length axis is itself capacity-
-    // consistent — i.e. it structurally derives from the same KV-cache append
-    // that the present-KV widening in `dispatch.rs` already treats as physical
-    // capacity (see [`derives_from_kv_cache_growth`]). GLM-5.2's indexer `Add`
-    // combines the mask with a logical-width score sourced from neither the
-    // mask nor a KV-cache append, so it still falls to the `Mixes` branch below.
-    if node.is_default_domain() && node.op_type == "Add" && node.inputs.len() == 2 {
-        let other = node.inputs[1 - slot];
-        return if other.is_some_and(|value| derives_from_kv_cache_growth(graph, value)) {
-            ConsumerRole::Propagate
-        } else {
-            ConsumerRole::Mixes(format!(
-                "{}[input {slot}] adds the mask to an operand that does not itself derive \
-                 from a KV-cache append, so freezing would compare max_len against a value \
-                 still at its logical length",
-                describe_node(node)
-            ))
-        };
-    }
-    // A decomposed attention score may append a fixed-size extra column (e.g. a
-    // per-head learned "attention sink" bias) onto the masked score *before* the
-    // softmax that neutralises padding, via `Concat`. `Concat` only appends —
-    // it never reorders or truncates the mask-derived operand — so the
-    // substitution stays uniform as long as every *other* operand is
-    // structurally independent of it: neither derived from the mask cone itself
-    // nor from a KV-cache append (the two things whose size actually changes
-    // under the substitution). A `Concat` operand that fails that independence
-    // check would silently change size between the logical and frozen forms,
-    // so it disqualifies the binding instead.
-    if node.is_default_domain() && node.op_type == "Concat" {
-        let independent = node.inputs.iter().enumerate().all(|(i, input)| {
-            i == slot || input.is_none_or(|value| !derives_from_kv_cache_growth(graph, value))
-        });
-        return if independent {
-            ConsumerRole::Propagate
-        } else {
-            ConsumerRole::Mixes(format!(
-                "{}[input {slot}] concatenates the mask-derived value with an operand that \
-                 also derives from a KV-cache append, so the two would not stay the same \
-                 size once the mask is frozen",
-                describe_node(node)
-            ))
-        };
-    }
-    // A default-domain `Softmax` that normalises over the mask's own (last)
-    // axis is the decomposed-attention neutralisation point: `-inf` mask lanes
-    // become exact-zero probability there, so nothing needs to be tracked past
-    // it (mirrors capacity-form `Attention`'s internal padding treatment). A
-    // `Softmax` over any other axis would not neutralise the length axis at
-    // all, so it is deliberately excluded and falls to the catch-all below.
-    //
-    // The *default* when `axis` is absent is opset-dependent, not just a
-    // spelling convenience: opset >= 13 defaults to `-1` with plain per-axis
-    // normalization (identical to an explicit `-1`), but opset <= 12 defaults
-    // to `1` with "coerce to 2D" semantics that merge every dim from `axis`
-    // onward into one normalization group — for a rank > 2 tensor that mixes
-    // in axes *other than* the length axis, so it would not purely neutralise
-    // it. Since this call site has no tensor rank to confirm axis == rank - 1
-    // in that case, an absent attribute is only ever treated as safe under
-    // opset >= 13, where the default is unambiguously the last axis alone.
-    if node.is_default_domain() && node.op_type == "Softmax" {
-        let axis = node.attr("axis").and_then(Attribute::as_int);
-        let normalizes_length_axis = match axis {
-            Some(-1) => true,
-            Some(_) => false,
-            None => effective_opset(graph, node) >= 13,
-        };
-        return if normalizes_length_axis {
-            ConsumerRole::Sink
-        } else {
-            ConsumerRole::Mixes(format!(
-                "{} normalizes over an axis other than the last (or defaults to opset <= 12's \
-                 axis=1 coerce-to-2D semantics, which is not confirmed to be the last axis \
-                 alone), so it would not neutralise the mask's padded lanes before a \
-                 non-padding-aware consumer",
-                describe_node(node)
-            ))
-        };
-    }
-    // Everything else combines the mask with a value whose extent came from
-    // elsewhere, or consumes it in a shape not recognised above.
-    ConsumerRole::Mixes(format!(
-        "{}[input {slot}] is outside the additive causal-mask builder set, so it \
-         sources the mask length axis from another value",
-        describe_node(node)
-    ))
-}
-
-/// Whether `expand`'s shape operand (input 1) is derived from `Shape(mask)`.
-///
-/// Only the mask's own length axis has to come from the mask; the other axes of
-/// the target (batch, query length — typically `Shape(input_ids)`) do not carry
-/// the mask length and are unaffected by the substitution.
-fn expand_target_is_mask_derived(graph: &Graph, expand: &Node, mask: ValueId) -> bool {
-    use std::collections::{HashSet, VecDeque};
-
-    let mut producer: std::collections::HashMap<ValueId, NodeId> = std::collections::HashMap::new();
-    for (node_id, node) in graph.nodes.iter() {
-        for out in node.output_values() {
-            producer.insert(out, node_id);
-        }
-    }
-    let Some(Some(target)) = expand.inputs.get(1).copied() else {
-        return false;
-    };
-    let mut seen: HashSet<ValueId> = HashSet::new();
-    let mut frontier: VecDeque<ValueId> = VecDeque::new();
-    frontier.push_back(target);
-    while let Some(value) = frontier.pop_front() {
-        if !seen.insert(value) {
-            continue;
-        }
-        let Some(&node_id) = producer.get(&value) else {
-            continue;
-        };
-        let node = graph.node(node_id);
-        if node.op_type == "Shape" && node.inputs.first().copied().flatten() == Some(mask) {
-            return true;
-        }
-        for input in node.inputs.iter().flatten() {
-            frontier.push_back(*input);
-        }
-    }
-    false
-}
-
-/// Walks the mask cone and, on success, also returns every
-/// [`is_kv_cache_growth_concat`] node the walk structurally proved safe to
-/// rewrite into an in-place capacity write (see
-/// [`kv_capacity_write_eligible_concats`]). Kept as one walk rather than a
-/// separate graph-wide scan: the K-role (score) and V-role (value) concats
-/// are byproducts of the *same* padding-neutralization proof this function
-/// already computes for the mask itself, not an independent question.
 fn mask_binding_feeds_capacity_form_attention_impl(
     graph: &Graph,
     mask: ValueId,
     shape_policy: ShapeConsumptionPolicy,
 ) -> std::result::Result<HashSet<NodeId>, String> {
-    use std::collections::{HashMap, HashSet, VecDeque};
-
-    // value → consumers as (node id, input slot).
-    let mut consumers: HashMap<ValueId, Vec<(NodeId, usize)>> = HashMap::new();
-    for (node_id, node) in graph.nodes.iter() {
-        for (slot, value) in node.inputs.iter().enumerate() {
-            if let Some(vid) = value {
-                consumers.entry(*vid).or_default().push((node_id, slot));
-            }
-        }
-    }
-    let graph_outputs: HashSet<ValueId> = graph.outputs.iter().copied().collect();
-
-    let mut visited: HashSet<ValueId> = HashSet::new();
-    let mut frontier: VecDeque<ValueId> = VecDeque::new();
-    frontier.push_back(mask);
-    let mut reached_attention = false;
-    // Score-role (K): an `Add` classified `Propagate` proves its *other*
-    // operand safe by definition (see `classify_mask_consumer`'s `Add` rule) —
-    // recover which append that operand derives from, if any.
-    let mut score_role_concats: HashSet<NodeId> = HashSet::new();
-    // Outputs of every `Softmax` this walk classified `Sink`, for the value-role
-    // forward search below.
-    let mut sink_softmax_outputs: Vec<ValueId> = Vec::new();
-    while let Some(value) = frontier.pop_front() {
-        if !visited.insert(value) {
-            continue;
-        }
-        // A mask-derived value must not escape as a graph output under a frozen
-        // (physical-width) mask. This includes the root mask binding itself: if
-        // the binding is *also* a graph output, freezing it to physical width
-        // would leak the padded `max_len` into whatever consumes that output, so
-        // the binding must keep exposing its logical valid length. (Input
-        // bindings can in principle also be graph outputs, so the root is not
-        // exempt.)
-        if graph_outputs.contains(&value) {
-            return Err(format!(
-                "mask-derived value {value:?} escapes as a graph output, so freezing the mask \
-                 to physical width would leak the padded max_len to whatever consumes it"
-            ));
-        }
-        for &(node_id, slot) in consumers.get(&value).map_or(&[][..], Vec::as_slice) {
-            let node = graph.node(node_id);
-            match classify_mask_consumer(graph, node, slot, mask, &consumers, shape_policy) {
-                ConsumerRole::Sink => {
-                    reached_attention = true;
-                    if node.is_default_domain() && node.op_type == "Softmax" {
-                        sink_softmax_outputs.extend(node.output_values());
-                    }
-                }
-                ConsumerRole::InvariantLeaf => {}
-                ConsumerRole::Propagate => {
-                    if node.is_default_domain() && node.op_type == "Add" && node.inputs.len() == 2 {
-                        let other = node.inputs[1 - slot];
-                        if let Some(concat_id) =
-                            other.and_then(|value| kv_cache_growth_concat_source(graph, value))
-                        {
-                            score_role_concats.insert(concat_id);
-                        }
-                    }
-                    frontier.extend(node.output_values());
-                }
-                ConsumerRole::Mixes(reason) => return Err(reason),
-            }
-        }
-    }
-    if !reached_attention {
-        return Err(String::from(
-            "the mask cone never reached a capacity-form Attention mask input",
-        ));
-    }
-    let mut eligible = score_role_concats;
-    for output in sink_softmax_outputs {
-        for (matmul_id, probs_slot) in forward_shape_preserving_matmul_consumers(graph, output) {
-            let matmul = graph.node(matmul_id);
-            if matmul.inputs.len() != 2 {
-                continue;
-            }
-            let Some(other) = matmul.inputs[1 - probs_slot] else {
-                continue;
-            };
-            if let Some(concat_id) = kv_cache_growth_concat_source(graph, other) {
-                eligible.insert(concat_id);
-            }
-        }
-    }
-    Ok(eligible)
+    MaskConeIndex::new(graph).mask_cone_walk(graph, mask, shape_policy)
 }
 
 /// `name(OpType)`, or `<unnamed>(OpType)` — the shared spelling for every node

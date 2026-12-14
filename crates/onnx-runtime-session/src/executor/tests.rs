@@ -4306,6 +4306,163 @@ fn expand_with_foreign_target_is_rejected() {
 }
 
 #[test]
+fn precomputed_input_binding_shape_policies_match_mask_and_kv_alias_semantics() {
+    let make_runnable = |mut graph: Graph| {
+        graph.opset_imports.insert(String::new(), 23);
+        let free: Vec<ValueId> = graph
+            .values
+            .iter()
+            .filter_map(|(vid, val)| {
+                (val.producer.is_none()
+                    && !graph.inputs.contains(&vid)
+                    && !graph.initializers.contains_key(&vid))
+                .then_some(vid)
+            })
+            .collect();
+        for vid in free {
+            graph.add_input(vid);
+        }
+        build_main_exec(graph)
+    };
+
+    // 1) Decode-freeze-safe-only mask (`Shape(mask)` consumed by `Expand`).
+    let (decode_safe_graph, decode_safe_mask) = expand_mask_builder_graph(true);
+    let exec_decode_safe = make_runnable(decode_safe_graph);
+    assert_eq!(
+        exec_decode_safe
+            .input_binding_shape_policies
+            .get(&decode_safe_mask),
+        Some(&InputBindingShapePolicy {
+            uses_physical_capacity: false,
+            uses_padded_capacity: false,
+            decode_freeze_safe_mask: true,
+        })
+    );
+    let mut mask_buf = vec![0i64; 8];
+    let spec = crate::tensor::ExternalMemorySpec::input(
+        "attention_mask",
+        None::<&str>,
+        DataType::Int64,
+        vec![1, 8],
+        vec![1, 4],
+        mask_buf.as_mut_ptr().cast(),
+        mask_buf.len() * std::mem::size_of::<i64>(),
+    );
+    // SAFETY: `mask_buf` outlives `binding` and matches the declared shape/alignment.
+    let binding = unsafe { exec_decode_safe.device_binding_from_external_memory(spec) }.unwrap();
+    assert!(binding.exposes_logical_input_shape());
+    assert!(binding.mask_decode_freeze_safe());
+
+    // 2) Disqualified mask (`Expand` target from foreign input).
+    let (foreign_graph, foreign_mask) = expand_mask_builder_graph(false);
+    let exec_foreign = make_runnable(foreign_graph);
+    assert_eq!(
+        exec_foreign.input_binding_shape_policies.get(&foreign_mask),
+        Some(&InputBindingShapePolicy {
+            uses_physical_capacity: false,
+            uses_padded_capacity: false,
+            decode_freeze_safe_mask: false,
+        })
+    );
+    let spec_foreign = crate::tensor::ExternalMemorySpec::input(
+        "attention_mask",
+        None::<&str>,
+        DataType::Int64,
+        vec![1, 8],
+        vec![1, 4],
+        mask_buf.as_mut_ptr().cast(),
+        mask_buf.len() * std::mem::size_of::<i64>(),
+    );
+    // SAFETY: `mask_buf` outlives `binding_foreign`.
+    let binding_foreign =
+        unsafe { exec_foreign.device_binding_from_external_memory(spec_foreign) }.unwrap();
+    assert!(binding_foreign.exposes_logical_input_shape());
+    assert!(!binding_foreign.mask_decode_freeze_safe());
+
+    // 3) Static padded-safe mask + KV alias input (`binds_output = true`).
+    let mut kv_graph = Graph::new();
+    kv_graph.opset_imports.insert(String::new(), 23);
+    let mask = kv_graph.create_named_value("attention_mask", DataType::Int64, static_shape([1, 8]));
+    let q = kv_graph.create_named_value("q", DataType::Float32, static_shape([1, 1, 1, 4]));
+    let past_k =
+        kv_graph.create_named_value("past_k", DataType::Float32, static_shape([1, 1, 8, 4]));
+    let idx = kv_graph.create_named_value("idx", DataType::Int64, static_shape([1, 1, 1, 4]));
+    let upd = kv_graph.create_named_value("upd", DataType::Float32, static_shape([1, 1, 1, 4]));
+    for id in [mask, q, past_k, idx, upd] {
+        kv_graph.add_input(id);
+    }
+    let present_k =
+        kv_graph.create_named_value("present_k", DataType::Float32, static_shape([1, 1, 8, 4]));
+    let mut scatter = Node::new(
+        NodeId(0),
+        "ScatterElements",
+        vec![Some(past_k), Some(idx), Some(upd)],
+        vec![present_k],
+    );
+    scatter.attributes.insert("axis".into(), Attribute::Int(2));
+    kv_graph.insert_node(scatter);
+    let mask_bool = kv_graph.create_value(DataType::Bool, static_shape([1, 8]));
+    let mut cast = Node::new(NodeId(1), "Cast", vec![Some(mask)], vec![mask_bool]);
+    cast.attributes
+        .insert("to".into(), Attribute::Int(DataType::Bool as i64));
+    kv_graph.insert_node(cast);
+    let attn_out = kv_graph.create_value(DataType::Float32, static_shape([1, 1, 1, 4]));
+    kv_graph.insert_node(capacity_form_attention(2, q, mask_bool, attn_out));
+    kv_graph.add_output(present_k);
+    kv_graph.add_output(attn_out);
+
+    let exec_kv = build_main_exec(kv_graph);
+    assert_eq!(
+        exec_kv.input_binding_shape_policies.get(&mask),
+        Some(&InputBindingShapePolicy {
+            uses_physical_capacity: false,
+            uses_padded_capacity: true,
+            decode_freeze_safe_mask: true,
+        })
+    );
+    assert_eq!(
+        exec_kv.input_binding_shape_policies.get(&past_k),
+        Some(&InputBindingShapePolicy {
+            uses_physical_capacity: false,
+            uses_padded_capacity: false,
+            decode_freeze_safe_mask: false,
+        })
+    );
+    let mut kv_buf = vec![0f32; 32];
+    let spec_kv = crate::tensor::ExternalMemorySpec::input(
+        "past_k",
+        Some("present_k"),
+        DataType::Float32,
+        vec![1, 1, 8, 4],
+        vec![1, 1, 8, 4],
+        kv_buf.as_mut_ptr().cast(),
+        kv_buf.len() * std::mem::size_of::<f32>(),
+    );
+    // SAFETY: `kv_buf` outlives `kv_binding`.
+    let kv_binding = unsafe { exec_kv.device_binding_from_external_memory(spec_kv) }.unwrap();
+    assert!(kv_binding.exposes_logical_input_shape());
+    assert!(!kv_binding.mask_decode_freeze_safe());
+    assert!(!exec_kv.binding_consumers_use_physical_capacity(past_k));
+    assert!(exec_kv.binding_consumers_use_padded_capacity(mask));
+    assert!(exec_kv.binding_mask_is_decode_freeze_safe(mask));
+    // Unrecognized input name defaults safely to `(false, false)`.
+    let spec_unknown = crate::tensor::ExternalMemorySpec::input(
+        "nonexistent_input",
+        None::<&str>,
+        DataType::Float32,
+        vec![1, 4],
+        vec![1, 4],
+        kv_buf.as_mut_ptr().cast(),
+        4 * std::mem::size_of::<f32>(),
+    );
+    // SAFETY: `kv_buf` outlives `unknown_binding`.
+    let unknown_binding =
+        unsafe { exec_kv.device_binding_from_external_memory(spec_unknown) }.unwrap();
+    assert!(!unknown_binding.exposes_logical_input_shape());
+    assert!(!unknown_binding.mask_decode_freeze_safe());
+}
+
+#[test]
 fn minimal_cast_to_capacity_attention_routes_to_padded_capacity() {
     use onnx_runtime_ir::static_shape;
     // The tiny-fixture shape: attention_mask → Cast(bool) → capacity-form Attention.

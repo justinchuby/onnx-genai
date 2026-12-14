@@ -377,9 +377,12 @@ fn resolve_header_topology(
         index.metadata.get("general.architecture"),
         Some(GgufMetadataValue::String("qwen4exp"))
     ) {
-        if !matches!(options.cache_dtype, DataType::Float32 | DataType::Float16) {
+        if !matches!(
+            options.cache_dtype,
+            DataType::Float32 | DataType::Float16 | DataType::Float8E4M3FN
+        ) {
             return Err(MobiusError::InvalidArgument(
-                "hybrid text task requires F32 or fixed-capacity F16 K/V storage".into(),
+                "hybrid text task requires F32 or fixed-capacity F16/FP8 K/V storage".into(),
             ));
         }
         let facts = qwen4exp_facts::Qwen4ExpDefinition::from_index(

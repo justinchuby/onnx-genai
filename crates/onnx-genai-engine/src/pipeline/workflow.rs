@@ -5567,6 +5567,17 @@ pub(crate) fn literal_element_bytes(
                     .to_vec(),
                 DataType::BFloat16,
             )),
+            "float8_e4m3fn" | "fp8_e4m3fn" | "float8_e4m3" | "fp8_e4m3" => {
+                let options = onnx_runtime_ep_api::float8_cast::CastAttributes::defaults(19)
+                    .resolve(
+                        "Cast",
+                        onnx_runtime_ir::DataType::Float32,
+                        onnx_runtime_ir::DataType::Float8E4M3FN,
+                    )
+                    .map_err(|e| anyhow::anyhow!("{e}"))?;
+                let code = onnx_runtime_ep_api::float8_cast::Float8::E4M3FN.encode(*value, options);
+                Ok((vec![code], DataType::Float8E4M3FN))
+            }
             _ => anyhow::bail!(
                 "floating-point workflow literal is incompatible with declared dtype '{dtype}'"
             ),

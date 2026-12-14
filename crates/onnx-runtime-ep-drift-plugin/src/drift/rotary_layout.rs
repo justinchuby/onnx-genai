@@ -1,14 +1,56 @@
 //! Lower a split-half rotary layout with its original read order.
 
-use onnx_runtime_ir::pattern::MatchSession;
+use std::sync::LazyLock;
+
+use onnx_runtime_ir::pattern::{Match, MatchSession, Pattern};
 use onnx_runtime_ir::{DataType, Graph, Node, NodeId, ValueId};
+use onnx_runtime_optimizer::recognition::{capture_node, capture_value};
 
 use super::{
     Result,
     builder::{Builder, Tensor, Value},
     graph::{constant_i64, logical_shape},
     invalid,
+    rewrite::{closed_options, compile_pattern, no_artifacts_or_overload},
 };
+
+static PARTIAL_ROPE: LazyLock<Pattern> = LazyLock::new(|| {
+    compile_pattern(
+        "(input, cos, sin, f_args:slots[2:*], a_args:slots[2:*], b_args:slots[2:*], t_args:slots[2:*], cos_ax, sin_ax) => {
+            front = Slice(input, ...f_args)
+            first = Slice(front, ...a_args)
+            second = Slice(front, ...b_args)
+            neg = Neg(second)
+            swapped = Concat(neg, first)
+            cos_u = Unsqueeze(cos, cos_ax)
+            sin_u = Unsqueeze(sin, sin_ax)
+            product = Mul(front, cos_u)
+            cross = Mul(swapped, sin_u)
+            rotated = Add(product, cross)
+            tail = Slice(input, ...t_args)
+            out = Concat(rotated, tail)
+            return out
+        }",
+    )
+});
+
+static FULL_ROPE: LazyLock<Pattern> = LazyLock::new(|| {
+    compile_pattern(
+        "(input, cos, sin, f_args:slots[2:*], a_args:slots[2:*], b_args:slots[2:*], cos_ax, sin_ax) => {
+            front = Slice(input, ...f_args)
+            first = Slice(front, ...a_args)
+            second = Slice(front, ...b_args)
+            neg = Neg(second)
+            swapped = Concat(neg, first)
+            cos_u = Unsqueeze(cos, cos_ax)
+            sin_u = Unsqueeze(sin, sin_ax)
+            product = Mul(front, cos_u)
+            cross = Mul(swapped, sin_u)
+            out = Add(product, cross)
+            return out
+        }",
+    )
+});
 
 pub(super) struct FusedRms {
     pub(super) scale: ValueId,
@@ -28,30 +70,47 @@ pub(super) struct RotaryLayout {
 pub(super) fn recognize(
     graph: &Graph,
     root: &Node,
-    matcher: &MatchSession,
+    matcher: &MatchSession<'_>,
     allow_rms: bool,
 ) -> Option<RotaryLayout> {
-    let producer = |id| graph.value(id).producer.and_then(|id| graph.try_node(id));
-    let plain = |node: &Node, op: &str| {
-        node.is_default_domain()
-            && node.op_type == op
-            && node.overload.is_empty()
-            && !node.has_runtime_artifact()
-            && node.attributes.is_empty()
+    if !root.is_default_domain() {
+        return None;
+    }
+    let (pattern, has_tail) = match root.op_type.as_str() {
+        "Concat" => (&*PARTIAL_ROPE, true),
+        "Add" => (&*FULL_ROPE, false),
+        _ => return None,
     };
-    let concat = |node: &Node| {
+    let mut found = None;
+    let _ = matcher.visit_at(pattern, root.id, closed_options(), |matched| {
+        if let Some(layout) = validate_rope_match(graph, &matched, has_tail, allow_rms) {
+            found = Some(layout);
+            return Ok(false);
+        }
+        Ok(true)
+    });
+    found
+}
+
+fn validate_rope_match(
+    graph: &Graph,
+    matched: &Match<'_>,
+    has_tail: bool,
+    allow_rms: bool,
+) -> Option<RotaryLayout> {
+    if !no_artifacts_or_overload(graph, matched) {
+        return None;
+    }
+    let producer = |id| graph.value(id).producer.and_then(|id| graph.try_node(id));
+    let plain = |node: &Node| node.is_default_domain() && node.attributes.is_empty();
+    let concat_last = |node: &Node| {
         node.is_default_domain()
-            && node.op_type == "Concat"
-            && node.overload.is_empty()
-            && !node.has_runtime_artifact()
             && node.attributes.len() == 1
             && node.attr("axis").and_then(|a| a.as_int()) == Some(-1)
     };
-    let slice = |id| {
-        let node = producer(id)?;
+    let slice_bounds = |name: &str| -> Option<(usize, usize)> {
+        let node = graph.node(capture_node(matched, name).ok()?);
         if !crate::slice::is_slice(node, graph.effective_opset(node)?)
-            || !node.overload.is_empty()
-            || node.has_runtime_artifact()
             || !node.attributes.is_empty()
             || node.inputs.len() != 4
             || constant_i64(graph, node, 3).ok()?.as_slice() != [-1]
@@ -64,65 +123,44 @@ pub(super) fn recognize(
         let [end] = *constant_i64(graph, node, 2).ok()?.as_slice() else {
             return None;
         };
-        Some((
-            node.id,
-            node.inputs[0]?,
-            usize::try_from(start).ok()?,
-            usize::try_from(end).ok()?,
-        ))
+        Some((usize::try_from(start).ok()?, usize::try_from(end).ok()?))
     };
-    let [Some(output)] = root.outputs.as_slice() else {
-        return None;
-    };
-    let (add, tail) = if concat(root) {
-        let [Some(rotated), Some(tail)] = root.inputs.as_slice() else {
+    for name in ["neg", "cos_u", "sin_u", "product", "cross"] {
+        if !plain(graph.node(capture_node(matched, name).ok()?)) {
             return None;
-        };
-        (producer(*rotated)?, Some(*tail))
-    } else {
-        (root, None)
-    };
-    if !plain(add, "Add") {
+        }
+    }
+    if !concat_last(graph.node(capture_node(matched, "swapped").ok()?)) {
         return None;
     }
-    let [Some(a), Some(b)] = add.inputs.as_slice() else {
-        return None;
-    };
-    let product = producer(*a)?;
-    let cross = producer(*b)?;
-    if !plain(product, "Mul") || !plain(cross, "Mul") {
-        return None;
-    }
-    let [Some(front), Some(cos)] = product.inputs.as_slice() else {
-        return None;
-    };
-    let [Some(swapped), Some(sin)] = cross.inputs.as_slice() else {
-        return None;
-    };
-    let (front_node, input, 0, rotary) = slice(*front)? else {
-        return None;
-    };
-    let permutation = producer(*swapped)?;
-    if !concat(permutation) {
+    if has_tail {
+        if !plain(graph.node(capture_node(matched, "rotated").ok()?))
+            || !concat_last(graph.node(capture_node(matched, "out").ok()?))
+        {
+            return None;
+        }
+    } else if !plain(graph.node(capture_node(matched, "out").ok()?)) {
         return None;
     }
-    let [Some(negative), Some(first)] = permutation.inputs.as_slice() else {
-        return None;
-    };
-    let neg = producer(*negative)?;
-    if !plain(neg, "Neg") {
+    if constant_i64(graph, graph.node(capture_node(matched, "cos_u").ok()?), 1)
+        .ok()?
+        .as_slice()
+        != [2]
+        || constant_i64(graph, graph.node(capture_node(matched, "sin_u").ok()?), 1)
+            .ok()?
+            .as_slice()
+            != [2]
+    {
         return None;
     }
-    let [Some(second)] = neg.inputs.as_slice() else {
+    let (0, rotary) = slice_bounds("front")? else {
         return None;
     };
-    let (first_node, first_input, 0, mid) = slice(*first)? else {
+    let (0, mid) = slice_bounds("first")? else {
         return None;
     };
-    let (second_node, second_input, start, end) = slice(*second)?;
-    if first_input != *front
-        || second_input != *front
-        || start != mid
+    let (start, end) = slice_bounds("second")?;
+    if start != mid
         || end != rotary
         || mid.checked_mul(2)? != rotary
         || mid == 0
@@ -130,16 +168,10 @@ pub(super) fn recognize(
     {
         return None;
     }
-    let unbroadcast = |id| {
-        let node = producer(id)?;
-        let [Some(input), Some(_)] = node.inputs.as_slice() else {
-            return None;
-        };
-        (plain(node, "Unsqueeze") && constant_i64(graph, node, 1).ok()?.as_slice() == [2])
-            .then_some((node.id, *input))
-    };
-    let (cos_node, cos) = unbroadcast(*cos)?;
-    let (sin_node, sin) = unbroadcast(*sin)?;
+    let input = capture_value(matched, "input").ok()?;
+    let cos = capture_value(matched, "cos").ok()?;
+    let sin = capture_value(matched, "sin").ok()?;
+    let output = capture_value(matched, "out").ok()?;
     let [1, rows, heads, width] = *logical_shape(graph, input).ok()?.as_slice() else {
         return None;
     };
@@ -147,40 +179,25 @@ pub(super) fn recognize(
         || heads == 0
         || rotary > width
         || !width.is_multiple_of(4)
-        || logical_shape(graph, *output).ok()? != [1, rows, heads, width]
+        || logical_shape(graph, output).ok()? != [1, rows, heads, width]
         || [cos, sin]
             .into_iter()
             .any(|x| logical_shape(graph, x).ok().as_deref() != Some(&[1, rows, rotary]))
-        || [input, cos, sin, *output]
+        || [input, cos, sin, output]
             .into_iter()
             .any(|x| graph.value(x).dtype != DataType::Float32)
     {
         return None;
     }
-    let mut removed = vec![
-        front_node,
-        first_node,
-        second_node,
-        neg.id,
-        permutation.id,
-        cos_node,
-        sin_node,
-        product.id,
-        cross.id,
-    ];
-    if let Some(tail) = tail {
-        let (tail_node, source, start, end) = slice(tail)?;
-        if source != input || start != rotary || end != width {
+    if has_tail {
+        let (tail_start, tail_end) = slice_bounds("tail")?;
+        if tail_start != rotary || tail_end != width {
             return None;
         }
-        removed.extend([tail_node, add.id]);
     } else if rotary != width {
         return None;
     }
-    removed.push(root.id);
-    if matcher.first_escaping_use(&removed, &[*output]).is_some() {
-        return None;
-    }
+    let mut removed = matched.nodes().to_vec();
     // Fuse a private preceding `RMSNormalization` (e.g. QSA Q/K RMSNorm ->
     // optional Reshape/no-op Transpose -> RoPE) when width <= 256 so one 32-lane
     // simdgroup normalizes and rotates each head in registers + 1 KB threadgroup
@@ -300,7 +317,7 @@ pub(super) fn recognize(
         input: final_input,
         cos,
         sin,
-        output: *output,
+        output,
         rms: fused_rms,
         rotary,
         removed,

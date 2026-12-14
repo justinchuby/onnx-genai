@@ -31,10 +31,11 @@ pub(super) struct AttentionSpec {
     present: bool,
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) enum FlatCache {
     Float32,
     PackedF16,
+    PackedF8E4M3,
 }
 
 impl AttentionSpec {
@@ -219,7 +220,7 @@ impl AttentionSpec {
                 })
             })
             .transpose()?;
-        let bound = bool_mask && queries == 1 && (128..=65536).contains(&keys);
+        let bound = bool_mask && queries == 1 && (128..=1_048_576).contains(&keys);
         let mask_limit = mask_limit.filter(|_| {
             bound
                 && past == 0
@@ -232,9 +233,9 @@ impl AttentionSpec {
         // Limit unbounded scans to 1 KiB. A shared bound can admit a larger
         // scratch row without scanning its invisible tail.
         let max_keys = if mask_limit.is_some() {
-            bounded_decode_keys.max(131_072)
+            bounded_decode_keys.max(1_048_576)
         } else {
-            131_072
+            1_048_576
         };
         let fuse_scores = metal_subgroup
             && batch == 1
@@ -374,7 +375,169 @@ impl AttentionSpec {
         }
     }
 
+    /// Check whether this Attention node supports direct sparse-indexed
+    /// execution from `[1, expected_rows, W]` indices over `expected_keys`.
+    pub(crate) fn supports_sparse_indexed(
+        &self,
+        shapes: &[Vec<usize>],
+        expected_rows: usize,
+        expected_keys: usize,
+    ) -> bool {
+        if self.external_cache || self.causal || self.present {
+            return false;
+        }
+        let Some(geometry) = self.geometry_with_options(shapes, false) else {
+            return false;
+        };
+        let [
+            batch,
+            _qh,
+            _kh,
+            queries,
+            keys,
+            past,
+            depth,
+            vd,
+            _,
+            _,
+            softcap,
+            scalar,
+            _,
+            window,
+            ..,
+        ] = geometry.geometry;
+        batch == 1
+            && past == 0
+            && queries == expected_rows as i32
+            && keys == expected_keys as i32
+            && window <= 0
+            && f32::from_bits(softcap as u32) == 0.0
+            && scalar == 0
+            && depth % 4 == 0
+            && vd % 4 == 0
+            && (4..=512).contains(&depth)
+            && (4..=512).contains(&vd)
+    }
+
+    /// Execute whole-graph Attention directly from compact deduplicated ascending
+    /// key indices `(unique_keys, counts)` produced by `visibility::emit_compact_indices`,
+    /// completely bypassing the O(S * ctx) boolean visibility mask.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn emit_graph_sparse_indexed(
+        &self,
+        builder: &mut crate::drift::builder::Builder,
+        inputs: &[Option<crate::drift::builder::Value>],
+        shapes: &[Vec<usize>],
+        [flat_key, flat_value]: [Option<FlatCache>; 2],
+        unique_keys: crate::drift::builder::Value,
+        counts: crate::drift::builder::Value,
+    ) -> Result<Vec<crate::drift::builder::Value>> {
+        let fail = || {
+            EpError::KernelFailed(
+                "ML Drift sparse-indexed Attention requires concrete batch=1 Q/K/V without external/past cache"
+                    .into(),
+            )
+        };
+        let geometry = self.geometry_with_options(shapes, false).ok_or_else(fail)?;
+        if self.external_cache || self.causal || self.present {
+            return Err(fail());
+        }
+        let [
+            batch,
+            qh,
+            kh,
+            queries,
+            keys,
+            past,
+            depth,
+            vd,
+            flags,
+            scale,
+            softcap,
+            scalar,
+            _,
+            window,
+            ..,
+        ] = geometry.geometry;
+        if batch != 1
+            || past != 0
+            || window > 0
+            || f32::from_bits(softcap as u32) != 0.0
+            || scalar != 0
+            || depth % 4 != 0
+            || vd % 4 != 0
+            || !(4..=512).contains(&depth)
+            || !(4..=512).contains(&vd)
+        {
+            return Err(fail());
+        }
+        let port = |slot: usize| inputs.get(slot).and_then(Option::as_ref).ok_or_else(fail);
+        let bind =
+            |builder: &mut crate::drift::builder::Builder, slot, heads, sequence, channels| {
+                if flags & 4 != 0 && sequence > 1 && heads > 1 {
+                    let value = builder.reshape(port(slot)?, [batch, sequence, heads, channels])?;
+                    let value = builder.transpose(&value, [0, 2, 1, 3])?;
+                    builder.reshape(&value, [1, batch * heads, sequence, channels])
+                } else {
+                    builder.reshape(port(slot)?, [1, batch * heads, sequence, channels])
+                }
+            };
+        let query = bind(builder, 0, qh, queries, depth)?;
+        let key = if flat_key.is_some() {
+            port(1)?.clone()
+        } else {
+            bind(builder, 1, kh, keys, depth)?
+        };
+        let value = if flat_value.is_some() {
+            port(2)?.clone()
+        } else {
+            bind(builder, 2, kh, keys, vd)?
+        };
+        let key_layout = flat_key.map(|storage| ([1, kh, keys, depth], storage));
+        let value_layout = flat_value.map(|storage| ([1, kh, keys, vd], storage));
+        let scale_f32 = f32::from_bits(scale as u32);
+        let mut output = if queries == 1 {
+            lowering::score_softmax_value_decode_sparse_indexed(
+                builder,
+                query,
+                key,
+                unique_keys,
+                counts,
+                scale_f32,
+                key_layout,
+                value,
+                value_layout,
+            )?
+        } else {
+            lowering::score_softmax_value_prefill_sparse_indexed(
+                builder,
+                query,
+                key,
+                value,
+                unique_keys,
+                counts,
+                scale_f32,
+                key_layout,
+                value_layout,
+            )?
+        };
+        if flags & 4 != 0 && queries > 1 && qh > 1 {
+            output = builder.reshape(&output, [batch, qh, queries, vd])?;
+            output = builder.transpose(&output, [0, 2, 1, 3])?;
+        }
+        let output = builder.reshape(&output, bhwc(&geometry.outputs[0]).ok_or_else(fail)?)?;
+        Ok(vec![output])
+    }
+
     fn geometry<'a>(&self, inputs: &'a [Vec<usize>]) -> Option<Attention<'a>> {
+        self.geometry_with_options(inputs, true)
+    }
+
+    fn geometry_with_options<'a>(
+        &self,
+        inputs: &'a [Vec<usize>],
+        require_materialized_scores: bool,
+    ) -> Option<Attention<'a>> {
         let Self {
             q_heads,
             kv_heads,
@@ -433,9 +596,35 @@ impl AttentionSpec {
         checked_dims(&[batch, kvh, total, depth])?;
         checked_dims(&[batch, kvh, total, vd])?;
         let score_shape = [batch, qh, qseq, total];
-        checked_dims(&score_shape)?;
+        if require_materialized_scores {
+            checked_dims(&score_shape)?;
+        } else {
+            // Sparse-indexed Attention never materializes the O(qh * qseq * total)
+            // score cube or O(qseq * total) mask; only validate individual axes.
+            for &dim in &score_shape {
+                if dim == 0 || dim > i32::MAX as usize {
+                    return None;
+                }
+            }
+        }
         let mask = if mask_present {
-            let dims = bhwc(inputs.get(3)?)?;
+            let dims = if require_materialized_scores {
+                bhwc(inputs.get(3)?)?
+            } else {
+                let raw = inputs.get(3)?;
+                if raw.is_empty() || raw.len() > 4 {
+                    return None;
+                }
+                let mut padded = [1i32; 4];
+                let offset = 4 - raw.len();
+                for (i, &dim) in raw.iter().enumerate() {
+                    if dim == 0 || dim > i32::MAX as usize {
+                        return None;
+                    }
+                    padded[offset + i] = dim as i32;
+                }
+                padded
+            };
             if !dims
                 .iter()
                 .zip(score_shape)

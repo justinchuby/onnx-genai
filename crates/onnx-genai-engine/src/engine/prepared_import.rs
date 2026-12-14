@@ -792,12 +792,13 @@ impl PreparedImport {
             .is_some_and(crate::tokenization::has_byte_decoder);
         ensure!(
             config.kv_cache_dtype == KvDType::F32,
-            "bare GGUF import requires the F32 logical paged KV codec; select kv_cache_dtype=F32 and use gguf_import.kv_storage for explicit F32/F16/BF16 graph storage"
+            "bare GGUF import requires the F32 logical paged KV codec; select kv_cache_dtype=F32 and use gguf_import.kv_storage for explicit F32/F16/BF16/FP8 graph storage"
         );
         let dtype = match policy.kv_storage {
             super::ImportedKvStorage::Float32 => onnx_runtime_ir::DataType::Float32,
             super::ImportedKvStorage::Float16 => onnx_runtime_ir::DataType::Float16,
             super::ImportedKvStorage::Bfloat16 => onnx_runtime_ir::DataType::BFloat16,
+            super::ImportedKvStorage::Float8E4M3Fn => onnx_runtime_ir::DataType::Float8E4M3FN,
         };
         checkpoint(ModelLoadPhase::BuildGraph)?;
         let sequence_source = if config.mmproj.is_some() {
@@ -1065,9 +1066,9 @@ fn config_selections(
         }).collect()
 }
 
-// Fixed sparse state reserves its full context on session start. Limit the
-// default to the validated Metal decode capacity (Split-K FlashDecoding +
-// rolling bitonic TopK validated through 16K).
+// Fixed sparse state reserves its full context on session start. Supports
+// validated Metal decode capacities up to 1M (1,048,576) with Split-K
+// FlashDecoding, rolling bitonic TopK, zero-SRAM visibility, and FP8/FP16 KV.
 fn prefer_fixed_sparse_qsa(context: usize, override_value: Option<&std::ffi::OsStr>) -> bool {
-    override_value.map_or((1..=16384).contains(&context), |value| value != "0")
+    override_value.map_or((1..=1_048_576).contains(&context), |value| value != "0")
 }

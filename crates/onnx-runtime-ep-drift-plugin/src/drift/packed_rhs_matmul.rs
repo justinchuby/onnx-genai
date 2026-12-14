@@ -1,81 +1,110 @@
 //! Keep row-major FP16 operands packed through narrow broadcast MatMul.
 
+use std::sync::LazyLock;
+
 use onnx_runtime_ep_api::Result;
+use onnx_runtime_ir::pattern::{MatchSession, Pattern};
 use onnx_runtime_ir::{DataType, Graph, Node, NodeId, ValueId};
+use onnx_runtime_optimizer::recognition::{capture_node, capture_value};
 
 use super::builder::{Builder, Tensor, Value};
+use super::rewrite::{closed_options, compile_pattern, no_artifacts_or_overload};
+
+static PACKED_RHS_MATMUL: LazyLock<Pattern> = LazyLock::new(|| {
+    compile_pattern(
+        "(left, right, axes:slots[0:*]) => {
+            widened = Cast(right)
+            transposed = Transpose(widened)
+            expanded = Unsqueeze(transposed, ...axes)
+            out = MatMul(left, expanded)
+            return out
+        }",
+    )
+});
+
+static MASKED_SCORES: LazyLock<Pattern> = LazyLock::new(|| {
+    compile_pattern(
+        "(scores, scale, mask, fill) => {
+            divided = Div(scores, scale)
+            out = Where(mask, divided, fill)
+            return out
+        }",
+    )
+});
 
 pub(super) struct Match {
     pub(super) left: ValueId,
     pub(super) right: ValueId,
+    pub(super) right_dtype: DataType,
     pub(super) views: [NodeId; 3],
     pub(super) relu: Option<(NodeId, ValueId)>,
 }
 
 impl Match {
-    pub(super) fn recognize(graph: &Graph, matmul: &Node) -> Option<Self> {
+    pub(super) fn recognize(
+        graph: &Graph,
+        session: &MatchSession<'_>,
+        matmul: &Node,
+    ) -> Option<Self> {
         if !plain(matmul, "MatMul") || !matmul.attributes.is_empty() {
             return None;
         }
-        let ([Some(left), Some(rhs)], [Some(output)]) =
-            (matmul.inputs.as_slice(), matmul.outputs.as_slice())
-        else {
+        let matched = session
+            .match_at(&PACKED_RHS_MATMUL, matmul.id, closed_options())
+            .ok()??;
+        if !no_artifacts_or_overload(graph, &matched) {
             return None;
-        };
+        }
+        let left = capture_value(&matched, "left").ok()?;
+        let right = capture_value(&matched, "right").ok()?;
+        let widened = capture_value(&matched, "widened").ok()?;
+        let transposed = capture_value(&matched, "transposed").ok()?;
+        let rhs = capture_value(&matched, "expanded").ok()?;
+        let output = capture_value(&matched, "out").ok()?;
+        let cast = graph.node(capture_node(&matched, "widened").ok()?);
+        let transpose = graph.node(capture_node(&matched, "transposed").ok()?);
+        let expand = graph.node(capture_node(&matched, "expanded").ok()?);
+
         let shape = |id| super::graph::logical_shape(graph, id).ok();
-        let [1, queries, heads, depth] = *shape(*left)?.as_slice() else {
+        let [1, queries, heads, depth] = *shape(left)?.as_slice() else {
             return None;
         };
-        let [1, 1, rhs_depth, keys] = *shape(*rhs)?.as_slice() else {
+        let [1, 1, rhs_depth, keys] = *shape(rhs)?.as_slice() else {
             return None;
+        };
+        let right_dtype = graph.value(right).dtype;
+        let align = match right_dtype {
+            DataType::Float16 => 8,
+            DataType::Float8E4M3FN => 16,
+            _ => return None,
         };
         if !(1..=16384).contains(&queries)
             || heads == 0
             || keys == 0
             || depth == 0
-            || !depth.is_multiple_of(8)
+            || !depth.is_multiple_of(align)
             || rhs_depth != depth
-            || shape(*output)?.as_slice() != [1, queries, heads, keys]
+            || shape(output)?.as_slice() != [1, queries, heads, keys]
+            || shape(transposed)?.as_slice() != [1, depth, keys]
+            || shape(right)?.as_slice() != [1, keys, depth]
+            || shape(widened)?.as_slice() != [1, keys, depth]
             || [left, rhs, output]
                 .into_iter()
-                .any(|&id| graph.value(id).dtype != DataType::Float32)
-        {
-            return None;
-        }
-        let expand = private_producer(graph, *rhs, matmul.id, 1, "Unsqueeze")?;
-        let [Some(transposed), ..] = expand.inputs.as_slice() else {
-            return None;
-        };
-        if shape(*transposed)?.as_slice() != [1, depth, keys] {
-            return None;
-        }
-        // Moving a singleton across another singleton preserves the wire order.
-        let transpose = private_producer(graph, *transposed, expand.id, 0, "Transpose")?;
-        if transpose.attributes.len() != 1
+                .any(|id| graph.value(id).dtype != DataType::Float32)
+            || transpose.attributes.len() != 1
             || transpose.attr("perm").and_then(|attr| attr.as_ints()) != Some(&[0, 2, 1])
-        {
-            return None;
-        }
-        let [Some(widened)] = transpose.inputs.as_slice() else {
-            return None;
-        };
-        let cast = private_producer(graph, *widened, transpose.id, 0, "Cast")?;
-        let [Some(right)] = cast.inputs.as_slice() else {
-            return None;
-        };
-        if crate::cast::cast_target(cast, graph.effective_opset(cast)?) != Some(DataType::Float32)
-            || graph.value(*right).dtype != DataType::Float16
-            || shape(*right)?.as_slice() != [1, keys, depth]
-            || shape(*widened)?.as_slice() != [1, keys, depth]
+            || crate::cast::cast_target(cast, graph.effective_opset(cast)?)
+                != Some(DataType::Float32)
         {
             return None;
         }
 
         Some(Self {
-            left: *left,
-            right: *right,
+            left,
+            right,
+            right_dtype,
             views: [cast.id, transpose.id, expand.id],
-            relu: private_relu(graph, *output),
+            relu: private_relu(graph, output),
         })
     }
 }
@@ -186,38 +215,43 @@ fn immutable_f32(graph: &Graph, id: ValueId) -> Option<f32> {
 
 // An invalid candidate's score is private to this Select, so its dot
 // products can be omitted entirely. Keep the original BOOL producer.
-pub(super) fn masked_scores(graph: &Graph, input: ValueId) -> Option<MaskedScores> {
+pub(super) fn masked_scores(
+    graph: &Graph,
+    session: &MatchSession<'_>,
+    input: ValueId,
+) -> Option<MaskedScores> {
     let div = sole_user(graph, input, 0)?;
-    let ([Some(_), Some(scale)], [Some(scores)]) = (div.inputs.as_slice(), div.outputs.as_slice())
-    else {
+    let [Some(divided)] = div.outputs.as_slice() else {
         return None;
     };
-    if !plain(div, "Div") || !div.attributes.is_empty() || graph.effective_opset(div)? < 7 {
-        return None;
-    }
-    let scale = immutable_f32(graph, *scale)?;
-    if !(scale.is_finite() && scale > 0.) {
-        return None;
-    }
-    let select = sole_user(graph, *scores, 1)?;
-    let ([Some(mask), Some(_), Some(fill)], [Some(output)]) =
-        (select.inputs.as_slice(), select.outputs.as_slice())
-    else {
-        return None;
-    };
-    if !plain(select, "Where")
+    let select = sole_user(graph, *divided, 1)?;
+    let matched = session
+        .match_at(&MASKED_SCORES, select.id, closed_options())
+        .ok()??;
+    if !no_artifacts_or_overload(graph, &matched)
+        || capture_value(&matched, "scores").ok()? != input
+        || !div.attributes.is_empty()
         || !select.attributes.is_empty()
+        || graph.effective_opset(div)? < 7
         || graph.effective_opset(select)? < 9
-        || immutable_f32(graph, *fill)? != f32::NEG_INFINITY
-        || graph.value(*mask).dtype != DataType::Bool
-        || [scores, output]
+    {
+        return None;
+    }
+    let scale = immutable_f32(graph, capture_value(&matched, "scale").ok()?)?;
+    let fill = immutable_f32(graph, capture_value(&matched, "fill").ok()?)?;
+    let mask = capture_value(&matched, "mask").ok()?;
+    let output = capture_value(&matched, "out").ok()?;
+    if !(scale.is_finite() && scale > 0.)
+        || fill != f32::NEG_INFINITY
+        || graph.value(mask).dtype != DataType::Bool
+        || [*divided, output]
             .into_iter()
-            .any(|&id| graph.value(id).dtype != DataType::Float32)
+            .any(|id| graph.value(id).dtype != DataType::Float32)
     {
         return None;
     }
     let shape = super::graph::logical_shape(graph, input).ok()?;
-    if [*mask, *scores, *output]
+    if [mask, *divided, output]
         .into_iter()
         .any(|id| super::graph::logical_shape(graph, id).ok().as_ref() != Some(&shape))
     {
@@ -226,31 +260,17 @@ pub(super) fn masked_scores(graph: &Graph, input: ValueId) -> Option<MaskedScore
     Some(MaskedScores {
         divide: div.id,
         select: select.id,
-        mask: *mask,
-        output: *output,
+        mask,
+        output,
         scale,
     })
-}
-
-fn private_producer<'a>(
-    graph: &'a Graph,
-    output: ValueId,
-    consumer: NodeId,
-    slot: u32,
-    op: &str,
-) -> Option<&'a Node> {
-    let producer = graph.node(graph.value(output).producer?);
-    (plain(producer, op)
-        && producer.outputs.as_slice() == [Some(output)]
-        && !graph.outputs.contains(&output)
-        && graph.uses(output).as_slice() == [(consumer, slot)])
-    .then_some(producer)
 }
 
 pub(super) fn emit(
     builder: &mut Builder,
     left: &Value,
     right: &Value,
+    right_dtype: DataType,
     output: Tensor,
     relu: bool,
     sum_heads: bool,
@@ -260,8 +280,371 @@ pub(super) fn emit(
         return Err(super::invalid("packed broadcast MatMul requires batch one"));
     };
     let keys = output.shape()[3];
+    let read_rhs_slice = |key_expr: &str, ch_expr: &str| {
+        if right_dtype == DataType::Float8E4M3FN {
+            let word = format!(
+                "ucl::Reinterpret<int, uint>(args.right.Read(0, 0, ({key_expr}) * ({depth} / 16) + ({ch_expr}) / 4)[({ch_expr}) & 3])"
+            );
+            format!(
+                "float4({})",
+                crate::region::word_cast_shader::unpack_f8e4m3_u32_to_half4_expr(&word)
+            )
+        } else {
+            format!(
+                "ucl::Convert<float4>(ucl::Reinterpret<int2, half4>((({ch_expr}) & 1) == 0 ? args.right.Read(0, 0, ({key_expr}) * ({depth} / 8) + ({ch_expr}) / 2).xy : args.right.Read(0, 0, ({key_expr}) * ({depth} / 8) + ({ch_expr}) / 2).zw))"
+            )
+        }
+    };
+    // Metal 4 Neural Accelerator prefill lightning-indexer fast path
+    // (`queries >= 16`, `sum_heads`, masked, `depth % 32 == 0`):
+    // each 128-thread workgroup owns 16 queries x 32 pooled keys (8x fewer
+    // workgroups than 16x4), unpacks 32 FP8/FP16 keys once into 8 KB SRAM,
+    // and evaluates all indexer heads with `mpp::tensor_ops::matmul2d(16, 32, depth)`.
+    if builder.supports_tensor_ops()?
+        && queries >= 16
+        && sum_heads
+        && let Some((mask_val, scale)) = mask
+        && (32..=256).contains(&depth)
+        && depth % 32 == 0
+        && keys % 4 == 0
+        && builder.supports_x_workgroup(128)?
+    {
+        let d_slices = depth / 4;
+        let sk_floats = (32 * depth) / 2;
+        let sq_offset = sk_floats;
+        let ss_offset = sq_offset + (16 * depth) / 2;
+        let slab_floats = ss_offset + 16 * 32;
+        let load_k_half4 = if right_dtype == DataType::Float8E4M3FN {
+            let word = format!(
+                "ucl::Reinterpret<int, uint>(args.right.Read(0, 0, kpos * ({depth} / 16) + (ch >> 2))[ch & 3])"
+            );
+            crate::region::word_cast_shader::unpack_f8e4m3_u32_to_half4_expr(&word)
+        } else {
+            format!(
+                "ucl::Reinterpret<int2, half4>((ch & 1) == 0 ? args.right.Read(0, 0, kpos * ({depth} / 8) + (ch >> 1)).xy : args.right.Read(0, 0, kpos * ({depth} / 8) + (ch >> 1)).zw)"
+            )
+        };
+        let accum_expr = if relu {
+            "acc[jj] += max(s, 0.0f);"
+        } else {
+            "acc[jj] += s;"
+        };
+        let source = format!(
+            r#"
+MAIN_FUNCTION($0) {{
+  threadgroup float slab[{slab_floats}];
+  threadgroup int tg_any[4];
+  threadgroup half* sk = reinterpret_cast<threadgroup half*>(slab);
+  threadgroup half* sq = reinterpret_cast<threadgroup half*>(slab + {sq_offset});
+  threadgroup float* ss = slab + {ss_offset};
+  int local = ucl::GetLocalId<0>();
+  int sg = local >> 5;
+  int lane = local & 31;
+  int q_base = ucl::GetGroupId<1>() * 16;
+  int slice_base = ucl::GetGroupId<2>() * 8;
+  int key_base = slice_base * 4;
+  float neg_inf = ucl::Reinterpret<uint, float>(0xff800000u);
+
+  // Check mask across all 16 queries x 32 keys (8 int4 slices).
+  int my_any = 0;
+  bool valid_k[4];
+  int slice_i = lane >> 2;
+  int lane_i = lane & 3;
+  int g_slice = slice_base + slice_i;
+  int kpos_lane = key_base + lane;
+  #pragma unroll
+  for (int jj = 0; jj < 4; ++jj) {{
+    int q = q_base + jj * 4 + sg;
+    bool v = false;
+    if (q < {queries} && kpos_lane < {keys}) {{
+      int4 mv = args.mask.Read(q, 0, g_slice);
+      v = (mv[lane_i] != 0);
+    }}
+    valid_k[jj] = v;
+    if (v) my_any = 1;
+  }}
+  int sg_a = simd_max(my_any);
+  if (lane == 0) tg_any[sg] = sg_a;
+  ucl::SyncThreads<WorkGroup, Local>();
+  if ((tg_any[0] | tg_any[1] | tg_any[2] | tg_any[3]) == 0) {{
+    // Fast-path write -inf across all active slices for this 16x32 tile.
+    for (int idx = local; idx < 16 * 8; idx += 128) {{
+      int j = idx >> 3;
+      int sub = idx & 7;
+      int q = q_base + j;
+      int sl = slice_base + sub;
+      if (q < {queries} && sl < args.output.Slices()) {{
+        args.output.Write(float4(neg_inf), q, 0, sl);
+      }}
+    }}
+    return;
+  }}
+
+  // Cooperatively unpack 32 pooled keys into sk[32][depth] once for all heads.
+  for (int idx = local; idx < 32 * {d_slices}; idx += 128) {{
+    int ki = idx / {d_slices};
+    int ch = idx % {d_slices};
+    int kpos = key_base + ki;
+    *reinterpret_cast<threadgroup half4*>(sk + idx * 4) =
+        (kpos < {keys}) ? ({load_k_half4}) : half4(0.0h);
+  }}
+  auto tq = tensor<threadgroup half, dextents<int32_t, 2>, tensor_inline>(sq, dextents<int32_t, 2>({depth}, 16));
+  auto tk = tensor<threadgroup half, dextents<int32_t, 2>, tensor_inline>(sk, dextents<int32_t, 2>({depth}, 32));
+  auto ts = tensor<threadgroup float, dextents<int32_t, 2>, tensor_inline>(ss, dextents<int32_t, 2>(32, 16));
+  mpp::tensor_ops::matmul2d<
+      mpp::tensor_ops::matmul2d_descriptor(16, 32, {depth}, false, true, false, mpp::tensor_ops::matmul2d_descriptor::mode::multiply),
+      execution_simdgroups<4>> mm_qk;
+
+  float acc[4] = {{0.0f, 0.0f, 0.0f, 0.0f}};
+  for (int h = 0; h < {heads}; ++h) {{
+    for (int idx = local; idx < 16 * {d_slices}; idx += 128) {{
+      int j = idx / {d_slices};
+      int ch = idx % {d_slices};
+      int q = q_base + j;
+      float4 qv = (q < {queries}) ? args.left.Read(h, q, ch) : float4(0.0f);
+      *reinterpret_cast<threadgroup half4*>(sq + idx * 4) = half4(qv);
+    }}
+    ucl::SyncThreads<WorkGroup, Local>();
+    mm_qk.run(tq, tk, ts);
+    ucl::SyncThreads<WorkGroup, Local>();
+    #pragma unroll
+    for (int jj = 0; jj < 4; ++jj) {{
+      float s = ss[(jj * 4 + sg) * 32 + lane];
+      {accum_expr}
+    }}
+    ucl::SyncThreads<WorkGroup, Local>();
+  }}
+
+  // Write scaled masked scores back through ss[16][32] for coalesced float4 stores.
+  #pragma unroll
+  for (int jj = 0; jj < 4; ++jj) {{
+    int j = jj * 4 + sg;
+    ss[j * 32 + lane] = valid_k[jj] ? (acc[jj] / {scale:.9e}f) : neg_inf;
+  }}
+  ucl::SyncThreads<WorkGroup, Local>();
+  for (int idx = local; idx < 16 * 8; idx += 128) {{
+    int j = idx >> 3;
+    int sub = idx & 7;
+    int q = q_base + j;
+    int sl = slice_base + sub;
+    if (q < {queries} && sl < args.output.Slices()) {{
+      float4 out_v = *reinterpret_cast<threadgroup float4*>(ss + j * 32 + sub * 4);
+      args.output.Write(out_v, q, 0, sl);
+    }}
+  }}
+}}
+"#
+        );
+        // SAFETY: each 128-thread workgroup owns a disjoint 16-query x 32-key
+        // tile; `slab` holds <= 14 KiB SRAM within Metal's 32 KiB limit.
+        let mut result = unsafe {
+            builder.shader(
+                &source,
+                &[(c"left", left), (c"right", right), (c"mask", mask_val)],
+                &[(c"output", output)],
+                Some([
+                    128,
+                    (queries as u32).div_ceil(16),
+                    (keys as u32).div_ceil(32),
+                ]),
+                Some([128, 1, 1]),
+            )
+        }?;
+        return Ok(result.remove(0));
+    }
+
+    // Single-query FP8 decode lightning-indexer ultra-fast path (`heads <= 4`,
+    // `depth % 16 == 0`): each lane reads one coalesced 16-byte `int4` (16 FP8
+    // values = 4 float4s) ONCE and accumulates all `heads` simultaneously in
+    // registers with ZERO workgroup barriers and 128 keys per 128-thread WG.
+    if queries == 1
+        && sum_heads
+        && right_dtype == DataType::Float8E4M3FN
+        && let Some((mask_val, scale)) = mask
+        && keys >= 128
+        && keys % 4 == 0
+        && (1..=4).contains(&heads)
+        && depth == 128
+        && builder.supports_x_workgroup(128)?
+    {
+        let decode_word = crate::region::word_cast_shader::unpack_f8e4m3_u32_to_half4_expr("w");
+        let relu_expr = |h: usize| {
+            if relu {
+                format!("tot += max(p{h}, 0.0f);")
+            } else {
+                format!("tot += p{h};")
+            }
+        };
+        let mut q_decls = String::new();
+        let mut q_loads = String::new();
+        let mut p_decls = String::new();
+        let mut p_dots = String::new();
+        let mut p_reduces = String::new();
+        let mut p_sums = String::new();
+        for h in 0..heads as usize {
+            q_decls.push_str(&format!("  float4 q{h}[4];\n"));
+            q_loads.push_str(&format!("    q{h}[j] = args.left.Read({h}, 0, c);\n"));
+            p_decls.push_str(&format!("    float p{h} = 0.0f;\n"));
+            p_dots.push_str(&format!("        p{h} += dot(q{h}[j], kfv);\n"));
+            p_reduces.push_str(&format!(
+                "    p{h} += ucl::SubGroupShuffleDown(p{h}, 4u);\n    p{h} += ucl::SubGroupShuffleDown(p{h}, 2u);\n    p{h} += ucl::SubGroupShuffleDown(p{h}, 1u);\n"
+            ));
+            p_sums.push_str(&format!("    {}\n", relu_expr(h)));
+        }
+        let source = format!(
+            r#"
+MAIN_FUNCTION($0) {{
+  int local = ucl::GetLocalId<0>();
+  int sg = local >> 5;
+  int lane = local & 31;
+  int ki = lane >> 3;
+  int ch_u4 = lane & 7;
+  int slice_base = ucl::GetGroupId<2>() * 32 + sg * 8;
+  float neg_inf = ucl::Reinterpret<uint, float>(0xff800000u);
+
+{q_decls}  #pragma unroll
+  for (int j = 0; j < 4; ++j) {{
+    int c = ch_u4 * 4 + j;
+{q_loads}  }}
+
+  for (int sub = 0; sub < 8; ++sub) {{
+    int slice = slice_base + sub;
+    if (slice >= args.output.Slices()) break;
+    int4 valid = args.mask.Read(0, 0, slice);
+    if ((valid.x | valid.y | valid.z | valid.w) == 0) {{
+      if (lane == 0) args.output.Write(float4(neg_inf), 0, 0, slice);
+      continue;
+    }}
+    int key = slice * 4 + ki;
+{p_decls}    if (key < {keys} && valid[ki] != 0) {{
+      int4 kw = args.right.Read(0, 0, key * 8 + ch_u4);
+      #pragma unroll
+      for (int j = 0; j < 4; ++j) {{
+        uint w = ucl::Reinterpret<int, uint>(kw[j]);
+        float4 kfv = float4({decode_word});
+{p_dots}      }}
+    }}
+{p_reduces}    float tot = 0.0f;
+{p_sums}    float4 out_v = ucl::Init<float4>(
+        ucl::SubGroupBroadcast(tot, 0u), ucl::SubGroupBroadcast(tot, 8u),
+        ucl::SubGroupBroadcast(tot, 16u), ucl::SubGroupBroadcast(tot, 24u));
+    if (lane == 0) {{
+      for (int i = 0; i < 4; ++i) {{
+        out_v[i] = valid[i] != 0 ? (out_v[i] / {scale:.9e}f) : neg_inf;
+      }}
+      args.output.Write(out_v, 0, 0, slice);
+    }}
+  }}
+}}
+"#
+        );
+        // SAFETY: each 128-thread workgroup owns 32 disjoint 4-key slices
+        // (4 simdgroups x 8 slices) with zero cross-simdgroup sharing.
+        let mut result = unsafe {
+            builder.shader(
+                &source,
+                &[(c"left", left), (c"right", right), (c"mask", mask_val)],
+                &[(c"output", output)],
+                Some([128, 1, (keys as u32).div_ceil(128)]),
+                Some([128, 1, 1]),
+            )
+        }?;
+        return Ok(result.remove(0));
+    }
+
+    // Single-query decode lightning-indexer fast path: cache each head's Q row
+    // in registers once and process 8 4-key slices (32 keys) per workgroup
+    // (8x fewer workgroups and 8x less Q traffic at 64K..1M contexts).
+    if queries == 1
+        && sum_heads
+        && let Some((mask_val, scale)) = mask
+        && keys >= 32
+        && depth <= 256
+        && depth % 32 == 0
+        && builder.supports_x_workgroup(heads as u32 * 32)?
+    {
+        let q_regs = (depth / 32) as usize;
+        let decode_rhs = read_rhs_slice("key", "channel");
+        let epilogue = if relu {
+            "result = max(result, ucl::Init<float4>(0.0f));"
+        } else {
+            ""
+        };
+        let source = format!(
+            r#"
+MAIN_FUNCTION($0) {{
+  threadgroup float4 scores[{heads}];
+  int local = ucl::GetLocalId<0>();
+  int head = local >> 5;
+  int lane = local & 31;
+  int ch0 = lane & 7;
+  int ki = lane >> 3;
+  int slice_base = ucl::GetGroupId<2>() * 8;
+  float neg_inf = ucl::Reinterpret<uint, float>(0xff800000u);
+
+  float4 q_reg[{q_regs}];
+  #pragma unroll
+  for (int r = 0; r < {q_regs}; ++r) {{
+    q_reg[r] = args.left.Read(head, 0, ch0 + r * 8);
+  }}
+
+  for (int sub = 0; sub < 8; ++sub) {{
+    int slice = slice_base + sub;
+    if (slice >= args.output.Slices()) break;
+    int4 valid = args.mask.Read(0, 0, slice);
+    if ((valid.x | valid.y | valid.z | valid.w) == 0) {{
+      if (local == 0) args.output.Write(float4(neg_inf), 0, 0, slice);
+      continue;
+    }}
+    int key = slice * 4 + ki;
+    float partial = 0.0f;
+    if (key < {keys} && valid[ki] != 0) {{
+      #pragma unroll
+      for (int r = 0; r < {q_regs}; ++r) {{
+        int channel = ch0 + r * 8;
+        float4 k = {decode_rhs};
+        partial += dot(q_reg[r], k);
+      }}
+    }}
+    partial += ucl::SubGroupShuffleDown(partial, 4u);
+    partial += ucl::SubGroupShuffleDown(partial, 2u);
+    partial += ucl::SubGroupShuffleDown(partial, 1u);
+    float4 result = ucl::Init<float4>(
+        ucl::SubGroupBroadcast(partial, 0u), ucl::SubGroupBroadcast(partial, 8u),
+        ucl::SubGroupBroadcast(partial, 16u), ucl::SubGroupBroadcast(partial, 24u));
+    {epilogue}
+    if (lane == 0) scores[head] = result;
+    ucl::SyncThreads<WorkGroup, Local>();
+    if (local == 0) {{
+      float4 total = ucl::Init<float4>(0.0f);
+      for (int h = 0; h < {heads}; ++h) total += scores[h];
+      for (int i = 0; i < 4; ++i) {{
+        total[i] = valid[i] != 0 ? (total[i] / {scale:.9e}f) : neg_inf;
+      }}
+      args.output.Write(total, 0, 0, slice);
+    }}
+    ucl::SyncThreads<WorkGroup, Local>();
+  }}
+}}
+"#
+        );
+        let threads = heads as u32 * 32;
+        // SAFETY: each workgroup owns 8 disjoint 4-key slices; mask skip is
+        // uniform across all threads in the workgroup.
+        let mut result = unsafe {
+            builder.shader(
+                &source,
+                &[(c"left", left), (c"right", right), (c"mask", mask_val)],
+                &[(c"output", output)],
+                Some([threads, 1, (keys as u32).div_ceil(32)]),
+                Some([threads, 1, 1]),
+            )
+        }?;
+        return Ok(result.remove(0));
+    }
+
     // Prefill lightning-indexer fast path (`queries >= 16`, `sum_heads`, masked):
-    // tile 16 queries per 128-thread workgroup so each 4-key FP16 slice is
+    // tile 16 queries per 128-thread workgroup so each 4-key packed slice is
     // loaded once into 2 KB threadgroup SRAM and reused 16x across queries,
     // with instant early-exit when all 16 queries are masked out.
     if queries >= 16
@@ -271,6 +654,7 @@ pub(super) fn emit(
         && builder.supports_x_workgroup(128)?
     {
         let d_slices = depth / 4;
+        let load_k = read_rhs_slice("kpos", "ch");
         let epilogue = if relu {
             "float val = max(partial, 0.0f);"
         } else {
@@ -310,16 +694,14 @@ MAIN_FUNCTION($0) {{
     }}
     return;
   }}
-  // Cooperatively load the 4 FP16 keys into K_sh[4][d_slices].
+  // Cooperatively load the 4 packed keys into K_sh[4][d_slices].
   int total_k = 4 * {d_slices};
   for (int idx = local; idx < total_k; idx += 128) {{
     int ki = idx / {d_slices};
     int ch = idx % {d_slices};
     int kpos = key_base + ki;
     if (kpos < {keys}) {{
-      int4 words = args.right.Read(0, 0, kpos * ({depth} / 8) + ch / 2);
-      int2 pair = (ch & 1) == 0 ? words.xy : words.zw;
-      K_sh[ki][ch] = ucl::Convert<float4>(ucl::Reinterpret<int2, half4>(pair));
+      K_sh[ki][ch] = {load_k};
     }} else {{
       K_sh[ki][ch] = float4(0.0f);
     }}
@@ -448,6 +830,7 @@ MAIN_FUNCTION($0) {{
     } else {
         ""
     };
+    let decode_rhs = read_rhs_slice("key", "channel");
     let source = format!(
         r#"
 MAIN_FUNCTION($0) {{
@@ -460,9 +843,7 @@ MAIN_FUNCTION($0) {{
   float partial = 0.0f;
   if ({condition}) {{
     for (int channel = lane % 8; channel < {depth} / 4; channel += 8) {{
-      int4 words = args.right.Read(0, 0, key * ({depth} / 8) + channel / 2);
-      int2 pair = (channel & 1) == 0 ? words.xy : words.zw;
-      float4 k = ucl::Convert<float4>(ucl::Reinterpret<int2, half4>(pair));
+      float4 k = {decode_rhs};
       partial += dot(args.left.Read(head, query, channel), k);
     }}
   }}
@@ -546,7 +927,8 @@ mod tests {
             vec![output],
         ));
 
-        let pattern = Match::recognize(&graph, graph.node(matmul)).unwrap();
+        let session = MatchSession::new(&graph).unwrap();
+        let pattern = Match::recognize(&graph, &session, graph.node(matmul)).unwrap();
         assert_eq!(pattern.left, q);
         assert_eq!(pattern.right, pool);
         assert_eq!(pattern.views, [NodeId(0), NodeId(1), NodeId(2)]);
@@ -558,15 +940,19 @@ mod tests {
             vec![Some(output)],
             vec![activated],
         ));
+        let session = MatchSession::new(&graph).unwrap();
         assert!(
-            Match::recognize(&graph, graph.node(matmul))
+            Match::recognize(&graph, &session, graph.node(matmul))
                 .unwrap()
                 .relu
                 .is_none()
         );
         graph.set_outputs(vec![activated]);
+        let session = MatchSession::new(&graph).unwrap();
         assert_eq!(
-            Match::recognize(&graph, graph.node(matmul)).unwrap().relu,
+            Match::recognize(&graph, &session, graph.node(matmul))
+                .unwrap()
+                .relu,
             Some((NodeId(4), activated))
         );
 
@@ -620,14 +1006,17 @@ mod tests {
             vec![Some(mask), Some(scaled), Some(fill)],
             vec![masked],
         ));
-        assert!(masked_scores(&graph, reduced).is_none());
+        let session = MatchSession::new(&graph).unwrap();
+        assert!(masked_scores(&graph, &session, reduced).is_none());
         graph.set_outputs(vec![masked]);
-        let match_mask = masked_scores(&graph, reduced).unwrap();
+        let session = MatchSession::new(&graph).unwrap();
+        let match_mask = masked_scores(&graph, &session, reduced).unwrap();
         assert_eq!(match_mask.output, masked);
         assert_eq!(match_mask.mask, mask);
         assert_eq!(match_mask.scale, 2.);
 
         graph.add_output(widened);
-        assert!(Match::recognize(&graph, graph.node(matmul)).is_none());
+        let session = MatchSession::new(&graph).unwrap();
+        assert!(Match::recognize(&graph, &session, graph.node(matmul)).is_none());
     }
 }

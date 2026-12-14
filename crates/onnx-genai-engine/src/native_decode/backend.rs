@@ -62,11 +62,14 @@ impl DecodeBackend for NativeDecodeSession {
             );
         }
         self.check_fixed_attention_context(past_len, token_ids.len())?;
-        let Some(chunk) = self
-            .prefill_chunk_size
-            .map(NonZeroUsize::get)
-            .filter(|&chunk| token_ids.len() > chunk)
-        else {
+        let Some(chunk) = effective_prefill_chunk_size(
+            self.prefill_chunk_size,
+            self.has_plugin_fused,
+            self.has_sparse_indexed_attention,
+            false,
+            self.fixed_attention_context,
+            token_ids.len(),
+        ) else {
             return self.decode_argmax_forward(token_ids, past_len);
         };
         // Only the last chunk's token is the prompt's continuation; the earlier
@@ -270,9 +273,16 @@ impl NativeDecodeSession {
             return Ok(());
         }
         if target_len == 0 {
+            if self.try_reset_shared_past_in_place()? {
+                self.current_len = 0;
+                self.kv_dirty_rows = 0;
+                self.last_conditioning = None;
+                return Ok(());
+            }
             let initial = self.initial_replacement_map()?;
             self.past = initial;
             self.current_len = 0;
+            self.kv_dirty_rows = 0;
             self.last_conditioning = None;
             return Ok(());
         }

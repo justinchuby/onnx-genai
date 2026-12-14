@@ -92,10 +92,13 @@ pub(super) fn cast_supported(source: DataType, target: DataType) -> bool {
                 | DataType::Int32
                 | DataType::Bool
                 | DataType::Float16
-                | DataType::BFloat16,
+                | DataType::BFloat16
+                | DataType::Float8E4M3FN,
             DataType::Float32
-        ) | (DataType::Float32, DataType::Float16 | DataType::BFloat16)
-            | (DataType::Bool, DataType::Int64)
+        ) | (
+            DataType::Float32,
+            DataType::Float16 | DataType::BFloat16 | DataType::Float8E4M3FN
+        ) | (DataType::Bool, DataType::Int64)
     )
 }
 
@@ -623,27 +626,28 @@ pub(crate) fn emit_graph_packed_float(
     use crate::drift::builder::{Scalar, Tensor};
     use crate::region::builder::WordFormat;
 
-    let format = match dtype {
-        DataType::Float16 => WordFormat::Float16,
-        DataType::BFloat16 => WordFormat::BFloat16,
+    let (format, elems_per_word) = match dtype {
+        DataType::Float16 => (WordFormat::Float16, 2i32),
+        DataType::BFloat16 => (WordFormat::BFloat16, 2i32),
+        DataType::Float8E4M3FN => (WordFormat::Float8E4M3Fn, 4i32),
         _ => {
             return Err(EpError::KernelFailed(
-                "packed Cast requires an FP16 or BF16 endpoint".into(),
+                "packed Cast requires an FP16, BF16, or Float8E4M3FN endpoint".into(),
             ));
         }
     };
     let count = i32::try_from(count)
         .ok()
-        .filter(|&n| n > 0 && n <= i32::MAX - 3 && n % 2 == 0)
+        .filter(|&n| n > 0 && n <= i32::MAX - 3 && n % elems_per_word == 0)
         .ok_or_else(|| {
             EpError::KernelFailed(
-                "half Cast requires a word-aligned tensor within signed GPU indexing limits".into(),
+                "packed float Cast requires a word-aligned tensor within signed GPU indexing limits".into(),
             )
         })?;
     let (source_width, width, scalar) = if unpack {
-        (count / 2, count, Scalar::F32)
+        (count / elems_per_word, count, Scalar::F32)
     } else {
-        (count, count / 2, Scalar::I32)
+        (count, count / elems_per_word, Scalar::I32)
     };
     let input = builder.reshape(input, [1, 1, 1, source_width])?;
     let (grid, source) = crate::region::word_cast_shader::packed(width, format, unpack);

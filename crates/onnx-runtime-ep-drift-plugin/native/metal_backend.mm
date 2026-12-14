@@ -607,8 +607,12 @@ struct ImportedInput {
   size_t offset;
 };
 
-// Metal only accepts complete pages. Import a window wholly inside the
-// loader-certified extent and retain the buffer until command completion.
+// Metal only accepts complete pages. When a shared HostImportCache owns a
+// mapped file (e.g. a GGUF shard), wrap the whole mapping (or maxBufferLength
+// page-aligned slab) in a single NoCopy MTLBuffer and address each tensor via
+// its 64-bit byte offset. Avoiding hundreds of distinct NoCopy MTLBuffers over
+// the same mmap eliminates severe Apple Paravirtual Metal resource-table
+// thrashing under large KV working sets.
 std::optional<ImportedInput> ImportFlatInput(
     id<MTLDevice> device, const MappedInput &mapping, const void *input,
     size_t bytes) {
@@ -624,27 +628,67 @@ std::optional<ImportedInput> ImportFlatInput(
   const size_t page_start = offset / page * page;
   const size_t end = offset + bytes;
   const size_t page_end = end + (page - end % page) % page;
-  const auto *start = static_cast<const uint8_t *>(mapping.base) + page_start;
-  std::unique_lock<std::mutex> lock;
-  const auto key = std::make_pair(offset, bytes);
+
+  size_t window_start = page_start;
+  size_t window_len = page_end - page_start;
   if (mapping.cache) {
-    lock = std::unique_lock((*mapping.cache)->mutex);
-    const auto it = (*mapping.cache)->ranges.find(key);
-    if (it != (*mapping.cache)->ranges.end()) {
-      return *std::static_pointer_cast<ImportedInput>(it->second);
+    // Group tensors into 4 GiB page-aligned NoCopy slabs (capped by
+    // maxBufferLength). This reduces ~750 per-tensor NoCopy buffers to ~8
+    // slabs (eliminating Apple Paravirtual Metal handle-table thrashing even
+    // at 1M FP8 KV residency) while avoiding pinning unused trailing tensors in
+    // a 28+ GiB shard.
+    constexpr size_t kTargetSlabBytes = 4ull * 1024 * 1024 * 1024;
+    const size_t max_buf =
+        std::min(kTargetSlabBytes,
+                 static_cast<size_t>(device.maxBufferLength) / page * page);
+    if (max_buf >= page) {
+      if (complete_bytes <= max_buf) {
+        window_start = 0;
+        window_len = complete_bytes;
+      } else {
+        const size_t slab_start = (offset / max_buf) * max_buf;
+        const size_t slab_end = std::min(complete_bytes, slab_start + max_buf);
+        if (end <= slab_end) {
+          window_start = slab_start;
+          window_len = slab_end - slab_start;
+        }
+      }
     }
   }
-  id<MTLBuffer> borrowed =
-      [device newBufferWithBytesNoCopy:const_cast<uint8_t *>(start)
-                               length:page_end - page_start
-                              options:MTLResourceStorageModeShared
-                          deallocator:nil];
-  if (!borrowed) return std::nullopt;
-  ImportedInput imported{borrowed, offset - page_start};
-  if (mapping.cache) {
-    (*mapping.cache)->ranges.emplace(key, std::make_shared<ImportedInput>(imported));
+
+  auto try_import_window = [&](size_t win_start, size_t win_len) -> std::optional<ImportedInput> {
+    if (win_len == 0) return std::nullopt;
+    std::unique_lock<std::mutex> lock;
+    const auto key = std::make_pair(win_start, win_len);
+    if (mapping.cache) {
+      lock = std::unique_lock((*mapping.cache)->mutex);
+      const auto it = (*mapping.cache)->ranges.find(key);
+      if (it != (*mapping.cache)->ranges.end()) {
+        auto cached = *std::static_pointer_cast<ImportedInput>(it->second);
+        return ImportedInput{cached.buffer, offset - win_start};
+      }
+    }
+    const auto *start = static_cast<const uint8_t *>(mapping.base) + win_start;
+    id<MTLBuffer> borrowed =
+        [device newBufferWithBytesNoCopy:const_cast<uint8_t *>(start)
+                                 length:win_len
+                                options:MTLResourceStorageModeShared
+                            deallocator:nil];
+    if (!borrowed) return std::nullopt;
+    if (mapping.cache) {
+      (*mapping.cache)->ranges.emplace(
+          key, std::make_shared<ImportedInput>(ImportedInput{borrowed, 0}));
+    }
+    return ImportedInput{borrowed, offset - win_start};
+  };
+
+  if (auto imported = try_import_window(window_start, window_len)) {
+    return imported;
   }
-  return imported;
+  if (window_start != page_start || window_len != page_end - page_start) {
+    return try_import_window(page_start, page_end - page_start);
+  }
+  return std::nullopt;
 }
 
 // Restore the graph's own descriptor before the borrowed mapping expires.

@@ -11,12 +11,48 @@
 
 use std::collections::{HashMap, HashSet};
 use std::fmt::Write;
+use std::sync::LazyLock;
 
+use onnx_runtime_ir::pattern::{MatchSession, Pattern};
 use onnx_runtime_ir::{Attribute, DataType, Graph, Node, NodeId, ValueId, WeightRef};
+use onnx_runtime_optimizer::recognition::{capture_node, capture_value};
 
 use super::Result;
 use super::builder::{Builder, Scalar, Tensor, Value};
 use super::graph::{FlatStreamRms, logical_shape, tensor};
+use super::rewrite::{closed_options, compile_pattern, no_artifacts_or_overload};
+
+static CONDITIONED_NGRAM_GATE: LazyLock<Pattern> = LazyLock::new(|| {
+    compile_pattern(
+        "(k_norm, k_sh, q_norm, q_sh, reduce_axes, div_c, floor_eps, values, unsq_axes, raw_shape) => {
+            k4 = Reshape(k_norm, k_sh)
+            q4 = Reshape(q_norm, q_sh)
+            dot_prod = Mul(k4, q4)
+            dot_sum = ReduceSum(dot_prod, reduce_axes)
+            dot_div = Div(dot_sum, div_c)
+            a = Abs(dot_div)
+            bounded = Max(a, floor_eps) | Max(floor_eps, a)
+            root = Sqrt(bounded)
+            sgn = Sign(dot_div)
+            signed_root = Mul(root, sgn) | Mul(sgn, root)
+            gate = Sigmoid(signed_root)
+            values_u = Unsqueeze(values, unsq_axes)
+            raw_4 = Mul(gate, values_u) | Mul(values_u, gate)
+            raw = Reshape(raw_4, raw_shape)
+            return raw
+        }",
+    )
+});
+
+static RESIDUAL_ADD_PAIR: LazyLock<Pattern> = LazyLock::new(|| {
+    compile_pattern(
+        "(inner_a, inner_b, outer_other) => {
+            inner = Add(inner_a, inner_b)
+            out = Add(inner, outer_other) | Add(outer_other, inner)
+            return out
+        }",
+    )
+});
 
 fn standard(node: &Node, op: &str) -> bool {
     node.is_default_domain()
@@ -155,6 +191,7 @@ pub(super) struct FusedConditionedNgramGate {
 
 pub(super) fn match_conditioned_ngram_gate(
     graph: &Graph,
+    session: &MatchSession<'_>,
     flat_norms: &HashMap<NodeId, FlatStreamRms>,
     order_pos: &HashMap<NodeId, usize>,
     skipped_views: &HashSet<NodeId>,
@@ -183,7 +220,6 @@ pub(super) fn match_conditioned_ngram_gate(
             continue;
         };
 
-        // raw = Reshape(raw_4, [0, 0, 4*width])
         let raw_val = conv_rms.input;
         if graph.outputs.contains(&raw_val) {
             continue;
@@ -194,215 +230,98 @@ pub(super) fn match_conditioned_ngram_gate(
         if skipped_views.contains(&raw_reshape_id) {
             continue;
         }
-        let raw_reshape = graph.node(raw_reshape_id);
-        if !standard(raw_reshape, "Reshape") || !raw_reshape.attributes.is_empty() {
-            continue;
-        }
-        let [Some(raw_4), Some(raw_shape_const)] = raw_reshape.inputs.as_slice() else {
-            continue;
-        };
-        if !graph.is_constant_initializer(*raw_shape_const) {
-            continue;
-        }
-        // raw_4 = Mul(gate, values_u)
-        let Some(raw_mul) = private_node(graph, *raw_4, raw_reshape_id) else {
-            continue;
-        };
-        if !standard(raw_mul, "Mul") {
-            continue;
-        }
-        let [Some(ma), Some(mb)] = raw_mul.inputs.as_slice() else {
-            continue;
-        };
-        // Identify which operand is Sigmoid (gate) and which is Unsqueeze (values_u).
-        let Some((gate_val, values_u_val)) = (|| {
-            for (g, v) in [(*ma, *mb), (*mb, *ma)] {
-                if let Some(gn) = private_node(graph, g, raw_mul.id)
-                    && standard(gn, "Sigmoid")
-                    && let Some(vn) = private_node(graph, v, raw_mul.id)
-                    && standard(vn, "Unsqueeze")
+        let mut selected = None;
+        let _ = session.visit_at(
+            &CONDITIONED_NGRAM_GATE,
+            raw_reshape_id,
+            closed_options(),
+            |matched| {
+                if !no_artifacts_or_overload(graph, &matched)
+                    || matched.nodes().iter().any(|id| skipped_views.contains(id))
                 {
-                    return Some((g, v));
+                    return Ok(true);
                 }
-            }
-            None
-        })() else {
-            continue;
-        };
-
-        let unsq_node = graph.node(graph.value(values_u_val).producer.unwrap());
-        let [Some(values_val), Some(unsq_axes)] = unsq_node.inputs.as_slice() else {
-            continue;
-        };
-        if read_const_i64_values(graph, *unsq_axes).as_deref() != Some(&[-2])
-            && read_const_i64_values(graph, *unsq_axes).as_deref() != Some(&[2])
-        {
-            continue;
-        }
-        if graph.value(*values_val).dtype != DataType::Float32
-            || tensor(graph, *values_val).ok().map(|t| t.shape()) != Some([1, 1, 1, width])
-        {
-            continue;
-        }
-
-        // gate = Sigmoid(signed_root)
-        let sigmoid_node = graph.node(graph.value(gate_val).producer.unwrap());
-        let [Some(signed_root_val)] = sigmoid_node.inputs.as_slice() else {
-            continue;
-        };
-        let Some(signed_root_mul) = private_node(graph, *signed_root_val, sigmoid_node.id) else {
-            continue;
-        };
-        if !standard(signed_root_mul, "Mul") {
-            continue;
-        }
-        let [Some(sa), Some(sb)] = signed_root_mul.inputs.as_slice() else {
-            continue;
-        };
-        // signed_root = Mul(Sqrt(bounded), Sign(dot_div))
-        let Some((sqrt_node, sign_node)) = (|| {
-            for (r, s) in [(*sa, *sb), (*sb, *sa)] {
-                if let Some(rn) = private_node(graph, r, signed_root_mul.id)
-                    && standard(rn, "Sqrt")
-                    && let Some(sn) = private_node(graph, s, signed_root_mul.id)
-                    && standard(sn, "Sign")
+                let raw_reshape = graph.node(raw_reshape_id);
+                let reduce_node = graph.node(capture_node(&matched, "dot_sum")?);
+                let raw_shape_const = capture_value(&matched, "raw_shape")?;
+                let k_sh = capture_value(&matched, "k_sh")?;
+                let q_sh = capture_value(&matched, "q_sh")?;
+                let unsq_axes = capture_value(&matched, "unsq_axes")?;
+                let reduce_axes = capture_value(&matched, "reduce_axes")?;
+                let values_val = capture_value(&matched, "values")?;
+                let k4_val = capture_value(&matched, "k4")?;
+                let q4_val = capture_value(&matched, "q4")?;
+                let Some(floor_eps) =
+                    read_const_f32_scalar(graph, capture_value(&matched, "floor_eps")?)
+                else {
+                    return Ok(true);
+                };
+                let Some(divisor) = read_const_f32_scalar(graph, capture_value(&matched, "div_c")?)
+                else {
+                    return Ok(true);
+                };
+                if !raw_reshape.attributes.is_empty()
+                    || !graph.is_constant_initializer(raw_shape_const)
+                    || !graph.is_constant_initializer(k_sh)
+                    || !graph.is_constant_initializer(q_sh)
+                    || (read_const_i64_values(graph, unsq_axes).as_deref() != Some(&[-2])
+                        && read_const_i64_values(graph, unsq_axes).as_deref() != Some(&[2]))
+                    || graph.value(values_val).dtype != DataType::Float32
+                    || tensor(graph, values_val).ok().map(|t| t.shape()) != Some([1, 1, 1, width])
+                    || reduce_node.attr("keepdims").and_then(Attribute::as_int) != Some(1)
+                    || (read_const_i64_values(graph, reduce_axes).as_deref() != Some(&[-1])
+                        && read_const_i64_values(graph, reduce_axes).as_deref() != Some(&[3]))
+                    || tensor(graph, k4_val).ok().map(|t| t.shape()) != Some([1, 1, streams, width])
+                    || tensor(graph, q4_val).ok().map(|t| t.shape()) != Some([1, 1, streams, width])
                 {
-                    return Some((rn, sn));
+                    return Ok(true);
                 }
-            }
-            None
-        })() else {
+                selected = Some((
+                    capture_value(&matched, "k_norm")?,
+                    capture_node(&matched, "k4")?,
+                    capture_value(&matched, "q_norm")?,
+                    capture_node(&matched, "q4")?,
+                    values_val,
+                    floor_eps,
+                    divisor,
+                    matched.nodes().to_vec(),
+                ));
+                Ok(false)
+            },
+        );
+        let Some((
+            k_norm_val,
+            k4_id,
+            q_norm_val,
+            q4_id,
+            values_val,
+            floor_eps,
+            divisor,
+            matched_nodes,
+        )) = selected
+        else {
             continue;
         };
-
-        let [Some(bounded_val)] = sqrt_node.inputs.as_slice() else {
-            continue;
-        };
-        let Some(max_node) = private_node(graph, *bounded_val, sqrt_node.id) else {
-            continue;
-        };
-        if !standard(max_node, "Max") {
-            continue;
-        }
-        let [Some(mxa), Some(mxb)] = max_node.inputs.as_slice() else {
-            continue;
-        };
-        let Some((abs_node, floor_eps)) = (|| {
-            for (a, c) in [(*mxa, *mxb), (*mxb, *mxa)] {
-                if let Some(an) = private_node(graph, a, max_node.id)
-                    && standard(an, "Abs")
-                    && let Some(eps) = read_const_f32_scalar(graph, c)
-                {
-                    return Some((an, eps));
-                }
-            }
-            None
-        })() else {
-            continue;
-        };
-
-        // Both Abs and Sign consume the exact same dot_div.
-        let [Some(dot_div_from_abs)] = abs_node.inputs.as_slice() else {
-            continue;
-        };
-        let [Some(dot_div_from_sign)] = sign_node.inputs.as_slice() else {
-            continue;
-        };
-        if dot_div_from_abs != dot_div_from_sign || graph.outputs.contains(dot_div_from_abs) {
-            continue;
-        }
-        let div_uses = graph.uses(*dot_div_from_abs);
-        if div_uses.len() != 2
-            || !div_uses
-                .iter()
-                .all(|&(u, _)| u == abs_node.id || u == sign_node.id)
-        {
-            continue;
-        }
-        let Some(div_id) = graph.value(*dot_div_from_abs).producer else {
-            continue;
-        };
-        let div_node = graph.node(div_id);
-        if !standard(div_node, "Div") {
-            continue;
-        }
-        let [Some(dot_sum_val), Some(div_const_val)] = div_node.inputs.as_slice() else {
-            continue;
-        };
-        let Some(divisor) = read_const_f32_scalar(graph, *div_const_val) else {
-            continue;
-        };
-
-        // dot_sum = ReduceSum(dot_prod, [-1], keepdims=1)
-        let Some(reduce_node) = private_node(graph, *dot_sum_val, div_node.id) else {
-            continue;
-        };
-        if !standard(reduce_node, "ReduceSum")
-            || reduce_node.attr("keepdims").and_then(Attribute::as_int) != Some(1)
-        {
-            continue;
-        }
-        let [Some(dot_prod_val), Some(reduce_axes)] = reduce_node.inputs.as_slice() else {
-            continue;
-        };
-        if read_const_i64_values(graph, *reduce_axes).as_deref() != Some(&[-1])
-            && read_const_i64_values(graph, *reduce_axes).as_deref() != Some(&[3])
-        {
-            continue;
-        }
-
-        // dot_prod = Mul(keys_4, query_4)
-        let Some(dot_mul) = private_node(graph, *dot_prod_val, reduce_node.id) else {
-            continue;
-        };
-        if !standard(dot_mul, "Mul") {
-            continue;
-        }
-        let [Some(k4_val), Some(q4_val)] = dot_mul.inputs.as_slice() else {
-            continue;
-        };
-        let Some(k4_node) = private_node(graph, *k4_val, dot_mul.id) else {
-            continue;
-        };
-        let Some(q4_node) = private_node(graph, *q4_val, dot_mul.id) else {
-            continue;
-        };
-        if !standard(k4_node, "Reshape")
-            || !standard(q4_node, "Reshape")
-            || tensor(graph, *k4_val).ok().map(|t| t.shape()) != Some([1, 1, streams, width])
-            || tensor(graph, *q4_val).ok().map(|t| t.shape()) != Some([1, 1, streams, width])
-        {
-            continue;
-        }
-        let [Some(k_norm_val), Some(k_sh)] = k4_node.inputs.as_slice() else {
-            continue;
-        };
-        let [Some(q_norm_val), Some(q_sh)] = q4_node.inputs.as_slice() else {
-            continue;
-        };
-        if !graph.is_constant_initializer(*k_sh) || !graph.is_constant_initializer(*q_sh) {
-            continue;
-        }
-        // At least one side must be a standalone flat_norm (`norm_key`); the other
+        // At least one side must be a private standalone flat_norm (`norm_key`); the other
         // side (`norm_query`) may either be a standalone flat_norm or already
-        // pre-normalized (e.g. fused into the previous layer's DriftStreamWriteback).
-        let (key_norm_val, k_reshape_id, query_norm_val, q_reshape_id) =
-            if flat_by_output.contains_key(k_norm_val) {
-                (*k_norm_val, k4_node.id, *q_norm_val, q4_node.id)
-            } else if flat_by_output.contains_key(q_norm_val) {
-                (*q_norm_val, q4_node.id, *k_norm_val, k4_node.id)
+        // pre-normalized (e.g. fused into the previous layer's StreamWriteback).
+        let is_private_flat_norm = |val: ValueId, reshape_id: NodeId| {
+            flat_by_output.get(&val).is_some_and(|&fid| {
+                fid != conv_fid
+                    && !claimed.contains(&fid)
+                    && !graph.outputs.contains(&val)
+                    && graph.uses(val).as_slice() == [(reshape_id, 0)]
+            })
+        };
+        let (key_norm_val, query_norm_val, q_reshape_id) =
+            if is_private_flat_norm(k_norm_val, k4_id) {
+                (k_norm_val, q_norm_val, q4_id)
+            } else if is_private_flat_norm(q_norm_val, q4_id) {
+                (q_norm_val, k_norm_val, k4_id)
             } else {
                 continue;
             };
-        if graph.outputs.contains(&key_norm_val)
-            || graph.uses(key_norm_val).as_slice() != [(k_reshape_id, 0)]
-        {
-            continue;
-        }
         let key_fid = flat_by_output[&key_norm_val];
-        if key_fid == conv_fid || claimed.contains(&key_fid) {
-            continue;
-        }
         let key_rms = &flat_norms[&key_fid];
         if key_rms.streams != streams || key_rms.width != width {
             continue;
@@ -477,7 +396,7 @@ pub(super) fn match_conditioned_ngram_gate(
             continue;
         }
 
-        if !ready(key_rms.input) || !ready(*values_val) {
+        if !ready(key_rms.input) || !ready(values_val) {
             continue;
         }
         let Some((scale_k, skip_sk)) = resolve_ready_scale(
@@ -505,23 +424,8 @@ pub(super) fn match_conditioned_ngram_gate(
             continue;
         };
 
-        let mut skipped = vec![
-            key_fid,
-            k4_node.id,
-            q4_node.id,
-            dot_mul.id,
-            reduce_node.id,
-            div_node.id,
-            abs_node.id,
-            sign_node.id,
-            max_node.id,
-            sqrt_node.id,
-            signed_root_mul.id,
-            sigmoid_node.id,
-            unsq_node.id,
-            raw_mul.id,
-            raw_reshape_id,
-        ];
+        let mut skipped = vec![key_fid];
+        skipped.extend(matched_nodes);
         skipped.extend(extra_skips);
         if let Some(s) = skip_sk {
             skipped.push(s);
@@ -541,7 +445,7 @@ pub(super) fn match_conditioned_ngram_gate(
                 eps_k,
                 query_src,
                 query_norm,
-                values: *values_val,
+                values: values_val,
                 scale_c,
                 eps_c,
                 divisor,
@@ -872,6 +776,7 @@ pub(super) struct FusedResidualAddRms {
 
 pub(super) fn match_residual_add_rms(
     graph: &Graph,
+    session: &MatchSession<'_>,
     flat_norms: &HashMap<NodeId, FlatStreamRms>,
     order_pos: &HashMap<NodeId, usize>,
     skipped_views: &HashSet<NodeId>,
@@ -894,37 +799,40 @@ pub(super) fn match_residual_add_rms(
         let Some(&outer_pos) = order_pos.get(&outer_id) else {
             continue;
         };
-        let outer = graph.node(outer_id);
-        if !standard(outer, "Add") || outer.outputs.as_slice() != [Some(sum_out)] {
-            continue;
-        }
-        let [Some(oa), Some(ob)] = outer.inputs.as_slice() else {
-            continue;
-        };
         let expected = [1, 1, 1, fusion.streams * fusion.width];
-        if [*oa, *ob, sum_out, fusion.output].into_iter().any(|v| {
-            graph.value(v).dtype != DataType::Float32
-                || tensor(graph, v).ok().map(|t| t.shape()) != Some(expected)
-        }) {
+        if graph.value(sum_out).dtype != DataType::Float32
+            || graph.value(fusion.output).dtype != DataType::Float32
+            || tensor(graph, sum_out).ok().map(|t| t.shape()) != Some(expected)
+            || tensor(graph, fusion.output).ok().map(|t| t.shape()) != Some(expected)
+        {
             continue;
         }
-        // Check if either operand of outer_add is a private Add(inner_a, inner_b).
-        let Some((inner_node, inner_a, inner_b, outer_other, outer_other_first)) = (|| {
-            for (other_first, inner_val, other_val) in [(false, *oa, *ob), (true, *ob, *oa)] {
-                if let Some(in_node) = private_node(graph, inner_val, outer_id)
-                    && standard(in_node, "Add")
-                    && !skipped_views.contains(&in_node.id)
-                    && let [Some(ia), Some(ib)] = in_node.inputs.as_slice()
-                    && graph.value(*ia).dtype == DataType::Float32
-                    && graph.value(*ib).dtype == DataType::Float32
-                    && tensor(graph, *ia).ok().map(|t| t.shape()) == Some(expected)
-                    && tensor(graph, *ib).ok().map(|t| t.shape()) == Some(expected)
-                {
-                    return Some((in_node, *ia, *ib, other_val, other_first));
-                }
+        let mut selected = None;
+        let _ = session.visit_at(&RESIDUAL_ADD_PAIR, outer_id, closed_options(), |matched| {
+            if !no_artifacts_or_overload(graph, &matched)
+                || matched.nodes().iter().any(|id| skipped_views.contains(id))
+            {
+                return Ok(true);
             }
-            None
-        })() else {
+            let inner_id = capture_node(&matched, "inner")?;
+            let inner_a = capture_value(&matched, "inner_a")?;
+            let inner_b = capture_value(&matched, "inner_b")?;
+            let outer_other = capture_value(&matched, "outer_other")?;
+            let inner_val = capture_value(&matched, "inner")?;
+            if [inner_a, inner_b, outer_other, inner_val]
+                .into_iter()
+                .any(|v| {
+                    graph.value(v).dtype != DataType::Float32
+                        || tensor(graph, v).ok().map(|t| t.shape()) != Some(expected)
+                })
+            {
+                return Ok(true);
+            }
+            let outer_other_first = graph.node(outer_id).inputs[0] == Some(outer_other);
+            selected = Some((inner_id, inner_a, inner_b, outer_other, outer_other_first));
+            Ok(false)
+        });
+        let Some((inner_id, inner_a, inner_b, outer_other, outer_other_first)) = selected else {
             continue;
         };
         let Some(eps) = rms_epsilon(graph, fusion.norm) else {
@@ -950,7 +858,7 @@ pub(super) fn match_residual_add_rms(
             continue;
         }
 
-        let mut skipped = vec![inner_node.id, flat_id];
+        let mut skipped = vec![inner_id, flat_id];
         if let Some(s) = skip_scale {
             skipped.push(s);
         }

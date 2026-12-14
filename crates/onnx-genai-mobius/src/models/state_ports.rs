@@ -35,6 +35,7 @@ pub(crate) fn port(
 ) -> Result<(Value, DecoderStatePort)> {
     let contract_dtype = match dtype {
         DataType::Int64 => "int64",
+        DataType::Float8E4M3FN => "float8_e4m3fn",
         DataType::Float16 => "float16",
         DataType::BFloat16 => "bfloat16",
         DataType::Float32 => "float32",

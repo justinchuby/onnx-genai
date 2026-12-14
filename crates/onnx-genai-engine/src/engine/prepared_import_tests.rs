@@ -3097,7 +3097,8 @@ fn fixed_sparse_qsa_defaults_to_bounded_context_with_an_override() {
     assert!(!prefer_fixed_sparse_qsa(0, None));
     assert!(prefer_fixed_sparse_qsa(4096, None));
     assert!(prefer_fixed_sparse_qsa(16384, None));
-    assert!(!prefer_fixed_sparse_qsa(16385, None));
+    assert!(prefer_fixed_sparse_qsa(1_048_576, None));
+    assert!(!prefer_fixed_sparse_qsa(1_048_577, None));
     assert!(!prefer_fixed_sparse_qsa(4096, Some(OsStr::new("0"))));
-    assert!(prefer_fixed_sparse_qsa(32768, Some(OsStr::new("1"))));
+    assert!(prefer_fixed_sparse_qsa(2_097_152, Some(OsStr::new("1"))));
 }

@@ -232,6 +232,13 @@ pub unsafe extern "C" fn nxrt_get_shared_tensor_allocator(
 // outputs, including ORT-owned buffers, never acquire this permission.
 static SHARED_SCRATCH: Mutex<BTreeMap<usize, usize>> = Mutex::new(BTreeMap::new());
 
+pub(crate) fn is_scratch_output(output: &mut onnx_runtime_ep_api::TensorMut<'_>) -> bool {
+    let scratch = SHARED_SCRATCH
+        .lock()
+        .unwrap_or_else(|error| error.into_inner());
+    scratch.get(&(output.data_ptr_mut::<u8>() as usize)) == Some(&output.byte_size())
+}
+
 pub(crate) fn scratch_outputs(outputs: &mut [onnx_runtime_ep_api::TensorMut<'_>]) -> Vec<bool> {
     let scratch = SHARED_SCRATCH
         .lock()
@@ -269,6 +276,7 @@ fn shared_element_size(dtype: i32) -> Option<usize> {
     match dtype {
         dtype if dtype == DataType::Float32.to_onnx() => Some(size_of::<f32>()),
         dtype if dtype == DataType::Float16.to_onnx() => Some(size_of::<u16>()),
+        dtype if dtype == DataType::Float8E4M3FN.to_onnx() => Some(size_of::<u8>()),
         _ => None,
     }
 }
