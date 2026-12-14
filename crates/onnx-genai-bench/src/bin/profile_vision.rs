@@ -410,7 +410,15 @@ fn main() -> Result<()> {
         );
     }
 
-    let mut native_session = InferenceSession::load(&args.model)
+    let runtime_config = onnx_genai_runtime_config::runtime_config();
+    let mut native_session = InferenceSession::builder()
+        .model(&args.model)
+        .runtime_policy(
+            onnx_runtime_session::SessionRuntimePolicy::default()
+                .with_require_cuda(runtime_config.require_cuda)
+                .with_log_growing_symbols(runtime_config.log_growing_symbols),
+        )
+        .build()
         .with_context(|| format!("load native session from {}", args.model.display()))?;
     let inputs = build_inputs(&native_session, &ort_session, input_shape.as_deref())?;
 

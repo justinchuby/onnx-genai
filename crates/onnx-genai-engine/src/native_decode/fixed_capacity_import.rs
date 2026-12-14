@@ -43,6 +43,7 @@ impl FixedCapacityHostDecoder {
             let builder = InferenceSession::builder()
                 .model_graph_with_keyed_weights(model.graph.clone(), weights.to_vec())
                 .load_limits(load_limits)
+                .runtime_policy(crate::native_decode_device::session_runtime_policy())
                 .option("optimization", "none")
                 .external_weight_mapping_admission(mapping.clone())
                 .execution_provider(provider.clone())

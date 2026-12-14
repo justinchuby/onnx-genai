@@ -13,7 +13,7 @@
 use std::path::PathBuf;
 
 use anyhow::{Context, Result};
-use onnx_runtime_session::{DevicePreference, SessionBuilder};
+use onnx_runtime_session::{DevicePreference, SessionBuilder, SessionRuntimePolicy};
 
 fn main() -> Result<()> {
     let mut model: Option<PathBuf> = None;
@@ -37,11 +37,17 @@ fn main() -> Result<()> {
         "cuda_place: loading {} on CUDA device {device}",
         model.display()
     );
+    let runtime_config = onnx_genai_runtime_config::runtime_config();
     let session = SessionBuilder::new()
         .model(&model)
         .device(DevicePreference::Gpu {
             index: Some(device),
         })
+        .runtime_policy(
+            SessionRuntimePolicy::default()
+                .with_require_cuda(runtime_config.require_cuda)
+                .with_log_growing_symbols(runtime_config.log_growing_symbols),
+        )
         .build()
         .with_context(|| format!("build native CUDA session for {}", model.display()))?;
 

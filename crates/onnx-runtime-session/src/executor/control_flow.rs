@@ -187,6 +187,7 @@ impl ChildExecutor {
 
         Ok(Self {
             load_limits: *limits,
+            runtime_policy: crate::SessionRuntimePolicy::default(),
             execution_resources: None,
             name,
             template: body,
@@ -294,6 +295,7 @@ impl ChildExecutor {
                     self.fallback_ep.clone(),
                     Arc::clone(&self.node_state_scope),
                     self.execution_resources.clone(),
+                    self.runtime_policy,
                     &self.load_limits,
                 )?;
                 exec.set_trace_context(self.trace.clone());
@@ -981,6 +983,7 @@ impl Executor {
                 &self.load_limits,
             )?;
             child.execution_resources = self.execution_resources.clone();
+            child.runtime_policy = self.runtime_policy;
             child.set_trace_context(self.trace.clone());
             child.set_release_dead_values(self.release_dead_values_enabled);
             self.subgraph_execs.insert(key.clone(), child);

@@ -32,6 +32,7 @@ use crate::{ExecutionProviderOrder, InferenceSession, SessionError, error::Resul
 #[derive(Clone)]
 pub struct CpuWorkerPlan {
     load_limits: onnx_runtime_loader::OnnxLoadLimits,
+    runtime_policy: crate::SessionRuntimePolicy,
     execution_resources: Option<Arc<onnx_runtime_ep_api::resources::ExecutionResources>>,
     graph: Arc<Graph>,
     weights: Arc<WeightStore>,
@@ -50,6 +51,7 @@ impl InferenceSession {
         let (graph, weights) = self.exec.cpu_worker_parts()?;
         Ok(CpuWorkerPlan {
             load_limits: self.exec.load_limits(),
+            runtime_policy: self.exec.runtime_policy(),
             execution_resources: self.exec.execution_resources().cloned(),
             graph: Arc::new(graph),
             weights,
@@ -85,6 +87,7 @@ impl CpuWorkerPlan {
             self.model_metadata.clone(),
             crate::SessionExecutionConfig {
                 load_limits: self.load_limits,
+                runtime_policy: self.runtime_policy,
                 sibling_storage: Some(sibling_storage),
                 providers: ExecutionProviderOrder::new(provider),
                 fallback_provider: None,

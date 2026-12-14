@@ -1478,6 +1478,26 @@ impl HeterogeneousExecutor {
         execution_resources: Option<Arc<onnx_runtime_ep_api::resources::ExecutionResources>>,
         limits: &OnnxLoadLimits,
     ) -> Result<Self> {
+        Self::build_with_logging(
+            plan,
+            graph,
+            weights,
+            providers,
+            execution_resources,
+            false,
+            limits,
+        )
+    }
+
+    pub(crate) fn build_with_logging(
+        plan: HeterogeneousPlan,
+        graph: &Graph,
+        weights: &Arc<WeightStore>,
+        providers: &[ProviderPlacement],
+        execution_resources: Option<Arc<onnx_runtime_ep_api::resources::ExecutionResources>>,
+        log_growing_symbols: bool,
+        limits: &OnnxLoadLimits,
+    ) -> Result<Self> {
         let graph = plan
             .legalized_graph
             .clone()
@@ -1597,11 +1617,13 @@ impl HeterogeneousExecutor {
                 ))
             })?;
             let extraction = extract_subgraph(&graph, partition);
-            let executor = Executor::build_with_mode(
+            let executor = Executor::build_with_policy_and_mode(
                 extraction.graph,
                 Arc::clone(weights),
                 Arc::clone(provider),
-                provider.device_type() == DeviceType::Cuda,
+                crate::SessionRuntimePolicy::default()
+                    .with_require_cuda(provider.device_type() == DeviceType::Cuda)
+                    .with_log_growing_symbols(log_growing_symbols),
                 false,
                 providers
                     .iter()

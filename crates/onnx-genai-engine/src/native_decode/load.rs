@@ -520,10 +520,15 @@ impl NativeDecodeSession {
                 options.io.is_some(),
                 "trusted Device decoder requires authored decoder I/O and recurrent state metadata"
             );
-            let provider = Arc::new(onnx_runtime_session::PluginExecutionProvider::new(
-                config.clone(),
-                Arc::clone(&cpu),
-            )?);
+            let provider = Arc::new(
+                onnx_runtime_session::PluginExecutionProvider::new(
+                    config.clone(),
+                    Arc::clone(&cpu),
+                )?
+                .with_fusion_min_net_score(
+                    onnx_genai_runtime_config::runtime_config().plugin_fusion_min_net_score,
+                ),
+            );
             builder = builder.execution_provider(provider.clone());
             Some((provider, config.spec().profile().uses_symbolic_geometry()))
         } else {
@@ -563,6 +568,7 @@ impl NativeDecodeSession {
             }
             builder = builder.execution_provider(Arc::new(ep));
         }
+        builder = builder.runtime_policy(crate::native_decode_device::session_runtime_policy());
         let (session, parameter_inputs) = if options.parameter_overlay_sources.is_empty() {
             (
                 builder.build().context("load native decoder model")?,
@@ -899,6 +905,7 @@ impl NativeDecodeSession {
             }
             builder = builder.execution_provider(Arc::new(ep));
         }
+        builder = builder.runtime_policy(crate::native_decode_device::session_runtime_policy());
         let session = builder.build().context("load native decoder model")?;
         if requested_cuda && let Some(report) = session.execution_provider_fallback_report() {
             tracing::warn!(

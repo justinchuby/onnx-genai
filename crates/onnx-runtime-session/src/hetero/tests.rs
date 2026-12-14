@@ -1663,7 +1663,11 @@ fn ordered_executor_uses_single_fallback_for_ineligible_split_and_preserves_stri
     )
     .err()
     .expect("strict CUDA must reject this non-CUDA primary");
-    assert!(error.to_string().contains("ONNX_GENAI_REQUIRE_CUDA=1"));
+    assert!(
+        error
+            .to_string()
+            .contains("SessionRuntimePolicy::require_cuda")
+    );
 }
 
 #[test]
