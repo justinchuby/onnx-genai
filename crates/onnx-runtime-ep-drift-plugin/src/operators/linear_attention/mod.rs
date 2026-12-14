@@ -1019,16 +1019,42 @@ impl Spec {
     }
 
     /// Add the recurrent kernel and its state outputs to the enclosing graph.
-    /// Dense FP32 bytes can be bound directly in this layout for the
-    /// single-token recurrent kernel, without a spatial reshape dispatch.
-    pub(crate) fn graph_state_wire(&self, query: &[usize], state: &[usize]) -> Option<[i32; 4]> {
-        let [_, 1, _] = query else {
+    /// Dense FP32 bytes can be bound directly in this layout for both the
+    /// single-token kernel and the `prefill_simd_sum` multi-token kernel
+    /// (`key_width == 128`, `window == 0`, `!trajectory`), without a spatial
+    /// reshape or host copy.
+    pub(crate) fn supports_prefill_simd_sum(&self, state: &[usize]) -> bool {
+        let &[_, _, key_width, value_width] = state else {
+            return false;
+        };
+        let query_group = (self.heads.query / self.heads.state).max(1);
+        query_group == 1
+            && !self.trajectory
+            && self.window == 0
+            && self.decay
+            && self.beta
+            && key_width == 128
+            && value_width > 0
+            && value_width.is_multiple_of(4)
+            && !state.contains(&0)
+    }
+
+    pub(crate) fn graph_state_wire(
+        &self,
+        query: &[usize],
+        state: &[usize],
+        subgroup: bool,
+    ) -> Option<[i32; 4]> {
+        let &[_, seq, _] = query else {
             return None;
         };
-        let [_, _, _, width] = state else {
+        let &[_, _, _, width] = state else {
             return None;
         };
         if self.window != 0 || !width.is_multiple_of(4) || state.contains(&0) {
+            return None;
+        }
+        if seq != 1 && !(subgroup && seq > 1 && self.supports_prefill_simd_sum(state)) {
             return None;
         }
         let elements = onnx_runtime_ir::checked_numel(state)?;
