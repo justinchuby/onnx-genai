@@ -368,6 +368,52 @@ pub fn load_model_bytes_with_keyed_weights_filtered(
     )
 }
 
+/// Load an ONNX model from already-validated bytes while sharing admitted
+/// external file `mmap`s with `shared_mappings`. Newly mapped files are
+/// published into `shared_mappings` only after all validation and shape
+/// inference steps succeed, so rejected models never leak grants.
+pub fn load_model_bytes_with_keyed_weights_filtered_and_shared_mappings(
+    bytes: &[u8],
+    base_dir: impl AsRef<Path>,
+    files: &[KeyedWeightFile],
+    keep_as_op: &function_inline::KeepAsOp<'_>,
+    admission: Option<Arc<dyn ExternalMappingAdmission>>,
+    shared_mappings: &std::sync::Mutex<WeightStore>,
+    limits: &crate::OnnxLoadLimits,
+) -> Result<(Graph, Arc<WeightStore>), LoaderError> {
+    let model_dir = base_dir.as_ref();
+    let model = parse_model(bytes, limits)?;
+    validate_proto(&model)?;
+    let BuiltGraph {
+        mut graph,
+        name_map,
+    } = build_graph(&model, FunctionLoading::InlineFiltered(keep_as_op), limits)?;
+    validate_opset_imports(&graph)?;
+
+    crate::limits::InlineTensorBudget::for_model(&model, limits)?;
+    let mut store = admission.map_or_else(WeightStore::new, WeightStore::with_mapping_admission);
+    if let Ok(shared) = shared_mappings.lock() {
+        store.seed_shared_external_mappings_from(&shared);
+    }
+    weights::load_weights_into_store(&mut store, &model, model_dir, &name_map, files, limits)?;
+    attach_weights(&mut graph, &store);
+    weights::resolve_nested_weights(&mut graph, model_dir, &mut store)?;
+
+    validate_ir(&graph)?;
+    validate_loaded_model(&graph)?;
+    prepare_graph_for_execution_without_infer(&mut graph)?;
+    infer_shapes(&mut graph)?;
+    validate_topk_nodes(&graph)?;
+    validate_split_to_sequence_nodes(&graph)?;
+    validate_shape_only_types(&graph, graph.opset_imports.get("").copied())?;
+    validate_compress_dtypes(&graph)?;
+
+    if let Ok(mut shared) = shared_mappings.lock() {
+        shared.seed_shared_external_mappings_from(&store);
+    }
+    Ok((graph, Arc::new(store)))
+}
+
 fn build_from_bytes_with_weights(
     bytes: &[u8],
     model_dir: &Path,

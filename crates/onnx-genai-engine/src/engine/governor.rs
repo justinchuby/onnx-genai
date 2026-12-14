@@ -59,10 +59,17 @@ pub(crate) fn resolve_native_decode_device(
                     bridge.lib.display()
                 );
             }
+            let explicit_host_resources = bridge
+                .options
+                .iter()
+                .any(|(key, _)| key == "nxrt.host_resources" || key == "host_resources");
             let SplitPluginBridgeOptions {
-                host_resources: plugin_host_resources,
+                host_resources: mut plugin_host_resources,
                 forwarded: forwarded_options,
             } = split_plugin_bridge_options(&bridge.options)?;
+            if !explicit_host_resources && bridge.registration_name.starts_with("ml_drift") {
+                plugin_host_resources = Some(crate::NativePluginHostResources::MappedWeights);
+            }
             let plugin_session_options =
                 onnx_runtime_ep_api::abi::PluginSessionOptions::new(forwarded_options)?;
             let device = validate_native_decode_device(NativeDecodeDevice::Plugin {

@@ -216,7 +216,15 @@ use trilu::*;
 use word_layout::*;
 
 fn whole_partition_enabled() -> bool {
+    std::env::var_os("NXRT_DRIFT_COMPILE_PARTITION").as_deref() != Some(std::ffi::OsStr::new("0"))
+}
+
+fn whole_partition_strict() -> bool {
     std::env::var_os("NXRT_DRIFT_COMPILE_PARTITION").as_deref() == Some(std::ffi::OsStr::new("1"))
+}
+
+pub(crate) fn allow_dynamic_kv() -> bool {
+    std::env::var_os("NXRT_DRIFT_ALLOW_DYNAMIC_KV").as_deref() == Some(std::ffi::OsStr::new("1"))
 }
 
 const BACKEND_PATH: &str = "NXRT_ML_DRIFT_BACKEND_LIBRARY";
@@ -1041,7 +1049,9 @@ impl ExecutionProvider for DriftProvider {
     }
 
     fn admits_whole_partition(&self, graph: &onnx_runtime_ir::Graph) -> bool {
-        whole_partition_enabled() && drift::graph::admits_source(graph)
+        whole_partition_enabled()
+            && drift::graph::admits_source(graph)
+            && (whole_partition_strict() || drift::graph::admits_default_whole_partition(graph))
     }
 
     fn compile_claimed_partition(
@@ -1051,7 +1061,17 @@ impl ExecutionProvider for DriftProvider {
         if !whole_partition_enabled() {
             return Ok(None);
         }
-        drift::graph::prepare(self.backend.primitive_api.clone(), graph).map(Some)
+        if !whole_partition_strict()
+            && (!drift::graph::admits_source(graph)
+                || !drift::graph::admits_default_whole_partition(graph))
+        {
+            return Ok(None);
+        }
+        match drift::graph::prepare(self.backend.primitive_api.clone(), graph) {
+            Ok(kernel) => Ok(Some(kernel)),
+            Err(err) if whole_partition_strict() => Err(err),
+            Err(_) => Ok(None),
+        }
     }
 
     fn get_tensor_body_kernel(

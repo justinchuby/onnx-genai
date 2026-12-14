@@ -16,8 +16,6 @@ use anyhow::Context;
 use image::{DynamicImage, ImageFormat, Rgb, RgbImage};
 use onnx_genai_metadata::PixelValueRange;
 
-const IMAGE_RANGE_RELATIVE_EPSILON: f32 = 1.0e-5;
-
 /// Decoded sequence of RGB8 video frames with uniform spatial dimensions.
 #[derive(Debug, Clone)]
 pub(crate) struct RgbFrameSequence {
@@ -102,29 +100,58 @@ pub(crate) fn extract_rgb_frames(
     let height = u32::try_from(h).context("visual height exceeds u32")?;
     let plane = h.checked_mul(w).context("visual pixel count overflow")?;
 
+    let total_expected = match layout {
+        Layout::Bcthw { t, .. } | Layout::Btchw { t, .. } | Layout::Tchw { t, .. } => 3usize
+            .checked_mul(t)
+            .and_then(|n| n.checked_mul(plane))
+            .context("visual tensor element count overflow")?,
+        Layout::Chw { .. } => 3usize
+            .checked_mul(plane)
+            .context("visual tensor element count overflow")?,
+    };
+    if values.len() < total_expected {
+        anyhow::bail!(
+            "visual output tensor truncated: len={} < expected {total_expected} for shape={shape:?}",
+            values.len()
+        );
+    }
+    if let Some(&bad) = values[..total_expected].iter().find(|v| !v.is_finite()) {
+        anyhow::bail!("visual output contains non-finite pixel value {bad}");
+    }
+
+    let (mul, add) = match value_range {
+        PixelValueRange::ZeroToOne => (255.0_f32, 0.0_f32),
+        PixelValueRange::NegativeOneToOne => (127.5_f32, 127.5_f32),
+        PixelValueRange::ZeroTo255 => (1.0_f32, 0.0_f32),
+    };
+    let to_u8 = |sample: f32| -> u8 { (sample * mul + add).round().clamp(0.0, 255.0) as u8 };
+
     let mut frames = Vec::with_capacity(t);
     for frame_idx in 0..t {
-        let mut rgb = Vec::with_capacity(plane * 3);
-        for y in 0..h {
-            for x in 0..w {
-                let px = y * w + x;
-                for c in 0..3 {
-                    let index = match layout {
-                        Layout::Bcthw { t, .. } => (c * t + frame_idx) * plane + px,
-                        Layout::Btchw { .. } | Layout::Tchw { .. } => {
-                            (frame_idx * 3 + c) * plane + px
-                        }
-                        Layout::Chw { .. } => c * plane + px,
-                    };
-                    let sample = *values.get(index).with_context(|| {
-                        format!(
-                            "visual output tensor truncated at element {index} (len={}, shape={shape:?})",
-                            values.len()
-                        )
-                    })?;
-                    rgb.push(convert_pixel_to_u8(sample, value_range)?);
-                }
-            }
+        let mut rgb = vec![0u8; plane * 3];
+        let (r_base, g_base, b_base) = match layout {
+            Layout::Bcthw { t, .. } => (
+                frame_idx * plane,
+                (t + frame_idx) * plane,
+                (2 * t + frame_idx) * plane,
+            ),
+            Layout::Btchw { .. } | Layout::Tchw { .. } => (
+                (frame_idx * 3) * plane,
+                (frame_idx * 3 + 1) * plane,
+                (frame_idx * 3 + 2) * plane,
+            ),
+            Layout::Chw { .. } => (0, plane, 2 * plane),
+        };
+        let r_plane = &values[r_base..r_base + plane];
+        let g_plane = &values[g_base..g_base + plane];
+        let b_plane = &values[b_base..b_base + plane];
+        for (dst, ((&r, &g), &b)) in rgb
+            .chunks_exact_mut(3)
+            .zip(r_plane.iter().zip(g_plane.iter()).zip(b_plane.iter()))
+        {
+            dst[0] = to_u8(r);
+            dst[1] = to_u8(g);
+            dst[2] = to_u8(b);
         }
         frames.push(rgb);
     }
@@ -134,26 +161,6 @@ pub(crate) fn extract_rgb_frames(
         height,
         frames,
     })
-}
-
-fn convert_pixel_to_u8(sample: f32, range: PixelValueRange) -> anyhow::Result<u8> {
-    if !sample.is_finite() {
-        anyhow::bail!("visual output contains non-finite pixel value {sample}");
-    }
-    let normalized = match range {
-        PixelValueRange::ZeroToOne => {
-            if !(-IMAGE_RANGE_RELATIVE_EPSILON..=1.0 + IMAGE_RANGE_RELATIVE_EPSILON)
-                .contains(&sample)
-            {
-                sample.clamp(0.0, 1.0)
-            } else {
-                sample.clamp(0.0, 1.0)
-            }
-        }
-        PixelValueRange::NegativeOneToOne => ((sample.clamp(-1.0, 1.0) + 1.0) * 0.5).clamp(0.0, 1.0),
-        PixelValueRange::ZeroTo255 => (sample.clamp(0.0, 255.0) / 255.0).clamp(0.0, 1.0),
-    };
-    Ok((normalized * 255.0).round().clamp(0.0, 255.0) as u8)
 }
 
 /// Encode one RGB8 frame to PNG or JPEG bytes.
@@ -359,17 +366,18 @@ pub(crate) fn mux_mp4(
         video_data_start,
     );
 
-    let audio_trak = audio_bytes
-        .as_ref()
-        .map(|(_, sr, ch, sample_frames)| {
-            let audio_dur_ms = ((*sample_frames as f64 / f64::from(*sr)) * 1000.0).round() as u32;
-            build_audio_trak(2, *sr, *ch, audio_dur_ms, *sample_frames, audio_data_start)
-        });
-
-    let total_movie_dur_ms = audio_bytes.as_ref().map_or(movie_duration_ms, |(_, sr, _, frames)| {
-        let audio_ms = ((*frames as f64 / f64::from(*sr)) * 1000.0).round() as u32;
-        movie_duration_ms.max(audio_ms)
+    let audio_trak = audio_bytes.as_ref().map(|(_, sr, ch, sample_frames)| {
+        let audio_dur_ms = ((*sample_frames as f64 / f64::from(*sr)) * 1000.0).round() as u32;
+        build_audio_trak(2, *sr, *ch, audio_dur_ms, *sample_frames, audio_data_start)
     });
+
+    let total_movie_dur_ms =
+        audio_bytes
+            .as_ref()
+            .map_or(movie_duration_ms, |(_, sr, _, frames)| {
+                let audio_ms = ((*frames as f64 / f64::from(*sr)) * 1000.0).round() as u32;
+                movie_duration_ms.max(audio_ms)
+            });
     let next_track_id = if audio_trak.is_some() { 3 } else { 2 };
     let mvhd = build_mvhd(movie_timescale, total_movie_dur_ms, next_track_id);
 
@@ -559,7 +567,9 @@ fn rgb_to_yuv_planes(rgb: &[u8], width: u32, height: u32) -> (Vec<u8>, Vec<u8>, 
     for y in 0..ch {
         for x in 0..cw {
             let (r, g, b) = sample_rgb(x, y);
-            let yv = (0.299 * r + 0.587 * g + 0.114 * b).round().clamp(0.0, 255.0) as u8;
+            let yv = (0.299 * r + 0.587 * g + 0.114 * b)
+                .round()
+                .clamp(0.0, 255.0) as u8;
             y_plane[y * cw + x] = yv;
         }
     }
@@ -967,8 +977,8 @@ mod tests {
         for px in 0..4 {
             vals[1 * 4 + px] = 1.0;
         }
-        let seq = extract_rgb_frames(&vals, &[1, 3, 2, 2, 2], PixelValueRange::NegativeOneToOne)
-            .unwrap();
+        let seq =
+            extract_rgb_frames(&vals, &[1, 3, 2, 2, 2], PixelValueRange::NegativeOneToOne).unwrap();
         assert_eq!((seq.width, seq.height, seq.frames.len()), (2, 2, 2));
         assert_eq!(seq.frames[0][0..3], [0, 0, 0]);
         assert_eq!(seq.frames[1][0..3], [255, 0, 0]);

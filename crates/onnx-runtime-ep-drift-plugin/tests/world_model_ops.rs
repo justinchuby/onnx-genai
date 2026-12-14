@@ -91,7 +91,8 @@ fn bidirectional_gqa_attention_graph() -> Graph {
         vec![Some(q), Some(k), Some(v)],
         vec![y],
     );
-    node.attributes.insert("is_causal".into(), Attribute::Int(0));
+    node.attributes
+        .insert("is_causal".into(), Attribute::Int(0));
     g.insert_node(node);
     g
 }
@@ -125,7 +126,10 @@ fn cpu_reference_executes_world_model_conv3d_conv_transpose1d_and_bidirectional_
 
     // Unmasked bidirectional GQA Attention
     let mut s = InferenceSession::builder()
-        .model_graph(bidirectional_gqa_attention_graph(), Arc::new(Default::default()))
+        .model_graph(
+            bidirectional_gqa_attention_graph(),
+            Arc::new(Default::default()),
+        )
         .execution_provider(cpu)
         .build()?;
     let q = Tensor::from_f32(&[1, 8, 9, 16], &vec![0.1; 8 * 9 * 16])?;
@@ -168,7 +172,10 @@ fn drift_metal_matches_cpu_for_conv3d_conv_transpose1d_and_bidirectional_flash_a
                             .collect::<Vec<_>>(),
                     )?,
                 ),
-                ("b", Tensor::from_f32(&[6], &[0.1, -0.2, 0.3, -0.4, 0.5, -0.1])?),
+                (
+                    "b",
+                    Tensor::from_f32(&[6], &[0.1, -0.2, 0.3, -0.4, 0.5, -0.1])?,
+                ),
             ],
         ),
         (
@@ -229,6 +236,159 @@ fn drift_metal_matches_cpu_for_conv3d_conv_transpose1d_and_bidirectional_flash_a
                 ),
             ],
         ),
+        // Metal 4 Neural Accelerator dense FP32 FlashAttention-2 with non-multiple-of-32 keys (37) and queries (19)
+        (
+            "BidirectionalGqaAttentionM4DenseF32",
+            {
+                let mut g = Graph::new();
+                g.opset_imports.insert(String::new(), 24);
+                let q = g.create_named_value("q", DataType::Float32, static_shape([1, 8, 19, 64]));
+                let k = g.create_named_value("k", DataType::Float32, static_shape([1, 2, 37, 64]));
+                let v = g.create_named_value("v", DataType::Float32, static_shape([1, 2, 37, 64]));
+                let y = g.create_named_value("y", DataType::Float32, static_shape([1, 8, 19, 64]));
+                for id in [q, k, v] {
+                    g.add_input(id);
+                }
+                g.add_output(y);
+                let mut node = Node::new(
+                    NodeId(0),
+                    "Attention",
+                    vec![Some(q), Some(k), Some(v)],
+                    vec![y],
+                );
+                node.attributes
+                    .insert("is_causal".into(), Attribute::Int(0));
+                g.insert_node(node);
+                g
+            },
+            vec![
+                (
+                    "q",
+                    Tensor::from_f32(
+                        &[1, 8, 19, 64],
+                        &(0..8 * 19 * 64)
+                            .map(|i| ((i * 19) % 29) as f32 * 0.03 - 0.4)
+                            .collect::<Vec<_>>(),
+                    )?,
+                ),
+                (
+                    "k",
+                    Tensor::from_f32(
+                        &[1, 2, 37, 64],
+                        &(0..2 * 37 * 64)
+                            .map(|i| ((i * 23) % 31) as f32 * 0.03 - 0.4)
+                            .collect::<Vec<_>>(),
+                    )?,
+                ),
+                (
+                    "v",
+                    Tensor::from_f32(
+                        &[1, 2, 37, 64],
+                        &(0..2 * 37 * 64)
+                            .map(|i| ((i * 29) % 37) as f32 * 0.02 - 0.3)
+                            .collect::<Vec<_>>(),
+                    )?,
+                ),
+            ],
+        ),
+        // Pointwise 1x1x1 3D Conv (GEMM fast path)
+        (
+            "Conv3dPointwise1x1x1",
+            {
+                let mut g = Graph::new();
+                g.opset_imports.insert(String::new(), 24);
+                let x = g.create_named_value("x", DataType::Float32, static_shape([1, 8, 3, 4, 5]));
+                let w =
+                    g.create_named_value("w", DataType::Float32, static_shape([12, 8, 1, 1, 1]));
+                let b = g.create_named_value("b", DataType::Float32, static_shape([12]));
+                let y =
+                    g.create_named_value("y", DataType::Float32, static_shape([1, 12, 3, 4, 5]));
+                for id in [x, w, b] {
+                    g.add_input(id);
+                }
+                g.add_output(y);
+                g.insert_node(Node::new(
+                    NodeId(0),
+                    "Conv",
+                    vec![Some(x), Some(w), Some(b)],
+                    vec![y],
+                ));
+                g
+            },
+            vec![
+                (
+                    "x",
+                    Tensor::from_f32(
+                        &[1, 8, 3, 4, 5],
+                        &(0..8 * 60)
+                            .map(|i| ((i * 11) % 19) as f32 * 0.05 - 0.4)
+                            .collect::<Vec<_>>(),
+                    )?,
+                ),
+                (
+                    "w",
+                    Tensor::from_f32(
+                        &[12, 8, 1, 1, 1],
+                        &(0..96)
+                            .map(|i| ((i * 7) % 13) as f32 * 0.06 - 0.3)
+                            .collect::<Vec<_>>(),
+                    )?,
+                ),
+                (
+                    "b",
+                    Tensor::from_f32(
+                        &[12],
+                        &(0..12).map(|i| i as f32 * 0.05 - 0.25).collect::<Vec<_>>(),
+                    )?,
+                ),
+            ],
+        ),
+        // 1D k=7 Conv with unaligned width (13) exercising slice-cached tail masking
+        (
+            "Conv1dK7Unaligned",
+            {
+                let mut g = Graph::new();
+                g.opset_imports.insert(String::new(), 24);
+                let x = g.create_named_value("x", DataType::Float32, static_shape([1, 6, 13]));
+                let w = g.create_named_value("w", DataType::Float32, static_shape([8, 6, 7]));
+                let b = g.create_named_value("b", DataType::Float32, static_shape([8]));
+                let y = g.create_named_value("y", DataType::Float32, static_shape([1, 8, 13]));
+                for id in [x, w, b] {
+                    g.add_input(id);
+                }
+                g.add_output(y);
+                let mut node =
+                    Node::new(NodeId(0), "Conv", vec![Some(x), Some(w), Some(b)], vec![y]);
+                node.attributes
+                    .insert("pads".into(), Attribute::Ints(vec![3, 3]));
+                g.insert_node(node);
+                g
+            },
+            vec![
+                (
+                    "x",
+                    Tensor::from_f32(
+                        &[1, 6, 13],
+                        &(0..78)
+                            .map(|i| ((i * 13) % 17) as f32 * 0.06 - 0.4)
+                            .collect::<Vec<_>>(),
+                    )?,
+                ),
+                (
+                    "w",
+                    Tensor::from_f32(
+                        &[8, 6, 7],
+                        &(0..336)
+                            .map(|i| ((i * 5) % 11) as f32 * 0.05 - 0.25)
+                            .collect::<Vec<_>>(),
+                    )?,
+                ),
+                (
+                    "b",
+                    Tensor::from_f32(&[8], &[0.1, -0.2, 0.3, -0.4, 0.2, -0.1, 0.05, -0.05])?,
+                ),
+            ],
+        ),
     ] {
         let refs: Vec<(&str, &Tensor)> = inputs.iter().map(|(n, t)| (*n, t)).collect();
         let mut cpu_sess = InferenceSession::builder()
@@ -250,6 +410,275 @@ fn drift_metal_matches_cpu_for_conv3d_conv_transpose1d_and_bidirectional_flash_a
                 "{name} mismatch at {idx}: drift={av}, cpu={ev}"
             );
         }
+    }
+
+    // Regression: padded horizontal tap with +Inf weight must be masked out and yield 6.0 (not NaN).
+    {
+        let mut g = Graph::new();
+        g.opset_imports.insert(String::new(), 24);
+        let x = g.create_named_value("x", DataType::Float32, static_shape([1, 1, 1]));
+        let w = g.create_named_value("w", DataType::Float32, static_shape([1, 1, 2]));
+        let y = g.create_named_value("y", DataType::Float32, static_shape([1, 1, 1]));
+        g.add_input(x);
+        g.add_input(w);
+        g.add_output(y);
+        let mut node = Node::new(NodeId(0), "Conv", vec![Some(x), Some(w)], vec![y]);
+        node.attributes
+            .insert("pads".into(), Attribute::Ints(vec![1, 0]));
+        g.insert_node(node);
+        let mut drift_sess = InferenceSession::builder()
+            .model_graph(g, Arc::new(Default::default()))
+            .execution_provider(Arc::clone(&drift))
+            .build()?;
+        let xt = Tensor::from_f32(&[1, 1, 1], &[2.0])?;
+        let wt = Tensor::from_f32(&[1, 1, 2], &[f32::INFINITY, 3.0])?;
+        let out = drift_sess.run(&[("x", &xt), ("w", &wt)])?;
+        assert_eq!(out[0].to_vec_f32(), vec![6.0]);
+    }
+    Ok(())
+}
+
+fn make_f32_initializer(
+    graph: &mut Graph,
+    name: &str,
+    dims: &[usize],
+    values: &[f32],
+) -> onnx_runtime_ir::ValueId {
+    let id = graph.create_named_value(name, DataType::Float32, static_shape(dims.iter().copied()));
+    let mut bytes = Vec::with_capacity(values.len() * 4);
+    for &v in values {
+        bytes.extend_from_slice(&v.to_le_bytes());
+    }
+    graph.initializers.insert(
+        id,
+        onnx_runtime_ir::WeightRef::Inline(Arc::new(onnx_runtime_ir::TensorData {
+            name: Some(name.to_string()),
+            dtype: DataType::Float32,
+            dims: dims.to_vec(),
+            data: bytes.into(),
+            strings: Vec::new().into(),
+        })),
+    );
+    id
+}
+
+#[test]
+#[ignore = "requires NXRT_ML_DRIFT_TEST_PLUGIN pointing to the compiled Drift Metal plugin"]
+fn bench_world_model_ops_metal() -> anyhow::Result<()> {
+    use std::time::Instant;
+    let Some(drift) = drift_plugin_provider() else {
+        anyhow::bail!("set NXRT_ML_DRIFT_TEST_PLUGIN to run live Drift Metal benchmark");
+    };
+    let pattern = |n: usize, mul: usize, modu: usize| -> Vec<f32> {
+        (0..n)
+            .map(|i| (((i * mul) % modu) as f32 / (modu as f32)) * 0.4 - 0.2)
+            .collect()
+    };
+
+    // 1. Cosmos3-Nano Bidirectional MoT Attention: [1, 32, 1024, 128] x [1, 8, 1024, 128]
+    {
+        let mut g = Graph::new();
+        g.opset_imports.insert(String::new(), 24);
+        let q = g.create_named_value("q", DataType::Float32, static_shape([1, 32, 1024, 128]));
+        let k = g.create_named_value("k", DataType::Float32, static_shape([1, 8, 1024, 128]));
+        let v = g.create_named_value("v", DataType::Float32, static_shape([1, 8, 1024, 128]));
+        let y = g.create_named_value("y", DataType::Float32, static_shape([1, 32, 1024, 128]));
+        for id in [q, k, v] {
+            g.add_input(id);
+        }
+        g.add_output(y);
+        let mut node = Node::new(
+            NodeId(0),
+            "Attention",
+            vec![Some(q), Some(k), Some(v)],
+            vec![y],
+        );
+        node.attributes
+            .insert("is_causal".into(), Attribute::Int(0));
+        g.insert_node(node);
+
+        let qt = Tensor::from_f32(&[1, 32, 1024, 128], &pattern(32 * 1024 * 128, 17, 29))?;
+        let kt = Tensor::from_f32(&[1, 8, 1024, 128], &pattern(8 * 1024 * 128, 13, 23))?;
+        let vt = Tensor::from_f32(&[1, 8, 1024, 128], &pattern(8 * 1024 * 128, 11, 19))?;
+        let mut sess = InferenceSession::builder()
+            .model_graph(g, Arc::new(Default::default()))
+            .execution_provider(Arc::clone(&drift))
+            .build()?;
+        let refs = [("q", &qt), ("k", &kt), ("v", &vt)];
+        let _ = sess.run(&refs)?; // warmup + compile
+        let mut times = Vec::new();
+        for _ in 0..5 {
+            let t0 = Instant::now();
+            let _ = sess.run(&refs)?;
+            times.push(t0.elapsed().as_secs_f64() * 1000.0);
+        }
+        times.sort_by(|a, b| a.total_cmp(b));
+        println!(
+            "BENCH Attention_32x1024x128_bidir_GQA: median={:.2}ms runs={times:.2?}",
+            times[2]
+        );
+    }
+
+    // 2. Wan 2.2 3D Causal Conv (3x3x3, constant weights): [1, 128, 5, 32, 32]
+    {
+        let mut g = Graph::new();
+        g.opset_imports.insert(String::new(), 24);
+        let x = g.create_named_value("x", DataType::Float32, static_shape([1, 128, 5, 32, 32]));
+        let w = make_f32_initializer(
+            &mut g,
+            "w",
+            &[128, 128, 3, 3, 3],
+            &pattern(128 * 128 * 27, 7, 17),
+        );
+        let b = make_f32_initializer(&mut g, "b", &[128], &pattern(128, 5, 13));
+        let y = g.create_named_value("y", DataType::Float32, static_shape([1, 128, 5, 32, 32]));
+        g.add_input(x);
+        g.add_output(y);
+        let mut node = Node::new(NodeId(0), "Conv", vec![Some(x), Some(w), Some(b)], vec![y]);
+        node.attributes
+            .insert("pads".into(), Attribute::Ints(vec![2, 1, 1, 0, 1, 1]));
+        g.insert_node(node);
+
+        let xt = Tensor::from_f32(&[1, 128, 5, 32, 32], &pattern(128 * 5 * 32 * 32, 19, 31))?;
+        let mut sess = InferenceSession::builder()
+            .model_graph(g, Arc::new(Default::default()))
+            .execution_provider(Arc::clone(&drift))
+            .build()?;
+        let refs = [("x", &xt)];
+        let _ = sess.run(&refs)?;
+        let mut times = Vec::new();
+        for _ in 0..5 {
+            let t0 = Instant::now();
+            let _ = sess.run(&refs)?;
+            times.push(t0.elapsed().as_secs_f64() * 1000.0);
+        }
+        times.sort_by(|a, b| a.total_cmp(b));
+        println!(
+            "BENCH Conv3d_3x3x3_128ch_5x32x32: median={:.2}ms runs={times:.2?}",
+            times[2]
+        );
+    }
+
+    // 3. Wan 2.2 Pointwise 3D Conv (1x1x1, constant weights): [1, 256, 5, 32, 32]
+    {
+        let mut g = Graph::new();
+        g.opset_imports.insert(String::new(), 24);
+        let x = g.create_named_value("x", DataType::Float32, static_shape([1, 256, 5, 32, 32]));
+        let w = make_f32_initializer(
+            &mut g,
+            "w",
+            &[256, 256, 1, 1, 1],
+            &pattern(256 * 256, 7, 17),
+        );
+        let b = make_f32_initializer(&mut g, "b", &[256], &pattern(256, 5, 13));
+        let y = g.create_named_value("y", DataType::Float32, static_shape([1, 256, 5, 32, 32]));
+        g.add_input(x);
+        g.add_output(y);
+        let node = Node::new(NodeId(0), "Conv", vec![Some(x), Some(w), Some(b)], vec![y]);
+        g.insert_node(node);
+
+        let xt = Tensor::from_f32(&[1, 256, 5, 32, 32], &pattern(256 * 5 * 32 * 32, 19, 31))?;
+        let mut sess = InferenceSession::builder()
+            .model_graph(g, Arc::new(Default::default()))
+            .execution_provider(Arc::clone(&drift))
+            .build()?;
+        let refs = [("x", &xt)];
+        let _ = sess.run(&refs)?;
+        let mut times = Vec::new();
+        for _ in 0..5 {
+            let t0 = Instant::now();
+            let _ = sess.run(&refs)?;
+            times.push(t0.elapsed().as_secs_f64() * 1000.0);
+        }
+        times.sort_by(|a, b| a.total_cmp(b));
+        println!(
+            "BENCH Conv3d_1x1x1_256ch_5x32x32: median={:.2}ms runs={times:.2?}",
+            times[2]
+        );
+    }
+
+    // 4. Cosmos3 Audio VAE 1D Conv (k=7, constant weights): [1, 320, 4096]
+    {
+        let mut g = Graph::new();
+        g.opset_imports.insert(String::new(), 24);
+        let x = g.create_named_value("x", DataType::Float32, static_shape([1, 320, 4096]));
+        let w = make_f32_initializer(&mut g, "w", &[320, 320, 7], &pattern(320 * 320 * 7, 7, 17));
+        let b = make_f32_initializer(&mut g, "b", &[320], &pattern(320, 5, 13));
+        let y = g.create_named_value("y", DataType::Float32, static_shape([1, 320, 4096]));
+        g.add_input(x);
+        g.add_output(y);
+        let mut node = Node::new(NodeId(0), "Conv", vec![Some(x), Some(w), Some(b)], vec![y]);
+        node.attributes
+            .insert("pads".into(), Attribute::Ints(vec![3, 3]));
+        g.insert_node(node);
+
+        let xt = Tensor::from_f32(&[1, 320, 4096], &pattern(320 * 4096, 19, 31))?;
+        let mut sess = InferenceSession::builder()
+            .model_graph(g, Arc::new(Default::default()))
+            .execution_provider(Arc::clone(&drift))
+            .build()?;
+        let refs = [("x", &xt)];
+        let _ = sess.run(&refs)?;
+        let mut times = Vec::new();
+        for _ in 0..5 {
+            let t0 = Instant::now();
+            let _ = sess.run(&refs)?;
+            times.push(t0.elapsed().as_secs_f64() * 1000.0);
+        }
+        times.sort_by(|a, b| a.total_cmp(b));
+        println!(
+            "BENCH Conv1d_k7_320ch_4096: median={:.2}ms runs={times:.2?}",
+            times[2]
+        );
+    }
+
+    // 5. Cosmos3 Audio VAE 1D ConvTranspose (k=10, s=5, constant weights): [1, 320, 1024] -> [1, 160, 5120]
+    {
+        let mut g = Graph::new();
+        g.opset_imports.insert(String::new(), 24);
+        let x = g.create_named_value("x", DataType::Float32, static_shape([1, 320, 1024]));
+        let w = make_f32_initializer(
+            &mut g,
+            "w",
+            &[320, 160, 10],
+            &pattern(320 * 160 * 10, 7, 17),
+        );
+        let b = make_f32_initializer(&mut g, "b", &[160], &pattern(160, 5, 13));
+        let y = g.create_named_value("y", DataType::Float32, static_shape([1, 160, 5120]));
+        g.add_input(x);
+        g.add_output(y);
+        let mut node = Node::new(
+            NodeId(0),
+            "ConvTranspose",
+            vec![Some(x), Some(w), Some(b)],
+            vec![y],
+        );
+        node.attributes
+            .insert("strides".into(), Attribute::Ints(vec![5]));
+        node.attributes
+            .insert("pads".into(), Attribute::Ints(vec![3, 3]));
+        node.attributes
+            .insert("output_padding".into(), Attribute::Ints(vec![1]));
+        g.insert_node(node);
+
+        let xt = Tensor::from_f32(&[1, 320, 1024], &pattern(320 * 1024, 19, 31))?;
+        let mut sess = InferenceSession::builder()
+            .model_graph(g, Arc::new(Default::default()))
+            .execution_provider(Arc::clone(&drift))
+            .build()?;
+        let refs = [("x", &xt)];
+        let _ = sess.run(&refs)?;
+        let mut times = Vec::new();
+        for _ in 0..5 {
+            let t0 = Instant::now();
+            let _ = sess.run(&refs)?;
+            times.push(t0.elapsed().as_secs_f64() * 1000.0);
+        }
+        times.sort_by(|a, b| a.total_cmp(b));
+        println!(
+            "BENCH ConvTranspose1d_k10s5_320to160_1024: median={:.2}ms runs={times:.2?}",
+            times[2]
+        );
     }
     Ok(())
 }
