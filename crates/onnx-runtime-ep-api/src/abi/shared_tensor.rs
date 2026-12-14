@@ -27,6 +27,7 @@ pub type Allocate = unsafe extern "C" fn(
     usize,
 ) -> i32;
 type SupportsDtype = unsafe extern "C" fn(*mut c_void, i32) -> i32;
+type IsHostAccessible = unsafe extern "C" fn(*mut c_void) -> i32;
 pub type Release = unsafe extern "C" fn(*mut c_void);
 type Get =
     unsafe extern "C" fn(u32, *const c_char, *mut SharedTensorApi, *mut c_char, usize) -> i32;
@@ -51,6 +52,7 @@ pub struct PluginSharedTensorAllocator {
     release_allocator: Release,
     supports_float16: bool,
     supports_float8_e4m3fn: bool,
+    host_accessible: bool,
     _image: Arc<super::code::NativeCodeImage>,
 }
 
@@ -117,6 +119,16 @@ impl PluginSharedTensorAllocator {
                 Err(_) => (false, false),
             }
         };
+        // SAFETY: same live allocator context; absence defaults conservatively to device-only.
+        let host_accessible = unsafe {
+            match image
+                .library()
+                .get::<IsHostAccessible>(b"nxrt_shared_tensor_is_host_accessible\0")
+            {
+                Ok(query) => query(context.as_ptr()) == 1,
+                Err(_) => false,
+            }
+        };
         Ok(Some(Arc::new(Self {
             context: Mutex::new(context),
             allocate,
@@ -124,8 +136,15 @@ impl PluginSharedTensorAllocator {
             release_allocator,
             supports_float16,
             supports_float8_e4m3fn,
+            host_accessible,
             _image: Arc::clone(image),
         })))
+    }
+
+    /// Returns `true` when the plugin explicitly certified that allocated
+    /// pointers are CPU-accessible Host memory safe for direct Host reads/writes.
+    pub fn is_host_accessible(&self) -> bool {
+        self.host_accessible
     }
 
     pub fn supports_dtype(&self, dtype: DataType) -> bool {

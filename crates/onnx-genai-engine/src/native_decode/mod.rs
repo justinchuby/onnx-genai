@@ -3401,7 +3401,7 @@ pub(crate) fn accept_eager_workspace_preparation(
     }
 }
 
-/// Whole-graph plugin sessions (e.g. Drift Metal) keep intermediate activations
+/// Whole-graph plugin sessions keep intermediate activations resident across layers.
 /// live across the partition. Above 2560 prompt tokens (or at long fixed
 /// contexts), chunk prefill so scratch stays bounded and below `i32::MAX`:
 /// - Sparse-indexed QSA partitions eliminate the `[1, 1, chunk, ctx]` i32 bool
@@ -3578,6 +3578,8 @@ mod prefill_chunk_tests {
 
 #[cfg(test)]
 mod owned_payload_tests;
+#[cfg(test)]
+mod plugin_integration_tests;
 
 impl NativeDecodeSession {
     pub(crate) fn declare_target_verification(

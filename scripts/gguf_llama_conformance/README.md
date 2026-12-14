@@ -133,7 +133,7 @@ Drift libraries alongside the result directory. The standalone `llama_checkpoint
 records the resolved `ubatch_size`, so comparisons can verify the batch setting.
 Use `--kv-storage float16` on the benchmark driver to require F16 K/V on
 both probes. For fixed sparse QSA, also pass
-`--native-env=NXRT_DRIFT_FIXED_SPARSE_QSA=1` and use a context ceiling that
+`--native-env=ONNX_GENAI_FIXED_SPARSE_QSA=1` and use a context ceiling that
 permits the intended prompt and decode lengths. The Native plan lists the
 actual state tensor dtypes.
 

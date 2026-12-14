@@ -1022,9 +1022,9 @@ impl NativeDecodeSession {
         &mut self,
         resources: impl FnOnce() -> anyhow::Result<onnx_runtime_ep_cpu::CpuMemoryResources>,
     ) -> anyhow::Result<()> {
-        // Plugin sessions with a shared device tensor allocator (e.g. Drift Metal)
-        // already allocate page-aligned zero-copy shared buffers; copying them
-        // into a CPU allocator would break Metal shared-buffer identity.
+        // Plugin sessions with a shared device tensor allocator already allocate
+        // page-aligned zero-copy shared buffers; copying them into a CPU
+        // allocator would break shared-buffer identity.
         if self.shared_state_allocator.is_some() {
             return Ok(());
         }

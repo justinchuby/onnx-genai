@@ -830,22 +830,12 @@ impl PreparedImport {
             == onnx_genai_metadata::SequenceInputKind::TokenIds
             && module.supports_logits_indices())
         .then_some("logits_indices");
-        let fixed_qsa = matches!(
-            &device,
-            crate::NativeDecodeDevice::Plugin {
-                provider_name,
-                registration_name,
-                ..
-            } if provider_name == "metal"
-                || registration_name
-                    .as_deref()
-                    .is_some_and(|name| name == "metal" || name.ends_with(":metal"))
-        ) && std::env::var_os("NXRT_DRIFT_FIXED_QSA_CACHE")
-            .is_none_or(|value| value != "0");
+        let fixed_qsa = matches!(&device, crate::NativeDecodeDevice::Plugin { .. })
+            && std::env::var_os("ONNX_GENAI_FIXED_QSA_CACHE").is_none_or(|value| value != "0");
         let profile_context = options
             .context_limit
             .map_or(source_context, |limit| source_context.min(limit.get()));
-        let sparse_override = std::env::var_os("NXRT_DRIFT_FIXED_SPARSE_QSA");
+        let sparse_override = std::env::var_os("ONNX_GENAI_FIXED_SPARSE_QSA");
         let fixed_sparse_qsa =
             fixed_qsa && prefer_fixed_sparse_qsa(profile_context, sparse_override.as_deref());
         let mut product = module
