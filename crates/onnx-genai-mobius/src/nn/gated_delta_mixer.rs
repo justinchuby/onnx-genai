@@ -83,6 +83,8 @@ pub struct GatedDeltaMixerOutputs {
     pub convolution_history: Value,
     pub recurrent_state: Value,
     pub trajectory: Option<Value>,
+    /// Pre-convolution token-major QKV `[B, T, conv_width]` for zero-replay verify rollback.
+    pub raw_qkv: Value,
 }
 impl GatedDeltaMixer {
     pub fn new(config: GatedDeltaMixerConfig, weights: GatedDeltaMixerWeights) -> Result<Self> {
@@ -212,6 +214,16 @@ impl GatedDeltaMixer {
         input: GatedDeltaMixerInputs,
         valid_prefix: Option<GatedDeltaValidPrefix<'_>>,
     ) -> Result<GatedDeltaMixerOutputs> {
+        self.forward_with_options(op, input, valid_prefix, false)
+    }
+
+    pub(crate) fn forward_with_options(
+        &self,
+        op: &mut OpBuilder<'_>,
+        input: GatedDeltaMixerInputs,
+        valid_prefix: Option<GatedDeltaValidPrefix<'_>>,
+        record_trajectory: bool,
+    ) -> Result<GatedDeltaMixerOutputs> {
         // Validate all actual Value origins, state precision and geometry before
         // parameter registration/projection. No mutation on foreign input.
         let hidden = op.type_info(&input.hidden)?.ok_or_else(|| {
@@ -258,9 +270,9 @@ impl GatedDeltaMixer {
                 ));
             }
         }
-        let (qkv, z) = self.qkv_gate.forward(op, input.hidden.clone())?;
+        let (raw_qkv, z) = self.qkv_gate.forward(op, input.hidden.clone())?;
         let (b, a) = self.beta_alpha.forward(op, input.hidden.clone())?;
-        let qkv = op.transpose(&qkv, &[0, 2, 1])?;
+        let qkv = op.transpose(&raw_qkv, &[0, 2, 1])?;
         let conv = self.convolution.forward(
             op,
             ShortConvInputs {
@@ -321,7 +333,7 @@ impl GatedDeltaMixer {
         let query = op.cast(&q, DataType::Float32)?;
         let key = op.cast(&k, DataType::Float32)?;
         let value = op.cast(&v, DataType::Float32)?;
-        let core = self.core.forward(
+        let core = self.core.forward_with_trajectory(
             op,
             GatedDeltaInputs {
                 query,
@@ -331,6 +343,7 @@ impl GatedDeltaMixer {
                 beta,
                 past: input.recurrent_state,
             },
+            self.config.core.trajectory || record_trajectory,
         )?;
         let x = op.cast(&core.output, self.config.dtype)?;
         let x = op.reshape_to(
@@ -373,6 +386,7 @@ impl GatedDeltaMixer {
             convolution_history: conv_present,
             recurrent_state: core.present,
             trajectory: core.trajectory,
+            raw_qkv,
         })
     }
 }

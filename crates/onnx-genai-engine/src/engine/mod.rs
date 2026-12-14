@@ -701,6 +701,7 @@ mod tests {
             optional_inputs: BTreeMap::new(),
             static_cache: None,
             state_groups: Vec::new(),
+            auxiliary_outputs: Vec::new(),
             aliasing: None,
         }
     }

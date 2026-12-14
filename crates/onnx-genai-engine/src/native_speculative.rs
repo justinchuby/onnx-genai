@@ -1295,9 +1295,19 @@ impl<'a> NativeSpeculativeDriver<'a> {
             )?));
         }
 
+        let first_forward = !state.clock.has_finished_prompt();
+        // Single-forward `[anchor, d_1..d_K]` speculative loop for hybrid
+        // decoders with zero-replay verify traces: eliminates the redundant
+        // per-step S=1 base forward (-8.6 ms/step on Qwen4 Metal).
+        if !first_forward
+            && pending.len() == 1
+            && self.can_use_single_forward_verify(options, chain)?
+        {
+            return self.advance_single_forward_block(block);
+        }
+
         // Fold the trailing committed token(s) into the KV and read the
         // target's next-token distribution for the first uncommitted position.
-        let first_forward = !state.clock.has_finished_prompt();
         if first_forward && let Some(control) = control {
             control.report_prompt_progress(
                 state
@@ -1361,6 +1371,36 @@ impl<'a> NativeSpeculativeDriver<'a> {
         pending.clear();
         let base = self.session.current_len();
         debug_assert_eq!(base, context_len);
+
+        // On Step 0 (prompt prefill) for a single-forward verify decoder, emit
+        // the first token immediately and hand `[t_0]` as the anchor to Step 1
+        // so every decode step runs strictly one `[anchor, d_1..d_K]` forward.
+        if first_forward && self.can_use_single_forward_verify(options, chain)? {
+            let token = sample_greedy(&base_logits);
+            if let Some(reason) = commit_selected_token(
+                crate::decode_loop::SelectionObservation::Immediate,
+                state,
+                prompt_tokens,
+                token,
+                options,
+                chain,
+                tokenizer,
+                callback.as_deref_mut(),
+                None,
+            )? {
+                return Ok(Some(finish_result(
+                    tokenizer,
+                    &state.generated_tokens,
+                    reason,
+                    state.prefix_cache_hit_len,
+                    state.logprobs.as_deref(),
+                    options,
+                    crate::publication_decoder::PublicationContext::from_chain(chain),
+                )?));
+            }
+            pending.push(token);
+            return Ok(None);
+        }
 
         let remaining_tokens = options.max_new_tokens - state.generated_tokens.len();
         let remaining_context = options
@@ -1852,6 +1892,320 @@ impl<'a> NativeSpeculativeDriver<'a> {
         {
             self.restore_verified_prefix(base, index, &draft, recurrent_snapshot.as_ref(), &base_conditioning)
                 .context("preserve the final selected-token lag after Native output/context budget truncates a verified block")?;
+            pending.push(token);
+        }
+        Ok(None)
+    }
+
+    fn can_use_single_forward_verify(
+        &mut self,
+        options: &GenerateOptions,
+        chain: &ProcessorChain,
+    ) -> anyhow::Result<bool> {
+        Ok(self.session.has_verify_trajectories()
+            && self.session.batch_verification_is_admitted()?
+            && chain.supports_raw_greedy_speculation()
+            && options.top_logprobs.is_none()
+            && matches!(
+                self.execution.proposer,
+                NativeProposer::NgramSimple(_) | NativeProposer::PromptLookup(_)
+            ))
+    }
+
+    /// Unified single-forward speculative step: proposes `[d_1..d_K]` from the
+    /// already-emitted anchor token `pending[0]`, verifies `[anchor, d_1..d_K]`
+    /// in ONE `S = 1 + K` target forward, commits state directly to
+    /// `base + 1 + accepted` via zero-replay step trajectories, and emits
+    /// `[d_1..d_accepted, bonus]` with `pending = [bonus]`.
+    fn advance_single_forward_block(
+        &mut self,
+        block: &mut NativeSpeculativeBlock<'_, '_>,
+    ) -> anyhow::Result<Option<GenerateResult>> {
+        let NativeSpeculativeBlock {
+            prompt_tokens,
+            options,
+            chain,
+            tokenizer,
+            prompt_len,
+            phase_profile,
+            ..
+        } = *block;
+        let control = block.control;
+        let state = &mut block.state;
+        let pending = &mut block.pending;
+        let stats = &mut *block.stats;
+        let mut callback = block.callback.as_deref_mut();
+
+        let anchor = pending[0];
+        let base = self.session.current_len();
+        let context_len = prompt_len + state.generated_tokens.len();
+        debug_assert_eq!(base + 1, context_len);
+
+        let remaining_tokens = options.max_new_tokens - state.generated_tokens.len();
+        let remaining_context = options
+            .max_context
+            .map(|limit| limit.saturating_sub(context_len))
+            .unwrap_or(remaining_tokens);
+        let max_verify_draft =
+            (onnx_genai_mobius::gguf::MAX_VERIFY_TRAJECTORY_STEPS as usize).saturating_sub(1);
+        let max_draft = self
+            .execution
+            .draft_width
+            .min(remaining_tokens.saturating_sub(1))
+            .min(remaining_context.saturating_sub(1))
+            .min(max_verify_draft);
+
+        let context_tokens = crate::TokenIds::copy_from_slices(
+            chain.allocation_scope().clone(),
+            prompt_tokens,
+            &state.generated_tokens,
+            crate::ProcessorAllocationRole::Scratch,
+        )?;
+        if let Some(control) = control {
+            state.clock.pause_work();
+            control.check(crate::GenerationBoundary::BeforeProposer)?;
+            state.clock.resume_work();
+        }
+        let tp = phase_profile.then(std::time::Instant::now);
+        let draft_tokens: Vec<TokenId> = if max_draft == 0 {
+            Vec::new()
+        } else {
+            match &mut self.execution.proposer {
+                NativeProposer::NgramSimple(proposer) => {
+                    let ctx = SpeculativeProposerContext {
+                        width: max_draft,
+                        context_tokens: &context_tokens,
+                        generated_tokens: &state.generated_tokens,
+                        generated_text: &state.generated_text,
+                        first_step: state.step,
+                        options,
+                        chain,
+                        target_hidden: None,
+                        target_hidden_layers: None,
+                        guaranteed_token: Some(anchor),
+                    };
+                    proposer.proposal_tokens(&ctx).to_vec()
+                }
+                NativeProposer::PromptLookup(proposer) => {
+                    let ctx = SpeculativeProposerContext {
+                        width: max_draft,
+                        context_tokens: &context_tokens,
+                        generated_tokens: &state.generated_tokens,
+                        generated_text: &state.generated_text,
+                        first_step: state.step,
+                        options,
+                        chain,
+                        target_hidden: None,
+                        target_hidden_layers: None,
+                        guaranteed_token: Some(anchor),
+                    };
+                    proposer.propose(&ctx)?.tokens
+                }
+                _ => Vec::new(),
+            }
+        };
+        if let Some(tp) = tp {
+            self.execution.t_propose += tp.elapsed().as_secs_f64() * 1e3;
+        }
+        if let Some(control) = control {
+            state.clock.pause_work();
+            control.check(crate::GenerationBoundary::AfterProposer)?;
+            state.clock.resume_work();
+        }
+        pending.clear();
+
+        if draft_tokens.is_empty() {
+            // No draft proposed: run a single plain S=1 forward on `anchor`.
+            let _spec_phase = crate::execution_metrics::phase(
+                crate::execution_metrics::ExecutionClass::Speculative,
+            );
+            state
+                .clock
+                .begin_forward(prompt_len, state.prefix_cache_hit_len);
+            let t0 = phase_profile.then(std::time::Instant::now);
+            let token = crate::decode::DecodeBackend::decode_argmax(self.session, &[anchor], base)?
+                .context("native single-forward fallback produced no argmax token")?;
+            if let Some(t0) = t0 {
+                self.execution.t_base += t0.elapsed().as_secs_f64() * 1e3;
+                self.execution.n_base += 1;
+            }
+            state.clock.finish_forward();
+            if let Some(control) = control {
+                state.clock.pause_work();
+                control.check(crate::GenerationBoundary::AfterDecoderForward)?;
+                state.clock.resume_work();
+            }
+            if let Some(reason) = commit_selected_token(
+                crate::decode_loop::SelectionObservation::Immediate,
+                state,
+                prompt_tokens,
+                token,
+                options,
+                chain,
+                tokenizer,
+                callback.as_deref_mut(),
+                None,
+            )? {
+                return Ok(Some(finish_result(
+                    tokenizer,
+                    &state.generated_tokens,
+                    reason,
+                    state.prefix_cache_hit_len,
+                    state.logprobs.as_deref(),
+                    options,
+                    crate::publication_decoder::PublicationContext::from_chain(chain),
+                )?));
+            }
+            pending.push(token);
+            return Ok(None);
+        }
+
+        let k = draft_tokens.len();
+        stats.proposed_tokens += k;
+        stats.verification_steps += 1;
+        crate::execution_metrics::speculative_proposed(k);
+
+        let mut verify_batch = Vec::with_capacity(1 + k);
+        verify_batch.push(anchor);
+        verify_batch.extend_from_slice(&draft_tokens);
+
+        let base_conditioning = self.session.capture_conditioning_checkpoint();
+        let snapshot = if self.session.has_recurrent_state() {
+            Some(self.session.snapshot_recurrent_state()?)
+        } else {
+            None
+        };
+
+        let _spec_phase =
+            crate::execution_metrics::phase(crate::execution_metrics::ExecutionClass::Speculative);
+        state
+            .clock
+            .begin_forward(prompt_len, state.prefix_cache_hit_len);
+        let tv = phase_profile.then(std::time::Instant::now);
+        let _verification = crate::execution_metrics::verification(
+            crate::execution_metrics::ExecutedTokens(verify_batch.len()),
+        );
+        let rows = self.session.decode_verify(&verify_batch, base)?;
+        drop(_verification);
+        state.clock.finish_forward();
+        if let Some(tv) = tv {
+            self.execution.t_verify += tv.elapsed().as_secs_f64() * 1e3;
+            self.execution.n_verify += 1;
+        }
+        anyhow::ensure!(
+            rows.len() == verify_batch.len(),
+            "native single-forward verify returned {} logits rows for {} tokens",
+            rows.len(),
+            verify_batch.len()
+        );
+        if let Some(control) = control {
+            state.clock.pause_work();
+            control.check(crate::GenerationBoundary::AfterVerifier)?;
+            state.clock.resume_work();
+        }
+
+        let mut target_tokens = Vec::with_capacity(rows.len());
+        for row in &rows {
+            target_tokens.push(sample_greedy(row));
+        }
+        let mut accepted = 0usize;
+        while accepted < k && target_tokens[accepted] == draft_tokens[accepted] {
+            accepted += 1;
+        }
+        let bonus = target_tokens[accepted];
+
+        stats.accepted_tokens += accepted;
+        crate::execution_metrics::speculative_accepted(accepted);
+        state.clock.record_speculative(*stats);
+
+        let tc = phase_profile.then(std::time::Instant::now);
+        if accepted == k {
+            self.session.clear_verify_traces();
+        } else {
+            match snapshot.as_ref() {
+                Some(snap) => self.session.commit_recurrent_state_to_accepted(
+                    snap,
+                    base,
+                    &verify_batch[..1 + accepted],
+                )?,
+                None => self.session.rewind(base + 1 + accepted)?,
+            }
+        }
+        if let Some(tc) = tc {
+            self.execution.t_commit += tc.elapsed().as_secs_f64() * 1e3;
+        }
+        tracing::debug!(
+            proposed = k,
+            accepted,
+            zero_replay_commits = self.session.verify_trace_commits(),
+            "native single-forward speculative verify step"
+        );
+
+        let mut last_selection = None;
+        for (idx, token) in draft_tokens[..accepted]
+            .iter()
+            .copied()
+            .chain(std::iter::once(bonus))
+            .enumerate()
+        {
+            let is_bonus = idx == accepted;
+            if state.generated_tokens.len() >= options.max_new_tokens {
+                break;
+            }
+            if is_bonus {
+                let context_now = prompt_len + state.generated_tokens.len();
+                if reached_context_limit(context_now, options.max_context) {
+                    break;
+                }
+            }
+            last_selection = Some((idx, token));
+            let mut finalize_stop_prefix = |reason: Option<&FinishReason>| -> anyhow::Result<()> {
+                if reason.is_some() && !is_bonus {
+                    self.restore_verified_prefix(
+                        base,
+                        1 + idx,
+                        &verify_batch,
+                        snapshot.as_ref(),
+                        &base_conditioning,
+                    )?;
+                }
+                Ok(())
+            };
+            if let Some(reason) = commit_selected_token(
+                crate::decode_loop::SelectionObservation::Immediate,
+                state,
+                prompt_tokens,
+                token,
+                options,
+                chain,
+                tokenizer,
+                callback.as_deref_mut(),
+                Some(&mut finalize_stop_prefix),
+            )? {
+                return Ok(Some(finish_result(
+                    tokenizer,
+                    &state.generated_tokens,
+                    reason,
+                    state.prefix_cache_hit_len,
+                    state.logprobs.as_deref(),
+                    options,
+                    crate::publication_decoder::PublicationContext::from_chain(chain),
+                )?));
+            }
+            if is_bonus {
+                pending.push(token);
+            }
+        }
+        if let Some((idx, token)) = last_selection
+            && idx < accepted
+        {
+            self.restore_verified_prefix(
+                base,
+                1 + idx,
+                &verify_batch,
+                snapshot.as_ref(),
+                &base_conditioning,
+            )?;
             pending.push(token);
         }
         Ok(None)

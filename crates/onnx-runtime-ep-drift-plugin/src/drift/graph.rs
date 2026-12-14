@@ -506,6 +506,12 @@ fn recurrent_boundary_layouts(graph: &Graph, subgroup: bool) -> Result<HashMap<V
                 .copied()
                 .flatten()
                 .filter(|id| graph.outputs.contains(id) && graph.consumers(*id).is_empty());
+            let trajectory_out = node
+                .outputs
+                .get(2)
+                .copied()
+                .flatten()
+                .filter(|id| graph.outputs.contains(id) && graph.consumers(*id).is_empty());
             let spec = crate::linear_attention::Spec::parse(node, opset)
                 .map_err(|error| unsupported(node, error))?;
             let Some(query) = node.inputs.first().copied().flatten() else {
@@ -518,6 +524,21 @@ fn recurrent_boundary_layouts(graph: &Graph, subgroup: bool) -> Result<HashMap<V
                         spec.graph_state_wire(&query_shape, &logical_shape(graph, id)?, subgroup)
                 {
                     layouts.insert(id, Tensor::new(wire, Scalar::F32)?);
+                }
+            }
+            if let Some(traj_id) = trajectory_out
+                && graph.value(traj_id).dtype == DataType::Float32
+                && subgroup
+                && query_shape.get(1).copied().unwrap_or(0) > 1
+            {
+                let traj_shape = logical_shape(graph, traj_id)?;
+                if let &[b, _s, h, k, v] = traj_shape.as_slice()
+                    && spec.supports_prefill_simd_sum(&[b, h, k, v])
+                    && let Some(words) = onnx_runtime_ir::checked_numel(&traj_shape)
+                        .and_then(|n| i32::try_from(n).ok())
+                        .filter(|&n| n > 0 && n <= i32::MAX - 3)
+                {
+                    layouts.insert(traj_id, Tensor::new([1, 1, 1, words], Scalar::F32)?);
                 }
             }
         }
@@ -1435,6 +1456,242 @@ fn match_la_valid_where_pair(
 /// Requires both a proved single-query specialization and the named `valid_tokens`
 /// graph input so ordinary ONNX graphs with arbitrary rank-1 INT64 inputs are never
 /// rewritten.
+/// Simplifies constant-predicate `Where` guards (used by standard-ONNX bounded
+/// verify-trajectory outputs) so that when `S == 1` or `S > 12` (`active = false`)
+/// every trajectory `Slice` becomes dead and `LinearAttention` drops its unused
+/// `trajectory` output slot (`spec.trajectory = false`), keeping `present`
+/// consumer-free and zero-copy. When `2 <= S <= 12` (`active = true`), bypasses
+/// full-extent identity `Slice` nodes to avoid copying trajectory tensors.
+fn elide_terminal_trajectory_slices(graph: &mut Graph) {
+    let rewire_value = |g: &mut Graph, old: ValueId, new: ValueId| {
+        let consumers: Vec<(NodeId, u32)> = g.uses(old).to_vec();
+        for (cid, slot) in consumers {
+            let mut consumer = g.node(cid).clone();
+            if let Some(entry) = consumer.inputs.get_mut(slot as usize) {
+                *entry = Some(new);
+            }
+            g.replace_node(cid, consumer);
+        }
+        let mut changed = false;
+        let mut new_outputs = g.outputs.clone();
+        for out in &mut new_outputs {
+            if *out == old {
+                *out = new;
+                changed = true;
+            }
+        }
+        if changed {
+            g.set_outputs(new_outputs);
+            if let Some(name) = g.value(old).name.clone() {
+                if g.value(new).name.is_none() {
+                    g.value_mut(new).name = Some(name);
+                    g.value_mut(old).name = None;
+                }
+            }
+        }
+    };
+
+    // 1. Simplify `Where(const_scalar_bool, x, y)`.
+    let mut where_true = Vec::new();
+    let mut where_false = Vec::new();
+    for node in graph.nodes.values() {
+        if !node.is_default_domain()
+            || node.op_type != "Where"
+            || !node.overload.is_empty()
+            || !node.attributes.is_empty()
+            || node.has_runtime_artifact()
+        {
+            continue;
+        }
+        let [Some(cond), Some(x), Some(y)] = node.inputs.as_slice() else {
+            continue;
+        };
+        let Some(out) = node.outputs.first().copied().flatten() else {
+            continue;
+        };
+        // Scope to terminal graph-output trajectory guards so chained internal
+        // `Where` nodes cannot alias or delete another queued replacement.
+        if !graph.outputs.contains(&out) {
+            continue;
+        }
+        let Some(WeightRef::Inline(cond_init)) = graph.initializers.get(cond) else {
+            continue;
+        };
+        if cond_init.dtype != DataType::Bool || cond_init.data.len() != 1 {
+            continue;
+        }
+        let Ok(out_shape) = logical_shape(graph, out) else {
+            continue;
+        };
+        if cond_init.data[0] != 0 {
+            if logical_shape(graph, *x).ok().as_deref() == Some(out_shape.as_slice())
+                && !graph.outputs.contains(x)
+            {
+                where_true.push((node.id, out, *x));
+            }
+        } else if let Some(WeightRef::Inline(y_init)) = graph.initializers.get(y)
+            && y_init.dtype == DataType::Float32
+            && y_init.data.len() == 4
+            && out_shape.iter().try_fold(1usize, |a, &d| a.checked_mul(d)) == Some(1)
+        {
+            where_false.push((node.id, out, out_shape, y_init.data.clone()));
+        }
+    }
+    for (wid, out, x) in where_true {
+        rewire_value(graph, out, x);
+        graph.remove_node(wid);
+    }
+    for (wid, out, shape, elem_bytes) in where_false {
+        let name = graph.value(out).name.clone();
+        let dims: Vec<onnx_runtime_ir::Dim> = shape
+            .iter()
+            .copied()
+            .map(onnx_runtime_ir::Dim::Static)
+            .collect();
+        let replacement = graph.create_value(DataType::Float32, dims);
+        if let Some(n) = name {
+            graph.value_mut(out).name = None;
+            graph.value_mut(replacement).name = Some(n);
+        }
+        graph.set_initializer(
+            replacement,
+            WeightRef::Inline(
+                onnx_runtime_ir::TensorData::from_raw(
+                    DataType::Float32,
+                    shape,
+                    elem_bytes.to_vec(),
+                )
+                .into(),
+            ),
+        );
+        rewire_value(graph, out, replacement);
+        graph.remove_node(wid);
+    }
+
+    // 2. Remove dead `Slice` nodes left behind by false `Where` guards so
+    //    `LinearAttention` trajectory outputs and conv inputs become single-use/dead.
+    let dead_slices: Vec<NodeId> = graph
+        .nodes
+        .values()
+        .filter(|node| {
+            node.is_default_domain()
+                && node.op_type == "Slice"
+                && node.overload.is_empty()
+                && !node.has_runtime_artifact()
+                && node
+                    .output_values()
+                    .all(|vid| !graph.outputs.contains(&vid) && graph.uses(vid).is_empty())
+        })
+        .map(|node| node.id)
+        .collect();
+    for sid in dead_slices {
+        graph.remove_node(sid);
+    }
+
+    // 3. Drop unused `trajectory` (output slot 2) from `LinearAttention` nodes.
+    let dead_trajs: Vec<NodeId> = graph
+        .nodes
+        .values()
+        .filter(|node| {
+            let opset = graph.effective_opset(node).unwrap_or(0);
+            crate::linear_attention::matches(node, opset)
+                && node.overload.is_empty()
+                && !node.has_runtime_artifact()
+                && node.outputs.get(2).copied().flatten().is_some_and(|traj| {
+                    !graph.outputs.contains(&traj) && graph.uses(traj).is_empty()
+                })
+        })
+        .map(|node| node.id)
+        .collect();
+    for la_id in dead_trajs {
+        let mut la_node = graph.node(la_id).clone();
+        if let Some(slot) = la_node.outputs.get_mut(2) {
+            *slot = None;
+        }
+        while la_node.outputs.last() == Some(&None) {
+            la_node.outputs.pop();
+        }
+        graph.replace_node(la_id, la_node);
+    }
+
+    // 4. Bypass full-extent identity `Slice` nodes on non-output sources (active verify).
+    let mut identity_slices = Vec::new();
+    for node in graph.nodes.values() {
+        if !node.is_default_domain()
+            || node.op_type != "Slice"
+            || !node.overload.is_empty()
+            || !node.attributes.is_empty()
+            || node.has_runtime_artifact()
+        {
+            continue;
+        }
+        let Some(data) = node.inputs.first().copied().flatten() else {
+            continue;
+        };
+        let Some(out) = node.outputs.first().copied().flatten() else {
+            continue;
+        };
+        if graph.outputs.contains(&data) || graph.inputs.contains(&data) {
+            continue;
+        }
+        let (Ok(data_shape), Ok(out_shape)) =
+            (logical_shape(graph, data), logical_shape(graph, out))
+        else {
+            continue;
+        };
+        if data_shape != out_shape {
+            continue;
+        }
+        let Some(starts) = node
+            .inputs
+            .get(1)
+            .copied()
+            .flatten()
+            .and_then(|id| inline_i64_values(graph, id))
+        else {
+            continue;
+        };
+        let Some(ends) = node
+            .inputs
+            .get(2)
+            .copied()
+            .flatten()
+            .and_then(|id| inline_i64_values(graph, id))
+        else {
+            continue;
+        };
+        let axes = match node.inputs.get(3).copied().flatten() {
+            Some(axes_id) => match inline_i64_values(graph, axes_id) {
+                Some(v) => v,
+                None => continue,
+            },
+            None => (0..starts.len() as i64).collect(),
+        };
+        if starts.len() != ends.len() || starts.len() != axes.len() {
+            continue;
+        }
+        if let Some(steps_id) = node.inputs.get(4).copied().flatten() {
+            let Some(steps) = inline_i64_values(graph, steps_id) else {
+                continue;
+            };
+            if steps.len() != starts.len() || steps.iter().any(|&s| s != 1) {
+                continue;
+            }
+        }
+        let rank = data_shape.len() as i64;
+        let full = starts.iter().zip(&ends).zip(&axes).all(|((&s, &e), &a)| {
+            let axis = if a < 0 { a + rank } else { a };
+            axis >= 0 && axis < rank && s == 0 && e >= data_shape[axis as usize] as i64
+        });
+        if full {
+            identity_slices.push((out, data));
+        }
+    }
+    for (out, data) in identity_slices {
+        rewire_value(graph, out, data);
+    }
+}
+
 fn simplify_single_token_valid_prefix(graph: &mut Graph) {
     if single_query_past(graph).is_none() {
         return;
@@ -1803,6 +2060,7 @@ fn compile_graph(
             .run(&mut candidate, &context)
             .map_err(|error| invalid(format!("sharing Drift index expressions: {error}")))?;
         simplify_single_token_valid_prefix(&mut candidate);
+        elide_terminal_trajectory_slices(&mut candidate);
         DeadNodeElimination
             .run(&mut candidate, &context)
             .map_err(|error| invalid(format!("pruning the concrete Drift graph: {error}")))?;
@@ -9673,6 +9931,21 @@ impl SymbolicGraph {
                 .is_none_or(|shape| shape.iter().any(|dim| !dim.is_static()))
         }) {
             infer_shapes(&mut graph)?;
+            if has_symbolic_shapes(&graph) {
+                let context = PassContext::new();
+                for _ in 0..4 {
+                    let before = graph.nodes.len();
+                    ConstantFolding.run(&mut graph, &context).map_err(|error| {
+                        invalid(format!(
+                            "folding specialized Drift graph constants: {error}"
+                        ))
+                    })?;
+                    infer_shapes(&mut graph)?;
+                    if !has_symbolic_shapes(&graph) || graph.nodes.len() == before {
+                        break;
+                    }
+                }
+            }
         }
         Ok(graph)
     }

@@ -2505,6 +2505,7 @@ impl NativeDecodeSession {
         state_bindings: &state_bindings::NativeStateBindings,
         logits_name: &str,
         logits_rows: usize,
+        sequence_rows: usize,
         total_len: usize,
         pool: Option<&shared_state_pool::Pool>,
         states: &mut [(&str, &str, &mut Tensor)],
@@ -2540,6 +2541,22 @@ impl NativeDecodeSession {
                     shape,
                     true,
                     crate::ProcessorAllocationRole::Output,
+                )
+            } else if (2..=12).contains(&sequence_rows)
+                && allocator.supports_dtype(output.dtype)
+                && let Some(layer_idx) = super::verify_traces::parse_verify_layer(
+                    &output.name,
+                    super::verify_traces::VERIFY_GDN_TRAJECTORY_PREFIX,
+                )
+                && let Some(rec_state) =
+                    state_bindings.get(&format!("past_state.{layer_idx}.gdn_recurrent"))
+                && let &[1, h, k, v] = rec_state.seed_shape()
+            {
+                (
+                    output.dtype,
+                    vec![1, sequence_rows, h, k, v],
+                    true,
+                    crate::ProcessorAllocationRole::SemanticState,
                 )
             } else {
                 continue;
@@ -2858,6 +2875,10 @@ impl NativeDecodeSession {
             || matches!(purpose, NativeCpuForwardPurpose::HistoricalReplay(_)))
         .then(|| scoped_native_host_inputs(&bindings))
         .transpose()?;
+        // Release any previous step's verify trace UMA buffers back into
+        // `shared_state_pool` before acquiring output buffers for this forward,
+        // preventing 420 MiB pool-miss reallocations after full-accept steps.
+        self.last_verify_traces = None;
         let shared_pool = (scoped_inputs.is_none()
             && self.has_plugin_fused
             && self.shared_state_allocator.is_some()
@@ -2897,6 +2918,7 @@ impl NativeDecodeSession {
                                 &self.state_bindings,
                                 &self.logits,
                                 logits_rows,
+                                sequence_rows,
                                 total_len,
                                 shared_pool,
                                 &mut states,
@@ -2949,6 +2971,14 @@ impl NativeDecodeSession {
         }
         let mut logits = None;
         let mut hidden = std::collections::BTreeMap::new();
+        let capture_verify_traces =
+            (2..=12).contains(&sequence_rows) && !last_logits && padded_tokens.is_none();
+        let mut verify_gdn_trajectories = HashMap::new();
+        let mut verify_gdn_conv_ins = HashMap::new();
+        let mut verify_ple_conv_ins = HashMap::new();
+        let mut verify_qsa_tail_ins = HashMap::new();
+        let mut mtp_hidden_tensor: Option<Tensor> = None;
+        let mut tap_features_tensor: Option<Tensor> = None;
         let compressed_state_enabled = !self.compressed_state.is_empty();
         for (metadata, tensor) in self.session.outputs().iter().zip(outputs) {
             let Some(tensor) = tensor else {
@@ -2963,6 +2993,44 @@ impl NativeDecodeSession {
             };
             if metadata.name == self.logits {
                 logits = Some(tensor);
+            } else if metadata.name == super::verify_traces::MTP_HIDDEN_OUTPUT {
+                if self.conditioning_outputs.contains(&metadata.name) {
+                    hidden.insert(metadata.name.clone(), tensor.try_clone()?);
+                }
+                mtp_hidden_tensor = Some(tensor);
+            } else if metadata.name == super::verify_traces::HIDDEN_TAP_FEATURES_OUTPUT {
+                if self.conditioning_outputs.contains(&metadata.name) {
+                    hidden.insert(metadata.name.clone(), tensor.try_clone()?);
+                }
+                tap_features_tensor = Some(tensor);
+            } else if let Some(layer_idx) = super::verify_traces::parse_verify_layer(
+                &metadata.name,
+                super::verify_traces::VERIFY_GDN_TRAJECTORY_PREFIX,
+            ) {
+                if capture_verify_traces && tensor.shape.get(1) == Some(&sequence_rows) {
+                    verify_gdn_trajectories.insert(layer_idx, tensor);
+                }
+            } else if let Some(layer_idx) = super::verify_traces::parse_verify_layer(
+                &metadata.name,
+                super::verify_traces::VERIFY_GDN_CONV_IN_PREFIX,
+            ) {
+                if capture_verify_traces && tensor.shape.get(1) == Some(&sequence_rows) {
+                    verify_gdn_conv_ins.insert(layer_idx, tensor);
+                }
+            } else if let Some(layer_idx) = super::verify_traces::parse_verify_layer(
+                &metadata.name,
+                super::verify_traces::VERIFY_PLE_CONV_IN_PREFIX,
+            ) {
+                if capture_verify_traces && tensor.shape.get(1) == Some(&sequence_rows) {
+                    verify_ple_conv_ins.insert(layer_idx, tensor);
+                }
+            } else if let Some(layer_idx) = super::verify_traces::parse_verify_layer(
+                &metadata.name,
+                super::verify_traces::VERIFY_QSA_TAIL_IN_PREFIX,
+            ) {
+                if capture_verify_traces && tensor.shape.get(1) == Some(&sequence_rows) {
+                    verify_qsa_tail_ins.insert(layer_idx, tensor);
+                }
             } else if self.conditioning_outputs.contains(&metadata.name) {
                 hidden.insert(metadata.name.clone(), tensor);
             } else if let Some(past) = self.present_to_past.get(&metadata.name) {
@@ -3159,8 +3227,42 @@ impl NativeDecodeSession {
         } else {
             drop(owned);
         }
+        let next_mtp_hidden = mtp_hidden_tensor
+            .as_ref()
+            .map(|t| super::verify_traces::extract_row_f32(t, valid_rows - 1))
+            .transpose()?;
+        let next_tap_features = tap_features_tensor
+            .as_ref()
+            .map(|t| super::verify_traces::extract_prefix_rows_f32(t, valid_rows))
+            .transpose()?;
+        let next_verify_traces = if capture_verify_traces
+            && (!verify_gdn_trajectories.is_empty()
+                || !verify_gdn_conv_ins.is_empty()
+                || !verify_ple_conv_ins.is_empty()
+                || !verify_qsa_tail_ins.is_empty())
+        {
+            Some(super::verify_traces::VerifyStepTraces {
+                base_len: past_len,
+                rows: sequence_rows,
+                gdn_trajectories: verify_gdn_trajectories,
+                gdn_conv_ins: verify_gdn_conv_ins,
+                ple_conv_ins: verify_ple_conv_ins,
+                qsa_tail_ins: verify_qsa_tail_ins,
+                mtp_hidden: mtp_hidden_tensor,
+                tap_features: tap_features_tensor,
+            })
+        } else {
+            None
+        };
         self.past = next_past.finish()?;
         self.last_conditioning = conditioning;
+        self.last_verify_traces = next_verify_traces;
+        if let Some(h) = next_mtp_hidden {
+            self.last_mtp_hidden = Some(h);
+        }
+        if let Some(t) = next_tap_features {
+            self.last_tap_features = Some(t);
+        }
         self.current_len = committed_len;
         if contiguous_append {
             self.kv_dirty_rows = self.kv_dirty_rows.max(total_len);

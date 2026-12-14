@@ -2,7 +2,7 @@
 //! Ports and canonical state contracts are authored here, not in nn modules.
 use crate::{
     MobiusError, Result,
-    builder::{GraphBuilder, Input, Limits, Module, Parameter},
+    builder::{GraphBuilder, Input, Limits, Module, Parameter, Value},
     gguf::qwen4exp_facts::{MixerRoles, Qwen4ExpDefinition},
     models::{decoder::BuiltModel, hybrid::*},
     nn::Linear,
@@ -17,12 +17,37 @@ fn invalid(s: impl std::fmt::Display) -> MobiusError {
     MobiusError::InvalidArgument(format!("hybrid causal task: {s}"))
 }
 use super::state_ports::{PortMode, group, port};
+
+/// Maximum sequence length for which bounded speculative verify step-state
+/// trajectories are materialized (`2 <= S <= MAX_VERIFY_TRAJECTORY_STEPS`).
+/// Strictly below the smallest prefill bucket (`16`) so plain decode (`S == 1`)
+/// and bucket prefill (`S >= 16`) collapse every verify output to a 4-byte
+/// constant and elide `LinearAttention` trajectory writes completely.
+pub const MAX_VERIFY_TRAJECTORY_STEPS: i64 = 12;
+
+/// Optional speculative-decoding outputs exported by [`HybridCausalLMTask`].
+/// Defaults to all disabled so plain hybrid graphs remain byte-identical.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct HybridExportExtras<'a> {
+    /// Export the pre-head multi-stream residual (`[1, S, streams * hidden]`)
+    /// as `"mtp_hidden_state"` for Qwen4 Native MTP and DMTP.
+    pub export_mtp_hidden: bool,
+    /// Layer indices whose input stream-mean (`hc_stream_mean`, `[1, S, hidden]`)
+    /// are concatenated along the last axis as `"hidden_tap_features"` for
+    /// DFlash2 / DMTP / EAGLE-3.
+    pub hidden_tap_layers: &'a [usize],
+    /// Export bounded step-state trajectories (`verify_gdn_trajectory.*`,
+    /// `verify_gdn_conv_in.*`, `verify_ple_conv_in.*`, `verify_qsa_tail_in.*`)
+    /// for zero-replay speculative verify rollback on `2 <= S <= 12`.
+    pub export_verify_trajectories: bool,
+}
+
 pub struct HybridCausalLMTask;
 impl HybridCausalLMTask {
     /// No padding/packed validity or embedding-only lexical-ID inference is
     /// implied. Rank2 text positions share the same coordinate on all mRoPE axes.
     #[allow(clippy::too_many_arguments)]
-    pub(crate) fn build(
+    pub(crate) fn build_with_extras(
         self,
         facts: &Qwen4ExpDefinition,
         module: &HybridBackbone,
@@ -33,6 +58,7 @@ impl HybridCausalLMTask {
         prefer_fixed_qsa: bool,
         prefer_fixed_sparse_qsa: bool,
         cache_dtype: DataType,
+        extras: HybridExportExtras<'_>,
     ) -> Result<BuiltModel> {
         if task.sequence_source != SequenceInputKind::TokenIds {
             return Err(invalid(
@@ -396,7 +422,15 @@ impl HybridCausalLMTask {
         let valid_prefix = valid_prefix_values
             .as_ref()
             .map(|(mask, conv_indices)| crate::nn::GatedDeltaValidPrefix { mask, conv_indices });
-        let result = module.forward_with_context_and_valid_prefix(
+        let trunk_layer_count = facts.layers().iter().filter(|l| !l.mtp).count();
+        for &tap_idx in extras.hidden_tap_layers {
+            if tap_idx >= trunk_layer_count {
+                return Err(invalid(format!(
+                    "hidden_tap_layers index {tap_idx} out of range for {trunk_layer_count} trunk layers"
+                )));
+            }
+        }
+        let result = module.forward_with_options(
             &mut op,
             HybridInputs {
                 token_ids: ids,
@@ -409,6 +443,8 @@ impl HybridCausalLMTask {
             fixed_kv.then_some(&positions),
             valid_tokens.as_ref(),
             valid_prefix,
+            extras.hidden_tap_layers,
+            extras.export_verify_trajectories,
         )?;
         let output = Linear::new(
             Parameter::new(facts.output().source().binding().clone()),
@@ -425,8 +461,155 @@ impl HybridCausalLMTask {
             result.hidden.clone()
         };
         let logits = output.forward(&mut op, logits_hidden)?;
+        let tap_features = if !extras.hidden_tap_layers.is_empty() {
+            let mut ordered = Vec::with_capacity(extras.hidden_tap_layers.len());
+            for &tap_idx in extras.hidden_tap_layers {
+                let (_, val) = result
+                    .tap_hiddens
+                    .iter()
+                    .find(|(idx, _)| *idx == tap_idx)
+                    .ok_or_else(|| {
+                        invalid(format!("missing captured hidden tap for layer {tap_idx}"))
+                    })?;
+                ordered.push(val);
+            }
+            if ordered.len() == 1 {
+                Some(ordered[0].clone())
+            } else {
+                let inputs: Vec<Input<'_>> = ordered.iter().map(|v| (*v).into()).collect();
+                Some(op.onnx("Concat", &inputs, &[("axis", Attribute::Int(-1))])?)
+            }
+        } else {
+            None
+        };
+        let mut verify_outputs: Vec<(String, Value)> = Vec::new();
+        if extras.export_verify_trajectories {
+            let gt1 = op.onnx("Greater", &[(&length).into(), Input::I64(1)], &[])?;
+            let lt_cap = op.onnx(
+                "Less",
+                &[
+                    (&length).into(),
+                    Input::I64(MAX_VERIFY_TRAJECTORY_STEPS + 1),
+                ],
+                &[],
+            )?;
+            let active = op.onnx("And", &[(&gt1).into(), (&lt_cap).into()], &[])?;
+            let length_1d = op.onnx("Unsqueeze", &[(&length).into(), Input::Ints(&[0])], &[])?;
+            let gdn_channels = (2 * g.linear_key_heads * g.linear_key_width
+                + g.linear_value_heads * g.linear_value_width)
+                as i64;
+            let ple_channels = (g.streams * g.hidden) as i64;
+            let qsa_tail_width = (g.index_width + 2 * g.rope_width) as i64;
+            let guard_3d =
+                |op: &mut crate::builder::OpBuilder<'_>, x: &Value, width: i64| -> Result<Value> {
+                    let ends_active = op.onnx(
+                        "Concat",
+                        &[(&length_1d).into(), Input::Ints(&[width])],
+                        &[("axis", Attribute::Int(0))],
+                    )?;
+                    let ends = op.onnx(
+                        "Where",
+                        &[
+                            (&active).into(),
+                            (&ends_active).into(),
+                            Input::Ints(&[1, 1]),
+                        ],
+                        &[],
+                    )?;
+                    let sliced = op.onnx(
+                        "Slice",
+                        &[
+                            x.into(),
+                            Input::Ints(&[0, 0]),
+                            (&ends).into(),
+                            Input::Ints(&[1, 2]),
+                        ],
+                        &[],
+                    )?;
+                    op.onnx(
+                        "Where",
+                        &[(&active).into(), (&sliced).into(), Input::F32(0.0)],
+                        &[],
+                    )
+                };
+            let guard_5d = |op: &mut crate::builder::OpBuilder<'_>,
+                            x: &Value,
+                            h: i64,
+                            k: i64,
+                            v: i64|
+             -> Result<Value> {
+                let ends_active = op.onnx(
+                    "Concat",
+                    &[(&length_1d).into(), Input::Ints(&[h, k, v])],
+                    &[("axis", Attribute::Int(0))],
+                )?;
+                let ends = op.onnx(
+                    "Where",
+                    &[
+                        (&active).into(),
+                        (&ends_active).into(),
+                        Input::Ints(&[1, 1, 1, 1]),
+                    ],
+                    &[],
+                )?;
+                let sliced = op.onnx(
+                    "Slice",
+                    &[
+                        x.into(),
+                        Input::Ints(&[0, 0, 0, 0]),
+                        (&ends).into(),
+                        Input::Ints(&[1, 2, 3, 4]),
+                    ],
+                    &[],
+                )?;
+                op.onnx(
+                    "Where",
+                    &[(&active).into(), (&sliced).into(), Input::F32(0.0)],
+                    &[],
+                )
+            };
+            for (i, trace) in result.verify_traces.iter().enumerate() {
+                if let Some(traj) = &trace.gdn_trajectory {
+                    let guarded = guard_5d(
+                        &mut op,
+                        traj,
+                        g.linear_value_heads as i64,
+                        g.linear_key_width as i64,
+                        g.linear_value_width as i64,
+                    )?;
+                    verify_outputs.push((format!("verify_gdn_trajectory.{i}"), guarded));
+                }
+                if let Some(conv_in) = &trace.gdn_conv_in {
+                    let guarded = guard_3d(&mut op, conv_in, gdn_channels)?;
+                    verify_outputs.push((format!("verify_gdn_conv_in.{i}"), guarded));
+                }
+                if let Some(ple_in) = &trace.ple_conv_in {
+                    let guarded = guard_3d(&mut op, ple_in, ple_channels)?;
+                    verify_outputs.push((format!("verify_ple_conv_in.{i}"), guarded));
+                }
+                if let Some(tail_in) = &trace.qsa_tail_in
+                    && !fixed_qsa
+                {
+                    let guarded = guard_3d(&mut op, tail_in, qsa_tail_width)?;
+                    verify_outputs.push((format!("verify_qsa_tail_in.{i}"), guarded));
+                }
+            }
+        }
         graph.output("logits", &logits)?;
         graph.output("last_hidden_state", &result.hidden)?;
+        let mut auxiliary_outputs = Vec::new();
+        if extras.export_mtp_hidden {
+            graph.output("mtp_hidden_state", &result.stream_hidden)?;
+            auxiliary_outputs.push("mtp_hidden_state".into());
+        }
+        if let Some(taps) = &tap_features {
+            graph.output("hidden_tap_features", taps)?;
+            auxiliary_outputs.push("hidden_tap_features".into());
+        }
+        for (name, value) in verify_outputs {
+            graph.output(&name, &value)?;
+            auxiliary_outputs.push(name);
+        }
         for (i, state) in result.states.into_iter().enumerate() {
             let mut outputs = Vec::new();
             match state.mixer {
@@ -505,6 +688,7 @@ impl HybridCausalLMTask {
             kv_outputs: (!kv_outputs.is_empty()).then_some(kv_outputs),
             state_pairs: Some(state_pairs),
             state_groups: groups,
+            auxiliary_outputs,
             aliasing: Some(StateAliasing::Forbidden),
             ..DecoderAbi::default()
         };

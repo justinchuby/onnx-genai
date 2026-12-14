@@ -44,6 +44,7 @@ mod shared_state_pool;
 #[cfg(test)]
 mod state_binding_tests;
 mod state_bindings;
+mod verify_traces;
 use hidden::NativeConditioningOutputs;
 mod fixed_capacity_import;
 mod kv_commit;
@@ -214,6 +215,16 @@ pub struct NativeDecodeSession {
     trace: TraceContext,
     pub(crate) current_len: usize,
     last_conditioning: Option<NativeConditioningOutputs>,
+    /// Bounded step-state traces captured during the most recent `2 <= S <= 12`
+    /// verify forward for zero-replay partial acceptance rollback.
+    last_verify_traces: Option<verify_traces::VerifyStepTraces>,
+    /// Last committed row of `mtp_hidden_state` (`[streams * hidden]`) for Qwen4 MTP / DMTP.
+    last_mtp_hidden: Option<Vec<f32>>,
+    /// Last committed prefix rows `(row_count, flat_f32)` of `hidden_tap_features`
+    /// for DFlash2 / DMTP / EAGLE-3.
+    last_tap_features: Option<(usize, Vec<f32>)>,
+    /// Cumulative zero-replay verify commits (diagnostic counter for tests & benchmarks).
+    verify_trace_commits: u64,
     uses_decode_pool: bool,
     has_plugin_fused: bool,
     has_sparse_indexed_attention: bool,
@@ -593,6 +604,11 @@ pub(crate) struct RecurrentStateSnapshot {
     len: usize,
     conditioning_identity: Option<NativeConditioningIdentity>,
     host: Option<NativePastMap>,
+    /// Fixed zero-seeded KV tensors left exclusively owned in `self.past`
+    /// during speculative verify so fixed KV keeps aliasing in place instead
+    /// of copying out-of-place. On rollback, dirty rows past the committed
+    /// boundary are zeroed in place.
+    in_place_kv: Vec<(String, usize)>,
     /// CUDA fixed-state bindings staged by device→device copies. The snapshot
     /// owns the allocations and their exact providers, so dropping the handle
     /// submits every allocation to provider-fenced deferred release.
@@ -1093,6 +1109,7 @@ impl NativeDecodeSession {
             len: self.current_len,
             conditioning_identity: self.conditioning_identity,
             host: None,
+            in_place_kv: Vec::new(),
             device_scratch: Some(cuda.snapshot_fixed_states_device()?),
         }))
     }
@@ -1115,6 +1132,7 @@ impl NativeDecodeSession {
                 len: self.current_len,
                 conditioning_identity: self.conditioning_identity,
                 host: None,
+                in_place_kv: Vec::new(),
                 device_scratch: Some(cuda.snapshot_complete_device_state(self.current_len)?),
             },
             conditioning: self.capture_conditioning_checkpoint(),
@@ -1557,22 +1575,56 @@ impl NativeDecodeSession {
                 }
             }
         }
+        // When fixed zero-seeded KV tensors are exclusively owned on a plugin
+        // session (e.g. Qwen4 Drift Metal), keep their Arcs exclusively in
+        // `self.past` so verify aliases KV in place instead of copying ~320 MiB
+        // out of place, and retain non-aliased recurrent states via zero-copy
+        // Arc::clone (safe because non-aliased outputs are never mutated in
+        // place and shared_state_pool recycles only when the last Arc drops).
+        let can_in_place_kv = self.has_plugin_fused
+            && !self.has_request_static_inputs()
+            && !self.has_eager_step_inputs()
+            && self.past.has_exclusive_entries()
+            && self.kv_dirty_rows != usize::MAX;
+        let mut in_place_kv = Vec::new();
+        let mut retained_names = Vec::with_capacity(snapshot_names.len());
+        for name in &snapshot_names {
+            let tensor = self.past.get(name).with_context(|| {
+                format!("state '{name}' is not materialized yet; snapshot it after a step")
+            })?;
+            let is_fixed_zero_kv = can_in_place_kv
+                && self.state_bindings.get(name).is_some_and(|binding| {
+                    binding.single_slot_alias
+                        && binding.multi_slot_alias_producer.is_some()
+                        && binding.is_zero_seed()
+                        && tensor.dtype == binding.dtype()
+                        && tensor.shape == binding.seed_shape()
+                        && matches!(tensor.shape.as_slice(), &[1, _, _, _])
+                        && tensor.layout.is_contiguous(&tensor.shape)
+                        && Arc::strong_count(tensor) == 1
+                        && Arc::weak_count(tensor) == 0
+                });
+            if is_fixed_zero_kv {
+                in_place_kv.push((name.clone(), Arc::as_ptr(tensor) as usize));
+            } else {
+                retained_names.push(name.clone());
+            }
+        }
+        let share_all_retained = !in_place_kv.is_empty();
         let mut host = PendingPastMap::new(
             self.semantic_payload_scope.as_ref(),
-            snapshot_names.iter().map(|name| {
-                let tensor = self.past.get(name).with_context(|| {
-                    format!("state '{name}' is not materialized yet; snapshot it after a step")
-                })?;
+            retained_names.iter().map(|name| {
+                let tensor = &self.past[name];
                 Ok((
                     name.as_str(),
                     tensor.shape.len(),
-                    !self.share_fixed_kv_snapshot(name),
+                    !(share_all_retained || self.share_fixed_kv_snapshot(name)),
                 ))
             }),
         )?;
-        for name in &snapshot_names {
+        for name in &retained_names {
             let tensor = &self.past[name];
-            if self.share_fixed_kv_snapshot(name) {
+            if share_all_retained || self.share_fixed_kv_snapshot(name) {
                 host.insert_shared(name, Arc::clone(tensor));
             } else {
                 host.insert_owned(name, tensor.try_clone()?, tensor.shape.len())?;
@@ -1583,6 +1635,7 @@ impl NativeDecodeSession {
             len,
             conditioning_identity: self.conditioning_identity,
             host: Some(host),
+            in_place_kv,
             device_scratch: None,
         })
     }
@@ -1601,6 +1654,11 @@ impl NativeDecodeSession {
                 "recurrent snapshot targets the CUDA fixed-state bindings but this session has no CUDA state",
             )?;
             cuda.restore_fixed_states_device(device_scratch)?;
+            return Ok(());
+        }
+        if !snapshot.in_place_kv.is_empty() {
+            self.restore_in_place_recurrent_snapshot(snapshot, snapshot.len)?;
+            self.last_verify_traces = None;
             return Ok(());
         }
         if let Some(host) = &snapshot.host {
@@ -1779,28 +1837,331 @@ impl NativeDecodeSession {
             self.current_len = target_len;
             return Ok(());
         }
+        if !snapshot.in_place_kv.is_empty() {
+            self.restore_in_place_recurrent_snapshot(snapshot, target_len)?;
+            self.last_verify_traces = None;
+            if target_len == 0 {
+                self.last_conditioning = None;
+                self.last_mtp_hidden = None;
+                self.last_tap_features = None;
+            }
+            return Ok(());
+        }
         let restored = self.stage_host_state_restore(snapshot, target_len)?;
         self.past = restored;
         self.current_len = target_len;
         self.kv_dirty_rows = usize::MAX;
+        self.last_verify_traces = None;
         if target_len == 0 {
             self.last_conditioning = None;
+            self.last_mtp_hidden = None;
+            self.last_tap_features = None;
         }
         Ok(())
+    }
+
+    fn zero_in_place_kv_tail(
+        entries: &mut HashMap<String, Arc<past_state::NativePastTensor>>,
+        in_place_kv: &[(String, usize)],
+        keep_len: usize,
+        dirty_rows: usize,
+    ) -> anyhow::Result<()> {
+        for (name, expected_ptr) in in_place_kv {
+            let owner = entries.get_mut(name).with_context(|| {
+                format!("Native Host in-place verify rollback missing fixed KV '{name}'")
+            })?;
+            anyhow::ensure!(
+                Arc::as_ptr(owner) as usize == *expected_ptr,
+                "Native Host in-place KV '{name}' backing changed during verify"
+            );
+            let tensor = Arc::get_mut(owner)
+                .and_then(past_state::NativePastTensor::ready_mut)
+                .with_context(|| {
+                    format!("Native Host in-place KV '{name}' is not exclusively writable")
+                })?;
+            anyhow::ensure!(
+                matches!(tensor.shape.as_slice(), &[1, _, _, _])
+                    && tensor.layout.is_contiguous(&tensor.shape)
+                    && tensor.unique_host_bytes_mut().is_ok(),
+                "Native Host in-place KV '{name}' lost contiguous writable storage"
+            );
+        }
+        for (name, _) in in_place_kv {
+            let tensor = Arc::get_mut(entries.get_mut(name).expect("validated"))
+                .and_then(past_state::NativePastTensor::ready_mut)
+                .expect("validated");
+            let &[1, heads, capacity, width] = tensor.shape.as_slice() else {
+                unreachable!("validated 4D fixed KV shape");
+            };
+            let elem_bytes = tensor.dtype.byte_size();
+            let clear_end = dirty_rows.min(capacity);
+            if clear_end > keep_len {
+                let bytes = tensor.unique_host_bytes_mut().expect("validated");
+                let row_bytes = width * elem_bytes;
+                let head_bytes = capacity * row_bytes;
+                let start_offset = keep_len * row_bytes;
+                let span_bytes = (clear_end - keep_len) * row_bytes;
+                for head in 0..heads {
+                    let base = head * head_bytes + start_offset;
+                    bytes[base..base + span_bytes].fill(0);
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn restore_in_place_recurrent_snapshot(
+        &mut self,
+        snapshot: &RecurrentStateSnapshot,
+        target_len: usize,
+    ) -> anyhow::Result<()> {
+        let host = snapshot
+            .host
+            .as_ref()
+            .context("in-place recurrent restore requires retained host states")?;
+        anyhow::ensure!(
+            target_len <= self.current_len,
+            "cannot restore native state forward from {} to {target_len}",
+            self.current_len
+        );
+        let dirty_rows = self.kv_dirty_rows;
+        let entries = self
+            .past
+            .exclusive_entries()
+            .context("Native Host in-place verify rollback requires exclusive past entries")?;
+        Self::zero_in_place_kv_tail(entries, &snapshot.in_place_kv, target_len, dirty_rows)?;
+        for (name, saved) in host {
+            anyhow::ensure!(
+                entries.contains_key(name),
+                "Native Host in-place verify rollback missing state '{name}'"
+            );
+            entries.insert(name.clone(), Arc::clone(saved));
+        }
+        self.current_len = target_len;
+        self.kv_dirty_rows = target_len;
+        Ok(())
+    }
+
+    /// Zero-replay partial-accept commit using bounded step-state traces captured
+    /// by the preceding `2 <= S <= 12` verify forward. Writes every sliced state
+    /// directly in place into `self.past`'s already-mapped, exclusively owned
+    /// UMA buffers (zero Metal buffer reallocation, zero page-fault churn).
+    fn try_commit_verify_traces(
+        &mut self,
+        snapshot: &RecurrentStateSnapshot,
+        base_len: usize,
+        accepted_tokens: &[TokenId],
+    ) -> anyhow::Result<bool> {
+        let accepted = accepted_tokens.len();
+        let Some(traces) = self.last_verify_traces.as_ref() else {
+            return Ok(false);
+        };
+        if accepted == 0
+            || accepted >= traces.rows
+            || traces.base_len != base_len
+            || !self.past.has_exclusive_entries()
+        {
+            return Ok(false);
+        }
+        let Some(host) = snapshot.host.as_ref() else {
+            return Ok(false);
+        };
+        // Decline zero-replay if `self.past` carries any growable Append KV
+        // binding outside `host` and `in_place_kv` (growable KV requires
+        // prefix-slicing rather than in-place dirty-row zeroing).
+        if self.past.len() != host.len() + snapshot.in_place_kv.len() {
+            return Ok(false);
+        }
+        // Pre-validate every retained non-KV state has an exact trace rule AND
+        // its live `self.past` slot is exclusively writable before mutating.
+        for name in host.keys() {
+            let Some((layer_idx, suffix)) = verify_traces::parse_hybrid_past_state(name) else {
+                return Ok(false);
+            };
+            let has_trace = match suffix {
+                "gdn_recurrent" => traces.gdn_trajectories.contains_key(&layer_idx),
+                "gdn_conv" => traces.gdn_conv_ins.contains_key(&layer_idx),
+                "ple_tokens" => true,
+                "ple_conv" => traces.ple_conv_ins.contains_key(&layer_idx),
+                "tail" => traces.qsa_tail_ins.contains_key(&layer_idx),
+                "pooled" => host
+                    .get(&format!("past_state.{layer_idx}.tail"))
+                    .is_some_and(|t| matches!(t.shape.as_slice(), &[1, g, _] if g > 0)),
+                _ => false,
+            };
+            if !has_trace {
+                return Ok(false);
+            }
+            let Some(live) = self.past.get(name) else {
+                return Ok(false);
+            };
+            if Arc::strong_count(live) != 1 || Arc::weak_count(live) != 0 {
+                return Ok(false);
+            }
+        }
+
+        // Compute small non-trajectory replacements (`gdn_conv`, `ple_tokens`,
+        // `ple_conv`, `tail`) before touching `self.past`.
+        let mut small_bytes: Vec<(String, Vec<u8>)> = Vec::new();
+        let mut gdn_layers: Vec<(String, usize)> = Vec::new();
+        let mut pooled_layers: Vec<(String, usize)> = Vec::new();
+        for (name, base_owner) in host {
+            let (layer_idx, suffix) =
+                verify_traces::parse_hybrid_past_state(name).expect("pre-validated");
+            match suffix {
+                "gdn_recurrent" => {
+                    gdn_layers.push((name.clone(), layer_idx));
+                }
+                "pooled" => {
+                    let tail_name = format!("past_state.{layer_idx}.tail");
+                    let group_size = host[&tail_name].shape[1];
+                    pooled_layers.push((name.clone(), group_size));
+                }
+                "gdn_conv" => {
+                    let t = verify_traces::slice_conv_history(
+                        base_owner,
+                        &traces.gdn_conv_ins[&layer_idx],
+                        accepted,
+                    )?;
+                    small_bytes.push((name.clone(), t.try_as_host_bytes()?.to_vec()));
+                }
+                "ple_tokens" => {
+                    let t = verify_traces::shift_ple_token_history(base_owner, accepted_tokens)?;
+                    small_bytes.push((name.clone(), t.try_as_host_bytes()?.to_vec()));
+                }
+                "ple_conv" => {
+                    let t = verify_traces::slice_conv_history(
+                        base_owner,
+                        &traces.ple_conv_ins[&layer_idx],
+                        accepted,
+                    )?;
+                    small_bytes.push((name.clone(), t.try_as_host_bytes()?.to_vec()));
+                }
+                "tail" => {
+                    let t = verify_traces::slice_qsa_tail(
+                        base_owner,
+                        &traces.qsa_tail_ins[&layer_idx],
+                        base_len,
+                        accepted,
+                    )?;
+                    small_bytes.push((name.clone(), t.try_as_host_bytes()?.to_vec()));
+                }
+                _ => unreachable!("pre-validated"),
+            }
+        }
+
+        // Extract conditioning hidden row `accepted - 1` and prefix tap rows `0..accepted`.
+        let next_mtp_hidden = traces
+            .mtp_hidden
+            .as_ref()
+            .map(|t| verify_traces::extract_row_f32(t, accepted - 1))
+            .transpose()?;
+        let next_tap_features = traces
+            .tap_features
+            .as_ref()
+            .map(|t| verify_traces::extract_prefix_rows_f32(t, accepted))
+            .transpose()?;
+
+        let verify_rows = traces.rows;
+        let dirty_rows = self.kv_dirty_rows;
+        let traces_owned = self.last_verify_traces.take().expect("checked");
+        let entries = self
+            .past
+            .exclusive_entries()
+            .context("verify trace commit requires exclusive past entries")?;
+        if !snapshot.in_place_kv.is_empty() {
+            Self::zero_in_place_kv_tail(
+                entries,
+                &snapshot.in_place_kv,
+                base_len + accepted,
+                dirty_rows,
+            )?;
+        }
+        // Copy sliced GDN recurrent planes directly into existing UMA buffers.
+        for (name, layer_idx) in gdn_layers {
+            let dst = Arc::get_mut(entries.get_mut(&name).expect("pre-validated"))
+                .and_then(past_state::NativePastTensor::ready_mut)
+                .expect("pre-validated exclusive");
+            verify_traces::copy_gdn_trajectory_step_into(
+                &traces_owned.gdn_trajectories[&layer_idx],
+                accepted - 1,
+                dst,
+            )?;
+        }
+        // Zero uncommitted QSA pooled groups directly in place.
+        for (name, group_size) in pooled_layers {
+            let dst = Arc::get_mut(entries.get_mut(&name).expect("pre-validated"))
+                .and_then(past_state::NativePastTensor::ready_mut)
+                .expect("pre-validated exclusive");
+            verify_traces::zero_qsa_pooled_tail_in_place(
+                dst,
+                base_len,
+                accepted,
+                verify_rows,
+                group_size,
+            )?;
+        }
+        // Overwrite small conv/ple/tail UMA buffers directly in place.
+        for (name, bytes) in small_bytes {
+            let dst = Arc::get_mut(entries.get_mut(&name).expect("pre-validated"))
+                .and_then(past_state::NativePastTensor::ready_mut)
+                .expect("pre-validated exclusive");
+            let dst_bytes = dst.unique_host_bytes_mut()?;
+            anyhow::ensure!(
+                dst_bytes.len() == bytes.len(),
+                "in-place verify trace update size mismatch for '{name}': {} != {}",
+                dst_bytes.len(),
+                bytes.len()
+            );
+            dst_bytes.copy_from_slice(&bytes);
+        }
+        self.current_len = base_len + accepted;
+        self.kv_dirty_rows = self.current_len;
+        if let Some(h) = next_mtp_hidden {
+            self.last_mtp_hidden = Some(h);
+        }
+        if let Some(t) = next_tap_features {
+            self.last_tap_features = Some(t);
+        }
+        self.verify_trace_commits = self.verify_trace_commits.saturating_add(1);
+        Ok(true)
+    }
+
+    pub(crate) fn has_verify_trajectories(&self) -> bool {
+        self.session
+            .outputs()
+            .iter()
+            .any(|o| verify_traces::is_verify_trace_output(&o.name))
+    }
+
+    #[allow(dead_code)] // Consumed by Phase 3/4 MTP & DFlash2 proposers.
+    pub(crate) fn last_mtp_hidden(&self) -> Option<&[f32]> {
+        self.last_mtp_hidden.as_deref()
+    }
+
+    #[allow(dead_code)] // Consumed by Phase 4/5 DFlash2 & EAGLE-3 proposers.
+    pub(crate) fn last_tap_features(&self) -> Option<(usize, &[f32])> {
+        self.last_tap_features
+            .as_ref()
+            .map(|(rows, data)| (*rows, data.as_slice()))
+    }
+
+    pub(crate) fn clear_verify_traces(&mut self) {
+        self.last_verify_traces = None;
+    }
+
+    pub(crate) fn verify_trace_commits(&self) -> u64 {
+        self.verify_trace_commits
     }
 
     /// Commit the recurrent/conv state to exactly `accepted_tokens.len()` tokens
     /// past the snapshot boundary, the destructive-cache counterpart of the
     /// attention-KV prefix-slice rewind.
     ///
-    /// A Gated-DeltaNet recurrent (SSM) state and its conv1d rolling window carry
-    /// no per-step history to slice, so a rejected speculative draft cannot be
-    /// partially rewound. Following vLLM, the committed state is instead rebuilt
-    /// from the pre-draft snapshot: the attention KV is prefix-sliced back to
-    /// `base_len` (the ordinary rewind), the recurrent/conv bindings are restored
-    /// to the snapshot, and exactly the accepted tokens are re-run so the state
-    /// equals what feeding only the accepted continuation from the snapshot would
-    /// produce. `accepted_tokens` re-runs `num_accepted` (0..=k) tokens.
+    /// When the decoder exports bounded verify step-state traces (`2 <= S <= 12`),
+    /// partial acceptances slice every recurrent/conv/tail state directly to step
+    /// `accepted - 1` with zero target replay forwards. Otherwise, falls back to
+    /// snapshot restore + M=1 accepted-token replay.
     pub(crate) fn commit_recurrent_state_to_accepted(
         &mut self,
         snapshot: &RecurrentStateSnapshot,
@@ -1818,6 +2179,11 @@ impl NativeDecodeSession {
                 "cannot commit recurrent state forward from base {base_len} to current {}",
                 self.current_len
             );
+        }
+        if !accepted_tokens.is_empty()
+            && self.try_commit_verify_traces(snapshot, base_len, accepted_tokens)?
+        {
+            return Ok(());
         }
         // Attention KV keeps the ordinary prefix-slice rewind (this skips the
         // recurrent/conv states, which have no sliceable history).
@@ -3052,6 +3418,9 @@ impl NativeDecodeSession {
             return Ok(());
         }
         self.rewind(0)?;
+        self.last_verify_traces = None;
+        self.last_mtp_hidden = None;
+        self.last_tap_features = None;
         if !(self.has_plugin_fused && self.shared_state_allocator.is_some()) {
             self.shared_state_pool = None;
         }

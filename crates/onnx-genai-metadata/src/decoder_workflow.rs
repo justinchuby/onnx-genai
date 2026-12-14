@@ -405,6 +405,15 @@ fn decoder_workflow_impl(
         builder.decoder_port_out(hidden, hidden_contract(), Some(PortRole::HiddenStates));
         builder.bind_invoke_output(hidden, &format!("step.{}", sanitize(hidden)));
     }
+    for aux in &abi.auxiliary_outputs {
+        let contract = facts
+            .port_contracts
+            .get(aux)
+            .cloned()
+            .unwrap_or_else(hidden_contract);
+        builder.decoder_port_out(aux, contract, None);
+        builder.bind_invoke_output(aux, &format!("step.{}", sanitize(aux)));
+    }
 
     // ── state ────────────────────────────────────────────────────────────────
     // Each graph state pair becomes a state cell the loop carries and a group

@@ -117,6 +117,16 @@ impl Module for GatedDeltaCore {
         op: &mut OpBuilder<'_>,
         input: GatedDeltaInputs,
     ) -> Result<GatedDeltaOutputs> {
+        self.forward_with_trajectory(op, input, self.config.trajectory)
+    }
+}
+impl GatedDeltaCore {
+    pub(crate) fn forward_with_trajectory(
+        &self,
+        op: &mut OpBuilder<'_>,
+        input: GatedDeltaInputs,
+        trajectory: bool,
+    ) -> Result<GatedDeltaOutputs> {
         let value_hidden = (self.config.value_heads * self.config.value_width) as i64;
         for (name, value, width) in [
             ("query", &input.query, self.key_hidden),
@@ -166,7 +176,7 @@ impl Module for GatedDeltaCore {
         let key = self.normalized(op, &input.key)?;
         let result = op.onnx_multi(
             "LinearAttention",
-            if self.config.trajectory { 3 } else { 2 },
+            if trajectory { 3 } else { 2 },
             &[
                 (&query).into(),
                 (&key).into(),

@@ -842,8 +842,12 @@ impl PreparedImport {
                 options.max_inline_bytes,
             ))
         .then_some("valid_tokens");
+        let export_verify_trajectories = valid_tokens.is_some()
+            && (!matches!(config.speculative_mode, crate::SpeculativeMode::None)
+                || config.draft_model.is_some()
+                || std::env::var_os("ONNX_GENAI_EXPORT_VERIFY_TRACES").is_some());
         let mut product = module
-            .build_with_qsa_profiles_and_valid_tokens(
+            .build_with_hybrid_extras(
                 sequence_source,
                 onnx_genai_mobius::builder::Limits {
                     max_nodes: options.max_nodes,
@@ -853,6 +857,11 @@ impl PreparedImport {
                 valid_tokens,
                 fixed_qsa,
                 fixed_sparse_qsa,
+                gguf::HybridExportExtras {
+                    export_mtp_hidden: false,
+                    hidden_tap_layers: &[],
+                    export_verify_trajectories,
+                },
             )
             .context("construct the actual Native task graph from the admitted GGUF source")?;
         let effective_context = product.max_sequence_length;
@@ -909,6 +918,17 @@ impl PreparedImport {
                 .context("stage typed paired source facts before complete workflow assembly")?;
             (metadata, document)
         } else {
+            // Direct GGUF causal decoders (dense & hybrid Qwen4/LFM3/etc.) are
+            // strictly causal and prefix-equivalent for batched verification.
+            if let Some(model_obj) = facts
+                .entry("model")
+                .or_insert_with(|| serde_json::json!({}))
+                .as_object_mut()
+            {
+                model_obj
+                    .entry("target_verification")
+                    .or_insert_with(|| serde_json::json!("prefix_equivalent"));
+            }
             let metadata = onnx_genai_mobius::metadata::decoder_metadata(
                 product.decoder_abi(),
                 0,
