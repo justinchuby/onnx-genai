@@ -10,7 +10,7 @@ use crate::{
     ToolProtocolDeclaration,
     extensions::{
         ATEM_XML_V1, CHANNEL_XML_V1, ExtensionConsumerSupport, ExtensionSurface,
-        FUNCTION_KEY_JSON_V1, TAGGED_JSON_V1, admit_exact,
+        FUNCTION_KEY_JSON_V1, TAGGED_FUNCTION_XML_V1, TAGGED_JSON_V1, admit_exact,
     },
 };
 
@@ -18,6 +18,8 @@ pub mod channel_xml;
 
 mod function_key;
 pub use function_key::{encode_function_key_calls, function_key_history_blocks};
+
+mod tagged_function_xml;
 
 mod canonical_xml;
 pub use canonical_xml::{CanonicalXmlPrefix, canonical_xml_prefix};
@@ -74,6 +76,7 @@ pub enum ToolParseOutcome {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ToolProtocol {
     TaggedJsonV1,
+    TaggedFunctionXmlV1,
     AtemXmlV1,
     FunctionKeyJsonV1,
     /// Requires an explicitly seeded canonical channel cursor.
@@ -93,6 +96,7 @@ impl ToolProtocol {
     pub fn syntax_markers(self) -> &'static [&'static str] {
         match self {
             Self::TaggedJsonV1 => TAGGED_JSON_MARKERS,
+            Self::TaggedFunctionXmlV1 => tagged_function_xml::MARKERS,
             Self::AtemXmlV1 => ATEM_XML_MARKERS,
             Self::FunctionKeyJsonV1 => function_key::MARKERS,
             Self::ChannelXmlV1 => channel_xml::MARKERS,
@@ -107,6 +111,7 @@ impl ToolProtocol {
     ) -> Result<Option<ToolContentParts>, ToolProtocolError> {
         match self {
             Self::FunctionKeyJsonV1 => function_key::content_parts(input).map(Some),
+            Self::TaggedFunctionXmlV1 => tagged_function_xml::content_parts(input).map(Some),
             Self::TaggedJsonV1 | Self::AtemXmlV1 => Ok(None),
             Self::ChannelXmlV1 => Err(ToolProtocolError("channel-xml@v1 surrounding content requires the actual seeded ChannelXmlCursor; consume its typed channels".into())),
         }
@@ -119,13 +124,44 @@ impl ToolProtocol {
     pub fn declaration(self) -> (&'static str, &'static str) {
         match self {
             Self::TaggedJsonV1 => ("tagged-json", "v1"),
+            Self::TaggedFunctionXmlV1 => ("tagged-function-xml", "v1"),
             Self::AtemXmlV1 => ("atem-xml", "v1"),
             Self::FunctionKeyJsonV1 => ("function-key-json", "v1"),
             Self::ChannelXmlV1 => ("channel-xml", "v1"),
         }
     }
 
+    /// Derive a tool-call protocol strictly from explicit wire-format markers
+    /// present in a model-authored chat template (for self-contained GGUF
+    /// sources without an external `metadata.json`).
+    pub fn from_chat_template_source(source: &str) -> Option<Self> {
+        if source.contains("<tool_call>")
+            && source.contains("</tool_call>")
+            && source.contains("<function=")
+            && source.contains("</function>")
+            && source.contains("<parameter=")
+            && source.contains("</parameter>")
+        {
+            return Some(Self::TaggedFunctionXmlV1);
+        }
+        if source.contains("<tool_call>") && source.contains("</tool_call>") {
+            return Some(Self::TaggedJsonV1);
+        }
+        if source.contains("<|channel_start|>tools<|content|>") && source.contains("<toolcalls>") {
+            return Some(Self::ChannelXmlV1);
+        }
+        None
+    }
+
     pub fn parse(self, input: &str) -> ToolParseOutcome {
+        self.parse_with_schemas(input, None)
+    }
+
+    pub fn parse_with_schemas(
+        self,
+        input: &str,
+        schemas: Option<&std::collections::BTreeMap<String, serde_json::Value>>,
+    ) -> ToolParseOutcome {
         if input.len() > MAX_TOOL_PAYLOAD_BYTES {
             return ToolParseOutcome::Malformed(format!(
                 "tool output exceeds the {MAX_TOOL_PAYLOAD_BYTES}-byte protocol limit; reduce the model envelope"
@@ -133,28 +169,34 @@ impl ToolProtocol {
         }
         match self {
             Self::TaggedJsonV1 => parse_tagged_json(input),
+            Self::TaggedFunctionXmlV1 => tagged_function_xml::parse_with_schemas(input, schemas),
             Self::AtemXmlV1 => parse_atem_xml(input),
             Self::FunctionKeyJsonV1 => function_key::parse(input),
             Self::ChannelXmlV1 => channel_xml::parse_document(input, false),
         }
     }
 
-    fn parse_terminal(self, input: &str) -> ToolParseOutcome {
-        if self == Self::ChannelXmlV1 {
-            channel_xml::parse_document(input, true)
-        } else if self == Self::FunctionKeyJsonV1 {
-            function_key::parse_terminal(input)
-        } else {
-            self.parse(input)
+    fn parse_terminal_with_schemas(
+        self,
+        input: &str,
+        schemas: Option<&std::collections::BTreeMap<String, serde_json::Value>>,
+    ) -> ToolParseOutcome {
+        match self {
+            Self::ChannelXmlV1 => channel_xml::parse_document(input, true),
+            Self::FunctionKeyJsonV1 => function_key::parse_terminal(input),
+            Self::TaggedFunctionXmlV1 => {
+                tagged_function_xml::parse_terminal_with_schemas(input, schemas)
+            }
+            Self::TaggedJsonV1 | Self::AtemXmlV1 => self.parse(input),
         }
     }
     /// Borrow safe text before a fully recognized explicit envelope trigger.
     /// A provisional transport calls this only after argument-prefix admission.
     pub fn content_prefix_before_envelope(self, input: &str) -> Option<&str> {
-        if self == Self::FunctionKeyJsonV1 {
-            function_key::prefix(input)
-        } else {
-            None
+        match self {
+            Self::FunctionKeyJsonV1 => function_key::prefix(input),
+            Self::TaggedFunctionXmlV1 => tagged_function_xml::prefix(input),
+            _ => None,
         }
     }
 
@@ -209,6 +251,15 @@ pub struct ToolCallStream {
 
 impl ToolCallStream {
     pub fn push(&mut self, protocol: ToolProtocol, chunk: &str) -> ToolParseOutcome {
+        self.push_with_schemas(protocol, chunk, None)
+    }
+
+    pub fn push_with_schemas(
+        &mut self,
+        protocol: ToolProtocol,
+        chunk: &str,
+        schemas: Option<&std::collections::BTreeMap<String, serde_json::Value>>,
+    ) -> ToolParseOutcome {
         if let Some(error) = &self.terminal_error {
             return ToolParseOutcome::Malformed(error.clone());
         }
@@ -220,7 +271,7 @@ impl ToolCallStream {
             return ToolParseOutcome::Malformed(error);
         }
         self.input.push_str(chunk);
-        let outcome = protocol.parse(&self.input);
+        let outcome = protocol.parse_with_schemas(&self.input, schemas);
         if let ToolParseOutcome::Malformed(error) = &outcome {
             self.terminal_error = Some(error.clone());
         }
@@ -233,17 +284,33 @@ impl ToolCallStream {
         &self,
         protocol: ToolProtocol,
     ) -> Result<Vec<ToolCallFragment>, ToolProtocolError> {
+        self.fragments_with_schemas(protocol, None)
+    }
+
+    pub fn fragments_with_schemas(
+        &self,
+        protocol: ToolProtocol,
+        schemas: Option<&std::collections::BTreeMap<String, serde_json::Value>>,
+    ) -> Result<Vec<ToolCallFragment>, ToolProtocolError> {
         if let Some(error) = &self.terminal_error {
             return Err(ToolProtocolError(error.clone()));
         }
-        fragments::snapshot(protocol, &self.input).map_err(ToolProtocolError)
+        fragments::snapshot_with_schemas(protocol, &self.input, schemas).map_err(ToolProtocolError)
     }
 
     pub fn finish(self, protocol: ToolProtocol) -> ToolParseOutcome {
+        self.finish_with_schemas(protocol, None)
+    }
+
+    pub fn finish_with_schemas(
+        self,
+        protocol: ToolProtocol,
+        schemas: Option<&std::collections::BTreeMap<String, serde_json::Value>>,
+    ) -> ToolParseOutcome {
         if let Some(error) = self.terminal_error {
             return ToolParseOutcome::Malformed(error);
         }
-        match protocol.parse_terminal(&self.input) {
+        match protocol.parse_terminal_with_schemas(&self.input, schemas) {
             ToolParseOutcome::CompleteSoFar(calls) => ToolParseOutcome::TerminalComplete(calls),
             outcome => outcome,
         }
@@ -281,6 +348,7 @@ pub fn resolve(
     .map_err(|error| ToolProtocolError(error.to_string()))?;
     match admitted.descriptor.id {
         TAGGED_JSON_V1 => Ok(ToolProtocol::TaggedJsonV1),
+        TAGGED_FUNCTION_XML_V1 => Ok(ToolProtocol::TaggedFunctionXmlV1),
         ATEM_XML_V1 => Ok(ToolProtocol::AtemXmlV1),
         FUNCTION_KEY_JSON_V1 => Ok(ToolProtocol::FunctionKeyJsonV1),
         CHANNEL_XML_V1 => Ok(ToolProtocol::ChannelXmlV1),
@@ -635,5 +703,39 @@ mod tests {
             stream.push(protocol, " "),
             ToolParseOutcome::Malformed(message) if message.contains("byte protocol limit")
         ));
+    }
+
+    #[test]
+    fn from_chat_template_source_distinguishes_tagged_xml_tagged_json_and_plain_templates() {
+        let qwen4 = r#"
+{%- if tools %}
+<tool_call>
+<function=example_function_name>
+<parameter=example_parameter_1>
+value_1
+</parameter>
+</function>
+</tool_call>
+{%- endif %}
+"#;
+        assert_eq!(
+            ToolProtocol::from_chat_template_source(qwen4),
+            Some(ToolProtocol::TaggedFunctionXmlV1)
+        );
+
+        let qwen3_json = r#"
+{%- if tools %}
+<tool_call>
+{"name": <function-name>, "arguments": <args-json-object>}
+</tool_call>
+{%- endif %}
+"#;
+        assert_eq!(
+            ToolProtocol::from_chat_template_source(qwen3_json),
+            Some(ToolProtocol::TaggedJsonV1)
+        );
+
+        let plain = "{%- for m in messages %}{{ m.content }}{%- endfor %}";
+        assert_eq!(ToolProtocol::from_chat_template_source(plain), None);
     }
 }
