@@ -830,14 +830,11 @@ impl PreparedImport {
             == onnx_genai_metadata::SequenceInputKind::TokenIds
             && module.supports_logits_indices())
         .then_some("logits_indices");
-        let fixed_qsa = matches!(&device, crate::NativeDecodeDevice::Plugin { .. })
-            && std::env::var_os("ONNX_GENAI_FIXED_QSA_CACHE").is_none_or(|value| value != "0");
+        let fixed_qsa = matches!(&device, crate::NativeDecodeDevice::Plugin { .. });
         let profile_context = options
             .context_limit
             .map_or(source_context, |limit| source_context.min(limit.get()));
-        let sparse_override = std::env::var_os("ONNX_GENAI_FIXED_SPARSE_QSA");
-        let fixed_sparse_qsa =
-            fixed_qsa && prefer_fixed_sparse_qsa(profile_context, sparse_override.as_deref());
+        let fixed_sparse_qsa = fixed_qsa && (1..=1_048_576).contains(&profile_context);
         let mut product = module
             .build_with_qsa_profiles(
                 sequence_source,
@@ -1073,11 +1070,4 @@ fn config_selections(
             };
             Ok((role.to_owned(), absolute))
         }).collect()
-}
-
-// Fixed sparse state reserves its full context on session start. Supports
-// validated Metal decode capacities up to 1M (1,048,576) with Split-K
-// FlashDecoding, rolling bitonic TopK, zero-SRAM visibility, and FP8/FP16 KV.
-fn prefer_fixed_sparse_qsa(context: usize, override_value: Option<&std::ffi::OsStr>) -> bool {
-    override_value.map_or((1..=1_048_576).contains(&context), |value| value != "0")
 }
