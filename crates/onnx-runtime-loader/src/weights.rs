@@ -368,6 +368,30 @@ impl WeightStore {
         self.mmaps.values().cloned().map(RetainedExternalMapping)
     }
 
+    /// Seed this store with already-admitted canonical external file mappings
+    /// from a sibling store using the exact same admission policy, avoiding
+    /// duplicate `mmap`s and duplicate ledger grants when multiple components
+    /// share the same SafeTensors/external data files.
+    pub fn seed_shared_external_mappings_from(&mut self, source: &WeightStore) {
+        if let (Some(a), Some(b)) = (&self.mapping_admission, &source.mapping_admission) {
+            if !Arc::ptr_eq(a, b) {
+                return;
+            }
+        } else if self.mapping_admission.is_some() != source.mapping_admission.is_some() {
+            return;
+        }
+        for (canonical, mapped) in &source.mmaps {
+            self.mmaps
+                .entry(canonical.clone())
+                .or_insert_with(|| Arc::clone(mapped));
+        }
+        for (alias, canonical) in &source.mapping_aliases {
+            self.mapping_aliases
+                .entry(alias.clone())
+                .or_insert_with(|| canonical.clone());
+        }
+    }
+
     /// Construct a store whose future external maps all require this policy.
     /// Cannot retrofit funding onto already-open mappings or inline payloads.
     pub fn with_mapping_admission(admission: Arc<dyn ExternalMappingAdmission>) -> Self {
@@ -738,9 +762,21 @@ pub(crate) fn load_weights_with_keyed_files(
     // admission before any inline initializer is materialized.
     crate::limits::InlineTensorBudget::for_model(model, limits)?;
     let mut store = admission.map_or_else(WeightStore::new, WeightStore::with_mapping_admission);
-    let mut keyed = crate::keyed_weights::KeyedWeights::load(files, &mut store)?;
+    load_weights_into_store(&mut store, model, model_dir, name_map, files, limits)?;
+    Ok(store)
+}
+
+pub(crate) fn load_weights_into_store(
+    store: &mut WeightStore,
+    model: &ModelProto,
+    model_dir: &Path,
+    name_map: &HashMap<String, ValueId>,
+    files: &[crate::KeyedWeightFile],
+    _limits: &crate::OnnxLoadLimits,
+) -> Result<(), LoaderError> {
+    let mut keyed = crate::keyed_weights::KeyedWeights::load(files, store)?;
     let Some(graph) = model.graph.as_ref() else {
-        return Ok(store);
+        return Ok(());
     };
 
     for init in &graph.initializer {
@@ -751,7 +787,7 @@ pub(crate) fn load_weights_with_keyed_files(
             continue;
         };
         let weight = resolve_initializer(
-            &mut store,
+            store,
             init,
             model_dir,
             (!files.is_empty()).then_some(&mut keyed),
@@ -760,7 +796,7 @@ pub(crate) fn load_weights_with_keyed_files(
     }
 
     keyed.finish()?;
-    Ok(store)
+    Ok(())
 }
 
 fn resolve_initializer(
@@ -1522,6 +1558,38 @@ mod tests {
         std::fs::remove_file(&first_path).unwrap();
         assert_eq!(active.load(Ordering::SeqCst), 0);
         assert!(weak_policy.upgrade().is_none());
+    }
+
+    #[test]
+    fn seed_shared_external_mappings_deduplicates_mmap_and_admission_grant() {
+        let path = admission_test_path("shared-seed");
+        std::fs::write(&path, [7_u8; 8]).unwrap();
+        let active = Arc::new(AtomicUsize::new(0));
+        let policy: Arc<dyn ExternalMappingAdmission> = Arc::new(TestMappingAdmission {
+            active: active.clone(),
+            action: std::sync::Mutex::new(None),
+        });
+        let mut first = WeightStore::with_mapping_admission(policy.clone());
+        first.map_external(&path).unwrap();
+        assert_eq!(active.load(Ordering::SeqCst), 1);
+
+        let mut second = WeightStore::with_mapping_admission(policy.clone());
+        second.seed_shared_external_mappings_from(&first);
+        second.map_external(&path).unwrap();
+        assert_eq!(
+            active.load(Ordering::SeqCst),
+            1,
+            "seeded sibling store must reuse the single admitted mmap without a second grant"
+        );
+        let id1 = first.retained_external_mappings().next().unwrap().identity();
+        let id2 = second.retained_external_mappings().next().unwrap().identity();
+        assert_eq!(id1, id2);
+
+        drop(first);
+        assert_eq!(active.load(Ordering::SeqCst), 1);
+        drop(second);
+        assert_eq!(active.load(Ordering::SeqCst), 0);
+        std::fs::remove_file(&path).unwrap();
     }
 
     #[test]

@@ -137,6 +137,24 @@ pub(crate) fn compile(device: &Device, graph: &Graph) -> Result<Executable> {
 
 /// Source operator families handled by this compiler or removed by its
 /// mandatory Rust rewrites. Concrete shape and operand checks occur in lowering.
+pub(crate) fn has_gpu_compute(graph: &Graph) -> bool {
+    graph.nodes.values().any(|node| {
+        let Some(version) = graph.effective_opset(node) else {
+            return false;
+        };
+        crate::attention::AttentionSpec::parse(node, version).is_some()
+            || crate::scatter::is_scatter_elements(node, version)
+            || crate::causal_conv::matches(node, version)
+            || crate::linear_attention::matches(node, version)
+            || onnx_runtime_ir::packed_matmul::is_transposed_gemm(graph, node)
+            || (node.is_default_domain()
+                && matches!(
+                    node.op_type.as_str(),
+                    "MatMul" | "GroupedMatMul" | "DequantizePacked" | "RMSNormalization"
+                ))
+    })
+}
+
 pub(crate) fn admits_source(graph: &Graph) -> bool {
     graph.model_functions.is_empty()
         && graph.validate().is_ok()
@@ -183,11 +201,19 @@ pub(crate) fn admits_source(graph: &Graph) -> bool {
                 || crate::gather_elements::is_gather_elements(node, version)
                 || crate::scatter::is_scatter_elements(node, version)
                 || onnx_runtime_ir::packed_matmul::is_transposed_gemm(graph, node)
+                || (node.op_type == "ConstantOfShape"
+                    && matches!(
+                        node.outputs.as_slice(),
+                        [Some(out)]
+                            if matches!(
+                                graph.value(*out).dtype,
+                                DataType::Float32 | DataType::Int64
+                            )
+                    ))
                 || matches!(
                     node.op_type.as_str(),
                     "Shape"
                         | "Constant"
-                        | "ConstantOfShape"
                         | "Range"
                         | "Abs"
                         | "Add"
@@ -5820,29 +5846,59 @@ fn constant_i64_tensor(graph: &Graph, node: &Node, slot: usize, rank: usize) -> 
         .get(slot)
         .copied()
         .flatten()
-        .filter(|&id| graph.is_constant_initializer(id))
         .ok_or_else(|| {
             unsupported(
                 node,
                 format!("input slot {slot} requires an immutable rank-{rank} INT64 parameter"),
             )
         })?;
-    let Some(WeightRef::Inline(tensor)) = graph.initializers.get(&id) else {
-        return Err(unsupported(
-            node,
-            format!("input slot {slot} requires inline shape metadata"),
-        ));
-    };
-    if tensor.dtype != DataType::Int64
-        || tensor.dims.len() != rank
-        || tensor.checked_expected_bytes() != Some(tensor.data.len())
+    if let Some(WeightRef::Inline(tensor)) = graph.initializers.get(&id)
+        && graph.is_constant_initializer(id)
     {
-        return Err(unsupported(
-            node,
-            format!("input slot {slot} has invalid INT64 parameter storage"),
-        ));
+        if tensor.dtype != DataType::Int64
+            || tensor.dims.len() != rank
+            || tensor.checked_expected_bytes() != Some(tensor.data.len())
+        {
+            return Err(unsupported(
+                node,
+                format!("input slot {slot} has invalid INT64 parameter storage"),
+            ));
+        }
+        return onnx_runtime_ir::read_vec_le::<i64>(&tensor.data)
+            .map_err(|error| unsupported(node, error));
     }
-    onnx_runtime_ir::read_vec_le::<i64>(&tensor.data).map_err(|error| unsupported(node, error))
+    if let Some(producer_id) = graph.value(id).producer {
+        let producer = graph.node(producer_id);
+        if producer.is_default_domain() && producer.op_type == "Constant" {
+            if let Some(onnx_runtime_ir::Attribute::Tensor(tensor)) = producer.attr("value") {
+                if tensor.dtype != DataType::Int64
+                    || tensor.dims.len() != rank
+                    || tensor.checked_expected_bytes() != Some(tensor.data.len())
+                {
+                    return Err(unsupported(
+                        node,
+                        format!("input slot {slot} has invalid Constant INT64 parameter storage"),
+                    ));
+                }
+                return onnx_runtime_ir::read_vec_le::<i64>(&tensor.data)
+                    .map_err(|error| unsupported(node, error));
+            }
+            if rank == 1
+                && let Some(onnx_runtime_ir::Attribute::Ints(values)) = producer.attr("value_ints")
+            {
+                return Ok(values.clone());
+            }
+            if rank == 0
+                && let Some(onnx_runtime_ir::Attribute::Int(value)) = producer.attr("value_int")
+            {
+                return Ok(vec![*value]);
+            }
+        }
+    }
+    Err(unsupported(
+        node,
+        format!("input slot {slot} requires an immutable rank-{rank} INT64 parameter"),
+    ))
 }
 
 fn emit_static_fill(
@@ -8942,6 +8998,25 @@ impl Kernel for SymbolicGraph {
                 }
                 graph
             };
+            let decode_past = single_query_past(&graph);
+            if let Some(new_past) = decode_past
+                && new_past > 0
+                && !crate::allow_dynamic_kv()
+                && (cache
+                    .current
+                    .as_ref()
+                    .is_some_and(|prev| prev.decode_past != Some(new_past))
+                    || cache
+                        .decode
+                        .iter()
+                        .any(|prev| prev.decode_past != Some(new_past)))
+            {
+                return Err(invalid(format!(
+                    "ML Drift whole-graph compiler refused to recompile a growing dynamic KV cache (past sequence length changed to {new_past}). \
+                     Export fixed-capacity in-place KV (ScatterElements along axis 2 with a LessOrEqual position mask) so the graph compiles once and updates KV in place; \
+                     set NXRT_DRIFT_ALLOW_DYNAMIC_KV=1 only to debug legacy dynamic KV models."
+                )));
+            }
             let device = match cache.current.as_mut() {
                 Some(profile) => profile
                     .kernel
@@ -8954,7 +9029,7 @@ impl Kernel for SymbolicGraph {
             };
             Specialization {
                 inputs: inputs.iter().map(|input| input.shape.to_vec()).collect(),
-                decode_past: single_query_past(&graph),
+                decode_past,
                 kernel: prepare_graph_kernel(
                     device,
                     &graph,

@@ -1462,6 +1462,12 @@ impl<'a> WorkflowExecutionPlan<'a> {
         hosted: &[&str],
     ) -> anyhow::Result<Self> {
         engine.require_execution_admitted()?;
+        #[cfg(feature = "native-backend")]
+        if let Some(native) = &engine.backend.native_components {
+            native
+                .borrow()
+                .validate_workflow_kv_policy(&engine.plan.workflow)?;
+        }
         if engine.plan.workflow.storage_policy
             == onnx_genai_metadata::WorkflowStoragePolicy::PrivateHost
         {

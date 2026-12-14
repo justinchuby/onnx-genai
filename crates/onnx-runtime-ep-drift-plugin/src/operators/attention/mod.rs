@@ -737,6 +737,19 @@ impl Kernel for DynamicAttention {
                 "ML Drift Attention cannot bind {shapes:?}; check batch, head, sequence and mask dimensions"
             ))
         })?;
+        let new_past = geometry.geometry[5] as usize;
+        if let Some(prev) = graph.as_ref()
+            && self.spec.has_past
+            && prev.past != new_past
+            && !crate::allow_dynamic_kv()
+        {
+            return Err(EpError::KernelFailed(format!(
+                "ML Drift Attention refused to recompile a growing dynamic KV cache (past sequence changed from {} to {}). \
+                 Export fixed-capacity in-place KV (ScatterElements along axis 2 with a LessOrEqual position mask) so the graph compiles once and updates KV in place; \
+                 set NXRT_DRIFT_ALLOW_DYNAMIC_KV=1 only to debug legacy dynamic KV models.",
+                prev.past, new_past
+            )));
+        }
         graph
             .insert(geometry.compile(Arc::clone(&self.backend))?)
             .execute(inputs, outputs)

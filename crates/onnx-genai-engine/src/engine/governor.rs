@@ -59,6 +59,10 @@ pub(crate) fn resolve_native_decode_device(
                     bridge.lib.display()
                 );
             }
+            let plugin_host_resources = bridge
+                .registration_name
+                .starts_with("ml_drift")
+                .then_some(crate::NativePluginHostResources::MappedWeights);
             let device = validate_native_decode_device(NativeDecodeDevice::Plugin {
                 library: bridge.lib,
                 registration_name: Some(bridge.registration_name),
@@ -70,7 +74,7 @@ pub(crate) fn resolve_native_decode_device(
                     },
                 ),
                 dimension_overrides: Vec::new(),
-                plugin_host_resources: None,
+                plugin_host_resources,
             })?;
             log_resolved_native_decode_device(
                 &device,
