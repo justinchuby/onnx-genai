@@ -297,6 +297,7 @@ pub fn derive_decoder_abi_from_graph(
         optional_inputs: std::collections::BTreeMap::new(),
         static_cache: None,
         state_groups: Vec::new(),
+        auxiliary_outputs: Vec::new(),
     })
 }
 

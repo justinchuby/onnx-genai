@@ -43,6 +43,7 @@ mod stablelm;
 mod starcoder;
 mod starcoder2;
 use crate::models::dense as model;
+pub use crate::models::hybrid_causal::{HybridExportExtras, MAX_VERIFY_TRAJECTORY_STEPS};
 use crate::{MobiusError, Result};
 use onnx_runtime_ir::DataType;
 use onnx_runtime_loader::{AdmittedGgufGroup, GgufIndex, GgufMetadataValue};
@@ -318,6 +319,31 @@ impl ResolvedDecoder {
         prefer_fixed_qsa: bool,
         prefer_fixed_sparse_qsa: bool,
     ) -> Result<BuiltModel> {
+        self.build_with_hybrid_extras(
+            sequence_source,
+            limits,
+            logits_indices_input,
+            valid_tokens_input,
+            prefer_fixed_qsa,
+            prefer_fixed_sparse_qsa,
+            HybridExportExtras::default(),
+        )
+    }
+
+    /// Select fixed QSA state, optional `valid_tokens` prefix masking, and
+    /// optional speculative-decoding extras (MTP pre-head hidden, DFlash2/EAGLE-3
+    /// hidden layer taps, and bounded zero-replay verify step trajectories).
+    #[allow(clippy::too_many_arguments)]
+    pub fn build_with_hybrid_extras(
+        &self,
+        sequence_source: onnx_genai_metadata::SequenceInputKind,
+        limits: crate::builder::Limits,
+        logits_indices_input: Option<&str>,
+        valid_tokens_input: Option<&str>,
+        prefer_fixed_qsa: bool,
+        prefer_fixed_sparse_qsa: bool,
+        extras: HybridExportExtras<'_>,
+    ) -> Result<BuiltModel> {
         if logits_indices_input.is_some() && !self.supports_logits_indices() {
             return Err(MobiusError::InvalidArgument(
                 "this decoder task does not declare a logits-indices input; build its full-sequence logits graph".into(),
@@ -352,7 +378,7 @@ impl ResolvedDecoder {
                 if sequence_source != onnx_genai_metadata::SequenceInputKind::TokenIds {
                     return Err(MobiusError::InvalidArgument("hybrid text task requires true token IDs; InputsEmbeds additionally needs explicit lexical IDs and actual media-position/mask producers, which this task does not declare".into()));
                 }
-                crate::models::hybrid_causal::HybridCausalLMTask.build(
+                crate::models::hybrid_causal::HybridCausalLMTask.build_with_extras(
                     facts,
                     module,
                     task,
@@ -362,6 +388,7 @@ impl ResolvedDecoder {
                     prefer_fixed_qsa,
                     prefer_fixed_sparse_qsa,
                     *cache_dtype,
+                    extras,
                 )
             }
         }
