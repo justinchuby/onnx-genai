@@ -59,17 +59,10 @@ pub(crate) fn resolve_native_decode_device(
                     bridge.lib.display()
                 );
             }
-            let explicit_host_resources = bridge
-                .options
-                .iter()
-                .any(|(key, _)| key == "nxrt.host_resources" || key == "host_resources");
             let SplitPluginBridgeOptions {
-                host_resources: mut plugin_host_resources,
+                host_resources: plugin_host_resources,
                 forwarded: forwarded_options,
             } = split_plugin_bridge_options(&bridge.options)?;
-            if !explicit_host_resources && bridge.registration_name.starts_with("ml_drift") {
-                plugin_host_resources = Some(crate::NativePluginHostResources::MappedWeights);
-            }
             let plugin_session_options =
                 onnx_runtime_ep_api::abi::PluginSessionOptions::new(forwarded_options)?;
             let device = validate_native_decode_device(NativeDecodeDevice::Plugin {
@@ -2339,7 +2332,7 @@ mod tests {
     fn plugin_bridge_options_split_host_resources_and_forward_others() {
         let options = vec![
             ("nxrt.host_resources".to_string(), "mapped".to_string()),
-            ("drift.mode".to_string(), "fast".to_string()),
+            ("plugin.mode".to_string(), "fast".to_string()),
         ];
         let split = split_plugin_bridge_options(&options).unwrap();
         assert_eq!(
@@ -2348,7 +2341,7 @@ mod tests {
         );
         assert_eq!(
             split.forwarded,
-            vec![("drift.mode".to_string(), "fast".to_string())]
+            vec![("plugin.mode".to_string(), "fast".to_string())]
         );
 
         let cleared = vec![

@@ -312,8 +312,7 @@ struct NativeComponent {
     // Preserves the exact compiled plugin provider instance when cloning a
     // runtime graph into an additional workflow program (`prepare_program_sources`).
     compiled_provider: Option<Arc<dyn onnx_runtime_ep_api::ExecutionProvider>>,
-    // Optional plugin shared-tensor allocator (e.g. Drift Metal page-aligned
-    // `MetalSharedTensor`) enabling zero-copy in-place KV aliasing.
+    // Optional plugin shared-tensor allocator enabling zero-copy in-place KV aliasing.
     shared_kv_allocator:
         Option<Arc<onnx_runtime_ep_api::abi::shared_tensor::PluginSharedTensorAllocator>>,
     // Admitted fixed-capacity in-place KV `(past, present)` pairs on compiled
@@ -1911,7 +1910,9 @@ fn load_native_component(
                         format!("initialize the trusted Device plugin for component '{component}'")
                     })?;
                     if shared_kv_allocator.is_none() {
-                        shared_kv_allocator = ep.shared_tensor_allocator()?;
+                        shared_kv_allocator = ep
+                            .shared_tensor_allocator()?
+                            .filter(|allocator| allocator.is_host_accessible());
                     }
                     Arc::new(ep)
                 }
@@ -1955,7 +1956,9 @@ fn load_native_component(
                         )
                     })?;
                     if shared_kv_allocator.is_none() {
-                        shared_kv_allocator = ep.shared_tensor_allocator()?;
+                        shared_kv_allocator = ep
+                            .shared_tensor_allocator()?
+                            .filter(|allocator| allocator.is_host_accessible());
                     }
                     Arc::new(ep)
                 }
@@ -3232,7 +3235,7 @@ mod kv_policy_tests {
     fn plugin_ep_rejects_growing_dynamic_kv_by_default_and_accepts_fixed_invariant_kv() {
         let plugin_set = empty_set(NativeDecodeDevice::Plugin {
             library: PathBuf::from("/tmp/fake.dylib"),
-            registration_name: Some("ml_drift:metal".into()),
+            registration_name: Some("test-plugin".into()),
             session_options: Default::default(),
             provider_name: "plugin".into(),
             require_full_graph: false,

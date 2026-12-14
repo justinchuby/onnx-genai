@@ -546,9 +546,6 @@ impl NativeDecodeSession {
             )? {
                 builder = builder.execution_resources(Arc::new(resources));
             }
-            // The Metal allocator exposes MTLStorageModeShared addresses.
-            let host_shared_state =
-                uses_drift_metal_shared_state(&provider_name, registration_name.as_deref());
             let ep = crate::native_decode_device::plugin_execution_provider(
                 library,
                 registration_name,
@@ -558,9 +555,9 @@ impl NativeDecodeSession {
                 session_options.clone(),
             )
             .context("initialize native plugin execution provider")?;
-            if host_shared_state {
-                shared_state_allocator = ep.shared_tensor_allocator()?;
-            }
+            shared_state_allocator = ep
+                .shared_tensor_allocator()?
+                .filter(|allocator| allocator.is_host_accessible());
             for (port, axis, extent) in dimension_overrides {
                 builder = builder.dimension_override(port, axis, extent);
             }
@@ -1716,36 +1713,5 @@ impl NativeDecodeSession {
             decoder.past = decoder.initial_replacement_map()?;
         }
         Ok(decoder)
-    }
-}
-
-fn uses_drift_metal_shared_state(provider_name: &str, registration_name: Option<&str>) -> bool {
-    registration_name.map_or(provider_name == "metal", |name| name == "ml_drift:metal")
-}
-
-#[cfg(test)]
-mod drift_metal_shared_state_tests {
-    use super::uses_drift_metal_shared_state;
-
-    #[test]
-    fn drift_metal_shared_state_recognizes_plugin_registration_name() {
-        assert!(uses_drift_metal_shared_state("metal", None));
-        assert!(uses_drift_metal_shared_state(
-            "metal",
-            Some("ml_drift:metal")
-        ));
-        assert!(uses_drift_metal_shared_state(
-            "plugin",
-            Some("ml_drift:metal")
-        ));
-        assert!(!uses_drift_metal_shared_state("plugin", None));
-        assert!(!uses_drift_metal_shared_state(
-            "plugin",
-            Some("other:metal")
-        ));
-        assert!(!uses_drift_metal_shared_state(
-            "metal",
-            Some("ml_drift:cpu")
-        ));
     }
 }
