@@ -1898,6 +1898,7 @@ pub(super) fn target_io(sequence_source: SequenceInputKind) -> DecoderAbi {
         optional_inputs: BTreeMap::new(),
         static_cache: None,
         state_groups: Vec::new(),
+        auxiliary_outputs: Vec::new(),
         aliasing: None,
     }
 }
@@ -1928,6 +1929,7 @@ pub(super) fn tiny_decoder_io() -> DecoderAbi {
         optional_inputs: BTreeMap::new(),
         static_cache: None,
         state_groups: Vec::new(),
+        auxiliary_outputs: Vec::new(),
         aliasing: None,
     }
 }

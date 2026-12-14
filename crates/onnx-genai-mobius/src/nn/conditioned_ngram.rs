@@ -41,6 +41,8 @@ pub struct ConditionedNGramOutputs {
     pub additive: Value,
     pub token_history: Value,
     pub convolution_history: Value,
+    /// Pre-convolution token-major normalized PLE tensor `[B, T, streams*hidden]`.
+    pub raw_conv_in: Value,
 }
 impl ConditionedNGram {
     /// All scale descriptors are effective source scales (no implicit +1).
@@ -268,6 +270,7 @@ impl ConditionedNGram {
             additive,
             token_history,
             convolution_history,
+            raw_conv_in: normalized,
         })
     }
 }

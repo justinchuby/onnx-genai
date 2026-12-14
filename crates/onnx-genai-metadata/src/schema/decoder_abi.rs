@@ -233,6 +233,13 @@ pub struct DecoderAbi {
     #[serde(skip)]
     #[schemars(skip)]
     pub state_groups: Vec<DecoderStateGroup>,
+
+    /// Additional non-state graph output ports (e.g. speculative hidden taps or
+    /// bounded verify step-state traces) registered onto the decoder component
+    /// when building canonical workflow metadata.
+    #[serde(skip)]
+    #[schemars(skip)]
+    pub auxiliary_outputs: Vec<String>,
 }
 
 /// One canonical state-service group resolved for a decoder component.

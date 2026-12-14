@@ -45,6 +45,7 @@ pub struct IndexedSparseAttentionOutputs {
     pub indexer_keys: Value,
     pub indexer_tail: Value,
     pub indexer_raw_groups: Value,
+    pub indexer_raw_states: Value,
     pub query_counts: Value,
     pub sequence_starts: Value,
 }
@@ -415,6 +416,7 @@ impl IndexedSparseAttention {
             indexer_keys: indexed.pooled_keys,
             indexer_tail: indexed.tail,
             indexer_raw_groups: indexed.raw_groups,
+            indexer_raw_states: indexed.raw_states,
             query_counts: boundaries.query_counts,
             sequence_starts: boundaries.sequence_starts,
         })

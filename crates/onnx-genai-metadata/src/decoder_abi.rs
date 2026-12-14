@@ -533,6 +533,7 @@ pub fn decoder_abi(workflow: &WorkflowSpec, component: &str) -> Option<DecoderAb
         optional_inputs,
         static_cache,
         state_groups,
+        auxiliary_outputs: Vec::new(),
     })
 }
 

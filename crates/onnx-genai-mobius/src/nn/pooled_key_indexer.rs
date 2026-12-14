@@ -61,6 +61,8 @@ pub struct PooledKeyIndexerOutputs {
     pub tail: Value,
     /// Real raw candidate groups; caller may retain these for speculation rewind.
     pub raw_groups: Value,
+    /// Unnormalized per-token key + cos + sin `[B, S, D+2R]` before grouping.
+    pub raw_states: Value,
     pub past_groups: Value,
     pub completed_groups: Value,
 }
@@ -402,7 +404,7 @@ impl PooledKeyIndexer {
         let grouped = self.grouping.forward_with_count_window(
             op,
             CompressionGroupsInputs {
-                states: raw,
+                states: raw.clone(),
                 boundary_counts: input.boundary_counts.clone(),
                 past_tail: input.tail,
             },
@@ -560,6 +562,7 @@ impl PooledKeyIndexer {
             pooled_keys: pooled,
             tail: grouped.tail,
             raw_groups: grouped.groups,
+            raw_states: raw,
             past_groups: grouped.past_groups,
             completed_groups: grouped.completed_groups,
         })

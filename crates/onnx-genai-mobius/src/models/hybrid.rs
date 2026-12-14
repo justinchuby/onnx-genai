@@ -288,6 +288,7 @@ impl IndexedMixer {
                     physical_indices: attention.physical_indices,
                     visibility: attention.visibility,
                     raw_groups: attention.indexer_raw_groups,
+                    raw_states: attention.indexer_raw_states,
                     query_counts: attention.query_counts,
                     sequence_starts: attention.sequence_starts,
                 }),
@@ -367,8 +368,15 @@ pub struct IndexedDiagnostics {
     pub physical_indices: Value,
     pub visibility: Value,
     pub raw_groups: Value,
+    pub raw_states: Value,
     pub query_counts: Value,
     pub sequence_starts: Value,
+}
+pub struct HybridLayerVerifyTrace {
+    pub gdn_trajectory: Option<Value>,
+    pub gdn_conv_in: Option<Value>,
+    pub ple_conv_in: Option<Value>,
+    pub qsa_tail_in: Option<Value>,
 }
 pub enum HybridDiagnostics {
     GatedDelta { trajectory: Option<Value> },
@@ -433,8 +441,14 @@ pub struct HybridInputs {
 }
 pub struct HybridOutputs {
     pub hidden: Value,
+    /// Pre-head multi-stream residual `[B, S, streams * hidden]` (consumed by Qwen4 Native MTP).
+    pub stream_hidden: Value,
+    /// Per-layer stream-mean `[B, S, hidden]` taps captured at each requested layer's input.
+    pub tap_hiddens: Vec<(usize, Value)>,
     pub states: Vec<HybridLayerState>,
     pub diagnostics: Vec<HybridDiagnostics>,
+    /// Per-layer raw step traces for zero-replay speculative verify rollback.
+    pub verify_traces: Vec<HybridLayerVerifyTrace>,
 }
 impl HybridBackbone {
     pub fn new(
@@ -721,6 +735,30 @@ impl HybridBackbone {
         valid_tokens: Option<&Value>,
         valid_prefix: Option<crate::nn::GatedDeltaValidPrefix<'_>>,
     ) -> Result<HybridOutputs> {
+        self.forward_with_options(
+            op,
+            input,
+            contiguous_context,
+            fixed_positions,
+            valid_tokens,
+            valid_prefix,
+            &[],
+            false,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn forward_with_options(
+        &self,
+        op: &mut OpBuilder<'_>,
+        input: HybridInputs,
+        contiguous_context: Option<(usize, &Value)>,
+        fixed_positions: Option<&Value>,
+        valid_tokens: Option<&Value>,
+        valid_prefix: Option<crate::nn::GatedDeltaValidPrefix<'_>>,
+        tap_layers: &[usize],
+        record_verify_trajectories: bool,
+    ) -> Result<HybridOutputs> {
         self.validate(op, &input, fixed_positions.is_some())?;
         let embedding =
             read_parameter_rows(op, &self.embedding, &input.token_ids, DataType::Float32)?;
@@ -734,10 +772,31 @@ impl HybridBackbone {
         )?;
         let mut states = Vec::with_capacity(self.layers.len());
         let mut diagnostics = Vec::with_capacity(self.layers.len());
+        let mut tap_hiddens = Vec::with_capacity(tap_layers.len());
+        let mut verify_traces = Vec::with_capacity(self.layers.len());
         // All fixed dense layers in this graph use the same positions and capacity.
         let mut causal_mask = None;
-        for (layer, state) in self.layers.iter().zip(input.states) {
-            let ple = match (&layer.ple, state.ple) {
+        for (layer_idx, (layer, state)) in self.layers.iter().zip(input.states).enumerate() {
+            if tap_layers.contains(&layer_idx) {
+                // DFlash2 / EAGLE-3 target taps collapse the parallel residual
+                // streams at layer input via stream mean (`hc_stream_mean`).
+                let split = op.reshape_to(
+                    &hyper,
+                    &[
+                        0,
+                        0,
+                        self.geometry.streams() as i64,
+                        self.geometry.hidden() as i64,
+                    ],
+                )?;
+                let collapsed = op.onnx(
+                    "ReduceMean",
+                    &[(&split).into(), Input::Ints(&[2])],
+                    &[("keepdims", Attribute::Int(0))],
+                )?;
+                tap_hiddens.push((layer_idx, collapsed));
+            }
+            let (ple, ple_conv_in) = match (&layer.ple, state.ple) {
                 (Some(module), Some(state)) => {
                     let result = module.forward_with_valid_tokens(
                         op,
@@ -750,68 +809,97 @@ impl HybridBackbone {
                         valid_tokens,
                     )?;
                     hyper = op.add(&hyper, &result.additive)?;
-                    Some(PleState {
-                        token_history: result.token_history,
-                        convolution: result.convolution_history,
-                    })
+                    let conv_in = record_verify_trajectories.then_some(result.raw_conv_in);
+                    (
+                        Some(PleState {
+                            token_history: result.token_history,
+                            convolution: result.convolution_history,
+                        }),
+                        conv_in,
+                    )
                 }
-                (None, None) => None,
+                (None, None) => (None, None),
                 _ => return Err(invalid("private PLE state shape changed after preflight")),
             };
             let residual = layer.attention_residual.forward(op, hyper)?;
-            let (mixed, mixer, diagnostic) = match (&layer.mixer.inner, state.mixer) {
-                (Mixer::GatedDelta { module, .. }, MixerState::GatedDelta(state)) => {
-                    let result = module.forward_with_valid_prefix(
-                        op,
-                        GatedDeltaMixerInputs {
-                            hidden: residual.mixed,
-                            convolution_history: Some(state.convolution),
-                            recurrent_state: Some(state.recurrent),
-                        },
-                        valid_prefix,
-                    )?;
-                    (
-                        result.output,
-                        MixerState::GatedDelta(GatedDeltaState {
-                            convolution: result.convolution_history,
-                            recurrent: result.recurrent_state,
-                        }),
-                        Some(HybridDiagnostics::GatedDelta {
-                            trajectory: result.trajectory,
-                        }),
-                    )
-                }
-                (Mixer::Indexed(module), MixerState::Indexed(state)) => {
-                    let (output, state, diagnostic) = module.forward(
-                        op,
-                        residual.mixed,
-                        &input.cos,
-                        &input.sin,
-                        &input.boundary_counts,
-                        state,
-                        contiguous_context,
-                        fixed_positions,
-                        &mut causal_mask,
-                    )?;
-                    (
-                        output,
-                        MixerState::Indexed(state),
-                        diagnostic.map(HybridDiagnostics::Indexed),
-                    )
-                }
-                _ => return Err(invalid("private mixer state kind changed after preflight")),
-            };
+            let (mixed, mixer, diagnostic, gdn_trajectory, gdn_conv_in, qsa_tail_in) =
+                match (&layer.mixer.inner, state.mixer) {
+                    (Mixer::GatedDelta { module, .. }, MixerState::GatedDelta(state)) => {
+                        let result = module.forward_with_options(
+                            op,
+                            GatedDeltaMixerInputs {
+                                hidden: residual.mixed,
+                                convolution_history: Some(state.convolution),
+                                recurrent_state: Some(state.recurrent),
+                            },
+                            valid_prefix,
+                            record_verify_trajectories,
+                        )?;
+                        let traj = result.trajectory.clone();
+                        let conv_in = record_verify_trajectories.then_some(result.raw_qkv);
+                        (
+                            result.output,
+                            MixerState::GatedDelta(GatedDeltaState {
+                                convolution: result.convolution_history,
+                                recurrent: result.recurrent_state,
+                            }),
+                            Some(HybridDiagnostics::GatedDelta {
+                                trajectory: result.trajectory,
+                            }),
+                            traj,
+                            conv_in,
+                            None,
+                        )
+                    }
+                    (Mixer::Indexed(module), MixerState::Indexed(state)) => {
+                        let (output, state, diagnostic) = module.forward(
+                            op,
+                            residual.mixed,
+                            &input.cos,
+                            &input.sin,
+                            &input.boundary_counts,
+                            state,
+                            contiguous_context,
+                            fixed_positions,
+                            &mut causal_mask,
+                        )?;
+                        let tail_in = if record_verify_trajectories {
+                            diagnostic.as_ref().map(|d| d.raw_states.clone())
+                        } else {
+                            None
+                        };
+                        (
+                            output,
+                            MixerState::Indexed(state),
+                            diagnostic.map(HybridDiagnostics::Indexed),
+                            None,
+                            None,
+                            tail_in,
+                        )
+                    }
+                    _ => return Err(invalid("private mixer state kind changed after preflight")),
+                };
             hyper = residual.context.combine(op, mixed)?;
             let residual = layer.feed_forward_residual.forward(op, hyper)?;
             let mixed = layer.feed_forward.forward(op, residual.mixed)?;
             hyper = residual.context.combine(op, mixed)?;
             states.push(HybridLayerState { mixer, ple });
             diagnostics.extend(diagnostic);
+            verify_traces.push(HybridLayerVerifyTrace {
+                gdn_trajectory,
+                gdn_conv_in,
+                ple_conv_in,
+                qsa_tail_in,
+            });
         }
+        let stream_hidden = hyper.clone();
         Ok(HybridOutputs {
             hidden: self.head.forward(op, hyper)?,
+            stream_hidden,
+            tap_hiddens,
             states,
             diagnostics,
+            verify_traces,
         })
     }
 }

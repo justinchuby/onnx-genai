@@ -322,7 +322,6 @@ pub(super) fn recurrent_program_with_gate_storage(
     let prefill_simd_sum = tiled_state
         && sequence > 1
         && window == 0
-        && !trajectory
         && !flat_value
         && activation.is_none()
         && state_format.is_none()
@@ -392,11 +391,20 @@ pub(super) fn recurrent_program_with_gate_storage(
         outputs.push(port(c"present", state, state_format));
     }
     if trajectory {
-        outputs.push(port(
-            c"history",
-            [1, product(tokens, state_heads)?, key_width, value_width],
-            state_format,
-        ));
+        let history_shape = if prefill_simd_sum {
+            [
+                1,
+                1,
+                1,
+                product(
+                    product(product(tokens, state_heads)?, key_width)?,
+                    value_width,
+                )?,
+            ]
+        } else {
+            [1, product(tokens, state_heads)?, key_width, value_width]
+        };
+        outputs.push(port(c"history", history_shape, state_format));
     }
 
     let mut source = format!(
@@ -1000,6 +1008,20 @@ MAIN_FUNCTION($0) {{
         } else {
             format!("  int valid_len = {sequence};")
         };
+        let write_history = if trajectory {
+            format!(
+                r#"
+    {{
+      int hbase = ((token_row * {state_heads} + head) * 128 + lane * 4) * {slices} + slice;
+      args.history.Write(float4(st0.x, st1.x, st2.x, st3.x), 0, 0, hbase);
+      args.history.Write(float4(st0.y, st1.y, st2.y, st3.y), 0, 0, hbase + {slices});
+      args.history.Write(float4(st0.z, st1.z, st2.z, st3.z), 0, 0, hbase + 2 * {slices});
+      args.history.Write(float4(st0.w, st1.w, st2.w, st3.w), 0, 0, hbase + 3 * {slices});
+    }}"#
+            )
+        } else {
+            String::new()
+        };
         let zero_pad_tail = if valid_tokens_active {
             // Standard ONNX zeroed decay/beta freezes state for `time >= valid_len`
             // while still computing readouts against that frozen state.
@@ -1016,7 +1038,7 @@ MAIN_FUNCTION($0) {{
     );
     if (lane == 0) {{
       args.dst.Write(y * {scale:e}f, head, token_row, slice);
-    }}
+    }}{write_history}
   }}"#
             )
         } else {
@@ -1068,7 +1090,7 @@ MAIN_FUNCTION($0) {{
     if (lane == 0) {{
       float4 res = y * {scale:e}f;
       args.dst.Write(res, head, token_row, slice);
-    }}
+    }}{write_history}
   }}{zero_pad_tail}
 {store_present}
 }}
@@ -1396,37 +1418,45 @@ MAIN_FUNCTION($0) {{
     }
     source.push_str("  }\n");
     if valid_tokens_active {
+        let tail_history = if trajectory {
+            r#"    for (int key_dim = 0; key_dim < key_width; ++key_dim) {
+      args.history.Write(state[key_dim], key_dim, token_row * state_heads + head, slice);
+    }
+"#
+        } else {
+            ""
+        };
         if query_group == 1 {
-            source.push_str(
-                r#"  for (int time = valid_len; time < sequence; ++time) {
+            source.push_str(&format!(
+                r#"  for (int time = valid_len; time < sequence; ++time) {{
     int token_row = batch_index * sequence + time;
     int query_head = head / query_repeat;
     float4 readout = ucl::Init<float4>(0.0f);
-    for (int key_dim = 0; key_dim < key_width; ++key_dim) {
+    for (int key_dim = 0; key_dim < key_width; ++key_dim) {{
       float query = args.q.Read(query_head, token_row, key_dim / 4)[key_dim % 4];
       readout += state[key_dim] * query;
-    }
+    }}
     args.dst.Write(readout * scale, head, token_row, slice);
-  }
-"#,
-            );
+{tail_history}  }}
+"#
+            ));
         } else {
-            source.push_str(
-                r#"  for (int time = valid_len; time < sequence; ++time) {
+            source.push_str(&format!(
+                r#"  for (int time = valid_len; time < sequence; ++time) {{
     int token_row = batch_index * sequence + time;
-    for (int group = 0; group < query_group; ++group) {
+    for (int group = 0; group < query_group; ++group) {{
       int output_head = head * query_group + group;
       int query_head = output_head / query_repeat;
       float4 readout = ucl::Init<float4>(0.0f);
-      for (int key_dim = 0; key_dim < key_width; ++key_dim) {
+      for (int key_dim = 0; key_dim < key_width; ++key_dim) {{
         float query = args.q.Read(query_head, token_row, key_dim / 4)[key_dim % 4];
         readout += state[key_dim] * query;
-      }
+      }}
       args.dst.Write(readout * scale, output_head, token_row, slice);
-    }
-  }
-"#,
-            );
+    }}
+{tail_history}  }}
+"#
+            ));
         }
     }
     if present && window == 0 && !write_each_step {

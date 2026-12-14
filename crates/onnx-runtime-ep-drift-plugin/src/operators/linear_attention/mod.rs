@@ -1029,7 +1029,6 @@ impl Spec {
         };
         let query_group = (self.heads.query / self.heads.state).max(1);
         query_group == 1
-            && !self.trajectory
             && self.window == 0
             && self.decay
             && self.beta
@@ -1078,7 +1077,7 @@ impl Spec {
     }
 
     pub(crate) fn supports_valid_tokens_fusion(&self) -> bool {
-        !self.trajectory && self.window == 0 && self.decay && self.beta
+        self.window == 0 && self.decay && self.beta
     }
 
     #[allow(clippy::too_many_arguments)]
