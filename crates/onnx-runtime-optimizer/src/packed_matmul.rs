@@ -28,6 +28,34 @@ impl OptimizationPass for PackedMatMulFusion {
         "PackedMatMulFusion"
     }
 
+    fn closed_replacements(&self, graph: &Graph) -> Result<Vec<ClosedReplacement>> {
+        let captured = graph
+            .captured_inputs_by_node()
+            .into_values()
+            .flatten()
+            .collect();
+        let mut proposals = Vec::new();
+        for source in graph.nodes.values() {
+            if !((source.is_default_domain() && source.op_type == "MatMul")
+                || packed_matmul::is_transposed_gemm(graph, source))
+            {
+                continue;
+            }
+            let Some((mut removed, replacement)) = projection(graph, source, &captured) else {
+                continue;
+            };
+            if !(self.accepts)(&replacement) {
+                continue;
+            }
+            removed.push(source.id);
+            proposals.push(ClosedReplacement {
+                source_nodes: removed,
+                replacement,
+            });
+        }
+        Ok(proposals)
+    }
+
     fn run(&self, graph: &mut Graph, _: &PassContext) -> Result<()> {
         let captured = graph
             .captured_inputs_by_node()

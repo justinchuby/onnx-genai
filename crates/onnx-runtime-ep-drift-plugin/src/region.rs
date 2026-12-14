@@ -1277,6 +1277,29 @@ impl RegionProgram {
         }))
     }
 
+    /// Defer compilation until first execution so constant weight/bias inputs
+    /// reported via `set_constant_inputs` stay resident in GPU memory.
+    fn compile_resident(
+        self,
+        backend: &Arc<Backend>,
+        shapes: &[Vec<usize>],
+        output: Vec<usize>,
+        result: u32,
+    ) -> Box<dyn Kernel> {
+        debug_assert!(self.constants.iter().all(Option::is_none));
+        let dimensions = self.inputs.into_iter().map(RegionInput::float).collect();
+        Box::new(RegionKernel {
+            backend: Arc::clone(backend),
+            dimensions,
+            instructions: self.nodes,
+            output_shapes: vec![output],
+            output_slots: vec![result],
+            input_shapes: shapes.to_vec(),
+            constants: vec![false; shapes.len()],
+            compiled: Mutex::new(None),
+        })
+    }
+
     fn compile_handle(
         &self,
         backend: &Arc<Backend>,
@@ -2449,7 +2472,7 @@ impl Conv2d {
         } else {
             conv
         };
-        program.compile(backend, shapes, self.output, result, "compile Conv")
+        Ok(program.compile_resident(backend, shapes, self.output, result))
     }
 }
 
@@ -2568,42 +2591,157 @@ impl Conv3d {
         backend: &Arc<Backend>,
         shapes: &[Vec<usize>],
     ) -> Result<Box<dyn Kernel>> {
-        let mut builder = builder::Builder::new(&backend.builder_api)?;
-        let src = builder.float_input([
-            self.batch,
-            self.ic,
-            self.in_dhw[0] * self.in_dhw[1],
-            self.in_dhw[2],
-        ])?;
-        let weights = builder.float_input([
-            self.oc,
-            self.ic_g,
-            self.k_dhw[0] * self.k_dhw[1],
-            self.k_dhw[2],
-        ])?;
-        let bias = self
-            .has_bias
-            .then(|| builder.float_input([1, self.oc, 1, 1]))
-            .transpose()?;
-        let result = spatial::convolution_3d(
-            &mut builder,
-            src,
-            weights,
-            bias,
-            self.in_dhw,
-            self.k_dhw,
-            self.out_dhw,
-            self.strides,
-            self.dilations,
-            self.pads,
-            self.groups,
-        )?;
-        let handle = builder.finish(&[result])?;
-        Ok(Box::new(super::DriftKernel {
-            handle,
-            output_shapes: vec![Some(self.output)],
+        Ok(Box::new(Conv3dKernel {
+            spec: self,
+            backend: Arc::clone(backend),
             input_shapes: shapes.to_vec(),
+            constants: vec![false; shapes.len()],
+            compiled: Mutex::new(None),
         }))
+    }
+}
+
+struct Conv3dKernel {
+    spec: Conv3d,
+    backend: Arc<Backend>,
+    input_shapes: Vec<Vec<usize>>,
+    constants: Vec<bool>,
+    compiled: Mutex<Option<DeviceGraph>>,
+}
+
+impl Kernel for Conv3dKernel {
+    fn set_constant_inputs(&mut self, constants: &[bool]) {
+        if constants.len() == self.constants.len() {
+            self.constants.copy_from_slice(constants);
+            // Keep at least one runtime input so the compiled graph is executable.
+            if self.constants.iter().all(|&constant| constant) {
+                self.constants[0] = false;
+            }
+        }
+    }
+
+    fn execute(&self, inputs: &[TensorView], outputs: &mut [TensorMut]) -> Result<()> {
+        if inputs.len() != self.input_shapes.len()
+            || inputs.iter().zip(&self.input_shapes).any(|(input, shape)| {
+                input.dtype != DataType::Float32
+                    || input.shape != shape
+                    || !input.device.device_type.is_host_accessible()
+                    || !input.is_contiguous()
+                    || input.is_absent()
+            })
+            || outputs.len() != 1
+            || outputs[0].dtype != DataType::Float32
+            || outputs[0].shape != self.spec.output
+            || !outputs[0].device.device_type.is_host_accessible()
+            || !outputs[0].is_contiguous()
+            || outputs[0].is_absent()
+        {
+            return Err(EpError::KernelFailed(format!(
+                "ML Drift Conv3d requires dense FP32 host inputs {:?} and output {:?}",
+                self.input_shapes, self.spec.output
+            )));
+        }
+        let dst = outputs[0].data_ptr_mut::<f32>();
+        if dst.is_null() || !dst.is_aligned() {
+            return Err(EpError::KernelFailed(
+                "ML Drift Conv3d output pointer is null or unaligned".into(),
+            ));
+        }
+        let mut runtime_sources = Vec::with_capacity(inputs.len());
+        let mut ptrs = Vec::with_capacity(inputs.len());
+        for (input, &is_const) in inputs.iter().zip(&self.constants) {
+            input.validate()?;
+            let ptr = input.data_ptr::<f32>();
+            if ptr.is_null() || !ptr.is_aligned() {
+                return Err(EpError::KernelFailed(
+                    "ML Drift Conv3d input pointer is null or unaligned".into(),
+                ));
+            }
+            ptrs.push(ptr);
+            if !is_const {
+                runtime_sources.push(ptr.cast::<c_void>());
+            }
+        }
+        let mut guard = self
+            .compiled
+            .lock()
+            .map_err(|_| EpError::KernelFailed("ML Drift Conv3d cache lock was poisoned".into()))?;
+        let graph = match guard.as_ref() {
+            Some(graph) => graph,
+            None => {
+                let mut b = builder::Builder::new(&self.backend.builder_api)?;
+                let bind = |b: &mut builder::Builder<'_>,
+                            slot: usize,
+                            shape: [i32; 4]|
+                 -> Result<builder::Value> {
+                    if self.constants[slot] {
+                        let count = self.input_shapes[slot].iter().product::<usize>();
+                        // SAFETY: validated contiguous FP32 host input covers `count` elements.
+                        let slice = unsafe { std::slice::from_raw_parts(ptrs[slot], count) };
+                        b.float_constant(shape, slice)
+                    } else {
+                        b.float_input(shape)
+                    }
+                };
+                let src = bind(
+                    &mut b,
+                    0,
+                    [
+                        self.spec.batch,
+                        self.spec.ic,
+                        self.spec.in_dhw[0] * self.spec.in_dhw[1],
+                        self.spec.in_dhw[2],
+                    ],
+                )?;
+                let weights = bind(
+                    &mut b,
+                    1,
+                    [
+                        self.spec.oc,
+                        self.spec.ic_g,
+                        self.spec.k_dhw[0] * self.spec.k_dhw[1],
+                        self.spec.k_dhw[2],
+                    ],
+                )?;
+                let bias = self
+                    .spec
+                    .has_bias
+                    .then(|| bind(&mut b, 2, [1, self.spec.oc, 1, 1]))
+                    .transpose()?;
+                let result = spatial::convolution_3d(
+                    &mut b,
+                    src,
+                    weights,
+                    bias,
+                    self.spec.in_dhw,
+                    self.spec.k_dhw,
+                    self.spec.out_dhw,
+                    self.spec.strides,
+                    self.spec.dilations,
+                    self.spec.pads,
+                    self.spec.groups,
+                )?;
+                let handle = b.finish(&[result])?;
+                record_resident_initializers(
+                    self.constants.iter().filter(|&&constant| constant).count(),
+                );
+                guard.insert(DeviceGraph {
+                    handle,
+                    backend: Arc::clone(&self.backend),
+                })
+            }
+        };
+        let mut error = [0; 1024];
+        // SAFETY: validated live input and output pointers span the compiled shapes.
+        let status = unsafe {
+            graph
+                .handle
+                .run(&runtime_sources, &[dst.cast()], &mut error)
+        };
+        if status != 0 {
+            return Err(diagnostic("execute Conv3d", &error));
+        }
+        Ok(())
     }
 }
 
@@ -3401,13 +3539,7 @@ impl Deconvolution {
         } else {
             conv
         };
-        program.compile(
-            backend,
-            shapes,
-            self.output,
-            result,
-            "compile ConvTranspose",
-        )
+        Ok(program.compile_resident(backend, shapes, self.output, result))
     }
 }
 

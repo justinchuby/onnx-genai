@@ -368,6 +368,10 @@ impl Device {
         &self.0.api.table
     }
 
+    pub(super) fn api(&self) -> &Api {
+        &self.0.api
+    }
+
     pub(crate) fn info(&self) -> Result<ffi::NxrtDriftDeviceInfo> {
         let function = entry(self.table().device_info, "device_info")?;
         let mut info = std::mem::MaybeUninit::uninit();

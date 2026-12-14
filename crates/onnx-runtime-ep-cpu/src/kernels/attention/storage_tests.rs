@@ -609,3 +609,112 @@ fn storage_attention_missing_short_or_misaligned_workspace_refuses_without_outpu
     execute_private(kernel.as_ref(), &inputs, &mut [out.view_mut()]);
     assert!(out.to_f32().iter().all(|x| x.is_finite() && *x != 91.));
 }
+
+#[test]
+fn rank3_storage_attention_matches_rank4_on_prefill_and_decode() {
+    for &(q_seq, past_seq) in &[(1usize, 40usize), (13usize, 60usize)] {
+        let (batch, q_heads, kv_heads, dim) = (1usize, 8usize, 2usize, 128usize);
+        let q_vals: Vec<f32> = (0..batch * q_seq * q_heads * dim)
+            .map(|i| (((i * 37 + 11) % 251) as f32 - 125.0) * 0.005)
+            .collect();
+        let mut q4_vals = vec![0.0f32; q_vals.len()];
+        for s in 0..q_seq {
+            for h in 0..q_heads {
+                let src = (s * q_heads + h) * dim;
+                let dst = (h * q_seq + s) * dim;
+                q4_vals[dst..dst + dim].copy_from_slice(&q_vals[src..src + dim]);
+            }
+        }
+        let k_cur: Vec<f32> = (0..batch * q_seq * kv_heads * dim)
+            .map(|i| (((i * 29 + 7) % 241) as f32 - 120.0) * 0.005)
+            .collect();
+        let v_cur: Vec<f32> = (0..batch * q_seq * kv_heads * dim)
+            .map(|i| (((i * 43 + 3) % 239) as f32 - 119.0) * 0.005)
+            .collect();
+        let k_past: Vec<f32> = (0..batch * kv_heads * past_seq * dim)
+            .map(|i| (((i * 19 + 5) % 233) as f32 - 116.0) * 0.005)
+            .collect();
+        let v_past: Vec<f32> = (0..batch * kv_heads * past_seq * dim)
+            .map(|i| (((i * 31 + 13) % 229) as f32 - 114.0) * 0.005)
+            .collect();
+        let mut k4_cur = vec![0.0f32; k_cur.len()];
+        let mut v4_cur = vec![0.0f32; v_cur.len()];
+        for s in 0..q_seq {
+            for h in 0..kv_heads {
+                let src = (s * kv_heads + h) * dim;
+                let dst = (h * q_seq + s) * dim;
+                k4_cur[dst..dst + dim].copy_from_slice(&k_cur[src..src + dim]);
+                v4_cur[dst..dst + dim].copy_from_slice(&v_cur[src..src + dim]);
+            }
+        }
+
+        let mut private = node(23, KvComputePrecision::Storage);
+        private
+            .attributes
+            .insert("is_causal".into(), Attribute::Int(1));
+        private
+            .attributes
+            .insert("q_num_heads".into(), Attribute::Int(q_heads as i64));
+        private
+            .attributes
+            .insert("kv_num_heads".into(), Attribute::Int(kv_heads as i64));
+        let kernel = StorageAttentionFactory.create(&private, &[]).unwrap();
+
+        let q3 = Owned::f32(&[batch, q_seq, q_heads * dim], &q_vals);
+        let k3 = Owned::f16(&[batch, q_seq, kv_heads * dim], &k_cur);
+        let v3 = Owned::f16(&[batch, q_seq, kv_heads * dim], &v_cur);
+        let kp = Owned::f16(&[batch, kv_heads, past_seq, dim], &k_past);
+        let vp = Owned::f16(&[batch, kv_heads, past_seq, dim], &v_past);
+        let absent = TensorView::absent(DataType::Float32);
+        let total = past_seq + q_seq;
+        let mut y3 = Owned::zeros_f32(&[batch, q_seq, q_heads * dim]);
+        let mut pk3 = Owned::zeros(DataType::Float16, &[batch, kv_heads, total, dim]);
+        let mut pv3 = Owned::zeros(DataType::Float16, &[batch, kv_heads, total, dim]);
+        execute_private(
+            kernel.as_ref(),
+            &[
+                q3.view(),
+                k3.view(),
+                v3.view(),
+                absent,
+                kp.view(),
+                vp.view(),
+            ],
+            &mut [y3.view_mut(), pk3.view_mut(), pv3.view_mut()],
+        );
+
+        let q4 = Owned::f32(&[batch, q_heads, q_seq, dim], &q4_vals);
+        let k4 = Owned::f16(&[batch, kv_heads, q_seq, dim], &k4_cur);
+        let v4 = Owned::f16(&[batch, kv_heads, q_seq, dim], &v4_cur);
+        let mut y4 = Owned::zeros_f32(&[batch, q_heads, q_seq, dim]);
+        let mut pk4 = Owned::zeros(DataType::Float16, &[batch, kv_heads, total, dim]);
+        let mut pv4 = Owned::zeros(DataType::Float16, &[batch, kv_heads, total, dim]);
+        execute_private(
+            kernel.as_ref(),
+            &[
+                q4.view(),
+                k4.view(),
+                v4.view(),
+                absent,
+                kp.view(),
+                vp.view(),
+            ],
+            &mut [y4.view_mut(), pk4.view_mut(), pv4.view_mut()],
+        );
+
+        let got3 = y3.to_f32();
+        let got4 = y4.to_f32();
+        for s in 0..q_seq {
+            for h in 0..q_heads {
+                for d in 0..dim {
+                    let a = got3[(s * q_heads + h) * dim + d];
+                    let b = got4[(h * q_seq + s) * dim + d];
+                    assert!(
+                        (a - b).abs() <= 1e-5,
+                        "rank-3 vs rank-4 mismatch (q_seq={q_seq}, s={s}, h={h}, d={d}): {a} vs {b}"
+                    );
+                }
+            }
+        }
+    }
+}

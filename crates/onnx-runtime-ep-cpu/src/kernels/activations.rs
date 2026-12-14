@@ -198,7 +198,7 @@ fn silu_f64(x: f64) -> f64 {
 /// Both SIMD approximations are validated on this finite input band. Outside
 /// it, use the stable scalar formula: MLAS clamps its logistic input and the
 /// native exp(-x) reconstruction would otherwise distort negative tails.
-#[cfg(target_arch = "aarch64")]
+#[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
 const SILU_APPROX_SAFE_BOUND: f32 = 18.0;
 
 pub struct ActivationKernel {
@@ -575,9 +575,108 @@ fn silu_native_chunk(input: &[f32], output: &mut [f32]) {
     {
         silu_f32_neon::<true, false>(xs, ys);
     }
-    #[cfg(not(target_arch = "aarch64"))]
+    #[cfg(target_arch = "x86_64")]
+    {
+        if std::arch::is_x86_feature_detected!("avx512f")
+            && std::arch::is_x86_feature_detected!("fma")
+        {
+            // SAFETY: runtime verified avx512f + fma.
+            unsafe {
+                silu_f32_avx512(input, output);
+            }
+            return;
+        }
+        for (output, &input) in output.iter_mut().zip(input) {
+            *output = silu(input);
+        }
+    }
+    #[cfg(not(any(target_arch = "aarch64", target_arch = "x86_64")))]
     for (output, &input) in output.iter_mut().zip(input) {
         *output = silu(input);
+    }
+}
+
+/// AVX-512 FMA 16-wide SiLU: `x / (1 + exp(-x))` using the same Cephes-style
+/// degree-5 exp polynomial with Cody-Waite range reduction as [`silu_f32_neon`].
+///
+/// Any lane that is non-finite or has `|x| > 18` is repaired with the exact
+/// stable scalar [`silu`]. The partial tail (`len % 16 != 0`) runs through the
+/// exact same masked AVX-512 polynomial so serial and parallel chunk splits are
+/// bit-identical for every element position.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx512f,fma")]
+#[allow(clippy::excessive_precision)]
+unsafe fn silu_f32_avx512(input: &[f32], output: &mut [f32]) {
+    use std::arch::x86_64::*;
+    debug_assert_eq!(input.len(), output.len());
+    let len = input.len();
+    if len == 0 {
+        return;
+    }
+    let abs_mask = _mm512_set1_epi32(0x7fff_ffff_u32 as i32);
+    let safe_bound = _mm512_set1_ps(SILU_APPROX_SAFE_BOUND);
+    let log2ef = _mm512_set1_ps(std::f32::consts::LOG2_E);
+    let c1 = _mm512_set1_ps(0.693359375_f32);
+    let c2 = _mm512_set1_ps(-2.12194440e-4_f32);
+    let one = _mm512_set1_ps(1.0_f32);
+    let zero = _mm512_setzero_ps();
+    let p2 = _mm512_set1_ps(0.500000000_f32);
+    let p3 = _mm512_set1_ps(0.166666667_f32);
+    let p4 = _mm512_set1_ps(0.041666666_f32);
+    let p5 = _mm512_set1_ps(0.008333333_f32);
+    let bias = _mm512_set1_epi32(127);
+
+    let mut i = 0usize;
+    while i < len {
+        let rem = len - i;
+        let lane_mask: __mmask16 = if rem >= 16 {
+            0xffff
+        } else {
+            ((1u32 << rem) - 1) as __mmask16
+        };
+        let x = if rem >= 16 {
+            unsafe { _mm512_loadu_ps(input.as_ptr().add(i)) }
+        } else {
+            unsafe { _mm512_maskz_loadu_ps(lane_mask, input.as_ptr().add(i)) }
+        };
+        let abs_x = _mm512_castsi512_ps(_mm512_and_si512(_mm512_castps_si512(x), abs_mask));
+        let in_band = _mm512_cmp_ps_mask::<_CMP_LE_OQ>(abs_x, safe_bound);
+        let repair_mask = lane_mask & !in_band;
+
+        // Clamp out-of-band inputs to 0 before polynomial evaluation so `cvtps_epi32`
+        // and exponent shifts never overflow on Inf/NaN/large values; those lanes are
+        // overwritten by exact scalar `silu` immediately below.
+        let safe_x = _mm512_mask_blend_ps(in_band, zero, x);
+        let neg_x = _mm512_sub_ps(zero, safe_x);
+        let n_f = _mm512_roundscale_ps::<_MM_FROUND_TO_NEAREST_INT>(_mm512_mul_ps(neg_x, log2ef));
+        let r = _mm512_fnmadd_ps(n_f, c2, _mm512_fnmadd_ps(n_f, c1, neg_x));
+        let mut poly = _mm512_fmadd_ps(r, p5, p4);
+        poly = _mm512_fmadd_ps(r, poly, p3);
+        poly = _mm512_fmadd_ps(r, poly, p2);
+        poly = _mm512_fmadd_ps(r, poly, one);
+        poly = _mm512_fmadd_ps(r, poly, one);
+        let exp2n = _mm512_castsi512_ps(_mm512_slli_epi32::<23>(_mm512_add_epi32(
+            _mm512_cvtps_epi32(n_f),
+            bias,
+        )));
+        let exp_neg_x = _mm512_mul_ps(poly, exp2n);
+        let y = _mm512_div_ps(safe_x, _mm512_add_ps(one, exp_neg_x));
+
+        if rem >= 16 {
+            unsafe { _mm512_storeu_ps(output.as_mut_ptr().add(i), y) };
+        } else {
+            unsafe { _mm512_mask_storeu_ps(output.as_mut_ptr().add(i), lane_mask, y) };
+        }
+
+        if repair_mask != 0 {
+            let mut m = repair_mask;
+            while m != 0 {
+                let lane = m.trailing_zeros() as usize;
+                output[i + lane] = silu(input[i + lane]);
+                m &= m - 1;
+            }
+        }
+        i += 16;
     }
 }
 
@@ -1528,7 +1627,7 @@ mod native_silu_contract {
     #[test]
     fn native_silu_preserves_tails_special_values_and_lane_positions() {
         // Rotation puts every boundary in every SIMD lane and scalar tail.
-        for n in [0, 1, 3, 4, 7, 8, 17, 8191, 8192, 8193] {
+        for n in [0, 1, 3, 4, 7, 8, 15, 16, 17, 31, 8191, 8192, 8193] {
             for rotation in 0..4 {
                 let mut input = values(n + rotation);
                 input.drain(..rotation);

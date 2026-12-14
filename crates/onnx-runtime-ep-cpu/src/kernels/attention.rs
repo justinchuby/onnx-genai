@@ -54,7 +54,8 @@ use onnx_runtime_ir::{DataType, Node};
 use super::check_arity;
 use super::sdpa::{
     AttnBias, NoBias, NoMask, QkCapture, QkCaptureStage, ScaleMode, SdpaConfig, SdpaTensors,
-    StoragePlan, StorageTensors, sdpa_f32, sdpa_f32_windowed, sdpa_storage,
+    StoragePlan, StorageTensors, can_use_f16_gqa_outer_avx512, sdpa_f32, sdpa_f32_windowed,
+    sdpa_storage,
 };
 use crate::dtype::{to_dense_f32_widen, write_dense_f32_narrow};
 
@@ -349,16 +350,21 @@ impl<'a> AttentionKv<'a> {
 
 struct QView<'a> {
     data: std::borrow::Cow<'a, [f32]>,
+    /// True when `data` is still in rank-3 BSHD `[batch, seq, heads, dim]`
+    /// layout (only possible for rank-3 inputs with `seq > 1`).
+    bshd: bool,
     batch: usize,
     heads: usize,
     seq: usize,
     dim: usize,
 }
 
-/// Zero-copy borrowed (for contiguous rank-4 Host Float32) or dense transposed
-/// `[batch, heads, seq, dim]` view for Q, avoiding 4 MB per-layer heap
-/// allocations on prefill.
-fn q_to_bhsd<'a>(view: &'a TensorView<'_>, num_heads: Option<usize>) -> Result<QView<'a>> {
+/// Zero-copy borrowed (for contiguous rank-4 or rank-3 Host Float32) view for Q.
+/// For rank-3 `seq == 1`, `[batch, 1, heads * dim]` is already layout-identical
+/// to `[batch, heads, 1, dim]`; for rank-3 `seq > 1`, `bshd` is set to `true`
+/// so callers that natively consume BSHD avoid a 4 MB per-layer allocation and
+/// transpose, while BHSD-only callers transpose lazily via [`transpose_bshd_to_bhsd`].
+fn q_to_view<'a>(view: &'a TensorView<'_>, num_heads: Option<usize>) -> Result<QView<'a>> {
     let shape = view.shape;
     match shape.len() {
         4 => {
@@ -366,6 +372,7 @@ fn q_to_bhsd<'a>(view: &'a TensorView<'_>, num_heads: Option<usize>) -> Result<Q
             let data = to_dense_f32_widen("Attention", view)?;
             Ok(QView {
                 data,
+                bshd: false,
                 batch,
                 heads,
                 seq,
@@ -390,20 +397,10 @@ fn q_to_bhsd<'a>(view: &'a TensorView<'_>, num_heads: Option<usize>) -> Result<Q
                 )));
             }
             let dim = hidden / heads;
-            let src = to_dense_f32_widen("Attention", view)?;
-            let mut data = vec![0.0f32; batch * heads * seq * dim];
-            for b in 0..batch {
-                for s in 0..seq {
-                    let src_row = (b * seq + s) * heads * dim;
-                    for h in 0..heads {
-                        let dst_off = ((b * heads + h) * seq + s) * dim;
-                        data[dst_off..dst_off + dim]
-                            .copy_from_slice(&src[src_row + h * dim..src_row + (h + 1) * dim]);
-                    }
-                }
-            }
+            let data = to_dense_f32_widen("Attention", view)?;
             Ok(QView {
-                data: std::borrow::Cow::Owned(data),
+                data,
+                bshd: seq > 1 && heads > 1,
                 batch,
                 heads,
                 seq,
@@ -414,6 +411,27 @@ fn q_to_bhsd<'a>(view: &'a TensorView<'_>, num_heads: Option<usize>) -> Result<Q
             "Attention: Q must be rank 3 or 4, got rank {other}"
         ))),
     }
+}
+
+fn transpose_bshd_to_bhsd(
+    src: &[f32],
+    batch: usize,
+    heads: usize,
+    seq: usize,
+    dim: usize,
+) -> Vec<f32> {
+    let mut data = vec![0.0f32; batch * heads * seq * dim];
+    for b in 0..batch {
+        for s in 0..seq {
+            let src_row = (b * seq + s) * heads * dim;
+            for h in 0..heads {
+                let dst_off = ((b * heads + h) * seq + s) * dim;
+                data[dst_off..dst_off + dim]
+                    .copy_from_slice(&src[src_row + h * dim..src_row + (h + 1) * dim]);
+            }
+        }
+    }
+    data
 }
 
 /// Materialize a Q/K/V input into a dense `[batch, heads, seq, dim]` f32 buffer.
@@ -741,12 +759,13 @@ impl AttentionKernel {
             self.kv_num_heads.is_some(),
         )?;
         let QView {
-            data: q_data,
+            data: mut q_data,
+            bshd: mut q_is_bshd,
             batch: q_batch,
             heads: q_heads,
             seq: q_seq,
             dim: head_size,
-        } = q_to_bhsd(&inputs[0], self.q_num_heads)?;
+        } = q_to_view(&inputs[0], self.q_num_heads)?;
 
         // Optional past KV cache (inputs 4 and 5). They must be used together.
         // Presence is decided by input-slot binding (a null "absent" view for an
@@ -1038,8 +1057,22 @@ impl AttentionKernel {
             causal_fill: f32::NEG_INFINITY,
         };
         let y_len = batch * q_heads * q_seq * v_head_size;
+        let want_qk = outputs.len() >= 4;
+        let storage_native_bshd = matches!(
+            &operands,
+            AttentionKv::Storage { key, value, compute }
+                if can_use_f16_gqa_outer_avx512(q_seq, q_heads, key, value, *compute, want_qk)
+        );
+        if q_is_bshd && !storage_native_bshd {
+            q_data = std::borrow::Cow::Owned(transpose_bshd_to_bhsd(
+                &q_data, batch, q_heads, q_seq, head_size,
+            ));
+            q_is_bshd = false;
+        }
         outputs[0].validate()?;
-        let direct_rank4_out = q_rank == 4
+        let direct_layout_ok =
+            q_rank == 4 || (q_rank == 3 && (q_seq == 1 || q_heads == 1 || storage_native_bshd));
+        let direct_out = direct_layout_ok
             && outputs[0].dtype == DataType::Float32
             && outputs[0].is_contiguous()
             && outputs[0].device.is_host_accessible()
@@ -1087,7 +1120,8 @@ impl AttentionKernel {
                     q_data.len().saturating_mul(size_of::<f32>()),
                 ) && inputs.iter().skip(1).all(input_disjoint)
             };
-        let mut y_owned = if direct_rank4_out {
+        let y_is_bshd = direct_out && q_rank == 3 && q_seq > 1 && q_heads > 1;
+        let mut y_owned = if direct_out {
             Vec::new()
         } else {
             vec![0.0f32; y_len]
@@ -1096,7 +1130,6 @@ impl AttentionKernel {
         // `qk_matmul_output_mode` has the same meaning across opsets 23–26: 0 =
         // raw (scaled) QK, 1 = after softcap (before mask), 2 = after
         // mask+softcap, 3 = post-softmax probabilities.
-        let want_qk = outputs.len() >= 4;
         let mut qk_out = if want_qk {
             vec![0.0f32; batch * q_heads * q_seq * total_seq]
         } else {
@@ -1116,9 +1149,9 @@ impl AttentionKernel {
         });
 
         {
-            let y: &mut [f32] = if direct_rank4_out {
+            let y: &mut [f32] = if direct_out {
                 // SAFETY: validated aligned, contiguous, Host Float32 output buffer
-                // disjoint from `q_data`.
+                // disjoint from `q_data` and all inputs.
                 unsafe { std::slice::from_raw_parts_mut(outputs[0].data_ptr_mut::<f32>(), y_len) }
             } else {
                 &mut y_owned
@@ -1150,6 +1183,8 @@ impl AttentionKernel {
                 } => {
                     let tensors = StorageTensors {
                         q: &q_data,
+                        q_bshd: q_is_bshd,
+                        y_bshd: y_is_bshd,
                         num_heads: q_heads,
                         q_seq,
                         k: key,
@@ -1169,7 +1204,7 @@ impl AttentionKernel {
         }
 
         // Write Y, reshaping back to the rank of Q.
-        if direct_rank4_out {
+        if direct_out {
             // Already written directly into `outputs[0]`.
         } else if q_rank == 3 {
             // (batch, q_heads, q_seq, v_head_size) → (batch, q_seq, q_heads·v)

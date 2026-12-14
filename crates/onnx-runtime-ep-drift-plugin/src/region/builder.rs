@@ -45,6 +45,10 @@ impl Api {
         self.table().shader.is_some()
     }
 
+    pub(crate) fn primitive(&self) -> &drift::Api {
+        &self.primitive
+    }
+
     fn table(&self) -> &ffi::NxrtDriftApiV5 {
         self.primitive.table()
     }

@@ -2060,9 +2060,18 @@ impl WorkflowRuntime {
                         onnx_genai_metadata::WorkflowStoragePolicy::Reusable => resource_governor.cpu_memory_resources(retention),
                     }
                 },
-                // Composite pipeline planning ownership is a separate profile;
-                // preserve its existing behavior until pre-admission is wired.
-                None,
+                // Admit mapped external weight sources when the selected plugin
+                // declares Host mapped-weight resources so multi-component
+                // packages share one certified mmap per shard and import weights
+                // persistently onto the accelerator.
+                matches!(
+                    device,
+                    crate::native_decode::NativeDecodeDevice::Plugin {
+                        plugin_host_resources: Some(_),
+                        ..
+                    }
+                )
+                .then(|| resource_governor.mapping_admission()),
                 &config.onnx_load_limits,
             )?;
             components.bind_semantic_payload_scope(session_allocation_scope.clone())?;

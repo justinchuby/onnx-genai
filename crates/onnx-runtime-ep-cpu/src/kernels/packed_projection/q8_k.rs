@@ -2147,9 +2147,10 @@ fn prepare_activations<'a>(
                 }
             }
         };
-        if let Some(spmd) = crate::decode_spmd::pools() {
-            let tasks = spmd.worker_cpus().len().max(1).min(rows);
-            spmd.dispatch_index_tasks(tasks, &|task| {
+        if crate::kernels::decoded_projection::in_explicit_rayon_pool() {
+            use rayon::prelude::*;
+            let tasks = rayon::current_num_threads().max(1).min(rows);
+            (0..tasks).into_par_iter().for_each(|task| {
                 let start = task * rows / tasks;
                 let end = (task + 1) * rows / tasks;
                 if start < end {

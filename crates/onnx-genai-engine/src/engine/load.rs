@@ -2176,10 +2176,10 @@ impl Engine {
         // length. The flat ORT pipeline has read this metadata since chunked
         // prefill was introduced; the native backend ignored it, so a model that
         // declared a chunk size got it honored on one backend only.
-        // On Native CPU without an explicit metadata chunk size, default to 512
+        // On Native CPU without an explicit metadata chunk size, default to 1024
         // tokens (overridable via `ONNX_GENAI_CPU_PREFILL_CHUNK_SIZE`, `0` disables)
-        // so long-context prompts keep intermediate activations L3-resident and
-        // bound peak RSS instead of allocating monolithic multi-thousand-token scratch.
+        // so long-context prompts keep intermediate activations bounded while
+        // amortizing weight-streaming and per-chunk overhead.
         let metadata_chunk = metadata
             .model
             .as_ref()
@@ -2194,7 +2194,7 @@ impl Engine {
             {
                 match std::env::var("ONNX_GENAI_CPU_PREFILL_CHUNK_SIZE") {
                     Ok(raw) => raw.trim().parse::<usize>().ok().filter(|&n| n > 0),
-                    Err(_) => Some(512),
+                    Err(_) => Some(1024),
                 }
             }
             None => None,
