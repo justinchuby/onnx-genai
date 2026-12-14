@@ -179,8 +179,7 @@ impl TopK {
             && h == 1
             && w <= 16
             && eff_channels >= 4096
-            && requested >= 64
-            && requested <= 1024
+            && (64..=1024).contains(&requested)
             && k % 4 == 0
             && constant_tail_start.is_none_or(|start| start >= 64)
             && builder.supports_x_workgroup(SORT_THREADS)?
@@ -1327,7 +1326,7 @@ fn workgroup_tree_topk_sources(
     let (_, stage_final) =
         workgroup_split_topk_sources(largest, k, channels, slot_k, mid_splits, threads);
     let buf_slots = slot_k * 2;
-    let per_mid = (splits + mid_splits - 1) / mid_splits;
+    let per_mid = splits.div_ceil(mid_splits);
     let stage_mid = format!(
         r#"
 MAIN_FUNCTION($0) {{
