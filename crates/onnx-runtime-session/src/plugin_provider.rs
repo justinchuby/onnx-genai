@@ -1347,9 +1347,10 @@ fn is_plugin_fused(node: &Node) -> bool {
 #[cfg(test)]
 mod domain_tests {
     use super::*;
+    use crate::HostPluginPlacement;
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
     use crate::{
-        HostPluginPlacement, PluginDeviceEnumeration, PluginDeviceFactory, PluginDeviceGeometry,
-        StrictDevicePluginSpec,
+        PluginDeviceEnumeration, PluginDeviceFactory, PluginDeviceGeometry, StrictDevicePluginSpec,
     };
     use onnx_runtime_ep_api::{EpId, SubgraphClaim};
     use onnx_runtime_ir::{DataType, ValueId, static_shape};

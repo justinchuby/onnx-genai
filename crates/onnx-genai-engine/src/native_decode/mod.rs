@@ -2832,14 +2832,16 @@ impl NativeDecodeSession {
             self.fixed_attention_context,
             token_ids.len(),
         )
-        .filter(|_| {
-            !matches!(purpose, cpu::NativeCpuForwardPurpose::Generation) && chunkable_step_inputs
-        }) else {
+        .filter(|_| chunkable_step_inputs) else {
             return self.decode_forward(token_ids, past_len, step_inputs, purpose);
         };
-        // Only the final chunk's logits continue the prompt; earlier chunks
-        // populate KV/state only, so select single-row logits when the graph
-        // declares `logits_indices` to skip discarded vocabulary projections.
+        // `Generation` callers (including `decode_verify`) consume every row
+        // of the returned `LogitsBatch`, so keep `Generation` on every chunk
+        // and concatenate all chunk rows. `NextToken`/`HistoricalReplay` only
+        // consume the final chunk's logits, so earlier chunks use `NextToken`
+        // (single-row `logits_indices` when declared) to skip discarded heads.
+        let keep_all_rows = matches!(purpose, cpu::NativeCpuForwardPurpose::Generation);
+        let mut collected_rows = Vec::new();
         let mut logits = LogitsBatch::empty();
         let mut offset = 0usize;
         for slice in token_ids.chunks(chunk) {
@@ -2851,17 +2853,27 @@ impl NativeDecodeSession {
                 &tensor::host_tensors_for_session(&self.session)?,
             )?;
             let is_last_chunk = offset + slice.len() >= token_ids.len();
-            let chunk_purpose = if is_last_chunk
+            let chunk_purpose = if keep_all_rows
+                || is_last_chunk
                 || matches!(purpose, cpu::NativeCpuForwardPurpose::HistoricalReplay(_))
             {
                 purpose
             } else {
                 cpu::NativeCpuForwardPurpose::NextToken
             };
-            logits = self.decode_forward(slice, past_len, &sliced, chunk_purpose)?;
+            let chunk_logits = self.decode_forward(slice, past_len, &sliced, chunk_purpose)?;
+            if keep_all_rows {
+                collected_rows.extend(chunk_logits);
+            } else {
+                logits = chunk_logits;
+            }
             offset += slice.len();
         }
-        Ok(logits)
+        Ok(if keep_all_rows {
+            LogitsBatch::from_rows(collected_rows)
+        } else {
+            logits
+        })
     }
 
     fn check_fixed_attention_context(&self, past_len: usize, rows: usize) -> anyhow::Result<()> {

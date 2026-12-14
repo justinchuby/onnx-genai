@@ -18,8 +18,8 @@ pub(super) fn concrete_rejection(shapes: &[Vec<usize>]) -> Option<String> {
 }
 
 fn rank_rejection(x: Option<usize>, w: Option<usize>) -> Option<String> {
-    if x.is_some_and(|rank| !matches!(rank, 3 | 4 | 5))
-        || w.is_some_and(|rank| !matches!(rank, 3 | 4 | 5))
+    if x.is_some_and(|rank| !matches!(rank, 3..=5))
+        || w.is_some_and(|rank| !matches!(rank, 3..=5))
         || matches!((x, w), (Some(x), Some(w)) if x != w)
     {
         let rank = |value: Option<usize>| {
