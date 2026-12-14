@@ -49,7 +49,6 @@ mod model_hub;
 mod model_management;
 mod models_config;
 mod mp4_mux;
-pub mod multimodal;
 mod ping;
 pub use ping::SsePingInterval;
 mod realtime;
@@ -79,7 +78,7 @@ mod world_model;
 
 pub use auth::ApiKeys;
 pub use models_config::{ModelSpec, ModelsConfig, from_models_dir};
-pub use multimodal::MultimodalSpecs;
+pub use onnx_genai_engine::multimodal::MultimodalSpecs;
 pub use realtime::RealtimeLimits;
 pub use registry::EvictionPolicy;
 pub use state::{

@@ -13,7 +13,7 @@
 //!
 //! `generate` accepts image and audio input on any package whose
 //! metadata declares the corresponding contract, reusing the same preprocessing
-//! and placeholder-expansion path as the server (`onnx_genai_server::multimodal`)
+//! and placeholder-expansion path as the server (`onnx_genai_engine::multimodal`)
 //! so both front ends behave identically.
 //!
 //! This crate is built two ways:

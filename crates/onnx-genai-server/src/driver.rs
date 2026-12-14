@@ -21,7 +21,6 @@ use tokio::sync::{OwnedSemaphorePermit, Semaphore, mpsc, oneshot};
 use crate::image_generation::{ImageExecutionRequest, ProducedImage};
 use crate::lease::{ModelKey, ModelSessionPlacement, SessionLeaseGuard};
 use crate::metrics::GenerationMetrics;
-use crate::multimodal::MultimodalInput;
 use crate::worker::ModelInstanceId;
 use crate::worker::{
     SessionCloseAccounting, SessionPlacement, SessionPlacementReservation, WorkerHandle, WorkerId,
@@ -29,6 +28,7 @@ use crate::worker::{
 };
 use crate::worker_backing::WorkerBacking;
 use crate::world_model::{ProducedTensor, ProducedWorldOutput, WorldExecutionRequest};
+use onnx_genai_engine::multimodal::MultimodalInput;
 
 /// The wire request's publication mode, carried independently of callbacks.
 /// A token callback is also used to collect buffered results and cannot select
@@ -5657,7 +5657,10 @@ mod admission_tests {
         )
         .unwrap()
         .unwrap();
-        let spec = crate::multimodal::build(&directory).unwrap().audio.unwrap();
+        let spec = onnx_genai_engine::multimodal::build(&directory)
+            .unwrap()
+            .audio
+            .unwrap();
         let make_input = || {
             MultimodalInput::from_samples(
                 &spec,

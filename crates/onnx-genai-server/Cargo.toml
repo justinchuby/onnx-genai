@@ -72,7 +72,6 @@ onnx-model-package = { workspace = true }
 # binding version from this inter-crate dependency.
 onnx-genai-ort = { path = "../onnx-genai-ort", version = "=0.1.0-dev.6", default-features = false }
 onnx-runtime-cuda-memory = { workspace = true, optional = true, default-features = false }
-onnx-runtime-memory-governor = { workspace = true }
 onnx-genai-preprocess = { workspace = true }
 tokio = { workspace = true }
 axum = { workspace = true, features = ["multipart"] }
@@ -109,6 +108,7 @@ half = { workspace = true }
 upstream-tokenizers = { package = "tokenizers", version = "=0.23.2", default-features = false, features = ["fancy-regex"] }
 prost = { workspace = true }
 onnx-genai-engine = { path = "../onnx-genai-engine", version = "=0.1.0-dev.6", default-features = false, features = ["test-output-staging", "workflow-test-support"] }
+onnx-runtime-memory-governor = { workspace = true }
 onnx-runtime-virtual-memory = { workspace = true }
 tower = { workspace = true }
 

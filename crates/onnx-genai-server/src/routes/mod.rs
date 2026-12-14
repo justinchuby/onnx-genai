@@ -18,6 +18,7 @@ use onnx_genai_engine::{
 };
 use onnx_genai_engine::{
     FinishReason, GenerateOptions, GeneratePrompt, GenerateRequest, GenerateResult,
+    multimodal::MultimodalInput,
 };
 use onnx_genai_metadata::GenerationDefaults;
 use onnx_genai_model_io::{ChatMessage as TemplateChatMessage, ChatTemplate, Tokenizer};
@@ -30,7 +31,6 @@ use crate::{
         DriverEvent, DriverFailure, DriverFailureKind, DriverGeneration, GenerateSubmitError,
     },
     lease::{ModelSessionPlacement, SessionLeaseGuard},
-    multimodal::MultimodalInput,
     registry::{ModelHandle, ModelRegistry},
     session::{SessionCloseError, SessionRegistry, SessionRegistryError},
     sse::{

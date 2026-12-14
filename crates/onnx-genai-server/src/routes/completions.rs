@@ -792,7 +792,7 @@ async fn prepare_chat_input(
     .map_err(|error| ApiError::invalid_request(error.to_string()))?;
     let image_urls = request.image_urls();
     let input_audio = request.input_audio();
-    crate::multimodal::admit_attachments(
+    onnx_genai_engine::multimodal::admit_attachments(
         handle.multimodal.as_ref(),
         &format!("model '{}'", handle.id),
         image_urls.len(),
@@ -862,11 +862,11 @@ async fn prepare_chat_input(
             .ok_or_else(|| {
                 ApiError::invalid_request("image-expanded prompt position count overflow")
             })?;
-        let maximum =
-            crate::multimodal::expansion_token_budget(handle.model_max_context, media_reservation)
-                .map_err(|e| {
-                    ApiError::invalid_request(format!("image context admission: {e:#}"))
-                })?;
+        let maximum = onnx_genai_engine::multimodal::expansion_token_budget(
+            handle.model_max_context,
+            media_reservation,
+        )
+        .map_err(|e| ApiError::invalid_request(format!("image context admission: {e:#}")))?;
         if positions > maximum {
             return Err(ApiError::invalid_request(format!(
                 "structured image prompt executes {positions} positions, above its {maximum}-position prompt budget; shorten the text or output budget"
@@ -1832,14 +1832,14 @@ async fn preprocess_chat_audio(
 
 async fn preprocess_chat_images(
     image_urls: &[String],
-    spec: &crate::multimodal::VisionInputSpec,
+    spec: &onnx_genai_engine::multimodal::VisionInputSpec,
     prepared: &mut PreparedGenerateRequest,
     model_max_context: Option<usize>,
     max_tokens: usize,
     insertion: Option<usize>,
 ) -> Result<MultimodalInput, ApiError> {
     let max_prompt_tokens =
-        crate::multimodal::expansion_token_budget(model_max_context, max_tokens)
+        onnx_genai_engine::multimodal::expansion_token_budget(model_max_context, max_tokens)
             .map_err(|err| ApiError::invalid_request(format!("{err:#}")))?;
     let images = crate::media_input::fetch_images(image_urls)
         .await
@@ -4102,9 +4102,12 @@ mod prompt_rendering_tests {
             .expect("audio features must not disguise the decoder as an uncontracted composite");
         let abi = onnx_genai_metadata::decoder_abi(&directory.spec.workflow, decoder).unwrap();
         assert_eq!(abi.audio_features_input.as_deref(), Some("audio_features"));
-        let setup = crate::multimodal::load(&root, &onnx_runtime_loader::OnnxLoadLimits::default())
-            .unwrap()
-            .expect("single-decoder topology must retain declared audio input setup");
+        let setup = onnx_genai_engine::multimodal::load(
+            &root,
+            &onnx_runtime_loader::OnnxLoadLimits::default(),
+        )
+        .unwrap()
+        .expect("single-decoder topology must retain declared audio input setup");
         let spec = setup.multimodal.audio.unwrap();
         assert_eq!(spec.endpoint, "request.audio_features");
         assert_eq!(spec.feature_shape(), Some([1, 7, 4]));
@@ -4117,7 +4120,8 @@ mod prompt_rendering_tests {
                 .map(|i| amplitude * (i as f32 * 0.23).sin())
                 .collect();
             let wav = onnx_genai_preprocess::audio::encode_wav_f32(&samples, 16000, 1).unwrap();
-            let features = crate::audio_input::preprocess_audio(&wav, &spec, limits).unwrap();
+            let features =
+                onnx_genai_engine::multimodal::preprocess_audio(&wav, &spec, limits).unwrap();
             assert_eq!(features.endpoint, spec.endpoint);
             assert_eq!(features.shape, [1, 7, 4]);
             assert_eq!(features.data.len(), 28);
