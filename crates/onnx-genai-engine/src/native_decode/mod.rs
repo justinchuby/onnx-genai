@@ -1542,15 +1542,18 @@ impl NativeDecodeSession {
         if let Some(checkpoint) = self.capture_cuda_turn_checkpoint()? {
             return Ok(checkpoint);
         }
-        if self.cpu_kv.is_some() {
-            bail!(
-                "recurrent-state snapshot is unsupported alongside the dense cpu-kv path; \
-                 recurrent decoders keep their loop-carried state in the host past map"
-            );
-        }
         let mut snapshot_names = self.recurrent_past_names();
         if !self.compressed_state.is_empty() {
             snapshot_names.extend(self.compressed_state.state_past_names().cloned());
+        }
+        if let Some(cpu_kv) = &self.cpu_kv {
+            for name in &snapshot_names {
+                if cpu_kv.contains_past(name) {
+                    bail!(
+                        "recurrent-state snapshot cannot capture state '{name}' because it is bound inside the in-place cpu-kv cache; keep recurrent state in the host past map"
+                    );
+                }
+            }
         }
         let mut host = PendingPastMap::new(
             self.semantic_payload_scope.as_ref(),
@@ -2829,11 +2832,14 @@ impl NativeDecodeSession {
             self.fixed_attention_context,
             token_ids.len(),
         )
-        .filter(|_| chunkable_step_inputs) else {
+        .filter(|_| {
+            !matches!(purpose, cpu::NativeCpuForwardPurpose::Generation) && chunkable_step_inputs
+        }) else {
             return self.decode_forward(token_ids, past_len, step_inputs, purpose);
         };
-        // Only the final chunk's logits continue the prompt; the earlier
-        // forwards exist to populate KV.
+        // Only the final chunk's logits continue the prompt; earlier chunks
+        // populate KV/state only, so select single-row logits when the graph
+        // declares `logits_indices` to skip discarded vocabulary projections.
         let mut logits = LogitsBatch::empty();
         let mut offset = 0usize;
         for slice in token_ids.chunks(chunk) {
@@ -2844,7 +2850,15 @@ impl NativeDecodeSession {
                 slice.len(),
                 &tensor::host_tensors_for_session(&self.session)?,
             )?;
-            logits = self.decode_forward(slice, past_len, &sliced, purpose)?;
+            let is_last_chunk = offset + slice.len() >= token_ids.len();
+            let chunk_purpose = if is_last_chunk
+                || matches!(purpose, cpu::NativeCpuForwardPurpose::HistoricalReplay(_))
+            {
+                purpose
+            } else {
+                cpu::NativeCpuForwardPurpose::NextToken
+            };
+            logits = self.decode_forward(slice, past_len, &sliced, chunk_purpose)?;
             offset += slice.len();
         }
         Ok(logits)
