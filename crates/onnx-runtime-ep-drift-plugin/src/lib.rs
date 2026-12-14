@@ -1002,6 +1002,7 @@ impl ExecutionProvider for DriftProvider {
             .filter(|node| {
                 region::is_region(node)
                     || region::is_cast_view(node)
+                    || elementwise::claims_sigmoid_mul(node, graph)
                     || causal_conv::claims_dilated(node, graph)
                     || nonzero::claims(node, graph, graph.effective_opset(node).unwrap_or(0))
                     || elementary_contrib::Spec::claim(
@@ -1106,6 +1107,12 @@ impl ExecutionProvider for DriftProvider {
         }
         if let Some(format) = image_decoder::claim(request.node, request.graph, opset) {
             return Ok(Box::new(format));
+        }
+        if let Some(slot) = elementwise::sigmoid_mul_slot(request.node, opset) {
+            return Ok(elementwise::prepare_sigmoid_mul(
+                Arc::clone(&self.backend),
+                slot,
+            ));
         }
         if region::is_cast_view(request.node) {
             let [Some(input)] = request.node.inputs.as_slice() else {
@@ -1878,11 +1885,6 @@ impl ExecutionProvider for DriftProvider {
                 layer_normalization::supports_rms_fp32(node, opset, shapes, dtypes),
                 "ML Drift FP32 RMSNormalization needs a valid axis and scale broadcast",
             ))
-        } else if elementwise::sigmoid_mul_slot(node, opset).is_some() {
-            Some((
-                elementwise::supports(2, shapes, dtypes),
-                "ML Drift SigmoidMul needs broadcastable FP32 inputs",
-            ))
         } else if elementwise::swish_alpha(node, opset).is_some() {
             Some((
                 elementwise::supports(1, shapes, dtypes),
@@ -2645,12 +2647,6 @@ impl ExecutionProvider for DriftProvider {
                     })?
                     .compile(&backend)
             }));
-        }
-        if let Some(slot) = elementwise::sigmoid_mul_slot(node, opset) {
-            return Ok(elementwise::prepare_sigmoid_mul(
-                Arc::clone(&self.backend),
-                slot,
-            ));
         }
         if let Some(alpha) = elementwise::swish_alpha(node, opset) {
             return Ok(elementwise::prepare_swish(Arc::clone(&self.backend), alpha));

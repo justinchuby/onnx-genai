@@ -72,7 +72,7 @@ MAIN_FUNCTION($0) {
       sum[column_lane] += x.x * weight.x;
       if (k + 1 < inner) sum[column_lane] += x.y * weight.y;
       if (k + 2 < inner) sum[column_lane] += x.z * weight.z;
-      if (k + 3 < inner) sum[out] += x.w * weight.w;
+      if (k + 3 < inner) sum[column_lane] += x.w * weight.w;
     }
   }
   sum.x = ucl::SubGroupReduceAdd(sum.x);
