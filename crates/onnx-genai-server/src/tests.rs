@@ -19,11 +19,15 @@ mod speech_multipart {
 }
 
 use crate::{
-    AppState, ChatCompletionRequest, CompletionRequest, EmbeddingEncodingFormat, EmbeddingInput,
-    EmbeddingRequest, EmbeddingResponse, EmbeddingUsage, EmbeddingVector, ParallelWorkerCount,
-    ServerConfig, app, build_generate_request,
+    AppState, ParallelWorkerCount, ServerConfig,
+    api::{
+        ChatCompletionRequest, CompletionRequest, EmbeddingEncodingFormat, EmbeddingInput,
+        EmbeddingRequest, EmbeddingResponse, EmbeddingUsage, EmbeddingVector,
+    },
+    app,
     driver::{DriverCommand, EngineDriver},
     models_config::ModelSpec,
+    request_builder::build_generate_request,
     routes::{CompletionGeneration, collect_generation_result, prepare_completion},
     sse::StopBoundaryBuffer,
     sse::{content_chunk, done_chunk, tool_call_delta_chunks},
@@ -34,7 +38,7 @@ use axum::{
     http::{Request, StatusCode, header},
 };
 #[cfg(feature = "native-backend")]
-use onnx_genai::engine::EngineDecodeBackend;
+use onnx_genai::advanced::engine::EngineDecodeBackend;
 use onnx_genai::{Engine, EngineConfig};
 use serde_json::{Value, json};
 use std::{collections::BTreeMap, io::Cursor, path::PathBuf, sync::Arc, time::Duration};
@@ -2414,7 +2418,7 @@ fn embedding_response_serializes_float_and_base64_vectors() {
 
     let float = EmbeddingResponse {
         object: "list",
-        data: vec![crate::EmbeddingData {
+        data: vec![crate::api::EmbeddingData {
             object: "embedding",
             embedding: EmbeddingVector::from_floats(
                 vec![1.0, -2.0],
@@ -8714,7 +8718,7 @@ grammar=root ::= "\"hello\""
         #[derive(Parser)]
         struct StartupCli {
             #[command(flatten)]
-            serve: crate::ServeArgs,
+            serve: crate::cli_support::ServeArgs,
         }
         let scratch = startup_constraint_fixture();
         let grammar = scratch.path().join("bad-default.lark");
@@ -9077,7 +9081,7 @@ grammar=root ::= "\"hello\""
         let request: ChatCompletionRequest =
             serde_json::from_value(json!({"messages": [{"role": "user", "content": "hello"}]}))
                 .unwrap();
-        let expected = crate::build_prompt(&request).unwrap();
+        let expected = crate::request_builder::build_prompt(&request).unwrap();
         assert_eq!(result["prompt"], expected);
         let (status, error) = call(router, "POST", "/apply-template", json!({
             "messages": [{"role": "user", "content": "hello"}], "chat_template_kwargs": {"messages": []}
@@ -9223,7 +9227,7 @@ grammar=root ::= "\"hello\""
         assert!(
             matches!(generated.prompt,onnx_genai::GeneratePrompt::Text(ref text) if text=="<|assistant|>\nworld")
         );
-        request.continue_final_message = crate::ChatContinuation::Reasoning;
+        request.continue_final_message = crate::api::ChatContinuation::Reasoning;
         request.messages.last_mut().unwrap().reasoning_content = Some("unfinished".into());
         assert!(
             build_generate_request(&request, &fixture_tokenizer())
@@ -17489,8 +17493,8 @@ async fn native_shutdown_withdraws_the_entire_pool_before_draining_and_joining_r
         native_device: Some(onnx_genai_engine::NativeDecodeDevice::Cpu),
         ..Default::default()
     };
-    engine_config.native_stream_test_gate = Some(onnx_genai_engine::NativeStreamTestGate::new(
-        move |count, _| {
+    engine_config.set_native_stream_test_gate(Some(
+        onnx_genai_engine::test_support::NativeStreamTestGate::new(move |count, _| {
             assert!(count > 0);
             let (lock, wake) = &*callback;
             let mut state = lock.lock().unwrap();
@@ -17502,7 +17506,7 @@ async fn native_shutdown_withdraws_the_entire_pool_before_draining_and_joining_r
                 .wait_timeout_while(state, Duration::from_secs(20), |state| !state.release)
                 .unwrap();
             state.expired |= timed.timed_out() && !state.release;
-        },
+        }),
     ));
     let state = AppState::load_with_config(
         package.path(),

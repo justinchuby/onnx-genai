@@ -3242,8 +3242,8 @@ mod detached_exit_tests {
             native_device: Some(onnx_genai_engine::NativeDecodeDevice::Cpu),
             ..Default::default()
         };
-        engine_config.native_stream_test_gate =
-            Some(onnx_genai_engine::NativeStreamTestGate::new(move |_, _| {
+        engine_config.set_native_stream_test_gate(Some(
+            onnx_genai_engine::test_support::NativeStreamTestGate::new(move |_, _| {
                 if let Some(sender) = reached.lock().unwrap().take() {
                     let _ = sender.send(());
                 }
@@ -3259,7 +3259,8 @@ mod detached_exit_tests {
                     *open && !timeout.timed_out(),
                     "actual Native stream release timed out"
                 );
-            }));
+            }),
+        ));
         let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
             .join("../../tests/fixtures/tiny-native-engine");
         let state = crate::AppState::load_with_config(

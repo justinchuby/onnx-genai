@@ -105,6 +105,7 @@ async fn hub_download_cache_load_auto_mmproj_executes_native_image_chat_and_expl
         Vec::new(),
         crate::ServerConfig {
             model_cache_dir: Some(root.path().into()),
+            enable_model_management_endpoints: true,
             engine_config: onnx_genai_engine::EngineConfig {
                 decode_backend: onnx_genai_engine::EngineDecodeBackend::Native,
                 native_device: Some(onnx_genai_engine::NativeDecodeDevice::Cpu),
@@ -343,6 +344,7 @@ async fn hub_split_metadata_zero_missing_member_retry_loads_native_qwen4_text_bu
         Vec::new(),
         crate::ServerConfig {
             model_cache_dir: Some(root.path().into()),
+            enable_model_management_endpoints: true,
             engine_config: onnx_genai_engine::EngineConfig {
                 decode_backend: onnx_genai_engine::EngineDecodeBackend::Native,
                 native_device: Some(onnx_genai_engine::NativeDecodeDevice::Cpu),

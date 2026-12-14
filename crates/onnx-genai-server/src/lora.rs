@@ -188,7 +188,7 @@ impl LoraState {
 }
 
 pub(crate) fn apply_request(
-    request: &crate::ChatCompletionRequest,
+    request: &crate::api::ChatCompletionRequest,
     handle: &crate::registry::ModelHandle,
     options: &mut GenerateOptions,
     has_session: bool,

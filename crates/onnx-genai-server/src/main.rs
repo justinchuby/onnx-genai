@@ -1,7 +1,10 @@
 #![forbid(unsafe_code)]
 
 use clap::{CommandFactory, FromArgMatches, Parser};
-use onnx_genai_server::{ServeArgs, ServeInvocation, normalize_server_args, run_serve};
+use onnx_genai_server::{
+    cli_support::ServeArgs, cli_support::ServeInvocation, cli_support::normalize_server_args,
+    cli_support::run_serve,
+};
 
 /// Standalone entry point for the OpenAI-compatible server. The unified CLI
 /// exposes the same flags via `onnx-genai serve`; both share [`ServeArgs`] and

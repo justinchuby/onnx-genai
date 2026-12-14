@@ -19,7 +19,6 @@ use onnx_genai_engine::{
 use tokio::sync::{OwnedSemaphorePermit, Semaphore, mpsc, oneshot};
 
 use crate::image_generation::{ImageExecutionRequest, ProducedImage};
-use crate::world_model::{ProducedTensor, ProducedWorldOutput, WorldExecutionRequest};
 use crate::lease::{ModelKey, ModelSessionPlacement, SessionLeaseGuard};
 use crate::metrics::GenerationMetrics;
 use crate::multimodal::MultimodalInput;
@@ -29,6 +28,7 @@ use crate::worker::{
     WorkerPool, WorkerStartError, WorkerStatusSnapshot, WorkerTurnGuard, WorkerUnavailable,
 };
 use crate::worker_backing::WorkerBacking;
+use crate::world_model::{ProducedTensor, ProducedWorldOutput, WorldExecutionRequest};
 
 /// The wire request's publication mode, carried independently of callbacks.
 /// A token callback is also used to collect buffered results and cannot select
@@ -3869,8 +3869,10 @@ fn handle_driver_command(
                 let video_name = request.video_output_name.clone();
                 let audio_name = request.audio_output_name.clone();
                 let action_name = request.action_output_name.clone();
-                let outputs = engine
-                    .run_named_pipeline_outputs(workflow_name.as_deref(), request.into_pipeline()?)?;
+                let outputs = engine.run_named_pipeline_outputs(
+                    workflow_name.as_deref(),
+                    request.into_pipeline()?,
+                )?;
                 let extract = |name: Option<String>| -> anyhow::Result<Option<ProducedTensor>> {
                     let Some(name) = name else {
                         return Ok(None);

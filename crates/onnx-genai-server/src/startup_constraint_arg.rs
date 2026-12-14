@@ -242,7 +242,9 @@ impl StartupConstraintArgs {
 }
 /// Compile only the actual last direct callback; every schema/file capture has
 /// already run. Preset rendering deliberately consumes all retained keys.
-pub(crate) fn resolve(args: &crate::ServeArgs) -> anyhow::Result<Option<OutputConstraintDefault>> {
+pub(crate) fn resolve(
+    args: &crate::cli_support::ServeArgs,
+) -> anyhow::Result<Option<OutputConstraintDefault>> {
     args.output
         .selected_callback()
         .map(|captured| captured.resolve())
@@ -313,7 +315,7 @@ impl CapturedConstraint {
 }
 
 pub(crate) fn invocation_values(
-    args: &crate::ServeArgs,
+    args: &crate::cli_support::ServeArgs,
 ) -> Vec<(&'static str, crate::model_preset::PresetText)> {
     let mut values = Vec::new();
     for (key, grammar) in [

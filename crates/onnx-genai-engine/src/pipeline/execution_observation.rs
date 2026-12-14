@@ -47,7 +47,7 @@ enum GenerationPassOutcome {
 #[derive(Default)]
 pub(crate) struct WorkflowExecutionObservation {
     #[cfg(feature = "workflow-test-support")]
-    pub(crate) test_observer: Option<crate::WorkflowProviderTestObserver>,
+    pub(crate) test_observer: Option<crate::test_support::WorkflowProviderTestObserver>,
     next_identity: u64,
     selection_started: bool,
     last_selected_context: Option<usize>,
@@ -70,8 +70,8 @@ pub(crate) struct PreparedWorkflowForward {
     receipt: CausalStepReceipt,
     #[cfg(feature = "workflow-test-support")]
     test: Option<(
-        crate::WorkflowProviderTestObserver,
-        crate::WorkflowProviderTestExecution,
+        crate::test_support::WorkflowProviderTestObserver,
+        crate::test_support::WorkflowProviderTestExecution,
     )>,
 }
 
@@ -369,8 +369,8 @@ pub(crate) struct ActiveProviderObservation {
     failure: Option<execution_metrics::WorkflowCoverageObservation>,
     #[cfg(feature = "workflow-test-support")]
     test: Option<(
-        crate::WorkflowProviderTestObserver,
-        crate::WorkflowProviderTestExecution,
+        crate::test_support::WorkflowProviderTestObserver,
+        crate::test_support::WorkflowProviderTestExecution,
     )>,
 }
 impl ActiveProviderObservation {
@@ -685,7 +685,7 @@ impl WorkflowExecutionObservation {
             forward.test = self.test_observer.as_ref().map(|observer| {
                 (
                     observer.clone(),
-                    crate::WorkflowProviderTestExecution {
+                    crate::test_support::WorkflowProviderTestExecution {
                         component: selected.to_owned(),
                         input_shapes: resolved
                             .iter()

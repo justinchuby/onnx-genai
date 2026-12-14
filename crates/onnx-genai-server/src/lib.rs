@@ -30,7 +30,6 @@ mod cli;
 mod model_preset;
 mod startup_source;
 pub use model_preset::ModelPresetRuntime;
-pub use startup_source::normalize_server_args;
 mod completion_control;
 mod output_defaults;
 pub use output_defaults::OutputConstraintDefault;
@@ -78,34 +77,50 @@ mod worker;
 mod worker_backing;
 mod world_model;
 
-pub use cli::{ServeArgs, ServeInvocation, run_serve};
+pub use auth::ApiKeys;
 pub use models_config::{ModelSpec, ModelsConfig, from_models_dir};
 pub use multimodal::MultimodalSpecs;
+pub use realtime::RealtimeLimits;
 pub use registry::EvictionPolicy;
-pub use routes::prompt::{MixedPrompt, PromptPart};
-pub use routes::{build_generate_request, build_generate_request_with_protocol, build_prompt};
-pub use runtime_args::{
-    CpuArgs, DeviceChoice, EngineArgs, decode_backend_name, parse_decode_backend, parse_device,
-};
-#[cfg(feature = "native-backend")]
-pub use state::parse_native_device;
 pub use state::{
     AppState, ParallelWorkerCount, ServerConfig, default_node_id, parse_kv_cache_dtype,
 };
 pub use tool_protocol::{ToolProtocol, ToolProtocolError};
-pub use types::{
-    AudioSpeechRequest, ChatChoice, ChatCompletionRequest, ChatCompletionResponse,
-    ChatContinuation, ChatLogprobs, ChatMessage, ChatMessageContent, ChatMessageContentPart,
-    ChatMessageToolCall, ChatMessageToolCallFunction, ChatTokenLogprob, ChatTool, ChatToolFunction,
-    ChatTopLogprob, CompletionChoice, CompletionLogprobs, CompletionRequest, CompletionResponse,
-    EmbeddingData, EmbeddingEncodingFormat, EmbeddingInput, EmbeddingRequest, EmbeddingResponse,
-    EmbeddingUsage, EmbeddingVector, ImageUrl, InputAudio, JsonSchemaDocument, ResponseFormat,
-    StopInput, ToolChoice, ToolChoiceFunction, ToolChoiceMode, ToolChoiceSpecific,
-    TranscriptInputTokenDetails, TranscriptResponse, TranscriptTokenUsage, Usage,
-};
 
-pub use auth::ApiKeys;
-pub use realtime::RealtimeLimits;
+/// HTTP wire request/response DTOs for OpenAI-compatible endpoints.
+pub mod api {
+    pub use crate::types::{
+        AudioSpeechRequest, ChatChoice, ChatCompletionRequest, ChatCompletionResponse,
+        ChatContinuation, ChatLogprobs, ChatMessage, ChatMessageContent, ChatMessageContentPart,
+        ChatMessageToolCall, ChatMessageToolCallFunction, ChatTokenLogprob, ChatTool,
+        ChatToolFunction, ChatTopLogprob, CompletionChoice, CompletionLogprobs, CompletionRequest,
+        CompletionResponse, EmbeddingData, EmbeddingEncodingFormat, EmbeddingInput,
+        EmbeddingRequest, EmbeddingResponse, EmbeddingUsage, EmbeddingVector, ImageUrl, InputAudio,
+        JsonSchemaDocument, ResponseFormat, StopInput, ToolChoice, ToolChoiceFunction,
+        ToolChoiceMode, ToolChoiceSpecific, TranscriptInputTokenDetails, TranscriptResponse,
+        TranscriptTokenUsage, Usage,
+    };
+}
+
+/// CLI argument parsing and binary entrypoint helpers used by `onnx-genai-server`
+/// and `onnx-genai-cli`.
+pub mod cli_support {
+    pub use crate::cli::{ServeArgs, ServeInvocation, run_serve};
+    pub use crate::runtime_args::{
+        CpuArgs, DeviceChoice, EngineArgs, decode_backend_name, parse_decode_backend, parse_device,
+    };
+    pub use crate::startup_source::normalize_server_args;
+    #[cfg(feature = "native-backend")]
+    pub use crate::state::parse_native_device;
+}
+
+/// Request translation helpers converting HTTP DTOs into engine requests.
+pub mod request_builder {
+    pub use crate::routes::prompt::{MixedPrompt, PromptPart};
+    pub use crate::routes::{
+        build_generate_request, build_generate_request_with_protocol, build_prompt,
+    };
+}
 
 /// Declare an HTTP-upgrade protocol separately from ordinary GET contracts.
 fn ws<H, T>(handler: H) -> axum::routing::MethodRouter<AppState>
@@ -178,6 +193,8 @@ pub fn app(state: AppState) -> Router {
             "/v1/chat/completions/control",
             post(completion_control::control),
         )
+        // llama.cpp native completion dialect (`/completion`, `/completions`);
+        // distinct from the OpenAI `/v1/completions` handler registered below.
         .route("/completion", post(routes::native::completions))
         .route("/completions", post(routes::native::completions))
         .route("/infill", post(routes::native::infill))
@@ -210,6 +227,7 @@ pub fn app(state: AppState) -> Router {
         .route("/tokenize", post(routes::llama::tokenize))
         .route("/detokenize", post(routes::llama::detokenize))
         .route("/apply-template", post(routes::llama::apply_template))
+        // Unversioned alias for OpenAI `/v1/chat/completions` (same handler).
         .route("/chat/completions", post(routes::chat_completions))
         .route("/v1/models", get(routes::models))
         .route("/v1/status", get(routes::status))
@@ -236,7 +254,10 @@ pub fn app(state: AppState) -> Router {
             post(routes::create_video_sync).layer(DefaultBodyLimit::max(MEDIA_UPLOAD_BODY_LIMIT)),
         )
         .route("/v1/videos/{id}", get(routes::get_video_job))
-        .route("/v1/videos/{id}/content", get(routes::get_video_job_content))
+        .route(
+            "/v1/videos/{id}/content",
+            get(routes::get_video_job_content),
+        )
         .route(
             "/v1/actions/generations",
             post(routes::action_generations).layer(DefaultBodyLimit::max(MEDIA_UPLOAD_BODY_LIMIT)),
@@ -271,7 +292,10 @@ pub fn app(state: AppState) -> Router {
                 get(routes::debug_trace_perfetto),
             );
     }
-    if state.config.enable_admin_endpoints || state.model_manager.is_some() {
+    // Compatibility model-management routes require an explicit policy opt-in
+    // (`enable_model_management_endpoints` or `enable_admin_endpoints`); merely
+    // configuring a model manager does not silently expose them.
+    if state.config.enable_admin_endpoints || state.config.enable_model_management_endpoints {
         router = router
             .route("/models/load", post(routes::llama::load_model))
             .route("/models/unload", post(routes::llama::unload_model));

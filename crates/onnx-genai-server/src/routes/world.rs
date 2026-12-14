@@ -232,23 +232,23 @@ async fn parse_video_request(
         .and_then(|v| v.to_str().ok())
         .unwrap_or("");
     if content_type.starts_with("multipart/form-data") {
-        let mut multipart = Multipart::from_request(request, &())
-            .await
-            .map_err(|e| ApiError::invalid_request(format!("invalid multipart/form-data body: {e}")))?;
+        let mut multipart = Multipart::from_request(request, &()).await.map_err(|e| {
+            ApiError::invalid_request(format!("invalid multipart/form-data body: {e}"))
+        })?;
         let mut req = VideoGenerationRequest::default();
         let mut reference_bytes: Option<(Vec<u8>, bool)> = None;
-        while let Some(field) = multipart
-            .next_field()
-            .await
-            .map_err(|e| ApiError::invalid_request(format!("failed to read multipart field: {e}")))?
-        {
+        while let Some(field) = multipart.next_field().await.map_err(|e| {
+            ApiError::invalid_request(format!("failed to read multipart field: {e}"))
+        })? {
             let name = field.name().unwrap_or("").to_string();
             let field_ct = field.content_type().unwrap_or("").to_ascii_lowercase();
             let file_name = field.file_name().unwrap_or("").to_ascii_lowercase();
             match name.as_str() {
                 "model" => req.model = field.text().await.map_err(multipart_err)?,
                 "prompt" => req.prompt = field.text().await.map_err(multipart_err)?,
-                "negative_prompt" => req.negative_prompt = field.text().await.map_err(multipart_err)?,
+                "negative_prompt" => {
+                    req.negative_prompt = field.text().await.map_err(multipart_err)?
+                }
                 "size" => req.size = Some(field.text().await.map_err(multipart_err)?),
                 "width" => {
                     let t = field.text().await.map_err(multipart_err)?;
@@ -263,7 +263,9 @@ async fn parse_video_request(
                     })?);
                 }
                 "seconds" => {
-                    req.seconds = Some(SecondsField::Text(field.text().await.map_err(multipart_err)?));
+                    req.seconds = Some(SecondsField::Text(
+                        field.text().await.map_err(multipart_err)?,
+                    ));
                 }
                 "num_frames" => {
                     let t = field.text().await.map_err(multipart_err)?;
@@ -372,9 +374,7 @@ fn decode_media_payload(raw: &str, field: &str) -> Result<Vec<u8>, ApiError> {
         trimmed
     };
     STANDARD.decode(payload).map_err(|e| {
-        ApiError::invalid_request(format!(
-            "`{field}` must be valid base64 or a data URI: {e}"
-        ))
+        ApiError::invalid_request(format!("`{field}` must be valid base64 or a data URI: {e}"))
     })
 }
 
@@ -422,7 +422,8 @@ async fn prepare_video_run(
         ApiError::internal("selected video workflow lacks a declared video output")
     })?;
 
-    let (width, height) = resolve_size_override(req.size.as_deref(), req.width, req.height, program)?;
+    let (width, height) =
+        resolve_size_override(req.size.as_deref(), req.width, req.height, program)?;
     let fps = req
         .fps
         .or_else(|| WorldWorkflowProgram::default_f32(program.fps.as_ref()))
@@ -432,11 +433,7 @@ async fn prepare_video_run(
             "`fps` must be finite and positive, got {fps}"
         )));
     }
-    let seconds = req
-        .seconds
-        .as_ref()
-        .map(SecondsField::as_f32)
-        .transpose()?;
+    let seconds = req.seconds.as_ref().map(SecondsField::as_f32).transpose()?;
     let num_frames = if let Some(n) = req.num_frames {
         if n == 0 {
             return Err(ApiError::invalid_request("`num_frames` must be >= 1"));
@@ -559,33 +556,33 @@ async fn execute_and_mux_video(
                 prepared.audio_output_label.as_deref().unwrap_or("<audio>")
             )));
         }
-        let (values, shape) = if prepared.audio_source_sample_rate_hz != prepared.audio_sample_rate_hz {
-            let channels = usize::from(prepared.audio_channels).max(1);
-            let source_samples = audio_tensor.values.len() / channels;
-            let resampled = onnx_genai_engine::pipeline::resample_planar(
-                &audio_tensor.values[..channels * source_samples],
-                channels,
-                source_samples,
-                prepared.audio_source_sample_rate_hz,
-                prepared.audio_sample_rate_hz,
-            )
-            .map_err(|e| {
-                ApiError::internal(format!(
-                    "failed to resample audio from {} Hz to {} Hz: {e:#}",
-                    prepared.audio_source_sample_rate_hz, prepared.audio_sample_rate_hz
-                ))
-            })?;
-            let new_samples = (resampled.len() / channels) as i64;
-            (resampled, vec![1, channels as i64, new_samples])
-        } else {
-            (audio_tensor.values, audio_tensor.shape)
-        };
-        let (pcm, ch) = float_audio_to_interleaved_i16(
-            &values,
-            &shape,
-            Some(prepared.audio_channels),
-        )
-        .map_err(|e| ApiError::internal(format!("failed to decode audio waveform: {e:#}")))?;
+        let (values, shape) =
+            if prepared.audio_source_sample_rate_hz != prepared.audio_sample_rate_hz {
+                let channels = usize::from(prepared.audio_channels).max(1);
+                let source_samples = audio_tensor.values.len() / channels;
+                let resampled = onnx_genai_engine::pipeline::resample_planar(
+                    &audio_tensor.values[..channels * source_samples],
+                    channels,
+                    source_samples,
+                    prepared.audio_source_sample_rate_hz,
+                    prepared.audio_sample_rate_hz,
+                )
+                .map_err(|e| {
+                    ApiError::internal(format!(
+                        "failed to resample audio from {} Hz to {} Hz: {e:#}",
+                        prepared.audio_source_sample_rate_hz, prepared.audio_sample_rate_hz
+                    ))
+                })?;
+                let new_samples = (resampled.len() / channels) as i64;
+                (resampled, vec![1, channels as i64, new_samples])
+            } else {
+                (audio_tensor.values, audio_tensor.shape)
+            };
+        let (pcm, ch) =
+            float_audio_to_interleaved_i16(&values, &shape, Some(prepared.audio_channels))
+                .map_err(|e| {
+                    ApiError::internal(format!("failed to decode audio waveform: {e:#}"))
+                })?;
         (Some(pcm), ch)
     } else {
         (None, prepared.audio_channels)
@@ -694,13 +691,13 @@ pub(crate) async fn get_video_job_content(
         ))),
         VideoJobStatus::Completed => {
             let payload = bytes.ok_or_else(|| {
-                ApiError::internal(format!("video job '{id}' completed without retained MP4 bytes"))
+                ApiError::internal(format!(
+                    "video job '{id}' completed without retained MP4 bytes"
+                ))
             })?;
             let mut resp = Response::new(axum::body::Body::from(payload.to_vec()));
-            resp.headers_mut().insert(
-                header::CONTENT_TYPE,
-                HeaderValue::from_static("video/mp4"),
-            );
+            resp.headers_mut()
+                .insert(header::CONTENT_TYPE, HeaderValue::from_static("video/mp4"));
             resp.headers_mut().insert(
                 header::CONTENT_DISPOSITION,
                 HeaderValue::from_str(&format!("inline; filename=\"{id}.mp4\""))
@@ -899,9 +896,7 @@ async fn execute_action_request(
 
     let chunk_size: Option<i64> = if let Some(c) = req.chunk_size {
         if c == 0 {
-            return Err(ApiError::invalid_request(
-                "`chunk_size` must be at least 1",
-            ));
+            return Err(ApiError::invalid_request("`chunk_size` must be at least 1"));
         }
         let val = i64::try_from(c).map_err(|_| {
             ApiError::invalid_request(format!(
@@ -977,8 +972,12 @@ async fn execute_action_request(
         && let Some(video_tensor) = produced.video
         && let Some(video_out) = program.video_output.as_ref()
     {
-        let seq = extract_rgb_frames(&video_tensor.values, &video_tensor.shape, video_out.value_range)
-            .map_err(|e| ApiError::internal(format!("failed to decode action video frames: {e:#}")))?;
+        let seq = extract_rgb_frames(
+            &video_tensor.values,
+            &video_tensor.shape,
+            video_out.value_range,
+        )
+        .map_err(|e| ApiError::internal(format!("failed to decode action video frames: {e:#}")))?;
         let mp4 = mux_mp4(&seq, fps, None)
             .map_err(|e| ApiError::internal(format!("failed to mux action video MP4: {e:#}")))?;
         Some(STANDARD.encode(mp4))
@@ -1002,7 +1001,10 @@ async fn execute_action_request(
     })
 }
 
-fn extract_action_chunks(values: &[f32], shape: &[i64]) -> Result<(Vec<Vec<f32>>, usize), ApiError> {
+fn extract_action_chunks(
+    values: &[f32],
+    shape: &[i64],
+) -> Result<(Vec<Vec<f32>>, usize), ApiError> {
     let dims: Vec<usize> = shape
         .iter()
         .map(|&d| {
@@ -1230,9 +1232,16 @@ pub(crate) async fn nim_infer(
                     ));
                 }
             };
-            let seq = extract_rgb_frames(&tensor.values, &tensor.shape, value_range)
-                .map_err(|e| ApiError::internal(format!("failed to decode generated image: {e:#}")))?;
-            let (fmt, mime) = match req.output_format.as_deref().map(str::to_ascii_lowercase).as_deref() {
+            let seq =
+                extract_rgb_frames(&tensor.values, &tensor.shape, value_range).map_err(|e| {
+                    ApiError::internal(format!("failed to decode generated image: {e:#}"))
+                })?;
+            let (fmt, mime) = match req
+                .output_format
+                .as_deref()
+                .map(str::to_ascii_lowercase)
+                .as_deref()
+            {
                 Some("jpeg" | "jpg") => (ImageFormat::Jpeg, "image/jpeg"),
                 None | Some("png") => (ImageFormat::Png, "image/png"),
                 Some(other) => {
@@ -1330,9 +1339,9 @@ pub(crate) async fn nim_infer(
         "policy" | "forward_dynamics" | "inverse_dynamics" | "action" => {
             let handle = resolve_model(&state.registry, &req.model).await?;
             let params = req.action_params.unwrap_or_default();
-            let action_mode = params.mode.or_else(|| {
-                (resolved_mode != "action").then(|| resolved_mode.clone())
-            });
+            let action_mode = params
+                .mode
+                .or_else(|| (resolved_mode != "action").then(|| resolved_mode.clone()));
             let action_req = ActionGenerationRequest {
                 model: req.model,
                 prompt: req.prompt,
@@ -1491,12 +1500,14 @@ fn parse_size_str(raw: &str) -> Result<(u32, u32), ApiError> {
             "invalid `size` '{raw}'; expected '<width>x<height>' such as '1280x720'"
         ))
     })?;
-    let width = w.trim().parse::<u32>().map_err(|_| {
-        ApiError::invalid_request(format!("invalid width in `size` '{raw}'"))
-    })?;
-    let height = h.trim().parse::<u32>().map_err(|_| {
-        ApiError::invalid_request(format!("invalid height in `size` '{raw}'"))
-    })?;
+    let width = w
+        .trim()
+        .parse::<u32>()
+        .map_err(|_| ApiError::invalid_request(format!("invalid width in `size` '{raw}'")))?;
+    let height = h
+        .trim()
+        .parse::<u32>()
+        .map_err(|_| ApiError::invalid_request(format!("invalid height in `size` '{raw}'")))?;
     if width == 0 || height == 0 {
         return Err(ApiError::invalid_request(
             "`size` width and height must both be positive",
@@ -1519,10 +1530,12 @@ fn resolve_size_override(
         None => (width, height),
     };
     if w.is_none() {
-        w = WorldWorkflowProgram::default_i64(program.width.as_ref()).and_then(|v| u32::try_from(v).ok());
+        w = WorldWorkflowProgram::default_i64(program.width.as_ref())
+            .and_then(|v| u32::try_from(v).ok());
     }
     if h.is_none() {
-        h = WorldWorkflowProgram::default_i64(program.height.as_ref()).and_then(|v| u32::try_from(v).ok());
+        h = WorldWorkflowProgram::default_i64(program.height.as_ref())
+            .and_then(|v| u32::try_from(v).ok());
     }
     Ok((w, h))
 }
@@ -1583,12 +1596,15 @@ pub(crate) fn build_world_execution_request(
             .map_err(|e| ApiError::invalid_request(format!("failed to tokenize prompt: {e}")))?;
         if let Some(neg_binding) = &program.negative_prompt_tokens {
             if !params.negative_prompt.is_empty() || neg_binding.required {
-                let mut neg_tokens = handle
-                    .tokenizer
-                    .encode(params.negative_prompt)
-                    .map_err(|e| {
-                        ApiError::invalid_request(format!("failed to tokenize negative_prompt: {e}"))
-                    })?;
+                let mut neg_tokens =
+                    handle
+                        .tokenizer
+                        .encode(params.negative_prompt)
+                        .map_err(|e| {
+                            ApiError::invalid_request(format!(
+                                "failed to tokenize negative_prompt: {e}"
+                            ))
+                        })?;
                 let pad = ["<pad>", "[PAD]", "<|pad|>", "<|endoftext|>"]
                     .into_iter()
                     .find_map(|tok| handle.tokenizer.token_id(tok))

@@ -729,6 +729,7 @@ mod tests {
     fn config(root: &std::path::Path) -> crate::ServerConfig {
         crate::ServerConfig {
             model_cache_dir: Some(root.into()),
+            enable_model_management_endpoints: true,
             ..Default::default()
         }
     }
@@ -1092,7 +1093,7 @@ mod tests {
     #[tokio::test]
     async fn actual_cli_hf_file_propagates_through_preset_into_owned_download() {
         use clap::{Args, FromArgMatches};
-        let command = crate::ServeArgs::augment_args(clap::Command::new("server"));
+        let command = crate::cli_support::ServeArgs::augment_args(clap::Command::new("server"));
         let argv = normalize_server_args(
             &command,
             [
@@ -1108,8 +1109,8 @@ mod tests {
         )
         .unwrap();
         let matches = command.try_get_matches_from(argv).unwrap();
-        let invocation = crate::ServeInvocation::from_matches(
-            crate::ServeArgs::from_arg_matches(&matches).unwrap(),
+        let invocation = crate::cli_support::ServeInvocation::from_matches(
+            crate::cli_support::ServeArgs::from_arg_matches(&matches).unwrap(),
             &matches,
         )
         .unwrap();
@@ -1310,7 +1311,7 @@ mod tests {
         #[derive(clap::Parser)]
         struct Cli {
             #[command(flatten)]
-            serve: crate::ServeArgs,
+            serve: crate::cli_support::ServeArgs,
         }
         let authored = crate::preset_native_decoder::build();
         let fixture = authored.path();
@@ -1340,7 +1341,8 @@ mod tests {
                 .unwrap();
             let args = Cli::from_arg_matches(&matches).unwrap().serve;
             let selected = args.output.selected_callback();
-            let invocation = crate::ServeInvocation::from_matches(args, &matches).unwrap();
+            let invocation =
+                crate::cli_support::ServeInvocation::from_matches(args, &matches).unwrap();
             let root = tempfile::tempdir().unwrap();
             let cfg = crate::ServerConfig {
                 parallel: crate::ParallelWorkerCount::ONE,
@@ -1442,7 +1444,7 @@ mod tests {
             if let Some(temperature) = temperature {
                 body["temperature"] = json!(temperature);
             }
-            let request: crate::CompletionRequest = serde_json::from_value(body).unwrap();
+            let request: crate::api::CompletionRequest = serde_json::from_value(body).unwrap();
             let prepared = crate::routes::prepare_completion(&request, &handle, &request_config)
                 .unwrap_or_else(|error| panic!("{}", error.message));
             let crate::routes::CompletionGeneration::Plain(generation) = prepared.generation else {
@@ -1452,7 +1454,7 @@ mod tests {
             assert_eq!(generation.options.temperature, expected);
             assert_eq!(generation.options.greedy, greedy);
         }
-        let request: crate::CompletionRequest =
+        let request: crate::api::CompletionRequest =
             serde_json::from_value(json!({"model":"served","prompt":[0],"top_k":0})).unwrap();
         let prepared = crate::routes::prepare_completion(&request, &handle, &request_config)
             .unwrap_or_else(|error| panic!("{}", error.message));

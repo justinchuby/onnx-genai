@@ -378,7 +378,7 @@ impl RealtimeSession<'_> {
                         decoder.clone(),
                         options.max_new_tokens,
                     )
-                    .with_search_workspace(options.max_decoder_workspace_bytes)?
+                    .with_search_workspace(options.admission.max_decoder_workspace_bytes)?
                     .with_sampling_vocabulary(vocabulary)?,
                 )
             };
@@ -395,7 +395,7 @@ impl RealtimeSession<'_> {
                         decoder.clone(),
                         options.max_new_tokens,
                     )
-                    .with_search_workspace(options.max_decoder_workspace_bytes)?
+                    .with_search_workspace(options.admission.max_decoder_workspace_bytes)?
                     .with_sampling_vocabulary(vocabulary)?,
                 )
             };
@@ -415,7 +415,7 @@ impl RealtimeSession<'_> {
                             decoder.clone(),
                             options.max_new_tokens,
                         )
-                        .with_search_workspace(options.max_decoder_workspace_bytes)?
+                        .with_search_workspace(options.admission.max_decoder_workspace_bytes)?
                         .with_sampling_vocabulary(vocabulary)?,
                     )?,
                 )
@@ -442,7 +442,9 @@ impl RealtimeSession<'_> {
                                     decoder.clone(),
                                     options.max_new_tokens,
                                 )
-                                .with_search_workspace(options.max_decoder_workspace_bytes)?
+                                .with_search_workspace(
+                                    options.admission.max_decoder_workspace_bytes,
+                                )?
                                 .with_sampling_vocabulary(vocabulary)?,
                             )?,
                         )
