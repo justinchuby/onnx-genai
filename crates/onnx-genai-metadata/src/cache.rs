@@ -68,14 +68,14 @@ pub fn cache_dependencies(metadata: &InferenceMetadata) -> CacheDependencies {
 
     if let Some(pipeline) = &metadata.pipeline {
         let workflow = &pipeline.workflow;
-        let graph = match crate::compile_workflow((workflow).view()) {
-            Ok(compiled) => compiled.graph,
+        let compiled = match crate::lowering::compile_workflow((workflow).view()) {
+            Ok(compiled) => compiled,
             // A workflow that does not lower has no derivable dependencies; the
             // semantic validator reports the lowering failure separately.
             Err(_) => return dependencies,
         };
         let mut dataflow = Dataflow::default();
-        dataflow.collect(&graph);
+        dataflow.collect(compiled.graph());
 
         // Seed with the values that leave the workflow: emitted outputs and
         // every state write. Anything that can reach one of them matters.

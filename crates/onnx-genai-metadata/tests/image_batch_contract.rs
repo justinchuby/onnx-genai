@@ -1,6 +1,7 @@
 //! Versioned, explicit indexed encoded-image transport contracts.
 use onnx_genai_metadata::extensions::{IMAGE_PREPROCESS_V3, PreprocessingOutputScope};
-use onnx_genai_metadata::{InferenceMetadata, compile_workflow, validate_metadata};
+use onnx_genai_metadata::lowering::compile_workflow;
+use onnx_genai_metadata::{InferenceMetadata, validate_metadata};
 use serde_json::{Value, json};
 
 fn authored() -> Value {

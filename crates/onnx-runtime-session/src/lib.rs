@@ -30,15 +30,20 @@ pub use epcontext::{
 pub use error::SessionError;
 pub use executor::{
     ActivationMemoryPlanStats, CacheStats, CaptureDecline, CaptureDeclineReport, CapturePathKind,
-    ControlFlowStats, DENSE_WEIGHT_PREFETCH_LOOKAHEAD_ENV, DensePrefetchGapStats,
-    DeviceAllocationCounts, DeviceGraphCaptureResult, ExecutionProviderDecline,
-    ExecutionProviderFallbackReport, PrefetchStep, SeamReason, dense_prefetch_gap_stats,
-    dense_weight_prefetch_lookahead_nodes, drive_double_buffer,
-    enable_activation_memory_plan_for_process, enable_exec_phase_profile_for_process,
-    exec_phase_stats, plan_double_buffer, print_exec_phase_profile, reset_dense_prefetch_gap_stats,
-    reset_exec_phase_profile,
+    ControlFlowStats, DeviceAllocationCounts, DeviceGraphCaptureResult, ExecutionProviderDecline,
+    ExecutionProviderFallbackReport, HostArenaTicket, NativeGraphCompiler, SeamReason,
 };
-pub use executor::{HostArenaTicket, NativeGraphCompiler};
+pub mod diagnostics {
+    //! Process-wide executor profiling, dense-weight prefetch telemetry, and
+    //! double-buffer scheduling helpers.
+    pub use crate::executor::{
+        DENSE_WEIGHT_PREFETCH_LOOKAHEAD_ENV, DensePrefetchGapStats, PrefetchStep,
+        dense_prefetch_gap_stats, dense_weight_prefetch_lookahead_nodes, drive_double_buffer,
+        enable_activation_memory_plan_for_process, enable_exec_phase_profile_for_process,
+        exec_phase_stats, plan_double_buffer, print_exec_phase_profile,
+        reset_dense_prefetch_gap_stats, reset_exec_phase_profile,
+    };
+}
 pub use onnx_runtime_ep_api::DeviceBuffer;
 pub use onnx_runtime_ep_api::DeviceGraphSlot;
 pub use onnx_runtime_ep_api::WorkspaceRequirement;
@@ -55,23 +60,27 @@ pub use node_execution_state::{NodeExecutionStateGraphStep, NodeExecutionStatePa
 mod workspace;
 pub use cpu_workers::CpuWorkerPlan;
 pub use external_tensor_binding::ExternalTensorBinding;
-pub use onnx_runtime_ep_api::abi::{
-    HostPluginPlacement, NativePluginProfile, NativePluginSpec, PluginDeviceEnumeration,
-    PluginDeviceFactory, PluginDeviceGeometry, PluginDeviceInput, PluginDeviceOutput,
-    PluginDeviceTensor, PluginOutputDisposition, PreparedDeviceInvocation, StrictDevicePluginSpec,
-};
 pub use onnx_runtime_loader::{
     EpContextDumpConfig, EpContextPartition, Model as EncoderModel, ModelMetadata,
 };
-pub use plugin_provider::{
-    ExternalDeviceInvocation, PluginExecutionProvider, is_plugin_fused_node,
-    plugin_host_kv_tail_rows, plugin_host_retained_kv_tail_rows, plugin_shape_graph,
-    plugin_supports_host_alias,
-};
-#[cfg(feature = "staged-kv-tail-test-probe")]
-pub use plugin_provider::{
-    plugin_staged_caller_sized_kv_tail_rows_for_test, plugin_uses_kernel_sized_outputs_for_test,
-};
+pub use plugin_provider::PluginExecutionProvider;
+pub mod plugin_interop {
+    //! Low-level native execution-provider plugin ABI and host-staging interop.
+    pub use crate::plugin_provider::{
+        ExternalDeviceInvocation, is_plugin_fused_node, plugin_host_kv_tail_rows,
+        plugin_host_retained_kv_tail_rows, plugin_shape_graph, plugin_supports_host_alias,
+    };
+    #[cfg(feature = "staged-kv-tail-test-probe")]
+    pub use crate::plugin_provider::{
+        plugin_staged_caller_sized_kv_tail_rows_for_test, plugin_uses_kernel_sized_outputs_for_test,
+    };
+    pub use onnx_runtime_ep_api::abi::{
+        HostPluginPlacement, NativePluginProfile, NativePluginSpec, PluginDeviceEnumeration,
+        PluginDeviceFactory, PluginDeviceGeometry, PluginDeviceInput, PluginDeviceOutput,
+        PluginDeviceTensor, PluginOutputDisposition, PreparedDeviceInvocation,
+        StrictDevicePluginSpec,
+    };
+}
 pub use tensor::{
     DeviceBindingTransferStats, DeviceIoBinding, ExternalMemorySpec, HostTensorAllocator,
     PendingHostTensor, PersistentInputBacking, Tensor, cpu_allocator,
@@ -211,6 +220,7 @@ mod error {
     }
 
     /// Errors produced by the session layer.
+    #[non_exhaustive]
     #[derive(Debug, thiserror::Error)]
     pub enum SessionError {
         #[error(
@@ -690,12 +700,30 @@ pub struct PreparedSessionModel {
     metadata: ModelMetadata,
 }
 
-enum ModelGraphSource {
+enum ModelSource {
+    Path(PathBuf),
+    Bytes(Vec<u8>),
     Bound(PreparedSessionModel),
     Keyed {
         graph: onnx_runtime_ir::Graph,
         files: Vec<KeyedWeightFile>,
     },
+}
+
+/// How [`SessionBuilder`] selects execution providers.
+#[non_exhaustive]
+pub enum ExecutionPolicy {
+    /// Auto-select a built-in execution provider for the requested hardware.
+    Auto(DevicePreference),
+    /// Use an explicit ordered list of execution providers instead of
+    /// auto-selection.
+    Explicit(ExecutionProviderOrder),
+}
+
+impl Default for ExecutionPolicy {
+    fn default() -> Self {
+        Self::Auto(DevicePreference::default())
+    }
 }
 
 /// Builder for advanced session configuration (§20.6).
@@ -704,9 +732,7 @@ pub struct SessionBuilder {
     dimension_overrides: Vec<(String, usize, usize)>,
     load_limits: onnx_runtime_loader::OnnxLoadLimits,
     sibling_storage: Option<SiblingStoragePolicy>,
-    model_path: Option<PathBuf>,
-    model_bytes: Option<Vec<u8>>,
-    model_graph: Option<ModelGraphSource>,
+    model_source: Option<ModelSource>,
     execution_resources: Option<std::sync::Arc<onnx_runtime_ep_api::resources::ExecutionResources>>,
     keyed_weight_files: Vec<KeyedWeightFile>,
     external_mapping_admission: Option<
@@ -714,9 +740,8 @@ pub struct SessionBuilder {
     >,
     shared_external_mappings:
         Option<std::sync::Arc<std::sync::Mutex<onnx_runtime_loader::WeightStore>>>,
-    device: DevicePreference,
-    execution_providers: Option<ExecutionProviderOrder>,
-    fallback_execution_provider: Option<std::sync::Arc<dyn onnx_runtime_ep_api::ExecutionProvider>>,
+    execution_policy: ExecutionPolicy,
+    cpu_fallback_provider: Option<std::sync::Arc<dyn onnx_runtime_ep_api::ExecutionProvider>>,
     memory_limit: Option<usize>,
     enable_profiling: bool,
     warmup_shapes: Vec<WarmupShape>,
@@ -779,23 +804,22 @@ impl SessionBuilder {
         self
     }
 
+    /// Load the model from a file path, replacing any previously configured model source.
     pub fn model(mut self, path: impl AsRef<Path>) -> Self {
-        self.model_graph = None;
-        self.model_bytes = None;
-        self.model_path = Some(path.as_ref().to_path_buf());
+        self.model_source = Some(ModelSource::Path(path.as_ref().to_path_buf()));
         self
     }
 
-    /// Transfer encoded model ownership without an unchecked intermediate copy.
-    /// Admission is applied at build time using the final configured limits.
+    /// Transfer encoded model ownership without an unchecked intermediate copy,
+    /// replacing any previously configured model source. Admission is applied
+    /// at build time using the final configured limits.
     pub fn model_bytes(mut self, bytes: Vec<u8>) -> Self {
-        self.model_graph = None;
-        self.model_path = None;
-        self.model_bytes = Some(bytes);
+        self.model_source = Some(ModelSource::Bytes(bytes));
         self
     }
 
-    /// Supply an already loaded graph and its original weight owners.
+    /// Supply an already loaded graph and its original weight owners,
+    /// replacing any previously configured model source.
     pub fn model_graph(
         self,
         graph: onnx_runtime_ir::Graph,
@@ -809,11 +833,10 @@ impl SessionBuilder {
         })
     }
 
-    /// Supply a previously loaded model with its original directory and metadata.
+    /// Supply a previously loaded model with its original directory and metadata,
+    /// replacing any previously configured model source.
     pub fn prepared_model(mut self, model: PreparedSessionModel) -> Self {
-        self.model_path = None;
-        self.model_bytes = None;
-        self.model_graph = Some(ModelGraphSource::Bound(model));
+        self.model_source = Some(ModelSource::Bound(model));
         self
     }
 
@@ -826,17 +849,16 @@ impl SessionBuilder {
     }
 
     /// Bind caller-built IR to named original GGUF/SafeTensors sources before
-    /// the ordinary optimization/provider pipeline. No ONNX file is produced.
-    /// Mapping admission, load limits and execution resources remain those of
-    /// this builder; no standalone/default provider is constructed here.
+    /// the ordinary optimization/provider pipeline, replacing any previously
+    /// configured model source. No ONNX file is produced. Mapping admission,
+    /// load limits and execution resources remain those of this builder; no
+    /// standalone/default provider is constructed here.
     pub fn model_graph_with_keyed_weights(
         mut self,
         graph: onnx_runtime_ir::Graph,
         files: Vec<KeyedWeightFile>,
     ) -> Self {
-        self.model_path = None;
-        self.model_bytes = None;
-        self.model_graph = Some(ModelGraphSource::Keyed { graph, files });
+        self.model_source = Some(ModelSource::Keyed { graph, files });
         self
     }
     /// Retain explicitly prepared native arenas throughout this session.
@@ -865,41 +887,53 @@ impl SessionBuilder {
         self
     }
 
-    pub fn device(mut self, pref: DevicePreference) -> Self {
-        self.device = pref;
+    /// Set the provider selection policy, replacing any prior [`Self::device`],
+    /// [`Self::execution_provider`], or [`Self::execution_providers`] call.
+    pub fn execution_policy(mut self, policy: ExecutionPolicy) -> Self {
+        self.execution_policy = policy;
         self
     }
 
-    /// Use an explicitly constructed execution provider instead of selecting
-    /// a built-in provider from [`Self::device`].
+    /// Auto-select a built-in provider for `pref`, replacing any previously
+    /// configured explicit execution provider list.
+    pub fn device(mut self, pref: DevicePreference) -> Self {
+        self.execution_policy = ExecutionPolicy::Auto(pref);
+        self
+    }
+
+    /// Use an explicitly constructed execution provider, replacing any prior
+    /// [`Self::device`] or [`Self::execution_providers`] selection.
     ///
     /// For an explicitly trusted Device plugin (including CUDA), bind a
-    /// [`StrictDevicePluginSpec`] to a CPU staging provider using
-    /// [`PluginExecutionProvider::new`]. This bypasses built-in CUDA construction; an
-    /// exclusive plugin's load or claim failure does not select another provider.
-    /// The session still exposes host-staged inputs and outputs, not resident
-    /// allocations on the plugin's execution device.
+    /// [`plugin_interop::StrictDevicePluginSpec`] to a CPU staging provider
+    /// using [`PluginExecutionProvider::new`]. This bypasses built-in CUDA
+    /// construction; an exclusive plugin's load or claim failure does not
+    /// select another provider. The session still exposes host-staged inputs
+    /// and outputs, not resident allocations on the plugin's execution device.
     pub fn execution_provider(
         mut self,
         execution_provider: std::sync::Arc<dyn onnx_runtime_ep_api::ExecutionProvider>,
     ) -> Self {
-        self.execution_providers = Some(ExecutionProviderOrder::new(execution_provider));
+        self.execution_policy =
+            ExecutionPolicy::Explicit(ExecutionProviderOrder::new(execution_provider));
         self
     }
 
-    /// Replace device auto-selection with this ordered provider list.
+    /// Replace any prior device or provider selection with this ordered
+    /// provider list.
     pub fn execution_providers(mut self, providers: ExecutionProviderOrder) -> Self {
-        self.execution_providers = Some(providers);
+        self.execution_policy = ExecutionPolicy::Explicit(providers);
         self
     }
 
-    /// CPU provider used for heterogeneous placement and whole-session fallback.
-    /// Its configured factories/resources are shared with every executor sibling.
-    pub fn fallback_execution_provider(
+    /// CPU provider used for heterogeneous CPU node placement and whole-session
+    /// CPU fallback. Its configured factories/resources are shared with every
+    /// executor sibling.
+    pub fn cpu_fallback_provider(
         mut self,
         provider: std::sync::Arc<dyn onnx_runtime_ep_api::ExecutionProvider>,
     ) -> Self {
-        self.fallback_execution_provider = Some(provider);
+        self.cpu_fallback_provider = Some(provider);
         self
     }
 
@@ -1052,9 +1086,11 @@ impl SessionBuilder {
         // byte-identical to the default path.
 
         let mut span = trace_span("session.select_execution_provider", "session");
-        let providers = match self.execution_providers.take() {
-            Some(providers) => providers,
-            None => ExecutionProviderOrder::new(select_execution_provider(&self.device)?),
+        let providers = match std::mem::take(&mut self.execution_policy) {
+            ExecutionPolicy::Explicit(providers) => providers,
+            ExecutionPolicy::Auto(device) => {
+                ExecutionProviderOrder::new(select_execution_provider(&device)?)
+            }
         };
         let ep = &providers.primary;
         if let Some(span) = span.as_mut() {
@@ -1076,12 +1112,8 @@ impl SessionBuilder {
                           has_local_calls: bool| {
             provider.retains_model_function(node, opset, dtypes, function, has_local_calls)
         };
-        let (graph, weights, model_dir, metadata) = match (
-            self.model_path.take(),
-            self.model_bytes.take(),
-            self.model_graph.take(),
-        ) {
-            (_, _, Some(ModelGraphSource::Bound(model))) => {
+        let (graph, weights, model_dir, metadata) = match self.model_source.take() {
+            Some(ModelSource::Bound(model)) => {
                 if !self.keyed_weight_files.is_empty() {
                     return Err(onnx_runtime_loader::LoaderError::GraphBuild(
                             "model_graph(graph, store) already supplies bound weight owners and cannot also use keyed_weight_file; use model_graph_with_keyed_weights(graph, files) to bind unresolved initializers, or supply only the original bound store".into(),
@@ -1089,7 +1121,7 @@ impl SessionBuilder {
                 }
                 return Ok(model);
             }
-            (_, _, Some(ModelGraphSource::Keyed { graph, mut files })) => {
+            Some(ModelSource::Keyed { graph, mut files }) => {
                 files.append(&mut self.keyed_weight_files);
                 let (graph, weights) = onnx_runtime_loader::bind_graph_keyed_weights(
                     graph,
@@ -1099,7 +1131,7 @@ impl SessionBuilder {
                 )?;
                 (graph, weights, PathBuf::from("."), ModelMetadata::default())
             }
-            (Some(path), _, None) => {
+            Some(ModelSource::Path(path)) => {
                 // The EPContext load path resolves `embed_mode=0` external blob
                 // paths relative to the model file's directory (§55.3), so
                 // retain it (same base dir the loader used for external data).
@@ -1142,7 +1174,7 @@ impl SessionBuilder {
                 };
                 (g, w, model_dir, metadata)
             }
-            (None, Some(bytes), None) => {
+            Some(ModelSource::Bytes(bytes)) => {
                 let metadata = {
                     let mut span = trace_span("load.model_metadata", "load");
                     let metadata = model_metadata_from_bytes(&bytes, &self.load_limits)?;
@@ -1165,7 +1197,7 @@ impl SessionBuilder {
                 )?;
                 (g, w, PathBuf::from("."), metadata)
             }
-            (None, None, None) => return Err(SessionError::NoModelSource),
+            None => return Err(SessionError::NoModelSource),
         };
         Ok(PreparedSessionModel {
             graph,
@@ -1187,6 +1219,10 @@ impl SessionBuilder {
         // Memory limits and profiling remain reserved builder intents.
         let _ = (self.memory_limit, self.enable_profiling);
 
+        let target_is_gpu = match &self.execution_policy {
+            ExecutionPolicy::Auto(device) => device_preference_is_gpu(device),
+            ExecutionPolicy::Explicit(order) => !order.primary.device_type().is_host_accessible(),
+        };
         let providers = self.resolve_providers()?;
         let PreparedSessionModel {
             mut graph,
@@ -1225,14 +1261,14 @@ impl SessionBuilder {
                 &mut graph,
                 &weights,
                 self.decode_precision,
-                device_preference_is_gpu(&self.device),
+                target_is_gpu,
             );
             if let Some(span) = span.as_mut() {
                 span.set_args(
                     Args::new()
                         .with("nodes_before", nodes_before as u64)
                         .with("nodes_after", graph.num_nodes() as u64)
-                        .with("device_gpu", device_preference_is_gpu(&self.device)),
+                        .with("device_gpu", target_is_gpu),
                 );
             }
         }
@@ -1251,7 +1287,7 @@ impl SessionBuilder {
                 load_limits: self.load_limits,
                 sibling_storage: self.sibling_storage,
                 providers,
-                fallback_provider: self.fallback_execution_provider,
+                fallback_provider: self.cpu_fallback_provider,
                 execution_resources: self.execution_resources,
             },
         )?;
@@ -1520,8 +1556,8 @@ impl BlockQuantizedMoeTrafficObserver<'_> {
         })
     }
 
-    #[cfg(feature = "gpu-tests")]
-    pub fn inject_fault_for_test(
+    #[cfg(all(test, feature = "gpu-tests"))]
+    pub(crate) fn inject_fault_for_test(
         &self,
         fault: onnx_runtime_ep_cuda::kernels::block_quantized_moe::BlockQuantizedMoeTrafficFaultForTest,
     ) -> Result<()> {
@@ -2745,7 +2781,9 @@ impl InferenceSession {
 
     /// Executor ownership identity used by provider lifecycle diagnostics.
     #[doc(hidden)]
-    pub fn executor_instance_id(&self) -> onnx_runtime_ep_api::ExecutorInstanceId {
+    pub fn executor_instance_id(
+        &self,
+    ) -> onnx_runtime_ep_api::executor_artifacts::ExecutorInstanceId {
         self.exec.instance_id()
     }
 
@@ -3530,7 +3568,15 @@ mod option_tests {
     fn explicit_execution_provider_is_retained_by_builder() {
         let builder =
             SessionBuilder::new().execution_provider(executor::auto_detect_cpu_ep().unwrap());
-        assert!(builder.execution_providers.is_some());
+        assert!(matches!(
+            builder.execution_policy,
+            ExecutionPolicy::Explicit(_)
+        ));
+        let overridden = builder.device(DevicePreference::Cpu);
+        assert!(matches!(
+            overridden.execution_policy,
+            ExecutionPolicy::Auto(DevicePreference::Cpu)
+        ));
     }
 
     #[test]
@@ -3538,17 +3584,18 @@ mod option_tests {
         let bytes_last = SessionBuilder::new()
             .model("/nonexistent/ignored.onnx")
             .model_bytes(vec![1, 2, 3]);
-        assert!(bytes_last.model_path.is_none());
-        assert_eq!(bytes_last.model_bytes.as_deref(), Some(&[1, 2, 3][..]));
+        assert!(matches!(
+            bytes_last.model_source.as_ref(),
+            Some(ModelSource::Bytes(bytes)) if bytes == &[1, 2, 3]
+        ));
 
         let path_last = SessionBuilder::new()
             .model_bytes(vec![1, 2, 3])
             .model("/tmp/selected.onnx");
-        assert!(path_last.model_bytes.is_none());
-        assert_eq!(
-            path_last.model_path.as_deref(),
-            Some(Path::new("/tmp/selected.onnx"))
-        );
+        assert!(matches!(
+            path_last.model_source.as_ref(),
+            Some(ModelSource::Path(path)) if path == Path::new("/tmp/selected.onnx")
+        ));
     }
 
     #[test]

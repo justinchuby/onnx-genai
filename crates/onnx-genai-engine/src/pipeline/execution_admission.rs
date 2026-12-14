@@ -496,7 +496,7 @@ impl CandidateTreeExecutionPlan {
     }
 
     fn validate_state_authority(&self, workflow: &WorkflowSpec) -> Result<(), String> {
-        let state_plan = onnx_genai_metadata::resolve_state_plan(workflow);
+        let state_plan = onnx_genai_metadata::state_plan::resolve_state_plan(workflow);
         for cell in &self.rollback_state {
             let resolved = state_plan.cell(cell).cloned().ok_or_else(|| {
                 format!("candidate-tree rollback participant '{cell}' is unresolved")

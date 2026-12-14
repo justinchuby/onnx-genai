@@ -1,4 +1,5 @@
-use onnx_genai_metadata::{InferenceMetadata, WorkflowNode, compile_workflow, validate_metadata};
+use onnx_genai_metadata::lowering::compile_workflow;
+use onnx_genai_metadata::{InferenceMetadata, WorkflowNode, validate_metadata};
 
 const ADAPTER_WORKFLOW: &str = r#"
 schema_version: v1
@@ -849,7 +850,8 @@ pipeline:
     validate_metadata(&metadata).expect("nested loops may emit request-aligned rows");
     let graph = compile_workflow(metadata.pipeline.expect("pipeline").workflow.view())
         .expect("nested workflow lowers")
-        .graph;
+        .graph()
+        .clone();
     let WorkflowNode::Sequence { nodes } = graph else {
         panic!("workflow must lower to a sequence");
     };

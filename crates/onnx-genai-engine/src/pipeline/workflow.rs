@@ -619,7 +619,7 @@ fn session_state_value_name(cell: &str) -> String {
 /// choosing between two: a package with two conversations was refused before it
 /// ever loaded.
 pub(crate) fn workflow_prompt_continuation<'a>(
-    state_plan: &'a onnx_genai_metadata::ResolvedStatePlan,
+    state_plan: &'a onnx_genai_metadata::state_plan::ResolvedStatePlan,
     workflow: &'a WorkflowSpec,
 ) -> Option<(
     &'a str,
@@ -628,7 +628,7 @@ pub(crate) fn workflow_prompt_continuation<'a>(
     &'a onnx_genai_metadata::WorkflowStateCell,
 )> {
     state_plan.session_cells().find_map(|(cell, state)| {
-        let onnx_genai_metadata::StateFinalWriter::Continuation {
+        let onnx_genai_metadata::state_plan::StateFinalWriter::Continuation {
             prompt_input,
             output,
         } = state.final_writer.as_ref()?
@@ -764,7 +764,7 @@ fn published_conversation_tokens(
 /// must not recreate a specialized carrier classification, because that could
 /// admit a state set different from the set the turn snapshots and commits.
 pub fn workflow_carries_session_state(workflow: &WorkflowSpec) -> bool {
-    onnx_genai_metadata::resolve_state_plan(workflow)
+    onnx_genai_metadata::state_plan::resolve_state_plan(workflow)
         .session_cells()
         .any(|(_, state)| state.transaction.required)
 }
@@ -1009,13 +1009,13 @@ impl WorkflowRuntime {
     /// history. Every adapter-dependent tensor is then rebuilt for this turn.
     pub(crate) fn supports_adapter_sessions(&self) -> bool {
         let history = workflow_prompt_continuation(
-            &self.plan.compiled_workflow.state_plan,
+            self.plan.compiled_workflow.state_plan(),
             &self.plan.workflow,
         )
         .map(|(name, _, _, _)| name);
         self.plan
             .compiled_workflow
-            .state_plan
+            .state_plan()
             .session_cells()
             .all(|(name, _)| Some(name) == history)
     }
@@ -1033,7 +1033,7 @@ impl WorkflowRuntime {
         session_id: Option<&str>,
     ) -> anyhow::Result<(GenerateRequest, Option<Vec<i64>>)> {
         let Some((cell, _, _, _)) = workflow_prompt_continuation(
-            &self.plan.compiled_workflow.state_plan,
+            self.plan.compiled_workflow.state_plan(),
             &self.plan.workflow,
         ) else {
             return Ok((request, None));
@@ -1427,7 +1427,7 @@ impl<'a> WorkflowExecutionPlan<'a> {
         // Generate has no stream selector. Resolve the identity before any token
         // observer sees data, not after two streams have shared an accumulator.
         let mut streams = std::collections::BTreeSet::new();
-        for_each_workflow_emit(&self.engine.plan.compiled_workflow.graph, &mut |emit| {
+        for_each_workflow_emit(self.engine.plan.compiled_workflow.graph(), &mut |emit| {
             if let WorkflowNode::Emit {
                 output: target,
                 stream,
@@ -1575,7 +1575,7 @@ impl<'a> WorkflowExecutionPlan<'a> {
         // last moment at which refusing costs nothing.
         if let Some(conversation) = continued_prompt.as_deref()
             && let Some((cell, _, _, state)) =
-                workflow_prompt_continuation(&engine.plan.compiled_workflow.state_plan, workflow)
+                workflow_prompt_continuation(engine.plan.compiled_workflow.state_plan(), workflow)
         {
             let bound = continuation_bound(cell, state, &values)?;
             let budget = request.options.max_new_tokens;
@@ -1911,7 +1911,7 @@ impl<'a> WorkflowExecutionPlan<'a> {
         // no lease to read, so each cell starts from the initializer it
         // declares; refusing here would make declaring a conversation cost a
         // package the ability to answer one question.
-        let state_plan = &engine.plan.compiled_workflow.state_plan;
+        let state_plan = engine.plan.compiled_workflow.state_plan();
         let session_state = onnx_genai_metadata::classify_session_state(workflow);
         // Every named turn owns executable component/effect/output facts,
         // even when the package declares no required authored session cells.
@@ -1956,7 +1956,7 @@ impl<'a> WorkflowExecutionPlan<'a> {
                 engine
                     .plan
                     .compiled_workflow
-                    .initial_effects
+                    .initial_effects()
                     .keys()
                     .cloned(),
                 workflow.outputs.keys().cloned(),
@@ -2007,8 +2007,9 @@ impl<'a> WorkflowExecutionPlan<'a> {
                     }
                     onnx_genai_metadata::SessionStateCarrier::StateServiceGroup => {
                         for reader in &resolved.readers {
-                            if let onnx_genai_metadata::StateReader::ComponentPort {
-                                binding, ..
+                            if let onnx_genai_metadata::state_plan::StateReader::ComponentPort {
+                                binding,
+                                ..
                             } = reader
                             {
                                 carried_values.insert(binding.clone(), clone_value(&value)?);
@@ -2117,7 +2118,7 @@ impl<'a> WorkflowExecutionPlan<'a> {
             ) = (
                 native_session,
                 encoder_producer,
-                &engine.plan.compiled_workflow.graph,
+                engine.plan.compiled_workflow.graph(),
             ) {
                 run_node(producer, &mut values)?;
                 encoder_sources.extend(engine.prepare_encoder_sources(
@@ -2137,7 +2138,7 @@ impl<'a> WorkflowExecutionPlan<'a> {
                 }
                 Ok(())
             } else {
-                run_node(&engine.plan.compiled_workflow.graph, &mut values)
+                run_node(engine.plan.compiled_workflow.graph(), &mut values)
             }
         })();
         if let Err(error) = result {
@@ -2158,7 +2159,7 @@ impl<'a> WorkflowExecutionPlan<'a> {
             return Err(error);
         }
         let staged_commit = (|| -> anyhow::Result<TurnTransactionOutcome> {
-            for output in workflow_emitted_outputs(&engine.plan.compiled_workflow.graph) {
+            for output in workflow_emitted_outputs(engine.plan.compiled_workflow.graph()) {
                 let Some(value) = values.get(&output) else {
                     continue;
                 };
@@ -2243,7 +2244,10 @@ impl<'a> WorkflowExecutionPlan<'a> {
                 let value = match resolved.final_writer.as_ref().with_context(|| {
                     format!("semantic session state '{cell}' has no resolved final writer")
                 })? {
-                    onnx_genai_metadata::StateFinalWriter::Continuation { output, .. } => {
+                    onnx_genai_metadata::state_plan::StateFinalWriter::Continuation {
+                        output,
+                        ..
+                    } => {
                         let prompt = self.continued_prompt.as_deref().unwrap_or_default();
                         let mut conversation = prompt.to_vec();
                         conversation.extend(published_conversation_tokens(
@@ -2273,7 +2277,7 @@ impl<'a> WorkflowExecutionPlan<'a> {
                         };
                         Value::from_slice_i64(&conversation, &shape)?
                     }
-                    onnx_genai_metadata::StateFinalWriter::Writer(writer) => {
+                    onnx_genai_metadata::state_plan::StateFinalWriter::Writer(writer) => {
                         let value_ref = if values.contains_key(&writer.binding) {
                             writer.binding.as_str()
                         } else {
@@ -2321,7 +2325,7 @@ impl<'a> WorkflowExecutionPlan<'a> {
                     .session_cells()
                     .filter(|(_, state)| !state.transaction.required)
                 {
-                    let onnx_genai_metadata::StateFinalWriter::Writer(writer) =
+                    let onnx_genai_metadata::state_plan::StateFinalWriter::Writer(writer) =
                         resolved.final_writer.as_ref().with_context(|| {
                             format!("advisory session state '{cell}' has no resolved final writer")
                         })?
@@ -3506,14 +3510,14 @@ impl WorkflowRuntime {
                     let is_final_state_writer = self
                         .plan
                         .compiled_workflow
-                        .state_plan
+                        .state_plan()
                         .cells()
                         .map(|(_, state)| state)
                         .filter_map(|state| state.final_writer.as_ref())
                         .any(|writer| {
                             matches!(
                                 writer,
-                                onnx_genai_metadata::StateFinalWriter::Writer(writer)
+                                onnx_genai_metadata::state_plan::StateFinalWriter::Writer(writer)
                                     if writer.binding == *value
                             )
                         });
@@ -9733,7 +9737,7 @@ steps:
 "#,
         )?;
         let runtime = test_runtime(workflow);
-        let WorkflowNode::Sequence { nodes } = &runtime.plan.compiled_workflow.graph else {
+        let WorkflowNode::Sequence { nodes } = runtime.plan.compiled_workflow.graph() else {
             panic!("workflow lowers to a sequence");
         };
         let WorkflowNode::Loop {
@@ -10429,13 +10433,13 @@ impl WorkflowRuntime {
                 && self
                     .plan
                     .compiled_workflow
-                    .state_plan
+                    .state_plan()
                     .cell(&carry.cell)
                     .is_some_and(|cell| {
                         cell.readers.iter().any(|reader| {
                             matches!(
                                 reader,
-                                onnx_genai_metadata::StateReader::ComponentPort { .. }
+                                onnx_genai_metadata::state_plan::StateReader::ComponentPort { .. }
                             )
                         })
                     })
@@ -10960,7 +10964,7 @@ impl WorkflowGenerationCursor {
         if runtime
             .plan
             .compiled_workflow
-            .state_plan
+            .state_plan()
             .session_cells()
             .next()
             .is_some()
@@ -10982,7 +10986,7 @@ impl WorkflowGenerationCursor {
         // computation reads that output slot. Reuse the existing SSA-use walk,
         // including loop carries, guards and branch merges, across the whole graph.
         let mut uses = HashMap::new();
-        collect_workflow_value_uses(&runtime.plan.compiled_workflow.graph, &mut uses);
+        collect_workflow_value_uses(runtime.plan.compiled_workflow.graph(), &mut uses);
         // The VM's ragged append path writes canonical output.row.N slots.
         // Treat exactly those generated slots as aliases, not arbitrary prefixes.
         let row_prefix = format!("{}.row.", output.name);
@@ -11012,7 +11016,7 @@ impl WorkflowGenerationCursor {
         );
         super::token_policy::validate_streaming_media_edges(&runtime.plan.workflow, &output.name)?;
         let WorkflowNode::Loop { setup, body, .. } =
-            sole_generation_loop(&runtime.plan.compiled_workflow.graph)?
+            sole_generation_loop(runtime.plan.compiled_workflow.graph())?
         else {
             unreachable!("sole_generation_loop proved loop")
         };
@@ -11111,7 +11115,7 @@ impl WorkflowGenerationCursor {
                 "typed revision output publication needs the generic turn transaction",
             ));
         }
-        let loop_node = sole_generation_loop(&runtime.plan.compiled_workflow.graph)
+        let loop_node = sole_generation_loop(runtime.plan.compiled_workflow.graph())
             .map_err(|_| PerTokenCursorIneligible::new("the root is not one generation loop"))?;
         validate_per_token_suspend_boundaries(loop_node, &runtime.plan.workflow)?;
         Ok(())
@@ -11148,11 +11152,11 @@ impl WorkflowGenerationCursor {
         let transaction = TurnTransaction::admit(
             runtime.next_turn_transaction_id(),
             None,
-            &runtime.plan.compiled_workflow.state_plan,
+            runtime.plan.compiled_workflow.state_plan(),
             runtime
                 .plan
                 .compiled_workflow
-                .initial_effects
+                .initial_effects()
                 .keys()
                 .cloned(),
             runtime
@@ -11198,7 +11202,7 @@ impl WorkflowGenerationCursor {
         mut publication_journal: Option<OutputPublicationJournal>,
     ) -> anyhow::Result<Self> {
         Self::validate_per_token_capability(runtime)?;
-        let loop_node = sole_generation_loop(&runtime.plan.compiled_workflow.graph)?;
+        let loop_node = sole_generation_loop(runtime.plan.compiled_workflow.graph())?;
         let mut plan = WorkflowExecutionPlan::new_hosted(runtime, request, hosted)?;
         let mut telemetry = WorkflowRunTelemetry::started(plan.max_iterations_only);
         let mut values = std::mem::take(&mut plan.values);
@@ -11249,7 +11253,7 @@ impl WorkflowGenerationCursor {
         if self.index >= self.limit {
             return Ok(false);
         }
-        let loop_node = sole_generation_loop(&runtime.plan.compiled_workflow.graph)?;
+        let loop_node = sole_generation_loop(runtime.plan.compiled_workflow.graph())?;
         let plan_parts = loop_plan(loop_node)?;
         let ran = runtime.advance_workflow_loop(
             &plan_parts,
@@ -11279,7 +11283,7 @@ impl WorkflowGenerationCursor {
         mut self,
         runtime: &WorkflowRuntime,
     ) -> anyhow::Result<(PipelineTensors, bool)> {
-        let loop_node = sole_generation_loop(&runtime.plan.compiled_workflow.graph)?;
+        let loop_node = sole_generation_loop(runtime.plan.compiled_workflow.graph())?;
         end_workflow_loop(&loop_plan(loop_node)?, &mut self.values);
         runtime.publish_workflow_telemetry(self.telemetry);
         let ended_by_predicate = runtime.last_generation_ended_by_predicate();
@@ -11299,9 +11303,9 @@ impl WorkflowGenerationCursor {
             Rc::ptr_eq(&turn.origin, &runtime.worker.publication_origin),
             "Native workflow cursor belongs to another output worker"
         );
-        let loop_node = sole_generation_loop(&runtime.plan.compiled_workflow.graph)?;
+        let loop_node = sole_generation_loop(runtime.plan.compiled_workflow.graph())?;
         end_workflow_loop(&loop_plan(loop_node)?, &mut self.values);
-        for output in workflow_emitted_outputs(&runtime.plan.compiled_workflow.graph) {
+        for output in workflow_emitted_outputs(runtime.plan.compiled_workflow.graph()) {
             let names = self
                 .values
                 .keys()

@@ -2676,7 +2676,7 @@ impl Engine {
 /// unknown`. The graph itself already encodes the exact topology, so this
 /// derives the sparse dense `kv_inputs`/`kv_outputs` and the fixed recurrent
 /// `state_pairs` directly from the port inventory via
-/// `onnx_genai_model_io::derive_decoder_abi_from_graph`.
+/// `onnx_genai_model_io::interop::derive_decoder_abi_from_graph`.
 ///
 /// This is deliberately attribute/shape-driven, never model-name-gated, and
 /// engages only for the recurrent-hybrid case (the safety gate is a non-empty
@@ -2699,7 +2699,7 @@ pub(super) fn maybe_fill_hybrid_io_from_graph(
     else {
         return Ok(());
     };
-    let Some(io) = onnx_genai_model_io::derive_decoder_abi_from_graph(&graph_info) else {
+    let Some(io) = onnx_genai_model_io::interop::derive_decoder_abi_from_graph(&graph_info) else {
         return Ok(());
     };
     metadata.set_derived_decoder_io(io);

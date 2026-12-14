@@ -60,8 +60,10 @@ fn private_incoming_use(graph: &Graph, input: ValueId) -> Option<(NodeId, u32)> 
 // of its own input. The only source of indices is the decoder's position port.
 fn fixed_slot_partition(graph: &Graph, past: &str, present: &str, positions: &str) -> Option<()> {
     let producer = fixed_kv_partition(graph, past, present, positions, true, false)?;
-    onnx_runtime_session::plugin_supports_host_alias(producer, past, present, positions, 2, 1)
-        .then_some(())
+    onnx_runtime_session::plugin_interop::plugin_supports_host_alias(
+        producer, past, present, positions, 2, 1,
+    )
+    .then_some(())
 }
 
 // Admit contiguous multi-row host aliasing (e.g. prefill chunks) on a compiled
@@ -77,7 +79,7 @@ fn fixed_multi_slot_partition(
     use onnx_runtime_ir::Attribute;
 
     let producer = fixed_kv_partition(graph, past, present, positions, true, false)?;
-    let body = onnx_runtime_session::plugin_shape_graph(producer)?;
+    let body = onnx_runtime_session::plugin_interop::plugin_shape_graph(producer)?;
     let output = body
         .outputs
         .iter()
@@ -166,7 +168,7 @@ fn fixed_kv_partition<'a>(
     {
         return None;
     }
-    let body = onnx_runtime_session::plugin_shape_graph(graph.node(producer))?;
+    let body = onnx_runtime_session::plugin_interop::plugin_shape_graph(graph.node(producer))?;
     let input = body
         .inputs
         .iter()
@@ -708,7 +710,7 @@ impl NativeStateBindings {
                     if let Some(rows) =
                         fixed_kv_partition(session.graph(), input, output, positions, false, false)
                             .and_then(|node| {
-                                onnx_runtime_session::plugin_host_kv_tail_rows(
+                                onnx_runtime_session::plugin_interop::plugin_host_kv_tail_rows(
                                     node, input, output, positions,
                                 )
                             })
@@ -717,14 +719,14 @@ impl NativeStateBindings {
                     }
                     let node =
                         fixed_kv_partition(session.graph(), input, output, positions, false, true)?;
-                    if let Some(rows) = onnx_runtime_session::plugin_host_retained_kv_tail_rows(
+                    if let Some(rows) = onnx_runtime_session::plugin_interop::plugin_host_retained_kv_tail_rows(
                         node, input, output, positions,
                     ) {
                         return Some((rows, VerifyOutputPolicy::CallerSizedRetained));
                     }
                     #[cfg(feature = "staged-kv-tail-test-probe")]
                     {
-                        onnx_runtime_session::plugin_staged_caller_sized_kv_tail_rows_for_test(
+                        onnx_runtime_session::plugin_interop::plugin_staged_caller_sized_kv_tail_rows_for_test(
                             node, input, output, positions,
                         )
                         .map(|rows| (rows, VerifyOutputPolicy::CallerSizedProbe))
@@ -1390,13 +1392,13 @@ pub(super) mod fixed_slot_tests {
 
         let cpu = Arc::new(onnx_runtime_ep_cpu::CpuExecutionProvider::new()?);
         let plugin = Arc::new(onnx_runtime_session::PluginExecutionProvider::new(
-            onnx_runtime_session::NativePluginSpec::host(
+            onnx_runtime_session::plugin_interop::NativePluginSpec::host(
                 library,
                 None,
                 "HostAliasFailureFixture",
                 "cpu",
                 Default::default(),
-                onnx_runtime_session::HostPluginPlacement::Exclusive,
+                onnx_runtime_session::plugin_interop::HostPluginPlacement::Exclusive,
             )?,
             cpu,
         )?);
@@ -1418,7 +1420,7 @@ pub(super) mod fixed_slot_tests {
             .graph()
             .nodes
             .values()
-            .find_map(onnx_runtime_session::plugin_shape_graph)
+            .find_map(onnx_runtime_session::plugin_interop::plugin_shape_graph)
             .context("fixture ScatterElements must be compiled into the mock partition")?;
         assert!(
             fixed_slot_body(
@@ -1704,10 +1706,10 @@ pub(super) mod fixed_slot_tests {
                 };
                 format!("the fixture must have an isolated, positions-indexed compiled KV update: outer {:?}, body {:?}",
                     describe(session.graph()),
-                    session.graph().nodes.values().filter_map(onnx_runtime_session::plugin_shape_graph).map(describe).collect::<Vec<_>>())
+                    session.graph().nodes.values().filter_map(onnx_runtime_session::plugin_interop::plugin_shape_graph).map(describe).collect::<Vec<_>>())
             })?;
         assert_eq!(
-            onnx_runtime_session::plugin_host_kv_tail_rows(
+            onnx_runtime_session::plugin_interop::plugin_host_kv_tail_rows(
                 partition,
                 "past",
                 "present",
@@ -1716,7 +1718,7 @@ pub(super) mod fixed_slot_tests {
             (!caller_sized).then_some(3)
         );
         assert_eq!(
-            onnx_runtime_session::plugin_host_retained_kv_tail_rows(
+            onnx_runtime_session::plugin_interop::plugin_host_retained_kv_tail_rows(
                 partition,
                 "past",
                 "present",

@@ -124,4 +124,4 @@ use onnx_genai_model_io::{Tokenizer, TokenizerAsset};
 
 use onnx_genai_model_io::{DataType, GraphIo, GraphIoMetadata, TensorInfo};
 
-use onnx_genai_model_io::ProposerGraphExecution;
+use onnx_genai_model_io::interop::ProposerGraphExecution;

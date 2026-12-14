@@ -3,9 +3,10 @@ use std::cell::Cell;
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 
 use onnx_runtime_ep_api::{
-    CaptureSupport, Cost, EpConfig, EpError, ExecutionProviderCapabilities, ExecutorArtifactPolicy,
-    ExecutorArtifactReport, ExecutorArtifactState, ExecutorRouteResidencyConfig, Fence, Kernel,
-    NegotiatedWeight,
+    CaptureSupport, Cost, EpConfig, EpError, ExecutionProviderCapabilities, Fence, Kernel,
+    NegotiatedWeight, executor_artifacts::ExecutorArtifactPolicy,
+    executor_artifacts::ExecutorArtifactReport, executor_artifacts::ExecutorArtifactState,
+    executor_artifacts::ExecutorRouteResidencyConfig,
 };
 use onnx_runtime_memory_api::{MemoryRole, Tier};
 use onnx_runtime_memory_governor::MemoryGovernor;
@@ -275,14 +276,18 @@ struct DeferredValidationState {
 
 struct TestArtifactUseGuard;
 
-impl onnx_runtime_ep_api::ExecutorArtifactUseGuard for TestArtifactUseGuard {}
+impl onnx_runtime_ep_api::executor_artifacts::ExecutorArtifactUseGuard for TestArtifactUseGuard {}
 
 struct TestArtifactRequirement;
 
-impl onnx_runtime_ep_api::ExecutorArtifactRequirementState for TestArtifactRequirement {
+impl onnx_runtime_ep_api::executor_artifacts::ExecutorArtifactRequirementState
+    for TestArtifactRequirement
+{
     fn acquire_use(
         &self,
-    ) -> onnx_runtime_ep_api::Result<Box<dyn onnx_runtime_ep_api::ExecutorArtifactUseGuard>> {
+    ) -> onnx_runtime_ep_api::Result<
+        Box<dyn onnx_runtime_ep_api::executor_artifacts::ExecutorArtifactUseGuard>,
+    > {
         Ok(Box::new(TestArtifactUseGuard))
     }
 }
@@ -290,7 +295,7 @@ impl onnx_runtime_ep_api::ExecutorArtifactRequirementState for TestArtifactRequi
 #[test]
 fn baked_requirement_rejects_another_private_session_generation() {
     let policy = ExecutorArtifactPolicy::new(
-        onnx_runtime_ep_api::ExecutorArtifactProviderId::from_raw(17),
+        onnx_runtime_ep_api::executor_artifacts::ExecutorArtifactProviderId::from_raw(17),
         onnx_runtime_ir::DeviceId::cuda(0),
         ExecutorRouteResidencyConfig::Enabled,
     );
@@ -776,7 +781,7 @@ impl ExecutionProvider for DeferredValidationEp {
 
     fn executor_artifact_policy(&self) -> onnx_runtime_ep_api::Result<ExecutorArtifactPolicy> {
         Ok(ExecutorArtifactPolicy::new(
-            onnx_runtime_ep_api::ExecutorArtifactProviderId::UNSCOPED,
+            onnx_runtime_ep_api::executor_artifacts::ExecutorArtifactProviderId::UNSCOPED,
             if self.return_foreign_config_device.load(Ordering::Relaxed) {
                 onnx_runtime_ir::DeviceId::cuda(0)
             } else {
@@ -792,7 +797,7 @@ impl ExecutionProvider for DeferredValidationEp {
 
     fn inspect_executor_artifacts(
         &self,
-        _provider: onnx_runtime_ep_api::ExecutorArtifactProviderId,
+        _provider: onnx_runtime_ep_api::executor_artifacts::ExecutorArtifactProviderId,
         executor: ExecutorInstanceId,
         generation: ExecutorArtifactGeneration,
         readiness: ExecutorArtifactReadinessEpoch,
@@ -804,7 +809,7 @@ impl ExecutionProvider for DeferredValidationEp {
             .load(Ordering::Relaxed)
         {
             return Ok(ExecutorArtifactReport::observed(
-                onnx_runtime_ep_api::ExecutorArtifactProviderId::from_raw(1),
+                onnx_runtime_ep_api::executor_artifacts::ExecutorArtifactProviderId::from_raw(1),
                 ExecutorInstanceId::from_raw(executor.get().saturating_add(1)),
                 generation,
                 readiness,
@@ -817,7 +822,7 @@ impl ExecutionProvider for DeferredValidationEp {
             return Ok(cached);
         }
         let report = ExecutorArtifactReport::observed(
-            onnx_runtime_ep_api::ExecutorArtifactProviderId::UNSCOPED,
+            onnx_runtime_ep_api::executor_artifacts::ExecutorArtifactProviderId::UNSCOPED,
             executor,
             generation,
             readiness,
@@ -833,18 +838,18 @@ impl ExecutionProvider for DeferredValidationEp {
 
     fn executor_artifact_requirement(
         &self,
-        _provider: onnx_runtime_ep_api::ExecutorArtifactProviderId,
+        _provider: onnx_runtime_ep_api::executor_artifacts::ExecutorArtifactProviderId,
         _executor: ExecutorInstanceId,
         _generation: ExecutorArtifactGeneration,
     ) -> onnx_runtime_ep_api::Result<
-        Option<Arc<dyn onnx_runtime_ep_api::ExecutorArtifactRequirementState>>,
+        Option<Arc<dyn onnx_runtime_ep_api::executor_artifacts::ExecutorArtifactRequirementState>>,
     > {
         Ok(self
             .route_boundary_required
             .load(Ordering::Relaxed)
             .then(|| {
                 Arc::new(TestArtifactRequirement)
-                    as Arc<dyn onnx_runtime_ep_api::ExecutorArtifactRequirementState>
+                    as Arc<dyn onnx_runtime_ep_api::executor_artifacts::ExecutorArtifactRequirementState>
             }))
     }
 }
@@ -11630,7 +11635,7 @@ impl ExecutionProvider for StrictCudaBuildRollbackProbeEp {
 
     fn get_kernel_for_executor(
         &self,
-        provider: onnx_runtime_ep_api::ExecutorArtifactProviderId,
+        provider: onnx_runtime_ep_api::executor_artifacts::ExecutorArtifactProviderId,
         executor: ExecutorInstanceId,
         generation: ExecutorArtifactGeneration,
         op: &Node,
@@ -11646,7 +11651,10 @@ impl ExecutionProvider for StrictCudaBuildRollbackProbeEp {
             .get_kernel_for_executor(provider, executor, generation, op, shapes, opset)
     }
 
-    fn executor_kernel_scope(&self, op: &Node) -> onnx_runtime_ep_api::ExecutorKernelScope {
+    fn executor_kernel_scope(
+        &self,
+        op: &Node,
+    ) -> onnx_runtime_ep_api::executor_artifacts::ExecutorKernelScope {
         self.inner.executor_kernel_scope(op)
     }
 
@@ -11656,10 +11664,10 @@ impl ExecutionProvider for StrictCudaBuildRollbackProbeEp {
 
     fn inspect_executor_artifacts(
         &self,
-        provider: onnx_runtime_ep_api::ExecutorArtifactProviderId,
+        provider: onnx_runtime_ep_api::executor_artifacts::ExecutorArtifactProviderId,
         executor: ExecutorInstanceId,
         generation: ExecutorArtifactGeneration,
-        readiness: onnx_runtime_ep_api::ExecutorArtifactReadinessEpoch,
+        readiness: onnx_runtime_ep_api::executor_artifacts::ExecutorArtifactReadinessEpoch,
         graph: &Graph,
         banks: &[onnx_runtime_ep_api::FinalizedExpertBank],
     ) -> onnx_runtime_ep_api::Result<ExecutorArtifactReport> {
@@ -11669,11 +11677,11 @@ impl ExecutionProvider for StrictCudaBuildRollbackProbeEp {
 
     fn executor_artifact_requirement(
         &self,
-        provider: onnx_runtime_ep_api::ExecutorArtifactProviderId,
+        provider: onnx_runtime_ep_api::executor_artifacts::ExecutorArtifactProviderId,
         executor: ExecutorInstanceId,
         generation: ExecutorArtifactGeneration,
     ) -> onnx_runtime_ep_api::Result<
-        Option<Arc<dyn onnx_runtime_ep_api::ExecutorArtifactRequirementState>>,
+        Option<Arc<dyn onnx_runtime_ep_api::executor_artifacts::ExecutorArtifactRequirementState>>,
     > {
         self.inner
             .executor_artifact_requirement(provider, executor, generation)
@@ -11681,7 +11689,7 @@ impl ExecutionProvider for StrictCudaBuildRollbackProbeEp {
 
     fn drain_executor_artifacts(
         &self,
-        provider: onnx_runtime_ep_api::ExecutorArtifactProviderId,
+        provider: onnx_runtime_ep_api::executor_artifacts::ExecutorArtifactProviderId,
         executor: ExecutorInstanceId,
         generation: ExecutorArtifactGeneration,
     ) -> onnx_runtime_ep_api::Result<()> {
@@ -11822,7 +11830,7 @@ fn static_qmoe_with_optional_decline_tail(include_decline_tail: bool) -> Graph {
 #[test]
 #[ignore = "requires idle CUDA device; CUDA_VISIBLE_DEVICES=<idle> --ignored"]
 fn strict_cuda_failed_build_rolls_back_real_qmoe_producer_and_preserves_sibling() {
-    use onnx_runtime_ep_api::ExecutorRouteResidencyConfig;
+    use onnx_runtime_ep_api::executor_artifacts::ExecutorRouteResidencyConfig;
     use onnx_runtime_ep_cuda::weight_paging::DeviceOffloadPolicy;
     use onnx_runtime_memory_governor::{LeaseLedger, LedgerGovernor};
 
@@ -11953,7 +11961,9 @@ fn strict_cuda_failed_build_rolls_back_real_qmoe_producer_and_preserves_sibling(
     );
     let policy = provider.executor_artifact_policy().unwrap();
     let foreign_provider =
-        onnx_runtime_ep_api::ExecutorArtifactProviderId::from_raw(policy.provider().get() + 1);
+        onnx_runtime_ep_api::executor_artifacts::ExecutorArtifactProviderId::from_raw(
+            policy.provider().get() + 1,
+        );
     let foreign_teardown = provider
         .drain_executor_artifacts(foreign_provider, sibling_id, sibling_generation)
         .expect_err("a foreign provider label cannot drain the live sibling");
@@ -12008,7 +12018,7 @@ struct BuildProbeState {
 
 struct BuildTransactionProbeEp {
     inner: WeightDeliveryEp,
-    provider: onnx_runtime_ep_api::ExecutorArtifactProviderId,
+    provider: onnx_runtime_ep_api::executor_artifacts::ExecutorArtifactProviderId,
     state: std::sync::Mutex<BuildProbeState>,
     fail_node: Option<&'static str>,
     panic_node: Option<&'static str>,
@@ -12029,7 +12039,7 @@ impl BuildTransactionProbeEp {
                 Arc::new(AtomicUsize::new(0)),
                 Arc::new(AtomicUsize::new(0)),
             ),
-            provider: onnx_runtime_ep_api::ExecutorArtifactProviderId::from_raw(
+            provider: onnx_runtime_ep_api::executor_artifacts::ExecutorArtifactProviderId::from_raw(
                 NEXT_PROVIDER.fetch_add(1, Ordering::Relaxed),
             ),
             state: std::sync::Mutex::new(BuildProbeState::default()),
@@ -12114,7 +12124,7 @@ impl ExecutionProvider for BuildTransactionProbeEp {
 
     fn get_kernel_for_executor(
         &self,
-        provider: onnx_runtime_ep_api::ExecutorArtifactProviderId,
+        provider: onnx_runtime_ep_api::executor_artifacts::ExecutorArtifactProviderId,
         executor: ExecutorInstanceId,
         generation: ExecutorArtifactGeneration,
         op: &Node,
@@ -12170,10 +12180,10 @@ impl ExecutionProvider for BuildTransactionProbeEp {
 
     fn inspect_executor_artifacts(
         &self,
-        provider: onnx_runtime_ep_api::ExecutorArtifactProviderId,
+        provider: onnx_runtime_ep_api::executor_artifacts::ExecutorArtifactProviderId,
         executor: ExecutorInstanceId,
         generation: ExecutorArtifactGeneration,
-        readiness: onnx_runtime_ep_api::ExecutorArtifactReadinessEpoch,
+        readiness: onnx_runtime_ep_api::executor_artifacts::ExecutorArtifactReadinessEpoch,
         _graph: &Graph,
         _banks: &[onnx_runtime_ep_api::FinalizedExpertBank],
     ) -> onnx_runtime_ep_api::Result<ExecutorArtifactReport> {
@@ -12200,7 +12210,7 @@ impl ExecutionProvider for BuildTransactionProbeEp {
 
     fn drain_executor_artifacts(
         &self,
-        provider: onnx_runtime_ep_api::ExecutorArtifactProviderId,
+        provider: onnx_runtime_ep_api::executor_artifacts::ExecutorArtifactProviderId,
         executor: ExecutorInstanceId,
         generation: ExecutorArtifactGeneration,
     ) -> onnx_runtime_ep_api::Result<()> {
@@ -16476,13 +16486,13 @@ fn check_qlinear_prepared_graph_peak(plugin_fallback: bool) {
     let provider = if plugin_fallback {
         Arc::new(
             crate::PluginExecutionProvider::new(
-                crate::NativePluginSpec::host(
+                crate::plugin_interop::NativePluginSpec::host(
                     "unused-plugin-library".into(),
                     None,
                     "test-plugin",
                     "cpu",
                     Default::default(),
-                    crate::HostPluginPlacement::AllowCpuFallback,
+                    crate::plugin_interop::HostPluginPlacement::AllowCpuFallback,
                 )
                 .unwrap(),
                 cpu.clone(),

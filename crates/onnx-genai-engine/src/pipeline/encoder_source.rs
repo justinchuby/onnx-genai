@@ -2,7 +2,8 @@
 use super::{PipelineTensors, WorkflowRuntime, WorkflowStateValue};
 use anyhow::Context;
 use onnx_genai_metadata::{
-    ComponentImplementation, ResolvedStateCell, StateKind, WorkflowNode, WorkflowStateScope,
+    ComponentImplementation, StateKind, WorkflowNode, WorkflowStateScope,
+    state_plan::ResolvedStateCell,
 };
 use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
@@ -52,7 +53,7 @@ impl WorkflowRuntime {
         if internal.is_empty() {
             return Ok(None);
         }
-        let WorkflowNode::Sequence { nodes } = &self.plan.compiled_workflow.graph else {
+        let WorkflowNode::Sequence { nodes } = self.plan.compiled_workflow.graph() else {
             anyhow::bail!(
                 "internal encoder sources require a top-level producer followed by their consumers"
             );

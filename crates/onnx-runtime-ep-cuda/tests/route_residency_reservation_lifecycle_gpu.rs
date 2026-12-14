@@ -3,10 +3,11 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
 use onnx_runtime_ep_api::{
-    ExecutionProvider, ExecutorArtifactGeneration, ExecutorArtifactPending,
-    ExecutorArtifactProviderId, ExecutorArtifactReadinessEpoch, ExecutorArtifactState,
-    ExecutorInstanceId, ExternalMmapRegion, FinalizedExpertBank, FinalizedExpertWeight, LazyWeight,
-    LazyWeightBoundary, ResidentWeight, expert_weight_groups,
+    ExecutionProvider, ExternalMmapRegion, FinalizedExpertBank, FinalizedExpertWeight, LazyWeight,
+    LazyWeightBoundary, ResidentWeight, executor_artifacts::ExecutorArtifactGeneration,
+    executor_artifacts::ExecutorArtifactPending, executor_artifacts::ExecutorArtifactProviderId,
+    executor_artifacts::ExecutorArtifactReadinessEpoch, executor_artifacts::ExecutorArtifactState,
+    executor_artifacts::ExecutorInstanceId, expert_weight_groups,
 };
 use onnx_runtime_ep_cuda::coarse_residency::COARSE_RESIDENCY_ENABLE_ENV;
 use onnx_runtime_ep_cuda::route_residency::{
@@ -63,7 +64,7 @@ fn finalize_artifacts(
             graph,
             banks,
         )
-        .map(onnx_runtime_ep_api::ExecutorArtifactReport::into_state)
+        .map(onnx_runtime_ep_api::executor_artifacts::ExecutorArtifactReport::into_state)
 }
 
 fn drain_artifacts(
@@ -872,7 +873,7 @@ fn default_off_retains_allocates_and_registers_nothing() {
             .executor_artifact_policy()
             .expect("default-off policy")
             .route_residency(),
-        onnx_runtime_ep_api::ExecutorRouteResidencyConfig::Disabled
+        onnx_runtime_ep_api::executor_artifacts::ExecutorRouteResidencyConfig::Disabled
     );
     assert_eq!(
         finalize_artifacts(

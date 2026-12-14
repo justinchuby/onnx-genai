@@ -1240,7 +1240,7 @@ fn main() -> Result<()> {
         // Turn the executor's phase accounting on programmatically rather than
         // through `NXRT_EXEC_PHASE_PROFILE`, so the flag works on its own and
         // cannot be half-set by an inherited environment.
-        onnx_runtime_session::enable_exec_phase_profile_for_process();
+        onnx_runtime_session::diagnostics::enable_exec_phase_profile_for_process();
     }
     let input_shape = args
         .input_shape
@@ -1385,7 +1385,7 @@ fn main() -> Result<()> {
         // Warmups pay first-touch page faults and lazy plan construction that
         // no measured run repeats. Counting them would attribute one-time cost
         // to the steady state.
-        onnx_runtime_session::reset_exec_phase_profile();
+        onnx_runtime_session::diagnostics::reset_exec_phase_profile();
     }
     let mut native_samples = Vec::with_capacity(args.runs);
     let mut ort_samples = Vec::with_capacity(args.runs);
@@ -1468,7 +1468,7 @@ fn main() -> Result<()> {
             if parity_pass { "PASS" } else { "FAIL" }
         );
         if args.phase_profile {
-            onnx_runtime_session::print_exec_phase_profile();
+            onnx_runtime_session::diagnostics::print_exec_phase_profile();
         }
         return Ok(());
     }
@@ -1496,7 +1496,7 @@ fn main() -> Result<()> {
         if parity_pass { "PASS" } else { "FAIL" }
     );
     if args.phase_profile {
-        onnx_runtime_session::print_exec_phase_profile();
+        onnx_runtime_session::diagnostics::print_exec_phase_profile();
     }
     Ok(())
 }

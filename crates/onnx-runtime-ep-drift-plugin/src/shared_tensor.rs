@@ -208,6 +208,14 @@ pub unsafe extern "C" fn nxrt_get_shared_tensor_allocator(
                 "Drift shared tensor allocator requires ABI version {VERSION} and an output slot"
             ));
         }
+        let min_size = std::mem::size_of::<SharedTensorApi>() as u32;
+        // SAFETY: caller initialized `out->struct_size` per NxrtSharedTensorApi contract.
+        let caller_size = unsafe { (*out).struct_size };
+        if caller_size < min_size {
+            return Err(format!(
+                "Drift shared tensor allocator requires struct_size >= {min_size}, got {caller_size}"
+            ));
+        }
         // SAFETY: registration is null or a live C string.
         let registration = unsafe { registration.as_ref().map(|_| CStr::from_ptr(registration)) };
         let (path, backend) = super::selected_backend(registration)?;
@@ -217,12 +225,16 @@ pub unsafe extern "C" fn nxrt_get_shared_tensor_allocator(
         let allocator = SharedBackend::from_api(backend.primitive_api.clone(), &path)
             .map_err(|error| error.to_string())?;
         let api = SharedTensorApi {
+            struct_size: min_size,
+            version: VERSION,
             context: Box::into_raw(Box::new(allocator)).cast(),
             allocate: Some(allocate_shared),
             release_tensor: Some(release_tensor),
             release_allocator: Some(release_allocator),
+            supports_dtype: Some(nxrt_shared_tensor_supports_dtype),
+            is_host_accessible: Some(nxrt_shared_tensor_is_host_accessible),
         };
-        // SAFETY: the caller supplies a writable output slot.
+        // SAFETY: the caller supplies a writable output slot of at least `min_size` bytes.
         unsafe { out.write(api) };
         Ok(0)
     })

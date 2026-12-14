@@ -1,7 +1,8 @@
 use super::*;
 use onnx_runtime_ep_api::{
-    ExecutorArtifactGeneration, ExecutorArtifactProviderId, ExecutorInstanceId, GraphKernelRequest,
-    GraphKernelScope, Kernel, NestedGraphPolicy, TensorMut, TensorView,
+    GraphKernelRequest, GraphKernelScope, Kernel, NestedGraphPolicy, TensorMut, TensorView,
+    executor_artifacts::ExecutorArtifactGeneration, executor_artifacts::ExecutorArtifactProviderId,
+    executor_artifacts::ExecutorInstanceId,
 };
 use onnx_runtime_ir::{DeviceType, ValueId};
 use std::sync::Mutex;
@@ -156,9 +157,12 @@ impl ExecutionProvider for Fallback {
         Ok(())
     }
 }
-fn provider(cpu: Arc<Fallback>, placement: crate::HostPluginPlacement) -> PluginExecutionProvider {
+fn provider(
+    cpu: Arc<Fallback>,
+    placement: crate::plugin_interop::HostPluginPlacement,
+) -> PluginExecutionProvider {
     PluginExecutionProvider::new(
-        crate::NativePluginSpec::host(
+        crate::plugin_interop::NativePluginSpec::host(
             "not-loaded-plugin.dylib".into(),
             None,
             "test",
@@ -190,7 +194,10 @@ fn graph() -> (Graph, NodeId) {
 fn fallback_graph_claim_preserves_original_boundary_and_executor_scope() {
     let (graph, id) = graph();
     let cpu = Fallback::new(vec![id]);
-    let wrapper = provider(cpu.clone(), crate::HostPluginPlacement::AllowCpuFallback);
+    let wrapper = provider(
+        cpu.clone(),
+        crate::plugin_interop::HostPluginPlacement::AllowCpuFallback,
+    );
     assert_eq!(wrapper.claim_graph(&graph).unwrap(), [id]);
     assert!(matches!(
         wrapper.nested_graph_policy(),
@@ -248,7 +255,10 @@ fn fallback_graph_claim_preserves_original_boundary_and_executor_scope() {
 fn fallback_graph_claim_rejects_duplicates_missing_and_plugin_owned_nodes() {
     let (mut graph, id) = graph();
     let cpu = Fallback::new(vec![id, id]);
-    let wrapper = provider(cpu.clone(), crate::HostPluginPlacement::AllowCpuFallback);
+    let wrapper = provider(
+        cpu.clone(),
+        crate::plugin_interop::HostPluginPlacement::AllowCpuFallback,
+    );
     assert!(
         wrapper
             .claim_graph(&graph)
@@ -279,7 +289,10 @@ fn fallback_graph_claim_rejects_duplicates_missing_and_plugin_owned_nodes() {
 #[test]
 fn fallback_passes_run_once_on_each_side_of_plugin_partition() {
     let cpu = Fallback::new(vec![]);
-    let wrapper = provider(cpu.clone(), crate::HostPluginPlacement::AllowCpuFallback);
+    let wrapper = provider(
+        cpu.clone(),
+        crate::plugin_interop::HostPluginPlacement::AllowCpuFallback,
+    );
     assert!(wrapper.partition_preparation_passes().is_empty());
     let passes = wrapper.custom_passes();
     assert_eq!(
@@ -291,7 +304,7 @@ fn fallback_passes_run_once_on_each_side_of_plugin_partition() {
         pass.run(&mut graph, &PassContext::new()).unwrap();
     }
     assert_eq!(*cpu.phases.lock().unwrap(), ["prepare", "compute"]);
-    let strict = provider(cpu, crate::HostPluginPlacement::Exclusive);
+    let strict = provider(cpu, crate::plugin_interop::HostPluginPlacement::Exclusive);
     assert_eq!(
         strict
             .custom_passes()
@@ -306,7 +319,10 @@ fn fallback_passes_run_once_on_each_side_of_plugin_partition() {
 fn strict_plugin_never_claims_or_compiles_fallback_graph_nodes() {
     let (graph, id) = graph();
     let cpu = Fallback::new(vec![id]);
-    let wrapper = provider(cpu.clone(), crate::HostPluginPlacement::Exclusive);
+    let wrapper = provider(
+        cpu.clone(),
+        crate::plugin_interop::HostPluginPlacement::Exclusive,
+    );
     assert!(wrapper.claim_graph(&graph).unwrap().is_empty());
     let node = graph.node(id);
     let error = wrapper
@@ -331,7 +347,7 @@ fn strict_plugin_never_claims_or_compiles_fallback_graph_nodes() {
 #[test]
 fn partition_diagnostics_require_an_actual_compiled_runtime_artifact() {
     let (mut graph, id) = graph();
-    assert!(crate::plugin_shape_graph(graph.node(id)).is_none());
+    assert!(crate::plugin_interop::plugin_shape_graph(graph.node(id)).is_none());
     let node = graph.node_mut(id);
     node.op_type = PLUGIN_FUSED_OP.into();
     node.domain = onnx_runtime_ir::RUNTIME_DOMAIN.into();
@@ -342,5 +358,5 @@ fn partition_diagnostics_require_an_actual_compiled_runtime_artifact() {
     // Neither model attributes nor an arbitrary retained Graph can impersonate
     // the private artifact installed by actual plugin compilation.
     node.set_runtime_artifact(Arc::new(Graph::new()));
-    assert!(crate::plugin_shape_graph(node).is_none());
+    assert!(crate::plugin_interop::plugin_shape_graph(node).is_none());
 }

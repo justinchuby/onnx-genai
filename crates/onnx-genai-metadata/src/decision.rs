@@ -1,8 +1,9 @@
 //! Model-independent, non-generative decision workflow admission.
 mod set_contract;
+use crate::schema::DecisionSpec;
 use crate::{
-    DecisionSpec, InferenceMetadata, RuntimeInputRole, SemanticInputRole, TensorDimension,
-    WorkflowInputSource, WorkflowOutputRole,
+    InferenceMetadata, RuntimeInputRole, SemanticInputRole, TensorDimension, WorkflowInputSource,
+    WorkflowOutputRole,
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -993,7 +994,7 @@ mod named_program_tests {
                 .shares_storage_with(&pipeline.workflow.components)
         );
         assert!(pipeline.additional_workflows["judge"].components.is_empty());
-        assert!(crate::compile_workflow(view).is_ok());
+        assert!(crate::lowering::compile_workflow(view).is_ok());
     }
     #[test]
     fn named_decision_rejects_old_version_missing_selector_target_and_duplicate_registry_then_retries()

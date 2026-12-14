@@ -2232,13 +2232,13 @@ fn compact_driver_checks_plugin_token_decoder_inventory() -> anyhow::Result<()> 
         .map(|class| factory.prepare_scope(&funding, class, CapacityRange::exact(8 << 20)))
         .collect::<Result<Vec<_>, _>>()?;
         let plugin = Arc::new(PluginExecutionProvider::new(
-            onnx_runtime_session::NativePluginSpec::host(
+            onnx_runtime_session::plugin_interop::NativePluginSpec::host(
                 path.clone(),
                 None,
                 "token_decoder_fixture",
                 "plugin",
                 Default::default(),
-                onnx_runtime_session::HostPluginPlacement::Exclusive,
+                onnx_runtime_session::plugin_interop::HostPluginPlacement::Exclusive,
             )?,
             cpu,
         )?);

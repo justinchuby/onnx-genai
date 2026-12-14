@@ -42,9 +42,10 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
 use onnx_runtime_ep_api::{
-    ExecutionProvider, ExecutorArtifactGeneration, ExecutorArtifactPending,
-    ExecutorArtifactProviderId, ExecutorArtifactReadinessEpoch, ExecutorArtifactState,
-    ExecutorInstanceId, ExecutorRouteResidencyConfig,
+    ExecutionProvider, executor_artifacts::ExecutorArtifactGeneration,
+    executor_artifacts::ExecutorArtifactPending, executor_artifacts::ExecutorArtifactProviderId,
+    executor_artifacts::ExecutorArtifactReadinessEpoch, executor_artifacts::ExecutorArtifactState,
+    executor_artifacts::ExecutorInstanceId, executor_artifacts::ExecutorRouteResidencyConfig,
 };
 use onnx_runtime_ep_cuda::CudaExecutionProvider;
 use onnx_runtime_ep_cuda::coarse_residency::COARSE_RESIDENCY_ENABLE_ENV;

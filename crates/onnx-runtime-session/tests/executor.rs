@@ -12,11 +12,12 @@ use std::sync::{
 };
 
 use onnx_runtime_ep_api::{
-    CaptureSupport, DeviceBuffer, EpConfig, EpError, ExecutionProvider, ExecutorArtifactGeneration,
-    ExecutorArtifactPending, ExecutorArtifactPolicy, ExecutorArtifactReadinessEpoch,
-    ExecutorArtifactReport, ExecutorArtifactState, ExecutorInstanceId,
-    ExecutorRouteResidencyConfig, Fence, Kernel, KernelMatch, Result as EpResult, TensorMetadata,
-    TensorMut, TensorView, ViewOutput,
+    CaptureSupport, DeviceBuffer, EpConfig, EpError, ExecutionProvider, Fence, Kernel, KernelMatch,
+    Result as EpResult, TensorMetadata, TensorMut, TensorView, ViewOutput,
+    executor_artifacts::ExecutorArtifactGeneration, executor_artifacts::ExecutorArtifactPending,
+    executor_artifacts::ExecutorArtifactPolicy, executor_artifacts::ExecutorArtifactReadinessEpoch,
+    executor_artifacts::ExecutorArtifactReport, executor_artifacts::ExecutorArtifactState,
+    executor_artifacts::ExecutorInstanceId, executor_artifacts::ExecutorRouteResidencyConfig,
 };
 use onnx_runtime_ep_cpu::CpuExecutionProvider;
 use onnx_runtime_ir::{
@@ -126,12 +127,16 @@ enum TestArtifactFinalization {
 
 struct TestArtifactUseGuard;
 
-impl onnx_runtime_ep_api::ExecutorArtifactUseGuard for TestArtifactUseGuard {}
+impl onnx_runtime_ep_api::executor_artifacts::ExecutorArtifactUseGuard for TestArtifactUseGuard {}
 
 struct TestArtifactRequirement;
 
-impl onnx_runtime_ep_api::ExecutorArtifactRequirementState for TestArtifactRequirement {
-    fn acquire_use(&self) -> EpResult<Box<dyn onnx_runtime_ep_api::ExecutorArtifactUseGuard>> {
+impl onnx_runtime_ep_api::executor_artifacts::ExecutorArtifactRequirementState
+    for TestArtifactRequirement
+{
+    fn acquire_use(
+        &self,
+    ) -> EpResult<Box<dyn onnx_runtime_ep_api::executor_artifacts::ExecutorArtifactUseGuard>> {
         Ok(Box::new(TestArtifactUseGuard))
     }
 }
@@ -360,7 +365,7 @@ impl ExecutionProvider for HostDownloadCountingEp {
             }
         };
         Ok(ExecutorArtifactPolicy::new(
-            onnx_runtime_ep_api::ExecutorArtifactProviderId::UNSCOPED,
+            onnx_runtime_ep_api::executor_artifacts::ExecutorArtifactProviderId::UNSCOPED,
             self.device_id(),
             route_residency,
         ))
@@ -368,7 +373,7 @@ impl ExecutionProvider for HostDownloadCountingEp {
 
     fn inspect_executor_artifacts(
         &self,
-        _provider: onnx_runtime_ep_api::ExecutorArtifactProviderId,
+        _provider: onnx_runtime_ep_api::executor_artifacts::ExecutorArtifactProviderId,
         executor: ExecutorInstanceId,
         generation: ExecutorArtifactGeneration,
         readiness: ExecutorArtifactReadinessEpoch,
@@ -377,7 +382,7 @@ impl ExecutionProvider for HostDownloadCountingEp {
     ) -> EpResult<ExecutorArtifactReport> {
         let report = |state| {
             ExecutorArtifactReport::observed(
-                onnx_runtime_ep_api::ExecutorArtifactProviderId::UNSCOPED,
+                onnx_runtime_ep_api::executor_artifacts::ExecutorArtifactProviderId::UNSCOPED,
                 executor,
                 generation,
                 readiness,
@@ -474,17 +479,21 @@ impl ExecutionProvider for HostDownloadCountingEp {
 
     fn executor_artifact_requirement(
         &self,
-        _provider: onnx_runtime_ep_api::ExecutorArtifactProviderId,
+        _provider: onnx_runtime_ep_api::executor_artifacts::ExecutorArtifactProviderId,
         _executor: ExecutorInstanceId,
         _generation: ExecutorArtifactGeneration,
-    ) -> EpResult<Option<Arc<dyn onnx_runtime_ep_api::ExecutorArtifactRequirementState>>> {
+    ) -> EpResult<
+        Option<Arc<dyn onnx_runtime_ep_api::executor_artifacts::ExecutorArtifactRequirementState>>,
+    > {
         Ok(matches!(
             self.artifact_finalization,
             TestArtifactFinalization::Required
         )
         .then(|| {
             Arc::new(TestArtifactRequirement)
-                as Arc<dyn onnx_runtime_ep_api::ExecutorArtifactRequirementState>
+                as Arc<
+                    dyn onnx_runtime_ep_api::executor_artifacts::ExecutorArtifactRequirementState,
+                >
         }))
     }
 
@@ -498,7 +507,7 @@ impl ExecutionProvider for HostDownloadCountingEp {
 
     fn drain_executor_artifacts(
         &self,
-        _provider: onnx_runtime_ep_api::ExecutorArtifactProviderId,
+        _provider: onnx_runtime_ep_api::executor_artifacts::ExecutorArtifactProviderId,
         executor: ExecutorInstanceId,
         _generation: ExecutorArtifactGeneration,
     ) -> EpResult<()> {
@@ -567,7 +576,7 @@ impl ExecutionProvider for HostDownloadCountingEp {
 
     fn get_kernel_for_executor(
         &self,
-        _provider: onnx_runtime_ep_api::ExecutorArtifactProviderId,
+        _provider: onnx_runtime_ep_api::executor_artifacts::ExecutorArtifactProviderId,
         executor: ExecutorInstanceId,
         _generation: ExecutorArtifactGeneration,
         op: &Node,

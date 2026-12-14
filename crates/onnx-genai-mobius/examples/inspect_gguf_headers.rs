@@ -301,13 +301,13 @@ fn compile_region(
     }
     let nodes = region.nodes.len();
     let provider = PluginExecutionProvider::new(
-        onnx_runtime_session::NativePluginSpec::host(
+        onnx_runtime_session::plugin_interop::NativePluginSpec::host(
             plugin,
             Some("ml_drift:metal".into()),
             "ml_drift",
             "metal",
             Default::default(),
-            onnx_runtime_session::HostPluginPlacement::Exclusive,
+            onnx_runtime_session::plugin_interop::HostPluginPlacement::Exclusive,
         )?,
         Arc::new(CpuExecutionProvider::new()?),
     )?;
@@ -322,12 +322,12 @@ fn compile_region(
     let partitions = graph
         .nodes
         .values()
-        .filter(|node| onnx_runtime_session::is_plugin_fused_node(node))
+        .filter(|node| onnx_runtime_session::plugin_interop::is_plugin_fused_node(node))
         .count();
     let deferred_shapes: Vec<_> = graph
         .nodes
         .values()
-        .filter_map(onnx_runtime_session::plugin_shape_graph)
+        .filter_map(onnx_runtime_session::plugin_interop::plugin_shape_graph)
         .flat_map(|body| {
             body.topological_order()
                 .into_iter()

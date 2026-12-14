@@ -33,13 +33,13 @@ fn provider() -> anyhow::Result<Arc<PluginExecutionProvider>> {
     );
     let device = std::env::var("NXRT_ML_DRIFT_TEST_DEVICE").unwrap_or_else(|_| "metal".into());
     Ok(Arc::new(PluginExecutionProvider::new(
-        onnx_runtime_session::NativePluginSpec::host(
+        onnx_runtime_session::plugin_interop::NativePluginSpec::host(
             plugin,
             Some(format!("ml_drift:{device}")),
             "ml_drift",
             &device,
             Default::default(),
-            onnx_runtime_session::HostPluginPlacement::Exclusive,
+            onnx_runtime_session::plugin_interop::HostPluginPlacement::Exclusive,
         )?,
         Arc::new(CpuExecutionProvider::new()?),
     )?))

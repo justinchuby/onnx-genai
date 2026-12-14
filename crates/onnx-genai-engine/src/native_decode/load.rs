@@ -477,7 +477,7 @@ impl NativeDecodeSession {
             .context("initialize session CPU execution provider and fallback resources")?,
         );
         let cpu: Arc<dyn onnx_runtime_ep_api::ExecutionProvider> = host.clone();
-        builder = builder.fallback_execution_provider(Arc::clone(&cpu));
+        builder = builder.cpu_fallback_provider(Arc::clone(&cpu));
         if device == NativeDecodeDevice::Cpu {
             if let Some(domain) = cpu.resource_domain() {
                 builder = builder.execution_resources(Arc::new(
@@ -824,7 +824,7 @@ impl NativeDecodeSession {
             .context("initialize standalone CPU execution provider and fallback")?,
         );
         let cpu: Arc<dyn onnx_runtime_ep_api::ExecutionProvider> = host.clone();
-        builder = builder.fallback_execution_provider(Arc::clone(&cpu));
+        builder = builder.cpu_fallback_provider(Arc::clone(&cpu));
         if device == NativeDecodeDevice::Cpu {
             if let Some(domain) = cpu.resource_domain() {
                 builder = builder.execution_resources(Arc::new(
@@ -987,7 +987,7 @@ impl NativeDecodeSession {
             inputs: session.inputs().iter().map(to_graph_tensor).collect(),
             outputs: session.outputs().iter().map(to_graph_tensor).collect(),
         };
-        onnx_genai_model_io::derive_decoder_abi_from_graph(&graph).filter(|derived| {
+        onnx_genai_model_io::interop::derive_decoder_abi_from_graph(&graph).filter(|derived| {
             derived
                 .state_pairs
                 .as_ref()
@@ -1621,7 +1621,8 @@ impl NativeDecodeSession {
             let mut saw_attention = false;
             let mut all_sparse = true;
             for node in session.graph().nodes.values() {
-                let Some(body) = onnx_runtime_session::plugin_shape_graph(node) else {
+                let Some(body) = onnx_runtime_session::plugin_interop::plugin_shape_graph(node)
+                else {
                     continue;
                 };
                 for attn in body.nodes.values() {

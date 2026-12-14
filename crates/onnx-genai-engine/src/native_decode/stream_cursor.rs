@@ -1680,10 +1680,10 @@ mod tests {
     -> anyhow::Result<()> {
         let engine = engine()?;
         let workflow = engine.workflow.workflow_spec();
-        let compiled =
-            onnx_genai_metadata::compile_workflow((workflow).view()).map_err(anyhow::Error::msg)?;
+        let compiled = onnx_genai_metadata::lowering::compile_workflow((workflow).view())
+            .map_err(anyhow::Error::msg)?;
         assert!(
-            !compiled.initial_effects.is_empty(),
+            !compiled.initial_effects().is_empty(),
             "the fixture must actually contain compiler-generated ordering domains"
         );
         assert!(workflow.effects.is_empty());

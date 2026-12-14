@@ -11,7 +11,9 @@ use std::time::{Duration, Instant};
 
 use onnx_runtime_cuda_memory::capability::host_numa_capability;
 use onnx_runtime_cuda_memory::release::{DriverFaultPlan, DriverOperation};
-use onnx_runtime_ep_api::{ExecutionProvider, ExecutorInstanceId, RoutedResidencyRequirement};
+use onnx_runtime_ep_api::{
+    ExecutionProvider, RoutedResidencyRequirement, executor_artifacts::ExecutorInstanceId,
+};
 use onnx_runtime_ep_cuda::CudaExecutionProvider;
 use onnx_runtime_ep_cuda::coarse_residency::{
     COARSE_RESIDENCY_ENABLE_ENV, RollbackSafePointInterlock,

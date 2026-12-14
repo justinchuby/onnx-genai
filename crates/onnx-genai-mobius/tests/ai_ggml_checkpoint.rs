@@ -71,13 +71,13 @@ fn compare_fused_experts(checkpoint_env: &str, reference_env: &str, selections: 
         quantized_grouped::PACKED_SWIGLU_OP,
     ] {
         let provider = PluginExecutionProvider::new(
-            onnx_runtime_session::NativePluginSpec::host(
+            onnx_runtime_session::plugin_interop::NativePluginSpec::host(
                 plugin.clone(),
                 Some("ml_drift:metal".into()),
                 "ml_drift",
                 "metal",
                 Default::default(),
-                onnx_runtime_session::HostPluginPlacement::AllowCpuFallback,
+                onnx_runtime_session::plugin_interop::HostPluginPlacement::AllowCpuFallback,
             )
             .unwrap(),
             Arc::new(CpuExecutionProvider::new().unwrap()),
@@ -196,7 +196,7 @@ fn compare_checkpoint(
             .graph()
             .nodes
             .values()
-            .filter_map(onnx_runtime_session::plugin_shape_graph)
+            .filter_map(onnx_runtime_session::plugin_interop::plugin_shape_graph)
             .flat_map(|region| region.nodes.values())
             .filter(|node| node.domain == onnx_runtime_ir::RUNTIME_DOMAIN && node.op_type == fusion)
             .count();

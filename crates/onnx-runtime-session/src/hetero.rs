@@ -45,8 +45,8 @@ use std::sync::Arc;
 
 use onnx_runtime_ep_api::abi::OrtGraphView;
 use onnx_runtime_ep_api::{
-    DeviceBuffer, DeviceId, DeviceType, EpConfig, EpId, ExecutionProvider, ExecutorKernelScope,
-    Fence, Kernel, KernelMatch, Result as EpResult, SubgraphClaim,
+    DeviceBuffer, DeviceId, DeviceType, EpConfig, EpId, ExecutionProvider, Fence, Kernel,
+    KernelMatch, Result as EpResult, abi::SubgraphClaim, executor_artifacts::ExecutorKernelScope,
 };
 use onnx_runtime_ir::{
     DataType, Graph, GraphViewCache, ModelFunction, ModelFunctionKey, Node, NodeId, Shape,

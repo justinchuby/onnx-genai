@@ -1,8 +1,9 @@
 //! Admission for frame-synchronous, non-generative speech workflows.
+use crate::schema::SequenceDecodingSpec;
 use crate::task_profiles::EncodedMediaInput;
 use crate::{
-    InferenceMetadata, RuntimeInputRole, SemanticInputRole, SequenceDecodingSpec, TensorDimension,
-    WorkflowInputSource, WorkflowOutputRole,
+    InferenceMetadata, RuntimeInputRole, SemanticInputRole, TensorDimension, WorkflowInputSource,
+    WorkflowOutputRole,
 };
 use std::collections::BTreeSet;
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

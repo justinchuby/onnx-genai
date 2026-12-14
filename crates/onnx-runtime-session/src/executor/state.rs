@@ -45,7 +45,7 @@ impl<T> ParkedViewVec<T> {
 #[derive(Clone)]
 pub(super) struct ProviderArtifactRequirement {
     config: ExecutorArtifactConfig,
-    state: Arc<dyn onnx_runtime_ep_api::ExecutorArtifactRequirementState>,
+    state: Arc<dyn onnx_runtime_ep_api::executor_artifacts::ExecutorArtifactRequirementState>,
 }
 
 impl std::fmt::Debug for ProviderArtifactRequirement {
@@ -62,7 +62,7 @@ impl std::fmt::Debug for ProviderArtifactRequirement {
 impl ProviderArtifactRequirement {
     pub(super) fn new(
         config: ExecutorArtifactConfig,
-        state: Arc<dyn onnx_runtime_ep_api::ExecutorArtifactRequirementState>,
+        state: Arc<dyn onnx_runtime_ep_api::executor_artifacts::ExecutorArtifactRequirementState>,
     ) -> Self {
         Self { config, state }
     }
@@ -70,7 +70,7 @@ impl ProviderArtifactRequirement {
     pub(super) fn acquire_use(
         &self,
         config: ExecutorArtifactConfig,
-    ) -> Result<Box<dyn onnx_runtime_ep_api::ExecutorArtifactUseGuard>> {
+    ) -> Result<Box<dyn onnx_runtime_ep_api::executor_artifacts::ExecutorArtifactUseGuard>> {
         if self.config != config {
             return Err(SessionError::Internal(format!(
                 "baked provider-artifact requirement names provider {} executor {} generation {}, \
@@ -359,7 +359,8 @@ impl ProviderArtifactReadiness {
         ep: &dyn ExecutionProvider,
         config: ExecutorArtifactConfig,
         exact_requirement: Option<&CapturedProviderArtifactRequirement>,
-    ) -> Result<Option<Box<dyn onnx_runtime_ep_api::ExecutorArtifactUseGuard>>> {
+    ) -> Result<Option<Box<dyn onnx_runtime_ep_api::executor_artifacts::ExecutorArtifactUseGuard>>>
+    {
         self.require_complete(ep.name(), config.executor())?;
         let current = match &self.outcome {
             ProviderArtifactOutcome::Complete { requirement, .. } => requirement.as_ref(),

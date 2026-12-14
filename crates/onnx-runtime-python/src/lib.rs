@@ -511,8 +511,9 @@ fn trusted_cuda_provider(
     // The user explicitly opted in to the supplied native image or the
     // fixed, package-owned image resolved above.
     use onnx_runtime_session::{
-        PluginDeviceEnumeration, PluginDeviceFactory, PluginDeviceGeometry,
-        PluginExecutionProvider, StrictDevicePluginSpec,
+        PluginExecutionProvider, plugin_interop::PluginDeviceEnumeration,
+        plugin_interop::PluginDeviceFactory, plugin_interop::PluginDeviceGeometry,
+        plugin_interop::StrictDevicePluginSpec,
     };
     let spec = unsafe {
         StrictDevicePluginSpec::new(

@@ -13,7 +13,7 @@ pub(crate) fn record_kernel_metrics(
     outputs: &[TensorMut<'_>],
     flops: impl FnOnce() -> u64,
 ) {
-    onnx_runtime_ep_api::record_kernel_metrics("cuda", inputs, outputs, flops);
+    onnx_runtime_ep_api::tracing_helpers::record_kernel_metrics("cuda", inputs, outputs, flops);
 }
 
 /// Open a span for one worker's slice of a fanned-out node (`TraceVerbosity::Full`).
@@ -27,7 +27,7 @@ pub(crate) fn record_kernel_metrics(
 #[allow(dead_code)]
 #[inline]
 pub(crate) fn worker_span(label: &'static str) -> Option<impl Drop> {
-    onnx_runtime_ep_api::kernel_worker_span(label)
+    onnx_runtime_ep_api::tracing_helpers::kernel_worker_span(label)
 }
 
 pub(crate) fn product(values: impl IntoIterator<Item = usize>) -> u64 {

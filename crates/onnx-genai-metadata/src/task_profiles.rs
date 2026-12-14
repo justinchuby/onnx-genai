@@ -488,7 +488,7 @@ mod tests {
         document.schema_version = Some("v1.12".into());
         let profile = document.profiles.get_mut("relevance").unwrap();
         profile.version = "2".into();
-        profile.reranking = Some(crate::RerankingSpec {
+        profile.reranking = Some(crate::schema::RerankingSpec {
             query_images: vec!["request.query_picture".into()],
             document_images: vec!["request.doc_first".into(), "request.doc_second".into()],
         });
@@ -687,7 +687,7 @@ mod tests {
 #[derive(Debug, Clone, PartialEq)]
 pub struct EmbeddingContract {
     pub output: String,
-    pub pooling: Option<crate::PoolingSpec>,
+    pub pooling: Option<crate::schema::PoolingSpec>,
 }
 
 /// An embedding profile names an executable floating workflow output. A sequence
@@ -820,7 +820,7 @@ mod embedding_tests {
                 .to_string()
                 .contains("declare pooling")
         );
-        doc.profiles.get_mut("vectors").unwrap().pooling = Some(crate::PoolingSpec {
+        doc.profiles.get_mut("vectors").unwrap().pooling = Some(crate::schema::PoolingSpec {
             kind: crate::PoolingKind::Mean,
             axis: 1,
             normalize: true,

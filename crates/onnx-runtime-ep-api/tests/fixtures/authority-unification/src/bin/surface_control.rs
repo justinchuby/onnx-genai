@@ -1,4 +1,4 @@
-use onnx_runtime_ep_api::{
+use onnx_runtime_ep_api::executor_artifacts::{
     ExecutorArtifactGeneration, ExecutorArtifactPolicy, ExecutorArtifactProviderId,
     ExecutorArtifactReadinessEpoch, ExecutorArtifactReport, ExecutorArtifactState,
     ExecutorInstanceId, ExecutorRouteResidencyConfig,

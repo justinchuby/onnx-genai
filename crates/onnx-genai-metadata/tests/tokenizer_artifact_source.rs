@@ -1,4 +1,5 @@
-use onnx_genai_metadata::{TokenizerArtifact, TokenizerArtifactFormat};
+use onnx_genai_metadata::TokenizerArtifactFormat;
+use onnx_genai_metadata::schema::TokenizerArtifact;
 
 #[test]
 fn tokenizer_source_is_declared_independently_of_container_filename() {

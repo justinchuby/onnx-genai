@@ -314,13 +314,13 @@ fn strict_metal(
         std::env::var_os("NXRT_ML_DRIFT_TEST_PLUGIN").context("set NXRT_ML_DRIFT_TEST_PLUGIN")?,
     );
     Ok(Arc::new(PluginExecutionProvider::new(
-        onnx_runtime_session::NativePluginSpec::host(
+        onnx_runtime_session::plugin_interop::NativePluginSpec::host(
             plugin,
             Some("ml_drift:metal".into()),
             "ml_drift",
             "metal",
             Default::default(),
-            onnx_runtime_session::HostPluginPlacement::Exclusive,
+            onnx_runtime_session::plugin_interop::HostPluginPlacement::Exclusive,
         )?,
         cpu,
     )?))
@@ -10157,13 +10157,13 @@ fn gguf_local_mul_mat_declined_metal() -> anyhow::Result<()> {
         std::env::var_os("NXRT_ML_DRIFT_TEST_PLUGIN").context("set NXRT_ML_DRIFT_TEST_PLUGIN")?,
     );
     let provider = PluginExecutionProvider::new(
-        onnx_runtime_session::NativePluginSpec::host(
+        onnx_runtime_session::plugin_interop::NativePluginSpec::host(
             plugin,
             Some("ml_drift:metal".into()),
             "ml_drift",
             "metal",
             Default::default(),
-            onnx_runtime_session::HostPluginPlacement::AllowCpuFallback,
+            onnx_runtime_session::plugin_interop::HostPluginPlacement::AllowCpuFallback,
         )?,
         Arc::new(CpuExecutionProvider::new()?),
     )?;
@@ -10212,7 +10212,7 @@ fn check_gguf_local_mul_mat(
         .graph()
         .nodes
         .values()
-        .filter_map(onnx_runtime_session::plugin_shape_graph)
+        .filter_map(onnx_runtime_session::plugin_interop::plugin_shape_graph)
         .flat_map(|body| body.nodes.values())
         .any(|node| {
             node.domain == gguf_functions::DOMAIN && node.op_type == gguf_functions::PACKED_MUL_MAT
@@ -10329,7 +10329,7 @@ fn check_gguf_local_expert_mlp(
         .graph()
         .nodes
         .values()
-        .filter_map(onnx_runtime_session::plugin_shape_graph)
+        .filter_map(onnx_runtime_session::plugin_interop::plugin_shape_graph)
         .flat_map(|body| body.nodes.values())
         .any(|node| {
             node.domain == onnx_runtime_ir::gguf_functions::DOMAIN
@@ -10429,7 +10429,7 @@ fn check_gguf_local_grouped_projection(
         .graph()
         .nodes
         .values()
-        .filter_map(onnx_runtime_session::plugin_shape_graph)
+        .filter_map(onnx_runtime_session::plugin_interop::plugin_shape_graph)
         .flat_map(|body| body.nodes.values())
         .filter(|node| node.domain == "pkg.gguf")
         .count();

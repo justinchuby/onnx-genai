@@ -1438,7 +1438,7 @@ impl KernelCache {
         Ok(total)
     }
 
-    #[cfg(feature = "gpu-tests")]
+    #[cfg(all(test, feature = "gpu-tests"))]
     pub(super) fn inject_block_quantized_moe_traffic_fault_for_test(
         &self,
         fault: onnx_runtime_ep_cuda::kernels::block_quantized_moe::BlockQuantizedMoeTrafficFaultForTest,

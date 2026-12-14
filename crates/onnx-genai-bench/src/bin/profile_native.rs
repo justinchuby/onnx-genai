@@ -3174,8 +3174,8 @@ fn run_steady(args: &Args, model_dir: &Path, device: NativeDecodeDevice) -> Resu
         );
     }
     profile::reset();
-    onnx_runtime_session::reset_exec_phase_profile();
-    onnx_runtime_session::reset_dense_prefetch_gap_stats();
+    onnx_runtime_session::diagnostics::reset_exec_phase_profile();
+    onnx_runtime_session::diagnostics::reset_dense_prefetch_gap_stats();
     reset_cuda_offload_stats();
     let cuda_before = engine.native_cuda_debug_stats();
 
@@ -3259,7 +3259,7 @@ fn run_steady(args: &Args, model_dir: &Path, device: NativeDecodeDevice) -> Resu
     if profile::enabled() {
         println!("{}", profile::report(generated as u64));
     }
-    onnx_runtime_session::print_exec_phase_profile();
+    onnx_runtime_session::diagnostics::print_exec_phase_profile();
     Ok(())
 }
 
@@ -3913,7 +3913,7 @@ fn main() -> Result<()> {
     profile::reset();
     reset_cuda_offload_stats();
 
-    onnx_runtime_session::reset_dense_prefetch_gap_stats();
+    onnx_runtime_session::diagnostics::reset_dense_prefetch_gap_stats();
     reset_cuda_offload_stats();
 
     let stats_before = session.cuda_kv_debug_stats();

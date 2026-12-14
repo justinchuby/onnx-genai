@@ -581,13 +581,13 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
     }
     eprintln!("Session probe: loading provider");
     let provider = PluginExecutionProvider::new(
-        onnx_runtime_session::NativePluginSpec::host(
+        onnx_runtime_session::plugin_interop::NativePluginSpec::host(
             PathBuf::from("/plugins/onnx_runtime_ep_drift_plugin.wasm"),
             Some("ml_drift:webgpu".into()),
             "webgpu",
             "webgpu",
             Default::default(),
-            onnx_runtime_session::HostPluginPlacement::Exclusive,
+            onnx_runtime_session::plugin_interop::HostPluginPlacement::Exclusive,
         )?,
         Arc::new(CpuExecutionProvider::new()?),
     )?;
