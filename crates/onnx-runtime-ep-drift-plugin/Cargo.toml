@@ -31,8 +31,13 @@ anyhow.workspace = true
 onnx-runtime-loader.workspace = true
 onnx-runtime-memory-api.workspace = true
 onnx-runtime-memory-governor.workspace = true
+onnx-runtime-tracer.workspace = true
 prost.workspace = true
 tempfile = "3"
 
 [lints]
 workspace = true
+
+[[bench]]
+name = "ml_drift_decoder"
+harness = false

@@ -187,16 +187,13 @@ pub fn parse_device(input: &str) -> Result<DeviceChoice, String> {
 
 /// Parse a `--backend` value.
 pub fn parse_decode_backend(name: &str) -> Result<EngineDecodeBackend, String> {
-    match name {
-        "auto" => Ok(EngineDecodeBackend::Auto),
-        "ort" => Ok(EngineDecodeBackend::Ort),
-        "native" => Ok(EngineDecodeBackend::Native),
-        other => Err(format!(
-            "What: {other:?} is not a decode backend. \
+    name.parse::<EngineDecodeBackend>().map_err(|_| {
+        format!(
+            "What: {name:?} is not a decode backend. \
              Why: the choices are fixed by the engine, not by the model. \
              How: use auto, ort, or native."
-        )),
-    }
+        )
+    })
 }
 
 /// The name `--backend` would have been given for `backend`.

@@ -32,6 +32,7 @@ pub(crate) use state_bindings::fixed_slot_tests::compact_hybrid_verify_fixture;
 pub(crate) use state_bindings::fixed_slot_tests::compact_retained_verify_fixture;
 mod csa;
 mod cuda;
+mod cuda_policy;
 #[cfg(all(test, feature = "native-cuda"))]
 pub(crate) use cuda::fail_cuda_fixed_completion;
 mod external_kv;

@@ -44,7 +44,6 @@ libloading = { workspace = true }
 prost = { workspace = true }
 
 [dev-dependencies]
-onnx-runtime-ep-drift-plugin = { path = "../onnx-runtime-ep-drift-plugin" }
 # Cold benchmark bank provenance only; never part of timed Session.run.
 sha2 = { workspace = true }
 serde_json = { workspace = true }
@@ -70,7 +69,3 @@ harness = false
 name = "expert_cost_calibration"
 harness = false
 required-features = ["expert-cost-calibration"]
-
-[[bench]]
-name = "ml_drift_decoder"
-harness = false
