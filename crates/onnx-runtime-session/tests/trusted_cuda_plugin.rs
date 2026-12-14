@@ -7,8 +7,9 @@ use onnx_runtime_ir::{
     DataType, DeviceType, Graph, Node, NodeId, TensorData, WeightRef, static_shape,
 };
 use onnx_runtime_session::{
-    InferenceSession, PluginDeviceEnumeration, PluginDeviceFactory, PluginDeviceGeometry,
-    PluginExecutionProvider, StrictDevicePluginSpec, Tensor,
+    InferenceSession, PluginExecutionProvider, Tensor, plugin_interop::PluginDeviceEnumeration,
+    plugin_interop::PluginDeviceFactory, plugin_interop::PluginDeviceGeometry,
+    plugin_interop::StrictDevicePluginSpec,
 };
 
 fn cuda_plugin_path() -> Result<PathBuf, Box<dyn std::error::Error>> {
@@ -61,7 +62,7 @@ fn trusted_cuda_plugin_executes_without_cpu_fallback() -> Result<(), Box<dyn std
         InferenceSession::builder()
             .model_graph(relu_graph(extent), Default::default())
             .execution_provider(Arc::new(plugin))
-            .fallback_execution_provider(cpu.clone())
+            .cpu_fallback_provider(cpu.clone())
             .option("optimization", "none")
             .build()
     };
@@ -171,7 +172,7 @@ fn governed_cuda_plugin_denies_then_runs_with_host_funding()
         Ok(InferenceSession::builder()
             .model_graph(graph, Default::default())
             .execution_provider(Arc::new(plugin))
-            .fallback_execution_provider(cpu.clone())
+            .cpu_fallback_provider(cpu.clone())
             .option("optimization", "none")
             .build()?)
     };

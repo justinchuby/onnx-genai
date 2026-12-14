@@ -192,7 +192,7 @@ fn git_dependencies_expose_data_but_not_session_authority() {
     .expect("write git authority manifest");
     std::fs::write(
         source.join("control.rs"),
-        "use onnx_runtime_ep_api::{ExecutorArtifactPolicy, ExecutorArtifactProviderId, \
+        "use onnx_runtime_ep_api::executor_artifacts::{ExecutorArtifactPolicy, ExecutorArtifactProviderId, \
          ExecutorRouteResidencyConfig};\nuse onnx_runtime_ir::DeviceId;\nfn main() {\n    \
          let p = ExecutorArtifactPolicy::new(ExecutorArtifactProviderId::from_raw(1), \
          DeviceId::cuda(0), ExecutorRouteResidencyConfig::Disabled);\n    assert_eq!(p.device(), \

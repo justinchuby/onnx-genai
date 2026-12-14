@@ -4,13 +4,42 @@ use crate::schema::{
     EffectTransition, WorkflowBranchEffectMerge, WorkflowCarry, WorkflowLoopCarry,
     WorkflowLoopCarrySource, WorkflowLoopEffect, WorkflowNode, WorkflowSpec, WorkflowStep,
 };
-use crate::{ResolvedStatePlan, StateCarrySourceKind, resolve_state_plan};
+use crate::state_plan::{ResolvedStatePlan, StateCarrySourceKind, resolve_state_plan};
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct CompiledWorkflow {
-    pub initial_effects: BTreeMap<String, String>,
-    pub graph: WorkflowNode,
-    pub state_plan: ResolvedStatePlan,
+    initial_effects: BTreeMap<String, String>,
+    graph: WorkflowNode,
+    state_plan: ResolvedStatePlan,
+}
+
+impl CompiledWorkflow {
+    /// Initial effect tokens seeded for every effect domain referenced by the workflow.
+    #[must_use]
+    pub fn initial_effects(&self) -> &BTreeMap<String, String> {
+        &self.initial_effects
+    }
+
+    /// Lowered workflow graph.
+    #[must_use]
+    pub fn graph(&self) -> &WorkflowNode {
+        &self.graph
+    }
+
+    /// Resolved state plan paired with [`Self::graph`].
+    #[must_use]
+    pub fn state_plan(&self) -> &ResolvedStatePlan {
+        &self.state_plan
+    }
+
+    /// Apply a graph-preserving pass (such as execution-island grouping) whose
+    /// node rewrites keep [`Self::state_plan`] valid.
+    pub fn rewrite_graph_preserving_state_plan<R, E>(
+        &mut self,
+        rewrite: impl FnOnce(&mut WorkflowNode) -> Result<R, E>,
+    ) -> Result<R, E> {
+        rewrite(&mut self.graph)
+    }
 }
 
 pub fn compile_workflow(view: crate::WorkflowView<'_>) -> Result<CompiledWorkflow, String> {

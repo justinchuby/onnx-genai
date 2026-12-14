@@ -7,11 +7,13 @@
 use std::collections::BTreeMap;
 
 use onnx_genai_metadata::{
-    BatchLayout, ComponentContract, ComponentImplementation, InferenceMetadata, PaddedDimension,
-    PortRole, RuntimeInputRole, SemanticInputRole, ShapeRecurrence, StateGroupCapabilities,
-    StateKind, StatePortAlias, StateSemanticRole, StateUpdate, TensorContract, TensorDimension,
-    WorkflowBranchOutput, WorkflowComponent, WorkflowInput, WorkflowInputSource,
-    WorkflowStateScope, WorkflowStep, classify_session_state, resolve_state_plan,
+    BatchLayout, ComponentContract, ComponentImplementation, InferenceMetadata, PortRole,
+    RuntimeInputRole, SemanticInputRole, ShapeRecurrence, StateGroupCapabilities, StateKind,
+    StatePortAlias, StateUpdate, TensorContract, TensorDimension, WorkflowBranchOutput,
+    WorkflowComponent, WorkflowInput, WorkflowInputSource, WorkflowStateScope, WorkflowStep,
+    classify_session_state,
+    schema::PaddedDimension,
+    state_plan::{StateSemanticRole, StateUpdateRelation, resolve_state_plan},
     validate_metadata,
 };
 
@@ -546,10 +548,7 @@ fn graph_internal_token_context_uses_generic_ports_and_state_groups() {
         assert_eq!(state.semantic_role, StateSemanticRole::TokenContextHistory);
         let service = state.service.as_ref().expect("history has a state service");
         assert!(service.snapshot && service.fork);
-        assert_eq!(
-            state.update,
-            onnx_genai_metadata::StateUpdateRelation::Replace
-        );
+        assert_eq!(state.update, StateUpdateRelation::Replace);
         assert!(
             state.final_writer.is_some(),
             "{history} has an unambiguous committed successor"

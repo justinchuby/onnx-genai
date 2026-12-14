@@ -15,13 +15,13 @@ fn plugin() -> Arc<PluginExecutionProvider> {
     );
     Arc::new(
         PluginExecutionProvider::new(
-            crate::NativePluginSpec::host(
+            crate::plugin_interop::NativePluginSpec::host(
                 library.into(),
                 None,
                 "mlx",
                 "mlx",
                 Default::default(),
-                crate::HostPluginPlacement::AllowCpuFallback,
+                crate::plugin_interop::HostPluginPlacement::AllowCpuFallback,
             )
             .unwrap(),
             cpu,

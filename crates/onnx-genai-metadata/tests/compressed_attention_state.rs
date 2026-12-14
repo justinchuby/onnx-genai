@@ -2,9 +2,10 @@ use std::path::Path;
 
 use onnx_genai_metadata::{
     COMPRESSED_STATE_SCHEMA_VERSION, CompressedRecordFormat, CompressionRatio,
-    StateGroupProperties, StateKind, StatePortRole, StateSemanticRole, StateUpdate,
-    inference_metadata_schema_json, load_metadata_from_dir, parse_metadata, parse_metadata_json,
-    resolve_state_plan, validate_metadata, version,
+    StateGroupProperties, StateKind, StatePortRole, StateUpdate, inference_metadata_schema_json,
+    load_metadata_from_dir, parse_metadata, parse_metadata_json,
+    state_plan::{StateCoordinateDomain, StateSemanticRole, resolve_state_plan},
+    validate_metadata, version,
 };
 
 fn fixture() -> onnx_genai_metadata::InferenceMetadata {
@@ -158,7 +159,7 @@ fn assert_accepted_in_every_input_form(label: &str, document: &serde_json::Value
 
 fn state_service(
     metadata: &mut onnx_genai_metadata::InferenceMetadata,
-) -> &mut onnx_genai_metadata::StateServiceContract {
+) -> &mut onnx_genai_metadata::schema::StateServiceContract {
     &mut metadata
         .pipeline
         .as_mut()
@@ -560,7 +561,7 @@ fn compressed_records_and_carries_are_attention_state() {
     let records = plan.group("compressed_records.0").unwrap();
     assert_eq!(
         records.coordinate.unwrap().domain,
-        onnx_genai_metadata::StateCoordinateDomain::CompressedRecords
+        StateCoordinateDomain::CompressedRecords
     );
     assert!(
         plan.group("compressed_carries.0")

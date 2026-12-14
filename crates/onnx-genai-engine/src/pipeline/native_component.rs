@@ -1376,7 +1376,7 @@ fn discover_in_place_kv_pairs(
     let mut seen_outputs: std::collections::HashSet<usize> = std::collections::HashSet::new();
 
     for producer in graph.nodes.values() {
-        let Some(body) = onnx_runtime_session::plugin_shape_graph(producer) else {
+        let Some(body) = onnx_runtime_session::plugin_interop::plugin_shape_graph(producer) else {
             continue;
         };
         for &body_out in &body.outputs {
@@ -1433,7 +1433,7 @@ fn discover_in_place_kv_pairs(
             if seen_outputs.contains(&output_slot) {
                 continue;
             }
-            if onnx_runtime_session::plugin_supports_host_alias(
+            if onnx_runtime_session::plugin_interop::plugin_supports_host_alias(
                 producer,
                 past_name,
                 present_name,
@@ -1498,7 +1498,7 @@ fn try_run_native_component_host_in_place_kv(
             return Ok(None);
         };
         let producer = native.session.graph().node(pair.producer);
-        if !onnx_runtime_session::plugin_supports_host_alias(
+        if !onnx_runtime_session::plugin_interop::plugin_supports_host_alias(
             producer,
             &pair.past,
             &pair.present,
@@ -1843,7 +1843,7 @@ fn load_native_component(
         )
         .load_limits(*limits)
         .option("optimization", optimization)
-        .fallback_execution_provider(Arc::clone(&cpu));
+        .cpu_fallback_provider(Arc::clone(&cpu));
     if let Some(admission) = mapping_admission {
         builder = builder.external_weight_mapping_admission(admission);
     }
@@ -2280,7 +2280,7 @@ impl NativeProposerGraph {
 
     pub(crate) fn executor(
         self: &Arc<Self>,
-    ) -> Box<dyn onnx_genai_model_io::ProposerGraphExecution> {
+    ) -> Box<dyn onnx_genai_model_io::interop::ProposerGraphExecution> {
         Box::new(NativeProposerExecution {
             head: Arc::clone(self),
         })
@@ -2314,7 +2314,7 @@ fn proposer_backend_error(
         source: error.into_boxed_dyn_error(),
     }
 }
-impl onnx_genai_model_io::ProposerGraphExecution for NativeProposerExecution {
+impl onnx_genai_model_io::interop::ProposerGraphExecution for NativeProposerExecution {
     fn run(&mut self, inputs: &[(&str, &Value)]) -> onnx_genai_model_io::Result<Vec<Value>> {
         use onnx_genai_model_io::GraphIo;
         let component = &self.head.component_name;

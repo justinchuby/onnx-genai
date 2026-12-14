@@ -1,7 +1,7 @@
 //! Backend-independent proposer graph execution and the explicit ORT adapter.
 use crate::session_owner::OrtSessionOwner;
 use crate::{GraphIo, IoBinding, MemoryInfo, OrtError, Result, TensorInfo, Value};
-use onnx_genai_model_io::ProposerGraphExecution;
+use onnx_genai_model_io::interop::ProposerGraphExecution;
 
 pub(crate) struct OrtProposerGraphExecution<'a> {
     // The binding releases before its session owner.

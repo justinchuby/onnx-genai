@@ -203,13 +203,13 @@ fn check(compiled: bool) {
     let resources = Arc::new(ExecutionResources::new(domain, scopes).unwrap());
     let plugin = Arc::new(
         crate::PluginExecutionProvider::new(
-            crate::NativePluginSpec::host(
+            crate::plugin_interop::NativePluginSpec::host(
                 path.into(),
                 None,
                 "registered_input_fixture",
                 "mlx",
                 Default::default(),
-                crate::HostPluginPlacement::AllowCpuFallback,
+                crate::plugin_interop::HostPluginPlacement::AllowCpuFallback,
             )
             .unwrap(),
             cpu.clone(),
@@ -402,13 +402,13 @@ fn mlx_fixed_scatter_copies_only_one_aliased_row() {
     );
     let plugin = Arc::new(
         crate::PluginExecutionProvider::new(
-            crate::NativePluginSpec::host(
+            crate::plugin_interop::NativePluginSpec::host(
                 path.into(),
                 None,
                 "mlx_scatter_fixture",
                 "metal",
                 Default::default(),
-                crate::HostPluginPlacement::Exclusive,
+                crate::plugin_interop::HostPluginPlacement::Exclusive,
             )
             .unwrap(),
             cpu.clone(),
@@ -424,15 +424,15 @@ fn mlx_fixed_scatter_copies_only_one_aliased_row() {
         .graph()
         .nodes
         .values()
-        .find(|node| crate::plugin_shape_graph(node).is_some())
+        .find(|node| crate::plugin_interop::plugin_shape_graph(node).is_some())
         .expect("fixture must execute through the compiled MLX partition");
-    assert!(crate::plugin_supports_host_alias(
+    assert!(crate::plugin_interop::plugin_supports_host_alias(
         partition, "data", "present", "slot", 2, 1
     ));
-    assert!(!crate::plugin_supports_host_alias(
+    assert!(!crate::plugin_interop::plugin_supports_host_alias(
         partition, "data", "present", "slot", 2, 2
     ));
-    assert!(!crate::plugin_supports_host_alias(
+    assert!(!crate::plugin_interop::plugin_supports_host_alias(
         partition, "data", "present", "other", 2, 1
     ));
     let dims = vec![1, 2, 8, 4];
@@ -600,13 +600,13 @@ fn mlx_linear_tensor_scatter_publishes_only_the_aliased_interval() {
     let cpu = Arc::new(CpuExecutionProvider::new().unwrap());
     let plugin = Arc::new(
         crate::PluginExecutionProvider::new(
-            crate::NativePluginSpec::host(
+            crate::plugin_interop::NativePluginSpec::host(
                 path.into(),
                 None,
                 "mlx_tensor_scatter_fixture",
                 "metal",
                 Default::default(),
-                crate::HostPluginPlacement::Exclusive,
+                crate::plugin_interop::HostPluginPlacement::Exclusive,
             )
             .unwrap(),
             cpu,
@@ -817,13 +817,13 @@ fn completion_gate(mode: u32, scoped: bool) {
         );
         let plugin = Arc::new(
             crate::PluginExecutionProvider::new(
-                crate::NativePluginSpec::host(
+                crate::plugin_interop::NativePluginSpec::host(
                     worker_path.clone(),
                     None,
                     "completion_gate_fixture",
                     "mlx",
                     Default::default(),
-                    crate::HostPluginPlacement::AllowCpuFallback,
+                    crate::plugin_interop::HostPluginPlacement::AllowCpuFallback,
                 )
                 .unwrap(),
                 cpu.clone(),

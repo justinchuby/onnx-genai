@@ -52,7 +52,7 @@ struct CudaDecliningAbs {
 impl ExecutionProvider for CudaDecliningAbs {
     fn consume_route_residency_at_boundary_for_executor(
         &self,
-        executor: onnx_runtime_ep_api::ExecutorInstanceId,
+        executor: onnx_runtime_ep_api::executor_artifacts::ExecutorInstanceId,
     ) -> EpResult<()> {
         self.inner
             .consume_route_residency_at_boundary_for_executor(executor)

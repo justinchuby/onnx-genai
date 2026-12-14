@@ -68,37 +68,49 @@ pub mod weight;
 pub mod workspace;
 pub use workspace::{WorkspaceContextKey, WorkspaceContextReader, WorkspaceLayout};
 
-pub use abi::{LegacyOrtEp, PluginCompiledKernel, PluginExecutionPlan, SubgraphClaim};
+pub mod executor_artifacts {
+    //! Executor-level artifact lifecycle and route-residency bookkeeping.
+    pub use crate::provider::{
+        ExecutorArtifactGeneration, ExecutorArtifactPending, ExecutorArtifactPolicy,
+        ExecutorArtifactProviderId, ExecutorArtifactReadinessEpoch, ExecutorArtifactReport,
+        ExecutorArtifactRequirementState, ExecutorArtifactState, ExecutorArtifactUseGuard,
+        ExecutorInstanceId, ExecutorKernelScope, ExecutorRouteResidencyConfig,
+    };
+}
+
+pub mod tracing_helpers {
+    //! Kernel-variant and worker tracing constants and recording helpers.
+    pub use crate::kernel::{
+        ARG_BYTES, ARG_DEVICE, ARG_FLOPS, ARG_KERNEL_VARIANT, ARG_KERNEL_VARIANT_REASON,
+        CAT_KERNEL_WORKER, kernel_variant_tracing_enabled, kernel_worker_span,
+        record_kernel_metrics, record_kernel_variant_selection,
+        record_kernel_variant_stage_selection,
+    };
+}
+
 pub use epcontext::{EpContext, EpContextRegistry, build_ep_context_registry};
 pub use error::{EpError, Result};
 pub use host_parallel::HostParallel;
 pub use kernel::{
-    ARG_BYTES, ARG_DEVICE, ARG_FLOPS, ARG_KERNEL_VARIANT, ARG_KERNEL_VARIANT_REASON,
-    BlockQuantizedMoeTraffic, CAT_KERNEL_WORKER, CaptureSupport, Cost, DeviceGraphResource,
-    HostAdmissionAttempt, HostAdmissionDecision, HostAdmissionRequirement, HostKernelData,
-    HostKernelInput, HostKernelOutput, HostStringInput, HostWorkspaceOffer, ImmutableConstantOwner,
-    Kernel, KernelConstantInput, KernelInput, KernelMatch, KernelShapeFacts, KernelSizedOutput,
+    BlockQuantizedMoeTraffic, CaptureSupport, Cost, DeviceGraphResource, HostAdmissionAttempt,
+    HostAdmissionDecision, HostAdmissionRequirement, HostKernelData, HostKernelInput,
+    HostKernelOutput, HostStringInput, HostWorkspaceOffer, ImmutableConstantOwner, Kernel,
+    KernelConstantInput, KernelInput, KernelMatch, KernelShapeFacts, KernelSizedOutput,
     KernelSizedOutputMetadata, KernelSizedOutputPolicy, KernelVariantSelection, NodeRunState,
     OutputMetadata, ResolvedWorkspace, ShapeEvolution, TensorMetadata, ViewOutput,
     WorkspaceAdmissionRequest, WorkspaceCaptureSpan, WorkspaceExecutionPreparation,
     WorkspaceLifetime, WorkspacePlanning, WorkspacePreparation, WorkspaceRequirement,
-    WorkspaceTightFloor, WorkspaceView, kernel_variant_tracing_enabled, kernel_worker_span,
-    record_kernel_metrics, record_kernel_variant_selection, record_kernel_variant_stage_selection,
-    structural_input_bytes,
+    WorkspaceTightFloor, WorkspaceView, structural_input_bytes,
 };
 pub use provider::{
     ArgmaxTieBreak, BoundBufferOwnership, BufferRetirement, CaptureRegionShapeStatus, DeviceBuffer,
     DeviceGraphOwner, DeviceGraphSlot, DeviceGraphToken, DeviceValidationCompletion,
     DeviceValidationOwner, DeviceValidationRegistration, DeviceValidationToken, EpConfig, EpId,
-    ExecutionProvider, ExecutorArtifactGeneration, ExecutorArtifactPending, ExecutorArtifactPolicy,
-    ExecutorArtifactProviderId, ExecutorArtifactReadinessEpoch, ExecutorArtifactReport,
-    ExecutorArtifactRequirementState, ExecutorArtifactState, ExecutorArtifactUseGuard,
-    ExecutorInstanceId, ExecutorKernelScope, ExecutorRouteResidencyConfig,
-    ExternalDeviceAllocation, Fence, GraphKernelClaims, GraphKernelCompiler, GraphKernelRequest,
-    GraphKernelScope, HostPayloadFunding, HostToDeviceCopier, HostWorkspaceExecutionProof,
-    NestedGraphPolicy, RawDeviceAllocationSiteStats, SealedDeviceAllocation, StableInputBacking,
-    StructuralCaptureDecline, SynchronousHostWorkspace, TensorBodyOutputStorage, TensorBodyRequest,
-    WorkspaceAllocation, WorkspaceUpgradeAttempts,
+    ExecutionProvider, ExternalDeviceAllocation, Fence, GraphKernelClaims, GraphKernelCompiler,
+    GraphKernelRequest, GraphKernelScope, HostPayloadFunding, HostToDeviceCopier,
+    HostWorkspaceExecutionProof, NestedGraphPolicy, RawDeviceAllocationSiteStats,
+    SealedDeviceAllocation, StableInputBacking, StructuralCaptureDecline, SynchronousHostWorkspace,
+    TensorBodyOutputStorage, TensorBodyRequest, WorkspaceAllocation, WorkspaceUpgradeAttempts,
 };
 mod expert_placement;
 pub use expert_placement::{ExpertCachePolicy, ExpertCostEstimate, ExpertPlacementPolicy};

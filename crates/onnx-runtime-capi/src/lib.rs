@@ -175,7 +175,8 @@ fn map_session_error(err: &SessionError) -> OrtErrorCode {
         | E::OptionalOp { .. }
         | E::ControlFlow { .. }
         | E::HeterogeneousPlacementRequired { .. }
-        | E::HeterogeneousExecutionUnsupported { .. } => OrtErrorCode::Fail,
+        | E::HeterogeneousExecutionUnsupported { .. }
+        | _ => OrtErrorCode::Fail,
     }
 }
 

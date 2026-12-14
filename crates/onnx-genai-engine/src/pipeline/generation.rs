@@ -298,8 +298,8 @@ fn validate_runtime_managed_values(
         if !is_decode {
             continue;
         }
-        let state_plan =
-            state_plan.get_or_init(|| onnx_genai_metadata::resolve_state_plan(workflow));
+        let state_plan = state_plan
+            .get_or_init(|| onnx_genai_metadata::state_plan::resolve_state_plan(workflow));
         let runtime_cells: HashSet<&str> = state_plan
             .cells()
             .filter_map(|(_, cell)| {
@@ -308,7 +308,7 @@ fn validate_runtime_managed_values(
                     .any(|reader| {
                         matches!(
                             reader,
-                            onnx_genai_metadata::StateReader::ComponentPort { .. }
+                            onnx_genai_metadata::state_plan::StateReader::ComponentPort { .. }
                         )
                     })
                     .then_some(cell.source.binding.as_str())
@@ -1753,11 +1753,11 @@ pub(crate) fn runtime_managed_seeds(workflow: &WorkflowSpec) -> HashSet<String> 
     }
     let mut seeds: HashSet<String> = HashSet::new();
     let mut non_runtime_seeds: HashSet<String> = HashSet::new();
-    for (_, cell) in onnx_genai_metadata::resolve_state_plan(workflow).cells() {
+    for (_, cell) in onnx_genai_metadata::state_plan::resolve_state_plan(workflow).cells() {
         let group_backed = cell.readers.iter().any(|reader| {
             matches!(
                 reader,
-                onnx_genai_metadata::StateReader::ComponentPort { .. }
+                onnx_genai_metadata::state_plan::StateReader::ComponentPort { .. }
             )
         });
         if group_backed {

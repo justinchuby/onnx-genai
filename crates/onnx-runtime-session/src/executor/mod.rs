@@ -52,14 +52,15 @@ use crate::input::RunInput;
 use onnx_runtime_ep_api::{
     CaptureRegionShapeStatus, DeviceBuffer, DeviceGraphOwner, DeviceGraphSlot, DeviceGraphToken,
     DevicePtr, DevicePtrMut, DeviceValidationRegistration, DeviceValidationToken, EpError,
-    ExecutionProvider, ExecutorArtifactGeneration, ExecutorArtifactPending, ExecutorArtifactPolicy,
-    ExecutorArtifactReadinessEpoch, ExecutorArtifactState, ExecutorInstanceId,
-    ExecutorRouteResidencyConfig, ExternalMmapRegion, FinalizedExpertBank, FinalizedExpertWeight,
-    Kernel, KernelConstantInput, KernelInput, KernelMatch, KernelShapeFacts, LazyWeight,
+    ExecutionProvider, ExternalMmapRegion, FinalizedExpertBank, FinalizedExpertWeight, Kernel,
+    KernelConstantInput, KernelInput, KernelMatch, KernelShapeFacts, LazyWeight,
     LazyWeightBoundary, OutputMetadata, ResidentWeight, ShapeEvolution, StructuralCaptureDecline,
     TensorBacking, TensorMetadata, TensorMut, TensorView, WeightHandle, WorkspaceAllocation,
-    WorkspaceLifetime, WorkspaceRequirement, WorkspaceView, expert_weight_groups,
-    lazy_weight_candidates,
+    WorkspaceLifetime, WorkspaceRequirement, WorkspaceView,
+    executor_artifacts::ExecutorArtifactGeneration, executor_artifacts::ExecutorArtifactPending,
+    executor_artifacts::ExecutorArtifactPolicy, executor_artifacts::ExecutorArtifactReadinessEpoch,
+    executor_artifacts::ExecutorArtifactState, executor_artifacts::ExecutorInstanceId,
+    executor_artifacts::ExecutorRouteResidencyConfig, expert_weight_groups, lazy_weight_candidates,
 };
 use smallvec::SmallVec;
 
@@ -184,7 +185,7 @@ impl ExecutorArtifactConfig {
         self.executor
     }
 
-    fn provider(self) -> onnx_runtime_ep_api::ExecutorArtifactProviderId {
+    fn provider(self) -> onnx_runtime_ep_api::executor_artifacts::ExecutorArtifactProviderId {
         self.policy.provider()
     }
 

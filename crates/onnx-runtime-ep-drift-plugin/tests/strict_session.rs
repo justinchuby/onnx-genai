@@ -251,13 +251,13 @@ fn packed_expert_projection() -> anyhow::Result<()> {
     };
     let cpu = Arc::new(CpuExecutionProvider::new()?);
     let provider = Arc::new(PluginExecutionProvider::new(
-        onnx_runtime_session::NativePluginSpec::host(
+        onnx_runtime_session::plugin_interop::NativePluginSpec::host(
             path,
             Some("ml_drift:metal".into()),
             "ml_drift",
             "metal",
             Default::default(),
-            onnx_runtime_session::HostPluginPlacement::Exclusive,
+            onnx_runtime_session::plugin_interop::HostPluginPlacement::Exclusive,
         )?,
         cpu.clone(),
     )?);
@@ -588,10 +588,10 @@ fn packed_expert_projection() -> anyhow::Result<()> {
                         .graph()
                         .nodes
                         .values()
-                        .all(onnx_runtime_session::is_plugin_fused_node),
+                        .all(onnx_runtime_session::plugin_interop::is_plugin_fused_node),
                 "{format:?}: the complete source must be claimed by the real plugin"
             );
-            let source = onnx_runtime_session::plugin_shape_graph(
+            let source = onnx_runtime_session::plugin_interop::plugin_shape_graph(
                 session.graph().nodes.values().next().unwrap(),
             )
             .context("missing plugin source graph")?;
@@ -727,13 +727,13 @@ fn packed_matrix_projection() -> anyhow::Result<()> {
         domain.funding(DeviceKey::HOST)?,
     )?);
     let provider = Arc::new(PluginExecutionProvider::new(
-        onnx_runtime_session::NativePluginSpec::host(
+        onnx_runtime_session::plugin_interop::NativePluginSpec::host(
             path,
             Some("ml_drift:metal".into()),
             "ml_drift",
             "metal",
             Default::default(),
-            onnx_runtime_session::HostPluginPlacement::Exclusive,
+            onnx_runtime_session::plugin_interop::HostPluginPlacement::Exclusive,
         )?,
         cpu.clone(),
     )?);
@@ -1083,7 +1083,7 @@ fn packed_matrix_projection() -> anyhow::Result<()> {
                 .values()
                 .next()
                 .context("missing plugin node")?;
-            let source = onnx_runtime_session::plugin_shape_graph(node)
+            let source = onnx_runtime_session::plugin_interop::plugin_shape_graph(node)
                 .context("missing plugin source graph")?;
             assert_eq!(source.nodes.len(), if swiglu { 11 } else { 6 });
         }
@@ -1141,13 +1141,13 @@ fn packed_matrix_decode_tiles() -> anyhow::Result<()> {
         std::env::var_os("NXRT_ML_DRIFT_TEST_PLUGIN").context("select the Drift Metal plugin")?,
     );
     let provider = Arc::new(PluginExecutionProvider::new(
-        onnx_runtime_session::NativePluginSpec::host(
+        onnx_runtime_session::plugin_interop::NativePluginSpec::host(
             path,
             Some("ml_drift:metal".into()),
             "ml_drift",
             "metal",
             Default::default(),
-            onnx_runtime_session::HostPluginPlacement::Exclusive,
+            onnx_runtime_session::plugin_interop::HostPluginPlacement::Exclusive,
         )?,
         Arc::new(CpuExecutionProvider::new()?),
     )?);
@@ -8242,13 +8242,13 @@ fn check_matrix_fp64_cpu_fallback(
 ) -> anyhow::Result<()> {
     let cpu = Arc::new(CpuExecutionProvider::new()?);
     let fallback = Arc::new(PluginExecutionProvider::new(
-        onnx_runtime_session::NativePluginSpec::host(
+        onnx_runtime_session::plugin_interop::NativePluginSpec::host(
             library.to_owned(),
             Some(format!("ml_drift:{device}")),
             "ml_drift",
             device,
             Default::default(),
-            onnx_runtime_session::HostPluginPlacement::AllowCpuFallback,
+            onnx_runtime_session::plugin_interop::HostPluginPlacement::AllowCpuFallback,
         )?,
         cpu,
     )?);
@@ -8453,7 +8453,7 @@ fn check_sum_to_shape(
 fn check_sum_to_shape_model_bytes(path: &std::path::Path, device: &str) -> anyhow::Result<()> {
     use onnx_runtime_ir::{onnax, onnx};
     use onnx_runtime_loader::{Model, encode_model};
-    use onnx_runtime_session::is_plugin_fused_node;
+    use onnx_runtime_session::plugin_interop::is_plugin_fused_node;
     use prost::Message as _;
 
     let model = |dtype, spoofed: bool| -> anyhow::Result<Vec<u8>> {
@@ -8487,7 +8487,7 @@ fn check_sum_to_shape_model_bytes(path: &std::path::Path, device: &str) -> anyho
     let cpu = Arc::new(CpuExecutionProvider::new()?);
     let provider = |placement| {
         PluginExecutionProvider::new(
-            onnx_runtime_session::NativePluginSpec::host(
+            onnx_runtime_session::plugin_interop::NativePluginSpec::host(
                 path.to_path_buf(),
                 Some(format!("ml_drift:{device}")),
                 "ml_drift",
@@ -8506,7 +8506,7 @@ fn check_sum_to_shape_model_bytes(path: &std::path::Path, device: &str) -> anyho
     let mut strict = InferenceSession::builder()
         .model_bytes(model(DataType::Float32, false)?)
         .execution_provider(Arc::new(provider(
-            onnx_runtime_session::HostPluginPlacement::Exclusive,
+            onnx_runtime_session::plugin_interop::HostPluginPlacement::Exclusive,
         )?))
         .build()
         .context("build retained FP32 SumToShape ONNX model")?;
@@ -8529,7 +8529,7 @@ fn check_sum_to_shape_model_bytes(path: &std::path::Path, device: &str) -> anyho
     let mut spoofed = InferenceSession::builder()
         .model_bytes(model(DataType::Float32, true)?)
         .execution_provider(Arc::new(provider(
-            onnx_runtime_session::HostPluginPlacement::Exclusive,
+            onnx_runtime_session::plugin_interop::HostPluginPlacement::Exclusive,
         )?))
         .build()
         .context("build ONNX function with reserved name and different body")?;
@@ -8551,7 +8551,7 @@ fn check_sum_to_shape_model_bytes(path: &std::path::Path, device: &str) -> anyho
     let mut reflected = InferenceSession::builder()
         .model_graph(graph, weights)
         .execution_provider(Arc::new(provider(
-            onnx_runtime_session::HostPluginPlacement::AllowCpuFallback,
+            onnx_runtime_session::plugin_interop::HostPluginPlacement::AllowCpuFallback,
         )?))
         .build()
         .context("build reflected function with a changed executable body")?;
@@ -8583,7 +8583,7 @@ fn check_sum_to_shape_model_bytes(path: &std::path::Path, device: &str) -> anyho
         }],
         ..Default::default()
     });
-    let plugin = provider(onnx_runtime_session::HostPluginPlacement::Exclusive)?;
+    let plugin = provider(onnx_runtime_session::plugin_interop::HostPluginPlacement::Exclusive)?;
     let guard_observed = std::cell::Cell::new(false);
     let (inlined, _) = onnx_runtime_loader::load_model_bytes_with_weights_filtered(
         &shadowed.encode_to_vec(),
@@ -8753,13 +8753,13 @@ fn check_verified_onnax_attention_model_bytes(
     use prost::Message as _;
     let cpu = Arc::new(CpuExecutionProvider::new()?);
     let provider = Arc::new(PluginExecutionProvider::new(
-        onnx_runtime_session::NativePluginSpec::host(
+        onnx_runtime_session::plugin_interop::NativePluginSpec::host(
             path.to_path_buf(),
             Some(format!("ml_drift:{device}")),
             "ml_drift",
             device,
             Default::default(),
-            onnx_runtime_session::HostPluginPlacement::Exclusive,
+            onnx_runtime_session::plugin_interop::HostPluginPlacement::Exclusive,
         )?,
         cpu,
     )?);
@@ -8937,13 +8937,13 @@ fn check_verified_onnax_causal_dv(path: &std::path::Path, device: &str) -> anyho
     use prost::Message as _;
 
     let provider = Arc::new(PluginExecutionProvider::new(
-        onnx_runtime_session::NativePluginSpec::host(
+        onnx_runtime_session::plugin_interop::NativePluginSpec::host(
             path.to_path_buf(),
             Some(format!("ml_drift:{device}")),
             "ml_drift",
             device,
             Default::default(),
-            onnx_runtime_session::HostPluginPlacement::Exclusive,
+            onnx_runtime_session::plugin_interop::HostPluginPlacement::Exclusive,
         )?,
         Arc::new(CpuExecutionProvider::new()?),
     )?);
@@ -9064,13 +9064,13 @@ fn check_verified_onnax_centered_pullback(
     use prost::Message as _;
 
     let provider = Arc::new(PluginExecutionProvider::new(
-        onnx_runtime_session::NativePluginSpec::host(
+        onnx_runtime_session::plugin_interop::NativePluginSpec::host(
             path.to_path_buf(),
             Some(format!("ml_drift:{device}")),
             "ml_drift",
             device,
             Default::default(),
-            onnx_runtime_session::HostPluginPlacement::Exclusive,
+            onnx_runtime_session::plugin_interop::HostPluginPlacement::Exclusive,
         )?,
         Arc::new(CpuExecutionProvider::new()?),
     )?);
@@ -9197,13 +9197,13 @@ fn check_verified_onnax_masked_implicit(
     use prost::Message as _;
 
     let provider = Arc::new(PluginExecutionProvider::new(
-        onnx_runtime_session::NativePluginSpec::host(
+        onnx_runtime_session::plugin_interop::NativePluginSpec::host(
             path.to_path_buf(),
             Some(format!("ml_drift:{device}")),
             "ml_drift",
             device,
             Default::default(),
-            onnx_runtime_session::HostPluginPlacement::Exclusive,
+            onnx_runtime_session::plugin_interop::HostPluginPlacement::Exclusive,
         )?,
         Arc::new(CpuExecutionProvider::new()?),
     )?);
@@ -9377,13 +9377,13 @@ fn check_verified_onnax_opset_range(path: &std::path::Path, device: &str) -> any
     use prost::Message as _;
 
     let provider = Arc::new(PluginExecutionProvider::new(
-        onnx_runtime_session::NativePluginSpec::host(
+        onnx_runtime_session::plugin_interop::NativePluginSpec::host(
             path.to_path_buf(),
             Some(format!("ml_drift:{device}")),
             "ml_drift",
             device,
             Default::default(),
-            onnx_runtime_session::HostPluginPlacement::Exclusive,
+            onnx_runtime_session::plugin_interop::HostPluginPlacement::Exclusive,
         )?,
         Arc::new(CpuExecutionProvider::new()?),
     )?);
@@ -11177,13 +11177,13 @@ fn check_top_k_payloads(path: &std::path::Path, device: &str) -> anyhow::Result<
     use onnx_runtime_loader::{Model, encode_model};
 
     let provider = Arc::new(PluginExecutionProvider::new(
-        onnx_runtime_session::NativePluginSpec::host(
+        onnx_runtime_session::plugin_interop::NativePluginSpec::host(
             path.to_path_buf(),
             Some(format!("ml_drift:{device}")),
             "ml_drift",
             device,
             Default::default(),
-            onnx_runtime_session::HostPluginPlacement::Exclusive,
+            onnx_runtime_session::plugin_interop::HostPluginPlacement::Exclusive,
         )?,
         Arc::new(CpuExecutionProvider::new()?),
     )?);
@@ -18309,13 +18309,13 @@ fn strict_numeric_cast() -> anyhow::Result<()> {
     let device = std::env::var("NXRT_ML_DRIFT_TEST_DEVICE").unwrap_or_else(|_| "metal".into());
     let cpu = Arc::new(CpuExecutionProvider::new()?);
     let provider = Arc::new(PluginExecutionProvider::new(
-        onnx_runtime_session::NativePluginSpec::host(
+        onnx_runtime_session::plugin_interop::NativePluginSpec::host(
             path,
             Some(format!("ml_drift:{device}")),
             "ml_drift",
             &device,
             Default::default(),
-            onnx_runtime_session::HostPluginPlacement::Exclusive,
+            onnx_runtime_session::plugin_interop::HostPluginPlacement::Exclusive,
         )?,
         cpu.clone(),
     )?);
@@ -18539,13 +18539,13 @@ fn strict_session() -> anyhow::Result<()> {
     };
     let cpu = Arc::new(CpuExecutionProvider::new()?);
     let provider = Arc::new(PluginExecutionProvider::new(
-        onnx_runtime_session::NativePluginSpec::host(
+        onnx_runtime_session::plugin_interop::NativePluginSpec::host(
             path.clone(),
             Some(format!("ml_drift:{device}")),
             "ml_drift",
             &device,
             Default::default(),
-            onnx_runtime_session::HostPluginPlacement::Exclusive,
+            onnx_runtime_session::plugin_interop::HostPluginPlacement::Exclusive,
         )?,
         cpu,
     )?);
@@ -20620,13 +20620,13 @@ fn strict_whole_partition() -> anyhow::Result<()> {
             .context("set NXRT_ML_DRIFT_TEST_PLUGIN to the built nxrt Drift EP")?,
     );
     let provider = PluginExecutionProvider::new(
-        onnx_runtime_session::NativePluginSpec::host(
+        onnx_runtime_session::plugin_interop::NativePluginSpec::host(
             path,
             Some("ml_drift:metal".to_string()),
             "ml_drift",
             "metal",
             Default::default(),
-            onnx_runtime_session::HostPluginPlacement::Exclusive,
+            onnx_runtime_session::plugin_interop::HostPluginPlacement::Exclusive,
         )?,
         Arc::new(CpuExecutionProvider::new()?),
     )?;
@@ -20664,7 +20664,7 @@ fn strict_whole_partition() -> anyhow::Result<()> {
     );
     let node = session.graph().nodes.values().next().unwrap();
     assert_eq!(
-        onnx_runtime_session::plugin_shape_graph(node)
+        onnx_runtime_session::plugin_interop::plugin_shape_graph(node)
             .unwrap()
             .nodes
             .len(),

@@ -198,11 +198,7 @@ pub fn parse_decode_backend(name: &str) -> Result<EngineDecodeBackend, String> {
 
 /// The name `--backend` would have been given for `backend`.
 pub fn decode_backend_name(backend: EngineDecodeBackend) -> &'static str {
-    match backend {
-        EngineDecodeBackend::Auto => "auto",
-        EngineDecodeBackend::Ort => "ort",
-        EngineDecodeBackend::Native => "native",
-    }
+    backend.as_str()
 }
 
 /// Parse a `--vram-limit` / `--host-ram-limit` value.

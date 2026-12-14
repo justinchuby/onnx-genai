@@ -1965,7 +1965,7 @@ mod tests {
         publication_mode: onnx_genai_metadata::WorkflowPublicationMode,
     ) {
         let workflow = revision_workflow(publication_mode);
-        let state_plan = onnx_genai_metadata::resolve_state_plan(&workflow);
+        let state_plan = onnx_genai_metadata::state_plan::resolve_state_plan(&workflow);
         assert!(
             state_plan
                 .cell("memory")
@@ -2049,7 +2049,7 @@ mod tests {
         .expect("revision journal admits");
         assert_journal_matches(&journal, &expected);
         turn.stage_state(
-            onnx_genai_metadata::StateIdentity("memory".to_string()),
+            onnx_genai_metadata::state_plan::StateIdentity("memory".to_string()),
             &value(8),
         )
         .expect("pre-terminal state staging succeeds");
@@ -2139,7 +2139,9 @@ mod tests {
                         );
                         assert_turn_resolution_error(
                             turn.stage_state(
-                                onnx_genai_metadata::StateIdentity("memory".to_string()),
+                                onnx_genai_metadata::state_plan::StateIdentity(
+                                    "memory".to_string(),
+                                ),
                                 &value(action.payload),
                             )
                             .expect_err("post-terminal state staging must fail closed"),
@@ -3293,7 +3295,7 @@ mod tests {
         let mut turn = TurnTransaction::admit(
             TurnTransactionId(51),
             None,
-            &onnx_genai_metadata::ResolvedStatePlan::default(),
+            &onnx_genai_metadata::state_plan::ResolvedStatePlan::default(),
             std::iter::empty::<String>(),
             ["answer".to_string(), "tool".to_string()],
             &SessionTable::default(),
@@ -3395,7 +3397,7 @@ mod tests {
         let mut turn = TurnTransaction::admit(
             TurnTransactionId(52),
             None,
-            &onnx_genai_metadata::ResolvedStatePlan::default(),
+            &onnx_genai_metadata::state_plan::ResolvedStatePlan::default(),
             std::iter::empty::<String>(),
             ["answer".to_string(), "tool".to_string()],
             &SessionTable::default(),
@@ -3484,7 +3486,7 @@ mod tests {
         let mut turn = TurnTransaction::admit(
             TurnTransactionId(91),
             None,
-            &onnx_genai_metadata::ResolvedStatePlan::default(),
+            &onnx_genai_metadata::state_plan::ResolvedStatePlan::default(),
             std::iter::empty::<String>(),
             ["answer".to_string()],
             &SessionTable::default(),

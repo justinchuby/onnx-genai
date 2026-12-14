@@ -1,8 +1,8 @@
 //! Fixed-size recurrent state uses one generic replacement discipline.
 
 use onnx_genai_metadata::{
-    InferenceMetadata, StateAliasing, StateGroupContract, StateKind, StatePortAccess,
-    StatePortAlias, StateUpdate, resolve_state_plan, validate_metadata,
+    InferenceMetadata, StateAliasing, StateKind, StatePortAccess, StatePortAlias, StateUpdate,
+    schema::StateGroupContract, state_plan::resolve_state_plan, validate_metadata,
 };
 
 #[test]

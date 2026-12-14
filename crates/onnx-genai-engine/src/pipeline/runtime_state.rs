@@ -31,7 +31,7 @@ use std::rc::Rc;
 use std::sync::Arc;
 
 use onnx_genai_metadata::decoder_workflow::IterationPolicy;
-use onnx_genai_metadata::{CompiledWorkflow, PreprocessingSpec, WorkflowSpec};
+use onnx_genai_metadata::{PreprocessingSpec, WorkflowSpec, lowering::CompiledWorkflow};
 use onnx_genai_ort::PipelineModels;
 
 use crate::{EngineDecodeBackend, MemoryStrategyPlan};

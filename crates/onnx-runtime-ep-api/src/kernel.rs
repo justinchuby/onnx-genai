@@ -441,12 +441,12 @@ pub fn record_kernel_variant_stage_selection(stage: &str, selection: &KernelVari
 #[macro_export]
 macro_rules! record_kernel_variant {
     ($variant:expr, $($arg:tt)+) => {{
-        if $crate::kernel_variant_tracing_enabled() {
+        if $crate::tracing_helpers::kernel_variant_tracing_enabled() {
             let selection = $crate::KernelVariantSelection::new(
                 $variant,
                 ::std::format!($($arg)+),
             );
-            $crate::record_kernel_variant_selection(&selection);
+            $crate::tracing_helpers::record_kernel_variant_selection(&selection);
         }
     }};
 }
@@ -459,12 +459,12 @@ macro_rules! record_kernel_variant {
 #[macro_export]
 macro_rules! record_kernel_variant_stage {
     ($stage:expr, $variant:expr, $($arg:tt)+) => {{
-        if $crate::kernel_variant_tracing_enabled() {
+        if $crate::tracing_helpers::kernel_variant_tracing_enabled() {
             let selection = $crate::KernelVariantSelection::new(
                 $variant,
                 ::std::format!($($arg)+),
             );
-            $crate::record_kernel_variant_stage_selection($stage, &selection);
+            $crate::tracing_helpers::record_kernel_variant_stage_selection($stage, &selection);
         }
     }};
 }

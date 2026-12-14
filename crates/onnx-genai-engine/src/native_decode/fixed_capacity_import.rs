@@ -46,7 +46,7 @@ impl FixedCapacityHostDecoder {
                 .option("optimization", "none")
                 .external_weight_mapping_admission(mapping.clone())
                 .execution_provider(provider.clone())
-                .fallback_execution_provider(provider.clone())
+                .cpu_fallback_provider(provider.clone())
                 .execution_resources(execution_resources.clone())
                 .sibling_executor_storage(sibling_storage.clone());
             bind(model, builder.build()?, Some(scope.clone()))

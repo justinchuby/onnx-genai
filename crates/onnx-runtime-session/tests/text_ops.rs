@@ -292,7 +292,7 @@ fn regex_full_match_dispatch_and_opset() {
 
 #[test]
 fn text_chain_concats_then_splits_with_variable_width() {
-    onnx_runtime_session::enable_activation_memory_plan_for_process();
+    onnx_runtime_session::diagnostics::enable_activation_memory_plan_for_process();
     let mut graph = graph(20);
     let x = input(&mut graph, "X", &[2, 1]);
     let y = input(&mut graph, "Y", &[3]);

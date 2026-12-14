@@ -9,7 +9,7 @@
 use super::session_tables::{PreparedSessionKey, SessionTable, StagedSessionWrites};
 use crate::ProcessorAllocationScope;
 use anyhow::Context;
-use onnx_genai_metadata::{ResolvedStatePlan, StateIdentity};
+use onnx_genai_metadata::{state_plan::ResolvedStatePlan, state_plan::StateIdentity};
 use onnx_genai_model_io::Value;
 use std::collections::BTreeMap;
 

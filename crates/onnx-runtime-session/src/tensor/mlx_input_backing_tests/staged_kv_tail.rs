@@ -650,13 +650,13 @@ fn mlx_staged_kv_tail_through_native() {
         .collect();
         let plugin = Arc::new(
             crate::PluginExecutionProvider::new(
-                crate::NativePluginSpec::host(
+                crate::plugin_interop::NativePluginSpec::host(
                     path.clone().into(),
                     None,
                     "mlx_staged_tail_fixture",
                     "mlx",
                     Default::default(),
-                    crate::HostPluginPlacement::Exclusive,
+                    crate::plugin_interop::HostPluginPlacement::Exclusive,
                 )
                 .unwrap(),
                 cpu.clone(),
@@ -691,7 +691,7 @@ fn mlx_staged_kv_tail_through_native() {
             session.graph().nodes
         );
         let partition = session.graph().nodes.values().next().unwrap();
-        let compiled_graph = crate::plugin_shape_graph(partition).unwrap();
+        let compiled_graph = crate::plugin_interop::plugin_shape_graph(partition).unwrap();
         assert_eq!(
             compiled_graph.nodes.len(),
             if canonical {
@@ -706,23 +706,33 @@ fn mlx_staged_kv_tail_through_native() {
             assert_caller_sized_ir(compiled_graph);
         }
         assert_eq!(
-            crate::plugin_uses_kernel_sized_outputs_for_test(partition),
+            crate::plugin_interop::plugin_uses_kernel_sized_outputs_for_test(partition),
             Some(kernel_sized)
         );
         for (past, present) in [("past_k", "present_k"), ("past_v", "present_v")] {
             if canonical {
                 assert_eq!(
-                    crate::plugin_host_retained_kv_tail_rows(partition, past, present, "positions"),
+                    crate::plugin_interop::plugin_host_retained_kv_tail_rows(
+                        partition,
+                        past,
+                        present,
+                        "positions"
+                    ),
                     (enabled && !bad_keys).then_some(2)
                 );
                 continue;
             }
             assert_eq!(
-                crate::plugin_host_retained_kv_tail_rows(partition, past, present, "positions"),
+                crate::plugin_interop::plugin_host_retained_kv_tail_rows(
+                    partition,
+                    past,
+                    present,
+                    "positions"
+                ),
                 None
             );
             assert_eq!(
-                crate::plugin_staged_caller_sized_kv_tail_rows_for_test(
+                crate::plugin_interop::plugin_staged_caller_sized_kv_tail_rows_for_test(
                     partition,
                     past,
                     present,
@@ -731,11 +741,16 @@ fn mlx_staged_kv_tail_through_native() {
                 (!kernel_sized).then_some(2)
             );
             assert_eq!(
-                crate::plugin_host_kv_tail_rows(partition, past, present, "positions"),
+                crate::plugin_interop::plugin_host_kv_tail_rows(
+                    partition,
+                    past,
+                    present,
+                    "positions"
+                ),
                 kernel_sized.then_some(2)
             );
             assert_eq!(
-                crate::plugin_host_kv_tail_rows(partition, past, present, "mask"),
+                crate::plugin_interop::plugin_host_kv_tail_rows(partition, past, present, "mask"),
                 None
             );
         }
@@ -753,11 +768,11 @@ fn mlx_staged_kv_tail_through_native() {
             .nodes
             .values()
             .find(|node| {
-                crate::plugin_shape_graph(node)
+                crate::plugin_interop::plugin_shape_graph(node)
                     .is_some_and(|body| body.nodes.values().any(|op| op.op_type == "Attention"))
             })
             .expect("normal MLX partitioning must claim the token decoder Attention");
-        let region = crate::plugin_shape_graph(body).unwrap();
+        let region = crate::plugin_interop::plugin_shape_graph(body).unwrap();
         let names = |graph: &Graph| {
             graph
                 .nodes
@@ -768,7 +783,12 @@ fn mlx_staged_kv_tail_through_native() {
         };
         for (past, present) in PAIRS {
             assert_eq!(
-                crate::plugin_host_retained_kv_tail_rows(body, past, present, "positions"),
+                crate::plugin_interop::plugin_host_retained_kv_tail_rows(
+                    body,
+                    past,
+                    present,
+                    "positions"
+                ),
                 Some(2),
                 "ordinary token decoder retained region refused: outer [{}], Attention region [{}]",
                 names(outer),

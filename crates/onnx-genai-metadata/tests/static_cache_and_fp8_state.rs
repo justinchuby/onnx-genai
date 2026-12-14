@@ -653,7 +653,7 @@ fn rewrite(document: &str) -> String {
         .expect("serializes")
 }
 
-fn cache_group(metadata: &InferenceMetadata) -> &onnx_genai_metadata::StateGroupContract {
+fn cache_group(metadata: &InferenceMetadata) -> &onnx_genai_metadata::schema::StateGroupContract {
     &metadata
         .pipeline
         .as_ref()

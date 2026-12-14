@@ -117,18 +117,18 @@ fn grow_kv_value_cuda(
         // device, but the KV lives on the EP's configured device (which may be
         // non-zero via ONNX_GENAI_CUDA_DEVICE); without this the barriers could
         // target the wrong device. Restored on drop.
-        let _device_guard = onnx_genai_model_io::cuda_rt::DeviceGuard::set(
+        let _device_guard = onnx_genai_model_io::interop::cuda::DeviceGuard::set(
             device_allocator.memory_info().device_id(),
         )?;
         // The prior decode step's KV writes run on the ORT CUDA EP's stream and
         // may still be in flight; block until they land before we read the old
         // buffer, so the copied prefix is complete rather than partially written.
-        onnx_genai_model_io::cuda_rt::device_synchronize()?;
+        onnx_genai_model_io::interop::cuda::device_synchronize()?;
         // Define the whole destination first, then overwrite the valid prefix
         // blocks — cheaper to reason about than zeroing only the gaps.
-        onnx_genai_model_io::cuda_rt::memset_zero(dst_addr, plan.total_bytes)?;
+        onnx_genai_model_io::interop::cuda::memset_zero(dst_addr, plan.total_bytes)?;
         for seg in &plan.segments {
-            onnx_genai_model_io::cuda_rt::memcpy_device_to_device(
+            onnx_genai_model_io::interop::cuda::memcpy_device_to_device(
                 dst_addr + seg.dst_offset,
                 src_addr + seg.src_offset,
                 seg.len,
@@ -137,7 +137,7 @@ fn grow_kv_value_cuda(
         // Our memset/memcpy run on the default stream; block until they finish
         // so the next ORT Run (on the EP's stream) reads a fully populated
         // buffer rather than racing our copy.
-        onnx_genai_model_io::cuda_rt::device_synchronize()?;
+        onnx_genai_model_io::interop::cuda::device_synchronize()?;
         Ok(dst)
     }
     #[cfg(not(feature = "cuda"))]

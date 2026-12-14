@@ -145,13 +145,13 @@ pub(crate) fn hybrid_expert_execution_provider(
     )?
         .context("hybrid expert placement requires actual plugin Host arenas and original mapped-source funding")?;
     let target = onnx_runtime_session::PluginExecutionProvider::new(
-        onnx_runtime_session::NativePluginSpec::host(
+        onnx_runtime_session::plugin_interop::NativePluginSpec::host(
             library.clone(),
             registration_name.clone(),
             provider_name.clone(),
             device_label.clone(),
             session_options.clone(),
-            onnx_runtime_session::HostPluginPlacement::Exclusive,
+            onnx_runtime_session::plugin_interop::HostPluginPlacement::Exclusive,
         )?,
         cpu.clone(),
     ).with_context(|| format!("initialize strict hybrid expert target {provider_name:?} on {device_label:?} from '{}'", library.display()))?;
@@ -164,13 +164,13 @@ pub(crate) fn hybrid_expert_execution_provider(
     let provider: std::sync::Arc<dyn onnx_runtime_ep_api::ExecutionProvider> = if *offload_graph {
         std::sync::Arc::new(
             onnx_runtime_session::PluginExecutionProvider::new(
-                onnx_runtime_session::NativePluginSpec::host(
+                onnx_runtime_session::plugin_interop::NativePluginSpec::host(
                     library.clone(),
                     registration_name.clone(),
                     provider_name.clone(),
                     device_label.clone(),
                     session_options.clone(),
-                    onnx_runtime_session::HostPluginPlacement::AllowCpuFallback,
+                    onnx_runtime_session::plugin_interop::HostPluginPlacement::AllowCpuFallback,
                 )?,
                 provider,
             ).with_context(|| format!(
@@ -220,9 +220,9 @@ pub(crate) fn plugin_execution_provider(
     cpu: std::sync::Arc<dyn onnx_runtime_ep_api::ExecutionProvider>,
     session_options: onnx_runtime_ep_api::abi::PluginSessionOptions,
 ) -> onnx_runtime_ep_api::Result<onnx_runtime_session::PluginExecutionProvider> {
-    use onnx_runtime_session::HostPluginPlacement;
+    use onnx_runtime_session::plugin_interop::HostPluginPlacement;
     onnx_runtime_session::PluginExecutionProvider::new(
-        onnx_runtime_session::NativePluginSpec::host(
+        onnx_runtime_session::plugin_interop::NativePluginSpec::host(
             library,
             registration_name,
             provider_name.clone(),

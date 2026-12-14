@@ -1,5 +1,5 @@
 //! GPU regression test for the write-after-read (WAR) safety of the *public*
-//! [`onnx_runtime_session::drive_double_buffer`] driver on a real
+//! [`onnx_runtime_session::diagnostics::drive_double_buffer`] driver on a real
 //! [`CudaExecutionProvider`] (issue #87, `docs/memory/WEIGHT_OFFLOAD.md` §4).
 //!
 //! Unlike the hand-rolled fence loop in the ep-cuda runtime tests, this drives
@@ -21,7 +21,7 @@ use onnx_runtime_ep_api::{DeviceBuffer, ExecutionProvider};
 use onnx_runtime_ep_cuda::CudaExecutionProvider;
 use onnx_runtime_ep_cuda::runtime::cuptr;
 use onnx_runtime_ir::DeviceId;
-use onnx_runtime_session::drive_double_buffer;
+use onnx_runtime_session::diagnostics::drive_double_buffer;
 
 const MODULE: &str = "session_driver_war_test";
 const SOURCE: &str = r#"

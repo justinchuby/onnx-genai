@@ -949,20 +949,21 @@ impl Value {
                 })?;
             let destination = self.data_ptr_addr()?;
             let source_ptr = source.data_ptr_addr()?;
-            let _guard = crate::cuda_rt::DeviceGuard::set(device_id)?;
+            let _guard = crate::interop::cuda::DeviceGuard::set(device_id)?;
             match (destination_host, source_host) {
-                (false, true) => {
-                    crate::cuda_rt::memcpy_host_to_device(destination, source.as_raw_bytes()?)?
-                }
+                (false, true) => crate::interop::cuda::memcpy_host_to_device(
+                    destination,
+                    source.as_raw_bytes()?,
+                )?,
                 (true, false) => {
                     // SAFETY: destination is a host tensor with exactly `bytes`
                     // writable bytes and remains alive for the copy.
                     let destination_bytes =
                         unsafe { std::slice::from_raw_parts_mut(destination as *mut u8, bytes) };
-                    crate::cuda_rt::memcpy_device_to_host(destination_bytes, source_ptr)?
+                    crate::interop::cuda::memcpy_device_to_host(destination_bytes, source_ptr)?
                 }
                 (false, false) => {
-                    crate::cuda_rt::memcpy_device_to_device(destination, source_ptr, bytes)?
+                    crate::interop::cuda::memcpy_device_to_device(destination, source_ptr, bytes)?
                 }
                 (true, true) => unreachable!(),
             }
@@ -998,8 +999,8 @@ impl Value {
                 .ok_or_else(|| {
                     ModelIoError::InvalidArgument("CUDA tensor copy byte size overflows".into())
                 })?;
-            let _guard = crate::cuda_rt::DeviceGuard::set(device_id)?;
-            crate::cuda_rt::memcpy_device_to_device_async(
+            let _guard = crate::interop::cuda::DeviceGuard::set(device_id)?;
+            crate::interop::cuda::memcpy_device_to_device_async(
                 self.data_ptr_addr()?,
                 source.data_ptr_addr()?,
                 bytes,
@@ -1024,7 +1025,7 @@ impl Value {
     /// Allocate an uninitialized tensor in CUDA device memory on `device_id`.
     ///
     /// The returned value *owns* its allocation: the backing
-    /// [`crate::cuda_rt::CudaAllocation`] travels with the value and frees the
+    /// [`crate::interop::cuda::CudaAllocation`] travels with the value and frees the
     /// device memory only when the value — and every
     /// [`alias_with_offset`](Self::alias_with_offset) view derived from it —
     /// has dropped.
@@ -1054,7 +1055,7 @@ impl Value {
                  tensor has no device address to publish, so build it on the host instead"
             )));
         }
-        let allocation = crate::cuda_rt::CudaAllocation::new(device_id, bytes)?;
+        let allocation = crate::interop::cuda::CudaAllocation::new(device_id, bytes)?;
         let device_ptr = allocation.device_ptr() as *mut std::ffi::c_void;
         let memory_info = MemoryPlacement::cuda(device_id);
         // SAFETY: `device_ptr` is this process's own `cudaMalloc` allocation on
@@ -1095,8 +1096,8 @@ impl Value {
         if bytes == 0 {
             return Ok(());
         }
-        let _guard = crate::cuda_rt::DeviceGuard::set(device_id)?;
-        crate::cuda_rt::memset_zero(self.data_ptr_addr()?, bytes)
+        let _guard = crate::interop::cuda::DeviceGuard::set(device_id)?;
+        crate::interop::cuda::memset_zero(self.data_ptr_addr()?, bytes)
     }
 
     /// Borrow this tensor's elements as `f32`.
@@ -1302,8 +1303,8 @@ impl Value {
         let src = unsafe {
             std::slice::from_raw_parts(data.as_ptr().cast::<u8>(), std::mem::size_of_val(data))
         };
-        let _guard = crate::cuda_rt::DeviceGuard::set(device_id)?;
-        crate::cuda_rt::memcpy_host_to_device(dst, src)
+        let _guard = crate::interop::cuda::DeviceGuard::set(device_id)?;
+        crate::interop::cuda::memcpy_host_to_device(dst, src)
     }
 
     /// Set `count` consecutive `Int64` elements starting at `start` of a **CUDA
@@ -1353,8 +1354,8 @@ impl Value {
         let src = unsafe {
             std::slice::from_raw_parts(host.as_ptr().cast::<u8>(), std::mem::size_of_val(&host[..]))
         };
-        let _guard = crate::cuda_rt::DeviceGuard::set(device_id)?;
-        crate::cuda_rt::memcpy_host_to_device(dst, src)
+        let _guard = crate::interop::cuda::DeviceGuard::set(device_id)?;
+        crate::interop::cuda::memcpy_host_to_device(dst, src)
     }
 
     /// Deep-copy this tensor into a fresh host-owned [`Value`] with its own

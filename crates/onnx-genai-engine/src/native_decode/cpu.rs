@@ -2812,7 +2812,7 @@ impl NativeDecodeSession {
                             ) else {
                                 return false;
                             };
-                            onnx_runtime_session::plugin_supports_host_alias(
+                            onnx_runtime_session::plugin_interop::plugin_supports_host_alias(
                                 session_graph.node(producer),
                                 name,
                                 present,

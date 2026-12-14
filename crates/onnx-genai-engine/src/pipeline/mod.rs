@@ -1578,13 +1578,13 @@ impl WorkflowRuntime {
             decode_backend,
         );
         execution_admission.require_supported()?;
-        let compiled_workflow = onnx_genai_metadata::compile_workflow(workflow.view())
+        let compiled_workflow = onnx_genai_metadata::lowering::compile_workflow(workflow.view())
             .map_err(|error| anyhow::anyhow!("Failed to lower workflow metadata: {error}"))?;
-        let row_wise_outputs = workflow::workflow_row_wise_outputs(&compiled_workflow.graph);
+        let row_wise_outputs = workflow::workflow_row_wise_outputs(compiled_workflow.graph());
         let movable_emit_values =
-            workflow::compile_movable_emit_values(&compiled_workflow.graph, &workflow);
+            workflow::compile_movable_emit_values(compiled_workflow.graph(), &workflow);
         let device_bridge_components =
-            workflow::compile_device_bridge_components(&compiled_workflow.graph, &HashSet::new());
+            workflow::compile_device_bridge_components(compiled_workflow.graph(), &HashSet::new());
         Ok(Self {
             plan: Arc::new(runtime_state::WorkflowPlan {
                 package_root,
@@ -1912,14 +1912,15 @@ impl WorkflowRuntime {
                 device.require_retained_state_support()?;
             }
         }
-        let mut compiled_workflow = onnx_genai_metadata::compile_workflow(workflow.view())
-            .map_err(|error| anyhow::anyhow!("Failed to lower workflow metadata: {error}"))?;
-        let row_wise_outputs = workflow::workflow_row_wise_outputs(&compiled_workflow.graph);
+        let mut compiled_workflow =
+            onnx_genai_metadata::lowering::compile_workflow(workflow.view())
+                .map_err(|error| anyhow::anyhow!("Failed to lower workflow metadata: {error}"))?;
+        let row_wise_outputs = workflow::workflow_row_wise_outputs(compiled_workflow.graph());
         let movable_emit_values =
-            workflow::compile_movable_emit_values(&compiled_workflow.graph, &workflow);
+            workflow::compile_movable_emit_values(compiled_workflow.graph(), &workflow);
         let aliasable_output_values =
-            workflow::compile_aliasable_output_values(&compiled_workflow.graph);
-        let bridge_graph = compiled_workflow.graph.clone();
+            workflow::compile_aliasable_output_values(compiled_workflow.graph());
+        let bridge_graph = compiled_workflow.graph().clone();
         // Source sessions stay resident when fusion adds linked sessions. Dry-run
         // the same island linker before constructing any linked session and
         // reserve the exact initializer payload of every island that can reach
@@ -1932,7 +1933,7 @@ impl WorkflowRuntime {
         let speculative_live_values =
             speculative::externally_used_values(speculative.as_ref(), &workflow);
         let maximum_island_initializer_bytes = islands::maximum_execution_island_initializer_bytes(
-            &compiled_workflow.graph,
+            compiled_workflow.graph(),
             &workflow,
             &models,
             &speculative_live_values,
@@ -1986,16 +1987,19 @@ impl WorkflowRuntime {
                 // nodes and drives each through the native seam. This is a
                 // functional path without ORT fallback, not an island or
                 // performance-parity claim.
-                islands::plan_execution_islands(
-                    &mut compiled_workflow.graph,
-                    &workflow,
-                    &models,
-                    &aliasable_output_values,
-                    &speculative_live_values,
-                )
-                .map_err(|error| {
-                    anyhow::anyhow!("Failed to plan workflow execution islands: {error}")
-                })?
+                compiled_workflow
+                    .rewrite_graph_preserving_state_plan(|graph| {
+                        islands::plan_execution_islands(
+                            graph,
+                            &workflow,
+                            &models,
+                            &aliasable_output_values,
+                            &speculative_live_values,
+                        )
+                    })
+                    .map_err(|error| {
+                        anyhow::anyhow!("Failed to plan workflow execution islands: {error}")
+                    })?
             } else {
                 Vec::new()
             };
@@ -2088,7 +2092,7 @@ impl WorkflowRuntime {
                     // carriers as well as kernel codecs. Reuse the interpreter's
                     // resolved dtype classification rather than a file allowlist.
                     for (name, cell) in compiled_workflow
-                        .state_plan
+                        .state_plan()
                         .session_cells()
                         .filter(|(_, cell)| cell.transaction.required)
                     {
@@ -2322,14 +2326,16 @@ impl WorkflowRuntime {
         &self.plan.workflow
     }
 
-    pub(crate) fn resolved_state_plan(&self) -> &onnx_genai_metadata::ResolvedStatePlan {
-        &self.plan.compiled_workflow.state_plan
+    pub(crate) fn resolved_state_plan(
+        &self,
+    ) -> &onnx_genai_metadata::state_plan::ResolvedStatePlan {
+        self.plan.compiled_workflow.state_plan()
     }
 
     pub(crate) fn transaction_effect_domains(&self) -> Vec<String> {
         self.plan
             .compiled_workflow
-            .initial_effects
+            .initial_effects()
             .keys()
             .cloned()
             .collect()
@@ -2929,12 +2935,12 @@ impl WorkflowRuntime {
     fn session_continuation_cell(&self) -> Option<&str> {
         self.plan
             .compiled_workflow
-            .state_plan
+            .state_plan()
             .session_cells()
             .find_map(|(cell, state)| {
                 matches!(
                     state.final_writer,
-                    Some(onnx_genai_metadata::StateFinalWriter::Continuation { .. })
+                    Some(onnx_genai_metadata::state_plan::StateFinalWriter::Continuation { .. })
                 )
                 .then_some(cell)
             })
@@ -3445,9 +3451,10 @@ opset_import { domain: "" version: 13 }
 
         impl FixedAuthorityProvider {
             fn new(device_id: u32) -> Self {
-                let capacity = onnx_genai_model_io::cuda_rt::device_memory_info(device_id as i32)
-                    .map(|memory| memory.total_bytes)
-                    .unwrap_or(1 << 33);
+                let capacity =
+                    onnx_genai_model_io::interop::cuda::device_memory_info(device_id as i32)
+                        .map(|memory| memory.total_bytes)
+                        .unwrap_or(1 << 33);
                 Self::with_capacity(device_id, capacity as u64)
             }
 
@@ -3514,7 +3521,7 @@ opset_import { domain: "" version: 13 }
                         .iter()
                         .any(|provider| provider.eq_ignore_ascii_case("CUDAExecutionProvider"))
                 })
-                && onnx_genai_model_io::cuda_rt::device_memory_info(0).is_ok()
+                && onnx_genai_model_io::interop::cuda::device_memory_info(0).is_ok()
         }
 
         fn package_root(name: &str) -> anyhow::Result<PathBuf> {
@@ -4401,13 +4408,13 @@ impl WorkflowRuntime {
             .selected_workflow(Some(name))
             .map_err(anyhow::Error::msg)?
             .resolved_program();
-        let compiled_workflow =
-            onnx_genai_metadata::compile_workflow(workflow.view()).map_err(anyhow::Error::msg)?;
-        let row_wise_outputs = workflow::workflow_row_wise_outputs(&compiled_workflow.graph);
+        let compiled_workflow = onnx_genai_metadata::lowering::compile_workflow(workflow.view())
+            .map_err(anyhow::Error::msg)?;
+        let row_wise_outputs = workflow::workflow_row_wise_outputs(compiled_workflow.graph());
         let movable_emit_values =
-            workflow::compile_movable_emit_values(&compiled_workflow.graph, &workflow);
+            workflow::compile_movable_emit_values(compiled_workflow.graph(), &workflow);
         let device_bridge_components =
-            workflow::compile_device_bridge_components(&compiled_workflow.graph, &HashSet::new());
+            workflow::compile_device_bridge_components(compiled_workflow.graph(), &HashSet::new());
         let execution_admission = WorkflowExecutionAdmission::from_speculative(
             None,
             Some(&workflow),

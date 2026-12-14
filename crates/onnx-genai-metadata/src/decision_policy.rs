@@ -1,5 +1,5 @@
 //! Decision request rules are metadata, not model-family heuristics.
-use crate::*;
+use crate::schema::*;
 use serde_json::Value;
 use std::{collections::BTreeSet, num::NonZeroUsize};
 

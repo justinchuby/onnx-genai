@@ -161,7 +161,7 @@ impl ExecutionProvider for ProbeEp {
     }
     fn acquire_routed_residency_for_executor(
         &self,
-        _: onnx_runtime_ep_api::ExecutorInstanceId,
+        _: onnx_runtime_ep_api::executor_artifacts::ExecutorInstanceId,
         _: u64,
         requirement: onnx_runtime_ep_api::RoutedResidencyRequirement<'_>,
         catalog: &onnx_runtime_ir::weight_layout::WeightRegionCatalog,

@@ -17,9 +17,10 @@ use std::sync::{Arc, Mutex, OnceLock};
 use cudarc::driver::sys::CUdeviceptr;
 use cudarc::driver::{CudaFunction, LaunchConfig, PushKernelArg};
 use onnx_runtime_ep_api::{
-    DeviceGraphResource, EpError, ExecutorArtifactGeneration, ExecutorInstanceId,
-    ExecutorRouteResidencyConfig, Kernel, KernelFactory, OutputMetadata, Result, TensorMetadata,
+    DeviceGraphResource, EpError, Kernel, KernelFactory, OutputMetadata, Result, TensorMetadata,
     TensorMut, TensorView, WorkspacePreparation, WorkspaceView,
+    executor_artifacts::ExecutorArtifactGeneration, executor_artifacts::ExecutorInstanceId,
+    executor_artifacts::ExecutorRouteResidencyConfig,
 };
 use onnx_runtime_ep_cpu::kernels::moe::{
     Activation, DEFAULT_SWIGLU_LIMIT, validate_moe_activation_attributes,

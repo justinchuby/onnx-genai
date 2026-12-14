@@ -1550,7 +1550,7 @@ pub(crate) fn prefix_slice(
 /// scanned too so control-flow-wrapped decoders are classified correctly.
 pub(crate) fn graph_uses_decode_pool(graph: &onnx_runtime_ir::Graph) -> bool {
     for (_, node) in graph.nodes.iter() {
-        if onnx_runtime_session::is_plugin_fused_node(node) {
+        if onnx_runtime_session::plugin_interop::is_plugin_fused_node(node) {
             return false;
         }
         if matches!(node.op_type.as_str(), "MatMulNBits" | "QMoE") {
@@ -1569,7 +1569,7 @@ pub(crate) fn graph_uses_decode_pool(graph: &onnx_runtime_ir::Graph) -> bool {
 
 pub(crate) fn graph_has_plugin_fused(graph: &onnx_runtime_ir::Graph) -> bool {
     graph.nodes.iter().any(|(_, node)| {
-        onnx_runtime_session::is_plugin_fused_node(node)
+        onnx_runtime_session::plugin_interop::is_plugin_fused_node(node)
             || node.attributes.values().any(|attr| {
                 matches!(attr, onnx_runtime_ir::Attribute::Graph(subgraph) if graph_has_plugin_fused(subgraph))
             })

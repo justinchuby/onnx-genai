@@ -1202,7 +1202,7 @@ impl Session {
         }
         #[cfg(feature = "cuda")]
         {
-            onnx_genai_model_io::cuda_rt::device_synchronize().map_err(Into::into)
+            onnx_genai_model_io::interop::cuda::device_synchronize().map_err(Into::into)
         }
         #[cfg(not(feature = "cuda"))]
         {

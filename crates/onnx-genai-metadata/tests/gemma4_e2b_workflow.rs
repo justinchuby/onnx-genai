@@ -17,7 +17,7 @@
 
 use onnx_genai_metadata::{
     InferenceMetadata, KvOwnership, SpeculativeProposalExecution, SpeculativeVocabulary, StateKind,
-    StatePortAccess, compile_workflow, decoder_abi, validate_metadata,
+    StatePortAccess, decoder_abi, lowering::compile_workflow, validate_metadata,
 };
 
 const TARGET: &str =
@@ -277,7 +277,7 @@ fn both_packages_lower_to_an_executable_plan() {
         let compiled = compile_workflow((workflow).view())
             .unwrap_or_else(|error| panic!("{label} did not lower: {error}"));
         assert!(
-            compiled.initial_effects.contains_key(state_domain),
+            compiled.initial_effects().contains_key(state_domain),
             "{label} lowering must track {state_domain}"
         );
     }

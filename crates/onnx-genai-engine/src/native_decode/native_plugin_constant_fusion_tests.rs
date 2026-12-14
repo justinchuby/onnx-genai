@@ -113,13 +113,13 @@ fn native_session(
     )?
     .context("explicit MLX arenas must publish a resource envelope")?;
     let plugin = Arc::new(PluginExecutionProvider::new(
-        onnx_runtime_session::NativePluginSpec::host(
+        onnx_runtime_session::plugin_interop::NativePluginSpec::host(
             library,
             None,
             "mlx",
             "mlx",
             Default::default(),
-            onnx_runtime_session::HostPluginPlacement::AllowCpuFallback,
+            onnx_runtime_session::plugin_interop::HostPluginPlacement::AllowCpuFallback,
         )?,
         Arc::clone(&cpu),
     )?);
@@ -128,7 +128,7 @@ fn native_session(
     let session = InferenceSession::builder()
         .model_bytes(bytes)
         .option("optimization", "none")
-        .fallback_execution_provider(cpu)
+        .cpu_fallback_provider(cpu)
         .execution_provider(plugin)
         .execution_resources(Arc::new(resources))
         .build()?;

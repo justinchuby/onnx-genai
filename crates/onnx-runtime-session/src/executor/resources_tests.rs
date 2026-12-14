@@ -425,13 +425,13 @@ fn funded_mlx_compiled_quantized_projection_uses_current_runtime_weights() {
         let resources = Arc::new(ExecutionResources::new(domain, scopes).unwrap());
         let plugin = Arc::new(
             crate::PluginExecutionProvider::new(
-                crate::NativePluginSpec::host(
+                crate::plugin_interop::NativePluginSpec::host(
                     path.into(),
                     None,
                     "mlx_runtime_quant",
                     "mlx",
                     Default::default(),
-                    crate::HostPluginPlacement::AllowCpuFallback,
+                    crate::plugin_interop::HostPluginPlacement::AllowCpuFallback,
                 )
                 .unwrap(),
                 cpu.clone(),
@@ -632,13 +632,13 @@ fn mlx_compiled_retraces_release_each_step_while_plan_remains_live() {
         .unwrap();
     let persistent_bytes = persistent.capacity();
     let plugin = crate::PluginExecutionProvider::new(
-        crate::NativePluginSpec::host(
+        crate::plugin_interop::NativePluginSpec::host(
             path.into(),
             None,
             "mlx_retirement",
             "mlx",
             Default::default(),
-            crate::HostPluginPlacement::AllowCpuFallback,
+            crate::plugin_interop::HostPluginPlacement::AllowCpuFallback,
         )
         .unwrap(),
         cpu.clone(),
@@ -839,13 +839,13 @@ fn check_mlx_immutable_source_import(compiled: bool) {
         .unwrap();
     let persistent_bytes = persistent.capacity();
     let plugin = crate::PluginExecutionProvider::new(
-        crate::NativePluginSpec::host(
+        crate::plugin_interop::NativePluginSpec::host(
             path.into(),
             None,
             "mlx_retirement",
             "mlx",
             Default::default(),
-            crate::HostPluginPlacement::AllowCpuFallback,
+            crate::plugin_interop::HostPluginPlacement::AllowCpuFallback,
         )
         .unwrap(),
         cpu.clone(),
@@ -1096,13 +1096,13 @@ fn mlx_eager_f64_certified_source_keeps_cpu_dtype_and_original_funding() {
         .unwrap();
     let _persistent_bytes = persistent.capacity();
     let plugin = crate::PluginExecutionProvider::new(
-        crate::NativePluginSpec::host(
+        crate::plugin_interop::NativePluginSpec::host(
             path.into(),
             None,
             "mlx_retirement",
             "mlx",
             Default::default(),
-            crate::HostPluginPlacement::AllowCpuFallback,
+            crate::plugin_interop::HostPluginPlacement::AllowCpuFallback,
         )
         .unwrap(),
         cpu.clone(),
@@ -1327,26 +1327,26 @@ fn mlx_shared_initializer_reuses_scope_without_crossing_funding_domains() {
     let admitted_b = books_b.used(Tier::Host);
     let registrations = manager.snapshot().unwrap().external_capacities.len();
     let plugin_a = crate::PluginExecutionProvider::new(
-        crate::NativePluginSpec::host(
+        crate::plugin_interop::NativePluginSpec::host(
             path.clone().into(),
             None,
             "mlx_shared_a",
             "mlx",
             Default::default(),
-            crate::HostPluginPlacement::AllowCpuFallback,
+            crate::plugin_interop::HostPluginPlacement::AllowCpuFallback,
         )
         .unwrap(),
         cpu_a.clone(),
     )
     .unwrap();
     let plugin_b = crate::PluginExecutionProvider::new(
-        crate::NativePluginSpec::host(
+        crate::plugin_interop::NativePluginSpec::host(
             path.into(),
             None,
             "mlx_shared_b",
             "mlx",
             Default::default(),
-            crate::HostPluginPlacement::AllowCpuFallback,
+            crate::plugin_interop::HostPluginPlacement::AllowCpuFallback,
         )
         .unwrap(),
         cpu_b.clone(),
@@ -1551,13 +1551,13 @@ fn mlx_fixed_mapped_initializer_import_retains_original_owner_across_retraces() 
     let base =
         ExecutionResources::new(domain.clone(), vec![persistent.clone(), weights.clone()]).unwrap();
     let plugin = crate::PluginExecutionProvider::new(
-        crate::NativePluginSpec::host(
+        crate::plugin_interop::NativePluginSpec::host(
             path.into(),
             None,
             "mlx_fixed_source_owner",
             "mlx",
             Default::default(),
-            crate::HostPluginPlacement::AllowCpuFallback,
+            crate::plugin_interop::HostPluginPlacement::AllowCpuFallback,
         )
         .unwrap(),
         cpu.clone(),
