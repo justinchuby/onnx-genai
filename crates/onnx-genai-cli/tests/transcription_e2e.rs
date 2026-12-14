@@ -54,7 +54,7 @@ fn transcripts(output: Output) -> Vec<Value> {
 fn native_frame_transcription_process_handles_files_wav_stdin_and_raw_pcm_without_ort() {
     let scratch = tempfile::tempdir().unwrap();
     let samples = [-0.5, -0.5, 0.125, -0.5, 0.0, 0.5, 0.5, 0.125, 0.5];
-    let wav = onnx_genai::advanced::preprocess::audio::encode_wav_pcm16(&samples, 8000, 1).unwrap();
+    let wav = onnx_genai_preprocess::audio::encode_wav_pcm16(&samples, 8000, 1).unwrap();
     let file = scratch.path().join("clip.wav");
     std::fs::write(&file, &wav).unwrap();
     let profile = scratch.path().join("profile.json");
@@ -128,8 +128,7 @@ fn native_generative_mp3_process_uses_the_authored_window_for_every_segment() {
 #[test]
 fn native_generative_stdin_and_feature_attachment_enforce_the_selected_pcm_policy() {
     let scratch = tempfile::tempdir().unwrap();
-    let wav =
-        onnx_genai::advanced::preprocess::audio::encode_wav_pcm16(&[0.5; 32], 8000, 1).unwrap();
+    let wav = onnx_genai_preprocess::audio::encode_wav_pcm16(&[0.5; 32], 8000, 1).unwrap();
     let file = scratch.path().join("feature.wav");
     std::fs::write(&file, &wav).unwrap();
     for package in ["transcription_tokens", "transcription_features"] {
@@ -218,7 +217,7 @@ fn native_authored_transcription_process_projects_framing_and_conditions_the_pro
     let path = scratch.path().join("silent.wav");
     std::fs::write(
         &path,
-        onnx_genai::advanced::preprocess::audio::encode_wav_f32(&[0.0; 256], 8000, 1).unwrap(),
+        onnx_genai_preprocess::audio::encode_wav_f32(&[0.0; 256], 8000, 1).unwrap(),
     )
     .unwrap();
     for (extra, text) in [

@@ -222,11 +222,19 @@ async fn hub_download_cache_load_auto_mmproj_executes_native_image_chat_and_expl
     );
     let (status, wire) = image_wire(router.clone(), image_request(paired, wide, false)).await;
     assert_eq!(status, StatusCode::OK, "healthy paired retry: {wire}");
+    drop(feed);
+    drop(router);
     let cached = cache_files(root.path());
-    assert!(cached.iter().any(|p| std::fs::read(p).unwrap() == decoder));
     assert!(
         cached
             .iter()
+            .filter(|p| p.extension().is_none_or(|e| e != "lock"))
+            .any(|p| std::fs::read(p).unwrap() == decoder)
+    );
+    assert!(
+        cached
+            .iter()
+            .filter(|p| p.extension().is_none_or(|e| e != "lock"))
             .any(|p| std::fs::read(p).unwrap() == projector)
     );
     assert!(
@@ -244,8 +252,6 @@ async fn hub_download_cache_load_auto_mmproj_executes_native_image_chat_and_expl
             "actual payload missing from Hub transfer trace: {requests:?}"
         );
     }
-    drop(feed);
-    drop(router);
     server.abort();
 }
 
@@ -499,11 +505,14 @@ async fn hub_split_metadata_zero_missing_member_retry_loads_native_qwen4_text_bu
             .iter()
             .any(|e| e["usage"]["prompt_tokens"] == 3 && e["usage"]["completion_tokens"] == 3)
     );
+    drop(feed);
+    drop(router);
     let cached = cache_files(root.path());
     for bytes in &shards {
         assert!(
             cached
                 .iter()
+                .filter(|p| p.extension().is_none_or(|e| e != "lock"))
                 .any(|path| std::fs::read(path).unwrap() == *bytes),
             "each original source member must persist exactly"
         );
@@ -515,7 +524,5 @@ async fn hub_split_metadata_zero_missing_member_retry_loads_native_qwen4_text_bu
         "no fake/exported ONNX artifacts: {cached:?}"
     );
     assert_eq!(*trace.lock().unwrap(), transferred);
-    drop(feed);
-    drop(router);
     server.abort();
 }

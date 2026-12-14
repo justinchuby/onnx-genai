@@ -8,11 +8,10 @@ use std::path::{Path, PathBuf};
 use onnx_runtime_ir::{DataType, DeviceId, DeviceType};
 use onnx_runtime_loader::{proto, read_model_binary};
 use onnx_runtime_session::{
-    DevicePreference, InferenceSession, SessionError, SessionOutput, Tensor,
+    DevicePreference, InferenceSession, SessionError, SessionOutput, SessionRuntimePolicy, Tensor,
 };
 
 const MAGIC: &[u8; 8] = b"NXRTCF01";
-const REQUIRE_CUDA: &str = "ONNX_GENAI_REQUIRE_CUDA";
 
 fn main() {
     let args: Vec<_> = std::env::args_os().collect();
@@ -24,23 +23,6 @@ fn main() {
             std::process::exit(64);
         }
     };
-
-    // The native runtime freezes its environment on first use. Configure the
-    // strict policy at process startup, without mutating this process's env.
-    if cuda && std::env::var_os(REQUIRE_CUDA).as_deref() != Some(std::ffi::OsStr::new("1")) {
-        match std::env::current_exe().and_then(|exe| {
-            std::process::Command::new(exe)
-                .args(&args[1..])
-                .env(REQUIRE_CUDA, "1")
-                .status()
-        }) {
-            Ok(status) => std::process::exit(status.code().unwrap_or(3)),
-            Err(err) => {
-                println!("ERROR\tcould not start strict CUDA runner: {err}");
-                std::process::exit(3);
-            }
-        }
-    }
 
     match run(Path::new(model), Path::new(case_dir), cuda) {
         Ok(count) if cuda => println!("OK\t{count} outputs on CUDA:0"),
@@ -70,7 +52,15 @@ fn main() {
     }
 }
 
+fn log_growing_symbols_from_env() -> bool {
+    std::env::var("ONNX_GENAI_LOG_GROWING_SYMBOLS")
+        .is_ok_and(|value| matches!(value.trim(), "1" | "true" | "TRUE" | "True"))
+}
+
 fn run(model: &Path, case_dir: &Path, cuda: bool) -> Result<usize, RunnerError> {
+    let runtime_policy = SessionRuntimePolicy::default()
+        .with_require_cuda(cuda)
+        .with_log_growing_symbols(log_growing_symbols_from_env());
     let mut session = if cuda {
         check_fixture_io(model)?;
         InferenceSession::builder()
@@ -79,9 +69,13 @@ fn run(model: &Path, case_dir: &Path, cuda: bool) -> Result<usize, RunnerError> 
                 device_type: DeviceType::Cuda,
                 index: 0,
             })
+            .runtime_policy(runtime_policy)
             .build()
     } else {
-        InferenceSession::load(model)
+        InferenceSession::builder()
+            .model(model)
+            .runtime_policy(runtime_policy)
+            .build()
     }
     .map_err(RunnerError::Session)?;
     if cuda

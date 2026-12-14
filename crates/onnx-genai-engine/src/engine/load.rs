@@ -3435,12 +3435,7 @@ struct CudaOffloadResolution {
 
 #[cfg(feature = "native-cuda")]
 fn dynamic_lending_enabled() -> bool {
-    !std::env::var("ONNX_GENAI_DYNAMIC_KV_WEIGHT_LENDING").is_ok_and(|value| {
-        matches!(
-            value.trim().to_ascii_lowercase().as_str(),
-            "0" | "false" | "no" | "off"
-        )
-    })
+    onnx_genai_runtime_config::runtime_config().dynamic_kv_weight_lending
 }
 
 /// Whether the managed no-spill VMM allocator is the default for this process.
@@ -3693,7 +3688,7 @@ fn reconcile_cuda_offload_budget_after_native_load(
     let elastic_lending = elastic_weight_lending_active(
         resolution.policy.managed_no_spill,
         native_session.commits_on_demand(),
-        onnx_runtime_ep_cuda::dynamic_kv_weight_lending_enabled(),
+        resolution.policy.dynamic_kv_weight_lending,
     );
     let native_kv_device_bytes = if elastic_lending {
         let floor = elastic_kv_floor_device_bytes(native_session, max_context)?

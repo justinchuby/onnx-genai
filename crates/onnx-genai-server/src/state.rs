@@ -6,13 +6,13 @@ use std::{
 };
 
 use anyhow::Context;
-use onnx_genai::{Engine, EngineConfig};
 #[cfg(feature = "native-backend")]
 use onnx_genai_engine::NativeDecodeDevice;
 use onnx_genai_engine::{
     DeviceCompatibilityDomain, DeviceMemoryAuthority, KvDType, MappedGrowthMetrics,
     MemoryAuthorityProvider, ProcessMemoryManager, ResourceLimit,
 };
+use onnx_genai_engine::{Engine, EngineConfig};
 use onnx_genai_model_io::ChatTemplate;
 use onnx_genai_model_io::{ModelDirectory, PipelineModelDirectory};
 

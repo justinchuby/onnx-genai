@@ -38,8 +38,8 @@ use axum::{
     http::{Request, StatusCode, header},
 };
 #[cfg(feature = "native-backend")]
-use onnx_genai::advanced::engine::EngineDecodeBackend;
-use onnx_genai::{Engine, EngineConfig};
+use onnx_genai_engine::EngineDecodeBackend;
+use onnx_genai_engine::{Engine, EngineConfig};
 use serde_json::{Value, json};
 use std::{collections::BTreeMap, io::Cursor, path::PathBuf, sync::Arc, time::Duration};
 use tokio::time::timeout;
@@ -4819,7 +4819,9 @@ async fn native_driver_sessions_generate_through_server_path() {
     let leases = crate::lease::SessionLeases::with_shards(1);
 
     let mut request =
-        onnx_genai::GenerateRequest::new(onnx_genai::GeneratePrompt::TokenIds(vec![0]));
+        onnx_genai_engine::GenerateRequest::new(onnx_genai_engine::GeneratePrompt::TokenIds(vec![
+            0,
+        ]));
     request.options.max_new_tokens = 2;
     request.options.temperature = 0.0;
     request.options.stop_on_eos = false;
@@ -9220,12 +9222,12 @@ grammar=root ::= "\"hello\""
         .unwrap();
         let generated = build_generate_request(&request, &fixture_tokenizer()).unwrap();
         assert!(
-            matches!(generated.prompt,onnx_genai::GeneratePrompt::Text(ref text) if text=="<|assistant|>\nworld")
+            matches!(generated.prompt,onnx_genai_engine::GeneratePrompt::Text(ref text) if text=="<|assistant|>\nworld")
         );
         request.add_generation_prompt = true;
         let generated = build_generate_request(&request, &fixture_tokenizer()).unwrap();
         assert!(
-            matches!(generated.prompt,onnx_genai::GeneratePrompt::Text(ref text) if text=="<|assistant|>\nworld")
+            matches!(generated.prompt,onnx_genai_engine::GeneratePrompt::Text(ref text) if text=="<|assistant|>\nworld")
         );
         request.continue_final_message = crate::api::ChatContinuation::Reasoning;
         request.messages.last_mut().unwrap().reasoning_content = Some("unfinished".into());
@@ -17342,7 +17344,10 @@ async fn native_same_name_reload_local_id_collisions_cannot_resolve_close_or_evi
         .sessions
         .acquire(old_zero.clone(), "old-zero")
         .unwrap();
-    let request = onnx_genai::GenerateRequest::new(onnx_genai::GeneratePrompt::TokenIds(vec![0]));
+    let request =
+        onnx_genai_engine::GenerateRequest::new(onnx_genai_engine::GeneratePrompt::TokenIds(vec![
+            0,
+        ]));
     assert!(
         current
             .engine
@@ -17692,8 +17697,9 @@ async fn native_parallel_mtp_owners_execute_real_heads_and_match_an_independent_
             },
         )
         .unwrap();
-        let mut request =
-            onnx_genai::GenerateRequest::new(onnx_genai::GeneratePrompt::TokenIds(vec![0, 1]));
+        let mut request = onnx_genai_engine::GenerateRequest::new(
+            onnx_genai_engine::GeneratePrompt::TokenIds(vec![0, 1]),
+        );
         request.options.max_new_tokens = 5;
         request.options.temperature = 0.;
         request.options.greedy = true;

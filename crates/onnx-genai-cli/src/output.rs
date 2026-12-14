@@ -4,8 +4,8 @@ use std::path::Path;
 use std::path::PathBuf;
 use std::sync::atomic::Ordering;
 
-use onnx_genai::reasoning::{ReasoningChunk, ReasoningMarkers, ReasoningStream};
-use onnx_genai::{GenerateToken, GenerationBudgetCap};
+use onnx_genai_engine::reasoning_spans::{ReasoningChunk, ReasoningMarkers, ReasoningStream};
+use onnx_genai_engine::{GenerateToken, GenerationBudgetCap};
 use onnx_genai_model_io::{ChatMessage, ChatTemplate};
 
 use super::execution::{Backend, GENERATING, INTERRUPT_REQUESTED, Interrupted, TurnInput};
@@ -312,7 +312,7 @@ pub(super) fn load_chat_template(model_dir: &Path, raw: bool) -> Option<ChatTemp
 /// share a process and each thread keeps its own lane, so Perfetto nests the
 /// runtime's per-operator spans inside the engine's step spans on its own.
 pub(super) fn write_merged_trace(path: &Path) -> anyhow::Result<()> {
-    let mut document = onnx_genai::advanced::ort::profile::trace_document();
+    let mut document = onnx_genai_ort::profile::trace_document();
     let runtime_events = runtime_trace_events();
     if !runtime_events.is_empty()
         && let Some(events) = document
@@ -330,7 +330,7 @@ pub(super) fn write_merged_trace(path: &Path) -> anyhow::Result<()> {
 fn runtime_trace_events() -> Vec<serde_json::Value> {
     #[cfg(feature = "native-backend")]
     {
-        onnx_genai::advanced::engine::runtime_trace::collected_events()
+        onnx_genai_engine::runtime_trace::collected_events()
             .into_iter()
             .filter_map(|event| serde_json::to_value(&event).ok())
             .collect()

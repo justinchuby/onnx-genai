@@ -424,6 +424,7 @@ impl<B: ExternalDeviceAllocation> NativeExternalKvDecoder<B> {
             let value = extent.resolve(query, past, total);
             builder = builder.dimension_override(port, *axis, value);
         }
+        builder = builder.runtime_policy(crate::native_decode_device::session_runtime_policy());
         let session = builder.build().with_context(|| {
             format!("compile external KV decoder for query {query} and past {past}")
         })?;

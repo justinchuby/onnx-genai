@@ -6,15 +6,15 @@ use std::{
 };
 
 use anyhow::Context;
-use onnx_genai::{
-    Engine, GenerateOptions, GenerateRequest, GenerateResult, GenerateToken, SessionId, TokenId,
-};
 use onnx_genai_engine::{
     BatchingCapability, ContinuousBatchAdmission, ContinuousBatchEvent, ContinuousBatchHandle,
     ContinuousBatchManager, EmbeddingOptions, EncodedAudio, EngineGovernorError,
     EngineMemoryAccounting, FimConfig, GenerationControl, GovernorSnapshot, KvNotApplicable,
     KvTelemetry, MemoryStrategyPlan, OrtEngineWorkerFactory, PipelineGenerateRequest,
     ResourceLimit, SchedulerAdmissionError, ToolCallPolicy,
+};
+use onnx_genai_engine::{
+    Engine, GenerateOptions, GenerateRequest, GenerateResult, GenerateToken, SessionId, TokenId,
 };
 use tokio::sync::{OwnedSemaphorePermit, Semaphore, mpsc, oneshot};
 
@@ -4170,7 +4170,7 @@ mod image_metrics_tests {
             .engine
             .generate_image(ImageExecutionRequest {
                 request: GenerateRequest {
-                    prompt: onnx_genai::GeneratePrompt::TokenIds(vec![2, 3]),
+                    prompt: onnx_genai_engine::GeneratePrompt::TokenIds(vec![2, 3]),
                     options: GenerateOptions {
                         max_new_tokens: 1,
                         seed: Some(1),
@@ -4604,7 +4604,8 @@ mod admission_tests {
         );
 
         let barrier = Arc::new(std::sync::Barrier::new(2));
-        let mut request = GenerateRequest::new(onnx_genai::GeneratePrompt::TokenIds(vec![1]));
+        let mut request =
+            GenerateRequest::new(onnx_genai_engine::GeneratePrompt::TokenIds(vec![1]));
         request.options.max_new_tokens = 2;
         request.options.stop_on_eos = false;
         let (first_tx, first_rx) = std::sync::mpsc::sync_channel(1);
@@ -4967,7 +4968,8 @@ mod admission_tests {
             prompt: Vec<u32>,
         ) -> anyhow::Result<Vec<u32>> {
             let lease = registry.acquire(registry.get(id)?.context("missing test session")?, id)?;
-            let mut request = GenerateRequest::new(onnx_genai::GeneratePrompt::TokenIds(prompt));
+            let mut request =
+                GenerateRequest::new(onnx_genai_engine::GeneratePrompt::TokenIds(prompt));
             request.options.max_new_tokens = 2;
             request.options.stop_on_eos = false;
             let mut generation = driver
@@ -5667,14 +5669,15 @@ mod admission_tests {
         };
         let probe = make_input()
             .bind(PipelineGenerateRequest::new(GenerateRequest::new(
-                onnx_genai::GeneratePrompt::TokenIds(vec![1]),
+                onnx_genai_engine::GeneratePrompt::TokenIds(vec![1]),
             )))
             .unwrap();
         assert_eq!(probe.inputs.len(), 1);
         assert!(probe.inputs.contains_key("request.audio_features"));
         let input = make_input();
 
-        let mut request = GenerateRequest::new(onnx_genai::GeneratePrompt::TokenIds(vec![1]));
+        let mut request =
+            GenerateRequest::new(onnx_genai_engine::GeneratePrompt::TokenIds(vec![1]));
         request.options.max_new_tokens = 1;
         request.options.stop_on_eos = false;
 
@@ -5747,7 +5750,8 @@ mod admission_tests {
         let mut completion = Some(slot.begin());
         let (admission, _admission_rx) = oneshot::channel();
         let (events, mut receiver) = driver_event_channel(64);
-        let mut request = GenerateRequest::new(onnx_genai::GeneratePrompt::TokenIds(vec![0]));
+        let mut request =
+            GenerateRequest::new(onnx_genai_engine::GeneratePrompt::TokenIds(vec![0]));
         request.options.max_new_tokens = 3;
         request.options.temperature = 0.0;
         request.options.greedy = true;
@@ -5843,7 +5847,8 @@ mod admission_tests {
                 },
             )
             .expect("load native test fixture");
-            let mut request = GenerateRequest::new(onnx_genai::GeneratePrompt::TokenIds(vec![0]));
+            let mut request =
+                GenerateRequest::new(onnx_genai_engine::GeneratePrompt::TokenIds(vec![0]));
             request.options.max_new_tokens = 3;
             request.options.temperature = 0.0;
             request.options.greedy = true;
@@ -6265,7 +6270,7 @@ mod admission_tests {
 
     fn warmup_request() -> GenerateRequest {
         GenerateRequest {
-            prompt: onnx_genai::GeneratePrompt::TokenIds(vec![0]),
+            prompt: onnx_genai_engine::GeneratePrompt::TokenIds(vec![0]),
             options: GenerateOptions {
                 max_new_tokens: 1,
                 ..GenerateOptions::default()

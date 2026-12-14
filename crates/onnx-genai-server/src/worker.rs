@@ -1,6 +1,6 @@
 //! Engine worker identity, handles, and the pool that owns them.
 //!
-//! An [`Engine`](onnx_genai::Engine) is thread-affine: its ORT sessions, KV
+//! An [`Engine`](onnx_genai_engine::Engine) is thread-affine: its ORT sessions, KV
 //! pages, and continuous-batch state are created, used, and destroyed on the
 //! one thread that owns them. The server therefore never moves an engine
 //! between threads — it moves *commands* to the thread that holds it.
@@ -21,7 +21,7 @@ use std::{
 };
 
 use crate::worker_backing::WorkerBacking;
-use onnx_genai::SessionId;
+use onnx_genai_engine::SessionId;
 use tokio::sync::mpsc;
 
 use crate::driver::DriverCommand;
@@ -1776,7 +1776,7 @@ mod exit_witness_tests {
                 WorkerId::PRIMARY,
                 ready,
                 move || {
-                    let engine = onnx_genai::Engine::from_dir(
+                    let engine = onnx_genai_engine::Engine::from_dir(
                         &root,
                         onnx_genai_engine::EngineConfig {
                             decode_backend: onnx_genai_engine::EngineDecodeBackend::Native,

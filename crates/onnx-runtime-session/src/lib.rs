@@ -288,7 +288,7 @@ mod error {
         ExecutionProviderUnavailable(String),
 
         #[error(
-            "CUDA execution required by ONNX_GENAI_REQUIRE_CUDA=1, but CPU fallback is needed: \
+            "CUDA execution required by SessionRuntimePolicy::require_cuda, but CPU fallback is needed: \
              {unsupported_nodes}"
         )]
         HeterogeneousPlacementRequired { unsupported_nodes: String },
@@ -684,8 +684,40 @@ impl ExecutionProviderOrder {
     }
 }
 
+/// Explicit runtime execution policies supplied to [`SessionBuilder`].
+///
+/// `onnx-runtime-session` does not read process-global GenAI configuration;
+/// callers pass these policies explicitly via [`SessionBuilder::runtime_policy`].
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+#[non_exhaustive]
+pub struct SessionRuntimePolicy {
+    /// Reject session build instead of falling back to CPU when CUDA cannot
+    /// claim every executable node.
+    pub require_cuda: bool,
+    /// Log build-time and KV-pinning capture-disqualifying symbol diagnostics
+    /// to stderr.
+    pub log_growing_symbols: bool,
+}
+
+impl SessionRuntimePolicy {
+    /// Set [`Self::require_cuda`].
+    #[must_use]
+    pub fn with_require_cuda(mut self, require_cuda: bool) -> Self {
+        self.require_cuda = require_cuda;
+        self
+    }
+
+    /// Set [`Self::log_growing_symbols`].
+    #[must_use]
+    pub fn with_log_growing_symbols(mut self, log_growing_symbols: bool) -> Self {
+        self.log_growing_symbols = log_growing_symbols;
+        self
+    }
+}
+
 struct SessionExecutionConfig {
     load_limits: onnx_runtime_loader::OnnxLoadLimits,
+    runtime_policy: SessionRuntimePolicy,
     sibling_storage: Option<SiblingStoragePolicy>,
     providers: ExecutionProviderOrder,
     fallback_provider: Option<Provider>,
@@ -734,6 +766,7 @@ impl Default for ExecutionPolicy {
 pub struct SessionBuilder {
     dimension_overrides: Vec<(String, usize, usize)>,
     load_limits: onnx_runtime_loader::OnnxLoadLimits,
+    runtime_policy: SessionRuntimePolicy,
     sibling_storage: Option<SiblingStoragePolicy>,
     model_source: Option<ModelSource>,
     execution_resources: Option<std::sync::Arc<onnx_runtime_ep_api::resources::ExecutionResources>>,
@@ -768,6 +801,13 @@ impl SessionBuilder {
     /// These do not govern caller-created IR graphs or total process RSS.
     pub fn load_limits(mut self, limits: onnx_runtime_loader::OnnxLoadLimits) -> Self {
         self.load_limits = limits;
+        self
+    }
+
+    /// Supply explicit runtime execution policies (CUDA fallback rejection and
+    /// capture-symbol diagnostics) instead of reading process-global config.
+    pub fn runtime_policy(mut self, policy: SessionRuntimePolicy) -> Self {
+        self.runtime_policy = policy;
         self
     }
 
@@ -1273,6 +1313,7 @@ impl SessionBuilder {
             model_metadata,
             SessionExecutionConfig {
                 load_limits: self.load_limits,
+                runtime_policy: self.runtime_policy,
                 sibling_storage: self.sibling_storage,
                 providers,
                 fallback_provider: self.cpu_fallback_provider,
@@ -1757,6 +1798,7 @@ impl InferenceSession {
             ModelMetadata::default(),
             SessionExecutionConfig {
                 load_limits: onnx_runtime_loader::OnnxLoadLimits::default(),
+                runtime_policy: SessionRuntimePolicy::default(),
                 sibling_storage: None,
                 providers: ExecutionProviderOrder::new(executor::auto_detect_cpu_ep()?),
                 fallback_provider: None,
@@ -1811,6 +1853,7 @@ impl InferenceSession {
             ModelMetadata::default(),
             SessionExecutionConfig {
                 load_limits: onnx_runtime_loader::OnnxLoadLimits::default(),
+                runtime_policy: SessionRuntimePolicy::default(),
                 sibling_storage: None,
                 providers,
                 fallback_provider: fallback,
@@ -1829,6 +1872,7 @@ impl InferenceSession {
     ) -> Result<Self> {
         let SessionExecutionConfig {
             load_limits,
+            runtime_policy,
             sibling_storage,
             providers,
             fallback_provider,
@@ -1898,6 +1942,7 @@ impl InferenceSession {
                 providers,
                 fallback_provider,
                 execution_resources,
+                runtime_policy,
                 &load_limits,
             )?;
             if let Some(span) = span.as_mut() {
@@ -2941,6 +2986,7 @@ mod device_binding_tests {
             ModelMetadata::default(),
             SessionExecutionConfig {
                 load_limits: onnx_runtime_loader::OnnxLoadLimits::default(),
+                runtime_policy: SessionRuntimePolicy::default(),
                 sibling_storage: None,
                 providers: ExecutionProviderOrder::new(std::sync::Arc::new(ep)),
                 fallback_provider: None,
@@ -3026,6 +3072,7 @@ mod device_binding_tests {
             ModelMetadata::default(),
             SessionExecutionConfig {
                 load_limits: onnx_runtime_loader::OnnxLoadLimits::default(),
+                runtime_policy: SessionRuntimePolicy::default(),
                 sibling_storage: None,
                 providers: ExecutionProviderOrder::new(std::sync::Arc::new(ep)),
                 fallback_provider: None,
@@ -3141,6 +3188,7 @@ mod device_binding_tests {
             ModelMetadata::default(),
             SessionExecutionConfig {
                 load_limits: onnx_runtime_loader::OnnxLoadLimits::default(),
+                runtime_policy: SessionRuntimePolicy::default(),
                 sibling_storage: None,
                 providers: ExecutionProviderOrder::new(std::sync::Arc::new(ep)),
                 fallback_provider: None,
@@ -3305,6 +3353,7 @@ mod device_binding_tests {
             ModelMetadata::default(),
             SessionExecutionConfig {
                 load_limits: onnx_runtime_loader::OnnxLoadLimits::default(),
+                runtime_policy: SessionRuntimePolicy::default(),
                 sibling_storage: None,
                 providers: ExecutionProviderOrder::new(std::sync::Arc::new(ep)),
                 fallback_provider: None,
@@ -3550,6 +3599,51 @@ mod option_tests {
     #[test]
     fn optimization_defaults_to_none_when_unset() {
         assert_eq!(level_of(&[]).unwrap(), OptimizationLevel::None);
+    }
+
+    #[test]
+    fn runtime_policy_propagates_to_executor_and_enforces_ordered_cuda_requirement() {
+        use onnx_runtime_ir::{DataType, Graph, Node, NodeId, static_shape};
+
+        let mut graph = Graph::new();
+        graph.opset_imports.insert(String::new(), 13);
+        let input = graph.create_named_value("x", DataType::Float32, static_shape([1]));
+        let output = graph.create_named_value("y", DataType::Float32, static_shape([1]));
+        graph.add_input(input);
+        graph.add_output(output);
+        graph.insert_node(Node::new(
+            NodeId(0),
+            "Identity",
+            vec![Some(input)],
+            vec![output],
+        ));
+
+        let cpu = executor::auto_detect_cpu_ep().unwrap();
+        let policy = SessionRuntimePolicy::default().with_log_growing_symbols(true);
+        let session = SessionBuilder::new()
+            .model_graph(
+                graph.clone(),
+                std::sync::Arc::new(onnx_runtime_loader::WeightStore::new()),
+            )
+            .execution_provider(cpu.clone())
+            .runtime_policy(policy)
+            .build()
+            .unwrap();
+        assert_eq!(session.exec.runtime_policy(), policy);
+
+        let err = match SessionBuilder::new()
+            .model_graph(
+                graph,
+                std::sync::Arc::new(onnx_runtime_loader::WeightStore::new()),
+            )
+            .execution_providers(ExecutionProviderOrder::new(cpu.clone()).then(cpu))
+            .runtime_policy(SessionRuntimePolicy::default().with_require_cuda(true))
+            .build()
+        {
+            Err(err) => err,
+            Ok(_) => panic!("require_cuda with non-CUDA primary in ordered list must fail"),
+        };
+        assert!(matches!(err, SessionError::ExecutionProviderUnavailable(_)));
     }
 
     #[test]

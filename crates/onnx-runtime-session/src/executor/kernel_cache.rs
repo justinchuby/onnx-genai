@@ -567,15 +567,24 @@ impl CaptureClassifier {
 ///
 /// Both go through the same [`close_disqualifying_set`] closure; they differ ONLY
 /// in the seed, which is why the classifier body and the closure are shared.
+#[cfg(test)]
 pub(super) fn compute_capture_disqualifying_symbols(graph: &Graph) -> HashSet<SymbolId> {
+    compute_capture_disqualifying_symbols_with_logging(graph, false)
+}
+
+pub(super) fn compute_capture_disqualifying_symbols_with_logging(
+    graph: &Graph,
+    log_growing_symbols: bool,
+) -> HashSet<SymbolId> {
     let mode = CaptureClassifier::from_env();
     let set = match mode {
         CaptureClassifier::FailSafe => compute_not_pinned_symbols(graph),
         CaptureClassifier::Denylist => compute_capture_growing_symbols(graph),
     };
-    if onnx_genai_runtime_config::runtime_config().log_growing_symbols {
+    if log_growing_symbols {
         eprintln!(
-            "[onnx-genai-capture] classifier={mode:?} build-time disqualifying-symbol set:              {} symbol(s): {:?}",
+            "[onnx-genai-capture] classifier={mode:?} build-time disqualifying-symbol set: \
+             {} symbol(s): {:?}",
             set.len(),
             set
         );
@@ -583,21 +592,30 @@ pub(super) fn compute_capture_disqualifying_symbols(graph: &Graph) -> HashSet<Sy
     set
 }
 
-/// As [`compute_capture_disqualifying_symbols`], but with `pinned` treated as
+/// As [`compute_capture_disqualifying_symbols_with_logging`], but with `pinned` treated as
 /// constant capacity axes (see [`collect_capacity_pinned_kv_symbols`] and
 /// [`super::Executor::pin_fixed_capacity_kv_capture_symbols`]): each pinned
 /// symbol is dropped from the seed so the closure never propagates it, and is
 /// force-excluded from the result.
+#[cfg(test)]
 pub(super) fn compute_capture_disqualifying_symbols_excluding(
     graph: &Graph,
     pinned: &HashSet<SymbolId>,
+) -> HashSet<SymbolId> {
+    compute_capture_disqualifying_symbols_excluding_with_logging(graph, pinned, false)
+}
+
+pub(super) fn compute_capture_disqualifying_symbols_excluding_with_logging(
+    graph: &Graph,
+    pinned: &HashSet<SymbolId>,
+    log_growing_symbols: bool,
 ) -> HashSet<SymbolId> {
     let mode = CaptureClassifier::from_env();
     let set = match mode {
         CaptureClassifier::FailSafe => compute_not_pinned_symbols_excluding(graph, pinned),
         CaptureClassifier::Denylist => compute_capture_growing_symbols_excluding(graph, pinned),
     };
-    if onnx_genai_runtime_config::runtime_config().log_growing_symbols {
+    if log_growing_symbols {
         eprintln!(
             "[onnx-genai-capture] classifier={mode:?} build-time disqualifying-symbol set: \
              {} symbol(s): {:?} (pinned-capacity KV: {:?})",

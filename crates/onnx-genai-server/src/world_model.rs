@@ -10,7 +10,7 @@
 use std::collections::BTreeMap;
 
 use anyhow::Context;
-use onnx_genai::GenerateRequest;
+use onnx_genai_engine::GenerateRequest;
 use onnx_genai_engine::PipelineGenerateRequest;
 use onnx_genai_metadata::{
     LiteralValue, MediaOutputContract, PipelineSpec, PixelValueRange, RuntimeInputRole,

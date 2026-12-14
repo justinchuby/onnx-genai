@@ -243,6 +243,10 @@ pub struct RuntimeConfig {
     /// `ONNX_GENAI_LOG_GROWING_SYMBOLS` (`bool`, default: false): logs capture
     /// disqualifying and fixed-capacity pinned symbol diagnostics to stderr.
     pub log_growing_symbols: bool,
+    /// `ONNX_GENAI_DYNAMIC_KV_WEIGHT_LENDING` (`bool`, default: true): enables
+    /// transactional KV/weight mapped-allowance lending on managed CUDA VMM.
+    /// Opt out with `0`, `false`, `no`, or `off` (case-insensitive).
+    pub dynamic_kv_weight_lending: bool,
     /// `ONNX_GENAI_TRACE` (`PathBuf`, default: unset): writes a Perfetto timeline to this non-empty path.
     pub trace: Option<PathBuf>,
 }
@@ -377,6 +381,13 @@ impl RuntimeConfig {
                 Some("1" | "true" | "yes")
             ),
             log_growing_symbols: lookup("ONNX_GENAI_LOG_GROWING_SYMBOLS").is_some(),
+            dynamic_kv_weight_lending: !env_string(&lookup, "ONNX_GENAI_DYNAMIC_KV_WEIGHT_LENDING")
+                .is_some_and(|value| {
+                    matches!(
+                        value.trim().to_ascii_lowercase().as_str(),
+                        "0" | "false" | "no" | "off"
+                    )
+                }),
             trace: env_utf8_path(&lookup, "ONNX_GENAI_TRACE")
                 .filter(|path| !path.as_os_str().is_empty()),
         }
@@ -1076,6 +1087,22 @@ mod tests {
                 ("ep.context_enable".to_owned(), "1".to_owned()),
             ]
         );
+    }
+
+    #[test]
+    fn dynamic_kv_weight_lending_defaults_on_and_honors_opt_outs() {
+        assert!(config(&[]).dynamic_kv_weight_lending);
+        assert!(config(&[("ONNX_GENAI_DYNAMIC_KV_WEIGHT_LENDING", "1")]).dynamic_kv_weight_lending);
+        assert!(
+            config(&[("ONNX_GENAI_DYNAMIC_KV_WEIGHT_LENDING", "true")]).dynamic_kv_weight_lending
+        );
+        for disabled in ["0", " false ", "NO", "Off"] {
+            assert!(
+                !config(&[("ONNX_GENAI_DYNAMIC_KV_WEIGHT_LENDING", disabled)])
+                    .dynamic_kv_weight_lending,
+                "value {disabled:?} should opt out"
+            );
+        }
     }
 
     #[test]

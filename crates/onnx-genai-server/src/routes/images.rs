@@ -4,7 +4,7 @@ use std::io::Cursor;
 use axum::{Json, extract::State};
 use base64::{Engine as _, engine::general_purpose::STANDARD};
 use image::{DynamicImage, ImageFormat, Rgb, RgbImage};
-use onnx_genai::{GenerateOptions, GeneratePrompt, GenerateRequest};
+use onnx_genai_engine::{GenerateOptions, GeneratePrompt, GenerateRequest};
 use onnx_genai_metadata::{PixelValueRange, TensorDimension};
 use onnx_genai_model_io::DataType;
 use serde::{Deserialize, Serialize};

@@ -282,13 +282,13 @@ mod tests {
     use super::*;
     use crate::worker::WorkerId;
 
-    fn binding(engine_session_id: onnx_genai::SessionId) -> ModelSessionPlacement {
+    fn binding(engine_session_id: onnx_genai_engine::SessionId) -> ModelSessionPlacement {
         model_binding("model-a", engine_session_id)
     }
 
     fn model_binding(
         model: &str,
-        engine_session_id: onnx_genai::SessionId,
+        engine_session_id: onnx_genai_engine::SessionId,
     ) -> ModelSessionPlacement {
         ModelSessionPlacement::new(
             ModelKey::new(model),

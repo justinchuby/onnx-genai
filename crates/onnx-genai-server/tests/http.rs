@@ -3,8 +3,8 @@ use axum::{
     http::{Request, StatusCode, header},
 };
 use base64::{Engine as _, engine::general_purpose::STANDARD};
-use onnx_genai::GeneratePrompt;
 use onnx_genai_engine::GenerateConstraint;
+use onnx_genai_engine::GeneratePrompt;
 use onnx_genai_metadata::ToolProtocolDeclaration;
 use onnx_genai_server::{
     AppState, ParallelWorkerCount, ServerConfig, ToolProtocol, api::ChatCompletionRequest, app,

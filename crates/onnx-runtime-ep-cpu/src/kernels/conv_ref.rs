@@ -2288,18 +2288,16 @@ mod tests {
                                                         + iy as usize)
                                                         * iw
                                                         + ix as usize;
-                                                    let w_idx = (((oc_idx * ic_g + c) * kd + fz)
-                                                        * kh
-                                                        + fy)
-                                                        * kw
-                                                        + fx;
+                                                    let w_idx =
+                                                        (((oc_idx * ic_g + c) * kd + fz) * kh + fy)
+                                                            * kw
+                                                            + fx;
                                                     acc += x[x_idx] * w[w_idx];
                                                 }
                                             }
                                         }
                                     }
-                                    let y_idx =
-                                        (((bi * oc + oc_idx) * od + d) * oh + h) * ow + ww;
+                                    let y_idx = (((bi * oc + oc_idx) * od + d) * oh + h) * ow + ww;
                                     y[y_idx] = acc;
                                 }
                             }
@@ -2370,9 +2368,7 @@ mod tests {
             let w_vals: Vec<f32> = (0..numel(&w_shape))
                 .map(|i| ((i * 13 + 5) % 19) as f32 * 0.08 - 0.7)
                 .collect();
-            let b_vals: Vec<f32> = (0..w_shape[0])
-                .map(|i| i as f32 * 0.15 - 0.4)
-                .collect();
+            let b_vals: Vec<f32> = (0..w_shape[0]).map(|i| i as f32 * 0.15 - 0.4).collect();
             let expected = naive_conv3d(
                 &x_vals,
                 &w_vals,
@@ -2386,7 +2382,10 @@ mod tests {
                 group,
             );
             let kernel = factory
-                .create(&node, &[x_shape.to_vec(), w_shape.to_vec(), vec![w_shape[0]]])
+                .create(
+                    &node,
+                    &[x_shape.to_vec(), w_shape.to_vec(), vec![w_shape[0]]],
+                )
                 .unwrap();
             let x = Owned::f32(&x_shape, &x_vals);
             let w = Owned::f32(&w_shape, &w_vals);

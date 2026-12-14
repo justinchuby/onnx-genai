@@ -919,6 +919,8 @@ pub(crate) fn cuda_policy_from_memory_strategy_plan(
         // needs no runtime-application field. Inert unless managed streaming is
         // active (offload on + VMM stable-VA).
         zero_copy_hybrid: onnx_runtime_ep_cuda::zero_copy_hybrid_from_env(),
+        dynamic_kv_weight_lending: onnx_genai_runtime_config::runtime_config()
+            .dynamic_kv_weight_lending,
     }
 }
 

@@ -108,6 +108,14 @@ pub(super) struct CudaOwnerLoadRecipe {
 }
 
 #[cfg(feature = "native-cuda")]
+fn cuda_offload_policy_from_env() -> onnx_runtime_ep_cuda::DeviceOffloadPolicy {
+    let mut policy = onnx_runtime_ep_cuda::DeviceOffloadPolicy::from_env();
+    policy.dynamic_kv_weight_lending =
+        onnx_genai_runtime_config::runtime_config().dynamic_kv_weight_lending;
+    policy
+}
+
+#[cfg(feature = "native-cuda")]
 impl NativeDecodeSession {
     pub(crate) fn attach_cuda_owner_leases(
         &mut self,
@@ -376,7 +384,7 @@ impl NativeDecodeSession {
                 cpu_resources: options.cpu_resources.clone(),
                 policy: options
                     .cuda_offload_policy
-                    .unwrap_or_else(onnx_runtime_ep_cuda::DeviceOffloadPolicy::from_env),
+                    .unwrap_or_else(cuda_offload_policy_from_env),
                 governor: Arc::clone(&options.cuda_memory_governor),
                 manager: options.process_memory_manager.clone(),
                 io: options.io.cloned(),
@@ -503,7 +511,7 @@ impl NativeDecodeSession {
         if let NativeDecodeDevice::Cuda { index } = device {
             let policy = options
                 .cuda_offload_policy
-                .unwrap_or_else(onnx_runtime_ep_cuda::DeviceOffloadPolicy::from_env);
+                .unwrap_or_else(cuda_offload_policy_from_env);
             let ep = onnx_runtime_ep_cuda::CudaExecutionProvider::
                 initialized_with_offload_policy_governor_and_manager(
                     index.unwrap_or(0),
@@ -520,10 +528,15 @@ impl NativeDecodeSession {
                 options.io.is_some(),
                 "trusted Device decoder requires authored decoder I/O and recurrent state metadata"
             );
-            let provider = Arc::new(onnx_runtime_session::PluginExecutionProvider::new(
-                config.clone(),
-                Arc::clone(&cpu),
-            )?);
+            let provider = Arc::new(
+                onnx_runtime_session::PluginExecutionProvider::new(
+                    config.clone(),
+                    Arc::clone(&cpu),
+                )?
+                .with_fusion_min_net_score(
+                    onnx_genai_runtime_config::runtime_config().plugin_fusion_min_net_score,
+                ),
+            );
             builder = builder.execution_provider(provider.clone());
             Some((provider, config.spec().profile().uses_symbolic_geometry()))
         } else {
@@ -563,6 +576,7 @@ impl NativeDecodeSession {
             }
             builder = builder.execution_provider(Arc::new(ep));
         }
+        builder = builder.runtime_policy(crate::native_decode_device::session_runtime_policy());
         let (session, parameter_inputs) = if options.parameter_overlay_sources.is_empty() {
             (
                 builder.build().context("load native decoder model")?,
@@ -848,8 +862,7 @@ impl NativeDecodeSession {
 
         #[cfg(feature = "native-cuda")]
         if let (NativeDecodeDevice::Cuda { index }, Some(governor)) = (&device, cuda_governor) {
-            let policy = cuda_offload_policy
-                .unwrap_or_else(onnx_runtime_ep_cuda::DeviceOffloadPolicy::from_env);
+            let policy = cuda_offload_policy.unwrap_or_else(cuda_offload_policy_from_env);
             let ep = match cuda_manager {
                 Some(manager) => onnx_runtime_ep_cuda::CudaExecutionProvider::
                     initialized_with_offload_policy_governor_and_manager(
@@ -899,6 +912,7 @@ impl NativeDecodeSession {
             }
             builder = builder.execution_provider(Arc::new(ep));
         }
+        builder = builder.runtime_policy(crate::native_decode_device::session_runtime_policy());
         let session = builder.build().context("load native decoder model")?;
         if requested_cuda && let Some(report) = session.execution_provider_fallback_report() {
             tracing::warn!(

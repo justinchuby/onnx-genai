@@ -5,7 +5,7 @@
 //! Reference implementation of the ONNX inference metadata standard
 //! ([onnx/onnx#8184](https://github.com/onnx/onnx/issues/8184)).
 
-pub mod reasoning;
+pub use onnx_genai_engine::reasoning_spans as reasoning;
 
 /// Advanced lower-level crate access for embedders needing direct control over
 /// internal engine, ORT, KV, metadata, preprocessing, or scheduler APIs.
@@ -29,3 +29,15 @@ pub use onnx_genai_engine::{
     SpeculativeAcceptContext, SpeculativeProposal, SpeculativeProposer, SpeculativeProposerContext,
     StopSequence, TokenId, XtcConfig, validate_json_prefix,
 };
+
+#[cfg(test)]
+mod facade_tests {
+    #[test]
+    fn facade_reexports_reasoning_and_engine_config() {
+        let markers = crate::reasoning::ReasoningMarkers::from_chat_template("<think>...</think>")
+            .expect("facade must re-export reasoning span markers");
+        assert_eq!(markers.start, "<think>");
+        assert_eq!(markers.end, "</think>");
+        let _config = crate::EngineConfig::default();
+    }
+}

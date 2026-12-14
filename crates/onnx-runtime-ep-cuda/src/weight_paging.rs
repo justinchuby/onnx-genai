@@ -900,6 +900,9 @@ pub struct DeviceOffloadPolicy {
     /// see [`WEIGHT_OFFLOAD_ZERO_COPY_HYBRID_ENV`]. Only effective on the VMM
     /// stable-VA managed-streaming path.
     pub zero_copy_hybrid: bool,
+    /// Enable transactional dynamic KV/weight mapped-allowance lending on the
+    /// governed CUDA VMM arena (default `true`).
+    pub dynamic_kv_weight_lending: bool,
 }
 
 impl Default for DeviceOffloadPolicy {
@@ -914,6 +917,7 @@ impl Default for DeviceOffloadPolicy {
             byte_aware_residency: false,
             evict_order_probe: EvictOrderProbe::Lru,
             zero_copy_hybrid: false,
+            dynamic_kv_weight_lending: true,
         }
     }
 }
@@ -961,6 +965,7 @@ impl DeviceOffloadPolicy {
             byte_aware_residency,
             evict_order_probe,
             zero_copy_hybrid,
+            dynamic_kv_weight_lending: true,
         }
     }
 }
