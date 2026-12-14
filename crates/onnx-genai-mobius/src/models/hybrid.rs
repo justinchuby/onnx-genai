@@ -422,6 +422,58 @@ impl HybridLayer {
             ple,
         })
     }
+    pub(crate) fn geometry(&self) -> StreamGeometry {
+        self.geometry
+    }
+
+    pub(crate) fn fixed_qsa_eligible(&self, ceiling: usize) -> bool {
+        match &self.mixer.inner {
+            Mixer::Indexed(module) => module.attention.all_groups_visible(ceiling),
+            _ => false,
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn forward_indexed(
+        &self,
+        op: &mut OpBuilder<'_>,
+        hyper: Value,
+        cos: &Value,
+        sin: &Value,
+        boundary_counts: &Value,
+        state: IndexedState,
+        contiguous_context: Option<(usize, &Value)>,
+        fixed_positions: Option<&Value>,
+        causal_mask: &mut Option<Value>,
+    ) -> Result<(Value, IndexedState)> {
+        let residual = self.attention_residual.forward(op, hyper)?;
+        let (mixed, next_state) = match &self.mixer.inner {
+            Mixer::Indexed(module) => {
+                let (output, next, _) = module.forward(
+                    op,
+                    residual.mixed,
+                    cos,
+                    sin,
+                    boundary_counts,
+                    state,
+                    contiguous_context,
+                    fixed_positions,
+                    causal_mask,
+                )?;
+                (output, next)
+            }
+            _ => {
+                return Err(invalid(
+                    "MTP layer requires an indexed QSA mixer, not a recurrent mixer",
+                ));
+            }
+        };
+        let hyper = residual.context.combine(op, mixed)?;
+        let residual = self.feed_forward_residual.forward(op, hyper)?;
+        let mixed = self.feed_forward.forward(op, residual.mixed)?;
+        let hyper = residual.context.combine(op, mixed)?;
+        Ok((hyper, next_state))
+    }
 }
 pub struct HybridBackbone {
     geometry: StreamGeometry,

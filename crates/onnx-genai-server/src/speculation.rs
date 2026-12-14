@@ -26,6 +26,8 @@ impl ResolvedSpeculation {
             SpeculativeMode::NgramMod(config) => Self::NgramMod(*config),
             SpeculativeMode::Mtp(_) => Self::DraftMtp,
             SpeculativeMode::Eagle3(_) => Self::DraftEagle3,
+            SpeculativeMode::GgufMtp { .. } => Self::DraftMtp,
+            SpeculativeMode::GgufEagle3 { .. } => Self::DraftEagle3,
             _ => Self::None,
         }
     }

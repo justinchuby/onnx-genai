@@ -1778,8 +1778,10 @@ impl NativeDecodeSession {
                 .decode_cuda_eager(draft, past)
                 .map(LogitsBatch::from_host_rows);
         }
-        // CPU sessions already run any M>1 forward eagerly through the shared
-        // decode path, which returns the full [K, vocab] rows verify needs.
+        // CPU/Plugin sessions run any M>1 forward eagerly through the shared
+        // decode path, which preserves all preflight guards and explicit
+        // chunking while keeping small speculative verify batches (`S <= 12`)
+        // unchunked for single-forward trajectory capture.
         <Self as DecodeBackend>::decode(self, draft, past)
     }
 

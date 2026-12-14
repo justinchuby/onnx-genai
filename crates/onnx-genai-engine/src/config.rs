@@ -1007,6 +1007,111 @@ pub enum SpeculativeMode {
     Mtp(MtpConfig),
     /// Propose autoregressively from the declared ordered target hidden features.
     Eagle3(Eagle3Config),
+    /// Propose with a loaded Qwen4Exp GGUF Native MTP sidecar from the Engine's
+    /// hot-switchable proposer pool (zero trunk reload).
+    GgufMtp {
+        /// Number of draft tokens proposed per target verification step.
+        draft_max: usize,
+    },
+    /// Propose a parallel block with a loaded DFlash2 GGUF sidecar from the
+    /// Engine's hot-switchable proposer pool.
+    DFlash2 {
+        /// Number of draft tokens proposed per target verification step.
+        draft_max: usize,
+    },
+    /// Cooperative DMTP: 1 MTP draft token + residual injected into DFlash2.
+    Dmtp {
+        /// Total draft tokens proposed per target verification step.
+        draft_max: usize,
+    },
+    /// Propose with a loaded GGUF EAGLE-3 sidecar from the proposer pool.
+    GgufEagle3 {
+        /// Number of draft tokens proposed per target verification step.
+        draft_max: usize,
+    },
+}
+
+/// Kind of hot-switchable speculative sidecar managed by the Engine's proposer pool.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum SpeculativeSidecarKind {
+    Mtp,
+    Dflash2,
+    Eagle3,
+}
+
+impl SpeculativeSidecarKind {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Mtp => "mtp",
+            Self::Dflash2 => "dflash2",
+            Self::Eagle3 => "eagle3",
+        }
+    }
+}
+
+/// Startup configuration for the Engine's zero-reload hot-switchable proposer pool.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct SpeculativePoolConfig {
+    /// Optional Qwen4Exp MTP sidecar GGUF path (e.g. `mtp-Qwen4-35B-A3B-Q8_0.gguf`).
+    pub mtp_sidecar: Option<PathBuf>,
+    /// Optional DFlash2 sidecar GGUF path (e.g. `dflash-Qwen4-35B-A3B-Q8_0.gguf`).
+    pub dflash_sidecar: Option<PathBuf>,
+    /// Optional EAGLE-3 sidecar GGUF path.
+    pub eagle3_sidecar: Option<PathBuf>,
+    /// Pre-export union hidden taps (`mtp_hidden_state`, `hidden_tap_features`,
+    /// bounded `verify_*` traces) even if no sidecar is attached at startup so
+    /// sidecars can be hot-attached later via `/v1/speculative` with zero reload.
+    pub enable_hot_switch_taps: bool,
+}
+
+impl SpeculativePoolConfig {
+    pub fn has_any_sidecar(&self) -> bool {
+        self.mtp_sidecar.is_some() || self.dflash_sidecar.is_some() || self.eagle3_sidecar.is_some()
+    }
+
+    pub fn needs_mtp_hidden(&self) -> bool {
+        self.enable_hot_switch_taps || self.mtp_sidecar.is_some()
+    }
+
+    pub fn needs_layer_taps(&self) -> bool {
+        self.enable_hot_switch_taps
+            || self.dflash_sidecar.is_some()
+            || self.eagle3_sidecar.is_some()
+    }
+
+    pub fn needs_verify_traces(&self) -> bool {
+        self.enable_hot_switch_taps || self.has_any_sidecar()
+    }
+}
+
+/// Metadata about one currently attached sidecar in the Engine's proposer pool.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct LoadedSidecarInfo {
+    pub kind: SpeculativeSidecarKind,
+    pub path: String,
+    pub ready: bool,
+}
+
+/// Cumulative live speculative acceptance telemetry for one strategy.
+#[derive(Debug, Clone, Default, PartialEq, serde::Serialize, serde::Deserialize)]
+pub struct SpeculativeStrategyStats {
+    pub requests: u64,
+    pub verification_steps: u64,
+    pub proposed_tokens: u64,
+    pub accepted_tokens: u64,
+    pub mean_accept_length: f64,
+}
+
+/// Live snapshot returned by `Engine::speculative_pool_status()` and `GET /v1/speculative`.
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
+pub struct SpeculativePoolStatus {
+    pub active_type: String,
+    pub active_draft_max: usize,
+    pub hot_switch_ready: bool,
+    pub loaded_sidecars: Vec<LoadedSidecarInfo>,
+    pub available_modes: Vec<String>,
+    pub stats: std::collections::BTreeMap<String, SpeculativeStrategyStats>,
 }
 
 /// Identifier for a persistent generation session.
@@ -1680,6 +1785,8 @@ pub struct EngineConfig {
     /// Default speculative source. For compatibility, a configured
     /// `draft_model` selects `DraftModel` when this remains `None`.
     pub speculative_mode: SpeculativeMode,
+    /// Zero-reload hot-switchable speculative proposer pool (MTP, DFlash2, EAGLE-3 sidecars).
+    pub speculative_pool: SpeculativePoolConfig,
     /// Allow a distribution-preserving canonical MTP contract to load its
     /// default proposer when no strategy was explicitly selected. Explicit
     /// CLI --spec-type none sets this false; the default preserves metadata policy.
@@ -1857,6 +1964,7 @@ impl Default for EngineConfig {
             draft_model: None,
             num_speculative_tokens: 4,
             speculative_mode: SpeculativeMode::None,
+            speculative_pool: SpeculativePoolConfig::default(),
             auto_enable_mtp: true,
             kv_cache_dtype: KvDType::F32,
             kv_connector: KvConnectorConfig::default(),

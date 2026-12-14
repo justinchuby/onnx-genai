@@ -2259,6 +2259,15 @@ impl Engine {
                 &prompt_tokens,
                 chain.allocation_scope().clone(),
             )?),
+            Some((NativeSpeculationKind::Qwen4Mtp, width)) => {
+                let runner = self
+                    .proposer_pool
+                    .lock()
+                    .map_err(|_| anyhow::anyhow!("proposer pool lock poisoned"))?
+                    .mtp()
+                    .context("Qwen4 MTP request has no loaded MTP sidecar in proposer pool; attach one with --mtp-model or POST /v1/speculative")?;
+                Some(crate::native_speculative::NativeSpeculativeExecution::qwen4_mtp(runner, width))
+            }
             Some((NativeSpeculationKind::Eagle,width))=>Some(crate::native_speculative::NativeSpeculativeExecution::eagle(self.native_proposer.as_ref().and_then(NativeProposerModel::as_eagle).context("Native EAGLE request has no independently loaded actual head; configure its EAGLE graph and hidden ports before requesting speculation")?.clone(),width)),
             Some((NativeSpeculationKind::Draft, width)) => Some(crate::native_speculative::NativeSpeculativeExecution::draft(
                 self.native_proposer.as_ref().and_then(NativeProposerModel::as_draft).context("Native Draft request has no independently loaded draft_model; configure its decoder package before requesting Draft speculation")?.clone(), width,
@@ -2414,6 +2423,14 @@ impl Engine {
                                     .context("Native n-gram plan lost its prepared proposer")?,
                             )
                         }
+                        NativeSpeculationKind::Qwen4Mtp => {
+                            crate::native_speculative::NativeSpeculativeDriver::from_execution(
+                                native_session,
+                                prepared_speculation.context(
+                                    "Native Qwen4 MTP cold request lost its prepared proposer",
+                                )?,
+                            )
+                        }
                         NativeSpeculationKind::Eagle => crate::native_speculative::NativeSpeculativeDriver::from_execution(native_session,prepared_speculation.context("Native EAGLE cold request lost its pre-admitted actual proposer")?),
                         NativeSpeculationKind::Draft => {
                             crate::native_speculative::NativeSpeculativeDriver::from_execution(
@@ -2453,6 +2470,24 @@ impl Engine {
                     )
                 })();
                 self.last_speculative_stats = stats;
+                if let Ok(mut pool) = self.proposer_pool.lock() {
+                    let strategy = match plan.kind {
+                        NativeSpeculationKind::Qwen4Mtp => "mtp",
+                        NativeSpeculationKind::NgramSimple(_) => "ngram-simple",
+                        NativeSpeculationKind::PromptLookup { .. } => "prompt-lookup",
+                        NativeSpeculationKind::NgramMap(cfg) => cfg.kind().as_str(),
+                        NativeSpeculationKind::NgramMod(_) => "ngram-mod",
+                        NativeSpeculationKind::Draft => "draft-simple",
+                        NativeSpeculationKind::Eagle => "eagle3",
+                        NativeSpeculationKind::Mtp => "draft-mtp",
+                    };
+                    pool.record_request(
+                        strategy,
+                        stats.verification_steps,
+                        stats.proposed_tokens,
+                        stats.accepted_tokens,
+                    );
+                }
                 result.map(|prepared| NativeBufferedExecution::Speculative(Box::new(prepared)))
             } else {
                 let native_session = self
@@ -6582,6 +6617,15 @@ impl Engine {
                 &prompt_tokens,
                 chain.allocation_scope().clone(),
             )?),
+            Some((NativeSpeculationKind::Qwen4Mtp, width)) => {
+                let runner = self
+                    .proposer_pool
+                    .lock()
+                    .map_err(|_| anyhow::anyhow!("proposer pool lock poisoned"))?
+                    .mtp()
+                    .context("named Qwen4 MTP request has no loaded MTP sidecar in proposer pool")?;
+                Some(crate::native_speculative::NativeSpeculativeExecution::qwen4_mtp(runner, width))
+            }
             Some((NativeSpeculationKind::Eagle,width))=>Some(crate::native_speculative::NativeSpeculativeExecution::eagle(self.native_proposer.as_ref().and_then(NativeProposerModel::as_eagle).context("Native EAGLE request has no independently loaded actual head; configure its EAGLE graph and hidden ports before requesting speculation")?.clone(),width)),
             Some((NativeSpeculationKind::Draft, width)) => Some(crate::native_speculative::NativeSpeculativeExecution::draft(
                 self.native_proposer.as_ref().and_then(NativeProposerModel::as_draft).context("Native Draft request has no independently loaded draft_model; configure its actual decoder package before requesting Draft speculation")?.clone(), width,
@@ -6591,6 +6635,13 @@ impl Engine {
                 .native_execution(width)?),
             _ => None,
         };
+        if let Some(explicit_mode) = options.speculative_mode.as_ref() {
+            let trunk_supports_mtp = self.trunk_supports_qwen4_mtp();
+            self.proposer_pool
+                .lock()
+                .map_err(|_| anyhow::anyhow!("proposer pool lock poisoned"))?
+                .validate_mode(explicit_mode, trunk_supports_mtp)?;
+        }
         let next_version = self.next_native_commit_version(session_id)?;
         let scheduled = self.admit_generate_request_with_scheduler(
             session_id,
@@ -6602,7 +6653,16 @@ impl Engine {
         options.max_new_tokens = scheduled.max_tokens;
         let mut staged_output =
             CommitOnlyTokenStager::new(native_output_stage_limit(options.max_new_tokens));
-        let mut turn = match NativeDecoderTurnParticipant::admit(self, target, &prompt_tokens) {
+        let force_fresh_prefill = matches!(
+            speculation.as_ref().map(|p| p.kind),
+            Some(NativeSpeculationKind::Qwen4Mtp)
+        );
+        let admitted_turn = if force_fresh_prefill {
+            NativeDecoderTurnParticipant::admit_reset(self, target, &prompt_tokens)
+        } else {
+            NativeDecoderTurnParticipant::admit(self, target, &prompt_tokens)
+        };
+        let mut turn = match admitted_turn {
             Ok(turn) => turn,
             Err(error) => {
                 self.scheduler.complete(session_id);
@@ -6640,7 +6700,21 @@ impl Engine {
 
         let mut pending_semantic_snapshot = None;
         let result = (|| -> anyhow::Result<NativeBufferedExecution> {
-            let mut prepared = if let NativeTurnBaseline::Resident { length, .. } = &turn.baseline {
+            let mut prepared = if force_fresh_prefill {
+                self.prepare_native_semantic_owner(target, identity)?;
+                let native = self
+                    .native_session
+                    .as_mut()
+                    .context("native decoder session is unavailable")?;
+                native.prepare_request_conditioning()?;
+                native.reset()?;
+                native.bind_logical_state(identity)?;
+                self.native_active_session = Some(session_id);
+                NativePreparedSessionPrompt {
+                    prefix: crate::decode_loop::PreparedPrompt::Reused { tokens: 0 },
+                    semantic_snapshot: None,
+                }
+            } else if let NativeTurnBaseline::Resident { length, .. } = &turn.baseline {
                 NativePreparedSessionPrompt {
                     prefix: crate::decode_loop::PreparedPrompt::Exact { tokens: *length },
                     semantic_snapshot: None,
@@ -6696,6 +6770,14 @@ impl Engine {
                                     .context("Native n-gram plan lost its prepared proposer")?,
                             )
                         }
+                        NativeSpeculationKind::Qwen4Mtp => {
+                            crate::native_speculative::NativeSpeculativeDriver::from_execution(
+                                native,
+                                prepared_speculation.context(
+                                    "Native Qwen4 MTP named request lost its prepared proposer",
+                                )?,
+                            )
+                        }
                         NativeSpeculationKind::Eagle => crate::native_speculative::NativeSpeculativeDriver::from_execution(native,prepared_speculation.context("Native EAGLE named request lost its pre-admitted actual proposer")?),
                         NativeSpeculationKind::Draft => crate::native_speculative::NativeSpeculativeDriver::from_execution(
                             native,
@@ -6710,7 +6792,7 @@ impl Engine {
                             )
                         }
                     };
-                    driver
+                    let out = driver
                         .generate_prepared(
                             &prompt_tokens,
                             prepared.prefix,
@@ -6729,7 +6811,26 @@ impl Engine {
                             control,
                             Some(&mut stage_token),
                         )
-                        .map(|prepared| NativeBufferedExecution::Speculative(Box::new(prepared)))?
+                        .map(|prepared| NativeBufferedExecution::Speculative(Box::new(prepared)))?;
+                    if let Ok(mut pool) = self.proposer_pool.lock() {
+                        let strategy = match plan.kind {
+                            NativeSpeculationKind::Qwen4Mtp => "mtp",
+                            NativeSpeculationKind::NgramSimple(_) => "ngram-simple",
+                            NativeSpeculationKind::PromptLookup { .. } => "prompt-lookup",
+                            NativeSpeculationKind::NgramMap(cfg) => cfg.kind().as_str(),
+                            NativeSpeculationKind::NgramMod(_) => "ngram-mod",
+                            NativeSpeculationKind::Draft => "draft-simple",
+                            NativeSpeculationKind::Eagle => "eagle3",
+                            NativeSpeculationKind::Mtp => "draft-mtp",
+                        };
+                        pool.record_request(
+                            strategy,
+                            self.last_speculative_stats.verification_steps,
+                            self.last_speculative_stats.proposed_tokens,
+                            self.last_speculative_stats.accepted_tokens,
+                        );
+                    }
+                    out
                 } else {
                     native
                         .generate_incremental_with_callback_and_staged_observer(
@@ -10108,6 +10209,11 @@ mod tests {
             ort_mtp: None,
             #[cfg(feature = "native-backend")]
             native_proposer: None,
+            proposer_pool: Arc::new(std::sync::Mutex::new(
+                crate::speculative::pool::ProposerPool::new(),
+            )),
+            #[cfg(feature = "native-backend")]
+            sidecar_load_context: None,
             eagle3: None,
             tokenizer: Some(Arc::new(tokenizer)),
             fim_config: None,
@@ -10739,6 +10845,11 @@ mod tests {
             ort_mtp: None,
             #[cfg(feature = "native-backend")]
             native_proposer: None,
+            proposer_pool: Arc::new(std::sync::Mutex::new(
+                crate::speculative::pool::ProposerPool::new(),
+            )),
+            #[cfg(feature = "native-backend")]
+            sidecar_load_context: None,
             eagle3: None,
             tokenizer: Some(Arc::new(tokenizer)),
             fim_config: None,

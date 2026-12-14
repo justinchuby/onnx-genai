@@ -1722,6 +1722,7 @@ impl NativeDecodeSession {
             last_conditioning: None,
             last_verify_traces: None,
             last_mtp_hidden: None,
+            last_mtp_hidden_rows: None,
             last_tap_features: None,
             verify_trace_commits: 0,
             uses_decode_pool,

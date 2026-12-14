@@ -352,3 +352,41 @@ pub fn backbone(facts: &Qwen4ExpDefinition) -> Result<HybridBackbone> {
         mixer(facts.head(), g)?,
     )
 }
+
+/// Construct the standalone Qwen4Exp MTP block (`blk.(stored - next)`) from an
+/// admitted MTP sidecar (or full model with inline MTP layer).
+pub fn mtp_block(facts: &Qwen4ExpDefinition) -> Result<crate::models::hybrid_mtp::HybridMtpBlock> {
+    let g = facts.geometry();
+    let mtp_roles = facts.mtp().first().ok_or_else(|| {
+        MobiusError::InvalidArgument(
+            "GGUF qwen4exp source does not declare any nextn MTP layer".into(),
+        )
+    })?;
+    let layer_def = facts.layers().iter().find(|l| l.mtp).ok_or_else(|| {
+        MobiusError::InvalidArgument("GGUF qwen4exp MTP layer definition missing".into())
+    })?;
+    let layer = HybridLayer::new(
+        geometry(g)?,
+        residual(&layer_def.attention_residual, g)?,
+        attention(&layer_def.mixer, g)?,
+        residual(&layer_def.ffn_residual, g)?,
+        shared(&layer_def.moe)?,
+        None,
+    )?;
+    let embedding_norm = GroupedRmsNorm::new(
+        norm(&mtp_roles.effective_embedding_norm)?,
+        g.hidden,
+        g.epsilon,
+        ScaleConvention::Effective,
+    )?;
+    let stream_norm = grouped_norm(&mtp_roles.effective_stream_norm, g)?;
+    crate::models::hybrid_mtp::HybridMtpBlock::new(
+        direct(facts.embedding())?,
+        embedding_norm,
+        stream_norm,
+        linear(&mtp_roles.embedding_hidden)?,
+        layer,
+        mixer(&mtp_roles.head, g)?,
+        linear(facts.output())?,
+    )
+}

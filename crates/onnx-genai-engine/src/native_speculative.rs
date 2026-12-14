@@ -9,6 +9,7 @@
 //!
 //! Requests with speculation disabled keep the ordinary Native decode loop.
 
+pub(crate) mod qwen4_mtp;
 mod scoped_mtp;
 pub(crate) use scoped_mtp::{
     NativeMtpPortableLayout, NativeMtpState, NativeScopedMtpProposer,
@@ -137,6 +138,22 @@ pub(crate) struct NativeSpeculativeExecution {
 }
 
 impl NativeSpeculativeExecution {
+    pub(crate) fn qwen4_mtp(
+        runner: std::sync::Arc<std::sync::Mutex<qwen4_mtp::Qwen4MtpRunner>>,
+        draft_width: usize,
+    ) -> Self {
+        Self {
+            proposer: NativeProposer::Qwen4Mtp(runner),
+            draft_width: draft_width.max(1),
+            t_base: 0.0,
+            n_base: 0,
+            t_propose: 0.0,
+            t_verify: 0.0,
+            n_verify: 0,
+            t_commit: 0.0,
+        }
+    }
+
     pub(crate) fn eagle(
         model: std::rc::Rc<crate::engine::native_eagle::NativeEagleExecutor>,
         draft_width: usize,
@@ -588,6 +605,8 @@ enum NativeProposer {
     NgramSimple(crate::speculative::NgramSimpleProposer),
     NgramMap(crate::speculative::ngram_map::proposer::NativeMapProposer),
     NgramMod(crate::speculative::ngram_mod::proposer::NativeModProposer),
+    /// Qwen4Exp GGUF Native MTP sidecar from the Engine's hot-switchable proposer pool.
+    Qwen4Mtp(std::sync::Arc<std::sync::Mutex<qwen4_mtp::Qwen4MtpRunner>>),
     /// MTP self-speculation: the generic [`MtpProposer`] (ORT MTP head +
     /// shared target embedding / LM head) proposes `guaranteed + K` tokens from
     /// the native target's last hidden state. `hidden_size` is the expected
@@ -1331,11 +1350,18 @@ impl<'a> NativeSpeculativeDriver<'a> {
         } else {
             crate::execution_metrics::ExecutionClass::Speculative
         });
-        let mut base_logits = self
-            .session
-            .decode(pending, past)?
-            .pop()
-            .context("native speculative decode produced no base logits")?;
+        let use_single_forward = self.can_use_single_forward_verify(options, chain)?;
+        let mut base_logits = if first_forward && use_single_forward {
+            self.session
+                .decode_next_logits(pending, past)?
+                .pop()
+                .context("native speculative prefill produced no base logits")?
+        } else {
+            self.session
+                .decode(pending, past)?
+                .pop()
+                .context("native speculative decode produced no base logits")?
+        };
         anyhow::ensure!(
             !base_logits.is_empty(),
             "native speculative target returned an empty logits vocabulary for its base forward; export nonempty next-token logits"
@@ -1373,9 +1399,25 @@ impl<'a> NativeSpeculativeDriver<'a> {
         debug_assert_eq!(base, context_len);
 
         // On Step 0 (prompt prefill) for a single-forward verify decoder, emit
-        // the first token immediately and hand `[t_0]` as the anchor to Step 1
-        // so every decode step runs strictly one `[anchor, d_1..d_K]` forward.
-        if first_forward && self.can_use_single_forward_verify(options, chain)? {
+        // the first token immediately, sync stateful sidecars (e.g. Qwen4 MTP
+        // KV cache) on the prompt hidden rows, and hand `[t_0]` as the anchor
+        // to Step 1 so every decode step runs strictly one `[anchor, d_1..d_K]`
+        // forward.
+        if first_forward && use_single_forward {
+            if let NativeProposer::Qwen4Mtp(runner) = &self.execution.proposer {
+                let (h_rows, h_data) = self.session.last_mtp_hidden_rows().context(
+                    "Qwen4 MTP requires trunk mtp_hidden_state output; load trunk with MTP/hot-switch taps enabled",
+                )?;
+                anyhow::ensure!(
+                    h_rows == prompt_tokens.len(),
+                    "Qwen4 MTP prefill hidden rows ({h_rows}) != prompt_tokens ({})",
+                    prompt_tokens.len()
+                );
+                runner
+                    .lock()
+                    .map_err(|_| anyhow::anyhow!("Qwen4 MTP runner lock poisoned"))?
+                    .prefill(prompt_tokens, h_data)?;
+            }
             let token = sample_greedy(&base_logits);
             if let Some(reason) = commit_selected_token(
                 crate::decode_loop::SelectionObservation::Immediate,
@@ -1576,6 +1618,11 @@ impl<'a> NativeSpeculativeDriver<'a> {
                         )
                     }
                 }
+            }
+            NativeProposer::Qwen4Mtp(_) => {
+                anyhow::bail!(
+                    "Qwen4 GGUF MTP sidecar requires single-forward verify with bounded verify trajectories; ensure trunk exports verify traces and mtp_hidden_state"
+                );
             }
             NativeProposer::Mtp {
                 proposer,
@@ -1908,7 +1955,9 @@ impl<'a> NativeSpeculativeDriver<'a> {
             && options.top_logprobs.is_none()
             && matches!(
                 self.execution.proposer,
-                NativeProposer::NgramSimple(_) | NativeProposer::PromptLookup(_)
+                NativeProposer::NgramSimple(_)
+                    | NativeProposer::PromptLookup(_)
+                    | NativeProposer::Qwen4Mtp(_)
             ))
     }
 
@@ -2000,6 +2049,13 @@ impl<'a> NativeSpeculativeDriver<'a> {
                         guaranteed_token: Some(anchor),
                     };
                     proposer.propose(&ctx)?.tokens
+                }
+                NativeProposer::Qwen4Mtp(runner) => {
+                    let (tokens, _) = runner
+                        .lock()
+                        .map_err(|_| anyhow::anyhow!("Qwen4 MTP runner lock poisoned"))?
+                        .draft(anchor, base, max_draft)?;
+                    tokens
                 }
                 _ => Vec::new(),
             }
@@ -2118,6 +2174,26 @@ impl<'a> NativeSpeculativeDriver<'a> {
         crate::execution_metrics::speculative_accepted(accepted);
         state.clock.record_speculative(*stats);
 
+        // Snapshot the exact target `mtp_hidden_state` rows `[0..=accepted]`
+        // directly from the verify forward before state commit/rewind so
+        // stateful sidecars always receive exact target hidden states.
+        let verify_mtp_hidden: Option<Vec<f32>> =
+            if matches!(self.execution.proposer, NativeProposer::Qwen4Mtp(_)) {
+                let (h_rows, h_data) = self
+                    .session
+                    .last_mtp_hidden_rows()
+                    .context("Qwen4 MTP verify missing trunk mtp_hidden_state rows")?;
+                anyhow::ensure!(
+                    h_rows == verify_batch.len(),
+                    "Qwen4 MTP verify hidden rows ({h_rows}) != verify_batch ({})",
+                    verify_batch.len()
+                );
+                let width = h_data.len() / h_rows;
+                Some(h_data[..(1 + accepted) * width].to_vec())
+            } else {
+                None
+            };
+
         let tc = phase_profile.then(std::time::Instant::now);
         if accepted == k {
             self.session.clear_verify_traces();
@@ -2130,6 +2206,14 @@ impl<'a> NativeSpeculativeDriver<'a> {
                 )?,
                 None => self.session.rewind(base + 1 + accepted)?,
             }
+        }
+        if let (NativeProposer::Qwen4Mtp(runner), Some(h_data)) =
+            (&self.execution.proposer, verify_mtp_hidden.as_deref())
+        {
+            runner
+                .lock()
+                .map_err(|_| anyhow::anyhow!("Qwen4 MTP runner lock poisoned"))?
+                .accept(base, &draft_tokens[..accepted], h_data)?;
         }
         if let Some(tc) = tc {
             self.execution.t_commit += tc.elapsed().as_secs_f64() * 1e3;

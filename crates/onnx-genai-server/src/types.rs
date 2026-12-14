@@ -205,6 +205,9 @@ pub struct ChatCompletionRequest {
     /// Trusted HTTP-side owner, never accepted from or serialized to JSON.
     #[serde(skip)]
     pub(crate) startup_constraint: Option<crate::OutputConstraintDefault>,
+    /// Optional per-request speculative decoding override for zero-reload hot-switching.
+    #[serde(default)]
+    pub speculative: Option<crate::routes::speculative::WireSpeculativeOverride>,
     #[serde(
         rename = "n_indent",
         default,

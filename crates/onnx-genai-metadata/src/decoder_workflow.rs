@@ -345,6 +345,7 @@ fn decoder_workflow_impl(
     if let Some((port, contract, role)) = secondary
         && port != sequence_port
     {
+        let contract = facts.port_contracts.get(port).cloned().unwrap_or(contract);
         builder.optional_application_port(port, contract, Some(role));
     }
 

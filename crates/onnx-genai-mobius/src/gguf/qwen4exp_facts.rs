@@ -499,6 +499,20 @@ impl Roles {
 }
 impl Qwen4ExpDefinition {
     pub fn from_index(index: &GgufIndex<'_>, limits: FactLimits) -> Result<Self> {
+        Self::parse_inner(index, limits, false)
+    }
+
+    /// Parse a standalone Qwen4Exp MTP sidecar GGUF (containing `token_embd`,
+    /// optional `output`, and only the MTP layers `blk.(block_count - nextn)..`).
+    pub fn mtp_sidecar_from_index(index: &GgufIndex<'_>, limits: FactLimits) -> Result<Self> {
+        Self::parse_inner(index, limits, true)
+    }
+
+    fn parse_inner(
+        index: &GgufIndex<'_>,
+        limits: FactLimits,
+        mtp_sidecar_only: bool,
+    ) -> Result<Self> {
         if !matches!(
             index.metadata.get("general.architecture"),
             Some(M::String(ARCH))
@@ -845,11 +859,22 @@ impl Qwen4ExpDefinition {
         } else {
             embedding.clone()
         };
-        let head = r.residual("output_hc", &g, false)?;
+        if mtp_sidecar_only && next == 0 {
+            return Err(invalid(
+                "nextn_predict_layers",
+                "standalone MTP sidecar must declare nextn_predict_layers >= 1",
+            ));
+        }
+        let head = if mtp_sidecar_only {
+            None
+        } else {
+            Some(r.residual("output_hc", &g, false)?)
+        };
         let mut layers = Vec::new();
         let mut states = Vec::new();
         let mut mtp = Vec::new();
-        for i in 0..stored {
+        let layer_start = if mtp_sidecar_only { stored - next } else { 0 };
+        for i in layer_start..stored {
             let stem = format!("blk.{i}");
             let qk = checked_mul(hk, dk, "linear key")?;
             let v = inner;
@@ -1122,6 +1147,14 @@ impl Qwen4ExpDefinition {
                 "source tensor has no consumed semantic role; do not silently drop companions/extra scales or heads",
             ));
         }
+        let head = match head {
+            Some(h) => h,
+            None => mtp
+                .first()
+                .ok_or_else(|| invalid("nextn", "standalone MTP sidecar had no MTP layers"))?
+                .head
+                .clone(),
+        };
         Ok(Self {
             geometry: g,
             embedding,

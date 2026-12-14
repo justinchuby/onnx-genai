@@ -280,8 +280,26 @@ impl SessionForkPublication {
     }
 }
 
+#[derive(Debug, Clone)]
+pub(crate) enum SpeculativeControlOp {
+    Status,
+    Switch(onnx_genai_engine::SpeculativeMode),
+    Attach {
+        kind: onnx_genai_engine::SpeculativeSidecarKind,
+        path: std::path::PathBuf,
+        activate: Option<onnx_genai_engine::SpeculativeMode>,
+    },
+    Detach {
+        kind: onnx_genai_engine::SpeculativeSidecarKind,
+    },
+}
+
 pub(crate) enum DriverCommand {
     Shutdown,
+    SpeculativeControl {
+        operation: SpeculativeControlOp,
+        response: oneshot::Sender<anyhow::Result<onnx_genai_engine::SpeculativePoolStatus>>,
+    },
     Realtime(crate::realtime::RealtimeCommand),
     Slot {
         operation: crate::slots::SlotOperation,
@@ -1877,6 +1895,32 @@ impl EngineDriver {
     /// a conversation is a mutation, and a close that raced a live turn would
     /// destroy the state that turn is mid-way through writing. The lease is
     /// released when this returns, and never before the engine has answered.
+    /// Query or mutate the Engine's hot-switchable speculative proposer pool
+    /// (zero trunk reload).
+    pub(crate) async fn speculative_control(
+        &self,
+        operation: SpeculativeControlOp,
+    ) -> anyhow::Result<onnx_genai_engine::SpeculativePoolStatus> {
+        if !matches!(operation, SpeculativeControlOp::Status) && self.workers.len() > 1 {
+            anyhow::bail!(
+                "model-wide speculative pool mutations require --parallel 1 (model '{}' runs {} independent workers); use per-request \"speculative\" overrides or restart with --parallel 1",
+                self.model,
+                self.workers.len()
+            );
+        }
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        self.primary_commands()
+            .map_err(anyhow::Error::new)?
+            .send(DriverCommand::SpeculativeControl {
+                operation,
+                response: tx,
+            })
+            .await
+            .map_err(|_| anyhow::anyhow!("engine driver stopped"))?;
+        rx.await
+            .map_err(|_| anyhow::anyhow!("engine driver dropped speculative control reply"))?
+    }
+
     pub(crate) async fn close_session(&self, lease: SessionLeaseGuard) -> anyhow::Result<()> {
         self.enqueue_session_close(lease)
             .await?
@@ -3636,6 +3680,22 @@ fn handle_driver_command(
             committed.persist();
             drop(held_source);
             let _ = publication_done.send(Ok(ForkPublicationOutcome::Published));
+        }
+        DriverCommand::SpeculativeControl {
+            operation,
+            response,
+        } => {
+            let outcome = match operation {
+                SpeculativeControlOp::Status => Ok(engine.speculative_pool_status()),
+                SpeculativeControlOp::Switch(mode) => engine.set_active_speculative_mode(mode),
+                SpeculativeControlOp::Attach {
+                    kind,
+                    path,
+                    activate,
+                } => engine.attach_speculative_sidecar_and_activate(kind, &path, activate),
+                SpeculativeControlOp::Detach { kind } => engine.detach_speculative_sidecar(kind),
+            };
+            let _ = response.send(outcome);
         }
         DriverCommand::CloseSession {
             lease,

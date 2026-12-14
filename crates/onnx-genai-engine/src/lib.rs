@@ -124,6 +124,10 @@ pub use batched::{
     ContinuousBatchEvent, ContinuousBatchHandle, ContinuousBatchManager,
     ContinuousBatchRowDiagnostic,
 };
+pub use config::{
+    LoadedSidecarInfo, SpeculativePoolConfig, SpeculativePoolStatus, SpeculativeSidecarKind,
+    SpeculativeStrategyStats,
+};
 pub use connector_bridge::{ConnectorLookupOutcome, ConnectorStats};
 pub use embedding::{EmbeddingOptions, EmbeddingPooling};
 pub use engine::graph_port_contracts;

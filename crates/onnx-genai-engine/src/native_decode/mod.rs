@@ -220,6 +220,9 @@ pub struct NativeDecodeSession {
     last_verify_traces: Option<verify_traces::VerifyStepTraces>,
     /// Last committed row of `mtp_hidden_state` (`[streams * hidden]`) for Qwen4 MTP / DMTP.
     last_mtp_hidden: Option<Vec<f32>>,
+    /// All committed rows `(row_count, flat_f32)` of `mtp_hidden_state` from the
+    /// most recent prefill or verify forward (used to sync MTP sidecar KV).
+    last_mtp_hidden_rows: Option<(usize, Vec<f32>)>,
     /// Last committed prefix rows `(row_count, flat_f32)` of `hidden_tap_features`
     /// for DFlash2 / DMTP / EAGLE-3.
     last_tap_features: Option<(usize, Vec<f32>)>,
@@ -1211,6 +1214,20 @@ impl NativeDecodeSession {
         !self.recurrent_past_names().is_empty() || !self.compressed_state.is_empty()
     }
 
+    /// True when the decoder has destructive recurrent/sparse state beyond
+    /// zero-seeded fixed-capacity attention KV (which supports O(1) in-place
+    /// tail-zeroing via `rewind_in_place_fixed_kv`).
+    pub(crate) fn has_non_kv_recurrent_state(&self) -> bool {
+        !self.compressed_state.is_empty()
+            || self.state_bindings.replacements().any(|name| {
+                !self.state_bindings.get(name).is_some_and(|binding| {
+                    binding.single_slot_alias
+                        && binding.multi_slot_alias_producer.is_some()
+                        && binding.is_zero_seed()
+                })
+            })
+    }
+
     pub(crate) fn past_snapshot_bytes(&mut self) -> anyhow::Result<u64> {
         self.past.require_host_completion()?;
         let node_bytes = self.node_state_payload_bytes()?;
@@ -1954,6 +1971,7 @@ impl NativeDecodeSession {
     ) -> anyhow::Result<bool> {
         let accepted = accepted_tokens.len();
         let Some(traces) = self.last_verify_traces.as_ref() else {
+            tracing::warn!("try_commit_verify_traces declined: no last_verify_traces");
             return Ok(false);
         };
         if accepted == 0
@@ -1961,6 +1979,14 @@ impl NativeDecodeSession {
             || traces.base_len != base_len
             || !self.past.has_exclusive_entries()
         {
+            tracing::warn!(
+                accepted,
+                trace_rows = traces.rows,
+                trace_base = traces.base_len,
+                base_len,
+                exclusive = self.past.has_exclusive_entries(),
+                "try_commit_verify_traces declined: boundary/exclusivity check"
+            );
             return Ok(false);
         }
         let Some(host) = snapshot.host.as_ref() else {
@@ -1970,6 +1996,12 @@ impl NativeDecodeSession {
         // binding outside `host` and `in_place_kv` (growable KV requires
         // prefix-slicing rather than in-place dirty-row zeroing).
         if self.past.len() != host.len() + snapshot.in_place_kv.len() {
+            tracing::warn!(
+                past_len = self.past.len(),
+                host_len = host.len(),
+                in_place_kv_len = snapshot.in_place_kv.len(),
+                "try_commit_verify_traces declined: uncovered append KV bindings"
+            );
             return Ok(false);
         }
         // Pre-validate every retained non-KV state has an exact trace rule AND
@@ -2056,6 +2088,11 @@ impl NativeDecodeSession {
             .as_ref()
             .map(|t| verify_traces::extract_row_f32(t, accepted - 1))
             .transpose()?;
+        let next_mtp_hidden_rows = traces
+            .mtp_hidden
+            .as_ref()
+            .map(|t| verify_traces::extract_prefix_rows_f32(t, accepted))
+            .transpose()?;
         let next_tap_features = traces
             .tap_features
             .as_ref()
@@ -2120,6 +2157,9 @@ impl NativeDecodeSession {
         if let Some(h) = next_mtp_hidden {
             self.last_mtp_hidden = Some(h);
         }
+        if let Some(rows) = next_mtp_hidden_rows {
+            self.last_mtp_hidden_rows = Some(rows);
+        }
         if let Some(t) = next_tap_features {
             self.last_tap_features = Some(t);
         }
@@ -2134,9 +2174,14 @@ impl NativeDecodeSession {
             .any(|o| verify_traces::is_verify_trace_output(&o.name))
     }
 
-    #[allow(dead_code)] // Consumed by Phase 3/4 MTP & DFlash2 proposers.
     pub(crate) fn last_mtp_hidden(&self) -> Option<&[f32]> {
         self.last_mtp_hidden.as_deref()
+    }
+
+    pub(crate) fn last_mtp_hidden_rows(&self) -> Option<(usize, &[f32])> {
+        self.last_mtp_hidden_rows
+            .as_ref()
+            .map(|(rows, data)| (*rows, data.as_slice()))
     }
 
     #[allow(dead_code)] // Consumed by Phase 4/5 DFlash2 & EAGLE-3 proposers.
@@ -2144,6 +2189,116 @@ impl NativeDecodeSession {
         self.last_tap_features
             .as_ref()
             .map(|(rows, data)| (*rows, data.as_slice()))
+    }
+
+    /// Rewind a fixed zero-seeded in-place KV session (such as the 1-layer Qwen4
+    /// MTP sidecar) to `target_len` by zeroing dirty rows `[target_len .. dirty_rows]`
+    /// in place while preserving `Arc::strong_count == 1`. Falls back to ordinary
+    /// `rewind(target_len)` if the session does not use in-place fixed KV.
+    pub(crate) fn rewind_in_place_fixed_kv(&mut self, target_len: usize) -> anyhow::Result<()> {
+        anyhow::ensure!(
+            target_len <= self.current_len,
+            "cannot rewind fixed KV forward from {} to {target_len}",
+            self.current_len
+        );
+        if target_len == self.current_len {
+            return Ok(());
+        }
+        if self.cuda.is_none()
+            && self.has_plugin_fused
+            && self.past.has_exclusive_entries()
+            && self.kv_dirty_rows != usize::MAX
+        {
+            let in_place_kv: Vec<(String, usize)> = self
+                .past
+                .iter()
+                .filter_map(|(name, owner)| {
+                    let is_fixed_zero = self.state_bindings.get(name).is_some_and(|binding| {
+                        binding.single_slot_alias
+                            && binding.multi_slot_alias_producer.is_some()
+                            && binding.is_zero_seed()
+                            && owner.dtype == binding.dtype()
+                            && owner.shape == binding.seed_shape()
+                            && matches!(owner.shape.as_slice(), &[1, _, _, _])
+                            && owner.layout.is_contiguous(&owner.shape)
+                            && Arc::strong_count(owner) == 1
+                            && Arc::weak_count(owner) == 0
+                    });
+                    is_fixed_zero.then(|| (name.clone(), Arc::as_ptr(owner) as usize))
+                })
+                .collect();
+            if !in_place_kv.is_empty() && in_place_kv.len() == self.past.len() {
+                let dirty_rows = self.kv_dirty_rows;
+                let entries = self
+                    .past
+                    .exclusive_entries()
+                    .context("in-place fixed KV rewind requires exclusive past entries")?;
+                Self::zero_in_place_kv_tail(entries, &in_place_kv, target_len, dirty_rows)?;
+                self.current_len = target_len;
+                self.kv_dirty_rows = target_len;
+                return Ok(());
+            }
+        }
+        self.rewind(target_len)
+    }
+
+    /// Always execute a greedy forward with explicit per-step activation inputs
+    /// (such as `hidden_states` for Qwen4 MTP), returning the last-row argmax
+    /// token without copying full vocabulary logits on Host/Plugin backends.
+    pub(crate) fn decode_greedy_with_step_inputs(
+        &mut self,
+        token_ids: &[TokenId],
+        past_len: usize,
+        step_inputs: &[(String, Tensor)],
+    ) -> anyhow::Result<TokenId> {
+        if let Some(cuda) = &self.cuda {
+            cuda.ensure_state_restore_healthy()?;
+        }
+        if past_len != self.current_len {
+            bail!(
+                "native greedy step-input decode past length mismatch: caller supplied {past_len}, adapter holds {}",
+                self.current_len
+            );
+        }
+        if self.fixed_attention_context.is_some() {
+            self.check_fixed_attention_context(
+                past_len,
+                self.invocation_sequence_rows(token_ids, step_inputs)?,
+            )?;
+        }
+        if self.cuda.is_some() || self.cpu_kv.is_some() {
+            let mut rows = self.decode_with_step_inputs(token_ids, past_len, step_inputs)?;
+            let last = rows
+                .pop()
+                .context("decode_greedy_with_step_inputs produced no logits row")?;
+            return Ok(sample_greedy(&last));
+        }
+        match self.decode_cpu(
+            token_ids,
+            past_len,
+            true,
+            step_inputs,
+            cpu::NativeCpuForwardPurpose::Generation,
+        )? {
+            cpu::NativeCpuDecodeResult::Token(tok) => Ok(tok),
+            cpu::NativeCpuDecodeResult::Logits(mut rows) => {
+                let last = rows
+                    .pop()
+                    .context("decode_greedy_with_step_inputs produced no logits row")?;
+                Ok(sample_greedy(&last))
+            }
+        }
+    }
+
+    pub(crate) fn has_mtp_hidden_output(&self) -> bool {
+        self.session
+            .outputs()
+            .iter()
+            .any(|o| o.name == verify_traces::MTP_HIDDEN_OUTPUT)
+    }
+
+    pub(crate) fn has_verify_trace_outputs(&self) -> bool {
+        self.has_verify_trajectories()
     }
 
     pub(crate) fn clear_verify_traces(&mut self) {
@@ -3192,7 +3347,14 @@ impl NativeDecodeSession {
         let chunkable_step_inputs = step_inputs
             .iter()
             .all(|(_, tensor)| sequence_aligned_rows(tensor) == Some(token_ids.len()));
-        let chunks = if chunkable_step_inputs {
+        // Small `Generation` verify batches (`S <= 12`) must stay unchunked on
+        // the automatic plugin prefill ladder so single-forward verify traces
+        // and multi-row hidden taps cover the full verify window; explicit
+        // `prefill_chunk_size` overrides are still honored.
+        let suppress_auto_ladder_for_verify = self.prefill_chunk_size.is_none()
+            && matches!(purpose, cpu::NativeCpuForwardPurpose::Generation)
+            && token_ids.len() <= 12;
+        let chunks = if chunkable_step_inputs && !suppress_auto_ladder_for_verify {
             prefill_chunk_plan(
                 self.prefill_chunk_size,
                 self.has_plugin_fused,
@@ -3218,6 +3380,10 @@ impl NativeDecodeSession {
         // (single-row `logits_indices` when declared) to skip discarded heads.
         let keep_all_rows = matches!(purpose, cpu::NativeCpuForwardPurpose::Generation);
         let mut collected_rows = Vec::new();
+        let mut collected_mtp_rows: usize = 0;
+        let mut collected_mtp_hidden: Vec<f32> = Vec::new();
+        let mut collected_tap_rows: usize = 0;
+        let mut collected_tap_features: Vec<f32> = Vec::new();
         let mut logits = LogitsBatch::empty();
         let mut offset = 0usize;
         for chunk_len in chunks {
@@ -3239,12 +3405,26 @@ impl NativeDecodeSession {
                 cpu::NativeCpuForwardPurpose::NextToken
             };
             let chunk_logits = self.decode_forward(slice, past_len, &sliced, chunk_purpose)?;
+            if let Some((rows, data)) = &self.last_mtp_hidden_rows {
+                collected_mtp_rows += *rows;
+                collected_mtp_hidden.extend_from_slice(data);
+            }
+            if let Some((rows, data)) = &self.last_tap_features {
+                collected_tap_rows += *rows;
+                collected_tap_features.extend_from_slice(data);
+            }
             if keep_all_rows {
                 collected_rows.extend(chunk_logits);
             } else {
                 logits = chunk_logits;
             }
             offset += slice.len();
+        }
+        if collected_mtp_rows > 0 {
+            self.last_mtp_hidden_rows = Some((collected_mtp_rows, collected_mtp_hidden));
+        }
+        if collected_tap_rows > 0 {
+            self.last_tap_features = Some((collected_tap_rows, collected_tap_features));
         }
         Ok(if keep_all_rows {
             LogitsBatch::from_rows(collected_rows)
@@ -3432,6 +3612,7 @@ impl NativeDecodeSession {
         self.rewind(0)?;
         self.last_verify_traces = None;
         self.last_mtp_hidden = None;
+        self.last_mtp_hidden_rows = None;
         self.last_tap_features = None;
         if !(self.has_plugin_fused && self.shared_state_allocator.is_some()) {
             self.shared_state_pool = None;
