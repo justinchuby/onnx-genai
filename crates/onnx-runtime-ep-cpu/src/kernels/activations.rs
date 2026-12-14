@@ -596,8 +596,44 @@ fn silu_native_chunk(input: &[f32], output: &mut [f32]) {
     }
 }
 
-/// AVX-512 FMA 16-wide SiLU: `x / (1 + exp(-x))` using the same Cephes-style
-/// degree-5 exp polynomial with Cody-Waite range reduction as [`silu_f32_neon`].
+/// AVX-512 FMA 8-wide `f64` `exp(y)` for `y in [-18, 0]` rounded to `f32`.
+///
+/// Computing the range reduction and degree-8 Taylor polynomial in `f64`
+/// provides >32 bits of accuracy (>8 guard bits beyond `f32`), matching
+/// `f32::exp` bit-for-bit on nearly every `f32` value in `[-18, 0]`.
+#[cfg(target_arch = "x86_64")]
+#[inline]
+#[target_feature(enable = "avx512f,fma")]
+unsafe fn exp_f64x8_to_f32x8(y_f32: std::arch::x86_64::__m256) -> std::arch::x86_64::__m256 {
+    use std::arch::x86_64::*;
+    let y = _mm512_cvtps_pd(y_f32);
+    let log2e = _mm512_set1_pd(std::f64::consts::LOG2_E);
+    let ln2 = _mm512_set1_pd(std::f64::consts::LN_2);
+    let one = _mm512_set1_pd(1.0);
+    let p2 = _mm512_set1_pd(0.5);
+    let p3 = _mm512_set1_pd(1.0 / 6.0);
+    let p4 = _mm512_set1_pd(1.0 / 24.0);
+    let p5 = _mm512_set1_pd(1.0 / 120.0);
+    let p6 = _mm512_set1_pd(1.0 / 720.0);
+    let p7 = _mm512_set1_pd(1.0 / 5040.0);
+    let p8 = _mm512_set1_pd(1.0 / 40320.0);
+
+    let n = _mm512_roundscale_pd::<_MM_FROUND_TO_NEAREST_INT>(_mm512_mul_pd(y, log2e));
+    let r = _mm512_fnmadd_pd(n, ln2, y);
+    let mut poly = _mm512_fmadd_pd(r, p8, p7);
+    poly = _mm512_fmadd_pd(r, poly, p6);
+    poly = _mm512_fmadd_pd(r, poly, p5);
+    poly = _mm512_fmadd_pd(r, poly, p4);
+    poly = _mm512_fmadd_pd(r, poly, p3);
+    poly = _mm512_fmadd_pd(r, poly, p2);
+    poly = _mm512_fmadd_pd(r, poly, one);
+    poly = _mm512_fmadd_pd(r, poly, one);
+    _mm512_cvtpd_ps(_mm512_scalef_pd(poly, n))
+}
+
+/// AVX-512 FMA 16-wide SiLU: evaluates `e = exp(-|x|)` in `f64` (2×8-wide via
+/// [`exp_f64x8_to_f32x8`]), then computes `x / (1 + e)` for `x >= 0` and
+/// `(x * e) / (1 + e)` for `x < 0` in `f32`, matching scalar [`silu`].
 ///
 /// Any lane that is non-finite or has `|x| > 18` is repaired with the exact
 /// stable scalar [`silu`]. The partial tail (`len % 16 != 0`) runs through the
@@ -605,7 +641,6 @@ fn silu_native_chunk(input: &[f32], output: &mut [f32]) {
 /// bit-identical for every element position.
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx512f,fma")]
-#[allow(clippy::excessive_precision)]
 unsafe fn silu_f32_avx512(input: &[f32], output: &mut [f32]) {
     use std::arch::x86_64::*;
     debug_assert_eq!(input.len(), output.len());
@@ -615,16 +650,8 @@ unsafe fn silu_f32_avx512(input: &[f32], output: &mut [f32]) {
     }
     let abs_mask = _mm512_set1_epi32(0x7fff_ffff_u32 as i32);
     let safe_bound = _mm512_set1_ps(SILU_APPROX_SAFE_BOUND);
-    let log2ef = _mm512_set1_ps(std::f32::consts::LOG2_E);
-    let c1 = _mm512_set1_ps(0.693359375_f32);
-    let c2 = _mm512_set1_ps(-2.12194440e-4_f32);
     let one = _mm512_set1_ps(1.0_f32);
     let zero = _mm512_setzero_ps();
-    let p2 = _mm512_set1_ps(0.500000000_f32);
-    let p3 = _mm512_set1_ps(0.166666667_f32);
-    let p4 = _mm512_set1_ps(0.041666666_f32);
-    let p5 = _mm512_set1_ps(0.008333333_f32);
-    let bias = _mm512_set1_epi32(127);
 
     let mut i = 0usize;
     while i < len {
@@ -643,24 +670,21 @@ unsafe fn silu_f32_avx512(input: &[f32], output: &mut [f32]) {
         let in_band = _mm512_cmp_ps_mask::<_CMP_LE_OQ>(abs_x, safe_bound);
         let repair_mask = lane_mask & !in_band;
 
-        // Clamp out-of-band inputs to 0 before polynomial evaluation so `cvtps_epi32`
-        // and exponent shifts never overflow on Inf/NaN/large values; those lanes are
-        // overwritten by exact scalar `silu` immediately below.
+        // Clamp out-of-band inputs to 0 before polynomial evaluation so Inf/NaN
+        // lanes never trigger FP exceptions; they are overwritten by scalar `silu`.
         let safe_x = _mm512_mask_blend_ps(in_band, zero, x);
-        let neg_x = _mm512_sub_ps(zero, safe_x);
-        let n_f = _mm512_roundscale_ps::<_MM_FROUND_TO_NEAREST_INT>(_mm512_mul_ps(neg_x, log2ef));
-        let r = _mm512_fnmadd_ps(n_f, c2, _mm512_fnmadd_ps(n_f, c1, neg_x));
-        let mut poly = _mm512_fmadd_ps(r, p5, p4);
-        poly = _mm512_fmadd_ps(r, poly, p3);
-        poly = _mm512_fmadd_ps(r, poly, p2);
-        poly = _mm512_fmadd_ps(r, poly, one);
-        poly = _mm512_fmadd_ps(r, poly, one);
-        let exp2n = _mm512_castsi512_ps(_mm512_slli_epi32::<23>(_mm512_add_epi32(
-            _mm512_cvtps_epi32(n_f),
-            bias,
-        )));
-        let exp_neg_x = _mm512_mul_ps(poly, exp2n);
-        let y = _mm512_div_ps(safe_x, _mm512_add_ps(one, exp_neg_x));
+        let safe_abs = _mm512_mask_blend_ps(in_band, zero, abs_x);
+        let neg_abs = _mm512_sub_ps(zero, safe_abs);
+        let e_lo = unsafe { exp_f64x8_to_f32x8(_mm512_castps512_ps256(neg_abs)) };
+        let neg_abs_hi = _mm256_castpd_ps(_mm512_extractf64x4_pd::<1>(_mm512_castps_pd(neg_abs)));
+        let e_hi = unsafe { exp_f64x8_to_f32x8(neg_abs_hi) };
+        let e = _mm512_castpd_ps(_mm512_insertf64x4::<1>(
+            _mm512_castps_pd(_mm512_castps256_ps512(e_lo)),
+            _mm256_castps_pd(e_hi),
+        ));
+        let is_neg = _mm512_cmp_ps_mask::<_CMP_LT_OQ>(safe_x, zero);
+        let numer = _mm512_mask_blend_ps(is_neg, safe_x, _mm512_mul_ps(safe_x, e));
+        let y = _mm512_div_ps(numer, _mm512_add_ps(one, e));
 
         if rem >= 16 {
             unsafe { _mm512_storeu_ps(output.as_mut_ptr().add(i), y) };
@@ -1667,9 +1691,23 @@ mod native_silu_contract {
 
     #[test]
     fn native_silu_dense_band_agrees_with_independent_f64_formula() {
-        let input: Vec<_> = (0..=36000).map(|i| i as f32 / 1000.0 - 18.0).collect();
+        let input: Vec<_> = (0..=36000)
+            .map(|i| i as f32 / 1000.0 - 18.0)
+            .chain([f32::from_bits(0xc003_911d), f32::from_bits(0xc10d_ae0c)])
+            .collect();
         let mut output = vec![0.0; input.len()];
         silu_f32_slice(&input, &mut output);
+        #[cfg(target_arch = "x86_64")]
+        for &bits in &[0xc003_911d_u32, 0xc10d_ae0c_u32] {
+            let x = f32::from_bits(bits);
+            let mut got = [0.0f32];
+            silu_f32_chunk(&[x], &mut got);
+            assert_eq!(
+                got[0].to_bits(),
+                silu(x).to_bits(),
+                "x=0x{bits:08x} must match scalar silu bit-for-bit"
+            );
+        }
         for (&x, &got) in input.iter().zip(&output) {
             let x = x as f64;
             let want = x / (1.0 + (-x).exp());
