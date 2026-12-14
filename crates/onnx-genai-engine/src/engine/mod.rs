@@ -113,6 +113,7 @@ pub use native_slot::NativeSlotState;
 #[cfg(feature = "native-backend")]
 mod placement;
 mod runtime;
+pub(crate) mod turn_lifecycle;
 pub(crate) use runtime::{EndTokenPolicy, apply_eos_policy};
 mod session_fork;
 pub(crate) mod session_state;
