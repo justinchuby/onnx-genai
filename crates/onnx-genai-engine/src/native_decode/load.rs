@@ -1288,6 +1288,22 @@ impl NativeDecodeSession {
             );
         }
 
+        let valid_tokens = io.and_then(|io| io.valid_tokens_input.as_deref());
+        if let Some(name) = valid_tokens {
+            let info = session.inputs().iter().find(|input| input.name == name)
+                .with_context(|| format!("declared Native valid-tokens input '{name}' is missing; correct the decoder ABI"))?;
+            anyhow::ensure!(
+                info.dtype == DataType::Int64
+                    && info.shape.len() == 1
+                    && !kv_inputs.iter().any(|input| input == name),
+                "Native valid-tokens input '{name}' must be a rank-one INT64 non-state tensor"
+            );
+            anyhow::ensure!(
+                session.device_id().is_host_accessible(),
+                "Native valid-tokens input '{name}' requires the host-bound execution path"
+            );
+        }
+
         let mut declared_sources = HashMap::new();
         for (name, source) in [
             (token_input.as_deref(), NativeStepInputSource::TokenIds),
@@ -1301,6 +1317,7 @@ impl NativeDecodeSession {
             ),
             (position_ids.as_deref(), NativeStepInputSource::PositionIds),
             (logits_indices, NativeStepInputSource::LogitsIndices),
+            (valid_tokens, NativeStepInputSource::ValidTokens),
         ] {
             let Some(name) = name else {
                 continue;

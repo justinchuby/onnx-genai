@@ -1026,10 +1026,10 @@ pub(crate) fn prepare_literal_output(
     if !ByteStreamContract::requests_literal_stream(tokenizer)? {
         return Ok(None);
     }
-    Ok(Some(Arc::new(
-        ByteStreamContract::resolve_output(tokenizer, preserved)?
+    Ok(Some(
+        ByteStreamContract::resolve_output_shared(tokenizer, preserved)?
             .context("literal publication requires its resolved byte decoder contract")?,
-    )))
+    ))
 }
 
 fn literal_catalog_limit(tokenizer: &Tokenizer) -> anyhow::Result<usize> {
@@ -1171,6 +1171,59 @@ impl ByteStreamContract {
         self.kinds.truncate(width);
         Ok(self)
     }
+    /// Shared cached output contract keyed by immutable tokenizer identity and
+    /// preserved special-token set. Avoids re-decoding the full vocabulary on
+    /// every request while dropping entries automatically after tokenizer drop.
+    pub(crate) fn resolve_output_shared(
+        tokenizer: &Tokenizer,
+        preserved: &std::collections::BTreeSet<u32>,
+    ) -> anyhow::Result<Option<Arc<Self>>> {
+        use std::sync::{Mutex, OnceLock, Weak};
+
+        type CacheKey = (usize, std::collections::BTreeSet<u32>);
+        type CacheEntry = (Weak<()>, Option<Arc<ByteStreamContract>>);
+        const MAX_CACHED_CONTRACTS: usize = 16;
+
+        static CACHE: OnceLock<Mutex<Vec<(CacheKey, CacheEntry)>>> = OnceLock::new();
+        let cache = CACHE.get_or_init(|| Mutex::new(Vec::new()));
+        let (ptr, weak) = tokenizer.program_identity();
+        {
+            let mut entries = cache.lock().unwrap_or_else(|e| e.into_inner());
+            entries.retain(|(_, (owner, _))| owner.strong_count() > 0);
+            if let Some((_, (_, contract))) =
+                entries
+                    .iter()
+                    .find(|((cached_ptr, cached_preserved), (owner, _))| {
+                        *cached_ptr == ptr
+                            && cached_preserved == preserved
+                            && owner.upgrade().is_some()
+                    })
+            {
+                return Ok(contract.clone());
+            }
+        }
+        let resolved = Self::resolve_output(tokenizer, preserved)?.map(Arc::new);
+        {
+            let mut entries = cache.lock().unwrap_or_else(|e| e.into_inner());
+            entries.retain(|(_, (owner, _))| owner.strong_count() > 0);
+            if let Some(existing) =
+                entries
+                    .iter_mut()
+                    .find(|((cached_ptr, cached_preserved), _)| {
+                        *cached_ptr == ptr && cached_preserved == preserved
+                    })
+            {
+                existing.1 = (weak, resolved.clone());
+            } else {
+                if entries.len() >= MAX_CACHED_CONTRACTS {
+                    entries.remove(0);
+                }
+                entries.push(((ptr, preserved.clone()), (weak, resolved.clone())));
+            }
+        }
+        Ok(resolved)
+    }
+
     /// Filter special IDs before any stream-context transforms run.
     pub(crate) fn resolve_output(
         tokenizer: &Tokenizer,
@@ -4224,6 +4277,29 @@ mod tests {
         drop(retained);
         assert_eq!(books.used(Tier::Host), 0);
         assert_eq!(manager.process_used(Tier::Host), 0);
+        Ok(())
+    }
+
+    #[test]
+    fn shared_contract_caches_reuse_by_tokenizer_identity_and_isolate_distinct_instances()
+    -> anyhow::Result<()> {
+        let tok_a = self::tokenizer(
+            json!({"type":"Sequence","decoders":[{"type":"ByteFallback"},{"type":"Fuse"}]}),
+            &[],
+        );
+        let tok_b = self::tokenizer(
+            json!({"type":"Sequence","decoders":[{"type":"ByteFallback"},{"type":"Fuse"}]}),
+            &[],
+        );
+        let preserved = std::collections::BTreeSet::new();
+        let first = ByteStreamContract::resolve_output_shared(&tok_a, &preserved)?
+            .context("expected ByteStreamContract for tok_a")?;
+        let second = ByteStreamContract::resolve_output_shared(&tok_a, &preserved)?
+            .context("expected cached ByteStreamContract for tok_a")?;
+        assert!(Arc::ptr_eq(&first, &second));
+        let other = ByteStreamContract::resolve_output_shared(&tok_b, &preserved)?
+            .context("expected ByteStreamContract for tok_b")?;
+        assert!(!Arc::ptr_eq(&first, &other));
         Ok(())
     }
 }

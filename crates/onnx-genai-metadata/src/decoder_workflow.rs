@@ -383,6 +383,13 @@ fn decoder_workflow_impl(
         builder.optional_application_port(port, contract, Some(PortRole::LogitsIndices));
     }
 
+    if let Some(port) = abi.valid_tokens_input.as_deref() {
+        let mut contract = token_contract();
+        contract.shape = vec![crate::schema::TensorDimension::Fixed(1)];
+        let contract = facts.port_contracts.get(port).cloned().unwrap_or(contract);
+        builder.optional_application_port(port, contract, Some(PortRole::ValidTokens));
+    }
+
     let logits_contract_declared = facts
         .port_contracts
         .get(&logits)

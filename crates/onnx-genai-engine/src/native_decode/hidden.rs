@@ -84,6 +84,15 @@ impl NativeConditioningOutputs {
         tensors: &[onnx_runtime_session::Tensor],
         allocator: &onnx_runtime_session::HostTensorAllocator,
     ) -> anyhow::Result<Self> {
+        Self::from_cpu_tensors_at_row(names, tensors, allocator, None)
+    }
+
+    pub(super) fn from_cpu_tensors_at_row(
+        names: Arc<[String]>,
+        tensors: &[onnx_runtime_session::Tensor],
+        allocator: &onnx_runtime_session::HostTensorAllocator,
+        row_index: Option<usize>,
+    ) -> anyhow::Result<Self> {
         use anyhow::Context;
         anyhow::ensure!(
             names.len() == tensors.len() && !names.is_empty(),
@@ -93,7 +102,7 @@ impl NativeConditioningOutputs {
         );
         let mut count = 0usize;
         for (name, tensor) in names.iter().zip(tensors) {
-            let row = super::tensor::last_row_values(tensor).with_context(|| {
+            let row = super::tensor::row_values_at(tensor, row_index).with_context(|| {
                 format!("validate Native conditioning output '{name}' before allocation")
             })?;
             count = count
@@ -108,7 +117,7 @@ impl NativeConditioningOutputs {
             "admit Native conditioning row offsets before publishing; release Host headroom",
         )?);
         let mut values = PendingHostArray::new(if let [tensor] = tensors {
-            super::tensor::extract_owned_last_row(tensor, allocator)?
+            super::tensor::extract_owned_row_at(tensor, allocator, row_index)?
         } else {
             allocator.array::<f32>(count).context(
                 "admit all Native conditioning values before publishing; release Host headroom",
@@ -116,7 +125,7 @@ impl NativeConditioningOutputs {
         });
         let mut position = 0usize;
         for (index, (name, tensor)) in names.iter().zip(tensors).enumerate() {
-            for value in super::tensor::last_row_values(tensor)
+            for value in super::tensor::row_values_at(tensor, row_index)
                 .with_context(|| format!("copy Native conditioning output '{name}'"))?
             {
                 values.as_mut_slice()[position] = value;

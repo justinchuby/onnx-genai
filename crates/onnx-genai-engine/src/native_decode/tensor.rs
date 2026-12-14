@@ -239,11 +239,68 @@ pub(crate) fn argmax_logits_tensor(tensor: &Tensor) -> anyhow::Result<TokenId> {
                         values.len()
                     );
                 }
-                let values = &values[..value_count];
-                if values.iter().any(|value| !value.is_finite()) {
+                if row_start > 0 && values[..row_start].iter().any(|value| !value.is_finite()) {
                     bail!("native decoder produced non-finite logits");
                 }
-                return Ok(sample_greedy(&values[row_start..]) as TokenId);
+                let row = &values[row_start..value_count];
+                // Single-pass 4-way unrolled finiteness check + argmax so greedy
+                // decode touches the 1 MiB vocab slice once instead of twice.
+                let mut b0 = f32::NEG_INFINITY;
+                let mut b1 = f32::NEG_INFINITY;
+                let mut b2 = f32::NEG_INFINITY;
+                let mut b3 = f32::NEG_INFINITY;
+                let mut i0 = 0usize;
+                let mut i1 = 0usize;
+                let mut i2 = 0usize;
+                let mut i3 = 0usize;
+                let mut non_finite = false;
+                let chunks = row.chunks_exact(4);
+                let rem = chunks.remainder();
+                for (ci, chunk) in chunks.enumerate() {
+                    let base = ci * 4;
+                    let v0 = chunk[0];
+                    let v1 = chunk[1];
+                    let v2 = chunk[2];
+                    let v3 = chunk[3];
+                    non_finite |=
+                        !(v0.is_finite() & v1.is_finite() & v2.is_finite() & v3.is_finite());
+                    if v0 > b0 {
+                        b0 = v0;
+                        i0 = base;
+                    }
+                    if v1 > b1 {
+                        b1 = v1;
+                        i1 = base + 1;
+                    }
+                    if v2 > b2 {
+                        b2 = v2;
+                        i2 = base + 2;
+                    }
+                    if v3 > b3 {
+                        b3 = v3;
+                        i3 = base + 3;
+                    }
+                }
+                let rem_base = row.len() - rem.len();
+                let mut best_val = b0;
+                let mut best_idx = i0;
+                for (val, idx) in [(b1, i1), (b2, i2), (b3, i3)] {
+                    if val > best_val || (val == best_val && idx < best_idx) {
+                        best_val = val;
+                        best_idx = idx;
+                    }
+                }
+                for (offset, &val) in rem.iter().enumerate() {
+                    non_finite |= !val.is_finite();
+                    if val > best_val {
+                        best_val = val;
+                        best_idx = rem_base + offset;
+                    }
+                }
+                if non_finite {
+                    bail!("native decoder produced non-finite logits");
+                }
+                return Ok(best_idx as TokenId);
             }
             for bytes in tensor
                 .as_bytes()
@@ -708,6 +765,31 @@ mod sample_logits_tests {
     use crate::sampling::sample_categorical;
 
     #[test]
+    fn argmax_logits_tensor_single_pass_tie_breaks_remainder_and_checks_all_rows() {
+        // Non-multiple-of-4 vocab with tie across lanes and max in remainder.
+        let t = Tensor::from_f32(&[1, 1, 7], &[1.0, 5.0, 2.0, 5.0, 3.0, 5.0, 4.0]).unwrap();
+        assert_eq!(argmax_logits_tensor(&t).unwrap(), 1);
+        let t_rem = Tensor::from_f32(&[1, 1, 7], &[1.0, 5.0, 2.0, 5.0, 3.0, 5.0, 9.0]).unwrap();
+        assert_eq!(argmax_logits_tensor(&t_rem).unwrap(), 6);
+        // Multi-row: picks from final row but still rejects non-finite in prefix rows.
+        let multi = Tensor::from_f32(
+            &[1, 2, 5],
+            &[99.0, 1.0, 2.0, 3.0, 4.0, 0.5, 1.5, 7.5, 7.5, 2.0],
+        )
+        .unwrap();
+        assert_eq!(argmax_logits_tensor(&multi).unwrap(), 2);
+        let bad_prefix = Tensor::from_f32(
+            &[1, 2, 5],
+            &[f32::NAN, 1.0, 2.0, 3.0, 4.0, 0.5, 1.5, 7.5, 2.0, 2.0],
+        )
+        .unwrap();
+        assert!(argmax_logits_tensor(&bad_prefix).is_err());
+        let bad_rem =
+            Tensor::from_f32(&[1, 1, 6], &[1.0, 2.0, 3.0, 4.0, 5.0, f32::INFINITY]).unwrap();
+        assert!(argmax_logits_tensor(&bad_rem).is_err());
+    }
+
+    #[test]
     fn sample_logits_tensor_matches_processor_chain_and_rejects_nan() {
         let vocab = 4_096usize;
         let mut logits: Vec<f32> = (0..vocab)
@@ -851,6 +933,13 @@ where
 pub(super) fn last_row_values(
     tensor: &Tensor,
 ) -> anyhow::Result<impl ExactSizeIterator<Item = f32> + '_> {
+    row_values_at(tensor, None)
+}
+
+pub(super) fn row_values_at(
+    tensor: &Tensor,
+    row_index: Option<usize>,
+) -> anyhow::Result<impl ExactSizeIterator<Item = f32> + '_> {
     let width = *tensor
         .shape
         .last()
@@ -865,18 +954,36 @@ pub(super) fn last_row_values(
             "tensor element count {count} is not a positive multiple of final feature width {width}"
         );
     }
+    let rows = count / width;
+    let selected_row = match row_index {
+        Some(_) if rows == 1 => 0,
+        Some(row) => {
+            anyhow::ensure!(
+                row < rows,
+                "selected hidden row {row} exceeds available rows {rows}"
+            );
+            row
+        }
+        None => rows - 1,
+    };
     let element_bytes = match tensor.dtype {
         DataType::Float32 => 4,
         DataType::Float16 | DataType::BFloat16 => 2,
         dtype => bail!("native logits must be Float32, Float16, or BFloat16, got {dtype:?}"),
     };
-    let start = (count - width)
+    let row_bytes = width
         .checked_mul(element_bytes)
-        .context("native final row offset overflows")?;
+        .context("native hidden row byte width overflows")?;
+    let start = selected_row
+        .checked_mul(row_bytes)
+        .context("native hidden row offset overflows")?;
+    let end = start
+        .checked_add(row_bytes)
+        .context("native hidden row end overflows")?;
     let row = tensor
         .as_bytes()
-        .get(start..)
-        .context("native final row exceeds output backing")?;
+        .get(start..end)
+        .context("native hidden row exceeds output backing")?;
     Ok(row
         .chunks_exact(element_bytes)
         .map(move |bytes| match tensor.dtype {
@@ -893,11 +1000,20 @@ pub(crate) fn extract_last_row(tensor: &Tensor) -> anyhow::Result<Vec<f32>> {
     Ok(last_row_values(tensor)?.collect())
 }
 
+#[cfg(test)]
 pub(super) fn extract_owned_last_row(
     tensor: &Tensor,
     allocator: &onnx_runtime_session::HostTensorAllocator,
 ) -> anyhow::Result<onnx_runtime_session::OwnedHostArray<f32>> {
-    let values = last_row_values(tensor)?;
+    extract_owned_row_at(tensor, allocator, None)
+}
+
+pub(super) fn extract_owned_row_at(
+    tensor: &Tensor,
+    allocator: &onnx_runtime_session::HostTensorAllocator,
+    row_index: Option<usize>,
+) -> anyhow::Result<onnx_runtime_session::OwnedHostArray<f32>> {
+    let values = row_values_at(tensor, row_index)?;
     let mut owned = allocator.array::<f32>(values.len()).context(
         "admit Native hidden final row before copying output values; release Host headroom",
     )?;

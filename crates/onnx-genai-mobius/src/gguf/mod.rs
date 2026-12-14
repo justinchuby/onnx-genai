@@ -261,6 +261,33 @@ impl ResolvedDecoder {
         )
     }
 
+    /// Whether the resolved model supports a `[1]` INT64 `valid_tokens` input
+    /// for right-padded prefill buckets under the selected QSA profile.
+    pub fn supports_valid_tokens_for_qsa(
+        &self,
+        prefer_fixed_qsa: bool,
+        prefer_fixed_sparse_qsa: bool,
+        max_inline_bytes: usize,
+    ) -> bool {
+        match &self.model {
+            ResolvedKind::Hybrid { facts, module, .. } => {
+                let g = facts.geometry();
+                let context = self
+                    .context_limit
+                    .map_or(g.context, |limit| g.context.min(limit.get()));
+                let fixed_qsa = prefer_fixed_qsa
+                    && module.fixed_qsa_eligible(context)
+                    && context <= max_inline_bytes / std::mem::size_of::<i64>();
+                let fixed_sparse_qsa = prefer_fixed_sparse_qsa
+                    && !fixed_qsa
+                    && context > 0
+                    && i64::try_from(context).is_ok();
+                fixed_qsa || fixed_sparse_qsa
+            }
+            _ => false,
+        }
+    }
+
     /// Select fixed QSA state for contiguous short or sparse decoder profiles.
     pub fn build_with_qsa_profiles(
         &self,
@@ -270,9 +297,41 @@ impl ResolvedDecoder {
         prefer_fixed_qsa: bool,
         prefer_fixed_sparse_qsa: bool,
     ) -> Result<BuiltModel> {
+        self.build_with_qsa_profiles_and_valid_tokens(
+            sequence_source,
+            limits,
+            logits_indices_input,
+            None,
+            prefer_fixed_qsa,
+            prefer_fixed_sparse_qsa,
+        )
+    }
+
+    /// Select fixed QSA state and optional right-padded prefill `valid_tokens`
+    /// prefix masking for hybrid decoders.
+    pub fn build_with_qsa_profiles_and_valid_tokens(
+        &self,
+        sequence_source: onnx_genai_metadata::SequenceInputKind,
+        limits: crate::builder::Limits,
+        logits_indices_input: Option<&str>,
+        valid_tokens_input: Option<&str>,
+        prefer_fixed_qsa: bool,
+        prefer_fixed_sparse_qsa: bool,
+    ) -> Result<BuiltModel> {
         if logits_indices_input.is_some() && !self.supports_logits_indices() {
             return Err(MobiusError::InvalidArgument(
                 "this decoder task does not declare a logits-indices input; build its full-sequence logits graph".into(),
+            ));
+        }
+        if valid_tokens_input.is_some()
+            && !self.supports_valid_tokens_for_qsa(
+                prefer_fixed_qsa,
+                prefer_fixed_sparse_qsa,
+                limits.max_inline_bytes,
+            )
+        {
+            return Err(MobiusError::InvalidArgument(
+                "this decoder task/profile does not support valid_tokens prefix masking".into(),
             ));
         }
         let task = crate::models::decoder::TaskOptions {
@@ -299,6 +358,7 @@ impl ResolvedDecoder {
                     task,
                     limits,
                     logits_indices_input,
+                    valid_tokens_input,
                     prefer_fixed_qsa,
                     prefer_fixed_sparse_qsa,
                     *cache_dtype,

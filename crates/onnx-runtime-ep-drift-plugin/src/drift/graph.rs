@@ -917,17 +917,35 @@ fn recurrent_gate_transposes(graph: &Graph) -> Result<HashMap<ValueId, (ValueId,
         }
         let spec = crate::linear_attention::Spec::parse(recurrence, opset)
             .map_err(|error| unsupported(recurrence, error))?;
+        let valid_where_pair = match_la_valid_where_pair(graph, recurrence, None);
         for slot in [4, 5] {
             let Some(heads) = spec.scalar_gate_heads(slot) else {
                 continue;
             };
-            let Some(gate) = recurrence.inputs.get(slot).copied().flatten() else {
+            let Some(mut gate) = recurrence.inputs.get(slot).copied().flatten() else {
                 continue;
             };
+            let mut consumer_id = recurrence.id;
+            let mut consumer_slot = slot as u32;
             if graph.outputs.contains(&gate)
-                || graph.uses(gate).as_slice() != [(recurrence.id, slot as u32)]
+                || graph.uses(gate).as_slice() != [(consumer_id, consumer_slot)]
             {
                 continue;
+            }
+            if let Some(ref pair) = valid_where_pair {
+                let (wid, inner) = if slot == 4 {
+                    (pair.decay_where, pair.decay_inner)
+                } else {
+                    (pair.beta_where, pair.beta_inner)
+                };
+                gate = inner;
+                consumer_id = wid;
+                consumer_slot = 1;
+                if graph.outputs.contains(&gate)
+                    || graph.uses(gate).as_slice() != [(consumer_id, consumer_slot)]
+                {
+                    continue;
+                }
             }
             let Some(view) = graph.value(gate).producer.map(|id| graph.node(id)) else {
                 continue;
@@ -1050,6 +1068,532 @@ pub(super) fn combine_index_status(
     Ok(flags.pop())
 }
 
+fn is_zero_f32_constant(graph: &Graph, id: ValueId) -> bool {
+    let Some(WeightRef::Inline(data)) = graph.initializers.get(&id) else {
+        return false;
+    };
+    data.dtype == DataType::Float32
+        && data.dims.iter().product::<usize>() == 1
+        && onnx_runtime_ir::read_vec_le::<f32>(&data.data)
+            .ok()
+            .as_deref()
+            == Some(&[0.0])
+}
+
+fn inline_i64_values(graph: &Graph, id: ValueId) -> Option<Vec<i64>> {
+    let WeightRef::Inline(data) = graph.initializers.get(&id)? else {
+        return None;
+    };
+    if data.dtype != DataType::Int64 {
+        return None;
+    }
+    onnx_runtime_ir::read_vec_le::<i64>(&data.data).ok()
+}
+
+/// Match `Unsqueeze(Less(indices, valid_tokens), [0, 2])` where `valid_tokens`
+/// is a `[1]` INT64 graph input and `indices` is `0..sequence`.
+fn match_valid_tokens_mask(
+    graph: &Graph,
+    mask_id: ValueId,
+    sequence: usize,
+) -> Option<(ValueId, Vec<NodeId>)> {
+    let unsqueeze = graph.node(graph.value(mask_id).producer?);
+    if !unsqueeze.is_default_domain()
+        || unsqueeze.op_type != "Unsqueeze"
+        || !unsqueeze.overload.is_empty()
+        || unsqueeze.has_runtime_artifact()
+    {
+        return None;
+    }
+    let less_out = unsqueeze.inputs.first().copied().flatten()?;
+    let axes = match unsqueeze.inputs.get(1).copied().flatten() {
+        Some(axes_id) => inline_i64_values(graph, axes_id)?,
+        None => unsqueeze.attr("axes")?.as_ints()?.to_vec(),
+    };
+    if axes != [0, 2] {
+        return None;
+    }
+    let less = graph.node(graph.value(less_out).producer?);
+    if !less.is_default_domain()
+        || less.op_type != "Less"
+        || !less.overload.is_empty()
+        || less.has_runtime_artifact()
+    {
+        return None;
+    }
+    let [Some(indices_id), Some(vt_id)] = less.inputs.as_slice() else {
+        return None;
+    };
+    if !graph.inputs.contains(vt_id)
+        || graph.value(*vt_id).dtype != DataType::Int64
+        || logical_shape(graph, *vt_id).ok().as_deref() != Some(&[1])
+    {
+        return None;
+    }
+    let mut nodes = vec![unsqueeze.id, less.id];
+    if let Some(vals) = inline_i64_values(graph, *indices_id) {
+        if vals.len() != sequence || !vals.iter().enumerate().all(|(i, &v)| v == i as i64) {
+            return None;
+        }
+    } else {
+        let range = graph.node(graph.value(*indices_id).producer?);
+        if !range.is_default_domain()
+            || range.op_type != "Range"
+            || !range.overload.is_empty()
+            || range.has_runtime_artifact()
+        {
+            return None;
+        }
+        let [Some(start), Some(limit), Some(delta)] = range.inputs.as_slice() else {
+            return None;
+        };
+        if inline_i64_values(graph, *start).as_deref() != Some(&[0])
+            || inline_i64_values(graph, *limit).as_deref() != Some(&[sequence as i64])
+            || inline_i64_values(graph, *delta).as_deref() != Some(&[1])
+        {
+            return None;
+        }
+        nodes.push(range.id);
+    }
+    Some((*vt_id, nodes))
+}
+
+/// Match `Add(valid_tokens, [0, 1, ..., history - 1])` for convolution history gather.
+fn match_conv_valid_indices(
+    graph: &Graph,
+    indices_id: ValueId,
+    history: usize,
+) -> Option<(ValueId, NodeId)> {
+    let add = graph.node(graph.value(indices_id).producer?);
+    if !add.is_default_domain()
+        || add.op_type != "Add"
+        || !add.overload.is_empty()
+        || add.has_runtime_artifact()
+    {
+        return None;
+    }
+    let [Some(lhs), Some(rhs)] = add.inputs.as_slice() else {
+        return None;
+    };
+    let check_pair = |vt: ValueId, offs: ValueId| -> Option<ValueId> {
+        if !graph.inputs.contains(&vt)
+            || graph.value(vt).dtype != DataType::Int64
+            || logical_shape(graph, vt).ok().as_deref() != Some(&[1])
+        {
+            return None;
+        }
+        let vals = inline_i64_values(graph, offs)?;
+        (vals.len() == history && vals.iter().enumerate().all(|(i, &v)| v == i as i64))
+            .then_some(vt)
+    };
+    check_pair(*lhs, *rhs)
+        .or_else(|| check_pair(*rhs, *lhs))
+        .map(|vt| (vt, add.id))
+}
+
+/// Match `Gather(Concat(past, x, axis=2), Add(valid_tokens, 0..history), axis=2)`
+/// paired with a `CausalConvWithState(x, _, _, past)` node.
+fn match_conv_valid_gather(
+    graph: &Graph,
+    conv_node: &Node,
+    x_id: ValueId,
+    past_id: ValueId,
+    history: usize,
+) -> Option<(ValueId, ValueId, NodeId, NodeId, NodeId)> {
+    let conv_present = conv_node.outputs.get(1).copied().flatten()?;
+    if graph.outputs.contains(&conv_present) || !graph.uses(conv_present).is_empty() {
+        return None;
+    }
+    let x_uses = graph.uses(x_id);
+    if x_uses.len() != 2 {
+        return None;
+    }
+    let concat_id = x_uses
+        .iter()
+        .find_map(|&(nid, slot)| (nid != conv_node.id && slot == 1).then_some(nid))?;
+    let concat = graph.node(concat_id);
+    if !concat.is_default_domain()
+        || concat.op_type != "Concat"
+        || !concat.overload.is_empty()
+        || concat.has_runtime_artifact()
+        || concat.attr("axis").and_then(|a| a.as_int()) != Some(2)
+        || concat.inputs.as_slice() != [Some(past_id), Some(x_id)]
+    {
+        return None;
+    }
+    let concat_out = concat.outputs.first().copied().flatten()?;
+    if graph.outputs.contains(&concat_out) {
+        return None;
+    }
+    let &[(gather_id, 0)] = graph.uses(concat_out).as_slice() else {
+        return None;
+    };
+    let gather = graph.node(gather_id);
+    if !gather.is_default_domain()
+        || gather.op_type != "Gather"
+        || !gather.overload.is_empty()
+        || gather.has_runtime_artifact()
+        || gather.attr("axis").and_then(|a| a.as_int()).unwrap_or(0) != 2
+    {
+        return None;
+    }
+    let [Some(data), Some(indices_id)] = gather.inputs.as_slice() else {
+        return None;
+    };
+    if *data != concat_out {
+        return None;
+    }
+    let (vt_id, add_id) = match_conv_valid_indices(graph, *indices_id, history)?;
+    let gather_out = gather.outputs.first().copied().flatten()?;
+    Some((vt_id, gather_out, concat_id, gather_id, add_id))
+}
+
+struct LaValidWherePair {
+    vt_id: ValueId,
+    mask_id: ValueId,
+    mask_nodes: Vec<NodeId>,
+    decay_where: NodeId,
+    decay_inner: ValueId,
+    beta_where: NodeId,
+    beta_inner: ValueId,
+}
+
+/// Shared matcher ensuring `recurrent_gate_transposes` and `la_valid_tokens`
+/// only look through `Where(valid_mask, gate, 0.0)` when BOTH decay and beta
+/// share the same valid-tokens mask and the recurrence has no trajectory or
+/// window state outputs.
+fn match_la_valid_where_pair(
+    graph: &Graph,
+    node: &Node,
+    skipped: Option<&std::collections::HashSet<NodeId>>,
+) -> Option<LaValidWherePair> {
+    let opset = graph.effective_opset(node)?;
+    if skipped.is_some_and(|s| s.contains(&node.id))
+        || !crate::linear_attention::matches(node, opset)
+        || !node.overload.is_empty()
+        || node.has_runtime_artifact()
+    {
+        return None;
+    }
+    let spec = crate::linear_attention::Spec::parse(node, opset).ok()?;
+    if !spec.supports_valid_tokens_fusion() {
+        return None;
+    }
+    let (Some(Some(q_id)), Some(Some(d_id)), Some(Some(b_id))) =
+        (node.inputs.first(), node.inputs.get(4), node.inputs.get(5))
+    else {
+        return None;
+    };
+    let q_shape = logical_shape(graph, *q_id).ok()?;
+    let [1, seq, _] = q_shape.as_slice() else {
+        return None;
+    };
+    if *seq <= 1 {
+        return None;
+    }
+    let unwrap_where =
+        |val: ValueId, slot: u32| -> Option<(NodeId, ValueId, ValueId, ValueId, Vec<NodeId>)> {
+            if graph.outputs.contains(&val) || graph.uses(val).as_slice() != [(node.id, slot)] {
+                return None;
+            }
+            let wid = graph.value(val).producer?;
+            if skipped.is_some_and(|s| s.contains(&wid)) {
+                return None;
+            }
+            let wn = graph.node(wid);
+            if !wn.is_default_domain()
+                || wn.op_type != "Where"
+                || !wn.overload.is_empty()
+                || wn.has_runtime_artifact()
+            {
+                return None;
+            }
+            let [Some(mask), Some(inner), Some(zero)] = wn.inputs.as_slice() else {
+                return None;
+            };
+            if !is_zero_f32_constant(graph, *zero)
+                || logical_shape(graph, *inner).ok() != logical_shape(graph, val).ok()
+            {
+                return None;
+            }
+            let (vt_id, mask_nodes) = match_valid_tokens_mask(graph, *mask, *seq)?;
+            Some((wid, *mask, *inner, vt_id, mask_nodes))
+        };
+    let (decay_where, d_mask, decay_inner, vt_id, mask_nodes) = unwrap_where(*d_id, 4)?;
+    let (beta_where, b_mask, beta_inner, _, _) = unwrap_where(*b_id, 5)?;
+    if d_mask != b_mask {
+        return None;
+    }
+    Some(LaValidWherePair {
+        vt_id,
+        mask_id: d_mask,
+        mask_nodes,
+        decay_where,
+        decay_inner,
+        beta_where,
+        beta_inner,
+    })
+}
+
+/// Under the declared `valid_tokens` port contract (`1 <= valid_tokens <= sequence`),
+/// a single-token (`single_query_past(graph).is_some()`) specialization always has
+/// `valid_tokens == 1`, so prefix masks on `LinearAttention`, tail gathers on
+/// `CausalConvWithState`/PLE, and `Min([0, 1], valid_tokens)` are exact identities.
+/// Requires both a proved single-query specialization and the named `valid_tokens`
+/// graph input so ordinary ONNX graphs with arbitrary rank-1 INT64 inputs are never
+/// rewritten.
+fn simplify_single_token_valid_prefix(graph: &mut Graph) {
+    if single_query_past(graph).is_none() {
+        return;
+    }
+    let is_named_valid_tokens = |g: &Graph, id: ValueId| -> bool {
+        g.inputs.contains(&id)
+            && g.value(id).name.as_deref() == Some("valid_tokens")
+            && g.value(id).dtype == DataType::Int64
+            && logical_shape(g, id).ok().as_deref() == Some(&[1])
+    };
+    let mut la_rewires: Vec<(NodeId, usize, ValueId)> = Vec::new();
+    let mut conv_rewires: Vec<(ValueId, ValueId)> = Vec::new();
+    let mut min_rewires: Vec<(ValueId, ValueId)> = Vec::new();
+    for node in graph.nodes.values() {
+        let opset = graph.effective_opset(node).unwrap_or(0);
+        if node.is_default_domain()
+            && node.op_type == "Min"
+            && node.overload.is_empty()
+            && !node.has_runtime_artifact()
+            && let [Some(lhs), Some(rhs)] = node.inputs.as_slice()
+            && let Some(out_id) = node.outputs.first().copied().flatten()
+            && !graph.outputs.contains(&out_id)
+        {
+            if is_named_valid_tokens(graph, *rhs)
+                && inline_i64_values(graph, *lhs).as_deref() == Some(&[0, 1])
+            {
+                min_rewires.push((out_id, *lhs));
+            } else if is_named_valid_tokens(graph, *lhs)
+                && inline_i64_values(graph, *rhs).as_deref() == Some(&[0, 1])
+            {
+                min_rewires.push((out_id, *rhs));
+            }
+        } else if crate::linear_attention::matches(node, opset)
+            && node.overload.is_empty()
+            && !node.has_runtime_artifact()
+            && let Some(q_id) = node.inputs.first().copied().flatten()
+            && logical_shape(graph, q_id)
+                .ok()
+                .is_some_and(|shape| matches!(shape.as_slice(), [1, 1, _]))
+        {
+            for slot in [4usize, 5usize] {
+                let Some(gate_id) = node.inputs.get(slot).copied().flatten() else {
+                    continue;
+                };
+                let Some(where_id) = graph.value(gate_id).producer else {
+                    continue;
+                };
+                let where_node = graph.node(where_id);
+                if where_node.is_default_domain()
+                    && where_node.op_type == "Where"
+                    && where_node.overload.is_empty()
+                    && !where_node.has_runtime_artifact()
+                    && let [Some(mask), Some(inner), Some(zero)] = where_node.inputs.as_slice()
+                    && is_zero_f32_constant(graph, *zero)
+                    && let Some((vt_id, _)) = match_valid_tokens_mask(graph, *mask, 1)
+                    && is_named_valid_tokens(graph, vt_id)
+                {
+                    la_rewires.push((node.id, slot, *inner));
+                }
+            }
+        } else if crate::causal_conv::matches(node, opset)
+            && node.overload.is_empty()
+            && !node.has_runtime_artifact()
+            && let [Some(x_id), _, _, Some(past_id)] = node.inputs.as_slice()
+            && let Some(conv_present) = node.outputs.get(1).copied().flatten()
+            && let (Ok(x_shape), Ok(past_shape)) =
+                (logical_shape(graph, *x_id), logical_shape(graph, *past_id))
+            && let ([1, _, 1], [1, _, history]) = (x_shape.as_slice(), past_shape.as_slice())
+            && let Some((vt_id, gather_out, _, _, _)) =
+                match_conv_valid_gather(graph, node, *x_id, *past_id, *history)
+            && is_named_valid_tokens(graph, vt_id)
+        {
+            conv_rewires.push((gather_out, conv_present));
+        }
+    }
+    for (nid, slot, inner) in la_rewires {
+        let mut node = graph.node(nid).clone();
+        node.inputs[slot] = Some(inner);
+        graph.replace_node(nid, node);
+    }
+    for (min_out, const_01) in min_rewires {
+        let consumers: Vec<(NodeId, u32)> = graph.uses(min_out).to_vec();
+        for (cid, slot) in consumers {
+            let mut consumer = graph.node(cid).clone();
+            if let Some(entry) = consumer.inputs.get_mut(slot as usize) {
+                *entry = Some(const_01);
+            }
+            graph.replace_node(cid, consumer);
+        }
+    }
+    let mut outputs_changed = false;
+    let mut new_outputs = graph.outputs.clone();
+    for (gather_out, conv_present) in conv_rewires {
+        let consumers: Vec<(NodeId, u32)> = graph.uses(gather_out).to_vec();
+        for (cid, slot) in consumers {
+            let mut consumer = graph.node(cid).clone();
+            if let Some(entry) = consumer.inputs.get_mut(slot as usize) {
+                *entry = Some(conv_present);
+            }
+            graph.replace_node(cid, consumer);
+        }
+        let gather_name = graph.value(gather_out).name.clone();
+        for output in &mut new_outputs {
+            if *output == gather_out {
+                *output = conv_present;
+                outputs_changed = true;
+            }
+        }
+        if let Some(name) = gather_name {
+            graph.value_mut(conv_present).name = Some(name);
+            graph.value_mut(gather_out).name = None;
+        }
+    }
+    // For PLE token history on S == 1, `GatherElements(Concat(past [1,H], tok [1,1], axis=1), Unsqueeze(Add(vt, [0..H]), [0]), axis=1)`
+    // equals `Reshape(Slice(hist, -H, i64::MAX, axis=1), [1,H])` on NGramLookup's `Concat(past, tok, axis=1)`.
+    // Rewriting it into that canonical form keeps `prologue_fusion::match_ngram_hash` active on S == 1 decode
+    // and drops the last S == 1 use of `valid_tokens`.
+    let mut ple_tok_rewires: Vec<(ValueId, ValueId, usize)> = Vec::new();
+    for node in graph.nodes.values() {
+        if !node.is_default_domain()
+            || !matches!(node.op_type.as_str(), "Gather" | "GatherElements")
+            || !node.overload.is_empty()
+            || node.has_runtime_artifact()
+            || node.attr("axis").and_then(|a| a.as_int()).unwrap_or(0) != 1
+        {
+            continue;
+        }
+        let [Some(data), Some(indices)] = node.inputs.as_slice() else {
+            continue;
+        };
+        let Some(gather_out) = node.outputs.first().copied().flatten() else {
+            continue;
+        };
+        let Some(concat_id) = graph.value(*data).producer else {
+            continue;
+        };
+        let concat = graph.node(concat_id);
+        if !concat.is_default_domain()
+            || concat.op_type != "Concat"
+            || concat.attr("axis").and_then(|a| a.as_int()) != Some(1)
+        {
+            continue;
+        }
+        let [Some(past), Some(tok)] = concat.inputs.as_slice() else {
+            continue;
+        };
+        let (Ok(past_shape), Ok(tok_shape)) =
+            (logical_shape(graph, *past), logical_shape(graph, *tok))
+        else {
+            continue;
+        };
+        let ([1, history], [1, 1]) = (past_shape.as_slice(), tok_shape.as_slice()) else {
+            continue;
+        };
+        let raw_indices = if node.op_type == "GatherElements" {
+            let Some(unsq) = graph.value(*indices).producer.map(|id| graph.node(id)) else {
+                continue;
+            };
+            if !unsq.is_default_domain() || unsq.op_type != "Unsqueeze" {
+                continue;
+            }
+            let Some(inner) = unsq.inputs.first().copied().flatten() else {
+                continue;
+            };
+            inner
+        } else {
+            *indices
+        };
+        let Some((vt_id, _)) = match_conv_valid_indices(graph, raw_indices, *history) else {
+            continue;
+        };
+        if !is_named_valid_tokens(graph, vt_id) {
+            continue;
+        }
+        // Prefer NGramLookup's sibling `Concat(past, tok, axis=1)` (which has Slice consumers)
+        // so `match_ngram_hash` sees `present_tokens` directly on the same `history` value.
+        let history_val = graph
+            .nodes
+            .values()
+            .find_map(|cand| {
+                if cand.id != concat_id
+                    && cand.is_default_domain()
+                    && cand.op_type == "Concat"
+                    && cand.attr("axis").and_then(|a| a.as_int()) == Some(1)
+                    && cand.inputs.as_slice() == [Some(*past), Some(*tok)]
+                {
+                    cand.outputs.first().copied().flatten()
+                } else {
+                    None
+                }
+            })
+            .unwrap_or(*data);
+        ple_tok_rewires.push((gather_out, history_val, *history));
+    }
+    for (gather_out, history_val, history) in ple_tok_rewires {
+        let make_i64_const = |g: &mut Graph, vals: &[i64]| -> ValueId {
+            let bytes: Vec<u8> = vals.iter().flat_map(|v| v.to_le_bytes()).collect();
+            let data =
+                onnx_runtime_ir::TensorData::from_raw(DataType::Int64, vec![vals.len()], bytes);
+            let id = g.create_value(DataType::Int64, onnx_runtime_ir::static_shape([vals.len()]));
+            g.set_initializer(id, WeightRef::Inline(data.into()));
+            id
+        };
+        let next_id =
+            |g: &Graph| -> NodeId { NodeId(g.nodes.keys().map(|id| id.0).max().unwrap_or(0) + 1) };
+        let starts = make_i64_const(graph, &[-(history as i64)]);
+        let ends = make_i64_const(graph, &[i64::MAX]);
+        let axes = make_i64_const(graph, &[1]);
+        let shape_const = make_i64_const(graph, &[1, history as i64]);
+        let sl_out =
+            graph.create_value(DataType::Int64, onnx_runtime_ir::static_shape([1, history]));
+        let sl_id = next_id(graph);
+        graph.insert_node(Node::new(
+            sl_id,
+            "Slice",
+            vec![Some(history_val), Some(starts), Some(ends), Some(axes)],
+            vec![sl_out],
+        ));
+        let target =
+            graph.create_value(DataType::Int64, onnx_runtime_ir::static_shape([1, history]));
+        let rs_id = next_id(graph);
+        graph.insert_node(Node::new(
+            rs_id,
+            "Reshape",
+            vec![Some(sl_out), Some(shape_const)],
+            vec![target],
+        ));
+        let consumers: Vec<(NodeId, u32)> = graph.uses(gather_out).to_vec();
+        for (cid, slot) in consumers {
+            let mut consumer = graph.node(cid).clone();
+            if let Some(entry) = consumer.inputs.get_mut(slot as usize) {
+                *entry = Some(target);
+            }
+            graph.replace_node(cid, consumer);
+        }
+        let gather_name = graph.value(gather_out).name.clone();
+        for output in &mut new_outputs {
+            if *output == gather_out {
+                *output = target;
+                outputs_changed = true;
+            }
+        }
+        if let Some(name) = gather_name {
+            graph.value_mut(target).name = Some(name);
+            graph.value_mut(gather_out).name = None;
+        }
+    }
+    if outputs_changed {
+        graph.set_outputs(new_outputs);
+    }
+}
+
 fn compile_graph(
     device: &Device,
     graph: &Graph,
@@ -1165,6 +1709,7 @@ fn compile_graph(
         super::share_indices::ShareIndexExpressions
             .run(&mut candidate, &context)
             .map_err(|error| invalid(format!("sharing Drift index expressions: {error}")))?;
+        simplify_single_token_valid_prefix(&mut candidate);
         DeadNodeElimination
             .run(&mut candidate, &context)
             .map_err(|error| invalid(format!("pruning the concrete Drift graph: {error}")))?;
@@ -2798,7 +3343,45 @@ fn compile_graph(
             );
         }
     }
-    let mut token_major_convs: HashMap<NodeId, (ValueId, ValueId)> = HashMap::new();
+    let mut la_valid_tokens: HashMap<NodeId, (ValueId, ValueId, ValueId)> = HashMap::new();
+    let mut valid_mask_candidates: Vec<(ValueId, Vec<NodeId>)> = Vec::new();
+    for node in graph.nodes.values() {
+        let Some(pair) = match_la_valid_where_pair(graph, node, Some(&skipped_views)) else {
+            continue;
+        };
+        skipped_views.insert(pair.decay_where);
+        skipped_views.insert(pair.beta_where);
+        la_valid_tokens.insert(node.id, (pair.vt_id, pair.decay_inner, pair.beta_inner));
+        valid_mask_candidates.push((pair.mask_id, pair.mask_nodes));
+    }
+    for (mask_id, mask_nodes) in valid_mask_candidates {
+        if !graph.outputs.contains(&mask_id)
+            && graph
+                .uses(mask_id)
+                .iter()
+                .all(|(cid, _)| skipped_views.contains(cid))
+        {
+            for nid in mask_nodes {
+                let outs_dead = graph.node(nid).output_values().all(|vid| {
+                    !graph.outputs.contains(&vid)
+                        && graph
+                            .uses(vid)
+                            .iter()
+                            .all(|(cid, _)| skipped_views.contains(cid))
+                });
+                if outs_dead {
+                    skipped_views.insert(nid);
+                }
+            }
+        }
+    }
+    struct TokenMajorConv {
+        src: ValueId,
+        out: ValueId,
+        valid_present: Option<(ValueId, ValueId)>,
+    }
+    let mut token_major_convs: HashMap<NodeId, TokenMajorConv> = HashMap::new();
+    let mut conv_valid_add_candidates: Vec<NodeId> = Vec::new();
     for node in graph.nodes.values() {
         let opset = graph.effective_opset(node).unwrap_or(0);
         if skipped_views.contains(&node.id)
@@ -2853,10 +3436,17 @@ fn compile_graph(
         {
             continue;
         }
-        if graph.outputs.contains(x_id)
-            || graph.outputs.contains(y_id)
-            || graph.uses(*x_id).as_slice() != [(node.id, 0)]
-        {
+        let valid_gather = node
+            .inputs
+            .get(3)
+            .copied()
+            .flatten()
+            .and_then(|past_id| match_conv_valid_gather(graph, node, *x_id, past_id, 3))
+            .filter(|(vt_id, ..)| graph.value(*vt_id).name.as_deref() == Some("valid_tokens"));
+        if graph.outputs.contains(x_id) || graph.outputs.contains(y_id) {
+            continue;
+        }
+        if valid_gather.is_none() && graph.uses(*x_id).as_slice() != [(node.id, 0)] {
             continue;
         }
         let Some(in_tid) = graph.value(*x_id).producer else {
@@ -2894,7 +3484,35 @@ fn compile_graph(
         }
         skipped_views.insert(in_tid);
         skipped_views.insert(out_tid);
-        token_major_convs.insert(node.id, (*src_val, *out_val));
+        let valid_pair =
+            if let Some((vt_id, gather_out, concat_id, gather_id, add_id)) = valid_gather {
+                skipped_views.insert(concat_id);
+                skipped_views.insert(gather_id);
+                conv_valid_add_candidates.push(add_id);
+                Some((vt_id, gather_out))
+            } else {
+                None
+            };
+        token_major_convs.insert(
+            node.id,
+            TokenMajorConv {
+                src: *src_val,
+                out: *out_val,
+                valid_present: valid_pair,
+            },
+        );
+    }
+    for add_id in conv_valid_add_candidates {
+        let outs_dead = graph.node(add_id).output_values().all(|vid| {
+            !graph.outputs.contains(&vid)
+                && graph
+                    .uses(vid)
+                    .iter()
+                    .all(|(cid, _)| skipped_views.contains(cid))
+        });
+        if outs_dead {
+            skipped_views.insert(add_id);
+        }
     }
 
     let mut flat_norms = HashMap::new();
@@ -4322,7 +4940,12 @@ MAIN_FUNCTION($0) {{
                     "whole-graph convolution requires FP32 ports",
                 ));
             }
-            if let Some((src_val, out_val)) = token_major_convs.remove(&id) {
+            if let Some(TokenMajorConv {
+                src: src_val,
+                out: out_val,
+                valid_present: valid_pair,
+            }) = token_major_convs.remove(&id)
+            {
                 let src = bind_value(graph, &mut builder, &mut values, src_val)?;
                 let weight = bind_value(
                     graph,
@@ -4344,6 +4967,9 @@ MAIN_FUNCTION($0) {{
                     .flatten()
                     .map(|vid| bind_value(graph, &mut builder, &mut values, vid))
                     .transpose()?;
+                let valid_tokens_val = valid_pair
+                    .map(|(vt_id, _)| bind_value(graph, &mut builder, &mut values, vt_id))
+                    .transpose()?;
                 let shapes = node
                     .inputs
                     .iter()
@@ -4360,15 +4986,24 @@ MAIN_FUNCTION($0) {{
                         &weight,
                         bias.as_ref(),
                         past.as_ref(),
+                        valid_tokens_val.as_ref(),
                         &shapes,
                     )
                     .map_err(|error| unsupported(node, error))?
                     .into_iter();
                 values.insert(out_val, results.next().expect("token-major conv output"));
-                if let Some(Some(present_id)) = node.outputs.get(1)
-                    && let Some(present_val) = results.next()
-                {
-                    values.insert(*present_id, present_val);
+                if let Some(present_val) = results.next() {
+                    if let Some((_, present_target)) = valid_pair {
+                        let target_shape =
+                            if let Some(layout) = recurrent_layouts.get(&present_target) {
+                                layout.shape()
+                            } else {
+                                tensor(graph, present_target)?.shape()
+                            };
+                        values.insert(present_target, builder.reshape(&present_val, target_shape)?);
+                    } else if let Some(Some(present_id)) = node.outputs.get(1) {
+                        values.insert(*present_id, present_val);
+                    }
                 }
                 continue;
             }
@@ -4519,6 +5154,16 @@ MAIN_FUNCTION($0) {{
                 }
             }
             let fused_plan = fused_recurrent_gates.remove(&id);
+            let valid_plan = la_valid_tokens.remove(&id);
+            let resolved_slot = |slot: usize, slot_id: Option<ValueId>| -> Option<ValueId> {
+                match (slot, &fused_plan, valid_plan) {
+                    (4, Some(plan), _) if plan.decay_source.is_some() => plan.decay_source,
+                    (5, Some(plan), _) if plan.beta_source.is_some() => plan.beta_source,
+                    (4, _, Some((_, d_inner, _))) => Some(d_inner),
+                    (5, _, Some((_, _, b_inner))) => Some(b_inner),
+                    _ => slot_id,
+                }
+            };
             let inputs = node
                 .inputs
                 .iter()
@@ -4527,16 +5172,14 @@ MAIN_FUNCTION($0) {{
                     if conv_la_fusion.is_some() && slot < 3 {
                         return Ok(None);
                     }
-                    let resolved = match (slot, &fused_plan) {
-                        (4, Some(plan)) if plan.decay_source.is_some() => plan.decay_source,
-                        (5, Some(plan)) if plan.beta_source.is_some() => plan.beta_source,
-                        _ => *slot_id,
-                    };
-                    resolved
+                    resolved_slot(slot, *slot_id)
                         .map(|id| bind_value(graph, &mut builder, &mut values, id))
                         .transpose()
                 })
                 .collect::<Result<Vec<_>>>()?;
+            let valid_tokens_val = valid_plan
+                .map(|(vt_id, _, _)| bind_value(graph, &mut builder, &mut values, vt_id))
+                .transpose()?;
             let shapes = node
                 .inputs
                 .iter()
@@ -4557,10 +5200,7 @@ MAIN_FUNCTION($0) {{
                 })
                 .collect::<Result<Vec<_>>>()?;
             let mut transposes = [4, 5].map(|slot| {
-                node.inputs
-                    .get(slot)
-                    .copied()
-                    .flatten()
+                resolved_slot(slot, node.inputs.get(slot).copied().flatten())
                     .and_then(|id| gate_transposes.get(&id))
                     .copied()
             });
@@ -4707,6 +5347,7 @@ MAIN_FUNCTION($0) {{
                     fused_gates,
                     fused_gated_rms,
                     fused_conv,
+                    valid_tokens_val.as_ref(),
                     subgroup,
                 )
                 .map_err(|error| unsupported(node, error))?;
@@ -8714,7 +9355,7 @@ impl SymbolicGraph {
 // Keep short decode geometries warm across requests. Never retain one
 // executable for every KV length encountered during a long decode.
 const MAX_CACHED_DECODE_SHAPES: usize = 4;
-const MAX_CACHED_PREFILL_SHAPES: usize = 2;
+const MAX_CACHED_PREFILL_SHAPES: usize = 16;
 
 #[derive(Default)]
 struct Specializations {

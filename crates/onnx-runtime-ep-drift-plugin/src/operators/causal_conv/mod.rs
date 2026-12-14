@@ -404,6 +404,7 @@ impl Spec {
     /// `taps == 4`, `dilation == 1`, `S >= 2`), fusing input/output `[0,2,1]`
     /// transposes and present-state capture into a single coalesced `float4`
     /// shader.
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn emit_graph_token_major(
         &self,
         builder: &mut crate::drift::builder::Builder,
@@ -411,6 +412,7 @@ impl Spec {
         weight: &crate::drift::builder::Value,
         bias: Option<&crate::drift::builder::Value>,
         past: Option<&crate::drift::builder::Value>,
+        valid_tokens: Option<&crate::drift::builder::Value>,
         shapes: &[Vec<usize>],
     ) -> Result<Vec<crate::drift::builder::Value>> {
         use crate::drift::builder::{Scalar, Tensor};
@@ -450,9 +452,17 @@ impl Spec {
         let flat_past = past
             .map(|value| builder.reshape(value, flat(channels * history)))
             .transpose()?;
+        let valid_tokens_port = valid_tokens
+            .map(|value| builder.reshape(value, [1, 1, 1, 2]))
+            .transpose()?;
         let mut ports = vec![(c"x", &x_tm), (c"w", &weight)];
         ports.extend(bias.as_ref().map(|value| (c"bias", value)));
         ports.extend(flat_past.as_ref().map(|value| (c"past", value)));
+        ports.extend(
+            valid_tokens_port
+                .as_ref()
+                .map(|value| (c"valid_tokens", value)),
+        );
         let read_w = |off: i32| {
             if channel_weights {
                 format!("args.w.Read(cbase + {off}, 0, 0)")
@@ -486,7 +496,15 @@ impl Spec {
             ""
         };
         let save_present = if self.present {
-            let len_tail = if length >= 3 {
+            let len_tail = if valid_tokens_port.is_some() {
+                format!(
+                    r#"
+    int vlen = clamp(args.valid_tokens.Read(0, 0, 0).x, 0, {length});{load_past}
+    float4 n0 = (vlen >= 3) ? args.x.Read(vlen - 3, 0, s) : (vlen == 2 ? p2 : (vlen == 1 ? p1 : p0));
+    float4 n1 = (vlen >= 2) ? args.x.Read(vlen - 2, 0, s) : (vlen == 1 ? p2 : p1);
+    float4 n2 = (vlen >= 1) ? args.x.Read(vlen - 1, 0, s) : p2;"#
+                )
+            } else if length >= 3 {
                 format!(
                     r#"
     float4 n0 = args.x.Read({l3}, 0, s);

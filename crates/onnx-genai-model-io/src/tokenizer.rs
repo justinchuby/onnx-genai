@@ -122,6 +122,7 @@ impl Default for TokenizationOptions {
 #[derive(Clone)]
 pub struct Tokenizer {
     inner: Arc<TokenizerProgram>,
+    identity: Arc<()>,
     legacy_eos_token_ids: Vec<u32>,
     maximum_stored_string_bytes: usize,
     canonical_serialized_bytes: u64,
@@ -210,8 +211,19 @@ impl Tokenizer {
             maximum_stored_string_bytes,
             canonical_serialized_bytes,
             inner: Arc::new(inner),
+            identity: Arc::new(()),
             legacy_eos_token_ids,
         })
+    }
+
+    /// Stable process-local identity token for this loaded immutable tokenizer.
+    /// Clones share the same identity; caches retain only a weak handle so
+    /// unloaded tokenizers are never aliased or leaked.
+    pub fn program_identity(&self) -> (usize, std::sync::Weak<()>) {
+        (
+            Arc::as_ptr(&self.identity) as usize,
+            Arc::downgrade(&self.identity),
+        )
     }
 
     /// Largest prefix `0..N` in which every token ID has a vocabulary spelling.
@@ -532,6 +544,7 @@ mod tokenization_policy_tests {
             maximum_stored_string_bytes: string_bound::maximum(&serde_json::to_vec(&json).unwrap()),
             canonical_serialized_bytes: canonical_size(&inner).unwrap(),
             inner: Arc::new(inner),
+            identity: Arc::new(()),
             legacy_eos_token_ids: vec![3],
         };
         let clone = tokenizer.clone();

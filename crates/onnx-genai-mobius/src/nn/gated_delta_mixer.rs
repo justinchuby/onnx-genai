@@ -70,6 +70,14 @@ pub struct GatedDeltaMixerInputs {
     /// F32 canonical GROUPED [B,Hv,Dk,Dv], independent of stored weight order.
     pub recurrent_state: Option<Value>,
 }
+/// Optional prefix-validity controls for right-padded causal prefill buckets.
+#[derive(Clone, Copy)]
+pub(crate) struct GatedDeltaValidPrefix<'a> {
+    /// `[1, T, 1]` Bool mask: `true` for leading valid positions `t < valid_tokens`.
+    pub mask: &'a Value,
+    /// `[K-1]` INT64 indices `valid_tokens + [0, 1, ..., K-2]` into `Concat(past, x, axis=2)`.
+    pub conv_indices: &'a Value,
+}
 pub struct GatedDeltaMixerOutputs {
     pub output: Value,
     pub convolution_history: Value,
@@ -194,6 +202,16 @@ impl Module for GatedDeltaMixer {
     type Inputs = GatedDeltaMixerInputs;
     type Outputs = GatedDeltaMixerOutputs;
     fn forward(&self, op: &mut OpBuilder<'_>, input: Self::Inputs) -> Result<Self::Outputs> {
+        self.forward_with_valid_prefix(op, input, None)
+    }
+}
+impl GatedDeltaMixer {
+    pub(crate) fn forward_with_valid_prefix(
+        &self,
+        op: &mut OpBuilder<'_>,
+        input: GatedDeltaMixerInputs,
+        valid_prefix: Option<GatedDeltaValidPrefix<'_>>,
+    ) -> Result<GatedDeltaMixerOutputs> {
         // Validate all actual Value origins, state precision and geometry before
         // parameter registration/projection. No mutation on foreign input.
         let hidden = op.type_info(&input.hidden)?.ok_or_else(|| {
@@ -246,10 +264,25 @@ impl Module for GatedDeltaMixer {
         let conv = self.convolution.forward(
             op,
             ShortConvInputs {
-                input: qkv,
-                past: input.convolution_history,
+                input: qkv.clone(),
+                past: input.convolution_history.clone(),
             },
         )?;
+        let conv_present = match (valid_prefix, input.convolution_history) {
+            (Some(vp), Some(past)) => {
+                let combined = op.onnx(
+                    "Concat",
+                    &[(&past).into(), (&qkv).into()],
+                    &[("axis", Attribute::Int(2))],
+                )?;
+                op.onnx(
+                    "Gather",
+                    &[(&combined).into(), vp.conv_indices.into()],
+                    &[("axis", Attribute::Int(2))],
+                )?
+            }
+            _ => conv.present,
+        };
         let qkv = op.transpose(&conv.output, &[0, 2, 1])?;
         let q = slice_last(op, &qkv, 0, self.key_width)?;
         let k = slice_last(op, &qkv, self.key_width, self.key_width * 2)?;
@@ -269,6 +302,22 @@ impl Module for GatedDeltaMixer {
         let effective_decay = read_parameter(op, &self.decay, DataType::Float32)?;
         let decay = op.mul(&step, &effective_decay)?;
         let decay = self.order(op, &decay, 1, stored, grouped)?;
+        let (decay, beta) = if let Some(vp) = valid_prefix {
+            (
+                op.onnx(
+                    "Where",
+                    &[vp.mask.into(), (&decay).into(), Input::F32(0.0)],
+                    &[],
+                )?,
+                op.onnx(
+                    "Where",
+                    &[vp.mask.into(), (&beta).into(), Input::F32(0.0)],
+                    &[],
+                )?,
+            )
+        } else {
+            (decay, beta)
+        };
         let query = op.cast(&q, DataType::Float32)?;
         let key = op.cast(&k, DataType::Float32)?;
         let value = op.cast(&v, DataType::Float32)?;
@@ -321,7 +370,7 @@ impl Module for GatedDeltaMixer {
         let output = self.output.forward(op, gated)?;
         Ok(GatedDeltaMixerOutputs {
             output,
-            convolution_history: conv.present,
+            convolution_history: conv_present,
             recurrent_state: core.present,
             trajectory: core.trajectory,
         })

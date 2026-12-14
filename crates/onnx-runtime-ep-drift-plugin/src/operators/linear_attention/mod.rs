@@ -1051,6 +1051,10 @@ impl Spec {
         }
     }
 
+    pub(crate) fn supports_valid_tokens_fusion(&self) -> bool {
+        !self.trajectory && self.window == 0 && self.decay && self.beta
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn emit_graph(
         &self,
@@ -1063,6 +1067,7 @@ impl Spec {
         fused_gates: Option<FusedRecurrentGates>,
         fused_gated_rms: Option<FusedGatedRms>,
         fused_conv: Option<FusedConv>,
+        valid_tokens: Option<&crate::drift::builder::Value>,
         subgroup: bool,
     ) -> Result<Vec<crate::drift::builder::Value>> {
         use crate::drift::builder::{Scalar, Tensor};
@@ -1217,6 +1222,7 @@ impl Spec {
         } else {
             shader::TILED_STATE_WORKGROUP
         };
+        let valid_tokens_active = valid_tokens.is_some() && sequence > 1;
         let program = shader::recurrent_program_with_gate_storage(
             geom.descriptor,
             scale,
@@ -1226,6 +1232,7 @@ impl Spec {
             subgroup && builder.supports_x_workgroup(wg_needed)?,
             rms_shader,
             conv_shader,
+            valid_tokens_active,
         )?;
         let enabled = [true, true, true, self.past, self.decay, self.beta];
         let mut input_values: Vec<Result<&crate::drift::builder::Value>> = enabled
@@ -1258,6 +1265,9 @@ impl Spec {
         if let Some(ref gr) = fused_gated_rms {
             input_values.push(Ok(&gr.scale));
             input_values.push(Ok(&gr.gate));
+        }
+        if let Some(vt) = valid_tokens.filter(|_| valid_tokens_active) {
+            input_values.push(Ok(vt));
         }
         let bindings = input_values
             .into_iter()

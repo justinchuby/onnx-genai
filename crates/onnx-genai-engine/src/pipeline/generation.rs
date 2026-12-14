@@ -280,6 +280,7 @@ fn validate_runtime_managed_values(
     body: &[WorkflowStep],
 ) -> anyhow::Result<()> {
     let mut runtime_managed = HashSet::new();
+    let state_plan = std::cell::OnceCell::new();
     for step in body {
         let WorkflowStep::Invoke {
             component, outputs, ..
@@ -297,22 +298,27 @@ fn validate_runtime_managed_values(
         if !is_decode {
             continue;
         }
+        let state_plan =
+            state_plan.get_or_init(|| onnx_genai_metadata::resolve_state_plan(workflow));
+        let runtime_cells: HashSet<&str> = state_plan
+            .cells()
+            .filter_map(|(_, cell)| {
+                cell.readers
+                    .iter()
+                    .any(|reader| {
+                        matches!(
+                            reader,
+                            onnx_genai_metadata::StateReader::ComponentPort { .. }
+                        )
+                    })
+                    .then_some(cell.source.binding.as_str())
+            })
+            .collect();
         for (port, value) in outputs {
             // State the runtime already manages (the KV service group) never
             // becomes an SSA value in the first place; only ordinary outputs
             // are at issue here.
-            if onnx_genai_metadata::resolve_state_plan(workflow)
-                .cells()
-                .any(|(_, cell)| {
-                    cell.source.binding == *value
-                        && cell.readers.iter().any(|reader| {
-                            matches!(
-                                reader,
-                                onnx_genai_metadata::StateReader::ComponentPort { .. }
-                            )
-                        })
-                })
-            {
+            if runtime_cells.contains(value.as_str()) {
                 continue;
             }
             let _ = port;

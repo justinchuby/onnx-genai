@@ -1885,6 +1885,7 @@ pub(super) fn target_io(sequence_source: SequenceInputKind) -> DecoderAbi {
         attention_mask_input: Some("attention_mask".into()),
         position_ids_input: None,
         logits_indices_input: None,
+        valid_tokens_input: None,
         logits_output: Some("logits".into()),
         hidden_output: None,
         kv_inputs: Some(vec!["cache_key".into()]),
@@ -1911,6 +1912,7 @@ pub(super) fn tiny_decoder_io() -> DecoderAbi {
         attention_mask_input: Some("attention_mask".into()),
         position_ids_input: Some("position_ids".into()),
         logits_indices_input: None,
+        valid_tokens_input: None,
         logits_output: Some("logits".into()),
         hidden_output: None,
         kv_inputs: Some(vec![

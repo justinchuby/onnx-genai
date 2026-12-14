@@ -62,12 +62,14 @@ impl DecodeBackend for NativeDecodeSession {
             );
         }
         self.check_fixed_attention_context(past_len, token_ids.len())?;
-        let Some(chunk) = effective_prefill_chunk_size(
+        let Some(chunks) = prefill_chunk_plan(
             self.prefill_chunk_size,
             self.has_plugin_fused,
             self.has_sparse_indexed_attention,
+            self.supports_padded_prefill_buckets(),
             false,
             self.fixed_attention_context,
+            past_len,
             token_ids.len(),
         ) else {
             return self.decode_argmax_forward(token_ids, past_len);
@@ -76,9 +78,12 @@ impl DecodeBackend for NativeDecodeSession {
         // forwards exist to populate KV. They are still run through the same
         // entry point, so nothing about a chunk differs from a short prompt.
         let mut token = None;
-        for slice in token_ids.chunks(chunk) {
+        let mut offset = 0usize;
+        for chunk_len in chunks {
+            let slice = &token_ids[offset..offset + chunk_len];
             let past_len = self.current_len;
             token = self.decode_argmax_forward(slice, past_len)?;
+            offset += chunk_len;
         }
         Ok(token)
     }
@@ -188,6 +193,26 @@ impl NativeDecodeSession {
     /// Set from `model.runtime_configurable.chunked_prefill.chunk_size` at load,
     /// which is the same metadata the flat ORT pipeline reads. Zero and `None`
     /// both mean "one forward for the whole prompt".
+    pub(crate) fn has_plugin_fused(&self) -> bool {
+        self.has_plugin_fused
+    }
+
+    pub(crate) fn has_valid_tokens_input(&self) -> bool {
+        self.step_inputs
+            .iter()
+            .any(|binding| binding.source == NativeStepInputSource::ValidTokens)
+    }
+
+    /// Right-padded prefill buckets require `valid_tokens` (to freeze recurrent/conv/indexer
+    /// state at the real prefix) and `logits_indices` (to select row `valid_rows - 1` rather
+    /// than the padding tail); any declared conditioning outputs extract row `valid_rows - 1`.
+    pub(crate) fn supports_padded_prefill_buckets(&self) -> bool {
+        self.has_valid_tokens_input()
+            && self
+                .step_input_name(NativeStepInputSource::LogitsIndices)
+                .is_some()
+    }
+
     pub(crate) fn set_prefill_chunk_size(&mut self, chunk_size: Option<usize>) {
         self.prefill_chunk_size = chunk_size.and_then(NonZeroUsize::new);
         tracing::debug!(

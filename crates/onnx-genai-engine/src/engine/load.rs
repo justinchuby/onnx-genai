@@ -2189,7 +2189,8 @@ impl Engine {
         let effective_chunk = match metadata_chunk {
             Some(size) => Some(size),
             None if native_session.inference_session().device_id().device_type
-                == onnx_runtime_ir::DeviceType::Cpu =>
+                == onnx_runtime_ir::DeviceType::Cpu
+                && !native_session.has_plugin_fused() =>
             {
                 match std::env::var("ONNX_GENAI_CPU_PREFILL_CHUNK_SIZE") {
                     Ok(raw) => raw.trim().parse::<usize>().ok().filter(|&n| n > 0),

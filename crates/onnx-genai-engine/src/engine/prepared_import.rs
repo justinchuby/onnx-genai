@@ -838,14 +838,22 @@ impl PreparedImport {
         let sparse_override = std::env::var_os("ONNX_GENAI_FIXED_SPARSE_QSA");
         let fixed_sparse_qsa =
             fixed_qsa && prefer_fixed_sparse_qsa(profile_context, sparse_override.as_deref());
+        let valid_tokens = (logits_indices.is_some()
+            && module.supports_valid_tokens_for_qsa(
+                fixed_qsa,
+                fixed_sparse_qsa,
+                options.max_inline_bytes,
+            ))
+        .then_some("valid_tokens");
         let mut product = module
-            .build_with_qsa_profiles(
+            .build_with_qsa_profiles_and_valid_tokens(
                 sequence_source,
                 onnx_genai_mobius::builder::Limits {
                     max_nodes: options.max_nodes,
                     max_inline_bytes: options.max_inline_bytes,
                 },
                 logits_indices,
+                valid_tokens,
                 fixed_qsa,
                 fixed_sparse_qsa,
             )
