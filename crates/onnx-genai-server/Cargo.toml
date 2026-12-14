@@ -14,8 +14,6 @@ workflow-test-support = ["onnx-genai-engine/workflow-test-support"]
 default = ["metrics", "cuda-13000", "native-backend"]
 # Exposes the allocation-free atomic registry at GET /metrics in Prometheus format.
 metrics = []
-# Enables profiling integration hooks. Perfetto and OTLP exporters remain deferred.
-profiling = []
 # Our hand-written CUDA EP plus everything `ort-cuda` provides, and the native
 # backend needed to reach it. Requires a CUDA host to build (e.g. H200).
 native-cuda = [

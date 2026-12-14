@@ -521,7 +521,7 @@ impl Executor {
         self.workspace_collection_memo = None;
         self.workspace_refresh.invalidate();
         self.capacity_pinned_kv_symbols = pinned;
-        if std::env::var("ONNX_GENAI_LOG_GROWING_SYMBOLS").is_ok() {
+        if onnx_genai_runtime_config::runtime_config().log_growing_symbols {
             eprintln!(
                 "[onnx-genai-capture] pinned {} fixed-capacity KV seq / freeze-safe mask symbol(s): {:?}; \
                  disqualifying set now {} symbol(s)",
