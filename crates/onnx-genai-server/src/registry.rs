@@ -12,7 +12,9 @@ use std::{
 
 use anyhow::Context;
 use onnx_genai_engine::FimConfig;
-use onnx_genai_engine::{GenerateOptions, GeneratePrompt, GenerateRequest};
+use onnx_genai_engine::{
+    GenerateOptions, GeneratePrompt, GenerateRequest, multimodal::MultimodalSpecs,
+};
 use onnx_genai_metadata::GenerationDefaults;
 use onnx_genai_model_io::{ChatTemplate, Tokenizer};
 
@@ -20,7 +22,6 @@ use crate::{
     driver::EngineDriver,
     image_generation::ImagePipelineSpec,
     models_config::ModelSpec,
-    multimodal::MultimodalSpecs,
     state::{ServerConfig, ServerMemoryAuthorities, build_handle_with_authorities},
     tool_protocol::ToolProtocol,
 };

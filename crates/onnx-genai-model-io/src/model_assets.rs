@@ -28,6 +28,66 @@ pub struct ModelPackageMetadata {
     pub metadata_path: Option<PathBuf>,
 }
 
+/// A validated model directory discovered under a parent models directory.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DiscoveredModelDirectory {
+    pub id: String,
+    pub path: PathBuf,
+}
+
+/// Scan `dir` for immediate subdirectories that pass [`ModelDirectory::load`].
+///
+/// Using the actual loader avoids drift between directory discovery and model
+/// loading. When no subdirectories validate, the returned error lists every
+/// candidate's loader rejection reason so operators can fix near-misses.
+pub fn discover_model_directories(dir: &Path) -> Result<Vec<DiscoveredModelDirectory>> {
+    let mut found = Vec::new();
+    let mut rejected: Vec<String> = Vec::new();
+    let entries = std::fs::read_dir(dir).map_err(|source| ModelIoError::Context {
+        operation: format!("failed to read models directory '{}'", dir.display()),
+        source: Box::new(ModelIoError::Io(source)),
+    })?;
+    for entry in entries {
+        let entry = entry.map_err(|source| ModelIoError::Context {
+            operation: format!("directory entry error in '{}'", dir.display()),
+            source: Box::new(ModelIoError::Io(source)),
+        })?;
+        let path = entry.path();
+        if !path.is_dir() {
+            continue;
+        }
+        if let Err(why) = ModelDirectory::load(&path) {
+            rejected.push(format!("  {}: {}", path.display(), why));
+            continue;
+        }
+        let id = path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or_default()
+            .to_string();
+        if id.is_empty() {
+            continue;
+        }
+        found.push(DiscoveredModelDirectory { id, path });
+    }
+    found.sort_by(|a, b| a.id.cmp(&b.id));
+    if found.is_empty() {
+        rejected.sort();
+        if rejected.is_empty() {
+            return Err(ModelIoError::InvalidArgument(format!(
+                "no model directories found in '{}': no subdirectories were present",
+                dir.display(),
+            )));
+        }
+        return Err(ModelIoError::InvalidArgument(format!(
+            "no model directories found in '{}'. Each candidate was rejected by the model loader:\n{}",
+            dir.display(),
+            rejected.join("\n")
+        )));
+    }
+    Ok(found)
+}
+
 /// Resolved files needed to load a single ONNX text-generation model.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ModelDirectory {

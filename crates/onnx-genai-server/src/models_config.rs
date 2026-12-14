@@ -176,62 +176,17 @@ impl ModelsConfig {
 ///
 /// Returns an error if `dir` is not readable or no model directories are found.
 pub fn from_models_dir(dir: &Path) -> anyhow::Result<Vec<ModelSpec>> {
-    let mut specs = Vec::new();
-    let mut rejected: Vec<String> = Vec::new();
-    let entries = std::fs::read_dir(dir).map_err(|e| {
-        anyhow::anyhow!("failed to read models directory '{}': {}", dir.display(), e)
-    })?;
-    for entry in entries {
-        let entry = entry
-            .map_err(|e| anyhow::anyhow!("directory entry error in '{}': {}", dir.display(), e))?;
-        let path = entry.path();
-        if !path.is_dir() {
-            continue;
-        }
-        // Ask the loader. Not a cheap lookalike of it.
-        if let Err(why) = onnx_genai_model_io::ModelDirectory::load(&path) {
-            // A skipped directory used to vanish without a word, so a model
-            // that was ALMOST right -- one missing file, one misnamed weight --
-            // was indistinguishable from a directory nobody intended to serve.
-            // Keep the loader's reason and show it if the scan finds nothing:
-            // the near-misses are the only entries a user can act on.
-            rejected.push(format!("  {}: {}", path.display(), why));
-            continue;
-        }
-        let id = path
-            .file_name()
-            .and_then(|n| n.to_str())
-            .unwrap_or_default()
-            .to_string();
-        if id.is_empty() {
-            continue;
-        }
-        specs.push(ModelSpec {
+    Ok(onnx_genai_model_io::discover_model_directories(dir)?
+        .into_iter()
+        .map(|entry| ModelSpec {
             preset: None,
             package_variant: None,
-            id,
-            path: path.into(),
+            id: entry.id,
+            path: entry.path.into(),
             eager: true,
             warmup: false,
-        });
-    }
-    specs.sort_by(|a, b| a.id.cmp(&b.id));
-    if specs.is_empty() {
-        rejected.sort();
-        if rejected.is_empty() {
-            anyhow::bail!(
-                "no model directories found in '{}': no subdirectories were present",
-                dir.display(),
-            );
-        } else {
-            anyhow::bail!(
-                "no model directories found in '{}'. Each candidate was rejected by the model loader:\n{}",
-                dir.display(),
-                rejected.join("\n")
-            );
-        }
-    }
-    Ok(specs)
+        })
+        .collect())
 }
 
 #[cfg(test)]

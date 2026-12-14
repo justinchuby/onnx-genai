@@ -40,6 +40,7 @@ pub(crate) mod kv_bridge;
 pub(crate) mod kv_sizing;
 pub mod logits;
 pub mod logits_batch;
+pub mod multimodal;
 pub mod processor_memory;
 pub mod processor_workspace;
 pub mod reasoning_spans;
