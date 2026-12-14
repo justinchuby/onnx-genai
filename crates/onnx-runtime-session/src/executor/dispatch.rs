@@ -877,9 +877,11 @@ impl Executor {
             step_workspace_upgrades: &mut self.step_workspace_upgrades,
         };
 
-        // Build the (possibly strided) input views once; they feed both the
-        // view-output probe and, on the compute path, the kernel itself.
-        let mut views: SmallVec<[TensorView; 16]> = SmallVec::new();
+        // Build the (possibly strided) input views once into the executor's
+        // reused view buffer; they feed both the view-output probe and, on the
+        // compute path, the kernel itself without per-step SmallVec reallocs.
+        let mut views: Vec<TensorView<'_>> = self.scratch_input_views.take_for();
+        views.reserve(in_infos.len());
         for info in in_infos {
             if !info.present {
                 views.push(TensorView::absent(info.dtype));
@@ -1004,14 +1006,14 @@ impl Executor {
                     ep.name(), node_id.0, node.op_type,
                 )).into());
             }
-            drop(views);
+            self.scratch_input_views.park(views);
             let (materialized, _) = materialize_strided_inputs(
                 kernel,
-                &in_infos,
+                in_infos,
                 node,
                 std::mem::take(&mut self.scratch_materialized_inputs),
             )?;
-            let views = kernel_input_views(kernel, &in_infos, &materialized, node, external)?;
+            let views = kernel_input_views(kernel, in_infos, &materialized, node, external)?;
             let requested = node.outputs.iter().map(Option::is_some).collect::<Vec<_>>();
             let declared = node
                 .outputs
@@ -1211,7 +1213,7 @@ impl Executor {
                     node.op_type
                 )));
             }
-            drop(views);
+            self.scratch_input_views.park(views);
             ctx.install_view_outputs(node, inputs, outputs, output_dtypes, resolved, specs)?;
             self.scratch_input_infos = in_infos_all;
             self.scratch_output_shapes = output_shapes;
@@ -1267,13 +1269,13 @@ impl Executor {
         // temps. Temps must outlive the views that borrow them.
         let materialized_scratch = std::mem::take(&mut self.scratch_materialized_inputs);
         let (mat, any_materialized) =
-            materialize_strided_inputs(kernel, &in_infos, node, materialized_scratch)?;
+            materialize_strided_inputs(kernel, in_infos, node, materialized_scratch)?;
 
         // Only rebuild input views when a strided input was materialized; in
         // the common contiguous case `views` already carries the exact views
         // (including `constant_input_override`).
         let rebuilt_views = if any_materialized {
-            Some(kernel_input_views(kernel, &in_infos, &mat, node, external)?)
+            Some(kernel_input_views(kernel, in_infos, &mat, node, external)?)
         } else {
             None
         };
@@ -1299,13 +1301,15 @@ impl Executor {
                 refill_contiguous_strides_inline(strides, shape)?;
             }
         }
-        let mut outs = build_output_bindings(
+        let output_views_scratch = self.scratch_output_views.take_for();
+        let mut outs = build_output_bindings_into(
             ctx.buffers,
             outputs,
             &output_shapes,
             &out_strides,
             output_dtypes,
             external,
+            output_views_scratch,
         )?;
 
         ctx.execute_kernel(
@@ -1320,9 +1324,9 @@ impl Executor {
             active_views,
             &mut outs,
         )?;
-        drop(outs);
+        self.scratch_output_views.park(outs);
         drop(rebuilt_views);
-        drop(views);
+        self.scratch_input_views.park(views);
         self.scratch_input_infos = in_infos_all;
         self.scratch_output_shapes = output_shapes;
         self.scratch_output_strides = out_strides;
@@ -2139,6 +2143,7 @@ impl Executor {
 /// execution, including errors and unwinding. External backing stays with
 /// the caller. The returned views borrow shape/stride storage; SSA and the
 /// checked in-place capability establish safe input/output aliasing.
+#[cfg(test)]
 fn build_output_bindings<'o>(
     buffers: &mut FastMap<ValueId, DeviceBuffer>,
     outputs: &[ValueId],
@@ -2146,8 +2151,29 @@ fn build_output_bindings<'o>(
     out_strides: &'o [SmallVec<[i64; 6]>],
     output_dtypes: &[DataType],
     external: &ExternalBindings<'_>,
-) -> Result<SmallVec<[TensorMut<'o>; 8]>> {
-    let mut outs = SmallVec::new();
+) -> Result<Vec<TensorMut<'o>>> {
+    build_output_bindings_into(
+        buffers,
+        outputs,
+        output_shapes,
+        out_strides,
+        output_dtypes,
+        external,
+        Vec::new(),
+    )
+}
+
+fn build_output_bindings_into<'o>(
+    buffers: &mut FastMap<ValueId, DeviceBuffer>,
+    outputs: &[ValueId],
+    output_shapes: &'o [Vec<usize>],
+    out_strides: &'o [SmallVec<[i64; 6]>],
+    output_dtypes: &[DataType],
+    external: &ExternalBindings<'_>,
+    mut outs: Vec<TensorMut<'o>>,
+) -> Result<Vec<TensorMut<'o>>> {
+    outs.clear();
+    outs.reserve(outputs.len());
     let has_ext_outputs = !external.outputs.is_empty();
     let has_compact_tail = !external.compact_tail_full_shapes.is_empty();
     for (index, &vid) in outputs.iter().enumerate() {
@@ -2199,7 +2225,7 @@ fn kernel_input_views<'a>(
     node: &Node,
     external: &'a ExternalBindings<'a>,
 ) -> Result<SmallVec<[TensorView<'a>; 16]>> {
-    let mut views: SmallVec<[TensorView; 16]> = SmallVec::new();
+    let mut views: SmallVec<[TensorView; 16]> = SmallVec::with_capacity(in_infos.len());
     for (i, info) in in_infos.iter().enumerate() {
         if !info.present {
             views.push(TensorView::absent(info.dtype));
@@ -3109,6 +3135,50 @@ mod output_binding_tests {
                 ep.deallocate(buffer).unwrap();
             }
         }
+    }
+
+    #[test]
+    fn parked_view_vec_reuses_capacity_across_lifetimes() {
+        let mut parked_in: ParkedViewVec<TensorView<'static>> = ParkedViewVec::default();
+        let data = [1.0f32, 2.0, 3.0, 4.0];
+        let shape = [4usize];
+        let strides = [1i64];
+        let mut views: Vec<TensorView<'_>> = parked_in.take_for();
+        views.reserve(64);
+        let original_cap = views.capacity();
+        let original_ptr = views.as_ptr() as usize;
+        views.push(TensorView::new(
+            DevicePtr(data.as_ptr().cast()),
+            DataType::Float32,
+            &shape,
+            &strides,
+            onnx_runtime_ir::DeviceId::cpu(),
+        ));
+        parked_in.park(views);
+        assert_eq!(parked_in.capacity(), original_cap);
+        let reused: Vec<TensorView<'_>> = parked_in.take_for();
+        assert!(reused.is_empty());
+        assert_eq!(reused.capacity(), original_cap);
+        assert_eq!(reused.as_ptr() as usize, original_ptr);
+
+        let mut parked_out: ParkedViewVec<TensorMut<'static>> = ParkedViewVec::default();
+        let mut out_data = [0.0f32; 4];
+        let mut outs: Vec<TensorMut<'_>> = parked_out.take_for();
+        outs.reserve(64);
+        let out_cap = outs.capacity();
+        let out_ptr = outs.as_ptr() as usize;
+        outs.push(TensorMut::new(
+            DevicePtrMut(out_data.as_mut_ptr().cast()),
+            DataType::Float32,
+            &shape,
+            &strides,
+            onnx_runtime_ir::DeviceId::cpu(),
+        ));
+        parked_out.park(outs);
+        let reused_out: Vec<TensorMut<'_>> = parked_out.take_for();
+        assert!(reused_out.is_empty());
+        assert_eq!(reused_out.capacity(), out_cap);
+        assert_eq!(reused_out.as_ptr() as usize, out_ptr);
     }
 }
 

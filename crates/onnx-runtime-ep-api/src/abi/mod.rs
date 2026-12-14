@@ -1045,14 +1045,16 @@ impl PluginExecutionPlan {
                 path: library_path.to_path_buf(),
                 reason,
             })?;
-            let bindings = if library.execution == PluginExecution::Host
-                && requirement == PluginClaimRequirement::CompleteTensorBody
-            {
-                let (compiled, bindings) = subgraph.bind_complete_claim(graph, claim)?;
-                compile_claim = compiled;
-                bindings
+            let bindings = if library.execution == PluginExecution::Host {
+                if requirement == PluginClaimRequirement::CompleteTensorBody {
+                    let (compiled, bindings) = subgraph.bind_complete_claim(graph, claim)?;
+                    compile_claim = compiled;
+                    host::CompiledInputBindings::compact(bindings)
+                } else {
+                    subgraph.bind_host_fixed_inputs(graph, claim)?
+                }
             } else {
-                Vec::new()
+                host::CompiledInputBindings::default()
             };
             input_bindings.push(bindings);
             subgraphs.push(subgraph);
@@ -1134,6 +1136,7 @@ impl PluginExecutionPlan {
                 resource_domain: host.resource_domain.clone(),
                 scratch_peak: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
                 input_bindings: std::mem::take(&mut input_bindings[index]),
+                context_scratch: Mutex::new(Vec::new()),
                 info,
                 semantic_state,
                 create_state,

@@ -1,6 +1,13 @@
 use super::platform::{resolve_cpu_fallback, validate_cpu_fallback};
 use super::*;
 
+struct NameIndexes {
+    input_index: HashMap<String, ValueId>,
+    output_index: HashMap<String, ValueId>,
+    required_inputs: Vec<ValueId>,
+    name_index: HashMap<String, ValueId>,
+}
+
 pub(crate) fn prepare_execution(graph: &mut Graph) -> Result<()> {
     ensure_execution_supported(graph)?;
     onnx_runtime_loader::prepare_graph_for_execution(graph)?;
@@ -1864,7 +1871,12 @@ impl Executor {
         )?;
 
         // 4) name → value id and the set of caller-required inputs.
-        let (input_index, required_inputs, name_index) = Self::build_name_indexes(&graph);
+        let NameIndexes {
+            input_index,
+            output_index,
+            required_inputs,
+            name_index,
+        } = Self::build_name_indexes(&graph);
         let supplied_host_inputs =
             super::input_presence::SuppliedHostInputs::with_capacity(required_inputs.len());
         let overridable_inputs: super::initializer_defaults::OverridableInputs =
@@ -1960,6 +1972,7 @@ impl Executor {
             }),
             plan,
             input_index,
+            output_index,
             supplied_host_inputs,
             required_inputs,
             overridable_inputs,
@@ -1991,6 +2004,8 @@ impl Executor {
             trace: TraceContext::noop(),
             scratch_input_shapes: Vec::new(),
             scratch_input_infos: Vec::new(),
+            scratch_input_views: ParkedViewVec::default(),
+            scratch_output_views: ParkedViewVec::default(),
             scratch_output_shapes: Vec::new(),
             scratch_output_strides: Vec::new(),
             scratch_materialized_inputs: Vec::new(),
@@ -2819,13 +2834,7 @@ impl Executor {
     /// caller-required inputs (graph inputs that are not pre-filled
     /// initializers), plus the full name → value id map over every named value
     /// (used to resolve a nested subgraph's outer-scope captures by name).
-    fn build_name_indexes(
-        graph: &Graph,
-    ) -> (
-        HashMap<String, ValueId>,
-        Vec<ValueId>,
-        HashMap<String, ValueId>,
-    ) {
+    fn build_name_indexes(graph: &Graph) -> NameIndexes {
         let mut input_index = HashMap::new();
         let mut required_inputs = Vec::new();
         for &vid in &graph.inputs {
@@ -2840,6 +2849,13 @@ impl Executor {
             }
         }
 
+        let mut output_index = HashMap::with_capacity(graph.outputs.len());
+        for &vid in &graph.outputs {
+            if let Some(name) = &graph.value(vid).name {
+                output_index.entry(name.clone()).or_insert(vid);
+            }
+        }
+
         let mut name_index = HashMap::new();
         for (vid, value) in graph.values.iter() {
             if let Some(name) = &value.name {
@@ -2847,7 +2863,12 @@ impl Executor {
             }
         }
 
-        (input_index, required_inputs, name_index)
+        NameIndexes {
+            input_index,
+            output_index,
+            required_inputs,
+            name_index,
+        }
     }
 
     /// Allocate `vid`'s buffer for `dims`, or reuse the existing allocation when

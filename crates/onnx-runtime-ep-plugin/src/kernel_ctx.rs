@@ -143,6 +143,7 @@ fn present_tensor_data(
 /// Owned input tensor data extracted from an `OrtKernelContext`.
 ///
 /// Holds the shape/strides vectors so that `TensorView` references remain valid.
+#[derive(Clone)]
 pub(crate) struct OwnedInput {
     pub data_ptr: *const c_void,
     pub dtype: DataType,
@@ -150,6 +151,22 @@ pub(crate) struct OwnedInput {
     pub strides: DimVec<i64>,
     pub device: DeviceId,
 }
+
+/// Session-constant input metadata cached per `ComputeState` ONLY when the
+/// host explicitly certifies (`context_input_is_fixed == 1`) that the slot is
+/// backed by a host-owned immutable fixed initializer (`ComputeInputBinding::Fixed`)
+/// whose `OrtValue*`, data pointer, shape, dtype, residency, and `ExternalMmap`
+/// provenance cannot change across `Compute` calls.
+#[derive(Clone)]
+pub(crate) struct CachedConstantInput {
+    pub ort_value: usize,
+    pub input: OwnedInput,
+}
+
+// SAFETY: `CachedConstantInput` is only populated for host-certified immutable
+// fixed initializers (`context_input_is_fixed == 1`) and is only reused after
+// `KernelContext_GetInput` returns the exact same live `OrtValue*` pointer.
+unsafe impl Send for CachedConstantInput {}
 
 impl OwnedInput {
     /// Create a `TensorView` borrowing from this owned input.
@@ -283,10 +300,31 @@ impl OwnedOutput {
 /// # Safety
 ///
 /// `api` must be valid. `ctx` must be a valid `OrtKernelContext*`.
+#[cfg_attr(not(test), allow(dead_code))]
 pub(crate) unsafe fn read_inputs_into(
     api: &ort::OrtApi,
     ctx: *mut ort::OrtKernelContext,
     inputs: &mut Vec<OwnedInput>,
+) -> Result<(), String> {
+    let mut empty_cache = Vec::new();
+    unsafe { read_inputs_into_with_cache(api, ctx, inputs, &[], None, &mut empty_cache) }
+}
+
+/// Read all inputs from an `OrtKernelContext`, reusing validated metadata ONLY
+/// for compile-time constant initializer slots that the host explicitly
+/// certifies as fixed (`ComputeInputSources::is_fixed_input`) and whose live
+/// `OrtValue*` pointer matches.
+///
+/// # Safety
+///
+/// `api` must be valid. `ctx` must be a valid `OrtKernelContext*`.
+pub(crate) unsafe fn read_inputs_into_with_cache(
+    api: &ort::OrtApi,
+    ctx: *mut ort::OrtKernelContext,
+    inputs: &mut Vec<OwnedInput>,
+    constant_slots: &[bool],
+    sources: Option<onnx_runtime_ep_api::abi::resources::ComputeInputSources<'_>>,
+    cache: &mut Vec<Option<CachedConstantInput>>,
 ) -> Result<(), String> {
     let _probe = crate::dispatch_probe::Phase::MetadataQuery.enter();
     let get_input_count = api
@@ -343,6 +381,12 @@ pub(crate) unsafe fn read_inputs_into(
         "read_inputs_into was handed a dirty buffer"
     );
     inputs.reserve(input_count);
+    let fixed_sources = sources.filter(|s| s.supports_fixed_input_query());
+    let cache_enabled = !constant_slots.is_empty() && fixed_sources.is_some();
+    if cache_enabled && cache.len() != input_count {
+        cache.clear();
+        cache.resize(input_count, None);
+    }
     let mut cached_mem_info: *const ort::OrtMemoryInfo = std::ptr::null();
     let mut cached_device = DeviceId::cpu();
     for i in 0..input_count {
@@ -352,7 +396,11 @@ pub(crate) unsafe fn read_inputs_into(
         if !status.is_null() {
             return Err(format!("KernelContext_GetInput({i}) failed"));
         }
+        let is_const = cache_enabled && constant_slots.get(i).copied().unwrap_or(false);
         if value.is_null() {
+            if is_const && let Some(slot) = cache.get_mut(i) {
+                *slot = None;
+            }
             // Optional input not present — push absent placeholder.
             inputs.push(OwnedInput {
                 data_ptr: std::ptr::null(),
@@ -361,6 +409,14 @@ pub(crate) unsafe fn read_inputs_into(
                 strides: DimVec::new(),
                 device: DeviceId::cpu(),
             });
+            continue;
+        }
+        let value_addr = value as usize;
+        if is_const
+            && let Some(Some(cached)) = cache.get(i)
+            && cached.ort_value == value_addr
+        {
+            inputs.push(cached.input.clone());
             continue;
         }
 
@@ -481,13 +537,27 @@ pub(crate) unsafe fn read_inputs_into(
             resolved
         };
 
-        inputs.push(OwnedInput {
+        let owned = OwnedInput {
             data_ptr: data,
             dtype,
             shape,
             strides,
             device,
-        });
+        };
+        if is_const
+            && let Some(sources) = fixed_sources
+            && let Some(slot) = cache.get_mut(i)
+        {
+            if sources.is_fixed_input(i).map_err(|e| e.to_string())? {
+                *slot = Some(CachedConstantInput {
+                    ort_value: value_addr,
+                    input: owned.clone(),
+                });
+            } else {
+                *slot = None;
+            }
+        }
+        inputs.push(owned);
     }
 
     Ok(())
@@ -2366,5 +2436,397 @@ mod dispatch_cost {
         assert_eq!(a[0].strides, b[0].strides);
         assert_eq!(a[0].dtype, b[0].dtype);
         assert_eq!(a[0].data_ptr, b[0].data_ptr);
+    }
+}
+
+#[cfg(test)]
+mod constant_input_cache_tests {
+    use super::*;
+    use onnx_runtime_ep_api::abi::resources::{
+        ComputeInputSources, NxrtResourceApi, RESOURCE_API_VERSION,
+    };
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    struct MockVal {
+        dims: [i64; 2],
+        data: [f32; 4],
+        queries: AtomicUsize,
+    }
+    struct MockCtx {
+        vals: [*const MockVal; 2],
+        fixed: [bool; 2],
+    }
+
+    static MEM_INFO_TAG: u8 = 0;
+
+    unsafe extern "C" fn stub_graph_domain(
+        _: *const ort::OrtGraph,
+        _: *mut *const onnx_runtime_ep_api::abi::resources::NxrtDomain,
+    ) -> ort::OrtStatusPtr {
+        std::ptr::null_mut()
+    }
+    unsafe extern "C" fn stub_retain_domain(
+        _: *const onnx_runtime_ep_api::abi::resources::NxrtDomain,
+        _: *mut *mut onnx_runtime_ep_api::abi::resources::NxrtOwnedDomain,
+    ) -> ort::OrtStatusPtr {
+        std::ptr::null_mut()
+    }
+    unsafe extern "C" fn stub_owned_domain_view(
+        _: *const onnx_runtime_ep_api::abi::resources::NxrtOwnedDomain,
+        _: *mut *const onnx_runtime_ep_api::abi::resources::NxrtDomain,
+    ) -> ort::OrtStatusPtr {
+        std::ptr::null_mut()
+    }
+    unsafe extern "C" fn stub_same_domain(
+        _: *const onnx_runtime_ep_api::abi::resources::NxrtDomain,
+        _: *const onnx_runtime_ep_api::abi::resources::NxrtDomain,
+        _: *mut u32,
+    ) -> ort::OrtStatusPtr {
+        std::ptr::null_mut()
+    }
+    unsafe extern "C" fn stub_release_domain(
+        _: *mut onnx_runtime_ep_api::abi::resources::NxrtOwnedDomain,
+    ) -> ort::OrtStatusPtr {
+        std::ptr::null_mut()
+    }
+    unsafe extern "C" fn stub_context_scope(
+        _: *const ort::OrtKernelContext,
+        _: *const onnx_runtime_ep_api::abi::resources::NxrtResourceSlot,
+        _: *mut *const onnx_runtime_ep_api::abi::resources::NxrtScope,
+    ) -> ort::OrtStatusPtr {
+        std::ptr::null_mut()
+    }
+    unsafe extern "C" fn stub_retain_scope(
+        _: *const ort::OrtKernelContext,
+        _: *const onnx_runtime_ep_api::abi::resources::NxrtScope,
+        _: *mut *mut onnx_runtime_ep_api::abi::resources::NxrtOwnedScope,
+    ) -> ort::OrtStatusPtr {
+        std::ptr::null_mut()
+    }
+    unsafe extern "C" fn stub_owned_scope_view(
+        _: *const onnx_runtime_ep_api::abi::resources::NxrtOwnedScope,
+        _: *mut *const onnx_runtime_ep_api::abi::resources::NxrtScope,
+    ) -> ort::OrtStatusPtr {
+        std::ptr::null_mut()
+    }
+    unsafe extern "C" fn stub_scope_info(
+        _: *const onnx_runtime_ep_api::abi::resources::NxrtScope,
+        _: *mut onnx_runtime_ep_api::abi::resources::NxrtScopeInfo,
+    ) -> ort::OrtStatusPtr {
+        std::ptr::null_mut()
+    }
+    unsafe extern "C" fn stub_release_scope(
+        _: *mut onnx_runtime_ep_api::abi::resources::NxrtOwnedScope,
+    ) -> ort::OrtStatusPtr {
+        std::ptr::null_mut()
+    }
+    unsafe extern "C" fn stub_has_resources(
+        _: *const ort::OrtKernelContext,
+        out: *mut u32,
+    ) -> ort::OrtStatusPtr {
+        unsafe { *out = 0 };
+        std::ptr::null_mut()
+    }
+    unsafe extern "C" fn stub_source_info(
+        _: *const ort::OrtKernelContext,
+        _: usize,
+        _: *mut onnx_runtime_ep_api::abi::resources::NxrtSourceInfo,
+    ) -> ort::OrtStatusPtr {
+        std::ptr::null_mut()
+    }
+    unsafe extern "C" fn stub_retain_source(
+        _: *const ort::OrtKernelContext,
+        _: usize,
+        _: *mut *mut onnx_runtime_ep_api::abi::resources::NxrtOwnedSource,
+    ) -> ort::OrtStatusPtr {
+        std::ptr::null_mut()
+    }
+    unsafe extern "C" fn stub_owned_source_info(
+        _: *const onnx_runtime_ep_api::abi::resources::NxrtOwnedSource,
+        _: *mut onnx_runtime_ep_api::abi::resources::NxrtSourceInfo,
+    ) -> ort::OrtStatusPtr {
+        std::ptr::null_mut()
+    }
+    unsafe extern "C" fn stub_release_source(
+        _: *mut onnx_runtime_ep_api::abi::resources::NxrtOwnedSource,
+    ) -> ort::OrtStatusPtr {
+        std::ptr::null_mut()
+    }
+    unsafe extern "C" fn mock_is_fixed(
+        ctx: *const ort::OrtKernelContext,
+        slot: usize,
+        out: *mut u32,
+    ) -> ort::OrtStatusPtr {
+        let ctx = unsafe { &*ctx.cast::<MockCtx>() };
+        unsafe { *out = u32::from(ctx.fixed[slot]) };
+        std::ptr::null_mut()
+    }
+
+    static MOCK_RESOURCE_API: NxrtResourceApi = NxrtResourceApi {
+        struct_size: std::mem::size_of::<NxrtResourceApi>() as u32,
+        version: RESOURCE_API_VERSION,
+        graph_domain: stub_graph_domain,
+        retain_domain: stub_retain_domain,
+        owned_domain_view: stub_owned_domain_view,
+        same_domain: stub_same_domain,
+        release_domain: stub_release_domain,
+        context_scope: stub_context_scope,
+        retain_scope: stub_retain_scope,
+        owned_scope_view: stub_owned_scope_view,
+        scope_info: stub_scope_info,
+        release_scope: stub_release_scope,
+        context_has_resources: stub_has_resources,
+        context_input_source_info: stub_source_info,
+        retain_context_input_source: stub_retain_source,
+        owned_source_info: stub_owned_source_info,
+        release_source: stub_release_source,
+        context_input_is_fixed: mock_is_fixed,
+    };
+
+    unsafe extern "C" fn mock_get_ep_api(
+        _: *const std::ffi::c_char,
+        _: u32,
+        out: *mut *const std::ffi::c_void,
+    ) -> ort::OrtStatusPtr {
+        unsafe { *out = (&MOCK_RESOURCE_API as *const NxrtResourceApi).cast() };
+        std::ptr::null_mut()
+    }
+    unsafe extern "C" fn mock_release_status(_: ort::OrtStatusPtr) {}
+
+    fn mock_ort_api() -> ort::OrtApi {
+        unsafe extern "C" fn count_fn(
+            _c: *const ort::OrtKernelContext,
+            out: *mut usize,
+        ) -> ort::OrtStatusPtr {
+            unsafe { *out = 2 };
+            std::ptr::null_mut()
+        }
+        unsafe extern "C" fn get_in(
+            c: *const ort::OrtKernelContext,
+            i: usize,
+            out: *mut *const ort::OrtValue,
+        ) -> ort::OrtStatusPtr {
+            let ctx = unsafe { &*c.cast::<MockCtx>() };
+            unsafe { *out = ctx.vals[i].cast::<ort::OrtValue>() };
+            std::ptr::null_mut()
+        }
+        unsafe extern "C" fn get_ref(
+            v: *const ort::OrtValue,
+            elem_type: *mut ort::ONNXTensorElementDataType,
+            dims: *mut *const i64,
+            ndim: *mut usize,
+        ) -> ort::OrtStatusPtr {
+            let mv = unsafe { &*v.cast::<MockVal>() };
+            mv.queries.fetch_add(1, Ordering::Relaxed);
+            unsafe {
+                *elem_type = 1;
+                *dims = mv.dims.as_ptr();
+                *ndim = mv.dims.len();
+            }
+            std::ptr::null_mut()
+        }
+        unsafe extern "C" fn get_data(
+            v: *const ort::OrtValue,
+            out: *mut *const std::ffi::c_void,
+        ) -> ort::OrtStatusPtr {
+            let mv = unsafe { &*v.cast::<MockVal>() };
+            mv.queries.fetch_add(1, Ordering::Relaxed);
+            unsafe { *out = mv.data.as_ptr().cast() };
+            std::ptr::null_mut()
+        }
+        unsafe extern "C" fn get_mem(
+            v: *const ort::OrtValue,
+            out: *mut *const ort::OrtMemoryInfo,
+        ) -> ort::OrtStatusPtr {
+            let mv = unsafe { &*v.cast::<MockVal>() };
+            mv.queries.fetch_add(1, Ordering::Relaxed);
+            unsafe { *out = (&MEM_INFO_TAG as *const u8).cast() };
+            std::ptr::null_mut()
+        }
+        unsafe extern "C" fn mem_device_type(
+            _m: *const ort::OrtMemoryInfo,
+            out: *mut ort::OrtMemoryInfoDeviceType,
+        ) {
+            unsafe { *out = ort::OrtMemoryInfoDeviceType_CPU };
+        }
+        unsafe extern "C" fn mem_name(
+            _m: *const ort::OrtMemoryInfo,
+            out: *mut *const std::ffi::c_char,
+        ) -> ort::OrtStatusPtr {
+            unsafe { *out = c"Cpu".as_ptr() };
+            std::ptr::null_mut()
+        }
+        unsafe extern "C" fn mem_id(
+            _m: *const ort::OrtMemoryInfo,
+            out: *mut i32,
+        ) -> ort::OrtStatusPtr {
+            unsafe { *out = 0 };
+            std::ptr::null_mut()
+        }
+
+        let mut api: ort::OrtApi = unsafe { std::mem::zeroed() };
+        api.KernelContext_GetInputCount = Some(count_fn);
+        api.KernelContext_GetInput = Some(get_in);
+        api.GetTensorElementTypeAndShapeDataReference = Some(get_ref);
+        api.GetTensorData = Some(get_data);
+        api.GetTensorMemoryInfo = Some(get_mem);
+        api.MemoryInfoGetDeviceType = Some(mem_device_type);
+        api.MemoryInfoGetName = Some(mem_name);
+        api.MemoryInfoGetId = Some(mem_id);
+        api.GetExecutionProviderApi = Some(mock_get_ep_api);
+        api.ReleaseStatus = Some(mock_release_status);
+        api
+    }
+
+    #[test]
+    fn constant_input_cache_reuses_metadata_and_invalidates_on_pointer_change() {
+        let api = mock_ort_api();
+        let const_a = MockVal {
+            dims: [2, 2],
+            data: [1.0, 2.0, 3.0, 4.0],
+            queries: AtomicUsize::new(0),
+        };
+        let const_b = MockVal {
+            dims: [1, 4],
+            data: [9.0, 8.0, 7.0, 6.0],
+            queries: AtomicUsize::new(0),
+        };
+        let dyn_val = MockVal {
+            dims: [4, 1],
+            data: [5.0, 6.0, 7.0, 8.0],
+            queries: AtomicUsize::new(0),
+        };
+        let mut ctx = MockCtx {
+            vals: [&const_a, &dyn_val],
+            fixed: [true, false],
+        };
+        let constant_slots = [true, false];
+        let mut cache = Vec::new();
+        let mut inputs = Vec::new();
+
+        // Call 1 (cold): queries shape+data+mem_info for both inputs (3 each).
+        unsafe {
+            let sources = ComputeInputSources::discover(&api, (&ctx as *const MockCtx).cast());
+            read_inputs_into_with_cache(
+                &api,
+                (&mut ctx as *mut MockCtx).cast(),
+                &mut inputs,
+                &constant_slots,
+                sources,
+                &mut cache,
+            )
+            .unwrap();
+        }
+        assert_eq!(const_a.queries.load(Ordering::Relaxed), 3);
+        assert_eq!(dyn_val.queries.load(Ordering::Relaxed), 3);
+        assert_eq!(inputs[0].shape.as_slice(), &[2, 2]);
+        assert_eq!(inputs[0].data_ptr, const_a.data.as_ptr().cast());
+
+        // Call 2 (warm hit on host-fixed slot 0): only dynamic slot 1 queries metadata.
+        inputs.clear();
+        const_a.queries.store(0, Ordering::Relaxed);
+        dyn_val.queries.store(0, Ordering::Relaxed);
+        unsafe {
+            let sources = ComputeInputSources::discover(&api, (&ctx as *const MockCtx).cast());
+            read_inputs_into_with_cache(
+                &api,
+                (&mut ctx as *mut MockCtx).cast(),
+                &mut inputs,
+                &constant_slots,
+                sources,
+                &mut cache,
+            )
+            .unwrap();
+        }
+        assert_eq!(
+            const_a.queries.load(Ordering::Relaxed),
+            0,
+            "host-fixed constant slot hit must skip GetTensorElementTypeAndShapeDataReference/GetTensorData/GetTensorMemoryInfo"
+        );
+        assert_eq!(dyn_val.queries.load(Ordering::Relaxed), 3);
+        assert_eq!(inputs[0].shape.as_slice(), &[2, 2]);
+        assert_eq!(inputs[0].data_ptr, const_a.data.as_ptr().cast());
+
+        // Call 3 (pointer change on slot 0): invalidates cache and re-reads const_b.
+        ctx.vals[0] = &const_b;
+        inputs.clear();
+        const_b.queries.store(0, Ordering::Relaxed);
+        dyn_val.queries.store(0, Ordering::Relaxed);
+        unsafe {
+            let sources = ComputeInputSources::discover(&api, (&ctx as *const MockCtx).cast());
+            read_inputs_into_with_cache(
+                &api,
+                (&mut ctx as *mut MockCtx).cast(),
+                &mut inputs,
+                &constant_slots,
+                sources,
+                &mut cache,
+            )
+            .unwrap();
+        }
+        assert_eq!(const_b.queries.load(Ordering::Relaxed), 3);
+        assert_eq!(dyn_val.queries.load(Ordering::Relaxed), 3);
+        assert_eq!(inputs[0].shape.as_slice(), &[1, 4]);
+        assert_eq!(inputs[0].data_ptr, const_b.data.as_ptr().cast());
+    }
+
+    #[test]
+    fn recycled_ort_value_address_on_unfixed_constant_slot_reads_fresh_backing() {
+        let api = mock_ort_api();
+        // Simulate a pooled OrtValue wrapper whose address stays identical
+        // across calls while its backing shape and payload change.
+        let mut recycled_wrapper = MockVal {
+            dims: [2, 2],
+            data: [1.0, 2.0, 3.0, 4.0],
+            queries: AtomicUsize::new(0),
+        };
+        let dyn_val = MockVal {
+            dims: [4, 1],
+            data: [5.0, 6.0, 7.0, 8.0],
+            queries: AtomicUsize::new(0),
+        };
+        let mut ctx = MockCtx {
+            vals: [&recycled_wrapper, &dyn_val],
+            fixed: [false, false],
+        };
+        let constant_slots = [true, false];
+        let mut cache = Vec::new();
+        let mut inputs = Vec::new();
+
+        unsafe {
+            let sources = ComputeInputSources::discover(&api, (&ctx as *const MockCtx).cast());
+            read_inputs_into_with_cache(
+                &api,
+                (&mut ctx as *mut MockCtx).cast(),
+                &mut inputs,
+                &constant_slots,
+                sources,
+                &mut cache,
+            )
+            .unwrap();
+        }
+        assert_eq!(inputs[0].shape.as_slice(), &[2, 2]);
+
+        // Mutate the wrapper in place (same OrtValue* address, new shape).
+        recycled_wrapper.dims = [1, 4];
+        ctx.vals[0] = &recycled_wrapper;
+        inputs.clear();
+        unsafe {
+            let sources = ComputeInputSources::discover(&api, (&ctx as *const MockCtx).cast());
+            read_inputs_into_with_cache(
+                &api,
+                (&mut ctx as *mut MockCtx).cast(),
+                &mut inputs,
+                &constant_slots,
+                sources,
+                &mut cache,
+            )
+            .unwrap();
+        }
+        assert_eq!(
+            inputs[0].shape.as_slice(),
+            &[1, 4],
+            "caller-bound constant slot must never reuse cached metadata across recycled OrtValue addresses"
+        );
     }
 }

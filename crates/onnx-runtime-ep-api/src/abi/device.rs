@@ -2040,7 +2040,8 @@ mod tests {
                 }),
                 resource_domain: None,
                 scratch_peak: Default::default(),
-                input_bindings: vec![],
+                input_bindings: super::super::host::CompiledInputBindings::default(),
+                context_scratch: Mutex::new(Vec::new()),
                 device_contract: Some(DeviceContract::Static(Partition {
                     staged_only: false,
                     inputs: vec![TensorSpec {

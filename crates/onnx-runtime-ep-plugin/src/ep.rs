@@ -1315,6 +1315,15 @@ fn ep_compile_inner(
                                 .and_then(|shape| onnx_runtime_ir::as_static_shape(shape))
                         })
                         .collect::<Option<Vec<_>>>();
+                    let constant_input_slots: Vec<bool> = source
+                        .inputs
+                        .iter()
+                        .map(|&id| {
+                            source.value(id).name.as_deref().is_some_and(|name| {
+                                reader.constant_initializer_names().contains(name)
+                            })
+                        })
+                        .collect();
                     let mut info =
                         exported.wrap_compiled_kernels(vec![crate::compute::CompiledKernelEntry {
                             kernel,
@@ -1332,6 +1341,7 @@ fn ep_compile_inner(
                             ),
                             input_slots: (0..source.inputs.len()).map(Some).collect(),
                         }]);
+                    info.set_constant_input_slots(constant_input_slots);
                     if let Some((ref copier, ref alloc_name, mem_dev_type, vendor_id)) =
                         device_staging
                     {
@@ -1726,6 +1736,18 @@ fn ep_compile_inner(
         } else {
             info.set_routing(routing);
         }
+        let constant_input_slots: Vec<bool> = ir_graph
+            .inputs
+            .iter()
+            .map(|&id| {
+                ir_graph
+                    .value(id)
+                    .name
+                    .as_deref()
+                    .is_some_and(|name| reader.constant_initializer_names().contains(name))
+            })
+            .collect();
+        info.set_constant_input_slots(constant_input_slots);
 
         let weights = match weight_plan {
             Some(plan) => plan.bind(&exported.ep),
