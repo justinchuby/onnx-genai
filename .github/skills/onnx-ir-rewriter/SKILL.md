@@ -47,8 +47,7 @@ Compile fixed declarative text once inside `std::sync::LazyLock` (use `Pattern::
 | --- | --- | --- |
 | `""` (default ONNX) | `Node::is_default_domain()` | Standard ONNX ops. |
 | `"pkg.nxrt._private"` | `onnx_runtime_ir::RUNTIME_DOMAIN` (`crates/onnx-runtime-ir/src/node.rs`) | Cross-EP internal ops shared by IR, optimizer, shape inference, or multiple EPs (`PackedMatMul`, `PackedGroupedMatMul`, `SampleLogits`, `RankHistogramLookup`). |
-| `"pkg.nxrt._private.drift"` | `drift::DRIFT_DOMAIN` (`crates/onnx-runtime-ep-drift-plugin/src/drift/mod.rs`) | Drift whole-graph private fused ops created and consumed only inside the Drift compiler (`IndexVisibility`, `StreamWriteback`, `StreamMix`, `StreamProjectionSlices`). Emit with `drift_node(...)` and match with `is_drift_op(...)` (`drift/rewrite.rs`). |
-| `"nxrt.ml_drift"` | `operators/elementwise.rs`, `region.rs` | Legacy Drift pre-partition custom ops that already carry external shape-inference rules in `crates/onnx-runtime-ep-plugin/src/compute.rs` (e.g. `SigmoidMul`). Keep existing contracts stable unless migrating the plugin shape-inference table together. |
+| `"pkg.nxrt._private.drift"` | `drift::DRIFT_DOMAIN` (`crates/onnx-runtime-ep-drift-plugin/src/drift/mod.rs`) | All Drift EP-private fused custom ops (`IndexVisibility`, `StreamWriteback`, `StreamMix`, `StreamProjectionSlices`, `SigmoidMul`, `Region`, `CastInt64View`, `CompareSelect`). Keep every EP custom op strictly at the EP level — claim via `claim_graph`/`get_graph_kernel` with EP-owned `Kernel::resolve_output_shapes`, never hardcode EP custom ops in pre-partition passes or shared `onnx-runtime-ep-plugin` shape tables. Emit with `drift_node(...)` and match with `is_drift_op(...)` (`drift/rewrite.rs`). |
 
 In IR pattern text, qualify custom domains with `::` (e.g. `pkg.nxrt._private::PackedMatMul`, `pkg.nxrt._private.drift::IndexVisibility`).
 

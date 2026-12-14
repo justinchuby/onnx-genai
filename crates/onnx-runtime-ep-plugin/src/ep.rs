@@ -1627,14 +1627,26 @@ fn ep_compile_inner(
                                     })
                                 })
                                 .collect::<Option<Vec<_>>>();
-                            let Some(static_shapes) = static_shapes else {
+                            if let Some(static_shapes) = static_shapes {
+                                crate::compute::ShapeInference::StaticOutputs(static_shapes)
+                            } else if kernel.supports_metadata_output_shapes() {
+                                let declared_outputs = node
+                                    .outputs
+                                    .iter()
+                                    .map(|slot| {
+                                        slot.and_then(|value| {
+                                            ir_graph.value(value).tensor_shape().cloned()
+                                        })
+                                    })
+                                    .collect();
+                                crate::compute::ShapeInference::GraphMetadata { declared_outputs }
+                            } else {
                                 cleanup_partial_infos(out_infos, i);
                                 return fail_status(&format!(
-                                    "Compile: graph node #{} ('{}') has unresolved output shapes; its kernel must implement kernel-sized outputs",
+                                    "Compile: graph node #{} ('{}') has unresolved output shapes; its kernel must implement kernel-sized outputs or metadata-only output shape resolution",
                                     node.id.0, node.op_type
                                 ));
-                            };
-                            crate::compute::ShapeInference::StaticOutputs(static_shapes)
+                            }
                         }
                     } else {
                         crate::compute::ShapeInference::for_graph_node(

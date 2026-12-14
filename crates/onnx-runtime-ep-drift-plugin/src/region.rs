@@ -51,7 +51,7 @@ pub(super) fn record_resident_initializers(count: usize) {
     RESIDENT_INITIALIZERS.fetch_add(count, Ordering::Relaxed);
 }
 
-const DOMAIN: &str = "nxrt.ml_drift";
+use crate::drift::DRIFT_DOMAIN as DOMAIN;
 const OP: &str = "Region";
 const MATMUL: u32 = 9;
 const RESHAPE: u32 = 10;
@@ -369,7 +369,7 @@ impl OptimizationPass for FuseCastViews {
             .into_values()
             .flatten()
             .collect();
-        let groups = graph
+        let groups: Vec<_> = graph
             .nodes
             .values()
             .filter_map(|cast| {
@@ -417,6 +417,9 @@ impl OptimizationPass for FuseCastViews {
                 Some((vec![id, cast.id], fused))
             })
             .collect();
+        if !groups.is_empty() {
+            graph.opset_imports.entry(DOMAIN.into()).or_insert(1);
+        }
         let outputs = graph.outputs.iter().copied().collect();
         graph.replace_node_groups(groups, &outputs);
         Ok(())
@@ -440,7 +443,7 @@ impl OptimizationPass for FuseCompareSelect {
             .into_values()
             .flatten()
             .collect();
-        let groups = graph
+        let groups: Vec<_> = graph
             .nodes
             .values()
             .filter_map(|select| {
@@ -480,6 +483,9 @@ impl OptimizationPass for FuseCompareSelect {
                 Some((vec![compare.id, select.id], fused))
             })
             .collect();
+        if !groups.is_empty() {
+            graph.opset_imports.entry(DOMAIN.into()).or_insert(1);
+        }
         let outputs = graph.outputs.iter().copied().collect();
         graph.replace_node_groups(groups, &outputs);
         Ok(())
@@ -546,6 +552,9 @@ impl OptimizationPass for FuseRegions {
                 let group = imports.into_iter().chain(absorbed).collect();
                 groups.push((group, replacement));
             }
+        }
+        if !groups.is_empty() {
+            graph.opset_imports.entry(DOMAIN.into()).or_insert(1);
         }
         let outputs = graph.outputs.iter().copied().collect();
         graph.replace_node_groups(groups, &outputs);
@@ -2492,8 +2501,7 @@ impl Conv3d {
             match key.as_str() {
                 "auto_pad" if value.as_str() == Some("NOTSET") => {}
                 "group" => groups = usize::try_from(value.as_int()?).ok()?,
-                "kernel_shape"
-                    if value.as_ints()? == [*kd as i64, *kh as i64, *kw as i64] => {}
+                "kernel_shape" if value.as_ints()? == [*kd as i64, *kh as i64, *kw as i64] => {}
                 "strides" => strides = conv_attr(value, 1)?,
                 "dilations" => dilations = conv_attr(value, 1)?,
                 "pads" => pads = conv_attr(value, 0)?,
@@ -2505,11 +2513,7 @@ impl Conv3d {
             return None;
         }
         let mut out_dhw_usize = [0usize; 3];
-        for (axis, (&extent, &kernel)) in [id, ih, iw]
-            .into_iter()
-            .zip([kd, kh, kw])
-            .enumerate()
-        {
+        for (axis, (&extent, &kernel)) in [id, ih, iw].into_iter().zip([kd, kh, kw]).enumerate() {
             let stride = strides[axis] as usize;
             let dilation = dilations[axis] as usize;
             let padded = extent
@@ -3343,9 +3347,7 @@ impl Deconvolution {
             if bias.len() > 1 || bias.first().is_some_and(|shape| shape != &[c_out]) {
                 return None;
             }
-            let eff_k = (*kw - 1)
-                .checked_mul(dilations as usize)?
-                .checked_add(1)?;
+            let eff_k = (*kw - 1).checked_mul(dilations as usize)?.checked_add(1)?;
             let base = (strides as usize)
                 .checked_mul(in_len.checked_sub(1)?)?
                 .checked_add(output_padding as usize)?
@@ -3423,8 +3425,12 @@ mod world_model_spatial_tests {
             vec![Some(ValueId(0)), Some(ValueId(1)), Some(ValueId(2))],
             vec![ValueId(3)],
         );
-        node_1d.attributes.insert("dilations".into(), Attribute::Ints(vec![3]));
-        node_1d.attributes.insert("pads".into(), Attribute::Ints(vec![9, 9]));
+        node_1d
+            .attributes
+            .insert("dilations".into(), Attribute::Ints(vec![3]));
+        node_1d
+            .attributes
+            .insert("pads".into(), Attribute::Ints(vec![9, 9]));
         let c1d = Conv2d::new(&node_1d, 24, &[vec![1, 64, 32], vec![64, 64, 7], vec![64]])
             .expect("1D dilated Conv should be admitted");
         assert_eq!(c1d.output, vec![1, 64, 32]);
@@ -3463,19 +3469,17 @@ mod world_model_spatial_tests {
             vec![Some(ValueId(0)), Some(ValueId(1)), Some(ValueId(2))],
             vec![ValueId(3)],
         );
-        node.attributes.insert("strides".into(), Attribute::Ints(vec![5]));
-        node.attributes.insert("pads".into(), Attribute::Ints(vec![3, 3]));
+        node.attributes
+            .insert("strides".into(), Attribute::Ints(vec![5]));
+        node.attributes
+            .insert("pads".into(), Attribute::Ints(vec![3, 3]));
         node.attributes
             .insert("output_padding".into(), Attribute::Ints(vec![1]));
-        let deconv = Deconvolution::new(
-            &node,
-            &[vec![1, 64, 10], vec![64, 32, 10], vec![32]],
-        )
-        .expect("1D ConvTranspose with output_padding should be admitted");
+        let deconv = Deconvolution::new(&node, &[vec![1, 64, 10], vec![64, 32, 10], vec![32]])
+            .expect("1D ConvTranspose with output_padding should be admitted");
         // (10 - 1) * 5 + 1 + 10 - 6 = 50
         assert_eq!(deconv.output, vec![1, 32, 50]);
         assert_eq!(deconv.output_bhwc, [1, 32, 1, 50]);
         assert_eq!(deconv.geometry, [1, 5, 1, 1, 0, 3, 0, 3]);
     }
 }
-

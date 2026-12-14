@@ -63,6 +63,11 @@ pub enum ShapeInference {
     StaticOutputs(Vec<Vec<usize>>),
     /// Resolve partition output shapes from kernel input metadata.
     PartitionMetadata,
+    /// Single graph-kernel metadata-only shape resolution validated against the
+    /// node's declared IR output shapes (rank, static dims, and shared symbols).
+    GraphMetadata {
+        declared_outputs: Vec<Option<Vec<onnx_runtime_ir::Dim>>>,
+    },
     /// The kernel computes data-dependent extents and owned host bytes in one
     /// pass; Compute validates them before allocating final ORT outputs.
     KernelSizedOutputs,
@@ -446,10 +451,6 @@ impl ShapeInference {
                     ),
                 },
             };
-        }
-
-        if domain == "nxrt.ml_drift" && op == "SigmoidMul" && opset == 1 {
-            return Self::ElementwiseBroadcast;
         }
 
         if let Some(shape_operands) = native_shape_operands(node) {
@@ -5847,9 +5848,11 @@ fn infer_entry_shapes(
     out: &mut Vec<crate::dim_vec::DimVec<usize>>,
 ) -> Result<(), String> {
     use crate::dim_vec::DimVec;
-    if !matches!(entry.shape_inference, ShapeInference::PartitionMetadata) {
-        return infer_shapes_into(&entry.shape_inference, inputs, out);
-    }
+    let declared_outputs = match &entry.shape_inference {
+        ShapeInference::PartitionMetadata => None,
+        ShapeInference::GraphMetadata { declared_outputs } => Some(declared_outputs.as_slice()),
+        _ => return infer_shapes_into(&entry.shape_inference, inputs, out),
+    };
     let metadata: Vec<_> = inputs
         .iter()
         .map(|input| {
@@ -5868,8 +5871,52 @@ fn infer_entry_shapes(
             entry.num_outputs
         ));
     }
+    if let Some(declared_outputs) = declared_outputs {
+        validate_graph_metadata_shapes(&shapes, declared_outputs)?;
+    }
     out.clear();
     out.extend(shapes.iter().map(|shape| DimVec::from_slice(shape)));
+    Ok(())
+}
+
+fn validate_graph_metadata_shapes(
+    resolved: &[Vec<usize>],
+    declared: &[Option<Vec<onnx_runtime_ir::Dim>>],
+) -> Result<(), String> {
+    let mut symbols: Vec<(onnx_runtime_ir::SymbolId, usize)> = Vec::new();
+    for (slot, (shape, expected)) in resolved.iter().zip(declared).enumerate() {
+        let Some(expected) = expected else {
+            continue;
+        };
+        if shape.len() != expected.len() {
+            return Err(format!(
+                "graph kernel output {slot} resolved rank {} ({shape:?}), expected rank {} ({expected:?})",
+                shape.len(),
+                expected.len()
+            ));
+        }
+        for (axis, (&actual, dim)) in shape.iter().zip(expected).enumerate() {
+            match *dim {
+                onnx_runtime_ir::Dim::Static(fixed) if actual != fixed => {
+                    return Err(format!(
+                        "graph kernel output {slot} axis {axis} resolved to {actual}, expected declared static extent {fixed}"
+                    ));
+                }
+                onnx_runtime_ir::Dim::Static(_) => {}
+                onnx_runtime_ir::Dim::Symbolic(sym) => {
+                    if let Some((_, prior)) = symbols.iter().find(|(id, _)| *id == sym) {
+                        if *prior != actual {
+                            return Err(format!(
+                                "graph kernel output {slot} axis {axis} resolved symbolic dim {sym:?} to {actual}, conflicting with prior extent {prior}"
+                            ));
+                        }
+                    } else {
+                        symbols.push((sym, actual));
+                    }
+                }
+            }
+        }
+    }
     Ok(())
 }
 
@@ -5933,7 +5980,7 @@ fn infer_shapes(
 ) -> Result<Vec<Vec<usize>>, String> {
     match strategy {
         ShapeInference::StaticOutputs(shapes) => Ok(shapes.clone()),
-        ShapeInference::PartitionMetadata => {
+        ShapeInference::PartitionMetadata | ShapeInference::GraphMetadata { .. } => {
             Err("partition output metadata requires its kernel".into())
         }
         ShapeInference::KernelSizedOutputs => Err(
@@ -13177,6 +13224,53 @@ mod optional_workspace_tests {
             )
             .unwrap_err()
             .contains("alignment")
+        );
+    }
+
+    #[test]
+    fn shape_inference_does_not_hardcode_drift_private_sigmoid_mul() {
+        let mut node = Node::new(
+            onnx_runtime_ir::NodeId(0),
+            "SigmoidMul",
+            vec![
+                Some(onnx_runtime_ir::ValueId(0)),
+                Some(onnx_runtime_ir::ValueId(1)),
+            ],
+            vec![onnx_runtime_ir::ValueId(2)],
+        );
+        node.domain = "nxrt.ml_drift".into();
+        node.version = Some(1);
+        let strategy =
+            ShapeInference::for_node(&node, &[vec![Some(2), Some(3)], vec![Some(2), Some(3)]], 1);
+        assert!(
+            matches!(strategy, ShapeInference::Declined { .. }),
+            "shared ep-plugin shape table must not hardcode EP-private custom ops; got {strategy:?}"
+        );
+    }
+
+    #[test]
+    fn graph_metadata_shape_validation_enforces_rank_static_and_symbol_constraints() {
+        use onnx_runtime_ir::{Dim, SymbolId};
+        let n = SymbolId(1);
+        let declared = vec![
+            Some(vec![Dim::Symbolic(n), Dim::Static(64)]),
+            Some(vec![Dim::Symbolic(n), Dim::Static(16)]),
+        ];
+        validate_graph_metadata_shapes(&[vec![4, 64], vec![4, 16]], &declared).unwrap();
+        assert!(
+            validate_graph_metadata_shapes(&[vec![4, 32], vec![4, 16]], &declared)
+                .unwrap_err()
+                .contains("declared static extent 64")
+        );
+        assert!(
+            validate_graph_metadata_shapes(&[vec![4, 64, 1], vec![4, 16]], &declared)
+                .unwrap_err()
+                .contains("expected rank 2")
+        );
+        assert!(
+            validate_graph_metadata_shapes(&[vec![4, 64], vec![8, 16]], &declared)
+                .unwrap_err()
+                .contains("conflicting with prior extent 4")
         );
     }
 }
