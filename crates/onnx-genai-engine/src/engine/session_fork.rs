@@ -1,7 +1,7 @@
 //! Complete semantic session-fork admission and publication.
 
 use super::*;
-use onnx_genai_metadata::{StateManagement, StateSemanticRole};
+use onnx_genai_metadata::{StateManagement, state_plan::StateSemanticRole};
 use std::collections::BTreeSet;
 
 #[cfg(feature = "native-backend")]
@@ -915,7 +915,7 @@ fn workflow_fork_participants(
 }
 
 fn validate_workflow_service(
-    state_plan: &onnx_genai_metadata::ResolvedStatePlan,
+    state_plan: &onnx_genai_metadata::state_plan::ResolvedStatePlan,
     group: &str,
     validated: &mut BTreeSet<String>,
     cascade_edges: &mut BTreeSet<(String, String)>,

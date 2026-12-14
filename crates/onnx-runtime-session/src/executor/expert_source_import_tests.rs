@@ -216,13 +216,13 @@ fn placed_mlx_experts_reuse_certified_sources_across_routes_and_mapping_owners()
     );
     let plugin = Arc::new(
         crate::PluginExecutionProvider::new(
-            crate::NativePluginSpec::host(
+            crate::plugin_interop::NativePluginSpec::host(
                 path.into(),
                 None,
                 "mlx_source_reuse",
                 "mlx",
                 Default::default(),
-                crate::HostPluginPlacement::AllowCpuFallback,
+                crate::plugin_interop::HostPluginPlacement::AllowCpuFallback,
             )
             .unwrap(),
             host.clone(),

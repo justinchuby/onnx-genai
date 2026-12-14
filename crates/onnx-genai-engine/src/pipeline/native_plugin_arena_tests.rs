@@ -7,7 +7,8 @@ use std::collections::BTreeSet;
 fn trusted_device_plugin_runs_static_engine_component_without_host_fallback() -> anyhow::Result<()>
 {
     use onnx_runtime_session::{
-        PluginDeviceEnumeration, PluginDeviceFactory, PluginDeviceGeometry,
+        plugin_interop::PluginDeviceEnumeration, plugin_interop::PluginDeviceFactory,
+        plugin_interop::PluginDeviceGeometry,
     };
     let crates = Path::new(env!("CARGO_MANIFEST_DIR")).join("..");
     let root = tempfile::tempdir()?;
@@ -343,13 +344,13 @@ fn shared_plugin_provider_keeps_each_graphs_actual_compiled_artifact() -> anyhow
         onnx_runtime_ep_cpu::CpuExecutionProvider::initialized_with_resources(Default::default())?,
     );
     let plugin = Arc::new(onnx_runtime_session::PluginExecutionProvider::new(
-        onnx_runtime_session::NativePluginSpec::host(
+        onnx_runtime_session::plugin_interop::NativePluginSpec::host(
             library,
             None,
             "shared_semantic_plugin",
             "mlx",
             Default::default(),
-            onnx_runtime_session::HostPluginPlacement::AllowCpuFallback,
+            onnx_runtime_session::plugin_interop::HostPluginPlacement::AllowCpuFallback,
         )?,
         cpu.clone(),
     )?);
@@ -357,7 +358,7 @@ fn shared_plugin_provider_keeps_each_graphs_actual_compiled_artifact() -> anyhow
         InferenceSession::builder()
             .model(path)
             .execution_provider(plugin.clone())
-            .fallback_execution_provider(cpu.clone())
+            .cpu_fallback_provider(cpu.clone())
             .option("optimization", "none")
             .build()
             .map_err(anyhow::Error::from)
@@ -369,7 +370,7 @@ fn shared_plugin_provider_keeps_each_graphs_actual_compiled_artifact() -> anyhow
     let mut cloned = InferenceSession::builder()
         .model_graph(first.graph().clone(), first.initializer_store().clone())
         .execution_provider(plugin)
-        .fallback_execution_provider(cpu)
+        .cpu_fallback_provider(cpu)
         .option("optimization", "none")
         .build()?;
     let x = Tensor::from_f32(&[2], &[1., 2.])?;

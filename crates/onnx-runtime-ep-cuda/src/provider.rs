@@ -43,11 +43,14 @@ use std::sync::{Arc, Mutex, Weak};
 use onnx_runtime_ep_api::{
     BoundBufferOwnership, Cost, DeviceBuffer, DeviceGraphOwner, DeviceGraphSlot, DeviceGraphToken,
     DevicePtr, EpConfig, EpError, ExecutionProvider, ExecutionProviderCapabilities,
-    ExecutorArtifactGeneration, ExecutorArtifactPending, ExecutorArtifactPolicy,
-    ExecutorArtifactProviderId, ExecutorArtifactReadinessEpoch, ExecutorArtifactReport,
-    ExecutorArtifactState, ExecutorInstanceId, ExecutorKernelScope, ExecutorRouteResidencyConfig,
     ExpertWeightGroup, Fence, HostToDeviceCopier, Kernel, KernelMatch, LazyWeight, OpRegistry,
-    PagedWeight, Result, SealedDeviceAllocation, WorkspaceAllocation, deny, structural_input_bytes,
+    PagedWeight, Result, SealedDeviceAllocation, WorkspaceAllocation, deny,
+    executor_artifacts::ExecutorArtifactGeneration, executor_artifacts::ExecutorArtifactPending,
+    executor_artifacts::ExecutorArtifactPolicy, executor_artifacts::ExecutorArtifactProviderId,
+    executor_artifacts::ExecutorArtifactReadinessEpoch, executor_artifacts::ExecutorArtifactReport,
+    executor_artifacts::ExecutorArtifactState, executor_artifacts::ExecutorInstanceId,
+    executor_artifacts::ExecutorKernelScope, executor_artifacts::ExecutorRouteResidencyConfig,
+    structural_input_bytes,
 };
 use onnx_runtime_ir::{
     DataType, DeviceId, DeviceType, Graph, Node, NodeId, Shape, TensorLayout, ValueId,
@@ -5939,7 +5942,9 @@ impl ExecutionProvider for CudaExecutionProvider {
         provider: ExecutorArtifactProviderId,
         executor: ExecutorInstanceId,
         generation: ExecutorArtifactGeneration,
-    ) -> Result<Option<Arc<dyn onnx_runtime_ep_api::ExecutorArtifactRequirementState>>> {
+    ) -> Result<
+        Option<Arc<dyn onnx_runtime_ep_api::executor_artifacts::ExecutorArtifactRequirementState>>,
+    > {
         self.validate_artifact_provider(provider, executor)?;
         let active = {
             let states = self

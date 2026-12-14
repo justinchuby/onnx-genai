@@ -28,7 +28,10 @@ fn owned_model_bytes_apply_final_limits_before_metadata_and_allow_healthy_retry(
     let bytes = model();
     let ptr = bytes.as_ptr();
     let builder = InferenceSession::builder().model_bytes(bytes);
-    assert_eq!(builder.model_bytes.as_ref().unwrap().as_ptr(), ptr);
+    assert!(matches!(
+        builder.model_source.as_ref(),
+        Some(crate::ModelSource::Bytes(owned)) if owned.as_ptr() == ptr
+    ));
     let limits = OnnxLoadLimits {
         binary_bytes: NonZeroUsize::new(1).unwrap(),
         ..Default::default()

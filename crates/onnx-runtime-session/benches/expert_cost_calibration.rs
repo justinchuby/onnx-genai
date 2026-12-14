@@ -844,13 +844,13 @@ fn session(c: &Config, files: &Files) -> Result<SessionCase> {
         .collect::<std::result::Result<Vec<_>, _>>()?;
         let resources = Arc::new(ExecutionResources::new(domain, scopes)?);
         let plugin = Arc::new(PluginExecutionProvider::new(
-            onnx_runtime_session::NativePluginSpec::host(
+            onnx_runtime_session::plugin_interop::NativePluginSpec::host(
                 path.clone(),
                 None,
                 "mlx_expert_calibration",
                 "mlx",
                 Default::default(),
-                onnx_runtime_session::HostPluginPlacement::AllowCpuFallback,
+                onnx_runtime_session::plugin_interop::HostPluginPlacement::AllowCpuFallback,
             )?,
             host.clone(),
         )?);

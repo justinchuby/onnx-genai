@@ -204,7 +204,7 @@ pub use onnx_runtime_memory_governor::ProcessMemoryManager;
 pub fn executor_phase_stats() -> Vec<(&'static str, u128, u64)> {
     #[cfg(feature = "native-backend")]
     {
-        onnx_runtime_session::exec_phase_stats()
+        onnx_runtime_session::diagnostics::exec_phase_stats()
     }
     #[cfg(not(feature = "native-backend"))]
     {

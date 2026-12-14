@@ -674,11 +674,11 @@ fn encoded_preprocessing_endpoint<'a>(
             | WorkflowNode::ExecutionIsland { .. } => {}
         }
     }
-    let compiled = onnx_genai_metadata::compile_workflow((workflow).view())
+    let compiled = onnx_genai_metadata::lowering::compile_workflow((workflow).view())
         .map_err(anyhow::Error::msg)
         .with_context(|| format!("resolve actual '{identity}' workflow attachment bindings"))?;
     let mut endpoints = BTreeSet::new();
-    collect(&compiled.graph, &components, &mut endpoints, port);
+    collect(compiled.graph(), &components, &mut endpoints, port);
     anyhow::ensure!(
         endpoints.len() == 1,
         "encoded media preprocessing '{identity}' binds {} distinct values; one chat attachment requires one unambiguous request media endpoint; bind the complete input set through the workflow API for multi-attachment or conditional workflows",

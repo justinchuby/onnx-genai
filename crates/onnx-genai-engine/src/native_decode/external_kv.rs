@@ -407,7 +407,7 @@ impl<B: ExternalDeviceAllocation> NativeExternalKvDecoder<B> {
             .prepared_model(self.source.model.clone())
             .option("optimization", "basic")
             .execution_provider(self.source.provider.clone())
-            .fallback_execution_provider(Arc::clone(&self.source.cpu));
+            .cpu_fallback_provider(Arc::clone(&self.source.cpu));
         if let Some((library, selection)) = &self.source.plugin_host_resources
             && let Some(resources) = crate::native_decode_device::prepare_plugin_host_resources(
                 self.source.cpu.as_ref(),

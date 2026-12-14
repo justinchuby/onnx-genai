@@ -33,9 +33,6 @@ pub mod value;
 pub use value::{ForeignTensorStorage, Value};
 mod placement;
 pub use placement::{AllocatorType, MemoryPlacement, MemoryType, TensorPlacement};
-#[cfg(feature = "cuda")]
-pub mod cuda_rt;
-
 pub mod decode_contract;
 pub mod io_roles;
 pub mod model_assets;
@@ -47,8 +44,6 @@ pub use model_assets::{
 };
 pub use pipeline_admission::validate_prepared_graph_admission;
 
-mod proposer_graph;
-pub use proposer_graph::ProposerGraphExecution;
-
 mod decoder_abi;
-pub use decoder_abi::derive_decoder_abi_from_graph;
+pub mod interop;
+mod proposer_graph;

@@ -12,7 +12,7 @@ pub(crate) fn record_kernel_metrics(
     outputs: &[TensorMut<'_>],
     flops: impl FnOnce() -> u64,
 ) {
-    onnx_runtime_ep_api::record_kernel_metrics("cpu", inputs, outputs, flops);
+    onnx_runtime_ep_api::tracing_helpers::record_kernel_metrics("cpu", inputs, outputs, flops);
 }
 
 #[cfg(not(feature = "tracing"))]
@@ -27,12 +27,12 @@ pub(crate) fn record_kernel_metrics(
 /// Open a span for one worker's slice of a fanned-out node (`TraceVerbosity::Full`).
 ///
 /// Returns `None` when tracing is off or below `Full`, so the decode path pays
-/// one relaxed atomic load. See `onnx_runtime_ep_api::kernel_worker_span` for
+/// one relaxed atomic load. See `onnx_runtime_ep_api::tracing_helpers::kernel_worker_span` for
 /// why this is a separate span rather than an annotation.
 #[cfg(feature = "tracing")]
 #[inline]
 pub(crate) fn worker_span(label: &'static str) -> Option<onnx_runtime_tracer::SpanGuard> {
-    onnx_runtime_ep_api::kernel_worker_span(label)
+    onnx_runtime_ep_api::tracing_helpers::kernel_worker_span(label)
 }
 
 #[cfg(not(feature = "tracing"))]

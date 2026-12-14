@@ -181,16 +181,16 @@ fn run_stage(
     builder = if let Some((path, device_label)) = plugin {
         let registration = (device_label != "mlx").then(|| format!("ml_drift:{device_label}"));
         let provider = PluginExecutionProvider::new(
-            onnx_runtime_session::NativePluginSpec::host(
+            onnx_runtime_session::plugin_interop::NativePluginSpec::host(
                 path.to_path_buf(),
                 registration,
                 device_label,
                 device_label,
                 Default::default(),
                 if require_full_ep {
-                    onnx_runtime_session::HostPluginPlacement::Exclusive
+                    onnx_runtime_session::plugin_interop::HostPluginPlacement::Exclusive
                 } else {
-                    onnx_runtime_session::HostPluginPlacement::AllowCpuFallback
+                    onnx_runtime_session::plugin_interop::HostPluginPlacement::AllowCpuFallback
                 },
             )?,
             host,

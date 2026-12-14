@@ -13,13 +13,13 @@ fn drift_plugin_provider() -> Option<Arc<dyn ExecutionProvider>> {
     let plugin = PathBuf::from(std::env::var_os("NXRT_ML_DRIFT_TEST_PLUGIN")?);
     let device = std::env::var("NXRT_ML_DRIFT_TEST_DEVICE").unwrap_or_else(|_| "metal".into());
     let provider = PluginExecutionProvider::new(
-        onnx_runtime_session::NativePluginSpec::host(
+        onnx_runtime_session::plugin_interop::NativePluginSpec::host(
             plugin,
             Some(format!("ml_drift:{device}")),
             "ml_drift",
             &device,
             Default::default(),
-            onnx_runtime_session::HostPluginPlacement::Exclusive,
+            onnx_runtime_session::plugin_interop::HostPluginPlacement::Exclusive,
         )
         .ok()?,
         Arc::new(CpuExecutionProvider::new().ok()?),

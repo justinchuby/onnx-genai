@@ -519,8 +519,8 @@ impl CudaTensorOps {
         if count == 0 {
             return Ok(());
         }
-        let _guard = onnx_genai_model_io::cuda_rt::DeviceGuard::set(self.device)?;
-        onnx_genai_model_io::cuda_rt::memcpy_device_to_device(destination, source, count)
+        let _guard = onnx_genai_model_io::interop::cuda::DeviceGuard::set(self.device)?;
+        onnx_genai_model_io::interop::cuda::memcpy_device_to_device(destination, source, count)
             .map_err(Into::into)
     }
 
@@ -538,7 +538,7 @@ impl CudaTensorOps {
     /// 128-byte fixture, megabytes on a real cache.
     ///
     /// The same barrier, for the same reason, brackets the shared-KV grow copy;
-    /// see `onnx_genai_model_io::cuda_rt::device_synchronize`.
+    /// see `onnx_genai_model_io::interop::cuda::device_synchronize`.
     ///
     /// The other direction needs nothing here: every device value that *enters*
     /// this seam was published by the component boundary, which drains the
@@ -559,8 +559,8 @@ impl CudaTensorOps {
     /// without any barrier; that needs the provider's stream handle at this
     /// seam, which it does not have today.
     fn fence(&self) -> anyhow::Result<()> {
-        let _guard = onnx_genai_model_io::cuda_rt::DeviceGuard::set(self.device)?;
-        onnx_genai_model_io::cuda_rt::device_synchronize().map_err(Into::into)
+        let _guard = onnx_genai_model_io::interop::cuda::DeviceGuard::set(self.device)?;
+        onnx_genai_model_io::interop::cuda::device_synchronize().map_err(Into::into)
     }
 
     /// A zeroed device tensor, without the fence.
@@ -946,7 +946,7 @@ mod cuda_tests {
     /// gating `empty_cuda`'s own tests on `empty_cuda` succeeding would turn a
     /// regression in it into seven silently green tests.
     fn device() -> Option<i32> {
-        onnx_genai_model_io::cuda_rt::device_memory_info(0)
+        onnx_genai_model_io::interop::cuda::device_memory_info(0)
             .ok()
             .map(|_| 0)
     }

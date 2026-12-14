@@ -1114,7 +1114,7 @@ fn only_the_nodes_that_receive_a_workspace_query_placement() {
 /// structural EP claim -> Compile -> Compute -> dynamic native output path.
 #[test]
 fn whole_graph_control_flow_crosses_the_plugin_bridge_and_executes() {
-    use onnx_runtime_ep_api::{DevicePtr, Kernel, PluginExecutionPlan, TensorView};
+    use onnx_runtime_ep_api::{DevicePtr, Kernel, TensorView, abi::PluginExecutionPlan};
     use onnx_runtime_ir::{Attribute, DataType, DeviceId, Dim, Graph, Node, NodeId, static_shape};
     let _serial = lock_ort_ep();
     let Some(f) = Fixture::acquire("whole graph control flow") else {
@@ -1458,13 +1458,13 @@ fn whole_graph_control_flow_executes_through_native_plugin_session() {
     };
     let workspace_before = f.counter("nxrt_mock_shared_ep_control_flow_workspace_executed");
     let provider = PluginExecutionProvider::new(
-        onnx_runtime_session::NativePluginSpec::host(
+        onnx_runtime_session::plugin_interop::NativePluginSpec::host(
             f.plugin_path.clone(),
             Some("nxrt_mock_compile_only".into()),
             "nxrt_shared_mock_ep",
             "cpu",
             Default::default(),
-            onnx_runtime_session::HostPluginPlacement::AllowCpuFallback,
+            onnx_runtime_session::plugin_interop::HostPluginPlacement::AllowCpuFallback,
         )
         .unwrap(),
         std::sync::Arc::new(

@@ -797,7 +797,7 @@ node {op_type:"Add" input:"logits.pre_rng" input:"target.noise" output:"logits"}
 }
 
 struct PanicAfterActualHead {
-    inner: Box<dyn onnx_genai_model_io::ProposerGraphExecution>,
+    inner: Box<dyn onnx_genai_model_io::interop::ProposerGraphExecution>,
     armed: Rc<std::cell::Cell<bool>>,
 }
 impl onnx_genai_model_io::GraphIo for PanicAfterActualHead {
@@ -814,7 +814,7 @@ impl onnx_genai_model_io::GraphIo for PanicAfterActualHead {
         self.inner.output_names()
     }
 }
-impl onnx_genai_model_io::ProposerGraphExecution for PanicAfterActualHead {
+impl onnx_genai_model_io::interop::ProposerGraphExecution for PanicAfterActualHead {
     fn run(
         &mut self,
         inputs: &[(&str, &onnx_genai_model_io::Value)],

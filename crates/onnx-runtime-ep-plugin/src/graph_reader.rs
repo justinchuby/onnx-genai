@@ -680,7 +680,7 @@ impl OutboundGraphReader {
     /// Compile rechecks the projected graph before borrowing any payload.
     pub(crate) fn staged_claim_initializer_ownership(
         &self,
-        claim: &onnx_runtime_ep_api::SubgraphClaim,
+        claim: &onnx_runtime_ep_api::abi::SubgraphClaim,
     ) -> Option<bool> {
         if self
             .graph
@@ -1965,7 +1965,7 @@ mod tests {
             absent_output_dtypes: HashMap::new(),
         };
         assert_eq!(reader.ownable_partition_initializers(), Some(vec![bias]));
-        let staged_claim = onnx_runtime_ep_api::SubgraphClaim {
+        let staged_claim = onnx_runtime_ep_api::abi::SubgraphClaim {
             ep_id: onnx_runtime_ep_api::EpId(0),
             node_ids: vec![NodeId(0)],
             input_values: vec![x, bias],
@@ -2028,7 +2028,7 @@ mod tests {
             vec![Some(output)],
             vec![boundary],
         ));
-        let unweighted_claim = onnx_runtime_ep_api::SubgraphClaim {
+        let unweighted_claim = onnx_runtime_ep_api::abi::SubgraphClaim {
             node_ids: vec![unweighted],
             input_values: vec![output],
             output_values: vec![boundary],

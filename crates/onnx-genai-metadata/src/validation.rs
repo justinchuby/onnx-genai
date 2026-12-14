@@ -1629,11 +1629,11 @@ fn validate_preprocessing_program(
             | WorkflowNode::ExecutionIsland { .. } => {}
         }
     }
-    let Ok(compiled) = crate::compile_workflow((workflow).view()) else {
+    let Ok(compiled) = crate::lowering::compile_workflow((workflow).view()) else {
         return;
     };
     let mut invocations = Vec::new();
-    collect_invocations(&compiled.graph, adapter_name, &mut invocations);
+    collect_invocations(compiled.graph(), adapter_name, &mut invocations);
     if invocations.is_empty()
         || (scope == PreprocessingOutputScope::WorkflowValue && invocations.len() != 1)
     {
@@ -2578,7 +2578,7 @@ fn validate_workflow(
         }
     }
     validate_output_protocols(workflow, version, errors);
-    let compiled = match crate::compile_workflow((workflow).view()) {
+    let compiled = match crate::lowering::compile_workflow((workflow).view()) {
         Ok(compiled) => compiled,
         Err(error) => {
             errors.push(format!("pipeline.workflow lowering failed: {error}"));
@@ -2729,7 +2729,7 @@ fn validate_workflow(
     for (name, input) in &workflow.inputs {
         if let Some(present_as) = &input.present_as {
             validate_optional_input_guards(
-                &compiled.graph,
+                compiled.graph(),
                 name,
                 present_as,
                 false,
@@ -3268,10 +3268,10 @@ fn validate_workflow(
             );
         }
     }
-    let mut effects = compiled.initial_effects.clone();
+    let mut effects = compiled.initial_effects().clone();
     let mut effect_tokens = effects.values().cloned().collect::<BTreeSet<_>>();
     validate_workflow_node(
-        &compiled.graph,
+        compiled.graph(),
         workflow,
         version,
         &mut values,
@@ -3281,16 +3281,16 @@ fn validate_workflow(
         "pipeline.workflow.steps",
         errors,
     );
-    validate_padding_companion_provenance(&compiled.graph, workflow, errors);
-    validate_token_identity_provenance(&compiled.graph, workflow, errors);
+    validate_padding_companion_provenance(compiled.graph(), workflow, errors);
+    validate_token_identity_provenance(compiled.graph(), workflow, errors);
     validate_emit_batch_layout_consistency(
-        &compiled.graph,
+        compiled.graph(),
         &value_contracts,
         &mut BTreeMap::new(),
         errors,
     );
     validate_compaction_derivability(
-        &compiled.graph,
+        compiled.graph(),
         workflow,
         &value_contracts,
         "pipeline.workflow.steps",
@@ -3303,7 +3303,10 @@ fn validate_workflow(
     validate_batch_capacity(workflow, errors);
     validate_state_lifetimes(workflow, errors);
     validate_session_continuity(workflow, errors);
-    errors.extend(crate::validate_state_plan(workflow, &compiled.state_plan));
+    errors.extend(crate::state_plan::validate_state_plan(
+        workflow,
+        compiled.state_plan(),
+    ));
     if let Some(serving) = &workflow.serving {
         if serving.state_service.groups.is_empty() {
             errors.push(

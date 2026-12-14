@@ -487,7 +487,7 @@ mod managed_entry_tests {
         });
         let mut session = empty_builder()
             .execution_provider(primary)
-            .fallback_execution_provider(b.cpu.clone())
+            .cpu_fallback_provider(b.cpu.clone())
             .build()
             .unwrap();
         assert!(session.enable_verify_sibling().unwrap());

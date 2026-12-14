@@ -7,7 +7,7 @@ use onnx_runtime_ep_api::abi::{
 };
 use onnx_runtime_ep_api::{
     CaptureRegionShapeStatus, DeviceBuffer, EpConfig, EpError, ExecutionProvider, Fence,
-    KernelMatch, PluginCompiledKernel, PluginExecutionPlan, StructuralCaptureDecline,
+    KernelMatch, StructuralCaptureDecline, abi::PluginCompiledKernel, abi::PluginExecutionPlan,
 };
 use onnx_runtime_ir::{
     Attribute, DataType, DeviceId, DeviceType, Graph, Node, NodeId, Shape, TensorLayout,
@@ -865,7 +865,7 @@ impl PluginFusionCostModel {
     fn estimate(
         &self,
         graph: &Graph,
-        claim: &onnx_runtime_ep_api::SubgraphClaim,
+        claim: &onnx_runtime_ep_api::abi::SubgraphClaim,
     ) -> ClaimCostEstimate {
         let node_count = claim.node_ids.len();
         let mut op_arity = 0usize;
@@ -1205,7 +1205,7 @@ fn is_runtime_input(graph: &Graph, value_id: onnx_runtime_ir::ValueId) -> bool {
     !graph.initializers.contains_key(&value_id)
 }
 
-fn boundary_bytes(graph: &Graph, claim: &onnx_runtime_ep_api::SubgraphClaim) -> Option<u64> {
+fn boundary_bytes(graph: &Graph, claim: &onnx_runtime_ep_api::abi::SubgraphClaim) -> Option<u64> {
     claim
         .input_values
         .iter()
@@ -1308,7 +1308,7 @@ fn decision_details(decisions: &[ClaimDecisionAudit]) -> String {
 
 fn shape_graph_for_claim(
     graph: &Graph,
-    claim: &onnx_runtime_ep_api::SubgraphClaim,
+    claim: &onnx_runtime_ep_api::abi::SubgraphClaim,
 ) -> onnx_runtime_ir::graph_rewrite::Result<Graph> {
     let selected: HashSet<_> = claim.node_ids.iter().copied().collect();
     let mut shape_graph = graph.clone();
@@ -1348,10 +1348,11 @@ fn is_plugin_fused(node: &Node) -> bool {
 mod domain_tests {
     use super::*;
     use crate::{
-        HostPluginPlacement, PluginDeviceEnumeration, PluginDeviceFactory, PluginDeviceGeometry,
-        StrictDevicePluginSpec,
+        plugin_interop::HostPluginPlacement, plugin_interop::PluginDeviceEnumeration,
+        plugin_interop::PluginDeviceFactory, plugin_interop::PluginDeviceGeometry,
+        plugin_interop::StrictDevicePluginSpec,
     };
-    use onnx_runtime_ep_api::{EpId, SubgraphClaim};
+    use onnx_runtime_ep_api::{EpId, abi::SubgraphClaim};
     use onnx_runtime_ir::{DataType, ValueId, static_shape};
     use std::path::PathBuf;
 
@@ -1433,13 +1434,13 @@ mod domain_tests {
                 .to_string()
         };
         let host = PluginExecutionProvider::new(
-            crate::NativePluginSpec::host(
+            crate::plugin_interop::NativePluginSpec::host(
                 library.clone(),
                 None,
                 "fixture",
                 "custom:42",
                 Default::default(),
-                crate::HostPluginPlacement::AllowCpuFallback,
+                crate::plugin_interop::HostPluginPlacement::AllowCpuFallback,
             )
             .unwrap(),
             cpu.clone(),
@@ -1893,7 +1894,7 @@ mod domain_tests {
             .execution_providers(
                 crate::ExecutionProviderOrder::new(staged.clone()).then(cpu.clone()),
             )
-            .fallback_execution_provider(cpu.clone())
+            .cpu_fallback_provider(cpu.clone())
             .option("optimization", "none")
             .build()
             .unwrap();
@@ -2052,13 +2053,13 @@ mod domain_tests {
             ),
         );
         let provider = PluginExecutionProvider::new(
-            crate::NativePluginSpec::host(
+            crate::plugin_interop::NativePluginSpec::host(
                 PathBuf::from("not-loaded-plugin.dylib"),
                 None,
                 "unknown",
                 "unknown",
                 Default::default(),
-                crate::HostPluginPlacement::AllowCpuFallback,
+                crate::plugin_interop::HostPluginPlacement::AllowCpuFallback,
             )
             .unwrap(),
             cpu,

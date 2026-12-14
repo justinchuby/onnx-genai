@@ -531,7 +531,7 @@ mod cuda_device_write_tests {
     fn read_device_i64(value: &Value, count: usize) -> Vec<i64> {
         let source = value.data_ptr_addr().expect("device pointer");
         let mut bytes = vec![0u8; count * std::mem::size_of::<i64>()];
-        onnx_genai_model_io::cuda_rt::memcpy_device_to_host(&mut bytes, source)
+        onnx_genai_model_io::interop::cuda::memcpy_device_to_host(&mut bytes, source)
             .expect("device-to-host copy");
         bytes
             .chunks_exact(std::mem::size_of::<i64>())
@@ -595,8 +595,11 @@ mod cuda_device_write_tests {
             .into_iter()
             .flat_map(i64::to_ne_bytes)
             .collect::<Vec<_>>();
-        onnx_genai_model_io::cuda_rt::memcpy_host_to_device(owner.data_ptr_addr().unwrap(), &bytes)
-            .expect("host-to-device copy");
+        onnx_genai_model_io::interop::cuda::memcpy_host_to_device(
+            owner.data_ptr_addr().unwrap(),
+            &bytes,
+        )
+        .expect("host-to-device copy");
         let owner_ptr = owner.data_ptr_addr().unwrap();
         let alias = Value::into_alias_with_shape(owner, &[2]).expect("device alias");
         let alias_clone = alias

@@ -246,8 +246,8 @@ impl CaptureState {
         // Order the host->device input copies above before ORT's non-blocking
         // captured-graph replay reads these buffers (see the doc comment).
         let _sync_span = crate::prof_span!("ort.write_step_inputs.device_sync");
-        let _guard = onnx_genai_model_io::cuda_rt::DeviceGuard::set(device_id)?;
-        onnx_genai_model_io::cuda_rt::device_synchronize()?;
+        let _guard = onnx_genai_model_io::interop::cuda::DeviceGuard::set(device_id)?;
+        onnx_genai_model_io::interop::cuda::device_synchronize()?;
         Ok(())
     }
 
@@ -1611,7 +1611,7 @@ impl DecodeSession<'_> {
             .and_then(|device_id| {
                 #[cfg(feature = "cuda")]
                 {
-                    onnx_genai_model_io::cuda_rt::device_memory_info(device_id)
+                    onnx_genai_model_io::interop::cuda::device_memory_info(device_id)
                         .ok()
                         .map(|memory| {
                             format!(

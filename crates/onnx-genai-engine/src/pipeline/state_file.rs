@@ -276,7 +276,7 @@ impl WorkflowRuntime {
                 Ok(local)
             };
             let mut accepted = None;
-            super::workflow::for_each_workflow_emit(&self.plan.compiled_workflow.graph, &mut |node| {
+            super::workflow::for_each_workflow_emit(self.plan.compiled_workflow.graph(), &mut |node| {
                 if accepted.is_none()
                     && let WorkflowNode::Emit { output, mode, valid_length, axis, .. } = node
                     && output == name
@@ -317,7 +317,7 @@ impl WorkflowRuntime {
             file.effects.iter().map(|(name, _)| name).eq(self
                 .plan
                 .compiled_workflow
-                .initial_effects
+                .initial_effects()
                 .keys()),
             "workflow file effect inventory differs from the declared domains; restore a complete original file"
         );
@@ -418,7 +418,7 @@ impl WorkflowRuntime {
         let effects = self
             .plan
             .compiled_workflow
-            .initial_effects
+            .initial_effects()
             .keys()
             .map(|name| {
                 (
@@ -505,7 +505,7 @@ impl WorkflowRuntime {
                 )?;
             }
         }
-        for name in self.plan.compiled_workflow.initial_effects.keys() {
+        for name in self.plan.compiled_workflow.initial_effects().keys() {
             bytes = add(bytes, add(128, text(name)?)?)?;
         }
         for name in self.plan.workflow.outputs.keys() {

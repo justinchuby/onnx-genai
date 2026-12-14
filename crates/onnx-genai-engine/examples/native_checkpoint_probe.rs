@@ -11,9 +11,9 @@ use std::{collections::BTreeMap, io::Write, num::NonZeroUsize, path::PathBuf};
 #[cfg(feature = "staged-kv-tail-test-probe")]
 fn report_staged_kv_tail(graph: &onnx_runtime_ir::Graph) {
     use onnx_runtime_session::{
-        plugin_host_kv_tail_rows, plugin_shape_graph,
-        plugin_staged_caller_sized_kv_tail_rows_for_test,
-        plugin_uses_kernel_sized_outputs_for_test,
+        plugin_interop::plugin_host_kv_tail_rows, plugin_interop::plugin_shape_graph,
+        plugin_interop::plugin_staged_caller_sized_kv_tail_rows_for_test,
+        plugin_interop::plugin_uses_kernel_sized_outputs_for_test,
     };
 
     for (id, node) in graph.nodes.iter() {
@@ -503,7 +503,7 @@ fn main() -> anyhow::Result<()> {
     // Retain actual claim boundaries, not inferred device labels. A consumer
     // can audit packed source/consumer co-location before permitting forward.
     let partitions: Vec<_> = graph.nodes.iter().filter_map(|(id, node)| {
-        let source = onnx_runtime_session::plugin_shape_graph(node)?;
+        let source = onnx_runtime_session::plugin_interop::plugin_shape_graph(node)?;
         let nodes: Vec<_> = source.nodes.iter().map(|(id, node)| {
             let packed = if node.is_default_domain() && node.op_type == "DequantizePacked" {
                 Some(onnx_runtime_ir::dequantize_packed::Metadata::from_node(node).map_or_else(

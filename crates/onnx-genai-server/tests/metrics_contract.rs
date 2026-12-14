@@ -283,7 +283,7 @@ async fn native_and_explicit_reference_expose_real_counter_types_and_first_token
                 assert!(metric(&after, "tokens_predicted_seconds_total") > 0.0);
                 (2.0, 3.0)
             }
-            EngineDecodeBackend::Auto => {
+            EngineDecodeBackend::Auto | _ => {
                 panic!("this execution oracle requires an explicit Native or ORT backend")
             }
         };

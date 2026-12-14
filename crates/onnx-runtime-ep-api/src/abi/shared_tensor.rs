@@ -6,15 +6,33 @@ use std::ffi::{CStr, c_char, c_void};
 use std::ptr::{self, NonNull};
 use std::sync::{Arc, Mutex};
 
-pub const VERSION: u32 = 1;
+pub const VERSION: u32 = 2;
 
 #[repr(C)]
-#[derive(Default)]
 pub struct SharedTensorApi {
+    pub struct_size: u32,
+    pub version: u32,
     pub context: *mut c_void,
     pub allocate: Option<Allocate>,
     pub release_tensor: Option<Release>,
     pub release_allocator: Option<Release>,
+    pub supports_dtype: Option<SupportsDtype>,
+    pub is_host_accessible: Option<IsHostAccessible>,
+}
+
+impl Default for SharedTensorApi {
+    fn default() -> Self {
+        Self {
+            struct_size: std::mem::size_of::<Self>() as u32,
+            version: VERSION,
+            context: ptr::null_mut(),
+            allocate: None,
+            release_tensor: None,
+            release_allocator: None,
+            supports_dtype: None,
+            is_host_accessible: None,
+        }
+    }
 }
 
 pub type Allocate = unsafe extern "C" fn(
@@ -26,8 +44,8 @@ pub type Allocate = unsafe extern "C" fn(
     *mut c_char,
     usize,
 ) -> i32;
-type SupportsDtype = unsafe extern "C" fn(*mut c_void, i32) -> i32;
-type IsHostAccessible = unsafe extern "C" fn(*mut c_void) -> i32;
+pub type SupportsDtype = unsafe extern "C" fn(*mut c_void, i32) -> i32;
+pub type IsHostAccessible = unsafe extern "C" fn(*mut c_void) -> i32;
 pub type Release = unsafe extern "C" fn(*mut c_void);
 type Get =
     unsafe extern "C" fn(u32, *const c_char, *mut SharedTensorApi, *mut c_char, usize) -> i32;
@@ -91,6 +109,29 @@ impl PluginSharedTensorAllocator {
             0 => {}
             _ => return Err(failure("capability discovery", status, &error)),
         }
+        let expected_size = std::mem::size_of::<SharedTensorApi>() as u32;
+        if api.version != VERSION || api.struct_size < expected_size {
+            // Only invoke `release_allocator` when the returned header proves
+            // the recognized ABI version AND covers both `context` and
+            // `release_allocator` inside `api.struct_size`; never dispatch
+            // through an unvalidated or mismatched table layout.
+            let min_release_prefix = (std::mem::offset_of!(SharedTensorApi, release_allocator)
+                + std::mem::size_of::<Option<Release>>())
+                as u32;
+            if api.version == VERSION
+                && api.struct_size >= min_release_prefix
+                && let (Some(context), Some(release)) =
+                    (NonNull::new(api.context), api.release_allocator)
+            {
+                // SAFETY: the plugin reported VERSION and a struct_size covering
+                // both `context` and `release_allocator`, and transferred ownership.
+                unsafe { release(context.as_ptr()) };
+            }
+            return Err(EpError::KernelFailed(format!(
+                "shared tensor plugin returned incompatible ABI header (version={}, struct_size={}, expected version={VERSION}, struct_size>={expected_size}); install a matching plugin build",
+                api.version, api.struct_size
+            )));
+        }
         let (Some(context), Some(allocate), Some(release_tensor), Some(release_allocator)) = (
             NonNull::new(api.context),
             api.allocate,
@@ -105,29 +146,21 @@ impl PluginSharedTensorAllocator {
             }
             return Err(EpError::KernelFailed("shared tensor plugin returned an incomplete allocator; install a matching plugin build".into()));
         };
-        // SAFETY: the optional callback takes the live, discovered allocator
+        // SAFETY: optional callbacks take the live, discovered allocator
         // context. No allocations can race with capability discovery.
-        let (supports_float16, supports_float8_e4m3fn) = unsafe {
-            match image
-                .library()
-                .get::<SupportsDtype>(b"nxrt_shared_tensor_supports_dtype\0")
-            {
-                Ok(supports) => (
+        let (supports_float16, supports_float8_e4m3fn) = match api.supports_dtype {
+            Some(supports) => unsafe {
+                (
                     supports(context.as_ptr(), DataType::Float16.to_onnx()) == 1,
                     supports(context.as_ptr(), DataType::Float8E4M3FN.to_onnx()) == 1,
-                ),
-                Err(_) => (false, false),
-            }
+                )
+            },
+            None => (false, false),
         };
         // SAFETY: same live allocator context; absence defaults conservatively to device-only.
-        let host_accessible = unsafe {
-            match image
-                .library()
-                .get::<IsHostAccessible>(b"nxrt_shared_tensor_is_host_accessible\0")
-            {
-                Ok(query) => query(context.as_ptr()) == 1,
-                Err(_) => false,
-            }
+        let host_accessible = match api.is_host_accessible {
+            Some(query) => unsafe { query(context.as_ptr()) == 1 },
+            None => false,
         };
         Ok(Some(Arc::new(Self {
             context: Mutex::new(context),

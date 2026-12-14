@@ -1,3 +1,4 @@
+#[non_exhaustive]
 #[derive(Debug, thiserror::Error)]
 pub enum ModelIoError {
     #[cfg(feature = "cuda")]

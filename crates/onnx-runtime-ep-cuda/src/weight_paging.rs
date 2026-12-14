@@ -38,9 +38,10 @@ use std::time::Duration;
 use cudarc::driver::sys;
 use cudarc::driver::sys::CUdeviceptr;
 use onnx_runtime_ep_api::{
-    ExecutorArtifactGeneration, ExecutorArtifactProviderId, ExecutorInstanceId, ExternalMmapRegion,
-    FinalizedExpertBank, FinalizedExpertWeight, LazyDeviceWeightBinder, LazyWeight,
-    LazyWeightBoundary, MmapRegionSource, PagedWeight, WeightHandleError,
+    ExternalMmapRegion, FinalizedExpertBank, FinalizedExpertWeight, LazyDeviceWeightBinder,
+    LazyWeight, LazyWeightBoundary, MmapRegionSource, PagedWeight, WeightHandleError,
+    executor_artifacts::ExecutorArtifactGeneration, executor_artifacts::ExecutorArtifactProviderId,
+    executor_artifacts::ExecutorInstanceId,
 };
 use onnx_runtime_ir::{DataType, DeviceId, DeviceType, NodeId, ValueId};
 use onnx_runtime_memory_api::{AllocationReleaseState, Tier, VirtualBacking};
@@ -2526,7 +2527,10 @@ pub(crate) struct RouteReservationUseGuard {
     health: Arc<RouteReservationHealth>,
 }
 
-impl onnx_runtime_ep_api::ExecutorArtifactUseGuard for RouteReservationUseGuard {}
+impl onnx_runtime_ep_api::executor_artifacts::ExecutorArtifactUseGuard
+    for RouteReservationUseGuard
+{
+}
 
 impl Drop for RouteReservationUseGuard {
     fn drop(&mut self) {
@@ -2581,13 +2585,20 @@ pub(crate) struct RouteReservationRequirement {
     identity: RouteReservationIdentity,
 }
 
-impl onnx_runtime_ep_api::ExecutorArtifactRequirementState for RouteReservationRequirement {
+impl onnx_runtime_ep_api::executor_artifacts::ExecutorArtifactRequirementState
+    for RouteReservationRequirement
+{
     fn acquire_use(
         &self,
-    ) -> onnx_runtime_ep_api::Result<Box<dyn onnx_runtime_ep_api::ExecutorArtifactUseGuard>> {
+    ) -> onnx_runtime_ep_api::Result<
+        Box<dyn onnx_runtime_ep_api::executor_artifacts::ExecutorArtifactUseGuard>,
+    > {
         self.health
             .acquire_use_identity(self.identity)
-            .map(|guard| Box::new(guard) as Box<dyn onnx_runtime_ep_api::ExecutorArtifactUseGuard>)
+            .map(|guard| {
+                Box::new(guard)
+                    as Box<dyn onnx_runtime_ep_api::executor_artifacts::ExecutorArtifactUseGuard>
+            })
             .map_err(|reason| {
                 onnx_runtime_ep_api::EpError::KernelFailed(format!(
                     "cuda_ep: executor {} CUDA:{} route-bank reservation is unusable \
@@ -2643,7 +2654,10 @@ impl RouteReservationHealth {
 
     pub(crate) fn requirement_state(
         self: &Arc<Self>,
-    ) -> Result<Arc<dyn onnx_runtime_ep_api::ExecutorArtifactRequirementState>, String> {
+    ) -> Result<
+        Arc<dyn onnx_runtime_ep_api::executor_artifacts::ExecutorArtifactRequirementState>,
+        String,
+    > {
         let identity = self.identity.ok_or_else(|| {
             "reservation health has no provider/executor/artifact/device/generation identity; \
              rebuild the executor"
@@ -2654,7 +2668,7 @@ impl RouteReservationHealth {
             identity,
         })
             as Arc<
-                dyn onnx_runtime_ep_api::ExecutorArtifactRequirementState,
+                dyn onnx_runtime_ep_api::executor_artifacts::ExecutorArtifactRequirementState,
             >)
     }
 

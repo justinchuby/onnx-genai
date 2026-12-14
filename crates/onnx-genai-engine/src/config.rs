@@ -1109,6 +1109,7 @@ impl Default for KvConnectorConfig {
 }
 
 /// Model-execution backend selected for decoder generation.
+#[non_exhaustive]
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub enum EngineDecodeBackend {
     /// Use the native runtime for models containing native-only operators;
@@ -1119,6 +1120,18 @@ pub enum EngineDecodeBackend {
     /// Always use the native runtime.
     #[default]
     Native,
+}
+
+impl EngineDecodeBackend {
+    /// Canonical lowercase CLI/environment spelling for this backend.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Auto => "auto",
+            Self::Ort => "ort",
+            Self::Native => "native",
+        }
+    }
 }
 
 impl std::str::FromStr for EngineDecodeBackend {

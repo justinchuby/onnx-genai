@@ -6,8 +6,9 @@ use anyhow::{Context, ensure};
 use onnx_genai_metadata::{ShapeRecurrence, StateUpdate};
 use onnx_runtime_ir::SymbolId;
 use onnx_runtime_session::{
-    PluginDeviceInput, PluginDeviceOutput, PluginDeviceTensor, PluginExecutionProvider,
-    PluginOutputDisposition, PreparedDeviceInvocation,
+    PluginExecutionProvider, plugin_interop::PluginDeviceInput, plugin_interop::PluginDeviceOutput,
+    plugin_interop::PluginDeviceTensor, plugin_interop::PluginOutputDisposition,
+    plugin_interop::PreparedDeviceInvocation,
 };
 
 use super::*;
@@ -351,7 +352,8 @@ pub(crate) fn fixture_decoder(
     growing: bool,
 ) -> anyhow::Result<(tempfile::TempDir, NativeDecodeSession)> {
     use onnx_runtime_session::{
-        PluginDeviceEnumeration, PluginDeviceFactory, PluginDeviceGeometry,
+        plugin_interop::PluginDeviceEnumeration, plugin_interop::PluginDeviceFactory,
+        plugin_interop::PluginDeviceGeometry,
     };
     let (directory, library) = tests::fixture_library()?;
     // SAFETY: the fixture finishes transfer and compute before each stream is released.
@@ -543,7 +545,8 @@ mod tests {
     #[test]
     fn resident_plugin_handoff_abort_and_commit() -> anyhow::Result<()> {
         use onnx_runtime_session::{
-            InferenceSession, PluginDeviceEnumeration, PluginDeviceFactory, PluginDeviceGeometry,
+            InferenceSession, plugin_interop::PluginDeviceEnumeration,
+            plugin_interop::PluginDeviceFactory, plugin_interop::PluginDeviceGeometry,
         };
         let (directory, library) = fixture_library()?;
         let cpu = Arc::new(

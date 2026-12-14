@@ -15,8 +15,8 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use crate::{
-    StateFinalWriter, StateReader,
     schema::{WorkflowSpec, WorkflowStep},
+    state_plan::{StateFinalWriter, StateReader},
 };
 
 /// How one session-scoped cell's lease reaches the next invocation.
@@ -93,7 +93,7 @@ impl SessionStateFacts {
 /// runtime actually uses, in the order a pass reaches them: the request binding
 /// before the pass, the loop carry on entry, the group's alias otherwise.
 pub fn classify_session_state(workflow: &WorkflowSpec) -> SessionStateFacts {
-    let plan = crate::resolve_state_plan(workflow);
+    let plan = crate::state_plan::resolve_state_plan(workflow);
     let mut facts = SessionStateFacts::default();
     for (cell, state) in plan.session_cells() {
         let carrier = if matches!(

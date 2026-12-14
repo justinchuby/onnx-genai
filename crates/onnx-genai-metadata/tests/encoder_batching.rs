@@ -9,8 +9,10 @@
 //! clip granularity through the same contracts a still image uses.
 
 use onnx_genai_metadata::{
-    BatchLayout, ComponentBatchCapacity, InferenceMetadata, LENGTH_CONTENT_ROLES, PackedExtent,
-    TensorContract, VisionOutputBinding, inference_metadata_schema_json, validate_metadata,
+    BatchLayout, ComponentBatchCapacity, InferenceMetadata, TensorContract, VisionOutputBinding,
+    inference_metadata_schema_json,
+    schema::{LENGTH_CONTENT_ROLES, PackedExtent},
+    validate_metadata,
 };
 
 fn parse(document: &str) -> InferenceMetadata {

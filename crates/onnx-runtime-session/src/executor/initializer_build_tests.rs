@@ -163,7 +163,7 @@ impl ExecutionProvider for FaultCpu {
     }
     fn drain_executor_artifacts(
         &self,
-        _: onnx_runtime_ep_api::ExecutorArtifactProviderId,
+        _: onnx_runtime_ep_api::executor_artifacts::ExecutorArtifactProviderId,
         _: ExecutorInstanceId,
         _: ExecutorArtifactGeneration,
     ) -> onnx_runtime_ep_api::Result<()> {

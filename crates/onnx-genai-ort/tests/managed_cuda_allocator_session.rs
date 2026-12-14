@@ -32,7 +32,7 @@ fn cuda_ready() -> bool {
                 .iter()
                 .any(|provider| provider.eq_ignore_ascii_case("CUDAExecutionProvider"))
         })
-        && onnx_genai_model_io::cuda_rt::device_memory_info(0).is_ok()
+        && onnx_genai_model_io::interop::cuda::device_memory_info(0).is_ok()
 }
 
 fn managed_cuda_config_with_manager(

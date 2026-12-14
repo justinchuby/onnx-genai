@@ -138,7 +138,7 @@ enum LazyInputBinding<'a> {
 /// the operation's successful return, failure, worker joining and unwinding.
 struct SnapshotResidencyDriver<'a> {
     provider: &'a dyn ExecutionProvider,
-    executor: onnx_runtime_ep_api::ExecutorInstanceId,
+    executor: onnx_runtime_ep_api::executor_artifacts::ExecutorInstanceId,
     inputs: &'a [Option<ValueId>],
     catalogs: &'a HashMap<ValueId, onnx_runtime_ir::weight_layout::WeightRegionCatalog>,
     handles: &'a HashMap<ValueId, WeightHandle>,
@@ -335,7 +335,7 @@ impl Executor {
                     }
                     if let Some(device) = node.device {
                         args = args.with(
-                            onnx_runtime_ep_api::ARG_DEVICE,
+                            onnx_runtime_ep_api::tracing_helpers::ARG_DEVICE,
                             device.device_type.trace_name().into_owned(),
                         );
                     }

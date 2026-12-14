@@ -22,12 +22,12 @@ pub mod execution_semantics;
 pub mod extensions;
 mod graph_cardinality;
 pub mod identity;
-mod lowering;
+pub mod lowering;
 pub mod parser;
 pub mod realtime;
 pub mod schema;
 pub mod session_state;
-mod state_plan;
+pub mod state_plan;
 pub mod task_profiles;
 pub mod tool_protocol;
 pub mod transcription;
@@ -41,7 +41,6 @@ pub use graph_cardinality::{
     is_single_decoder_workflow, sole_decoder_component,
 };
 pub use identity::{IDENTITY_SCHEME, semantic_identity, semantic_identity_of_str};
-pub use lowering::{CompiledWorkflow, compile_workflow};
 pub use parser::{
     METADATA_FILE_NAMES, MtpProposerSpec, SpeculatorConfigSource, SpeculatorDescriptor,
     SpeculatorProposerKind, SpeculatorProposerStatus, find_metadata_path,
@@ -49,17 +48,53 @@ pub use parser::{
     load_metadata_package, load_metadata_with_identity, load_pipeline_spec, parse_metadata,
     parse_metadata_json, resolve_package_artifact,
 };
-pub use schema::*;
+// Explicit root allowlist of curated schema types (never `pub use schema::*`
+// so newly added internal schema items stay scoped under `schema::*`).
+pub use schema::{
+    AdapterArtifact, AdapterCacheContract, AdapterEvictionPolicy, AdapterFactorStorage,
+    AdapterFactorStoragePair, AdapterPlanningContract, AdapterProvenance, AdapterScaleEncoding,
+    AdapterSelectionContract, AdapterServiceContract, AdapterSourceParameterIdentity,
+    AdapterSourceParameterStorage, AdapterTargetBinding, AdapterTargetRequest,
+    AdapterWeightArtifact, AdapterWeightFormat, AdapterWorkflowSelectionPorts, AttentionConfig,
+    AudioPreprocessingProgram, AudioTransform, BatchLayout, CandidateTreeTopology,
+    ComponentBatchCapacity, ComponentContract, ComponentImplementation, ComponentPorts,
+    CompressedRecordFormat, CompressionRatio, CompressionRecurrence, DFlashBlockLayout,
+    DFlashConditioning, DFlashOutputProjection, DFlashOutputs, DFlashProjectionLayout,
+    DFlashSharedWeights, DFlashStateCommit, DFlashStructure, DecisionAttentionDirection,
+    DecisionBooleanCriteria, DecisionBooleanOrder, DecisionChoices, DecisionConfidence,
+    DecisionInputPolicy, DecisionInstructions, DecisionKind, DecisionLegend, DecisionOption,
+    DecisionOrder, DecisionPieceText, DecisionScore, DecisionSetExecution, DecisionSetMediaOrder,
+    DecisionSetSpec, DecisionSpanCodes, DecisionVariants, DecoderAbi, DecoderStateGroup,
+    DecoderStateInitializer, DecoderStateInitializerOrigin, DecoderStatePort, DeviceKind,
+    EffectContract, EffectRetryClass, EncodedMediaKind, EquivalenceClass, GenerationContract,
+    GenerationDefaults, GenerationOverride, GenerationOverrideConstraint, HardwareRequirements,
+    InferenceMetadata, InfillOrder, KeyedWeightFileSpec, KeyedWeightFormat, KvCacheLayout,
+    KvNamedLayout, KvOwnership, KvStrideDim, LiteralValue, LoopStatePair, LoraTargetDescriptor,
+    LoraTargetManifest, LoraTargetSlice, MediaContainer, MediaDelivery, MediaEncoding,
+    MediaOutputContract, ModelCapabilities, MtpConditioningInitialization, MtpHiddenLayout,
+    MtpHiddenStateLayout, MtpKernelStateLifetime, MtpProposalState, MtpWeightSource, OutputStage,
+    OwnershipLevel, PACK_OFFSETS_CONTENT, PACK_OWNER_CONTENT, PackageFacts, PackedSpokenPolicy,
+    PipelineSpec, PixelValueRange, PoolingKind, PortRole, PositionProgram, PreprocessingSpec,
+    ProfileRequirement, QuantizationIntent, RealtimeInputs, RealtimeMode, RealtimeSelections,
+    RealtimeSpec, RealtimeTextFraming, RuntimeConfigurable, RuntimeInputRole, ScalarValue,
+    SemanticInputRole, SequenceInputKind, SequenceLengthScalarBroadcast, SessionContinuation,
+    SessionLeaseContract, SessionMutationPolicy, ShapeRecurrence, SpeculativeAcceptedPath,
+    SpeculativeContract, SpeculativeProposalExecution, SpeculativeRecurrenceBinding,
+    SpeculativeValueRef, SpeculativeVerification, SpeculativeVocabulary, SpeculatorConfig,
+    StateAliasing, StateGroupCapabilities, StateGroupProperties, StateKind, StateManagement,
+    StatePortAccess, StatePortAlias, StatePortRole, StateReleaseBoundary, StateReuse, StateUpdate,
+    StaticCacheIoSpec, TargetVerification, TaskProfile, TensorContract, TensorDimension,
+    TokenEmbeddingSource, TokenFacts, TokenizerArtifactFormat, TokenizerFacts,
+    ToolProtocolDeclaration, VisionOutputBinding, VisionPreprocessingProgram, VisionSizeSpec,
+    VisionTransform, WorkflowBranchOutput, WorkflowCarry, WorkflowComponent, WorkflowEmitMode,
+    WorkflowInput, WorkflowInputSource, WorkflowLoopCarry, WorkflowLoopCarrySource,
+    WorkflowLoopIteration, WorkflowLoopTermination, WorkflowManifest, WorkflowNode, WorkflowOutput,
+    WorkflowOutputFamily, WorkflowOutputRole, WorkflowPublicationMode, WorkflowSpec,
+    WorkflowStateCell, WorkflowStateClass, WorkflowStateScope, WorkflowStep, WorkflowStoragePolicy,
+    WorkflowView,
+};
 pub use session_state::{
     SessionStateCarrier, SessionStateFacts, classify_session_state, session_group_aliases,
-};
-pub use state_plan::{
-    ResolvedStateCell, ResolvedStateGroup, ResolvedStateGroupMember, ResolvedStatePlan,
-    ResolvedStatePort, StateCarrySource, StateCarrySourceKind, StateCoordinateAxis,
-    StateCoordinateDomain, StateFinalWriter, StateIdentity, StateLifecycle, StateReader,
-    StateSemanticRole, StateServiceParticipation, StateSnapshotParticipation, StateSource,
-    StateTransactionParticipation, StateUpdateRelation, StateWriter, resolve_state_plan,
-    validate_state_plan,
 };
 pub use tool_protocol::{
     MAX_TOOL_CALL_ID_BYTES, MAX_TOOL_CALLS, MAX_TOOL_NAME_BYTES, MAX_TOOL_PAYLOAD_BYTES, ToolCall,
@@ -78,10 +113,9 @@ pub use version::{
     MULTIMODAL_DECISION_SCHEMA_VERSION, MULTIMODAL_RERANKING_SCHEMA_VERSION,
     OUTPUT_PROTOCOL_SCHEMA_VERSION, PUBLICATION_MODE_SCHEMA_VERSION,
     SIGNED_ADAPTER_ALPHA_SCHEMA_VERSION, SUPPORTED_SCHEMA_VERSION, SUPPORTED_SCHEMA_VERSIONS,
-    WORLD_MODEL_WORKFLOW_SCHEMA_VERSION,
     SchemaDocumentContext, SchemaFamily, SchemaVersion, SchemaVersionError,
     SupportedSchemaVersions, TOKEN_AUTHORITY_SCHEMA_VERSION, TOOL_PROTOCOL_SCHEMA_VERSION,
-    UnsupportedSchemaVersion,
+    UnsupportedSchemaVersion, WORLD_MODEL_WORKFLOW_SCHEMA_VERSION,
 };
 
 /// Generates the inference-metadata JSON Schema with deterministic object-key ordering.
@@ -112,6 +146,7 @@ fn sort_json_object_keys(value: &mut serde_json::Value) {
 }
 
 /// Error type for metadata operations.
+#[non_exhaustive]
 #[derive(Debug, thiserror::Error)]
 pub enum MetadataError {
     #[error("IO error: {0}")]

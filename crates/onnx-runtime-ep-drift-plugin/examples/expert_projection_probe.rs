@@ -86,13 +86,13 @@ fn main() -> anyhow::Result<()> {
         .insert("transB".into(), Attribute::Int(1));
     graph.insert_node(projection);
     let provider = Arc::new(PluginExecutionProvider::new(
-        onnx_runtime_session::NativePluginSpec::host(
+        onnx_runtime_session::plugin_interop::NativePluginSpec::host(
             PathBuf::from(plugin),
             Some("ml_drift:metal".into()),
             "ml_drift",
             "metal",
             Default::default(),
-            onnx_runtime_session::HostPluginPlacement::Exclusive,
+            onnx_runtime_session::plugin_interop::HostPluginPlacement::Exclusive,
         )?,
         cpu.clone(),
     )?);
@@ -107,7 +107,7 @@ fn main() -> anyhow::Result<()> {
                 .graph()
                 .nodes
                 .values()
-                .all(onnx_runtime_session::is_plugin_fused_node),
+                .all(onnx_runtime_session::plugin_interop::is_plugin_fused_node),
         "projection did not compile as one Drift partition"
     );
     let activation = (0..k)

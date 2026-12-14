@@ -675,7 +675,8 @@ impl ExecutionIsland {
             let Some(device_id) = self.session.cuda_device_id() else {
                 return;
             };
-            let Ok(memory) = onnx_genai_model_io::cuda_rt::device_memory_info(device_id) else {
+            let Ok(memory) = onnx_genai_model_io::interop::cuda::device_memory_info(device_id)
+            else {
                 return;
             };
             let free = memory.free_bytes as u64;
@@ -2595,9 +2596,10 @@ pipeline:
 
         let models = onnx_genai_ort::PipelineModels::load(&root).unwrap();
         let workflow = models.directory.spec.workflow.clone();
-        let mut graph = onnx_genai_metadata::compile_workflow(workflow.view())
+        let mut graph = onnx_genai_metadata::lowering::compile_workflow(workflow.view())
             .unwrap()
-            .graph;
+            .graph()
+            .clone();
         let islands = plan_execution_islands(
             &mut graph,
             &workflow,

@@ -235,7 +235,7 @@ pub enum ExecutorArtifactState {
 /// A report has no public `Complete` state that an external caller can mint:
 ///
 /// ```compile_fail
-/// use onnx_runtime_ep_api::ExecutorArtifactState;
+/// use onnx_runtime_ep_api::executor_artifacts::ExecutorArtifactState;
 ///
 /// let _forged = ExecutorArtifactState::Complete;
 /// ```

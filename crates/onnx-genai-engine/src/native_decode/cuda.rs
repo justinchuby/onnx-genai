@@ -679,8 +679,8 @@ impl CudaStepProfile {
         // decode steps this profiler exists to time. A caller that wants its
         // stats asks for them with `enable_activation_memory_plan_for_process`
         // or `NXRT_ACTIVATION_MEMORY_PLAN=1`.
-        onnx_runtime_session::enable_exec_phase_profile_for_process();
-        onnx_runtime_session::reset_exec_phase_profile();
+        onnx_runtime_session::diagnostics::enable_exec_phase_profile_for_process();
+        onnx_runtime_session::diagnostics::reset_exec_phase_profile();
         Some(Self {
             past_len,
             total_len,
@@ -698,7 +698,7 @@ impl CudaStepProfile {
         let vram_alloc_ms = ns_to_ms(delta.vram_alloc_ns);
         let vram_free_ms = ns_to_ms(delta.vram_free_ns);
         let vram_free_sync_ms = ns_to_ms(delta.vram_free_sync_ns);
-        let phase_stats = onnx_runtime_session::exec_phase_stats();
+        let phase_stats = onnx_runtime_session::diagnostics::exec_phase_stats();
         let phase_ms = |phase: &str| -> f64 {
             phase_stats
                 .iter()
@@ -7634,8 +7634,9 @@ fn read_aux_hidden_last_row(
 
 #[cfg(feature = "native-cuda")]
 fn native_cuda_device_barrier(session: &InferenceSession) -> anyhow::Result<()> {
-    let _guard = onnx_genai_model_io::cuda_rt::DeviceGuard::set(session.device_id().index as i32)?;
-    onnx_genai_model_io::cuda_rt::device_synchronize()?;
+    let _guard =
+        onnx_genai_model_io::interop::cuda::DeviceGuard::set(session.device_id().index as i32)?;
+    onnx_genai_model_io::interop::cuda::device_synchronize()?;
     Ok(())
 }
 
@@ -7646,7 +7647,7 @@ fn native_cuda_device_barrier(_session: &InferenceSession) -> anyhow::Result<()>
 
 #[cfg(feature = "native-cuda")]
 fn native_cuda_memset_zero(dst: usize, bytes: usize) -> anyhow::Result<()> {
-    onnx_genai_model_io::cuda_rt::memset_zero(dst, bytes)?;
+    onnx_genai_model_io::interop::cuda::memset_zero(dst, bytes)?;
     Ok(())
 }
 
@@ -7772,7 +7773,7 @@ fn copy_kv_prefix_device_to_device(
         let dst_offset = block
             .checked_mul(new_stride)
             .context("CUDA KV grow copy destination offset overflow")?;
-        onnx_genai_model_io::cuda_rt::memcpy_device_to_device(
+        onnx_genai_model_io::interop::cuda::memcpy_device_to_device(
             dst + dst_offset,
             src + src_offset,
             segment_bytes,
@@ -7832,11 +7833,14 @@ fn copy_kv_prefix_device_to_device_in_place(
             InPlaceCopyRoute::Scratch => {
                 let src_start = ptr + src_offset;
                 let mut scratch = vec![0u8; segment_bytes];
-                onnx_genai_model_io::cuda_rt::memcpy_device_to_host(&mut scratch, src_start)?;
-                onnx_genai_model_io::cuda_rt::memcpy_host_to_device(ptr + dst_offset, &scratch)?;
+                onnx_genai_model_io::interop::cuda::memcpy_device_to_host(&mut scratch, src_start)?;
+                onnx_genai_model_io::interop::cuda::memcpy_host_to_device(
+                    ptr + dst_offset,
+                    &scratch,
+                )?;
             }
             InPlaceCopyRoute::DeviceToDevice => {
-                onnx_genai_model_io::cuda_rt::memcpy_device_to_device(
+                onnx_genai_model_io::interop::cuda::memcpy_device_to_device(
                     ptr + dst_offset,
                     ptr + src_offset,
                     segment_bytes,
@@ -7951,7 +7955,7 @@ fn copy_kv_prefix_device_to_device(
 pub(crate) fn cuda_device_memory_snapshot(
     device_id: i32,
 ) -> anyhow::Result<CudaDeviceMemorySnapshot> {
-    let memory = onnx_genai_model_io::cuda_rt::device_memory_info(device_id)
+    let memory = onnx_genai_model_io::interop::cuda::device_memory_info(device_id)
         .context("query CUDA free device memory for native KV capacity")?;
     Ok(CudaDeviceMemorySnapshot {
         free_bytes: memory.free_bytes,

@@ -10,7 +10,8 @@ use std::{
     sync::Arc,
 };
 
-use onnx_runtime_ep_api::{ExecutionProvider, ExecutorKernelScope};
+use onnx_runtime_ep_api::ExecutionProvider;
+use onnx_runtime_ep_api::executor_artifacts::ExecutorKernelScope;
 use onnx_runtime_ir::graph_rewrite::{OptimizationPass, PassContext};
 use onnx_runtime_ir::{Graph, GraphView, GraphViewCache};
 use onnx_runtime_optimizer::DeadNodeElimination;
@@ -86,7 +87,7 @@ pub(crate) fn rewritten_whole_graph_claim(
     provider: &dyn ExecutionProvider,
     entries: &[KernelRegistryEntry],
     exclusions: OperatorExclusions,
-) -> Result<Option<onnx_runtime_ep_api::SubgraphClaim>, String> {
+) -> Result<Option<onnx_runtime_ep_api::abi::SubgraphClaim>, String> {
     if original
         .nodes
         .values()
@@ -134,7 +135,7 @@ pub(crate) fn rewritten_whole_graph_claim(
             }
         }
     }
-    Ok(Some(onnx_runtime_ep_api::SubgraphClaim {
+    Ok(Some(onnx_runtime_ep_api::abi::SubgraphClaim {
         ep_id: onnx_runtime_ep_api::EpId(0),
         node_ids: nodes.into_iter().map(|node| view.node_id(node)).collect(),
         input_values: inputs,
@@ -157,7 +158,7 @@ pub(crate) fn rewritten_region_claims(
     provider: &dyn ExecutionProvider,
     entries: &[KernelRegistryEntry],
     exclusions: OperatorExclusions,
-) -> Result<Vec<onnx_runtime_ep_api::SubgraphClaim>, String> {
+) -> Result<Vec<onnx_runtime_ep_api::abi::SubgraphClaim>, String> {
     let seeded = seed_metadata(original, metadata);
     let mut proposals = Vec::new();
     for pass in provider.custom_passes() {
@@ -272,7 +273,7 @@ pub(crate) fn rewritten_region_claims(
             continue;
         }
         claimed.extend(region);
-        claims.push(onnx_runtime_ep_api::SubgraphClaim {
+        claims.push(onnx_runtime_ep_api::abi::SubgraphClaim {
             ep_id: onnx_runtime_ep_api::EpId(0),
             node_ids: members,
             input_values: inputs,
@@ -287,12 +288,12 @@ pub(crate) fn rewritten_region_claims(
 /// the same rewrite pipeline that will compile it.
 pub(crate) fn coalesce_validated_claims(
     view: &GraphView<'_>,
-    claims: Vec<onnx_runtime_ep_api::SubgraphClaim>,
+    claims: Vec<onnx_runtime_ep_api::abi::SubgraphClaim>,
     metadata: &HashMap<String, Arc<onnx_runtime_ir::TensorData>>,
     provider: &dyn ExecutionProvider,
     entries: &[KernelRegistryEntry],
     exclusions: OperatorExclusions,
-) -> Vec<onnx_runtime_ep_api::SubgraphClaim> {
+) -> Vec<onnx_runtime_ep_api::abi::SubgraphClaim> {
     let Some(groups) = onnx_runtime_ep_api::abi::OrtGraphView::new(view).coalesce_claims(&claims)
     else {
         return claims;
@@ -552,7 +553,8 @@ mod tests {
 
     #[test]
     fn adjacent_claims_merge_only_with_an_admitted_combined_boundary() {
-        use onnx_runtime_ep_api::{EpId, SubgraphClaim};
+        use onnx_runtime_ep_api::EpId;
+        use onnx_runtime_ep_api::abi::SubgraphClaim;
 
         let mut graph = silu_graph(false);
         let provider = onnx_runtime_ep_cpu::CpuExecutionProvider::for_ort_plugin().unwrap();

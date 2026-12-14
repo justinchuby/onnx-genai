@@ -64,13 +64,13 @@ fn graph(n: usize, heads: usize, query_heads: usize, width: usize) -> Graph {
 fn benchmark() -> anyhow::Result<()> {
     let plugin = PathBuf::from(std::env::var_os("NXRT_ML_DRIFT_TEST_PLUGIN").unwrap());
     let ep = Arc::new(PluginExecutionProvider::new(
-        onnx_runtime_session::NativePluginSpec::host(
+        onnx_runtime_session::plugin_interop::NativePluginSpec::host(
             plugin,
             Some("ml_drift:metal".into()),
             "ml_drift",
             "metal",
             Default::default(),
-            onnx_runtime_session::HostPluginPlacement::Exclusive,
+            onnx_runtime_session::plugin_interop::HostPluginPlacement::Exclusive,
         )?,
         Arc::new(CpuExecutionProvider::new()?),
     )?);

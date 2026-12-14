@@ -7130,7 +7130,9 @@ mod tests {
     #[test]
     #[ignore = "requires NVIDIA CUDA device 0 and a trusted CUDA cdylib; set NXRT_CUDA_PLUGIN_PATH"]
     fn resident_named_growing_governed_cuda_shared_image() -> anyhow::Result<()> {
-        use onnx_runtime_session::{PluginDeviceFactory, PluginDeviceGeometry};
+        use onnx_runtime_session::{
+            plugin_interop::PluginDeviceFactory, plugin_interop::PluginDeviceGeometry,
+        };
         let path = std::env::var_os("NXRT_CUDA_PLUGIN_PATH").context(
             "set NXRT_CUDA_PLUGIN_PATH to the separately built CUDA-enabled plugin cdylib",
         )?;

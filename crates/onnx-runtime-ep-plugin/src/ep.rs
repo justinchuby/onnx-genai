@@ -680,7 +680,7 @@ fn ep_get_capability_inner(
                     if graph_kernel {
                         if owns_initializers
                             || ep.executor_kernel_scope(ir_node)
-                                == onnx_runtime_ep_api::ExecutorKernelScope::Required
+                                == onnx_runtime_ep_api::executor_artifacts::ExecutorKernelScope::Required
                         {
                             return false;
                         }
@@ -981,7 +981,7 @@ pub(crate) fn query_plugin_capabilities(
     entries: &[KernelRegistryEntry],
     exclusions: OperatorExclusions,
     mut node_admissible: impl FnMut(NodeIndex, bool) -> bool,
-) -> onnx_runtime_ep_api::Result<Vec<onnx_runtime_ep_api::SubgraphClaim>> {
+) -> onnx_runtime_ep_api::Result<Vec<onnx_runtime_ep_api::abi::SubgraphClaim>> {
     onnx_runtime_ep_api::abi::OrtGraphView::new(view).query_capabilities_filtered(
         ep,
         |index, graph_kernel| {
@@ -1516,7 +1516,7 @@ fn ep_compile_inner(
 
             let compiled = exported.ep.with(|ep| {
                 if graph_kernel {
-                    if ep.executor_kernel_scope(node) == onnx_runtime_ep_api::ExecutorKernelScope::Required {
+                    if ep.executor_kernel_scope(node) == onnx_runtime_ep_api::executor_artifacts::ExecutorKernelScope::Required {
                         return Err(onnx_runtime_ep_api::EpError::KernelFailed(format!("graph node #{} requires a native executor namespace; it cannot compile in an unscoped ORT callback", node.id.0)));
                     }
                     ep.get_graph_kernel(onnx_runtime_ep_api::GraphKernelRequest { initializer_resolver: None, execution_resources: None,
@@ -3153,7 +3153,7 @@ mod tests {
             plugin_claims[0].node_ids.as_slice(),
             &[cast_id, unsigned_id]
         );
-        let passes_final_filter = |claim: &onnx_runtime_ep_api::SubgraphClaim| {
+        let passes_final_filter = |claim: &onnx_runtime_ep_api::abi::SubgraphClaim| {
             claim
                 .node_ids
                 .iter()

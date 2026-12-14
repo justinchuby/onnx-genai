@@ -149,7 +149,7 @@ fn fixture(
 
 fn measure(device: &str, build: impl Fn(Graph) -> InferenceSession) {
     use std::{hint::black_box, time::Instant};
-    onnx_runtime_session::enable_activation_memory_plan_for_process();
+    onnx_runtime_session::diagnostics::enable_activation_memory_plan_for_process();
     for (workload, fused_op) in [
         (Workload::MatMul(1), "BlockQuantizedMatMul"),
         (Workload::MatMul(64), "BlockQuantizedMatMul"),

@@ -1144,13 +1144,13 @@ fn mlx_tensor_body_executes_runtime_experts_without_cpu_fallback() {
         .expect("set NXRT_MLX_PLUGIN_PATH to the real MLX plugin library");
     let host = provider(Arc::new(WeightStore::new()));
     let ep = crate::PluginExecutionProvider::new(
-        crate::NativePluginSpec::host(
+        crate::plugin_interop::NativePluginSpec::host(
             path.into(),
             None,
             "mlx_test",
             "mlx",
             Default::default(),
-            crate::HostPluginPlacement::AllowCpuFallback,
+            crate::plugin_interop::HostPluginPlacement::AllowCpuFallback,
         )
         .unwrap(),
         host.clone(),
@@ -1414,16 +1414,16 @@ fn mlx_plugin_rejects_invalid_cold_configuration() {
         Arc::new(CpuExecutionProvider::initialized_with_resources(Default::default()).unwrap());
     for strict in [false, true] {
         let ep = crate::PluginExecutionProvider::new(
-            crate::NativePluginSpec::host(
+            crate::plugin_interop::NativePluginSpec::host(
                 path.clone().into(),
                 None,
                 "mlx",
                 "mlx",
                 options.clone(),
                 if strict {
-                    crate::HostPluginPlacement::Exclusive
+                    crate::plugin_interop::HostPluginPlacement::Exclusive
                 } else {
-                    crate::HostPluginPlacement::AllowCpuFallback
+                    crate::plugin_interop::HostPluginPlacement::AllowCpuFallback
                 },
             )
             .unwrap(),
@@ -1444,13 +1444,13 @@ fn mlx_plugin_rejects_invalid_cold_configuration() {
         );
     }
     let ep = crate::PluginExecutionProvider::new(
-        crate::NativePluginSpec::host(
+        crate::plugin_interop::NativePluginSpec::host(
             path.into(),
             None,
             "mlx",
             "mlx",
             Default::default(),
-            crate::HostPluginPlacement::Exclusive,
+            crate::plugin_interop::HostPluginPlacement::Exclusive,
         )
         .unwrap(),
         cpu,
@@ -1603,13 +1603,13 @@ fn check_whole_packed_moe(
     };
     let ep = Arc::new(
         crate::PluginExecutionProvider::new(
-            crate::NativePluginSpec::host(
+            crate::plugin_interop::NativePluginSpec::host(
                 path.into(),
                 None,
                 "mlx_whole_moe",
                 "mlx",
                 session_options,
-                crate::HostPluginPlacement::Exclusive,
+                crate::plugin_interop::HostPluginPlacement::Exclusive,
             )
             .unwrap(),
             host,
