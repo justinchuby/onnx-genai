@@ -6149,6 +6149,11 @@ fn infer_shapes(
                         out.push(d);
                         known_prod *= d;
                     }
+                    0 => {
+                        // allowzero == true: preserve literal 0 dimension.
+                        out.push(0);
+                        known_prod = 0;
+                    }
                     -1 => {
                         if infer_idx.is_some() {
                             return Err("Reshape: only one -1 dimension allowed".into());
@@ -9319,6 +9324,23 @@ fn after() {}
         )
         .unwrap();
         assert_eq!(res, vec![vec![2, 12, 1]]);
+    }
+
+    #[test]
+    fn reshape_allowzero_preserves_literal_zero_dim() {
+        let d = [1usize, 8, 0, 4, 4];
+        let dst = [0i64, 0, 16, 4, 1];
+        let data_view = view(&d, &dst);
+        let shape_data: [i64; 5] = [1, 4, 0, 4, 4];
+        let sshape = [5usize];
+        let sst = [1i64];
+        let shape_view = i64_view(&shape_data, &sshape, &sst);
+        let res = infer(
+            &ShapeInference::ReshapeData { allowzero: true },
+            &[data_view, shape_view],
+        )
+        .unwrap();
+        assert_eq!(res, vec![vec![1, 4, 0, 4, 4]]);
     }
 
     // ── Slice (data-dependent) ────────────────────────────────────────────────
