@@ -687,8 +687,9 @@ impl<'a> Cache<'a> {
         };
 
         if parallel {
-            if let Some(spmd) = crate::decode_spmd::pools() {
-                spmd.dispatch_index_tasks(total_slabs, &run_slab);
+            if crate::kernels::decoded_projection::in_explicit_rayon_pool() {
+                use rayon::prelude::*;
+                (0..total_slabs).into_par_iter().for_each(run_slab);
             } else {
                 crate::task_runtime::for_each_range(total_slabs, 1, |start, end| {
                     for slab in start..end {

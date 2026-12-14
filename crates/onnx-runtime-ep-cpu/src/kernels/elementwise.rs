@@ -383,6 +383,85 @@ fn binary_contiguous_typed<T: NumericElem>(
     n: usize,
     exact_alias: bool,
 ) {
+    // Parallelize large contiguous elementwise ops (e.g. prefill residual Add /
+    // SwiGLU Mul over `[512, 2048]` = 1M f32s) across `task_runtime` workers so
+    // DRAM-bound binary ops saturate multi-channel memory bandwidth instead of
+    // stalling on one core. Each `[start..end)` sub-range reads `lhs[i], rhs[i]`
+    // and writes `out[i]` strictly disjointly (safe even under exact-start alias).
+    const PARALLEL_THRESHOLD: usize = 65_536;
+    const MIN_GRAIN: usize = 16_384;
+    if n >= PARALLEL_THRESHOLD
+        && std::mem::size_of::<T>() == std::mem::size_of::<f32>()
+        && output.dtype == DataType::Float32
+        && !crate::kernels::decoded_projection::in_explicit_rayon_pool()
+    {
+        let lhs_addr = inputs[0].data_ptr::<f32>() as usize;
+        let rhs_addr = inputs[1].data_ptr::<f32>() as usize;
+        let out_addr = output.data_ptr_mut::<f32>() as usize;
+        crate::task_runtime::for_each_range(n, MIN_GRAIN, |start, end| {
+            let len = end - start;
+            // SAFETY: caller verified contiguous Host Float32 buffers of `n`
+            // elements and any aliasing is exact-start (`ptr == out_ptr`), so
+            // disjoint `[start..end)` ranges never race.
+            let lhs_p = unsafe { (lhs_addr as *const f32).add(start) };
+            let rhs_p = unsafe { (rhs_addr as *const f32).add(start) };
+            let out_p = unsafe { (out_addr as *mut f32).add(start) };
+            if exact_alias {
+                match op {
+                    BinOp::Sum => {
+                        for i in 0..len {
+                            unsafe { *out_p.add(i) = *lhs_p.add(i) + *rhs_p.add(i) };
+                        }
+                    }
+                    BinOp::Sub => {
+                        for i in 0..len {
+                            unsafe { *out_p.add(i) = *lhs_p.add(i) - *rhs_p.add(i) };
+                        }
+                    }
+                    BinOp::Mul => {
+                        for i in 0..len {
+                            unsafe { *out_p.add(i) = *lhs_p.add(i) * *rhs_p.add(i) };
+                        }
+                    }
+                    BinOp::Div => {
+                        for i in 0..len {
+                            unsafe { *out_p.add(i) = *lhs_p.add(i) / *rhs_p.add(i) };
+                        }
+                    }
+                    _ => unreachable!("binary_contiguous only runs on Sum/Sub/Mul/Div"),
+                }
+            } else {
+                let lhs = unsafe { std::slice::from_raw_parts(lhs_p, len) };
+                let rhs = unsafe { std::slice::from_raw_parts(rhs_p, len) };
+                let out = unsafe { std::slice::from_raw_parts_mut(out_p, len) };
+                match op {
+                    BinOp::Sum => {
+                        for ((o, &a), &b) in out.iter_mut().zip(lhs).zip(rhs) {
+                            *o = a + b;
+                        }
+                    }
+                    BinOp::Sub => {
+                        for ((o, &a), &b) in out.iter_mut().zip(lhs).zip(rhs) {
+                            *o = a - b;
+                        }
+                    }
+                    BinOp::Mul => {
+                        for ((o, &a), &b) in out.iter_mut().zip(lhs).zip(rhs) {
+                            *o = a * b;
+                        }
+                    }
+                    BinOp::Div => {
+                        for ((o, &a), &b) in out.iter_mut().zip(lhs).zip(rhs) {
+                            *o = a / b;
+                        }
+                    }
+                    _ => unreachable!("binary_contiguous only runs on Sum/Sub/Mul/Div"),
+                }
+            }
+        });
+        return;
+    }
+
     if exact_alias {
         let lhs_ptr = inputs[0].data_ptr::<T>();
         let rhs_ptr = inputs[1].data_ptr::<T>();
@@ -2020,6 +2099,57 @@ mod tests {
             out.to_f32(),
             vec![37., 40.666_668, 44.333_332, 38., 41.666_668, 45.333_332]
         );
+    }
+
+    #[test]
+    fn binary_contiguous_f32_parallel_matches_scalar_including_in_place_alias() {
+        let n = 70_013usize; // > 65_536 parallel threshold, non-multiple of chunk/SIMD width
+        let a_vals: Vec<f32> = (0..n).map(|i| (i as f32 * 0.125) - 4000.0).collect();
+        let b_vals: Vec<f32> = (0..n).map(|i| ((i % 97) as f32) + 1.5).collect();
+        for (op, name) in [
+            (BinOp::Sum, "Add"),
+            (BinOp::Sub, "Sub"),
+            (BinOp::Mul, "Mul"),
+            (BinOp::Div, "Div"),
+        ] {
+            let a = Owned::f32(&[n], &a_vals);
+            let b = Owned::f32(&[n], &b_vals);
+            let mut out = Owned::zeros_f32(&[n]);
+            run_bin(op, &a, &b, &mut out);
+            let got = out.to_f32();
+            for i in 0..n {
+                let want = match op {
+                    BinOp::Sum => a_vals[i] + b_vals[i],
+                    BinOp::Sub => a_vals[i] - b_vals[i],
+                    BinOp::Mul => a_vals[i] * b_vals[i],
+                    BinOp::Div => a_vals[i] / b_vals[i],
+                    _ => unreachable!(),
+                };
+                assert_eq!(got[i].to_bits(), want.to_bits(), "{name} mismatch at {i}");
+            }
+            // In-place exact alias (`output` shares backing with `a`).
+            let mut aliased = a_vals.clone();
+            let shape = [n];
+            let strides = [1i64];
+            let a_view = TensorView::new(
+                onnx_runtime_ep_api::DevicePtr(aliased.as_ptr().cast()),
+                DataType::Float32,
+                &shape,
+                &strides,
+                a.view().device,
+            );
+            let out_view = TensorMut::new(
+                onnx_runtime_ep_api::DevicePtrMut(aliased.as_mut_ptr().cast()),
+                DataType::Float32,
+                &shape,
+                &strides,
+                a.view().device,
+            );
+            BinaryKernel { op, flops: None }
+                .execute(&[a_view, b.view()], &mut [out_view])
+                .unwrap();
+            assert_eq!(aliased, got, "{name} in-place exact alias mismatch");
+        }
     }
 
     #[test]
