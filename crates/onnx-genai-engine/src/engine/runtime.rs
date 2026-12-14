@@ -2529,16 +2529,22 @@ impl Engine {
             )?;
             result.prepare_history(history)
         });
-        let result = match result {
-            Ok(prepared) => {
+        super::turn_lifecycle::resolve_turn(
+            "native cold",
+            self,
+            turn,
+            control,
+            result,
+            |engine, turn, prepared| {
                 let committed = turn.commit()?;
-                self.native_sessions
+                engine
+                    .native_sessions
                     .get_mut(&retained)
                     .expect("exclusive Native commit retains its logical owner")
                     .commit_version = next_version;
                 let (mut result, history, map) = prepared.complete(committed)?;
-                let stamp = self.touch_native_session();
-                let state = self
+                let stamp = engine.touch_native_session();
+                let state = engine
                     .native_sessions
                     .get_mut(&retained)
                     .expect("admitted default cache remains until commit");
@@ -2548,46 +2554,22 @@ impl Engine {
                     state.ngram_checkpoint = Some(map);
                 }
                 state.last_access = stamp;
-                self.native_active_session = Some(retained);
-                self.evict_native_sessions(retained);
-                result.retained_cache_tokens = self
+                engine.native_active_session = Some(retained);
+                engine.evict_native_sessions(retained);
+                result.retained_cache_tokens = engine
                     .native_session
                     .as_ref()
                     .context("committed Native cache is absent")?
                     .current_len();
-                if let Some(control) = control {
-                    control.finish_commit();
-                }
-                Ok(result)
-            }
-            Err(error) => {
-                if let Some(control) = control {
-                    control.abort_commit();
-                }
-                match turn.abort(
-                    self,
-                    if error
-                        .downcast_ref::<crate::pipeline::GenerationCancelled>()
-                        .is_some()
-                    {
-                        crate::pipeline::TurnAbortReason::Cancellation
-                    } else {
-                        crate::pipeline::TurnAbortReason::ExecutionFailure
-                    },
-                ) {
-                    Ok(_) => Err(error),
-                    Err(rollback) => Err(error.context(format!(
-                        "atomic native cold turn failed and its baseline restoration also \
-                         failed: {rollback:#}"
-                    ))),
-                }
-            }
-        };
-        self.scheduler.complete(scheduler_session_id);
-        result.and_then(|result| {
-            staged_output.flush(callback)?;
-            Ok(result)
-        })
+                Ok((result, ()))
+            },
+            |_, _| Ok(()),
+            |engine, turn, reason| turn.abort(engine, reason).map(|_| ()),
+            |engine| {
+                engine.scheduler.complete(scheduler_session_id);
+            },
+            |(), _| staged_output.flush(callback),
+        )
     }
 
     #[cfg(not(feature = "native-backend"))]
@@ -2938,39 +2920,42 @@ impl Engine {
                             retained_cache_tokens: 0,
                         })
                     })();
-                    match result {
-                        Ok(mut result) => {
-                            turn.commit(self)?;
-                            if let Some(control) = &control {
-                                control.finish_commit();
-                            }
+                    let mut ctx = (&mut *self, Some(state));
+                    super::turn_lifecycle::resolve_turn_without_publication(
+                        "prompt-only decoder",
+                        &mut ctx,
+                        turn,
+                        control.as_ref(),
+                        result,
+                        |(engine, _), turn, result| {
+                            turn.commit(engine)?;
+                            Ok(result)
+                        },
+                        |(engine, state), result| {
+                            let state = state.as_ref().expect("admitted prefill session state");
                             if let Err(error) =
-                                self.insert_cached_prefixes(session, &state, tokens.len())
+                                engine.insert_cached_prefixes(session, state, tokens.len())
                             {
-                                tracing::debug!(%error, "prefill committed but optional prefix publication failed");
+                                tracing::debug!(
+                                    %error,
+                                    "prefill committed but optional prefix publication failed"
+                                );
                             }
                             result.retained_cache_tokens =
-                                retained_prefix_cache_tokens(&mut self.prefix_cache, &tokens);
-                            Ok(result)
-                        }
-                        Err(error) => {
-                            if let Some(control) = &control {
-                                control.abort_commit();
+                                retained_prefix_cache_tokens(&mut engine.prefix_cache, &tokens);
+                            Ok(())
+                        },
+                        |(engine, state), turn, reason| {
+                            let state = state.as_mut().expect("admitted prefill session state");
+                            turn.abort(engine, session, state, reason).map(|_| ())
+                        },
+                        |(engine, state)| {
+                            if let Some(state) = state.take() {
+                                engine.sessions.insert(session, state);
                             }
-                            let reason =
-                                if error.downcast_ref::<crate::GenerationCancelled>().is_some() {
-                                    crate::pipeline::TurnAbortReason::Cancellation
-                                } else {
-                                    crate::pipeline::TurnAbortReason::ExecutionFailure
-                                };
-                            if let Err(rollback) = turn.abort(self, session, &mut state, reason) {
-                                return Err(error.context(format!("prompt-only decoder transaction failed and baseline restoration also failed: {rollback:#}")));
-                            }
-                            Err(error)
-                        }
-                    }
+                        },
+                    )
                 })();
-                self.sessions.insert(session, state);
                 outcome
             })();
             self.scheduler.complete(session);
@@ -3102,11 +3087,16 @@ impl Engine {
                     )?,
                 ))
             });
-            match result {
-                Ok((result, history)) => {
+            super::turn_lifecycle::resolve_turn_without_publication(
+                "native prompt-only",
+                self,
+                turn,
+                control,
+                result,
+                |engine, turn, (result, history)| {
                     turn.commit()?;
-                    let last_access = self.touch_native_session();
-                    let state = self
+                    let last_access = engine.touch_native_session();
+                    let state = engine
                         .native_sessions
                         .get_mut(&session)
                         .context("admitted native prefill session disappeared")?;
@@ -3114,27 +3104,15 @@ impl Engine {
                     state.retained_execution = None;
                     state.last_access = last_access;
                     state.commit_version = next_version;
-                    if let Some(control) = control {
-                        control.finish_commit();
-                    }
-                    self.evict_native_sessions(session);
                     Ok(result)
-                }
-                Err(error) => {
-                    if let Some(control) = control {
-                        control.abort_commit();
-                    }
-                    let reason = if error.downcast_ref::<crate::GenerationCancelled>().is_some() {
-                        crate::pipeline::TurnAbortReason::Cancellation
-                    } else {
-                        crate::pipeline::TurnAbortReason::ExecutionFailure
-                    };
-                    if let Err(rollback) = turn.abort(self, reason) {
-                        return Err(error.context(format!("native prompt-only transaction failed and baseline restoration also failed: {rollback:#}")));
-                    }
-                    Err(error)
-                }
-            }
+                },
+                |engine, _| {
+                    engine.evict_native_sessions(session);
+                    Ok(())
+                },
+                |engine, turn, reason| turn.abort(engine, reason).map(|_| ()),
+                |_| {},
+            )
         })();
         self.scheduler.complete(session);
         result
@@ -4383,59 +4361,49 @@ impl Engine {
                 .transpose()?;
             Ok((result, fragments))
         });
-        let result = match result {
-            Ok((result, fragments)) => {
-                let _outcome = turn.commit(self)?;
-                if let Some(control) = &control {
-                    control.finish_commit();
-                }
+        let mut ctx = (self, Some(state));
+        super::turn_lifecycle::resolve_turn(
+            "decoder",
+            &mut ctx,
+            turn,
+            control.as_ref(),
+            result,
+            |(engine, _), turn, (result, fragments)| {
+                let _outcome = turn.commit(engine)?;
+                Ok((result, fragments))
+            },
+            |(engine, state), _| {
+                let state = state.as_ref().expect("admitted decoder session state");
                 if !exceeded_context_limit(state.tokens.len(), max_context)
                     && let Err(error) =
-                        self.insert_cached_prefixes(session_id, &state, prompt_tokens.len())
+                        engine.insert_cached_prefixes(session_id, state, prompt_tokens.len())
                 {
                     tracing::debug!(
                         %error,
                         "committed decoder turn could not publish optional prefix-cache state"
                     );
                 }
-                Ok((result, fragments))
-            }
-            Err(error) => {
-                if let Some(control) = &control {
-                    control.abort_commit();
+                Ok(())
+            },
+            |(engine, state), turn, reason| {
+                let state = state.as_mut().expect("admitted decoder session state");
+                turn.abort(engine, session_id, state, reason).map(|_| ())
+            },
+            |(engine, state)| {
+                if let Some(state) = state.take() {
+                    engine.sessions.insert(session_id, state);
                 }
-                match turn.abort(
-                    self,
-                    session_id,
-                    &mut state,
-                    if error
-                        .downcast_ref::<crate::pipeline::GenerationCancelled>()
-                        .is_some()
-                    {
-                        crate::pipeline::TurnAbortReason::Cancellation
-                    } else {
-                        crate::pipeline::TurnAbortReason::ExecutionFailure
-                    },
-                ) {
-                    Ok(_outcome) => Err(error),
-                    Err(rollback) => Err(error.context(format!(
-                        "atomic decoder turn failed and its baseline restoration also failed: \
-                     {rollback:#}"
-                    ))),
-                }
-            }
-        };
-        self.sessions.insert(session_id, state);
-        self.scheduler.complete(session_id);
-        result.and_then(|(result, fragments)| {
-            DecoderTurnParticipant::publish_committed_tokens(
-                fragments.as_ref(),
-                &result,
-                &token_timings,
-                callback,
-            )?;
-            Ok(result)
-        })
+                engine.scheduler.complete(session_id);
+            },
+            |fragments, result| {
+                DecoderTurnParticipant::publish_committed_tokens(
+                    fragments.as_ref(),
+                    result,
+                    &token_timings,
+                    callback,
+                )
+            },
+        )
     }
 
     /// Drive a set of already-arrived prioritized requests to completion.
@@ -6866,22 +6834,28 @@ impl Engine {
             )?;
             result.prepare_history(history)
         });
-        let result = match result {
-            Ok(prepared) => {
+        super::turn_lifecycle::resolve_turn(
+            "native decoder",
+            self,
+            turn,
+            control,
+            result,
+            |engine, turn, prepared| {
                 let committed = turn.commit()?;
                 if resident_dispatch {
-                    self.native_active_session = Some(session_id);
+                    engine.native_active_session = Some(session_id);
                 }
-                self.native_sessions
+                engine
+                    .native_sessions
                     .get_mut(&session_id)
                     .expect("exclusive Native commit retains its logical owner")
                     .commit_version = next_version;
-                let (mut result, history, map) = prepared.complete(committed)?;
+                let (result, history, map) = prepared.complete(committed)?;
                 // Staging validation and cancellation must finish before any
                 // durable history or retention policy changes. The exclusive
                 // engine borrow keeps this admitted session present until here.
-                let last_access = self.touch_native_session();
-                let state = self
+                let last_access = engine.touch_native_session();
+                let state = engine
                     .native_sessions
                     .get_mut(&session_id)
                     .expect("admitted native session remains until turn resolution");
@@ -6892,48 +6866,26 @@ impl Engine {
                 }
                 state.last_access = last_access;
                 if let Some((key, snapshot)) = pending_semantic_snapshot.take() {
-                    self.prefix_cache.insert_snapshot(&key, snapshot);
-                    self.native_recurrent_prefix_stats.stores += 1;
+                    engine.prefix_cache.insert_snapshot(&key, snapshot);
+                    engine.native_recurrent_prefix_stats.stores += 1;
                 }
-                if let Some(control) = control {
-                    control.finish_commit();
-                }
-                self.evict_native_sessions(session_id);
-                result.retained_cache_tokens = self
+                Ok((result, ()))
+            },
+            |engine, result| {
+                engine.evict_native_sessions(session_id);
+                result.retained_cache_tokens = engine
                     .native_session
                     .as_ref()
                     .context("committed Native cache is absent")?
                     .current_len();
-                Ok(result)
-            }
-            Err(error) => {
-                if let Some(control) = control {
-                    control.abort_commit();
-                }
-                match turn.abort(
-                    self,
-                    if error
-                        .downcast_ref::<crate::pipeline::GenerationCancelled>()
-                        .is_some()
-                    {
-                        crate::pipeline::TurnAbortReason::Cancellation
-                    } else {
-                        crate::pipeline::TurnAbortReason::ExecutionFailure
-                    },
-                ) {
-                    Ok(_) => Err(error),
-                    Err(rollback) => Err(error.context(format!(
-                        "atomic native decoder turn failed and its baseline restoration also \
-                     failed: {rollback:#}"
-                    ))),
-                }
-            }
-        };
-        self.scheduler.complete(session_id);
-        result.and_then(|result| {
-            staged_output.flush(callback)?;
-            Ok(result)
-        })
+                Ok(())
+            },
+            |engine, turn, reason| turn.abort(engine, reason).map(|_| ()),
+            |engine| {
+                engine.scheduler.complete(session_id);
+            },
+            |(), _| staged_output.flush(callback),
+        )
     }
 }
 

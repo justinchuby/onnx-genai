@@ -593,11 +593,7 @@ impl Engine {
                 match turn.take() {
                     None => Err(error), // Post-commit delivery/next-admission failure.
                     Some(turn) => {
-                        let reason = if error.downcast_ref::<GenerationCancelled>().is_some() {
-                            crate::pipeline::TurnAbortReason::Cancellation
-                        } else {
-                            crate::pipeline::TurnAbortReason::ExecutionFailure
-                        };
+                        let reason = super::super::turn_lifecycle::abort_reason_for_error(&error);
                         match turn.abort(self, reason) {
                             Ok(_) => Err(error),
                             Err(rollback) => Err(error.context(format!(
