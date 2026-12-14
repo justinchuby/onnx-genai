@@ -24,7 +24,7 @@ pub struct SdpaTensors<'a> {
 }
 
 mod storage;
-pub(super) use storage::{StoragePlan, StorageTensors, sdpa_storage};
+pub(super) use storage::{StoragePlan, StorageTensors, can_use_f16_gqa_outer_avx512, sdpa_storage};
 
 /// How the score `scale` is applied to the raw `Q·Kᵀ` dot product.
 #[derive(Clone, Copy, Debug)]

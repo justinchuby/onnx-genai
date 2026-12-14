@@ -776,7 +776,18 @@ unsafe fn init_workspace_bytes<'s>(view: WorkspaceView, len: usize) -> &'s mut [
     let ptr = view.ptr().0.cast::<u8>();
     // SAFETY: `WorkspaceLayout::bind` verified `>= len` byte capacity.
     unsafe {
-        std::ptr::write_bytes(ptr, 0, len);
+        if len >= 131_072 && !crate::kernels::decoded_projection::in_explicit_rayon_pool() {
+            let base = ptr as usize;
+            const CHUNK: usize = 65_536;
+            let num_chunks = len.div_ceil(CHUNK);
+            crate::task_runtime::for_each_range(num_chunks, 1, |start, end| {
+                let byte_start = start * CHUNK;
+                let byte_end = (end * CHUNK).min(len);
+                std::ptr::write_bytes((base as *mut u8).add(byte_start), 0, byte_end - byte_start);
+            });
+        } else {
+            std::ptr::write_bytes(ptr, 0, len);
+        }
         std::slice::from_raw_parts_mut(ptr, len)
     }
 }
@@ -1667,9 +1678,9 @@ impl BlockQuantizedSwiGluKernel {
         let stage1_send = SendMutPtr(stage1_dst_ptr);
         let shard_limit = current_shard_limit();
 
-        // Stage 1: Fused `gate` + `up` + `SiLU(gate) * up` in L1-resident `16 x 64`
-        // stack tiles (`12 KiB` total per worker), preserving exact 0-ULP order.
-        const ROW_STEP: usize = 16;
+        // Stage 1: Fused `gate` + `up` + `SiLU(gate) * up` in L1-resident `32 x 64`
+        // stack tiles (`24 KiB` total per worker), preserving exact 0-ULP order.
+        const ROW_STEP: usize = 32;
         const SUB_COLS: usize = 64; // Multiple of `COL_ALIGN = 16` and `NC = 8`.
         let force_multirow = rows >= 3;
         let gate_int = self.integer[0];
@@ -2484,51 +2495,76 @@ impl BlockQuantizedShortConvKernel {
         let quantized_len = self.quantized_bytes(rows)?;
         let mut fb_quantized = Vec::new();
 
-        let (bcx_slice, gated_slice, y_staging_opt, present_staging_opt, quantized_storage) =
-            if let Some(ws) = workspace {
-                let [r_bcx, r_gated, r_y, r_pres, r_quant] = ws_layout.bind(Some(ws))?;
-                // SAFETY: `WorkspaceLayout::bind` guarantees disjoint aligned regions.
-                let bcx = unsafe { init_workspace_f32(r_bcx, bcx_elems) };
-                let gated = unsafe { init_workspace_f32(r_gated, gated_elems) };
-                let y_st = if direct_y {
-                    None
-                } else {
-                    Some(unsafe { init_workspace_f32(r_y, out_elems) })
-                };
-                let p_st = if want_present && !direct_present && state_elems > 0 {
-                    Some(unsafe { init_workspace_f32(r_pres, state_elems) })
-                } else {
-                    None
-                };
-                // SAFETY: `r_quant` is disjoint and holds `quantized_len` bytes.
-                let quant = unsafe { init_workspace_bytes(r_quant, quantized_len) };
-                (bcx, gated, y_st, p_st, quant)
+        // Step 1 initializes every element of `bcx_ptr` and Step 2 initializes
+        // every element of `gated_ptr` via raw-pointer writes before forming
+        // `&[f32]`, avoiding multi-megabyte single-threaded workspace zero-fills
+        // on every prefill layer. One-row float32 projection paths still form
+        // `&mut [f32]` on their destination, so pre-zero those tiny 1-row regions.
+        let (bcx_ptr, gated_ptr, y_staging_ptr, present_staging_opt, quantized_storage): (
+            *mut f32,
+            *mut f32,
+            Option<*mut f32>,
+            Option<&mut [f32]>,
+            &mut [u8],
+        ) = if let Some(ws) = workspace {
+            let [r_bcx, r_gated, r_y, r_pres, r_quant] = ws_layout.bind(Some(ws))?;
+            // SAFETY: `WorkspaceLayout::bind` guarantees disjoint aligned regions.
+            let bcx = if bcx_elems == 0 {
+                std::ptr::NonNull::<f32>::dangling().as_ptr()
+            } else if rows == 1 && self.integer[0].is_none() {
+                unsafe { init_workspace_f32(r_bcx, bcx_elems) }.as_mut_ptr()
             } else {
-                fb_bcx.resize(bcx_elems, 0.0);
-                if gated_elems > 0 {
-                    fb_gated.resize(gated_elems, 0.0);
-                }
-                if !direct_y {
-                    fb_y.resize(out_elems, 0.0);
-                }
-                if want_present && !direct_present && state_elems > 0 {
-                    fb_present.resize(state_elems, 0.0);
-                }
-                fb_quantized.resize(quantized_len, 0);
-                (
-                    fb_bcx.as_mut_slice(),
-                    fb_gated.as_mut_slice(),
-                    (!direct_y).then_some(fb_y.as_mut_slice()),
-                    (want_present && !direct_present && state_elems > 0)
-                        .then_some(fb_present.as_mut_slice()),
-                    fb_quantized.as_mut_slice(),
-                )
+                r_bcx.ptr().0.cast::<f32>()
             };
+            let gated = if gated_elems == 0 {
+                std::ptr::NonNull::<f32>::dangling().as_ptr()
+            } else {
+                r_gated.ptr().0.cast::<f32>()
+            };
+            let y_st = if direct_y {
+                None
+            } else if self.has_out_proj
+                && rows == 1
+                && self.integer.get(1).copied().flatten().is_none()
+            {
+                Some(unsafe { init_workspace_f32(r_y, out_elems) }.as_mut_ptr())
+            } else {
+                Some(r_y.ptr().0.cast::<f32>())
+            };
+            let p_st = if want_present && !direct_present && state_elems > 0 {
+                Some(unsafe { init_workspace_f32(r_pres, state_elems) })
+            } else {
+                None
+            };
+            // SAFETY: `r_quant` is disjoint and holds `quantized_len` bytes.
+            let quant = unsafe { init_workspace_bytes(r_quant, quantized_len) };
+            (bcx, gated, y_st, p_st, quant)
+        } else {
+            fb_bcx.resize(bcx_elems, 0.0);
+            if gated_elems > 0 {
+                fb_gated.resize(gated_elems, 0.0);
+            }
+            if !direct_y {
+                fb_y.resize(out_elems, 0.0);
+            }
+            if want_present && !direct_present && state_elems > 0 {
+                fb_present.resize(state_elems, 0.0);
+            }
+            fb_quantized.resize(quantized_len, 0);
+            (
+                fb_bcx.as_mut_ptr(),
+                fb_gated.as_mut_ptr(),
+                (!direct_y).then_some(fb_y.as_mut_ptr()),
+                (want_present && !direct_present && state_elems > 0)
+                    .then_some(fb_present.as_mut_slice()),
+                fb_quantized.as_mut_slice(),
+            )
+        };
 
         let y_ptr = if direct_y {
             primary_outs[0].data_ptr_mut::<f32>()
         } else {
-            y_staging_opt.as_ref().unwrap().as_ptr().cast_mut()
+            y_staging_ptr.unwrap()
         };
         let present_ptr: Option<SendMutPtr> = if !want_present || state_elems == 0 {
             None
@@ -2542,7 +2578,7 @@ impl BlockQuantizedShortConvKernel {
 
         let shard_limit = current_shard_limit();
 
-        // Step 1: Project `x [rows, K] -> bcx_slice [rows, 3*H]` via bounded tiles.
+        // Step 1: Project `x [rows, K] -> bcx_ptr [rows, 3*H]` via bounded tiles.
         let in_meta = PackedProjectionRows::new(
             self.fmt_in,
             &w_in,
@@ -2552,7 +2588,7 @@ impl BlockQuantizedShortConvKernel {
             three_h,
             b_in.as_deref(),
         )?;
-        let bcx_send = SendMutPtr(bcx_slice.as_mut_ptr());
+        let bcx_send = SendMutPtr(bcx_ptr);
         if let Some(in_dot) = self.integer[0] {
             project_integer_bank(
                 OP_SHORTCONV,
@@ -2608,7 +2644,7 @@ impl BlockQuantizedShortConvKernel {
                 return Err(e);
             }
         } else {
-            // SAFETY: `bcx_slice` owns `rows * three_h` floats.
+            // SAFETY: `bcx_ptr` owns `rows * three_h` floats.
             unsafe {
                 project_col_strip_serial(
                     self.fmt_in,
@@ -2622,7 +2658,7 @@ impl BlockQuantizedShortConvKernel {
                     three_h,
                     three_h,
                     0,
-                    bcx_slice.as_mut_ptr(),
+                    bcx_ptr,
                 )?;
             }
         }
@@ -2633,13 +2669,14 @@ impl BlockQuantizedShortConvKernel {
         let pre_a_off = self.piece_order[0] * self.h;
         let pre_b_off = self.piece_order[1] * self.h;
         let post_off = self.piece_order[2] * self.h;
-        let gated_dst_ptr = if self.has_out_proj {
-            gated_slice.as_mut_ptr()
-        } else {
-            y_ptr
-        };
+        let gated_dst_ptr = if self.has_out_proj { gated_ptr } else { y_ptr };
         let gated_send = SendMutPtr(gated_dst_ptr);
-        let bcx_ref: &[f32] = bcx_slice;
+        // SAFETY: Step 1 completed without error and initialized all `bcx_elems`.
+        let bcx_ref: &[f32] = if bcx_elems > 0 {
+            unsafe { std::slice::from_raw_parts(bcx_ptr, bcx_elems) }
+        } else {
+            &[]
+        };
         let past_ref = past_state.as_deref();
         let b_conv_ref = b_conv.as_deref();
         let pad = self.pad;
@@ -2715,7 +2752,7 @@ impl BlockQuantizedShortConvKernel {
 
                     // SAFETY: Disjoint `(b_idx, c)` element in `gated_ptr`.
                     unsafe {
-                        *gated_ptr.0.add(b_idx * h + c) = post_0 * conv_val;
+                        gated_ptr.0.add(b_idx * h + c).write(post_0 * conv_val);
                     }
                 } else {
                     for (t, bx_slot) in bx_buf.iter_mut().enumerate() {
@@ -2783,7 +2820,10 @@ impl BlockQuantizedShortConvKernel {
                         // SAFETY: Each strip owns disjoint channels `c_start..c_start + c_len`
                         // aligned to 64 floats (256B = 4 cache lines) across every `(b_idx, t)`.
                         unsafe {
-                            *gated_ptr.0.add((b_idx * seq_len + t) * h + c) = post_t * conv_val;
+                            gated_ptr
+                                .0
+                                .add((b_idx * seq_len + t) * h + c)
+                                .write(post_t * conv_val);
                         }
                     }
                 }
@@ -2809,6 +2849,12 @@ impl BlockQuantizedShortConvKernel {
         }
 
         // Step 3: Optional packed `out_proj` from L2-hot `gated_slice [rows, H]` into `y_ptr`.
+        // SAFETY: Step 2 completed and initialized all `gated_elems` in `gated_ptr`.
+        let gated_slice: &[f32] = if gated_elems > 0 {
+            unsafe { std::slice::from_raw_parts(gated_ptr, gated_elems) }
+        } else {
+            &[]
+        };
         // An integer out bank quantizes the freshly gated intermediate after step 2.
         if let (Some(fmt_out), Some(w_out_bytes), Some(Some(out_dot))) =
             (self.fmt_out, w_out.as_deref(), self.integer.get(1).copied())
@@ -2898,7 +2944,14 @@ impl BlockQuantizedShortConvKernel {
             }
         }
 
-        if let Some(y_staged) = y_staging_opt {
+        if let Some(y_staged_ptr) = y_staging_ptr {
+            // SAFETY: Step 2 (when `!has_out_proj`) or Step 3 (when `has_out_proj`)
+            // initialized every element of `0..out_elems` in `y_staged_ptr`.
+            let y_staged = if out_elems > 0 {
+                unsafe { std::slice::from_raw_parts(y_staged_ptr, out_elems) }
+            } else {
+                &[]
+            };
             write_dense_f32_narrow(OP_SHORTCONV, &mut primary_outs[0], y_staged)?;
         }
         if want_present {
