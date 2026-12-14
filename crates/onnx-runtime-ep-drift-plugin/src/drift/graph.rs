@@ -1303,7 +1303,9 @@ fn match_la_valid_where_pair(
             let [Some(mask), Some(inner), Some(zero)] = wn.inputs.as_slice() else {
                 return None;
             };
-            if !is_zero_f32_constant(graph, *zero) {
+            if !is_zero_f32_constant(graph, *zero)
+                || logical_shape(graph, *inner).ok() != logical_shape(graph, val).ok()
+            {
                 return None;
             }
             let (vt_id, mask_nodes) = match_valid_tokens_mask(graph, *mask, *seq)?;
@@ -3431,7 +3433,8 @@ fn compile_graph(
             .get(3)
             .copied()
             .flatten()
-            .and_then(|past_id| match_conv_valid_gather(graph, node, *x_id, past_id, 3));
+            .and_then(|past_id| match_conv_valid_gather(graph, node, *x_id, past_id, 3))
+            .filter(|(vt_id, ..)| graph.value(*vt_id).name.as_deref() == Some("valid_tokens"));
         if graph.outputs.contains(x_id) || graph.outputs.contains(y_id) {
             continue;
         }

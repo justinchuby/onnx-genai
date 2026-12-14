@@ -3799,6 +3799,7 @@ impl NativeDecodeSession {
         }
         let state = if self.has_plugin_fused
             && !self.has_request_static_inputs()
+            && !self.has_eager_step_inputs()
             && self.past.has_exclusive_entries()
             && self.kv_dirty_rows != usize::MAX
         {

@@ -10576,6 +10576,7 @@ fn metal_v5_causal_conv_token_major_valid_tokens_matches_unpadded_state() -> any
     let w_id = graph.create_value(DataType::Float32, static_shape([channels, 1, taps]));
     let past_id = graph.create_value(DataType::Float32, static_shape([1, channels, history]));
     let vt_id = graph.create_value(DataType::Int64, static_shape([1]));
+    graph.value_mut(vt_id).name = Some("valid_tokens".into());
     let offs_id = graph.create_value(DataType::Int64, static_shape([history]));
     graph.set_initializer(
         offs_id,
@@ -10684,7 +10685,7 @@ fn metal_v5_causal_conv_token_major_valid_tokens_matches_unpadded_state() -> any
         let vt_bytes = (vlen as i64).to_le_bytes();
         let mut bvt = device.allocate(8, true)?;
         bvt.host_bytes()?[..8].copy_from_slice(&vt_bytes);
-        let mut by = device.allocate(bucket * channels * 4, true)?;
+        let by = device.allocate(bucket * channels * 4, true)?;
         let mut bpres = device.allocate(exp_pres.len() * 4, true)?;
         device.execute(&[Dispatch {
             executable: &executable,

@@ -544,6 +544,7 @@ mod tokenization_policy_tests {
             maximum_stored_string_bytes: string_bound::maximum(&serde_json::to_vec(&json).unwrap()),
             canonical_serialized_bytes: canonical_size(&inner).unwrap(),
             inner: Arc::new(inner),
+            identity: Arc::new(()),
             legacy_eos_token_ids: vec![3],
         };
         let clone = tokenizer.clone();

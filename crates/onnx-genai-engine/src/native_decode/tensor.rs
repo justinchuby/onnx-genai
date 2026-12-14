@@ -956,6 +956,7 @@ pub(super) fn row_values_at(
     }
     let rows = count / width;
     let selected_row = match row_index {
+        Some(_) if rows == 1 => 0,
         Some(row) => {
             anyhow::ensure!(
                 row < rows,
