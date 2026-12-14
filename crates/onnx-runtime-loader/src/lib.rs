@@ -368,42 +368,36 @@ pub fn load_model_bytes_with_keyed_weights_filtered(
     )
 }
 
-/// Load an ONNX model from disk while sharing already-admitted external file
-/// `mmap`s with `shared_mappings` (and recording newly mapped external files
-/// back into `shared_mappings`). Used by multi-component workflow packages so
-/// components sharing SafeTensors shards open and charge each file once.
-pub fn load_model_with_shared_mappings(
-    path: impl AsRef<Path>,
+/// Load an ONNX model from already-validated bytes while sharing admitted
+/// external file `mmap`s with `shared_mappings`. Newly mapped files are
+/// published into `shared_mappings` only after all validation and shape
+/// inference steps succeed, so rejected models never leak grants.
+pub fn load_model_bytes_with_keyed_weights_filtered_and_shared_mappings(
+    bytes: &[u8],
+    base_dir: impl AsRef<Path>,
     files: &[KeyedWeightFile],
-    shared_mappings: &mut WeightStore,
+    keep_as_op: &function_inline::KeepAsOp<'_>,
     admission: Option<Arc<dyn ExternalMappingAdmission>>,
+    shared_mappings: &std::sync::Mutex<WeightStore>,
     limits: &crate::OnnxLoadLimits,
 ) -> Result<(Graph, Arc<WeightStore>), LoaderError> {
-    let path = path.as_ref();
-    let bytes = std::fs::read(path).map_err(|source| LoaderError::ExternalMappingIo {
-        path: path.to_path_buf(),
-        operation: "read model protobuf",
-        source,
-    })?;
-    let model_dir = path
-        .parent()
-        .filter(|p| !p.as_os_str().is_empty())
-        .unwrap_or_else(|| Path::new("."));
-    let model = parse_model(&bytes, limits)?;
+    let model_dir = base_dir.as_ref();
+    let model = parse_model(bytes, limits)?;
     validate_proto(&model)?;
     let BuiltGraph {
         mut graph,
         name_map,
-    } = build_graph(&model, FunctionLoading::InlineAll, limits)?;
+    } = build_graph(&model, FunctionLoading::InlineFiltered(keep_as_op), limits)?;
     validate_opset_imports(&graph)?;
 
     crate::limits::InlineTensorBudget::for_model(&model, limits)?;
     let mut store = admission.map_or_else(WeightStore::new, WeightStore::with_mapping_admission);
-    store.seed_shared_external_mappings_from(shared_mappings);
+    if let Ok(shared) = shared_mappings.lock() {
+        store.seed_shared_external_mappings_from(&shared);
+    }
     weights::load_weights_into_store(&mut store, &model, model_dir, &name_map, files, limits)?;
     attach_weights(&mut graph, &store);
     weights::resolve_nested_weights(&mut graph, model_dir, &mut store)?;
-    shared_mappings.seed_shared_external_mappings_from(&store);
 
     validate_ir(&graph)?;
     validate_loaded_model(&graph)?;
@@ -414,6 +408,9 @@ pub fn load_model_with_shared_mappings(
     validate_shape_only_types(&graph, graph.opset_imports.get("").copied())?;
     validate_compress_dtypes(&graph)?;
 
+    if let Ok(mut shared) = shared_mappings.lock() {
+        shared.seed_shared_external_mappings_from(&store);
+    }
     Ok((graph, Arc::new(store)))
 }
 

@@ -137,6 +137,51 @@ pub(crate) fn compile(device: &Device, graph: &Graph) -> Result<Executable> {
 
 /// Source operator families handled by this compiler or removed by its
 /// mandatory Rust rewrites. Concrete shape and operand checks occur in lowering.
+fn has_static_int64_param(graph: &Graph, node: &Node, slot: usize) -> bool {
+    let Some(id) = node.inputs.get(slot).copied().flatten() else {
+        return true;
+    };
+    if graph.is_constant_initializer(id) {
+        return true;
+    }
+    if let Some(pid) = graph.value(id).producer {
+        let p = graph.node(pid);
+        if p.is_default_domain() && matches!(p.op_type.as_str(), "Constant" | "Shape") {
+            return true;
+        }
+    }
+    false
+}
+
+/// Non-strict default whole-partition gate: requires GPU compute and rejects
+/// symbolic graphs whose `Slice`/`Reshape`/`Expand`/`Tile`/`Pad` parameters
+/// depend on runtime inputs that whole-graph lowering cannot specialize.
+pub(crate) fn admits_default_whole_partition(graph: &Graph) -> bool {
+    if !has_gpu_compute(graph) {
+        return false;
+    }
+    for node in graph.nodes.values() {
+        if !node.is_default_domain() {
+            continue;
+        }
+        match node.op_type.as_str() {
+            "Slice" => {
+                // starts (1), ends (2), axes (3), steps (4) must be constant/shape-derived.
+                if (1..node.inputs.len().min(5)).any(|s| !has_static_int64_param(graph, node, s)) {
+                    return false;
+                }
+            }
+            "Reshape" | "Expand" | "Tile" | "Pad" => {
+                if !has_static_int64_param(graph, node, 1) {
+                    return false;
+                }
+            }
+            _ => {}
+        }
+    }
+    true
+}
+
 pub(crate) fn has_gpu_compute(graph: &Graph) -> bool {
     graph.nodes.values().any(|node| {
         let Some(version) = graph.effective_opset(node) else {
@@ -9005,11 +9050,12 @@ impl Kernel for SymbolicGraph {
                 && (cache
                     .current
                     .as_ref()
-                    .is_some_and(|prev| prev.decode_past != Some(new_past))
-                    || cache
-                        .decode
-                        .iter()
-                        .any(|prev| prev.decode_past != Some(new_past)))
+                    .and_then(|prev| prev.decode_past)
+                    .is_some_and(|prev_past| prev_past > 0 && prev_past != new_past)
+                    || cache.decode.iter().any(|prev| {
+                        prev.decode_past
+                            .is_some_and(|prev_past| prev_past > 0 && prev_past != new_past)
+                    }))
             {
                 return Err(invalid(format!(
                     "ML Drift whole-graph compiler refused to recompile a growing dynamic KV cache (past sequence length changed to {new_past}). \

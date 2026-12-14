@@ -1706,6 +1706,18 @@ impl Value {
         }
     }
 
+    /// Returns `true` when this value owns an external allocation with no other
+    /// live `Value` aliases (outer `Arc::strong_count == 1`).
+    pub fn is_exclusively_owned_external(&self) -> bool {
+        matches!(
+            &self.backing,
+            TensorBacking::External {
+                owner: Some(owner),
+                ..
+            } if Arc::strong_count(owner) == 1
+        )
+    }
+
     /// Re-wrap this value's external allocation as another `External` value that
     /// shares `owner`, keeping the same shape/dtype/memory. O(1), no byte copy.
     fn alias_external_with_owner(

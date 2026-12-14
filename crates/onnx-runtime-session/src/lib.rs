@@ -712,6 +712,7 @@ pub struct SessionBuilder {
     external_mapping_admission: Option<
         std::sync::Arc<dyn onnx_runtime_memory_api::source_mapping::ExternalMappingAdmission>,
     >,
+    shared_external_mappings: Option<std::sync::Arc<std::sync::Mutex<onnx_runtime_loader::WeightStore>>>,
     device: DevicePreference,
     execution_providers: Option<ExecutionProviderOrder>,
     fallback_execution_provider: Option<std::sync::Arc<dyn onnx_runtime_ep_api::ExecutionProvider>>,
@@ -763,6 +764,17 @@ impl SessionBuilder {
         >,
     ) -> Self {
         self.external_mapping_admission = Some(admission);
+        self
+    }
+
+    /// Share already-admitted external file mappings across sibling sessions in
+    /// the same package while preserving `read_model_binary` limits, `.textproto`
+    /// support, and provider-aware function loading.
+    pub fn shared_external_mappings(
+        mut self,
+        shared: std::sync::Arc<std::sync::Mutex<onnx_runtime_loader::WeightStore>>,
+    ) -> Self {
+        self.shared_external_mappings = Some(shared);
         self
     }
 
@@ -1105,14 +1117,26 @@ impl SessionBuilder {
                     }
                     metadata
                 };
-                let (g, w) = onnx_runtime_loader::load_model_bytes_with_keyed_weights_filtered(
-                    &bytes,
-                    &model_dir,
-                    &self.keyed_weight_files,
-                    &keep_as_op,
-                    self.external_mapping_admission.clone(),
-                    &self.load_limits,
-                )?;
+                let (g, w) = if let Some(shared) = &self.shared_external_mappings {
+                    onnx_runtime_loader::load_model_bytes_with_keyed_weights_filtered_and_shared_mappings(
+                        &bytes,
+                        &model_dir,
+                        &self.keyed_weight_files,
+                        &keep_as_op,
+                        self.external_mapping_admission.clone(),
+                        shared,
+                        &self.load_limits,
+                    )?
+                } else {
+                    onnx_runtime_loader::load_model_bytes_with_keyed_weights_filtered(
+                        &bytes,
+                        &model_dir,
+                        &self.keyed_weight_files,
+                        &keep_as_op,
+                        self.external_mapping_admission.clone(),
+                        &self.load_limits,
+                    )?
+                };
                 (g, w, model_dir, metadata)
             }
             (None, Some(bytes), None) => {

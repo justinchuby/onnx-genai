@@ -1051,7 +1051,7 @@ impl ExecutionProvider for DriftProvider {
     fn admits_whole_partition(&self, graph: &onnx_runtime_ir::Graph) -> bool {
         whole_partition_enabled()
             && drift::graph::admits_source(graph)
-            && (whole_partition_strict() || drift::graph::has_gpu_compute(graph))
+            && (whole_partition_strict() || drift::graph::admits_default_whole_partition(graph))
     }
 
     fn compile_claimed_partition(
@@ -1062,7 +1062,8 @@ impl ExecutionProvider for DriftProvider {
             return Ok(None);
         }
         if !whole_partition_strict()
-            && (!drift::graph::admits_source(graph) || !drift::graph::has_gpu_compute(graph))
+            && (!drift::graph::admits_source(graph)
+                || !drift::graph::admits_default_whole_partition(graph))
         {
             return Ok(None);
         }

@@ -484,6 +484,9 @@ impl NativeComponentSet {
                          >,
                          shared_kv_allocator: Option<
                              Arc<onnx_runtime_ep_api::abi::shared_tensor::PluginSharedTensorAllocator>,
+                         >,
+                         shared_external_mappings: Option<
+                             Arc<std::sync::Mutex<onnx_runtime_loader::WeightStore>>,
                          >|
          -> anyhow::Result<()> {
             let native = load_native_component(
@@ -492,6 +495,7 @@ impl NativeComponentSet {
                 weights,
                 compiled_provider,
                 shared_kv_allocator,
+                shared_external_mappings,
                 device,
                 cpu_resources.clone(),
                 mapping_admission.clone(),
@@ -502,51 +506,26 @@ impl NativeComponentSet {
         };
         match sources {
             NativeComponentSources::Files { models, weights } => {
-                if let Some(admission) = &mapping_admission
-                    && models.len() > 1
-                {
-                    let mut shared_mmaps =
-                        onnx_runtime_loader::WeightStore::with_mapping_admission(Arc::clone(
-                            admission,
-                        ));
-                    for (component, path) in models {
-                        let files = weights.for_graph(path)?;
-                        let keyed = files.map_or(&[][..], |files| files.containers.as_slice());
-                        let (graph, store) = onnx_runtime_loader::load_model_with_shared_mappings(
-                            path,
-                            keyed,
-                            &mut shared_mmaps,
-                            Some(Arc::clone(admission)),
-                            limits,
-                        )
-                        .with_context(|| {
-                            format!(
-                                "load native workflow component '{component}' from '{}'",
-                                path.display()
-                            )
-                        })?;
-                        admit(
-                            component,
-                            crate::native_model_source::NativeModelSource::BoundGraph {
-                                graph: Box::new(graph),
-                                weights: store,
-                            },
-                            &[],
-                            None,
-                            None,
-                        )?;
-                    }
-                } else {
-                    for (component, path) in models {
-                        let files = weights.for_graph(path)?;
-                        admit(
-                            component,
-                            crate::native_model_source::NativeModelSource::File(path.clone()),
-                            files.map_or(&[][..], |files| files.containers.as_slice()),
-                            None,
-                            None,
-                        )?;
-                    }
+                let shared_external_mappings = mapping_admission
+                    .as_ref()
+                    .filter(|_| models.len() > 1)
+                    .map(|admission| {
+                        Arc::new(std::sync::Mutex::new(
+                            onnx_runtime_loader::WeightStore::with_mapping_admission(Arc::clone(
+                                admission,
+                            )),
+                        ))
+                    });
+                for (component, path) in models {
+                    let files = weights.for_graph(path)?;
+                    admit(
+                        component,
+                        crate::native_model_source::NativeModelSource::File(path.clone()),
+                        files.map_or(&[][..], |files| files.containers.as_slice()),
+                        None,
+                        None,
+                        shared_external_mappings.clone(),
+                    )?;
                 }
             }
             NativeComponentSources::BoundGraphs(graphs) => {
@@ -560,6 +539,7 @@ impl NativeComponentSet {
                         &[],
                         model.compiled_provider.clone(),
                         model.shared_kv_allocator.clone(),
+                        None,
                     )?;
                 }
             }
@@ -571,6 +551,7 @@ impl NativeComponentSet {
                             model.graph.clone(),
                         )),
                         &model.weights,
+                        None,
                         None,
                         None,
                     )?;
@@ -624,14 +605,20 @@ impl NativeComponentSet {
             return Ok(());
         }
         for (cell, state) in &workflow.state {
+            let is_kv_shaped = state.contract.shape.len() == 4
+                && matches!(
+                    state.contract.dtype.to_ascii_lowercase().as_str(),
+                    "float32" | "fp32" | "float16" | "fp16" | "bfloat16" | "bf16" | "float8e4m3fn" | "float8e5m2"
+                );
             if state.scope == onnx_genai_metadata::WorkflowStateScope::Invocation
+                && is_kv_shaped
                 && matches!(
                     state.recurrence,
                     onnx_genai_metadata::ShapeRecurrence::Growing { .. }
                 )
             {
                 anyhow::bail!(
-                    "workflow state '{cell}' declares growing dynamic recurrence on Native plugin EP '{}'. \
+                    "workflow KV cache state '{cell}' declares growing dynamic recurrence on Native plugin EP '{}'. \
                      Export fixed-capacity in-place KV (recurrence: invariant, ScatterElements along axis 2 with a LessOrEqual position mask) \
                      to avoid per-step graph recompilation and full-cache copies; set ONNX_GENAI_ALLOW_DYNAMIC_KV=1 only to debug legacy dynamic KV packages.",
                     self.device_label
@@ -719,6 +706,7 @@ impl NativeComponentSet {
             self.require_component_host_arena(component)?;
         }
         let cuda_ordinal = self.cuda_ordinal;
+        let semantic_scope = self.semantic_payload_scope.clone();
         let (produced, device_inputs, device_outputs) = {
             let native = self.components.get_mut(component).with_context(|| {
                 format!(
@@ -775,6 +763,7 @@ impl NativeComponentSet {
                             observation,
                             input_lifetime,
                             private_host_funding.as_ref(),
+                            semantic_scope.as_ref(),
                         )?,
                         0,
                         0,
@@ -798,6 +787,7 @@ fn run_native_component_host(
     observation: Option<&super::execution_observation::ProviderObservation>,
     input_lifetime: NativeHostInvocationStorage,
     private_host_funding: Option<&onnx_runtime_ep_api::resources::ResourceFunding>,
+    semantic_payload_scope: Option<&crate::ProcessorAllocationScope>,
 ) -> anyhow::Result<Vec<(String, Value)>> {
     let borrow_inputs = matches!(
         input_lifetime,
@@ -816,6 +806,7 @@ fn run_native_component_host(
             native,
             resolved,
             observation,
+            semantic_payload_scope,
         )?
     {
         return Ok(produced);
@@ -1366,16 +1357,18 @@ fn discover_in_place_kv_pairs(
     output_names: &[String],
 ) -> Vec<InPlaceKvPair> {
     let mut pairs = Vec::new();
-    let input_names: std::collections::HashSet<&str> = graph
+    let input_by_name: HashMap<&str, onnx_runtime_ir::ValueId> = graph
         .inputs
         .iter()
-        .filter_map(|&id| graph.value(id).name.as_deref())
+        .filter_map(|&id| graph.value(id).name.as_deref().map(|n| (n, id)))
         .collect();
     let output_slot_by_name: HashMap<&str, usize> = output_names
         .iter()
         .enumerate()
         .map(|(slot, name)| (name.as_str(), slot))
         .collect();
+    let mut past_counts: HashMap<String, usize> = HashMap::new();
+    let mut seen_outputs: std::collections::HashSet<usize> = std::collections::HashSet::new();
 
     for producer in graph.nodes.values() {
         let Some(body) = onnx_runtime_session::plugin_shape_graph(producer) else {
@@ -1402,7 +1395,14 @@ fn discover_in_place_kv_pairs(
             let Some(past_name) = body.value(*data_id).name.as_deref() else {
                 continue;
             };
-            if !input_names.contains(past_name) {
+            let Some(&outer_past_id) = input_by_name.get(past_name) else {
+                continue;
+            };
+            // Ensure `outer_past_id` is consumed exclusively by this single partition
+            // and is not directly returned as a graph output.
+            if graph.outputs.contains(&outer_past_id)
+                || graph.consumers(outer_past_id).as_slice() != [producer.id]
+            {
                 continue;
             }
             let Some(expand_id) = body.value(*indices_id).producer else {
@@ -1422,7 +1422,10 @@ fn discover_in_place_kv_pairs(
             let Some(positions_name) = body.value(*pos_id).name.as_deref() else {
                 continue;
             };
-            if !input_names.contains(positions_name) {
+            if !input_by_name.contains_key(positions_name) {
+                continue;
+            }
+            if seen_outputs.contains(&output_slot) {
                 continue;
             }
             if onnx_runtime_session::plugin_supports_host_alias(
@@ -1433,6 +1436,8 @@ fn discover_in_place_kv_pairs(
                 2,
                 1,
             ) {
+                seen_outputs.insert(output_slot);
+                *past_counts.entry(past_name.to_owned()).or_insert(0) += 1;
                 pairs.push(InPlaceKvPair {
                     past: past_name.to_owned(),
                     present: present_name.to_owned(),
@@ -1443,6 +1448,9 @@ fn discover_in_place_kv_pairs(
             }
         }
     }
+    // Decline any past port that appears in more than one alias pair to prevent
+    // duplicate input bindings or double-locking the same shared buffer mutex.
+    pairs.retain(|pair| past_counts.get(&pair.past).copied() == Some(1));
     pairs
 }
 
@@ -1453,6 +1461,7 @@ fn try_run_native_component_host_in_place_kv(
     native: &mut NativeComponent,
     resolved: &[(&str, &Value)],
     observation: Option<&super::execution_observation::ProviderObservation>,
+    semantic_payload_scope: Option<&crate::ProcessorAllocationScope>,
 ) -> anyhow::Result<Option<Vec<(String, Value)>>> {
     use onnx_runtime_ep_api::ExternalDeviceAllocation;
 
@@ -1516,19 +1525,24 @@ fn try_run_native_component_host_in_place_kv(
             )
         })?;
         let reuse = native.shared_kv_buffers.get(&pair.past).and_then(|arc| {
-            // Exclusivity guard: strong_count <= 2 means only `shared_kv_buffers`
-            // and the incoming loop-carried `Value` (about to be overwritten)
-            // reference this backing. Any external snapshot forces a fresh buffer.
-            if Arc::strong_count(arc) <= 2 {
-                let guard = arc.lock().ok()?;
-                if guard.dtype == dtype
-                    && guard.shape == shape
-                    && guard.as_bytes().len() == in_bytes.len()
-                {
-                    return Some(Arc::clone(arc));
-                }
+            let guard = arc.lock().ok()?;
+            if guard.dtype != dtype
+                || guard.shape != shape
+                || guard.as_bytes().len() != in_bytes.len()
+            {
+                return None;
             }
-            None
+            let strong = Arc::strong_count(arc);
+            let same_backing = guard.as_bytes().as_ptr() == in_bytes.as_ptr();
+            // Soundness:
+            // - strong == 1: nobody outside `shared_kv_buffers` holds this buffer
+            //   (fresh invocation seed); safe to overwrite with `in_bytes`.
+            // - strong == 2 && same_backing && value.is_exclusively_owned_external():
+            //   the ONLY external reference is this exact unaliased incoming `Value`
+            //   (no `Value::try_alias_clone` outer-Arc clones exist).
+            let exclusive =
+                strong == 1 || (strong == 2 && same_backing && value.is_exclusively_owned_external());
+            exclusive.then(|| Arc::clone(arc))
         });
         let arc = if let Some(arc) = reuse {
             {
@@ -1552,6 +1566,20 @@ fn try_run_native_component_host_in_place_kv(
             }
             arc
         } else {
+            let funding = semantic_payload_scope
+                .map(|scope| {
+                    scope.reserve_external(
+                        u64::try_from(in_bytes.len())?,
+                        crate::ProcessorAllocationRole::SemanticState,
+                    )
+                })
+                .transpose()
+                .with_context(|| {
+                    format!(
+                        "native workflow component '{component}' could not reserve governor capacity for shared KV buffer '{}'",
+                        pair.past
+                    )
+                })?;
             let buffer = shared_allocator.allocate(dtype, &shape).with_context(|| {
                 format!(
                     "native workflow component '{component}' could not allocate shared KV buffer for '{}'",
@@ -1573,11 +1601,12 @@ fn try_run_native_component_host_in_place_kv(
                     in_bytes.len(),
                 );
             }
-            // SAFETY: all `in_bytes.len()` bytes of `buffer` were initialized above.
+            // SAFETY: all `in_bytes.len()` bytes of `buffer` were initialized above;
+            // `funding` retains the governor reservation for the lifetime of `tensor`.
             let tensor = unsafe {
                 native
                     .host_allocator
-                    .adopt_plugin_output(dtype, shape, buffer, ())
+                    .adopt_plugin_output(dtype, shape, buffer, funding)
             }
             .with_context(|| {
                 format!(
@@ -1615,7 +1644,7 @@ fn try_run_native_component_host_in_place_kv(
         .map(|trace| trace.span("native.session", "workflow"));
     let active = observation.map(super::execution_observation::ProviderObservation::start);
 
-    let outputs = {
+    let run_result = {
         let mut guards: Vec<std::sync::MutexGuard<'_, Tensor>> = kv_arcs
             .iter()
             .map(|arc| {
@@ -1641,15 +1670,25 @@ fn try_run_native_component_host_in_place_kv(
         // SAFETY: every aliased KV buffer is exclusively locked for the full
         // synchronous plugin execution and backed by a plugin-allocated
         // page-aligned shared buffer.
-        let (outputs, _) = unsafe {
+        unsafe {
             native
                 .session
                 .run_with_external_tensor_bindings(&non_kv_refs, &mut external)
         }
         .with_context(|| {
             format!("native workflow component '{component}' failed in-place KV execution")
-        })?;
-        outputs
+        })
+    };
+    let (outputs, _) = match run_result {
+        Ok(res) => res,
+        Err(err) => {
+            // Failed in-place execution may have partially modified aliased KV
+            // bytes; evict them so no subsequent call reuses corrupt state.
+            for pair in &native.in_place_kv_pairs {
+                native.shared_kv_buffers.remove(&pair.past);
+            }
+            return Err(err);
+        }
     };
 
     if let Some(active) = active {
@@ -1738,6 +1777,7 @@ fn load_native_component(
     mut shared_kv_allocator: Option<
         Arc<onnx_runtime_ep_api::abi::shared_tensor::PluginSharedTensorAllocator>,
     >,
+    shared_external_mappings: Option<Arc<std::sync::Mutex<onnx_runtime_loader::WeightStore>>>,
     device: &NativeDecodeDevice,
     cpu_resources: onnx_runtime_ep_cpu::CpuMemoryResources,
     mapping_admission: Option<
@@ -1798,6 +1838,9 @@ fn load_native_component(
         .fallback_execution_provider(Arc::clone(&cpu));
     if let Some(admission) = mapping_admission {
         builder = builder.external_weight_mapping_admission(admission);
+    }
+    if let Some(shared) = shared_external_mappings {
+        builder = builder.shared_external_mappings(shared);
     }
     let mut active_plugin_provider: Option<Arc<dyn onnx_runtime_ep_api::ExecutionProvider>> = None;
     match device {
@@ -3202,6 +3245,19 @@ mod kv_policy_tests {
         plugin_set
             .validate_workflow_kv_policy(&invariant)
             .expect("fixed-capacity invariant KV must be admitted on plugin EP");
+
+        // Unrelated non-KV 1D growing workflow state (e.g. token history) remains allowed.
+        let mut non_kv = workflow_with_state(onnx_genai_metadata::ShapeRecurrence::Growing {
+            axis: 0,
+            increment: "package.inc".into(),
+            max: "package.max".into(),
+        });
+        let non_kv_contract = &mut non_kv.state.get_mut("r_kv_0_k").unwrap().contract;
+        non_kv_contract.dtype = "int64".into();
+        non_kv_contract.shape = vec![onnx_genai_metadata::TensorDimension::Symbol("tokens".into())];
+        plugin_set
+            .validate_workflow_kv_policy(&non_kv)
+            .expect("non-KV growing state must remain allowed on plugin EP");
 
         let cpu_set = empty_set(NativeDecodeDevice::Cpu);
         cpu_set
