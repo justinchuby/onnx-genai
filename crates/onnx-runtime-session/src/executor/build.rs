@@ -1879,6 +1879,8 @@ impl Executor {
             })
             .collect();
         let graph_output_set: FastSet<ValueId> = graph.outputs.iter().copied().collect();
+        let input_binding_shape_policies =
+            Self::build_input_binding_shape_policies(&graph, &plan, &input_index);
         let mut immutable_mmap_provenance = FastMap::default();
         for (&vid, weight) in &graph.initializers {
             if is_immutable_initializer(&graph, vid)
@@ -1997,6 +1999,7 @@ impl Executor {
             buffer_candidate_ids,
             graph_output_set,
             immutable_mmap_provenance,
+            input_binding_shape_policies,
             decode_memo_enabled: true,
             decode_memo_verify: cfg!(debug_assertions) || decode_memo_verify_env_enabled(),
             decode_memo: None,
@@ -3784,35 +3787,84 @@ impl Executor {
         )
     }
 
+    fn build_input_binding_shape_policies(
+        graph: &Graph,
+        plan: &[NodePlan],
+        input_index: &HashMap<String, ValueId>,
+    ) -> FastMap<ValueId, InputBindingShapePolicy> {
+        if input_index.is_empty() {
+            return FastMap::default();
+        }
+        // `(found_in_plan, all_physical_capacity, all_direct_padded)` per input.
+        let mut stats: FastMap<ValueId, (bool, bool, bool)> = FastMap::default();
+        stats.reserve(input_index.len());
+        for &vid in input_index.values() {
+            stats.insert(vid, (false, true, true));
+        }
+        for entry in plan {
+            let node = graph.node(entry.node_id);
+            for (slot, value) in entry.inputs.iter().enumerate() {
+                if let Some(vid) = value
+                    && let Some((found, all_physical, all_direct_padded)) = stats.get_mut(vid)
+                {
+                    *found = true;
+                    if *all_physical && !kernel_input_uses_physical_capacity(node, slot) {
+                        *all_physical = false;
+                    }
+                    if *all_direct_padded && !kernel_input_uses_padded_capacity(node, slot) {
+                        *all_direct_padded = false;
+                    }
+                }
+            }
+        }
+        let mask_index = MaskConeIndex::new(graph);
+        let mut policies: FastMap<ValueId, InputBindingShapePolicy> = FastMap::default();
+        policies.reserve(stats.len());
+        for (vid, (found, all_physical, all_direct_padded)) in stats {
+            let uses_physical_capacity = found && all_physical;
+            let uses_padded_capacity = (found
+                && all_direct_padded
+                && !mask_index.binding_shape_result_is_observed(graph, vid))
+                || mask_index.mask_binding_feeds_capacity_form_attention(graph, vid);
+            let decode_freeze_safe_mask =
+                mask_index.mask_binding_feeds_additive_causal_builder(graph, vid);
+            policies.insert(
+                vid,
+                InputBindingShapePolicy {
+                    uses_physical_capacity,
+                    uses_padded_capacity,
+                    decode_freeze_safe_mask,
+                },
+            );
+        }
+        policies
+    }
+
     fn binding_input_shape_policy(&self, input_name: &str, binds_output: bool) -> (bool, bool) {
         let Some(&input) = self.input_index.get(input_name) else {
             return (false, false);
         };
+        let policy = self
+            .input_binding_shape_policies
+            .get(&input)
+            .copied()
+            .unwrap_or_default();
         let exposes_logical_shape = if binds_output {
-            !self.binding_consumers_use_physical_capacity(input)
+            !policy.uses_physical_capacity
         } else {
-            !self.binding_consumers_use_padded_capacity(input)
+            if !policy.uses_padded_capacity {
+                self.report_padded_capacity_decline(input);
+            }
+            !policy.uses_padded_capacity
         };
-        (
-            exposes_logical_shape,
-            self.binding_mask_is_decode_freeze_safe(input),
-        )
+        (exposes_logical_shape, policy.decode_freeze_safe_mask)
     }
 
+    #[cfg(test)]
     pub(super) fn binding_consumers_use_physical_capacity(&self, input: ValueId) -> bool {
-        let mut found = false;
-        for plan in &self.plan {
-            for (slot, value) in plan.inputs.iter().enumerate() {
-                if *value != Some(input) {
-                    continue;
-                }
-                found = true;
-                if !kernel_input_uses_physical_capacity(self.graph.node(plan.node_id), slot) {
-                    return false;
-                }
-            }
-        }
-        found
+        self.input_binding_shape_policies
+            .get(&input)
+            .is_some_and(|policy| policy.uses_physical_capacity)
     }
 
     /// Name the direct consumers of `input` that are **not** padded-capacity-safe
@@ -3836,8 +3888,12 @@ impl Executor {
         offenders
     }
 
+    #[cfg(test)]
     pub(super) fn binding_consumers_use_padded_capacity(&self, input: ValueId) -> bool {
-        let padded = self.binding_consumers_use_padded_capacity_inner(input);
+        let padded = self
+            .input_binding_shape_policies
+            .get(&input)
+            .is_some_and(|policy| policy.uses_padded_capacity);
         if !padded {
             self.report_padded_capacity_decline(input);
         }
@@ -3848,80 +3904,43 @@ impl Executor {
     /// `ONNX_GENAI_CUDA_DEBUG_MASK_CAPACITY` so the default path stays silent,
     /// matching the RMSNorm-fold attribution added in #1671.
     fn report_padded_capacity_decline(&self, input: ValueId) {
+        if !std::env::var("ONNX_GENAI_CUDA_DEBUG_MASK_CAPACITY").is_ok_and(|v| v != "0") {
+            return;
+        }
         let offenders = self.padded_capacity_offenders(input);
         if offenders.is_empty() {
             return;
         }
-        if std::env::var("ONNX_GENAI_CUDA_DEBUG_MASK_CAPACITY").is_ok_and(|v| v != "0") {
-            eprintln!(
-                "mask_capacity_decline: non-capacity-aware consumer(s) {}",
-                offenders.join(", ")
-            );
-            // The direct-consumer list only explains the fast path. When the
-            // topology-gated fallbacks also declined, name the reason each gave.
-            // `Disqualify` drives static freezing; `Allow` is the weaker
-            // decode-freeze-safe classification that actually decides whether a
-            // single-token decode step may still capture, so report both.
-            if let Some(reason) =
-                mask_cone_rejection(&self.graph, input, ShapeConsumptionPolicy::Disqualify)
-            {
-                eprintln!("mask_capacity_decline: static freeze rejected: {reason}");
+        eprintln!(
+            "mask_capacity_decline: non-capacity-aware consumer(s) {}",
+            offenders.join(", ")
+        );
+        // The direct-consumer list only explains the fast path. When the
+        // topology-gated fallbacks also declined, name the reason each gave.
+        // `Disqualify` drives static freezing; `Allow` is the weaker
+        // decode-freeze-safe classification that actually decides whether a
+        // single-token decode step may still capture, so report both.
+        let mask_index = MaskConeIndex::new(&self.graph);
+        if let Err(reason) =
+            mask_index.mask_cone_walk(&self.graph, input, ShapeConsumptionPolicy::Disqualify)
+        {
+            eprintln!("mask_capacity_decline: static freeze rejected: {reason}");
+        }
+        match mask_index.mask_cone_walk(&self.graph, input, ShapeConsumptionPolicy::Allow) {
+            Err(reason) => {
+                eprintln!("mask_capacity_decline: decode-freeze-safe rejected: {reason}")
             }
-            match mask_cone_rejection(&self.graph, input, ShapeConsumptionPolicy::Allow) {
-                Some(reason) => {
-                    eprintln!("mask_capacity_decline: decode-freeze-safe rejected: {reason}")
-                }
-                None => eprintln!(
-                    "mask_capacity_decline: decode-freeze-safe HOLDS (capture may still proceed)"
-                ),
-            }
+            Ok(_) => eprintln!(
+                "mask_capacity_decline: decode-freeze-safe HOLDS (capture may still proceed)"
+            ),
         }
     }
 
-    fn binding_consumers_use_padded_capacity_inner(&self, input: ValueId) -> bool {
-        let mut found = false;
-        let mut all_direct_padded = true;
-        for plan in &self.plan {
-            for (slot, value) in plan.inputs.iter().enumerate() {
-                if *value != Some(input) {
-                    continue;
-                }
-                found = true;
-                if !kernel_input_uses_padded_capacity(self.graph.node(plan.node_id), slot) {
-                    all_direct_padded = false;
-                }
-            }
-        }
-        // A bare Shape read may intentionally observe capacity, but once its
-        // result is consumed the downstream topology decides whether substituting
-        // physical capacity for logical length is sound. Fall through to the
-        // topology classifier instead of letting the direct-op allowlist decide
-        // that separate question.
-        if found && all_direct_padded && !binding_shape_result_is_observed(&self.graph, input) {
-            return true;
-        }
-        // Topology-gated path: the mask binding feeds *only* the standard additive
-        // causal-mask builder, terminating at capacity-form `Attention` mask
-        // inputs (the DeepSeek-V2-Lite / MLA shape). There the frozen (physical
-        // width) mask yields a byte-identical additive bias, so the binding is
-        // padded-capacity-safe even though its cone contains prefix-sensitive
-        // `CumSum`/`Unsqueeze` (which stay non-padded-safe for any other topology,
-        // e.g. GLM-5.2's indexer `Add`).
-        mask_binding_feeds_capacity_form_attention(&self.graph, input)
-    }
-
-    /// Whether the mask binding `input` is *decode-freeze-safe*: it feeds only the
-    /// additive causal-mask builder cone terminating at capacity-form `Attention`,
-    /// so a single-token decode step (`q_seq == 1`) can freeze the mask to
-    /// physical capacity even when [`Self::binding_consumers_use_padded_capacity`]
-    /// declines to freeze it *statically* (because `Shape(mask)` leaks the padded
-    /// width into the multi-token prefill query-position window). The decode
-    /// window saturates at `q_seq == 1`, so a frozen decode mask is byte-identical
-    /// and keeps `logical == physical`, restoring CUDA-graph capture eligibility
-    /// for these models (e.g. DeepSeek-V2-Lite). GLM-5.2's indexer `Add` cone is
-    /// still excluded, so it is not decode-freeze-safe.
+    #[cfg(test)]
     pub(super) fn binding_mask_is_decode_freeze_safe(&self, input: ValueId) -> bool {
-        mask_binding_feeds_additive_causal_builder(&self.graph, input)
+        self.input_binding_shape_policies
+            .get(&input)
+            .is_some_and(|policy| policy.decode_freeze_safe_mask)
     }
 
     /// The compiled graph, retained for the §55.4 EPContext dump path: the
