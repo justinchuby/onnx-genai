@@ -1,10 +1,14 @@
 //! Shape-specialized Rust lowering for FP32 elementwise operations.
 
-use std::sync::{Arc, Mutex};
+use std::collections::HashSet;
+use std::sync::{Arc, LazyLock, Mutex};
 
 use onnx_runtime_ep_api::{EpError, Kernel, Result, TensorMut, TensorView};
 use onnx_runtime_ir::graph_rewrite::{OptimizationPass, PassContext};
+use onnx_runtime_ir::pattern::MatchSession;
 use onnx_runtime_ir::{Attribute, DataType, Graph, Node, Shape};
+use onnx_runtime_optimizer::RecognitionRule;
+use onnx_runtime_optimizer::recognition::{capture_node, capture_value};
 
 use super::{Backend, DriftKernel, broadcast_shape, drift_shape, region, unary_shader};
 
@@ -153,6 +157,19 @@ pub(super) fn prepare_sigmoid_mul(backend: Arc<Backend>, slot: usize) -> Box<dyn
     )
 }
 
+static SIGMOID_MUL_RULE: LazyLock<RecognitionRule> = LazyLock::new(|| {
+    RecognitionRule::parse(
+        "ML Drift SigmoidMul",
+        "(a, b) => {
+            sig = Sigmoid(a)
+            out = Mul(sig, b) | Mul(b, sig)
+            return out
+        }",
+        "out",
+    )
+    .expect("built-in SigmoidMul pattern must compile; fix its textual definition")
+});
+
 pub(super) struct FuseSigmoidMul;
 
 impl OptimizationPass for FuseSigmoidMul {
@@ -165,12 +182,6 @@ impl OptimizationPass for FuseSigmoidMul {
         graph: &mut Graph,
         _: &PassContext,
     ) -> onnx_runtime_ir::graph_rewrite::Result<()> {
-        use std::collections::HashSet;
-        let captured: HashSet<_> = graph
-            .captured_inputs_by_node()
-            .into_values()
-            .flatten()
-            .collect();
         let standard = |node: &Node, name: &str, since: u64| {
             node.is_default_domain()
                 && node.op_type == name
@@ -181,69 +192,64 @@ impl OptimizationPass for FuseSigmoidMul {
                     .effective_opset(node)
                     .is_some_and(|opset| opset >= since)
         };
-        let groups = graph
-            .nodes
-            .values()
-            .filter_map(|mul| {
-                if !standard(mul, "Mul", 7) {
-                    return None;
-                }
-                let ([Some(left), Some(right)], [Some(output)]) =
-                    (mul.inputs.as_slice(), mul.outputs.as_slice())
-                else {
-                    return None;
-                };
-                let inputs = [*left, *right];
-                for (slot, intermediate) in inputs.into_iter().enumerate() {
-                    let info = graph.value(intermediate);
-                    if info.dtype != DataType::Float32
-                        || info.is_graph_output
-                        || captured.contains(&intermediate)
-                        || graph.outputs.contains(&intermediate)
-                        || graph.consumers(intermediate) != [mul.id]
-                        || inputs[1 - slot] == intermediate
-                    {
-                        continue;
-                    }
-                    let Some(sigmoid) = info.producer.and_then(|id| graph.nodes.get(id)) else {
-                        continue;
-                    };
-                    if !standard(sigmoid, "Sigmoid", 6)
-                        || sigmoid.outputs.as_slice() != [Some(intermediate)]
-                    {
-                        continue;
-                    }
-                    let [Some(input)] = sigmoid.inputs.as_slice() else {
-                        continue;
-                    };
-                    let mut operands = inputs;
-                    operands[slot] = *input;
-                    let [left, right] = operands.map(|id| graph.value(id));
-                    if !supports(
-                        2,
-                        &[left.tensor_shape()?.clone(), right.tensor_shape()?.clone()],
-                        &[left.dtype, right.dtype],
-                    ) || graph.value(*output).dtype != DataType::Float32
-                    {
-                        continue;
-                    }
-                    let mut fused = Node::new(
-                        mul.id,
-                        SIGMOID_MUL,
-                        operands.into_iter().map(Some).collect(),
-                        vec![*output],
-                    );
-                    fused.domain = DOMAIN.into();
-                    fused.version = Some(1);
-                    fused.name.clone_from(&mul.name);
-                    fused
-                        .attributes
-                        .insert("sigmoid_slot".into(), Attribute::Int(slot as i64));
-                    return Some((vec![sigmoid.id, mul.id], fused));
-                }
-                None
-            })
-            .collect();
+        let session = MatchSession::new(graph)?;
+        let mut claimed = HashSet::new();
+        let mut groups = Vec::new();
+        for (_, matched) in SIGMOID_MUL_RULE.candidates(&session)? {
+            let sig_id = capture_node(&matched, "sig")?;
+            let mul_id = capture_node(&matched, "out")?;
+            if claimed.contains(&sig_id) || claimed.contains(&mul_id) {
+                continue;
+            }
+            let sigmoid = graph.node(sig_id);
+            let mul = graph.node(mul_id);
+            if !standard(mul, "Mul", 7) || !standard(sigmoid, "Sigmoid", 6) {
+                continue;
+            }
+            let input = capture_value(&matched, "a")?;
+            let other = capture_value(&matched, "b")?;
+            let intermediate = capture_value(&matched, "sig")?;
+            let output = capture_value(&matched, "out")?;
+            if other == intermediate
+                || graph.value(intermediate).dtype != DataType::Float32
+                || graph.value(output).dtype != DataType::Float32
+            {
+                continue;
+            }
+            let slot = usize::from(mul.inputs[1] == Some(intermediate));
+            let operands = if slot == 0 {
+                [input, other]
+            } else {
+                [other, input]
+            };
+            let [left, right] = operands.map(|id| graph.value(id));
+            let (Some(left_shape), Some(right_shape)) = (left.tensor_shape(), right.tensor_shape())
+            else {
+                continue;
+            };
+            if !supports(
+                2,
+                &[left_shape.clone(), right_shape.clone()],
+                &[left.dtype, right.dtype],
+            ) {
+                continue;
+            }
+            let mut fused = Node::new(
+                mul.id,
+                SIGMOID_MUL,
+                operands.into_iter().map(Some).collect(),
+                vec![output],
+            );
+            fused.domain = DOMAIN.into();
+            fused.version = Some(1);
+            fused.name.clone_from(&mul.name);
+            fused
+                .attributes
+                .insert("sigmoid_slot".into(), Attribute::Int(slot as i64));
+            claimed.insert(sig_id);
+            claimed.insert(mul_id);
+            groups.push((vec![sig_id, mul_id], fused));
+        }
         let outputs = graph.outputs.iter().copied().collect();
         graph.replace_node_groups(groups, &outputs);
         Ok(())

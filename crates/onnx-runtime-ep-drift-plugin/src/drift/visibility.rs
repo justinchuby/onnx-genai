@@ -1,16 +1,35 @@
 //! Lower positive membership in a bounded set of signed indices.
+use std::sync::LazyLock;
+
 use onnx_runtime_ir::graph_rewrite::{OptimizationPass, PassContext};
-use onnx_runtime_ir::{
-    Attribute, DataType, Graph, Node, RUNTIME_DOMAIN, ValueId, WeightRef, as_static_shape,
-};
+use onnx_runtime_ir::pattern::{Match, MatchSession, Pattern};
+use onnx_runtime_ir::{Attribute, DataType, Graph, Node, ValueId, WeightRef, as_static_shape};
+use onnx_runtime_optimizer::recognition::{capture_node, capture_value};
 
-use super::Result;
 use super::builder::{Builder, Tensor, Value};
+use super::rewrite::{compile_pattern, drift_node, no_artifacts_or_overload, structural_options};
+use super::{DRIFT_DOMAIN, Result};
 
-pub(super) const OP: &str = "DriftIndexVisibility";
+pub(super) const OP: &str = "IndexVisibility";
 pub(super) const MAX_COMPACT_COUNT: usize = 4096;
 const MAX_THREADGROUP_WIDTH: usize = 65_536;
 const MAX_WIDTH: usize = 1_048_576;
+
+static INDEX_VISIBILITY: LazyLock<Pattern> = LazyLock::new(|| {
+    compile_pattern(
+        "(empty, indices, lower, upper, min_v, max_v, zero) => {
+            clamped_lo = Max(indices, lower)
+            safe = Min(clamped_lo, upper)
+            at_least_zero = GreaterOrEqual(indices, min_v)
+            below_width = Less(indices, max_v)
+            valid = And(at_least_zero, below_width)
+            updates = Cast(valid)
+            counts = ScatterElements(empty, safe, updates)
+            out = Greater(counts, zero)
+            return out
+        }",
+    )
+});
 
 pub(super) struct Fuse;
 
@@ -24,24 +43,15 @@ impl OptimizationPass for Fuse {
         graph: &mut Graph,
         _: &PassContext,
     ) -> onnx_runtime_ir::graph_rewrite::Result<()> {
-        let replacements: Vec<_> = graph
-            .nodes
-            .values()
-            .filter_map(|node| {
-                let indices = recognize(graph, node)?;
-                let mut replacement = node.clone();
-                replacement.op_type = OP.into();
-                replacement.domain = RUNTIME_DOMAIN.into();
-                replacement.version = Some(1);
-                replacement.inputs = vec![Some(indices)];
-                Some(replacement)
-            })
-            .collect();
+        let session = MatchSession::new(graph)?;
+        let mut replacements = Vec::new();
+        for matched in session.find_matches(&INDEX_VISIBILITY, structural_options())? {
+            if let Some(replacement) = recognize(graph, &matched) {
+                replacements.push(replacement);
+            }
+        }
         if !replacements.is_empty() {
-            graph
-                .opset_imports
-                .entry(RUNTIME_DOMAIN.into())
-                .or_insert(1);
+            graph.opset_imports.entry(DRIFT_DOMAIN.into()).or_insert(1);
         }
         for node in replacements {
             graph.replace_node(node.id, node);
@@ -50,55 +60,57 @@ impl OptimizationPass for Fuse {
     }
 }
 
-fn recognize(graph: &Graph, terminal: &Node) -> Option<ValueId> {
-    let [counts, zero] = binary(terminal, "Greater")?;
-    let [Some(output)] = terminal.outputs.as_slice() else {
+fn recognize(graph: &Graph, matched: &Match<'_>) -> Option<Node> {
+    if !no_artifacts_or_overload(graph, matched) {
         return None;
-    };
-    let shape = as_static_shape(graph.value(*output).tensor_shape()?)?;
+    }
+    let out_node = graph.node(capture_node(matched, "out").ok()?);
+    let scatter = graph.node(capture_node(matched, "counts").ok()?);
+    let cast = graph.node(capture_node(matched, "updates").ok()?);
+    for name in [
+        "out",
+        "clamped_lo",
+        "safe",
+        "at_least_zero",
+        "below_width",
+        "valid",
+    ] {
+        if !graph
+            .node(capture_node(matched, name).ok()?)
+            .attributes
+            .is_empty()
+        {
+            return None;
+        }
+    }
+    let output = capture_value(matched, "out").ok()?;
+    let shape = as_static_shape(graph.value(output).tensor_shape()?)?;
     let [1, rows, width @ 1..=MAX_WIDTH] = shape.as_slice() else {
         return None;
     };
-    if *rows == 0 || graph.value(*output).dtype != DataType::Bool || !literal(graph, zero, 0) {
-        return None;
-    }
-    let scatter = producer(graph, counts, "ScatterElements")?;
-    if scatter.attributes.len() != 2
+    let width_i64 = i64::try_from(*width).ok()?;
+    let empty = capture_value(matched, "empty").ok()?;
+    let indices = capture_value(matched, "indices").ok()?;
+    let lower = capture_value(matched, "lower").ok()?;
+    let upper = capture_value(matched, "upper").ok()?;
+    let min_v = capture_value(matched, "min_v").ok()?;
+    let max_v = capture_value(matched, "max_v").ok()?;
+    let zero = capture_value(matched, "zero").ok()?;
+    if *rows == 0
+        || graph.value(output).dtype != DataType::Bool
+        || !literal(graph, zero, 0)
+        || scatter.attributes.len() != 2
         || !matches!(
             scatter.attr("axis").and_then(Attribute::as_int),
             Some(-1 | 2)
         )
         || !matches!(scatter.attr("reduction"), Some(Attribute::String(mode)) if mode == b"add")
-    {
-        return None;
-    }
-    let [Some(empty), Some(safe), Some(updates)] = scatter.inputs.as_slice() else {
-        return None;
-    };
-    let clamp = binary(producer(graph, *safe, "Min")?, "Min")?;
-    let [indices, lower] = binary(producer(graph, clamp[0], "Max")?, "Max")?;
-    if !literal(graph, lower, 0) || !literal(graph, clamp[1], i64::try_from(*width).ok()? - 1) {
-        return None;
-    }
-    let cast = producer(graph, *updates, "Cast")?;
-    let [Some(valid)] = cast.inputs.as_slice() else {
-        return None;
-    };
-    if cast.attributes.len() != 1
+        || !literal(graph, lower, 0)
+        || !literal(graph, upper, width_i64 - 1)
+        || cast.attributes.len() != 1
         || cast.attr("to").and_then(Attribute::as_int) != Some(DataType::Int64 as i64)
-    {
-        return None;
-    }
-    let [at_least_zero, below_width] = binary(producer(graph, *valid, "And")?, "And")?;
-    let [low_input, min] = binary(
-        producer(graph, at_least_zero, "GreaterOrEqual")?,
-        "GreaterOrEqual",
-    )?;
-    let [high_input, max] = binary(producer(graph, below_width, "Less")?, "Less")?;
-    if low_input != indices
-        || high_input != indices
-        || !literal(graph, min, 0)
-        || !literal(graph, max, i64::try_from(*width).ok()?)
+        || !literal(graph, min_v, 0)
+        || !literal(graph, max_v, width_i64)
     {
         return None;
     }
@@ -109,14 +121,28 @@ fn recognize(graph: &Graph, terminal: &Node) -> Option<ValueId> {
     if input_rows != rows || *count > *width || graph.value(indices).dtype != DataType::Int64 {
         return None;
     }
-    let zero_base = inline(graph, *empty).is_some_and(|empty| {
+    let zero_base = inline(graph, empty).is_some_and(|empty| {
         empty.dims == shape
             && empty.dtype == DataType::Int64
             && empty.data.iter().all(|&byte| byte == 0)
-    }) || producer(graph, *empty, "ConstantOfShape")
+    }) || graph
+        .value(empty)
+        .producer
+        .map(|id| graph.node(id))
+        .filter(|node| {
+            node.is_default_domain()
+                && node.op_type == "ConstantOfShape"
+                && node.overload.is_empty()
+                && !node.has_runtime_artifact()
+        })
         .and_then(|node| super::graph::int64_fill_value(graph, node, &shape))
         == Some(0);
-    zero_base.then_some(indices)
+    if !zero_base {
+        return None;
+    }
+    let mut replacement = drift_node(out_node.id, OP, vec![Some(indices)], vec![output]);
+    replacement.name.clone_from(&out_node.name);
+    Some(replacement)
 }
 
 fn inline(graph: &Graph, id: ValueId) -> Option<&onnx_runtime_ir::TensorData> {
@@ -135,26 +161,6 @@ fn literal(graph: &Graph, id: ValueId, value: i64) -> bool {
             && matches!(tensor.dims.as_slice(), [] | [1])
             && tensor.data.as_slice() == value.to_le_bytes()
     })
-}
-
-fn producer<'a>(graph: &'a Graph, id: ValueId, op: &str) -> Option<&'a Node> {
-    let node = graph.node(graph.value(id).producer?);
-    plain(node, op).then_some(node)
-}
-
-fn plain(node: &Node, op: &str) -> bool {
-    node.is_default_domain()
-        && node.op_type == op
-        && node.overload.is_empty()
-        && !node.has_runtime_artifact()
-        && node.outputs.len() == 1
-}
-
-fn binary(node: &Node, op: &str) -> Option<[ValueId; 2]> {
-    let [Some(a), Some(b)] = node.inputs.as_slice() else {
-        return None;
-    };
-    (plain(node, op) && node.attributes.is_empty()).then_some([*a, *b])
 }
 
 pub(super) fn emit(builder: &mut Builder, indices: &Value, output: Tensor) -> Result<Value> {

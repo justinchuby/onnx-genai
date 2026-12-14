@@ -4985,10 +4985,11 @@ fn metal_v5_whole_graph_writeback_grouped_rms_and_q8_input_gate() -> anyhow::Res
         id
     };
 
-    // 1) DriftStreamWriteback fused with flat_grouped_rms (both raw and norm observable).
+    // 1) StreamWriteback fused with flat_grouped_rms (both raw and norm observable).
     let mut g_wb = ir();
     g_wb.opset_imports.insert(String::new(), 29);
-    g_wb.opset_imports.insert(RUNTIME_DOMAIN.into(), 1);
+    g_wb.opset_imports
+        .insert(crate::drift::DRIFT_DOMAIN.into(), 1);
     let orig = g_wb.create_value(DataType::Float32, static_shape([1, 1, flat]));
     let blk = g_wb.create_value(DataType::Float32, static_shape([1, 1, width]));
     let gates = g_wb.create_value(DataType::Float32, static_shape([1, 1, streams]));
@@ -5006,11 +5007,11 @@ fn metal_v5_whole_graph_writeback_grouped_rms_and_q8_input_gate() -> anyhow::Res
 
     let mut wb_node = Node::new(
         NodeId(0),
-        "DriftStreamWriteback",
+        crate::drift::stream_writeback::OP,
         vec![Some(orig), Some(blk), Some(gates)],
         vec![wb_out],
     );
-    wb_node.domain = RUNTIME_DOMAIN.into();
+    wb_node.domain = crate::drift::DRIFT_DOMAIN.into();
     wb_node.version = Some(1);
     wb_node.attributes.insert("order".into(), Attribute::Int(1));
     g_wb.insert_node(wb_node);
@@ -6397,13 +6398,14 @@ fn metal_v5_whole_graph_grouped_shared_down() -> anyhow::Result<()> {
         vec![sh_out],
     ));
 
+    g.opset_imports.insert(crate::drift::DRIFT_DOMAIN.into(), 1);
     let mut wb = Node::new(
         NodeId(4),
-        "DriftStreamWriteback",
+        crate::drift::stream_writeback::OP,
         vec![Some(orig), Some(moe_3d), Some(wb_gates), Some(sh_out)],
         vec![wb_out],
     );
-    wb.domain = RUNTIME_DOMAIN.into();
+    wb.domain = crate::drift::DRIFT_DOMAIN.into();
     wb.version = Some(1);
     wb.attributes.insert("order".into(), Attribute::Int(1));
     g.insert_node(wb);
@@ -8050,9 +8052,13 @@ fn metal_v5_stream_tail_preserves_shared_projection() -> anyhow::Result<()> {
             if shared {
                 graph.add_output(projected);
             }
-            let matches =
-                crate::drift::stream_writeback::projection_tail(&graph, graph.node(NodeId(4)))
-                    .is_some();
+            let session = onnx_runtime_ir::pattern::MatchSession::new(&graph)?;
+            let matches = crate::drift::stream_writeback::projection_tail(
+                &graph,
+                &session,
+                graph.node(NodeId(4)),
+            )
+            .is_some();
             assert_eq!(matches, !shared);
             let executable = crate::drift::graph::compile(&device, &graph)?;
             let mut outputs = vec![y.span(0..16)?];
@@ -8307,6 +8313,14 @@ fn metal_v5_whole_graph_pairs_stream_projection_slices() -> anyhow::Result<()> {
     let pass = crate::drift::stream_writeback::FuseProjectionSlices;
     let replacements = pass.closed_replacements(&graph)?;
     assert_eq!(replacements.len(), 1);
+    assert_eq!(
+        replacements[0].replacement.domain,
+        crate::drift::DRIFT_DOMAIN
+    );
+    assert_eq!(
+        replacements[0].replacement.op_type,
+        crate::drift::stream_writeback::PROJECTION_SLICES_OP
+    );
     assert_eq!(
         replacements[0]
             .replacement
