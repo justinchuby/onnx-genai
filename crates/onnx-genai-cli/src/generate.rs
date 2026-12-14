@@ -309,15 +309,13 @@ fn emit_cuda_offload_counters(
 }
 
 /// Resolve all cold-load settings before opening the model source.
-pub(super) fn load_config(args: &GenerateArgs) -> anyhow::Result<onnx_genai::EngineConfig> {
+pub(super) fn load_config(args: &GenerateArgs) -> anyhow::Result<onnx_genai_engine::EngineConfig> {
     let mut engine_config = args.engine.to_config()?;
     engine_config.context_limit = args.sampling.max_context;
-    engine_config.audio_decode_limits =
-        onnx_genai::advanced::preprocess::audio::AudioDecodeLimits {
-            mp4_packet_staging:
-                onnx_genai::advanced::preprocess::audio::Mp4PacketStagingLimit::APPLICATION_POLICY,
-            max_decoded_bytes: args.max_decoded_audio_bytes,
-        };
+    engine_config.audio_decode_limits = onnx_genai_preprocess::audio::AudioDecodeLimits {
+        mp4_packet_staging: onnx_genai_preprocess::audio::Mp4PacketStagingLimit::APPLICATION_POLICY,
+        max_decoded_bytes: args.max_decoded_audio_bytes,
+    };
     Ok(engine_config)
 }
 

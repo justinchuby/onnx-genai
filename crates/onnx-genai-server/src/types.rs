@@ -1,7 +1,7 @@
 use anyhow::Context as _;
 use std::collections::BTreeMap;
 
-use onnx_genai::StopSequence;
+use onnx_genai_engine::StopSequence;
 use serde::de::Error as _;
 use serde::{Deserialize, Deserializer, Serialize};
 

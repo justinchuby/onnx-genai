@@ -1,7 +1,7 @@
 //! Speech request controls select the canonical runtime token-policy chain.
 //! This boundary parses wire values; the Engine proves actual host capability.
 use super::ApiError;
-use onnx_genai::GenerateOptions;
+use onnx_genai_engine::GenerateOptions;
 use serde_json::{Map, Value};
 
 #[derive(Debug, Default)]

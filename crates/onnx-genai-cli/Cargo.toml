@@ -52,29 +52,32 @@ native-backend = ["onnx-genai-server/native-backend"]
 # feature to use when measuring our own kernels.
 native-cuda = ["native-backend", "onnx-genai-server/native-cuda", "onnx-genai-engine/native-cuda"]
 cuda-12060 = [
-    "onnx-genai/cuda-12060",
+    "onnx-genai-ort/cuda-12060",
     "onnx-genai-engine/cuda-12060",
     "onnx-genai-server/cuda-12060",
 ]
 cuda-12080 = [
-    "onnx-genai/cuda-12080",
+    "onnx-genai-ort/cuda-12080",
     "onnx-genai-engine/cuda-12080",
     "onnx-genai-server/cuda-12080",
 ]
 cuda-12090 = [
-    "onnx-genai/cuda-12090",
+    "onnx-genai-ort/cuda-12090",
     "onnx-genai-engine/cuda-12090",
     "onnx-genai-server/cuda-12090",
 ]
 cuda-13000 = [
-    "onnx-genai/cuda-13000",
+    "onnx-genai-ort/cuda-13000",
     "onnx-genai-engine/cuda-13000",
     "onnx-genai-server/cuda-13000",
 ]
 
 [dependencies]
 onnx-genai-model-io = { workspace = true }
-onnx-genai = { path = "../onnx-genai", version = "=0.1.0-dev.6", default-features = false }
+onnx-genai-kv = { workspace = true }
+onnx-genai-metadata = { workspace = true }
+onnx-genai-ort = { path = "../onnx-genai-ort", version = "=0.1.0-dev.6", default-features = false }
+onnx-genai-preprocess = { workspace = true }
 serde_json = { workspace = true }
 onnx-genai-engine = { path = "../onnx-genai-engine", version = "=0.1.0-dev.6", default-features = false }
 onnx-genai-server = { path = "../onnx-genai-server", version = "=0.1.0-dev.6", default-features = false }
@@ -93,7 +96,6 @@ half.workspace = true
 tempfile = "3"
 # The CLI e2e tests write a sample PNG and read back the rendered image and WAV.
 image = { workspace = true, features = ["png"] }
-onnx-genai = { workspace = true }
 onnx-genai-metadata = { workspace = true }
 serde_json = { workspace = true }
 # Profile formatting unit tests assert visible alignment widths.

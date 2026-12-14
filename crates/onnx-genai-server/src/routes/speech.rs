@@ -3,7 +3,7 @@ use axum::{
     http::{StatusCode, header},
     response::{IntoResponse, Response},
 };
-use onnx_genai::{GenerateOptions, GeneratePrompt, GenerateRequest};
+use onnx_genai_engine::{GenerateOptions, GeneratePrompt, GenerateRequest};
 
 use super::{ApiError, map_generate_submit_error, resolve_model};
 use crate::{state::AppState, types::AudioSpeechRequest};
