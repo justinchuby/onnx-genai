@@ -366,17 +366,18 @@ pub(crate) fn mux_mp4(
         video_data_start,
     );
 
-    let audio_trak = audio_bytes
-        .as_ref()
-        .map(|(_, sr, ch, sample_frames)| {
-            let audio_dur_ms = ((*sample_frames as f64 / f64::from(*sr)) * 1000.0).round() as u32;
-            build_audio_trak(2, *sr, *ch, audio_dur_ms, *sample_frames, audio_data_start)
-        });
-
-    let total_movie_dur_ms = audio_bytes.as_ref().map_or(movie_duration_ms, |(_, sr, _, frames)| {
-        let audio_ms = ((*frames as f64 / f64::from(*sr)) * 1000.0).round() as u32;
-        movie_duration_ms.max(audio_ms)
+    let audio_trak = audio_bytes.as_ref().map(|(_, sr, ch, sample_frames)| {
+        let audio_dur_ms = ((*sample_frames as f64 / f64::from(*sr)) * 1000.0).round() as u32;
+        build_audio_trak(2, *sr, *ch, audio_dur_ms, *sample_frames, audio_data_start)
     });
+
+    let total_movie_dur_ms =
+        audio_bytes
+            .as_ref()
+            .map_or(movie_duration_ms, |(_, sr, _, frames)| {
+                let audio_ms = ((*frames as f64 / f64::from(*sr)) * 1000.0).round() as u32;
+                movie_duration_ms.max(audio_ms)
+            });
     let next_track_id = if audio_trak.is_some() { 3 } else { 2 };
     let mvhd = build_mvhd(movie_timescale, total_movie_dur_ms, next_track_id);
 
@@ -566,7 +567,9 @@ fn rgb_to_yuv_planes(rgb: &[u8], width: u32, height: u32) -> (Vec<u8>, Vec<u8>, 
     for y in 0..ch {
         for x in 0..cw {
             let (r, g, b) = sample_rgb(x, y);
-            let yv = (0.299 * r + 0.587 * g + 0.114 * b).round().clamp(0.0, 255.0) as u8;
+            let yv = (0.299 * r + 0.587 * g + 0.114 * b)
+                .round()
+                .clamp(0.0, 255.0) as u8;
             y_plane[y * cw + x] = yv;
         }
     }
@@ -974,8 +977,8 @@ mod tests {
         for px in 0..4 {
             vals[1 * 4 + px] = 1.0;
         }
-        let seq = extract_rgb_frames(&vals, &[1, 3, 2, 2, 2], PixelValueRange::NegativeOneToOne)
-            .unwrap();
+        let seq =
+            extract_rgb_frames(&vals, &[1, 3, 2, 2, 2], PixelValueRange::NegativeOneToOne).unwrap();
         assert_eq!((seq.width, seq.height, seq.frames.len()), (2, 2, 2));
         assert_eq!(seq.frames[0][0..3], [0, 0, 0]);
         assert_eq!(seq.frames[1][0..3], [255, 0, 0]);
