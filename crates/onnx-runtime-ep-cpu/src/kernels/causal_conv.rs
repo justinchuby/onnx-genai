@@ -259,7 +259,7 @@ impl Kernel for CausalConvWithStateKernel {
         };
         let activate = self.activation == ConvActivation::Silu && out_len != 0;
         let mut owned_out;
-        let (out, activation_destination) = match direct_output {
+        let (out, mut activation_destination) = match direct_output {
             Some(output) if !activate => (output, None),
             output => {
                 // SiLU takes disjoint slices. Keep the preactivation in
@@ -412,6 +412,14 @@ impl Kernel for CausalConvWithStateKernel {
                 && matches!(inputs[0].dtype, DataType::Float16 | DataType::BFloat16));
         if use_parallel_rows {
             use rayon::prelude::*;
+            // When SiLU is fused directly into the parallel row loop, write into
+            // the direct output buffer (if eligible) instead of leaving
+            // `primary_output[0]` uninitialized in `activation_destination`.
+            let parallel_out: &mut [f32] = if apply_silu_fused {
+                activation_destination.as_deref_mut().unwrap_or(&mut *out)
+            } else {
+                &mut *out
+            };
             #[derive(Clone, Copy)]
             struct MutPtr(*mut f32);
             impl MutPtr {
@@ -423,7 +431,7 @@ impl Kernel for CausalConvWithStateKernel {
             // SAFETY: each `bc` worker owns its disjoint `out_row` and `present_row`.
             unsafe impl Send for MutPtr {}
             unsafe impl Sync for MutPtr {}
-            let out_ptr = MutPtr(out.as_mut_ptr());
+            let out_ptr = MutPtr(parallel_out.as_mut_ptr());
             let present_ptr = present.as_deref_mut().map(|p| MutPtr(p.as_mut_ptr()));
             let x_ref = &x;
             let w_ref = &weight;
@@ -638,6 +646,68 @@ mod tests {
         assert_eq!(y.to_f32(), vec![5.0, 13.0]);
         // present = last 1 frame of [0, 1, 2] = 2.
         assert_eq!(present.to_f32(), vec![2.0]);
+    }
+
+    #[test]
+    fn parallel_rows_fused_silu_writes_direct_output() {
+        // 1024 * 17 = 17,408 >= 16,384 crosses the `use_parallel_rows` threshold
+        // with `direct_out = true` and `apply_silu_fused = true`. Pre-fill `y`
+        // with NaN to catch any regression that skips writing `primary_output[0]`.
+        let mut node = Node::new(NodeId(0), "CausalConvWithState", vec![], vec![]);
+        node.domain = "com.microsoft".to_string();
+        node.attributes.insert(
+            "activation".to_string(),
+            Attribute::String(b"silu".to_vec()),
+        );
+        let (channels, length, k, pad) = (1024usize, 17usize, 4usize, 3usize);
+        let x_data: Vec<f32> = (0..channels * length)
+            .map(|i| ((i % 29) as f32 - 14.0) * 0.05)
+            .collect();
+        let w_data: Vec<f32> = (0..channels * k)
+            .map(|i| ((i % 7) as f32 - 3.0) * 0.1)
+            .collect();
+        let past_data = vec![0.0f32; channels * pad];
+
+        // Force a 2-thread Rayon pool so `use_parallel_rows` is exercised even
+        // when the test runner runs with `RAYON_NUM_THREADS=1`.
+        let pool = rayon::ThreadPoolBuilder::new()
+            .num_threads(2)
+            .build()
+            .unwrap();
+        let got = pool.install(|| {
+            let kern = CausalConvWithStateFactory.create(&node, &[]).unwrap();
+            let x = Owned::f32(&[1, channels, length], &x_data);
+            let w = Owned::f32(&[channels, 1, k], &w_data);
+            let past = Owned::f32(&[1, channels, pad], &past_data);
+            let mut y = Owned::f32(&[1, channels, length], &vec![f32::NAN; channels * length]);
+            let mut present = Owned::f32(&[1, channels, pad], &vec![f32::NAN; channels * pad]);
+
+            let ins = [
+                x.view(),
+                w.view(),
+                TensorView::absent(DataType::Float32),
+                past.view(),
+            ];
+            let mut outs = [y.view_mut(), present.view_mut()];
+            kern.execute(&ins, &mut outs).unwrap();
+            y.to_f32()
+        });
+        assert!(
+            got.iter().all(|v| v.is_finite()),
+            "parallel fused-SiLU direct output must overwrite every element"
+        );
+        // Spot-check channel 12, t = 1 (global pos 205) against exact formula:
+        // seq = [past(0..3), x[c, 0..17]]; y[c, 1] = silu(w[c, 2]*x[c, 0] + w[c, 3]*x[c, 1]).
+        let c = 12;
+        let t = 1;
+        let pre =
+            w_data[c * k + 2] * x_data[c * length] + w_data[c * k + 3] * x_data[c * length + t];
+        let want = pre / (1.0 + (-pre).exp());
+        assert!(
+            (got[c * length + t] - want).abs() <= 1e-6,
+            "got={} want={want}",
+            got[c * length + t]
+        );
     }
 
     #[test]

@@ -67,7 +67,7 @@ impl FastNgramEval {
 enum IndexEvaluator {
     FastNgram(FastNgramEval),
     Session {
-        session: InferenceSession,
+        session: Box<InferenceSession>,
         inputs: Vec<(usize, String)>,
     },
 }
@@ -201,7 +201,7 @@ impl RowBinding {
         compact.validate().ok()?;
         Some(Self {
             evaluator: IndexEvaluator::Session {
-                session: InferenceSession::from_graph(compact).ok()?,
+                session: Box::new(InferenceSession::from_graph(compact).ok()?),
                 inputs,
             },
             indices_scratch: Vec::with_capacity(count),

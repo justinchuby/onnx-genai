@@ -35,8 +35,19 @@ pub struct ComputeInputSources<'a> {
     context_input_is_fixed: Option<
         unsafe extern "C" fn(*const ort::OrtKernelContext, usize, *mut u32) -> ort::OrtStatusPtr,
     >,
-    context: &'a ort::OrtKernelContext,
+    // Keep the opaque C context as a raw pointer rather than `&OrtKernelContext`:
+    // `OrtKernelContext` is zero-sized, so forming a shared reference shrinks its
+    // Stacked Borrows provenance to 0 bytes and makes later retags back to
+    // `&HostKernelContext` Undefined Behavior under Miri.
+    context: *const ort::OrtKernelContext,
+    _lifetime: std::marker::PhantomData<&'a ort::OrtKernelContext>,
 }
+
+// SAFETY: `ComputeInputSources` only reads immutable `HostKernelContext`
+// metadata through the host C ABI while the Compute call is live, matching the
+// `Send + Sync` bounds previously auto-derived from `&'a ort::OrtKernelContext`.
+unsafe impl Send for ComputeInputSources<'_> {}
+unsafe impl Sync for ComputeInputSources<'_> {}
 
 /// Certified immutable mapped-source descriptor for one Compute input slot.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -111,6 +122,9 @@ impl<'a> ComputeInputSources<'a> {
         let release_source = unsafe { ptr::addr_of!((*table_ptr).release_source).read() };
         let context_input_is_fixed = ((struct_size as usize) >= size_of::<NxrtResourceApi>())
             .then(|| unsafe { ptr::addr_of!((*table_ptr).context_input_is_fixed).read() });
+        if context.is_null() {
+            return None;
+        }
         Some(Self {
             api,
             context_has_resources,
@@ -119,7 +133,8 @@ impl<'a> ComputeInputSources<'a> {
             owned_source_info,
             release_source,
             context_input_is_fixed,
-            context: unsafe { context.as_ref()? },
+            context,
+            _lifetime: std::marker::PhantomData,
         })
     }
 

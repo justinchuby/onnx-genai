@@ -449,7 +449,10 @@ async fn omnimodal_world_model_serves_all_six_api_routes_from_one_loaded_package
     let router = build_app(dir.path());
 
     // 1. POST /v1/images/generations (both PNG and JPEG via additional_workflows!)
-    for (fmt, magic) in [("png", &[0x89u8, b'P', b'N', b'G'][..]), ("jpeg", &[0xFFu8, 0xD8][..])] {
+    for (fmt, magic) in [
+        ("png", &[0x89u8, b'P', b'N', b'G'][..]),
+        ("jpeg", &[0xFFu8, 0xD8][..]),
+    ] {
         let resp = router
             .clone()
             .oneshot(
@@ -553,9 +556,12 @@ async fn omnimodal_world_model_serves_all_six_api_routes_from_one_loaded_package
         .await
         .unwrap();
     assert_eq!(create_resp.status(), StatusCode::ACCEPTED);
-    let created: Value =
-        serde_json::from_slice(&to_bytes(create_resp.into_body(), 1024 * 1024).await.unwrap())
-            .unwrap();
+    let created: Value = serde_json::from_slice(
+        &to_bytes(create_resp.into_body(), 1024 * 1024)
+            .await
+            .unwrap(),
+    )
+    .unwrap();
     let job_id = created["id"].as_str().unwrap().to_string();
     assert_eq!(created["status"], "queued");
 
@@ -600,7 +606,9 @@ async fn omnimodal_world_model_serves_all_six_api_routes_from_one_loaded_package
         .unwrap();
     assert_eq!(content_resp.status(), StatusCode::OK);
     assert_eq!(content_resp.headers()[header::CONTENT_TYPE], "video/mp4");
-    let mp4 = to_bytes(content_resp.into_body(), 4 * 1024 * 1024).await.unwrap();
+    let mp4 = to_bytes(content_resp.into_body(), 4 * 1024 * 1024)
+        .await
+        .unwrap();
     assert_eq!(&mp4[4..8], b"ftyp");
     assert!(mp4.windows(4).any(|w| w == b"twos"));
 
@@ -628,9 +636,12 @@ async fn omnimodal_world_model_serves_all_six_api_routes_from_one_loaded_package
         .await
         .unwrap();
     assert_eq!(act_resp.status(), StatusCode::OK);
-    let act_json: Value =
-        serde_json::from_slice(&to_bytes(act_resp.into_body(), 4 * 1024 * 1024).await.unwrap())
-            .unwrap();
+    let act_json: Value = serde_json::from_slice(
+        &to_bytes(act_resp.into_body(), 4 * 1024 * 1024)
+            .await
+            .unwrap(),
+    )
+    .unwrap();
     assert_eq!(act_json["mode"], "policy");
     assert_eq!(act_json["data"][0]["domain_id"], 1);
     assert_eq!(act_json["data"][0]["chunk_size"], 4);

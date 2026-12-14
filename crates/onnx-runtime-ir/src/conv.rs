@@ -37,7 +37,10 @@ impl TransposeNd {
             group: 1,
             kernel: None,
         };
-        let parse_vec = |value: &crate::Attribute, expected: usize, minimum: i32| -> Result<Vec<i32>, &'static str> {
+        let parse_vec = |value: &crate::Attribute,
+                         expected: usize,
+                         minimum: i32|
+         -> Result<Vec<i32>, &'static str> {
             let ints = value
                 .as_ints()
                 .ok_or("ConvTranspose spatial attribute must be an integer list")?;
@@ -80,9 +83,7 @@ impl TransposeNd {
             if spec.output_padding[axis] >= spec.strides[axis]
                 && spec.output_padding[axis] >= spec.dilations[axis]
             {
-                return Err(
-                    "ConvTranspose output_padding must be smaller than stride or dilation",
-                );
+                return Err("ConvTranspose output_padding must be smaller than stride or dilation");
             }
         }
         Ok(spec)
@@ -107,7 +108,10 @@ impl TransposeNd {
             );
         }
         if let Some(kernel) = &self.kernel
-            && kernel.iter().zip(&weights[2..]).any(|(&k, &w)| k as usize != w)
+            && kernel
+                .iter()
+                .zip(&weights[2..])
+                .any(|(&k, &w)| k as usize != w)
         {
             return Err("ConvTranspose kernel_shape differs from the weights");
         }
@@ -125,8 +129,7 @@ impl TransposeNd {
                 - i128::from(self.pads[axis])
                 - i128::from(self.pads[axis + rank]);
             out.push(
-                usize::try_from(extent)
-                    .map_err(|_| "ConvTranspose spatial extent is invalid")?,
+                usize::try_from(extent).map_err(|_| "ConvTranspose spatial extent is invalid")?,
             );
         }
         Ok(out)
