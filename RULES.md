@@ -84,6 +84,8 @@ See [`docs/architecture/CRATE_RESERVATION.md`](docs/architecture/CRATE_RESERVATI
 - Run ordinary engine and server tests with the Native backend by default. Select ORT explicitly only for reference comparisons, ORT-specific contracts, or reference-only builds; never treat an ORT pass as evidence of Native execution. Native acceptance tests must also run with the ORT runtime unavailable.
 - Prove a test filter selected something before reading its result: a filter matching nothing runs zero tests and still exits 0, so a renamed test reports as a pass to CI and as *uncovered* to a mutation battery ([`measurement-discipline`](.github/skills/measurement-discipline/SKILL.md) §9).
 
+See [`.github/skills/test-discipline`](.github/skills/test-discipline/SKILL.md) for pre-commit ledgers, multi-path kernel testing, Miri FFI provenance, feature-matrix Clippy, and Windows portability checks.
+
 ## 9. Run portably across hardware tiers
 
 **The runtime must run correctly on whatever CPU, GPU, and memory tier it lands on—detecting capabilities at runtime and degrading gracefully, never demanding a specific fast ISA, arch, or footprint.**
