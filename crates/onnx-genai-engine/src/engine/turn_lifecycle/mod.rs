@@ -16,16 +16,29 @@
 //!    captured baseline, preserves both the original error and any rollback
 //!    failure in the error chain, and runs `settle`.
 
-use crate::pipeline::{GenerationCancelled, GenerationControl, TurnAbortReason};
+use crate::pipeline::{GenerationControl, TurnAbortReason};
+
+mod ort_participant;
+pub(crate) use ort_participant::DecoderTurnParticipant;
+#[cfg(test)]
+pub(crate) use ort_participant::restore_full_prompt_pages;
+
+#[cfg(feature = "native-backend")]
+mod native_participant;
+#[cfg(all(test, feature = "native-cuda"))]
+pub(crate) use native_participant::CudaOwnerSwapUndo;
+#[cfg(feature = "native-backend")]
+pub(crate) use native_participant::{
+    NativeBufferedExecution, NativeCommittedTurn, NativeDecoderTurnParticipant,
+    NativePreparedSessionPrompt, NativeSessionTarget, NativeTurnBaseline,
+    NativeTurnOutputAuthority, NativeTurnPreparation, native_semantic_prefix_key,
+    native_state_boundary,
+};
 
 /// Map a turn execution error to its canonical [`TurnAbortReason`].
 #[must_use]
 pub(crate) fn abort_reason_for_error(error: &anyhow::Error) -> TurnAbortReason {
-    if error.downcast_ref::<GenerationCancelled>().is_some() {
-        TurnAbortReason::Cancellation
-    } else {
-        TurnAbortReason::ExecutionFailure
-    }
+    TurnAbortReason::from_error(error)
 }
 
 /// Resolve an admitted turn transaction with single-owner commit/abort and
@@ -117,7 +130,8 @@ pub(crate) fn resolve_turn_without_publication<Ctx, Turn, Prepared, Output>(
 mod tests {
     use super::*;
     use crate::pipeline::{
-        TurnPublicationMode, TurnTransaction, TurnTransactionId, TurnTransactionOutcome,
+        GenerationCancelled, TurnPublicationMode, TurnTransaction, TurnTransactionId,
+        TurnTransactionOutcome,
     };
 
     #[derive(Debug, Default)]

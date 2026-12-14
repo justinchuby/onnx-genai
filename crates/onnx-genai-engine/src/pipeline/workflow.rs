@@ -2057,11 +2057,7 @@ impl<'a> WorkflowExecutionPlan<'a> {
             let outcome = abort_workflow_turn(
                 &mut publication_journal,
                 &mut transaction,
-                if error.downcast_ref::<GenerationCancelled>().is_some() {
-                    TurnAbortReason::Cancellation
-                } else {
-                    TurnAbortReason::ExecutionFailure
-                },
+                TurnAbortReason::from_error(&error),
             )
             .context("failed to resolve the workflow turn after begin_turn failed")?;
             publish_terminal_transaction_outcome(host, &outcome);
@@ -2145,11 +2141,7 @@ impl<'a> WorkflowExecutionPlan<'a> {
             let outcome = abort_workflow_turn(
                 &mut publication_journal,
                 &mut transaction,
-                if error.downcast_ref::<GenerationCancelled>().is_some() {
-                    TurnAbortReason::Cancellation
-                } else {
-                    TurnAbortReason::ExecutionFailure
-                },
+                TurnAbortReason::from_error(&error),
             )
             .context("failed to resolve the workflow turn after execution failed")?;
             if let Some(host) = host.as_deref_mut() {
@@ -2393,11 +2385,7 @@ impl<'a> WorkflowExecutionPlan<'a> {
                 let outcome = abort_workflow_turn(
                     &mut publication_journal,
                     &mut transaction,
-                    if error.downcast_ref::<GenerationCancelled>().is_some() {
-                        TurnAbortReason::Cancellation
-                    } else {
-                        TurnAbortReason::CommitFailure
-                    },
+                    TurnAbortReason::from_commit_error(&error),
                 )
                 .context("failed to resolve the workflow turn after commit preparation failed")?;
                 if let Some(host) = host.as_deref_mut() {
