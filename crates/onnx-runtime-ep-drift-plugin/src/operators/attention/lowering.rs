@@ -1540,19 +1540,29 @@ pub(crate) fn score_softmax_value_prefill(
     }
     let d_slices = (depth / 4) as usize;
     let v_slices = (vd / 4) as usize;
-    if builder.supports_tensor_ops()?
+    let allow_m4_dense_f32 =
+        std::env::var_os("NXRT_DRIFT_FP16_ATTENTION").as_deref() == Some(std::ffi::OsStr::new("1"));
+    let m4_source = match (flat_key, flat_value) {
+        (Some((_, super::FlatCache::PackedF16)), Some((_, super::FlatCache::PackedF16)))
+            if keys % 32 == 0 =>
+        {
+            Some(M4KvSource::PackedF16)
+        }
+        (Some((_, super::FlatCache::PackedF8E4M3)), Some((_, super::FlatCache::PackedF8E4M3)))
+            if keys % 32 == 0 =>
+        {
+            Some(M4KvSource::PackedF8E4M3)
+        }
+        (None, None) if allow_m4_dense_f32 => Some(M4KvSource::DenseF32),
+        _ => None,
+    };
+    if let Some(m4_source) = m4_source
+        && builder.supports_tensor_ops()?
         && queries >= 16
-        && keys % 32 == 0
         && (32..=256).contains(&depth)
         && depth % 32 == 0
         && (32..=256).contains(&vd)
         && vd % 32 == 0
-        && let (Some((_, kf)), Some((_, vf))) = (flat_key, flat_value)
-        && kf == vf
-        && matches!(
-            kf,
-            super::FlatCache::PackedF16 | super::FlatCache::PackedF8E4M3
-        )
     {
         return score_softmax_value_prefill_m4(
             builder,
@@ -1567,7 +1577,7 @@ pub(crate) fn score_softmax_value_prefill(
             keys,
             depth,
             vd,
-            kf == super::FlatCache::PackedF8E4M3,
+            m4_source,
         );
     }
     let q_per_lane = d_slices.div_ceil(32);
@@ -1675,25 +1685,26 @@ MAIN_FUNCTION($0) {{
       float m_new = max(m_i, score);
       float alpha = (m_i == -INFINITY) ? 0.0f : ((m_new == m_i) ? 1.0f : exp(m_i - m_new));
       float p = (score == m_new && isinf(m_new) && m_new > 0.0f) ? 1.0f : exp(score - m_new);
-      l_i = fma(l_i, alpha, p);
+      float l_new = fma(l_i, alpha, p);
+      float w_old = (l_new > 0.0f) ? ((l_i * alpha) / l_new) : 0.0f;
+      float w_new = (l_new > 0.0f) ? (p / l_new) : 0.0f;
+      l_i = l_new;
       m_i = m_new;
       #pragma unroll
       for (int i = 0; i < {v_per_lane}; ++i) {{
         int s = tid + i * 32;
         if (s < {v_slices}) {{
           float4 vv = {read_value};
-          o_reg[i] = fma(vv, float4(p), o_reg[i] * alpha);
+          o_reg[i] = fma(vv, float4(w_new), o_reg[i] * w_old);
         }}
       }}
     }}
   }}
-  float inv_l = (l_i > 0.0f) ? (1.0f / l_i) : 0.0f;
   #pragma unroll
   for (int i = 0; i < {v_per_lane}; ++i) {{
     int s = tid + i * 32;
     if (s < {v_slices}) {{
-      float4 out_v = o_reg[i] * inv_l;
-      args.output.Write(out_v, q, head, s, 0);
+      args.output.Write(o_reg[i], q, head, s, 0);
     }}
   }}
 }}
@@ -1726,9 +1737,16 @@ MAIN_FUNCTION($0) {{
         .expect("FlashAttention prefill output"))
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum M4KvSource {
+    PackedF16,
+    PackedF8E4M3,
+    DenseF32,
+}
+
 /// Metal 4 Neural Accelerator (`mpp::tensor_ops::matmul2d`) FlashAttention-2
-/// prefill kernel over `FlatCache::PackedF16` or `FlatCache::PackedF8E4M3` KV
-/// caches (`BQ=16, BC=32`).
+/// prefill kernel over `PackedF16`, `PackedF8E4M3`, or dense FP32 KV tensors
+/// (`BQ=16, BC=32`).
 #[allow(clippy::too_many_arguments)]
 fn score_softmax_value_prefill_m4(
     builder: &mut crate::drift::builder::Builder,
@@ -1743,7 +1761,7 @@ fn score_softmax_value_prefill_m4(
     keys: i32,
     depth: i32,
     vd: i32,
-    fp8: bool,
+    kv_source: M4KvSource,
 ) -> Result<crate::drift::builder::Value> {
     use crate::drift::builder::{Scalar, Tensor};
     let [_, heads, queries, _] = query.shape();
@@ -1753,47 +1771,86 @@ fn score_softmax_value_prefill_m4(
     let ss_offset = sq_floats;
     let sp_offset = ss_offset + 16 * 32;
     let skv_offset = sp_offset + (16 * 32) / 2;
-    let main_floats = if fp8 {
+    let staged_kv = !matches!(kv_source, M4KvSource::PackedF16);
+    let main_floats = if staged_kv {
         skv_offset + (32 * depth.max(vd)) / 2
     } else {
         skv_offset
     };
     let slab_floats = main_floats.max(16 * vd);
-    let scale_lit = literal(scale);
+    // Split scale across Q and K for dense FP32 inputs to avoid FP16 overflow on
+    // large query/key magnitudes while keeping PackedF16/FP8 exact with existing paths.
+    let q_scale_lit = if matches!(kv_source, M4KvSource::DenseF32) {
+        literal(scale.sqrt())
+    } else {
+        literal(scale)
+    };
+    let k_scale_lit = literal(scale.sqrt());
 
-    let (kv_decls, qk_run, pv_run) = if fp8 {
-        let decode_k =
-            crate::region::word_cast_shader::unpack_f8e4m3_u32_to_half4_expr("k_tile[idx]");
-        let decode_v =
-            crate::region::word_cast_shader::unpack_f8e4m3_u32_to_half4_expr("v_tile[idx]");
-        (
-            format!(
-                r#"  threadgroup half* skv = reinterpret_cast<threadgroup half*>(slab + {skv_offset});
+    let (kv_decls, qk_run, pv_run) = match kv_source {
+        M4KvSource::PackedF8E4M3 => {
+            let decode_k =
+                crate::region::word_cast_shader::unpack_f8e4m3_u32_to_half4_expr("k_tile[idx]");
+            let decode_v =
+                crate::region::word_cast_shader::unpack_f8e4m3_u32_to_half4_expr("v_tile[idx]");
+            (
+                format!(
+                    r#"  threadgroup half* skv = reinterpret_cast<threadgroup half*>(slab + {skv_offset});
   device const uint* k_head = (device const uint*)(args.key.GetHandle()) + (ulong(kh) * {keys}) * {d_slices};
   device const uint* v_head = (device const uint*)(args.value.GetHandle()) + (ulong(kh) * {keys}) * {v_slices};
   auto tk = tensor<threadgroup half, dextents<int32_t, 2>, tensor_inline>(skv, dextents<int32_t, 2>({depth}, 32));
   auto tv = tensor<threadgroup half, dextents<int32_t, 2>, tensor_inline>(skv, dextents<int32_t, 2>({vd}, 32));
   auto co = mm_pv.get_destination_cooperative_tensor<decltype(tp), decltype(tv), float>();"#
-            ),
-            format!(
-                r#"    device const uint* k_tile = k_head + ulong(t0) * {d_slices};
+                ),
+                format!(
+                    r#"    device const uint* k_tile = k_head + ulong(t0) * {d_slices};
     for (int idx = local; idx < 32 * {d_slices}; idx += 128) {{
       *reinterpret_cast<threadgroup half4*>(skv + idx * 4) = {decode_k};
     }}
     ucl::SyncThreads<WorkGroup, Local>();
     mm_qk.run(tq, tk, ts);"#
-            ),
-            format!(
-                r#"    device const uint* v_tile = v_head + ulong(t0) * {v_slices};
+                ),
+                format!(
+                    r#"    device const uint* v_tile = v_head + ulong(t0) * {v_slices};
     for (int idx = local; idx < 32 * {v_slices}; idx += 128) {{
       *reinterpret_cast<threadgroup half4*>(skv + idx * 4) = {decode_v};
     }}
     ucl::SyncThreads<WorkGroup, Local>();
     mm_pv.run(tp, tv, co);"#
+                ),
+            )
+        }
+        M4KvSource::DenseF32 => (
+            format!(
+                r#"  threadgroup half* skv = reinterpret_cast<threadgroup half*>(slab + {skv_offset});
+  auto tk = tensor<threadgroup half, dextents<int32_t, 2>, tensor_inline>(skv, dextents<int32_t, 2>({depth}, 32));
+  auto tv = tensor<threadgroup half, dextents<int32_t, 2>, tensor_inline>(skv, dextents<int32_t, 2>({vd}, 32));
+  auto co = mm_pv.get_destination_cooperative_tensor<decltype(tp), decltype(tv), float>();"#
             ),
-        )
-    } else {
-        (
+            format!(
+                r#"    for (int idx = local; idx < 32 * {d_slices}; idx += 128) {{
+      int ti = idx / {d_slices};
+      int s = idx % {d_slices};
+      int tk_pos = t0 + ti;
+      float4 kv = (tk_pos < {keys}) ? (args.key.Read(tk_pos, kh, s, 0) * {k_scale_lit}) : float4(0.0f);
+      *reinterpret_cast<threadgroup half4*>(skv + idx * 4) = half4(kv);
+    }}
+    ucl::SyncThreads<WorkGroup, Local>();
+    mm_qk.run(tq, tk, ts);"#
+            ),
+            format!(
+                r#"    for (int idx = local; idx < 32 * {v_slices}; idx += 128) {{
+      int ti = idx / {v_slices};
+      int s = idx % {v_slices};
+      int tv_pos = t0 + ti;
+      float4 vv = (tv_pos < {keys}) ? args.value.Read(tv_pos, kh, s, 0) : float4(0.0f);
+      *reinterpret_cast<threadgroup half4*>(skv + idx * 4) = half4(vv);
+    }}
+    ucl::SyncThreads<WorkGroup, Local>();
+    mm_pv.run(tp, tv, co);"#
+            ),
+        ),
+        M4KvSource::PackedF16 => (
             format!(
                 r#"  device half* k_head = (device half*)(args.key.GetHandle()) + (ulong(kh) * {keys}) * {depth};
   device half* v_head = (device half*)(args.value.GetHandle()) + (ulong(kh) * {keys}) * {vd};
@@ -1808,7 +1865,7 @@ fn score_softmax_value_prefill_m4(
                 r#"    auto tv = tensor(v_head + ulong(t0) * {vd}, dextents<int32_t, 2>({vd}, 32));
     mm_pv.run(tp, tv, co);"#
             ),
-        )
+        ),
     };
 
     let (k_end_expr, valid_expr) = if let Some((_, mh, mq)) = mask {
@@ -1817,16 +1874,16 @@ fn score_softmax_value_prefill_m4(
         (
             format!("{keys}"),
             format!(
-                "(qr < {queries}) && (args.mask.Read({mq_expr}, {mh_expr}, t >> 2, 0)[t & 3] != 0)"
+                "(qr < {queries}) && (t < {keys}) && (args.mask.Read({mq_expr}, {mh_expr}, t >> 2, 0)[t & 3] != 0)"
             ),
         )
     } else if causal {
         (
-            format!("min({keys}, ({causal_offset} + q0 + 16 + 31) & ~31)"),
-            format!("(qr < {queries}) && (t <= {causal_offset} + qr)"),
+            format!("min({keys}, {causal_offset} + q0 + 16)"),
+            format!("(qr < {queries}) && (t < {keys}) && (t <= {causal_offset} + qr)"),
         )
     } else {
-        (format!("{keys}"), format!("(qr < {queries})"))
+        (format!("{keys}"), format!("(qr < {queries}) && (t < {keys})"))
     };
 
     let source = format!(
@@ -1850,7 +1907,7 @@ MAIN_FUNCTION($0) {{
     int j = idx / {d_slices};
     int s = idx % {d_slices};
     int qr = q0 + j;
-    float4 qv = (qr < {queries}) ? (args.query.Read(qr, head, s, 0) * {scale_lit}) : float4(0.0f);
+    float4 qv = (qr < {queries}) ? (args.query.Read(qr, head, s, 0) * {q_scale_lit}) : float4(0.0f);
     *reinterpret_cast<threadgroup half4*>(sq + idx * 4) = half4(qv);
   }}
   auto tq = tensor<threadgroup half, dextents<int32_t, 2>, tensor_inline>(sq, dextents<int32_t, 2>({depth}, 16));
@@ -2794,6 +2851,94 @@ pub(crate) fn compile(
     let external = flags & 8 != 0;
     let contrib = flags & 16 != 0;
     let packed = flags & 32 != 0;
+    // Fast single-dispatch FlashAttention-2 (and Metal 4 Neural Accelerator
+    // `matmul2d`) for standalone unmasked Attention nodes without O(S^2) score
+    // matrix DRAM materialization.
+    let total_keys = keys + past;
+    if api.supports_subgroup()
+        && !contrib
+        && !external
+        && !packed
+        && mask_shape.is_none()
+        && batch == 1
+        && queries >= 4
+        && window <= 0
+        && f32::from_bits(softcap as u32) == 0.0
+        && scalar == 0
+        && depth % 4 == 0
+        && (4..=512).contains(&depth)
+        && value_depth % 4 == 0
+        && (4..=512).contains(&value_depth)
+        && total_keys > 0
+    {
+        use crate::drift::builder::{Scalar, Tensor};
+        let device = crate::drift::Device::open_device(api.primitive().clone(), 0)?;
+        let mut gbuilder = device.builder()?;
+        let allow_m4_dense_f32 = std::env::var_os("NXRT_DRIFT_FP16_ATTENTION").as_deref()
+            == Some(std::ffi::OsStr::new("1"));
+        let use_m4_flash = allow_m4_dense_f32
+            && gbuilder.supports_tensor_ops()?
+            && queries >= 16
+            && (32..=256).contains(&depth)
+            && depth % 32 == 0
+            && (32..=256).contains(&value_depth)
+            && value_depth % 32 == 0;
+        let use_long_seq_flash = i64::from(queries) * i64::from(total_keys) >= 2_000_000;
+        if (use_m4_flash || use_long_seq_flash) && gbuilder.supports_x_workgroup(128)? {
+            let bind_g = |b: &mut crate::drift::builder::Builder, heads, seq, channels| {
+                if sequence_first && seq > 1 && heads > 1 {
+                    let input = b.input(Tensor::new([1, seq, heads, channels], Scalar::F32)?)?;
+                    let transposed = b.transpose(&input, [0, 2, 1, 3])?;
+                    b.reshape(&transposed, [1, heads, seq, channels])
+                } else {
+                    b.input(Tensor::new([1, heads, seq, channels], Scalar::F32)?)
+                }
+            };
+            let q = bind_g(&mut gbuilder, qh, queries, depth)?;
+            let mut k = bind_g(&mut gbuilder, kh, keys, depth)?;
+            let mut v = bind_g(&mut gbuilder, kh, keys, value_depth)?;
+            if past > 0 {
+                let past_k = gbuilder.input(Tensor::new([1, kh, past, depth], Scalar::F32)?)?;
+                let past_v =
+                    gbuilder.input(Tensor::new([1, kh, past, value_depth], Scalar::F32)?)?;
+                k = gbuilder.concat(&[past_k, k], 2)?;
+                v = gbuilder.concat(&[past_v, v], 2)?;
+            }
+            let mut out = score_softmax_value_prefill(
+                &mut gbuilder,
+                q,
+                k.clone(),
+                v.clone(),
+                None,
+                causal,
+                past,
+                f32::from_bits(scale as u32),
+                None,
+                None,
+            )?;
+            if sequence_first && queries > 1 && qh > 1 {
+                let transposed = gbuilder.transpose(&out, [0, 2, 1, 3])?;
+                out = gbuilder.reshape(&transposed, [1, queries, qh, value_depth])?;
+            }
+            if present {
+                if past == 0 {
+                    let copy_val = |b: &mut crate::drift::builder::Builder,
+                                    src: &crate::drift::builder::Value| {
+                        let desc = Tensor::new(src.shape(), Scalar::F32)?;
+                        // SAFETY: COPY reads and writes within the validated shape of `src`.
+                        let outs = unsafe {
+                            b.shader(COPY, &[(c"src", src)], &[(c"output", desc)], None, None)?
+                        };
+                        Ok::<_, EpError>(outs[0].clone())
+                    };
+                    k = copy_val(&mut gbuilder, &k)?;
+                    v = copy_val(&mut gbuilder, &v)?;
+                }
+                return gbuilder.compile_host(&[out, k, v]);
+            }
+            return gbuilder.compile_host(&[out]);
+        }
+    }
     let mut builder = Builder::new(api)?;
     let bind = |builder: &mut Builder<'_>, heads, seq, channels| {
         if sequence_first && seq > 1 && heads > 1 {
