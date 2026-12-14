@@ -2362,40 +2362,45 @@ impl Executor {
         plan_capacity: bool,
     ) -> Result<ExternalBindings<'input>> {
         external.lifetime = RunBindingLifetime::Persistent;
-        external.inputs.retain(|vid, _| {
-            self.graph.value(*vid).name.as_deref().is_some_and(|name| {
-                bindings
-                    .iter()
-                    .any(|binding| binding.binds_input() && binding.input_name() == name)
-            })
-        });
-        external.outputs.retain(|vid, _| {
-            self.graph.value(*vid).name.as_deref().is_some_and(|name| {
-                bindings
-                    .iter()
-                    .any(|binding| binding.output_name() == Some(name))
-            })
-        });
-        for index in 0..bindings.len() {
-            for prior in &bindings[..index] {
-                if bindings[index].binds_input()
-                    && prior.binds_input()
-                    && bindings[index].input_name() == prior.input_name()
-                {
-                    return Err(SessionError::Internal(format!(
-                        "duplicate device input binding '{}'",
-                        bindings[index].input_name()
-                    )));
-                }
-                if let Some(output) = bindings[index].output_name()
-                    && prior.output_name() == Some(output)
-                {
-                    return Err(SessionError::Internal(format!(
-                        "duplicate device output binding '{output}'"
-                    )));
-                }
+        let mut seen_inputs: FastSet<&str> =
+            FastSet::with_capacity_and_hasher(bindings.len(), Default::default());
+        let mut seen_outputs: FastSet<&str> =
+            FastSet::with_capacity_and_hasher(bindings.len(), Default::default());
+        for binding in bindings.iter() {
+            if binding.binds_input() && !seen_inputs.insert(binding.input_name()) {
+                return Err(SessionError::Internal(format!(
+                    "duplicate device input binding '{}'",
+                    binding.input_name()
+                )));
+            }
+            if let Some(output) = binding.output_name()
+                && !seen_outputs.insert(output)
+            {
+                return Err(SessionError::Internal(format!(
+                    "duplicate device output binding '{output}'"
+                )));
             }
         }
+        if !external.inputs.is_empty() {
+            external.inputs.retain(|vid, _| {
+                self.graph
+                    .value(*vid)
+                    .name
+                    .as_deref()
+                    .is_some_and(|name| seen_inputs.contains(name))
+            });
+        }
+        if !external.outputs.is_empty() {
+            external.outputs.retain(|vid, _| {
+                self.graph
+                    .value(*vid)
+                    .name
+                    .as_deref()
+                    .is_some_and(|name| seen_outputs.contains(name))
+            });
+        }
+        drop(seen_inputs);
+        drop(seen_outputs);
         for binding in bindings.iter() {
             binding.require_usable()?;
         }
@@ -2474,17 +2479,11 @@ impl Executor {
                 value.device = device;
             }
             if let Some(output_name) = output_name {
-                let output_vid = self
-                    .graph
-                    .outputs
-                    .iter()
-                    .copied()
-                    .find(|&vid| self.graph.value(vid).name.as_deref() == Some(output_name))
-                    .ok_or_else(|| {
-                        SessionError::Internal(format!(
-                            "device binding output not found: {output_name}"
-                        ))
-                    })?;
+                let output_vid = *self.output_index.get(output_name).ok_or_else(|| {
+                    SessionError::Internal(format!(
+                        "device binding output not found: {output_name}"
+                    ))
+                })?;
                 if self.sequence_values.contains(&output_vid) {
                     return Err(SessionError::SequenceOp {
                         op: "<graph output binding>".to_string(),

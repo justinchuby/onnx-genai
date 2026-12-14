@@ -17,8 +17,57 @@ pub const RESOURCE_API_VERSION: u32 = 1;
 #[derive(Clone, Copy)]
 pub struct ComputeInputSources<'a> {
     api: &'a ort::OrtApi,
-    table: &'a NxrtResourceApi,
+    context_has_resources:
+        unsafe extern "C" fn(*const ort::OrtKernelContext, *mut u32) -> ort::OrtStatusPtr,
+    context_input_source_info: unsafe extern "C" fn(
+        *const ort::OrtKernelContext,
+        usize,
+        *mut NxrtSourceInfo,
+    ) -> ort::OrtStatusPtr,
+    retain_context_input_source: unsafe extern "C" fn(
+        *const ort::OrtKernelContext,
+        usize,
+        *mut *mut NxrtOwnedSource,
+    ) -> ort::OrtStatusPtr,
+    owned_source_info:
+        unsafe extern "C" fn(*const NxrtOwnedSource, *mut NxrtSourceInfo) -> ort::OrtStatusPtr,
+    release_source: unsafe extern "C" fn(*mut NxrtOwnedSource) -> ort::OrtStatusPtr,
+    context_input_is_fixed: Option<
+        unsafe extern "C" fn(*const ort::OrtKernelContext, usize, *mut u32) -> ort::OrtStatusPtr,
+    >,
     context: &'a ort::OrtKernelContext,
+}
+
+/// Certified immutable mapped-source descriptor for one Compute input slot.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct CertifiedMappedSourceInfo {
+    identity: u64,
+    base: usize,
+    backing_bytes: usize,
+    view_offset: usize,
+    view_bytes: u64,
+}
+
+impl CertifiedMappedSourceInfo {
+    pub const fn identity(&self) -> u64 {
+        self.identity
+    }
+
+    pub const fn base(&self) -> usize {
+        self.base
+    }
+
+    pub const fn backing_bytes(&self) -> usize {
+        self.backing_bytes
+    }
+
+    pub const fn view_offset(&self) -> usize {
+        self.view_offset
+    }
+
+    pub const fn view_bytes(&self) -> u64 {
+        self.view_bytes
+    }
 }
 
 impl<'a> ComputeInputSources<'a> {
@@ -36,17 +85,161 @@ impl<'a> ComputeInputSources<'a> {
             unsafe { release(status) };
             return None;
         }
-        let table = unsafe { table.cast::<NxrtResourceApi>().as_ref()? };
-        if table.version != RESOURCE_API_VERSION
-            || (table.struct_size as usize) < size_of::<NxrtResourceApi>()
-        {
+        if table.is_null() {
             return None;
         }
+        let table_ptr = table.cast::<NxrtResourceApi>();
+        // Read only the 8-byte header before touching any callback slots so a
+        // legacy v1 table (15 callbacks) never forms an over-wide reference.
+        let (struct_size, version) = unsafe {
+            (
+                ptr::addr_of!((*table_ptr).struct_size).read(),
+                ptr::addr_of!((*table_ptr).version).read(),
+            )
+        };
+        let v1_prefix_size = std::mem::offset_of!(NxrtResourceApi, context_input_is_fixed);
+        if version != RESOURCE_API_VERSION || (struct_size as usize) < v1_prefix_size {
+            return None;
+        }
+        let context_has_resources =
+            unsafe { ptr::addr_of!((*table_ptr).context_has_resources).read() };
+        let context_input_source_info =
+            unsafe { ptr::addr_of!((*table_ptr).context_input_source_info).read() };
+        let retain_context_input_source =
+            unsafe { ptr::addr_of!((*table_ptr).retain_context_input_source).read() };
+        let owned_source_info = unsafe { ptr::addr_of!((*table_ptr).owned_source_info).read() };
+        let release_source = unsafe { ptr::addr_of!((*table_ptr).release_source).read() };
+        let context_input_is_fixed = ((struct_size as usize) >= size_of::<NxrtResourceApi>())
+            .then(|| unsafe { ptr::addr_of!((*table_ptr).context_input_is_fixed).read() });
         Some(Self {
             api,
-            table,
+            context_has_resources,
+            context_input_source_info,
+            retain_context_input_source,
+            owned_source_info,
+            release_source,
+            context_input_is_fixed,
             context: unsafe { context.as_ref()? },
         })
+    }
+
+    fn status_error(&self, action: &str, status: ort::OrtStatusPtr) -> crate::EpError {
+        let message = self.api.GetErrorMessage.and_then(|get| {
+            let ptr = unsafe { get(status) };
+            (!ptr.is_null()).then(|| {
+                unsafe { CStr::from_ptr(ptr) }
+                    .to_string_lossy()
+                    .into_owned()
+            })
+        });
+        if let Some(release) = self.api.ReleaseStatus {
+            unsafe { release(status) };
+        }
+        crate::EpError::KernelFailed(format!(
+            "{action}: {}",
+            message
+                .as_deref()
+                .unwrap_or("host rejected the source query")
+        ))
+    }
+
+    /// Query whether this Compute context carries a native resource envelope.
+    pub fn has_resources(&self) -> crate::Result<bool> {
+        let mut present = 0u32;
+        let status = unsafe { (self.context_has_resources)(self.context, &mut present) };
+        if !status.is_null() {
+            return Err(self.status_error("query resource envelope presence", status));
+        }
+        Ok(present != 0)
+    }
+
+    /// Whether this host table advertises `context_input_is_fixed`.
+    pub fn supports_fixed_input_query(&self) -> bool {
+        self.context_input_is_fixed.is_some()
+    }
+
+    /// Query whether `slot` is backed by a host-owned immutable fixed
+    /// initializer whose pointer, metadata, and `ExternalMmap` provenance
+    /// cannot change across `Compute` calls on this compiled plan.
+    ///
+    /// Fails closed (`Ok(false)`) when the host exposes an older v1 table
+    /// prefix without `context_input_is_fixed`.
+    pub fn is_fixed_input(&self, slot: usize) -> crate::Result<bool> {
+        let Some(query) = self.context_input_is_fixed else {
+            return Ok(false);
+        };
+        let mut fixed = 0u32;
+        let status = unsafe { query(self.context, slot, &mut fixed) };
+        if !status.is_null() {
+            return Err(self.status_error(
+                &format!("query fixed-input guarantee for input {slot}"),
+                status,
+            ));
+        }
+        Ok(fixed != 0)
+    }
+
+    /// Query the certified immutable source descriptor for `slot`, if present.
+    pub fn query_slot_info(&self, slot: usize) -> crate::Result<Option<CertifiedMappedSourceInfo>> {
+        let mut info = empty_source_info();
+        let status = unsafe { (self.context_input_source_info)(self.context, slot, &mut info) };
+        if !status.is_null() {
+            return Err(
+                self.status_error(&format!("query immutable mapping for input {slot}"), status)
+            );
+        }
+        if info.present == 0 {
+            return Ok(None);
+        }
+        let (Ok(backing_bytes), Ok(view_offset)) = (
+            usize::try_from(info.backing_bytes),
+            usize::try_from(info.view_offset),
+        ) else {
+            return Ok(None);
+        };
+        if info.base.is_null() || backing_bytes > isize::MAX as usize {
+            return Ok(None);
+        }
+        Ok(Some(CertifiedMappedSourceInfo {
+            identity: info.identity,
+            base: info.base as usize,
+            backing_bytes,
+            view_offset,
+            view_bytes: info.view_bytes,
+        }))
+    }
+
+    /// Attach a previously queried immutable source descriptor to `input`,
+    /// binding a live retention handle to this Compute context.
+    ///
+    /// # Safety
+    /// `info` must describe an immutable source mapping certified as live for
+    /// this Compute context (either queried directly from `self` or verified
+    /// against `self`'s active resource envelope for the same shard identity).
+    pub unsafe fn attach_certified(
+        &self,
+        slot: usize,
+        info: CertifiedMappedSourceInfo,
+        input: crate::TensorView<'a>,
+    ) -> crate::Result<crate::TensorView<'a>> {
+        if info.base == 0
+            || info.backing_bytes > isize::MAX as usize
+            || input.checked_byte_size().map(|size| size as u64) != Some(info.view_bytes)
+        {
+            return Ok(input);
+        }
+        // SAFETY: caller certifies the read-only mapped range is live for this Compute.
+        let backing =
+            unsafe { std::slice::from_raw_parts(info.base as *const u8, info.backing_bytes) };
+        Ok(input.with_mapped_source(
+            backing,
+            info.view_offset,
+            MappedSourceRetention {
+                source: *self,
+                slot,
+                identity: info.identity,
+            },
+        ))
     }
 
     /// Attach the mapping only if the delivered operand still matches the
@@ -56,55 +249,11 @@ impl<'a> ComputeInputSources<'a> {
         slot: usize,
         input: crate::TensorView<'a>,
     ) -> crate::Result<crate::TensorView<'a>> {
-        let mut info = empty_source_info();
-        let status =
-            unsafe { (self.table.context_input_source_info)(self.context, slot, &mut info) };
-        if !status.is_null() {
-            let message = self.api.GetErrorMessage.and_then(|get| {
-                let ptr = unsafe { get(status) };
-                (!ptr.is_null()).then(|| {
-                    unsafe { CStr::from_ptr(ptr) }
-                        .to_string_lossy()
-                        .into_owned()
-                })
-            });
-            if let Some(release) = self.api.ReleaseStatus {
-                unsafe { release(status) };
-            }
-            return Err(crate::EpError::KernelFailed(format!(
-                "query immutable mapping for input {slot}: {}",
-                message
-                    .as_deref()
-                    .unwrap_or("host rejected the source query")
-            )));
-        }
-        if info.present == 0 {
-            return Ok(input);
-        }
-        let (Ok(bytes), Ok(offset)) = (
-            usize::try_from(info.backing_bytes),
-            usize::try_from(info.view_offset),
-        ) else {
+        let Some(info) = self.query_slot_info(slot)? else {
             return Ok(input);
         };
-        if info.base.is_null()
-            || bytes > isize::MAX as usize
-            || input.checked_byte_size().map(|size| size as u64) != Some(info.view_bytes)
-        {
-            return Ok(input);
-        }
-        // SAFETY: the negotiated host callback certifies the complete read-only
-        // mapped range for the duration of the originating Compute.
-        let backing = unsafe { std::slice::from_raw_parts(info.base.cast::<u8>(), bytes) };
-        Ok(input.with_mapped_source(
-            backing,
-            offset,
-            MappedSourceRetention {
-                source: *self,
-                slot,
-                identity: info.identity,
-            },
-        ))
+        // SAFETY: `info` was just certified by `self.query_slot_info(slot)`.
+        unsafe { self.attach_certified(slot, info, input) }
     }
 }
 /// A Compute-scoped capability for retaining a certified original mapping.
@@ -151,7 +300,7 @@ impl MappedSourceRetention<'_> {
         // SAFETY: the retention capability is borrowed from this live Compute.
         check(
             unsafe {
-                (self.source.table.retain_context_input_source)(
+                (self.source.retain_context_input_source)(
                     self.source.context,
                     self.slot,
                     &mut owner,
@@ -161,7 +310,7 @@ impl MappedSourceRetention<'_> {
         )?;
         let mut retained = RetainedMappedSource {
             owner: NonNull::new(owner).ok_or_else(|| error("host returned no source owner"))?,
-            release: self.source.table.release_source,
+            release: self.source.release_source,
             release_status,
             base: expected.as_ptr() as usize,
             bytes: expected.len(),
@@ -170,7 +319,7 @@ impl MappedSourceRetention<'_> {
         let mut info = empty_source_info();
         // SAFETY: the ABI owner is live and the info slot is initialized.
         check(
-            unsafe { (self.source.table.owned_source_info)(retained.owner.as_ptr(), &mut info) },
+            unsafe { (self.source.owned_source_info)(retained.owner.as_ptr(), &mut info) },
             "verify source owner",
         )?;
         if info.present == 0
@@ -366,6 +515,8 @@ pub struct NxrtResourceApi {
     pub owned_source_info:
         unsafe extern "C" fn(*const NxrtOwnedSource, *mut NxrtSourceInfo) -> ort::OrtStatusPtr,
     pub release_source: unsafe extern "C" fn(*mut NxrtOwnedSource) -> ort::OrtStatusPtr,
+    pub context_input_is_fixed:
+        unsafe extern "C" fn(*const ort::OrtKernelContext, usize, *mut u32) -> ort::OrtStatusPtr,
 }
 static API: NxrtResourceApi = NxrtResourceApi {
     struct_size: size_of::<NxrtResourceApi>() as u32,
@@ -385,6 +536,7 @@ static API: NxrtResourceApi = NxrtResourceApi {
     retain_context_input_source,
     owned_source_info,
     release_source,
+    context_input_is_fixed,
 };
 fn boundary(operation: &str, call: impl FnOnce() -> Result<(), String>) -> ort::OrtStatusPtr {
     match std::panic::catch_unwind(std::panic::AssertUnwindSafe(call)) {
@@ -762,6 +914,37 @@ unsafe extern "C" fn context_has_resources(
         Ok(())
     })
 }
+
+unsafe extern "C" fn context_input_is_fixed(
+    context: *const ort::OrtKernelContext,
+    index: usize,
+    out: *mut u32,
+) -> ort::OrtStatusPtr {
+    boundary("context_input_is_fixed", || {
+        if !out.is_null() {
+            unsafe {
+                *out = 0;
+            }
+        }
+        if context.is_null() || out.is_null() {
+            return Err(
+                "context/output is null; supply a live Compute context and writable fixed-input flag output"
+                    .into(),
+            );
+        }
+        let context = unsafe { &*context.cast::<HostKernelContext>() };
+        if index >= context.input_views.len() {
+            return Err(format!(
+                "input index {index} is outside {} original positional inputs; preserve the compiled boundary",
+                context.input_views.len()
+            ));
+        }
+        unsafe {
+            *out = u32::from(context.input_views.is_fixed(index));
+        }
+        Ok(())
+    })
+}
 unsafe extern "C" fn context_scope(
     context: *const ort::OrtKernelContext,
     slot: *const NxrtResourceSlot,
@@ -1024,6 +1207,23 @@ mod tests {
         unsafe {
             let reader = ComputeInputSources::discover(&*super::super::host::ort_api(), raw)
                 .expect("native host advertises the source API");
+            assert!(reader.has_resources().unwrap());
+            assert!(
+                !reader.is_fixed_input(0).unwrap(),
+                "caller-borrowed input must not be certified as host-fixed"
+            );
+            assert!(reader.is_fixed_input(99).is_err());
+            let slot0_info = reader
+                .query_slot_info(0)
+                .unwrap()
+                .expect("slot 0 is a certified mapped source");
+            assert_eq!(slot0_info.identity(), id as u64);
+            assert_eq!(slot0_info.base(), base as usize);
+            assert_eq!(slot0_info.backing_bytes(), 8);
+            assert!(reader.query_slot_info(1).unwrap().is_none());
+            let certified = reader.attach_certified(0, slot0_info, inputs[0]).unwrap();
+            assert_eq!(certified.mapped_source().unwrap().as_ptr(), base);
+            assert_eq!(certified.mapped_source_identity(), Some(id as u64));
             let mut prefix = empty_source_info();
             prefix.struct_size = std::mem::offset_of!(NxrtSourceInfo, import_backing_bytes) as u32;
             prefix.import_backing_bytes = u64::MAX;
@@ -1369,6 +1569,114 @@ mod tests {
             check((API.release_scope)(ptr::null_mut()));
         }
     }
+
+    #[test]
+    fn discover_accepts_legacy_15_callback_v1_table_and_fails_closed_on_is_fixed() {
+        #[repr(C)]
+        struct LegacyV1Table {
+            struct_size: u32,
+            version: u32,
+            graph_domain: unsafe extern "C" fn(
+                *const ort::OrtGraph,
+                *mut *const NxrtDomain,
+            ) -> ort::OrtStatusPtr,
+            retain_domain: unsafe extern "C" fn(
+                *const NxrtDomain,
+                *mut *mut NxrtOwnedDomain,
+            ) -> ort::OrtStatusPtr,
+            owned_domain_view: unsafe extern "C" fn(
+                *const NxrtOwnedDomain,
+                *mut *const NxrtDomain,
+            ) -> ort::OrtStatusPtr,
+            same_domain: unsafe extern "C" fn(
+                *const NxrtDomain,
+                *const NxrtDomain,
+                *mut u32,
+            ) -> ort::OrtStatusPtr,
+            release_domain: unsafe extern "C" fn(*mut NxrtOwnedDomain) -> ort::OrtStatusPtr,
+            context_scope: unsafe extern "C" fn(
+                *const ort::OrtKernelContext,
+                *const NxrtResourceSlot,
+                *mut *const NxrtScope,
+            ) -> ort::OrtStatusPtr,
+            retain_scope: unsafe extern "C" fn(
+                *const ort::OrtKernelContext,
+                *const NxrtScope,
+                *mut *mut NxrtOwnedScope,
+            ) -> ort::OrtStatusPtr,
+            owned_scope_view: unsafe extern "C" fn(
+                *const NxrtOwnedScope,
+                *mut *const NxrtScope,
+            ) -> ort::OrtStatusPtr,
+            scope_info:
+                unsafe extern "C" fn(*const NxrtScope, *mut NxrtScopeInfo) -> ort::OrtStatusPtr,
+            release_scope: unsafe extern "C" fn(*mut NxrtOwnedScope) -> ort::OrtStatusPtr,
+            context_has_resources:
+                unsafe extern "C" fn(*const ort::OrtKernelContext, *mut u32) -> ort::OrtStatusPtr,
+            context_input_source_info: unsafe extern "C" fn(
+                *const ort::OrtKernelContext,
+                usize,
+                *mut NxrtSourceInfo,
+            ) -> ort::OrtStatusPtr,
+            retain_context_input_source: unsafe extern "C" fn(
+                *const ort::OrtKernelContext,
+                usize,
+                *mut *mut NxrtOwnedSource,
+            ) -> ort::OrtStatusPtr,
+            owned_source_info: unsafe extern "C" fn(
+                *const NxrtOwnedSource,
+                *mut NxrtSourceInfo,
+            ) -> ort::OrtStatusPtr,
+            release_source: unsafe extern "C" fn(*mut NxrtOwnedSource) -> ort::OrtStatusPtr,
+        }
+        assert_eq!(
+            size_of::<LegacyV1Table>(),
+            std::mem::offset_of!(NxrtResourceApi, context_input_is_fixed)
+        );
+        static LEGACY_TABLE: LegacyV1Table = LegacyV1Table {
+            struct_size: size_of::<LegacyV1Table>() as u32,
+            version: RESOURCE_API_VERSION,
+            graph_domain,
+            retain_domain,
+            owned_domain_view,
+            same_domain,
+            release_domain,
+            context_scope,
+            retain_scope,
+            owned_scope_view,
+            scope_info,
+            release_scope,
+            context_has_resources,
+            context_input_source_info,
+            retain_context_input_source,
+            owned_source_info,
+            release_source,
+        };
+        unsafe extern "C" fn get_legacy_api(
+            _: *const c_char,
+            _: u32,
+            out: *mut *const c_void,
+        ) -> ort::OrtStatusPtr {
+            unsafe { *out = (&LEGACY_TABLE as *const LegacyV1Table).cast() };
+            ptr::null_mut()
+        }
+        unsafe extern "C" fn release_legacy_status(status: ort::OrtStatusPtr) {
+            super::super::host::release_status(status);
+        }
+        let mut fake_ort: ort::OrtApi = unsafe { std::mem::zeroed() };
+        fake_ort.GetExecutionProviderApi = Some(get_legacy_api);
+        fake_ort.ReleaseStatus = Some(release_legacy_status);
+        let context = HostKernelContext::new(&[], &mut []).unwrap();
+        let raw = (&context as *const HostKernelContext).cast();
+        let discovered = unsafe { ComputeInputSources::discover(&fake_ort, raw) }
+            .expect("legacy 15-callback v1 table must be discovered without over-wide reference");
+        assert!(!discovered.has_resources().unwrap());
+        assert!(
+            !discovered.is_fixed_input(0).unwrap(),
+            "legacy 15-callback table must fail closed on is_fixed_input"
+        );
+    }
+
     #[test]
     fn provider_accessor_panic_is_status_and_oversized_output_preserves_tail() {
         let manager = ProcessMemoryManager::new().unwrap();

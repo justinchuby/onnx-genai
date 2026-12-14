@@ -98,6 +98,11 @@ typedef struct NxrtResourceApi {
   OrtStatus* (*retain_context_input_source)(const OrtKernelContext*, size_t, NxrtOwnedSource**);
   OrtStatus* (*owned_source_info)(const NxrtOwnedSource*, NxrtSourceInfo*);
   OrtStatus* (*release_source)(NxrtOwnedSource*);
+  /* Optional trailing callback (present when struct_size includes it).
+   * Reports *out = 1 iff slot `index` is backed by a host-owned immutable
+   * fixed initializer whose OrtValue*, data pointer, shape, dtype, residency
+   * and ExternalMmap provenance cannot change across Compute calls. */
+  OrtStatus* (*context_input_is_fixed)(const OrtKernelContext*, size_t, uint32_t*);
 
 } NxrtResourceApi;
 #ifdef __cplusplus

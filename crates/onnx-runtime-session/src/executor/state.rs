@@ -1,5 +1,47 @@
 use super::*;
 
+/// Empty `Vec` allocation parked on `Executor` between node dispatches so
+/// lifetime-parameterized view buffers (`TensorView`, `TensorMut`) reuse heap
+/// capacity across tokens without ever retaining borrowed pointers or breaking
+/// `Executor: Send`.
+pub(super) struct ParkedViewVec<T>(Vec<T>);
+
+impl<T> Default for ParkedViewVec<T> {
+    fn default() -> Self {
+        Self(Vec::new())
+    }
+}
+
+// SAFETY: Every `ParkedViewVec<T>` is guaranteed empty (`len() == 0`) whenever
+// stored, so it owns only raw heap capacity and no live `T` values or pointers.
+unsafe impl<T> Send for ParkedViewVec<T> {}
+
+impl<T> ParkedViewVec<T> {
+    pub(super) fn take_for<U>(&mut self) -> Vec<U> {
+        const {
+            assert!(std::mem::size_of::<T>() == std::mem::size_of::<U>());
+            assert!(std::mem::align_of::<T>() == std::mem::align_of::<U>());
+        }
+        let mut vec = std::mem::take(&mut self.0);
+        vec.clear();
+        vec.into_iter().map(|_| unreachable!()).collect()
+    }
+
+    pub(super) fn park<U>(&mut self, mut vec: Vec<U>) {
+        const {
+            assert!(std::mem::size_of::<T>() == std::mem::size_of::<U>());
+            assert!(std::mem::align_of::<T>() == std::mem::align_of::<U>());
+        }
+        vec.clear();
+        self.0 = vec.into_iter().map(|_| unreachable!()).collect();
+    }
+
+    #[cfg(test)]
+    pub(super) fn capacity(&self) -> usize {
+        self.0.capacity()
+    }
+}
+
 #[derive(Clone)]
 pub(super) struct ProviderArtifactRequirement {
     config: ExecutorArtifactConfig,
@@ -529,6 +571,8 @@ pub(crate) struct Executor {
     pub(super) plan: Vec<NodePlan>,
     /// Name → value id for caller-bindable required and defaulted graph inputs.
     pub(super) input_index: HashMap<String, ValueId>,
+    /// Name → value id for graph outputs (first occurrence in `graph.outputs`).
+    pub(super) output_index: HashMap<String, ValueId>,
     /// Canonical host input IDs for the current successful validation pass.
     pub(super) supplied_host_inputs: super::input_presence::SuppliedHostInputs,
     /// Value ids the caller must supply at `run` (graph inputs minus initializers).
@@ -671,6 +715,8 @@ pub(crate) struct Executor {
     pub(super) scratch_input_shapes: Vec<Vec<usize>>,
     /// Bounded per-executor dispatch metadata reused by fixed-shape runs.
     pub(super) scratch_input_infos: Vec<InInfo>,
+    pub(super) scratch_input_views: ParkedViewVec<TensorView<'static>>,
+    pub(super) scratch_output_views: ParkedViewVec<TensorMut<'static>>,
     pub(super) scratch_output_shapes: Vec<Vec<usize>>,
     pub(super) scratch_output_strides: Vec<SmallVec<[i64; 6]>>,
     pub(super) scratch_materialized_inputs: Vec<Option<(Vec<u8>, Vec<i64>)>>,

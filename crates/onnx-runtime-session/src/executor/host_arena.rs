@@ -103,6 +103,8 @@ struct HostArenaStorage {
     decode_view_plan: Option<DecodeViewPlan>,
     scratch_input_shapes: Vec<Vec<usize>>,
     scratch_input_infos: Vec<InInfo>,
+    scratch_input_views: ParkedViewVec<TensorView<'static>>,
+    scratch_output_views: ParkedViewVec<TensorMut<'static>>,
     scratch_output_shapes: Vec<Vec<usize>>,
     scratch_output_strides: Vec<SmallVec<[i64; 6]>>,
     scratch_materialized_inputs: Vec<Option<(Vec<u8>, Vec<i64>)>>,
@@ -180,6 +182,8 @@ impl HostArenaStorage {
             decode_view_plan: Default::default(),
             scratch_input_shapes: Default::default(),
             scratch_input_infos: Default::default(),
+            scratch_input_views: Default::default(),
+            scratch_output_views: Default::default(),
             scratch_output_shapes: Default::default(),
             scratch_output_strides: Default::default(),
             scratch_materialized_inputs: Default::default(),
@@ -242,6 +246,14 @@ impl HostArenaStorage {
         swap(
             &mut self.scratch_input_infos,
             &mut executor.scratch_input_infos,
+        );
+        swap(
+            &mut self.scratch_input_views,
+            &mut executor.scratch_input_views,
+        );
+        swap(
+            &mut self.scratch_output_views,
+            &mut executor.scratch_output_views,
         );
         swap(
             &mut self.scratch_output_shapes,
