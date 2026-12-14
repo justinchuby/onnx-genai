@@ -8,7 +8,10 @@
 //! native-runtime, and execution-provider spans when available. OTLP span export
 //! is intentionally deferred (see issue #13).
 
-#![forbid(unsafe_code)]
+// Deny unsafe code across the server; the lone Windows volume-filesystem
+// durability query lives behind an isolated `#[allow(unsafe_code)]` in
+// `model_cache::cache_fs::validate_windows_directory_sync`.
+#![deny(unsafe_code)]
 
 use std::{net::SocketAddr, time::Instant};
 

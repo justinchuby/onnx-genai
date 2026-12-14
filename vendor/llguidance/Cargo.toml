@@ -99,3 +99,5 @@ version = "1.11.1"
 [build-dependencies.cbindgen]
 version = "0.29"
 optional = true
+
+[lints]

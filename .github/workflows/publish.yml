@@ -208,7 +208,6 @@ jobs:
           publish_crate onnx-genai-minijinja-contrib
           publish_crate onnx-genai-toktrie-hf-tokenizers
           publish_crate onnx-genai-llguidance
-          publish_crate onnx-genai-cache-fs
           publish_crate onnx-genai-model-io
           publish_crate onnx-runtime-ep-nxrt-abi
           publish_crate onnx-runtime-ep-nxrt-export
