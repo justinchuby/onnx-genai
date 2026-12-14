@@ -286,6 +286,7 @@ pub(crate) enum NativeSpeculationKind {
     Draft,
     Eagle,
     Mtp,
+    Qwen4Mtp,
 }
 
 /// Decide whether a native request should run through the speculative driver.
@@ -332,6 +333,9 @@ pub(crate) fn native_speculation_plan(
             NativeSpeculationKind::Mtp,
             config.num_speculative_tokens.saturating_add(1),
         ),
+        SpeculativeMode::GgufMtp { draft_max } if *draft_max > 0 => {
+            (NativeSpeculationKind::Qwen4Mtp, *draft_max)
+        }
         _ => return None,
     };
     let greedy = options.selects_greedily();

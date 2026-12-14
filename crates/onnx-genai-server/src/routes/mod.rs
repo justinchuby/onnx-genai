@@ -61,6 +61,7 @@ pub(crate) mod prompt;
 pub(crate) mod ranking;
 mod sessions;
 pub(crate) mod slots;
+pub(crate) mod speculative;
 mod speech;
 mod speech_request;
 mod speech_sampling;

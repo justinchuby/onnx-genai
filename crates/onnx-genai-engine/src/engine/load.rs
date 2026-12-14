@@ -334,6 +334,11 @@ impl OrtEngineWorkerFactory {
             ort_mtp: None,
             #[cfg(feature = "native-backend")]
             native_proposer: None,
+            proposer_pool: Arc::new(std::sync::Mutex::new(
+                crate::speculative::pool::ProposerPool::new(),
+            )),
+            #[cfg(feature = "native-backend")]
+            sidecar_load_context: None,
             eagle3: None,
             tokenizer: Some(Arc::clone(&self.tokenizer)),
             fim_config: self.fim_config.clone(),
@@ -1529,6 +1534,11 @@ impl Engine {
             ort_mtp: mtp,
             #[cfg(feature = "native-backend")]
             native_proposer: None,
+            proposer_pool: Arc::new(std::sync::Mutex::new(
+                crate::speculative::pool::ProposerPool::new(),
+            )),
+            #[cfg(feature = "native-backend")]
+            sidecar_load_context: None,
             eagle3,
             tokenizer: Some(Arc::new(tokenizer)),
             fim_config,
@@ -2561,9 +2571,17 @@ impl Engine {
             }
             _ => SpeculativeMode::None,
         };
-        let speculative_mode = match (&shared_kv_mode, &model_mode) {
-            (SpeculativeMode::None, mode) => mode.clone(),
-            (mode, SpeculativeMode::None) => mode.clone(),
+        let speculative_mode = match (&shared_kv_mode, &model_mode, &config.speculative_mode) {
+            (
+                SpeculativeMode::None,
+                SpeculativeMode::None,
+                mode @ (SpeculativeMode::GgufMtp { .. }
+                | SpeculativeMode::DFlash2 { .. }
+                | SpeculativeMode::Dmtp { .. }
+                | SpeculativeMode::GgufEagle3 { .. }),
+            ) => mode.clone(),
+            (SpeculativeMode::None, mode, _) => mode.clone(),
+            (mode, SpeculativeMode::None, _) => mode.clone(),
             _ => anyhow::bail!(
                 "Native metadata resolves conflicting shared-KV and model proposal policies; select one active speculative policy"
             ),
@@ -2598,6 +2616,36 @@ impl Engine {
         ) {
             workflow.install_structured_decoder_sibling(&native_session)?;
         }
+        let sidecar_load_context = Some(super::model::SidecarLoadContext {
+            device: native_device.clone(),
+            context_limit: config.context_limit,
+            kv_storage: config.gguf_import.kv_storage,
+            gguf_import: config.gguf_import.clone(),
+            onnx_load_limits: config.onnx_load_limits,
+        });
+        let trunk_supports_mtp =
+            native_session.has_mtp_hidden_output() && native_session.has_verify_trace_outputs();
+        let mut pool = crate::speculative::pool::ProposerPool::new();
+        if let Some(mtp_path) = &config.speculative_pool.mtp_sidecar {
+            if !trunk_supports_mtp {
+                anyhow::bail!(
+                    "cannot load --mtp-model '{}': trunk does not export mtp_hidden_state and verify trajectories (requires a Plugin/Metal Qwen4Exp GGUF trunk)",
+                    mtp_path.display()
+                );
+            }
+            let runner = crate::native_speculative::qwen4_mtp::Qwen4MtpRunner::load_from_gguf(
+                mtp_path,
+                native_device.clone(),
+                config.context_limit,
+                config.gguf_import.kv_storage,
+                &config.gguf_import,
+                &config.onnx_load_limits,
+                &governor,
+            )?;
+            pool.install_mtp(runner);
+        }
+        pool.validate_mode(&config.speculative_mode, trunk_supports_mtp)?;
+        let proposer_pool = Arc::new(std::sync::Mutex::new(pool));
         workflow.install_hosted_program_sources(&native_session)?;
         workflow.admit_named_programs()?;
         Ok(Self {
@@ -2632,6 +2680,8 @@ impl Engine {
             draft: None,
             ort_mtp: None,
             native_proposer,
+            proposer_pool,
+            sidecar_load_context,
             eagle3: None,
             tokenizer: Some(Arc::new(tokenizer)),
             fim_config,

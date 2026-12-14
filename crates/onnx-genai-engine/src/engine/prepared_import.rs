@@ -842,10 +842,36 @@ impl PreparedImport {
                 options.max_inline_bytes,
             ))
         .then_some("valid_tokens");
+        let export_mtp_hidden = valid_tokens.is_some()
+            && (config.speculative_pool.needs_mtp_hidden()
+                || matches!(
+                    config.speculative_mode,
+                    crate::SpeculativeMode::GgufMtp { .. } | crate::SpeculativeMode::Dmtp { .. }
+                ));
         let export_verify_trajectories = valid_tokens.is_some()
             && (!matches!(config.speculative_mode, crate::SpeculativeMode::None)
                 || config.draft_model.is_some()
+                || config.speculative_pool.needs_verify_traces()
                 || std::env::var_os("ONNX_GENAI_EXPORT_VERIFY_TRACES").is_some());
+        // Union tap plan: when DFlash2/EAGLE-3 or hot-switch taps are enabled
+        // on a 40-layer hybrid trunk (Qwen4-35B-A3B), pre-export the standard
+        // DFlash2 target layer taps `[20, 24, 28, 32, 36]` (<0.01 ms overhead)
+        // so switching or hot-attaching sidecars requires zero trunk reload.
+        const QWEN4_DFLASH2_DEFAULT_TAPS: &[usize] = &[20, 24, 28, 32, 36];
+        let hidden_tap_layers: &[usize] = if valid_tokens.is_some()
+            && (config.speculative_pool.needs_layer_taps()
+                || matches!(
+                    config.speculative_mode,
+                    crate::SpeculativeMode::DFlash2 { .. }
+                        | crate::SpeculativeMode::Dmtp { .. }
+                        | crate::SpeculativeMode::GgufEagle3 { .. }
+                ))
+            && module.hybrid_trunk_layers().is_some_and(|n| n > 36)
+        {
+            QWEN4_DFLASH2_DEFAULT_TAPS
+        } else {
+            &[]
+        };
         let mut product = module
             .build_with_hybrid_extras(
                 sequence_source,
@@ -858,8 +884,8 @@ impl PreparedImport {
                 fixed_qsa,
                 fixed_sparse_qsa,
                 gguf::HybridExportExtras {
-                    export_mtp_hidden: false,
-                    hidden_tap_layers: &[],
+                    export_mtp_hidden,
+                    hidden_tap_layers,
                     export_verify_trajectories,
                 },
             )

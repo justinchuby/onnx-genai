@@ -79,7 +79,7 @@ pub use import_policy::{GgufImportPolicy, ImportedKvStorage};
 #[cfg(feature = "native-backend")]
 mod gguf_adapters;
 #[cfg(feature = "native-backend")]
-mod gguf_sources;
+pub(crate) mod gguf_sources;
 #[cfg(feature = "native-backend")]
 mod prepared_audio;
 #[cfg(feature = "native-backend")]
@@ -319,6 +319,11 @@ mod tests {
             ort_mtp: None,
             #[cfg(feature = "native-backend")]
             native_proposer: None,
+            proposer_pool: Arc::new(std::sync::Mutex::new(
+                crate::speculative::pool::ProposerPool::new(),
+            )),
+            #[cfg(feature = "native-backend")]
+            sidecar_load_context: None,
             eagle3: None,
             tokenizer: Some(Arc::new(tokenizer)),
             fim_config: None,

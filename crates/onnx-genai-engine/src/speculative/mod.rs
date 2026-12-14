@@ -10,6 +10,7 @@ pub(crate) mod ngram_checkpoint;
 pub(crate) mod ngram_map;
 #[cfg(any(feature = "native-backend", test))]
 pub(crate) mod ngram_mod;
+pub(crate) mod pool;
 
 #[cfg(feature = "native-backend")]
 mod mtp_identity;
@@ -1920,6 +1921,10 @@ impl Engine {
                 .eagle3
                 .as_ref()
                 .is_some_and(|eagle3| eagle3.config == config),
+            SpeculativeMode::GgufMtp { .. }
+            | SpeculativeMode::DFlash2 { .. }
+            | SpeculativeMode::Dmtp { .. }
+            | SpeculativeMode::GgufEagle3 { .. } => false,
         };
         mode_available
             // Grammar processors carry per-request parser state; draft/verify
@@ -2491,6 +2496,12 @@ impl Engine {
             SpeculativeMode::NgramMap(config) => anyhow::bail!(
                 "{} cannot use the ORT proposer transaction; select --backend native or disable map speculation",
                 config.kind().as_str()
+            ),
+            SpeculativeMode::GgufMtp { .. }
+            | SpeculativeMode::DFlash2 { .. }
+            | SpeculativeMode::Dmtp { .. }
+            | SpeculativeMode::GgufEagle3 { .. } => anyhow::bail!(
+                "GGUF speculative sidecar modes require --backend native; ORT reference path does not host GGUF proposer pools"
             ),
             SpeculativeMode::NgramSimple(config) => {
                 let guaranteed = TokenId::try_from(argmax(&inputs.prediction.base_logits).context("ngram-simple target returned empty logits; export a nonempty target vocabulary")?).context("ngram-simple target ID exceeds u32")?;
@@ -4517,6 +4528,10 @@ mod tests {
         });
         let selected = match mode {
             SpeculativeMode::Mtp(_) => "mtp",
+            SpeculativeMode::GgufMtp { .. } => "gguf-mtp",
+            SpeculativeMode::DFlash2 { .. } => "dflash2",
+            SpeculativeMode::Dmtp { .. } => "dmtp",
+            SpeculativeMode::GgufEagle3 { .. } => "gguf-eagle3",
             SpeculativeMode::Eagle3(_) => "eagle3",
             SpeculativeMode::DraftModel => "draft_model",
             SpeculativeMode::PromptLookup { .. } => "prompt_lookup",
@@ -4542,6 +4557,10 @@ mod tests {
         });
         let selected = match mode {
             SpeculativeMode::Eagle3(_) => "eagle3",
+            SpeculativeMode::GgufMtp { .. } => "gguf-mtp",
+            SpeculativeMode::DFlash2 { .. } => "dflash2",
+            SpeculativeMode::Dmtp { .. } => "dmtp",
+            SpeculativeMode::GgufEagle3 { .. } => "gguf-eagle3",
             SpeculativeMode::Mtp(_) => "mtp",
             SpeculativeMode::DraftModel => "draft_model",
             SpeculativeMode::PromptLookup { .. } => "prompt_lookup",

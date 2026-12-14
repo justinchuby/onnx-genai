@@ -10,6 +10,7 @@ pub mod hybrid;
 
 pub mod decoder;
 pub mod hybrid_causal;
+pub mod hybrid_mtp;
 
 pub(crate) mod lfm3;
 pub mod sequential_hybrid;

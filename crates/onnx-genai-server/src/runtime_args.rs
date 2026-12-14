@@ -30,7 +30,7 @@ use onnx_genai_engine::{
 #[cfg(feature = "native-backend")]
 use onnx_genai_engine::NativeDecodeDevice;
 
-/// Implemented pinned llama.cpp server speculative strategies.
+/// Implemented speculative strategies.
 #[derive(Debug, Clone, Copy, clap::ValueEnum)]
 pub enum SpeculationType {
     None,
@@ -40,6 +40,14 @@ pub enum SpeculationType {
     #[value(name = "ngram-map-k4v")]
     NgramMapK4v,
     NgramMod,
+    /// Native Qwen4Exp MTP sidecar from the hot-switchable proposer pool.
+    Mtp,
+    /// DFlash2 parallel diffusion drafter from the proposer pool.
+    Dflash2,
+    /// Cooperative DMTP (MTP + DFlash2) from the proposer pool.
+    Dmtp,
+    /// GGUF EAGLE-3 drafter from the proposer pool.
+    Eagle3,
 }
 
 /// Backend, device and memory-ceiling flags.
@@ -99,6 +107,34 @@ pub struct EngineArgs {
     /// Maximum continuation length; zero disables draft work (default: 64).
     #[arg(long, overrides_with = "spec_ngram_mod_n_max", value_parser = clap::value_parser!(u16).range(0..=1024))]
     pub spec_ngram_mod_n_max: Option<u16>,
+
+    /// Path to a standalone Qwen4Exp Native MTP sidecar GGUF (e.g. `mtp-Qwen4-35B-A3B-Q8_0.gguf`)
+    /// loaded into the zero-reload hot-switchable proposer pool.
+    #[arg(long = "mtp-model", env = "ONNX_GENAI_MTP_MODEL", value_name = "FILE")]
+    pub mtp_model: Option<std::path::PathBuf>,
+    /// Path to a DFlash2 sidecar GGUF (e.g. `dflash-Qwen4-35B-A3B-Q8_0.gguf`)
+    /// loaded into the zero-reload hot-switchable proposer pool.
+    #[arg(
+        long = "dflash-model",
+        env = "ONNX_GENAI_DFLASH_MODEL",
+        value_name = "FILE"
+    )]
+    pub dflash_model: Option<std::path::PathBuf>,
+    /// Path to an EAGLE-3 sidecar GGUF loaded into the proposer pool.
+    #[arg(
+        long = "eagle3-model",
+        env = "ONNX_GENAI_EAGLE3_MODEL",
+        value_name = "FILE"
+    )]
+    pub eagle3_model: Option<std::path::PathBuf>,
+    /// Maximum draft tokens proposed per verification step for MTP/DFlash2/DMTP/EAGLE-3.
+    #[arg(long = "spec-draft-max", env = "ONNX_GENAI_SPEC_DRAFT_MAX", value_parser = clap::value_parser!(u16).range(1..=11))]
+    pub spec_draft_max: Option<u16>,
+    /// Expose virtual `<model>@plain`, `<model>@ngram`, `<model>@mtp`, etc.
+    /// aliases in `/v1/models` backed by the single loaded Engine for one-click
+    /// hot-switching in Open WebUI and other OpenAI clients.
+    #[arg(long = "speculative-aliases", env = "ONNX_GENAI_SPECULATIVE_ALIASES")]
+    pub speculative_aliases: bool,
 
     /// Decoder backend: native by default; ort/auto are reference test modes.
     #[arg(
@@ -317,9 +353,35 @@ impl EngineArgs {
             onnx_genai_engine::NgramModMinimumDraft::new(self.spec_ngram_mod_n_min.unwrap_or(48))?,
             onnx_genai_engine::NgramModMaximumDraft::new(self.spec_ngram_mod_n_max.unwrap_or(64))?,
         );
+        config.speculative_pool = onnx_genai_engine::SpeculativePoolConfig {
+            mtp_sidecar: self.mtp_model.clone(),
+            dflash_sidecar: self.dflash_model.clone(),
+            eagle3_sidecar: self.eagle3_model.clone(),
+            enable_hot_switch_taps: self.speculative_aliases
+                || self.mtp_model.is_some()
+                || self.dflash_model.is_some()
+                || self.eagle3_model.is_some(),
+        };
         config.auto_enable_mtp = !matches!(self.spec_type, Some(SpeculationType::None));
         config.speculative_mode = match self.spec_type {
-            None | Some(SpeculationType::None) => onnx_genai_engine::SpeculativeMode::None,
+            None => {
+                if self.mtp_model.is_some() {
+                    onnx_genai_engine::SpeculativeMode::GgufMtp {
+                        draft_max: usize::from(self.spec_draft_max.unwrap_or(3)),
+                    }
+                } else if self.dflash_model.is_some() {
+                    onnx_genai_engine::SpeculativeMode::DFlash2 {
+                        draft_max: usize::from(self.spec_draft_max.unwrap_or(7)),
+                    }
+                } else if self.eagle3_model.is_some() {
+                    onnx_genai_engine::SpeculativeMode::GgufEagle3 {
+                        draft_max: usize::from(self.spec_draft_max.unwrap_or(4)),
+                    }
+                } else {
+                    onnx_genai_engine::SpeculativeMode::None
+                }
+            }
+            Some(SpeculationType::None) => onnx_genai_engine::SpeculativeMode::None,
             Some(SpeculationType::NgramMod) => onnx_genai_engine::SpeculativeMode::NgramMod(modulo),
             Some(SpeculationType::NgramSimple) => {
                 onnx_genai_engine::SpeculativeMode::NgramSimple(simple)
@@ -328,6 +390,18 @@ impl EngineArgs {
             Some(SpeculationType::NgramMapK4v) => {
                 onnx_genai_engine::SpeculativeMode::NgramMap(map_k4v)
             }
+            Some(SpeculationType::Mtp) => onnx_genai_engine::SpeculativeMode::GgufMtp {
+                draft_max: usize::from(self.spec_draft_max.unwrap_or(3)),
+            },
+            Some(SpeculationType::Dflash2) => onnx_genai_engine::SpeculativeMode::DFlash2 {
+                draft_max: usize::from(self.spec_draft_max.unwrap_or(7)),
+            },
+            Some(SpeculationType::Dmtp) => onnx_genai_engine::SpeculativeMode::Dmtp {
+                draft_max: usize::from(self.spec_draft_max.unwrap_or(7)),
+            },
+            Some(SpeculationType::Eagle3) => onnx_genai_engine::SpeculativeMode::GgufEagle3 {
+                draft_max: usize::from(self.spec_draft_max.unwrap_or(4)),
+            },
         };
         Ok(config)
     }

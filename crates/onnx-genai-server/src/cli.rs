@@ -524,6 +524,7 @@ fn server_config_from_args(args: &ServeArgs) -> anyhow::Result<ServerConfig> {
         model_cache_max_files: args.model_cache_max_files,
         model_cache_max_models: args.model_cache_max_models,
         model_downloads: args.model_downloads,
+        speculative_aliases: args.engine.speculative_aliases,
         max_completion_prompts: args.max_completion_prompts,
         max_infill_files: args.max_infill_files,
         max_infill_filename_bytes: args.max_infill_filename_bytes,

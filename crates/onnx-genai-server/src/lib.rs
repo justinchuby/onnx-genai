@@ -208,6 +208,7 @@ pub fn app(state: AppState) -> Router {
             post(routes::ranking::rerank).layer(DefaultBodyLimit::max(MEDIA_UPLOAD_BODY_LIMIT)),
         )
         .route("/v1/systemone", post(routes::decision::decide))
+        .route("/v1/speculative", get(routes::speculative::get_speculative))
         .route(
             "/v1/rerank",
             post(routes::ranking::rerank).layer(DefaultBodyLimit::max(MEDIA_UPLOAD_BODY_LIMIT)),
@@ -298,7 +299,11 @@ pub fn app(state: AppState) -> Router {
     if state.config.enable_admin_endpoints || state.config.enable_model_management_endpoints {
         router = router
             .route("/models/load", post(routes::llama::load_model))
-            .route("/models/unload", post(routes::llama::unload_model));
+            .route("/models/unload", post(routes::llama::unload_model))
+            .route(
+                "/v1/speculative",
+                post(routes::speculative::post_speculative),
+            );
     }
     if state.config.enable_admin_endpoints {
         router = router

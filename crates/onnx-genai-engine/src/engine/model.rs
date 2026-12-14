@@ -137,6 +137,12 @@ pub struct Engine {
     /// Exactly one separately mutable Native proposer is loaded at a time.
     #[cfg(feature = "native-backend")]
     pub(crate) native_proposer: Option<NativeProposerModel>,
+    /// Zero-reload hot-switchable speculative proposer pool (MTP, DFlash2, EAGLE-3).
+    pub(crate) proposer_pool: Arc<std::sync::Mutex<crate::speculative::pool::ProposerPool>>,
+    /// Retained target device & GGUF import policy for hot-attaching sidecars
+    /// onto an already-loaded Engine without reloading the trunk.
+    #[cfg(feature = "native-backend")]
+    pub(crate) sidecar_load_context: Option<SidecarLoadContext>,
     /// Optional EAGLE-3 head and target-side embedding.
     pub(crate) eagle3: Option<Eagle3Model>,
     /// Optional shared-KV draft proposer.
@@ -249,6 +255,11 @@ impl Engine {
             ort_mtp: None,
             #[cfg(feature = "native-backend")]
             native_proposer: None,
+            proposer_pool: Arc::new(std::sync::Mutex::new(
+                crate::speculative::pool::ProposerPool::new(),
+            )),
+            #[cfg(feature = "native-backend")]
+            sidecar_load_context: None,
             eagle3: None,
             tokenizer: None,
             fim_config: None,
@@ -686,7 +697,179 @@ pub(crate) struct Eagle3Model {
     pub(crate) num_speculative_tokens: usize,
 }
 
+#[cfg(feature = "native-backend")]
+#[derive(Clone)]
+pub(crate) struct SidecarLoadContext {
+    pub(crate) device: crate::NativeDecodeDevice,
+    pub(crate) context_limit: Option<std::num::NonZeroUsize>,
+    pub(crate) kv_storage: super::ImportedKvStorage,
+    pub(crate) gguf_import: super::GgufImportPolicy,
+    pub(crate) onnx_load_limits: onnx_runtime_loader::OnnxLoadLimits,
+}
+
 impl Engine {
+    pub(crate) fn trunk_supports_qwen4_mtp(&self) -> bool {
+        #[cfg(feature = "native-backend")]
+        {
+            self.native_session
+                .as_ref()
+                .is_some_and(|s| s.has_mtp_hidden_output() && s.has_verify_trace_outputs())
+        }
+        #[cfg(not(feature = "native-backend"))]
+        {
+            false
+        }
+    }
+
+    /// Return a live snapshot of the Engine's hot-switchable speculative
+    /// proposer pool, loaded sidecars, active mode, and acceptance telemetry.
+    pub fn speculative_pool_status(&self) -> crate::SpeculativePoolStatus {
+        let hot_switch_ready = {
+            #[cfg(feature = "native-backend")]
+            {
+                self.native_session
+                    .as_ref()
+                    .is_some_and(|s| s.has_verify_trajectories())
+            }
+            #[cfg(not(feature = "native-backend"))]
+            {
+                false
+            }
+        };
+        let trunk_supports_mtp = self.trunk_supports_qwen4_mtp();
+        let pool = self
+            .proposer_pool
+            .lock()
+            .expect("proposer pool lock poisoned");
+        pool.status(
+            &self.speculative_mode,
+            self.num_speculative_tokens,
+            hot_switch_ready,
+            trunk_supports_mtp,
+        )
+    }
+
+    /// Hot-switch the Engine's default speculative strategy without reloading
+    /// the trunk weights (< 1 ms).
+    pub fn set_active_speculative_mode(
+        &mut self,
+        mode: SpeculativeMode,
+    ) -> anyhow::Result<crate::SpeculativePoolStatus> {
+        let trunk_supports_mtp = self.trunk_supports_qwen4_mtp();
+        {
+            let pool = self
+                .proposer_pool
+                .lock()
+                .map_err(|_| anyhow::anyhow!("proposer pool lock poisoned"))?;
+            pool.validate_mode(&mode, trunk_supports_mtp)?;
+        }
+        self.speculative_mode = mode;
+        Ok(self.speculative_pool_status())
+    }
+
+    /// Hot-attach a speculative sidecar GGUF (e.g. Qwen4 MTP) into the
+    /// Engine's proposer pool without reloading the trunk.
+    pub fn attach_speculative_sidecar(
+        &mut self,
+        kind: crate::SpeculativeSidecarKind,
+        path: &std::path::Path,
+    ) -> anyhow::Result<crate::SpeculativePoolStatus> {
+        self.attach_speculative_sidecar_and_activate(kind, path, None)
+    }
+
+    /// Atomically hot-attach a speculative sidecar and optionally activate a
+    /// speculative strategy in one operation.
+    pub fn attach_speculative_sidecar_and_activate(
+        &mut self,
+        kind: crate::SpeculativeSidecarKind,
+        path: &std::path::Path,
+        activate: Option<SpeculativeMode>,
+    ) -> anyhow::Result<crate::SpeculativePoolStatus> {
+        crate::speculative::pool::validate_sidecar_path(path)?;
+        #[cfg(feature = "native-backend")]
+        {
+            let ctx = self.sidecar_load_context.as_ref().context(
+                "hot-attaching GGUF speculative sidecars requires a loaded Native decoder engine",
+            )?;
+            let trunk_supports_mtp = self.trunk_supports_qwen4_mtp();
+            match kind {
+                crate::SpeculativeSidecarKind::Mtp => {
+                    if !trunk_supports_mtp {
+                        anyhow::bail!(
+                            "cannot attach Qwen4 MTP sidecar: loaded trunk does not export mtp_hidden_state and verify trajectories (requires a Plugin/Metal Qwen4Exp GGUF trunk)"
+                        );
+                    }
+                    let runner =
+                        crate::native_speculative::qwen4_mtp::Qwen4MtpRunner::load_from_gguf(
+                            path,
+                            ctx.device.clone(),
+                            ctx.context_limit,
+                            ctx.kv_storage,
+                            &ctx.gguf_import,
+                            &ctx.onnx_load_limits,
+                            &self.governor,
+                        )?;
+                    let mut pool = self
+                        .proposer_pool
+                        .lock()
+                        .map_err(|_| anyhow::anyhow!("proposer pool lock poisoned"))?;
+                    pool.install_mtp(runner);
+                    if let Some(mode) = activate {
+                        pool.validate_mode(&mode, trunk_supports_mtp)?;
+                        self.speculative_mode = mode;
+                    }
+                }
+                crate::SpeculativeSidecarKind::Dflash2 => {
+                    anyhow::bail!("DFlash2 sidecar loader lands in Phase 4");
+                }
+                crate::SpeculativeSidecarKind::Eagle3 => {
+                    anyhow::bail!("EAGLE-3 GGUF sidecar loader lands in Phase 5");
+                }
+            }
+            Ok(self.speculative_pool_status())
+        }
+        #[cfg(not(feature = "native-backend"))]
+        {
+            let _ = (kind, activate);
+            anyhow::bail!("speculative sidecar pool requires native-backend feature")
+        }
+    }
+
+    /// Detach a speculative sidecar from the Engine's proposer pool. If the
+    /// current default strategy depends on that sidecar, falls back to plain.
+    pub fn detach_speculative_sidecar(
+        &mut self,
+        kind: crate::SpeculativeSidecarKind,
+    ) -> anyhow::Result<crate::SpeculativePoolStatus> {
+        {
+            let mut pool = self
+                .proposer_pool
+                .lock()
+                .map_err(|_| anyhow::anyhow!("proposer pool lock poisoned"))?;
+            pool.detach(kind);
+        }
+        let fallback_needed = matches!(
+            (&self.speculative_mode, kind),
+            (
+                SpeculativeMode::GgufMtp { .. },
+                crate::SpeculativeSidecarKind::Mtp
+            ) | (
+                SpeculativeMode::DFlash2 { .. },
+                crate::SpeculativeSidecarKind::Dflash2
+            ) | (
+                SpeculativeMode::Dmtp { .. },
+                crate::SpeculativeSidecarKind::Mtp | crate::SpeculativeSidecarKind::Dflash2
+            ) | (
+                SpeculativeMode::GgufEagle3 { .. },
+                crate::SpeculativeSidecarKind::Eagle3
+            )
+        );
+        if fallback_needed {
+            self.speculative_mode = SpeculativeMode::None;
+        }
+        Ok(self.speculative_pool_status())
+    }
+
     #[cfg(feature = "native-backend")]
     pub(super) fn resolve_native_speculation_options(&self, options: &mut GenerateOptions) {
         if options.speculative_mode.is_none() {
