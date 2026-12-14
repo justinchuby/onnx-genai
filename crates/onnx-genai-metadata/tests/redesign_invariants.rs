@@ -59,9 +59,10 @@ fn image_value_range_is_rejected_on_non_image_outputs() {
         .role = WorkflowOutputRole::Tensor;
     let errors = validate_metadata(&metadata).expect_err("metadata must be rejected");
     assert!(
-        errors.iter().any(
-            |error| error.contains("non-visual output 'image' cannot declare pixel value_range")
-        ),
+        errors
+            .iter()
+            .any(|error| error
+                .contains("non-visual output 'image' cannot declare pixel value_range")),
         "{errors:#?}"
     );
 }

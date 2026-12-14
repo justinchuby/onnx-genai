@@ -91,6 +91,10 @@ KNOWN_UNIMPLEMENTED: dict[str, str] = {
     "ONNX_GENAI_DECODE_GEMV_PROBE_ROWS": "throwaway ceiling-probe flag in "
     "2026-08-18-multirow-gemv-ceiling-probe.md, whose method section states the "
     "probe was reverted after measuring and is not shipped",
+    "ONNX_GENAI_CPU_DECODE_STEAL_TILES_PER_WORKER": "removed CPU decode work-stealing "
+    "A/B knob (#3442); retained only in dated 2026-08 benchmark reports",
+    "ONNX_GENAI_HOST_COPY_PARALLEL_MIN_BYTES": "removed host-copy parallel threshold "
+    "A/B knob (#3443); retained only in dated 2026-08-15-cpu-ep-vs-ort-attention-moe.md",
 }
 
 # Uppercase only: the lowercase `onnx_genai_*` names in the docs are Prometheus
