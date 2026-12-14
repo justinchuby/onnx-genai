@@ -476,7 +476,7 @@ fn deserialize_seed<'de, D: Deserializer<'de>>(d: D) -> Result<Option<u64>, D::E
 /// One completion input after HTTP batch classification, with shared controls.
 #[derive(Debug)]
 pub struct CompletionRequest {
-    pub prompt: crate::MixedPrompt,
+    pub prompt: crate::request_builder::MixedPrompt,
     pub suffix: Option<String>,
     pub logprobs: Option<usize>,
     pub sampling: std::sync::Arc<ChatCompletionRequest>,
@@ -487,7 +487,8 @@ impl<'de> Deserialize<'de> for CompletionRequest {
         let prompt = body
             .remove("prompt")
             .ok_or_else(|| D::Error::custom("prompt is required for completions"))?;
-        let prompt = crate::MixedPrompt::parse_completion(prompt).map_err(D::Error::custom)?;
+        let prompt = crate::request_builder::MixedPrompt::parse_completion(prompt)
+            .map_err(D::Error::custom)?;
         let suffix = body
             .remove("suffix")
             .map(serde_json::from_value::<Option<String>>)

@@ -101,14 +101,15 @@ impl WorldWorkflowProgram {
             })
         });
         let action_output = workflow.outputs.iter().find_map(|(name, out)| {
-            (out.role == WorkflowOutputRole::Action).then(|| ActionOutputSpec {
-                name: name.clone(),
-            })
+            (out.role == WorkflowOutputRole::Action)
+                .then(|| ActionOutputSpec { name: name.clone() })
         });
-        let has_text_output = workflow
-            .outputs
-            .values()
-            .any(|out| matches!(out.role, WorkflowOutputRole::Tokens | WorkflowOutputRole::Text));
+        let has_text_output = workflow.outputs.values().any(|out| {
+            matches!(
+                out.role,
+                WorkflowOutputRole::Tokens | WorkflowOutputRole::Text
+            )
+        });
 
         let find_role = |wanted: RuntimeInputRole| -> Option<WorldInputBinding> {
             workflow.inputs.iter().find_map(|(name, input)| {
@@ -249,7 +250,10 @@ impl WorldModelSpec {
     /// Select the tightest workflow capable of generating a still image.
     /// Prefers a dedicated `WorkflowOutputRole::Image` program; falls back to a
     /// `WorkflowOutputRole::Video` program declaring `num_frames` (run with 1 frame).
-    pub(crate) fn select_image_workflow(&self, has_image_ref: bool) -> Option<&WorldWorkflowProgram> {
+    pub(crate) fn select_image_workflow(
+        &self,
+        has_image_ref: bool,
+    ) -> Option<&WorldWorkflowProgram> {
         let matches_ref = |p: &&WorldWorkflowProgram| -> bool {
             if has_image_ref {
                 p.media.is_some()
@@ -341,10 +345,14 @@ impl WorldModelSpec {
             .iter()
             .filter(|p| p.video_output.is_some())
             .filter(|p| !want_audio || p.audio_output.is_some())
-            .filter(|p| Self::media_inputs_compatible(p, has_image_ref, has_video_ref, has_action_in))
+            .filter(|p| {
+                Self::media_inputs_compatible(p, has_image_ref, has_video_ref, has_action_in)
+            })
             .min_by_key(|p| {
                 // Prefer exact audio match so video-only requests skip the audio tower.
-                let extra_audio = usize::from(!want_audio && p.audio_output.is_some() && p.enable_audio.is_none());
+                let extra_audio = usize::from(
+                    !want_audio && p.audio_output.is_some() && p.enable_audio.is_none(),
+                );
                 let extra_action = usize::from(!has_action_in && p.action_output.is_some());
                 (extra_audio, extra_action, p.output_modality_count())
             })
@@ -363,7 +371,9 @@ impl WorldModelSpec {
             .iter()
             .filter(|p| !needs_action_output || p.action_output.is_some())
             .filter(|p| !needs_video_output || p.video_output.is_some())
-            .filter(|p| Self::media_inputs_compatible(p, has_image_ref, has_video_ref, has_action_in))
+            .filter(|p| {
+                Self::media_inputs_compatible(p, has_image_ref, has_video_ref, has_action_in)
+            })
             .min_by_key(|p| {
                 let extra_video = usize::from(!needs_video_output && p.video_output.is_some());
                 let extra_audio = usize::from(p.audio_output.is_some());
@@ -375,11 +385,24 @@ impl WorldModelSpec {
 /// Typed input value sent across the server-to-driver channel.
 #[derive(Debug)]
 pub(crate) enum WorldInputValue {
-    I64 { values: Vec<i64>, shape: Vec<i64> },
-    F32 { values: Vec<f32>, shape: Vec<i64> },
-    Bool { values: Vec<bool>, shape: Vec<i64> },
+    I64 {
+        values: Vec<i64>,
+        shape: Vec<i64>,
+    },
+    F32 {
+        values: Vec<f32>,
+        shape: Vec<i64>,
+    },
+    Bool {
+        values: Vec<bool>,
+        shape: Vec<i64>,
+    },
     Bytes(Vec<u8>),
-    Raw { bytes: Vec<u8>, shape: Vec<i64>, dtype: DataType },
+    Raw {
+        bytes: Vec<u8>,
+        shape: Vec<i64>,
+        dtype: DataType,
+    },
 }
 
 impl WorldInputValue {
@@ -399,9 +422,11 @@ impl WorldInputValue {
                 let len = i64::try_from(bytes.len())?;
                 Value::from_raw_bytes(bytes, &[len], DataType::Uint8).map_err(Into::into)
             }
-            Self::Raw { bytes, shape, dtype } => {
-                Value::from_raw_bytes(bytes, &shape, dtype).map_err(Into::into)
-            }
+            Self::Raw {
+                bytes,
+                shape,
+                dtype,
+            } => Value::from_raw_bytes(bytes, &shape, dtype).map_err(Into::into),
         }
     }
 }
@@ -549,7 +574,10 @@ pub(crate) fn action_matrix_input(
         binding.name,
         binding.contract.dtype
     );
-    anyhow::ensure!(!rows.is_empty(), "action input must contain at least one step");
+    anyhow::ensure!(
+        !rows.is_empty(),
+        "action input must contain at least one step"
+    );
     let width = rows[0].len();
     anyhow::ensure!(width > 0, "action input step vectors must be non-empty");
     anyhow::ensure!(

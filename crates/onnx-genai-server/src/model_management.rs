@@ -1045,6 +1045,7 @@ mod tests {
             Vec::new(),
             crate::ServerConfig {
                 model_cache_dir: Some(root.into()),
+                enable_model_management_endpoints: true,
                 model_cache_max_models: std::num::NonZeroUsize::new(limits.models).unwrap(),
                 model_cache_max_bytes: std::num::NonZeroU64::new(limits.bytes).unwrap(),
                 model_cache_max_files: std::num::NonZeroUsize::new(limits.files).unwrap(),
@@ -1074,6 +1075,7 @@ mod tests {
                     Vec::new(),
                     crate::ServerConfig {
                         model_cache_dir: Some(root.into()),
+                        enable_model_management_endpoints: true,
                         model_cache_max_bytes: std::num::NonZeroU64::new(limits.bytes).unwrap(),
                         model_cache_max_files: std::num::NonZeroUsize::new(limits.files).unwrap(),
                         model_cache_max_models: std::num::NonZeroUsize::new(limits.models).unwrap(),
@@ -1551,6 +1553,7 @@ mod tests {
                     Vec::new(),
                     crate::ServerConfig {
                         model_cache_dir: Some(root.path().into()),
+                        enable_model_management_endpoints: true,
                         ..Default::default()
                     },
                 ) {
@@ -1652,6 +1655,7 @@ mod tests {
             Vec::new(),
             crate::ServerConfig {
                 model_cache_dir: Some(root.path().into()),
+                enable_model_management_endpoints: true,
                 model_cache_max_files: std::num::NonZeroUsize::new(3).unwrap(),
                 ..Default::default()
             },
@@ -1871,6 +1875,7 @@ mod tests {
                         Vec::new(),
                         crate::ServerConfig {
                             model_cache_dir: Some(root.into()),
+                            enable_model_management_endpoints: true,
                             ..Default::default()
                         },
                     ) {
@@ -2175,6 +2180,7 @@ mod tests {
                         Vec::new(),
                         crate::ServerConfig {
                             model_cache_dir: Some(root.into()),
+                            enable_model_management_endpoints: true,
                             ..Default::default()
                         },
                     ) {
@@ -2413,6 +2419,7 @@ mod tests {
                     Vec::new(),
                     crate::ServerConfig {
                         model_cache_dir: Some(root.path().into()),
+                        enable_model_management_endpoints: true,
                         model_cache_max_models: std::num::NonZeroUsize::new(1).unwrap(),
                         ..Default::default()
                     },
@@ -2493,6 +2500,70 @@ mod tests {
         drop(owner);
         drop(router);
         server.abort();
+    }
+
+    #[tokio::test]
+    async fn model_management_routes_require_explicit_policy_opt_in() {
+        let root = tempfile::tempdir().unwrap();
+        let disabled = crate::AppState::load_from_specs(
+            Vec::new(),
+            crate::ServerConfig {
+                model_cache_dir: Some(root.path().into()),
+                enable_admin_endpoints: false,
+                enable_model_management_endpoints: false,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert!(disabled.model_manager.is_some());
+        let disabled_router = crate::app(disabled);
+        for path in ["/models/load", "/models/unload"] {
+            let response = disabled_router
+                .clone()
+                .oneshot(
+                    axum::http::Request::builder()
+                        .method("POST")
+                        .uri(path)
+                        .header("content-type", "application/json")
+                        .body(axum::body::Body::from(r#"{"model":"missing"}"#))
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(
+                response.status(),
+                StatusCode::NOT_FOUND,
+                "{path} must not be registered when both enable_admin_endpoints and enable_model_management_endpoints are false"
+            );
+        }
+        drop(disabled_router);
+
+        let enabled = crate::AppState::load_from_specs(
+            Vec::new(),
+            crate::ServerConfig {
+                model_cache_dir: Some(root.path().into()),
+                enable_admin_endpoints: false,
+                enable_model_management_endpoints: true,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let enabled_router = crate::app(enabled);
+        let (status, body) = call(
+            enabled_router,
+            "POST",
+            "/models/load",
+            json!({"model": "missing"}),
+        )
+        .await;
+        assert_eq!(status, StatusCode::NOT_FOUND);
+        assert!(
+            body["error"]["message"]
+                .as_str()
+                .unwrap_or_default()
+                .contains("missing"),
+            "explicitly enabled /models/load must reach the handler: {body}"
+        );
     }
     #[tokio::test]
     async fn http_gguf_sidecar_cleanup_preserves_primary_inodes_at_one_model_and_near_byte_quota() {

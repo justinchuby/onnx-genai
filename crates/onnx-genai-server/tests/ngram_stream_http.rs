@@ -395,7 +395,10 @@ async fn assert_tcp_stream_disconnect(strategy: &str) {
     let output_budget = 8;
     decoder::extend_context(root.path(), prompt_len + output_budget).unwrap();
     struct GateState {
-        published: Option<(usize, onnx_genai_engine::NativeStreamTestCancellation)>,
+        published: Option<(
+            usize,
+            onnx_genai_engine::test_support::NativeStreamTestCancellation,
+        )>,
         release: bool,
         expired: bool,
     }
@@ -425,8 +428,8 @@ async fn assert_tcp_stream_disconnect(strategy: &str) {
         .engine
         .to_config()
         .unwrap();
-    config.native_stream_test_gate = Some(onnx_genai_engine::NativeStreamTestGate::new(
-        move |count, cancellation| {
+    config.set_native_stream_test_gate(Some(
+        onnx_genai_engine::test_support::NativeStreamTestGate::new(move |count, cancellation| {
             if count == 0 {
                 return;
             }
@@ -441,7 +444,7 @@ async fn assert_tcp_stream_disconnect(strategy: &str) {
                 .wait_timeout_while(state, Duration::from_secs(10), |state| !state.release)
                 .unwrap();
             state.expired = timeout.timed_out() && !state.release;
-        },
+        }),
     ));
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let address = listener.local_addr().unwrap();

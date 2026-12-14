@@ -131,8 +131,14 @@ pub struct RuntimeConfig {
     pub webgpu_validation: bool,
     /// `ONNX_GENAI_WEBGPU_GRAPH_CAPTURE` (`bool`, default: false): enables WebGPU graph capture.
     pub webgpu_graph_capture: bool,
-    /// `ONNX_GENAI_CUDA_GRAPH` (`bool`, default: false): enables CUDA graph capture.
-    pub cuda_graph: bool,
+    /// `ONNX_GENAI_CUDA_GRAPH` (`Option<bool>`, default: `None`): tri-state
+    /// CUDA graph capture policy.
+    ///
+    /// - `None` (unset): let the engine auto-decide from structural safety.
+    /// - `Some(true)`: force CUDA graph capture on.
+    /// - `Some(false)`: explicit opt-out (e.g. `ONNX_GENAI_CUDA_GRAPH=0`),
+    ///   which is always honored.
+    pub cuda_graph: Option<bool>,
     /// `ONNX_GENAI_REQUIRE_CUDA` (`bool`, default: false): rejects a session when
     /// CUDA cannot claim every executable node instead of falling back to CPU.
     pub require_cuda: bool,
@@ -140,16 +146,10 @@ pub struct RuntimeConfig {
     /// requested execution-provider failure to retry the session on CPU. When
     /// unset, requested EP failures are surfaced as errors.
     pub ep_fallback: bool,
-    /// Whether `ONNX_GENAI_CUDA_GRAPH` was explicitly set in the environment.
-    ///
-    /// Lets callers distinguish "unset" (so they may auto-enable CUDA graph
-    /// capture for models that support it) from an explicit opt-out
-    /// (`ONNX_GENAI_CUDA_GRAPH=0`), which must always be honored.
-    pub cuda_graph_explicit: bool,
-    /// `ONNX_GENAI_DEVICE_KV` (`bool`, default: false): opts the experimental WebGPU
-    /// device-resident KV buffers in. CUDA device-resident KV is always on and does
-    /// not require this flag.
-    pub device_kv: bool,
+    /// `ONNX_GENAI_WEBGPU_DEVICE_KV` (alias: `ONNX_GENAI_DEVICE_KV`, `bool`,
+    /// default: false): opts the experimental WebGPU device-resident KV buffers
+    /// in. CUDA device-resident KV is always on and does not read this flag.
+    pub webgpu_device_kv: bool,
     /// `ONNX_GENAI_SHARED_KV_PRESENT_BINDING` (`bool`, default: false): opts unverified EPs into fixed-capacity present binding.
     pub shared_kv_present_binding: bool,
     /// `ONNX_GENAI_METAL_EP_LIB` (`PathBuf`, default: unset): points to the external Metal EP dynamic library.
@@ -312,11 +312,12 @@ impl RuntimeConfig {
             intra_op_threads,
             webgpu_validation: env_bool(&lookup, "ONNX_GENAI_WEBGPU_VALIDATION", false),
             webgpu_graph_capture: env_bool(&lookup, "ONNX_GENAI_WEBGPU_GRAPH_CAPTURE", false),
-            cuda_graph: env_bool(&lookup, "ONNX_GENAI_CUDA_GRAPH", false),
+            cuda_graph: env_opt_bool(&lookup, "ONNX_GENAI_CUDA_GRAPH"),
             require_cuda: env_bool(&lookup, "ONNX_GENAI_REQUIRE_CUDA", false),
             ep_fallback: env_bool(&lookup, "ONNX_GENAI_EP_FALLBACK", false),
-            cuda_graph_explicit: lookup("ONNX_GENAI_CUDA_GRAPH").is_some(),
-            device_kv: env_bool(&lookup, "ONNX_GENAI_DEVICE_KV", false),
+            webgpu_device_kv: env_opt_bool(&lookup, "ONNX_GENAI_WEBGPU_DEVICE_KV")
+                .or_else(|| env_opt_bool(&lookup, "ONNX_GENAI_DEVICE_KV"))
+                .unwrap_or(false),
             shared_kv_present_binding: env_bool(
                 &lookup,
                 "ONNX_GENAI_SHARED_KV_PRESENT_BINDING",
@@ -598,6 +599,20 @@ where
         .unwrap_or(default)
 }
 
+fn env_opt_bool<F>(lookup: &F, name: &str) -> Option<bool>
+where
+    F: Fn(&str) -> Option<OsString>,
+{
+    lookup(name).map(|value| {
+        value.into_string().ok().is_some_and(|text| {
+            matches!(
+                text.trim().to_ascii_lowercase().as_str(),
+                "1" | "true" | "yes" | "on"
+            )
+        })
+    })
+}
+
 fn env_i64<F>(lookup: &F, name: &str, default: i64) -> i64
 where
     F: Fn(&str) -> Option<OsString>,
@@ -782,10 +797,9 @@ mod tests {
         assert_eq!(actual.intra_op_threads, IntraOpThreads::Unset);
         assert!(!actual.webgpu_validation);
         assert!(!actual.webgpu_graph_capture);
-        assert!(!actual.cuda_graph);
+        assert_eq!(actual.cuda_graph, None);
         assert!(!actual.ep_fallback);
-        assert!(!actual.cuda_graph_explicit);
-        assert!(!actual.device_kv);
+        assert!(!actual.webgpu_device_kv);
         assert!(!actual.shared_kv_present_binding);
         assert_eq!(actual.metal_ep_lib, None);
         assert_eq!(actual.qnn_ep_lib, None);
@@ -847,12 +861,21 @@ mod tests {
             ]);
             assert!(actual.webgpu_validation);
             assert!(actual.webgpu_graph_capture);
-            assert!(actual.cuda_graph);
+            assert_eq!(actual.cuda_graph, Some(true));
             assert!(actual.require_cuda);
             assert!(actual.ep_fallback);
-            assert!(actual.device_kv);
+            assert!(actual.webgpu_device_kv);
             assert!(actual.shared_kv_present_binding);
         }
+
+        assert!(config(&[("ONNX_GENAI_WEBGPU_DEVICE_KV", "1")]).webgpu_device_kv);
+        assert!(
+            !config(&[
+                ("ONNX_GENAI_WEBGPU_DEVICE_KV", "0"),
+                ("ONNX_GENAI_DEVICE_KV", "1"),
+            ])
+            .webgpu_device_kv
+        );
 
         let actual = config(&[
             ("ONNX_GENAI_WEBGPU_VALIDATION", "0"),
@@ -861,11 +884,10 @@ mod tests {
             ("ONNX_GENAI_EP_FALLBACK", "off"),
         ]);
         assert!(!actual.webgpu_validation);
-        assert!(!actual.device_kv);
-        assert!(!actual.cuda_graph);
+        assert!(!actual.webgpu_device_kv);
+        // Explicit "no" preserves explicit opt-out as `Some(false)`.
+        assert_eq!(actual.cuda_graph, Some(false));
         assert!(!actual.ep_fallback);
-        // Explicit "no" still counts as an explicit opt-out.
-        assert!(actual.cuda_graph_explicit);
     }
 
     #[test]

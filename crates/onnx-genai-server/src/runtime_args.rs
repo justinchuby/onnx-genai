@@ -386,7 +386,9 @@ impl CpuArgs {
     pub fn apply(&self) -> Result<(), String> {
         #[cfg(feature = "native-backend")]
         {
-            onnx_genai_engine::set_cpu_decode_thread_budget(self.cpu_cores.map(NonZeroUsize::get))?;
+            onnx_genai_engine::interop::set_cpu_decode_thread_budget(
+                self.cpu_cores.map(NonZeroUsize::get),
+            )?;
         }
         #[cfg(not(feature = "native-backend"))]
         {

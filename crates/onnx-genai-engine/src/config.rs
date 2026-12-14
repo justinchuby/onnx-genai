@@ -120,6 +120,7 @@ fn limit_error(input: impl Into<String>, reason: impl Into<String>) -> LimitPars
 }
 
 /// Error returned while decoding the resource-governor YAML surface.
+#[non_exhaustive]
 #[derive(Debug, thiserror::Error)]
 pub enum EngineConfigError {
     #[error("failed to parse engine YAML resource limits: {0}; check serving.memory.limits syntax")]
@@ -981,6 +982,7 @@ impl Default for NgramSimpleConfig {
 }
 
 /// Built-in speculative candidate source.
+#[non_exhaustive]
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub enum SpeculativeMode {
     /// Disable speculative decoding.
@@ -1577,6 +1579,26 @@ impl std::fmt::Debug for WorkflowProviderTestObserver {
     }
 }
 
+/// Opaque container for feature-gated test instrumentation hooks on [`EngineConfig`].
+///
+/// Inner fields are crate-private; tests configure hooks via the `#[doc(hidden)]`
+/// methods on [`EngineConfig`] (`set_workflow_selection_test_gate`,
+/// `set_workflow_provider_test_observer`, `set_native_stream_test_gate`).
+#[cfg(any(
+    feature = "workflow-test-support",
+    all(feature = "native-backend", any(test, feature = "test-output-staging"))
+))]
+#[derive(Debug, Clone, Default)]
+#[doc(hidden)]
+pub struct EngineTestHooks {
+    #[cfg(feature = "workflow-test-support")]
+    pub(crate) workflow_selection_test_gate: Option<WorkflowSelectionTestGate>,
+    #[cfg(feature = "workflow-test-support")]
+    pub(crate) workflow_provider_test_observer: Option<WorkflowProviderTestObserver>,
+    #[cfg(all(feature = "native-backend", any(test, feature = "test-output-staging")))]
+    pub(crate) native_stream_test_gate: Option<NativeStreamTestGate>,
+}
+
 /// Engine configuration.
 #[derive(Debug, Clone)]
 pub struct EngineConfig {
@@ -1595,15 +1617,12 @@ pub struct EngineConfig {
     /// Register and load startup files while initially selecting only base weights.
     pub startup_lora_init_without_apply: bool,
 
-    #[cfg(feature = "workflow-test-support")]
+    #[cfg(any(
+        feature = "workflow-test-support",
+        all(feature = "native-backend", any(test, feature = "test-output-staging"))
+    ))]
     #[doc(hidden)]
-    pub workflow_selection_test_gate: Option<WorkflowSelectionTestGate>,
-    #[cfg(feature = "workflow-test-support")]
-    #[doc(hidden)]
-    pub workflow_provider_test_observer: Option<WorkflowProviderTestObserver>,
-    #[cfg(all(feature = "native-backend", any(test, feature = "test-output-staging")))]
-    #[doc(hidden)]
-    pub native_stream_test_gate: Option<NativeStreamTestGate>,
+    pub __test_hooks: EngineTestHooks,
 
     /// Native is the production default; ORT and Auto are explicit reference
     /// modes for tests and comparisons.
@@ -1701,6 +1720,113 @@ pub struct EngineConfig {
     pub native_max_sessions: usize,
 }
 
+/// Typed backend and native-execution selection for [`EngineConfig::with_backend_config`].
+///
+/// Groups the decoder backend choice with the native-only device/batch/precision
+/// settings that apply exclusively to [`EngineDecodeBackend::Native`], so callers
+/// cannot accidentally pair ORT with native-only knobs.
+#[non_exhaustive]
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum BackendConfig {
+    /// Automatic backend selection (`ONNX_GENAI_BACKEND` may override).
+    Auto,
+    /// Explicit ONNX Runtime reference backend.
+    Ort,
+    /// Native execution backend with its applicable device, batch, and precision settings.
+    #[cfg(feature = "native-backend")]
+    Native {
+        device: Option<crate::NativeDecodeDevice>,
+        decode_batch: Option<usize>,
+        decode_precision: onnx_runtime_session::DecodePrecision,
+    },
+}
+
+impl EngineConfig {
+    /// Apply a typed [`BackendConfig`], clearing native-only settings when
+    /// selecting non-native backends.
+    #[must_use]
+    pub fn with_backend_config(mut self, backend: BackendConfig) -> Self {
+        match backend {
+            BackendConfig::Auto | BackendConfig::Ort => {
+                self.decode_backend = match backend {
+                    BackendConfig::Auto => EngineDecodeBackend::Auto,
+                    BackendConfig::Ort => EngineDecodeBackend::Ort,
+                    #[cfg(feature = "native-backend")]
+                    BackendConfig::Native { .. } => unreachable!(),
+                };
+                self.native_device = None;
+                self.native_decode_batch = None;
+                #[cfg(feature = "native-backend")]
+                {
+                    self.native_shared_kv_axes = None;
+                    self.native_shared_kv_profile_cache = None;
+                    self.decode_precision = onnx_runtime_session::DecodePrecision::Model;
+                }
+            }
+            #[cfg(feature = "native-backend")]
+            BackendConfig::Native {
+                device,
+                decode_batch,
+                decode_precision,
+            } => {
+                self.decode_backend = EngineDecodeBackend::Native;
+                self.native_device = device;
+                self.native_decode_batch = decode_batch;
+                self.decode_precision = decode_precision;
+            }
+        }
+        self
+    }
+
+    #[cfg(feature = "workflow-test-support")]
+    #[doc(hidden)]
+    pub fn set_workflow_selection_test_gate(&mut self, gate: Option<WorkflowSelectionTestGate>) {
+        self.__test_hooks.workflow_selection_test_gate = gate;
+    }
+
+    #[cfg(feature = "workflow-test-support")]
+    #[doc(hidden)]
+    pub fn with_workflow_selection_test_gate(
+        mut self,
+        gate: Option<WorkflowSelectionTestGate>,
+    ) -> Self {
+        self.__test_hooks.workflow_selection_test_gate = gate;
+        self
+    }
+
+    #[cfg(feature = "workflow-test-support")]
+    #[doc(hidden)]
+    pub fn set_workflow_provider_test_observer(
+        &mut self,
+        observer: Option<WorkflowProviderTestObserver>,
+    ) {
+        self.__test_hooks.workflow_provider_test_observer = observer;
+    }
+
+    #[cfg(feature = "workflow-test-support")]
+    #[doc(hidden)]
+    pub fn with_workflow_provider_test_observer(
+        mut self,
+        observer: Option<WorkflowProviderTestObserver>,
+    ) -> Self {
+        self.__test_hooks.workflow_provider_test_observer = observer;
+        self
+    }
+
+    #[cfg(all(feature = "native-backend", any(test, feature = "test-output-staging")))]
+    #[doc(hidden)]
+    pub fn set_native_stream_test_gate(&mut self, gate: Option<NativeStreamTestGate>) {
+        self.__test_hooks.native_stream_test_gate = gate;
+    }
+
+    #[cfg(all(feature = "native-backend", any(test, feature = "test-output-staging")))]
+    #[doc(hidden)]
+    pub fn with_native_stream_test_gate(mut self, gate: Option<NativeStreamTestGate>) -> Self {
+        self.__test_hooks.native_stream_test_gate = gate;
+        self
+    }
+}
+
 impl Default for EngineConfig {
     fn default() -> Self {
         Self {
@@ -1710,12 +1836,11 @@ impl Default for EngineConfig {
             mmproj: None,
             startup_lora: Vec::new(),
             startup_lora_init_without_apply: false,
-            #[cfg(feature = "workflow-test-support")]
-            workflow_selection_test_gate: None,
-            #[cfg(feature = "workflow-test-support")]
-            workflow_provider_test_observer: None,
-            #[cfg(all(feature = "native-backend", any(test, feature = "test-output-staging")))]
-            native_stream_test_gate: None,
+            #[cfg(any(
+                feature = "workflow-test-support",
+                all(feature = "native-backend", any(test, feature = "test-output-staging"))
+            ))]
+            __test_hooks: EngineTestHooks::default(),
             decode_backend: EngineDecodeBackend::Native,
             package_variant: None,
             native_device: None,
@@ -2121,6 +2246,45 @@ pub enum SessionPromptMode {
     Full,
 }
 
+/// Resource and admission ceilings for contextual/regex decoder stages.
+///
+/// Kept separate from request-level generation intent (`max_new_tokens`,
+/// sampling parameters) on [`GenerateOptions`]. When supplied, these limits
+/// take precedence over the default response-derived workspace policy.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct DecoderAdmissionPolicy {
+    /// Optional capacity for a contextual decoder's individual retained or
+    /// materialized stage, independent of the final response/constraint bound.
+    /// `None` uses the eight-times-response workspace policy. Refusal is an
+    /// unknown resource error, never a rejected grammar language branch.
+    pub max_decoder_workspace_bytes: Option<usize>,
+    /// Coarse compiled-size guard for each model regex program. `None` uses
+    /// 32 MiB; shared programs are not billed again for each request/view.
+    pub max_decoder_program_bytes: Option<usize>,
+    /// Native regex fuel per dangerous decoder/matcher operation. `None` keeps
+    /// 256 Mi units. This is not a whole-request CPU/fuel allowance; ordinary
+    /// tokens and unrelated parser/template work are not converted into it.
+    pub max_decoder_work_units: Option<u64>,
+}
+
+impl DecoderAdmissionPolicy {
+    pub(crate) fn validate(&self) -> anyhow::Result<()> {
+        anyhow::ensure!(
+            self.max_decoder_program_bytes != Some(0),
+            "max_decoder_program_bytes must be positive when supplied; provide an independent immutable-program policy or leave its 32 MiB default"
+        );
+        anyhow::ensure!(
+            self.max_decoder_work_units != Some(0),
+            "max_decoder_work_units must be positive when supplied; increase the local regex operation limit or leave the default"
+        );
+        anyhow::ensure!(
+            self.max_decoder_workspace_bytes != Some(0),
+            "max_decoder_workspace_bytes must be positive when supplied; provide a funded decoder workspace capacity or leave the default policy"
+        );
+        Ok(())
+    }
+}
+
 /// User-controllable decoding options for Phase 1 generation.
 #[derive(Debug, Clone)]
 pub struct GenerateOptions {
@@ -2137,22 +2301,14 @@ pub struct GenerateOptions {
     /// startup adapter defaults, or selects the base model when no files were registered.
     /// An explicit empty row selects the base model for this request.
     pub adapter_selection: Option<crate::pipeline::AdapterSelection>,
-    /// Maximum tokens to produce after the prompt.
+    /// Maximum tokens to produce after the prompt (must be > 0; prefer
+    /// [`Self::with_max_new_tokens`] or [`Self::try_with_max_new_tokens`]).
     pub max_new_tokens: usize,
     /// Maximum retained raw and logical content bytes during constrained decoding.
     pub max_constraint_bytes: usize,
-    /// Optional capacity for a contextual decoder's individual retained or
-    /// materialized stage, independent of the final response/constraint bound.
-    /// None uses the existing eight-times-response workspace policy. Refusal
-    /// is an unknown resource error, never a rejected grammar language branch.
-    pub max_decoder_workspace_bytes: Option<usize>,
-    /// Coarse compiled-size guard for each model regex program. None uses
-    /// 32 MiB; shared programs are not billed again for each request/view.
-    pub max_decoder_program_bytes: Option<usize>,
-    /// Native regex fuel per dangerous decoder/matcher operation. None keeps
-    /// 256 Mi units. This is not a whole-request CPU/fuel allowance; ordinary
-    /// tokens and unrelated parser/template work are not converted into it.
-    pub max_decoder_work_units: Option<u64>,
+    /// Decoder resource and admission ceilings, applied independently of
+    /// request generation intent.
+    pub admission: DecoderAdmissionPolicy,
     /// Declared response framing shared by grammar constraints and tool observation.
     pub response_projection: Option<crate::response_template::ResponseProjection>,
     /// Temperature at its sampling stage. Zero creates a point mass there.
@@ -2256,9 +2412,7 @@ impl Default for GenerateOptions {
             adapter_selection: None,
             max_new_tokens: 128,
             max_constraint_bytes: 4 * 1024 * 1024,
-            max_decoder_workspace_bytes: None,
-            max_decoder_program_bytes: None,
-            max_decoder_work_units: None,
+            admission: DecoderAdmissionPolicy::default(),
             response_projection: None,
             temperature: 1.0,
             dynamic_temperature: None,
@@ -2737,6 +2891,7 @@ pub enum GrammarSpelling {
 
 /// Built-in constrained decoding grammars. Prefix fields apply to raw text;
 /// leave them empty when response_projection owns the declared assistant prefill.
+#[non_exhaustive]
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum GenerateConstraint {
     /// A Lark envelope referencing independent `@parameter_N` JSON roots.
@@ -2852,6 +3007,21 @@ impl GenerateOptions {
         }
         Ok(())
     }
+    /// Set a guaranteed-positive `max_new_tokens` budget.
+    #[must_use]
+    pub fn with_max_new_tokens(mut self, tokens: std::num::NonZeroUsize) -> Self {
+        self.max_new_tokens = tokens.get();
+        self
+    }
+
+    /// Validate and set `max_new_tokens`, rejecting zero immediately.
+    pub fn try_with_max_new_tokens(mut self, tokens: usize) -> anyhow::Result<Self> {
+        let nonzero = std::num::NonZeroUsize::new(tokens)
+            .ok_or_else(|| anyhow::anyhow!("max_new_tokens must be greater than zero"))?;
+        self.max_new_tokens = nonzero.get();
+        Ok(self)
+    }
+
     pub(crate) fn validate(&self) -> anyhow::Result<()> {
         if self.max_new_tokens == 0 {
             anyhow::bail!("max_new_tokens must be greater than zero");
@@ -2860,18 +3030,7 @@ impl GenerateOptions {
             self.max_constraint_bytes > 0,
             "max_constraint_bytes must be greater than zero; configure a positive constraint text byte budget"
         );
-        anyhow::ensure!(
-            self.max_decoder_program_bytes != Some(0),
-            "max_decoder_program_bytes must be positive when supplied; provide an independent immutable-program policy or leave its 32 MiB default"
-        );
-        anyhow::ensure!(
-            self.max_decoder_work_units != Some(0),
-            "max_decoder_work_units must be positive when supplied; increase the local regex operation limit or leave the default"
-        );
-        anyhow::ensure!(
-            self.max_decoder_workspace_bytes != Some(0),
-            "max_decoder_workspace_bytes must be positive when supplied; provide a funded decoder workspace capacity or leave the default policy"
-        );
+        self.admission.validate()?;
         anyhow::ensure!(
             !matches!(
                 self.constraint,
@@ -3306,6 +3465,7 @@ pub struct PrioritizedGenerateResult {
 }
 
 /// Why generation stopped.
+#[non_exhaustive]
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum FinishReason {
     /// A generated line failed its requested minimum indentation.
@@ -3955,5 +4115,37 @@ mod context_limit_tests {
         let options = GenerateOptions::default();
         assert_eq!(options.effective_context_limit(None, Some(16)), Some(16));
         assert_eq!(options.effective_context_limit(None, None), None);
+    }
+
+    #[test]
+    fn backend_config_and_max_new_tokens_validation() {
+        let mut config = super::EngineConfig {
+            native_device: Some(crate::NativeDecodeDevice::Cpu),
+            native_decode_batch: Some(4),
+            ..Default::default()
+        };
+        #[cfg(feature = "native-backend")]
+        {
+            config.native_shared_kv_axes = Some(vec![(
+                "past_key".to_owned(),
+                2,
+                crate::NativeDecodeExtent::Query,
+            )]);
+        }
+        config = config.with_backend_config(super::BackendConfig::Ort);
+        assert_eq!(config.decode_backend, super::EngineDecodeBackend::Ort);
+        assert_eq!(config.native_device, None);
+        assert_eq!(config.native_decode_batch, None);
+        #[cfg(feature = "native-backend")]
+        assert!(config.native_shared_kv_axes.is_none());
+
+        let err = GenerateOptions::default()
+            .try_with_max_new_tokens(0)
+            .expect_err("zero max_new_tokens must be rejected");
+        assert!(err.to_string().contains("greater than zero"), "{err}");
+
+        let ok = GenerateOptions::default()
+            .with_max_new_tokens(std::num::NonZeroUsize::new(32).unwrap());
+        assert_eq!(ok.max_new_tokens, 32);
     }
 }

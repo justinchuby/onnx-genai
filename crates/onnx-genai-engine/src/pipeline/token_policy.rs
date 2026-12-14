@@ -674,7 +674,7 @@ pub(crate) struct PreparedTokenPolicy {
     first_preparation: Option<crate::PreparedProcessorChain>,
     output_text_budget: Option<super::generation::GenerationOutputTextBudget>,
     #[cfg(feature = "workflow-test-support")]
-    test_gate: Option<crate::WorkflowSelectionTestGate>,
+    test_gate: Option<crate::test_support::WorkflowSelectionTestGate>,
     finish: Option<FinishReason>,
     stop: Option<GenerationStopReason>,
     control: Option<super::GenerationControl>,
@@ -1167,7 +1167,10 @@ pub(crate) struct PreparedWorkflowGeneration {
 }
 #[cfg(feature = "workflow-test-support")]
 impl PreparedWorkflowGeneration {
-    pub(crate) fn install_test_gate(&mut self, gate: Option<crate::WorkflowSelectionTestGate>) {
+    pub(crate) fn install_test_gate(
+        &mut self,
+        gate: Option<crate::test_support::WorkflowSelectionTestGate>,
+    ) {
         let policy = match &mut self.selection {
             PreparedWorkflowSelection::Interpreted(prepared) => &mut prepared.policy,
             PreparedWorkflowSelection::CandidateTree { policy, .. }

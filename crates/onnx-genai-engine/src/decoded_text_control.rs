@@ -252,11 +252,15 @@ impl TextResources {
     pub(crate) fn options(self) -> crate::GenerateOptions {
         crate::GenerateOptions {
             max_constraint_bytes: self.output_bytes.get(),
-            max_decoder_workspace_bytes: self
-                .decoder_workspace_bytes
-                .map(std::num::NonZeroUsize::get),
-            max_decoder_program_bytes: self.decoder_program_bytes.map(std::num::NonZeroUsize::get),
-            max_decoder_work_units: self.decoder_work_units.map(std::num::NonZeroU64::get),
+            admission: crate::DecoderAdmissionPolicy {
+                max_decoder_workspace_bytes: self
+                    .decoder_workspace_bytes
+                    .map(std::num::NonZeroUsize::get),
+                max_decoder_program_bytes: self
+                    .decoder_program_bytes
+                    .map(std::num::NonZeroUsize::get),
+                max_decoder_work_units: self.decoder_work_units.map(std::num::NonZeroU64::get),
+            },
             ..Default::default()
         }
     }
@@ -270,9 +274,9 @@ impl crate::GenerateOptions {
         };
         Ok(TextResources {
             output_bytes: capacity(self.max_constraint_bytes, "max_constraint_bytes")?,
-            decoder_workspace_bytes: self.max_decoder_workspace_bytes.map(|value| capacity(value, "max_decoder_workspace_bytes")).transpose()?,
-            decoder_program_bytes: self.max_decoder_program_bytes.map(|value| capacity(value, "max_decoder_program_bytes")).transpose()?,
-            decoder_work_units: self.max_decoder_work_units.map(|value| std::num::NonZeroU64::new(value).context("max_decoder_work_units must be positive; configure a positive native regex-operation fuel limit")).transpose()?,
+            decoder_workspace_bytes: self.admission.max_decoder_workspace_bytes.map(|value| capacity(value, "max_decoder_workspace_bytes")).transpose()?,
+            decoder_program_bytes: self.admission.max_decoder_program_bytes.map(|value| capacity(value, "max_decoder_program_bytes")).transpose()?,
+            decoder_work_units: self.admission.max_decoder_work_units.map(|value| std::num::NonZeroU64::new(value).context("max_decoder_work_units must be positive; configure a positive native regex-operation fuel limit")).transpose()?,
         })
     }
 }
@@ -288,9 +292,11 @@ mod resource_tests {
         assert_eq!(defaults.work_units(), 256 * 1024 * 1024);
         let options = crate::GenerateOptions {
             max_constraint_bytes: 37,
-            max_decoder_workspace_bytes: Some(113),
-            max_decoder_program_bytes: Some(257),
-            max_decoder_work_units: Some(509),
+            admission: crate::DecoderAdmissionPolicy {
+                max_decoder_workspace_bytes: Some(113),
+                max_decoder_program_bytes: Some(257),
+                max_decoder_work_units: Some(509),
+            },
             ..Default::default()
         };
         let resources = options.text_resources()?;
@@ -301,16 +307,16 @@ mod resource_tests {
         let restored = resources.options();
         assert_eq!(restored.max_constraint_bytes, options.max_constraint_bytes);
         assert_eq!(
-            restored.max_decoder_workspace_bytes,
-            options.max_decoder_workspace_bytes
+            restored.admission.max_decoder_workspace_bytes,
+            options.admission.max_decoder_workspace_bytes
         );
         assert_eq!(
-            restored.max_decoder_program_bytes,
-            options.max_decoder_program_bytes
+            restored.admission.max_decoder_program_bytes,
+            options.admission.max_decoder_program_bytes
         );
         assert_eq!(
-            restored.max_decoder_work_units,
-            options.max_decoder_work_units
+            restored.admission.max_decoder_work_units,
+            options.admission.max_decoder_work_units
         );
         Ok(())
     }
@@ -327,21 +333,30 @@ mod resource_tests {
             (
                 "max_decoder_workspace_bytes",
                 crate::GenerateOptions {
-                    max_decoder_workspace_bytes: Some(0),
+                    admission: crate::DecoderAdmissionPolicy {
+                        max_decoder_workspace_bytes: Some(0),
+                        ..Default::default()
+                    },
                     ..Default::default()
                 },
             ),
             (
                 "max_decoder_program_bytes",
                 crate::GenerateOptions {
-                    max_decoder_program_bytes: Some(0),
+                    admission: crate::DecoderAdmissionPolicy {
+                        max_decoder_program_bytes: Some(0),
+                        ..Default::default()
+                    },
                     ..Default::default()
                 },
             ),
             (
                 "max_decoder_work_units",
                 crate::GenerateOptions {
-                    max_decoder_work_units: Some(0),
+                    admission: crate::DecoderAdmissionPolicy {
+                        max_decoder_work_units: Some(0),
+                        ..Default::default()
+                    },
                     ..Default::default()
                 },
             ),

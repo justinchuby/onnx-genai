@@ -600,7 +600,10 @@ mod cancel_wire {
 
 #[derive(Default)]
 struct AdapterCancellationGate {
-    entered: std::collections::BTreeMap<usize, onnx_genai_engine::NativeStreamTestCancellation>,
+    entered: std::collections::BTreeMap<
+        usize,
+        onnx_genai_engine::test_support::NativeStreamTestCancellation,
+    >,
     released: [bool; 2],
     expired: bool,
 }
@@ -630,8 +633,8 @@ async fn gated_owner_server(root: &Path) -> (Running, ReleaseAdapterGate) {
         native_device: Some(NativeDecodeDevice::Cpu),
         ..Default::default()
     };
-    engine.native_stream_test_gate = Some(onnx_genai_engine::NativeStreamTestGate::new(
-        move |count, cancellation| {
+    engine.set_native_stream_test_gate(Some(
+        onnx_genai_engine::test_support::NativeStreamTestGate::new(move |count, cancellation| {
             assert!(
                 count > 0,
                 "gate must follow an actual committed Native token"
@@ -659,7 +662,7 @@ async fn gated_owner_server(root: &Path) -> (Running, ReleaseAdapterGate) {
                 })
                 .unwrap();
             state.expired |= timeout.timed_out() && !state.released[owner];
-        },
+        }),
     ));
     let state = AppState::load_with_config(
         root,
@@ -2174,15 +2177,15 @@ async fn native_multiple_samples_snapshot_defaults_before_backpressured_stream_m
             engine_config: EngineConfig {
                 decode_backend: EngineDecodeBackend::Native,
                 native_device: Some(NativeDecodeDevice::Cpu),
-                native_stream_test_gate: Some(onnx_genai_engine::NativeStreamTestGate::new(
-                    move |count, _| {
-                        let mut total = observed.0.lock().unwrap();
-                        *total += count;
-                        observed.1.notify_all();
-                    },
-                )),
                 ..Default::default()
-            },
+            }
+            .with_native_stream_test_gate(Some(
+                onnx_genai_engine::test_support::NativeStreamTestGate::new(move |count, _| {
+                    let mut total = observed.0.lock().unwrap();
+                    *total += count;
+                    observed.1.notify_all();
+                }),
+            )),
             ..Default::default()
         },
     )

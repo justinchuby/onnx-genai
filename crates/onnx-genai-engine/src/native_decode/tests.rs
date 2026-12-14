@@ -3512,6 +3512,43 @@ fn native_decode_verify_then_rewind_matches_fresh_decode() {
 }
 
 #[test]
+fn native_decode_verify_chunked_preserves_all_draft_rows() {
+    let prompt = [1, 2, 3];
+    let draft = [4, 5, 6, 7, 8];
+
+    let mut unchunked = NativeDecodeSession::from_session_with_cuda_kv_max_len_and_io(
+        tiny_decoder(false),
+        None,
+        Some(&tiny_decoder_io()),
+    )
+    .expect("load unchunked decoder");
+    unchunked.decode(&prompt, 0).expect("prefill");
+    let expected = unchunked
+        .decode_verify(&draft, prompt.len())
+        .expect("unchunked verify");
+
+    let mut chunked = NativeDecodeSession::from_session_with_cuda_kv_max_len_and_io(
+        tiny_decoder(false),
+        None,
+        Some(&tiny_decoder_io()),
+    )
+    .expect("load chunked decoder");
+    chunked.set_prefill_chunk_size(Some(2));
+    chunked.decode(&prompt, 0).expect("chunked prefill");
+    let actual = chunked
+        .decode_verify(&draft, prompt.len())
+        .expect("chunked verify");
+
+    assert_eq!(actual.len(), draft.len());
+    assert_eq!(chunked.current_len(), prompt.len() + draft.len());
+    for (i, (got, want)) in actual.iter().zip(expected.iter()).enumerate() {
+        let got_bits: Vec<u32> = got.iter().map(|v| v.to_bits()).collect();
+        let want_bits: Vec<u32> = want.iter().map(|v| v.to_bits()).collect();
+        assert_eq!(got_bits, want_bits, "chunked verify row {i} mismatch");
+    }
+}
+
+#[test]
 fn native_decode_verify_requires_matching_past_and_nonempty_draft() {
     let mut session = NativeDecodeSession::from_session_with_cuda_kv_max_len_and_io(
         tiny_decoder(false),

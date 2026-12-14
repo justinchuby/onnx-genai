@@ -41,10 +41,10 @@ fn router() -> (
         native_device: Some(onnx_genai_engine::NativeDecodeDevice::Cpu),
         ..Default::default()
     };
-    engine_config.native_stream_test_gate = Some(onnx_genai_engine::NativeStreamTestGate::new(
-        move |count, _| {
+    engine_config.set_native_stream_test_gate(Some(
+        onnx_genai_engine::test_support::NativeStreamTestGate::new(move |count, _| {
             seen.fetch_add(count, Ordering::SeqCst);
-        },
+        }),
     ));
     let state = AppState::load_with_config(
         root.path(),
@@ -332,7 +332,7 @@ async fn tcp_disconnect_cancels_active_sample_and_never_starts_remaining_sample(
     .unwrap();
     let gate = Arc::new((
         Mutex::new((
-            None::<onnx_genai_engine::NativeStreamTestCancellation>,
+            None::<onnx_genai_engine::test_support::NativeStreamTestCancellation>,
             false,
         )),
         Condvar::new(),
@@ -348,8 +348,8 @@ async fn tcp_disconnect_cancels_active_sample_and_never_starts_remaining_sample(
         native_device: Some(onnx_genai_engine::NativeDecodeDevice::Cpu),
         ..Default::default()
     };
-    config.native_stream_test_gate = Some(onnx_genai_engine::NativeStreamTestGate::new(
-        move |count, cancel| {
+    config.set_native_stream_test_gate(Some(
+        onnx_genai_engine::test_support::NativeStreamTestGate::new(move |count, cancel| {
             callback_commits.fetch_add(count, Ordering::SeqCst);
             if callback_first.swap(false, Ordering::SeqCst) {
                 let (lock, wake) = &*callback_gate;
@@ -365,7 +365,7 @@ async fn tcp_disconnect_cancels_active_sample_and_never_starts_remaining_sample(
                 );
                 drop(state);
             }
-        },
+        }),
     ));
     let state = AppState::load_with_config(
         root.path(),
@@ -598,8 +598,8 @@ async fn tcp_disconnect_while_sample_queued_behind_another_owner_never_executes_
         entered.clone(),
         release.clone(),
     );
-    config.native_stream_test_gate = Some(onnx_genai_engine::NativeStreamTestGate::new(
-        move |count, _| {
+    config.set_native_stream_test_gate(Some(
+        onnx_genai_engine::test_support::NativeStreamTestGate::new(move |count, _| {
             seen.fetch_add(count, Ordering::SeqCst);
             if once.swap(false, Ordering::SeqCst) {
                 started.notify_one();
@@ -616,7 +616,7 @@ async fn tcp_disconnect_while_sample_queued_behind_another_owner_never_executes_
                     "release occupying request only after queued-disconnect witness"
                 );
             }
-        },
+        }),
     ));
     let state = AppState::load_with_config(
         root.path(),

@@ -3005,9 +3005,9 @@ mod tests {
                     EngineConfig {
                         decode_backend: EngineDecodeBackend::Native,
                         native_device: Some(NativeDecodeDevice::Cpu),
-                        native_stream_test_gate: Some(test_gate),
                         ..Default::default()
-                    },
+                    }
+                    .with_native_stream_test_gate(Some(test_gate)),
                 )?;
                 let mut sink = TestPcmSink(sender);
                 let mut info = None;

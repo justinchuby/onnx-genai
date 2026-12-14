@@ -1749,7 +1749,11 @@ fn bare_gguf_prepared_metadata_declares_real_graph_without_fake_file_weights() {
         Engine::prepare_model_source(&path, &config(), None, ModelLoadControl::uncancelled())
             .unwrap();
     let metadata = prepared.inference_metadata().unwrap();
-    assert_eq!(metadata.schema_version.as_deref(), Some("v1.26"));
+    let expected_schema = onnx_genai_metadata::SUPPORTED_SCHEMA_VERSION.to_string();
+    assert_eq!(
+        metadata.schema_version.as_deref(),
+        Some(expected_schema.as_str())
+    );
     let workflow = &metadata.pipeline.as_ref().unwrap().workflow;
     assert_eq!(
         workflow.components[onnx_genai_metadata::decoder_workflow::DECODER_COMPONENT]

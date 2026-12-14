@@ -208,7 +208,7 @@ mod incremental_pcm_fixture {
 fn incremental_pcm_router(
     late_nonfinite: bool,
     empty_first: bool,
-    gate: Option<onnx_genai_engine::NativeStreamTestGate>,
+    gate: Option<onnx_genai_engine::test_support::NativeStreamTestGate>,
 ) -> (tempfile::TempDir, axum::Router, AppState) {
     let root = tempfile::tempdir().unwrap();
     let fixtures = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../tests/fixtures");
@@ -245,9 +245,9 @@ fn incremental_pcm_router(
         engine_config: EngineConfig {
             decode_backend: EngineDecodeBackend::Native,
             native_device: Some(onnx_genai_engine::NativeDecodeDevice::Cpu),
-            native_stream_test_gate: gate,
             ..Default::default()
-        },
+        }
+        .with_native_stream_test_gate(gate),
         ..Default::default()
     };
     let state = AppState::load_with_config(root.path(), Some("pcm".into()), config).unwrap();
@@ -282,7 +282,7 @@ async fn speech_native_committed_pcm_first_batch_precedes_second_quantum_and_raw
     let release = Release(held.clone());
     let (first_tx, first_rx) = tokio::sync::oneshot::channel();
     let signal = Arc::new(Mutex::new(Some(first_tx)));
-    let gate = onnx_genai_engine::NativeStreamTestGate::new(move |_, _| {
+    let gate = onnx_genai_engine::test_support::NativeStreamTestGate::new(move |_, _| {
         if let Some(signal) = signal.lock().unwrap().take() {
             let _ = signal.send(());
             let (lock, cv) = &*held;
@@ -467,7 +467,7 @@ async fn speech_native_committed_pcm_tcp_disconnect_cancels_queued_and_inflight_
     let observed = commits.clone();
     let held = Arc::new((Mutex::new(false), Condvar::new()));
     let release = Release(held.clone());
-    let gate = onnx_genai_engine::NativeStreamTestGate::new(move |_, _| {
+    let gate = onnx_genai_engine::test_support::NativeStreamTestGate::new(move |_, _| {
         if observed.fetch_add(1, Ordering::SeqCst) == 0 {
             let (lock, cv) = &*held;
             let (guard, timeout) = cv
@@ -710,7 +710,7 @@ async fn speech_native_committed_pcm_empty_first_waits_for_audio_or_typed_prehea
         let release = Release(held.clone());
         let (signal, observed) = tokio::sync::oneshot::channel();
         let signal = Arc::new(Mutex::new(Some(signal)));
-        let gate = onnx_genai_engine::NativeStreamTestGate::new(move |_, _| {
+        let gate = onnx_genai_engine::test_support::NativeStreamTestGate::new(move |_, _| {
             if let Some(signal) = signal.lock().unwrap().take() {
                 let _ = signal.send(());
                 let (lock, cv) = &*held;
@@ -796,7 +796,7 @@ async fn speech_native_committed_pcm_shutdown_drains_admitted_and_refuses_queued
     let release = Release(held.clone());
     let commits = Arc::new(AtomicUsize::new(0));
     let observed = commits.clone();
-    let gate = onnx_genai_engine::NativeStreamTestGate::new(move |_, _| {
+    let gate = onnx_genai_engine::test_support::NativeStreamTestGate::new(move |_, _| {
         if observed.fetch_add(1, Ordering::SeqCst) == 0 {
             let (lock, cv) = &*held;
             let (guard, timed) = cv
@@ -1041,7 +1041,7 @@ async fn speech_native_interpreted_owner_refuses_pcm_stream_before_queue_while_b
     let release = Release(held.clone());
     let (actual_provider, observed_provider) = tokio::sync::oneshot::channel();
     let actual_provider = Arc::new(Mutex::new(Some(actual_provider)));
-    let gate = onnx_genai_engine::WorkflowSelectionTestGate::new(move |_, _| {
+    let gate = onnx_genai_engine::test_support::WorkflowSelectionTestGate::new(move |_, _| {
         if let Some(signal) = actual_provider.lock().unwrap().take() {
             let _ = signal.send(());
             let (lock, cv) = &*held;
@@ -1064,9 +1064,9 @@ async fn speech_native_interpreted_owner_refuses_pcm_stream_before_queue_while_b
             engine_config: EngineConfig {
                 decode_backend: EngineDecodeBackend::Native,
                 native_device: Some(onnx_genai_engine::NativeDecodeDevice::Cpu),
-                workflow_selection_test_gate: Some(gate),
                 ..Default::default()
-            },
+            }
+            .with_workflow_selection_test_gate(Some(gate)),
             ..Default::default()
         },
     )

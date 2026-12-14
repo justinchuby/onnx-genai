@@ -1,3 +1,5 @@
+#![cfg_attr(not(feature = "bench-native"), allow(dead_code, unused_imports))]
+
 use std::{
     cmp::Ordering,
     env, fmt, fs,

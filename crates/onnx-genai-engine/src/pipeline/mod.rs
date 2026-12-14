@@ -1518,7 +1518,8 @@ impl WorkflowRuntime {
         plan.audio_decode_limits = config.audio_decode_limits;
         #[cfg(feature = "workflow-test-support")]
         {
-            plan.provider_test_observer = config.workflow_provider_test_observer.clone();
+            plan.provider_test_observer =
+                config.__test_hooks.workflow_provider_test_observer.clone();
         }
         Ok(runtime)
     }
@@ -2142,7 +2143,7 @@ impl WorkflowRuntime {
             plan: Arc::new(runtime_state::WorkflowPlan {
                 package_root: directory.root.clone(),
                 #[cfg(feature = "workflow-test-support")]
-                provider_test_observer: config.workflow_provider_test_observer.clone(),
+                provider_test_observer: config.__test_hooks.workflow_provider_test_observer.clone(),
                 workflow,
                 compiled_workflow,
                 row_wise_outputs,

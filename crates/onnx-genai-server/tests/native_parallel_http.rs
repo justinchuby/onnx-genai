@@ -78,7 +78,7 @@ struct Gate {
         usize,
         (
             std::thread::ThreadId,
-            onnx_genai_engine::NativeStreamTestCancellation,
+            onnx_genai_engine::test_support::NativeStreamTestCancellation,
         ),
     >,
     released: [bool; 2],
@@ -110,8 +110,8 @@ async fn run_owner_overlap(quantized: bool) {
         native_device: Some(onnx_genai_engine::NativeDecodeDevice::Cpu),
         ..Default::default()
     };
-    engine_config.native_stream_test_gate = Some(onnx_genai_engine::NativeStreamTestGate::new(
-        move |count, cancellation| {
+    engine_config.set_native_stream_test_gate(Some(
+        onnx_genai_engine::test_support::NativeStreamTestGate::new(move |count, cancellation| {
             assert!(
                 count > 0,
                 "the gate is after an actual committed Native forward"
@@ -139,7 +139,7 @@ async fn run_owner_overlap(quantized: bool) {
                 })
                 .unwrap();
             state.expired |= timeout.timed_out() && !state.released[worker];
-        },
+        }),
     ));
     let state = AppState::load_with_config(
         root.path(),

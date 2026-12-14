@@ -449,7 +449,7 @@ fn compile_constraint(
                     decoder.clone(),
                     options.max_new_tokens,
                 )
-                .with_search_workspace(options.max_decoder_workspace_bytes)?
+                .with_search_workspace(options.admission.max_decoder_workspace_bytes)?
                 .with_sampling_vocabulary(vocabulary)?,
             )?)
         }
@@ -471,7 +471,7 @@ fn compile_constraint(
                     decoder.clone(),
                     options.max_new_tokens,
                 )
-                .with_search_workspace(options.max_decoder_workspace_bytes)?
+                .with_search_workspace(options.admission.max_decoder_workspace_bytes)?
                 .with_sampling_vocabulary(vocabulary)?,
             )?)
         }
@@ -487,7 +487,7 @@ fn compile_constraint(
                     decoder.clone(),
                     options.max_new_tokens,
                 )
-                .with_search_workspace(options.max_decoder_workspace_bytes)?
+                .with_search_workspace(options.admission.max_decoder_workspace_bytes)?
                 .with_sampling_vocabulary(vocabulary)?,
             )?,
         ),
@@ -506,7 +506,7 @@ fn compile_constraint(
                 decoder.clone(),
                 options.max_new_tokens,
             )
-            .with_search_workspace(options.max_decoder_workspace_bytes)?
+            .with_search_workspace(options.admission.max_decoder_workspace_bytes)?
             .with_sampling_vocabulary(vocabulary)?,
         )?),
         GenerateConstraint::LarkCatalog {
@@ -530,7 +530,7 @@ fn compile_constraint(
                         decoder.clone(),
                         options.max_new_tokens,
                     )
-                    .with_search_workspace(options.max_decoder_workspace_bytes)?
+                    .with_search_workspace(options.admission.max_decoder_workspace_bytes)?
                     .with_sampling_vocabulary(vocabulary)?,
                 )?,
             )
@@ -550,7 +550,7 @@ fn compile_constraint(
                 decoder.clone(),
                 options.max_new_tokens,
             )
-            .with_search_workspace(options.max_decoder_workspace_bytes)?
+            .with_search_workspace(options.admission.max_decoder_workspace_bytes)?
             .with_sampling_vocabulary(vocabulary)?,
         ) {
             Ok(constraint) => Box::new(constraint),

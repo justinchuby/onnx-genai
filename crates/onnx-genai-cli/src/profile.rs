@@ -468,8 +468,8 @@ pub(crate) struct PageActivity {
 impl PageActivity {
     /// Difference between two samples, so the report covers only this run.
     pub(crate) fn since(
-        before: onnx_genai::kv::PageStats,
-        after: onnx_genai::kv::PageStats,
+        before: onnx_genai::advanced::kv::PageStats,
+        after: onnx_genai::advanced::kv::PageStats,
     ) -> Self {
         Self {
             allocations: after.allocations.saturating_sub(before.allocations),
@@ -559,7 +559,7 @@ pub(crate) struct MemoryUsage {
     pub(crate) weight_placement: Option<WeightPlacementMemory>,
     /// Authoritative load-time memory strategy, including inference and
     /// override provenance.
-    pub(crate) memory_strategy_plan: Option<onnx_genai::engine::MemoryStrategyPlan>,
+    pub(crate) memory_strategy_plan: Option<onnx_genai::advanced::engine::MemoryStrategyPlan>,
     /// What the virtual-memory arena did to physical memory, when this build
     /// can have one. See [`VmmArena`].
     pub(crate) vmm_arena: Option<VmmArena>,
@@ -1051,7 +1051,7 @@ impl RunProfile {
         // The native executor's own phase profiler is a separate registry behind
         // a separate switch, so its rows are appended rather than interleaved:
         // presenting them as one table would imply they were measured together.
-        let executor_phases = onnx_genai::engine::executor_phase_stats();
+        let executor_phases = onnx_genai::advanced::engine::executor_phase_stats();
         if !executor_phases.is_empty() {
             let _ = writeln!(out, "\nnative executor phases:");
             let _ = writeln!(out, "{:<34} {:>12} {:>10}", "phase", "total_ms", "calls");
@@ -1095,7 +1095,7 @@ impl RunProfile {
             }
         }
 
-        let stages = onnx_genai::ort::profile::report(self.timings.tokens() as u64);
+        let stages = onnx_genai::advanced::ort::profile::report(self.timings.tokens() as u64);
         if stages.lines().count() > 2 {
             let _ = writeln!(out, "\nper-stage breakdown:");
             let _ = write!(out, "{stages}");
@@ -1476,14 +1476,14 @@ mod tests {
 
     #[test]
     fn page_activity_is_reported_as_a_delta_and_flags_pressure() {
-        let before = onnx_genai::kv::PageStats {
+        let before = onnx_genai::advanced::kv::PageStats {
             allocations: 100,
             frees: 90,
             hot_evictions: 0,
             prefix_evictions: 0,
             allocation_failures: 0,
         };
-        let after = onnx_genai::kv::PageStats {
+        let after = onnx_genai::advanced::kv::PageStats {
             allocations: 140,
             frees: 120,
             hot_evictions: 3,
@@ -1701,14 +1701,16 @@ mod tests {
     fn memory_strategy_and_provenance_are_visible_in_profile_text_and_json() {
         let mut profile = RunProfile::new("m".to_string());
         profile.timings = timings(10, &[10]);
-        let mut plan = onnx_genai::engine::MemoryStrategyPlan::unknown(128, None, "test strategy");
-        plan.strategy = onnx_genai::engine::MemoryStrategy::Compatibility;
-        plan.inferred_strategy = onnx_genai::engine::MemoryStrategy::DynamicWeightResidency;
+        let mut plan =
+            onnx_genai::advanced::engine::MemoryStrategyPlan::unknown(128, None, "test strategy");
+        plan.strategy = onnx_genai::advanced::engine::MemoryStrategy::Compatibility;
+        plan.inferred_strategy =
+            onnx_genai::advanced::engine::MemoryStrategy::DynamicWeightResidency;
         plan.decisions.push(
-            onnx_genai::engine::MemoryStrategyDecision::new(
+            onnx_genai::advanced::engine::MemoryStrategyDecision::new(
                 "strategy",
                 "Compatibility",
-                onnx_genai::engine::DecisionSource::CompatibilityDefault,
+                onnx_genai::advanced::engine::DecisionSource::CompatibilityDefault,
                 "automatic activation remains gated",
                 "no explicit budget",
             )

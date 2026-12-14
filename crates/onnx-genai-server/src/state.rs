@@ -541,6 +541,11 @@ pub struct ServerConfig {
     /// These endpoints load and unload models at runtime and should only be exposed
     /// on loopback-bound instances or behind an authenticated reverse proxy.
     pub enable_admin_endpoints: bool,
+    /// Explicitly enable the llama.cpp-compatible `/models/load` and
+    /// `/models/unload` endpoints independently of `/v1/admin/*`. Off by default
+    /// for programmatic embedders even when `model_cache_dir` is configured;
+    /// also enabled whenever [`Self::enable_admin_endpoints`] is `true`.
+    pub enable_model_management_endpoints: bool,
     /// Start declared adapters disabled instead of applying all at scale 1.
     pub lora_init_without_apply: bool,
     /// Operator directory enabling llama.cpp slot state actions.
@@ -629,6 +634,7 @@ impl Default for ServerConfig {
             max_batch: None,
             enable_debug_endpoints: false,
             enable_admin_endpoints: false,
+            enable_model_management_endpoints: false,
             lora_init_without_apply: false,
             slot_save_path: None,
             slot_save_max_file_bytes: std::num::NonZeroU64::new(4 * 1024 * 1024 * 1024)

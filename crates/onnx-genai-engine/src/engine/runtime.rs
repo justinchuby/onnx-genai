@@ -3116,7 +3116,7 @@ impl Engine {
     /// allocator compatible with its plugin device. The request owns the decoder
     /// until completion, including when generation returns an error.
     #[cfg(feature = "native-backend")]
-    pub fn generate_with_external_kv<B: crate::ExternalDeviceAllocation>(
+    pub fn generate_with_external_kv<B: crate::interop::ExternalDeviceAllocation>(
         &mut self,
         request: GenerateRequest,
         decoder: crate::NativeExternalKvDecoder<B>,
@@ -3131,7 +3131,7 @@ impl Engine {
     /// Requests share the admitted ONNX source and immutable weights, while each
     /// gets a fresh prefix and its own execution state.
     #[cfg(feature = "native-backend")]
-    pub fn configure_external_kv<B: crate::ExternalDeviceAllocation + 'static>(
+    pub fn configure_external_kv<B: crate::interop::ExternalDeviceAllocation + 'static>(
         &mut self,
         decoder: crate::NativeExternalKvDecoder<B>,
         allocate: impl Fn(DataType, &[usize]) -> anyhow::Result<B> + Send + Sync + 'static,
@@ -3221,7 +3221,7 @@ impl Engine {
     }
 
     #[cfg(feature = "native-backend")]
-    fn run_external_kv_request<B: crate::ExternalDeviceAllocation>(
+    fn run_external_kv_request<B: crate::interop::ExternalDeviceAllocation>(
         &mut self,
         request: GenerateRequest,
         mut decoder: crate::NativeExternalKvDecoder<B>,
