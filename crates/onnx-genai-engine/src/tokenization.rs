@@ -321,10 +321,10 @@ impl TokenTextDecoder {
                 } else {
                     self.preserved_tokens.as_ref().clone()
                 };
-                let contract = Arc::new(
-                    crate::byte_stream::ByteStreamContract::resolve_output(tokenizer, &preserved)?
-                        .context("literal Replace publication requires a resolved byte stream")?,
-                );
+                let contract = crate::byte_stream::ByteStreamContract::resolve_output_shared(
+                    tokenizer, &preserved,
+                )?
+                .context("literal Replace publication requires a resolved byte stream")?;
                 self.byte_stream = Some(LiteralTextState {
                     state: contract.new_state(),
                     contract,

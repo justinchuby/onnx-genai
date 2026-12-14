@@ -835,14 +835,22 @@ impl PreparedImport {
             .context_limit
             .map_or(source_context, |limit| source_context.min(limit.get()));
         let fixed_sparse_qsa = fixed_qsa && (1..=1_048_576).contains(&profile_context);
+        let valid_tokens = (logits_indices.is_some()
+            && module.supports_valid_tokens_for_qsa(
+                fixed_qsa,
+                fixed_sparse_qsa,
+                options.max_inline_bytes,
+            ))
+        .then_some("valid_tokens");
         let mut product = module
-            .build_with_qsa_profiles(
+            .build_with_qsa_profiles_and_valid_tokens(
                 sequence_source,
                 onnx_genai_mobius::builder::Limits {
                     max_nodes: options.max_nodes,
                     max_inline_bytes: options.max_inline_bytes,
                 },
                 logits_indices,
+                valid_tokens,
                 fixed_qsa,
                 fixed_sparse_qsa,
             )

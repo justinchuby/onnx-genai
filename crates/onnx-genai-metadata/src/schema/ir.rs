@@ -351,6 +351,8 @@ pub enum PortRole {
     PositionIds,
     /// Query-relative rows requested before vocabulary projection.
     LogitsIndices,
+    /// Number of leading valid tokens (`1..=sequence`) in a bucket-padded forward.
+    ValidTokens,
     /// Unnormalized next-token scores.
     Logits,
     /// Per-token hidden states exposed as a distinct output.

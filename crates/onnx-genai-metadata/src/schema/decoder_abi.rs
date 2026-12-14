@@ -127,6 +127,13 @@ pub struct DecoderAbi {
     #[schemars(length(min = 1))]
     pub logits_indices_input: Option<String>,
 
+    /// Optional rank-one `[1]` INT64 input holding the number of leading valid
+    /// tokens (`1..=sequence`) when a prefill forward is right-padded to a
+    /// canonical bucket width.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(length(min = 1))]
+    pub valid_tokens_input: Option<String>,
+
     /// Logits output.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[schemars(length(min = 1))]

@@ -227,7 +227,9 @@ impl PairedImport {
             "fixed state checkpoint belongs to a different source owner; recapture on the paired source graph"
         );
         let len = cut.graph.len;
-        let past = &cut.graph.past;
+        let past = cut.graph.full_past().context(
+            "fixed state transfer requires a complete immutable Host past checkpoint; recapture the source before growth",
+        )?;
         anyhow::ensure!(
             source.current_len == len
                 && past

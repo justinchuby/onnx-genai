@@ -62,8 +62,8 @@ impl PreparedPublicationDecoder {
                     crate::tokenization::SpecialTokenHandling::Preserve,
                     &contextual,
                 )?
+                .map(Arc::new)
                 .context("proved contextual streaming shape did not resolve a byte contract")?;
-                let contract = Arc::new(contract);
                 contextual.install_streaming_contract(contract.clone())?;
                 (Some(contract), Some(workspace))
             } else {

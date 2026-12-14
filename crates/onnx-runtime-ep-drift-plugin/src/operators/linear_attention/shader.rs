@@ -234,7 +234,9 @@ pub(super) fn recurrent_program(
     scale: f32,
     gates: GateInputs,
 ) -> Result<RecurrentProgram> {
-    recurrent_program_with_gate_storage(geometry, scale, gates, [None; 2], false, false, None, None)
+    recurrent_program_with_gate_storage(
+        geometry, scale, gates, [None; 2], false, false, None, None, false,
+    )
 }
 
 #[derive(Clone, Copy)]
@@ -255,6 +257,7 @@ pub(super) fn recurrent_program_with_gate_storage(
     tiled_state: bool,
     fused_gated_rms: Option<FusedGatedRmsShader>,
     fused_conv: Option<FusedConvShader>,
+    valid_tokens: bool,
 ) -> Result<RecurrentProgram> {
     let [
         batch_count,
@@ -444,7 +447,14 @@ MAIN_FUNCTION($0) {{
   }
 "#);
     }
-    source.push_str("  for (int time = 0; time < sequence; ++time) {\n    int token_row = batch_index * sequence + time;\n");
+    let valid_tokens_active = valid_tokens && sequence > 1;
+    if valid_tokens_active {
+        source.push_str(
+            "  int valid_len = clamp(args.valid_tokens.Read(0, 0, 0).x, 0, sequence);\n  for (int time = 0; time < valid_len; ++time) {\n    int token_row = batch_index * sequence + time;\n",
+        );
+    } else {
+        source.push_str("  const int valid_len = sequence;\n  for (int time = 0; time < sequence; ++time) {\n    int token_row = batch_index * sequence + time;\n");
+    }
     let [value_head, decay_head, beta_head] = gates.groups.map(|group| {
         if group == 1 {
             "head".into()
@@ -981,6 +991,37 @@ MAIN_FUNCTION($0) {{
         } else {
             String::new()
         };
+        let valid_tokens_active = valid_tokens && sequence > 1;
+        if valid_tokens_active {
+            inputs.push(port(c"valid_tokens", [1, 1, 1, 2], None));
+        }
+        let valid_len_decl = if valid_tokens_active {
+            format!("  int valid_len = clamp(args.valid_tokens.Read(0, 0, 0).x, 0, {sequence});")
+        } else {
+            format!("  int valid_len = {sequence};")
+        };
+        let zero_pad_tail = if valid_tokens_active {
+            // Standard ONNX zeroed decay/beta freezes state for `time >= valid_len`
+            // while still computing readouts against that frozen state.
+            format!(
+                r#"
+  for (int time = valid_len; time < {sequence}; ++time) {{
+    int token_row = batch_index * {sequence} + time;
+    float4 q4 = args.q.Read(query_head, token_row, lane);
+    float4 y = float4(
+      simd_sum(dot(st0, q4)),
+      simd_sum(dot(st1, q4)),
+      simd_sum(dot(st2, q4)),
+      simd_sum(dot(st3, q4))
+    );
+    if (lane == 0) {{
+      args.dst.Write(y * {scale:e}f, head, token_row, slice);
+    }}
+  }}"#
+            )
+        } else {
+            String::new()
+        };
         let source = format!(
             r#"
 MAIN_FUNCTION($0) {{
@@ -994,9 +1035,10 @@ MAIN_FUNCTION($0) {{
   int head = row % {state_heads};
   int key_head = head / {k_repeat};
   int query_head = head / {query_repeat};
+{valid_len_decl}
 {decay_prelude}
 {load_past}
-  for (int time = 0; time < {sequence}; ++time) {{
+  for (int time = 0; time < valid_len; ++time) {{
     int token_row = batch_index * {sequence} + time;
     {factor_stmt}
     {beta_stmt}
@@ -1027,7 +1069,7 @@ MAIN_FUNCTION($0) {{
       float4 res = y * {scale:e}f;
       args.dst.Write(res, head, token_row, slice);
     }}
-  }}
+  }}{zero_pad_tail}
 {store_present}
 }}
 "#
@@ -1122,6 +1164,38 @@ MAIN_FUNCTION($0) {{
         } else {
             String::new()
         };
+        let valid_tokens_active = valid_tokens && sequence > 1;
+        if valid_tokens_active {
+            inputs.push(port(c"valid_tokens", [1, 1, 1, 2], None));
+        }
+        let valid_len_decl = if valid_tokens_active {
+            format!("  int valid_len = clamp(args.valid_tokens.Read(0, 0, 0).x, 0, {sequence});")
+        } else {
+            format!("  int valid_len = {sequence};")
+        };
+        let zero_pad_tail = if valid_tokens_active {
+            format!(
+                r#"
+  for (int time = valid_len; time < {sequence}; ++time) {{
+    int token_row = batch_index * {sequence} + time;
+    float4 readout = float4(0.0f);
+    if (slice < {slices}) {{
+      #pragma unroll
+      for (int tile = 0; tile < {key_tiles}; ++tile) {{
+        int dim = part + tile * {parts};
+        float query = args.q.Read(query_head, token_row, dim / 4)[dim % 4];
+        readout = fma(state[tile], float4(query), readout);
+      }}
+    }}
+    {readout_reduce}
+    if (part == 0 && slice < {slices}) {{
+      args.dst.Write(readout * {scale:e}f, head, token_row, slice);
+    }}
+  }}"#
+            )
+        } else {
+            String::new()
+        };
         let source = format!(
             r#"
 MAIN_FUNCTION($0) {{
@@ -1135,13 +1209,14 @@ MAIN_FUNCTION($0) {{
   int head = row % {state_heads};
   int key_head = head / {k_repeat};
   int query_head = head / {query_repeat};
+{valid_len_decl}
   float4 state[{key_tiles}];
   #pragma unroll
   for (int tile = 0; tile < {key_tiles}; ++tile) {{
     int dim = part + tile * {parts};
     {load_past}
   }}
-  for (int time = 0; time < {sequence}; ++time) {{
+  for (int time = 0; time < valid_len; ++time) {{
     int token_row = batch_index * {sequence} + time;
     {factor_stmt}
     float k_val[{key_tiles}];
@@ -1175,7 +1250,7 @@ MAIN_FUNCTION($0) {{
       float4 result = readout * {scale:e}f;
       args.dst.Write(result, head, token_row, slice);
     }}
-  }}
+  }}{zero_pad_tail}
   {store_present}
 }}
 "#
@@ -1192,6 +1267,9 @@ MAIN_FUNCTION($0) {{
         return Err(error(
             "fused GatedRms/CausalConv requires the tiled single-step LinearAttention path",
         ));
+    }
+    if valid_tokens_active {
+        inputs.push(port(c"valid_tokens", [1, 1, 1, 2], None));
     }
     source.push_str(&format!("    float4 delta = {value_read};\n"));
     let decay_state = match decay {
@@ -1236,7 +1314,7 @@ MAIN_FUNCTION($0) {{
         }
         source.push_str("    delta = (delta - retrieved) * rate;\n");
     }
-    let write_each_step = window == 0 && present && query_group == 1;
+    let write_each_step = window == 0 && present && query_group == 1 && !valid_tokens_active;
     if query_group == 1 {
         source.push_str(
             "    int query_head = head / query_repeat;\n    float4 readout = ucl::Init<float4>(0.0f);\n",
@@ -1267,7 +1345,7 @@ MAIN_FUNCTION($0) {{
         source.push_str(if flat_state {
             "      args.present.Write(state[key_dim], 0, 0, (row * key_width + key_dim) * args.dst.Slices() + slice);\n"
         } else {
-            "      if (time == sequence - 1) args.present.Write(state[key_dim], key_dim, row, slice);\n"
+            "      if (time == valid_len - 1) args.present.Write(state[key_dim], key_dim, row, slice);\n"
         });
     }
     if reuse_qk {
@@ -1317,6 +1395,40 @@ MAIN_FUNCTION($0) {{
         );
     }
     source.push_str("  }\n");
+    if valid_tokens_active {
+        if query_group == 1 {
+            source.push_str(
+                r#"  for (int time = valid_len; time < sequence; ++time) {
+    int token_row = batch_index * sequence + time;
+    int query_head = head / query_repeat;
+    float4 readout = ucl::Init<float4>(0.0f);
+    for (int key_dim = 0; key_dim < key_width; ++key_dim) {
+      float query = args.q.Read(query_head, token_row, key_dim / 4)[key_dim % 4];
+      readout += state[key_dim] * query;
+    }
+    args.dst.Write(readout * scale, head, token_row, slice);
+  }
+"#,
+            );
+        } else {
+            source.push_str(
+                r#"  for (int time = valid_len; time < sequence; ++time) {
+    int token_row = batch_index * sequence + time;
+    for (int group = 0; group < query_group; ++group) {
+      int output_head = head * query_group + group;
+      int query_head = output_head / query_repeat;
+      float4 readout = ucl::Init<float4>(0.0f);
+      for (int key_dim = 0; key_dim < key_width; ++key_dim) {
+        float query = args.q.Read(query_head, token_row, key_dim / 4)[key_dim % 4];
+        readout += state[key_dim] * query;
+      }
+      args.dst.Write(readout * scale, output_head, token_row, slice);
+    }
+  }
+"#,
+            );
+        }
+    }
     if present && window == 0 && !write_each_step {
         let write = if flat_state {
             "args.present.Write(state[key_dim], 0, 0, (row * key_width + key_dim) * args.dst.Slices() + slice);"
