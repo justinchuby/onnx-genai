@@ -298,6 +298,9 @@ struct NativeComponent {
     trace: Option<onnx_runtime_tracer::TraceContext>,
     trace_session_id: onnx_runtime_tracer::TraceSessionId,
     host_allocator: onnx_runtime_session::HostTensorAllocator,
+    // Preserves the exact compiled plugin provider instance when cloning a
+    // runtime graph into an additional workflow program (`prepare_program_sources`).
+    compiled_provider: Option<Arc<dyn onnx_runtime_ep_api::ExecutionProvider>>,
     // Some only for the actual governed ordinary Host payload authority.
     // Explicit unmanaged low-level graphs retain their existing SystemHost path.
     private_host_funding: Option<onnx_runtime_ep_api::resources::ResourceFunding>,
@@ -347,6 +350,7 @@ pub(crate) struct NativeComponentSet {
 pub(crate) struct NativeBoundComponentGraph {
     graph: onnx_runtime_ir::Graph,
     weights: Arc<onnx_runtime_loader::WeightStore>,
+    compiled_provider: Option<Arc<dyn onnx_runtime_ep_api::ExecutionProvider>>,
 }
 pub(crate) struct NativeComponentGraph {
     pub(crate) graph: onnx_runtime_ir::Graph,
@@ -451,12 +455,16 @@ impl NativeComponentSet {
         let mut components = HashMap::new();
         let mut admit = |component: &str,
                          source: crate::native_model_source::NativeModelSource,
-                         weights: &[onnx_runtime_session::KeyedWeightFile]|
+                         weights: &[onnx_runtime_session::KeyedWeightFile],
+                         compiled_provider: Option<
+                             Arc<dyn onnx_runtime_ep_api::ExecutionProvider>,
+                         >|
          -> anyhow::Result<()> {
             let native = load_native_component(
                 component,
                 source,
                 weights,
+                compiled_provider,
                 device,
                 cpu_resources.clone(),
                 mapping_admission.clone(),
@@ -473,6 +481,7 @@ impl NativeComponentSet {
                         component,
                         crate::native_model_source::NativeModelSource::File(path.clone()),
                         files.map_or(&[][..], |files| files.containers.as_slice()),
+                        None,
                     )?;
                 }
             }
@@ -485,6 +494,7 @@ impl NativeComponentSet {
                             weights: Arc::clone(&model.weights),
                         },
                         &[],
+                        model.compiled_provider.clone(),
                     )?;
                 }
             }
@@ -496,6 +506,7 @@ impl NativeComponentSet {
                             model.graph.clone(),
                         )),
                         &model.weights,
+                        None,
                     )?;
                 }
             }
@@ -1237,10 +1248,12 @@ fn native_device_label(device: &NativeDecodeDevice) -> String {
 /// **explicit** execution provider — never ORT and never an auto-detected CPU
 /// EP (which would silently ignore a requested CUDA device). Mirrors the
 /// device→EP selection the native decode path uses in `native_decode/load.rs`.
+#[allow(clippy::too_many_arguments)]
 fn load_native_component(
     component: &str,
     source: crate::native_model_source::NativeModelSource,
     keyed_weight_files: &[onnx_runtime_session::KeyedWeightFile],
+    compiled_provider: Option<Arc<dyn onnx_runtime_ep_api::ExecutionProvider>>,
     device: &NativeDecodeDevice,
     cpu_resources: onnx_runtime_ep_cpu::CpuMemoryResources,
     mapping_admission: Option<
@@ -1302,6 +1315,7 @@ fn load_native_component(
     if let Some(admission) = mapping_admission {
         builder = builder.external_weight_mapping_admission(admission);
     }
+    let mut active_plugin_provider: Option<Arc<dyn onnx_runtime_ep_api::ExecutionProvider>> = None;
     match device {
         NativeDecodeDevice::Cpu => {
             if let Some(domain) = cpu.resource_domain() {
@@ -1349,16 +1363,23 @@ fn load_native_component(
             );
         }
         NativeDecodeDevice::TrustedDevicePlugin(plugin) => {
-            let ep = onnx_runtime_session::PluginExecutionProvider::new(
-                plugin.clone(),
-                Arc::clone(&cpu),
-            )
-            .with_context(|| {
-                format!("initialize the trusted Device plugin for component '{component}'")
-            })?;
+            let provider: Arc<dyn onnx_runtime_ep_api::ExecutionProvider> = match compiled_provider
+            {
+                Some(ep) => ep,
+                None => Arc::new(
+                    onnx_runtime_session::PluginExecutionProvider::new(
+                        plugin.clone(),
+                        Arc::clone(&cpu),
+                    )
+                    .with_context(|| {
+                        format!("initialize the trusted Device plugin for component '{component}'")
+                    })?,
+                ),
+            };
+            active_plugin_provider = Some(Arc::clone(&provider));
             builder = builder
                 .device(DevicePreference::Cpu)
-                .execution_provider(Arc::new(ep));
+                .execution_provider(provider);
         }
         NativeDecodeDevice::Plugin {
             library,
@@ -1376,22 +1397,29 @@ fn load_native_component(
             )? {
                 builder = builder.execution_resources(Arc::new(resources));
             }
-            let ep = crate::native_decode_device::plugin_execution_provider(
-                library.clone(),
-                registration_name.clone(),
-                provider_name.clone(),
-                *require_full_graph,
-                Arc::clone(&cpu),
-                session_options.clone(),
-            )
-            .with_context(|| {
-                format!(
-                    "initialize the selected native plugin provider for component '{component}'"
-                )
-            })?;
+            let provider: Arc<dyn onnx_runtime_ep_api::ExecutionProvider> = match compiled_provider
+            {
+                Some(ep) => ep,
+                None => Arc::new(
+                    crate::native_decode_device::plugin_execution_provider(
+                        library.clone(),
+                        registration_name.clone(),
+                        provider_name.clone(),
+                        *require_full_graph,
+                        Arc::clone(&cpu),
+                        session_options.clone(),
+                    )
+                    .with_context(|| {
+                        format!(
+                            "initialize the selected native plugin provider for component '{component}'"
+                        )
+                    })?,
+                ),
+            };
+            active_plugin_provider = Some(Arc::clone(&provider));
             builder = builder
                 .device(DevicePreference::Cpu)
-                .execution_provider(Arc::new(ep));
+                .execution_provider(provider);
         }
     }
     let mut session = builder.build().with_context(|| {
@@ -1410,6 +1438,7 @@ fn load_native_component(
         host_input_lifetime: NativeHostInputBinding::Ordinary,
         session,
         host_allocator,
+        compiled_provider: active_plugin_provider,
         private_host_funding,
         output_names,
     })
@@ -1849,6 +1878,7 @@ impl NativeComponentSet {
                     NativeBoundComponentGraph {
                         graph: component.session.graph().clone(),
                         weights: Arc::clone(component.session.initializer_store()),
+                        compiled_provider: component.compiled_provider.clone(),
                     },
                 );
             }
@@ -1930,6 +1960,7 @@ impl NativeProgramSources {
                 NativeBoundComponentGraph {
                     graph: session.graph().clone(),
                     weights: Arc::clone(session.initializer_store()),
+                    compiled_provider: None,
                 },
             )]),
             reload,
@@ -1948,6 +1979,7 @@ impl NativeProgramSources {
                         NativeBoundComponentGraph {
                             graph: model.graph.clone(),
                             weights: Arc::clone(&model.weights),
+                            compiled_provider: model.compiled_provider.clone(),
                         },
                     )
                 })
