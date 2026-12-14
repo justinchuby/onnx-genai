@@ -1315,6 +1315,15 @@ fn ep_compile_inner(
                                 .and_then(|shape| onnx_runtime_ir::as_static_shape(shape))
                         })
                         .collect::<Option<Vec<_>>>();
+                    let constant_input_slots: Vec<bool> = source
+                        .inputs
+                        .iter()
+                        .map(|&id| {
+                            source.value(id).name.as_deref().is_some_and(|name| {
+                                reader.constant_initializer_names().contains(name)
+                            })
+                        })
+                        .collect();
                     let mut info =
                         exported.wrap_compiled_kernels(vec![crate::compute::CompiledKernelEntry {
                             kernel,
@@ -1332,6 +1341,7 @@ fn ep_compile_inner(
                             ),
                             input_slots: (0..source.inputs.len()).map(Some).collect(),
                         }]);
+                    info.set_constant_input_slots(constant_input_slots);
                     if let Some((ref copier, ref alloc_name, mem_dev_type, vendor_id)) =
                         device_staging
                     {
@@ -1617,14 +1627,26 @@ fn ep_compile_inner(
                                     })
                                 })
                                 .collect::<Option<Vec<_>>>();
-                            let Some(static_shapes) = static_shapes else {
+                            if let Some(static_shapes) = static_shapes {
+                                crate::compute::ShapeInference::StaticOutputs(static_shapes)
+                            } else if kernel.supports_metadata_output_shapes() {
+                                let declared_outputs = node
+                                    .outputs
+                                    .iter()
+                                    .map(|slot| {
+                                        slot.and_then(|value| {
+                                            ir_graph.value(value).tensor_shape().cloned()
+                                        })
+                                    })
+                                    .collect();
+                                crate::compute::ShapeInference::GraphMetadata { declared_outputs }
+                            } else {
                                 cleanup_partial_infos(out_infos, i);
                                 return fail_status(&format!(
-                                    "Compile: graph node #{} ('{}') has unresolved output shapes; its kernel must implement kernel-sized outputs",
+                                    "Compile: graph node #{} ('{}') has unresolved output shapes; its kernel must implement kernel-sized outputs or metadata-only output shape resolution",
                                     node.id.0, node.op_type
                                 ));
-                            };
-                            crate::compute::ShapeInference::StaticOutputs(static_shapes)
+                            }
                         }
                     } else {
                         crate::compute::ShapeInference::for_graph_node(
@@ -1726,6 +1748,18 @@ fn ep_compile_inner(
         } else {
             info.set_routing(routing);
         }
+        let constant_input_slots: Vec<bool> = ir_graph
+            .inputs
+            .iter()
+            .map(|&id| {
+                ir_graph
+                    .value(id)
+                    .name
+                    .as_deref()
+                    .is_some_and(|name| reader.constant_initializer_names().contains(name))
+            })
+            .collect();
+        info.set_constant_input_slots(constant_input_slots);
 
         let weights = match weight_plan {
             Some(plan) => plan.bind(&exported.ep),

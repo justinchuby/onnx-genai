@@ -910,6 +910,36 @@ fn load_prompt_contracts(roots: &[&Path]) -> anyhow::Result<LoadedPromptContract
     })
 }
 
+fn derive_gguf_response_template(
+    template: &onnx_genai_model_io::ChatTemplate,
+) -> anyhow::Result<Option<Arc<response_template::ResponseTemplate>>> {
+    let source = template.source();
+    let has_chatml_assistant =
+        source.contains("<|im_start|>assistant\\n") || source.contains("<|im_start|>assistant\n");
+    if has_chatml_assistant && source.contains("<think>") && source.contains("</think>") {
+        // Omit explicit `preserved_tokens` so ResponseTemplate resolves the
+        // literal `<think>`/`</think>` boundaries automatically via the actual
+        // tokenizer without rejecting GGUF tokenizers that split them into
+        // multiple tokens.
+        let compiled = response_template::ResponseTemplate::compile(&serde_json::json!({
+            "start_anchor": "<|im_start|>assistant\n",
+            "fields": {
+                "reasoning_content": {
+                    "open": "<think>",
+                    "close": "</think>",
+                    "optional": true
+                },
+                "content": {
+                    "optional": true
+                }
+            }
+        }))
+        .context("compile GGUF chat-template <think> response_template")?;
+        return Ok(Some(compiled));
+    }
+    Ok(None)
+}
+
 fn bind_channel_prompt_contract(
     mut contracts: LoadedPromptContracts,
     protocol: Option<onnx_genai_metadata::ToolProtocol>,
@@ -1196,9 +1226,15 @@ fn build_selected_handle(
             .unwrap_or(asset_root)
     };
     let prompt_contracts = if let Some(prepared) = &prepared {
+        let chat_template = prepared.chat_template().cloned();
+        let response_template = chat_template
+            .as_ref()
+            .map(derive_gguf_response_template)
+            .transpose()?
+            .flatten();
         LoadedPromptContracts {
-            chat_template: prepared.chat_template().cloned(),
-            response_template: None,
+            chat_template,
+            response_template,
         }
     } else {
         load_prompt_contracts(&[asset_root, tokenizer_root])?
@@ -1293,8 +1329,15 @@ fn build_selected_handle(
     validate_preset_context(spec, model_max_context, config.engine_config.context_limit)?;
     let model_max_context =
         effective_model_context(model_max_context, config.engine_config.context_limit);
-    let (tool_protocol, tool_protocol_metadata_path) =
-        load_tool_protocol(model_directory.metadata_path.as_deref())?;
+    let (tool_protocol, tool_protocol_metadata_path) = match prepared
+        .as_ref()
+        .and_then(|prepared| prepared.inference_metadata())
+    {
+        Some(metadata) => {
+            resolve_tool_protocol(Some(metadata), model_directory.metadata_path.as_deref())?
+        }
+        None => load_tool_protocol(model_directory.metadata_path.as_deref())?,
+    };
     let prompt_contracts = bind_channel_prompt_contract(
         prompt_contracts,
         tool_protocol.as_ref().map(|protocol| protocol.parsed()),
@@ -1982,5 +2025,40 @@ fn explicit_gguf_source_configs_reach_every_cold_loader_without_discovery() {
             .hf_config
             .is_none(),
         "a neighboring config.json is never discovered by selection"
+    );
+}
+
+#[test]
+fn derive_gguf_response_template_matches_think_tag_templates_and_skips_plain_ones() {
+    let qwen4_template = onnx_genai_model_io::ChatTemplate::from_source(
+        "{%- if add_generation_prompt %}<|im_start|>assistant\n<think>\n{%- endif %}\
+         {%- if '</think>' in message.content %}{{ message.content }}{%- endif %}",
+    );
+    let derived = derive_gguf_response_template(&qwen4_template)
+        .expect("think-tag template should compile")
+        .expect("think-tag template should derive a response template");
+    let prompt = "<|im_start|>user\nhi<|im_end|>\n<|im_start|>assistant\n<think>\n";
+    let mut parser = response_template::ResponseParser::new(
+        None,
+        derived,
+        prompt,
+        response_template::PrefixOutput::Include,
+        4096,
+    )
+    .expect("parser builds against prefilled <think>");
+    let mid = parser.feed("Simple call.</think>Done.").unwrap();
+    let end = parser.finish().unwrap();
+    let reasoning = format!("{}{}", mid.reasoning, end.reasoning);
+    let content = format!("{}{}", mid.content, end.content);
+    assert_eq!(reasoning.trim(), "Simple call.");
+    assert_eq!(content, "Done.");
+
+    let plain_template = onnx_genai_model_io::ChatTemplate::from_source(
+        "{%- for m in messages %}{{ m.content }}{%- endfor %}",
+    );
+    assert!(
+        derive_gguf_response_template(&plain_template)
+            .unwrap()
+            .is_none()
     );
 }

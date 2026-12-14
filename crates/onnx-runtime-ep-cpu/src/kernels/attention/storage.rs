@@ -1,4 +1,5 @@
 use std::borrow::Cow;
+use std::marker::PhantomData;
 
 use onnx_runtime_ep_api::{EpError, Result, TensorMut, TensorView};
 use onnx_runtime_ir::DataType;
@@ -12,15 +13,65 @@ enum Storage<'a> {
     F32(Cow<'a, [f32]>),
     F16(Cow<'a, [u16]>),
     Bf16(Cow<'a, [u16]>),
+    /// Strided rank-4 BHSD borrow stored as a base pointer rather than a single
+    /// slice so uninitialized capacity gaps between heads are never covered by
+    /// a Rust slice reference.
+    StridedF32(*const f32, PhantomData<&'a ()>),
+    StridedF16(*const u16, PhantomData<&'a ()>),
+    StridedBf16(*const u16, PhantomData<&'a ()>),
 }
 
+// SAFETY: `Strided*` borrows an immutable Host tensor buffer for `'a`, matching
+// the `Send + Sync` guarantees of `Cow<'a, [T]>`.
+unsafe impl Send for Storage<'_> {}
+unsafe impl Sync for Storage<'_> {}
+
 impl Storage<'_> {
-    fn read(&self, start: usize, out: &mut [f32]) {
-        let range = start..start + out.len();
+    /// Borrow `len` initialized contiguous elements starting at element `start`.
+    #[inline]
+    unsafe fn f32_slice(&self, start: usize, len: usize) -> Option<&[f32]> {
         match self {
-            Self::F32(data) => out.copy_from_slice(&data[range]),
-            Self::F16(data) => widen_f16_slice_into(&data[range], out),
-            Self::Bf16(data) => widen_bf16_slice_quieting_into(&data[range], out),
+            Self::F32(data) => Some(&data[start..start + len]),
+            Self::StridedF32(ptr, _) => {
+                Some(unsafe { std::slice::from_raw_parts(ptr.add(start), len) })
+            }
+            _ => None,
+        }
+    }
+
+    #[inline]
+    unsafe fn half_slice(&self, start: usize, len: usize) -> Option<&[u16]> {
+        match self {
+            Self::F16(data) | Self::Bf16(data) => Some(&data[start..start + len]),
+            Self::StridedF16(ptr, _) | Self::StridedBf16(ptr, _) => {
+                Some(unsafe { std::slice::from_raw_parts(ptr.add(start), len) })
+            }
+            _ => None,
+        }
+    }
+
+    fn read(&self, start: usize, out: &mut [f32]) {
+        let len = out.len();
+        match self {
+            Self::F32(data) => out.copy_from_slice(&data[start..start + len]),
+            Self::F16(data) => widen_f16_slice_into(&data[start..start + len], out),
+            Self::Bf16(data) => widen_bf16_slice_quieting_into(&data[start..start + len], out),
+            Self::StridedF32(ptr, _) => {
+                // SAFETY: caller verified `(b, h, s)` lies within initialized rows.
+                out.copy_from_slice(unsafe { std::slice::from_raw_parts(ptr.add(start), len) });
+            }
+            Self::StridedF16(ptr, _) => {
+                widen_f16_slice_into(
+                    unsafe { std::slice::from_raw_parts(ptr.add(start), len) },
+                    out,
+                );
+            }
+            Self::StridedBf16(ptr, _) => {
+                widen_bf16_slice_quieting_into(
+                    unsafe { std::slice::from_raw_parts(ptr.add(start), len) },
+                    out,
+                );
+            }
         }
     }
 }
@@ -35,12 +86,9 @@ struct StoredTensor<'a> {
 
 /// Check if a 4D rank-4 BHSD tensor has contiguous `(seq, dim)` head slabs
 /// (`strides[3] == 1 && strides[2] == dim`) with non-negative outer strides
-/// so each `(batch, head)` slab can be borrowed zero-copy even when the KV
-/// cache has a larger capacity stride along `heads`.
-fn strided_bhsd_borrow_span(
-    view: &TensorView<'_>,
-    elem_align: usize,
-) -> Option<(usize, usize, usize)> {
+/// so each initialized `(batch, head)` slab can be read zero-copy even when the
+/// KV cache has a larger capacity stride along `heads`.
+fn strided_bhsd_borrow_strides(view: &TensorView<'_>, elem_align: usize) -> Option<(usize, usize)> {
     if view.shape.len() != 4 || view.strides.len() != 4 {
         return None;
     }
@@ -56,11 +104,17 @@ fn strided_bhsd_borrow_span(
     if !(view.data_ptr::<u8>() as usize).is_multiple_of(elem_align) {
         return None;
     }
-    let last_head_end = (batch - 1)
-        .checked_mul(s0)?
-        .checked_add((heads - 1).checked_mul(s1)?)?
-        .checked_add(seq.checked_mul(dim)?)?;
-    Some((s0, s1, last_head_end))
+    let slab_elems = seq.checked_mul(dim)?;
+    if heads > 1 && s1 < slab_elems {
+        return None;
+    }
+    let batch_span = (heads - 1).checked_mul(s1)?.checked_add(slab_elems)?;
+    if batch > 1 && s0 < batch_span {
+        return None;
+    }
+    // Verify the highest addressed initialized element does not overflow `usize`.
+    let _last_end = (batch - 1).checked_mul(s0)?.checked_add(batch_span)?;
+    Some((s0, s1))
 }
 
 pub(super) fn tensor_shape(
@@ -147,16 +201,12 @@ impl<'a> StoredTensor<'a> {
         if !sequence_major {
             match view.dtype {
                 DataType::Float16 | DataType::BFloat16 => {
-                    if let Some((s0, s1, span)) = strided_bhsd_borrow_span(view, align_of::<u16>())
-                    {
-                        // SAFETY: validated Host half storage; `span` covers every
-                        // `(b, h, 0..seq, 0..dim)` element in bounds with aligned pointer.
-                        let slice =
-                            unsafe { std::slice::from_raw_parts(view.data_ptr::<u16>(), span) };
+                    if let Some((s0, s1)) = strided_bhsd_borrow_strides(view, align_of::<u16>()) {
+                        let ptr = view.data_ptr::<u16>();
                         let data = if view.dtype == DataType::Float16 {
-                            Storage::F16(Cow::Borrowed(slice))
+                            Storage::StridedF16(ptr, PhantomData)
                         } else {
-                            Storage::Bf16(Cow::Borrowed(slice))
+                            Storage::StridedBf16(ptr, PhantomData)
                         };
                         return Ok(Self {
                             data,
@@ -168,12 +218,9 @@ impl<'a> StoredTensor<'a> {
                     }
                 }
                 DataType::Float32 => {
-                    if let Some((s0, s1, span)) = strided_bhsd_borrow_span(view, align_of::<f32>())
-                    {
-                        let slice =
-                            unsafe { std::slice::from_raw_parts(view.data_ptr::<f32>(), span) };
+                    if let Some((s0, s1)) = strided_bhsd_borrow_strides(view, align_of::<f32>()) {
                         return Ok(Self {
-                            data: Storage::F32(Cow::Borrowed(slice)),
+                            data: Storage::StridedF32(view.data_ptr::<f32>(), PhantomData),
                             shape,
                             sequence_major: false,
                             batch_stride: s0,
@@ -216,12 +263,17 @@ impl<'a> StoredTensor<'a> {
     #[cfg(target_arch = "x86_64")]
     #[inline]
     fn f16_row(&self, batch: usize, head: usize, seq: usize) -> Option<&[u16]> {
-        let Storage::F16(data) = &self.data else {
-            return None;
-        };
         let dim = self.shape[3];
         let off = self.row_offset(batch, head, seq);
-        Some(&data[off..off + dim])
+        match &self.data {
+            Storage::F16(data) => Some(&data[off..off + dim]),
+            Storage::StridedF16(ptr, _) => {
+                // SAFETY: `(batch, head, seq)` is in bounds of the validated
+                // initialized BHSD tensor and aligned to `u16`.
+                Some(unsafe { std::slice::from_raw_parts(ptr.add(off), dim) })
+            }
+            _ => None,
+        }
     }
 
     fn read_row(&self, batch: usize, head: usize, seq: usize, out: &mut [f32]) {
@@ -310,93 +362,74 @@ impl<'a> Cache<'a> {
 
     pub(crate) fn write_present(&self, out: &mut TensorMut<'_>) -> Result<()> {
         out.validate()?;
-        if out.dtype != self.dtype || out.shape != self.shape || !out.is_contiguous() {
+        let [batch, heads, seq, dim] = self.shape;
+        let strided_bhsd = if out.dtype == self.dtype && out.shape == self.shape {
+            if out.is_contiguous() {
+                let s1 = seq.checked_mul(dim);
+                let s0 = s1.and_then(|s1| heads.checked_mul(s1));
+                s0.zip(s1)
+            } else if out.strides.len() == 4 && out.strides[3] == 1 && out.strides[2] == dim as i64
+            {
+                let slab_elems = seq.checked_mul(dim);
+                let s0 = usize::try_from(out.strides[0]).ok();
+                let s1 = usize::try_from(out.strides[1]).ok();
+                match (s0, s1, slab_elems) {
+                    (Some(s0), Some(s1), Some(slab_elems)) => {
+                        let non_overlapping = if batch == 0 || heads == 0 || slab_elems == 0 {
+                            true
+                        } else {
+                            let heads_ok = heads <= 1 || s1 >= slab_elems;
+                            let batch_span = (heads - 1)
+                                .checked_mul(s1)
+                                .and_then(|v| v.checked_add(slab_elems));
+                            let batch_ok = batch_span.is_some_and(|span| {
+                                (batch <= 1 || s0 >= span)
+                                    && (batch - 1)
+                                        .checked_mul(s0)
+                                        .and_then(|v| v.checked_add(span))
+                                        .is_some()
+                            });
+                            heads_ok && batch_ok
+                        };
+                        non_overlapping.then_some((s0, s1))
+                    }
+                    _ => None,
+                }
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+        let Some((out_batch_stride, out_head_stride)) = strided_bhsd else {
             return Err(EpError::KernelFailed(format!(
-                "StorageAttention: present cache has {:?} shape {:?}; allocate contiguous {:?} shape {:?} to preserve retained-state precision",
-                out.dtype, out.shape, self.dtype, self.shape
+                "StorageAttention: present cache has {:?} shape {:?} strides {:?}; allocate contiguous or non-overlapping capacity-strided BHSD {:?} shape {:?} to preserve retained-state precision",
+                out.dtype, out.shape, out.strides, self.dtype, self.shape
             )));
-        }
+        };
         if !out.device.is_host_accessible() {
             return Err(EpError::KernelFailed(
                 "StorageAttention: present cache is not Host-accessible; bind CPU storage before executing this kernel".into(),
             ));
         }
-        let [batch, heads, seq, dim] = self.shape;
         if out.numel() == 0 {
             return Ok(());
         }
         let past_seq = self.past_seq();
         let cur_seq = self.current.shape[2];
+        let elem_bytes = self.dtype.storage_bytes(1);
+        let out_base = out.data_ptr_mut::<u8>();
 
-        // Copy raw storage elements directly per `(batch, head)` slab, quieting
-        // signaling NaNs in half formats so bit-exactness with widen->narrow holds
-        // without per-row F16<->F32 conversions or heap allocations.
+        // Write raw bytes directly (never forming overlapping `&mut [T]` slices
+        // over aliased in-place past prefixes), quieting signaling NaNs in half
+        // formats so bit-exactness with widen->narrow holds.
         #[inline]
-        fn copy_f16_quieting(src: &[u16], dst: &mut [u16]) {
-            debug_assert_eq!(src.len(), dst.len());
-            if std::ptr::eq(src.as_ptr(), dst.as_ptr()) {
+        unsafe fn write_f32_raw(src: &[f32], dst: *mut u8) {
+            if std::ptr::eq(src.as_ptr().cast::<u8>(), dst) {
                 return;
             }
-            // Branchless reduction auto-vectorizes cleanly to 16-wide SIMD comparisons.
-            let has_nan = src
-                .iter()
-                .fold(false, |acc, &v| acc | ((v & 0x7fff) > 0x7c00));
-            if !has_nan {
-                dst.copy_from_slice(src);
-                return;
-            }
-            for (d, &v) in dst.iter_mut().zip(src) {
-                *d = if (v & 0x7fff) > 0x7c00 { v | 0x0200 } else { v };
-            }
-        }
-        #[inline]
-        fn copy_bf16_quieting(src: &[u16], dst: &mut [u16]) {
-            debug_assert_eq!(src.len(), dst.len());
-            if std::ptr::eq(src.as_ptr(), dst.as_ptr()) {
-                return;
-            }
-            let has_nan = src
-                .iter()
-                .fold(false, |acc, &v| acc | ((v & 0x7fff) > 0x7f80));
-            if !has_nan {
-                dst.copy_from_slice(src);
-                return;
-            }
-            for (d, &v) in dst.iter_mut().zip(src) {
-                *d = if (v & 0x7fff) > 0x7f80 { v | 0x0040 } else { v };
-            }
-        }
-        #[inline]
-        fn copy_f32_quieting(src: &[f32], dst: &mut [f32]) {
-            if std::ptr::eq(src.as_ptr(), dst.as_ptr()) {
-                return;
-            }
-            dst.copy_from_slice(src);
-        }
-
-        let total_slabs = batch * heads;
-        let total_bytes = out.numel() * self.dtype.storage_bytes(1);
-        let parallel = total_slabs > 1 && total_bytes >= 512 * 1024;
-        #[derive(Clone, Copy)]
-        struct SendPtr(*mut u8);
-        // SAFETY: each `(b, h)` slab writes strictly disjoint output ranges
-        // `((b * heads + h) * seq * dim .. + seq * dim)`.
-        unsafe impl Send for SendPtr {}
-        unsafe impl Sync for SendPtr {}
-
-        let out_ptr = SendPtr(out.data_ptr_mut::<u8>());
-        let elem_align = match self.dtype {
-            DataType::Float32 => align_of::<f32>(),
-            DataType::Float16 | DataType::BFloat16 => align_of::<u16>(),
-            _ => 1,
-        };
-        let out_aligned = (out_ptr.0 as usize).is_multiple_of(elem_align);
-
-        // Unaligned-safe fallback for valid Host outputs whose base address is
-        // not aligned to the element type; preserves exact sNaN quieting.
-        #[inline]
-        unsafe fn write_unaligned_f32(src: &[f32], dst: *mut u8) {
-            // SAFETY: caller verified `dst` has `src.len() * 4` valid bytes.
+            // SAFETY: caller verified `dst` holds `src.len() * 4` valid bytes
+            // and is disjoint from `src` (shifted overlaps are staged upfront).
             unsafe {
                 std::ptr::copy_nonoverlapping(
                     src.as_ptr().cast::<u8>(),
@@ -406,12 +439,16 @@ impl<'a> Cache<'a> {
             }
         }
         #[inline]
-        unsafe fn write_unaligned_half(src: &[u16], dst: *mut u8, exp_mask: u16, quiet_bit: u16) {
+        unsafe fn write_half_raw(src: &[u16], dst: *mut u8, exp_mask: u16, quiet_bit: u16) {
+            if std::ptr::eq(src.as_ptr().cast::<u8>(), dst) {
+                return;
+            }
             let has_nan = src
                 .iter()
                 .fold(false, |acc, &v| acc | ((v & 0x7fff) > exp_mask));
             if !has_nan {
-                // SAFETY: caller verified `dst` has `src.len() * 2` valid bytes.
+                // SAFETY: caller verified `dst` holds `src.len() * 2` valid bytes
+                // and is disjoint from `src`.
                 unsafe {
                     std::ptr::copy_nonoverlapping(
                         src.as_ptr().cast::<u8>(),
@@ -421,16 +458,159 @@ impl<'a> Cache<'a> {
                 }
                 return;
             }
-            for (i, &v) in src.iter().enumerate() {
-                let q = if (v & 0x7fff) > exp_mask {
-                    v | quiet_bit
-                } else {
-                    v
-                };
-                // SAFETY: `dst` has `src.len() * 2` valid bytes.
-                unsafe { std::ptr::write_unaligned(dst.add(i * 2).cast::<u16>(), q) };
+            if (dst as usize).is_multiple_of(align_of::<u16>()) {
+                let dst_u16 = dst.cast::<u16>();
+                for (i, &v) in src.iter().enumerate() {
+                    let q = if (v & 0x7fff) > exp_mask {
+                        v | quiet_bit
+                    } else {
+                        v
+                    };
+                    // SAFETY: aligned and in-bounds for `src.len()` `u16` elements.
+                    unsafe { dst_u16.add(i).write(q) };
+                }
+            } else {
+                for (i, &v) in src.iter().enumerate() {
+                    let q = if (v & 0x7fff) > exp_mask {
+                        v | quiet_bit
+                    } else {
+                        v
+                    };
+                    // SAFETY: `dst` has `src.len() * 2` valid bytes.
+                    unsafe { std::ptr::write_unaligned(dst.add(i * 2).cast::<u16>(), q) };
+                }
             }
         }
+
+        // Detect shifted overlap between any `past` slab and the full output
+        // buffer (i.e. aliasing at a different stride/offset than the exact
+        // in-place identity `src_slab == dst_slab`): stage `past` slabs to a
+        // dense owned copy first so shifted aliases cannot clobber unread slabs.
+        let out_end_addr = {
+            let last_end_elems =
+                (batch - 1) * out_batch_stride + (heads - 1) * out_head_stride + seq * dim;
+            (out_base as usize).saturating_add(last_end_elems * elem_bytes)
+        };
+        let out_start_addr = out_base as usize;
+        let past_needs_staging = self.past.as_ref().is_some_and(|past| {
+            if past_seq == 0 {
+                return false;
+            }
+            let src_base = match &past.data {
+                Storage::F32(Cow::Borrowed(s)) => s.as_ptr().cast::<u8>() as usize,
+                Storage::F16(Cow::Borrowed(s)) | Storage::Bf16(Cow::Borrowed(s)) => {
+                    s.as_ptr().cast::<u8>() as usize
+                }
+                Storage::StridedF32(p, _) => (*p).cast::<u8>() as usize,
+                Storage::StridedF16(p, _) | Storage::StridedBf16(p, _) => {
+                    (*p).cast::<u8>() as usize
+                }
+                _ => return false,
+            };
+            let [pb, ph, ps, pd] = past.shape;
+            let src_end_elems = if past.sequence_major {
+                pb * ps * ph * pd
+            } else {
+                (pb - 1) * past.batch_stride + (ph - 1) * past.head_stride + ps * pd
+            };
+            let src_end = src_base.saturating_add(src_end_elems * elem_bytes);
+            if src_end <= out_start_addr || out_end_addr <= src_base {
+                return false;
+            }
+            // Exact in-place append: every `(b, h)` past slab already sits at
+            // the exact output slab address (and `cur` writes only to
+            // `past_seq..seq`, strictly disjoint from `0..past_seq`).
+            let exact_in_place = !past.sequence_major
+                && src_base == out_start_addr
+                && (heads <= 1 || past.head_stride == out_head_stride)
+                && (batch <= 1 || past.batch_stride == out_batch_stride);
+            !exact_in_place
+        });
+        let staged_past: Option<StoredTensor<'static>> = if past_needs_staging {
+            let past = self.past.as_ref().expect("past_needs_staging implies past");
+            let [pb, ph, ps, pd] = past.shape;
+            let total_elems = pb * ph * ps * pd;
+            let data = match &past.data {
+                Storage::F32(_) | Storage::StridedF32(_, _) => {
+                    let mut buf = Vec::with_capacity(total_elems);
+                    for b in 0..pb {
+                        for h in 0..ph {
+                            if !past.sequence_major {
+                                let off = b * past.batch_stride + h * past.head_stride;
+                                let s = unsafe { past.data.f32_slice(off, ps * pd).unwrap() };
+                                buf.extend_from_slice(s);
+                            } else {
+                                for s in 0..ps {
+                                    let off = ((b * ps + s) * ph + h) * pd;
+                                    let r = unsafe { past.data.f32_slice(off, pd).unwrap() };
+                                    buf.extend_from_slice(r);
+                                }
+                            }
+                        }
+                    }
+                    Storage::F32(Cow::Owned(buf))
+                }
+                Storage::F16(_) | Storage::StridedF16(_, _) => {
+                    let mut buf = Vec::with_capacity(total_elems);
+                    for b in 0..pb {
+                        for h in 0..ph {
+                            if !past.sequence_major {
+                                let off = b * past.batch_stride + h * past.head_stride;
+                                let s = unsafe { past.data.half_slice(off, ps * pd).unwrap() };
+                                buf.extend_from_slice(s);
+                            } else {
+                                for s in 0..ps {
+                                    let off = ((b * ps + s) * ph + h) * pd;
+                                    let r = unsafe { past.data.half_slice(off, pd).unwrap() };
+                                    buf.extend_from_slice(r);
+                                }
+                            }
+                        }
+                    }
+                    Storage::F16(Cow::Owned(buf))
+                }
+                Storage::Bf16(_) | Storage::StridedBf16(_, _) => {
+                    let mut buf = Vec::with_capacity(total_elems);
+                    for b in 0..pb {
+                        for h in 0..ph {
+                            if !past.sequence_major {
+                                let off = b * past.batch_stride + h * past.head_stride;
+                                let s = unsafe { past.data.half_slice(off, ps * pd).unwrap() };
+                                buf.extend_from_slice(s);
+                            } else {
+                                for s in 0..ps {
+                                    let off = ((b * ps + s) * ph + h) * pd;
+                                    let r = unsafe { past.data.half_slice(off, pd).unwrap() };
+                                    buf.extend_from_slice(r);
+                                }
+                            }
+                        }
+                    }
+                    Storage::Bf16(Cow::Owned(buf))
+                }
+            };
+            Some(StoredTensor {
+                data,
+                shape: past.shape,
+                sequence_major: false,
+                batch_stride: ph * ps * pd,
+                head_stride: ps * pd,
+            })
+        } else {
+            None
+        };
+        let past_src: Option<&StoredTensor<'_>> = staged_past.as_ref().or(self.past.as_ref());
+
+        let total_slabs = batch * heads;
+        let total_bytes = out.numel() * elem_bytes;
+        let parallel = total_slabs > 1 && total_bytes >= 512 * 1024;
+        #[derive(Clone, Copy)]
+        struct SendPtr(*mut u8);
+        // SAFETY: each `(b, h)` slab writes strictly disjoint output ranges
+        // validated non-overlapping above.
+        unsafe impl Send for SendPtr {}
+        unsafe impl Sync for SendPtr {}
+        let out_ptr = SendPtr(out_base);
 
         let write_slab = |src: &StoredTensor<'_>, dst_offset_elems: usize, slab: usize| {
             let [_, h_count, s_count, d_count] = src.shape;
@@ -439,143 +619,57 @@ impl<'a> Cache<'a> {
             }
             let b = slab / heads;
             let h = slab % heads;
+            let base_elem = b * out_batch_stride + h * out_head_stride + dst_offset_elems * dim;
             let ptr = out_ptr;
-            let base_elem = ((b * heads + h) * seq + dst_offset_elems) * dim;
+            let dst_bytes = unsafe { ptr.0.add(base_elem * elem_bytes) };
             match &src.data {
-                Storage::F32(data) => {
-                    if out_aligned {
-                        // SAFETY: aligned disjoint slab `base_elem..base_elem + s_count * d_count`.
-                        let dst = unsafe {
-                            std::slice::from_raw_parts_mut(
-                                ptr.0.cast::<f32>().add(base_elem),
-                                s_count * d_count,
-                            )
-                        };
-                        if !src.sequence_major {
-                            let src_off = b * src.batch_stride + h * src.head_stride;
-                            copy_f32_quieting(&data[src_off..src_off + s_count * d_count], dst);
-                        } else {
-                            for s in 0..s_count {
-                                let src_off = ((b * s_count + s) * h_count + h) * d_count;
-                                copy_f32_quieting(
-                                    &data[src_off..src_off + d_count],
-                                    &mut dst[s * d_count..(s + 1) * d_count],
-                                );
-                            }
+                Storage::F32(_) | Storage::StridedF32(_, _) => {
+                    if !src.sequence_major {
+                        let src_off = b * src.batch_stride + h * src.head_stride;
+                        unsafe {
+                            let s = src.data.f32_slice(src_off, s_count * d_count).unwrap();
+                            write_f32_raw(s, dst_bytes);
                         }
                     } else {
-                        let dst_bytes = unsafe { ptr.0.add(base_elem * 4) };
-                        if !src.sequence_major {
-                            let src_off = b * src.batch_stride + h * src.head_stride;
+                        for s in 0..s_count {
+                            let src_off = ((b * s_count + s) * h_count + h) * d_count;
                             unsafe {
-                                write_unaligned_f32(
-                                    &data[src_off..src_off + s_count * d_count],
-                                    dst_bytes,
-                                );
-                            }
-                        } else {
-                            for s in 0..s_count {
-                                let src_off = ((b * s_count + s) * h_count + h) * d_count;
-                                unsafe {
-                                    write_unaligned_f32(
-                                        &data[src_off..src_off + d_count],
-                                        dst_bytes.add(s * d_count * 4),
-                                    );
-                                }
+                                let r = src.data.f32_slice(src_off, d_count).unwrap();
+                                write_f32_raw(r, dst_bytes.add(s * d_count * 4));
                             }
                         }
                     }
                 }
-                Storage::F16(data) => {
-                    if out_aligned {
-                        let dst = unsafe {
-                            std::slice::from_raw_parts_mut(
-                                ptr.0.cast::<u16>().add(base_elem),
-                                s_count * d_count,
-                            )
-                        };
-                        if !src.sequence_major {
-                            let src_off = b * src.batch_stride + h * src.head_stride;
-                            copy_f16_quieting(&data[src_off..src_off + s_count * d_count], dst);
-                        } else {
-                            for s in 0..s_count {
-                                let src_off = ((b * s_count + s) * h_count + h) * d_count;
-                                copy_f16_quieting(
-                                    &data[src_off..src_off + d_count],
-                                    &mut dst[s * d_count..(s + 1) * d_count],
-                                );
-                            }
+                Storage::F16(_) | Storage::StridedF16(_, _) => {
+                    if !src.sequence_major {
+                        let src_off = b * src.batch_stride + h * src.head_stride;
+                        unsafe {
+                            let s = src.data.half_slice(src_off, s_count * d_count).unwrap();
+                            write_half_raw(s, dst_bytes, 0x7c00, 0x0200);
                         }
                     } else {
-                        let dst_bytes = unsafe { ptr.0.add(base_elem * 2) };
-                        if !src.sequence_major {
-                            let src_off = b * src.batch_stride + h * src.head_stride;
+                        for s in 0..s_count {
+                            let src_off = ((b * s_count + s) * h_count + h) * d_count;
                             unsafe {
-                                write_unaligned_half(
-                                    &data[src_off..src_off + s_count * d_count],
-                                    dst_bytes,
-                                    0x7c00,
-                                    0x0200,
-                                );
-                            }
-                        } else {
-                            for s in 0..s_count {
-                                let src_off = ((b * s_count + s) * h_count + h) * d_count;
-                                unsafe {
-                                    write_unaligned_half(
-                                        &data[src_off..src_off + d_count],
-                                        dst_bytes.add(s * d_count * 2),
-                                        0x7c00,
-                                        0x0200,
-                                    );
-                                }
+                                let r = src.data.half_slice(src_off, d_count).unwrap();
+                                write_half_raw(r, dst_bytes.add(s * d_count * 2), 0x7c00, 0x0200);
                             }
                         }
                     }
                 }
-                Storage::Bf16(data) => {
-                    if out_aligned {
-                        let dst = unsafe {
-                            std::slice::from_raw_parts_mut(
-                                ptr.0.cast::<u16>().add(base_elem),
-                                s_count * d_count,
-                            )
-                        };
-                        if !src.sequence_major {
-                            let src_off = b * src.batch_stride + h * src.head_stride;
-                            copy_bf16_quieting(&data[src_off..src_off + s_count * d_count], dst);
-                        } else {
-                            for s in 0..s_count {
-                                let src_off = ((b * s_count + s) * h_count + h) * d_count;
-                                copy_bf16_quieting(
-                                    &data[src_off..src_off + d_count],
-                                    &mut dst[s * d_count..(s + 1) * d_count],
-                                );
-                            }
+                Storage::Bf16(_) | Storage::StridedBf16(_, _) => {
+                    if !src.sequence_major {
+                        let src_off = b * src.batch_stride + h * src.head_stride;
+                        unsafe {
+                            let s = src.data.half_slice(src_off, s_count * d_count).unwrap();
+                            write_half_raw(s, dst_bytes, 0x7f80, 0x0040);
                         }
                     } else {
-                        let dst_bytes = unsafe { ptr.0.add(base_elem * 2) };
-                        if !src.sequence_major {
-                            let src_off = b * src.batch_stride + h * src.head_stride;
+                        for s in 0..s_count {
+                            let src_off = ((b * s_count + s) * h_count + h) * d_count;
                             unsafe {
-                                write_unaligned_half(
-                                    &data[src_off..src_off + s_count * d_count],
-                                    dst_bytes,
-                                    0x7f80,
-                                    0x0040,
-                                );
-                            }
-                        } else {
-                            for s in 0..s_count {
-                                let src_off = ((b * s_count + s) * h_count + h) * d_count;
-                                unsafe {
-                                    write_unaligned_half(
-                                        &data[src_off..src_off + d_count],
-                                        dst_bytes.add(s * d_count * 2),
-                                        0x7f80,
-                                        0x0040,
-                                    );
-                                }
+                                let r = src.data.half_slice(src_off, d_count).unwrap();
+                                write_half_raw(r, dst_bytes.add(s * d_count * 2), 0x7f80, 0x0040);
                             }
                         }
                     }
@@ -584,7 +678,7 @@ impl<'a> Cache<'a> {
         };
 
         let run_slab = |slab: usize| {
-            if let Some(past) = &self.past {
+            if let Some(past) = past_src {
                 write_slab(past, 0, slab);
             }
             if cur_seq > 0 {
@@ -615,6 +709,9 @@ impl<'a> Cache<'a> {
         let borrowed = |tensor: &StoredTensor<'_>| match &tensor.data {
             Storage::F32(data) => matches!(data, Cow::Borrowed(_)),
             Storage::F16(data) | Storage::Bf16(data) => matches!(data, Cow::Borrowed(_)),
+            Storage::StridedF32(_, _) | Storage::StridedF16(_, _) | Storage::StridedBf16(_, _) => {
+                true
+            }
         };
         borrowed(&self.current) && self.past.as_ref().is_none_or(borrowed)
     }
@@ -795,5 +892,69 @@ mod tests {
         assert_eq!(&raw[1..1 + aligned.bytes.len()], &aligned.bytes[..]);
         assert_eq!(raw[0], 0xAA);
         assert_eq!(raw[1 + aligned.bytes.len()], 0xAA);
+    }
+
+    #[test]
+    fn write_present_appends_in_place_into_capacity_strided_bhsd_without_touching_padding() {
+        let (heads, cap, past_seq, cur_seq, dim) = (2, 6, 2, 1, 4);
+        let head_stride = cap * dim;
+        let batch_stride = heads * head_stride;
+        let sentinel: u16 = 0x55AA;
+        let mut backing = vec![sentinel; batch_stride];
+        for h in 0..heads {
+            for s in 0..past_seq {
+                for d in 0..dim {
+                    backing[h * head_stride + s * dim + d] =
+                        half::f16::from_f32((h * 10 + s * 4 + d) as f32).to_bits();
+                }
+            }
+        }
+        let cur_vals: Vec<f32> = (0..heads * cur_seq * dim)
+            .map(|i| 100.0 + i as f32)
+            .collect();
+        let cur = Owned::f16(&[1, heads, cur_seq, dim], &cur_vals);
+        let past_shape = [1usize, heads, past_seq, dim];
+        let pres_shape = [1usize, heads, past_seq + cur_seq, dim];
+        let strides = [batch_stride as i64, head_stride as i64, dim as i64, 1];
+        let past_ptr = backing.as_ptr();
+        let past_view = TensorView::new(
+            onnx_runtime_ep_api::DevicePtr(past_ptr.cast()),
+            DataType::Float16,
+            &past_shape,
+            &strides,
+            onnx_runtime_ir::DeviceId::cpu(),
+        );
+        let cur_view = cur.view();
+        let cache = Cache::new(&cur_view, Some(&past_view), "K", None).unwrap();
+        assert!(cache.borrows_storage());
+        let mut pres_out = TensorMut::new(
+            onnx_runtime_ep_api::DevicePtrMut(backing.as_mut_ptr().cast()),
+            DataType::Float16,
+            &pres_shape,
+            &strides,
+            onnx_runtime_ir::DeviceId::cpu(),
+        );
+        cache.write_present(&mut pres_out).unwrap();
+        for h in 0..heads {
+            for s in 0..past_seq {
+                for d in 0..dim {
+                    assert_eq!(
+                        backing[h * head_stride + s * dim + d],
+                        half::f16::from_f32((h * 10 + s * 4 + d) as f32).to_bits()
+                    );
+                }
+            }
+            for d in 0..dim {
+                assert_eq!(
+                    backing[h * head_stride + past_seq * dim + d],
+                    half::f16::from_f32(100.0 + (h * dim + d) as f32).to_bits()
+                );
+            }
+            for s in past_seq + cur_seq..cap {
+                for d in 0..dim {
+                    assert_eq!(backing[h * head_stride + s * dim + d], sentinel);
+                }
+            }
+        }
     }
 }

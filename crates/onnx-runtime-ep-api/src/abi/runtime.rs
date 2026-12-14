@@ -376,7 +376,8 @@ pub(super) struct PluginKernelShared {
     pub(super) host_provider: Arc<dyn crate::ExecutionProvider>,
     pub(super) resource_domain: Option<crate::resources::ResourceDomain>,
     pub(super) scratch_peak: Arc<AtomicUsize>,
-    pub(super) input_bindings: Vec<super::host::ComputeInputBinding>,
+    pub(super) input_bindings: super::host::CompiledInputBindings,
+    pub(super) context_scratch: Mutex<Vec<super::host::HostContextScratch>>,
     pub(super) device_contract: Option<super::device::DeviceContract>,
 }
 
@@ -760,8 +761,8 @@ impl PluginCompiledKernel {
         // subgraph in the process behind one lock, which is the opposite of
         // why the state is per-thread in the first place.
         drop(states);
-        let bytes = context.byte_size();
         let _span = onnx_runtime_tracer::global_context().map(|trace| {
+            let bytes = context.byte_size();
             let span = trace
                 .span(
                     format!("plugin_fused_{}", self.shared.index),
@@ -846,15 +847,30 @@ impl Kernel for PluginCompiledKernel {
             }
             return super::device::execute(&self.shared, contract, inputs, outputs, |_| Ok(()));
         }
+        let scratch = self
+            .shared
+            .context_scratch
+            .lock()
+            .ok()
+            .and_then(|mut pool| pool.pop())
+            .unwrap_or_default();
         let context = self.compute(
-            if self.shared.input_bindings.is_empty() {
-                HostKernelContext::new(inputs, outputs)?
-            } else {
-                HostKernelContext::new_with_bindings(inputs, outputs, &self.shared.input_bindings)?
-            },
+            HostKernelContext::new_with_compiled_bindings(
+                inputs,
+                outputs,
+                &self.shared.input_bindings,
+                scratch,
+            )?,
             kernel_execution_context,
         )?;
-        context.require_compact_kv_outputs_acquired()?;
+        let compact_check = context.require_compact_kv_outputs_acquired();
+        let scratch = context.into_scratch();
+        if let Ok(mut pool) = self.shared.context_scratch.lock()
+            && pool.len() < 4
+        {
+            pool.push(scratch);
+        }
+        compact_check?;
         Ok(())
     }
 
@@ -873,16 +889,12 @@ impl Kernel for PluginCompiledKernel {
             EpError::KernelFailed("plugin kernel was compiled with static output allocation".into())
         })?;
         self.compute(
-            if self.shared.input_bindings.is_empty() {
-                HostKernelContext::dynamic(inputs, dtypes, requested)?
-            } else {
-                HostKernelContext::dynamic_with_bindings(
-                    inputs,
-                    dtypes,
-                    requested,
-                    &self.shared.input_bindings,
-                )?
-            },
+            HostKernelContext::dynamic_with_compiled_bindings(
+                inputs,
+                dtypes,
+                requested,
+                &self.shared.input_bindings,
+            )?,
             kernel_execution_context,
         )?
         .into_dynamic_outputs()
@@ -902,7 +914,7 @@ impl Kernel for PluginCompiledKernel {
         let dtypes = self.shared.dynamic_output_dtypes.as_ref().ok_or_else(|| {
             EpError::KernelFailed("plugin kernel was compiled with static output allocation".into())
         })?;
-        let mut context = HostKernelContext::dynamic_with_bindings(
+        let mut context = HostKernelContext::dynamic_with_compiled_bindings(
             inputs,
             dtypes,
             requested,

@@ -261,16 +261,29 @@ impl NativeDecodeSession {
             self.current_len = target_len;
             return Ok(());
         }
-        if let Some(state) = &mut self.cpu_kv {
-            // Append-only persistent buffers preserve rows [0, target_len), so a
-            // rewind is just shrinking the exposed logical length; the next
-            // appended step overwrites [target_len, ...) in place.
-            state.set_logical_len(target_len)?;
-            if target_len == 0 {
-                self.last_conditioning = None;
+        if self.cpu_kv.is_some() && target_len == 0 {
+            // Stage the replacement host map before shrinking `cpu_kv` so a
+            // failed allocation leaves both stores at their prior cursor.
+            let initial = self.initial_replacement_map()?;
+            if let Some(state) = &mut self.cpu_kv {
+                state.set_logical_len(0)?;
             }
-            self.current_len = target_len;
+            self.past = initial;
+            self.last_conditioning = None;
+            self.current_len = 0;
             return Ok(());
+        }
+        if let Some(state) = &mut self.cpu_kv {
+            if self.past.is_empty() {
+                state.set_logical_len(target_len)?;
+                self.current_len = target_len;
+                return Ok(());
+            }
+            // Hybrid `cpu_kv` + `self.past`: validate `cpu_kv` rewind first,
+            // fall through to stage `self.past` prefix slicing below, and
+            // commit `cpu_kv.set_logical_len(target_len)` only after `self.past`
+            // succeeds.
+            state.validate_logical_len(target_len)?;
         }
         if target_len == 0 {
             if self.try_reset_shared_past_in_place()? {
@@ -318,7 +331,11 @@ impl NativeDecodeSession {
                 rewound.insert_owned(name, sliced, value.shape.len())?;
             }
         }
-        self.past = rewound.finish()?;
+        let finished = rewound.finish()?;
+        if let Some(state) = &mut self.cpu_kv {
+            state.set_logical_len(target_len)?;
+        }
+        self.past = finished;
         self.current_len = target_len;
         Ok(())
     }

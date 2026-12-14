@@ -217,6 +217,7 @@ pub enum ExtensionAdmissionError {
 const V1: SchemaVersion = INITIAL_SCHEMA_VERSION;
 
 pub const TAGGED_JSON_V1: ExtensionId = ExtensionId::new("tagged-json", "v1");
+pub const TAGGED_FUNCTION_XML_V1: ExtensionId = ExtensionId::new("tagged-function-xml", "v1");
 pub const CHANNEL_XML_V1: ExtensionId = ExtensionId::new("channel-xml", "v1");
 pub const FUNCTION_KEY_JSON_V1: ExtensionId = ExtensionId::new("function-key-json", "v1");
 pub const ATEM_XML_V1: ExtensionId = ExtensionId::new("atem-xml", "v1");
@@ -295,6 +296,16 @@ pub const BUILTIN_EXTENSIONS: &[ExtensionDescriptor] = &[
     },
     ExtensionDescriptor {
         id: TAGGED_JSON_V1,
+        surface: ExtensionSurface::ToolProtocol,
+        schema_floor: TOOL_PROTOCOL_SCHEMA_VERSION,
+        declaration: "package.tool_protocol",
+        normative_reference: "§4.3a, §15",
+        admission_consumer: "onnx_genai_metadata::tool_protocol::resolve",
+        fallback: FallbackClass::SemanticRequired,
+        status: SupportStatus::Implemented,
+    },
+    ExtensionDescriptor {
+        id: TAGGED_FUNCTION_XML_V1,
         surface: ExtensionSurface::ToolProtocol,
         schema_floor: TOOL_PROTOCOL_SCHEMA_VERSION,
         declaration: "package.tool_protocol",

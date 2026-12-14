@@ -830,8 +830,18 @@ impl PreparedImport {
             == onnx_genai_metadata::SequenceInputKind::TokenIds
             && module.supports_logits_indices())
         .then_some("logits_indices");
-        let fixed_qsa = matches!(&device, crate::NativeDecodeDevice::Plugin { provider_name, .. } if provider_name == "metal")
-            && std::env::var_os("NXRT_DRIFT_FIXED_QSA_CACHE").is_none_or(|value| value != "0");
+        let fixed_qsa = matches!(
+            &device,
+            crate::NativeDecodeDevice::Plugin {
+                provider_name,
+                registration_name,
+                ..
+            } if provider_name == "metal"
+                || registration_name
+                    .as_deref()
+                    .is_some_and(|name| name == "metal" || name.ends_with(":metal"))
+        ) && std::env::var_os("NXRT_DRIFT_FIXED_QSA_CACHE")
+            .is_none_or(|value| value != "0");
         let profile_context = options
             .context_limit
             .map_or(source_context, |limit| source_context.min(limit.get()));
@@ -870,14 +880,23 @@ impl PreparedImport {
         // This sealed product already owns the actual header-derived tokenizer.
         // There is no package-relative tokenizer artifact to materialize or
         // reopen: omit artifacts rather than inventing a source.gguf filename.
-        facts.insert(
-            "package".into(),
-            serde_json::json!({"tokenizer":{
-                "vocab_size":tokenizer_vocab,
-                "byte_level":byte_level,
-                "special_tokens":tokenizer_product.facts,
-            }}),
-        );
+        let mut package = serde_json::json!({"tokenizer":{
+            "vocab_size":tokenizer_vocab,
+            "byte_level":byte_level,
+            "special_tokens":tokenizer_product.facts,
+        }});
+        if let Some(protocol) = chat_template.as_ref().and_then(|template| {
+            onnx_genai_metadata::ToolProtocol::from_chat_template_source(
+                template.tool_source().unwrap_or_else(|| template.source()),
+            )
+        }) {
+            let (identity, version) = protocol.declaration();
+            package["tool_protocol"] = serde_json::json!({
+                "identity": identity,
+                "version": version,
+            });
+        }
+        facts.insert("package".into(), package);
         // This is a newly generated admitted IR product, not a file workflow.
         // Its actual keyed source travels in the prepared capability; declaring
         // a relative graph_weights path here would invent a second file source.

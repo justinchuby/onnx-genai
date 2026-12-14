@@ -415,58 +415,67 @@ impl IntegerRowDot {
             |row: usize| &activations[row * activation_stride..(row + 1) * activation_stride];
         match self.kind {
             IntegerKind::Q8K(format) => {
+                // Keep a 64-row slice of quantized activations L2-resident across
+                // all output features in the strip (eliminates repeated L3/DRAM
+                // streaming on long prefill chunks when `rows > 64`).
+                const ROW_TILE: usize = 64;
                 let tile_gemm16 = format.tile_gemm16_dot();
                 let tile_gemm8 = format.tile_gemm8_dot();
                 let tile_gemm4 = format.tile_gemm4_dot();
                 let tile_dot = format.tile_dot();
                 let row_dot = format.row_dot();
-                let mut feature = features.start;
-                while feature + q8_k::TILE <= features.end {
-                    let tile = std::array::from_fn(|lane| weights(feature + lane));
-                    let mut row = 0;
-                    if let Some(gemm16) = tile_gemm16 {
-                        while row + q8_k::GEMM_ROWS16 <= rows {
-                            let a16 = std::array::from_fn(|offset| activation(row + offset));
-                            for (offset, dots) in gemm16(tile, a16).into_iter().enumerate() {
-                                for (lane, dot) in dots.into_iter().enumerate() {
-                                    emit(row + offset, feature + lane, dot);
+                for row_start in (0..rows).step_by(ROW_TILE) {
+                    let row_end = (row_start + ROW_TILE).min(rows);
+                    let mut feature = features.start;
+                    while feature + q8_k::TILE <= features.end {
+                        let tile = std::array::from_fn(|lane| weights(feature + lane));
+                        let mut row = row_start;
+                        if let Some(gemm16) = tile_gemm16 {
+                            while row + q8_k::GEMM_ROWS16 <= row_end {
+                                let a16 = std::array::from_fn(|offset| activation(row + offset));
+                                for (offset, dots) in gemm16(tile, a16).into_iter().enumerate() {
+                                    for (lane, dot) in dots.into_iter().enumerate() {
+                                        emit(row + offset, feature + lane, dot);
+                                    }
                                 }
+                                row += q8_k::GEMM_ROWS16;
                             }
-                            row += q8_k::GEMM_ROWS16;
                         }
-                    }
-                    if let Some(gemm8) = tile_gemm8 {
-                        while row + q8_k::GEMM_ROWS8 <= rows {
-                            let a8 = std::array::from_fn(|offset| activation(row + offset));
-                            for (offset, dots) in gemm8(tile, a8).into_iter().enumerate() {
-                                for (lane, dot) in dots.into_iter().enumerate() {
-                                    emit(row + offset, feature + lane, dot);
+                        if let Some(gemm8) = tile_gemm8 {
+                            while row + q8_k::GEMM_ROWS8 <= row_end {
+                                let a8 = std::array::from_fn(|offset| activation(row + offset));
+                                for (offset, dots) in gemm8(tile, a8).into_iter().enumerate() {
+                                    for (lane, dot) in dots.into_iter().enumerate() {
+                                        emit(row + offset, feature + lane, dot);
+                                    }
                                 }
+                                row += q8_k::GEMM_ROWS8;
                             }
-                            row += q8_k::GEMM_ROWS8;
                         }
-                    }
-                    if let Some(gemm4) = tile_gemm4 {
-                        while row + q8_k::GEMM_ROWS <= rows {
-                            let a4 = std::array::from_fn(|offset| activation(row + offset));
-                            for (offset, dots) in gemm4(tile, a4).into_iter().enumerate() {
-                                for (lane, dot) in dots.into_iter().enumerate() {
-                                    emit(row + offset, feature + lane, dot);
+                        if let Some(gemm4) = tile_gemm4 {
+                            while row + q8_k::GEMM_ROWS <= row_end {
+                                let a4 = std::array::from_fn(|offset| activation(row + offset));
+                                for (offset, dots) in gemm4(tile, a4).into_iter().enumerate() {
+                                    for (lane, dot) in dots.into_iter().enumerate() {
+                                        emit(row + offset, feature + lane, dot);
+                                    }
                                 }
+                                row += q8_k::GEMM_ROWS;
                             }
-                            row += q8_k::GEMM_ROWS;
                         }
-                    }
-                    for row in row..rows {
-                        for (lane, dot) in tile_dot(tile, activation(row)).into_iter().enumerate() {
-                            emit(row, feature + lane, dot);
+                        for row in row..row_end {
+                            for (lane, dot) in
+                                tile_dot(tile, activation(row)).into_iter().enumerate()
+                            {
+                                emit(row, feature + lane, dot);
+                            }
                         }
+                        feature += q8_k::TILE;
                     }
-                    feature += q8_k::TILE;
-                }
-                for feature in feature..features.end {
-                    for row in 0..rows {
-                        emit(row, feature, row_dot(weights(feature), activation(row)));
+                    for feature in feature..features.end {
+                        for row in row_start..row_end {
+                            emit(row, feature, row_dot(weights(feature), activation(row)));
+                        }
                     }
                 }
             }
@@ -591,68 +600,119 @@ impl IntegerRowDot {
                 rows8.len()
             )));
         }
+        const ROW_TILE: usize = 64;
         let rows8_dot = q8_k::rows8_dot();
         let rows8_gemm_dot = q8_k::rows8_gemm_dot();
         let rows8_gemm8_dot = q8_k::rows8_gemm8_dot();
         let rows8_gemm16_dot = q8_k::rows8_gemm16_dot();
+        let rows16_gemm8_dot = q8_k::rows16_gemm8_dot();
+        let rows16_gemm4_dot = q8_k::rows16_gemm4_dot();
         let grouped = n / ROWS8 * ROWS8;
         let activation =
             |row: usize| &activations[row * activation_stride..(row + 1) * activation_stride];
-        let mut feature = features.start;
-        while feature < features.end {
-            if feature.is_multiple_of(ROWS8) && feature + ROWS8 <= features.end.min(grouped) {
-                let group = &rows8[feature / ROWS8 * group_stride..][..group_stride];
-                let mut row = 0;
-                if let Some(gemm16) = rows8_gemm16_dot {
-                    while row + GEMM_ROWS16 <= rows {
+        for row_start in (0..rows).step_by(ROW_TILE) {
+            let row_end = (row_start + ROW_TILE).min(rows);
+            let mut feature = features.start;
+            while feature < features.end {
+                if feature.is_multiple_of(ROWS8)
+                    && feature + 2 * ROWS8 <= features.end.min(grouped)
+                    && row_end - row_start >= GEMM_ROWS
+                    && (rows16_gemm8_dot.is_some() || rows16_gemm4_dot.is_some())
+                {
+                    let g0 = &rows8[feature / ROWS8 * group_stride..][..group_stride];
+                    let g1 = &rows8[(feature / ROWS8 + 1) * group_stride..][..group_stride];
+                    let mut row = row_start;
+                    if let Some(gemm16_8) = rows16_gemm8_dot {
+                        while row + GEMM_ROWS8 <= row_end {
+                            let tile = std::array::from_fn(|offset| activation(row + offset));
+                            for (offset, dots) in gemm16_8(g0, g1, tile).into_iter().enumerate() {
+                                for (lane, dot) in dots.into_iter().enumerate() {
+                                    emit(row + offset, feature + lane, dot);
+                                }
+                            }
+                            row += GEMM_ROWS8;
+                        }
+                    }
+                    if let Some(gemm16_4) = rows16_gemm4_dot {
+                        while row + GEMM_ROWS <= row_end {
+                            let tile = std::array::from_fn(|offset| activation(row + offset));
+                            for (offset, dots) in gemm16_4(g0, g1, tile).into_iter().enumerate() {
+                                for (lane, dot) in dots.into_iter().enumerate() {
+                                    emit(row + offset, feature + lane, dot);
+                                }
+                            }
+                            row += GEMM_ROWS;
+                        }
+                    }
+                    for row in row..row_end {
+                        let act = activation(row);
+                        for (lane, dot) in rows8_dot(g0, act).into_iter().enumerate() {
+                            emit(row, feature + lane, dot);
+                        }
+                        for (lane, dot) in rows8_dot(g1, act).into_iter().enumerate() {
+                            emit(row, feature + ROWS8 + lane, dot);
+                        }
+                    }
+                    feature += 2 * ROWS8;
+                    continue;
+                }
+                if feature.is_multiple_of(ROWS8) && feature + ROWS8 <= features.end.min(grouped) {
+                    let group = &rows8[feature / ROWS8 * group_stride..][..group_stride];
+                    let mut row = row_start;
+                    if let Some(gemm16) = rows8_gemm16_dot {
+                        while row + GEMM_ROWS16 <= row_end {
+                            let tile = std::array::from_fn(|offset| activation(row + offset));
+                            for (offset, dots) in gemm16(group, tile).into_iter().enumerate() {
+                                for (lane, dot) in dots.into_iter().enumerate() {
+                                    emit(row + offset, feature + lane, dot);
+                                }
+                            }
+                            row += GEMM_ROWS16;
+                        }
+                    }
+                    if let Some(gemm8) = rows8_gemm8_dot {
+                        while row + GEMM_ROWS8 <= row_end {
+                            let tile = std::array::from_fn(|offset| activation(row + offset));
+                            for (offset, dots) in gemm8(group, tile).into_iter().enumerate() {
+                                for (lane, dot) in dots.into_iter().enumerate() {
+                                    emit(row + offset, feature + lane, dot);
+                                }
+                            }
+                            row += GEMM_ROWS8;
+                        }
+                    }
+                    while row + GEMM_ROWS <= row_end {
                         let tile = std::array::from_fn(|offset| activation(row + offset));
-                        for (offset, dots) in gemm16(group, tile).into_iter().enumerate() {
+                        for (offset, dots) in rows8_gemm_dot(group, tile).into_iter().enumerate() {
                             for (lane, dot) in dots.into_iter().enumerate() {
                                 emit(row + offset, feature + lane, dot);
                             }
                         }
-                        row += GEMM_ROWS16;
+                        row += GEMM_ROWS;
                     }
-                }
-                if let Some(gemm8) = rows8_gemm8_dot {
-                    while row + GEMM_ROWS8 <= rows {
-                        let tile = std::array::from_fn(|offset| activation(row + offset));
-                        for (offset, dots) in gemm8(group, tile).into_iter().enumerate() {
-                            for (lane, dot) in dots.into_iter().enumerate() {
-                                emit(row + offset, feature + lane, dot);
-                            }
-                        }
-                        row += GEMM_ROWS8;
-                    }
-                }
-                while row + GEMM_ROWS <= rows {
-                    let tile = std::array::from_fn(|offset| activation(row + offset));
-                    for (offset, dots) in rows8_gemm_dot(group, tile).into_iter().enumerate() {
-                        for (lane, dot) in dots.into_iter().enumerate() {
-                            emit(row + offset, feature + lane, dot);
+                    for row in row..row_end {
+                        for (lane, dot) in rows8_dot(group, activation(row)).into_iter().enumerate()
+                        {
+                            emit(row, feature + lane, dot);
                         }
                     }
-                    row += GEMM_ROWS;
+                    feature += ROWS8;
+                    continue;
                 }
-                for row in row..rows {
-                    for (lane, dot) in rows8_dot(group, activation(row)).into_iter().enumerate() {
-                        emit(row, feature + lane, dot);
-                    }
-                }
-                feature += ROWS8;
-                continue;
+                let stop = features.end.min((feature / ROWS8 + 1) * ROWS8);
+                let sub_acts =
+                    &activations[row_start * activation_stride..row_end * activation_stride];
+                self.strip(
+                    packed,
+                    row_bytes,
+                    sub_acts,
+                    activation_stride,
+                    row_end - row_start,
+                    feature..stop,
+                    |r, f, v| emit(row_start + r, f, v),
+                )?;
+                feature = stop;
             }
-            let stop = features.end.min((feature / ROWS8 + 1) * ROWS8);
-            self.strip(
-                packed,
-                row_bytes,
-                activations,
-                activation_stride,
-                rows,
-                feature..stop,
-                &mut emit,
-            )?;
-            feature = stop;
         }
         Ok(())
     }

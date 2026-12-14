@@ -87,6 +87,7 @@ jobs:
           "$DRIFT_CRATE/native/build-backend.sh" "$DRIFT_CHECKOUT" "$BACKEND" \
             "drift-artifacts/$BACKEND_LIBRARY" -- --jobs=4
           cargo build --locked --release -p onnx-runtime-ep-drift-plugin --lib
+          cargo test --locked --release -p onnx-runtime-ep-drift-plugin --lib
           cp "target/release/$PLUGIN_LIBRARY" drift-artifacts/
       - name: Build Linux OpenGL ES backend
         if: runner.os == 'Linux'

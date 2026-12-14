@@ -59,14 +59,23 @@ pub(crate) fn resolve_native_decode_device(
                     bridge.lib.display()
                 );
             }
-            let plugin_host_resources = bridge
-                .registration_name
-                .starts_with("ml_drift")
-                .then_some(crate::NativePluginHostResources::MappedWeights);
+            let explicit_host_resources = bridge
+                .options
+                .iter()
+                .any(|(key, _)| key == "nxrt.host_resources" || key == "host_resources");
+            let SplitPluginBridgeOptions {
+                host_resources: mut plugin_host_resources,
+                forwarded: forwarded_options,
+            } = split_plugin_bridge_options(&bridge.options)?;
+            if !explicit_host_resources && bridge.registration_name.starts_with("ml_drift") {
+                plugin_host_resources = Some(crate::NativePluginHostResources::MappedWeights);
+            }
+            let plugin_session_options =
+                onnx_runtime_ep_api::abi::PluginSessionOptions::new(forwarded_options)?;
             let device = validate_native_decode_device(NativeDecodeDevice::Plugin {
                 library: bridge.lib,
                 registration_name: Some(bridge.registration_name),
-                session_options: Default::default(),
+                session_options: plugin_session_options,
                 provider_name: bridge.provider_name,
                 require_full_graph: session_options.session_config_entries.iter().any(
                     |(key, value)| {
@@ -102,6 +111,42 @@ pub(crate) fn resolve_native_decode_device(
             )
         }
     }
+}
+
+#[cfg(feature = "native-backend")]
+#[derive(Debug)]
+struct SplitPluginBridgeOptions {
+    host_resources: Option<crate::NativePluginHostResources>,
+    forwarded: Vec<(String, String)>,
+}
+
+#[cfg(feature = "native-backend")]
+fn split_plugin_bridge_options(
+    options: &[(String, String)],
+) -> anyhow::Result<SplitPluginBridgeOptions> {
+    let mut host_resources = None;
+    let mut forwarded = Vec::with_capacity(options.len());
+    for (key, value) in options {
+        if key == "nxrt.host_resources" || key == "host_resources" {
+            match value.as_str() {
+                "mapped" | "mapped_weights" => {
+                    host_resources = Some(crate::NativePluginHostResources::MappedWeights);
+                }
+                "none" => {
+                    host_resources = None;
+                }
+                other => {
+                    anyhow::bail!("invalid plugin option {key}={other:?}; use 'mapped' or 'none'");
+                }
+            }
+        } else {
+            forwarded.push((key.clone(), value.clone()));
+        }
+    }
+    Ok(SplitPluginBridgeOptions {
+        host_resources,
+        forwarded,
+    })
 }
 
 /// Say which device a native decode session resolved to, and why.
@@ -2287,6 +2332,38 @@ mod tests {
         assert_eq!(kv_config.page_size_bytes, None);
         assert!(!kv_config.page_geometry_required);
         assert_eq!(kv_config.bytes_per_token(), None);
+    }
+
+    #[cfg(feature = "native-backend")]
+    #[test]
+    fn plugin_bridge_options_split_host_resources_and_forward_others() {
+        let options = vec![
+            ("nxrt.host_resources".to_string(), "mapped".to_string()),
+            ("drift.mode".to_string(), "fast".to_string()),
+        ];
+        let split = split_plugin_bridge_options(&options).unwrap();
+        assert_eq!(
+            split.host_resources,
+            Some(crate::NativePluginHostResources::MappedWeights)
+        );
+        assert_eq!(
+            split.forwarded,
+            vec![("drift.mode".to_string(), "fast".to_string())]
+        );
+
+        let cleared = vec![
+            ("nxrt.host_resources".to_string(), "mapped".to_string()),
+            ("host_resources".to_string(), "none".to_string()),
+        ];
+        let split = split_plugin_bridge_options(&cleared).unwrap();
+        assert_eq!(split.host_resources, None);
+        assert!(split.forwarded.is_empty());
+
+        let invalid = vec![("nxrt.host_resources".to_string(), "bogus".to_string())];
+        let error = split_plugin_bridge_options(&invalid)
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("nxrt.host_resources"), "{error}");
     }
 }
 

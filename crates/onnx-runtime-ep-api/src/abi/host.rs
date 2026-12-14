@@ -552,12 +552,145 @@ impl HostFixedInput {
         )
         .with_backing(crate::TensorBacking::ExternalMmap(self.region))
     }
+
+    fn matches_caller(&self, input: &TensorView<'_>) -> bool {
+        !input.is_absent()
+            && input.data.0 == self.owner.data_ptr()
+            && input.byte_offset == 0
+            && input.dtype == self.dtype
+            && input.shape == self.shape.as_slice()
+            && input.strides == self.strides.as_slice()
+            && input.device.is_host_accessible()
+            && input.backing == crate::TensorBacking::ExternalMmap(self.region)
+    }
+
+    fn has_exact_logical_byte_len(&self) -> bool {
+        onnx_runtime_ir::checked_expected_bytes(self.dtype, &self.shape) == Some(self.region.len)
+    }
 }
+/// Pre-validated compiled input bindings (fixed initializers + caller slots).
+///
+/// Two layouts exist:
+/// - `compact`: `CompleteTensorBody` claims where constant initializers were
+///   removed from `claim.input_values`, so the caller passes only `caller_count`
+///   positional inputs (`0..caller_count`).
+/// - `overlay`: ordinary `PluginExecution::Host` claims where `claim.input_values`
+///   is preserved intact, so the caller still passes all `bindings.len()` inputs.
+///   At `Compute` time, once every `Fixed` slot matches the caller's view
+///   (pointer, layout, residency, and `ExternalMmap` provenance), only the
+///   non-fixed caller slots allocate `HostOrtValue` wrappers and `Fixed` slots
+///   bind directly to their immutable `Arc<HostInitializer>`.
+#[derive(Default)]
+pub(super) struct CompiledInputBindings {
+    bindings: Vec<ComputeInputBinding>,
+    expected_caller_inputs: usize,
+    caller_indices_valid: bool,
+    /// `true` when `bindings` overlays a full-arity caller input slice rather
+    /// than a compacted `CompleteTensorBody` caller slice.
+    overlay: bool,
+    /// For `overlay` bindings: the list of caller slot indices that are NOT
+    /// `Fixed`, and a slot -> compact storage index lookup table so
+    /// `HostKernelContext.inputs` holds only non-fixed caller slots.
+    caller_slots: Vec<usize>,
+    storage_slots: Vec<usize>,
+    fixed_slots: Vec<usize>,
+}
+
+impl CompiledInputBindings {
+    pub(super) fn compact(bindings: Vec<ComputeInputBinding>) -> Self {
+        let caller_count = bindings
+            .iter()
+            .filter(|binding| matches!(binding, ComputeInputBinding::Caller(_)))
+            .count();
+        let caller_indices_valid = !bindings
+            .iter()
+            .any(|binding| matches!(binding, ComputeInputBinding::Caller(index) if *index >= caller_count));
+        Self {
+            bindings,
+            expected_caller_inputs: caller_count,
+            caller_indices_valid,
+            overlay: false,
+            caller_slots: Vec::new(),
+            storage_slots: Vec::new(),
+            fixed_slots: Vec::new(),
+        }
+    }
+
+    pub(super) fn overlay(bindings: Vec<ComputeInputBinding>) -> Self {
+        let total = bindings.len();
+        let mut caller_slots = Vec::new();
+        let mut storage_slots = vec![usize::MAX; total];
+        let mut fixed_slots = Vec::new();
+        for (slot, binding) in bindings.iter().enumerate() {
+            match binding {
+                ComputeInputBinding::Caller(idx) => {
+                    debug_assert_eq!(*idx, slot);
+                    storage_slots[slot] = caller_slots.len();
+                    caller_slots.push(*idx);
+                }
+                ComputeInputBinding::Fixed(_) => {
+                    fixed_slots.push(slot);
+                }
+            }
+        }
+        Self {
+            bindings,
+            expected_caller_inputs: total,
+            caller_indices_valid: true,
+            overlay: true,
+            caller_slots,
+            storage_slots,
+            fixed_slots,
+        }
+    }
+
+    pub(super) fn is_empty(&self) -> bool {
+        self.bindings.is_empty()
+    }
+
+    pub(super) fn as_slice(&self) -> &[ComputeInputBinding] {
+        &self.bindings
+    }
+
+    pub(super) fn expected_caller_inputs(&self) -> usize {
+        self.expected_caller_inputs
+    }
+
+    pub(super) fn caller_indices_valid(&self) -> bool {
+        self.caller_indices_valid
+    }
+
+    pub(super) fn all_fixed_match(&self, inputs: &[TensorView<'_>]) -> bool {
+        self.fixed_slots.iter().all(|&slot| {
+            let ComputeInputBinding::Fixed(fixed) = &self.bindings[slot] else {
+                return false;
+            };
+            inputs
+                .get(slot)
+                .is_some_and(|input| fixed.matches_caller(input))
+        })
+    }
+}
+
+/// Reusable empty `HostKernelContext` backing vectors parked between calls.
+/// Always cleared before parking so no borrowed pointer outlives a Compute call.
+#[derive(Default)]
+pub(super) struct HostContextScratch {
+    inputs: Vec<Option<HostOrtValue>>,
+    outputs: Vec<HostOrtValue>,
+}
+
+// SAFETY: A parked `HostContextScratch` is always empty (both vectors are
+// cleared in `HostKernelContext::into_scratch`), so it owns only raw heap
+// capacity and no borrowed `HostOrtValue` pointers.
+unsafe impl Send for HostContextScratch {}
+
 pub(super) enum InputViews<'a> {
     Borrowed(&'a [TensorView<'a>]),
     Bound {
         callers: &'a [TensorView<'a>],
         bindings: &'a [ComputeInputBinding],
+        storage_slots: Option<&'a [usize]>,
     },
 }
 impl<'a> InputViews<'a> {
@@ -570,7 +703,9 @@ impl<'a> InputViews<'a> {
     pub(super) fn get(&self, index: usize) -> Option<TensorView<'a>> {
         match self {
             Self::Borrowed(inputs) => inputs.get(index).copied(),
-            Self::Bound { callers, bindings } => {
+            Self::Bound {
+                callers, bindings, ..
+            } => {
                 let binding: &'a ComputeInputBinding = bindings.get(index)?;
                 match binding {
                     ComputeInputBinding::Caller(index) => callers.get(*index).copied(),
@@ -578,6 +713,13 @@ impl<'a> InputViews<'a> {
                 }
             }
         }
+    }
+    pub(super) fn is_fixed(&self, index: usize) -> bool {
+        matches!(
+            self,
+            Self::Bound { bindings, .. }
+                if matches!(bindings.get(index), Some(ComputeInputBinding::Fixed(_)))
+        )
     }
 }
 
@@ -698,13 +840,112 @@ impl<'a> HostKernelContext<'a> {
         self.outputs
     }
 
+    #[cfg(test)]
     pub(super) fn new(inputs: &'a [TensorView<'a>], outputs: &mut [TensorMut<'_>]) -> Result<Self> {
         Self::new_with_bindings(inputs, outputs, &[])
     }
+
+    pub(super) fn new_with_compiled_bindings(
+        inputs: &'a [TensorView<'a>],
+        outputs: &mut [TensorMut<'_>],
+        bindings: &'a CompiledInputBindings,
+        scratch: HostContextScratch,
+    ) -> Result<Self> {
+        if bindings.is_empty() {
+            return Self::build_with_views(
+                InputViews::Borrowed(inputs),
+                inputs,
+                None,
+                outputs,
+                scratch,
+            );
+        }
+        let expected = bindings.expected_caller_inputs();
+        if inputs.len() != expected || !bindings.caller_indices_valid() {
+            return Err(EpError::KernelFailed(format!(
+                "plugin Compute expected {expected} positional caller inputs, got {}; preserve the compiled input boundary",
+                inputs.len()
+            )));
+        }
+        if bindings.overlay {
+            if bindings.all_fixed_match(inputs) {
+                return Self::build_with_views(
+                    InputViews::Bound {
+                        callers: inputs,
+                        bindings: bindings.as_slice(),
+                        storage_slots: Some(&bindings.storage_slots),
+                    },
+                    inputs,
+                    Some(&bindings.caller_slots),
+                    outputs,
+                    scratch,
+                );
+            }
+            return Self::build_with_views(
+                InputViews::Borrowed(inputs),
+                inputs,
+                None,
+                outputs,
+                scratch,
+            );
+        }
+        Self::build_with_views(
+            InputViews::Bound {
+                callers: inputs,
+                bindings: bindings.as_slice(),
+                storage_slots: None,
+            },
+            inputs,
+            None,
+            outputs,
+            scratch,
+        )
+    }
+
+    #[cfg(test)]
     pub(super) fn new_with_bindings(
         inputs: &'a [TensorView<'a>],
         outputs: &mut [TensorMut<'_>],
         bindings: &'a [ComputeInputBinding],
+    ) -> Result<Self> {
+        let input_views = if bindings.is_empty() {
+            InputViews::Borrowed(inputs)
+        } else {
+            let expected = bindings
+                .iter()
+                .filter(|binding| matches!(binding, ComputeInputBinding::Caller(_)))
+                .count();
+            if inputs.len() != expected
+                || bindings.iter().any(|binding| {
+                    matches!(binding, ComputeInputBinding::Caller(index) if *index >= inputs.len())
+                })
+            {
+                return Err(EpError::KernelFailed(format!(
+                    "plugin Compute expected {expected} positional caller inputs, got {}; preserve the compiled input boundary",
+                    inputs.len()
+                )));
+            }
+            InputViews::Bound {
+                callers: inputs,
+                bindings,
+                storage_slots: None,
+            }
+        };
+        Self::build_with_views(
+            input_views,
+            inputs,
+            None,
+            outputs,
+            HostContextScratch::default(),
+        )
+    }
+
+    fn build_with_views(
+        input_views: InputViews<'a>,
+        inputs: &'a [TensorView<'a>],
+        caller_slots: Option<&[usize]>,
+        outputs: &mut [TensorMut<'_>],
+        mut scratch: HostContextScratch,
     ) -> Result<Self> {
         let caller = |input: &TensorView<'a>| -> Result<Option<HostOrtValue>> {
             if input.is_absent() {
@@ -718,8 +959,8 @@ impl<'a> HostKernelContext<'a> {
             }
             if !onnx_runtime_ir::is_contiguous(input.shape, input.strides) {
                 return Err(EpError::KernelFailed(
-                        "plugin fused-subgraph input is strided; fix by materializing it before plugin dispatch".into(),
-                    ));
+                    "plugin fused-subgraph input is strided; fix by materializing it before plugin dispatch".into(),
+                ));
             }
             let ptr = (input.data.0 as *mut u8)
                 .wrapping_add(input.byte_offset)
@@ -733,22 +974,18 @@ impl<'a> HostKernelContext<'a> {
                 },
             }))
         };
-        let input_views = if bindings.is_empty() {
-            InputViews::Borrowed(inputs)
+        scratch.inputs.clear();
+        if let Some(slots) = caller_slots {
+            scratch.inputs.reserve(slots.len());
+            for &slot in slots {
+                scratch.inputs.push(caller(&inputs[slot])?);
+            }
         } else {
-            let expected = bindings
-                .iter()
-                .filter(|binding| matches!(binding, ComputeInputBinding::Caller(_)))
-                .count();
-            if inputs.len() != expected || bindings.iter().any(|binding| matches!(binding, ComputeInputBinding::Caller(index) if *index >= inputs.len())) {
-                return Err(EpError::KernelFailed(format!("plugin Compute expected {expected} positional caller inputs, got {}; preserve the compiled input boundary", inputs.len())));
+            scratch.inputs.reserve(inputs.len());
+            for input in inputs {
+                scratch.inputs.push(caller(input)?);
             }
-            InputViews::Bound {
-                callers: inputs,
-                bindings,
-            }
-        };
-        let inputs = inputs.iter().map(caller).collect::<Result<Vec<_>>>()?;
+        }
         let caller_sized_tail_slots = outputs
             .iter()
             .any(|out| out.compact_kv_tail)
@@ -756,14 +993,15 @@ impl<'a> HostKernelContext<'a> {
         let acquired_bound_outputs = caller_sized_tail_slots
             .as_ref()
             .map(|_| vec![false; outputs.len()]);
-        let outputs = outputs
-            .iter_mut()
-            .map(borrowed_output)
-            .collect::<Result<Vec<_>>>()?;
+        scratch.outputs.clear();
+        scratch.outputs.reserve(outputs.len());
+        for output in outputs.iter_mut() {
+            scratch.outputs.push(borrowed_output(output)?);
+        }
         Ok(Self {
             input_views,
-            inputs,
-            outputs,
+            inputs: scratch.inputs,
+            outputs: scratch.outputs,
             requested_outputs: None,
             acquired_bound_outputs,
             caller_sized_tail_slots,
@@ -773,6 +1011,15 @@ impl<'a> HostKernelContext<'a> {
             resources: None,
             native_code: None,
         })
+    }
+
+    pub(super) fn into_scratch(mut self) -> HostContextScratch {
+        self.inputs.clear();
+        self.outputs.clear();
+        HostContextScratch {
+            inputs: std::mem::take(&mut self.inputs),
+            outputs: std::mem::take(&mut self.outputs),
+        }
     }
 
     pub(super) fn require_compact_kv_outputs_acquired(&self) -> Result<()> {
@@ -789,6 +1036,41 @@ impl<'a> HostKernelContext<'a> {
         Ok(())
     }
 
+    pub(super) fn dynamic_with_compiled_bindings(
+        inputs: &'a [TensorView<'a>],
+        dtypes: &[DataType],
+        requested: &[bool],
+        bindings: &'a CompiledInputBindings,
+    ) -> Result<Self> {
+        if dtypes.len() != requested.len() {
+            return Err(EpError::KernelFailed(format!(
+                "plugin dynamic output count mismatch: {} declared, {} requested",
+                dtypes.len(),
+                requested.len()
+            )));
+        }
+        let mut context = Self::new_with_compiled_bindings(
+            inputs,
+            &mut [],
+            bindings,
+            HostContextScratch::default(),
+        )?;
+        context.outputs = dtypes
+            .iter()
+            .map(|&dtype| HostOrtValue {
+                tensor: HostTensorTypeAndShapeInfo {
+                    dtype: dtype_to_ort(dtype),
+                    dims: None,
+                    symbols: Vec::new(),
+                },
+                storage: HostOrtValueStorage::Owned(Vec::new()),
+            })
+            .collect();
+        context.requested_outputs = Some(requested.to_vec());
+        Ok(context)
+    }
+
+    #[cfg(test)]
     pub(super) fn dynamic(
         inputs: &'a [TensorView<'a>],
         dtypes: &[DataType],
@@ -796,6 +1078,7 @@ impl<'a> HostKernelContext<'a> {
     ) -> Result<Self> {
         Self::dynamic_with_bindings(inputs, dtypes, requested, &[])
     }
+    #[cfg(test)]
     pub(super) fn dynamic_with_bindings(
         inputs: &'a [TensorView<'a>],
         dtypes: &[DataType],
@@ -899,8 +1182,15 @@ impl<'a> HostKernelContext<'a> {
     fn input_value(&self, index: usize) -> Option<&HostOrtValue> {
         match &self.input_views {
             InputViews::Borrowed(_) => self.inputs.get(index)?.as_ref(),
-            InputViews::Bound { bindings, .. } => match bindings.get(index)? {
-                ComputeInputBinding::Caller(index) => self.inputs.get(*index)?.as_ref(),
+            InputViews::Bound {
+                bindings,
+                storage_slots,
+                ..
+            } => match bindings.get(index)? {
+                ComputeInputBinding::Caller(caller_index) => {
+                    let storage_index = storage_slots.map_or(*caller_index, |slots| slots[index]);
+                    self.inputs.get(storage_index)?.as_ref()
+                }
                 ComputeInputBinding::Fixed(fixed) => Some(&fixed.owner),
             },
         }
@@ -1232,6 +1522,58 @@ impl<'resolver> HostGraph<'resolver> {
             bindings.clear();
         }
         Ok((compiled, bindings))
+    }
+
+    /// Bind constant external-mmap initializers for an ordinary Host claim
+    /// without altering `claim.input_values`. Caller inputs keep full arity;
+    /// `Fixed` slots reuse immutable `Arc<HostInitializer>` backings once the
+    /// live caller view matches at `Compute` time.
+    ///
+    /// Never fails compilation when an external initializer lacks retained
+    /// backing (it stays a normal `Caller` input), and requires an exact
+    /// logical byte span so `GetTensorSizeInBytes` matches the borrowed view.
+    pub(super) fn bind_host_fixed_inputs(
+        &self,
+        graph: &Graph,
+        claim: &SubgraphClaim,
+    ) -> Result<CompiledInputBindings> {
+        let mut bindings = Vec::with_capacity(claim.input_values.len());
+        let mut any_fixed = false;
+        for (slot, &value) in claim.input_values.iter().enumerate() {
+            if graph.is_constant_initializer(value)
+                && self.value_has_external_mmap_backing(value)
+                && let Some(fixed) = self.fixed_compute_input(value)?
+                && fixed.has_exact_logical_byte_len()
+            {
+                bindings.push(ComputeInputBinding::Fixed(fixed));
+                any_fixed = true;
+            } else {
+                bindings.push(ComputeInputBinding::Caller(slot));
+            }
+        }
+        if !any_fixed {
+            return Ok(CompiledInputBindings::default());
+        }
+        Ok(CompiledInputBindings::overlay(bindings))
+    }
+
+    fn value_has_external_mmap_backing(&self, value: ValueId) -> bool {
+        let Some(info) = self.values.get(&value) else {
+            return false;
+        };
+        let Some(source) = &info.initializer else {
+            return false;
+        };
+        match &source.weight {
+            onnx_runtime_ir::WeightRef::Inline(tensor) => {
+                tensor.data.external_mmap_region().is_some()
+            }
+            onnx_runtime_ir::WeightRef::External { .. } => source
+                .resolver
+                .and_then(|resolver| resolver.retained_bytes(&source.weight))
+                .is_some_and(|bytes| bytes.external_mmap_region().is_some()),
+            onnx_runtime_ir::WeightRef::Unresolved { .. } => false,
+        }
     }
 
     pub(super) fn retain_initializer_owners(&self, out: &mut Vec<Arc<HostInitializer>>) {
@@ -4002,6 +4344,150 @@ mod tests {
         assert_eq!(dropped.load(Ordering::SeqCst), 1);
     }
 
+    #[test]
+    fn bind_host_fixed_inputs_overlays_fixed_slots_and_falls_back_on_caller_mismatch() {
+        #[derive(Debug)]
+        struct MappedBytes {
+            bytes: Vec<u8>,
+            region: onnx_runtime_ir::ExternalMmapRegion,
+        }
+        impl onnx_runtime_ir::TensorByteStorage for MappedBytes {
+            fn as_bytes(&self) -> &[u8] {
+                &self.bytes
+            }
+            fn external_mmap_region(&self) -> Option<onnx_runtime_ir::ExternalMmapRegion> {
+                Some(self.region)
+            }
+        }
+        let region = onnx_runtime_ir::ExternalMmapRegion {
+            mapping_id: 41,
+            offset: 128,
+            len: 4,
+        };
+        let bytes = onnx_runtime_ir::TensorBytes::from_storage(MappedBytes {
+            bytes: 7f32.to_le_bytes().to_vec(),
+            region,
+        });
+        let weight_ptr = bytes.as_ptr();
+        let mut graph = Graph::new();
+        graph.opset_imports.insert(String::new(), 29);
+        let x = graph.create_named_value("x", DataType::Float32, vec![Dim::Static(1)]);
+        graph.add_input(x);
+        let w = graph.create_named_value("w", DataType::Float32, vec![Dim::Static(1)]);
+        graph.set_initializer(
+            w,
+            onnx_runtime_ir::WeightRef::Inline(Arc::new(onnx_runtime_ir::TensorData {
+                name: None,
+                dtype: DataType::Float32,
+                dims: vec![1],
+                data: bytes,
+                strings: Arc::new(Vec::new()),
+            })),
+        );
+        let out = graph.create_value(DataType::Float32, vec![Dim::Static(1)]);
+        let node = graph.insert_node(Node::new(
+            NodeId(0),
+            "Add",
+            vec![Some(x), Some(w)],
+            vec![out],
+        ));
+        graph.add_output(out);
+        let claim = SubgraphClaim {
+            ep_id: EpId(0),
+            node_ids: vec![node],
+            input_values: vec![x, w],
+            output_values: vec![out],
+            meta_def: None,
+        };
+        let host = HostGraph::new_for_claim(&graph, &claim, None, None).unwrap();
+        let bindings = host.bind_host_fixed_inputs(&graph, &claim).unwrap();
+        assert_eq!(
+            claim.input_values,
+            vec![x, w],
+            "overlay must not mutate claim.input_values"
+        );
+
+        let x_val = [1.5f32];
+        let alt_w = [9.0f32];
+        let shape = [1usize];
+        let strides = [1i64];
+        let x_view = TensorView::new(
+            crate::DevicePtr(x_val.as_ptr().cast()),
+            DataType::Float32,
+            &shape,
+            &strides,
+            onnx_runtime_ir::DeviceId::cpu(),
+        );
+        let matching_w = TensorView::new(
+            crate::DevicePtr(weight_ptr.cast()),
+            DataType::Float32,
+            &shape,
+            &strides,
+            onnx_runtime_ir::DeviceId::cpu(),
+        )
+        .with_backing(crate::TensorBacking::ExternalMmap(region));
+        let stripped_w = TensorView::new(
+            crate::DevicePtr(weight_ptr.cast()),
+            DataType::Float32,
+            &shape,
+            &strides,
+            onnx_runtime_ir::DeviceId::cpu(),
+        );
+        let substituted_w = TensorView::new(
+            crate::DevicePtr(alt_w.as_ptr().cast()),
+            DataType::Float32,
+            &shape,
+            &strides,
+            onnx_runtime_ir::DeviceId::cpu(),
+        )
+        .with_backing(crate::TensorBacking::ExternalMmap(region));
+
+        // 1. Matching ExternalMmap caller view activates Fixed overlay with compacted inputs.
+        let matching = [x_view, matching_w];
+        let ctx_ok = HostKernelContext::new_with_compiled_bindings(
+            &matching,
+            &mut [],
+            &bindings,
+            HostContextScratch::default(),
+        )
+        .unwrap();
+        assert_eq!(
+            ctx_ok.inputs.len(),
+            1,
+            "only non-fixed caller slot should be materialized"
+        );
+        assert!(!ctx_ok.input_views.is_fixed(0));
+        assert!(ctx_ok.input_views.is_fixed(1));
+
+        // 2. Stripping ExternalMmap backing falls back to Borrowed (not Fixed).
+        let stripped = [x_view, stripped_w];
+        let ctx_stripped = HostKernelContext::new_with_compiled_bindings(
+            &stripped,
+            &mut [],
+            &bindings,
+            HostContextScratch::default(),
+        )
+        .unwrap();
+        assert_eq!(ctx_stripped.inputs.len(), 2);
+        assert!(!ctx_stripped.input_views.is_fixed(1));
+
+        // 3. Substituting a different pointer falls back to Borrowed (not Fixed).
+        let substituted = [x_view, substituted_w];
+        let ctx_sub = HostKernelContext::new_with_compiled_bindings(
+            &substituted,
+            &mut [],
+            &bindings,
+            HostContextScratch::default(),
+        )
+        .unwrap();
+        assert_eq!(ctx_sub.inputs.len(), 2);
+        assert!(!ctx_sub.input_views.is_fixed(1));
+        assert_eq!(
+            ctx_sub.input_value(1).unwrap().data_ptr(),
+            alt_w.as_ptr().cast()
+        );
+    }
+
     struct ColdResolver(
         Arc<onnx_runtime_loader::WeightStore>,
         std::sync::atomic::AtomicUsize,
@@ -4328,7 +4814,8 @@ mod tests {
                         host_provider: provider.clone(),
                         resource_domain: None,
                         scratch_peak: Arc::new(AtomicUsize::new(0)),
-                        input_bindings: Vec::new(),
+                        input_bindings: CompiledInputBindings::default(),
+                        context_scratch: Mutex::new(Vec::new()),
                         device_contract: None,
                     })
                 })

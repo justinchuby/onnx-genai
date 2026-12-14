@@ -31,7 +31,7 @@ use onnx_runtime_ep_api::tensor::{DevicePtr, DevicePtrMut, TensorMut, TensorView
 use onnx_runtime_ep_api::{HostToDeviceCopier, WorkspaceContextKey, WorkspaceContextReader};
 use onnx_runtime_ir::{DataType, DeviceId, Node};
 
-use crate::kernel_ctx::{allocate_output, read_inputs_into};
+use crate::kernel_ctx::{CachedConstantInput, allocate_output, read_inputs_into_with_cache};
 use crate::shared_shapes::{
     SharedNativeShapeRule, SharedShapeResult, infer_native_node, infer_shared_node,
     native_shape_operands,
@@ -63,6 +63,11 @@ pub enum ShapeInference {
     StaticOutputs(Vec<Vec<usize>>),
     /// Resolve partition output shapes from kernel input metadata.
     PartitionMetadata,
+    /// Single graph-kernel metadata-only shape resolution validated against the
+    /// node's declared IR output shapes (rank, static dims, and shared symbols).
+    GraphMetadata {
+        declared_outputs: Vec<Option<Vec<onnx_runtime_ir::Dim>>>,
+    },
     /// The kernel computes data-dependent extents and owned host bytes in one
     /// pass; Compute validates them before allocating final ORT outputs.
     KernelSizedOutputs,
@@ -446,10 +451,6 @@ impl ShapeInference {
                     ),
                 },
             };
-        }
-
-        if domain == "nxrt.ml_drift" && op == "SigmoidMul" && opset == 1 {
-            return Self::ElementwiseBroadcast;
         }
 
         if let Some(shape_operands) = native_shape_operands(node) {
@@ -1743,6 +1744,15 @@ pub struct ExportedComputeInfo {
     /// omit it and cannot request provider-owned persistent workspace.
     provider: Option<crate::ep::EpHandle>,
     pub(crate) workspace_execution: Option<crate::workspace::OrderedWorkspace>,
+    /// Per-ORT-input-slot flag indicating session-lifetime constant initializers
+    /// (`ValueInfo_IsConstantInitializer == true`) whose metadata and certified
+    /// mapped-source descriptors may be cached across `Compute` calls once the
+    /// live `OrtValue*` pointer matches.
+    constant_input_slots: Vec<bool>,
+    /// Whether this subgraph's arity exceeds [`SCRATCH_MAX_CAPACITY`], in which
+    /// case `ComputeState` retains reusable scratch buffers for the session
+    /// lifetime rather than allocating and dropping them on every `Compute`.
+    uses_state_scratch: bool,
 }
 
 /// Everything `Compute` needs to stage host-resident boundary inputs onto the
@@ -1794,13 +1804,201 @@ impl Drop for ReconstructedMemInfo {
     }
 }
 
+/// Certified mapped-source entry cached for one constant-initializer input slot.
+#[derive(Clone, Copy)]
+struct CachedMappedSlot {
+    ort_value: usize,
+    data_ptr: usize,
+    byte_size: usize,
+    info: onnx_runtime_ep_api::abi::resources::CertifiedMappedSourceInfo,
+}
+
+#[derive(Default)]
+struct MappedSourceCache {
+    slots: Vec<Option<CachedMappedSlot>>,
+    /// One representative `(slot, ort_value, info)` per distinct shard identity.
+    /// Verifying these representatives against the current `Compute` context
+    /// proves every cached shard mapping remains certified in the active
+    /// `ExecutionResources` without querying all ~731 weight slots per token.
+    representatives: Vec<(
+        usize,
+        usize,
+        onnx_runtime_ep_api::abi::resources::CertifiedMappedSourceInfo,
+    )>,
+}
+
+impl MappedSourceCache {
+    fn clear(&mut self) {
+        self.slots.clear();
+        self.representatives.clear();
+    }
+}
+
+/// Reusable scratch buffers owned by a wide-arity `ComputeState` (freed when
+/// the session drops) so wide whole-graph partitions avoid per-token heap churn
+/// without relaxing thread-local `RUN_SCRATCH`'s `SCRATCH_MAX_CAPACITY`.
+#[derive(Default)]
+struct WideScratch {
+    inputs: Vec<crate::kernel_ctx::OwnedInput>,
+    owned: Vec<crate::kernel_ctx::OwnedOutput>,
+    slots: Vec<SlotKind>,
+    shapes: Vec<crate::dim_vec::DimVec<usize>>,
+    kernel_inputs: Vec<TensorView<'static>>,
+    output_views: Vec<TensorMut<'static>>,
+}
+
+impl WideScratch {
+    fn clear(&mut self) {
+        self.inputs.clear();
+        self.owned.clear();
+        self.slots.clear();
+        self.shapes.clear();
+        self.kernel_inputs.clear();
+        self.output_views.clear();
+    }
+}
+
+// SAFETY: `WideScratch` is always cleared by `WideScratchGuard::drop` before
+// leaving `compute_execute`, so parked vectors are empty and hold no borrowed
+// pointers across calls.
+unsafe impl Send for WideScratch {}
+
+struct WideScratchGuard<'a> {
+    scratch: &'a mut WideScratch,
+}
+
+impl Drop for WideScratchGuard<'_> {
+    fn drop(&mut self) {
+        self.scratch.clear();
+    }
+}
+
+#[derive(Default)]
+struct ComputeStateCache {
+    constant_inputs: Vec<Option<CachedConstantInput>>,
+    mapped_sources: MappedSourceCache,
+    wide_scratch: WideScratch,
+}
+
+struct ComputeStateInner {
+    workspace: crate::workspace::WorkspaceLane,
+    cache: ComputeStateCache,
+}
+
 /// Per-session state created by `CreateState`.
 struct ComputeState {
-    workspace: Mutex<crate::workspace::WorkspaceLane>,
+    inner: Mutex<ComputeStateInner>,
+}
+
+/// Reuse an empty `Vec` allocation across lifetime-parameterized view types of
+/// identical layout (`TensorView<'a>` ↔ `TensorView<'static>`, `TensorMut`).
+fn reuse_empty_vec<T, U>(mut vec: Vec<T>) -> Vec<U> {
+    const {
+        assert!(std::mem::size_of::<T>() == std::mem::size_of::<U>());
+        assert!(std::mem::align_of::<T>() == std::mem::align_of::<U>());
+    }
+    vec.clear();
+    vec.into_iter().map(|_| unreachable!()).collect()
+}
+
+/// Attach certified immutable mapped sources to `kernel_inputs`, using the
+/// shard-verified cache ONLY for host-certified fixed initializer slots
+/// (`ConstantSlotCache::Fixed`, whose `ExternalMmap` provenance is baked into
+/// `HostFixedInput` and cannot be stripped or replaced by a caller).
+fn attach_mapped_inputs<'a>(
+    sources: onnx_runtime_ep_api::abi::resources::ComputeInputSources<'a>,
+    mapped_slots: &[usize],
+    ort_slot_for_position: impl Fn(usize) -> Option<usize>,
+    constant_cache: &[Option<CachedConstantInput>],
+    mapped_cache: &mut MappedSourceCache,
+    kernel_inputs: &mut [TensorView<'a>],
+) -> Result<(), String> {
+    if !sources.has_resources().map_err(|e| e.to_string())? {
+        return Ok(());
+    }
+    if !mapped_cache.representatives.is_empty() {
+        let mut all_valid = true;
+        for &(rep_slot, rep_ort_value, rep_info) in &mapped_cache.representatives {
+            let fixed_matches = constant_cache
+                .get(rep_slot)
+                .and_then(|entry| entry.as_ref())
+                .is_some_and(|entry| entry.ort_value == rep_ort_value);
+            if !fixed_matches
+                || sources
+                    .query_slot_info(rep_slot)
+                    .map_err(|e| e.to_string())?
+                    != Some(rep_info)
+            {
+                all_valid = false;
+                break;
+            }
+        }
+        if !all_valid {
+            mapped_cache.clear();
+        }
+    }
+    for &position in mapped_slots {
+        let Some(slot) = ort_slot_for_position(position) else {
+            continue;
+        };
+        let fixed_ort_value = constant_cache
+            .get(slot)
+            .and_then(|entry| entry.as_ref())
+            .map(|entry| entry.ort_value);
+        let input = kernel_inputs[position];
+        if let Some(ort_value) = fixed_ort_value
+            && let Some(Some(cached)) = mapped_cache.slots.get(slot)
+            && cached.ort_value == ort_value
+            && cached.data_ptr == input.data.0 as usize
+            && cached.byte_size == input.byte_size()
+        {
+            // SAFETY: `slot` is a host-certified `Fixed` input whose
+            // `ExternalMmapRegion` and backing pointer are immutable for this
+            // compiled plan, and `mapped_cache.representatives` verified this
+            // shard's certification in `sources` for this live `Compute` call.
+            kernel_inputs[position] = unsafe { sources.attach_certified(slot, cached.info, input) }
+                .map_err(|e| e.to_string())?;
+            continue;
+        }
+        match sources.query_slot_info(slot).map_err(|e| e.to_string())? {
+            Some(info) => {
+                // SAFETY: `info` was just certified by `sources.query_slot_info(slot)`.
+                kernel_inputs[position] = unsafe { sources.attach_certified(slot, info, input) }
+                    .map_err(|e| e.to_string())?;
+                if let Some(ort_value) = fixed_ort_value {
+                    if mapped_cache.slots.len() <= slot {
+                        mapped_cache.slots.resize(slot + 1, None);
+                    }
+                    mapped_cache.slots[slot] = Some(CachedMappedSlot {
+                        ort_value,
+                        data_ptr: input.data.0 as usize,
+                        byte_size: input.byte_size(),
+                        info,
+                    });
+                    if !mapped_cache
+                        .representatives
+                        .iter()
+                        .any(|(_, _, rep)| rep.identity() == info.identity())
+                    {
+                        mapped_cache.representatives.push((slot, ort_value, info));
+                    }
+                }
+            }
+            None => {
+                if fixed_ort_value.is_some() && slot < mapped_cache.slots.len() {
+                    mapped_cache.slots[slot] = None;
+                }
+            }
+        }
+    }
+    Ok(())
 }
 
 impl ExportedComputeInfo {
     pub fn new(entries: Vec<CompiledKernelEntry>, provider: Option<crate::ep::EpHandle>) -> Self {
+        let uses_state_scratch = entries.iter().any(|entry| {
+            entry.num_inputs > SCRATCH_MAX_CAPACITY || entry.num_outputs > SCRATCH_MAX_CAPACITY
+        });
         let workspace_plans = entries.iter().map(|_| WorkspacePlanCache::new()).collect();
         let workspace_context = provider
             .as_ref()
@@ -1827,7 +2025,21 @@ impl ExportedComputeInfo {
             host_pool_probe: std::sync::atomic::AtomicU32::new(0),
             provider,
             workspace_execution: None,
+            constant_input_slots: Vec::new(),
+            uses_state_scratch,
         }
+    }
+
+    /// Record which ORT boundary inputs are session-lifetime constant initializers.
+    pub(crate) fn set_constant_input_slots(&mut self, slots: Vec<bool>) {
+        if slots.len() > SCRATCH_MAX_CAPACITY {
+            self.uses_state_scratch = true;
+        }
+        self.constant_input_slots = if slots.iter().any(|&flag| flag) {
+            slots
+        } else {
+            Vec::new()
+        };
     }
 
     /// Record whether ORT places this EP's tensors in host-accessible memory.
@@ -1902,10 +2114,13 @@ unsafe extern "C" fn compute_create_state(
         // SAFETY: ORT passes the compute info that owns this callback.
         let exported = unsafe { &*info.cast::<ExportedComputeInfo>() };
         let state = Box::new(ComputeState {
-            workspace: Mutex::new(crate::workspace::WorkspaceLane::new(
-                exported.provider.clone(),
-                exported.workspace_execution.clone(),
-            )),
+            inner: Mutex::new(ComputeStateInner {
+                workspace: crate::workspace::WorkspaceLane::new(
+                    exported.provider.clone(),
+                    exported.workspace_execution.clone(),
+                ),
+                cache: ComputeStateCache::default(),
+            }),
         });
         unsafe { *out_state = Box::into_raw(state).cast::<c_void>() };
         ok_status()
@@ -2989,14 +3204,18 @@ unsafe extern "C" fn compute_execute(
         // Serialize host submission as well as borrowing. Registration proves
         // device ordering separately; this lock is not a completion fence.
         let state = unsafe { &*state.cast::<ComputeState>() };
-        let mut workspace_lane = match state.workspace.lock() {
-            Ok(lane) => lane,
+        let mut state_inner = match state.inner.lock() {
+            Ok(inner) => inner,
             Err(_) => {
                 return fail_status(
                     "Compute: workspace lane was poisoned by a prior panic; recreate the session before submitting more work",
                 );
             }
         };
+        let ComputeStateInner {
+            workspace: workspace_lane,
+            cache: state_cache,
+        } = &mut *state_inner;
 
         if let Err(error) = workspace_lane.begin_compute() {
             workspace_lane.retire(&error);
@@ -3044,14 +3263,57 @@ unsafe extern "C" fn compute_execute(
         // recycle is the guard's `Drop`, so it happens on every exit -- the
         // early `return`s below included, and an unwinding kernel too.
         let status = with_run_scratch(|scratch| {
-            let RunScratch {
+            let wide_guard = WideScratchGuard {
+                scratch: &mut state_cache.wide_scratch,
+            };
+            let (
                 inputs,
-                owned: owned_outputs,
-                slots: slot_map,
+                owned_outputs,
+                slot_map,
                 shapes,
-                host_pool,
-            } = scratch;
-            if let Err(e) = unsafe { read_inputs_into(api_ref, kernel_context, inputs) } {
+                mut wide_kernel_inputs,
+                mut wide_output_views,
+            ) = if exported.uses_state_scratch {
+                (
+                    &mut wide_guard.scratch.inputs,
+                    &mut wide_guard.scratch.owned,
+                    &mut wide_guard.scratch.slots,
+                    &mut wide_guard.scratch.shapes,
+                    Some(&mut wide_guard.scratch.kernel_inputs),
+                    Some(&mut wide_guard.scratch.output_views),
+                )
+            } else {
+                (
+                    &mut scratch.inputs,
+                    &mut scratch.owned,
+                    &mut scratch.slots,
+                    &mut scratch.shapes,
+                    None,
+                    None,
+                )
+            };
+            let host_pool = &mut scratch.host_pool;
+            let discovered_sources = if !exported.constant_input_slots.is_empty() {
+                // SAFETY: `api_ref` and `kernel_context` are live for this Compute.
+                unsafe {
+                    onnx_runtime_ep_api::abi::resources::ComputeInputSources::discover(
+                        api_ref,
+                        kernel_context,
+                    )
+                }
+            } else {
+                None
+            };
+            if let Err(e) = unsafe {
+                read_inputs_into_with_cache(
+                    api_ref,
+                    kernel_context,
+                    inputs,
+                    &exported.constant_input_slots,
+                    discovered_sources,
+                    &mut state_cache.constant_inputs,
+                )
+            } {
                 return fail_status(&format!("Compute: {e}"));
             }
             let inputs = &*inputs;
@@ -3243,27 +3505,29 @@ unsafe extern "C" fn compute_execute(
                     let mapped_slots = entry.kernel.mapped_input_slots();
                     if !mapped_slots.is_empty()
                         && let Some(mapped) = mapped_sources.get_or_init(|| {
-                            // SAFETY: the API and context are live for this Compute.
-                            unsafe {
-                                onnx_runtime_ep_api::abi::resources::ComputeInputSources::discover(
-                                    api_ref,
-                                    kernel_context,
-                                )
-                            }
-                        })
-                    {
-                        for &position in mapped_slots {
-                            if let Some(NodeInputSource::Ort(slot)) = sources.get(position) {
-                                match mapped.attach(*slot, kernel_inputs[position]) {
-                                    Ok(input) => kernel_inputs[position] = input,
-                                    Err(error) => {
-                                        return fail_status(&format!(
-                                            "Compute: node {node_idx}: {error}"
-                                        ));
-                                    }
+                            discovered_sources.or_else(|| {
+                                // SAFETY: the API and context are live for this Compute.
+                                unsafe {
+                                    onnx_runtime_ep_api::abi::resources::ComputeInputSources::discover(
+                                        api_ref,
+                                        kernel_context,
+                                    )
                                 }
-                            }
-                        }
+                            })
+                        })
+                        && let Err(error) = attach_mapped_inputs(
+                            *mapped,
+                            mapped_slots,
+                            |position| match sources.get(position) {
+                                Some(NodeInputSource::Ort(slot)) => Some(*slot),
+                                _ => None,
+                            },
+                            &state_cache.constant_inputs,
+                            &mut state_cache.mapped_sources,
+                            &mut kernel_inputs,
+                        )
+                    {
+                        return fail_status(&format!("Compute: node {node_idx}: {error}"));
                     }
 
                     node_probe.end();
@@ -4210,13 +4474,17 @@ unsafe extern "C" fn compute_execute(
                 // ORT input is already correct and the loop leaves it alone.
                 let operand_count = entry.input_slots.len();
                 let mut inline_inputs;
-                let mut heap_inputs;
+                let mut heap_inputs: Vec<TensorView<'_>> = Vec::new();
                 let kernel_inputs: &mut [TensorView<'_>] = if operand_count <= INLINE_OPERANDS {
                     inline_inputs = [TensorView::absent(DataType::Undefined); INLINE_OPERANDS];
                     &mut inline_inputs[..operand_count]
                 } else {
                     crate::dispatch_probe::count(crate::dispatch_probe::Event::DispatchAlloc);
-                    heap_inputs = vec![TensorView::absent(DataType::Undefined); operand_count];
+                    heap_inputs = match wide_kernel_inputs.as_deref_mut() {
+                        Some(reused) => reuse_empty_vec(std::mem::take(reused)),
+                        None => Vec::new(),
+                    };
+                    heap_inputs.resize(operand_count, TensorView::absent(DataType::Undefined));
                     &mut heap_inputs[..]
                 };
                 for (position, (dst, slot)) in
@@ -4575,16 +4843,18 @@ unsafe extern "C" fn compute_execute(
                 // sentinel the `Absent` arm produces and it borrows only empty
                 // `'static` slices, so it coerces to this block's lifetime.
                 let mut inline_outputs;
-                let mut heap_outputs;
+                let mut heap_outputs: Vec<TensorMut<'_>> = Vec::new();
                 let output_views: &mut [TensorMut<'_>] = if slot_map.len() <= INLINE_OPERANDS {
                     inline_outputs =
                         std::array::from_fn::<_, INLINE_OPERANDS, _>(|_| absent_output_view());
                     &mut inline_outputs[..slot_map.len()]
                 } else {
                     crate::dispatch_probe::count(crate::dispatch_probe::Event::DispatchAlloc);
-                    heap_outputs = Vec::from_iter(
-                        std::iter::repeat_with(absent_output_view).take(slot_map.len()),
-                    );
+                    heap_outputs = match wide_output_views.as_deref_mut() {
+                        Some(reused) => reuse_empty_vec(std::mem::take(reused)),
+                        None => Vec::new(),
+                    };
+                    heap_outputs.resize_with(slot_map.len(), absent_output_view);
                     &mut heap_outputs[..]
                 };
                 for ((slot_idx, kind), dst) in
@@ -4656,31 +4926,39 @@ unsafe extern "C" fn compute_execute(
                 };
                 let mapped_slots = entry.kernel.mapped_input_slots();
                 if !mapped_slots.is_empty()
-                    && let Some(sources) = unsafe {
+                    && let Some(sources) = discovered_sources.or_else(|| unsafe {
                         onnx_runtime_ep_api::abi::resources::ComputeInputSources::discover(
                             api_ref,
                             kernel_context,
                         )
-                    }
+                    })
+                    && let Err(error) = attach_mapped_inputs(
+                        sources,
+                        mapped_slots,
+                        |position| entry.input_slots.get(position).copied().flatten(),
+                        &state_cache.constant_inputs,
+                        &mut state_cache.mapped_sources,
+                        kernel_inputs,
+                    )
                 {
-                    for &position in mapped_slots {
-                        if let Some(Some(slot)) = entry.input_slots.get(position) {
-                            match sources.attach(*slot, kernel_inputs[position]) {
-                                Ok(input) => kernel_inputs[position] = input,
-                                Err(error) => return fail_status(&format!("Compute: {error}")),
-                            }
-                        }
-                    }
+                    return fail_status(&format!("Compute: {error}"));
                 }
                 let kernel_probe = crate::dispatch_probe::Phase::KernelInvoke.enter();
-                if let Err(e) = entry.kernel.execute_in_context(
+                let exec_result = entry.kernel.execute_in_context(
                     kernel_inputs,
                     output_views,
                     onnx_runtime_ep_api::resources::KernelExecutionContext::new(
                         workspace.as_ref().and_then(|w| w.view()),
                         None,
                     ),
-                ) {
+                );
+                if let Some(reused) = wide_output_views {
+                    *reused = reuse_empty_vec(heap_outputs);
+                }
+                if let Some(reused) = wide_kernel_inputs {
+                    *reused = reuse_empty_vec(heap_inputs);
+                }
+                if let Err(e) = exec_result {
                     return fail_status(&format!("Compute: kernel execution failed: {e}"));
                 }
                 kernel_probe.end();
@@ -5570,9 +5848,11 @@ fn infer_entry_shapes(
     out: &mut Vec<crate::dim_vec::DimVec<usize>>,
 ) -> Result<(), String> {
     use crate::dim_vec::DimVec;
-    if !matches!(entry.shape_inference, ShapeInference::PartitionMetadata) {
-        return infer_shapes_into(&entry.shape_inference, inputs, out);
-    }
+    let declared_outputs = match &entry.shape_inference {
+        ShapeInference::PartitionMetadata => None,
+        ShapeInference::GraphMetadata { declared_outputs } => Some(declared_outputs.as_slice()),
+        _ => return infer_shapes_into(&entry.shape_inference, inputs, out),
+    };
     let metadata: Vec<_> = inputs
         .iter()
         .map(|input| {
@@ -5591,8 +5871,52 @@ fn infer_entry_shapes(
             entry.num_outputs
         ));
     }
+    if let Some(declared_outputs) = declared_outputs {
+        validate_graph_metadata_shapes(&shapes, declared_outputs)?;
+    }
     out.clear();
     out.extend(shapes.iter().map(|shape| DimVec::from_slice(shape)));
+    Ok(())
+}
+
+fn validate_graph_metadata_shapes(
+    resolved: &[Vec<usize>],
+    declared: &[Option<Vec<onnx_runtime_ir::Dim>>],
+) -> Result<(), String> {
+    let mut symbols: Vec<(onnx_runtime_ir::SymbolId, usize)> = Vec::new();
+    for (slot, (shape, expected)) in resolved.iter().zip(declared).enumerate() {
+        let Some(expected) = expected else {
+            continue;
+        };
+        if shape.len() != expected.len() {
+            return Err(format!(
+                "graph kernel output {slot} resolved rank {} ({shape:?}), expected rank {} ({expected:?})",
+                shape.len(),
+                expected.len()
+            ));
+        }
+        for (axis, (&actual, dim)) in shape.iter().zip(expected).enumerate() {
+            match *dim {
+                onnx_runtime_ir::Dim::Static(fixed) if actual != fixed => {
+                    return Err(format!(
+                        "graph kernel output {slot} axis {axis} resolved to {actual}, expected declared static extent {fixed}"
+                    ));
+                }
+                onnx_runtime_ir::Dim::Static(_) => {}
+                onnx_runtime_ir::Dim::Symbolic(sym) => {
+                    if let Some((_, prior)) = symbols.iter().find(|(id, _)| *id == sym) {
+                        if *prior != actual {
+                            return Err(format!(
+                                "graph kernel output {slot} axis {axis} resolved symbolic dim {sym:?} to {actual}, conflicting with prior extent {prior}"
+                            ));
+                        }
+                    } else {
+                        symbols.push((sym, actual));
+                    }
+                }
+            }
+        }
+    }
     Ok(())
 }
 
@@ -5656,7 +5980,7 @@ fn infer_shapes(
 ) -> Result<Vec<Vec<usize>>, String> {
     match strategy {
         ShapeInference::StaticOutputs(shapes) => Ok(shapes.clone()),
-        ShapeInference::PartitionMetadata => {
+        ShapeInference::PartitionMetadata | ShapeInference::GraphMetadata { .. } => {
             Err("partition output metadata requires its kernel".into())
         }
         ShapeInference::KernelSizedOutputs => Err(
@@ -10377,7 +10701,10 @@ fn after() {}
 
         // Construct a state pointer the same way create_state would.
         let state = Box::new(ComputeState {
-            workspace: Mutex::new(crate::workspace::WorkspaceLane::new(None, None)),
+            inner: Mutex::new(ComputeStateInner {
+                workspace: crate::workspace::WorkspaceLane::new(None, None),
+                cache: ComputeStateCache::default(),
+            }),
         });
         let raw: *mut c_void = Box::into_raw(state).cast::<c_void>();
 
@@ -12920,5 +13247,456 @@ mod optional_workspace_tests {
             .unwrap_err()
             .contains("alignment")
         );
+    }
+
+    #[test]
+    fn shape_inference_does_not_hardcode_drift_private_sigmoid_mul() {
+        let mut node = Node::new(
+            onnx_runtime_ir::NodeId(0),
+            "SigmoidMul",
+            vec![
+                Some(onnx_runtime_ir::ValueId(0)),
+                Some(onnx_runtime_ir::ValueId(1)),
+            ],
+            vec![onnx_runtime_ir::ValueId(2)],
+        );
+        node.domain = "nxrt.ml_drift".into();
+        node.version = Some(1);
+        let strategy =
+            ShapeInference::for_node(&node, &[vec![Some(2), Some(3)], vec![Some(2), Some(3)]], 1);
+        assert!(
+            matches!(strategy, ShapeInference::Declined { .. }),
+            "shared ep-plugin shape table must not hardcode EP-private custom ops; got {strategy:?}"
+        );
+    }
+
+    #[test]
+    fn graph_metadata_shape_validation_enforces_rank_static_and_symbol_constraints() {
+        use onnx_runtime_ir::{Dim, SymbolId};
+        let n = SymbolId(1);
+        let declared = vec![
+            Some(vec![Dim::Symbolic(n), Dim::Static(64)]),
+            Some(vec![Dim::Symbolic(n), Dim::Static(16)]),
+        ];
+        validate_graph_metadata_shapes(&[vec![4, 64], vec![4, 16]], &declared).unwrap();
+        assert!(
+            validate_graph_metadata_shapes(&[vec![4, 32], vec![4, 16]], &declared)
+                .unwrap_err()
+                .contains("declared static extent 64")
+        );
+        assert!(
+            validate_graph_metadata_shapes(&[vec![4, 64, 1], vec![4, 16]], &declared)
+                .unwrap_err()
+                .contains("expected rank 2")
+        );
+        assert!(
+            validate_graph_metadata_shapes(&[vec![4, 64], vec![8, 16]], &declared)
+                .unwrap_err()
+                .contains("conflicting with prior extent 4")
+        );
+    }
+}
+
+#[cfg(test)]
+mod mapped_source_cache_tests {
+    use super::*;
+    use onnx_runtime_ep_api::abi::resources::{
+        ComputeInputSources, NxrtResourceApi, NxrtSourceInfo, RESOURCE_API_VERSION,
+    };
+    use std::sync::atomic::AtomicUsize;
+
+    struct FakeResourceCtx {
+        has_resources: bool,
+        shard0_present: bool,
+        slot1_present: bool,
+        shard0_backing: [u8; 16],
+        shard1_backing: [u8; 16],
+        source_info_calls: AtomicUsize,
+    }
+
+    static FAKE_TABLE: NxrtResourceApi = NxrtResourceApi {
+        struct_size: std::mem::size_of::<NxrtResourceApi>() as u32,
+        version: RESOURCE_API_VERSION,
+        graph_domain: stub_graph_domain,
+        retain_domain: stub_retain_domain,
+        owned_domain_view: stub_owned_domain_view,
+        same_domain: stub_same_domain,
+        release_domain: stub_release_domain,
+        context_scope: stub_context_scope,
+        retain_scope: stub_retain_scope,
+        owned_scope_view: stub_owned_scope_view,
+        scope_info: stub_scope_info,
+        release_scope: stub_release_scope,
+        context_has_resources: fake_has_resources,
+        context_input_source_info: fake_source_info,
+        retain_context_input_source: stub_retain_source,
+        owned_source_info: stub_owned_source_info,
+        release_source: stub_release_source,
+        context_input_is_fixed: stub_is_fixed,
+    };
+
+    unsafe extern "C" fn stub_is_fixed(
+        _: *const ort::OrtKernelContext,
+        _: usize,
+        out: *mut u32,
+    ) -> ort::OrtStatusPtr {
+        unsafe { *out = 1 };
+        std::ptr::null_mut()
+    }
+
+    unsafe extern "C" fn stub_graph_domain(
+        _: *const ort::OrtGraph,
+        _: *mut *const onnx_runtime_ep_api::abi::resources::NxrtDomain,
+    ) -> ort::OrtStatusPtr {
+        std::ptr::null_mut()
+    }
+    unsafe extern "C" fn stub_retain_domain(
+        _: *const onnx_runtime_ep_api::abi::resources::NxrtDomain,
+        _: *mut *mut onnx_runtime_ep_api::abi::resources::NxrtOwnedDomain,
+    ) -> ort::OrtStatusPtr {
+        std::ptr::null_mut()
+    }
+    unsafe extern "C" fn stub_owned_domain_view(
+        _: *const onnx_runtime_ep_api::abi::resources::NxrtOwnedDomain,
+        _: *mut *const onnx_runtime_ep_api::abi::resources::NxrtDomain,
+    ) -> ort::OrtStatusPtr {
+        std::ptr::null_mut()
+    }
+    unsafe extern "C" fn stub_same_domain(
+        _: *const onnx_runtime_ep_api::abi::resources::NxrtDomain,
+        _: *const onnx_runtime_ep_api::abi::resources::NxrtDomain,
+        _: *mut u32,
+    ) -> ort::OrtStatusPtr {
+        std::ptr::null_mut()
+    }
+    unsafe extern "C" fn stub_release_domain(
+        _: *mut onnx_runtime_ep_api::abi::resources::NxrtOwnedDomain,
+    ) -> ort::OrtStatusPtr {
+        std::ptr::null_mut()
+    }
+    unsafe extern "C" fn stub_context_scope(
+        _: *const ort::OrtKernelContext,
+        _: *const onnx_runtime_ep_api::abi::resources::NxrtResourceSlot,
+        _: *mut *const onnx_runtime_ep_api::abi::resources::NxrtScope,
+    ) -> ort::OrtStatusPtr {
+        std::ptr::null_mut()
+    }
+    unsafe extern "C" fn stub_retain_scope(
+        _: *const ort::OrtKernelContext,
+        _: *const onnx_runtime_ep_api::abi::resources::NxrtScope,
+        _: *mut *mut onnx_runtime_ep_api::abi::resources::NxrtOwnedScope,
+    ) -> ort::OrtStatusPtr {
+        std::ptr::null_mut()
+    }
+    unsafe extern "C" fn stub_owned_scope_view(
+        _: *const onnx_runtime_ep_api::abi::resources::NxrtOwnedScope,
+        _: *mut *const onnx_runtime_ep_api::abi::resources::NxrtScope,
+    ) -> ort::OrtStatusPtr {
+        std::ptr::null_mut()
+    }
+    unsafe extern "C" fn stub_scope_info(
+        _: *const onnx_runtime_ep_api::abi::resources::NxrtScope,
+        _: *mut onnx_runtime_ep_api::abi::resources::NxrtScopeInfo,
+    ) -> ort::OrtStatusPtr {
+        std::ptr::null_mut()
+    }
+    unsafe extern "C" fn stub_release_scope(
+        _: *mut onnx_runtime_ep_api::abi::resources::NxrtOwnedScope,
+    ) -> ort::OrtStatusPtr {
+        std::ptr::null_mut()
+    }
+    unsafe extern "C" fn stub_retain_source(
+        _: *const ort::OrtKernelContext,
+        _: usize,
+        _: *mut *mut onnx_runtime_ep_api::abi::resources::NxrtOwnedSource,
+    ) -> ort::OrtStatusPtr {
+        std::ptr::null_mut()
+    }
+    unsafe extern "C" fn stub_owned_source_info(
+        _: *const onnx_runtime_ep_api::abi::resources::NxrtOwnedSource,
+        _: *mut NxrtSourceInfo,
+    ) -> ort::OrtStatusPtr {
+        std::ptr::null_mut()
+    }
+    unsafe extern "C" fn stub_release_source(
+        _: *mut onnx_runtime_ep_api::abi::resources::NxrtOwnedSource,
+    ) -> ort::OrtStatusPtr {
+        std::ptr::null_mut()
+    }
+
+    unsafe extern "C" fn fake_get_ep_api(
+        _name: *const std::ffi::c_char,
+        _version: u32,
+        out: *mut *const c_void,
+    ) -> ort::OrtStatusPtr {
+        unsafe { *out = (&FAKE_TABLE as *const NxrtResourceApi).cast() };
+        std::ptr::null_mut()
+    }
+
+    unsafe extern "C" fn fake_release_status(_: ort::OrtStatusPtr) {}
+
+    unsafe extern "C" fn fake_has_resources(
+        ctx: *const ort::OrtKernelContext,
+        out: *mut u32,
+    ) -> ort::OrtStatusPtr {
+        let ctx = unsafe { &*ctx.cast::<FakeResourceCtx>() };
+        unsafe { *out = u32::from(ctx.has_resources) };
+        std::ptr::null_mut()
+    }
+
+    unsafe extern "C" fn fake_source_info(
+        ctx: *const ort::OrtKernelContext,
+        slot: usize,
+        out: *mut NxrtSourceInfo,
+    ) -> ort::OrtStatusPtr {
+        let ctx = unsafe { &*ctx.cast::<FakeResourceCtx>() };
+        ctx.source_info_calls.fetch_add(1, Ordering::Relaxed);
+        let info = unsafe { &mut *out };
+        if !ctx.has_resources {
+            info.present = 0;
+            return std::ptr::null_mut();
+        }
+        match slot {
+            0 if ctx.shard0_present => {
+                info.present = 1;
+                info.identity = 100;
+                info.base = ctx.shard0_backing.as_ptr().cast();
+                info.backing_bytes = ctx.shard0_backing.len() as u64;
+                info.view_offset = 0;
+                info.view_bytes = 4;
+            }
+            1 if ctx.shard0_present && ctx.slot1_present => {
+                info.present = 1;
+                info.identity = 100;
+                info.base = ctx.shard0_backing.as_ptr().cast();
+                info.backing_bytes = ctx.shard0_backing.len() as u64;
+                info.view_offset = 4;
+                info.view_bytes = 4;
+            }
+            2 | 3 => {
+                info.present = 1;
+                info.identity = 200;
+                info.base = ctx.shard1_backing.as_ptr().cast();
+                info.backing_bytes = ctx.shard1_backing.len() as u64;
+                info.view_offset = ((slot - 2) * 4) as u64;
+                info.view_bytes = 4;
+            }
+            _ => {
+                info.present = 0;
+            }
+        }
+        std::ptr::null_mut()
+    }
+
+    #[test]
+    fn attach_mapped_inputs_verifies_per_shard_and_invalidates_on_change() {
+        let mut api: ort::OrtApi = unsafe { std::mem::zeroed() };
+        api.GetExecutionProviderApi = Some(fake_get_ep_api);
+        api.ReleaseStatus = Some(fake_release_status);
+
+        let mut ctx = FakeResourceCtx {
+            has_resources: true,
+            shard0_present: true,
+            slot1_present: true,
+            shard0_backing: [1u8; 16],
+            shard1_backing: [2u8; 16],
+            source_info_calls: AtomicUsize::new(0),
+        };
+        let shape = [4usize];
+        let strides = [1i64];
+        let make_inputs = |c: &FakeResourceCtx| -> [TensorView<'_>; 4] {
+            [
+                TensorView::new(
+                    DevicePtr(c.shard0_backing.as_ptr().cast()),
+                    DataType::Uint8,
+                    &shape,
+                    &strides,
+                    DeviceId::cpu(),
+                ),
+                TensorView::new(
+                    DevicePtr(unsafe { c.shard0_backing.as_ptr().add(4) }.cast()),
+                    DataType::Uint8,
+                    &shape,
+                    &strides,
+                    DeviceId::cpu(),
+                ),
+                TensorView::new(
+                    DevicePtr(c.shard1_backing.as_ptr().cast()),
+                    DataType::Uint8,
+                    &shape,
+                    &strides,
+                    DeviceId::cpu(),
+                ),
+                TensorView::new(
+                    DevicePtr(unsafe { c.shard1_backing.as_ptr().add(4) }.cast()),
+                    DataType::Uint8,
+                    &shape,
+                    &strides,
+                    DeviceId::cpu(),
+                ),
+            ]
+        };
+
+        let const_cache: Vec<Option<CachedConstantInput>> = (0..4)
+            .map(|i| {
+                Some(CachedConstantInput {
+                    ort_value: 0x1000 + i * 8,
+                    input: crate::kernel_ctx::OwnedInput {
+                        data_ptr: std::ptr::null(),
+                        dtype: DataType::Uint8,
+                        shape: crate::dim_vec::DimVec::new(),
+                        strides: crate::dim_vec::DimVec::new(),
+                        device: DeviceId::cpu(),
+                    },
+                })
+            })
+            .collect();
+        let mut mapped_cache = MappedSourceCache::default();
+        let mapped_slots = [0usize, 1, 2, 3];
+
+        // Call 1 (cold): queries all 4 slots across 2 shards.
+        {
+            let sources = unsafe {
+                ComputeInputSources::discover(&api, (&ctx as *const FakeResourceCtx).cast())
+            }
+            .unwrap();
+            let mut inputs = make_inputs(&ctx);
+            attach_mapped_inputs(
+                sources,
+                &mapped_slots,
+                Some,
+                &const_cache,
+                &mut mapped_cache,
+                &mut inputs,
+            )
+            .unwrap();
+            assert_eq!(ctx.source_info_calls.load(Ordering::Relaxed), 4);
+            assert_eq!(inputs[0].mapped_source_identity(), Some(100));
+            assert_eq!(inputs[1].mapped_source_identity(), Some(100));
+            assert_eq!(inputs[2].mapped_source_identity(), Some(200));
+            assert_eq!(inputs[3].mapped_source_identity(), Some(200));
+        }
+
+        // Call 2 (warm): queries only 2 shard representatives instead of 4 slots.
+        ctx.source_info_calls.store(0, Ordering::Relaxed);
+        {
+            let sources = unsafe {
+                ComputeInputSources::discover(&api, (&ctx as *const FakeResourceCtx).cast())
+            }
+            .unwrap();
+            let mut inputs = make_inputs(&ctx);
+            attach_mapped_inputs(
+                sources,
+                &mapped_slots,
+                Some,
+                &const_cache,
+                &mut mapped_cache,
+                &mut inputs,
+            )
+            .unwrap();
+            assert_eq!(
+                ctx.source_info_calls.load(Ordering::Relaxed),
+                2,
+                "warm run should verify only 1 representative per shard"
+            );
+            assert_eq!(inputs[0].mapped_source_identity(), Some(100));
+            assert_eq!(inputs[1].mapped_source_identity(), Some(100));
+            assert_eq!(inputs[2].mapped_source_identity(), Some(200));
+            assert_eq!(inputs[3].mapped_source_identity(), Some(200));
+        }
+
+        // Call 3 (shard 0 disappears): representative check invalidates cache.
+        ctx.shard0_present = false;
+        ctx.source_info_calls.store(0, Ordering::Relaxed);
+        {
+            let sources = unsafe {
+                ComputeInputSources::discover(&api, (&ctx as *const FakeResourceCtx).cast())
+            }
+            .unwrap();
+            let mut inputs = make_inputs(&ctx);
+            attach_mapped_inputs(
+                sources,
+                &mapped_slots,
+                Some,
+                &const_cache,
+                &mut mapped_cache,
+                &mut inputs,
+            )
+            .unwrap();
+            assert!(inputs[0].mapped_source().is_none());
+            assert!(inputs[1].mapped_source().is_none());
+            assert_eq!(inputs[2].mapped_source_identity(), Some(200));
+            assert_eq!(inputs[3].mapped_source_identity(), Some(200));
+        }
+
+        // Call 4 (no resource envelope): 0 source_info calls, nothing attached.
+        ctx.has_resources = false;
+        ctx.source_info_calls.store(0, Ordering::Relaxed);
+        {
+            let sources = unsafe {
+                ComputeInputSources::discover(&api, (&ctx as *const FakeResourceCtx).cast())
+            }
+            .unwrap();
+            let mut inputs = make_inputs(&ctx);
+            attach_mapped_inputs(
+                sources,
+                &mapped_slots,
+                Some,
+                &const_cache,
+                &mut mapped_cache,
+                &mut inputs,
+            )
+            .unwrap();
+            assert_eq!(ctx.source_info_calls.load(Ordering::Relaxed), 0);
+            assert!(inputs.iter().all(|v| v.mapped_source().is_none()));
+        }
+
+        // Call 5 (unfixed slot 1 drops provenance while fixed representative slot 0 stays mapped):
+        // unfixed slots are never cached and must observe the host's decline.
+        ctx.has_resources = true;
+        ctx.shard0_present = true;
+        ctx.slot1_present = true;
+        let mut mixed_cache = const_cache.clone();
+        mixed_cache[1] = None;
+        let mut mixed_mapped_cache = MappedSourceCache::default();
+        {
+            let sources = unsafe {
+                ComputeInputSources::discover(&api, (&ctx as *const FakeResourceCtx).cast())
+            }
+            .unwrap();
+            let mut inputs = make_inputs(&ctx);
+            attach_mapped_inputs(
+                sources,
+                &mapped_slots,
+                Some,
+                &mixed_cache,
+                &mut mixed_mapped_cache,
+                &mut inputs,
+            )
+            .unwrap();
+            assert_eq!(inputs[1].mapped_source_identity(), Some(100));
+        }
+        ctx.slot1_present = false;
+        {
+            let sources = unsafe {
+                ComputeInputSources::discover(&api, (&ctx as *const FakeResourceCtx).cast())
+            }
+            .unwrap();
+            let mut inputs = make_inputs(&ctx);
+            attach_mapped_inputs(
+                sources,
+                &mapped_slots,
+                Some,
+                &mixed_cache,
+                &mut mixed_mapped_cache,
+                &mut inputs,
+            )
+            .unwrap();
+            assert_eq!(inputs[0].mapped_source_identity(), Some(100));
+            assert!(
+                inputs[1].mapped_source().is_none(),
+                "unfixed slot must be re-queried and decline when its ExternalMmap tag is dropped"
+            );
+        }
     }
 }

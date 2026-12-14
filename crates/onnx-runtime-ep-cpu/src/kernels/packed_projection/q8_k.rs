@@ -42,13 +42,20 @@ pub(super) type TileGemm16Dot =
     fn([&[u8]; TILE], [&[u8]; GEMM_ROWS16]) -> [[f32; TILE]; GEMM_ROWS16];
 /// One 8-row Q4_K super-block group: `d: f32[8]`, `dmin: f32[8]` (exact f16
 /// widening), unpacked 6-bit `scales: u8[8 sub][8 row]`, `mins: u8[8 sub][8 row]`,
-/// then each row's 128 original quant bytes.
+/// then 4-byte interleaved quants: for `pair in 0..4`, `t in 0..8`, `lane in 0..8`,
+/// 4 packed bytes at `ROWS8_QUANTS + (pair * 8 + t) * 32 + 4 * lane`. This lets
+/// AVX-512 VNNI execute 512-bit `vpdpbusd` directly across 8 or 16 output rows
+/// with zero horizontal reductions.
 pub(super) const Q4_K_ROWS8_BYTES: usize = 64 + 128 + ROWS8 * 128;
 const ROWS8_SCALES: usize = 64;
 const ROWS8_MINS: usize = 128;
 const ROWS8_QUANTS: usize = 192;
 
 pub(super) type Rows8Dot = fn(&[u8], &[u8]) -> [f32; ROWS8];
+pub(super) type Rows16Gemm4Dot =
+    fn(&[u8], &[u8], [&[u8]; GEMM_ROWS]) -> [[f32; 2 * ROWS8]; GEMM_ROWS];
+pub(super) type Rows16Gemm8Dot =
+    fn(&[u8], &[u8], [&[u8]; GEMM_ROWS8]) -> [[f32; 2 * ROWS8]; GEMM_ROWS8];
 
 /// Bytes of the persistent rows8 form of a `[N, ceil(K/256)]` Q4_K weight.
 /// Only `floor(N/8)*8` leading rows are repacked; tail rows keep the original
@@ -100,7 +107,12 @@ pub(super) fn repack_q4_k_rows8(
                     out[ROWS8_SCALES + 8 * sub + lane] = scales[sub];
                     out[ROWS8_MINS + 8 * sub + lane] = mins[sub];
                 }
-                out[ROWS8_QUANTS + 128 * lane..][..128].copy_from_slice(&weight[16..Q4_K_BYTES]);
+                for pair in 0..4 {
+                    for t in 0..8 {
+                        out[ROWS8_QUANTS + (pair * 8 + t) * 32 + 4 * lane..][..4]
+                            .copy_from_slice(&weight[16 + 32 * pair + 4 * t..][..4]);
+                    }
+                }
             }
         }
     }
@@ -123,21 +135,28 @@ pub(super) fn q4_k_rows8_scalar(group: &[u8], activations: &[u8]) -> [f32; ROWS8
         let codes = &activation[4..4 + QK_K];
         let d = activation_scale(activation);
         for (lane, sum) in sums.iter_mut().enumerate() {
-            let quants = &block[ROWS8_QUANTS + 128 * lane..][..128];
             let (mut scaled, mut minimum) = (0i32, 0i32);
-            for sub in 0..8 {
-                let shift = 4 * (sub % 2);
-                let dot: i32 = quants[sub / 2 * 32..][..32]
-                    .iter()
-                    .zip(&codes[32 * sub..32 * sub + 32])
-                    .map(|(&packed, &code)| {
-                        i32::from((packed >> shift) & 15) * i32::from(code as i8)
-                    })
-                    .sum();
-                scaled += i32::from(block[ROWS8_SCALES + 8 * sub + lane]) * dot;
-                minimum += i32::from(block[ROWS8_MINS + 8 * sub + lane])
-                    * (activation_sum(activation, 2 * sub)
-                        + activation_sum(activation, 2 * sub + 1));
+            for pair in 0..4 {
+                let (mut dot_lo, mut dot_hi) = (0i32, 0i32);
+                for t in 0..8 {
+                    let q4 = &block[ROWS8_QUANTS + (pair * 8 + t) * 32 + 4 * lane..][..4];
+                    let a_lo = &codes[64 * pair + 4 * t..][..4];
+                    let a_hi = &codes[64 * pair + 32 + 4 * t..][..4];
+                    for i in 0..4 {
+                        dot_lo += i32::from(q4[i] & 15) * i32::from(a_lo[i] as i8);
+                        dot_hi += i32::from(q4[i] >> 4) * i32::from(a_hi[i] as i8);
+                    }
+                }
+                let sub_lo = 2 * pair;
+                let sub_hi = sub_lo + 1;
+                scaled += i32::from(block[ROWS8_SCALES + 8 * sub_lo + lane]) * dot_lo
+                    + i32::from(block[ROWS8_SCALES + 8 * sub_hi + lane]) * dot_hi;
+                minimum += i32::from(block[ROWS8_MINS + 8 * sub_lo + lane])
+                    * (activation_sum(activation, 2 * sub_lo)
+                        + activation_sum(activation, 2 * sub_lo + 1))
+                    + i32::from(block[ROWS8_MINS + 8 * sub_hi + lane])
+                        * (activation_sum(activation, 2 * sub_hi)
+                            + activation_sum(activation, 2 * sub_hi + 1));
             }
             *sum += (d * rows8_f32(block, 4 * lane)) * scaled as f32
                 - (d * rows8_f32(block, 32 + 4 * lane)) * minimum as f32;
@@ -202,6 +221,22 @@ pub(super) fn rows8_gemm16_dot() -> Option<Rows8Gemm16Dot> {
     #[cfg(target_arch = "x86_64")]
     if has_avx512_vnni() {
         return Some(q4_k_rows8_gemm16_avx512_dispatch);
+    }
+    None
+}
+
+pub(super) fn rows16_gemm4_dot() -> Option<Rows16Gemm4Dot> {
+    #[cfg(target_arch = "x86_64")]
+    if has_avx512_vnni() {
+        return Some(q4_k_rows16_gemm4_avx512_dispatch);
+    }
+    None
+}
+
+pub(super) fn rows16_gemm8_dot() -> Option<Rows16Gemm8Dot> {
+    #[cfg(target_arch = "x86_64")]
+    if has_avx512_vnni() {
+        return Some(q4_k_rows16_gemm8_avx512_dispatch);
     }
     None
 }
@@ -364,8 +399,8 @@ pub(super) fn quantize_block(values: &[f32], target: &mut [u8]) {
             max = value;
         }
     }
-    target.fill(0);
     if amax == 0. {
+        target.fill(0);
         return;
     }
     let iscale = -127. / max;
@@ -374,17 +409,22 @@ pub(super) fn quantize_block(values: &[f32], target: &mut [u8]) {
     // defines such a block as ggml's all-zero block: every magnitude is below
     // 4e-37, so its exact contribution is below any representable product.
     if !iscale.is_finite() {
+        target.fill(0);
         return;
     }
-    let (scale, rest) = target.split_at_mut(4);
-    let (codes, sums) = rest.split_at_mut(QK_K);
     #[cfg(target_arch = "x86_64")]
     if values.len() == QK_K && std::arch::is_x86_feature_detected!("avx2") {
-        // SAFETY: runtime detected AVX2; `values` has 256 floats, `codes` 256 bytes, `sums` 32 bytes.
+        let (scale, rest) = target.split_at_mut(4);
+        let (codes, sums) = rest.split_at_mut(QK_K);
+        // SAFETY: runtime detected AVX2; `quantize_block_256` overwrites every
+        // byte of `codes` (256) and `sums` (32), so pre-zeroing is unnecessary.
         unsafe { avx2::quantize_block_256(values, iscale, codes, sums) };
         scale.copy_from_slice(&(1. / iscale).to_le_bytes());
         return;
     }
+    target.fill(0);
+    let (scale, rest) = target.split_at_mut(4);
+    let (codes, sums) = rest.split_at_mut(QK_K);
     for (code, &value) in codes.iter_mut().zip(values) {
         *code = nearest_int(iscale * value).min(127) as i8 as u8;
     }
@@ -609,35 +649,39 @@ mod avx2 {
             .chunks_exact(Q4_K_ROWS8_BYTES)
             .zip(activations.chunks_exact(ACTIVATION_BYTES))
         {
-            let mut accumulators = [_mm256_setzero_si256(); ROWS8];
+            let mut scaled = _mm256_setzero_si256();
             for pair in 0..4 {
-                // SAFETY: a 1216-byte rows8 group holds 8x128 quant bytes at
-                // 192 and the 292-byte activation block 256 codes at 4.
-                let first = unsafe { load(activation, 4 + 64 * pair) };
-                let second = unsafe { load(activation, 4 + 64 * pair + 32) };
-                for (lane, accumulator) in accumulators.iter_mut().enumerate() {
-                    let packed = unsafe { load(block, ROWS8_QUANTS + 128 * lane + 32 * pair) };
+                let mut acc_lo = _mm256_setzero_si256();
+                let mut acc_hi = _mm256_setzero_si256();
+                let off = 4 + 64 * pair;
+                for t in 0..8 {
+                    let packed = unsafe { load(block, ROWS8_QUANTS + (pair * 8 + t) * 32) };
                     let low = _mm256_and_si256(packed, nibbles);
                     let high = _mm256_and_si256(_mm256_srli_epi16::<4>(packed), nibbles);
-                    let first = _mm256_madd_epi16(
-                        _mm256_maddubs_epi16(low, first),
-                        _mm256_set1_epi16(i16::from(block[ROWS8_SCALES + 16 * pair + lane])),
+                    let a_lo = _mm256_set1_epi32(unsafe {
+                        std::ptr::read_unaligned(activation.as_ptr().add(off + 4 * t).cast())
+                    });
+                    let a_hi = _mm256_set1_epi32(unsafe {
+                        std::ptr::read_unaligned(activation.as_ptr().add(off + 32 + 4 * t).cast())
+                    });
+                    acc_lo = _mm256_add_epi32(
+                        acc_lo,
+                        _mm256_madd_epi16(_mm256_maddubs_epi16(low, a_lo), ones),
                     );
-                    let second = _mm256_madd_epi16(
-                        _mm256_maddubs_epi16(high, second),
-                        _mm256_set1_epi16(i16::from(block[ROWS8_SCALES + 16 * pair + 8 + lane])),
+                    acc_hi = _mm256_add_epi32(
+                        acc_hi,
+                        _mm256_madd_epi16(_mm256_maddubs_epi16(high, a_hi), ones),
                     );
-                    *accumulator = _mm256_add_epi32(*accumulator, _mm256_add_epi32(first, second));
                 }
+                let s_lo = _mm256_cvtepu8_epi32(unsafe {
+                    _mm_loadl_epi64(block.as_ptr().add(ROWS8_SCALES + 16 * pair).cast())
+                });
+                let s_hi = _mm256_cvtepu8_epi32(unsafe {
+                    _mm_loadl_epi64(block.as_ptr().add(ROWS8_SCALES + 16 * pair + 8).cast())
+                });
+                scaled = _mm256_add_epi32(scaled, _mm256_mullo_epi32(acc_lo, s_lo));
+                scaled = _mm256_add_epi32(scaled, _mm256_mullo_epi32(acc_hi, s_hi));
             }
-            let [a0, a1, a2, a3, a4, a5, a6, a7] = accumulators;
-            // hadd tree: u0 = [r0..r3 low halves | r0..r3 high halves].
-            let u0 = _mm256_hadd_epi32(_mm256_hadd_epi32(a0, a1), _mm256_hadd_epi32(a2, a3));
-            let u1 = _mm256_hadd_epi32(_mm256_hadd_epi32(a4, a5), _mm256_hadd_epi32(a6, a7));
-            let scaled = _mm256_add_epi32(
-                _mm256_permute2x128_si256::<0x20>(u0, u1),
-                _mm256_permute2x128_si256::<0x31>(u0, u1),
-            );
             // SAFETY: the 16 i16 group sums occupy activation bytes 260..292.
             let pair_sums = _mm256_madd_epi16(unsafe { load(activation, 4 + QK_K) }, ones);
             let mut minimum = _mm256_setzero_si256();
@@ -669,11 +713,9 @@ mod avx2 {
         out
     }
 
-    /// One rows8 group against `GEMM_ROWS` activation rows (the llama.cpp
-    /// `gemm_q4_K_8x8_q8_K` structure): each weight row's nibbles are loaded
-    /// and split once per block and feed every activation row. Per
-    /// (activation row, weight row) the integer sums and f32 combine sequence
-    /// equal [`q4_k_rows8`]'s, so results are bit-identical.
+    /// One rows8 group against `GEMM_ROWS` activation rows over the 4-byte
+    /// interleaved layout: each packed 32-byte quant slice is unpacked once and
+    /// feeds all 4 activation rows with zero horizontal reductions.
     #[target_feature(enable = "avx2")]
     pub(super) unsafe fn q4_k_rows8_gemm(
         group: &[u8],
@@ -686,45 +728,53 @@ mod avx2 {
             let rows: [&[u8]; GEMM_ROWS] = std::array::from_fn(|row| {
                 &activations[row][index * ACTIVATION_BYTES..][..ACTIVATION_BYTES]
             });
-            let mut accumulators = [[_mm256_setzero_si256(); ROWS8]; GEMM_ROWS];
-            for lane in 0..ROWS8 {
-                let mut lane_sums = [_mm256_setzero_si256(); GEMM_ROWS];
-                for pair in 0..4 {
-                    // SAFETY: a 1216-byte rows8 group holds 8x128 quant bytes
-                    // at 192; each 292-byte activation block 256 codes at 4.
-                    let packed = unsafe { load(block, ROWS8_QUANTS + 128 * lane + 32 * pair) };
+            let mut scaled = [_mm256_setzero_si256(); GEMM_ROWS];
+            for pair in 0..4 {
+                let mut acc_lo = [_mm256_setzero_si256(); GEMM_ROWS];
+                let mut acc_hi = [_mm256_setzero_si256(); GEMM_ROWS];
+                let off = 4 + 64 * pair;
+                for t in 0..8 {
+                    let packed = unsafe { load(block, ROWS8_QUANTS + (pair * 8 + t) * 32) };
                     let low = _mm256_and_si256(packed, nibbles);
                     let high = _mm256_and_si256(_mm256_srli_epi16::<4>(packed), nibbles);
-                    let low_scale =
-                        _mm256_set1_epi16(i16::from(block[ROWS8_SCALES + 16 * pair + lane]));
-                    let high_scale =
-                        _mm256_set1_epi16(i16::from(block[ROWS8_SCALES + 16 * pair + 8 + lane]));
-                    for (sum, activation) in lane_sums.iter_mut().zip(rows) {
-                        let first = unsafe { load(activation, 4 + 64 * pair) };
-                        let second = unsafe { load(activation, 4 + 64 * pair + 32) };
-                        let first = _mm256_madd_epi16(_mm256_maddubs_epi16(low, first), low_scale);
-                        let second =
-                            _mm256_madd_epi16(_mm256_maddubs_epi16(high, second), high_scale);
-                        *sum = _mm256_add_epi32(*sum, _mm256_add_epi32(first, second));
+                    for r in 0..GEMM_ROWS {
+                        let a_lo = _mm256_set1_epi32(unsafe {
+                            std::ptr::read_unaligned(rows[r].as_ptr().add(off + 4 * t).cast())
+                        });
+                        let a_hi = _mm256_set1_epi32(unsafe {
+                            std::ptr::read_unaligned(rows[r].as_ptr().add(off + 32 + 4 * t).cast())
+                        });
+                        acc_lo[r] = _mm256_add_epi32(
+                            acc_lo[r],
+                            _mm256_madd_epi16(_mm256_maddubs_epi16(low, a_lo), ones),
+                        );
+                        acc_hi[r] = _mm256_add_epi32(
+                            acc_hi[r],
+                            _mm256_madd_epi16(_mm256_maddubs_epi16(high, a_hi), ones),
+                        );
                     }
                 }
-                for (row, sum) in lane_sums.into_iter().enumerate() {
-                    accumulators[row][lane] = sum;
+                let s_lo = _mm256_cvtepu8_epi32(unsafe {
+                    _mm_loadl_epi64(block.as_ptr().add(ROWS8_SCALES + 16 * pair).cast())
+                });
+                let s_hi = _mm256_cvtepu8_epi32(unsafe {
+                    _mm_loadl_epi64(block.as_ptr().add(ROWS8_SCALES + 16 * pair + 8).cast())
+                });
+                for r in 0..GEMM_ROWS {
+                    scaled[r] = _mm256_add_epi32(scaled[r], _mm256_mullo_epi32(acc_lo[r], s_lo));
+                    scaled[r] = _mm256_add_epi32(scaled[r], _mm256_mullo_epi32(acc_hi[r], s_hi));
                 }
             }
-            for ((total, accumulators), activation) in sums.iter_mut().zip(accumulators).zip(rows) {
-                let [a0, a1, a2, a3, a4, a5, a6, a7] = accumulators;
-                let u0 = _mm256_hadd_epi32(_mm256_hadd_epi32(a0, a1), _mm256_hadd_epi32(a2, a3));
-                let u1 = _mm256_hadd_epi32(_mm256_hadd_epi32(a4, a5), _mm256_hadd_epi32(a6, a7));
-                let scaled = _mm256_add_epi32(
-                    _mm256_permute2x128_si256::<0x20>(u0, u1),
-                    _mm256_permute2x128_si256::<0x31>(u0, u1),
-                );
-                // SAFETY: the 16 i16 group sums occupy activation bytes 260..292.
+            let (d, dmin) = unsafe {
+                (
+                    _mm256_loadu_ps(block.as_ptr().cast()),
+                    _mm256_loadu_ps(block.as_ptr().add(32).cast()),
+                )
+            };
+            for ((total, sc), activation) in sums.iter_mut().zip(scaled).zip(rows) {
                 let pair_sums = _mm256_madd_epi16(unsafe { load(activation, 4 + QK_K) }, ones);
                 let mut minimum = _mm256_setzero_si256();
                 for sub in 0..8 {
-                    // SAFETY: 8 minimum bytes per sub-block lie within 128..192.
                     let mins = _mm256_cvtepu8_epi32(unsafe {
                         _mm_loadl_epi64(block.as_ptr().add(ROWS8_MINS + 8 * sub).cast())
                     });
@@ -732,15 +782,8 @@ mod avx2 {
                     minimum = _mm256_add_epi32(minimum, _mm256_mullo_epi32(mins, sum));
                 }
                 let d_act = _mm256_set1_ps(activation_scale(activation));
-                // SAFETY: f32 d at 0..32 and dmin at 32..64 of the group block.
-                let (d, dmin) = unsafe {
-                    (
-                        _mm256_loadu_ps(block.as_ptr().cast()),
-                        _mm256_loadu_ps(block.as_ptr().add(32).cast()),
-                    )
-                };
                 let term = _mm256_sub_ps(
-                    _mm256_mul_ps(_mm256_mul_ps(d_act, d), _mm256_cvtepi32_ps(scaled)),
+                    _mm256_mul_ps(_mm256_mul_ps(d_act, d), _mm256_cvtepi32_ps(sc)),
                     _mm256_mul_ps(_mm256_mul_ps(d_act, dmin), _mm256_cvtepi32_ps(minimum)),
                 );
                 *total = _mm256_add_ps(*total, term);
@@ -1109,6 +1152,59 @@ mod avx512_vnni {
         _mm256_add_epi32(_mm512_castsi512_si256(v), _mm512_extracti64x4_epi64::<1>(v))
     }
 
+    /// Horizontally sum four 8-lane `i32` vectors into one 4-lane `i32` vector
+    /// using 1-uop `unpack`/`add` ops (avoiding 3-uop `hadd_epi32`).
+    #[inline]
+    #[target_feature(enable = "avx2")]
+    unsafe fn hsum4_256_to_128(a0: __m256i, a1: __m256i, a2: __m256i, a3: __m256i) -> __m128i {
+        let s01 = _mm256_add_epi32(_mm256_unpacklo_epi32(a0, a1), _mm256_unpackhi_epi32(a0, a1));
+        let s23 = _mm256_add_epi32(_mm256_unpacklo_epi32(a2, a3), _mm256_unpackhi_epi32(a2, a3));
+        let sum256 = _mm256_add_epi32(
+            _mm256_unpacklo_epi64(s01, s23),
+            _mm256_unpackhi_epi64(s01, s23),
+        );
+        _mm_add_epi32(
+            _mm256_castsi256_si128(sum256),
+            _mm256_extracti128_si256::<1>(sum256),
+        )
+    }
+
+    /// Load a Q4_K rows8 block's 8×8 `mins` matrix as 4 `[__m256i]` pairs,
+    /// where `mins_pairs[p]` holds `16 × i16` interleaved
+    /// `[mins[2p][lane], mins[2p+1][lane]]` for `lane = 0..8`.
+    #[inline]
+    #[target_feature(enable = "avx2")]
+    unsafe fn load_rows8_mins_pairs(block: &[u8]) -> [__m256i; 4] {
+        std::array::from_fn(|p| {
+            let m0 = unsafe { _mm_loadl_epi64(block.as_ptr().add(ROWS8_MINS + 16 * p).cast()) };
+            let m1 = unsafe { _mm_loadl_epi64(block.as_ptr().add(ROWS8_MINS + 16 * p + 8).cast()) };
+            _mm256_cvtepu8_epi16(_mm_unpacklo_epi8(m0, m1))
+        })
+    }
+
+    /// Compute 8-lane Q4_K `minimum` sums via 4 `vpdpwssd` instructions.
+    #[inline]
+    #[target_feature(enable = "avx512bw,avx512vl,avx512vnni")]
+    unsafe fn rows8_minimum_vnni(
+        mins_pairs: &[__m256i; 4],
+        activation: &[u8],
+        ones: __m256i,
+    ) -> __m256i {
+        let pair_sums = _mm256_madd_epi16(unsafe { load256(activation, 4 + QK_K) }, ones);
+        let ps16 = _mm_packs_epi32(
+            _mm256_castsi256_si128(pair_sums),
+            _mm256_extracti128_si256::<1>(pair_sums),
+        );
+        let p0 = _mm256_set1_epi32(_mm_cvtsi128_si32(ps16));
+        let p1 = _mm256_set1_epi32(_mm_extract_epi32::<1>(ps16));
+        let p2 = _mm256_set1_epi32(_mm_extract_epi32::<2>(ps16));
+        let p3 = _mm256_set1_epi32(_mm_extract_epi32::<3>(ps16));
+        let mut minimum = _mm256_dpwssd_epi32(_mm256_setzero_si256(), mins_pairs[0], p0);
+        minimum = _mm256_dpwssd_epi32(minimum, mins_pairs[1], p1);
+        minimum = _mm256_dpwssd_epi32(minimum, mins_pairs[2], p2);
+        _mm256_dpwssd_epi32(minimum, mins_pairs[3], p3)
+    }
+
     /// Vectorized `32 * sum_{g=0..15} (scales[g] as i8) * bsums[g]`, bit-identical
     /// to `q6_k_offset`.
     #[inline]
@@ -1157,51 +1253,52 @@ mod avx512_vnni {
         let nibbles = _mm256_set1_epi8(0x0f);
         let ones = _mm256_set1_epi16(1);
         let zero = _mm512_setzero_si512();
+        let idx: [__m512i; 8] = std::array::from_fn(|t| {
+            let t = t as i32;
+            _mm512_setr_epi32(
+                t,
+                t,
+                t,
+                t,
+                t,
+                t,
+                t,
+                t,
+                t + 8,
+                t + 8,
+                t + 8,
+                t + 8,
+                t + 8,
+                t + 8,
+                t + 8,
+                t + 8,
+            )
+        });
         let mut sums = _mm256_setzero_ps();
         for (block, activation) in group
             .chunks_exact(Q4_K_ROWS8_BYTES)
             .zip(activations.chunks_exact(ACTIVATION_BYTES))
         {
-            let mut accs = [zero; ROWS8];
+            let mut scaled512 = zero;
             for pair in 0..4 {
-                let act_64 = unsafe { load512(activation, 4 + 64 * pair) };
-                for (lane, acc) in accs.iter_mut().enumerate() {
-                    let packed = unsafe { load256(block, ROWS8_QUANTS + 128 * lane + 32 * pair) };
+                let mut acc = zero;
+                let a_raw = unsafe { load512(activation, 4 + 64 * pair) };
+                for (t, &perm) in idx.iter().enumerate() {
+                    let packed = unsafe { load256(block, ROWS8_QUANTS + (pair * 8 + t) * 32) };
                     let low = _mm256_and_si256(packed, nibbles);
                     let high = _mm256_and_si256(_mm256_srli_epi16::<4>(packed), nibbles);
-                    let q4_64 = _mm512_inserti64x4::<1>(_mm512_castsi256_si512(low), high);
-                    let sv = unsafe {
-                        pack_scales_pair_i16(
-                            block[ROWS8_SCALES + 16 * pair + lane],
-                            block[ROWS8_SCALES + 16 * pair + 8 + lane],
-                        )
-                    };
-                    *acc = _mm512_dpwssd_epi32(*acc, _mm512_maddubs_epi16(q4_64, act_64), sv);
+                    let q = _mm512_inserti64x4::<1>(_mm512_castsi256_si512(low), high);
+                    let a = _mm512_permutexvar_epi32(perm, a_raw);
+                    acc = _mm512_dpbusd_epi32(acc, q, a);
                 }
-            }
-            let a0 = unsafe { fold512_to_256(accs[0]) };
-            let a1 = unsafe { fold512_to_256(accs[1]) };
-            let a2 = unsafe { fold512_to_256(accs[2]) };
-            let a3 = unsafe { fold512_to_256(accs[3]) };
-            let a4 = unsafe { fold512_to_256(accs[4]) };
-            let a5 = unsafe { fold512_to_256(accs[5]) };
-            let a6 = unsafe { fold512_to_256(accs[6]) };
-            let a7 = unsafe { fold512_to_256(accs[7]) };
-            let u0 = _mm256_hadd_epi32(_mm256_hadd_epi32(a0, a1), _mm256_hadd_epi32(a2, a3));
-            let u1 = _mm256_hadd_epi32(_mm256_hadd_epi32(a4, a5), _mm256_hadd_epi32(a6, a7));
-            let scaled = _mm256_add_epi32(
-                _mm256_permute2x128_si256::<0x20>(u0, u1),
-                _mm256_permute2x128_si256::<0x31>(u0, u1),
-            );
-            let pair_sums = _mm256_madd_epi16(unsafe { load256(activation, 4 + QK_K) }, ones);
-            let mut minimum = _mm256_setzero_si256();
-            for sub in 0..8 {
-                let mins = _mm256_cvtepu8_epi32(unsafe {
-                    _mm_loadl_epi64(block.as_ptr().add(ROWS8_MINS + 8 * sub).cast())
+                let s_pair = _mm512_cvtepu8_epi32(unsafe {
+                    _mm_loadu_si128(block.as_ptr().add(ROWS8_SCALES + 16 * pair).cast())
                 });
-                let sum = _mm256_permutevar8x32_epi32(pair_sums, _mm256_set1_epi32(sub as i32));
-                minimum = _mm256_add_epi32(minimum, _mm256_mullo_epi32(mins, sum));
+                scaled512 = _mm512_add_epi32(scaled512, _mm512_mullo_epi32(acc, s_pair));
             }
+            let scaled = unsafe { fold512_to_256(scaled512) };
+            let mins_pairs = unsafe { load_rows8_mins_pairs(block) };
+            let minimum = unsafe { rows8_minimum_vnni(&mins_pairs, activation, ones) };
             let d_act = _mm256_set1_ps(activation_scale(activation));
             let (d, dmin) = unsafe {
                 (
@@ -1223,132 +1320,24 @@ mod avx512_vnni {
     #[inline]
     #[target_feature(enable = "avx512f,avx512vl,avx2")]
     unsafe fn hsum4_512_to_128(a0: __m512i, a1: __m512i, a2: __m512i, a3: __m512i) -> __m128i {
-        let f0 = unsafe { fold512_to_256(a0) };
-        let f1 = unsafe { fold512_to_256(a1) };
-        let f2 = unsafe { fold512_to_256(a2) };
-        let f3 = unsafe { fold512_to_256(a3) };
-        let u = _mm256_hadd_epi32(_mm256_hadd_epi32(f0, f1), _mm256_hadd_epi32(f2, f3));
-        _mm_add_epi32(_mm256_castsi256_si128(u), _mm256_extracti128_si256::<1>(u))
+        unsafe {
+            hsum4_256_to_128(
+                fold512_to_256(a0),
+                fold512_to_256(a1),
+                fold512_to_256(a2),
+                fold512_to_256(a3),
+            )
+        }
     }
 
-    /// Zero-spill 4x4 register-blocked AVX-512 VNNI prefill microkernel for 4
-    /// activation rows x 8 repacked Q4_K weight rows.
-    ///
-    /// Processes two 4-lane halves (`0..4` then `4..8`) holding 16 ZMM
-    /// accumulators + 4 ZMM activations in registers (22/32 ZMMs total),
-    /// loading each activation chunk once per 4 weight lanes with zero stack
-    /// spills and in-register 4-lane horizontal reductions.
+    /// 4-row AVX-512 VNNI `vpdpbusd` prefill microkernel for 8 repacked Q4_K
+    /// weight rows with zero horizontal reductions.
     #[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512vnni")]
     pub(super) unsafe fn q4_k_rows8_gemm(
         group: &[u8],
         activations: [&[u8]; GEMM_ROWS],
     ) -> [[f32; ROWS8]; GEMM_ROWS] {
-        let nibbles = _mm256_set1_epi8(0x0f);
-        let ones = _mm256_set1_epi16(1);
-        let zero = _mm512_setzero_si512();
-        let mut sums = [_mm256_setzero_ps(); GEMM_ROWS];
-        for (index, block) in group.chunks_exact(Q4_K_ROWS8_BYTES).enumerate() {
-            let rows: [&[u8]; GEMM_ROWS] = std::array::from_fn(|row| {
-                &activations[row][index * ACTIVATION_BYTES..][..ACTIVATION_BYTES]
-            });
-
-            // First half: weight lanes 0..4 against all 4 activation rows.
-            let mut acc_lo = [[zero; 4]; GEMM_ROWS];
-            for pair in 0..4 {
-                let a0 = unsafe { load512(rows[0], 4 + 64 * pair) };
-                let a1 = unsafe { load512(rows[1], 4 + 64 * pair) };
-                let a2 = unsafe { load512(rows[2], 4 + 64 * pair) };
-                let a3 = unsafe { load512(rows[3], 4 + 64 * pair) };
-                for lane in 0..4 {
-                    let packed = unsafe { load256(block, ROWS8_QUANTS + 128 * lane + 32 * pair) };
-                    let low = _mm256_and_si256(packed, nibbles);
-                    let high = _mm256_and_si256(_mm256_srli_epi16::<4>(packed), nibbles);
-                    let q4_64 = _mm512_inserti64x4::<1>(_mm512_castsi256_si512(low), high);
-                    let sv = unsafe {
-                        pack_scales_pair_i16(
-                            block[ROWS8_SCALES + 16 * pair + lane],
-                            block[ROWS8_SCALES + 16 * pair + 8 + lane],
-                        )
-                    };
-                    acc_lo[0][lane] =
-                        _mm512_dpwssd_epi32(acc_lo[0][lane], _mm512_maddubs_epi16(q4_64, a0), sv);
-                    acc_lo[1][lane] =
-                        _mm512_dpwssd_epi32(acc_lo[1][lane], _mm512_maddubs_epi16(q4_64, a1), sv);
-                    acc_lo[2][lane] =
-                        _mm512_dpwssd_epi32(acc_lo[2][lane], _mm512_maddubs_epi16(q4_64, a2), sv);
-                    acc_lo[3][lane] =
-                        _mm512_dpwssd_epi32(acc_lo[3][lane], _mm512_maddubs_epi16(q4_64, a3), sv);
-                }
-            }
-            let lo_scaled: [__m128i; GEMM_ROWS] = std::array::from_fn(|r| unsafe {
-                hsum4_512_to_128(acc_lo[r][0], acc_lo[r][1], acc_lo[r][2], acc_lo[r][3])
-            });
-
-            // Second half: weight lanes 4..8 against all 4 activation rows.
-            let mut acc_hi = [[zero; 4]; GEMM_ROWS];
-            for pair in 0..4 {
-                let a0 = unsafe { load512(rows[0], 4 + 64 * pair) };
-                let a1 = unsafe { load512(rows[1], 4 + 64 * pair) };
-                let a2 = unsafe { load512(rows[2], 4 + 64 * pair) };
-                let a3 = unsafe { load512(rows[3], 4 + 64 * pair) };
-                for l in 0..4 {
-                    let lane = 4 + l;
-                    let packed = unsafe { load256(block, ROWS8_QUANTS + 128 * lane + 32 * pair) };
-                    let low = _mm256_and_si256(packed, nibbles);
-                    let high = _mm256_and_si256(_mm256_srli_epi16::<4>(packed), nibbles);
-                    let q4_64 = _mm512_inserti64x4::<1>(_mm512_castsi256_si512(low), high);
-                    let sv = unsafe {
-                        pack_scales_pair_i16(
-                            block[ROWS8_SCALES + 16 * pair + lane],
-                            block[ROWS8_SCALES + 16 * pair + 8 + lane],
-                        )
-                    };
-                    acc_hi[0][l] =
-                        _mm512_dpwssd_epi32(acc_hi[0][l], _mm512_maddubs_epi16(q4_64, a0), sv);
-                    acc_hi[1][l] =
-                        _mm512_dpwssd_epi32(acc_hi[1][l], _mm512_maddubs_epi16(q4_64, a1), sv);
-                    acc_hi[2][l] =
-                        _mm512_dpwssd_epi32(acc_hi[2][l], _mm512_maddubs_epi16(q4_64, a2), sv);
-                    acc_hi[3][l] =
-                        _mm512_dpwssd_epi32(acc_hi[3][l], _mm512_maddubs_epi16(q4_64, a3), sv);
-                }
-            }
-            let hi_scaled: [__m128i; GEMM_ROWS] = std::array::from_fn(|r| unsafe {
-                hsum4_512_to_128(acc_hi[r][0], acc_hi[r][1], acc_hi[r][2], acc_hi[r][3])
-            });
-
-            let (d, dmin) = unsafe {
-                (
-                    _mm256_loadu_ps(block.as_ptr().cast()),
-                    _mm256_loadu_ps(block.as_ptr().add(32).cast()),
-                )
-            };
-            let mins_vec: [__m256i; 8] = std::array::from_fn(|sub| {
-                _mm256_cvtepu8_epi32(unsafe {
-                    _mm_loadl_epi64(block.as_ptr().add(ROWS8_MINS + 8 * sub).cast())
-                })
-            });
-            for r in 0..GEMM_ROWS {
-                let scaled = _mm256_set_m128i(hi_scaled[r], lo_scaled[r]);
-                let pair_sums = _mm256_madd_epi16(unsafe { load256(rows[r], 4 + QK_K) }, ones);
-                let mut minimum = _mm256_setzero_si256();
-                for (sub, &mins) in mins_vec.iter().enumerate() {
-                    let sum = _mm256_permutevar8x32_epi32(pair_sums, _mm256_set1_epi32(sub as i32));
-                    minimum = _mm256_add_epi32(minimum, _mm256_mullo_epi32(mins, sum));
-                }
-                let d_act = _mm256_set1_ps(activation_scale(rows[r]));
-                let term = _mm256_sub_ps(
-                    _mm256_mul_ps(_mm256_mul_ps(d_act, d), _mm256_cvtepi32_ps(scaled)),
-                    _mm256_mul_ps(_mm256_mul_ps(d_act, dmin), _mm256_cvtepi32_ps(minimum)),
-                );
-                sums[r] = _mm256_add_ps(sums[r], term);
-            }
-        }
-        let mut out = [[0f32; ROWS8]; GEMM_ROWS];
-        for (target, sum) in out.iter_mut().zip(sums) {
-            unsafe { _mm256_storeu_ps(target.as_mut_ptr(), sum) };
-        }
-        out
+        unsafe { q4_k_rows8_gemm_m::<GEMM_ROWS>(group, activations) }
     }
 
     /// Zero-spill 4x4 register-blocked AVX-512 VNNI prefill microkernel for 4
@@ -1505,8 +1494,8 @@ mod avx512_vnni {
         sums
     }
 
-    /// Wide `M`-row AVX-512 VNNI prefill microkernel for 8 repacked Q4_K weight
-    /// rows (amortizes weight & scale unpacking across `M = 8` or `16` rows).
+    /// Wide `M`-row AVX-512 VNNI `vpdpbusd` prefill microkernel for 8 repacked
+    /// Q4_K weight rows (4-byte interleaved layout, zero horizontal reductions).
     #[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512vnni")]
     pub(super) unsafe fn q4_k_rows8_gemm_m<const M: usize>(
         group: &[u8],
@@ -1515,32 +1504,53 @@ mod avx512_vnni {
         let nibbles = _mm256_set1_epi8(0x0f);
         let ones = _mm256_set1_epi16(1);
         let zero = _mm512_setzero_si512();
-        let mut sums = [_mm256_setzero_ps(); M];
+        let idx: [__m512i; 8] = std::array::from_fn(|t| {
+            let t = t as i32;
+            _mm512_setr_epi32(
+                t,
+                t,
+                t,
+                t,
+                t,
+                t,
+                t,
+                t,
+                t + 8,
+                t + 8,
+                t + 8,
+                t + 8,
+                t + 8,
+                t + 8,
+                t + 8,
+                t + 8,
+            )
+        });
+        let mut out = [[0f32; ROWS8]; M];
         for (index, block) in group.chunks_exact(Q4_K_ROWS8_BYTES).enumerate() {
             let rows: [&[u8]; M] = std::array::from_fn(|row| {
                 &activations[row][index * ACTIVATION_BYTES..][..ACTIVATION_BYTES]
             });
-            let mut folded = [[_mm256_setzero_si256(); ROWS8]; M];
-            for lane in 0..ROWS8 {
-                let mut lane_sums = [zero; M];
-                for pair in 0..4 {
-                    let packed = unsafe { load256(block, ROWS8_QUANTS + 128 * lane + 32 * pair) };
+            let mut scaled512 = [zero; M];
+            for pair in 0..4 {
+                let mut acc = [zero; M];
+                let a_raw: [__m512i; M] =
+                    std::array::from_fn(|r| unsafe { load512(rows[r], 4 + 64 * pair) });
+                for (t, &perm) in idx.iter().enumerate() {
+                    let packed = unsafe { load256(block, ROWS8_QUANTS + (pair * 8 + t) * 32) };
                     let low = _mm256_and_si256(packed, nibbles);
                     let high = _mm256_and_si256(_mm256_srli_epi16::<4>(packed), nibbles);
-                    let q4_64 = _mm512_inserti64x4::<1>(_mm512_castsi256_si512(low), high);
-                    let sv = unsafe {
-                        pack_scales_pair_i16(
-                            block[ROWS8_SCALES + 16 * pair + lane],
-                            block[ROWS8_SCALES + 16 * pair + 8 + lane],
-                        )
-                    };
-                    for (sum, activation) in lane_sums.iter_mut().zip(rows) {
-                        let act_64 = unsafe { load512(activation, 4 + 64 * pair) };
-                        *sum = _mm512_dpwssd_epi32(*sum, _mm512_maddubs_epi16(q4_64, act_64), sv);
+                    let q = _mm512_inserti64x4::<1>(_mm512_castsi256_si512(low), high);
+                    for r in 0..M {
+                        let a = _mm512_permutexvar_epi32(perm, a_raw[r]);
+                        acc[r] = _mm512_dpbusd_epi32(acc[r], q, a);
                     }
                 }
-                for (row, sum) in lane_sums.into_iter().enumerate() {
-                    folded[row][lane] = unsafe { fold512_to_256(sum) };
+                let s_pair = _mm512_cvtepu8_epi32(unsafe {
+                    _mm_loadu_si128(block.as_ptr().add(ROWS8_SCALES + 16 * pair).cast())
+                });
+                for r in 0..M {
+                    scaled512[r] =
+                        _mm512_add_epi32(scaled512[r], _mm512_mullo_epi32(acc[r], s_pair));
                 }
             }
             let (d, dmin) = unsafe {
@@ -1549,36 +1559,122 @@ mod avx512_vnni {
                     _mm256_loadu_ps(block.as_ptr().add(32).cast()),
                 )
             };
-            let mins_vec: [__m256i; 8] = std::array::from_fn(|sub| {
-                _mm256_cvtepu8_epi32(unsafe {
-                    _mm_loadl_epi64(block.as_ptr().add(ROWS8_MINS + 8 * sub).cast())
-                })
-            });
-            for ((total, accs), activation) in sums.iter_mut().zip(folded).zip(rows) {
-                let [a0, a1, a2, a3, a4, a5, a6, a7] = accs;
-                let u0 = _mm256_hadd_epi32(_mm256_hadd_epi32(a0, a1), _mm256_hadd_epi32(a2, a3));
-                let u1 = _mm256_hadd_epi32(_mm256_hadd_epi32(a4, a5), _mm256_hadd_epi32(a6, a7));
-                let scaled = _mm256_add_epi32(
-                    _mm256_permute2x128_si256::<0x20>(u0, u1),
-                    _mm256_permute2x128_si256::<0x31>(u0, u1),
-                );
-                let pair_sums = _mm256_madd_epi16(unsafe { load256(activation, 4 + QK_K) }, ones);
-                let mut minimum = _mm256_setzero_si256();
-                for (sub, &mins) in mins_vec.iter().enumerate() {
-                    let sum = _mm256_permutevar8x32_epi32(pair_sums, _mm256_set1_epi32(sub as i32));
-                    minimum = _mm256_add_epi32(minimum, _mm256_mullo_epi32(mins, sum));
-                }
+            let mins_pairs = unsafe { load_rows8_mins_pairs(block) };
+            for ((target, sc512), activation) in out.iter_mut().zip(scaled512).zip(rows) {
+                let scaled = unsafe { fold512_to_256(sc512) };
+                let minimum = unsafe { rows8_minimum_vnni(&mins_pairs, activation, ones) };
                 let d_act = _mm256_set1_ps(activation_scale(activation));
                 let term = _mm256_sub_ps(
                     _mm256_mul_ps(_mm256_mul_ps(d_act, d), _mm256_cvtepi32_ps(scaled)),
                     _mm256_mul_ps(_mm256_mul_ps(d_act, dmin), _mm256_cvtepi32_ps(minimum)),
                 );
-                *total = _mm256_add_ps(*total, term);
+                let prev = unsafe { _mm256_loadu_ps(target.as_ptr()) };
+                unsafe { _mm256_storeu_ps(target.as_mut_ptr(), _mm256_add_ps(prev, term)) };
             }
         }
-        let mut out = [[0f32; ROWS8]; M];
-        for (target, sum) in out.iter_mut().zip(sums) {
-            unsafe { _mm256_storeu_ps(target.as_mut_ptr(), sum) };
+        out
+    }
+
+    /// Dual-group (16 output rows) × `M` activation rows AVX-512 VNNI `vpdpbusd`
+    /// prefill microkernel: combines two adjacent 8-row Q4_K groups so each
+    /// 4-byte activation chunk broadcasts uniformly across all 16 `i32` lanes
+    /// (zero `vpermd`, zero horizontal reductions, peak Port 0+5 `vpdpbusd`
+    /// throughput).
+    #[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512vnni")]
+    pub(super) unsafe fn q4_k_rows16_gemm_m<const M: usize>(
+        group0: &[u8],
+        group1: &[u8],
+        activations: [&[u8]; M],
+    ) -> [[f32; 2 * ROWS8]; M] {
+        let nibbles = _mm512_set1_epi8(0x0f);
+        let ones = _mm256_set1_epi16(1);
+        let zero = _mm512_setzero_si512();
+        let mut out = [[0f32; 2 * ROWS8]; M];
+        for (index, (block0, block1)) in group0
+            .chunks_exact(Q4_K_ROWS8_BYTES)
+            .zip(group1.chunks_exact(Q4_K_ROWS8_BYTES))
+            .enumerate()
+        {
+            let rows: [&[u8]; M] = std::array::from_fn(|row| {
+                &activations[row][index * ACTIVATION_BYTES..][..ACTIVATION_BYTES]
+            });
+            let mut scaled = [zero; M];
+            for pair in 0..4 {
+                let mut acc_lo = [zero; M];
+                let mut acc_hi = [zero; M];
+                let off = 4 + 64 * pair;
+                for t in 0..8 {
+                    let q_off = ROWS8_QUANTS + (pair * 8 + t) * 32;
+                    let p0 = unsafe { load256(block0, q_off) };
+                    let p1 = unsafe { load256(block1, q_off) };
+                    let p = _mm512_inserti64x4::<1>(_mm512_castsi256_si512(p0), p1);
+                    let q_lo = _mm512_and_si512(p, nibbles);
+                    let q_hi = _mm512_and_si512(_mm512_srli_epi16::<4>(p), nibbles);
+                    for r in 0..M {
+                        let a_lo = _mm512_set1_epi32(unsafe {
+                            std::ptr::read_unaligned(rows[r].as_ptr().add(off + 4 * t).cast())
+                        });
+                        let a_hi = _mm512_set1_epi32(unsafe {
+                            std::ptr::read_unaligned(rows[r].as_ptr().add(off + 32 + 4 * t).cast())
+                        });
+                        acc_lo[r] = _mm512_dpbusd_epi32(acc_lo[r], q_lo, a_lo);
+                        acc_hi[r] = _mm512_dpbusd_epi32(acc_hi[r], q_hi, a_hi);
+                    }
+                }
+                let s0_lo = unsafe {
+                    _mm_loadl_epi64(block0.as_ptr().add(ROWS8_SCALES + 16 * pair).cast())
+                };
+                let s1_lo = unsafe {
+                    _mm_loadl_epi64(block1.as_ptr().add(ROWS8_SCALES + 16 * pair).cast())
+                };
+                let s_lo = _mm512_cvtepu8_epi32(_mm_unpacklo_epi64(s0_lo, s1_lo));
+                let s0_hi = unsafe {
+                    _mm_loadl_epi64(block0.as_ptr().add(ROWS8_SCALES + 16 * pair + 8).cast())
+                };
+                let s1_hi = unsafe {
+                    _mm_loadl_epi64(block1.as_ptr().add(ROWS8_SCALES + 16 * pair + 8).cast())
+                };
+                let s_hi = _mm512_cvtepu8_epi32(_mm_unpacklo_epi64(s0_hi, s1_hi));
+                for r in 0..M {
+                    scaled[r] = _mm512_add_epi32(scaled[r], _mm512_mullo_epi32(acc_lo[r], s_lo));
+                    scaled[r] = _mm512_add_epi32(scaled[r], _mm512_mullo_epi32(acc_hi[r], s_hi));
+                }
+            }
+            let (d0, dmin0) = unsafe {
+                (
+                    _mm256_loadu_ps(block0.as_ptr().cast()),
+                    _mm256_loadu_ps(block0.as_ptr().add(32).cast()),
+                )
+            };
+            let (d1, dmin1) = unsafe {
+                (
+                    _mm256_loadu_ps(block1.as_ptr().cast()),
+                    _mm256_loadu_ps(block1.as_ptr().add(32).cast()),
+                )
+            };
+            let mp0 = unsafe { load_rows8_mins_pairs(block0) };
+            let mp1 = unsafe { load_rows8_mins_pairs(block1) };
+            for ((target, sc), activation) in out.iter_mut().zip(scaled).zip(rows) {
+                let d_act = _mm256_set1_ps(activation_scale(activation));
+                let sc0 = _mm512_castsi512_si256(sc);
+                let sc1 = _mm512_extracti64x4_epi64::<1>(sc);
+                let mn0 = unsafe { rows8_minimum_vnni(&mp0, activation, ones) };
+                let mn1 = unsafe { rows8_minimum_vnni(&mp1, activation, ones) };
+                let t0 = _mm256_sub_ps(
+                    _mm256_mul_ps(_mm256_mul_ps(d_act, d0), _mm256_cvtepi32_ps(sc0)),
+                    _mm256_mul_ps(_mm256_mul_ps(d_act, dmin0), _mm256_cvtepi32_ps(mn0)),
+                );
+                let t1 = _mm256_sub_ps(
+                    _mm256_mul_ps(_mm256_mul_ps(d_act, d1), _mm256_cvtepi32_ps(sc1)),
+                    _mm256_mul_ps(_mm256_mul_ps(d_act, dmin1), _mm256_cvtepi32_ps(mn1)),
+                );
+                unsafe {
+                    let prev0 = _mm256_loadu_ps(target.as_ptr());
+                    let prev1 = _mm256_loadu_ps(target.as_ptr().add(ROWS8));
+                    _mm256_storeu_ps(target.as_mut_ptr(), _mm256_add_ps(prev0, t0));
+                    _mm256_storeu_ps(target.as_mut_ptr().add(ROWS8), _mm256_add_ps(prev1, t1));
+                }
+            }
         }
         out
     }
@@ -1672,10 +1768,36 @@ mod avx512_vnni {
                         *acc = _mm512_dpwssd_epi32(a, _mm512_maddubs_epi16(q23, act_23), s23);
                     }
                 }
-                for r in 0..M {
+                let d_w = f16(weight, 208);
+                let scales_16 =
+                    _mm256_cvtepi8_epi16(unsafe { _mm_loadu_si128(scales.as_ptr().cast()) });
+                let mut r = 0usize;
+                while r + 4 <= M {
+                    let dots =
+                        unsafe { hsum4_512_to_128(accs[r], accs[r + 1], accs[r + 2], accs[r + 3]) };
+                    let offs = _mm_slli_epi32::<5>(unsafe {
+                        hsum4_256_to_128(
+                            _mm256_madd_epi16(scales_16, load256(rows[r], 4 + QK_K)),
+                            _mm256_madd_epi16(scales_16, load256(rows[r + 1], 4 + QK_K)),
+                            _mm256_madd_epi16(scales_16, load256(rows[r + 2], 4 + QK_K)),
+                            _mm256_madd_epi16(scales_16, load256(rows[r + 3], 4 + QK_K)),
+                        )
+                    });
+                    let mut scaled4 = [0i32; 4];
+                    unsafe {
+                        _mm_storeu_si128(scaled4.as_mut_ptr().cast(), _mm_sub_epi32(dots, offs))
+                    };
+                    for i in 0..4 {
+                        sums[r + i][row] +=
+                            (activation_scale(rows[r + i]) * d_w) * scaled4[i] as f32;
+                    }
+                    r += 4;
+                }
+                while r < M {
                     let scaled = _mm512_reduce_add_epi32(accs[r])
                         - unsafe { q6_k_offset_avx2(scales, rows[r]) };
-                    sums[r][row] += q6_k_combine(weight, rows[r], scaled);
+                    sums[r][row] += (activation_scale(rows[r]) * d_w) * scaled as f32;
+                    r += 1;
                 }
             }
         }
@@ -1877,6 +1999,24 @@ fn q4_k_rows8_gemm16_avx512_dispatch(
 }
 
 #[cfg(target_arch = "x86_64")]
+fn q4_k_rows16_gemm4_avx512_dispatch(
+    group0: &[u8],
+    group1: &[u8],
+    activations: [&[u8]; GEMM_ROWS],
+) -> [[f32; 2 * ROWS8]; GEMM_ROWS] {
+    unsafe { avx512_vnni::q4_k_rows16_gemm_m::<GEMM_ROWS>(group0, group1, activations) }
+}
+
+#[cfg(target_arch = "x86_64")]
+fn q4_k_rows16_gemm8_avx512_dispatch(
+    group0: &[u8],
+    group1: &[u8],
+    activations: [&[u8]; GEMM_ROWS8],
+) -> [[f32; 2 * ROWS8]; GEMM_ROWS8] {
+    unsafe { avx512_vnni::q4_k_rows16_gemm_m::<GEMM_ROWS8>(group0, group1, activations) }
+}
+
+#[cfg(target_arch = "x86_64")]
 fn q4_k_tile_gemm4_avx512_dispatch(
     weights: [&[u8]; TILE],
     activations: [&[u8]; GEMM_ROWS],
@@ -1980,7 +2120,7 @@ fn q6_k_tile_avx2_dispatch(weights: [&[u8]; TILE], activations: &[u8]) -> [f32; 
 }
 
 /// Publishes a packed view only after every activation block was overwritten,
-/// including partial-K padding.
+/// including partial-K padding. Parallelizes across rows during prefill.
 fn prepare_activations<'a>(
     input: &[f32],
     rows: usize,
@@ -1988,6 +2128,42 @@ fn prepare_activations<'a>(
     bytes: &'a mut [u8],
 ) -> Result<&'a [u8]> {
     let stride = k.div_ceil(QK_K) * ACTIVATION_BYTES;
+    if rows >= 8 && rows.saturating_mul(k) >= 32 * 1024 {
+        let base_ptr = bytes.as_mut_ptr() as usize;
+        let err_slot = std::sync::Mutex::new(None::<onnx_runtime_ep_api::EpError>);
+        let run_range = |start: usize, end: usize| {
+            for row in start..end {
+                // SAFETY: `[start..end]` are strictly disjoint across tasks and
+                // each row occupies `stride` bytes inside `bytes`.
+                let dst = unsafe {
+                    std::slice::from_raw_parts_mut((base_ptr as *mut u8).add(row * stride), stride)
+                };
+                if let Err(e) = quantize_row(row, &input[row * k..(row + 1) * k], dst) {
+                    let mut guard = err_slot.lock().unwrap();
+                    if guard.is_none() {
+                        *guard = Some(e);
+                    }
+                    return;
+                }
+            }
+        };
+        if let Some(spmd) = crate::decode_spmd::pools() {
+            let tasks = spmd.worker_cpus().len().max(1).min(rows);
+            spmd.dispatch_index_tasks(tasks, &|task| {
+                let start = task * rows / tasks;
+                let end = (task + 1) * rows / tasks;
+                if start < end {
+                    run_range(start, end);
+                }
+            });
+        } else {
+            crate::task_runtime::for_each_range(rows, 1, run_range);
+        }
+        if let Some(e) = err_slot.into_inner().unwrap() {
+            return Err(e);
+        }
+        return Ok(bytes);
+    }
     for (row, values) in input.chunks_exact(k).enumerate().take(rows) {
         quantize_row(row, values, &mut bytes[row * stride..(row + 1) * stride])?;
     }
@@ -2627,6 +2803,64 @@ mod tests {
                         );
                     }
                 }
+                #[cfg(target_arch = "x86_64")]
+                if std::arch::is_x86_feature_detected!("avx2") {
+                    for (lane, dot) in q4_k_rows8_avx2_dispatch(packed_group, &activations)
+                        .iter()
+                        .enumerate()
+                    {
+                        let row = group * ROWS8 + lane;
+                        assert_eq!(
+                            dot.to_bits(),
+                            q4_k_row_scalar(&weights[row * stride..][..stride], &activations)
+                                .to_bits(),
+                            "avx2 rows8 blocks={blocks} row={row}"
+                        );
+                    }
+                    for (activation, dots) in tile
+                        .iter()
+                        .zip(q4_k_rows8_gemm_avx2_dispatch(packed_group, tile))
+                    {
+                        for (lane, dot) in dots.iter().enumerate() {
+                            let row = group * ROWS8 + lane;
+                            assert_eq!(
+                                dot.to_bits(),
+                                q4_k_row_scalar(&weights[row * stride..][..stride], activation)
+                                    .to_bits(),
+                                "avx2 rows8 gemm blocks={blocks} row={row}"
+                            );
+                        }
+                    }
+                }
+            }
+            if let Some(gemm16_4) = rows16_gemm4_dot() {
+                let g0 = &repacked[..group_stride];
+                let g1 = &repacked[group_stride..2 * group_stride];
+                for (activation, dots) in tile.iter().zip(gemm16_4(g0, g1, tile)) {
+                    for (lane, dot) in dots.iter().enumerate() {
+                        assert_eq!(
+                            dot.to_bits(),
+                            q4_k_row_scalar(&weights[lane * stride..][..stride], activation)
+                                .to_bits(),
+                            "rows16 gemm4 blocks={blocks} row={lane}"
+                        );
+                    }
+                }
+            }
+            if let Some(gemm16_8) = rows16_gemm8_dot() {
+                let g0 = &repacked[..group_stride];
+                let g1 = &repacked[group_stride..2 * group_stride];
+                let tile8: [&[u8]; GEMM_ROWS8] = std::array::from_fn(|r| tile[r % GEMM_ROWS]);
+                for (activation, dots) in tile8.iter().zip(gemm16_8(g0, g1, tile8)) {
+                    for (lane, dot) in dots.iter().enumerate() {
+                        assert_eq!(
+                            dot.to_bits(),
+                            q4_k_row_scalar(&weights[lane * stride..][..stride], activation)
+                                .to_bits(),
+                            "rows16 gemm8 blocks={blocks} row={lane}"
+                        );
+                    }
+                }
             }
         }
         let error = repack_q4_k_rows8(&[0; Q4_K_BYTES], QK_K, 1, &mut [0; 1])
@@ -2734,5 +2968,67 @@ mod tests {
         .unwrap_err()
         .to_string();
         assert!(error.contains("gguf:q4_k"), "{error}");
+    }
+
+    #[test]
+    fn q6_k_tile_gemm_m_is_bit_identical_to_scalar() {
+        let mut rng = Lcg(91);
+        for blocks in [1usize, 2, 3] {
+            let k = blocks * QK_K;
+            let weights = weight_blocks(KFormat::Q6K, TILE * blocks, 200 + blocks as u64);
+            let stride = blocks * Q6_K_BYTES;
+            let tile_w: [&[u8]; TILE] =
+                std::array::from_fn(|lane| &weights[lane * stride..][..stride]);
+            let act_rows: Vec<Vec<u8>> = (0..GEMM_ROWS16)
+                .map(|row| {
+                    let x: Vec<f32> = (0..k)
+                        .map(|i| {
+                            if (i + row) % 71 == 0 {
+                                -2.5e3
+                            } else {
+                                6. * rng.unit()
+                            }
+                        })
+                        .collect();
+                    quantized(&x)
+                })
+                .collect();
+            if let Some(gemm4) = KFormat::Q6K.tile_gemm4_dot() {
+                let a4: [&[u8]; GEMM_ROWS] = std::array::from_fn(|r| act_rows[r].as_slice());
+                for (r, dots) in gemm4(tile_w, a4).into_iter().enumerate() {
+                    for (lane, dot) in dots.into_iter().enumerate() {
+                        assert_eq!(
+                            dot.to_bits(),
+                            q6_k_row_scalar(tile_w[lane], a4[r]).to_bits(),
+                            "q6_k gemm4 blocks={blocks} r={r} lane={lane}"
+                        );
+                    }
+                }
+            }
+            if let Some(gemm8) = KFormat::Q6K.tile_gemm8_dot() {
+                let a8: [&[u8]; GEMM_ROWS8] = std::array::from_fn(|r| act_rows[r].as_slice());
+                for (r, dots) in gemm8(tile_w, a8).into_iter().enumerate() {
+                    for (lane, dot) in dots.into_iter().enumerate() {
+                        assert_eq!(
+                            dot.to_bits(),
+                            q6_k_row_scalar(tile_w[lane], a8[r]).to_bits(),
+                            "q6_k gemm8 blocks={blocks} r={r} lane={lane}"
+                        );
+                    }
+                }
+            }
+            if let Some(gemm16) = KFormat::Q6K.tile_gemm16_dot() {
+                let a16: [&[u8]; GEMM_ROWS16] = std::array::from_fn(|r| act_rows[r].as_slice());
+                for (r, dots) in gemm16(tile_w, a16).into_iter().enumerate() {
+                    for (lane, dot) in dots.into_iter().enumerate() {
+                        assert_eq!(
+                            dot.to_bits(),
+                            q6_k_row_scalar(tile_w[lane], a16[r]).to_bits(),
+                            "q6_k gemm16 blocks={blocks} r={r} lane={lane}"
+                        );
+                    }
+                }
+            }
+        }
     }
 }

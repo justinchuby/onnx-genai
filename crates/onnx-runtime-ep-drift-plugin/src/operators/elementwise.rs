@@ -128,8 +128,9 @@ pub(super) fn prepare_swish(backend: Arc<Backend>, alpha: f32) -> Box<dyn Kernel
     from_parts(backend, "Swish".into(), Program::Swish(alpha), 1, None)
 }
 
+use crate::drift::DRIFT_DOMAIN as DOMAIN;
+
 pub(super) const SIGMOID_MUL: &str = "SigmoidMul";
-const DOMAIN: &str = "nxrt.ml_drift";
 
 pub(super) fn sigmoid_mul_slot(node: &Node, opset: u64) -> Option<usize> {
     if node.domain != DOMAIN
@@ -145,6 +146,25 @@ pub(super) fn sigmoid_mul_slot(node: &Node, opset: u64) -> Option<usize> {
         slot @ 0..=1 => Some(slot as usize),
         _ => None,
     }
+}
+
+pub(super) fn claims_sigmoid_mul(node: &Node, graph: &Graph) -> bool {
+    let opset = graph.effective_opset(node).unwrap_or(0);
+    if sigmoid_mul_slot(node, opset).is_none() {
+        return false;
+    }
+    let [Some(left_id), Some(right_id)] = node.inputs.as_slice() else {
+        return false;
+    };
+    let (left, right) = (graph.value(*left_id), graph.value(*right_id));
+    let (Some(left_shape), Some(right_shape)) = (left.tensor_shape(), right.tensor_shape()) else {
+        return false;
+    };
+    supports(
+        2,
+        &[left_shape.clone(), right_shape.clone()],
+        &[left.dtype, right.dtype],
+    )
 }
 
 pub(super) fn prepare_sigmoid_mul(backend: Arc<Backend>, slot: usize) -> Box<dyn Kernel> {
@@ -250,6 +270,9 @@ impl OptimizationPass for FuseSigmoidMul {
             claimed.insert(mul_id);
             groups.push((vec![sig_id, mul_id], fused));
         }
+        if !groups.is_empty() {
+            graph.opset_imports.entry(DOMAIN.into()).or_insert(1);
+        }
         let outputs = graph.outputs.iter().copied().collect();
         graph.replace_node_groups(groups, &outputs);
         Ok(())
@@ -290,6 +313,37 @@ struct Elementwise {
 }
 
 impl Kernel for Elementwise {
+    fn supports_metadata_output_shapes(&self) -> bool {
+        true
+    }
+
+    fn resolve_output_shapes(
+        &self,
+        inputs: &[onnx_runtime_ep_api::TensorMetadata<'_>],
+    ) -> Result<Option<Vec<Vec<usize>>>> {
+        if inputs.len() != self.arity || inputs.iter().any(|input| !input.present) {
+            return Err(EpError::KernelFailed(format!(
+                "ML Drift {} requires {} present operands",
+                self.name, self.arity
+            )));
+        }
+        let shape = match inputs {
+            [input] => input.shape.to_vec(),
+            [left, right] => {
+                onnx_runtime_ir::broadcast_shapes(left.shape, right.shape).map_err(|error| {
+                    EpError::KernelFailed(format!("ML Drift {}: {error}", self.name))
+                })?
+            }
+            _ => {
+                return Err(EpError::KernelFailed(format!(
+                    "ML Drift {} has invalid arity",
+                    self.name
+                )));
+            }
+        };
+        Ok(Some(vec![shape]))
+    }
+
     fn execute(&self, inputs: &[TensorView<'_>], outputs: &mut [TensorMut<'_>]) -> Result<()> {
         if let Some(integer) = &self.integer
             && inputs
@@ -480,6 +534,12 @@ mod tests {
                 } else {
                     assert_eq!(graph.nodes.len(), 1);
                     let fused = graph.nodes.values().next().unwrap();
+                    assert_eq!(fused.domain, crate::drift::DRIFT_DOMAIN);
+                    assert_eq!(
+                        graph.opset_imports.get(crate::drift::DRIFT_DOMAIN),
+                        Some(&1)
+                    );
+                    assert!(claims_sigmoid_mul(fused, &graph));
                     assert_eq!(sigmoid_mul_slot(fused, 1), Some(sigmoid_slot));
                     assert_eq!(fused.inputs[sigmoid_slot], Some(x));
                     assert_eq!(fused.inputs[1 - sigmoid_slot], Some(y));

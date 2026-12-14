@@ -1980,6 +1980,9 @@ impl Engine {
         policy: &ToolCallPolicy,
     ) -> anyhow::Result<crate::ProcessorChain> {
         let tokenizer = self.require_tokenizer()?;
+        if let Some(protocol) = self.resolve_tool_call_protocol(policy)? {
+            preserve_tool_protocol_markers(tokenizer, protocol, &mut options.preserved_tokens)?;
+        }
         let issued_scope = self.processor_allocation_scope()?;
         let demand = if policy.observes_output()
             || matches!(
@@ -10918,6 +10921,76 @@ mod end_token_policy_tests {
         );
         assert!(EndTokenPolicy::new(vec![3], Some(4)).is_err());
     }
+
+    #[test]
+    fn preserve_tool_protocol_markers_retains_single_token_special_markers_only() {
+        let tokenizer_json = serde_json::json!({
+            "version": "1.0",
+            "model": {
+                "type": "WordLevel",
+                "vocab": {
+                    "<unk>": 0,
+                    "<": 1,
+                    "function=": 2,
+                    ">": 3,
+                    "<tool_call>": 10,
+                    "</tool_call>": 11
+                },
+                "unk_token": "<unk>"
+            },
+            "pre_tokenizer": { "type": "Whitespace" },
+            "added_tokens": [
+                { "id": 10, "content": "<tool_call>", "special": true, "single_word": false, "lstrip": false, "rstrip": false, "normalized": false },
+                { "id": 11, "content": "</tool_call>", "special": true, "single_word": false, "lstrip": false, "rstrip": false, "normalized": false }
+            ]
+        });
+        let tokenizer = onnx_genai_model_io::Tokenizer::from_json_bytes(
+            &serde_json::to_vec(&tokenizer_json).unwrap(),
+            "test-tokenizer.json",
+        )
+        .unwrap();
+        let mut preserved = std::collections::BTreeSet::new();
+        preserve_tool_protocol_markers(
+            &tokenizer,
+            onnx_genai_metadata::ToolProtocol::TaggedFunctionXmlV1,
+            &mut preserved,
+        )
+        .unwrap();
+        assert!(
+            preserved.contains(&10),
+            "missing <tool_call>: {preserved:?}"
+        );
+        assert!(
+            preserved.contains(&11),
+            "missing </tool_call>: {preserved:?}"
+        );
+        assert!(
+            !preserved.contains(&1) && !preserved.contains(&2),
+            "multi-token markers must not pollute preserved_tokens: {preserved:?}"
+        );
+    }
+}
+
+fn preserve_tool_protocol_markers(
+    tokenizer: &onnx_genai_model_io::Tokenizer,
+    protocol: onnx_genai_metadata::ToolProtocol,
+    preserved: &mut std::collections::BTreeSet<TokenId>,
+) -> anyhow::Result<()> {
+    for marker in protocol.syntax_markers() {
+        let ids = tokenizer.encode_with_options(
+            marker,
+            onnx_genai_model_io::TokenizationOptions {
+                add_special: false,
+                parse_special: true,
+            },
+        )?;
+        if let [id] = ids.as_slice()
+            && tokenizer.decode_with_special_tokens(&[*id]).ok().as_deref() == Some(*marker)
+        {
+            preserved.insert(*id);
+        }
+    }
+    Ok(())
 }
 
 #[cfg(all(test, feature = "native-backend"))]

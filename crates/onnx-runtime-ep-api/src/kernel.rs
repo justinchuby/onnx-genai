@@ -1629,6 +1629,12 @@ pub trait Kernel: Send + KernelType {
     /// validate arity, present outputs' graph facts and addressable byte extents
     /// before allocating through its ordinary output owner. A scalar is `[]`;
     /// an unknown shape must not be represented as a scalar.
+    /// Whether this kernel implements [`Self::resolve_output_shapes`] for
+    /// symbolic/dynamic graph-kernel outputs.
+    fn supports_metadata_output_shapes(&self) -> bool {
+        false
+    }
+
     fn resolve_output_shapes(
         &self,
         _inputs: &[crate::TensorMetadata<'_>],

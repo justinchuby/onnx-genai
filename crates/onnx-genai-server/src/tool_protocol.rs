@@ -60,6 +60,9 @@ impl ToolProtocol {
     ) -> Result<RenderedToolRequest, ToolProtocolError> {
         match self.0 {
             ParsedToolProtocol::TaggedJsonV1 => render_tagged_json_request(request),
+            ParsedToolProtocol::TaggedFunctionXmlV1 => {
+                render_request(request, "<tools>", "<|tool_choice|>")
+            }
             ParsedToolProtocol::ChannelXmlV1 => {
                 render_request(request, "<|tools|>", "<|tool_choice|>")
             }
@@ -76,9 +79,12 @@ impl ToolProtocol {
         request: &ChatCompletionRequest,
     ) -> Result<ToolOutputConstraint, ToolProtocolError> {
         match self.0 {
-            // Channel framing and per-function argument roots are consumed by
-            // the Engine canonical cursor, not a second Server-side compiler.
-            ParsedToolProtocol::ChannelXmlV1 => Ok(ToolOutputConstraint::Unchanged),
+            // Channel framing and XML <function=...> calls are parsed and
+            // schema-validated by the Engine staged observer rather than a
+            // tagged-JSON Lark grammar.
+            ParsedToolProtocol::ChannelXmlV1 | ParsedToolProtocol::TaggedFunctionXmlV1 => {
+                Ok(ToolOutputConstraint::Unchanged)
+            }
             ParsedToolProtocol::FunctionKeyJsonV1 => function_key::constraint(
                 request,
                 if request.parallel_tool_calls == Some(false) {
@@ -1717,5 +1723,40 @@ mod tests {
                 "{identity} rendered the wrong tools marker"
             );
         }
+    }
+
+    #[test]
+    fn tagged_function_xml_resolves_renders_and_preserves_output_constraint() {
+        let protocol = protocol("tagged-function-xml");
+        let request: ChatCompletionRequest = serde_json::from_value(serde_json::json!({
+            "model": "qwen4",
+            "messages": [{"role": "user", "content": "Weather in Paris?"}],
+            "tools": [{
+                "type": "function",
+                "function": {
+                    "name": "get_weather",
+                    "parameters": {
+                        "type": "object",
+                        "properties": {"city": {"type": "string"}},
+                        "required": ["city"]
+                    }
+                }
+            }],
+            "tool_choice": "auto"
+        }))
+        .unwrap();
+        validate_request(&request, Some(&protocol), None).unwrap();
+        let rendered = protocol.render(&request).unwrap();
+        assert!(rendered.fallback_prefix.contains("<tools>"));
+        assert!(
+            rendered
+                .tools_json
+                .as_deref()
+                .is_some_and(|json| json.contains("get_weather"))
+        );
+        assert!(matches!(
+            protocol.output_constraint(&request).unwrap(),
+            ToolOutputConstraint::Unchanged
+        ));
     }
 }

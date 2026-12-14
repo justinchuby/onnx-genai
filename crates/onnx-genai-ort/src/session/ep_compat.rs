@@ -197,11 +197,13 @@ impl ResolvedEp {
             AppendStrategy::PluginLibrary {
                 lib,
                 registration_name,
+                options,
                 ..
             } => Some(NativePluginBridge {
                 lib: lib.clone(),
                 registration_name: registration_name.clone(),
                 provider_name: self.caps.name.clone(),
+                options: options.clone(),
             }),
             _ => None,
         }
@@ -215,6 +217,7 @@ pub struct NativePluginBridge {
     pub lib: PathBuf,
     pub registration_name: String,
     pub provider_name: String,
+    pub options: Vec<(String, String)>,
 }
 
 /// Provider names this build can resolve to something real, in the order a
