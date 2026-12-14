@@ -284,6 +284,354 @@ pub(super) fn emit(
             )
         }
     };
+    // Metal 4 Neural Accelerator prefill lightning-indexer fast path
+    // (`queries >= 16`, `sum_heads`, masked, `depth % 32 == 0`):
+    // each 128-thread workgroup owns 16 queries x 32 pooled keys (8x fewer
+    // workgroups than 16x4), unpacks 32 FP8/FP16 keys once into 8 KB SRAM,
+    // and evaluates all indexer heads with `mpp::tensor_ops::matmul2d(16, 32, depth)`.
+    if builder.supports_tensor_ops()?
+        && queries >= 16
+        && sum_heads
+        && let Some((mask_val, scale)) = mask
+        && (32..=256).contains(&depth)
+        && depth % 32 == 0
+        && keys % 4 == 0
+        && builder.supports_x_workgroup(128)?
+    {
+        let d_slices = depth / 4;
+        let sk_floats = (32 * depth) / 2;
+        let sq_offset = sk_floats;
+        let ss_offset = sq_offset + (16 * depth) / 2;
+        let slab_floats = ss_offset + 16 * 32;
+        let load_k_half4 = if right_dtype == DataType::Float8E4M3FN {
+            let word = format!(
+                "ucl::Reinterpret<int, uint>(args.right.Read(0, 0, kpos * ({depth} / 16) + (ch >> 2))[ch & 3])"
+            );
+            crate::region::word_cast_shader::unpack_f8e4m3_u32_to_half4_expr(&word)
+        } else {
+            format!(
+                "ucl::Reinterpret<int2, half4>((ch & 1) == 0 ? args.right.Read(0, 0, kpos * ({depth} / 8) + (ch >> 1)).xy : args.right.Read(0, 0, kpos * ({depth} / 8) + (ch >> 1)).zw)"
+            )
+        };
+        let accum_expr = if relu {
+            "acc[jj] += max(s, 0.0f);"
+        } else {
+            "acc[jj] += s;"
+        };
+        let source = format!(
+            r#"
+MAIN_FUNCTION($0) {{
+  threadgroup float slab[{slab_floats}];
+  threadgroup int tg_any[4];
+  threadgroup half* sk = reinterpret_cast<threadgroup half*>(slab);
+  threadgroup half* sq = reinterpret_cast<threadgroup half*>(slab + {sq_offset});
+  threadgroup float* ss = slab + {ss_offset};
+  int local = ucl::GetLocalId<0>();
+  int sg = local >> 5;
+  int lane = local & 31;
+  int q_base = ucl::GetGroupId<1>() * 16;
+  int slice_base = ucl::GetGroupId<2>() * 8;
+  int key_base = slice_base * 4;
+  float neg_inf = ucl::Reinterpret<uint, float>(0xff800000u);
+
+  // Check mask across all 16 queries x 32 keys (8 int4 slices).
+  int my_any = 0;
+  bool valid_k[4];
+  int slice_i = lane >> 2;
+  int lane_i = lane & 3;
+  int g_slice = slice_base + slice_i;
+  int kpos_lane = key_base + lane;
+  #pragma unroll
+  for (int jj = 0; jj < 4; ++jj) {{
+    int q = q_base + jj * 4 + sg;
+    bool v = false;
+    if (q < {queries} && kpos_lane < {keys}) {{
+      int4 mv = args.mask.Read(q, 0, g_slice);
+      v = (mv[lane_i] != 0);
+    }}
+    valid_k[jj] = v;
+    if (v) my_any = 1;
+  }}
+  int sg_a = simd_max(my_any);
+  if (lane == 0) tg_any[sg] = sg_a;
+  ucl::SyncThreads<WorkGroup, Local>();
+  if ((tg_any[0] | tg_any[1] | tg_any[2] | tg_any[3]) == 0) {{
+    // Fast-path write -inf across all active slices for this 16x32 tile.
+    for (int idx = local; idx < 16 * 8; idx += 128) {{
+      int j = idx >> 3;
+      int sub = idx & 7;
+      int q = q_base + j;
+      int sl = slice_base + sub;
+      if (q < {queries} && sl < args.output.Slices()) {{
+        args.output.Write(float4(neg_inf), q, 0, sl);
+      }}
+    }}
+    return;
+  }}
+
+  // Cooperatively unpack 32 pooled keys into sk[32][depth] once for all heads.
+  for (int idx = local; idx < 32 * {d_slices}; idx += 128) {{
+    int ki = idx / {d_slices};
+    int ch = idx % {d_slices};
+    int kpos = key_base + ki;
+    *reinterpret_cast<threadgroup half4*>(sk + idx * 4) =
+        (kpos < {keys}) ? ({load_k_half4}) : half4(0.0h);
+  }}
+  auto tq = tensor<threadgroup half, dextents<int32_t, 2>, tensor_inline>(sq, dextents<int32_t, 2>({depth}, 16));
+  auto tk = tensor<threadgroup half, dextents<int32_t, 2>, tensor_inline>(sk, dextents<int32_t, 2>({depth}, 32));
+  auto ts = tensor<threadgroup float, dextents<int32_t, 2>, tensor_inline>(ss, dextents<int32_t, 2>(32, 16));
+  mpp::tensor_ops::matmul2d<
+      mpp::tensor_ops::matmul2d_descriptor(16, 32, {depth}, false, true, false, mpp::tensor_ops::matmul2d_descriptor::mode::multiply),
+      execution_simdgroups<4>> mm_qk;
+
+  float acc[4] = {{0.0f, 0.0f, 0.0f, 0.0f}};
+  for (int h = 0; h < {heads}; ++h) {{
+    for (int idx = local; idx < 16 * {d_slices}; idx += 128) {{
+      int j = idx / {d_slices};
+      int ch = idx % {d_slices};
+      int q = q_base + j;
+      float4 qv = (q < {queries}) ? args.left.Read(h, q, ch) : float4(0.0f);
+      *reinterpret_cast<threadgroup half4*>(sq + idx * 4) = half4(qv);
+    }}
+    ucl::SyncThreads<WorkGroup, Local>();
+    mm_qk.run(tq, tk, ts);
+    ucl::SyncThreads<WorkGroup, Local>();
+    #pragma unroll
+    for (int jj = 0; jj < 4; ++jj) {{
+      float s = ss[(jj * 4 + sg) * 32 + lane];
+      {accum_expr}
+    }}
+    ucl::SyncThreads<WorkGroup, Local>();
+  }}
+
+  // Write scaled masked scores back through ss[16][32] for coalesced float4 stores.
+  #pragma unroll
+  for (int jj = 0; jj < 4; ++jj) {{
+    int j = jj * 4 + sg;
+    ss[j * 32 + lane] = valid_k[jj] ? (acc[jj] / {scale:.9e}f) : neg_inf;
+  }}
+  ucl::SyncThreads<WorkGroup, Local>();
+  for (int idx = local; idx < 16 * 8; idx += 128) {{
+    int j = idx >> 3;
+    int sub = idx & 7;
+    int q = q_base + j;
+    int sl = slice_base + sub;
+    if (q < {queries} && sl < args.output.Slices()) {{
+      float4 out_v = *reinterpret_cast<threadgroup float4*>(ss + j * 32 + sub * 4);
+      args.output.Write(out_v, q, 0, sl);
+    }}
+  }}
+}}
+"#
+        );
+        // SAFETY: each 128-thread workgroup owns a disjoint 16-query x 32-key
+        // tile; `slab` holds <= 14 KiB SRAM within Metal's 32 KiB limit.
+        let mut result = unsafe {
+            builder.shader(
+                &source,
+                &[(c"left", left), (c"right", right), (c"mask", mask_val)],
+                &[(c"output", output)],
+                Some([
+                    128,
+                    (queries as u32).div_ceil(16),
+                    (keys as u32).div_ceil(32),
+                ]),
+                Some([128, 1, 1]),
+            )
+        }?;
+        return Ok(result.remove(0));
+    }
+
+    // Single-query FP8 decode lightning-indexer ultra-fast path (`heads <= 4`,
+    // `depth % 16 == 0`): each lane reads one coalesced 16-byte `int4` (16 FP8
+    // values = 4 float4s) ONCE and accumulates all `heads` simultaneously in
+    // registers with ZERO workgroup barriers and 128 keys per 128-thread WG.
+    if queries == 1
+        && sum_heads
+        && right_dtype == DataType::Float8E4M3FN
+        && let Some((mask_val, scale)) = mask
+        && keys >= 128
+        && keys % 4 == 0
+        && (1..=4).contains(&heads)
+        && depth == 128
+        && builder.supports_x_workgroup(128)?
+    {
+        let decode_word = crate::region::word_cast_shader::unpack_f8e4m3_u32_to_half4_expr("w");
+        let relu_expr = |h: usize| {
+            if relu {
+                format!("tot += max(p{h}, 0.0f);")
+            } else {
+                format!("tot += p{h};")
+            }
+        };
+        let mut q_decls = String::new();
+        let mut q_loads = String::new();
+        let mut p_decls = String::new();
+        let mut p_dots = String::new();
+        let mut p_reduces = String::new();
+        let mut p_sums = String::new();
+        for h in 0..heads as usize {
+            q_decls.push_str(&format!("  float4 q{h}[4];\n"));
+            q_loads.push_str(&format!("    q{h}[j] = args.left.Read({h}, 0, c);\n"));
+            p_decls.push_str(&format!("    float p{h} = 0.0f;\n"));
+            p_dots.push_str(&format!("        p{h} += dot(q{h}[j], kfv);\n"));
+            p_reduces.push_str(&format!(
+                "    p{h} += ucl::SubGroupShuffleDown(p{h}, 4u);\n    p{h} += ucl::SubGroupShuffleDown(p{h}, 2u);\n    p{h} += ucl::SubGroupShuffleDown(p{h}, 1u);\n"
+            ));
+            p_sums.push_str(&format!("    {}\n", relu_expr(h)));
+        }
+        let source = format!(
+            r#"
+MAIN_FUNCTION($0) {{
+  int local = ucl::GetLocalId<0>();
+  int sg = local >> 5;
+  int lane = local & 31;
+  int ki = lane >> 3;
+  int ch_u4 = lane & 7;
+  int slice_base = ucl::GetGroupId<2>() * 32 + sg * 8;
+  float neg_inf = ucl::Reinterpret<uint, float>(0xff800000u);
+
+{q_decls}  #pragma unroll
+  for (int j = 0; j < 4; ++j) {{
+    int c = ch_u4 * 4 + j;
+{q_loads}  }}
+
+  for (int sub = 0; sub < 8; ++sub) {{
+    int slice = slice_base + sub;
+    if (slice >= args.output.Slices()) break;
+    int4 valid = args.mask.Read(0, 0, slice);
+    if ((valid.x | valid.y | valid.z | valid.w) == 0) {{
+      if (lane == 0) args.output.Write(float4(neg_inf), 0, 0, slice);
+      continue;
+    }}
+    int key = slice * 4 + ki;
+{p_decls}    if (key < {keys} && valid[ki] != 0) {{
+      int4 kw = args.right.Read(0, 0, key * 8 + ch_u4);
+      #pragma unroll
+      for (int j = 0; j < 4; ++j) {{
+        uint w = ucl::Reinterpret<int, uint>(kw[j]);
+        float4 kfv = float4({decode_word});
+{p_dots}      }}
+    }}
+{p_reduces}    float tot = 0.0f;
+{p_sums}    float4 out_v = ucl::Init<float4>(
+        ucl::SubGroupBroadcast(tot, 0u), ucl::SubGroupBroadcast(tot, 8u),
+        ucl::SubGroupBroadcast(tot, 16u), ucl::SubGroupBroadcast(tot, 24u));
+    if (lane == 0) {{
+      for (int i = 0; i < 4; ++i) {{
+        out_v[i] = valid[i] != 0 ? (out_v[i] / {scale:.9e}f) : neg_inf;
+      }}
+      args.output.Write(out_v, 0, 0, slice);
+    }}
+  }}
+}}
+"#
+        );
+        // SAFETY: each 128-thread workgroup owns 32 disjoint 4-key slices
+        // (4 simdgroups x 8 slices) with zero cross-simdgroup sharing.
+        let mut result = unsafe {
+            builder.shader(
+                &source,
+                &[(c"left", left), (c"right", right), (c"mask", mask_val)],
+                &[(c"output", output)],
+                Some([128, 1, (keys as u32).div_ceil(128)]),
+                Some([128, 1, 1]),
+            )
+        }?;
+        return Ok(result.remove(0));
+    }
+
+    // Single-query decode lightning-indexer fast path: cache each head's Q row
+    // in registers once and process 8 4-key slices (32 keys) per workgroup
+    // (8x fewer workgroups and 8x less Q traffic at 64K..1M contexts).
+    if queries == 1
+        && sum_heads
+        && let Some((mask_val, scale)) = mask
+        && keys >= 32
+        && depth <= 256
+        && depth % 32 == 0
+        && builder.supports_x_workgroup(heads as u32 * 32)?
+    {
+        let q_regs = (depth / 32) as usize;
+        let decode_rhs = read_rhs_slice("key", "channel");
+        let epilogue = if relu {
+            "result = max(result, ucl::Init<float4>(0.0f));"
+        } else {
+            ""
+        };
+        let source = format!(
+            r#"
+MAIN_FUNCTION($0) {{
+  threadgroup float4 scores[{heads}];
+  int local = ucl::GetLocalId<0>();
+  int head = local >> 5;
+  int lane = local & 31;
+  int ch0 = lane & 7;
+  int ki = lane >> 3;
+  int slice_base = ucl::GetGroupId<2>() * 8;
+  float neg_inf = ucl::Reinterpret<uint, float>(0xff800000u);
+
+  float4 q_reg[{q_regs}];
+  #pragma unroll
+  for (int r = 0; r < {q_regs}; ++r) {{
+    q_reg[r] = args.left.Read(head, 0, ch0 + r * 8);
+  }}
+
+  for (int sub = 0; sub < 8; ++sub) {{
+    int slice = slice_base + sub;
+    if (slice >= args.output.Slices()) break;
+    int4 valid = args.mask.Read(0, 0, slice);
+    if ((valid.x | valid.y | valid.z | valid.w) == 0) {{
+      if (local == 0) args.output.Write(float4(neg_inf), 0, 0, slice);
+      continue;
+    }}
+    int key = slice * 4 + ki;
+    float partial = 0.0f;
+    if (key < {keys} && valid[ki] != 0) {{
+      #pragma unroll
+      for (int r = 0; r < {q_regs}; ++r) {{
+        int channel = ch0 + r * 8;
+        float4 k = {decode_rhs};
+        partial += dot(q_reg[r], k);
+      }}
+    }}
+    partial += ucl::SubGroupShuffleDown(partial, 4u);
+    partial += ucl::SubGroupShuffleDown(partial, 2u);
+    partial += ucl::SubGroupShuffleDown(partial, 1u);
+    float4 result = ucl::Init<float4>(
+        ucl::SubGroupBroadcast(partial, 0u), ucl::SubGroupBroadcast(partial, 8u),
+        ucl::SubGroupBroadcast(partial, 16u), ucl::SubGroupBroadcast(partial, 24u));
+    {epilogue}
+    if (lane == 0) scores[head] = result;
+    ucl::SyncThreads<WorkGroup, Local>();
+    if (local == 0) {{
+      float4 total = ucl::Init<float4>(0.0f);
+      for (int h = 0; h < {heads}; ++h) total += scores[h];
+      for (int i = 0; i < 4; ++i) {{
+        total[i] = valid[i] != 0 ? (total[i] / {scale:.9e}f) : neg_inf;
+      }}
+      args.output.Write(total, 0, 0, slice);
+    }}
+    ucl::SyncThreads<WorkGroup, Local>();
+  }}
+}}
+"#
+        );
+        let threads = heads as u32 * 32;
+        // SAFETY: each workgroup owns 8 disjoint 4-key slices; mask skip is
+        // uniform across all threads in the workgroup.
+        let mut result = unsafe {
+            builder.shader(
+                &source,
+                &[(c"left", left), (c"right", right), (c"mask", mask_val)],
+                &[(c"output", output)],
+                Some([threads, 1, (keys as u32).div_ceil(32)]),
+                Some([threads, 1, 1]),
+            )
+        }?;
+        return Ok(result.remove(0));
+    }
+
     // Prefill lightning-indexer fast path (`queries >= 16`, `sum_heads`, masked):
     // tile 16 queries per 128-thread workgroup so each 4-key packed slice is
     // loaded once into 2 KB threadgroup SRAM and reused 16x across queries,

@@ -146,6 +146,7 @@ fn main() -> anyhow::Result<()> {
     let mut last_logits = false;
     let mut greedy_feedback = false;
     let mut prompt_text = None;
+    let mut prompt_len: Option<NonZeroUsize> = None;
     let mut device = NativeDecodeDevice::Cpu;
     let mut offload_graph = false;
     let mut plugin_entries = Vec::new();
@@ -186,6 +187,18 @@ fn main() -> anyhow::Result<()> {
                 );
                 prompt_text = Some(args.remove(1));
                 args.remove(0);
+            }
+            Some("--prompt-len") => {
+                ensure!(
+                    args.len() >= 2 && prompt_len.is_none(),
+                    "--prompt-len requires one positive token count"
+                );
+                prompt_len = Some(
+                    args[1]
+                        .parse::<NonZeroUsize>()
+                        .context("parse positive --prompt-len token count")?,
+                );
+                args.drain(..2);
             }
             Some("--greedy-feedback") => {
                 greedy_feedback = true;
@@ -336,13 +349,52 @@ fn main() -> anyhow::Result<()> {
     let context: NonZeroUsize = args[3]
         .parse()
         .context("parse positive load context ceiling")?;
-    let prompt = args[4..]
+    let prompt_seed = args[4..]
         .iter()
         .map(|s| {
             s.parse::<u32>()
                 .with_context(|| format!("parse original token ID {s:?}"))
         })
         .collect::<anyhow::Result<Vec<_>>>()?;
+    let validate_prompt_len = |len: usize| -> anyhow::Result<()> {
+        ensure!(len > 0, "prompt must contain at least one token");
+        ensure!(
+            len < context.get(),
+            "prompt must leave one cached-decode position under context ceiling {context}"
+        );
+        if rollback_check {
+            ensure!(
+                len <= context.get().saturating_sub(3) && context.get() >= 4,
+                "--rollback-check needs three available slots after the prompt"
+            );
+        }
+        if let Some((_, _, steps)) = benchmark {
+            ensure!(
+                len.checked_add(steps).is_some_and(|v| v <= context.get()),
+                "benchmark prompt and decode steps exceed context ceiling {context}"
+            );
+        }
+        Ok(())
+    };
+    let prompt = if let Some(target_len) = prompt_len {
+        ensure!(
+            prompt_text.is_none(),
+            "--prompt-len cannot be combined with --prompt-text"
+        );
+        ensure!(
+            !prompt_seed.is_empty(),
+            "--prompt-len requires at least one seed token ID"
+        );
+        validate_prompt_len(target_len.get())?;
+        prompt_seed
+            .iter()
+            .copied()
+            .cycle()
+            .take(target_len.get())
+            .collect::<Vec<_>>()
+    } else {
+        prompt_seed.clone()
+    };
     ensure!(
         !last_logits || benchmark.is_some(),
         "--last-logits requires --benchmark"
@@ -361,29 +413,8 @@ fn main() -> anyhow::Result<()> {
         !rollback_check || !(plan_only || benchmark.is_some()),
         "--rollback-check runs actual forwards and cannot be combined with --plan-only or --benchmark"
     );
-    let validate_prompt = |prompt: &[u32]| -> anyhow::Result<()> {
-        ensure!(!prompt.is_empty(), "prompt must contain at least one token");
-        ensure!(
-            prompt.len() < context.get(),
-            "prompt must leave one cached-decode position under context ceiling {context}"
-        );
-        if rollback_check {
-            ensure!(
-                prompt.len() <= context.get().saturating_sub(3) && context.get() >= 4,
-                "--rollback-check needs three available slots after the prompt"
-            );
-        }
-        if let Some((_, _, steps)) = benchmark {
-            ensure!(
-                prompt
-                    .len()
-                    .checked_add(steps)
-                    .is_some_and(|v| v <= context.get()),
-                "benchmark prompt and decode steps exceed context ceiling {context}"
-            );
-        }
-        Ok(())
-    };
+    let validate_prompt =
+        |prompt: &[u32]| -> anyhow::Result<()> { validate_prompt_len(prompt.len()) };
     if prompt_text.is_none() {
         validate_prompt(&prompt)?;
     }
@@ -514,7 +545,12 @@ fn main() -> anyhow::Result<()> {
                 plan_path.display()
             )
         })?;
-    plan_file.write_all(&serde_json::to_vec_pretty(&serde_json::json!({"scope":"actual_compiled_native_graph_before_forward","placement":format!("{device:?}"),"load_wall_s":load_wall_s,"benchmark":benchmark,"provider":provider,"context_ceiling":context.get(),"gguf_kv_storage":gguf_kv_storage,"state_inputs":state_inputs,"state_outputs":state_outputs,"planned_prompt_ids":prompt,"planned_teacher_forced_id":(!greedy_feedback).then_some(teacher),"operators":operators,"packed_operators":packed,"plugin_partitions":partitions}))?)?;
+    let reported_prompt_ids = if prompt_len.is_some() {
+        &prompt_seed[..]
+    } else {
+        &prompt[..]
+    };
+    plan_file.write_all(&serde_json::to_vec_pretty(&serde_json::json!({"scope":"actual_compiled_native_graph_before_forward","placement":format!("{device:?}"),"load_wall_s":load_wall_s,"benchmark":benchmark,"provider":provider,"context_ceiling":context.get(),"gguf_kv_storage":gguf_kv_storage,"state_inputs":state_inputs,"state_outputs":state_outputs,"planned_prompt_len":prompt.len(),"planned_prompt_ids":reported_prompt_ids,"planned_teacher_forced_id":(!greedy_feedback).then_some(teacher),"operators":operators,"packed_operators":packed,"plugin_partitions":partitions}))?)?;
     plan_file.flush()?;
     if plan_only {
         println!(
@@ -529,7 +565,7 @@ fn main() -> anyhow::Result<()> {
     if let Some((warmups, runs, steps)) = benchmark {
         println!(
             "{}",
-            serde_json::json!({"phase":"load", "wall_s":load_wall_s, "placement":format!("{device:?}"), "provider":provider, "warmups":warmups,"runs":runs,"decode_steps":steps,"greedy_feedback":greedy_feedback,"prompt_ids":prompt})
+            serde_json::json!({"phase":"load", "wall_s":load_wall_s, "placement":format!("{device:?}"), "provider":provider, "context_ceiling":context.get(), "gguf_kv_storage":gguf_kv_storage, "prompt_len":prompt.len(), "warmups":warmups,"runs":runs,"decode_steps":steps,"greedy_feedback":greedy_feedback,"prompt_ids":reported_prompt_ids})
         );
         return benchmark_forward(
             native,

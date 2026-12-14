@@ -65,6 +65,7 @@ impl DecodeBackend for NativeDecodeSession {
         let Some(chunk) = effective_prefill_chunk_size(
             self.prefill_chunk_size,
             self.has_plugin_fused,
+            self.has_sparse_indexed_attention,
             false,
             self.fixed_attention_context,
             token_ids.len(),
