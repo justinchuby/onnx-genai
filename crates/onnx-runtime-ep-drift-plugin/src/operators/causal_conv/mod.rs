@@ -499,10 +499,10 @@ impl Spec {
             let len_tail = if valid_tokens_port.is_some() {
                 format!(
                     r#"
-    int vlen = clamp(args.valid_tokens.Read(0, 0, 0).x, 1, {length});{load_past}
-    float4 n0 = (vlen >= 3) ? args.x.Read(vlen - 3, 0, s) : (vlen == 2 ? p2 : p1);
-    float4 n1 = (vlen >= 2) ? args.x.Read(vlen - 2, 0, s) : p2;
-    float4 n2 = args.x.Read(vlen - 1, 0, s);"#
+    int vlen = clamp(args.valid_tokens.Read(0, 0, 0).x, 0, {length});{load_past}
+    float4 n0 = (vlen >= 3) ? args.x.Read(vlen - 3, 0, s) : (vlen == 2 ? p2 : (vlen == 1 ? p1 : p0));
+    float4 n1 = (vlen >= 2) ? args.x.Read(vlen - 2, 0, s) : (vlen == 1 ? p2 : p1);
+    float4 n2 = (vlen >= 1) ? args.x.Read(vlen - 1, 0, s) : p2;"#
                 )
             } else if length >= 3 {
                 format!(

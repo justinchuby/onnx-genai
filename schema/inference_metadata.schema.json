@@ -4058,6 +4058,11 @@
           "type": "string"
         },
         {
+          "const": "valid_tokens",
+          "description": "Number of leading valid tokens (`1..=sequence`) in a bucket-padded forward.",
+          "type": "string"
+        },
+        {
           "const": "logits",
           "description": "Unnormalized next-token scores.",
           "type": "string"

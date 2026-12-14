@@ -909,6 +909,7 @@ fn recurrent_gate_transposes(graph: &Graph) -> Result<HashMap<ValueId, (ValueId,
         }
         let spec = crate::linear_attention::Spec::parse(recurrence, opset)
             .map_err(|error| unsupported(recurrence, error))?;
+        let valid_where_pair = match_la_valid_where_pair(graph, recurrence, None);
         for slot in [4, 5] {
             let Some(heads) = spec.scalar_gate_heads(slot) else {
                 continue;
@@ -923,21 +924,14 @@ fn recurrent_gate_transposes(graph: &Graph) -> Result<HashMap<ValueId, (ValueId,
             {
                 continue;
             }
-            if let Some(where_node) = graph.value(gate).producer.map(|id| graph.node(id))
-                && where_node.is_default_domain()
-                && where_node.op_type == "Where"
-                && where_node.overload.is_empty()
-                && !where_node.has_runtime_artifact()
-                && let [Some(mask), Some(inner), Some(zero)] = where_node.inputs.as_slice()
-                && is_zero_f32_constant(graph, *zero)
-                && let Some(q_id) = recurrence.inputs.first().copied().flatten()
-                && let Ok(q_shape) = logical_shape(graph, q_id)
-                && let [1, seq, _] = q_shape.as_slice()
-                && *seq > 1
-                && match_valid_tokens_mask(graph, *mask, *seq).is_some()
-            {
-                gate = *inner;
-                consumer_id = where_node.id;
+            if let Some(ref pair) = valid_where_pair {
+                let (wid, inner) = if slot == 4 {
+                    (pair.decay_where, pair.decay_inner)
+                } else {
+                    (pair.beta_where, pair.beta_inner)
+                };
+                gate = inner;
+                consumer_id = wid;
                 consumer_slot = 1;
                 if graph.outputs.contains(&gate)
                     || graph.uses(gate).as_slice() != [(consumer_id, consumer_slot)]
@@ -1246,12 +1240,108 @@ fn match_conv_valid_gather(
     Some((vt_id, gather_out, concat_id, gather_id, add_id))
 }
 
-/// Under the `valid_tokens` contract (`1 <= valid_tokens <= sequence`), a
-/// single-token (`sequence == 1`) forward always has `valid_tokens == 1`, so
-/// prefix masks on `LinearAttention` and tail gathers on `CausalConvWithState`
-/// are exact identities. Rewiring them before fusion keeps the `S == 1` decode
-/// graph identical to an unmasked graph.
+struct LaValidWherePair {
+    vt_id: ValueId,
+    mask_id: ValueId,
+    mask_nodes: Vec<NodeId>,
+    decay_where: NodeId,
+    decay_inner: ValueId,
+    beta_where: NodeId,
+    beta_inner: ValueId,
+}
+
+/// Shared matcher ensuring `recurrent_gate_transposes` and `la_valid_tokens`
+/// only look through `Where(valid_mask, gate, 0.0)` when BOTH decay and beta
+/// share the same valid-tokens mask and the recurrence has no trajectory or
+/// window state outputs.
+fn match_la_valid_where_pair(
+    graph: &Graph,
+    node: &Node,
+    skipped: Option<&std::collections::HashSet<NodeId>>,
+) -> Option<LaValidWherePair> {
+    let opset = graph.effective_opset(node)?;
+    if skipped.is_some_and(|s| s.contains(&node.id))
+        || !crate::linear_attention::matches(node, opset)
+        || !node.overload.is_empty()
+        || node.has_runtime_artifact()
+    {
+        return None;
+    }
+    let spec = crate::linear_attention::Spec::parse(node, opset).ok()?;
+    if !spec.supports_valid_tokens_fusion() {
+        return None;
+    }
+    let (Some(Some(q_id)), Some(Some(d_id)), Some(Some(b_id))) =
+        (node.inputs.first(), node.inputs.get(4), node.inputs.get(5))
+    else {
+        return None;
+    };
+    let q_shape = logical_shape(graph, *q_id).ok()?;
+    let [1, seq, _] = q_shape.as_slice() else {
+        return None;
+    };
+    if *seq <= 1 {
+        return None;
+    }
+    let unwrap_where =
+        |val: ValueId, slot: u32| -> Option<(NodeId, ValueId, ValueId, ValueId, Vec<NodeId>)> {
+            if graph.outputs.contains(&val) || graph.uses(val).as_slice() != [(node.id, slot)] {
+                return None;
+            }
+            let wid = graph.value(val).producer?;
+            if skipped.is_some_and(|s| s.contains(&wid)) {
+                return None;
+            }
+            let wn = graph.node(wid);
+            if !wn.is_default_domain()
+                || wn.op_type != "Where"
+                || !wn.overload.is_empty()
+                || wn.has_runtime_artifact()
+            {
+                return None;
+            }
+            let [Some(mask), Some(inner), Some(zero)] = wn.inputs.as_slice() else {
+                return None;
+            };
+            if !is_zero_f32_constant(graph, *zero) {
+                return None;
+            }
+            let (vt_id, mask_nodes) = match_valid_tokens_mask(graph, *mask, *seq)?;
+            Some((wid, *mask, *inner, vt_id, mask_nodes))
+        };
+    let (decay_where, d_mask, decay_inner, vt_id, mask_nodes) = unwrap_where(*d_id, 4)?;
+    let (beta_where, b_mask, beta_inner, _, _) = unwrap_where(*b_id, 5)?;
+    if d_mask != b_mask {
+        return None;
+    }
+    Some(LaValidWherePair {
+        vt_id,
+        mask_id: d_mask,
+        mask_nodes,
+        decay_where,
+        decay_inner,
+        beta_where,
+        beta_inner,
+    })
+}
+
+/// Under the declared `valid_tokens` port contract (`1 <= valid_tokens <= sequence`),
+/// a single-token (`single_query_past(graph).is_some()`) specialization always has
+/// `valid_tokens == 1`, so prefix masks on `LinearAttention`, tail gathers on
+/// `CausalConvWithState`/PLE, and `Min([0, 1], valid_tokens)` are exact identities.
+/// Requires both a proved single-query specialization and the named `valid_tokens`
+/// graph input so ordinary ONNX graphs with arbitrary rank-1 INT64 inputs are never
+/// rewritten.
 fn simplify_single_token_valid_prefix(graph: &mut Graph) {
+    if single_query_past(graph).is_none() {
+        return;
+    }
+    let is_named_valid_tokens = |g: &Graph, id: ValueId| -> bool {
+        g.inputs.contains(&id)
+            && g.value(id).name.as_deref() == Some("valid_tokens")
+            && g.value(id).dtype == DataType::Int64
+            && logical_shape(g, id).ok().as_deref() == Some(&[1])
+    };
     let mut la_rewires: Vec<(NodeId, usize, ValueId)> = Vec::new();
     let mut conv_rewires: Vec<(ValueId, ValueId)> = Vec::new();
     let mut min_rewires: Vec<(ValueId, ValueId)> = Vec::new();
@@ -1265,14 +1355,13 @@ fn simplify_single_token_valid_prefix(graph: &mut Graph) {
             && let Some(out_id) = node.outputs.first().copied().flatten()
             && !graph.outputs.contains(&out_id)
         {
-            let is_vt = |id: ValueId| {
-                graph.inputs.contains(&id)
-                    && graph.value(id).dtype == DataType::Int64
-                    && logical_shape(graph, id).ok().as_deref() == Some(&[1])
-            };
-            if is_vt(*rhs) && inline_i64_values(graph, *lhs).as_deref() == Some(&[0, 1]) {
+            if is_named_valid_tokens(graph, *rhs)
+                && inline_i64_values(graph, *lhs).as_deref() == Some(&[0, 1])
+            {
                 min_rewires.push((out_id, *lhs));
-            } else if is_vt(*lhs) && inline_i64_values(graph, *rhs).as_deref() == Some(&[0, 1]) {
+            } else if is_named_valid_tokens(graph, *lhs)
+                && inline_i64_values(graph, *rhs).as_deref() == Some(&[0, 1])
+            {
                 min_rewires.push((out_id, *rhs));
             }
         } else if crate::linear_attention::matches(node, opset)
@@ -1297,7 +1386,8 @@ fn simplify_single_token_valid_prefix(graph: &mut Graph) {
                     && !where_node.has_runtime_artifact()
                     && let [Some(mask), Some(inner), Some(zero)] = where_node.inputs.as_slice()
                     && is_zero_f32_constant(graph, *zero)
-                    && match_valid_tokens_mask(graph, *mask, 1).is_some()
+                    && let Some((vt_id, _)) = match_valid_tokens_mask(graph, *mask, 1)
+                    && is_named_valid_tokens(graph, vt_id)
                 {
                     la_rewires.push((node.id, slot, *inner));
                 }
@@ -1310,8 +1400,9 @@ fn simplify_single_token_valid_prefix(graph: &mut Graph) {
             && let (Ok(x_shape), Ok(past_shape)) =
                 (logical_shape(graph, *x_id), logical_shape(graph, *past_id))
             && let ([1, _, 1], [1, _, history]) = (x_shape.as_slice(), past_shape.as_slice())
-            && let Some((_, gather_out, _, _, _)) =
+            && let Some((vt_id, gather_out, _, _, _)) =
                 match_conv_valid_gather(graph, node, *x_id, *past_id, *history)
+            && is_named_valid_tokens(graph, vt_id)
         {
             conv_rewires.push((gather_out, conv_present));
         }
@@ -1409,7 +1500,10 @@ fn simplify_single_token_valid_prefix(graph: &mut Graph) {
         } else {
             *indices
         };
-        if match_conv_valid_indices(graph, raw_indices, *history).is_none() {
+        let Some((vt_id, _)) = match_conv_valid_indices(graph, raw_indices, *history) else {
+            continue;
+        };
+        if !is_named_valid_tokens(graph, vt_id) {
             continue;
         }
         // Prefer NGramLookup's sibling `Concat(past, tok, axis=1)` (which has Slice consumers)
@@ -3242,67 +3336,13 @@ fn compile_graph(
     let mut la_valid_tokens: HashMap<NodeId, (ValueId, ValueId, ValueId)> = HashMap::new();
     let mut valid_mask_candidates: Vec<(ValueId, Vec<NodeId>)> = Vec::new();
     for node in graph.nodes.values() {
-        let opset = graph.effective_opset(node).unwrap_or(0);
-        if skipped_views.contains(&node.id)
-            || !crate::linear_attention::matches(node, opset)
-            || !node.overload.is_empty()
-            || node.has_runtime_artifact()
-        {
-            continue;
-        }
-        let (Some(Some(q_id)), Some(Some(d_id)), Some(Some(b_id))) =
-            (node.inputs.first(), node.inputs.get(4), node.inputs.get(5))
-        else {
+        let Some(pair) = match_la_valid_where_pair(graph, node, Some(&skipped_views)) else {
             continue;
         };
-        let Ok(q_shape) = logical_shape(graph, *q_id) else {
-            continue;
-        };
-        let [1, seq, _] = q_shape.as_slice() else {
-            continue;
-        };
-        if *seq <= 1 {
-            continue;
-        }
-        let unwrap_where =
-            |val: ValueId, slot: u32| -> Option<(NodeId, ValueId, ValueId, ValueId, Vec<NodeId>)> {
-                if graph.outputs.contains(&val) || graph.uses(val).as_slice() != [(node.id, slot)] {
-                    return None;
-                }
-                let wid = graph.value(val).producer?;
-                if skipped_views.contains(&wid) {
-                    return None;
-                }
-                let wn = graph.node(wid);
-                if !wn.is_default_domain()
-                    || wn.op_type != "Where"
-                    || !wn.overload.is_empty()
-                    || wn.has_runtime_artifact()
-                {
-                    return None;
-                }
-                let [Some(mask), Some(inner), Some(zero)] = wn.inputs.as_slice() else {
-                    return None;
-                };
-                if !is_zero_f32_constant(graph, *zero) {
-                    return None;
-                }
-                let (vt_id, mask_nodes) = match_valid_tokens_mask(graph, *mask, *seq)?;
-                Some((wid, *mask, *inner, vt_id, mask_nodes))
-            };
-        let Some((d_wid, d_mask, d_inner, vt_id, mask_nodes)) = unwrap_where(*d_id, 4) else {
-            continue;
-        };
-        let Some((b_wid, b_mask, b_inner, _, _)) = unwrap_where(*b_id, 5) else {
-            continue;
-        };
-        if d_mask != b_mask {
-            continue;
-        }
-        skipped_views.insert(d_wid);
-        skipped_views.insert(b_wid);
-        la_valid_tokens.insert(node.id, (vt_id, d_inner, b_inner));
-        valid_mask_candidates.push((d_mask, mask_nodes));
+        skipped_views.insert(pair.decay_where);
+        skipped_views.insert(pair.beta_where);
+        la_valid_tokens.insert(node.id, (pair.vt_id, pair.decay_inner, pair.beta_inner));
+        valid_mask_candidates.push((pair.mask_id, pair.mask_nodes));
     }
     for (mask_id, mask_nodes) in valid_mask_candidates {
         if !graph.outputs.contains(&mask_id)

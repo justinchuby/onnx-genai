@@ -2163,20 +2163,50 @@ impl NativeDecodeSession {
         greedy: bool,
         purpose: NativeCpuForwardPurpose<'_>,
     ) -> anyhow::Result<(NativeCpuDecodeResult, Option<NativeConditioningOutputs>)> {
+        self.prepare_cpu_logits_and_hidden_at_row(logits, hidden, greedy, purpose, None)
+    }
+
+    fn prepare_cpu_logits_and_hidden_at_row(
+        &self,
+        logits: Option<Tensor>,
+        hidden: std::collections::BTreeMap<String, Tensor>,
+        greedy: bool,
+        purpose: NativeCpuForwardPurpose<'_>,
+        conditioning_row: Option<usize>,
+    ) -> anyhow::Result<(NativeCpuDecodeResult, Option<NativeConditioningOutputs>)> {
         let selection = if greedy {
             NativeCpuSelection::Greedy
         } else {
             NativeCpuSelection::Logits
         };
-        self.prepare_cpu_logits_and_hidden_with_selection(logits, hidden, selection, purpose)
+        self.prepare_cpu_logits_and_hidden_with_selection_at_row(
+            logits,
+            hidden,
+            selection,
+            purpose,
+            conditioning_row,
+        )
     }
 
     fn prepare_cpu_logits_and_hidden_with_selection(
         &self,
         logits: Option<Tensor>,
+        hidden: std::collections::BTreeMap<String, Tensor>,
+        selection: NativeCpuSelection<'_>,
+        purpose: NativeCpuForwardPurpose<'_>,
+    ) -> anyhow::Result<(NativeCpuDecodeResult, Option<NativeConditioningOutputs>)> {
+        self.prepare_cpu_logits_and_hidden_with_selection_at_row(
+            logits, hidden, selection, purpose, None,
+        )
+    }
+
+    fn prepare_cpu_logits_and_hidden_with_selection_at_row(
+        &self,
+        logits: Option<Tensor>,
         mut hidden: std::collections::BTreeMap<String, Tensor>,
         selection: NativeCpuSelection<'_>,
         purpose: NativeCpuForwardPurpose<'_>,
+        conditioning_row: Option<usize>,
     ) -> anyhow::Result<(NativeCpuDecodeResult, Option<NativeConditioningOutputs>)> {
         let logits = logits
             .with_context(|| format!("native decoder omitted logits output '{}'", self.logits))?;
@@ -2209,10 +2239,11 @@ impl NativeDecodeSession {
             let allocator = self.session.host_tensor_allocator()?;
             Some(match purpose {
                 NativeCpuForwardPurpose::Generation | NativeCpuForwardPurpose::NextToken => {
-                    NativeConditioningOutputs::from_cpu_tensors(
+                    NativeConditioningOutputs::from_cpu_tensors_at_row(
                         self.conditioning_outputs.clone(),
                         &tensors,
                         &allocator,
+                        conditioning_row,
                     )?
                 }
                 NativeCpuForwardPurpose::HistoricalReplay(_) => {
@@ -2635,7 +2666,7 @@ impl NativeDecodeSession {
         let last_logits = greedy || matches!(purpose, NativeCpuForwardPurpose::NextToken);
         let padded_tokens = if valid_rows > 1
             && last_logits
-            && self.has_valid_tokens_input()
+            && self.supports_padded_prefill_buckets()
             && self.has_plugin_fused
             && self.prefill_chunk_size.is_none()
             && supplied_inputs.is_empty()
@@ -3111,8 +3142,14 @@ impl NativeDecodeSession {
                 bail!("native decoder omitted present output '{present}'");
             }
         }
-        let (result, conditioning) =
-            self.prepare_cpu_logits_and_hidden(logits, hidden, greedy, purpose)?;
+        let conditioning_row = padded_tokens.is_some().then_some(valid_rows - 1);
+        let (result, conditioning) = self.prepare_cpu_logits_and_hidden_at_row(
+            logits,
+            hidden,
+            greedy,
+            purpose,
+            conditioning_row,
+        )?;
         drop(fetch_span);
 
         let _kv_span = onnx_genai_ort::prof_span!("native.kv_update");

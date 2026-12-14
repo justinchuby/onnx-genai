@@ -2832,7 +2832,7 @@ impl NativeDecodeSession {
                 self.prefill_chunk_size,
                 self.has_plugin_fused,
                 self.has_sparse_indexed_attention,
-                self.has_valid_tokens_input()
+                self.supports_padded_prefill_buckets()
                     && step_inputs.is_empty()
                     && matches!(purpose, cpu::NativeCpuForwardPurpose::NextToken),
                 matches!(purpose, cpu::NativeCpuForwardPurpose::HistoricalReplay(_)),
@@ -3798,6 +3798,7 @@ impl NativeDecodeSession {
             return None;
         }
         let state = if self.has_plugin_fused
+            && !self.has_request_static_inputs()
             && self.past.has_exclusive_entries()
             && self.kv_dirty_rows != usize::MAX
         {
@@ -3806,6 +3807,7 @@ impl NativeDecodeSession {
             for (name, owner) in &self.past {
                 let is_fixed_zero_kv = self.state_bindings.get(name).is_some_and(|binding| {
                     binding.single_slot_alias
+                        && binding.multi_slot_alias_producer.is_some()
                         && binding.is_zero_seed()
                         && owner.dtype == binding.dtype()
                         && owner.shape == binding.seed_shape()

@@ -1263,67 +1263,6 @@ impl ByteStreamContract {
     ) -> anyhow::Result<Option<Self>> {
         Self::resolve_plan(tokenizer, policy, None, false, None)
     }
-    pub(crate) fn resolve_contextual_shared(
-        tokenizer: &Tokenizer,
-        policy: SpecialTokenHandling,
-        plan: &Arc<crate::contextual_decoder::ContextualDecoderPlan>,
-    ) -> anyhow::Result<Option<Arc<Self>>> {
-        use std::sync::{Mutex, OnceLock, Weak};
-
-        // Only cache when the tokenizer has no per-request contextual regex
-        // replacement stages (e.g., plain ByteLevel/ByteFallback with an
-        // authored ResponseTemplate like `<think>...</think>`).
-        if !matches!(policy, SpecialTokenHandling::Preserve)
-            || crate::contextual_decoder::ContextualDecoderPlan::required(tokenizer)?
-        {
-            return Ok(Self::resolve_contextual(tokenizer, policy, plan)?.map(Arc::new));
-        }
-
-        type CacheKey = (usize, std::collections::BTreeSet<u32>);
-        type CacheEntry = (Weak<()>, Option<Arc<ByteStreamContract>>);
-        const MAX_CACHED_CONTRACTS: usize = 16;
-
-        static CACHE: OnceLock<Mutex<Vec<(CacheKey, CacheEntry)>>> = OnceLock::new();
-        let cache = CACHE.get_or_init(|| Mutex::new(Vec::new()));
-        let (ptr, weak) = tokenizer.program_identity();
-        let preserved = plan.preserved();
-        {
-            let mut entries = cache.lock().unwrap_or_else(|e| e.into_inner());
-            entries.retain(|(_, (owner, _))| owner.strong_count() > 0);
-            if let Some((_, (_, contract))) =
-                entries
-                    .iter()
-                    .find(|((cached_ptr, cached_preserved), (owner, _))| {
-                        *cached_ptr == ptr
-                            && cached_preserved == preserved
-                            && owner.upgrade().is_some()
-                    })
-            {
-                return Ok(contract.clone());
-            }
-        }
-        let resolved = Self::resolve_contextual(tokenizer, policy, plan)?.map(Arc::new);
-        {
-            let mut entries = cache.lock().unwrap_or_else(|e| e.into_inner());
-            entries.retain(|(_, (owner, _))| owner.strong_count() > 0);
-            if let Some(existing) =
-                entries
-                    .iter_mut()
-                    .find(|((cached_ptr, cached_preserved), _)| {
-                        *cached_ptr == ptr && cached_preserved == preserved
-                    })
-            {
-                existing.1 = (weak, resolved.clone());
-            } else {
-                if entries.len() >= MAX_CACHED_CONTRACTS {
-                    entries.remove(0);
-                }
-                entries.push(((ptr, preserved.clone()), (weak, resolved.clone())));
-            }
-        }
-        Ok(resolved)
-    }
-
     pub(crate) fn resolve_contextual(
         tokenizer: &Tokenizer,
         policy: SpecialTokenHandling,

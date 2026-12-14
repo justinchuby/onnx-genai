@@ -1051,6 +1051,10 @@ impl Spec {
         }
     }
 
+    pub(crate) fn supports_valid_tokens_fusion(&self) -> bool {
+        !self.trajectory && self.window == 0 && self.decay && self.beta
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn emit_graph(
         &self,

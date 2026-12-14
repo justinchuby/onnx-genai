@@ -933,6 +933,13 @@ where
 pub(super) fn last_row_values(
     tensor: &Tensor,
 ) -> anyhow::Result<impl ExactSizeIterator<Item = f32> + '_> {
+    row_values_at(tensor, None)
+}
+
+pub(super) fn row_values_at(
+    tensor: &Tensor,
+    row_index: Option<usize>,
+) -> anyhow::Result<impl ExactSizeIterator<Item = f32> + '_> {
     let width = *tensor
         .shape
         .last()
@@ -947,18 +954,35 @@ pub(super) fn last_row_values(
             "tensor element count {count} is not a positive multiple of final feature width {width}"
         );
     }
+    let rows = count / width;
+    let selected_row = match row_index {
+        Some(row) => {
+            anyhow::ensure!(
+                row < rows,
+                "selected hidden row {row} exceeds available rows {rows}"
+            );
+            row
+        }
+        None => rows - 1,
+    };
     let element_bytes = match tensor.dtype {
         DataType::Float32 => 4,
         DataType::Float16 | DataType::BFloat16 => 2,
         dtype => bail!("native logits must be Float32, Float16, or BFloat16, got {dtype:?}"),
     };
-    let start = (count - width)
+    let row_bytes = width
         .checked_mul(element_bytes)
-        .context("native final row offset overflows")?;
+        .context("native hidden row byte width overflows")?;
+    let start = selected_row
+        .checked_mul(row_bytes)
+        .context("native hidden row offset overflows")?;
+    let end = start
+        .checked_add(row_bytes)
+        .context("native hidden row end overflows")?;
     let row = tensor
         .as_bytes()
-        .get(start..)
-        .context("native final row exceeds output backing")?;
+        .get(start..end)
+        .context("native hidden row exceeds output backing")?;
     Ok(row
         .chunks_exact(element_bytes)
         .map(move |bytes| match tensor.dtype {
@@ -975,11 +999,20 @@ pub(crate) fn extract_last_row(tensor: &Tensor) -> anyhow::Result<Vec<f32>> {
     Ok(last_row_values(tensor)?.collect())
 }
 
+#[cfg(test)]
 pub(super) fn extract_owned_last_row(
     tensor: &Tensor,
     allocator: &onnx_runtime_session::HostTensorAllocator,
 ) -> anyhow::Result<onnx_runtime_session::OwnedHostArray<f32>> {
-    let values = last_row_values(tensor)?;
+    extract_owned_row_at(tensor, allocator, None)
+}
+
+pub(super) fn extract_owned_row_at(
+    tensor: &Tensor,
+    allocator: &onnx_runtime_session::HostTensorAllocator,
+    row_index: Option<usize>,
+) -> anyhow::Result<onnx_runtime_session::OwnedHostArray<f32>> {
+    let values = row_values_at(tensor, row_index)?;
     let mut owned = allocator.array::<f32>(values.len()).context(
         "admit Native hidden final row before copying output values; release Host headroom",
     )?;

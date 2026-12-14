@@ -66,7 +66,7 @@ impl DecodeBackend for NativeDecodeSession {
             self.prefill_chunk_size,
             self.has_plugin_fused,
             self.has_sparse_indexed_attention,
-            self.has_valid_tokens_input(),
+            self.supports_padded_prefill_buckets(),
             false,
             self.fixed_attention_context,
             past_len,
@@ -201,6 +201,16 @@ impl NativeDecodeSession {
         self.step_inputs
             .iter()
             .any(|binding| binding.source == NativeStepInputSource::ValidTokens)
+    }
+
+    /// Right-padded prefill buckets require `valid_tokens` (to freeze recurrent/conv/indexer
+    /// state at the real prefix) and `logits_indices` (to select row `valid_rows - 1` rather
+    /// than the padding tail); any declared conditioning outputs extract row `valid_rows - 1`.
+    pub(crate) fn supports_padded_prefill_buckets(&self) -> bool {
+        self.has_valid_tokens_input()
+            && self
+                .step_input_name(NativeStepInputSource::LogitsIndices)
+                .is_some()
     }
 
     pub(crate) fn set_prefill_chunk_size(&mut self, chunk_size: Option<usize>) {
