@@ -230,6 +230,7 @@ pub(crate) const DEFAULT_CPU_KV_MAX_LEN: usize = 4096;
 pub(super) struct CpuStepInputCache {
     ones_mask: Option<Arc<Tensor>>,
     last_logits_index: Option<Arc<Tensor>>,
+    single_valid_tokens: Option<Arc<Tensor>>,
     single_token: Option<Tensor>,
     single_position: Option<Tensor>,
 }
@@ -238,6 +239,7 @@ impl CpuStepInputCache {
     pub(super) fn clear(&mut self) {
         self.ones_mask = None;
         self.last_logits_index = None;
+        self.single_valid_tokens = None;
         self.single_token = None;
         self.single_position = None;
     }
@@ -288,6 +290,21 @@ impl CpuStepInputCache {
             .last_logits_index
             .as_ref()
             .expect("last_logits_index backing was initialized above");
+        Ok(Tensor::borrowed_prefix_view(backing, vec![1])?)
+    }
+
+    fn single_valid_tokens(
+        &mut self,
+        allocator: &onnx_runtime_session::HostTensorAllocator,
+    ) -> anyhow::Result<Tensor> {
+        if self.single_valid_tokens.is_none() {
+            let tensor = tensor::i64_tensor_with(allocator, vec![1], |_| 1)?;
+            self.single_valid_tokens = Some(Arc::new(tensor));
+        }
+        let backing = self
+            .single_valid_tokens
+            .as_ref()
+            .expect("single_valid_tokens backing was initialized above");
         Ok(Tensor::borrowed_prefix_view(backing, vec![1])?)
     }
 
@@ -1921,6 +1938,7 @@ impl NativeDecodeSession {
     ) -> anyhow::Result<Vec<(String, Tensor)>> {
         self.prepare_cpu_step_inputs_with_cache(
             token_ids,
+            token_ids.len(),
             past_len,
             total_len,
             supplied_inputs,
@@ -1929,9 +1947,11 @@ impl NativeDecodeSession {
         )
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn prepare_cpu_step_inputs_with_cache(
         &mut self,
         token_ids: &[TokenId],
+        valid_rows: usize,
         past_len: usize,
         total_len: usize,
         supplied_inputs: &[(String, Tensor)],
@@ -2033,7 +2053,9 @@ impl NativeDecodeSession {
                     })?
                 }
                 NativeStepInputSource::LogitsIndices => {
-                    if use_step_cache && last_logits {
+                    if last_logits && valid_rows > 0 && valid_rows < token_ids.len() {
+                        tensor::i64_tensor_with(&allocator, vec![1], |_| (valid_rows - 1) as i64)
+                    } else if use_step_cache && last_logits {
                         self.cpu_step_cache.last_logits_index(&allocator)
                     } else {
                         let rows = if last_logits { 1 } else { total_len - past_len };
@@ -2044,6 +2066,20 @@ impl NativeDecodeSession {
                     .with_context(|| {
                         format!(
                             "construct native CPU logits-indices input '{}'",
+                            binding.name
+                        )
+                    })?
+                }
+                NativeStepInputSource::ValidTokens => {
+                    let count = valid_rows.max(1);
+                    if use_step_cache && count == 1 {
+                        self.cpu_step_cache.single_valid_tokens(&allocator)
+                    } else {
+                        tensor::i64_tensor_with(&allocator, vec![1], |_| count as i64)
+                    }
+                    .with_context(|| {
+                        format!(
+                            "construct native CPU valid-tokens input '{}'",
                             binding.name
                         )
                     })?
@@ -2484,8 +2520,16 @@ impl NativeDecodeSession {
             };
             let buffer =
                 shared_state_pool::Buffer::acquire(pool.filter(|_| fixed), slot, bytes, || {
+                    use onnx_runtime_ep_api::ExternalDeviceAllocation;
                     let funding = scope.reserve_external(u64::try_from(bytes)?, role)?;
-                    Ok((allocator.allocate(dtype, &shape)?, funding))
+                    let allocation = allocator.allocate(dtype, &shape)?;
+                    // Pre-fault pages once on initial allocation so Apple
+                    // Paravirtual Metal avoids per-submit page-fault stalls.
+                    // SAFETY: fresh allocation is uniquely owned and `bytes` wide.
+                    unsafe {
+                        std::ptr::write_bytes(allocation.address().as_ptr().cast::<u8>(), 0, bytes);
+                    }
+                    Ok((allocation, funding))
                 })?;
             scratch.push((slot, output.name.clone(), dtype, shape, buffer));
         }
@@ -2587,7 +2631,37 @@ impl NativeDecodeSession {
         previous: &mut NativePastMap,
         undo: &mut Vec<(String, usize, Vec<u8>)>,
     ) -> anyhow::Result<NativeCpuDecodeResult> {
-        let sequence_rows = self.invocation_sequence_rows(token_ids, supplied_inputs)?;
+        let valid_rows = self.invocation_sequence_rows(token_ids, supplied_inputs)?;
+        let last_logits = greedy || matches!(purpose, NativeCpuForwardPurpose::NextToken);
+        let padded_tokens = if valid_rows > 1
+            && last_logits
+            && self.has_valid_tokens_input()
+            && self.has_plugin_fused
+            && self.prefill_chunk_size.is_none()
+            && supplied_inputs.is_empty()
+            && !self.has_request_static_inputs()
+            && !matches!(purpose, NativeCpuForwardPurpose::HistoricalReplay(_))
+            && super::plugin_prefill_ladder_enabled()
+        {
+            let cap = super::plugin_prefill_scratch_cap(
+                self.has_sparse_indexed_attention,
+                self.fixed_attention_context,
+            )
+            .unwrap_or(super::DEFAULT_PLUGIN_PREFILL_CHUNK_THRESHOLD);
+            super::padded_prefill_bucket(valid_rows, past_len, self.fixed_attention_context, cap)
+                .filter(|&bucket| bucket > valid_rows)
+                .map(|bucket| {
+                    let pad_token = *token_ids.last().expect("nonempty prefill slice");
+                    let mut padded = Vec::with_capacity(bucket);
+                    padded.extend_from_slice(token_ids);
+                    padded.resize(bucket, pad_token);
+                    padded
+                })
+        } else {
+            None
+        };
+        let effective_tokens = padded_tokens.as_deref().unwrap_or(token_ids);
+        let sequence_rows = padded_tokens.as_ref().map_or(valid_rows, Vec::len);
         if !self.compact_gqa.is_empty() || self.prefix_window.is_some() {
             anyhow::ensure!(
                 sequence_rows > 0 && past_len == self.current_len,
@@ -2601,6 +2675,9 @@ impl NativeDecodeSession {
                 prefix.validate_cut(previous, past_len)?;
             }
         }
+        let committed_len = past_len
+            .checked_add(valid_rows)
+            .context("native decode context length overflow")?;
         let total_len = past_len
             .checked_add(sequence_rows)
             .context("native decode context length overflow")?;
@@ -2613,7 +2690,6 @@ impl NativeDecodeSession {
             }),
         )?;
         let prepare_span = onnx_genai_ort::prof_span!("native.prepare_inputs");
-        let last_logits = greedy || matches!(purpose, NativeCpuForwardPurpose::NextToken);
         let logits_rows = if last_logits
             && self
                 .step_input_name(NativeStepInputSource::LogitsIndices)
@@ -2625,7 +2701,8 @@ impl NativeDecodeSession {
         };
         let use_step_cache = !matches!(purpose, NativeCpuForwardPurpose::HistoricalReplay(_));
         let mut owned = self.prepare_cpu_step_inputs_with_cache(
-            token_ids,
+            effective_tokens,
+            valid_rows,
             past_len,
             total_len,
             supplied_inputs,
@@ -3047,7 +3124,7 @@ impl NativeDecodeSession {
         }
         self.past = next_past.finish()?;
         self.last_conditioning = conditioning;
-        self.current_len = total_len;
+        self.current_len = committed_len;
         if contiguous_append {
             self.kv_dirty_rows = self.kv_dirty_rows.max(total_len);
         } else {
@@ -3123,6 +3200,7 @@ impl NativeDecodeSession {
         let use_step_cache = !matches!(purpose, NativeCpuForwardPurpose::HistoricalReplay(_));
         let mut owned = self.prepare_cpu_step_inputs_with_cache(
             token_ids,
+            token_ids.len(),
             past_len,
             total_len,
             supplied_inputs,

@@ -893,8 +893,14 @@ impl NativeStateBinding {
     pub(super) fn write_seed(&self, output: &mut [u8]) -> anyhow::Result<()> {
         match &self.seed {
             SeedBytes::Scalar(pattern) => {
-                for chunk in output.chunks_exact_mut(pattern.len()) {
-                    chunk.copy_from_slice(pattern);
+                if let Some(&byte) = pattern.first()
+                    && pattern.iter().all(|&b| b == byte)
+                {
+                    output.fill(byte);
+                } else {
+                    for chunk in output.chunks_exact_mut(pattern.len()) {
+                        chunk.copy_from_slice(pattern);
+                    }
                 }
             }
             SeedBytes::Elements(bytes) => {

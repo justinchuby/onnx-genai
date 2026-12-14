@@ -508,6 +508,7 @@ mod gated_delta;
 pub use gated_delta::{GatedDeltaConfig, GatedDeltaCore, GatedDeltaInputs, GatedDeltaOutputs};
 
 mod gated_delta_mixer;
+pub(crate) use gated_delta_mixer::GatedDeltaValidPrefix;
 pub use gated_delta_mixer::{
     GatedDeltaMixer, GatedDeltaMixerConfig, GatedDeltaMixerInputs, GatedDeltaMixerOutputs,
     GatedDeltaMixerWeights, GatedDeltaOutputGate, RmsNormGated, RmsNormGatedInputs,

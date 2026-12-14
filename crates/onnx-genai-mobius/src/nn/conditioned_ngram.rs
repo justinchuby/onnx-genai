@@ -144,6 +144,16 @@ impl Module for ConditionedNGram {
     type Inputs = ConditionedNGramInputs;
     type Outputs = ConditionedNGramOutputs;
     fn forward(&self, op: &mut OpBuilder<'_>, input: Self::Inputs) -> Result<Self::Outputs> {
+        self.forward_with_valid_tokens(op, input, None)
+    }
+}
+impl ConditionedNGram {
+    pub(crate) fn forward_with_valid_tokens(
+        &self,
+        op: &mut OpBuilder<'_>,
+        input: ConditionedNGramInputs,
+        valid_tokens: Option<&Value>,
+    ) -> Result<ConditionedNGramOutputs> {
         let hyper = op.type_info(&input.hyper)?.cloned();
         let ids = op.type_info(&input.token_ids)?.cloned();
         let tokens = op.type_info(&input.token_history)?.cloned();
@@ -176,10 +186,27 @@ impl Module for ConditionedNGram {
         let lexical = self.lookup.forward(
             op,
             NGramInputs {
-                token_ids: input.token_ids,
-                past_tokens: input.token_history,
+                token_ids: input.token_ids.clone(),
+                past_tokens: input.token_history.clone(),
             },
         )?;
+        let token_history = if let Some(vt) = valid_tokens {
+            let combined = op.onnx(
+                "Concat",
+                &[(&input.token_history).into(), (&input.token_ids).into()],
+                &[("axis", Attribute::Int(1))],
+            )?;
+            let offsets: Vec<i64> = (0..self.token_history_width() as i64).collect();
+            let indices = op.onnx("Add", &[vt.into(), Input::Ints(&offsets)], &[])?;
+            let indices = op.onnx("Unsqueeze", &[(&indices).into(), Input::Ints(&[0])], &[])?;
+            op.onnx(
+                "GatherElements",
+                &[(&combined).into(), (&indices).into()],
+                &[("axis", Attribute::Int(1))],
+            )?
+        } else {
+            lexical.present_tokens
+        };
         let keys = self.key.forward(op, lexical.embeddings.clone())?;
         let keys = self.norm_key.forward(op, keys)?;
         let query = self.norm_query.forward(op, input.hyper)?;
@@ -212,16 +239,35 @@ impl Module for ConditionedNGram {
         let conv = self.convolution.forward(
             op,
             ShortConvInputs {
-                input: channels_first,
-                past: Some(input.convolution_history),
+                input: channels_first.clone(),
+                past: Some(input.convolution_history.clone()),
             },
         )?;
+        let convolution_history = if let Some(vt) = valid_tokens {
+            let combined = op.onnx(
+                "Concat",
+                &[
+                    (&input.convolution_history).into(),
+                    (&channels_first).into(),
+                ],
+                &[("axis", Attribute::Int(2))],
+            )?;
+            let offsets: Vec<i64> = (0..self.convolution_history_width() as i64).collect();
+            let indices = op.onnx("Add", &[vt.into(), Input::Ints(&offsets)], &[])?;
+            op.onnx(
+                "Gather",
+                &[(&combined).into(), (&indices).into()],
+                &[("axis", Attribute::Int(2))],
+            )?
+        } else {
+            conv.present
+        };
         let conv_output = op.transpose(&conv.output, &[0, 2, 1])?;
         let additive = op.add(&raw, &conv_output)?;
         Ok(ConditionedNGramOutputs {
             additive,
-            token_history: lexical.present_tokens,
-            convolution_history: conv.present,
+            token_history,
+            convolution_history,
         })
     }
 }

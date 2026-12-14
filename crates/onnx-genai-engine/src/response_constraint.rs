@@ -755,9 +755,7 @@ impl ContentConstraint {
                 Some(contract) => Some(Arc::new(contract)),
                 None => match decoded.as_ref().and_then(|prepared| prepared.contract()) {
                     Some(contract) => Some(contract.clone()),
-                    None => {
-                        ByteStreamContract::resolve_output(tokenizer, &preserved)?.map(Arc::new)
-                    }
+                    None => ByteStreamContract::resolve_output_shared(tokenizer, &preserved)?,
                 },
             };
             match contract {

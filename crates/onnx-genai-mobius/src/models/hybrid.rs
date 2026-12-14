@@ -702,6 +702,25 @@ impl HybridBackbone {
         contiguous_context: Option<(usize, &Value)>,
         fixed_positions: Option<&Value>,
     ) -> Result<HybridOutputs> {
+        self.forward_with_context_and_valid_prefix(
+            op,
+            input,
+            contiguous_context,
+            fixed_positions,
+            None,
+            None,
+        )
+    }
+
+    pub(crate) fn forward_with_context_and_valid_prefix(
+        &self,
+        op: &mut OpBuilder<'_>,
+        input: HybridInputs,
+        contiguous_context: Option<(usize, &Value)>,
+        fixed_positions: Option<&Value>,
+        valid_tokens: Option<&Value>,
+        valid_prefix: Option<crate::nn::GatedDeltaValidPrefix<'_>>,
+    ) -> Result<HybridOutputs> {
         self.validate(op, &input, fixed_positions.is_some())?;
         let embedding =
             read_parameter_rows(op, &self.embedding, &input.token_ids, DataType::Float32)?;
@@ -720,7 +739,7 @@ impl HybridBackbone {
         for (layer, state) in self.layers.iter().zip(input.states) {
             let ple = match (&layer.ple, state.ple) {
                 (Some(module), Some(state)) => {
-                    let result = module.forward(
+                    let result = module.forward_with_valid_tokens(
                         op,
                         ConditionedNGramInputs {
                             hyper: hyper.clone(),
@@ -728,6 +747,7 @@ impl HybridBackbone {
                             token_history: state.token_history,
                             convolution_history: state.convolution,
                         },
+                        valid_tokens,
                     )?;
                     hyper = op.add(&hyper, &result.additive)?;
                     Some(PleState {
@@ -741,13 +761,14 @@ impl HybridBackbone {
             let residual = layer.attention_residual.forward(op, hyper)?;
             let (mixed, mixer, diagnostic) = match (&layer.mixer.inner, state.mixer) {
                 (Mixer::GatedDelta { module, .. }, MixerState::GatedDelta(state)) => {
-                    let result = module.forward(
+                    let result = module.forward_with_valid_prefix(
                         op,
                         GatedDeltaMixerInputs {
                             hidden: residual.mixed,
                             convolution_history: Some(state.convolution),
                             recurrent_state: Some(state.recurrent),
                         },
+                        valid_prefix,
                     )?;
                     (
                         result.output,

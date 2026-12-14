@@ -516,6 +516,8 @@ pub fn decoder_abi(workflow: &WorkflowSpec, component: &str) -> Option<DecoderAb
             .map(str::to_string),
         logits_indices_input: port_with_role(roles, inputs, PortRole::LogitsIndices)
             .map(str::to_string),
+        valid_tokens_input: port_with_role(roles, inputs, PortRole::ValidTokens)
+            .map(str::to_string),
         logits_output: port_with_role(roles, outputs, PortRole::Logits).map(str::to_string),
         hidden_output: port_with_role(roles, outputs, PortRole::HiddenStates).map(str::to_string),
         kv_inputs: (!kv_inputs.is_empty()).then_some(kv_inputs),

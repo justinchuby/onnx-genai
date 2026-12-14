@@ -57,13 +57,12 @@ impl PreparedPublicationDecoder {
             // non-fused chains retain their full string-list terminal codec.
             let (contract, workspace) = if contextual.streaming_shape() {
                 let workspace = contextual.reserve_workspace(scope)?;
-                let contract = ByteStreamContract::resolve_contextual(
+                let contract = ByteStreamContract::resolve_contextual_shared(
                     tokenizer,
                     crate::tokenization::SpecialTokenHandling::Preserve,
                     &contextual,
                 )?
                 .context("proved contextual streaming shape did not resolve a byte contract")?;
-                let contract = Arc::new(contract);
                 contextual.install_streaming_contract(contract.clone())?;
                 (Some(contract), Some(workspace))
             } else {

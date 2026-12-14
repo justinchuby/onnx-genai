@@ -10564,6 +10564,151 @@ fn metal_v5_causal_conv_token_major_prefill_matches_reference() -> anyhow::Resul
 
 #[test]
 #[ignore = "requires a built Drift v5 Metal backend"]
+fn metal_v5_causal_conv_token_major_valid_tokens_matches_unpadded_state() -> anyhow::Result<()> {
+    use onnx_runtime_ir::{Attribute, DataType, Node, NodeId, TensorData, WeightRef, static_shape};
+
+    let device = metal_device()?;
+    let (bucket, valid_len, channels, taps, history) = (16usize, 7usize, 32usize, 4usize, 3usize);
+
+    let mut graph = ir();
+    graph.opset_imports.insert("com.microsoft".into(), 1);
+    let src_id = graph.create_value(DataType::Float32, static_shape([1, bucket, channels]));
+    let w_id = graph.create_value(DataType::Float32, static_shape([channels, 1, taps]));
+    let past_id = graph.create_value(DataType::Float32, static_shape([1, channels, history]));
+    let vt_id = graph.create_value(DataType::Int64, static_shape([1]));
+    let offs_id = graph.create_value(DataType::Int64, static_shape([history]));
+    graph.set_initializer(
+        offs_id,
+        WeightRef::Inline(
+            TensorData::from_raw(
+                DataType::Int64,
+                vec![history],
+                [0i64, 1, 2].iter().flat_map(|v| v.to_le_bytes()).collect(),
+            )
+            .into(),
+        ),
+    );
+    let x_t = graph.create_value(DataType::Float32, static_shape([1, channels, bucket]));
+    let y_t = graph.create_value(DataType::Float32, static_shape([1, channels, bucket]));
+    let conv_pres_unused =
+        graph.create_value(DataType::Float32, static_shape([1, channels, history]));
+    let out_id = graph.create_value(DataType::Float32, static_shape([1, bucket, channels]));
+    let combined_id = graph.create_value(
+        DataType::Float32,
+        static_shape([1, channels, history + bucket]),
+    );
+    let idx_id = graph.create_value(DataType::Int64, static_shape([history]));
+    let present_id = graph.create_value(DataType::Float32, static_shape([1, channels, history]));
+    graph.add_input(src_id);
+    graph.add_input(w_id);
+    graph.add_input(past_id);
+    graph.add_input(vt_id);
+    graph.add_output(out_id);
+    graph.add_output(present_id);
+
+    let mut t_in = Node::new(NodeId(0), "Transpose", vec![Some(src_id)], vec![x_t]);
+    t_in.attributes
+        .insert("perm".into(), Attribute::Ints(vec![0, 2, 1]));
+    graph.insert_node(t_in);
+
+    let mut conv = Node::new(
+        NodeId(1),
+        "CausalConvWithState",
+        vec![Some(x_t), Some(w_id), None, Some(past_id)],
+        vec![y_t, conv_pres_unused],
+    );
+    conv.domain = "com.microsoft".into();
+    conv.version = Some(1);
+    conv.attributes
+        .insert("activation".into(), Attribute::String("silu".into()));
+    conv.attributes.insert("ndim".into(), Attribute::Int(1));
+    graph.insert_node(conv);
+
+    let mut t_out = Node::new(NodeId(2), "Transpose", vec![Some(y_t)], vec![out_id]);
+    t_out
+        .attributes
+        .insert("perm".into(), Attribute::Ints(vec![0, 2, 1]));
+    graph.insert_node(t_out);
+
+    let mut concat = Node::new(
+        NodeId(3),
+        "Concat",
+        vec![Some(past_id), Some(x_t)],
+        vec![combined_id],
+    );
+    concat.attributes.insert("axis".into(), Attribute::Int(2));
+    graph.insert_node(concat);
+
+    graph.insert_node(Node::new(
+        NodeId(4),
+        "Add",
+        vec![Some(vt_id), Some(offs_id)],
+        vec![idx_id],
+    ));
+
+    let mut gather = Node::new(
+        NodeId(5),
+        "Gather",
+        vec![Some(combined_id), Some(idx_id)],
+        vec![present_id],
+    );
+    gather.attributes.insert("axis".into(), Attribute::Int(2));
+    graph.insert_node(gather);
+
+    let executable = crate::drift::graph::compile(&device, &graph)?;
+    let vsrc: Vec<f32> = (0..bucket * channels)
+        .map(|i| (((i * 13 + 7) % 23) as f32 - 11.0) * 0.1)
+        .collect();
+    let vw: Vec<f32> = (0..channels * taps)
+        .map(|i| (((i * 17 + 3) % 19) as f32 - 9.0) * 0.08)
+        .collect();
+    let vpast: Vec<f32> = (0..channels * history)
+        .map(|i| (((i * 11 + 5) % 17) as f32 - 8.0) * 0.09)
+        .collect();
+
+    for vlen in [1usize, 2, valid_len, bucket] {
+        let mut exp_pres = vec![0.0f32; channels * history];
+        for c in 0..channels {
+            for h in 0..history {
+                let pos = vlen as isize - history as isize + h as isize;
+                exp_pres[c * history + h] = if pos < 0 {
+                    vpast[c * history + (pos + history as isize) as usize]
+                } else {
+                    vsrc[pos as usize * channels + c]
+                };
+            }
+        }
+        let bsrc = shared(&device, &vsrc)?;
+        let bw = shared(&device, &vw)?;
+        let bpast = shared(&device, &vpast)?;
+        let vt_bytes = (vlen as i64).to_le_bytes();
+        let mut bvt = device.allocate(8, true)?;
+        bvt.host_bytes()?[..8].copy_from_slice(&vt_bytes);
+        let mut by = device.allocate(bucket * channels * 4, true)?;
+        let mut bpres = device.allocate(exp_pres.len() * 4, true)?;
+        device.execute(&[Dispatch {
+            executable: &executable,
+            inputs: &[
+                bsrc.span(0..vsrc.len() * 4)?,
+                bw.span(0..vw.len() * 4)?,
+                bpast.span(0..vpast.len() * 4)?,
+                bvt.span(0..8)?,
+            ],
+            outputs: &[
+                by.span(0..bucket * channels * 4)?,
+                bpres.span(0..exp_pres.len() * 4)?,
+            ],
+        }])?;
+        assert!(
+            max_abs_difference(bpres.host_bytes()?, &exp_pres) < 1e-6,
+            "valid_tokens={vlen} CausalConv present_state mismatch"
+        );
+    }
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires a built Drift v5 Metal backend"]
 fn metal_v5_flat_stream_rms_prefill_matches_reference() -> anyhow::Result<()> {
     use onnx_runtime_ir::{Attribute, DataType, Node, NodeId, TensorData, WeightRef, static_shape};
 

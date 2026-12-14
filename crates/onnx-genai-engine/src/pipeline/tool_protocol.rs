@@ -252,24 +252,19 @@ impl ToolCallStagedOutputObserver {
                 .project(b"", false)
                 .map_err(|source| self.projection_error(source))?
         };
-        self.codec =
-            tokenizer.map(
-                |tokenizer| match crate::byte_stream::ByteStreamContract::resolve_output(
-                    tokenizer,
-                    &self.preserved_tokens,
-                ) {
-                    Ok(Some(contract)) => {
-                        ProjectionTokenCodec::Bytes(std::sync::Arc::new(contract))
-                    }
-                    Ok(None) => {
-                        ProjectionTokenCodec::Canonical(std::sync::Arc::new(tokenizer.clone()))
-                    }
-                    Err(reason) => ProjectionTokenCodec::Deferred {
-                        tokenizer: std::sync::Arc::new(tokenizer.clone()),
-                        reason: std::sync::Arc::new(reason),
-                    },
+        self.codec = tokenizer.map(|tokenizer| {
+            match crate::byte_stream::ByteStreamContract::resolve_output_shared(
+                tokenizer,
+                &self.preserved_tokens,
+            ) {
+                Ok(Some(contract)) => ProjectionTokenCodec::Bytes(contract),
+                Ok(None) => ProjectionTokenCodec::Canonical(std::sync::Arc::new(tokenizer.clone())),
+                Err(reason) => ProjectionTokenCodec::Deferred {
+                    tokenizer: std::sync::Arc::new(tokenizer.clone()),
+                    reason: std::sync::Arc::new(reason),
                 },
-            );
+            }
+        });
         if self.protocol == ToolProtocol::ChannelXmlV1
             && matches!(self.codec, Some(ProjectionTokenCodec::Deferred { .. }))
         {

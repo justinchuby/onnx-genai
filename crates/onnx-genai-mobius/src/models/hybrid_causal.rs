@@ -29,6 +29,7 @@ impl HybridCausalLMTask {
         task: crate::models::decoder::TaskOptions,
         limits: Limits,
         logits_indices_input: Option<&str>,
+        valid_tokens_input: Option<&str>,
         prefer_fixed_qsa: bool,
         prefer_fixed_sparse_qsa: bool,
         cache_dtype: DataType,
@@ -46,6 +47,11 @@ impl HybridCausalLMTask {
         let fixed_sparse_qsa =
             prefer_fixed_sparse_qsa && !fixed_qsa && context > 0 && i64::try_from(context).is_ok();
         let fixed_kv = fixed_qsa || fixed_sparse_qsa;
+        if valid_tokens_input.is_some() && !fixed_kv {
+            return Err(invalid(
+                "valid_tokens prefix masking requires fixed-capacity QSA",
+            ));
+        }
         if matches!(cache_dtype, DataType::Float16 | DataType::Float8E4M3FN) && !fixed_kv {
             return Err(invalid(
                 "F16/FP8 QSA K/V requires a fixed-capacity cache profile",
@@ -72,6 +78,11 @@ impl HybridCausalLMTask {
         let logits_indices = if let Some(name) = logits_indices_input {
             let rows = graph.symbol("logits_rows")?;
             Some(graph.input(name, DataType::Int64, vec![rows])?)
+        } else {
+            None
+        };
+        let valid_tokens = if let Some(name) = valid_tokens_input {
+            Some(graph.input(name, DataType::Int64, vec![1.into()])?)
         } else {
             None
         };
@@ -350,6 +361,11 @@ impl HybridCausalLMTask {
                 &[Input::I64(0), (&extent).into(), Input::I64(1)],
                 &[],
             )?;
+            let local = if let Some(vt) = &valid_tokens {
+                op.onnx("Min", &[(&local).into(), vt.into()], &[])?
+            } else {
+                local
+            };
             op.add(&local, &start)?
         } else {
             op.onnx(
@@ -359,7 +375,28 @@ impl HybridCausalLMTask {
             )?
         };
         let counts = op.onnx("Unsqueeze", &[(&counts).into(), Input::Ints(&[0])], &[])?;
-        let result = module.forward_with_context(
+        let valid_prefix_values = if let Some(vt) = &valid_tokens {
+            let indices = op.onnx(
+                "Range",
+                &[Input::I64(0), (&length).into(), Input::I64(1)],
+                &[],
+            )?;
+            let valid_1d = op.onnx("Less", &[(&indices).into(), vt.into()], &[])?;
+            let valid_3d = op.onnx(
+                "Unsqueeze",
+                &[(&valid_1d).into(), Input::Ints(&[0, 2])],
+                &[],
+            )?;
+            let history_offsets: Vec<i64> = (0..(g.convolution_kernel - 1) as i64).collect();
+            let conv_indices = op.onnx("Add", &[vt.into(), Input::Ints(&history_offsets)], &[])?;
+            Some((valid_3d, conv_indices))
+        } else {
+            None
+        };
+        let valid_prefix = valid_prefix_values
+            .as_ref()
+            .map(|(mask, conv_indices)| crate::nn::GatedDeltaValidPrefix { mask, conv_indices });
+        let result = module.forward_with_context_and_valid_prefix(
             &mut op,
             HybridInputs {
                 token_ids: ids,
@@ -370,6 +407,8 @@ impl HybridCausalLMTask {
             },
             Some((context, &total)),
             fixed_kv.then_some(&positions),
+            valid_tokens.as_ref(),
+            valid_prefix,
         )?;
         let output = Linear::new(
             Parameter::new(facts.output().source().binding().clone()),
@@ -457,6 +496,7 @@ impl HybridCausalLMTask {
             token_input: Some("input_ids".into()),
             position_ids_input: Some("position_ids".into()),
             logits_indices_input: logits_indices_input.map(str::to_owned),
+            valid_tokens_input: valid_tokens_input.map(str::to_owned),
             logits_output: Some("logits".into()),
             hidden_output: Some("last_hidden_state".into()),
             kv_layout: (!kv_inputs.is_empty())

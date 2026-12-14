@@ -278,6 +278,7 @@ pub fn derive_decoder_abi_from_graph(
         attention_mask_input: present_input("attention_mask"),
         position_ids_input: present_input("position_ids"),
         logits_indices_input: None,
+        valid_tokens_input: None,
         logits_output: present_output("logits"),
         hidden_output: None,
         kv_inputs: (!derived.kv_inputs.is_empty()).then_some(derived.kv_inputs),

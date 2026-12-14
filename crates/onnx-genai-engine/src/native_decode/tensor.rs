@@ -239,11 +239,68 @@ pub(crate) fn argmax_logits_tensor(tensor: &Tensor) -> anyhow::Result<TokenId> {
                         values.len()
                     );
                 }
-                let values = &values[..value_count];
-                if values.iter().any(|value| !value.is_finite()) {
+                if row_start > 0 && values[..row_start].iter().any(|value| !value.is_finite()) {
                     bail!("native decoder produced non-finite logits");
                 }
-                return Ok(sample_greedy(&values[row_start..]) as TokenId);
+                let row = &values[row_start..value_count];
+                // Single-pass 4-way unrolled finiteness check + argmax so greedy
+                // decode touches the 1 MiB vocab slice once instead of twice.
+                let mut b0 = f32::NEG_INFINITY;
+                let mut b1 = f32::NEG_INFINITY;
+                let mut b2 = f32::NEG_INFINITY;
+                let mut b3 = f32::NEG_INFINITY;
+                let mut i0 = 0usize;
+                let mut i1 = 0usize;
+                let mut i2 = 0usize;
+                let mut i3 = 0usize;
+                let mut non_finite = false;
+                let chunks = row.chunks_exact(4);
+                let rem = chunks.remainder();
+                for (ci, chunk) in chunks.enumerate() {
+                    let base = ci * 4;
+                    let v0 = chunk[0];
+                    let v1 = chunk[1];
+                    let v2 = chunk[2];
+                    let v3 = chunk[3];
+                    non_finite |=
+                        !(v0.is_finite() & v1.is_finite() & v2.is_finite() & v3.is_finite());
+                    if v0 > b0 {
+                        b0 = v0;
+                        i0 = base;
+                    }
+                    if v1 > b1 {
+                        b1 = v1;
+                        i1 = base + 1;
+                    }
+                    if v2 > b2 {
+                        b2 = v2;
+                        i2 = base + 2;
+                    }
+                    if v3 > b3 {
+                        b3 = v3;
+                        i3 = base + 3;
+                    }
+                }
+                let rem_base = row.len() - rem.len();
+                let mut best_val = b0;
+                let mut best_idx = i0;
+                for (val, idx) in [(b1, i1), (b2, i2), (b3, i3)] {
+                    if val > best_val || (val == best_val && idx < best_idx) {
+                        best_val = val;
+                        best_idx = idx;
+                    }
+                }
+                for (offset, &val) in rem.iter().enumerate() {
+                    non_finite |= !val.is_finite();
+                    if val > best_val {
+                        best_val = val;
+                        best_idx = rem_base + offset;
+                    }
+                }
+                if non_finite {
+                    bail!("native decoder produced non-finite logits");
+                }
+                return Ok(best_idx as TokenId);
             }
             for bytes in tensor
                 .as_bytes()
@@ -706,6 +763,31 @@ mod sample_logits_tests {
         MinPProcessor, ProcessorContext, TemperatureProcessor, TopKProcessor, TopPProcessor,
     };
     use crate::sampling::sample_categorical;
+
+    #[test]
+    fn argmax_logits_tensor_single_pass_tie_breaks_remainder_and_checks_all_rows() {
+        // Non-multiple-of-4 vocab with tie across lanes and max in remainder.
+        let t = Tensor::from_f32(&[1, 1, 7], &[1.0, 5.0, 2.0, 5.0, 3.0, 5.0, 4.0]).unwrap();
+        assert_eq!(argmax_logits_tensor(&t).unwrap(), 1);
+        let t_rem = Tensor::from_f32(&[1, 1, 7], &[1.0, 5.0, 2.0, 5.0, 3.0, 5.0, 9.0]).unwrap();
+        assert_eq!(argmax_logits_tensor(&t_rem).unwrap(), 6);
+        // Multi-row: picks from final row but still rejects non-finite in prefix rows.
+        let multi = Tensor::from_f32(
+            &[1, 2, 5],
+            &[99.0, 1.0, 2.0, 3.0, 4.0, 0.5, 1.5, 7.5, 7.5, 2.0],
+        )
+        .unwrap();
+        assert_eq!(argmax_logits_tensor(&multi).unwrap(), 2);
+        let bad_prefix = Tensor::from_f32(
+            &[1, 2, 5],
+            &[f32::NAN, 1.0, 2.0, 3.0, 4.0, 0.5, 1.5, 7.5, 2.0, 2.0],
+        )
+        .unwrap();
+        assert!(argmax_logits_tensor(&bad_prefix).is_err());
+        let bad_rem =
+            Tensor::from_f32(&[1, 1, 6], &[1.0, 2.0, 3.0, 4.0, 5.0, f32::INFINITY]).unwrap();
+        assert!(argmax_logits_tensor(&bad_rem).is_err());
+    }
 
     #[test]
     fn sample_logits_tensor_matches_processor_chain_and_rejects_nan() {

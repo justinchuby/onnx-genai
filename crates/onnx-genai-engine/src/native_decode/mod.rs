@@ -737,6 +737,7 @@ enum NativeStepInputSource {
     AttentionMask,
     PositionIds,
     LogitsIndices,
+    ValidTokens,
     Routed,
 }
 
@@ -2824,17 +2825,25 @@ impl NativeDecodeSession {
         let chunkable_step_inputs = step_inputs
             .iter()
             .all(|(_, tensor)| sequence_aligned_rows(tensor) == Some(token_ids.len()));
-        let Some(chunk) = effective_prefill_chunk_size(
-            self.prefill_chunk_size,
-            self.has_plugin_fused,
-            self.has_sparse_indexed_attention,
-            matches!(purpose, cpu::NativeCpuForwardPurpose::HistoricalReplay(_)),
-            self.fixed_attention_context,
-            token_ids.len(),
-        )
-        .filter(|_| {
-            !matches!(purpose, cpu::NativeCpuForwardPurpose::Generation) && chunkable_step_inputs
-        }) else {
+        let chunks = if !matches!(purpose, cpu::NativeCpuForwardPurpose::Generation)
+            && chunkable_step_inputs
+        {
+            prefill_chunk_plan(
+                self.prefill_chunk_size,
+                self.has_plugin_fused,
+                self.has_sparse_indexed_attention,
+                self.has_valid_tokens_input()
+                    && step_inputs.is_empty()
+                    && matches!(purpose, cpu::NativeCpuForwardPurpose::NextToken),
+                matches!(purpose, cpu::NativeCpuForwardPurpose::HistoricalReplay(_)),
+                self.fixed_attention_context,
+                past_len,
+                token_ids.len(),
+            )
+        } else {
+            None
+        };
+        let Some(chunks) = chunks else {
             return self.decode_forward(token_ids, past_len, step_inputs, purpose);
         };
         // Only the final chunk's logits continue the prompt; earlier chunks
@@ -2842,7 +2851,8 @@ impl NativeDecodeSession {
         // declares `logits_indices` to skip discarded vocabulary projections.
         let mut logits = LogitsBatch::empty();
         let mut offset = 0usize;
-        for slice in token_ids.chunks(chunk) {
+        for chunk_len in chunks {
+            let slice = &token_ids[offset..offset + chunk_len];
             let past_len = self.current_len;
             let sliced = slice_step_inputs(
                 step_inputs,
@@ -3041,7 +3051,9 @@ impl NativeDecodeSession {
             return Ok(());
         }
         self.rewind(0)?;
-        self.shared_state_pool = None;
+        if !(self.has_plugin_fused && self.shared_state_allocator.is_some()) {
+            self.shared_state_pool = None;
+        }
         self.cpu_step_cache.clear();
         Ok(())
     }
@@ -3414,47 +3426,169 @@ const DEFAULT_PLUGIN_PREFILL_CHUNK_THRESHOLD: usize = 2560;
 const DEFAULT_PLUGIN_DENSE_MASK_SCRATCH_BYTES: usize = 256 * 1024 * 1024;
 const DEFAULT_PLUGIN_INDEXER_SCRATCH_BYTES: usize = 512 * 1024 * 1024;
 
-fn effective_prefill_chunk_size(
+/// Canonical power-of-two chunk widths used to decompose variable-length
+/// whole-graph plugin prompts when right-padded buckets are unavailable.
+const PLUGIN_PREFILL_LADDER: &[usize] = &[2048, 1024, 512, 256, 128, 64, 32, 16, 8, 4, 1];
+
+/// Canonical right-padded prefill bucket widths (13 entries, <= `MAX_CACHED_PREFILL_SHAPES`).
+/// Any prompt chunk up to `DEFAULT_PLUGIN_PREFILL_CHUNK_THRESHOLD` (2560) executes
+/// in ONE GPU forward with at most 1.5x padding overhead and zero shader/pipeline
+/// recompilation on unseen lengths.
+const PLUGIN_PADDED_PREFILL_BUCKETS: &[usize] = &[
+    16, 32, 64, 128, 192, 256, 384, 512, 768, 1024, 1536, 2048, 2560,
+];
+
+fn plugin_prefill_ladder_enabled() -> bool {
+    std::env::var_os("NXRT_DRIFT_PREFILL_LADDER").is_none_or(|value| value != "0")
+}
+
+pub(super) fn padded_prefill_bucket(
+    valid_len: usize,
+    past_len: usize,
+    fixed_attention_context: Option<usize>,
+    cap: usize,
+) -> Option<usize> {
+    if valid_len <= 3 || valid_len > cap {
+        return None;
+    }
+    let bucket = PLUGIN_PADDED_PREFILL_BUCKETS
+        .iter()
+        .copied()
+        .find(|&b| b >= valid_len && b <= cap)?;
+    if let Some(limit) = fixed_attention_context
+        && past_len.saturating_add(bucket) > limit
+    {
+        return None;
+    }
+    Some(bucket)
+}
+
+fn decompose_prefill_ladder(mut remaining: usize, cap: usize) -> Vec<usize> {
+    let mut plan = Vec::new();
+    for &width in PLUGIN_PREFILL_LADDER {
+        if width > cap {
+            continue;
+        }
+        while remaining >= width {
+            plan.push(width);
+            remaining -= width;
+        }
+        if remaining == 0 {
+            break;
+        }
+    }
+    while remaining > 0 {
+        let take = remaining.min(cap.max(1));
+        plan.push(take);
+        remaining -= take;
+    }
+    plan
+}
+
+fn plugin_prefill_scratch_cap(
+    has_sparse_indexed_attention: bool,
+    fixed_attention_context: Option<usize>,
+) -> Option<usize> {
+    if has_sparse_indexed_attention {
+        fixed_attention_context
+            .filter(|&ctx| ctx > 262_144)
+            .map(|ctx| {
+                // `[1, chunk, ctx / 4]` f32 indexer scores = `chunk * ctx` bytes.
+                let rows = DEFAULT_PLUGIN_INDEXER_SCRATCH_BYTES / ctx.max(1);
+                (rows.clamp(64, DEFAULT_PLUGIN_PREFILL_CHUNK_SIZE) / 64) * 64
+            })
+    } else {
+        fixed_attention_context
+            .filter(|&ctx| ctx > 32_768)
+            .map(|ctx| {
+                // Dense `[1, 1, chunk, ctx]` i32 bool mask = `chunk * ctx * 4` bytes.
+                let rows = DEFAULT_PLUGIN_DENSE_MASK_SCRATCH_BYTES / ctx.saturating_mul(4).max(1);
+                (rows.clamp(64, DEFAULT_PLUGIN_PREFILL_CHUNK_SIZE) / 64) * 64
+            })
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn prefill_chunk_plan(
     explicit: Option<NonZeroUsize>,
     has_plugin_fused: bool,
     has_sparse_indexed_attention: bool,
+    can_pad_bucket: bool,
     is_historical_replay: bool,
     fixed_attention_context: Option<usize>,
+    past_len: usize,
     prompt_len: usize,
-) -> Option<usize> {
-    explicit
-        .map(NonZeroUsize::get)
-        .or_else(|| {
-            if !has_plugin_fused || is_historical_replay {
-                return None;
+) -> Option<Vec<usize>> {
+    if prompt_len <= 1 {
+        return None;
+    }
+    if let Some(chunk) = explicit.map(NonZeroUsize::get) {
+        if prompt_len <= chunk {
+            return None;
+        }
+        let mut plan = Vec::with_capacity(prompt_len.div_ceil(chunk));
+        let mut remaining = prompt_len;
+        while remaining > 0 {
+            let take = remaining.min(chunk);
+            plan.push(take);
+            remaining -= take;
+        }
+        return Some(plan);
+    }
+    if !has_plugin_fused || is_historical_replay {
+        return None;
+    }
+    let scratch_cap =
+        plugin_prefill_scratch_cap(has_sparse_indexed_attention, fixed_attention_context);
+    if plugin_prefill_ladder_enabled() {
+        let cap = scratch_cap.unwrap_or(DEFAULT_PLUGIN_PREFILL_CHUNK_SIZE);
+        if can_pad_bucket {
+            let single_cap = scratch_cap.unwrap_or(DEFAULT_PLUGIN_PREFILL_CHUNK_THRESHOLD);
+            let mut plan = Vec::new();
+            let mut remaining = prompt_len;
+            let mut cursor = past_len;
+            while remaining > single_cap {
+                plan.push(cap);
+                remaining -= cap;
+                cursor = cursor.saturating_add(cap);
             }
-            let scratch_cap = if has_sparse_indexed_attention {
-                fixed_attention_context
-                    .filter(|&ctx| ctx > 262_144)
-                    .map(|ctx| {
-                        // `[1, chunk, ctx / 4]` f32 indexer scores = `chunk * ctx` bytes.
-                        let rows = DEFAULT_PLUGIN_INDEXER_SCRATCH_BYTES / ctx.max(1);
-                        (rows.clamp(64, DEFAULT_PLUGIN_PREFILL_CHUNK_SIZE) / 64) * 64
-                    })
-            } else {
-                fixed_attention_context
-                    .filter(|&ctx| ctx > 32_768)
-                    .map(|ctx| {
-                        // Dense `[1, 1, chunk, ctx]` i32 bool mask = `chunk * ctx * 4` bytes.
-                        let rows =
-                            DEFAULT_PLUGIN_DENSE_MASK_SCRATCH_BYTES / ctx.saturating_mul(4).max(1);
-                        (rows.clamp(64, DEFAULT_PLUGIN_PREFILL_CHUNK_SIZE) / 64) * 64
-                    })
-            };
-            match scratch_cap {
-                Some(cap) => Some(cap),
-                None if prompt_len > DEFAULT_PLUGIN_PREFILL_CHUNK_THRESHOLD => {
-                    Some(DEFAULT_PLUGIN_PREFILL_CHUNK_SIZE)
+            if remaining > 0 {
+                if remaining <= 3 {
+                    plan.extend(std::iter::repeat_n(1, remaining));
+                } else if padded_prefill_bucket(
+                    remaining,
+                    cursor,
+                    fixed_attention_context,
+                    single_cap,
+                )
+                .is_some()
+                {
+                    plan.push(remaining);
+                } else {
+                    plan.extend(decompose_prefill_ladder(remaining, cap));
                 }
-                None => None,
             }
-        })
-        .filter(|&chunk| prompt_len > chunk)
+            return (plan.len() > 1).then_some(plan);
+        }
+        let plan = decompose_prefill_ladder(prompt_len, cap);
+        return (plan.len() > 1).then_some(plan);
+    }
+    let chunk = match scratch_cap {
+        Some(cap) => Some(cap),
+        None if prompt_len > DEFAULT_PLUGIN_PREFILL_CHUNK_THRESHOLD => {
+            Some(DEFAULT_PLUGIN_PREFILL_CHUNK_SIZE)
+        }
+        None => None,
+    }
+    .filter(|&chunk| prompt_len > chunk)?;
+    let mut plan = Vec::with_capacity(prompt_len.div_ceil(chunk));
+    let mut remaining = prompt_len;
+    while remaining > 0 {
+        let take = remaining.min(chunk);
+        plan.push(take);
+        remaining -= take;
+    }
+    Some(plan)
 }
 
 #[cfg(test)]
@@ -3516,62 +3650,92 @@ mod prefill_chunk_tests {
     }
 
     #[test]
-    fn plugin_sessions_default_chunk_long_prompts_without_affecting_short_or_replay() {
-        // Short/medium prompts at <= 32K context stay whole; >2560 tokens default to 2048.
+    fn plugin_sessions_decompose_variable_and_long_prompts_without_affecting_exact_or_replay() {
+        // Exact ladder widths stay a single forward; variable lengths decompose cleanly
+        // when padded buckets are unavailable.
         assert_eq!(
-            effective_prefill_chunk_size(None, true, true, false, Some(8192), 2048),
+            prefill_chunk_plan(None, true, true, false, false, Some(8192), 0, 2048),
             None
         );
         assert_eq!(
-            effective_prefill_chunk_size(None, true, true, false, Some(8192), 2560),
+            prefill_chunk_plan(None, true, true, false, false, Some(8192), 0, 180),
+            Some(vec![128, 32, 16, 4])
+        );
+        // With `valid_tokens` bucket padding enabled, 4..=2560 runs in ONE forward
+        // and >2560 runs full 2048 chunks plus ONE padded tail forward.
+        assert_eq!(
+            prefill_chunk_plan(None, true, false, true, false, Some(8192), 0, 180),
             None
         );
         assert_eq!(
-            effective_prefill_chunk_size(None, true, true, false, Some(8192), 4096),
-            Some(2048)
+            prefill_chunk_plan(None, true, false, true, false, Some(8192), 0, 2283),
+            None
+        );
+        assert_eq!(
+            prefill_chunk_plan(None, true, false, true, false, Some(8192), 0, 3000),
+            Some(vec![2048, 952])
+        );
+        assert_eq!(
+            prefill_chunk_plan(None, true, false, true, false, Some(8192), 0, 3),
+            Some(vec![1, 1, 1])
+        );
+        // Near end of fixed context where padding would exceed capacity, fall back to exact ladder.
+        assert_eq!(
+            prefill_chunk_plan(None, true, false, true, false, Some(8192), 8150, 35),
+            Some(vec![32, 1, 1, 1])
+        );
+        assert_eq!(
+            prefill_chunk_plan(None, true, true, false, false, Some(8192), 0, 2560),
+            Some(vec![2048, 512])
+        );
+        assert_eq!(
+            prefill_chunk_plan(None, true, true, false, false, Some(8192), 0, 4096),
+            Some(vec![2048, 2048])
         );
         // Sparse-indexed QSA partitions (512K..1M) bound indexer scratch to <= 512 MiB.
         assert_eq!(
-            effective_prefill_chunk_size(None, true, true, false, Some(262_144), 4096),
-            Some(2048)
+            prefill_chunk_plan(None, true, true, false, false, Some(262_144), 0, 4096),
+            Some(vec![2048, 2048])
         );
         assert_eq!(
-            effective_prefill_chunk_size(None, true, true, false, Some(524_288), 2048),
-            Some(1024)
+            prefill_chunk_plan(None, true, true, false, false, Some(524_288), 0, 2048),
+            Some(vec![1024, 1024])
         );
         assert_eq!(
-            effective_prefill_chunk_size(None, true, true, false, Some(1_048_576), 1024),
-            Some(512)
+            prefill_chunk_plan(None, true, true, false, false, Some(1_048_576), 0, 1024),
+            Some(vec![512, 512])
         );
         // Dense fixed-attention partitions retain the conservative 256 MiB mask cap.
         assert_eq!(
-            effective_prefill_chunk_size(None, true, false, false, Some(131_072), 1024),
-            Some(512)
+            prefill_chunk_plan(None, true, false, false, false, Some(131_072), 0, 1024),
+            Some(vec![512, 512])
         );
         assert_eq!(
-            effective_prefill_chunk_size(None, true, false, false, Some(1_048_576), 256),
-            Some(64)
+            prefill_chunk_plan(None, true, false, false, false, Some(1_048_576), 0, 256),
+            Some(vec![64, 64, 64, 64])
         );
         // Non-plugin sessions and historical replays do not auto-chunk.
         assert_eq!(
-            effective_prefill_chunk_size(None, false, true, false, Some(1_048_576), 4096),
+            prefill_chunk_plan(None, false, true, false, false, Some(1_048_576), 0, 4096),
             None
         );
         assert_eq!(
-            effective_prefill_chunk_size(None, true, true, true, Some(1_048_576), 4096),
+            prefill_chunk_plan(None, true, true, false, true, Some(1_048_576), 0, 4096),
             None
         );
         // Explicit metadata chunk size always takes precedence.
         assert_eq!(
-            effective_prefill_chunk_size(
+            prefill_chunk_plan(
                 NonZeroUsize::new(512),
                 true,
                 false,
+                true,
                 false,
                 Some(1_048_576),
+                0,
                 1024
             ),
-            Some(512)
+            Some(vec![512, 512])
         );
     }
 }
@@ -3600,18 +3764,75 @@ impl NativeDecodeSession {
     }
 }
 
+enum HostPastCheckpointState {
+    Full(NativePastMap),
+    /// Keeps `self.past` uniquely owned so fixed-slot zero-seeded KV tensors
+    /// continue aliasing in place during append/streaming turns while non-aliased
+    /// entries (e.g. recurrent/conv state) retain their exact prior owners for
+    /// zero-allocation rollback.
+    InPlaceAppend {
+        saved_entries: HashMap<String, Arc<past_state::NativePastTensor>>,
+        in_place_kv: Vec<(String, usize)>,
+    },
+}
+
 /// Immutable Host map/tensor owners retained before a turn mutates physical
 /// state. Restoring this proof never allocates a replacement past map under
 /// pressure. Dense in-place CPU buffers preserve prefix rows independently.
 pub(crate) struct NativeHostPastCheckpoint {
-    past: NativePastMap,
+    state: HostPastCheckpointState,
     origin: Arc<()>,
     len: usize,
 }
+impl NativeHostPastCheckpoint {
+    pub(in crate::native_decode) fn full_past(&self) -> Option<&NativePastMap> {
+        match &self.state {
+            HostPastCheckpointState::Full(past) => Some(past),
+            HostPastCheckpointState::InPlaceAppend { .. } => None,
+        }
+    }
+}
 impl NativeDecodeSession {
     pub(crate) fn capture_host_past_checkpoint(&self) -> Option<NativeHostPastCheckpoint> {
-        self.cuda.is_none().then(|| NativeHostPastCheckpoint {
-            past: self.past.clone(),
+        if self.cuda.is_some() {
+            return None;
+        }
+        let state = if self.has_plugin_fused
+            && self.past.has_exclusive_entries()
+            && self.kv_dirty_rows != usize::MAX
+        {
+            let mut saved_entries = HashMap::new();
+            let mut in_place_kv = Vec::new();
+            for (name, owner) in &self.past {
+                let is_fixed_zero_kv = self.state_bindings.get(name).is_some_and(|binding| {
+                    binding.single_slot_alias
+                        && binding.is_zero_seed()
+                        && owner.dtype == binding.dtype()
+                        && owner.shape == binding.seed_shape()
+                        && matches!(owner.shape.as_slice(), &[1, _, _, _])
+                        && owner.layout.is_contiguous(&owner.shape)
+                        && Arc::strong_count(owner) == 1
+                        && Arc::weak_count(owner) == 0
+                });
+                if is_fixed_zero_kv {
+                    in_place_kv.push((name.clone(), Arc::as_ptr(owner) as usize));
+                } else {
+                    saved_entries.insert(name.clone(), Arc::clone(owner));
+                }
+            }
+            if in_place_kv.is_empty() {
+                HostPastCheckpointState::Full(self.past.clone())
+            } else {
+                HostPastCheckpointState::InPlaceAppend {
+                    saved_entries,
+                    in_place_kv,
+                }
+            }
+        } else {
+            HostPastCheckpointState::Full(self.past.clone())
+        };
+        Some(NativeHostPastCheckpoint {
+            state,
             origin: Arc::clone(&self.physical_output_origin),
             len: self.current_len,
         })
@@ -3625,22 +3846,104 @@ impl NativeDecodeSession {
             Arc::ptr_eq(&checkpoint.origin, &self.physical_output_origin) && self.cuda.is_none(),
             "Native Host past checkpoint belongs to another executor; retain its original physical owner"
         );
-        let past = checkpoint.past.prepare_restore(self)?;
-        #[cfg(test)]
-        self.check_rewind_failure_for_test()?;
-        anyhow::ensure!(
-            checkpoint.len <= self.current_len,
-            "Native Host append rollback cannot restore forward from {} to {}; restore the complete original boundary",
-            self.current_len,
-            checkpoint.len
-        );
-        if let Some(cpu) = &mut self.cpu_kv {
-            cpu.set_logical_len(checkpoint.len)?;
+        match checkpoint.state {
+            HostPastCheckpointState::Full(past) => {
+                let past = past.prepare_restore(self)?;
+                #[cfg(test)]
+                self.check_rewind_failure_for_test()?;
+                anyhow::ensure!(
+                    checkpoint.len <= self.current_len,
+                    "Native Host append rollback cannot restore forward from {} to {}; restore the complete original boundary",
+                    self.current_len,
+                    checkpoint.len
+                );
+                if let Some(cpu) = &mut self.cpu_kv {
+                    cpu.set_logical_len(checkpoint.len)?;
+                }
+                self.past = past;
+                self.current_len = checkpoint.len;
+                self.kv_dirty_rows = usize::MAX;
+                Ok(())
+            }
+            HostPastCheckpointState::InPlaceAppend {
+                saved_entries,
+                in_place_kv,
+            } => {
+                #[cfg(test)]
+                self.check_rewind_failure_for_test()?;
+                anyhow::ensure!(
+                    checkpoint.len <= self.current_len,
+                    "Native Host append rollback cannot restore forward from {} to {}; restore the complete original boundary",
+                    self.current_len,
+                    checkpoint.len
+                );
+                let expected_count = saved_entries.len() + in_place_kv.len();
+                anyhow::ensure!(
+                    self.past.has_exclusive_entries() && self.past.len() == expected_count,
+                    "Native Host in-place append rollback lost exclusive state ownership; restore the complete original boundary"
+                );
+                let dirty_rows = self.kv_dirty_rows;
+                let entries = self.past.exclusive_entries().context(
+                    "Native Host in-place append rollback requires exclusive past entries",
+                )?;
+                for (name, expected_ptr) in &in_place_kv {
+                    let owner = entries.get_mut(name).with_context(|| {
+                        format!("Native Host in-place rollback missing fixed KV '{name}'")
+                    })?;
+                    anyhow::ensure!(
+                        Arc::as_ptr(owner) as usize == *expected_ptr,
+                        "Native Host in-place KV '{name}' backing changed during append turn"
+                    );
+                    let tensor = Arc::get_mut(owner)
+                        .and_then(past_state::NativePastTensor::ready_mut)
+                        .with_context(|| {
+                            format!("Native Host in-place KV '{name}' is not exclusively writable")
+                        })?;
+                    anyhow::ensure!(
+                        matches!(tensor.shape.as_slice(), &[1, _, _, _])
+                            && tensor.layout.is_contiguous(&tensor.shape)
+                            && tensor.unique_host_bytes_mut().is_ok(),
+                        "Native Host in-place KV '{name}' lost contiguous writable storage"
+                    );
+                }
+                for name in saved_entries.keys() {
+                    anyhow::ensure!(
+                        entries.contains_key(name),
+                        "Native Host in-place rollback missing saved state '{name}'"
+                    );
+                }
+                if let Some(cpu) = &mut self.cpu_kv {
+                    cpu.set_logical_len(checkpoint.len)?;
+                }
+                for (name, _) in in_place_kv {
+                    let tensor = Arc::get_mut(entries.get_mut(&name).expect("validated"))
+                        .and_then(past_state::NativePastTensor::ready_mut)
+                        .expect("validated");
+                    let &[1, heads, capacity, width] = tensor.shape.as_slice() else {
+                        unreachable!("validated 4D fixed KV shape");
+                    };
+                    let elem_bytes = tensor.dtype.byte_size();
+                    let clear_end = dirty_rows.min(capacity);
+                    if clear_end > checkpoint.len {
+                        let bytes = tensor.unique_host_bytes_mut().expect("validated");
+                        let row_bytes = width * elem_bytes;
+                        let head_bytes = capacity * row_bytes;
+                        let start_offset = checkpoint.len * row_bytes;
+                        let span_bytes = (clear_end - checkpoint.len) * row_bytes;
+                        for head in 0..heads {
+                            let base = head * head_bytes + start_offset;
+                            bytes[base..base + span_bytes].fill(0);
+                        }
+                    }
+                }
+                for (name, saved) in saved_entries {
+                    entries.insert(name, saved);
+                }
+                self.current_len = checkpoint.len;
+                self.kv_dirty_rows = checkpoint.len;
+                Ok(())
+            }
         }
-        self.past = past;
-        self.current_len = checkpoint.len;
-        self.kv_dirty_rows = usize::MAX;
-        Ok(())
     }
 }
 
