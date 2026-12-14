@@ -60,7 +60,6 @@ native-backend = ["onnx-genai-engine/native-backend"]
 [dependencies]
 onnx-genai-model-io = { workspace = true }
 onnx-runtime-loader = { workspace = true }
-onnx-genai-cache-fs = { path = "../onnx-genai-cache-fs", version = "=0.1.0-dev.6" }
 cap-std = "4.0.3"
 onnx-runtime-memory-api = { workspace = true }
 onnx-genai-engine = { path = "../onnx-genai-engine", version = "=0.1.0-dev.6", default-features = false }
@@ -101,6 +100,12 @@ image = { workspace = true, features = ["png", "jpeg"] }
 
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61", features = [
+    "Win32_Foundation",
+    "Win32_Storage_FileSystem",
+] }
 
 [dev-dependencies]
 fancy-regex = { package = "onnx-genai-fancy-regex", path = "../onnx-genai-fancy-regex", version = "=0.1.0-dev.6" }

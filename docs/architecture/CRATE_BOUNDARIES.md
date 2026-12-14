@@ -102,7 +102,6 @@ operator, ABI or platform support. Integration limits above still apply.
 | --- | --- |
 | [`onnx-genai`](../../crates/onnx-genai/Cargo.toml) | Rust inference runtime for generative AI models on ONNX Runtime |
 | [`onnx-genai-bench`](../../crates/onnx-genai-bench/Cargo.toml) | Criterion benchmark suite for onnx-genai |
-| [`onnx-genai-cache-fs`](../../crates/onnx-genai-cache-fs/Cargo.toml) | Safe platform boundary for durable model-cache directory transactions |
 | [`onnx-genai-capi`](../../crates/onnx-genai-capi/Cargo.toml) | C ABI for onnx-genai: load a model, generate, and plug in a foreign (C) sampler |
 | [`onnx-genai-cli`](../../crates/onnx-genai-cli/Cargo.toml) | Unified onnx-genai command-line interface (serve, generate, show, list) |
 | [`onnx-genai-comfyui-config`](../../crates/onnx-genai-comfyui-config/Cargo.toml) | One-way importer that lowers a ComfyUI API-format workflow JSON into canonical onnx-genai workflow inference metadata |
