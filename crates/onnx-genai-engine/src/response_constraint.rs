@@ -4434,7 +4434,10 @@ mod tests {
                     let options = crate::GenerateOptions {
                         max_constraint_bytes: 4096,
                         max_new_tokens: 2048,
-                        max_decoder_workspace_bytes: Some(workspace),
+                        admission: crate::DecoderAdmissionPolicy {
+                            max_decoder_workspace_bytes: Some(workspace),
+                            ..Default::default()
+                        },
                         eos_token_ids: vec![3],
                         constraint: Some(crate::GenerateConstraint::JsonSchema {
                             schema: json!({"const":7}).to_string(),
@@ -5124,7 +5127,10 @@ mod tests {
                 // Output-language size and native regex workspace are separate
                 // limits. This exhaustive semantic fixture needs room for the
                 // simultaneous decoder/matcher backing on every platform.
-                max_decoder_workspace_bytes: Some(64 * 1024),
+                admission: crate::DecoderAdmissionPolicy {
+                    max_decoder_workspace_bytes: Some(64 * 1024),
+                    ..Default::default()
+                },
                 eos_token_id: Some(0),
                 ..Default::default()
             };
@@ -5386,7 +5392,10 @@ mod tests {
         let options = GenerateOptions {
             max_new_tokens: 2,
             max_constraint_bytes: 128,
-            max_decoder_workspace_bytes: Some(64),
+            admission: crate::DecoderAdmissionPolicy {
+                max_decoder_workspace_bytes: Some(64),
+                ..Default::default()
+            },
             eos_token_id: Some(3),
             ..Default::default()
         };
@@ -5397,7 +5406,7 @@ mod tests {
         }];
         for capacity in [64, 512] {
             let mut options = options.clone();
-            options.max_decoder_workspace_bytes = Some(capacity);
+            options.admission.max_decoder_workspace_bytes = Some(capacity);
             assert_eq!(
                 options.max_constraint_bytes, 128,
                 "workspace retry must not change final output or grammar contract"

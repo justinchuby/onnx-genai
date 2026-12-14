@@ -639,8 +639,8 @@ async fn retiring_old_native_owner_cannot_publish_unloaded_over_replacement() {
         released: released.clone(),
         reached: None,
     };
-    policy.engine_config.native_stream_test_gate =
-        Some(onnx_genai_engine::NativeStreamTestGate::new(move |_, _| {
+    policy.engine_config.set_native_stream_test_gate(Some(
+        onnx_genai_engine::test_support::NativeStreamTestGate::new(move |_, _| {
             let Some(sender) = sender.lock().unwrap().take() else {
                 return;
             };
@@ -653,7 +653,8 @@ async fn retiring_old_native_owner_cannot_publish_unloaded_over_replacement() {
                 *open && !timeout.timed_out(),
                 "held original Native stream was not released"
             );
-        }));
+        }),
+    ));
     let state = native_state(root.path(), policy, false);
     let old = state.registry.load(ID).await.unwrap();
     let old_identity = Arc::downgrade(&old);

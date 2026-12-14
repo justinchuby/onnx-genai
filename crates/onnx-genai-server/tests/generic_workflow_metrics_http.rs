@@ -13,7 +13,8 @@ use onnx_genai_engine::{EngineConfig, EngineDecodeBackend, NativeDecodeDevice};
 use onnx_genai_server::{AppState, ParallelWorkerCount, ServerConfig, app};
 use serde_json::{Value, json};
 use std::sync::{Arc, Mutex};
-type PhysicalTrace = Arc<Mutex<Vec<onnx_genai_engine::WorkflowProviderTestExecution>>>;
+type PhysicalTrace =
+    Arc<Mutex<Vec<onnx_genai_engine::test_support::WorkflowProviderTestExecution>>>;
 use tower::ServiceExt;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -130,7 +131,7 @@ fn fixture(variant: FixtureVariant) -> tempfile::TempDir {
 fn router(
     root: &std::path::Path,
     backend: EngineDecodeBackend,
-    gate: Option<onnx_genai_engine::WorkflowSelectionTestGate>,
+    gate: Option<onnx_genai_engine::test_support::WorkflowSelectionTestGate>,
 ) -> (
     axum::Router,
     Arc<onnx_genai_engine::execution_metrics::ExecutionMetrics>,
@@ -154,16 +155,16 @@ fn router(
             parallel: ParallelWorkerCount::ONE,
             execution_metrics: Arc::clone(&metrics),
             engine_config: EngineConfig {
-                workflow_selection_test_gate: gate,
-                workflow_provider_test_observer: Some(
-                    onnx_genai_engine::WorkflowProviderTestObserver::new(move |event| {
-                        observed.lock().unwrap().push(event)
-                    }),
-                ),
                 decode_backend: backend,
                 native_device: Some(NativeDecodeDevice::Cpu),
                 ..Default::default()
-            },
+            }
+            .with_workflow_selection_test_gate(gate)
+            .with_workflow_provider_test_observer(Some(
+                onnx_genai_engine::test_support::WorkflowProviderTestObserver::new(move |event| {
+                    observed.lock().unwrap().push(event)
+                }),
+            )),
             ..Default::default()
         },
     )
@@ -518,30 +519,31 @@ async fn live_actual_provider_selection_gap_cancel_flushes_zero_output_rate_and_
         let shared: Gate = Default::default();
         let held = Arc::clone(&shared);
         let once = AtomicBool::new(false);
-        let gate = onnx_genai_engine::WorkflowSelectionTestGate::new(move |step, probe| {
-            if step != 1 || once.swap(true, Ordering::AcqRel) {
-                return;
-            }
-            let probe = probe.expect("observe the real active driver's cancellation authority");
-            let (lock, cv) = &*held;
-            let mut state = lock.lock().unwrap();
-            state.entered = true;
-            cv.notify_all();
-            let deadline = std::time::Instant::now() + Duration::from_secs(15);
-            while !state.release {
-                if probe.observe().unwrap() {
-                    state.cancelled = true;
-                    cv.notify_all();
-                    break;
+        let gate =
+            onnx_genai_engine::test_support::WorkflowSelectionTestGate::new(move |step, probe| {
+                if step != 1 || once.swap(true, Ordering::AcqRel) {
+                    return;
                 }
-                if std::time::Instant::now() >= deadline {
-                    state.timed_out = true;
-                    cv.notify_all();
-                    break;
+                let probe = probe.expect("observe the real active driver's cancellation authority");
+                let (lock, cv) = &*held;
+                let mut state = lock.lock().unwrap();
+                state.entered = true;
+                cv.notify_all();
+                let deadline = std::time::Instant::now() + Duration::from_secs(15);
+                while !state.release {
+                    if probe.observe().unwrap() {
+                        state.cancelled = true;
+                        cv.notify_all();
+                        break;
+                    }
+                    if std::time::Instant::now() >= deadline {
+                        state.timed_out = true;
+                        cv.notify_all();
+                        break;
+                    }
+                    state = cv.wait_timeout(state, Duration::from_millis(10)).unwrap().0;
                 }
-                state = cv.wait_timeout(state, Duration::from_millis(10)).unwrap().0;
-            }
-        });
+            });
         let _release = Release(Arc::clone(&shared));
         let (router, metrics, trace) = router(root.path(), backend, Some(gate));
         let response = router

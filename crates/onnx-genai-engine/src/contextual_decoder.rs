@@ -585,7 +585,7 @@ impl ContextualDecoderPlan {
             .context("contextual preflight stream allowance overflows")?;
         let mutable_bound = if options.max_new_tokens == usize::MAX {
             u64::try_from(
-                options.max_decoder_workspace_bytes.unwrap_or(
+                options.admission.max_decoder_workspace_bytes.unwrap_or(
                     options
                         .max_constraint_bytes
                         .checked_mul(8)
@@ -632,7 +632,7 @@ impl ContextualDecoderPlan {
         &mut self,
         options: &crate::GenerateOptions,
     ) -> anyhow::Result<()> {
-        let allowance = options.max_decoder_workspace_bytes.unwrap_or(
+        let allowance = options.admission.max_decoder_workspace_bytes.unwrap_or(
             options
                 .max_constraint_bytes
                 .checked_mul(8)
@@ -1346,7 +1346,10 @@ mod tests {
         let options = crate::GenerateOptions {
             max_new_tokens: usize::MAX,
             max_constraint_bytes: 4096,
-            max_decoder_workspace_bytes: Some(64 * 1024),
+            admission: crate::DecoderAdmissionPolicy {
+                max_decoder_workspace_bytes: Some(64 * 1024),
+                ..Default::default()
+            },
             ..Default::default()
         };
         let plan = ContextualDecoderPlan::prepare(&tokenizer, &options, &scope, None)?.unwrap();

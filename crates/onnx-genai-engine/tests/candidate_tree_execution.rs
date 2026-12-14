@@ -3291,8 +3291,8 @@ fn hosted_policy_candidate_utf8_budget_closes_only_after_complete_character_and_
 fn hosted_policy_candidate_live_end_after_real_target_and_cancel_before_selection_roll_back()
 -> anyhow::Result<()> {
     use onnx_genai_engine::{
-        WorkflowSelectionTestGate,
         reasoning::{ReasoningBudget, ReasoningBudgetSpec},
+        test_support::WorkflowSelectionTestGate,
     };
     use std::sync::{
         Arc,
@@ -3322,8 +3322,8 @@ fn hosted_policy_candidate_live_end_after_real_target_and_cancel_before_selectio
         let seen = Arc::new(AtomicBool::new(false));
         let observed = seen.clone();
         let mut config = fixture_config();
-        config.workflow_selection_test_gate =
-            Some(WorkflowSelectionTestGate::new(move |step, actual| {
+        config.set_workflow_selection_test_gate(Some(WorkflowSelectionTestGate::new(
+            move |step, actual| {
                 if step == 0 && !observed.swap(true, Ordering::AcqRel) {
                     assert!(
                         actual.is_some(),
@@ -3335,7 +3335,8 @@ fn hosted_policy_candidate_live_end_after_real_target_and_cancel_before_selectio
                         end.request_end().expect("active reasoning authority");
                     }
                 }
-            }));
+            },
+        )));
         let mut engine = Engine::from_dir(&root, config)?;
         let mut request = greedy_request(3);
         request.options.reasoning_budget = Some(budget);

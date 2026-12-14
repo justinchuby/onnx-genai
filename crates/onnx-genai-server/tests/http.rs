@@ -7,8 +7,8 @@ use onnx_genai::GeneratePrompt;
 use onnx_genai_engine::GenerateConstraint;
 use onnx_genai_metadata::ToolProtocolDeclaration;
 use onnx_genai_server::{
-    AppState, ChatCompletionRequest, ParallelWorkerCount, ServerConfig, ToolProtocol, app,
-    build_generate_request, build_generate_request_with_protocol,
+    AppState, ParallelWorkerCount, ServerConfig, ToolProtocol, api::ChatCompletionRequest, app,
+    request_builder::build_generate_request, request_builder::build_generate_request_with_protocol,
 };
 use serde_json::{Value, json};
 use std::path::PathBuf;

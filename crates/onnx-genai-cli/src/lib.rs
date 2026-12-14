@@ -50,11 +50,11 @@ use execution::{
 use generate::generate;
 use model_inspection::{list, show, version};
 #[cfg(test)]
-use onnx_genai::engine::EngineDecodeBackend;
+use onnx_genai::advanced::engine::EngineDecodeBackend;
 use onnx_genai::{GenerateOptions, SamplingOverrides, StopSequence};
-use onnx_genai_server::{
-    ServeArgs, ServeInvocation, normalize_server_args, run_serve,
-    runtime_args::{CpuArgs, EngineArgs, decode_backend_name},
+use onnx_genai_server::cli_support::{
+    CpuArgs, EngineArgs, ServeArgs, ServeInvocation, decode_backend_name, normalize_server_args,
+    run_serve,
 };
 use output::write_merged_trace;
 use profile::RunProfile;
@@ -268,7 +268,7 @@ impl ProfileArgs {
     /// startup. The timeline does not: a session can pick a destination later
     /// with `/profile trace`, and having asked for one *is* the request.
     fn emit_when(&self, show_text: bool, profile: &mut RunProfile) -> anyhow::Result<()> {
-        let trace = onnx_genai::ort::profile::trace_destination();
+        let trace = onnx_genai::advanced::ort::profile::trace_destination();
         if !self.requested() && !show_text && trace.is_none() {
             return Ok(());
         }
@@ -331,7 +331,7 @@ struct AttachmentArgs {
 #[derive(Debug, Args)]
 struct GenerateArgs {
     /// Maximum raw decoded PCM work and resident PCM bytes per audio attachment.
-    #[arg(long, default_value_t = onnx_genai::preprocess::audio::AudioDecodeLimits::APPLICATION_POLICY.max_decoded_bytes)]
+    #[arg(long, default_value_t = onnx_genai::advanced::preprocess::audio::AudioDecodeLimits::APPLICATION_POLICY.max_decoded_bytes)]
     max_decoded_audio_bytes: std::num::NonZeroUsize,
     /// Model directory, or a config file inside it (e.g. inference_metadata.yaml).
     model: PathBuf,
@@ -404,7 +404,7 @@ enum TranscriptFormat {
 #[derive(Debug, Args)]
 struct TranscribeArgs {
     /// Maximum raw decoded PCM work and resident PCM bytes per audio file.
-    #[arg(long, default_value_t = onnx_genai::preprocess::audio::AudioDecodeLimits::APPLICATION_POLICY.max_decoded_bytes)]
+    #[arg(long, default_value_t = onnx_genai::advanced::preprocess::audio::AudioDecodeLimits::APPLICATION_POLICY.max_decoded_bytes)]
     max_decoded_audio_bytes: std::num::NonZeroUsize,
     /// Model directory, or a config file inside it (e.g. inference_metadata.yaml).
     model: PathBuf,
@@ -423,16 +423,16 @@ struct TranscribeArgs {
     #[arg(long)]
     prompt: Option<String>,
     /// Maximum tokens in one generative decoder prompt.
-    #[arg(long, default_value_t=onnx_genai::engine::transcription::generative::PromptLimits::default().max_input_tokens)]
+    #[arg(long, default_value_t=onnx_genai::advanced::engine::transcription::generative::PromptLimits::default().max_input_tokens)]
     max_input_tokens: std::num::NonZeroUsize,
     /// Maximum rendered decoder prompt bytes.
-    #[arg(long, default_value_t=onnx_genai::engine::transcription::generative::PromptLimits::default().template.max_output_bytes)]
+    #[arg(long, default_value_t=onnx_genai::advanced::engine::transcription::generative::PromptLimits::default().template.max_output_bytes)]
     max_prompt_bytes: std::num::NonZeroUsize,
     /// Maximum interpreter operations in one decoder prompt template.
-    #[arg(long, default_value_t=onnx_genai::engine::transcription::generative::PromptLimits::default().template.max_operations)]
+    #[arg(long, default_value_t=onnx_genai::advanced::engine::transcription::generative::PromptLimits::default().template.max_operations)]
     max_template_operations: std::num::NonZeroU64,
     /// Maximum retained raw/projected transcript bytes per segment.
-    #[arg(long, default_value_t=onnx_genai::engine::transcription::TranscriptionLimits::default().max_text_bytes)]
+    #[arg(long, default_value_t=onnx_genai::advanced::engine::transcription::TranscriptionLimits::default().max_text_bytes)]
     max_text_bytes: std::num::NonZeroUsize,
 
     /// Transcript format.

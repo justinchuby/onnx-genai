@@ -375,7 +375,7 @@ async fn native_audio_stream_disconnect_releases_conditioning_before_changed_wav
     use std::time::Duration;
     #[derive(Default)]
     struct Gate {
-        entered: Option<onnx_genai_engine::NativeStreamTestCancellation>,
+        entered: Option<onnx_genai_engine::test_support::NativeStreamTestCancellation>,
         released: bool,
         expired: bool,
     }
@@ -386,8 +386,8 @@ async fn native_audio_stream_disconnect_releases_conditioning_before_changed_wav
         native_device: Some(NativeDecodeDevice::Cpu),
         ..Default::default()
     };
-    engine_config.native_stream_test_gate = Some(onnx_genai_engine::NativeStreamTestGate::new(
-        move |count, cancellation| {
+    engine_config.set_native_stream_test_gate(Some(
+        onnx_genai_engine::test_support::NativeStreamTestGate::new(move |count, cancellation| {
             assert!(
                 count > 0,
                 "gate must follow an actual committed Native batch"
@@ -403,7 +403,7 @@ async fn native_audio_stream_disconnect_releases_conditioning_before_changed_wav
                 .wait_timeout_while(state, Duration::from_secs(15), |state| !state.released)
                 .unwrap();
             state.expired = timeout.timed_out() && !state.released;
-        },
+        }),
     ));
     let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
         .join("../../tests/fixtures/onnx_genai_workflows/audio_reasoning_decoder");

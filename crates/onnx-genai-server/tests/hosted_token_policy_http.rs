@@ -543,7 +543,7 @@ mod live_control {
         release: bool,
         cancelled: bool,
         timed_out: bool,
-        probe: Option<onnx_genai_engine::WorkflowSelectionTestCancellation>,
+        probe: Option<onnx_genai_engine::test_support::WorkflowSelectionTestCancellation>,
     }
     type Gate = Arc<(Mutex<GateState>, Condvar)>;
     struct Release(Gate);
@@ -554,39 +554,45 @@ mod live_control {
             cv.notify_all();
         }
     }
-    fn gate(step_to_pause: usize) -> (Gate, onnx_genai_engine::WorkflowSelectionTestGate) {
+    fn gate(
+        step_to_pause: usize,
+    ) -> (
+        Gate,
+        onnx_genai_engine::test_support::WorkflowSelectionTestGate,
+    ) {
         let shared = Arc::new((Mutex::new(GateState::default()), Condvar::new()));
         let callback = Arc::clone(&shared);
         let fired = AtomicBool::new(false);
-        let gate = onnx_genai_engine::WorkflowSelectionTestGate::new(move |step, probe| {
-            if step != step_to_pause || fired.swap(true, Ordering::AcqRel) {
-                return;
-            }
-            let probe = probe.expect(
-                "gate must observe the actual driver's GenerationControl cancellation probe",
-            );
-            let (mutex, cv) = &*callback;
-            let mut state = mutex.lock().unwrap();
-            state.entered = true;
-            state.probe = Some(probe.clone());
-            cv.notify_all();
-            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(15);
-            while !state.release {
-                if probe.observe().unwrap() {
-                    state.cancelled = true;
-                    cv.notify_all();
-                    break;
+        let gate =
+            onnx_genai_engine::test_support::WorkflowSelectionTestGate::new(move |step, probe| {
+                if step != step_to_pause || fired.swap(true, Ordering::AcqRel) {
+                    return;
                 }
-                if std::time::Instant::now() >= deadline {
-                    state.timed_out = true;
-                    break;
+                let probe = probe.expect(
+                    "gate must observe the actual driver's GenerationControl cancellation probe",
+                );
+                let (mutex, cv) = &*callback;
+                let mut state = mutex.lock().unwrap();
+                state.entered = true;
+                state.probe = Some(probe.clone());
+                cv.notify_all();
+                let deadline = std::time::Instant::now() + std::time::Duration::from_secs(15);
+                while !state.release {
+                    if probe.observe().unwrap() {
+                        state.cancelled = true;
+                        cv.notify_all();
+                        break;
+                    }
+                    if std::time::Instant::now() >= deadline {
+                        state.timed_out = true;
+                        break;
+                    }
+                    let (next, _) = cv
+                        .wait_timeout(state, std::time::Duration::from_millis(10))
+                        .unwrap();
+                    state = next;
                 }
-                let (next, _) = cv
-                    .wait_timeout(state, std::time::Duration::from_millis(10))
-                    .unwrap();
-                state = next;
-            }
-        });
+            });
         (shared, gate)
     }
     async fn wait(shared: Gate, cancelled: bool) {
@@ -617,7 +623,7 @@ mod live_control {
     }
     fn gated_router(
         root: &std::path::Path,
-        gate: onnx_genai_engine::WorkflowSelectionTestGate,
+        gate: onnx_genai_engine::test_support::WorkflowSelectionTestGate,
     ) -> axum::Router {
         app(AppState::load_with_config(
             root,
@@ -626,9 +632,9 @@ mod live_control {
                 engine_config: EngineConfig {
                     decode_backend: EngineDecodeBackend::Native,
                     native_device: Some(NativeDecodeDevice::Cpu),
-                    workflow_selection_test_gate: Some(gate),
                     ..Default::default()
-                },
+                }
+                .with_workflow_selection_test_gate(Some(gate)),
                 ..Default::default()
             },
         )

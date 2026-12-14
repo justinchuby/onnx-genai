@@ -113,7 +113,8 @@ pub use engine::{
 pub use native_decode::NativeStateFileLimits;
 
 pub use config::{
-    NativeStateFilePolicy, ProcessorAdmissionRequirement, ProcessorConfigurationError,
+    BackendConfig, DecoderAdmissionPolicy, NativeStateFilePolicy, ProcessorAdmissionRequirement,
+    ProcessorConfigurationError,
 };
 pub use onnx_genai_scheduler::SchedulerAdmissionError;
 
@@ -183,10 +184,16 @@ pub use onnx_genai_scheduler::{
     FixedCapacity, GovernorReconfigureOutcome, GovernorSnapshot, ResourceLimit, ResourceLimits,
     resolve_limit,
 };
-#[cfg(feature = "native-backend")]
-pub use onnx_runtime_ep_api::ExternalDeviceAllocation;
-#[cfg(feature = "native-backend")]
-pub use onnx_runtime_ep_cpu::set_decode_thread_budget as set_cpu_decode_thread_budget;
+/// Provider interop and process-wide backend tuning helpers.
+///
+/// Kept outside the crate root so the default engine surface stays focused on
+/// backend-agnostic generation and session management.
+pub mod interop {
+    #[cfg(feature = "native-backend")]
+    pub use onnx_runtime_ep_api::ExternalDeviceAllocation;
+    #[cfg(feature = "native-backend")]
+    pub use onnx_runtime_ep_cpu::set_decode_thread_budget as set_cpu_decode_thread_budget;
+}
 pub use onnx_runtime_memory_governor::MappedGrowthMetrics;
 pub use onnx_runtime_memory_governor::ProcessMemoryManager;
 
@@ -315,15 +322,21 @@ pub use token_batch::{
     CommittedTokenBatch, CommittedTokenEvents, TokenBatchPermit, TokenBatchSink,
 };
 
-#[cfg(all(feature = "native-backend", any(test, feature = "test-output-staging")))]
+/// Opt-in test instrumentation hooks (feature-gated, not part of the stable SDK).
+#[cfg(any(
+    feature = "workflow-test-support",
+    all(feature = "native-backend", any(test, feature = "test-output-staging"))
+))]
 #[doc(hidden)]
-pub use config::{NativeStreamTestCancellation, NativeStreamTestGate};
-#[cfg(feature = "workflow-test-support")]
-#[doc(hidden)]
-pub use config::{
-    WorkflowProviderTestExecution, WorkflowProviderTestObserver, WorkflowSelectionTestCancellation,
-    WorkflowSelectionTestGate,
-};
+pub mod test_support {
+    #[cfg(all(feature = "native-backend", any(test, feature = "test-output-staging")))]
+    pub use crate::config::{NativeStreamTestCancellation, NativeStreamTestGate};
+    #[cfg(feature = "workflow-test-support")]
+    pub use crate::config::{
+        WorkflowProviderTestExecution, WorkflowProviderTestObserver,
+        WorkflowSelectionTestCancellation, WorkflowSelectionTestGate,
+    };
+}
 mod contextual_decoder;
 mod contextual_search;
 mod regex_stream;

@@ -15,8 +15,8 @@
 use std::path::{Path, PathBuf};
 use std::time::Instant;
 
-use onnx_genai::engine::PipelineGenerateRequest;
-use onnx_genai::engine::pipeline::{PipelineOutputs, WorkflowOutputRole};
+use onnx_genai::advanced::engine::PipelineGenerateRequest;
+use onnx_genai::advanced::engine::pipeline::{PipelineOutputs, WorkflowOutputRole};
 use onnx_genai::{Engine, EngineConfig, GenerateOptions, GeneratePrompt, GenerateRequest};
 use onnx_genai_comfyui_config::{ComponentLayout, ConvertOptions, convert_file, to_yaml};
 use onnx_genai_model_io::Value;

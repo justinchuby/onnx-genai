@@ -116,7 +116,7 @@ pub(crate) type EmbeddingTableKey = (String, String, i32, Option<u32>);
 /// than quietly making the plan unshareable.
 pub(crate) struct WorkflowPlan {
     #[cfg(feature = "workflow-test-support")]
-    pub(crate) provider_test_observer: Option<crate::WorkflowProviderTestObserver>,
+    pub(crate) provider_test_observer: Option<crate::test_support::WorkflowProviderTestObserver>,
     /// Directory the package was loaded from.
     pub(crate) package_root: PathBuf,
     /// The workflow this runtime executes.

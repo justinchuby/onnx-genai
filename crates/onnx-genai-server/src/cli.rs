@@ -356,6 +356,17 @@ pub struct ServeArgs {
     #[arg(long, env = "ONNX_GENAI_ADMIN_ENDPOINTS")]
     pub enable_admin_endpoints: bool,
 
+    /// Enable llama.cpp-compatible /models/load and /models/unload endpoints
+    /// without enabling the full /v1/admin/* surface. Off by default unless
+    /// --enable-admin-endpoints is set or --model-cache-dir is configured.
+    /// Falls back to ONNX_GENAI_MODEL_MANAGEMENT_ENDPOINTS=1.
+    #[arg(
+        long,
+        env = "ONNX_GENAI_MODEL_MANAGEMENT_ENDPOINTS",
+        value_parser = clap::builder::BoolishValueParser::new()
+    )]
+    pub enable_model_management_endpoints: bool,
+
     /// Load GGUF LoRA files, with scale 1 (CSV; repeat to append).
     #[arg(long, action = clap::ArgAction::Append)]
     pub lora: Vec<String>,
@@ -541,6 +552,8 @@ fn server_config_from_args(args: &ServeArgs) -> anyhow::Result<ServerConfig> {
         max_batch: args.max_batch,
         enable_debug_endpoints: args.enable_debug_endpoints,
         enable_admin_endpoints: args.enable_admin_endpoints,
+        enable_model_management_endpoints: args.enable_model_management_endpoints
+            || args.source.model_cache_dir.is_some(),
         slot_save_path: args.slot_save_path.clone(),
         lora_init_without_apply: args.lora_init_without_apply,
         slot_save_max_file_bytes: args.slot_save_max_file_bytes,
@@ -1552,7 +1565,7 @@ mod tests {
         let scratch = tempfile::tempdir().unwrap();
         let path = scratch.path().join("schema.json");
         std::fs::write(&path, r#"{"const":"world"}"#).unwrap();
-        let args = crate::normalize_server_args(
+        let args = crate::cli_support::normalize_server_args(
             &TestCli::command(),
             [
                 std::ffi::OsString::from("test"),
@@ -1850,7 +1863,7 @@ mod tests {
     fn server_source_flags_and_value_provenance_use_actual_clap_matches() {
         use clap::{CommandFactory, FromArgMatches};
         let command = TestCli::command();
-        let argv = crate::normalize_server_args(
+        let argv = crate::cli_support::normalize_server_args(
             &command,
             [
                 "test",
@@ -2387,7 +2400,7 @@ mod tests {
     #[test]
     fn parallel_policy_is_auto_by_default_and_explicit_counts_are_bounded() {
         use clap::CommandFactory;
-        let normalized = crate::normalize_server_args(
+        let normalized = crate::cli_support::normalize_server_args(
             &TestCli::command(),
             ["test", "model-dir", "-np", "2"].map(std::ffi::OsString::from),
         )

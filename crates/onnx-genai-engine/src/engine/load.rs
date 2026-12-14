@@ -789,7 +789,7 @@ impl Engine {
         );
 
         #[cfg(feature = "workflow-test-support")]
-        let workflow_selection_test_gate = config.workflow_selection_test_gate.clone();
+        let workflow_selection_test_gate = config.__test_hooks.workflow_selection_test_gate.clone();
         let context_limit = config.context_limit;
         let (runtime, governor) = match provider {
             Some(provider) => {
@@ -1003,7 +1003,8 @@ impl Engine {
             let mut engine = Self::from_workflow(workflow, governor, config.context_limit)?;
             #[cfg(feature = "workflow-test-support")]
             {
-                engine.workflow_selection_test_gate = config.workflow_selection_test_gate;
+                engine.workflow_selection_test_gate =
+                    config.__test_hooks.workflow_selection_test_gate;
             }
             engine._prepared_model = Some(Arc::clone(&prepared));
             prepared.checkpoint(crate::ModelLoadPhase::PublishModel)?;
@@ -1534,9 +1535,9 @@ impl Engine {
             num_speculative_tokens: config.num_speculative_tokens.max(1),
             speculative_mode,
             #[cfg(all(feature = "native-backend", any(test, feature = "test-output-staging")))]
-            native_stream_test_gate: config.native_stream_test_gate.clone(),
+            native_stream_test_gate: config.__test_hooks.native_stream_test_gate.clone(),
             #[cfg(feature = "workflow-test-support")]
-            workflow_selection_test_gate: config.workflow_selection_test_gate.clone(),
+            workflow_selection_test_gate: config.__test_hooks.workflow_selection_test_gate.clone(),
             last_speculative_stats: SpeculativeStats::default(),
             connector,
             _shared_memory_plan: None,
@@ -2637,9 +2638,9 @@ impl Engine {
             num_speculative_tokens: config.num_speculative_tokens.max(1),
             speculative_mode,
             #[cfg(all(feature = "native-backend", any(test, feature = "test-output-staging")))]
-            native_stream_test_gate: config.native_stream_test_gate.clone(),
+            native_stream_test_gate: config.__test_hooks.native_stream_test_gate.clone(),
             #[cfg(feature = "workflow-test-support")]
-            workflow_selection_test_gate: config.workflow_selection_test_gate.clone(),
+            workflow_selection_test_gate: config.__test_hooks.workflow_selection_test_gate.clone(),
             last_speculative_stats: SpeculativeStats::default(),
             connector,
             _shared_memory_plan: None,

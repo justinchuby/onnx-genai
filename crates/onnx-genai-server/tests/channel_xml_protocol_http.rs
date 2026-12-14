@@ -33,7 +33,7 @@ fn fixture_contract_with_gate(
     good: &str,
     bad: &str,
     context_limited: bool,
-    gate: Option<onnx_genai_engine::NativeStreamTestGate>,
+    gate: Option<onnx_genai_engine::test_support::NativeStreamTestGate>,
 ) -> (
     tempfile::TempDir,
     axum::Router,
@@ -117,9 +117,9 @@ fn fixture_contract_with_gate(
             engine_config: EngineConfig {
                 decode_backend: EngineDecodeBackend::Native,
                 native_device: Some(NativeDecodeDevice::Cpu),
-                native_stream_test_gate: gate,
                 ..Default::default()
-            },
+            }
+            .with_native_stream_test_gate(gate),
             ..Default::default()
         },
     )
@@ -527,7 +527,7 @@ async fn native_multiple_choices_keep_independent_reasoning_and_tool_parsers() {
     let bad = good.replace("\"v\":1", "\"v\":2");
     let forwards = Arc::new(AtomicUsize::new(0));
     let observed = forwards.clone();
-    let gate = onnx_genai_engine::NativeStreamTestGate::new(move |count, _| {
+    let gate = onnx_genai_engine::test_support::NativeStreamTestGate::new(move |count, _| {
         observed.fetch_add(count, Ordering::SeqCst);
     });
     let (_root, router, metrics) = fixture_contract_with_gate(&good, &bad, false, Some(gate));
