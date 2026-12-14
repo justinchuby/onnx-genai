@@ -1,6 +1,6 @@
 use anyhow::Context;
-use onnx_genai::{GenerateOptions, GeneratePrompt, GenerateRequest};
 use onnx_genai_engine::PipelineGenerateRequest;
+use onnx_genai_engine::{GenerateOptions, GeneratePrompt, GenerateRequest};
 use onnx_genai_metadata::{
     LiteralValue, PipelineSpec, PixelValueRange, RuntimeInputRole, ScalarValue, SemanticInputRole,
     TensorContract, WorkflowInputSource, WorkflowOutputRole,

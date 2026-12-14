@@ -688,20 +688,17 @@ mod tests {
     }
     #[tokio::test]
     async fn reasoning_operator_defaults_real_ort_http_and_transport_precedence() {
-        operator_defaults_http_case(onnx_genai::advanced::engine::EngineDecodeBackend::Ort).await;
+        operator_defaults_http_case(onnx_genai_engine::EngineDecodeBackend::Ort).await;
     }
     #[cfg(feature = "native-backend")]
     #[tokio::test]
     async fn reasoning_operator_defaults_real_native_cpu_http_and_transport_precedence() {
-        operator_defaults_http_case(onnx_genai::advanced::engine::EngineDecodeBackend::Native)
-            .await;
+        operator_defaults_http_case(onnx_genai_engine::EngineDecodeBackend::Native).await;
     }
-    async fn operator_defaults_http_case(
-        backend: onnx_genai::advanced::engine::EngineDecodeBackend,
-    ) {
+    async fn operator_defaults_http_case(backend: onnx_genai_engine::EngineDecodeBackend) {
         use tower::ServiceExt as _;
         let (_scratch, state) = model_state_with_config(crate::ServerConfig {
-            engine_config: onnx_genai::EngineConfig {
+            engine_config: onnx_genai_engine::EngineConfig {
                 decode_backend: backend,
                 native_device: Some(
                     onnx_genai_engine::native_decode_device::NativeDecodeDevice::Cpu,
@@ -912,7 +909,7 @@ mod tests {
         // inferred from a request override or a standalone parser test.
         for (default_budget, count, expected) in [(0, 3, vec![23, 4, 4]), (-1, 2, vec![4, 4])] {
             let (_scratch, state) = model_state_with_config(crate::ServerConfig {
-                engine_config: onnx_genai::EngineConfig {
+                engine_config: onnx_genai_engine::EngineConfig {
                     decode_backend: backend,
                     native_device: Some(
                         onnx_genai_engine::native_decode_device::NativeDecodeDevice::Cpu,
@@ -1445,8 +1442,8 @@ mod tests {
     #[tokio::test]
     async fn projected_tool_grammar_ignores_tool_examples_inside_reasoning() {
         projected_tool_grammar_case(crate::ServerConfig {
-            engine_config: onnx_genai::EngineConfig {
-                decode_backend: onnx_genai::advanced::engine::EngineDecodeBackend::Ort,
+            engine_config: onnx_genai_engine::EngineConfig {
+                decode_backend: onnx_genai_engine::EngineDecodeBackend::Ort,
                 ..Default::default()
             },
             ..Default::default()
@@ -1457,8 +1454,8 @@ mod tests {
     #[tokio::test]
     async fn projected_tool_grammar_native_backend_ignores_reasoning_examples() {
         projected_tool_grammar_case(crate::ServerConfig {
-            engine_config: onnx_genai::EngineConfig {
-                decode_backend: onnx_genai::advanced::engine::EngineDecodeBackend::Native,
+            engine_config: onnx_genai_engine::EngineConfig {
+                decode_backend: onnx_genai_engine::EngineDecodeBackend::Native,
                 ..Default::default()
             },
             ..Default::default()
@@ -1828,8 +1825,8 @@ mod tests {
     #[tokio::test]
     async fn reasoning_budget_wire_native_backend_observes_the_mandatory_budget() {
         let (_scratch, state) = model_state_with_config(crate::ServerConfig {
-            engine_config: onnx_genai::EngineConfig {
-                decode_backend: onnx_genai::advanced::engine::EngineDecodeBackend::Native,
+            engine_config: onnx_genai_engine::EngineConfig {
+                decode_backend: onnx_genai_engine::EngineDecodeBackend::Native,
                 ..Default::default()
             },
             ..Default::default()

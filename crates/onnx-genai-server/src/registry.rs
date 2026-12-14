@@ -11,8 +11,8 @@ use std::{
 };
 
 use anyhow::Context;
-use onnx_genai::{GenerateOptions, GeneratePrompt, GenerateRequest};
 use onnx_genai_engine::FimConfig;
+use onnx_genai_engine::{GenerateOptions, GeneratePrompt, GenerateRequest};
 use onnx_genai_metadata::GenerationDefaults;
 use onnx_genai_model_io::{ChatTemplate, Tokenizer};
 
@@ -3279,9 +3279,9 @@ mod detached_exit_tests {
             .engine
             .generate_on(
                 None,
-                onnx_genai::GenerateRequest {
-                    prompt: onnx_genai::GeneratePrompt::TokenIds(vec![0]),
-                    options: onnx_genai::GenerateOptions {
+                onnx_genai_engine::GenerateRequest {
+                    prompt: onnx_genai_engine::GeneratePrompt::TokenIds(vec![0]),
+                    options: onnx_genai_engine::GenerateOptions {
                         max_new_tokens: 8,
                         stop_on_eos: false,
                         ..Default::default()

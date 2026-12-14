@@ -19,7 +19,7 @@ pub(crate) struct NativeSlot {
 }
 impl NativeSlot {
     #[cfg(feature = "native-backend")]
-    pub(crate) fn from_engine(engine: &onnx_genai::Engine) -> Option<Arc<Self>> {
+    pub(crate) fn from_engine(engine: &onnx_genai_engine::Engine) -> Option<Arc<Self>> {
         let state = engine.native_slot_state()?;
         Some(Arc::new(Self {
             snapshot: Mutex::new(SlotSnapshot {
@@ -42,7 +42,7 @@ impl NativeSlot {
             completed: false,
         }
     }
-    fn finish(&self, engine: &onnx_genai::Engine) {
+    fn finish(&self, engine: &onnx_genai_engine::Engine) {
         if let Ok(mut state) = self.snapshot.lock() {
             #[cfg(feature = "native-backend")]
             if let Some(actual) = engine.native_slot_state() {
@@ -61,7 +61,7 @@ pub(crate) struct SlotExecution {
     completed: bool,
 }
 impl SlotExecution {
-    pub(crate) fn finish(&mut self, engine: &onnx_genai::Engine) {
+    pub(crate) fn finish(&mut self, engine: &onnx_genai_engine::Engine) {
         if !self.completed {
             self.slot.finish(engine);
             self.completed = true;
@@ -92,7 +92,7 @@ pub(crate) enum SlotOperation {
     Erase,
 }
 impl SlotOperation {
-    pub(crate) fn run(self, engine: &mut onnx_genai::Engine) -> anyhow::Result<Value> {
+    pub(crate) fn run(self, engine: &mut onnx_genai_engine::Engine) -> anyhow::Result<Value> {
         #[cfg(feature = "native-backend")]
         {
             let start = std::time::Instant::now();

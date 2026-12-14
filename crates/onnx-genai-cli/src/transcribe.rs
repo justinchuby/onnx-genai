@@ -3,13 +3,11 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::Ordering;
 
 use anyhow::Context as _;
-use onnx_genai::Engine;
-use onnx_genai::advanced::engine::PipelineGenerateRequest;
-use onnx_genai::advanced::preprocess::audio::{
-    AudioSegment, SegmentConfig, StreamSegmenter, decode_audio,
-};
-use onnx_genai::{GenerateOptions, GeneratePrompt, GenerateRequest, GenerateToken};
+use onnx_genai_engine::Engine;
+use onnx_genai_engine::PipelineGenerateRequest;
+use onnx_genai_engine::{GenerateOptions, GeneratePrompt, GenerateRequest, GenerateToken};
 use onnx_genai_model_io::Tokenizer;
+use onnx_genai_preprocess::audio::{AudioSegment, SegmentConfig, StreamSegmenter, decode_audio};
 use onnx_genai_server::multimodal;
 
 use super::execution::{GENERATING, INTERRUPT_REQUESTED, Interrupted, install_ctrlc_handler};
@@ -96,9 +94,8 @@ fn srt_timestamp(seconds: f32) -> String {
 /// A loaded speech package plus everything needed to transcribe segments.
 enum SpeechExecution {
     Frames {
-        contract:
-            std::sync::Arc<onnx_genai::advanced::metadata::transcription::TranscriptionContract>,
-        program: Option<onnx_genai::advanced::preprocess::audio::AudioProgram>,
+        contract: std::sync::Arc<onnx_genai_metadata::transcription::TranscriptionContract>,
+        program: Option<onnx_genai_preprocess::audio::AudioProgram>,
     },
     Generative {
         tokenizer: Box<Tokenizer>,
@@ -107,27 +104,27 @@ enum SpeechExecution {
 }
 struct Transcriber {
     engine: Engine,
-    audio_decode_limits: onnx_genai::advanced::preprocess::audio::AudioDecodeLimits,
+    audio_decode_limits: onnx_genai_preprocess::audio::AudioDecodeLimits,
     execution: SpeechExecution,
     language: Option<String>,
     prompt: Option<String>,
-    prompt_limits: onnx_genai::advanced::engine::transcription::generative::PromptLimits,
+    prompt_limits: onnx_genai_engine::transcription::generative::PromptLimits,
     max_new_tokens: Option<std::num::NonZeroUsize>,
 }
 impl Transcriber {
     fn load(model_dir: &Path, args: &TranscribeArgs) -> anyhow::Result<Self> {
         let max_new_tokens=args.max_new_tokens.map(|value|std::num::NonZeroUsize::new(value).context("--max-new-tokens must be positive for transcription; use at least one committed output token")).transpose()?;
         let mut config = args.engine.to_config()?;
-        config.audio_decode_limits = onnx_genai::advanced::preprocess::audio::AudioDecodeLimits {
+        config.audio_decode_limits = onnx_genai_preprocess::audio::AudioDecodeLimits {
             mp4_packet_staging:
-                onnx_genai::advanced::preprocess::audio::Mp4PacketStagingLimit::APPLICATION_POLICY,
+                onnx_genai_preprocess::audio::Mp4PacketStagingLimit::APPLICATION_POLICY,
             max_decoded_bytes: args.max_decoded_audio_bytes,
         };
         let audio_decode_limits = config.audio_decode_limits;
         let onnx_load_limits = config.onnx_load_limits;
         let engine = Engine::from_dir(model_dir, config)?;
         let execution = if let Some(contract) =
-            onnx_genai::advanced::metadata::transcription::transcription_contract(engine.metadata())
+            onnx_genai_metadata::transcription::transcription_contract(engine.metadata())
                 .map_err(anyhow::Error::msg)?
         {
             anyhow::ensure!(
@@ -140,7 +137,7 @@ impl Transcriber {
                 .preprocessing
                 .as_ref()
                 .and_then(|p| p.audio.as_ref())
-                .map(onnx_genai::advanced::preprocess::audio::AudioProgram::from_program)
+                .map(onnx_genai_preprocess::audio::AudioProgram::from_program)
                 .transpose()?;
             SpeechExecution::Frames {
                 contract: std::sync::Arc::new(contract),
@@ -171,7 +168,7 @@ impl Transcriber {
             execution,
             language: args.language.clone(),
             prompt: args.prompt.clone(),
-            prompt_limits: onnx_genai::advanced::engine::transcription::generative::PromptLimits {
+            prompt_limits: onnx_genai_engine::transcription::generative::PromptLimits {
                 max_input_tokens: args.max_input_tokens,
                 template: onnx_genai_model_io::TemplateLimits {
                     max_output_bytes: args.max_prompt_bytes,
@@ -204,14 +201,11 @@ impl Transcriber {
             let audio_limits = self.audio_decode_limits.within_host(self.engine.resource_snapshot().host_ram.headroom).context("admit transcription segment under configured PCM policy and current host headroom")?;
             match &self.execution {
                 SpeechExecution::Frames { contract, .. } => {
-                    use onnx_genai::advanced::engine::transcription::{
+                    use onnx_genai_engine::transcription::{
                         PreparedTranscription, TranscriptionLimits,
                     };
-                    let bytes = onnx_genai::advanced::preprocess::audio::encode_wav_f32(
-                        samples,
-                        sample_rate,
-                        1,
-                    )?;
+                    let bytes =
+                        onnx_genai_preprocess::audio::encode_wav_f32(samples, sample_rate, 1)?;
                     let mut limits = TranscriptionLimits {
                         max_text_bytes: self.prompt_limits.max_text_bytes,
                         ..TranscriptionLimits::default()
@@ -450,9 +444,9 @@ fn transcribe_file(
     })?;
     let audio = decode_audio(
         &bytes,
-        onnx_genai::advanced::preprocess::audio::AudioDecodeLimits {
+        onnx_genai_preprocess::audio::AudioDecodeLimits {
             mp4_packet_staging:
-                onnx_genai::advanced::preprocess::audio::Mp4PacketStagingLimit::APPLICATION_POLICY,
+                onnx_genai_preprocess::audio::Mp4PacketStagingLimit::APPLICATION_POLICY,
             max_decoded_bytes: args.max_decoded_audio_bytes,
         }
         .within_host(transcriber.engine.resource_snapshot().host_ram.headroom)?,

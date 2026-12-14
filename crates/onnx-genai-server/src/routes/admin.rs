@@ -393,7 +393,7 @@ fn perfetto_event_count() -> usize {
 fn runtime_trace_events() -> Vec<serde_json::Value> {
     #[cfg(feature = "native-backend")]
     {
-        onnx_genai::advanced::engine::runtime_trace::collected_events()
+        onnx_genai_engine::runtime_trace::collected_events()
             .into_iter()
             .filter_map(|event| serde_json::to_value(event).ok())
             .collect()
@@ -649,8 +649,8 @@ impl ResourcesResponse {
     }
 }
 
-impl From<onnx_genai::advanced::scheduler::TierSnapshot> for ResourceTier {
-    fn from(snapshot: onnx_genai::advanced::scheduler::TierSnapshot) -> Self {
+impl From<onnx_genai_scheduler::TierSnapshot> for ResourceTier {
+    fn from(snapshot: onnx_genai_scheduler::TierSnapshot) -> Self {
         Self {
             used: snapshot.used,
             limit: snapshot.limit,

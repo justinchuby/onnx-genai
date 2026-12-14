@@ -53,8 +53,6 @@ use onnx_runtime_ir::DataType as IrDataType;
 #[cfg(feature = "native-backend")]
 use onnx_runtime_ir::WeightRef;
 use onnx_runtime_loader::WeightStore;
-#[cfg(feature = "native-backend")]
-use std::path::Path;
 use std::sync::Arc;
 
 pub mod tree;

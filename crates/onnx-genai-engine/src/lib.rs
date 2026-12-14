@@ -42,6 +42,7 @@ pub mod logits;
 pub mod logits_batch;
 pub mod processor_memory;
 pub mod processor_workspace;
+pub mod reasoning_spans;
 #[cfg(feature = "native-backend")]
 mod state_identity;
 pub use logits::PreparedProcessorChain;

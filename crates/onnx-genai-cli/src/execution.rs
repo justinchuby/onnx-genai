@@ -1,16 +1,14 @@
 //! Shared execution and cancellation for non-interactive CLI commands.
 use super::profile;
 use anyhow::Context as _;
-use onnx_genai::advanced::engine::{
-    EngineDecodeBackend, PipelineGenerateRequest, is_missing_required_input,
-};
-use onnx_genai::advanced::metadata::GenerationDefaults;
-use onnx_genai::advanced::ort::SessionOptions;
-use onnx_genai::{
+use onnx_genai_engine::{
     Engine, EngineConfig, GenerateOptions, GeneratePrompt, GenerateRequest, GenerateResult,
     GenerateTokenCallback,
 };
+use onnx_genai_engine::{EngineDecodeBackend, PipelineGenerateRequest, is_missing_required_input};
+use onnx_genai_metadata::GenerationDefaults;
 use onnx_genai_model_io::{ChatTemplate, Tokenizer};
+use onnx_genai_ort::SessionOptions;
 use onnx_genai_server::multimodal::{self, MultimodalInput, MultimodalSpecs};
 use std::fmt;
 use std::path::{Path, PathBuf};
@@ -99,7 +97,7 @@ pub(super) enum PromptTemplateSource {
 /// against those contracts. Nothing here asks which executor runs the model.
 pub(super) struct Backend {
     engine: Engine,
-    audio_decode_limits: onnx_genai::advanced::preprocess::audio::AudioDecodeLimits,
+    audio_decode_limits: onnx_genai_preprocess::audio::AudioDecodeLimits,
     tokenizer: Option<Tokenizer>,
     multimodal: Option<MultimodalSpecs>,
     generation_defaults: Option<GenerationDefaults>,
@@ -189,7 +187,7 @@ impl Backend {
     }
 
     /// What the KV page pool holds right now, when the backend pages its KV.
-    pub(super) fn page_stats(&self) -> Option<onnx_genai::advanced::kv::PageStats> {
+    pub(super) fn page_stats(&self) -> Option<onnx_genai_kv::PageStats> {
         self.engine.pages_kv().then(|| self.engine.page_stats())
     }
 
@@ -431,7 +429,7 @@ pub(super) fn build_pipeline_request(
     tokenizer: &Tokenizer,
     multimodal: &MultimodalSpecs,
     turn: TurnInput,
-    audio_limits: onnx_genai::advanced::preprocess::audio::AudioDecodeLimits,
+    audio_limits: onnx_genai_preprocess::audio::AudioDecodeLimits,
 ) -> anyhow::Result<PipelineGenerateRequest> {
     let TurnInput {
         prompt,
@@ -465,7 +463,7 @@ pub(super) fn build_pipeline_request(
                 tokenizer,
                 None,
                 (!prompt.is_empty()).then_some(prompt.as_str()),
-                onnx_genai::advanced::engine::transcription::generative::PromptLimits::default(),
+                onnx_genai_engine::transcription::generative::PromptLimits::default(),
             )?
             .token_ids;
         return input.bind(PipelineGenerateRequest::new(GenerateRequest {
