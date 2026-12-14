@@ -402,6 +402,14 @@ impl ProviderArtifactReadiness {
     }
 }
 
+/// Precomputed static shape-exposure policy for one graph input binding.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(super) struct InputBindingShapePolicy {
+    pub(super) uses_physical_capacity: bool,
+    pub(super) uses_padded_capacity: bool,
+    pub(super) decode_freeze_safe_mask: bool,
+}
+
 /// The compiled, runnable graph: buffers + plan + kernel cache. Owned by the
 /// public [`InferenceSession`](crate::InferenceSession).
 pub(crate) struct Executor {
@@ -679,6 +687,10 @@ pub(crate) struct Executor {
     /// immutable external-mmap initializers so hot-path input binding verifies
     /// borrowed provenance in O(1) without hashing shard paths.
     pub(super) immutable_mmap_provenance: FastMap<ValueId, (usize, usize, ExternalMmapRegion)>,
+    /// Precomputed per-input binding shape policies derived once from the
+    /// immutable `(graph, plan)` at executor construction so per-step external
+    /// and in-place KV alias bindings resolve in O(1) without graph walks.
+    pub(super) input_binding_shape_policies: FastMap<ValueId, InputBindingShapePolicy>,
     /// F5 Stage 1 — master switch for the steady-state decode-plan memo. Default
     /// ON; disabled by `ONNX_GENAI_DECODE_MEMO=0`. Consulted on the top-level CPU
     /// eager decode path — including the normal persistent-KV-binding case.
