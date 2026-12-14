@@ -1581,8 +1581,16 @@ mod tests {
             1,
             "seeded sibling store must reuse the single admitted mmap without a second grant"
         );
-        let id1 = first.retained_external_mappings().next().unwrap().identity();
-        let id2 = second.retained_external_mappings().next().unwrap().identity();
+        let id1 = first
+            .retained_external_mappings()
+            .next()
+            .unwrap()
+            .identity();
+        let id2 = second
+            .retained_external_mappings()
+            .next()
+            .unwrap()
+            .identity();
         assert_eq!(id1, id2);
 
         drop(first);

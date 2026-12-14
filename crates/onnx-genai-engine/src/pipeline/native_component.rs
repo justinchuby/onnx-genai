@@ -476,34 +476,33 @@ impl NativeComponentSet {
         limits: &onnx_runtime_loader::OnnxLoadLimits,
     ) -> anyhow::Result<Self> {
         let mut components = HashMap::new();
-        let mut admit = |component: &str,
-                         source: crate::native_model_source::NativeModelSource,
-                         weights: &[onnx_runtime_session::KeyedWeightFile],
-                         compiled_provider: Option<
-                             Arc<dyn onnx_runtime_ep_api::ExecutionProvider>,
-                         >,
-                         shared_kv_allocator: Option<
-                             Arc<onnx_runtime_ep_api::abi::shared_tensor::PluginSharedTensorAllocator>,
-                         >,
-                         shared_external_mappings: Option<
-                             Arc<std::sync::Mutex<onnx_runtime_loader::WeightStore>>,
-                         >|
-         -> anyhow::Result<()> {
-            let native = load_native_component(
-                component,
-                source,
-                weights,
-                compiled_provider,
-                shared_kv_allocator,
-                shared_external_mappings,
-                device,
-                cpu_resources.clone(),
-                mapping_admission.clone(),
-                limits,
-            )?;
-            components.insert(component.to_owned(), native);
-            Ok(())
-        };
+        let mut admit =
+            |component: &str,
+             source: crate::native_model_source::NativeModelSource,
+             weights: &[onnx_runtime_session::KeyedWeightFile],
+             compiled_provider: Option<Arc<dyn onnx_runtime_ep_api::ExecutionProvider>>,
+             shared_kv_allocator: Option<
+                Arc<onnx_runtime_ep_api::abi::shared_tensor::PluginSharedTensorAllocator>,
+            >,
+             shared_external_mappings: Option<
+                Arc<std::sync::Mutex<onnx_runtime_loader::WeightStore>>,
+            >|
+             -> anyhow::Result<()> {
+                let native = load_native_component(
+                    component,
+                    source,
+                    weights,
+                    compiled_provider,
+                    shared_kv_allocator,
+                    shared_external_mappings,
+                    device,
+                    cpu_resources.clone(),
+                    mapping_admission.clone(),
+                    limits,
+                )?;
+                components.insert(component.to_owned(), native);
+                Ok(())
+            };
         match sources {
             NativeComponentSources::Files { models, weights } => {
                 let shared_external_mappings = mapping_admission
@@ -608,7 +607,14 @@ impl NativeComponentSet {
             let is_kv_shaped = state.contract.shape.len() == 4
                 && matches!(
                     state.contract.dtype.to_ascii_lowercase().as_str(),
-                    "float32" | "fp32" | "float16" | "fp16" | "bfloat16" | "bf16" | "float8e4m3fn" | "float8e5m2"
+                    "float32"
+                        | "fp32"
+                        | "float16"
+                        | "fp16"
+                        | "bfloat16"
+                        | "bf16"
+                        | "float8e4m3fn"
+                        | "float8e5m2"
                 );
             if state.scope == onnx_genai_metadata::WorkflowStateScope::Invocation
                 && is_kv_shaped
@@ -1540,8 +1546,8 @@ fn try_run_native_component_host_in_place_kv(
             // - strong == 2 && same_backing && value.is_exclusively_owned_external():
             //   the ONLY external reference is this exact unaliased incoming `Value`
             //   (no `Value::try_alias_clone` outer-Arc clones exist).
-            let exclusive =
-                strong == 1 || (strong == 2 && same_backing && value.is_exclusively_owned_external());
+            let exclusive = strong == 1
+                || (strong == 2 && same_backing && value.is_exclusively_owned_external());
             exclusive.then(|| Arc::clone(arc))
         });
         let arc = if let Some(arc) = reuse {
@@ -1758,7 +1764,10 @@ fn try_run_native_component_host_in_place_kv(
                     "native workflow component '{component}' non-aliased output '{name}' returned None"
                 )
             })?;
-            produced.push((name.clone(), native_tensor_to_value(component, name, tensor)?));
+            produced.push((
+                name.clone(),
+                native_tensor_to_value(component, name, tensor)?,
+            ));
         }
     }
     Ok(Some(produced))
@@ -3195,7 +3204,9 @@ mod kv_policy_tests {
         }
     }
 
-    fn workflow_with_state(recurrence: onnx_genai_metadata::ShapeRecurrence) -> onnx_genai_metadata::WorkflowSpec {
+    fn workflow_with_state(
+        recurrence: onnx_genai_metadata::ShapeRecurrence,
+    ) -> onnx_genai_metadata::WorkflowSpec {
         let mut wf: onnx_genai_metadata::WorkflowSpec = serde_json::from_value(serde_json::json!({
             "manifest": {},
             "publication_mode": "commit_only",
@@ -3254,7 +3265,9 @@ mod kv_policy_tests {
         });
         let non_kv_contract = &mut non_kv.state.get_mut("r_kv_0_k").unwrap().contract;
         non_kv_contract.dtype = "int64".into();
-        non_kv_contract.shape = vec![onnx_genai_metadata::TensorDimension::Symbol("tokens".into())];
+        non_kv_contract.shape = vec![onnx_genai_metadata::TensorDimension::Symbol(
+            "tokens".into(),
+        )];
         plugin_set
             .validate_workflow_kv_policy(&non_kv)
             .expect("non-KV growing state must remain allowed on plugin EP");

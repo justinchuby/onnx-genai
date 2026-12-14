@@ -712,7 +712,8 @@ pub struct SessionBuilder {
     external_mapping_admission: Option<
         std::sync::Arc<dyn onnx_runtime_memory_api::source_mapping::ExternalMappingAdmission>,
     >,
-    shared_external_mappings: Option<std::sync::Arc<std::sync::Mutex<onnx_runtime_loader::WeightStore>>>,
+    shared_external_mappings:
+        Option<std::sync::Arc<std::sync::Mutex<onnx_runtime_loader::WeightStore>>>,
     device: DevicePreference,
     execution_providers: Option<ExecutionProviderOrder>,
     fallback_execution_provider: Option<std::sync::Arc<dyn onnx_runtime_ep_api::ExecutionProvider>>,

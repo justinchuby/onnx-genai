@@ -853,7 +853,9 @@ MAIN_FUNCTION($0) {{
         // SAFETY: `self.handle` was created from `self.device`'s owning API,
         // every output ID was materialized in this builder, and `self` remains
         // live until compilation returns.
-        unsafe { super::HostExecutable::compile(self.device.api(), builder, self.inputs.len(), &ids) }
+        unsafe {
+            super::HostExecutable::compile(self.device.api(), builder, self.inputs.len(), &ids)
+        }
     }
 }
 

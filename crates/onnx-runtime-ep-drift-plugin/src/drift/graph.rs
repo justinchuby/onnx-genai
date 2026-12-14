@@ -5886,17 +5886,12 @@ pub(super) fn constant_i64(graph: &Graph, node: &Node, slot: usize) -> Result<Ve
 }
 
 fn constant_i64_tensor(graph: &Graph, node: &Node, slot: usize, rank: usize) -> Result<Vec<i64>> {
-    let id = node
-        .inputs
-        .get(slot)
-        .copied()
-        .flatten()
-        .ok_or_else(|| {
-            unsupported(
-                node,
-                format!("input slot {slot} requires an immutable rank-{rank} INT64 parameter"),
-            )
-        })?;
+    let id = node.inputs.get(slot).copied().flatten().ok_or_else(|| {
+        unsupported(
+            node,
+            format!("input slot {slot} requires an immutable rank-{rank} INT64 parameter"),
+        )
+    })?;
     if let Some(WeightRef::Inline(tensor)) = graph.initializers.get(&id)
         && graph.is_constant_initializer(id)
     {

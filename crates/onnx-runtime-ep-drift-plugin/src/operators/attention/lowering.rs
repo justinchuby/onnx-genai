@@ -1883,7 +1883,10 @@ fn score_softmax_value_prefill_m4(
             format!("(qr < {queries}) && (t < {keys}) && (t <= {causal_offset} + qr)"),
         )
     } else {
-        (format!("{keys}"), format!("(qr < {queries}) && (t < {keys})"))
+        (
+            format!("{keys}"),
+            format!("(qr < {queries}) && (t < {keys})"),
+        )
     };
 
     let source = format!(
@@ -2922,15 +2925,16 @@ pub(crate) fn compile(
             }
             if present {
                 if past == 0 {
-                    let copy_val = |b: &mut crate::drift::builder::Builder,
-                                    src: &crate::drift::builder::Value| {
-                        let desc = Tensor::new(src.shape(), Scalar::F32)?;
-                        // SAFETY: COPY reads and writes within the validated shape of `src`.
-                        let outs = unsafe {
-                            b.shader(COPY, &[(c"src", src)], &[(c"output", desc)], None, None)?
+                    let copy_val =
+                        |b: &mut crate::drift::builder::Builder,
+                         src: &crate::drift::builder::Value| {
+                            let desc = Tensor::new(src.shape(), Scalar::F32)?;
+                            // SAFETY: COPY reads and writes within the validated shape of `src`.
+                            let outs = unsafe {
+                                b.shader(COPY, &[(c"src", src)], &[(c"output", desc)], None, None)?
+                            };
+                            Ok::<_, EpError>(outs[0].clone())
                         };
-                        Ok::<_, EpError>(outs[0].clone())
-                    };
                     k = copy_val(&mut gbuilder, &k)?;
                     v = copy_val(&mut gbuilder, &v)?;
                 }

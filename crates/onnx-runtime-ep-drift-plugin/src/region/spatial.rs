@@ -445,7 +445,11 @@ pub(super) fn convolution_3d(
             &code,
         )
     } else {
-        builder.named_shader([(c"src", input), (c"weights", weights)], output_shape, &code)
+        builder.named_shader(
+            [(c"src", input), (c"weights", weights)],
+            output_shape,
+            &code,
+        )
     }
 }
 

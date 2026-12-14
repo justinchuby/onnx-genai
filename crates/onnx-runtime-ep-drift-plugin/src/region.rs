@@ -1287,11 +1287,7 @@ impl RegionProgram {
         result: u32,
     ) -> Box<dyn Kernel> {
         debug_assert!(self.constants.iter().all(Option::is_none));
-        let dimensions = self
-            .inputs
-            .into_iter()
-            .map(RegionInput::float)
-            .collect();
+        let dimensions = self.inputs.into_iter().map(RegionInput::float).collect();
         Box::new(RegionKernel {
             backend: Arc::clone(backend),
             dimensions,
@@ -2626,16 +2622,13 @@ impl Kernel for Conv3dKernel {
 
     fn execute(&self, inputs: &[TensorView], outputs: &mut [TensorMut]) -> Result<()> {
         if inputs.len() != self.input_shapes.len()
-            || inputs
-                .iter()
-                .zip(&self.input_shapes)
-                .any(|(input, shape)| {
-                    input.dtype != DataType::Float32
-                        || input.shape != shape
-                        || !input.device.device_type.is_host_accessible()
-                        || !input.is_contiguous()
-                        || input.is_absent()
-                })
+            || inputs.iter().zip(&self.input_shapes).any(|(input, shape)| {
+                input.dtype != DataType::Float32
+                    || input.shape != shape
+                    || !input.device.device_type.is_host_accessible()
+                    || !input.is_contiguous()
+                    || input.is_absent()
+            })
             || outputs.len() != 1
             || outputs[0].dtype != DataType::Float32
             || outputs[0].shape != self.spec.output
@@ -2740,7 +2733,11 @@ impl Kernel for Conv3dKernel {
         };
         let mut error = [0; 1024];
         // SAFETY: validated live input and output pointers span the compiled shapes.
-        let status = unsafe { graph.handle.run(&runtime_sources, &[dst.cast()], &mut error) };
+        let status = unsafe {
+            graph
+                .handle
+                .run(&runtime_sources, &[dst.cast()], &mut error)
+        };
         if status != 0 {
             return Err(diagnostic("execute Conv3d", &error));
         }
