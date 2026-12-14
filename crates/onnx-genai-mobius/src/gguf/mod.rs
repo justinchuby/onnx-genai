@@ -59,6 +59,48 @@ pub struct BuildOptions {
     pub max_nodes: usize,
     pub max_inline_bytes: usize,
 }
+/// Build an executable 1-layer Qwen4Exp MTP sidecar graph from an admitted GGUF
+/// (standalone `mtp-Qwen4-*.gguf` or inline `nextn_predict_layers >= 1`).
+pub fn build_qwen4_mtp_sidecar(
+    group: &AdmittedGgufGroup<'_>,
+    options: BuildOptions,
+    logits_indices_input: Option<&str>,
+    prefer_fixed_qsa: bool,
+    prefer_fixed_sparse_qsa: bool,
+) -> Result<BuiltModel> {
+    let index = &group.index().index;
+    let fact_limits = qwen4exp_facts::FactLimits {
+        max_layers: options.max_layers,
+        max_tensors: options.max_tensors,
+        max_array_values: options.max_tensors,
+    };
+    let has_trunk_layer0 = index.tensors.keys().any(|name| name.starts_with("blk.0."));
+    let facts = if has_trunk_layer0 {
+        qwen4exp_facts::Qwen4ExpDefinition::from_index(index, fact_limits)?
+    } else {
+        qwen4exp_facts::Qwen4ExpDefinition::mtp_sidecar_from_index(index, fact_limits)?
+    };
+    let block = qwen4exp::mtp_block(&facts)?;
+    let limits = crate::builder::Limits {
+        max_nodes: options.max_nodes,
+        max_inline_bytes: options.max_inline_bytes,
+    };
+    let task = crate::models::decoder::TaskOptions {
+        sequence_source: onnx_genai_metadata::SequenceInputKind::TokenIds,
+        context_limit: options.context_limit,
+    };
+    crate::models::hybrid_mtp::HybridMtpTask.build(
+        &facts,
+        &block,
+        task,
+        limits,
+        logits_indices_input,
+        prefer_fixed_qsa,
+        prefer_fixed_sparse_qsa,
+        options.cache_dtype,
+    )
+}
+
 /// Build the actual architecture from one canonically admitted complete source group.
 /// Original payload owners, shared split encoding and scalar-role checks stay
 /// coupled to this group. For no-payload graph tooling use inspect_headers.
@@ -215,6 +257,13 @@ impl ResolvedDecoder {
             ResolvedKind::Lfm3(module) => module.context,
             ResolvedKind::Sequential(module) => module.source_context(),
             ResolvedKind::Hybrid { facts, .. } => facts.geometry().context,
+        }
+    }
+
+    pub fn hybrid_trunk_layers(&self) -> Option<usize> {
+        match &self.model {
+            ResolvedKind::Hybrid { facts, .. } => Some(facts.geometry().trunk_layers),
+            _ => None,
         }
     }
     pub fn build(
@@ -666,6 +715,10 @@ pub fn compiler_source_inputs() -> Vec<(&'static str, &'static [u8])> {
         (
             "models/hybrid_causal.rs",
             include_bytes!("../models/hybrid_causal.rs"),
+        ),
+        (
+            "models/hybrid_mtp.rs",
+            include_bytes!("../models/hybrid_mtp.rs"),
         ),
         ("nn/ngram.rs", include_bytes!("../nn/ngram.rs")),
         (

@@ -2890,6 +2890,13 @@ fn build_generate_options(
         max_prediction_time: request.prediction_time_limit,
         minimum_indent: request.minimum_indent,
         max_new_tokens: output_budget,
+        speculative_mode: request
+            .speculative
+            .as_ref()
+            .map(|spec| {
+                super::speculative::parse_speculative_mode(&spec.kind, spec.draft_max, spec.ngram_n)
+            })
+            .transpose()?,
         temperature: request.temperature.unwrap_or(NEUTRAL_SAMPLING),
         sampler_order: request.samplers.clone(),
         top_n_sigma: request.top_n_sigma,

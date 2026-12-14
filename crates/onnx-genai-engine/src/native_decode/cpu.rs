@@ -2791,9 +2791,12 @@ impl NativeDecodeSession {
         }
         bindings.reserve(previous.len());
         let position_port_name = self.step_input_name(NativeStepInputSource::PositionIds);
+        let supplied_touches_state = supplied_inputs
+            .iter()
+            .any(|(name, _)| self.state_bindings.get(name).is_some());
         let append = (self.has_plugin_fused
             && !self.has_request_static_inputs()
-            && supplied_inputs.is_empty()
+            && !supplied_touches_state
             && past_len == self.current_len
             && !matches!(purpose, NativeCpuForwardPurpose::HistoricalReplay(_)))
         .then_some(position_port_name)
@@ -3231,6 +3234,10 @@ impl NativeDecodeSession {
             .as_ref()
             .map(|t| super::verify_traces::extract_row_f32(t, valid_rows - 1))
             .transpose()?;
+        let next_mtp_hidden_rows = mtp_hidden_tensor
+            .as_ref()
+            .map(|t| super::verify_traces::extract_prefix_rows_f32(t, valid_rows))
+            .transpose()?;
         let next_tap_features = tap_features_tensor
             .as_ref()
             .map(|t| super::verify_traces::extract_prefix_rows_f32(t, valid_rows))
@@ -3259,6 +3266,9 @@ impl NativeDecodeSession {
         self.last_verify_traces = next_verify_traces;
         if let Some(h) = next_mtp_hidden {
             self.last_mtp_hidden = Some(h);
+        }
+        if let Some(rows) = next_mtp_hidden_rows {
+            self.last_mtp_hidden_rows = Some(rows);
         }
         if let Some(t) = next_tap_features {
             self.last_tap_features = Some(t);

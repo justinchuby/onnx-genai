@@ -481,6 +481,8 @@ pub struct ServerConfig {
     pub model_cache_max_models: std::num::NonZeroUsize,
     pub model_downloads: std::num::NonZeroUsize,
 
+    /// Expose `<model>@plain`, `<model>@mtp`, etc. virtual aliases in `/v1/models`.
+    pub speculative_aliases: bool,
     /// Maximum logical prompts and expanded prompt-count times n samples per request.
     pub max_completion_prompts: std::num::NonZeroUsize,
     pub max_infill_files: std::num::NonZeroUsize,
@@ -584,6 +586,7 @@ impl Default for ServerConfig {
             model_cache_max_files: std::num::NonZeroUsize::new(4096).unwrap(),
             model_cache_max_models: std::num::NonZeroUsize::new(128).unwrap(),
             model_downloads: std::num::NonZeroUsize::new(2).unwrap(),
+            speculative_aliases: false,
             max_completion_prompts: std::num::NonZeroUsize::new(128)
                 .expect("positive native prompt budget"),
             max_infill_files: std::num::NonZeroUsize::new(128).expect("positive infill file limit"),

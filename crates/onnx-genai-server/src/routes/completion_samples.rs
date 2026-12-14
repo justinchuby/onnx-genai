@@ -105,6 +105,15 @@ pub(super) async fn serve(
     let count = CompletionCount::select(&body)?;
     body.remove("n");
     body.remove("n_cmpl");
+    if state.config.speculative_aliases {
+        let exact_model_registered = body
+            .get("model")
+            .and_then(Value::as_str)
+            .is_some_and(|id| state.registry.lookup_loaded(id).ok().flatten().is_some());
+        if !exact_model_registered {
+            super::speculative::rewrite_model_speculative_alias(&mut body);
+        }
+    }
     if count.get() == 1 {
         let handle = super::completions::resolve_body_model(&state, &body).await?;
         return single(state, headers, body, handle, endpoint).await;

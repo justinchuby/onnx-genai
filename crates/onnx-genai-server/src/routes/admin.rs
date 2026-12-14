@@ -44,14 +44,17 @@ pub(crate) async fn models(
         } else {
             serde_json::json!({"value":status.lifecycle.as_str()})
         };
+        let base_id = status.id.clone();
+        let context_length = handle.as_ref().and_then(|h| h.model_max_context);
+        let source_label = if owned { "cache" } else { "models_dir" };
         data.push(ModelObject {
             id: status.id,
             object: "model",
             created: now_unix(),
             owned_by: "onnx-genai",
-            status: model_status,
-            architecture,
-            context_length: handle.as_ref().and_then(|h| h.model_max_context),
+            status: model_status.clone(),
+            architecture: architecture.clone(),
+            context_length,
             executable: status.executable,
             sidecars: if let Some(transfer) = &status.transfer {
                 transfer.sidecars.clone()
@@ -63,8 +66,48 @@ pub(crate) async fn models(
             incomplete_sidecars: status.transfer.and_then(|s| s.incomplete_sidecars),
             in_cache: status.cached,
             can_remove: owned,
-            source: if owned { "cache" } else { "models_dir" },
+            source: source_label,
         });
+        if state.config.speculative_aliases
+            && let Some(loaded) = handle.as_ref()
+            && let Ok(pool_status) = loaded
+                .engine
+                .speculative_control(crate::driver::SpeculativeControlOp::Status)
+                .await
+        {
+            for mode_name in pool_status.available_modes {
+                let alias_suffix = if mode_name == "ngram-simple" {
+                    "ngram"
+                } else {
+                    mode_name.as_str()
+                };
+                let alias_id = format!("{base_id}@{alias_suffix}");
+                if state
+                    .registry
+                    .lookup_loaded(&alias_id)
+                    .ok()
+                    .flatten()
+                    .is_some()
+                {
+                    continue;
+                }
+                data.push(ModelObject {
+                    id: alias_id,
+                    object: "model",
+                    created: now_unix(),
+                    owned_by: "onnx-genai",
+                    status: model_status.clone(),
+                    architecture: architecture.clone(),
+                    context_length,
+                    executable: status.executable,
+                    sidecars: None,
+                    incomplete_sidecars: None,
+                    in_cache: status.cached,
+                    can_remove: false,
+                    source: "speculative-alias",
+                });
+            }
+        }
     }
     Ok(Json(ModelsResponse {
         object: "list",

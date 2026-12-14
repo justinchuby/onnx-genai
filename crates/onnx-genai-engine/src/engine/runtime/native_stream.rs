@@ -268,6 +268,15 @@ impl Engine {
                 &prompt,
                 chain.allocation_scope().clone(),
             )?),
+            Some((NativeSpeculationKind::Qwen4Mtp, width)) => {
+                let runner = self
+                    .proposer_pool
+                    .lock()
+                    .map_err(|_| anyhow::anyhow!("proposer pool lock poisoned"))?
+                    .mtp()
+                    .context("Native Qwen4 MTP streaming request has no loaded MTP sidecar in proposer pool")?;
+                Some(crate::native_speculative::NativeSpeculativeExecution::qwen4_mtp(runner, width))
+            }
             Some((NativeSpeculationKind::Eagle,width))=>Some(crate::native_speculative::NativeSpeculativeExecution::eagle(self.native_proposer.as_ref().and_then(NativeProposerModel::as_eagle).context("Native EAGLE streaming request has no independently loaded actual head; configure its EAGLE graph and hidden ports before requesting speculation")?.clone(),width)),
             Some((NativeSpeculationKind::Draft, width)) => Some(crate::native_speculative::NativeSpeculativeExecution::draft(
                 self.native_proposer.as_ref().and_then(NativeProposerModel::as_draft).context("Native Draft request has no independently loaded draft_model; configure its actual decoder package before requesting Draft speculation")?.clone(), width,
@@ -277,6 +286,13 @@ impl Engine {
                 .native_execution(width)?),
             None => None,
         };
+        if let Some(explicit_mode) = options.speculative_mode.as_ref() {
+            let trunk_supports_mtp = self.trunk_supports_qwen4_mtp();
+            self.proposer_pool
+                .lock()
+                .map_err(|_| anyhow::anyhow!("proposer pool lock poisoned"))?
+                .validate_mode(explicit_mode, trunk_supports_mtp)?;
+        }
         let history_scope = chain.allocation_scope().clone();
         let mut next_version = self.next_native_commit_version(id)?;
         let scheduled = self.admit_generate_request_with_scheduler(
@@ -287,7 +303,12 @@ impl Engine {
         )?;
         let budget_cap = scheduled.budget_cap.map(generation_budget_cap);
         options.max_new_tokens = scheduled.max_tokens;
-        let admitted_turn = if options.cold_start {
+        let force_fresh_prefill = options.cold_start
+            || matches!(
+                plan.as_ref().map(|p| p.kind),
+                Some(NativeSpeculationKind::Qwen4Mtp)
+            );
+        let admitted_turn = if force_fresh_prefill {
             NativeDecoderTurnParticipant::admit_reset(self, target, &prompt)
         } else {
             NativeDecoderTurnParticipant::admit(self, target, &prompt)
@@ -300,8 +321,10 @@ impl Engine {
             }
         };
         self.last_speculative_stats = SpeculativeStats::default();
+        let mut recorded_stream_request = false;
+        let mut prev_recorded_stats = SpeculativeStats::default();
         let result = (|| -> anyhow::Result<GenerateResult> {
-            if options.cold_start {
+            if force_fresh_prefill {
                 self.prepare_native_semantic_owner(target, identity)?;
             }
             {
@@ -316,7 +339,7 @@ impl Engine {
                     .map(crate::native_decode::accept_eager_workspace_preparation)?;
             }
             let mut quantum = authority.begin_quantum()?;
-            let prepared = if options.cold_start {
+            let prepared = if force_fresh_prefill {
                 let native = self
                     .native_session
                     .as_mut()
@@ -439,6 +462,38 @@ impl Engine {
                 state.last_access = stamp;
                 self.native_active_session = Some(id);
                 self.last_speculative_stats = speculative_stats;
+                if let Some(p) = &plan
+                    && let Ok(mut pool) = self.proposer_pool.lock()
+                {
+                    let strategy = match p.kind {
+                        NativeSpeculationKind::Qwen4Mtp => "mtp",
+                        NativeSpeculationKind::NgramSimple(_) => "ngram-simple",
+                        NativeSpeculationKind::PromptLookup { .. } => "prompt-lookup",
+                        NativeSpeculationKind::NgramMap(cfg) => cfg.kind().as_str(),
+                        NativeSpeculationKind::NgramMod(_) => "ngram-mod",
+                        NativeSpeculationKind::Draft => "draft-simple",
+                        NativeSpeculationKind::Eagle => "eagle3",
+                        NativeSpeculationKind::Mtp => "draft-mtp",
+                    };
+                    let steps_delta = speculative_stats
+                        .verification_steps
+                        .saturating_sub(prev_recorded_stats.verification_steps);
+                    let proposed_delta = speculative_stats
+                        .proposed_tokens
+                        .saturating_sub(prev_recorded_stats.proposed_tokens);
+                    let accepted_delta = speculative_stats
+                        .accepted_tokens
+                        .saturating_sub(prev_recorded_stats.accepted_tokens);
+                    pool.record_batch_delta(
+                        strategy,
+                        !recorded_stream_request,
+                        steps_delta,
+                        proposed_delta,
+                        accepted_delta,
+                    );
+                    recorded_stream_request = true;
+                    prev_recorded_stats = speculative_stats;
+                }
                 // The whole queue-admitted batch is durable. Per-frame/network
                 // cancellation cannot retroactively split its physical commit.
                 match prepared_delivery {

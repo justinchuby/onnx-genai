@@ -26,7 +26,7 @@ fn open(
     )
 }
 /// Output retains caller order until the group validator resolves canonical split order.
-pub(super) fn admit(
+pub(crate) fn admit(
     selection: &crate::GgufSourceSelection,
     mapping: &Arc<dyn ExternalMappingAdmission>,
     policy: &super::GgufImportPolicy,
