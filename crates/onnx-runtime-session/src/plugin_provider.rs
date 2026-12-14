@@ -34,6 +34,7 @@ pub struct PluginExecutionProvider {
     cpu: Arc<dyn ExecutionProvider>,
     identity: Arc<PluginIdentity>,
     function_matcher: std::sync::OnceLock<Option<PluginFunctionMatcher>>,
+    fusion_min_net_score: i64,
 }
 
 struct PluginFunctionMatcher {
@@ -337,7 +338,16 @@ impl PluginExecutionProvider {
                 image: OnceLock::new(),
             }),
             function_matcher: std::sync::OnceLock::new(),
+            fusion_min_net_score: 0,
         })
+    }
+
+    /// Override the minimum estimated net fusion score required before a
+    /// plugin claim is accepted when CPU fallback is allowed (default `0`).
+    #[must_use]
+    pub fn with_fusion_min_net_score(mut self, min_net_score: i64) -> Self {
+        self.fusion_min_net_score = min_net_score;
+        self
     }
 
     /// Discover the optional shared allocator attached to this provider's
@@ -793,6 +803,7 @@ impl ExecutionProvider for PluginExecutionProvider {
             identity: self.identity.clone(),
             cpu: self.cpu.clone(),
             function_matcher: self.identity.function_matcher(),
+            min_net_score: self.fusion_min_net_score,
         }));
         if allow_cpu_fallback {
             passes.extend(self.cpu.custom_passes());
@@ -805,6 +816,7 @@ struct PluginFusionPass {
     cpu: Arc<dyn ExecutionProvider>,
     identity: Arc<PluginIdentity>,
     function_matcher: Option<PluginFunctionMatcher>,
+    min_net_score: i64,
 }
 
 #[derive(Clone, Debug)]
@@ -1086,7 +1098,7 @@ impl OptimizationPass for PluginFusionPass {
         let cost_model = PluginFusionCostModel {
             plugin_device: spec.device_type(),
         };
-        let min_net_score = onnx_genai_runtime_config::runtime_config().plugin_fusion_min_net_score;
+        let min_net_score = self.min_net_score;
         let mut groups = Vec::new();
         let mut accepted = Vec::new();
         let mut declined = Vec::new();
@@ -1108,7 +1120,7 @@ impl OptimizationPass for PluginFusionPass {
                 declined.push(ClaimDecisionAudit {
                     estimate: estimate.clone(),
                     reason: format!(
-                        "estimated net score {} is below ONNX_GENAI_PLUGIN_FUSION_MIN_NET_SCORE={}",
+                        "estimated net score {} is below configured plugin fusion min_net_score={}",
                         estimate.net_score, min_net_score
                     ),
                 });

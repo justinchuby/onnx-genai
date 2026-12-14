@@ -1906,6 +1906,11 @@ fn load_native_component(
                         plugin.clone(),
                         Arc::clone(&cpu),
                     )
+                    .map(|ep| {
+                        ep.with_fusion_min_net_score(
+                            onnx_genai_runtime_config::runtime_config().plugin_fusion_min_net_score,
+                        )
+                    })
                     .with_context(|| {
                         format!("initialize the trusted Device plugin for component '{component}'")
                     })?;
@@ -1969,6 +1974,7 @@ fn load_native_component(
                 .execution_provider(provider);
         }
     }
+    builder = builder.runtime_policy(crate::native_decode_device::session_runtime_policy());
     let mut session = builder.build().with_context(|| {
         format!(
             "Native workflow component '{component}' failed to build its admitted graph; inspect the causal graph/input/source error and select an execution provider supporting its declared operators"

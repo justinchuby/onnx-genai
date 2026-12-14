@@ -880,14 +880,13 @@ fn build_quantized_draft_lm_head(
             "int4 draft LM-head projection on CUDA requires the `native-cuda` feature"
         ),
     };
-    let session = onnx_runtime_session::InferenceSession::from_graph_with_provider(
-        projection_graph,
-        store,
-        Path::new("."),
-        provider,
-        Some(cpu),
-    )
-    .context("build int4 draft LM-head projection session")?;
+    let session = onnx_runtime_session::InferenceSession::builder()
+        .model_graph(projection_graph, store)
+        .execution_provider(provider)
+        .cpu_fallback_provider(cpu)
+        .runtime_policy(crate::native_decode_device::session_runtime_policy())
+        .build()
+        .context("build int4 draft LM-head projection session")?;
     Ok((
         QuantizedDraftLmHead {
             session: Arc::new(std::sync::Mutex::new(session)),

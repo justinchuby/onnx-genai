@@ -475,9 +475,16 @@ fn assemble(samples: Vec<f64>, snapshots: Vec<Snapshot>, args: &Args) -> ArmResu
 fn run_native_arm(args: &Args, label: &str) -> Result<ArmResult> {
     let mut phases = PhaseCensus::new(args.census_phases);
     phases.mark("process-start");
+    let runtime_config = onnx_genai_runtime_config::runtime_config();
+    let runtime_policy = onnx_runtime_session::SessionRuntimePolicy::default()
+        .with_require_cuda(runtime_config.require_cuda)
+        .with_log_growing_symbols(runtime_config.log_growing_symbols);
     let mut sessions = (0..args.sessions.max(1))
         .map(|_| {
-            InferenceSession::load(&args.model)
+            InferenceSession::builder()
+                .model(&args.model)
+                .runtime_policy(runtime_policy)
+                .build()
                 .with_context(|| format!("load native session from {}", args.model.display()))
         })
         .collect::<Result<Vec<_>>>()?;

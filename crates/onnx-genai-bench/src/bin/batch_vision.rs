@@ -91,7 +91,15 @@ fn main() -> Result<()> {
     let ort_session = Session::new(&ort_env, model_path, ort_opts)?;
 
     eprintln!("loading native session...");
-    let mut native_session = InferenceSession::load(model_path)?;
+    let runtime_config = onnx_genai_runtime_config::runtime_config();
+    let mut native_session = InferenceSession::builder()
+        .model(model_path)
+        .runtime_policy(
+            onnx_runtime_session::SessionRuntimePolicy::default()
+                .with_require_cuda(runtime_config.require_cuda)
+                .with_log_growing_symbols(runtime_config.log_growing_symbols),
+        )
+        .build()?;
 
     // Determine input spec from model
     let input_info = &ort_session.inputs()[0];

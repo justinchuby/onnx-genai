@@ -144,6 +144,7 @@ pub(crate) fn hybrid_expert_execution_provider(
         cpu.as_ref(), library, Some(NativePluginHostResources::Arenas(*host_arenas)),
     )?
         .context("hybrid expert placement requires actual plugin Host arenas and original mapped-source funding")?;
+    let min_net_score = onnx_genai_runtime_config::runtime_config().plugin_fusion_min_net_score;
     let target = onnx_runtime_session::PluginExecutionProvider::new(
         onnx_runtime_session::plugin_interop::NativePluginSpec::host(
             library.clone(),
@@ -154,7 +155,9 @@ pub(crate) fn hybrid_expert_execution_provider(
             onnx_runtime_session::plugin_interop::HostPluginPlacement::Exclusive,
         )?,
         cpu.clone(),
-    ).with_context(|| format!("initialize strict hybrid expert target {provider_name:?} on {device_label:?} from '{}'", library.display()))?;
+    )
+    .map(|ep| ep.with_fusion_min_net_score(min_net_score))
+    .with_context(|| format!("initialize strict hybrid expert target {provider_name:?} on {device_label:?} from '{}'", library.display()))?;
     let provider = cpu
         .fork_with_all_expert_body_provider(
             std::sync::Arc::new(target),
@@ -173,7 +176,9 @@ pub(crate) fn hybrid_expert_execution_provider(
                     onnx_runtime_session::plugin_interop::HostPluginPlacement::AllowCpuFallback,
                 )?,
                 provider,
-            ).with_context(|| format!(
+            )
+            .map(|ep| ep.with_fusion_min_net_score(min_net_score))
+            .with_context(|| format!(
                 "initialize graph offload for hybrid target {provider_name:?} on {device_label:?} from '{}'",
                 library.display()
             ))?,
@@ -209,6 +214,15 @@ pub(crate) fn validate_hybrid_expert_configuration(
     Ok(())
 }
 
+/// Build the explicit `onnx-runtime-session` runtime policy from `RuntimeConfig`.
+#[cfg(feature = "native-backend")]
+pub(crate) fn session_runtime_policy() -> onnx_runtime_session::SessionRuntimePolicy {
+    let config = onnx_genai_runtime_config::runtime_config();
+    onnx_runtime_session::SessionRuntimePolicy::default()
+        .with_require_cuda(config.require_cuda)
+        .with_log_growing_symbols(config.log_growing_symbols)
+}
+
 /// Construct the Session bridge with the same placement policy for decoder
 /// and workflow components.
 #[cfg(feature = "native-backend")]
@@ -221,6 +235,7 @@ pub(crate) fn plugin_execution_provider(
     session_options: onnx_runtime_ep_api::abi::PluginSessionOptions,
 ) -> onnx_runtime_ep_api::Result<onnx_runtime_session::PluginExecutionProvider> {
     use onnx_runtime_session::plugin_interop::HostPluginPlacement;
+    let min_net_score = onnx_genai_runtime_config::runtime_config().plugin_fusion_min_net_score;
     onnx_runtime_session::PluginExecutionProvider::new(
         onnx_runtime_session::plugin_interop::NativePluginSpec::host(
             library,
@@ -236,6 +251,7 @@ pub(crate) fn plugin_execution_provider(
         )?,
         cpu,
     )
+    .map(|ep| ep.with_fusion_min_net_score(min_net_score))
 }
 
 #[cfg(feature = "native-backend")]

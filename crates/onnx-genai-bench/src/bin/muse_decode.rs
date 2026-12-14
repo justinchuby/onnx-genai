@@ -18,7 +18,9 @@ use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, bail};
 use onnx_runtime_ir::DataType;
-use onnx_runtime_session::{DevicePreference, InferenceSession, SessionBuilder, Tensor};
+use onnx_runtime_session::{
+    DevicePreference, InferenceSession, SessionBuilder, SessionRuntimePolicy, Tensor,
+};
 use tokenizers::Tokenizer;
 
 struct Args {
@@ -341,14 +343,20 @@ fn main() -> Result<()> {
         args.device
     );
     let load_start = Instant::now();
+    let runtime_config = onnx_genai_runtime_config::runtime_config();
+    let runtime_policy = SessionRuntimePolicy::default()
+        .with_require_cuda(runtime_config.require_cuda)
+        .with_log_growing_symbols(runtime_config.log_growing_symbols);
     let mut embedding = SessionBuilder::new()
         .model(model_dir.join("embedding/model.onnx"))
         .device(device.clone())
+        .runtime_policy(runtime_policy)
         .build()
         .context("load embedding on CUDA")?;
     let mut decoder = SessionBuilder::new()
         .model(model_dir.join("decoder/model.onnx"))
         .device(device.clone())
+        .runtime_policy(runtime_policy)
         .build()
         .context("load decoder on CUDA")?;
     println!(

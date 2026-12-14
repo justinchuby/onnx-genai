@@ -995,8 +995,18 @@ pub(super) fn plan_residency_with(
 #[derive(Clone, Copy)]
 struct BuildPlacement {
     require_cuda: bool,
+    log_growing_symbols: bool,
     hetero_enabled: bool,
     ordered_probe: bool,
+}
+
+impl BuildPlacement {
+    fn runtime_policy(self) -> crate::SessionRuntimePolicy {
+        crate::SessionRuntimePolicy {
+            require_cuda: self.require_cuda,
+            log_growing_symbols: self.log_growing_symbols,
+        }
+    }
 }
 
 /// Every initialized buffer is sealed before upload can fail. Graph/weight
@@ -1160,6 +1170,10 @@ impl Executor {
         self.load_limits
     }
 
+    pub(crate) fn runtime_policy(&self) -> crate::SessionRuntimePolicy {
+        self.runtime_policy
+    }
+
     pub(crate) fn execution_resources(
         &self,
     ) -> Option<&Arc<onnx_runtime_ep_api::resources::ExecutionResources>> {
@@ -1194,6 +1208,7 @@ impl Executor {
     }
 
     /// Compile a graph + weights into a runnable executor on the CPU EP.
+    #[cfg(test)]
     pub(crate) fn build(
         graph: Graph,
         weights: Arc<WeightStore>,
@@ -1208,7 +1223,7 @@ impl Executor {
             graph,
             weights,
             ep,
-            onnx_genai_runtime_config::runtime_config().require_cuda,
+            false,
             hetero_placement_env_enabled(),
             fallback_ep,
             execution_resources.clone(),
@@ -1224,13 +1239,14 @@ impl Executor {
         execution_resources: Option<
             std::sync::Arc<onnx_runtime_ep_api::resources::ExecutionResources>,
         >,
+        runtime_policy: crate::SessionRuntimePolicy,
         limits: &onnx_runtime_loader::OnnxLoadLimits,
     ) -> Result<Self> {
-        Self::build_ordered_with_mode(
+        Self::build_ordered_with_policy(
             graph,
             weights,
             providers,
-            onnx_genai_runtime_config::runtime_config().require_cuda,
+            runtime_policy,
             hetero_placement_env_enabled(),
             fallback_ep,
             execution_resources.clone(),
@@ -1242,8 +1258,9 @@ impl Executor {
         clippy::too_many_arguments,
         reason = "Cold construction carries immutable load limits independently of execution resources."
     )]
+    #[cfg(test)]
     pub(crate) fn build_ordered_with_mode(
-        mut graph: Graph,
+        graph: Graph,
         weights: Arc<WeightStore>,
         providers: crate::ExecutionProviderOrder,
         require_cuda: bool,
@@ -1254,16 +1271,46 @@ impl Executor {
         >,
         limits: &onnx_runtime_loader::OnnxLoadLimits,
     ) -> Result<Self> {
+        Self::build_ordered_with_policy(
+            graph,
+            weights,
+            providers,
+            crate::SessionRuntimePolicy::default().with_require_cuda(require_cuda),
+            hetero_enabled,
+            fallback_ep,
+            execution_resources,
+            limits,
+        )
+    }
+
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "Cold construction carries immutable load limits independently of execution resources."
+    )]
+    fn build_ordered_with_policy(
+        mut graph: Graph,
+        weights: Arc<WeightStore>,
+        providers: crate::ExecutionProviderOrder,
+        runtime_policy: crate::SessionRuntimePolicy,
+        hetero_enabled: bool,
+        fallback_ep: Option<Arc<dyn ExecutionProvider>>,
+        execution_resources: Option<
+            std::sync::Arc<onnx_runtime_ep_api::resources::ExecutionResources>,
+        >,
+        limits: &onnx_runtime_loader::OnnxLoadLimits,
+    ) -> Result<Self> {
         use crate::hetero::{PlacementDecision, ProviderPlacement};
         use onnx_runtime_ep_api::EpId;
 
+        let require_cuda = runtime_policy.require_cuda;
+        let log_growing_symbols = runtime_policy.log_growing_symbols;
         let crate::ExecutionProviderOrder {
             primary,
             additional,
         } = providers;
         if !additional.is_empty() && require_cuda && primary.device_type() != DeviceType::Cuda {
             return Err(SessionError::ExecutionProviderUnavailable(format!(
-                "ONNX_GENAI_REQUIRE_CUDA=1 requires a CUDA primary in the ordered provider list; '{}' is bound to {:?}. Configure CUDA first or unset ONNX_GENAI_REQUIRE_CUDA",
+                "SessionRuntimePolicy::require_cuda requires a CUDA primary in the ordered provider list; '{}' is bound to {:?}. Configure CUDA first or disable require_cuda",
                 primary.name(),
                 primary.device_id(),
             )));
@@ -1275,15 +1322,22 @@ impl Executor {
             )));
         }
         if additional.is_empty() || require_cuda {
-            return Self::build_with_mode(
+            return Self::build_with_mode_and_state(
                 graph,
                 weights,
                 primary,
-                require_cuda,
-                hetero_enabled,
-                fallback_ep,
-                execution_resources.clone(),
-                limits,
+                BuildEnvironment {
+                    load_limits: *limits,
+                    placement_mode: BuildPlacement {
+                        require_cuda,
+                        log_growing_symbols,
+                        hetero_enabled,
+                        ordered_probe: false,
+                    },
+                    fallback_ep,
+                    node_state_scope: None,
+                    execution_resources,
+                },
             );
         }
         // Compiled EPContext artifacts are restored specifically on the primary
@@ -1292,15 +1346,22 @@ impl Executor {
             .next()
             .is_some()
         {
-            return Self::build_with_mode(
+            return Self::build_with_mode_and_state(
                 graph,
                 weights,
                 primary,
-                false,
-                false,
-                fallback_ep,
-                execution_resources.clone(),
-                limits,
+                BuildEnvironment {
+                    load_limits: *limits,
+                    placement_mode: BuildPlacement {
+                        require_cuda: false,
+                        log_growing_symbols,
+                        hetero_enabled: false,
+                        ordered_probe: false,
+                    },
+                    fallback_ep,
+                    node_state_scope: None,
+                    execution_resources,
+                },
             );
         }
         if let Some(fallback) = &fallback_ep {
@@ -1315,6 +1376,7 @@ impl Executor {
                 Arc::clone(ep),
                 BuildPlacement {
                     require_cuda: false,
+                    log_growing_symbols,
                     hetero_enabled: false,
                     ordered_probe: true,
                 },
@@ -1341,15 +1403,22 @@ impl Executor {
             Err(error) => return Err(error),
         };
         if split_eligible && needs_cuda_host_strings(&graph, primary.as_ref()) {
-            return Self::build_with_mode(
+            return Self::build_with_mode_and_state(
                 graph,
                 weights,
                 primary,
-                false,
-                hetero_enabled,
-                fallback_ep,
-                execution_resources.clone(),
-                limits,
+                BuildEnvironment {
+                    load_limits: *limits,
+                    placement_mode: BuildPlacement {
+                        require_cuda: false,
+                        log_growing_symbols,
+                        hetero_enabled,
+                        ordered_probe: false,
+                    },
+                    fallback_ep,
+                    node_state_scope: None,
+                    execution_resources,
+                },
             );
         }
         if split_eligible && hetero_enabled {
@@ -1379,6 +1448,7 @@ impl Executor {
                             &slots,
                             &cpu,
                             execution_resources.clone(),
+                            log_growing_symbols,
                             limits,
                         )
                         .map(Some)
@@ -1403,6 +1473,7 @@ impl Executor {
                 primary,
                 BuildPlacement {
                     require_cuda: false,
+                    log_growing_symbols,
                     hetero_enabled: false,
                     ordered_probe: false,
                 },
@@ -1412,15 +1483,22 @@ impl Executor {
                 limits,
             )
         } else if let Some(cpu) = fallback_ep {
-            Self::build_with_mode(
+            Self::build_with_mode_and_state(
                 graph,
                 weights,
                 cpu,
-                false,
-                false,
-                None,
-                execution_resources.clone(),
-                limits,
+                BuildEnvironment {
+                    load_limits: *limits,
+                    placement_mode: BuildPlacement {
+                        require_cuda: false,
+                        log_growing_symbols,
+                        hetero_enabled: false,
+                        ordered_probe: false,
+                    },
+                    fallback_ep: None,
+                    node_state_scope: None,
+                    execution_resources,
+                },
             )
         } else {
             Err(primary_decline.ok_or_else(|| {
@@ -1497,6 +1575,7 @@ impl Executor {
                 load_limits: *limits,
                 placement_mode: BuildPlacement {
                     require_cuda: false,
+                    log_growing_symbols: false,
                     hetero_enabled: true,
                     ordered_probe: false,
                 },
@@ -1506,6 +1585,39 @@ impl Executor {
             },
         )?;
         Ok((exec, parent_scope.ensure_inventory()))
+    }
+
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "Cold construction carries immutable load limits independently of execution resources."
+    )]
+    pub(crate) fn build_with_policy_and_mode(
+        graph: Graph,
+        weights: Arc<WeightStore>,
+        ep: Arc<dyn ExecutionProvider>,
+        runtime_policy: crate::SessionRuntimePolicy,
+        hetero_enabled: bool,
+        fallback_ep: Option<Arc<dyn ExecutionProvider>>,
+        execution_resources: Option<Arc<onnx_runtime_ep_api::resources::ExecutionResources>>,
+        limits: &onnx_runtime_loader::OnnxLoadLimits,
+    ) -> Result<Self> {
+        Self::build_with_mode_and_state(
+            graph,
+            weights,
+            ep,
+            BuildEnvironment {
+                load_limits: *limits,
+                placement_mode: BuildPlacement {
+                    require_cuda: runtime_policy.require_cuda,
+                    log_growing_symbols: runtime_policy.log_growing_symbols,
+                    hetero_enabled,
+                    ordered_probe: false,
+                },
+                fallback_ep,
+                node_state_scope: None,
+                execution_resources,
+            },
+        )
     }
 
     #[allow(
@@ -1522,24 +1634,22 @@ impl Executor {
         execution_resources: Option<Arc<onnx_runtime_ep_api::resources::ExecutionResources>>,
         limits: &onnx_runtime_loader::OnnxLoadLimits,
     ) -> Result<Self> {
-        Self::build_with_mode_and_state(
+        Self::build_with_policy_and_mode(
             graph,
             weights,
             ep,
-            BuildEnvironment {
-                load_limits: *limits,
-                placement_mode: BuildPlacement {
-                    require_cuda,
-                    hetero_enabled,
-                    ordered_probe: false,
-                },
-                fallback_ep,
-                node_state_scope: None,
-                execution_resources,
-            },
+            crate::SessionRuntimePolicy::default().with_require_cuda(require_cuda),
+            hetero_enabled,
+            fallback_ep,
+            execution_resources,
+            limits,
         )
     }
 
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "Cold child compilation inherits immutable load limits, runtime policy, and explicit logical ownership."
+    )]
     pub(super) fn build_with_node_state_scope(
         graph: Graph,
         weights: Arc<WeightStore>,
@@ -1547,6 +1657,7 @@ impl Executor {
         fallback_ep: Option<Arc<dyn ExecutionProvider>>,
         state: Arc<NodeStateScope>,
         execution_resources: Option<Arc<onnx_runtime_ep_api::resources::ExecutionResources>>,
+        runtime_policy: crate::SessionRuntimePolicy,
         limits: &onnx_runtime_loader::OnnxLoadLimits,
     ) -> Result<Self> {
         Self::build_with_mode_and_state(
@@ -1556,7 +1667,8 @@ impl Executor {
             BuildEnvironment {
                 load_limits: *limits,
                 placement_mode: BuildPlacement {
-                    require_cuda: onnx_genai_runtime_config::runtime_config().require_cuda,
+                    require_cuda: runtime_policy.require_cuda,
+                    log_growing_symbols: runtime_policy.log_growing_symbols,
                     hetero_enabled: hetero_placement_env_enabled(),
                     ordered_probe: false,
                 },
@@ -1582,6 +1694,7 @@ impl Executor {
         } = environment;
         let BuildPlacement {
             require_cuda,
+            log_growing_symbols,
             hetero_enabled,
             ..
         } = placement_mode;
@@ -1618,6 +1731,7 @@ impl Executor {
                     &providers,
                     &cpu,
                     execution_resources.clone(),
+                    log_growing_symbols,
                     &load_limits,
                 )?;
                 if let Some(scope) = &node_state_scope {
@@ -1633,6 +1747,7 @@ impl Executor {
             ep,
             BuildPlacement {
                 require_cuda,
+                log_growing_symbols,
                 hetero_enabled,
                 ordered_probe: false,
             },
@@ -1694,6 +1809,10 @@ impl Executor {
         }
     }
 
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "Mixed coordinator carries explicit logging policy alongside immutable load limits."
+    )]
     fn build_mixed(
         plan: crate::hetero::HeterogeneousPlan,
         graph: &Graph,
@@ -1703,26 +1822,28 @@ impl Executor {
         execution_resources: Option<
             std::sync::Arc<onnx_runtime_ep_api::resources::ExecutionResources>,
         >,
+        log_growing_symbols: bool,
         limits: &onnx_runtime_loader::OnnxLoadLimits,
     ) -> Result<Self> {
         if graph.overridable_initializer_inputs().next().is_some() {
             return Err(SessionError::UnsupportedModel { reason: "heterogeneous execution does not support overridable initializer inputs; select a single provider declaring mutable parameter-default support or export immutable initializers".into() });
         }
         let planned_graph = plan.legalized_graph.as_deref().unwrap_or(graph).clone();
-        let heterogeneous = crate::hetero::HeterogeneousExecutor::build(
+        let heterogeneous = crate::hetero::HeterogeneousExecutor::build_with_logging(
             plan,
             graph,
             weights,
             providers,
             execution_resources.clone(),
+            log_growing_symbols,
             limits,
         )?;
         // No whole-model CPU kernels, weights or activations in the coordinator.
-        let mut coordinator = Self::build_with_mode(
+        let mut coordinator = Self::build_with_policy_and_mode(
             Graph::new(),
             Arc::clone(weights),
             Arc::clone(cpu),
-            false,
+            crate::SessionRuntimePolicy::default().with_log_growing_symbols(log_growing_symbols),
             false,
             None,
             execution_resources.clone(),
@@ -1917,7 +2038,11 @@ impl Executor {
         let workspace_inventory =
             super::bindings::collect_workspace_inventory(ep.as_ref(), &graph, &plan)?;
         let plan_len = plan.len();
-        let capture_growing_symbols = compute_capture_disqualifying_symbols(&graph);
+        let runtime_policy = placement_mode.runtime_policy();
+        let capture_growing_symbols = compute_capture_disqualifying_symbols_with_logging(
+            &graph,
+            runtime_policy.log_growing_symbols,
+        );
         let classifier = ShapeEvolutionClassifier::new(&graph, &HashSet::new());
         let kernel_shape_facts = plan
             .iter()
@@ -1936,6 +2061,7 @@ impl Executor {
         let (buffers, artifact_transaction) = pending_buffers.into_parts();
         let mut exec = Self {
             load_limits,
+            runtime_policy,
             temporary_host_arena: None,
             execution_resources,
             instance_id,
@@ -2201,10 +2327,12 @@ impl Executor {
             self.fallback_ep.as_deref(),
         )?;
         let header = policy.reserve()?;
-        let sibling = Self::build(
+        let sibling = Self::build_with_policy_and_mode(
             graph,
             Arc::clone(&self.weights),
             Arc::clone(&self.ep),
+            self.runtime_policy,
+            hetero_placement_env_enabled(),
             self.fallback_ep.clone(),
             self.execution_resources.clone(),
             &self.load_limits,
@@ -2249,10 +2377,12 @@ impl Executor {
             self.fallback_ep.as_deref(),
         )?;
         let header = policy.reserve()?;
-        let mut sibling = Self::build(
+        let mut sibling = Self::build_with_policy_and_mode(
             graph,
             Arc::clone(&self.weights),
             Arc::clone(&self.ep),
+            self.runtime_policy,
+            hetero_placement_env_enabled(),
             self.fallback_ep.clone(),
             self.execution_resources.clone(),
             &self.load_limits,
@@ -2315,6 +2445,7 @@ impl Executor {
         artifact_transaction: &mut ExecutorArtifactBuildTransaction,
         BuildPlacement {
             require_cuda,
+            log_growing_symbols: _,
             hetero_enabled,
             ordered_probe,
         }: BuildPlacement,
@@ -2409,7 +2540,7 @@ impl Executor {
             report.assigned_node_count = collect_executable_ops(graph, &mut assigned_ops);
             report.assigned_ops = assigned_ops.into_iter().collect();
             eprintln!(
-                "[onnx-genai-warning] {report}. Set ONNX_GENAI_REQUIRE_CUDA=1 to reject this fallback"
+                "[onnx-genai-warning] {report}. Enable SessionRuntimePolicy::require_cuda to reject this fallback"
             );
         }
         if let Some(span) = placement_span.as_mut() {
