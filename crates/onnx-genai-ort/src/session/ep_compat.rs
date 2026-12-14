@@ -309,7 +309,7 @@ pub fn resolve_execution_provider(selection: &EpSelection) -> ResolvedEp {
                 selection: selection.clone(),
                 caps,
                 strategy,
-                graph_capture_env: runtime_config().cuda_graph,
+                graph_capture_env: runtime_config().cuda_graph.unwrap_or(false),
                 transitional_webgpu: false,
             }
         }

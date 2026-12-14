@@ -1,6 +1,7 @@
 use std::path::PathBuf;
 
 /// Errors produced while loading an ONNX model.
+#[non_exhaustive]
 #[derive(Debug, thiserror::Error)]
 pub enum LoaderError {
     #[error(

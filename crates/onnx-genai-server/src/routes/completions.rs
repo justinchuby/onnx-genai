@@ -3984,6 +3984,7 @@ fn finish_reason_label(reason: &FinishReason) -> &'static str {
         | FinishReason::PredictionTimeLimit => "length",
         FinishReason::EosToken | FinishReason::StopSequence { .. } => "stop",
         FinishReason::ToolCalls => "tool_calls",
+        _ => "stop",
     }
 }
 

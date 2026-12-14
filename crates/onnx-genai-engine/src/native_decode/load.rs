@@ -1493,8 +1493,8 @@ impl NativeDecodeSession {
             let weight_offload_stable_va = cuda_options.weight_offload_stable_va;
             let graph_capture = resolve_graph_capture_decision(
                 cuda_options.graph_capture,
-                runtime_config.cuda_graph_explicit,
-                runtime_config.cuda_graph,
+                runtime_config.cuda_graph.is_some(),
+                runtime_config.cuda_graph.unwrap_or(false),
                 GraphCaptureStructuralSafety {
                     device_is_cuda: true,
                     kv_ownership,

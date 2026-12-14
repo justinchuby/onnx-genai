@@ -1054,6 +1054,7 @@ fn final_value(
         | FinishReason::PredictionTimeLimit => "limit",
         FinishReason::StopSequence { .. } => "word",
         FinishReason::EosToken | FinishReason::ToolCalls => "eos",
+        _ => "eos",
     };
     let mut value = json!({"content":text_before_stop(&result.text, stops),"tokens":if return_tokens && !streaming { result.token_ids.clone() } else {onnx_genai_engine::TokenIds::empty()},
         "stop":true,"index":index,"model":model,"tokens_predicted":result.token_ids.len(),
