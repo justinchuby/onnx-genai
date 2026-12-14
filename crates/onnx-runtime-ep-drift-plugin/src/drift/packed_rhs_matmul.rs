@@ -1,9 +1,36 @@
 //! Keep row-major FP16 operands packed through narrow broadcast MatMul.
 
+use std::sync::LazyLock;
+
 use onnx_runtime_ep_api::Result;
+use onnx_runtime_ir::pattern::{MatchSession, Pattern};
 use onnx_runtime_ir::{DataType, Graph, Node, NodeId, ValueId};
+use onnx_runtime_optimizer::recognition::{capture_node, capture_value};
 
 use super::builder::{Builder, Tensor, Value};
+use super::rewrite::{closed_options, compile_pattern, no_artifacts_or_overload};
+
+static PACKED_RHS_MATMUL: LazyLock<Pattern> = LazyLock::new(|| {
+    compile_pattern(
+        "(left, right, axes:slots[0:*]) => {
+            widened = Cast(right)
+            transposed = Transpose(widened)
+            expanded = Unsqueeze(transposed, ...axes)
+            out = MatMul(left, expanded)
+            return out
+        }",
+    )
+});
+
+static MASKED_SCORES: LazyLock<Pattern> = LazyLock::new(|| {
+    compile_pattern(
+        "(scores, scale, mask, fill) => {
+            divided = Div(scores, scale)
+            out = Where(mask, divided, fill)
+            return out
+        }",
+    )
+});
 
 pub(super) struct Match {
     pub(super) left: ValueId,
@@ -14,76 +41,70 @@ pub(super) struct Match {
 }
 
 impl Match {
-    pub(super) fn recognize(graph: &Graph, matmul: &Node) -> Option<Self> {
+    pub(super) fn recognize(
+        graph: &Graph,
+        session: &MatchSession<'_>,
+        matmul: &Node,
+    ) -> Option<Self> {
         if !plain(matmul, "MatMul") || !matmul.attributes.is_empty() {
             return None;
         }
-        let ([Some(left), Some(rhs)], [Some(output)]) =
-            (matmul.inputs.as_slice(), matmul.outputs.as_slice())
-        else {
+        let matched = session
+            .match_at(&PACKED_RHS_MATMUL, matmul.id, closed_options())
+            .ok()??;
+        if !no_artifacts_or_overload(graph, &matched) {
             return None;
-        };
+        }
+        let left = capture_value(&matched, "left").ok()?;
+        let right = capture_value(&matched, "right").ok()?;
+        let widened = capture_value(&matched, "widened").ok()?;
+        let transposed = capture_value(&matched, "transposed").ok()?;
+        let rhs = capture_value(&matched, "expanded").ok()?;
+        let output = capture_value(&matched, "out").ok()?;
+        let cast = graph.node(capture_node(&matched, "widened").ok()?);
+        let transpose = graph.node(capture_node(&matched, "transposed").ok()?);
+        let expand = graph.node(capture_node(&matched, "expanded").ok()?);
+
         let shape = |id| super::graph::logical_shape(graph, id).ok();
-        let [1, queries, heads, depth] = *shape(*left)?.as_slice() else {
+        let [1, queries, heads, depth] = *shape(left)?.as_slice() else {
             return None;
         };
-        let [1, 1, rhs_depth, keys] = *shape(*rhs)?.as_slice() else {
+        let [1, 1, rhs_depth, keys] = *shape(rhs)?.as_slice() else {
             return None;
         };
-        if !(1..=16384).contains(&queries)
-            || heads == 0
-            || keys == 0
-            || depth == 0
-            || !depth.is_multiple_of(8)
-            || rhs_depth != depth
-            || shape(*output)?.as_slice() != [1, queries, heads, keys]
-            || [left, rhs, output]
-                .into_iter()
-                .any(|&id| graph.value(id).dtype != DataType::Float32)
-        {
-            return None;
-        }
-        let expand = private_producer(graph, *rhs, matmul.id, 1, "Unsqueeze")?;
-        let [Some(transposed), ..] = expand.inputs.as_slice() else {
-            return None;
-        };
-        if shape(*transposed)?.as_slice() != [1, depth, keys] {
-            return None;
-        }
-        // Moving a singleton across another singleton preserves the wire order.
-        let transpose = private_producer(graph, *transposed, expand.id, 0, "Transpose")?;
-        if transpose.attributes.len() != 1
-            || transpose.attr("perm").and_then(|attr| attr.as_ints()) != Some(&[0, 2, 1])
-        {
-            return None;
-        }
-        let [Some(widened)] = transpose.inputs.as_slice() else {
-            return None;
-        };
-        let cast = private_producer(graph, *widened, transpose.id, 0, "Cast")?;
-        let [Some(right)] = cast.inputs.as_slice() else {
-            return None;
-        };
-        let right_dtype = graph.value(*right).dtype;
+        let right_dtype = graph.value(right).dtype;
         let align = match right_dtype {
             DataType::Float16 => 8,
             DataType::Float8E4M3FN => 16,
             _ => return None,
         };
-        if crate::cast::cast_target(cast, graph.effective_opset(cast)?) != Some(DataType::Float32)
+        if !(1..=16384).contains(&queries)
+            || heads == 0
+            || keys == 0
+            || depth == 0
             || !depth.is_multiple_of(align)
-            || shape(*right)?.as_slice() != [1, keys, depth]
-            || shape(*widened)?.as_slice() != [1, keys, depth]
+            || rhs_depth != depth
+            || shape(output)?.as_slice() != [1, queries, heads, keys]
+            || shape(transposed)?.as_slice() != [1, depth, keys]
+            || shape(right)?.as_slice() != [1, keys, depth]
+            || shape(widened)?.as_slice() != [1, keys, depth]
+            || [left, rhs, output]
+                .into_iter()
+                .any(|id| graph.value(id).dtype != DataType::Float32)
+            || transpose.attributes.len() != 1
+            || transpose.attr("perm").and_then(|attr| attr.as_ints()) != Some(&[0, 2, 1])
+            || crate::cast::cast_target(cast, graph.effective_opset(cast)?)
+                != Some(DataType::Float32)
         {
             return None;
         }
 
         Some(Self {
-            left: *left,
-            right: *right,
+            left,
+            right,
             right_dtype,
             views: [cast.id, transpose.id, expand.id],
-            relu: private_relu(graph, *output),
+            relu: private_relu(graph, output),
         })
     }
 }
@@ -194,38 +215,43 @@ fn immutable_f32(graph: &Graph, id: ValueId) -> Option<f32> {
 
 // An invalid candidate's score is private to this Select, so its dot
 // products can be omitted entirely. Keep the original BOOL producer.
-pub(super) fn masked_scores(graph: &Graph, input: ValueId) -> Option<MaskedScores> {
+pub(super) fn masked_scores(
+    graph: &Graph,
+    session: &MatchSession<'_>,
+    input: ValueId,
+) -> Option<MaskedScores> {
     let div = sole_user(graph, input, 0)?;
-    let ([Some(_), Some(scale)], [Some(scores)]) = (div.inputs.as_slice(), div.outputs.as_slice())
-    else {
+    let [Some(divided)] = div.outputs.as_slice() else {
         return None;
     };
-    if !plain(div, "Div") || !div.attributes.is_empty() || graph.effective_opset(div)? < 7 {
-        return None;
-    }
-    let scale = immutable_f32(graph, *scale)?;
-    if !(scale.is_finite() && scale > 0.) {
-        return None;
-    }
-    let select = sole_user(graph, *scores, 1)?;
-    let ([Some(mask), Some(_), Some(fill)], [Some(output)]) =
-        (select.inputs.as_slice(), select.outputs.as_slice())
-    else {
-        return None;
-    };
-    if !plain(select, "Where")
+    let select = sole_user(graph, *divided, 1)?;
+    let matched = session
+        .match_at(&MASKED_SCORES, select.id, closed_options())
+        .ok()??;
+    if !no_artifacts_or_overload(graph, &matched)
+        || capture_value(&matched, "scores").ok()? != input
+        || !div.attributes.is_empty()
         || !select.attributes.is_empty()
+        || graph.effective_opset(div)? < 7
         || graph.effective_opset(select)? < 9
-        || immutable_f32(graph, *fill)? != f32::NEG_INFINITY
-        || graph.value(*mask).dtype != DataType::Bool
-        || [scores, output]
+    {
+        return None;
+    }
+    let scale = immutable_f32(graph, capture_value(&matched, "scale").ok()?)?;
+    let fill = immutable_f32(graph, capture_value(&matched, "fill").ok()?)?;
+    let mask = capture_value(&matched, "mask").ok()?;
+    let output = capture_value(&matched, "out").ok()?;
+    if !(scale.is_finite() && scale > 0.)
+        || fill != f32::NEG_INFINITY
+        || graph.value(mask).dtype != DataType::Bool
+        || [*divided, output]
             .into_iter()
-            .any(|&id| graph.value(id).dtype != DataType::Float32)
+            .any(|id| graph.value(id).dtype != DataType::Float32)
     {
         return None;
     }
     let shape = super::graph::logical_shape(graph, input).ok()?;
-    if [*mask, *scores, *output]
+    if [mask, *divided, output]
         .into_iter()
         .any(|id| super::graph::logical_shape(graph, id).ok().as_ref() != Some(&shape))
     {
@@ -234,25 +260,10 @@ pub(super) fn masked_scores(graph: &Graph, input: ValueId) -> Option<MaskedScore
     Some(MaskedScores {
         divide: div.id,
         select: select.id,
-        mask: *mask,
-        output: *output,
+        mask,
+        output,
         scale,
     })
-}
-
-fn private_producer<'a>(
-    graph: &'a Graph,
-    output: ValueId,
-    consumer: NodeId,
-    slot: u32,
-    op: &str,
-) -> Option<&'a Node> {
-    let producer = graph.node(graph.value(output).producer?);
-    (plain(producer, op)
-        && producer.outputs.as_slice() == [Some(output)]
-        && !graph.outputs.contains(&output)
-        && graph.uses(output).as_slice() == [(consumer, slot)])
-    .then_some(producer)
 }
 
 pub(super) fn emit(
@@ -916,7 +927,8 @@ mod tests {
             vec![output],
         ));
 
-        let pattern = Match::recognize(&graph, graph.node(matmul)).unwrap();
+        let session = MatchSession::new(&graph).unwrap();
+        let pattern = Match::recognize(&graph, &session, graph.node(matmul)).unwrap();
         assert_eq!(pattern.left, q);
         assert_eq!(pattern.right, pool);
         assert_eq!(pattern.views, [NodeId(0), NodeId(1), NodeId(2)]);
@@ -928,15 +940,19 @@ mod tests {
             vec![Some(output)],
             vec![activated],
         ));
+        let session = MatchSession::new(&graph).unwrap();
         assert!(
-            Match::recognize(&graph, graph.node(matmul))
+            Match::recognize(&graph, &session, graph.node(matmul))
                 .unwrap()
                 .relu
                 .is_none()
         );
         graph.set_outputs(vec![activated]);
+        let session = MatchSession::new(&graph).unwrap();
         assert_eq!(
-            Match::recognize(&graph, graph.node(matmul)).unwrap().relu,
+            Match::recognize(&graph, &session, graph.node(matmul))
+                .unwrap()
+                .relu,
             Some((NodeId(4), activated))
         );
 
@@ -990,14 +1006,17 @@ mod tests {
             vec![Some(mask), Some(scaled), Some(fill)],
             vec![masked],
         ));
-        assert!(masked_scores(&graph, reduced).is_none());
+        let session = MatchSession::new(&graph).unwrap();
+        assert!(masked_scores(&graph, &session, reduced).is_none());
         graph.set_outputs(vec![masked]);
-        let match_mask = masked_scores(&graph, reduced).unwrap();
+        let session = MatchSession::new(&graph).unwrap();
+        let match_mask = masked_scores(&graph, &session, reduced).unwrap();
         assert_eq!(match_mask.output, masked);
         assert_eq!(match_mask.mask, mask);
         assert_eq!(match_mask.scale, 2.);
 
         graph.add_output(widened);
-        assert!(Match::recognize(&graph, graph.node(matmul)).is_none());
+        let session = MatchSession::new(&graph).unwrap();
+        assert!(Match::recognize(&graph, &session, graph.node(matmul)).is_none());
     }
 }

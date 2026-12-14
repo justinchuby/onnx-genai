@@ -1,18 +1,40 @@
 //! Lower the gated four-stream residual writeback without a broadcast product.
 
-use std::collections::HashMap;
+use std::collections::HashSet;
+use std::sync::LazyLock;
 
 use onnx_runtime_ir::graph_rewrite::{ClosedReplacement, OptimizationPass, PassContext};
-use onnx_runtime_ir::pattern::MatchSession;
+use onnx_runtime_ir::pattern::{Match, MatchSession, Pattern};
 use onnx_runtime_ir::{
-    Attribute, DataType, Graph, Node, NodeId, RUNTIME_DOMAIN, ValueId, WeightRef, as_static_shape,
+    Attribute, DataType, Graph, Node, RUNTIME_DOMAIN, ValueId, WeightRef, as_static_shape,
 };
+use onnx_runtime_optimizer::RecognitionRule;
+use onnx_runtime_optimizer::recognition::{capture_node, capture_value};
 
-use super::Result;
 use super::builder::{Builder, Tensor, Value};
 use super::graph::{constant_i64, logical_shape, tensor};
+use super::rewrite::{
+    apply_closed_replacements, closed_options, compile_pattern, compile_rule, drift_node,
+    is_drift_op, no_artifacts_or_overload, structural_options,
+};
+use super::{DRIFT_DOMAIN, Result};
 
-pub(super) const OP: &str = "DriftStreamWriteback";
+pub(super) const OP: &str = "StreamWriteback";
+
+static STREAM_WRITEBACK: LazyLock<RecognitionRule> = LazyLock::new(|| {
+    compile_rule(
+        "Drift stream writeback",
+        "(original, block, gates, block_axes, gate_axes, target_shape) => {
+            block_u = Unsqueeze(block, block_axes)
+            gate_u = Unsqueeze(gates, gate_axes)
+            product = Mul(block_u, gate_u) | Mul(gate_u, block_u)
+            reshaped = Reshape(product, target_shape)
+            out = Add(original, reshaped) | Add(reshaped, original)
+            return out
+        }",
+        "out",
+    )
+});
 
 pub(super) struct Fuse;
 
@@ -26,18 +48,19 @@ impl OptimizationPass for Fuse {
         graph: &Graph,
     ) -> onnx_runtime_ir::graph_rewrite::Result<Vec<ClosedReplacement>> {
         let session = MatchSession::new(graph)?;
-        Ok(graph
-            .nodes
-            .values()
-            .filter_map(|add| {
-                let proposal = recognize(graph, add)?;
-                let output = proposal.replacement.output_values().next()?;
-                session
-                    .first_escaping_use(&proposal.source_nodes, &[output])
-                    .is_none()
-                    .then_some(proposal)
-            })
-            .collect())
+        let mut claimed = HashSet::new();
+        let mut replacements = Vec::new();
+        for (_, matched) in STREAM_WRITEBACK.candidates(&session)? {
+            if matched.nodes().iter().any(|id| claimed.contains(id)) {
+                continue;
+            }
+            let Some(proposal) = recognize(graph, &session, &matched, &claimed) else {
+                continue;
+            };
+            claimed.extend(proposal.source_nodes.iter().copied());
+            replacements.push(proposal);
+        }
+        Ok(replacements)
     }
 
     fn run(
@@ -45,13 +68,8 @@ impl OptimizationPass for Fuse {
         graph: &mut Graph,
         _: &PassContext,
     ) -> onnx_runtime_ir::graph_rewrite::Result<()> {
-        let groups = self
-            .closed_replacements(graph)?
-            .into_iter()
-            .map(|replacement| (replacement.source_nodes, replacement.replacement))
-            .collect();
-        let outputs = graph.outputs.iter().copied().collect();
-        graph.replace_node_groups(groups, &outputs);
+        let replacements = self.closed_replacements(graph)?;
+        apply_closed_replacements(graph, replacements);
         Ok(())
     }
 }
@@ -73,17 +91,38 @@ fn shape(graph: &Graph, id: ValueId) -> Option<Vec<usize>> {
     as_static_shape(info.tensor_shape()?)
 }
 
-fn recognize(graph: &Graph, add: &Node) -> Option<ClosedReplacement> {
-    if !standard(graph, add, "Add", 7) {
+fn recognize(
+    graph: &Graph,
+    session: &MatchSession<'_>,
+    matched: &Match<'_>,
+    claimed: &HashSet<onnx_runtime_ir::NodeId>,
+) -> Option<ClosedReplacement> {
+    if !no_artifacts_or_overload(graph, matched) {
         return None;
     }
-    let ([Some(left), Some(right)], [Some(output)]) =
-        (add.inputs.as_slice(), add.outputs.as_slice())
-    else {
+    let add = graph.node(capture_node(matched, "out").ok()?);
+    let reshape = graph.node(capture_node(matched, "reshaped").ok()?);
+    let mul = graph.node(capture_node(matched, "product").ok()?);
+    let block_node = graph.node(capture_node(matched, "block_u").ok()?);
+    let gate_node = graph.node(capture_node(matched, "gate_u").ok()?);
+    if !standard(graph, add, "Add", 7)
+        || !standard(graph, reshape, "Reshape", 5)
+        || !standard(graph, mul, "Mul", 7)
+        || !standard(graph, block_node, "Unsqueeze", 13)
+        || !standard(graph, gate_node, "Unsqueeze", 13)
+    {
         return None;
-    };
-    let producer = |id| graph.value(id).producer.and_then(|id| graph.try_node(id));
-    let output_shape = shape(graph, *output)?;
+    }
+    let output = capture_value(matched, "out").ok()?;
+    let original = capture_value(matched, "original").ok()?;
+    let block = capture_value(matched, "block").ok()?;
+    let gates = capture_value(matched, "gates").ok()?;
+    let block_u = capture_value(matched, "block_u").ok()?;
+    let gate_u = capture_value(matched, "gate_u").ok()?;
+    let product = capture_value(matched, "product").ok()?;
+    let reshaped = capture_value(matched, "reshaped").ok()?;
+
+    let output_shape = shape(graph, output)?;
     let (&channels, prefix) = output_shape.split_last()?;
     if !(1..=3).contains(&prefix.len()) || channels == 0 || channels % 16 != 0 {
         return None;
@@ -95,89 +134,57 @@ fn recognize(graph: &Graph, add: &Node) -> Option<ClosedReplacement> {
     let block_shape: Vec<_> = prefix.iter().copied().chain([width]).collect();
     let gates_shape: Vec<_> = prefix.iter().copied().chain([4]).collect();
     let product_shape: Vec<_> = prefix.iter().copied().chain([4, width]).collect();
-    let expand = |value, suffix: &[usize], axis, expected: &[usize]| {
-        let node = producer(value)?;
-        let [Some(source), Some(_)] = node.inputs.as_slice() else {
-            return None;
-        };
-        if !standard(graph, node, "Unsqueeze", 13)
-            || node.outputs.as_slice() != [Some(value)]
-            || constant_i64(graph, node, 1).ok()?.as_slice() != [axis]
-            || shape(graph, *source)? != expected
-            || shape(graph, value)?.as_slice()
-                != prefix
-                    .iter()
-                    .copied()
-                    .chain(suffix.iter().copied())
-                    .collect::<Vec<_>>()
+    let block_u_shape: Vec<_> = prefix.iter().copied().chain([1, width]).collect();
+    let gate_u_shape: Vec<_> = prefix.iter().copied().chain([4, 1]).collect();
+
+    if constant_i64(graph, reshape, 1).ok()? != reshape_target
+        || constant_i64(graph, block_node, 1).ok()?.as_slice() != [-2]
+        || constant_i64(graph, gate_node, 1).ok()?.as_slice() != [-1]
+        || shape(graph, original)? != output_shape
+        || shape(graph, reshaped)? != output_shape
+        || shape(graph, product)? != product_shape
+        || shape(graph, block)? != block_shape
+        || shape(graph, block_u)? != block_u_shape
+        || shape(graph, gates)? != gates_shape
+        || shape(graph, gate_u)? != gate_u_shape
+    {
+        return None;
+    }
+
+    let original_first = add.inputs[0] == Some(original);
+    let block_first = mul.inputs[0] == Some(block_u);
+    let mut inputs = vec![Some(original), Some(block), Some(gates)];
+    let mut source_nodes = matched.nodes().to_vec();
+    if !graph.outputs.contains(&block)
+        && graph.uses(block).as_slice() == [(block_node.id, 0)]
+        && let Some(combine) = graph.value(block).producer.map(|id| graph.node(id))
+        && !claimed.contains(&combine.id)
+        && standard(graph, combine, "Add", 7)
+        && let [Some(lhs), Some(rhs)] = combine.inputs.as_slice()
+        && combine.outputs.as_slice() == [Some(block)]
+        && shape(graph, *lhs)? == block_shape
+        && shape(graph, *rhs)? == block_shape
+    {
+        source_nodes.push(combine.id);
+        if session
+            .first_escaping_use(&source_nodes, &[output])
+            .is_none()
         {
-            return None;
-        }
-        Some((node.id, *source))
-    };
-    for (original_first, original, reshaped) in [(true, *left, *right), (false, *right, *left)] {
-        let attempt = || {
-            let reshape = producer(reshaped)?;
-            let [Some(product), Some(_)] = reshape.inputs.as_slice() else {
-                return None;
-            };
-            if !standard(graph, reshape, "Reshape", 5)
-                || reshape.outputs.as_slice() != [Some(reshaped)]
-                || constant_i64(graph, reshape, 1).ok()? != reshape_target
-                || shape(graph, original)? != output_shape
-                || shape(graph, reshaped)? != output_shape
-                || shape(graph, *product)? != product_shape
-            {
-                return None;
-            }
-            let mul = producer(*product)?;
-            let [Some(a), Some(b)] = mul.inputs.as_slice() else {
-                return None;
-            };
-            if !standard(graph, mul, "Mul", 7) || mul.outputs.as_slice() != [Some(*product)] {
-                return None;
-            }
-            for (block_first, block, gates) in [(true, *a, *b), (false, *b, *a)] {
-                let Some((block_node, block)) = expand(block, &[1, width], -2, &block_shape) else {
-                    continue;
-                };
-                let Some((gate_node, gates)) = expand(gates, &[4, 1], -1, &gates_shape) else {
-                    continue;
-                };
-                let mut inputs = vec![Some(original), Some(block), Some(gates)];
-                let mut source_nodes = vec![block_node, gate_node, mul.id, reshape.id, add.id];
-                if !graph.outputs.contains(&block)
-                    && graph.uses(block).as_slice() == [(block_node, 0)]
-                    && let Some(combine) = producer(block)
-                    && standard(graph, combine, "Add", 7)
-                    && let [Some(lhs), Some(rhs)] = combine.inputs.as_slice()
-                    && combine.outputs.as_slice() == [Some(block)]
-                    && shape(graph, *lhs)? == block_shape
-                    && shape(graph, *rhs)? == block_shape
-                {
-                    inputs[1] = Some(*lhs);
-                    inputs.push(Some(*rhs));
-                    source_nodes.push(combine.id);
-                }
-                let mut replacement = Node::new(add.id, OP, inputs, vec![*output]);
-                replacement.domain = RUNTIME_DOMAIN.into();
-                replacement.version = Some(1);
-                replacement.attributes.insert(
-                    "order".into(),
-                    Attribute::Int(i64::from(original_first) | (i64::from(block_first) << 1)),
-                );
-                return Some(ClosedReplacement {
-                    source_nodes,
-                    replacement,
-                });
-            }
-            None
-        };
-        if let Some(replacement) = attempt() {
-            return Some(replacement);
+            inputs[1] = Some(*lhs);
+            inputs.push(Some(*rhs));
+        } else {
+            source_nodes.pop();
         }
     }
-    None
+    let mut replacement = drift_node(add.id, OP, inputs, vec![output]);
+    replacement.attributes.insert(
+        "order".into(),
+        Attribute::Int(i64::from(original_first) | (i64::from(block_first) << 1)),
+    );
+    Some(ClosedReplacement {
+        source_nodes,
+        replacement,
+    })
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -435,7 +442,31 @@ MAIN_FUNCTION($0) {{
     Ok((raw, norm))
 }
 
-pub(super) const MIX_OP: &str = "DriftStreamMix";
+pub(super) const MIX_OP: &str = "StreamMix";
+
+static STREAM_MIX: LazyLock<Pattern> = LazyLock::new(|| {
+    compile_pattern(
+        "(projected, input, shape_arg, axes) => {
+            gate = Sigmoid(projected)
+            product = Mul(gate, input) | Mul(input, gate)
+            expanded = Reshape(product, shape_arg)
+            out = ReduceMean(expanded, axes)
+            return out
+        }",
+    )
+});
+
+static STREAM_MIX_SELF: LazyLock<Pattern> = LazyLock::new(|| {
+    compile_pattern(
+        "(projected, shape_arg, axes) => {
+            gate = Sigmoid(projected)
+            product = Mul(gate, gate)
+            expanded = Reshape(product, shape_arg)
+            out = ReduceMean(expanded, axes)
+            return out
+        }",
+    )
+});
 
 pub(super) struct FuseMix;
 
@@ -449,16 +480,21 @@ impl OptimizationPass for FuseMix {
         graph: &mut Graph,
         _: &PassContext,
     ) -> onnx_runtime_ir::graph_rewrite::Result<()> {
-        let replacements: Vec<_> = graph
-            .nodes
-            .values()
-            .filter_map(|node| match_mix(graph, node).map(|(replacement, _)| replacement))
-            .collect();
+        let session = MatchSession::new(graph)?;
+        let mut replacements = Vec::new();
+        let mut seen = HashSet::new();
+        for (pattern, self_product) in [(&*STREAM_MIX, false), (&*STREAM_MIX_SELF, true)] {
+            for matched in session.find_matches(pattern, structural_options())? {
+                let Some((replacement, _)) = recognize_mix(graph, &matched, self_product) else {
+                    continue;
+                };
+                if seen.insert(replacement.id) {
+                    replacements.push(replacement);
+                }
+            }
+        }
         if !replacements.is_empty() {
-            graph
-                .opset_imports
-                .entry(RUNTIME_DOMAIN.into())
-                .or_insert(1);
+            graph.opset_imports.entry(DRIFT_DOMAIN.into()).or_insert(1);
         }
         for node in replacements {
             graph.replace_node(node.id, node);
@@ -467,25 +503,42 @@ impl OptimizationPass for FuseMix {
     }
 }
 
-fn match_mix(graph: &Graph, mean: &Node) -> Option<(Node, [onnx_runtime_ir::NodeId; 3])> {
+fn recognize_mix(
+    graph: &Graph,
+    matched: &Match<'_>,
+    self_product: bool,
+) -> Option<(Node, [onnx_runtime_ir::NodeId; 3])> {
+    if !no_artifacts_or_overload(graph, matched) {
+        return None;
+    }
+    let mean = graph.node(capture_node(matched, "out").ok()?);
+    let reshape = graph.node(capture_node(matched, "expanded").ok()?);
+    let mul = graph.node(capture_node(matched, "product").ok()?);
+    let sigmoid = graph.node(capture_node(matched, "gate").ok()?);
     if !mean.is_default_domain()
-        || mean.op_type != "ReduceMean"
-        || !mean.overload.is_empty()
-        || mean.has_runtime_artifact()
         || mean.attributes.len() != 1
         || mean.attr("keepdims").and_then(Attribute::as_int) != Some(0)
         || graph.effective_opset(mean)? < 18
+        || !standard(graph, reshape, "Reshape", 5)
+        || !standard(graph, mul, "Mul", 7)
+        || !standard(graph, sigmoid, "Sigmoid", 6)
     {
         return None;
     }
-    let ([Some(expanded), Some(_)], [Some(output)]) =
-        (mean.inputs.as_slice(), mean.outputs.as_slice())
-    else {
-        return None;
+    let projected = capture_value(matched, "projected").ok()?;
+    let gate = capture_value(matched, "gate").ok()?;
+    let input = if self_product {
+        gate
+    } else {
+        capture_value(matched, "input").ok()?
     };
-    let output_shape = shape(graph, *output)?;
+    let product = capture_value(matched, "product").ok()?;
+    let expanded = capture_value(matched, "expanded").ok()?;
+    let output = capture_value(matched, "out").ok()?;
+
+    let output_shape = shape(graph, output)?;
     let (&width, leading) = output_shape.split_last()?;
-    let full_shape = shape(graph, *expanded)?;
+    let full_shape = shape(graph, expanded)?;
     let [prefix @ .., streams, channels] = full_shape.as_slice() else {
         return None;
     };
@@ -500,19 +553,6 @@ fn match_mix(graph: &Graph, mean: &Node) -> Option<(Node, [onnx_runtime_ir::Node
     {
         return None;
     }
-    let producer = |value| {
-        graph
-            .value(value)
-            .producer
-            .and_then(|id| graph.try_node(id))
-    };
-    let reshape = producer(*expanded)?;
-    if !standard(graph, reshape, "Reshape", 5) {
-        return None;
-    }
-    let [Some(product), Some(_)] = reshape.inputs.as_slice() else {
-        return None;
-    };
     let requested = constant_i64(graph, reshape, 1).ok()?;
     if requested.len() != full_shape.len()
         || requested
@@ -531,41 +571,24 @@ fn match_mix(graph: &Graph, mean: &Node) -> Option<(Node, [onnx_runtime_ir::Node
         .copied()
         .chain([width.checked_mul(*streams)?])
         .collect();
-    let mul = producer(*product)?;
-    if !standard(graph, mul, "Mul", 7) || shape(graph, *product)? != flat_shape {
+    if shape(graph, product)? != flat_shape
+        || shape(graph, projected)? != flat_shape
+        || shape(graph, gate)? != flat_shape
+        || shape(graph, input)? != flat_shape
+    {
         return None;
     }
-    let [Some(a), Some(b)] = mul.inputs.as_slice() else {
-        return None;
-    };
-    for (gate_first, gate, input) in [(true, *a, *b), (false, *b, *a)] {
-        let Some(sigmoid) = producer(gate) else {
-            continue;
-        };
-        let [Some(projected)] = sigmoid.inputs.as_slice() else {
-            continue;
-        };
-        if !standard(graph, sigmoid, "Sigmoid", 6)
-            || shape(graph, *projected)? != flat_shape
-            || shape(graph, gate)? != flat_shape
-            || shape(graph, input)? != flat_shape
-        {
-            continue;
-        }
-        let mut replacement = Node::new(
-            mean.id,
-            MIX_OP,
-            vec![Some(*projected), Some(input)],
-            vec![*output],
-        );
-        replacement.domain = RUNTIME_DOMAIN.into();
-        replacement.version = Some(1);
-        replacement
-            .attributes
-            .insert("gate_first".into(), Attribute::Int(i64::from(gate_first)));
-        return Some((replacement, [sigmoid.id, mul.id, reshape.id]));
-    }
-    None
+    let gate_first = mul.inputs[0] == Some(gate);
+    let mut replacement = drift_node(
+        mean.id,
+        MIX_OP,
+        vec![Some(projected), Some(input)],
+        vec![output],
+    );
+    replacement
+        .attributes
+        .insert("gate_first".into(), Attribute::Int(i64::from(gate_first)));
+    Some((replacement, [sigmoid.id, mul.id, reshape.id]))
 }
 
 pub(super) fn emit_mix(
@@ -642,29 +665,27 @@ pub(super) struct ProjectionTail {
     gate_first: bool,
 }
 
-pub(super) fn projection_tail(graph: &Graph, node: &Node) -> Option<ProjectionTail> {
+pub(super) fn projection_tail(
+    graph: &Graph,
+    session: &MatchSession<'_>,
+    node: &Node,
+) -> Option<ProjectionTail> {
     use onnx_runtime_ir::dequantize_packed::{Format, Metadata};
     use onnx_runtime_ir::packed_matmul::{HALF_OP, half_metadata};
     let mut skipped = Vec::new();
     let replacement;
-    let (node, consumer) = if node.domain == RUNTIME_DOMAIN
-        && node.op_type == MIX_OP
-        && node.version == Some(1)
-    {
+    let (node, consumer) = if is_drift_op(node, MIX_OP) {
         (node, node.id)
     } else {
-        let (matched, chain) = match_mix(graph, node)?;
-        for (&id, next) in chain.iter().zip([chain[1], chain[2], node.id]) {
-            let [output] = graph.node(id).outputs.as_slice() else {
-                return None;
-            };
-            let output = (*output)?;
-            if graph.outputs.contains(&output)
-                || !matches!(graph.uses(output).as_slice(), [(consumer, _)] if *consumer == next)
-            {
-                return None;
+        let mut found = None;
+        let _ = session.visit_at(&STREAM_MIX, node.id, closed_options(), |matched| {
+            if let Some(pair) = recognize_mix(graph, &matched, false) {
+                found = Some(pair);
+                return Ok(false);
             }
-        }
+            Ok(true)
+        });
+        let (matched, chain) = found?;
         skipped.extend(chain);
         replacement = matched;
         (&replacement, chain[0])
@@ -1212,37 +1233,22 @@ fn stream_f32_constant(graph: &Graph, id: ValueId) -> Option<f32> {
     value.is_finite().then_some(value)
 }
 
-struct StreamProjectionDivide {
+fn stream_slice_bounds(
+    graph: &Graph,
+    slice: &Node,
+    div: &Node,
     source: ValueId,
-    start: i32,
-    end: i32,
+    sliced: ValueId,
+    divisor: ValueId,
     output: ValueId,
-    slice: NodeId,
-    divisor: u32,
-}
-
-fn stream_projection_divide(graph: &Graph, node: &Node) -> Option<StreamProjectionDivide> {
-    if !standard(graph, node, "Div", 7) {
+) -> Option<(i32, i32, u32)> {
+    if !standard(graph, div, "Div", 7) || !standard(graph, slice, "Slice", 10) {
         return None;
     }
-    let [Some(sliced), Some(divisor)] = node.inputs.as_slice() else {
-        return None;
-    };
-    let [Some(output)] = node.outputs.as_slice() else {
-        return None;
-    };
-    let divisor = stream_f32_constant(graph, *divisor)?;
-    if divisor <= 0.0
-        || graph.outputs.contains(sliced)
-        || graph.uses(*sliced).as_slice() != [(node.id, 0)]
-    {
+    let divisor = stream_f32_constant(graph, divisor)?;
+    if divisor <= 0.0 {
         return None;
     }
-    let slice = graph.node(graph.value(*sliced).producer?);
-    if !standard(graph, slice, "Slice", 10) {
-        return None;
-    }
-    let source = slice.inputs.first().copied().flatten()?;
     let [1, 1, 1, channels] = tensor(graph, source).ok()?.shape() else {
         return None;
     };
@@ -1270,110 +1276,52 @@ fn stream_projection_divide(graph: &Graph, node: &Node) -> Option<StreamProjecti
         || end > channels
         || start % 4 != 0
         || end % 4 != 0
-        || tensor(graph, *output).ok()?.shape() != [1, 1, 1, end - start]
-        || [source, *sliced, *output]
+        || tensor(graph, output).ok()?.shape() != [1, 1, 1, end - start]
+        || [source, sliced, output]
             .into_iter()
             .any(|id| graph.value(id).dtype != DataType::Float32)
     {
         return None;
     }
-    Some(StreamProjectionDivide {
-        source,
-        start,
-        end,
-        output: *output,
-        slice: slice.id,
-        divisor: divisor.to_bits(),
-    })
+    Some((start, end, divisor.to_bits()))
 }
 
-struct PairedStreamSlice {
-    input: ValueId,
-    normalized: ValueId,
-    gate: ValueId,
+pub(super) const PROJECTION_SLICES_OP: &str = "StreamProjectionSlices";
+
+static STREAM_PROJECTION_HEAD: LazyLock<RecognitionRule> = LazyLock::new(|| {
+    compile_rule(
+        "Drift stream projection head slice",
+        "(source, args:slots[2:*], divisor) => {
+            sliced = Slice(source, ...args)
+            divided = Div(sliced, divisor)
+            out = Swish(divided) | divided
+            return out
+        }",
+        "divided",
+    )
+});
+
+static STREAM_PROJECTION_TAIL: LazyLock<RecognitionRule> = LazyLock::new(|| {
+    compile_rule(
+        "Drift stream projection tail gate slice",
+        "(source, args:slots[2:*], divisor, scale) => {
+            sliced = Slice(source, ...args)
+            divided = Div(sliced, divisor)
+            sig = Sigmoid(divided)
+            gate = Mul(sig, scale)
+            return gate
+        }",
+        "gate",
+    )
+});
+
+struct MatchedHeadSlice {
+    head_div: onnx_runtime_ir::NodeId,
     divisor: u32,
-    multiplier: u32,
-    removed: Vec<NodeId>,
+    normalized: ValueId,
     swish: bool,
+    nodes: Vec<onnx_runtime_ir::NodeId>,
 }
-
-fn match_paired_stream_slice(
-    graph: &Graph,
-    node: &Node,
-    divisions: &HashMap<(ValueId, i32), (NodeId, StreamProjectionDivide)>,
-) -> Option<(NodeId, PairedStreamSlice)> {
-    if !standard(graph, node, "Mul", 7) {
-        return None;
-    }
-    let [Some(gate), Some(scale)] = node.inputs.as_slice() else {
-        return None;
-    };
-    let [Some(output)] = node.outputs.as_slice() else {
-        return None;
-    };
-    let multiplier = stream_f32_constant(graph, *scale)?;
-    let sigmoid = graph.node(graph.value(*gate).producer?);
-    if !standard(graph, sigmoid, "Sigmoid", 6)
-        || graph.outputs.contains(gate)
-        || graph.uses(*gate).as_slice() != [(node.id, 0)]
-    {
-        return None;
-    }
-    let [Some(divided)] = sigmoid.inputs.as_slice() else {
-        return None;
-    };
-    if graph.outputs.contains(divided) || graph.uses(*divided).as_slice() != [(sigmoid.id, 0)] {
-        return None;
-    }
-    let tail_node = graph.node(graph.value(*divided).producer?);
-    let tail = stream_projection_divide(graph, tail_node)?;
-    let (head_node, head) = divisions.get(&(tail.source, 0))?;
-    if head.end != tail.start
-        || tail.end - tail.start != 4
-        || head.divisor != tail.divisor
-        || tensor(graph, *output).ok()?.shape() != [1, 1, 1, 4]
-        || ![*gate, *output]
-            .into_iter()
-            .all(|id| graph.value(id).dtype == DataType::Float32)
-    {
-        return None;
-    }
-    let mut removed = vec![head.slice, tail.slice, tail_node.id, sigmoid.id, node.id];
-    let mut normalized = head.output;
-    let swish = if !graph.outputs.contains(&normalized)
-        && let [(consumer, 0)] = graph.uses(normalized).as_slice()
-        && let swish = graph.node(*consumer)
-        && swish.is_default_domain()
-        && swish.op_type == "Swish"
-        && swish.overload.is_empty()
-        && !swish.has_runtime_artifact()
-        && crate::elementwise::swish_alpha(swish, graph.effective_opset(swish).unwrap_or(0))
-            == Some(1.0)
-        && let [Some(next)] = swish.outputs.as_slice()
-        && graph.value(*next).dtype == DataType::Float32
-        && tensor(graph, *next).ok()?.shape() == tensor(graph, normalized).ok()?.shape()
-    {
-        normalized = *next;
-        removed.push(swish.id);
-        true
-    } else {
-        false
-    };
-    Some((
-        *head_node,
-        PairedStreamSlice {
-            input: head.source,
-            normalized,
-            gate: *output,
-            divisor: head.divisor,
-            multiplier: multiplier.to_bits(),
-            removed,
-            swish,
-        },
-    ))
-}
-
-pub(super) const PROJECTION_SLICES_OP: &str = "DriftStreamProjectionSlices";
 
 pub(super) struct FuseProjectionSlices;
 
@@ -1387,58 +1335,175 @@ impl OptimizationPass for FuseProjectionSlices {
         graph: &Graph,
     ) -> onnx_runtime_ir::graph_rewrite::Result<Vec<ClosedReplacement>> {
         let session = MatchSession::new(graph)?;
-        let divisions = graph
-            .nodes
-            .values()
-            .filter_map(|node| {
-                let part = stream_projection_divide(graph, node)?;
-                Some(((part.source, part.start), (node.id, part)))
-            })
-            .collect();
-        let mut claimed = std::collections::HashSet::new();
-        Ok(graph
-            .nodes
-            .values()
-            .filter_map(|node| {
-                let (head, pair) = match_paired_stream_slice(graph, node, &divisions)?;
-                let outputs = [pair.normalized, pair.gate];
-                let mut source_nodes = pair.removed.to_vec();
-                source_nodes.push(head);
+        let mut heads: std::collections::HashMap<(ValueId, i32, u32), Vec<MatchedHeadSlice>> =
+            std::collections::HashMap::new();
+        let mut seen_head_divs = HashSet::new();
+        for (_, matched) in STREAM_PROJECTION_HEAD.candidates(&session)? {
+            if !no_artifacts_or_overload(graph, &matched) {
+                continue;
+            }
+            let (Ok(source), Ok(sliced_val), Ok(divisor_val), Ok(divided_val), Ok(normalized)) = (
+                capture_value(&matched, "source"),
+                capture_value(&matched, "sliced"),
+                capture_value(&matched, "divisor"),
+                capture_value(&matched, "divided"),
+                capture_value(&matched, "out"),
+            ) else {
+                continue;
+            };
+            let (Ok(slice_id), Ok(div_id)) = (
+                capture_node(&matched, "sliced"),
+                capture_node(&matched, "divided"),
+            ) else {
+                continue;
+            };
+            if seen_head_divs.contains(&div_id) {
+                continue;
+            }
+            let Some((0, end, divisor)) = stream_slice_bounds(
+                graph,
+                graph.node(slice_id),
+                graph.node(div_id),
+                source,
+                sliced_val,
+                divisor_val,
+                divided_val,
+            ) else {
+                continue;
+            };
+            let swish = normalized != divided_val;
+            if swish {
+                let Ok(swish_id) = capture_node(&matched, "out") else {
+                    continue;
+                };
+                let swish_node = graph.node(swish_id);
+                if !swish_node.is_default_domain()
+                    || crate::elementwise::swish_alpha(
+                        swish_node,
+                        graph.effective_opset(swish_node).unwrap_or(0),
+                    ) != Some(1.0)
+                    || graph.value(normalized).dtype != DataType::Float32
+                    || tensor(graph, normalized).ok().map(|t| t.shape())
+                        != tensor(graph, divided_val).ok().map(|t| t.shape())
+                {
+                    continue;
+                }
+            }
+            seen_head_divs.insert(div_id);
+            heads
+                .entry((source, end, divisor))
+                .or_default()
+                .push(MatchedHeadSlice {
+                    head_div: div_id,
+                    divisor,
+                    normalized,
+                    swish,
+                    nodes: matched.nodes().to_vec(),
+                });
+        }
+
+        let mut claimed = HashSet::new();
+        let mut replacements = Vec::new();
+        for (_, matched) in STREAM_PROJECTION_TAIL.candidates(&session)? {
+            if !no_artifacts_or_overload(graph, &matched) {
+                continue;
+            }
+            let (
+                Ok(source),
+                Ok(sliced_val),
+                Ok(divisor_val),
+                Ok(divided_val),
+                Ok(sig_val),
+                Ok(scale_val),
+                Ok(gate),
+            ) = (
+                capture_value(&matched, "source"),
+                capture_value(&matched, "sliced"),
+                capture_value(&matched, "divisor"),
+                capture_value(&matched, "divided"),
+                capture_value(&matched, "sig"),
+                capture_value(&matched, "scale"),
+                capture_value(&matched, "gate"),
+            )
+            else {
+                continue;
+            };
+            let (Ok(slice_id), Ok(div_id), Ok(sig_id), Ok(mul_id)) = (
+                capture_node(&matched, "sliced"),
+                capture_node(&matched, "divided"),
+                capture_node(&matched, "sig"),
+                capture_node(&matched, "gate"),
+            ) else {
+                continue;
+            };
+            if !standard(graph, graph.node(sig_id), "Sigmoid", 6)
+                || !standard(graph, graph.node(mul_id), "Mul", 7)
+            {
+                continue;
+            }
+            let Some(multiplier) = stream_f32_constant(graph, scale_val) else {
+                continue;
+            };
+            let Some((t_start, t_end, t_divisor)) = stream_slice_bounds(
+                graph,
+                graph.node(slice_id),
+                graph.node(div_id),
+                source,
+                sliced_val,
+                divisor_val,
+                divided_val,
+            ) else {
+                continue;
+            };
+            if t_end - t_start != 4
+                || tensor(graph, gate).ok().map(|t| t.shape()) != Some([1, 1, 1, 4])
+                || graph.value(sig_val).dtype != DataType::Float32
+                || graph.value(gate).dtype != DataType::Float32
+            {
+                continue;
+            }
+            let Some(candidates) = heads.get(&(source, t_start, t_divisor)) else {
+                continue;
+            };
+            for head in candidates {
+                let mut source_nodes = head.nodes.clone();
+                source_nodes.extend(matched.nodes().iter().copied());
+                let outputs = [head.normalized, gate];
                 if source_nodes.iter().any(|id| claimed.contains(id))
                     || session
                         .first_escaping_use(&source_nodes, &outputs)
                         .is_some()
                 {
-                    return None;
+                    continue;
                 }
                 claimed.extend(source_nodes.iter().copied());
-                let mut replacement = Node::new(
-                    head,
+                let mut replacement = drift_node(
+                    head.head_div,
                     PROJECTION_SLICES_OP,
-                    vec![Some(pair.input)],
+                    vec![Some(source)],
                     outputs.to_vec(),
                 );
-                replacement.domain = RUNTIME_DOMAIN.into();
-                replacement.version = Some(1);
                 replacement.attributes.insert(
                     "divisor_bits".into(),
-                    Attribute::Int(i64::from(pair.divisor)),
+                    Attribute::Int(i64::from(head.divisor)),
                 );
                 replacement.attributes.insert(
                     "multiplier_bits".into(),
-                    Attribute::Int(i64::from(pair.multiplier)),
+                    Attribute::Int(i64::from(multiplier.to_bits())),
                 );
-                if pair.swish {
+                if head.swish {
                     replacement
                         .attributes
                         .insert("swish".into(), Attribute::Int(1));
                 }
-                Some(ClosedReplacement {
+                replacements.push(ClosedReplacement {
                     source_nodes,
                     replacement,
-                })
-            })
-            .collect())
+                });
+                break;
+            }
+        }
+        Ok(replacements)
     }
 
     fn run(
@@ -1446,13 +1511,8 @@ impl OptimizationPass for FuseProjectionSlices {
         graph: &mut Graph,
         _: &PassContext,
     ) -> onnx_runtime_ir::graph_rewrite::Result<()> {
-        let groups = self
-            .closed_replacements(graph)?
-            .into_iter()
-            .map(|replacement| (replacement.source_nodes, replacement.replacement))
-            .collect();
-        let outputs = graph.outputs.iter().copied().collect();
-        graph.replace_node_groups(groups, &outputs);
+        let replacements = self.closed_replacements(graph)?;
+        apply_closed_replacements(graph, replacements);
         Ok(())
     }
 }
