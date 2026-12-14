@@ -136,14 +136,9 @@ pub(crate) fn resolve_decode_backend(
 }
 
 pub(crate) fn parse_backend_env(value: &str) -> anyhow::Result<EngineDecodeBackend> {
-    match value.trim().to_ascii_lowercase().as_str() {
-        "auto" => Ok(EngineDecodeBackend::Auto),
-        "ort" => Ok(EngineDecodeBackend::Ort),
-        "native" => Ok(EngineDecodeBackend::Native),
-        _ => anyhow::bail!(
-            "invalid ONNX_GENAI_BACKEND={value:?}; expected one of: auto, ort, native"
-        ),
-    }
+    value.parse::<EngineDecodeBackend>().map_err(|_| {
+        anyhow::anyhow!("invalid ONNX_GENAI_BACKEND={value:?}; expected one of: auto, ort, native")
+    })
 }
 
 pub(crate) fn requested_decode_backend_with_env(

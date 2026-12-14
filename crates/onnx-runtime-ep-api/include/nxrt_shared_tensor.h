@@ -36,6 +36,12 @@ int32_t nxrt_get_shared_tensor_allocator(uint32_t version,
  * Legacy allocators without this symbol only advertise FP32. */
 int32_t nxrt_shared_tensor_supports_dtype(void *context, int32_t dtype);
 
+/* Optional query on a live allocator context, serialized with allocation.
+ * Return 1 if allocate returns CPU-accessible Host pointers (unified shared
+ * memory) safe for direct Host reads/writes, and 0 if allocations are
+ * device-only. Allocators without this symbol are treated as device-only. */
+int32_t nxrt_shared_tensor_is_host_accessible(void *context);
+
 #ifdef __cplusplus
 }
 #endif

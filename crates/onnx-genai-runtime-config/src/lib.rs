@@ -240,6 +240,9 @@ pub struct RuntimeConfig {
     pub plugin_fusion_min_net_score: i64,
     /// `ONNX_GENAI_PROFILE` (`bool`, default: false): enables aggregate per-stage profiling.
     pub profile: bool,
+    /// `ONNX_GENAI_LOG_GROWING_SYMBOLS` (`bool`, default: false): logs capture
+    /// disqualifying and fixed-capacity pinned symbol diagnostics to stderr.
+    pub log_growing_symbols: bool,
     /// `ONNX_GENAI_TRACE` (`PathBuf`, default: unset): writes a Perfetto timeline to this non-empty path.
     pub trace: Option<PathBuf>,
 }
@@ -372,6 +375,7 @@ impl RuntimeConfig {
                 env_string(&lookup, "ONNX_GENAI_PROFILE").as_deref(),
                 Some("1" | "true" | "yes")
             ),
+            log_growing_symbols: lookup("ONNX_GENAI_LOG_GROWING_SYMBOLS").is_some(),
             trace: env_utf8_path(&lookup, "ONNX_GENAI_TRACE")
                 .filter(|path| !path.as_os_str().is_empty()),
         }

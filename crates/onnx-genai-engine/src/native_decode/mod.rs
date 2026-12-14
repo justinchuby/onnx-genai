@@ -32,6 +32,7 @@ pub(crate) use state_bindings::fixed_slot_tests::compact_hybrid_verify_fixture;
 pub(crate) use state_bindings::fixed_slot_tests::compact_retained_verify_fixture;
 mod csa;
 mod cuda;
+mod cuda_policy;
 #[cfg(all(test, feature = "native-cuda"))]
 pub(crate) use cuda::fail_cuda_fixed_completion;
 mod external_kv;
@@ -3413,7 +3414,7 @@ pub(crate) fn accept_eager_workspace_preparation(
     }
 }
 
-/// Whole-graph plugin sessions (e.g. Drift Metal) keep intermediate activations
+/// Whole-graph plugin sessions keep intermediate activations resident across layers.
 /// live across the partition. Above 2560 prompt tokens (or at long fixed
 /// contexts), chunk prefill so scratch stays bounded and below `i32::MAX`:
 /// - Sparse-indexed QSA partitions eliminate the `[1, 1, chunk, ctx]` i32 bool
@@ -3742,6 +3743,8 @@ mod prefill_chunk_tests {
 
 #[cfg(test)]
 mod owned_payload_tests;
+#[cfg(test)]
+mod plugin_integration_tests;
 
 impl NativeDecodeSession {
     pub(crate) fn declare_target_verification(

@@ -244,6 +244,7 @@ struct Backend {
     primitive_api: drift::Api,
     name: String,
     builder_api: region::builder::Api,
+    whole_graph_supported: std::sync::OnceLock<bool>,
 }
 
 impl Backend {
@@ -253,6 +254,12 @@ impl Backend {
 
     fn supports_filled_run(&self) -> bool {
         self.primitive_api.table().run_host_filled.is_some()
+    }
+
+    fn supports_whole_graph(&self) -> bool {
+        *self
+            .whole_graph_supported
+            .get_or_init(|| drift::graph::backend_supports_whole_graph(&self.primitive_api))
     }
 
     fn load(path: &Path) -> Result<Self> {
@@ -294,6 +301,7 @@ impl Backend {
                 primitive_api,
                 name,
                 builder_api,
+                whole_graph_supported: std::sync::OnceLock::new(),
             })
         }
     }
@@ -1051,7 +1059,9 @@ impl ExecutionProvider for DriftProvider {
     fn admits_whole_partition(&self, graph: &onnx_runtime_ir::Graph) -> bool {
         whole_partition_enabled()
             && drift::graph::admits_source(graph)
-            && (whole_partition_strict() || drift::graph::admits_default_whole_partition(graph))
+            && (whole_partition_strict()
+                || (self.backend.supports_whole_graph()
+                    && drift::graph::admits_default_whole_partition(graph)))
     }
 
     fn compile_claimed_partition(
@@ -1062,7 +1072,8 @@ impl ExecutionProvider for DriftProvider {
             return Ok(None);
         }
         if !whole_partition_strict()
-            && (!drift::graph::admits_source(graph)
+            && (!self.backend.supports_whole_graph()
+                || !drift::graph::admits_source(graph)
                 || !drift::graph::admits_default_whole_partition(graph))
         {
             return Ok(None);

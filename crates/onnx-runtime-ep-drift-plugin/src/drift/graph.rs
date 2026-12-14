@@ -200,6 +200,14 @@ pub(crate) fn has_gpu_compute(graph: &Graph) -> bool {
     })
 }
 
+pub(crate) fn backend_supports_whole_graph(api: &Api) -> bool {
+    let required =
+        u64::from(ffi::NXRT_DRIFT_FFI_THREAD_TRANSFER | ffi::NXRT_DRIFT_FFI_HOST_VISIBLE);
+    Device::open_device(api.clone(), 0)
+        .and_then(|device| device.info())
+        .is_ok_and(|info| info.capabilities & required == required)
+}
+
 pub(crate) fn admits_source(graph: &Graph) -> bool {
     graph.model_functions.is_empty()
         && graph.validate().is_ok()

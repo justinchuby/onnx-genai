@@ -2159,8 +2159,8 @@ fn check_compact_driver_prefix_equivalence(mut decoder: NativeDecodeSession) -> 
 
 #[cfg(all(test, target_os = "macos", feature = "staged-kv-tail-test-probe"))]
 #[test]
-#[ignore = "requires generated token-only ONNX fixture, clean retained-tail MLX image, and Metal"]
-fn compact_driver_checks_mlx_token_decoder_inventory() -> anyhow::Result<()> {
+#[ignore = "requires generated token-only ONNX fixture, external retained-tail plugin dylib, and Metal"]
+fn compact_driver_checks_plugin_token_decoder_inventory() -> anyhow::Result<()> {
     use onnx_genai_metadata::{
         BatchLayout, DecoderAbi, DecoderStateGroup, DecoderStateInitializer,
         DecoderStateInitializerOrigin, DecoderStatePort, KvOwnership, LiteralValue, LoopStatePair,
@@ -2178,19 +2178,26 @@ fn compact_driver_checks_mlx_token_decoder_inventory() -> anyhow::Result<()> {
     use onnx_runtime_session::{InferenceSession, PluginExecutionProvider};
     use std::{path::PathBuf, sync::Arc};
 
-    let path =
-        PathBuf::from(std::env::var_os("NXRT_MLX_PLUGIN_PATH").context("set MLX plugin path")?);
+    let path = PathBuf::from(
+        std::env::var_os("NXRT_TEST_PLUGIN_PATH")
+            .or_else(|| std::env::var_os("NXRT_MLX_PLUGIN_PATH"))
+            .context("set NXRT_TEST_PLUGIN_PATH (or NXRT_MLX_PLUGIN_PATH) to a plugin library")?,
+    );
     let model = PathBuf::from(
-        std::env::var_os("NXRT_MLX_TOKEN_DECODER_ONNX")
+        std::env::var_os("NXRT_TEST_TOKEN_DECODER_ONNX")
+            .or_else(|| std::env::var_os("NXRT_MLX_TOKEN_DECODER_ONNX"))
             .context("set generated token decoder path")?,
     );
-    let mode = std::env::var("NXRT_MLX_TOKEN_DECODER_EXPECT")?;
+    let mode = std::env::var("NXRT_TEST_TOKEN_DECODER_EXPECT")
+        .or_else(|_| std::env::var("NXRT_MLX_TOKEN_DECODER_EXPECT"))?;
     let (expect_selector, expect_driver) = match mode.as_str() {
         "audited" => (true, true),
         "unaudited" => (true, false),
         "unavailable" => (false, false),
         _ => {
-            anyhow::bail!("set NXRT_MLX_TOKEN_DECODER_EXPECT to audited, unaudited, or unavailable")
+            anyhow::bail!(
+                "set NXRT_TEST_TOKEN_DECODER_EXPECT to audited, unaudited, or unavailable"
+            )
         }
     };
     let manager = ProcessMemoryManager::new()?;
@@ -2228,8 +2235,8 @@ fn compact_driver_checks_mlx_token_decoder_inventory() -> anyhow::Result<()> {
             onnx_runtime_session::NativePluginSpec::host(
                 path.clone(),
                 None,
-                "mlx_token_decoder_fixture",
-                "mlx",
+                "token_decoder_fixture",
+                "plugin",
                 Default::default(),
                 onnx_runtime_session::HostPluginPlacement::Exclusive,
             )?,

@@ -573,7 +573,7 @@ pub(super) fn compute_capture_disqualifying_symbols(graph: &Graph) -> HashSet<Sy
         CaptureClassifier::FailSafe => compute_not_pinned_symbols(graph),
         CaptureClassifier::Denylist => compute_capture_growing_symbols(graph),
     };
-    if std::env::var("ONNX_GENAI_LOG_GROWING_SYMBOLS").is_ok() {
+    if onnx_genai_runtime_config::runtime_config().log_growing_symbols {
         eprintln!(
             "[onnx-genai-capture] classifier={mode:?} build-time disqualifying-symbol set:              {} symbol(s): {:?}",
             set.len(),
@@ -597,7 +597,7 @@ pub(super) fn compute_capture_disqualifying_symbols_excluding(
         CaptureClassifier::FailSafe => compute_not_pinned_symbols_excluding(graph, pinned),
         CaptureClassifier::Denylist => compute_capture_growing_symbols_excluding(graph, pinned),
     };
-    if std::env::var("ONNX_GENAI_LOG_GROWING_SYMBOLS").is_ok() {
+    if onnx_genai_runtime_config::runtime_config().log_growing_symbols {
         eprintln!(
             "[onnx-genai-capture] classifier={mode:?} build-time disqualifying-symbol set: \
              {} symbol(s): {:?} (pinned-capacity KV: {:?})",

@@ -287,6 +287,12 @@ pub extern "C" fn nxrt_shared_tensor_supports_dtype(context: *mut c_void, dtype:
     i32::from(!context.is_null() && shared_element_size(dtype).is_some())
 }
 
+/// Reports that Drift Metal shared tensors use CPU-accessible unified memory.
+#[unsafe(no_mangle)]
+pub extern "C" fn nxrt_shared_tensor_is_host_accessible(context: *mut c_void) -> i32 {
+    i32::from(!context.is_null())
+}
+
 unsafe extern "C" fn allocate_shared(
     context: *mut c_void,
     dtype: i32,
@@ -339,6 +345,19 @@ unsafe extern "C" fn release_allocator(owner: *mut c_void) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn host_accessible_query_checks_live_context() {
+        let mut dummy = 0u8;
+        assert_eq!(
+            nxrt_shared_tensor_is_host_accessible(std::ptr::null_mut()),
+            0
+        );
+        assert_eq!(
+            nxrt_shared_tensor_is_host_accessible((&mut dummy as *mut u8).cast()),
+            1
+        );
+    }
 
     #[test]
     #[ignore = "requires the primitive Drift Metal backend"]

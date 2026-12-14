@@ -464,26 +464,14 @@ fn server_config_from_args(args: &ServeArgs) -> anyhow::Result<ServerConfig> {
     ) {
         eprintln!("spec-type resolved: none; automatic canonical MTP loading is disabled");
     }
-    // Mirrors onnx_runtime_ep_cpu::optimizer::PACKED_ACTIVATION_ARITHMETIC_ENV,
-    // which the CPU EP reads when it builds its pass list. Selected nodes also
-    // carry activation_arithmetic/block_layout_version attributes and record
-    // the packed_projection.q8_k / packed_projection.q8_0 kernel variants in
-    // profiles.
-    if let Some(value) = std::env::var_os("ONNX_GENAI_CPU_PACKED_ACTIVATION_ARITHMETIC") {
-        eprintln!(
-            "cpu packed activation arithmetic: {value:?} (explicit opt-in, ordered per weight format; 'q8_k' quantizes Q4_K/Q6_K projection activations to ggml Q8_K (per-256, f32 scale), 'q8_0' quantizes Q4_0/Q8_0 projection activations to per-32 f16-scale Q8_0; unlisted formats and non-projection operators stay float32; outputs can differ from float32)"
-        );
-    }
     engine_config.kv_cache_dtype = args.kv_cache_dtype;
-    // #1064: `--max-batch N` is what *requests* the native persistent decode
-    // batch extent. Previously the extent could only be turned on by
-    // `ONNX_GENAI_NATIVE_DECODE_BATCH`, so `--max-batch N` was refused at
-    // startup: the batching capability was derived from a decode session nobody
-    // had asked to build in batch shape, which always reported 1. Only values
-    // above 1 are passed through, so the single-sequence default stays exactly as
-    // it was. The ORT backend ignores this field and keeps its own batching.
+    // #1064: `--max-batch N` requests the native persistent decode batch
+    // extent. Forward any explicit `--max-batch` (including `1`) so CLI wins
+    // over `ONNX_GENAI_NATIVE_DECODE_BATCH`; leaving `--max-batch` unset keeps
+    // `None` so env/default resolution runs at the engine config boundary.
+    // The ORT backend ignores this field and keeps its own batching.
     #[cfg(feature = "native-backend")]
-    if let Some(max_batch) = args.max_batch.filter(|&batch| batch > 1) {
+    if let Some(max_batch) = args.max_batch {
         engine_config.native_decode_batch = Some(max_batch);
     }
 
@@ -2496,9 +2484,9 @@ mod tests {
         );
     }
 
-    /// The single-sequence default must stay exactly as it was: neither an
-    /// omitted flag nor an explicit `1` may shape a batch grid, since batch 1 is
-    /// the #750 byte-identity reference.
+    /// Omitting `--max-batch` defers to engine config/env resolution (`None`),
+    /// while an explicit `--max-batch 1` pins `Some(1)` so CLI overrides any
+    /// ambient `ONNX_GENAI_NATIVE_DECODE_BATCH`.
     #[cfg(feature = "native-backend")]
     #[test]
     fn serve_leaves_single_sequence_decode_untouched() {
@@ -2517,7 +2505,7 @@ mod tests {
                 .unwrap()
                 .engine_config
                 .native_decode_batch,
-            None
+            Some(1)
         );
     }
 

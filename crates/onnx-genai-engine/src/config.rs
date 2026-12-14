@@ -1121,6 +1121,48 @@ pub enum EngineDecodeBackend {
     Native,
 }
 
+impl std::str::FromStr for EngineDecodeBackend {
+    type Err = String;
+
+    fn from_str(value: &str) -> Result<Self, Self::Err> {
+        match value.trim().to_ascii_lowercase().as_str() {
+            "auto" => Ok(Self::Auto),
+            "ort" => Ok(Self::Ort),
+            "native" => Ok(Self::Native),
+            _ => Err(format!(
+                "invalid decode backend {value:?}; expected one of: auto, ort, native"
+            )),
+        }
+    }
+}
+
+/// Resolve the persistent native decode batch extent.
+///
+/// An explicit `configured` value (such as `EngineConfig::native_decode_batch`
+/// or `--max-batch`) takes precedence over `ONNX_GENAI_NATIVE_DECODE_BATCH`.
+/// When neither is set, resolves to `1`. Zero is rejected from either source.
+pub fn resolve_native_decode_batch(configured: Option<usize>) -> anyhow::Result<usize> {
+    if let Some(batch) = configured {
+        anyhow::ensure!(batch > 0, "native decode batch must be > 0, got 0");
+        return Ok(batch);
+    }
+    match std::env::var("ONNX_GENAI_NATIVE_DECODE_BATCH") {
+        Ok(raw) if !raw.trim().is_empty() => {
+            let batch: usize = raw.trim().parse().map_err(|error| {
+                anyhow::anyhow!(
+                    "ONNX_GENAI_NATIVE_DECODE_BATCH must be a positive integer, got '{raw}': {error}"
+                )
+            })?;
+            anyhow::ensure!(
+                batch > 0,
+                "ONNX_GENAI_NATIVE_DECODE_BATCH must be > 0, got 0"
+            );
+            Ok(batch)
+        }
+        _ => Ok(1),
+    }
+}
+
 /// User-selected static weight placement policy.
 ///
 /// This is deliberately a loud parse surface. A misspelled `gpu_layers` setting

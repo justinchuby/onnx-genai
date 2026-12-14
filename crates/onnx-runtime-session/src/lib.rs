@@ -781,6 +781,7 @@ impl SessionBuilder {
 
     pub fn model(mut self, path: impl AsRef<Path>) -> Self {
         self.model_graph = None;
+        self.model_bytes = None;
         self.model_path = Some(path.as_ref().to_path_buf());
         self
     }
@@ -789,6 +790,7 @@ impl SessionBuilder {
     /// Admission is applied at build time using the final configured limits.
     pub fn model_bytes(mut self, bytes: Vec<u8>) -> Self {
         self.model_graph = None;
+        self.model_path = None;
         self.model_bytes = Some(bytes);
         self
     }
@@ -3529,6 +3531,24 @@ mod option_tests {
         let builder =
             SessionBuilder::new().execution_provider(executor::auto_detect_cpu_ep().unwrap());
         assert!(builder.execution_providers.is_some());
+    }
+
+    #[test]
+    fn model_source_setters_are_mutually_exclusive() {
+        let bytes_last = SessionBuilder::new()
+            .model("/nonexistent/ignored.onnx")
+            .model_bytes(vec![1, 2, 3]);
+        assert!(bytes_last.model_path.is_none());
+        assert_eq!(bytes_last.model_bytes.as_deref(), Some(&[1, 2, 3][..]));
+
+        let path_last = SessionBuilder::new()
+            .model_bytes(vec![1, 2, 3])
+            .model("/tmp/selected.onnx");
+        assert!(path_last.model_bytes.is_none());
+        assert_eq!(
+            path_last.model_path.as_deref(),
+            Some(Path::new("/tmp/selected.onnx"))
+        );
     }
 
     #[test]
