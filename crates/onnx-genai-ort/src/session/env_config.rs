@@ -185,7 +185,7 @@ pub(super) fn cuda_attention_mode_from_runtime_config() -> CudaAttentionMode {
 /// supports external device KV tensors. See
 /// `.squad/decisions/inbox/leon-device-resident-kv.md`.
 pub(super) fn device_kv_enabled_from_env() -> bool {
-    runtime_config().device_kv
+    runtime_config().webgpu_device_kv
 }
 
 /// Explicit operator opt-in that lets an otherwise unverified EP participate in

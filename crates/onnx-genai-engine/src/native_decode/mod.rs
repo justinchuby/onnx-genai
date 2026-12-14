@@ -3440,7 +3440,7 @@ const PLUGIN_PADDED_PREFILL_BUCKETS: &[usize] = &[
 ];
 
 fn plugin_prefill_ladder_enabled() -> bool {
-    std::env::var_os("NXRT_DRIFT_PREFILL_LADDER").is_none_or(|value| value != "0")
+    std::env::var_os("ONNX_GENAI_PREFILL_LADDER").is_none_or(|value| value != "0")
 }
 
 pub(super) fn padded_prefill_bucket(

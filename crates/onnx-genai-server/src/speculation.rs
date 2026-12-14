@@ -26,6 +26,7 @@ impl ResolvedSpeculation {
             SpeculativeMode::NgramMod(config) => Self::NgramMod(*config),
             SpeculativeMode::Mtp(_) => Self::DraftMtp,
             SpeculativeMode::Eagle3(_) => Self::DraftEagle3,
+            _ => Self::None,
         }
     }
     pub(crate) fn type_name(self) -> &'static str {

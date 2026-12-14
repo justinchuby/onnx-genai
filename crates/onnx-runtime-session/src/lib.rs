@@ -558,6 +558,7 @@ pub struct IoMeta {
 
 /// Intent-based device preference (§20.4). The runtime maps this to concrete
 /// EPs during `build`.
+#[non_exhaustive]
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub enum DevicePreference {
     /// Pick the best available device automatically.
@@ -590,6 +591,7 @@ pub struct WarmupShape {
 /// fp32-activation int4/block-32 quantized decoder (fp32-scale `MatMulNBits`);
 /// for every other model — including native fp16-activation models — it is a
 /// strict no-op, leaving the graph bit-identical.
+#[non_exhaustive]
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum DecodePrecision {
     /// Run the decoder at the precision authored in the model graph (default).
@@ -614,6 +616,7 @@ pub enum DecodePrecision {
 /// pipeline from [`onnx_runtime_optimizer`]. Operator fusion is deliberately
 /// excluded here because provider-specific fused operators must be introduced
 /// only by the execution provider that can run them.
+#[non_exhaustive]
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum OptimizationLevel {
     /// No passes — the `optimize` stage is a no-op (default).
@@ -742,8 +745,6 @@ pub struct SessionBuilder {
         Option<std::sync::Arc<std::sync::Mutex<onnx_runtime_loader::WeightStore>>>,
     execution_policy: ExecutionPolicy,
     cpu_fallback_provider: Option<std::sync::Arc<dyn onnx_runtime_ep_api::ExecutionProvider>>,
-    memory_limit: Option<usize>,
-    enable_profiling: bool,
     warmup_shapes: Vec<WarmupShape>,
     decode_precision: DecodePrecision,
     options: HashMap<String, String>,
@@ -934,16 +935,6 @@ impl SessionBuilder {
         provider: std::sync::Arc<dyn onnx_runtime_ep_api::ExecutionProvider>,
     ) -> Self {
         self.cpu_fallback_provider = Some(provider);
-        self
-    }
-
-    pub fn memory_limit(mut self, bytes: usize) -> Self {
-        self.memory_limit = Some(bytes);
-        self
-    }
-
-    pub fn profiling(mut self, enable: bool) -> Self {
-        self.enable_profiling = enable;
         self
     }
 
@@ -1215,9 +1206,6 @@ impl SessionBuilder {
         Vec<onnx_runtime_ir::parameter_overlay::ParameterInputLayout>,
     )> {
         let (level, ep_context_config) = Self::parse_options(&self.options)?;
-
-        // Memory limits and profiling remain reserved builder intents.
-        let _ = (self.memory_limit, self.enable_profiling);
 
         let target_is_gpu = match &self.execution_policy {
             ExecutionPolicy::Auto(device) => device_preference_is_gpu(device),

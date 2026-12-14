@@ -15,10 +15,6 @@ default = ["perfetto"]
 # Real optional dependency: Perfetto native protobuf serialization via `prost`
 # (§48.8.6). Implemented in `src/perfetto.rs`.
 perfetto = ["dep:prost"]
-# Chrome Trace JSON — always available with no extra dependency. The feature
-# exists so the backend can be named/selected uniformly (§48.8.4/§48.8.6); the
-# `chrome` module is compiled unconditionally.
-chrome = []
 # Intel ITT (VTune/Inspector) backend (§48.8.2). Bridges TraceEvents into Intel
 # ITT task annotations via the official `ittapi` crate (which links the static
 # `ittnotify` C library, compiled from vendored source — no system dependency).
@@ -26,10 +22,6 @@ chrome = []
 # to `ittapi`, so `unsafe_code` stays denied for this feature. When no
 # ITT collector (VTune) is attached, every annotation is an inert stub.
 itt = ["dep:ittapi"]
-# OpenTelemetry export (stretch, §48.8.6). Declared as an empty capability flag
-# for the same offline/deferred reasons as `itt`; becomes
-# `otel = ["dep:opentelemetry"]` when implemented.
-otel = []
 # CUPTI GPU kernel tracing (§48.8.3/§49). CUPTI is dlopen'd at runtime via
 # `libloading` (no link-time dependency on libcupti), so a build with this
 # feature still runs on machines without an NVIDIA driver — the collector

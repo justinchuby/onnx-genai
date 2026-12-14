@@ -120,6 +120,7 @@ fn limit_error(input: impl Into<String>, reason: impl Into<String>) -> LimitPars
 }
 
 /// Error returned while decoding the resource-governor YAML surface.
+#[non_exhaustive]
 #[derive(Debug, thiserror::Error)]
 pub enum EngineConfigError {
     #[error("failed to parse engine YAML resource limits: {0}; check serving.memory.limits syntax")]
@@ -981,6 +982,7 @@ impl Default for NgramSimpleConfig {
 }
 
 /// Built-in speculative candidate source.
+#[non_exhaustive]
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub enum SpeculativeMode {
     /// Disable speculative decoding.
@@ -2889,6 +2891,7 @@ pub enum GrammarSpelling {
 
 /// Built-in constrained decoding grammars. Prefix fields apply to raw text;
 /// leave them empty when response_projection owns the declared assistant prefill.
+#[non_exhaustive]
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum GenerateConstraint {
     /// A Lark envelope referencing independent `@parameter_N` JSON roots.
@@ -3462,6 +3465,7 @@ pub struct PrioritizedGenerateResult {
 }
 
 /// Why generation stopped.
+#[non_exhaustive]
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum FinishReason {
     /// A generated line failed its requested minimum indentation.

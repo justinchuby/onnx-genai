@@ -17,6 +17,7 @@ fn finish_reason_name(reason: &FinishReason) -> String {
         FinishReason::StopSequence { index } => format!("stop_sequence:{index}"),
         FinishReason::Length => "length".to_string(),
         FinishReason::ToolCalls => "tool_calls".to_string(),
+        _ => "stop".to_string(),
     }
 }
 
