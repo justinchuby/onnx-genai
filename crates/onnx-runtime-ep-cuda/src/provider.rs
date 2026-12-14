@@ -897,27 +897,6 @@ fn reservation_ladder_from_total(device_total: Option<usize>) -> Vec<usize> {
     ladder
 }
 
-fn dynamic_lending_enabled() -> bool {
-    dynamic_lending_enabled_for(
-        std::env::var("ONNX_GENAI_DYNAMIC_KV_WEIGHT_LENDING")
-            .ok()
-            .as_deref(),
-    )
-}
-
-/// Whether dynamic KV/weight mapped-allowance lending is active for this
-/// process (default on; opt out with `ONNX_GENAI_DYNAMIC_KV_WEIGHT_LENDING=0`).
-///
-/// This is the exact predicate that, together with managed no-spill and an
-/// on-demand-committing arena, decides in [`CudaExecutionProvider::adopt_memory_governor`]
-/// whether the weight-residency cache is registered as a reclaimable mapped
-/// holder. The engine loader queries it to gate elastic weight-budget sizing:
-/// lending the full-context KV reservation to weights is only safe when that
-/// reclaim path exists to give the space back as KV grows (issue #857).
-pub fn dynamic_kv_weight_lending_enabled() -> bool {
-    dynamic_lending_enabled()
-}
-
 fn mapped_attribution_role(
     _role: onnx_runtime_memory_api::MemoryRole,
 ) -> onnx_runtime_memory_api::MemoryRole {
@@ -925,15 +904,6 @@ fn mapped_attribution_role(
     // lifetimes can touch the same physical granule, so mapped attribution is
     // one arena zone even though their content leases/metrics remain distinct.
     onnx_runtime_memory_api::MemoryRole::Workspace { step_scoped: false }
-}
-
-fn dynamic_lending_enabled_for(value: Option<&str>) -> bool {
-    !value.is_some_and(|value| {
-        matches!(
-            value.trim().to_ascii_lowercase().as_str(),
-            "0" | "false" | "no" | "off"
-        )
-    })
 }
 
 /// Whether this provider runs the governed dynamic KV/weight lending strategy.
@@ -1254,6 +1224,7 @@ pub(crate) struct CudaAllocationDomain {
     ep_frees: Arc<AtomicU64>,
     closed: AtomicBool,
     device: DeviceId,
+    dynamic_kv_weight_lending: bool,
     #[cfg(any(test, feature = "gpu-tests"))]
     fail_next_allocation: AtomicBool,
     // Last: allocator/registration teardown can still enqueue physical work.
@@ -1329,9 +1300,11 @@ impl CudaAllocationDomain {
         governor: Option<Arc<dyn onnx_runtime_memory_governor::MemoryGovernor + Send + Sync>>,
         attribution: Arc<CudaMappedAttribution>,
         release_queue: Arc<CudaDeferredReleaseQueue>,
+        dynamic_kv_weight_lending: bool,
     ) -> Self {
         Self {
             device,
+            dynamic_kv_weight_lending,
             memory,
             memory_binding,
             governor,
@@ -1704,7 +1677,7 @@ impl CudaAllocationDomain {
         bytes: u64,
         role: onnx_runtime_memory_api::MemoryRole,
     ) -> Result<Option<onnx_runtime_memory_governor::MappedGrowthGrant>> {
-        if bytes == 0 || !dynamic_lending_enabled() || self.managed_vmm().is_none() {
+        if bytes == 0 || !self.dynamic_kv_weight_lending || self.managed_vmm().is_none() {
             return Ok(None);
         }
         let Some(governor) = self.governor.as_deref() else {
@@ -2115,7 +2088,7 @@ impl CudaExecutionProvider {
         let auto_dynamic_lending = auto_dynamic_lending_for(
             governor.is_some(),
             &offload_policy,
-            dynamic_lending_enabled(),
+            offload_policy.dynamic_kv_weight_lending,
         );
         // The queue exists before the allocator does: the VMM arena's
         // reservations hand their teardown to it, so no reservation `Drop`
@@ -2284,6 +2257,7 @@ impl CudaExecutionProvider {
                 governor.clone(),
                 attribution,
                 release_queue,
+                offload_policy.dynamic_kv_weight_lending,
             )),
             route_residency_config,
             artifact_provider_id,
@@ -2793,7 +2767,10 @@ impl CudaExecutionProvider {
         let provider = Self::from_config_with_contract(
             ordinal,
             CudaProviderConfig {
-                offload_policy: DeviceOffloadPolicy::default(),
+                offload_policy: DeviceOffloadPolicy {
+                    dynamic_kv_weight_lending: false,
+                    ..DeviceOffloadPolicy::default()
+                },
                 governor: Some(governor),
                 manager: None,
                 route_residency_config: ExecutorRouteResidencyConfig::Disabled,
@@ -4941,7 +4918,7 @@ impl ExecutionProvider for CudaExecutionProvider {
     fn allocate(&self, size: usize, alignment: usize) -> Result<DeviceBuffer> {
         self.allocation_domain
             .reject_injected_allocation_failure(size)?;
-        if dynamic_lending_enabled()
+        if self.allocation_domain.dynamic_kv_weight_lending
             && let Some(arena) = self.allocation_domain.managed_vmm()
             && let Some(governor) = self.allocation_domain.governor.as_deref()
             && let Some(requester) =
@@ -6099,7 +6076,7 @@ impl ExecutionProvider for CudaExecutionProvider {
                 ))
             })?;
         if self.offload_policy.managed_no_spill
-            && dynamic_lending_enabled()
+            && self.offload_policy.dynamic_kv_weight_lending
             && self.mapped_reclaim_registration.get().is_none()
         {
             let reclaimable: Arc<dyn onnx_runtime_memory_governor::ReclaimableMappedHolder> =
@@ -7004,6 +6981,7 @@ extern "C" __global__ void spin_delay(long long spin) {
             Some(governor),
             Arc::new(CudaMappedAttribution::default()),
             queue,
+            true,
         ))
     }
 
@@ -7454,13 +7432,26 @@ extern "C" __global__ void spin_delay(long long spin) {
     }
 
     #[test]
-    fn dynamic_lending_is_on_by_default_with_behavior_safe_opt_outs() {
-        assert!(dynamic_lending_enabled_for(None));
-        assert!(dynamic_lending_enabled_for(Some("1")));
-        assert!(dynamic_lending_enabled_for(Some("true")));
-        for disabled in ["0", " false ", "NO", "Off"] {
-            assert!(!dynamic_lending_enabled_for(Some(disabled)));
-        }
+    fn dynamic_lending_policy_defaults_to_enabled() {
+        let policy = DeviceOffloadPolicy::default();
+        assert!(policy.dynamic_kv_weight_lending);
+        assert!(auto_dynamic_lending_for(
+            true,
+            &DeviceOffloadPolicy {
+                managed_no_spill: true,
+                ..policy
+            },
+            policy.dynamic_kv_weight_lending,
+        ));
+        assert!(!auto_dynamic_lending_for(
+            true,
+            &DeviceOffloadPolicy {
+                managed_no_spill: true,
+                dynamic_kv_weight_lending: false,
+                ..policy
+            },
+            false,
+        ));
     }
 
     #[test]
