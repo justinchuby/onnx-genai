@@ -276,15 +276,18 @@ ORT_BACKED = frozenset(
     }
 )
 
-def workspace_packages() -> set[str]:
-    metadata = json.loads(
+def workspace_metadata() -> dict:
+    return json.loads(
         subprocess.check_output(
             ["cargo", "metadata", "--no-deps", "--format-version", "1"],
             cwd=ROOT,
             text=True,
         )
     )
-    return {package["name"] for package in metadata["packages"]}
+
+
+def workspace_packages() -> set[str]:
+    return {package["name"] for package in workspace_metadata()["packages"]}
 
 
 def package_args(packages: list[str]) -> str:
@@ -493,7 +496,61 @@ def linted_packages() -> set[str]:
     return linted
 
 
-def verify(simulate_missing: str | None = None, simulate_unlinted: str | None = None) -> int:
+# Explicit, shrinking allowlist of pre-existing `onnx-runtime-* -> onnx-genai-*`
+# dependency edges (`(crate, section, dep)`). Any new inverted runtime->genai
+# dependency is rejected by `verify()`, and stale entries must be removed as
+# each edge is retired.
+ALLOWED_RUNTIME_TO_GENAI_DEPS = frozenset(
+    {
+        ("onnx-runtime-ep-api", "dependencies", "onnx-genai-ort-sys"),
+        ("onnx-runtime-ep-cpu-plugin", "dev-dependencies", "onnx-genai-ort-sys"),
+        ("onnx-runtime-ep-cuda", "build-dependencies", "onnx-genai-cuda-version-guard"),
+        ("onnx-runtime-ep-cuda", "dependencies", "onnx-genai-cuda-version-guard"),
+        ("onnx-runtime-ep-cuda-plugin", "dev-dependencies", "onnx-genai-ort-sys"),
+        ("onnx-runtime-ep-plugin", "dependencies", "onnx-genai-ort-sys"),
+        ("onnx-runtime-ep-shared-mock-plugin", "dev-dependencies", "onnx-genai-ort-sys"),
+        ("onnx-runtime-ort-testkit", "dependencies", "onnx-genai-ort-sys"),
+        ("onnx-runtime-python", "dependencies", "onnx-genai-engine"),
+        ("onnx-runtime-tracer", "dependencies", "onnx-genai-cuda-version-guard"),
+    }
+)
+
+
+def extract_runtime_to_genai_dep_edges(metadata: dict) -> set[tuple[str, str, str]]:
+    """Extract canonical `(package, section, dep)` edges from `onnx-runtime-*` to `onnx-genai-*`.
+
+    Uses Cargo's resolved metadata so target-specific dependencies and renamed
+    dependencies (`foo = { package = "onnx-genai-..." }`) are inspected by
+    canonical package name rather than raw TOML keys.
+    """
+    kind_to_section = {
+        None: "dependencies",
+        "dev": "dev-dependencies",
+        "build": "build-dependencies",
+    }
+    edges: set[tuple[str, str, str]] = set()
+    for package in metadata.get("packages", []):
+        name = package.get("name", "")
+        if not name.startswith("onnx-runtime-"):
+            continue
+        for dep in package.get("dependencies", []):
+            dep_name = dep.get("name", "")
+            if dep_name.startswith("onnx-genai-"):
+                section = kind_to_section.get(dep.get("kind"), str(dep.get("kind")))
+                edges.add((name, section, dep_name))
+    return edges
+
+
+def runtime_to_genai_dep_edges() -> set[tuple[str, str, str]]:
+    """Return all `(package, section, dep)` edges from `onnx-runtime-*` to `onnx-genai-*`."""
+    return extract_runtime_to_genai_dep_edges(workspace_metadata())
+
+
+def verify(
+    simulate_missing: str | None = None,
+    simulate_unlinted: str | None = None,
+    simulate_inverted_dep: tuple[str, str, str] | None = None,
+) -> int:
     packages = workspace_packages()
     tested = (
         set(lane_packages("offline-linux"))
@@ -570,6 +627,28 @@ def verify(simulate_missing: str | None = None, simulate_unlinted: str | None = 
             "such a reason.",
             file=sys.stderr,
         )
+    inverted_edges = runtime_to_genai_dep_edges()
+    if simulate_inverted_dep is not None:
+        inverted_edges.add(simulate_inverted_dep)
+    unexpected_inverted = sorted(inverted_edges - ALLOWED_RUNTIME_TO_GENAI_DEPS)
+    stale_inverted = sorted(ALLOWED_RUNTIME_TO_GENAI_DEPS - inverted_edges)
+    if unexpected_inverted or stale_inverted:
+        failed = True
+        print("Workspace layer dependency-direction check failed.", file=sys.stderr)
+        if unexpected_inverted:
+            print(
+                "Disallowed `onnx-runtime-* -> onnx-genai-*` dependency edge(s):",
+                file=sys.stderr,
+            )
+            for pkg, section, dep in unexpected_inverted:
+                print(f"  - {pkg} ({section}) -> {dep}", file=sys.stderr)
+        if stale_inverted:
+            print(
+                "Stale ALLOWED_RUNTIME_TO_GENAI_DEPS entry(ies) — remove retired edges:",
+                file=sys.stderr,
+            )
+            for pkg, section, dep in stale_inverted:
+                print(f"  - {pkg} ({section}) -> {dep}", file=sys.stderr)
     if failed:
         return 1
     print(
@@ -578,6 +657,9 @@ def verify(simulate_missing: str | None = None, simulate_unlinted: str | None = 
     print(
         f"workspace lint coverage ok: {len(packages) - len(LINT_EXEMPT)} linted by "
         f"{len(commands)} clippy invocation(s), {len(LINT_EXEMPT)} lint-exempt"
+    )
+    print(
+        f"workspace layer dependency direction ok: {len(inverted_edges)} allowlisted legacy edge(s)"
     )
     return 0
 
@@ -3113,6 +3195,19 @@ def _self_test_arms() -> tuple[int, int]:
             {"simulate_unlinted": "onnx-genai-bench"},
             0,
             [],
+        ),
+        (
+            "verify --simulate-inverted-dep onnx-runtime-session -> onnx-genai-runtime-config",
+            verify,
+            {
+                "simulate_inverted_dep": (
+                    "onnx-runtime-session",
+                    "dependencies",
+                    "onnx-genai-runtime-config",
+                )
+            },
+            1,
+            ["onnx-runtime-session", "onnx-genai-runtime-config"],
         ),
         ("verify-required-tier (control)", verify_required_tier, {}, 0, []),
         # Driven through the real entry point, not the helper: the defect this
