@@ -9413,7 +9413,11 @@ fn metal_v5_topk_rolling_large_channels_matches_reference() -> anyhow::Result<()
     use onnx_runtime_ir::{Attribute, DataType, Node, NodeId, TensorData, WeightRef, static_shape};
 
     let device = metal_device()?;
-    for (channels, k, masked_from) in [(4096usize, 512usize, 2600usize), (8192, 1024, 4100)] {
+    for (channels, k, masked_from) in [
+        (4096usize, 512usize, 2600usize),
+        (8192, 1024, 4100),
+        (65_536, 512, 65_536),
+    ] {
         let mut graph = ir();
         graph.opset_imports.insert(String::new(), 23);
         let src_id = graph.create_value(DataType::Float32, static_shape([1, 1, channels]));
@@ -11663,5 +11667,342 @@ fn metal_v5_scatter_in_place_host_alias_single_and_multi_row_matches_reference()
         unsafe { std::slice::from_raw_parts(ptr_v, numel) },
         expected_v
     );
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires the primitive Drift Metal backend"]
+fn metal_v5_sparse_indexed_attention_decode_and_prefill_matches_reference() -> anyhow::Result<()> {
+    use onnx_runtime_ep_api::float8_cast::{CastAttributes, Float8};
+    use onnx_runtime_ep_api::{DevicePtr, DevicePtrMut, TensorMut, TensorView};
+    use onnx_runtime_ir::{
+        Attribute, DataType, DeviceId, Graph, Node, NodeId, TensorData, WeightRef, static_shape,
+    };
+
+    let (_path, backend) = crate::selected_backend(None).map_err(anyhow::Error::msg)?;
+    let device = metal_device()?;
+    let tensor_ops = device.supports_tensor_ops()?;
+    let opts =
+        CastAttributes::defaults(19).resolve("Cast", DataType::Float32, DataType::Float8E4M3FN)?;
+    let cpu = DeviceId::cpu();
+
+    // Test both single-query decode (S=1) and multi-query prefill (S=6, including
+    // an all-invalid row, duplicate indices, negative & OOB indices, and Qwen4's
+    // exact W=2052, D=256 geometry exercising slot_w=4096 and multi-item chunks).
+    let (heads, kv_heads, keys, depth, count) = (16usize, 2usize, 16_384usize, 256usize, 2052usize);
+    let scale = 1.0f32 / (depth as f32).sqrt();
+
+    let vk: Vec<u8> = (0..kv_heads * keys * depth)
+        .map(|i| Float8::E4M3FN.encode((((i * 13 + 7) % 19) as f64 - 9.0) * 0.07, opts))
+        .collect();
+    let vv: Vec<u8> = (0..kv_heads * keys * depth)
+        .map(|i| Float8::E4M3FN.encode((((i * 17 + 3) % 21) as f64 - 10.0) * 0.06, opts))
+        .collect();
+
+    for queries in [1usize, 6usize] {
+        let mut graph = Graph::new();
+        graph.opset_imports.insert(String::new(), 23);
+        let q_id = graph.create_value(DataType::Float32, static_shape([1, heads, queries, depth]));
+        let k_f8 = graph.create_value(
+            DataType::Float8E4M3FN,
+            static_shape([1, kv_heads, keys, depth]),
+        );
+        let v_f8 = graph.create_value(
+            DataType::Float8E4M3FN,
+            static_shape([1, kv_heads, keys, depth]),
+        );
+        let idx_id = graph.create_value(DataType::Int64, static_shape([1, queries, count]));
+        graph.add_input(q_id);
+        graph.add_input(k_f8);
+        graph.add_input(v_f8);
+        graph.add_input(idx_id);
+
+        let add_i64_scalar = |g: &mut Graph, val: i64| {
+            let id = g.create_value(DataType::Int64, static_shape([]));
+            g.set_initializer(
+                id,
+                WeightRef::Inline(std::sync::Arc::new(TensorData::from_raw(
+                    DataType::Int64,
+                    vec![],
+                    val.to_le_bytes().to_vec(),
+                ))),
+            );
+            id
+        };
+        let zero = add_i64_scalar(&mut graph, 0);
+        let width_c = add_i64_scalar(&mut graph, keys as i64);
+        let last_c = add_i64_scalar(&mut graph, (keys - 1) as i64);
+        let shape_val = graph.create_value(DataType::Int64, static_shape([3]));
+        graph.set_initializer(
+            shape_val,
+            WeightRef::Inline(std::sync::Arc::new(TensorData::from_raw(
+                DataType::Int64,
+                vec![3],
+                [1i64, queries as i64, keys as i64]
+                    .into_iter()
+                    .flat_map(i64::to_le_bytes)
+                    .collect(),
+            ))),
+        );
+        let unsq_axes = graph.create_value(DataType::Int64, static_shape([1]));
+        graph.set_initializer(
+            unsq_axes,
+            WeightRef::Inline(std::sync::Arc::new(TensorData::from_raw(
+                DataType::Int64,
+                vec![1],
+                1i64.to_le_bytes().to_vec(),
+            ))),
+        );
+
+        let empty = graph.create_value(DataType::Int64, static_shape([1, queries, keys]));
+        let mut cos = Node::new(
+            NodeId(0),
+            "ConstantOfShape",
+            vec![Some(shape_val)],
+            vec![empty],
+        );
+        cos.attributes.insert(
+            "value".into(),
+            Attribute::Tensor(TensorData::from_raw(
+                DataType::Int64,
+                vec![1],
+                0i64.to_le_bytes().to_vec(),
+            )),
+        );
+        graph.insert_node(cos);
+        let low = graph.create_value(DataType::Bool, static_shape([1, queries, count]));
+        graph.insert_node(Node::new(
+            NodeId(1),
+            "GreaterOrEqual",
+            vec![Some(idx_id), Some(zero)],
+            vec![low],
+        ));
+        let high = graph.create_value(DataType::Bool, static_shape([1, queries, count]));
+        graph.insert_node(Node::new(
+            NodeId(2),
+            "Less",
+            vec![Some(idx_id), Some(width_c)],
+            vec![high],
+        ));
+        let valid = graph.create_value(DataType::Bool, static_shape([1, queries, count]));
+        graph.insert_node(Node::new(
+            NodeId(3),
+            "And",
+            vec![Some(low), Some(high)],
+            vec![valid],
+        ));
+        let updates = graph.create_value(DataType::Int64, static_shape([1, queries, count]));
+        let mut c_upd = Node::new(NodeId(4), "Cast", vec![Some(valid)], vec![updates]);
+        c_upd
+            .attributes
+            .insert("to".into(), Attribute::Int(DataType::Int64 as i64));
+        graph.insert_node(c_upd);
+        let clo = graph.create_value(DataType::Int64, static_shape([1, queries, count]));
+        graph.insert_node(Node::new(
+            NodeId(5),
+            "Max",
+            vec![Some(idx_id), Some(zero)],
+            vec![clo],
+        ));
+        let safe = graph.create_value(DataType::Int64, static_shape([1, queries, count]));
+        graph.insert_node(Node::new(
+            NodeId(6),
+            "Min",
+            vec![Some(clo), Some(last_c)],
+            vec![safe],
+        ));
+        let counts = graph.create_value(DataType::Int64, static_shape([1, queries, keys]));
+        let mut sc = Node::new(
+            NodeId(7),
+            "ScatterElements",
+            vec![Some(empty), Some(safe), Some(updates)],
+            vec![counts],
+        );
+        sc.attributes.insert("axis".into(), Attribute::Int(-1));
+        sc.attributes
+            .insert("reduction".into(), Attribute::String(b"add".to_vec()));
+        graph.insert_node(sc);
+        let vis = graph.create_value(DataType::Bool, static_shape([1, queries, keys]));
+        graph.insert_node(Node::new(
+            NodeId(8),
+            "Greater",
+            vec![Some(counts), Some(zero)],
+            vec![vis],
+        ));
+        let mask_4d = graph.create_value(DataType::Bool, static_shape([1, 1, queries, keys]));
+        graph.insert_node(Node::new(
+            NodeId(9),
+            "Unsqueeze",
+            vec![Some(vis), Some(unsq_axes)],
+            vec![mask_4d],
+        ));
+
+        let k_f32 = graph.create_value(DataType::Float32, static_shape([1, kv_heads, keys, depth]));
+        let mut ck = Node::new(NodeId(10), "Cast", vec![Some(k_f8)], vec![k_f32]);
+        ck.attributes
+            .insert("to".into(), Attribute::Int(DataType::Float32 as i64));
+        graph.insert_node(ck);
+        let v_f32 = graph.create_value(DataType::Float32, static_shape([1, kv_heads, keys, depth]));
+        let mut cv = Node::new(NodeId(11), "Cast", vec![Some(v_f8)], vec![v_f32]);
+        cv.attributes
+            .insert("to".into(), Attribute::Int(DataType::Float32 as i64));
+        graph.insert_node(cv);
+
+        let out_id =
+            graph.create_value(DataType::Float32, static_shape([1, heads, queries, depth]));
+        let mut attn = Node::new(
+            NodeId(12),
+            "Attention",
+            vec![Some(q_id), Some(k_f32), Some(v_f32), Some(mask_4d)],
+            vec![out_id],
+        );
+        attn.attributes
+            .insert("scale".into(), Attribute::Float(scale));
+        graph.insert_node(attn);
+        graph.add_output(out_id);
+
+        let kernel = crate::drift::graph::prepare(backend.primitive_api.clone(), &graph)?;
+        let vq: Vec<f32> = (0..heads * queries * depth)
+            .map(|i| (((i * 19 + 5) % 23) as f32 - 11.0) * 0.08)
+            .collect();
+        let mut host_idx = vec![-1i64; queries * count];
+        for q in 0..queries {
+            if q == 3 {
+                // All-invalid row must produce exact zeros.
+                continue;
+            }
+            for c in 0..count {
+                host_idx[q * count + c] = if c % 11 == 0 {
+                    -5
+                } else if c % 13 == 0 {
+                    keys as i64 + 7
+                } else if c % 7 == 0 {
+                    // Duplicate an earlier index
+                    ((q * 37 + (c / 2) * 19) % keys) as i64
+                } else {
+                    ((q * 53 + (count - 1 - c) * 29) % keys) as i64
+                };
+            }
+        }
+        let mut actual = vec![0.0f32; heads * queries * depth];
+        kernel.execute(
+            &[
+                TensorView::new(
+                    DevicePtr(vq.as_ptr().cast()),
+                    DataType::Float32,
+                    &[1, heads, queries, depth],
+                    &[
+                        (heads * queries * depth) as i64,
+                        (queries * depth) as i64,
+                        depth as i64,
+                        1,
+                    ],
+                    cpu,
+                ),
+                TensorView::new(
+                    DevicePtr(vk.as_ptr().cast()),
+                    DataType::Float8E4M3FN,
+                    &[1, kv_heads, keys, depth],
+                    &[
+                        (kv_heads * keys * depth) as i64,
+                        (keys * depth) as i64,
+                        depth as i64,
+                        1,
+                    ],
+                    cpu,
+                ),
+                TensorView::new(
+                    DevicePtr(vv.as_ptr().cast()),
+                    DataType::Float8E4M3FN,
+                    &[1, kv_heads, keys, depth],
+                    &[
+                        (kv_heads * keys * depth) as i64,
+                        (keys * depth) as i64,
+                        depth as i64,
+                        1,
+                    ],
+                    cpu,
+                ),
+                TensorView::new(
+                    DevicePtr(host_idx.as_ptr().cast()),
+                    DataType::Int64,
+                    &[1, queries, count],
+                    &[(queries * count) as i64, count as i64, 1],
+                    cpu,
+                ),
+            ],
+            &mut [TensorMut::new(
+                DevicePtrMut(actual.as_mut_ptr().cast()),
+                DataType::Float32,
+                &[1, heads, queries, depth],
+                &[
+                    (heads * queries * depth) as i64,
+                    (queries * depth) as i64,
+                    depth as i64,
+                    1,
+                ],
+                cpu,
+            )],
+        )?;
+
+        let mut expected = vec![0.0f32; heads * queries * depth];
+        for q in 0..queries {
+            let mut uniq: Vec<usize> = host_idx[q * count..(q + 1) * count]
+                .iter()
+                .copied()
+                .filter(|&k| k >= 0 && (k as usize) < keys)
+                .map(|k| k as usize)
+                .collect();
+            uniq.sort_unstable();
+            uniq.dedup();
+            if uniq.is_empty() {
+                continue;
+            }
+            for h in 0..heads {
+                let kh = (h * kv_heads) / heads;
+                let mut scores = Vec::with_capacity(uniq.len());
+                let mut max_s = f32::NEG_INFINITY;
+                for &k in &uniq {
+                    let mut dot = 0.0f32;
+                    for d in 0..depth {
+                        let qv = vq[(h * queries + q) * depth + d];
+                        let kv = Float8::E4M3FN.decode(vk[(kh * keys + k) * depth + d]) as f32;
+                        dot += qv * kv;
+                    }
+                    let s = dot * scale;
+                    scores.push(s);
+                    max_s = max_s.max(s);
+                }
+                let exps: Vec<f32> = scores.iter().map(|&s| (s - max_s).exp()).collect();
+                let sum: f32 = exps.iter().sum();
+                for d in 0..depth {
+                    let mut acc = 0.0f32;
+                    for (&k, &w) in uniq.iter().zip(&exps) {
+                        let vv_f = Float8::E4M3FN.decode(vv[(kh * keys + k) * depth + d]) as f32;
+                        acc += (w / sum) * vv_f;
+                    }
+                    expected[(h * queries + q) * depth + d] = acc;
+                }
+            }
+        }
+        let tol = if queries > 1 && tensor_ops {
+            2e-3
+        } else {
+            1e-4
+        };
+        assert!(
+            actual.iter().all(|v| v.is_finite()),
+            "sparse-indexed Attention produced nonfinite output (queries={queries}, tensor_ops={tensor_ops})"
+        );
+        let max_diff = actual
+            .iter()
+            .zip(&expected)
+            .map(|(a, b)| (a - b).abs())
+            .fold(0.0f32, f32::max);
+        assert!(
+            max_diff < tol,
+            "sparse-indexed Attention mismatch (queries={queries}, tensor_ops={tensor_ops}): max_diff={max_diff} (tol={tol})"
+        );
+    }
     Ok(())
 }

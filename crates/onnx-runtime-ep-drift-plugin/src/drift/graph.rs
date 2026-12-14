@@ -2991,9 +2991,105 @@ fn compile_graph(
         }
     }
     let mut visibility_bounds = HashMap::new();
+    // Fuse private `DriftIndexVisibility(indices [1, S, W]) -> Unsqueeze -> Attention`
+    // directly into compact sparse-indexed Attention, skipping the O(S * ctx) bool mask.
+    let mut sparse_attention_indices: HashMap<NodeId, (ValueId, usize)> = HashMap::new();
+    if subgroup && builder.supports_x_workgroup(128)? {
+        for &nid in &order {
+            let vis = graph.node(nid);
+            if vis.domain != onnx_runtime_ir::RUNTIME_DOMAIN
+                || vis.op_type != super::visibility::OP
+                || vis.version != Some(1)
+            {
+                continue;
+            }
+            let ([Some(src_indices)], [Some(vis_out)]) =
+                (vis.inputs.as_slice(), vis.outputs.as_slice())
+            else {
+                continue;
+            };
+            if graph.value(*src_indices).dtype != DataType::Int64
+                || graph.value(*vis_out).dtype != DataType::Bool
+                || graph.outputs.contains(vis_out)
+            {
+                continue;
+            }
+            let (Ok(src_shape), Ok(vis_shape)) = (
+                logical_shape(graph, *src_indices),
+                logical_shape(graph, *vis_out),
+            ) else {
+                continue;
+            };
+            let ([1, s_rows, count], [1, v_rows, width]) =
+                (src_shape.as_slice(), vis_shape.as_slice())
+            else {
+                continue;
+            };
+            if *s_rows == 0
+                || s_rows != v_rows
+                || !(1..=super::visibility::MAX_COMPACT_COUNT).contains(count)
+                || !(1..=1_048_576).contains(width)
+            {
+                continue;
+            }
+            let vis_consumers = graph.consumers(*vis_out);
+            let [unsq_id] = vis_consumers.as_slice() else {
+                continue;
+            };
+            let unsq = graph.node(*unsq_id);
+            if !unsq.is_default_domain()
+                || unsq.op_type != "Unsqueeze"
+                || !unsq.overload.is_empty()
+                || unsq.has_runtime_artifact()
+            {
+                continue;
+            }
+            let [Some(attn_mask)] = unsq.outputs.as_slice() else {
+                continue;
+            };
+            if graph.outputs.contains(attn_mask)
+                || logical_shape(graph, *attn_mask).ok().as_deref()
+                    != Some(&[1, 1, *v_rows, *width])
+            {
+                continue;
+            }
+            let mask_uses = graph.uses(*attn_mask);
+            let [(attn_id, 3)] = mask_uses.as_slice() else {
+                continue;
+            };
+            let attn = graph.node(*attn_id);
+            let attn_opset = graph.effective_opset(attn).unwrap_or(0);
+            let Some(spec) = crate::attention::AttentionSpec::parse(attn, attn_opset) else {
+                continue;
+            };
+            if attn.outputs.len() != 1 || attn.inputs.get(4).is_some_and(Option::is_some) {
+                continue;
+            }
+            let attn_shapes = attn
+                .inputs
+                .iter()
+                .map(|id| id.map_or(Ok(Vec::new()), |id| logical_shape(graph, id)))
+                .collect::<Result<Vec<_>>>();
+            let Ok(attn_shapes) = attn_shapes else {
+                continue;
+            };
+            if spec.supports_sparse_indexed(&attn_shapes, *v_rows, *width) {
+                skipped_views.insert(nid);
+                skipped_views.insert(*unsq_id);
+                sparse_attention_indices.insert(*attn_id, (*src_indices, *width));
+            }
+        }
+        if graph_timer().is_some() && !sparse_attention_indices.is_empty() {
+            eprintln!(
+                "drift-sparse-indexed-attention count={}",
+                sparse_attention_indices.len()
+            );
+        }
+    }
     for id in order {
         let node = graph.node(id);
         if fused_visibility_bound
+            && !skipped_views.contains(&id)
             && node.domain == onnx_runtime_ir::RUNTIME_DOMAIN
             && node.op_type == super::visibility::OP
             && node.version == Some(1)
@@ -4489,11 +4585,16 @@ MAIN_FUNCTION($0) {{
                         .map(|shape| shape.unwrap_or_default())
                 })
                 .collect::<Result<Vec<_>>>()?;
+            let sparse_source = sparse_attention_indices.remove(&id);
             let inputs = node
                 .inputs
                 .iter()
                 .zip(&shapes)
-                .map(|(slot, shape)| {
+                .enumerate()
+                .map(|(idx, (slot, shape))| {
+                    if idx == 3 && sparse_source.is_some() {
+                        return Ok(None);
+                    }
                     let empty_cache = shape.contains(&0);
                     slot.filter(|_| !empty_cache)
                         .map(|id| {
@@ -4522,74 +4623,91 @@ MAIN_FUNCTION($0) {{
                     "whole-graph Attention requires FP32 input and cache, with an optional FP32 bias or BOOL mask",
                 ));
             }
-            // Small masks are cheaper to scan without a separate shared pass.
-            let limit = if bool_mask
-                && let Some(mask) = node.inputs.get(3).copied().flatten()
-                && let [1, 1, 1, keys] = *shapes[3].as_slice()
-                && (1024..=1_048_576).contains(&keys)
-                && (graph.uses(mask).len() > 1
-                    || (parallel_mask_bounds
-                        && keys.is_multiple_of(4)
-                        && (1025..=1_048_576).contains(&keys)))
-                && matches!(shapes[0].as_slice(), [1, _, 1, _])
-                && matches!(shapes[1].as_slice(), [1, _, width, _] if *width == keys)
-                && node.inputs.get(4).is_none_or(Option::is_none)
-            {
-                let limit = match shared_mask_bounds.entry(mask) {
-                    std::collections::hash_map::Entry::Occupied(entry) => entry.into_mut(),
-                    std::collections::hash_map::Entry::Vacant(entry) => {
-                        let fused_limit = graph
-                            .value(mask)
-                            .producer
-                            .map(|id| graph.node(id))
-                            .filter(|node| node.is_default_domain() && node.op_type == "Unsqueeze")
-                            .and_then(|view| view.inputs.first().copied().flatten())
-                            .and_then(|source| visibility_bounds.get(&source))
-                            .cloned();
-                        let limit = if let Some(limit) = fused_limit {
-                            limit
-                        } else {
-                            let mask = inputs[3].as_ref().expect("boolean mask input");
-                            crate::attention::mask_bound(
-                                &mut builder,
-                                mask,
-                                parallel_mask_bounds
-                                    && (1025..=bounded_decode_keys).contains(&keys),
-                            )?
-                        };
-                        entry.insert(limit)
+            let flat_caches = [1, 2].map(|slot| {
+                let id = node.inputs.get(slot).copied().flatten()?;
+                if let Some(&src) = packed_cache_casts.get(&id) {
+                    match graph.value(src).dtype {
+                        DataType::Float8E4M3FN => Some(crate::attention::FlatCache::PackedF8E4M3),
+                        _ => Some(crate::attention::FlatCache::PackedF16),
                     }
-                };
-                Some(limit.clone())
+                } else {
+                    flat_cache_layouts
+                        .contains_key(&id)
+                        .then_some(crate::attention::FlatCache::Float32)
+                }
+            });
+            let results = if let Some((src_indices_id, width)) = sparse_source {
+                let src_indices = bind_value(graph, &mut builder, &mut values, src_indices_id)?;
+                let (unique_keys, counts) =
+                    super::visibility::emit_compact_indices(&mut builder, &src_indices, width)?;
+                attention
+                    .emit_graph_sparse_indexed(
+                        &mut builder,
+                        &inputs,
+                        &shapes,
+                        flat_caches,
+                        unique_keys,
+                        counts,
+                    )
+                    .map_err(|error| unsupported(node, error))?
             } else {
-                None
-            };
-            let results = attention
-                .emit_graph(
-                    &mut builder,
-                    &inputs,
-                    &shapes,
-                    bool_mask,
-                    [1, 2].map(|slot| {
-                        let id = node.inputs.get(slot).copied().flatten()?;
-                        if let Some(&src) = packed_cache_casts.get(&id) {
-                            match graph.value(src).dtype {
-                                DataType::Float8E4M3FN => {
-                                    Some(crate::attention::FlatCache::PackedF8E4M3)
-                                }
-                                _ => Some(crate::attention::FlatCache::PackedF16),
-                            }
-                        } else {
-                            flat_cache_layouts
-                                .contains_key(&id)
-                                .then_some(crate::attention::FlatCache::Float32)
+                // Small masks are cheaper to scan without a separate shared pass.
+                let limit = if bool_mask
+                    && let Some(mask) = node.inputs.get(3).copied().flatten()
+                    && let [1, 1, 1, keys] = *shapes[3].as_slice()
+                    && (1024..=1_048_576).contains(&keys)
+                    && (graph.uses(mask).len() > 1
+                        || (parallel_mask_bounds
+                            && keys.is_multiple_of(4)
+                            && (1025..=1_048_576).contains(&keys)))
+                    && matches!(shapes[0].as_slice(), [1, _, 1, _])
+                    && matches!(shapes[1].as_slice(), [1, _, width, _] if *width == keys)
+                    && node.inputs.get(4).is_none_or(Option::is_none)
+                {
+                    let limit = match shared_mask_bounds.entry(mask) {
+                        std::collections::hash_map::Entry::Occupied(entry) => entry.into_mut(),
+                        std::collections::hash_map::Entry::Vacant(entry) => {
+                            let fused_limit = graph
+                                .value(mask)
+                                .producer
+                                .map(|id| graph.node(id))
+                                .filter(|node| {
+                                    node.is_default_domain() && node.op_type == "Unsqueeze"
+                                })
+                                .and_then(|view| view.inputs.first().copied().flatten())
+                                .and_then(|source| visibility_bounds.get(&source))
+                                .cloned();
+                            let limit = if let Some(limit) = fused_limit {
+                                limit
+                            } else {
+                                let mask = inputs[3].as_ref().expect("boolean mask input");
+                                crate::attention::mask_bound(
+                                    &mut builder,
+                                    mask,
+                                    parallel_mask_bounds
+                                        && (1025..=bounded_decode_keys).contains(&keys),
+                                )?
+                            };
+                            entry.insert(limit)
                         }
-                    }),
-                    limit,
-                    bounded_decode_keys as i32,
-                    subgroup,
-                )
-                .map_err(|error| unsupported(node, error))?;
+                    };
+                    Some(limit.clone())
+                } else {
+                    None
+                };
+                attention
+                    .emit_graph(
+                        &mut builder,
+                        &inputs,
+                        &shapes,
+                        bool_mask,
+                        flat_caches,
+                        limit,
+                        bounded_decode_keys as i32,
+                        subgroup,
+                    )
+                    .map_err(|error| unsupported(node, error))?
+            };
             for (output, result) in node.output_values().zip(results) {
                 if result.shape() != tensor(graph, output)?.shape() {
                     return Err(unsupported(

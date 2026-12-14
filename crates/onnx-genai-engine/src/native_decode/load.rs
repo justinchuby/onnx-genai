@@ -1586,6 +1586,46 @@ impl NativeDecodeSession {
                 "private compact GQA requires paired Host state ports on the non-aliasing Native CPU path; lower an admitted sliding-attention decoder"
             );
         }
+        let has_sparse_indexed_attention = has_plugin_fused && {
+            let mut saw_attention = false;
+            let mut all_sparse = true;
+            for node in session.graph().nodes.values() {
+                let Some(body) = onnx_runtime_session::plugin_shape_graph(node) else {
+                    continue;
+                };
+                for attn in body.nodes.values() {
+                    if !attn.is_default_domain() || attn.op_type != "Attention" {
+                        continue;
+                    }
+                    saw_attention = true;
+                    let is_sparse_vis = attn
+                        .inputs
+                        .get(3)
+                        .copied()
+                        .flatten()
+                        .and_then(|mask| body.value(mask).producer)
+                        .map(|pid| body.node(pid))
+                        .filter(|unsq| unsq.is_default_domain() && unsq.op_type == "Unsqueeze")
+                        .and_then(|unsq| unsq.inputs.first().copied().flatten())
+                        .and_then(|vis| body.value(vis).producer)
+                        .map(|pid| body.node(pid))
+                        .filter(|gt| gt.is_default_domain() && gt.op_type == "Greater")
+                        .and_then(|gt| gt.inputs.first().copied().flatten())
+                        .and_then(|cnt| body.value(cnt).producer)
+                        .map(|pid| body.node(pid))
+                        .is_some_and(|sc| {
+                            sc.is_default_domain()
+                                && sc.op_type == "ScatterElements"
+                                && sc.attr("reduction").and_then(|v| v.as_str()) == Some("add")
+                        });
+                    if !is_sparse_vis {
+                        all_sparse = false;
+                        break;
+                    }
+                }
+            }
+            saw_attention && all_sparse
+        };
         let mut decoder = Self {
             program_context: None,
             target_verification: onnx_genai_metadata::TargetVerification::Sequential,
@@ -1636,6 +1676,7 @@ impl NativeDecodeSession {
             last_conditioning: None,
             uses_decode_pool,
             has_plugin_fused,
+            has_sparse_indexed_attention,
             #[cfg(target_os = "macos")]
             retained_host_kv_allocator: None,
             position_rank,
