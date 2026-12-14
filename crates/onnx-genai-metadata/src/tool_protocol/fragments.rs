@@ -240,9 +240,10 @@ pub(super) fn parse_json(input: &str) -> ToolParseOutcome {
     }
 }
 
-pub(super) fn snapshot(
+pub(super) fn snapshot_with_schemas(
     protocol: ToolProtocol,
     input: &str,
+    schemas: Option<&std::collections::BTreeMap<String, Value>>,
 ) -> Result<Vec<ToolCallFragment>, String> {
     match protocol {
         ToolProtocol::TaggedJsonV1 => {
@@ -270,6 +271,9 @@ pub(super) fn snapshot(
                 }
             }
             Ok(fragments)
+        }
+        ToolProtocol::TaggedFunctionXmlV1 => {
+            super::tagged_function_xml::fragments_with_schemas(input, schemas)
         }
         ToolProtocol::AtemXmlV1 => xml_snapshot(input),
         ToolProtocol::FunctionKeyJsonV1 => super::function_key::fragments(input),

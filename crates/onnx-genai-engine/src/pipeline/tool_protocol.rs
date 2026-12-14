@@ -564,7 +564,10 @@ impl ToolCallStagedOutputObserver {
                 .map_err(|source| self.projection_error(source))?;
             self.replace_content(content)?;
         }
-        let outcome = self.stream.clone().finish(self.protocol);
+        let outcome = self
+            .stream
+            .clone()
+            .finish_with_schemas(self.protocol, self.policy.parameter_schemas());
         match &outcome {
             ToolParseOutcome::NoCall => {
                 self.validate_policy(&outcome, boundary)?;
@@ -639,16 +642,20 @@ impl ToolCallStagedOutputObserver {
         &mut self,
         chunk: &str,
     ) -> Result<StagedOutputObservation, StagedOutputObservationError> {
-        let outcome = self.stream.push(self.protocol, chunk);
+        let schemas = self.policy.parameter_schemas();
+        let outcome = self.stream.push_with_schemas(self.protocol, chunk, schemas);
         if !matches!(outcome, ToolParseOutcome::Malformed(_)) {
-            let fragments = self.stream.fragments(self.protocol).map_err(|error| {
-                let (identity, version) = self.protocol.declaration();
-                StagedOutputObservationError::Malformed {
-                    identity,
-                    version,
-                    reason: error.to_string(),
-                }
-            })?;
+            let fragments = self
+                .stream
+                .fragments_with_schemas(self.protocol, schemas)
+                .map_err(|error| {
+                    let (identity, version) = self.protocol.declaration();
+                    StagedOutputObservationError::Malformed {
+                        identity,
+                        version,
+                        reason: error.to_string(),
+                    }
+                })?;
             self.validate_call_count(fragments.len(), "provisional argument publication")?;
             if let Some(cursors) = &self.argument_cursors {
                 for fragment in &fragments {
@@ -1701,5 +1708,73 @@ mod tests {
                 .is_err()
         );
         compiled.abort_turn();
+    }
+
+    #[test]
+    fn tagged_function_xml_staged_observer_admits_out_of_order_and_string_typed_parameters() {
+        // Test BOTH alphabetical and non-alphabetical `properties` orders with
+        // the model emitting XML parameters in the opposite order.
+        let cases = [
+            serde_json::json!({
+                "type": "object",
+                "properties": {
+                    "include_city": {"type": "boolean"},
+                    "zip": {"type": "string"}
+                },
+                "required": ["include_city", "zip"],
+                "additionalProperties": false
+            }),
+            serde_json::json!({
+                "type": "object",
+                "properties": {
+                    "zip": {"type": "string"},
+                    "include_city": {"type": "boolean"}
+                },
+                "required": ["zip", "include_city"],
+                "additionalProperties": false
+            }),
+        ];
+        let xmls = [
+            concat!(
+                "<tool_call>\n<function=lookup_postal>\n",
+                "<parameter=zip>\n12345\n</parameter>\n",
+                "<parameter=include_city>\nTrue\n</parameter>\n",
+                "</function>\n</tool_call>"
+            ),
+            concat!(
+                "<tool_call>\n<function=lookup_postal>\n",
+                "<parameter=include_city>\ntrue\n</parameter>\n",
+                "<parameter=zip>\n12345\n</parameter>\n",
+                "</function>\n</tool_call>"
+            ),
+        ];
+        for (schema, xml) in cases.into_iter().zip(xmls) {
+            let schemas = std::collections::BTreeMap::from([("lookup_postal".into(), schema)]);
+            let policy = ToolCallPolicy::Auto.with_parameter_schemas(schemas);
+            let mut observer = ToolCallStagedOutputObserver::new(
+                ToolProtocol::TaggedFunctionXmlV1,
+                policy,
+                Default::default(),
+            )
+            .prepare_test_catalog(16384)
+            .unwrap();
+            for ch in xml.chars() {
+                let mut buf = [0u8; 4];
+                observer
+                    .observe_text(ch.encode_utf8(&mut buf))
+                    .expect("out-of-order XML parameter chunk should stay viable");
+            }
+            let StagedOutputObservation::TerminalComplete(calls) =
+                observer.finish("EOS", None).unwrap()
+            else {
+                panic!("expected TerminalComplete");
+            };
+            assert_eq!(calls.len(), 1);
+            assert_eq!(calls[0].name, "lookup_postal");
+            assert_eq!(
+                serde_json::from_str::<serde_json::Value>(&calls[0].arguments).unwrap(),
+                serde_json::json!({"include_city": true, "zip": "12345"})
+            );
+        }
     }
 }
