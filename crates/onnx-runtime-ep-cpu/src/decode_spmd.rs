@@ -6653,21 +6653,27 @@ mod tests {
 
     /// Blindness is decided by errno, not by `ErrorKind`.
     ///
-    /// `ESRCH` and `EIO` are indistinguishable as kinds -- both arrive as
+    /// `ESRCH` and `ENXIO` are indistinguishable as kinds -- both arrive as
     /// `Uncategorized` -- and they are opposite verdicts: the first is a
     /// correct teardown, the second is an instrument that cannot see. A
-    /// kind-based rule has to be wrong about one of them.
+    /// kind-based rule has to be wrong about one of them. (`EIO` is also real
+    /// blindness even after newer Rust standard libraries categorized it as
+    /// `ErrorKind::InputOutputError`.)
     #[test]
     #[cfg(target_os = "linux")]
     fn an_uncategorized_error_is_not_by_itself_a_vanished_task() {
-        let unreadable = std::io::Error::from_raw_os_error(libc::EIO);
+        let unreadable = std::io::Error::from_raw_os_error(libc::ENXIO);
         assert_eq!(
             unreadable.kind(),
             std::io::Error::from_raw_os_error(libc::ESRCH).kind(),
-            "this test only means something while EIO and ESRCH share a kind"
+            "this test only means something while ENXIO and ESRCH share a kind"
         );
         assert!(matches!(
             classify_worker_comm(Err(unreadable)),
+            CommRead::Blind(_)
+        ));
+        assert!(matches!(
+            classify_worker_comm(Err(std::io::Error::from_raw_os_error(libc::EIO))),
             CommRead::Blind(_)
         ));
     }

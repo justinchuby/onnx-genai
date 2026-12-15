@@ -16,6 +16,7 @@ bench-native = [
     "dep:onnx-runtime-ep-api",
     "dep:onnx-runtime-ep-cpu",
     "onnx-runtime-ep-cpu/tracing",
+    "dep:onnx-runtime-hostmon",
     "dep:onnx-runtime-ir",
     "dep:onnx-runtime-session",
     "dep:onnx-runtime-tracer",
@@ -75,7 +76,7 @@ cuda-13000 = [
 
 [dependencies]
 onnx-genai-model-io = { workspace = true }
-onnx-runtime-hostmon = { workspace = true }
+onnx-runtime-hostmon = { workspace = true, optional = true }
 anyhow = { workspace = true }
 clap = { workspace = true }
 # Pure-Rust CUDA bindings for the `roofline_transfer` H2D/D2H probe (behind the

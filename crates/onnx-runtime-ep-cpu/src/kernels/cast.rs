@@ -1097,9 +1097,12 @@ fn cast_contiguous_simd(
     }
     #[cfg(all(target_arch = "aarch64", not(miri)))]
     {
-        use crate::dtype::{neon_f16_to_f32_bulk_ptr, neon_f32_to_f16_bulk_ptr};
+        use crate::dtype::{
+            neon_bf16_to_f32_quieting_bulk_ptr, neon_f16_to_f32_bulk_ptr,
+            neon_f32_to_bf16_bulk_ptr, neon_f32_to_f16_bulk_ptr,
+        };
         // SAFETY: `src`/`dst` are validated disjoint contiguous views holding
-        // `n` aligned elements; NEON `fcvtl`/`fcvtn` are ARMv8 base FP.
+        // `n` aligned elements; base ARMv8 NEON is always available on aarch64.
         match (from, to) {
             (DataType::Float16, DataType::Float32) => {
                 debug_assert_eq!(src.as_ptr().align_offset(align_of::<u16>()), 0);
@@ -1113,6 +1116,20 @@ fn cast_contiguous_simd(
                 debug_assert_eq!(dst.as_ptr().align_offset(align_of::<u16>()), 0);
                 let s = unsafe { std::slice::from_raw_parts(src.as_ptr().cast::<f32>(), n) };
                 unsafe { neon_f32_to_f16_bulk_ptr(s, dst.as_mut_ptr().cast::<u16>()) };
+                true
+            }
+            (DataType::BFloat16, DataType::Float32) => {
+                debug_assert_eq!(src.as_ptr().align_offset(align_of::<u16>()), 0);
+                debug_assert_eq!(dst.as_ptr().align_offset(align_of::<f32>()), 0);
+                let s = unsafe { std::slice::from_raw_parts(src.as_ptr().cast::<u16>(), n) };
+                unsafe { neon_bf16_to_f32_quieting_bulk_ptr(s, dst.as_mut_ptr().cast::<f32>()) };
+                true
+            }
+            (DataType::Float32, DataType::BFloat16) => {
+                debug_assert_eq!(src.as_ptr().align_offset(align_of::<f32>()), 0);
+                debug_assert_eq!(dst.as_ptr().align_offset(align_of::<u16>()), 0);
+                let s = unsafe { std::slice::from_raw_parts(src.as_ptr().cast::<f32>(), n) };
+                unsafe { neon_f32_to_bf16_bulk_ptr(s, dst.as_mut_ptr().cast::<u16>()) };
                 true
             }
             _ => false,

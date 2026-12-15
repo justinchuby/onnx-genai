@@ -291,6 +291,7 @@ where
         #[cfg(all(target_arch = "aarch64", not(miri)))]
         let narrow: Option<NarrowFn> = match out.dtype {
             DataType::Float16 => Some(crate::dtype::neon_f32_to_f16_bulk_ptr),
+            DataType::BFloat16 => Some(crate::dtype::neon_f32_to_bf16_bulk_ptr),
             _ => None,
         };
         if let Some(narrow) = narrow {

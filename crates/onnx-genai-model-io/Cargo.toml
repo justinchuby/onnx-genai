@@ -7,14 +7,14 @@ license.workspace = true
 repository.workspace = true
 [features]
 default = []
-cuda = ["dep:libloading"]
+cuda = ["dep:libloading", "dep:onnx-runtime-cuda-version-guard"]
 [dependencies]
 tracing = { workspace = true }
 onnx-model-package = { workspace = true }
 onnx-std = { workspace = true }
 onnx-runtime-ir = { workspace = true }
 libloading = { workspace = true, optional = true }
-onnx-runtime-cuda-version-guard = { path = "../onnx-runtime-cuda-version-guard", version = "=0.1.0-dev.6" }
+onnx-runtime-cuda-version-guard = { path = "../onnx-runtime-cuda-version-guard", version = "=0.1.0-dev.6", optional = true }
 half = { workspace = true, features = ["use-intrinsics"] }
 minijinja = { workspace = true, features = ["json", "preserve_order", "fuel", "serde", "unstable_machinery"] }
 minijinja-contrib = { workspace = true, features = ["pycompat"] }

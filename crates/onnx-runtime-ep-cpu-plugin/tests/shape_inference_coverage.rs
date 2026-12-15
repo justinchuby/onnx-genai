@@ -429,7 +429,7 @@ fn declines_at(op_type: &str, domain: &str, opsets: &[i64]) -> bool {
     if (domain, op_type) == ("pkg.nxrt._private", "DsaIndexSelect") {
         let inputs = (0..4).map(|i| Some(ValueId(i))).collect();
         let mut node = Node::new(NodeId(0), op_type, inputs, vec![ValueId(100)]);
-        node.set_domain(domain.to_string());
+        node.set_domain(domain);
         node.version = Some(1);
         node.attributes.insert("top_k".into(), Attribute::Int(4));
         node.attributes
@@ -468,7 +468,7 @@ fn declines_at(op_type: &str, domain: &str, opsets: &[i64]) -> bool {
                     let inputs: Vec<Option<ValueId>> =
                         (0..arity).map(|i| Some(ValueId(i as u32))).collect();
                     let mut node = Node::new(NodeId(0), op_type, inputs, vec![ValueId(100)]);
-                    node.set_domain(domain.to_string());
+                    node.set_domain(domain);
                     node.version = Some(opset);
                     for (name, value) in *attrs {
                         node.attributes
@@ -616,7 +616,7 @@ fn kernel_sized_output_strategy_census_is_exact_and_registered() {
             "{domain}::{op_type} has a kernel-sized strategy but no registered CPU kernel"
         );
         let mut node = Node::new(NodeId(0), op_type, vec![Some(ValueId(0))], vec![ValueId(1)]);
-        node.set_domain(domain.to_string());
+        node.set_domain(domain);
         assert!(
             matches!(
                 ShapeInference::for_node(&node, &[vec![Some(4)]], 1),

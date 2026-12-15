@@ -44,7 +44,6 @@ gpu-tests = ["onnx-runtime-cuda-memory/gpu-tests"]
 onnx-runtime-memory-api = { workspace = true }
 onnx-runtime-ir = { workspace = true }
 onnx-runtime-ep-api = { path = "../onnx-runtime-ep-api", version = "=0.1.0-dev.6", default-features = false }
-onnx-runtime-loader = { workspace = true }
 onnx-runtime-virtual-memory = { workspace = true }
 onnx-runtime-cuda-memory = { path = "../onnx-runtime-cuda-memory", version = "=0.1.0-dev.6", default-features = false }
 onnx-runtime-memory-governor = { workspace = true }
@@ -76,6 +75,7 @@ default-features = false
 features = ["std", "driver", "cublaslt", "cudnn", "nvrtc", "f16", "dynamic-loading"]
 
 [dev-dependencies]
+onnx-runtime-loader = { workspace = true }
 onnx-runtime-quantization = { workspace = true, features = ["test-conformance"] }
 onnx-runtime-einsum-conformance = { workspace = true }
 onnx-runtime-shape-inference = { workspace = true }

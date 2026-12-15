@@ -1092,7 +1092,7 @@ fn fixture_schemas(graph: &onnx_runtime_ir::Graph) -> Box<[ConformanceOp]> {
                     })
                     .collect::<Vec<_>>()
             };
-            let (inputs, outputs) = (types(&node.inputs()), types(&node.outputs()));
+            let (inputs, outputs) = (types(node.inputs()), types(node.outputs()));
             if let Some((old_inputs, old_outputs)) = signatures.get_mut(&node.op_type) {
                 // Missing trailing operands do not create new dtype alternatives.
                 if inputs.len() > old_inputs.len() {
