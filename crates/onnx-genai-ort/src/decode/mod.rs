@@ -386,6 +386,33 @@ pub trait BatchedDecodeSession<'a> {
     fn logits_d2h_stats(&self) -> Option<LogitsD2hStats> {
         None
     }
+    /// Whether this batched session supports multi-token chunked prefill per
+    /// row (allowing [`ContinuousBatchManager`] to interleave chunked prefill
+    /// with active decode steps under decode-repay pacing instead of feeding
+    /// prompts one token per step).
+    fn supports_chunked_prefill(&self) -> bool {
+        false
+    }
+    /// Attempt to restore a cached prefix checkpoint (e.g., from a tiered
+    /// RAM+SSD prefix block store) into an empty newly assigned `row`,
+    /// returning the number of restored prefix tokens (`0` on miss).
+    fn try_restore_prefix_for_row(&mut self, _row: usize, _prompt_tokens: &[u32]) -> Result<usize> {
+        Ok(0)
+    }
+    /// Advance `row` by a multi-token prefill chunk `token_ids` starting at
+    /// `start_pos`. When `want_logits` is true, returns the final token's
+    /// `[vocab]` FP32 logits row; otherwise returns `Ok(None)`.
+    fn prefill_row_chunk(
+        &mut self,
+        _row: usize,
+        _token_ids: &[i64],
+        _start_pos: usize,
+        _want_logits: bool,
+    ) -> Result<Option<Vec<f32>>> {
+        Err(OrtError::InvalidArgument(
+            "chunked prefill is not supported by this batched decode backend".to_string(),
+        ))
+    }
 }
 
 /// Cumulative device→host logits transfer cost reported by a batched decode

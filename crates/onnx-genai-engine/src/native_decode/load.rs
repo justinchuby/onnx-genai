@@ -1705,6 +1705,11 @@ impl NativeDecodeSession {
                 .map(device_sampler::DeviceLogitsSampler::new),
             prefill_progress: None,
             kv_dirty_rows: 0,
+            requested_slot_batch: if cuda.is_none() {
+                crate::config::resolve_native_decode_batch(cuda_options.decode_batch)?
+            } else {
+                1
+            },
             snapshot_funding: None,
             #[cfg(feature = "native-cuda")]
             cuda_owner_recipe: None,
@@ -1772,6 +1777,15 @@ impl NativeDecodeSession {
         };
         if decoder.session.device_id().is_host_accessible() {
             decoder.past = decoder.initial_replacement_map()?;
+        }
+        if decoder.requested_slot_batch >= 2
+            && !matches!(decoder.has_semantic_node_state(), Ok(false))
+        {
+            // Multi-slot continuous batching only swaps `NativePastMap` and
+            // sequence cursors; refuse slot batching when the graph holds
+            // mutable per-node execution state (e.g. seeded RNGs) or when its
+            // node-state inventory cannot be verified.
+            decoder.requested_slot_batch = 1;
         }
         Ok(decoder)
     }

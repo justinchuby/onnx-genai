@@ -42,12 +42,14 @@ pub use external_kv::{NativeDecodeExtent, NativeExternalKvDecoder};
 mod hidden;
 mod io;
 mod shared_state_pool;
+mod slot_batch;
 #[cfg(test)]
 mod state_binding_tests;
 mod state_bindings;
 mod tiered_prefix;
 mod verify_traces;
 use hidden::NativeConditioningOutputs;
+pub(crate) use slot_batch::NativeSlotState;
 mod fixed_capacity_import;
 mod kv_commit;
 mod load;
@@ -176,6 +178,10 @@ pub struct NativeDecodeSession {
     device_sampler: Option<device_sampler::DeviceLogitsSampler>,
     prefill_progress: Option<crate::decode_loop::PrefillProgressScope>,
     kv_dirty_rows: usize,
+    /// Explicit multi-slot interleaved continuous batch capacity requested on
+    /// non-CUDA (CPU / Drift Metal / hybrid) decoders via `--max-batch N` /
+    /// `EngineConfig.native_decode_batch`.
+    requested_slot_batch: usize,
     session: InferenceSession,
     resident_plan: Option<resident::ResidentPlan>,
     pub(crate) state_identity: Option<[u8; 32]>,
