@@ -29,8 +29,9 @@ updated: 2026-12-15
 1. [[architecture/Crate Architecture]]
 2. [[architecture/Inference Request Lifecycle]]
 3. [[architecture/Turn Transaction Lifecycle]]
-4. [[execution/Execution Backends]]
-5. [[execution/Execution Provider Contract]]
+4. [[architecture/Multi-Model Serving and Admission]]
+5. [[execution/Execution Backends]]
+6. [[execution/Execution Provider Contract]]
 
 ### 理解 execution provider
 

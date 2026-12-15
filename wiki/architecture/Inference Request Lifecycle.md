@@ -168,6 +168,12 @@ finish reason 可能是 EOS、stop sequence、长度/上下文限制、取消或
 | 内存增长 | [[memory/Memory Management for Beginners]] 与内存 telemetry |
 | 原生结果与 ORT 不一致 | [[execution/Execution Backends]] 与 parity 测试 |
 
+## 相关笔记
+
+- [[architecture/Multi-Model Serving and Admission]]
+- [[architecture/Turn Transaction Lifecycle]]
+- [[memory/Memory Management for Beginners]]
+
 ## 正式来源
 
 - [`README.md`](../../README.md)

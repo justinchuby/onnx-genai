@@ -37,6 +37,7 @@ updated: 2026-12-15
 - **架构:** [[architecture/Crate Architecture]]
 - **运行时流程:** [[architecture/Inference Request Lifecycle]]
 - **单轮事务生命周期:** [[architecture/Turn Transaction Lifecycle]]
+- **多模型服务与内存准入:** [[architecture/Multi-Model Serving and Admission]]
 - **执行:** [[execution/Execution Backends]]
 - **EP 契约:** [[execution/Execution Provider Contract]]
 - **CPU EP:** [[execution/CPU Execution Provider]]
