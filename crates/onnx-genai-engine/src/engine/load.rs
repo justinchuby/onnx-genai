@@ -1854,7 +1854,7 @@ impl Engine {
         #[cfg(not(feature = "native-cuda"))]
         let required_device_non_weight_bytes = 0;
         #[cfg(feature = "native-cuda")]
-        let cuda_env_policy = onnx_runtime_ep_cuda::DeviceOffloadPolicy::from_env();
+        let cuda_env_policy = onnx_runtime_ep_api::offload::DeviceOffloadPolicy::from_env();
         #[cfg(feature = "native-cuda")]
         let memory_strategy_overrides = memory_strategy_overrides_from_cuda_env(cuda_env_policy);
         #[cfg(not(feature = "native-cuda"))]
@@ -1961,7 +1961,7 @@ impl Engine {
             minimum_useful_weight_budget_bytes,
             #[cfg(feature = "native-cuda")]
             default_dynamic_device_budget_bytes: Some(
-                onnx_runtime_ep_cuda::DEFAULT_DEVICE_OFFLOAD_BUDGET_BYTES,
+                onnx_runtime_ep_api::offload::DEFAULT_DEVICE_OFFLOAD_BUDGET_BYTES,
             ),
             #[cfg(not(feature = "native-cuda"))]
             default_dynamic_device_budget_bytes: None,
@@ -3507,7 +3507,7 @@ fn device_weight_reservation_for(
 #[cfg(feature = "native-cuda")]
 #[derive(Clone, Copy, Debug)]
 struct CudaOffloadResolution {
-    policy: onnx_runtime_ep_cuda::DeviceOffloadPolicy,
+    policy: onnx_runtime_ep_api::offload::DeviceOffloadPolicy,
     device_budget_is_override: bool,
     auto_enabled_from_vram_limit: bool,
 }
@@ -3578,7 +3578,7 @@ fn cuda_weight_startup_reservation(
                 resolution
                     .policy
                     .device_budget_bytes
-                    .unwrap_or(onnx_runtime_ep_cuda::DEFAULT_DEVICE_OFFLOAD_BUDGET_BYTES)
+                    .unwrap_or(onnx_runtime_ep_api::offload::DEFAULT_DEVICE_OFFLOAD_BUDGET_BYTES)
             })
         }),
         kv_page_size_bytes,
@@ -3724,7 +3724,7 @@ fn reconcile_cuda_offload_budget_after_native_load(
     resolved_vram_bytes: u64,
     model_weight_bytes: u64,
     resolution: Option<CudaOffloadResolution>,
-) -> anyhow::Result<Option<onnx_runtime_ep_cuda::DeviceOffloadPolicy>> {
+) -> anyhow::Result<Option<onnx_runtime_ep_api::offload::DeviceOffloadPolicy>> {
     let Some(mut resolution) = resolution else {
         return Ok(None);
     };
@@ -3799,7 +3799,7 @@ fn reconcile_cuda_offload_budget_after_native_load(
     let requested_weight_offload_budget_bytes = resolution
         .policy
         .device_budget_bytes
-        .unwrap_or(onnx_runtime_ep_cuda::DEFAULT_DEVICE_OFFLOAD_BUDGET_BYTES);
+        .unwrap_or(onnx_runtime_ep_api::offload::DEFAULT_DEVICE_OFFLOAD_BUDGET_BYTES);
 
     if available_weight_offload_budget_bytes == 0
         || available_weight_offload_budget_bytes < minimum_useful_weight_budget_bytes
@@ -5745,10 +5745,10 @@ mod pool_sizing_tests {
     #[test]
     fn resident_non_vmm_weights_keep_package_reservation() {
         let resolution = CudaOffloadResolution {
-            policy: onnx_runtime_ep_cuda::DeviceOffloadPolicy {
+            policy: onnx_runtime_ep_api::offload::DeviceOffloadPolicy {
                 enabled: false,
                 managed_no_spill: false,
-                ..onnx_runtime_ep_cuda::DeviceOffloadPolicy::default()
+                ..onnx_runtime_ep_api::offload::DeviceOffloadPolicy::default()
             },
             device_budget_is_override: false,
             auto_enabled_from_vram_limit: false,

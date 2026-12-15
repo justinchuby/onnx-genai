@@ -446,10 +446,7 @@ impl HostToDeviceCopier for CudaHostToDeviceCopier {
     }
 }
 
-/// Default VRAM budget for the device weight-offload residency cache when
-/// `ONNX_GENAI_WEIGHT_OFFLOAD` is enabled without an explicit
-/// `ONNX_GENAI_WEIGHT_OFFLOAD_DEVICE_BYTES` override (4 GiB).
-pub const DEFAULT_DEVICE_OFFLOAD_BUDGET_BYTES: u64 = 4 << 30;
+pub use onnx_runtime_ep_api::offload::DEFAULT_DEVICE_OFFLOAD_BUDGET_BYTES;
 
 /// Default retained-byte bound for the standalone (plugin, no-governor) VMM
 /// arena's physical-handle pool, used when

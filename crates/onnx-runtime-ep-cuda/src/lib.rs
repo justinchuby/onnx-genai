@@ -179,11 +179,6 @@ pub use weight_paging::{
     weight_paging_key_trace, zero_copy_hybrid_from_env,
 };
 
-/// Number of additional u32 words the CUDA device argmax result buffer needs
-/// beyond its `2 × batch` header words, for `batch` sequences of `elements`
-/// logits each.
-pub fn device_argmax_scratch_words(elements: usize, batch: usize) -> usize {
-    kernels::device_argmax::scratch_words(elements, batch)
-}
 pub use onnx_runtime_ep_api::RawDeviceAllocationSiteStats as CudaRawAllocationSiteStats;
+pub use onnx_runtime_ep_api::offload::device_argmax_scratch_words;
 pub use runtime::{CudaAllocationCounts, CudaGraphExecutionCounts, CudaRuntime};

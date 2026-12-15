@@ -123,7 +123,7 @@ pub(crate) const MANAGED_WEIGHT_STREAMING_ENV: &str = "ONNX_GENAI_MANAGED_WEIGHT
 /// (case/whitespace-insensitive) force the managed path.
 ///
 /// This deliberately follows the "unrecognized falls to the safe default" shape
-/// of [`onnx_runtime_ep_cuda::scan_resistant_from_env_value`] rather than the
+/// of [`onnx_runtime_ep_api::offload::scan_resistant_from_env_value`] rather than the
 /// `ONNX_GENAI_WEIGHT_OFFLOAD_ASYNC_PAGEIN` trap, where an unrecognized value
 /// silently selects the *slow* path. Here the safe default is the fast
 /// fallback, so an unrecognized value must NOT force the slow managed path.
@@ -875,30 +875,32 @@ fn unenforced_budget_overrun(plan: &MemoryStrategyPlan) -> Option<(u64, f64)> {
 
 #[cfg(feature = "native-cuda")]
 pub(crate) fn memory_strategy_overrides_from_cuda_env(
-    policy: onnx_runtime_ep_cuda::DeviceOffloadPolicy,
+    policy: onnx_runtime_ep_api::offload::DeviceOffloadPolicy,
 ) -> MemoryStrategyOverrides {
     MemoryStrategyOverrides {
-        weight_offload: std::env::var_os(onnx_runtime_ep_cuda::WEIGHT_OFFLOAD_ENV)
+        weight_offload: std::env::var_os(onnx_runtime_ep_api::offload::WEIGHT_OFFLOAD_ENV)
             .map(|_| policy.enabled),
         device_budget_bytes: std::env::var_os(
-            onnx_runtime_ep_cuda::WEIGHT_OFFLOAD_DEVICE_BYTES_ENV,
+            onnx_runtime_ep_api::offload::WEIGHT_OFFLOAD_DEVICE_BYTES_ENV,
         )
         .and(policy.device_budget_bytes),
         scan_resistant_dense: std::env::var_os(
-            onnx_runtime_ep_cuda::WEIGHT_OFFLOAD_SCAN_RESISTANT_ENV,
+            onnx_runtime_ep_api::offload::WEIGHT_OFFLOAD_SCAN_RESISTANT_ENV,
         )
         .map(|_| policy.scan_resistant_dense),
-        async_pagein: std::env::var_os(onnx_runtime_ep_cuda::WEIGHT_OFFLOAD_ASYNC_PAGEIN_ENV)
-            .map(|_| policy.async_pagein),
+        async_pagein: std::env::var_os(
+            onnx_runtime_ep_api::offload::WEIGHT_OFFLOAD_ASYNC_PAGEIN_ENV,
+        )
+        .map(|_| policy.async_pagein),
     }
 }
 
 #[cfg(feature = "native-cuda")]
 pub(crate) fn cuda_policy_from_memory_strategy_plan(
     plan: &MemoryStrategyPlan,
-) -> onnx_runtime_ep_cuda::DeviceOffloadPolicy {
+) -> onnx_runtime_ep_api::offload::DeviceOffloadPolicy {
     let application = plan.runtime_application();
-    onnx_runtime_ep_cuda::DeviceOffloadPolicy {
+    onnx_runtime_ep_api::offload::DeviceOffloadPolicy {
         enabled: application.weight_offload_enabled,
         managed_no_spill: application.managed_no_spill,
         managed_limit_bytes: application.managed_limit_bytes,
@@ -909,16 +911,16 @@ pub(crate) fn cuda_policy_from_memory_strategy_plan(
         // Byte-aware residency is an opt-in A/B knob (#837 item 3), not a
         // memory-strategy decision, so it is read straight from the environment
         // rather than threaded through the runtime-application config.
-        byte_aware_residency: onnx_runtime_ep_cuda::byte_aware_residency_from_env(),
+        byte_aware_residency: onnx_runtime_ep_api::offload::byte_aware_residency_from_env(),
         // Eviction-order probe (#888): default LRU (byte-identical to shipped),
         // read straight from the environment like the byte-aware knob above so
         // the eviction-order investigation needs no runtime-application field.
-        evict_order_probe: onnx_runtime_ep_cuda::evict_order_probe_from_env(),
+        evict_order_probe: onnx_runtime_ep_api::offload::evict_order_probe_from_env(),
         // Zero-copy hybrid (#864): opt-in A/B knob read straight from the
         // environment, like the byte-aware and eviction-order knobs above, so it
         // needs no runtime-application field. Inert unless managed streaming is
         // active (offload on + VMM stable-VA).
-        zero_copy_hybrid: onnx_runtime_ep_cuda::zero_copy_hybrid_from_env(),
+        zero_copy_hybrid: onnx_runtime_ep_api::offload::zero_copy_hybrid_from_env(),
         dynamic_kv_weight_lending: onnx_genai_runtime_config::runtime_config()
             .dynamic_kv_weight_lending,
     }
