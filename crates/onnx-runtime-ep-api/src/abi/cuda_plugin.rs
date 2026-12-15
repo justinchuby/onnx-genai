@@ -66,6 +66,59 @@ pub fn cuda_plugin_search_paths() -> Vec<PathBuf> {
         .clone()
 }
 
+/// Encode the canonical pre-factory configuration key/value pairs for
+/// `onnx-runtime-ep-cuda-plugin` (`cuda.wheel_search_paths`,
+/// `cuda.device_ordinal`, and `cuda.offload.*`).
+///
+/// Fails closed if any registered wheel search root cannot be encoded into a
+/// valid UTF-8 platform path list rather than silently omitting the roots.
+pub fn cuda_plugin_pre_factory_pairs(
+    ordinal: u32,
+    offload_policy: Option<DeviceOffloadPolicy>,
+) -> Result<Vec<(String, String)>> {
+    let roots = cuda_plugin_search_paths();
+    cuda_plugin_pre_factory_pairs_with(&roots, ordinal, offload_policy)
+}
+
+fn cuda_plugin_pre_factory_pairs_with(
+    roots: &[PathBuf],
+    ordinal: u32,
+    offload_policy: Option<DeviceOffloadPolicy>,
+) -> Result<Vec<(String, String)>> {
+    let mut pairs = Vec::new();
+    if !roots.is_empty() {
+        for root in roots {
+            let Some(root_str) = root.to_str() else {
+                return Err(EpError::EpLoadFailed {
+                    path: root.clone(),
+                    reason: "CUDA wheel search root must be a valid UTF-8 path".into(),
+                });
+            };
+            if root_str.contains('\0') {
+                return Err(EpError::EpLoadFailed {
+                    path: root.clone(),
+                    reason: "CUDA wheel search root contains an embedded NUL byte and cannot cross the plugin C ABI".into(),
+                });
+            }
+        }
+        let joined = std::env::join_paths(roots).map_err(|error| EpError::EpLoadFailed {
+            path: roots[0].clone(),
+            reason: format!(
+                "cannot encode CUDA wheel search roots for plugin configuration: {error}"
+            ),
+        })?;
+        let joined = joined.into_string().map_err(|_| EpError::EpLoadFailed {
+            path: roots[0].clone(),
+            reason: "CUDA wheel search roots must be valid UTF-8 paths".into(),
+        })?;
+        pairs.push(("cuda.wheel_search_paths".to_owned(), joined));
+    }
+    pairs.push(("cuda.device_ordinal".to_owned(), ordinal.to_string()));
+    let policy = offload_policy.unwrap_or_default();
+    pairs.extend(policy.to_configure_pairs());
+    Ok(pairs)
+}
+
 /// Discover the CUDA EP plugin shared library using a deterministic search order:
 /// 1. Explicit `ONNX_GENAI_CUDA_EP_LIB` environment variable (must exist; fails
 ///    closed if set to a missing path rather than silently loading another copy).
@@ -536,24 +589,9 @@ impl CudaPluginFactoryHandle {
             (unsafe { query(&mut api) } == 0 && validate_graph_api_table(&api)).then_some(api)
         });
 
-        let mut kv_cstrings: Vec<(CString, CString)> = Vec::new();
-        let roots = cuda_plugin_search_paths();
-        if !roots.is_empty()
-            && let Ok(joined) = std::env::join_paths(&roots)
-            && let Some(joined_str) = joined.to_str()
-            && let Ok(val) = CString::new(joined_str)
-        {
-            kv_cstrings.push((
-                CString::new("cuda.wheel_search_paths").expect("static ASCII"),
-                val,
-            ));
-        }
-        kv_cstrings.push((
-            CString::new("cuda.device_ordinal").expect("static ASCII"),
-            CString::new(ordinal.to_string()).expect("decimal digits"),
-        ));
-        let policy = offload_policy.unwrap_or_default();
-        for (k, v) in policy.to_configure_pairs() {
+        let pairs = cuda_plugin_pre_factory_pairs(ordinal, offload_policy)?;
+        let mut kv_cstrings: Vec<(CString, CString)> = Vec::with_capacity(pairs.len());
+        for (k, v) in pairs {
             kv_cstrings.push((
                 CString::new(k).map_err(|_| EpError::KernelFailed("NUL in option key".into()))?,
                 CString::new(v).map_err(|_| EpError::KernelFailed("NUL in option value".into()))?,
@@ -1113,5 +1151,37 @@ mod tests {
         assert!(validate_runtime_api_table(p, &bad_ver).is_err());
 
         assert!(!validate_graph_api_table(&NxrtDeviceGraphApiV1::default()));
+    }
+
+    #[test]
+    fn pre_factory_pairs_include_roots_ordinal_and_fail_closed_on_invalid_root() {
+        let base = std::env::temp_dir();
+        let roots = [base.join("wheel-a"), base.join("wheel-b")];
+        let pairs = cuda_plugin_pre_factory_pairs_with(&roots, 2, None).unwrap();
+        assert_eq!(pairs[0].0, "cuda.wheel_search_paths");
+        assert_eq!(pairs[1], ("cuda.device_ordinal".to_owned(), "2".to_owned()));
+        assert!(pairs.iter().any(|(k, _)| k.starts_with("cuda.offload.")));
+
+        // A path rejected by `std::env::join_paths` (colon on Unix, double-quote
+        // on Windows) must fail closed instead of being silently dropped.
+        #[cfg(unix)]
+        let bad = [PathBuf::from("/tmp/bad:root")];
+        #[cfg(windows)]
+        let bad = [PathBuf::from(r#"C:\bad"root"#)];
+        let err = cuda_plugin_pre_factory_pairs_with(&bad, 0, None)
+            .expect_err("invalid wheel search root must fail closed")
+            .to_string();
+        assert!(
+            err.contains("wheel search roots"),
+            "unexpected error: {err}"
+        );
+
+        // Embedded NUL bytes cannot cross the C ABI and must fail closed with
+        // the offending root identified.
+        let nul_root = [PathBuf::from("/tmp/bad\0root")];
+        let err = cuda_plugin_pre_factory_pairs_with(&nul_root, 0, None)
+            .expect_err("embedded NUL wheel root must fail closed")
+            .to_string();
+        assert!(err.contains("NUL"), "unexpected error: {err}");
     }
 }
