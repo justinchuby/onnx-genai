@@ -613,6 +613,12 @@ jobs:
         if: ${{ !cancelled() }}
         run: python3 .github/scripts/verify_cuda_test_honesty.py --source-scan
 
+      # Guard decode hot-path UMA pool release, pre-faulting, fixed-KV aliasing,
+      # and speculative state-snapshot error propagation (hotpath-buffer-lifecycle).
+      - name: Check decode hot-path buffer lifecycle invariants
+        if: ${{ !cancelled() }}
+        run: python3 .github/scripts/verify_hotpath_invariants.py --self-test --source-scan
+
       # Rust warnings are errors: clippy is blocking for every crate CI tests.
       # The package list is derived, not maintained here. It used to be a
       # hand-written -p list repeated verbatim in three places, and the

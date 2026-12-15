@@ -2495,6 +2495,14 @@ impl NativeDecodeSession {
         }
     }
 
+    /// Single centralized release point for all per-step `StepTransient`
+    /// pooled UMA outputs retained on `NativeDecodeSession`. Must be invoked
+    /// before entering `run_with_shared_state` so the 1-slot-per-port pool
+    /// never misses and reallocates multi-hundred-MiB UMA buffers.
+    pub(super) fn release_step_transient_buffers(&mut self) {
+        self.last_verify_traces = None;
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn run_with_shared_state(
         session: &mut InferenceSession,
@@ -2510,12 +2518,16 @@ impl NativeDecodeSession {
         pool: Option<&shared_state_pool::Pool>,
         states: &mut [(&str, &str, &mut Tensor)],
     ) -> anyhow::Result<onnx_runtime_session::DeviceBindingOutputs> {
+        // Enforce that every previous forward's `StepTransient` pooled outputs
+        // (such as `last_verify_traces`) have been dropped back into the pool
+        // before acquiring buffers for this forward.
+        shared_state_pool::verify_transient_buffers_released(pool)?;
         let mut scratch = Vec::new();
         for (slot, output) in session.outputs().iter().enumerate() {
             if states.iter().any(|(_, present, _)| *present == output.name) {
                 continue;
             }
-            let (dtype, shape, fixed, role) = if let Some(state) = present_to_past
+            let (dtype, shape, fixed, lifetime, role) = if let Some(state) = present_to_past
                 .get(&output.name)
                 .and_then(|past| state_bindings.get(past))
             {
@@ -2527,6 +2539,7 @@ impl NativeDecodeSession {
                     dtype,
                     shape,
                     fixed,
+                    shared_state_pool::SlotLifetime::PersistentState,
                     crate::ProcessorAllocationRole::SemanticState,
                 )
             } else if output.name == logits_name
@@ -2540,6 +2553,7 @@ impl NativeDecodeSession {
                     output.dtype,
                     shape,
                     true,
+                    shared_state_pool::SlotLifetime::CallerOwned,
                     crate::ProcessorAllocationRole::Output,
                 )
             } else if (2..=12).contains(&sequence_rows)
@@ -2556,6 +2570,7 @@ impl NativeDecodeSession {
                     output.dtype,
                     vec![1, sequence_rows, h, k, v],
                     true,
+                    shared_state_pool::SlotLifetime::StepTransient,
                     crate::ProcessorAllocationRole::SemanticState,
                 )
             } else {
@@ -2566,8 +2581,13 @@ impl NativeDecodeSession {
             else {
                 continue;
             };
-            let buffer =
-                shared_state_pool::Buffer::acquire(pool.filter(|_| fixed), slot, bytes, || {
+            let buffer = shared_state_pool::Buffer::acquire(
+                pool.filter(|_| fixed),
+                slot,
+                &output.name,
+                lifetime,
+                bytes,
+                || {
                     use onnx_runtime_ep_api::ExternalDeviceAllocation;
                     let funding = scope.reserve_external(u64::try_from(bytes)?, role)?;
                     let allocation = allocator.allocate(dtype, &shape)?;
@@ -2578,7 +2598,8 @@ impl NativeDecodeSession {
                         std::ptr::write_bytes(allocation.address().as_ptr().cast::<u8>(), 0, bytes);
                     }
                     Ok((allocation, funding))
-                })?;
+                },
+            )?;
             scratch.push((slot, output.name.clone(), dtype, shape, buffer));
         }
         if scratch.is_empty() && states.is_empty() {
@@ -2764,6 +2785,11 @@ impl NativeDecodeSession {
             }
         }
         let pending_token = self.pending_historical_token(&mut owned, purpose);
+        // Release any previous step's `StepTransient` pooled UMA buffers back
+        // into `shared_state_pool` before borrowing `self` for step bindings
+        // and acquiring output buffers in `run_with_shared_state`, preventing
+        // silent 420 MiB pool-miss reallocations after full-accept steps.
+        self.release_step_transient_buffers();
         let mut bindings = owned
             .iter()
             .map(|(name, tensor)| (name.as_str(), tensor))
@@ -2878,10 +2904,6 @@ impl NativeDecodeSession {
             || matches!(purpose, NativeCpuForwardPurpose::HistoricalReplay(_)))
         .then(|| scoped_native_host_inputs(&bindings))
         .transpose()?;
-        // Release any previous step's verify trace UMA buffers back into
-        // `shared_state_pool` before acquiring output buffers for this forward,
-        // preventing 420 MiB pool-miss reallocations after full-accept steps.
-        self.last_verify_traces = None;
         let shared_pool = (scoped_inputs.is_none()
             && self.has_plugin_fused
             && self.shared_state_allocator.is_some()
@@ -3371,6 +3393,7 @@ impl NativeDecodeSession {
             }
         }
         let pending_token = self.pending_historical_token(&mut owned, purpose);
+        self.release_step_transient_buffers();
         let mut bindings = owned
             .iter()
             .map(|(name, tensor)| (name.as_str(), tensor))
