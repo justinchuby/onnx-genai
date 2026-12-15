@@ -6193,7 +6193,8 @@ serving:
   memory:
     limits:
       # HostGovernor (per machine — shared across all devices)
-      host_ram_limit: "16GiB"       # or fraction of detected host RAM; or "auto" (25%)
+      host_ram_limit: "auto"        # default: detected RAM minus os_memory_reserve (or explicit bytes / fraction)
+      os_memory_reserve: "8GiB"     # optional explicit OS safety reserve (default: adaptive per-OS headroom, capped at 16GiB on macOS / 4GiB on headless Linux)
       disk_spill_limit: null         # null = disabled (default)
       allow_runtime_override: true
     offload_to_cpu: true             # enables warm tier offload via HostGovernor

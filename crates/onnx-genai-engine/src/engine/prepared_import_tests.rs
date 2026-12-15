@@ -99,6 +99,7 @@ fn config() -> EngineConfig {
             vram_limit: ResourceLimit::Bytes(128 * 1024 * 1024),
             host_ram_limit: ResourceLimit::Bytes(256 * 1024 * 1024),
             disk_spill_limit: None,
+            os_memory_reserve: None,
         },
         ..Default::default()
     }

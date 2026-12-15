@@ -156,9 +156,19 @@ pub struct EngineArgs {
     #[arg(long, value_name = "LIMIT", env = "ONNX_GENAI_VRAM_LIMIT", value_parser = parse_limit)]
     pub vram_limit: Option<ResourceLimit>,
 
-    /// Host RAM ceiling for the warm offload tier, in the same format.
+    /// Host RAM ceiling: a byte count (`48GiB`), a fraction (`0.85`), or `auto`
+    /// (the default: detected host/cgroup RAM minus `--os-memory-reserve`).
     #[arg(long, value_name = "LIMIT", env = "ONNX_GENAI_HOST_RAM_LIMIT", value_parser = parse_limit)]
     pub host_ram_limit: Option<ResourceLimit>,
+
+    /// Explicit OS safety memory reserve in bytes (e.g. `4GiB`, `8GB`, or `0`)
+    /// subtracted from detected host/cgroup RAM when `--host-ram-limit` or
+    /// `--max-loaded-memory` is `auto`. Falls back to `ONNX_GENAI_OS_MEMORY_RESERVE`
+    /// when omitted; if neither is set, uses a platform-adaptive default
+    /// (4–16 GiB on macOS unified memory, 512 MiB–4 GiB on headless Linux,
+    /// 2–8 GiB on Linux desktop, 3–12 GiB on Windows desktop).
+    #[arg(long, value_name = "BYTES", value_parser = parse_bytes_limit)]
+    pub os_memory_reserve: Option<u64>,
 
     /// nxrt Disk capacity for offload. Disabled unless explicitly authorized;
     /// bare GGUF graph construction is in memory and needs no Disk allowance.
@@ -265,6 +275,23 @@ pub fn parse_limit(input: &str) -> Result<ResourceLimit, String> {
     })
 }
 
+/// Parse an explicit byte-only memory parameter such as `--os-memory-reserve`.
+pub fn parse_bytes_limit(input: &str) -> Result<u64, String> {
+    match parse_resource_limit(input) {
+        Ok(ResourceLimit::Bytes(bytes)) => Ok(bytes),
+        Ok(_) => Err(format!(
+            "What: the byte size {input:?} was rejected. \
+             Why: an explicit byte size is required (fractions and `auto` are not allowed here). \
+             How: pass a byte count such as 4GiB, 8GB, or 0."
+        )),
+        Err(error) => Err(format!(
+            "What: the byte size {input:?} was rejected. \
+             Why: {error}. \
+             How: pass a byte count such as 4GiB, 8GB, or 0."
+        )),
+    }
+}
+
 /// Parse a `--gguf-kv-storage` value.
 pub fn parse_gguf_kv_storage(input: &str) -> Result<ImportedKvStorage, String> {
     match input.trim().to_ascii_lowercase().as_str() {
@@ -332,6 +359,9 @@ impl EngineArgs {
         }
         if let Some(limit) = self.host_ram_limit {
             config.limits.host_ram_limit = limit;
+        }
+        if let Some(reserve) = self.os_memory_reserve {
+            config.limits.os_memory_reserve = Some(reserve);
         }
         if let Some(limit) = self.disk_spill_limit {
             config.limits.disk_spill_limit = Some(limit);

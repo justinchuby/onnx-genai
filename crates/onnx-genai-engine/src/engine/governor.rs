@@ -295,6 +295,7 @@ impl HostPlanningDomain {
         capacities: CapacityProviders,
         provider: Option<&SharedMemoryAuthorityProvider>,
     ) -> anyhow::Result<Self> {
+        let limits = limits_with_env_os_reserve(limits)?;
         let resolved = limits.resolve(&capacities)?;
         let local = match provider {
             Some(provider) => provider
@@ -576,6 +577,12 @@ impl EngineResourceGovernor {
         // zero — activations and runtime overhead need runtime instrumentation,
         // and device capacity needs a vendor-neutral EP-backed query to replace
         // the provisional constants below.
+        let limits = limits_with_env_os_reserve(&limits).map_err(|err| {
+            ResourceError::initialization(
+                "parsing ONNX_GENAI_OS_MEMORY_RESERVE",
+                err.into_boxed_dyn_error(),
+            )
+        })?;
         let inner = ResourceGovernor::new(
             limits,
             capacities,
@@ -1394,6 +1401,16 @@ pub(crate) fn resolve_vram_limit_bytes(
 /// (honestly unknown). Nothing here aliases a device lease onto host memory: the
 /// device authority is sized separately, this only picks the ceiling for the
 /// residency verdict.
+fn limits_with_env_os_reserve(limits: &ResourceLimits) -> anyhow::Result<ResourceLimits> {
+    let mut effective = limits.clone();
+    if effective.os_memory_reserve.is_none()
+        && matches!(effective.host_ram_limit, ResourceLimit::Auto)
+    {
+        effective.os_memory_reserve = crate::platform_capacity::env_os_memory_reserve_bytes()?;
+    }
+    Ok(effective)
+}
+
 pub(crate) fn resolve_memory_strategy_hot_tier_bytes(
     limits: &ResourceLimits,
     cuda_device_index: Option<u32>,
@@ -1401,11 +1418,12 @@ pub(crate) fn resolve_memory_strategy_hot_tier_bytes(
     if let Some(vram_bytes) = resolve_vram_limit_bytes(limits, cuda_device_index)? {
         return Ok(Some(vram_bytes));
     }
-    let providers = fallback_capacity_providers(limits);
-    onnx_genai_scheduler::resolve_limit(
-        limits.host_ram_limit,
+    let effective = limits_with_env_os_reserve(limits)?;
+    let providers = fallback_capacity_providers(&effective);
+    onnx_genai_scheduler::resolve_host_ram_limit(
+        effective.host_ram_limit,
+        effective.os_memory_reserve,
         providers.host_ram.as_ref(),
-        "host RAM",
     )
     .map_err(anyhow::Error::new)
 }
@@ -1593,6 +1611,7 @@ mod tests {
                     vram_limit: ResourceLimit::Bytes(1024),
                     host_ram_limit: ResourceLimit::Bytes(128),
                     disk_spill_limit: None,
+                    os_memory_reserve: None,
                 },
                 false,
                 governor_no_paged_kv_config(&EngineConfig::default()).unwrap(),
@@ -1629,6 +1648,7 @@ mod tests {
             vram_limit: ResourceLimit::Bytes(1024),
             host_ram_limit: ResourceLimit::Bytes(32),
             disk_spill_limit: None,
+            os_memory_reserve: None,
         };
         let planning = HostPlanningDomain::resolve(&limits, None, None).unwrap();
         let books = planning.local.clone();
@@ -1732,6 +1752,7 @@ mod tests {
                 vram_limit: ResourceLimit::Bytes(1024),
                 host_ram_limit: ResourceLimit::Bytes(128),
                 disk_spill_limit: None,
+                os_memory_reserve: None,
             },
             false,
             governor_no_paged_kv_config(&EngineConfig::default())?,
@@ -1810,6 +1831,7 @@ mod tests {
             vram_limit: ResourceLimit::Bytes(1024),
             host_ram_limit: ResourceLimit::Bytes(128),
             disk_spill_limit: None,
+            os_memory_reserve: None,
         };
         let kv = governor_no_paged_kv_config(&EngineConfig::default()).unwrap();
         let root = EngineResourceGovernor::new(limits.clone(), false, kv, 0).unwrap();
@@ -1944,6 +1966,7 @@ mod tests {
             vram_limit: ResourceLimit::Fraction(0.90),
             host_ram_limit: ResourceLimit::Fraction(0.90),
             disk_spill_limit: None,
+            os_memory_reserve: None,
         };
         assert_eq!(
             resolve_vram_limit_bytes(&limits, None).unwrap(),
@@ -1960,6 +1983,7 @@ mod tests {
             vram_limit: ResourceLimit::Bytes(12_345_678),
             host_ram_limit: ResourceLimit::Fraction(0.90),
             disk_spill_limit: None,
+            os_memory_reserve: None,
         };
         assert_eq!(
             resolve_vram_limit_bytes(&limits, None).unwrap(),
@@ -2033,6 +2057,7 @@ mod tests {
             vram_limit: ResourceLimit::Fraction(1.0),
             host_ram_limit: ResourceLimit::Fraction(0.90),
             disk_spill_limit: None,
+            os_memory_reserve: None,
         };
         let kv_config = governor_no_paged_kv_config(&EngineConfig::default()).unwrap();
         let domain = DeviceCompatibilityDomain::Cuda(0);
@@ -2126,6 +2151,7 @@ mod tests {
             vram_limit: ResourceLimit::Fraction(0.90),
             host_ram_limit: ResourceLimit::Fraction(0.90),
             disk_spill_limit: None,
+            os_memory_reserve: None,
         };
         let resolved = resolve_vram_limit_bytes(&limits, Some(0))
             .unwrap()

@@ -30,47 +30,56 @@ pub(crate) fn host_ram_available_bytes() -> Option<u64> {
     host_ram_bytes().and_then(|(_total, available)| available)
 }
 
+/// Parse `ONNX_GENAI_OS_MEMORY_RESERVE` from the environment, when set and
+/// non-empty, as an explicit byte size (such as `4GiB`, `8GB`, or `0`).
+pub fn env_os_memory_reserve_bytes() -> anyhow::Result<Option<u64>> {
+    let Ok(raw) = std::env::var("ONNX_GENAI_OS_MEMORY_RESERVE") else {
+        return Ok(None);
+    };
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Ok(None);
+    }
+    match crate::parse_resource_limit(trimmed) {
+        Ok(crate::ResourceLimit::Bytes(bytes)) => Ok(Some(bytes)),
+        Ok(_) => anyhow::bail!(
+            "ONNX_GENAI_OS_MEMORY_RESERVE={raw:?} must be an explicit byte size \
+             (for example `2GiB`, `8GB`, or `0`), not a fraction or `auto`"
+        ),
+        Err(err) => anyhow::bail!("invalid ONNX_GENAI_OS_MEMORY_RESERVE={raw:?}: {err}"),
+    }
+}
+
 /// Adaptive safe host RAM budget in bytes for the running host environment
 /// (`MacOsUnifiedMemory`, `LinuxHeadless`, `LinuxDesktop`, `WindowsDesktop`,
 /// or container cgroup limit on Linux).
 ///
-/// Honors `ONNX_GENAI_OS_MEMORY_RESERVE` (an explicit byte size such as `2GiB`
-/// or integer bytes) when set; returns an actionable error if the variable is
-/// malformed or meets/exceeds detected host RAM.
-pub fn adaptive_host_ram_budget_bytes() -> anyhow::Result<Option<u64>> {
+/// Prefers `explicit_reserve` (from `--os-memory-reserve` /
+/// `serving.memory.limits.os_memory_reserve`) over `ONNX_GENAI_OS_MEMORY_RESERVE`,
+/// falling back to [`onnx_genai_scheduler::adaptive_host_ram_budget`] when
+/// neither is configured.
+pub fn adaptive_host_ram_budget_bytes_with_reserve(
+    explicit_reserve: Option<u64>,
+) -> anyhow::Result<Option<u64>> {
     let Some(total) = host_ram_total_bytes() else {
         return Ok(None);
     };
-    if let Ok(raw) = std::env::var("ONNX_GENAI_OS_MEMORY_RESERVE") {
-        let trimmed = raw.trim();
-        if !trimmed.is_empty() {
-            let reserve = match crate::parse_resource_limit(trimmed) {
-                Ok(crate::ResourceLimit::Bytes(bytes)) => bytes,
-                Ok(_) => {
-                    anyhow::bail!(
-                        "ONNX_GENAI_OS_MEMORY_RESERVE={raw:?} must be an explicit byte size \
-                         (for example `2GiB` or `4294967296`), not a fraction or `auto`"
-                    );
-                }
-                Err(err) => {
-                    anyhow::bail!("invalid ONNX_GENAI_OS_MEMORY_RESERVE={raw:?}: {err}");
-                }
-            };
-            anyhow::ensure!(
-                reserve < total,
-                "ONNX_GENAI_OS_MEMORY_RESERVE ({reserve} B) meets or exceeds detected host RAM \
-                 ({total} B), leaving no budget for models; lower ONNX_GENAI_OS_MEMORY_RESERVE"
-            );
-            return Ok(Some(total - reserve));
-        }
-    }
-    Ok(Some(
-        onnx_genai_scheduler::adaptive_host_ram_budget(
-            total,
-            onnx_genai_scheduler::HostEnvironment::detect(),
-        )
-        .max(1),
-    ))
+    let reserve = match explicit_reserve {
+        Some(bytes) => Some(bytes),
+        None => env_os_memory_reserve_bytes()?,
+    };
+    let budget = onnx_genai_scheduler::resolve_host_ram_budget(
+        total,
+        onnx_genai_scheduler::HostEnvironment::detect(),
+        reserve,
+    )?;
+    Ok(Some(budget.max(1)))
+}
+
+/// Adaptive safe host RAM budget in bytes using `ONNX_GENAI_OS_MEMORY_RESERVE`
+/// (if set) or the host environment's adaptive default.
+pub fn adaptive_host_ram_budget_bytes() -> anyhow::Result<Option<u64>> {
+    adaptive_host_ram_budget_bytes_with_reserve(None)
 }
 
 /// Parse a Linux cgroup v2 (`memory.max`) or v1 (`memory.limit_in_bytes`)

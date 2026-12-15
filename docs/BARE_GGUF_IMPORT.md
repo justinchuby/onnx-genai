@@ -191,11 +191,19 @@ When serving multiple models (`--models-config` or `--models-dir`), you can cap
 combined resident memory across loaded models via `--max-loaded-memory`
 (`ONNX_GENAI_MAX_LOADED_MEMORY`, accepting explicit bytes such as `32GiB`, a
 host-RAM fraction such as `0.85`, or `auto`) alongside `--max-loaded-models`
-(`ONNX_GENAI_MAX_LOADED_MODELS`). With `auto`, OS memory headroom adapts to the
-running environment (e.g. `clamp(5%, 512MiB..4GiB)` on headless Linux servers
-and Linux cgroup v2/v1 containers, scaling up for Linux/Windows desktops and
-macOS unified memory); override the OS reserve explicitly with
-`ONNX_GENAI_OS_MEMORY_RESERVE`. CPU compute worker pools also apply
+(`ONNX_GENAI_MAX_LOADED_MODELS`). Both `--host-ram-limit` (which defaults to
+`auto`) and `--max-loaded-memory auto` share one unified OS-headroom formula:
+detected host (or Linux cgroup v2/v1) RAM minus `--os-memory-reserve`
+(`ONNX_GENAI_OS_MEMORY_RESERVE`; programmatic YAML configs may also set
+`serving.memory.limits.os_memory_reserve` via `EngineConfig::from_yaml`).
+When `--os-memory-reserve` is omitted, OS headroom adapts monotonically to the
+running environment without wasting high-RAM machines:
+`clamp(5%, 512MiB..4GiB)` on headless Linux (e.g. `508 GiB` usable on `512 GiB`),
+`clamp(12%, 2GiB..8GiB)` on Linux desktop, `clamp(15%, 4GiB..16GiB)` on macOS
+unified memory (e.g. `12 GiB` on `16 GiB`, `54.4 GiB` on `64 GiB`, and
+`496 GiB` / `96.9%` on a `512 GiB` Mac Studio), and `clamp(15%, 3GiB..12GiB)` on
+Windows desktop. Pass `--os-memory-reserve <BYTES>` (for example `8GiB` or `0`)
+to override the default reserve explicitly. CPU compute worker pools also apply
 interactive-friendly scheduling QoS on desktop OSes (macOS
 `QOS_CLASS_USER_INITIATED`, Windows `THREAD_PRIORITY_BELOW_NORMAL`, Linux
 desktop nice `+2`, no-op on headless Linux; opt out with

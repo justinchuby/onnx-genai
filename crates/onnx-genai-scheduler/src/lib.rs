@@ -26,7 +26,7 @@ pub use governor::{
     GovernorReconfigureOutcome, GovernorSnapshot, HostEnvironment, ModelKvConfig, ResolvedLimits,
     ResourceError, ResourceGovernor, ResourceLimit, ResourceLimits, TierSnapshot, UnknownCapacity,
     VramBreakdown, adaptive_host_ram_budget, adaptive_os_memory_reserve, derive_kv_budget,
-    resolve_limit,
+    resolve_host_ram_budget, resolve_host_ram_limit, resolve_limit,
 };
 pub use policy::FairSharePolicy;
 pub use pressure::{
