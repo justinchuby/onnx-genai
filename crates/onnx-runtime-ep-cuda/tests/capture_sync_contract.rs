@@ -491,7 +491,7 @@ fn production_async_pagein_reaches_cuda_stream_wait() {
     };
 
     let provider = read_production("provider/execution_provider.rs");
-    let weight_paging = read_production("weight_paging.rs");
+    let weight_paging = read_production("weight_paging/page.rs");
     let runtime = read_production("runtime.rs");
 
     let provider_copy =
@@ -503,8 +503,11 @@ fn production_async_pagein_reaches_cuda_stream_wait() {
         "CudaExecutionProvider::copy_async must enqueue H2D and record its copy-stream fence"
     );
 
-    let page_upload =
-        single_named_function(&weight_paging, "upload_async_inner", "weight_paging.rs");
+    let page_upload = single_named_function(
+        &weight_paging,
+        "upload_async_inner",
+        "weight_paging/page.rs",
+    );
     let page_upload = code_only(page_upload.body);
     assert!(
         calls_method(&page_upload, "htod_async") && calls_method(&page_upload, "record_copy_fence"),
