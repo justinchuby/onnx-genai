@@ -10,6 +10,7 @@ use std::{
 
 pub(super) struct NativeCodeImage {
     library: libloading::Library,
+    extensions: super::extensions::ResolvedPluginExtensions,
     loader_handle: usize,
     callback_resident: AtomicBool,
 }
@@ -20,6 +21,16 @@ pub(super) struct NativeCodePin {
 }
 impl NativeCodeImage {
     pub(super) fn new(library: libloading::Library) -> Arc<Self> {
+        Self::with_extensions(
+            library,
+            super::extensions::ResolvedPluginExtensions::default(),
+        )
+    }
+
+    pub(super) fn with_extensions(
+        library: libloading::Library,
+        extensions: super::extensions::ResolvedPluginExtensions,
+    ) -> Arc<Self> {
         // Round-trip one owned loader reference to obtain its identity. Rebuild
         // exactly that reference; do not create a second owner from a borrowed handle.
         #[cfg(unix)]
@@ -48,12 +59,16 @@ impl NativeCodeImage {
         };
         Arc::new(Self {
             library,
+            extensions,
             loader_handle,
             callback_resident: AtomicBool::new(false),
         })
     }
     pub(super) fn library(&self) -> &libloading::Library {
         &self.library
+    }
+    pub(super) fn extensions(&self) -> &super::extensions::ResolvedPluginExtensions {
+        &self.extensions
     }
     pub(super) fn retain_for_callback(self: &Arc<Self>) -> Result<NativeCodePin> {
         // A last scope release may occur *inside* plugin code, before returning
