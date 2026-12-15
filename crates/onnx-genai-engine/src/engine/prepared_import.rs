@@ -553,6 +553,8 @@ pub(crate) struct PreparedImport {
     kv_storage: super::ImportedKvStorage,
     pub(super) source_context: usize,
     pub(super) effective_context: usize,
+    /// Ordered trunk layer indices actually exported in `hidden_tap_features`.
+    pub(crate) exported_tap_layers: Vec<usize>,
     build_options: onnx_genai_mobius::gguf::BuildOptions,
     onnx_load_limits: onnx_runtime_loader::OnnxLoadLimits,
     // Placement is resolved once against the actual preparation options. A
@@ -858,24 +860,82 @@ impl PreparedImport {
                 || config.draft_model.is_some()
                 || config.speculative_pool.needs_verify_traces()
                 || std::env::var_os("ONNX_GENAI_EXPORT_VERIFY_TRACES").is_some());
-        // Union tap plan: when DFlash2/EAGLE-3 or hot-switch taps are enabled
-        // on a 40-layer hybrid trunk (Qwen4-35B-A3B), pre-export the standard
-        // DFlash2 target layer taps `[20, 24, 28, 32, 36]` (<0.01 ms overhead)
-        // so switching or hot-attaching sidecars requires zero trunk reload.
-        let hidden_tap_layers: &[usize] = if valid_tokens.is_some()
-            && (config.speculative_pool.needs_layer_taps()
+        // Union tap plan: collect any tap layers declared by startup DFlash2 /
+        // EAGLE-3 sidecars alongside the default Qwen4 DFlash2 taps
+        // `[20, 24, 28, 32, 36]` so switching or hot-attaching requires zero
+        // trunk reload.
+        let mut union_taps: Vec<usize> = Vec::new();
+        if valid_tokens.is_some()
+            && let Some(trunk_layers) = module.hybrid_trunk_layers()
+        {
+            let want_taps = config.speculative_pool.needs_layer_taps()
                 || matches!(
                     config.speculative_mode,
                     crate::SpeculativeMode::DFlash2 { .. }
                         | crate::SpeculativeMode::Dmtp { .. }
                         | crate::SpeculativeMode::GgufEagle3 { .. }
-                ))
-            && module.hybrid_trunk_layers().is_some_and(|n| n > 36)
-        {
-            QWEN4_DFLASH2_DEFAULT_TAPS
-        } else {
-            &[]
-        };
+                );
+            if want_taps {
+                if trunk_layers > 36 {
+                    union_taps.extend_from_slice(QWEN4_DFLASH2_DEFAULT_TAPS);
+                }
+                for sidecar_path in [
+                    config.speculative_pool.dflash_sidecar.as_deref(),
+                    config.speculative_pool.eagle3_sidecar.as_deref(),
+                ]
+                .into_iter()
+                .flatten()
+                {
+                    if let Ok(file) = std::fs::File::open(sidecar_path)
+                        && let Ok(file_len) = file.metadata().map(|m| m.len())
+                    {
+                        use std::io::Read as _;
+                        let cap = policy.header_bytes.get().min(16 * 1024 * 1024);
+                        let mut buf = Vec::new();
+                        let _ = file.take(cap as u64).read_to_end(&mut buf);
+                        if let Ok(hdr) = onnx_runtime_loader::gguf_index(&buf, file_len) {
+                            for key in [
+                                "dflash.target_layers",
+                                "eagle3.target_layers",
+                                "eagle3.extract_layers",
+                            ] {
+                                if let Some(onnx_runtime_loader::GgufMetadataValue::Array(arr)) =
+                                    hdr.metadata.get(key)
+                                {
+                                    for item in arr.iter().flatten() {
+                                        let idx =
+                                            match item {
+                                                onnx_runtime_loader::GgufMetadataValue::Uint32(
+                                                    v,
+                                                ) => Some(v as usize),
+                                                onnx_runtime_loader::GgufMetadataValue::Uint64(
+                                                    v,
+                                                ) => usize::try_from(v).ok(),
+                                                onnx_runtime_loader::GgufMetadataValue::Int32(
+                                                    v,
+                                                ) if v >= 0 => Some(v as usize),
+                                                onnx_runtime_loader::GgufMetadataValue::Int64(
+                                                    v,
+                                                ) if v >= 0 => usize::try_from(v).ok(),
+                                                _ => None,
+                                            };
+                                        if let Some(layer) = idx
+                                            && layer < trunk_layers
+                                            && !union_taps.contains(&layer)
+                                        {
+                                            union_taps.push(layer);
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                union_taps.sort_unstable();
+                union_taps.dedup();
+            }
+        }
+        let hidden_tap_layers: &[usize] = &union_taps;
         let mut product = module
             .build_with_hybrid_extras(
                 sequence_source,
@@ -1071,6 +1131,7 @@ impl PreparedImport {
             kv_storage: policy.kv_storage,
             source_context,
             effective_context,
+            exported_tap_layers: union_taps,
             device,
             graph,
         };

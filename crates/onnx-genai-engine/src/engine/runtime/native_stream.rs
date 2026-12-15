@@ -286,6 +286,24 @@ impl Engine {
                     .context("Native DFlash2 streaming request has no loaded DFlash2 sidecar in proposer pool")?;
                 Some(crate::native_speculative::NativeSpeculativeExecution::dflash2(runner, width))
             }
+            Some((NativeSpeculationKind::Dmtp, width)) => {
+                let pool = self
+                    .proposer_pool
+                    .lock()
+                    .map_err(|_| anyhow::anyhow!("proposer pool lock poisoned"))?;
+                let mtp = pool.mtp().context("Native DMTP streaming request missing loaded MTP sidecar in proposer pool")?;
+                let df = pool.dflash2().context("Native DMTP streaming request missing loaded DFlash2 sidecar in proposer pool")?;
+                Some(crate::native_speculative::NativeSpeculativeExecution::dmtp(mtp, df, width))
+            }
+            Some((NativeSpeculationKind::GgufEagle3, width)) => {
+                let runner = self
+                    .proposer_pool
+                    .lock()
+                    .map_err(|_| anyhow::anyhow!("proposer pool lock poisoned"))?
+                    .eagle3()
+                    .context("Native GGUF EAGLE-3 streaming request has no loaded EAGLE-3 sidecar in proposer pool")?;
+                Some(crate::native_speculative::NativeSpeculativeExecution::gguf_eagle3(runner, width))
+            }
             Some((NativeSpeculationKind::Eagle,width))=>Some(crate::native_speculative::NativeSpeculativeExecution::eagle(self.native_proposer.as_ref().and_then(NativeProposerModel::as_eagle).context("Native EAGLE streaming request has no independently loaded actual head; configure its EAGLE graph and hidden ports before requesting speculation")?.clone(),width)),
             Some((NativeSpeculationKind::Draft, width)) => Some(crate::native_speculative::NativeSpeculativeExecution::draft(
                 self.native_proposer.as_ref().and_then(NativeProposerModel::as_draft).context("Native Draft request has no independently loaded draft_model; configure its actual decoder package before requesting Draft speculation")?.clone(), width,
@@ -316,7 +334,12 @@ impl Engine {
         let force_fresh_prefill = options.cold_start
             || matches!(
                 plan.as_ref().map(|p| p.kind),
-                Some(NativeSpeculationKind::Qwen4Mtp | NativeSpeculationKind::DFlash2)
+                Some(
+                    NativeSpeculationKind::Qwen4Mtp
+                        | NativeSpeculationKind::DFlash2
+                        | NativeSpeculationKind::Dmtp
+                        | NativeSpeculationKind::GgufEagle3
+                )
             );
         let admitted_turn = if force_fresh_prefill {
             NativeDecoderTurnParticipant::admit_reset(self, target, &prompt)
@@ -478,6 +501,8 @@ impl Engine {
                     let strategy = match p.kind {
                         NativeSpeculationKind::Qwen4Mtp => "mtp",
                         NativeSpeculationKind::DFlash2 => "dflash2",
+                        NativeSpeculationKind::Dmtp => "dmtp",
+                        NativeSpeculationKind::GgufEagle3 => "eagle3",
                         NativeSpeculationKind::NgramSimple(_) => "ngram-simple",
                         NativeSpeculationKind::PromptLookup { .. } => "prompt-lookup",
                         NativeSpeculationKind::NgramMap(cfg) => cfg.kind().as_str(),

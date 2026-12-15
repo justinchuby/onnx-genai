@@ -10,6 +10,7 @@
 //! Requests with speculation disabled keep the ordinary Native decode loop.
 
 pub(crate) mod dflash2;
+pub(crate) mod eagle3;
 pub(crate) mod qwen4_mtp;
 mod scoped_mtp;
 pub(crate) use scoped_mtp::{
@@ -161,6 +162,39 @@ impl NativeSpeculativeExecution {
     ) -> Self {
         Self {
             proposer: NativeProposer::DFlash2(runner),
+            draft_width: draft_width.max(1),
+            t_base: 0.0,
+            n_base: 0,
+            t_propose: 0.0,
+            t_verify: 0.0,
+            n_verify: 0,
+            t_commit: 0.0,
+        }
+    }
+
+    pub(crate) fn dmtp(
+        mtp: std::sync::Arc<std::sync::Mutex<qwen4_mtp::Qwen4MtpRunner>>,
+        dflash2: std::sync::Arc<std::sync::Mutex<dflash2::DFlash2Runner>>,
+        draft_width: usize,
+    ) -> Self {
+        Self {
+            proposer: NativeProposer::Dmtp { mtp, dflash2 },
+            draft_width: draft_width.max(1),
+            t_base: 0.0,
+            n_base: 0,
+            t_propose: 0.0,
+            t_verify: 0.0,
+            n_verify: 0,
+            t_commit: 0.0,
+        }
+    }
+
+    pub(crate) fn gguf_eagle3(
+        runner: std::sync::Arc<std::sync::Mutex<eagle3::GgufEagle3Runner>>,
+        draft_width: usize,
+    ) -> Self {
+        Self {
+            proposer: NativeProposer::GgufEagle3(runner),
             draft_width: draft_width.max(1),
             t_base: 0.0,
             n_base: 0,
@@ -626,6 +660,14 @@ enum NativeProposer {
     Qwen4Mtp(std::sync::Arc<std::sync::Mutex<qwen4_mtp::Qwen4MtpRunner>>),
     /// DFlash2 parallel block-diffusion sidecar from the Engine's proposer pool.
     DFlash2(std::sync::Arc<std::sync::Mutex<dflash2::DFlash2Runner>>),
+    /// Cooperative DMTP: Qwen4 Native MTP proposes token #1, seeding DFlash2's
+    /// causal parallel block `[anchor, d_1, MASK, ...]` for tokens `2..=K`.
+    Dmtp {
+        mtp: std::sync::Arc<std::sync::Mutex<qwen4_mtp::Qwen4MtpRunner>>,
+        dflash2: std::sync::Arc<std::sync::Mutex<dflash2::DFlash2Runner>>,
+    },
+    /// GGUF EAGLE-3 1-layer sidecar from the Engine's proposer pool.
+    GgufEagle3(std::sync::Arc<std::sync::Mutex<eagle3::GgufEagle3Runner>>),
     /// MTP self-speculation: the generic [`MtpProposer`] (ORT MTP head +
     /// shared target embedding / LM head) proposes `guaranteed + K` tokens from
     /// the native target's last hidden state. `hidden_size` is the expected
@@ -1453,6 +1495,44 @@ impl<'a> NativeSpeculativeDriver<'a> {
                     guard.reset();
                     guard.inject(t_data, 0, t_rows)?;
                 }
+                NativeProposer::Dmtp { mtp, dflash2 } => {
+                    let (h_rows, h_data) = self
+                        .session
+                        .last_mtp_hidden_rows()
+                        .context("DMTP requires trunk mtp_hidden_state output")?;
+                    let (t_rows, t_data) = self
+                        .session
+                        .last_tap_features()
+                        .context("DMTP requires trunk hidden_tap_features output")?;
+                    anyhow::ensure!(
+                        h_rows == prompt_tokens.len() && t_rows == prompt_tokens.len(),
+                        "DMTP prefill rows mismatch: mtp={h_rows}, taps={t_rows}, prompt={}",
+                        prompt_tokens.len()
+                    );
+                    mtp.lock()
+                        .map_err(|_| anyhow::anyhow!("Qwen4 MTP runner lock poisoned"))?
+                        .prefill(prompt_tokens, h_data)?;
+                    let mut df = dflash2
+                        .lock()
+                        .map_err(|_| anyhow::anyhow!("DFlash2 runner lock poisoned"))?;
+                    df.reset();
+                    df.inject(t_data, 0, t_rows)?;
+                }
+                NativeProposer::GgufEagle3(runner) => {
+                    let (t_rows, t_data) = self
+                        .session
+                        .last_tap_features()
+                        .context("GGUF EAGLE-3 requires trunk hidden_tap_features output")?;
+                    anyhow::ensure!(
+                        t_rows == prompt_tokens.len(),
+                        "GGUF EAGLE-3 prefill tap rows ({t_rows}) != prompt_tokens ({})",
+                        prompt_tokens.len()
+                    );
+                    runner
+                        .lock()
+                        .map_err(|_| anyhow::anyhow!("GGUF EAGLE-3 runner lock poisoned"))?
+                        .prefill(prompt_tokens, t_data)?;
+                }
                 _ => {}
             }
             let token = sample_greedy(&base_logits);
@@ -1664,6 +1744,16 @@ impl<'a> NativeSpeculativeDriver<'a> {
             NativeProposer::DFlash2(_) => {
                 anyhow::bail!(
                     "DFlash2 sidecar requires single-forward verify with bounded verify trajectories; ensure trunk exports verify traces and hidden_tap_features"
+                );
+            }
+            NativeProposer::Dmtp { .. } => {
+                anyhow::bail!(
+                    "DMTP requires single-forward verify with bounded verify trajectories, mtp_hidden_state, and hidden_tap_features"
+                );
+            }
+            NativeProposer::GgufEagle3(_) => {
+                anyhow::bail!(
+                    "GGUF EAGLE-3 sidecar requires single-forward verify with bounded verify trajectories and hidden_tap_features"
                 );
             }
             NativeProposer::Mtp {
@@ -2001,6 +2091,8 @@ impl<'a> NativeSpeculativeDriver<'a> {
                     | NativeProposer::PromptLookup(_)
                     | NativeProposer::Qwen4Mtp(_)
                     | NativeProposer::DFlash2(_)
+                    | NativeProposer::Dmtp { .. }
+                    | NativeProposer::GgufEagle3(_)
             ))
     }
 
@@ -2103,6 +2195,25 @@ impl<'a> NativeSpeculativeDriver<'a> {
                 NativeProposer::DFlash2(runner) => runner
                     .lock()
                     .map_err(|_| anyhow::anyhow!("DFlash2 runner lock poisoned"))?
+                    .draft(anchor, base, max_draft)?,
+                NativeProposer::Dmtp { mtp, dflash2 } => {
+                    // Step 1: Qwen4 Native MTP produces high-accuracy token #1
+                    // in ONE fused forward (no speculative MTP rollback).
+                    let (mtp_toks, _) = mtp
+                        .lock()
+                        .map_err(|_| anyhow::anyhow!("Qwen4 MTP runner lock poisoned"))?
+                        .draft(anchor, base, 1)?;
+                    let d1 = mtp_toks.first().copied();
+                    // Step 2: DFlash2 fills remaining positions in parallel,
+                    // conditioned on `[anchor, d_1, MASK, ...]`.
+                    dflash2
+                        .lock()
+                        .map_err(|_| anyhow::anyhow!("DFlash2 runner lock poisoned"))?
+                        .draft_with_seed(anchor, d1, base, max_draft)?
+                }
+                NativeProposer::GgufEagle3(runner) => runner
+                    .lock()
+                    .map_err(|_| anyhow::anyhow!("GGUF EAGLE-3 runner lock poisoned"))?
                     .draft(anchor, base, max_draft)?,
                 _ => Vec::new(),
             }
@@ -2224,39 +2335,44 @@ impl<'a> NativeSpeculativeDriver<'a> {
         // Snapshot the exact target `mtp_hidden_state` rows `[0..=accepted]`
         // directly from the verify forward before state commit/rewind so
         // stateful sidecars always receive exact target hidden states.
-        let verify_mtp_hidden: Option<Vec<f32>> =
-            if matches!(self.execution.proposer, NativeProposer::Qwen4Mtp(_)) {
-                let (h_rows, h_data) = self
-                    .session
-                    .last_mtp_hidden_rows()
-                    .context("Qwen4 MTP verify missing trunk mtp_hidden_state rows")?;
-                anyhow::ensure!(
-                    h_rows == verify_batch.len(),
-                    "Qwen4 MTP verify hidden rows ({h_rows}) != verify_batch ({})",
-                    verify_batch.len()
-                );
-                let width = h_data.len() / h_rows;
-                Some(h_data[..(1 + accepted) * width].to_vec())
-            } else {
-                None
-            };
-
-        let verify_tap_features: Option<Vec<f32>> =
-            if matches!(self.execution.proposer, NativeProposer::DFlash2(_)) {
-                let (t_rows, t_data) = self
-                    .session
-                    .last_tap_features()
-                    .context("DFlash2 verify missing trunk hidden_tap_features rows")?;
-                anyhow::ensure!(
-                    t_rows == verify_batch.len(),
-                    "DFlash2 verify tap rows ({t_rows}) != verify_batch ({})",
-                    verify_batch.len()
-                );
-                let width = t_data.len() / t_rows;
-                Some(t_data[..(1 + accepted) * width].to_vec())
-            } else {
-                None
-            };
+        let verify_mtp_hidden: Option<Vec<f32>> = if matches!(
+            self.execution.proposer,
+            NativeProposer::Qwen4Mtp(_) | NativeProposer::Dmtp { .. }
+        ) {
+            let (h_rows, h_data) = self
+                .session
+                .last_mtp_hidden_rows()
+                .context("Qwen4 MTP/DMTP verify missing trunk mtp_hidden_state rows")?;
+            anyhow::ensure!(
+                h_rows == verify_batch.len(),
+                "Qwen4 MTP/DMTP verify hidden rows ({h_rows}) != verify_batch ({})",
+                verify_batch.len()
+            );
+            let width = h_data.len() / h_rows;
+            Some(h_data[..(1 + accepted) * width].to_vec())
+        } else {
+            None
+        };
+        let verify_tap_features: Option<Vec<f32>> = if matches!(
+            self.execution.proposer,
+            NativeProposer::DFlash2(_)
+                | NativeProposer::Dmtp { .. }
+                | NativeProposer::GgufEagle3(_)
+        ) {
+            let (t_rows, t_data) = self
+                .session
+                .last_tap_features()
+                .context("DFlash2/DMTP/EAGLE-3 verify missing trunk hidden_tap_features rows")?;
+            anyhow::ensure!(
+                t_rows == verify_batch.len(),
+                "DFlash2/DMTP/EAGLE-3 verify tap rows ({t_rows}) != verify_batch ({})",
+                verify_batch.len()
+            );
+            let width = t_data.len() / t_rows;
+            Some(t_data[..(1 + accepted) * width].to_vec())
+        } else {
+            None
+        };
 
         let tc = phase_profile.then(std::time::Instant::now);
         if accepted == k {
@@ -2271,21 +2387,45 @@ impl<'a> NativeSpeculativeDriver<'a> {
                 None => self.session.rewind(base + 1 + accepted)?,
             }
         }
-        if let (NativeProposer::Qwen4Mtp(runner), Some(h_data)) =
-            (&self.execution.proposer, verify_mtp_hidden.as_deref())
-        {
-            runner
-                .lock()
-                .map_err(|_| anyhow::anyhow!("Qwen4 MTP runner lock poisoned"))?
-                .accept(base, &draft_tokens[..accepted], h_data)?;
-        }
-        if let (NativeProposer::DFlash2(runner), Some(t_data)) =
-            (&self.execution.proposer, verify_tap_features.as_deref())
-        {
-            runner
-                .lock()
-                .map_err(|_| anyhow::anyhow!("DFlash2 runner lock poisoned"))?
-                .inject(t_data, base, 1 + accepted)?;
+        match &self.execution.proposer {
+            NativeProposer::Qwen4Mtp(runner) => {
+                if let Some(h_data) = verify_mtp_hidden.as_deref() {
+                    runner
+                        .lock()
+                        .map_err(|_| anyhow::anyhow!("Qwen4 MTP runner lock poisoned"))?
+                        .accept(base, &draft_tokens[..accepted], h_data)?;
+                }
+            }
+            NativeProposer::DFlash2(runner) => {
+                if let Some(t_data) = verify_tap_features.as_deref() {
+                    runner
+                        .lock()
+                        .map_err(|_| anyhow::anyhow!("DFlash2 runner lock poisoned"))?
+                        .inject(t_data, base, 1 + accepted)?;
+                }
+            }
+            NativeProposer::Dmtp { mtp, dflash2 } => {
+                if let Some(h_data) = verify_mtp_hidden.as_deref() {
+                    mtp.lock()
+                        .map_err(|_| anyhow::anyhow!("Qwen4 MTP runner lock poisoned"))?
+                        .accept(base, &draft_tokens[..accepted], h_data)?;
+                }
+                if let Some(t_data) = verify_tap_features.as_deref() {
+                    dflash2
+                        .lock()
+                        .map_err(|_| anyhow::anyhow!("DFlash2 runner lock poisoned"))?
+                        .inject(t_data, base, 1 + accepted)?;
+                }
+            }
+            NativeProposer::GgufEagle3(runner) => {
+                if let Some(t_data) = verify_tap_features.as_deref() {
+                    runner
+                        .lock()
+                        .map_err(|_| anyhow::anyhow!("GGUF EAGLE-3 runner lock poisoned"))?
+                        .accept(base, &draft_tokens[..accepted], t_data)?;
+                }
+            }
+            _ => {}
         }
         if let Some(tc) = tc {
             self.execution.t_commit += tc.elapsed().as_secs_f64() * 1e3;

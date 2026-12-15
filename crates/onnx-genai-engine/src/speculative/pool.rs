@@ -21,6 +21,8 @@ use crate::config::{
 #[cfg(feature = "native-backend")]
 use crate::native_speculative::dflash2::DFlash2Runner;
 #[cfg(feature = "native-backend")]
+use crate::native_speculative::eagle3::GgufEagle3Runner;
+#[cfg(feature = "native-backend")]
 use crate::native_speculative::qwen4_mtp::Qwen4MtpRunner;
 
 #[derive(Default)]
@@ -33,6 +35,10 @@ pub(crate) struct ProposerPool {
     dflash2: Option<Arc<Mutex<DFlash2Runner>>>,
     #[cfg(feature = "native-backend")]
     dflash2_path: Option<String>,
+    #[cfg(feature = "native-backend")]
+    eagle3: Option<Arc<Mutex<GgufEagle3Runner>>>,
+    #[cfg(feature = "native-backend")]
+    eagle3_path: Option<String>,
     stats: BTreeMap<String, SpeculativeStrategyStats>,
 }
 
@@ -63,6 +69,17 @@ impl ProposerPool {
         self.dflash2.as_ref().map(Arc::clone)
     }
 
+    #[cfg(feature = "native-backend")]
+    pub(crate) fn install_eagle3(&mut self, runner: GgufEagle3Runner) {
+        self.eagle3_path = Some(runner.path().display().to_string());
+        self.eagle3 = Some(Arc::new(Mutex::new(runner)));
+    }
+
+    #[cfg(feature = "native-backend")]
+    pub(crate) fn eagle3(&self) -> Option<Arc<Mutex<GgufEagle3Runner>>> {
+        self.eagle3.as_ref().map(Arc::clone)
+    }
+
     pub(crate) fn detach(&mut self, kind: SpeculativeSidecarKind) -> bool {
         match kind {
             SpeculativeSidecarKind::Mtp => {
@@ -89,7 +106,18 @@ impl ProposerPool {
                     false
                 }
             }
-            SpeculativeSidecarKind::Eagle3 => false,
+            SpeculativeSidecarKind::Eagle3 => {
+                #[cfg(feature = "native-backend")]
+                {
+                    let had = self.eagle3.take().is_some();
+                    self.eagle3_path = None;
+                    had
+                }
+                #[cfg(not(feature = "native-backend"))]
+                {
+                    false
+                }
+            }
         }
     }
 
@@ -180,11 +208,51 @@ impl ProposerPool {
                     bail!("DFlash2 sidecar requires native-backend feature")
                 }
             }
-            SpeculativeMode::Dmtp { .. } => {
-                bail!("DMTP requires both MTP and DFlash2 sidecars in the proposer pool (Phase 5)");
+            SpeculativeMode::Dmtp { draft_max } => {
+                if *draft_max < 2 {
+                    bail!("dmtp cooperative speculative mode requires draft_max >= 2");
+                }
+                if !trunk_supports_mtp || !trunk_supports_dflash2 {
+                    bail!(
+                        "loaded trunk must export both mtp_hidden_state and hidden_tap_features with verify trajectories for DMTP"
+                    );
+                }
+                #[cfg(feature = "native-backend")]
+                {
+                    if self.mtp.is_none() || self.dflash2.is_none() {
+                        bail!(
+                            "DMTP requires both MTP and DFlash2 sidecars in the proposer pool; attach both via --mtp-model/--dflash-model or POST /v1/speculative"
+                        );
+                    }
+                    Ok(())
+                }
+                #[cfg(not(feature = "native-backend"))]
+                {
+                    bail!("DMTP cooperative speculative mode requires native-backend feature")
+                }
             }
-            SpeculativeMode::GgufEagle3 { .. } => {
-                bail!("EAGLE-3 sidecar is not loaded in the proposer pool (Phase 5)");
+            SpeculativeMode::GgufEagle3 { draft_max } => {
+                if *draft_max == 0 {
+                    bail!("eagle3 speculative mode requires draft_max >= 1");
+                }
+                if !trunk_supports_dflash2 {
+                    bail!(
+                        "loaded trunk does not export hidden_tap_features and verify trajectories for GGUF EAGLE-3"
+                    );
+                }
+                #[cfg(feature = "native-backend")]
+                {
+                    if self.eagle3.is_none() {
+                        bail!(
+                            "EAGLE-3 sidecar is not loaded in the proposer pool; attach one with --eagle3-model or POST /v1/speculative {{\"action\":\"attach\",\"type\":\"eagle3\",\"path\":\"...\"}}"
+                        );
+                    }
+                    Ok(())
+                }
+                #[cfg(not(feature = "native-backend"))]
+                {
+                    bail!("GGUF EAGLE-3 sidecar requires native-backend feature")
+                }
             }
             _ => Ok(()),
         }
@@ -226,6 +294,25 @@ impl ProposerPool {
             });
             if trunk_supports_dflash2 {
                 available_modes.push("dflash2".to_owned());
+            }
+        }
+        #[cfg(feature = "native-backend")]
+        if self.mtp.is_some()
+            && self.dflash2.is_some()
+            && trunk_supports_mtp
+            && trunk_supports_dflash2
+        {
+            available_modes.push("dmtp".to_owned());
+        }
+        #[cfg(feature = "native-backend")]
+        if let Some(path) = &self.eagle3_path {
+            loaded_sidecars.push(LoadedSidecarInfo {
+                kind: SpeculativeSidecarKind::Eagle3,
+                path: path.clone(),
+                ready: trunk_supports_dflash2,
+            });
+            if trunk_supports_dflash2 {
+                available_modes.push("eagle3".to_owned());
             }
         }
         #[cfg(not(feature = "native-backend"))]
