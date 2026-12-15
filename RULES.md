@@ -55,6 +55,7 @@ See [`docs/execution/EAGER.md` §1](docs/execution/EAGER.md#1-design-principles)
 - Use newtypes when primitives can be transposed: session ids, token counts, page indices, offsets, and lengths are not interchangeable `usize`s.
 - Encode resolved capability in the value a caller holds; hot paths consume proof instead of rediscovering late failure.
 - Let ownership and borrowing rule out aliasing. If two objects can mutate state they must not share, fix the design instead of trusting tests.
+- Enforce hot-path buffer lifetimes in types and pools: release all `StepTransient` pooled outputs before the next forward acquires buffers, mutate pooled UMA state in place, preserve fixed-KV `Arc` exclusivity, and declare explicit `StateAliasing` on fixed KV groups (see [`.github/skills/hotpath-buffer-lifecycle`](.github/skills/hotpath-buffer-lifecycle/SKILL.md) and `.github/scripts/verify_hotpath_invariants.py`).
 
 ## 6. Use the canonical names
 
