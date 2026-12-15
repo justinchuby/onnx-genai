@@ -86,7 +86,7 @@ impl ExecutionProvider for CudaDecliningAbs {
         input_dtypes: &[DataType],
         layouts: &[TensorLayout],
     ) -> KernelMatch {
-        if op.domain.is_empty() && op.op_type == "Abs" {
+        if op.domain().is_empty() && op.op_type == "Abs" {
             KernelMatch::unsupported("test fixture reserves Abs for the CPU partition")
         } else {
             self.inner

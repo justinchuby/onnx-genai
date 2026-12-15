@@ -169,9 +169,9 @@ fn assert_current_emission(dir: &Path) -> anyhow::Result<()> {
         onnx_runtime_loader::load_model(&model, &onnx_runtime_loader::OnnxLoadLimits::default())?;
     assert_eq!(
         graph
-            .nodes
+            .nodes()
             .values()
-            .filter(|node| node.domain == "pkg.nxrt._private")
+            .filter(|node| node.domain() == "pkg.nxrt._private")
             .count(),
         0,
         "{} claims stock-ORT executability and must contain zero native-only \
@@ -179,9 +179,9 @@ fn assert_current_emission(dir: &Path) -> anyhow::Result<()> {
         model.display(),
     );
     let qmoe_count = graph
-        .nodes
+        .nodes()
         .values()
-        .filter(|node| node.domain == "com.microsoft" && node.op_type == "QMoE")
+        .filter(|node| node.domain() == "com.microsoft" && node.op_type == "QMoE")
         .count();
     assert!(
         qmoe_count > 0,
@@ -189,7 +189,7 @@ fn assert_current_emission(dir: &Path) -> anyhow::Result<()> {
         model.display()
     );
     let gqa_nodes: Vec<_> = graph
-        .nodes
+        .nodes()
         .values()
         .filter(|node| node.op_type == "GroupQueryAttention")
         .collect();
@@ -203,13 +203,15 @@ fn assert_current_emission(dir: &Path) -> anyhow::Result<()> {
         gqa_nodes.len(),
     );
     assert!(
-        gqa_nodes.iter().all(|node| node.domain == "com.microsoft"),
+        gqa_nodes
+            .iter()
+            .all(|node| node.domain() == "com.microsoft"),
         "{} GroupQueryAttention node(s) must be the com.microsoft contrib op",
         model.display()
     );
     assert_eq!(
         graph
-            .nodes
+            .nodes()
             .values()
             .filter(|node| node.op_type == "Attention")
             .count(),

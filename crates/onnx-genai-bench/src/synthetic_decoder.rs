@@ -489,12 +489,12 @@ mod tests {
         let graph = build_synthetic_decoder();
         graph.validate().expect("synthetic graph must validate");
         let input_names = graph
-            .inputs
+            .inputs()
             .iter()
             .filter_map(|&id| graph.value(id).name.as_deref())
             .collect::<Vec<_>>();
         let output_names = graph
-            .outputs
+            .outputs()
             .iter()
             .filter_map(|&id| graph.value(id).name.as_deref())
             .collect::<Vec<_>>();

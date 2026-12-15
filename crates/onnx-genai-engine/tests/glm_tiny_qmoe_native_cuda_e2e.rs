@@ -103,9 +103,9 @@ fn assert_current_emission(dir: &Path) -> anyhow::Result<()> {
         onnx_runtime_loader::load_model(&model, &onnx_runtime_loader::OnnxLoadLimits::default())?;
     assert_eq!(
         graph
-            .nodes
+            .nodes()
             .values()
-            .filter(|node| node.domain == "pkg.nxrt._private" && node.op_type == "IndexShare")
+            .filter(|node| node.domain() == "pkg.nxrt._private" && node.op_type == "IndexShare")
             .count(),
         2,
         "{} must contain exactly two pkg.nxrt._private::IndexShare nodes",
@@ -113,9 +113,9 @@ fn assert_current_emission(dir: &Path) -> anyhow::Result<()> {
     );
     assert!(
         graph
-            .nodes
+            .nodes()
             .values()
-            .any(|node| node.domain == "com.microsoft" && node.op_type == "QMoE"),
+            .any(|node| node.domain() == "com.microsoft" && node.op_type == "QMoE"),
         "{} does not contain fused QMoE",
         model.display()
     );

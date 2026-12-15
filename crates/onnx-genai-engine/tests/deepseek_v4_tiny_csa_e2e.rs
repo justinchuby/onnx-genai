@@ -173,11 +173,11 @@ fn cuda_native_five_output_ratio4_scatter_preserves_fixed_stride_state() {
     )
     .expect("load fixture");
     let ratio4 = graph
-        .nodes
+        .nodes()
         .iter()
         .map(|(_, node)| node)
         .find(|node| {
-            node.domain == onnx_runtime_ir::RUNTIME_DOMAIN
+            node.domain() == onnx_runtime_ir::RUNTIME_DOMAIN
                 && node.op_type == "CompressedSparseAttention"
                 && node
                     .attr("compression_ratio")
@@ -186,7 +186,7 @@ fn cuda_native_five_output_ratio4_scatter_preserves_fixed_stride_state() {
         })
         .expect("ratio-4 CSA node");
     assert_eq!(
-        ratio4.outputs.len(),
+        ratio4.outputs().len(),
         5,
         "fixture must exercise the valid five-output CSA schema"
     );

@@ -13,6 +13,7 @@ bench-ort = ["dep:onnx-genai-ort"]
 bench-native = [
     "onnx-genai-engine/native-backend",
     "dep:onnx-genai-ort",
+    "dep:onnx-runtime-ep-api",
     "dep:onnx-runtime-ep-cpu",
     "onnx-runtime-ep-cpu/tracing",
     "dep:onnx-runtime-ir",

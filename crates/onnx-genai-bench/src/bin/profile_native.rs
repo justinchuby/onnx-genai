@@ -3161,6 +3161,7 @@ fn run_steady(args: &Args, model_dir: &Path, device: NativeDecodeDevice) -> Resu
                 EngineDecodeBackend::Native => "native",
                 EngineDecodeBackend::Ort => "ort",
                 EngineDecodeBackend::Auto => "auto",
+                _ => "other",
             }
         );
     }

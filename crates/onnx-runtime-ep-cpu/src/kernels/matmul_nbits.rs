@@ -18313,7 +18313,7 @@ mod tests {
                     let mut graph = graph;
                     graph
                         .node_mut(node)
-                        .attributes
+                        .attributes_mut()
                         .insert("bits".into(), Attribute::Int(8));
                     let model = Model::new(&graph);
                     let kernel = CpuExecutionProvider::new()
@@ -18394,7 +18394,7 @@ mod tests {
         let mut graph = graph;
         graph
             .node_mut(node)
-            .attributes
+            .attributes_mut()
             .insert("bits".into(), Attribute::Int(8));
         let model = Model::new(&graph);
         let kernel = CpuExecutionProvider::new()
@@ -18515,7 +18515,7 @@ mod tests {
                     let mut graph = graph;
                     graph
                         .node_mut(node)
-                        .attributes
+                        .attributes_mut()
                         .insert("bits".into(), Attribute::Int(8));
                     let model = Model::new(&graph);
                     let kernel = CpuExecutionProvider::new()
