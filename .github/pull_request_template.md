@@ -6,7 +6,7 @@
 
 ### Examples or additional notes
 
-(If a public facing feature, show examples)
+(If a public facing feature, show examples. Document benchmarking results if applicable)
 
 ### Agentic usage
 
