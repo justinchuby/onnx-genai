@@ -133,13 +133,19 @@ macro_rules! write_mapped {
 }
 pub(crate) use write_mapped;
 
-/// Bulk `f32` → 16-bit narrow, as selected by the output's dtype.
+/// Bulk `f32` → 16-bit narrow writing through a raw pointer so uninitialized
+/// `HostAllocator` output buffers remain sound.
 ///
 /// # Safety
-/// The caller must have confirmed the corresponding ISA is available and pass
-/// two slices of equal length.
-#[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
-type NarrowFn = unsafe fn(&[f32], &mut [u16]);
+/// The caller must have confirmed the corresponding ISA is available and that
+/// `dst` points to at least `src.len()` writable, 2-byte aligned `u16` slots
+/// disjoint from `src`.
+#[cfg(any(
+    target_arch = "x86",
+    target_arch = "x86_64",
+    all(target_arch = "aarch64", not(miri))
+))]
+type NarrowFn = unsafe fn(&[f32], *mut u16);
 
 /// End of the fused-narrow chunk starting at `start`, for a tensor of `n`.
 ///
@@ -155,7 +161,11 @@ type NarrowFn = unsafe fn(&[f32], &mut [u16]);
 /// * **Lane-aligned boundaries.** `NARROW_CHUNK` is a multiple of 8, so every
 ///   boundary lands where the 8-wide vector run would have been anyway and the
 ///   scalar remainder is the same `n % 8` elements either way.
-#[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+#[cfg(any(
+    target_arch = "x86",
+    target_arch = "x86_64",
+    all(target_arch = "aarch64", not(miri))
+))]
 fn chunk_end(start: usize, n: usize) -> usize {
     let end = (start + NARROW_CHUNK).min(n);
     if n - end < SIMD_MIN_LEN { n } else { end }
@@ -168,7 +178,11 @@ fn chunk_end(start: usize, n: usize) -> usize {
 /// narrow reads it back. The unfused path allocated one buffer the size of the
 /// whole tensor and made three passes over it — widen, compute, narrow — which
 /// on a 1 Mi tensor is 4 MB streamed twice more than it needs to be.
-#[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+#[cfg(any(
+    target_arch = "x86",
+    target_arch = "x86_64",
+    all(target_arch = "aarch64", not(miri))
+))]
 pub(crate) const NARROW_CHUNK: usize = 8192;
 
 /// [`write_mapped`] for closures that read a slice *besides* `x`.
@@ -258,26 +272,41 @@ where
     // boundary must be a multiple of the 8-wide lane so the vector run lines
     // up with where it would have fallen in one pass. `chunk_end` maintains
     // both.
-    #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+    #[cfg(any(
+        target_arch = "x86",
+        target_arch = "x86_64",
+        all(target_arch = "aarch64", not(miri))
+    ))]
     if also_read.is_empty() && n != 0 && out.is_contiguous() && out.numel() == n {
-        use crate::dtype::{bf16x, f16c};
         use onnx_runtime_ir::DataType;
+        #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+        let narrow: Option<NarrowFn> = {
+            use crate::dtype::{bf16x, f16c};
+            match out.dtype {
+                DataType::Float16 if f16c::available() => Some(f16c::narrow_ptr),
+                DataType::BFloat16 if bf16x::available() => Some(bf16x::narrow_ptr),
+                _ => None,
+            }
+        };
+        #[cfg(all(target_arch = "aarch64", not(miri)))]
         let narrow: Option<NarrowFn> = match out.dtype {
-            DataType::Float16 if f16c::available() => Some(f16c::narrow),
-            DataType::BFloat16 if bf16x::available() => Some(bf16x::narrow),
+            DataType::Float16 => Some(crate::dtype::neon_f32_to_f16_bulk_ptr),
             _ => None,
         };
         if let Some(narrow) = narrow {
             let out_ptr = out.data_ptr_mut::<u16>();
-            let out_bytes = (out_ptr as usize)..(out_ptr as usize + n * 2);
+            let out_bytes = n
+                .checked_mul(2)
+                .and_then(|bytes| (out_ptr as usize).checked_add(bytes))
+                .map(|end| (out_ptr as usize)..end);
             let x_bytes = slice_byte_range(x);
             // Mixed-dtype callers can still borrow x from the output's bytes.
-            // Only construct a typed mutable slice after proving alignment and
-            // disjointness; otherwise compute everything before publishing.
-            if out_ptr.is_aligned() && !crate::dtype::byte_ranges_overlap(&x_bytes, &out_bytes) {
-                // SAFETY: validated contiguous 16-bit storage is aligned and
-                // disjoint from the live input; f16/bf16 are transparent over u16.
-                let dst = unsafe { std::slice::from_raw_parts_mut(out_ptr, n) };
+            // Verify alignment, non-wrapping extent, and disjointness; write
+            // through raw pointers so uninitialized HostAllocator outputs stay sound.
+            if out_ptr.is_aligned()
+                && let Some(out_bytes) = out_bytes
+                && !crate::dtype::byte_ranges_overlap(&x_bytes, &out_bytes)
+            {
                 // The final chunk can absorb a short tail, so size for that.
                 let mut scratch = vec![0.0f32; (NARROW_CHUNK + SIMD_MIN_LEN).min(n)];
                 // Serial for the same reason the unfused arm is: see `serial_scope`.
@@ -287,9 +316,9 @@ where
                         let end = chunk_end(start, n);
                         let mid = &mut scratch[..end - start];
                         f(&x[start..end], mid);
-                        // SAFETY: `available()` confirmed the ISA above, and the
-                        // two slices are the same length by construction.
-                        unsafe { narrow(mid, &mut dst[start..end]) };
+                        // SAFETY: ISA availability, alignment, and disjointness
+                        // were verified above; `start..end` lies within `0..n`.
+                        unsafe { narrow(mid, out_ptr.add(start)) };
                         start = end;
                     }
                 });
@@ -4242,7 +4271,11 @@ mod tests {
     }
 
     #[test]
-    #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+    #[cfg(any(
+        target_arch = "x86",
+        target_arch = "x86_64",
+        all(target_arch = "aarch64", not(miri))
+    ))]
     fn fused_narrow_is_bit_identical_across_chunk_boundaries() {
         // A tail shorter than `SIMD_MIN_LEN` is the dangerous case: handed to
         // the kernel on its own it would take the scalar path, while a single
@@ -4289,13 +4322,56 @@ mod tests {
         }
     }
 
+    #[test]
+    #[cfg(any(
+        target_arch = "x86",
+        target_arch = "x86_64",
+        all(target_arch = "aarch64", not(miri))
+    ))]
+    fn fused_narrow_writes_uninitialized_f16_output_across_multiple_chunks() {
+        use onnx_runtime_ep_api::{DevicePtrMut, TensorMut};
+        use onnx_runtime_ir::{DataType, DeviceId};
+        use std::mem::MaybeUninit;
+
+        let n = NARROW_CHUNK + 37;
+        let src: Vec<f32> = (0..n).map(|i| (i as f32 - 4000.0) * 0.0025).collect();
+        // Use an exact arithmetic closure so the uninitialized-output check is
+        // deterministic even under Miri's transcendental rounding perturbation.
+        let affine = |inp: &[f32], out: &mut [f32]| {
+            for (d, &s) in out.iter_mut().zip(inp) {
+                *d = s * 0.5 + 1.0;
+            }
+        };
+        let mut expected = vec![0.0f32; n];
+        affine(&src, &mut expected);
+
+        let shape = [n];
+        let mut raw = vec![MaybeUninit::<u16>::uninit(); n];
+        let mut out = TensorMut::new(
+            DevicePtrMut(raw.as_mut_ptr().cast()),
+            DataType::Float16,
+            &shape,
+            &[1],
+            DeviceId::cpu(),
+        );
+        write_mapped!("Affine", &mut out, &src, affine).unwrap();
+        for (i, (slot, &want)) in raw.iter().zip(&expected).enumerate() {
+            let got = unsafe { slot.assume_init() };
+            assert_eq!(got, half::f16::from_f32(want).to_bits(), "mismatch at {i}");
+        }
+    }
+
     /// `chunk_end` is what keeps the kernel off the scalar path for a short
     /// trailing remainder. Pin the two properties the bit-identity argument
     /// rests on for every tensor size around a chunk boundary: no chunk is
     /// both short and not the whole tensor, and no boundary falls off an
     /// 8-wide lane.
     #[test]
-    #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+    #[cfg(any(
+        target_arch = "x86",
+        target_arch = "x86_64",
+        all(target_arch = "aarch64", not(miri))
+    ))]
     fn chunk_end_never_emits_a_short_trailing_chunk() {
         let sizes = (1..80usize)
             .chain([NARROW_CHUNK - 1, NARROW_CHUNK, NARROW_CHUNK + 1])
