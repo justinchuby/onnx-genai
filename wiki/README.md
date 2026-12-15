@@ -41,6 +41,7 @@ updated: 2026-12-15
 - **EP 契约:** [[execution/Execution Provider Contract]]
 - **CPU EP:** [[execution/CPU Execution Provider]]
 - **CUDA EP:** [[execution/CUDA Execution Provider]]
+- **Drift EP:** [[execution/Drift Execution Provider]]
 - **插件 EP:** [[execution/Plugin Execution Providers]]
 - **动态 CUDA 插件:** [[execution/Dynamic CUDA Plugin Architecture]]
 - **内存:** [[memory/Memory Management for Beginners]]
