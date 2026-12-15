@@ -3114,7 +3114,6 @@ name = "onnx-runtime-cuda-memory"
 version = "0.1.0-dev.6"
 dependencies = [
  "cudarc",
- "onnx-runtime-ep-api",
  "onnx-runtime-memory-api",
  "onnx-runtime-memory-governor",
  "onnx-runtime-virtual-memory",

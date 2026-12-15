@@ -1,14 +1,18 @@
 //! Op → kernel-factory registry and the EP registry (§4.3, §4.6).
 
 use std::collections::HashMap;
+#[cfg(feature = "ort-bridge")]
 use std::path::Path;
 
 use onnx_runtime_ir::{DataType, Node, Shape, TensorLayout};
 
+#[cfg(feature = "ort-bridge")]
 use crate::abi::LegacyOrtEp;
 use crate::error::Result;
 use crate::kernel::{Kernel, KernelMatch, WorkspacePlanning};
-use crate::provider::{EpConfig, EpId, ExecutionProvider};
+#[cfg(feature = "ort-bridge")]
+use crate::provider::EpConfig;
+use crate::provider::{EpId, ExecutionProvider};
 
 /// Registry key: an operator identity plus the opset version it was introduced.
 #[derive(Clone, PartialEq, Eq, Hash, Debug)]
@@ -473,6 +477,7 @@ impl EpRegistry {
     /// The loaded provider remains in this registry (and keeps its dynamic
     /// library handle alive). Legacy EPs negotiate graph-level subgraphs through
     /// [`crate::PluginExecutionPlan`], rather than claiming individual nodes.
+    #[cfg(feature = "ort-bridge")]
     pub fn load_legacy(&mut self, path: &Path, config: &EpConfig) -> Result<EpId> {
         Ok(self.register(Box::new(LegacyOrtEp::load(path, config)?)))
     }
@@ -514,7 +519,7 @@ impl EpRegistry {
     }
 }
 
-#[cfg(all(test, target_os = "linux"))]
+#[cfg(all(test, target_os = "linux", feature = "ort-bridge"))]
 mod legacy_loader_tests {
     use std::path::{Path, PathBuf};
     use std::process::Command;
