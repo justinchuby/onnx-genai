@@ -642,6 +642,14 @@ impl LogitProcessor for BudgetProcessor {
         }
         result
     }
+    fn supports_dynamic_passthrough(&self) -> bool {
+        self.budget.contract.limit.is_none()
+    }
+
+    fn is_currently_passthrough(&self) -> bool {
+        self.budget.contract.limit.is_none() && self.budget.control.revision() == 0
+    }
+
     fn name(&self) -> &str {
         "reasoning_budget"
     }
@@ -650,8 +658,77 @@ impl LogitProcessor for BudgetProcessor {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{config::GenerateOptions, processors::build_processor_chain};
+    use crate::{
+        config::GenerateOptions,
+        processors::{DeviceSamplingPlan, build_processor_chain, device_sampling_plan},
+    };
     use serde_json::{Value, json};
+
+    #[test]
+    fn unlimited_reasoning_control_is_device_passthrough_until_end_reasoning_fires() {
+        let tok = tokenizer(false);
+        let budget = ReasoningBudget::resolve(
+            &tok,
+            ReasoningBudgetSpec {
+                start_sequences: vec![vec![22]],
+                initially_active: false,
+                end_sequences: vec![vec![23]],
+                forced_tokens: vec![23],
+                prefix_tokens: vec![],
+                max_tokens: None,
+            },
+        )
+        .unwrap();
+        let control = budget.control();
+
+        let mut options = GenerateOptions {
+            temperature: 0.8,
+            top_k: 40,
+            top_p: 0.95,
+            min_p: 0.05,
+            greedy: false,
+            reasoning_budget: Some(budget),
+            ..GenerateOptions::default()
+        };
+        let scope = crate::ProcessorAllocationScope::standalone(16 * 1024 * 1024);
+        let chain =
+            build_processor_chain(&options, Some(&tok), false, None, scope.clone(), None, None)
+                .unwrap();
+
+        // While unlimited and unarmed, GPU sampling + speculation are admitted.
+        assert_eq!(
+            device_sampling_plan(&chain, &options, false, true, true),
+            DeviceSamplingPlan::Sampled
+        );
+        // Once the user triggers "End thinking", it immediately falls back to host.
+        control.request_end().unwrap();
+        assert_eq!(
+            device_sampling_plan(&chain, &options, false, true, true),
+            DeviceSamplingPlan::Host
+        );
+
+        // A bounded budget (`max_tokens: Some(16)`) always runs on host.
+        options.reasoning_budget = Some(
+            ReasoningBudget::resolve(
+                &tok,
+                ReasoningBudgetSpec {
+                    start_sequences: vec![vec![22]],
+                    initially_active: false,
+                    end_sequences: vec![vec![23]],
+                    forced_tokens: vec![23],
+                    prefix_tokens: vec![],
+                    max_tokens: Some(16),
+                },
+            )
+            .unwrap(),
+        );
+        let bounded =
+            build_processor_chain(&options, Some(&tok), false, None, scope, None, None).unwrap();
+        assert_eq!(
+            device_sampling_plan(&bounded, &options, false, true, true),
+            DeviceSamplingPlan::Host
+        );
+    }
 
     fn tokenizer(strip: bool) -> Tokenizer {
         let mut value: Value = serde_json::from_str(include_str!(concat!(

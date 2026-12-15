@@ -267,6 +267,10 @@ pub struct NativeDecodeSession {
     /// prefill on one backend and not the other. `None` preserves the old
     /// whole-prompt behaviour for models that declare nothing.
     prefill_chunk_size: Option<NonZeroUsize>,
+    /// Optional interactive plugin/Metal prefill chunk cap applied only when
+    /// `prefill_chunk_size` is `None` and clamped against long-context scratch
+    /// caps so model metadata and 1M-context safety bounds are never bypassed.
+    interactive_prefill_chunk_cap: Option<NonZeroUsize>,
     /// Whether this decoder's multi-row forwards may be padded on the query
     /// axis. Cleared the first time a padded forward comes back with fewer
     /// logits rows than it was given query rows: such a graph reduces the query
@@ -3366,8 +3370,9 @@ impl NativeDecodeSession {
             && matches!(purpose, cpu::NativeCpuForwardPurpose::Generation)
             && token_ids.len() <= 12;
         let chunks = if chunkable_step_inputs && !suppress_auto_ladder_for_verify {
-            prefill_chunk_plan(
+            prefill_chunk_plan_with_interactive_cap(
                 self.prefill_chunk_size,
+                self.interactive_prefill_chunk_cap,
                 self.has_plugin_fused,
                 self.has_sparse_indexed_attention,
                 self.supports_padded_prefill_buckets()
@@ -3705,7 +3710,11 @@ impl NativeDecodeSession {
             bail!("native generation requires at least one prompt token");
         }
         self.reset()?;
-        let device_loop_k = self.device_token_loop_k();
+        let device_loop_k = if chain.has_dynamic_passthrough() {
+            0
+        } else {
+            self.device_token_loop_k()
+        };
         let mut continuation = NativeLoopState {
             prompt_tokens: prompt_tokens.to_vec(),
             pending_tokens: prompt_tokens.to_vec(),
@@ -3878,7 +3887,11 @@ impl NativeDecodeSession {
                 "incremental generation requires at least one new token beyond the cached prefix"
             );
         }
-        let device_loop_k = self.device_token_loop_k();
+        let device_loop_k = if chain.has_dynamic_passthrough() {
+            0
+        } else {
+            self.device_token_loop_k()
+        };
         let mut continuation = NativeLoopState {
             prompt_tokens: prompt_tokens.to_vec(),
             pending_tokens: new_tokens.to_vec(),
@@ -4098,9 +4111,35 @@ fn plugin_prefill_scratch_cap(
     }
 }
 
+#[cfg(test)]
 #[allow(clippy::too_many_arguments)]
 fn prefill_chunk_plan(
     explicit: Option<NonZeroUsize>,
+    has_plugin_fused: bool,
+    has_sparse_indexed_attention: bool,
+    can_pad_bucket: bool,
+    is_historical_replay: bool,
+    fixed_attention_context: Option<usize>,
+    past_len: usize,
+    prompt_len: usize,
+) -> Option<Vec<usize>> {
+    prefill_chunk_plan_with_interactive_cap(
+        explicit,
+        None,
+        has_plugin_fused,
+        has_sparse_indexed_attention,
+        can_pad_bucket,
+        is_historical_replay,
+        fixed_attention_context,
+        past_len,
+        prompt_len,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn prefill_chunk_plan_with_interactive_cap(
+    explicit: Option<NonZeroUsize>,
+    interactive_cap: Option<NonZeroUsize>,
     has_plugin_fused: bool,
     has_sparse_indexed_attention: bool,
     can_pad_bucket: bool,
@@ -4130,10 +4169,14 @@ fn prefill_chunk_plan(
     }
     let scratch_cap =
         plugin_prefill_scratch_cap(has_sparse_indexed_attention, fixed_attention_context);
+    let effective_cap = match (scratch_cap, interactive_cap.map(NonZeroUsize::get)) {
+        (Some(a), Some(b)) => Some(a.min(b)),
+        (a, b) => a.or(b),
+    };
     if plugin_prefill_ladder_enabled() {
-        let cap = scratch_cap.unwrap_or(DEFAULT_PLUGIN_PREFILL_CHUNK_SIZE);
+        let cap = effective_cap.unwrap_or(DEFAULT_PLUGIN_PREFILL_CHUNK_SIZE);
         if can_pad_bucket {
-            let single_cap = scratch_cap.unwrap_or(DEFAULT_PLUGIN_PREFILL_CHUNK_THRESHOLD);
+            let single_cap = effective_cap.unwrap_or(DEFAULT_PLUGIN_PREFILL_CHUNK_THRESHOLD);
             let mut plan = Vec::new();
             let mut remaining = prompt_len;
             let mut cursor = past_len;

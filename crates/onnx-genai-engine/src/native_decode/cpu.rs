@@ -2743,11 +2743,19 @@ impl NativeDecodeSession {
             && !matches!(purpose, NativeCpuForwardPurpose::HistoricalReplay(_))
             && super::plugin_prefill_ladder_enabled()
         {
-            let cap = super::plugin_prefill_scratch_cap(
+            let scratch_cap = super::plugin_prefill_scratch_cap(
                 self.has_sparse_indexed_attention,
                 self.fixed_attention_context,
-            )
-            .unwrap_or(super::DEFAULT_PLUGIN_PREFILL_CHUNK_THRESHOLD);
+            );
+            let cap = match (
+                scratch_cap,
+                self.interactive_prefill_chunk_cap.map(NonZeroUsize::get),
+            ) {
+                (Some(a), Some(b)) => a.min(b),
+                (Some(a), None) => a,
+                (None, Some(b)) => b,
+                (None, None) => super::DEFAULT_PLUGIN_PREFILL_CHUNK_THRESHOLD,
+            };
             super::padded_prefill_bucket(valid_rows, past_len, self.fixed_attention_context, cap)
                 .filter(|&bucket| bucket > valid_rows)
                 .map(|bucket| {

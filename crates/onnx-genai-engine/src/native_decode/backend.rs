@@ -62,8 +62,9 @@ impl DecodeBackend for NativeDecodeSession {
             );
         }
         self.check_fixed_attention_context(past_len, token_ids.len())?;
-        let Some(chunks) = prefill_chunk_plan(
+        let Some(chunks) = prefill_chunk_plan_with_interactive_cap(
             self.prefill_chunk_size,
+            self.interactive_prefill_chunk_cap,
             self.has_plugin_fused,
             self.has_sparse_indexed_attention,
             self.supports_padded_prefill_buckets(),
@@ -298,6 +299,13 @@ impl NativeDecodeSession {
             prefill_chunk_size = ?self.prefill_chunk_size.map(NonZeroUsize::get),
             "native decode prefill chunking configured from model metadata"
         );
+    }
+
+    /// Configure an optional interactive plugin/Metal prefill chunk cap without
+    /// overriding explicit model metadata (`prefill_chunk_size`) or bypassing
+    /// long-context scratch caps.
+    pub(crate) fn set_interactive_prefill_chunk_cap(&mut self, cap: Option<usize>) {
+        self.interactive_prefill_chunk_cap = cap.and_then(NonZeroUsize::new);
     }
 }
 

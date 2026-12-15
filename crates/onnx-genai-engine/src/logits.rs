@@ -334,6 +334,22 @@ pub trait LogitProcessor: Send + Sync {
         false
     }
 
+    /// True when this processor may dynamically act as a no-op depending on
+    /// runtime control state (e.g. an unlimited `reasoning_control` budget
+    /// whose live end-reasoning signal has not fired). Checked via
+    /// [`Self::is_currently_passthrough`] before each fast-path step.
+    fn supports_dynamic_passthrough(&self) -> bool {
+        false
+    }
+
+    /// True when this processor currently leaves logits untouched at the
+    /// active step. Must only return `true` when [`Self::supports_dynamic_passthrough`]
+    /// is also `true` and the processor can resynchronize from `generated_tokens`
+    /// on any later step when it becomes active.
+    fn is_currently_passthrough(&self) -> bool {
+        false
+    }
+
     /// Whether this processor is guaranteed to leave the position of the maximum
     /// logit unchanged, for every possible input.
     ///
@@ -372,6 +388,7 @@ pub struct ProcessorChain {
     allocation_scope: ProcessorAllocationScope,
     processors: Vec<Box<dyn LogitProcessor>>,
     device_transforms: Option<Vec<DeviceSamplingTransform>>,
+    has_dynamic_passthrough: bool,
     track_candidates: bool,
     track_candidate_ids: bool,
     optional_start: Option<usize>,
@@ -477,6 +494,7 @@ impl ProcessorChain {
             text_execution: None,
             processors: Vec::new(),
             device_transforms: Some(Vec::new()),
+            has_dynamic_passthrough: false,
             track_candidates: false,
             track_candidate_ids: false,
             optional_start: None,
@@ -499,7 +517,11 @@ impl ProcessorChain {
         if let Some(transforms) = &mut self.device_transforms {
             if let Some(transform) = processor.device_sampling_transform() {
                 transforms.push(transform);
-            } else if !processor.only_observes_committed_output() {
+            } else if processor.only_observes_committed_output() {
+                // Committed-output observers do not mutate logits.
+            } else if processor.supports_dynamic_passthrough() {
+                self.has_dynamic_passthrough = true;
+            } else {
                 self.device_transforms = None;
             }
         }
@@ -511,12 +533,33 @@ impl ProcessorChain {
         self.optional_start = Some(self.processors.len());
     }
 
+    #[cfg(feature = "native-backend")]
+    pub(crate) fn has_dynamic_passthrough(&self) -> bool {
+        self.has_dynamic_passthrough
+    }
+
+    /// True when every dynamic-passthrough processor (such as an unlimited
+    /// `reasoning_control` budget) is currently idle and leaves logits untouched.
+    pub(crate) fn all_dynamic_passthrough_idle(&self) -> bool {
+        !self.has_dynamic_passthrough
+            || self.processors.iter().all(|processor| {
+                !processor.supports_dynamic_passthrough() || processor.is_currently_passthrough()
+            })
+    }
+
     pub(crate) fn device_transforms(&self) -> Option<&[DeviceSamplingTransform]> {
-        if self.masks_undefined_output_ids() {
+        if self.masks_undefined_output_ids() || !self.all_dynamic_passthrough_idle() {
             None
         } else {
             self.device_transforms.as_deref()
         }
+    }
+
+    /// Static portable-transform eligibility ignoring whether a live
+    /// dynamic-passthrough control (e.g. "End thinking") has fired.
+    #[cfg(feature = "native-backend")]
+    pub(crate) fn has_static_device_transforms(&self) -> bool {
+        !self.masks_undefined_output_ids() && self.device_transforms.is_some()
     }
 
     pub(crate) fn fuse_last_top_k_with_top_p(&mut self, top_p: f32) -> bool {
@@ -540,7 +583,9 @@ impl ProcessorChain {
                     if let Some(transform) = processor.device_sampling_transform() {
                         transforms.push(transform);
                         Some(transforms)
-                    } else if processor.only_observes_committed_output() {
+                    } else if processor.only_observes_committed_output()
+                        || processor.supports_dynamic_passthrough()
+                    {
                         Some(transforms)
                     } else {
                         None
@@ -564,6 +609,21 @@ impl ProcessorChain {
             && self.processors.iter().all(|processor| {
                 processor.only_observes_committed_output()
                     || processor.stateless_raw_greedy_equivalent()
+                    || processor.is_currently_passthrough()
+            })
+    }
+
+    /// Static single-forward greedy eligibility ignoring live control state
+    /// so an armed `End thinking` signal falls back cleanly to a single
+    /// host-processed step inside the sidecar loop rather than aborting.
+    #[cfg(feature = "native-backend")]
+    pub(crate) fn supports_raw_greedy_speculation_static(&self) -> bool {
+        !self.masks_undefined_output_ids()
+            && !self.selection_feedback
+            && self.processors.iter().all(|processor| {
+                processor.only_observes_committed_output()
+                    || processor.stateless_raw_greedy_equivalent()
+                    || processor.supports_dynamic_passthrough()
             })
     }
 
@@ -578,10 +638,9 @@ impl ProcessorChain {
     pub fn preserves_argmax(&self) -> bool {
         !self.masks_undefined_output_ids()
             && !self.selection_feedback
-            && self
-                .processors
-                .iter()
-                .all(|processor| processor.preserves_argmax())
+            && self.processors.iter().all(|processor| {
+                processor.preserves_argmax() || processor.is_currently_passthrough()
+            })
     }
 
     pub fn add_constraint(
