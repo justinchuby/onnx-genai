@@ -330,6 +330,10 @@ impl OrtEngineWorkerFactory {
             native_max_sessions: 0,
             #[cfg(feature = "native-backend")]
             native_recurrent_prefix_stats: RecurrentPrefixCacheStats::default(),
+            #[cfg(feature = "native-backend")]
+            tiered_prefix_store: None,
+            #[cfg(feature = "native-backend")]
+            tiered_prefix_model_hint: Vec::new(),
             draft: None,
             ort_mtp: None,
             #[cfg(feature = "native-backend")]
@@ -1541,8 +1545,11 @@ impl Engine {
             #[cfg(feature = "native-backend")]
             native_max_sessions: config.native_max_sessions,
             #[cfg(feature = "native-backend")]
-            #[cfg(feature = "native-backend")]
             native_recurrent_prefix_stats: RecurrentPrefixCacheStats::default(),
+            #[cfg(feature = "native-backend")]
+            tiered_prefix_store: None,
+            #[cfg(feature = "native-backend")]
+            tiered_prefix_model_hint: Vec::new(),
             draft,
             ort_mtp: mtp,
             #[cfg(feature = "native-backend")]
@@ -2725,6 +2732,57 @@ impl Engine {
             trunk_supports_dflash2,
         )?;
         let proposer_pool = Arc::new(std::sync::Mutex::new(pool));
+        let tiered_prefix_store = config.open_tiered_prefix_store()?;
+        // Content-backed fingerprint of the model artifact (size + mtime +
+        // SHA-256 of head and tail 64 KiB) so replacing weights in place at
+        // the same filesystem path never collides with stale SSD checkpoints.
+        let tiered_prefix_model_hint = {
+            use sha2::Digest as _;
+            use std::io::{Read as _, Seek as _, SeekFrom};
+            let mut h = sha2::Sha256::new();
+            h.update(b"nxrt-model-artifact-fp-v1");
+            h.update(model_directory.model_path.to_string_lossy().as_bytes());
+            h.update(
+                (metadata
+                    .model
+                    .as_ref()
+                    .and_then(|m| m.vocab_size)
+                    .unwrap_or(0) as u64)
+                    .to_le_bytes(),
+            );
+            if let Ok(mut f) = std::fs::File::open(&model_directory.model_path)
+                && let Ok(meta) = f.metadata()
+            {
+                let len = meta.len();
+                h.update(len.to_le_bytes());
+                if let Ok(mtime) = meta.modified()
+                    && let Ok(dur) = mtime.duration_since(std::time::UNIX_EPOCH)
+                {
+                    h.update(dur.as_secs().to_le_bytes());
+                    h.update(dur.subsec_nanos().to_le_bytes());
+                }
+                let mut buf = [0u8; 65536];
+                if let Ok(n) = f.read(&mut buf) {
+                    h.update(&buf[..n]);
+                }
+                if len > buf.len() as u64
+                    && f.seek(SeekFrom::End(-(buf.len() as i64))).is_ok()
+                    && let Ok(n) = f.read(&mut buf)
+                {
+                    h.update(&buf[..n]);
+                }
+            }
+            h.finalize().to_vec()
+        };
+        if let Some(ref store) = tiered_prefix_store {
+            let s = store.stats();
+            tracing::info!(
+                block_tokens = store.block_tokens(),
+                ssd_blocks = s.ssd_blocks,
+                ssd_bytes = s.ssd_bytes,
+                "tiered RAM+SSD prefix block cache enabled"
+            );
+        }
         workflow.install_hosted_program_sources(&native_session)?;
         workflow.admit_named_programs()?;
         Ok(Self {
@@ -2756,6 +2814,8 @@ impl Engine {
             native_default_session: None,
             native_max_sessions: config.native_max_sessions,
             native_recurrent_prefix_stats: RecurrentPrefixCacheStats::default(),
+            tiered_prefix_store,
+            tiered_prefix_model_hint,
             draft: None,
             ort_mtp: None,
             native_proposer,

@@ -130,6 +130,14 @@ pub struct Engine {
     /// Native recurrent/past snapshots keyed by semantic token prefixes.
     #[cfg(feature = "native-backend")]
     pub(crate) native_recurrent_prefix_stats: RecurrentPrefixCacheStats,
+    /// Optional two-tier RAM + SSD block-chained prefix & recurrent-sidecar
+    /// cache store (active-trimmed KV + exact-boundary GDN/Conv/PLE sidecars).
+    #[cfg(feature = "native-backend")]
+    pub(crate) tiered_prefix_store: Option<Arc<onnx_genai_kv::TieredPrefixStore>>,
+    /// Stable model source hint used to namespace tiered prefix blocks when
+    /// `state_identity` is not computed.
+    #[cfg(feature = "native-backend")]
+    pub(crate) tiered_prefix_model_hint: Vec<u8>,
     /// Optional draft model used by the speculative decoding path.
     pub(crate) draft: Option<DraftModel>,
     /// Optional MTP head and target-side projections.
@@ -251,6 +259,10 @@ impl Engine {
             native_max_sessions: 0,
             #[cfg(feature = "native-backend")]
             native_recurrent_prefix_stats: RecurrentPrefixCacheStats::default(),
+            #[cfg(feature = "native-backend")]
+            tiered_prefix_store: None,
+            #[cfg(feature = "native-backend")]
+            tiered_prefix_model_hint: Vec::new(),
             draft: None,
             ort_mtp: None,
             #[cfg(feature = "native-backend")]
@@ -959,6 +971,26 @@ impl Engine {
             );
         }
         Ok(())
+    }
+
+    /// Telemetry snapshot for the two-tier RAM+SSD prefix block cache, if enabled.
+    pub fn tiered_prefix_cache_stats(&self) -> Option<onnx_genai_kv::TieredPrefixStats> {
+        #[cfg(feature = "native-backend")]
+        {
+            self.tiered_prefix_store.as_ref().map(|s| s.stats())
+        }
+        #[cfg(not(feature = "native-backend"))]
+        {
+            None
+        }
+    }
+
+    /// Wait for any pending background SSD prefix block writes to complete.
+    pub fn flush_tiered_prefix_cache(&self) {
+        #[cfg(feature = "native-backend")]
+        if let Some(store) = &self.tiered_prefix_store {
+            store.flush();
+        }
     }
 
     /// Hot-switch the Engine's default speculative strategy without reloading

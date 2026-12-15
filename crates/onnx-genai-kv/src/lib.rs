@@ -31,6 +31,7 @@ pub mod paged_index;
 pub mod prefix_cache;
 pub mod telemetry;
 pub mod tiered;
+pub mod tiered_prefix_store;
 
 pub use backing_store::{DiskKvBackingStore, InMemoryKvBackingStore, KvBackingStore};
 pub use connector::{
@@ -57,6 +58,10 @@ pub use paged_index::{
 pub use prefix_cache::PrefixCache;
 pub use telemetry::{Applicability, KvNotApplicable, KvTelemetry, KvTelemetrySnapshot};
 pub use tiered::{RuntimeTieringPolicy, StateStorageDisposition};
+pub use tiered_prefix_store::{
+    DEFAULT_PREFIX_BLOCK_TOKENS, PrefixBlockHash, TieredPrefixBlock, TieredPrefixConfig,
+    TieredPrefixHitTier, TieredPrefixStats, TieredPrefixStore, compute_prefix_block_chain,
+};
 
 /// Sequence identifier.
 pub type SequenceId = u64;

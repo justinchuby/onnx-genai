@@ -363,6 +363,137 @@ impl Engine {
             resume_from = 0;
         }
 
+        // Two-tier RAM+SSD SHA-256 block-chained full-state prefix & recurrent-sidecar
+        // cache. Respect package reuse policy for packages that forbid prefix
+        // reuse across non-recurrent attention state (e.g., coordinate position
+        // history), while allowing exact-boundary full-state checkpoints on
+        // standard and hybrid recurrent (GDN/Conv/QSA) decoders.
+        let tiered_reuse_permitted = prefix_reuse_permitted
+            || self.metadata.decoder_io().is_some_and(|io| {
+                let has_position_history =
+                    io.state_groups.iter().any(|g| g.name == "position_history");
+                !has_position_history
+                    && io.state_groups.iter().any(|g| {
+                        matches!(
+                            g.kind,
+                            onnx_genai_metadata::StateKind::Recurrent
+                                | onnx_genai_metadata::StateKind::CompressedAttention
+                        )
+                    })
+            });
+        if let Some(store) = self.tiered_prefix_store.clone()
+            && tiered_reuse_permitted
+            && !options.cold_start
+            && restored_prefix_len.is_none()
+            && prompt_tokens.len() > store.block_tokens()
+            && self
+                .native_session
+                .as_mut()
+                .is_some_and(|n| n.supports_tiered_prefix_blocks())
+        {
+            let (chain, sidecar_sig) = {
+                let native = self
+                    .native_session
+                    .as_ref()
+                    .context("native decoder session is unavailable")?;
+                native.tiered_prefix_block_chain(
+                    &self.tiered_prefix_model_hint,
+                    prompt_tokens,
+                    store.block_tokens(),
+                )
+            };
+            if let Some((matched, block, tier)) =
+                store.find_longest_prefix(&chain, resume_from, sidecar_sig.as_deref())
+            {
+                let native = self
+                    .native_session
+                    .as_mut()
+                    .context("native decoder session is unavailable")?;
+                match native.import_tiered_prefix_block(&block) {
+                    Ok(()) => {
+                        native.bind_logical_state(identity)?;
+                        resume_from = matched;
+                        store.record_restored_tokens(matched);
+                        tracing::info!(
+                            matched_tokens = matched,
+                            prompt_tokens = prompt_tokens.len(),
+                            ?tier,
+                            "restored tiered RAM/SSD prefix checkpoint"
+                        );
+                    }
+                    Err(err) => {
+                        tracing::warn!(
+                            matched_tokens = matched,
+                            error = %err,
+                            "tiered prefix block import failed; falling back to prefill"
+                        );
+                    }
+                }
+            }
+            if let Some(&(deepest_boundary, deepest_hash)) = chain.last()
+                && deepest_boundary > resume_from
+                && deepest_boundary < prompt_tokens.len()
+            {
+                let capture_started = std::time::Instant::now();
+                {
+                    let native = self
+                        .native_session
+                        .as_mut()
+                        .context("native decoder session is unavailable")?;
+                    // Align physical cursor strictly to `resume_from` before
+                    // appending so edited dense-KV prompts never preserve stale
+                    // rows beyond `resume_from`.
+                    if resume_from == 0 && native.current_len() > 0 {
+                        native.reset()?;
+                        native.bind_logical_state(identity)?;
+                    } else if resume_from < native.current_len() {
+                        native.rewind(resume_from)?;
+                    }
+                    let progress_scope =
+                        control.map(|control| crate::decode_loop::PrefillProgressScope {
+                            total: prompt_tokens.len(),
+                            cache: resume_from,
+                            base_processed: 0,
+                            base_elapsed: std::time::Duration::ZERO,
+                            started: capture_started,
+                            control: control.clone(),
+                        });
+                    // Propagate real prefill errors so turn rollback stays authoritative.
+                    native.with_prefill_progress(progress_scope, |native| {
+                        native.prefill_prefix(&prompt_tokens[resume_from..deepest_boundary])
+                    })?;
+                }
+                // Prefill succeeded: advance `resume_from` unconditionally even
+                // if exporting the advisory checkpoint subsequently fails.
+                resume_from = deepest_boundary;
+                evaluated_semantic_prefix = Some((deepest_boundary, capture_started.elapsed()));
+                let export_res = self
+                    .native_session
+                    .as_mut()
+                    .context("native decoder session is unavailable")?
+                    .export_tiered_prefix_block(sidecar_sig.as_deref());
+                match export_res {
+                    Ok(block) => {
+                        let block_bytes = block.total_bytes();
+                        store.put(deepest_hash, block);
+                        tracing::info!(
+                            boundary_tokens = deepest_boundary,
+                            block_bytes,
+                            has_recurrent_sidecar = sidecar_sig.is_some(),
+                            "captured tiered RAM+SSD prefix checkpoint"
+                        );
+                    }
+                    Err(err) => {
+                        tracing::warn!(
+                            boundary_tokens = deepest_boundary,
+                            error = %err,
+                            "tiered prefix checkpoint export failed after prefill; continuing without caching"
+                        );
+                    }
+                }
+            }
+        }
+
         Ok(NativePreparedSessionPrompt {
             prefix: match evaluated_semantic_prefix {
                 Some((boundary, elapsed)) if boundary == resume_from => {

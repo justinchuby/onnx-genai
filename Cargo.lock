@@ -2684,6 +2684,7 @@ dependencies = [
  "onnx-genai-metadata",
  "onnx-runtime-memory-api",
  "onnx-runtime-memory-governor",
+ "sha2",
  "thiserror 2.0.21",
  "tokio",
  "tracing",
