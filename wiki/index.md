@@ -71,6 +71,7 @@ MoE 模型测量专家选择的倾斜,以及为什么它决定了一项驻留策
 - [[development/Testing and Verification]]
 - [[performance/Performance Engineering Playbook]]
 - [[performance/Chunked Prefill]]
+- [[performance/Speculative Decoding and MTP]]
 - [[observability/Tracing and Profiling]]
 - [[api/API Design Principles]]
 
