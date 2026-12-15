@@ -519,6 +519,11 @@ impl PreparedModel {
     }
 }
 
+/// Standard DFlash2 / EAGLE-3 target tap layers exported on 40-layer Qwen4Exp
+/// hybrid trunks under the Union Tap Plan.
+#[cfg(feature = "native-backend")]
+pub(crate) const QWEN4_DFLASH2_DEFAULT_TAPS: &[usize] = &[20, 24, 28, 32, 36];
+
 #[cfg(feature = "native-backend")]
 struct AdmittedConfig {
     selection: std::path::PathBuf,
@@ -857,7 +862,6 @@ impl PreparedImport {
         // on a 40-layer hybrid trunk (Qwen4-35B-A3B), pre-export the standard
         // DFlash2 target layer taps `[20, 24, 28, 32, 36]` (<0.01 ms overhead)
         // so switching or hot-attaching sidecars requires zero trunk reload.
-        const QWEN4_DFLASH2_DEFAULT_TAPS: &[usize] = &[20, 24, 28, 32, 36];
         let hidden_tap_layers: &[usize] = if valid_tokens.is_some()
             && (config.speculative_pool.needs_layer_taps()
                 || matches!(

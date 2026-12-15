@@ -1172,6 +1172,19 @@ impl Engine {
             &config.speculative_mode,
             decode_backend == EngineDecodeBackend::Native,
         )?;
+        let requests_gguf_sidecar_pool = matches!(
+            config.speculative_mode,
+            SpeculativeMode::GgufMtp { .. }
+                | SpeculativeMode::DFlash2 { .. }
+                | SpeculativeMode::Dmtp { .. }
+                | SpeculativeMode::GgufEagle3 { .. }
+        ) || config.speculative_pool.mtp_sidecar.is_some()
+            || config.speculative_pool.dflash_sidecar.is_some()
+            || config.speculative_pool.eagle3_sidecar.is_some();
+        anyhow::ensure!(
+            !requests_gguf_sidecar_pool || decode_backend == EngineDecodeBackend::Native,
+            "GGUF speculative sidecars (mtp/dflash2/dmtp/eagle3) require the Native backend; select backend=native rather than ORT"
+        );
         anyhow::ensure!(
             config.native_state_files != crate::NativeStateFilePolicy::Required
                 || decode_backend == EngineDecodeBackend::Native,
@@ -2616,15 +2629,28 @@ impl Engine {
         ) {
             workflow.install_structured_decoder_sibling(&native_session)?;
         }
+        let trunk_gguf_sources = prepared
+            .import()
+            .map(|imp| imp.sources.clone())
+            .unwrap_or_default();
+        let trunk_supports_mtp =
+            native_session.has_mtp_hidden_output() && native_session.has_verify_trace_outputs();
+        let trunk_supports_dflash2 =
+            native_session.has_hidden_tap_output() && native_session.has_verify_trace_outputs();
+        let trunk_tap_layers = if trunk_supports_dflash2 {
+            super::prepared_import::QWEN4_DFLASH2_DEFAULT_TAPS.to_vec()
+        } else {
+            Vec::new()
+        };
         let sidecar_load_context = Some(super::model::SidecarLoadContext {
             device: native_device.clone(),
             context_limit: config.context_limit,
             kv_storage: config.gguf_import.kv_storage,
             gguf_import: config.gguf_import.clone(),
             onnx_load_limits: config.onnx_load_limits,
+            trunk_gguf_sources: trunk_gguf_sources.clone(),
+            trunk_tap_layers: trunk_tap_layers.clone(),
         });
-        let trunk_supports_mtp =
-            native_session.has_mtp_hidden_output() && native_session.has_verify_trace_outputs();
         let mut pool = crate::speculative::pool::ProposerPool::new();
         if let Some(mtp_path) = &config.speculative_pool.mtp_sidecar {
             if !trunk_supports_mtp {
@@ -2644,7 +2670,36 @@ impl Engine {
             )?;
             pool.install_mtp(runner);
         }
-        pool.validate_mode(&config.speculative_mode, trunk_supports_mtp)?;
+        if let Some(dflash_path) = &config.speculative_pool.dflash_sidecar {
+            if !trunk_supports_dflash2 {
+                anyhow::bail!(
+                    "cannot load --dflash-model '{}': trunk does not export hidden_tap_features and verify trajectories (requires a Plugin/Metal Qwen4Exp GGUF trunk)",
+                    dflash_path.display()
+                );
+            }
+            let runner = crate::native_speculative::dflash2::DFlash2Runner::load_from_gguf(
+                dflash_path,
+                &trunk_gguf_sources,
+                native_device.clone(),
+                config.gguf_import.kv_storage,
+                &config.gguf_import,
+                &config.onnx_load_limits,
+                &governor,
+            )?;
+            anyhow::ensure!(
+                runner.metadata().target_layers == trunk_tap_layers,
+                "cannot load --dflash-model '{}': sidecar expects target_layers {:?}, but loaded trunk exports {:?}",
+                dflash_path.display(),
+                runner.metadata().target_layers,
+                trunk_tap_layers
+            );
+            pool.install_dflash2(runner);
+        }
+        pool.validate_mode(
+            &config.speculative_mode,
+            trunk_supports_mtp,
+            trunk_supports_dflash2,
+        )?;
         let proposer_pool = Arc::new(std::sync::Mutex::new(pool));
         workflow.install_hosted_program_sources(&native_session)?;
         workflow.admit_named_programs()?;

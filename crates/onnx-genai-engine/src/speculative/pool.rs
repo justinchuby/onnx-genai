@@ -19,6 +19,8 @@ use crate::config::{
 };
 
 #[cfg(feature = "native-backend")]
+use crate::native_speculative::dflash2::DFlash2Runner;
+#[cfg(feature = "native-backend")]
 use crate::native_speculative::qwen4_mtp::Qwen4MtpRunner;
 
 #[derive(Default)]
@@ -27,6 +29,10 @@ pub(crate) struct ProposerPool {
     mtp: Option<Arc<Mutex<Qwen4MtpRunner>>>,
     #[cfg(feature = "native-backend")]
     mtp_path: Option<String>,
+    #[cfg(feature = "native-backend")]
+    dflash2: Option<Arc<Mutex<DFlash2Runner>>>,
+    #[cfg(feature = "native-backend")]
+    dflash2_path: Option<String>,
     stats: BTreeMap<String, SpeculativeStrategyStats>,
 }
 
@@ -46,6 +52,17 @@ impl ProposerPool {
         self.mtp.as_ref().map(Arc::clone)
     }
 
+    #[cfg(feature = "native-backend")]
+    pub(crate) fn install_dflash2(&mut self, runner: DFlash2Runner) {
+        self.dflash2_path = Some(runner.path().display().to_string());
+        self.dflash2 = Some(Arc::new(Mutex::new(runner)));
+    }
+
+    #[cfg(feature = "native-backend")]
+    pub(crate) fn dflash2(&self) -> Option<Arc<Mutex<DFlash2Runner>>> {
+        self.dflash2.as_ref().map(Arc::clone)
+    }
+
     pub(crate) fn detach(&mut self, kind: SpeculativeSidecarKind) -> bool {
         match kind {
             SpeculativeSidecarKind::Mtp => {
@@ -60,7 +77,19 @@ impl ProposerPool {
                     false
                 }
             }
-            SpeculativeSidecarKind::Dflash2 | SpeculativeSidecarKind::Eagle3 => false,
+            SpeculativeSidecarKind::Dflash2 => {
+                #[cfg(feature = "native-backend")]
+                {
+                    let had = self.dflash2.take().is_some();
+                    self.dflash2_path = None;
+                    had
+                }
+                #[cfg(not(feature = "native-backend"))]
+                {
+                    false
+                }
+            }
+            SpeculativeSidecarKind::Eagle3 => false,
         }
     }
 
@@ -102,6 +131,7 @@ impl ProposerPool {
         &self,
         mode: &SpeculativeMode,
         trunk_supports_mtp: bool,
+        trunk_supports_dflash2: bool,
     ) -> anyhow::Result<()> {
         match mode {
             SpeculativeMode::GgufMtp { draft_max } => {
@@ -127,8 +157,28 @@ impl ProposerPool {
                     bail!("GGUF MTP sidecar requires native-backend feature")
                 }
             }
-            SpeculativeMode::DFlash2 { .. } => {
-                bail!("DFlash2 sidecar is not loaded in the proposer pool (Phase 4)");
+            SpeculativeMode::DFlash2 { draft_max } => {
+                if *draft_max == 0 {
+                    bail!("dflash2 speculative mode requires draft_max >= 1");
+                }
+                if !trunk_supports_dflash2 {
+                    bail!(
+                        "loaded trunk does not export hidden_tap_features and verify trajectories; DFlash2 requires a Plugin/Metal Qwen4Exp GGUF trunk"
+                    );
+                }
+                #[cfg(feature = "native-backend")]
+                {
+                    if self.dflash2.is_none() {
+                        bail!(
+                            "DFlash2 sidecar is not loaded in the proposer pool; attach one with --dflash-model or POST /v1/speculative {{\"action\":\"attach\",\"type\":\"dflash2\",\"path\":\"...\"}}"
+                        );
+                    }
+                    Ok(())
+                }
+                #[cfg(not(feature = "native-backend"))]
+                {
+                    bail!("DFlash2 sidecar requires native-backend feature")
+                }
             }
             SpeculativeMode::Dmtp { .. } => {
                 bail!("DMTP requires both MTP and DFlash2 sidecars in the proposer pool (Phase 5)");
@@ -146,6 +196,7 @@ impl ProposerPool {
         default_draft_max: usize,
         hot_switch_ready: bool,
         trunk_supports_mtp: bool,
+        trunk_supports_dflash2: bool,
     ) -> SpeculativePoolStatus {
         #[allow(unused_mut)]
         let mut loaded_sidecars: Vec<LoadedSidecarInfo> = Vec::new();
@@ -166,8 +217,19 @@ impl ProposerPool {
                 available_modes.push("mtp".to_owned());
             }
         }
+        #[cfg(feature = "native-backend")]
+        if let Some(path) = &self.dflash2_path {
+            loaded_sidecars.push(LoadedSidecarInfo {
+                kind: SpeculativeSidecarKind::Dflash2,
+                path: path.clone(),
+                ready: trunk_supports_dflash2,
+            });
+            if trunk_supports_dflash2 {
+                available_modes.push("dflash2".to_owned());
+            }
+        }
         #[cfg(not(feature = "native-backend"))]
-        let _ = trunk_supports_mtp;
+        let _ = (trunk_supports_mtp, trunk_supports_dflash2);
         let (active_type, active_draft_max) = describe_mode(active, default_draft_max);
         SpeculativePoolStatus {
             active_type: active_type.to_owned(),

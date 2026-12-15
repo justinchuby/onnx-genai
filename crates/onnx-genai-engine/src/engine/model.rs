@@ -705,6 +705,11 @@ pub(crate) struct SidecarLoadContext {
     pub(crate) kv_storage: super::ImportedKvStorage,
     pub(crate) gguf_import: super::GgufImportPolicy,
     pub(crate) onnx_load_limits: onnx_runtime_loader::OnnxLoadLimits,
+    /// Admitted trunk GGUF sources for sidecars (such as DFlash2) that share
+    /// `token_embd.weight` and `output.weight` zero-copy with the trunk.
+    pub(crate) trunk_gguf_sources: Vec<onnx_runtime_loader::AdmittedWeightSource>,
+    /// Ordered layer indices exported in the trunk's `hidden_tap_features` port.
+    pub(crate) trunk_tap_layers: Vec<usize>,
 }
 
 impl Engine {
@@ -714,6 +719,19 @@ impl Engine {
             self.native_session
                 .as_ref()
                 .is_some_and(|s| s.has_mtp_hidden_output() && s.has_verify_trace_outputs())
+        }
+        #[cfg(not(feature = "native-backend"))]
+        {
+            false
+        }
+    }
+
+    pub(crate) fn trunk_supports_dflash2(&self) -> bool {
+        #[cfg(feature = "native-backend")]
+        {
+            self.native_session
+                .as_ref()
+                .is_some_and(|s| s.has_hidden_tap_output() && s.has_verify_trace_outputs())
         }
         #[cfg(not(feature = "native-backend"))]
         {
@@ -737,6 +755,7 @@ impl Engine {
             }
         };
         let trunk_supports_mtp = self.trunk_supports_qwen4_mtp();
+        let trunk_supports_dflash2 = self.trunk_supports_dflash2();
         let pool = self
             .proposer_pool
             .lock()
@@ -746,6 +765,7 @@ impl Engine {
             self.num_speculative_tokens,
             hot_switch_ready,
             trunk_supports_mtp,
+            trunk_supports_dflash2,
         )
     }
 
@@ -756,19 +776,20 @@ impl Engine {
         mode: SpeculativeMode,
     ) -> anyhow::Result<crate::SpeculativePoolStatus> {
         let trunk_supports_mtp = self.trunk_supports_qwen4_mtp();
+        let trunk_supports_dflash2 = self.trunk_supports_dflash2();
         {
             let pool = self
                 .proposer_pool
                 .lock()
                 .map_err(|_| anyhow::anyhow!("proposer pool lock poisoned"))?;
-            pool.validate_mode(&mode, trunk_supports_mtp)?;
+            pool.validate_mode(&mode, trunk_supports_mtp, trunk_supports_dflash2)?;
         }
         self.speculative_mode = mode;
         Ok(self.speculative_pool_status())
     }
 
-    /// Hot-attach a speculative sidecar GGUF (e.g. Qwen4 MTP) into the
-    /// Engine's proposer pool without reloading the trunk.
+    /// Hot-attach a speculative sidecar GGUF (e.g. Qwen4 MTP or DFlash2) into
+    /// the Engine's proposer pool without reloading the trunk.
     pub fn attach_speculative_sidecar(
         &mut self,
         kind: crate::SpeculativeSidecarKind,
@@ -792,6 +813,28 @@ impl Engine {
                 "hot-attaching GGUF speculative sidecars requires a loaded Native decoder engine",
             )?;
             let trunk_supports_mtp = self.trunk_supports_qwen4_mtp();
+            let trunk_supports_dflash2 = self.trunk_supports_dflash2();
+            // Pre-validate requested activation mode before mutating the live pool
+            // so a bad `activate` parameter never replaces an already-loaded sidecar.
+            if let Some(mode) = &activate {
+                match (kind, mode) {
+                    (
+                        crate::SpeculativeSidecarKind::Mtp,
+                        SpeculativeMode::GgufMtp { draft_max },
+                    ) if *draft_max > 0 && trunk_supports_mtp => {}
+                    (
+                        crate::SpeculativeSidecarKind::Dflash2,
+                        SpeculativeMode::DFlash2 { draft_max },
+                    ) if *draft_max > 0 && trunk_supports_dflash2 => {}
+                    _ => {
+                        let pool = self
+                            .proposer_pool
+                            .lock()
+                            .map_err(|_| anyhow::anyhow!("proposer pool lock poisoned"))?;
+                        pool.validate_mode(mode, trunk_supports_mtp, trunk_supports_dflash2)?;
+                    }
+                }
+            }
             match kind {
                 crate::SpeculativeSidecarKind::Mtp => {
                     if !trunk_supports_mtp {
@@ -815,12 +858,39 @@ impl Engine {
                         .map_err(|_| anyhow::anyhow!("proposer pool lock poisoned"))?;
                     pool.install_mtp(runner);
                     if let Some(mode) = activate {
-                        pool.validate_mode(&mode, trunk_supports_mtp)?;
                         self.speculative_mode = mode;
                     }
                 }
                 crate::SpeculativeSidecarKind::Dflash2 => {
-                    anyhow::bail!("DFlash2 sidecar loader lands in Phase 4");
+                    if !trunk_supports_dflash2 {
+                        anyhow::bail!(
+                            "cannot attach DFlash2 sidecar: loaded trunk does not export hidden_tap_features and verify trajectories (requires a Plugin/Metal Qwen4Exp GGUF trunk)"
+                        );
+                    }
+                    let runner = crate::native_speculative::dflash2::DFlash2Runner::load_from_gguf(
+                        path,
+                        &ctx.trunk_gguf_sources,
+                        ctx.device.clone(),
+                        ctx.kv_storage,
+                        &ctx.gguf_import,
+                        &ctx.onnx_load_limits,
+                        &self.governor,
+                    )?;
+                    anyhow::ensure!(
+                        runner.metadata().target_layers == ctx.trunk_tap_layers,
+                        "cannot attach DFlash2 sidecar '{}': sidecar expects target_layers {:?}, but loaded trunk exports {:?}",
+                        path.display(),
+                        runner.metadata().target_layers,
+                        ctx.trunk_tap_layers
+                    );
+                    let mut pool = self
+                        .proposer_pool
+                        .lock()
+                        .map_err(|_| anyhow::anyhow!("proposer pool lock poisoned"))?;
+                    pool.install_dflash2(runner);
+                    if let Some(mode) = activate {
+                        self.speculative_mode = mode;
+                    }
                 }
                 crate::SpeculativeSidecarKind::Eagle3 => {
                     anyhow::bail!("EAGLE-3 GGUF sidecar loader lands in Phase 5");

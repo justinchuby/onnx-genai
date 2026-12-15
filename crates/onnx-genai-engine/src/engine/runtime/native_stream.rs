@@ -277,6 +277,15 @@ impl Engine {
                     .context("Native Qwen4 MTP streaming request has no loaded MTP sidecar in proposer pool")?;
                 Some(crate::native_speculative::NativeSpeculativeExecution::qwen4_mtp(runner, width))
             }
+            Some((NativeSpeculationKind::DFlash2, width)) => {
+                let runner = self
+                    .proposer_pool
+                    .lock()
+                    .map_err(|_| anyhow::anyhow!("proposer pool lock poisoned"))?
+                    .dflash2()
+                    .context("Native DFlash2 streaming request has no loaded DFlash2 sidecar in proposer pool")?;
+                Some(crate::native_speculative::NativeSpeculativeExecution::dflash2(runner, width))
+            }
             Some((NativeSpeculationKind::Eagle,width))=>Some(crate::native_speculative::NativeSpeculativeExecution::eagle(self.native_proposer.as_ref().and_then(NativeProposerModel::as_eagle).context("Native EAGLE streaming request has no independently loaded actual head; configure its EAGLE graph and hidden ports before requesting speculation")?.clone(),width)),
             Some((NativeSpeculationKind::Draft, width)) => Some(crate::native_speculative::NativeSpeculativeExecution::draft(
                 self.native_proposer.as_ref().and_then(NativeProposerModel::as_draft).context("Native Draft request has no independently loaded draft_model; configure its actual decoder package before requesting Draft speculation")?.clone(), width,
@@ -288,10 +297,11 @@ impl Engine {
         };
         if let Some(explicit_mode) = options.speculative_mode.as_ref() {
             let trunk_supports_mtp = self.trunk_supports_qwen4_mtp();
+            let trunk_supports_dflash2 = self.trunk_supports_dflash2();
             self.proposer_pool
                 .lock()
                 .map_err(|_| anyhow::anyhow!("proposer pool lock poisoned"))?
-                .validate_mode(explicit_mode, trunk_supports_mtp)?;
+                .validate_mode(explicit_mode, trunk_supports_mtp, trunk_supports_dflash2)?;
         }
         let history_scope = chain.allocation_scope().clone();
         let mut next_version = self.next_native_commit_version(id)?;
@@ -306,7 +316,7 @@ impl Engine {
         let force_fresh_prefill = options.cold_start
             || matches!(
                 plan.as_ref().map(|p| p.kind),
-                Some(NativeSpeculationKind::Qwen4Mtp)
+                Some(NativeSpeculationKind::Qwen4Mtp | NativeSpeculationKind::DFlash2)
             );
         let admitted_turn = if force_fresh_prefill {
             NativeDecoderTurnParticipant::admit_reset(self, target, &prompt)
@@ -467,6 +477,7 @@ impl Engine {
                 {
                     let strategy = match p.kind {
                         NativeSpeculationKind::Qwen4Mtp => "mtp",
+                        NativeSpeculationKind::DFlash2 => "dflash2",
                         NativeSpeculationKind::NgramSimple(_) => "ngram-simple",
                         NativeSpeculationKind::PromptLookup { .. } => "prompt-lookup",
                         NativeSpeculationKind::NgramMap(cfg) => cfg.kind().as_str(),
