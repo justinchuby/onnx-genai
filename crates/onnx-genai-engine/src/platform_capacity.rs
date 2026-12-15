@@ -19,15 +19,130 @@
 //! DXGI/Metal/Vulkan adapter query is intentionally out of scope for this
 //! change.
 
-/// Total physical host RAM in bytes, measured from the OS. `None` when the
-/// platform query is unavailable or fails.
-pub(crate) fn host_ram_total_bytes() -> Option<u64> {
+/// Total physical (or Linux cgroup-clamped) host RAM in bytes, measured from
+/// the OS. `None` when the platform query is unavailable or fails.
+pub fn host_ram_total_bytes() -> Option<u64> {
     host_ram_bytes().map(|(total, _available)| total)
 }
 
 /// Physical host RAM currently available in bytes. `None` when unknown.
 pub(crate) fn host_ram_available_bytes() -> Option<u64> {
     host_ram_bytes().and_then(|(_total, available)| available)
+}
+
+/// Adaptive safe host RAM budget in bytes for the running host environment
+/// (`MacOsUnifiedMemory`, `LinuxHeadless`, `LinuxDesktop`, `WindowsDesktop`,
+/// or container cgroup limit on Linux).
+///
+/// Honors `ONNX_GENAI_OS_MEMORY_RESERVE` (an explicit byte size such as `2GiB`
+/// or integer bytes) when set; returns an actionable error if the variable is
+/// malformed or meets/exceeds detected host RAM.
+pub fn adaptive_host_ram_budget_bytes() -> anyhow::Result<Option<u64>> {
+    let Some(total) = host_ram_total_bytes() else {
+        return Ok(None);
+    };
+    if let Ok(raw) = std::env::var("ONNX_GENAI_OS_MEMORY_RESERVE") {
+        let trimmed = raw.trim();
+        if !trimmed.is_empty() {
+            let reserve = match crate::parse_resource_limit(trimmed) {
+                Ok(crate::ResourceLimit::Bytes(bytes)) => bytes,
+                Ok(_) => {
+                    anyhow::bail!(
+                        "ONNX_GENAI_OS_MEMORY_RESERVE={raw:?} must be an explicit byte size \
+                         (for example `2GiB` or `4294967296`), not a fraction or `auto`"
+                    );
+                }
+                Err(err) => {
+                    anyhow::bail!("invalid ONNX_GENAI_OS_MEMORY_RESERVE={raw:?}: {err}");
+                }
+            };
+            anyhow::ensure!(
+                reserve < total,
+                "ONNX_GENAI_OS_MEMORY_RESERVE ({reserve} B) meets or exceeds detected host RAM \
+                 ({total} B), leaving no budget for models; lower ONNX_GENAI_OS_MEMORY_RESERVE"
+            );
+            return Ok(Some(total - reserve));
+        }
+    }
+    Ok(Some(
+        onnx_genai_scheduler::adaptive_host_ram_budget(
+            total,
+            onnx_genai_scheduler::HostEnvironment::detect(),
+        )
+        .max(1),
+    ))
+}
+
+/// Parse a Linux cgroup v2 (`memory.max`) or v1 (`memory.limit_in_bytes`)
+/// memory limit string, returning `None` for `"max"`, unparseable values, or
+/// cgroup v1 unlimited sentinel values (`>= 1 << 60`), while preserving `0` as
+/// a distinct hard limit.
+#[cfg(any(target_os = "linux", test))]
+pub(crate) fn parse_cgroup_memory_limit(raw: &str) -> Option<u64> {
+    let token = raw.trim();
+    if token.is_empty() || token.eq_ignore_ascii_case("max") {
+        return None;
+    }
+    let bytes = token.parse::<u64>().ok()?;
+    const UNLIMITED_SENTINEL: u64 = 1u64 << 60;
+    if bytes >= UNLIMITED_SENTINEL {
+        return None;
+    }
+    Some(bytes)
+}
+
+/// Parse `/proc/self/cgroup` into `(cgroup_v2_rel_path, cgroup_v1_memory_rel_path)`.
+#[cfg(any(target_os = "linux", test))]
+pub(crate) fn parse_proc_self_cgroup(contents: &str) -> (Option<String>, Option<String>) {
+    let mut v2 = None;
+    let mut v1_mem = None;
+    for line in contents.lines() {
+        let mut parts = line.splitn(3, ':');
+        let Some(hierarchy) = parts.next() else {
+            continue;
+        };
+        let Some(controllers) = parts.next() else {
+            continue;
+        };
+        let Some(path) = parts.next() else {
+            continue;
+        };
+        let rel = path.trim().trim_start_matches('/').to_owned();
+        if hierarchy == "0" && controllers.is_empty() {
+            v2 = Some(rel);
+        } else if controllers.split(',').any(|c| c == "memory") {
+            v1_mem = Some(rel);
+        }
+    }
+    (v2, v1_mem)
+}
+
+/// Walk `mount_root` and every ancestor prefix of `rel_path`, returning the
+/// tightest (minimum) finite cgroup limit found in `limit_file`.
+#[cfg(any(target_os = "linux", test))]
+fn tightest_cgroup_limit_along_hierarchy(
+    mount_root: &std::path::Path,
+    rel_path: &str,
+    limit_file: &str,
+) -> Option<u64> {
+    let mut current = mount_root.to_path_buf();
+    let mut tightest: Option<u64> = None;
+    let mut check_dir = |dir: &std::path::Path| {
+        if let Ok(raw) = std::fs::read_to_string(dir.join(limit_file))
+            && let Some(limit) = parse_cgroup_memory_limit(&raw)
+        {
+            tightest = Some(tightest.map_or(limit, |prev| prev.min(limit)));
+        }
+    };
+    check_dir(&current);
+    for component in rel_path
+        .split('/')
+        .filter(|c| !c.is_empty() && *c != "." && *c != "..")
+    {
+        current.push(component);
+        check_dir(&current);
+    }
+    tightest
 }
 
 /// `(total_bytes, free_bytes)` for the filesystem containing `path`. `None`
@@ -138,11 +253,37 @@ fn host_ram_bytes() -> Option<(u64, Option<u64>)> {
             available_kib = parse_meminfo_kib(rest);
         }
     }
-    let total = total_kib?.checked_mul(1024)?;
+    let meminfo_total = total_kib?.checked_mul(1024)?;
+    if meminfo_total == 0 {
+        return None;
+    }
+    // Clamp against Linux cgroup v2 / v1 container memory limits along the
+    // process's actual hierarchy so nested Docker / Kubernetes / systemd pods
+    // never size their budget from the underlying host's RAM.
+    let proc_cgroup = std::fs::read_to_string("/proc/self/cgroup").unwrap_or_default();
+    let (v2_rel, v1_rel) = parse_proc_self_cgroup(&proc_cgroup);
+    let v2_limit = tightest_cgroup_limit_along_hierarchy(
+        std::path::Path::new("/sys/fs/cgroup"),
+        v2_rel.as_deref().unwrap_or(""),
+        "memory.max",
+    );
+    let v1_limit = tightest_cgroup_limit_along_hierarchy(
+        std::path::Path::new("/sys/fs/cgroup/memory"),
+        v1_rel.as_deref().unwrap_or(""),
+        "memory.limit_in_bytes",
+    );
+    let cgroup_limit = match (v2_limit, v1_limit) {
+        (Some(a), Some(b)) => Some(a.min(b)),
+        (a, b) => a.or(b),
+    };
+    let total = cgroup_limit.map_or(meminfo_total, |cg| meminfo_total.min(cg));
     if total == 0 {
         return None;
     }
-    Some((total, available_kib.and_then(|kib| kib.checked_mul(1024))))
+    let available = available_kib
+        .and_then(|kib| kib.checked_mul(1024))
+        .map(|avail| avail.min(total));
+    Some((total, available))
 }
 
 #[cfg(target_os = "linux")]
@@ -292,5 +433,54 @@ mod tests {
             "implausibly large disk total, likely fused fields: {total}"
         );
         assert!(free <= total, "free {free} exceeds total {total}");
+    }
+
+    #[test]
+    fn parse_cgroup_memory_limit_handles_v2_max_v1_sentinels_and_real_caps() {
+        assert_eq!(parse_cgroup_memory_limit("max\n"), None);
+        assert_eq!(parse_cgroup_memory_limit("0"), Some(0));
+        assert_eq!(parse_cgroup_memory_limit(""), None);
+        assert_eq!(parse_cgroup_memory_limit("not-a-number"), None);
+        // Linux cgroup v1 unlimited sentinel (~9.2e18 bytes).
+        assert_eq!(parse_cgroup_memory_limit("9223372036854771712\n"), None);
+        assert_eq!(
+            parse_cgroup_memory_limit("17179869184\n"),
+            Some(16 * 1024 * 1024 * 1024)
+        );
+    }
+
+    #[test]
+    fn nested_cgroup_hierarchy_selects_tightest_ancestor_limit() {
+        let root = tempfile::tempdir().expect("tempdir");
+        let outer = root.path().join("outer");
+        let inner = outer.join("inner");
+        std::fs::create_dir_all(&inner).unwrap();
+        std::fs::write(root.path().join("memory.max"), "max\n").unwrap();
+        std::fs::write(outer.join("memory.max"), "536870912\n").unwrap();
+        std::fs::write(inner.join("memory.max"), "max\n").unwrap();
+
+        let (v2, v1) = parse_proc_self_cgroup("0::/outer/inner\n4:cpu,memory:/pod/slice\n");
+        assert_eq!(v2.as_deref(), Some("outer/inner"));
+        assert_eq!(v1.as_deref(), Some("pod/slice"));
+        assert_eq!(
+            tightest_cgroup_limit_along_hierarchy(
+                root.path(),
+                v2.as_deref().unwrap(),
+                "memory.max"
+            ),
+            Some(536_870_912)
+        );
+    }
+
+    #[test]
+    fn adaptive_host_ram_budget_is_bounded_and_nonzero() {
+        let total = host_ram_total_bytes().expect("host RAM measurable");
+        let budget = adaptive_host_ram_budget_bytes()
+            .expect("adaptive budget must not fail under default env")
+            .expect("adaptive budget available");
+        assert!(
+            budget > 0 && budget < total,
+            "budget={budget} total={total}"
+        );
     }
 }

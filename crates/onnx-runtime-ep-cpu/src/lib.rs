@@ -69,6 +69,7 @@ pub mod task_runtime;
 pub(crate) mod test_support;
 mod trace;
 pub mod weight_offload;
+pub(crate) mod worker_qos;
 
 pub use backend::CpuBackend;
 pub use dispatch_ledger::KernelFamily;

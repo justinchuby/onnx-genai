@@ -189,8 +189,17 @@ ceilings. A compiled in-memory graph is not a persistent package/cache artifact.
 
 When serving multiple models (`--models-config` or `--models-dir`), you can cap
 combined resident memory across loaded models via `--max-loaded-memory`
-(`ONNX_GENAI_MAX_LOADED_MEMORY`, e.g. `32GiB`) alongside `--max-loaded-models`
-(`ONNX_GENAI_MAX_LOADED_MODELS`). Idle unpinned models are evicted in LRU order
+(`ONNX_GENAI_MAX_LOADED_MEMORY`, accepting explicit bytes such as `32GiB`, a
+host-RAM fraction such as `0.85`, or `auto`) alongside `--max-loaded-models`
+(`ONNX_GENAI_MAX_LOADED_MODELS`). With `auto`, OS memory headroom adapts to the
+running environment (e.g. `clamp(5%, 512MiB..4GiB)` on headless Linux servers
+and Linux cgroup v2/v1 containers, scaling up for Linux/Windows desktops and
+macOS unified memory); override the OS reserve explicitly with
+`ONNX_GENAI_OS_MEMORY_RESERVE`. CPU compute worker pools also apply
+interactive-friendly scheduling QoS on desktop OSes (macOS
+`QOS_CLASS_USER_INITIATED`, Windows `THREAD_PRIORITY_BELOW_NORMAL`, Linux
+desktop nice `+2`, no-op on headless Linux; opt out with
+`ONNX_GENAI_CPU_WORKER_QOS=0`). Idle unpinned models are evicted in LRU order
 before admitting a new model; models marked `pinned = true` in config (or pinned
 via `POST /v1/admin/models/{id}/pin` and unpinned via
 `DELETE /v1/admin/models/{id}/pin`) and models currently serving in-flight

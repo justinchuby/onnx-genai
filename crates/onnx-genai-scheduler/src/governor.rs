@@ -12,6 +12,96 @@ const DEFAULT_VRAM_FRACTION: f32 = 0.90;
 const DEFAULT_HOST_RAM_FRACTION: f32 = 0.25;
 const DEFAULT_DISK_FRACTION: f32 = 1.0;
 
+const MIB: u64 = 1024 * 1024;
+const GIB: u64 = 1024 * MIB;
+
+/// Host operating environment profile used to size adaptive OS memory safety
+/// headroom without wasting RAM on headless servers or starving desktop
+/// compositors on unified-memory / workstation machines.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum HostEnvironment {
+    /// Apple Silicon / macOS unified memory (WindowServer + Metal GPU + OS share host RAM).
+    MacOsUnifiedMemory,
+    /// Headless Linux server or container (no graphical display session).
+    LinuxHeadless,
+    /// Linux graphical desktop (`DISPLAY` or `WAYLAND_DISPLAY` active).
+    LinuxDesktop,
+    /// Windows desktop (DWM/WDDM compositor + OS pagefile headroom).
+    WindowsDesktop,
+    /// Other or unknown platform (conservative desktop-safe default).
+    Other,
+}
+
+impl HostEnvironment {
+    /// Detect the running host environment from compile-time OS target and
+    /// lightweight runtime display environment variables.
+    pub fn detect() -> Self {
+        #[cfg(target_os = "macos")]
+        {
+            Self::MacOsUnifiedMemory
+        }
+        #[cfg(target_os = "windows")]
+        {
+            Self::WindowsDesktop
+        }
+        #[cfg(target_os = "linux")]
+        {
+            let has_display = std::env::var_os("DISPLAY").is_some_and(|v| !v.is_empty())
+                || std::env::var_os("WAYLAND_DISPLAY").is_some_and(|v| !v.is_empty());
+            if has_display {
+                Self::LinuxDesktop
+            } else {
+                Self::LinuxHeadless
+            }
+        }
+        #[cfg(not(any(target_os = "macos", target_os = "windows", target_os = "linux")))]
+        {
+            Self::Other
+        }
+    }
+}
+
+/// Compute the adaptive OS safety memory reserve (bytes) for `total_bytes` of
+/// physical or cgroup-clamped host RAM in `env`.
+///
+/// The reserve is always capped at `<= 50%` of `total_bytes` so tiny
+/// containers/VMs still get a usable budget, and bounded at the top so large
+/// servers (192-512+ GiB) do not leave tens of GiB unnecessarily idle:
+/// - `LinuxHeadless`: `clamp(5%, 512 MiB, 4 GiB)` (~95-99% usable on servers)
+/// - `LinuxDesktop`: `clamp(12%, 2 GiB, 8 GiB)`
+/// - `MacOsUnifiedMemory`: `<24 GiB -> max(4 GiB, 25%)`, `24..=96 GiB -> max(6 GiB, 15%)`,
+///   `>96 GiB -> clamp(10%, 10 GiB, 16 GiB)`
+/// - `WindowsDesktop`: `clamp(15%, 3 GiB, 12 GiB)`
+/// - `Other`: `clamp(20%, 2 GiB, 8 GiB)`
+pub fn adaptive_os_memory_reserve(total_bytes: u64, env: HostEnvironment) -> u64 {
+    if total_bytes == 0 {
+        return 0;
+    }
+    let pct = |percent: u64| ((u128::from(total_bytes) * u128::from(percent)) / 100) as u64;
+    let raw = match env {
+        HostEnvironment::LinuxHeadless => pct(5).clamp(512 * MIB, 4 * GIB),
+        HostEnvironment::LinuxDesktop => pct(12).clamp(2 * GIB, 8 * GIB),
+        HostEnvironment::MacOsUnifiedMemory => {
+            if total_bytes < 24 * GIB {
+                pct(25).max(4 * GIB)
+            } else if total_bytes <= 96 * GIB {
+                pct(15).max(6 * GIB)
+            } else {
+                pct(10).clamp(10 * GIB, 16 * GIB)
+            }
+        }
+        HostEnvironment::WindowsDesktop => pct(15).clamp(3 * GIB, 12 * GIB),
+        HostEnvironment::Other => pct(20).clamp(2 * GIB, 8 * GIB),
+    };
+    raw.min(total_bytes / 2)
+}
+
+/// Compute the usable host RAM budget (`total_bytes - adaptive_os_memory_reserve`)
+/// for `env`.
+pub fn adaptive_host_ram_budget(total_bytes: u64, env: HostEnvironment) -> u64 {
+    total_bytes.saturating_sub(adaptive_os_memory_reserve(total_bytes, env))
+}
+
 /// A resource ceiling resolved against detected tier capacity.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum ResourceLimit {
@@ -1227,5 +1317,66 @@ mod tests {
         .err()
         .unwrap();
         assert!(matches!(error, ResourceError::MissingDiskCapacityProvider));
+    }
+
+    #[test]
+    fn adaptive_os_memory_reserve_scales_across_headless_linux_desktop_and_uma() {
+        // Headless Linux servers keep 95-99%+ usable (512 MiB .. 4 GiB OS reserve).
+        assert_eq!(
+            adaptive_os_memory_reserve(4 * GIB, HostEnvironment::LinuxHeadless),
+            512 * MIB
+        );
+        assert_eq!(
+            adaptive_os_memory_reserve(64 * GIB, HostEnvironment::LinuxHeadless),
+            (64 * GIB * 5) / 100
+        );
+        assert_eq!(
+            adaptive_os_memory_reserve(512 * GIB, HostEnvironment::LinuxHeadless),
+            4 * GIB
+        );
+        assert_eq!(
+            adaptive_host_ram_budget(512 * GIB, HostEnvironment::LinuxHeadless),
+            508 * GIB
+        );
+
+        // Linux desktop reserves 12% clamped to 2..8 GiB.
+        assert_eq!(
+            adaptive_os_memory_reserve(32 * GIB, HostEnvironment::LinuxDesktop),
+            (32 * GIB * 12) / 100
+        );
+        assert_eq!(
+            adaptive_os_memory_reserve(128 * GIB, HostEnvironment::LinuxDesktop),
+            8 * GIB
+        );
+
+        // macOS UMA scales smoothly without wasting 100 GiB on 512 GiB Ultra hosts.
+        assert_eq!(
+            adaptive_os_memory_reserve(16 * GIB, HostEnvironment::MacOsUnifiedMemory),
+            4 * GIB
+        );
+        assert_eq!(
+            adaptive_os_memory_reserve(64 * GIB, HostEnvironment::MacOsUnifiedMemory),
+            (64 * GIB * 15) / 100
+        );
+        assert_eq!(
+            adaptive_os_memory_reserve(512 * GIB, HostEnvironment::MacOsUnifiedMemory),
+            16 * GIB
+        );
+
+        // Windows desktop reserves 15% clamped to 3..12 GiB.
+        assert_eq!(
+            adaptive_os_memory_reserve(32 * GIB, HostEnvironment::WindowsDesktop),
+            (32 * GIB * 15) / 100
+        );
+        assert_eq!(
+            adaptive_os_memory_reserve(128 * GIB, HostEnvironment::WindowsDesktop),
+            12 * GIB
+        );
+
+        // Tiny containers never reserve more than 50% of total RAM.
+        assert_eq!(
+            adaptive_os_memory_reserve(512 * MIB, HostEnvironment::LinuxHeadless),
+            256 * MIB
+        );
     }
 }
