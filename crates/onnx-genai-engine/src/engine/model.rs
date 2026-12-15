@@ -853,9 +853,9 @@ impl Engine {
                     tracing::warn!(error = %err, "startup plugin warmup S=1 device sampler failed");
                 }
             }
-            // 2. Warm common interactive padded prefill buckets (`32`, `64`).
+            // 2. Warm common interactive padded prefill buckets (`32`, `64`, `128`).
             if native.supports_padded_prefill_buckets() {
-                for &bucket in &[32usize, 64] {
+                for &bucket in &[32usize, 64, 128] {
                     if bucket > max_ctx {
                         continue;
                     }
@@ -870,30 +870,54 @@ impl Engine {
                     }
                 }
             }
-            // 3. Warm trunk verify batch + MTP sidecar shapes when loaded.
-            let verify_k = match &self.speculative_mode {
+            // 3. Warm trunk verify batch + MTP/DFlash2 sidecar shapes whenever
+            // either an active speculative mode is configured OR sidecars are
+            // loaded in the hot-switchable proposer pool (`--speculative-aliases`).
+            let active_verify_k = match &self.speculative_mode {
                 SpeculativeMode::GgufMtp { draft_max }
                 | SpeculativeMode::DFlash2 { draft_max }
                 | SpeculativeMode::Dmtp { draft_max }
                 | SpeculativeMode::GgufEagle3 { draft_max } => Some(*draft_max),
                 _ => None,
             };
-            if let Some(k) = verify_k
-                && native.has_verify_trajectories()
+            let (pool_mtp, pool_dflash2) = self
+                .proposer_pool
+                .lock()
+                .ok()
+                .map(|pool| (pool.mtp(), pool.dflash2()))
+                .unwrap_or((None, None));
+            let mut verify_k_candidates: Vec<usize> = active_verify_k.into_iter().collect();
+            if pool_mtp.is_some() && !verify_k_candidates.contains(&3) {
+                verify_k_candidates.push(3);
+            }
+            if let Some(ref dflash2) = pool_dflash2
+                && let Ok(guard) = dflash2.lock()
             {
-                // Warm the initial adaptive width (`1 + initial_k`), `S=2`
-                // shrink floor, and `1 + max_k` ceiling so dynamic-`k`
-                // transitions (including DFlash2 `max_k=7` starting at `S=4`)
-                // hit warm Metal pipelines from step 1.
+                let df_cap = guard.metadata().block_size.saturating_sub(1).max(1);
+                // Warm both the default `@dflash2` alias limit (`7`, clamped to
+                // sidecar capacity) and the sidecar's full capacity when larger.
+                for df_k in [df_cap.min(7), df_cap] {
+                    if !verify_k_candidates.contains(&df_k) {
+                        verify_k_candidates.push(df_k);
+                    }
+                }
+            }
+            if !verify_k_candidates.is_empty() && native.has_verify_trajectories() {
                 let max_verify_rows = (onnx_genai_mobius::gguf::MAX_VERIFY_TRAJECTORY_STEPS
                     as usize)
                     .min(max_ctx.saturating_sub(32));
                 if max_verify_rows >= 2 {
-                    let verify_widths =
-                        crate::native_speculative::dynamic_k::DynamicDraftWidth::warmup_verify_widths(
-                            k,
+                    let mut verify_widths = Vec::new();
+                    for k in &verify_k_candidates {
+                        for vw in crate::native_speculative::dynamic_k::DynamicDraftWidth::warmup_verify_widths(
+                            *k,
                             max_verify_rows,
-                        );
+                        ) {
+                            if !verify_widths.contains(&vw) {
+                                verify_widths.push(vw);
+                            }
+                        }
+                    }
                     for vw in verify_widths {
                         native.reset()?;
                         let seed_prefill = diverse_tokens(28);
@@ -914,13 +938,20 @@ impl Engine {
             native
                 .reset()
                 .context("reset trunk decoder state after startup plugin warmup")?;
-            if let Some(mtp) = self.proposer_pool.lock().ok().and_then(|pool| pool.mtp())
+            if let Some(mtp) = pool_mtp
                 && let Ok(mut guard) = mtp.lock()
             {
-                let k = verify_k.unwrap_or(3);
+                let k = active_verify_k.unwrap_or(3);
                 guard
                     .warmup_pipelines(k, vocab_bound, max_ctx)
                     .context("reset/warmup MTP sidecar state during startup warmup")?;
+            }
+            if let Some(dflash2) = pool_dflash2
+                && let Ok(mut guard) = dflash2.lock()
+            {
+                guard
+                    .warmup_pipelines(vocab_bound)
+                    .context("reset/warmup DFlash2 sidecar state during startup warmup")?;
             }
             tracing::info!(
                 elapsed_ms = started.elapsed().as_millis() as u64,

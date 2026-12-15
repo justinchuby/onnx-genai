@@ -273,7 +273,7 @@ impl Qwen4MtpRunner {
         let vocab = vocab_bound.max(1);
         let max_s = (1 + draft_max).min(8).min(max_ctx);
         let mut shapes: Vec<usize> = (1..=max_s).collect();
-        for &bucket in &[8usize, 16, 32] {
+        for &bucket in &[8usize, 16, 32, 64] {
             if bucket <= max_ctx && !shapes.contains(&bucket) {
                 shapes.push(bucket);
             }
