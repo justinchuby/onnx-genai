@@ -528,6 +528,7 @@ serving:
     limits:
       vram_limit: auto
       host_ram_limit: auto
+      os_memory_reserve: 8GiB    # optional explicit OS headroom override (default: adaptive)
       disk_spill_limit: auto
     weights:
       device_policy: auto        # or gpu_layers:48 / device_bytes:120GiB
@@ -555,11 +556,8 @@ ONNX_GENAI_WEIGHT_OFFLOAD_HOST_BYTES=<bytes>   # owned Phase-2 warm-cache overri
 ONNX_GENAI_WEIGHT_OFFLOAD_ASYNC_PAGEIN=1       # opt-IN async fence-ordered device page-in (default: sync)
 ```
 
-The older environment aliases sketched here for `ONNX_GENAI_WEIGHT_BUDGET`,
-`ONNX_GENAI_WEIGHT_DEVICE_BUDGET`, `ONNX_GENAI_WEIGHT_HOST_BUDGET`,
-`ONNX_GENAI_GPU_LAYERS`, and `ONNX_GENAI_WEIGHT_PREFETCH` are not implemented and
-should not be documented as active
-configuration until they are wired to the same parser.
+Use `--vram-limit`, `--host-ram-limit`, `--os-memory-reserve`, `--disk-spill-limit`,
+and `serving.memory.weights.device_policy` for global memory and placement budgets.
 
 `ONNX_GENAI_WEIGHT_OFFLOAD_ASYNC_PAGEIN` is **opt-in** (default: synchronous
 page-in). Set it to a truthy value (`1`/`true`/`yes`/`on`) to use the

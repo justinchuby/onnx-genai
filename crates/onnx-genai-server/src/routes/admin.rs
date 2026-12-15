@@ -700,6 +700,10 @@ impl From<GovernorSnapshot> for ResourcesResponse {
                     .configured_limits
                     .disk_spill_limit
                     .map(format_resource_limit),
+                os_memory_reserve: snapshot
+                    .configured_limits
+                    .os_memory_reserve
+                    .map_or_else(|| "auto".to_string(), |bytes| format!("{bytes}B")),
             },
             resolved_limits: ResolvedResourceLimits {
                 vram_bytes: snapshot.resolved_limits.vram_bytes,

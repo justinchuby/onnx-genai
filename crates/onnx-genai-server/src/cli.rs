@@ -403,12 +403,14 @@ pub struct ServeArgs {
     #[arg(long, env = "ONNX_GENAI_MAX_LOADED_MODELS")]
     pub max_loaded_models: Option<usize>,
 
-    /// Maximum combined memory budget across loaded models (e.g. `32GiB`, `48G`).
+    /// Maximum combined memory budget across loaded models: an explicit byte
+    /// size (`32GiB`, `48GB`), a host-RAM fraction (`0.85`), or `auto`
+    /// (detected host/cgroup RAM minus `--os-memory-reserve`).
     /// Idle unpinned models are evicted in LRU order before loading a new model.
     /// Omit for unlimited. Falls back to ONNX_GENAI_MAX_LOADED_MEMORY.
     #[arg(
         long,
-        value_name = "BYTES",
+        value_name = "LIMIT",
         env = "ONNX_GENAI_MAX_LOADED_MEMORY",
         value_parser = crate::runtime_args::parse_limit
     )]
@@ -514,13 +516,15 @@ fn server_config_from_args(args: &ServeArgs) -> anyhow::Result<ServerConfig> {
             Some(resolved)
         }
         Some(onnx_genai_engine::ResourceLimit::Auto) => {
-            let resolved =
-                onnx_genai_engine::adaptive_host_ram_budget_bytes()?.ok_or_else(|| {
-                    anyhow::anyhow!(
-                        "--max-loaded-memory auto could not measure host RAM on this platform; \
+            let resolved = onnx_genai_engine::adaptive_host_ram_budget_bytes_with_reserve(
+                engine_config.limits.os_memory_reserve,
+            )?
+            .ok_or_else(|| {
+                anyhow::anyhow!(
+                    "--max-loaded-memory auto could not measure host RAM on this platform; \
                      pass an explicit byte size such as 32GiB"
-                    )
-                })?;
+                )
+            })?;
             Some(resolved)
         }
         None => None,
@@ -2867,5 +2871,39 @@ mod tests {
         let frac_cfg = server_config_from_args(&cli_frac.serve).unwrap();
         let expected_half = ((total as f64) * 0.5).round() as u64;
         assert_eq!(frac_cfg.max_loaded_memory_bytes, Some(expected_half));
+
+        let cli_reserve = TestCli::parse_from([
+            "test",
+            "--models-config",
+            "/tmp/models.toml",
+            "--os-memory-reserve",
+            "1GiB",
+            "--max-loaded-memory",
+            "auto",
+        ]);
+        let reserve_cfg = server_config_from_args(&cli_reserve.serve).unwrap();
+        assert_eq!(
+            reserve_cfg.engine_config.limits.os_memory_reserve,
+            Some(1 << 30)
+        );
+        assert_eq!(reserve_cfg.max_loaded_memory_bytes, Some(total - (1 << 30)));
+
+        let cli_zero = TestCli::parse_from([
+            "test",
+            "--models-config",
+            "/tmp/models.toml",
+            "--os-memory-reserve",
+            "0",
+            "--max-loaded-memory",
+            "auto",
+        ]);
+        let zero_cfg = server_config_from_args(&cli_zero.serve).unwrap();
+        assert_eq!(zero_cfg.engine_config.limits.os_memory_reserve, Some(0));
+        assert_eq!(zero_cfg.max_loaded_memory_bytes, Some(total));
+
+        let err = TestCli::try_parse_from(["test", "model.gguf", "--os-memory-reserve", "0.2"])
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("explicit byte size"), "{err}");
     }
 }

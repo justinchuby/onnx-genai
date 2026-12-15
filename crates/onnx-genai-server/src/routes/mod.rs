@@ -306,6 +306,7 @@ struct ConfiguredResourceLimits {
     vram: String,
     host_ram: String,
     disk_spill: Option<String>,
+    os_memory_reserve: String,
 }
 
 #[derive(Debug, Serialize)]

@@ -9,7 +9,6 @@ use std::sync::{Arc, Mutex, MutexGuard};
 use crate::{ByteBudget, ByteBudgetReconfigureOutcome};
 
 const DEFAULT_VRAM_FRACTION: f32 = 0.90;
-const DEFAULT_HOST_RAM_FRACTION: f32 = 0.25;
 const DEFAULT_DISK_FRACTION: f32 = 1.0;
 
 const MIB: u64 = 1024 * 1024;
@@ -64,14 +63,15 @@ impl HostEnvironment {
 /// Compute the adaptive OS safety memory reserve (bytes) for `total_bytes` of
 /// physical or cgroup-clamped host RAM in `env`.
 ///
-/// The reserve is always capped at `<= 50%` of `total_bytes` so tiny
-/// containers/VMs still get a usable budget, and bounded at the top so large
-/// servers (192-512+ GiB) do not leave tens of GiB unnecessarily idle:
-/// - `LinuxHeadless`: `clamp(5%, 512 MiB, 4 GiB)` (~95-99% usable on servers)
-/// - `LinuxDesktop`: `clamp(12%, 2 GiB, 8 GiB)`
-/// - `MacOsUnifiedMemory`: `<24 GiB -> max(4 GiB, 25%)`, `24..=96 GiB -> max(6 GiB, 15%)`,
-///   `>96 GiB -> clamp(10%, 10 GiB, 16 GiB)`
-/// - `WindowsDesktop`: `clamp(15%, 3 GiB, 12 GiB)`
+/// The reserve is strictly monotonic in `total_bytes`, capped at `<= 50%` so
+/// tiny containers/VMs still get a usable budget, and bounded at the top so
+/// high-RAM systems (e.g., 192–512 GiB Apple Silicon Macs or headless servers)
+/// never waste tens or hundreds of GiB:
+/// - `LinuxHeadless`: `clamp(5%, 512 MiB, 4 GiB)` (~95–99.2% usable)
+/// - `LinuxDesktop`: `clamp(12%, 2 GiB, 8 GiB)` (~88–98.4% usable)
+/// - `MacOsUnifiedMemory`: `clamp(15%, 4 GiB, 16 GiB)` (e.g. 16 GiB -> 12 GiB,
+///   64 GiB -> 54.4 GiB, 512 GiB -> 496 GiB / 96.9% usable)
+/// - `WindowsDesktop`: `clamp(15%, 3 GiB, 12 GiB)` (~85–97.7% usable)
 /// - `Other`: `clamp(20%, 2 GiB, 8 GiB)`
 pub fn adaptive_os_memory_reserve(total_bytes: u64, env: HostEnvironment) -> u64 {
     if total_bytes == 0 {
@@ -81,15 +81,7 @@ pub fn adaptive_os_memory_reserve(total_bytes: u64, env: HostEnvironment) -> u64
     let raw = match env {
         HostEnvironment::LinuxHeadless => pct(5).clamp(512 * MIB, 4 * GIB),
         HostEnvironment::LinuxDesktop => pct(12).clamp(2 * GIB, 8 * GIB),
-        HostEnvironment::MacOsUnifiedMemory => {
-            if total_bytes < 24 * GIB {
-                pct(25).max(4 * GIB)
-            } else if total_bytes <= 96 * GIB {
-                pct(15).max(6 * GIB)
-            } else {
-                pct(10).clamp(10 * GIB, 16 * GIB)
-            }
-        }
+        HostEnvironment::MacOsUnifiedMemory => pct(15).clamp(4 * GIB, 16 * GIB),
         HostEnvironment::WindowsDesktop => pct(15).clamp(3 * GIB, 12 * GIB),
         HostEnvironment::Other => pct(20).clamp(2 * GIB, 8 * GIB),
     };
@@ -102,6 +94,28 @@ pub fn adaptive_host_ram_budget(total_bytes: u64, env: HostEnvironment) -> u64 {
     total_bytes.saturating_sub(adaptive_os_memory_reserve(total_bytes, env))
 }
 
+/// Resolve the usable host RAM budget for `total_bytes`, honoring an explicit
+/// user `os_memory_reserve` override when provided or falling back to
+/// [`adaptive_host_ram_budget`].
+pub fn resolve_host_ram_budget(
+    total_bytes: u64,
+    env: HostEnvironment,
+    os_memory_reserve: Option<u64>,
+) -> Result<u64, ResourceError> {
+    match os_memory_reserve {
+        Some(reserve_bytes) => {
+            if reserve_bytes >= total_bytes {
+                return Err(ResourceError::InvalidOsMemoryReserve {
+                    reserve_bytes,
+                    total_bytes,
+                });
+            }
+            Ok(total_bytes - reserve_bytes)
+        }
+        None => Ok(adaptive_host_ram_budget(total_bytes, env)),
+    }
+}
+
 /// A resource ceiling resolved against detected tier capacity.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum ResourceLimit {
@@ -109,7 +123,8 @@ pub enum ResourceLimit {
     Bytes(u64),
     /// Fraction of the tier's total detected capacity.
     Fraction(f32),
-    /// Use the tier's default fraction.
+    /// Use the tier's adaptive default (for host RAM: detected RAM minus
+    /// `os_memory_reserve` or [`adaptive_os_memory_reserve`]; for VRAM: 90%).
     Auto,
 }
 
@@ -119,14 +134,19 @@ pub struct ResourceLimits {
     pub vram_limit: ResourceLimit,
     pub host_ram_limit: ResourceLimit,
     pub disk_spill_limit: Option<ResourceLimit>,
+    /// Optional explicit OS safety reserve (in bytes) subtracted from detected
+    /// host RAM whenever `host_ram_limit` is [`ResourceLimit::Auto`]. `None`
+    /// selects [`adaptive_os_memory_reserve`] for the detected [`HostEnvironment`].
+    pub os_memory_reserve: Option<u64>,
 }
 
 impl Default for ResourceLimits {
     fn default() -> Self {
         Self {
             vram_limit: ResourceLimit::Fraction(DEFAULT_VRAM_FRACTION),
-            host_ram_limit: ResourceLimit::Fraction(DEFAULT_HOST_RAM_FRACTION),
+            host_ram_limit: ResourceLimit::Auto,
             disk_spill_limit: None,
+            os_memory_reserve: None,
         }
     }
 }
@@ -449,6 +469,16 @@ pub enum ResourceError {
     },
 
     #[error(
+        "OS memory reserve ({reserve_bytes} B) meets or exceeds detected host RAM \
+         ({total_bytes} B), leaving no budget for models; lower --os-memory-reserve / \
+         ONNX_GENAI_OS_MEMORY_RESERVE or pass an explicit --host-ram-limit"
+    )]
+    InvalidOsMemoryReserve {
+        reserve_bytes: u64,
+        total_bytes: u64,
+    },
+
+    #[error(
         "disk spill was enabled but no disk capacity provider was supplied; provide a \
          filesystem capacity provider or set disk_spill_limit to None"
     )]
@@ -558,9 +588,11 @@ pub fn resolve_limit(
     capacity: &dyn CapacityProvider,
     tier: &'static str,
 ) -> Result<Option<u64>, ResourceError> {
+    if tier == "host RAM" {
+        return resolve_host_ram_limit(limit, None, capacity);
+    }
     let default_fraction = match tier {
         "vram" => DEFAULT_VRAM_FRACTION,
-        "host RAM" => DEFAULT_HOST_RAM_FRACTION,
         "disk spill" => DEFAULT_DISK_FRACTION,
         _ => DEFAULT_DISK_FRACTION,
     };
@@ -585,6 +617,36 @@ pub fn resolve_limit(
         }
         ResourceLimit::Fraction(fraction) => Err(ResourceError::InvalidFraction {
             tier,
+            fraction: fraction.to_string(),
+        }),
+    }
+}
+
+/// Resolve the host RAM ceiling against detected host capacity, honoring an
+/// optional user-supplied `os_memory_reserve` when `limit` is [`ResourceLimit::Auto`].
+pub fn resolve_host_ram_limit(
+    limit: ResourceLimit,
+    os_memory_reserve: Option<u64>,
+    capacity: &dyn CapacityProvider,
+) -> Result<Option<u64>, ResourceError> {
+    match limit {
+        ResourceLimit::Bytes(bytes) => Ok(Some(bytes)),
+        ResourceLimit::Auto => match capacity.total_bytes() {
+            Some(total) => {
+                resolve_host_ram_budget(total, HostEnvironment::detect(), os_memory_reserve)
+                    .map(Some)
+            }
+            None => Ok(None),
+        },
+        ResourceLimit::Fraction(fraction)
+            if fraction.is_finite() && (0.0..=1.0).contains(&fraction) =>
+        {
+            Ok(capacity
+                .total_bytes()
+                .map(|total| resolve_fraction(fraction, total)))
+        }
+        ResourceLimit::Fraction(fraction) => Err(ResourceError::InvalidFraction {
+            tier: "host RAM",
             fraction: fraction.to_string(),
         }),
     }
@@ -963,10 +1025,10 @@ impl ResourceLimits {
             // VRAM may legitimately be unknown (no device to query); the device KV
             // budget derivation treats `None` as "no device ceiling".
             vram_bytes: resolve_limit(self.vram_limit, capacities.vram.as_ref(), "vram")?,
-            host_ram_bytes: resolve_limit(
+            host_ram_bytes: resolve_host_ram_limit(
                 self.host_ram_limit,
+                self.os_memory_reserve,
                 capacities.host_ram.as_ref(),
-                "host RAM",
             )?
             .ok_or(ResourceError::UnmeasuredCapacity { tier: "host RAM" })?,
             disk_spill_bytes,
@@ -1028,6 +1090,7 @@ mod tests {
                 vram_limit: ResourceLimit::Bytes(vram_bytes),
                 host_ram_limit: ResourceLimit::Bytes(1_000),
                 disk_spill_limit: None,
+                os_memory_reserve: None,
             },
             capacities(),
             breakdown(),
@@ -1042,8 +1105,9 @@ mod tests {
             ResourceLimits::default(),
             ResourceLimits {
                 vram_limit: ResourceLimit::Fraction(0.90),
-                host_ram_limit: ResourceLimit::Fraction(0.25),
+                host_ram_limit: ResourceLimit::Auto,
                 disk_spill_limit: None,
+                os_memory_reserve: None,
             }
         );
     }
@@ -1068,8 +1132,25 @@ mod tests {
         );
         assert_eq!(
             resolve_limit(ResourceLimit::Auto, &capacity, "host RAM").unwrap(),
-            Some(250)
+            Some(adaptive_host_ram_budget(1_000, HostEnvironment::detect()))
         );
+        // User-specified OS memory reserve overrides the adaptive default when
+        // host RAM is Auto, including `Some(0)` for dedicated hosts.
+        assert_eq!(
+            resolve_host_ram_limit(ResourceLimit::Auto, Some(200), &capacity).unwrap(),
+            Some(800)
+        );
+        assert_eq!(
+            resolve_host_ram_limit(ResourceLimit::Auto, Some(0), &capacity).unwrap(),
+            Some(1_000)
+        );
+        assert!(matches!(
+            resolve_host_ram_limit(ResourceLimit::Auto, Some(1_000), &capacity),
+            Err(ResourceError::InvalidOsMemoryReserve {
+                reserve_bytes: 1_000,
+                total_bytes: 1_000,
+            })
+        ));
     }
 
     #[test]
@@ -1266,6 +1347,7 @@ mod tests {
                 vram_limit: ResourceLimit::Bytes(1_000),
                 host_ram_limit: ResourceLimit::Bytes(1_000),
                 disk_spill_limit: None,
+                os_memory_reserve: None,
             },
             capacities,
             breakdown(),
@@ -1349,7 +1431,18 @@ mod tests {
             8 * GIB
         );
 
-        // macOS UMA scales smoothly without wasting 100 GiB on 512 GiB Ultra hosts.
+        // macOS UMA scales monotonically without wasting RAM on 512 GiB Ultra hosts.
+        let mac_skus = [8, 16, 24, 32, 48, 64, 96, 128, 192, 256, 512];
+        let mut prev_reserve = 0u64;
+        for gib in mac_skus {
+            let reserve =
+                adaptive_os_memory_reserve(gib * GIB, HostEnvironment::MacOsUnifiedMemory);
+            assert!(
+                reserve >= prev_reserve,
+                "reserve must be monotonic at {gib} GiB"
+            );
+            prev_reserve = reserve;
+        }
         assert_eq!(
             adaptive_os_memory_reserve(16 * GIB, HostEnvironment::MacOsUnifiedMemory),
             4 * GIB
@@ -1361,6 +1454,19 @@ mod tests {
         assert_eq!(
             adaptive_os_memory_reserve(512 * GIB, HostEnvironment::MacOsUnifiedMemory),
             16 * GIB
+        );
+        assert_eq!(
+            adaptive_host_ram_budget(512 * GIB, HostEnvironment::MacOsUnifiedMemory),
+            496 * GIB
+        );
+        assert_eq!(
+            resolve_host_ram_budget(
+                512 * GIB,
+                HostEnvironment::MacOsUnifiedMemory,
+                Some(8 * GIB)
+            )
+            .unwrap(),
+            504 * GIB
         );
 
         // Windows desktop reserves 15% clamped to 3..12 GiB.

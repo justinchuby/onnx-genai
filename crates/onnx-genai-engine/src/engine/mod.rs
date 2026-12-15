@@ -1527,6 +1527,7 @@ mod tests {
             vram_limit: ResourceLimit::Fraction(0.5),
             host_ram_limit: ResourceLimit::Auto,
             disk_spill_limit: None,
+            os_memory_reserve: None,
         };
         let governor = EngineResourceGovernor::new_with_capacities(
             limits.clone(),
@@ -1542,8 +1543,12 @@ mod tests {
         assert_eq!(snapshot.derived_budget.total_pages, 5);
         assert_eq!(snapshot.vram.headroom, 500);
         assert_eq!(snapshot.host_ram.used, 0);
-        assert_eq!(snapshot.host_ram.limit, 500);
-        assert_eq!(snapshot.host_ram.headroom, 500);
+        let expected_host_limit = onnx_genai_scheduler::adaptive_host_ram_budget(
+            2_000,
+            onnx_genai_scheduler::HostEnvironment::detect(),
+        );
+        assert_eq!(snapshot.host_ram.limit, expected_host_limit);
+        assert_eq!(snapshot.host_ram.headroom, expected_host_limit);
         assert_eq!(snapshot.disk_spill, None);
 
         let outcome = governor.set_vram_limit(ResourceLimit::Bytes(800)).unwrap();
@@ -1604,6 +1609,7 @@ mod tests {
             vram_limit: ResourceLimit::Bytes(EXPLICIT_VRAM_BYTES),
             host_ram_limit: ResourceLimit::Fraction(0.5),
             disk_spill_limit: Some(ResourceLimit::Auto),
+            os_memory_reserve: None,
         };
         let governor =
             EngineResourceGovernor::new(limits, false, ModelKvConfig::known(1, 1), 0).unwrap();
@@ -1641,6 +1647,7 @@ mod tests {
                 vram_limit: ResourceLimit::Bytes(800),
                 host_ram_limit: ResourceLimit::Bytes(1_200),
                 disk_spill_limit: Some(ResourceLimit::Bytes(3_000)),
+                os_memory_reserve: None,
             },
             false,
             capacities,

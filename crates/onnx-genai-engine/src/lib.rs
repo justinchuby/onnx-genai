@@ -188,9 +188,13 @@ pub use onnx_genai_metadata::GenerationDefaults;
 pub use onnx_genai_metadata::is_single_decoder_workflow;
 pub use onnx_genai_scheduler::{
     FixedCapacity, GovernorReconfigureOutcome, GovernorSnapshot, HostEnvironment, ResourceLimit,
-    ResourceLimits, adaptive_host_ram_budget, adaptive_os_memory_reserve, resolve_limit,
+    ResourceLimits, adaptive_host_ram_budget, adaptive_os_memory_reserve, resolve_host_ram_budget,
+    resolve_host_ram_limit, resolve_limit,
 };
-pub use platform_capacity::{adaptive_host_ram_budget_bytes, host_ram_total_bytes};
+pub use platform_capacity::{
+    adaptive_host_ram_budget_bytes, adaptive_host_ram_budget_bytes_with_reserve,
+    env_os_memory_reserve_bytes, host_ram_total_bytes,
+};
 /// Provider interop and process-wide backend tuning helpers.
 ///
 /// Kept outside the crate root so the default engine surface stays focused on

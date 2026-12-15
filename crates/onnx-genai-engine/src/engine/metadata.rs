@@ -216,8 +216,15 @@ pub(crate) fn apply_model_memory_hints(
     if config.limits.host_ram_limit == defaults.host_ram_limit
         && let Some(mebibytes) = hints.model.arena_cpu_mb
     {
-        config.limits.host_ram_limit =
-            ResourceLimit::Bytes(metadata_mebibytes_to_bytes("arena_cpu_mb", mebibytes)?);
+        let hint_bytes = metadata_mebibytes_to_bytes("arena_cpu_mb", mebibytes)?;
+        let clamped_bytes =
+            match crate::platform_capacity::adaptive_host_ram_budget_bytes_with_reserve(
+                config.limits.os_memory_reserve,
+            )? {
+                Some(ceiling) => hint_bytes.min(ceiling),
+                None => hint_bytes,
+            };
+        config.limits.host_ram_limit = ResourceLimit::Bytes(clamped_bytes);
     }
     Ok(())
 }
@@ -1454,9 +1461,28 @@ mod metadata_hint_tests {
             config.limits.vram_limit,
             ResourceLimit::Bytes(4096 * MEBIBYTE)
         );
+        let expected_host = crate::platform_capacity::adaptive_host_ram_budget_bytes()?
+            .map_or(8192 * MEBIBYTE, |ceiling| (8192 * MEBIBYTE).min(ceiling));
         assert_eq!(
             config.limits.host_ram_limit,
-            ResourceLimit::Bytes(8192 * MEBIBYTE)
+            ResourceLimit::Bytes(expected_host)
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn model_arena_cpu_hint_cannot_bypass_explicit_os_memory_reserve() -> anyhow::Result<()> {
+        let total = crate::platform_capacity::host_ram_total_bytes().expect("host RAM measurable");
+        let reserve = total.saturating_sub(256 * MEBIBYTE);
+        let hints = MetadataHints::scan([model_hint("onnx_runtime.memory.arena_cpu_mb", "8192")]);
+        let mut config = EngineConfig::default();
+        config.limits.os_memory_reserve = Some(reserve);
+
+        apply_model_memory_hints(&mut config, &hints)?;
+
+        assert_eq!(
+            config.limits.host_ram_limit,
+            ResourceLimit::Bytes(total - reserve)
         );
         Ok(())
     }

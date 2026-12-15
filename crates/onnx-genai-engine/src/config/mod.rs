@@ -168,6 +168,7 @@ struct LimitsYaml {
     vram_limit: Option<LimitValue>,
     host_ram_limit: Option<LimitValue>,
     disk_spill_limit: Option<LimitValue>,
+    os_memory_reserve: Option<LimitValue>,
     #[serde(default)]
     allow_runtime_override: bool,
 }
@@ -1173,6 +1174,22 @@ impl EngineConfig {
         }
         if let Some(limit) = yaml_limits.disk_spill_limit {
             config.limits.disk_spill_limit = Some(limit.parse("disk_spill_limit")?);
+        }
+        if let Some(reserve) = yaml_limits.os_memory_reserve {
+            match reserve.parse("os_memory_reserve")? {
+                ResourceLimit::Bytes(bytes) => {
+                    config.limits.os_memory_reserve = Some(bytes);
+                }
+                other => {
+                    return Err(EngineConfigError::Limit {
+                        field: "os_memory_reserve",
+                        source: limit_error(
+                            format!("{other:?}"),
+                            "os_memory_reserve must be an explicit byte size (for example 8GiB or 0), not a fraction or \"auto\"",
+                        ),
+                    });
+                }
+            }
         }
         config.allow_runtime_override = yaml_limits.allow_runtime_override;
         if let Some(device_policy) = yaml_weights.device_policy {

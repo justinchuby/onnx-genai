@@ -64,12 +64,6 @@ KNOWN_UNIMPLEMENTED: dict[str, str] = {
     "MEMORY_ARCHITECTURE retains its historical memory experiment with an explicit caveat",
     "ONNX_GENAI_MLAS_THREADPOOL_THREADS": "removed MLAS threadpool override; historical "
     "benchmark records retain the exact setting with removal caveats; current examples omit it",
-    "ONNX_GENAI_WEIGHT_BUDGET": "documented in WEIGHT_OFFLOAD.md as not implemented",
-    "ONNX_GENAI_WEIGHT_DEVICE_BUDGET": "documented in WEIGHT_OFFLOAD.md as not implemented",
-    "ONNX_GENAI_WEIGHT_HOST_BUDGET": "documented in WEIGHT_OFFLOAD.md as not implemented",
-    "ONNX_GENAI_GPU_LAYERS": "documented in WEIGHT_OFFLOAD.md as not implemented; "
-    "use serving.memory.weights.device_policy = gpu_layers:N instead (#678)",
-    "ONNX_GENAI_WEIGHT_PREFETCH": "documented in WEIGHT_OFFLOAD.md as not implemented",
     "ONNX_GENAI_WEIGHT_FOLD": "throwaway bandwidth-probe flag in "
     "lowbit-quant-feasibility.md, which states in both §5 and the appendix "
     "that the probe code was reverted and is not shipped",

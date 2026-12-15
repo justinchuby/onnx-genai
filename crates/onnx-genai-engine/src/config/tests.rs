@@ -83,6 +83,7 @@ mod resource_limit_tests {
           vram_limit: "0.5"
           host_ram_limit: "8GiB"
           disk_spill_limit: "auto"
+          os_memory_reserve: "4GiB"
           allow_runtime_override: true
     "#,
         )
@@ -93,7 +94,15 @@ mod resource_limit_tests {
             ResourceLimit::Bytes(8_u64 << 30)
         );
         assert_eq!(config.limits.disk_spill_limit, Some(ResourceLimit::Auto));
+        assert_eq!(config.limits.os_memory_reserve, Some(4_u64 << 30));
         assert!(config.allow_runtime_override);
+
+        let err = EngineConfig::from_yaml(
+            "serving:\n  memory:\n    limits:\n      os_memory_reserve: 0.2\n",
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(err.contains("os_memory_reserve"), "{err}");
 
         let disabled = EngineConfig::from_yaml(
             "serving:\n  memory:\n    limits:\n      disk_spill_limit: null\n",
