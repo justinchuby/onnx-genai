@@ -50,13 +50,18 @@
 //! loop levels. `collapse_matches_the_element_walk` checks that against the
 //! original odometer for every permutation of ranks 1-4.
 
+use std::mem::MaybeUninit;
+
 use onnx_runtime_ep_api::{
     EpError, Kernel, KernelFactory, Result, TensorMut, TensorView, ViewOutput,
 };
 use onnx_runtime_ir::transpose::packed_lane_bits;
 use onnx_runtime_ir::{DataType, Node, compute_contiguous_strides};
 
-use super::{check_arity, elem_size, to_dense_bytes, write_dense_bytes};
+use super::{
+    check_arity, checked_dense_byte_len, elem_size, to_dense_bytes, view_may_overlap_output,
+    write_dense_bytes,
+};
 use crate::strided::{next_index, numel};
 
 /// Tile edge, in elements, for the blocked 2-D scatter.
@@ -232,46 +237,81 @@ impl Kernel for TransposeKernel {
             return permute_packed(&inputs[0], &mut outputs[0], &perm, bits);
         }
         let esize = elem_size(inputs[0].dtype)?;
-        let total = numel(&out_shape);
+        inputs[0].validate()?;
+        outputs[0].validate()?;
+        if !inputs[0].device.is_host_accessible() {
+            return Err(EpError::InvalidTensorView {
+                reason: format!(
+                    "Transpose: input tensor is on non-host device {:?}; transfer it to CPU first",
+                    inputs[0].device
+                ),
+            });
+        }
+        if !outputs[0].device.is_host_accessible() {
+            return Err(EpError::InvalidTensorView {
+                reason: format!(
+                    "Transpose: output tensor is on non-host device {:?}; allocate the output on CPU",
+                    outputs[0].device
+                ),
+            });
+        }
+        let (total, bytes) = checked_dense_byte_len(&out_shape, esize)?;
         if total == 0 {
-            // Nothing to move, but the output view still has to be valid: an
-            // empty tensor with a bad descriptor is a bug the caller wants to
-            // hear about here rather than at the next consumer.
-            outputs[0].validate()?;
             return Ok(());
         }
+        if bytes > isize::MAX as usize {
+            return Err(EpError::KernelFailed(format!(
+                "Transpose: output shape {out_shape:?} ({bytes} bytes) exceeds addressable slice limit; reduce dimensions"
+            )));
+        }
 
-        // Fast path: read the input in place and write the output in place.
-        // `to_dense_bytes` on a contiguous input would copy the whole tensor
-        // just to hand back what is already there.
+        // Fast path: read the input in place and write straight into the
+        // contiguous output using `&mut [MaybeUninit<u8>]` so uninitialized
+        // `HostAllocator` outputs remain sound.
         if inputs[0].is_contiguous()
-            && inputs[0].device.is_host_accessible()
-            && dense_disjoint_output(&inputs[0], &mut outputs[0], total * esize)
+            && outputs[0].is_contiguous()
+            && !view_may_overlap_output(&inputs[0], &outputs[0])
         {
-            let bytes = total * esize;
-            // SAFETY: `inputs[0]` is a validated, contiguous, host-accessible
-            // view of exactly `bytes` readable bytes from its origin (ep-api
-            // safety invariant #1), and `dense_disjoint_output` established that
-            // `outputs[0]` is a contiguous host tensor of the same dtype and
-            // element count whose byte range does not overlap the input's. So
-            // the two slices are valid, non-overlapping, and `u8` has no invalid
-            // bit patterns.
+            // SAFETY: `inputs[0]` and `outputs[0]` are validated, contiguous,
+            // host-accessible views of `bytes <= isize::MAX` proven disjoint by
+            // `view_may_overlap_output`. `MaybeUninit<u8>` allows uninitialized
+            // output bytes without UB.
             let (src, dst) = unsafe {
                 (
                     std::slice::from_raw_parts(inputs[0].data_ptr::<u8>(), bytes),
-                    std::slice::from_raw_parts_mut(outputs[0].data_ptr_mut::<u8>(), bytes),
+                    std::slice::from_raw_parts_mut(
+                        outputs[0].data_ptr_mut::<MaybeUninit<u8>>(),
+                        bytes,
+                    ),
                 )
             };
             permute_bytes(src, dst, &in_shape, &perm, esize)?;
             return Ok(());
         }
 
-        // Slow path: a strided or non-host input, or an output that aliases the
-        // input or is not dense. Materialize both ends as the old kernel did.
+        // Strided or aliased input: materialize one dense source snapshot.
         let din = to_dense_bytes(&inputs[0])?;
-        let mut out = vec![0u8; total * esize];
+        if outputs[0].is_contiguous() {
+            // SAFETY: `din` is a fresh owned buffer disjoint from the validated,
+            // contiguous, host-accessible output of `bytes <= isize::MAX`.
+            let dst = unsafe {
+                std::slice::from_raw_parts_mut(outputs[0].data_ptr_mut::<MaybeUninit<u8>>(), bytes)
+            };
+            permute_bytes(&din, dst, &in_shape, &perm, esize)?;
+            return Ok(());
+        }
+
+        let mut out = Vec::<MaybeUninit<u8>>::new();
+        out.try_reserve_exact(bytes).map_err(|_| {
+            EpError::KernelFailed(format!(
+                "Transpose: failed to allocate {bytes} bytes for strided output shape {out_shape:?}"
+            ))
+        })?;
+        out.resize_with(bytes, MaybeUninit::uninit);
         permute_bytes(&din, &mut out, &in_shape, &perm, esize)?;
-        write_dense_bytes(&mut outputs[0], &out)
+        // SAFETY: `permute_bytes` initializes every byte of `out`.
+        let init = unsafe { std::slice::from_raw_parts(out.as_ptr().cast::<u8>(), bytes) };
+        write_dense_bytes(&mut outputs[0], init)
     }
 
     fn supports_strided_input(&self, _input_idx: usize) -> bool {
@@ -374,33 +414,20 @@ fn permute_packed(
     Ok(())
 }
 
-/// Whether `output` is a dense host tensor of `bytes` bytes that does not
-/// overlap `input`.
-///
-/// Writing through a raw slice into a tensor that aliases the input would
-/// corrupt elements the permutation has not read yet, and `copy_from_slice` on
-/// overlapping regions is undefined behaviour outright. The check is a handful
-/// of pointer comparisons, so the disjoint case — every graph-allocated output —
-/// keeps the direct-write speed.
-fn dense_disjoint_output(input: &TensorView, output: &mut TensorMut, bytes: usize) -> bool {
-    if !output.is_contiguous()
-        || !output.device.is_host_accessible()
-        || output.dtype != input.dtype
-        || output.numel() * output.dtype.byte_size() != bytes
-    {
-        return false;
+#[inline]
+fn copy_to_uninit(dst: &mut [MaybeUninit<u8>], src: &[u8]) {
+    assert_eq!(dst.len(), src.len());
+    // SAFETY: `dst` and `src` are valid non-overlapping Rust slices of equal
+    // byte length; `MaybeUninit<u8>` has identical layout to `u8`.
+    unsafe {
+        std::ptr::copy_nonoverlapping(src.as_ptr(), dst.as_mut_ptr().cast::<u8>(), src.len());
     }
-    let out_start = output.data_ptr_mut::<u8>() as usize;
-    let in_start = input.data_ptr::<u8>() as usize;
-    let out_end = out_start.saturating_add(bytes);
-    let in_end = in_start.saturating_add(bytes);
-    out_start >= in_end || in_start >= out_end
 }
 
 /// Permute `src` into `dst`, both dense row-major, choosing the cheapest path.
 fn permute_bytes(
     src: &[u8],
-    dst: &mut [u8],
+    dst: &mut [MaybeUninit<u8>],
     in_shape: &[usize],
     perm: &[usize],
     esize: usize,
@@ -411,7 +438,7 @@ fn permute_bytes(
 
     // Paths 1 and 2: nothing interleaves, so the tensors are byte-identical.
     if rank <= 1 || collapsed.perm.iter().copied().eq(0..rank) {
-        dst.copy_from_slice(src);
+        copy_to_uninit(dst, src);
         return Ok(());
     }
 
@@ -468,7 +495,7 @@ fn permute_bytes(
 /// permutation fixed have already been folded into `block`.
 fn block_move(
     src: &[u8],
-    dst: &mut [u8],
+    dst: &mut [MaybeUninit<u8>],
     shape: &[usize],
     perm: &[usize],
     block: usize,
@@ -484,7 +511,7 @@ fn block_move(
     // parallel split below hand each task an arbitrary block range.
     let src_block_strides: Vec<usize> = perm.iter().map(|&p| in_strides[p] as usize).collect();
 
-    let body = |dst_chunk: &mut [u8], first_block: usize| {
+    let body = |dst_chunk: &mut [MaybeUninit<u8>], first_block: usize| {
         let mut idx = unflatten(first_block, &out_shape);
         let mut written = 0usize;
         loop {
@@ -494,7 +521,7 @@ fn block_move(
                 .map(|(&i, &s)| i * s)
                 .sum();
             let src_at = src_block * block;
-            dst_chunk[written..written + block].copy_from_slice(&src[src_at..src_at + block]);
+            copy_to_uninit(&mut dst_chunk[written..written + block], &src[src_at..src_at + block]);
             written += block;
             if written == dst_chunk.len() || !next_index(&out_shape, &mut idx) {
                 break;
@@ -515,10 +542,10 @@ fn block_move(
 
 /// Cache-blocked 2-D transpose of a `rows x cols` matrix of `esize`-byte
 /// elements, split across workers by destination row bands.
-fn blocked_2d(src: &[u8], dst: &mut [u8], rows: usize, cols: usize, esize: usize) {
+fn blocked_2d(src: &[u8], dst: &mut [MaybeUninit<u8>], rows: usize, cols: usize, esize: usize) {
     // The destination is `cols x rows`, so a band of destination rows is a
-    // contiguous, disjoint range — which is what lets `par_chunks_mut` hand each
-    // worker a `&mut [u8]` without any unsafe pointer splitting.
+    // contiguous, disjoint range — which is what lets `chunk_runs_mut` hand each
+    // worker a `&mut [MaybeUninit<u8>]` without any unsafe pointer splitting.
     let dst_row = rows * esize;
     match parallel_blocks_per_task(cols, dst_row) {
         Some(per_chunk) => {
@@ -536,7 +563,7 @@ fn blocked_2d(src: &[u8], dst: &mut [u8], rows: usize, cols: usize, esize: usize
 /// special case.
 fn blocked_2d_band(
     src: &[u8],
-    dst: &mut [u8],
+    dst: &mut [MaybeUninit<u8>],
     rows: usize,
     cols: usize,
     esize: usize,
@@ -555,8 +582,10 @@ fn blocked_2d_band(
                 let out_run = &mut dst[base..base + rn * esize];
                 for r in 0..rn {
                     let src_at = ((r0 + r) * cols + c) * esize;
-                    out_run[r * esize..(r + 1) * esize]
-                        .copy_from_slice(&src[src_at..src_at + esize]);
+                    copy_to_uninit(
+                        &mut out_run[r * esize..(r + 1) * esize],
+                        &src[src_at..src_at + esize],
+                    );
                 }
             }
             r0 += TILE;
@@ -572,7 +601,7 @@ fn blocked_2d_band(
 /// so the two levels cannot both fan out for the same bytes.
 fn batched_blocked_2d(
     src: &[u8],
-    dst: &mut [u8],
+    dst: &mut [MaybeUninit<u8>],
     batch: usize,
     rows: usize,
     cols: usize,
@@ -607,7 +636,7 @@ fn batched_blocked_2d(
 /// odometer runs over the collapsed rank, and there is no intermediate buffer.
 fn scatter_general(
     src: &[u8],
-    dst: &mut [u8],
+    dst: &mut [MaybeUninit<u8>],
     shape: &[usize],
     perm: &[usize],
     esize: usize,
@@ -620,7 +649,10 @@ fn scatter_general(
     loop {
         let src_elem: usize = idx.iter().zip(&src_strides).map(|(&i, &s)| i * s).sum();
         let src_at = src_elem * esize;
-        dst[written..written + esize].copy_from_slice(&src[src_at..src_at + esize]);
+        copy_to_uninit(
+            &mut dst[written..written + esize],
+            &src[src_at..src_at + esize],
+        );
         written += esize;
         if !next_index(&out_shape, &mut idx) {
             break;
@@ -884,19 +916,18 @@ mod tests {
         let shape = [4usize, 4];
         let strides = [4i64, 1];
         let mut buffer: Vec<f32> = (0..16).map(|i| i as f32).collect();
-        let in_ptr = buffer.as_ptr() as *const std::ffi::c_void;
-        let out_ptr = buffer.as_mut_ptr() as *mut std::ffi::c_void;
+        let base = buffer.as_mut_ptr();
         let cpu = DeviceId::cpu();
-        let view = TensorView::new(DevicePtr(in_ptr), DataType::Float32, &shape, &strides, cpu);
-        let mut out = TensorMut::new(
-            DevicePtrMut(out_ptr),
+        let view = TensorView::new(DevicePtr(base.cast()), DataType::Float32, &shape, &strides, cpu);
+        let out = TensorMut::new(
+            DevicePtrMut(base.cast()),
             DataType::Float32,
             &shape,
             &strides,
             cpu,
         );
         assert!(
-            !dense_disjoint_output(&view, &mut out, 64),
+            view_may_overlap_output(&view, &out),
             "an exactly-aliasing output must be rejected"
         );
         TransposeKernel { perm: None }
@@ -990,5 +1021,80 @@ mod tests {
                 "{shape:?} {perm:?}"
             );
         }
+    }
+
+    #[test]
+    fn transpose_handles_uninitialized_output_empty_large_shape_and_non_host_rejection() {
+        use onnx_runtime_ep_api::{DevicePtr, DevicePtrMut};
+        use onnx_runtime_ir::DeviceId;
+
+        // Uninitialized output buffer exercises every path (2-D blocked, block_move, identity).
+        for (shape, perm) in [
+            (&[2usize, 3][..], &[1usize, 0][..]),
+            (&[2, 2, 3][..], &[1, 0, 2][..]),
+            (&[2, 3][..], &[0, 1][..]),
+        ] {
+            let n = numel(shape);
+            let src: Vec<u8> = (0..n * 4).map(|i| (i * 7 + 3) as u8).collect();
+            let out_shape: Vec<usize> = perm.iter().map(|&p| shape[p]).collect();
+            let out_strides = compute_contiguous_strides(&out_shape).unwrap();
+            let input = raw_f32(shape, &src);
+            let mut raw = vec![MaybeUninit::<u8>::uninit(); src.len()];
+            let out = TensorMut::new(
+                DevicePtrMut(raw.as_mut_ptr().cast()),
+                DataType::Float32,
+                &out_shape,
+                &out_strides,
+                DeviceId::cpu(),
+            );
+            TransposeKernel {
+                perm: Some(perm.to_vec()),
+            }
+            .execute(&[input.view()], &mut [out])
+            .unwrap();
+            let written: Vec<u8> = raw.iter().map(|b| unsafe { b.assume_init() }).collect();
+            assert_eq!(written, reference(&src, shape, perm, 4));
+        }
+
+        // Empty shape with huge non-zero axes must succeed without overflowing.
+        let huge = 1usize << (usize::BITS / 2 + 1);
+        let in_shape = [huge, huge, 0];
+        let out_shape = [0, huge, huge];
+        let empty_in = TensorView::new(
+            DevicePtr(std::ptr::NonNull::<u8>::dangling().as_ptr().cast()),
+            DataType::Float32,
+            &in_shape,
+            &[0, 0, 1],
+            DeviceId::cpu(),
+        );
+        let empty_out = TensorMut::new(
+            DevicePtrMut(std::ptr::NonNull::<u8>::dangling().as_ptr().cast()),
+            DataType::Float32,
+            &out_shape,
+            &[1, 0, 0],
+            DeviceId::cpu(),
+        );
+        TransposeKernel {
+            perm: Some(vec![2, 0, 1]),
+        }
+        .execute(&[empty_in], &mut [empty_out])
+        .unwrap();
+
+        // Non-host input or output must fail before any pointer dereference.
+        let gpu_in = TensorView::new(
+            DevicePtr(std::ptr::NonNull::<u8>::dangling().as_ptr().cast()),
+            DataType::Float32,
+            &[2, 3],
+            &[3, 1],
+            DeviceId::cuda(0),
+        );
+        let mut cpu_out = raw_f32(&[3, 2], &[0u8; 24]);
+        let err = TransposeKernel {
+            perm: Some(vec![1, 0]),
+        }
+        .execute(&[gpu_in], &mut [cpu_out.view_mut()])
+        .unwrap_err()
+        .to_string();
+        assert!(err.contains("non-host"), "{err}");
     }
 }
