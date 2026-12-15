@@ -198,6 +198,23 @@ requests are never evicted. Call `POST /v1/admin/reload` to re-read
 `--models-config` or `--models-dir` live, keeping unchanged models hot while
 draining removed or updated entries.
 
+## Metal desktop responsiveness & GPU scheduling
+
+On macOS / Apple Silicon, Drift Metal protects desktop compositor
+(`WindowServer`) responsiveness across arbitrary model sizes and architectures
+via three controls:
+- `NXRT_DRIFT_METAL_INTER_RUN_YIELD_MS` (default `1.5`; `0` disables): yields a
+  brief uncontended GPU breathing window after heavy forward passes
+  (`>= 20 ms` GPU time, such as prefill chunks or multi-token speculative
+  verify) without adding latency to fast `S=1` decode steps or triggering
+  mid-graph `NoCopy` weight slab eviction in Apple Paravirtual Metal.
+- `NXRT_DRIFT_METAL_TARGET_CB_MS` (default `4.0`; `0` disables adaptive
+  resizing): closed-loop target GPU duration per split command buffer so heavy
+  prefill, MoE verify, Vision, or Diffusion graphs automatically adapt their
+  dispatch slice size across arbitrary model architectures.
+- `NXRT_DRIFT_METAL_MAX_INFLIGHT` (default `0`; `1..=64` enables optional
+  mid-graph sliding-window CB backpressure on bare-metal GPUs).
+
 ## Validation scope
 
 The maintained Native source tests cover independent scalar logits and

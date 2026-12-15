@@ -18,8 +18,10 @@
 #include <span>
 #include <stdexcept>
 #include <string>
+#include <thread>
 #include <unordered_map>
 #include <unordered_set>
+#include <sys/mman.h>
 #include <unistd.h>
 
 #include "ml_drift/metal/environment.h"
@@ -47,6 +49,61 @@ size_t MetalDispatchesPerRange() {
     return count == 1 ? 256 : count;
   }();
   return dispatches;
+}
+
+// Optional mid-graph in-flight command-buffer cap on split Metal graphs.
+// Defaults to 0 (no mid-graph waitUntilCompleted) because mid-graph drains on
+// Apple Paravirtual Metal evict/re-pin large 4 GiB NoCopy weight slabs. Bare-
+// metal callers may set NXRT_DRIFT_METAL_MAX_INFLIGHT=1..=64 explicitly.
+size_t MetalMaxInflight() {
+  static const size_t limit = []() -> size_t {
+    const char *value = std::getenv("NXRT_DRIFT_METAL_MAX_INFLIGHT");
+    if (!value) return 0;
+    char *end = nullptr;
+    const auto count = std::strtoul(value, &end, 10);
+    if (value == end || *end || count > 64)
+      throw std::invalid_argument(
+          "NXRT_DRIFT_METAL_MAX_INFLIGHT requires 0 (unlimited) or 1..=64");
+    return static_cast<size_t>(count);
+  }();
+  return limit;
+}
+
+// Target GPU duration (ms) per split command buffer for the closed-loop
+// adaptive range-size controller. Default 4.0 ms keeps per-CB duration bounded
+// across arbitrary model architectures. Set NXRT_DRIFT_METAL_TARGET_CB_MS=0 to
+// disable adaptive resizing.
+double MetalTargetCbMs() {
+  static const double target_ms = []() -> double {
+    const char *value = std::getenv("NXRT_DRIFT_METAL_TARGET_CB_MS");
+    if (!value) return 4.0;
+    char *end = nullptr;
+    const double parsed = std::strtod(value, &end);
+    if (value == end || *end || !(parsed == 0.0 || (parsed >= 0.5 && parsed <= 100.0)))
+      throw std::invalid_argument(
+          "NXRT_DRIFT_METAL_TARGET_CB_MS requires 0 (disabled) or a value in 0.5..=100.0");
+    return parsed;
+  }();
+  return target_ms;
+}
+
+// Brief compositor breathing yield (ms) applied AFTER a heavy Metal forward
+// pass (>= 20 ms GPU time, e.g., prefill chunks or multi-token verify steps)
+// completes. Zero overhead on fast S=1 decode (< 20 ms) and zero mid-graph
+// NoCopy slab residency thrashing, while giving macOS WindowServer a guaranteed
+// uncontended GPU window between heavy bursts. Default 1.5 ms; set 0 to disable.
+double MetalInterRunYieldMs() {
+  static const double yield_ms = []() -> double {
+    const char *value = std::getenv("NXRT_DRIFT_METAL_INTER_RUN_YIELD_MS");
+    if (!value) return 1.5;
+    char *end = nullptr;
+    const double parsed = std::strtod(value, &end);
+    if (value == end || *end || parsed < 0.0 || parsed > 50.0)
+      throw std::invalid_argument(
+          "NXRT_DRIFT_METAL_INTER_RUN_YIELD_MS requires 0..=50.0");
+    return parsed;
+  }();
+  return yield_ms;
 }
 
 constexpr const char *kSharedCopySource = R"(
@@ -120,6 +177,11 @@ kernel void nxrt_copy_drift_tensors(constant CopyEntry *copies [[buffer(0)]],
 struct MetalDevice {
   id<MTLDevice> device = MTLCreateSystemDefaultDevice();
   id<MTLCommandQueue> queue = [device newCommandQueue];
+  // Steady-clock nanosecond timestamp before which the next GPU submission
+  // should briefly wait after a heavy forward (>= 20 ms GPU time), giving
+  // macOS WindowServer an uncontended compositing window without holding
+  // per-graph binding locks or delaying output readback.
+  std::atomic<int64_t> next_submit_after_ns{0};
   std::mutex shared_copy_mutex;
   id<MTLComputePipelineState> shared_copy = nil;
   std::once_flag batch_copy_once;
@@ -669,6 +731,10 @@ std::optional<ImportedInput> ImportFlatInput(
       }
     }
     const auto *start = static_cast<const uint8_t *>(mapping.base) + win_start;
+    // Hint the OS asynchronously to fault mapped weight pages before the GPU
+    // command buffer touches this NoCopy slab, reducing cold first-request
+    // page-wiring stalls across GGUF/ONNX/safetensors architectures.
+    (void)madvise(const_cast<uint8_t *>(start), win_len, MADV_WILLNEED);
     id<MTLBuffer> borrowed =
         [device newBufferWithBytesNoCopy:const_cast<uint8_t *>(start)
                                  length:win_len
@@ -1129,6 +1195,20 @@ public:
                  const std::vector<ml_drift::ValueId> &output_ids,
                  const void *const *inputs, void *const *outputs,
                  std::span<const MappedInput> mappings) override {
+    // Honor any pending post-heavy-run compositor cooldown before acquiring
+    // per-graph locks. If CPU/HTTP work between calls already spanned the
+    // cooldown, this costs zero sleep time.
+    const int64_t wait_until_ns =
+        device_->next_submit_after_ns.load(std::memory_order_relaxed);
+    if (wait_until_ns > 0) {
+      const int64_t now_ns = std::chrono::duration_cast<std::chrono::nanoseconds>(
+                                 std::chrono::steady_clock::now().time_since_epoch())
+                                 .count();
+      if (now_ns < wait_until_ns) {
+        std::this_thread::sleep_for(std::chrono::nanoseconds(wait_until_ns - now_ns));
+      }
+      device_->next_submit_after_ns.store(0, std::memory_order_relaxed);
+    }
     @autoreleasepool {
       std::lock_guard<std::mutex> binding_lock(*binding_mutex_);
       if (!bindings_valid_)
@@ -1470,14 +1550,19 @@ public:
       const auto ports_bound = trace ? Clock::now() : Clock::time_point{};
       const size_t dispatch_count = inference_.DispatchCount();
       const size_t configured_range = MetalDispatchesPerRange();
+      const size_t max_inflight = MetalMaxInflight();
+      const double target_cb_ms = MetalTargetCbMs();
       // Start execution while later ranges are still being encoded on large
-      // graphs (both serial and concurrent encoders). Keep small graphs on the
-      // shared command queue.
-      constexpr size_t kDefaultSplitRange = 32;
+      // graphs (both serial and concurrent encoders), and also split smaller
+      // heavy graphs (e.g. ViT / Diffusion) that previously exceeded the CB
+      // time budget.
       constexpr size_t kMinSplitGraphDispatches = 128;
-      const bool auto_split = dispatch_count >= kMinSplitGraphDispatches;
+      constexpr size_t kMinPromotedSplitDispatches = 16;
+      const bool auto_split =
+          dispatch_count >= kMinSplitGraphDispatches ||
+          (promoted_to_split_ && dispatch_count >= kMinPromotedSplitDispatches);
       const size_t requested_range =
-          configured_range ? configured_range : (auto_split ? kDefaultSplitRange : 0);
+          configured_range ? configured_range : (auto_split ? adaptive_range_size_ : 0);
       const bool split_transfer_trace =
           trace && std::getenv("NXRT_DRIFT_METAL_TRANSFER_TIMING") != nullptr;
       const bool split_graph = requested_range && dispatch_count > requested_range;
@@ -1524,6 +1609,7 @@ public:
       // Opening an encoder per operator adds submission work even inside one
       // command buffer.
       std::vector<id<MTLCommandBuffer>> ranges;
+      std::deque<id<MTLCommandBuffer>> inflight;
       struct PendingRangeWait {
         id<MTLCommandBuffer> last = nil;
         ~PendingRangeWait() {
@@ -1537,6 +1623,16 @@ public:
         if (split_graph) {
           [commands commit];
           pending.last = commands;
+          if (max_inflight > 0) {
+            inflight.push_back(commands);
+            if (inflight.size() >= max_inflight) {
+              // Sliding-window backpressure: cap simultaneously queued compute
+              // CBs so the OS compositor (WindowServer) can interleave frames
+              // between compute slices without starving on a 30-95 CB burst.
+              [inflight.front() waitUntilCompleted];
+              inflight.pop_front();
+            }
+          }
         }
         commands = [queue commandBuffer];
         if (!commands)
@@ -1598,25 +1694,87 @@ public:
       check_completed(commands);
       for (auto range : ranges) check_completed(range);
       const size_t submissions = ranges.size() + 1;
-      double gpu_ms = trace
-                          ? (commands.GPUEndTime - commands.GPUStartTime) * 1000.0
-                          : 0;
-      if (trace && !ranges.empty()) {
+      const double inter_run_yield_ms = MetalInterRunYieldMs();
+      const bool need_gpu_timing =
+          trace || (target_cb_ms > 0.0 && configured_range == 0) || inter_run_yield_ms > 0.0;
+      double gpu_ms =
+          need_gpu_timing
+              ? (commands.GPUEndTime - commands.GPUStartTime) * 1000.0
+              : 0.0;
+      double max_range_gpu_ms = gpu_ms;
+      if (!ranges.empty() && need_gpu_timing) {
         ranges.push_back(commands);
-        gpu_ms = 0;
+        gpu_ms = 0.0;
+        max_range_gpu_ms = 0.0;
         for (size_t i = 0; i < ranges.size(); ++i) {
           auto buffer = ranges[i];
           const double elapsed = (buffer.GPUEndTime - buffer.GPUStartTime) * 1000.0;
           gpu_ms += elapsed;
-          if (split_transfer_trace && (i == 0 || i + 1 == ranges.size())) {
-            std::fprintf(stderr, "drift-metal-transfer phase=%s gpu_ms=%.3f\n",
-                         i == 0 ? "input" : "output", elapsed);
-          } else {
-            const size_t start = (i - size_t(split_transfer_trace)) * range_size;
-            std::fprintf(stderr, "drift-metal-range start=%zu end=%zu gpu_ms=%.3f\n",
-                         start, std::min(start + range_size, dispatch_count), elapsed);
+          const bool is_transfer =
+              split_transfer_trace && (i == 0 || i + 1 == ranges.size());
+          if (!is_transfer && elapsed > max_range_gpu_ms) {
+            max_range_gpu_ms = elapsed;
+          }
+          if (trace) {
+            if (is_transfer) {
+              std::fprintf(stderr, "drift-metal-transfer phase=%s gpu_ms=%.3f\n",
+                           i == 0 ? "input" : "output", elapsed);
+            } else {
+              const size_t start = (i - size_t(split_transfer_trace)) * range_size;
+              std::fprintf(stderr, "drift-metal-range start=%zu end=%zu gpu_ms=%.3f\n",
+                           start, std::min(start + range_size, dispatch_count), elapsed);
+            }
           }
         }
+      }
+      // Closed-loop adaptive command-buffer time-slicing: skip the very first
+      // run (which may include one-time cold page wiring) and clamp shrinkage
+      // against the controller's own `[kMinAdaptiveRange, kMaxAdaptiveRange]`
+      // window so queue-capacity floors on huge graphs never invert clamp bounds.
+      ++completed_runs_;
+      if (completed_runs_ > 1 && target_cb_ms > 0.0 && configured_range == 0 &&
+          max_range_gpu_ms > 0.01) {
+        constexpr size_t kMinAdaptiveRange = 8;
+        constexpr size_t kMaxAdaptiveRange = 128;
+        const size_t current_target =
+            std::clamp(adaptive_range_size_, kMinAdaptiveRange, kMaxAdaptiveRange);
+        if (!split_graph && dispatch_count >= kMinPromotedSplitDispatches &&
+            max_range_gpu_ms > target_cb_ms * 1.5) {
+          promoted_to_split_ = true;
+          const size_t scaled = static_cast<size_t>(
+              static_cast<double>(dispatch_count) * (target_cb_ms / max_range_gpu_ms));
+          const size_t upper = std::max(
+              kMinAdaptiveRange, std::min(kMaxAdaptiveRange, dispatch_count / 2));
+          adaptive_range_size_ = std::clamp(scaled, kMinAdaptiveRange, upper);
+        } else if (split_graph && range_size <= kMaxAdaptiveRange) {
+          if (max_range_gpu_ms > target_cb_ms * 1.25) {
+            const size_t scaled = static_cast<size_t>(
+                static_cast<double>(current_target) * (target_cb_ms / max_range_gpu_ms));
+            const size_t floor_step =
+                std::clamp(current_target / 2, kMinAdaptiveRange, kMaxAdaptiveRange);
+            adaptive_range_size_ = std::clamp(scaled, floor_step, kMaxAdaptiveRange);
+          } else if (max_range_gpu_ms < target_cb_ms * 0.45 &&
+                     current_target < kMaxAdaptiveRange) {
+            const size_t step = std::max<size_t>(4, current_target / 4);
+            adaptive_range_size_ = std::min(kMaxAdaptiveRange, current_target + step);
+          }
+        }
+        if (trace && max_range_gpu_ms > 16.0) {
+          std::fprintf(stderr,
+                       "drift-metal-slow-cb max_gpu_ms=%.3f range_size=%zu next_range_size=%zu\n",
+                       max_range_gpu_ms, range_size, adaptive_range_size_);
+        }
+      }
+      // Schedule a brief compositor cooldown for the *next* GPU submission after
+      // a heavy forward pass (>= 20 ms GPU time) without holding binding locks
+      // or delaying output readback for the completed pass.
+      if (inter_run_yield_ms > 0.0 && gpu_ms >= 20.0) {
+        const int64_t deadline_ns =
+            std::chrono::duration_cast<std::chrono::nanoseconds>(
+                std::chrono::steady_clock::now().time_since_epoch())
+                .count() +
+            static_cast<int64_t>(inter_run_yield_ms * 1e6);
+        device_->next_submit_after_ns.store(deadline_ns, std::memory_order_relaxed);
       }
       for (auto &binding : borrowed_ports) {
         Check("Restore ML Drift Metal port after borrowed run", binding.Restore(/*completed=*/true));
@@ -2124,6 +2282,9 @@ private:
   ml_drift::metal::InferenceContext inference_;
   bool bindings_valid_ = true;
   std::shared_ptr<std::mutex> binding_mutex_ = std::make_shared<std::mutex>();
+  size_t adaptive_range_size_ = 32;
+  bool promoted_to_split_ = false;
+  uint64_t completed_runs_ = 0;
   size_t timing_graph_nodes_ = 0;
   std::string timing_first_op_, timing_last_op_;
   std::vector<std::shared_ptr<MetalSharedTensor>> input_staging_;
