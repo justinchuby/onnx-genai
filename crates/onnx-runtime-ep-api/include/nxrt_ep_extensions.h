@@ -36,7 +36,8 @@ extern "C" {
 #define NXRT_EP_EXT_CAP_OFFLOAD_TELEMETRY_V1 (1ULL << 8)
 #define NXRT_EP_EXT_CAP_DEVICE_ARGMAX_V1 (1ULL << 9)
 #define NXRT_EP_EXT_CAP_DEVICE_GRAPH_V1 (1ULL << 10)
-#define NXRT_EP_EXT_CAP_KNOWN_MASK ((1ULL << 11) - 1ULL)
+#define NXRT_EP_EXT_CAP_CREATE_CONFIGURED_FACTORY_V1 (1ULL << 11)
+#define NXRT_EP_EXT_CAP_KNOWN_MASK ((1ULL << 12) - 1ULL)
 
 struct OrtApiBase;
 struct OrtEpFactory;
@@ -136,6 +137,14 @@ typedef struct NxrtEpExtensionsV1 {
 
   /* CAP_DEVICE_GRAPH_V1: owned whole-step device graph capture/replay table. */
   int32_t (*query_device_graph_api)(NxrtDeviceGraphApiV1 *out);
+
+  /* CAP_CREATE_CONFIGURED_FACTORY_V1: atomic per-factory constructor with
+   * optional GovernedDeviceV1 (NULL for standard) and immutable key/value pairs. */
+  struct OrtStatus *(*create_configured_factory)(
+      const void *governed_device_v1, const char *registration_name,
+      const struct OrtApiBase *api_base, const char *const *keys,
+      const char *const *values, size_t count,
+      struct OrtEpFactory **out_factory);
 } NxrtEpExtensionsV1;
 
 /* Populate *out and return 0 on success, or non-zero with a NUL-terminated

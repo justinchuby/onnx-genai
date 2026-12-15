@@ -182,7 +182,62 @@ impl PluginRuntime {
         let mut factories: [*mut ort::OrtEpFactory; 1] = [ptr::null_mut()];
         let mut num_factories = 0usize;
         let name_ptr = registration_name.map_or(ptr::null(), CStr::as_ptr);
-        let action = if let Some(memory) = &library.governed_device {
+        let action = if let Some(create_configured) = lib.extensions().create_configured_factory {
+            let error = |reason| EpError::EpLoadFailed {
+                path: library_path.to_path_buf(),
+                reason,
+            };
+            if library.governed_device.is_some() {
+                if library.execution == super::PluginExecution::Host {
+                    return Err(error(
+                        "governed factory requires the trusted Native Device profile; select that profile".into(),
+                    ));
+                }
+                if release_factory.is_none() {
+                    return Err(error("Native governed factories require ReleaseEpFactory; use a plugin that can tear down its factory and leases".into()));
+                }
+            }
+            let entries = &library.session_options.pre_factory;
+            let (keys, values): (Vec<_>, Vec<_>) = entries
+                .iter()
+                .map(|(key, value)| (key.as_ptr(), value.as_ptr()))
+                .unzip();
+            let governed_abi = library
+                .governed_device
+                .as_ref()
+                .map(super::GovernedDeviceMemory::abi);
+            let governed_ptr = governed_abi.as_ref().map_or(ptr::null(), ptr::from_ref);
+            let _pin = if library.governed_device.is_some() {
+                Some(lib.retain_for_callback()?)
+            } else {
+                None
+            };
+            // SAFETY: `governed_ptr` (if non-null), `keys`, `values`, and `factories[0]`
+            // remain valid for the duration of this synchronous FFI call.
+            let status = unsafe {
+                create_configured(
+                    governed_ptr,
+                    name_ptr,
+                    ort_api_base(),
+                    keys.as_ptr(),
+                    values.as_ptr(),
+                    keys.len(),
+                    &mut factories[0],
+                )
+            };
+            if let Err(error) =
+                check_status(library_path, "nxrt_ep_create_configured_factory_v1", status)
+            {
+                if let Some(release) = release_factory
+                    && !factories[0].is_null()
+                {
+                    release_status(unsafe { release(factories[0]) });
+                }
+                return Err(error);
+            }
+            num_factories = usize::from(!factories[0].is_null());
+            "nxrt_ep_create_configured_factory_v1"
+        } else if let Some(memory) = &library.governed_device {
             let error = |reason| EpError::EpLoadFailed {
                 path: library_path.to_path_buf(),
                 reason,
