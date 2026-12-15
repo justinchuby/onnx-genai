@@ -209,8 +209,6 @@ jobs:
           publish_crate onnx-genai-toktrie-hf-tokenizers
           publish_crate onnx-genai-llguidance
           publish_crate onnx-genai-model-io
-          publish_crate onnx-runtime-ep-nxrt-abi
-          publish_crate onnx-runtime-ep-nxrt-export
           publish_crate onnx-runtime-paged-attention-conformance
           publish_crate onnx-runtime-ep-cuda
           publish_crate onnx-runtime-session

@@ -102,9 +102,7 @@ flowchart TB
 | `onnx-runtime-ep-api` | 原生 execution-provider 与 kernel 契约 |
 | `onnx-runtime-ep-cpu` | CPU EP 与 kernel |
 | `onnx-runtime-ep-cuda` | CUDA EP、kernel、graph capture 与设备执行 |
-| `onnx-runtime-ep-plugin` | 对 ORT 风格 plugin EP 的导出/桥接支持 |
-| `onnx-runtime-ep-nxrt-abi` | 原生 nxrt 动态 EP ABI 定义 |
-| `onnx-runtime-ep-nxrt-host` | 原生 EP ABI 的 host 侧 |
+| `onnx-runtime-ep-plugin` | 对 ORT 风格 plugin EP 的导出/桥接支持（叠加版本化 `nxrt_ep_query_extensions_v1` 扩展） |
 
 ### 基础设施与互操作
 

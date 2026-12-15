@@ -38,18 +38,18 @@ def metadata(packages: list[dict]):
 
 
 class PublishOrderTests(unittest.TestCase):
-    def test_export_requires_published_nxrt_abi_before_it(self):
-        abi = "onnx-runtime-ep-nxrt-abi"
-        export = "onnx-runtime-ep-nxrt-export"
+    def test_dependent_ep_requires_published_ep_api_before_it(self):
+        abi = "onnx-runtime-ep-api"
+        provider = "onnx-runtime-ep-cpu"
         self.assertNotIn(abi, check_publish_order.EXCLUDED_PUBLISHABLE_PACKAGES)
         graph = metadata([
             package(abi, f"/repo/{abi}/Cargo.toml"),
-            package(export, f"/repo/{export}/Cargo.toml", dependencies=[(abi, None)]),
+            package(provider, f"/repo/{provider}/Cargo.toml", dependencies=[(abi, None)]),
         ])
         self.assertEqual(check_publish_order.validate_publish_order(
-            [abi, export], graph, frozenset()
+            [abi, provider], graph, frozenset()
         ), ([], 1))
-        for order in ([export], [export, abi]):
+        for order in ([provider], [provider, abi]):
             errors, _ = check_publish_order.validate_publish_order(order, graph, frozenset())
             self.assertTrue(errors, order)
 

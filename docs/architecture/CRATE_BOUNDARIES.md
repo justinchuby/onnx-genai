@@ -142,10 +142,6 @@ operator, ABI or platform support. Integration limits above still apply.
 | [`onnx-runtime-ep-cpu-plugin`](../../crates/onnx-runtime-ep-cpu-plugin/Cargo.toml) | CPU execution provider exported as an ORT plugin-EP cdylib |
 | [`onnx-runtime-ep-cuda`](../../crates/onnx-runtime-ep-cuda/Cargo.toml) | CUDA execution provider for the ONNX runtime using dynamically loaded NVIDIA libraries and NVRTC kernels |
 | [`onnx-runtime-ep-cuda-plugin`](../../crates/onnx-runtime-ep-cuda-plugin/Cargo.toml) | CUDA execution provider exported as an ORT plugin-EP cdylib |
-| [`onnx-runtime-ep-nxrt-abi`](../../crates/onnx-runtime-ep-nxrt-abi/Cargo.toml) | Stable versioned C ABI for native nxrt execution-provider plugins (§524) |
-| [`onnx-runtime-ep-nxrt-export`](../../crates/onnx-runtime-ep-nxrt-export/Cargo.toml) | Rust provider exporter for the native nxrt wire ABI |
-| [`onnx-runtime-ep-nxrt-host`](../../crates/onnx-runtime-ep-nxrt-host/Cargo.toml) | Dynamic loader and Rust-trait adapter for nxrt execution-provider plugins |
-| [`onnx-runtime-ep-nxrt-testplugin`](../../crates/onnx-runtime-ep-nxrt-testplugin/Cargo.toml) | Test-fixture nxrt plugin cdylib for integration testing (Pris owns) |
 | [`onnx-runtime-ep-plugin`](../../crates/onnx-runtime-ep-plugin/Cargo.toml) | Outbound adapter: projects any nxrt ExecutionProvider through the ORT plugin-EP C ABI so upstream ORT can load it as a real EP |
 | [`onnx-runtime-ep-shared-mock-plugin`](../../crates/onnx-runtime-ep-shared-mock-plugin/Cargo.toml) | Test-only CPU-backed shared-EP plugin cdylib used for real-ORT conformance of the shared-EP ownership path |
 | [`onnx-runtime-hostmon`](../../crates/onnx-runtime-hostmon/Cargo.toml) | Foreign-CPU contention on a process's confined core set, for trustworthy benchmarks |
