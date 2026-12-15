@@ -29,6 +29,7 @@ dispatch_probe = ["onnx-runtime-ep-plugin/dispatch_probe"]
 einsum_concurrency_probe = ["onnx-runtime-ep-cpu/einsum_concurrency_probe"]
 
 [dependencies]
+onnx-runtime-ep-api = { workspace = true }
 onnx-runtime-session = { workspace = true }
 onnx-runtime-ep-cpu = { workspace = true }
 onnx-runtime-ep-plugin = { path = "../onnx-runtime-ep-plugin", version = "=0.1.0-dev.6" }
@@ -41,7 +42,6 @@ libloading = { workspace = true }
 onnx-runtime-ort-sys = { workspace = true }
 onnx-runtime-ep-plugin = { path = "../onnx-runtime-ep-plugin", version = "=0.1.0-dev.6", features = ["testutil"] }
 onnx-runtime-ep-cpu = { workspace = true }
-onnx-runtime-ep-api = { workspace = true }
 onnx-runtime-ir = { workspace = true }
 onnx-std = { workspace = true }
 serde_yaml = { workspace = true }

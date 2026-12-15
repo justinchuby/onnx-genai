@@ -913,6 +913,18 @@ fn l1_required_symbols_resolve() {
             panic!("nxrt_ep_persistent_decode_pool_built not exported from cdylib: {e}")
         });
 
+    let query_ext: libloading::Symbol<
+        '_,
+        onnx_runtime_ep_api::abi::extensions::QueryEpExtensionsV1,
+    > = unsafe { lib.get(b"nxrt_ep_query_extensions_v1") }
+        .expect("nxrt_ep_query_extensions_v1 not exported from cdylib");
+    let mut table = onnx_runtime_ep_api::abi::extensions::NxrtEpExtensionsV1::default();
+    let status = unsafe { query_ext(&mut table, std::ptr::null_mut(), 0) };
+    assert_eq!(status, 0, "nxrt_ep_query_extensions_v1 failed: {status}");
+    assert_eq!(table.capabilities, 0);
+    onnx_runtime_ep_api::abi::extensions::validate_extensions_table(&path, &table)
+        .expect("exported CPU plugin extension table must validate");
+
     eprintln!("✓ l1_required_symbols_resolve: CreateEpFactories ✓  ReleaseEpFactory ✓");
 }
 
@@ -999,6 +1011,7 @@ fn l1_no_symbol_leakage() {
                 && *name != "nxrt_ep_einsum_route_count"
                 && *name != "nxrt_ep_build_features"
                 && *name != "nxrt_ep_persistent_decode_pool_built"
+                && *name != "nxrt_ep_query_extensions_v1"
                 // The dispatch probe is a research build. Its five exports
                 // exist only under the `dispatch_probe` feature, which no
                 // shipped build sets, so in a production cdylib these are
