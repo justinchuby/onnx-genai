@@ -10,7 +10,7 @@ tags:
 status: maintained
 lang: zh-CN
 created: 2026-08-17
-updated: 2026-08-19
+updated: 2026-12-15
 ---
 
 # Inference Request Lifecycle
@@ -139,7 +139,13 @@ prefill 处理 prompt,产生第一个 next-token logits,同时构建持久化的
 Speculative decoding 会插入一个 proposer 与一个 target 验证步骤。被拒绝的 token
 需要回退状态;被接受的运行则一次推进多个 token。
 
-## 7. 完成与保留
+## 7. 完成、事务裁决与保留
+
+每一轮生成都遵循统一的事务生命周期契约：外层 ORT/Native 解码与 prefill 路径由
+`resolve_turn` / `resolve_turn_without_publication` 裁决，workflow 解释器与显式 Native
+streaming 路径则分别按事务和提交片直接执行同等提交/中止语义。这确保提交前的取消或
+执行失败尽量恢复到准入基线，而提交后的投递错误不会倒灌回滚已提交的 KV 状态；详见
+[[architecture/Turn Transaction Lifecycle]]。
 
 finish reason 可能是 EOS、stop sequence、长度/上下文限制、取消或错误。完成之后,
 状态可能被:
