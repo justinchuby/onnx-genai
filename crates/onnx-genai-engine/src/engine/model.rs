@@ -826,6 +826,35 @@ impl Engine {
                         crate::SpeculativeSidecarKind::Dflash2,
                         SpeculativeMode::DFlash2 { draft_max },
                     ) if *draft_max > 0 && trunk_supports_dflash2 => {}
+                    (
+                        crate::SpeculativeSidecarKind::Eagle3,
+                        SpeculativeMode::GgufEagle3 { draft_max },
+                    ) if *draft_max > 0 && trunk_supports_dflash2 => {}
+                    (crate::SpeculativeSidecarKind::Mtp, SpeculativeMode::Dmtp { draft_max })
+                        if *draft_max >= 2 && trunk_supports_mtp && trunk_supports_dflash2 =>
+                    {
+                        let pool = self
+                            .proposer_pool
+                            .lock()
+                            .map_err(|_| anyhow::anyhow!("proposer pool lock poisoned"))?;
+                        anyhow::ensure!(
+                            pool.dflash2().is_some(),
+                            "cannot activate DMTP while attaching MTP: DFlash2 sidecar is not loaded"
+                        );
+                    }
+                    (
+                        crate::SpeculativeSidecarKind::Dflash2,
+                        SpeculativeMode::Dmtp { draft_max },
+                    ) if *draft_max >= 2 && trunk_supports_mtp && trunk_supports_dflash2 => {
+                        let pool = self
+                            .proposer_pool
+                            .lock()
+                            .map_err(|_| anyhow::anyhow!("proposer pool lock poisoned"))?;
+                        anyhow::ensure!(
+                            pool.mtp().is_some(),
+                            "cannot activate DMTP while attaching DFlash2: MTP sidecar is not loaded"
+                        );
+                    }
                     _ => {
                         let pool = self
                             .proposer_pool
@@ -893,7 +922,31 @@ impl Engine {
                     }
                 }
                 crate::SpeculativeSidecarKind::Eagle3 => {
-                    anyhow::bail!("EAGLE-3 GGUF sidecar loader lands in Phase 5");
+                    if !trunk_supports_dflash2 {
+                        anyhow::bail!(
+                            "cannot attach GGUF EAGLE-3 sidecar: loaded trunk does not export hidden_tap_features and verify trajectories"
+                        );
+                    }
+                    let runner =
+                        crate::native_speculative::eagle3::GgufEagle3Runner::load_from_gguf(
+                            path,
+                            &ctx.trunk_gguf_sources,
+                            &ctx.trunk_tap_layers,
+                            ctx.device.clone(),
+                            ctx.context_limit,
+                            ctx.kv_storage,
+                            &ctx.gguf_import,
+                            &ctx.onnx_load_limits,
+                            &self.governor,
+                        )?;
+                    let mut pool = self
+                        .proposer_pool
+                        .lock()
+                        .map_err(|_| anyhow::anyhow!("proposer pool lock poisoned"))?;
+                    pool.install_eagle3(runner);
+                    if let Some(mode) = activate {
+                        self.speculative_mode = mode;
+                    }
                 }
             }
             Ok(self.speculative_pool_status())

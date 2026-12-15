@@ -643,10 +643,29 @@ impl DFlash2Runner {
         base_pos: usize,
         k: usize,
     ) -> anyhow::Result<Vec<TokenId>> {
+        self.draft_with_seed(anchor, None, base_pos, k)
+    }
+
+    /// Cooperative DMTP draft: when `seeded_first_token` (`Some(d_1)`) is
+    /// provided by Qwen4 Native MTP, fills slot 1 of the noise block with `d_1`
+    /// (`[anchor, d_1, MASK, ...]`) so causal DFlash2 attention and the greedy
+    /// bilinear selector condition positions `2..=k` on MTP's exact first token.
+    pub(crate) fn draft_with_seed(
+        &mut self,
+        anchor: TokenId,
+        seeded_first_token: Option<TokenId>,
+        base_pos: usize,
+        k: usize,
+    ) -> anyhow::Result<Vec<TokenId>> {
         let max_k = self.metadata.block_size.saturating_sub(1);
         let n_draft = k.min(max_k);
         if n_draft == 0 {
             return Ok(Vec::new());
+        }
+        if let Some(d1) = seeded_first_token
+            && n_draft == 1
+        {
+            return Ok(vec![d1]);
         }
         anyhow::ensure!(
             self.ctx_len == base_pos,
@@ -667,6 +686,10 @@ impl DFlash2Runner {
             base_pos.max(1).next_power_of_two().clamp(128.min(swa), swa)
         };
 
+        // Keep DFlash2's noise block strictly in-distribution (`[anchor, MASK, ...]`)
+        // so its dynamic local conv weights see their trained input distribution;
+        // in cooperative DMTP, MTP's `d_1` seeds token #1 and the bilinear
+        // selector's predecessor for positions `2..=k`.
         let mut ids = vec![mask_id; b];
         ids[0] = i64::from(anchor);
         let pos_vec: Vec<i64> = (0..b).map(|i| (base_pos + i) as i64).collect();
@@ -791,9 +814,15 @@ impl DFlash2Runner {
         let mut cond_vec = vec![0.0f32; rank];
         let mut succ_vec = vec![0.0f32; rank];
         let mut drafted = Vec::with_capacity(n_draft);
-        let mut prev_tok = anchor as usize;
+        let (start_idx, mut prev_tok) = match seeded_first_token {
+            Some(d1) => {
+                drafted.push(d1);
+                (1usize, d1 as usize)
+            }
+            None => (0usize, anchor as usize),
+        };
 
-        for pos_idx in 0..n_draft {
+        for pos_idx in start_idx..n_draft {
             self.selector_predecessor
                 .read_row(prev_tok, &mut pred_vec)?;
             let g_row = &gate[pos_idx * rank..(pos_idx + 1) * rank];
