@@ -63,6 +63,19 @@ Invalid or duplicate choices fail admission. This policy is independent of
 `--gguf-kv-storage f16`; both choices can change generated output and must be
 included in correctness and performance comparisons.
 
+## Tiered RAM+SSD prefix KV caching
+
+Native decoders (including hybrid GDN+QSA models such as Qwen4 on Drift Metal)
+support content-addressed two-tier RAM+SSD prefix block caching via
+`--kv-cache-dir` (`ONNX_GENAI_KV_CACHE_DIR`), `--kv-cache-ram-bytes`
+(`ONNX_GENAI_KV_CACHE_RAM_BYTES`, default `2GiB`), `--kv-cache-disk-bytes`
+(`ONNX_GENAI_KV_CACHE_DISK_BYTES`, default `16GiB`), and
+`--kv-cache-block-tokens` (`ONNX_GENAI_KV_CACHE_BLOCK_TOKENS`, default `256`).
+Prompts are chained with SHA-256 across 256-token blocks; fixed-capacity KV
+tensors are active-row trimmed on disk and paired with exact-boundary recurrent
+sidecar files (`_recurrent_sidecars/<sig>/<hash>.nxrec`) written atomically in
+the background so warm prefixes survive requests and server restarts.
+
 ## Realtime audio companion
 
 For a supported realtime audio GGUF and its matching original `mmproj`, supply

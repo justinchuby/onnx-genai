@@ -887,6 +887,22 @@ pub struct EngineConfig {
     /// Float16) is independent of this setting; the cache quantises/
     /// dequantises internally.  Defaults to `KvDType::F32` (no quantisation).
     pub kv_cache_dtype: KvDType,
+    /// Optional tiered RAM+SSD block-chained prefix & recurrent-sidecar cache
+    /// directory. When set (or via `ONNX_GENAI_KV_CACHE_DIR`), Native decoders
+    /// persist SHA-256 chained prefix checkpoints (active-trimmed KV +
+    /// exact-boundary GDN/Conv/PLE sidecars) across requests and restarts.
+    pub kv_cache_dir: Option<PathBuf>,
+    /// Maximum hot RAM bytes for the tiered prefix block cache (`None` reads
+    /// `ONNX_GENAI_KV_CACHE_RAM_BYTES` or defaults to 2 GiB when `kv_cache_dir`
+    /// is enabled).
+    pub kv_cache_ram_bytes: Option<u64>,
+    /// Maximum cold SSD bytes for the tiered prefix block cache (`None` reads
+    /// `ONNX_GENAI_KV_CACHE_DISK_BYTES` or defaults to 16 GiB when
+    /// `kv_cache_dir` is enabled).
+    pub kv_cache_disk_bytes: Option<u64>,
+    /// Token alignment width per chained prefix block (`None` reads
+    /// `ONNX_GENAI_KV_CACHE_BLOCK_TOKENS` or defaults to 256).
+    pub kv_cache_block_tokens: Option<usize>,
     /// Optional distributed KV connector (DESIGN §38). Defaults to
     /// [`KvConnectorBackend::Null`], which preserves in-process-only behavior.
     pub kv_connector: KvConnectorConfig,
@@ -1024,6 +1040,70 @@ impl EngineConfig {
     }
 }
 
+impl EngineConfig {
+    /// Open the configured two-tier RAM+SSD prefix block store, if enabled via
+    /// explicit fields or `ONNX_GENAI_KV_CACHE_DIR` / `ONNX_GENAI_KV_CACHE_RAM_BYTES`.
+    pub fn open_tiered_prefix_store(
+        &self,
+    ) -> anyhow::Result<Option<std::sync::Arc<onnx_genai_kv::TieredPrefixStore>>> {
+        let cache_dir = self.kv_cache_dir.clone().or_else(|| {
+            std::env::var_os("ONNX_GENAI_KV_CACHE_DIR")
+                .filter(|v| !v.is_empty())
+                .map(PathBuf::from)
+        });
+        let parse_env_bytes = |name: &str| -> anyhow::Result<Option<u64>> {
+            match std::env::var(name) {
+                Ok(raw) if !raw.trim().is_empty() => {
+                    let parsed = crate::parse_resource_limit(&raw)
+                        .map_err(|e| anyhow::anyhow!("invalid {name}={raw:?}: {e}"))?;
+                    match parsed {
+                        crate::ResourceLimit::Bytes(b) => Ok(Some(b)),
+                        _ => anyhow::bail!(
+                            "{name}={raw:?} must be an explicit byte size such as 2GiB or 16GiB"
+                        ),
+                    }
+                }
+                _ => Ok(None),
+            }
+        };
+        let ram_bytes = match self.kv_cache_ram_bytes {
+            Some(v) => Some(v),
+            None => parse_env_bytes("ONNX_GENAI_KV_CACHE_RAM_BYTES")?,
+        };
+        let disk_bytes = match self.kv_cache_disk_bytes {
+            Some(v) => Some(v),
+            None => parse_env_bytes("ONNX_GENAI_KV_CACHE_DISK_BYTES")?,
+        };
+        let block_tokens = match self.kv_cache_block_tokens {
+            Some(v) => Some(v),
+            None => match std::env::var("ONNX_GENAI_KV_CACHE_BLOCK_TOKENS") {
+                Ok(raw) if !raw.trim().is_empty() => Some(
+                    raw.trim()
+                        .parse::<usize>()
+                        .map_err(|e| {
+                            anyhow::anyhow!("invalid ONNX_GENAI_KV_CACHE_BLOCK_TOKENS={raw:?}: {e}")
+                        })?
+                        .max(1),
+                ),
+                _ => None,
+            },
+        };
+        if cache_dir.is_none() && ram_bytes.unwrap_or(0) == 0 {
+            return Ok(None);
+        }
+        let defaults = onnx_genai_kv::TieredPrefixConfig::default();
+        let cfg = onnx_genai_kv::TieredPrefixConfig {
+            cache_dir,
+            ram_max_bytes: ram_bytes.unwrap_or(defaults.ram_max_bytes),
+            ssd_max_bytes: disk_bytes.unwrap_or(defaults.ssd_max_bytes),
+            block_tokens: block_tokens.unwrap_or(defaults.block_tokens).max(1),
+            ..defaults
+        };
+        let store = onnx_genai_kv::TieredPrefixStore::open(cfg)?;
+        Ok(Some(std::sync::Arc::new(store)))
+    }
+}
+
 impl Default for EngineConfig {
     fn default() -> Self {
         Self {
@@ -1057,6 +1137,10 @@ impl Default for EngineConfig {
             speculative_pool: SpeculativePoolConfig::default(),
             auto_enable_mtp: true,
             kv_cache_dtype: KvDType::F32,
+            kv_cache_dir: None,
+            kv_cache_ram_bytes: None,
+            kv_cache_disk_bytes: None,
+            kv_cache_block_tokens: None,
             kv_connector: KvConnectorConfig::default(),
             limits: ResourceLimits::default(),
             audio_decode_limits:

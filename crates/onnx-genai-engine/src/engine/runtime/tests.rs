@@ -3238,6 +3238,8 @@ fn interpreted_engine_inner(
         native_default_session: None,
         native_max_sessions: 8,
         native_recurrent_prefix_stats: RecurrentPrefixCacheStats::default(),
+        tiered_prefix_store: None,
+        tiered_prefix_model_hint: Vec::new(),
         draft: None,
         ort_mtp: None,
         #[cfg(feature = "native-backend")]
@@ -3872,6 +3874,8 @@ fn native_backend_batching_capability_reports_single_sequence() -> anyhow::Resul
         native_default_session: None,
         native_max_sessions: 8,
         native_recurrent_prefix_stats: RecurrentPrefixCacheStats::default(),
+        tiered_prefix_store: None,
+        tiered_prefix_model_hint: Vec::new(),
         draft: None,
         ort_mtp: None,
         #[cfg(feature = "native-backend")]

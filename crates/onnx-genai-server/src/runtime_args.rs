@@ -165,6 +165,23 @@ pub struct EngineArgs {
     #[arg(long, value_name = "LIMIT", env = "ONNX_GENAI_DISK_SPILL_LIMIT", value_parser = parse_limit)]
     pub disk_spill_limit: Option<ResourceLimit>,
 
+    /// Directory for two-tier RAM+SSD SHA-256 block-chained prefix & recurrent
+    /// sidecar KV caching (persists warm prefixes across requests and restarts).
+    #[arg(long, value_name = "DIR", env = "ONNX_GENAI_KV_CACHE_DIR")]
+    pub kv_cache_dir: Option<std::path::PathBuf>,
+
+    /// Hot RAM tier byte budget for tiered prefix block caching (e.g. `2GiB`).
+    #[arg(long, value_name = "BYTES", env = "ONNX_GENAI_KV_CACHE_RAM_BYTES", value_parser = parse_limit)]
+    pub kv_cache_ram_bytes: Option<ResourceLimit>,
+
+    /// Cold SSD tier byte budget for tiered prefix block caching (e.g. `16GiB`).
+    #[arg(long, value_name = "BYTES", env = "ONNX_GENAI_KV_CACHE_DISK_BYTES", value_parser = parse_limit)]
+    pub kv_cache_disk_bytes: Option<ResourceLimit>,
+
+    /// Token alignment width per SHA-256 chained prefix block (default: `256`).
+    #[arg(long, value_name = "TOKENS", env = "ONNX_GENAI_KV_CACHE_BLOCK_TOKENS")]
+    pub kv_cache_block_tokens: Option<NonZeroUsize>,
+
     /// Device the native decode backend runs on: `cpu`, `cuda`, `cuda:N`, or
     /// `auto`.
     ///
@@ -403,6 +420,24 @@ impl EngineArgs {
                 draft_max: usize::from(self.spec_draft_max.unwrap_or(4)),
             },
         };
+        config.kv_cache_dir = self.kv_cache_dir.clone();
+        if let Some(limit) = self.kv_cache_ram_bytes {
+            match limit {
+                ResourceLimit::Bytes(b) => config.kv_cache_ram_bytes = Some(b),
+                _ => {
+                    anyhow::bail!("--kv-cache-ram-bytes must be an explicit byte size such as 2GiB")
+                }
+            }
+        }
+        if let Some(limit) = self.kv_cache_disk_bytes {
+            match limit {
+                ResourceLimit::Bytes(b) => config.kv_cache_disk_bytes = Some(b),
+                _ => anyhow::bail!(
+                    "--kv-cache-disk-bytes must be an explicit byte size such as 16GiB"
+                ),
+            }
+        }
+        config.kv_cache_block_tokens = self.kv_cache_block_tokens.map(NonZeroUsize::get);
         Ok(config)
     }
 

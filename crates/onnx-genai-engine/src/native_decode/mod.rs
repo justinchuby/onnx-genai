@@ -45,6 +45,7 @@ mod shared_state_pool;
 #[cfg(test)]
 mod state_binding_tests;
 mod state_bindings;
+mod tiered_prefix;
 mod verify_traces;
 use hidden::NativeConditioningOutputs;
 mod fixed_capacity_import;

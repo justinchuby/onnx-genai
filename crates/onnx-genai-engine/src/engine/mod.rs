@@ -314,8 +314,11 @@ mod tests {
             #[cfg(feature = "native-backend")]
             native_max_sessions: 8,
             #[cfg(feature = "native-backend")]
-            #[cfg(feature = "native-backend")]
             native_recurrent_prefix_stats: RecurrentPrefixCacheStats::default(),
+            #[cfg(feature = "native-backend")]
+            tiered_prefix_store: None,
+            #[cfg(feature = "native-backend")]
+            tiered_prefix_model_hint: Vec::new(),
             draft: None,
             ort_mtp: None,
             #[cfg(feature = "native-backend")]
