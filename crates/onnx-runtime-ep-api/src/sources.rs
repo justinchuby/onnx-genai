@@ -222,6 +222,7 @@ impl SourceView<'_> {
     pub fn backing_bytes(&self) -> &[u8] {
         self.entry.mapping.bytes()
     }
+    #[cfg(feature = "ort-bridge")]
     pub(crate) fn import_backing_len(&self) -> usize {
         self.entry.mapping.import_backing_len()
     }
@@ -267,6 +268,7 @@ impl SourceLease {
     pub fn backing_bytes(&self) -> &[u8] {
         self.mapping.bytes()
     }
+    #[cfg(feature = "ort-bridge")]
     pub(crate) fn import_backing_len(&self) -> usize {
         self.mapping.import_backing_len()
     }

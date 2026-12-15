@@ -18,15 +18,14 @@ updated: 2026-08-19
 # Plugin Execution Providers
 
 > [!summary] 回答的问题
-> execution provider 如何跨越动态库边界,而不至于混淆 Rust trait、ORT 的 plugin ABI 与 nxrt 的原生 ABI?
+> execution provider 如何跨越动态库边界,而不至于混淆进程内 Rust trait 与动态库 C ABI?
 
-本仓库支持三个相关的表面:
+本仓库支持两个相关的表面:
 
 | 表面 | 用途 |
 |---|---|
 | Rust `ExecutionProvider` trait | 进程内的原生 nxrt EP 契约 |
-| ORT plugin-EP C ABI 适配器 | 导出/加载与 ORT plugin 协议兼容的 provider |
-| 原生 nxrt 动态 ABI | 把树外(out-of-tree)EP 直接加载进 nxrt |
+| ORT plugin-EP C ABI + 版本化 `nxrt_ep_query_extensions_v1` 扩展 | 导出/加载树外(out-of-tree)与第一方动态库 EP，同时兼容标准 ORT plugin 协议与 nxrt 原生扩展能力 |
 
 它们应当表达相容的能力,但并不是同一个 ABI。
 
@@ -50,8 +49,9 @@ host 在验证之后,把这个 ABI 包装为安全的 Rust 类型。
 > host 与 plugin 必须导入同一份契约定义。重新声明一份私有副本可能照样编译成功,
 > 而符号名、布局或所有权规则却互相不一致。
 
-原生 host 依赖 `onnx-runtime-ep-nxrt-abi`;测试用的 plugin 是真实的 workspace
-成员,因此常规检查不会意外地把它们漏掉。
+host 与第一方 plugin 共享 `onnx-runtime-ep-api::abi::extensions`（及 C 头文件
+`crates/onnx-runtime-ep-api/include/nxrt_ep_extensions.h`）定义的 `NxrtEpExtensionsV1`
+扩展发现表，叠加在标准 ORT Plugin EP C ABI（`CreateEpFactories` / `ReleaseEpFactory`）之上。
 
 ## ORT plugin 导出
 
@@ -97,11 +97,10 @@ host/版本/平台约束。
 
 ## 正式来源
 
-- [`NXRT_ABI.md`](../../docs/architecture/NXRT_ABI.md)
+- [`EP_PLUGIN_ABI.md`](../../docs/architecture/EP_PLUGIN_ABI.md)
 - [`EP_PLUGIN_EXPORT_ABI_TRUTH.md`](../../docs/ep-plugin/EP_PLUGIN_EXPORT_ABI_TRUTH.md)
 - [`onnx-runtime-ep-plugin`](../../crates/onnx-runtime-ep-plugin/src/lib.rs)
-- [`onnx-runtime-ep-nxrt-abi`](../../crates/onnx-runtime-ep-nxrt-abi/src/lib.rs)
-- [`onnx-runtime-ep-nxrt-host`](../../crates/onnx-runtime-ep-nxrt-host/src/lib.rs)
+- [`onnx-runtime-ep-api::abi::extensions`](../../crates/onnx-runtime-ep-api/src/abi/extensions.rs)
 
 ## 相关笔记
 

@@ -32,6 +32,7 @@
 // which is exactly what `HostGraph` a hundred lines away had always done.
 #![deny(clippy::mem_forget)]
 
+#[cfg(feature = "ort-bridge")]
 pub mod abi;
 pub mod affine_gather;
 pub mod attention_window;
@@ -167,7 +168,7 @@ mod error {
         PluginExecutionFailed {
             path: PathBuf,
             fusion_index: usize,
-            code: onnx_genai_ort_sys::OrtErrorCode,
+            code: u32,
             message: String,
         },
 

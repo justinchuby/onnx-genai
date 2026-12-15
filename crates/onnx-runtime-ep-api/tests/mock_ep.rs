@@ -8,9 +8,10 @@ use onnx_runtime_ep_api::{
     KernelMatch, OpKey, OpRegistry, Result, TensorMut, TensorView,
 };
 use onnx_runtime_ir::{
-    DataType, DeviceId, DeviceType, FrozenGraph, Graph, Node, NodeId, Shape, TensorLayout,
-    static_shape,
+    DataType, DeviceId, DeviceType, Node, NodeId, Shape, TensorLayout, static_shape,
 };
+#[cfg(feature = "ort-bridge")]
+use onnx_runtime_ir::{FrozenGraph, Graph};
 
 /// A trivial kernel that does nothing but report success.
 struct AddKernel;
@@ -318,6 +319,7 @@ fn mock_ep_allocate_deallocate_roundtrip() {
     ep.deallocate(buf).unwrap();
 }
 
+#[cfg(feature = "ort-bridge")]
 fn graph_chain(ops: &[(&str, &str)]) -> FrozenGraph {
     let mut graph = Graph::new();
     graph.opset_imports.insert(String::new(), 17);
@@ -344,6 +346,7 @@ fn graph_chain(ops: &[(&str, &str)]) -> FrozenGraph {
     FrozenGraph::build(graph).unwrap()
 }
 
+#[cfg(feature = "ort-bridge")]
 fn native_claims(
     frozen: &FrozenGraph,
     ep: &MockEp,
@@ -354,6 +357,7 @@ fn native_claims(
         .unwrap()
 }
 
+#[cfg(feature = "ort-bridge")]
 #[test]
 fn graph_view_capability_claims_all_supported_connected_nodes() {
     let frozen = graph_chain(&[("Add", ""), ("Add", "ai.onnx")]);
@@ -369,6 +373,7 @@ fn graph_view_capability_claims_all_supported_connected_nodes() {
     }
 }
 
+#[cfg(feature = "ort-bridge")]
 #[test]
 fn graph_view_capability_splits_regions_at_unsupported_nodes() {
     let frozen = graph_chain(&[("Add", ""), ("Custom", ""), ("Add", "")]);
@@ -397,6 +402,7 @@ fn graph_view_capability_splits_regions_at_unsupported_nodes() {
     ));
 }
 
+#[cfg(feature = "ort-bridge")]
 #[test]
 fn graph_view_capability_handles_empty_and_unregistered_graphs() {
     let ep = MockEp::new();
@@ -404,6 +410,7 @@ fn graph_view_capability_handles_empty_and_unregistered_graphs() {
     assert!(native_claims(&graph_chain(&[("Custom", "")]), &ep).is_empty());
 }
 
+#[cfg(feature = "ort-bridge")]
 #[test]
 fn graph_view_capability_keeps_contrib_domains_distinct() {
     let ep = MockEp::new();
@@ -425,6 +432,7 @@ fn graph_view_capability_keeps_contrib_domains_distinct() {
 /// both would consume `u` (produced by the excluded `U`) while also producing
 /// `a` (consumed by `U`), forming a dependency cycle `{A,B} -> U -> {A,B}`. A
 /// convex partitioner must therefore keep `A` and `B` in separate claims.
+#[cfg(feature = "ort-bridge")]
 fn graph_convexity_reproducer() -> FrozenGraph {
     let mut graph = Graph::new();
     graph.opset_imports.insert(String::new(), 17);
@@ -456,6 +464,7 @@ fn graph_convexity_reproducer() -> FrozenGraph {
     FrozenGraph::build(graph).unwrap()
 }
 
+#[cfg(feature = "ort-bridge")]
 #[test]
 fn graph_view_capability_splits_nonconvex_partitions() {
     let frozen = graph_convexity_reproducer();
@@ -491,6 +500,7 @@ fn graph_view_capability_splits_nonconvex_partitions() {
     }
 }
 
+#[cfg(feature = "ort-bridge")]
 fn producer_of(graph: &Graph, value: onnx_runtime_ir::ValueId) -> Option<NodeId> {
     graph
         .topological_order()

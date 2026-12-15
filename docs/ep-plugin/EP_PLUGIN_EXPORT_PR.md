@@ -69,7 +69,9 @@ failing loudly.
 
 **Fix:** `NxrtStatus` is now a pure value type with a fixed inline `[u8; 256]`
 buffer. Size: 264 bytes. No heap allocation, no cross-module free, no CRT coupling.
-See `docs/architecture/NXRT_ABI.md` §6 and `crates/onnx-runtime-ep-nxrt-abi/src/status.rs`.
+(Historical fix in pre-retirement commit `fb9d757b3`; the standalone `onnx-runtime-ep-nxrt-*`
+crates were later retired in favor of the ORT-extended ABI documented in
+`docs/architecture/EP_PLUGIN_ABI.md`.)
 
 Two `as *const i8` casts were also fixed to `c_char` — on aarch64, `c_char` is
 `u8`, not `i8`, so the original casts were unsound on ARM.
@@ -466,13 +468,13 @@ sync; the ORT ABI evolves toward nxrt; fail closed on unsupported capabilities.
 | Trait↔C-ABI parity rule | — | ✅ `C_ABI_claims = trait_claims ∩ { for_node != Declined }`. Pinned and tested. Declined set is smaller than originally assumed — Squeeze/ReduceMean/Conv resolve; confirmed Declined: NonZero, opset-13 data-dependent Unsqueeze. | ✅ Unchanged |
 | Fail closed on unsupported capabilities | ✅ `Declined` path; shape-inference rules | ✅ Strengthened — `node_passes_dtype_filter()` adds dtype-level fail-closed gating | ✅ Unchanged |
 | ORT ABI evolves toward nxrt | ✅ Plugin adapter is a thin shim | ✅ Unchanged | ✅ Unchanged |
-| **Native nxrt dynamic ABI** | 🔴 Not implemented | 🔴 **Not implemented.** No `extern "C"` nxrt-native ABI has been designed or implemented in either milestone. | ✅ **GREEN at `fb9d757b3`, 10/10 round-trip passing.** `onnx-runtime-ep-nxrt-abi`, `onnx-runtime-ep-nxrt-host`, and `onnx-runtime-ep-nxrt-testplugin` are genuine workspace members. Exports `NxrtNegotiate`/`NxrtCreateEpFactories`; vtable-based ownership; `struct_size` forward compat; major/minor negotiation; fail-closed on unknown capability bits; panic containment; `export_nxrt_ep_factories!` macro; `Arc<Library>` lifetime guarantee in host loader. ABI unit tests: 30/30 passing. Host roundtrip: **10/10 passing** — env-var race fixed by Pris (`ENV_MUTEX` serializing tests that set `NXRT_TEST_PANIC` / `NXRT_TEST_FACTORY_ERROR`). See [docs/architecture/NXRT_ABI.md](../architecture/NXRT_ABI.md). |
+| **Native nxrt dynamic ABI** | 🔴 Not implemented | 🔴 **Not implemented.** No `extern "C"` nxrt-native ABI has been designed or implemented in either milestone. | ✅ **Landed at `fb9d757b3` (later retired and superseded by the ORT-extended `nxrt_ep_query_extensions_v1` contract in [`docs/architecture/EP_PLUGIN_ABI.md`](../architecture/EP_PLUGIN_ABI.md)).** Original milestone validated `struct_size` forward compat, version negotiation, fail-closed unknown capability bits, panic containment, and `Arc<Library>` lifetime guarantees. |
 
 **Honest §524 status as of HEAD `fb9d757b3`:**
 - C ABI: ✅ Complete and proven by 23 ORT conformance tests.
 - Rust trait: ✅ **Proven** — 9 parity tests confirm agreement.
-- Fail-closed: ✅ Complete — shape-inference Declined path + dtype filter + nxrt `NXRT_CAP_KNOWN_MASK` reject.
-- **Native nxrt dynamic ABI: ✅ GREEN. ABI unit tests 30/30 green. Host round-trip tests 10/10 green (env-var race fixed via `ENV_MUTEX`).**
+- Fail-closed: ✅ Complete — shape-inference Declined path + dtype filter + fail-closed capability bitmask rejection.
+- **Native nxrt dynamic ABI:** Landed in that milestone and later folded into the unified ORT + `nxrt_ep_query_extensions_v1` ABI (`docs/architecture/EP_PLUGIN_ABI.md`).
 
 ---
 
@@ -486,7 +488,7 @@ sync; the ORT ABI evolves toward nxrt; fail closed on unsupported capabilities.
 6. ~~**Leon (pre-M2-merge):** Fix M2-2 misleading doc on `DeviceAllocator::memory_info:86`~~ — **DONE** (`3ab0ded68`).
 7. ~~**Any M2 committer (pre-M2-merge):** Fix clippy regression in `ep.rs:1041,1047`~~ — **DONE** by Deckard (`3ab0ded68`).
 8. **CUDA EP work — done in #832.** The four defects are fixed and the plugin was validated on an NVIDIA H200: ORT discovers 8× `cuda_ep` devices and executes single- and multi-node graphs on-device. See `docs/execution/CUDA_EP_STATUS.md` §1; #768 now tracks only the residual items in §7.
-9. ~~**Native nxrt dynamic ABI — fixture isolation fix needed (Pris):**~~ **DONE.** Pris added `ENV_MUTEX` to serialize tests that set `NXRT_TEST_PANIC` / `NXRT_TEST_FACTORY_ERROR`. Full round-trip suite is now 10/10 green.
+9. ~~**Native nxrt dynamic ABI — fixture isolation fix needed (Pris):**~~ **DONE** (later retired in favor of the ORT-extended `nxrt_ep_query_extensions_v1` ABI).
 10. **CUDA hardware conformance runner:** `scripts/cuda_conformance_runner.sh` is committed and exits **2 (UNVALIDATED)** on any host without a GPU, including CI. Hardware validation was performed manually on an H200 in #832 (`scripts/validate_plugin_ep_ort.py`); no self-hosted GPU workflow exists in this repo. See `docs/execution/CUDA_EP_STATUS.md`.
 
 ---
