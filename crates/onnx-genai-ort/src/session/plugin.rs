@@ -271,7 +271,8 @@ pub(super) fn append_plugin_execution_provider(
                     if matching.is_empty() {
                         return Err(OrtError::InvalidArgument(format!(
                             "execution provider plugin '{registration_name}' exposes no {requested} device; \
-                             unset ONNX_GENAI_EP_DEVICE or choose an available hardware class"
+                             remove the plugin device filter (inline '|device={requested}' or ONNX_GENAI_QNN_DEVICE) \
+                             or choose an available hardware class"
                         )));
                     }
                     // Keep a single device so the plugin cannot silently fall back to
@@ -282,14 +283,14 @@ pub(super) fn append_plugin_execution_provider(
                     // The request cannot be honoured without device introspection;
                     // fail loudly rather than silently running on an arbitrary device.
                     return Err(OrtError::ApiUnavailable(
-                        "EpDevice_Device/HardwareDevice_Type (required for ONNX_GENAI_EP_DEVICE selection)",
+                        "EpDevice_Device/HardwareDevice_Type (required for plugin hardware-device class selection)",
                     ));
                 }
             }
         } else {
             tracing::warn!(
                 requested,
-                "ONNX_GENAI_EP_DEVICE is not a recognized hardware class (expected CPU, GPU, or NPU); ignoring"
+                "plugin hardware-device filter is not a recognized hardware class (expected CPU, GPU, or NPU); ignoring"
             );
         }
     }
