@@ -761,6 +761,9 @@ impl ExecutionProvider for PluginExecutionProvider {
     }
 
     fn deallocate(&self, buffer: DeviceBuffer) -> onnx_runtime_ep_api::Result<()> {
+        if buffer.is_borrowed() {
+            return Ok(());
+        }
         self.cpu.deallocate(buffer)
     }
 
