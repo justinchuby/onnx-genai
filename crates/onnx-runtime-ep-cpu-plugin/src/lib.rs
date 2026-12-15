@@ -220,6 +220,38 @@ fn leak_str(s: &str) -> &'static str {
     Box::leak(s.to_owned().into_boxed_str())
 }
 
+/// Single versioned nxrt extension discovery entry point layered on top of the
+/// standard ORT Plugin EP C ABI (`crates/onnx-runtime-ep-api/include/nxrt_ep_extensions.h`).
+///
+/// The CPU plugin speaks standard ORT EP callbacks with zero extra nxrt-native
+/// hooks today (`capabilities = 0`), while participating in the same fail-closed
+/// version/size negotiation as the CUDA and Drift plugins.
+///
+/// # Safety
+///
+/// `out` must be a valid writable pointer to an `NxrtEpExtensionsV1` initialized
+/// by the host with `struct_size` and `version`. `error_buf` may be null when
+/// `error_capacity == 0`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn nxrt_ep_query_extensions_v1(
+    out: *mut onnx_runtime_ep_api::abi::extensions::NxrtEpExtensionsV1,
+    error_buf: *mut std::ffi::c_char,
+    error_capacity: usize,
+) -> i32 {
+    use onnx_runtime_ep_api::abi::extensions::{NxrtEpExtensionsV1, respond_extensions_v1};
+    // SAFETY: forwarded directly from caller contract.
+    unsafe {
+        respond_extensions_v1(
+            out,
+            error_buf,
+            error_capacity,
+            NxrtEpExtensionsV1::default(),
+        )
+    }
+}
+
+const _: onnx_runtime_ep_api::abi::extensions::QueryEpExtensionsV1 = nxrt_ep_query_extensions_v1;
+
 /// ORT plugin-EP entry point: create EP factories with kernel-registry type
 /// constraints for f16/bf16 routing.
 ///
