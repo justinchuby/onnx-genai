@@ -236,7 +236,7 @@ DENYLIST: dict[str, str] = {
 # binary -- and restored lint coverage to 21 tested crates that had lost it for
 # a reason that did not apply. That argument was never extended to the denied
 # crates themselves, so `lint` stayed `packages - DENYLIST` and four members
-# ended up linted by nothing at all: onnx-genai-bench, onnx-genai-ort-sys,
+# ended up linted by nothing at all: onnx-genai-bench, onnx-runtime-ort-sys,
 # onnx-runtime-python (the single canonical Python extension).
 #
 # That gap is not theoretical. #2132 left `onnx-runtime-python` uncompilable on
@@ -271,7 +271,7 @@ ORT_BACKED = frozenset(
         "onnx-genai-cli",
         "onnx-genai-engine",
         "onnx-genai-ort",
-        "onnx-genai-ort-sys",
+        "onnx-runtime-ort-sys",
         "onnx-genai-server",
     }
 )
@@ -502,16 +502,7 @@ def linted_packages() -> set[str]:
 # each edge is retired.
 ALLOWED_RUNTIME_TO_GENAI_DEPS = frozenset(
     {
-        ("onnx-runtime-ep-api", "dependencies", "onnx-genai-ort-sys"),
-        ("onnx-runtime-ep-cpu-plugin", "dev-dependencies", "onnx-genai-ort-sys"),
-        ("onnx-runtime-ep-cuda", "build-dependencies", "onnx-genai-cuda-version-guard"),
-        ("onnx-runtime-ep-cuda", "dependencies", "onnx-genai-cuda-version-guard"),
-        ("onnx-runtime-ep-cuda-plugin", "dev-dependencies", "onnx-genai-ort-sys"),
-        ("onnx-runtime-ep-plugin", "dependencies", "onnx-genai-ort-sys"),
-        ("onnx-runtime-ep-shared-mock-plugin", "dev-dependencies", "onnx-genai-ort-sys"),
-        ("onnx-runtime-ort-testkit", "dependencies", "onnx-genai-ort-sys"),
         ("onnx-runtime-python", "dependencies", "onnx-genai-engine"),
-        ("onnx-runtime-tracer", "dependencies", "onnx-genai-cuda-version-guard"),
     }
 )
 

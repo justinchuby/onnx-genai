@@ -551,26 +551,47 @@ mod tests {
         }
     }
 
-    /// An **interior** size-1 axis is not a right-aligned suffix, so it cannot
-    /// be expressed as a repeat of a contiguous block and must still reach the
-    /// general strided fallback. This is what keeps `add_dense_fast_path` from
-    /// being applied unconditionally.
+    /// Multi-axis interleaved broadcast (`[2, 2, 2, 2] <- [2, 2, 2, 2] + [2, 1, 2, 1]`)
+    /// has two non-adjacent broadcast axes, so it matches neither suffix, row,
+    /// nor single-axis batch-repeat dense fast paths and must reach the general
+    /// strided fallback. This is what keeps `add_dense_fast_path` from being
+    /// applied unconditionally.
     #[test]
     fn add_interior_broadcast_uses_scalar_fallback() {
         use std::sync::atomic::Ordering;
         let before = super::ADD_SCALAR_TEST_HITS.load(Ordering::Relaxed);
-        let a = Owned::f32(&[2, 3], &[1., 2., 3., 4., 5., 6.]);
-        let b = Owned::f32(&[2, 1], &[10., 20.]);
-        let mut out = Owned::zeros_f32(&[2, 3]);
+        let a = Owned::f32(
+            &[2, 2, 2, 2],
+            &[
+                1., 2., 3., 4., 5., 6., 7., 8., 9., 10., 11., 12., 13., 14., 15., 16.,
+            ],
+        );
+        let b = Owned::f32(&[2, 1, 2, 1], &[10., 20., 30., 40.]);
+        let mut out = Owned::zeros_f32(&[2, 2, 2, 2]);
         AddKernel
             .execute(&[a.view(), b.view()], &mut [out.view_mut()])
             .unwrap();
         let after = super::ADD_SCALAR_TEST_HITS.load(Ordering::Relaxed);
         assert!(
             after > before,
-            "Interior-axis broadcasting Add did not reach the scalar fallback"
+            "Multi-axis interleaved broadcasting Add did not reach the scalar fallback"
         );
-        assert_eq!(out.to_f32(), vec![11., 12., 13., 24., 25., 26.]);
+        assert_eq!(
+            out.to_f32(),
+            vec![
+                11., 12., 23., 24., 15., 16., 27., 28., 39., 40., 51., 52., 43., 44., 55., 56.,
+            ]
+        );
+
+        // Single-axis row broadcast (`[2, 3] + [2, 1]`) now takes the dense
+        // row-broadcast fast path and must produce exact results.
+        let ra = Owned::f32(&[2, 3], &[1., 2., 3., 4., 5., 6.]);
+        let rb = Owned::f32(&[2, 1], &[10., 20.]);
+        let mut rout = Owned::zeros_f32(&[2, 3]);
+        AddKernel
+            .execute(&[ra.view(), rb.view()], &mut [rout.view_mut()])
+            .unwrap();
+        assert_eq!(rout.to_f32(), vec![11., 12., 13., 24., 25., 26.]);
     }
 
     /// A right-aligned suffix broadcast (`[2, 3] <- [2, 3] + [3]`) now takes the

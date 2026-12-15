@@ -1,6 +1,6 @@
 //! Cold declarations from the selected image's actual compiled compute-info.
 use super::code::NativeCodeImage;
-use onnx_genai_ort_sys::OrtNodeComputeInfo;
+use onnx_runtime_ort_sys::OrtNodeComputeInfo;
 use std::{ffi::c_char, mem::size_of, sync::Arc};
 
 type Query = unsafe extern "C" fn(*const OrtNodeComputeInfo, *mut u32, *mut c_char, usize) -> i32;

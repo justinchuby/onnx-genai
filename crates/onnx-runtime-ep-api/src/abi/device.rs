@@ -7,8 +7,8 @@ use std::{
     sync::{Arc, Mutex},
 };
 
-use onnx_genai_ort_sys as ort;
 use onnx_runtime_ir::{DataType, DeviceId, Dim, Graph, SymbolId, ValueId, checked_expected_bytes};
+use onnx_runtime_ort_sys as ort;
 
 use super::{
     host::{

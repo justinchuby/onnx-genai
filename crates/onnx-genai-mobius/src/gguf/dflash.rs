@@ -254,7 +254,7 @@ impl DFlash2Facts {
         let rms_epsilon =
             meta_f64_opt(index, "dflash.attention.layer_norm_rms_epsilon")?.unwrap_or(1e-6) as f32;
         let block_size = meta_usize(index, "dflash.block_size")?;
-        if block_size < 2 || block_size > 16 {
+        if !(2..=16).contains(&block_size) {
             return Err(invalid(
                 "dflash.block_size",
                 format!("unsupported block_size {block_size} (expected 2..=16)"),

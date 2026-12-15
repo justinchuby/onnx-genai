@@ -1421,7 +1421,7 @@ mod domain_tests {
         assert!(
             std::process::Command::new("cc")
                 .args(["-shared", "-fPIC", "-I"])
-                .arg(manifest.join("../onnx-genai-ort/ort-sys/third_party/onnxruntime/include"))
+                .arg(manifest.join("../onnx-runtime-ort-sys/third_party/onnxruntime/include"))
                 .arg(manifest.join("tests/fixtures/plugin_device_profile.c"))
                 .arg("-o")
                 .arg(&library)

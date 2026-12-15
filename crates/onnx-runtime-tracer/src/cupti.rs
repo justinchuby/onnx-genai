@@ -386,20 +386,20 @@ fn discover_site_packages(prefix: &Path, roots: &mut Vec<PathBuf>) {
 }
 
 fn push_pip_cupti_candidates(site_packages: &Path, os: TargetOs, candidates: &mut Vec<PathBuf>) {
-    // Layout comes from `onnx-genai-cuda-version-guard`, shared with the CUDA
+    // Layout comes from `onnx-runtime-cuda-version-guard`, shared with the CUDA
     // EP's loader. NVIDIA republished these wheels under a consolidated layout
     // (`nvidia/cu13/{bin,lib}/<arch>`), and this crate and the EP each held a
     // hand-written copy of the older `nvidia/<component>/{bin,lib}` shape — so
     // both went stale at once, and fixing one would have left the other silently
     // failing to find a CUPTI that is installed.
     let host_os = match os {
-        TargetOs::Windows => onnx_genai_cuda_version_guard::HostOs::Windows,
-        TargetOs::Linux => onnx_genai_cuda_version_guard::HostOs::Linux,
-        TargetOs::Macos => onnx_genai_cuda_version_guard::HostOs::Macos,
-        TargetOs::Other => onnx_genai_cuda_version_guard::HostOs::Other,
+        TargetOs::Windows => onnx_runtime_cuda_version_guard::HostOs::Windows,
+        TargetOs::Linux => onnx_runtime_cuda_version_guard::HostOs::Linux,
+        TargetOs::Macos => onnx_runtime_cuda_version_guard::HostOs::Macos,
+        TargetOs::Other => onnx_runtime_cuda_version_guard::HostOs::Other,
     };
     for relative in
-        onnx_genai_cuda_version_guard::wheel_component_directories("cuda_cupti", host_os)
+        onnx_runtime_cuda_version_guard::wheel_component_directories("cuda_cupti", host_os)
     {
         let library_dir = site_packages.join(relative);
         for soname in libcupti_names_for(os) {

@@ -26,9 +26,9 @@ use std::collections::HashMap;
 use std::ptr;
 use std::sync::{Arc, Mutex};
 
-use onnx_genai_ort_sys as ort;
 use onnx_runtime_ep_api::provider::{DeviceBuffer, ExecutionProvider};
 use onnx_runtime_ir::DeviceType;
+use onnx_runtime_ort_sys as ort;
 
 use crate::status::fail_status;
 

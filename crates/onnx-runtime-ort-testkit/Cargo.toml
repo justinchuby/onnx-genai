@@ -13,4 +13,4 @@ workspace = true
 [dependencies]
 onnx-runtime-ir = { workspace = true }
 libloading = { workspace = true }
-onnx-genai-ort-sys = { workspace = true }
+onnx-runtime-ort-sys = { workspace = true }

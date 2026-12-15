@@ -38,7 +38,7 @@ use std::path::{Path, PathBuf};
 use std::ptr;
 use std::sync::{Mutex, MutexGuard};
 
-use onnx_genai_ort_sys as ort;
+use onnx_runtime_ort_sys as ort;
 use onnx_runtime_ort_testkit as testkit;
 
 /// Factory name declared by the mock plugin (`OrtEpFactory::GetName`), which is
@@ -94,7 +94,7 @@ impl Fixture {
     fn acquire(what: &str) -> Option<Self> {
         let process = testkit::require_or_skip(
             testkit::ort_test_process().ok(),
-            &format!("{what}: real ORT not found (build onnx-genai-ort-sys first)"),
+            &format!("{what}: real ORT not found (build onnx-runtime-ort-sys first)"),
         )?;
         let plugin_path = testkit::require_or_skip(
             testkit::find_plugin_cdylib(PLUGIN_PACKAGE),

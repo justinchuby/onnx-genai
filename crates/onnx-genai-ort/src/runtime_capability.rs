@@ -31,7 +31,7 @@ const FIRST_VERSION_WITH_WIDE_ARG_REDUCTION: Option<(u32, u32)> = None;
 /// The loaded ONNX Runtime's version string, if one is loaded.
 #[must_use]
 pub fn loaded_version() -> Option<String> {
-    onnx_genai_ort_sys::loaded_ort_version()
+    onnx_runtime_ort_sys::loaded_ort_version()
 }
 
 /// Whether the loaded runtime reduces a wide last axis efficiently on CUDA.
@@ -43,7 +43,7 @@ pub fn reduces_wide_last_axis_on_cuda() -> bool {
     let Some(required) = FIRST_VERSION_WITH_WIDE_ARG_REDUCTION else {
         return false;
     };
-    onnx_genai_ort_sys::loaded_ort_version()
+    onnx_runtime_ort_sys::loaded_ort_version()
         .as_deref()
         .and_then(parse_version)
         .is_some_and(|loaded| loaded >= required)

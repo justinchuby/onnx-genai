@@ -1,7 +1,7 @@
 use std::ffi::CString;
 
-use onnx_genai_ort_sys as ort;
 use onnx_runtime_ir::NodeId;
+use onnx_runtime_ort_sys as ort;
 
 use super::host::{
     HostGraph, HostNode, HostOpAttr, HostOrtValue, HostSupportInfo, HostTensorTypeAndShapeInfo,

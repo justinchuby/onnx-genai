@@ -1040,8 +1040,11 @@ pub(crate) fn vector_path_available() -> bool {
 ///
 /// `input` and `output` must have equal length; the caller guarantees it.
 macro_rules! dispatch {
-    ($input:expr, $output:expr, $scalar:expr, $vector:expr, $neon:path) => {
+    (@observe $input:expr, $output:expr, $scalar:expr, $vector:expr, $neon:path) => {
         dispatch!(@route true, $input, $output, $scalar, $vector, $neon)
+    };
+    ($input:expr, $output:expr, $scalar:expr, $vector:expr, $neon:path) => {
+        dispatch!(@route false, $input, $output, $scalar, $vector, $neon)
     };
     ($input:expr, $output:expr, $scalar:expr, $vector:expr) => {
         dispatch!(@route false, $input, $output, $scalar, $vector)
@@ -1199,7 +1202,7 @@ pub(crate) fn exp_f32_slice(input: &[f32], output: &mut [f32]) {
 /// tolerance, and the alternative is making short tensors 20x slower to buy
 /// bit-stability nothing depends on.
 pub(crate) fn erf_f32_slice(input: &[f32], output: &mut [f32]) {
-    dispatch!(input, output, erf_scalar, erf_avx2, neon_erf::erf);
+    dispatch!(@observe input, output, erf_scalar, erf_avx2, neon_erf::erf);
 }
 
 /// `y = 0.5·x·(1 + erf(x/√2))`, the exact (`approximate="none"`) GELU.
@@ -1208,6 +1211,7 @@ pub(crate) fn erf_f32_slice(input: &[f32], output: &mut [f32]) {
 /// `x/√2` is never written to memory.
 pub(crate) fn erf_gelu_f32_slice(input: &[f32], output: &mut [f32]) {
     dispatch!(
+        @observe
         input,
         output,
         erf_gelu_scalar,

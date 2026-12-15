@@ -530,7 +530,7 @@ mod tests {
         ensure!(
             std::process::Command::new("cc")
                 .args(["-shared", "-fPIC", "-I"])
-                .arg(crates.join("onnx-genai-ort/ort-sys/third_party/onnxruntime/include"))
+                .arg(crates.join("onnx-runtime-ort-sys/third_party/onnxruntime/include"))
                 .arg(crates.join("onnx-runtime-session/tests/fixtures/plugin_device_profile.c"))
                 .arg("-o")
                 .arg(&library)

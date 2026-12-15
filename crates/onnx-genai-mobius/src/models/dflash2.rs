@@ -275,7 +275,6 @@ fn build_inject_graph(
         outs.push((format!("inject_k.{i}"), k));
         outs.push((format!("inject_v.{i}"), v));
     }
-    drop(op);
     for (name, val) in outs {
         graph.output(&name, &val)?;
     }
@@ -564,7 +563,6 @@ fn build_draft_graph(facts: &DFlash2Facts, limits: Limits, cache_dtype: DataType
     let cand_vals = topk_out[0].clone();
     let cand_ids = topk_out[1].clone();
 
-    drop(op);
     graph.output("cand_vals", &cand_vals)?;
     graph.output("cand_ids", &cand_ids)?;
     graph.output("gate", &gate)?;

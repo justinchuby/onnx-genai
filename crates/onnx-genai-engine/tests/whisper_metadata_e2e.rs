@@ -11,7 +11,7 @@
 //! input otherwise).
 //!
 //! ```sh
-//! export LD_LIBRARY_PATH=$(find target -type d -path '*onnx-genai-ort-sys*/out/ort-prebuilt/lib' | head -1):$LD_LIBRARY_PATH
+//! export LD_LIBRARY_PATH=$(find target -type d -path '*onnx-runtime-ort-sys*/out/ort-prebuilt/lib' | head -1):$LD_LIBRARY_PATH
 //! WHISPER_METADATA_DIR=/path/to/imported-package \
 //! WHISPER_WAV=/path/to/audio_16k.wav \
 //! WHISPER_WAV_SHORT=/path/to/audio_short_16k.wav \

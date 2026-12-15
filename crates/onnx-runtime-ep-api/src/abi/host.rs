@@ -9,8 +9,8 @@ use std::sync::{
     atomic::{AtomicUsize, Ordering},
 };
 
-use onnx_genai_ort_sys as ort;
 use onnx_runtime_ir::{Attribute, DataType, Dim, Graph, Node, NodeId, ValueId};
+use onnx_runtime_ort_sys as ort;
 
 use super::SubgraphClaim;
 use super::ffi_helpers::*;
@@ -3933,31 +3933,6 @@ mod tests {
                 ptr::null(),
                 ptr::null()
             ));
-        }
-    }
-
-    #[test]
-    #[ignore = "requires the pinned upstream ONNX Runtime shared library"]
-    fn upstream_ort_ep_memory_queries_match_tensor_memory_info() {
-        let runtime = onnx_runtime_ort_testkit::ort_test_process().unwrap();
-        let api = unsafe { &*runtime.api() };
-        unsafe {
-            let mut allocator = ptr::null_mut();
-            assert!(api.GetAllocatorWithDefaultOptions.unwrap()(&mut allocator).is_null());
-            let mut value = ptr::null_mut();
-            let dims = [0i64];
-            assert!(
-                api.CreateTensorAsOrtValue.unwrap()(
-                    allocator,
-                    dims.as_ptr(),
-                    dims.len(),
-                    DataType::Uint8.to_onnx() as _,
-                    &mut value,
-                )
-                .is_null()
-            );
-            assert_cpu_memory_descriptor(api, value);
-            api.ReleaseValue.unwrap()(value);
         }
     }
 

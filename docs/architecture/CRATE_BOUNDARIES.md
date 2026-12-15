@@ -105,7 +105,7 @@ operator, ABI or platform support. Integration limits above still apply.
 | [`onnx-genai-capi`](../../crates/onnx-genai-capi/Cargo.toml) | C ABI for onnx-genai: load a model, generate, and plug in a foreign (C) sampler |
 | [`onnx-genai-cli`](../../crates/onnx-genai-cli/Cargo.toml) | Unified onnx-genai command-line interface (serve, generate, show, list) |
 | [`onnx-genai-comfyui-config`](../../crates/onnx-genai-comfyui-config/Cargo.toml) | One-way importer that lowers a ComfyUI API-format workflow JSON into canonical onnx-genai workflow inference metadata |
-| [`onnx-genai-cuda-version-guard`](../../crates/onnx-genai-cuda-version-guard/Cargo.toml) | Build-time CUDA binding version guard for onnx-genai crates |
+| [`onnx-runtime-cuda-version-guard`](../../crates/onnx-runtime-cuda-version-guard/Cargo.toml) | Build-time CUDA binding version guard and shared library discovery tables for onnx-runtime/onnx-genai crates |
 | [`onnx-genai-engine`](../../crates/onnx-genai-engine/Cargo.toml) | Text generation engine combining ONNX Runtime, scheduling, and KV caching |
 | [`onnx-genai-fancy-regex`](../../crates/onnx-genai-fancy-regex/Cargo.toml) | Maintained Fancy Regex matcher with local fuel, scratch limits and cancellation for contextual tokenizer decoding |
 | [`onnx-genai-kv`](../../crates/onnx-genai-kv/Cargo.toml) | Paged KV cache manager with tiered storage and prefix sharing |
@@ -116,7 +116,7 @@ operator, ABI or platform support. Integration limits above still apply.
 | [`onnx-genai-mobius`](../../crates/onnx-genai-mobius/Cargo.toml) | Typed model graph construction and input frontends for Native GenAI inference |
 | [`onnx-genai-model-io`](../../crates/onnx-genai-model-io/Cargo.toml) | Backend-neutral model text and workflow I/O contracts |
 | [`onnx-genai-ort`](../../crates/onnx-genai-ort/Cargo.toml) | Safe Rust APIs for generative model inference with ONNX Runtime |
-| [`onnx-genai-ort-sys`](../../crates/onnx-genai-ort/ort-sys/Cargo.toml) | Raw FFI bindings to the ONNX Runtime C API |
+| [`onnx-runtime-ort-sys`](../../crates/onnx-runtime-ort-sys/Cargo.toml) | Raw FFI bindings to the ONNX Runtime C API |
 | [`onnx-genai-preprocess`](../../crates/onnx-genai-preprocess/Cargo.toml) | Native image and audio preprocessing for ONNX generative AI models |
 | [`onnx-genai-regex-automata`](../../crates/onnx-genai-regex-automata/Cargo.toml) | Automata construction and matching using regular expressions. |
 | [`onnx-genai-router`](../../crates/onnx-genai-router/Cargo.toml) | Lightweight, session-aware router for onnx-genai inference clusters |

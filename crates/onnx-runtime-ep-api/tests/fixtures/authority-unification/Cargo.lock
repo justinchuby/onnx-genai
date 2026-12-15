@@ -509,23 +509,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "9f7c3e4beb33f85d45ae3e3a1792185706c8e16d043238c593331cc7cd313b50"
 
 [[package]]
-name = "onnx-genai-cuda-version-guard"
-version = "0.1.0-dev.6"
-
-[[package]]
-name = "onnx-genai-ort-sys"
-version = "0.1.0-dev.6"
-dependencies = [
- "bindgen",
- "libloading 0.8.9",
- "onnx-genai-runtime-config",
-]
-
-[[package]]
-name = "onnx-genai-runtime-config"
-version = "0.1.0-dev.6"
-
-[[package]]
 name = "onnx-runtime-cuda-memory"
 version = "0.1.0-dev.6"
 dependencies = [
@@ -537,15 +520,19 @@ dependencies = [
 ]
 
 [[package]]
+name = "onnx-runtime-cuda-version-guard"
+version = "0.1.0-dev.6"
+
+[[package]]
 name = "onnx-runtime-ep-api"
 version = "0.1.0-dev.6"
 dependencies = [
  "getrandom 0.3.4",
  "libloading 0.8.9",
- "onnx-genai-ort-sys",
  "onnx-runtime-ir",
  "onnx-runtime-memory-api",
  "onnx-runtime-memory-governor",
+ "onnx-runtime-ort-sys",
  "onnx-runtime-tracer",
  "thiserror 2.0.20",
 ]
@@ -581,8 +568,8 @@ dependencies = [
  "cudarc",
  "half",
  "libloading 0.8.9",
- "onnx-genai-cuda-version-guard",
  "onnx-runtime-cuda-memory",
+ "onnx-runtime-cuda-version-guard",
  "onnx-runtime-ep-api",
  "onnx-runtime-ep-cpu",
  "onnx-runtime-ir",
@@ -655,6 +642,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "onnx-runtime-ort-sys"
+version = "0.1.0-dev.6"
+dependencies = [
+ "bindgen",
+ "libloading 0.8.9",
+]
+
+[[package]]
 name = "onnx-runtime-quantization"
 version = "0.1.0-dev.6"
 dependencies = [
@@ -668,7 +663,6 @@ version = "0.1.0-dev.6"
 dependencies = [
  "half",
  "libloading 0.8.9",
- "onnx-genai-runtime-config",
  "onnx-runtime-ep-api",
  "onnx-runtime-ep-cpu",
  "onnx-runtime-ep-cuda",

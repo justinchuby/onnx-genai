@@ -365,6 +365,7 @@ pub(crate) const MAX_FAST_SAMPLE_TOP_K: usize = 256;
 /// - `temperature_last == true` (`llama.cpp` / `SamplerSequence::DEFAULT`:
 ///   `TopK -> TopP -> MinP -> Temperature -> sample_categorical`), and
 /// - `temperature_last == false` (`Temperature -> TopK -> TopP -> MinP -> sample_categorical`),
+///
 /// without allocating a vocabulary-sized copy.
 ///
 /// Supports greedy, bounded `top_k`, and full-vocab `top_k == 0` (via adaptive

@@ -922,6 +922,7 @@ pub struct EngineConfig {
 /// settings that apply exclusively to [`EngineDecodeBackend::Native`], so callers
 /// cannot accidentally pair ORT with native-only knobs.
 #[non_exhaustive]
+#[allow(clippy::large_enum_variant)]
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum BackendConfig {
     /// Automatic backend selection (`ONNX_GENAI_BACKEND` may override).

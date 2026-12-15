@@ -2612,10 +2612,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "onnx-genai-cuda-version-guard"
-version = "0.1.0-dev.6"
-
-[[package]]
 name = "onnx-genai-engine"
 version = "0.1.0-dev.6"
 dependencies = [
@@ -2788,12 +2784,12 @@ version = "0.1.0-dev.6"
 dependencies = [
  "half",
  "libloading 0.8.9",
- "onnx-genai-cuda-version-guard",
  "onnx-genai-metadata",
  "onnx-genai-minijinja",
  "onnx-genai-minijinja-contrib",
  "onnx-genai-tokenizers",
  "onnx-model-package",
+ "onnx-runtime-cuda-version-guard",
  "onnx-runtime-ir",
  "onnx-runtime-loader",
  "onnx-runtime-memory-api",
@@ -2814,17 +2810,17 @@ dependencies = [
  "cudarc",
  "half",
  "libloading 0.8.9",
- "onnx-genai-cuda-version-guard",
  "onnx-genai-kv",
  "onnx-genai-metadata",
  "onnx-genai-model-io",
- "onnx-genai-ort-sys",
  "onnx-genai-runtime-config",
  "onnx-model-package",
  "onnx-runtime-cuda-memory",
+ "onnx-runtime-cuda-version-guard",
  "onnx-runtime-loader",
  "onnx-runtime-memory-api",
  "onnx-runtime-memory-governor",
+ "onnx-runtime-ort-sys",
  "onnx-runtime-tracer",
  "onnx-std",
  "prost",
@@ -2834,17 +2830,6 @@ dependencies = [
  "tempfile",
  "thiserror 2.0.21",
  "tracing",
-]
-
-[[package]]
-name = "onnx-genai-ort-sys"
-version = "0.1.0-dev.6"
-dependencies = [
- "bindgen",
- "libloading 0.8.9",
- "onnx-genai-runtime-config",
- "sha2",
- "zip",
 ]
 
 [[package]]
@@ -3122,6 +3107,10 @@ dependencies = [
 ]
 
 [[package]]
+name = "onnx-runtime-cuda-version-guard"
+version = "0.1.0-dev.6"
+
+[[package]]
 name = "onnx-runtime-dlpack"
 version = "0.1.0-dev.6"
 
@@ -3156,12 +3145,11 @@ version = "0.1.0-dev.6"
 dependencies = [
  "getrandom 0.3.4",
  "libloading 0.8.9",
- "onnx-genai-ort-sys",
  "onnx-runtime-ir",
  "onnx-runtime-loader",
  "onnx-runtime-memory-api",
  "onnx-runtime-memory-governor",
- "onnx-runtime-ort-testkit",
+ "onnx-runtime-ort-sys",
  "onnx-runtime-tracer",
  "thiserror 2.0.21",
 ]
@@ -3200,12 +3188,12 @@ name = "onnx-runtime-ep-cpu-plugin"
 version = "0.1.0-dev.6"
 dependencies = [
  "libloading 0.8.9",
- "onnx-genai-ort-sys",
  "onnx-runtime-ep-api",
  "onnx-runtime-ep-cpu",
  "onnx-runtime-ep-plugin",
  "onnx-runtime-ir",
  "onnx-runtime-loader",
+ "onnx-runtime-ort-sys",
  "onnx-runtime-ort-testkit",
  "onnx-runtime-session",
  "onnx-runtime-shape-inference",
@@ -3222,8 +3210,8 @@ dependencies = [
  "cudarc",
  "half",
  "libloading 0.8.9",
- "onnx-genai-cuda-version-guard",
  "onnx-runtime-cuda-memory",
+ "onnx-runtime-cuda-version-guard",
  "onnx-runtime-einsum-conformance",
  "onnx-runtime-ep-api",
  "onnx-runtime-ep-cpu",
@@ -3244,12 +3232,12 @@ name = "onnx-runtime-ep-cuda-plugin"
 version = "0.1.0-dev.6"
 dependencies = [
  "libloading 0.8.9",
- "onnx-genai-ort-sys",
  "onnx-runtime-cuda-memory",
  "onnx-runtime-ep-api",
  "onnx-runtime-ep-cuda",
  "onnx-runtime-ep-plugin",
  "onnx-runtime-ir",
+ "onnx-runtime-ort-sys",
  "onnx-runtime-ort-testkit",
  "onnx-std",
 ]
@@ -3287,7 +3275,6 @@ version = "0.1.0-dev.6"
 dependencies = [
  "libc",
  "libloading 0.8.9",
- "onnx-genai-ort-sys",
  "onnx-runtime-ep-api",
  "onnx-runtime-ep-cpu",
  "onnx-runtime-ir",
@@ -3295,6 +3282,7 @@ dependencies = [
  "onnx-runtime-memory-api",
  "onnx-runtime-memory-governor",
  "onnx-runtime-optimizer",
+ "onnx-runtime-ort-sys",
  "onnx-runtime-ort-testkit",
  "onnx-runtime-shape-inference",
  "onnx-runtime-tracer",
@@ -3307,12 +3295,12 @@ name = "onnx-runtime-ep-shared-mock-plugin"
 version = "0.1.0-dev.6"
 dependencies = [
  "libloading 0.8.9",
- "onnx-genai-ort-sys",
  "onnx-runtime-ep-api",
  "onnx-runtime-ep-cpu",
  "onnx-runtime-ep-plugin",
  "onnx-runtime-ir",
  "onnx-runtime-memory-governor",
+ "onnx-runtime-ort-sys",
  "onnx-runtime-ort-testkit",
  "onnx-runtime-session",
  "onnx-std",
@@ -3421,12 +3409,22 @@ dependencies = [
 ]
 
 [[package]]
+name = "onnx-runtime-ort-sys"
+version = "0.1.0-dev.6"
+dependencies = [
+ "bindgen",
+ "libloading 0.8.9",
+ "sha2",
+ "zip",
+]
+
+[[package]]
 name = "onnx-runtime-ort-testkit"
 version = "0.1.0-dev.6"
 dependencies = [
  "libloading 0.8.9",
- "onnx-genai-ort-sys",
  "onnx-runtime-ir",
+ "onnx-runtime-ort-sys",
 ]
 
 [[package]]
@@ -3516,7 +3514,7 @@ dependencies = [
  "ittapi",
  "libc",
  "libloading 0.8.9",
- "onnx-genai-cuda-version-guard",
+ "onnx-runtime-cuda-version-guard",
  "prost",
  "serde",
  "serde_json",

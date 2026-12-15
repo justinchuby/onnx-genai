@@ -27,30 +27,28 @@ native-cuda = [
 # (CUDA 13) plus the cudarc GPU sampler in `onnx-genai-ort`, WITHOUT the
 # nxrt-native CUDA kernel crate. This is what the `onnx-genai-server` wheel's
 # CUDA build uses; GPU ONNX Runtime comes from the `onnxruntime-gpu` wheel.
-ort-cuda = ["onnx-genai-ort/cuda", "onnx-genai-engine/ort-cuda"]
-# CUDA API version passthroughs, forwarded through every CUDA-capable dependency.
-# Use `--no-default-features` and enable exactly one when overriding CUDA 13.0.
+ort-cuda = ["onnx-genai-engine/ort-cuda"]
+# CUDA API version passthroughs, forwarded through `onnx-genai-engine` (which
+# forwards `onnx-genai-ort` and the runtime CUDA crates) plus this crate's own
+# optional CUDA deps. Use `--no-default-features` and enable exactly one when
+# overriding CUDA 13.0.
 cuda-12060 = [
     "cudarc?/cuda-12060",
-    "onnx-genai-ort/cuda-12060",
     "onnx-genai-engine/cuda-12060",
     "onnx-runtime-cuda-memory?/cuda-12060",
 ]
 cuda-12080 = [
     "cudarc?/cuda-12080",
-    "onnx-genai-ort/cuda-12080",
     "onnx-genai-engine/cuda-12080",
     "onnx-runtime-cuda-memory?/cuda-12080",
 ]
 cuda-12090 = [
     "cudarc?/cuda-12090",
-    "onnx-genai-ort/cuda-12090",
     "onnx-genai-engine/cuda-12090",
     "onnx-runtime-cuda-memory?/cuda-12090",
 ]
 cuda-13000 = [
     "cudarc?/cuda-13000",
-    "onnx-genai-ort/cuda-13000",
     "onnx-genai-engine/cuda-13000",
     "onnx-runtime-cuda-memory?/cuda-13000",
 ]

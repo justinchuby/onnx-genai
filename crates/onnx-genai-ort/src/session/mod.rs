@@ -170,7 +170,7 @@ fn prune_failed_provider_from_candidates(
 }
 
 fn query_node_cpu_fallback_used(
-    _session: NonNull<onnx_genai_ort_sys::OrtSession>,
+    _session: NonNull<onnx_runtime_ort_sys::OrtSession>,
     allowed: bool,
 ) -> Option<bool> {
     if !allowed {
@@ -285,11 +285,11 @@ fn create_session_with_provider_fallback(
     create_session: impl Fn(
         &SessionOptions,
     ) -> std::result::Result<
-        *mut onnx_genai_ort_sys::OrtSession,
+        *mut onnx_runtime_ort_sys::OrtSession,
         SessionAttemptError,
     >,
 ) -> Result<(
-    *mut onnx_genai_ort_sys::OrtSession,
+    *mut onnx_runtime_ort_sys::OrtSession,
     SessionOptions,
     bool,
     Vec<SkippedExecutionProvider>,
@@ -402,7 +402,7 @@ fn create_session_with_provider_fallback(
 
 /// An ORT inference session (a loaded model).
 pub struct Session {
-    ptr: NonNull<onnx_genai_ort_sys::OrtSession>,
+    ptr: NonNull<onnx_runtime_ort_sys::OrtSession>,
     _model_path: String,
     input_names: Vec<String>,
     output_names: Vec<String>,
@@ -493,7 +493,7 @@ impl Session {
         )?;
         let api = crate::error::api()?;
         let create_session = |opts: &SessionOptions| -> std::result::Result<
-            *mut onnx_genai_ort_sys::OrtSession,
+            *mut onnx_runtime_ort_sys::OrtSession,
             SessionAttemptError,
         > {
             let session_options = RawSessionOptions::new(env, opts)?;
@@ -599,7 +599,7 @@ impl Session {
         // Every attempt consumes this same admitted snapshot. Resource config
         // retains the original model directory without reopening the model file.
         let create_session = |opts: &SessionOptions| -> std::result::Result<
-            *mut onnx_genai_ort_sys::OrtSession,
+            *mut onnx_runtime_ort_sys::OrtSession,
             SessionAttemptError,
         > {
             let session_options = RawSessionOptions::new(env, opts)?;
@@ -637,7 +637,7 @@ impl Session {
     /// Record a freshly created ORT session together with the provider outcome
     /// that produced it, querying the graph I/O and CPU-fallback placement once.
     fn from_created_session(
-        ptr: *mut onnx_genai_ort_sys::OrtSession,
+        ptr: *mut onnx_runtime_ort_sys::OrtSession,
         model_path: String,
         effective_options: &SessionOptions,
         cpu_fallback_used: bool,
@@ -692,7 +692,7 @@ impl Session {
             .collect::<Result<_>>()?;
         let input_name_ptrs: Vec<*const std::ffi::c_char> =
             input_names.iter().map(|name| name.as_ptr()).collect();
-        let input_value_ptrs: Vec<*const onnx_genai_ort_sys::OrtValue> = inputs
+        let input_value_ptrs: Vec<*const onnx_runtime_ort_sys::OrtValue> = inputs
             .iter()
             .map(|(_, value)| value.as_ptr())
             .collect::<Result<_>>()?;
@@ -1018,7 +1018,7 @@ impl Session {
         result
     }
 
-    pub(crate) fn as_mut_ptr(&self) -> *mut onnx_genai_ort_sys::OrtSession {
+    pub(crate) fn as_mut_ptr(&self) -> *mut onnx_runtime_ort_sys::OrtSession {
         self.ptr.as_ptr()
     }
 
@@ -1317,7 +1317,7 @@ unsafe impl Send for Session {}
 unsafe impl Sync for Session {}
 
 struct RawSessionOptions {
-    ptr: NonNull<onnx_genai_ort_sys::OrtSessionOptions>,
+    ptr: NonNull<onnx_runtime_ort_sys::OrtSessionOptions>,
 }
 
 impl RawSessionOptions {
@@ -1357,10 +1357,10 @@ impl RawSessionOptions {
 
         if let Some(set_opt) = api.SetSessionGraphOptimizationLevel {
             let level = match options.optimization_level {
-                0 => onnx_genai_ort_sys::ORT_DISABLE_ALL,
-                1 => onnx_genai_ort_sys::ORT_ENABLE_BASIC,
-                2 => onnx_genai_ort_sys::ORT_ENABLE_EXTENDED,
-                _ => onnx_genai_ort_sys::ORT_ENABLE_ALL,
+                0 => onnx_runtime_ort_sys::ORT_DISABLE_ALL,
+                1 => onnx_runtime_ort_sys::ORT_ENABLE_BASIC,
+                2 => onnx_runtime_ort_sys::ORT_ENABLE_EXTENDED,
+                _ => onnx_runtime_ort_sys::ORT_ENABLE_ALL,
             };
             // SAFETY: `this.ptr` is a valid session options handle.
             crate::error::check_status(unsafe { set_opt(this.ptr.as_ptr(), level) })?;
@@ -1397,7 +1397,7 @@ impl RawSessionOptions {
         Ok(this)
     }
 
-    fn as_ptr(&self) -> *const onnx_genai_ort_sys::OrtSessionOptions {
+    fn as_ptr(&self) -> *const onnx_runtime_ort_sys::OrtSessionOptions {
         self.ptr.as_ptr()
     }
 }
@@ -1419,7 +1419,7 @@ enum IoKind {
 }
 
 fn query_io(
-    session: *const onnx_genai_ort_sys::OrtSession,
+    session: *const onnx_runtime_ort_sys::OrtSession,
     kind: IoKind,
 ) -> Result<Vec<TensorInfo>> {
     let api = crate::error::api()?;
@@ -1446,7 +1446,7 @@ fn query_io(
 }
 
 fn query_one_io(
-    session: *const onnx_genai_ort_sys::OrtSession,
+    session: *const onnx_runtime_ort_sys::OrtSession,
     kind: &IoKind,
     index: usize,
 ) -> Result<TensorInfo> {
@@ -1513,7 +1513,7 @@ fn query_one_io(
 }
 
 fn tensor_info_from_type_info(
-    type_info: *mut onnx_genai_ort_sys::OrtTypeInfo,
+    type_info: *mut onnx_runtime_ort_sys::OrtTypeInfo,
 ) -> Result<(DataType, Vec<i64>)> {
     if type_info.is_null() {
         return Err(OrtError::NullPointer);
@@ -1541,7 +1541,7 @@ fn tensor_info_from_type_info(
         ));
     }
 
-    let mut dtype = onnx_genai_ort_sys::ONNX_TENSOR_ELEMENT_DATA_TYPE_UNDEFINED;
+    let mut dtype = onnx_runtime_ort_sys::ONNX_TENSOR_ELEMENT_DATA_TYPE_UNDEFINED;
     // SAFETY: `tensor_info` is borrowed from `type_info` and valid here.
     crate::error::check_status(unsafe { get_type(tensor_info, &mut dtype) })?;
     let dtype = DataType::from_onnx(dtype as i32).filter(|&d| onnx_genai_model_io::dtype::require_workflow_dtype(d).is_ok()).ok_or_else(||OrtError::InvalidArgument(format!("unsupported workflow port dtype {dtype}; use an explicitly supported fixed-width tensor port")))?;

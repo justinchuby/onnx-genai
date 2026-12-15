@@ -24,9 +24,9 @@
 
 use std::ffi::{CStr, c_void};
 
-use onnx_genai_ort_sys as ort;
 use onnx_runtime_ep_api::tensor::{DevicePtr, DevicePtrMut, TensorMut, TensorView};
 use onnx_runtime_ir::{DataType, DeviceId, DeviceType};
+use onnx_runtime_ort_sys as ort;
 
 use crate::dim_vec::DimVec;
 
@@ -2706,10 +2706,11 @@ mod constant_input_cache_tests {
 
         // Call 1 (cold): queries shape+data+mem_info for both inputs (3 each).
         unsafe {
-            let sources = ComputeInputSources::discover(&api, (&ctx as *const MockCtx).cast());
+            let ctx_ptr = std::ptr::addr_of_mut!(ctx);
+            let sources = ComputeInputSources::discover(&api, ctx_ptr.cast_const().cast());
             read_inputs_into_with_cache(
                 &api,
-                (&mut ctx as *mut MockCtx).cast(),
+                ctx_ptr.cast(),
                 &mut inputs,
                 &constant_slots,
                 sources,
@@ -2727,10 +2728,11 @@ mod constant_input_cache_tests {
         const_a.queries.store(0, Ordering::Relaxed);
         dyn_val.queries.store(0, Ordering::Relaxed);
         unsafe {
-            let sources = ComputeInputSources::discover(&api, (&ctx as *const MockCtx).cast());
+            let ctx_ptr = std::ptr::addr_of_mut!(ctx);
+            let sources = ComputeInputSources::discover(&api, ctx_ptr.cast_const().cast());
             read_inputs_into_with_cache(
                 &api,
-                (&mut ctx as *mut MockCtx).cast(),
+                ctx_ptr.cast(),
                 &mut inputs,
                 &constant_slots,
                 sources,
@@ -2753,10 +2755,11 @@ mod constant_input_cache_tests {
         const_b.queries.store(0, Ordering::Relaxed);
         dyn_val.queries.store(0, Ordering::Relaxed);
         unsafe {
-            let sources = ComputeInputSources::discover(&api, (&ctx as *const MockCtx).cast());
+            let ctx_ptr = std::ptr::addr_of_mut!(ctx);
+            let sources = ComputeInputSources::discover(&api, ctx_ptr.cast_const().cast());
             read_inputs_into_with_cache(
                 &api,
-                (&mut ctx as *mut MockCtx).cast(),
+                ctx_ptr.cast(),
                 &mut inputs,
                 &constant_slots,
                 sources,
@@ -2794,10 +2797,11 @@ mod constant_input_cache_tests {
         let mut inputs = Vec::new();
 
         unsafe {
-            let sources = ComputeInputSources::discover(&api, (&ctx as *const MockCtx).cast());
+            let ctx_ptr = std::ptr::addr_of_mut!(ctx);
+            let sources = ComputeInputSources::discover(&api, ctx_ptr.cast_const().cast());
             read_inputs_into_with_cache(
                 &api,
-                (&mut ctx as *mut MockCtx).cast(),
+                ctx_ptr.cast(),
                 &mut inputs,
                 &constant_slots,
                 sources,
@@ -2812,10 +2816,11 @@ mod constant_input_cache_tests {
         ctx.vals[0] = &recycled_wrapper;
         inputs.clear();
         unsafe {
-            let sources = ComputeInputSources::discover(&api, (&ctx as *const MockCtx).cast());
+            let ctx_ptr = std::ptr::addr_of_mut!(ctx);
+            let sources = ComputeInputSources::discover(&api, ctx_ptr.cast_const().cast());
             read_inputs_into_with_cache(
                 &api,
-                (&mut ctx as *mut MockCtx).cast(),
+                ctx_ptr.cast(),
                 &mut inputs,
                 &constant_slots,
                 sources,

@@ -15,22 +15,22 @@ default = ["cuda-13000"]
 cuda = ["onnx-runtime-cuda-memory/cuda"]
 cuda-12060 = [
     "cudarc/cuda-12060",
-    "onnx-genai-cuda-version-guard/cuda-12060",
+    "onnx-runtime-cuda-version-guard/cuda-12060",
     "onnx-runtime-cuda-memory/cuda-12060",
 ]
 cuda-12080 = [
     "cudarc/cuda-12080",
-    "onnx-genai-cuda-version-guard/cuda-12080",
+    "onnx-runtime-cuda-version-guard/cuda-12080",
     "onnx-runtime-cuda-memory/cuda-12080",
 ]
 cuda-12090 = [
     "cudarc/cuda-12090",
-    "onnx-genai-cuda-version-guard/cuda-12090",
+    "onnx-runtime-cuda-version-guard/cuda-12090",
     "onnx-runtime-cuda-memory/cuda-12090",
 ]
 cuda-13000 = [
     "cudarc/cuda-13000",
-    "onnx-genai-cuda-version-guard/cuda-13000",
+    "onnx-runtime-cuda-version-guard/cuda-13000",
     "onnx-runtime-cuda-memory/cuda-13000",
 ]
 # Opt-in for real CUDA integration tests. Without this feature they are reported as ignored.
@@ -55,11 +55,11 @@ thiserror = { workspace = true }
 half = { workspace = true }
 libloading = { workspace = true }
 arc-swap = { workspace = true }
-# Canonical CUDA runtime (`cudart`) library-name table lives here, shared with
-# `onnx-genai-ort` so the two loaders can never drift (issue #1180). The table
-# is platform data independent of which CUDA API version the bindings target, so
-# no `cuda-*` feature is forwarded here.
-onnx-genai-cuda-version-guard = { path = "../onnx-genai-cuda-version-guard", version = "=0.1.0-dev.6" }
+# Canonical CUDA runtime (`cudart`) library-name table and compile-time CUDA
+# version guard live here, shared with `onnx-genai-ort` so the two loaders can
+# never drift (issue #1180). Enabling `cuda` enforces that exactly one `cuda-*`
+# feature is selected without needing a separate unused build-dependency.
+onnx-runtime-cuda-version-guard = { path = "../onnx-runtime-cuda-version-guard", version = "=0.1.0-dev.6", features = ["cuda"] }
 
 # cudarc: pure-Rust CUDA bindings (docs/architecture/ORT2.md §15.2). `dynamic-loading` means
 # `cargo build` needs NO CUDA toolkit — the driver and cuBLASLt are dlopen'd at
@@ -82,9 +82,6 @@ onnx-runtime-shape-inference = { workspace = true }
 onnx-runtime-cuda-memory = { path = "../onnx-runtime-cuda-memory", version = "=0.1.0-dev.6", default-features = false }
 onnx-runtime-memory-governor = { workspace = true }
 onnx-runtime-paged-attention-conformance = { path = "../onnx-runtime-paged-attention-conformance", version = "=0.1.0-dev.6" }
-
-[build-dependencies]
-onnx-genai-cuda-version-guard = { path = "../onnx-genai-cuda-version-guard", version = "=0.1.0-dev.6", features = ["cuda"] }
 
 [lints]
 workspace = true

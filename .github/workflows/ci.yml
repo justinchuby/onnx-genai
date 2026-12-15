@@ -287,7 +287,7 @@ jobs:
         run: >-
           cc -std=c11 -Wall -Wextra -Werror -fsyntax-only
           -Icrates/onnx-runtime-ep-api/include
-          -Icrates/onnx-genai-ort/ort-sys/third_party/onnxruntime/include
+          -Icrates/onnx-runtime-ort-sys/third_party/onnxruntime/include
           .github/tests/resources_header.c
 
       - name: Check resource plugin header as C++17
@@ -295,7 +295,7 @@ jobs:
         run: >-
           c++ -x c++ -std=c++17 -Wall -Wextra -Werror -fsyntax-only
           -Icrates/onnx-runtime-ep-api/include
-          -Icrates/onnx-genai-ort/ort-sys/third_party/onnxruntime/include
+          -Icrates/onnx-runtime-ort-sys/third_party/onnxruntime/include
           .github/tests/resources_header.c
 
       - name: Check vendored grammar compiler provenance
@@ -369,7 +369,7 @@ jobs:
       # expands to nothing and leaves a bare `cargo test`, which exits 0 having
       # tested cargo's `default-members` instead of this lane's set -- for this
       # lane that silently drops 14 crates (the whole plugin/ABI surface) and
-      # pulls in `onnx-genai-ort-sys`, which the DENYLIST exists to keep out.
+      # pulls in `onnx-runtime-ort-sys`, which the DENYLIST exists to keep out.
       # The assignment makes a non-zero resolver exit fail the step under
       # `set -e`; the `test -n` covers a resolver that succeeds but prints
       # nothing. `verify` cannot catch this: it never reads this file, so a
@@ -625,7 +625,7 @@ jobs:
       # instruction above it said to first "confirm its normal+dev dependency
       # tree contains no ort-sys/CUDA dependency". That premise was false, and
       # measurably so: `onnx-runtime-ep-cpu` and `onnx-runtime-ep-api` were both
-      # on that list and both pull `onnx-genai-ort-sys`. It does not matter,
+      # on that list and both pull `onnx-runtime-ort-sys`. It does not matter,
       # because `cargo clippy` only ever *checks* -- it never links and never
       # runs a test binary -- so the constraint that splits the test lanes into
       # offline/ort-backed has no force here. The rule cost 21 tested crates
@@ -872,7 +872,7 @@ jobs:
         shell: bash
         run: |
           reference_dir="$RUNNER_TEMP/nxrt-ort-reference"
-          cargo run --locked -p onnx-genai-ort-sys --example provision_runtime -- "$reference_dir"
+          cargo run --locked -p onnx-runtime-ort-sys --example provision_runtime -- "$reference_dir"
           reference_lib="$reference_dir/lib"
           echo "ONNX_GENAI_ORT_LIB_DIR=$reference_lib" >> "$GITHUB_ENV"
           echo "NXRT_ORT_LIB_DIR=$reference_lib" >> "$GITHUB_ENV"
@@ -983,7 +983,7 @@ jobs:
       - name: Fetch the locked dependency graph
         run: cargo fetch --locked
       # Never replace these explicit packages with bare `cargo test` or
-      # `--workspace`: that selects onnx-genai-ort-sys, whose reference tests
+      # `--workspace`: that selects onnx-runtime-ort-sys, whose reference tests
       # require a separately provisioned ONNX Runtime distribution. The list is
       # derived from cargo metadata and the commented deny-list in
       # `.github/scripts/workspace_test_packages.py`, so new offline workspace
@@ -1284,7 +1284,7 @@ jobs:
         shell: bash
         run: |
           reference_dir="$RUNNER_TEMP/nxrt-ort-reference"
-          cargo run --locked -p onnx-genai-ort-sys --example provision_runtime -- "$reference_dir"
+          cargo run --locked -p onnx-runtime-ort-sys --example provision_runtime -- "$reference_dir"
           reference_lib="$reference_dir/lib"
           echo "ONNX_GENAI_ORT_LIB_DIR=$reference_lib" >> "$GITHUB_ENV"
           echo "NXRT_ORT_LIB_DIR=$reference_lib" >> "$GITHUB_ENV"
@@ -1437,7 +1437,7 @@ jobs:
       # CUDA uses dynamic loading, so compile coverage needs no GPU or toolkit.
       # The CUDA integration tests are compiled and reported as ignored unless
       # the `gpu-tests` feature is enabled on a real CUDA runner. ORT-linked
-      # crates stay out of portable execution because onnx-genai-ort-sys
+      # crates stay out of portable execution because onnx-runtime-ort-sys
       # downloads native ORT; the inventory step below deliberately pays that
       # setup cost to compile (but not execute) the CUDA plugin E2E target.
       # onnx-runtime-python's feature check here provides compile coverage for
@@ -1673,7 +1673,7 @@ jobs:
       # but ep-cuda tests require a CUDA runtime/GPU and must not join the
       # portable test lane. This lane intentionally excludes macOS, where CUDA
       # is unsupported. ORT-linked crates also stay out of portable tests because
-      # onnx-genai-ort-sys downloads native ORT; onnx-runtime-python's feature
+      # onnx-runtime-ort-sys downloads native ORT; onnx-runtime-python's feature
       # check here provides compile coverage for that integration path.
       - name: Check CUDA execution provider and Python feature
         run: >-

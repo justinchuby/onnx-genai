@@ -33,10 +33,10 @@
 
 use core::ffi::c_void;
 use core::ptr::NonNull;
-use onnx_genai_ort_sys as ort;
 use onnx_runtime_ep_api::HostParallel;
 use onnx_runtime_ep_api::host_parallel;
 use onnx_runtime_ep_api::host_parallel::HOST_HELPED;
+use onnx_runtime_ort_sys as ort;
 use std::panic::AssertUnwindSafe;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 

@@ -8,9 +8,9 @@ use std::ptr;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
-use onnx_genai_ort_sys as ort;
 use onnx_runtime_ep_api::provider::ExecutionProvider;
 use onnx_runtime_ir::{DataType, DeviceType, NodeIndex};
+use onnx_runtime_ort_sys as ort;
 
 /// Shared lifetime of a facade-owned provider. Final release, rather than any
 /// particular ORT callback, owns shutdown. Compiled info/state can outlive a facade.
