@@ -48,6 +48,7 @@ members = [
     "crates/onnx-runtime-ep-api",
     "crates/onnx-runtime-ep-cpu",
     "crates/onnx-runtime-operator-selection",
+    "crates/onnx-runtime-cuda-version-guard",
     "crates/onnx-runtime-ep-cuda",
     "crates/onnx-runtime-cost-model",
     "crates/onnx-runtime-eager",
@@ -59,7 +60,6 @@ members = [
 
     # ── Python packaging + unified CLI (onnx-genai / onnx-genai-server wheels) ──
     "crates/onnx-genai-cli",
-    "crates/onnx-genai-cuda-version-guard",
 
     # ── Protocol conformance framework (new — see docs/memory/PRESSURE_PROTOCOL_IMPL.md) ──
     "crates/onnx-runtime-protocol-trace",

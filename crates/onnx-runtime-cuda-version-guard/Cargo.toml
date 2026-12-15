@@ -1,6 +1,6 @@
 [package]
-name = "onnx-genai-cuda-version-guard"
-description = "Build-time CUDA binding version guard for onnx-genai crates"
+name = "onnx-runtime-cuda-version-guard"
+description = "Build-time CUDA binding version guard and shared library discovery tables for onnx-runtime/onnx-genai crates"
 version.workspace = true
 edition.workspace = true
 license.workspace = true

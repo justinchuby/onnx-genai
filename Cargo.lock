@@ -2612,10 +2612,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "onnx-genai-cuda-version-guard"
-version = "0.1.0-dev.6"
-
-[[package]]
 name = "onnx-genai-engine"
 version = "0.1.0-dev.6"
 dependencies = [
@@ -2788,12 +2784,12 @@ version = "0.1.0-dev.6"
 dependencies = [
  "half",
  "libloading 0.8.9",
- "onnx-genai-cuda-version-guard",
  "onnx-genai-metadata",
  "onnx-genai-minijinja",
  "onnx-genai-minijinja-contrib",
  "onnx-genai-tokenizers",
  "onnx-model-package",
+ "onnx-runtime-cuda-version-guard",
  "onnx-runtime-ir",
  "onnx-runtime-loader",
  "onnx-runtime-memory-api",
@@ -2814,7 +2810,6 @@ dependencies = [
  "cudarc",
  "half",
  "libloading 0.8.9",
- "onnx-genai-cuda-version-guard",
  "onnx-genai-kv",
  "onnx-genai-metadata",
  "onnx-genai-model-io",
@@ -2822,6 +2817,7 @@ dependencies = [
  "onnx-genai-runtime-config",
  "onnx-model-package",
  "onnx-runtime-cuda-memory",
+ "onnx-runtime-cuda-version-guard",
  "onnx-runtime-loader",
  "onnx-runtime-memory-api",
  "onnx-runtime-memory-governor",
@@ -3122,6 +3118,10 @@ dependencies = [
 ]
 
 [[package]]
+name = "onnx-runtime-cuda-version-guard"
+version = "0.1.0-dev.6"
+
+[[package]]
 name = "onnx-runtime-dlpack"
 version = "0.1.0-dev.6"
 
@@ -3161,7 +3161,6 @@ dependencies = [
  "onnx-runtime-loader",
  "onnx-runtime-memory-api",
  "onnx-runtime-memory-governor",
- "onnx-runtime-ort-testkit",
  "onnx-runtime-tracer",
  "thiserror 2.0.21",
 ]
@@ -3222,8 +3221,8 @@ dependencies = [
  "cudarc",
  "half",
  "libloading 0.8.9",
- "onnx-genai-cuda-version-guard",
  "onnx-runtime-cuda-memory",
+ "onnx-runtime-cuda-version-guard",
  "onnx-runtime-einsum-conformance",
  "onnx-runtime-ep-api",
  "onnx-runtime-ep-cpu",
@@ -3516,7 +3515,7 @@ dependencies = [
  "ittapi",
  "libc",
  "libloading 0.8.9",
- "onnx-genai-cuda-version-guard",
+ "onnx-runtime-cuda-version-guard",
  "prost",
  "serde",
  "serde_json",

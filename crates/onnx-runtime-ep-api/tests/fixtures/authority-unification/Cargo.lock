@@ -509,10 +509,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "9f7c3e4beb33f85d45ae3e3a1792185706c8e16d043238c593331cc7cd313b50"
 
 [[package]]
-name = "onnx-genai-cuda-version-guard"
-version = "0.1.0-dev.6"
-
-[[package]]
 name = "onnx-genai-ort-sys"
 version = "0.1.0-dev.6"
 dependencies = [
@@ -535,6 +531,10 @@ dependencies = [
  "onnx-runtime-virtual-memory",
  "thiserror 2.0.20",
 ]
+
+[[package]]
+name = "onnx-runtime-cuda-version-guard"
+version = "0.1.0-dev.6"
 
 [[package]]
 name = "onnx-runtime-ep-api"
@@ -581,8 +581,8 @@ dependencies = [
  "cudarc",
  "half",
  "libloading 0.8.9",
- "onnx-genai-cuda-version-guard",
  "onnx-runtime-cuda-memory",
+ "onnx-runtime-cuda-version-guard",
  "onnx-runtime-ep-api",
  "onnx-runtime-ep-cpu",
  "onnx-runtime-ir",
@@ -668,7 +668,6 @@ version = "0.1.0-dev.6"
 dependencies = [
  "half",
  "libloading 0.8.9",
- "onnx-genai-runtime-config",
  "onnx-runtime-ep-api",
  "onnx-runtime-ep-cpu",
  "onnx-runtime-ep-cuda",
