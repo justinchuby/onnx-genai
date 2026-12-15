@@ -352,9 +352,13 @@ impl DFlash2Facts {
                 if let Some(meta) = trunk.tensors.get("output.weight") {
                     (to_binding("output.weight", meta)?, true, false)
                 } else if let Some(meta) = trunk.tensors.get("token_embd.weight") {
-                    // Use a distinct ONNX initializer name so a sidecar-owned
-                    // `token_embd.weight` can never shadow the borrowed trunk head.
-                    (to_binding("trunk.tied_output.weight", meta)?, true, true)
+                    if shared_token_embd {
+                        // Both embedding and tied head come from the trunk's single `token_embd.weight`.
+                        (to_binding("token_embd.weight", meta)?, true, false)
+                    } else {
+                        // Sidecar owns `token_embd.weight`: use a distinct initializer name for the borrowed trunk head.
+                        (to_binding("trunk.tied_output.weight", meta)?, true, true)
+                    }
                 } else {
                     return Err(invalid(
                         "output.weight",

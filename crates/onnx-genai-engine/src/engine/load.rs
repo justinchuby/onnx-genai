@@ -2638,7 +2638,11 @@ impl Engine {
         let trunk_supports_dflash2 =
             native_session.has_hidden_tap_output() && native_session.has_verify_trace_outputs();
         let trunk_tap_layers = if trunk_supports_dflash2 {
-            super::prepared_import::QWEN4_DFLASH2_DEFAULT_TAPS.to_vec()
+            prepared
+                .import()
+                .map(|imp| imp.exported_tap_layers.clone())
+                .filter(|v| !v.is_empty())
+                .unwrap_or_else(|| super::prepared_import::QWEN4_DFLASH2_DEFAULT_TAPS.to_vec())
         } else {
             Vec::new()
         };
@@ -2694,6 +2698,26 @@ impl Engine {
                 trunk_tap_layers
             );
             pool.install_dflash2(runner);
+        }
+        if let Some(eagle3_path) = &config.speculative_pool.eagle3_sidecar {
+            if !trunk_supports_dflash2 {
+                anyhow::bail!(
+                    "cannot load --eagle3-model '{}': trunk does not export hidden_tap_features and verify trajectories",
+                    eagle3_path.display()
+                );
+            }
+            let runner = crate::native_speculative::eagle3::GgufEagle3Runner::load_from_gguf(
+                eagle3_path,
+                &trunk_gguf_sources,
+                &trunk_tap_layers,
+                native_device.clone(),
+                config.context_limit,
+                config.gguf_import.kv_storage,
+                &config.gguf_import,
+                &config.onnx_load_limits,
+                &governor,
+            )?;
+            pool.install_eagle3(runner);
         }
         pool.validate_mode(
             &config.speculative_mode,

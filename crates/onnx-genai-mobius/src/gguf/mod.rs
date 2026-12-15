@@ -16,6 +16,7 @@ mod source_values;
 pub use companion::CompanionModelConfig;
 mod dense;
 pub mod dflash;
+pub mod eagle3;
 mod exaone;
 mod gemma2;
 mod gemma2_companion;
@@ -60,6 +61,26 @@ pub struct BuildOptions {
     pub max_nodes: usize,
     pub max_inline_bytes: usize,
 }
+/// Build the stateless `encoder` and 1-layer `decoder` ONNX graphs for a GGUF
+/// EAGLE-3 speculative sidecar, resolving omitted `token_embd.weight` /
+/// `output.weight` zero-copy from `trunk_group`.
+pub fn build_eagle3_sidecar(
+    eagle3_group: &AdmittedGgufGroup<'_>,
+    trunk_group: Option<&AdmittedGgufGroup<'_>>,
+    options: BuildOptions,
+) -> Result<crate::models::eagle3::BuiltEagle3Models> {
+    let facts = eagle3::Eagle3Facts::from_indices(
+        &eagle3_group.index().index,
+        trunk_group.map(|g| &g.index().index),
+        options.max_tensors,
+    )?;
+    let limits = crate::builder::Limits {
+        max_nodes: options.max_nodes,
+        max_inline_bytes: options.max_inline_bytes,
+    };
+    crate::models::eagle3::build_eagle3_models(&facts, limits, options.cache_dtype)
+}
+
 /// Build the stateless `inject` and fixed-block `draft` ONNX graphs for a
 /// DFlash2 speculative sidecar GGUF, resolving shared `token_embd.weight` and
 /// `output.weight` zero-copy from `trunk_group` when omitted by the sidecar.
