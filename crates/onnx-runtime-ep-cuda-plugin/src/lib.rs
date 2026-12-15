@@ -295,22 +295,26 @@ mod cuda_impl {
     /// EP's real registry so the caller advertises each kernel under its true
     /// domain.
     pub(crate) fn construct_ep_with_stream() -> Result<ConstructedEp, String> {
-        construct_ep(None)
+        construct_ep(None, None)
     }
 
     pub(crate) fn construct_ep(
         governed: Option<onnx_runtime_ep_api::abi::ForeignDeviceGovernor>,
+        per_factory_config: Option<super::PluginPreFactoryConfig>,
     ) -> Result<ConstructedEp, String> {
         super::WHEEL_SEARCH
             .lock()
             .map_err(|_| "CUDA wheel configuration panicked; restart with a fresh plugin image")?
             .begin_probe();
-        let cfg = super::PLUGIN_CONFIG
-            .lock()
-            .map_err(
-                |_| "CUDA plugin configuration lock poisoned; restart with a fresh plugin image",
-            )?
-            .clone();
+        let cfg = match per_factory_config {
+            Some(explicit) => explicit,
+            None => super::PLUGIN_CONFIG
+                .lock()
+                .map_err(
+                    |_| "CUDA plugin configuration lock poisoned; restart with a fresh plugin image",
+                )?
+                .clone(),
+        };
         let configured_ordinal = cfg.ordinal.unwrap_or(0);
         let configured_policy = cfg.offload_policy;
         let ep = match governed {
@@ -504,7 +508,7 @@ pub unsafe extern "C" fn CreateEpFactories(
     max_factories: usize,
     out_num: *mut usize,
 ) -> *mut onnx_runtime_ep_plugin::onnx_runtime_ort_sys::OrtStatus {
-    unsafe { create_factories(api_base, out_factories, max_factories, out_num, None) }
+    unsafe { create_factories(api_base, out_factories, max_factories, out_num, None, None) }
 }
 
 unsafe fn create_factories(
@@ -513,6 +517,7 @@ unsafe fn create_factories(
     max_factories: usize,
     out_num: *mut usize,
     governed: Option<onnx_runtime_ep_api::abi::ForeignDeviceGovernor>,
+    per_factory_config: Option<PluginPreFactoryConfig>,
 ) -> *mut onnx_runtime_ep_plugin::onnx_runtime_ort_sys::OrtStatus {
     use onnx_runtime_ep_plugin::onnx_runtime_ort_sys as ort;
     #[derive(Default)]
@@ -529,7 +534,13 @@ unsafe fn create_factories(
 
     let out_num_raw = out_num;
     // Used only with `cuda` feature; suppress warnings for non-cuda builds.
-    let _ = (api_base, max_factories, out_factories, &governed);
+    let _ = (
+        api_base,
+        max_factories,
+        out_factories,
+        &governed,
+        &per_factory_config,
+    );
     let result = ::std::panic::catch_unwind(::std::panic::AssertUnwindSafe(|| {
         // Initialize the host API early so diagnostic error statuses can be
         // delivered to ORT. Without this, `panic_to_fail_status` returns null
@@ -573,7 +584,7 @@ unsafe fn create_factories(
             // Attempt to construct the CUDA EP. If no GPU is available, fail
             // closed with an actionable error.
             let (ep, stream_handle, entries, preflight, owned_capture_active) =
-                match cuda_impl::construct_ep(governed) {
+                match cuda_impl::construct_ep(governed, per_factory_config) {
                     Ok(tuple) => tuple,
                     Err(msg) => {
                         unsafe {
@@ -753,9 +764,8 @@ impl WheelSearch {
 static WHEEL_SEARCH: std::sync::Mutex<WheelSearch> =
     std::sync::Mutex::new(WheelSearch::Unconfigured);
 
-#[cfg(feature = "cuda")]
 #[derive(Clone, Default)]
-struct PluginPreFactoryConfig {
+pub(crate) struct PluginPreFactoryConfig {
     ordinal: Option<u32>,
     offload_policy: Option<onnx_runtime_ep_api::offload::DeviceOffloadPolicy>,
 }
@@ -1121,10 +1131,184 @@ pub unsafe extern "C" fn nxrt_ep_create_governed_factory_v1(
         return std::ptr::null_mut();
     };
     let mut count = 0;
-    unsafe { create_factories(api, out, 1, &mut count, Some(governor)) }
+    unsafe { create_factories(api, out, 1, &mut count, Some(governor), None) }
 }
 
 const _: onnx_runtime_ep_api::abi::CreateGovernedFactoryV1 = nxrt_ep_create_governed_factory_v1;
+
+fn create_status_for_api_base(
+    api_base: *const onnx_runtime_ep_plugin::onnx_runtime_ort_sys::OrtApiBase,
+    message: &str,
+) -> *mut onnx_runtime_ep_plugin::onnx_runtime_ort_sys::OrtStatus {
+    use onnx_runtime_ep_plugin::onnx_runtime_ort_sys as ort;
+    if !api_base.is_null() {
+        // Use the caller's own `OrtApiBase` (trying current version, then stable v1);
+        // never fall back to a process-global API belonging to a different host.
+        let api = unsafe {
+            (*api_base)
+                .GetApi
+                .map(|get_api| {
+                    let v = get_api(ort::ORT_API_VERSION);
+                    if v.is_null() { get_api(1) } else { v }
+                })
+                .unwrap_or(std::ptr::null())
+        };
+        if !api.is_null()
+            && let Some(create) = unsafe { (*api).CreateStatus }
+        {
+            let c_msg = std::ffi::CString::new(message.replace('\0', "\\0")).unwrap_or_default();
+            return unsafe { create(ort::ORT_FAIL, c_msg.as_ptr()) };
+        }
+        return std::ptr::null_mut();
+    }
+    panic_to_fail_status(message)
+}
+
+/// Atomic per-factory constructor taking an optional `GovernedDeviceV1` and
+/// immutable `(keys, values, count)` configuration pairs exclusively for this
+/// factory (never mutating shared `PLUGIN_CONFIG` across concurrent sessions).
+///
+/// # Safety
+/// `api_base` and `out` must satisfy the ORT plugin factory contract; when
+/// `count > 0`, `keys` and `values` must hold `count` readable NUL-terminated
+/// UTF-8 C string pointers.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn nxrt_ep_create_configured_factory_v1(
+    governed: *const onnx_runtime_ep_api::abi::GovernedDeviceV1,
+    _name: *const std::ffi::c_char,
+    api_base: *const onnx_runtime_ep_plugin::onnx_runtime_ort_sys::OrtApiBase,
+    keys: *const *const std::ffi::c_char,
+    values: *const *const std::ffi::c_char,
+    count: usize,
+    out: *mut *mut onnx_runtime_ep_plugin::onnx_runtime_ort_sys::OrtEpFactory,
+) -> *mut onnx_runtime_ep_plugin::onnx_runtime_ort_sys::OrtStatus {
+    if out.is_null() {
+        return create_status_for_api_base(
+            api_base,
+            "nxrt_ep_create_configured_factory_v1: out factory pointer is null",
+        );
+    }
+    unsafe { out.write(std::ptr::null_mut()) };
+
+    let parsed = std::panic::catch_unwind(
+        || -> Result<(Option<Vec<std::path::PathBuf>>, PluginPreFactoryConfig), String> {
+            if count == 0 {
+                return Ok((None, PluginPreFactoryConfig::default()));
+            }
+            if keys.is_null() || values.is_null() {
+                return Err("nxrt_ep_create_configured_factory_v1: keys/values pointer is null for nonzero count".into());
+            }
+            let mut wheel_roots: Option<Vec<std::path::PathBuf>> = None;
+            let mut cfg = PluginPreFactoryConfig::default();
+            for idx in 0..count {
+                let (key, value) = unsafe { (*keys.add(idx), *values.add(idx)) };
+                if key.is_null() || value.is_null() {
+                    return Err(format!(
+                        "nxrt_ep_create_configured_factory_v1: null key or value at index {idx}"
+                    ));
+                }
+                let key_str = unsafe { std::ffi::CStr::from_ptr(key) }
+                    .to_str()
+                    .map_err(|_| {
+                        format!(
+                            "nxrt_ep_create_configured_factory_v1: non-UTF-8 key at index {idx}"
+                        )
+                    })?;
+                let value_cstr = unsafe { std::ffi::CStr::from_ptr(value) };
+                let value_str = value_cstr.to_str().map_err(|_| {
+                    format!("nxrt_ep_create_configured_factory_v1: non-UTF-8 value for '{key_str}'")
+                })?;
+                if key_str == "cuda.wheel_search_paths" {
+                    let paths = parse_wheel_search_paths(value_cstr).ok_or_else(|| {
+                    format!("nxrt_ep_create_configured_factory_v1: '{key_str}' must contain absolute UTF-8 paths")
+                })?;
+                    wheel_roots = Some(paths);
+                } else if key_str == "cuda.device_ordinal" {
+                    let ordinal = value_str.parse::<u32>().map_err(|_| {
+                    format!("nxrt_ep_create_configured_factory_v1: invalid cuda.device_ordinal '{value_str}'")
+                })?;
+                    cfg.ordinal = Some(ordinal);
+                } else if key_str.starts_with("cuda.offload.") {
+                    let policy = cfg.offload_policy.get_or_insert_with(
+                        onnx_runtime_ep_api::offload::DeviceOffloadPolicy::default,
+                    );
+                    let applied = policy
+                        .apply_configure_pair(key_str, value_str)
+                        .map_err(|e| e.to_string())?;
+                    if !applied {
+                        return Err(format!(
+                            "nxrt_ep_create_configured_factory_v1: unknown cuda.offload option '{key_str}'"
+                        ));
+                    }
+                } else {
+                    return Err(format!(
+                        "nxrt_ep_create_configured_factory_v1: unknown pre-factory option '{key_str}'"
+                    ));
+                }
+            }
+            Ok((wheel_roots, cfg))
+        },
+    );
+
+    let (wheel_roots, per_factory_cfg) = match parsed {
+        Ok(Ok(pair)) => pair,
+        Ok(Err(msg)) => return create_status_for_api_base(api_base, &msg),
+        Err(_) => {
+            return create_status_for_api_base(
+                api_base,
+                "nxrt_ep_create_configured_factory_v1: option parsing panicked (fail-closed)",
+            );
+        }
+    };
+
+    #[cfg(feature = "cuda")]
+    if let Some(paths) = wheel_roots {
+        let rc = match WHEEL_SEARCH.lock() {
+            Ok(mut search) => search.configure(paths, |roots| {
+                onnx_runtime_ep_cuda::set_wheel_search_paths(roots.iter().cloned());
+            }),
+            Err(_) => 3,
+        };
+        if rc != 0 {
+            return create_status_for_api_base(
+                api_base,
+                &format!(
+                    "nxrt_ep_create_configured_factory_v1: wheel search path installation failed (code {rc})"
+                ),
+            );
+        }
+    }
+    #[cfg(not(feature = "cuda"))]
+    let _ = wheel_roots;
+
+    let retained_governed = if governed.is_null() {
+        None
+    } else {
+        let Some(gov) =
+            (unsafe { onnx_runtime_ep_api::abi::ForeignDeviceGovernor::retain(governed) })
+        else {
+            return create_status_for_api_base(
+                api_base,
+                "nxrt_ep_create_configured_factory_v1: invalid GovernedDeviceV1 context",
+            );
+        };
+        Some(gov)
+    };
+    let mut created = 0;
+    unsafe {
+        create_factories(
+            api_base,
+            out,
+            1,
+            &mut created,
+            retained_governed,
+            Some(per_factory_cfg),
+        )
+    }
+}
+
+const _: onnx_runtime_ep_api::abi::extensions::CreateConfiguredFactoryV1 =
+    nxrt_ep_create_configured_factory_v1;
 
 /// Lightweight CUDA device availability probe without creating a factory.
 /// Returns `1` if CUDA device `ordinal` is available, `0` if unavailable or
@@ -1617,8 +1801,8 @@ pub unsafe extern "C" fn nxrt_ep_query_extensions_v1(
     error_capacity: usize,
 ) -> i32 {
     use onnx_runtime_ep_api::abi::extensions::{
-        CAP_CONFIGURE_V1, CAP_DEVICE_PROBE_V1, CAP_GOVERNED_FACTORY_V1, NxrtEpExtensionsV1,
-        respond_extensions_v1,
+        CAP_CONFIGURE_V1, CAP_CREATE_CONFIGURED_FACTORY_V1, CAP_DEVICE_PROBE_V1,
+        CAP_GOVERNED_FACTORY_V1, NxrtEpExtensionsV1, respond_extensions_v1,
     };
     #[cfg(feature = "cuda")]
     use onnx_runtime_ep_api::abi::extensions::{
@@ -1635,7 +1819,8 @@ pub unsafe extern "C" fn nxrt_ep_query_extensions_v1(
             | CAP_DEVICE_PROBE_V1
             | CAP_OFFLOAD_TELEMETRY_V1
             | CAP_DEVICE_ARGMAX_V1
-            | CAP_DEVICE_GRAPH_V1,
+            | CAP_DEVICE_GRAPH_V1
+            | CAP_CREATE_CONFIGURED_FACTORY_V1,
         configure: Some(nxrt_ep_configure_v1),
         create_governed_factory: Some(nxrt_ep_create_governed_factory_v1),
         cuda_legacy_stream_fence: Some(nxrt_ep_cuda_legacy_stream_fence_v1),
@@ -1644,14 +1829,19 @@ pub unsafe extern "C" fn nxrt_ep_query_extensions_v1(
         query_offload_telemetry: Some(cuda_ext_hooks::query_offload_telemetry),
         device_argmax: Some(cuda_ext_hooks::device_argmax),
         query_device_graph_api: Some(cuda_ext_hooks::query_device_graph_api),
+        create_configured_factory: Some(nxrt_ep_create_configured_factory_v1),
         ..NxrtEpExtensionsV1::default()
     };
     #[cfg(not(feature = "cuda"))]
     let table = NxrtEpExtensionsV1 {
-        capabilities: CAP_CONFIGURE_V1 | CAP_GOVERNED_FACTORY_V1 | CAP_DEVICE_PROBE_V1,
+        capabilities: CAP_CONFIGURE_V1
+            | CAP_GOVERNED_FACTORY_V1
+            | CAP_DEVICE_PROBE_V1
+            | CAP_CREATE_CONFIGURED_FACTORY_V1,
         configure: Some(nxrt_ep_configure_v1),
         create_governed_factory: Some(nxrt_ep_create_governed_factory_v1),
         probe_device_available: Some(nxrt_ep_probe_device_available_v1),
+        create_configured_factory: Some(nxrt_ep_create_configured_factory_v1),
         ..NxrtEpExtensionsV1::default()
     };
     // SAFETY: forwarded directly from caller contract.
