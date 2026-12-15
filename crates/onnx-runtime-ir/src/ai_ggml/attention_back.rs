@@ -14,7 +14,7 @@ pub(super) fn lower(graph: &mut Graph, node: &Node) -> Result<Node, String> {
     };
     if [q, k, v, dy]
         .into_iter()
-        .any(|&value| graph.value(value).dtype != DataType::Float32)
+        .any(|&value| graph.value(value).dtype() != DataType::Float32)
     {
         return Err("FlashAttnBack requires FLOAT inputs".into());
     }

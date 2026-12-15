@@ -12,13 +12,13 @@ pub(super) fn lower_dense(graph: &mut Graph, node: &Node) -> Result<Node, String
             "dense GetRows has no attributes; use format and shape for a packed bank".into(),
         );
     }
-    let storage = graph.value(*weights).dtype;
+    let storage = graph.value(*weights).dtype();
     let dtype = match storage {
         DataType::Float32 | DataType::Float16 | DataType::BFloat16 => DataType::Float32,
         DataType::Int32 => DataType::Int32,
         _ => return Err("dense GetRows W must be FLOAT, FLOAT16, BFLOAT16 or INT32; specify format and shape for UINT8 packed storage".into()),
     };
-    let index_type = graph.value(*ids).dtype;
+    let index_type = graph.value(*ids).dtype();
     if !matches!(index_type, DataType::Int32 | DataType::Int64) {
         return Err("GetRows requires INT32 or INT64 IDs".into());
     }

@@ -1158,10 +1158,10 @@ impl ExecutionProvider for DriftProvider {
             };
             let source = request.graph.value(*input);
             let result = request.graph.value(*output);
-            let output_shape = as_static_shape(&result.shape).ok_or_else(|| {
+            let output_shape = as_static_shape(result.shape()).ok_or_else(|| {
                 EpError::KernelFailed("ML Drift cast view requires a static output shape".into())
             })?;
-            if source.dtype != DataType::Int64 || result.dtype != DataType::Float32 {
+            if source.dtype() != DataType::Int64 || result.dtype() != DataType::Float32 {
                 return Err(EpError::KernelFailed(
                     "ML Drift cast view requires INT64 to FP32".into(),
                 ));

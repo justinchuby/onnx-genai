@@ -3803,33 +3803,33 @@ fn shape_evolution_separates_positive_growth_from_unknown_capture_policy() {
         ShapeEvolution::Stable
     );
     for symbol in [growing, derived, alias] {
-        graph.value_mut(input).shape = vec![Dim::Symbolic(symbol)];
+        graph.value_mut(input).set_shape(vec![Dim::Symbolic(symbol)]);
         assert_eq!(
             classifier.facts(&graph, &node, &denylist).evolution,
             ShapeEvolution::Growing
         );
-        graph.value_mut(input).shape = vec![Dim::Static(1)];
-        graph.value_mut(output).shape = vec![Dim::Symbolic(symbol)];
+        graph.value_mut(input).set_shape(vec![Dim::Static(1)]);
+        graph.value_mut(output).set_shape(vec![Dim::Symbolic(symbol)]);
         assert_eq!(
             classifier.facts(&graph, &node, &failsafe).evolution,
             ShapeEvolution::Growing
         );
-        graph.value_mut(output).shape = vec![Dim::Static(1)];
+        graph.value_mut(output).set_shape(vec![Dim::Static(1)]);
     }
     for symbol in [opaque, untraced] {
-        graph.value_mut(input).shape = vec![Dim::Symbolic(symbol)];
+        graph.value_mut(input).set_shape(vec![Dim::Symbolic(symbol)]);
         assert_eq!(
             classifier.facts(&graph, &node, &denylist).evolution,
             ShapeEvolution::Unknown
         );
         assert!(!classifier.facts(&graph, &node, &failsafe).capture_eligible);
     }
-    graph.value_mut(input).shape = vec![Dim::Symbolic(untraced)];
+    graph.value_mut(input).set_shape(vec![Dim::Symbolic(untraced)]);
     assert!(
         classifier.facts(&graph, &node, &denylist).capture_eligible,
         "Denylist capture policy must not become a positive growth proof"
     );
-    graph.value_mut(input).shape = vec![Dim::Symbolic(declared)];
+    graph.value_mut(input).set_shape(vec![Dim::Symbolic(declared)]);
     assert_eq!(
         classifier.facts(&graph, &node, &failsafe).evolution,
         ShapeEvolution::Stable

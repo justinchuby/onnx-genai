@@ -169,12 +169,12 @@ fn candidate(
         || g.value(*out).tensor_shape() != Some(xd)
         || [x, router, *out]
             .iter()
-            .any(|&v| g.value(v).dtype != DataType::Float32)
+            .any(|&v| g.value(v).dtype() != DataType::Float32)
     {
         return Err("incompatible FLOAT activation, router or affine expert shapes");
     }
     let eq = |v, expected: &[i64]| {
-        g.value(v).dtype == DataType::Int64
+        g.value(v).dtype() == DataType::Int64
             && dims(v).as_deref() == Some(&[expected.len()])
             && literal(g, ctx, v).as_deref() == Some(expected)
     };
@@ -248,10 +248,10 @@ fn candidate(
                 let blocks = p.depth / block;
                 let scale = p.slots[1].expect("recognized affine scale");
                 if dims(p.codes).as_deref() != Some(&[experts, width, p.depth.div_ceil(2)])
-                    || g.value(scale).dtype != DataType::Float32
+                    || g.value(scale).dtype() != DataType::Float32
                     || dims(scale).as_deref() != Some(&[experts, width, blocks])
                     || p.slots[2].is_some_and(|z| {
-                        g.value(z).dtype != DataType::Uint8
+                        g.value(z).dtype() != DataType::Uint8
                             || dims(z).as_deref() != Some(&[experts, width, blocks.div_ceil(2)])
                     })
                 {
@@ -425,11 +425,11 @@ fn projection(g: &Graph, v: ValueId) -> std::result::Result<Projection<'_>, &'st
         }
         _ => return Err("expected affine or packed grouped projection"),
     };
-    if g.value(codes).dtype != DataType::Uint8
-        || g.value(routes).dtype != DataType::Int64
+    if g.value(codes).dtype() != DataType::Uint8
+        || g.value(routes).dtype() != DataType::Int64
         || [activation, v]
             .iter()
-            .any(|&id| g.value(id).dtype != DataType::Float32)
+            .any(|&id| g.value(id).dtype() != DataType::Float32)
     {
         return Err("unsupported grouped projection dtypes");
     }
@@ -446,7 +446,7 @@ fn projection(g: &Graph, v: ValueId) -> std::result::Result<Projection<'_>, &'st
 
 fn scalar(g: &Graph, ctx: &PassContext, v: ValueId) -> Option<f32> {
     let value = g.value(v);
-    if value.dtype != DataType::Float32 || value.rank() != Some(0) {
+    if value.dtype() != DataType::Float32 || value.rank() != Some(0) {
         return None;
     }
     if g.is_constant_initializer(v) {

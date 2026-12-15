@@ -24,10 +24,10 @@ pub(super) fn lower(graph: &mut Graph, node: &Node) -> Result<Node, String> {
     }
     let id_type = DataType::Int32;
     let target = graph.value(*output);
-    if graph.value(*x).dtype != DataType::Float32
-        || graph.value(*bias).dtype != DataType::Float32
-        || !matches!(target.dtype, DataType::Float32 | DataType::Undefined)
-        || graph.value(*ids).dtype != id_type
+    if graph.value(*x).dtype() != DataType::Float32
+        || graph.value(*bias).dtype() != DataType::Float32
+        || !matches!(target.dtype(), DataType::Float32 | DataType::Undefined)
+        || graph.value(*ids).dtype() != id_type
     {
         return Err("AddId requires FLOAT X, expert bias and output, and INT32 route IDs".into());
     }

@@ -2584,8 +2584,10 @@ fn classifier_disqualified_node_is_vetoed_despite_supported_kernel() {
     let growing = executor.graph.create_symbol(None);
     executor.capture_growing_symbols.insert(growing);
     let disqualified_output = executor.plan[0].outputs[0];
-    executor.graph.value_mut(disqualified_output).shape =
-        vec![Dim::Symbolic(growing), Dim::Static(1)];
+    executor
+        .graph
+        .value_mut(disqualified_output)
+        .set_shape(vec![Dim::Symbolic(growing), Dim::Static(1)]);
 
     // The kernel alone would admit capture (unconditional Supported, no flag
     // override) — exactly the bypass path Harry called out.
@@ -2653,8 +2655,10 @@ fn disqualified_control_flow_node_reports_host_seam_not_device_seam() {
     let growing = executor.graph.create_symbol(None);
     executor.capture_growing_symbols.insert(growing);
     let disqualified_output = executor.plan[0].outputs[0];
-    executor.graph.value_mut(disqualified_output).shape =
-        vec![Dim::Symbolic(growing), Dim::Static(1)];
+    executor
+        .graph
+        .value_mut(disqualified_output)
+        .set_shape(vec![Dim::Symbolic(growing), Dim::Static(1)]);
     assert!(
         !node_capture_seq_independent(
             &executor.graph,
@@ -3175,7 +3179,7 @@ fn growing_symbol_alias_keeps_downstream_consumer_eager() {
     // both. What must hold either way is that whatever symbol lands on the
     // aliasing op's OUTPUT is itself disqualifying — otherwise the downstream
     // consumer, which only ever sees that symbol, would look capture-eligible.
-    let alias_rep = match graph.value(aliased_out).shape[0] {
+    let alias_rep = match graph.value(aliased_out).shape()[0] {
         Dim::Symbolic(s) => s,
         ref other => panic!("expected a symbolic aliased extent, got {other:?}"),
     };
@@ -3277,7 +3281,7 @@ fn matmul_batch_alias_keeps_downstream_consumer_eager() {
         growing.contains(&seq_kv),
         "the growing KV symbol must be collected, got {growing:?}"
     );
-    let matmul_rep = match graph.value(matmul_out).shape[0] {
+    let matmul_rep = match graph.value(matmul_out).shape()[0] {
         Dim::Symbolic(s) => s,
         ref other => panic!("expected a symbolic MatMul batch extent, got {other:?}"),
     };
@@ -3370,7 +3374,7 @@ fn reshape_derived_growing_symbol_keeps_downstream_consumer_eager() {
     // depends on the growing `seq_kv` via the recorded derivation edge).
     let reshaped_dim = graph
         .try_value(reshaped)
-        .and_then(|v| v.shape.first().copied());
+        .and_then(|v| v.shape().first().copied());
     let Some(Dim::Symbolic(derived)) = reshaped_dim else {
         panic!("reshape output must be a derived symbolic dim, got {reshaped_dim:?}");
     };
@@ -3433,7 +3437,7 @@ fn flatten_derived_growing_symbol_keeps_downstream_consumer_eager() {
         .expect("inference on the flatten-derived graph must succeed");
 
     let growing = compute_capture_growing_symbols(&graph);
-    let flat_dim = graph.try_value(flat).and_then(|v| v.shape.get(1).copied());
+    let flat_dim = graph.try_value(flat).and_then(|v| v.shape().get(1).copied());
     let Some(Dim::Symbolic(derived)) = flat_dim else {
         panic!("flatten trailing dim must be a derived symbolic dim, got {flat_dim:?}");
     };
@@ -3502,7 +3506,7 @@ fn failsafe_pinned_derived_fresh_symbol_stays_capturable() {
 
     let derived = match graph
         .try_value(reshaped)
-        .and_then(|v| v.shape.first().copied())
+        .and_then(|v| v.shape().first().copied())
     {
         Some(Dim::Symbolic(s)) => s,
         other => panic!("reshape output must be a derived symbolic dim, got {other:?}"),
@@ -3559,7 +3563,7 @@ fn failsafe_untraceable_minted_symbol_is_eager_but_denylist_admits_it() {
         .infer_graph(&mut graph, &opsets, MergePolicy::Permissive)
         .expect("inference must succeed");
 
-    let unknown = match graph.try_value(added).and_then(|v| v.shape.get(1).copied()) {
+    let unknown = match graph.try_value(added).and_then(|v| v.shape().get(1).copied()) {
         Some(Dim::Symbolic(s)) => s,
         other => panic!("Add output last dim must be an unknown minted symbol, got {other:?}"),
     };
@@ -5102,9 +5106,9 @@ fn shape_kv_growth_concat_as_rank4_axis2(graph: &mut Graph, concat_id: NodeId) {
     let past = node.inputs[0].expect("KV-growth Concat must have a past operand");
     let current = node.inputs[1].expect("KV-growth Concat must have a current operand");
     let present = node.outputs[0].expect("Concat output must be present");
-    graph.value_mut(past).shape = static_shape([1, 2, 4, 8]);
-    graph.value_mut(current).shape = static_shape([1, 2, 1, 8]);
-    graph.value_mut(present).shape = static_shape([1, 2, 4, 8]);
+    graph.value_mut(past).set_shape(static_shape([1, 2, 4, 8]));
+    graph.value_mut(current).set_shape(static_shape([1, 2, 1, 8]));
+    graph.value_mut(present).set_shape(static_shape([1, 2, 4, 8]));
     graph
         .node_mut(concat_id)
         .attributes
@@ -5241,8 +5245,8 @@ fn rewrite_kv_capacity_appends_is_a_no_op_when_past_is_not_rank4() {
         decomposed_kv_growth_cone_with_position_ids();
     let past = graph.node(key_concat_id).inputs[0].unwrap();
     let present = graph.node(key_concat_id).outputs[0].expect("Concat output must be present");
-    graph.value_mut(past).shape = static_shape([2, 4, 8]);
-    graph.value_mut(present).shape = static_shape([2, 4, 8]);
+    graph.value_mut(past).set_shape(static_shape([2, 4, 8]));
+    graph.value_mut(present).set_shape(static_shape([2, 4, 8]));
     let ep = KvCapacityAppendTestEp::new(true);
 
     // As above: the sibling value-role Concat is still rank-4/axis-2 and is

@@ -98,7 +98,7 @@ pub(super) fn lower(graph: &mut Graph, node: &Node) -> Result<Node, String> {
             spec.kind.name()
         ));
     };
-    let dtype = graph.value(*input).dtype;
+    let dtype = graph.value(*input).dtype();
     if !matches!(
         dtype,
         DataType::Float32 | DataType::Float16 | DataType::BFloat16

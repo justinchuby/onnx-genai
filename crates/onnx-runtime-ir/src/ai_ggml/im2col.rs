@@ -95,8 +95,8 @@ pub(super) fn lower(graph: &mut Graph, node: &Node) -> Result<Node, String> {
     ) else {
         return Err(format!("provide {} one output", node.op_type));
     };
-    let input_type = graph.value(input).dtype;
-    let output_type = graph.value(*output).dtype;
+    let input_type = graph.value(input).dtype();
+    let output_type = graph.value(*output).dtype();
     if volume {
         let output_allowed = output_type == DataType::Float32
             || (convolution && output_type == DataType::Undefined)
@@ -136,7 +136,7 @@ pub(super) fn lower(graph: &mut Graph, node: &Node) -> Result<Node, String> {
         };
         if wc != channels
             || !matches!(
-                graph.value(weights).dtype,
+                graph.value(weights).dtype(),
                 DataType::Float32 | DataType::Float16
             )
         {
@@ -284,7 +284,7 @@ pub(super) fn lower(graph: &mut Graph, node: &Node) -> Result<Node, String> {
         [("perm", Attribute::Ints(vec![0, 2, 1, 3]))],
     );
     let patches = if let (Some(weights), Some((filters, _))) = (weights, filters) {
-        let weights = if graph.value(weights).dtype == DataType::Float16 {
+        let weights = if graph.value(weights).dtype() == DataType::Float16 {
             cast(graph, weights, DataType::Float32)
         } else {
             weights
@@ -457,7 +457,7 @@ pub(super) fn lower_back(graph: &Graph, node: &Node) -> Result<Node, String> {
         return Err("provide Im2ColBack one DY input and one DX output".into());
     };
     let spec = Backward::from_node(node)?;
-    if graph.value(*dy).dtype != DataType::Float32
+    if graph.value(*dy).dtype() != DataType::Float32
         || super::arithmetic::shape(graph, *dy, "Im2ColBack DY")? != spec.gradient
     {
         return Err(format!(

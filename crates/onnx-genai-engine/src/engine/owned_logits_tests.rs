@@ -87,7 +87,7 @@ fn numeric_admission_bytes(
         .context("fixture declared logits output")?;
     let vocab = graph
         .value(output)
-        .shape
+        .shape()
         .last()
         .and_then(|dim| dim.as_static())
         .context("fixture declared logits width")?;

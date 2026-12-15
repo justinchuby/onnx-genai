@@ -69,9 +69,9 @@ fn run_model_with(
     let node = graph.node(node_id);
     let input_id = node.inputs[0].unwrap();
     let output_id = node.outputs[0].unwrap();
-    let input_shape = as_static_shape(&graph.value(input_id).shape).unwrap();
-    let output_shape = as_static_shape(&graph.value(output_id).shape).unwrap();
-    let dtype = graph.value(input_id).dtype;
+    let input_shape = as_static_shape(&graph.value(input_id).shape()).unwrap();
+    let output_shape = as_static_shape(&graph.value(output_id).shape()).unwrap();
+    let dtype = graph.value(input_id).dtype();
     let input_bytes = tensor_bytes(dtype, values);
     let input_buf = ep.allocate(input_bytes.len(), 256).unwrap();
     let mut output_buf = ep
@@ -109,7 +109,7 @@ fn run_model_with(
         ep.supports_op(
             node,
             opset,
-            &[graph.value(input_id).shape.clone()],
+            &[graph.value(input_id).shape().to_vec()],
             &[dtype],
             &[]
         )

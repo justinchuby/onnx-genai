@@ -1230,14 +1230,14 @@ fn boundary_bytes(graph: &Graph, claim: &onnx_runtime_ep_api::abi::SubgraphClaim
             if !graph.value_shape_is_known(value_id) || !graph.value_type_is_known(value_id) {
                 return None;
             }
-            let dims = onnx_runtime_ir::as_static_shape(&value.shape)?;
+            let dims = onnx_runtime_ir::as_static_shape(value.shape())?;
             let elements = dims
                 .iter()
                 .try_fold(1usize, |acc, &dim| acc.checked_mul(dim))?;
-            let bytes = if matches!(value.dtype, DataType::String | DataType::Undefined) {
+            let bytes = if matches!(value.dtype(), DataType::String | DataType::Undefined) {
                 return None;
             } else {
-                value.dtype.checked_storage_bytes(elements)?
+                value.dtype().checked_storage_bytes(elements)?
             };
             total.checked_add(bytes as u64)
         })

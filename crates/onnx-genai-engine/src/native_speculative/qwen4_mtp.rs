@@ -111,7 +111,7 @@ impl Qwen4MtpRunner {
             .find_map(|&vid| {
                 let v = product.graph.value(vid);
                 (v.name.as_deref() == Some("hidden_states"))
-                    .then(|| v.shape.get(2).and_then(|d| d.as_static()))
+                    .then(|| v.shape().get(2).and_then(|d| d.as_static()))
                     .flatten()
             })
             .context("Qwen4 MTP sidecar graph missing static hidden_states width")?;

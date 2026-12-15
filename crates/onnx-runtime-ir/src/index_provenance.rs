@@ -393,7 +393,7 @@ mod tests {
             .insert("axis".into(), Attribute::Float(1.));
         assert!(recognize(&attr, out, &region).is_err());
         let mut dtype = graph.clone();
-        dtype.value_mut(out).dtype = DataType::Float32;
+        dtype.value_mut(out).set_dtype(DataType::Float32);
         assert!(recognize(&dtype, out, &region).is_err());
     }
     #[test]

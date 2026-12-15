@@ -1921,12 +1921,12 @@ mod tests {
         let shapes = node
             .inputs
             .iter()
-            .map(|input| input.map_or_else(Vec::new, |value| graph.value(value).shape.clone()))
+            .map(|input| input.map_or_else(Vec::new, |value| graph.value(value).shape().to_vec()))
             .collect::<Vec<_>>();
         let mut dtypes = node
             .inputs
             .iter()
-            .map(|input| input.map_or(DataType::Undefined, |value| graph.value(value).dtype))
+            .map(|input| input.map_or(DataType::Undefined, |value| graph.value(value).dtype()))
             .collect::<Vec<_>>();
         let ep = CpuExecutionProvider::new().unwrap();
         assert!(

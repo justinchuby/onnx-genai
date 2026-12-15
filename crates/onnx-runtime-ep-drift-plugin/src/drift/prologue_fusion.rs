@@ -151,7 +151,7 @@ fn resolve_ready_scale(
     if standard(sn, "Reshape")
         && let [Some(raw_scale), Some(sh)] = sn.inputs.as_slice()
         && graph.is_constant_initializer(*sh)
-        && graph.value(*raw_scale).dtype == DataType::Float32
+        && graph.value(*raw_scale).dtype() == DataType::Float32
         && ready(*raw_scale)
         && let Ok(rt) = tensor(graph, *raw_scale)
         && (rt.shape() == [1, 1, 1, streams * width] || rt.shape() == [1, 1, streams, width])
@@ -266,7 +266,7 @@ pub(super) fn match_conditioned_ngram_gate(
                     || !graph.is_constant_initializer(q_sh)
                     || (read_const_i64_values(graph, unsq_axes).as_deref() != Some(&[-2])
                         && read_const_i64_values(graph, unsq_axes).as_deref() != Some(&[2]))
-                    || graph.value(values_val).dtype != DataType::Float32
+                    || graph.value(values_val).dtype() != DataType::Float32
                     || tensor(graph, values_val).ok().map(|t| t.shape()) != Some([1, 1, 1, width])
                     || reduce_node.attr("keepdims").and_then(Attribute::as_int) != Some(1)
                     || (read_const_i64_values(graph, reduce_axes).as_deref() != Some(&[-1])
@@ -374,7 +374,7 @@ pub(super) fn match_conditioned_ngram_gate(
             (query_rms.input, Some((scale_q, eps_q)))
         } else {
             // Pre-normalized flat query tensor ([1, 1, 1, streams * width] FP32).
-            if graph.value(query_norm_val).dtype != DataType::Float32
+            if graph.value(query_norm_val).dtype() != DataType::Float32
                 || tensor(graph, query_norm_val).ok().map(|t| t.shape())
                     != Some([1, 1, 1, streams * width])
                 || !ready(query_norm_val)
@@ -800,8 +800,8 @@ pub(super) fn match_residual_add_rms(
             continue;
         };
         let expected = [1, 1, 1, fusion.streams * fusion.width];
-        if graph.value(sum_out).dtype != DataType::Float32
-            || graph.value(fusion.output).dtype != DataType::Float32
+        if graph.value(sum_out).dtype() != DataType::Float32
+            || graph.value(fusion.output).dtype() != DataType::Float32
             || tensor(graph, sum_out).ok().map(|t| t.shape()) != Some(expected)
             || tensor(graph, fusion.output).ok().map(|t| t.shape()) != Some(expected)
         {
@@ -822,7 +822,7 @@ pub(super) fn match_residual_add_rms(
             if [inner_a, inner_b, outer_other, inner_val]
                 .into_iter()
                 .any(|v| {
-                    graph.value(v).dtype != DataType::Float32
+                    graph.value(v).dtype() != DataType::Float32
                         || tensor(graph, v).ok().map(|t| t.shape()) != Some(expected)
                 })
             {
@@ -1094,7 +1094,7 @@ pub(super) fn match_ngram_hash(
         let [Some(indices_val)] = concat.outputs.as_slice() else {
             continue;
         };
-        if graph.value(*indices_val).dtype != DataType::Int64 {
+        if graph.value(*indices_val).dtype() != DataType::Int64 {
             continue;
         }
         let Ok(idx_shape) = logical_shape(graph, *indices_val) else {
@@ -1282,7 +1282,7 @@ pub(super) fn match_ngram_hash(
             };
             multipliers[0] = m0;
             shift_vals[0] = token_ids;
-            if graph.value(token_ids).dtype != DataType::Int64
+            if graph.value(token_ids).dtype() != DataType::Int64
                 || logical_shape(graph, token_ids).ok().as_deref() != Some(&[1, 1])
                 || tensor(graph, token_ids).ok().map(|t| t.shape()) != Some([1, 1, 1, 2])
             {
@@ -1412,7 +1412,7 @@ pub(super) fn match_ngram_hash(
                 return None;
             };
             if *tok_in != token_ids
-                || graph.value(*past_tokens).dtype != DataType::Int64
+                || graph.value(*past_tokens).dtype() != DataType::Int64
                 || logical_shape(graph, *past_tokens).ok().as_deref() != Some(&[1, context])
                 || tensor(graph, *past_tokens).ok().map(|t| t.shape())
                     != Some([1, 1, 1, (2 * context) as i32])
@@ -1450,7 +1450,7 @@ pub(super) fn match_ngram_hash(
                         return None;
                     };
                     if *r_in != *sl_out
-                        || graph.value(*pres_out).dtype != DataType::Int64
+                        || graph.value(*pres_out).dtype() != DataType::Int64
                         || logical_shape(graph, *pres_out).ok().as_deref() != Some(&[1, context])
                         || tensor(graph, *pres_out).ok().map(|t| t.shape())
                             != Some([1, 1, 1, (2 * context) as i32])

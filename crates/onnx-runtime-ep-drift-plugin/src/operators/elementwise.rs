@@ -163,7 +163,7 @@ pub(super) fn claims_sigmoid_mul(node: &Node, graph: &Graph) -> bool {
     supports(
         2,
         &[left_shape.clone(), right_shape.clone()],
-        &[left.dtype, right.dtype],
+        &[left.dtype(), right.dtype()],
     )
 }
 
@@ -231,8 +231,8 @@ impl OptimizationPass for FuseSigmoidMul {
             let intermediate = capture_value(&matched, "sig")?;
             let output = capture_value(&matched, "out")?;
             if other == intermediate
-                || graph.value(intermediate).dtype != DataType::Float32
-                || graph.value(output).dtype != DataType::Float32
+                || graph.value(intermediate).dtype() != DataType::Float32
+                || graph.value(output).dtype() != DataType::Float32
             {
                 continue;
             }
@@ -250,7 +250,7 @@ impl OptimizationPass for FuseSigmoidMul {
             if !supports(
                 2,
                 &[left_shape.clone(), right_shape.clone()],
-                &[left.dtype, right.dtype],
+                &[left.dtype(), right.dtype()],
             ) {
                 continue;
             }

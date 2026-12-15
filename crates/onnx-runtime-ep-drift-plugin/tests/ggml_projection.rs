@@ -1285,15 +1285,15 @@ fn check_per_route_projection(
             let id = graph.nodes.keys().next().unwrap();
             let mut node = graph.node(id).clone();
             let x_id = node.inputs[0].unwrap();
-            graph.value_mut(node.inputs[2].unwrap()).shape = static_shape([tokens, selections]);
-            graph.value_mut(node.outputs[0].unwrap()).shape = static_shape([tokens, selections, 2]);
-            graph.value_mut(x_id).shape = static_shape([tokens, slots + 1, 32]);
+            graph.value_mut(node.inputs[2].unwrap()).set_shape(static_shape([tokens, selections]));
+            graph.value_mut(node.outputs[0].unwrap()).set_shape(static_shape([tokens, selections, 2]));
+            graph.value_mut(x_id).set_shape(static_shape([tokens, slots + 1, 32]));
             assert!(
                 ai_ggml::lower(&mut graph, &node)
                     .unwrap_err()
                     .contains("divide the route count")
             );
-            graph.value_mut(x_id).shape = static_shape([tokens, slots, 32]);
+            graph.value_mut(x_id).set_shape(static_shape([tokens, slots, 32]));
             if scaled {
                 let scale_id =
                     graph.create_named_value("scale", DataType::Float32, static_shape([2]));
@@ -1545,7 +1545,7 @@ fn ggml_codec_grouped_metal() -> anyhow::Result<()> {
         let (packed, weights) = codec_reference_bank(&directory, format, 1, depth)?;
         let mut graph = graph(packed, true, [2, 1, depth], 3, format.name());
         let node = graph.nodes.values().next().unwrap();
-        graph.value_mut(node.inputs[2].unwrap()).dtype = DataType::Int64;
+        graph.value_mut(node.inputs[2].unwrap()).set_dtype(DataType::Int64);
         let mut session = InferenceSession::builder()
             .model_graph(graph, Arc::new(Default::default()))
             .execution_provider(provider.clone())
@@ -2817,13 +2817,13 @@ fn check_skipped_experts(
             anyhow::bail!("expected activation and route inputs");
         };
         let (x, ids) = (*x, *ids);
-        graph.value_mut(ids).dtype = dtype;
-        graph.value_mut(x).shape = static_shape([1, 2, 32]);
+        graph.value_mut(ids).set_dtype(dtype);
+        graph.value_mut(x).set_shape(static_shape([1, 2, 32]));
         if local_function && dtype == DataType::Int64 {
             let slots = onnx_runtime_ir::Dim::Symbolic(graph.intern_symbol("slots"));
             let selections = onnx_runtime_ir::Dim::Symbolic(graph.intern_symbol("selections"));
-            graph.value_mut(x).shape[1] = slots;
-            graph.value_mut(ids).shape[1] = selections;
+            graph.value_mut(x).set_dim(1, slots);
+            graph.value_mut(ids).set_dim(1, selections);
         }
         if scaled {
             let scale =
@@ -3493,7 +3493,7 @@ fn ggml_hyper_connection_bfloat16_cpu() -> anyhow::Result<()> {
     );
     node.domain = ai_ggml::DOMAIN.into();
     let mut invalid = graph.clone();
-    invalid.value_mut(w).shape = static_shape([1, 3]);
+    invalid.value_mut(w).set_shape(static_shape([1, 3]));
     assert!(
         ai_ggml::lower(&mut invalid, &node)
             .unwrap_err()
@@ -3730,7 +3730,7 @@ fn check_sparse_attention(
         node.domain = ai_ggml::DOMAIN.into();
         let mask_id = node.inputs[0].unwrap();
         let mut invalid = graph.clone();
-        invalid.value_mut(mask_id).shape = static_shape([1, 1, 3, 5]);
+        invalid.value_mut(mask_id).set_shape(static_shape([1, 1, 3, 5]));
         assert!(
             ai_ggml::lower(&mut invalid, &node)
                 .unwrap_err()
@@ -6220,7 +6220,7 @@ fn packed_add_session(
         .attributes
         .insert("format".into(), Attribute::String("gguf:iq2_s".into()));
     let mut invalid_graph = graph.clone();
-    invalid_graph.value_mut(a).shape = static_shape([82]);
+    invalid_graph.value_mut(a).set_shape(static_shape([82]));
     invalid
         .attributes
         .insert("shape".into(), Attribute::Ints(vec![256]));
@@ -7720,7 +7720,7 @@ fn check_quantizing_copy_function(local_function: bool) -> anyhow::Result<()> {
         node.attributes
             .insert("b_shape".into(), Attribute::Ints(vec![1, 64]));
         let mut invalid = graph.clone();
-        invalid.value_mut(x).shape = static_shape([4, 16]);
+        invalid.value_mut(x).set_shape(static_shape([4, 16]));
         assert!(
             ai_ggml::lower(&mut invalid, &node)
                 .unwrap_err()
@@ -10010,8 +10010,8 @@ fn check_ggml_mul_mat_id_q8_activation_cpu(local_function: bool) -> anyhow::Resu
         if local_function {
             let slots = onnx_runtime_ir::Dim::Symbolic(graph.intern_symbol("slots"));
             let selections = onnx_runtime_ir::Dim::Symbolic(graph.intern_symbol("selections"));
-            graph.value_mut(x_id).shape[1] = slots;
-            graph.value_mut(ids_id).shape[1] = selections;
+            graph.value_mut(x_id).set_dim(1, slots);
+            graph.value_mut(ids_id).set_dim(1, selections);
         }
         let scale_id = graph.create_named_value("scale", DataType::Float32, static_shape([2]));
         for id in [x_id, w_id, ids_id, scale_id] {

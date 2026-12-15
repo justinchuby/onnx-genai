@@ -62,7 +62,7 @@ impl Spec {
                     .zip(b)
                     .all(|(a, b)| !matches!((a, b), (Dim::Static(a), Dim::Static(b)) if a != b))
         };
-        let kind = storage(x.dtype)?;
+        let kind = storage(x.dtype())?;
         let (op, name) = match (node.op_type.as_str(), node.inputs.as_slice()) {
             ("QuickGelu", [Some(_)]) if kind < 3 => (
                 Op::QuickGelu {
@@ -73,11 +73,11 @@ impl Spec {
             ("BiasAdd", [Some(_), Some(bias), Some(skip)]) if kind < 2 => {
                 let bias = graph.value(*bias);
                 let skip = graph.value(*skip);
-                if bias.dtype != x.dtype
-                    || skip.dtype != x.dtype
-                    || x.shape.len() != 3
-                    || !compatible(&x.shape[2..], &bias.shape)
-                    || !compatible(&x.shape, &skip.shape)
+                if bias.dtype() != x.dtype()
+                    || skip.dtype() != x.dtype()
+                    || x.shape().len() != 3
+                    || !compatible(&x.shape()[2..], bias.shape())
+                    || !compatible(x.shape(), skip.shape())
                 {
                     return None;
                 }
@@ -86,7 +86,7 @@ impl Spec {
             ("IsAllFinite", inputs) if !inputs.is_empty() => {
                 if inputs
                     .iter()
-                    .any(|id| id.is_none_or(|id| graph.value(id).dtype != x.dtype))
+                    .any(|id| id.is_none_or(|id| graph.value(id).dtype() != x.dtype()))
                 {
                     return None;
                 }
@@ -107,7 +107,7 @@ impl Spec {
             }
             ("ScaledSiLU", [Some(_), Some(scale)]) if kind < 3 => {
                 let scale = graph.value(*scale);
-                if !scale.shape.is_empty() || storage(scale.dtype)? == 3 {
+                if !scale.shape().is_empty() || storage(scale.dtype())? == 3 {
                     return None;
                 }
                 (Op::ScaledSiLU { alpha: alpha(1.0)? }, "ScaledSiLU")
@@ -122,15 +122,15 @@ impl Spec {
             return None;
         }
         match op {
-            Op::IsAllFinite { .. } if output.dtype == DataType::Bool && output.shape.is_empty() => {
+            Op::IsAllFinite { .. } if output.dtype() == DataType::Bool && output.shape().is_empty() => {
             }
             Op::IsAllFinite { .. } => return None,
-            _ if output.dtype == x.dtype && compatible(&output.shape, &x.shape) => {}
+            _ if output.dtype() == x.dtype() && compatible(output.shape(), x.shape()) => {}
             _ => return None,
         }
         Some(Self {
             op,
-            dtype: x.dtype,
+            dtype: x.dtype(),
             name,
         })
     }

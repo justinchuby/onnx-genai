@@ -4936,7 +4936,7 @@ impl WorkflowRuntime {
                 source.initializer, source.component
             )
         })?;
-        let shape = onnx_runtime_ir::as_static_shape(&info.shape).with_context(|| {
+        let shape = onnx_runtime_ir::as_static_shape(info.shape()).with_context(|| {
             format!(
                 "DFlash output projection '{}' has no static matrix shape",
                 source.initializer
@@ -4947,10 +4947,10 @@ impl WorkflowRuntime {
             "DFlash output projection '{}' must be a rank-2 matrix, found shape {shape:?}",
             source.initializer
         );
-        let dtype = super::device_ops::workflow_value_dtype(info.dtype).with_context(|| {
+        let dtype = super::device_ops::workflow_value_dtype(info.dtype()).with_context(|| {
             format!(
                 "DFlash output projection '{}' has unsupported element type {:?}",
-                source.initializer, info.dtype
+                source.initializer, info.dtype()
             )
         })?;
         anyhow::ensure!(
@@ -5079,7 +5079,7 @@ impl WorkflowRuntime {
         let weight = graph.initializers().get(&value_id).with_context(|| {
             format!("token_embedding.table '{table}' in '{component}' is not an initializer")
         })?;
-        let shape = onnx_runtime_ir::as_static_shape(&info.shape).with_context(|| {
+        let shape = onnx_runtime_ir::as_static_shape(info.shape()).with_context(|| {
             format!("token_embedding.table '{table}' has no static [vocab, hidden] shape")
         })?;
         anyhow::ensure!(
@@ -5088,11 +5088,11 @@ impl WorkflowRuntime {
             shape.len()
         );
         let (vocab, hidden) = (shape[0], shape[1]);
-        let dtype = super::device_ops::workflow_value_dtype(info.dtype).with_context(|| {
+        let dtype = super::device_ops::workflow_value_dtype(info.dtype()).with_context(|| {
             format!(
                 "token_embedding.table '{table}' of component '{component}' has element type {:?} \
                  ({}), which the workflow value currency does not carry",
-                info.dtype,
+                info.dtype(),
                 path.display()
             )
         })?;

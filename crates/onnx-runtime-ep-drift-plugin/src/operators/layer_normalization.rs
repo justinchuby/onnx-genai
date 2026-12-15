@@ -550,26 +550,26 @@ MAIN_FUNCTION($0) {{
             return None;
         };
         let [x, scale, y] = [x, scale, y].map(|&id| graph.value(id));
-        let spec = Self::rms(node, opset, x.shape.len())?;
+        let spec = Self::rms(node, opset, x.shape().len())?;
         let Kind::Rms { simplified, stash } = spec.kind else {
             return None;
         };
-        let x_storage = storage(x.dtype)?;
-        let scale_storage = storage(scale.dtype)?;
+        let x_storage = storage(x.dtype())?;
+        let scale_storage = storage(scale.dtype())?;
         if x_storage == 0 && scale_storage == 0 && stash == 0 {
             // Use the existing FP32 normalization and fusion lane.
             return None;
         }
-        if !spec.rms_layout_supported(&x.shape, &scale.shape, |dim| dim.as_static()) {
+        if !spec.rms_layout_supported(x.shape(), scale.shape(), |dim| dim.as_static()) {
             return None;
         }
-        let expected_y = if simplified { x.dtype } else { scale.dtype };
-        if y.dtype != expected_y
-            || !bias_broadcasts(&scale.shape, &x.shape, |dim| dim.as_static())
+        let expected_y = if simplified { x.dtype() } else { scale.dtype() };
+        if y.dtype() != expected_y
+            || !bias_broadcasts(scale.shape(), x.shape(), |dim| dim.as_static())
             || stats
                 .iter()
                 .flatten()
-                .any(|&id| graph.value(id).dtype != x.dtype)
+                .any(|&id| graph.value(id).dtype() != x.dtype())
         {
             return None;
         }
@@ -626,18 +626,18 @@ MAIN_FUNCTION($0) {{
             return None;
         };
         let [x, scale, bias, y] = [x, scale, bias, y].map(|&id| graph.value(id));
-        if !matches!(storage(x.dtype), Some(1 | 2))
-            || [scale, bias, y].iter().any(|value| value.dtype != x.dtype)
+        if !matches!(storage(x.dtype()), Some(1 | 2))
+            || [scale, bias, y].iter().any(|value| value.dtype() != x.dtype())
         {
             return None;
         }
-        let [_, channels, spatial @ ..] = x.shape.as_slice() else {
+        let [_, channels, spatial @ ..] = x.shape() else {
             return None;
         };
         let channels = channels.as_static();
         match kind {
             Kind::Instance
-                if spatial.is_empty() || (x.dtype == DataType::BFloat16 && opset < 22) =>
+                if spatial.is_empty() || (x.dtype() == DataType::BFloat16 && opset < 22) =>
             {
                 return None;
             }
@@ -647,11 +647,11 @@ MAIN_FUNCTION($0) {{
             _ => {}
         }
         let expected = affine_extent.or(channels);
-        let affine_matches = |shape: &Shape| {
-            matches!(shape.as_slice(), [n]
+        let affine_matches = |shape: &[onnx_runtime_ir::Dim]| {
+            matches!(shape, [n]
                 if !matches!((n.as_static(), expected), (Some(a), Some(b)) if a != b))
         };
-        if !affine_matches(&scale.shape) || !affine_matches(&bias.shape) {
+        if !affine_matches(scale.shape()) || !affine_matches(bias.shape()) {
             return None;
         }
         Some(Self {

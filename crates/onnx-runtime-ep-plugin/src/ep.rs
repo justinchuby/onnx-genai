@@ -698,7 +698,7 @@ fn ep_get_capability_inner(
                                 input
                                     .map(|value| {
                                         view.value(value)
-                                            .shape
+                                            .shape()
                                             .iter()
                                             .map(|dimension| dimension.as_static())
                                             .collect()
@@ -759,7 +759,7 @@ fn ep_get_capability_inner(
                     .map(|input| {
                         input
                             .and_then(|vid| ir_graph.values.get(vid))
-                            .map(|v| v.shape.iter().map(|d| d.as_static()).collect())
+                            .map(|v| v.shape().iter().map(|d| d.as_static()).collect())
                             .unwrap_or_default()
                     })
                     .collect();
@@ -807,7 +807,7 @@ fn ep_get_capability_inner(
                     let Some(value) = ir_graph.values.get(vid) else {
                         return false;
                     };
-                    if value.dtype == DataType::Undefined {
+                    if value.dtype() == DataType::Undefined {
                         return false;
                     }
                 }
@@ -1054,7 +1054,7 @@ pub(crate) fn node_passes_dtype_filter(
             .and_then(|id| ir_graph.values.get(id));
         if !matches!(
             (input, output, bit_cast_target(node)),
-            (Some(x), Some(y), Ok(to)) if y.dtype == to && validate_bit_cast(x.dtype, to).is_ok()
+            (Some(x), Some(y), Ok(to)) if y.dtype() == to && validate_bit_cast(x.dtype(), to).is_ok()
         ) {
             return false;
         }
@@ -1068,7 +1068,7 @@ pub(crate) fn node_passes_dtype_filter(
         let output = node.outputs.first().copied().flatten();
         if output
             .and_then(|id| ir_graph.values.get(id))
-            .map(|value| value.dtype)
+            .map(|value| value.dtype())
             != Some(metadata.dtype())
         {
             return false;
@@ -1079,7 +1079,7 @@ pub(crate) fn node_passes_dtype_filter(
         let Some(value) = ir_graph.values.get(*vid) else {
             continue;
         };
-        if value.dtype == DataType::Undefined {
+        if value.dtype() == DataType::Undefined {
             return false;
         }
         // A per-slot constraint replaces the union for that position; without
@@ -1090,7 +1090,7 @@ pub(crate) fn node_passes_dtype_filter(
             .iter()
             .find(|(index, _)| *index == slot)
             .map_or(entry.supported_dtypes, |(_, dtypes)| *dtypes);
-        if !allowed.contains(&value.dtype) {
+        if !allowed.contains(&value.dtype()) {
             return false;
         }
     }
@@ -1099,7 +1099,7 @@ pub(crate) fn node_passes_dtype_filter(
         let Some(value) = ir_graph.values.get(vid) else {
             continue;
         };
-        if value.dtype == DataType::Undefined {
+        if value.dtype() == DataType::Undefined {
             return false;
         }
         let allowed = entry
@@ -1107,7 +1107,7 @@ pub(crate) fn node_passes_dtype_filter(
             .iter()
             .find(|(index, _)| *index == slot)
             .map_or(entry.supported_dtypes, |(_, dtypes)| *dtypes);
-        if !allowed.contains(&value.dtype) {
+        if !allowed.contains(&value.dtype()) {
             return false;
         }
     }
@@ -1155,7 +1155,7 @@ fn compiled_output_dtypes(
 ) -> Result<Vec<DataType>, String> {
     node.outputs.iter().enumerate().map(|(slot, value)| {
         if let Some(value) = value {
-            return Ok(graph.value(*value).dtype);
+            return Ok(graph.value(*value).dtype());
         }
         let dtype = absent_dtype(slot).unwrap_or(DataType::Undefined);
         if !requires_scratch || dtype != DataType::Undefined {
@@ -1332,7 +1332,7 @@ fn ep_compile_inner(
                             output_dtypes: source
                                 .outputs()
                                 .iter()
-                                .map(|id| source.value(*id).dtype)
+                                .map(|id| source.value(*id).dtype())
                                 .collect(),
                             absent_output_slots: Default::default(),
                             shape_inference: output_shapes.map_or(
@@ -1477,7 +1477,7 @@ fn ep_compile_inner(
                         .map(|v| {
                             ir_graph
                                 .value(v)
-                                .shape
+                                .shape()
                                 .iter()
                                 .map(|d| d.as_static())
                                 .collect()

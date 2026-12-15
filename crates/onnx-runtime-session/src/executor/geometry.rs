@@ -342,7 +342,7 @@ pub(super) fn effective_opset(graph: &Graph, node: &Node) -> u64 {
 
 /// Substitute concrete symbol bindings into a (possibly symbolic) shape.
 /// Returns `None` if any dim is a symbol with no binding.
-pub(super) fn substitute(shape: &Shape, bindings: &HashMap<SymbolId, usize>) -> Option<Vec<usize>> {
+pub(super) fn substitute(shape: &[Dim], bindings: &HashMap<SymbolId, usize>) -> Option<Vec<usize>> {
     substitute_with(shape, |symbol| bindings.get(symbol).copied())
 }
 

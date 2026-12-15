@@ -26,7 +26,7 @@ fn encoded_fixture(
         }
         let shape = onnx_runtime_ir::as_static_shape(value.tensor_shape().unwrap()).unwrap();
         let count = shape.iter().product::<usize>();
-        let dtype = value.dtype;
+        let dtype = value.dtype();
         let bytes = match dtype {
             DataType::Uint8
                 if matches!(name, "w1" | "w2") && formats[usize::from(name == "w2")].is_some() =>
@@ -243,13 +243,17 @@ fn dynamic_source(hardware: bool, private: bool) {
         let routes = source.intern_symbol("placed_routes");
         let ids: Vec<_> = source.values.iter().map(|(id, _)| id).collect();
         for id in ids {
-            for dim in &mut source.value_mut(id).shape {
-                *dim = match *dim {
+            let new_shape = source
+                .value(id)
+                .shape()
+                .iter()
+                .map(|&dim| match dim {
                     onnx_runtime_ir::Dim::Static(5) => onnx_runtime_ir::Dim::Symbolic(tokens),
                     onnx_runtime_ir::Dim::Static(10) => onnx_runtime_ir::Dim::Symbolic(routes),
                     dim => dim,
-                };
-            }
+                })
+                .collect();
+            source.value_mut(id).set_shape(new_shape);
         }
     }
     let mut reference = crate::InferenceSession::from_graph(oracle).unwrap();

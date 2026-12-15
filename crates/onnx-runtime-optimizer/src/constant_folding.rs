@@ -154,8 +154,8 @@ impl OptimizationPass for ConstantFolding {
                 let dims = tensor.dims.clone();
                 let dtype = tensor.dtype;
                 let v = graph.value_mut(out);
-                v.dtype = dtype;
-                v.shape = static_shape(dims);
+                v.set_dtype(dtype);
+                v.set_shape(static_shape(dims));
                 graph.set_initializer(out, WeightRef::Inline(tensor.into()));
 
                 for consumer in dependents.remove(&out).unwrap_or_default() {
@@ -225,7 +225,7 @@ fn unresolved_inputs(graph: &Graph, node: &onnx_runtime_ir::Node) -> Option<Vec<
         "Constant" => Some(Vec::new()),
         "Shape" => {
             let input = node.inputs.first().copied().flatten()?;
-            let shape = &graph.try_value(input)?.shape;
+            let shape = &graph.try_value(input)?.shape();
             if shape.len() <= MAX_FOLD_ELEMS && is_fully_static(shape) {
                 Some(Vec::new())
             } else {
@@ -413,9 +413,9 @@ fn full_scatter_overwrite(
         graph.try_value(*updates)?,
         graph.try_value(*output)?,
     );
-    if data.dtype.byte_size() == 0
-        || data.dtype != updates_value.dtype
-        || data.dtype != output_value.dtype
+    if data.dtype().byte_size() == 0
+        || data.dtype() != updates_value.dtype()
+        || data.dtype() != output_value.dtype()
         || updates_value.layout != output_value.layout
         || data.tensor_shape()? != updates_value.tensor_shape()?
         || data.tensor_shape()? != output_value.tensor_shape()?
@@ -425,7 +425,7 @@ fn full_scatter_overwrite(
     let shape = as_static_shape(data.tensor_shape()?)?;
     let rank = shape.len();
     let indices_value = graph.try_value(*indices)?;
-    if rank == 0 || indices_value.dtype != DataType::Int64 || indices_value.is_graph_input() {
+    if rank == 0 || indices_value.dtype() != DataType::Int64 || indices_value.is_graph_input() {
         return None;
     }
     let indices_shape = as_static_shape(indices_value.tensor_shape()?)?;
@@ -489,7 +489,7 @@ fn prove_scatter_concat_columns(
     for (axis, input) in concat.input_values().enumerate() {
         let value = graph.try_value(input)?;
         let column = inline_const(graph, input)?;
-        if value.dtype != DataType::Int64
+        if value.dtype() != DataType::Int64
             || as_static_shape(value.tensor_shape()?)? != column_shape
             || column.dtype != DataType::Int64
             || column.dims != column_shape
@@ -556,7 +556,7 @@ fn eval_constant(node: &onnx_runtime_ir::Node) -> Option<TensorData> {
 /// values clamp).
 fn fold_shape(graph: &Graph, node: &onnx_runtime_ir::Node) -> Option<TensorData> {
     let input = node.inputs.first().copied().flatten()?;
-    let shape = &graph.try_value(input)?.shape;
+    let shape = &graph.try_value(input)?.shape();
     let dims = as_static_shape(shape)?;
     if dims.len() > MAX_FOLD_ELEMS {
         return None;
@@ -2234,7 +2234,7 @@ mod tests {
         assert_eq!(graph.node(scatter).inputs, [Some(updates)]);
         assert_eq!(graph.outputs(), [out]);
         assert_eq!(graph.value(out).name.as_deref(), Some("out"));
-        assert_eq!(graph.value(out).shape, static_shape([0, 2]));
+        assert_eq!(graph.value(out).shape(), static_shape([0, 2]));
         assert!(graph.validate().is_ok());
     }
 
@@ -2258,10 +2258,10 @@ mod tests {
             .insert("reduction".into(), Attribute::String(b"add".to_vec()));
         assert!(!scatter_overwrite_is_proven(&graph, scatter));
         graph.node_mut(scatter).attributes.clear();
-        graph.value_mut(output).dtype = DataType::Float64;
+        graph.value_mut(output).set_dtype(DataType::Float64);
         assert!(!scatter_overwrite_is_proven(&graph, scatter));
-        graph.value_mut(output).dtype = DataType::Float32;
-        graph.value_mut(updates).shape = static_shape([1, 2]);
+        graph.value_mut(output).set_dtype(DataType::Float32);
+        graph.value_mut(updates).set_shape(static_shape([1, 2]));
         assert!(!scatter_overwrite_is_proven(&graph, scatter));
     }
 
@@ -2561,8 +2561,8 @@ mod tests {
                     let dims = tensor.dims.clone();
                     let dtype = tensor.dtype;
                     let v = graph.value_mut(out);
-                    v.dtype = dtype;
-                    v.shape = static_shape(dims);
+                    v.set_dtype(dtype);
+                    v.set_shape(static_shape(dims));
                     graph.set_initializer(out, WeightRef::Inline(tensor.into()));
                     changed = true;
                 }

@@ -220,10 +220,10 @@ impl StreamingBase {
         if result != output
             || !graph.value_type_is_known(*activation)
             || !graph.value_type_is_known(*output)
-            || graph.value(*activation).dtype != DataType::Float32
-            || graph.value(*output).dtype != DataType::Float32
-            || graph.value(*activation).shape.last() != Some(&crate::Dim::Static(self.contract.k))
-            || graph.value(*output).shape.last() != Some(&crate::Dim::Static(self.contract.n))
+            || graph.value(*activation).dtype() != DataType::Float32
+            || graph.value(*output).dtype() != DataType::Float32
+            || graph.value(*activation).shape().last() != Some(&crate::Dim::Static(self.contract.k))
+            || graph.value(*output).shape().last() != Some(&crate::Dim::Static(self.contract.n))
         {
             return Err(fail("compiled DQP29 base changed the original known Float32 activation/result coefficient geometry; preserve original F32 arithmetic and exact K/N".into()));
         }

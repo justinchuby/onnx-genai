@@ -443,7 +443,7 @@ impl MatMulNBitsBias {
         // can be dropped once the bias is folded in.
         !graph.outputs().contains(&matmul_output)
             && graph.consumers(matmul_output) == [add_id]
-            && match graph.value(matmul_output).shape.last() {
+            && match graph.value(matmul_output).shape().last() {
                 Some(&Dim::Static(n)) => Self::bias_is_row_vector(graph, bias, n),
                 _ => false,
             }
@@ -454,9 +454,9 @@ impl MatMulNBitsBias {
     fn bias_is_row_vector(graph: &Graph, bias: ValueId, n: usize) -> bool {
         let value = graph.value(bias);
         matches!(
-            value.dtype,
+            value.dtype(),
             DataType::Float32 | DataType::Float16 | DataType::BFloat16
-        ) && value.shape.as_slice() == [Dim::Static(n)]
+        ) && value.shape() == [Dim::Static(n)]
     }
 
     fn apply(self, graph: &mut Graph) {
@@ -535,14 +535,14 @@ impl Projection {
             || weight_prepacked != 0
             || block_size < 16
             || !block_size.is_power_of_two()
-            || graph.value(activation).dtype != DataType::Float32
-            || graph.value(activation).shape.last() != Some(&Dim::Static(k))
-            || graph.value(output).dtype != DataType::Float32
+            || graph.value(activation).dtype() != DataType::Float32
+            || graph.value(activation).shape().last() != Some(&Dim::Static(k))
+            || graph.value(output).dtype() != DataType::Float32
         {
             return None;
         }
 
-        let output_shape = &graph.value(output).shape;
+        let output_shape = &graph.value(output).shape();
         if output_shape.last() != Some(&Dim::Static(n)) {
             return None;
         }
@@ -596,8 +596,8 @@ impl Projection {
             && self.bits == other.bits
             && self.block_size == other.block_size
             && self.accuracy_level == other.accuracy_level
-            && graph.value(self.output).shape[..graph.value(self.output).shape.len() - 1]
-                == graph.value(other.output).shape[..graph.value(other.output).shape.len() - 1]
+            && graph.value(self.output).shape()[..graph.value(self.output).shape().len() - 1]
+                == graph.value(other.output).shape()[..graph.value(other.output).shape().len() - 1]
     }
 }
 
@@ -728,7 +728,7 @@ impl GateUpCandidate {
             WeightRef::Inline(TensorData::from_raw(DataType::Int64, vec![2], split_bytes).into()),
         );
 
-        let mut fused_shape = graph.value(self.gate.output).shape.clone();
+        let mut fused_shape = graph.value(self.gate.output).shape().to_vec();
         *fused_shape
             .last_mut()
             .expect("MatMulNBits output has a last dimension") = Dim::Static(total_n);
@@ -1273,7 +1273,7 @@ fn select_sibling_group(
                 valid = false;
                 break;
             }
-            let weight_shape = &graph.value(weight).shape;
+            let weight_shape = &graph.value(weight).shape();
             if weight_shape.len() != 2 {
                 valid = false;
                 break;
@@ -1299,7 +1299,7 @@ fn select_sibling_group(
                     valid = false;
                     break;
                 }
-                let bias_shape = &graph.value(b).shape;
+                let bias_shape = &graph.value(b).shape();
                 if bias_shape.len() != 1 || bias_shape[0] != Dim::Static(n) {
                     valid = false;
                     break;
@@ -1341,10 +1341,10 @@ fn select_sibling_group(
         }
 
         // All siblings must share the same weight dtype.
-        let dtype0 = graph.value(projections[0].weight).dtype;
+        let dtype0 = graph.value(projections[0].weight).dtype();
         if projections
             .iter()
-            .any(|p| graph.value(p.weight).dtype != dtype0)
+            .any(|p| graph.value(p.weight).dtype() != dtype0)
         {
             continue;
         }
@@ -1365,7 +1365,7 @@ fn select_sibling_group(
 
 fn apply_sibling_merge(graph: &mut Graph, group: &SiblingGroup, ctx: &PassContext) {
     let k = group.projections[0].k;
-    let weight_dtype = graph.value(group.projections[0].weight).dtype;
+    let weight_dtype = graph.value(group.projections[0].weight).dtype();
     let total_n: usize = group.projections.iter().map(|p| p.n).sum();
     let byte_size = weight_dtype.byte_size();
 
@@ -1397,7 +1397,7 @@ fn apply_sibling_merge(graph: &mut Graph, group: &SiblingGroup, ctx: &PassContex
 
     // Concatenate biases if present: each bias is [N_i], merged to [total_N].
     let merged_bias_vid = if group.has_bias {
-        let bias_dtype = graph.value(group.projections[0].bias.unwrap()).dtype;
+        let bias_dtype = graph.value(group.projections[0].bias.unwrap()).dtype();
         let bias_byte_size = bias_dtype.byte_size();
         let mut merged_bias_bytes = Vec::with_capacity(total_n * bias_byte_size);
         for proj in &group.projections {
@@ -1421,8 +1421,8 @@ fn apply_sibling_merge(graph: &mut Graph, group: &SiblingGroup, ctx: &PassContex
 
     // Create the merged GEMM output value. Copy the shape of the first projection's
     // output but replace the last dimension with total_N.
-    let first_output_shape = graph.value(group.projections[0].output).shape.clone();
-    let output_dtype = graph.value(group.projections[0].output).dtype;
+    let first_output_shape = graph.value(group.projections[0].output).shape().to_vec();
+    let output_dtype = graph.value(group.projections[0].output).dtype();
     let mut merged_shape: Vec<Dim> = first_output_shape;
     if let Some(last) = merged_shape.last_mut() {
         *last = Dim::Static(total_n);
@@ -1484,7 +1484,7 @@ fn apply_sibling_merge(graph: &mut Graph, group: &SiblingGroup, ctx: &PassContex
         split_outputs,
     );
     // axis = -1 (last dimension) — encode as the resolved positive index.
-    let rank = graph.value(group.projections[0].output).shape.len();
+    let rank = graph.value(group.projections[0].output).shape().len();
     split_node
         .attributes
         .insert("axis".to_string(), Attribute::Int(rank as i64 - 1));
@@ -1971,7 +1971,7 @@ mod tests {
                 .find(|(_, value)| value.name.as_deref() == Some(target))
                 .unwrap()
                 .0;
-            let shape = graph.value(value).shape.clone();
+            let shape = graph.value(value).shape().to_vec();
             let condition = graph.create_value(DataType::Bool, static_shape([]));
             graph.add_input(condition);
             let observed = graph.create_value(DataType::Float32, shape.clone());

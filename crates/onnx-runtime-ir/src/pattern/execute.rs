@@ -1510,7 +1510,7 @@ fn annotations(
                 break;
             }
             if let Some(expected) = c.element
-                && (!graph.value_type_is_known(actual) || value.dtype != expected)
+                && (!graph.value_type_is_known(actual) || value.dtype() != expected)
             {
                 valid = false;
                 break;
@@ -1518,8 +1518,8 @@ fn annotations(
             if let Some(name) = &c.element_variable
                 && graph.value_type_is_known(actual)
                 && elements
-                    .insert(name.clone(), value.dtype)
-                    .is_some_and(|prior| prior != value.dtype)
+                    .insert(name.clone(), value.dtype())
+                    .is_some_and(|prior| prior != value.dtype())
             {
                 valid = false;
                 break;
@@ -1527,15 +1527,15 @@ fn annotations(
             if let Some(expected) = &c.dimensions {
                 if !graph.value_shape_is_known(actual)
                     || (if c.prefix {
-                        value.shape.len() < expected.len()
+                        value.shape().len() < expected.len()
                     } else {
-                        value.shape.len() != expected.len()
+                        value.shape().len() != expected.len()
                     })
                 {
                     valid = false;
                     break;
                 }
-                for (constraint, dimension) in expected.iter().zip(&value.shape) {
+                for (constraint, dimension) in expected.iter().zip(value.shape()) {
                     let known = match dimension {
                         Dim::Static(value) => Some(DimensionValue::Static(*value)),
                         Dim::Symbolic(symbol) => graph

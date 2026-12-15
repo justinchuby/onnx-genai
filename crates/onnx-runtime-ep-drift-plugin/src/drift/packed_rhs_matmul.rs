@@ -72,7 +72,7 @@ impl Match {
         let [1, 1, rhs_depth, keys] = *shape(rhs)?.as_slice() else {
             return None;
         };
-        let right_dtype = graph.value(right).dtype;
+        let right_dtype = graph.value(right).dtype();
         let align = match right_dtype {
             DataType::Float16 => 8,
             DataType::Float8E4M3FN => 16,
@@ -90,7 +90,7 @@ impl Match {
             || shape(widened)?.as_slice() != [1, keys, depth]
             || [left, rhs, output]
                 .into_iter()
-                .any(|id| graph.value(id).dtype != DataType::Float32)
+                .any(|id| graph.value(id).dtype() != DataType::Float32)
             || transpose.attributes.len() != 1
             || transpose.attr("perm").and_then(|attr| attr.as_ints()) != Some(&[0, 2, 1])
             || crate::cast::cast_target(cast, graph.effective_opset(cast)?)
@@ -132,7 +132,7 @@ fn private_relu(graph: &Graph, input: ValueId) -> Option<(NodeId, ValueId)> {
         || !relu.attributes.is_empty()
         || relu.inputs.as_slice() != [Some(input)]
         || graph.effective_opset(relu).is_none_or(|opset| opset < 6)
-        || graph.value(*output).dtype != DataType::Float32
+        || graph.value(*output).dtype() != DataType::Float32
         || super::graph::logical_shape(graph, *output).ok()?
             != super::graph::logical_shape(graph, input).ok()?
     {
@@ -173,7 +173,7 @@ pub(super) fn private_head_sum(graph: &Graph, input: ValueId) -> Option<(NodeId,
             super::graph::constant_i64(graph, node, 1).ok()?.as_slice(),
             [2] | [-2]
         )
-        || graph.value(*output).dtype != DataType::Float32
+        || graph.value(*output).dtype() != DataType::Float32
         || super::graph::logical_shape(graph, *output).ok()?.as_slice() != [1, queries, keys]
     {
         return None;
@@ -243,10 +243,10 @@ pub(super) fn masked_scores(
     let output = capture_value(&matched, "out").ok()?;
     if !(scale.is_finite() && scale > 0.)
         || fill != f32::NEG_INFINITY
-        || graph.value(mask).dtype != DataType::Bool
+        || graph.value(mask).dtype() != DataType::Bool
         || [*divided, output]
             .into_iter()
-            .any(|id| graph.value(id).dtype != DataType::Float32)
+            .any(|id| graph.value(id).dtype() != DataType::Float32)
     {
         return None;
     }

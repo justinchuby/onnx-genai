@@ -382,7 +382,7 @@ pub(super) fn prove(
         "prefix-window query and history must be independent edges"
     );
 
-    let shape = |id| graph.value(id).shape.as_slice();
+    let shape = |id| graph.value(id).shape();
     let [
         batch @ (Dim::Static(1) | Dim::Symbolic(_)),
         forward,
@@ -427,12 +427,12 @@ pub(super) fn prove(
             && shape(*k) == [*batch, *forward, Dim::Static(kv_width)]
             && [q, k, v, pk, pv]
                 .into_iter()
-                .all(|&id| graph.value(id).dtype == DataType::Float32)
+                .all(|&id| graph.value(id).dtype() == DataType::Float32)
             && shape(query_pos) == [*batch, *forward]
             && shape(history_in) == [*batch, *past_rows]
             && [query_pos, history_in]
                 .into_iter()
-                .all(|id| graph.value(id).dtype == DataType::Int32),
+                .all(|id| graph.value(id).dtype() == DataType::Int32),
         "prefix-window history and K/V row extents must agree in f32 Attention"
     );
     Ok(PrefixWindowProof { prefix, window })

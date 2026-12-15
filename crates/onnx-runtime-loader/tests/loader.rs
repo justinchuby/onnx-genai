@@ -287,10 +287,10 @@ fn matmul_add_layernorm_chain() {
 
     // Shape inference: batch is symbolic and shared; feature dim is 8.
     let y = find(&graph, "Y");
-    let yshape = &graph.value(y).shape;
+    let yshape = &graph.value(y).shape();
     assert_eq!(yshape.len(), 2);
     assert_eq!(yshape[1], Dim::Static(8));
-    let batch_sym = match graph.value(x).shape[0] {
+    let batch_sym = match graph.value(x).shape()[0] {
         Dim::Symbolic(id) => id,
         _ => panic!("X batch dim should be symbolic"),
     };
@@ -298,7 +298,7 @@ fn matmul_add_layernorm_chain() {
 
     // H shape propagated to [batch, 8].
     assert_eq!(
-        graph.value(h).shape,
+        graph.value(h).shape(),
         vec![Dim::Symbolic(batch_sym), Dim::Static(8)]
     );
 
@@ -327,11 +327,11 @@ fn symbolic_dims_interned_by_name() {
 
     let a = find(&graph, "A");
     let b = find(&graph, "B");
-    let sa = match graph.value(a).shape[0] {
+    let sa = match graph.value(a).shape()[0] {
         Dim::Symbolic(id) => id,
         _ => panic!("A[0] symbolic"),
     };
-    let sb = match graph.value(b).shape[0] {
+    let sb = match graph.value(b).shape()[0] {
         Dim::Symbolic(id) => id,
         _ => panic!("B[0] symbolic"),
     };
@@ -361,7 +361,7 @@ fn reshape_uses_constant_shape_initializer() {
 
     let y = find(&graph, "Y");
     assert_eq!(
-        graph.value(y).shape,
+        graph.value(y).shape(),
         vec![Dim::Static(6), Dim::Static(4)],
         "reshape -1 should resolve to 6"
     );
@@ -769,12 +769,12 @@ fn constant_infers_shape_dtype_and_value() {
 
     // Constant output: shape [2], dtype Int64.
     let s = find(&graph, "shape");
-    assert_eq!(graph.value(s).shape, vec![Dim::Static(2)]);
-    assert_eq!(graph.value(s).dtype, DataType::Int64);
+    assert_eq!(graph.value(s).shape(), vec![Dim::Static(2)]);
+    assert_eq!(graph.value(s).dtype(), DataType::Int64);
 
     // Its value drove the Reshape target: -1 resolves to 6.
     let y = find(&graph, "Y");
-    assert_eq!(graph.value(y).shape, vec![Dim::Static(6), Dim::Static(4)]);
+    assert_eq!(graph.value(y).shape(), vec![Dim::Static(6), Dim::Static(4)]);
 }
 
 #[test]
@@ -821,14 +821,14 @@ fn shape_slice_concat_reshape_int64_chain_folds_to_concrete_dims() {
 
     // The intermediate shape-vector folded to a concrete int64 [2,3].
     let s01 = find(&graph, "s01");
-    assert_eq!(graph.value(s01).shape, vec![Dim::Static(2)]);
+    assert_eq!(graph.value(s01).shape(), vec![Dim::Static(2)]);
     let target = find(&graph, "target");
-    assert_eq!(graph.value(target).shape, vec![Dim::Static(3)]);
+    assert_eq!(graph.value(target).shape(), vec![Dim::Static(3)]);
 
     // The Reshape output resolved to fully-concrete dims.
     let y = find(&graph, "Y");
     assert_eq!(
-        graph.value(y).shape,
+        graph.value(y).shape(),
         vec![Dim::Static(2), Dim::Static(3), Dim::Static(24)]
     );
 }
@@ -856,7 +856,7 @@ fn expand_broadcasts_to_const_target() {
     let graph =
         onnx_runtime_loader::load_model_bytes(&model(g, 12), &Default::default()).expect("load");
     let y = find(&graph, "Y");
-    assert_eq!(graph.value(y).shape, vec![Dim::Static(2), Dim::Static(3)]);
+    assert_eq!(graph.value(y).shape(), vec![Dim::Static(2), Dim::Static(3)]);
 }
 
 #[test]
@@ -881,7 +881,7 @@ fn data_dependent_slice_stays_symbolic() {
         onnx_runtime_loader::load_model_bytes(&model(g, 12), &Default::default()).expect("load");
 
     let out = find(&graph, "out");
-    let shape = &graph.value(out).shape;
+    let shape = &graph.value(out).shape();
     assert_eq!(shape.len(), 1, "Slice preserves rank");
     assert!(
         matches!(shape[0], Dim::Symbolic(_)),
@@ -934,7 +934,7 @@ fn bert_toy_optimized_every_value_resolves() {
     for vid in graph.values.keys() {
         let v = graph.value(vid);
         let producer_op = v.producer().map(|n| graph.node(n).op_type.clone());
-        if v.shape.is_empty() {
+        if v.shape().is_empty() {
             // A shape-less value is only acceptable for a genuine scalar
             // Constant or a graph source — never for a structural-op output.
             let op = producer_op.as_deref().unwrap_or("<source>");
@@ -953,23 +953,23 @@ fn bert_toy_optimized_every_value_resolves() {
             // Non-empty shapes are made of concrete and/or interned symbolic
             // dims; both are resolvable by the session.
             assert!(
-                v.shape
+                v.shape()
                     .iter()
                     .all(|d| matches!(d, Dim::Static(_) | Dim::Symbolic(_))),
                 "value {:?} has an ill-formed shape {:?}",
                 v.name,
-                v.shape
+                v.shape()
             );
         }
     }
 
     // Spot-check the folded shape-chain and the data-dependent slice.
     let concat0 = find(&graph, "concat_shape_0");
-    assert_eq!(graph.value(concat0).dtype, DataType::Int64);
-    assert_eq!(graph.value(concat0).shape, vec![Dim::Static(4)]);
+    assert_eq!(graph.value(concat0).dtype(), DataType::Int64);
+    assert_eq!(graph.value(concat0).shape(), vec![Dim::Static(4)]);
 
     let from_slice = find(&graph, "from_slice_01");
-    let fs = &graph.value(from_slice).shape;
+    let fs = &graph.value(from_slice).shape();
     assert_eq!(fs.len(), 2, "position slice keeps rank 2");
     assert!(
         fs.iter().all(|d| matches!(d, Dim::Symbolic(_))),
@@ -980,7 +980,7 @@ fn bert_toy_optimized_every_value_resolves() {
     // and concrete head dims.
     let r = find(&graph, "146");
     assert_eq!(
-        graph.value(r).shape,
+        graph.value(r).shape(),
         vec![
             Dim::Symbolic(onnx_runtime_ir::SymbolId(0)),
             Dim::Symbolic(onnx_runtime_ir::SymbolId(1)),
@@ -1056,11 +1056,11 @@ fn loop_body_records_formal_io_and_inline_initializer_when_attr_type_is_omitted(
         .map(|&id| body.value(id).name.as_deref().expect("named input"))
         .collect();
     assert_eq!(input_names, ["iteration", "condition_in", "carried_in"]);
-    assert_eq!(body.value(body.inputs()[0]).dtype, DataType::Int64);
-    assert_eq!(body.value(body.inputs()[0]).shape, Vec::<Dim>::new());
-    assert_eq!(body.value(body.inputs()[1]).dtype, DataType::Bool);
-    assert_eq!(body.value(body.inputs()[2]).dtype, DataType::Float32);
-    assert_eq!(body.value(body.inputs()[2]).shape, vec![Dim::Static(2)]);
+    assert_eq!(body.value(body.inputs()[0]).dtype(), DataType::Int64);
+    assert_eq!(body.value(body.inputs()[0]).shape(), Vec::<Dim>::new());
+    assert_eq!(body.value(body.inputs()[1]).dtype(), DataType::Bool);
+    assert_eq!(body.value(body.inputs()[2]).dtype(), DataType::Float32);
+    assert_eq!(body.value(body.inputs()[2]).shape(), vec![Dim::Static(2)]);
 
     let output_names: Vec<_> = body
         .outputs()
@@ -1068,9 +1068,9 @@ fn loop_body_records_formal_io_and_inline_initializer_when_attr_type_is_omitted(
         .map(|&id| body.value(id).name.as_deref().expect("named output"))
         .collect();
     assert_eq!(output_names, ["condition_out", "carried_out"]);
-    assert_eq!(body.value(body.outputs()[0]).dtype, DataType::Bool);
-    assert_eq!(body.value(body.outputs()[1]).dtype, DataType::Float32);
-    assert_eq!(body.value(body.outputs()[1]).shape, vec![Dim::Static(2)]);
+    assert_eq!(body.value(body.outputs()[0]).dtype(), DataType::Bool);
+    assert_eq!(body.value(body.outputs()[1]).dtype(), DataType::Float32);
+    assert_eq!(body.value(body.outputs()[1]).shape(), vec![Dim::Static(2)]);
 
     let bias = find(body, "bias");
     let WeightRef::Inline(tensor) = body.initializers().get(&bias).expect("body initializer") else {

@@ -113,7 +113,7 @@ fn build_hybrid() -> (Graph, ValueId, ValueId) {
 fn static_dims(graph: &Graph, value: ValueId) -> Option<Vec<usize>> {
     graph
         .try_value(value)?
-        .shape
+        .shape()
         .iter()
         .map(|d| match d {
             Dim::Static(n) => Some(*n),

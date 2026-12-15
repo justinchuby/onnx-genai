@@ -36,7 +36,7 @@ pub fn qmoe_metadata(graph: &Graph, node: &Node) -> Vec<ExpertBankMetadata> {
             if let Some(weight) = graph.initializers().get(&v) {
                 (weight.dims().len() == 3).then(|| weight.dims()[2])
             } else {
-                let shape = &graph.values.get(v)?.shape;
+                let shape = &graph.values.get(v)?.shape();
                 (shape.len() == 3).then(|| shape[2].as_static()).flatten()
             }
         });
@@ -112,8 +112,10 @@ mod tests {
         );
         // A dynamic scale block axis cannot establish FC1 geometry. Keep the
         // independent concrete FC2 facts; never fabricate an interleaved bank.
-        graph.value_mut(cast).shape[2] =
-            onnx_runtime_ir::Dim::Symbolic(onnx_runtime_ir::SymbolId(0));
+        graph.value_mut(cast).set_dim(
+            2,
+            onnx_runtime_ir::Dim::Symbolic(onnx_runtime_ir::SymbolId(0)),
+        );
         let facts = qmoe_metadata(&graph, &node);
         assert_eq!(facts.len(), 2);
         assert!(

@@ -29,7 +29,7 @@ impl KernelFactory for Factory {
             .copied()
             .flatten()
             .and_then(|id| graph.try_value(id))
-            .is_some_and(|value| value.dtype != DataType::Float32)
+            .is_some_and(|value| value.dtype() != DataType::Float32)
         {
             return Ok(None);
         }

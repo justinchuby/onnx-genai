@@ -1270,7 +1270,7 @@ fn decode_inline_sibling_preserves_state_output_order_and_resolves_shapes() {
     let dims: Option<Vec<usize>> = sib
         .graph
         .value(present)
-        .shape
+        .shape()
         .iter()
         .map(|d| match d {
             Dim::Static(n) => Some(*n),
@@ -2928,7 +2928,7 @@ fn cpu_fixture_workspace(
         .iter()
         .map(|view| TensorMetadata::new(view.dtype, view.shape, true))
         .collect::<Vec<_>>();
-    let dtype = graph.value(node.outputs[0].unwrap()).dtype;
+    let dtype = graph.value(node.outputs[0].unwrap()).dtype();
     let mut storage =
         vec![0u128; (output_shape.iter().product::<usize>() * dtype.byte_size()).div_ceil(16)];
     let output_strides = compute_contiguous_strides(output_shape).unwrap();

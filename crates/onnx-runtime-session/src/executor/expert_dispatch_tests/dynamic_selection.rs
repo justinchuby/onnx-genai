@@ -173,9 +173,9 @@ fn check_dynamic_selection(use_mlx: bool, choice: Choice, direct: bool) {
             .map(|&id| {
                 let value = graph.value(id);
                 let name = value.name.clone().unwrap();
-                let shape = onnx_runtime_ir::as_static_shape(&value.shape).unwrap();
+                let shape = onnx_runtime_ir::as_static_shape(value.shape()).unwrap();
                 let count = shape.iter().product::<usize>();
-                let tensor = if value.dtype == DataType::Float32 {
+                let tensor = if value.dtype() == DataType::Float32 {
                     let values: Vec<_> = (0..count)
                         .map(|i| {
                             if name == "router" {
@@ -202,7 +202,7 @@ fn check_dynamic_selection(use_mlx: bool, choice: Choice, direct: bool) {
                             }
                         })
                         .collect();
-                    Tensor::from_raw(value.dtype, shape, &bytes).unwrap()
+                    Tensor::from_raw(value.dtype(), shape, &bytes).unwrap()
                 };
                 (name, tensor)
             })

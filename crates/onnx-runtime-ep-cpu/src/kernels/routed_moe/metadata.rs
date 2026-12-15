@@ -20,7 +20,7 @@ pub(super) fn discover<S: Semantics>(
                     weight.dims().to_vec()
                 } else {
                     let Some(shape) = metadata
-                        .shape
+                        .shape()
                         .iter()
                         .map(|d| d.as_static())
                         .collect::<Option<Vec<_>>>()
@@ -34,7 +34,7 @@ pub(super) fn discover<S: Semantics>(
                     graph
                         .initializers()
                         .get(&v)
-                        .map_or(metadata.dtype, |w| w.dtype()),
+                        .map_or(metadata.dtype(), |w| w.dtype()),
                 );
             }
             None => {

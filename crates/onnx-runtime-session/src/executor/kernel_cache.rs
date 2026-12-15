@@ -66,7 +66,7 @@ pub(super) fn resolve_kernel_constant_inputs<'a>(
                 ))
             })?;
             Ok(Some(KernelConstantInput {
-                dtype: graph.value(*value).dtype,
+                dtype: graph.value(*value).dtype(),
                 shape,
                 bytes,
                 immutable_owner: Some(owner.clone()),
@@ -214,7 +214,7 @@ fn attention_kv_cache_slots(node: &Node) -> Option<KvCacheSlots> {
 /// convention used by `is_recurrent_state_shape` (a static penultimate axis is a
 /// fixed recurrent state, a symbolic one is a growable KV cache). Returns `None`
 /// for a static penultimate axis (recurrent state) or a rank < 2 shape.
-fn kv_growing_symbol(shape: &Shape) -> Option<SymbolId> {
+fn kv_growing_symbol(shape: &[Dim]) -> Option<SymbolId> {
     if shape.len() < 2 {
         return None;
     }
@@ -227,7 +227,7 @@ fn kv_growing_symbol(shape: &Shape) -> Option<SymbolId> {
 /// If `shape`'s **last** axis is symbolic, its [`SymbolId`]. Used for the CSA
 /// ratio-4 `selections` axis, which is the trailing (not penultimate) dim and so
 /// is not covered by [`kv_growing_symbol`].
-fn last_axis_growing_symbol(shape: &Shape) -> Option<SymbolId> {
+fn last_axis_growing_symbol(shape: &[Dim]) -> Option<SymbolId> {
     match shape.last()? {
         Dim::Symbolic(sym) => Some(*sym),
         Dim::Static(_) => None,
@@ -320,7 +320,7 @@ fn collect_structural_growing_symbols_excluding(
         for &idx in slots.past_inputs {
             if let Some(Some(vid)) = node.inputs.get(idx).copied()
                 && let Some(value) = graph.try_value(vid)
-                && let Some(sym) = kv_growing_symbol(&value.shape)
+                && let Some(sym) = kv_growing_symbol(value.shape())
             {
                 growing.insert(sym);
             }
@@ -332,7 +332,7 @@ fn collect_structural_growing_symbols_excluding(
         for &idx in slots.present_outputs {
             if let Some(Some(vid)) = node.outputs.get(idx).copied()
                 && let Some(value) = graph.try_value(vid)
-                && let Some(sym) = kv_growing_symbol(&value.shape)
+                && let Some(sym) = kv_growing_symbol(value.shape())
             {
                 growing.insert(sym);
             }
@@ -342,7 +342,7 @@ fn collect_structural_growing_symbols_excluding(
         for &idx in slots.last_axis_outputs {
             if let Some(Some(vid)) = node.outputs.get(idx).copied()
                 && let Some(value) = graph.try_value(vid)
-                && let Some(sym) = last_axis_growing_symbol(&value.shape)
+                && let Some(sym) = last_axis_growing_symbol(value.shape())
             {
                 growing.insert(sym);
             }
@@ -358,8 +358,8 @@ fn collect_structural_growing_symbols_excluding(
         let value = graph.try_value(vid)?;
         let name = value.name.as_deref()?;
         let is_kv_boundary = name.starts_with("past") || name.starts_with("present");
-        if is_kv_boundary && value.shape.len() == 4 {
-            kv_growing_symbol(&value.shape)
+        if is_kv_boundary && value.shape().len() == 4 {
+            kv_growing_symbol(value.shape())
         } else {
             None
         }
@@ -437,7 +437,7 @@ pub(super) fn collect_freeze_safe_mask_symbols(graph: &Graph) -> HashSet<SymbolI
     let mut symbols = HashSet::new();
     let collect_shape = |symbols: &mut HashSet<SymbolId>, vid: ValueId| {
         if let Some(value) = graph.try_value(vid) {
-            for dim in &value.shape {
+            for dim in value.shape() {
                 if let Dim::Symbolic(sym) = dim {
                     symbols.insert(*sym);
                 }
@@ -500,7 +500,7 @@ pub(super) fn collect_capacity_pinned_kv_symbols(graph: &Graph) -> HashSet<Symbo
         for &idx in slots.past_inputs {
             if let Some(Some(vid)) = node.inputs.get(idx).copied()
                 && let Some(value) = graph.try_value(vid)
-                && let Some(sym) = kv_growing_symbol(&value.shape)
+                && let Some(sym) = kv_growing_symbol(value.shape())
             {
                 pinned.insert(sym);
             }
@@ -508,7 +508,7 @@ pub(super) fn collect_capacity_pinned_kv_symbols(graph: &Graph) -> HashSet<Symbo
         for &idx in slots.present_outputs {
             if let Some(Some(vid)) = node.outputs.get(idx).copied()
                 && let Some(value) = graph.try_value(vid)
-                && let Some(sym) = kv_growing_symbol(&value.shape)
+                && let Some(sym) = kv_growing_symbol(value.shape())
             {
                 pinned.insert(sym);
             }
@@ -808,7 +808,7 @@ pub(super) fn node_capture_seq_independent(
     let edge_free_of_growing = |vid: ValueId| {
         graph
             .try_value(vid)
-            .is_none_or(|value| !shape_references_any(&value.shape, growing))
+            .is_none_or(|value| !shape_references_any(value.shape(), growing))
     };
     node.outputs
         .iter()

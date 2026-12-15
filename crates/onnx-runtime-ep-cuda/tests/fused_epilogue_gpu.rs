@@ -98,9 +98,9 @@ fn run_model(
     ];
     let shapes: Vec<Vec<usize>> = ids
         .iter()
-        .map(|&id| as_static_shape(&graph.value(id).shape).unwrap())
+        .map(|&id| as_static_shape(&graph.value(id).shape()).unwrap())
         .collect();
-    let out_shape = as_static_shape(&graph.value(node.outputs[0].unwrap()).shape).unwrap();
+    let out_shape = as_static_shape(&graph.value(node.outputs[0].unwrap()).shape()).unwrap();
     let host_inputs = [a, b, bias];
     let mut buffers = Vec::new();
     for values in host_inputs {
@@ -358,7 +358,7 @@ fn placement_declines_broadcast_bias_and_batched_matmul() {
             let node = graph.node(node_id);
             let shapes: Vec<_> = node
                 .input_values()
-                .map(|value| graph.value(value).shape.clone())
+                .map(|value| graph.value(value).shape().to_vec())
                 .collect();
             let layouts = vec![TensorLayout::contiguous(); shapes.len()];
             assert_eq!(

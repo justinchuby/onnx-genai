@@ -13,8 +13,8 @@ pub(super) fn lower(graph: &mut Graph, node: &Node) -> Result<Node, String> {
     let partition = node.op_type == WIN_PART;
     let x = graph.value(*input);
     let target = graph.value(*output);
-    if x.dtype != DataType::Float32
-        || !matches!(target.dtype, DataType::Float32 | DataType::Undefined)
+    if x.dtype() != DataType::Float32
+        || !matches!(target.dtype(), DataType::Float32 | DataType::Undefined)
     {
         return Err(format!("{} requires FLOAT input and output", node.op_type));
     }

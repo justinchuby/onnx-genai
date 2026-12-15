@@ -64,7 +64,7 @@ use std::path::Path;
 use prost::Message;
 
 use onnx_runtime_ir::{
-    Attribute, DataType, Dim, Graph, Node, Shape, TensorData, TypeProto, ValueId, WeightRef,
+    Attribute, DataType, Dim, Graph, Node, TensorData, TypeProto, ValueId, WeightRef,
 };
 
 use crate::LoaderError;
@@ -475,8 +475,8 @@ fn standard_gguf_function(source: &Graph, call: &Node) -> Option<FunctionProto> 
             let name = if is_input { "input" } else { "output" };
             let id = body.create_named_value(
                 format!("{name}_{index}"),
-                value.dtype,
-                value.shape.clone(),
+                value.dtype(),
+                value.shape().to_vec(),
             );
             if !source.value_shape_is_known(original) {
                 body.mark_value_shape_unknown(id);
@@ -1071,7 +1071,7 @@ fn encode_value_info(graph: &Graph, vid: ValueId, names: &GraphNames) -> ValueIn
         metadata_props: value.metadata_props.clone(),
         r#type: value.declared_type.clone().or_else(|| {
             graph.value_type_is_known(vid).then(|| {
-                let mut tp = encode_tensor_type(graph, value.dtype, &value.shape);
+                let mut tp = encode_tensor_type(graph, value.dtype(), value.shape());
                 if !graph.value_shape_is_known(vid)
                     && let Some(type_proto::Value::TensorType(tensor)) = &mut tp.value
                 {
@@ -1085,7 +1085,7 @@ fn encode_value_info(graph: &Graph, vid: ValueId, names: &GraphNames) -> ValueIn
 }
 
 /// Build a tensor `TypeProto` from an element type and shape.
-fn encode_tensor_type(graph: &Graph, dtype: DataType, shape: &Shape) -> onnx::TypeProto {
+fn encode_tensor_type(graph: &Graph, dtype: DataType, shape: &[Dim]) -> onnx::TypeProto {
     onnx::TypeProto {
         value: Some(type_proto::Value::TensorType(type_proto::Tensor {
             elem_type: dtype.to_onnx(),
@@ -1098,7 +1098,7 @@ fn encode_tensor_type(graph: &Graph, dtype: DataType, shape: &Shape) -> onnx::Ty
 /// Encode an IR [`Shape`] into a `TensorShapeProto`. Static dims become
 /// `dim_value`; symbolic dims are re-emitted by their interned name as
 /// `dim_param`, or as a valueless (unknown) dimension when unnamed.
-fn encode_shape(graph: &Graph, shape: &Shape) -> TensorShapeProto {
+fn encode_shape(graph: &Graph, shape: &[Dim]) -> TensorShapeProto {
     use tensor_shape_proto::{Dimension, dimension::Value as DV};
     let dim = shape
         .iter()

@@ -392,8 +392,8 @@ pub fn unfused_reference(graph: &Graph, banks: [ValueId; 2]) -> Graph {
             let cast = reference.value(packed).producer().unwrap();
             assert_eq!(reference.node(cast).op_type, "Cast");
             let lanes = reference.node(cast).inputs[0].unwrap();
-            assert_eq!(reference.value(packed).dtype, D::Uint4);
-            assert_eq!(reference.value(lanes).dtype, D::Uint8);
+            assert_eq!(reference.value(packed).dtype(), D::Uint4);
+            assert_eq!(reference.value(lanes).dtype(), D::Uint8);
             reference.replace_input(dq, index, Some(lanes));
             reference.remove_node(cast);
         }

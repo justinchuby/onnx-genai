@@ -1342,7 +1342,7 @@ impl TensorBodyRequest<'_> {
                 return Err(EpError::KernelFailed(format!(
                     "tensor body boundary value {value:?} ({:?}) requires fixed-width tensor metadata, got {:?}; bind a supported numeric tensor boundary",
                     graph.value(value).name,
-                    graph.value(value).dtype
+                    graph.value(value).dtype()
                 )));
             }
         }
@@ -1871,7 +1871,7 @@ pub trait ExecutionProvider: Send + Sync {
             .iter()
             .map(|input| {
                 input
-                    .map(|value| view.value(value).shape.clone())
+                    .map(|value| view.value(value).shape().to_vec())
                     .unwrap_or_default()
             })
             .collect::<Vec<_>>();
@@ -1879,7 +1879,7 @@ pub trait ExecutionProvider: Send + Sync {
             .iter()
             .map(|input| {
                 input
-                    .map(|value| view.value(value).dtype)
+                    .map(|value| view.value(value).dtype())
                     .unwrap_or(DataType::Undefined)
             })
             .collect::<Vec<_>>();

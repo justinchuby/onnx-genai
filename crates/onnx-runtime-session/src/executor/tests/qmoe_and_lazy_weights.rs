@@ -194,7 +194,7 @@ fn atomic_qmoe_shared_source_conflict_keeps_complete_bank_resident_and_executes_
     }
     let scales = qmoe.inputs[3].unwrap();
     let scales_meta = graph.value(scales).clone();
-    let observed = graph.create_value(scales_meta.dtype, scales_meta.shape);
+    let observed = graph.create_value(scales_meta.dtype(), scales_meta.shape().to_vec());
     graph.insert_node(Node::new(
         NodeId(0),
         "Identity",
@@ -315,8 +315,8 @@ fn nested_if_captured_external_qmoe_conflict_is_resident_and_preserves_scope() {
     let y = graph.create_named_value("selected", DataType::Float32, static_shape([4, 16]));
     let echo = graph.create_named_value(
         "scale_echo",
-        scale_metadata.dtype,
-        scale_metadata.shape.clone(),
+        scale_metadata.dtype(),
+        scale_metadata.shape().to_vec(),
     );
     graph.set_outputs(vec![y, echo]);
     let owner = graph.insert_node(Node::new(
@@ -339,8 +339,8 @@ fn nested_if_captured_external_qmoe_conflict_is_resident_and_preserves_scope() {
         let source_y = body.node(qmoe).outputs[0].unwrap();
         let scale_echo = body.create_named_value(
             "nested_scale_echo_value",
-            scale_metadata.dtype,
-            scale_metadata.shape.clone(),
+            scale_metadata.dtype(),
+            scale_metadata.shape().to_vec(),
         );
         let mut identity = Node::new(NodeId(0), "Identity", vec![Some(scales)], vec![scale_echo]);
         identity.name = "nested_scale_echo".into();
@@ -796,20 +796,20 @@ fn routed_factory_catalogs_real_fused_external_banks_without_paging_or_body_comp
         let mut payload = vec![0u8; 17];
         for &value in &banks {
             let metadata = graph.value(value);
-            let shape = onnx_runtime_ir::as_static_shape(&metadata.shape).unwrap();
+            let shape = onnx_runtime_ir::as_static_shape(metadata.shape()).unwrap();
             let bytes = metadata
-                .dtype
+                .dtype()
                 .checked_storage_bytes(shape.iter().product())
                 .unwrap();
             let weight = WeightRef::External {
                 path: path.clone(),
                 offset: payload.len(),
                 length: bytes,
-                dtype: metadata.dtype,
+                dtype: metadata.dtype(),
                 dims: shape,
             };
             let name = metadata.name.as_deref().unwrap_or("");
-            if metadata.dtype == DataType::Float32 {
+            if metadata.dtype() == DataType::Float32 {
                 for _ in 0..bytes / 4 {
                     payload.extend_from_slice(&0.125f32.to_ne_bytes());
                 }

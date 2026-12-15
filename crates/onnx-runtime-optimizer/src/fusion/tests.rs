@@ -195,7 +195,7 @@ fn layernorm_graph() -> Graph {
     let scale = val(&mut g, "scale");
     let bias = val(&mut g, "bias");
     g.add_input(x);
-    g.value_mut(two).shape = vec![];
+    g.value_mut(two).set_shape(vec![]);
     g.set_initializer(
         two,
         WeightRef::Inline(
@@ -363,7 +363,7 @@ fn layernorm_split_graph(reverse_num_sub: bool) -> Graph {
     let scale = val(&mut g, "scale");
     let bias = val(&mut g, "bias");
     g.add_input(x);
-    g.value_mut(two).shape = vec![];
+    g.value_mut(two).set_shape(vec![]);
     g.set_initializer(
         two,
         WeightRef::Inline(
@@ -2502,7 +2502,7 @@ fn layernorm_requires_square_and_scalar_rank_preserving_coefficients() {
             _ => unreachable!(),
         };
         if case != "runtime_power" {
-            graph.value_mut(value).shape = dims.iter().copied().map(Into::into).collect();
+            graph.value_mut(value).set_shape(dims.iter().copied().map(Into::into).collect());
             graph.set_initializer(
                 value,
                 WeightRef::Inline(TensorData::from_raw(DataType::Float32, dims, data).into()),
@@ -2541,7 +2541,7 @@ fn scalar_coefficients_keep_singleton_broadcasts_without_expanding_rank() {
             unreachable!()
         };
         std::sync::Arc::make_mut(tensor).dims = vec![1];
-        graph.value_mut(value).shape = vec![1.into()];
+        graph.value_mut(value).set_shape(vec![1.into()]);
     }
     OpFusion::new()
         .run(&mut graph, &PassContext::new())
@@ -2578,7 +2578,7 @@ fn shaped_layernorm_graph(shape: &[usize], axes: &[i64]) -> Graph {
             }
         };
         let shape = static_shape(dims.iter().copied());
-        graph.value_mut(id).shape = shape;
+        graph.value_mut(id).set_shape(shape);
     }
     for node in graph
         .nodes
@@ -2630,7 +2630,7 @@ fn layernorm_only_reduces_a_complete_suffix_with_matching_affine_tensors() {
             .find(|(_, value)| value.name.as_deref() == Some(affine))
             .unwrap()
             .0;
-        graph.value_mut(value).shape = vec![];
+        graph.value_mut(value).set_shape(vec![]);
         OpFusion::new()
             .run(&mut graph, &PassContext::new())
             .unwrap();
@@ -2666,7 +2666,7 @@ fn layernorm_affine_fusion_requires_proven_unidirectional_broadcasts() {
                 .find(|(_, v)| v.name.as_deref() == Some(affine))
                 .unwrap()
                 .0;
-            graph.value_mut(value).shape = static_shape(shape.iter().copied());
+            graph.value_mut(value).set_shape(static_shape(shape.iter().copied()));
             OpFusion::new()
                 .run(&mut graph, &PassContext::new())
                 .unwrap();
@@ -2685,7 +2685,7 @@ fn layernorm_affine_fusion_requires_proven_unidirectional_broadcasts() {
         .find(|(_, v)| v.name.as_deref() == Some("scale"))
         .unwrap()
         .0;
-    graph.value_mut(value).shape = static_shape([2, 1, 1]);
+    graph.value_mut(value).set_shape(static_shape([2, 1, 1]));
     let outputs = graph
         .values
         .iter()
@@ -2693,7 +2693,7 @@ fn layernorm_affine_fusion_requires_proven_unidirectional_broadcasts() {
         .map(|(id, _)| id)
         .collect::<Vec<_>>();
     for value in outputs {
-        graph.value_mut(value).shape = static_shape([2, 3, 4]);
+        graph.value_mut(value).set_shape(static_shape([2, 3, 4]));
     }
     OpFusion::new()
         .run(&mut graph, &PassContext::new())
@@ -2717,8 +2717,8 @@ fn layernorm_affine_fusion_accepts_equal_symbols_without_guessing_unrelated_ones
             graph.create_symbol(Some("unrelated".into()))
         };
         for value in graph.values.values_mut() {
-            if value.shape.first() == Some(&Dim::Static(2)) {
-                value.shape[0] = Dim::Symbolic(batch);
+            if value.shape().first() == Some(&Dim::Static(2)) {
+                value.set_dim(0, Dim::Symbolic(batch));
             }
         }
         let scale = graph
@@ -2727,7 +2727,7 @@ fn layernorm_affine_fusion_accepts_equal_symbols_without_guessing_unrelated_ones
             .find(|(_, v)| v.name.as_deref() == Some("scale"))
             .unwrap()
             .0;
-        graph.value_mut(scale).shape = vec![Dim::Symbolic(other), Dim::Static(1), Dim::Static(1)];
+        graph.value_mut(scale).set_shape(vec![Dim::Symbolic(other), Dim::Static(1), Dim::Static(1)]);
         OpFusion::new()
             .run(&mut graph, &PassContext::new())
             .unwrap();
@@ -2858,8 +2858,8 @@ fn layernorm_fusion_requires_a_provably_nonempty_normalized_suffix() {
         }
         for id in graph.values.keys().collect::<Vec<_>>() {
             let value = graph.value_mut(id);
-            if value.shape == static_shape([4]) {
-                value.shape = vec![width];
+            if value.shape() == static_shape([4]) {
+                value.set_shape(vec![width]);
             }
         }
         OpFusion::new()
@@ -2892,7 +2892,7 @@ fn projection_fusion_preserves_unrepresentable_dtype_boundaries_and_validation()
             .find(|(_, value)| value.name.as_deref() == Some("m"))
             .unwrap()
             .0;
-        graph.value_mut(intermediate).dtype = dtype;
+        graph.value_mut(intermediate).set_dtype(dtype);
         OpFusion::new()
             .run(&mut graph, &PassContext::new())
             .unwrap();
@@ -2902,7 +2902,7 @@ fn projection_fusion_preserves_unrepresentable_dtype_boundaries_and_validation()
     }
     let mut graph = matmul_add_graph();
     for value in graph.values.values_mut() {
-        value.dtype = DataType::Int64;
+        value.set_dtype(DataType::Int64);
     }
     OpFusion::new()
         .run(&mut graph, &PassContext::new())

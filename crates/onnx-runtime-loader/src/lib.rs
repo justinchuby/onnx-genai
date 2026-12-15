@@ -857,7 +857,7 @@ fn validate_compress_dtypes(graph: &Graph) -> Result<(), LoaderError> {
                 let Some(id) = id.filter(|&id| graph.value_type_is_known(id)) else {
                     continue;
                 };
-                let dtype = graph.value(id).dtype;
+                let dtype = graph.value(id).dtype();
                 // Compress-9/11 use all_tensor_types(); Compress-28 uses
                 // all_tensor_types_ir4(), which adds only BF16.
                 let allowed = match dtype {
@@ -964,7 +964,7 @@ fn validate_topk_nodes(graph: &Graph) -> Result<(), LoaderError> {
                 && let Some(input) = node.inputs.first().copied().flatten()
                 && let Some(value) = graph.values.get(input)
             {
-                onnx_runtime_ir::topk::validate_bfloat16_opset(node, opset, value.dtype).map_err(
+                onnx_runtime_ir::topk::validate_bfloat16_opset(node, opset, value.dtype()).map_err(
                     |detail| LoaderError::InvalidTopK {
                         node: node_label(node),
                         detail,
@@ -990,8 +990,8 @@ pub fn validate_split_to_sequence_nodes(graph: &Graph) -> Result<(), LoaderError
         let mut visited = std::collections::HashSet::new();
         loop {
             let value_info = graph.value(value);
-            if value_info.dtype != DataType::Undefined {
-                return value_info.dtype;
+            if value_info.dtype() != DataType::Undefined {
+                return value_info.dtype();
             }
             if !visited.insert(value) {
                 return DataType::Undefined;
@@ -1172,10 +1172,10 @@ fn validate_einsum_nodes_with_policy(
                             detail: format!("input #{input} references missing value {value_id:?}"),
                         })?;
                 metadata.push(EinsumInput::from_optional(
-                    graph.value_type_is_known(value_id).then_some(value.dtype),
+                    graph.value_type_is_known(value_id).then_some(value.dtype()),
                     graph
                         .value_shape_is_known(value_id)
-                        .then_some(value.shape.as_slice()),
+                        .then_some(value.shape()),
                 ));
             }
             let planned = match policy {
@@ -1217,9 +1217,9 @@ fn validate_einsum_nodes_with_policy(
                     }
                 })?;
                 let output_dtype_supported = match policy {
-                    EinsumValidationPolicy::OfficialSchema => schema.supports_dtype(output.dtype),
+                    EinsumValidationPolicy::OfficialSchema => schema.supports_dtype(output.dtype()),
                     EinsumValidationPolicy::NativeRuntime => {
-                        schema.supports_native_dtype(output.dtype)
+                        schema.supports_native_dtype(output.dtype())
                     }
                 };
                 if !output_dtype_supported {
@@ -1228,7 +1228,7 @@ fn validate_einsum_nodes_with_policy(
                         detail: format!(
                             "output dtype {:?} is not admitted by {schema}; cast the output and \
                              every operand to one homogeneous schema-supported dtype",
-                            output.dtype
+                            output.dtype()
                         ),
                     });
                 }
@@ -1237,13 +1237,13 @@ fn validate_einsum_nodes_with_policy(
                     .map(EinsumPlan::dtype)
                     .or_else(|| metadata.iter().find_map(|input| input.dtype()));
                 if let Some(input_dtype) = input_dtype
-                    && output.dtype != input_dtype
+                    && output.dtype() != input_dtype
                 {
                     return Err(LoaderError::InvalidEinsum {
                         node: node_label(node),
                         detail: format!(
                             "output dtype {:?} does not match known homogeneous input dtype {:?}",
-                            output.dtype, input_dtype
+                            output.dtype(), input_dtype
                         ),
                     });
                 }

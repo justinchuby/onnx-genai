@@ -111,13 +111,13 @@ fn check_projection_boundary(
             node.op_type, node.id, node.name
         )
     };
-    if source.value(x).dtype != DataType::Float32 || source.value(y).dtype != DataType::Float32 {
+    if source.value(x).dtype() != DataType::Float32 || source.value(y).dtype() != DataType::Float32 {
         return Err(fail(
             "projection boundary requires FLOAT activation and output; preserve the original dtype",
         ));
     }
     if !matches!(
-        source.value(routes).dtype,
+        source.value(routes).dtype(),
         DataType::Int32 | DataType::Int64
     ) {
         return Err(fail(
@@ -240,7 +240,7 @@ fn append_affine_projection(
             inputs.push(None);
             continue;
         };
-        if source.value(id).dtype != dtype
+        if source.value(id).dtype() != dtype
             || source
                 .value(id)
                 .tensor_shape()
@@ -365,7 +365,7 @@ impl ExpertTensorProgram {
         }
         if std::iter::once(w)
             .chain(bias)
-            .any(|id| source.value(id).dtype != DataType::Float32)
+            .any(|id| source.value(id).dtype() != DataType::Float32)
         {
             return Err(fail(
                 "projection bank and bias must be FLOAT; retain other dtypes on the native path",
@@ -649,7 +649,7 @@ impl ExpertTensorProgram {
             .and_then(|shape| as_static_shape(shape))
             .ok_or_else(|| fail("original byte bank must have a concrete physical extent"))?;
         metadata
-            .validate_input(source.value(*w).dtype, &source_shape)
+            .validate_input(source.value(*w).dtype(), &source_shape)
             .map_err(|detail| fail(&format!("original encoded bank input 1: {detail}")))?;
         check_projection_boundary(source, node, [*x, *routes, *y], *depth, *width)?;
         let mut graph = Graph::new();
@@ -862,8 +862,8 @@ impl SelectedExpertBody {
         if attributes.k.get() > *experts {
             return Err(fail("top-k exceeds expert count"));
         }
-        if source.value(*first).dtype != DataType::Uint8
-            || source.value(*x).dtype != DataType::Float32
+        if source.value(*first).dtype() != DataType::Uint8
+            || source.value(*x).dtype() != DataType::Float32
         {
             return Err(fail(
                 "body requires FLOAT activation and byte-encoded expert codes",
@@ -903,7 +903,7 @@ impl SelectedExpertBody {
                 let id = node.inputs[start].ok_or_else(|| fail("missing Q4_0 bank"))?;
                 let source_dims = shape(start)?;
                 metadata
-                    .validate_input(source.value(id).dtype, &source_dims)
+                    .validate_input(source.value(id).dtype(), &source_dims)
                     .map_err(|reason| fail(&format!("Q4_0 source input {start}: {reason}")))?;
                 let mut decode = Node::new(NodeId(0), "DequantizePacked", vec![], vec![]);
                 decode.attributes.insert(
@@ -1297,17 +1297,17 @@ mod tests {
         assert!(ExpertTensorProgram::from_dense_projection(&graph, graph.node(id)).is_err());
         *graph.node_mut(id) = original.clone();
         let routes = original.inputs[2].unwrap();
-        graph.value_mut(routes).shape = static_shape([3, 2]);
+        graph.value_mut(routes).set_shape(static_shape([3, 2]));
         assert!(ExpertTensorProgram::from_dense_projection(&graph, graph.node(id)).is_err());
-        graph.value_mut(routes).shape = static_shape([2, 2]);
+        graph.value_mut(routes).set_shape(static_shape([2, 2]));
         let w = original.inputs[1].unwrap();
-        graph.value_mut(w).dtype = DataType::Float64;
+        graph.value_mut(w).set_dtype(DataType::Float64);
         assert!(ExpertTensorProgram::from_dense_projection(&graph, graph.node(id)).is_err());
-        graph.value_mut(w).dtype = DataType::Float32;
+        graph.value_mut(w).set_dtype(DataType::Float32);
         let bias = original.inputs[3].unwrap();
-        graph.value_mut(bias).shape = static_shape([3, 1]);
+        graph.value_mut(bias).set_shape(static_shape([3, 1]));
         assert!(ExpertTensorProgram::from_dense_projection(&graph, graph.node(id)).is_err());
-        graph.value_mut(bias).shape = static_shape([3, 2]);
+        graph.value_mut(bias).set_shape(static_shape([3, 2]));
         assert!(ExpertTensorProgram::from_dense_projection(&graph, graph.node(id)).is_ok());
         for (depth, width) in [(0, 2), (5, 0)] {
             let (graph, id) = dense_projection(false, true, depth, width);
@@ -1454,9 +1454,9 @@ mod tests {
             *graph.node_mut(id) = original.clone();
         }
         let scales = original.inputs[3].unwrap();
-        graph.value_mut(scales).dtype = DataType::Uint8;
+        graph.value_mut(scales).set_dtype(DataType::Uint8);
         assert!(ExpertTensorProgram::from_affine_projection(&graph, graph.node(id)).is_err());
-        graph.value_mut(scales).dtype = DataType::Float32;
+        graph.value_mut(scales).set_dtype(DataType::Float32);
         assert!(ExpertTensorProgram::from_affine_projection(&graph, graph.node(id)).is_ok());
         let (mut graph, id) = affine_projection(true);
         graph
@@ -1539,42 +1539,49 @@ mod tests {
             let other = Dim::Symbolic(graph.intern_symbol("different_rows"));
             let selections = Dim::Symbolic(graph.intern_symbol("shared_selections"));
             for value in [x, routes, y] {
-                graph.value_mut(value).shape[0] = m;
+                graph.value_mut(value).set_dim(0, m);
             }
-            graph.value_mut(routes).shape[1] = selections;
-            graph.value_mut(y).shape[1] = selections;
+            graph.value_mut(routes).set_dim(1, selections);
+            graph.value_mut(y).set_dim(1, selections);
             assert!(export(&graph).is_ok());
-            graph.value_mut(routes).shape[0] = other;
-            graph.value_mut(y).shape[0] = Dim::Symbolic(graph.intern_symbol("output_rows"));
-            graph.value_mut(y).shape[1] = Dim::Symbolic(graph.intern_symbol("output_selections"));
+            graph.value_mut(routes).set_dim(0, other);
+            let output_rows = Dim::Symbolic(graph.intern_symbol("output_rows"));
+            let output_selections = Dim::Symbolic(graph.intern_symbol("output_selections"));
+            graph.value_mut(y).set_dim(0, output_rows);
+            graph.value_mut(y).set_dim(1, output_selections);
             assert!(export(&graph).is_ok());
             // Check every pair of known M extents, including route versus
             // output when activation M remains symbolic.
             for known_pair in [[0, 1], [0, 2], [1, 2]] {
                 for value in [x, routes, y] {
-                    graph.value_mut(value).shape[0] = m;
+                    graph.value_mut(value).set_dim(0, m);
                 }
                 let values = [x, routes, y];
-                graph.value_mut(values[known_pair[0]]).shape[0] = Dim::Static(2);
-                graph.value_mut(values[known_pair[1]]).shape[0] = Dim::Static(3);
+                graph.value_mut(values[known_pair[0]]).set_dim(0, Dim::Static(2));
+                graph.value_mut(values[known_pair[1]]).set_dim(0, Dim::Static(3));
                 assert!(export(&graph).is_err());
             }
             for value in [x, routes, y] {
-                graph.value_mut(value).shape[0] = m;
+                graph.value_mut(value).set_dim(0, m);
             }
-            graph.value_mut(routes).shape[1] = Dim::Static(2);
-            graph.value_mut(y).shape[1] = Dim::Static(3);
+            graph.value_mut(routes).set_dim(1, Dim::Static(2));
+            graph.value_mut(y).set_dim(1, Dim::Static(3));
             assert!(export(&graph).is_err());
-            graph.value_mut(routes).shape[1] = selections;
-            graph.value_mut(y).shape[1] = Dim::Static(3);
+            graph.value_mut(routes).set_dim(1, selections);
+            graph.value_mut(y).set_dim(1, Dim::Static(3));
             assert!(export(&graph).is_ok());
-            let output_shape = graph.value(y).shape.clone();
-            graph.value_mut(y).shape.remove(1);
+            let output_shape = graph.value(y).shape().to_vec();
+            let mut short_output = output_shape.clone();
+            short_output.remove(1);
+            graph.value_mut(y).set_shape(short_output);
             assert!(export(&graph).is_err());
-            graph.value_mut(y).shape = output_shape;
-            graph.value_mut(routes).shape.push(Dim::Static(1));
+            graph.value_mut(y).set_shape(output_shape);
+            let routes_shape = graph.value(routes).shape().to_vec();
+            let mut long_routes = routes_shape.clone();
+            long_routes.push(Dim::Static(1));
+            graph.value_mut(routes).set_shape(long_routes);
             assert!(export(&graph).is_err());
-            graph.value_mut(routes).shape.pop();
+            graph.value_mut(routes).set_shape(routes_shape);
             assert!(export(&graph).is_ok());
         }
     }
@@ -1626,27 +1633,27 @@ mod tests {
             let y = node.outputs[0].unwrap();
             let expected = match change {
                 0 => {
-                    graph.value_mut(w).shape = static_shape([1]);
+                    graph.value_mut(w).set_shape(static_shape([1]));
                     "encoded bank input 1"
                 }
                 1 => {
-                    graph.value_mut(x).shape = static_shape([2, 256]);
+                    graph.value_mut(x).set_shape(static_shape([2, 256]));
                     "last dimension equal"
                 }
                 2 => {
-                    graph.value_mut(y).dtype = DataType::Float16;
+                    graph.value_mut(y).set_dtype(DataType::Float16);
                     "requires FLOAT"
                 }
                 3 => {
-                    graph.value_mut(routes).dtype = DataType::Float32;
+                    graph.value_mut(routes).set_dtype(DataType::Float32);
                     "INT32 or INT64"
                 }
                 4 => {
-                    graph.value_mut(y).shape = static_shape([2, 2, 7]);
+                    graph.value_mut(y).set_shape(static_shape([2, 2, 7]));
                     "last dimension must equal"
                 }
                 5 => {
-                    graph.value_mut(x).shape = static_shape([2, 2, 512]);
+                    graph.value_mut(x).set_shape(static_shape([2, 2, 512]));
                     "rank two"
                 }
                 _ => {
@@ -1842,12 +1849,12 @@ mod tests {
         }
         let (mut graph, id) = packed_source(Format::Q4_0, Format::Q4_0);
         let value = graph.node(id).inputs[2].unwrap();
-        graph.value_mut(value).shape = static_shape([6911]);
+        graph.value_mut(value).set_shape(static_shape([6911]));
         let error = SelectedExpertBody::from_source(&graph, graph.node(id))
             .err()
             .unwrap();
         assert!(error.contains("source input 2"), "{error}");
-        graph.value_mut(value).shape = static_shape([6912]);
+        graph.value_mut(value).set_shape(static_shape([6912]));
         assert!(SelectedExpertBody::from_source(&graph, graph.node(id)).is_ok());
     }
 

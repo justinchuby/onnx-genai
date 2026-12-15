@@ -1739,7 +1739,7 @@ fn automatic_run_metadata_tracks_dynamic_block_shapes_without_explicit_prepare()
                 .find(|(_, value)| value.name.as_deref() == Some(name))
                 .map(|(id, _)| id)
                 .unwrap();
-            graph.value_mut(value).shape[0] = Dim::Symbolic(rows);
+            graph.value_mut(value).set_dim(0, Dim::Symbolic(rows));
         }
         if overridable_weight {
             let weight = graph
@@ -2017,7 +2017,7 @@ fn moe_control_flow_workspace_graph(op: &str, kind: ControlFlowMoEKind) -> Graph
     });
     let body_rows = body.create_symbol(None);
     for value in [x, router, y] {
-        body.value_mut(value).shape[0] = Dim::Symbolic(body_rows);
+        body.value_mut(value).set_dim(0, Dim::Symbolic(body_rows));
     }
     if op == "Loop" {
         let iteration = body.create_named_value("iteration", DataType::Int64, static_shape([]));

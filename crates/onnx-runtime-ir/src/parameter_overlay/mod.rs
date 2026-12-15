@@ -476,16 +476,16 @@ fn analyze_parameter_overlays(
                     "the activation operand is absent; supply both matrix operands",
                 )
             })?;
-        if graph.value(activation).dtype != parameter.output_dtype
-            || graph.value(*output).dtype != parameter.output_dtype
+        if graph.value(activation).dtype() != parameter.output_dtype
+            || graph.value(*output).dtype() != parameter.output_dtype
         {
             return Err(refusal(
                 &parameter.name,
                 &site,
                 format!(
                     "activation/output types {:?}/{:?} differ from stored {:?}; supply an explicit mixed-dtype application contract",
-                    graph.value(activation).dtype,
-                    graph.value(*output).dtype,
+                    graph.value(activation).dtype(),
+                    graph.value(*output).dtype(),
                     parameter.output_dtype
                 ),
             ));

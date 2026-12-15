@@ -138,11 +138,11 @@ mod tests {
         let result = infer_shapes(&mut model).unwrap();
 
         assert_eq!(
-            model.graph.value(product).shape,
+            model.graph.value(product).shape(),
             vec![Dim::Static(2), Dim::Static(4)]
         );
         assert_eq!(
-            model.graph.value(output).shape,
+            model.graph.value(output).shape(),
             vec![Dim::Static(2), Dim::Static(4)]
         );
         assert_eq!(result.inferred, 5);
@@ -181,7 +181,7 @@ mod tests {
         let mut model = Model::new(graph);
         let result = infer_shapes_with_registry(&mut model, &registry).unwrap();
 
-        assert_eq!(model.graph.value(output).shape, vec![Dim::Static(7)]);
+        assert_eq!(model.graph.value(output).shape(), vec![Dim::Static(7)]);
         assert_eq!(result.inferred, 2);
         assert_eq!(result.unknown, 0);
     }
@@ -282,19 +282,19 @@ mod tests {
         let mut model = Model::new(graph);
         let result = infer_shapes(&mut model).unwrap();
         assert_eq!(
-            model.graph.value(selected).shape,
+            model.graph.value(selected).shape(),
             vec![Dim::Static(2), Dim::Static(3), Dim::Static(4)]
         );
         assert_eq!(
-            model.graph.value(expanded).shape,
+            model.graph.value(expanded).shape(),
             vec![Dim::Static(2), Dim::Static(3), Dim::Static(4)]
         );
         assert_eq!(
-            model.graph.value(sum).shape,
+            model.graph.value(sum).shape(),
             vec![Dim::Static(2), Dim::Static(4)]
         );
         assert_eq!(
-            model.graph.value(mean).shape,
+            model.graph.value(mean).shape(),
             vec![Dim::Static(2), Dim::Static(3), Dim::Static(1)]
         );
         assert_eq!(result.unknown, 0);
@@ -441,7 +441,7 @@ mod tests {
         let mut model = Model::new(graph);
         infer_shapes(&mut model).unwrap();
         assert_eq!(
-            model.graph.value(convolved).shape,
+            model.graph.value(convolved).shape(),
             vec![
                 Dim::Static(1),
                 Dim::Static(8),
@@ -450,7 +450,7 @@ mod tests {
             ]
         );
         assert_eq!(
-            model.graph.value(transposed).shape,
+            model.graph.value(transposed).shape(),
             vec![
                 Dim::Static(1),
                 Dim::Static(32),
@@ -460,11 +460,11 @@ mod tests {
             ]
         );
         assert_eq!(
-            model.graph.value(identity).shape,
+            model.graph.value(identity).shape(),
             vec![Dim::Static(2), Dim::Static(15_360)]
         );
         assert_eq!(
-            model.graph.value(mean).shape,
+            model.graph.value(mean).shape(),
             vec![Dim::Static(2), Dim::Static(1)]
         );
     }
@@ -553,13 +553,13 @@ mod tests {
         let mut model = Model::new(graph);
         let result = infer_shapes(&mut model).unwrap();
         assert_eq!(
-            model.graph.value(log_softmax).shape,
+            model.graph.value(log_softmax).shape(),
             vec![Dim::Static(2), Dim::Static(3), Dim::Static(4)]
         );
         assert_eq!(
             (
-                model.graph.value(rms).dtype,
-                model.graph.value(rms).shape.clone()
+                model.graph.value(rms).dtype(),
+                model.graph.value(rms).shape().to_vec()
             ),
             (
                 DataType::Float16,
@@ -568,21 +568,21 @@ mod tests {
         );
         for output in reduction_outputs {
             assert_eq!(
-                model.graph.value(output).shape,
+                model.graph.value(output).shape(),
                 vec![Dim::Static(2), Dim::Static(4)]
             );
         }
         assert_eq!(
             (
-                model.graph.value(arg_max).dtype,
-                model.graph.value(arg_max).shape.clone()
+                model.graph.value(arg_max).dtype(),
+                model.graph.value(arg_max).shape().to_vec()
             ),
             (DataType::Int64, vec![Dim::Static(2), Dim::Static(3)])
         );
         assert_eq!(
             (
-                model.graph.value(arg_min).dtype,
-                model.graph.value(arg_min).shape.clone()
+                model.graph.value(arg_min).dtype(),
+                model.graph.value(arg_min).shape().to_vec()
             ),
             (
                 DataType::Int64,
@@ -780,8 +780,8 @@ mod tests {
 
         assert_eq!(
             (
-                model.graph.value(gathered_elements).dtype,
-                model.graph.value(gathered_elements).shape.clone()
+                model.graph.value(gathered_elements).dtype(),
+                model.graph.value(gathered_elements).shape().to_vec()
             ),
             (
                 DataType::Float32,
@@ -789,14 +789,14 @@ mod tests {
             )
         );
         assert_eq!(
-            model.graph.value(gathered_nd).shape,
+            model.graph.value(gathered_nd).shape(),
             vec![Dim::Static(2), Dim::Static(5)]
         );
         for output in [equal, greater, less, and, or, not] {
             assert_eq!(
                 (
-                    model.graph.value(output).dtype,
-                    model.graph.value(output).shape.clone()
+                    model.graph.value(output).dtype(),
+                    model.graph.value(output).shape().to_vec()
                 ),
                 (
                     DataType::Bool,
@@ -806,8 +806,8 @@ mod tests {
         }
         assert_eq!(
             (
-                model.graph.value(cast).dtype,
-                model.graph.value(cast).shape.clone()
+                model.graph.value(cast).dtype(),
+                model.graph.value(cast).shape().to_vec()
             ),
             (
                 DataType::Int64,
@@ -816,29 +816,29 @@ mod tests {
         );
         assert_eq!(
             (
-                model.graph.value(shape).dtype,
-                model.graph.value(shape).shape.clone()
+                model.graph.value(shape).dtype(),
+                model.graph.value(shape).shape().to_vec()
             ),
             (DataType::Int64, vec![Dim::Static(2)])
         );
         assert_eq!(
             (
-                model.graph.value(size).dtype,
-                model.graph.value(size).shape.clone()
+                model.graph.value(size).dtype(),
+                model.graph.value(size).shape().to_vec()
             ),
             (DataType::Int64, Vec::<Dim>::new())
         );
         assert!(matches!(
-            model.graph.value(non_zero).shape.as_slice(),
+            model.graph.value(non_zero).shape(),
             [Dim::Static(3), Dim::Symbolic(_)]
         ));
-        assert_eq!(model.graph.value(range).shape, vec![Dim::Static(5)]);
+        assert_eq!(model.graph.value(range).shape(), vec![Dim::Static(5)]);
         assert_eq!(
-            model.graph.value(split_first).shape,
+            model.graph.value(split_first).shape(),
             vec![Dim::Static(2), Dim::Static(2), Dim::Static(4)]
         );
         assert_eq!(
-            model.graph.value(split_second).shape,
+            model.graph.value(split_second).shape(),
             vec![Dim::Static(2), Dim::Static(4), Dim::Static(4)]
         );
         assert_eq!(result.unknown, 0);
@@ -917,7 +917,7 @@ mod tests {
         let mut model = Model::new(graph);
         let result = infer_shapes(&mut model).unwrap();
         assert!(matches!(
-            model.graph.value(output).shape.as_slice(),
+            model.graph.value(output).shape(),
             [Dim::Symbolic(_), Dim::Static(4)]
         ));
         assert_eq!(result.unknown, 0);
@@ -1005,7 +1005,7 @@ mod tests {
 
         let mut model = Model::new(graph);
         let result = infer_shapes(&mut model).unwrap();
-        assert!(model.graph.value(output).shape.is_empty());
+        assert!(model.graph.value(output).shape().is_empty());
         assert_eq!(result.unknown, 0);
     }
 }

@@ -17,8 +17,8 @@ pub(crate) fn seed_metadata<'a>(
         let Some(tensor) = info.name.as_ref().and_then(|name| metadata.get(name)) else {
             continue;
         };
-        if info.dtype != tensor.dtype
-            || onnx_runtime_ir::as_static_shape(&info.shape).as_deref()
+        if info.dtype() != tensor.dtype
+            || onnx_runtime_ir::as_static_shape(info.shape()).as_deref()
                 != Some(tensor.dims.as_slice())
         {
             continue;

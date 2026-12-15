@@ -89,7 +89,7 @@ pub(super) fn lower(graph: &mut Graph, node: &Node) -> Result<Node, String> {
     }
     let shape = |port, name, rank| -> Result<Vec<Dim>, String> {
         let value = graph.value(port);
-        if value.dtype == DataType::Float32
+        if value.dtype() == DataType::Float32
             && let Some(shape) = value.tensor_shape()
             && shape.len() == rank
         {
@@ -169,7 +169,7 @@ pub(super) fn lower(graph: &mut Graph, node: &Node) -> Result<Node, String> {
     let state = input("state", &ss);
     let bonus_body = if let Rule::Wkv6 { bonus } = rule {
         inputs.push(Some(bonus));
-        let unused = graph.create_value(DataType::Float32, graph.value(bonus).shape.clone());
+        let unused = graph.create_value(DataType::Float32, graph.value(bonus).shape().to_vec());
         outputs.push(Some(unused));
         Some(input("time_bonus", &[ks[2], ks[3]]))
     } else {

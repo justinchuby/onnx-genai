@@ -43,7 +43,7 @@ pub(crate) fn recognize(graph: &Graph, matmul: &Node) -> Option<ClosedReplacemen
         || graph.value(*left).tensor_shape()?.len() < 2
         || [*left, *source, *output]
             .into_iter()
-            .any(|value| graph.value(value).dtype != DataType::Float32)
+            .any(|value| graph.value(value).dtype() != DataType::Float32)
     {
         return None;
     }
