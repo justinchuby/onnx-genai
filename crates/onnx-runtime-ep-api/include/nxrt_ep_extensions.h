@@ -37,7 +37,8 @@ extern "C" {
 #define NXRT_EP_EXT_CAP_DEVICE_ARGMAX_V1 (1ULL << 9)
 #define NXRT_EP_EXT_CAP_DEVICE_GRAPH_V1 (1ULL << 10)
 #define NXRT_EP_EXT_CAP_CREATE_CONFIGURED_FACTORY_V1 (1ULL << 11)
-#define NXRT_EP_EXT_CAP_KNOWN_MASK ((1ULL << 12) - 1ULL)
+#define NXRT_EP_EXT_CAP_DEVICE_RUNTIME_V1 (1ULL << 12)
+#define NXRT_EP_EXT_CAP_KNOWN_MASK ((1ULL << 13) - 1ULL)
 
 struct OrtApiBase;
 struct OrtEpFactory;
@@ -82,6 +83,39 @@ typedef struct NxrtDeviceGraphApiV1 {
                                  uint32_t slot, uint64_t generation,
                                  uint8_t *has_out);
 } NxrtDeviceGraphApiV1;
+
+typedef struct NxrtDeviceRuntimeApiV1 {
+  uint32_t struct_size;
+  uint32_t version;
+  uint32_t (*device_ordinal)(struct OrtEpFactory *factory);
+  struct OrtStatus *(*allocate)(struct OrtEpFactory *factory, size_t size,
+                                size_t alignment, void **out_ptr);
+  struct OrtStatus *(*deallocate)(struct OrtEpFactory *factory, void *ptr,
+                                  size_t size, size_t alignment);
+  struct OrtStatus *(*copy_from_host)(struct OrtEpFactory *factory,
+                                      const uint8_t *src, void *dst,
+                                      size_t len);
+  struct OrtStatus *(*copy_from_host_at)(struct OrtEpFactory *factory,
+                                         const uint8_t *src, void *dst,
+                                         size_t dst_offset, size_t len);
+  struct OrtStatus *(*copy_to_host)(struct OrtEpFactory *factory,
+                                    const void *src, uint8_t *dst, size_t len);
+  struct OrtStatus *(*copy_device_to_device)(struct OrtEpFactory *factory,
+                                             const void *src, size_t src_offset,
+                                             void *dst, size_t dst_offset,
+                                             size_t len);
+  struct OrtStatus *(*sync)(struct OrtEpFactory *factory);
+  uint8_t (*commits_on_demand)(struct OrtEpFactory *factory);
+  size_t (*runtime_identity)(struct OrtEpFactory *factory);
+  int32_t (*device_allocation_counts)(struct OrtEpFactory *factory,
+                                      uint64_t *allocs_out,
+                                      uint64_t *frees_out);
+  struct OrtStatus *(*wait_for_deferred_releases)(
+      struct OrtEpFactory *factory);
+  struct OrtStatus *(*set_weight_residency_budget)(
+      struct OrtEpFactory *factory, uint64_t budget_bytes,
+      uint64_t *previous_out, uint8_t *has_previous_out);
+} NxrtDeviceRuntimeApiV1;
 
 typedef struct NxrtEpExtensionsV1 {
   uint32_t struct_size;
@@ -145,6 +179,9 @@ typedef struct NxrtEpExtensionsV1 {
       const struct OrtApiBase *api_base, const char *const *keys,
       const char *const *values, size_t count,
       struct OrtEpFactory **out_factory);
+
+  /* CAP_DEVICE_RUNTIME_V1: factory-scoped device allocation/transfer/sync table. */
+  int32_t (*query_device_runtime_api)(NxrtDeviceRuntimeApiV1 *out);
 } NxrtEpExtensionsV1;
 
 /* Populate *out and return 0 on success, or non-zero with a NUL-terminated

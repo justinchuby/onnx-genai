@@ -197,7 +197,13 @@ mod cuda_impl {
             unsafe { release(domain) };
             return status;
         }
-        unsafe { onnx_runtime_ep_plugin::factory::attach_custom_op_domain(factory, domain) };
+        unsafe {
+            onnx_runtime_ep_plugin::factory::attach_custom_op_domain_with_releaser(
+                factory,
+                domain,
+                Some(release),
+            )
+        };
         ptr::null_mut()
     }
 
@@ -520,17 +526,6 @@ unsafe fn create_factories(
     per_factory_config: Option<PluginPreFactoryConfig>,
 ) -> *mut onnx_runtime_ep_plugin::onnx_runtime_ort_sys::OrtStatus {
     use onnx_runtime_ep_plugin::onnx_runtime_ort_sys as ort;
-    #[derive(Default)]
-    struct HostBinding {
-        first: Option<usize>,
-        mixed: bool,
-        governed: bool,
-    }
-    static HOST_BINDING: std::sync::Mutex<HostBinding> = std::sync::Mutex::new(HostBinding {
-        first: None,
-        mixed: false,
-        governed: false,
-    });
 
     let out_num_raw = out_num;
     // Used only with `cuda` feature; suppress warnings for non-cuda builds.
@@ -542,9 +537,10 @@ unsafe fn create_factories(
         &per_factory_config,
     );
     let result = ::std::panic::catch_unwind(::std::panic::AssertUnwindSafe(|| {
-        // Initialize the host API early so diagnostic error statuses can be
-        // delivered to ORT. Without this, `panic_to_fail_status` returns null
-        // (interpreted as success by ORT), silently losing the error message.
+        // Reserve the process-wide host API binding atomically before CUDA
+        // construction so concurrent callers from different hosts cannot race
+        // and overwrite the global adapter callbacks.
+        let mut host_reservation: Option<HostBindingReservation> = None;
         if !api_base.is_null() {
             unsafe {
                 let get_api = (*api_base).GetApi;
@@ -552,31 +548,37 @@ unsafe fn create_factories(
                     let api =
                         get_api_fn(onnx_runtime_ep_plugin::onnx_runtime_ort_sys::ORT_API_VERSION);
                     if !api.is_null() {
-                        // The shared ORT adapter keeps process-global API callbacks.
-                        // A governed owner may still use them after its factory drops.
                         let mut binding = HOST_BINDING
                             .lock()
                             .unwrap_or_else(std::sync::PoisonError::into_inner);
                         let host = api as usize;
-                        let different = binding.first.is_some_and(|first| first != host);
-                        if (governed.is_some() && (different || binding.mixed))
-                            || (binding.governed && different)
-                        {
+                        let live_other = binding.live_count > 0
+                            && binding.active_host.is_some_and(|active| active != host);
+                        let governed_conflict = binding
+                            .governed_host
+                            .is_some_and(|gov_host| gov_host != host)
+                            || (governed.is_some()
+                                && binding.active_host.is_some_and(|active| active != host));
+                        if live_other || governed_conflict {
                             if !out_num_raw.is_null() {
                                 *out_num_raw = 0;
                             }
                             return (*api).CreateStatus.map_or(std::ptr::null_mut(), |create| {
-                                create(ort::ORT_FAIL, c"CUDA governed and ORT factories cannot share one plugin image across different host APIs; use separate plugin images or processes".as_ptr())
+                                create(ort::ORT_FAIL, c"CUDA factories from different host OrtApi tables cannot share one live plugin image concurrently; release existing factories or use separate plugin images/processes".as_ptr())
                             });
                         }
-                        binding.first.get_or_insert(host);
-                        binding.mixed |= different;
-                        binding.governed |= governed.is_some();
+                        binding.active_host = Some(host);
+                        binding.live_count += 1;
+                        if governed.is_some() {
+                            binding.governed_host = Some(host);
+                        }
                         onnx_runtime_ep_plugin::status::set_host_api(api);
+                        host_reservation = Some(HostBindingReservation { armed: true });
                     }
                 }
             }
         }
+        let _ = &host_reservation;
 
         #[cfg(feature = "cuda")]
         {
@@ -592,9 +594,12 @@ unsafe fn create_factories(
                                 *out_num_raw = 0;
                             }
                         }
-                        return onnx_runtime_ep_plugin::panic_to_fail_status(&format!(
-                            "onnx-runtime-ep-cuda-plugin: {msg}. Zero factories returned."
-                        ));
+                        return create_status_for_api_base(
+                            api_base,
+                            &format!(
+                                "onnx-runtime-ep-cuda-plugin: {msg}. Zero factories returned."
+                            ),
+                        );
                     }
                 };
 
@@ -639,13 +644,21 @@ unsafe fn create_factories(
                             .unwrap_or(std::ptr::null())
                     }
                 };
+                let holds_host_reservation = host_reservation.is_some();
                 if let Ok(mut map) = FACTORY_EPS.lock() {
                     map.insert(
                         factory as usize,
                         RegisteredFactory {
                             ep: shared_ep_for_registry,
                             api: factory_api as usize,
+                            holds_host_reservation,
                             owned_capture_active,
+                            live_buffers: std::sync::Arc::new(std::sync::Mutex::new(
+                                std::collections::HashMap::new(),
+                            )),
+                            graph_pins: std::sync::Arc::new(std::sync::Mutex::new(
+                                GraphBufferPins::default(),
+                            )),
                         },
                     );
                 }
@@ -691,13 +704,28 @@ unsafe fn create_factories(
                 // Compute errors retire the lane. This does not grant external
                 // graph capture any workspace pin or bypass capture validation.
                 // The live factory has its registry and has not been returned to ORT.
-                return unsafe {
+                let ws_status = unsafe {
                     onnx_runtime_ep_plugin::factory::register_workspace_execution(
                         factory,
                         onnx_runtime_ep_plugin::factory::WorkspaceExecution::OrderedDevice,
                         Some(preflight),
                     )
                 };
+                if ws_status.is_null() {
+                    if let Some(ref mut res) = host_reservation {
+                        res.disarm();
+                    }
+                } else {
+                    if let Ok(mut map) = FACTORY_EPS.lock() {
+                        map.remove(&(factory as usize));
+                    }
+                    let _ = unsafe { onnx_runtime_ep_plugin::factory::release_ep_factory(factory) };
+                    unsafe {
+                        *out_factories = std::ptr::null_mut();
+                        *out_num_raw = 0;
+                    }
+                }
+                return ws_status;
             }
             status
         }
@@ -709,7 +737,7 @@ unsafe fn create_factories(
                     *out_num_raw = 0;
                 }
             }
-            onnx_runtime_ep_plugin::panic_to_fail_status(NO_CUDA_FEATURE_DIAGNOSTIC)
+            create_status_for_api_base(api_base, NO_CUDA_FEATURE_DIAGNOSTIC)
         }
     }));
     match result {
@@ -718,7 +746,8 @@ unsafe fn create_factories(
             if !out_num_raw.is_null() {
                 unsafe { *out_num_raw = 0 };
             }
-            onnx_runtime_ep_plugin::panic_to_fail_status(
+            create_status_for_api_base(
+                api_base,
                 "CreateEpFactories: constructor panicked; plugin not loaded (fail-closed)",
             )
         }
@@ -783,13 +812,106 @@ type SharedEpHandle = std::sync::Arc<
 >;
 
 #[cfg(feature = "cuda")]
+#[derive(Default)]
+struct GraphBufferPins {
+    /// Active capture token `(owner, slot, generation)` and provisional buffer
+    /// pointers referenced during this segment only.
+    active_capture: Option<(
+        onnx_runtime_ep_api::DeviceGraphToken,
+        std::collections::HashSet<usize>,
+    )>,
+    /// Installed graph `(owner, slot, generation)` -> cumulative pinned buffer
+    /// pointers across all committed segments of that generation.
+    installed: std::collections::HashMap<(u64, u32, u64), std::collections::HashSet<usize>>,
+    /// Buffers deallocated by the caller while still pinned by a graph; moved out
+    /// of `live_buffers` (so user transfers reject them immediately) and physically
+    /// freed as soon as the last graph pinning their address is removed.
+    deferred_buffers: std::collections::HashMap<usize, onnx_runtime_ep_api::DeviceBuffer>,
+}
+
+#[cfg(feature = "cuda")]
+impl GraphBufferPins {
+    fn is_pinned(&self, ptr_key: usize) -> bool {
+        self.active_capture
+            .as_ref()
+            .is_some_and(|(_, set)| set.contains(&ptr_key))
+            || self.installed.values().any(|set| set.contains(&ptr_key))
+    }
+
+    fn take_unpinned_deferred(&mut self) -> Vec<onnx_runtime_ep_api::DeviceBuffer> {
+        let keys: Vec<usize> = self
+            .deferred_buffers
+            .keys()
+            .copied()
+            .filter(|&k| !self.is_pinned(k))
+            .collect();
+        keys.into_iter()
+            .filter_map(|k| self.deferred_buffers.remove(&k))
+            .collect()
+    }
+}
+
+#[derive(Default)]
+struct HostBinding {
+    active_host: Option<usize>,
+    live_count: usize,
+    governed_host: Option<usize>,
+}
+
+static HOST_BINDING: std::sync::Mutex<HostBinding> = std::sync::Mutex::new(HostBinding {
+    active_host: None,
+    live_count: 0,
+    governed_host: None,
+});
+
+struct HostBindingReservation {
+    armed: bool,
+}
+
+impl HostBindingReservation {
+    fn release_now() {
+        let mut binding = HOST_BINDING
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        binding.live_count = binding.live_count.saturating_sub(1);
+        if binding.live_count == 0 {
+            binding.active_host = None;
+        }
+    }
+
+    #[cfg(feature = "cuda")]
+    fn disarm(&mut self) {
+        self.armed = false;
+    }
+}
+
+impl Drop for HostBindingReservation {
+    fn drop(&mut self) {
+        if self.armed {
+            Self::release_now();
+        }
+    }
+}
+
+#[cfg(feature = "cuda")]
 #[derive(Clone)]
 struct RegisteredFactory {
     ep: SharedEpHandle,
     /// Owning host's `*const OrtApi` stored as `usize` so statuses are allocated
     /// by the exact host that created this factory.
     api: usize,
+    /// Whether this factory holds a `HOST_BINDING` live reservation that must be
+    /// decremented on `ReleaseEpFactory`.
+    holds_host_reservation: bool,
     owned_capture_active: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    /// Live allocations issued through `NxrtDeviceRuntimeApiV1::allocate`,
+    /// retaining their exact EP-owned `DeviceBuffer` (generation + VMM backing)
+    /// until `deallocate` or factory release.
+    live_buffers: std::sync::Arc<
+        std::sync::Mutex<std::collections::HashMap<usize, onnx_runtime_ep_api::DeviceBuffer>>,
+    >,
+    /// Buffer pointers pinned by captured or installed owned device graphs.
+    graph_pins: std::sync::Arc<std::sync::Mutex<GraphBufferPins>>,
 }
 
 #[cfg(feature = "cuda")]
@@ -1026,14 +1148,68 @@ pub unsafe extern "C" fn ReleaseEpFactory(
 ) -> *mut onnx_runtime_ep_plugin::onnx_runtime_ort_sys::OrtStatus {
     let result = ::std::panic::catch_unwind(::std::panic::AssertUnwindSafe(|| {
         #[cfg(feature = "cuda")]
-        if !factory.is_null()
+        let released_host_reservation = if !factory.is_null()
             && let Ok(mut map) = FACTORY_EPS.lock()
+            && let Some(reg) = map.remove(&(factory as usize))
         {
-            map.remove(&(factory as usize));
-        }
+            if let Ok(ep) = reg.ep.lock() {
+                // Abort any abandoned capture first so the process-wide CUDA
+                // capture exclusion gate is never stranded, then reset every
+                // installed graph generation and retire owners before syncing
+                // and freeing buffers.
+                if let Ok(mut pins) = reg.graph_pins.lock() {
+                    if let Some((tok, _)) = pins.active_capture.take() {
+                        let _ = ep.abort_owned_device_graph_capture(tok);
+                    }
+                    reg.owned_capture_active
+                        .store(false, std::sync::atomic::Ordering::Release);
+                    let mut owners = std::collections::HashSet::new();
+                    for (raw_owner, raw_slot, generation) in pins.installed.keys().copied() {
+                        owners.insert(raw_owner);
+                        if let (Some(owner), Some(slot)) = (
+                            onnx_runtime_ep_api::DeviceGraphOwner::from_raw(raw_owner),
+                            onnx_runtime_ep_api::DeviceGraphSlot::from_index(raw_slot),
+                        ) {
+                            let tok =
+                                onnx_runtime_ep_api::DeviceGraphToken::new(owner, slot, generation);
+                            let _ = ep.reset_owned_device_graph(tok);
+                        }
+                    }
+                    pins.installed.clear();
+                    for raw_owner in owners {
+                        if let Some(owner) =
+                            onnx_runtime_ep_api::DeviceGraphOwner::from_raw(raw_owner)
+                        {
+                            let _ = ep.retire_owned_device_graphs(owner);
+                        }
+                    }
+                    let _ = ep.sync();
+                    for (_, buf) in pins.deferred_buffers.drain() {
+                        let _ = ep.deallocate(buf);
+                    }
+                } else {
+                    reg.owned_capture_active
+                        .store(false, std::sync::atomic::Ordering::Release);
+                    let _ = ep.sync();
+                }
+                if let Ok(mut buffers) = reg.live_buffers.lock() {
+                    for (_, buf) in buffers.drain() {
+                        let _ = ep.deallocate(buf);
+                    }
+                }
+            }
+            reg.holds_host_reservation
+        } else {
+            false
+        };
         // SAFETY: caller guarantees the pointer was returned by
         // CreateEpFactories from this library.
-        unsafe { onnx_runtime_ep_plugin::factory::release_ep_factory(factory) }
+        let status = unsafe { onnx_runtime_ep_plugin::factory::release_ep_factory(factory) };
+        #[cfg(feature = "cuda")]
+        if released_host_reservation {
+            HostBindingReservation::release_now();
+        }
+        status
     }));
     match result {
         Ok(status) => status,
@@ -1342,7 +1518,9 @@ pub unsafe extern "C" fn nxrt_ep_probe_device_available_v1(ordinal: u32) -> i32 
 mod cuda_ext_hooks {
     use std::ffi::c_void;
 
-    use onnx_runtime_ep_api::abi::extensions::{NxrtDeviceGraphApiV1, NxrtOffloadTelemetryV1};
+    use onnx_runtime_ep_api::abi::extensions::{
+        NxrtDeviceGraphApiV1, NxrtDeviceRuntimeApiV1, NxrtOffloadTelemetryV1,
+    };
     use onnx_runtime_ep_api::offload::{GlobalOffloadStats, WeightPagingTraceEntry};
     use onnx_runtime_ep_api::{
         ArgmaxTieBreak, DeviceBuffer, DeviceGraphOwner, DeviceGraphSlot, DeviceGraphToken,
@@ -1518,6 +1696,52 @@ mod cuda_ext_hooks {
             if logits_ptr.is_null() {
                 return Err("device_argmax: logits_ptr must be non-null".to_owned());
             }
+            if result_ptr.is_null() {
+                return Err("device_argmax: result_ptr must be non-null".to_owned());
+            }
+            // Validate bounds against `live_buffers` when either buffer came
+            // from this factory's `rt_allocate`, and pin them during capture so
+            // `rt_deallocate` cannot retire captured argmax endpoints early.
+            let (logits_owned, result_owned) = {
+                let table = reg
+                    .live_buffers
+                    .lock()
+                    .map_err(|_| "CUDA plugin live buffer table poisoned".to_owned())?;
+                if let Some(entry) = table.get(&(logits_ptr as usize))
+                    && logits_bytes > entry.len()
+                {
+                    return Err(format!(
+                        "device_argmax: logits_bytes {logits_bytes} exceeds allocation length {}",
+                        entry.len()
+                    ));
+                }
+                if let Some(entry) = table.get(&(result_ptr as usize))
+                    && result_bytes > entry.len()
+                {
+                    return Err(format!(
+                        "device_argmax: result_bytes {result_bytes} exceeds allocation length {}",
+                        entry.len()
+                    ));
+                }
+                (
+                    table.contains_key(&(logits_ptr as usize)),
+                    table.contains_key(&(result_ptr as usize)),
+                )
+            };
+            if reg.owned_capture_active.load(Ordering::Acquire) && (logits_owned || result_owned) {
+                let mut pins = reg
+                    .graph_pins
+                    .lock()
+                    .map_err(|_| "CUDA plugin graph pin table poisoned".to_owned())?;
+                if let Some((_, ref mut provisional)) = pins.active_capture {
+                    if logits_owned {
+                        provisional.insert(logits_ptr as usize);
+                    }
+                    if result_owned {
+                        provisional.insert(result_ptr as usize);
+                    }
+                }
+            }
             let logits = unsafe {
                 DeviceBuffer::from_borrowed_parts(logits_ptr.cast_mut(), device, logits_bytes, 1)
             };
@@ -1534,6 +1758,15 @@ mod cuda_ext_hooks {
             Err(_) => {
                 factory_fail_status(factory, "CUDA plugin device_argmax panicked (fail-closed)")
             }
+        }
+    }
+
+    fn drain_unpinned_deferred(
+        ep: &dyn onnx_runtime_ep_api::provider::ExecutionProvider,
+        pins: &mut super::GraphBufferPins,
+    ) {
+        for buf in pins.take_unpinned_deferred() {
+            let _ = ep.deallocate(buf);
         }
     }
 
@@ -1567,6 +1800,11 @@ mod cuda_ext_hooks {
             let minted = guard
                 .begin_owned_device_graph_capture(owner, slot, previous, &[], Vec::new())
                 .map_err(|e| e.to_string())?;
+            if let Ok(mut pins) = reg.graph_pins.lock() {
+                // Keep installed pins for earlier generations / continuation segments
+                // intact; only track provisional pins for this active segment.
+                pins.active_capture = Some((minted, std::collections::HashSet::new()));
+            }
             reg.owned_capture_active.store(true, Ordering::Release);
             unsafe { generation_out.write(minted.generation()) };
             Ok(())
@@ -1590,9 +1828,32 @@ mod cuda_ext_hooks {
                 .ep
                 .lock()
                 .map_err(|_| "CUDA plugin EP mutex poisoned".to_owned())?;
+            {
+                let pins = reg
+                    .graph_pins
+                    .lock()
+                    .map_err(|_| "CUDA plugin graph pin table poisoned".to_owned())?;
+                if pins.active_capture.as_ref().map(|(tok, _)| *tok) != Some(token) {
+                    return Err(
+                        "graph_end_capture: token does not match the factory's active capture"
+                            .to_owned(),
+                    );
+                }
+            }
             let res = guard
                 .end_owned_device_graph_capture(token)
                 .map_err(|e| e.to_string());
+            if let Ok(mut pins) = reg.graph_pins.lock() {
+                if let Some((_, provisional)) = pins.active_capture.take()
+                    && res.is_ok()
+                {
+                    pins.installed
+                        .entry((owner, slot, generation))
+                        .or_default()
+                        .extend(provisional);
+                }
+                drain_unpinned_deferred(guard.as_ref(), &mut pins);
+            }
             reg.owned_capture_active.store(false, Ordering::Release);
             res
         }) {
@@ -1615,9 +1876,25 @@ mod cuda_ext_hooks {
                 .ep
                 .lock()
                 .map_err(|_| "CUDA plugin EP mutex poisoned".to_owned())?;
+            {
+                let pins = reg
+                    .graph_pins
+                    .lock()
+                    .map_err(|_| "CUDA plugin graph pin table poisoned".to_owned())?;
+                if pins.active_capture.as_ref().map(|(tok, _)| *tok) != Some(token) {
+                    return Err(
+                        "graph_abort_capture: token does not match the factory's active capture"
+                            .to_owned(),
+                    );
+                }
+            }
             let res = guard
                 .abort_owned_device_graph_capture(token)
                 .map_err(|e| e.to_string());
+            if let Ok(mut pins) = reg.graph_pins.lock() {
+                pins.active_capture = None;
+                drain_unpinned_deferred(guard.as_ref(), &mut pins);
+            }
             reg.owned_capture_active.store(false, Ordering::Release);
             res
         }) {
@@ -1691,6 +1968,10 @@ mod cuda_ext_hooks {
             let had = guard
                 .reset_owned_device_graph(token)
                 .map_err(|e| e.to_string())?;
+            if had && let Ok(mut pins) = reg.graph_pins.lock() {
+                pins.installed.remove(&(owner, slot, generation));
+                drain_unpinned_deferred(guard.as_ref(), &mut pins);
+            }
             if !had_graph_out.is_null() {
                 unsafe { had_graph_out.write(u8::from(had)) };
             }
@@ -1707,6 +1988,7 @@ mod cuda_ext_hooks {
         owner: u64,
     ) -> *mut ort::OrtStatus {
         match std::panic::catch_unwind(|| {
+            let raw_owner = owner;
             let owner = DeviceGraphOwner::from_raw(owner)
                 .ok_or_else(|| "device graph owner must be non-zero".to_owned())?;
             let reg = lookup_factory(factory)?;
@@ -1717,7 +1999,20 @@ mod cuda_ext_hooks {
             let res = guard
                 .retire_owned_device_graphs(owner)
                 .map_err(|e| e.to_string());
-            reg.owned_capture_active.store(false, Ordering::Release);
+            if res.is_ok()
+                && let Ok(mut pins) = reg.graph_pins.lock()
+            {
+                pins.installed.retain(|&(o, _, _), _| o != raw_owner);
+                if pins
+                    .active_capture
+                    .as_ref()
+                    .is_some_and(|(tok, _)| tok.owner().get() == raw_owner)
+                {
+                    pins.active_capture = None;
+                    reg.owned_capture_active.store(false, Ordering::Release);
+                }
+                drain_unpinned_deferred(guard.as_ref(), &mut pins);
+            }
             res
         }) {
             Ok(Ok(())) => std::ptr::null_mut(),
@@ -1786,6 +2081,499 @@ mod cuda_ext_hooks {
         })
         .unwrap_or(-3)
     }
+
+    unsafe extern "C" fn rt_device_ordinal(factory: *mut ort::OrtEpFactory) -> u32 {
+        std::panic::catch_unwind(|| {
+            lookup_factory(factory)
+                .ok()
+                .and_then(|reg| reg.ep.lock().ok().map(|ep| ep.device_id().index))
+                .unwrap_or(0)
+        })
+        .unwrap_or(0)
+    }
+
+    fn reject_if_capture_active(reg: &RegisteredFactory, op: &str) -> Result<(), String> {
+        if reg.owned_capture_active.load(Ordering::Acquire) {
+            return Err(format!(
+                "{op}: disallowed while owned CUDA device graph capture is active on this factory; \
+                 end or abort capture before synchronous allocations, host transfers, or stream sync"
+            ));
+        }
+        Ok(())
+    }
+
+    fn verify_owned_buffer_range(
+        reg: &RegisteredFactory,
+        op: &str,
+        role: &str,
+        ptr: *const c_void,
+        offset: usize,
+        len: usize,
+    ) -> Result<(usize, usize), String> {
+        let end = offset
+            .checked_add(len)
+            .ok_or_else(|| format!("{op}: {role} offset {offset} + len {len} overflows usize"))?;
+        let table = reg
+            .live_buffers
+            .lock()
+            .map_err(|_| "CUDA plugin live buffer table poisoned".to_owned())?;
+        let Some(entry) = table.get(&(ptr as usize)) else {
+            return Err(format!(
+                "{op}: {role} pointer {ptr:p} is not a live buffer allocated by this CUDA plugin factory"
+            ));
+        };
+        if end > entry.len() {
+            return Err(format!(
+                "{op}: {role} range [{offset}..{end}) exceeds allocation length {} bytes",
+                entry.len()
+            ));
+        }
+        Ok((entry.len(), entry.alignment()))
+    }
+
+    unsafe extern "C" fn rt_allocate(
+        factory: *mut ort::OrtEpFactory,
+        size: usize,
+        alignment: usize,
+        out_ptr: *mut *mut c_void,
+    ) -> *mut ort::OrtStatus {
+        match std::panic::catch_unwind(|| -> Result<(), String> {
+            if out_ptr.is_null() {
+                return Err("rt_allocate: out_ptr must be non-null".to_owned());
+            }
+            let reg = lookup_factory(factory)?;
+            reject_if_capture_active(&reg, "rt_allocate")?;
+            let guard = reg
+                .ep
+                .lock()
+                .map_err(|_| "CUDA plugin EP mutex poisoned".to_owned())?;
+            reject_if_capture_active(&reg, "rt_allocate")?;
+            let buf = guard.allocate(size, alignment).map_err(|e| e.to_string())?;
+            let raw = buf.as_ptr().cast_mut();
+            let mut table = reg
+                .live_buffers
+                .lock()
+                .map_err(|_| "CUDA plugin live buffer table poisoned".to_owned())?;
+            table.insert(raw as usize, buf);
+            unsafe { out_ptr.write(raw) };
+            Ok(())
+        }) {
+            Ok(Ok(())) => std::ptr::null_mut(),
+            Ok(Err(msg)) => factory_fail_status(factory, &msg),
+            Err(_) => factory_fail_status(factory, "CUDA plugin rt_allocate panicked"),
+        }
+    }
+
+    unsafe extern "C" fn rt_deallocate(
+        factory: *mut ort::OrtEpFactory,
+        ptr: *mut c_void,
+        _size: usize,
+        _alignment: usize,
+    ) -> *mut ort::OrtStatus {
+        match std::panic::catch_unwind(|| -> Result<(), String> {
+            if ptr.is_null() {
+                return Ok(());
+            }
+            let reg = lookup_factory(factory)?;
+            reject_if_capture_active(&reg, "rt_deallocate")?;
+            let guard = reg
+                .ep
+                .lock()
+                .map_err(|_| "CUDA plugin EP mutex poisoned".to_owned())?;
+            reject_if_capture_active(&reg, "rt_deallocate")?;
+            let buf = {
+                let mut table = reg
+                    .live_buffers
+                    .lock()
+                    .map_err(|_| "CUDA plugin live buffer table poisoned".to_owned())?;
+                table.remove(&(ptr as usize))
+            };
+            let Some(buf) = buf else {
+                return Err(format!(
+                    "rt_deallocate: pointer {ptr:p} was not allocated by this CUDA plugin factory"
+                ));
+            };
+            let mut pins = reg
+                .graph_pins
+                .lock()
+                .map_err(|_| "CUDA plugin graph pin table poisoned".to_owned())?;
+            if pins.is_pinned(ptr as usize) {
+                // Keep physical backing alive while installed graphs reference
+                // this address; freed automatically when the last pin clears.
+                pins.deferred_buffers.insert(ptr as usize, buf);
+                return Ok(());
+            }
+            drop(pins);
+            guard.deallocate(buf).map_err(|e| e.to_string())
+        }) {
+            Ok(Ok(())) => std::ptr::null_mut(),
+            Ok(Err(msg)) => factory_fail_status(factory, &msg),
+            Err(_) => factory_fail_status(factory, "CUDA plugin rt_deallocate panicked"),
+        }
+    }
+
+    unsafe extern "C" fn rt_copy_from_host(
+        factory: *mut ort::OrtEpFactory,
+        src: *const u8,
+        dst: *mut c_void,
+        len: usize,
+    ) -> *mut ort::OrtStatus {
+        match std::panic::catch_unwind(|| -> Result<(), String> {
+            if len == 0 {
+                return Ok(());
+            }
+            if src.is_null() || dst.is_null() {
+                return Err("rt_copy_from_host: src and dst must be non-null for len > 0".into());
+            }
+            let reg = lookup_factory(factory)?;
+            reject_if_capture_active(&reg, "rt_copy_from_host")?;
+            let guard = reg
+                .ep
+                .lock()
+                .map_err(|_| "CUDA plugin EP mutex poisoned".to_owned())?;
+            reject_if_capture_active(&reg, "rt_copy_from_host")?;
+            let (alloc_len, alloc_align) =
+                verify_owned_buffer_range(&reg, "rt_copy_from_host", "dst", dst, 0, len)?;
+            let device = guard.device_id();
+            let host = unsafe { std::slice::from_raw_parts(src, len) };
+            let mut dev = unsafe {
+                DeviceBuffer::from_borrowed_mut_parts(dst, device, alloc_len, alloc_align)
+            }
+            .ok_or_else(|| "rt_copy_from_host: null dst".to_owned())?;
+            guard
+                .copy_from_host(host, &mut dev)
+                .map_err(|e| e.to_string())
+        }) {
+            Ok(Ok(())) => std::ptr::null_mut(),
+            Ok(Err(msg)) => factory_fail_status(factory, &msg),
+            Err(_) => factory_fail_status(factory, "CUDA plugin rt_copy_from_host panicked"),
+        }
+    }
+
+    unsafe extern "C" fn rt_copy_from_host_at(
+        factory: *mut ort::OrtEpFactory,
+        src: *const u8,
+        dst: *mut c_void,
+        dst_offset: usize,
+        len: usize,
+    ) -> *mut ort::OrtStatus {
+        match std::panic::catch_unwind(|| -> Result<(), String> {
+            if len == 0 {
+                return Ok(());
+            }
+            if src.is_null() || dst.is_null() {
+                return Err(
+                    "rt_copy_from_host_at: src and dst must be non-null for len > 0".into(),
+                );
+            }
+            let reg = lookup_factory(factory)?;
+            reject_if_capture_active(&reg, "rt_copy_from_host_at")?;
+            let guard = reg
+                .ep
+                .lock()
+                .map_err(|_| "CUDA plugin EP mutex poisoned".to_owned())?;
+            reject_if_capture_active(&reg, "rt_copy_from_host_at")?;
+            let (alloc_len, alloc_align) = verify_owned_buffer_range(
+                &reg,
+                "rt_copy_from_host_at",
+                "dst",
+                dst,
+                dst_offset,
+                len,
+            )?;
+            let device = guard.device_id();
+            let host = unsafe { std::slice::from_raw_parts(src, len) };
+            let mut dev = unsafe {
+                DeviceBuffer::from_borrowed_mut_parts(dst, device, alloc_len, alloc_align)
+            }
+            .ok_or_else(|| "rt_copy_from_host_at: null dst".to_owned())?;
+            guard
+                .copy_from_host_at(host, &mut dev, dst_offset)
+                .map_err(|e| e.to_string())
+        }) {
+            Ok(Ok(())) => std::ptr::null_mut(),
+            Ok(Err(msg)) => factory_fail_status(factory, &msg),
+            Err(_) => factory_fail_status(factory, "CUDA plugin rt_copy_from_host_at panicked"),
+        }
+    }
+
+    unsafe extern "C" fn rt_copy_to_host(
+        factory: *mut ort::OrtEpFactory,
+        src: *const c_void,
+        dst: *mut u8,
+        len: usize,
+    ) -> *mut ort::OrtStatus {
+        match std::panic::catch_unwind(|| -> Result<(), String> {
+            if len == 0 {
+                return Ok(());
+            }
+            if src.is_null() || dst.is_null() {
+                return Err("rt_copy_to_host: src and dst must be non-null for len > 0".into());
+            }
+            let reg = lookup_factory(factory)?;
+            reject_if_capture_active(&reg, "rt_copy_to_host")?;
+            let guard = reg
+                .ep
+                .lock()
+                .map_err(|_| "CUDA plugin EP mutex poisoned".to_owned())?;
+            reject_if_capture_active(&reg, "rt_copy_to_host")?;
+            let (alloc_len, alloc_align) =
+                verify_owned_buffer_range(&reg, "rt_copy_to_host", "src", src, 0, len)?;
+            let device = guard.device_id();
+            let dev = unsafe {
+                DeviceBuffer::from_borrowed_parts(src.cast_mut(), device, alloc_len, alloc_align)
+            };
+            // C callers may pass uninitialized `malloc` memory; stage through an
+            // initialized buffer rather than constructing `&mut [u8]` over uninit bytes.
+            let mut staging = vec![0u8; len];
+            guard
+                .copy_to_host(&dev, &mut staging)
+                .map_err(|e| e.to_string())?;
+            // SAFETY: caller guarantees `dst` is writable for `len` bytes and
+            // `staging` is a fresh heap allocation that cannot alias `dst`.
+            unsafe { std::ptr::copy_nonoverlapping(staging.as_ptr(), dst, len) };
+            Ok(())
+        }) {
+            Ok(Ok(())) => std::ptr::null_mut(),
+            Ok(Err(msg)) => factory_fail_status(factory, &msg),
+            Err(_) => factory_fail_status(factory, "CUDA plugin rt_copy_to_host panicked"),
+        }
+    }
+
+    unsafe extern "C" fn rt_copy_device_to_device(
+        factory: *mut ort::OrtEpFactory,
+        src: *const c_void,
+        src_offset: usize,
+        dst: *mut c_void,
+        dst_offset: usize,
+        len: usize,
+    ) -> *mut ort::OrtStatus {
+        match std::panic::catch_unwind(|| -> Result<(), String> {
+            if len == 0 {
+                return Ok(());
+            }
+            if src.is_null() || dst.is_null() {
+                return Err(
+                    "rt_copy_device_to_device: src and dst must be non-null for len > 0".into(),
+                );
+            }
+            let reg = lookup_factory(factory)?;
+            let guard = reg
+                .ep
+                .lock()
+                .map_err(|_| "CUDA plugin EP mutex poisoned".to_owned())?;
+            let (src_len, src_align) = verify_owned_buffer_range(
+                &reg,
+                "rt_copy_device_to_device",
+                "src",
+                src,
+                src_offset,
+                len,
+            )?;
+            let (dst_len, dst_align) = verify_owned_buffer_range(
+                &reg,
+                "rt_copy_device_to_device",
+                "dst",
+                dst,
+                dst_offset,
+                len,
+            )?;
+            if reg.owned_capture_active.load(Ordering::Acquire) {
+                let mut pins = reg
+                    .graph_pins
+                    .lock()
+                    .map_err(|_| "CUDA plugin graph pin table poisoned".to_owned())?;
+                let Some((_, ref mut provisional)) = pins.active_capture else {
+                    return Err(
+                        "rt_copy_device_to_device: capture active without an owning graph slot"
+                            .into(),
+                    );
+                };
+                provisional.insert(src as usize);
+                provisional.insert(dst as usize);
+            }
+            let device = guard.device_id();
+            let src_buf = unsafe {
+                DeviceBuffer::from_borrowed_parts(src.cast_mut(), device, src_len, src_align)
+            };
+            let mut dst_buf =
+                unsafe { DeviceBuffer::from_borrowed_mut_parts(dst, device, dst_len, dst_align) }
+                    .ok_or_else(|| "rt_copy_device_to_device: null dst".to_owned())?;
+            guard
+                .copy_device_to_device(&src_buf, src_offset, &mut dst_buf, dst_offset, len)
+                .map_err(|e| e.to_string())
+        }) {
+            Ok(Ok(())) => std::ptr::null_mut(),
+            Ok(Err(msg)) => factory_fail_status(factory, &msg),
+            Err(_) => factory_fail_status(factory, "CUDA plugin rt_copy_device_to_device panicked"),
+        }
+    }
+
+    unsafe extern "C" fn rt_sync(factory: *mut ort::OrtEpFactory) -> *mut ort::OrtStatus {
+        match std::panic::catch_unwind(|| -> Result<(), String> {
+            let reg = lookup_factory(factory)?;
+            reject_if_capture_active(&reg, "rt_sync")?;
+            let guard = reg
+                .ep
+                .lock()
+                .map_err(|_| "CUDA plugin EP mutex poisoned".to_owned())?;
+            reject_if_capture_active(&reg, "rt_sync")?;
+            guard.sync().map_err(|e| e.to_string())
+        }) {
+            Ok(Ok(())) => std::ptr::null_mut(),
+            Ok(Err(msg)) => factory_fail_status(factory, &msg),
+            Err(_) => factory_fail_status(factory, "CUDA plugin rt_sync panicked"),
+        }
+    }
+
+    unsafe extern "C" fn rt_commits_on_demand(factory: *mut ort::OrtEpFactory) -> u8 {
+        std::panic::catch_unwind(|| {
+            lookup_factory(factory)
+                .ok()
+                .and_then(|reg| {
+                    reg.ep
+                        .lock()
+                        .ok()
+                        .map(|ep| u8::from(ep.commits_on_demand()))
+                })
+                .unwrap_or(0)
+        })
+        .unwrap_or(0)
+    }
+
+    unsafe extern "C" fn rt_runtime_identity(factory: *mut ort::OrtEpFactory) -> usize {
+        std::panic::catch_unwind(|| {
+            lookup_factory(factory)
+                .ok()
+                .and_then(|reg| reg.ep.lock().ok().and_then(|ep| ep.runtime_identity()))
+                .unwrap_or(0)
+        })
+        .unwrap_or(0)
+    }
+
+    unsafe extern "C" fn rt_device_allocation_counts(
+        factory: *mut ort::OrtEpFactory,
+        allocs_out: *mut u64,
+        frees_out: *mut u64,
+    ) -> i32 {
+        std::panic::catch_unwind(|| {
+            if allocs_out.is_null() || frees_out.is_null() {
+                return -1;
+            }
+            let Ok(reg) = lookup_factory(factory) else {
+                return -1;
+            };
+            let Ok(guard) = reg.ep.lock() else {
+                return -1;
+            };
+            let Some((allocs, frees)) = guard.device_allocation_counts() else {
+                return 1;
+            };
+            unsafe {
+                allocs_out.write(allocs);
+                frees_out.write(frees);
+            }
+            0
+        })
+        .unwrap_or(-2)
+    }
+
+    unsafe extern "C" fn rt_wait_for_deferred_releases(
+        factory: *mut ort::OrtEpFactory,
+    ) -> *mut ort::OrtStatus {
+        match std::panic::catch_unwind(|| -> Result<(), String> {
+            let reg = lookup_factory(factory)?;
+            let guard = reg
+                .ep
+                .lock()
+                .map_err(|_| "CUDA plugin EP mutex poisoned".to_owned())?;
+            guard
+                .wait_for_deferred_releases()
+                .map_err(|e| e.to_string())
+        }) {
+            Ok(Ok(())) => std::ptr::null_mut(),
+            Ok(Err(msg)) => factory_fail_status(factory, &msg),
+            Err(_) => factory_fail_status(
+                factory,
+                "CUDA plugin rt_wait_for_deferred_releases panicked",
+            ),
+        }
+    }
+
+    unsafe extern "C" fn rt_set_weight_residency_budget(
+        factory: *mut ort::OrtEpFactory,
+        budget_bytes: u64,
+        previous_out: *mut u64,
+        has_previous_out: *mut u8,
+    ) -> *mut ort::OrtStatus {
+        match std::panic::catch_unwind(|| -> Result<(), String> {
+            let reg = lookup_factory(factory)?;
+            let guard = reg
+                .ep
+                .lock()
+                .map_err(|_| "CUDA plugin EP mutex poisoned".to_owned())?;
+            let prev = guard
+                .set_weight_residency_budget(budget_bytes)
+                .map_err(|e| e.to_string())?;
+            if let Some(p) = prev {
+                if !previous_out.is_null() {
+                    unsafe { previous_out.write(p) };
+                }
+                if !has_previous_out.is_null() {
+                    unsafe { has_previous_out.write(1) };
+                }
+            } else if !has_previous_out.is_null() {
+                unsafe { has_previous_out.write(0) };
+            }
+            Ok(())
+        }) {
+            Ok(Ok(())) => std::ptr::null_mut(),
+            Ok(Err(msg)) => factory_fail_status(factory, &msg),
+            Err(_) => factory_fail_status(
+                factory,
+                "CUDA plugin rt_set_weight_residency_budget panicked",
+            ),
+        }
+    }
+
+    pub(super) unsafe extern "C" fn query_device_runtime_api(
+        out: *mut NxrtDeviceRuntimeApiV1,
+    ) -> i32 {
+        std::panic::catch_unwind(|| {
+            if out.is_null() {
+                return -1;
+            }
+            let expected = std::mem::size_of::<NxrtDeviceRuntimeApiV1>() as u32;
+            let caller_size = unsafe { std::ptr::addr_of!((*out).struct_size).read() };
+            let caller_ver = unsafe { std::ptr::addr_of!((*out).version).read() };
+            if caller_size < expected
+                || caller_ver != onnx_runtime_ep_api::abi::extensions::EP_EXTENSIONS_VERSION
+            {
+                return -2;
+            }
+            unsafe {
+                out.write(NxrtDeviceRuntimeApiV1 {
+                    struct_size: expected,
+                    version: onnx_runtime_ep_api::abi::extensions::EP_EXTENSIONS_VERSION,
+                    device_ordinal: Some(rt_device_ordinal),
+                    allocate: Some(rt_allocate),
+                    deallocate: Some(rt_deallocate),
+                    copy_from_host: Some(rt_copy_from_host),
+                    copy_from_host_at: Some(rt_copy_from_host_at),
+                    copy_to_host: Some(rt_copy_to_host),
+                    copy_device_to_device: Some(rt_copy_device_to_device),
+                    sync: Some(rt_sync),
+                    commits_on_demand: Some(rt_commits_on_demand),
+                    runtime_identity: Some(rt_runtime_identity),
+                    device_allocation_counts: Some(rt_device_allocation_counts),
+                    wait_for_deferred_releases: Some(rt_wait_for_deferred_releases),
+                    set_weight_residency_budget: Some(rt_set_weight_residency_budget),
+                });
+            }
+            0
+        })
+        .unwrap_or(-3)
+    }
 }
 
 /// Unified versioned nxrt extension discovery table layered on top of ORT's EP ABI.
@@ -1807,7 +2595,7 @@ pub unsafe extern "C" fn nxrt_ep_query_extensions_v1(
     #[cfg(feature = "cuda")]
     use onnx_runtime_ep_api::abi::extensions::{
         CAP_CUDA_LEGACY_STREAM_FENCE_V1, CAP_DEVICE_ARGMAX_V1, CAP_DEVICE_GRAPH_V1,
-        CAP_OFFLOAD_TELEMETRY_V1, CAP_VALIDATE_EXTERNAL_DEVICE_RANGE_V1,
+        CAP_DEVICE_RUNTIME_V1, CAP_OFFLOAD_TELEMETRY_V1, CAP_VALIDATE_EXTERNAL_DEVICE_RANGE_V1,
     };
 
     #[cfg(feature = "cuda")]
@@ -1820,7 +2608,8 @@ pub unsafe extern "C" fn nxrt_ep_query_extensions_v1(
             | CAP_OFFLOAD_TELEMETRY_V1
             | CAP_DEVICE_ARGMAX_V1
             | CAP_DEVICE_GRAPH_V1
-            | CAP_CREATE_CONFIGURED_FACTORY_V1,
+            | CAP_CREATE_CONFIGURED_FACTORY_V1
+            | CAP_DEVICE_RUNTIME_V1,
         configure: Some(nxrt_ep_configure_v1),
         create_governed_factory: Some(nxrt_ep_create_governed_factory_v1),
         cuda_legacy_stream_fence: Some(nxrt_ep_cuda_legacy_stream_fence_v1),
@@ -1830,6 +2619,7 @@ pub unsafe extern "C" fn nxrt_ep_query_extensions_v1(
         device_argmax: Some(cuda_ext_hooks::device_argmax),
         query_device_graph_api: Some(cuda_ext_hooks::query_device_graph_api),
         create_configured_factory: Some(nxrt_ep_create_configured_factory_v1),
+        query_device_runtime_api: Some(cuda_ext_hooks::query_device_runtime_api),
         ..NxrtEpExtensionsV1::default()
     };
     #[cfg(not(feature = "cuda"))]

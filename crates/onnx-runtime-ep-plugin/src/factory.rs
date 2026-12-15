@@ -66,6 +66,9 @@ pub struct ExportedFactory {
     /// Custom operator domains contributed by this factory. ORT borrows these
     /// pointers until the factory is released.
     pub custom_op_domains: Vec<*mut ort::OrtCustomOpDomain>,
+    /// Per-domain `ReleaseCustomOpDomain` captured from the creating host API so
+    /// teardown never invokes a different host's destructor.
+    custom_op_domain_releasers: Vec<Option<unsafe extern "C" fn(*mut ort::OrtCustomOpDomain)>>,
 }
 
 // SAFETY: The raw stream_handle pointer is only accessed from ORT callbacks
@@ -207,6 +210,7 @@ fn build_factory(
         workspace_execution: None,
         governed_initializer_ownership: false,
         custom_op_domains: Vec::new(),
+        custom_op_domain_releasers: Vec::new(),
     })
 }
 
@@ -225,15 +229,21 @@ impl Drop for FactoryMemoryInfo {
 
 impl Drop for ExportedFactory {
     fn drop(&mut self) {
-        let api = host_api();
-        if api.is_null() {
-            return;
-        }
-        let Some(release) = (unsafe { (*api).ReleaseCustomOpDomain }) else {
-            return;
+        let fallback_release = {
+            let api = host_api();
+            if api.is_null() {
+                None
+            } else {
+                unsafe { (*api).ReleaseCustomOpDomain }
+            }
         };
-        for domain in self.custom_op_domains.drain(..).rev() {
-            if !domain.is_null() {
+        let domains = std::mem::take(&mut self.custom_op_domains);
+        let mut releasers = std::mem::take(&mut self.custom_op_domain_releasers);
+        releasers.resize(domains.len(), None);
+        for (domain, releaser) in domains.into_iter().zip(releasers).rev() {
+            if !domain.is_null()
+                && let Some(release) = releaser.or(fallback_release)
+            {
                 unsafe { release(domain) };
             }
         }
@@ -250,11 +260,27 @@ pub unsafe fn attach_custom_op_domain(
     factory: *mut ort::OrtEpFactory,
     domain: *mut ort::OrtCustomOpDomain,
 ) {
+    unsafe { attach_custom_op_domain_with_releaser(factory, domain, None) };
+}
+
+/// Attach an ORT custom-op domain along with the creating host's exact
+/// `ReleaseCustomOpDomain` callback so factory teardown never invokes another
+/// host's destructor.
+///
+/// # Safety
+/// Same requirements as [`attach_custom_op_domain`]; when `release` is `Some`,
+/// it must be the matching destructor for `domain`.
+pub unsafe fn attach_custom_op_domain_with_releaser(
+    factory: *mut ort::OrtEpFactory,
+    domain: *mut ort::OrtCustomOpDomain,
+    release: Option<unsafe extern "C" fn(*mut ort::OrtCustomOpDomain)>,
+) {
     if factory.is_null() || domain.is_null() {
         return;
     }
     let exported = unsafe { &mut *factory.cast::<ExportedFactory>() };
     exported.custom_op_domains.push(domain);
+    exported.custom_op_domain_releasers.push(release);
 }
 
 /// Write a single factory into ORT's output array.

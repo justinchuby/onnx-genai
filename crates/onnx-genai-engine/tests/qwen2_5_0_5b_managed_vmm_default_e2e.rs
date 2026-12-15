@@ -112,8 +112,8 @@ fn managed_vmm_is_the_default_and_streams_over_budget() -> anyhow::Result<()> {
     }
     unsafe {
         std::env::set_var("ONNX_GENAI_EP", "cuda");
-        std::env::remove_var(onnx_runtime_ep_cuda::WEIGHT_OFFLOAD_ENV);
-        std::env::remove_var(onnx_runtime_ep_cuda::WEIGHT_OFFLOAD_DEVICE_BYTES_ENV);
+        std::env::remove_var(onnx_runtime_ep_api::offload::WEIGHT_OFFLOAD_ENV);
+        std::env::remove_var(onnx_runtime_ep_api::offload::WEIGHT_OFFLOAD_DEVICE_BYTES_ENV);
         std::env::remove_var("ONNX_GENAI_LEGACY_ALLOCATOR");
         std::env::remove_var("ONNX_GENAI_DYNAMIC_KV_WEIGHT_LENDING");
     }
@@ -277,7 +277,7 @@ fn report(
     committed_a: u64,
     plan_b: &Option<onnx_genai_engine::MemoryStrategyPlan>,
     committed_b: u64,
-    stats_b: &onnx_runtime_ep_cuda::GlobalOffloadStats,
+    stats_b: &onnx_runtime_ep_api::offload::GlobalOffloadStats,
     decode_note: &str,
     plan_c: &onnx_genai_engine::MemoryStrategyPlan,
     plan_d: &onnx_genai_engine::MemoryStrategyPlan,
