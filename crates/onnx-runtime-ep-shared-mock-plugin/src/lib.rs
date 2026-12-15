@@ -692,12 +692,12 @@ pub fn kernel_registry_entries() -> Vec<KernelRegistryEntry> {
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn CreateEpFactories(
     registration_name: *const std::ffi::c_char,
-    api_base: *const onnx_runtime_ep_plugin::onnx_genai_ort_sys::OrtApiBase,
-    _logger: *const onnx_runtime_ep_plugin::onnx_genai_ort_sys::OrtLogger,
-    out_factories: *mut *mut onnx_runtime_ep_plugin::onnx_genai_ort_sys::OrtEpFactory,
+    api_base: *const onnx_runtime_ep_plugin::onnx_runtime_ort_sys::OrtApiBase,
+    _logger: *const onnx_runtime_ep_plugin::onnx_runtime_ort_sys::OrtLogger,
+    out_factories: *mut *mut onnx_runtime_ep_plugin::onnx_runtime_ort_sys::OrtEpFactory,
     max_factories: usize,
     out_num: *mut usize,
-) -> *mut onnx_runtime_ep_plugin::onnx_genai_ort_sys::OrtStatus {
+) -> *mut onnx_runtime_ep_plugin::onnx_runtime_ort_sys::OrtStatus {
     let out_factories_raw = out_factories;
     let out_num_raw = out_num;
     let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
@@ -772,8 +772,8 @@ pub unsafe extern "C" fn CreateEpFactories(
 /// and must not be used afterwards.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn ReleaseEpFactory(
-    factory: *mut onnx_runtime_ep_plugin::onnx_genai_ort_sys::OrtEpFactory,
-) -> *mut onnx_runtime_ep_plugin::onnx_genai_ort_sys::OrtStatus {
+    factory: *mut onnx_runtime_ep_plugin::onnx_runtime_ort_sys::OrtEpFactory,
+) -> *mut onnx_runtime_ep_plugin::onnx_runtime_ort_sys::OrtStatus {
     let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
         // SAFETY: caller guarantees provenance per the ABI contract.
         unsafe { onnx_runtime_ep_plugin::factory::release_ep_factory(factory) }

@@ -9,8 +9,8 @@ use std::sync::{
     atomic::{AtomicUsize, Ordering},
 };
 
-use onnx_genai_ort_sys as ort;
 use onnx_runtime_ir::{Attribute, DataType, Dim, Graph, Node, NodeId, ValueId};
+use onnx_runtime_ort_sys as ort;
 
 use super::SubgraphClaim;
 use super::ffi_helpers::*;

@@ -14,7 +14,7 @@ fn main() {
 fn provision() -> Result<(), String> {
     let mut arguments = std::env::args_os().skip(1);
     let destination = PathBuf::from(arguments.next().ok_or(
-        "provide a new destination directory: cargo run -p onnx-genai-ort-sys --example provision_runtime -- /path/to/reference-ort",
+        "provide a new destination directory: cargo run -p onnx-runtime-ort-sys --example provision_runtime -- /path/to/reference-ort",
     )?);
     if arguments.next().is_some() {
         return Err("expected exactly one destination directory".into());
@@ -53,11 +53,11 @@ fn provision() -> Result<(), String> {
     }
     build_support::verify_checksum(&download, &artifact)?;
     let runtime = if cfg!(target_os = "macos") {
-        format!("libonnxruntime.{}.dylib", onnx_genai_ort_sys::ORT_VERSION)
+        format!("libonnxruntime.{}.dylib", onnx_runtime_ort_sys::ORT_VERSION)
     } else if cfg!(target_os = "windows") {
         "onnxruntime.dll".into()
     } else {
-        format!("libonnxruntime.so.{}", onnx_genai_ort_sys::ORT_VERSION)
+        format!("libonnxruntime.so.{}", onnx_runtime_ort_sys::ORT_VERSION)
     };
     let libraries = destination.join("lib");
     build_support::extract_native_libraries(&download, &libraries, &runtime)?;

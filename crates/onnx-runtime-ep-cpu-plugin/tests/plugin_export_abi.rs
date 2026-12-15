@@ -11,7 +11,7 @@ use std::ffi::CStr;
 use std::ptr;
 
 use libloading::Library;
-use onnx_genai_ort_sys as ort;
+use onnx_runtime_ort_sys as ort;
 
 /// Find the cdylib produced by this crate's build.
 fn find_cdylib() -> std::path::PathBuf {
@@ -171,7 +171,7 @@ mod mock_kernel_ctx {
     use std::ffi::c_void;
     use std::ptr;
 
-    use onnx_genai_ort_sys as ort;
+    use onnx_runtime_ort_sys as ort;
 
     /// A mock tensor: flat f32 data + shape.
     pub struct MockTensor {

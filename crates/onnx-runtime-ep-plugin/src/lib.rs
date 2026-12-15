@@ -25,7 +25,7 @@
 
 #![allow(clippy::missing_safety_doc)] // FFI callbacks documented at call sites
 
-use onnx_genai_ort_sys as ort;
+use onnx_runtime_ort_sys as ort;
 
 mod compile_optimizer;
 pub mod compute;
@@ -48,16 +48,16 @@ mod workspace;
 pub use ep::ExportedEp;
 pub use factory::ExportedFactory;
 
-/// Re-export of `onnx_genai_ort_sys` for use by the `export_ep_factories!` macro.
+/// Re-export of `onnx_runtime_ort_sys` for use by the `export_ep_factories!` macro.
 #[doc(hidden)]
-pub use onnx_genai_ort_sys;
+pub use onnx_runtime_ort_sys;
 
 /// Produce a fail-closed `OrtStatus` from a panic caught at a C ABI boundary.
 ///
 /// `#[doc(hidden)]` — used only by the `export_ep_factories!` macro expansion.
 /// Must be `pub` so it is reachable from consumer crates that invoke the macro.
 #[doc(hidden)]
-pub fn panic_to_fail_status(message: &str) -> *mut onnx_genai_ort_sys::OrtStatus {
+pub fn panic_to_fail_status(message: &str) -> *mut onnx_runtime_ort_sys::OrtStatus {
     status::fail_status(message)
 }
 
@@ -119,12 +119,12 @@ macro_rules! export_ep_factories {
         #[unsafe(no_mangle)]
         pub unsafe extern "C" fn CreateEpFactories(
             _registration_name: *const ::std::ffi::c_char,
-            api_base: *const $crate::onnx_genai_ort_sys::OrtApiBase,
-            _logger: *const $crate::onnx_genai_ort_sys::OrtLogger,
-            out_factories: *mut *mut $crate::onnx_genai_ort_sys::OrtEpFactory,
+            api_base: *const $crate::onnx_runtime_ort_sys::OrtApiBase,
+            _logger: *const $crate::onnx_runtime_ort_sys::OrtLogger,
+            out_factories: *mut *mut $crate::onnx_runtime_ort_sys::OrtEpFactory,
             max_factories: usize,
             out_num: *mut usize,
-        ) -> *mut $crate::onnx_genai_ort_sys::OrtStatus {
+        ) -> *mut $crate::onnx_runtime_ort_sys::OrtStatus {
             // Capture the raw pointers by copy so they can be used inside the
             // AssertUnwindSafe closure without borrowing `self`.
             let out_factories_raw = out_factories;
@@ -179,8 +179,8 @@ macro_rules! export_ep_factories {
         /// `OrtStatus`. Unwinding into ORT would be undefined behaviour.
         #[unsafe(no_mangle)]
         pub unsafe extern "C" fn ReleaseEpFactory(
-            factory: *mut $crate::onnx_genai_ort_sys::OrtEpFactory,
-        ) -> *mut $crate::onnx_genai_ort_sys::OrtStatus {
+            factory: *mut $crate::onnx_runtime_ort_sys::OrtEpFactory,
+        ) -> *mut $crate::onnx_runtime_ort_sys::OrtStatus {
             let result = ::std::panic::catch_unwind(::std::panic::AssertUnwindSafe(|| {
                 // SAFETY: caller guarantees the pointer was returned by
                 // CreateEpFactories from this library.

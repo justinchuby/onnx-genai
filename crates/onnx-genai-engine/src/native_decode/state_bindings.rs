@@ -1366,7 +1366,7 @@ pub(super) mod fixed_slot_tests {
             .path()
             .join(format!("fixture{}", std::env::consts::DLL_SUFFIX));
         let manifest = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
-        let headers = manifest.join("../onnx-genai-ort/ort-sys/third_party/onnxruntime/include");
+        let headers = manifest.join("../onnx-runtime-ort-sys/third_party/onnxruntime/include");
         let source = manifest.join("src/native_decode/fixtures/host_alias_failure.c");
         let mut cc = std::process::Command::new("cc");
         if compact {

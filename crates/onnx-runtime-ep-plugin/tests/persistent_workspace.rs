@@ -1,7 +1,6 @@
 //! Host vertical slice: registered factory -> provider-bound compiled kernels ->
 //! CreateState -> repeated Compute -> ReleaseState, with real governed backing.
 //! The ORT host is mocked; this does not validate CUDA ordering or capture.
-use onnx_genai_ort_sys as ort;
 use onnx_runtime_ep_api::kernel::{
     OutputMetadata, TensorMetadata, WorkspaceLifetime, WorkspaceRequirement, WorkspaceView,
 };
@@ -19,6 +18,7 @@ use onnx_runtime_memory_api::{MemoryRole, Tier};
 use onnx_runtime_memory_governor::{
     HolderId, HostWorkspacePool, MemoryGovernor, ProcessMemoryManager,
 };
+use onnx_runtime_ort_sys as ort;
 use std::{
     ptr,
     sync::{

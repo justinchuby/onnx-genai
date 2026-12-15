@@ -21,7 +21,6 @@ use std::ffi::c_void;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 
-use onnx_genai_ort_sys as ort;
 use onnx_runtime_ep_api::kernel::validate_kernel_sized_outputs;
 use onnx_runtime_ep_api::kernel::{
     Kernel, KernelSizedOutput, KernelSizedOutputMetadata, KernelSizedOutputPolicy, OutputMetadata,
@@ -30,6 +29,7 @@ use onnx_runtime_ep_api::kernel::{
 use onnx_runtime_ep_api::tensor::{DevicePtr, DevicePtrMut, TensorMut, TensorView};
 use onnx_runtime_ep_api::{HostToDeviceCopier, WorkspaceContextKey, WorkspaceContextReader};
 use onnx_runtime_ir::{DataType, DeviceId, Node};
+use onnx_runtime_ort_sys as ort;
 
 use crate::kernel_ctx::{CachedConstantInput, allocate_output, read_inputs_into_with_cache};
 use crate::shared_shapes::{

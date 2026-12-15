@@ -22,5 +22,5 @@ fn pinned_runtime_executes_cpu_identity_model() {
         output[0].to_vec_f32().expect("output data"),
         [1.0, -2.5, 0.0]
     );
-    assert_eq!(onnx_genai_ort_sys::loaded_ort_api_version(), Some(32));
+    assert_eq!(onnx_runtime_ort_sys::loaded_ort_api_version(), Some(32));
 }

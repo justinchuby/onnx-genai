@@ -11,7 +11,7 @@
 use std::ffi::c_char;
 use std::path::Path;
 
-use onnx_genai_ort_sys as ort;
+use onnx_runtime_ort_sys as ort;
 
 use super::shared_tensor::SharedTensorApi;
 use super::{CreateGovernedFactoryV1, CudaLegacyStreamFenceV1, RetainModelFunction};

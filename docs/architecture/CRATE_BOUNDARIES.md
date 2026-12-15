@@ -116,7 +116,7 @@ operator, ABI or platform support. Integration limits above still apply.
 | [`onnx-genai-mobius`](../../crates/onnx-genai-mobius/Cargo.toml) | Typed model graph construction and input frontends for Native GenAI inference |
 | [`onnx-genai-model-io`](../../crates/onnx-genai-model-io/Cargo.toml) | Backend-neutral model text and workflow I/O contracts |
 | [`onnx-genai-ort`](../../crates/onnx-genai-ort/Cargo.toml) | Safe Rust APIs for generative model inference with ONNX Runtime |
-| [`onnx-genai-ort-sys`](../../crates/onnx-genai-ort/ort-sys/Cargo.toml) | Raw FFI bindings to the ONNX Runtime C API |
+| [`onnx-runtime-ort-sys`](../../crates/onnx-runtime-ort-sys/Cargo.toml) | Raw FFI bindings to the ONNX Runtime C API |
 | [`onnx-genai-preprocess`](../../crates/onnx-genai-preprocess/Cargo.toml) | Native image and audio preprocessing for ONNX generative AI models |
 | [`onnx-genai-regex-automata`](../../crates/onnx-genai-regex-automata/Cargo.toml) | Automata construction and matching using regular expressions. |
 | [`onnx-genai-router`](../../crates/onnx-genai-router/Cargo.toml) | Lightweight, session-aware router for onnx-genai inference clusters |

@@ -76,7 +76,7 @@ onnx-runtime-cuda-version-guard = { path = "../onnx-runtime-cuda-version-guard",
 onnx-runtime-tracer = { workspace = true }
 onnx-genai-metadata = { workspace = true }
 onnx-genai-runtime-config = { workspace = true }
-onnx-genai-ort-sys = { workspace = true }
+onnx-runtime-ort-sys = { workspace = true }
 onnx-runtime-loader = { workspace = true }
 onnx-model-package = { workspace = true }
 onnx-std = { workspace = true }

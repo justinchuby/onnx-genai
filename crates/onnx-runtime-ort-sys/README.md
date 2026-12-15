@@ -20,9 +20,9 @@ its plugin. Runtime paths do not change the selected decode backend.
 To provision the pinned reference runtime deliberately:
 
 ```sh
-cargo run --locked -p onnx-genai-ort-sys --example provision_runtime -- /new/reference-ort
+cargo run --locked -p onnx-runtime-ort-sys --example provision_runtime -- /new/reference-ort
 export ONNX_GENAI_ORT_LIB_DIR=/new/reference-ort/lib
-cargo test --locked -p onnx-genai-ort-sys --test runtime
+cargo test --locked -p onnx-runtime-ort-sys --test runtime
 cargo test --locked -p onnx-genai-ort --test runtime_upgrade
 ```
 

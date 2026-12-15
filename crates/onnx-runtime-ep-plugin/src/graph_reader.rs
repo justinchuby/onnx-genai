@@ -9,8 +9,8 @@ use std::ffi::CStr;
 use std::ptr;
 use std::sync::Arc;
 
-use onnx_genai_ort_sys as ort;
 use onnx_runtime_ir::{Attribute, DataType, Graph, Node, NodeId, Shape, ValueId};
+use onnx_runtime_ort_sys as ort;
 
 pub(crate) struct BorrowedWeight<'a> {
     pub id: ValueId,

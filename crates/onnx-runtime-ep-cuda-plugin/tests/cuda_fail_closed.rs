@@ -6,7 +6,7 @@
 
 use std::ptr;
 
-use onnx_genai_ort_sys as ort;
+use onnx_runtime_ort_sys as ort;
 
 /// Call CreateEpFactories on the CUDA plugin via its public Rust API.
 ///

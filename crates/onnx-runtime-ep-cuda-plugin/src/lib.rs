@@ -43,7 +43,7 @@ mod cuda_impl {
     use onnx_runtime_ep_cuda::CudaExecutionProvider;
     use onnx_runtime_ep_plugin::device::DeviceSupport;
     use onnx_runtime_ep_plugin::ep::KernelRegistryEntry;
-    use onnx_runtime_ep_plugin::onnx_genai_ort_sys as ort;
+    use onnx_runtime_ep_plugin::onnx_runtime_ort_sys as ort;
 
     /// NVIDIA vendor ID (PCI).
     const NVIDIA_VENDOR_ID: u32 = 0x10DE;
@@ -472,23 +472,23 @@ mod cuda_impl {
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn CreateEpFactories(
     _registration_name: *const ::std::ffi::c_char,
-    api_base: *const onnx_runtime_ep_plugin::onnx_genai_ort_sys::OrtApiBase,
-    _logger: *const onnx_runtime_ep_plugin::onnx_genai_ort_sys::OrtLogger,
-    out_factories: *mut *mut onnx_runtime_ep_plugin::onnx_genai_ort_sys::OrtEpFactory,
+    api_base: *const onnx_runtime_ep_plugin::onnx_runtime_ort_sys::OrtApiBase,
+    _logger: *const onnx_runtime_ep_plugin::onnx_runtime_ort_sys::OrtLogger,
+    out_factories: *mut *mut onnx_runtime_ep_plugin::onnx_runtime_ort_sys::OrtEpFactory,
     max_factories: usize,
     out_num: *mut usize,
-) -> *mut onnx_runtime_ep_plugin::onnx_genai_ort_sys::OrtStatus {
+) -> *mut onnx_runtime_ep_plugin::onnx_runtime_ort_sys::OrtStatus {
     unsafe { create_factories(api_base, out_factories, max_factories, out_num, None) }
 }
 
 unsafe fn create_factories(
-    api_base: *const onnx_runtime_ep_plugin::onnx_genai_ort_sys::OrtApiBase,
-    out_factories: *mut *mut onnx_runtime_ep_plugin::onnx_genai_ort_sys::OrtEpFactory,
+    api_base: *const onnx_runtime_ep_plugin::onnx_runtime_ort_sys::OrtApiBase,
+    out_factories: *mut *mut onnx_runtime_ep_plugin::onnx_runtime_ort_sys::OrtEpFactory,
     max_factories: usize,
     out_num: *mut usize,
     governed: Option<onnx_runtime_ep_api::abi::ForeignDeviceGovernor>,
-) -> *mut onnx_runtime_ep_plugin::onnx_genai_ort_sys::OrtStatus {
-    use onnx_runtime_ep_plugin::onnx_genai_ort_sys as ort;
+) -> *mut onnx_runtime_ep_plugin::onnx_runtime_ort_sys::OrtStatus {
+    use onnx_runtime_ep_plugin::onnx_runtime_ort_sys as ort;
     #[derive(Default)]
     struct HostBinding {
         first: Option<usize>,
@@ -513,7 +513,7 @@ unsafe fn create_factories(
                 let get_api = (*api_base).GetApi;
                 if let Some(get_api_fn) = get_api {
                     let api =
-                        get_api_fn(onnx_runtime_ep_plugin::onnx_genai_ort_sys::ORT_API_VERSION);
+                        get_api_fn(onnx_runtime_ep_plugin::onnx_runtime_ort_sys::ORT_API_VERSION);
                     if !api.is_null() {
                         // The shared ORT adapter keeps process-global API callbacks.
                         // A governed owner may still use them after its factory drops.
@@ -604,7 +604,7 @@ unsafe fn create_factories(
                     (*api_base)
                         .GetApi
                         .map(|get_api| {
-                            get_api(onnx_runtime_ep_plugin::onnx_genai_ort_sys::ORT_API_VERSION)
+                            get_api(onnx_runtime_ep_plugin::onnx_runtime_ort_sys::ORT_API_VERSION)
                         })
                         .unwrap_or(std::ptr::null())
                 };
@@ -830,8 +830,8 @@ mod wheel_search_tests {
 /// `OrtStatus`. Unwinding into ORT would be undefined behaviour.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn ReleaseEpFactory(
-    factory: *mut onnx_runtime_ep_plugin::onnx_genai_ort_sys::OrtEpFactory,
-) -> *mut onnx_runtime_ep_plugin::onnx_genai_ort_sys::OrtStatus {
+    factory: *mut onnx_runtime_ep_plugin::onnx_runtime_ort_sys::OrtEpFactory,
+) -> *mut onnx_runtime_ep_plugin::onnx_runtime_ort_sys::OrtStatus {
     let result = ::std::panic::catch_unwind(::std::panic::AssertUnwindSafe(|| {
         // SAFETY: caller guarantees the pointer was returned by
         // CreateEpFactories from this library.
@@ -859,7 +859,7 @@ pub unsafe extern "C" fn nxrt_ep_cuda_legacy_stream_fence_v1(
     ordinal: u32,
     address: usize,
     bytes: usize,
-) -> *mut onnx_runtime_ep_plugin::onnx_genai_ort_sys::OrtStatus {
+) -> *mut onnx_runtime_ep_plugin::onnx_runtime_ort_sys::OrtStatus {
     let error = match std::panic::catch_unwind(|| {
         WHEEL_SEARCH
             .lock()
@@ -883,7 +883,7 @@ pub unsafe extern "C" fn nxrt_ep_cuda_legacy_stream_fence_v1(
     let message = std::ffi::CString::new(error.replace('\0', "\\0")).unwrap_or_default();
     unsafe {
         create_status(
-            onnx_runtime_ep_plugin::onnx_genai_ort_sys::ORT_FAIL,
+            onnx_runtime_ep_plugin::onnx_runtime_ort_sys::ORT_FAIL,
             message.as_ptr(),
         )
     }
@@ -896,10 +896,10 @@ pub unsafe extern "C" fn nxrt_ep_cuda_legacy_stream_fence_v1(
 #[cfg(feature = "cuda")]
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn nxrt_ep_validate_external_device_range_v1(
-    stream: *mut onnx_runtime_ep_plugin::onnx_genai_ort_sys::OrtSyncStreamImpl,
+    stream: *mut onnx_runtime_ep_plugin::onnx_runtime_ort_sys::OrtSyncStreamImpl,
     address: usize,
     bytes: usize,
-) -> *mut onnx_runtime_ep_plugin::onnx_genai_ort_sys::OrtStatus {
+) -> *mut onnx_runtime_ep_plugin::onnx_runtime_ort_sys::OrtStatus {
     match std::panic::catch_unwind(|| unsafe {
         onnx_runtime_ep_plugin::device::validate_external_device_range(stream, address, bytes)
     }) {
@@ -920,9 +920,9 @@ pub unsafe extern "C" fn nxrt_ep_validate_external_device_range_v1(
 pub unsafe extern "C" fn nxrt_ep_create_governed_factory_v1(
     context: *const onnx_runtime_ep_api::abi::GovernedDeviceV1,
     _name: *const std::ffi::c_char,
-    api: *const onnx_runtime_ep_plugin::onnx_genai_ort_sys::OrtApiBase,
-    out: *mut *mut onnx_runtime_ep_plugin::onnx_genai_ort_sys::OrtEpFactory,
-) -> *mut onnx_runtime_ep_plugin::onnx_genai_ort_sys::OrtStatus {
+    api: *const onnx_runtime_ep_plugin::onnx_runtime_ort_sys::OrtApiBase,
+    out: *mut *mut onnx_runtime_ep_plugin::onnx_runtime_ort_sys::OrtEpFactory,
+) -> *mut onnx_runtime_ep_plugin::onnx_runtime_ort_sys::OrtStatus {
     if out.is_null() {
         return std::ptr::null_mut();
     }
@@ -1220,7 +1220,7 @@ mod tests {
     #[cfg_attr(not(feature = "gpu-tests"), ignore = "requires CUDA device")]
     #[test]
     fn cuda_factory_advertises_linear_attention_only_through_28() {
-        use onnx_genai_ort_sys as ort;
+        use onnx_runtime_ort_sys as ort;
         use std::ptr;
 
         let host = onnx_runtime_ort_testkit::ort_test_process().expect("pinned ORT test host");

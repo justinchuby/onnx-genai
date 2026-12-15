@@ -44,29 +44,29 @@ pub enum OrtError {
 
 pub type Result<T> = std::result::Result<T, OrtError>;
 
-pub(crate) fn api() -> Result<&'static onnx_genai_ort_sys::OrtApi> {
+pub(crate) fn api() -> Result<&'static onnx_runtime_ort_sys::OrtApi> {
     // SAFETY: OrtGetApiBase is ORT's process-wide C API entry point. The returned
     // API table has static lifetime per ORT documentation and is never freed by us.
     unsafe {
-        let base = onnx_genai_ort_sys::OrtGetApiBase();
+        let base = onnx_runtime_ort_sys::OrtGetApiBase();
         if base.is_null() {
             return Err(OrtError::RuntimeLibrary(
-                onnx_genai_ort_sys::ort_load_error().unwrap_or_else(|| {
+                onnx_runtime_ort_sys::ort_load_error().unwrap_or_else(|| {
                     "Failed to load ONNX Runtime: OrtGetApiBase returned null".to_owned()
                 }),
             ));
         }
         let get_api = (*base).GetApi.ok_or(OrtError::ApiUnavailable("GetApi"))?;
-        let api = get_api(onnx_genai_ort_sys::ORT_API_VERSION);
+        let api = get_api(onnx_runtime_ort_sys::ORT_API_VERSION);
         if api.is_null() {
-            let loaded_path = onnx_genai_ort_sys::loaded_ort_path()
+            let loaded_path = onnx_runtime_ort_sys::loaded_ort_path()
                 .map(|path| path.display().to_string())
                 .unwrap_or_else(|| "<unknown path>".to_owned());
             let loaded_version =
-                onnx_genai_ort_sys::loaded_ort_version().unwrap_or_else(|| "unknown".to_owned());
-            let loaded_api = onnx_genai_ort_sys::loaded_ort_api_version()
+                onnx_runtime_ort_sys::loaded_ort_version().unwrap_or_else(|| "unknown".to_owned());
+            let loaded_api = onnx_runtime_ort_sys::loaded_ort_api_version()
                 .map_or_else(|| "unknown".to_owned(), |version| version.to_string());
-            let reason = onnx_genai_ort_sys::loaded_ort_reason()
+            let reason = onnx_runtime_ort_sys::loaded_ort_reason()
                 .unwrap_or_else(|| "dynamic loader search path".to_owned());
             return Err(OrtError::ApiVersionMismatch(format!(
                 "ONNX Runtime API version mismatch: loaded {loaded_path} ({reason}), \
@@ -77,15 +77,15 @@ pub(crate) fn api() -> Result<&'static onnx_genai_ort_sys::OrtApi> {
                  to its containing directory, activate that conda env and put its library \
                  directory first on PATH/LD_LIBRARY_PATH/DYLD_LIBRARY_PATH, or explicitly \
                  install an ORT {ort_version} runtime.",
-                onnx_genai_ort_sys::ORT_API_VERSION,
-                ort_version = onnx_genai_ort_sys::ORT_VERSION
+                onnx_runtime_ort_sys::ORT_API_VERSION,
+                ort_version = onnx_runtime_ort_sys::ORT_VERSION
             )));
         }
         Ok(&*api)
     }
 }
 
-pub(crate) fn check_status(status: onnx_genai_ort_sys::OrtStatusPtr) -> Result<()> {
+pub(crate) fn check_status(status: onnx_runtime_ort_sys::OrtStatusPtr) -> Result<()> {
     if status.is_null() {
         return Ok(());
     }

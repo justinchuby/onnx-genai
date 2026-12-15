@@ -14,7 +14,7 @@ ignore:
   - "**/tests/**"
   - "**/build.rs"
   - "target/**"
-  - "crates/onnx-genai-ort/ort-sys/**"
+  - "crates/onnx-runtime-ort-sys/**"
   - "**/*_generated.rs"
 
 flags:

@@ -1,7 +1,7 @@
 //! Typed schema validator and CPU reference oracle for
 //! `com.microsoft::PagedAttention` version 1, as shipped in ONNX Runtime
 //! **1.29.0** (the version this workspace pins — see
-//! `crates/onnx-genai-ort/ort-sys/build.rs`).
+//! `crates/onnx-runtime-ort-sys/build.rs`).
 //!
 //! This crate is **test/reference infrastructure**, not a runtime kernel. It
 //! exists to:

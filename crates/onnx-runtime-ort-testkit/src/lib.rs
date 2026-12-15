@@ -18,7 +18,7 @@
 //!
 //! | Variable | Effect |
 //! |---|---|
-//! | `NXRT_ORT_LIB_DIR` | Explicit directory containing the ORT shared library. Also the way to resolve a refusal when several stale `onnx-genai-ort-sys-*` build dirs disagree about their ORT version. |
+//! | `NXRT_ORT_LIB_DIR` | Explicit directory containing the ORT shared library. Also the way to resolve a refusal when several stale `onnx-runtime-ort-sys-*` build dirs disagree about their ORT version. |
 //! | `NXRT_REQUIRE_ORT_TESTS=1` | Turn "skip because ORT is missing" into a hard failure. Used in CI to prove the real-ORT tests actually ran. |
 //! | `NXRT_<PLUGIN>_PLUGIN_PATH` | Explicit path to a plugin cdylib (see [`find_plugin_cdylib`]). |
 //! | `NXRT_SKIP_PLUGIN_REBUILD=1` | Never shell out to `cargo build`; use whatever artifact already exists. |
@@ -36,7 +36,7 @@ use std::ptr::NonNull;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Mutex, OnceLock};
 
-use onnx_genai_ort_sys as ort;
+use onnx_runtime_ort_sys as ort;
 
 /// One real ONNX Runtime library and default environment for the test process.
 ///
@@ -216,7 +216,7 @@ fn workspace_root() -> PathBuf {
 fn pinned_ort_version() -> Option<String> {
     static PIN: OnceLock<Option<String>> = OnceLock::new();
     PIN.get_or_init(|| {
-        let build_rs = workspace_root().join("crates/onnx-genai-ort/ort-sys/build.rs");
+        let build_rs = workspace_root().join("crates/onnx-runtime-ort-sys/build.rs");
         let text = std::fs::read_to_string(build_rs).ok()?;
         parse_pinned_version(&text)
     })
@@ -251,7 +251,7 @@ fn candidate_ort_version(lib_dir: &Path) -> Option<String> {
     Some(trimmed.to_string())
 }
 
-/// Every `onnx-genai-ort-sys-*/out/ort-prebuilt/lib` under a cargo `build` dir
+/// Every `onnx-runtime-ort-sys-*/out/ort-prebuilt/lib` under a cargo `build` dir
 /// that actually holds a loadable library, in a stable order.
 ///
 /// `read_dir` yields entries in filesystem order, which is neither sorted nor
@@ -268,7 +268,7 @@ fn scan_build_dir(build_dir: &Path) -> Vec<PathBuf> {
             entry
                 .file_name()
                 .to_string_lossy()
-                .starts_with("onnx-genai-ort-sys-")
+                .starts_with("onnx-runtime-ort-sys-")
         })
         .map(|entry| entry.path().join("out/ort-prebuilt/lib"))
         .filter(|lib_dir| lib_dir.join(ort_lib_name()).exists())
@@ -280,7 +280,7 @@ fn scan_build_dir(build_dir: &Path) -> Vec<PathBuf> {
 /// Reduce the candidates found under one `build` dir to the single one that may
 /// be used, or panic naming what was found.
 ///
-/// A cargo `build` directory accumulates one `onnx-genai-ort-sys-<hash>` per
+/// A cargo `build` directory accumulates one `onnx-runtime-ort-sys-<hash>` per
 /// distinct feature/profile/dependency resolution, and **nothing ever removes
 /// the old ones**. After an ORT version bump a developer's tree therefore holds
 /// several, only one of which matches the pin — six stale `1.28.0` beside one
@@ -391,7 +391,7 @@ fn warn_pin_unreadable() {
     WARNED.get_or_init(|| {
         eprintln!(
             "warning: could not read the pinned ORT version from \
-             crates/onnx-genai-ort/ort-sys/build.rs; ORT discovery can no longer \
+             crates/onnx-runtime-ort-sys/build.rs; ORT discovery can no longer \
              detect a stale extraction, only a disagreement between several. \
              Set NXRT_ORT_LIB_DIR to be certain which library is loaded."
         );
@@ -446,7 +446,7 @@ fn ambiguity_message(
 ///
 /// Resolution order:
 /// 1. `NXRT_ORT_LIB_DIR` (explicit override)
-/// 2. `<derived target dir>/<derived profile>/build/onnx-genai-ort-sys-*/out/ort-prebuilt/lib`
+/// 2. `<derived target dir>/<derived profile>/build/onnx-runtime-ort-sys-*/out/ort-prebuilt/lib`
 /// 3. `$CARGO_TARGET_DIR/{debug,release}/build/...`
 /// 4. `<workspace>/target/{debug,release}/build/...`
 ///
@@ -455,7 +455,7 @@ fn ambiguity_message(
 ///
 /// # Panics
 ///
-/// When a `build` directory holds several `onnx-genai-ort-sys-*` extractions
+/// When a `build` directory holds several `onnx-runtime-ort-sys-*` extractions
 /// that disagree about their ORT version — see [`single_candidate`]. Set
 /// `NXRT_ORT_LIB_DIR` to resolve it; the override is checked first and never
 /// panics.
@@ -909,14 +909,14 @@ impl OrtPathBuf {
 mod tests {
     use super::*;
 
-    /// Build a fake cargo `build` directory holding one `onnx-genai-ort-sys-*`
+    /// Build a fake cargo `build` directory holding one `onnx-runtime-ort-sys-*`
     /// per `(hash, version)`, each with a library file so it counts as a real
     /// candidate. `None` writes no `VERSION_NUMBER` at all.
     fn fake_build_dir(root: &Path, candidates: &[(&str, Option<&str>)]) -> PathBuf {
         let build = root.join("build");
         for (hash, version) in candidates {
             let prebuilt = build
-                .join(format!("onnx-genai-ort-sys-{hash}"))
+                .join(format!("onnx-runtime-ort-sys-{hash}"))
                 .join("out/ort-prebuilt");
             let lib = prebuilt.join("lib");
             std::fs::create_dir_all(&lib).expect("create fake candidate");
@@ -1133,13 +1133,13 @@ mod tests {
         assert_eq!(candidates.len(), 2, "both candidates must be found");
         let first_entry_wins = candidates[0].clone();
         assert!(
-            first_entry_wins.ends_with("onnx-genai-ort-sys-aaa/out/ort-prebuilt/lib"),
+            first_entry_wins.ends_with("onnx-runtime-ort-sys-aaa/out/ort-prebuilt/lib"),
             "the pre-fix rule would have taken {first_entry_wins:?}"
         );
 
         let chosen = single_candidate(&build).expect("the pinned extraction is eligible");
         assert!(
-            chosen.ends_with("onnx-genai-ort-sys-bbb/out/ort-prebuilt/lib"),
+            chosen.ends_with("onnx-runtime-ort-sys-bbb/out/ort-prebuilt/lib"),
             "the fix must pick the pinned extraction, got {chosen:?}"
         );
         assert_ne!(
@@ -1204,9 +1204,9 @@ mod tests {
         assert_eq!(
             names,
             vec![
-                "onnx-genai-ort-sys-aaa",
-                "onnx-genai-ort-sys-bbb",
-                "onnx-genai-ort-sys-ccc"
+                "onnx-runtime-ort-sys-aaa",
+                "onnx-runtime-ort-sys-bbb",
+                "onnx-runtime-ort-sys-ccc"
             ],
             "scan_build_dir must sort its candidates"
         );
@@ -1218,7 +1218,7 @@ mod tests {
     fn a_directory_without_a_library_is_not_a_candidate() {
         let scratch = Scratch::new("nolib");
         let build = scratch.path().join("build");
-        std::fs::create_dir_all(build.join("onnx-genai-ort-sys-aaa/out/ort-prebuilt/lib"))
+        std::fs::create_dir_all(build.join("onnx-runtime-ort-sys-aaa/out/ort-prebuilt/lib"))
             .expect("create libraryless candidate");
         assert!(scan_build_dir(&build).is_empty());
     }

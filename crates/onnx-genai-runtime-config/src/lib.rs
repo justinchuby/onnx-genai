@@ -199,19 +199,6 @@ pub struct RuntimeConfig {
     /// empty): generic ORT session config entries, parsed from `key=value,...`
     /// and applied via `AddSessionConfigEntry`.
     pub session_config_entries: Vec<(String, String)>,
-    /// `ONNX_GENAI_ORT_LIB` (`PathBuf`, default: unset): points to the exact
-    /// ONNX Runtime shared library file to load before resolving the ORT C API.
-    pub ort_lib: Option<PathBuf>,
-    /// `ONNX_GENAI_ORT_LIB_DIR` (`PathBuf`, default: unset): points to a
-    /// directory containing the ONNX Runtime shared library to load before
-    /// resolving the ORT C API.
-    pub ort_lib_dir: Option<PathBuf>,
-    /// `CONDA_PREFIX` (`PathBuf`, default: unset): active conda environment
-    /// prefix used only for best-effort ORT library auto-discovery.
-    pub conda_prefix: Option<PathBuf>,
-    /// `VIRTUAL_ENV` (`PathBuf`, default: unset): active Python virtual
-    /// environment prefix used only for best-effort ORT library auto-discovery.
-    pub virtual_env: Option<PathBuf>,
     /// `ONNX_GENAI_EP_LIBRARY` (`PathBuf`, default: unset): points to a generic
     /// ORT execution-provider plugin shared library (e.g. the
     /// `onnxruntime-ep-openvino` plugin). Used when `ONNX_GENAI_EP=plugin`.
@@ -354,14 +341,6 @@ impl RuntimeConfig {
             session_config_entries: env_string(&lookup, "ONNX_GENAI_ORT_SESSION_OPTIONS")
                 .map(|value| parse_key_value_list(&value))
                 .unwrap_or_default(),
-            ort_lib: env_path(&lookup, "ONNX_GENAI_ORT_LIB")
-                .filter(|path| !path.as_os_str().is_empty()),
-            ort_lib_dir: env_path(&lookup, "ONNX_GENAI_ORT_LIB_DIR")
-                .filter(|path| !path.as_os_str().is_empty()),
-            conda_prefix: env_path(&lookup, "CONDA_PREFIX")
-                .filter(|path| !path.as_os_str().is_empty()),
-            virtual_env: env_path(&lookup, "VIRTUAL_ENV")
-                .filter(|path| !path.as_os_str().is_empty()),
             ep_library: env_path(&lookup, "ONNX_GENAI_EP_LIBRARY")
                 .filter(|path| !path.as_os_str().is_empty()),
             ep_registration_name: env_string(&lookup, "ONNX_GENAI_EP_NAME")
@@ -827,8 +806,6 @@ mod tests {
         assert_eq!(actual.qnn_context_file, None);
         assert_eq!(actual.qnn_context_embed, None);
         assert!(actual.session_config_entries.is_empty());
-        assert_eq!(actual.ort_lib, None);
-        assert_eq!(actual.ort_lib_dir, None);
         assert!(!actual.profile);
         assert_eq!(actual.trace, None);
     }
@@ -1133,41 +1110,16 @@ mod tests {
     fn paths_strings_and_presence_flags_preserve_existing_rules() {
         let actual = config(&[
             ("ONNX_GENAI_METAL_EP_LIB", "/opt/lib/libmlx.dylib"),
-            ("ONNX_GENAI_ORT_LIB", "/opt/ort/lib/libonnxruntime.so.1"),
-            ("ONNX_GENAI_ORT_LIB_DIR", "/opt/ort/lib"),
-            ("CONDA_PREFIX", "/opt/conda/envs/ort"),
-            ("VIRTUAL_ENV", "/opt/venv"),
             ("ONNX_GENAI_TRACE", "trace.json"),
         ]);
         assert_eq!(
             actual.metal_ep_lib,
             Some(PathBuf::from("/opt/lib/libmlx.dylib"))
         );
-        assert_eq!(
-            actual.ort_lib,
-            Some(PathBuf::from("/opt/ort/lib/libonnxruntime.so.1"))
-        );
-        assert_eq!(actual.ort_lib_dir, Some(PathBuf::from("/opt/ort/lib")));
-        assert_eq!(
-            actual.conda_prefix,
-            Some(PathBuf::from("/opt/conda/envs/ort"))
-        );
-        assert_eq!(actual.virtual_env, Some(PathBuf::from("/opt/venv")));
         assert_eq!(actual.trace, Some(PathBuf::from("trace.json")));
 
-        let empty = config(&[
-            ("ONNX_GENAI_METAL_EP_LIB", ""),
-            ("ONNX_GENAI_ORT_LIB", ""),
-            ("ONNX_GENAI_ORT_LIB_DIR", ""),
-            ("CONDA_PREFIX", ""),
-            ("VIRTUAL_ENV", ""),
-            ("ONNX_GENAI_TRACE", ""),
-        ]);
+        let empty = config(&[("ONNX_GENAI_METAL_EP_LIB", ""), ("ONNX_GENAI_TRACE", "")]);
         assert_eq!(empty.metal_ep_lib, None);
-        assert_eq!(empty.ort_lib, None);
-        assert_eq!(empty.ort_lib_dir, None);
-        assert_eq!(empty.conda_prefix, None);
-        assert_eq!(empty.virtual_env, None);
         assert_eq!(empty.trace, None);
     }
 

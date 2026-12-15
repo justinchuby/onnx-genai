@@ -23,7 +23,7 @@ pub(super) struct ExecutionProviderAppendError {
 /// names. `AddSessionConfigEntry` is the EP-agnostic way to set them. No-ops
 /// unless a WebGPU EP is selected.
 pub(super) fn apply_webgpu_provider_options(
-    session_options: *mut onnx_genai_ort_sys::OrtSessionOptions,
+    session_options: *mut onnx_runtime_ort_sys::OrtSessionOptions,
     options: &SessionOptions,
 ) -> Result<()> {
     if !options.selects_webgpu() {
@@ -48,7 +48,7 @@ pub(super) fn apply_webgpu_provider_options(
 }
 
 pub(super) fn add_session_config_entry(
-    session_options: *mut onnx_genai_ort_sys::OrtSessionOptions,
+    session_options: *mut onnx_runtime_ort_sys::OrtSessionOptions,
     key: &str,
     value: &str,
 ) -> Result<()> {
@@ -67,7 +67,7 @@ pub(super) fn add_session_config_entry(
 
 pub(super) fn append_execution_providers(
     env: &Environment,
-    session_options: *mut onnx_genai_ort_sys::OrtSessionOptions,
+    session_options: *mut onnx_runtime_ort_sys::OrtSessionOptions,
     options: &SessionOptions,
 ) -> std::result::Result<(), ExecutionProviderAppendError> {
     let available = available_execution_providers().unwrap_or_else(|err| {
@@ -95,7 +95,7 @@ pub(super) fn append_execution_providers(
 
 pub(super) fn append_execution_provider(
     env: &Environment,
-    session_options: *mut onnx_genai_ort_sys::OrtSessionOptions,
+    session_options: *mut onnx_runtime_ort_sys::OrtSessionOptions,
     provider: &ResolvedEp,
     graph_capture: bool,
     force_cuda_unified_stream: bool,
@@ -180,17 +180,17 @@ pub(super) fn named_provider_options(provider: &ResolvedEp) -> Vec<(&str, &str)>
 /// name, only ORT's own hardware-class enum.
 pub(super) fn parse_hardware_device_type(
     value: &str,
-) -> Option<onnx_genai_ort_sys::OrtHardwareDeviceType> {
+) -> Option<onnx_runtime_ort_sys::OrtHardwareDeviceType> {
     match value.trim().to_ascii_uppercase().as_str() {
-        "CPU" => Some(onnx_genai_ort_sys::OrtHardwareDeviceType_CPU),
-        "GPU" => Some(onnx_genai_ort_sys::OrtHardwareDeviceType_GPU),
-        "NPU" => Some(onnx_genai_ort_sys::OrtHardwareDeviceType_NPU),
+        "CPU" => Some(onnx_runtime_ort_sys::OrtHardwareDeviceType_CPU),
+        "GPU" => Some(onnx_runtime_ort_sys::OrtHardwareDeviceType_GPU),
+        "NPU" => Some(onnx_runtime_ort_sys::OrtHardwareDeviceType_NPU),
         _ => None,
     }
 }
 
 fn append_named_execution_provider(
-    session_options: *mut onnx_genai_ort_sys::OrtSessionOptions,
+    session_options: *mut onnx_runtime_ort_sys::OrtSessionOptions,
     api_name: &str,
     provider_name: &str,
     provider_options: &[(&str, &str)],
