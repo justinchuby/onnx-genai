@@ -927,7 +927,7 @@ pub(crate) fn score_softmax_value_decode(
     let head_group = heads / kh;
     let d_slices = (depth / 4) as usize;
     let v_slices = (width / 4) as usize;
-    let base_group = ((v_slices + 31) / 32) * 32;
+    let base_group = v_slices.div_ceil(32) * 32;
     let wg_threads = if base_group < 128 && builder.supports_x_workgroup(128)? {
         128usize
     } else {
@@ -1220,7 +1220,7 @@ pub(crate) fn score_softmax_value_decode_split_k(
     let head_group = heads / kh;
     let d_slices = (depth / 4) as usize;
     let v_slices = (width / 4) as usize;
-    let v_group_size = ((v_slices + 31) / 32) * 32;
+    let v_group_size = v_slices.div_ceil(32) * 32;
     let wg_threads = if v_group_size <= 64 && builder.supports_x_workgroup(128)? {
         128usize
     } else {

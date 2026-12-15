@@ -126,6 +126,7 @@ fn rms_epsilon(graph: &Graph, norm_id: NodeId) -> Option<f32> {
     Some(spec.epsilon_value())
 }
 
+#[allow(clippy::too_many_arguments)]
 fn resolve_ready_scale(
     graph: &Graph,
     scale: ValueId,
@@ -1135,13 +1136,9 @@ pub(super) fn match_ngram_hash(
                 let [Some(aa), Some(ab)] = add_node.inputs() else {
                     return None;
                 };
-                let (mod_val, offset_vals) = if let Some(off) = read_const_i64_values(graph, *ab) {
-                    (*aa, off)
-                } else if let Some(off) = read_const_i64_values(graph, *aa) {
-                    (*ab, off)
-                } else {
-                    return None;
-                };
+                let (mod_val, offset_vals) = read_const_i64_values(graph, *ab)
+                    .map(|off| (*aa, off))
+                    .or_else(|| read_const_i64_values(graph, *aa).map(|off| (*ab, off)))?;
                 if offset_vals.len() != heads_per_order {
                     return None;
                 }
@@ -1250,13 +1247,9 @@ pub(super) fn match_ngram_hash(
                 let [Some(ma), Some(mb)] = mul_node.inputs() else {
                     return None;
                 };
-                let (sh_val, m_const) = if let Some(m) = read_const_i64_scalar(graph, *mb) {
-                    (*ma, m)
-                } else if let Some(m) = read_const_i64_scalar(graph, *ma) {
-                    (*mb, m)
-                } else {
-                    return None;
-                };
+                let (sh_val, m_const) = read_const_i64_scalar(graph, *mb)
+                    .map(|m| (*ma, m))
+                    .or_else(|| read_const_i64_scalar(graph, *ma).map(|m| (*mb, m)))?;
                 multipliers[order_idx] = m_const;
                 shift_vals[order_idx] = sh_val;
                 cur_mix = prev_mix;
@@ -1273,13 +1266,9 @@ pub(super) fn match_ngram_hash(
             let [Some(m0a), Some(m0b)] = mul0.inputs() else {
                 return None;
             };
-            let (token_ids, m0) = if let Some(m) = read_const_i64_scalar(graph, *m0b) {
-                (*m0a, m)
-            } else if let Some(m) = read_const_i64_scalar(graph, *m0a) {
-                (*m0b, m)
-            } else {
-                return None;
-            };
+            let (token_ids, m0) = read_const_i64_scalar(graph, *m0b)
+                .map(|m| (*m0a, m))
+                .or_else(|| read_const_i64_scalar(graph, *m0a).map(|m| (*m0b, m)))?;
             multipliers[0] = m0;
             shift_vals[0] = token_ids;
             if graph.value(token_ids).dtype() != DataType::Int64
@@ -1295,8 +1284,8 @@ pub(super) fn match_ngram_hash(
             let mut prev_valid: Option<ValueId> = None;
             let mut shape_nodes_to_check: Vec<NodeId> = Vec::new();
 
-            for shift in 1..=context {
-                let sh_val = shift_vals[shift];
+            for (offset, &sh_val) in shift_vals[1..=context].iter().enumerate() {
+                let shift = offset + 1;
                 let where_id = graph.value(sh_val).producer()?;
                 let where_node = graph.node(where_id);
                 if !standard(where_node, "Where") {

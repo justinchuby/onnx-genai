@@ -88,8 +88,8 @@ fn session_fixture() -> anyhow::Result<tempfile::TempDir> {
     Ok(root)
 }
 
-pub(super) fn engine(root: &Path) -> anyhow::Result<Engine> {
-    let engine = Engine::from_dir(
+pub(super) fn engine(root: &Path) -> anyhow::Result<Box<Engine>> {
+    let engine = Box::new(Engine::from_dir(
         root,
         EngineConfig {
             decode_backend: EngineDecodeBackend::Native,
@@ -97,7 +97,7 @@ pub(super) fn engine(root: &Path) -> anyhow::Result<Engine> {
             native_state_files: crate::NativeStateFilePolicy::Required,
             ..Default::default()
         },
-    )?;
+    )?);
     anyhow::ensure!(
         engine.native_proposer.is_some()
             && matches!(engine.speculative_mode, SpeculativeMode::Mtp(_)),
@@ -1701,6 +1701,107 @@ fn full_mtp_capsule_bytes(engine: &Engine) -> anyhow::Result<(Vec<u8>, Vec<u8>)>
     Ok((serde_json::to_vec(&layout)?, payload))
 }
 
+#[inline(never)]
+fn assert_accepted_mtp_metadata_none_and_fork(
+    root: &Path,
+    private: &str,
+    kernel: Option<&str>,
+) -> anyhow::Result<()> {
+    let metadata = onnx_genai_metadata::load_metadata(&root.join("inference_metadata.yaml"))?;
+    let resolved = crate::config::ResolvedMtpConfig::from_canonical_metadata(
+        &metadata,
+        root,
+        metadata
+            .model
+            .as_ref()
+            .and_then(|m| m.vocab_size)
+            .context("actual declared vocabulary")?,
+        3,
+    )?;
+    resolved.require_native_state_contract()?;
+    if private == "accepted_prefix" {
+        assert_eq!(resolved.cache_scope(), crate::MtpCacheScope::AcceptedPrefix);
+        assert!(!resolved.recurrent_cells.is_empty());
+        if kernel.is_none() {
+            assert_eq!(
+                resolved.kernel_state_lifetime,
+                onnx_genai_metadata::MtpKernelStateLifetime::AcceptedPrefix,
+                "omitted kernel metadata must retain its authored AcceptedPrefix meaning"
+            );
+        }
+    }
+    let mut tested = engine(root)?;
+    let target = tested
+        .native_session
+        .as_ref()
+        .context("actual selected replay target")?;
+    let allocator = target.inference_session().host_tensor_allocator()?;
+    let actual = allocator.host_payload_funding().context(
+        "selected replay capability must publish a target with real managed Host payloads",
+    )?;
+    let funding = target.semantic_payload_scope()?.host_resource_funding()?;
+    assert!(
+        funding.matches_host_payload(&actual),
+        "the loaded target must use its original governor and process manager, not a shadow domain"
+    );
+    assert_eq!(
+        target.current_len(),
+        0,
+        "cold resource selection must not execute a seed/model input"
+    );
+    let model = tested
+        .native_proposer
+        .as_ref()
+        .and_then(NativeProposerModel::as_mtp)
+        .context("actual admitted complete participant")?;
+    assert_eq!(mtp_head(model)?.completed_executions()?, 0);
+    model
+        .native_target_contract()?
+        .validate(tested.native_session.as_ref().context("actual target")?)?;
+    let source = tested.create_session()?;
+    tested.generate_in_session(source, request([0, 1], 7))?;
+    let before = full_mtp_capsule_bytes(&tested)?;
+    let executions = mtp_head(
+        tested
+            .native_proposer
+            .as_ref()
+            .and_then(NativeProposerModel::as_mtp)
+            .context("actual model")?,
+    )?
+    .completed_executions()?;
+    let history = tested.native_sessions[&source].tokens.clone();
+    let mut none = request(&history, 2);
+    none.options.speculative_mode = Some(SpeculativeMode::None);
+    tested.generate_in_session(source, none)?;
+    assert_eq!(
+        full_mtp_capsule_bytes(&tested)?,
+        before,
+        "explicit None preserves the complete private cache/carry/cells/kernels/anchor, not only graph bytes"
+    );
+    assert_eq!(
+        mtp_head(
+            tested
+                .native_proposer
+                .as_ref()
+                .and_then(NativeProposerModel::as_mtp)
+                .context("actual model")?
+        )?
+        .completed_executions()?,
+        executions
+    );
+    let history = tested.native_sessions[&source].tokens.clone();
+    let plan = tested.prepare_session_fork(source, SessionPosition::new(history.len()))?;
+    let child = tested.fork_session(plan)?;
+    assert_eq!(full_mtp_capsule_bytes(&tested)?, before);
+    let expected = tested.generate_in_session(source, request(&history, 4))?;
+    let expected_capsule = full_mtp_capsule_bytes(&tested)?;
+    let actual = tested.generate_in_session(child, request(&history, 4))?;
+    assert_eq!(actual.token_ids, expected.token_ids);
+    assert_eq!(actual.text, expected.text);
+    assert_eq!(full_mtp_capsule_bytes(&tested)?, expected_capsule);
+    Ok(())
+}
+
 #[test]
 fn native_mtp_accepted_public_paths_preserve_metadata_none_fork_and_complete_import()
 -> anyhow::Result<()> {
@@ -1711,100 +1812,7 @@ fn native_mtp_accepted_public_paths_preserve_metadata_none_fork_and_complete_imp
         ("proposal_local", Some("accepted_prefix")),
     ] {
         let root = accepted_fixture(private, kernel)?;
-        let metadata =
-            onnx_genai_metadata::load_metadata(&root.path().join("inference_metadata.yaml"))?;
-        let resolved = crate::config::ResolvedMtpConfig::from_canonical_metadata(
-            &metadata,
-            root.path(),
-            metadata
-                .model
-                .as_ref()
-                .and_then(|m| m.vocab_size)
-                .context("actual declared vocabulary")?,
-            3,
-        )?;
-        resolved.require_native_state_contract()?;
-        if private == "accepted_prefix" {
-            assert_eq!(resolved.cache_scope(), crate::MtpCacheScope::AcceptedPrefix);
-            assert!(!resolved.recurrent_cells.is_empty());
-            if kernel.is_none() {
-                assert_eq!(
-                    resolved.kernel_state_lifetime,
-                    onnx_genai_metadata::MtpKernelStateLifetime::AcceptedPrefix,
-                    "omitted kernel metadata must retain its authored AcceptedPrefix meaning"
-                );
-            }
-        }
-        let mut tested = engine(root.path())?;
-        let target = tested
-            .native_session
-            .as_ref()
-            .context("actual selected replay target")?;
-        let allocator = target.inference_session().host_tensor_allocator()?;
-        let actual = allocator.host_payload_funding().context(
-            "selected replay capability must publish a target with real managed Host payloads",
-        )?;
-        let funding = target.semantic_payload_scope()?.host_resource_funding()?;
-        assert!(
-            funding.matches_host_payload(&actual),
-            "the loaded target must use its original governor and process manager, not a shadow domain"
-        );
-        assert_eq!(
-            target.current_len(),
-            0,
-            "cold resource selection must not execute a seed/model input"
-        );
-        let model = tested
-            .native_proposer
-            .as_ref()
-            .and_then(NativeProposerModel::as_mtp)
-            .context("actual admitted complete participant")?;
-        assert_eq!(mtp_head(model)?.completed_executions()?, 0);
-        model
-            .native_target_contract()?
-            .validate(tested.native_session.as_ref().context("actual target")?)?;
-        let source = tested.create_session()?;
-        tested.generate_in_session(source, request([0, 1], 7))?;
-        let before = full_mtp_capsule_bytes(&tested)?;
-        let executions = mtp_head(
-            tested
-                .native_proposer
-                .as_ref()
-                .and_then(NativeProposerModel::as_mtp)
-                .context("actual model")?,
-        )?
-        .completed_executions()?;
-        let history = tested.native_sessions[&source].tokens.clone();
-        let mut none = request(&history, 2);
-        none.options.speculative_mode = Some(SpeculativeMode::None);
-        tested.generate_in_session(source, none)?;
-        assert_eq!(
-            full_mtp_capsule_bytes(&tested)?,
-            before,
-            "explicit None preserves the complete private cache/carry/cells/kernels/anchor, not only graph bytes"
-        );
-        assert_eq!(
-            mtp_head(
-                tested
-                    .native_proposer
-                    .as_ref()
-                    .and_then(NativeProposerModel::as_mtp)
-                    .context("actual model")?
-            )?
-            .completed_executions()?,
-            executions
-        );
-        let history = tested.native_sessions[&source].tokens.clone();
-        let plan = tested.prepare_session_fork(source, SessionPosition::new(history.len()))?;
-        let child = tested.fork_session(plan)?;
-        assert_eq!(full_mtp_capsule_bytes(&tested)?, before);
-        let expected = tested.generate_in_session(source, request(&history, 4))?;
-        let expected_capsule = full_mtp_capsule_bytes(&tested)?;
-        let actual = tested.generate_in_session(child, request(&history, 4))?;
-        assert_eq!(actual.token_ids, expected.token_ids);
-        assert_eq!(actual.text, expected.text);
-        assert_eq!(full_mtp_capsule_bytes(&tested)?, expected_capsule);
-        drop((actual, expected, history, before, tested));
+        assert_accepted_mtp_metadata_none_and_fork(root.path(), private, kernel)?;
         // Same real public constructor, fresh never-forwarded receiver, CRC,
         // truncated EOF, trailing byte, true pressure and unchanged two ledgers,
         // original owner, full language retry and final last-owner release.

@@ -172,10 +172,8 @@ pub(crate) fn admits_default_whole_partition(graph: &Graph) -> bool {
                     return false;
                 }
             }
-            "Reshape" | "Expand" | "Tile" | "Pad" => {
-                if !has_static_int64_param(graph, node, 1) {
-                    return false;
-                }
+            "Reshape" | "Expand" | "Tile" | "Pad" if !has_static_int64_param(graph, node, 1) => {
+                return false;
             }
             _ => {}
         }
@@ -1475,11 +1473,11 @@ fn elide_terminal_trajectory_slices(graph: &mut Graph) {
         }
         if changed {
             g.set_outputs(new_outputs);
-            if let Some(name) = g.value(old).name.clone() {
-                if g.value(new).name.is_none() {
-                    g.value_mut(new).set_name(Some(name));
-                    g.value_mut(old).set_name(None);
-                }
+            if let Some(name) = g.value(old).name.clone()
+                && g.value(new).name.is_none()
+            {
+                g.value_mut(new).set_name(Some(name));
+                g.value_mut(old).set_name(None);
             }
         }
     };
@@ -7891,11 +7889,13 @@ struct FusedRecurrentGatePlan {
     skipped: Vec<NodeId>,
 }
 
+type RecurrentGateOverride = ((ValueId, NodeId, u32), (ValueId, NodeId, u32));
+
 fn match_recurrent_gates(
     graph: &Graph,
     recurrence: &Node,
     already_skipped: &std::collections::HashSet<NodeId>,
-    override_gates: Option<((ValueId, NodeId, u32), (ValueId, NodeId, u32))>,
+    override_gates: Option<RecurrentGateOverride>,
 ) -> Option<FusedRecurrentGatePlan> {
     let opset = graph.effective_opset(recurrence).unwrap_or(0);
     let spec = crate::linear_attention::Spec::parse(recurrence, opset).ok()?;

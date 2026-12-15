@@ -203,7 +203,7 @@ impl Engine {
         workflow: crate::pipeline::WorkflowRuntime,
         governor: EngineResourceGovernor,
         context_limit: Option<std::num::NonZeroUsize>,
-    ) -> anyhow::Result<Self> {
+    ) -> anyhow::Result<Box<Self>> {
         let decode_backend = workflow.decode_backend();
         let memory_strategy_plan = workflow.memory_strategy_plan().clone();
         let metadata = workflow
@@ -215,7 +215,7 @@ impl Engine {
         // The package's tokenizer stays owned by `PipelineModels`; text
         // tokenization for a workflow package is served from there rather than
         // duplicated into the decode core.
-        Ok(Engine {
+        Ok(Box::new(Engine {
             context_limit,
             #[cfg(all(feature = "native-backend", any(test, feature = "test-output-staging")))]
             native_stream_test_gate: None,
@@ -284,7 +284,7 @@ impl Engine {
             external_kv_request: None,
             _prepared_model: None,
             _environment: None,
-        })
+        }))
     }
 }
 

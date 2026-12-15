@@ -264,6 +264,7 @@ pub(super) fn masked_scores(
     })
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(super) fn emit(
     builder: &mut Builder,
     left: &Value,

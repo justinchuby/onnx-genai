@@ -118,7 +118,7 @@ fn cpu_reference_executes_world_model_conv3d_conv_transpose1d_and_bidirectional_
         .model_graph(conv_transpose_1d_graph(), Arc::new(Default::default()))
         .execution_provider(Arc::clone(&cpu))
         .build()?;
-    let x = Tensor::from_f32(&[1, 8, 6], &vec![0.3; 8 * 6])?;
+    let x = Tensor::from_f32(&[1, 8, 6], &[0.3; 8 * 6])?;
     let w = Tensor::from_f32(&[8, 4, 10], &vec![0.05; 8 * 4 * 10])?;
     let b = Tensor::from_f32(&[4], &[0.1; 4])?;
     let out = s.run(&[("x", &x), ("w", &w), ("b", &b)])?;

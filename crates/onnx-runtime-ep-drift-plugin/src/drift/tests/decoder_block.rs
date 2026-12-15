@@ -11046,7 +11046,7 @@ fn metal_v5_fp8_e4m3fn_cast_and_attention_prefill_matches_reference() -> anyhow:
         0.0009766,    // slightly above 2^-10 -> rounds to 0x01
         464.0,        // saturates to 448.0 (0x7e)
     ]);
-    while inputs_f32.len() % 16 != 0 {
+    while !inputs_f32.len().is_multiple_of(16) {
         inputs_f32.push(0.0);
     }
     let n = inputs_f32.len();

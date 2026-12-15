@@ -878,7 +878,7 @@ mod tests {
             ModelKvConfig::known(1, 1),
             0,
         )?;
-        Engine::from_workflow(runtime, governor, None)
+        Engine::from_workflow(runtime, governor, None).map(|engine| *engine)
     }
 
     fn request() -> PipelineGenerateRequest {
