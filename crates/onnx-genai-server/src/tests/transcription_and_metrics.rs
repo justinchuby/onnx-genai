@@ -1087,44 +1087,47 @@ async fn automatic_parallel_policy_preserves_audio_and_admits_four_native_cpu_ow
         error.contains("--parallel 1") && error.contains("capability"),
         "{error}"
     );
-    let native = AppState::load_with_config(
-        &fixtures.join("tiny-native-scalar-gqa"),
-        Some("native-auto".into()),
-        ServerConfig {
-            parallel: ParallelWorkerCount::Auto,
-            engine_config: EngineConfig {
-                decode_backend: EngineDecodeBackend::Native,
-                native_device: Some(onnx_genai_engine::NativeDecodeDevice::Cpu),
+    #[cfg(feature = "native-backend")]
+    {
+        let native = AppState::load_with_config(
+            &fixtures.join("tiny-native-scalar-gqa"),
+            Some("native-auto".into()),
+            ServerConfig {
+                parallel: ParallelWorkerCount::Auto,
+                engine_config: EngineConfig {
+                    decode_backend: EngineDecodeBackend::Native,
+                    native_device: Some(onnx_genai_engine::NativeDecodeDevice::Cpu),
+                    ..Default::default()
+                },
                 ..Default::default()
             },
-            ..Default::default()
-        },
-    )
-    .unwrap();
-    let handle = native
-        .registry
-        .lookup_loaded("native-auto")
-        .unwrap()
+        )
         .unwrap();
-    assert_eq!(handle.engine.parallel_policy.resolved, 4);
-    assert_eq!(handle.engine.native_slots.len(), 4);
-    assert!(handle.engine.native_slots.iter().all(Option::is_some));
-    let response=app(native.clone()).oneshot(Request::post("/completion").header(header::CONTENT_TYPE,"application/json").body(Body::from(json!({"prompt":[0],"n_predict":1,"temperature":0,"ignore_eos":true,"id_slot":3,"return_tokens":true}).to_string())).unwrap()).await.unwrap();
-    assert_eq!(response.status(), StatusCode::OK);
-    let value = json_body(response).await;
-    assert_eq!(value["id_slot"], 3);
-    assert_eq!(value["tokens_predicted"], 1);
-    assert_eq!(value["tokens"].as_array().unwrap().len(), 1);
-    let props = app(native)
-        .oneshot(Request::get("/props").body(Body::empty()).unwrap())
-        .await
-        .unwrap();
-    let props = json_body(props).await;
-    assert_eq!(
-        props["nxrt_capabilities"]["parallel_policy"]["requested"],
-        "auto"
-    );
-    assert_eq!(props["nxrt_capabilities"]["parallel_policy"]["resolved"], 4);
+        let handle = native
+            .registry
+            .lookup_loaded("native-auto")
+            .unwrap()
+            .unwrap();
+        assert_eq!(handle.engine.parallel_policy.resolved, 4);
+        assert_eq!(handle.engine.native_slots.len(), 4);
+        assert!(handle.engine.native_slots.iter().all(Option::is_some));
+        let response=app(native.clone()).oneshot(Request::post("/completion").header(header::CONTENT_TYPE,"application/json").body(Body::from(json!({"prompt":[0],"n_predict":1,"temperature":0,"ignore_eos":true,"id_slot":3,"return_tokens":true}).to_string())).unwrap()).await.unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let value = json_body(response).await;
+        assert_eq!(value["id_slot"], 3);
+        assert_eq!(value["tokens_predicted"], 1);
+        assert_eq!(value["tokens"].as_array().unwrap().len(), 1);
+        let props = app(native)
+            .oneshot(Request::get("/props").body(Body::empty()).unwrap())
+            .await
+            .unwrap();
+        let props = json_body(props).await;
+        assert_eq!(
+            props["nxrt_capabilities"]["parallel_policy"]["requested"],
+            "auto"
+        );
+        assert_eq!(props["nxrt_capabilities"]["parallel_policy"]["resolved"], 4);
+    }
     handle.engine.shutdown();
 }
 

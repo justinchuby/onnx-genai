@@ -106,7 +106,7 @@ pub enum ExecutorKernelScope {
 /// [`ExecutionProvider`] as untrusted routing data.
 ///
 /// ```
-/// use onnx_runtime_ep_api::{
+/// use onnx_runtime_ep_api::executor_artifacts::{
 ///     ExecutorArtifactPolicy, ExecutorArtifactProviderId, ExecutorRouteResidencyConfig,
 /// };
 /// use onnx_runtime_ir::DeviceId;

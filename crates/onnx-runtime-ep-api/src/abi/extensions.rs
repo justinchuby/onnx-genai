@@ -46,6 +46,12 @@ pub const CAP_OFFLOAD_TELEMETRY_V1: u64 = 1 << 8;
 pub const CAP_DEVICE_ARGMAX_V1: u64 = 1 << 9;
 /// Plugin provides owned whole-step device graph capture and replay callbacks.
 pub const CAP_DEVICE_GRAPH_V1: u64 = 1 << 10;
+/// Plugin provides atomic per-factory configured construction (both standard
+/// and governed factories) without mutating process-global plugin config.
+pub const CAP_CREATE_CONFIGURED_FACTORY_V1: u64 = 1 << 11;
+/// Plugin provides factory-scoped device memory allocation, H2D/D2H/D2D
+/// transfers, stream sync, and residency-budget control callbacks.
+pub const CAP_DEVICE_RUNTIME_V1: u64 = 1 << 12;
 
 /// Mask of the initial 7 V1 capabilities present in the base prefix of
 /// [`NxrtEpExtensionsV1`] (up to `query_unload_readiness`).
@@ -69,7 +75,75 @@ pub const CAP_KNOWN_MASK: u64 = CAP_V1_BASE_MASK
     | CAP_DEVICE_PROBE_V1
     | CAP_OFFLOAD_TELEMETRY_V1
     | CAP_DEVICE_ARGMAX_V1
-    | CAP_DEVICE_GRAPH_V1;
+    | CAP_DEVICE_GRAPH_V1
+    | CAP_CREATE_CONFIGURED_FACTORY_V1
+    | CAP_DEVICE_RUNTIME_V1;
+
+/// Return the largest complete V1 prefix byte size (`<= struct_size`) that ends
+/// cleanly on a whole callback-slot boundary (never splitting a function pointer).
+#[must_use]
+pub const fn negotiated_v1_size(struct_size: u32) -> u32 {
+    if struct_size < EP_EXTENSIONS_V1_BASE_SIZE {
+        return 0;
+    }
+    let ptr_size = std::mem::size_of::<Option<ConfigureV1>>() as u32;
+    let slot_ends = [
+        EP_EXTENSIONS_V1_BASE_SIZE,
+        std::mem::offset_of!(NxrtEpExtensionsV1, probe_device_available) as u32 + ptr_size,
+        std::mem::offset_of!(NxrtEpExtensionsV1, query_offload_telemetry) as u32 + ptr_size,
+        std::mem::offset_of!(NxrtEpExtensionsV1, device_argmax) as u32 + ptr_size,
+        std::mem::offset_of!(NxrtEpExtensionsV1, query_device_graph_api) as u32 + ptr_size,
+        std::mem::offset_of!(NxrtEpExtensionsV1, create_configured_factory) as u32 + ptr_size,
+        std::mem::offset_of!(NxrtEpExtensionsV1, query_device_runtime_api) as u32 + ptr_size,
+    ];
+    let mut best = EP_EXTENSIONS_V1_BASE_SIZE;
+    let mut i = 0;
+    while i < slot_ends.len() {
+        if struct_size >= slot_ends[i] && slot_ends[i] > best {
+            best = slot_ends[i];
+        }
+        i += 1;
+    }
+    best
+}
+
+#[must_use]
+pub const fn allowed_v1_capabilities_for_size(struct_size: u32) -> u64 {
+    if struct_size < EP_EXTENSIONS_V1_BASE_SIZE {
+        return 0;
+    }
+    let ptr_size = std::mem::size_of::<Option<ConfigureV1>>() as u32;
+    let mut mask = CAP_V1_BASE_MASK;
+    if struct_size
+        >= std::mem::offset_of!(NxrtEpExtensionsV1, probe_device_available) as u32 + ptr_size
+    {
+        mask |= CAP_DEVICE_PROBE_V1;
+    }
+    if struct_size
+        >= std::mem::offset_of!(NxrtEpExtensionsV1, query_offload_telemetry) as u32 + ptr_size
+    {
+        mask |= CAP_OFFLOAD_TELEMETRY_V1;
+    }
+    if struct_size >= std::mem::offset_of!(NxrtEpExtensionsV1, device_argmax) as u32 + ptr_size {
+        mask |= CAP_DEVICE_ARGMAX_V1;
+    }
+    if struct_size
+        >= std::mem::offset_of!(NxrtEpExtensionsV1, query_device_graph_api) as u32 + ptr_size
+    {
+        mask |= CAP_DEVICE_GRAPH_V1;
+    }
+    if struct_size
+        >= std::mem::offset_of!(NxrtEpExtensionsV1, create_configured_factory) as u32 + ptr_size
+    {
+        mask |= CAP_CREATE_CONFIGURED_FACTORY_V1;
+    }
+    if struct_size
+        >= std::mem::offset_of!(NxrtEpExtensionsV1, query_device_runtime_api) as u32 + ptr_size
+    {
+        mask |= CAP_DEVICE_RUNTIME_V1;
+    }
+    mask
+}
 
 /// Pre-factory option configuration hook (`0` = accepted, non-zero = rejected).
 pub type ConfigureV1 = unsafe extern "C" fn(
@@ -250,6 +324,128 @@ impl Default for NxrtDeviceGraphApiV1 {
 /// Discovery callback populating [`NxrtDeviceGraphApiV1`] (`0` = ok).
 pub type QueryDeviceGraphApiV1 = unsafe extern "C" fn(out: *mut NxrtDeviceGraphApiV1) -> i32;
 
+/// Atomic per-factory configured constructor.
+///
+/// `governed` may be null for a standard factory or non-null for a governed
+/// Native device factory. `keys`/`values` carry `count` immutable NUL-terminated
+/// UTF-8 configuration pairs applied exclusively to this factory creation
+/// (never racing with concurrent factory constructions).
+pub type CreateConfiguredFactoryV1 = unsafe extern "C" fn(
+    governed: *const super::GovernedDeviceV1,
+    registration_name: *const c_char,
+    api_base: *const ort::OrtApiBase,
+    keys: *const *const c_char,
+    values: *const *const c_char,
+    count: usize,
+    out_factory: *mut *mut ort::OrtEpFactory,
+) -> *mut ort::OrtStatus;
+
+/// Versioned device-runtime callback table for device-resident dynamic EP
+/// providers (allocation, transfers, sync, and residency budget control).
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct NxrtDeviceRuntimeApiV1 {
+    pub struct_size: u32,
+    pub version: u32,
+    pub device_ordinal: Option<unsafe extern "C" fn(factory: *mut ort::OrtEpFactory) -> u32>,
+    pub allocate: Option<
+        unsafe extern "C" fn(
+            factory: *mut ort::OrtEpFactory,
+            size: usize,
+            alignment: usize,
+            out_ptr: *mut *mut c_void,
+        ) -> *mut ort::OrtStatus,
+    >,
+    pub deallocate: Option<
+        unsafe extern "C" fn(
+            factory: *mut ort::OrtEpFactory,
+            ptr: *mut c_void,
+            size: usize,
+            alignment: usize,
+        ) -> *mut ort::OrtStatus,
+    >,
+    pub copy_from_host: Option<
+        unsafe extern "C" fn(
+            factory: *mut ort::OrtEpFactory,
+            src: *const u8,
+            dst: *mut c_void,
+            len: usize,
+        ) -> *mut ort::OrtStatus,
+    >,
+    pub copy_from_host_at: Option<
+        unsafe extern "C" fn(
+            factory: *mut ort::OrtEpFactory,
+            src: *const u8,
+            dst: *mut c_void,
+            dst_offset: usize,
+            len: usize,
+        ) -> *mut ort::OrtStatus,
+    >,
+    pub copy_to_host: Option<
+        unsafe extern "C" fn(
+            factory: *mut ort::OrtEpFactory,
+            src: *const c_void,
+            dst: *mut u8,
+            len: usize,
+        ) -> *mut ort::OrtStatus,
+    >,
+    pub copy_device_to_device: Option<
+        unsafe extern "C" fn(
+            factory: *mut ort::OrtEpFactory,
+            src: *const c_void,
+            src_offset: usize,
+            dst: *mut c_void,
+            dst_offset: usize,
+            len: usize,
+        ) -> *mut ort::OrtStatus,
+    >,
+    pub sync: Option<unsafe extern "C" fn(factory: *mut ort::OrtEpFactory) -> *mut ort::OrtStatus>,
+    pub commits_on_demand: Option<unsafe extern "C" fn(factory: *mut ort::OrtEpFactory) -> u8>,
+    pub runtime_identity: Option<unsafe extern "C" fn(factory: *mut ort::OrtEpFactory) -> usize>,
+    pub device_allocation_counts: Option<
+        unsafe extern "C" fn(
+            factory: *mut ort::OrtEpFactory,
+            allocs_out: *mut u64,
+            frees_out: *mut u64,
+        ) -> i32,
+    >,
+    pub wait_for_deferred_releases:
+        Option<unsafe extern "C" fn(factory: *mut ort::OrtEpFactory) -> *mut ort::OrtStatus>,
+    pub set_weight_residency_budget: Option<
+        unsafe extern "C" fn(
+            factory: *mut ort::OrtEpFactory,
+            budget_bytes: u64,
+            previous_out: *mut u64,
+            has_previous_out: *mut u8,
+        ) -> *mut ort::OrtStatus,
+    >,
+}
+
+impl Default for NxrtDeviceRuntimeApiV1 {
+    fn default() -> Self {
+        Self {
+            struct_size: std::mem::size_of::<Self>() as u32,
+            version: EP_EXTENSIONS_VERSION,
+            device_ordinal: None,
+            allocate: None,
+            deallocate: None,
+            copy_from_host: None,
+            copy_from_host_at: None,
+            copy_to_host: None,
+            copy_device_to_device: None,
+            sync: None,
+            commits_on_demand: None,
+            runtime_identity: None,
+            device_allocation_counts: None,
+            wait_for_deferred_releases: None,
+            set_weight_residency_budget: None,
+        }
+    }
+}
+
+/// Discovery callback populating [`NxrtDeviceRuntimeApiV1`] (`0` = ok).
+pub type QueryDeviceRuntimeApiV1 = unsafe extern "C" fn(out: *mut NxrtDeviceRuntimeApiV1) -> i32;
+
 /// Signature of the single optional [`EP_EXTENSIONS_SYMBOL`] entry point.
 ///
 /// The caller initializes `out->struct_size = sizeof(NxrtEpExtensionsV1)` and
@@ -280,6 +476,8 @@ pub struct NxrtEpExtensionsV1 {
     pub query_offload_telemetry: Option<QueryOffloadTelemetryV1>,
     pub device_argmax: Option<DeviceArgmaxV1>,
     pub query_device_graph_api: Option<QueryDeviceGraphApiV1>,
+    pub create_configured_factory: Option<CreateConfiguredFactoryV1>,
+    pub query_device_runtime_api: Option<QueryDeviceRuntimeApiV1>,
 }
 
 impl Default for NxrtEpExtensionsV1 {
@@ -299,6 +497,8 @@ impl Default for NxrtEpExtensionsV1 {
             query_offload_telemetry: None,
             device_argmax: None,
             query_device_graph_api: None,
+            create_configured_factory: None,
+            query_device_runtime_api: None,
         }
     }
 }
@@ -318,6 +518,8 @@ pub struct ResolvedPluginExtensions {
     pub query_offload_telemetry: Option<QueryOffloadTelemetryV1>,
     pub device_argmax: Option<DeviceArgmaxV1>,
     pub query_device_graph_api: Option<QueryDeviceGraphApiV1>,
+    pub create_configured_factory: Option<CreateConfiguredFactoryV1>,
+    pub query_device_runtime_api: Option<QueryDeviceRuntimeApiV1>,
 }
 
 /// Write a NUL-terminated UTF-8 diagnostic into a caller-supplied C buffer.
@@ -382,19 +584,12 @@ pub unsafe fn respond_extensions_v1(
         }
         return -2;
     }
-    let negotiated_size = if caller_size >= full_size {
-        full_size
-    } else {
-        EP_EXTENSIONS_V1_BASE_SIZE
-    };
+    let negotiated_size = negotiated_v1_size(caller_size.min(full_size));
+    let negotiated_caps = table.capabilities & allowed_v1_capabilities_for_size(negotiated_size);
     let response = NxrtEpExtensionsV1 {
         struct_size: negotiated_size,
         version: EP_EXTENSIONS_VERSION,
-        capabilities: if negotiated_size == full_size {
-            table.capabilities
-        } else {
-            table.capabilities & CAP_V1_BASE_MASK
-        },
+        capabilities: negotiated_caps,
         ..table
     };
     // SAFETY: `caller_size >= negotiated_size` and `out` is non-null, aligned, and writable
@@ -442,11 +637,7 @@ pub fn validate_extensions_table(
             table.struct_size, EP_EXTENSIONS_V1_BASE_SIZE
         )));
     }
-    let allowed_mask = if table.struct_size >= full_size {
-        CAP_KNOWN_MASK
-    } else {
-        CAP_V1_BASE_MASK
-    };
+    let allowed_mask = allowed_v1_capabilities_for_size(table.struct_size.min(full_size));
     let unknown_caps = table.capabilities & !allowed_mask;
     if unknown_caps != 0 {
         return Err(load_err(format!(
@@ -548,6 +739,20 @@ pub fn validate_extensions_table(
             CAP_DEVICE_GRAPH_V1,
             "query_device_graph_api",
             table.query_device_graph_api,
+        )?,
+        create_configured_factory: require_slot(
+            path,
+            caps,
+            CAP_CREATE_CONFIGURED_FACTORY_V1,
+            "create_configured_factory",
+            table.create_configured_factory,
+        )?,
+        query_device_runtime_api: require_slot(
+            path,
+            caps,
+            CAP_DEVICE_RUNTIME_V1,
+            "query_device_runtime_api",
+            table.query_device_runtime_api,
         )?,
     })
 }
@@ -726,6 +931,20 @@ mod tests {
     unsafe extern "C" fn dummy_device_graph(_: *mut NxrtDeviceGraphApiV1) -> i32 {
         0
     }
+    unsafe extern "C" fn dummy_configured_factory(
+        _: *const super::super::GovernedDeviceV1,
+        _: *const c_char,
+        _: *const ort::OrtApiBase,
+        _: *const *const c_char,
+        _: *const *const c_char,
+        _: usize,
+        _: *mut *mut ort::OrtEpFactory,
+    ) -> *mut ort::OrtStatus {
+        std::ptr::null_mut()
+    }
+    unsafe extern "C" fn dummy_device_runtime(_: *mut NxrtDeviceRuntimeApiV1) -> i32 {
+        0
+    }
 
     #[test]
     fn empty_table_is_valid_for_pure_ort_plugin() {
@@ -751,6 +970,8 @@ mod tests {
             query_offload_telemetry: Some(dummy_offload_telemetry),
             device_argmax: Some(dummy_device_argmax),
             query_device_graph_api: Some(dummy_device_graph),
+            create_configured_factory: Some(dummy_configured_factory),
+            query_device_runtime_api: Some(dummy_device_runtime),
             ..NxrtEpExtensionsV1::default()
         };
         let resolved = validate_extensions_table(Path::new("full.so"), &table).unwrap();
@@ -765,6 +986,8 @@ mod tests {
         assert!(resolved.query_offload_telemetry.is_some());
         assert!(resolved.device_argmax.is_some());
         assert!(resolved.query_device_graph_api.is_some());
+        assert!(resolved.create_configured_factory.is_some());
+        assert!(resolved.query_device_runtime_api.is_some());
         let live = unsafe { resolved.query_unload_readiness(Path::new("full.so")) }.unwrap();
         assert_eq!(live, Some(3));
     }

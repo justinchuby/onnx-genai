@@ -104,8 +104,8 @@ fn offloaded_native_cuda_decode_is_token_identical_and_pages() -> anyhow::Result
 
     // --- Baseline: offload OFF (resident fast path, the trusted output) --------
     unsafe {
-        std::env::remove_var(onnx_runtime_ep_cuda::WEIGHT_OFFLOAD_ENV);
-        std::env::remove_var(onnx_runtime_ep_cuda::WEIGHT_OFFLOAD_DEVICE_BYTES_ENV);
+        std::env::remove_var(onnx_runtime_ep_api::offload::WEIGHT_OFFLOAD_ENV);
+        std::env::remove_var(onnx_runtime_ep_api::offload::WEIGHT_OFFLOAD_DEVICE_BYTES_ENV);
     }
     onnx_runtime_ep_cuda::reset_global_offload_stats();
     let baseline_start = Instant::now();
@@ -135,9 +135,9 @@ fn offloaded_native_cuda_decode_is_token_identical_and_pages() -> anyhow::Result
 
     // --- Offloaded: ONNX_GENAI_WEIGHT_OFFLOAD=1 with a tiny VRAM budget --------
     unsafe {
-        std::env::set_var(onnx_runtime_ep_cuda::WEIGHT_OFFLOAD_ENV, "1");
+        std::env::set_var(onnx_runtime_ep_api::offload::WEIGHT_OFFLOAD_ENV, "1");
         std::env::set_var(
-            onnx_runtime_ep_cuda::WEIGHT_OFFLOAD_DEVICE_BYTES_ENV,
+            onnx_runtime_ep_api::offload::WEIGHT_OFFLOAD_DEVICE_BYTES_ENV,
             TINY_DEVICE_BUDGET_BYTES.to_string(),
         );
     }
@@ -147,7 +147,7 @@ fn offloaded_native_cuda_decode_is_token_identical_and_pages() -> anyhow::Result
     // next layer. The old synchronous path remains available via
     // ONNX_GENAI_WEIGHT_OFFLOAD_ASYNC_PAGEIN=0 for A/B.
     assert!(
-        onnx_runtime_ep_cuda::DeviceOffloadPolicy::from_env().async_pagein,
+        onnx_runtime_ep_api::offload::DeviceOffloadPolicy::from_env().async_pagein,
         "async page-in must be the default: otherwise dense prefetch cannot engage"
     );
     let offloaded_start = Instant::now();
@@ -156,8 +156,8 @@ fn offloaded_native_cuda_decode_is_token_identical_and_pages() -> anyhow::Result
     let offloaded_stats = onnx_runtime_ep_cuda::global_offload_stats();
 
     unsafe {
-        std::env::remove_var(onnx_runtime_ep_cuda::WEIGHT_OFFLOAD_ENV);
-        std::env::remove_var(onnx_runtime_ep_cuda::WEIGHT_OFFLOAD_DEVICE_BYTES_ENV);
+        std::env::remove_var(onnx_runtime_ep_api::offload::WEIGHT_OFFLOAD_ENV);
+        std::env::remove_var(onnx_runtime_ep_api::offload::WEIGHT_OFFLOAD_DEVICE_BYTES_ENV);
     }
 
     // --- Proof 1: paging actually happened (page-ins AND evictions) -----------
@@ -212,8 +212,8 @@ fn vram_limit_auto_enables_offload_or_fails_at_load() -> anyhow::Result<()> {
 
     unsafe {
         std::env::set_var("ONNX_GENAI_EP", "cuda");
-        std::env::remove_var(onnx_runtime_ep_cuda::WEIGHT_OFFLOAD_ENV);
-        std::env::remove_var(onnx_runtime_ep_cuda::WEIGHT_OFFLOAD_DEVICE_BYTES_ENV);
+        std::env::remove_var(onnx_runtime_ep_api::offload::WEIGHT_OFFLOAD_ENV);
+        std::env::remove_var(onnx_runtime_ep_api::offload::WEIGHT_OFFLOAD_DEVICE_BYTES_ENV);
     }
     onnx_runtime_ep_cuda::reset_global_offload_stats();
 

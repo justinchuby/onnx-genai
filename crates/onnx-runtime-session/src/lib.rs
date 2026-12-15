@@ -1377,6 +1377,84 @@ fn select_execution_provider(
     }
 }
 
+/// Dynamically discover and wrap `onnx-runtime-ep-cuda-plugin` as an
+/// [`onnx_runtime_ep_api::ExecutionProvider`] without statically linking
+/// `onnx-runtime-ep-cuda`.
+///
+/// Forwards registered wheel search roots (`set_cuda_plugin_search_paths`),
+/// the target GPU `ordinal`, an optional [`onnx_runtime_ep_api::offload::DeviceOffloadPolicy`],
+/// and an optional host [`onnx_runtime_memory_governor::MemoryGovernor`] via
+/// `nxrt_ep_query_extensions_v1` (`configure` + `create_governed_factory`).
+pub fn load_cuda_plugin_provider(
+    ordinal: u32,
+    offload_policy: Option<onnx_runtime_ep_api::offload::DeviceOffloadPolicy>,
+    governor: Option<
+        std::sync::Arc<dyn onnx_runtime_memory_governor::MemoryGovernor + Send + Sync>,
+    >,
+    cpu: std::sync::Arc<dyn onnx_runtime_ep_api::ExecutionProvider>,
+) -> Result<std::sync::Arc<dyn onnx_runtime_ep_api::ExecutionProvider>> {
+    use onnx_runtime_ep_api::abi::{
+        GovernedDeviceMemory, PluginDeviceEnumeration, PluginDeviceFactory, PluginSessionOptions,
+        cuda_plugin,
+    };
+
+    let library = cuda_plugin::discover_cuda_plugin_library()?;
+    let mut entries: Vec<(String, String)> = Vec::new();
+    let wheel_roots = cuda_plugin::cuda_plugin_search_paths();
+    if !wheel_roots.is_empty() {
+        let joined = std::env::join_paths(&wheel_roots).map_err(|error| {
+            SessionError::ExecutionProviderUnavailable(format!(
+                "cannot encode CUDA wheel search roots for plugin configuration: {error}"
+            ))
+        })?;
+        let joined = joined.into_string().map_err(|_| {
+            SessionError::ExecutionProviderUnavailable(
+                "CUDA wheel search roots must be valid UTF-8 paths".into(),
+            )
+        })?;
+        entries.push((
+            "nxrt.pre_factory.cuda.wheel_search_paths".to_owned(),
+            joined,
+        ));
+    }
+    entries.push((
+        "nxrt.pre_factory.cuda.device_ordinal".to_owned(),
+        ordinal.to_string(),
+    ));
+    let policy = offload_policy.unwrap_or_default();
+    for (key, value) in policy.to_configure_pairs() {
+        entries.push((format!("nxrt.pre_factory.{key}"), value));
+    }
+    let options = PluginSessionOptions::new(entries)?;
+    let factory = match governor {
+        Some(gov) => {
+            let governed = GovernedDeviceMemory::new(ordinal, gov).map_err(|error| {
+                SessionError::ExecutionProviderUnavailable(format!(
+                    "cannot bind governed CUDA plugin memory on device {ordinal}: {error}"
+                ))
+            })?;
+            PluginDeviceFactory::Governed(governed)
+        }
+        None => PluginDeviceFactory::Standard(PluginDeviceEnumeration::Plugin),
+    };
+    // SAFETY: `discover_cuda_plugin_library` resolved a local first-party CUDA
+    // plugin image (or explicit absolute `ONNX_GENAI_CUDA_EP_LIB` override).
+    // `staged_device` preserves CPU fallback for unclaimed operators while
+    // dispatching claimed subgraphs on CUDA.
+    let spec = unsafe {
+        onnx_runtime_ep_api::abi::NativePluginSpec::staged_device(
+            library,
+            None,
+            "cuda_ep",
+            onnx_runtime_ir::DeviceType::Cuda,
+            options,
+            factory,
+        )
+    }?;
+    let provider = PluginExecutionProvider::new(spec, cpu)?;
+    Ok(std::sync::Arc::new(provider))
+}
+
 #[cfg(feature = "cuda")]
 fn cuda_execution_provider(
     index: u32,

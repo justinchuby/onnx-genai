@@ -158,56 +158,68 @@ fn probe_host_numa_capability(
             )));
         }
 
-        let mut host_numa_vmm = 0i32;
-        let r3 = cu::cuDeviceGetAttribute(
-            &mut host_numa_vmm,
-            cu::CUdevice_attribute::CU_DEVICE_ATTRIBUTE_HOST_NUMA_VIRTUAL_MEMORY_MANAGEMENT_SUPPORTED,
-            dev,
-        );
-        if r3 != cu::CUresult::CUDA_SUCCESS || host_numa_vmm == 0 {
-            return Err(CapabilityGateFailure::Unsupported(format!(
-                "CU_DEVICE_ATTRIBUTE_HOST_NUMA_VIRTUAL_MEMORY_MANAGEMENT_SUPPORTED=0 \
-                 (result={r3:?}): this driver/device does not support VMM-mapped HOST_NUMA \
-                 physical handles"
-            )));
+        #[cfg(not(any(feature = "cuda-12090", feature = "cuda-13000")))]
+        {
+            let _ = (device_ordinal, dev, host_numa_id);
+            Err(CapabilityGateFailure::Unsupported(
+                "HOST_NUMA VMM attribute query requires CUDA 12.9+ bindings (enable cuda-12090 or cuda-13000)"
+                    .into(),
+            ))
         }
 
-        let mut prop: cu::CUmemAllocationProp = std::mem::zeroed();
-        prop.type_ = cu::CUmemAllocationType::CU_MEM_ALLOCATION_TYPE_PINNED;
-        prop.location.type_ = cu::CUmemLocationType::CU_MEM_LOCATION_TYPE_HOST_NUMA;
-        prop.location.id = host_numa_id;
+        #[cfg(any(feature = "cuda-12090", feature = "cuda-13000"))]
+        {
+            let mut host_numa_vmm = 0i32;
+            let r3 = cu::cuDeviceGetAttribute(
+                &mut host_numa_vmm,
+                cu::CUdevice_attribute::CU_DEVICE_ATTRIBUTE_HOST_NUMA_VIRTUAL_MEMORY_MANAGEMENT_SUPPORTED,
+                dev,
+            );
+            if r3 != cu::CUresult::CUDA_SUCCESS || host_numa_vmm == 0 {
+                return Err(CapabilityGateFailure::Unsupported(format!(
+                    "CU_DEVICE_ATTRIBUTE_HOST_NUMA_VIRTUAL_MEMORY_MANAGEMENT_SUPPORTED=0 \
+                     (result={r3:?}): this driver/device does not support VMM-mapped HOST_NUMA \
+                     physical handles"
+                )));
+            }
 
-        let mut granularity = 0usize;
-        let rg = cu::cuMemGetAllocationGranularity(
-            &mut granularity,
-            &prop,
-            cu::CUmemAllocationGranularity_flags::CU_MEM_ALLOC_GRANULARITY_RECOMMENDED,
-        );
-        if rg != cu::CUresult::CUDA_SUCCESS || granularity == 0 {
-            return Err(CapabilityGateFailure::Unsupported(format!(
-                "cuMemGetAllocationGranularity(HOST_NUMA) failed or returned 0 \
-                 (result={rg:?}, value={granularity})"
-            )));
+            let mut prop: cu::CUmemAllocationProp = std::mem::zeroed();
+            prop.type_ = cu::CUmemAllocationType::CU_MEM_ALLOCATION_TYPE_PINNED;
+            prop.location.type_ = cu::CUmemLocationType::CU_MEM_LOCATION_TYPE_HOST_NUMA;
+            prop.location.id = host_numa_id;
+
+            let mut granularity = 0usize;
+            let rg = cu::cuMemGetAllocationGranularity(
+                &mut granularity,
+                &prop,
+                cu::CUmemAllocationGranularity_flags::CU_MEM_ALLOC_GRANULARITY_RECOMMENDED,
+            );
+            if rg != cu::CUresult::CUDA_SUCCESS || granularity == 0 {
+                return Err(CapabilityGateFailure::Unsupported(format!(
+                    "cuMemGetAllocationGranularity(HOST_NUMA) failed or returned 0 \
+                     (result={rg:?}, value={granularity})"
+                )));
+            }
+
+            // Confirm with a real allocation: advertised support that fails here
+            // means the platform is not actually capable.
+            let mut handle: cu::CUmemGenericAllocationHandle = 0;
+            let rc = cu::cuMemCreate(&mut handle, granularity, &prop, 0);
+            if rc != cu::CUresult::CUDA_SUCCESS {
+                return Err(CapabilityGateFailure::Unsupported(format!(
+                    "cuMemCreate(HOST_NUMA, node={host_numa_id}) failed despite advertised support: \
+                     {rc:?}"
+                )));
+            }
+            cu::cuMemRelease(handle);
+
+            Ok(HostNumaCapability {
+                device_ordinal,
+                vmm_supported: true,
+                host_numa_id,
+                host_numa_vmm_supported: true,
+                granularity,
+            })
         }
-
-        // Confirm with a real allocation: advertised support that fails here
-        // means the platform is not actually capable.
-        let mut handle: cu::CUmemGenericAllocationHandle = 0;
-        let rc = cu::cuMemCreate(&mut handle, granularity, &prop, 0);
-        if rc != cu::CUresult::CUDA_SUCCESS {
-            return Err(CapabilityGateFailure::Unsupported(format!(
-                "cuMemCreate(HOST_NUMA, node={host_numa_id}) failed despite advertised support: \
-                 {rc:?}"
-            )));
-        }
-        cu::cuMemRelease(handle);
-
-        Ok(HostNumaCapability {
-            device_ordinal,
-            vmm_supported: true,
-            host_numa_id,
-            host_numa_vmm_supported: true,
-            granularity,
-        })
     }
 }

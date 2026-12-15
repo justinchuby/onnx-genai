@@ -27,11 +27,9 @@ onnx-runtime-ir = { workspace = true }
 onnx-runtime-dlpack = { workspace = true }
 onnx-runtime-eager = { workspace = true, optional = true }
 onnx-genai-engine = { workspace = true, optional = true }
-# Optional CUDA execution provider, gated behind the `cuda` feature so the
-# default build stays offline / pure-Rust (CPU only).
-onnx-runtime-ep-cuda = { workspace = true, optional = true }
 # GPU tracing is part of CUDA wheels only. CUPTI remains runtime-loaded, so this
-# dependency does not add a link-time CUDA toolkit requirement.
+# dependency does not add a link-time CUDA toolkit requirement. CUDA execution
+# itself is dynamically loaded from `onnx-runtime-ep-cuda-plugin`.
 onnx-runtime-tracer = { workspace = true, optional = true }
 
 [dependencies.pyo3]
@@ -48,10 +46,9 @@ genai = ["dep:onnx-genai-engine"]
 # Retain explicit ORT CUDA reference execution without changing Native defaults.
 ort-cuda = ["genai", "onnx-genai-engine/ort-cuda"]
 cuda = [
-    "dep:onnx-runtime-ep-cuda",
     "dep:onnx-runtime-tracer",
     "onnx-runtime-tracer/cupti",
-    "onnx-genai-engine?/native-cuda",
+    "onnx-genai-engine?/ort-cuda",
 ]
 
 [lints]
