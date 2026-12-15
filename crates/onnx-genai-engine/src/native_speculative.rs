@@ -10,6 +10,7 @@
 //! Requests with speculation disabled keep the ordinary Native decode loop.
 
 pub(crate) mod dflash2;
+pub(crate) mod dynamic_k;
 pub(crate) mod eagle3;
 pub(crate) mod qwen4_mtp;
 mod scoped_mtp;
@@ -127,6 +128,8 @@ pub(crate) struct NativeSpeculativeExecution {
     proposer: NativeProposer,
     /// Maximum draft width proposed per verify pass.
     draft_width: usize,
+    /// Adaptive dynamic-`k` controller adjusting proposal width per step.
+    dynamic_k: dynamic_k::DynamicDraftWidth,
     /// Cumulative per-phase timings, accumulated across blocks and reported
     /// once when `ONNX_GENAI_PROFILE_SPEC_PHASES` is set. They live on the
     /// driver rather than on one block because the figure a reader wants is
@@ -140,13 +143,12 @@ pub(crate) struct NativeSpeculativeExecution {
 }
 
 impl NativeSpeculativeExecution {
-    pub(crate) fn qwen4_mtp(
-        runner: std::sync::Arc<std::sync::Mutex<qwen4_mtp::Qwen4MtpRunner>>,
-        draft_width: usize,
-    ) -> Self {
+    fn from_proposer(proposer: NativeProposer, draft_width: usize, allow_cooldown: bool) -> Self {
+        let draft_width = draft_width.max(1);
         Self {
-            proposer: NativeProposer::Qwen4Mtp(runner),
-            draft_width: draft_width.max(1),
+            proposer,
+            draft_width,
+            dynamic_k: dynamic_k::DynamicDraftWidth::new(draft_width, allow_cooldown),
             t_base: 0.0,
             n_base: 0,
             t_propose: 0.0,
@@ -156,20 +158,18 @@ impl NativeSpeculativeExecution {
         }
     }
 
+    pub(crate) fn qwen4_mtp(
+        runner: std::sync::Arc<std::sync::Mutex<qwen4_mtp::Qwen4MtpRunner>>,
+        draft_width: usize,
+    ) -> Self {
+        Self::from_proposer(NativeProposer::Qwen4Mtp(runner), draft_width, true)
+    }
+
     pub(crate) fn dflash2(
         runner: std::sync::Arc<std::sync::Mutex<dflash2::DFlash2Runner>>,
         draft_width: usize,
     ) -> Self {
-        Self {
-            proposer: NativeProposer::DFlash2(runner),
-            draft_width: draft_width.max(1),
-            t_base: 0.0,
-            n_base: 0,
-            t_propose: 0.0,
-            t_verify: 0.0,
-            n_verify: 0,
-            t_commit: 0.0,
-        }
+        Self::from_proposer(NativeProposer::DFlash2(runner), draft_width, true)
     }
 
     pub(crate) fn dmtp(
@@ -177,63 +177,27 @@ impl NativeSpeculativeExecution {
         dflash2: std::sync::Arc<std::sync::Mutex<dflash2::DFlash2Runner>>,
         draft_width: usize,
     ) -> Self {
-        Self {
-            proposer: NativeProposer::Dmtp { mtp, dflash2 },
-            draft_width: draft_width.max(1),
-            t_base: 0.0,
-            n_base: 0,
-            t_propose: 0.0,
-            t_verify: 0.0,
-            n_verify: 0,
-            t_commit: 0.0,
-        }
+        Self::from_proposer(NativeProposer::Dmtp { mtp, dflash2 }, draft_width, true)
     }
 
     pub(crate) fn gguf_eagle3(
         runner: std::sync::Arc<std::sync::Mutex<eagle3::GgufEagle3Runner>>,
         draft_width: usize,
     ) -> Self {
-        Self {
-            proposer: NativeProposer::GgufEagle3(runner),
-            draft_width: draft_width.max(1),
-            t_base: 0.0,
-            n_base: 0,
-            t_propose: 0.0,
-            t_verify: 0.0,
-            n_verify: 0,
-            t_commit: 0.0,
-        }
+        Self::from_proposer(NativeProposer::GgufEagle3(runner), draft_width, false)
     }
 
     pub(crate) fn eagle(
         model: std::rc::Rc<crate::engine::native_eagle::NativeEagleExecutor>,
         draft_width: usize,
     ) -> Self {
-        Self {
-            proposer: NativeProposer::Eagle(model),
-            draft_width: draft_width.max(1),
-            t_base: 0.0,
-            t_propose: 0.0,
-            t_verify: 0.0,
-            t_commit: 0.0,
-            n_base: 0,
-            n_verify: 0,
-        }
+        Self::from_proposer(NativeProposer::Eagle(model), draft_width, false)
     }
     pub(crate) fn draft(
         model: std::sync::Arc<crate::engine::native_proposer::NativeDraftExecutor>,
         draft_width: usize,
     ) -> Self {
-        Self {
-            proposer: NativeProposer::Draft(model),
-            draft_width: draft_width.max(1),
-            t_base: 0.0,
-            t_propose: 0.0,
-            t_verify: 0.0,
-            t_commit: 0.0,
-            n_base: 0,
-            n_verify: 0,
-        }
+        Self::from_proposer(NativeProposer::Draft(model), draft_width, false)
     }
     pub(crate) fn mtp(
         proposer: NativeScopedMtpProposer,
@@ -245,50 +209,33 @@ impl NativeSpeculativeExecution {
             hidden_size > 0,
             "Native MTP proposer requires a positive declared target hidden width; correct the MTP metadata"
         );
-        Ok(Self {
-            proposer: NativeProposer::Mtp {
+        Ok(Self::from_proposer(
+            NativeProposer::Mtp {
                 proposer,
                 target,
                 hidden_size,
             },
-            draft_width: draft_width.max(1),
-            t_base: 0.0,
-            t_propose: 0.0,
-            t_verify: 0.0,
-            t_commit: 0.0,
-            n_base: 0,
-            n_verify: 0,
-        })
+            draft_width,
+            false,
+        ))
     }
     pub(crate) fn prompt_lookup(
         ngram: usize,
         max_tokens: usize,
         draft_width: usize,
     ) -> anyhow::Result<Self> {
-        Ok(Self {
-            proposer: NativeProposer::PromptLookup(NgramProposer::new(ngram, max_tokens)?),
+        Ok(Self::from_proposer(
+            NativeProposer::PromptLookup(NgramProposer::new(ngram, max_tokens)?),
             draft_width,
-            t_base: 0.0,
-            t_propose: 0.0,
-            t_verify: 0.0,
-            t_commit: 0.0,
-            n_base: 0,
-            n_verify: 0,
-        })
+            true,
+        ))
     }
     pub(crate) fn ngram_simple(config: crate::config::NgramSimpleConfig, width: usize) -> Self {
-        Self {
-            proposer: NativeProposer::NgramSimple(crate::speculative::NgramSimpleProposer::new(
-                config,
-            )),
-            draft_width: width.min(config.size_m() + 1).max(1),
-            t_base: 0.0,
-            t_propose: 0.0,
-            t_verify: 0.0,
-            t_commit: 0.0,
-            n_base: 0,
-            n_verify: 0,
-        }
+        Self::from_proposer(
+            NativeProposer::NgramSimple(crate::speculative::NgramSimpleProposer::new(config)),
+            width.min(config.size_m() + 1).max(1),
+            true,
+        )
     }
     pub(crate) fn ngram_map(
         config: crate::NgramMapConfig,
@@ -298,8 +245,8 @@ impl NativeSpeculativeExecution {
         history: crate::TokenIds,
         prior: Option<&crate::speculative::ngram_checkpoint::NgramCheckpoint>,
     ) -> anyhow::Result<Self> {
-        Ok(Self {
-            proposer: NativeProposer::NgramMap(
+        Ok(Self::from_proposer(
+            NativeProposer::NgramMap(
                 crate::speculative::ngram_map::proposer::NativeMapProposer::new(
                     config,
                     scope,
@@ -308,14 +255,9 @@ impl NativeSpeculativeExecution {
                     prior.and_then(crate::speculative::ngram_checkpoint::NgramCheckpoint::as_map),
                 )?,
             ),
-            draft_width: width.min(config.draft_width().get() + 1).max(1),
-            t_base: 0.0,
-            t_propose: 0.0,
-            t_verify: 0.0,
-            t_commit: 0.0,
-            n_base: 0,
-            n_verify: 0,
-        })
+            width.min(config.draft_width().get() + 1).max(1),
+            false,
+        ))
     }
 
     pub(crate) fn ngram_mod(
@@ -325,8 +267,8 @@ impl NativeSpeculativeExecution {
         history: crate::TokenIds,
         prior: Option<&crate::speculative::ngram_checkpoint::NgramCheckpoint>,
     ) -> anyhow::Result<Self> {
-        Ok(Self {
-            proposer: NativeProposer::NgramMod(
+        Ok(Self::from_proposer(
+            NativeProposer::NgramMod(
                 crate::speculative::ngram_mod::proposer::NativeModProposer::new(
                     config,
                     scope,
@@ -334,14 +276,9 @@ impl NativeSpeculativeExecution {
                     prior.and_then(crate::speculative::ngram_checkpoint::NgramCheckpoint::as_mod),
                 )?,
             ),
-            draft_width: width.min(config.maximum_draft().get() + 1).max(1),
-            t_base: 0.0,
-            t_propose: 0.0,
-            t_verify: 0.0,
-            t_commit: 0.0,
-            n_base: 0,
-            n_verify: 0,
-        })
+            width.min(config.maximum_draft().get() + 1).max(1),
+            false,
+        ))
     }
 
     pub(crate) fn seal_ngram(
@@ -690,16 +627,11 @@ impl<'a> NativeSpeculativeDriver<'a> {
     ) -> anyhow::Result<Self> {
         Ok(Self {
             session,
-            execution: NativeSpeculativeExecution {
-                proposer: NativeProposer::PromptLookup(NgramProposer::new(ngram, max_tokens)?),
-                draft_width: draft_width.max(1),
-                t_base: 0.0,
-                t_propose: 0.0,
-                t_verify: 0.0,
-                t_commit: 0.0,
-                n_base: 0,
-                n_verify: 0,
-            },
+            execution: NativeSpeculativeExecution::prompt_lookup(
+                ngram,
+                max_tokens,
+                draft_width.max(1),
+            )?,
         })
     }
 
@@ -1103,6 +1035,20 @@ impl<'a> NativeSpeculativeDriver<'a> {
         if !matches!(&self.execution.proposer, NativeProposer::PromptLookup(_)) {
             return Ok(sample_greedy(logits));
         }
+        self.select_target_token_with_host_chain(logits, state, prompt_tokens, options, chain)
+    }
+
+    /// Run the complete host `ProcessorChain` and canonical sampler on `logits`
+    /// (used by canonical `PromptLookup` and when a live dynamic-passthrough
+    /// control such as "End thinking" arms mid-generation).
+    fn select_target_token_with_host_chain(
+        &self,
+        logits: &mut crate::logits_batch::LogitsRow,
+        state: &mut DecodeLoopState,
+        prompt_tokens: &[TokenId],
+        options: &GenerateOptions,
+        chain: &ProcessorChain,
+    ) -> anyhow::Result<TokenId> {
         let context = if chain.is_empty() {
             crate::ProcessorContext::default()
         } else {
@@ -1556,7 +1502,15 @@ impl<'a> NativeSpeculativeDriver<'a> {
                 }
                 _ => {}
             }
-            let token = if options.selects_greedily() {
+            let token = if !chain.all_dynamic_passthrough_idle() {
+                self.select_target_token_with_host_chain(
+                    &mut base_logits,
+                    state,
+                    prompt_tokens,
+                    options,
+                    chain,
+                )?
+            } else if options.selects_greedily() {
                 sample_greedy(&base_logits)
             } else {
                 let params = onnx_genai_ort::DeviceSampleParams {
@@ -2117,10 +2071,9 @@ impl<'a> NativeSpeculativeDriver<'a> {
         chain: &ProcessorChain,
     ) -> anyhow::Result<bool> {
         let sampling_ok = if options.selects_greedily() {
-            chain.supports_raw_greedy_speculation()
+            chain.supports_raw_greedy_speculation_static()
         } else {
-            crate::processors::device_sampling_plan(chain, options, false, false, true)
-                == crate::processors::DeviceSamplingPlan::Sampled
+            options.temperature > 0.0 && chain.has_static_device_transforms()
         };
         Ok(self.session.has_verify_trajectories()
             && self.session.batch_verification_is_admitted()?
@@ -2173,12 +2126,21 @@ impl<'a> NativeSpeculativeDriver<'a> {
             .unwrap_or(remaining_tokens);
         let max_verify_draft =
             (onnx_genai_mobius::gguf::MAX_VERIFY_TRAJECTORY_STEPS as usize).saturating_sub(1);
-        let max_draft = self
+        let hard_cap = self
             .execution
             .draft_width
             .min(remaining_tokens.saturating_sub(1))
             .min(remaining_context.saturating_sub(1))
             .min(max_verify_draft);
+        // If a live dynamic-passthrough control (e.g. "End thinking") fired
+        // mid-generation, force a single host-processed step instead of
+        // drafting past the closing boundary.
+        let live_control_active = !chain.all_dynamic_passthrough_idle();
+        let max_draft = if live_control_active {
+            0
+        } else {
+            self.execution.dynamic_k.next_k(hard_cap)
+        };
 
         let context_tokens = crate::TokenIds::copy_from_slices(
             chain.allocation_scope().clone(),
@@ -2270,7 +2232,9 @@ impl<'a> NativeSpeculativeDriver<'a> {
         pending.clear();
 
         if draft_tokens.is_empty() {
-            // No draft proposed: run a single plain S=1 forward on `anchor`.
+            // No draft proposed (e.g. dynamic-k cooldown, N-gram miss, live
+            // reasoning control, or final token): run a single plain S=1 step
+            // on `anchor` and keep stateful sidecars synchronized.
             let _spec_phase = crate::execution_metrics::phase(
                 crate::execution_metrics::ExecutionClass::Speculative,
             );
@@ -2278,7 +2242,20 @@ impl<'a> NativeSpeculativeDriver<'a> {
                 .clock
                 .begin_forward(prompt_len, state.prefix_cache_hit_len);
             let t0 = phase_profile.then(std::time::Instant::now);
-            let token = if options.selects_greedily() {
+            let token = if live_control_active {
+                let mut row = self
+                    .session
+                    .decode_next_logits(&[anchor], base)?
+                    .pop()
+                    .context("native single-forward live-control fallback produced no logits")?;
+                self.select_target_token_with_host_chain(
+                    &mut row,
+                    state,
+                    prompt_tokens,
+                    options,
+                    chain,
+                )?
+            } else if options.selects_greedily() {
                 crate::decode::DecodeBackend::decode_argmax(self.session, &[anchor], base)?
                     .context("native single-forward fallback produced no argmax token")?
             } else {
@@ -2299,6 +2276,42 @@ impl<'a> NativeSpeculativeDriver<'a> {
                 self.execution.n_base += 1;
             }
             state.clock.finish_forward();
+            match &self.execution.proposer {
+                NativeProposer::Qwen4Mtp(runner) => {
+                    if let Some(h_row) = self.session.last_mtp_hidden() {
+                        runner
+                            .lock()
+                            .map_err(|_| anyhow::anyhow!("Qwen4 MTP runner lock poisoned"))?
+                            .observe_plain_step(anchor, h_row)?;
+                    }
+                }
+                NativeProposer::DFlash2(runner) => {
+                    if let Some((t_rows, t_data)) = self.session.last_tap_features()
+                        && t_rows == 1
+                    {
+                        runner
+                            .lock()
+                            .map_err(|_| anyhow::anyhow!("DFlash2 runner lock poisoned"))?
+                            .inject(t_data, base, 1)?;
+                    }
+                }
+                NativeProposer::Dmtp { mtp, dflash2 } => {
+                    if let Some(h_row) = self.session.last_mtp_hidden() {
+                        mtp.lock()
+                            .map_err(|_| anyhow::anyhow!("Qwen4 MTP runner lock poisoned"))?
+                            .observe_plain_step(anchor, h_row)?;
+                    }
+                    if let Some((t_rows, t_data)) = self.session.last_tap_features()
+                        && t_rows == 1
+                    {
+                        dflash2
+                            .lock()
+                            .map_err(|_| anyhow::anyhow!("DFlash2 runner lock poisoned"))?
+                            .inject(t_data, base, 1)?;
+                    }
+                }
+                _ => {}
+            }
             if let Some(control) = control {
                 state.clock.pause_work();
                 control.check(crate::GenerationBoundary::AfterDecoderForward)?;
@@ -2373,7 +2386,20 @@ impl<'a> NativeSpeculativeDriver<'a> {
             state.clock.resume_work();
         }
 
-        let (accepted, bonus) = if options.selects_greedily() {
+        // Recheck live dynamic-passthrough control (e.g. "End thinking") after
+        // the GPU verify forward completes: if armed mid-forward, reject draft
+        // proposals and select from row 0 through the full host ProcessorChain.
+        let (accepted, bonus) = if !chain.all_dynamic_passthrough_idle() {
+            let mut row0 = crate::logits_batch::LogitsRow::from_host_row(rows[0].to_vec());
+            let bonus = self.select_target_token_with_host_chain(
+                &mut row0,
+                state,
+                prompt_tokens,
+                options,
+                chain,
+            )?;
+            (0usize, bonus)
+        } else if options.selects_greedily() {
             let mut accepted = 0usize;
             while accepted < k && sample_greedy(&rows[accepted]) == draft_tokens[accepted] {
                 accepted += 1;
@@ -2422,6 +2448,7 @@ impl<'a> NativeSpeculativeDriver<'a> {
             (accepted, bonus)
         };
 
+        self.execution.dynamic_k.observe(k, accepted);
         stats.accepted_tokens += accepted;
         crate::execution_metrics::speculative_accepted(accepted);
         state.clock.record_speculative(*stats);

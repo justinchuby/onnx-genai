@@ -1757,6 +1757,7 @@ impl NativeDecodeSession {
             position_dtype,
             decode_inline: DecodeInlineState::Untried,
             prefill_chunk_size: None,
+            interactive_prefill_chunk_cap: None,
             prefill_query_padding: true,
             #[cfg(test)]
             fail_next_reset: false,

@@ -310,6 +310,28 @@ impl Qwen4MtpRunner {
         Ok(())
     }
 
+    /// Defer a plain `S=1` step's `(anchor, pending_h)` into the MTP KV
+    /// catch-up buffer without running a Metal forward (used during dynamic-`k`
+    /// cooldowns so MTP's KV stays synchronized when probing resumes).
+    pub(crate) fn observe_plain_step(
+        &mut self,
+        anchor: TokenId,
+        trunk_hidden_row: &[f32],
+    ) -> anyhow::Result<()> {
+        let w = self.hidden_width;
+        if trunk_hidden_row.len() != w {
+            bail!(
+                "Qwen4 MTP observe_plain_step hidden width {} != expected {w}",
+                trunk_hidden_row.len()
+            );
+        }
+        self.pending_refresh_tokens.push(anchor);
+        self.pending_refresh_hidden
+            .extend_from_slice(&self.pending_h);
+        self.pending_h.copy_from_slice(trunk_hidden_row);
+        Ok(())
+    }
+
     /// Propose `k` speculative tokens starting from `(anchor, pending_h)` at
     /// `base_pos`. Returns `(draft_tokens, first_step_mtp_hidden)` where
     /// `first_step_mtp_hidden` is the post-block 4-stream residual after step 0
