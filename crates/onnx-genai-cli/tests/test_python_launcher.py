@@ -83,13 +83,16 @@ class LauncherTests(unittest.TestCase):
         library.touch()
         with patch.object(sys, "platform", "darwin"):
             launcher._configure_optional_libraries()
-            self.assertEqual(os.environ["ONNX_GENAI_MLX_EP_LIBRARY"], str(library))
+            self.assertEqual(os.environ["ONNX_GENAI_METAL_EP_LIB"], str(library))
+            with patch.dict(os.environ, {"ONNX_GENAI_METAL_EP_LIB": ""}):
+                launcher._configure_optional_libraries()
+                self.assertEqual(os.environ["ONNX_GENAI_METAL_EP_LIB"], str(library))
             with patch.dict(
-                os.environ, {"ONNX_GENAI_MLX_EP_LIBRARY": "/explicit/plugin"}
+                os.environ, {"ONNX_GENAI_METAL_EP_LIB": "/explicit/plugin"}
             ):
                 launcher._configure_optional_libraries()
                 self.assertEqual(
-                    os.environ["ONNX_GENAI_MLX_EP_LIBRARY"], "/explicit/plugin"
+                    os.environ["ONNX_GENAI_METAL_EP_LIB"], "/explicit/plugin"
                 )
         self.assertNotIn("onnxruntime_ep_mlx", sys.modules)
 

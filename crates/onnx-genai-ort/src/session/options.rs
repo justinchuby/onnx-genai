@@ -179,9 +179,9 @@ impl Default for SessionOptions {
 /// `ONNX_GENAI_EP`.
 ///
 /// On macOS, when the MLX/Metal execution-provider plugin library is available
-/// (its path is exposed through `ONNX_GENAI_METAL_EP_LIB` /
-/// `ONNX_GENAI_MLX_EP_LIBRARY`, which the Python packages set automatically),
-/// prefer it over plain CPU for speed on Apple Silicon. If the plugin fails to
+/// (its path is exposed through `ONNX_GENAI_METAL_EP_LIB`, which the Python
+/// launcher sets automatically), prefer it over plain CPU for speed on Apple
+/// Silicon. If the plugin fails to
 /// load, session creation fails unless `ONNX_GENAI_EP_FALLBACK=1` or
 /// [`SessionOptions::with_cpu_fallback`] explicitly permits a visible CPU
 /// retry. On every other platform, or when no MLX library is configured, this

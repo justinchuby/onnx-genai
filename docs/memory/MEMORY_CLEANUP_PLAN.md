@@ -67,7 +67,7 @@ Initial validation on macOS arm64, without CUDA hardware:
 | `cargo fmt --all -- --check` and `git diff --check` | Passed |
 | Four extracted configuration tests, compiled from the production source as below | Passed; test listing confirmed all four names, execution reported four passed |
 | `cargo check --offline --workspace --all-targets` | Blocked before completion by the existing ORT 1.29.0 dependency download; network-enabled retry returned HTTP 404 for the macOS arm64 archive |
-| Full CUDA EP test enumeration and all-target/gpu-tests compilation | Also blocked by the transitive `onnx-genai-ort-sys` dependency; not claimed as passed |
+| Full CUDA EP test enumeration and all-target/gpu-tests compilation | Also blocked by the transitive ORT bindings crate (now `onnx-runtime-ort-sys`); not claimed as passed |
 
 The configuration module uses only `std`, so its actual source and existing tests
 can be checked independently of the EP's ORT dependency. From the repository root:

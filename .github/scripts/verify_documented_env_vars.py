@@ -95,6 +95,8 @@ KNOWN_UNIMPLEMENTED: dict[str, str] = {
     "A/B knob (#3442); retained only in dated 2026-08 benchmark reports",
     "ONNX_GENAI_HOST_COPY_PARALLEL_MIN_BYTES": "removed host-copy parallel threshold "
     "A/B knob (#3443); retained only in dated 2026-08-15-cpu-ep-vs-ort-attention-moe.md",
+    "ONNX_GENAI_DEVICE_KV": "removed legacy alias for ONNX_GENAI_WEBGPU_DEVICE_KV; "
+    "retained only in dated 2026-07 benchmark logs and runbook history",
 }
 
 # Uppercase only: the lowercase `onnx_genai_*` names in the docs are Prometheus
