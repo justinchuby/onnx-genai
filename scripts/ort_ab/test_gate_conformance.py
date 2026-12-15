@@ -2407,7 +2407,7 @@ class SessionRustBenches(unittest.TestCase):
     def test_session_benches_have_exact_locked_invocations(self):
         root = EP_BENCHES.parent.parent / "onnx-runtime-session"
         found = rust_benches(root / "Cargo.toml")
-        self.assertEqual(found, frozenset({"workspace_loan"}))
+        self.assertEqual(found, frozenset({"workspace_loan", "expert_cost_calibration"}))
         commands = locked_rust_bench_commands(
             (root / "benches" / "README.md").read_text(encoding="utf-8"),
             package_name="onnx-runtime-session",

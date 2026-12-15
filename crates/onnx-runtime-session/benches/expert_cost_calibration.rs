@@ -301,7 +301,7 @@ fn data(c: &Config) -> Result<Data> {
                     }
                 })
                 .collect::<Vec<_>>();
-            Tensor::from_raw(v.dtype, shape, &values)?
+            Tensor::from_raw(v.dtype(), shape, &values)?
         };
         inputs.push((name, tensor));
     }
@@ -342,7 +342,7 @@ fn files(data: &Data, c: &Config, owner: usize) -> Result<Files> {
         data.graph.clone()
     };
     let ids = graph
-        .inputs
+        .inputs()
         .iter()
         .copied()
         .filter(|id| {
@@ -874,8 +874,9 @@ fn session(c: &Config, files: &Files) -> Result<SessionCase> {
     // Explicit per-Session tracing-off contract for every timed owner.
     // The separate qualification Session replaces this with local Full.
     session.set_trace_context(TraceContext::noop());
-    if !session.graph().nodes.values().any(|n| {
-        n.domain == onnx_runtime_ir::RUNTIME_DOMAIN && n.op_type == onnx_runtime_ir::routed_moe::OP
+    if !session.graph().nodes().values().any(|n| {
+        n.domain() == onnx_runtime_ir::RUNTIME_DOMAIN
+            && n.op_type == onnx_runtime_ir::routed_moe::OP
     }) {
         return Err(reject(
             "loaded Session has no routed expert node; requested calibration path was not retained",
