@@ -99,12 +99,12 @@ pub(super) fn run(selected: usize, samples: usize, smoke: bool, source: Source) 
         load_model_with_weights(&path, &onnx_runtime_loader::OnnxLoadLimits::default()).unwrap();
     assert!(
         graph
-            .initializers
+            .initializers()
             .values()
             .all(|weight| matches!(weight, WeightRef::External { .. }))
     );
     let source_per_expert = graph
-        .initializers
+        .initializers()
         .values()
         .map(|weight| store.bytes(weight).unwrap().len())
         .sum::<usize>()
@@ -137,7 +137,7 @@ pub(super) fn run(selected: usize, samples: usize, smoke: bool, source: Source) 
     // For inline timing this uses the same storage path, not an independent
     // arithmetic implementation; cross-build output bits must also agree.
     let mut resident = graph.clone();
-    for weight in resident.initializers.values_mut() {
+    for (_, weight) in resident.initializers_mut() {
         *weight = WeightRef::Inline(
             TensorData::from_raw(
                 weight.dtype(),
@@ -168,7 +168,7 @@ pub(super) fn run(selected: usize, samples: usize, smoke: bool, source: Source) 
         Source::Inline => (resident, Arc::new(WeightStore::new())),
     };
     assert!(
-        graph.initializers.values().all(|weight| match source {
+        graph.initializers().values().all(|weight| match source {
             Source::Mmap => matches!(weight, WeightRef::External { .. }),
             Source::Inline => matches!(weight, WeightRef::Inline(_)),
         }),

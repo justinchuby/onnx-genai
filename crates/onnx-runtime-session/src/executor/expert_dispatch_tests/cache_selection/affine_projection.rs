@@ -232,7 +232,7 @@ fn affine_hybrid_cache_target_failure_publishes_no_result_and_healthy_retry_reus
 fn affine_hybrid_cache_empty_execution_validates_current_scales_then_recovers() {
     for (rows, lanes) in [(0, 2), (2, 0), (1, 2)] {
         let mut source = fixture(rows, lanes, true);
-        source.graph.initializers.remove(&source.scale_id);
+        source.graph.remove_initializer(source.scale_id);
         source.graph.add_input(source.scale_id);
         let (mut session, observation) =
             configured(source.graph.clone(), 2 * source.expert_bytes(), 0., 3);

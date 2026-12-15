@@ -617,7 +617,7 @@ impl Executor {
         for (vid, shape) in warm {
             if resolved.contains_key(&vid)
                 || external_values.contains(&vid)
-                || self.graph.initializers.contains_key(&vid)
+                || self.graph.initializers().contains_key(&vid)
                 || self.is_container_value(vid)
             {
                 continue;
@@ -770,7 +770,7 @@ impl Executor {
     ) -> std::result::Result<CaptureSchedule, CaptureDeclineReport> {
         if self
             .graph
-            .outputs
+            .outputs()
             .iter()
             .any(|output| !external.outputs.contains_key(output))
         {

@@ -644,10 +644,10 @@ impl OutboundGraphReader {
         if graph.nodes.is_empty() || !graph.subgraphs.is_empty() {
             return None;
         }
-        if !graph.outputs.iter().all(|id| {
+        if !graph.outputs().iter().all(|id| {
             graph
                 .value(*id)
-                .producer
+                .producer()
                 .is_some_and(|id| graph.nodes.get(id).is_some())
         }) {
             return None;
@@ -665,9 +665,9 @@ impl OutboundGraphReader {
                 if seen.insert(id) {
                     constants.push(id);
                 }
-            } else if !graph.inputs.contains(&id)
+            } else if !graph.inputs().contains(&id)
                 && !value
-                    .producer
+                    .producer()
                     .is_some_and(|id| graph.nodes.get(id).is_some())
             {
                 return None;
@@ -711,7 +711,7 @@ impl OutboundGraphReader {
     }
 
     fn ownable_initializer(&self, id: ValueId) -> Option<()> {
-        if self.graph.inputs.contains(&id) || !self.graph.initializers.contains_key(&id) {
+        if self.graph.inputs().contains(&id) || !self.graph.initializers().contains_key(&id) {
             return None;
         }
         let value = self.graph.value(id);
@@ -2661,7 +2661,7 @@ mod tests {
             body.required_outer_names().is_empty(),
             "body-local weights must not masquerade as ancestor captures"
         );
-        let weight = &body.initializers[&bank];
+        let weight = &body.initializers()[&bank];
         let WeightRef::External {
             path: imported,
             offset,
@@ -2744,12 +2744,12 @@ mod tests {
                 absent_output_dtypes: HashMap::new(),
             };
             let body = reader.into_owned_body();
-            assert_eq!(body.inputs, [scale]);
+            assert_eq!(body.inputs(), [scale]);
             assert_eq!(body.value(scale).name.as_deref(), Some("scale"));
             assert!(!body.is_constant_initializer(scale));
             let alias = body.node(node).inputs[0].unwrap();
             assert_ne!(alias, scale);
-            let WeightRef::Inline(tensor) = &body.initializers[&alias] else {
+            let WeightRef::Inline(tensor) = &body.initializers()[&alias] else {
                 panic!("owned fact");
             };
             assert_eq!(tensor.data.as_slice(), expected.to_le_bytes());
@@ -2766,8 +2766,8 @@ mod tests {
             [None, Some(Format::Q4_0)],
         )
         .graph;
-        let inputs = graph.inputs.clone();
-        let outputs = graph.outputs.clone();
+        let inputs = graph.inputs().to_vec();
+        let outputs = graph.outputs().to_vec();
         let mut metadata = HashMap::new();
         for id in graph.nodes.keys().collect::<Vec<_>>() {
             let node = graph.node(id);
@@ -2801,16 +2801,16 @@ mod tests {
             absent_output_dtypes: HashMap::new(),
         };
         assert_eq!(
-            reader.to_ir_graph().inputs,
+            reader.to_ir_graph().inputs(),
             inputs,
             "the callback boundary IDs remain unchanged"
         );
         let body = reader.into_owned_body();
-        assert_eq!(body.inputs, inputs);
-        assert_eq!(body.outputs, outputs);
+        assert_eq!(body.inputs(), inputs);
+        assert_eq!(body.outputs(), outputs);
         body.validate().unwrap();
-        assert!(!body.initializers.is_empty());
-        for weight in body.initializers.values() {
+        assert!(!body.initializers().is_empty());
+        for weight in body.initializers().values() {
             let WeightRef::Inline(tensor) = weight else {
                 panic!("owned metadata must be inline");
             };

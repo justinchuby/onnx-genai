@@ -155,9 +155,9 @@ fn recognize(
     let block_first = mul.inputs[0] == Some(block_u);
     let mut inputs = vec![Some(original), Some(block), Some(gates)];
     let mut source_nodes = matched.nodes().to_vec();
-    if !graph.outputs.contains(&block)
+    if !graph.outputs().contains(&block)
         && graph.uses(block).as_slice() == [(block_node.id, 0)]
-        && let Some(combine) = graph.value(block).producer.map(|id| graph.node(id))
+        && let Some(combine) = graph.value(block).producer().map(|id| graph.node(id))
         && !claimed.contains(&combine.id)
         && standard(graph, combine, "Add", 7)
         && let [Some(lhs), Some(rhs)] = combine.inputs.as_slice()
@@ -695,10 +695,10 @@ pub(super) fn projection_tail(
     else {
         return None;
     };
-    if graph.outputs.contains(projected) || graph.uses(*projected) != [(consumer, 0)] {
+    if graph.outputs().contains(projected) || graph.uses(*projected) != [(consumer, 0)] {
         return None;
     }
-    let projection = graph.node(graph.value(*projected).producer?);
+    let projection = graph.node(graph.value(*projected).producer()?);
     if projection.domain != RUNTIME_DOMAIN
         || projection.version != Some(1)
         || projection.has_runtime_artifact()
@@ -1223,7 +1223,7 @@ fn stream_f32_constant(graph: &Graph, id: ValueId) -> Option<f32> {
     if !graph.is_constant_initializer(id) {
         return None;
     }
-    let WeightRef::Inline(data) = graph.initializers.get(&id)? else {
+    let WeightRef::Inline(data) = graph.initializers().get(&id)? else {
         return None;
     };
     if data.dtype != DataType::Float32 || !matches!(data.dims.as_slice(), [] | [1]) {

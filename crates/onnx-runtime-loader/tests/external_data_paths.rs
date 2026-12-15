@@ -90,7 +90,7 @@ fn external_data_mmaps_safe_relative_paths() {
         )
         .expect("safe relative external-data path must resolve");
         let weight = graph
-            .initializers
+            .initializers()
             .values()
             .next()
             .expect("external initializer must be present");

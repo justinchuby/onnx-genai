@@ -4930,7 +4930,7 @@ impl WorkflowRuntime {
                     path.display()
                 )
             })?;
-        let weight = graph.initializers.get(&value_id).with_context(|| {
+        let weight = graph.initializers().get(&value_id).with_context(|| {
             format!(
                 "DFlash output projection '{}' in component '{}' is not an immutable initializer",
                 source.initializer, source.component
@@ -5076,7 +5076,7 @@ impl WorkflowRuntime {
                     path.display()
                 )
             })?;
-        let weight = graph.initializers.get(&value_id).with_context(|| {
+        let weight = graph.initializers().get(&value_id).with_context(|| {
             format!("token_embedding.table '{table}' in '{component}' is not an initializer")
         })?;
         let shape = onnx_runtime_ir::as_static_shape(&info.shape).with_context(|| {

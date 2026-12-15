@@ -171,7 +171,7 @@ fn generated_parameter_overlay_matches_real_stored_weight_update_for_all_matrix_
     for case in cases() {
         let (graph, shape) = model(case, &weight);
         let source = graph
-            .initializers
+            .initializers()
             .values()
             .find(|weight| weight.dims() == [2, 3])
             .unwrap()
@@ -373,7 +373,7 @@ fn parameter_overlay_shared_source_updates_both_linear_sides_and_preserves_other
         };
         let mut graph = model(case, weight).0;
         let source = graph
-            .initializers
+            .initializers()
             .keys()
             .copied()
             .find(|&id| graph.value(id).name.as_deref() == Some("arbitrary.source.weight"))
@@ -482,7 +482,7 @@ fn parameter_overlay_discovery_refuses_legacy_mutable_missing_and_duplicated_sou
         (
             {
                 let mut graph = original.clone();
-                let source = *graph.initializers.keys().next().unwrap();
+                let source = *graph.initializers().keys().next().unwrap();
                 graph.add_input(source);
                 graph
             },
@@ -509,7 +509,7 @@ fn loaded_parameter_identity_uses_declared_metadata_and_preserves_unicode_proven
         trans_b: false,
     };
     let mut graph = model(case, &[1., 2., 3., 4., 5., 6.]).0;
-    let source = *graph.initializers.keys().next().unwrap();
+    let source = *graph.initializers().keys().next().unwrap();
     graph.value_mut(source).name = Some("opaque.initializer.73".into());
     let property = "producer.original.parameter";
     let identity = "模块.矩阵.weight";
@@ -609,7 +609,7 @@ fn parameter_source_identity_rejects_conflicts_ambiguity_and_same_backing_aliase
         trans_b: false,
     };
     let mut graph = model(case, &[1., 2., 3., 4., 5., 6.]).0;
-    let source = *graph.initializers.keys().next().unwrap();
+    let source = *graph.initializers().keys().next().unwrap();
     let property = "producer.original.parameter";
     let query = ParameterSource::OriginalName {
         property: property.into(),

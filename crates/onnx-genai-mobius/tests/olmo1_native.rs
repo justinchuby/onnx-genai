@@ -87,7 +87,7 @@ fn check(authored: Olmo1Source, fused: bool, factor: f32, label: &str) {
         assert_eq!(built.graph.opset_imports.get(""), Some(&29));
         let actual_sources = built
             .graph
-            .initializers
+            .initializers()
             .iter()
             .filter(|(_, weight)| matches!(weight, onnx_runtime_ir::WeightRef::Unresolved { .. }))
             .map(|(id, _)| built.graph.value(*id).name.clone().unwrap())

@@ -272,13 +272,13 @@ fn lowers_single_trip_scan_to_straight_line_body() {
         "inlined MatMul must consume the by-name-resolved parent weight value"
     );
     assert!(
-        out.initializers.contains_key(&h.weight),
+        out.initializers().contains_key(&h.weight),
         "the captured weight stays a parent initializer"
     );
 
     // Body-local initializer `bias` was promoted into the parent.
     let promoted_bias = out
-        .initializers
+        .initializers()
         .keys()
         .copied()
         .filter(|&v| v != h.weight)

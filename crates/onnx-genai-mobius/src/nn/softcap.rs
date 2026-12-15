@@ -65,7 +65,7 @@ mod tests {
         graph.output("untouched", &own)?;
         let graph = graph.finish()?;
         assert_eq!(graph.num_nodes(), 1);
-        assert!(graph.initializers.is_empty());
+        assert!(graph.initializers().is_empty());
         Ok(())
     }
 }

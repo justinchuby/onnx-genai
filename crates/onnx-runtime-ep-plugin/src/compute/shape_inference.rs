@@ -339,7 +339,7 @@ impl ShapeInference {
             && let Some(Some(value)) = node.inputs.get(1)
         {
             let initializer = if graph.is_constant_initializer(*value) {
-                match graph.initializers.get(value) {
+                match graph.initializers().get(value) {
                     Some(onnx_runtime_ir::WeightRef::Inline(tensor)) => Some(tensor),
                     _ => None,
                 }

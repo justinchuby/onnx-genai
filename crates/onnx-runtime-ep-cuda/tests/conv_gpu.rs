@@ -160,10 +160,10 @@ fn run_model(
     let x_shape = as_static_shape(&graph.value(x_id).shape).unwrap();
     let y_shape = as_static_shape(&graph.value(y_id).shape).unwrap();
     let dtype = graph.value(x_id).dtype;
-    let WeightRef::Inline(w) = &graph.initializers[&w_id] else {
+    let WeightRef::Inline(w) = &graph.initializers()[&w_id] else {
         panic!("test weight must be inline")
     };
-    let WeightRef::Inline(b) = &graph.initializers[&b_id] else {
+    let WeightRef::Inline(b) = &graph.initializers()[&b_id] else {
         panic!("test bias must be inline")
     };
 

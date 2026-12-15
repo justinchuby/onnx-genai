@@ -429,7 +429,7 @@ fn run(
     for &s in chunks {
         let (graph, names) = lower(model, f, s, old, &state);
         let original_names = graph
-            .initializers
+            .initializers()
             .keys()
             .filter_map(|&id| graph.value(id).name.as_deref())
             .collect::<Vec<_>>();
@@ -632,7 +632,7 @@ fn hybrid_backbone_late_foreign_state_refuses_before_any_graph_node_or_parameter
     g.output("healthy", &identity).unwrap();
     let graph = g.finish().unwrap();
     assert_eq!(graph.nodes.len(), 1);
-    assert!(graph.initializers.is_empty());
+    assert!(graph.initializers().is_empty());
     // Same reusable model still lowers the complete actual state/parameter graph.
     let _ = lower(&model, &fixture, 1, 0, &initial());
 }

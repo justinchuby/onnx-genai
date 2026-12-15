@@ -53,7 +53,7 @@ fn placed_mlx_experts_reuse_certified_sources_across_routes_and_mapping_owners()
     assert!(!banks.is_empty());
     let inputs_for = |route: usize, generation: usize| -> Vec<(String, Tensor)> {
         graph
-            .inputs
+            .inputs()
             .iter()
             .map(|&id| {
                 let value = graph.value(id);

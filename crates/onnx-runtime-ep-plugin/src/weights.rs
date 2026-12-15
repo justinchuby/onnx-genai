@@ -26,18 +26,18 @@ impl WeightPlan {
                 node.input_values()
                     .chain(captures.get(&id).into_iter().flatten().copied())
             })
-            .chain(graph.outputs.iter().copied())
+            .chain(graph.outputs().iter().copied())
             .collect();
         let mut retained = graph
-            .initializers
+            .initializers()
             .iter()
             .filter(|(value, weight)| {
-                let transformed = original.initializers.get(value) != Some(*weight);
+                let transformed = original.initializers().get(value) != Some(*weight);
                 // Owned source metadata can be present before optimization.
                 // Without an ORT boundary slot it still needs real local backing
                 // to satisfy the kernel ABI, even when no rewrite changed it.
                 let local_owner =
-                    matches!(weight, WeightRef::Inline(_)) && !original.inputs.contains(value);
+                    matches!(weight, WeightRef::Inline(_)) && !original.inputs().contains(value);
                 used.contains(value) && (transformed || local_owner)
             })
             .collect::<Vec<_>>();
@@ -48,12 +48,12 @@ impl WeightPlan {
             bytes: 0,
         };
         for (&value, weight) in retained {
-            if original.inputs.contains(&value) {
+            if original.inputs().contains(&value) {
                 return Err(format!(
                     "fusion initializer {value:?} replaces an ORT boundary input; preserve runtime/overridable input semantics"
                 ));
             }
-            if graph.outputs.contains(&value) {
+            if graph.outputs().contains(&value) {
                 return Err(format!(
                     "fusion initializer {value:?} requires forwarding a weight to an ORT output; retain a producing kernel"
                 ));
@@ -72,7 +72,7 @@ impl WeightPlan {
                 ));
             }
             let metadata = graph.value(value);
-            if metadata.producer.is_some() {
+            if metadata.producer().is_some() {
                 return Err(format!(
                     "fusion initializer {value:?} also has a node producer; remove the producer before binding immutable storage"
                 ));
@@ -373,7 +373,7 @@ mod tests {
             "unchanged boundary defaults must use current ORT inputs"
         );
         assert!(plan.slots.contains_key(&b));
-        graph.initializers.insert(
+        graph.set_initializer(
             b,
             WeightRef::Unresolved {
                 dtype: DataType::Uint4,
@@ -392,7 +392,7 @@ mod tests {
         let plan = WeightPlan::new(&original, &graph).unwrap();
         let a_slot = plan.slots[&a];
         let b_slot = plan.slots[&b];
-        let WeightRef::Inline(source) = &graph.initializers[&a] else {
+        let WeightRef::Inline(source) = &graph.initializers()[&a] else {
             panic!("inline source")
         };
         assert!(
@@ -485,7 +485,7 @@ mod tests {
     fn unused_weights_need_no_arena_and_boundary_replacements_are_rejected() {
         let (_, mut graph, a, _) = graph_with_weights();
         let mut original = graph.clone();
-        original.initializers.remove(&a);
+        original.remove_initializer(a);
         original.add_input(a);
         assert!(
             WeightPlan::new(&original, &graph)

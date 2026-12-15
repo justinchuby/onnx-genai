@@ -3620,7 +3620,9 @@ mod tests {
         graph.insert_node(node);
 
         let mut store = WeightStore::new();
-        for (value, weight) in std::mem::take(&mut graph.initializers) {
+        let init_ids: Vec<_> = graph.initializers().keys().copied().collect();
+        for value in init_ids {
+            let weight = graph.remove_initializer(value).unwrap();
             store.insert_named_initializer(
                 graph.value(value).name.clone().unwrap(),
                 value,

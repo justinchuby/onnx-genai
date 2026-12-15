@@ -968,10 +968,10 @@ pub(crate) fn analyze_graph_memory(graph: &Graph) -> GraphMemoryEvidence {
         _ => None,
     };
     let mut candidates = Vec::new();
-    for &value in graph.initializers.keys() {
+    for &value in graph.initializers().keys() {
         if !graph.is_constant_initializer(value)
-            || graph.value(value).producer.is_some()
-            || graph.outputs.contains(&value)
+            || graph.value(value).producer().is_some()
+            || graph.outputs().contains(&value)
         {
             continue;
         }
@@ -996,7 +996,7 @@ pub(crate) fn analyze_graph_memory(graph: &Graph) -> GraphMemoryEvidence {
         let mut boundary = None;
         for &(value, _, access) in candidates.iter().filter(|(_, first, _)| *first == node_id) {
             boundary.get_or_insert(access);
-            let weight = &graph.initializers[&value];
+            let weight = &graph.initializers()[&value];
             let Some(weight_bytes) = weight_bytes(weight) else {
                 return GraphMemoryEvidence {
                     access_pattern: WeightAccessPattern::Unknown,

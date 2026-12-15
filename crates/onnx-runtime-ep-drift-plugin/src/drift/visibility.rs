@@ -127,7 +127,7 @@ fn recognize(graph: &Graph, matched: &Match<'_>) -> Option<Node> {
             && empty.data.iter().all(|&byte| byte == 0)
     }) || graph
         .value(empty)
-        .producer
+        .producer()
         .map(|id| graph.node(id))
         .filter(|node| {
             node.is_default_domain()
@@ -149,7 +149,7 @@ fn inline(graph: &Graph, id: ValueId) -> Option<&onnx_runtime_ir::TensorData> {
     if !graph.is_constant_initializer(id) {
         return None;
     }
-    let WeightRef::Inline(tensor) = graph.initializers.get(&id)? else {
+    let WeightRef::Inline(tensor) = graph.initializers().get(&id)? else {
         return None;
     };
     (tensor.checked_expected_bytes() == Some(tensor.data.len())).then_some(tensor)

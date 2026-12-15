@@ -28,12 +28,12 @@ impl Fixture {
     }
     fn make_mutable(&mut self, weight: bool, bias: bool) {
         if weight {
-            self.graph.initializers.remove(&self.weight_id);
+            self.graph.remove_initializer(self.weight_id);
             self.graph.add_input(self.weight_id);
         }
         if bias {
             let id = self.bias_id.expect("fixture has a separate bias bank");
-            self.graph.initializers.remove(&id);
+            self.graph.remove_initializer(id);
             self.graph.add_input(id);
         }
     }
@@ -179,7 +179,7 @@ fn compare(
     let outputs = session.run(&args).unwrap();
     assert_eq!(outputs[0].shape, [rows, lanes, WIDTH]);
     let actual = outputs[0].to_vec_f32();
-    if source.graph.outputs.contains(&source.weight_id) {
+    if source.graph.outputs().contains(&source.weight_id) {
         assert_eq!(outputs.len(), 2);
         assert_eq!(outputs[1].shape, source.weight_shape());
         assert_eq!(
@@ -421,7 +421,7 @@ fn dense_hybrid_cache_empty_rows_and_selections_execute_no_target_body() {
 fn dense_hybrid_cache_refuses_graph_strided_bank_without_silently_copying_it() {
     for transposed in [false, true] {
         let mut source = fixture(1, 2, transposed, true);
-        source.graph.initializers.remove(&source.weight_id);
+        source.graph.remove_initializer(source.weight_id);
         // Swapping the expert axis is not the matrix transpose identity. It
         // must remain a genuine noncontiguous original bank at placement.
         let raw_shape = if transposed {
@@ -509,18 +509,18 @@ fn dense_projection_independent_dynamic_symbols_validate_actual_rows_before_targ
     let source = fixture(2, 2, false, true);
     let mut graph = source.graph.clone();
     let x = graph
-        .inputs
+        .inputs()
         .iter()
         .copied()
         .find(|&id| graph.value(id).name.as_deref() == Some("x"))
         .unwrap();
     let routes = graph
-        .inputs
+        .inputs()
         .iter()
         .copied()
         .find(|&id| graph.value(id).name.as_deref() == Some("routes"))
         .unwrap();
-    let y = graph.outputs[0];
+    let y = graph.outputs()[0];
     let dimensions: Vec<_> = (0..5)
         .map(|i| graph.intern_symbol(&format!("independent_{i}")))
         .collect();
@@ -555,7 +555,7 @@ fn dense_projection_independent_dynamic_symbols_validate_actual_rows_before_targ
 
 fn matrix_transpose_source(transposed: bool, observed: bool) -> (Fixture, ValueId) {
     let mut source = fixture(1, 2, transposed, true);
-    source.graph.initializers.remove(&source.weight_id);
+    source.graph.remove_initializer(source.weight_id);
     let raw_shape = if transposed {
         vec![EXPERTS, DEPTH, WIDTH]
     } else {
@@ -621,7 +621,7 @@ fn assert_matrix_transpose_folded(graph: &Graph, transposed: bool, observed: boo
     let bank = node.inputs[1].unwrap();
     assert_eq!(graph.value(bank).name.as_deref(), Some("original_bank"));
     assert!(
-        graph.initializers.contains_key(&bank),
+        graph.initializers().contains_key(&bank),
         "retain the original physical bank, not a materialized transpose"
     );
     assert_eq!(
@@ -633,10 +633,10 @@ fn assert_matrix_transpose_folded(graph: &Graph, transposed: bool, observed: boo
         usize::from(observed)
     );
     if observed {
-        assert!(graph.outputs.iter().any(|&id| {
+        assert!(graph.outputs().iter().any(|&id| {
             graph
                 .value(id)
-                .producer
+                .producer()
                 .is_some_and(|producer| graph.node(producer).op_type == "Transpose")
         }));
     }
@@ -677,9 +677,9 @@ fn row_shape_rebinding(hardware: bool) {
     use onnx_runtime_ir::Dim;
     for transposed in [false, true] {
         let mut source = fixture(1, 2, transposed, true);
-        let x = source.graph.inputs[0];
-        let routes = source.graph.inputs[1];
-        let output = source.graph.outputs[0];
+        let x = source.graph.inputs()[0];
+        let routes = source.graph.inputs()[1];
+        let output = source.graph.outputs()[0];
         let rows = Dim::Symbolic(source.graph.intern_symbol("rebound_rows"));
         let selections = Dim::Symbolic(source.graph.intern_symbol("rebound_selections"));
         source

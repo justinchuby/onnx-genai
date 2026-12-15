@@ -197,7 +197,7 @@ fn native_compiler_executes_arbitrary_if_bodies_and_rebinds_dynamic_inputs() {
         1,
         "unrelated owning-graph siblings are not executed"
     );
-    assert_eq!(executor.graph.inputs.len(), 2);
+    assert_eq!(executor.graph.inputs().len(), 2);
     assert_eq!(executor.control_flow_stats().subgraph_runs, 3);
     for child in executor.subgraph_execs.values() {
         assert!(Arc::ptr_eq(&executor.ep, &child.ep));
@@ -238,7 +238,7 @@ fn loop_scan_graph(op: &str) -> (Graph, NodeId) {
             let id = body.create_named_value(name, dtype, static_shape([]));
             body.add_input(id);
         }
-        body.add_output(body.inputs[1]);
+        body.add_output(body.inputs()[1]);
     }
     let shape = if op == "Loop" { vec![2] } else { vec![3, 2] };
     let input = graph.create_named_value("input", DataType::Float32, static_shape(shape.clone()));
@@ -353,7 +353,7 @@ fn compile_errors_name_the_missing_capture_or_unsupported_body() {
         .node_mut(NodeId(0))
         .op_type = "UnsupportedBodyOperation".into();
     assert!(!ep.claim_graph(&graph).unwrap().contains(&node));
-    let inputs = [graph.node(node).inputs[0], Some(graph.inputs[2])];
+    let inputs = [graph.node(node).inputs[0], Some(graph.inputs()[2])];
     let request = GraphKernelRequest {
         initializer_resolver: None,
         execution_resources: None,
@@ -718,7 +718,7 @@ fn native_control_flow_fuses_standard_grouped_matmul_moe_inside_selected_bodies(
         let condition = graph.create_named_value("condition", DataType::Bool, static_shape([]));
         graph.add_input(condition);
         let mut inputs = Vec::new();
-        for &id in &body.inputs {
+        for &id in body.inputs() {
             let value = body.value(id);
             let name = value.name.clone().unwrap();
             let shape = onnx_runtime_ir::as_static_shape(&value.shape).unwrap();
@@ -747,7 +747,7 @@ fn native_control_flow_fuses_standard_grouped_matmul_moe_inside_selected_bodies(
             inputs.push((name, tensor));
         }
         body.set_inputs(Vec::new());
-        let source_output = body.value(body.outputs[0]);
+        let source_output = body.value(body.outputs()[0]);
         let output =
             graph.create_named_value("result", source_output.dtype, source_output.shape.clone());
         graph.add_output(output);
@@ -762,7 +762,7 @@ fn native_control_flow_fuses_standard_grouped_matmul_moe_inside_selected_bodies(
         negative.insert_node(Node::new(
             NodeId(0),
             "Neg",
-            vec![Some(negative.outputs[0])],
+            vec![Some(negative.outputs()[0])],
             vec![negated],
         ));
         negative.set_outputs(vec![negated]);
@@ -877,7 +877,7 @@ fn native_control_flow_fuses_standard_grouped_matmul_moe_inside_selected_bodies(
             assert_eq!(fused[0].domain, onnx_runtime_ir::RUNTIME_DOMAIN);
             let target = plan
                 .graph
-                .node(plan.graph.value(plan.graph.outputs[0]).producer.unwrap());
+                .node(plan.graph.value(plan.graph.outputs()[0]).producer().unwrap());
             if branch.name == "else_branch" {
                 assert_eq!(target.op_type, "Neg");
                 assert_eq!(
@@ -995,7 +995,7 @@ fn extracted_complete_expert_region_executes_with_original_weights_and_math() {
             .downcast_ref::<NativeGraphKernel>()
             .unwrap();
         let executor = native.executor.lock().unwrap();
-        assert!(executor.graph.initializers.is_empty());
+        assert!(executor.graph.initializers().is_empty());
         assert!(
             !executor
                 .graph
@@ -1006,7 +1006,7 @@ fn extracted_complete_expert_region_executes_with_original_weights_and_math() {
         assert!(Arc::ptr_eq(&executor.weights, &weights));
     }
     for value in [first_weight, down_weight] {
-        graph.initializers.remove(&value);
+        graph.remove_initializer(value);
     }
     graph.set_inputs(vec![x, first_weight, down_weight]);
     let leaf = ep.fork_for_native_execution().unwrap();
@@ -1520,7 +1520,7 @@ fn check_whole_packed_moe(
     if fixed_banks {
         let initial = whole_packed_moe_inputs(&original, 0, 0);
         let bank_ids: Vec<_> = graph
-            .inputs
+            .inputs()
             .iter()
             .copied()
             .filter(|&id| {
@@ -1550,7 +1550,7 @@ fn check_whole_packed_moe(
         }
         graph.set_inputs(
             graph
-                .inputs
+                .inputs()
                 .iter()
                 .copied()
                 .filter(|id| !bank_ids.contains(id))
@@ -1730,7 +1730,7 @@ fn whole_packed_moe_inputs(
     bank_generation: usize,
 ) -> Vec<(String, Tensor)> {
     graph
-        .inputs
+        .inputs()
         .iter()
         .map(|&id| {
             let value = graph.value(id);

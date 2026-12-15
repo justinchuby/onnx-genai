@@ -274,8 +274,8 @@ impl PluginExecutionProvider {
                 .map(|&value| compiled.value(value).name.as_deref())
                 .eq(ports.iter().map(|port| Some(port.name.as_str())))
         };
-        if !names_match(&compiled.inputs, session.inputs())
-            || !names_match(&compiled.outputs, session.outputs())
+        if !names_match(compiled.inputs(), session.inputs())
+            || !names_match(compiled.outputs(), session.outputs())
         {
             return Err(EpError::KernelFailed(
                 "resident invocation requires Session ports in compiled partition order; rebuild the Session without remapping the compiled boundary".into(),
@@ -304,12 +304,12 @@ impl PluginExecutionProvider {
                 .inputs
                 .iter()
                 .copied()
-                .eq(graph.inputs.iter().copied().map(Some))
+                .eq(graph.inputs().iter().copied().map(Some))
             || !node
                 .outputs
                 .iter()
                 .copied()
-                .eq(graph.outputs.iter().copied().map(Some))
+                .eq(graph.outputs().iter().copied().map(Some))
         {
             return Err(error(
                 "resident partition boundary does not match the complete session input/output order; compile a standalone partition with matching ports",
@@ -1201,7 +1201,7 @@ impl OptimizationPass for PluginFusionPass {
         if groups.is_empty() {
             return Ok(());
         }
-        let graph_outputs = graph.outputs.iter().copied().collect::<HashSet<_>>();
+        let graph_outputs = graph.outputs().iter().copied().collect::<HashSet<_>>();
         // Declare the domain these fused nodes live in. While they were
         // (wrongly) in `com.microsoft` this was covered by the import the
         // contrib fusions already record; our own domain has no such
@@ -1217,7 +1217,7 @@ impl OptimizationPass for PluginFusionPass {
 }
 
 fn is_runtime_input(graph: &Graph, value_id: onnx_runtime_ir::ValueId) -> bool {
-    !graph.initializers.contains_key(&value_id)
+    !graph.initializers().contains_key(&value_id)
 }
 
 fn boundary_bytes(graph: &Graph, claim: &onnx_runtime_ep_api::abi::SubgraphClaim) -> Option<u64> {
@@ -1336,9 +1336,7 @@ fn shape_graph_for_claim(
         .collect::<Vec<_>>();
     shape_graph.remove_nodes(&remove);
     let live_values = shape_graph.values.keys().collect::<HashSet<_>>();
-    shape_graph
-        .initializers
-        .retain(|value, _| live_values.contains(value));
+    shape_graph.retain_initializers(|value, _| live_values.contains(value));
     shape_graph.topological_order().map_err(|err| {
         OptimizerError::Fusion(format!(
             "cannot build shape replay graph for plugin claim because it is not a DAG: {err}"
@@ -1522,8 +1520,8 @@ mod domain_tests {
         let (claims, plan) = compile(&valid, c"whole").unwrap();
         assert_eq!(claims.len(), 1);
         assert_eq!(claims[0].node_ids.len(), 2);
-        assert_eq!(claims[0].input_values, valid.inputs);
-        assert_eq!(claims[0].output_values, valid.outputs);
+        assert_eq!(claims[0].input_values, valid.inputs());
+        assert_eq!(claims[0].output_values, valid.outputs());
         assert!(
             plan.kernel(0)
                 .unwrap()
@@ -1580,7 +1578,7 @@ mod domain_tests {
             "{missing_opt_in}"
         );
         let mut unresolved = weighted.clone();
-        unresolved.initializers.insert(
+        unresolved.set_initializer(
             w,
             WeightRef::Unresolved {
                 dtype: DataType::Float32,

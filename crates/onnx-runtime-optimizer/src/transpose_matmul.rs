@@ -24,7 +24,7 @@ pub(crate) fn recognize(graph: &Graph, matmul: &Node) -> Option<ClosedReplacemen
     let [Some(output)] = matmul.outputs.as_slice() else {
         return None;
     };
-    let transpose = graph.node(graph.value(*right).producer?);
+    let transpose = graph.node(graph.value(*right).producer()?);
     if !transpose.is_default_domain()
         || transpose.op_type != "Transpose"
         || !transpose.overload.is_empty()
@@ -108,7 +108,7 @@ impl OptimizationPass for TransposeMatMulFusion {
             .map(|proposal| (proposal.source_nodes, proposal.replacement))
             .collect();
         if !groups.is_empty() {
-            let outputs = graph.outputs.iter().copied().collect();
+            let outputs = graph.outputs().iter().copied().collect();
             graph.replace_node_groups(groups, &outputs);
             graph
                 .opset_imports

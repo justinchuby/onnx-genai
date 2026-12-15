@@ -228,8 +228,8 @@ fn packed_hybrid_cache_q4k_evicts_unselected_experts_and_retries_after_failure()
 fn packed_hybrid_cache_q4k_uses_current_mutable_bank_without_target_retention() {
     let mut f = fixture(1, 2);
     for graph in [&mut f.graph, &mut f.oracle] {
-        graph.initializers.remove(&f.bank_id);
-        let mut inputs = graph.inputs.clone();
+        graph.remove_initializer(f.bank_id);
+        let mut inputs = graph.inputs().to_vec();
         inputs.push(f.bank_id);
         graph.set_inputs(inputs);
     }
@@ -344,9 +344,9 @@ fn packed_hybrid_cache_q4k_resolves_dynamic_source_rows_and_selection_axes() {
             Dim::Symbolic(graph.intern_symbol("unbound_projection_output_selections"));
         assert_ne!(output_rows, rows);
         assert_ne!(output_lanes, lanes);
-        let x = graph.inputs[0];
-        let routes = graph.inputs[1];
-        let y = graph.outputs[0];
+        let x = graph.inputs()[0];
+        let routes = graph.inputs()[1];
+        let y = graph.outputs()[0];
         graph
             .value_mut(x)
             .set_tensor_facts(DataType::Float32, vec![rows, Dim::Static(DEPTH)]);

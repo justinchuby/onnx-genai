@@ -59,7 +59,7 @@ fn is_buffer_owner(
     options: &PlanOptions,
     value: ValueId,
 ) -> bool {
-    if graph.initializers.contains_key(&value) {
+    if graph.initializers().contains_key(&value) {
         return false; // streamed / caller-owned weight
     }
     if view_map.is_view(value) {
@@ -68,11 +68,11 @@ fn is_buffer_owner(
     let Some(val) = graph.try_value(value) else {
         return false;
     };
-    if val.producer.is_some() {
+    if val.producer().is_some() {
         return true; // an activation produced by a node
     }
     // No producer: only a graph input can qualify, and only if opted in.
-    options.include_graph_inputs && graph.inputs.contains(&value)
+    options.include_graph_inputs && graph.inputs().contains(&value)
 }
 
 /// Compute the live interval of every activation buffer owner.
@@ -90,7 +90,7 @@ pub fn compute_liveness(
         order.iter().enumerate().map(|(i, &n)| (n, i)).collect();
     let last_index = order.len().saturating_sub(1);
 
-    let outputs: std::collections::HashSet<ValueId> = graph.outputs.iter().copied().collect();
+    let outputs: std::collections::HashSet<ValueId> = graph.outputs().iter().copied().collect();
 
     // 1. Seed intervals for every buffer owner at its definition point.
     let mut intervals: HashMap<ValueId, Interval> = HashMap::new();
@@ -100,7 +100,7 @@ pub fn compute_liveness(
         }
         let def = graph
             .value(vid)
-            .producer
+            .producer()
             .and_then(|p| order_index.get(&p).copied())
             .unwrap_or(0); // included graph input: live from the start
         intervals.insert(vid, Interval { def, use_end: def });

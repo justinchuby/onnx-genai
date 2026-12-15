@@ -99,7 +99,7 @@ fn check(authored: ScaledDenseSource, export: bool) {
         );
         let actual_sources = built
             .graph
-            .initializers
+            .initializers()
             .iter()
             .filter(|(_, weight)| matches!(weight, onnx_runtime_ir::WeightRef::Unresolved { .. }))
             .map(|(id, _)| built.graph.value(*id).name.clone().unwrap())

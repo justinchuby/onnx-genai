@@ -19,7 +19,7 @@ struct InitializerOwners {
 }
 impl InitializerOwners {
     fn retain(executor: &Executor) -> Result<Self> {
-        let count = executor.graph.initializers.len();
+        let count = executor.graph.initializers().len();
         let mut inline = Vec::new();
         let mut external = Vec::new();
         inline.try_reserve_exact(count).map_err(|error| {
@@ -32,7 +32,7 @@ impl InitializerOwners {
                 "cannot reserve admitted private arena map owners: {error}"
             ))
         })?;
-        for (&value, weight) in &executor.graph.initializers {
+        for (&value, weight) in executor.graph.initializers() {
             let Some(buffer) = executor
                 .buffers
                 .get(&value)
@@ -418,7 +418,7 @@ impl ArenaInventory {
                 )?;
             }
         }
-        inventory.inline_owners = executor.graph.initializers.len();
+        inventory.inline_owners = executor.graph.initializers().len();
         for states in executor.cache.constant_states.values() {
             for state in [states.load_time.as_ref(), states.kernel.as_ref()]
                 .into_iter()
@@ -619,8 +619,8 @@ impl Executor {
             return Err(SessionError::UnsupportedModel { reason: "private Host storage cannot detach a captured/pinned or parent-borrowed workspace lane; end those loans before historical replay".into() });
         }
         // One allocation-free eligibility rule is used by readiness and begin.
-        for &value in self.graph.initializers.keys() {
-            if self.graph.inputs.contains(&value) || self.graph.value(value).producer.is_some() {
+        for &value in self.graph.initializers().keys() {
+            if self.graph.inputs().contains(&value) || self.graph.value(value).producer().is_some() {
                 return Err(SessionError::UnsupportedModel {
                     reason: format!(
                         "private Host arena initializer '{}' ({value:?}) is overridable or writable; use ordinary Session execution, or implement complete owned default staging before historical replay",
@@ -683,20 +683,20 @@ impl Executor {
         let mut aliases = FastMap::default();
         let mut alias_shapes = FastMap::default();
         aliases
-            .try_reserve(self.graph.initializers.len())
+            .try_reserve(self.graph.initializers().len())
             .map_err(|error| {
                 private_error(format!(
                     "cannot reserve admitted initializer aliases: {error}"
                 ))
             })?;
         alias_shapes
-            .try_reserve(self.graph.initializers.len())
+            .try_reserve(self.graph.initializers().len())
             .map_err(|error| {
                 private_error(format!(
                     "cannot reserve admitted initializer shape descriptors: {error}"
                 ))
             })?;
-        for &value in self.graph.initializers.keys() {
+        for &value in self.graph.initializers().keys() {
             if let Some(buffer) = self.buffers.get(&value) {
                 // SAFETY: this is an immutable, producer-less initializer. Its
                 // actual old buffer is moved into parked storage below and is

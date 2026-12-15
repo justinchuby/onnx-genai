@@ -105,7 +105,7 @@ fn fold_sliding_window_masks(graph: &mut Graph) {
         if !graph.is_constant_initializer(vid) {
             return None;
         }
-        let weight = graph.initializers.get(&vid)?;
+        let weight = graph.initializers().get(&vid)?;
         let WeightRef::Inline(data) = weight else {
             return None;
         };
@@ -120,7 +120,7 @@ fn fold_sliding_window_masks(graph: &mut Graph) {
     }
 
     fn is_shape_gather(graph: &Graph, vid: ValueId, target_val: ValueId, axis_idx: i64) -> bool {
-        let Some(g_id) = graph.value(vid).producer else {
+        let Some(g_id) = graph.value(vid).producer() else {
             return false;
         };
         let g = graph.node(g_id);
@@ -136,7 +136,7 @@ fn fold_sliding_window_masks(graph: &mut Graph) {
         if scalar_i64(graph, idx) != Some(axis_idx) {
             return false;
         }
-        let Some(s_id) = graph.value(data).producer else {
+        let Some(s_id) = graph.value(data).producer() else {
             return false;
         };
         let s = graph.node(s_id);
@@ -174,7 +174,7 @@ fn fold_sliding_window_masks(graph: &mut Graph) {
                 _ => return None,
             };
 
-            let and_id = graph.value(mask).producer?;
+            let and_id = graph.value(mask).producer()?;
             let and_node = graph.node(and_id);
             if !and_node.is_default_domain()
                 || and_node.op_type != "And"
@@ -184,8 +184,8 @@ fn fold_sliding_window_masks(graph: &mut Graph) {
             }
             let (a0, a1) = (and_node.inputs[0]?, and_node.inputs[1]?);
             let (n0, n1) = (
-                graph.node(graph.value(a0).producer?),
-                graph.node(graph.value(a1).producer?),
+                graph.node(graph.value(a0).producer()?),
+                graph.node(graph.value(a1).producer()?),
             );
             let (gt_node, le_node) = if n0.is_default_domain()
                 && n0.op_type == "Greater"
@@ -211,7 +211,7 @@ fn fold_sliding_window_masks(graph: &mut Graph) {
                 return None;
             }
             // lower = Sub(query, width)
-            let sub_node = graph.node(graph.value(lower_val).producer?);
+            let sub_node = graph.node(graph.value(lower_val).producer()?);
             if !sub_node.is_default_domain()
                 || sub_node.op_type != "Sub"
                 || sub_node.inputs.len() != 2
@@ -226,7 +226,7 @@ fn fold_sliding_window_masks(graph: &mut Graph) {
                 return None;
             }
             // query = Unsqueeze(q_range, [1])
-            let unsq_node = graph.node(graph.value(query_val).producer?);
+            let unsq_node = graph.node(graph.value(query_val).producer()?);
             if !unsq_node.is_default_domain()
                 || unsq_node.op_type != "Unsqueeze"
                 || unsq_node.inputs.len() != 2
@@ -236,8 +236,8 @@ fn fold_sliding_window_masks(graph: &mut Graph) {
             if ints_1(graph, unsq_node.inputs[1]?) != Some(1) {
                 return None;
             }
-            let q_range = graph.node(graph.value(unsq_node.inputs[0]?).producer?);
-            let k_range = graph.node(graph.value(keys_gt).producer?);
+            let q_range = graph.node(graph.value(unsq_node.inputs[0]?).producer()?);
+            let k_range = graph.node(graph.value(keys_gt).producer()?);
             if !q_range.is_default_domain()
                 || q_range.op_type != "Range"
                 || q_range.inputs.len() != 3
@@ -263,7 +263,7 @@ fn fold_sliding_window_masks(graph: &mut Graph) {
                 return None;
             }
             // total = Add(past_len, q_len) (either operand order)
-            let add_node = graph.node(graph.value(total_val).producer?);
+            let add_node = graph.node(graph.value(total_val).producer()?);
             if !add_node.is_default_domain()
                 || add_node.op_type != "Add"
                 || add_node.inputs.len() != 2
@@ -321,7 +321,7 @@ fn fold_sliding_window_masks(graph: &mut Graph) {
         let Some(val) = graph.values.get(vid) else {
             continue;
         };
-        if graph.outputs.contains(&vid)
+        if graph.outputs().contains(&vid)
             || graph.has_uses(vid)
             || val
                 .name
@@ -330,14 +330,14 @@ fn fold_sliding_window_masks(graph: &mut Graph) {
         {
             continue;
         }
-        let Some(prod_id) = val.producer else {
+        let Some(prod_id) = val.producer() else {
             continue;
         };
         let Some(prod) = graph.try_node(prod_id) else {
             continue;
         };
         if prod.outputs.iter().flatten().any(|&out_id| {
-            graph.outputs.contains(&out_id)
+            graph.outputs().contains(&out_id)
                 || graph.has_uses(out_id)
                 || graph
                     .values

@@ -542,7 +542,7 @@ fn prepare_gpu_kernel(
         .enumerate()
         .map(|(index, input)| {
             let value = node_ref.inputs.get(index).copied().flatten()?;
-            graph.initializers.contains_key(&value).then(|| {
+            graph.initializers().contains_key(&value).then(|| {
                 let input = input.as_ref().expect("initializer input must be present");
                 KernelConstantInput {
                     dtype: input.dtype,

@@ -1306,7 +1306,7 @@ fn ep_compile_inner(
             match prepared {
                 Ok(Some(kernel)) => {
                     let output_shapes = source
-                        .outputs
+                        .outputs()
                         .iter()
                         .map(|id| {
                             source
@@ -1316,7 +1316,7 @@ fn ep_compile_inner(
                         })
                         .collect::<Option<Vec<_>>>();
                     let constant_input_slots: Vec<bool> = source
-                        .inputs
+                        .inputs()
                         .iter()
                         .map(|&id| {
                             source.value(id).name.as_deref().is_some_and(|name| {
@@ -1327,10 +1327,10 @@ fn ep_compile_inner(
                     let mut info =
                         exported.wrap_compiled_kernels(vec![crate::compute::CompiledKernelEntry {
                             kernel,
-                            num_inputs: source.inputs.len(),
-                            num_outputs: source.outputs.len(),
+                            num_inputs: source.inputs().len(),
+                            num_outputs: source.outputs().len(),
                             output_dtypes: source
-                                .outputs
+                                .outputs()
                                 .iter()
                                 .map(|id| source.value(*id).dtype)
                                 .collect(),
@@ -1339,7 +1339,7 @@ fn ep_compile_inner(
                                 crate::compute::ShapeInference::PartitionMetadata,
                                 crate::compute::ShapeInference::StaticOutputs,
                             ),
-                            input_slots: (0..source.inputs.len()).map(Some).collect(),
+                            input_slots: (0..source.inputs().len()).map(Some).collect(),
                         }]);
                     info.set_constant_input_slots(constant_input_slots);
                     if let Some((ref copier, ref alloc_name, mem_dev_type, vendor_id)) =
@@ -1749,7 +1749,7 @@ fn ep_compile_inner(
             info.set_routing(routing);
         }
         let constant_input_slots: Vec<bool> = ir_graph
-            .inputs
+            .inputs()
             .iter()
             .map(|&id| {
                 ir_graph
@@ -1844,7 +1844,7 @@ fn node_inputs_all_routable(view: &onnx_runtime_ir::GraphView<'_>, node: NodeInd
     view.node_inputs(node)
         .iter()
         .flatten()
-        .all(|&input| view.producer(input).is_some() || view.value(input).is_graph_input)
+        .all(|&input| view.producer(input).is_some() || view.value(input).is_graph_input())
 }
 
 /// Environment variables that opt a GPU EP into partial (interspersed CPU/GPU)
@@ -1895,14 +1895,14 @@ pub(super) fn build_subgraph_routing(
 
     // Build maps: ValueId → ORT input/output index.
     let input_index: HashMap<onnx_runtime_ir::ValueId, usize> = graph
-        .inputs
+        .inputs()
         .iter()
         .enumerate()
         .map(|(i, &vid)| (vid, i))
         .collect();
 
     let output_index: HashMap<onnx_runtime_ir::ValueId, usize> = graph
-        .outputs
+        .outputs()
         .iter()
         .enumerate()
         .map(|(i, &vid)| (vid, i))
@@ -3312,7 +3312,7 @@ mod tests {
             graph.node_mut(selected).version = version;
             let selected_input = graph.node(selected).inputs[0].unwrap();
             let selected_output = graph.node(selected).outputs[0];
-            graph.inputs.push(selected_input);
+            graph.add_input(selected_input);
             let output = graph.create_named_value("neighbor", DataType::Float32, Shape::default());
             let neighbor = graph.insert_node(Node::new(
                 NodeId(0),
@@ -3320,7 +3320,7 @@ mod tests {
                 vec![selected_output],
                 vec![output],
             ));
-            graph.outputs.push(output);
+            graph.add_output(output);
             let cache = GraphViewCache::build(&graph).unwrap();
             let view = GraphView::new(&graph, &cache);
 

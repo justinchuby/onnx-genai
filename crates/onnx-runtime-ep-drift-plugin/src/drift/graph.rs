@@ -144,7 +144,7 @@ fn has_static_int64_param(graph: &Graph, node: &Node, slot: usize) -> bool {
     if graph.is_constant_initializer(id) {
         return true;
     }
-    if let Some(pid) = graph.value(id).producer {
+    if let Some(pid) = graph.value(id).producer() {
         let p = graph.node(pid);
         if p.is_default_domain() && matches!(p.op_type.as_str(), "Constant" | "Shape") {
             return true;
@@ -211,7 +211,7 @@ pub(crate) fn backend_supports_whole_graph(api: &Api) -> bool {
 pub(crate) fn admits_source(graph: &Graph) -> bool {
     graph.model_functions.is_empty()
         && graph.validate().is_ok()
-        && graph.inputs.iter().chain(&graph.outputs).all(|&id| {
+        && graph.inputs().iter().chain(graph.outputs()).all(|&id| {
             let value = graph.value(id);
             value.tensor_shape().is_some()
                 && matches!(
@@ -337,7 +337,7 @@ pub(super) fn static_packed_gather_window(
         if !graph.is_constant_initializer(indices) {
             return None;
         }
-        let WeightRef::Inline(data) = graph.initializers.get(&indices)? else {
+        let WeightRef::Inline(data) = graph.initializers().get(&indices)? else {
             return None;
         };
         if data.checked_expected_bytes() != Some(data.data.len()) {
@@ -419,7 +419,7 @@ fn recurrent_boundary_layouts(graph: &Graph, subgroup: bool) -> Result<HashMap<V
                         return None;
                     }
                     let y_id = node.outputs.first().copied().flatten()?;
-                    if graph.outputs.contains(&x_id) || graph.outputs.contains(&y_id) {
+                    if graph.outputs().contains(&x_id) || graph.outputs().contains(&y_id) {
                         return None;
                     }
                     if node
@@ -429,7 +429,7 @@ fn recurrent_boundary_layouts(graph: &Graph, subgroup: bool) -> Result<HashMap<V
                     {
                         return None;
                     }
-                    let in_t = graph.node(graph.value(x_id).producer?);
+                    let in_t = graph.node(graph.value(x_id).producer()?);
                     let &[(out_tid, 0)] = graph.uses(y_id).as_slice() else {
                         return None;
                     };
@@ -462,8 +462,8 @@ fn recurrent_boundary_layouts(graph: &Graph, subgroup: bool) -> Result<HashMap<V
                 })
                 .filter(|(vt_id, ..)| graph.value(*vt_id).name.as_deref() == Some("valid_tokens"));
             let past = node.inputs.get(3).copied().flatten().filter(|id| {
-                if !graph.inputs.contains(id)
-                    || graph.outputs.contains(id)
+                if !graph.inputs().contains(id)
+                    || graph.outputs().contains(id)
                     || node.input_values().filter(|other| other == id).count() != 1
                 {
                     return false;
@@ -481,7 +481,7 @@ fn recurrent_boundary_layouts(graph: &Graph, subgroup: bool) -> Result<HashMap<V
             let present = valid_gather
                 .map(|(_, gather_out, ..)| gather_out)
                 .or_else(|| node.outputs.get(1).copied().flatten())
-                .filter(|id| graph.outputs.contains(id) && graph.consumers(*id).is_empty());
+                .filter(|id| graph.outputs().contains(id) && graph.consumers(*id).is_empty());
             for id in past.into_iter().chain(present) {
                 let shape = logical_shape(graph, id)?;
                 if graph.value(id).dtype == DataType::Float32
@@ -495,8 +495,8 @@ fn recurrent_boundary_layouts(graph: &Graph, subgroup: bool) -> Result<HashMap<V
             }
         } else {
             let past = node.inputs.get(3).copied().flatten().filter(|id| {
-                graph.inputs.contains(id)
-                    && !graph.outputs.contains(id)
+                graph.inputs().contains(id)
+                    && !graph.outputs().contains(id)
                     && graph.consumers(*id).as_slice() == [node.id]
                     && node.input_values().filter(|other| other == id).count() == 1
             });
@@ -505,13 +505,13 @@ fn recurrent_boundary_layouts(graph: &Graph, subgroup: bool) -> Result<HashMap<V
                 .get(1)
                 .copied()
                 .flatten()
-                .filter(|id| graph.outputs.contains(id) && graph.consumers(*id).is_empty());
+                .filter(|id| graph.outputs().contains(id) && graph.consumers(*id).is_empty());
             let trajectory_out = node
                 .outputs
                 .get(2)
                 .copied()
                 .flatten()
-                .filter(|id| graph.outputs.contains(id) && graph.consumers(*id).is_empty());
+                .filter(|id| graph.outputs().contains(id) && graph.consumers(*id).is_empty());
             let spec = crate::linear_attention::Spec::parse(node, opset)
                 .map_err(|error| unsupported(node, error))?;
             let Some(query) = node.inputs.first().copied().flatten() else {
@@ -562,7 +562,7 @@ fn direct_matmul_source(graph: &Graph, transpose: &Node) -> Option<(NodeId, Valu
     else {
         return None;
     };
-    if graph.outputs.contains(view)
+    if graph.outputs().contains(view)
         || !(transpose.attributes.is_empty()
             || (transpose.attributes.len() == 1
                 && transpose.attr("perm")?.as_ints() == Some(&[1, 0])))
@@ -626,7 +626,7 @@ fn pair_ordered_matmuls(
         let output = node.outputs[0].expect("validated MatMul output");
         // Both matrices must be ready at the first projection. A static
         // reshape of a graph input preserves its dense storage order.
-        let weights = if let Some(producer) = graph.value(right).producer {
+        let weights = if let Some(producer) = graph.value(right).producer() {
             let reshape = graph.node(producer);
             let [Some(data), Some(shape)] = reshape.inputs.as_slice() else {
                 continue;
@@ -643,7 +643,7 @@ fn pair_ordered_matmuls(
         } else {
             right
         };
-        if !graph.inputs.contains(&weights) || graph.value(weights).dtype != DataType::Float32 {
+        if !graph.inputs().contains(&weights) || graph.value(weights).dtype != DataType::Float32 {
             continue;
         }
         let layout = tensor(graph, right)?;
@@ -677,7 +677,7 @@ fn pair_ordered_matmuls(
         };
         if columns < 4
             || tensor(graph, gate.output)?.shape() != [1, 1, rows, 1]
-            || graph.outputs.contains(&gate.output)
+            || graph.outputs().contains(&gate.output)
         {
             continue;
         }
@@ -739,7 +739,7 @@ fn packed_attention_casts(graph: &Graph) -> HashMap<ValueId, ValueId> {
             || !cast.overload.is_empty()
             || crate::cast::cast_target(cast, graph.effective_opset(cast)?) != Some(DataType::Float32)
             || graph.value(*output).dtype != DataType::Float32
-            || graph.outputs.contains(output)
+            || graph.outputs().contains(output)
         {
             return None;
         }
@@ -770,10 +770,10 @@ fn flat_scatter_cache_layouts(graph: &Graph) -> Result<HashMap<ValueId, Tensor>>
             continue;
         };
         if !crate::scatter::is_scatter_elements(node, opset)
-            || !graph.inputs.contains(data)
-            || graph.outputs.contains(data)
+            || !graph.inputs().contains(data)
+            || graph.outputs().contains(data)
             || graph.consumers(*data).as_slice() != [node.id]
-            || !graph.outputs.contains(output)
+            || !graph.outputs().contains(output)
             || graph.value(*data).dtype != DataType::Float32
             || graph.value(*output).dtype != DataType::Float32
         {
@@ -863,7 +863,7 @@ fn conv_input_prefix(graph: &Graph, slice: &Node) -> Option<(NodeId, NodeId, Val
     if !(0 < channels && channels < full && usize::try_from(end).ok()? == channels)
         || graph.value(source).dtype != DataType::Float32
         || graph.value(*prefix).dtype != DataType::Float32
-        || graph.outputs.contains(prefix)
+        || graph.outputs().contains(prefix)
     {
         return None;
     }
@@ -882,7 +882,7 @@ fn conv_input_prefix(graph: &Graph, slice: &Node) -> Option<(NodeId, NodeId, Val
         || view.attributes.len() != 1
         || view.attr("perm").and_then(|attr| attr.as_ints()) != Some(&[0, 2, 1])
         || logical_shape(graph, *view_output).ok()? != [1, channels, 1]
-        || graph.outputs.contains(view_output)
+        || graph.outputs().contains(view_output)
     {
         return None;
     }
@@ -920,7 +920,7 @@ fn conv_channel_parts(
     let [1, channels, 1] = *logical_shape(graph, output).ok()?.as_slice() else {
         return None;
     };
-    if graph.outputs.contains(&output) {
+    if graph.outputs().contains(&output) {
         return None;
     }
     let uses = graph.uses(output);
@@ -938,7 +938,7 @@ fn conv_channel_parts(
         || node.attributes.len() != 1
         || node.attr("perm").and_then(|attr| attr.as_ints()) != Some(&[0, 2, 1])
         || logical_shape(graph, *view).ok()? != [1, 1, channels]
-        || graph.outputs.contains(view)
+        || graph.outputs().contains(view)
     {
         return None;
     }
@@ -987,7 +987,7 @@ fn conv_part_reshape(
     part: ValueId,
     width: i32,
 ) -> Option<(NodeId, ValueId, [i32; 2])> {
-    if graph.outputs.contains(&part) {
+    if graph.outputs().contains(&part) {
         return None;
     }
     let uses = graph.uses(part);
@@ -1041,7 +1041,7 @@ fn recurrent_gate_transposes(graph: &Graph) -> Result<HashMap<ValueId, (ValueId,
             };
             let mut consumer_id = recurrence.id;
             let mut consumer_slot = slot as u32;
-            if graph.outputs.contains(&gate)
+            if graph.outputs().contains(&gate)
                 || graph.uses(gate).as_slice() != [(consumer_id, consumer_slot)]
             {
                 continue;
@@ -1055,13 +1055,13 @@ fn recurrent_gate_transposes(graph: &Graph) -> Result<HashMap<ValueId, (ValueId,
                 gate = inner;
                 consumer_id = wid;
                 consumer_slot = 1;
-                if graph.outputs.contains(&gate)
+                if graph.outputs().contains(&gate)
                     || graph.uses(gate).as_slice() != [(consumer_id, consumer_slot)]
                 {
                     continue;
                 }
             }
-            let Some(view) = graph.value(gate).producer.map(|id| graph.node(id)) else {
+            let Some(view) = graph.value(gate).producer().map(|id| graph.node(id)) else {
                 continue;
             };
             let [Some(transposed), Some(_)] = view.inputs.as_slice() else {
@@ -1071,12 +1071,12 @@ fn recurrent_gate_transposes(graph: &Graph) -> Result<HashMap<ValueId, (ValueId,
                 || view.op_type != "Reshape"
                 || !view.overload.is_empty()
                 || view.has_runtime_artifact()
-                || graph.outputs.contains(transposed)
+                || graph.outputs().contains(transposed)
                 || graph.uses(*transposed).as_slice() != [(view.id, 0)]
             {
                 continue;
             }
-            let Some(op) = graph.value(*transposed).producer.map(|id| graph.node(id)) else {
+            let Some(op) = graph.value(*transposed).producer().map(|id| graph.node(id)) else {
                 continue;
             };
             let [Some(source)] = op.inputs.as_slice() else {
@@ -1183,7 +1183,7 @@ pub(super) fn combine_index_status(
 }
 
 fn is_zero_f32_constant(graph: &Graph, id: ValueId) -> bool {
-    let Some(WeightRef::Inline(data)) = graph.initializers.get(&id) else {
+    let Some(WeightRef::Inline(data)) = graph.initializers().get(&id) else {
         return false;
     };
     data.dtype == DataType::Float32
@@ -1195,7 +1195,7 @@ fn is_zero_f32_constant(graph: &Graph, id: ValueId) -> bool {
 }
 
 fn inline_i64_values(graph: &Graph, id: ValueId) -> Option<Vec<i64>> {
-    let WeightRef::Inline(data) = graph.initializers.get(&id)? else {
+    let WeightRef::Inline(data) = graph.initializers().get(&id)? else {
         return None;
     };
     if data.dtype != DataType::Int64 {
@@ -1211,7 +1211,7 @@ fn match_valid_tokens_mask(
     mask_id: ValueId,
     sequence: usize,
 ) -> Option<(ValueId, Vec<NodeId>)> {
-    let unsqueeze = graph.node(graph.value(mask_id).producer?);
+    let unsqueeze = graph.node(graph.value(mask_id).producer()?);
     if !unsqueeze.is_default_domain()
         || unsqueeze.op_type != "Unsqueeze"
         || !unsqueeze.overload.is_empty()
@@ -1227,7 +1227,7 @@ fn match_valid_tokens_mask(
     if axes != [0, 2] {
         return None;
     }
-    let less = graph.node(graph.value(less_out).producer?);
+    let less = graph.node(graph.value(less_out).producer()?);
     if !less.is_default_domain()
         || less.op_type != "Less"
         || !less.overload.is_empty()
@@ -1238,7 +1238,7 @@ fn match_valid_tokens_mask(
     let [Some(indices_id), Some(vt_id)] = less.inputs.as_slice() else {
         return None;
     };
-    if !graph.inputs.contains(vt_id)
+    if !graph.inputs().contains(vt_id)
         || graph.value(*vt_id).dtype != DataType::Int64
         || logical_shape(graph, *vt_id).ok().as_deref() != Some(&[1])
     {
@@ -1250,7 +1250,7 @@ fn match_valid_tokens_mask(
             return None;
         }
     } else {
-        let range = graph.node(graph.value(*indices_id).producer?);
+        let range = graph.node(graph.value(*indices_id).producer()?);
         if !range.is_default_domain()
             || range.op_type != "Range"
             || !range.overload.is_empty()
@@ -1278,7 +1278,7 @@ fn match_conv_valid_indices(
     indices_id: ValueId,
     history: usize,
 ) -> Option<(ValueId, NodeId)> {
-    let add = graph.node(graph.value(indices_id).producer?);
+    let add = graph.node(graph.value(indices_id).producer()?);
     if !add.is_default_domain()
         || add.op_type != "Add"
         || !add.overload.is_empty()
@@ -1290,7 +1290,7 @@ fn match_conv_valid_indices(
         return None;
     };
     let check_pair = |vt: ValueId, offs: ValueId| -> Option<ValueId> {
-        if !graph.inputs.contains(&vt)
+        if !graph.inputs().contains(&vt)
             || graph.value(vt).dtype != DataType::Int64
             || logical_shape(graph, vt).ok().as_deref() != Some(&[1])
         {
@@ -1315,7 +1315,7 @@ fn match_conv_valid_gather(
     history: usize,
 ) -> Option<(ValueId, ValueId, NodeId, NodeId, NodeId)> {
     let conv_present = conv_node.outputs.get(1).copied().flatten()?;
-    if graph.outputs.contains(&conv_present) || !graph.uses(conv_present).is_empty() {
+    if graph.outputs().contains(&conv_present) || !graph.uses(conv_present).is_empty() {
         return None;
     }
     let x_uses = graph.uses(x_id);
@@ -1336,7 +1336,7 @@ fn match_conv_valid_gather(
         return None;
     }
     let concat_out = concat.outputs.first().copied().flatten()?;
-    if graph.outputs.contains(&concat_out) {
+    if graph.outputs().contains(&concat_out) {
         return None;
     }
     let &[(gather_id, 0)] = graph.uses(concat_out).as_slice() else {
@@ -1407,10 +1407,10 @@ fn match_la_valid_where_pair(
     }
     let unwrap_where =
         |val: ValueId, slot: u32| -> Option<(NodeId, ValueId, ValueId, ValueId, Vec<NodeId>)> {
-            if graph.outputs.contains(&val) || graph.uses(val).as_slice() != [(node.id, slot)] {
+            if graph.outputs().contains(&val) || graph.uses(val).as_slice() != [(node.id, slot)] {
                 return None;
             }
-            let wid = graph.value(val).producer?;
+            let wid = graph.value(val).producer()?;
             if skipped.is_some_and(|s| s.contains(&wid)) {
                 return None;
             }
@@ -1473,7 +1473,7 @@ fn elide_terminal_trajectory_slices(graph: &mut Graph) {
             g.replace_node(cid, consumer);
         }
         let mut changed = false;
-        let mut new_outputs = g.outputs.clone();
+        let mut new_outputs = g.outputs().to_vec();
         for out in &mut new_outputs {
             if *out == old {
                 *out = new;
@@ -1511,10 +1511,10 @@ fn elide_terminal_trajectory_slices(graph: &mut Graph) {
         };
         // Scope to terminal graph-output trajectory guards so chained internal
         // `Where` nodes cannot alias or delete another queued replacement.
-        if !graph.outputs.contains(&out) {
+        if !graph.outputs().contains(&out) {
             continue;
         }
-        let Some(WeightRef::Inline(cond_init)) = graph.initializers.get(cond) else {
+        let Some(WeightRef::Inline(cond_init)) = graph.initializers().get(cond) else {
             continue;
         };
         if cond_init.dtype != DataType::Bool || cond_init.data.len() != 1 {
@@ -1525,11 +1525,11 @@ fn elide_terminal_trajectory_slices(graph: &mut Graph) {
         };
         if cond_init.data[0] != 0 {
             if logical_shape(graph, *x).ok().as_deref() == Some(out_shape.as_slice())
-                && !graph.outputs.contains(x)
+                && !graph.outputs().contains(x)
             {
                 where_true.push((node.id, out, *x));
             }
-        } else if let Some(WeightRef::Inline(y_init)) = graph.initializers.get(y)
+        } else if let Some(WeightRef::Inline(y_init)) = graph.initializers().get(y)
             && y_init.dtype == DataType::Float32
             && y_init.data.len() == 4
             && out_shape.iter().try_fold(1usize, |a, &d| a.checked_mul(d)) == Some(1)
@@ -1580,7 +1580,7 @@ fn elide_terminal_trajectory_slices(graph: &mut Graph) {
                 && !node.has_runtime_artifact()
                 && node
                     .output_values()
-                    .all(|vid| !graph.outputs.contains(&vid) && graph.uses(vid).is_empty())
+                    .all(|vid| !graph.outputs().contains(&vid) && graph.uses(vid).is_empty())
         })
         .map(|node| node.id)
         .collect();
@@ -1598,7 +1598,7 @@ fn elide_terminal_trajectory_slices(graph: &mut Graph) {
                 && node.overload.is_empty()
                 && !node.has_runtime_artifact()
                 && node.outputs.get(2).copied().flatten().is_some_and(|traj| {
-                    !graph.outputs.contains(&traj) && graph.uses(traj).is_empty()
+                    !graph.outputs().contains(&traj) && graph.uses(traj).is_empty()
                 })
         })
         .map(|node| node.id)
@@ -1631,7 +1631,7 @@ fn elide_terminal_trajectory_slices(graph: &mut Graph) {
         let Some(out) = node.outputs.first().copied().flatten() else {
             continue;
         };
-        if graph.outputs.contains(&data) || graph.inputs.contains(&data) {
+        if graph.outputs().contains(&data) || graph.inputs().contains(&data) {
             continue;
         }
         let (Ok(data_shape), Ok(out_shape)) =
@@ -1697,7 +1697,7 @@ fn simplify_single_token_valid_prefix(graph: &mut Graph) {
         return;
     }
     let is_named_valid_tokens = |g: &Graph, id: ValueId| -> bool {
-        g.inputs.contains(&id)
+        g.inputs().contains(&id)
             && g.value(id).name.as_deref() == Some("valid_tokens")
             && g.value(id).dtype == DataType::Int64
             && logical_shape(g, id).ok().as_deref() == Some(&[1])
@@ -1713,7 +1713,7 @@ fn simplify_single_token_valid_prefix(graph: &mut Graph) {
             && !node.has_runtime_artifact()
             && let [Some(lhs), Some(rhs)] = node.inputs.as_slice()
             && let Some(out_id) = node.outputs.first().copied().flatten()
-            && !graph.outputs.contains(&out_id)
+            && !graph.outputs().contains(&out_id)
         {
             if is_named_valid_tokens(graph, *rhs)
                 && inline_i64_values(graph, *lhs).as_deref() == Some(&[0, 1])
@@ -1736,7 +1736,7 @@ fn simplify_single_token_valid_prefix(graph: &mut Graph) {
                 let Some(gate_id) = node.inputs.get(slot).copied().flatten() else {
                     continue;
                 };
-                let Some(where_id) = graph.value(gate_id).producer else {
+                let Some(where_id) = graph.value(gate_id).producer() else {
                     continue;
                 };
                 let where_node = graph.node(where_id);
@@ -1783,7 +1783,7 @@ fn simplify_single_token_valid_prefix(graph: &mut Graph) {
         }
     }
     let mut outputs_changed = false;
-    let mut new_outputs = graph.outputs.clone();
+    let mut new_outputs = graph.outputs().to_vec();
     for (gather_out, conv_present) in conv_rewires {
         let consumers: Vec<(NodeId, u32)> = graph.uses(gather_out).to_vec();
         for (cid, slot) in consumers {
@@ -1825,7 +1825,7 @@ fn simplify_single_token_valid_prefix(graph: &mut Graph) {
         let Some(gather_out) = node.outputs.first().copied().flatten() else {
             continue;
         };
-        let Some(concat_id) = graph.value(*data).producer else {
+        let Some(concat_id) = graph.value(*data).producer() else {
             continue;
         };
         let concat = graph.node(concat_id);
@@ -1847,7 +1847,7 @@ fn simplify_single_token_valid_prefix(graph: &mut Graph) {
             continue;
         };
         let raw_indices = if node.op_type == "GatherElements" {
-            let Some(unsq) = graph.value(*indices).producer.map(|id| graph.node(id)) else {
+            let Some(unsq) = graph.value(*indices).producer().map(|id| graph.node(id)) else {
                 continue;
             };
             if !unsq.is_default_domain() || unsq.op_type != "Unsqueeze" {
@@ -2100,9 +2100,9 @@ fn compile_graph(
         graph
     };
     if graph
-        .inputs
+        .inputs()
         .iter()
-        .chain(&graph.outputs)
+        .chain(graph.outputs())
         .any(|&id| graph.value(id).dtype == DataType::Bool)
     {
         return Err(invalid(
@@ -2126,11 +2126,11 @@ fn compile_graph(
     let mut aliased_inputs: std::collections::HashSet<ValueId> = std::collections::HashSet::new();
     let mut in_place_scatter_outputs: std::collections::HashSet<ValueId> =
         std::collections::HashSet::new();
-    for (out_slot, &out_id) in graph.outputs.iter().enumerate() {
+    for (out_slot, &out_id) in graph.outputs().iter().enumerate() {
         if !aliased_outputs.get(out_slot).copied().unwrap_or(false) {
             continue;
         }
-        let Some(prod_id) = graph.value(out_id).producer else {
+        let Some(prod_id) = graph.value(out_id).producer() else {
             continue;
         };
         let prod = graph.node(prod_id);
@@ -2148,8 +2148,8 @@ fn compile_graph(
         let [Some(data), Some(indices), Some(updates)] = prod.inputs.as_slice() else {
             continue;
         };
-        if !graph.inputs.contains(data)
-            || graph.outputs.contains(data)
+        if !graph.inputs().contains(data)
+            || graph.outputs().contains(data)
             || graph.consumers(*data).as_slice() != [prod_id]
         {
             continue;
@@ -2172,7 +2172,7 @@ fn compile_graph(
         };
         let idx_src = graph
             .value(*indices)
-            .producer
+            .producer()
             .and_then(|pid| {
                 let pn = graph.node(pid);
                 scatter_index_expand(graph, pn, graph.effective_opset(pn).unwrap_or(0))
@@ -2320,7 +2320,7 @@ fn compile_graph(
             }
             let pair = |slot: u32| {
                 let output = node.inputs.get(slot as usize).copied().flatten()?;
-                let reshape = graph.node(graph.value(output).producer?);
+                let reshape = graph.node(graph.value(output).producer()?);
                 let [Some(divided), Some(shape)] = reshape.inputs.as_slice() else {
                     return None;
                 };
@@ -2330,14 +2330,14 @@ fn compile_graph(
                     || reshape.has_runtime_artifact()
                     || !reshape.attributes.is_empty()
                     || !graph.is_constant_initializer(*shape)
-                    || graph.outputs.contains(&output)
+                    || graph.outputs().contains(&output)
                     || graph.uses(output).as_slice() != [(node.id, slot)]
-                    || graph.outputs.contains(divided)
+                    || graph.outputs().contains(divided)
                     || graph.uses(*divided).as_slice() != [(reshape.id, 0)]
                 {
                     return None;
                 }
-                let norm = l2_divides.get(&graph.value(*divided).producer?)?;
+                let norm = l2_divides.get(&graph.value(*divided).producer()?)?;
                 Some((norm, reshape.id, output))
             };
             let (q, q_view, q_output) = pair(0)?;
@@ -2354,7 +2354,7 @@ fn compile_graph(
             // consumes every use of the unnormalized tensor.
             let private_input = |norm: &L2Normalization| {
                 let uses = graph.uses(norm.input);
-                !graph.outputs.contains(&norm.input)
+                !graph.outputs().contains(&norm.input)
                     && uses.len() == 3
                     && uses
                         .iter()
@@ -2387,8 +2387,8 @@ fn compile_graph(
         // The SIMD kernel can read a flat bank when each weight row is
         // vector-aligned and the transpose is its only logical consumer.
         if inner % 4 == 0
-            && !graph.outputs.contains(&wide.weights)
-            && !graph.outputs.contains(&wide.rhs)
+            && !graph.outputs().contains(&wide.weights)
+            && !graph.outputs().contains(&wide.rhs)
             && graph.uses(wide.weights).len() == 1
             && graph.uses(wide.rhs).len() == 1
             && let Ok(words) = i32::try_from(wide.layout.bytes / 4)
@@ -2404,8 +2404,8 @@ fn compile_graph(
     let mut chunked = HashMap::new();
     let mut compact = HashMap::new();
     let mut row_bindings = Vec::new();
-    for (slot, &id) in graph.inputs.iter().enumerate() {
-        if (graph.uses(id).is_empty() && !graph.outputs.contains(&id))
+    for (slot, &id) in graph.inputs().iter().enumerate() {
+        if (graph.uses(id).is_empty() && !graph.outputs().contains(&id))
             || logical_shape(graph, id)?.contains(&0)
         {
             continue;
@@ -2586,7 +2586,7 @@ fn compile_graph(
             else {
                 continue;
             };
-            if graph.outputs.contains(norm) || graph.outputs.contains(gate) {
+            if graph.outputs().contains(norm) || graph.outputs().contains(gate) {
                 continue;
             }
             let Some(&tail_id) = tail_by_x.get(norm) else {
@@ -2891,7 +2891,7 @@ fn compile_graph(
             };
             if graph.value(*x).dtype != DataType::Float32
                 || graph.value(*out).dtype != DataType::Float32
-                || graph.value(*w).producer.is_some()
+                || graph.value(*w).producer().is_some()
             {
                 continue;
             }
@@ -2966,9 +2966,9 @@ fn compile_graph(
             for (&gn_id, fusion) in &gated_norms {
                 // Unwrap optional private Reshape between LinearAttention output and RMSNorm input.
                 let (la_out, private_reshape) = if let Some(pid) =
-                    graph.value(fusion.input).producer
+                    graph.value(fusion.input).producer()
                     && !skipped_views.contains(&pid)
-                    && !graph.outputs.contains(&fusion.input)
+                    && !graph.outputs().contains(&fusion.input)
                     && graph.uses(fusion.input).as_slice() == [(fusion.norm, 0)]
                     && graph.node(pid).is_default_domain()
                     && graph.node(pid).op_type == "Reshape"
@@ -2985,12 +2985,12 @@ fn compile_graph(
                     Some(rid) => (rid, 0u32),
                     None => (fusion.norm, 0u32),
                 };
-                if graph.outputs.contains(&la_out)
+                if graph.outputs().contains(&la_out)
                     || graph.uses(la_out).as_slice() != [expected_use]
                 {
                     continue;
                 }
-                let Some(la_id) = graph.value(la_out).producer else {
+                let Some(la_id) = graph.value(la_out).producer() else {
                     continue;
                 };
                 let Some(&la_pos) = order_pos.get(&la_id) else {
@@ -3007,7 +3007,7 @@ fn compile_graph(
                 if la.outputs.first().copied().flatten() != Some(la_out) {
                     continue;
                 }
-                let ready = |vid: ValueId| match graph.value(vid).producer {
+                let ready = |vid: ValueId| match graph.value(vid).producer() {
                     None => true,
                     Some(pid) => order_pos.get(&pid).is_some_and(|&p| p < la_pos),
                 };
@@ -3116,26 +3116,26 @@ fn compile_graph(
                     continue;
                 };
                 // Trace q_in back: q_reshape <- slice0 <- transpose <- conv_out <- conv_id
-                let Some(q_reshape_id) = graph.value(q_in).producer else {
+                let Some(q_reshape_id) = graph.value(q_in).producer() else {
                     continue;
                 };
                 let q_reshape = graph.node(q_reshape_id);
                 let Some(q_slice_out) = q_reshape.inputs.first().copied().flatten() else {
                     continue;
                 };
-                let Some(q_slice_id) = graph.value(q_slice_out).producer else {
+                let Some(q_slice_id) = graph.value(q_slice_out).producer() else {
                     continue;
                 };
                 let Some(tp_out) = graph.node(q_slice_id).inputs.first().copied().flatten() else {
                     continue;
                 };
-                let Some(tp_id) = graph.value(tp_out).producer else {
+                let Some(tp_id) = graph.value(tp_out).producer() else {
                     continue;
                 };
                 let Some(conv_out) = graph.node(tp_id).inputs.first().copied().flatten() else {
                     continue;
                 };
-                let Some(conv_id) = graph.value(conv_out).producer else {
+                let Some(conv_id) = graph.value(conv_out).producer() else {
                     continue;
                 };
                 if skipped_views.contains(&conv_id) {
@@ -3228,14 +3228,14 @@ fn compile_graph(
                 // (`v2 -> [optional Reshape] -> Transpose([0,1,3,2,4]) -> Reshape -> la_v_in`).
                 let mut extra_skip = vec![conv_id, tp_id, s0, s1, s2, qr_id, kr_id];
                 let value_view = if la_v_in == v2 {
-                    if graph.outputs.contains(&v2) || graph.uses(v2).as_slice() != [(la_id, 2)] {
+                    if graph.outputs().contains(&v2) || graph.uses(v2).as_slice() != [(la_id, 2)] {
                         continue;
                     }
                     None
                 } else if let Some((v_src, [vg, vc, vw])) = packed_head_view(graph, la_v_in)
                     && vw == head_dim
                     && vg * vc == sh as i32
-                    && !graph.outputs.contains(&la_v_in)
+                    && !graph.outputs().contains(&la_v_in)
                     && graph.uses(la_v_in).as_slice() == [(la_id, 2)]
                 {
                     let la_opset = graph.effective_opset(la).unwrap_or(0);
@@ -3244,10 +3244,10 @@ fn compile_graph(
                     {
                         continue;
                     }
-                    let v_out_reshape = graph.value(la_v_in).producer.unwrap();
+                    let v_out_reshape = graph.value(la_v_in).producer().unwrap();
                     let v_perm_val = graph.node(v_out_reshape).inputs[0].unwrap();
-                    let v_perm_node = graph.value(v_perm_val).producer.unwrap();
-                    if graph.outputs.contains(&v_perm_val)
+                    let v_perm_node = graph.value(v_perm_val).producer().unwrap();
+                    if graph.outputs().contains(&v_perm_val)
                         || graph.uses(v_perm_val).as_slice() != [(v_out_reshape, 0)]
                     {
                         continue;
@@ -3255,18 +3255,18 @@ fn compile_graph(
                     extra_skip.push(v_out_reshape);
                     extra_skip.push(v_perm_node);
                     if v_src == v2 {
-                        if graph.outputs.contains(&v2)
+                        if graph.outputs().contains(&v2)
                             || graph.uses(v2).as_slice() != [(v_perm_node, 0)]
                         {
                             continue;
                         }
-                    } else if let Some(v_in_reshape) = graph.value(v_src).producer
+                    } else if let Some(v_in_reshape) = graph.value(v_src).producer()
                         && graph.node(v_in_reshape).is_default_domain()
                         && graph.node(v_in_reshape).op_type == "Reshape"
                         && graph.node(v_in_reshape).inputs.first().copied().flatten() == Some(v2)
-                        && !graph.outputs.contains(&v_src)
+                        && !graph.outputs().contains(&v_src)
                         && graph.uses(v_src).as_slice() == [(v_perm_node, 0)]
-                        && !graph.outputs.contains(&v2)
+                        && !graph.outputs().contains(&v2)
                         && graph.uses(v2).as_slice() == [(v_in_reshape, 0)]
                     {
                         extra_skip.push(v_in_reshape);
@@ -3278,7 +3278,7 @@ fn compile_graph(
                     continue;
                 };
                 // Ensure conv_present is not consumed before la_pos and all conv inputs are ready before la_pos.
-                let ready = |vid: ValueId| match graph.value(vid).producer {
+                let ready = |vid: ValueId| match graph.value(vid).producer() {
                     None => true,
                     Some(pid) => order_pos.get(&pid).is_some_and(|&p| p < la_pos),
                 };
@@ -3323,9 +3323,9 @@ fn compile_graph(
             for (&sg_id, sg) in &q8_split_gates {
                 if let Some(&kv_id) = kv_by_act.get(&sg.activation) {
                     let kv = &q8_kv_pairs[&kv_id];
-                    if graph.value(sg.weights).producer.is_none()
-                        && graph.value(kv.weights_a).producer.is_none()
-                        && graph.value(kv.weights_b).producer.is_none()
+                    if graph.value(sg.weights).producer().is_none()
+                        && graph.value(kv.weights_a).producer().is_none()
+                        && graph.value(kv.weights_b).producer().is_none()
                     {
                         matched.push((sg_id, kv_id));
                     }
@@ -3360,8 +3360,8 @@ fn compile_graph(
                     && depth.is_multiple_of(32)
                     && depth / 32 >= 32
                     && cols.is_multiple_of(4)
-                    && graph.value(sw.gate_weights).producer.is_none()
-                    && graph.value(sw.up_weights).producer.is_none()
+                    && graph.value(sw.gate_weights).producer().is_none()
+                    && graph.value(sw.up_weights).producer().is_none()
                 {
                     sw_by_act.insert(sw.activation, sw_id);
                 }
@@ -3369,8 +3369,8 @@ fn compile_graph(
             let mut matched = Vec::new();
             for (&pm_id, &[wide, gate]) in &paired_matmuls {
                 if skipped_views.contains(&pm_id)
-                    || graph.value(wide.weights).producer.is_some()
-                    || graph.value(gate.weights).producer.is_some()
+                    || graph.value(wide.weights).producer().is_some()
+                    || graph.value(gate.weights).producer().is_some()
                 {
                     continue;
                 }
@@ -3465,7 +3465,7 @@ fn compile_graph(
                 if let Some(&p) = anchor_pos_by_val.get(&vid) {
                     return Some(p);
                 }
-                match graph.value(vid).producer {
+                match graph.value(vid).producer() {
                     None => Some(0),
                     Some(pid) => order_pos.get(&pid).copied(),
                 }
@@ -3480,18 +3480,18 @@ fn compile_graph(
                     continue;
                 };
                 for &(moe_val, sh_val) in &[(*b0, *b1), (*b1, *b0)] {
-                    let Some(sh_id) = graph.value(sh_val).producer else {
+                    let Some(sh_id) = graph.value(sh_val).producer() else {
                         continue;
                     };
                     let Some(sh_gated) = q8_gated_projs.get(&sh_id) else {
                         continue;
                     };
-                    if graph.outputs.contains(&sh_val) || graph.uses(sh_val).len() != 1 {
+                    if graph.outputs().contains(&sh_val) || graph.uses(sh_val).len() != 1 {
                         continue;
                     }
                     // Unwrap optional private Reshape on MoE down mixture output.
-                    let pg_out = if let Some(pid) = graph.value(moe_val).producer
-                        && !graph.outputs.contains(&moe_val)
+                    let pg_out = if let Some(pid) = graph.value(moe_val).producer()
+                        && !graph.outputs().contains(&moe_val)
                         && graph.uses(moe_val).len() == 1
                         && graph.node(pid).is_default_domain()
                         && graph.node(pid).op_type == "Reshape"
@@ -3504,10 +3504,10 @@ fn compile_graph(
                     } else {
                         moe_val
                     };
-                    if graph.outputs.contains(&pg_out) || graph.uses(pg_out).len() != 1 {
+                    if graph.outputs().contains(&pg_out) || graph.uses(pg_out).len() != 1 {
                         continue;
                     }
-                    let Some(pg_id) = graph.value(pg_out).producer else {
+                    let Some(pg_id) = graph.value(pg_out).producer() else {
                         continue;
                     };
                     let Some(&pg_pos) = order_pos.get(&pg_id) else {
@@ -3593,8 +3593,8 @@ fn compile_graph(
         {
             let mut matched_rg = Vec::new();
             for (&topk_id, router) in &routers {
-                if graph.outputs.contains(&router.weights)
-                    || graph.outputs.contains(&router.indices)
+                if graph.outputs().contains(&router.weights)
+                    || graph.outputs().contains(&router.indices)
                 {
                     continue;
                 }
@@ -3689,7 +3689,7 @@ fn compile_graph(
         valid_mask_candidates.push((pair.mask_id, pair.mask_nodes));
     }
     for (mask_id, mask_nodes) in valid_mask_candidates {
-        if !graph.outputs.contains(&mask_id)
+        if !graph.outputs().contains(&mask_id)
             && graph
                 .uses(mask_id)
                 .iter()
@@ -3697,7 +3697,7 @@ fn compile_graph(
         {
             for nid in mask_nodes {
                 let outs_dead = graph.node(nid).output_values().all(|vid| {
-                    !graph.outputs.contains(&vid)
+                    !graph.outputs().contains(&vid)
                         && graph
                             .uses(vid)
                             .iter()
@@ -3803,13 +3803,13 @@ fn compile_graph(
             .flatten()
             .and_then(|past_id| match_conv_valid_gather(graph, node, *x_id, past_id, 3))
             .filter(|(vt_id, ..)| graph.value(*vt_id).name.as_deref() == Some("valid_tokens"));
-        if graph.outputs.contains(x_id) || graph.outputs.contains(y_id) {
+        if graph.outputs().contains(x_id) || graph.outputs().contains(y_id) {
             continue;
         }
         if valid_gather.is_none() && graph.uses(*x_id).as_slice() != [(node.id, 0)] {
             continue;
         }
-        let Some(in_tid) = graph.value(*x_id).producer else {
+        let Some(in_tid) = graph.value(*x_id).producer() else {
             continue;
         };
         let y_uses = graph.uses(*y_id);
@@ -3864,7 +3864,7 @@ fn compile_graph(
     }
     for add_id in conv_valid_add_candidates {
         let outs_dead = graph.node(add_id).output_values().all(|vid| {
-            !graph.outputs.contains(&vid)
+            !graph.outputs().contains(&vid)
                 && graph
                     .uses(vid)
                     .iter()
@@ -3905,7 +3905,7 @@ fn compile_graph(
                 if fusion.streams != 4 || fusion.width % 4 != 0 || fusion.width > 2048 {
                     continue;
                 }
-                let Some(wb_id) = graph.value(fusion.input).producer else {
+                let Some(wb_id) = graph.value(fusion.input).producer() else {
                     continue;
                 };
                 let Some(&wb_pos) = order_pos.get(&wb_id) else {
@@ -3942,14 +3942,14 @@ fn compile_graph(
                 // topological order, or a constant-shape Reshape of an already-ready
                 // flat/grouped weight (whose storage_view emit_with_grouped_rms reads directly).
                 let scale_ready = |vid: ValueId| -> bool {
-                    match graph.value(vid).producer {
+                    match graph.value(vid).producer() {
                         None => true,
                         Some(pid) => order_pos.get(&pid).is_some_and(|&p| p < wb_pos),
                     }
                 };
                 let (effective_scale, skip_scale_reshape) = if scale_ready(fusion.scale) {
                     (fusion.scale, None)
-                } else if let Some(spid) = graph.value(fusion.scale).producer
+                } else if let Some(spid) = graph.value(fusion.scale).producer()
                     && !skipped_views.contains(&spid)
                 {
                     let sn = graph.node(spid);
@@ -3965,7 +3965,7 @@ fn compile_graph(
                         && (rt.shape() == [1, 1, 1, fusion.streams * fusion.width]
                             || rt.shape() == [1, 1, fusion.streams, fusion.width])
                     {
-                        let private_scale = !graph.outputs.contains(&fusion.scale)
+                        let private_scale = !graph.outputs().contains(&fusion.scale)
                             && graph.uses(fusion.scale).as_slice() == [(fusion.norm, 1)];
                         (*raw_scale, private_scale.then_some(spid))
                     } else {
@@ -4104,7 +4104,7 @@ fn compile_graph(
             // Resolve broadcast Expand on `indices` (which `broadcast_indices` records during lowering).
             let idx_src = graph
                 .value(*indices)
-                .producer
+                .producer()
                 .and_then(|pid| {
                     let pn = graph.node(pid);
                     scatter_index_expand(graph, pn, graph.effective_opset(pn).unwrap_or(0))
@@ -5200,10 +5200,10 @@ MAIN_FUNCTION($0) {{
             && node.is_default_domain()
             && node.op_type == "Transpose"
             && let [Some(permuted)] = node.outputs.as_slice()
-            && !graph.outputs.contains(permuted)
+            && !graph.outputs().contains(permuted)
             && let [(reshape, 0)] = graph.uses(*permuted).as_slice()
             && let [Some(flattened)] = graph.node(*reshape).outputs.as_slice()
-            && !graph.outputs.contains(flattened)
+            && !graph.outputs().contains(flattened)
             && let Some((source, [groups, channels, width])) = packed_head_view(graph, *flattened)
             && let consumers = graph.uses(*flattened)
             && !consumers.is_empty()
@@ -5831,7 +5831,7 @@ MAIN_FUNCTION($0) {{
                         std::collections::hash_map::Entry::Vacant(entry) => {
                             let fused_limit = graph
                                 .value(mask)
-                                .producer
+                                .producer()
                                 .map(|id| graph.node(id))
                                 .filter(|node| {
                                     node.is_default_domain() && node.op_type == "Unsqueeze"
@@ -6321,7 +6321,7 @@ MAIN_FUNCTION($0) {{
         values.insert(*output, result);
     }
     let mut outputs = graph
-        .outputs
+        .outputs()
         .iter()
         .map(|&id| {
             let value = bind_value(graph, &mut builder, &mut values, id)?;
@@ -6362,12 +6362,12 @@ fn bind_value(
         return Ok(value.clone());
     }
     let Some(WeightRef::Inline(data)) = graph
-        .initializers
+        .initializers()
         .get(&id)
         .filter(|_| graph.is_constant_initializer(id))
     else {
         let value = graph.value(id);
-        let source = match (value.producer, graph.initializers.get(&id)) {
+        let source = match (value.producer(), graph.initializers().get(&id)) {
             (Some(producer), _) => format!(
                 "produced by {producer:?} ({})",
                 graph.node(producer).op_type
@@ -6379,7 +6379,7 @@ fn bind_value(
             (None, Some(WeightRef::Inline(_))) => {
                 "initializer is an overridable graph input".into()
             }
-            (None, None) if graph.inputs.contains(&id) => "graph input has no Drift storage".into(),
+            (None, None) if graph.inputs().contains(&id) => "graph input has no Drift storage".into(),
             (None, None) => "no producer or initializer".into(),
         };
         return Err(invalid(format!(
@@ -6419,14 +6419,14 @@ fn shape_dependencies(graph: &Graph, value: ValueId) -> String {
             continue;
         }
         let value = graph.value(id);
-        let producer = value.producer.map(|id| graph.node(id));
+        let producer = value.producer().map(|id| graph.node(id));
         let source = match producer {
             Some(node) => {
                 pending.extend(node.input_values());
                 format!("{} {:?}", node.op_type, node.id)
             }
             None if graph.is_initializer(id) => "initializer".into(),
-            None if graph.inputs.contains(&id) => "boundary input".into(),
+            None if graph.inputs().contains(&id) => "boundary input".into(),
             None => "unbound".into(),
         };
         let _ = write!(
@@ -6445,7 +6445,7 @@ pub(super) fn logical_shape(graph: &Graph, id: ValueId) -> Result<Vec<usize>> {
         .tensor_shape()
         .and_then(|shape| as_static_shape(shape))
         .ok_or_else(|| {
-            let producer = value.producer.map(|id| (id, graph.node(id).op_type.as_str()));
+            let producer = value.producer().map(|id| (id, graph.node(id).op_type.as_str()));
             invalid(format!(
                 "whole-graph value {id:?} {:?} with shape {:?} from {producer:?} needs concrete extents before compilation; shape dependencies{}",
                 value.name, value.tensor_shape(), shape_dependencies(graph, id)
@@ -6602,12 +6602,12 @@ fn packed_scatter_casts(graph: &Graph, aliased_outputs: &[bool]) -> HashMap<Valu
             if [data, updates, output]
                 .into_iter()
                 .any(|&id| graph.value(id).dtype != narrow_dtype)
-                || graph.outputs.contains(updates)
+                || graph.outputs().contains(updates)
                 || graph.uses(*updates).as_slice() != [(node.id, 2)]
             {
                 return None;
             }
-            let cast = graph.node(graph.value(*updates).producer?);
+            let cast = graph.node(graph.value(*updates).producer()?);
             let ([Some(source)], [Some(target)]) =
                 (cast.inputs.as_slice(), cast.outputs.as_slice())
             else {
@@ -6626,7 +6626,7 @@ fn packed_scatter_casts(graph: &Graph, aliased_outputs: &[bool]) -> HashMap<Valu
             let update_shape = logical_shape(graph, *updates).ok()?;
             let axis = crate::scatter::elements_axis(node, data_shape.len())?;
             let is_aliased = graph
-                .outputs
+                .outputs()
                 .iter()
                 .position(|&id| id == *output)
                 .is_some_and(|slot| aliased_outputs.get(slot).copied().unwrap_or(false));
@@ -6649,7 +6649,7 @@ fn packed_scatter_casts(graph: &Graph, aliased_outputs: &[bool]) -> HashMap<Valu
             {
                 return None;
             }
-            let expand = graph.node(graph.value(*indices).producer?);
+            let expand = graph.node(graph.value(*indices).producer()?);
             let (index_source, _, _) =
                 scatter_index_expand(graph, expand, graph.effective_opset(expand)?)?;
             let index_shape = logical_shape(graph, index_source).ok()?;
@@ -6705,7 +6705,7 @@ fn scatter_index_expand(
         .iter()
         .filter(|&&id| reads_scatter_index(graph, graph.node(id), *expanded))
         .count();
-    let elide = !graph.outputs.contains(expanded) && scatter_consumers == consumers.len();
+    let elide = !graph.outputs().contains(expanded) && scatter_consumers == consumers.len();
     (scatter_consumers != 0).then_some((*input, *expanded, elide))
 }
 
@@ -6851,7 +6851,7 @@ fn l2_square_reduction(
     {
         return None;
     }
-    let WeightRef::Inline(data) = graph.initializers.get(&epsilon)? else {
+    let WeightRef::Inline(data) = graph.initializers().get(&epsilon)? else {
         return None;
     };
     if data.dtype != DataType::Float32 || !matches!(data.dims.as_slice(), [] | [1]) {
@@ -6901,7 +6901,7 @@ fn constant_i64_tensor(graph: &Graph, node: &Node, slot: usize, rank: usize) -> 
             format!("input slot {slot} requires an immutable rank-{rank} INT64 parameter"),
         )
     })?;
-    if let Some(WeightRef::Inline(tensor)) = graph.initializers.get(&id)
+    if let Some(WeightRef::Inline(tensor)) = graph.initializers().get(&id)
         && graph.is_constant_initializer(id)
     {
         if tensor.dtype != DataType::Int64
@@ -6916,7 +6916,7 @@ fn constant_i64_tensor(graph: &Graph, node: &Node, slot: usize, rank: usize) -> 
         return onnx_runtime_ir::read_vec_le::<i64>(&tensor.data)
             .map_err(|error| unsupported(node, error));
     }
-    if let Some(producer_id) = graph.value(id).producer {
+    if let Some(producer_id) = graph.value(id).producer() {
         let producer = graph.node(producer_id);
         if producer.is_default_domain() && producer.op_type == "Constant" {
             if let Some(onnx_runtime_ir::Attribute::Tensor(tensor)) = producer.attr("value") {
@@ -7306,7 +7306,7 @@ fn emit_view(
 // The producer has already been lowered, so its constant mode, output
 // geometry and immutable fill were validated by emit_pad.
 fn constant_pad_tail(graph: &Graph, value: ValueId, shape: &[usize]) -> Option<usize> {
-    let pad = graph.node(graph.value(value).producer?);
+    let pad = graph.node(graph.value(value).producer()?);
     if !pad.is_default_domain()
         || pad.op_type != "Pad"
         || !pad.overload.is_empty()
@@ -7386,7 +7386,7 @@ fn emit_pad(
     }
     let fill = if let Some(Some(id)) = node.inputs.get(2) {
         let Some(WeightRef::Inline(value)) = graph
-            .initializers
+            .initializers()
             .get(id)
             .filter(|_| graph.is_constant_initializer(*id))
         else {
@@ -7593,7 +7593,7 @@ fn match_flat_stream_rms(
         || !reshape.attributes.is_empty()
         || !graph.is_constant_initializer(target)
         || !graph.is_constant_initializer(expand_shape)
-        || graph.outputs.contains(&normalized)
+        || graph.outputs().contains(&normalized)
         || graph.uses(normalized).as_slice() != [(flatten.id, 0)]
         || norm.attr("axis").and_then(|v| v.as_int()) != Some(-1)
         || norm
@@ -7633,7 +7633,7 @@ fn match_flat_stream_rms(
         tokens,
         streams,
         width,
-        private_input_view: (!graph.outputs.contains(&expanded)
+        private_input_view: (!graph.outputs().contains(&expanded)
             && graph.uses(expanded).as_slice() == [(norm.id, 0)])
         .then_some(reshape.id),
     })
@@ -7663,13 +7663,13 @@ fn unwrap_private_channel_slice(
 ) -> Option<(Vec<NodeId>, ValueId, i32)> {
     let mut to_skip = Vec::new();
     for _ in 0..4 {
-        if graph.outputs.contains(&val) || graph.value(val).is_graph_input {
+        if graph.outputs().contains(&val) || graph.value(val).is_graph_input() {
             return None;
         }
         if graph.uses(val).len() != 1 {
             return None;
         }
-        let node = graph.try_node(graph.value(val).producer?)?;
+        let node = graph.try_node(graph.value(val).producer()?)?;
         if skipped.contains(&node.id)
             || !node.is_default_domain()
             || !node.overload.is_empty()
@@ -7935,10 +7935,10 @@ fn match_recurrent_gates(
     if spec.scalar_gate_heads(5) != Some(heads) || heads % 4 != 0 {
         return None;
     }
-    let producer = |id| graph.value(id).producer.and_then(|nid| graph.try_node(nid));
+    let producer = |id| graph.value(id).producer().and_then(|nid| graph.try_node(nid));
     let private_to = |id: ValueId, consumer: NodeId, slot: u32| {
-        !graph.outputs.contains(&id)
-            && !graph.value(id).is_graph_input
+        !graph.outputs().contains(&id)
+            && !graph.value(id).is_graph_input()
             && graph.uses(id).as_slice() == [(consumer, slot)]
     };
     let plain = |n: &Node, op: &str| {
@@ -8222,7 +8222,7 @@ fn match_q8_split_gate(
     else {
         return None;
     };
-    if graph.value(*w).dtype != DataType::Uint8 || graph.outputs.contains(proj_out) {
+    if graph.value(*w).dtype != DataType::Uint8 || graph.outputs().contains(proj_out) {
         return None;
     }
     let in_shape = logical_shape(graph, *x).ok()?;
@@ -8249,7 +8249,7 @@ fn match_q8_split_gate(
     let [Some(grouped)] = reshape.outputs.as_slice() else {
         return None;
     };
-    if !graph.is_constant_initializer(*shape_init) || graph.outputs.contains(grouped) {
+    if !graph.is_constant_initializer(*shape_init) || graph.outputs().contains(grouped) {
         return None;
     }
     let grouped_shape = logical_shape(graph, *grouped).ok()?;
@@ -8314,7 +8314,7 @@ fn match_q8_split_gate(
     // Optionally absorb a private trailing Reshape on out0 (e.g. [1,1,16,256] -> [1,1,4096] -> [1,1,16,256])
     // only if it keeps the exact [1,1,groups,half_w] wire or flat wire.
     let absorb_private_reshape = |val: &mut ValueId, skip: &mut Vec<NodeId>| {
-        if graph.outputs.contains(val) {
+        if graph.outputs().contains(val) {
             return;
         }
         let uses = graph.uses(*val);
@@ -8339,7 +8339,7 @@ fn match_q8_split_gate(
 
     // Optionally absorb a private Sigmoid on out1 (the QSA attention gate!).
     let mut apply_sigmoid = false;
-    if !graph.outputs.contains(&out1)
+    if !graph.outputs().contains(&out1)
         && let [(sig_id, 0)] = graph.uses(out1).as_slice()
     {
         let sig = graph.node(*sig_id);
@@ -8414,8 +8414,8 @@ fn match_q8_vector_input_gate(
     if graph.value(*weights).dtype != DataType::Uint8
         || graph.value(*mul_out).dtype != DataType::Float32
         || graph.value(*output).dtype != DataType::Float32
-        || graph.outputs.contains(mul_out)
-        || graph.value(*mul_out).is_graph_input
+        || graph.outputs().contains(mul_out)
+        || graph.value(*mul_out).is_graph_input()
         || graph.uses(*mul_out).as_slice() != [(proj.id, 0)]
     {
         return None;
@@ -8425,7 +8425,7 @@ fn match_q8_vector_input_gate(
     if depth != k || onnx_runtime_ir::checked_numel(prefix) != Some(1) {
         return None;
     }
-    let mul_id = graph.value(*mul_out).producer?;
+    let mul_id = graph.value(*mul_out).producer()?;
     if skipped.contains(&mul_id) {
         return None;
     }
@@ -8451,13 +8451,13 @@ fn match_q8_vector_input_gate(
     }
     let try_unwrap_view =
         |val: ValueId, consumer: NodeId, slot: u32| -> Option<(ValueId, Vec<NodeId>)> {
-            if graph.outputs.contains(&val)
-                || graph.value(val).is_graph_input
+            if graph.outputs().contains(&val)
+                || graph.value(val).is_graph_input()
                 || graph.uses(val).as_slice() != [(consumer, slot)]
             {
                 return None;
             }
-            let nid = graph.value(val).producer?;
+            let nid = graph.value(val).producer()?;
             if skipped.contains(&nid) {
                 return None;
             }
@@ -8478,10 +8478,10 @@ fn match_q8_vector_input_gate(
             let mut extra = vec![nid];
             let mut cur = *src;
             // Also unwrap a private no-op Transpose([0, 2, 1, 3]) on [1, H, 1, D] <-> [1, 1, H, D].
-            if !graph.outputs.contains(&cur)
-                && !graph.value(cur).is_graph_input
+            if !graph.outputs().contains(&cur)
+                && !graph.value(cur).is_graph_input()
                 && graph.uses(cur).as_slice() == [(nid, 0)]
-                && let Some(tid) = graph.value(cur).producer
+                && let Some(tid) = graph.value(cur).producer()
                 && !skipped.contains(&tid)
             {
                 let tn = graph.node(tid);
@@ -8757,7 +8757,7 @@ fn router_projection(
     {
         return None;
     }
-    let WeightRef::Inline(floor) = graph.initializers.get(&minimum)? else {
+    let WeightRef::Inline(floor) = graph.initializers().get(&minimum)? else {
         return None;
     };
     if floor.dtype != DataType::Float32 {
@@ -8801,7 +8801,7 @@ fn packed_head_view(graph: &Graph, input: ValueId) -> Option<(ValueId, [i32; 3])
     let producer = |value| {
         graph
             .value(value)
-            .producer
+            .producer()
             .and_then(|id| graph.try_node(id))
     };
     let reshape = producer(input)?;
@@ -9582,7 +9582,7 @@ fn has_symbolic_shapes(graph: &Graph) -> bool {
 
 pub(crate) fn prepare(api: Api, graph: &Graph) -> Result<Box<dyn Kernel>> {
     if has_symbolic_shapes(graph) {
-        if graph.inputs.iter().all(|&id| {
+        if graph.inputs().iter().all(|&id| {
             graph
                 .value(id)
                 .tensor_shape()
@@ -9614,11 +9614,11 @@ pub(crate) fn prepare(api: Api, graph: &Graph) -> Result<Box<dyn Kernel>> {
 
 fn mapped_weight_slots(graph: &Graph) -> Vec<usize> {
     graph
-        .inputs
+        .inputs()
         .iter()
         .enumerate()
         .filter_map(|(slot, &id)| {
-            (graph.initializers.contains_key(&id)
+            (graph.initializers().contains_key(&id)
                 || matches!(
                     graph.value(id).dtype,
                     DataType::Uint8
@@ -9635,8 +9635,8 @@ fn mapped_weight_slots(graph: &Graph) -> Vec<usize> {
 /// in the symbolic partition graph that are safe for single-row in-place host aliasing.
 fn discover_host_alias_pairs(graph: &Graph) -> Vec<(usize, usize, ValueId)> {
     let mut pairs = Vec::new();
-    for (out_slot, &out_id) in graph.outputs.iter().enumerate() {
-        let Some(prod_id) = graph.value(out_id).producer else {
+    for (out_slot, &out_id) in graph.outputs().iter().enumerate() {
+        let Some(prod_id) = graph.value(out_id).producer() else {
             continue;
         };
         let prod = graph.node(prod_id);
@@ -9654,10 +9654,10 @@ fn discover_host_alias_pairs(graph: &Graph) -> Vec<(usize, usize, ValueId)> {
         let [Some(data), Some(indices), Some(updates)] = prod.inputs.as_slice() else {
             continue;
         };
-        let Some(in_slot) = graph.inputs.iter().position(|&id| id == *data) else {
+        let Some(in_slot) = graph.inputs().iter().position(|&id| id == *data) else {
             continue;
         };
-        if graph.outputs.contains(data) || graph.consumers(*data).as_slice() != [prod_id] {
+        if graph.outputs().contains(data) || graph.consumers(*data).as_slice() != [prod_id] {
             continue;
         }
         let dtype = graph.value(*data).dtype;
@@ -9685,7 +9685,7 @@ fn discover_host_alias_pairs(graph: &Graph) -> Vec<(usize, usize, ValueId)> {
         // Trace `indices` back through Expand/Unsqueeze/Reshape to its root graph input.
         let mut cur = *indices;
         for _ in 0..4 {
-            let Some(pid) = graph.value(cur).producer else {
+            let Some(pid) = graph.value(cur).producer() else {
                 break;
             };
             let pn = graph.node(pid);
@@ -9698,7 +9698,7 @@ fn discover_host_alias_pairs(graph: &Graph) -> Vec<(usize, usize, ValueId)> {
                 break;
             }
         }
-        if graph.inputs.contains(&cur) {
+        if graph.inputs().contains(&cur) {
             pairs.push((in_slot, out_slot, cur));
         }
     }
@@ -9732,10 +9732,10 @@ impl SymbolicGraph {
         self.host_alias_pairs
             .iter()
             .any(|&(in_slot, out_slot, slot_id)| {
-                self.graph.value(self.graph.inputs[in_slot]).name.as_deref() == Some(input)
+                self.graph.value(self.graph.inputs()[in_slot]).name.as_deref() == Some(input)
                     && self
                         .graph
-                        .value(self.graph.outputs[out_slot])
+                        .value(self.graph.outputs()[out_slot])
                         .name
                         .as_deref()
                         == Some(output)
@@ -9863,13 +9863,13 @@ impl SymbolicGraph {
     ) -> Result<HashMap<onnx_runtime_ir::SymbolId, usize>> {
         use onnx_runtime_ir::Dim;
 
-        if inputs.len() != self.graph.inputs.len() {
+        if inputs.len() != self.graph.inputs().len() {
             return Err(invalid(
                 "whole graph concrete input count differs from its declaration",
             ));
         }
         let mut bindings = HashMap::new();
-        for (slot, (&id, actual)) in self.graph.inputs.iter().zip(inputs).enumerate() {
+        for (slot, (&id, actual)) in self.graph.inputs().iter().zip(inputs).enumerate() {
             let port = self.graph.value(id);
             let shape = port
                 .tensor_shape()
@@ -10000,7 +10000,7 @@ impl Kernel for SymbolicGraph {
         }
         let directly_bound = self
             .graph
-            .outputs
+            .outputs()
             .iter()
             .map(|&id| {
                 self.graph
@@ -10020,7 +10020,7 @@ impl Kernel for SymbolicGraph {
 
         let graph = self.specialize(&bindings)?;
         let outputs = graph
-            .outputs
+            .outputs()
             .iter()
             .map(|&id| logical_shape(&graph, id))
             .collect::<Result<Vec<_>>>()?;
@@ -10217,8 +10217,8 @@ fn prepare_graph_kernel(
             })
             .collect::<Result<Vec<_>>>()
     };
-    let input_meta = shapes(&graph.inputs)?;
-    let output_meta = shapes(&graph.outputs)?;
+    let input_meta = shapes(graph.inputs())?;
+    let output_meta = shapes(graph.outputs())?;
     let input_bytes: Vec<usize> = input_meta.iter().map(|(_, _, b)| *b).collect();
     let output_bytes: Vec<usize> = output_meta.iter().map(|(_, _, b)| *b).collect();
     let input_shapes: Vec<(DataType, Vec<usize>)> =
@@ -10241,17 +10241,17 @@ fn prepare_graph_kernel(
         Vec::new()
     };
     let weight_inputs = graph
-        .inputs
+        .inputs()
         .iter()
-        .map(|&id| graph.initializers.contains_key(&id))
+        .map(|&id| graph.initializers().contains_key(&id))
         .collect();
     let subgroup = capabilities & u64::from(ffi::NXRT_DRIFT_FFI_SUBGROUP_32) != 0;
     let state_layouts = recurrent_boundary_layouts(graph, subgroup)?;
     let boundary_pair = |node: &Node, input_port, output_port| {
         let past = node.inputs.get(input_port).copied().flatten()?;
         let present = node.outputs.get(output_port).copied().flatten()?;
-        let input = graph.inputs.iter().position(|&id| id == past)?;
-        let output = graph.outputs.iter().position(|&id| id == present)?;
+        let input = graph.inputs().iter().position(|&id| id == past)?;
+        let output = graph.outputs().iter().position(|&id| id == present)?;
         Some((past, present, input, output))
     };
     let mut state_pairs = Vec::new();

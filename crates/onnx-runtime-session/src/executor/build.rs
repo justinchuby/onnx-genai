@@ -15,11 +15,11 @@ pub(crate) fn prepare_execution(graph: &mut Graph) -> Result<()> {
 }
 
 pub(crate) fn ensure_execution_supported(graph: &Graph) -> Result<()> {
-    if !graph.sparse_initializers.is_empty() {
+    if !graph.sparse_initializers().is_empty() {
         return Err(SessionError::UnsupportedModel {
             reason: format!(
                 "{} sparse initializer(s) are present; convert them to dense TensorProto initializers before creating a session",
-                graph.sparse_initializers.len()
+                graph.sparse_initializers().len()
             ),
         });
     }
@@ -141,7 +141,7 @@ pub(super) fn rewrite_kv_capacity_appends(graph: &mut Graph, ep: &dyn ExecutionP
     // any export that never threads position ids to begin with) has nothing
     // for the rewrite to bind, so bail before even running the classifier.
     let Some(position_ids) = graph
-        .inputs
+        .inputs()
         .iter()
         .copied()
         .find(|&value| graph.value(value).name.as_deref() == Some("position_ids"))
@@ -275,31 +275,31 @@ pub(super) fn validate_if_branch_outputs(graph: &Graph, node: &Node) -> Result<(
         return Ok(());
     };
 
-    if then_branch.outputs.len() != else_branch.outputs.len() {
+    if then_branch.outputs().len() != else_branch.outputs().len() {
         return Err(SessionError::ControlFlow {
             op: "If".to_string(),
             reason: format!(
                 "branches declare different output counts: then_branch has {}, \
                  else_branch has {}",
-                then_branch.outputs.len(),
-                else_branch.outputs.len()
+                then_branch.outputs().len(),
+                else_branch.outputs().len()
             ),
         });
     }
-    if then_branch.outputs.len() != node.outputs.len() {
+    if then_branch.outputs().len() != node.outputs.len() {
         return Err(SessionError::ControlFlow {
             op: "If".to_string(),
             reason: format!(
                 "node declares {} output(s), but each branch declares {}",
                 node.outputs.len(),
-                then_branch.outputs.len()
+                then_branch.outputs().len()
             ),
         });
     }
     for (index, (&then_output, &else_output)) in then_branch
-        .outputs
+        .outputs()
         .iter()
-        .zip(&else_branch.outputs)
+        .zip(else_branch.outputs())
         .enumerate()
     {
         if then_branch.value_type_is_known(then_output)
@@ -850,7 +850,7 @@ pub(super) fn build_lazy_weight_handles_and_candidates(
     }
     let mut candidates = HashMap::new();
     for (value, layouts) in declarations {
-        if let Some(catalog) = weights.expert_region_catalog(&graph.initializers[&value], layouts) {
+        if let Some(catalog) = weights.expert_region_catalog(&graph.initializers()[&value], layouts) {
             candidates.insert(value, catalog);
         }
     }
@@ -866,7 +866,7 @@ pub(super) fn build_lazy_weight_handles_and_candidates(
     {
         let value = candidate.value;
         let boundary = candidate.boundary;
-        let weight = &graph.initializers[&value];
+        let weight = &graph.initializers()[&value];
         let Some((mapping_id, offset, len)) = weights.external_mmap_provenance(weight) else {
             continue;
         };
@@ -952,7 +952,7 @@ pub(super) fn finalized_expert_banks(
                     };
                     let catalog = catalogs.get(value)?;
                     let onnx_runtime_ir::WeightRef::External { path, .. } =
-                        graph.initializers.get(value)?
+                        graph.initializers().get(value)?
                     else {
                         return None;
                     };
@@ -1919,7 +1919,7 @@ impl Executor {
                 span.set_args(
                     Args::new()
                         .with("handles", handles.len() as u64)
-                        .with("initializers", graph.initializers.len() as u64)
+                        .with("initializers", graph.initializers().len() as u64)
                         .with("expert_region_candidates", candidates.len() as u64),
                 );
             }
@@ -2006,16 +2006,16 @@ impl Executor {
             .keys()
             .copied()
             .filter(|vid| {
-                !(graph.initializers.contains_key(vid) && !overridable_inputs.contains(vid))
+                !(graph.initializers().contains_key(vid) && !overridable_inputs.contains(vid))
                     && !sequence_values.contains(vid)
                     && !optional_values.contains_key(vid)
             })
             .collect();
-        let graph_output_set: FastSet<ValueId> = graph.outputs.iter().copied().collect();
+        let graph_output_set: FastSet<ValueId> = graph.outputs().iter().copied().collect();
         let input_binding_shape_policies =
             Self::build_input_binding_shape_policies(&graph, &plan, &input_index);
         let mut immutable_mmap_provenance = FastMap::default();
-        for (&vid, weight) in &graph.initializers {
+        for (&vid, weight) in graph.initializers() {
             if is_immutable_initializer(&graph, vid)
                 && let Some(original) = weights.bytes(weight)
                 && let Some((mapping_id, offset, len)) = weights.external_mmap_provenance(weight)
@@ -2207,7 +2207,7 @@ impl Executor {
                         if !is_immutable_initializer(&exec.graph, value) {
                             return None;
                         }
-                        let weight = exec.graph.initializers.get(&value)?;
+                        let weight = exec.graph.initializers().get(&value)?;
                         let buffer = exec.buffers.get(&value)?;
                         if !buffer.device().is_host_accessible() {
                             return None;
@@ -2265,7 +2265,8 @@ impl Executor {
                 // Input ownership is resolved at run time: an external binding may
                 // lend this value. Eagerly reserving its owned staging here would
                 // duplicate large foreign banks even on their first scoped call.
-                exec.size_buffers_excluding_slice(&resolved, &exec.graph.inputs.clone())?;
+                let excluded_inputs = exec.graph.inputs().to_vec();
+                exec.size_buffers_excluding_slice(&resolved, &excluded_inputs)?;
                 if let Some(span) = span.as_mut() {
                     span.set_args(
                         Args::new()
@@ -2602,11 +2603,11 @@ impl Executor {
         let mut copied_initializers = 0_u64;
         let mut lazy_initializers = 0_u64;
         let mut prepared_initializers = 0_u64;
-        for (&vid, weight) in &graph.initializers {
+        for (&vid, weight) in graph.initializers() {
             let dtype = weight.dtype();
             let dims = weight.dims().to_vec();
             value_dtypes.insert(vid, dtype);
-            let overridable = graph.inputs.contains(&vid) && !graph.is_constant_initializer(vid);
+            let overridable = graph.inputs().contains(&vid) && !graph.is_constant_initializer(vid);
             value_shapes.insert(
                 vid,
                 if overridable {
@@ -2620,9 +2621,9 @@ impl Executor {
             }
             let value = graph.value(vid);
             let prepared_only = !overridable
-                && !value.is_graph_output
-                && !value.consumers.is_empty()
-                && value.consumers.uses().into_iter().all(|(node, input_idx)| {
+                && !value.is_graph_output()
+                && !value.consumers().is_empty()
+                && value.consumers().uses().into_iter().all(|(node, input_idx)| {
                     ep.prepares_immutable_constant(graph.node(node), input_idx as usize)
                 });
             if !ep.device_id().is_host_accessible() && prepared_only {
@@ -2658,7 +2659,7 @@ impl Executor {
             // giving it a producer — a kernel would then write through
             // `as_mut_ptr()` into read-only mmap (SIGSEGV / aliasing UB). In
             // that case fall back to the owned writable copy below.
-            let producer_less = graph.value(vid).producer.is_none();
+            let producer_less = graph.value(vid).producer().is_none();
             let borrow_align = if matches!(weight, WeightRef::External { .. }) {
                 host_dtype_alignment(dtype)
             } else {
@@ -2721,7 +2722,7 @@ impl Executor {
         value_shapes: &mut HashMap<ValueId, Option<Shape>>,
         value_dtypes: &mut HashMap<ValueId, DataType>,
     ) -> bool {
-        for &vid in &graph.inputs {
+        for &vid in graph.inputs() {
             value_shapes
                 .entry(vid)
                 .or_insert_with(|| graph.value(vid).tensor_shape().cloned());
@@ -2894,7 +2895,7 @@ impl Executor {
                 routed_residency,
             });
         }
-        let graph_outputs: HashSet<ValueId> = graph.outputs.iter().copied().collect();
+        let graph_outputs: HashSet<ValueId> = graph.outputs().iter().copied().collect();
         // Outer values each control-flow node implicitly captures by name from
         // the enclosing scope (see `control_flow_captures_by_node`). These never
         // appear in any plan node's formal `inputs`, so liveness must treat the
@@ -2939,8 +2940,8 @@ impl Executor {
                 .filter(|vid| {
                     last_use.get(vid) == Some(&pi)
                         && !graph_outputs.contains(vid)
-                        && !graph.initializers.contains_key(vid)
-                        && !graph.inputs.contains(vid)
+                        && !graph.initializers().contains_key(vid)
+                        && !graph.inputs().contains(vid)
                         && seen.insert(*vid)
                 })
                 .collect();
@@ -2953,8 +2954,8 @@ impl Executor {
                     .with("plan_len", plan.len() as u64)
                     .with("skipped_epcontext_nodes", skipped_epcontext)
                     .with("values", graph.values.len() as u64)
-                    .with("inputs", graph.inputs.len() as u64)
-                    .with("outputs", graph.outputs.len() as u64)
+                    .with("inputs", graph.inputs().len() as u64)
+                    .with("outputs", graph.outputs().len() as u64)
                     .with("has_symbols", has_symbols),
             );
         }
@@ -2968,7 +2969,7 @@ impl Executor {
     fn build_name_indexes(graph: &Graph) -> NameIndexes {
         let mut input_index = HashMap::new();
         let mut required_inputs = Vec::new();
-        for &vid in &graph.inputs {
+        for &vid in graph.inputs() {
             if graph.is_constant_initializer(vid) {
                 continue;
             }
@@ -2980,8 +2981,8 @@ impl Executor {
             }
         }
 
-        let mut output_index = HashMap::with_capacity(graph.outputs.len());
-        for &vid in &graph.outputs {
+        let mut output_index = HashMap::with_capacity(graph.outputs().len());
+        for &vid in graph.outputs() {
             if let Some(name) = &graph.value(vid).name {
                 output_index.entry(name.clone()).or_insert(vid);
             }
@@ -3079,7 +3080,7 @@ impl Executor {
                         .clone()
                         .unwrap_or_else(|| format!("value#{}", vid.0));
                     let op = value
-                        .producer
+                        .producer()
                         .map(|nid| self.graph.node(nid).op_type.clone())
                         .unwrap_or_else(|| "<graph input>".to_string());
                     return Err(SessionError::UnresolvedShape { value: name, op });
@@ -3541,7 +3542,7 @@ impl Executor {
                 && self
                     .graph
                     .try_value(vid)
-                    .is_some_and(|value| value.producer.is_some())
+                    .is_some_and(|value| value.producer().is_some())
             {
                 continue;
             }

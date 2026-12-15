@@ -511,7 +511,7 @@ fn graph(k: usize, n: usize) -> Graph {
     graph.add_input(a);
     let mut init = |name: &str, dtype, dims: Vec<usize>, bytes| {
         let v = graph.create_named_value(name, dtype, static_shape(dims.iter().copied()));
-        graph.initializers.insert(
+        graph.set_initializer(
             v,
             WeightRef::Inline(TensorData::from_raw(dtype, dims, bytes).into()),
         );

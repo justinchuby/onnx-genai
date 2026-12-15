@@ -546,7 +546,7 @@ fn resolve_graph_symbols(
 /// A graph input's declared dimensions, `None` where the graph is symbolic.
 fn graph_input_shape(graph: &onnx_runtime_ir::Graph, port: &str) -> Option<Vec<Option<i64>>> {
     let value = graph
-        .inputs
+        .inputs()
         .iter()
         .filter_map(|id| graph.values.get(*id))
         .find(|value| value.name.as_deref() == Some(port))?;

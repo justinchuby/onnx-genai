@@ -76,7 +76,7 @@ fn is_parameter_overlay_base_name(name: &str) -> bool {
 /// outputs, outer values captured by subgraphs/functions, and LoRA parameter
 /// overlay `StreamingBase` outputs).
 fn collect_protected_values(graph: &Graph) -> HashSet<ValueId> {
-    let mut protected: HashSet<ValueId> = graph.outputs.iter().copied().collect();
+    let mut protected: HashSet<ValueId> = graph.outputs().iter().copied().collect();
     for values in graph.captured_inputs_by_node().values() {
         protected.extend(values.iter().copied());
     }
@@ -193,8 +193,8 @@ fn cleanup_orphan_initializer(graph: &mut Graph, value: ValueId, protected: &Has
     if graph.try_value(value).is_none() {
         return;
     }
-    if !graph.has_uses(value) && !graph.inputs.contains(&value) && !protected.contains(&value) {
-        graph.initializers.remove(&value);
+    if !graph.has_uses(value) && !graph.inputs().contains(&value) && !protected.contains(&value) {
+        graph.remove_initializer(value);
         graph.gc_value_if_orphan(value);
     }
 }
@@ -351,7 +351,7 @@ fn read_const_ints(graph: &Graph, ctx: &PassContext, vid: ValueId) -> Option<Vec
     if !graph.is_constant_initializer(vid) {
         return None;
     }
-    let weight = graph.initializers.get(&vid)?;
+    let weight = graph.initializers().get(&vid)?;
     let bytes = ctx.initializer_bytes(weight)?;
     let expected = onnx_runtime_ir::checked_numel(weight.dims())?;
     match weight.dtype() {
@@ -427,7 +427,7 @@ impl OptimizationPass for CpuBlockQuantizedBiasFusion {
                 if !is_private_single_consumer(graph, proj_out, add_id, &protected) {
                     continue;
                 }
-                let Some(bqmm_id) = graph.value(proj_out).producer else {
+                let Some(bqmm_id) = graph.value(proj_out).producer() else {
                     continue;
                 };
                 let Some(bqmm) = ParsedFp32Bqmm::parse(graph, bqmm_id) else {
@@ -703,7 +703,7 @@ impl OptimizationPass for CpuBlockQuantizedShortConvFusion {
             if !is_private_single_consumer(graph, bx_t, conv_id, &protected) {
                 continue;
             }
-            let Some(pre_tr_id) = graph.value(bx_t).producer else {
+            let Some(pre_tr_id) = graph.value(bx_t).producer() else {
                 continue;
             };
             let Some(pre_tr) = graph.try_node(pre_tr_id) else {
@@ -720,7 +720,7 @@ impl OptimizationPass for CpuBlockQuantizedShortConvFusion {
             if !is_private_single_consumer(graph, bx, pre_tr_id, &protected) {
                 continue;
             }
-            let Some(pre_mul_id) = graph.value(bx).producer else {
+            let Some(pre_mul_id) = graph.value(bx).producer() else {
                 continue;
             };
             let Some(pre_mul) = graph.try_node(pre_mul_id) else {
@@ -789,7 +789,7 @@ impl OptimizationPass for CpuBlockQuantizedShortConvFusion {
             };
 
             // Identify bcx_out upstream of mul_a ("Slice" or "Split")
-            let Some(slice_or_split_id) = graph.value(mul_a).producer else {
+            let Some(slice_or_split_id) = graph.value(mul_a).producer() else {
                 continue;
             };
             let Some(bcx_out) = graph
@@ -798,7 +798,7 @@ impl OptimizationPass for CpuBlockQuantizedShortConvFusion {
             else {
                 continue;
             };
-            let Some(in_proj_id) = graph.value(bcx_out).producer else {
+            let Some(in_proj_id) = graph.value(bcx_out).producer() else {
                 continue;
             };
             let Some(in_proj) = ParsedFp32Bqmm::parse_bank(graph, in_proj_id) else {
@@ -863,7 +863,7 @@ impl OptimizationPass for CpuBlockQuantizedShortConvFusion {
             let mut actual_conv_w = conv_w_in;
             let mut peeled_reshape: Option<(NodeId, Option<ValueId>)> = None;
             if is_private_single_consumer(graph, conv_w_in, conv_id, &protected)
-                && let Some(reshape_id) = graph.value(conv_w_in).producer
+                && let Some(reshape_id) = graph.value(conv_w_in).producer()
                 && let Some(reshape_node) = graph.try_node(reshape_id)
                 && reshape_node.is_default_domain()
                 && reshape_node.op_type == "Reshape"
@@ -1087,7 +1087,7 @@ impl OptimizationPass for CpuBlockQuantizedSwiGluFusion {
                 {
                     continue;
                 }
-                let Some(act_id) = graph.value(act_out).producer else {
+                let Some(act_id) = graph.value(act_out).producer() else {
                     continue;
                 };
                 let Some(act_node) = graph.try_node(act_id) else {
@@ -1103,7 +1103,7 @@ impl OptimizationPass for CpuBlockQuantizedSwiGluFusion {
                     continue;
                 }
                 let (Some(gate_id), Some(up_id)) =
-                    (graph.value(gate_out).producer, graph.value(up_out).producer)
+                    (graph.value(gate_out).producer(), graph.value(up_out).producer())
                 else {
                     continue;
                 };

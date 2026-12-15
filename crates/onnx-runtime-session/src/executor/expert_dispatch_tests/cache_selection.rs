@@ -285,7 +285,7 @@ fn fixture(rows: usize) -> (Graph, Graph, NodeId, u64) {
     use onnx_runtime_ort_testkit::routed_moe::{fixture_banks, unfused_reference};
     let fixture = fixture_banks(rows, 48, 48, [None, None]);
     let mut graph = fixture.graph;
-    let original_inputs = graph.inputs.clone();
+    let original_inputs = graph.inputs().to_vec();
     graph.set_inputs(
         original_inputs
             .iter()
@@ -294,7 +294,7 @@ fn fixture(rows: usize) -> (Graph, Graph, NodeId, u64) {
             .collect(),
     );
     for id in original_inputs {
-        if graph.inputs.contains(&id) {
+        if graph.inputs().contains(&id) {
             continue;
         }
         let v = graph.value(id);
@@ -589,20 +589,20 @@ fn hybrid_cache_uses_current_mutable_operands_without_retaining_programs() {
         .map(|(id, _)| id)
         .unwrap();
     let shape = onnx_runtime_ir::as_static_shape(&graph.value(scale).shape).unwrap();
-    let mut graph_inputs = graph.inputs.clone();
+    let mut graph_inputs = graph.inputs().to_vec();
     graph_inputs.push(scale);
     graph.set_inputs(graph_inputs);
-    graph.initializers.remove(&scale);
+    graph.remove_initializer(scale);
     let reference_scale = original
         .values
         .iter()
         .find(|(_, v)| v.name.as_deref() == Some("s1"))
         .map(|(id, _)| id)
         .unwrap();
-    let mut reference_inputs = original.inputs.clone();
+    let mut reference_inputs = original.inputs().to_vec();
     reference_inputs.push(reference_scale);
     original.set_inputs(reference_inputs);
-    original.initializers.remove(&reference_scale);
+    original.remove_initializer(reference_scale);
     let mut reference = crate::InferenceSession::from_graph(original).unwrap();
     let (mut session, observation) = configured(graph, bytes * 2, 0., 1);
     let mut previous = None;

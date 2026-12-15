@@ -16,7 +16,7 @@ pub(super) struct TailLayouts {
 impl TailLayouts {
     pub fn recognize(graph: &Graph) -> Result<Self> {
         let mut layouts = Self::default();
-        for &past in &graph.inputs {
+        for &past in graph.inputs() {
             let value = graph.value(past);
             let Some(name) = value
                 .name
@@ -27,12 +27,12 @@ impl TailLayouts {
             };
             if !name.ends_with(".tail")
                 || value.dtype != DataType::Float32
-                || graph.outputs.contains(&past)
+                || graph.outputs().contains(&past)
             {
                 continue;
             }
             let present_name = format!("present_state.{name}");
-            let Some(present) = graph.outputs.iter().copied().find(|&id| {
+            let Some(present) = graph.outputs().iter().copied().find(|&id| {
                 let current = graph.value(id);
                 current.name.as_deref() == Some(present_name.as_str())
                     && current.dtype == value.dtype

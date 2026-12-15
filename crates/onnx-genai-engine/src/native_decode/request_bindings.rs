@@ -248,7 +248,7 @@ impl NativeDecodeSession {
             let value = self
                 .session
                 .graph()
-                .inputs
+                .inputs()
                 .iter()
                 .map(|&id| self.session.graph().value(id))
                 .find(|value| value.name.as_deref() == Some(name.as_str()))

@@ -61,7 +61,7 @@ impl NativeGraphCompiler {
         for &value in &boundary {
             if graph.is_constant_initializer(value)
                 && graph
-                    .initializers
+                    .initializers()
                     .get(&value)
                     .is_some_and(|weight| self.weights.bytes(weight).is_none())
             {
@@ -83,7 +83,7 @@ impl NativeGraphCompiler {
             .filter(|value| {
                 !(graph.is_constant_initializer(*value)
                     && graph
-                        .initializers
+                        .initializers()
                         .get(value)
                         .is_some_and(|weight| self.weights.bytes(weight).is_some()))
             })
@@ -91,8 +91,8 @@ impl NativeGraphCompiler {
         // Runtime boundary arguments are explicitly rebound on each call. An
         // unavailable immutable declaration is not fabricated as retained data.
         for value in &runtime {
-            program.initializers.remove(value);
-            program.sparse_initializers.remove(value);
+            program.remove_initializer(*value);
+            program.remove_sparse_initializer(*value);
         }
         program.set_inputs(runtime);
         self.prepare_program(program, provider)
@@ -103,7 +103,7 @@ impl NativeGraphCompiler {
         program: Graph,
         provider: &dyn ExecutionProvider,
     ) -> onnx_runtime_ep_api::Result<PreparedGraph> {
-        if program.inputs.iter().chain(&program.outputs).any(|&value| {
+        if program.inputs().iter().chain(program.outputs()).any(|&value| {
             program
                 .value(value)
                 .tensor_dtype()
@@ -133,10 +133,10 @@ impl NativeGraphCompiler {
                 .iter()
                 .map(|(domain, &version)| (domain.clone(), version)),
         );
-        if !graph.sparse_initializers.is_empty() {
+        if !graph.sparse_initializers().is_empty() {
             return Some("native graph compilation requires a dense initializer source; provide a supported sparse execution path".into());
         }
-        for (&value, weight) in &graph.initializers {
+        for (&value, weight) in graph.initializers() {
             if self.weights.bytes(weight).is_none() {
                 return Some(format!(
                     "initializer {:?} ({:?} {:?}) has no bound storage; supply its original WeightStore or a real inline owner",
@@ -340,7 +340,7 @@ impl NativeGraphCompiler {
         execution_resources: Option<&Arc<onnx_runtime_ep_api::resources::ExecutionResources>>,
     ) -> onnx_runtime_ep_api::Result<Box<dyn Kernel>> {
         let mut inputs = Vec::new();
-        for &value in &graph.inputs.clone() {
+        for value in graph.inputs().to_vec() {
             let slot = input_boundary.iter().position(|&input| input == Some(value)).ok_or_else(|| EpError::KernelFailed(format!("{context} has no ABI slot for capture {:?} (value#{}); send the complete graph and lexical input boundary", graph.value(value).name, value.0)))?;
             let name = if let Some(name) = graph
                 .value(value)

@@ -128,7 +128,7 @@ fn binds_empty_packed_gguf_sharing_an_offset_with_dense_data() {
     )
     .unwrap();
     let mut lengths = graph
-        .initializers
+        .initializers()
         .values()
         .map(|w| mapped_bytes(&store, w).len())
         .collect::<Vec<_>>();
@@ -152,7 +152,7 @@ fn binds_packed_and_dense_gguf_with_exact_geometry() {
     )
     .unwrap();
     let mut weights = graph
-        .initializers
+        .initializers()
         .values()
         .map(|w| mapped_bytes(&store, w))
         .collect::<Vec<_>>();
@@ -245,7 +245,7 @@ fn binds_safetensors_and_ordinary_data_with_explicit_precedence() {
     )
     .unwrap();
     let mut payloads = graph
-        .initializers
+        .initializers()
         .values()
         .map(|w| mapped_bytes(&store, w))
         .collect::<Vec<_>>();
@@ -270,7 +270,7 @@ fn binds_safetensors_float4_in_onnx_nibble_order() {
     )
     .unwrap();
     assert_eq!(
-        mapped_bytes(&store, graph.initializers.values().next().unwrap()),
+        mapped_bytes(&store, graph.initializers().values().next().unwrap()),
         [0x21, 0xf9]
     );
 
@@ -309,7 +309,7 @@ fn maps_both_float6_formats_and_rejects_partial_or_wrong_sized_tensors() {
         )
         .unwrap();
         assert_eq!(
-            mapped_bytes(&store, graph.initializers.values().next().unwrap()),
+            mapped_bytes(&store, graph.initializers().values().next().unwrap()),
             bytes
         );
         for (numel, size, diagnostic) in [(3, 3, "does not fill whole bytes"), (4, 2, "requires 3")]
@@ -501,9 +501,9 @@ fn typed_graph_keyed_gguf_uses_original_admitted_map_and_nested_weight_windows()
         1,
         "binding must retain the original map, not reopen or re-admit it"
     );
-    for weight in graph.initializers.values().chain(
+    for weight in graph.initializers().values().chain(
         graph.subgraphs[&(onnx_runtime_ir::NodeId(0), "nested".into())]
-            .initializers
+            .initializers()
             .values(),
     ) {
         assert_eq!(
@@ -571,7 +571,7 @@ fn typed_graph_keyed_weights_refuse_wrong_shape_dtype_missing_and_duplicate_then
     .unwrap();
     assert_eq!(
         store
-            .bytes(graph.initializers.values().next().unwrap())
+            .bytes(graph.initializers().values().next().unwrap())
             .unwrap()
             .len(),
         24
@@ -594,8 +594,8 @@ fn typed_graph_keyed_weights_refuse_unused_rename_invalid_range_and_nested_confl
     .unwrap_err();
     assert!(error.to_string().contains("unused"), "{error}");
     let mut graph = typed_keyed_graph("matrix", DataType::Float32, &[2, 3]);
-    let id = *graph.initializers.keys().next().unwrap();
-    graph.initializers.insert(
+    let id = *graph.initializers().keys().next().unwrap();
+    graph.set_initializer(
         id,
         WeightRef::External {
             path: path.clone(),
@@ -742,7 +742,7 @@ fn typed_graph_keyed_weights_refuse_foreign_mapping_policy_and_retry_original_so
     assert_eq!(policy.maps.load(std::sync::atomic::Ordering::SeqCst), 1);
     assert_eq!(
         store
-            .external_mmap_provenance(graph.initializers.values().next().unwrap())
+            .external_mmap_provenance(graph.initializers().values().next().unwrap())
             .unwrap()
             .0,
         source.mapping().identity()

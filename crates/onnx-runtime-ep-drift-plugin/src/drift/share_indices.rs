@@ -27,7 +27,7 @@ impl OptimizationPass for ShareIndexExpressions {
             if !node.is_default_domain()
                 || !node.overload.is_empty()
                 || node.has_runtime_artifact()
-                || graph.outputs.contains(&output)
+                || graph.outputs().contains(&output)
                 || !matches!(graph.value(output).dtype, DataType::Int64 | DataType::Bool)
                 || !matches!(
                     node.op_type.as_str(),
@@ -86,7 +86,7 @@ impl OptimizationPass for ShareIndexExpressions {
                 .map(|input| {
                     input.map(|port| {
                         if graph.is_constant_initializer(port)
-                            && let Some(WeightRef::Inline(data)) = graph.initializers.get(&port)
+                            && let Some(WeightRef::Inline(data)) = graph.initializers().get(&port)
                             && data.data.len() <= 64
                         {
                             *literals
@@ -172,7 +172,7 @@ mod tests {
             graph.node(NodeId(4)).inputs.as_slice(),
             &[Some(out[0]), Some(out[2])]
         );
-        assert_eq!(graph.outputs.as_slice(), &[result, out[3]]);
+        assert_eq!(graph.outputs(), &[result, out[3]]);
         assert!(graph.validate().is_ok());
     }
 }

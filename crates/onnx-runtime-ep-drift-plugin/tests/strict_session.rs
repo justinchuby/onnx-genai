@@ -809,7 +809,7 @@ fn packed_matrix_projection() -> anyhow::Result<()> {
             backing[offset..offset + bytes.len()].copy_from_slice(&bytes);
             std::fs::write(&path, backing)?;
             store.map_external(&path)?;
-            graph.initializers.insert(
+            graph.set_initializer(
                 weights,
                 WeightRef::External {
                     path,
@@ -820,7 +820,7 @@ fn packed_matrix_projection() -> anyhow::Result<()> {
                 },
             );
         } else if source == Source::Inline {
-            graph.initializers.insert(
+            graph.set_initializer(
                 weights,
                 WeightRef::Inline(Arc::new(TensorData::from_raw(
                     dtype,
@@ -906,7 +906,7 @@ fn packed_matrix_projection() -> anyhow::Result<()> {
             };
             let weight = graph.create_named_value("second", dtype, static_shape(shape.clone()));
             if source == Source::Inline {
-                graph.initializers.insert(
+                graph.set_initializer(
                     weight,
                     WeightRef::Inline(Arc::new(TensorData::from_raw(
                         dtype,
@@ -947,7 +947,7 @@ fn packed_matrix_projection() -> anyhow::Result<()> {
                     .into_iter()
                     .flat_map(i64::to_le_bytes)
                     .collect();
-                graph.initializers.insert(
+                graph.set_initializer(
                     target,
                     WeightRef::Inline(Arc::new(TensorData::from_raw(
                         DataType::Int64,
@@ -1175,7 +1175,7 @@ fn packed_matrix_decode_tiles() -> anyhow::Result<()> {
     let y = graph.create_named_value("y", DataType::Float32, vec![rows, Dim::Static(width)]);
     graph.add_input(x);
     graph.add_output(y);
-    graph.initializers.insert(
+    graph.set_initializer(
         packed,
         WeightRef::Inline(Arc::new(TensorData::from_raw(
             DataType::Uint8,
@@ -20638,18 +20638,18 @@ fn strict_whole_partition() -> anyhow::Result<()> {
     let shape = dynamic.create_value(DataType::Int64, static_shape([2]));
     let output = dynamic.create_value(
         DataType::Float32,
-        dynamic.value(dynamic.outputs[0]).shape.clone(),
+        dynamic.value(dynamic.outputs()[0]).shape.clone(),
     );
     dynamic.insert_node(Node::new(
         NodeId(2),
         "Shape",
-        vec![Some(dynamic.inputs[0])],
+        vec![Some(dynamic.inputs()[0])],
         vec![shape],
     ));
     dynamic.insert_node(Node::new(
         NodeId(3),
         "Reshape",
-        vec![Some(dynamic.outputs[0]), Some(shape)],
+        vec![Some(dynamic.outputs()[0]), Some(shape)],
         vec![output],
     ));
     dynamic.set_outputs(vec![output]);

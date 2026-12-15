@@ -1514,7 +1514,7 @@ fn ordered_session_probes_even_the_unselected_nested_branch() {
 #[test]
 fn ordered_executor_uses_explicit_fallback_for_an_unsplittable_sequence_graph() {
     let mut graph = build_chain(&["Neg"]);
-    let value = graph.outputs[0];
+    let value = graph.outputs()[0];
     let sequence = graph.create_value(DataType::Float32, vec![]);
     graph.insert_node(Node::new(
         NodeId(0),
@@ -1979,7 +1979,7 @@ fn string_then_numeric_graph() -> Graph {
 #[test]
 fn planner_declines_device_string_claims_and_rejects_cross_provider_string_transfer() {
     let mut graph = string_then_numeric_graph();
-    let joined = *graph.outputs.last().unwrap();
+    let joined = *graph.outputs().last().unwrap();
     let matches = graph.create_named_value("matches", DataType::Bool, static_shape([4]));
     let mut regex = Node::new(
         NodeId(0),
@@ -2031,7 +2031,7 @@ fn planner_declines_device_string_claims_and_rejects_cross_provider_string_trans
 #[test]
 fn mixed_string_outputs_stay_host_owned_and_keep_graph_order() {
     let mut graph = string_then_numeric_graph();
-    let joined = graph.outputs.pop().unwrap();
+    let joined = graph.remove_output(graph.outputs().len() - 1);
     let matches = graph.create_named_value("matches", DataType::Bool, static_shape([4]));
     let mut regex = Node::new(
         NodeId(0),

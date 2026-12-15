@@ -195,7 +195,7 @@ fn graph() -> Graph {
     let mut inputs = Vec::new();
     for (name, value) in [("a", 1_f32), ("b", 2_f32), ("c", 3_f32)] {
         let id = graph.create_named_value(name, DataType::Float32, vec![Dim::Static(2)]);
-        graph.initializers.insert(
+        graph.set_initializer(
             id,
             WeightRef::Inline(Arc::new(onnx_runtime_ir::TensorData::from_raw(
                 DataType::Float32,
@@ -268,7 +268,7 @@ fn build(ep: Arc<FaultCpu>) -> Result<crate::InferenceSession> {
     let mut graph = graph();
     if ep.fault == Fault::ClaimAfterUpload {
         let condition = graph.create_named_value("condition", DataType::Bool, vec![]);
-        graph.initializers.insert(
+        graph.set_initializer(
             condition,
             WeightRef::Inline(Arc::new(onnx_runtime_ir::TensorData::from_raw(
                 DataType::Bool,

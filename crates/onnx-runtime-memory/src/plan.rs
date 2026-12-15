@@ -188,7 +188,7 @@ where
             .owners
             .iter()
             .copied()
-            .filter(|v| graph.value(*v).producer.is_none())
+            .filter(|v| graph.value(*v).producer().is_none())
             .collect();
         input_owners.sort_by_key(|v| v.0);
         for owner in input_owners {

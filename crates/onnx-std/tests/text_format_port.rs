@@ -62,8 +62,8 @@ fn parses_upstream_basic_model_golden() {
         .map(|node| node.op_type.as_str())
         .collect();
     assert_eq!(ops, ["MatMul", "Add", "Softmax"]);
-    assert_eq!(model.graph.inputs.len(), 3);
-    assert_eq!(model.graph.outputs.len(), 1);
+    assert_eq!(model.graph.inputs().len(), 3);
+    assert_eq!(model.graph.outputs().len(), 1);
 }
 
 #[test]
@@ -114,8 +114,8 @@ main (float x) => (float[] y) {
 }
 "#;
     let parsed = assert_print_stable(source);
-    assert_eq!(parsed.graph.value(parsed.graph.inputs[0]).rank(), None);
-    assert_eq!(parsed.graph.value(parsed.graph.outputs[0]).rank(), Some(0));
+    assert_eq!(parsed.graph.value(parsed.graph.inputs()[0]).rank(), None);
+    assert_eq!(parsed.graph.value(parsed.graph.outputs()[0]).rank(), Some(0));
     let proto = parsed.to_proto().unwrap();
     let model = Model::from_proto(proto.clone()).unwrap();
     assert_eq!(
@@ -304,7 +304,7 @@ fn round_trips_initializer_reference() {
     let model = assert_print_stable(INITIALIZER_MODEL);
     let initializer = model
         .graph
-        .initializers
+        .initializers()
         .values()
         .next()
         .expect("W initializer");
@@ -363,7 +363,7 @@ type_test (float[1] X) => ({spelling}[1] C) {{
         );
         let model = assert_print_stable(&source);
         assert_eq!(
-            model.graph.value(model.graph.outputs[0]).dtype,
+            model.graph.value(model.graph.outputs()[0]).dtype,
             expected,
             "dtype spelling {spelling}"
         );

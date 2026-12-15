@@ -771,7 +771,7 @@ fn native_deferred_memo_keeps_one_kernel_while_actual_packed_strides_change() {
             let w1 = graph.node(NodeId(0)).inputs[2].unwrap();
             // Use runtime weight storage and expose the same logical output so
             // fixed-stride device bindings can lend the source.
-            graph.initializers.remove(&w1);
+            graph.remove_initializer(w1);
             graph.add_input(w1);
             graph.add_output(w1);
             let mut executor = Executor::build(
@@ -2022,8 +2022,8 @@ fn moe_control_flow_workspace_graph(op: &str, kind: ControlFlowMoEKind) -> Graph
     if op == "Loop" {
         let iteration = body.create_named_value("iteration", DataType::Int64, static_shape([]));
         let condition = body.create_named_value("continue", DataType::Bool, static_shape([]));
-        body.inputs = vec![iteration, condition, x, router];
-        body.outputs = vec![condition, y, router];
+        body.set_inputs(vec![iteration, condition, x, router]);
+        body.set_outputs(vec![condition, y, router]);
     }
     let mut graph = Graph::new();
     graph.opset_imports = body.opset_imports.clone();

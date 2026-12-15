@@ -106,7 +106,7 @@ impl Qwen4MtpRunner {
         // directly from the graph's `hidden_states` input shape `[1, S, W]`.
         let hidden_width = product
             .graph
-            .inputs
+            .inputs()
             .iter()
             .find_map(|&vid| {
                 let v = product.graph.value(vid);

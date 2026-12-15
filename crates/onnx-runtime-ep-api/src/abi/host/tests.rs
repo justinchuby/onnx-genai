@@ -805,11 +805,11 @@ fn cold_initializer_owners_survive_model_projection_and_all_runtime_release_call
         let x = graph.create_named_value("x", DataType::Uint8, static_shape([4]));
         graph.add_input(x);
         let w = graph.create_named_value("w", DataType::Uint8, static_shape([4]));
-        graph.initializers.insert(w, weight);
+        graph.set_initializer(w, weight);
         let z = graph.create_named_value("z", DataType::Uint8, static_shape([4]));
         graph.add_output(z);
         let unused = graph.create_named_value("unused", DataType::Uint8, static_shape([4]));
-        graph.initializers.insert(
+        graph.set_initializer(
             unused,
             WeightRef::External {
                 path: unused_path.clone(),
@@ -1331,8 +1331,8 @@ fn anonymous_scope_values_do_not_shadow_names_captured_by_nested_bodies() {
     let child_host = HostGraph::new_with_order(
         &child,
         child.topological_order().unwrap(),
-        child.inputs.clone(),
-        child.outputs.clone(),
+        child.inputs().to_vec(),
+        child.outputs().to_vec(),
         1,
         HostGraphScope {
             initializer_resolver: None,

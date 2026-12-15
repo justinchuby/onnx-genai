@@ -14,7 +14,7 @@ pub(crate) static PREBIND_FALLBACK_TEST_HITS: std::sync::atomic::AtomicUsize =
 /// Presence of default bytes is not immutability: producer-backed storage is
 /// writable, and overridable initializer inputs are not graph constants.
 pub(super) fn is_immutable_initializer(graph: &Graph, value: ValueId) -> bool {
-    graph.is_constant_initializer(value) && graph.value(value).producer.is_none()
+    graph.is_constant_initializer(value) && graph.value(value).producer().is_none()
 }
 
 pub(super) struct ConstantState {
@@ -48,7 +48,7 @@ pub(super) fn resolve_kernel_constant_inputs<'a>(
             if !is_immutable_initializer(graph, *value) {
                 return Ok(None);
             }
-            let Some(weight) = graph.initializers.get(value) else {
+            let Some(weight) = graph.initializers().get(value) else {
                 return Ok(None);
             };
             if weight.dtype() == DataType::String {
@@ -364,7 +364,7 @@ fn collect_structural_growing_symbols_excluding(
             None
         }
     };
-    for &vid in graph.inputs.iter().chain(graph.outputs.iter()) {
+    for &vid in graph.inputs().iter().chain(graph.outputs().iter()) {
         if let Some(sym) = boundary_is_growing_kv(vid) {
             growing.insert(sym);
         }
@@ -445,7 +445,7 @@ pub(super) fn collect_freeze_safe_mask_symbols(graph: &Graph) -> HashSet<SymbolI
         }
     };
 
-    for &mask in &graph.inputs {
+    for &mask in graph.inputs() {
         if !mask_binding_feeds_additive_causal_builder(graph, mask) {
             continue;
         }

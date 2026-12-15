@@ -514,7 +514,7 @@ fn legacy_public_sequential_constructors_and_exhaustive_matches_remain_valid() {
     assert!(
         built
             .graph
-            .initializers
+            .initializers()
             .keys()
             .any(|&id| { built.graph.value(id).name.as_deref() == Some("shared_selector") }),
         "the legacy learned vector gate remains a graph input weight"

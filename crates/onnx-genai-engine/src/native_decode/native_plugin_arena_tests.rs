@@ -47,13 +47,13 @@ fn package_with_external_layout(
     let root = tempfile::tempdir()?;
     let source = tiny_decoder(false);
     let mut graph = source.graph().clone();
-    let raw = graph.outputs[0];
+    let raw = graph.outputs()[0];
     graph.value_mut(raw).name = Some("unbiased_logits".into());
     let mut shape = graph.value(raw).shape.clone();
     *shape.last_mut().unwrap() = 2.into();
     let logits = graph.create_named_value("logits", DataType::Float32, shape);
     let past = graph
-        .inputs
+        .inputs()
         .iter()
         .copied()
         .find(|&value| graph.value(value).name.as_deref() == Some("past_key_values.0.key"))
@@ -72,7 +72,7 @@ fn package_with_external_layout(
     let contextual = graph.create_value(DataType::Float32, graph.value(raw).shape.clone());
     insert_op(&mut graph, "Add", vec![raw, history], contextual, &[]);
     let bias = graph.create_named_value("external_bias", DataType::Float32, static_shape([2]));
-    graph.initializers.insert(
+    graph.set_initializer(
         bias,
         WeightRef::Inline(Arc::new(TensorData::from_raw(
             DataType::Float32,
@@ -81,7 +81,7 @@ fn package_with_external_layout(
         ))),
     );
     insert_op(&mut graph, "Add", vec![contextual, bias], logits, &[]);
-    let mut outputs = graph.outputs.clone();
+    let mut outputs = graph.outputs().to_vec();
     outputs[0] = logits;
     graph.set_outputs(outputs);
     let mut model =

@@ -48,8 +48,8 @@ fn fuses_matmul_add() {
     assert_eq!(fused.inputs.len(), 3);
     assert!(g.validate().is_ok());
     // Output still a graph output.
-    assert_eq!(g.outputs.len(), 1);
-    assert_eq!(fused.output_values().collect::<Vec<_>>(), g.outputs);
+    assert_eq!(g.outputs().len(), 1);
+    assert_eq!(fused.output_values().collect::<Vec<_>>(), g.outputs());
 }
 
 #[test]
@@ -153,7 +153,7 @@ fn ir_preparation_errors_are_not_reported_as_no_match() {
     assert!(FusionPattern::new("empty", &[], "Invalid").is_err());
     let pattern = FusionPattern::new("bias", &["MatMul", "Add"], "FusedMatMulBias").unwrap();
     let mut graph = matmul_add_graph();
-    graph.set_inputs(graph.inputs.iter().copied().skip(1).collect());
+    graph.set_inputs(graph.inputs().iter().copied().skip(1).collect());
     let error = pattern.find_match(&graph, &PassContext::new()).unwrap_err();
     assert!(matches!(
         error,
@@ -312,7 +312,7 @@ fn fuses_layernorm_chain() {
         (eps - 1e-12).abs() < 1e-18,
         "epsilon extracted from the var+eps constant, got {eps}"
     );
-    assert_eq!(fused.output_values().collect::<Vec<_>>(), g.outputs);
+    assert_eq!(fused.output_values().collect::<Vec<_>>(), g.outputs());
     assert!(g.validate().is_ok());
 }
 
@@ -490,7 +490,7 @@ fn fuses_layernorm_split_chain() {
         (eps - 1e-12).abs() < 1e-18,
         "epsilon extracted from the var+eps constant, got {eps}"
     );
-    assert_eq!(fused.output_values().collect::<Vec<_>>(), g.outputs);
+    assert_eq!(fused.output_values().collect::<Vec<_>>(), g.outputs());
     assert!(g.validate().is_ok());
 }
 
@@ -598,7 +598,7 @@ fn convert_reduce_to_axes_input(g: &mut Graph, out_name: &str, init_name: &str, 
         .find(|(_, v)| v.name.as_deref() == Some(out_name))
         .map(|(id, _)| id)
         .unwrap();
-    let rm = g.value(out).producer.unwrap();
+    let rm = g.value(out).producer().unwrap();
     g.node_mut(rm).attributes.remove("axes");
     let axes_in = g.create_named_value(init_name, DataType::Int64, static_shape([axes.len()]));
     let data: Vec<u8> = axes.iter().flat_map(|a| a.to_le_bytes()).collect();
@@ -687,7 +687,7 @@ fn declines_layernorm_when_reduce_keepdims_zero() {
         .find(|(_, v)| v.name.as_deref() == Some("mean"))
         .map(|(id, _)| id)
         .unwrap();
-    let rm1 = g.value(mean).producer.unwrap();
+    let rm1 = g.value(mean).producer().unwrap();
     g.node_mut(rm1)
         .attributes
         .insert("keepdims".into(), Attribute::Int(0));
@@ -710,7 +710,7 @@ fn convert_reduce_to_axes_constant(g: &mut Graph, out_name: &str, const_name: &s
         .find(|(_, v)| v.name.as_deref() == Some(out_name))
         .map(|(id, _)| id)
         .unwrap();
-    let rm = g.value(out).producer.unwrap();
+    let rm = g.value(out).producer().unwrap();
     g.node_mut(rm).attributes.remove("axes");
     let axes_val = g.create_named_value(const_name, DataType::Int64, static_shape([axes.len()]));
     let data: Vec<u8> = axes.iter().flat_map(|a| a.to_le_bytes()).collect();
@@ -867,7 +867,7 @@ fn declines_layernorm_when_epsilon_not_constant() {
         .map(|(id, _)| id)
         .unwrap();
     // Turn the eps initializer into a plain runtime graph input.
-    g.initializers.remove(&eps);
+    g.remove_initializer(eps);
     g.add_input(eps);
     assert!(g.validate().is_ok());
 
@@ -1445,7 +1445,7 @@ fn fuses_gelu_div_sqrt2() {
         .map(|(id, _)| id)
         .unwrap();
     assert_eq!(fused.inputs[0], Some(x));
-    assert_eq!(fused.output_values().collect::<Vec<_>>(), g.outputs);
+    assert_eq!(fused.output_values().collect::<Vec<_>>(), g.outputs());
     assert!(g.nodes.values().all(|n| n.op_type != "Erf"));
     assert!(g.validate().is_ok());
 }
@@ -1665,10 +1665,10 @@ fn serialized_graph_bytes(mut graph: Graph) -> Vec<u8> {
     use std::fmt::Write;
 
     let mut snapshot = String::new();
-    writeln!(&mut snapshot, "inputs={:?}", graph.inputs).unwrap();
-    writeln!(&mut snapshot, "outputs={:?}", graph.outputs).unwrap();
+    writeln!(&mut snapshot, "inputs={:?}", graph.inputs()).unwrap();
+    writeln!(&mut snapshot, "outputs={:?}", graph.outputs()).unwrap();
 
-    let mut initializers: Vec<_> = graph.initializers.iter().collect();
+    let mut initializers: Vec<_> = graph.initializers().iter().collect();
     initializers.sort_by_key(|(id, _)| id.0);
     writeln!(&mut snapshot, "initializers={initializers:?}").unwrap();
     let mut constraints: Vec<_> = graph.symbol_constraints.iter().collect();
@@ -2365,7 +2365,7 @@ fn assert_overlapping_structural_candidates(graph: &Graph, patterns: &[FusionPat
     for (add_id, add) in graph.nodes.iter().filter(|(_, node)| node.op_type == "Add") {
         let starts: Vec<_> = add
             .input_values()
-            .filter_map(|value| graph.value(value).producer)
+            .filter_map(|value| graph.value(value).producer())
             .filter(|&producer| graph.node(producer).op_type == "MatMul")
             .collect();
         if starts.len() != 2 {
@@ -2479,7 +2479,7 @@ fn layernorm_requires_square_and_scalar_rank_preserving_coefficients() {
         let (dims, data) = match case {
             "cube" => (vec![], 3.0f32.to_le_bytes().to_vec()),
             "runtime_power" => {
-                graph.initializers.remove(&value);
+                graph.remove_initializer(value);
                 graph.add_input(value);
                 (vec![], vec![])
             }
@@ -2537,7 +2537,7 @@ fn scalar_coefficients_keep_singleton_broadcasts_without_expanding_rank() {
             .find(|(_, v)| v.name.as_deref() == Some(name))
             .unwrap()
             .0;
-        let WeightRef::Inline(tensor) = graph.initializers.get_mut(&value).unwrap() else {
+        let WeightRef::Inline(tensor) = graph.initializer_mut(value).unwrap() else {
             unreachable!()
         };
         std::sync::Arc::make_mut(tensor).dims = vec![1];
@@ -2568,7 +2568,7 @@ fn shaped_layernorm_graph(shape: &[usize], axes: &[i64]) -> Graph {
     }
     let values: Vec<_> = graph.values.keys().collect();
     for id in values {
-        let dims = if let Some(WeightRef::Inline(tensor)) = graph.initializers.get(&id) {
+        let dims = if let Some(WeightRef::Inline(tensor)) = graph.initializers().get(&id) {
             tensor.dims.as_slice()
         } else {
             match graph.value(id).name.as_deref().unwrap() {
@@ -2763,7 +2763,7 @@ fn mapped_layernorm_literals_require_resolved_immutable_well_formed_bytes() {
                 .find(|(_, v)| v.name.as_deref() == Some(name))
                 .unwrap()
                 .0;
-            let inline = graph.initializers[&id].clone();
+            let inline = graph.initializers()[&id].clone();
             let WeightRef::Inline(tensor) = inline else {
                 unreachable!()
             };

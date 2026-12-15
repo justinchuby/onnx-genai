@@ -236,5 +236,5 @@ fn observed_transposed_bank_keeps_decode_and_its_original_output() {
     assert!(f.graph.try_node(transpose).is_some());
     assert!(f.graph.try_node(f.expert_decode).is_some());
     assert_eq!(f.graph.node(f.grouped).op_type, "GroupedMatMul");
-    assert!(f.graph.outputs.contains(&view));
+    assert!(f.graph.outputs().contains(&view));
 }

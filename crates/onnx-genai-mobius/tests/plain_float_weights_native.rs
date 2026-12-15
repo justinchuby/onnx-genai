@@ -398,7 +398,7 @@ fn assert_plain(storage: Storage, qwen3: bool, tied: bool) {
     for (name, kind, _, _) in &fixture.wire {
         let (&id, weight) = model
             .graph
-            .initializers
+            .initializers()
             .iter()
             .find(|(id, _)| {
                 model
@@ -458,7 +458,7 @@ fn assert_plain(storage: Storage, qwen3: bool, tied: bool) {
     // Reject a real source/declared dtype disagreement, then retry the unmodified graph.
     let mut bad = model.graph.clone();
     let id = bad
-        .initializers
+        .initializers()
         .keys()
         .copied()
         .find(|id| {
@@ -471,7 +471,7 @@ fn assert_plain(storage: Storage, qwen3: bool, tied: bool) {
         })
         .unwrap();
     let dims = index.tensors["token_embd.weight"].storage.shape.clone();
-    bad.initializers.insert(
+    bad.set_initializer(
         id,
         WeightRef::Unresolved {
             dtype: DataType::Float32,

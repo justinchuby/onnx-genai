@@ -470,12 +470,12 @@ fn prepare_graph_for_execution_without_infer(graph: &mut Graph) -> Result<bool, 
         let mut changed = false;
         if graph.ir_version.is_some_and(|version| version < 4) {
             let inputs: Vec<_> = graph
-                .inputs
+                .inputs()
                 .iter()
                 .copied()
                 .filter(|value| !graph.is_initializer(*value))
                 .collect();
-            changed |= inputs.len() != graph.inputs.len();
+            changed |= inputs.len() != graph.inputs().len();
             graph.set_inputs(inputs);
         }
         let nodes: Vec<_> = graph.nodes.keys().collect();
@@ -510,12 +510,11 @@ fn prepare_graph_for_execution_without_infer(graph: &mut Graph) -> Result<bool, 
                 .filter_map(|(slot, output)| output.is_none().then_some(slot))
                 .collect();
             changed |= count != outputs.len() || !holes.is_empty();
-            graph.node_mut(id).outputs.truncate(count);
+            graph.truncate_outputs(id, count);
             for slot in holes {
                 let scratch = graph.create_value(onnx_runtime_ir::DataType::Undefined, vec![]);
                 graph.mark_value_shape_unknown(scratch);
-                graph.value_mut(scratch).producer = Some(id);
-                graph.node_mut(id).outputs[slot] = Some(scratch);
+                graph.replace_output(id, slot, Some(scratch));
             }
             for attribute in graph.node_mut(id).attributes.values_mut() {
                 match attribute {
@@ -642,9 +641,9 @@ fn build_graph(
             Args::new()
                 .with("nodes", built.graph.num_nodes() as u64)
                 .with("values", built.graph.values.len() as u64)
-                .with("inputs", built.graph.inputs.len() as u64)
-                .with("outputs", built.graph.outputs.len() as u64)
-                .with("initializers", built.graph.initializers.len() as u64),
+                .with("inputs", built.graph.inputs().len() as u64)
+                .with("outputs", built.graph.outputs().len() as u64)
+                .with("initializers", built.graph.initializers().len() as u64),
         );
     }
     Ok(built)
@@ -717,7 +716,7 @@ fn validate_ir(graph: &Graph) -> Result<(), LoaderError> {
             Args::new()
                 .with("nodes", graph.num_nodes() as u64)
                 .with("values", graph.values.len() as u64)
-                .with("initializers", graph.initializers.len() as u64),
+                .with("initializers", graph.initializers().len() as u64),
         );
     }
     Ok(())
@@ -997,7 +996,7 @@ pub fn validate_split_to_sequence_nodes(graph: &Graph) -> Result<(), LoaderError
             if !visited.insert(value) {
                 return DataType::Undefined;
             }
-            let Some(producer) = value_info.producer.map(|id| graph.node(id)) else {
+            let Some(producer) = value_info.producer().map(|id| graph.node(id)) else {
                 return DataType::Undefined;
             };
             if !producer.is_default_domain()
@@ -1478,7 +1477,7 @@ pub fn validate_no_control_flow(graph: &Graph) -> Result<(), LoaderError> {
 pub fn validate_no_dangling_refs(graph: &Graph) -> Result<(), LoaderError> {
     use std::collections::HashSet;
 
-    let graph_inputs: HashSet<_> = graph.inputs.iter().copied().collect();
+    let graph_inputs: HashSet<_> = graph.inputs().iter().copied().collect();
 
     for (_, node) in graph.nodes.iter() {
         for vid in node.input_values() {
@@ -1487,7 +1486,7 @@ pub fn validate_no_dangling_refs(graph: &Graph) -> Result<(), LoaderError> {
                 // validation; nothing to report here.
                 continue;
             };
-            let is_sourced = value.producer.is_some()
+            let is_sourced = value.producer().is_some()
                 || graph_inputs.contains(&vid)
                 || graph.is_initializer(vid);
             if !is_sourced {
@@ -1526,14 +1525,14 @@ pub fn validate_no_dangling_refs(graph: &Graph) -> Result<(), LoaderError> {
 /// the offending producing node.
 pub fn validate_no_initializer_producer(graph: &Graph) -> Result<(), LoaderError> {
     for &vid in graph
-        .initializers
+        .initializers()
         .keys()
-        .chain(graph.sparse_initializers.keys())
+        .chain(graph.sparse_initializers().keys())
     {
         let Some(value) = graph.values.get(vid) else {
             continue;
         };
-        if let Some(producer) = value.producer {
+        if let Some(producer) = value.producer() {
             let tensor = value
                 .name
                 .clone()

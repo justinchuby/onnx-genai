@@ -249,7 +249,7 @@ fn build_model_bytes() -> Vec<u8> {
 /// Map initializer name → raw bytes, resolved through the weight store.
 fn initializer_bytes(graph: &Graph, store: &WeightStore) -> HashMap<String, Vec<u8>> {
     graph
-        .initializers
+        .initializers()
         .iter()
         .map(|(&vid, w)| {
             let name = graph.value(vid).name.clone().expect("initializer named");
@@ -357,12 +357,12 @@ fn round_trip_structural_and_byte_exact() {
             .collect()
     };
     assert_eq!(
-        io_names(&graph1, &graph1.inputs),
-        io_names(&graph2, &graph2.inputs)
+        io_names(&graph1, graph1.inputs()),
+        io_names(&graph2, graph2.inputs())
     );
     assert_eq!(
-        io_names(&graph1, &graph1.outputs),
-        io_names(&graph2, &graph2.outputs)
+        io_names(&graph1, graph1.outputs()),
+        io_names(&graph2, graph2.outputs())
     );
 
     // Opset imports identical.
@@ -375,7 +375,7 @@ fn round_trip_structural_and_byte_exact() {
     assert_eq!(init1, init2, "initializer bytes must survive round-trip");
 
     // A symbolic input dim ("batch") survives as symbolic; the static dim stays.
-    let x1 = graph2.value(graph2.inputs[0]);
+    let x1 = graph2.value(graph2.inputs()[0]);
     assert!(
         matches!(x1.shape[0], Dim::Symbolic(_)),
         "batch stays symbolic"
@@ -686,7 +686,7 @@ fn empty_graph_round_trips() {
     let (graph2, _store2) =
         load_model_bytes_with_weights(&bytes, ".", &Default::default()).expect("decode empty");
     assert_eq!(graph2.num_nodes(), 0);
-    assert!(graph2.initializers.is_empty());
+    assert!(graph2.initializers().is_empty());
 }
 
 /// A graph whose only computation forwards an initializer round-trips byte-exact
@@ -783,8 +783,8 @@ fn control_flow_subgraphs_round_trip() {
             .subgraphs
             .get(&(if_node.id, attr_name.into()))
             .expect("indexed branch");
-        assert!(subgraph.inputs.is_empty(), "{attr_name} input signature");
-        assert_eq!(subgraph.outputs.len(), 1, "{attr_name} output signature");
+        assert!(subgraph.inputs().is_empty(), "{attr_name} input signature");
+        assert_eq!(subgraph.outputs().len(), 1, "{attr_name} output signature");
         assert_eq!(subgraph.num_nodes(), 2, "{attr_name} body");
     }
 }

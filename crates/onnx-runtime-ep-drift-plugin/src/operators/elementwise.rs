@@ -273,7 +273,7 @@ impl OptimizationPass for FuseSigmoidMul {
         if !groups.is_empty() {
             graph.opset_imports.entry(DOMAIN.into()).or_insert(1);
         }
-        let outputs = graph.outputs.iter().copied().collect();
+        let outputs = graph.outputs().iter().copied().collect();
         graph.replace_node_groups(groups, &outputs);
         Ok(())
     }

@@ -8160,7 +8160,7 @@ fn whole_routed_moe_fuses_and_executes_in_real_ort_without_cpu_fallback() {
     ] {
         let fixture = fixture_banks(2, 32, 32, formats);
         let mut graph = fixture.graph;
-        let inputs = graph.inputs.clone();
+        let inputs = graph.inputs().to_vec();
         for id in inputs.into_iter().skip(2) {
             let value = graph.value(id);
             let dims = onnx_runtime_ir::as_static_shape(&value.shape).unwrap();
@@ -8199,9 +8199,9 @@ fn whole_routed_moe_fuses_and_executes_in_real_ort_without_cpu_fallback() {
                 WeightRef::Inline(TensorData::from_raw(value.dtype, dims, data).into()),
             );
         }
-        graph.set_inputs(graph.inputs[..2].to_vec());
+        graph.set_inputs(graph.inputs()[..2].to_vec());
         materialize_routed_fixture_literals(&mut graph);
-        let output = graph.outputs[0];
+        let output = graph.outputs()[0];
         graph.value_mut(output).name = Some("Y".into());
         let original_nodes = graph.num_nodes();
         let mut oracle =
@@ -8333,7 +8333,7 @@ fn native_control_flow_runs_routed_moe_with_mutable_captured_banks_in_real_ort()
         let condition = graph.create_named_value("condition", DataType::Bool, static_shape([]));
         graph.add_input(condition);
         let mut operands = Vec::new();
-        for &id in &body.inputs {
+        for &id in body.inputs() {
             let value = body.value(id);
             let name = value.name.clone().unwrap();
             let shape = onnx_runtime_ir::as_static_shape(&value.shape).unwrap();
@@ -8342,7 +8342,7 @@ fn native_control_flow_runs_routed_moe_with_mutable_captured_banks_in_real_ort()
             operands.push((name, value.dtype, shape));
         }
         body.set_inputs(Vec::new());
-        let source = body.value(body.outputs[0]);
+        let source = body.value(body.outputs()[0]);
         let result = graph.create_named_value("result", source.dtype, source.shape.clone());
         graph.add_output(result);
         let owner = graph.insert_node(Node::new(
@@ -8357,7 +8357,7 @@ fn native_control_flow_runs_routed_moe_with_mutable_captured_banks_in_real_ort()
         negative.insert_node(Node::new(
             NodeId(0),
             "Neg",
-            vec![Some(negative.outputs[0])],
+            vec![Some(negative.outputs()[0])],
             vec![negated],
         ));
         negative.set_outputs(vec![negated]);
@@ -12092,7 +12092,7 @@ fn native_control_flow_if_runs_in_real_cpu_plugin() {
                 for value in body
                     .values
                     .values_mut()
-                    .filter(|value| value.producer.is_some())
+                    .filter(|value| value.producer().is_some())
                 {
                     value.name = None;
                 }

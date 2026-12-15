@@ -268,7 +268,7 @@ fn run_with_qsa_profiles(
         .collect::<BTreeSet<_>>();
     let output_names = built
         .graph
-        .outputs
+        .outputs()
         .iter()
         .map(|id| built.graph.value(*id).name.clone().unwrap())
         .collect::<Vec<_>>();

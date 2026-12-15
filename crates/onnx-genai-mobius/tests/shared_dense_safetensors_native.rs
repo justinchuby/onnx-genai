@@ -465,7 +465,7 @@ fn raw_inputs_embeds_matches_scalar_all_outputs_gain_once_and_raw_tied_head() {
             // complete semantic parameter inventory shared by both tasks.
             if model
                 .graph
-                .initializers
+                .initializers()
                 .keys()
                 .any(|id| model.graph.value(*id).name.as_deref() == Some(initializer.as_str()))
             {

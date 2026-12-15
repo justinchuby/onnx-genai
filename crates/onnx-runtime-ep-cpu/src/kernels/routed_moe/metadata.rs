@@ -16,7 +16,7 @@ pub(super) fn discover<S: Semantics>(
         let value = node.inputs.get(slot).copied().flatten();
         match value.and_then(|v| graph.values.get(v).map(|m| (v, m))) {
             Some((v, metadata)) => {
-                let shape = if let Some(weight) = graph.initializers.get(&v) {
+                let shape = if let Some(weight) = graph.initializers().get(&v) {
                     weight.dims().to_vec()
                 } else {
                     let Some(shape) = metadata
@@ -32,7 +32,7 @@ pub(super) fn discover<S: Semantics>(
                 shapes.push(shape);
                 dtypes.push(
                     graph
-                        .initializers
+                        .initializers()
                         .get(&v)
                         .map_or(metadata.dtype, |w| w.dtype()),
                 );

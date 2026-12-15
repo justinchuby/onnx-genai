@@ -59,7 +59,7 @@ impl CompactGqaBinding {
                 .get(index)
                 .copied()
                 .flatten()
-                .filter(|value| graph.inputs.contains(value))
+                .filter(|value| graph.inputs().contains(value))
                 .and_then(|value| graph.value(value).name.clone())
                 .with_context(|| {
                     format!("compact GQA input slot {index} must be a named Host graph port")
@@ -103,7 +103,7 @@ impl CompactGqaBinding {
             SequenceInputKind::TokenIds => abi.token_input.as_deref(),
             SequenceInputKind::InputsEmbeds => abi.inputs_embeds_input.as_deref(),
         };
-        let Some(forward_rows) = source.inputs.iter().find_map(|&input| {
+        let Some(forward_rows) = source.inputs().iter().find_map(|&input| {
             let input = source.value(input);
             (sequence_input.is_some() && input.name.as_deref() == sequence_input)
                 .then(|| input.shape.get(1).copied())
@@ -455,16 +455,16 @@ pub(super) fn prove_exclusive_state_ports(
             "compact GQA requires an exclusive state pairing for '{output_name}' -> '{input_name}'; retain the dense graph for shared or undeclared state"
         );
         anyhow::ensure!(
-            graph.inputs.contains(&input)
-                && !graph.outputs.contains(&input)
-                && !graph.initializers.contains_key(&input)
-                && !graph.sparse_initializers.contains_key(&input)
+            graph.inputs().contains(&input)
+                && !graph.outputs().contains(&input)
+                && !graph.initializers().contains_key(&input)
+                && !graph.sparse_initializers().contains_key(&input)
                 && graph.uses(input) == [(attention, 3 + index as u32)],
             "compact GQA past port '{input_name}' must be an unshared input consumed only by its GQA state slot; retain the dense graph"
         );
         anyhow::ensure!(
-            graph.outputs.contains(&output)
-                && !graph.inputs.contains(&output)
+            graph.outputs().contains(&output)
+                && !graph.inputs().contains(&output)
                 && node.outputs.get(1 + index) == Some(&Some(output))
                 && !graph.has_uses(output)
                 && !captures
@@ -513,7 +513,7 @@ pub(super) fn lower_exclusive_state_ports(
     graph.opset_imports.insert(node.domain.clone(), 1);
     graph.replace_node(attention, node);
     for position in positions {
-        if !graph.inputs.contains(&position) {
+        if !graph.inputs().contains(&position) {
             graph.add_input(position);
         }
     }
@@ -1077,12 +1077,12 @@ mod tests {
         lower_exclusive_state_ports(&mut lowered, attention, [pk, pv], [nk, nv], positions)?;
         assert!(lowered.validate().is_ok());
         assert_eq!(
-            lowered.inputs,
+            lowered.inputs(),
             [q, k, v, pk, pv, positions[0], positions[1]]
         );
-        assert_eq!(lowered.outputs, [y, nk, nv]);
-        assert_eq!(graph.inputs, [q, k, v, pk, pv]);
-        assert_eq!(graph.outputs, [y, nk, nv]);
+        assert_eq!(lowered.outputs(), [y, nk, nv]);
+        assert_eq!(graph.inputs(), [q, k, v, pk, pv]);
+        assert_eq!(graph.outputs(), [y, nk, nv]);
         for (port, name) in [(pk, "past_key"), (nv, "present_value")] {
             let mut shared = graph.clone();
             shared.insert_node(Node::new(

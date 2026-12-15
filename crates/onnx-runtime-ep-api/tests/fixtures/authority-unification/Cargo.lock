@@ -549,7 +549,6 @@ dependencies = [
  "num-traits",
  "onnx-runtime-ep-api",
  "onnx-runtime-ir",
- "onnx-runtime-loader",
  "onnx-runtime-memory-api",
  "onnx-runtime-memory-governor",
  "onnx-runtime-optimizer",

@@ -29,11 +29,11 @@ pub(super) fn check_affine_expert_source(use_mlx: bool, funded: bool) {
         .unwrap();
     let first = fixture.graph.node(first).outputs[0].unwrap();
     let mut original = unfused_reference(&fixture.graph, fixture.banks);
-    let selected_output = original.outputs.len();
+    let selected_output = original.outputs().len();
     original.add_output(fixture.selected);
-    let down_output = original.outputs.len();
+    let down_output = original.outputs().len();
     original.add_output(down);
-    let first_output = original.outputs.len();
+    let first_output = original.outputs().len();
     original.add_output(first);
     let routing = fixture
         .graph
@@ -51,9 +51,9 @@ pub(super) fn check_affine_expert_source(use_mlx: bool, funded: bool) {
         .unwrap()
         .outputs[0]
         .unwrap();
-    let routing_output = original.outputs.len();
+    let routing_output = original.outputs().len();
     original.add_output(routing);
-    let active_output = original.outputs.len();
+    let active_output = original.outputs().len();
     original.add_output(active);
     let mut reference = crate::InferenceSession::from_graph(original).unwrap();
     let mut fused = fixture.graph;
@@ -166,8 +166,8 @@ pub(super) fn check_affine_expert_source(use_mlx: bool, funded: bool) {
             scope: GraphKernelScope::Unscoped,
             graph,
             nodes: &ids,
-            inputs: &graph.inputs,
-            outputs: &graph.outputs,
+            inputs: graph.inputs(),
+            outputs: graph.outputs(),
         })
         .unwrap();
     let observed = Arc::new(ExpertBodyObservation::default());
@@ -223,7 +223,7 @@ pub(super) fn check_affine_expert_source(use_mlx: bool, funded: bool) {
         let condition =
             nested_graph.create_named_value("condition", DataType::Bool, static_shape([]));
         nested_graph.add_input(condition);
-        for &id in &fused.inputs {
+        for &id in fused.inputs() {
             let value = fused.value(id);
             let input = nested_graph.create_named_value(
                 value.name.as_ref().unwrap(),
@@ -232,7 +232,7 @@ pub(super) fn check_affine_expert_source(use_mlx: bool, funded: bool) {
             );
             nested_graph.add_input(input);
         }
-        let result = fused.value(fused.outputs[0]);
+        let result = fused.value(fused.outputs()[0]);
         let output =
             nested_graph.create_named_value("nested_output", result.dtype, result.shape.clone());
         nested_graph.add_output(output);
@@ -264,7 +264,7 @@ pub(super) fn check_affine_expert_source(use_mlx: bool, funded: bool) {
             );
         }
         let inputs: Vec<_> = fused
-            .inputs
+            .inputs()
             .iter()
             .map(|&id| {
                 let value = fused.value(id);

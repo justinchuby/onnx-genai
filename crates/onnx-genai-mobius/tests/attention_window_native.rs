@@ -51,7 +51,7 @@ fn task() -> Result<Graph> {
 #[test]
 fn canonical_3d_and_4d_queries_execute_identical_causal_window_masks() {
     let graph = task().unwrap();
-    assert_eq!(graph.outputs.len(), 2);
+    assert_eq!(graph.outputs().len(), 2);
     let mut session = InferenceSession::builder()
         .model_graph_with_keyed_weights(graph, vec![])
         .device(DevicePreference::Cpu)

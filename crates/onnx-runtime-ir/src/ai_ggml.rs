@@ -878,7 +878,7 @@ fn inline_constant(graph: &mut Graph, dtype: DataType, dims: Vec<usize>, data: V
         dtype,
         dims.iter().copied().map(crate::Dim::Static).collect(),
     );
-    graph.initializers.insert(
+    graph.set_initializer(
         value,
         WeightRef::Inline(std::sync::Arc::new(TensorData::from_raw(dtype, dims, data))),
     );

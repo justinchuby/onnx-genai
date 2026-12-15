@@ -268,9 +268,9 @@ fn analyze_parameter_overlays(
     })?;
     let mut names: HashMap<&str, Vec<ValueId>> = HashMap::new();
     for &source in graph
-        .initializers
+        .initializers()
         .keys()
-        .chain(graph.sparse_initializers.keys())
+        .chain(graph.sparse_initializers().keys())
     {
         if let Some(name) = graph.value(source).name.as_deref() {
             names.entry(name).or_default().push(source);
@@ -294,7 +294,7 @@ fn analyze_parameter_overlays(
                 "multiple initializers have this identity; publish an unambiguous source identity contract",
             ));
         };
-        graph.initializers.get(&source).ok_or_else(|| refusal(name, "source initializer", "the source is sparse; ordinary low-rank application requires an explicit sparse operator/storage contract or a dense matrix initializer"))?;
+        graph.initializers().get(&source).ok_or_else(|| refusal(name, "source initializer", "the source is sparse; ordinary low-rank application requires an explicit sparse operator/storage contract or a dense matrix initializer"))?;
         if !graph.is_constant_initializer(source) || graph.value(source).producer.is_some() {
             return Err(refusal(
                 name,
@@ -309,7 +309,7 @@ fn analyze_parameter_overlays(
     let mut decoded_edges = HashMap::new();
     let mut parameters = Vec::with_capacity(selected.len());
     for (name, source) in selected {
-        let weight = &graph.initializers[&source];
+        let weight = &graph.initializers()[&source];
         let decoded = decoded.remove(&source);
         let streaming = decoded.as_ref().map(|proof| proof.contract.clone());
         let (rows, columns, output_dtype, required_axes, uses) = if let Some(proof) = decoded {

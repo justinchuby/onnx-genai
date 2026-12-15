@@ -113,7 +113,7 @@ where
 
 /// If `vid` is a graph output, its liveness extends to the last node.
 fn view_output_end(graph: &Graph, live: &crate::liveness::Liveness, vid: ValueId) -> usize {
-    if graph.outputs.contains(&vid) {
+    if graph.outputs().contains(&vid) {
         live.last_index
     } else {
         0

@@ -61,7 +61,7 @@ impl<'exec, 'input, Source> ScopedBindings<'exec, 'input, Source> {
             // is also a graph output needs owned staging, because output owners
             // can move out of the executor after this loan ends.
             if (bytes.as_ptr() as usize).is_multiple_of(alignment)
-                && !self.executor.graph.outputs.contains(&id)
+                && !self.executor.graph.outputs().contains(&id)
             {
                 self.bind(
                     name,
@@ -329,7 +329,7 @@ impl Executor {
                     || self
                         .input_index
                         .get(past)
-                        .is_none_or(|id| self.graph.outputs.contains(id)))
+                        .is_none_or(|id| self.graph.outputs().contains(id)))
             {
                 return Err(invalid(format!(
                     "history '{past}' needs a live original aligned Host backing and cannot also be a graph output; use ordinary full output"
@@ -350,20 +350,20 @@ impl Executor {
             }
             let value = self
                 .graph
-                .outputs
+                .outputs()
                 .iter()
                 .copied()
                 .find(|&id| self.graph.value(id).name.as_deref() == Some(present))
                 .ok_or_else(|| invalid(format!("'{present}' must be a graph output")))?;
             let info = self.graph.value(value);
             let terminal =
-                info.consumers.is_empty() && !captures.values().any(|ids| ids.contains(&value));
-            let limit = info.producer.filter(|_| terminal).and_then(|producer| {
+                info.consumers().is_empty() && !captures.values().any(|ids| ids.contains(&value));
+            let limit = info.producer().filter(|_| terminal).and_then(|producer| {
                 let node = self.graph.node(producer);
                 if require_retained {
                     let history_value = *self.input_index.get(past)?;
                     if !matches!(
-                        self.graph.value(history_value).consumers.uses().as_slice(),
+                        self.graph.value(history_value).consumers().uses().as_slice(),
                         [(consumer, _)] if *consumer == producer
                     ) || captures.values().any(|ids| ids.contains(&history_value))
                     {

@@ -88,13 +88,13 @@ fn print_graph(out: &mut String, graph: &Graph, name: &str, depth: usize, opts: 
     let inner = opts.indent.repeat(depth + 1);
 
     let inputs = graph
-        .inputs
+        .inputs()
         .iter()
         .map(|&v| typed_value(graph, v))
         .collect::<Vec<_>>()
         .join(", ");
     let outputs = graph
-        .outputs
+        .outputs()
         .iter()
         .map(|&v| typed_value(graph, v))
         .collect::<Vec<_>>()
@@ -103,9 +103,9 @@ fn print_graph(out: &mut String, graph: &Graph, name: &str, depth: usize, opts: 
     let _ = writeln!(out, "{pad}{name} ({inputs}) => ({outputs}) {{");
 
     // Initializers as references (never inlined data) — §5.3.
-    if opts.weight_shapes_only && !graph.initializers.is_empty() {
+    if opts.weight_shapes_only && !graph.initializers().is_empty() {
         let _ = writeln!(out, "{inner}// initializers");
-        let mut inits: Vec<(&ValueId, &WeightRef)> = graph.initializers.iter().collect();
+        let mut inits: Vec<(&ValueId, &WeightRef)> = graph.initializers().iter().collect();
         inits.sort_by_key(|(v, _)| v.0);
         for (vid, weight) in inits {
             let _ = writeln!(
@@ -467,7 +467,7 @@ mod tests {
         assert!(text.contains("<unresolved data omitted>"), "{text}");
         let restored = crate::text::from_text(&text).unwrap();
         assert!(
-            matches!(restored.graph.initializers.values().next(), Some(WeightRef::Unresolved { dtype: DataType::Float32, dims }) if dims == &[2])
+            matches!(restored.graph.initializers().values().next(), Some(WeightRef::Unresolved { dtype: DataType::Float32, dims }) if dims == &[2])
         );
     }
 

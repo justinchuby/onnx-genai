@@ -104,7 +104,7 @@ impl OptimizationPass for Fusion {
 fn producer<'a>(g: &'a Graph, v: ValueId, op: &str) -> std::result::Result<&'a Node, &'static str> {
     let n = g
         .value(v)
-        .producer
+        .producer()
         .and_then(|id| g.try_node(id))
         .ok_or("missing producer")?;
     if n.op_type != op
@@ -173,7 +173,7 @@ fn candidate(
     };
     let without_cast = |v| {
         if g.value(v)
-            .producer
+            .producer()
             .and_then(|id| g.try_node(id))
             .is_some_and(|n| n.op_type == "Cast")
         {
@@ -425,7 +425,7 @@ fn candidate(
         .inputs
         .iter()
         .flatten()
-        .any(|v| g.value(*v).producer.is_some_and(|id| region.contains(&id)))
+        .any(|v| g.value(*v).producer().is_some_and(|id| region.contains(&id)))
     {
         return Err("fused input is produced by a removed node");
     }

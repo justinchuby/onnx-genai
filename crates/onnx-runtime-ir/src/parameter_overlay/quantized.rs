@@ -72,7 +72,7 @@ pub(super) fn analyze(
     let packed = selected
         .iter()
         .filter_map(|(_, value)| {
-            let dtype = graph.initializers[value].dtype();
+            let dtype = graph.initializers()[value].dtype();
             matches!(dtype, DataType::Uint8 | DataType::Int32).then_some(*value)
         })
         .collect::<HashSet<_>>();
@@ -81,7 +81,7 @@ pub(super) fn analyze(
         return Ok(result);
     }
     let mut aliases = graph
-        .initializers
+        .initializers()
         .keys()
         .filter(|&&value| {
             graph.is_constant_initializer(value) && graph.value(value).producer.is_none()
