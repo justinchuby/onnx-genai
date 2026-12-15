@@ -504,25 +504,38 @@ fn binary_contiguous_typed<T: NumericElem>(
 /// chunks. Matches `HALF_STAGE_CHUNK` in `dense_elementwise`, which stages the
 /// unary paths the same way.
 ///
-/// Only the x86 staging path consumes this; on other targets `try_half_binary`
-/// declines unconditionally and the constant would be dead code.
-#[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+/// Only the x86 and aarch64 staging paths consume this; on other targets
+/// `try_half_binary` declines unconditionally and the constant would be dead code.
+#[cfg(any(target_arch = "x86", target_arch = "x86_64", target_arch = "aarch64"))]
 const HALF_STAGE_CHUNK: usize = 1024;
 
 /// The two 16-bit float storages whose `NumericElem::Acc` is `f32`.
-#[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+#[cfg(any(target_arch = "x86", target_arch = "x86_64", target_arch = "aarch64"))]
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum HalfKind {
     F16,
     Bf16,
 }
 
-#[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+#[cfg(any(target_arch = "x86", target_arch = "x86_64", target_arch = "aarch64"))]
 impl HalfKind {
     fn available(self) -> bool {
-        match self {
-            HalfKind::F16 => crate::dtype::f16c::available(),
-            HalfKind::Bf16 => crate::dtype::bf16x::available(),
+        #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+        {
+            match self {
+                HalfKind::F16 => crate::dtype::f16c::available(),
+                HalfKind::Bf16 => crate::dtype::bf16x::available(),
+            }
+        }
+        #[cfg(target_arch = "aarch64")]
+        {
+            match self {
+                // `neon_f16_*` uses inline `asm!("fcvtl"/"fcvtn")`, which Miri
+                // cannot execute; base NEON BF16 uses pure intrinsics and runs
+                // everywhere including Miri.
+                HalfKind::F16 => cfg!(not(miri)),
+                HalfKind::Bf16 => true,
+            }
         }
     }
 
@@ -533,6 +546,7 @@ impl HalfKind {
     #[inline]
     unsafe fn widen(self, src: &[u16], dst: &mut [f32]) {
         debug_assert_eq!(src.len(), dst.len());
+        #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
         unsafe {
             match self {
                 HalfKind::F16 => crate::dtype::f16c::widen(src, dst),
@@ -540,6 +554,23 @@ impl HalfKind {
                 // which quiets a signalling NaN, and the fallback this replaces
                 // would too.
                 HalfKind::Bf16 => crate::dtype::bf16x::widen_quieting(src, dst),
+            }
+        }
+        #[cfg(target_arch = "aarch64")]
+        {
+            match self {
+                HalfKind::F16 => {
+                    #[cfg(not(miri))]
+                    {
+                        crate::dtype::widen_f16_slice_into(src, dst);
+                    }
+                    #[cfg(miri)]
+                    {
+                        let _ = (src, dst);
+                        unreachable!("HalfKind::F16::available() is false under Miri");
+                    }
+                }
+                HalfKind::Bf16 => crate::dtype::widen_bf16_slice_quieting_into(src, dst),
             }
         }
     }
@@ -551,17 +582,35 @@ impl HalfKind {
     #[inline]
     unsafe fn narrow(self, src: &[f32], dst: &mut [u16]) {
         debug_assert_eq!(src.len(), dst.len());
+        #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
         unsafe {
             match self {
                 HalfKind::F16 => crate::dtype::f16c::narrow(src, dst),
                 HalfKind::Bf16 => crate::dtype::bf16x::narrow(src, dst),
             }
         }
+        #[cfg(target_arch = "aarch64")]
+        {
+            match self {
+                HalfKind::F16 => {
+                    #[cfg(not(miri))]
+                    {
+                        crate::dtype::narrow_f16_slice_into(src, dst);
+                    }
+                    #[cfg(miri)]
+                    {
+                        let _ = (src, dst);
+                        unreachable!("HalfKind::F16::available() is false under Miri");
+                    }
+                }
+                HalfKind::Bf16 => crate::dtype::narrow_bf16_slice_into(src, dst),
+            }
+        }
     }
 }
 
 /// How one operand of a staged 16-bit binary op maps onto the output.
-#[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+#[cfg(any(target_arch = "x86", target_arch = "x86_64", target_arch = "aarch64"))]
 enum HalfSide<'a> {
     /// One element per output element, in output order; widened per chunk.
     Full(&'a [u16]),
@@ -572,7 +621,7 @@ enum HalfSide<'a> {
     Block(Vec<f32>),
 }
 
-#[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+#[cfg(any(target_arch = "x86", target_arch = "x86_64", target_arch = "aarch64"))]
 impl HalfSide<'_> {
     /// # Safety
     /// [`HalfKind::available`] must hold for `kind`.
@@ -628,7 +677,7 @@ impl HalfSide<'_> {
 /// [`HalfKind::available`] must hold for `kind`, and each of `lhs`/`rhs` must
 /// have length `out.len()`, `1`, or a length that divides the output the same
 /// way [`broadcast_loops`] assumes.
-#[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+#[cfg(any(target_arch = "x86", target_arch = "x86_64", target_arch = "aarch64"))]
 unsafe fn binary_half<T: NumericElem<Acc = f32>>(
     op: BinOp,
     kind: HalfKind,
@@ -687,24 +736,128 @@ unsafe fn binary_half<T: NumericElem<Acc = f32>>(
 /// through [`binary_half`] and report that it was handled.
 ///
 /// Declines (returning `false`, leaving `out` untouched) for every other dtype
-/// and on hosts without `f16c`/`avx2`, so the scalar loops below stay the
-/// portable fallback.
+/// and on hosts without hardware bulk converters, so the scalar loops below
+/// stay the portable fallback.
 #[inline]
 fn try_half_binary<T: NumericElem>(op: BinOp, lhs: &[T], rhs: &[T], out: &mut [T]) -> bool {
-    #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+    #[cfg(any(target_arch = "x86", target_arch = "x86_64", target_arch = "aarch64"))]
     {
-        try_half_binary_x86::<T>(op, lhs, rhs, out)
+        try_half_binary_simd::<T>(op, lhs, rhs, out)
     }
-    #[cfg(not(any(target_arch = "x86", target_arch = "x86_64")))]
+    #[cfg(not(any(target_arch = "x86", target_arch = "x86_64", target_arch = "aarch64")))]
     {
         let _ = (op, lhs, rhs, out);
         false
     }
 }
 
-#[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+#[cfg(any(target_arch = "x86", target_arch = "x86_64", target_arch = "aarch64"))]
 #[inline]
-fn try_half_binary_x86<T: NumericElem>(op: BinOp, lhs: &[T], rhs: &[T], out: &mut [T]) -> bool {
+fn try_half_binary_simd<T: NumericElem>(op: BinOp, lhs: &[T], rhs: &[T], out: &mut [T]) -> bool {
+    let kind = match T::DTYPE {
+        DataType::Float16 => HalfKind::F16,
+        DataType::BFloat16 => HalfKind::Bf16,
+        _ => return false,
+    };
+    if !kind.available() {
+        return false;
+    }
+    // A zero-length operand against a non-empty output would make the
+    // repeat modulo in `HalfSide::stage` divide by zero. `dense_operand`
+    // cannot produce that (a zero extent in an operand is a zero extent in
+    // the output), but decline rather than rely on it.
+    if (lhs.is_empty() || rhs.is_empty()) && !out.is_empty() {
+        return false;
+    }
+    debug_assert_eq!(std::mem::size_of::<T>(), std::mem::size_of::<u16>());
+    debug_assert_eq!(std::mem::align_of::<T>(), std::mem::align_of::<u16>());
+    // SAFETY: `T::DTYPE` pinned `T` to `half::f16`/`half::bf16`, each a
+    // `#[repr(transparent)]` newtype over `u16`, so the reinterpretation is
+    // layout-preserving and length-preserving. The three slices came from
+    // the caller and keep their provenance and exclusivity here.
+    let (lhs, rhs, out) = unsafe {
+        (
+            std::slice::from_raw_parts(lhs.as_ptr().cast::<u16>(), lhs.len()),
+            std::slice::from_raw_parts(rhs.as_ptr().cast::<u16>(), rhs.len()),
+            std::slice::from_raw_parts_mut(out.as_mut_ptr().cast::<u16>(), out.len()),
+        )
+    };
+    // SAFETY: `available()` was just checked, and the operand lengths are
+    // whatever the caller already proved valid for the scalar loops.
+    unsafe {
+        match kind {
+            HalfKind::F16 => binary_half::<half::f16>(op, kind, lhs, rhs, out),
+            HalfKind::Bf16 => binary_half::<half::bf16>(op, kind, lhs, rhs, out),
+        }
+    }
+    true
+}
+
+/// Run a 16-bit float row-broadcast binary op (`[rows, inner] op [rows, 1]` or
+/// `[rows, 1] op [rows, inner]`) in the `f32` compute domain using one
+/// L1-resident staging buffer and zero heap allocation.
+///
+/// # Safety
+/// [`HalfKind::available`] must hold for `kind`, and `full_u16.len() == out_u16.len() == row_u16.len() * inner`.
+#[cfg(any(target_arch = "x86", target_arch = "x86_64", target_arch = "aarch64"))]
+unsafe fn row_broadcast_half<T: NumericElem<Acc = f32>>(
+    op: BinOp,
+    kind: HalfKind,
+    row_u16: &[u16],
+    full_u16: &[u16],
+    out_u16: &mut [u16],
+    inner: usize,
+    lhs_is_row: bool,
+) {
+    let mut buf = [0.0f32; HALF_STAGE_CHUNK];
+    let mut scalar = [0.0f32; 1];
+    dispatch_binop!(op, fold => {
+        for (r, (out_row, full_row)) in out_u16
+            .chunks_exact_mut(inner)
+            .zip(full_u16.chunks_exact(inner))
+            .enumerate()
+        {
+            // SAFETY: caller guarantees `kind.available()`; lengths match (1 == 1).
+            unsafe { kind.widen(&row_u16[r..r + 1], &mut scalar) };
+            let s = scalar[0];
+            for (out_chunk, full_chunk) in out_row
+                .chunks_mut(HALF_STAGE_CHUNK)
+                .zip(full_row.chunks(HALF_STAGE_CHUNK))
+            {
+                let len = full_chunk.len();
+                let stage = &mut buf[..len];
+                // SAFETY: caller guarantees `kind.available()`; lengths match (`len`).
+                unsafe { kind.widen(full_chunk, stage) };
+                if lhs_is_row {
+                    for v in stage.iter_mut() {
+                        *v = fold(s, *v);
+                    }
+                } else {
+                    for v in stage.iter_mut() {
+                        *v = fold(*v, s);
+                    }
+                }
+                // SAFETY: caller guarantees `kind.available()`; lengths match (`len`).
+                unsafe { kind.narrow(stage, out_chunk) };
+            }
+        }
+    });
+}
+
+/// Staged 16-bit row-broadcast binary op (`[rows, inner] op [rows, 1]` or
+/// `[rows, 1] op [rows, inner]`) using one L1-resident `f32` staging buffer
+/// and zero heap allocation.
+#[inline]
+fn try_half_row_broadcast<T: NumericElem>(
+    op: BinOp,
+    lhs: &[T],
+    rhs: &[T],
+    out: &mut [T],
+    rows: usize,
+    inner: usize,
+    lhs_is_row: bool,
+) -> bool {
+    #[cfg(any(target_arch = "x86", target_arch = "x86_64", target_arch = "aarch64"))]
     {
         let kind = match T::DTYPE {
             DataType::Float16 => HalfKind::F16,
@@ -714,35 +867,44 @@ fn try_half_binary_x86<T: NumericElem>(op: BinOp, lhs: &[T], rhs: &[T], out: &mu
         if !kind.available() {
             return false;
         }
-        // A zero-length operand against a non-empty output would make the
-        // repeat modulo in `HalfSide::stage` divide by zero. `dense_operand`
-        // cannot produce that (a zero extent in an operand is a zero extent in
-        // the output), but decline rather than rely on it.
-        if (lhs.is_empty() || rhs.is_empty()) && !out.is_empty() {
+        let Some(expected_n) = rows.checked_mul(inner) else {
+            return false;
+        };
+        let (row_slice, full_slice) = if lhs_is_row { (lhs, rhs) } else { (rhs, lhs) };
+        if row_slice.len() != rows || full_slice.len() != expected_n || out.len() != expected_n {
             return false;
         }
         debug_assert_eq!(std::mem::size_of::<T>(), std::mem::size_of::<u16>());
         debug_assert_eq!(std::mem::align_of::<T>(), std::mem::align_of::<u16>());
-        // SAFETY: `T::DTYPE` pinned `T` to `half::f16`/`half::bf16`, each a
-        // `#[repr(transparent)]` newtype over `u16`, so the reinterpretation is
-        // layout-preserving and length-preserving. The three slices came from
-        // the caller and keep their provenance and exclusivity here.
-        let (lhs, rhs, out) = unsafe {
+        // SAFETY: `T::DTYPE` pinned `T` to `half::f16`/`half::bf16` (`#[repr(transparent)]` over `u16`).
+        let (row_u16, full_u16, out_u16) = unsafe {
             (
-                std::slice::from_raw_parts(lhs.as_ptr().cast::<u16>(), lhs.len()),
-                std::slice::from_raw_parts(rhs.as_ptr().cast::<u16>(), rhs.len()),
+                std::slice::from_raw_parts(row_slice.as_ptr().cast::<u16>(), row_slice.len()),
+                std::slice::from_raw_parts(full_slice.as_ptr().cast::<u16>(), full_slice.len()),
                 std::slice::from_raw_parts_mut(out.as_mut_ptr().cast::<u16>(), out.len()),
             )
         };
-        // SAFETY: `available()` was just checked, and the operand lengths are
-        // whatever the caller already proved valid for the scalar loops.
+        // SAFETY: `kind.available()` and exact lengths were verified above.
         unsafe {
             match kind {
-                HalfKind::F16 => binary_half::<half::f16>(op, kind, lhs, rhs, out),
-                HalfKind::Bf16 => binary_half::<half::bf16>(op, kind, lhs, rhs, out),
+                HalfKind::F16 => {
+                    row_broadcast_half::<half::f16>(
+                        op, kind, row_u16, full_u16, out_u16, inner, lhs_is_row,
+                    );
+                }
+                HalfKind::Bf16 => {
+                    row_broadcast_half::<half::bf16>(
+                        op, kind, row_u16, full_u16, out_u16, inner, lhs_is_row,
+                    );
+                }
             }
         }
         true
+    }
+    #[cfg(not(any(target_arch = "x86", target_arch = "x86_64", target_arch = "aarch64")))]
+    {
+        let _ = (op, lhs, rhs, out, rows, inner, lhs_is_row);
+        false
     }
 }
 
@@ -1279,6 +1441,9 @@ fn binary_row_broadcast_typed<T: NumericElem>(
     let lhs = unsafe { std::slice::from_raw_parts(inputs[0].data_ptr::<T>(), lhs_len) };
     let rhs = unsafe { std::slice::from_raw_parts(inputs[1].data_ptr::<T>(), rhs_len) };
     let out = unsafe { std::slice::from_raw_parts_mut(output.data_ptr_mut::<T>(), n) };
+    if try_half_row_broadcast::<T>(op, lhs, rhs, out, rows, inner, lhs_is_row) {
+        return;
+    }
     dispatch_binop!(op, fold => {
         if lhs_is_row {
             for (r, (out_chunk, rhs_chunk)) in out
@@ -2819,7 +2984,10 @@ mod dense_broadcast_equivalence_tests {
 /// ±inf, quiet and signalling NaN, both subnormal edges, f16 overflow, and
 /// values engineered to land on an f16 rounding tie) so a rounding or
 /// NaN-handling difference cannot hide behind float equality.
-#[cfg(all(test, any(target_arch = "x86", target_arch = "x86_64")))]
+#[cfg(all(
+    test,
+    any(target_arch = "x86", target_arch = "x86_64", target_arch = "aarch64")
+))]
 mod half_binary_staging_tests {
     use super::*;
 
@@ -2926,9 +3094,10 @@ mod half_binary_staging_tests {
             let got_bits = bits_of(&got);
             for i in 0..n {
                 let (a, b) = (lhs[i % lhs.len()].to_acc(), rhs[i % rhs.len()].to_acc());
-                if a.is_nan() && b.is_nan() {
+                if (a.is_nan() && b.is_nan()) || (cfg!(miri) && (a.is_nan() || b.is_nan())) {
                     // Which NaN payload survives is not fixed: see
-                    // `nan_payload_choice_only_differs_when_both_operands_are_nan`.
+                    // `nan_payload_choice_only_differs_when_both_operands_are_nan`
+                    // (and Miri intentionally varies NaN sign/payload on FP arithmetic).
                     assert!(
                         got[i].to_acc().is_nan(),
                         "{label}: {} lost NaN at i={i}",
@@ -3061,7 +3230,7 @@ mod half_binary_staging_tests {
     #[test]
     fn empty_operand_against_non_empty_output_is_declined() {
         let a: [half::f16; 0] = [];
-        let b = [half::f16::from_f32(1.0)];
+        let b = [half::f16::ONE];
         let mut out = [half::f16::ZERO; 4];
         assert!(!try_half_binary::<half::f16>(BinOp::Mul, &a, &b, &mut out));
         // Empty output is fine either way; it must not panic.
@@ -3073,6 +3242,9 @@ mod half_binary_staging_tests {
     /// from `BinaryKernel`/`AddKernel` and not just callable in isolation.
     #[test]
     fn kernel_level_f16_broadcast_matches_the_reference() {
+        if !HalfKind::F16.available() {
+            return;
+        }
         use crate::kernels::testutil::Owned;
         let n = 4096usize;
         let src = adversarial_f32(n);
@@ -3185,6 +3357,101 @@ mod half_binary_staging_tests {
                 bits == x.to_bits() | 0x0040_0000 || bits == y.to_bits() | 0x0040_0000,
                 "f32 dense Mul invented a NaN payload: {bits:#010x}"
             );
+        }
+    }
+
+    /// Row-broadcast staging (`[R, C] op [R, 1]` and `[R, 1] op [R, C]`)
+    /// must match the scalar `NumericElem` reference bit-for-bit across
+    /// chunk boundaries for both `f16` and `bf16`.
+    #[test]
+    fn half_row_broadcast_matches_reference_across_chunk_boundaries() {
+        let rows = 5usize;
+        for inner in [1usize, 7, 16, HALF_STAGE_CHUNK - 1, HALF_STAGE_CHUNK + 19] {
+            let n = rows * inner;
+            let full_src = adversarial_f32(n);
+            let row_src = adversarial_f32(rows + 3)[3..].to_vec();
+
+            if HalfKind::F16.available() {
+                let full_h: Vec<half::f16> =
+                    full_src.iter().map(|&f| half::f16::from_f32(f)).collect();
+                let row_h: Vec<half::f16> =
+                    row_src.iter().map(|&f| half::f16::from_f32(f)).collect();
+                for lhs_is_row in [false, true] {
+                    for op in OPS {
+                        let mut got = vec![half::f16::ZERO; n];
+                        let (lhs, rhs) = if lhs_is_row {
+                            (row_h.as_slice(), full_h.as_slice())
+                        } else {
+                            (full_h.as_slice(), row_h.as_slice())
+                        };
+                        assert!(try_half_row_broadcast(
+                            op, lhs, rhs, &mut got, rows, inner, lhs_is_row
+                        ));
+                        for (r, &row_val) in row_h.iter().enumerate() {
+                            let s = row_val.to_acc();
+                            for c in 0..inner {
+                                let i = r * inner + c;
+                                let v = full_h[i].to_acc();
+                                let (a, b) = if lhs_is_row { (s, v) } else { (v, s) };
+                                if (a.is_nan() && b.is_nan())
+                                    || (cfg!(miri) && (a.is_nan() || b.is_nan()))
+                                {
+                                    assert!(got[i].is_nan());
+                                } else {
+                                    let want = half::f16::from_f32(op.apply(a, b)).to_bits();
+                                    assert_eq!(
+                                        got[i].to_bits(),
+                                        want,
+                                        "f16 row broadcast {} (lhs_is_row={lhs_is_row}, inner={inner}) mismatch at ({r},{c})",
+                                        op.name()
+                                    );
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
+            if HalfKind::Bf16.available() {
+                let full_b: Vec<half::bf16> =
+                    full_src.iter().map(|&f| half::bf16::from_f32(f)).collect();
+                let row_b: Vec<half::bf16> =
+                    row_src.iter().map(|&f| half::bf16::from_f32(f)).collect();
+                for lhs_is_row in [false, true] {
+                    for op in OPS {
+                        let mut got = vec![half::bf16::ZERO; n];
+                        let (lhs, rhs) = if lhs_is_row {
+                            (row_b.as_slice(), full_b.as_slice())
+                        } else {
+                            (full_b.as_slice(), row_b.as_slice())
+                        };
+                        assert!(try_half_row_broadcast(
+                            op, lhs, rhs, &mut got, rows, inner, lhs_is_row
+                        ));
+                        for (r, &row_val) in row_b.iter().enumerate() {
+                            let s = row_val.to_acc();
+                            for c in 0..inner {
+                                let i = r * inner + c;
+                                let v = full_b[i].to_acc();
+                                let (a, b) = if lhs_is_row { (s, v) } else { (v, s) };
+                                if (a.is_nan() && b.is_nan())
+                                    || (cfg!(miri) && (a.is_nan() || b.is_nan()))
+                                {
+                                    assert!(got[i].is_nan());
+                                } else {
+                                    let want = half::bf16::from_f32(op.apply(a, b)).to_bits();
+                                    assert_eq!(
+                                        got[i].to_bits(),
+                                        want,
+                                        "bf16 row broadcast {} (lhs_is_row={lhs_is_row}, inner={inner}) mismatch at ({r},{c})",
+                                        op.name()
+                                    );
+                                }
+                            }
+                        }
+                    }
+                }
+            }
         }
     }
 }
