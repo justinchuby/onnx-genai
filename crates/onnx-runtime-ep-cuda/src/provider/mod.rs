@@ -1376,9 +1376,18 @@ impl CudaExecutionProvider {
 
     /// Construct the provider behind the ORT CUDA plugin's existing contract.
     pub fn new_for_ort_plugin() -> Result<Self> {
+        Self::new_for_ort_plugin_with_config(0, None)
+    }
+
+    /// Construct the provider behind the ORT CUDA plugin's contract with an
+    /// explicit GPU ordinal and optional [`DeviceOffloadPolicy`].
+    pub fn new_for_ort_plugin_with_config(
+        ordinal: u32,
+        offload_policy: Option<DeviceOffloadPolicy>,
+    ) -> Result<Self> {
         Self::new_with_offload_policy_and_contract(
-            0,
-            DeviceOffloadPolicy::from_env(),
+            ordinal,
+            offload_policy.unwrap_or_else(DeviceOffloadPolicy::from_env),
             ConvTransposeContract::OrtPlugin,
             false,
         )
@@ -1390,13 +1399,24 @@ impl CudaExecutionProvider {
         ordinal: u32,
         governor: Arc<dyn onnx_runtime_memory_governor::MemoryGovernor + Send + Sync>,
     ) -> Result<Self> {
+        Self::new_for_governed_plugin_with_policy(ordinal, None, governor)
+    }
+
+    /// Construct a governed Native plugin with authority-managed VMM and an
+    /// optional explicit [`DeviceOffloadPolicy`].
+    pub fn new_for_governed_plugin_with_policy(
+        ordinal: u32,
+        offload_policy: Option<DeviceOffloadPolicy>,
+        governor: Arc<dyn onnx_runtime_memory_governor::MemoryGovernor + Send + Sync>,
+    ) -> Result<Self> {
+        let offload_policy = offload_policy.unwrap_or(DeviceOffloadPolicy {
+            dynamic_kv_weight_lending: false,
+            ..DeviceOffloadPolicy::default()
+        });
         let provider = Self::from_config_with_contract(
             ordinal,
             CudaProviderConfig {
-                offload_policy: DeviceOffloadPolicy {
-                    dynamic_kv_weight_lending: false,
-                    ..DeviceOffloadPolicy::default()
-                },
+                offload_policy,
                 governor: Some(governor),
                 manager: None,
                 route_residency_config: ExecutorRouteResidencyConfig::Disabled,

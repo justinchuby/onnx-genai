@@ -25,6 +25,7 @@ use crate::error::{EpError, Result};
 use crate::kernel::{Kernel, KernelMatch};
 use crate::provider::{DeviceBuffer, EpConfig, EpId, ExecutionProvider, Fence};
 mod code;
+pub mod cuda_plugin;
 mod device;
 pub mod extensions;
 mod ffi_helpers;
@@ -478,6 +479,15 @@ impl PluginLibrary {
     #[must_use]
     pub fn extension_capabilities(&self) -> u64 {
         self.image.extensions().capabilities
+    }
+
+    /// Probe whether device `ordinal` is available when this plugin advertises
+    /// [`extensions::CAP_DEVICE_PROBE_V1`].
+    #[must_use]
+    pub fn probe_device_available(&self, ordinal: u32) -> Option<bool> {
+        let probe = self.image.extensions().probe_device_available?;
+        // SAFETY: `self.image` retains the dynamic library for the duration of the call.
+        Some(unsafe { probe(ordinal) == 1 })
     }
 
     /// Query the plugin's live retained object count when it advertises

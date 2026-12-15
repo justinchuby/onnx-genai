@@ -8,13 +8,14 @@
 //! capability bitmask. Unknown capability bits and advertised bits with null
 //! pointers fail closed at load time.
 
-use std::ffi::c_char;
+use std::ffi::{c_char, c_void};
 use std::path::Path;
 
 use onnx_runtime_ort_sys as ort;
 
 use super::shared_tensor::SharedTensorApi;
 use super::{CreateGovernedFactoryV1, CudaLegacyStreamFenceV1, RetainModelFunction};
+use crate::offload::{GlobalOffloadStats, WeightPagingTraceEntry};
 use crate::{EpError, Result};
 
 /// Exported C symbol name for the unified nxrt EP extension discovery table.
@@ -37,16 +38,38 @@ pub const CAP_RETAIN_MODEL_FUNCTION_V1: u64 = 1 << 4;
 pub const CAP_SHARED_TENSOR_ALLOCATOR_V1: u64 = 1 << 5;
 /// Plugin reports live retained object counts before library teardown.
 pub const CAP_QUERY_UNLOAD_READINESS_V1: u64 = 1 << 6;
+/// Plugin provides lightweight hardware availability probing without factory creation.
+pub const CAP_DEVICE_PROBE_V1: u64 = 1 << 7;
+/// Plugin provides weight-offload counter snapshots, resets, and paging traces.
+pub const CAP_OFFLOAD_TELEMETRY_V1: u64 = 1 << 8;
+/// Plugin provides device-resident greedy argmax without host logits copies.
+pub const CAP_DEVICE_ARGMAX_V1: u64 = 1 << 9;
+/// Plugin provides owned whole-step device graph capture and replay callbacks.
+pub const CAP_DEVICE_GRAPH_V1: u64 = 1 << 10;
 
-/// Mask of every capability bit defined by [`EP_EXTENSIONS_VERSION`]. Any bit
-/// set outside this mask is rejected fail-closed.
-pub const CAP_KNOWN_MASK: u64 = CAP_CONFIGURE_V1
+/// Mask of the initial 7 V1 capabilities present in the base prefix of
+/// [`NxrtEpExtensionsV1`] (up to `query_unload_readiness`).
+pub const CAP_V1_BASE_MASK: u64 = CAP_CONFIGURE_V1
     | CAP_GOVERNED_FACTORY_V1
     | CAP_CUDA_LEGACY_STREAM_FENCE_V1
     | CAP_VALIDATE_EXTERNAL_DEVICE_RANGE_V1
     | CAP_RETAIN_MODEL_FUNCTION_V1
     | CAP_SHARED_TENSOR_ALLOCATOR_V1
     | CAP_QUERY_UNLOAD_READINESS_V1;
+
+/// Minimum byte size of an initial V1 [`NxrtEpExtensionsV1`] prefix (through
+/// `query_unload_readiness`). Older hosts or plugins using the base V1 layout
+/// negotiate cleanly over this prefix.
+pub const EP_EXTENSIONS_V1_BASE_SIZE: u32 =
+    std::mem::offset_of!(NxrtEpExtensionsV1, probe_device_available) as u32;
+
+/// Mask of every capability bit defined by [`EP_EXTENSIONS_VERSION`]. Any bit
+/// set outside this mask is rejected fail-closed.
+pub const CAP_KNOWN_MASK: u64 = CAP_V1_BASE_MASK
+    | CAP_DEVICE_PROBE_V1
+    | CAP_OFFLOAD_TELEMETRY_V1
+    | CAP_DEVICE_ARGMAX_V1
+    | CAP_DEVICE_GRAPH_V1;
 
 /// Pre-factory option configuration hook (`0` = accepted, non-zero = rejected).
 pub type ConfigureV1 = unsafe extern "C" fn(
@@ -76,6 +99,157 @@ pub type GetSharedTensorAllocatorV1 = unsafe extern "C" fn(
 /// returns `0` on success or a negative error code on failure.
 pub type QueryUnloadReadinessV1 = unsafe extern "C" fn(live_objects_out: *mut u64) -> i32;
 
+/// Lightweight device availability probe (`1` = available, `0` = unavailable, `< 0` = error).
+pub type ProbeDeviceAvailableV1 = unsafe extern "C" fn(ordinal: u32) -> i32;
+
+/// Versioned weight-offload telemetry callback table populated by a plugin.
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct NxrtOffloadTelemetryV1 {
+    pub struct_size: u32,
+    pub version: u32,
+    pub query_stats: Option<unsafe extern "C" fn(out: *mut GlobalOffloadStats) -> i32>,
+    pub reset_stats: Option<unsafe extern "C" fn() -> i32>,
+    pub query_pinned_hot_set:
+        Option<unsafe extern "C" fn(keys_out: *mut u64, bytes_out: *mut u64) -> i32>,
+    /// When `out` is null, writes total available entry count to `written_out`
+    /// and returns `0`. Otherwise writes up to `capacity` entries and sets
+    /// `written_out` to the number written.
+    pub query_weight_paging_trace: Option<
+        unsafe extern "C" fn(
+            out: *mut WeightPagingTraceEntry,
+            capacity: usize,
+            written_out: *mut usize,
+        ) -> i32,
+    >,
+}
+
+impl Default for NxrtOffloadTelemetryV1 {
+    fn default() -> Self {
+        Self {
+            struct_size: std::mem::size_of::<Self>() as u32,
+            version: EP_EXTENSIONS_VERSION,
+            query_stats: None,
+            reset_stats: None,
+            query_pinned_hot_set: None,
+            query_weight_paging_trace: None,
+        }
+    }
+}
+
+/// Discovery callback populating [`NxrtOffloadTelemetryV1`] (`0` = ok).
+pub type QueryOffloadTelemetryV1 = unsafe extern "C" fn(out: *mut NxrtOffloadTelemetryV1) -> i32;
+
+/// Device-resident greedy argmax callback on a factory's compute stream.
+///
+/// Mirrors [`crate::ExecutionProvider::device_argmax`]: writes the greedy
+/// result + scratch words into the device-resident `result_ptr` buffer without
+/// synchronizing the host (`tie_break`: `0` = `LowestIndex`, `1` = `HighestIndex`).
+/// Returns null on success or a host-owned `OrtStatus*` on failure.
+pub type DeviceArgmaxV1 = unsafe extern "C" fn(
+    factory: *mut ort::OrtEpFactory,
+    logits_ptr: *const c_void,
+    logits_bytes: usize,
+    elements: usize,
+    batch: usize,
+    dtype_onnx: i32,
+    result_ptr: *mut c_void,
+    result_bytes: usize,
+    tie_break: u32,
+) -> *mut ort::OrtStatus;
+
+/// Versioned device-graph capture and replay callback table populated by a plugin.
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct NxrtDeviceGraphApiV1 {
+    pub struct_size: u32,
+    pub version: u32,
+    pub begin_capture: Option<
+        unsafe extern "C" fn(
+            factory: *mut ort::OrtEpFactory,
+            owner: u64,
+            slot: u32,
+            has_previous: u8,
+            previous_generation: u64,
+            generation_out: *mut u64,
+        ) -> *mut ort::OrtStatus,
+    >,
+    pub end_capture: Option<
+        unsafe extern "C" fn(
+            factory: *mut ort::OrtEpFactory,
+            owner: u64,
+            slot: u32,
+            generation: u64,
+        ) -> *mut ort::OrtStatus,
+    >,
+    pub abort_capture: Option<
+        unsafe extern "C" fn(
+            factory: *mut ort::OrtEpFactory,
+            owner: u64,
+            slot: u32,
+            generation: u64,
+        ) -> *mut ort::OrtStatus,
+    >,
+    pub replay: Option<
+        unsafe extern "C" fn(
+            factory: *mut ort::OrtEpFactory,
+            owner: u64,
+            slot: u32,
+            generation: u64,
+        ) -> *mut ort::OrtStatus,
+    >,
+    pub replay_segment: Option<
+        unsafe extern "C" fn(
+            factory: *mut ort::OrtEpFactory,
+            owner: u64,
+            slot: u32,
+            generation: u64,
+            segment_index: usize,
+        ) -> *mut ort::OrtStatus,
+    >,
+    pub reset: Option<
+        unsafe extern "C" fn(
+            factory: *mut ort::OrtEpFactory,
+            owner: u64,
+            slot: u32,
+            generation: u64,
+            had_graph_out: *mut u8,
+        ) -> *mut ort::OrtStatus,
+    >,
+    pub retire_owner: Option<
+        unsafe extern "C" fn(factory: *mut ort::OrtEpFactory, owner: u64) -> *mut ort::OrtStatus,
+    >,
+    pub has_graph: Option<
+        unsafe extern "C" fn(
+            factory: *mut ort::OrtEpFactory,
+            owner: u64,
+            slot: u32,
+            generation: u64,
+            has_out: *mut u8,
+        ) -> *mut ort::OrtStatus,
+    >,
+}
+
+impl Default for NxrtDeviceGraphApiV1 {
+    fn default() -> Self {
+        Self {
+            struct_size: std::mem::size_of::<Self>() as u32,
+            version: EP_EXTENSIONS_VERSION,
+            begin_capture: None,
+            end_capture: None,
+            abort_capture: None,
+            replay: None,
+            replay_segment: None,
+            reset: None,
+            retire_owner: None,
+            has_graph: None,
+        }
+    }
+}
+
+/// Discovery callback populating [`NxrtDeviceGraphApiV1`] (`0` = ok).
+pub type QueryDeviceGraphApiV1 = unsafe extern "C" fn(out: *mut NxrtDeviceGraphApiV1) -> i32;
+
 /// Signature of the single optional [`EP_EXTENSIONS_SYMBOL`] entry point.
 ///
 /// The caller initializes `out->struct_size = sizeof(NxrtEpExtensionsV1)` and
@@ -102,6 +276,10 @@ pub struct NxrtEpExtensionsV1 {
     pub retain_model_function: Option<RetainModelFunction>,
     pub get_shared_tensor_allocator: Option<GetSharedTensorAllocatorV1>,
     pub query_unload_readiness: Option<QueryUnloadReadinessV1>,
+    pub probe_device_available: Option<ProbeDeviceAvailableV1>,
+    pub query_offload_telemetry: Option<QueryOffloadTelemetryV1>,
+    pub device_argmax: Option<DeviceArgmaxV1>,
+    pub query_device_graph_api: Option<QueryDeviceGraphApiV1>,
 }
 
 impl Default for NxrtEpExtensionsV1 {
@@ -117,6 +295,10 @@ impl Default for NxrtEpExtensionsV1 {
             retain_model_function: None,
             get_shared_tensor_allocator: None,
             query_unload_readiness: None,
+            probe_device_available: None,
+            query_offload_telemetry: None,
+            device_argmax: None,
+            query_device_graph_api: None,
         }
     }
 }
@@ -132,6 +314,10 @@ pub struct ResolvedPluginExtensions {
     pub retain_model_function: Option<RetainModelFunction>,
     pub get_shared_tensor_allocator: Option<GetSharedTensorAllocatorV1>,
     pub query_unload_readiness: Option<QueryUnloadReadinessV1>,
+    pub probe_device_available: Option<ProbeDeviceAvailableV1>,
+    pub query_offload_telemetry: Option<QueryOffloadTelemetryV1>,
+    pub device_argmax: Option<DeviceArgmaxV1>,
+    pub query_device_graph_api: Option<QueryDeviceGraphApiV1>,
 }
 
 /// Write a NUL-terminated UTF-8 diagnostic into a caller-supplied C buffer.
@@ -181,11 +367,11 @@ pub unsafe fn respond_extensions_v1(
         unsafe { write_c_error(error_buf, error_capacity, "out pointer is unaligned") };
         return -1;
     }
-    let expected = std::mem::size_of::<NxrtEpExtensionsV1>() as u32;
+    let full_size = std::mem::size_of::<NxrtEpExtensionsV1>() as u32;
     // SAFETY: caller guarantees the leading `(struct_size, version)` header is initialized.
     let caller_size = unsafe { std::ptr::addr_of!((*out).struct_size).read() };
     let caller_version = unsafe { std::ptr::addr_of!((*out).version).read() };
-    if caller_version != EP_EXTENSIONS_VERSION || caller_size < expected {
+    if caller_version != EP_EXTENSIONS_VERSION || caller_size < EP_EXTENSIONS_V1_BASE_SIZE {
         // SAFETY: forwarded from caller contract.
         unsafe {
             write_c_error(
@@ -196,13 +382,30 @@ pub unsafe fn respond_extensions_v1(
         }
         return -2;
     }
+    let negotiated_size = if caller_size >= full_size {
+        full_size
+    } else {
+        EP_EXTENSIONS_V1_BASE_SIZE
+    };
     let response = NxrtEpExtensionsV1 {
-        struct_size: expected,
+        struct_size: negotiated_size,
         version: EP_EXTENSIONS_VERSION,
+        capabilities: if negotiated_size == full_size {
+            table.capabilities
+        } else {
+            table.capabilities & CAP_V1_BASE_MASK
+        },
         ..table
     };
-    // SAFETY: `caller_size >= expected` and `out` is non-null, aligned, and writable.
-    unsafe { out.write(response) };
+    // SAFETY: `caller_size >= negotiated_size` and `out` is non-null, aligned, and writable
+    // for at least `negotiated_size` bytes.
+    unsafe {
+        std::ptr::copy_nonoverlapping(
+            std::ptr::addr_of!(response).cast::<u8>(),
+            out.cast::<u8>(),
+            negotiated_size as usize,
+        );
+    }
     0
 }
 
@@ -220,7 +423,7 @@ pub fn validate_extensions_table(
     path: &Path,
     table: &NxrtEpExtensionsV1,
 ) -> Result<ResolvedPluginExtensions> {
-    let expected_size = std::mem::size_of::<NxrtEpExtensionsV1>() as u32;
+    let full_size = std::mem::size_of::<NxrtEpExtensionsV1>() as u32;
     let load_err = |reason: String| EpError::EpLoadFailed {
         path: path.to_path_buf(),
         reason,
@@ -232,18 +435,24 @@ pub fn validate_extensions_table(
             table.version, EP_EXTENSIONS_VERSION
         )));
     }
-    if table.struct_size < expected_size {
+    if table.struct_size < EP_EXTENSIONS_V1_BASE_SIZE {
         return Err(load_err(format!(
             "nxrt_ep_query_extensions_v1 returned truncated struct_size {} (expected >= {}); \
              rebuild the plugin against matching onnx-runtime-ep-api",
-            table.struct_size, expected_size
+            table.struct_size, EP_EXTENSIONS_V1_BASE_SIZE
         )));
     }
-    let unknown_caps = table.capabilities & !CAP_KNOWN_MASK;
+    let allowed_mask = if table.struct_size >= full_size {
+        CAP_KNOWN_MASK
+    } else {
+        CAP_V1_BASE_MASK
+    };
+    let unknown_caps = table.capabilities & !allowed_mask;
     if unknown_caps != 0 {
         return Err(load_err(format!(
             "nxrt_ep_query_extensions_v1 advertised unknown capability bitmask 0x{unknown_caps:x} \
-             (known mask 0x{CAP_KNOWN_MASK:x}); upgrade the nxrt host or disable unknown plugin extensions"
+             for struct_size {} (allowed mask 0x{allowed_mask:x}); upgrade the nxrt host or rebuild the plugin",
+            table.struct_size
         )));
     }
 
@@ -311,6 +520,34 @@ pub fn validate_extensions_table(
             CAP_QUERY_UNLOAD_READINESS_V1,
             "query_unload_readiness",
             table.query_unload_readiness,
+        )?,
+        probe_device_available: require_slot(
+            path,
+            caps,
+            CAP_DEVICE_PROBE_V1,
+            "probe_device_available",
+            table.probe_device_available,
+        )?,
+        query_offload_telemetry: require_slot(
+            path,
+            caps,
+            CAP_OFFLOAD_TELEMETRY_V1,
+            "query_offload_telemetry",
+            table.query_offload_telemetry,
+        )?,
+        device_argmax: require_slot(
+            path,
+            caps,
+            CAP_DEVICE_ARGMAX_V1,
+            "device_argmax",
+            table.device_argmax,
+        )?,
+        query_device_graph_api: require_slot(
+            path,
+            caps,
+            CAP_DEVICE_GRAPH_V1,
+            "query_device_graph_api",
+            table.query_device_graph_api,
         )?,
     })
 }
@@ -467,6 +704,28 @@ mod tests {
         unsafe { *out = 3 };
         0
     }
+    unsafe extern "C" fn dummy_probe(_: u32) -> i32 {
+        1
+    }
+    unsafe extern "C" fn dummy_offload_telemetry(_: *mut NxrtOffloadTelemetryV1) -> i32 {
+        0
+    }
+    unsafe extern "C" fn dummy_device_argmax(
+        _: *mut ort::OrtEpFactory,
+        _: *const c_void,
+        _: usize,
+        _: usize,
+        _: usize,
+        _: i32,
+        _: *mut c_void,
+        _: usize,
+        _: u32,
+    ) -> *mut ort::OrtStatus {
+        std::ptr::null_mut()
+    }
+    unsafe extern "C" fn dummy_device_graph(_: *mut NxrtDeviceGraphApiV1) -> i32 {
+        0
+    }
 
     #[test]
     fn empty_table_is_valid_for_pure_ort_plugin() {
@@ -488,6 +747,10 @@ mod tests {
             retain_model_function: Some(dummy_retain),
             get_shared_tensor_allocator: Some(dummy_shared),
             query_unload_readiness: Some(dummy_unload),
+            probe_device_available: Some(dummy_probe),
+            query_offload_telemetry: Some(dummy_offload_telemetry),
+            device_argmax: Some(dummy_device_argmax),
+            query_device_graph_api: Some(dummy_device_graph),
             ..NxrtEpExtensionsV1::default()
         };
         let resolved = validate_extensions_table(Path::new("full.so"), &table).unwrap();
@@ -498,6 +761,10 @@ mod tests {
         assert!(resolved.validate_external_device_range.is_some());
         assert!(resolved.retain_model_function.is_some());
         assert!(resolved.get_shared_tensor_allocator.is_some());
+        assert!(resolved.probe_device_available.is_some());
+        assert!(resolved.query_offload_telemetry.is_some());
+        assert!(resolved.device_argmax.is_some());
+        assert!(resolved.query_device_graph_api.is_some());
         let live = unsafe { resolved.query_unload_readiness(Path::new("full.so")) }.unwrap();
         assert_eq!(live, Some(3));
     }
@@ -594,5 +861,65 @@ mod tests {
         };
         assert_eq!(status, -2);
         assert!(read_c_error(&err).contains("struct_size"));
+    }
+
+    #[test]
+    fn base_v1_prefix_size_negotiates_cleanly_in_both_directions() {
+        // Older 72-byte V1 host querying a newer 104-byte V1 plugin receives
+        // only the base prefix with trailing capability bits stripped.
+        #[repr(C, align(8))]
+        struct BaseV1 {
+            struct_size: u32,
+            version: u32,
+            capabilities: u64,
+            slots: [usize; 7],
+        }
+        assert_eq!(
+            std::mem::size_of::<BaseV1>() as u32,
+            EP_EXTENSIONS_V1_BASE_SIZE
+        );
+        let mut host_buf = BaseV1 {
+            struct_size: EP_EXTENSIONS_V1_BASE_SIZE,
+            version: EP_EXTENSIONS_VERSION,
+            capabilities: 0,
+            slots: [0; 7],
+        };
+        let full = NxrtEpExtensionsV1 {
+            capabilities: CAP_CONFIGURE_V1 | CAP_DEVICE_PROBE_V1,
+            configure: Some(dummy_configure),
+            probe_device_available: Some(dummy_probe),
+            ..NxrtEpExtensionsV1::default()
+        };
+        let rc = unsafe {
+            respond_extensions_v1(
+                std::ptr::addr_of_mut!(host_buf).cast::<NxrtEpExtensionsV1>(),
+                std::ptr::null_mut(),
+                0,
+                full,
+            )
+        };
+        assert_eq!(rc, 0);
+        assert_eq!(host_buf.struct_size, EP_EXTENSIONS_V1_BASE_SIZE);
+        assert_eq!(host_buf.capabilities, CAP_CONFIGURE_V1);
+
+        // Newer host validating an older 72-byte plugin response succeeds for
+        // base capabilities and rejects trailing capabilities.
+        let old_plugin = NxrtEpExtensionsV1 {
+            struct_size: EP_EXTENSIONS_V1_BASE_SIZE,
+            capabilities: CAP_CONFIGURE_V1,
+            configure: Some(dummy_configure),
+            ..NxrtEpExtensionsV1::default()
+        };
+        let resolved = validate_extensions_table(Path::new("old_v1.so"), &old_plugin).unwrap();
+        assert_eq!(resolved.capabilities, CAP_CONFIGURE_V1);
+        assert!(resolved.configure.is_some());
+        assert!(resolved.probe_device_available.is_none());
+
+        let invalid_old = NxrtEpExtensionsV1 {
+            struct_size: EP_EXTENSIONS_V1_BASE_SIZE,
+            capabilities: CAP_DEVICE_PROBE_V1,
+            ..NxrtEpExtensionsV1::default()
+        };
+        assert!(validate_extensions_table(Path::new("bad_old.so"), &invalid_old).is_err());
     }
 }

@@ -32,12 +32,55 @@ extern "C" {
 #define NXRT_EP_EXT_CAP_RETAIN_MODEL_FUNCTION_V1 (1ULL << 4)
 #define NXRT_EP_EXT_CAP_SHARED_TENSOR_ALLOCATOR_V1 (1ULL << 5)
 #define NXRT_EP_EXT_CAP_QUERY_UNLOAD_READINESS_V1 (1ULL << 6)
-#define NXRT_EP_EXT_CAP_KNOWN_MASK ((1ULL << 7) - 1ULL)
+#define NXRT_EP_EXT_CAP_DEVICE_PROBE_V1 (1ULL << 7)
+#define NXRT_EP_EXT_CAP_OFFLOAD_TELEMETRY_V1 (1ULL << 8)
+#define NXRT_EP_EXT_CAP_DEVICE_ARGMAX_V1 (1ULL << 9)
+#define NXRT_EP_EXT_CAP_DEVICE_GRAPH_V1 (1ULL << 10)
+#define NXRT_EP_EXT_CAP_KNOWN_MASK ((1ULL << 11) - 1ULL)
 
 struct OrtApiBase;
 struct OrtEpFactory;
 struct OrtStatus;
 struct OrtSyncStreamImpl;
+
+typedef struct NxrtOffloadTelemetryV1 {
+  uint32_t struct_size;
+  uint32_t version;
+  int32_t (*query_stats)(void *out_global_offload_stats);
+  int32_t (*reset_stats)(void);
+  int32_t (*query_pinned_hot_set)(uint64_t *keys_out, uint64_t *bytes_out);
+  int32_t (*query_weight_paging_trace)(void *out_entries, size_t capacity,
+                                       size_t *written_out);
+} NxrtOffloadTelemetryV1;
+
+typedef struct NxrtDeviceGraphApiV1 {
+  uint32_t struct_size;
+  uint32_t version;
+  struct OrtStatus *(*begin_capture)(struct OrtEpFactory *factory,
+                                     uint64_t owner, uint32_t slot,
+                                     uint8_t has_previous,
+                                     uint64_t previous_generation,
+                                     uint64_t *generation_out);
+  struct OrtStatus *(*end_capture)(struct OrtEpFactory *factory, uint64_t owner,
+                                   uint32_t slot, uint64_t generation);
+  struct OrtStatus *(*abort_capture)(struct OrtEpFactory *factory,
+                                     uint64_t owner, uint32_t slot,
+                                     uint64_t generation);
+  struct OrtStatus *(*replay)(struct OrtEpFactory *factory, uint64_t owner,
+                              uint32_t slot, uint64_t generation);
+  struct OrtStatus *(*replay_segment)(struct OrtEpFactory *factory,
+                                      uint64_t owner, uint32_t slot,
+                                      uint64_t generation,
+                                      size_t segment_index);
+  struct OrtStatus *(*reset)(struct OrtEpFactory *factory, uint64_t owner,
+                             uint32_t slot, uint64_t generation,
+                             uint8_t *had_graph_out);
+  struct OrtStatus *(*retire_owner)(struct OrtEpFactory *factory,
+                                    uint64_t owner);
+  struct OrtStatus *(*has_graph)(struct OrtEpFactory *factory, uint64_t owner,
+                                 uint32_t slot, uint64_t generation,
+                                 uint8_t *has_out);
+} NxrtDeviceGraphApiV1;
 
 typedef struct NxrtEpExtensionsV1 {
   uint32_t struct_size;
@@ -76,6 +119,23 @@ typedef struct NxrtEpExtensionsV1 {
 
   /* CAP_QUERY_UNLOAD_READINESS_V1: report live plugin objects before dlclose. */
   int32_t (*query_unload_readiness)(uint64_t *live_objects_out);
+
+  /* CAP_DEVICE_PROBE_V1: lightweight device availability probe (1=yes, 0=no). */
+  int32_t (*probe_device_available)(uint32_t ordinal);
+
+  /* CAP_OFFLOAD_TELEMETRY_V1: weight-offload counter/trace callback table. */
+  int32_t (*query_offload_telemetry)(NxrtOffloadTelemetryV1 *out);
+
+  /* CAP_DEVICE_ARGMAX_V1: device-resident greedy argmax on factory stream. */
+  struct OrtStatus *(*device_argmax)(struct OrtEpFactory *factory,
+                                     const void *logits_ptr,
+                                     size_t logits_bytes, size_t elements,
+                                     size_t batch, int32_t dtype_onnx,
+                                     void *result_ptr, size_t result_bytes,
+                                     uint32_t tie_break);
+
+  /* CAP_DEVICE_GRAPH_V1: owned whole-step device graph capture/replay table. */
+  int32_t (*query_device_graph_api)(NxrtDeviceGraphApiV1 *out);
 } NxrtEpExtensionsV1;
 
 /* Populate *out and return 0 on success, or non-zero with a NUL-terminated

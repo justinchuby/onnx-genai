@@ -76,7 +76,7 @@ pub(crate) struct NativeDecodeLoadOptions<'a> {
     pub(crate) keyed_weight_files: &'a [onnx_runtime_session::KeyedWeightFile],
     pub(crate) cpu_resources: onnx_runtime_ep_cpu::CpuMemoryResources,
     #[cfg(feature = "native-cuda")]
-    pub(crate) cuda_offload_policy: Option<onnx_runtime_ep_cuda::DeviceOffloadPolicy>,
+    pub(crate) cuda_offload_policy: Option<onnx_runtime_ep_api::offload::DeviceOffloadPolicy>,
     #[cfg(feature = "native-cuda")]
     pub(crate) cuda_memory_governor:
         Arc<dyn onnx_runtime_memory_governor::MemoryGovernor + Send + Sync>,
@@ -97,7 +97,7 @@ pub(super) struct CudaOwnerLoadRecipe {
     limits: onnx_runtime_loader::OnnxLoadLimits,
     state_scope: crate::ProcessorAllocationScope,
     cpu_resources: onnx_runtime_ep_cpu::CpuMemoryResources,
-    policy: onnx_runtime_ep_cuda::DeviceOffloadPolicy,
+    policy: onnx_runtime_ep_api::offload::DeviceOffloadPolicy,
     governor: Arc<dyn onnx_runtime_memory_governor::MemoryGovernor + Send + Sync>,
     manager: onnx_runtime_memory_governor::ProcessMemoryManager,
     io: Option<DecoderAbi>,
@@ -108,8 +108,8 @@ pub(super) struct CudaOwnerLoadRecipe {
 }
 
 #[cfg(feature = "native-cuda")]
-fn cuda_offload_policy_from_env() -> onnx_runtime_ep_cuda::DeviceOffloadPolicy {
-    let mut policy = onnx_runtime_ep_cuda::DeviceOffloadPolicy::from_env();
+fn cuda_offload_policy_from_env() -> onnx_runtime_ep_api::offload::DeviceOffloadPolicy {
+    let mut policy = onnx_runtime_ep_api::offload::DeviceOffloadPolicy::from_env();
     policy.dynamic_kv_weight_lending =
         onnx_genai_runtime_config::runtime_config().dynamic_kv_weight_lending;
     policy
@@ -793,7 +793,7 @@ impl NativeDecodeSession {
         >,
         #[cfg(not(feature = "native-cuda"))] _cuda_manager: Option<()>,
         #[cfg(feature = "native-cuda")] cuda_offload_policy: Option<
-            onnx_runtime_ep_cuda::DeviceOffloadPolicy,
+            onnx_runtime_ep_api::offload::DeviceOffloadPolicy,
         >,
         #[cfg(not(feature = "native-cuda"))] _cuda_offload_policy: Option<()>,
     ) -> anyhow::Result<Self> {
@@ -1511,9 +1511,9 @@ impl NativeDecodeSession {
             // with graph capture; when the CUDA EP isn't compiled in there is no
             // pager, so offload is unconditionally off here.
             #[cfg(feature = "native-cuda")]
-            let weight_offload_enabled = cuda_options
-                .weight_offload_enabled
-                .unwrap_or_else(|| onnx_runtime_ep_cuda::DeviceOffloadPolicy::from_env().enabled);
+            let weight_offload_enabled = cuda_options.weight_offload_enabled.unwrap_or_else(|| {
+                onnx_runtime_ep_api::offload::DeviceOffloadPolicy::from_env().enabled
+            });
             #[cfg(not(feature = "native-cuda"))]
             let weight_offload_enabled = false;
             // Issue #716: offload no longer forces capture OFF when it runs on
