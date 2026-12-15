@@ -129,6 +129,24 @@ impl Kernel for GatherKernel {
     fn execute(&self, inputs: &[TensorView], outputs: &mut [TensorMut]) -> Result<()> {
         check_arity("Gather", inputs, outputs, 2, 2, 1)?;
         let data = &inputs[0];
+        if !data.device.is_host_accessible() {
+            return Err(EpError::KernelFailed(format!(
+                "Gather: input 0 is on non-host-accessible device {:?}; transfer to host before running CPU Gather",
+                data.device
+            )));
+        }
+        if !inputs[1].device.is_host_accessible() {
+            return Err(EpError::KernelFailed(format!(
+                "Gather: indices input is on non-host-accessible device {:?}; transfer to host before running CPU Gather",
+                inputs[1].device
+            )));
+        }
+        if !outputs[0].device.is_host_accessible() {
+            return Err(EpError::KernelFailed(format!(
+                "Gather: output 0 is on non-host-accessible device {:?}; transfer to host before running CPU Gather",
+                outputs[0].device
+            )));
+        }
         if outputs[0].dtype != data.dtype {
             return Err(EpError::KernelFailed(format!(
                 "Gather: output dtype {:?} must match data dtype {:?}",
