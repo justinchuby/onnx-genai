@@ -526,9 +526,7 @@ impl Region {
             graph.remove_node(store);
         }
         graph
-            .opset_imports
-            .entry(crate::RUNTIME_DOMAIN.into())
-            .or_insert(1);
+            .ensure_opset_import(crate::RUNTIME_DOMAIN, 1);
         graph.replace_node(self.source.id, self.replacement);
         for (shape, target) in self.output_shape_users {
             graph.replace_input(shape, 0, Some(target));
@@ -578,7 +576,7 @@ mod tests {
 
     fn fixture(dtype: DataType) -> Fixture {
         let mut graph = Graph::new();
-        graph.opset_imports.insert("".into(), 23);
+        graph.set_opset_import("", 23);
         let q = graph.create_value(DataType::Float32, static_shape([1, 2, 1, 2]));
         let mut inputs = vec![q];
         let mut attention_inputs = vec![Some(q)];
@@ -660,7 +658,7 @@ mod tests {
             assert_eq!(f.graph.node(f.shape_past).inputs[0], Some(f.past));
             assert_eq!(f.graph.node(f.shape_present).inputs[0], Some(f.present));
             assert!(f.graph.try_node(f.past_load).is_none());
-            assert!(f.graph.nodes.iter().all(|(_, node)| node.op_type != "Cast"));
+            assert!(f.graph.nodes().iter().all(|(_, node)| node.op_type != "Cast"));
         }
     }
 
@@ -700,7 +698,7 @@ mod tests {
             .attributes
             .insert("to".into(), Attribute::Int(DataType::Float16 as i64));
         let rounding = f.graph.insert_node(rounding);
-        f.graph.node_mut(f.shape_past).op_type = "Size".into();
+        f.graph.node_mut(f.shape_past).set_op_type("Size");
         let size = f.graph.node(f.shape_past).outputs[0].unwrap();
         f.graph
             .value_mut(size)
@@ -715,7 +713,7 @@ mod tests {
     #[test]
     fn storage_rewrite_preserves_resolved_revision_and_defers_unknown_types() {
         let mut f = fixture(DataType::Float16);
-        f.graph.opset_imports.insert("".into(), 29);
+        f.graph.set_opset_import("", 29);
         rewrite(&mut f.graph, f.attention);
         assert_eq!(
             Metadata::from_node(f.graph.node(f.attention))

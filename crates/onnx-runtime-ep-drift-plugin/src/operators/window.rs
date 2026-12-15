@@ -23,8 +23,8 @@ impl Window {
     pub(super) fn parse(node: &Node, opset: u64, shapes: &[Vec<usize>]) -> Option<Self> {
         if !node.is_default_domain()
             || opset < 17
-            || !matches!(node.inputs.as_slice(), [Some(_)])
-            || !matches!(node.outputs.as_slice(), [Some(_)])
+            || !matches!(node.inputs(), [Some(_)])
+            || !matches!(node.outputs(), [Some(_)])
             || !matches!(shapes, [size] if size.is_empty())
             || node
                 .attributes

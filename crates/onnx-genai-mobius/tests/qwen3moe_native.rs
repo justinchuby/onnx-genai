@@ -318,39 +318,39 @@ fn assert_fixture(fixture: Fixture, dtype: DataType, wrong_control: bool) {
     assert_eq!(io.inputs.len(), 2 + 2 * fixture.head_dims.len());
     let mut wrong_graph = model.graph.clone();
     let renormalizers = wrong_graph
-        .nodes
+        .nodes()
         .iter()
         .filter_map(|(id, node)| {
-            if node.op_type != "Div" || node.inputs.len() != 2 {
+            if node.op_type != "Div" || node.inputs().len() != 2 {
                 return None;
             }
-            let numerator = wrong_graph.value(node.inputs[0]?).producer()?;
+            let numerator = wrong_graph.value(node.inputs()[0]?).producer()?;
             if wrong_graph.node(numerator).op_type != "TopK" {
                 return None;
             }
-            let denominator = wrong_graph.value(node.inputs[1]?).producer()?;
+            let denominator = wrong_graph.value(node.inputs()[1]?).producer()?;
             let clip = wrong_graph.node(denominator);
             if clip.op_type != "Clip" {
                 return None;
             }
-            let sum = wrong_graph.node(wrong_graph.value(clip.inputs[0]?).producer()?);
-            (sum.op_type == "ReduceSum" && sum.inputs[0] == node.inputs[0]).then_some(id)
+            let sum = wrong_graph.node(wrong_graph.value(clip.inputs()[0]?).producer()?);
+            (sum.op_type == "ReduceSum" && sum.inputs()[0] == node.inputs()[0]).then_some(id)
         })
         .collect::<Vec<_>>();
     assert_eq!(renormalizers.len(), fixture.head_dims.len());
     for id in renormalizers {
         wrong_graph.replace_input(id, 1, None);
-        let node = wrong_graph.node_mut(id);
-        node.inputs.truncate(1);
-        node.op_type = "Identity".into();
-        node.attributes.clear();
+        wrong_graph.truncate_inputs(id, 1);
+        let mut node = wrong_graph.node_mut(id);
+        node.set_op_type("Identity");
+        node.attributes_mut().clear();
     }
     let packed = fixture.wire.iter().filter(|t| t.1 == 2).count();
     if packed > 0 {
         assert_eq!(
             model
                 .graph
-                .nodes
+                .nodes()
                 .iter()
                 .filter(|(_, node)| node.op_type == "DequantizePacked")
                 .count(),
@@ -360,7 +360,7 @@ fn assert_fixture(fixture: Fixture, dtype: DataType, wrong_control: bool) {
         assert_eq!(
             model
                 .graph
-                .nodes
+                .nodes()
                 .iter()
                 .filter(|(_, node)| node.op_type == "GroupedMatMul")
                 .count(),
@@ -369,7 +369,7 @@ fn assert_fixture(fixture: Fixture, dtype: DataType, wrong_control: bool) {
         assert!(
             !model
                 .graph
-                .nodes
+                .nodes()
                 .iter()
                 .any(|(_, node)| node.op_type == "PackedGroupedMatMul"),
             "runtime fusion is not authored by the model"
@@ -391,14 +391,14 @@ fn assert_fixture(fixture: Fixture, dtype: DataType, wrong_control: bool) {
         assert!(
             !session
                 .graph()
-                .nodes
+                .nodes()
                 .iter()
                 .any(|(_, node)| node.op_type == "DequantizePacked"),
             "this CPU executor must fuse packed expert projections before executing the complete bank decode"
         );
         let selected_ops = session
             .graph()
-            .nodes
+            .nodes()
             .iter()
             .filter(|(_, node)| {
                 matches!(
@@ -415,7 +415,7 @@ fn assert_fixture(fixture: Fixture, dtype: DataType, wrong_control: bool) {
             assert_eq!(*code, 2);
             let (_, value) = session
                 .graph()
-                .values
+                .values()
                 .iter()
                 .find(|(_, value)| value.name.as_deref() == Some(name.as_str()))
                 .expect("actual original packed bank remains a source of the CPU graph");

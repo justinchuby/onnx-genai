@@ -35,7 +35,7 @@ fn build_model(
     attributes: &[(&str, Attribute)],
 ) -> (Graph, NodeId) {
     let mut graph = Graph::new();
-    graph.opset_imports.insert("com.microsoft".into(), 1);
+    graph.set_opset_import("com.microsoft", 1);
     let a = graph.create_named_value(
         "A",
         DataType::Float32,
@@ -65,7 +65,7 @@ fn build_model(
         vec![Some(a), Some(b), Some(bias)],
         vec![y],
     );
-    node.domain = "com.microsoft".into();
+    node.set_domain("com.microsoft");
     for (name, value) in attributes {
         node.attributes.insert((*name).into(), value.clone());
     }
@@ -92,15 +92,15 @@ fn run_model(
     let graph = model.graph;
     let node = graph.node(node_id);
     let ids = [
-        node.inputs[0].unwrap(),
-        node.inputs[1].unwrap(),
-        node.inputs[2].unwrap(),
+        node.inputs()[0].unwrap(),
+        node.inputs()[1].unwrap(),
+        node.inputs()[2].unwrap(),
     ];
     let shapes: Vec<Vec<usize>> = ids
         .iter()
-        .map(|&id| as_static_shape(&graph.value(id).shape()).unwrap())
+        .map(|&id| as_static_shape(graph.value(id).shape()).unwrap())
         .collect();
-    let out_shape = as_static_shape(&graph.value(node.outputs[0].unwrap()).shape()).unwrap();
+    let out_shape = as_static_shape(graph.value(node.outputs()[0].unwrap()).shape()).unwrap();
     let host_inputs = [a, b, bias];
     let mut buffers = Vec::new();
     for values in host_inputs {

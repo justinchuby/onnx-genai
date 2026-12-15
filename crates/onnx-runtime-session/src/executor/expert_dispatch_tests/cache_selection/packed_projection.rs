@@ -23,10 +23,9 @@ fn fixture_experts(rows: usize, lanes: usize, experts: usize) -> Fixture {
 fn fixture_layout(rows: usize, lanes: usize, experts: usize, transpose_input: bool) -> Fixture {
     assert!((1..=3).contains(&experts));
     let mut graph = Graph::new();
-    graph.opset_imports.insert(String::new(), 29);
+    graph.set_opset_import(String::new(), 29);
     graph
-        .opset_imports
-        .insert(onnx_runtime_ir::RUNTIME_DOMAIN.into(), 1);
+        .set_opset_import(onnx_runtime_ir::RUNTIME_DOMAIN, 1);
     let input_shape = if transpose_input {
         [DEPTH, rows]
     } else {
@@ -81,7 +80,7 @@ fn fixture_layout(rows: usize, lanes: usize, experts: usize, transpose_input: bo
         vec![Some(x), Some(bank_id), Some(routes)],
         vec![y],
     );
-    projection.domain = onnx_runtime_ir::RUNTIME_DOMAIN.into();
+    projection.set_domain(onnx_runtime_ir::RUNTIME_DOMAIN);
     projection
         .attributes
         .insert("format".into(), Attribute::String(b"gguf:q4_k".to_vec()));

@@ -53,7 +53,7 @@ fn transpose_packed_cpu_materializes_exact_bytes() {
     ];
     for (dtype, opset, input, expected) in cases {
         let mut graph = Graph::new();
-        graph.opset_imports.insert(String::new(), opset);
+        graph.set_opset_import(String::new(), opset);
         let source = graph.create_named_value("data", dtype, static_shape([3, 5]));
         let output = graph.create_named_value("result", dtype, static_shape([5, 3]));
         graph.add_input(source);
@@ -115,7 +115,7 @@ fn op(
     out_dims: &[usize],
     attrs: &[(&str, Attribute)],
 ) -> ValueId {
-    g.opset_imports.entry(String::new()).or_insert(17);
+    g.ensure_opset_import(String::new(), 17);
     let out = g.create_value(DataType::Float32, static_shape(out_dims.iter().copied()));
     let mut node = Node::new(
         NodeId(0),
@@ -338,7 +338,7 @@ fn non_f32_dtypes_permute_correctly_through_the_gather() {
             vid,
             WeightRef::Inline(TensorData::from_raw(dtype, shape.to_vec(), bytes.clone()).into()),
         );
-        g.opset_imports.entry(String::new()).or_insert(17);
+        g.ensure_opset_import(String::new(), 17);
         let out_dims = vec![2usize, 3, 130, 17];
         let out = g.create_value(dtype, static_shape(out_dims.iter().copied()));
         let mut node = Node::new(NodeId(0), "Transpose", vec![Some(vid)], vec![out]);

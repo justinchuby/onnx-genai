@@ -18,9 +18,9 @@ pub(super) struct GroupQueryAttention<'a> {
 impl<'a> GroupQueryAttention<'a> {
     pub(super) fn parse(node: &Node, opset: u64, inputs: &'a [Vec<usize>]) -> Option<Self> {
         if node.op_type != "GroupQueryAttention"
-            || node.domain != "com.microsoft"
+            || node.domain() != "com.microsoft"
             || opset != 1
-            || !matches!(node.outputs.as_slice(), [Some(_), Some(_), Some(_)])
+            || !matches!(node.outputs(), [Some(_), Some(_), Some(_)])
         {
             return None;
         }
@@ -33,7 +33,7 @@ impl<'a> GroupQueryAttention<'a> {
             Some(_),
             Some(_),
             tail @ ..,
-        ] = node.inputs.as_slice()
+        ] = node.inputs()
         else {
             return None;
         };

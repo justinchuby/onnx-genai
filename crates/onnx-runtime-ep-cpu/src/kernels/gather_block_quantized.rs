@@ -282,7 +282,7 @@ mod tests {
 
     fn node(bits: i64, block_size: i64, gather_axis: i64, quantize_axis: i64) -> Node {
         let mut node = Node::new(NodeId(0), "GatherBlockQuantized", vec![], vec![]);
-        node.domain = "com.microsoft".to_string();
+        node.set_domain("com.microsoft");
         node.attributes
             .insert("bits".to_string(), Attribute::Int(bits));
         node.attributes

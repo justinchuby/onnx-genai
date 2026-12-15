@@ -36,7 +36,7 @@ pub(super) fn validate(node: &Node, opset: u64, input_dtypes: &[DataType]) -> Re
     let generator = Generator::from_node(node, opset)?;
     let input = input_dtypes.first().copied();
     if opset < 1
-        || input_dtypes.len() != node.inputs.len()
+        || input_dtypes.len() != node.inputs().len()
         || input == Some(DataType::String)
         || generator.resolve_dtype(input)? != Some(DataType::Float32)
     {

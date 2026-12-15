@@ -9,8 +9,8 @@ use onnx_runtime_session::{InferenceSession, Tensor};
 
 fn graph() -> Graph {
     let mut graph = Graph::new();
-    graph.opset_imports.insert(String::new(), 23);
-    graph.opset_imports.insert("com.microsoft".into(), 1);
+    graph.set_opset_import(String::new(), 23);
+    graph.set_opset_import("com.microsoft", 1);
     let x = graph.create_named_value("X", DataType::Float32, static_shape([2, 4]));
     let scale = graph.create_named_value("scale", DataType::Float32, static_shape([4]));
     let first = graph.create_named_value("first", DataType::Float32, static_shape([2, 4]));
@@ -30,7 +30,7 @@ fn graph() -> Graph {
         vec![Some(first), Some(scale)],
         vec![y, inv],
     );
-    second.domain = "com.microsoft".into();
+    second.set_domain("com.microsoft");
     graph.insert_node(second);
     graph.add_output(y);
     graph.add_output(inv);

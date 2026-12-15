@@ -167,7 +167,7 @@ fn affine_grouped_projection_has_no_bank_sized_copies_for_any_bank_layout() {
         vec![],
         vec![],
     );
-    node.domain = onnx_runtime_ir::RUNTIME_DOMAIN.into();
+    node.set_domain(onnx_runtime_ir::RUNTIME_DOMAIN);
     for (name, value) in [("depth", depth as i64), ("block_size", 1), ("zero", 7)] {
         node.attributes.insert(name.into(), Attribute::Int(value));
     }
@@ -298,7 +298,7 @@ fn affine_grouped_payloads_are_admitted_once_without_heap_copies() {
         vec![],
         vec![],
     );
-    node.domain = onnx_runtime_ir::RUNTIME_DOMAIN.into();
+    node.set_domain(onnx_runtime_ir::RUNTIME_DOMAIN);
     for (name, value) in [("depth", k), ("block_size", 2), ("zero", 7)] {
         node.attributes
             .insert(name.into(), Attribute::Int(value as i64));

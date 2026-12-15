@@ -116,7 +116,7 @@ impl ExecutionProvider for MockEp {
     ) -> KernelMatch {
         if self
             .registry
-            .lookup(&op.op_type, &op.domain, opset)
+            .lookup(&op.op_type, op.domain(), opset)
             .is_some()
         {
             KernelMatch::Supported {
@@ -133,7 +133,7 @@ impl ExecutionProvider for MockEp {
     fn get_kernel(&self, op: &Node, shapes: &[Vec<usize>], opset: u64) -> Result<Box<dyn Kernel>> {
         let factory = self
             .registry
-            .lookup(&op.op_type, &op.domain, opset)
+            .lookup(&op.op_type, op.domain(), opset)
             .expect("supports_op should gate this");
         factory.create(op, shapes)
     }
@@ -322,9 +322,9 @@ fn mock_ep_allocate_deallocate_roundtrip() {
 #[cfg(feature = "ort-bridge")]
 fn graph_chain(ops: &[(&str, &str)]) -> FrozenGraph {
     let mut graph = Graph::new();
-    graph.opset_imports.insert(String::new(), 17);
-    graph.opset_imports.insert("ai.onnx".into(), 17);
-    graph.opset_imports.insert("com.microsoft".into(), 1);
+    graph.set_opset_import(String::new(), 17);
+    graph.set_opset_import("ai.onnx", 17);
+    graph.set_opset_import("com.microsoft", 1);
     let input = graph.create_value(DataType::Float32, static_shape([2]));
     graph.add_input(input);
     let mut previous = input;
@@ -336,7 +336,7 @@ fn graph_chain(ops: &[(&str, &str)]) -> FrozenGraph {
             vec![Some(previous), Some(previous)],
             vec![output],
         );
-        node.domain = domain.into();
+        node.set_domain(domain);
         graph.insert_node(node);
         previous = output;
     }
@@ -369,7 +369,7 @@ fn graph_view_capability_claims_all_supported_connected_nodes() {
     assert_eq!(claims[0].output_values, frozen.view().graph().outputs());
     for &node in &claims[0].node_ids {
         let node = frozen.view().graph().node(node);
-        assert!(ep.registry.supports(&node.op_type, &node.domain, 17));
+        assert!(ep.registry.supports(&node.op_type, node.domain(), 17));
     }
 }
 
@@ -393,11 +393,11 @@ fn graph_view_capability_splits_regions_at_unsupported_nodes() {
     assert_eq!(claims[1].node_ids, vec![nodes[2]]);
     assert_eq!(
         claims[1].input_values,
-        vec![graph.node(nodes[2]).inputs[0].unwrap()]
+        vec![graph.node(nodes[2]).inputs()[0].unwrap()]
     );
     assert!(!ep.registry.supports(
         &graph.node(nodes[1]).op_type,
-        &graph.node(nodes[1]).domain,
+        graph.node(nodes[1]).domain(),
         17
     ));
 }
@@ -435,8 +435,8 @@ fn graph_view_capability_keeps_contrib_domains_distinct() {
 #[cfg(feature = "ort-bridge")]
 fn graph_convexity_reproducer() -> FrozenGraph {
     let mut graph = Graph::new();
-    graph.opset_imports.insert(String::new(), 17);
-    graph.opset_imports.insert("ai.onnx".into(), 17);
+    graph.set_opset_import(String::new(), 17);
+    graph.set_opset_import("ai.onnx", 17);
 
     let input = graph.create_value(DataType::Float32, static_shape([2]));
     graph.add_input(input);
@@ -506,5 +506,5 @@ fn producer_of(graph: &Graph, value: onnx_runtime_ir::ValueId) -> Option<NodeId>
         .topological_order()
         .unwrap()
         .into_iter()
-        .find(|&node| graph.node(node).outputs.contains(&Some(value)))
+        .find(|&node| graph.node(node).outputs().contains(&Some(value)))
 }

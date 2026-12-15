@@ -24,11 +24,11 @@ pub(super) struct Spec {
 
 impl Spec {
     pub(super) fn parse(node: &Node, opset: u64, shapes: &[Vec<usize>]) -> Option<Self> {
-        if node.domain != "com.microsoft"
+        if node.domain() != "com.microsoft"
             || node.op_type != OP
             || opset != 1
-            || !matches!(node.inputs.as_slice(), [Some(_), Some(_), Some(_), optional @ ..] if optional.len() <= 2)
-            || !matches!(node.outputs.as_slice(), [Some(_)])
+            || !matches!(node.inputs(), [Some(_), Some(_), Some(_), optional @ ..] if optional.len() <= 2)
+            || !matches!(node.outputs(), [Some(_)])
             || node.attributes.keys().any(|name| name != "block_size")
         {
             return None;
@@ -49,7 +49,7 @@ impl Spec {
         }
         let mut inputs = Vec::new();
         for slot in 0..5 {
-            if node.inputs.get(slot).is_some_and(Option::is_some) {
+            if node.inputs().get(slot).is_some_and(Option::is_some) {
                 let shape = shapes.get(slot)?;
                 checked_dims(shape)?;
                 if (slot == 3 && shape.iter().any(|&dim| dim != 1))

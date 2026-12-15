@@ -120,7 +120,7 @@ fn build_body() -> Graph {
 /// `scan_extent` (1 = decode/single-trip-eligible, >1 = multi-trip).
 fn build_hybrid(scan_extent: usize) -> Hybrid {
     let mut g = Graph::new();
-    g.opset_imports.insert(String::new(), 18);
+    g.set_opset_import(String::new(), 18);
 
     // Parent scan input carries the scan axis (axis 0) with the given extent.
     let x = g.create_named_value("x", DataType::Float32, static_shape([scan_extent, 2, 4]));
@@ -157,7 +157,7 @@ fn build_hybrid(scan_extent: usize) -> Hybrid {
         .insert("scan_output_axes".to_string(), Attribute::Ints(vec![0]));
     let scan = g.insert_node(scan);
 
-    g.subgraphs.insert((scan, "body".into()), build_body());
+    g.set_subgraph(scan, "body", build_body());
 
     g.add_output(present_state);
     g.add_output(scan_out);
@@ -175,14 +175,14 @@ fn build_hybrid(scan_extent: usize) -> Hybrid {
 
 fn op_counts(graph: &Graph) -> std::collections::HashMap<String, usize> {
     let mut counts = std::collections::HashMap::new();
-    for (_, node) in graph.nodes.iter() {
+    for (_, node) in graph.nodes().iter() {
         *counts.entry(node.op_type.clone()).or_insert(0) += 1;
     }
     counts
 }
 
 fn max_value_raw(graph: &Graph) -> u32 {
-    graph.values.keys().map(|v| v.0).max().unwrap_or(0)
+    graph.values().keys().map(|v| v.0).max().unwrap_or(0)
 }
 
 fn static_dims(graph: &Graph, value: ValueId) -> Option<Vec<usize>> {
@@ -218,9 +218,9 @@ fn lowers_single_trip_scan_to_straight_line_body() {
     assert_eq!(op_counts(&h.graph).get("Scan"), Some(&1));
 
     // Scan node removed and its body subgraph dropped.
-    assert!(!out.nodes.contains(h.scan), "Scan node must be removed");
+    assert!(!out.nodes().contains(h.scan), "Scan node must be removed");
     assert!(
-        !out.subgraphs.contains_key(&(h.scan, "body".into())),
+        !out.subgraphs().contains_key(&(h.scan, "body".into())),
         "Scan body subgraph must be dropped"
     );
     let after = op_counts(&out);
@@ -240,7 +240,7 @@ fn lowers_single_trip_scan_to_straight_line_body() {
     // the Unsqueeze produces the parent scan output, and the parent present
     // state is produced by an inlined Add.
     let squeeze = out
-        .nodes
+        .nodes()
         .iter()
         .find(|(_, n)| n.op_type == "Squeeze")
         .map(|(_, n)| n.clone())
@@ -262,7 +262,7 @@ fn lowers_single_trip_scan_to_straight_line_body() {
     // The lexical capture `w` resolved by name to the pre-existing parent
     // initializer — the inlined MatMul reads that very value.
     let matmul = out
-        .nodes
+        .nodes()
         .iter()
         .find(|(_, n)| n.op_type == "MatMul")
         .map(|(_, n)| n.clone())
@@ -315,15 +315,15 @@ fn lowers_single_trip_scan_to_straight_line_body() {
 /// Assert two graphs are structurally identical for the properties the
 /// transform is supposed to preserve on a no-op.
 fn assert_unchanged(before: &Graph, after: &Graph) {
-    assert_eq!(before.nodes.len(), after.nodes.len(), "node count changed");
+    assert_eq!(before.nodes().len(), after.nodes().len(), "node count changed");
     assert_eq!(
-        before.values.len(),
-        after.values.len(),
+        before.values().len(),
+        after.values().len(),
         "value count changed"
     );
     assert_eq!(op_counts(before), op_counts(after), "op mix changed");
-    let before_keys: HashSet<_> = before.subgraphs.keys().cloned().collect();
-    let after_keys: HashSet<_> = after.subgraphs.keys().cloned().collect();
+    let before_keys: HashSet<_> = before.subgraphs().keys().cloned().collect();
+    let after_keys: HashSet<_> = after.subgraphs().keys().cloned().collect();
     assert_eq!(before_keys, after_keys, "subgraphs changed");
 }
 
@@ -333,8 +333,8 @@ fn leaves_multi_trip_scan_untouched() {
     // prefill Scan) — must NOT be statically collapsed to one iteration.
     let h = build_hybrid(3);
     let out = inline_single_trip_scan_bodies(&h.graph);
-    assert!(out.nodes.contains(h.scan), "multi-trip Scan must survive");
-    assert!(out.subgraphs.contains_key(&(h.scan, "body".into())));
+    assert!(out.nodes().contains(h.scan), "multi-trip Scan must survive");
+    assert!(out.subgraphs().contains_key(&(h.scan, "body".into())));
     assert_unchanged(&h.graph, &out);
 }
 
@@ -342,7 +342,7 @@ fn leaves_multi_trip_scan_untouched() {
 fn leaves_non_recurrent_scan_untouched() {
     // A pure element-wise map Scan: no state (num_state == 0). Not eligible.
     let mut g = Graph::new();
-    g.opset_imports.insert(String::new(), 18);
+    g.set_opset_import(String::new(), 18);
     let x = g.create_named_value("x", DataType::Float32, static_shape([1, 4]));
     g.add_input(x);
     let y = g.create_named_value("y", DataType::Float32, static_shape([1, 4]));
@@ -363,18 +363,18 @@ fn leaves_non_recurrent_scan_untouched() {
         vec![out_v],
     ));
     body.add_output(out_v);
-    g.subgraphs.insert((scan, "body".into()), body);
+    g.set_subgraph(scan, "body", body);
     g.add_output(y);
 
     let out = inline_single_trip_scan_bodies(&g);
-    assert!(out.nodes.contains(scan), "non-recurrent Scan must survive");
+    assert!(out.nodes().contains(scan), "non-recurrent Scan must survive");
     assert_unchanged(&g, &out);
 }
 
 #[test]
 fn leaves_dense_scanless_graph_untouched() {
     let mut g = Graph::new();
-    g.opset_imports.insert(String::new(), 18);
+    g.set_opset_import(String::new(), 18);
     let x = g.create_named_value("x", DataType::Float32, static_shape([2, 4]));
     g.add_input(x);
     let y = g.create_named_value("y", DataType::Float32, static_shape([2, 4]));
@@ -400,9 +400,9 @@ fn remap_produces_fresh_non_colliding_interior_ids() {
     // The body's own ValueId namespace overlaps numerically with the parent's
     // (both arenas start near 0), so a correct remap MUST allocate brand-new
     // parent ids for every interior body value rather than reuse a body id.
-    let body = h.graph.subgraphs.get(&(h.scan, "body".into())).unwrap();
-    let body_ids: HashSet<u32> = body.values.keys().map(|v| v.0).collect();
-    let parent_ids_before: HashSet<u32> = h.graph.values.keys().map(|v| v.0).collect();
+    let body = h.graph.subgraphs().get(&(h.scan, "body".into())).unwrap();
+    let body_ids: HashSet<u32> = body.values().keys().map(|v| v.0).collect();
+    let parent_ids_before: HashSet<u32> = h.graph.values().keys().map(|v| v.0).collect();
     // Precondition: the namespaces genuinely overlap, so this test is not vacuous.
     assert!(
         body_ids.iter().any(|id| parent_ids_before.contains(id)),
@@ -414,12 +414,12 @@ fn remap_produces_fresh_non_colliding_interior_ids() {
 
     // Every value referenced by every node is live in the parent arena — this
     // alone rules out any leaked (dangling) body ValueId.
-    for (_, node) in out.nodes.iter() {
+    for (_, node) in out.nodes().iter() {
         for v in node.input_values() {
-            assert!(out.values.contains(v), "node input {v:?} must be live");
+            assert!(out.values().contains(v), "node input {v:?} must be live");
         }
         for v in node.output_values() {
-            assert!(out.values.contains(v), "node output {v:?} must be live");
+            assert!(out.values().contains(v), "node output {v:?} must be live");
         }
     }
 
@@ -432,7 +432,7 @@ fn remap_produces_fresh_non_colliding_interior_ids() {
         .collect();
     let interior_producers = ["Squeeze", "MatMul", "Add", "Unsqueeze"];
     let mut interior_seen = 0;
-    for (_, node) in out.nodes.iter() {
+    for (_, node) in out.nodes().iter() {
         if !interior_producers.contains(&node.op_type.as_str()) {
             continue;
         }

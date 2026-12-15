@@ -21,9 +21,9 @@ fn attach(graph: &mut Graph, owner: NodeId, body: Graph, indexed: bool, list: bo
         } else {
             GraphAttribute::single("body")
         };
-        graph.subgraphs.insert((owner, key), body);
+        graph.set_subgraph(owner, key, body);
     } else {
-        graph.node_mut(owner).attributes.insert(
+        graph.node_mut(owner).attributes_mut().insert(
             "body".into(),
             if list {
                 Attribute::Graphs(vec![body])
@@ -35,7 +35,7 @@ fn attach(graph: &mut Graph, owner: NodeId, body: Graph, indexed: bool, list: bo
 }
 fn parent(body: Graph, indexed: bool, list: bool) -> Graph {
     let mut graph = Graph::new();
-    graph.opset_imports.insert(String::new(), 17);
+    graph.set_opset_import(String::new(), 17);
     let x = named(&mut graph, "x");
     graph.add_input(x);
     let capture = named(&mut graph, "capture");
@@ -87,7 +87,7 @@ fn reused_arena_slots_are_exported_after_their_producers_without_mutating_ir() {
     );
     assert_eq!(proto.node[0].output, proto.node[1].input);
     assert_eq!(proto.node[1].output[0], proto.output[0].name);
-    assert_eq!(graph.nodes.values().next().unwrap().op_type, "Neg");
+    assert_eq!(graph.nodes().values().next().unwrap().op_type, "Neg");
     assert!(graph.value(z).name.is_none());
     assert_eq!(encode_model(&model).unwrap(), encode_model(&model).unwrap());
 }
@@ -139,10 +139,9 @@ fn lexical_cycles_fail_actionably_but_inactive_inline_bodies_do_not_create_cycle
         }
     }
     let mut graph = parent(leaf("result", false), false, false);
-    let owner = graph.nodes.keys().next().unwrap();
+    let owner = graph.nodes().keys().next().unwrap();
     graph
-        .subgraphs
-        .insert((owner, "body".into()), leaf("x", false));
+        .set_subgraph(owner, "body", leaf("x", false));
     assert_eq!(node_names(&graph), ["owner", "producer"]);
 }
 

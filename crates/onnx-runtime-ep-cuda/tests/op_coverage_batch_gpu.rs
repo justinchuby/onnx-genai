@@ -98,7 +98,7 @@ fn build_graph(
     attrs: &[(&str, Attribute)],
 ) -> (Graph, NodeId) {
     let mut graph = Graph::new();
-    graph.opset_imports.insert(String::new(), opset);
+    graph.set_opset_import(String::new(), opset);
     let input_values = inputs
         .iter()
         .enumerate()

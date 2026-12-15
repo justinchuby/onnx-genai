@@ -317,10 +317,10 @@ impl ExecutionProvider for SharedMockEp {
         input_dtypes: &[DataType],
         _layouts: &[TensorLayout],
     ) -> KernelMatch {
-        if !op.domain.is_empty() {
+        if !op.domain().is_empty() {
             return KernelMatch::unsupported(format!(
                 "shared mock EP only serves the default ONNX domain, got {:?}",
-                op.domain
+                op.domain()
             ));
         }
         if !SUPPORTED_OPS.contains(&op.op_type.as_str()) {

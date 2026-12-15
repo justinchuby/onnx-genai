@@ -27,7 +27,7 @@ impl<'a> ExportNames<'a> {
         Ok(names)
     }
     fn reserve_graph(&mut self, graph: &'a Graph) -> Result<HashSet<&'a str>, LoaderError> {
-        for value in graph.values.values() {
+        for value in graph.values().values() {
             if let Some(name) = value.name.as_deref().filter(|name| !name.is_empty()) {
                 self.explicit.insert(name);
             }
@@ -38,7 +38,7 @@ impl<'a> ExportNames<'a> {
             .filter_map(|&id| graph.try_value(id)?.name.as_deref())
             .collect::<HashSet<_>>();
         let mut required = graph
-            .nodes
+            .nodes()
             .values()
             .flat_map(|node| node.input_values())
             .chain(graph.outputs().iter().copied())
@@ -53,19 +53,19 @@ impl<'a> ExportNames<'a> {
             .collect::<HashSet<_>>();
         let attributes = super::attributes::ExportAttributes::new(graph)?;
         let mut captures = HashMap::<NodeId, HashSet<&'a str>>::new();
-        for (_, node) in graph.nodes.iter() {
+        for (_, node) in graph.nodes().iter() {
             for (_, attribute) in attributes.for_node(node)? {
                 match attribute {
                     super::attributes::ExportAttribute::Graph(body) => {
                         captures
-                            .entry(node.id)
+                            .entry(node.id())
                             .or_default()
                             .extend(self.reserve_graph(body)?);
                     }
                     super::attributes::ExportAttribute::Graphs(bodies) => {
                         for body in bodies {
                             captures
-                                .entry(node.id)
+                                .entry(node.id())
                                 .or_default()
                                 .extend(self.reserve_graph(body)?);
                         }
@@ -194,7 +194,7 @@ fn local_definitions(graph: &Graph) -> HashSet<ValueId> {
         .copied()
         .chain(graph.initializers().keys().copied())
         .chain(graph.sparse_initializers().keys().copied())
-        .chain(graph.nodes.values().flat_map(|node| node.output_values()))
+        .chain(graph.nodes().values().flat_map(|node| node.output_values()))
         .collect()
 }
 
@@ -213,8 +213,8 @@ impl<'a> GraphNames<'a> {
         let defined = local_definitions(graph);
         referenced.extend(defined.iter().copied());
         referenced.extend(graph.outputs().iter().copied());
-        for (_, node) in graph.nodes.iter() {
-            for (kind, slots) in [("input", &node.inputs), ("output", &node.outputs)] {
+        for (_, node) in graph.nodes().iter() {
+            for (kind, slots) in [("input", &node.inputs()), ("output", &node.outputs())] {
                 for (index, id) in slots
                     .iter()
                     .enumerate()
@@ -225,7 +225,7 @@ impl<'a> GraphNames<'a> {
                             scope,
                             format!(
                                 "node {} ({}) {kind} slot {index} references missing value {}; reconnect it to a live SSA value",
-                                node.id.0, node.op_type, id.0
+                                node.id().0, node.op_type, id.0
                             ),
                         ));
                     }
@@ -302,7 +302,7 @@ impl<'a> GraphNames<'a> {
             names: HashMap::new(),
             explicit_ids: HashMap::new(),
         };
-        for (id, value) in graph.values.iter() {
+        for (id, value) in graph.values().iter() {
             let name = pinned
                 .get(&id)
                 .copied()

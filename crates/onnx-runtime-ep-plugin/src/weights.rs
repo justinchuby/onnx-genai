@@ -20,7 +20,7 @@ impl WeightPlan {
     pub(crate) fn new(original: &Graph, graph: &Graph) -> Result<Self, String> {
         let captures = graph.captured_inputs_by_node();
         let used: HashSet<_> = graph
-            .nodes
+            .nodes()
             .iter()
             .flat_map(|(id, node)| {
                 node.input_values()
@@ -493,7 +493,7 @@ mod tests {
                 .unwrap()
                 .contains("boundary input")
         );
-        graph.remove_nodes(&graph.nodes.keys().collect::<Vec<_>>());
+        graph.remove_nodes(&graph.nodes().keys().collect::<Vec<_>>());
         let plan = WeightPlan::new(&Graph::new(), &graph).unwrap();
         assert!(plan.slots.is_empty());
     }

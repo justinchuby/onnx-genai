@@ -64,7 +64,7 @@ fn packed_moe_inputs_borrow_or_convert_inside_admitted_regions() {
             }).collect::<Vec<_>>();
             for (arithmetic, streamed) in [("float32",true),("float32",false),("q8_0",true)] {
                 let mut node = Node::new(NodeId(0), "BlockQuantizedMoE",(0..9).map(|i|Some(ValueId(i))).collect(),vec![ValueId(9)]);
-                node.domain=onnx_runtime_ir::RUNTIME_DOMAIN.into();
+                node.set_domain(onnx_runtime_ir::RUNTIME_DOMAIN);
                 for (name,value) in [
                     ("fc1_format",Attribute::String(b"q8_0".to_vec())),
                     ("fc2_format",Attribute::String(b"q8_0".to_vec())),
@@ -192,7 +192,7 @@ fn packed_moe_strided_experts_use_admitted_lane_without_payload_allocations() {
                         (0..7).map(|i| Some(ValueId(i))).collect(),
                         vec![ValueId(7)],
                     );
-                    node.domain = onnx_runtime_ir::RUNTIME_DOMAIN.into();
+                    node.set_domain(onnx_runtime_ir::RUNTIME_DOMAIN);
                     for (name, value) in [
                         ("fc1_format", Attribute::String(b"gguf:q4_0".to_vec())),
                         ("fc2_format", Attribute::String(b"q8_0".to_vec())),
@@ -312,7 +312,7 @@ fn packed_moe_routing_uses_admitted_expert_and_route_storage() {
                     ],
                     vec![ValueId(5)],
                 );
-                node.domain = onnx_runtime_ir::RUNTIME_DOMAIN.into();
+                node.set_domain(onnx_runtime_ir::RUNTIME_DOMAIN);
                 for (name, value) in [
                     ("fc1_format", Attribute::String(b"q8_0".to_vec())),
                     ("fc2_format", Attribute::String(b"q8_0".to_vec())),

@@ -295,18 +295,18 @@ impl PluginExecutionProvider {
             ));
         }
         let graph = session.graph();
-        let mut nodes = graph.nodes.values();
+        let mut nodes = graph.nodes().values();
         let node = nodes.next().filter(|node| is_plugin_fused(node)).ok_or_else(|| {
             error("resident partition execution requires a session lowered to one complete plugin partition")
         })?;
         if nodes.next().is_some()
             || !node
-                .inputs
+                .inputs()
                 .iter()
                 .copied()
                 .eq(graph.inputs().iter().copied().map(Some))
             || !node
-                .outputs
+                .outputs()
                 .iter()
                 .copied()
                 .eq(graph.outputs().iter().copied().map(Some))
@@ -553,7 +553,7 @@ impl ExecutionProvider for PluginExecutionProvider {
                 workspace_planning: onnx_runtime_ep_api::WorkspacePlanning::Metadata,
                 cost: onnx_runtime_ep_api::Cost::ZERO,
                 required_input_layouts: None,
-                output_layouts: vec![TensorLayout::contiguous(); op.outputs.len()],
+                output_layouts: vec![TensorLayout::contiguous(); op.outputs().len()],
             };
         }
         if !self.allows_cpu_fallback() {
@@ -619,7 +619,7 @@ impl ExecutionProvider for PluginExecutionProvider {
                 claims.push(id);
             }
         }
-        for (id, node) in graph.nodes.iter().filter(|(_, node)| is_plugin_fused(node)) {
+        for (id, node) in graph.nodes().iter().filter(|(_, node)| is_plugin_fused(node)) {
             if artifact_kernel(node, &self.identity)?.has_kernel_sized_outputs() {
                 claims.push(id);
             }
@@ -887,7 +887,7 @@ impl PluginFusionCostModel {
         for &node_id in &claim.node_ids {
             let node = graph.node(node_id);
             op_arity += node.input_values().count();
-            op_arity += node.outputs.len();
+            op_arity += node.outputs().len();
         }
         let runtime_input_count = claim
             .input_values
@@ -992,18 +992,18 @@ fn verified_model_functions(
     let catalog = model_function_catalog(graph, inherited);
     verified_model_function(graph, catalog, node_id, matcher).is_some()
         && graph
-            .subgraphs
+            .subgraphs()
             .iter()
             .filter(|((id, _), _)| *id == node_id)
             .all(|(_, body)| {
-                body.nodes
+                body.nodes()
                     .keys()
                     .all(|id| verified_model_functions(body, catalog, id, matcher))
             })
 }
 
 fn has_model_function_catalog(graph: &Graph) -> bool {
-    !graph.model_functions.is_empty() || graph.subgraphs.values().any(has_model_function_catalog)
+    !graph.model_functions.is_empty() || graph.subgraphs().values().any(has_model_function_catalog)
 }
 
 fn attach_model_function_specializations(
@@ -1013,7 +1013,7 @@ fn attach_model_function_specializations(
     matcher: &PluginFunctionMatcher,
 ) {
     let catalog = model_function_catalog(graph, inherited);
-    for id in graph.nodes.keys() {
+    for id in graph.nodes().keys() {
         let tag = verified_model_function(graph, catalog, id, Some(matcher))
             .filter(|&tag| tag > 1)
             .and_then(std::num::NonZeroU8::new);
@@ -1021,8 +1021,8 @@ fn attach_model_function_specializations(
             .node_mut(id)
             .set_verified_function_specialization(tag);
     }
-    for (key, body) in &graph.subgraphs {
-        if let Some(target) = projection.subgraphs.get_mut(key) {
+    for (key, body) in graph.subgraphs() {
+        if let Some(target) = projection.subgraph_mut(key.0, &key.1) {
             attach_model_function_specializations(body, catalog, target, matcher);
         }
     }
@@ -1041,7 +1041,7 @@ impl OptimizationPass for PluginFusionPass {
         // Validate existing lowered nodes without withholding any graph nodes
         // from GetCapability. The ABI bridge excludes reclaims of artifacts
         // before Compile, while independent new source claims still compile.
-        for node in graph.nodes.values().filter(|node| is_plugin_fused(node)) {
+        for node in graph.nodes().values().filter(|node| is_plugin_fused(node)) {
             artifact_kernel(node, &self.identity)
                 .map_err(|error| OptimizerError::Fusion(error.to_string()))?;
         }
@@ -1147,7 +1147,7 @@ impl OptimizationPass for PluginFusionPass {
                 provider: self.identity.clone(),
                 shape_graph: Arc::new(shape_graph),
             }));
-            node.domain = PLUGIN_FUSED_DOMAIN.to_string();
+            node.set_domain(PLUGIN_FUSED_DOMAIN);
             node.name = format!("native_plugin_fused_{index}");
             node.attributes
                 .insert(FUSION_ID_ATTR.to_string(), Attribute::Int(index as i64));
@@ -1184,9 +1184,9 @@ impl OptimizationPass for PluginFusionPass {
                 .collect();
             // Optional and sequence values are owned by the native executor.
             // Their structural operators are never CPU EP fallback.
-            if let Some((id, node)) = graph.nodes.iter().find(|(id, node)| {
+            if let Some((id, node)) = graph.nodes().iter().find(|(id, node)| {
                 !is_plugin_fused(node)
-                    && !crate::executor::is_container_op(&node.op_type, &node.domain)
+                    && !crate::executor::is_container_op(&node.op_type, node.domain())
                     && !covered.contains(id)
             }) {
                 return Err(OptimizerError::Fusion(format!(
@@ -1208,9 +1208,7 @@ impl OptimizationPass for PluginFusionPass {
         // coincidence to rely on, and a graph carrying operators from a domain
         // it never imported is not self-consistent.
         graph
-            .opset_imports
-            .entry(PLUGIN_FUSED_DOMAIN.to_string())
-            .or_insert(1);
+            .ensure_opset_import(PLUGIN_FUSED_DOMAIN, 1);
         graph.replace_node_groups(groups, &graph_outputs);
         Ok(())
     }
@@ -1330,12 +1328,12 @@ fn shape_graph_for_claim(
     shape_graph.set_inputs(claim.input_values.clone());
     shape_graph.set_outputs(claim.output_values.clone());
     let remove = shape_graph
-        .nodes
+        .nodes()
         .keys()
         .filter(|node| !selected.contains(node))
         .collect::<Vec<_>>();
     shape_graph.remove_nodes(&remove);
-    let live_values = shape_graph.values.keys().collect::<HashSet<_>>();
+    let live_values = shape_graph.values().keys().collect::<HashSet<_>>();
     shape_graph.retain_initializers(|value, _| live_values.contains(value));
     shape_graph.topological_order().map_err(|err| {
         OptimizerError::Fusion(format!(
@@ -1350,7 +1348,7 @@ fn shape_graph_for_claim(
 /// Callers outside this module use this to avoid treating the shape-replay
 /// subgraph metadata as executable host work.
 pub fn is_plugin_fused_node(node: &Node) -> bool {
-    node.domain == PLUGIN_FUSED_DOMAIN && node.op_type == PLUGIN_FUSED_OP
+    node.domain() == PLUGIN_FUSED_DOMAIN && node.op_type == PLUGIN_FUSED_OP
 }
 
 fn is_plugin_fused(node: &Node) -> bool {
@@ -1391,7 +1389,7 @@ mod domain_tests {
         assert!(require_provider_identity(&cloned_provider_identity, &provider).is_ok());
         assert!(require_provider_identity(&other_provider, &provider).is_err());
         let mut forged = Node::new(NodeId(0), PLUGIN_FUSED_OP, vec![], vec![]);
-        forged.domain = PLUGIN_FUSED_DOMAIN.into();
+        forged.set_domain(PLUGIN_FUSED_DOMAIN);
         forged
             .attributes
             .insert(FUSION_ID_ATTR.into(), Attribute::Int(0));
@@ -1626,7 +1624,7 @@ mod domain_tests {
             use onnx_runtime_ir::Dim;
             use std::collections::HashMap;
             let mut graph = Graph::new();
-            graph.opset_imports.insert(String::new(), 13);
+            graph.set_opset_import(String::new(), 13);
             let past = graph.intern_symbol("past");
             let present = graph.intern_symbol("present");
             let input =
@@ -1820,7 +1818,7 @@ mod domain_tests {
         };
         let provider = resident_provider();
         let mut resident_graph = graph(1);
-        resident_graph.opset_imports.insert(String::new(), 13);
+        resident_graph.set_opset_import(String::new(), 13);
         let session = crate::InferenceSession::builder()
             .model_graph(
                 resident_graph,
@@ -1858,7 +1856,7 @@ mod domain_tests {
         drop((plan, kernel));
 
         let build_session = |mut graph: Graph, registration: &str| {
-            graph.opset_imports.insert(String::new(), 24);
+            graph.set_opset_import(String::new(), 24);
             let provider = PluginExecutionProvider::new(
                 trusted_spec(Some(registration.to_owned())),
                 cpu.clone(),
@@ -1873,7 +1871,7 @@ mod domain_tests {
             Ok::<_, crate::SessionError>((session, provider))
         };
         let mut mixed = graph(2);
-        mixed.opset_imports.insert(String::new(), 13);
+        mixed.set_opset_import(String::new(), 13);
         let weight =
             mixed.create_named_value("staged_weight", DataType::Float32, static_shape([1]));
         mixed.set_initializer(
@@ -1884,10 +1882,9 @@ mod domain_tests {
                 10_f32.to_ne_bytes().to_vec(),
             ))),
         );
-        mixed.node_mut(NodeId(0)).op_type = "Add".into();
-        mixed.node_mut(NodeId(0)).inputs.push(None);
-        mixed.replace_input(NodeId(0), 1, Some(weight));
-        mixed.node_mut(NodeId(1)).op_type = "Neg".into();
+        mixed.node_mut(NodeId(0)).set_op_type("Add");
+        mixed.push_input(NodeId(0), Some(weight));
+        mixed.node_mut(NodeId(1)).set_op_type("Neg");
         // SAFETY: the fake Device plugin completes all work before readback.
         let staged_spec = unsafe {
             NativePluginSpec::staged_device(
@@ -1911,18 +1908,18 @@ mod domain_tests {
             .option("optimization", "none")
             .build()
             .unwrap();
-        assert_eq!(mixed_session.graph().nodes.len(), 2);
+        assert_eq!(mixed_session.graph().nodes().len(), 2);
         assert!(
             mixed_session
                 .graph()
-                .nodes
+                .nodes()
                 .values()
                 .any(is_plugin_fused_node)
         );
         assert!(
             mixed_session
                 .graph()
-                .nodes
+                .nodes()
                 .values()
                 .any(|node| node.op_type == "Neg")
         );
@@ -1941,7 +1938,7 @@ mod domain_tests {
         assert_eq!(output[0].to_vec_f32(), [-7., -12.]);
         let fused = mixed_session
             .graph()
-            .nodes
+            .nodes()
             .values()
             .find(|node| is_plugin_fused_node(node))
             .unwrap();
@@ -2028,13 +2025,13 @@ mod domain_tests {
     #[test]
     fn model_shape_graph_attribute_without_actual_artifact_is_not_runtime_metadata() {
         let mut graph = Graph::new();
-        graph.opset_imports.insert(PLUGIN_FUSED_DOMAIN.into(), 1);
+        graph.set_opset_import(PLUGIN_FUSED_DOMAIN, 1);
         let x = graph.create_named_value("x", DataType::Float32, static_shape([2]));
         let y = graph.create_named_value("y", DataType::Float32, static_shape([2]));
         graph.add_input(x);
         graph.add_output(y);
         let mut forged = Node::new(NodeId(0), PLUGIN_FUSED_OP, vec![Some(x)], vec![y]);
-        forged.domain = PLUGIN_FUSED_DOMAIN.into();
+        forged.set_domain(PLUGIN_FUSED_DOMAIN);
         forged
             .attributes
             .insert(FUSION_ID_ATTR.into(), Attribute::Int(0));
@@ -2081,10 +2078,10 @@ mod domain_tests {
         let add = Node::new(NodeId(1), "Add", vec![], vec![]);
         assert!(provider.create_node_run_state(&add, 13).unwrap().is_none());
         let mut custom = Node::new(NodeId(2), "UnregisteredStatefulOp", vec![], vec![]);
-        custom.domain = "unknown.test".into();
+        custom.set_domain("unknown.test");
         assert!(provider.create_node_run_state(&custom, 1).is_err());
         let mut forged = Node::new(NodeId(3), PLUGIN_FUSED_OP, vec![], vec![]);
-        forged.domain = PLUGIN_FUSED_DOMAIN.into();
+        forged.set_domain(PLUGIN_FUSED_DOMAIN);
         forged
             .attributes
             .insert(FUSION_ID_ATTR.into(), Attribute::Int(0));

@@ -433,20 +433,20 @@ mod tests {
         task.output("y", &y)?;
         let graph = task.finish()?;
         let softmax = graph
-            .nodes
+            .nodes()
             .values()
             .find(|node| node.op_type == "Softmax")
             .unwrap();
         let producer = |id| graph.node(graph.value(id).producer().unwrap());
-        let flattened = producer(softmax.inputs[0].unwrap());
+        let flattened = producer(softmax.inputs()[0].unwrap());
         assert_eq!(flattened.op_type, "Flatten");
-        let router = producer(flattened.inputs[0].unwrap());
+        let router = producer(flattened.inputs()[0].unwrap());
         assert_eq!(router.op_type, "Gemm");
         assert_eq!(router.attr("transB").and_then(Attribute::as_int), Some(1));
-        assert_eq!(router.inputs[0], Some(graph.inputs()[0]));
+        assert_eq!(router.inputs()[0], Some(graph.inputs()[0]));
         assert_eq!(
             graph
-                .value(flattened.outputs[0].unwrap())
+                .value(flattened.outputs()[0].unwrap())
                 .tensor_shape()
                 .unwrap()
                 .len(),
@@ -487,7 +487,7 @@ mod tests {
             );
             assert_eq!(
                 graph
-                    .nodes
+                    .nodes()
                     .iter()
                     .filter(|(_, n)| n.op_type == "GroupedMatMul")
                     .count(),
@@ -507,14 +507,14 @@ mod tests {
         task.output("y", &y)?;
         let graph = task.finish()?;
         let projections = graph
-            .nodes
+            .nodes()
             .iter()
             .filter(|(_, node)| node.op_type == "GroupedMatMul")
             .collect::<Vec<_>>();
         assert_eq!(projections.len(), 3);
         assert_eq!(
             graph
-                .nodes
+                .nodes()
                 .iter()
                 .filter(|(_, node)| node.op_type == "DequantizePacked")
                 .count(),
@@ -522,7 +522,7 @@ mod tests {
         );
         assert!(
             !graph
-                .nodes
+                .nodes()
                 .iter()
                 .any(|(_, node)| node.op_type == onnx_runtime_ir::quantized_grouped::PACKED_OP),
             "modeling must not select a runtime fused kernel"
@@ -533,7 +533,7 @@ mod tests {
                     .expect("canonical IR pattern admits the original packed projection");
             assert_eq!(decoded_nodes.len(), 1);
             assert_eq!(graph.node(decoded_nodes[0]).op_type, "DequantizePacked");
-            let source = fused.inputs[1].unwrap();
+            let source = fused.inputs()[1].unwrap();
             assert_eq!(graph.value(source).tensor_dtype(), Some(DataType::Uint8));
             assert!(matches!(
                 graph.initializers().get(&source),
@@ -575,7 +575,7 @@ mod tests {
         );
         assert_eq!(
             graph
-                .nodes
+                .nodes()
                 .iter()
                 .filter(|(_, n)| n.op_type == "DequantizePacked")
                 .count(),
@@ -583,7 +583,7 @@ mod tests {
         );
         assert_eq!(
             graph
-                .nodes
+                .nodes()
                 .iter()
                 .filter(|(_, n)| n.op_type == "GroupedMatMul")
                 .count(),
@@ -591,14 +591,14 @@ mod tests {
         );
         assert_eq!(
             graph
-                .nodes
+                .nodes()
                 .iter()
                 .filter(|(_, n)| n.op_type == "Slice")
                 .count(),
             2
         );
         let dq = graph
-            .nodes
+            .nodes()
             .iter()
             .find(|(_, n)| n.op_type == "DequantizePacked")
             .unwrap()

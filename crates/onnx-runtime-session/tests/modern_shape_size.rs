@@ -38,7 +38,7 @@ impl MetadataOp {
 
         let mut graph = Graph::new();
         graph.ir_version = Some(ir);
-        graph.opset_imports.insert(String::new(), opset);
+        graph.set_opset_import(String::new(), opset);
         let extent = graph.intern_symbol("extent");
         let x = graph.create_named_value(
             "x",
@@ -88,7 +88,7 @@ fn check_cases(
         );
         assert_eq!(session.graph().num_nodes(), 1, "{case}: was the op folded?");
         assert_eq!(
-            session.graph().nodes.values().next().unwrap().op_type,
+            session.graph().nodes().values().next().unwrap().op_type,
             op.name(),
             "{case}: expected the original op after optimization"
         );

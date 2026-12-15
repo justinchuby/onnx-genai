@@ -329,11 +329,11 @@ pub(super) fn effective_opset(graph: &Graph, node: &Node) -> u64 {
     graph.effective_opset(node).unwrap_or_else(|| {
         unreachable!(
             "internal invariant violated: node #{} ({}::{}) has no opset import",
-            node.id.0,
-            if node.domain.is_empty() {
+            node.id().0,
+            if node.domain().is_empty() {
                 "ai.onnx"
             } else {
-                &node.domain
+                node.domain()
             },
             node.op_type
         )
@@ -448,7 +448,7 @@ pub(super) fn kernel_input_uses_physical_capacity(node: &Node, input_index: usiz
     // GQA treats the cache tensor extent as capacity and obtains the valid past
     // length from seqlens_k. Standard Attention instead derives past length from
     // the cache tensor extent itself.
-    if node.domain == "com.microsoft"
+    if node.domain() == "com.microsoft"
         && node.op_type == "GroupQueryAttention"
         && matches!(input_index, 3 | 4)
     {
@@ -472,7 +472,7 @@ pub(super) fn kernel_input_uses_physical_capacity(node: &Node, input_index: usiz
     node.is_default_domain()
         && node.op_type == "Attention"
         && matches!(input_index, 4 | 5)
-        && node.inputs.get(3).is_some_and(Option::is_some)
+        && node.inputs().get(3).is_some_and(Option::is_some)
         // An arbitrary mask intersected with a window does not encode the
         // logical position of the query. Keep logical past extents available.
         && onnx_runtime_ep_api::attention_window::AttentionWindow::from_node(node, 25)
@@ -488,11 +488,11 @@ pub(super) fn kernel_input_uses_physical_capacity(node: &Node, input_index: usiz
             // capture shape-static. Gated on the 3-output present + present bias so
             // the growing-concat form (1 output, or bias-less) still reads the cache
             // extent as the valid length.
-            node.domain == onnx_runtime_ir::RUNTIME_DOMAIN
+            node.domain() == onnx_runtime_ir::RUNTIME_DOMAIN
                 && node.op_type == "IndexShare"
                 && matches!(input_index, 3 | 4)
-                && node.outputs.len() == 3
-                && node.inputs.get(6).is_some_and(Option::is_some)
+                && node.outputs().len() == 3
+                && node.inputs().get(6).is_some_and(Option::is_some)
         )
         || (
             // `pkg.nxrt._private::KvCacheCapacityAppend` (the CUDA-only rewritten form of a
@@ -508,10 +508,10 @@ pub(super) fn kernel_input_uses_physical_capacity(node: &Node, input_index: usiz
             // op/domain (which the rewrite never produces, but nothing else
             // enforces structurally) has no write-offset signal and must not be
             // treated as capacity-safe.
-            node.domain == KV_CAPACITY_APPEND_DOMAIN
+            node.domain() == KV_CAPACITY_APPEND_DOMAIN
                 && node.op_type == KV_CAPACITY_APPEND_OP
                 && input_index == 0
-                && node.inputs.get(2).is_some_and(Option::is_some)
+                && node.inputs().get(2).is_some_and(Option::is_some)
         )
 }
 
@@ -545,10 +545,10 @@ impl MaskConeIndex {
     pub(super) fn new(graph: &Graph) -> Self {
         let mut consumers: FastMap<ValueId, Vec<(NodeId, usize)>> = FastMap::default();
         let mut producer: FastMap<ValueId, NodeId> = FastMap::default();
-        consumers.reserve(graph.values.len());
-        producer.reserve(graph.values.len());
-        for (node_id, node) in graph.nodes.iter() {
-            for (slot, value) in node.inputs.iter().enumerate() {
+        consumers.reserve(graph.values().len());
+        producer.reserve(graph.values().len());
+        for (node_id, node) in graph.nodes().iter() {
+            for (slot, value) in node.inputs().iter().enumerate() {
                 if let Some(vid) = value {
                     consumers.entry(*vid).or_default().push((node_id, slot));
                 }
@@ -607,15 +607,15 @@ impl MaskConeIndex {
 
     fn is_kv_cache_growth_concat(&self, node: &Node) -> bool {
         ((node.is_default_domain() && node.op_type == "Concat")
-            || (node.domain == KV_CAPACITY_APPEND_DOMAIN && node.op_type == KV_CAPACITY_APPEND_OP))
+            || (node.domain() == KV_CAPACITY_APPEND_DOMAIN && node.op_type == KV_CAPACITY_APPEND_OP))
             && node
-                .inputs
+                .inputs()
                 .first()
                 .copied()
                 .flatten()
                 .is_some_and(|input| self.graph_inputs.contains(&input))
             && node
-                .outputs
+                .outputs()
                 .first()
                 .copied()
                 .flatten()
@@ -640,13 +640,13 @@ impl MaskConeIndex {
                 return Some(node_id);
             }
             if node.is_default_domain() && node.op_type == "MatMul" {
-                if let Some(Some(rhs)) = node.inputs.get(1) {
+                if let Some(Some(rhs)) = node.inputs().get(1) {
                     frontier.push_back(*rhs);
                 }
                 continue;
             }
             if is_shape_preserving_relabel_op(node) {
-                for input in node.inputs.iter().flatten() {
+                for input in node.inputs().iter().flatten() {
                     frontier.push_back(*input);
                 }
             }
@@ -690,7 +690,7 @@ impl MaskConeIndex {
     fn expand_target_is_mask_derived(&self, graph: &Graph, expand: &Node, mask: ValueId) -> bool {
         use std::collections::VecDeque;
 
-        let Some(Some(target)) = expand.inputs.get(1).copied() else {
+        let Some(Some(target)) = expand.inputs().get(1).copied() else {
             return false;
         };
         let mut seen: FastSet<ValueId> = FastSet::default();
@@ -704,10 +704,10 @@ impl MaskConeIndex {
                 continue;
             };
             let node = graph.node(node_id);
-            if node.op_type == "Shape" && node.inputs.first().copied().flatten() == Some(mask) {
+            if node.op_type == "Shape" && node.inputs().first().copied().flatten() == Some(mask) {
                 return true;
             }
-            for input in node.inputs.iter().flatten() {
+            for input in node.inputs().iter().flatten() {
                 frontier.push_back(*input);
             }
         }
@@ -754,8 +754,8 @@ impl MaskConeIndex {
         if is_additive_mask_builder_op(node) {
             return ConsumerRole::Propagate;
         }
-        if node.is_default_domain() && node.op_type == "Add" && node.inputs.len() == 2 {
-            let other = node.inputs[1 - slot];
+        if node.is_default_domain() && node.op_type == "Add" && node.inputs().len() == 2 {
+            let other = node.inputs()[1 - slot];
             return if other.is_some_and(|value| self.derives_from_kv_cache_growth(graph, value)) {
                 ConsumerRole::Propagate
             } else {
@@ -768,7 +768,7 @@ impl MaskConeIndex {
             };
         }
         if node.is_default_domain() && node.op_type == "Concat" {
-            let independent = node.inputs.iter().enumerate().all(|(i, input)| {
+            let independent = node.inputs().iter().enumerate().all(|(i, input)| {
                 i == slot
                     || input.is_none_or(|value| !self.derives_from_kv_cache_growth(graph, value))
             });
@@ -846,9 +846,9 @@ impl MaskConeIndex {
                     ConsumerRole::Propagate => {
                         if node.is_default_domain()
                             && node.op_type == "Add"
-                            && node.inputs.len() == 2
+                            && node.inputs().len() == 2
                         {
-                            let other = node.inputs[1 - slot];
+                            let other = node.inputs()[1 - slot];
                             if let Some(concat_id) = other
                                 .and_then(|value| self.kv_cache_growth_concat_source(graph, value))
                             {
@@ -872,10 +872,10 @@ impl MaskConeIndex {
                 self.forward_shape_preserving_matmul_consumers(graph, output)
             {
                 let matmul = graph.node(matmul_id);
-                if matmul.inputs.len() != 2 {
+                if matmul.inputs().len() != 2 {
                     continue;
                 }
-                let Some(other) = matmul.inputs[1 - probs_slot] else {
+                let Some(other) = matmul.inputs()[1 - probs_slot] else {
                     continue;
                 };
                 if let Some(concat_id) = self.kv_cache_growth_concat_source(graph, other) {
@@ -950,8 +950,8 @@ pub(super) fn is_capacity_form_attention_mask_input(node: &Node, input_index: us
     input_index == 3
         && node.is_default_domain()
         && node.op_type == "Attention"
-        && node.inputs.get(4).is_some_and(Option::is_some)
-        && node.inputs.get(5).is_some_and(Option::is_some)
+        && node.inputs().get(4).is_some_and(Option::is_some)
+        && node.inputs().get(5).is_some_and(Option::is_some)
         && kernel_input_uses_physical_capacity(node, 4)
 }
 
@@ -996,15 +996,15 @@ pub(super) const KV_CAPACITY_APPEND_OP: &str = "KvCacheCapacityAppend";
 /// combines with such a value stay sound once frozen to physical width.
 pub(super) fn is_kv_cache_growth_concat(graph: &Graph, node: &Node) -> bool {
     ((node.is_default_domain() && node.op_type == "Concat")
-        || (node.domain == KV_CAPACITY_APPEND_DOMAIN && node.op_type == KV_CAPACITY_APPEND_OP))
+        || (node.domain() == KV_CAPACITY_APPEND_DOMAIN && node.op_type == KV_CAPACITY_APPEND_OP))
         && node
-            .inputs
+            .inputs()
             .first()
             .copied()
             .flatten()
             .is_some_and(|input| graph.inputs().contains(&input))
         && node
-            .outputs
+            .outputs()
             .first()
             .copied()
             .flatten()
@@ -1189,7 +1189,7 @@ mod gather_tests {
     #[test]
     fn shape_capacity_is_not_assumed_when_the_result_is_observed() {
         let mut graph = Graph::new();
-        graph.opset_imports.insert(String::new(), 17);
+        graph.set_opset_import(String::new(), 17);
         let input = graph.create_named_value("mask", DataType::Int64, static_shape([1, 8]));
         graph.add_input(input);
         let shape = graph.create_named_value("shape", DataType::Int64, static_shape([2]));

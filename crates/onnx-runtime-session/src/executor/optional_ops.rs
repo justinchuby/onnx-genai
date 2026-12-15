@@ -19,10 +19,10 @@ pub(super) fn is_optional_op(op: &str, domain: &str) -> bool {
 
 pub(super) fn graph_uses_optional_ops(graph: &Graph) -> bool {
     graph
-        .nodes
+        .nodes()
         .iter()
-        .any(|(_, node)| is_optional_op(&node.op_type, &node.domain))
-        || graph.subgraphs.values().any(graph_uses_optional_ops)
+        .any(|(_, node)| is_optional_op(&node.op_type, node.domain()))
+        || graph.subgraphs().values().any(graph_uses_optional_ops)
 }
 
 fn error(op: &str, reason: impl Into<String>) -> SessionError {
@@ -79,9 +79,9 @@ pub(super) fn classify_optional_values(
     for &nid in order {
         let node = graph.node(nid);
         let op = node.op_type.as_str();
-        let is_optional = is_optional_op(op, &node.domain);
-        let input = node.inputs.first().copied().flatten();
-        for &vid in node.inputs.iter().flatten() {
+        let is_optional = is_optional_op(op, node.domain());
+        let input = node.inputs().first().copied().flatten();
+        for &vid in node.inputs().iter().flatten() {
             if (optionals.contains_key(&vid) || declared_optional(graph, vid))
                 && !(is_optional
                     && matches!(op, "OptionalHasElement" | "OptionalGetElement")
@@ -104,10 +104,10 @@ pub(super) fn classify_optional_values(
         if opset < 15 {
             return Err(invalid("requires ONNX opset 15 or newer"));
         }
-        let [Some(output)] = node.outputs.as_slice() else {
+        let [Some(output)] = node.outputs() else {
             return Err(invalid("expected exactly one named output"));
         };
-        if node.inputs.len() > 1 {
+        if node.inputs().len() > 1 {
             return Err(invalid("expected at most one input slot"));
         }
         let operand_kind = |vid| {
@@ -162,7 +162,7 @@ pub(super) fn classify_optional_values(
             ));
         }
     }
-    if !optionals.is_empty() && !graph.subgraphs.is_empty() {
+    if !optionals.is_empty() && !graph.subgraphs().is_empty() {
         for (nid, captures) in graph.captured_inputs_by_node() {
             if let Some(vid) = captures.iter().find(|vid| optionals.contains_key(vid)) {
                 return Err(error(

@@ -112,7 +112,7 @@ fn dense_moe_floating_payloads_use_the_admitted_snapshots() {
                         (0..8).map(|i| Some(ValueId(i))).collect(),
                         vec![ValueId(8)],
                     );
-                    node.domain = "com.microsoft".into();
+                    node.set_domain("com.microsoft");
                     node.attributes.insert("k".into(), Attribute::Int(2));
                     node.attributes.insert(
                         "activation_type".into(),

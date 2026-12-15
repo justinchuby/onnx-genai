@@ -71,7 +71,7 @@ impl Backing {
 fn run_case(case: &Case) -> Vec<Vec<f32>> {
     // Build the kernel via the contrib-domain registration.
     let mut node = Node::new(NodeId(0), "MultiHeadAttention", vec![], vec![]);
-    node.domain = "com.microsoft".to_string();
+    node.set_domain("com.microsoft");
     node.attributes
         .insert("num_heads".into(), Attribute::Int(case.num_heads));
     if let Some(scale) = case.scale {

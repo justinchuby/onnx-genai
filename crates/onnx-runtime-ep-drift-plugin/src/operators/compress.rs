@@ -48,8 +48,8 @@ impl Compress {
         if !node.is_default_domain()
             || node.op_type != "Compress"
             || opset < 9
-            || !matches!(node.inputs.as_slice(), [Some(_), Some(_)])
-            || !matches!(node.outputs.as_slice(), [Some(_)])
+            || !matches!(node.inputs(), [Some(_), Some(_)])
+            || !matches!(node.outputs(), [Some(_)])
             || node.attributes.keys().any(|key| key != "axis")
         {
             return None;

@@ -601,7 +601,7 @@ fn every_bound_dtype_round_trips_typed_and_raw_payloads() {
 
     let model = Model::from_proto(proto.clone()).unwrap();
     assert_proto_equal(&proto, &model);
-    let node = model.graph.nodes.values().next().unwrap();
+    let node = model.graph.nodes().values().next().unwrap();
     assert!(matches!(
         node.attr("tensors"),
         Some(onnx_std::ir::Attribute::Tensors(values)) if values.len() == 1

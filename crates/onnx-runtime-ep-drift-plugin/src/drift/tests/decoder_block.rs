@@ -56,7 +56,7 @@ impl Op {
 
 fn ir() -> onnx_runtime_ir::Graph {
     let mut graph = onnx_runtime_ir::Graph::new();
-    graph.opset_imports.insert(String::new(), 18);
+    graph.set_opset_import(String::new(), 18);
     graph
 }
 
@@ -474,7 +474,7 @@ fn whole_graph_original_gguf_q8_projection() -> anyhow::Result<()> {
     source.read_exact(&mut weight_bytes)?;
 
     let mut graph = ir();
-    graph.opset_imports.insert(String::new(), 29);
+    graph.set_opset_import(String::new(), 29);
     let activation =
         graph.create_named_value("activation", DataType::Float32, static_shape([1, 1, depth]));
     let norm = std::env::var("NXRT_DRIFT_TEST_GGUF_NORM")
@@ -835,7 +835,7 @@ fn metal_v5_decoder_cache_feeds_next_whole_graph_dispatch() -> anyhow::Result<()
     graph.insert_node(Op::MatMul.node(8, vec![prob, present_value], output));
     assert!(
         graph
-            .nodes
+            .nodes()
             .values()
             .filter(|n| n.op_type == "Slice")
             .all(|n| !n.attributes.contains_key("axis"))
@@ -948,7 +948,7 @@ fn check_whole_graph_onnx_attention(past: i32) -> anyhow::Result<()> {
 
     let device = metal_device()?;
     let mut graph = ir();
-    graph.opset_imports.insert(String::new(), 24);
+    graph.set_opset_import(String::new(), 24);
     let (batch, heads, kv_heads, queries, depth, vd) = (2, 4, 2, 2, 8, 4);
     let total = past + queries;
     let shapes: [Shape; 10] = [
@@ -1099,7 +1099,7 @@ fn metal_v5_whole_graph_rms_before_projection() -> anyhow::Result<()> {
     let device = metal_device()?;
     for (axis, channels) in [(-1, 4), (-2, 4), (-1, 67), (-1, 260)] {
         let mut graph = ir();
-        graph.opset_imports.insert(String::new(), 23);
+        graph.set_opset_import(String::new(), 23);
         let shapes = [
             [1, 1, 2, channels],
             [1, 1, 1, channels],
@@ -1192,7 +1192,7 @@ fn metal_v5_whole_graph_swish_reduce_and_flatten() -> anyhow::Result<()> {
 
     let device = metal_device()?;
     let mut graph = ir();
-    graph.opset_imports.insert(String::new(), 24);
+    graph.set_opset_import(String::new(), 24);
     let x = value(&mut graph, 0, [1, 1, 2, 4]);
     let gate = value(&mut graph, 1, [1, 1, 2, 4]);
     let axes = graph.create_value(DataType::Int64, static_shape([1]));
@@ -1944,7 +1944,7 @@ fn metal_v5_whole_graph_rank_five_singletons() -> anyhow::Result<()> {
     graph.add_input(x);
     graph.add_input(y);
     graph.add_input(scale);
-    graph.opset_imports.insert(String::new(), 23);
+    graph.set_opset_import(String::new(), 23);
     let mut rms = Node::new(
         NodeId(2),
         "RMSNormalization",
@@ -2226,7 +2226,7 @@ fn metal_v5_whole_graph_router_preserves_ties_and_denominator_floor() -> anyhow:
         (2, 0.015625_f32, 0.25),
     ] {
         let mut graph = ir();
-        graph.opset_imports.insert(String::new(), 29);
+        graph.set_opset_import(String::new(), 29);
         let scores = graph.create_value(DataType::Float32, static_shape([rows, 128]));
         let probs = graph.create_value(DataType::Float32, static_shape([rows, 128]));
         let selected = graph.create_value(DataType::Float32, static_shape([rows, 4]));
@@ -2737,7 +2737,7 @@ fn metal_v5_whole_graph_rank_lookup() -> anyhow::Result<()> {
 
     let device = metal_device()?;
     let mut graph = ir();
-    graph.opset_imports.insert(RUNTIME_DOMAIN.into(), 1);
+    graph.set_opset_import(RUNTIME_DOMAIN, 1);
     let counts = graph.create_value(DataType::Int64, static_shape([2, 5]));
     let ranks = graph.create_value(DataType::Int64, static_shape([2, 5]));
     let output = graph.create_value(DataType::Int64, static_shape([2, 5]));
@@ -2745,7 +2745,7 @@ fn metal_v5_whole_graph_rank_lookup() -> anyhow::Result<()> {
     graph.add_input(ranks);
     graph.add_output(output);
     let mut node = Node::new(NodeId(0), OP, vec![Some(counts), Some(ranks)], vec![output]);
-    node.domain = RUNTIME_DOMAIN.into();
+    node.set_domain(RUNTIME_DOMAIN);
     node.version = Some(1);
     graph.insert_node(node);
     let executable = crate::drift::graph::compile(&device, &graph)?;
@@ -2789,7 +2789,7 @@ fn metal_v5_whole_graph_boolean_attention() -> anyhow::Result<()> {
     use onnx_runtime_ir::{DataType, Node, NodeId, static_shape};
     let device = metal_device()?;
     let mut graph = ir();
-    graph.opset_imports.insert(String::new(), 24);
+    graph.set_opset_import(String::new(), 24);
     let q = value(&mut graph, 0, [1, 1, 2, 4]);
     let k = value(&mut graph, 1, [1, 1, 2, 4]);
     let v = value(&mut graph, 2, [1, 1, 2, 4]);
@@ -2838,7 +2838,7 @@ fn metal_v5_single_query_attention_reuses_reads_without_touching_masked_keys() -
 
     let device = metal_device()?;
     let mut graph = ir();
-    graph.opset_imports.insert(String::new(), 24);
+    graph.set_opset_import(String::new(), 24);
     let q = value(&mut graph, 0, [1, 1, 1, 4]);
     let k = value(&mut graph, 1, [1, 1, 8, 4]);
     let v = value(&mut graph, 2, [1, 1, 8, 4]);
@@ -2911,7 +2911,7 @@ fn check_shared_attention_mask_bound(keys: i32) -> anyhow::Result<()> {
 
     let device = metal_device()?;
     let mut graph = ir();
-    graph.opset_imports.insert(String::new(), 24);
+    graph.set_opset_import(String::new(), 24);
     let q = value(&mut graph, 0, [1, 1, 1, 4]);
     let k = value(&mut graph, 1, [1, 1, keys, 4]);
     let v = value(&mut graph, 2, [1, 1, keys, 4]);
@@ -3034,7 +3034,7 @@ fn check_whole_graph_packed_expert_routes(
     let path = std::env::var_os(crate::BACKEND_PATH).unwrap();
     let backend = crate::Backend::load(std::path::Path::new(&path))?;
     let mut graph = ir();
-    graph.opset_imports.insert(String::new(), 29);
+    graph.set_opset_import(String::new(), 29);
     let selections = 4 / tokens;
     let x = graph.create_value(DataType::Float32, static_shape([tokens, 256]));
     let bank = graph.create_value(DataType::Uint8, static_shape([576]));
@@ -3112,13 +3112,13 @@ fn check_whole_graph_packed_expert_routes(
         let activated =
             graph.create_value(DataType::Float32, static_shape([tokens, selections, 2]));
         graph.add_input(up_bank);
-        decode.id = NodeId(2);
-        decode.inputs = vec![Some(up_bank)];
-        decode.outputs = vec![Some(up_decoded)];
+        decode.set_id(NodeId(2));
+        decode.set_inputs(vec![Some(up_bank)]);
+        decode.set_outputs(vec![Some(up_decoded)]);
         graph.insert_node(decode);
-        project.id = NodeId(3);
-        project.inputs = vec![Some(x), Some(up_decoded), Some(routes)];
-        project.outputs = vec![Some(up)];
+        project.set_id(NodeId(3));
+        project.set_inputs(vec![Some(x), Some(up_decoded), Some(routes)]);
+        project.set_outputs(vec![Some(up)]);
         graph.insert_node(project);
         graph.insert_node(Node::new(
             NodeId(4),
@@ -3252,10 +3252,10 @@ fn metal_v5_whole_graph_packed_row_gather() -> anyhow::Result<()> {
     let path = std::env::var_os(crate::BACKEND_PATH).unwrap();
     let backend = crate::Backend::load(std::path::Path::new(&path))?;
     let mut graph = ir();
-    graph.opset_imports.insert(RUNTIME_DOMAIN.into(), 1);
+    graph.set_opset_import(RUNTIME_DOMAIN, 1);
     let bank = graph.create_value(DataType::Uint8, static_shape([288]));
     let indices = graph.create_value(DataType::Int64, static_shape([2]));
-    graph.value_mut(indices).name = Some("row_indices".into());
+    graph.value_mut(indices).set_name(Some("row_indices".into()));
     let rows = graph.create_value(DataType::Float32, static_shape([2, 32]));
     let repeated = graph.create_value(DataType::Float32, static_shape([4, 32]));
     let output = graph.create_value(DataType::Float32, static_shape([4, 32]));
@@ -3279,7 +3279,7 @@ fn metal_v5_whole_graph_packed_row_gather() -> anyhow::Result<()> {
         vec![Some(bank), Some(indices)],
         vec![rows],
     );
-    gather.domain = RUNTIME_DOMAIN.into();
+    gather.set_domain(RUNTIME_DOMAIN);
     gather.version = Some(1);
     gather.attributes.insert(
         "format".into(),
@@ -3503,7 +3503,7 @@ fn metal_v5_whole_graph_causal_conv_state_stays_on_device() -> anyhow::Result<()
     let device = metal_device()?;
     for (length, has_initial_state) in [(1, false), (1, true), (2, false), (2, true)] {
         let mut graph = ir();
-        graph.opset_imports.insert(String::new(), 29);
+        graph.set_opset_import(String::new(), 29);
         let x = graph.create_value(DataType::Float32, static_shape([1, 1, length]));
         let next = graph.create_value(DataType::Float32, static_shape([1, 1, length]));
         let weight = graph.create_value(DataType::Float32, static_shape([1, 1, 3]));
@@ -3606,7 +3606,7 @@ fn metal_v5_paired_projection_reads_flat_weight_rows() -> anyhow::Result<()> {
     let device = metal_device()?;
     for rows in [1, 3] {
         let mut graph = ir();
-        graph.opset_imports.insert(String::new(), 29);
+        graph.set_opset_import(String::new(), 29);
         let x = graph.create_value(DataType::Float32, static_shape([rows, 8]));
         let wide = graph.create_value(DataType::Float32, static_shape([4, 8]));
         let gate = graph.create_value(DataType::Float32, static_shape([1, 8]));
@@ -3779,7 +3779,7 @@ fn metal_v5_whole_graph_pairs_query_and_key_l2() -> anyhow::Result<()> {
 
     let device = metal_device()?;
     let mut graph = ir();
-    graph.opset_imports.insert(String::new(), 29);
+    graph.set_opset_import(String::new(), 29);
     let q = graph.create_value(DataType::Float32, static_shape([1, 1, 1, 128]));
     let k = graph.create_value(DataType::Float32, static_shape([1, 1, 1, 128]));
     let v = graph.create_value(DataType::Float32, static_shape([1, 1, 4]));
@@ -3906,7 +3906,7 @@ fn metal_v5_whole_graph_linear_attention_passes_state_between_nodes() -> anyhow:
     let device = metal_device()?;
     for (width, key_width) in [(3, 1), (4, 1), (4, 4), (36, 80), (36, 128), (36, 132)] {
         let mut graph = ir();
-        graph.opset_imports.insert(String::new(), 29);
+        graph.set_opset_import(String::new(), 29);
         let scalar = |graph: &mut onnx_runtime_ir::Graph| {
             graph.create_value(DataType::Float32, static_shape([1, 1, 1]))
         };
@@ -4541,7 +4541,7 @@ fn metal_v5_whole_graph_q8_short_and_multirow_projection() -> anyhow::Result<()>
             }
         }
         let mut graph = ir();
-        graph.opset_imports.insert(String::new(), 29);
+        graph.set_opset_import(String::new(), 29);
         let x = graph.create_value(DataType::Float32, static_shape([rows, depth]));
         let p = graph.create_value(DataType::Uint8, static_shape([packed.len()]));
         let w = graph.create_value(DataType::Float32, static_shape([columns, depth]));
@@ -4626,7 +4626,7 @@ fn metal_v5_whole_graph_q8_swiglu_and_scalar_gate() -> anyhow::Result<()> {
 
     // 1) Fused Q8 SwiGLU pair: Swish(Q8(x, gate)) * Q8(x, up)
     let mut g_swiglu = ir();
-    g_swiglu.opset_imports.insert(String::new(), 29);
+    g_swiglu.set_opset_import(String::new(), 29);
     let x = g_swiglu.create_value(DataType::Float32, static_shape([1, 1, depth]));
     let wg = g_swiglu.create_value(DataType::Uint8, static_shape([p_gate.len()]));
     let wu = g_swiglu.create_value(DataType::Uint8, static_shape([p_up.len()]));
@@ -4712,7 +4712,7 @@ fn metal_v5_whole_graph_q8_swiglu_and_scalar_gate() -> anyhow::Result<()> {
 
     // 2) Fused Q8 scalar gate epilogue: Q8(x, down) * scalar
     let mut g_gate = ir();
-    g_gate.opset_imports.insert(String::new(), 29);
+    g_gate.set_opset_import(String::new(), 29);
     let x2 = g_gate.create_value(DataType::Float32, static_shape([1, 1, depth]));
     let wd = g_gate.create_value(DataType::Uint8, static_shape([p_down.len()]));
     let sc = g_gate.create_value(DataType::Float32, static_shape([1, 1, 1]));
@@ -4815,7 +4815,7 @@ fn metal_v5_whole_graph_q8_split_gate_and_kv_pair() -> anyhow::Result<()> {
             vec![Some(act), Some(w)],
             vec![out],
         );
-        n.domain = RUNTIME_DOMAIN.into();
+        n.set_domain(RUNTIME_DOMAIN);
         n.version = Some(1);
         n.attributes.insert(
             "format".into(),
@@ -4832,8 +4832,8 @@ fn metal_v5_whole_graph_q8_split_gate_and_kv_pair() -> anyhow::Result<()> {
 
     // Combined graph exercising Q8SplitGate (Q+gate split + flat sigmoid) and Q8KvPair (K+V pair).
     let mut g = ir();
-    g.opset_imports.insert(String::new(), 29);
-    g.opset_imports.insert(RUNTIME_DOMAIN.into(), 1);
+    g.set_opset_import(String::new(), 29);
+    g.set_opset_import(RUNTIME_DOMAIN, 1);
     let x = g.create_value(DataType::Float32, static_shape([1, 1, depth]));
     let wq = g.create_value(DataType::Uint8, static_shape([p_q.len()]));
     let wk = g.create_value(DataType::Uint8, static_shape([p_k.len()]));
@@ -4987,9 +4987,8 @@ fn metal_v5_whole_graph_writeback_grouped_rms_and_q8_input_gate() -> anyhow::Res
 
     // 1) StreamWriteback fused with flat_grouped_rms (both raw and norm observable).
     let mut g_wb = ir();
-    g_wb.opset_imports.insert(String::new(), 29);
-    g_wb.opset_imports
-        .insert(crate::drift::DRIFT_DOMAIN.into(), 1);
+    g_wb.set_opset_import(String::new(), 29);
+    g_wb.set_opset_import(crate::drift::DRIFT_DOMAIN, 1);
     let orig = g_wb.create_value(DataType::Float32, static_shape([1, 1, flat]));
     let blk = g_wb.create_value(DataType::Float32, static_shape([1, 1, width]));
     let gates = g_wb.create_value(DataType::Float32, static_shape([1, 1, streams]));
@@ -5011,7 +5010,7 @@ fn metal_v5_whole_graph_writeback_grouped_rms_and_q8_input_gate() -> anyhow::Res
         vec![Some(orig), Some(blk), Some(gates)],
         vec![wb_out],
     );
-    wb_node.domain = crate::drift::DRIFT_DOMAIN.into();
+    wb_node.set_domain(crate::drift::DRIFT_DOMAIN);
     wb_node.version = Some(1);
     wb_node.attributes.insert("order".into(), Attribute::Int(1));
     g_wb.insert_node(wb_node);
@@ -5114,8 +5113,8 @@ fn metal_v5_whole_graph_writeback_grouped_rms_and_q8_input_gate() -> anyhow::Res
         }
     }
     let mut g_ig = ir();
-    g_ig.opset_imports.insert(String::new(), 29);
-    g_ig.opset_imports.insert(RUNTIME_DOMAIN.into(), 1);
+    g_ig.set_opset_import(String::new(), 29);
+    g_ig.set_opset_import(RUNTIME_DOMAIN, 1);
     let attn = g_ig.create_value(DataType::Float32, static_shape([1, heads, 1, head_w]));
     let gate_in = g_ig.create_value(DataType::Float32, static_shape([1, 1, depth]));
     let w_in = g_ig.create_value(DataType::Uint8, static_shape([packed.len()]));
@@ -5150,7 +5149,7 @@ fn metal_v5_whole_graph_writeback_grouped_rms_and_q8_input_gate() -> anyhow::Res
         vec![Some(mul_x), Some(w_in)],
         vec![proj_y],
     );
-    mm.domain = RUNTIME_DOMAIN.into();
+    mm.set_domain(RUNTIME_DOMAIN);
     mm.version = Some(1);
     mm.attributes.insert(
         "format".into(),
@@ -5228,8 +5227,8 @@ fn metal_v5_whole_graph_q8_half_pair_and_la_gated_rms() -> anyhow::Result<()> {
     let scale_val = 1.0f32 / (dk as f32).sqrt();
 
     let mut g = ir();
-    g.opset_imports.insert(String::new(), 29);
-    g.opset_imports.insert("com.microsoft".into(), 1);
+    g.set_opset_import(String::new(), 29);
+    g.set_opset_import("com.microsoft", 1);
     let q = g.create_value(DataType::Float32, static_shape([1, 1, qh * dk]));
     let k = g.create_value(DataType::Float32, static_shape([1, 1, kh * dk]));
     let v = g.create_value(DataType::Float32, static_shape([1, 1, sh * dv]));
@@ -5262,7 +5261,7 @@ fn metal_v5_whole_graph_q8_half_pair_and_la_gated_rms() -> anyhow::Result<()> {
         ],
         vec![la_out, present],
     );
-    la.domain = "com.microsoft".into();
+    la.set_domain("com.microsoft");
     la.version = Some(1);
     la.attributes
         .insert("q_num_heads".into(), Attribute::Int(qh as i64));
@@ -5425,8 +5424,8 @@ fn metal_v5_whole_graph_q8_half_pair_and_la_gated_rms() -> anyhow::Result<()> {
         .collect();
 
     let mut g2 = ir();
-    g2.opset_imports.insert(String::new(), 29);
-    g2.opset_imports.insert(RUNTIME_DOMAIN.into(), 1);
+    g2.set_opset_import(String::new(), 29);
+    g2.set_opset_import(RUNTIME_DOMAIN, 1);
     let x = g2.create_value(DataType::Float32, static_shape([1, 1, depth]));
     let wq = g2.create_value(DataType::Uint8, static_shape([p_q8.len()]));
     let wh = g2.create_value(DataType::BFloat16, static_shape([half_cols, depth]));
@@ -5441,7 +5440,7 @@ fn metal_v5_whole_graph_q8_half_pair_and_la_gated_rms() -> anyhow::Result<()> {
         vec![Some(x), Some(wq)],
         vec![oq],
     );
-    nq.domain = RUNTIME_DOMAIN.into();
+    nq.set_domain(RUNTIME_DOMAIN);
     nq.version = Some(1);
     nq.attributes.insert(
         "format".into(),
@@ -5540,7 +5539,7 @@ fn metal_v5_whole_graph_rms_rotary_and_scatter_pair() -> anyhow::Result<()> {
     let half = rotary / 2;
     let eps = 1e-5_f32;
     let mut g = ir();
-    g.opset_imports.insert(String::new(), 29);
+    g.set_opset_import(String::new(), 29);
     let x_flat = g.create_value(DataType::Float32, static_shape([1, 1, heads * width]));
     let scale = g.create_value(DataType::Float32, static_shape([1, width]));
     let cos = g.create_value(DataType::Float32, static_shape([1, 1, rotary]));
@@ -5729,7 +5728,7 @@ fn metal_v5_whole_graph_rms_rotary_and_scatter_pair() -> anyhow::Result<()> {
     let tokens = 4usize;
     let dim = 8usize;
     let mut gs = ir();
-    gs.opset_imports.insert(String::new(), 29);
+    gs.set_opset_import(String::new(), 29);
     let pk = gs.create_value(DataType::Float32, static_shape([1, heads, tokens, dim]));
     let pv = gs.create_value(DataType::Float32, static_shape([1, heads, tokens, dim]));
     let pos = gs.create_value(DataType::Int64, static_shape([1, 1, 1, 1]));
@@ -5908,8 +5907,8 @@ fn metal_v5_whole_graph_swiglu_router_and_rotary_pair() -> anyhow::Result<()> {
         .collect();
 
     let mut g = ir();
-    g.opset_imports.insert(String::new(), 29);
-    g.opset_imports.insert(RUNTIME_DOMAIN.into(), 1);
+    g.set_opset_import(String::new(), 29);
+    g.set_opset_import(RUNTIME_DOMAIN, 1);
     let x = g.create_value(DataType::Float32, static_shape([1, 1, depth]));
     let wg = g.create_value(DataType::Uint8, static_shape([p_gate.len()]));
     let wu = g.create_value(DataType::Uint8, static_shape([p_up.len()]));
@@ -5955,7 +5954,7 @@ fn metal_v5_whole_graph_swiglu_router_and_rotary_pair() -> anyhow::Result<()> {
             vec![Some(x), Some(w)],
             vec![out],
         );
-        n.domain = RUNTIME_DOMAIN.into();
+        n.set_domain(RUNTIME_DOMAIN);
         n.version = Some(1);
         n.attributes.insert(
             "format".into(),
@@ -6045,7 +6044,7 @@ fn metal_v5_whole_graph_swiglu_router_and_rotary_pair() -> anyhow::Result<()> {
     let half = rotary / 2;
     let eps = 1e-5_f32;
     let mut gr = ir();
-    gr.opset_imports.insert(String::new(), 29);
+    gr.set_opset_import(String::new(), 29);
     let xq = gr.create_value(DataType::Float32, static_shape([1, 1, hq, width]));
     let xk = gr.create_value(DataType::Float32, static_shape([1, 1, hk, width]));
     let sq = gr.create_value(DataType::Float32, static_shape([1, width]));
@@ -6285,8 +6284,8 @@ fn metal_v5_whole_graph_grouped_shared_down() -> anyhow::Result<()> {
     }
 
     let mut g = ir();
-    g.opset_imports.insert(String::new(), 29);
-    g.opset_imports.insert(RUNTIME_DOMAIN.into(), 1);
+    g.set_opset_import(String::new(), 29);
+    g.set_opset_import(RUNTIME_DOMAIN, 1);
     let orig = g.create_value(DataType::Float32, static_shape([1, 1, flat]));
     let wb_gates = g.create_value(DataType::Float32, static_shape([1, 1, streams]));
     let x_moe = g.create_value(DataType::Float32, static_shape([1, k]));
@@ -6340,7 +6339,7 @@ fn metal_v5_whole_graph_grouped_shared_down() -> anyhow::Result<()> {
         ],
         vec![moe_2d],
     );
-    pg.domain = RUNTIME_DOMAIN.into();
+    pg.set_domain(RUNTIME_DOMAIN);
     pg.version = Some(1);
     pg.attributes.insert(
         "format".into(),
@@ -6380,7 +6379,7 @@ fn metal_v5_whole_graph_grouped_shared_down() -> anyhow::Result<()> {
         vec![Some(x_sh), Some(w_sh)],
         vec![sh_mm],
     );
-    sh_proj.domain = RUNTIME_DOMAIN.into();
+    sh_proj.set_domain(RUNTIME_DOMAIN);
     sh_proj.version = Some(1);
     sh_proj.attributes.insert(
         "format".into(),
@@ -6398,14 +6397,14 @@ fn metal_v5_whole_graph_grouped_shared_down() -> anyhow::Result<()> {
         vec![sh_out],
     ));
 
-    g.opset_imports.insert(crate::drift::DRIFT_DOMAIN.into(), 1);
+    g.set_opset_import(crate::drift::DRIFT_DOMAIN, 1);
     let mut wb = Node::new(
         NodeId(4),
         crate::drift::stream_writeback::OP,
         vec![Some(orig), Some(moe_3d), Some(wb_gates), Some(sh_out)],
         vec![wb_out],
     );
-    wb.domain = crate::drift::DRIFT_DOMAIN.into();
+    wb.set_domain(crate::drift::DRIFT_DOMAIN);
     wb.version = Some(1);
     wb.attributes.insert("order".into(), Attribute::Int(1));
     g.insert_node(wb);
@@ -6591,7 +6590,7 @@ fn metal_v5_whole_graph_sliced_permuted_gated_rms() -> anyhow::Result<()> {
     let eps = 1e-5_f32;
 
     let mut graph = ir();
-    graph.opset_imports.insert(String::new(), 29);
+    graph.set_opset_import(String::new(), 29);
     let x = graph.create_value(DataType::Float32, static_shape([1, 1, heads, width]));
     let scale = graph.create_value(DataType::Float32, static_shape([width]));
     let packed = graph.create_value(DataType::Float32, static_shape([1, 1, full]));
@@ -6749,8 +6748,8 @@ fn metal_v5_whole_graph_conv_la_gated_rms() -> anyhow::Result<()> {
     let scale_val = 1.0_f32 / (dk as f32).sqrt();
 
     let mut g = ir();
-    g.opset_imports.insert(String::new(), 29);
-    g.opset_imports.insert("com.microsoft".into(), 1);
+    g.set_opset_import(String::new(), 29);
+    g.set_opset_import("com.microsoft", 1);
     let c_i64 = |g: &mut onnx_runtime_ir::Graph, vals: &[i64]| {
         let id = g.create_value(DataType::Int64, static_shape([vals.len()]));
         let bytes: Vec<u8> = vals.iter().flat_map(|v| v.to_le_bytes()).collect();
@@ -6935,7 +6934,7 @@ fn metal_v5_whole_graph_conv_la_gated_rms() -> anyhow::Result<()> {
         ],
         vec![la_out, la_present],
     );
-    la.domain = "com.microsoft".into();
+    la.set_domain("com.microsoft");
     la.version = Some(1);
     la.attributes
         .insert("q_num_heads".into(), Attribute::Int(qh as i64));
@@ -7135,8 +7134,8 @@ fn metal_v5_whole_graph_router_packed_grouped() -> anyhow::Result<()> {
 
     let build_graph = |export_weights: bool| -> onnx_runtime_ir::Graph {
         let mut g = ir();
-        g.opset_imports.insert(String::new(), 29);
-        g.opset_imports.insert(RUNTIME_DOMAIN.into(), 1);
+        g.set_opset_import(String::new(), 29);
+        g.set_opset_import(RUNTIME_DOMAIN, 1);
         let x = g.create_value(DataType::Float32, static_shape([1, hidden]));
         let scores = g.create_value(DataType::Float32, static_shape([1, experts]));
         let w_gate = g.create_value(DataType::Uint8, static_shape([gate_bytes]));
@@ -7216,7 +7215,7 @@ fn metal_v5_whole_graph_router_packed_grouped() -> anyhow::Result<()> {
             ],
             vec![out],
         );
-        pg.domain = RUNTIME_DOMAIN.into();
+        pg.set_domain(RUNTIME_DOMAIN);
         pg.version = Some(1);
         pg.attributes
             .insert("format".into(), Attribute::String("gguf:q4_k".into()));
@@ -7593,14 +7592,14 @@ fn metal_attention_reads_packed_f16_cache() -> anyhow::Result<()> {
 
     let device = metal_device()?;
     let mut graph = ir();
-    graph.opset_imports.insert(String::new(), 23);
+    graph.set_opset_import(String::new(), 23);
     let query = graph.create_value(DataType::Float32, static_shape([1, 1, 1, 8]));
     let key = graph.create_value(DataType::Float16, static_shape([1, 1, 2, 8]));
     let value = graph.create_value(DataType::Float16, static_shape([1, 1, 2, 8]));
     let widened = [key, value].map(|source| {
         let out = graph.create_value(DataType::Float32, static_shape([1, 1, 2, 8]));
         let mut cast = Node::new(
-            NodeId(graph.nodes.len() as u32),
+            NodeId(graph.nodes().len() as u32),
             "Cast",
             vec![Some(source)],
             vec![out],
@@ -7837,7 +7836,7 @@ fn metal_v5_packed_expert_mixture_preserves_token_routes() -> anyhow::Result<()>
     let coefficients = [0.25_f32, 0.75, 0.125, 0.875];
     let run = |tokens: usize, first: usize| -> anyhow::Result<Vec<f32>> {
         let mut graph = ir();
-        graph.opset_imports.insert(RUNTIME_DOMAIN.into(), 1);
+        graph.set_opset_import(RUNTIME_DOMAIN, 1);
         let x = graph.create_value(DataType::Float32, static_shape([tokens, 256]));
         let gate = graph.create_value(DataType::Uint8, static_shape([bank.len()]));
         let indices = graph.create_value(DataType::Int64, static_shape([tokens, 2]));
@@ -7856,7 +7855,7 @@ fn metal_v5_packed_expert_mixture_preserves_token_routes() -> anyhow::Result<()>
             ids.map(Some).to_vec(),
             vec![output],
         );
-        node.domain = RUNTIME_DOMAIN.into();
+        node.set_domain(RUNTIME_DOMAIN);
         node.version = Some(1);
         for name in ["format", "up_format", "down_format"] {
             let format = onnx_runtime_ir::dequantize_packed::Format::Q4K.name();
@@ -7947,7 +7946,7 @@ fn metal_v5_stream_tail_preserves_shared_projection() -> anyhow::Result<()> {
     let residual = shared(&device, &[1.0, 2.0, 3.0, 4.0, 0.5, -2.0, 1.0, -4.0])?;
     for dtype in [DataType::BFloat16, DataType::Float16, DataType::Uint8] {
         let mut graph = ir();
-        graph.opset_imports.insert(RUNTIME_DOMAIN.into(), 1);
+        graph.set_opset_import(RUNTIME_DOMAIN, 1);
         let activation = graph.create_value(DataType::Float32, static_shape([1, 256]));
         let q8 = dtype == DataType::Uint8;
         let weight_dims = if q8 { vec![8 * 8 * 34] } else { vec![8, 256] };
@@ -7979,7 +7978,7 @@ fn metal_v5_stream_tail_preserves_shared_projection() -> anyhow::Result<()> {
             vec![Some(activation), Some(weights)],
             vec![projected],
         );
-        node.domain = RUNTIME_DOMAIN.into();
+        node.set_domain(RUNTIME_DOMAIN);
         node.version = Some(1);
         node.attributes
             .insert("shape".into(), Attribute::Ints(vec![8, 256]));
@@ -8094,7 +8093,7 @@ fn metal_v5_whole_graph_gated_rms_matches_observable_intermediate() -> anyhow::R
 
     let device = metal_device()?;
     let mut graph = ir();
-    graph.opset_imports.insert(String::new(), 29);
+    graph.set_opset_import(String::new(), 29);
     let shape = static_shape([1, 1, 2, 128]);
     let x = graph.create_value(DataType::Float32, shape.clone());
     let scale = graph.create_value(DataType::Float32, static_shape([128]));
@@ -8197,7 +8196,7 @@ fn metal_v5_whole_graph_flat_rms_matches_observable_grouped_norm() -> anyhow::Re
 
     let device = metal_device()?;
     let mut graph = ir();
-    graph.opset_imports.insert(String::new(), 29);
+    graph.set_opset_import(String::new(), 29);
     let x = graph.create_value(DataType::Float32, static_shape([1, 256]));
     let scale = graph.create_value(DataType::Float32, static_shape([2, 128]));
     let groups = graph.create_value(DataType::Float32, static_shape([1, 2, 128]));
@@ -8265,7 +8264,7 @@ fn metal_v5_whole_graph_pairs_stream_projection_slices() -> anyhow::Result<()> {
 
     let device = metal_device()?;
     let mut graph = ir();
-    graph.opset_imports.insert(String::new(), 29);
+    graph.set_opset_import(String::new(), 29);
     let input = graph.create_value(DataType::Float32, static_shape([12]));
     graph.add_input(input);
     let mut constant = |dtype, dims: Vec<usize>, bytes| {
@@ -8314,7 +8313,7 @@ fn metal_v5_whole_graph_pairs_stream_projection_slices() -> anyhow::Result<()> {
     let replacements = pass.closed_replacements(&graph)?;
     assert_eq!(replacements.len(), 1);
     assert_eq!(
-        replacements[0].replacement.domain,
+        replacements[0].replacement.domain(),
         crate::drift::DRIFT_DOMAIN
     );
     assert_eq!(
@@ -8363,8 +8362,8 @@ fn metal_v5_whole_graph_flat_tail_state_reuse_and_reset() -> anyhow::Result<()> 
     let next = graph.create_value(DataType::Float32, static_shape([1, 1, 256]));
     let joined = graph.create_value(DataType::Float32, static_shape([1, 5, 256]));
     let present = graph.create_value(DataType::Float32, static_shape([1, 4, 256]));
-    graph.value_mut(past).name = Some("past_state.0.tail".into());
-    graph.value_mut(present).name = Some("present_state.0.tail".into());
+    graph.value_mut(past).set_name(Some("past_state.0.tail".into()));
+    graph.value_mut(present).set_name(Some("present_state.0.tail".into()));
     graph.add_input(past);
     graph.add_input(next);
     graph.add_output(present);
@@ -8420,7 +8419,7 @@ fn metal_v5_whole_graph_prologue_fusions() -> anyhow::Result<()> {
     let vocab = [97_i64, 101, 103, 107, 109, 113, 127, 131];
     let offsets = [0_i64, 97, 198, 301, 408, 517, 630, 757];
     let mut g_ng = ir();
-    g_ng.opset_imports.insert(String::new(), 29);
+    g_ng.set_opset_import(String::new(), 29);
     let past_toks = g_ng.create_value(DataType::Int64, static_shape([1, 2]));
     let tok_ids = g_ng.create_value(DataType::Int64, static_shape([1, 1]));
     g_ng.add_input(past_toks);
@@ -8652,7 +8651,7 @@ fn metal_v5_whole_graph_prologue_fusions() -> anyhow::Result<()> {
     let (streams, width, eps) = (4usize, 16usize, 1e-6_f32);
     let flat = streams * width;
     let mut gg = ir();
-    gg.opset_imports.insert(String::new(), 29);
+    gg.set_opset_import(String::new(), 29);
     let k_raw = gg.create_value(DataType::Float32, static_shape([1, 1, flat]));
     let q_norm = gg.create_value(DataType::Float32, static_shape([1, 1, flat]));
     let vals_in = gg.create_value(DataType::Float32, static_shape([1, 1, width]));
@@ -8938,7 +8937,7 @@ fn metal_v5_swish_followed_by_mul_compiles_and_matches() -> anyhow::Result<()> {
 
     let device = metal_device()?;
     let mut graph = ir();
-    graph.opset_imports.insert(String::new(), 24);
+    graph.set_opset_import(String::new(), 24);
     let shape = static_shape([1, 16, 64]);
     let x = graph.create_value(DataType::Float32, shape.clone());
     let y = graph.create_value(DataType::Float32, shape.clone());
@@ -8987,7 +8986,7 @@ fn metal_v5_split_k_flash_decode_matches_reference() -> anyhow::Result<()> {
     let device = metal_device()?;
     let (heads, kv_heads, keys, dim) = (4usize, 2usize, 512usize, 64usize);
     let mut graph = ir();
-    graph.opset_imports.insert(String::new(), 23);
+    graph.set_opset_import(String::new(), 23);
     let q = graph.create_value(DataType::Float32, static_shape([1, heads, 1, dim]));
     let k = graph.create_value(DataType::Float32, static_shape([1, kv_heads, keys, dim]));
     let v = graph.create_value(DataType::Float32, static_shape([1, kv_heads, keys, dim]));
@@ -9137,7 +9136,7 @@ fn metal_v5_q8_prefill_gemm_matches_reference() -> anyhow::Result<()> {
     // Exercise both tile_m=8 (rows=16) and simdgroup_float8x8 32x32 with tail rows (rows=100).
     for rows in [16usize, 100usize] {
         let mut graph = ir();
-        graph.opset_imports.insert(RUNTIME_DOMAIN.into(), 1);
+        graph.set_opset_import(RUNTIME_DOMAIN, 1);
         let x_id = graph.create_value(DataType::Float32, static_shape([1, rows, depth]));
         let w_id = graph.create_value(DataType::Uint8, static_shape([weights_bytes.len()]));
         let y_id = graph.create_value(DataType::Float32, static_shape([1, rows, cols]));
@@ -9145,7 +9144,7 @@ fn metal_v5_q8_prefill_gemm_matches_reference() -> anyhow::Result<()> {
         graph.add_input(w_id);
         graph.add_output(y_id);
         let mut node = Node::new(NodeId(0), OP, vec![Some(x_id), Some(w_id)], vec![y_id]);
-        node.domain = RUNTIME_DOMAIN.into();
+        node.set_domain(RUNTIME_DOMAIN);
         node.version = Some(1);
         node.attributes.insert(
             "shape".into(),
@@ -9223,7 +9222,7 @@ fn metal_v5_half_prefill_gemm_matches_reference() -> anyhow::Result<()> {
             bw.host_bytes()?.copy_from_slice(&weights_bytes);
 
             let mut graph = ir();
-            graph.opset_imports.insert(RUNTIME_DOMAIN.into(), 1);
+            graph.set_opset_import(RUNTIME_DOMAIN, 1);
             let x_id = graph.create_value(DataType::Float32, static_shape([1, rows, depth]));
             let w_id = graph.create_value(dtype, static_shape([cols, depth]));
             let y_id = graph.create_value(DataType::Float32, static_shape([1, rows, cols]));
@@ -9231,7 +9230,7 @@ fn metal_v5_half_prefill_gemm_matches_reference() -> anyhow::Result<()> {
             graph.add_input(w_id);
             graph.add_output(y_id);
             let mut node = Node::new(NodeId(0), HALF_OP, vec![Some(x_id), Some(w_id)], vec![y_id]);
-            node.domain = RUNTIME_DOMAIN.into();
+            node.set_domain(RUNTIME_DOMAIN);
             node.version = Some(1);
             node.attributes.insert(
                 "shape".into(),
@@ -9290,8 +9289,8 @@ fn metal_v5_linear_attention_prefill_tiled_matches_reference() -> anyhow::Result
     let scale = 1.0f32 / (dk as f32).sqrt();
 
     let mut graph = ir();
-    graph.opset_imports.insert(String::new(), 23);
-    graph.opset_imports.insert("com.microsoft".into(), 1);
+    graph.set_opset_import(String::new(), 23);
+    graph.set_opset_import("com.microsoft", 1);
     let q_id = graph.create_value(DataType::Float32, static_shape([1, seq, heads * dk]));
     let k_id = graph.create_value(DataType::Float32, static_shape([1, seq, heads * dk]));
     let v_id = graph.create_value(DataType::Float32, static_shape([1, seq, heads * dv]));
@@ -9318,7 +9317,7 @@ fn metal_v5_linear_attention_prefill_tiled_matches_reference() -> anyhow::Result
         ],
         vec![out_id, present_id],
     );
-    la.domain = "com.microsoft".into();
+    la.set_domain("com.microsoft");
     la.version = Some(1);
     la.attributes
         .insert("q_num_heads".into(), Attribute::Int(heads as i64));
@@ -9433,7 +9432,7 @@ fn metal_v5_topk_rolling_large_channels_matches_reference() -> anyhow::Result<()
         (65_536, 512, 65_536),
     ] {
         let mut graph = ir();
-        graph.opset_imports.insert(String::new(), 23);
+        graph.set_opset_import(String::new(), 23);
         let src_id = graph.create_value(DataType::Float32, static_shape([1, 1, channels]));
         let k_id = graph.create_value(DataType::Int64, static_shape([1]));
         graph.set_initializer(
@@ -9537,8 +9536,8 @@ fn metal_v5_q4k_grouped_prefill_matches_single_token_decode() -> anyhow::Result<
 
     let build_graph = |n_tok: usize| {
         let mut g = ir();
-        g.opset_imports.insert(String::new(), 29);
-        g.opset_imports.insert(RUNTIME_DOMAIN.into(), 1);
+        g.set_opset_import(String::new(), 29);
+        g.set_opset_import(RUNTIME_DOMAIN, 1);
         let x = g.create_value(DataType::Float32, static_shape([n_tok, k]));
         let w_gate = g.create_value(DataType::Uint8, static_shape([p_gate.len()]));
         let w_up = g.create_value(DataType::Uint8, static_shape([p_up.len()]));
@@ -9563,7 +9562,7 @@ fn metal_v5_q4k_grouped_prefill_matches_single_token_decode() -> anyhow::Result<
             ],
             vec![y],
         );
-        mlp.domain = RUNTIME_DOMAIN.into();
+        mlp.set_domain(RUNTIME_DOMAIN);
         mlp.version = Some(1);
         mlp.attributes.insert(
             "format".into(),
@@ -9772,7 +9771,7 @@ fn metal_v5_flash_prefill_attention_matches_reference() -> anyhow::Result<()> {
     let scale = 1.0f32 / (dim as f32).sqrt();
 
     let mut graph = ir();
-    graph.opset_imports.insert(String::new(), 23);
+    graph.set_opset_import(String::new(), 23);
     let q_id = graph.create_value(DataType::Float32, static_shape([1, heads, queries, dim]));
     let k_id = graph.create_value(DataType::Float32, static_shape([1, kv_heads, keys, dim]));
     let v_id = graph.create_value(DataType::Float32, static_shape([1, kv_heads, keys, dim]));
@@ -9902,7 +9901,7 @@ fn metal_v5_sample_logits_greedy_and_topk_topp_matches_cpu() -> anyhow::Result<(
     let vocab = 248_320usize; // Exact Qwen4-35B-A3B vocab size!
 
     let mut graph = ir();
-    graph.opset_imports.insert(RUNTIME_DOMAIN.into(), 1);
+    graph.set_opset_import(RUNTIME_DOMAIN, 1);
     let l_id = graph.create_value(DataType::Float32, static_shape([1, vocab]));
     let p_id = graph.create_value(DataType::Float32, static_shape([PARAMS_LEN]));
     let r_id = graph.create_value(DataType::Int32, static_shape([RESULT_LEN]));
@@ -9915,7 +9914,7 @@ fn metal_v5_sample_logits_greedy_and_topk_topp_matches_cpu() -> anyhow::Result<(
         vec![Some(l_id), Some(p_id)],
         vec![r_id],
     );
-    n.domain = RUNTIME_DOMAIN.into();
+    n.set_domain(RUNTIME_DOMAIN);
     n.version = Some(1);
     graph.insert_node(n);
 
@@ -10464,7 +10463,7 @@ fn metal_v5_causal_conv_token_major_prefill_matches_reference() -> anyhow::Resul
     let (seq, channels, taps, history) = (12usize, 32usize, 4usize, 3usize);
 
     let mut graph = ir();
-    graph.opset_imports.insert("com.microsoft".into(), 1);
+    graph.set_opset_import("com.microsoft", 1);
     let src_id = graph.create_value(DataType::Float32, static_shape([1, seq, channels]));
     let w_id = graph.create_value(DataType::Float32, static_shape([channels, 1, taps]));
     let past_id = graph.create_value(DataType::Float32, static_shape([1, channels, history]));
@@ -10489,7 +10488,7 @@ fn metal_v5_causal_conv_token_major_prefill_matches_reference() -> anyhow::Resul
         vec![Some(x_t), Some(w_id), None, Some(past_id)],
         vec![y_t, present_id],
     );
-    conv.domain = "com.microsoft".into();
+    conv.set_domain("com.microsoft");
     conv.version = Some(1);
     conv.attributes
         .insert("activation".into(), Attribute::String("silu".into()));
@@ -10571,12 +10570,12 @@ fn metal_v5_causal_conv_token_major_valid_tokens_matches_unpadded_state() -> any
     let (bucket, valid_len, channels, taps, history) = (16usize, 7usize, 32usize, 4usize, 3usize);
 
     let mut graph = ir();
-    graph.opset_imports.insert("com.microsoft".into(), 1);
+    graph.set_opset_import("com.microsoft", 1);
     let src_id = graph.create_value(DataType::Float32, static_shape([1, bucket, channels]));
     let w_id = graph.create_value(DataType::Float32, static_shape([channels, 1, taps]));
     let past_id = graph.create_value(DataType::Float32, static_shape([1, channels, history]));
     let vt_id = graph.create_value(DataType::Int64, static_shape([1]));
-    graph.value_mut(vt_id).name = Some("valid_tokens".into());
+    graph.value_mut(vt_id).set_name(Some("valid_tokens".into()));
     let offs_id = graph.create_value(DataType::Int64, static_shape([history]));
     graph.set_initializer(
         offs_id,
@@ -10618,7 +10617,7 @@ fn metal_v5_causal_conv_token_major_valid_tokens_matches_unpadded_state() -> any
         vec![Some(x_t), Some(w_id), None, Some(past_id)],
         vec![y_t, conv_pres_unused],
     );
-    conv.domain = "com.microsoft".into();
+    conv.set_domain("com.microsoft");
     conv.version = Some(1);
     conv.attributes
         .insert("activation".into(), Attribute::String("silu".into()));
@@ -10719,7 +10718,7 @@ fn metal_v5_flat_stream_rms_prefill_matches_reference() -> anyhow::Result<()> {
     let eps = 1e-6_f32;
 
     let mut graph = ir();
-    graph.opset_imports.insert("".into(), 23);
+    graph.set_opset_import("", 23);
     let x_id = graph.create_value(DataType::Float32, static_shape([1, tokens, total]));
     let scale_id = graph.create_value(DataType::Float32, static_shape([streams, width]));
     let exp_id = graph.create_value(DataType::Float32, static_shape([1, tokens, streams, width]));
@@ -10825,7 +10824,7 @@ fn metal_v5_attention_prefill_m4_packed_f16_matches_reference() -> anyhow::Resul
     let scale = 1.0f32 / (depth as f32).sqrt();
 
     let mut graph = ir();
-    graph.opset_imports.insert("".into(), 23);
+    graph.set_opset_import("", 23);
     let q_id = graph.create_value(DataType::Float32, static_shape([1, heads, queries, depth]));
     let k_f16 = graph.create_value(DataType::Float16, static_shape([1, kv_heads, keys, depth]));
     let v_f16 = graph.create_value(DataType::Float16, static_shape([1, kv_heads, keys, depth]));
@@ -11046,7 +11045,7 @@ fn metal_v5_fp8_e4m3fn_cast_and_attention_prefill_matches_reference() -> anyhow:
     }
     let n = inputs_f32.len();
     let mut cast_graph = ir();
-    cast_graph.opset_imports.insert("".into(), 23);
+    cast_graph.set_opset_import("", 23);
     let x_id = cast_graph.create_value(DataType::Float32, static_shape([1, n]));
     let f8_id = cast_graph.create_value(DataType::Float8E4M3FN, static_shape([1, n]));
     let y_id = cast_graph.create_value(DataType::Float32, static_shape([1, n]));
@@ -11121,7 +11120,7 @@ fn metal_v5_fp8_e4m3fn_cast_and_attention_prefill_matches_reference() -> anyhow:
     let (heads, kv_heads, queries, keys, depth) = (4usize, 2usize, 20usize, 64usize, 64usize);
     let scale = 1.0f32 / (depth as f32).sqrt();
     let mut graph = ir();
-    graph.opset_imports.insert("".into(), 23);
+    graph.set_opset_import("", 23);
     let q_id = graph.create_value(DataType::Float32, static_shape([1, heads, queries, depth]));
     let k_f8 = graph.create_value(
         DataType::Float8E4M3FN,
@@ -11322,7 +11321,7 @@ fn metal_v5_visibility_large_width_zero_sram_matches_reference() -> anyhow::Resu
     let count = 6usize;
 
     let mut graph = Graph::new();
-    graph.opset_imports.insert(String::new(), 23);
+    graph.set_opset_import(String::new(), 23);
     let indices = graph.create_value(DataType::Int64, static_shape([1, rows, count]));
     graph.add_input(indices);
 
@@ -11506,7 +11505,7 @@ fn metal_v5_scatter_in_place_host_alias_single_and_multi_row_matches_reference()
     let width = 64usize;
 
     let mut graph = Graph::new();
-    graph.opset_imports.insert(String::new(), 23);
+    graph.set_opset_import(String::new(), 23);
     let seq_sym = graph.intern_symbol("seq");
     let past_k = graph.create_named_value(
         "past_key",
@@ -11861,7 +11860,7 @@ fn metal_v5_sparse_indexed_attention_decode_and_prefill_matches_reference() -> a
 
     for queries in [1usize, 6usize] {
         let mut graph = Graph::new();
-        graph.opset_imports.insert(String::new(), 23);
+        graph.set_opset_import(String::new(), 23);
         let q_id = graph.create_value(DataType::Float32, static_shape([1, heads, queries, depth]));
         let k_f8 = graph.create_value(
             DataType::Float8E4M3FN,

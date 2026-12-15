@@ -482,7 +482,7 @@ fn parity(routing: Router, packed: bool, shared: bool) {
         assert_eq!(
             session
                 .graph()
-                .nodes
+                .nodes()
                 .iter()
                 .filter(|(_, n)| n.op_type == "PackedGroupedMatMul")
                 .count(),
@@ -491,7 +491,7 @@ fn parity(routing: Router, packed: bool, shared: bool) {
         assert!(
             !session
                 .graph()
-                .nodes
+                .nodes()
                 .iter()
                 .any(|(_, n)| n.op_type == "DequantizePacked")
         );

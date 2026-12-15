@@ -29,7 +29,7 @@ fn rejects_stale_region_backend() -> anyhow::Result<()> {
         Arc::new(CpuExecutionProvider::new()?),
     )?;
     let mut graph = Graph::new();
-    graph.opset_imports.insert(String::new(), 18);
+    graph.set_opset_import(String::new(), 18);
     let left = graph.create_named_value("left", DataType::Float32, static_shape([1, 1]));
     let right = graph.create_named_value("right", DataType::Float32, static_shape([1, 1]));
     let sum = graph.create_named_value("sum", DataType::Float32, static_shape([1, 1]));

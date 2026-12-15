@@ -171,7 +171,7 @@ pub const GEGLU_ERF: &str = "GeGLUErf";
 
 /// Lower a validated wire operation, inserting any intermediate standard nodes.
 pub fn lower(graph: &mut Graph, node: &Node) -> Result<Node, String> {
-    if graph.opset_imports.get(DOMAIN) != Some(&VERSION)
+    if graph.opset_imports().get(DOMAIN) != Some(&VERSION)
         || graph.effective_opset(node) != Some(VERSION)
     {
         return Err("import ai.ggml opset 1 and use its operator signatures".into());
@@ -297,7 +297,7 @@ fn reshape_packed_projection(graph: &mut Graph, mut projection: Node) -> Result<
                     crate::dequantize_packed::Format::Q4_0 | crate::dequantize_packed::Format::Q8_0
                 ) =>
             {
-                graph.opset_imports.entry(String::new()).or_insert(14);
+                graph.ensure_opset_import(String::new(), 14);
                 let (block_lanes, block_bytes) = metadata.format().block();
                 let packed_shape = int64_vector(
                     graph,
@@ -388,9 +388,7 @@ fn reshape_packed_projection(graph: &mut Graph, mut projection: Node) -> Result<
         .insert("allowzero".into(), Attribute::Int(1));
     result.name.clone_from(&projection.name);
     graph
-        .opset_imports
-        .entry(crate::RUNTIME_DOMAIN.into())
-        .or_insert(1);
+        .ensure_opset_import(crate::RUNTIME_DOMAIN, 1);
     graph.insert_node(projection);
     Ok(result)
 }
@@ -606,9 +604,7 @@ fn lower_mul_mat_id_ext(graph: &mut Graph, node: &Node) -> Result<Node, String> 
             .attributes
             .insert(quantized_grouped::SKIP_MINUS_ONE.into(), Attribute::Int(1));
         graph
-            .opset_imports
-            .entry(RUNTIME_DOMAIN.into())
-            .or_insert(1);
+            .ensure_opset_import(RUNTIME_DOMAIN, 1);
     }
     graph.insert_node(projection);
 

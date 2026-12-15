@@ -208,7 +208,7 @@ fn run_qmoe_snapshot(mapped: bool) {
     const H: usize = 16;
     const E: usize = 4;
     let mut graph = Graph::new();
-    graph.opset_imports.insert("com.microsoft".into(), 1);
+    graph.set_opset_import("com.microsoft", 1);
     let x = graph.create_named_value("x", DataType::Float32, static_shape([2, H]));
     let router = graph.create_named_value("router", DataType::Float32, static_shape([2, E]));
     graph.add_input(x);
@@ -266,7 +266,7 @@ fn run_qmoe_snapshot(mapped: bool) {
         ],
         vec![y],
     );
-    node.domain = "com.microsoft".into();
+    node.set_domain("com.microsoft");
     for (key, value) in [
         ("k", 2),
         ("expert_weight_bits", 4),

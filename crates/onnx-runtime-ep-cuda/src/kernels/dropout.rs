@@ -31,7 +31,7 @@ impl KernelFactory for DropoutFactory {
         Ok(Box::new(DropoutKernel {
             runtime: self.runtime.clone(),
             opset: self.opset,
-            reads_training_mode: node.inputs.get(2).is_some_and(Option::is_some),
+            reads_training_mode: node.inputs().get(2).is_some_and(Option::is_some),
         }))
     }
 }

@@ -70,7 +70,7 @@ fn op(g: &mut Graph, op_type: &str, name: &str, inputs: &[ValueId], out_dims: &[
 /// `Constant` nodes into inline weights).
 fn build_model_bytes() -> Vec<u8> {
     let mut g = Graph::new();
-    g.opset_imports.insert(String::new(), 17);
+    g.set_opset_import(String::new(), 17);
 
     let x = g.create_named_value("X", DataType::Float32, static_shape([2, 3]));
     g.add_input(x);
@@ -90,7 +90,7 @@ fn build_model_bytes() -> Vec<u8> {
 }
 
 fn count(g: &onnx_runtime_ir::Graph, op: &str) -> usize {
-    g.nodes.values().filter(|n| n.op_type == op).count()
+    g.nodes().values().filter(|n| n.op_type == op).count()
 }
 
 /// Gauss error function via Abramowitz & Stegun 7.1.26 — the same reference the
@@ -154,13 +154,13 @@ fn gelu_parity_and_fusion_fires() {
     assert_eq!(count(fg, "Div"), 0, "no standalone Div should survive");
     assert_eq!(count(fg, "Add"), 0, "no standalone Add should survive");
     assert_eq!(count(fg, "Mul"), 0, "no standalone Mul should survive");
-    let gelu_node = fg.nodes.values().find(|n| n.op_type == "Gelu").unwrap();
+    let gelu_node = fg.nodes().values().find(|n| n.op_type == "Gelu").unwrap();
     assert_eq!(
-        gelu_node.domain, "com.microsoft",
+        gelu_node.domain(), "com.microsoft",
         "Gelu must be emitted in the contrib domain"
     );
     assert_eq!(
-        gelu_node.inputs.len(),
+        gelu_node.inputs().len(),
         1,
         "exact Gelu takes the single input X"
     );

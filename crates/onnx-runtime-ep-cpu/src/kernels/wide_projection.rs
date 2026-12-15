@@ -806,7 +806,7 @@ mod tests {
             let (context, collector) = TraceContext::in_memory();
             let mut node = Node::new(NodeId(0), op, vec![], vec![]);
             if matches!(op, "FusedMatMulBias" | "FusedGemm") {
-                node.domain = "com.microsoft".into();
+                node.set_domain("com.microsoft");
             }
             let kernel = provider
                 .get_kernel(&node, &[vec![1, 2], vec![2, 1], vec![1]], 17)
@@ -869,7 +869,7 @@ mod tests {
         relu.execute(&[biased.view()], &mut [unfused.view_mut()])
             .unwrap();
         let mut node = Node::new(NodeId(3), "FusedGemm", vec![], vec![]);
-        node.domain = "com.microsoft".into();
+        node.set_domain("com.microsoft");
         let fused = provider
             .get_kernel(&node, &[vec![1, 1], vec![1, 4], vec![4]], 17)
             .unwrap();

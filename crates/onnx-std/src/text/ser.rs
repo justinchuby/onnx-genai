@@ -60,7 +60,7 @@ pub fn to_text_with(model: &Model, opts: &PrintOptions) -> String {
     // Model header block: ir_version + opset imports (sorted for determinism).
     out.push_str("<\n");
     let _ = writeln!(out, "{}ir_version: {},", opts.indent, meta.ir_version);
-    let mut imports: Vec<(&String, &u64)> = model.graph.opset_imports.iter().collect();
+    let mut imports: Vec<(&String, &u64)> = model.graph.opset_imports().iter().collect();
     imports.sort_by(|a, b| a.0.cmp(b.0));
     let imports_str = imports
         .iter()
@@ -123,7 +123,7 @@ fn print_graph(out: &mut String, graph: &Graph, name: &str, depth: usize, opts: 
     // malformed graph still dumps rather than panics).
     let order = graph
         .topological_order()
-        .unwrap_or_else(|_| graph.nodes.keys().collect());
+        .unwrap_or_else(|_| graph.nodes().keys().collect());
     for nid in order {
         print_node(out, graph, nid, depth + 1, opts);
     }
@@ -137,17 +137,17 @@ fn print_node(out: &mut String, graph: &Graph, nid: NodeId, depth: usize, opts: 
     let node = graph.node(nid);
 
     let outputs = node
-        .outputs
+        .outputs()
         .iter()
         .map(|slot| slot.map_or_else(String::new, |v| value_name(graph, v)))
         .collect::<Vec<_>>()
         .join(", ");
 
     // Op name, qualified with a non-default domain.
-    let op = if is_default_domain(&node.domain) {
+    let op = if is_default_domain(node.domain()) {
         node.op_type.clone()
     } else {
-        format!("{}.{}", node.domain, node.op_type)
+        format!("{}.{}", node.domain(), node.op_type)
     };
 
     // Scalar / list attributes rendered inline; subgraph attributes deferred to
@@ -170,7 +170,7 @@ fn print_node(out: &mut String, graph: &Graph, nid: NodeId, depth: usize, opts: 
     };
 
     let inputs = node
-        .inputs
+        .inputs()
         .iter()
         .map(|slot| match slot {
             Some(v) => value_name(graph, *v),
@@ -207,7 +207,7 @@ fn print_node(out: &mut String, graph: &Graph, nid: NodeId, depth: usize, opts: 
         match &node.attributes[attr_name] {
             Attribute::Graph(inline) => {
                 let sub = graph
-                    .subgraphs
+                    .subgraphs()
                     .get(&(nid, attr_name.clone().into()))
                     .unwrap_or(inline);
                 let _ = writeln!(out, "{pad}{} = graph", graph_attribute_name(attr_name));
@@ -216,7 +216,7 @@ fn print_node(out: &mut String, graph: &Graph, nid: NodeId, depth: usize, opts: 
             Attribute::Graphs(inline) => {
                 for (index, fallback) in inline.iter().enumerate() {
                     let sub = graph
-                        .subgraphs
+                        .subgraphs()
                         .get(&(
                             nid,
                             onnx_runtime_ir::GraphAttribute::element(attr_name.clone(), index),
@@ -411,7 +411,7 @@ mod tests {
 
     fn add_model() -> Model {
         let mut g = Graph::new();
-        g.opset_imports.insert(String::new(), 21);
+        g.set_opset_import(String::new(), 21);
         let x = g.create_named_value("X", DataType::Float32, static_shape([2, 3]));
         let y = g.create_named_value("Y", DataType::Float32, static_shape([2, 3]));
         let z = g.create_named_value("Z", DataType::Float32, static_shape([2, 3]));
@@ -439,7 +439,7 @@ mod tests {
     #[test]
     fn renders_inline_attribute() {
         let mut g = Graph::new();
-        g.opset_imports.insert(String::new(), 21);
+        g.set_opset_import(String::new(), 21);
         let x = g.create_named_value("X", DataType::Float32, static_shape([4]));
         let y = g.create_named_value("Y", DataType::Float32, static_shape([4]));
         g.add_input(x);
@@ -474,7 +474,7 @@ mod tests {
     #[test]
     fn initializers_are_references_not_data() {
         let mut g = Graph::new();
-        g.opset_imports.insert(String::new(), 21);
+        g.set_opset_import(String::new(), 21);
         let w = g.create_named_value("W", DataType::Float32, static_shape([2]));
         let init = TensorData::from_raw(DataType::Float32, vec![2], vec![0u8; 8]);
         g.set_initializer(w, WeightRef::Inline(init.into()));
@@ -505,7 +505,7 @@ mod tests {
         let second_case = unary_subgraph("case1_in", "case1_out", "Identity");
 
         let mut graph = Graph::new();
-        graph.opset_imports.insert(String::new(), 21);
+        graph.set_opset_import(String::new(), 21);
         let cond = graph.create_named_value("cond", DataType::Bool, static_shape([]));
         let out = graph.create_named_value("out", DataType::Float32, static_shape([2]));
         graph.add_input(cond);
@@ -520,14 +520,11 @@ mod tests {
         );
         let node_id = graph.insert_node(node);
         graph
-            .subgraphs
-            .insert((node_id, "then_branch".into()), then_branch);
+            .set_subgraph(node_id, "then_branch", then_branch);
         graph
-            .subgraphs
-            .insert((node_id, "branches[0]".into()), first_case);
+            .set_subgraph(node_id, "branches[0]", first_case);
         graph
-            .subgraphs
-            .insert((node_id, "branches[1]".into()), second_case);
+            .set_subgraph(node_id, "branches[1]", second_case);
         graph.add_output(out);
 
         let text = to_text(&Model::new(graph));

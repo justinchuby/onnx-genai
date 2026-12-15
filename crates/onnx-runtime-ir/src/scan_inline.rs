@@ -69,7 +69,7 @@ pub fn inline_single_trip_scan_bodies(graph: &Graph) -> Graph {
     // grow during inlining, and each body lives in its own ValueId namespace, so
     // the bodies are independent and can be lowered one at a time.
     let scan_nodes: Vec<NodeId> = out
-        .nodes
+        .nodes()
         .iter()
         .filter(|(_, node)| is_default_domain_scan(node))
         .map(|(nid, _)| nid)
@@ -111,7 +111,7 @@ struct ScanInlinePlan {
 impl ScanInlinePlan {
     fn extract(graph: &Graph, scan_id: NodeId) -> Option<Self> {
         let node = graph.try_node(scan_id)?;
-        let body = graph.subgraphs.get(&(scan_id, "body".into()))?.clone();
+        let body = graph.subgraphs().get(&(scan_id, "body".into()))?.clone();
 
         let num_scan_inputs = usize::try_from(node.attr("num_scan_inputs")?.as_int()?).ok()?;
         if num_scan_inputs == 0 || node.inputs.len() < num_scan_inputs {
@@ -211,7 +211,7 @@ impl ScanInlinePlan {
         }
 
         // 3. Lexical captures resolve by name to values already in parent scope.
-        for (vid, value) in self.body.values.iter() {
+        for (vid, value) in self.body.values().iter() {
             let is_capture = value.producer.is_none()
                 && !formal_set.contains(&vid)
                 && !self.body.initializers().contains_key(&vid);
@@ -228,7 +228,7 @@ impl ScanInlinePlan {
             let value = self.body.value(vid);
             let promoted = out.create_value(value.dtype(), value.shape().to_vec());
             if let Some(name) = &value.name {
-                out.value_mut(promoted).name = Some(name.clone());
+                out.value_mut(promoted).set_name(Some(name.clone()));
             }
             out.set_initializer(promoted, weight.clone());
             remap.insert(vid, promoted);
@@ -256,7 +256,7 @@ impl ScanInlinePlan {
 
         // 6. Every remaining body-produced value gets a fresh, anonymous parent
         //    value. This is where interior SSA and scan outputs get their ids.
-        for (vid, value) in self.body.values.iter() {
+        for (vid, value) in self.body.values().iter() {
             if remap.contains_key(&vid) || value.producer.is_none() {
                 continue;
             }
@@ -316,7 +316,7 @@ impl ScanInlinePlan {
         // 10. Delete the Scan node and drop its subgraph entries so a recycled
         //     NodeId can never re-inherit the stale body.
         out.remove_node(self.scan_id);
-        out.subgraphs.retain(|(owner, _), _| *owner != self.scan_id);
+        out.retain_subgraphs(|(owner, _), _| *owner != self.scan_id);
     }
 
     /// Emit `Squeeze(parent_scan_in, axes=[axis])` and return its output value.
@@ -353,10 +353,10 @@ fn squeeze_like(op: &str, input: ValueId, output: ValueId, axis: usize) -> Node 
 /// Whether a subgraph body itself contains control-flow subgraphs (which PR-1
 /// intentionally does not descend into).
 fn body_has_nested_control_flow(body: &Graph) -> bool {
-    if !body.subgraphs.is_empty() {
+    if !body.subgraphs().is_empty() {
         return true;
     }
-    body.nodes.iter().any(|(_, node)| {
+    body.nodes().iter().any(|(_, node)| {
         node.attributes
             .values()
             .any(|attr| matches!(attr, Attribute::Graph(_) | Attribute::Graphs(_)))
@@ -367,7 +367,7 @@ fn body_has_nested_control_flow(body: &Graph) -> bool {
 /// neither formals nor local initializers (mirrors `ChildExecutor::new`).
 fn body_capture_names(body: &Graph) -> Vec<String> {
     let formal_set: HashSet<ValueId> = body.inputs().iter().copied().collect();
-    body.values
+    body.values()
         .iter()
         .filter_map(|(vid, value)| {
             (value.producer.is_none()
@@ -382,7 +382,7 @@ fn body_capture_names(body: &Graph) -> Vec<String> {
 /// Map each parent value name to its [`ValueId`] for capture resolution.
 fn parent_name_index(graph: &Graph) -> HashMap<String, ValueId> {
     let mut index = HashMap::new();
-    for (vid, value) in graph.values.iter() {
+    for (vid, value) in graph.values().iter() {
         if let Some(name) = &value.name {
             index.entry(name.clone()).or_insert(vid);
         }

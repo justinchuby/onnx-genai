@@ -156,7 +156,7 @@ fn run(
     attrs: &[(&str, Attribute)],
 ) -> Vec<Vec<u8>> {
     let mut graph = Graph::new();
-    graph.opset_imports.insert(String::new(), opset);
+    graph.set_opset_import(String::new(), opset);
     let input_values = inputs
         .iter()
         .enumerate()
@@ -703,7 +703,7 @@ fn build_split_kernel(
 ) -> Box<dyn Kernel> {
     let opset = 13;
     let mut graph = Graph::new();
-    graph.opset_imports.insert(String::new(), opset);
+    graph.set_opset_import(String::new(), opset);
     let data = graph.create_named_value(
         "data",
         DataType::Float32,
@@ -1261,7 +1261,7 @@ fn build_movement_kernel(
     attrs: &[(&str, Attribute)],
 ) -> Box<dyn Kernel> {
     let mut graph = Graph::new();
-    graph.opset_imports.insert(String::new(), 13);
+    graph.set_opset_import(String::new(), 13);
     let inputs = input_shapes
         .iter()
         .enumerate()

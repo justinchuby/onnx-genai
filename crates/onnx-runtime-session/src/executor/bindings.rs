@@ -51,13 +51,13 @@ pub(super) fn workspace_planning_for_node(
     if graph_kernel {
         return WorkspacePlanning::Metadata;
     }
-    if is_control_flow_op(&node.op_type, &node.domain)
-        || is_container_op(&node.op_type, &node.domain)
+    if is_control_flow_op(&node.op_type, node.domain())
+        || is_container_op(&node.op_type, node.domain())
     {
         return WorkspacePlanning::None;
     }
     let shapes = node
-        .inputs
+        .inputs()
         .iter()
         .map(|input| {
             input
@@ -66,7 +66,7 @@ pub(super) fn workspace_planning_for_node(
         })
         .collect::<Vec<_>>();
     let dtypes = node
-        .inputs
+        .inputs()
         .iter()
         .map(|input| {
             input
@@ -75,7 +75,7 @@ pub(super) fn workspace_planning_for_node(
         })
         .collect::<Vec<_>>();
     let layouts = node
-        .inputs
+        .inputs()
         .iter()
         .map(|input| {
             input
@@ -126,13 +126,13 @@ pub(super) fn collect_workspace_inventory(
             .iter()
             .map(|(id, attribute)| format!("node#{}/{attribute}/", id.0))
             .collect::<String>();
-        for (id, node) in graph.nodes.iter() {
+        for (id, node) in graph.nodes().iter() {
             if workspace_planning_for_node(ep, graph, node, claims.contains(id), root)
                 == onnx_runtime_ep_api::WorkspacePlanning::Metadata
             {
                 out.push(format!(
                     "{prefix}node#{} '{}::{}'",
-                    id.0, node.domain, node.op_type
+                    id.0, node.domain(), node.op_type
                 ));
                 witness.get_or_insert_with(|| WorkspaceSite {
                     scope: scope.clone(),
@@ -140,7 +140,7 @@ pub(super) fn collect_workspace_inventory(
                 });
             }
         }
-        let mut children = graph.subgraphs.iter().collect::<Vec<_>>();
+        let mut children = graph.subgraphs().iter().collect::<Vec<_>>();
         children.sort_unstable_by(|a, b| a.0.cmp(b.0));
         for ((id, attribute), child) in children {
             if !claims.contains(*id) {
@@ -159,11 +159,11 @@ pub(super) fn collect_workspace_inventory(
         .filter(|node| node.workspace_planning == onnx_runtime_ep_api::WorkspacePlanning::Metadata)
         .map(|node| {
             let op = graph.node(node.node_id);
-            format!("node#{} '{}::{}'", node.node_id.0, op.domain, op.op_type)
+            format!("node#{} '{}::{}'", node.node_id.0, op.domain(), op.op_type)
         })
         .collect::<Vec<_>>();
     let mut child_boundaries = Vec::new();
-    let mut children = graph.subgraphs.iter().collect::<Vec<_>>();
+    let mut children = graph.subgraphs().iter().collect::<Vec<_>>();
     children.sort_unstable_by(|a, b| a.0.cmp(b.0));
     for ((owner, attribute), child) in children {
         if !plan
@@ -309,7 +309,7 @@ impl Executor {
         }
         let producer = self.graph.value(value).producer()?;
         let node = self.graph.node(producer);
-        if !node.domain.is_empty() || node.op_type != "Constant" {
+        if !node.domain().is_empty() || node.op_type != "Constant" {
             return None;
         }
         if let Some(values) = node.attr("value_ints").and_then(Attribute::as_ints) {
@@ -366,9 +366,9 @@ impl Executor {
         }
         let producer = self.graph.value(value).producer()?;
         let node = self.graph.node(producer);
-        match (node.domain.as_str(), node.op_type.as_str()) {
+        match (node.domain(), node.op_type.as_str()) {
             ("", "Shape") => {
-                let input = node.inputs.first().copied().flatten()?;
+                let input = node.inputs().first().copied().flatten()?;
                 let shape = self.exact_runtime_value_shape(input, symbols, depth + 1)?;
                 let rank = i64::try_from(shape.len()).ok()?;
                 let start = node.attr("start").and_then(Attribute::as_int).unwrap_or(0);
@@ -385,8 +385,8 @@ impl Executor {
                     .collect()
             }
             ("", "Sub") => {
-                let lhs = node.inputs.first().copied().flatten()?;
-                let rhs = node.inputs.get(1).copied().flatten()?;
+                let lhs = node.inputs().first().copied().flatten()?;
+                let rhs = node.inputs().get(1).copied().flatten()?;
                 let lhs = self.exact_runtime_i64_vector(lhs, symbols, depth + 1)?;
                 let rhs = self.exact_runtime_i64_vector(rhs, symbols, depth + 1)?;
                 let len = lhs.len().max(rhs.len());
@@ -452,18 +452,18 @@ impl Executor {
         }
         let producer = self.graph.value(value).producer()?;
         let node = self.graph.node(producer);
-        match (node.domain.as_str(), node.op_type.as_str()) {
+        match (node.domain(), node.op_type.as_str()) {
             ("", "Cast" | "CastLike" | "Identity" | "CumSum") => {
-                let input = node.inputs.first().copied().flatten()?;
+                let input = node.inputs().first().copied().flatten()?;
                 self.exact_runtime_value_shape(input, symbols, depth + 1)
             }
             ("", "Unsqueeze") => {
-                let input = node.inputs.first().copied().flatten()?;
+                let input = node.inputs().first().copied().flatten()?;
                 let mut shape = self.exact_runtime_value_shape(input, symbols, depth + 1)?;
                 let axes = if let Some(axes) = node.attr("axes").and_then(Attribute::as_ints) {
                     axes.to_vec()
                 } else {
-                    let axes = node.inputs.get(1).copied().flatten()?;
+                    let axes = node.inputs().get(1).copied().flatten()?;
                     self.constant_i64_values(axes)?
                 };
                 let output_rank = shape.len().checked_add(axes.len())?;
@@ -482,17 +482,17 @@ impl Executor {
                 Some(shape)
             }
             ("", "Slice") => {
-                let data = node.inputs.first().copied().flatten()?;
-                let starts = node.inputs.get(1).copied().flatten()?;
-                let ends = node.inputs.get(2).copied().flatten()?;
+                let data = node.inputs().first().copied().flatten()?;
+                let starts = node.inputs().get(1).copied().flatten()?;
+                let ends = node.inputs().get(2).copied().flatten()?;
                 let shape = self.exact_runtime_value_shape(data, symbols, depth + 1)?;
                 let starts = self.exact_runtime_i64_vector(starts, symbols, depth + 1)?;
                 let ends = self.exact_runtime_i64_vector(ends, symbols, depth + 1)?;
-                let axes = match node.inputs.get(3).copied().flatten() {
+                let axes = match node.inputs().get(3).copied().flatten() {
                     Some(axes) => self.constant_i64_values(axes)?,
                     None => (0..i64::try_from(starts.len()).ok()?).collect(),
                 };
-                let steps = match node.inputs.get(4).copied().flatten() {
+                let steps = match node.inputs().get(4).copied().flatten() {
                     Some(steps) => self.constant_i64_values(steps)?,
                     None => vec![1; axes.len()],
                 };
@@ -524,16 +524,16 @@ impl Executor {
                 Some(output)
             }
             ("", "And" | "GreaterOrEqual") => {
-                let lhs = node.inputs.first().copied().flatten()?;
-                let rhs = node.inputs.get(1).copied().flatten()?;
+                let lhs = node.inputs().first().copied().flatten()?;
+                let rhs = node.inputs().get(1).copied().flatten()?;
                 let lhs = self.exact_runtime_value_shape(lhs, symbols, depth + 1)?;
                 let rhs = self.exact_runtime_value_shape(rhs, symbols, depth + 1)?;
                 Self::broadcast_shapes(&lhs, &rhs)
             }
             ("", "Where") => {
-                let condition = node.inputs.first().copied().flatten()?;
-                let x = node.inputs.get(1).copied().flatten()?;
-                let y = node.inputs.get(2).copied().flatten()?;
+                let condition = node.inputs().first().copied().flatten()?;
+                let x = node.inputs().get(1).copied().flatten()?;
+                let y = node.inputs().get(2).copied().flatten()?;
                 let condition = self.exact_runtime_value_shape(condition, symbols, depth + 1)?;
                 let x = self.exact_runtime_value_shape(x, symbols, depth + 1)?;
                 let y = self.exact_runtime_value_shape(y, symbols, depth + 1)?;
@@ -541,8 +541,8 @@ impl Executor {
                 Self::broadcast_shapes(&condition, &xy)
             }
             ("", "Reshape") => {
-                let data = node.inputs.first().copied().flatten()?;
-                let target = node.inputs.get(1).copied().flatten()?;
+                let data = node.inputs().first().copied().flatten()?;
+                let target = node.inputs().get(1).copied().flatten()?;
                 let data_shape = self.exact_runtime_value_shape(data, symbols, depth + 1)?;
                 let target = self.constant_i64_values(target)?;
                 let data_elements = data_shape
@@ -667,13 +667,13 @@ impl Executor {
         if policy == WorkspaceCollectionPolicy::ExecutionExact {
             return Ok(PlannedInputShape::Deferred(format!(
                 "node #{} ('{}::{}') input {index} value#{} has no exact runtime shape; defer workspace planning until its live metadata is available",
-                node_id.0, node.domain, node.op_type, value.0
+                node_id.0, node.domain(), node.op_type, value.0
             )));
         }
         let Some(shape) = self.value_shapes.get(&value).and_then(Option::as_ref) else {
             return Ok(PlannedInputShape::Deferred(format!(
                 "node #{} ('{}::{}') input {index} has unknown rank/shape; resolve runtime bindings before admission",
-                node_id.0, node.domain, node.op_type
+                node_id.0, node.domain(), node.op_type
             )));
         };
         let mut dims = Vec::with_capacity(shape.len());
@@ -705,7 +705,7 @@ impl Executor {
                              axis bounded by max_seq_len/KV capacity nor an axis with a configured \
                              maximum — its extent is genuinely unknown, so reserving against a \
                              guess would under-reserve",
-                            node_id.0, node.domain, node.op_type
+                            node_id.0, node.domain(), node.op_type
                         )));
                     }
                 }
@@ -1066,7 +1066,7 @@ impl Executor {
         } else {
             let child_graphs = self
                 .graph
-                .subgraphs
+                .subgraphs()
                 .iter()
                 .filter(|((owner, _), _)| {
                     !self
@@ -1130,7 +1130,7 @@ impl Executor {
                     eprintln!(
                         "[onnx-genai-workspace] node {} ('{}::{}') input {index} \
                          over-reserved against bounded axis: dims={dims:?} bounds={applied:?}",
-                        node_id.0, node.domain, node.op_type
+                        node_id.0, node.domain(), node.op_type
                     );
                 }
             }
@@ -1259,10 +1259,10 @@ impl Executor {
             onnx_runtime_ep_api::WorkspacePreparation::Deferred => {
                 pending.push(PendingWorkspaceSite::node(
                     &[],
-                    node.id,
+                    node.id(),
                     format!(
                         "('{}::{}') requires live tensor bindings or runtime values",
-                        node.domain, node.op_type
+                        node.domain(), node.op_type
                     ),
                 ));
                 return Ok(WorkspaceSitePreparation::Deferred(pending));
@@ -1411,7 +1411,7 @@ impl Executor {
     ) -> Result<()> {
         let claims = onnx_runtime_ep_api::GraphKernelClaims::query(self.ep.as_ref(), graph)?;
         let captures = graph.captured_inputs_by_node();
-        for (node_id, node) in graph.nodes.iter() {
+        for (node_id, node) in graph.nodes().iter() {
             let graph_kernel = claims.contains(node_id);
             if workspace_planning_for_node(self.ep.as_ref(), graph, node, graph_kernel, &self.graph)
                 == onnx_runtime_ep_api::WorkspacePlanning::None
@@ -1429,7 +1429,7 @@ impl Executor {
             let inputs = if graph_kernel {
                 node.inputs_with_captures(captures.get(&node_id).into_iter().flatten().copied())
             } else {
-                node.inputs.clone()
+                node.inputs().to_vec()
             };
             let input_shapes = inputs
                 .iter()
@@ -1442,7 +1442,7 @@ impl Executor {
                 })
                 .collect::<Option<Vec<_>>>();
             let Some(input_shapes) = input_shapes else {
-                site_results.push(WorkspaceSitePreparation::Deferred(vec![PendingWorkspaceSite::node(scope,node_id,format!("('{}::{}') has runtime-dependent formal/captured shapes; resolve actual child bindings before admission", node.domain, node.op_type))]));
+                site_results.push(WorkspaceSitePreparation::Deferred(vec![PendingWorkspaceSite::node(scope,node_id,format!("('{}::{}') has runtime-dependent formal/captured shapes; resolve actual child bindings before admission", node.domain(), node.op_type))]));
                 continue;
             };
             let mut kernel = if graph_kernel {
@@ -1507,10 +1507,10 @@ impl Executor {
                     site_results.push(WorkspaceSitePreparation::Deferred(vec![
                         PendingWorkspaceSite::node(
                             scope,
-                            node.id,
+                            node.id(),
                             format!(
                                 "('{}::{}') requires live tensor bindings or runtime values",
-                                node.domain, node.op_type
+                                node.domain(), node.op_type
                             ),
                         ),
                     ]));
@@ -1522,7 +1522,7 @@ impl Executor {
                 evidence: WorkspaceBoundEvidence::Temporary,
             });
         }
-        for ((node_id, attribute), child) in &graph.subgraphs {
+        for ((node_id, attribute), child) in graph.subgraphs() {
             if claims.contains(*node_id) {
                 continue;
             }
@@ -2559,9 +2559,9 @@ mod planned_workspace_node_tests {
             ("", "If", WorkspacePlanning::None),
         ] {
             let mut graph = Graph::new();
-            graph.opset_imports.insert(domain.into(), 24);
+            graph.set_opset_import(domain, 24);
             let mut node = Node::new(NodeId(0), op_type, Vec::new(), Vec::new());
-            node.domain = domain.into();
+            node.set_domain(domain);
             if op_type == "Add" {
                 let a = graph.create_named_value(
                     "a",
@@ -2573,7 +2573,7 @@ mod planned_workspace_node_tests {
                     DataType::Float32,
                     onnx_runtime_ir::static_shape([2, 2]),
                 );
-                node.inputs = vec![Some(a), Some(b)];
+                node.set_inputs(vec![Some(a), Some(b)]);
             }
             // Test registry declarations directly: capability may additionally
             // reject deliberately absent operand shapes/attributes.
@@ -2614,7 +2614,7 @@ fn workspace_output_metadata(
     symbols: &impl WorkspaceSymbolBindings,
     external: Option<&ExternalBindings<'_>>,
 ) -> SmallVec<[OutputMetadata<'static>; 8]> {
-    node.outputs
+    node.outputs()
         .iter()
         .enumerate()
         .map(|(index, slot)| {
@@ -2666,7 +2666,7 @@ mod output_workspace_metadata_tests {
         let unknown = graph.create_value(DataType::Float32, static_shape([]));
         graph.mark_value_shape_unknown(unknown);
         let mut node = Node::new(NodeId(0), "Probe", vec![], vec![scalar, unknown]);
-        node.outputs = vec![Some(scalar), None, Some(unknown)];
+        node.set_outputs(vec![Some(scalar), None, Some(unknown)]);
         let mut external = ExternalBindings::default();
         let facts = workspace_output_metadata(&graph, &node, &HashMap::new(), Some(&external));
         assert_eq!(
@@ -2771,7 +2771,7 @@ mod workspace_symbol_dependency_tests {
 
     fn executor() -> Executor {
         let mut graph = Graph::new();
-        graph.opset_imports.insert(String::new(), 17);
+        graph.set_opset_import(String::new(), 17);
         let input = graph.create_named_value("input", DataType::Float32, static_shape([1]));
         let output = graph.create_named_value("output", DataType::Float32, static_shape([1]));
         graph.add_input(input);
@@ -2895,7 +2895,7 @@ mod workspace_symbol_dependency_tests {
                 },
             );
             assert!(
-                matches!(exec.resolve_workspace_input_shape(input, &symbols, node.id, &node, 0, WorkspaceCollectionPolicy::ReservationBounds).unwrap(), PlannedInputShape::Bounded { dims, .. } if dims == [capacity])
+                matches!(exec.resolve_workspace_input_shape(input, &symbols, node.id(), &node, 0, WorkspaceCollectionPolicy::ReservationBounds).unwrap(), PlannedInputShape::Bounded { dims, .. } if dims == [capacity])
             );
             assert_eq!(
                 reads.borrow().bindings(),
@@ -2916,7 +2916,7 @@ mod workspace_symbol_dependency_tests {
             exec.resolve_workspace_input_shape(
                 input,
                 &symbols,
-                node.id,
+                node.id(),
                 &node,
                 0,
                 WorkspaceCollectionPolicy::ReservationBounds

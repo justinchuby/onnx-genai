@@ -191,7 +191,7 @@ fn add_epctx_node(
         static_shape([2usize, 8]),
     );
     let mut node = Node::new(NodeId(0), "EPContext", vec![Some(input)], vec![out]);
-    node.domain = "com.microsoft".to_string();
+    node.set_domain("com.microsoft");
     for (k, v) in attrs {
         node.attributes.insert(k.to_string(), v);
     }
@@ -203,7 +203,7 @@ fn add_epctx_node(
 /// A fresh graph with a single `X` input `[2,4]`.
 fn graph_with_input() -> (Graph, ValueId) {
     let mut g = Graph::new();
-    g.opset_imports.insert("com.microsoft".to_string(), 1);
+    g.set_opset_import("com.microsoft", 1);
     let x = g.create_named_value("X", DataType::Float32, static_shape([2usize, 4]));
     g.add_input(x);
     (g, x)
@@ -466,7 +466,7 @@ fn session_build_rejects_unclaimed_ep_context_node() {
 /// the ids of the two nodes that form the partition the writer will replace.
 fn build_partition_graph() -> (Graph, Vec<NodeId>) {
     let mut g = Graph::new();
-    g.opset_imports.insert(String::new(), 17);
+    g.set_opset_import(String::new(), 17);
     let x = g.create_named_value("X", DataType::Float32, static_shape([2usize, 4]));
     g.add_input(x);
     let h = g.create_named_value("H", DataType::Float32, static_shape([2usize, 4]));
@@ -480,7 +480,7 @@ fn build_partition_graph() -> (Graph, Vec<NodeId>) {
 /// Names of a node's input value slots (skipped optionals become empty strings).
 fn input_names(g: &Graph, id: NodeId) -> Vec<String> {
     g.node(id)
-        .inputs
+        .inputs()
         .iter()
         .map(|slot| match slot {
             Some(v) => g.value(*v).name.clone().unwrap_or_default(),
@@ -492,7 +492,7 @@ fn input_names(g: &Graph, id: NodeId) -> Vec<String> {
 /// Names of a node's output values.
 fn output_names(g: &Graph, id: NodeId) -> Vec<String> {
     g.node(id)
-        .outputs
+        .outputs()
         .iter()
         .map(|slot| slot.map_or_else(String::new, |v| g.value(v).name.clone().unwrap_or_default()))
         .collect()
@@ -561,7 +561,7 @@ fn dump_embed_round_trip_is_byte_exact() {
     );
     // No ordinary Relu survives — the subgraph was fully replaced.
     assert!(
-        g2.nodes.values().all(|n| n.op_type == "EPContext"),
+        g2.nodes().values().all(|n| n.op_type == "EPContext"),
         "only the EPContext node remains"
     );
 
@@ -734,7 +734,7 @@ fn builder_options_drive_export_byte_exact() {
     // (the compiler-integration seam). Here: both Relus.
     let covered: Vec<NodeId> = session
         .graph()
-        .nodes
+        .nodes()
         .iter()
         .filter(|(_, n)| n.op_type == "Relu")
         .map(|(id, _)| id)
@@ -798,7 +798,7 @@ fn builder_disabled_export_writes_nothing() {
 
     let covered: Vec<NodeId> = session
         .graph()
-        .nodes
+        .nodes()
         .iter()
         .filter(|(_, n)| n.op_type == "Relu")
         .map(|(id, _)| id)

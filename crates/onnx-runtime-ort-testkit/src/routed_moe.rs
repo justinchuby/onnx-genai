@@ -189,7 +189,7 @@ pub fn fixture(t: usize) -> Fixture {
 }
 pub fn fixture_banks(t: usize, h: usize, i: usize, formats: [Option<Format>; 2]) -> Fixture {
     let mut g = Graph::new();
-    g.opset_imports.insert(String::new(), 29);
+    g.set_opset_import(String::new(), 29);
     let x = input(&mut g, "x", D::Float32, &[1, t, h]);
     let router = input(&mut g, "router", D::Float32, &[t, 3]);
     let w1 = encoded_bank(&mut g, ["w1", "s1", "z1"], 2 * i, h, formats[0]);
@@ -388,10 +388,10 @@ pub fn unfused_reference(graph: &Graph, banks: [ValueId; 2]) -> Graph {
         // bounds both codes and zero points to 0..=15 before the Casts. Keeping
         // both as UINT8 preserves the values and the blocked affine DQ math.
         for index in [0, 2] {
-            let packed = reference.node(dq).inputs[index].unwrap();
+            let packed = reference.node(dq).inputs()[index].unwrap();
             let cast = reference.value(packed).producer().unwrap();
             assert_eq!(reference.node(cast).op_type, "Cast");
-            let lanes = reference.node(cast).inputs[0].unwrap();
+            let lanes = reference.node(cast).inputs()[0].unwrap();
             assert_eq!(reference.value(packed).dtype(), D::Uint4);
             assert_eq!(reference.value(lanes).dtype(), D::Uint8);
             reference.replace_input(dq, index, Some(lanes));
@@ -413,7 +413,7 @@ pub fn softmax_first_fixture(
     formats: [Option<Format>; 2],
 ) -> Fixture {
     let mut g = Graph::new();
-    g.opset_imports.insert(String::new(), 29);
+    g.set_opset_import(String::new(), 29);
     let x = input(&mut g, "x", D::Float32, &[t, h]);
     let logits = input(&mut g, "router", D::Float32, &[1, t, 3]);
     let last = [("axis", A::Int(-1))];
@@ -541,7 +541,7 @@ pub fn softmax_first_fixture(
         &[t, h],
         &[("keepdims", A::Int(0))],
     );
-    g.value_mut(output).name = Some("output".into());
+    g.value_mut(output).set_name(Some("output".into()));
     g.add_output(output);
     Fixture {
         graph: g,

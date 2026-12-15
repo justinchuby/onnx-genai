@@ -168,7 +168,7 @@ pub fn lazy_weight_candidates(
     mut delivery: impl FnMut(&onnx_runtime_ir::Node) -> NodeWeightDelivery,
 ) -> Vec<LazyWeightCandidate> {
     let declarations: std::collections::HashMap<_, _> = graph
-        .nodes
+        .nodes()
         .iter()
         .map(|(id, node)| (id, delivery(node)))
         .collect();
@@ -189,7 +189,7 @@ pub fn lazy_weight_candidates(
         let mut agreed = None;
         let compatible = consumers.into_iter().all(|consumer| {
             let node = graph.node(consumer);
-            node.inputs
+            node.inputs()
                 .iter()
                 .enumerate()
                 .filter(|(_, input)| **input == Some(value))
@@ -214,7 +214,7 @@ pub fn lazy_weight_candidates(
             });
         }
     }
-    let groups = expert_weight_groups(graph, |node| declarations[&node.id].clone());
+    let groups = expert_weight_groups(graph, |node| declarations[&node.id()].clone());
     let mut eligible: std::collections::HashSet<_> =
         candidates.iter().map(|candidate| candidate.value).collect();
     let by_value: std::collections::HashMap<_, _> = candidates
@@ -358,14 +358,14 @@ pub fn expert_weight_groups(
     mut delivery: impl FnMut(&onnx_runtime_ir::Node) -> NodeWeightDelivery,
 ) -> Vec<ExpertWeightGroup> {
     let mut groups = Vec::new();
-    for (node_id, node) in graph.nodes.iter() {
+    for (node_id, node) in graph.nodes().iter() {
         let declaration = delivery(node);
         let Some(bank) = declaration.atomic_bank() else {
             continue;
         };
         let mut members = Vec::new();
         for &slot in bank.slots() {
-            if let Some(value) = node.inputs.get(slot).copied().flatten()
+            if let Some(value) = node.inputs().get(slot).copied().flatten()
                 && !members.contains(&value)
             {
                 members.push(value);
@@ -505,7 +505,7 @@ impl NodeWeightDelivery {
         };
         let mut seen = std::collections::HashSet::new();
         for slot in slots {
-            let reason = if slot >= node.inputs.len() {
+            let reason = if slot >= node.inputs().len() {
                 Some("out-of-range")
             } else if !seen.insert(slot) {
                 Some("duplicate")
@@ -517,8 +517,8 @@ impl NodeWeightDelivery {
                     "weight delivery declaration for node '{}' ({}, {:?}) names {reason} input slot {slot}; actual signature has {} slots; fix the selected factory to declare each existing weight slot once, retaining optional None slots only within the signature",
                     node.name,
                     node.op_type,
-                    node.id,
-                    node.inputs.len()
+                    node.id(),
+                    node.inputs().len()
                 )));
             }
         }
@@ -1615,7 +1615,7 @@ mod tests {
         mut input: impl FnMut(usize) -> super::LazyWeightDelivery,
     ) -> super::NodeWeightDelivery {
         super::NodeWeightDelivery::Independent(
-            (0..node.inputs.len())
+            (0..node.inputs().len())
                 .map(|slot| (slot, input(slot)))
                 .collect(),
         )
@@ -1820,7 +1820,7 @@ mod tests {
         assert!(FinalizedExpertBank::complete_lazy(groups[0].clone(), vec![]).is_err());
         // A failed declaration does not poison a subsequent valid resolution.
         NodeWeightDelivery::Independent(vec![(0, page)])
-            .validate_for(graph.nodes.values().next().unwrap())
+            .validate_for(graph.nodes().values().next().unwrap())
             .unwrap();
     }
 
@@ -1859,7 +1859,7 @@ mod tests {
                 NodeWeightDelivery::Resident
             } else {
                 NodeWeightDelivery::Atomic(AtomicWeightBank::new(
-                    (2..node.inputs.len()).collect(),
+                    (2..node.inputs().len()).collect(),
                     LazyWeightDelivery::PageBeforeExecution {
                         boundary: LazyWeightBoundary::QMoe,
                         prefetch: false,
@@ -2212,13 +2212,13 @@ mod tests {
             ],
             vec![output],
         );
-        node.domain = "com.microsoft".to_string();
+        node.set_domain("com.microsoft");
         let node_id = graph.insert_node(node);
 
         let groups = expert_weight_groups(&graph, |node| {
-            if node.domain == "com.microsoft" && node.op_type == "QMoE" {
+            if node.domain() == "com.microsoft" && node.op_type == "QMoE" {
                 NodeWeightDelivery::Atomic(AtomicWeightBank::new(
-                    (2..node.inputs.len()).collect(),
+                    (2..node.inputs().len()).collect(),
                     LazyWeightDelivery::PageBeforeExecution {
                         boundary: LazyWeightBoundary::QMoe,
                         prefetch: false,
@@ -2267,14 +2267,14 @@ mod tests {
         let out2 = graph.create_named_value("out2", DataType::Float32, shape1(4));
         let mut empty_qmoe =
             onnx_runtime_ir::Node::new(NodeId(0), "QMoE", vec![Some(a), Some(b)], vec![out2]);
-        empty_qmoe.domain = "com.microsoft".to_string();
+        empty_qmoe.set_domain("com.microsoft");
         graph.insert_node(empty_qmoe);
 
         assert!(
             expert_weight_groups(&graph, |node| {
-                if node.domain == "com.microsoft" && node.op_type == "QMoE" {
+                if node.domain() == "com.microsoft" && node.op_type == "QMoE" {
                     NodeWeightDelivery::Atomic(AtomicWeightBank::new(
-                        (2..node.inputs.len()).collect(),
+                        (2..node.inputs().len()).collect(),
                         LazyWeightDelivery::PageBeforeExecution {
                             boundary: LazyWeightBoundary::QMoe,
                             prefetch: false,

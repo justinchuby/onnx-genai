@@ -52,12 +52,13 @@ impl std::fmt::Debug for RuntimeArtifact {
 /// positional arity without fabricating an SSA value.
 #[derive(Clone, Debug)]
 pub struct Node {
-    pub id: NodeId,
+    pub(crate) id: NodeId,
     /// Optional ONNX node name (`""` means unnamed).
     pub name: String,
     pub op_type: String,
-    /// Operator domain (`""` == the default ONNX domain).
-    pub domain: String,
+    /// Operator domain (`""` == the default ONNX domain, canonicalized via
+    /// [`crate::normalize_domain`]).
+    pub(crate) domain: String,
     /// Model-local function overload identifier (`""` for ordinary operators
     /// and the default overload).
     pub overload: String,
@@ -70,8 +71,8 @@ pub struct Node {
     /// opset-24 `Swish` into a graph whose other default-domain nodes still use
     /// the graph's older exported opset, avoiding a false graph-wide upgrade.
     pub version: Option<i64>,
-    pub inputs: Vec<Option<ValueId>>,
-    pub outputs: Vec<Option<ValueId>>,
+    pub(crate) inputs: Vec<Option<ValueId>>,
+    pub(crate) outputs: Vec<Option<ValueId>>,
     pub attributes: HashMap<String, Attribute>,
     pub doc_string: Option<String>,
     /// Device placement, filled in by the placement pass.
@@ -84,6 +85,129 @@ pub struct Node {
     // Provider-local discriminator obtained through trusted body verification.
     // This field is never encoded in a model or read from model attributes.
     verified_function_specialization: Option<std::num::NonZeroU8>,
+}
+
+/// Narrowed mutable handle to a live [`Node`] inside a [`Graph`].
+///
+/// Implements [`Deref<Target = Node>`](std::ops::Deref) for read access and
+/// exposes only metadata mutators (`name`, `op_type`, normalized `domain`,
+/// `overload`, `version`, `attributes`, `doc_string`, `device`, `exec_order`,
+/// runtime artifacts). Structural identity (`id`) and SSA edges (`inputs`,
+/// `outputs`) cannot be mutated through `NodeMut`; use [`Graph`] edge mutators
+/// (`replace_input`, `push_input`, `replace_output`, `replace_node`, …) so
+/// producer/consumer links stay consistent.
+#[derive(Debug)]
+pub struct NodeMut<'a> {
+    node: &'a mut Node,
+}
+
+impl<'a> NodeMut<'a> {
+    #[inline]
+    pub(crate) fn new(node: &'a mut Node) -> Self {
+        Self { node }
+    }
+
+    #[inline]
+    pub fn name_mut(&mut self) -> &mut String {
+        &mut self.node.name
+    }
+
+    #[inline]
+    pub fn set_name(&mut self, name: impl Into<String>) {
+        self.node.name = name.into();
+    }
+
+    #[inline]
+    pub fn op_type_mut(&mut self) -> &mut String {
+        &mut self.node.op_type
+    }
+
+    #[inline]
+    pub fn set_op_type(&mut self, op_type: impl Into<String>) {
+        self.node.op_type = op_type.into();
+    }
+
+    /// Set the operator domain, canonicalizing `"ai.onnx"` to `""`.
+    #[inline]
+    pub fn set_domain(&mut self, domain: impl AsRef<str>) {
+        self.node.set_domain(domain);
+    }
+
+    #[inline]
+    pub fn overload_mut(&mut self) -> &mut String {
+        &mut self.node.overload
+    }
+
+    #[inline]
+    pub fn set_overload(&mut self, overload: impl Into<String>) {
+        self.node.overload = overload.into();
+    }
+
+    #[inline]
+    pub fn version_mut(&mut self) -> &mut Option<i64> {
+        &mut self.node.version
+    }
+
+    #[inline]
+    pub fn set_version(&mut self, version: Option<i64>) {
+        self.node.version = version;
+    }
+
+    #[inline]
+    pub fn attributes_mut(&mut self) -> &mut HashMap<String, Attribute> {
+        &mut self.node.attributes
+    }
+
+    #[inline]
+    pub fn doc_string_mut(&mut self) -> &mut Option<String> {
+        &mut self.node.doc_string
+    }
+
+    #[inline]
+    pub fn set_doc_string(&mut self, doc_string: Option<String>) {
+        self.node.doc_string = doc_string;
+    }
+
+    #[inline]
+    pub fn device_mut(&mut self) -> &mut Option<DeviceId> {
+        &mut self.node.device
+    }
+
+    #[inline]
+    pub fn set_device(&mut self, device: Option<DeviceId>) {
+        self.node.device = device;
+    }
+
+    #[inline]
+    pub fn exec_order_mut(&mut self) -> &mut Option<usize> {
+        &mut self.node.exec_order
+    }
+
+    #[inline]
+    pub fn set_exec_order(&mut self, exec_order: Option<usize>) {
+        self.node.exec_order = exec_order;
+    }
+
+    /// Attach a typed native artifact to this live runtime node.
+    #[inline]
+    pub fn set_runtime_artifact<T: Any + Send + Sync>(&mut self, artifact: Arc<T>) {
+        self.node.set_runtime_artifact(artifact);
+    }
+
+    /// Attach a provider-local verified function specialization tag.
+    #[inline]
+    pub fn set_verified_function_specialization(&mut self, tag: Option<std::num::NonZeroU8>) {
+        self.node.set_verified_function_specialization(tag);
+    }
+}
+
+impl std::ops::Deref for NodeMut<'_> {
+    type Target = Node;
+
+    #[inline]
+    fn deref(&self) -> &Node {
+        self.node
+    }
 }
 
 impl Node {
@@ -120,6 +244,139 @@ impl Node {
             runtime_artifact: None,
             verified_function_specialization: None,
         }
+    }
+
+    /// Unique identifier of this node within its owning [`Graph`].
+    #[inline]
+    #[must_use]
+    pub const fn id(&self) -> NodeId {
+        self.id
+    }
+
+    /// Canonical operator domain (`""` for the default ONNX domain).
+    #[inline]
+    #[must_use]
+    pub fn domain(&self) -> &str {
+        &self.domain
+    }
+
+    /// Positional input value slots (read-only).
+    #[inline]
+    #[must_use]
+    pub fn inputs(&self) -> &[Option<ValueId>] {
+        &self.inputs
+    }
+
+    /// Positional output value slots (read-only).
+    #[inline]
+    #[must_use]
+    pub fn outputs(&self) -> &[Option<ValueId>] {
+        &self.outputs
+    }
+
+    /// Set the node id on a detached node before graph insertion.
+    ///
+    /// [`Graph::insert_node`] and [`Graph::replace_node`] always overwrite this
+    /// with the live arena id; live nodes cannot change id through [`NodeMut`].
+    #[inline]
+    pub fn set_id(&mut self, id: NodeId) {
+        self.id = id;
+    }
+
+    /// Set the operator domain on a detached node, canonicalizing `"ai.onnx"`
+    /// to `""`.
+    #[inline]
+    pub fn set_domain(&mut self, domain: impl AsRef<str>) {
+        let canonical = crate::normalize_domain(domain.as_ref());
+        self.domain.clear();
+        self.domain.push_str(canonical);
+    }
+
+    /// Builder variant of [`Self::set_domain`].
+    #[inline]
+    pub fn with_domain(mut self, domain: impl AsRef<str>) -> Self {
+        self.set_domain(domain);
+        self
+    }
+
+    /// Replace positional input slots on a detached node before graph insertion.
+    #[inline]
+    pub fn set_inputs(&mut self, inputs: Vec<Option<ValueId>>) {
+        self.inputs = inputs;
+    }
+
+    /// Builder variant of [`Self::set_inputs`].
+    #[inline]
+    pub fn with_inputs(mut self, inputs: Vec<Option<ValueId>>) -> Self {
+        self.inputs = inputs;
+        self
+    }
+
+    /// Replace one input slot on a detached node before graph insertion.
+    #[inline]
+    pub fn set_input(&mut self, index: usize, input: Option<ValueId>) {
+        self.inputs[index] = input;
+    }
+
+    /// Append an input slot on a detached node before graph insertion.
+    #[inline]
+    pub fn push_input(&mut self, input: Option<ValueId>) {
+        self.inputs.push(input);
+    }
+
+    /// Extend input slots on a detached node before graph insertion.
+    #[inline]
+    pub fn extend_inputs(&mut self, inputs: impl IntoIterator<Item = Option<ValueId>>) {
+        self.inputs.extend(inputs);
+    }
+
+    /// Resize input slots on a detached node before graph insertion.
+    #[inline]
+    pub fn resize_inputs(&mut self, len: usize, value: Option<ValueId>) {
+        self.inputs.resize(len, value);
+    }
+
+    /// Replace positional output slots on a detached node before graph insertion.
+    #[inline]
+    pub fn set_outputs(&mut self, outputs: Vec<Option<ValueId>>) {
+        self.outputs = outputs;
+    }
+
+    /// Builder variant of [`Self::set_outputs`].
+    #[inline]
+    pub fn with_outputs(mut self, outputs: Vec<Option<ValueId>>) -> Self {
+        self.outputs = outputs;
+        self
+    }
+
+    /// Replace one output slot on a detached node before graph insertion.
+    #[inline]
+    pub fn set_output(&mut self, index: usize, output: Option<ValueId>) {
+        self.outputs[index] = output;
+    }
+
+    /// Append an output slot on a detached node before graph insertion.
+    #[inline]
+    pub fn push_output(&mut self, output: Option<ValueId>) {
+        self.outputs.push(output);
+    }
+
+    /// Extend output slots on a detached node before graph insertion.
+    #[inline]
+    pub fn extend_outputs(&mut self, outputs: impl IntoIterator<Item = Option<ValueId>>) {
+        self.outputs.extend(outputs);
+    }
+
+    /// Insert an output slot on a detached node before graph insertion.
+    #[inline]
+    pub fn insert_output(&mut self, index: usize, output: Option<ValueId>) {
+        self.outputs.insert(index, output);
+    }
+
+    /// Pop the last output slot on a detached node before graph insertion.
+    #[inline]
+    pub fn pop_output(&mut self) -> Option<Option<ValueId>> {
+        self.outputs.pop()
     }
 
     /// Attach a typed native artifact to this actual runtime node. Graph
@@ -319,6 +576,49 @@ impl Attribute {
     pub fn as_shape(&self) -> Option<Shape> {
         self.as_ints()
             .map(|v| v.iter().map(|&d| (d as usize).into()).collect())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn set_domain_and_with_domain_canonicalize_default_domain() {
+        let mut node = Node::new(NodeId(0), "Relu", vec![], vec![]).with_domain("ai.onnx");
+        assert_eq!(node.domain(), "");
+        assert!(node.is_default_domain());
+
+        node.set_domain("com.microsoft");
+        assert_eq!(node.domain(), "com.microsoft");
+        assert!(!node.is_default_domain());
+
+        node.set_domain("ai.onnx");
+        assert_eq!(node.domain(), "");
+        assert!(node.is_default_domain());
+    }
+
+    #[test]
+    fn node_mut_updates_metadata_and_normalizes_domain() {
+        let mut node = Node::new(NodeId(7), "Add", vec![Some(ValueId(1))], vec![ValueId(2)]);
+        {
+            let mut handle = NodeMut::new(&mut node);
+            handle.set_name("add_0");
+            handle.set_op_type("Sub");
+            handle.set_domain("ai.onnx");
+            handle.set_version(Some(21));
+            handle
+                .attributes_mut()
+                .insert("k".into(), Attribute::Int(42));
+            assert_eq!(handle.id(), NodeId(7));
+            assert_eq!(handle.inputs(), &[Some(ValueId(1))]);
+            assert_eq!(handle.outputs(), &[Some(ValueId(2))]);
+        }
+        assert_eq!(node.name, "add_0");
+        assert_eq!(node.op_type, "Sub");
+        assert_eq!(node.domain(), "");
+        assert_eq!(node.version, Some(21));
+        assert_eq!(node.attr("k").and_then(Attribute::as_int), Some(42));
     }
 }
 

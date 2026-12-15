@@ -267,7 +267,7 @@ fn op_types(graph: &Graph) -> Vec<(String, String)> {
         .into_iter()
         .map(|id| {
             let n = graph.node(id);
-            (n.op_type.clone(), n.domain.clone())
+            (n.op_type.clone(), n.domain().to_owned())
         })
         .collect()
 }
@@ -281,7 +281,7 @@ struct NamedNodeEdges {
 }
 fn named_node_edges(graph: &Graph) -> Vec<NamedNodeEdges> {
     let mut nodes = graph
-        .nodes
+        .nodes()
         .values()
         .map(|node| {
             let names = |values: &[Option<onnx_runtime_ir::ValueId>]| {
@@ -300,9 +300,9 @@ fn named_node_edges(graph: &Graph) -> Vec<NamedNodeEdges> {
             };
             NamedNodeEdges {
                 operator: node.op_type.clone(),
-                domain: node.domain.clone(),
-                inputs: names(&node.inputs),
-                outputs: names(&node.outputs),
+                domain: node.domain().to_owned(),
+                inputs: names(node.inputs()),
+                outputs: names(node.outputs()),
             }
         })
         .collect::<Vec<_>>();
@@ -312,7 +312,7 @@ fn named_node_edges(graph: &Graph) -> Vec<NamedNodeEdges> {
 
 fn find_ep_node(graph: &Graph) -> onnx_runtime_ir::NodeId {
     graph
-        .nodes
+        .nodes()
         .iter()
         .find(|(_, n)| n.op_type == "EPContext")
         .map(|(id, _)| id)
@@ -366,7 +366,7 @@ fn round_trip_structural_and_byte_exact() {
     );
 
     // Opset imports identical.
-    assert_eq!(graph1.opset_imports, graph2.opset_imports);
+    assert_eq!(graph1.opset_imports(), graph2.opset_imports());
 
     // Initializer bytes byte-exact for every named initializer (float + int64).
     let init1 = initializer_bytes(&graph1, &store1);
@@ -452,10 +452,10 @@ fn optional_output_holes_round_trip_positionally() {
         &Default::default(),
     )
     .expect("load source holes");
-    let dropout = graph.nodes.values().next().expect("Dropout node");
-    assert_eq!(dropout.outputs.len(), 3);
-    assert!(dropout.outputs[0].is_some());
-    assert_eq!(&dropout.outputs[1..], &[None, None]);
+    let dropout = graph.nodes().values().next().expect("Dropout node");
+    assert_eq!(dropout.outputs().len(), 3);
+    assert!(dropout.outputs()[0].is_some());
+    assert_eq!(&dropout.outputs()[1..], &[None, None]);
     assert_eq!(dropout.output_values().count(), 1);
 
     let encoded = encode_model(&Model::new(&graph).with_weights(&store)).expect("encode holes");
@@ -634,7 +634,7 @@ fn uint8_opaque_initializer_round_trips_byte_exact() {
 
     let payload = opaque_blob();
     let mut graph = Graph::new();
-    graph.opset_imports.insert(String::new(), 17);
+    graph.set_opset_import(String::new(), 17);
     let blob = graph.create_named_value("blob", DataType::Uint8, vec![payload.len().into()]);
     graph.set_initializer(
         blob,
@@ -700,7 +700,7 @@ fn initializer_only_graph_round_trips() {
         .flat_map(|v| v.to_le_bytes())
         .collect();
     let mut graph = Graph::new();
-    graph.opset_imports.insert(String::new(), 17);
+    graph.set_opset_import(String::new(), 17);
     let w = graph.create_named_value("W", DataType::Float32, vec![2usize.into(), 2usize.into()]);
     graph.set_initializer(
         w,
@@ -777,11 +777,11 @@ fn control_flow_subgraphs_round_trip() {
     let (graph2, _) = load_model_bytes_with_weights(&bytes, ".", &Default::default())
         .expect("re-decode control flow");
 
-    let if_node = graph2.nodes.iter().next().expect("If node").1;
+    let if_node = graph2.nodes().iter().next().expect("If node").1;
     for attr_name in ["then_branch", "else_branch"] {
         let subgraph = graph2
-            .subgraphs
-            .get(&(if_node.id, attr_name.into()))
+            .subgraphs()
+            .get(&(if_node.id(), attr_name.into()))
             .expect("indexed branch");
         assert!(subgraph.inputs().is_empty(), "{attr_name} input signature");
         assert_eq!(subgraph.outputs().len(), 1, "{attr_name} output signature");
@@ -804,7 +804,7 @@ fn graphs_attribute_encodes_every_indexed_body() {
     };
 
     let mut graph = Graph::new();
-    graph.opset_imports.insert(String::new(), 21);
+    graph.set_opset_import(String::new(), 21);
     let x = graph.create_named_value("x", DataType::Float32, vec![1usize.into()]);
     let y = graph.create_named_value("y", DataType::Float32, vec![1usize.into()]);
     graph.add_input(x);
@@ -814,13 +814,9 @@ fn graphs_attribute_encodes_every_indexed_body() {
         Attribute::Graphs(vec![Graph::new(), Graph::new()]),
     );
     let node_id = graph.insert_node(node);
-    graph.subgraphs.insert(
-        (node_id, GraphAttribute::element("bodies", 0)),
-        body("Relu"),
-    );
+    graph.set_subgraph(node_id, GraphAttribute::element("bodies", 0), body("Relu"));
     graph
-        .subgraphs
-        .insert((node_id, GraphAttribute::element("bodies", 1)), body("Neg"));
+        .set_subgraph(node_id, GraphAttribute::element("bodies", 1), body("Neg"));
     graph.add_output(y);
 
     let proto = encode_model_proto(&Model::new(&graph)).expect("encode Graphs attribute");

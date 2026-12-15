@@ -291,12 +291,12 @@ fn check_engine_package(
         .context("Engine must hold its native decoder")?
         .compiled_graph();
     assert_eq!(
-        graph.nodes.len(),
+        graph.nodes().len(),
         1,
         "plugin must claim the decoder in full"
     );
     assert_eq!(
-        graph.nodes.values().next().unwrap().op_type,
+        graph.nodes().values().next().unwrap().op_type,
         "NativePluginFused"
     );
     let mut request = crate::GenerateRequest::new(crate::GeneratePrompt::TokenIds(prompt.to_vec()));
@@ -431,8 +431,8 @@ fn plugin_native_decoder_runs_prefill_and_cached_decode() -> anyhow::Result<()> 
             None,
         )?;
         let graph = decoder.compiled_graph();
-        assert_eq!(graph.nodes.len(), 1);
-        let node = graph.nodes.values().next().unwrap();
+        assert_eq!(graph.nodes().len(), 1);
+        let node = graph.nodes().values().next().unwrap();
         assert_eq!(node.op_type, "NativePluginFused");
         decoder.bind_semantic_payload_scope(scope.clone())?;
         Ok(decoder)
@@ -499,9 +499,9 @@ fn plugin_native_decoder_runs_prefill_and_cached_decode() -> anyhow::Result<()> 
                 let graph = cursor
                     .compiled_graph()
                     .expect("successful external forward compiled its graph");
-                assert_eq!(graph.nodes.len(), 1);
+                assert_eq!(graph.nodes().len(), 1);
                 assert_eq!(
-                    graph.nodes.values().next().unwrap().op_type,
+                    graph.nodes().values().next().unwrap().op_type,
                     "NativePluginFused"
                 );
                 assert!(

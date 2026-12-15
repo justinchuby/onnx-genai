@@ -1565,7 +1565,7 @@ fn build_static_split_plan(
     }
     let axis = resolve_split_axis(axis_attr, data_shape.len())?;
     let axis_extent = data_shape[axis];
-    let output_count = node.outputs.len();
+    let output_count = node.outputs().len();
     if output_count == 0 {
         return None;
     }

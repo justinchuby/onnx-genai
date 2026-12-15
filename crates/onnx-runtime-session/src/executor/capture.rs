@@ -640,7 +640,7 @@ impl Executor {
         resolved: &FastMap<ValueId, Vec<usize>>,
     ) -> bool {
         let node = self.graph.node(self.plan[pi].node_id);
-        if !is_control_flow_op(&node.op_type, &node.domain) {
+        if !is_control_flow_op(&node.op_type, node.domain()) {
             return false;
         }
         self.plan[pi].outputs.iter().any(|out| {

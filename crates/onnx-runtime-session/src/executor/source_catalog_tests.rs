@@ -168,7 +168,7 @@ impl Files {
         bytes.extend(3_f32.to_le_bytes());
         std::fs::write(&weights, bytes).unwrap();
         let mut graph = Graph::new();
-        graph.opset_imports.insert(String::new(), 17);
+        graph.set_opset_import(String::new(), 17);
         let x = graph.create_named_value("x", DataType::Float32, vec![Dim::Static(2)]);
         let w = graph.create_named_value("w", DataType::Float32, vec![Dim::Static(2)]);
         let y = graph.create_named_value("y", DataType::Float32, vec![Dim::Static(2)]);

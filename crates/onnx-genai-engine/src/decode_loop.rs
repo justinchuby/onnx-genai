@@ -1045,7 +1045,7 @@ mod tests {
                 CpuMemoryResources::default().with_buffer_memory(memory.clone())?,
             )?);
             let mut graph = Graph::new();
-            graph.opset_imports.insert(String::new(), 17);
+            graph.set_opset_import(String::new(), 17);
             let input = graph.create_named_value("input", DataType::Uint8, static_shape([0]));
             graph.add_input(input);
             graph.add_output(input);
@@ -1490,7 +1490,7 @@ mod tests {
                         CpuMemoryResources::default().with_buffer_memory(domain.clone())?,
                     )?);
                     let mut graph = Graph::new();
-                    graph.opset_imports.insert(String::new(), 17);
+                    graph.set_opset_import(String::new(), 17);
                     let input =
                         graph.create_named_value("input", DataType::Uint8, static_shape([0]));
                     graph.add_input(input);

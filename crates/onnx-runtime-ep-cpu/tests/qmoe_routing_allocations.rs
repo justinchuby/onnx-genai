@@ -71,7 +71,7 @@ fn qmoe_topk_and_softmax_storage_reuse_the_admitted_arena() {
                     ],
                     vec![ValueId(7)],
                 );
-                node.domain = "com.microsoft".into();
+                node.set_domain("com.microsoft");
                 for (name, value) in [
                     ("expert_weight_bits", Attribute::Int(8)),
                     ("block_size", Attribute::Int(16)),

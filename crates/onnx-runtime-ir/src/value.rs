@@ -136,9 +136,126 @@ pub struct Value {
     pub(crate) is_graph_output: bool,
 }
 
+/// Narrowed mutable handle to a live [`Value`] inside a [`Graph`](crate::Graph).
+///
+/// Implements [`Deref<Target = Value>`](std::ops::Deref) for read access and
+/// exposes only metadata and fact mutators (`name`, `layout`, `device`,
+/// `declared_type`, `doc_string`, `set_dtype`, `set_shape`, `set_dim`,
+/// `clear_dtype`, `clear_shape`, `map_shape_dims`, `set_tensor_facts`).
+/// Structural identity (`id`), SSA links (`producer`, `consumers`), and graph
+/// boundary flags (`is_graph_input`, `is_graph_output`) cannot be mutated or
+/// overwritten through `ValueMut`.
+#[derive(Debug)]
+pub struct ValueMut<'a> {
+    value: &'a mut Value,
+}
+
+impl<'a> ValueMut<'a> {
+    #[inline]
+    pub(crate) fn new(value: &'a mut Value) -> Self {
+        Self { value }
+    }
+
+    #[inline]
+    pub fn name_mut(&mut self) -> &mut Option<String> {
+        &mut self.value.name
+    }
+
+    #[inline]
+    pub fn set_name(&mut self, name: Option<String>) {
+        self.value.name = name;
+    }
+
+    #[inline]
+    pub fn layout_mut(&mut self) -> &mut TensorLayout {
+        &mut self.value.layout
+    }
+
+    #[inline]
+    pub fn set_layout(&mut self, layout: TensorLayout) {
+        self.value.layout = layout;
+    }
+
+    #[inline]
+    pub fn device_mut(&mut self) -> &mut Option<DeviceId> {
+        &mut self.value.device
+    }
+
+    #[inline]
+    pub fn set_device(&mut self, device: Option<DeviceId>) {
+        self.value.device = device;
+    }
+
+    #[inline]
+    pub fn declared_type_mut(&mut self) -> &mut Option<TypeProto> {
+        &mut self.value.declared_type
+    }
+
+    #[inline]
+    pub fn set_declared_type(&mut self, declared_type: Option<TypeProto>) {
+        self.value.declared_type = declared_type;
+    }
+
+    #[inline]
+    pub fn metadata_props_mut(&mut self) -> &mut Vec<crate::onnx::StringStringEntryProto> {
+        &mut self.value.metadata_props
+    }
+
+    #[inline]
+    pub fn initializer_metadata_props_mut(
+        &mut self,
+    ) -> &mut Vec<crate::onnx::StringStringEntryProto> {
+        &mut self.value.initializer_metadata_props
+    }
+
+    #[inline]
+    pub fn set_dtype(&mut self, dtype: DataType) {
+        self.value.set_dtype(dtype);
+    }
+
+    #[inline]
+    pub fn set_shape(&mut self, shape: Shape) {
+        self.value.set_shape(shape);
+    }
+
+    #[inline]
+    pub fn set_dim(&mut self, axis: usize, dim: Dim) {
+        self.value.set_dim(axis, dim);
+    }
+
+    #[inline]
+    pub fn map_shape_dims(&mut self, f: impl FnMut(Dim) -> Dim) {
+        self.value.map_shape_dims(f);
+    }
+
+    #[inline]
+    pub fn clear_dtype(&mut self) {
+        self.value.clear_dtype();
+    }
+
+    #[inline]
+    pub fn clear_shape(&mut self) {
+        self.value.clear_shape();
+    }
+
+    #[inline]
+    pub fn set_tensor_facts(&mut self, dtype: DataType, shape: Shape) {
+        self.value.set_tensor_facts(dtype, shape);
+    }
+}
+
+impl std::ops::Deref for ValueMut<'_> {
+    type Target = Value;
+
+    #[inline]
+    fn deref(&self) -> &Value {
+        self.value
+    }
+}
+
 impl Value {
     /// A new anonymous value with a contiguous default layout and no edges.
-    pub fn new(id: ValueId, dtype: DataType, shape: Shape) -> Self {
+    pub(crate) fn new(id: ValueId, dtype: DataType, shape: Shape) -> Self {
         Self {
             id,
             name: None,

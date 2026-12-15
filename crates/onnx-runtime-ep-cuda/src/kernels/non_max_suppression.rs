@@ -629,7 +629,7 @@ pub(crate) fn unsupported_reason(
     input_layouts: &[TensorLayout],
 ) -> Option<String> {
     let reject = || -> std::result::Result<(), String> {
-        if !(2..=5).contains(&node.inputs.len()) || node.outputs.len() != 1 {
+        if !(2..=5).contains(&node.inputs().len()) || node.outputs().len() != 1 {
             return Err("requires 2..=5 inputs and one output".into());
         }
         match node.attr("center_point_box").and_then(Attribute::as_int) {
@@ -669,7 +669,7 @@ pub(crate) fn unsupported_reason(
             (3usize, "iou_threshold"),
             (4usize, "score_threshold"),
         ] {
-            if node.inputs.get(slot).is_some_and(Option::is_some) {
+            if node.inputs().get(slot).is_some_and(Option::is_some) {
                 let shape = input_shapes
                     .get(slot)
                     .and_then(|shape| onnx_runtime_ir::as_static_shape(shape))
@@ -690,12 +690,12 @@ pub(crate) fn unsupported_reason(
             (3, DataType::Float32),
             (4, DataType::Float32),
         ] {
-            if node.inputs.get(slot).is_some_and(Option::is_some)
+            if node.inputs().get(slot).is_some_and(Option::is_some)
                 && input_dtypes.get(slot) != Some(&dtype)
             {
                 return Err(format!("input {slot} must be {dtype:?}"));
             }
-            if node.inputs.get(slot).is_some_and(Option::is_some)
+            if node.inputs().get(slot).is_some_and(Option::is_some)
                 && input_layouts.get(slot).is_some_and(|layout| {
                     input_shapes
                         .get(slot)

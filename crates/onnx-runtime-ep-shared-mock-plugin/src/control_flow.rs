@@ -82,7 +82,7 @@ pub(super) fn claim(graph: &Graph) -> Result<Vec<NodeId>> {
 }
 
 pub(super) fn compile(request: GraphKernelRequest<'_>) -> Result<Box<dyn Kernel>> {
-    if !claim(request.graph)?.contains(&request.node.id) {
+    if !claim(request.graph)?.contains(&request.node.id()) {
         return Err(EpError::KernelFailed(
             "shared mock control-flow compiler received an unclaimed graph node".into(),
         ));

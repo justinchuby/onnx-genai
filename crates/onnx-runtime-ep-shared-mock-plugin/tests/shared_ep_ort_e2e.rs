@@ -1122,7 +1122,7 @@ fn whole_graph_control_flow_crosses_the_plugin_bridge_and_executes() {
     };
     let workspace_before = f.counter("nxrt_mock_shared_ep_control_flow_workspace_executed");
     let mut graph = Graph::new();
-    graph.opset_imports.insert(String::new(), 24);
+    graph.set_opset_import(String::new(), 24);
     let x = graph.create_named_value("x", DataType::Float32, static_shape([2]));
     let captured = graph.create_named_value("captured", DataType::Float32, static_shape([2]));
     let cond = graph.create_named_value("condition", DataType::Bool, vec![]);
@@ -1167,9 +1167,9 @@ fn whole_graph_control_flow_crosses_the_plugin_bridge_and_executes() {
         body.insert_node(node);
         graph
             .node_mut(owner)
-            .attributes
+            .attributes_mut()
             .insert(name.into(), Attribute::Graph(Box::new(body.clone())));
-        graph.subgraphs.insert((owner, name.into()), body);
+        graph.set_subgraph(owner, name, body);
     }
     let (claims, plan) = PluginExecutionPlan::compile(
         &graph,

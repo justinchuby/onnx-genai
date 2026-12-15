@@ -24,10 +24,10 @@ fn quantized_routed_moe(ctx: &mut InferenceContext) -> Result<(), ShapeInferErro
         op: ctx.node.op_type.clone(),
         detail,
     };
-    if ctx.node.inputs.len() != 8
+    if ctx.node.inputs().len() != 8
         || [0, 1, 2, 5]
             .iter()
-            .any(|&slot| ctx.node.inputs[slot].is_none())
+            .any(|&slot| ctx.node.inputs()[slot].is_none())
     {
         return Err(invalid(
             "expected 8 X/router/expert-bank slots with X, router and both code banks present; preserve absent scale/zero slots for packed banks".into(),
@@ -63,24 +63,24 @@ fn softmax_first_moe(ctx: &mut InferenceContext) -> Result<(), ShapeInferError> 
     };
     let attributes = onnx_runtime_ir::routed_moe::softmax_first::Attributes::from_node(ctx.node)
         .map_err(invalid)?;
-    if ctx.node.inputs.len() != 8
+    if ctx.node.inputs().len() != 8
         || [0, 1, 2, 5]
             .iter()
-            .any(|&slot| ctx.node.inputs[slot].is_none())
+            .any(|&slot| ctx.node.inputs()[slot].is_none())
     {
         return Err(invalid("expected eight activation/probability/bank slots; bind X, probabilities and both code banks".into()));
     }
     for (bank, scale, zero) in [(&attributes.first, 3, 4), (&attributes.down, 6, 7)] {
         match bank {
             onnx_runtime_ir::routed_moe::BankEncoding::Affine { .. }
-                if ctx.node.inputs[scale].is_none() =>
+                if ctx.node.inputs()[scale].is_none() =>
             {
                 return Err(invalid(format!(
                     "affine scales present are required in slot {scale}; bind the projection scales"
                 )));
             }
             onnx_runtime_ir::routed_moe::BankEncoding::Packed(_)
-                if ctx.node.inputs[scale].is_some() || ctx.node.inputs[zero].is_some() =>
+                if ctx.node.inputs()[scale].is_some() || ctx.node.inputs()[zero].is_some() =>
             {
                 return Err(invalid(format!(
                     "packed bank requires absent scale/zero slots {scale}/{zero}"
@@ -731,7 +731,7 @@ fn linear_attention_v29(ctx: &mut InferenceContext) -> Result<(), ShapeInferErro
         op: "LinearAttention".into(),
         detail,
     };
-    let convolution = ctx.node.domain == onnx_runtime_ir::RUNTIME_DOMAIN
+    let convolution = ctx.node.domain() == onnx_runtime_ir::RUNTIME_DOMAIN
         && ctx.node.attr("qkv_convolution").is_some();
     let stream = ctx
         .node
@@ -741,7 +741,7 @@ fn linear_attention_v29(ctx: &mut InferenceContext) -> Result<(), ShapeInferErro
         .num_outputs()
         .saturating_sub(usize::from(stream.is_some()));
     if !(2..=if convolution { 4 } else { 3 }).contains(&attention_outputs)
-        || ctx.node.outputs[..2].iter().any(Option::is_none)
+        || ctx.node.outputs()[..2].iter().any(Option::is_none)
     {
         return Err(invalid(
             "output and present_state are required; only states is optional".into(),
@@ -770,7 +770,7 @@ fn linear_attention_v29(ctx: &mut InferenceContext) -> Result<(), ShapeInferErro
         rank_shape(ctx, 4, 3)?,
         rank_shape(ctx, 5, 3)?,
     ];
-    if ctx.node.domain == onnx_runtime_ir::RUNTIME_DOMAIN
+    if ctx.node.domain() == onnx_runtime_ir::RUNTIME_DOMAIN
         && let Some(packed) = ctx.node.attr("convolution_qkv_widths")
     {
         let Some([q, k, v]) = packed.as_ints() else {
@@ -907,7 +907,7 @@ fn linear_attention_v29(ctx: &mut InferenceContext) -> Result<(), ShapeInferErro
         )));
     }
     if let Some(dtype) = ctx.input_dtype(0) {
-        let output_width = if ctx.node.domain == onnx_runtime_ir::RUNTIME_DOMAIN
+        let output_width = if ctx.node.domain() == onnx_runtime_ir::RUNTIME_DOMAIN
             && let Some(projection) = ctx.node.attr("readout_projection")
         {
             let Some([columns, depth]) = projection.as_ints() else {
@@ -943,7 +943,7 @@ fn linear_attention_v29(ctx: &mut InferenceContext) -> Result<(), ShapeInferErro
     if let Some(dtype) = ctx.input_dtype(if ctx.has_input(3) { 3 } else { 0 }) {
         ctx.set_output(1, dtype, vec![batch.clone(), c(hs), dk.clone(), dv.clone()]);
         if (!convolution || attention_outputs == 4)
-            && ctx.node.outputs.get(2).is_some_and(Option::is_some)
+            && ctx.node.outputs().get(2).is_some_and(Option::is_some)
         {
             ctx.set_output(2, dtype, vec![batch, seq, c(hs), dk, dv]);
         }

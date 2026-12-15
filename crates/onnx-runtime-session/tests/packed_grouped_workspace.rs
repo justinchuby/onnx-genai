@@ -21,9 +21,9 @@ fn bytes(t: usize) -> u64 {
 }
 fn model(int32: bool, echo: bool, transposed: bool) -> Vec<u8> {
     let mut g = Graph::new();
-    g.opset_imports.insert(RUNTIME_DOMAIN.into(), 1);
+    g.set_opset_import(RUNTIME_DOMAIN, 1);
     if transposed {
-        g.opset_imports.insert(String::new(), 29);
+        g.set_opset_import(String::new(), 29);
     }
     let t = Dim::Symbolic(g.create_symbol(Some("tokens".into())));
     let x_shape = if transposed {
@@ -69,7 +69,7 @@ fn model(int32: bool, echo: bool, transposed: bool) -> Vec<u8> {
         vec![Some(activation), Some(w), Some(r)],
         vec![y],
     );
-    node.domain = RUNTIME_DOMAIN.into();
+    node.set_domain(RUNTIME_DOMAIN);
     node.attributes
         .insert("format".into(), Attribute::String("gguf:q4_0".into()));
     node.attributes

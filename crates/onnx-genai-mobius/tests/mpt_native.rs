@@ -241,7 +241,7 @@ fn cold(source: &AdmittedWeightSource, authored: &MptSource, embeds: bool) -> gg
     );
     let attention = built
         .graph
-        .nodes
+        .nodes()
         .iter()
         .filter(|(_, n)| n.op_type == "Attention")
         .map(|(_, n)| n)
@@ -252,11 +252,11 @@ fn cold(source: &AdmittedWeightSource, authored: &MptSource, embeds: bool) -> gg
             matches!(n.attributes.get("is_causal"), Some(Attribute::Int(0))),
             "position-order explicitmask must replace append-order causality"
         );
-        assert!(n.inputs.get(3).is_some_and(Option::is_some));
+        assert!(n.inputs().get(3).is_some_and(Option::is_some));
     }
     let gelu = built
         .graph
-        .nodes
+        .nodes()
         .iter()
         .filter(|(_, n)| n.op_type == "Gelu")
         .map(|(_, n)| n)
@@ -268,7 +268,7 @@ fn cold(source: &AdmittedWeightSource, authored: &MptSource, embeds: bool) -> gg
     assert_eq!(
         built
             .graph
-            .nodes
+            .nodes()
             .iter()
             .filter(|(_, n)| n.op_type == "Clip")
             .count(),

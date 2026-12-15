@@ -9,8 +9,8 @@ use onnx_runtime_session::{InferenceSession, Tensor};
 
 fn model() -> Vec<u8> {
     let mut graph = Graph::new();
-    graph.opset_imports.insert(String::new(), 17);
-    graph.opset_imports.insert("com.microsoft".into(), 1);
+    graph.set_opset_import(String::new(), 17);
+    graph.set_opset_import("com.microsoft", 1);
     let x = graph.create_named_value("X", DataType::Float32, static_shape([2, 4]));
     let residual = graph.create_named_value("skip", DataType::Float32, static_shape([2, 4]));
     let scale = graph.create_named_value("scale", DataType::Float32, static_shape([4]));
@@ -45,7 +45,7 @@ fn model() -> Vec<u8> {
         ],
         vec![y, mean, inv, sum],
     );
-    second.domain = "com.microsoft".into();
+    second.set_domain("com.microsoft");
     second
         .attributes
         .insert("epsilon".into(), onnx_runtime_ir::Attribute::Float(1e-5));
@@ -189,7 +189,7 @@ fn layernorm_and_skip_share_one_governed_peak_and_readmit_after_reclamation() {
 fn broadcast_affine_shapes_change_without_expanded_workspace_or_stale_coefficients() {
     use onnx_runtime_ir::{Attribute, Dim};
     let mut graph = Graph::new();
-    graph.opset_imports.insert(String::new(), 17);
+    graph.set_opset_import(String::new(), 17);
     let x_id = graph.create_named_value("X", DataType::Float32, static_shape([2, 3, 4]));
     let scale_shape = (0..3)
         .map(|i| Dim::Symbolic(graph.create_symbol(Some(format!("scale_{i}")))))
@@ -337,7 +337,7 @@ fn broadcast_affine_shapes_change_without_expanded_workspace_or_stale_coefficien
 fn cpu_scoped_layernorm_fusion_runs_broadcast_coefficients_with_one_admitted_buffer() {
     use onnx_runtime_ir::{Attribute, TensorData, WeightRef};
     let mut graph = Graph::new();
-    graph.opset_imports.insert(String::new(), 17);
+    graph.set_opset_import(String::new(), 17);
     let x = graph.create_named_value("X", DataType::Float32, static_shape([2, 3, 4]));
     let scale = graph.create_named_value("scale", DataType::Float32, static_shape([4]));
     let beta = graph.create_named_value("B", DataType::Float32, static_shape([]));
@@ -423,9 +423,9 @@ fn cpu_scoped_layernorm_fusion_runs_broadcast_coefficients_with_one_admitted_buf
             1,
             "the CPU EP must fuse the whole decomposition"
         );
-        let fused = session.graph().nodes.values().next().unwrap();
+        let fused = session.graph().nodes().values().next().unwrap();
         assert_eq!(fused.op_type, "LayerNormalization");
-        assert_eq!(fused.domain, "com.microsoft");
+        assert_eq!(fused.domain(), "com.microsoft");
         if budget < 96 {
             assert!(
                 session

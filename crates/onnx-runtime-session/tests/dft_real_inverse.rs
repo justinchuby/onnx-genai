@@ -5,7 +5,7 @@ use onnx_runtime_session::{InferenceSession, Tensor};
 
 fn roundtrip_graph(version: u64) -> Graph {
     let mut graph = Graph::new();
-    graph.opset_imports.insert(String::new(), version);
+    graph.set_opset_import(String::new(), version);
     let input = graph.create_named_value("signal", DataType::Float32, static_shape([2, 8, 1]));
     let spectrum = graph.create_named_value("spectrum", DataType::Float32, static_shape([2, 5, 2]));
     let output = graph.create_named_value("recovered", DataType::Float32, static_shape([2, 8, 1]));

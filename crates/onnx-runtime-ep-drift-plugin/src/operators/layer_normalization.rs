@@ -79,11 +79,11 @@ impl Spec {
     fn new(node: &Node, opset: u64, rank: usize) -> Result<Self> {
         if opset < 17
             || !matches!(
-                node.inputs.as_slice(),
+                node.inputs(),
                 [Some(_), Some(_)] | [Some(_), Some(_), _]
             )
             || !matches!(
-                node.outputs.as_slice(),
+                node.outputs(),
                 [Some(_)] | [Some(_), _] | [Some(_), _, _]
             )
             || node
@@ -115,8 +115,8 @@ impl Spec {
             kind: Kind::Layer,
             axis,
             epsilon,
-            bias: node.inputs.get(2).is_some_and(Option::is_some),
-            outputs: node.outputs.iter().map(Option::is_some).collect(),
+            bias: node.inputs().get(2).is_some_and(Option::is_some),
+            outputs: node.outputs().iter().map(Option::is_some).collect(),
         })
     }
 
@@ -131,7 +131,7 @@ impl Spec {
         let simplified = match node.op_type.as_str() {
             "RMSNormalization" if node.is_default_domain() && opset >= 23 => false,
             "SimplifiedLayerNormalization"
-                if opset >= 1 && (node.is_default_domain() || node.domain == "com.microsoft") =>
+                if opset >= 1 && (node.is_default_domain() || node.domain() == "com.microsoft") =>
             {
                 true
             }
@@ -151,7 +151,7 @@ impl Spec {
             _ => return None,
         };
         let ([Some(_), Some(_)], [Some(_), stats @ ..]) =
-            (node.inputs.as_slice(), node.outputs.as_slice())
+            (node.inputs(), node.outputs())
         else {
             return None;
         };
@@ -168,7 +168,7 @@ impl Spec {
             axis,
             epsilon: Self::epsilon(node)?,
             bias: false,
-            outputs: node.outputs.iter().map(Option::is_some).collect(),
+            outputs: node.outputs().iter().map(Option::is_some).collect(),
         })
     }
 
@@ -545,7 +545,7 @@ MAIN_FUNCTION($0) {{
 
     pub(super) fn claim_rms(node: &Node, graph: &Graph, opset: u64) -> Option<Self> {
         let ([Some(x), Some(scale)], [Some(y), stats @ ..]) =
-            (node.inputs.as_slice(), node.outputs.as_slice())
+            (node.inputs(), node.outputs())
         else {
             return None;
         };
@@ -621,7 +621,7 @@ MAIN_FUNCTION($0) {{
             _ => return None,
         };
         let ([Some(x), Some(scale), Some(bias)], [Some(y)]) =
-            (node.inputs.as_slice(), node.outputs.as_slice())
+            (node.inputs(), node.outputs())
         else {
             return None;
         };

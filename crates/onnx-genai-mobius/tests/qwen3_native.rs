@@ -290,16 +290,16 @@ fn assert_fixture(fixture: Fixture, dtype: DataType, wrong_control: bool) {
     assert_eq!(io.inputs.len(), 2 + 2 * fixture.head_dims.len());
     let mut wrong_graph = model.graph.clone();
     let replaced = wrong_graph
-        .nodes
+        .nodes()
         .iter()
         .filter_map(|(id, node)| {
-            if node.op_type != "RMSNormalization" || node.inputs.len() != 2 {
+            if node.op_type != "RMSNormalization" || node.inputs().len() != 2 {
                 return None;
             }
             let scale = model
                 .graph
-                .values
-                .get(node.inputs[1].unwrap())
+                .values()
+                .get(node.inputs()[1].unwrap())
                 .unwrap()
                 .name
                 .as_deref()
@@ -312,10 +312,10 @@ fn assert_fixture(fixture: Fixture, dtype: DataType, wrong_control: bool) {
         // Keep the deliberately wrong graph structurally valid: remove the
         // scale's actual consumer edge before changing the operator arity.
         wrong_graph.replace_input(id, 1, None);
-        let node = wrong_graph.node_mut(id);
-        node.op_type = "Identity".into();
-        node.inputs.truncate(1);
-        node.attributes.clear();
+        wrong_graph.truncate_inputs(id, 1);
+        let mut node = wrong_graph.node_mut(id);
+        node.set_op_type("Identity");
+        node.attributes_mut().clear();
     }
     assert_eq!(replaced.len(), 2 * fixture.head_dims.len());
     let mut session = InferenceSession::builder()

@@ -253,10 +253,9 @@ pub fn build_graph(
     // Always import a default-domain opset so shape inference / claim gates have
     // a base version, and additionally import the op's own (contrib) domain.
     graph
-        .opset_imports
-        .insert(String::new(), if domain.is_empty() { opset } else { 21 });
+        .set_opset_import(String::new(), if domain.is_empty() { opset } else { 21 });
     if !domain.is_empty() {
-        graph.opset_imports.insert(domain.to_string(), opset);
+        graph.set_opset_import(domain, opset);
     }
     let input_values = inputs
         .iter()
@@ -289,7 +288,7 @@ pub fn build_graph(
         })
         .collect::<Vec<_>>();
     let mut node = Node::new(NodeId(0), op, input_values, output_values.clone());
-    node.domain = domain.to_string();
+    node.set_domain(domain);
     for (name, value) in attrs {
         node.attributes.insert((*name).into(), value.clone());
     }

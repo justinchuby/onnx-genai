@@ -51,7 +51,7 @@ fn require_cuda() -> CudaExecutionProvider {
 
 fn standard_attention_kernel(ep: &CudaExecutionProvider) -> Box<dyn Kernel> {
     let mut graph = Graph::new();
-    graph.opset_imports.insert(String::new(), 23);
+    graph.set_opset_import(String::new(), 23);
     let q = graph.create_named_value(
         "q",
         DataType::Float32,

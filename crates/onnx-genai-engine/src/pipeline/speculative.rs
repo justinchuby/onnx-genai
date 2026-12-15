@@ -4918,7 +4918,7 @@ impl WorkflowRuntime {
             )
         })?;
         let (value_id, info) = graph
-            .values
+            .values()
             .iter()
             .find(|(_, value)| value.name.as_deref() == Some(source.initializer.as_str()))
             .with_context(|| {
@@ -5066,7 +5066,7 @@ impl WorkflowRuntime {
         )
         .with_context(|| format!("failed to read '{component}' to gather '{table}'"))?;
         let (value_id, info) = graph
-            .values
+            .values()
             .iter()
             .find(|(_, value)| value.name.as_deref() == Some(table))
             .with_context(|| {

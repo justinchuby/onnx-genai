@@ -37,7 +37,7 @@ fn kernel(
     opset: u64,
 ) -> Box<dyn Kernel> {
     let mut node = Node::new(NodeId(0), op, vec![], vec![]);
-    node.domain = domain.to_string();
+    node.set_domain(domain);
     for (name, value) in attrs {
         node.attributes.insert((*name).into(), value.clone());
     }

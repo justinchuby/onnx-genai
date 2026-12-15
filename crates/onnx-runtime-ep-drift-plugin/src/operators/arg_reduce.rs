@@ -16,10 +16,10 @@ impl ArgReduction {
         let [shape] = shapes else { return None };
         if !node.is_default_domain()
             || opset == 0
-            || node.inputs.len() != 1
-            || node.inputs[0].is_none()
-            || node.outputs.len() != 1
-            || node.outputs[0].is_none()
+            || node.inputs().len() != 1
+            || node.inputs()[0].is_none()
+            || node.outputs().len() != 1
+            || node.outputs()[0].is_none()
         {
             return None;
         }

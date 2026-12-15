@@ -6,7 +6,7 @@ use std::{path::PathBuf, sync::Arc};
 
 fn model() -> Graph {
     let mut graph = Graph::new();
-    graph.opset_imports.insert("".into(), 21);
+    graph.set_opset_import("", 21);
     let x = graph.create_named_value("x", DataType::Float32, static_shape([1, 3]));
     let w = graph.create_named_value("weight", DataType::Float32, static_shape([3, 2]));
     let y = graph.create_named_value("y", DataType::Float32, static_shape([1, 2]));

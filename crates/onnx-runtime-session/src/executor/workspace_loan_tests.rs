@@ -23,16 +23,14 @@ fn nested_workspace_graph() -> Graph {
         ));
         enclosing.add_output(output);
         enclosing
-            .subgraphs
-            .insert((NodeId(0), "then_branch".into()), graph.clone());
+            .set_subgraph(NodeId(0), "then_branch", graph.clone());
         enclosing
-            .subgraphs
-            .insert((NodeId(0), "else_branch".into()), graph);
+            .set_subgraph(NodeId(0), "else_branch", graph);
         graph = enclosing;
     }
-    graph.opset_imports.insert(String::new(), 17);
+    graph.set_opset_import(String::new(), 17);
     let condition = graph
-        .values
+        .values()
         .iter()
         .find(|(_, value)| value.name.as_deref() == Some("condition"))
         .unwrap()

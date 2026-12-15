@@ -93,7 +93,7 @@ fn projection_node(arithmetic: &str, bias: bool) -> Node {
         },
         vec![ValueId(3)],
     );
-    node.domain = onnx_runtime_ir::RUNTIME_DOMAIN.into();
+    node.set_domain(onnx_runtime_ir::RUNTIME_DOMAIN);
     for (name, value) in [
         ("K", Attribute::Int(K as i64)),
         ("N", Attribute::Int(N as i64)),

@@ -623,7 +623,7 @@ mod tests {
             );
             let attention = model
                 .graph
-                .nodes
+                .nodes()
                 .iter()
                 .map(|(_, n)| n)
                 .find(|n| n.op_type == "Attention")
@@ -636,7 +636,7 @@ mod tests {
                 attention.attributes["kv_num_heads"],
                 Attribute::Int(2)
             ));
-            assert_eq!(attention.inputs[3], None);
+            assert_eq!(attention.inputs()[3], None);
             for (past, present) in model
                 .decoder
                 .kv_inputs
@@ -647,7 +647,7 @@ mod tests {
                 for name in [past, present] {
                     let value = model
                         .graph
-                        .values
+                        .values()
                         .iter()
                         .map(|(_, v)| v)
                         .find(|v| v.name.as_deref() == Some(name.as_str()))
@@ -718,12 +718,12 @@ mod tests {
             )?;
             let attention = model
                 .graph
-                .nodes
+                .nodes()
                 .iter()
                 .find(|(_, node)| node.op_type == "Attention")
                 .unwrap()
                 .1;
-            assert_eq!(attention.inputs[3].is_some(), window == Some(2));
+            assert_eq!(attention.inputs()[3].is_some(), window == Some(2));
         }
         for (field, value) in [
             ("llama.attention.sliding_window_pattern", M::Uint32(2)),
@@ -765,7 +765,7 @@ mod tests {
             assert!(
                 model
                     .graph
-                    .nodes
+                    .nodes()
                     .iter()
                     .any(|(_, node)| node.op_type == "Attention")
             );
@@ -800,7 +800,7 @@ mod tests {
         )?;
         let rotary = model
             .graph
-            .nodes
+            .nodes()
             .iter()
             .filter(|(_, n)| n.op_type == "RotaryEmbedding")
             .collect::<Vec<_>>();
@@ -882,32 +882,32 @@ mod tests {
         }
         for node in model
             .graph
-            .nodes
+            .nodes()
             .values()
             .filter(|n| n.op_type == "RotaryEmbedding")
         {
-            let input = node.inputs[0].unwrap();
+            let input = node.inputs()[0].unwrap();
             let reshape = model
                 .graph
-                .nodes
+                .nodes()
                 .values()
                 .find(|producer| {
-                    producer.op_type == "Reshape" && producer.outputs.contains(&Some(input))
+                    producer.op_type == "Reshape" && producer.outputs().contains(&Some(input))
                 })
                 .expect("RoPE receives flattened normalized heads");
-            let normalized = reshape.inputs[0].unwrap();
+            let normalized = reshape.inputs()[0].unwrap();
             let rms = model
                 .graph
-                .nodes
+                .nodes()
                 .values()
                 .find(|producer| {
                     producer.op_type == "RMSNormalization"
-                        && producer.outputs.contains(&Some(normalized))
+                        && producer.outputs().contains(&Some(normalized))
                 })
                 .expect("head flatten follows actual per-head RMS");
             let scale = model
                 .graph
-                .value(rms.inputs[1].unwrap())
+                .value(rms.inputs()[1].unwrap())
                 .name
                 .as_deref()
                 .unwrap();
@@ -960,13 +960,13 @@ mod tests {
         let config = resolve_dense(&index, DenseProfile::Gemma, DataType::Float32, 4, 64)?;
         let model = lower(&config, 1024, 4096)?;
         assert_eq!(model.output_vocab, 13);
-        assert!(model.graph.nodes.values().any(|n| n.op_type == "Gelu"
+        assert!(model.graph.nodes().values().any(|n| n.op_type == "Gelu"
             && matches!(&n.attributes["approximate"], Attribute::String(v) if v == b"tanh")));
-        assert!(!model.graph.nodes.values().any(|n| n.op_type == "Swish"));
+        assert!(!model.graph.nodes().values().any(|n| n.op_type == "Swish"));
         assert!(
             model
                 .graph
-                .nodes
+                .nodes()
                 .values()
                 .filter(|n| n.op_type == "RotaryEmbedding")
                 .all(|n| matches!(n.attributes["interleaved"], Attribute::Int(0)))

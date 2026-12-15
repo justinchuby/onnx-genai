@@ -103,7 +103,7 @@ impl ExecutionProvider for AcceleratorEp {
                 workspace_planning: onnx_runtime_ep_api::WorkspacePlanning::Metadata,
                 cost: Cost::ZERO,
                 required_input_layouts: None,
-                output_layouts: vec![TensorLayout::contiguous(); op.outputs.len()],
+                output_layouts: vec![TensorLayout::contiguous(); op.outputs().len()],
             };
         }
         if self.allowed.contains(&op.op_type.as_str()) {
@@ -327,7 +327,7 @@ fn weights() -> Arc<WeightStore> {
 /// Build a unary op chain `x -> op0 -> op1 -> ... -> out`.
 fn build_chain(ops: &[&str]) -> Graph {
     let mut graph = Graph::new();
-    graph.opset_imports.insert(String::new(), 17);
+    graph.set_opset_import(String::new(), 17);
     let mut current = graph.create_named_value("x", DataType::Float32, static_shape([4]));
     graph.add_input(current);
     for (i, op) in ops.iter().enumerate() {
@@ -341,7 +341,7 @@ fn build_chain(ops: &[&str]) -> Graph {
 
 fn unique_chain_graph() -> Graph {
     let mut graph = Graph::new();
-    graph.opset_imports.insert(String::new(), 17);
+    graph.set_opset_import(String::new(), 17);
     let x = graph.create_named_value("x", DataType::Float32, static_shape([4]));
     graph.add_input(x);
     let relu = graph.create_named_value("relu", DataType::Float32, static_shape([4]));
@@ -414,7 +414,7 @@ fn inline_i64(dims: &[usize], data: &[i64]) -> WeightRef {
 
 fn add_relu_body(name: &str, inner_call: Option<&str>) -> ModelFunction {
     let mut body = Graph::new();
-    body.opset_imports.insert(String::new(), 17);
+    body.set_opset_import(String::new(), 17);
     let x = body.create_named_value("X", DataType::Float32, static_shape([4]));
     let b = body.create_named_value("B", DataType::Float32, static_shape([4]));
     body.add_input(x);
@@ -423,7 +423,7 @@ fn add_relu_body(name: &str, inner_call: Option<&str>) -> ModelFunction {
     match inner_call {
         Some(inner) => {
             let mut call = Node::new(NodeId(0), inner, vec![Some(x), Some(b)], vec![y]);
-            call.domain = "custom.domain".to_string();
+            call.set_domain("custom.domain");
             body.insert_node(call);
         }
         None => {
@@ -456,8 +456,8 @@ fn add_relu_body(name: &str, inner_call: Option<&str>) -> ModelFunction {
 
 fn kept_fused_add_relu_graph(nested: bool) -> Graph {
     let mut graph = Graph::new();
-    graph.opset_imports.insert(String::new(), 17);
-    graph.opset_imports.insert("custom.domain".to_string(), 1);
+    graph.set_opset_import(String::new(), 17);
+    graph.set_opset_import("custom.domain", 1);
     let x = graph.create_named_value("x", DataType::Float32, static_shape([4]));
     graph.add_input(x);
     let b = graph.create_named_value("b", DataType::Float32, static_shape([4]));
@@ -469,7 +469,7 @@ fn kept_fused_add_relu_graph(nested: bool) -> Graph {
         "FusedAddRelu"
     };
     let mut fused = Node::new(NodeId(0), op, vec![Some(x), Some(b)], vec![y]);
-    fused.domain = "custom.domain".to_string();
+    fused.set_domain("custom.domain");
     graph.insert_node(fused);
     graph.add_output(y);
     if nested {
@@ -492,7 +492,7 @@ fn kept_fused_add_relu_graph(nested: bool) -> Graph {
 
 fn primitive_add_relu_graph() -> Graph {
     let mut graph = Graph::new();
-    graph.opset_imports.insert(String::new(), 17);
+    graph.set_opset_import(String::new(), 17);
     let x = graph.create_named_value("x", DataType::Float32, static_shape([4]));
     graph.add_input(x);
     let b = graph.create_named_value("b", DataType::Float32, static_shape([4]));
@@ -512,7 +512,7 @@ fn primitive_add_relu_graph() -> Graph {
 
 fn op_count(graph: &Graph, op: &str) -> usize {
     graph
-        .nodes
+        .nodes()
         .iter()
         .filter(|(_, node)| node.op_type == op)
         .count()
@@ -818,7 +818,7 @@ fn attribute_parameterized_kept_function_binds_during_legalization() {
         .expect("formal attributes should bind during legalization");
     let legalized = plan.legalized_graph.as_ref().unwrap();
     let leaky = legalized
-        .nodes
+        .nodes()
         .iter()
         .find(|(_, node)| node.op_type == "LeakyRelu")
         .map(|(_, node)| node)
@@ -866,19 +866,19 @@ fn overloaded_model_function_legalizes_by_exact_identity() {
 
     let mut other = selected.clone();
     other.declaration.overload = "other".to_string();
-    let other_nodes: Vec<_> = other.body.nodes.keys().collect();
+    let other_nodes: Vec<_> = other.body.nodes().keys().collect();
     for node_id in other_nodes {
-        let node = other.body.node_mut(node_id);
+        let mut node = other.body.node_mut(node_id);
         if node.op_type == "Relu" {
-            node.op_type = "Abs".to_string();
+            node.set_op_type("Abs".to_string());
         }
     }
     selected.declaration.overload = "selected".to_string();
-    let graph_nodes: Vec<_> = graph.nodes.keys().collect();
+    let graph_nodes: Vec<_> = graph.nodes().keys().collect();
     for node_id in graph_nodes {
-        let node = graph.node_mut(node_id);
+        let mut node = graph.node_mut(node_id);
         if node.op_type == "FusedAddRelu" {
-            node.overload = "selected".to_string();
+            node.set_overload("selected".to_string());
         }
     }
     graph.model_functions.insert(other.key(), other);
@@ -1025,7 +1025,7 @@ fn fan_out_boundary_transfer_is_deduplicated() {
     // two separate CPU partitions on the same device. The Mlx->CPU transfer of
     // `y` must be materialized exactly once, not once per consumer.
     let mut graph = Graph::new();
-    graph.opset_imports.insert(String::new(), 17);
+    graph.set_opset_import(String::new(), 17);
     let x = graph.create_named_value("x", DataType::Float32, static_shape([4]));
     graph.add_input(x);
     let y = graph.create_named_value("y", DataType::Float32, static_shape([4]));
@@ -1101,7 +1101,7 @@ fn empty_graph_has_no_partitions() {
     // A graph with a single pass-through value (input == output) and no nodes:
     // no partitions, no transfers; execution returns the input unchanged.
     let mut graph = Graph::new();
-    graph.opset_imports.insert(String::new(), 17);
+    graph.set_opset_import(String::new(), 17);
     let v = graph.create_named_value("x", DataType::Float32, static_shape([3]));
     graph.add_input(v);
     graph.add_output(v);
@@ -1128,7 +1128,7 @@ fn empty_graph_has_no_partitions() {
 #[test]
 fn initializer_only_outputs_use_canonical_bytes_including_zero_size() {
     let mut graph = Graph::new();
-    graph.opset_imports.insert(String::new(), 17);
+    graph.set_opset_import(String::new(), 17);
     let values = graph.create_named_value("values", DataType::Int64, static_shape([3]));
     graph.set_initializer(values, inline_i64(&[3], &[7, -2, 99]));
     graph.add_output(values);
@@ -1170,7 +1170,7 @@ fn initializer_only_outputs_use_canonical_bytes_including_zero_size() {
 #[test]
 fn initializer_consumed_by_partition_and_returned_as_output_is_not_a_transfer() {
     let mut graph = Graph::new();
-    graph.opset_imports.insert(String::new(), 17);
+    graph.set_opset_import(String::new(), 17);
     let x = graph.create_named_value("x", DataType::Float32, static_shape([4]));
     graph.add_input(x);
     let bias = graph.create_named_value("bias", DataType::Float32, static_shape([4]));
@@ -1371,7 +1371,7 @@ fn ordered_session_prefers_first_whole_graph_provider() {
 fn ordered_session_can_select_a_whole_provider_for_symbolic_shapes() {
     let mut graph = build_chain(&["Relu", "Abs"]);
     let n = graph.create_symbol(Some("n".into()));
-    let values = graph.values.iter().map(|(id, _)| id).collect::<Vec<_>>();
+    let values = graph.values().iter().map(|(id, _)| id).collect::<Vec<_>>();
     for id in values {
         graph.value_mut(id).set_shape(vec![onnx_runtime_ir::Dim::Symbolic(n)]);
     }
@@ -1461,7 +1461,7 @@ fn ordered_executor_keeps_automatic_cuda_string_split_but_not_in_strict_mode() {
 
 fn if_with_captured_inputs(cond_name: &str, then_branch: Graph, else_branch: Graph) -> Graph {
     let mut graph = Graph::new();
-    graph.opset_imports.insert(String::new(), 17);
+    graph.set_opset_import(String::new(), 17);
     let x = graph.create_named_value("x", DataType::Float32, static_shape([4]));
     let cond = graph.create_named_value(cond_name, DataType::Bool, vec![]);
     let output = graph.create_named_value("y", DataType::Float32, static_shape([4]));
@@ -1471,8 +1471,8 @@ fn if_with_captured_inputs(cond_name: &str, then_branch: Graph, else_branch: Gra
     let node = graph.insert_node(Node::new(NodeId(0), "If", vec![Some(cond)], vec![output]));
     for (attribute, mut branch) in [("then_branch", then_branch), ("else_branch", else_branch)] {
         branch.set_inputs(vec![]);
-        branch.opset_imports.clear();
-        graph.subgraphs.insert((node, attribute.into()), branch);
+        branch.clear_opset_imports();
+        graph.set_subgraph(node, attribute, branch);
     }
     graph
 }
@@ -1850,7 +1850,7 @@ fn strict_cuda_declines_text_before_partition_execution() {
 #[test]
 fn equal_string_strict_cuda_declines_and_hetero_transfers_only_bool() {
     let mut graph = Graph::new();
-    graph.opset_imports.insert(String::new(), 19);
+    graph.set_opset_import(String::new(), 19);
     let lhs = graph.create_named_value("lhs", DataType::String, static_shape([2, 1]));
     let rhs = graph.create_named_value("rhs", DataType::String, static_shape([3]));
     graph.add_input(lhs);
@@ -1962,7 +1962,7 @@ fn producerless_string_output_keeps_cuda_nodes_and_declines_strict_cuda() {
 
 fn string_then_numeric_graph() -> Graph {
     let mut graph = build_chain(&["Neg"]);
-    graph.opset_imports.insert(String::new(), 20);
+    graph.set_opset_import(String::new(), 20);
     let input = graph.create_named_value("text", DataType::String, static_shape([4]));
     graph.add_input(input);
     let joined = graph.create_named_value("joined", DataType::String, static_shape([4]));
@@ -2156,7 +2156,7 @@ fn view_producing_kernel_is_rejected_before_partition_execution() {
 #[test]
 fn transpose_packed_cpu_is_admitted_by_heterogeneous_preflight() {
     let mut graph = Graph::new();
-    graph.opset_imports.insert(String::new(), 25);
+    graph.set_opset_import(String::new(), 25);
     let x = graph.create_named_value("x", DataType::Uint2, static_shape([3, 5]));
     let y = graph.create_named_value("y", DataType::Uint2, static_shape([5, 3]));
     graph.add_input(x);
@@ -2242,7 +2242,7 @@ fn real_cuda_device_workspace_unique_hits_the_generic_gate() {
 #[test]
 fn host_kernel_sized_nms_is_rejected_despite_static_declared_output() {
     let mut graph = Graph::new();
-    graph.opset_imports.insert(String::new(), 17);
+    graph.set_opset_import(String::new(), 17);
     let boxes = graph.create_named_value("boxes", DataType::Float32, static_shape([1, 3, 4]));
     graph.add_input(boxes);
     let scores = graph.create_named_value("scores", DataType::Float32, static_shape([1, 1, 3]));
@@ -2287,13 +2287,13 @@ fn host_kernel_sized_nms_is_rejected_despite_static_declared_output() {
 #[test]
 fn device_workspace_kernel_sized_policy_hits_the_same_capability_gate() {
     let mut graph = Graph::new();
-    graph.opset_imports.insert(String::new(), 17);
-    graph.opset_imports.insert("test.dynamic".into(), 1);
+    graph.set_opset_import(String::new(), 17);
+    graph.set_opset_import("test.dynamic", 1);
     let x = graph.create_named_value("x", DataType::Float32, static_shape([4]));
     graph.add_input(x);
     let dynamic = graph.create_named_value("dynamic", DataType::Float32, static_shape([4]));
     let mut node = Node::new(NodeId(0), "RuntimeSized", vec![Some(x)], vec![dynamic]);
-    node.domain = "test.dynamic".into();
+    node.set_domain("test.dynamic");
     graph.insert_node(node);
     let output = graph.create_named_value("output", DataType::Float32, static_shape([4]));
     graph.insert_node(Node::new(

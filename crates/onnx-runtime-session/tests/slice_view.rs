@@ -58,7 +58,7 @@ fn op(
     out_dims: &[usize],
     attrs: &[(&str, Attribute)],
 ) -> ValueId {
-    g.opset_imports.entry(String::new()).or_insert(17);
+    g.ensure_opset_import(String::new(), 17);
     let out = g.create_value(out_dtype, static_shape(out_dims.iter().copied()));
     let mut node = Node::new(
         NodeId(0),

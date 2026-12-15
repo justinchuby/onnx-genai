@@ -79,7 +79,7 @@ fn model_node(
     with_bias: bool,
 ) -> (Graph, NodeId) {
     let mut graph = Graph::new();
-    graph.opset_imports.insert(DOMAIN.into(), 1);
+    graph.set_opset_import(DOMAIN, 1);
     let a = graph.create_named_value(
         "A",
         DataType::Float32,
@@ -104,7 +104,7 @@ fn model_node(
         static_shape(output_shape.iter().copied()),
     );
     let mut node = Node::new(NodeId(0), "BlockQuantizedMatMul", inputs, vec![output]);
-    node.domain = DOMAIN.into();
+    node.set_domain(DOMAIN);
     node.attributes.insert("K".into(), Attribute::Int(k as i64));
     node.attributes.insert("N".into(), Attribute::Int(n as i64));
     node.attributes.insert(

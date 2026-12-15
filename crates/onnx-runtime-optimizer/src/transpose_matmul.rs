@@ -18,10 +18,10 @@ pub(crate) fn recognize(graph: &Graph, matmul: &Node) -> Option<ClosedReplacemen
     {
         return None;
     }
-    let [Some(left), Some(right)] = matmul.inputs.as_slice() else {
+    let [Some(left), Some(right)] = matmul.inputs() else {
         return None;
     };
-    let [Some(output)] = matmul.outputs.as_slice() else {
+    let [Some(output)] = matmul.outputs() else {
         return None;
     };
     let transpose = graph.node(graph.value(*right).producer()?);
@@ -30,11 +30,11 @@ pub(crate) fn recognize(graph: &Graph, matmul: &Node) -> Option<ClosedReplacemen
         || !transpose.overload.is_empty()
         || transpose.has_runtime_artifact()
         || transpose.attributes.keys().any(|key| key != "perm")
-        || transpose.outputs.as_slice() != [Some(*right)]
+        || transpose.outputs() != [Some(*right)]
     {
         return None;
     }
-    let [Some(source)] = transpose.inputs.as_slice() else {
+    let [Some(source)] = transpose.inputs() else {
         return None;
     };
     let shape = graph.value(*source).tensor_shape()?;
@@ -55,19 +55,19 @@ pub(crate) fn recognize(graph: &Graph, matmul: &Node) -> Option<ClosedReplacemen
         _ => return None,
     }
     let mut replacement = Node::new(
-        matmul.id,
+        matmul.id(),
         "FusedMatMul",
         vec![Some(*left), Some(*source)],
         vec![*output],
     );
-    replacement.domain = "com.microsoft".into();
+    replacement.set_domain("com.microsoft");
     replacement.version = Some(1);
     replacement.name.clone_from(&matmul.name);
     replacement
         .attributes
         .insert("transB".into(), Attribute::Int(1));
     Some(ClosedReplacement {
-        source_nodes: vec![transpose.id, matmul.id],
+        source_nodes: vec![transpose.id(), matmul.id()],
         replacement,
     })
 }
@@ -85,7 +85,7 @@ impl OptimizationPass for TransposeMatMulFusion {
             .flatten()
             .collect();
         Ok(graph
-            .nodes
+            .nodes()
             .values()
             .filter_map(|node| {
                 let proposal = recognize(graph, node)?;
@@ -111,9 +111,7 @@ impl OptimizationPass for TransposeMatMulFusion {
             let outputs = graph.outputs().iter().copied().collect();
             graph.replace_node_groups(groups, &outputs);
             graph
-                .opset_imports
-                .entry("com.microsoft".into())
-                .or_insert(1);
+                .ensure_opset_import("com.microsoft", 1);
         }
         Ok(())
     }
@@ -127,7 +125,7 @@ mod tests {
     #[test]
     fn transpose_matmul_keeps_escaping_and_packed_rhs_intact() {
         let mut graph = Graph::new();
-        graph.opset_imports.insert(String::new(), 18);
+        graph.set_opset_import(String::new(), 18);
         let left = graph.create_named_value("a", DataType::Float32, static_shape([2, 1, 32]));
         let raw = graph.create_named_value("b", DataType::Float32, static_shape([5, 32]));
         let transposed = graph.create_value(DataType::Float32, static_shape([32, 5]));
@@ -164,10 +162,10 @@ mod tests {
 
         let proposal = pass.closed_replacements(&graph).unwrap().pop().unwrap();
         assert_eq!(proposal.source_nodes.len(), 2);
-        assert_eq!(proposal.replacement.inputs, [Some(left), Some(raw)]);
+        assert_eq!(proposal.replacement.inputs(), [Some(left), Some(raw)]);
         pass.run(&mut graph, &PassContext::new()).unwrap();
-        assert_eq!(graph.nodes.len(), 1);
-        assert_eq!(graph.nodes.values().next().unwrap().op_type, "FusedMatMul");
+        assert_eq!(graph.nodes().len(), 1);
+        assert_eq!(graph.nodes().values().next().unwrap().op_type, "FusedMatMul");
         graph.validate().unwrap();
     }
 }

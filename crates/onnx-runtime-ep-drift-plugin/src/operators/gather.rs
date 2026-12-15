@@ -14,9 +14,9 @@ impl GatherShape {
         if node.op_type != "Gather"
             || !node.is_default_domain()
             || opset < 1
-            || node.inputs.len() != 2
-            || node.inputs.iter().any(Option::is_none)
-            || node.outputs.len() != 1
+            || node.inputs().len() != 2
+            || node.inputs().iter().any(Option::is_none)
+            || node.outputs().len() != 1
             || node.attributes.keys().any(|name| name != "axis")
         {
             return None;
@@ -169,8 +169,8 @@ impl GatherNd {
         if node.op_type != "GatherND"
             || !node.is_default_domain()
             || opset < 11
-            || !matches!(node.inputs.as_slice(), [Some(_), Some(_)])
-            || node.outputs.len() != 1
+            || !matches!(node.inputs(), [Some(_), Some(_)])
+            || node.outputs().len() != 1
             || node.attributes.keys().any(|key| key != "batch_dims")
         {
             return None;

@@ -139,7 +139,7 @@ const ORACLE: [f32; 128] = [
 fn graph() -> Graph {
     let mut graph = Graph::new();
     graph.ir_version = Some(10);
-    graph.opset_imports.insert(String::new(), 17);
+    graph.set_opset_import(String::new(), 17);
     graph
 }
 fn random(
@@ -182,7 +182,7 @@ fn if_session_with_seed(seed: Option<f32>) -> InferenceSession {
             body.create_named_value("data", DataType::Float32, vec![Dim::Symbolic(width)]);
         let output = random(&mut body, captured, vec![Dim::Symbolic(width)], seed);
         body.add_output(output);
-        root.subgraphs.insert((branch, attribute.into()), body);
+        root.set_subgraph(branch, attribute, body);
     }
     root.add_output(output);
     InferenceSession::from_graph(root).unwrap()
@@ -319,7 +319,7 @@ fn loop_graph() -> Graph {
     let next = random(&mut body, carried, vec![Dim::Symbolic(width)], Some(7.0));
     body.add_output(keep);
     body.add_output(next);
-    root.subgraphs.insert((owner, "body".into()), body);
+    root.set_subgraph(owner, "body", body);
     root.add_output(output);
     root
 }
@@ -394,7 +394,7 @@ fn scan_session() -> InferenceSession {
     body.add_input(row);
     let next = random(&mut body, row, vec![Dim::Symbolic(width)], Some(7.0));
     body.add_output(next);
-    root.subgraphs.insert((owner, "body".into()), body);
+    root.set_subgraph(owner, "body", body);
     root.add_output(output);
     InferenceSession::from_graph(root).unwrap()
 }
@@ -478,16 +478,16 @@ fn initialized_unseeded_branch_keys_and_counters_restore_without_reseeding() {
 
 fn nested_loop_session() -> InferenceSession {
     let mut root = loop_graph();
-    let body = root.subgraphs.get_mut(&(NodeId(0), "body".into())).unwrap();
+    let body = root.subgraph_mut(NodeId(0), &"body".into()).unwrap();
     let random_id = body
-        .nodes
+        .nodes()
         .iter()
         .find(|(_, node)| node.op_type == "RandomUniformLike")
         .unwrap()
         .0;
-    let output = body.node(random_id).outputs[0].unwrap();
+    let output = body.node(random_id).outputs()[0].unwrap();
     let condition = body
-        .values
+        .values()
         .iter()
         .find(|(_, value)| value.name.as_deref() == Some("condition"))
         .unwrap()
@@ -503,7 +503,7 @@ fn nested_loop_session() -> InferenceSession {
             branch.create_named_value("carried", DataType::Float32, vec![Dim::Symbolic(width)]);
         let output = random(&mut branch, carried, vec![Dim::Symbolic(width)], Some(7.0));
         branch.add_output(output);
-        body.subgraphs.insert((random_id, attribute.into()), branch);
+        body.set_subgraph(random_id, attribute, branch);
     }
     InferenceSession::from_graph(root).unwrap()
 }

@@ -67,7 +67,7 @@ fn run_gather(
     index_shape: &[usize],
 ) -> Vec<f32> {
     let mut graph = Graph::new();
-    graph.opset_imports.insert(String::new(), 13);
+    graph.set_opset_import(String::new(), 13);
     let data_value = graph.create_named_value(
         "data",
         DataType::Float32,
@@ -234,7 +234,7 @@ fn captured_gather_and_reduce_axes_latch_dynamic_bounds_changes() {
     let device = ep.device_id();
 
     let mut gather_graph = Graph::new();
-    gather_graph.opset_imports.insert(String::new(), 13);
+    gather_graph.set_opset_import(String::new(), 13);
     let data = gather_graph.create_named_value("data", DataType::Float32, static_shape([4]));
     let indices = gather_graph.create_named_value("indices", DataType::Int64, static_shape([1]));
     let gathered =
@@ -304,7 +304,7 @@ fn captured_gather_and_reduce_axes_latch_dynamic_bounds_changes() {
     reset_capture_error_for_isolated_test(runtime).unwrap();
 
     let mut reduce_graph = Graph::new();
-    reduce_graph.opset_imports.insert(String::new(), 13);
+    reduce_graph.set_opset_import(String::new(), 13);
     let reduce_data =
         reduce_graph.create_named_value("data", DataType::Int64, static_shape([1, 4]));
     let axes = reduce_graph.create_named_value("axes", DataType::Int64, static_shape([1]));
@@ -391,7 +391,7 @@ fn captured_gather_and_reduce_axes_latch_dynamic_bounds_changes() {
 fn run_shape(ep: &CudaExecutionProvider, start: i64, end: Option<i64>) -> Vec<i64> {
     let input_shape = [2, 3, 5, 7];
     let mut graph = Graph::new();
-    graph.opset_imports.insert(String::new(), 15);
+    graph.set_opset_import(String::new(), 15);
     let input = graph.create_named_value("input", DataType::Float32, static_shape(input_shape));
     let dims = &input_shape[(if start < 0 { start + 4 } else { start }).clamp(0, 4) as usize
         ..(end.unwrap_or(4).let_clamp(4)) as usize];
@@ -466,7 +466,7 @@ fn run_constant(
     shape: &[usize],
 ) -> Vec<u8> {
     let mut graph = Graph::new();
-    graph.opset_imports.insert(String::new(), 13);
+    graph.set_opset_import(String::new(), 13);
     let output = graph.create_named_value("output", dtype, static_shape(shape.iter().copied()));
     let mut node = Node::new(NodeId(0), "Constant", vec![], vec![output]);
     node.attributes.insert("value".into(), value);

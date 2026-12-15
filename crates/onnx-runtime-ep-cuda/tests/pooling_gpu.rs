@@ -67,10 +67,10 @@ fn run_model_with(
 ) -> Vec<f32> {
     let graph = model.graph;
     let node = graph.node(node_id);
-    let input_id = node.inputs[0].unwrap();
-    let output_id = node.outputs[0].unwrap();
-    let input_shape = as_static_shape(&graph.value(input_id).shape()).unwrap();
-    let output_shape = as_static_shape(&graph.value(output_id).shape()).unwrap();
+    let input_id = node.inputs()[0].unwrap();
+    let output_id = node.outputs()[0].unwrap();
+    let input_shape = as_static_shape(graph.value(input_id).shape()).unwrap();
+    let output_shape = as_static_shape(graph.value(output_id).shape()).unwrap();
     let dtype = graph.value(input_id).dtype();
     let input_bytes = tensor_bytes(dtype, values);
     let input_buf = ep.allocate(input_bytes.len(), 256).unwrap();
@@ -104,7 +104,7 @@ fn run_model_with(
         &output_strides,
         device,
     );
-    let opset = graph.opset_imports[""];
+    let opset = graph.opset_imports()[""];
     assert!(
         ep.supports_op(
             node,
@@ -337,10 +337,10 @@ fn cudnn_averagepool_padding_count_modes_match_cpu() {
         );
         let model = Model::new(&graph);
         assert_close(&run_model(&ep, &model, node, &input), &expected, 1e-5);
-        graph.opset_imports.insert(String::new(), 19);
+        graph.set_opset_import(String::new(), 19);
         graph
             .node_mut(node)
-            .attributes
+            .attributes_mut()
             .insert("dilations".into(), Attribute::Ints(vec![1, 1]));
         assert_close(
             &run_model(&ep, &Model::new(&graph), node, &input),
@@ -376,7 +376,7 @@ fn cuda_window_pool_bf16_starts_at_opset_22_and_stays_device_resident() {
             [0, 0, 0, 0],
             None,
         );
-        graph.opset_imports.insert(String::new(), 21);
+        graph.set_opset_import(String::new(), 21);
         let legacy = ep.supports_op(
             graph.node(node_id),
             21,
@@ -390,7 +390,7 @@ fn cuda_window_pool_bf16_starts_at_opset_22_and_stays_device_resident() {
             "{op_type}: {reason}"
         );
 
-        graph.opset_imports.insert(String::new(), 22);
+        graph.set_opset_import(String::new(), 22);
         assert_close(
             &run_model(&ep, &Model::new(&graph), node_id, &input),
             &expected,
@@ -420,11 +420,11 @@ fn averagepool_legacy_and_dilated_eager_latency() {
             [pad; 4],
             None,
         );
-        graph.opset_imports.insert(String::new(), opset);
+        graph.set_opset_import(String::new(), opset);
         if let Some(dilation) = dilation {
             graph
                 .node_mut(node)
-                .attributes
+                .attributes_mut()
                 .insert("dilations".into(), Attribute::Ints(vec![dilation; 2]));
         }
         let mut us = 0.0;
@@ -495,10 +495,10 @@ fn cuda_lp_pool_shared_window_keeps_power_reduction() {
         [0, 0],
         None,
     );
-    graph.opset_imports.insert(String::new(), 18);
+    graph.set_opset_import(String::new(), 18);
     graph
         .node_mut(node)
-        .attributes
+        .attributes_mut()
         .insert("dilations".into(), Attribute::Ints(vec![2]));
     assert_close(
         &run_model(&ep, &Model::new(&graph), node, &[-3., -5., 4., 12.]),
@@ -526,7 +526,7 @@ fn cuda_averagepool_claims_only_supported_dilated_variants() {
     );
     graph
         .node_mut(id)
-        .attributes
+        .attributes_mut()
         .insert("dilations".into(), Attribute::Ints(vec![2, 2]));
     let node = graph.node(id);
     let error = match ep.get_kernel(node, &[vec![1, 1, 4, 4]], 18) {

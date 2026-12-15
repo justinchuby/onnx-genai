@@ -142,7 +142,7 @@ fn model(graph: onnx_runtime_ir::onnx::GraphProto, opset: i64) -> Vec<u8> {
 
 fn find(graph: &Graph, name: &str) -> onnx_runtime_ir::ValueId {
     graph
-        .values
+        .values()
         .iter()
         .find(|(_, v)| v.name.as_deref() == Some(name))
         .map(|(id, _)| id)
@@ -255,7 +255,7 @@ fn matmul_add_layernorm_chain() {
     let graph = onnx_runtime_loader::load_model_bytes(&bytes, &Default::default()).expect("load");
 
     // Opset imports populated.
-    assert_eq!(graph.opset_imports.get(""), Some(&17));
+    assert_eq!(graph.opset_imports().get(""), Some(&17));
 
     // Structure: 3 nodes; X is the only graph input; Y the only output.
     assert_eq!(graph.num_nodes(), 3);
@@ -495,7 +495,7 @@ fn tensor_list_attribute_is_preserved() {
     let bytes = model(g, 17);
     let graph = onnx_runtime_loader::load_model_bytes(&bytes, &Default::default())
         .expect("load tensor-list attribute");
-    let node = graph.nodes.values().next().expect("node");
+    let node = graph.nodes().values().next().expect("node");
     assert!(matches!(
         node.attr("vals"),
         Some(Attribute::Tensors(tensors))
@@ -931,7 +931,7 @@ fn bert_toy_optimized_every_value_resolves() {
         "LayerNormalization",
     ];
 
-    for vid in graph.values.keys() {
+    for vid in graph.values().keys() {
         let v = graph.value(vid);
         let producer_op = v.producer().map(|n| graph.node(n).op_type.clone());
         if v.shape().is_empty() {
@@ -1041,12 +1041,12 @@ fn loop_body_records_formal_io_and_inline_initializer_when_attr_type_is_omitted(
     let loaded = onnx_runtime_loader::load_model_bytes(&model(graph, 17), &Default::default())
         .expect("load Loop with structural body metadata");
     let (loop_id, _) = loaded
-        .nodes
+        .nodes()
         .iter()
         .find(|(_, node)| node.op_type == "Loop")
         .expect("Loop node");
     let body = loaded
-        .subgraphs
+        .subgraphs()
         .get(&(loop_id, "body".into()))
         .expect("Loop body");
 
@@ -1342,15 +1342,15 @@ fn ai_ggml_mul_mat_id_preserves_source_and_lowers_for_execution() {
     let bytes = model.encode_to_vec();
     let source = onnx_runtime_loader::load_model_ir_bytes(&bytes, &Default::default()).unwrap();
     assert_eq!(
-        source.nodes.iter().next().unwrap().1.domain,
+        source.nodes().iter().next().unwrap().1.domain(),
         ai_ggml::DOMAIN
     );
     let execution = onnx_runtime_loader::load_model_bytes(&bytes, &Default::default()).unwrap();
-    let lowered = execution.nodes.iter().next().unwrap().1;
+    let lowered = execution.nodes().iter().next().unwrap().1;
     assert_eq!(execution.num_nodes(), 1);
-    assert_eq!(lowered.domain, RUNTIME_DOMAIN);
+    assert_eq!(lowered.domain(), RUNTIME_DOMAIN);
     assert_eq!(lowered.op_type, quantized_grouped::PACKED_OP);
-    assert!(execution.is_initializer(lowered.inputs[1].unwrap()));
+    assert!(execution.is_initializer(lowered.inputs()[1].unwrap()));
 
     model.opset_import[0].version = 2;
     let error = onnx_runtime_loader::load_model_bytes(&model.encode_to_vec(), &Default::default())

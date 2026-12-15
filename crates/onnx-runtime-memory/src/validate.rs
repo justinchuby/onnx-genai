@@ -81,7 +81,7 @@ where
     }
 
     // (3): every view's last use is covered by its source owner's interval.
-    for vid in graph.values.keys() {
+    for vid in graph.values().keys() {
         if !view_map.is_view(vid) {
             continue;
         }

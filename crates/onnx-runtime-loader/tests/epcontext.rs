@@ -314,7 +314,7 @@ fn epcontext_output_shape_is_opaque_and_preserved() {
 
     // Find Y and confirm its declared shape survived.
     let y = graph
-        .values
+        .values()
         .iter()
         .find(|(_, v)| v.name.as_deref() == Some("Y"))
         .map(|(id, _)| id)

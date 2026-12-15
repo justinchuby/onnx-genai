@@ -745,7 +745,7 @@ fn qmoe_node(fixture: &Fixture) -> (Graph, NodeId, [usize; 2]) {
     let shape = fixture.shape;
     let rows = fixture.x.len() / shape.hidden;
     let mut graph = Graph::new();
-    graph.opset_imports.insert("com.microsoft".into(), 1);
+    graph.set_opset_import("com.microsoft", 1);
     let shapes: Vec<(DataType, Vec<usize>)> = vec![
         (DataType::Float32, vec![rows, shape.hidden]),
         (DataType::Float32, vec![rows, shape.experts]),
@@ -791,7 +791,7 @@ fn qmoe_node(fixture: &Fixture) -> (Graph, NodeId, [usize; 2]) {
         Some(values[8]),
     ];
     let mut node = Node::new(NodeId(0), "QMoE", full_values, vec![output]);
-    node.domain = "com.microsoft".into();
+    node.set_domain("com.microsoft");
     for (name, value) in [
         ("expert_weight_bits", Attribute::Int(BITS as i64)),
         ("block_size", Attribute::Int(BLOCK_SIZE as i64)),

@@ -11,7 +11,7 @@ fn infer(ctx: &mut InferenceContext) -> Result<(), ShapeInferError> {
         detail,
     };
     let op = Op::from_node(ctx.node).map_err(&invalid)?;
-    let dtypes = (0..ctx.node.inputs.len())
+    let dtypes = (0..ctx.node.inputs().len())
         .map(|i| ctx.input_dtype(i).unwrap_or(DataType::Undefined))
         .collect::<Vec<_>>();
     op.validate_dtypes(&dtypes).map_err(&invalid)?;

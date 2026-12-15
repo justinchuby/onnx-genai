@@ -12,10 +12,10 @@ pub(super) enum WordLayout {
 
 impl WordLayout {
     pub(super) fn for_node(node: &Node, opset: u64) -> Option<Self> {
-        if !node.is_default_domain() || node.outputs.len() != 1 {
+        if !node.is_default_domain() || node.outputs().len() != 1 {
             return None;
         }
-        if matches!(node.inputs.as_slice(), [Some(_)]) {
+        if matches!(node.inputs(), [Some(_)]) {
             return match node.op_type.as_str() {
                 "Squeeze" if opset >= 1 && node.attributes.is_empty() => Some(Self::SqueezeAll),
                 "Identity" if opset >= 1 && node.attributes.is_empty() => Some(Self::Identity),
@@ -30,7 +30,7 @@ impl WordLayout {
                 _ => None,
             };
         }
-        if !matches!(node.inputs.as_slice(), [Some(_), Some(_)]) {
+        if !matches!(node.inputs(), [Some(_), Some(_)]) {
             return None;
         }
         match node.op_type.as_str() {

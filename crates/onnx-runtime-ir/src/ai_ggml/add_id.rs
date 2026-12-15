@@ -109,8 +109,7 @@ pub(super) fn lower(graph: &mut Graph, node: &Node) -> Result<Node, String> {
     );
     let bias = emit_float_node(graph, "Gather", 13, vec![Some(*bias), Some(indices)]);
     if let Some(gather) = graph.value(bias).producer {
-        graph.node_mut(gather).name =
-            "AddId route IDs must be -1 or inside the expert bias bank".into();
+        graph.node_mut(gather).set_name("AddId route IDs must be -1 or inside the expert bias bank");
     }
     let axis = int64_vector(graph, &[2]);
     let bias = emit_float_node(graph, "Squeeze", 13, vec![Some(bias), Some(axis)]);

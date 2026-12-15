@@ -19,8 +19,8 @@ pub(super) fn operation(node: &Node, opset: u64) -> Option<Operation> {
     if !node.is_default_domain()
         || opset < 29
         || !node.attributes.is_empty()
-        || !matches!(node.inputs.as_slice(), [Some(_)])
-        || !matches!(node.outputs.as_slice(), [Some(_)])
+        || !matches!(node.inputs(), [Some(_)])
+        || !matches!(node.outputs(), [Some(_)])
     {
         return None;
     }

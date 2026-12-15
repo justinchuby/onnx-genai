@@ -225,7 +225,7 @@ fn fallback_graph_claim_preserves_original_boundary_and_executor_scope() {
             GraphKernelRequest {
                 graph: &graph,
                 node,
-                inputs: &node.inputs,
+                inputs: node.inputs(),
                 initializer_resolver: Some(&resolver),
                 execution_resources: Some(&resources),
                 scope: GraphKernelScope::Executor {
@@ -243,7 +243,7 @@ fn fallback_graph_claim_preserves_original_boundary_and_executor_scope() {
     let seen = seen.as_ref().unwrap();
     assert_eq!(seen.graph, std::ptr::from_ref(&graph) as usize);
     assert_eq!(seen.node, std::ptr::from_ref(node) as usize);
-    assert_eq!(seen.inputs, node.inputs);
+    assert_eq!(seen.inputs, node.inputs());
     assert_eq!(seen.shapes, shapes);
     assert_eq!(seen.opset, 29);
     assert_eq!(seen.scope, (11, 22, 33));
@@ -274,8 +274,8 @@ fn fallback_graph_claim_rejects_duplicates_missing_and_plugin_owned_nodes() {
             .to_string()
             .contains("missing graph node")
     );
-    graph.node_mut(id).domain = PLUGIN_FUSED_DOMAIN.into();
-    graph.node_mut(id).op_type = PLUGIN_FUSED_OP.into();
+    graph.node_mut(id).set_domain(PLUGIN_FUSED_DOMAIN);
+    graph.node_mut(id).set_op_type(PLUGIN_FUSED_OP);
     *cpu.claims.lock().unwrap() = vec![id];
     assert!(
         wrapper
@@ -330,7 +330,7 @@ fn strict_plugin_never_claims_or_compiles_fallback_graph_nodes() {
             GraphKernelRequest {
                 graph: &graph,
                 node,
-                inputs: &node.inputs,
+                inputs: node.inputs(),
                 initializer_resolver: None,
                 execution_resources: None,
                 scope: GraphKernelScope::Unscoped,
@@ -348,15 +348,15 @@ fn strict_plugin_never_claims_or_compiles_fallback_graph_nodes() {
 fn partition_diagnostics_require_an_actual_compiled_runtime_artifact() {
     let (mut graph, id) = graph();
     assert!(crate::plugin_interop::plugin_shape_graph(graph.node(id)).is_none());
-    let node = graph.node_mut(id);
-    node.op_type = PLUGIN_FUSED_OP.into();
-    node.domain = onnx_runtime_ir::RUNTIME_DOMAIN.into();
-    node.attributes.insert(
+    let mut node = graph.node_mut(id);
+    node.set_op_type(PLUGIN_FUSED_OP);
+    node.set_domain(onnx_runtime_ir::RUNTIME_DOMAIN);
+    node.attributes_mut().insert(
         "shape_graph".into(),
         onnx_runtime_ir::Attribute::String(b"model-authored".to_vec()),
     );
     // Neither model attributes nor an arbitrary retained Graph can impersonate
     // the private artifact installed by actual plugin compilation.
     node.set_runtime_artifact(Arc::new(Graph::new()));
-    assert!(crate::plugin_interop::plugin_shape_graph(node).is_none());
+    assert!(crate::plugin_interop::plugin_shape_graph(&node).is_none());
 }

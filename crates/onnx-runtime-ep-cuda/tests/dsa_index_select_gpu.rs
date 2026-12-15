@@ -147,7 +147,7 @@ impl From<Case> for PerfInputShape {
 /// `[query, key, weights, attention_bias]`. All four inputs are required.
 fn build_node(inputs: &[Option<HostTensor>], case: Case) -> (Graph, NodeId, Vec<OutputSpec>) {
     let mut graph = Graph::new();
-    graph.opset_imports.insert(DOMAIN.into(), 1);
+    graph.set_opset_import(DOMAIN, 1);
     let node_inputs: Vec<Option<_>> = inputs
         .iter()
         .enumerate()
@@ -176,7 +176,7 @@ fn build_node(inputs: &[Option<HostTensor>], case: Case) -> (Graph, NodeId, Vec<
     }];
 
     let mut node = Node::new(NodeId(0), "DsaIndexSelect", node_inputs, vec![output]);
-    node.domain = DOMAIN.into();
+    node.set_domain(DOMAIN);
     node.attributes
         .insert("top_k".into(), Attribute::Int(case.top_k as i64));
     node.attributes
@@ -1329,7 +1329,7 @@ fn unknown_attribute_is_rejected() {
     let (mut graph, node, _specs) = build_node(&inputs, case);
     graph
         .node_mut(node)
-        .attributes
+        .attributes_mut()
         .insert("bogus".into(), Attribute::Int(1));
     let model = Model::new(&graph);
     let result = ep.get_kernel(model.graph.node(node), &concrete_shapes(&inputs), 1);
@@ -1514,7 +1514,7 @@ fn supports_op_declines_malformed_nodes_at_capability_time() {
     let mut bogus = graph.clone();
     bogus
         .node_mut(node)
-        .attributes
+        .attributes_mut()
         .insert("bogus".into(), Attribute::Int(1));
     let bogus_model = Model::new(&bogus);
     assert!(

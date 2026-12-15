@@ -92,7 +92,7 @@ fn run(model: &Path, case_dir: &Path, cuda: bool) -> Result<usize, RunnerError> 
                 node.name, node.op_type
             )));
         }
-        if session.graph().nodes.is_empty() {
+        if session.graph().nodes().is_empty() {
             return Err(RunnerError::Skipped(
                 "no executable graph nodes to verify on CUDA".into(),
             ));

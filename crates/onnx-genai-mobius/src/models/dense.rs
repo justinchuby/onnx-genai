@@ -2781,7 +2781,7 @@ mod tests {
         assert!(
             built
                 .graph
-                .nodes
+                .nodes()
                 .iter()
                 .any(|(_, node)| node.op_type == "Attention")
         );
@@ -2848,7 +2848,7 @@ mod tests {
         assert!(
             !built
                 .graph
-                .nodes
+                .nodes()
                 .iter()
                 .any(|(_, n)| n.op_type == "RotaryEmbedding")
         );

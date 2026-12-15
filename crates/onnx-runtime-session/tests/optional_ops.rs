@@ -4,7 +4,7 @@ use onnx_runtime_session::{InferenceSession, Tensor};
 
 fn graph(opset: u64) -> Graph {
     let mut graph = Graph::new();
-    graph.opset_imports.insert(String::new(), opset);
+    graph.set_opset_import(String::new(), opset);
     graph
 }
 
@@ -212,14 +212,14 @@ fn opset_15_rejects_direct_tensor_get() {
 fn standalone_optional_graph_interfaces_are_rejected() {
     let mut g = graph(28);
     let input = g.create_named_value("x", DataType::Undefined, vec![]);
-    g.value_mut(input).declared_type = Some(TypeProto {
+    g.value_mut(input).set_declared_type(Some(TypeProto {
         value: Some(type_proto::Value::OptionalType(Box::new(
             type_proto::Optional {
                 elem_type: Some(Box::new(tensor_type())),
             },
         ))),
         ..Default::default()
-    });
+    }));
     g.add_input(input);
     let output = op(
         &mut g,

@@ -108,7 +108,7 @@ pub(super) struct RegionNode {
 }
 
 pub(super) fn is_region(node: &Node) -> bool {
-    node.domain == DOMAIN && node.op_type == OP && node.version == Some(1)
+    node.domain() == DOMAIN && node.op_type == OP && node.version == Some(1)
 }
 
 struct Instruction {
@@ -158,7 +158,7 @@ fn instruction(graph: &Graph, node: &Node) -> Option<Instruction> {
     };
     let output = fp32_shape(node.output_values().next()?)?;
     let geometry = expand_bhwc(&output)?;
-    if node.domain == DOMAIN && node.op_type == COMPARE_SELECT && node.version == Some(1) {
+    if node.domain() == DOMAIN && node.op_type == COMPARE_SELECT && node.version == Some(1) {
         let inputs = node
             .input_values()
             .map(fp32_shape)
@@ -179,7 +179,7 @@ fn instruction(graph: &Graph, node: &Node) -> Option<Instruction> {
         return None;
     }
     if let Some(layout) = WordLayout::for_node(node, opset) {
-        let (data, values) = match node.inputs.as_slice() {
+        let (data, values) = match node.inputs() {
             [Some(data), Some(parameter)] => (*data, constant_i64(graph, *parameter)?),
             [Some(data)] => (*data, Vec::new()),
             _ => return None,
@@ -194,7 +194,7 @@ fn instruction(graph: &Graph, node: &Node) -> Option<Instruction> {
         });
     }
     if is_expand(node, opset) {
-        let [Some(data), Some(parameter)] = node.inputs.as_slice() else {
+        let [Some(data), Some(parameter)] = node.inputs() else {
             return None;
         };
         let input = fp32_shape(*data)?;
@@ -215,7 +215,7 @@ fn instruction(graph: &Graph, node: &Node) -> Option<Instruction> {
     }
     if super::slice::is_slice(node, opset) {
         use onnx_runtime_ep_api::slice::{slice_axes_steps, slice_plan};
-        let [Some(data), Some(starts), Some(ends), rest @ ..] = node.inputs.as_slice() else {
+        let [Some(data), Some(starts), Some(ends), rest @ ..] = node.inputs() else {
             return None;
         };
         let input = fp32_shape(*data)?;
@@ -349,7 +349,7 @@ const COMPARE_SELECT: &str = "CompareSelect";
 const COMPARE_SELECT_CODE: u32 = 19;
 
 pub(super) fn is_cast_view(node: &Node) -> bool {
-    node.domain == DOMAIN && node.op_type == CAST_VIEW && node.version == Some(1)
+    node.domain() == DOMAIN && node.op_type == CAST_VIEW && node.version == Some(1)
 }
 
 struct FuseCastViews;
@@ -370,7 +370,7 @@ impl OptimizationPass for FuseCastViews {
             .flatten()
             .collect();
         let groups: Vec<_> = graph
-            .nodes
+            .nodes()
             .values()
             .filter_map(|cast| {
                 if !super::is_f32_cast(cast, graph.effective_opset(cast)?)
@@ -384,7 +384,7 @@ impl OptimizationPass for FuseCastViews {
                 if metadata.dtype() != DataType::Int64
                     || metadata.is_graph_output()
                     || captured.contains(&intermediate)
-                    || graph.consumers(intermediate) != [cast.id]
+                    || graph.consumers(intermediate) != [cast.id()]
                 {
                     return None;
                 }
@@ -394,7 +394,7 @@ impl OptimizationPass for FuseCastViews {
                 else {
                     return None;
                 };
-                let [Some(data), Some(axes)] = view.inputs.as_slice() else {
+                let [Some(data), Some(axes)] = view.inputs() else {
                     return None;
                 };
                 let data_info = graph.try_value(*data)?;
@@ -410,15 +410,15 @@ impl OptimizationPass for FuseCastViews {
                 {
                     return None;
                 }
-                let mut fused = Node::new(cast.id, CAST_VIEW, vec![Some(*data)], vec![output_id]);
-                fused.domain = DOMAIN.into();
+                let mut fused = Node::new(cast.id(), CAST_VIEW, vec![Some(*data)], vec![output_id]);
+                fused.set_domain(DOMAIN);
                 fused.version = Some(1);
                 fused.name.clone_from(&cast.name);
-                Some((vec![id, cast.id], fused))
+                Some((vec![id, cast.id()], fused))
             })
             .collect();
         if !groups.is_empty() {
-            graph.opset_imports.entry(DOMAIN.into()).or_insert(1);
+            graph.ensure_opset_import(DOMAIN, 1);
         }
         let outputs = graph.outputs().iter().copied().collect();
         graph.replace_node_groups(groups, &outputs);
@@ -444,7 +444,7 @@ impl OptimizationPass for FuseCompareSelect {
             .flatten()
             .collect();
         let groups: Vec<_> = graph
-            .nodes
+            .nodes()
             .values()
             .filter_map(|select| {
                 if SelectOp::for_node(select, graph.effective_opset(select)?)? != SelectOp::Where
@@ -452,7 +452,7 @@ impl OptimizationPass for FuseCompareSelect {
                 {
                     return None;
                 }
-                let [Some(condition), Some(t), Some(f)] = select.inputs.as_slice() else {
+                let [Some(condition), Some(t), Some(f)] = select.inputs() else {
                     return None;
                 };
                 let metadata = graph.try_value(*condition)?;
@@ -460,31 +460,31 @@ impl OptimizationPass for FuseCompareSelect {
                 if metadata.dtype() != DataType::Bool
                     || metadata.is_graph_output()
                     || captured.contains(condition)
-                    || graph.consumers(*condition) != [select.id]
+                    || graph.consumers(*condition) != [select.id()]
                     || SelectOp::for_node(compare, graph.effective_opset(compare)?)?
                         != SelectOp::Equal
                     || compare.has_runtime_artifact()
                 {
                     return None;
                 }
-                let [Some(a), Some(b)] = compare.inputs.as_slice() else {
+                let [Some(a), Some(b)] = compare.inputs() else {
                     return None;
                 };
                 let mut fused = Node::new(
-                    select.id,
+                    select.id(),
                     COMPARE_SELECT,
                     vec![Some(*a), Some(*b), Some(*t), Some(*f)],
                     select.output_values().collect(),
                 );
-                fused.domain = DOMAIN.into();
+                fused.set_domain(DOMAIN);
                 fused.version = Some(1);
                 fused.name.clone_from(&select.name);
                 instruction(graph, &fused)?;
-                Some((vec![compare.id, select.id], fused))
+                Some((vec![compare.id(), select.id()], fused))
             })
             .collect();
         if !groups.is_empty() {
-            graph.opset_imports.entry(DOMAIN.into()).or_insert(1);
+            graph.ensure_opset_import(DOMAIN, 1);
         }
         let outputs = graph.outputs().iter().copied().collect();
         graph.replace_node_groups(groups, &outputs);
@@ -554,7 +554,7 @@ impl OptimizationPass for FuseRegions {
             }
         }
         if !groups.is_empty() {
-            graph.opset_imports.entry(DOMAIN.into()).or_insert(1);
+            graph.ensure_opset_import(DOMAIN, 1);
         }
         let outputs = graph.outputs().iter().copied().collect();
         graph.replace_node_groups(groups, &outputs);
@@ -587,7 +587,7 @@ fn absorb_mean_powers(
             let &position = standalone_powers.get(&producer)?;
             (!value.is_graph_output()
                 && !captured.contains(&operand)
-                && graph.node(producer).outputs.as_slice() == [Some(operand)]
+                && graph.node(producer).outputs() == [Some(operand)]
                 && graph
                     .consumers(operand)
                     .iter()
@@ -615,7 +615,7 @@ fn cast_import(
     if !cfg!(target_endian = "little")
         || !is_cast_view(cast)
         || cast.has_runtime_artifact()
-        || cast.outputs.as_slice() != [Some(operand)]
+        || cast.outputs() != [Some(operand)]
         || value.dtype() != DataType::Float32
         || value.is_graph_output()
         || captured.contains(&operand)
@@ -630,7 +630,7 @@ fn cast_import(
     {
         return None;
     }
-    let [Some(source)] = cast.inputs.as_slice() else {
+    let [Some(source)] = cast.inputs() else {
         return None;
     };
     let raw = graph.try_value(*source)?;
@@ -732,7 +732,7 @@ fn make_node(
     let root = *members.last()?;
     let mut node = Node::new(root, OP, boundary, outputs);
     node.name.clone_from(&graph.node(root).name);
-    node.domain = DOMAIN.into();
+    node.set_domain(DOMAIN);
     node.version = Some(1);
     node.attributes
         .insert("instructions".into(), Attribute::Ints(program));
@@ -767,7 +767,7 @@ pub(super) fn compile(
         .collect::<Option<Vec<_>>>()
         .ok_or_else(invalid)?;
     if dimensions.is_empty()
-        || dimensions.len() != node.inputs.len()
+        || dimensions.len() != node.inputs().len()
         || data.len() < RECORD_WORDS
         || data.len() % RECORD_WORDS != 0
     {
@@ -799,7 +799,7 @@ pub(super) fn compile(
             };
         }
     }
-    if node.inputs.iter().zip(&dimensions).any(|(value, port)| {
+    if node.inputs().iter().zip(&dimensions).any(|(value, port)| {
         value
             .and_then(|id| graph.try_value(id))
             .is_none_or(|input| input.dtype() != port.dtype())
@@ -807,7 +807,7 @@ pub(super) fn compile(
         return Err(invalid());
     }
     let output_shapes = node
-        .outputs
+        .outputs()
         .iter()
         .map(|output| {
             let value = graph.try_value((*output)?)?;
@@ -1004,10 +1004,10 @@ pub(super) enum GatedOperation {
 
 impl GatedOperation {
     pub(super) fn parse(node: &Node, opset: u64, shapes: &[Vec<usize>]) -> Option<Self> {
-        if node.domain != "com.microsoft"
+        if node.domain() != "com.microsoft"
             || opset != 1
-            || !matches!(node.inputs.as_slice(), [Some(_), Some(_), Some(_)])
-            || !matches!(node.outputs.as_slice(), [Some(_)])
+            || !matches!(node.inputs(), [Some(_), Some(_), Some(_)])
+            || !matches!(node.outputs(), [Some(_)])
         {
             return None;
         }
@@ -1117,13 +1117,13 @@ pub(super) struct LinearAttentionGate {
 
 impl LinearAttentionGate {
     pub(super) fn parse(node: &Node, opset: u64, shapes: &[Vec<usize>]) -> Option<Self> {
-        if node.domain != "com.microsoft"
+        if node.domain() != "com.microsoft"
             || node.op_type != "LinearAttentionGate"
             || opset != 1
             || !node.attributes.is_empty()
-            || !matches!(node.inputs.as_slice(), [Some(_), Some(_), Some(_), ..] if node.inputs.len() <= 4)
-            || !matches!(node.outputs.as_slice(), [Some(_)] | [Some(_), _])
-            || shapes.len() != node.inputs.len()
+            || !matches!(node.inputs(), [Some(_), Some(_), Some(_), ..] if node.inputs().len() <= 4)
+            || !matches!(node.outputs(), [Some(_)] | [Some(_), _])
+            || shapes.len() != node.inputs().len()
         {
             return None;
         }
@@ -1133,8 +1133,8 @@ impl LinearAttentionGate {
         if shapes[1] != [*heads] || shapes[2] != [*heads] {
             return None;
         }
-        let with_beta = node.outputs.get(1).is_some_and(Option::is_some);
-        let has_b = node.inputs.get(3).is_some_and(Option::is_some);
+        let with_beta = node.outputs().get(1).is_some_and(Option::is_some);
+        let has_b = node.inputs().get(3).is_some_and(Option::is_some);
         if (with_beta && !has_b) || (has_b && shapes[3] != shapes[0]) {
             return None;
         }
@@ -1142,7 +1142,7 @@ impl LinearAttentionGate {
             activation: bhwc(&shapes[0])?,
             param: bhwc(&shapes[1])?,
             with_beta,
-            output_slots: node.outputs.len(),
+            output_slots: node.outputs().len(),
         })
     }
 
@@ -1338,9 +1338,9 @@ impl Gemm {
         if node.op_type != "Gemm"
             || !node.is_default_domain()
             || opset < 7
-            || node.outputs.len() != 1
+            || node.outputs().len() != 1
             || !matches!(
-                node.inputs.as_slice(),
+                node.inputs(),
                 [Some(_), Some(_)] | [Some(_), Some(_), Some(_)]
             )
         {
@@ -1349,7 +1349,7 @@ impl Gemm {
         let [a, b, bias @ ..] = shapes else {
             return None;
         };
-        if bias.len() > 1 || shapes.len() != node.inputs.len() {
+        if bias.len() > 1 || shapes.len() != node.inputs().len() {
             return None;
         }
         let mut trans_a = false;
@@ -1455,10 +1455,10 @@ impl Variadic {
         if !node.is_default_domain()
             || opset < 8
             || !node.attributes.is_empty()
-            || node.outputs.len() != 1
+            || node.outputs().len() != 1
             || shapes.is_empty()
-            || shapes.len() != node.inputs.len()
-            || node.inputs.iter().any(Option::is_none)
+            || shapes.len() != node.inputs().len()
+            || node.inputs().iter().any(Option::is_none)
         {
             return None;
         }
@@ -1557,13 +1557,13 @@ impl Normalization {
             "BatchNormalization" if opset >= 7 => NormKind::Batch,
             _ => return None,
         };
-        let domain_ok = node.is_default_domain() || (simplified && node.domain == "com.microsoft");
-        let output_ok = matches!(node.outputs.as_slice(), [Some(_)])
-            || (simplified && matches!(node.outputs.as_slice(), [Some(_), _]));
+        let domain_ok = node.is_default_domain() || (simplified && node.domain() == "com.microsoft");
+        let output_ok = matches!(node.outputs(), [Some(_)])
+            || (simplified && matches!(node.outputs(), [Some(_), _]));
         if !domain_ok
             || !output_ok
-            || shapes.len() != node.inputs.len()
-            || node.inputs.iter().any(Option::is_none)
+            || shapes.len() != node.inputs().len()
+            || node.inputs().iter().any(Option::is_none)
         {
             return None;
         }
@@ -1650,7 +1650,7 @@ impl Normalization {
         } else {
             let axis = onnx_runtime_ir::squeeze::normalize_axes(&[axis], input.len()).ok()?[0];
             let (outer, inner) = input.split_at(axis);
-            if simplified && node.outputs.get(1).is_some_and(Option::is_some) {
+            if simplified && node.outputs().get(1).is_some_and(Option::is_some) {
                 let mut reduced = input.clone();
                 reduced[axis..].fill(1);
                 stats_shape = Some(reduced);
@@ -1667,7 +1667,7 @@ impl Normalization {
             channel_shape,
             grouped_affine,
             stats_shape,
-            output_count: node.outputs.len(),
+            output_count: node.outputs().len(),
             inputs,
             output: input.clone(),
         })
@@ -1773,12 +1773,12 @@ impl SkipNormalization {
             "SkipSimplifiedLayerNormalization" => true,
             _ => return None,
         };
-        if node.domain != "com.microsoft"
+        if node.domain() != "com.microsoft"
             || opset != 1
-            || !(3..=if rms { 4 } else { 5 }).contains(&node.inputs.len())
-            || node.inputs[..3].iter().any(Option::is_none)
-            || !(1..=4).contains(&node.outputs.len())
-            || node.outputs[0].is_none()
+            || !(3..=if rms { 4 } else { 5 }).contains(&node.inputs().len())
+            || node.inputs()[..3].iter().any(Option::is_none)
+            || !(1..=4).contains(&node.outputs().len())
+            || node.outputs()[0].is_none()
             || node.attributes.keys().any(|key| key != "epsilon")
         {
             return None;
@@ -1792,12 +1792,12 @@ impl SkipNormalization {
             return None;
         }
         let slots: Vec<_> = node
-            .inputs
+            .inputs()
             .iter()
             .enumerate()
             .filter_map(|(slot, value)| value.is_some().then_some(slot))
             .collect();
-        let shapes = if shapes.len() == node.inputs.len() {
+        let shapes = if shapes.len() == node.inputs().len() {
             slots
                 .iter()
                 .map(|&slot| shapes[slot].clone())
@@ -1833,7 +1833,7 @@ impl SkipNormalization {
             *input = bhwc(&[width])?;
         }
         let output_shapes = node
-            .outputs
+            .outputs()
             .iter()
             .enumerate()
             .map(|(slot, value)| {
@@ -1850,7 +1850,7 @@ impl SkipNormalization {
             rms,
             epsilon,
             slots,
-            slot_count: node.inputs.len(),
+            slot_count: node.inputs().len(),
             shapes,
             inputs,
             output_shapes,
@@ -1972,20 +1972,20 @@ impl Clip {
         if node.op_type != "Clip"
             || !node.is_default_domain()
             || opset < 6
-            || node.outputs.len() != 1
-            || !node.inputs.first().is_some_and(Option::is_some)
+            || node.outputs().len() != 1
+            || !node.inputs().first().is_some_and(Option::is_some)
         {
             return None;
         }
         let mut bounds = [None, None];
         let slots: Vec<_> = node
-            .inputs
+            .inputs()
             .iter()
             .enumerate()
             .filter_map(|(index, input)| input.is_some().then_some(index))
             .collect();
         if opset < 11 {
-            if node.inputs.len() != 1 {
+            if node.inputs().len() != 1 {
                 return None;
             }
             for (name, value) in &node.attributes {
@@ -1997,7 +1997,7 @@ impl Clip {
                 bounds[index] = Some(ClipBound::Constant(value.as_float()?));
             }
         } else {
-            if node.inputs.len() > 3 || !node.attributes.is_empty() {
+            if node.inputs().len() > 3 || !node.attributes.is_empty() {
                 return None;
             }
             for (runtime, &slot) in slots.iter().enumerate().skip(1) {
@@ -2018,12 +2018,12 @@ impl Clip {
         };
         shapes.first().is_some_and(|data| data.len() <= 4)
             && slots.iter().enumerate().all(|(position, &slot)| {
-                let shape = if shapes.len() == node.inputs.len() {
+                let shape = if shapes.len() == node.inputs().len() {
                     shapes.get(slot)
                 } else {
                     shapes.get(position)
                 };
-                let dtype = if types.len() == node.inputs.len() {
+                let dtype = if types.len() == node.inputs().len() {
                     types.get(slot)
                 } else {
                     types.get(position)
@@ -2035,7 +2035,7 @@ impl Clip {
 
     pub(super) fn new(node: &Node, opset: u64, shapes: &[Vec<usize>]) -> Option<Self> {
         let (bounds, slots) = Self::signature(node, opset)?;
-        let selected: Vec<_> = if shapes.len() == node.inputs.len() {
+        let selected: Vec<_> = if shapes.len() == node.inputs().len() {
             slots.iter().map(|&index| shapes[index].clone()).collect()
         } else if shapes.len() == slots.len() {
             shapes.to_vec()
@@ -2183,9 +2183,9 @@ pub(super) struct Activation {
 impl Activation {
     pub(super) fn new(node: &Node, opset: u64, shapes: &[Vec<usize>]) -> Option<Self> {
         if !node.is_default_domain()
-            || node.outputs.len() != 1
-            || node.inputs.len() != shapes.len()
-            || node.inputs.iter().any(Option::is_none)
+            || node.outputs().len() != 1
+            || node.inputs().len() != shapes.len()
+            || node.inputs().iter().any(Option::is_none)
         {
             return None;
         }
@@ -2314,11 +2314,11 @@ pub(super) struct BiasGelu {
 impl BiasGelu {
     pub(super) fn new(node: &Node, opset: u64, shapes: &[Vec<usize>]) -> Option<Self> {
         if node.op_type != "BiasGelu"
-            || node.domain != "com.microsoft"
+            || node.domain() != "com.microsoft"
             || opset != 1
             || !node.attributes.is_empty()
-            || !matches!(node.inputs.as_slice(), [Some(_), Some(_)])
-            || !matches!(node.outputs.as_slice(), [Some(_)])
+            || !matches!(node.inputs(), [Some(_), Some(_)])
+            || !matches!(node.outputs(), [Some(_)])
         {
             return None;
         }
@@ -2365,9 +2365,9 @@ impl Conv2d {
         if node.op_type != "Conv"
             || !node.is_default_domain()
             || opset == 0
-            || node.outputs.len() != 1
-            || node.inputs.len() != shapes.len()
-            || node.inputs.iter().any(Option::is_none)
+            || node.outputs().len() != 1
+            || node.inputs().len() != shapes.len()
+            || node.inputs().iter().any(Option::is_none)
         {
             return None;
         }
@@ -2498,9 +2498,9 @@ impl Conv3d {
         if node.op_type != "Conv"
             || !node.is_default_domain()
             || opset == 0
-            || node.outputs.len() != 1
-            || node.inputs.len() != shapes.len()
-            || node.inputs.iter().any(Option::is_none)
+            || node.outputs().len() != 1
+            || node.inputs().len() != shapes.len()
+            || node.inputs().iter().any(Option::is_none)
         {
             return None;
         }
@@ -2768,8 +2768,8 @@ impl WindowPool {
     pub(super) fn new(node: &Node, opset: u64, shapes: &[Vec<usize>]) -> Option<Self> {
         if (node.op_type == "LpPool" && opset < 18)
             || !node.is_default_domain()
-            || !matches!(node.inputs.as_slice(), [Some(_)])
-            || !matches!(node.outputs.as_slice(), [Some(_)])
+            || !matches!(node.inputs(), [Some(_)])
+            || !matches!(node.outputs(), [Some(_)])
         {
             return None;
         }
@@ -3330,8 +3330,8 @@ impl CenterCropPad {
         if !node.is_default_domain()
             || node.op_type != "CenterCropPad"
             || opset < 18
-            || !matches!(node.inputs.as_slice(), [Some(_), Some(_)])
-            || !matches!(node.outputs.as_slice(), [Some(_)])
+            || !matches!(node.inputs(), [Some(_), Some(_)])
+            || !matches!(node.outputs(), [Some(_)])
             || node.attributes.keys().any(|key| key != "axes")
         {
             return None;
@@ -3447,9 +3447,9 @@ pub(super) struct Deconvolution {
 
 impl Deconvolution {
     pub(super) fn new(node: &Node, shapes: &[Vec<usize>]) -> Option<Self> {
-        if !matches!(node.outputs.as_slice(), [Some(_)])
-            || node.inputs.len() != shapes.len()
-            || node.inputs.iter().any(Option::is_none)
+        if !matches!(node.outputs(), [Some(_)])
+            || node.inputs().len() != shapes.len()
+            || node.inputs().iter().any(Option::is_none)
         {
             return None;
         }

@@ -20,8 +20,8 @@ pub(super) fn is_gather_elements(node: &Node, opset: u64) -> bool {
 
 fn axis(node: &Node, rank: usize) -> Option<usize> {
     if !(1..=4).contains(&rank)
-        || !matches!(node.inputs.as_slice(), [Some(_), Some(_)])
-        || !matches!(node.outputs.as_slice(), [Some(_)])
+        || !matches!(node.inputs(), [Some(_), Some(_)])
+        || !matches!(node.outputs(), [Some(_)])
         || node.attributes.keys().any(|key| key != "axis")
     {
         return None;

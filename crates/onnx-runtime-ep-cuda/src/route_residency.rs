@@ -1462,7 +1462,7 @@ mod binding_tests {
             ],
             vec![output],
         );
-        node.domain = "com.microsoft".to_string();
+        node.set_domain("com.microsoft");
         let node_id = graph.insert_node(node);
         (
             node_id,
@@ -1480,7 +1480,7 @@ mod binding_tests {
             vec![Some(input), Some(weight)],
             vec![output],
         );
-        node.domain = "pkg.nxrt._private".to_string();
+        node.set_domain("pkg.nxrt._private");
         (graph.insert_node(node), weight)
     }
 
@@ -1507,7 +1507,7 @@ mod binding_tests {
     fn selected_groups(graph: &Graph) -> Vec<ExpertWeightGroup> {
         // The pure fixtures declare their test factory's exact input contract.
         onnx_runtime_ep_api::expert_weight_groups(graph, |node| {
-            let (start, boundary) = match (node.domain.as_str(), node.op_type.as_str()) {
+            let (start, boundary) = match (node.domain(), node.op_type.as_str()) {
                 ("com.microsoft", "QMoE") => (2, LazyWeightBoundary::QMoe),
                 ("pkg.nxrt._private", "BlockQuantizedMoE") => {
                     (1, LazyWeightBoundary::BlockQuantizedMoe)
@@ -1516,7 +1516,7 @@ mod binding_tests {
             };
             onnx_runtime_ep_api::NodeWeightDelivery::Atomic(
                 onnx_runtime_ep_api::AtomicWeightBank::new(
-                    (start..node.inputs.len()).collect(),
+                    (start..node.inputs().len()).collect(),
                     onnx_runtime_ep_api::LazyWeightDelivery::PageBeforeExecution {
                         boundary,
                         prefetch: false,

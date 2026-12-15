@@ -92,7 +92,7 @@ fn static_candidate_width_only_pads_to_the_top_k_requirement() {
             .map(|id| graph.node(id))
             .find(|node| node.op_type == "TopK")
             .unwrap();
-        let scores = graph.value(top_k.inputs[0].unwrap());
+        let scores = graph.value(top_k.inputs()[0].unwrap());
         assert_eq!(scores.shape()[2].as_static(), Some(width));
     }
 }

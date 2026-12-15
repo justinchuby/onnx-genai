@@ -14,7 +14,7 @@ pub(super) const IR9_FP8_TYPES: [DataType; 4] = [
 
 pub(super) fn dynamic_reshape_graph(opset: u64, dtype: DataType) -> Graph {
     let mut graph = Graph::new();
-    graph.opset_imports.insert(String::new(), opset);
+    graph.set_opset_import(String::new(), opset);
     let data = graph.create_named_value("data", dtype, static_shape([2, 3]));
     let target = graph.create_named_value("target", DataType::Int64, static_shape([2]));
     graph.add_input(data);
@@ -47,7 +47,7 @@ pub(super) fn assert_ir9_fp8_reshape(
         assert_eq!(session.device_id(), device, "Reshape-19 {dtype:?}");
         assert!(session.execution_provider_fallback_report().is_none());
         assert_eq!(
-            session.graph().nodes.values().next().unwrap().op_type,
+            session.graph().nodes().values().next().unwrap().op_type,
             "Reshape"
         );
         let data = Tensor::from_raw(dtype, vec![2, 3], &bytes).unwrap();
@@ -102,7 +102,7 @@ pub(super) fn graph(
     (op, in_shape, out_shape, meta): ShapeCase,
 ) -> Graph {
     let mut graph = Graph::new();
-    graph.opset_imports.insert(String::new(), opset);
+    graph.set_opset_import(String::new(), opset);
     let data = graph.create_named_value("data", dtype, static_shape(in_shape.iter().copied()));
     graph.add_input(data);
     let mut inputs = vec![Some(data)];
@@ -153,7 +153,7 @@ pub(super) fn assert_transport(mut build: impl FnMut(Graph) -> InferenceSession,
         assert!(
             session
                 .graph()
-                .nodes
+                .nodes()
                 .values()
                 .any(|node| node.op_type == op),
             "{label}: test must execute the named operator"

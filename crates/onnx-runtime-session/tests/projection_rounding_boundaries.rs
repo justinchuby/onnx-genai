@@ -25,7 +25,7 @@ fn initializer(
 fn graph(dtype: DataType, weight: &[u8], bias_dtype: DataType, bias: &[u8], relu: bool) -> Graph {
     let mut graph = Graph::new();
     graph.ir_version = Some(10);
-    graph.opset_imports.insert(String::new(), 17);
+    graph.set_opset_import(String::new(), 17);
     let x = graph.create_named_value("x", dtype, static_shape([1, 1]));
     graph.add_input(x);
     let w = initializer(&mut graph, "w", dtype, &[1, 1], weight);
@@ -63,9 +63,9 @@ fn run_half(dtype: DataType, x: u16, weight: u16, bias: u16, expected: u16) {
         assert_eq!(
             session
                 .graph()
-                .nodes
+                .nodes()
                 .values()
-                .filter(|node| node.domain == "com.microsoft" && node.op_type == fused)
+                .filter(|node| node.domain() == "com.microsoft" && node.op_type == fused)
                 .count(),
             1,
             "actual EP fusion must remain enabled"
@@ -113,9 +113,9 @@ fn cpu_projection_f64_keeps_wide_arithmetic_and_actual_fusion() {
         assert!(
             session
                 .graph()
-                .nodes
+                .nodes()
                 .values()
-                .any(|node| node.domain == "com.microsoft" && node.op_type == fused)
+                .any(|node| node.domain() == "com.microsoft" && node.op_type == fused)
         );
         let input =
             Tensor::from_raw(DataType::Float64, vec![1, 1], &1e-200f64.to_le_bytes()).unwrap();

@@ -91,7 +91,7 @@ pub(super) struct NodeStateScope {
 }
 impl NodeStateScope {
     pub(super) fn root(graph: &Graph, provider: Arc<dyn ExecutionProvider>) -> Arc<Self> {
-        Self::build(graph, &graph.opset_imports, provider, Arc::from([]))
+        Self::build(graph, graph.opset_imports(), provider, Arc::from([]))
     }
     fn build(
         graph: &Graph,
@@ -103,8 +103,8 @@ impl NodeStateScope {
         let mut declarations = BTreeMap::new();
         let mut failure = None;
         let claims = onnx_runtime_ep_api::GraphKernelClaims::query(provider.as_ref(), graph);
-        for (id, node) in graph.nodes.iter() {
-            let native_control = is_control_flow_op(&node.op_type, &node.domain)
+        for (id, node) in graph.nodes().iter() {
+            let native_control = is_control_flow_op(&node.op_type, node.domain())
                 && claims.as_ref().is_ok_and(|claims| !claims.contains(id));
             if native_control {
                 declarations.insert(id, None);
@@ -114,9 +114,9 @@ impl NodeStateScope {
             // function provenance remains authoritative over that table.
             let opset = node
                 .local_opset()
-                .or_else(|| inherited.get(&node.domain).copied());
+                .or_else(|| inherited.get(node.domain()).copied());
             let outcome = opset.ok_or_else(|| EpError::KernelFailed(format!(
-                "semantic node '{}' ({}::{}) has no imported opset; declare its model domain before capturing state", node.name, node.domain, node.op_type)))
+                "semantic node '{}' ({}::{}) has no imported opset; declare its model domain before capturing state", node.name, node.domain(), node.op_type)))
                 .and_then(|opset| provider.create_node_run_state(node, opset));
             match outcome {
                 Ok(Some(state)) => {
@@ -148,12 +148,12 @@ impl NodeStateScope {
             } else {
                 None
             },
-            source_nodes: Some(graph.nodes.iter().map(|(id, _)| id).collect()),
+            source_nodes: Some(graph.nodes().iter().map(|(id, _)| id).collect()),
             states: Mutex::new(states),
         });
         let imports = inherited.clone();
         let children = graph
-            .subgraphs
+            .subgraphs()
             .iter()
             .map(|(key, body)| {
                 let mut next = path.to_vec();
@@ -310,10 +310,10 @@ impl NodeStateScope {
                 graphs: Arc::clone(&self.path),
                 node,
             };
-            let source = graph.nodes.get(node).ok_or_else(|| SessionError::UnsupportedExecutionState {
+            let source = graph.nodes().get(node).ok_or_else(|| SessionError::UnsupportedExecutionState {
                 reason: format!("logical state {path} is missing from its original graph; preserve node provenance before initial capture"),
             })?;
-            let opset = source.local_opset().or_else(|| self.imports.get(&source.domain).copied())
+            let opset = source.local_opset().or_else(|| self.imports.get(source.domain()).copied())
                 .ok_or_else(|| SessionError::Internal(format!("initial state {path} has no opset after inventory admission; reload the model")))?;
             let state = self.provider.create_node_run_state(source, opset)
                 .map_err(|source| SessionError::NodeExecutionStateInventory { node: path.clone(), source: Arc::new(source) })?
@@ -336,7 +336,7 @@ impl NodeStateScope {
         }
         drop(states);
         for (key, child) in &self.children {
-            let graph = graph.subgraphs.get(key).ok_or_else(|| {
+            let graph = graph.subgraphs().get(key).ok_or_else(|| {
                 SessionError::Internal(format!(
                     "logical subgraph node#{}/{} is missing; preserve source graph provenance",
                     key.0.0, key.1

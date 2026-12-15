@@ -3,7 +3,7 @@ use onnx_runtime_session::{HostTensorRef, InferenceSession};
 
 fn dynamic_relu() -> InferenceSession {
     let mut graph = Graph::new();
-    graph.opset_imports.insert(String::new(), 24);
+    graph.set_opset_import(String::new(), 24);
     let n = graph.intern_symbol("n");
     let input = graph.create_named_value("input", DataType::Float32, vec![Dim::Symbolic(n)]);
     graph.add_input(input);
@@ -61,7 +61,7 @@ fn borrowed_host_inputs_keep_existing_name_dtype_and_required_input_checks() {
 #[test]
 fn host_input_tensor_only_api_reports_sequence_outputs_after_safe_cleanup() {
     let mut graph = Graph::new();
-    graph.opset_imports.insert(String::new(), 24);
+    graph.set_opset_import(String::new(), 24);
     let input = graph.create_named_value("input", DataType::Float32, vec![1.into()]);
     graph.add_input(input);
     let sequence = graph.create_value(DataType::Float32, vec![]);

@@ -236,7 +236,7 @@ fn benchmark_adapter_repeats_real_float32_and_q8_packed_kernels_with_complete_ou
             let w = Tensor::u8(&[2, 1, width], &packed);
             for arithmetic in ["float32", "q8_0"] {
                 let mut node = Node::new(NodeId(0), "BlockQuantizedMatMul", vec![], vec![]);
-                node.domain = onnx_runtime_ir::RUNTIME_DOMAIN.into();
+                node.set_domain(onnx_runtime_ir::RUNTIME_DOMAIN);
                 for (name, value) in [
                     ("K", Attribute::Int(32)),
                     ("N", Attribute::Int(2)),
@@ -301,7 +301,7 @@ fn benchmark_adapter_scopes_cached_preparation_to_the_provider_pool_context() {
     let w = Tensor::u8(&[2, 1, 34], &packed);
     for arithmetic in ["float32", "q8_0"] {
         let mut node = Node::new(NodeId(0), "BlockQuantizedMatMul", vec![], vec![]);
-        node.domain = onnx_runtime_ir::RUNTIME_DOMAIN.into();
+        node.set_domain(onnx_runtime_ir::RUNTIME_DOMAIN);
         for (name, value) in [
             ("K", Attribute::Int(32)),
             ("N", Attribute::Int(2)),

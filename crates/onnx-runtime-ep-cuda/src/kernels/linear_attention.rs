@@ -645,7 +645,7 @@ pub(crate) fn unsupported_reason(
     opset: u64,
     input_dtypes: &[DataType],
 ) -> Option<String> {
-    let standard = matches!(node.domain.as_str(), "" | "ai.onnx");
+    let standard = matches!(node.domain(), "" | "ai.onnx");
     if let Err(detail) = Heads::from_node(node, standard.then_some(opset)) {
         return Some(format!("LinearAttention: {detail}"));
     }
@@ -680,7 +680,7 @@ pub struct LinearAttentionFactory {
 
 impl KernelFactory for LinearAttentionFactory {
     fn create(&self, node: &Node, _input_shapes: &[Vec<usize>]) -> Result<Box<dyn Kernel>> {
-        let opset = matches!(node.domain.as_str(), "" | "ai.onnx")
+        let opset = matches!(node.domain(), "" | "ai.onnx")
             .then(|| node.local_opset().unwrap_or(27));
         let heads = Heads::from_node(node, opset)
             .map_err(|detail| EpError::KernelFailed(format!("LinearAttention: {detail}")))?;

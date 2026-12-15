@@ -13,8 +13,8 @@ pub(super) fn discover<S: Semantics>(
     let mut shapes = Vec::new();
     let mut dtypes = Vec::new();
     for slot in 2..8 {
-        let value = node.inputs.get(slot).copied().flatten();
-        match value.and_then(|v| graph.values.get(v).map(|m| (v, m))) {
+        let value = node.inputs().get(slot).copied().flatten();
+        match value.and_then(|v| graph.values().get(v).map(|m| (v, m))) {
             Some((v, metadata)) => {
                 let shape = if let Some(weight) = graph.initializers().get(&v) {
                     weight.dims().to_vec()
@@ -48,7 +48,7 @@ pub(super) fn discover<S: Semantics>(
             TensorMetadata::new(
                 dtypes[i],
                 &shapes[i],
-                node.inputs.get(i + 2).copied().flatten().is_some(),
+                node.inputs().get(i + 2).copied().flatten().is_some(),
             )
         })
         .collect();
@@ -93,7 +93,7 @@ pub(super) fn discover<S: Semantics>(
     for (start, encoding, rows) in [(0, &config.first, *inter2), (3, &config.down, *hidden)] {
         for offset in 0..3 {
             let i = start + offset;
-            let Some(value) = node.inputs.get(i + 2).copied().flatten() else {
+            let Some(value) = node.inputs().get(i + 2).copied().flatten() else {
                 continue;
             };
             let (rows, columns) = match encoding {
@@ -187,8 +187,8 @@ mod tests {
         assert_eq!(discover(&graph, &node, &softmax).unwrap(), facts);
         // Optional zeros absent: declarations are not invented for missing slots.
         let mut node = node;
-        node.inputs[4] = None;
-        node.inputs[7] = None;
+        node.set_input(4, None);
+        node.set_input(7, None);
         assert_eq!(discover(&graph, &node, &softmax).unwrap().len(), 4);
     }
 
@@ -243,7 +243,7 @@ mod tests {
                 );
             }
             let mut malformed = node;
-            malformed.inputs[3] = malformed.inputs[2];
+            malformed.set_input(3, malformed.inputs()[2]);
             assert!(discover(&graph, &malformed, &config).unwrap().is_empty());
         }
     }

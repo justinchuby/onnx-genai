@@ -48,10 +48,9 @@ impl Fixture {
 }
 fn fixture(rows: usize, lanes: usize, packed_zeros: bool) -> Fixture {
     let mut graph = Graph::new();
-    graph.opset_imports.insert(String::new(), 29);
+    graph.set_opset_import(String::new(), 29);
     graph
-        .opset_imports
-        .insert(onnx_runtime_ir::RUNTIME_DOMAIN.into(), 1);
+        .set_opset_import(onnx_runtime_ir::RUNTIME_DOMAIN, 1);
     let x = graph.create_named_value("x", DataType::Float32, static_shape([rows, DEPTH]));
     let routes = graph.create_named_value("routes", DataType::Int64, static_shape([rows, lanes]));
     graph.add_input(x);
@@ -118,7 +117,7 @@ fn fixture(rows: usize, lanes: usize, packed_zeros: bool) -> Fixture {
         inputs,
         vec![y],
     );
-    node.domain = onnx_runtime_ir::RUNTIME_DOMAIN.into();
+    node.set_domain(onnx_runtime_ir::RUNTIME_DOMAIN);
     for (name, value) in [("depth", DEPTH), ("block_size", BLOCK), ("zero", 8)] {
         node.attributes
             .insert(name.into(), Attribute::Int(value as i64));

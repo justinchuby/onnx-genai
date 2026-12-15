@@ -185,8 +185,8 @@ impl KernelFactory for Factory {
     ) -> Option<String> {
         let check = || -> Result<()> {
             let config = KernelConfig::parse(node)?;
-            let mut dimensions = Vec::with_capacity(node.inputs.len());
-            for (index, input) in node.inputs.iter().enumerate() {
+            let mut dimensions = Vec::with_capacity(node.inputs().len());
+            for (index, input) in node.inputs().iter().enumerate() {
                 let shape = if input.is_some() {
                     shapes
                         .get(index)
@@ -198,7 +198,7 @@ impl KernelFactory for Factory {
                 dimensions.push(shape);
             }
             let metadata: Vec<_> = node
-                .inputs
+                .inputs()
                 .iter()
                 .zip(&dimensions)
                 .enumerate()

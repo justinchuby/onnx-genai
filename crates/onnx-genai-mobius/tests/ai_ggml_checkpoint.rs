@@ -110,10 +110,10 @@ fn encode_fused_experts(graph: &mut Graph, fusion: &str, selections: usize) -> O
         .unwrap();
     let mut fused = 0;
     let mut coefficients = None;
-    for node in graph.nodes.values_mut() {
-        if node.domain == onnx_runtime_ir::RUNTIME_DOMAIN && node.op_type == fusion {
-            node.domain = ai_ggml::DOMAIN.into();
-            node.op_type = if fusion == quantized_grouped::PACKED_EXPERT_MLP_OP {
+    for mut node in graph.nodes_mut() {
+        if node.domain() == onnx_runtime_ir::RUNTIME_DOMAIN && node.op_type == fusion {
+            node.set_domain(ai_ggml::DOMAIN);
+            node.set_op_type(if fusion == quantized_grouped::PACKED_EXPERT_MLP_OP {
                 assert_eq!(
                     node.attr("mixture_selections")
                         .and_then(onnx_runtime_ir::Attribute::as_int),
@@ -121,15 +121,15 @@ fn encode_fused_experts(graph: &mut Graph, fusion: &str, selections: usize) -> O
                     "fuse the weighted mixture with the requested expert count"
                 );
                 if selections > 1 && coefficients.is_none() {
-                    coefficients = node.inputs[5];
+                    coefficients = node.inputs()[5];
                 }
                 ai_ggml::PACKED_EXPERT_MLP
             } else {
                 ai_ggml::MUL_MAT_ID_SWIGLU
             }
-            .into();
-            node.version = None;
-            node.attributes.remove("output_dtype");
+            );
+            node.set_version(None);
+            node.attributes_mut().remove("output_dtype");
             fused += 1;
         }
     }
@@ -194,11 +194,11 @@ fn compare_checkpoint(
     if let Some(fusion) = fusion {
         let metal_experts = session
             .graph()
-            .nodes
+            .nodes()
             .values()
             .filter_map(onnx_runtime_session::plugin_interop::plugin_shape_graph)
-            .flat_map(|region| region.nodes.values())
-            .filter(|node| node.domain == onnx_runtime_ir::RUNTIME_DOMAIN && node.op_type == fusion)
+            .flat_map(|region| region.nodes().values())
+            .filter(|node| node.domain() == onnx_runtime_ir::RUNTIME_DOMAIN && node.op_type == fusion)
             .count();
         assert_eq!(metal_experts, 28, "Drift must compile every {fusion} node");
     }

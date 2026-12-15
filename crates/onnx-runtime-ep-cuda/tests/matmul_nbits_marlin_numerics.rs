@@ -66,7 +66,7 @@ use onnx_runtime_loader::Model;
 fn run_matmul_nbits_f16(ep: &CudaExecutionProvider, p: &Int4Problem) -> Vec<f32> {
     let bits = 4usize;
     let mut graph = Graph::new();
-    graph.opset_imports.insert("com.microsoft".into(), 1);
+    graph.set_opset_import("com.microsoft", 1);
 
     let a = graph.create_named_value("A", DataType::Float16, static_shape([p.m, p.k]));
     let b = graph.create_named_value(
@@ -96,7 +96,7 @@ fn run_matmul_nbits_f16(ep: &CudaExecutionProvider, p: &Int4Problem) -> Vec<f32>
     }
     let output = graph.create_named_value("Y", DataType::Float16, static_shape([p.m, p.n]));
     let mut node = Node::new(NodeId(0), "MatMulNBits", node_inputs, vec![output]);
-    node.domain = "com.microsoft".into();
+    node.set_domain("com.microsoft");
     node.attributes
         .insert("K".into(), Attribute::Int(p.k as i64));
     node.attributes

@@ -169,7 +169,7 @@ fn wave4_activations_match_cpu_references() {
     );
 
     let mut silu = node("Silu");
-    silu.domain = "com.microsoft".into();
+    silu.set_domain("com.microsoft");
     assert_close(
         &run(&ep, &silu, &x, None),
         &x.map(|v| {
@@ -279,7 +279,7 @@ fn silu_matches_cpu_operation_order_exactly() {
         }
     });
     let mut silu = Node::new(NodeId(0), "Silu", vec![], vec![]);
-    silu.domain = "com.microsoft".into();
+    silu.set_domain("com.microsoft");
 
     assert_eq!(run(&ep, &silu, &x, None), expected);
 }

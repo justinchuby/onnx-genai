@@ -23,13 +23,13 @@ pub(super) enum SelectOp {
 impl SelectOp {
     pub(super) fn for_node(node: &Node, opset: u64) -> Option<Self> {
         if !node.is_default_domain()
-            || node.outputs.len() != 1
-            || node.inputs.iter().any(Option::is_none)
+            || node.outputs().len() != 1
+            || node.inputs().iter().any(Option::is_none)
             || (node.op_type != "IsInf" && !node.attributes.is_empty())
         {
             return None;
         }
-        match (node.op_type.as_str(), node.inputs.len()) {
+        match (node.op_type.as_str(), node.inputs().len()) {
             ("Equal", 2) if opset >= 11 => Some(Self::Equal),
             ("Where", 3) if opset >= 9 => Some(Self::Where),
             ("Less", 2) if opset >= 7 => Some(Self::Less),

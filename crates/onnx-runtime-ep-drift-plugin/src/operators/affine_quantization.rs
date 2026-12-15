@@ -27,12 +27,12 @@ impl AffineQuantization {
         if !node.is_default_domain() || opset < 10 {
             return None;
         }
-        let zero = match node.inputs.as_slice() {
+        let zero = match node.inputs() {
             [Some(_), Some(_)] | [Some(_), Some(_), None] => false,
             [Some(_), Some(_), Some(_)] => true,
             _ => return None,
         };
-        if !matches!(node.outputs.as_slice(), [Some(_)]) {
+        if !matches!(node.outputs(), [Some(_)]) {
             return None;
         }
         let [data, scale, tail @ ..] = shapes else {
@@ -421,8 +421,8 @@ impl DynamicQuantize {
             || !node.is_default_domain()
             || opset < 11
             || !node.attributes.is_empty()
-            || !matches!(node.inputs.as_slice(), [Some(_)])
-            || !matches!(node.outputs.as_slice(), [Some(_), Some(_), Some(_)])
+            || !matches!(node.inputs(), [Some(_)])
+            || !matches!(node.outputs(), [Some(_), Some(_), Some(_)])
         {
             return None;
         }

@@ -19,7 +19,7 @@ use onnx_runtime_loader::{
 /// `X → Relu → H → Relu → Y`; returns the graph and the two Relu node ids.
 fn partition_graph() -> (Graph, Vec<NodeId>) {
     let mut g = Graph::new();
-    g.opset_imports.insert(String::new(), 17);
+    g.set_opset_import(String::new(), 17);
     let x = g.create_named_value("X", DataType::Float32, static_shape([2usize, 4]));
     g.add_input(x);
     let h = g.create_named_value("H", DataType::Float32, static_shape([2usize, 4]));
@@ -142,7 +142,7 @@ fn external_dump_writes_sidecar_and_round_trips() {
 fn multiple_partitions_each_become_one_node() {
     // Two independent partitions in one graph: X→Relu→A (out) and X→Neg→B (out).
     let mut g = Graph::new();
-    g.opset_imports.insert(String::new(), 17);
+    g.set_opset_import(String::new(), 17);
     let x = g.create_named_value("X", DataType::Float32, static_shape([4usize]));
     g.add_input(x);
     let a = g.create_named_value("A", DataType::Float32, static_shape([4usize]));
@@ -202,7 +202,7 @@ fn multiple_partitions_each_become_one_node() {
 #[test]
 fn multiple_partition_boundaries_keep_documented_order_and_attributes() {
     let mut g = Graph::new();
-    g.opset_imports.insert(String::new(), 17);
+    g.set_opset_import(String::new(), 17);
     let x = g.create_named_value("X", DataType::Float32, static_shape([4usize]));
     let z = g.create_named_value("Z", DataType::Float32, static_shape([4usize]));
     g.add_input(x);
@@ -343,7 +343,7 @@ fn multiple_partition_boundaries_keep_documented_order_and_attributes() {
 /// outputs; returns the graph plus the two single-node partitions.
 fn two_partition_graph() -> (Graph, Vec<NodeId>, Vec<NodeId>) {
     let mut g = Graph::new();
-    g.opset_imports.insert(String::new(), 17);
+    g.set_opset_import(String::new(), 17);
     let x = g.create_named_value("X", DataType::Float32, static_shape([4usize]));
     g.add_input(x);
     let a = g.create_named_value("A", DataType::Float32, static_shape([4usize]));
@@ -695,13 +695,13 @@ fn nested_graphs_share_model_custom_metadata_when_loaded_as_independent_scopes()
         body.add_output(output);
         graph
             .node_mut(owner)
-            .attributes
+            .attributes_mut()
             .insert(attribute.into(), Attribute::Graph(Box::new(body.clone())));
-        graph.subgraphs.insert((owner, attribute.into()), body);
+        graph.set_subgraph(owner, attribute, body);
     }
     let bytes = onnx_runtime_loader::encode_model(&Model::new(&graph)).unwrap();
     let loaded = onnx_runtime_loader::load_model_ir_bytes(&bytes, &Default::default()).unwrap();
-    let nested = loaded.subgraphs.values().next().unwrap();
+    let nested = loaded.subgraphs().values().next().unwrap();
     assert!(std::sync::Arc::ptr_eq(
         &loaded.model_metadata_props,
         &nested.model_metadata_props

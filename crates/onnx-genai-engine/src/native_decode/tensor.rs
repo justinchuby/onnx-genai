@@ -1893,7 +1893,7 @@ pub(crate) fn prefix_slice(
 /// across every quantized and f32 model. Subgraphs (e.g. `If` branches) are
 /// scanned too so control-flow-wrapped decoders are classified correctly.
 pub(crate) fn graph_uses_decode_pool(graph: &onnx_runtime_ir::Graph) -> bool {
-    for (_, node) in graph.nodes.iter() {
+    for (_, node) in graph.nodes().iter() {
         if onnx_runtime_session::plugin_interop::is_plugin_fused_node(node) {
             return false;
         }
@@ -1912,7 +1912,7 @@ pub(crate) fn graph_uses_decode_pool(graph: &onnx_runtime_ir::Graph) -> bool {
 }
 
 pub(crate) fn graph_has_plugin_fused(graph: &onnx_runtime_ir::Graph) -> bool {
-    graph.nodes.iter().any(|(_, node)| {
+    graph.nodes().iter().any(|(_, node)| {
         onnx_runtime_session::plugin_interop::is_plugin_fused_node(node)
             || node.attributes.values().any(|attr| {
                 matches!(attr, onnx_runtime_ir::Attribute::Graph(subgraph) if graph_has_plugin_fused(subgraph))
@@ -1922,9 +1922,9 @@ pub(crate) fn graph_has_plugin_fused(graph: &onnx_runtime_ir::Graph) -> bool {
 
 pub(crate) fn diagnose_native_failure(session: &InferenceSession, error: &str) -> String {
     if error.contains("f32 kernel input requires Float32, got Int64") {
-        for (_, node) in session.graph().nodes.iter() {
+        for (_, node) in session.graph().nodes().iter() {
             if node.op_type == "Gather"
-                && let Some(data) = node.inputs.first().copied().flatten()
+                && let Some(data) = node.inputs().first().copied().flatten()
                 && session.graph().value(data).dtype() == DataType::Int64
             {
                 return " (native CPU Gather lacks Int64 data support)".to_string();

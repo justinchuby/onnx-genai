@@ -260,7 +260,7 @@ fn hash_contexts(
             .context("resolve compiled artifact for Native state identity")?;
         part(hash, blob.bytes());
     }
-    let mut children = graph.subgraphs.iter().collect::<Vec<_>>();
+    let mut children = graph.subgraphs().iter().collect::<Vec<_>>();
     children.sort_by_key(|(key, _)| *key);
     for (_, child) in children {
         hash_contexts(hash, child, base)?;
@@ -712,7 +712,7 @@ mod tests {
         let mut graph = onnx_runtime_ir::Graph::new();
         let mut node =
             onnx_runtime_ir::Node::new(onnx_runtime_ir::NodeId(0), "EPContext", vec![], vec![]);
-        node.domain = "com.microsoft".into();
+        node.set_domain("com.microsoft");
         node.attributes
             .insert("embed_mode".into(), onnx_runtime_ir::Attribute::Int(0));
         node.attributes.insert(

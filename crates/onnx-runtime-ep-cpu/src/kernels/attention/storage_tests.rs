@@ -67,7 +67,7 @@ fn node(source_opset: u32, precision: KvComputePrecision) -> Node {
         (0..6).map(|id| Some(ValueId(id))).collect(),
         (6..10).map(ValueId).collect(),
     );
-    node.domain = onnx_runtime_ir::RUNTIME_DOMAIN.into();
+    node.set_domain(onnx_runtime_ir::RUNTIME_DOMAIN);
     node.version = Some(1);
     node.attributes
         .insert(SOURCE_OPSET.into(), Attribute::Int(i64::from(source_opset)));
@@ -172,12 +172,13 @@ fn compare_case(
     }
     let mut original = private.clone();
     original.op_type = "Attention".into();
-    original.domain.clear();
+    original.set_domain("");
     original.version = Some(i64::from(source_opset));
     original.attributes.remove(SOURCE_OPSET);
     original.attributes.remove(KV_COMPUTE_DTYPE);
     if capture.is_none() {
-        private.outputs.truncate(3);
+        let trimmed = private.outputs()[..3].to_vec();
+        private.set_outputs(trimmed);
     }
     let ck = compute_input(&k, precision);
     let cv = compute_input(&v, precision);
@@ -292,8 +293,10 @@ fn storage_attention_keeps_float32_queries_and_split_sqrt_before_dot() {
     let k = Owned::bf16(&[1, 1, 2, 2], &[1e20, 0., 0., -1e20]);
     let v = Owned::bf16(&[1, 1, 2, 2], &[7., 11., 13., 17.]);
     let mut private = node(23, KvComputePrecision::Storage);
-    private.inputs.truncate(3);
-    private.outputs.truncate(1);
+    let ins = private.inputs()[..3].to_vec();
+    let outs = private.outputs()[..1].to_vec();
+    private.set_inputs(ins);
+    private.set_outputs(outs);
     private
         .attributes
         .insert("scale".into(), Attribute::Float(1e-20));
@@ -335,9 +338,9 @@ fn storage_attention_claim_checks_precision_and_paired_history_contracts() {
     dtypes[0] = DataType::Float16;
     assert!(reason(&private, &dtypes).unwrap().contains("input 0"));
     dtypes[0] = DataType::Float32;
-    private.inputs[5] = None;
+    private.set_input(5, None);
     assert!(reason(&private, &dtypes).unwrap().contains("paired"));
-    private.inputs[5] = Some(ValueId(5));
+    private.set_input(5, Some(ValueId(5)));
     private
         .attributes
         .insert("softmax_precision".into(), Attribute::Int(16));
@@ -384,7 +387,8 @@ fn storage_attention_governed_high_water_refreshes_and_preserves_distinct_live_l
     };
     let cases = [case(37, 0.), case(1, 1.2), case(11, -0.7), case(37, 2.4)];
     let mut private = node(23, KvComputePrecision::Storage);
-    private.outputs.truncate(3);
+    let outs = private.outputs()[..3].to_vec();
+    private.set_outputs(outs);
     let kernel = StorageAttentionFactory.create(&private, &[]).unwrap();
     let outputs = |past| {
         vec![
@@ -501,11 +505,11 @@ fn storage_attention_governed_high_water_refreshes_and_preserves_distinct_live_l
 
         let mut standard = private.clone();
         standard.op_type = "Attention".into();
-        standard.domain.clear();
+        standard.set_domain("");
         standard.version = Some(23);
         standard.attributes.remove(SOURCE_OPSET);
         standard.attributes.remove(KV_COMPUTE_DTYPE);
-        standard.outputs.push(Some(ValueId(100)));
+        standard.push_output(Some(ValueId(100)));
         let widened: Vec<_> = input
             .iter()
             .map(|x| {
@@ -562,8 +566,10 @@ fn storage_attention_missing_short_or_misaligned_workspace_refuses_without_outpu
     let k = Owned::f16(&[1, 1, 3, 3], &[0.25; 9]);
     let v = Owned::bf16(&[1, 1, 3, 2], &[0.75; 6]);
     let mut private = node(23, KvComputePrecision::Storage);
-    private.inputs.truncate(3);
-    private.outputs.truncate(1);
+    let ins = private.inputs()[..3].to_vec();
+    let outs = private.outputs()[..1].to_vec();
+    private.set_inputs(ins);
+    private.set_outputs(outs);
     let kernel = StorageAttentionFactory.create(&private, &[]).unwrap();
     let inputs = [q.view(), k.view(), v.view()];
     let meta: Vec<_> = inputs

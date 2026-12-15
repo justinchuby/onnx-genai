@@ -38,7 +38,7 @@ fn main() -> anyhow::Result<()> {
     store.map_external(&path)?;
 
     let mut graph = Graph::new();
-    graph.opset_imports.insert(String::new(), 29);
+    graph.set_opset_import(String::new(), 29);
     let x = graph.create_named_value("x", DataType::Float32, static_shape([1, k]));
     let weights = graph.create_named_value("weights", DataType::Uint8, static_shape([length]));
     graph.set_initializer(
@@ -102,10 +102,10 @@ fn main() -> anyhow::Result<()> {
         .execution_resources(Arc::new(ExecutionResources::new(domain.clone(), vec![])?))
         .build()?;
     anyhow::ensure!(
-        session.graph().nodes.len() == 1
+        session.graph().nodes().len() == 1
             && session
                 .graph()
-                .nodes
+                .nodes()
                 .values()
                 .all(onnx_runtime_session::plugin_interop::is_plugin_fused_node),
         "projection did not compile as one Drift partition"

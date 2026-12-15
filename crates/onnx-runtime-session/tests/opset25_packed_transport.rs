@@ -9,13 +9,13 @@ use onnx_runtime_session::{DevicePreference, InferenceSession, SessionError, Ten
 fn graph() -> Graph {
     let mut graph = Graph::new();
     graph.ir_version = Some(13);
-    graph.opset_imports.insert(String::new(), 25);
+    graph.set_opset_import(String::new(), 25);
     graph
 }
 
 fn filled_graph(opset: u64, dtype: DataType, scalar: &[u8]) -> Graph {
     let mut graph = graph();
-    graph.opset_imports.insert(String::new(), opset);
+    graph.set_opset_import(String::new(), opset);
     let shape = graph.create_named_value("shape", DataType::Int64, static_shape([1]));
     let n = graph.intern_symbol("n");
     let result = graph.create_named_value("result", dtype, vec![Dim::Symbolic(n)]);

@@ -471,14 +471,14 @@ mod tests {
         assert!(
             built
                 .decoder_graph
-                .nodes
+                .nodes()
                 .values()
                 .any(|n| n.op_type == "Attention")
         );
         assert!(
             built
                 .decoder_graph
-                .nodes
+                .nodes()
                 .values()
                 .any(|n| n.op_type == "TopK")
         );

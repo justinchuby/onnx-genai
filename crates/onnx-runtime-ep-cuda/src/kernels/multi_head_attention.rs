@@ -490,13 +490,13 @@ impl MhaWorkspace {
 /// Output presence is a compile-time fact; never omit scratch based on an
 /// output buffer that a different runtime invocation might fail to supply.
 fn present_output_slots(node: &Node) -> Result<[bool; 2]> {
-    if !(1..=3).contains(&node.outputs.len()) || node.outputs[0].is_none() {
+    if !(1..=3).contains(&node.outputs().len()) || node.outputs()[0].is_none() {
         return Err(mha_error(
             "declare the required output and at most two optional present KV output slots",
         ));
     }
     Ok(std::array::from_fn(|index| {
-        node.outputs.get(index + 1).is_some_and(Option::is_some)
+        node.outputs().get(index + 1).is_some_and(Option::is_some)
     }))
 }
 
@@ -1863,7 +1863,7 @@ mod tests {
 
     fn node(attrs: &[(&str, Attribute)]) -> Node {
         let mut node = Node::new(NodeId(0), "MultiHeadAttention", vec![], vec![]);
-        node.domain = "com.microsoft".to_string();
+        node.set_domain("com.microsoft");
         for (name, value) in attrs {
             node.attributes.insert((*name).to_string(), value.clone());
         }

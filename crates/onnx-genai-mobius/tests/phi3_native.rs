@@ -78,7 +78,7 @@ fn check(authored: Phi3Source, cap: usize, positions: [i64; 6], label: &str, sou
     let make = |embeds| {
         let built = gguf::build(&group, options(embeds, cap)).unwrap();
         assert_eq!(built.max_sequence_length, cap.min(19));
-        assert_eq!(built.graph.opset_imports.get(""), Some(&29));
+        assert_eq!(built.graph.opset_imports().get(""), Some(&29));
         assert_eq!(built.source_bindings.len(), index.tensors.len());
         assert_eq!(
             built

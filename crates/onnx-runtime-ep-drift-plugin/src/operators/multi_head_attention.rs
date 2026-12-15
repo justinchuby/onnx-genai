@@ -9,7 +9,7 @@ use onnx_runtime_ir::{DataType, Node, Shape};
 use super::{Backend, DeviceGraph, checked_dims, diagnostic};
 
 pub(super) fn matches(node: &Node, opset: u64) -> bool {
-    node.domain == "com.microsoft" && node.op_type == "MultiHeadAttention" && opset == 1
+    node.domain() == "com.microsoft" && node.op_type == "MultiHeadAttention" && opset == 1
 }
 
 struct Attributes {
@@ -22,15 +22,15 @@ struct Attributes {
 impl Attributes {
     fn from_node(node: &Node, opset: u64) -> Option<Self> {
         if !matches(node, opset)
-            || !(3..=8).contains(&node.inputs.len())
-            || !(1..=4).contains(&node.outputs.len())
-            || node.inputs[..3].iter().any(Option::is_none)
-            || node.outputs[0].is_none()
+            || !(3..=8).contains(&node.inputs().len())
+            || !(1..=4).contains(&node.outputs().len())
+            || node.inputs()[..3].iter().any(Option::is_none)
+            || node.outputs()[0].is_none()
         {
             return None;
         }
-        if node.inputs.get(6).is_some_and(Option::is_some)
-            != node.inputs.get(7).is_some_and(Option::is_some)
+        if node.inputs().get(6).is_some_and(Option::is_some)
+            != node.inputs().get(7).is_some_and(Option::is_some)
         {
             return None;
         }
@@ -80,7 +80,7 @@ pub(super) fn admits(node: &Node, opset: u64, shapes: &[Shape], dtypes: &[DataTy
         return false;
     }
     let concrete = node
-        .inputs
+        .inputs()
         .iter()
         .enumerate()
         .map(|(slot, name)| {
@@ -103,7 +103,7 @@ pub(super) fn admits(node: &Node, opset: u64, shapes: &[Shape], dtypes: &[DataTy
     if shapes.get(1).map(Vec::len) != shapes.get(2).map(Vec::len) {
         return false;
     }
-    node.inputs.iter().enumerate().all(|(slot, name)| {
+    node.inputs().iter().enumerate().all(|(slot, name)| {
         if name.is_none() {
             return true;
         }
@@ -189,10 +189,10 @@ impl MultiHeadAttention {
             filter,
             mut scale,
         } = Attributes::from_node(node, opset)?;
-        let has = |slot| node.inputs.get(slot).is_some_and(Option::is_some);
+        let has = |slot| node.inputs().get(slot).is_some_and(Option::is_some);
 
         let inputs = node
-            .inputs
+            .inputs()
             .iter()
             .enumerate()
             .map(|(slot, name)| {
@@ -306,7 +306,7 @@ impl MultiHeadAttention {
         };
         let mut output_flags = 0;
         let outputs = node
-            .outputs
+            .outputs()
             .iter()
             .zip(candidates)
             .enumerate()

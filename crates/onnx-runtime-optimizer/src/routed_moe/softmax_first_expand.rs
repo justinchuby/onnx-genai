@@ -76,12 +76,12 @@ fn projection(
         vec![Some(x), slots[0], Some(routes)],
         vec![out],
     );
-    n.domain = RUNTIME_DOMAIN.into();
+    n.set_domain(RUNTIME_DOMAIN);
     n.version = Some(1);
     match encoding {
         BankEncoding::Affine { block, zero } => {
             n.op_type = onnx_runtime_ir::quantized_grouped::OP.into();
-            n.inputs.extend([slots[1], slots[2]]);
+            n.extend_inputs([slots[1], slots[2]]);
             for (name, value) in [
                 ("depth", depth),
                 ("block_size", *block),
@@ -130,20 +130,20 @@ fn prepare(source: &Graph, node: &Node) -> std::result::Result<Expansion, String
     let fail = |detail: &str| {
         format!(
             "{} node {:?} '{}': {detail}",
-            node.op_type, node.id, node.name
+            node.op_type, node.id(), node.name
         )
     };
     if node.op_type != OP
-        || node.domain != RUNTIME_DOMAIN
+        || node.domain() != RUNTIME_DOMAIN
         || !node.overload.is_empty()
         || source.effective_opset(node) != Some(1)
     {
         return Err(fail("expected canonical private SoftmaxFirstRoutedMoE-1"));
     }
     if source
-        .opset_imports
+        .opset_imports()
         .get("")
-        .or_else(|| source.opset_imports.get("ai.onnx"))
+        .or_else(|| source.opset_imports().get("ai.onnx"))
         != Some(&29)
     {
         return Err(fail(
@@ -151,13 +151,13 @@ fn prepare(source: &Graph, node: &Node) -> std::result::Result<Expansion, String
         ));
     }
     let attr = Attributes::from_node(node).map_err(|e| fail(&e))?;
-    let [Some(x), Some(router), Some(_), _, _, Some(_), _, _] = node.inputs.as_slice() else {
+    let [Some(x), Some(router), Some(_), _, _, Some(_), _, _] = node.inputs() else {
         return Err(fail("expected all eight activation/probability/bank slots"));
     };
-    let [Some(y)] = node.outputs.as_slice() else {
+    let [Some(y)] = node.outputs() else {
         return Err(fail("expected one original output"));
     };
-    for id in node.inputs.iter().flatten().chain(std::iter::once(y)) {
+    for id in node.inputs().iter().flatten().chain(std::iter::once(y)) {
         if source.try_value(*id).is_none() {
             return Err(fail(
                 "input/output is not live; supply complete source metadata",
@@ -198,7 +198,7 @@ fn prepare(source: &Graph, node: &Node) -> std::result::Result<Expansion, String
         ));
     }
     let first = match &attr.first {
-        BankEncoding::Affine { .. } => as_static_shape(shape(node.inputs[2].unwrap())?)
+        BankEncoding::Affine { .. } => as_static_shape(shape(node.inputs()[2].unwrap())?)
             .ok_or_else(|| fail("first bank requires static geometry"))?,
         BankEncoding::Packed(m) => m.shape().to_vec(),
     };
@@ -212,7 +212,7 @@ fn prepare(source: &Graph, node: &Node) -> std::result::Result<Expansion, String
     }
     let intermediate = twice / 2;
     let down = match &attr.down {
-        BankEncoding::Affine { .. } => as_static_shape(shape(node.inputs[5].unwrap())?)
+        BankEncoding::Affine { .. } => as_static_shape(shape(node.inputs()[5].unwrap())?)
             .ok_or_else(|| fail("down bank requires static geometry"))?,
         BankEncoding::Packed(m) => m.shape().to_vec(),
     };
@@ -231,8 +231,8 @@ fn prepare(source: &Graph, node: &Node) -> std::result::Result<Expansion, String
     let i = i64::try_from(intermediate).map_err(|_| fail("intermediate width exceeds INT64"))?;
     let ki = i64::try_from(k).map_err(|_| fail("top-k exceeds INT64"))?;
     let mut g = Graph::new();
-    g.opset_imports.insert(String::new(), 29);
-    g.opset_imports.insert(RUNTIME_DOMAIN.into(), 1);
+    g.set_opset_import(String::new(), 29);
+    g.set_opset_import(RUNTIME_DOMAIN, 1);
     let token_symbol = Dim::Symbolic(g.intern_symbol("tokens"));
     let route_symbol = Dim::Symbolic(g.intern_symbol("occurrences"));
     let t = if tokens.is_static() {
@@ -249,7 +249,7 @@ fn prepare(source: &Graph, node: &Node) -> std::result::Result<Expansion, String
     };
     let mut bindings = Vec::new();
     let mut local = Vec::new();
-    for input in &node.inputs {
+    for input in node.inputs() {
         local.push(if let Some(id) = input {
             let value = source.value(*id);
             let mut dims = shape(*id)?.clone();
@@ -446,7 +446,7 @@ impl OptimizationPass for Expand {
             let Ok(expansion) = prepare(g, node) else {
                 continue;
             };
-            let original_output = node.outputs[0].unwrap();
+            let original_output = node.outputs()[0].unwrap();
             let original_name = node.name.clone();
             let original_doc = node.doc_string.clone();
             let Expansion {
@@ -462,7 +462,7 @@ impl OptimizationPass for Expand {
             }
             let mut values: HashMap<_, _> = bindings.into_iter().collect();
             values.insert(graph.outputs()[0], original_output);
-            for (old, value) in graph.values.iter() {
+            for (old, value) in graph.values().iter() {
                 if values.contains_key(&old) {
                     continue;
                 }
@@ -488,9 +488,9 @@ impl OptimizationPass for Expand {
             let generated = graph.topological_order().map_err(|e| vec![e])?;
             for generated_id in generated {
                 let mut n = graph.node(generated_id).clone();
-                n.inputs = n.inputs.iter().map(|v| v.map(|v| values[&v])).collect();
-                n.outputs = n.outputs.iter().map(|v| v.map(|v| values[&v])).collect();
-                if n.outputs.contains(&Some(original_output)) {
+                n.set_inputs(n.inputs().iter().map(|v| v.map(|v| values[&v])).collect());
+                n.set_outputs(n.outputs().iter().map(|v| v.map(|v| values[&v])).collect());
+                if n.outputs().contains(&Some(original_output)) {
                     n.name = original_name.clone();
                     n.doc_string = original_doc.clone();
                     g.replace_node(id, n);
@@ -523,8 +523,8 @@ mod tests {
     use onnx_runtime_ir::dequantize_packed::{Format, Metadata};
     fn fixture(tokens: Option<usize>, packed: [bool; 2]) -> (Graph, NodeId) {
         let mut g = Graph::new();
-        g.opset_imports.insert(RUNTIME_DOMAIN.into(), 1);
-        g.opset_imports.insert(String::new(), 29);
+        g.set_opset_import(RUNTIME_DOMAIN, 1);
+        g.set_opset_import(String::new(), 29);
         let t = tokens
             .map(Dim::Static)
             .unwrap_or_else(|| Dim::Symbolic(g.intern_symbol("batch")));
@@ -535,7 +535,7 @@ mod tests {
         let y = g.create_named_value("result", DataType::Float32, vec![t, Dim::Static(32)]);
         g.add_output(y);
         let mut node = Node::new(NodeId(0), OP, vec![Some(x), Some(router)], vec![y]);
-        node.domain = RUNTIME_DOMAIN.into();
+        node.set_domain(RUNTIME_DOMAIN);
         node.version = Some(1);
         node.attributes.insert("k".into(), Attribute::Int(2));
         for ((prefix, width), packed) in [("first", 64), ("down", 32)].into_iter().zip(packed) {
@@ -552,7 +552,7 @@ mod tests {
                 let value =
                     g.create_value(DataType::Uint8, static_shape([metadata.packed_bytes()]));
                 g.add_input(value);
-                node.inputs.extend([Some(value), None, None]);
+                node.extend_inputs([Some(value), None, None]);
                 BankEncoding::Packed(metadata)
                     .write_attributes(&mut node, prefix)
                     .unwrap();
@@ -564,7 +564,7 @@ mod tests {
                 ] {
                     let value = g.create_value(dtype, static_shape(shape));
                     g.add_input(value);
-                    node.inputs.push(Some(value));
+                    node.push_input(Some(value));
                 }
                 BankEncoding::Affine { block: 16, zero: 8 }
                     .write_attributes(&mut node, prefix)
@@ -579,19 +579,19 @@ mod tests {
         for packed in [[false, false], [true, true], [false, true], [true, false]] {
             for tokens in [Some(0), Some(3), None] {
                 let (mut g, id) = fixture(tokens, packed);
-                g.node_mut(id).name = "authored_source".into();
-                g.node_mut(id).doc_string = Some("original source description".into());
+                g.node_mut(id).set_name("authored_source");
+                g.node_mut(id).set_doc_string(Some("original source description".into()));
                 let before = g.node(id).clone();
                 let outputs = g.outputs().to_vec();
-                let imports = g.opset_imports.clone();
+                let imports = g.opset_imports().clone();
                 assert!(prepare(&g, &before).is_ok());
                 Expand.run(&mut g, &PassContext::default()).unwrap();
                 assert_eq!(g.node(id).op_type, "ReduceSum");
-                assert_eq!(g.node(id).outputs, before.outputs);
+                assert_eq!(g.node(id).outputs(), before.outputs());
                 assert_eq!(g.node(id).name, before.name);
                 assert_eq!(g.node(id).doc_string, before.doc_string);
                 assert_eq!(g.outputs(), outputs);
-                assert_eq!(g.opset_imports, imports);
+                assert_eq!(g.opset_imports(), &imports);
                 let order = g.topological_order().unwrap();
                 let nodes = order.iter().map(|&id| g.node(id)).collect::<Vec<_>>();
                 assert!(
@@ -600,19 +600,19 @@ mod tests {
                         || n.op_type == "Sigmoid")
                 );
                 let exp = nodes.iter().find(|n| n.op_type == "Exp").unwrap();
-                let shape = g.value(exp.outputs[0].unwrap()).tensor_shape().unwrap();
+                let shape = g.value(exp.outputs()[0].unwrap()).tensor_shape().unwrap();
                 assert_eq!(&shape[1..], &[Dim::Static(2), Dim::Static(32)]);
                 assert_eq!(shape[0].as_static(), tokens);
                 let split = nodes.iter().find(|n| n.op_type == "Split").unwrap();
                 assert_eq!(split.attr("axis").and_then(Attribute::as_int), Some(-1));
                 let projections = nodes
                     .iter()
-                    .filter(|n| n.domain == RUNTIME_DOMAIN)
+                    .filter(|n| n.domain() == RUNTIME_DOMAIN)
                     .collect::<Vec<_>>();
                 assert_eq!(projections.len(), 2);
-                assert_eq!(projections[0].inputs[1], before.inputs[2]);
-                assert_eq!(projections[1].inputs[1], before.inputs[5]);
-                assert!(nodes.iter().all(|n|n.version==Some(if n.domain==RUNTIME_DOMAIN {1}else{29})));
+                assert_eq!(projections[0].inputs()[1], before.inputs()[2]);
+                assert_eq!(projections[1].inputs()[1], before.inputs()[5]);
+                assert!(nodes.iter().all(|n|n.version==Some(if n.domain()==RUNTIME_DOMAIN {1}else{29})));
                 let count = g.num_nodes();
                 Expand.run(&mut g, &PassContext::default()).unwrap();
                 assert_eq!(g.num_nodes(), count);
@@ -641,43 +641,43 @@ mod tests {
             match change {
                 0 => {
                     g.node_mut(id)
-                        .attributes
+                        .attributes_mut()
                         .insert("alpha".into(), Attribute::Float(1.0));
                 }
                 1 => {
-                    let v = original.inputs[1].unwrap();
+                    let v = original.inputs()[1].unwrap();
                     g.value_mut(v).set_dtype(DataType::Float16);
                 }
                 2 => {
-                    let v = original.inputs[5].unwrap();
+                    let v = original.inputs()[5].unwrap();
                     g.value_mut(v).set_dim(0, Dim::Static(4));
                 }
                 3 => {
-                    let v = original.inputs[0].unwrap();
+                    let v = original.inputs()[0].unwrap();
                     let mut shape = g.value(v).shape().to_vec();
                     shape.push(Dim::Static(1));
                     g.value_mut(v).set_shape(shape);
                 }
                 4 => {
-                    g.node_mut(id).inputs[3] = None;
+                    g.replace_input(id, 3, None);
                 }
                 5 => {
-                    g.opset_imports.remove("");
+                    g.remove_opset_import("");
                 }
                 _ => {
-                    g.opset_imports.insert(String::new(), 21);
+                    g.set_opset_import(String::new(), 21);
                 }
             }
             let before = g.node(id).clone();
             let count = g.num_nodes();
-            let values = g.values.len();
-            let imports = g.opset_imports.clone();
+            let values = g.values().len();
+            let imports = g.opset_imports().clone();
             assert!(prepare(&g, &before).is_err());
             Expand.run(&mut g, &PassContext::default()).unwrap();
             assert_eq!(g.num_nodes(), count);
-            assert_eq!(g.values.len(), values);
-            assert_eq!(g.opset_imports, imports);
-            assert_eq!(g.node(id).inputs, before.inputs);
+            assert_eq!(g.values().len(), values);
+            assert_eq!(g.opset_imports(), &imports);
+            assert_eq!(g.node(id).inputs(), before.inputs());
             assert_eq!(g.node(id).op_type, OP);
         }
         let (mut g, id) = fixture(Some(2), [false, false]);
@@ -687,7 +687,7 @@ mod tests {
     #[test]
     fn expansion_keeps_original_output_identity_for_lexical_captures() {
         let (mut g, id) = fixture(None, [false, false]);
-        let y = g.node(id).outputs[0].unwrap();
+        let y = g.node(id).outputs()[0].unwrap();
         let condition = g.create_value(DataType::Bool, static_shape([]));
         g.add_input(condition);
         let out = g.create_value(DataType::Float32, g.value(y).shape().to_vec());
@@ -697,7 +697,7 @@ mod tests {
         let capture =
             body.create_named_value("result", DataType::Float32, g.value(y).shape().to_vec());
         body.add_output(capture);
-        g.subgraphs.insert((owner, "then_branch".into()), body);
+        g.set_subgraph(owner, "then_branch", body);
         let captured = g.captured_inputs_by_node();
         Expand.run(&mut g, &PassContext::default()).unwrap();
         assert_eq!(g.captured_inputs_by_node(), captured);

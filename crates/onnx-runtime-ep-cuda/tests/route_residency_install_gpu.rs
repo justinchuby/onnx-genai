@@ -213,7 +213,7 @@ fn inline_u8_initializer(graph: &mut Graph, name: &str) -> ValueId {
 /// the inserted node id and its ordered bank member `ValueId`s.
 fn qmoe_graph() -> (Graph, NodeId, Vec<ValueId>) {
     let mut graph = Graph::new();
-    graph.opset_imports.insert("com.microsoft".into(), 1);
+    graph.set_opset_import("com.microsoft", 1);
     let input = graph.create_named_value("hidden", DataType::Float32, static_shape([4]));
     let router = graph.create_named_value("router_probs", DataType::Float32, static_shape([4]));
     let fc1_w = inline_u8_initializer(&mut graph, "fc1_experts_weights");
@@ -241,7 +241,7 @@ fn qmoe_graph() -> (Graph, NodeId, Vec<ValueId>) {
         ],
         vec![output],
     );
-    node.domain = "com.microsoft".to_string();
+    node.set_domain("com.microsoft");
     for (name, value) in [
         ("expert_weight_bits", Attribute::Int(4)),
         ("block_size", Attribute::Int(16)),
@@ -270,7 +270,7 @@ fn block_quantized_moe_graph() -> (Graph, NodeId) {
     const MXFP4_BLOCK_BYTES: usize = 17;
 
     let mut graph = Graph::new();
-    graph.opset_imports.insert("pkg.nxrt._private".into(), 1);
+    graph.set_opset_import("pkg.nxrt._private", 1);
     let input = graph.create_named_value("hidden", DataType::Float32, static_shape([ROWS, HIDDEN]));
     graph.add_input(input);
     let router = graph.create_named_value(
@@ -321,7 +321,7 @@ fn block_quantized_moe_graph() -> (Graph, NodeId) {
         ],
         vec![output],
     );
-    node.domain = "pkg.nxrt._private".to_string();
+    node.set_domain("pkg.nxrt._private");
     for (name, value) in [
         ("k", Attribute::Int(2)),
         ("activation_type", Attribute::String(b"silu".to_vec())),

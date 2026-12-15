@@ -139,7 +139,7 @@ impl HostSupportInfo {
                 let node = graph.node(compiled);
                 return Err(EpError::KernelFailed(format!(
                     "GetCapability claim #{index} crosses already compiled runtime node #{} '{}' ({}::{}) and fresh source nodes; split fresh claims at the opaque runtime boundary instead of recompiling its artifact or silently falling back to CPU",
-                    compiled.0, node.name, node.domain, node.op_type
+                    compiled.0, node.name, node.domain(), node.op_type
                 )));
             }
         }
@@ -241,7 +241,7 @@ pub(super) fn projected_value_names<'a>(
 ) -> std::result::Result<HashMap<ValueId, CString>, String> {
     let mut used = HashSet::new();
     let mut names = HashMap::new();
-    for (id, value) in graph.values.iter() {
+    for (id, value) in graph.values().iter() {
         if let Some(name) = value.name.as_ref().filter(|name| !name.is_empty()) {
             if !used.insert(name.clone()) {
                 return Err(format!(
@@ -256,7 +256,7 @@ pub(super) fn projected_value_names<'a>(
         }
     }
     used.extend(outer_names.cloned());
-    for (id, _) in graph.values.iter() {
+    for (id, _) in graph.values().iter() {
         if names.contains_key(&id) {
             continue;
         }
@@ -477,7 +477,7 @@ impl<'resolver> HostGraph<'resolver> {
         }
         let ir_version = graph.ir_version.or(inherited.ir_version);
         let mut scope_opsets = inherited.opsets.clone();
-        scope_opsets.extend(graph.opset_imports.clone());
+        scope_opsets.extend(graph.opset_imports().clone());
         let names = projected_value_names(graph, inherited.values.keys())?;
         // A claim exposes only its closed initializer dependencies. Keep the
         // complete topology for capability discovery without retaining unrelated
@@ -487,14 +487,14 @@ impl<'resolver> HostGraph<'resolver> {
             graph_inputs.iter().chain(&graph_outputs).copied().collect();
         for &id in &order {
             let node = graph.node(id);
-            required.extend(node.inputs.iter().flatten().copied());
-            required.extend(node.outputs.iter().flatten().copied());
+            required.extend(node.inputs().iter().flatten().copied());
+            required.extend(node.outputs().iter().flatten().copied());
             if let Some(values) = captures.get(&id) {
                 required.extend(values.iter().copied());
             }
         }
         let mut values: HashMap<ValueId, Box<HostValueInfo>> = HashMap::new();
-        for (value_id, value) in graph.values.iter() {
+        for (value_id, value) in graph.values().iter() {
             let initializer = graph
                 .initializers()
                 .get(&value_id)
@@ -518,7 +518,7 @@ impl<'resolver> HostGraph<'resolver> {
         }
 
         let mut lexical_values = inherited.values.clone();
-        for (id, value) in graph.values.iter() {
+        for (id, value) in graph.values().iter() {
             if let Some(name) = value.name.as_ref().filter(|name| !name.is_empty())
                 && (value.producer().is_some()
                     || graph.inputs().contains(&id)
@@ -538,16 +538,16 @@ impl<'resolver> HostGraph<'resolver> {
                 function_overload: cstring_lossless(&node.overload, "function overload", node_id)?,
                 name: cstring_lossless(&node.name, "node name", node_id)?,
                 op_type: cstring_lossless(&node.op_type, "node op_type", node_id)?,
-                domain: cstring_lossless(&node.domain, "node domain", node_id)?,
+                domain: cstring_lossless(node.domain(), "node domain", node_id)?,
                 since_version: {
                     let version = since_version(graph, node);
                     if version > 0 { version } else {
-                        scope_opsets.get(&node.domain)
+                        scope_opsets.get(node.domain())
                             .and_then(|version| i32::try_from(*version).ok()).unwrap_or(0)
                     }
                 },
                 inputs: node
-                    .inputs
+                    .inputs()
                     .iter()
                     .map(|slot| {
                         slot.and_then(|v| {
@@ -558,14 +558,14 @@ impl<'resolver> HostGraph<'resolver> {
                     .collect(),
                 implicit_inputs: {
                     let mut names = std::collections::BTreeSet::new();
-                    for ((owner, _), body) in &graph.subgraphs {
+                    for ((owner, _), body) in graph.subgraphs() {
                         if *owner == node_id { names.extend(body.required_outer_names()); }
                     }
                     names.into_iter().map(|name| lexical_values.get(&name).copied().ok_or_else(|| format!("node {node_id:?} subgraph captures '{name}' but no enclosing graph defines it; bind that value in the lexical scope")))
                         .collect::<std::result::Result<Vec<_>, String>>()?
                 },
                 outputs: node
-                    .outputs
+                    .outputs()
                     .iter()
                     .map(|slot| {
                         slot.and_then(|v| values.get(&v))
@@ -602,7 +602,7 @@ impl<'resolver> HostGraph<'resolver> {
             });
             let node_ptr = (&*host_node as *const HostNode).cast::<ort::OrtNode>();
             let mut nested = graph
-                .subgraphs
+                .subgraphs()
                 .iter()
                 .filter(|((owner, _), _)| *owner == node_id)
                 .collect::<Vec<_>>();

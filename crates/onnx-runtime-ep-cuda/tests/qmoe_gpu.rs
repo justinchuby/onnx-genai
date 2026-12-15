@@ -276,7 +276,7 @@ fn model_node(
     case: Case,
 ) -> (Graph, NodeId) {
     let mut graph = Graph::new();
-    graph.opset_imports.insert("com.microsoft".into(), 1);
+    graph.set_opset_import("com.microsoft", 1);
     let values = inputs
         .iter()
         .enumerate()
@@ -298,7 +298,7 @@ fn model_node(
         static_shape(output_shape.iter().copied()),
     );
     let mut node = Node::new(NodeId(0), "QMoE", values, vec![output]);
-    node.domain = "com.microsoft".into();
+    node.set_domain("com.microsoft");
     for (name, value) in [
         ("expert_weight_bits", Attribute::Int(case.bits as i64)),
         ("block_size", Attribute::Int(16)),
@@ -469,7 +469,7 @@ fn run_gpu_impl(
     let output_shape = [case.rows, case.hidden];
     let (mut graph, node) = model_node(inputs, dtype, &output_shape, case);
     if let Some(prefill_min_tokens) = prefill_min_tokens {
-        graph.node_mut(node).attributes.insert(
+        graph.node_mut(node).attributes_mut().insert(
             "prefill_min_tokens".into(),
             Attribute::Int(prefill_min_tokens as i64),
         );

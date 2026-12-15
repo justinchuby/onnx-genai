@@ -21,7 +21,7 @@ fn model_path() -> std::path::PathBuf {
 }
 
 fn count(g: &Graph, op: &str) -> usize {
-    g.nodes.values().filter(|n| n.op_type == op).count()
+    g.nodes().values().filter(|n| n.op_type == op).count()
 }
 
 #[test]

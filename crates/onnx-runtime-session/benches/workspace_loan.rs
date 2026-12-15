@@ -137,7 +137,7 @@ fn node(
     outputs: Vec<onnx_runtime_ir::ValueId>,
 ) -> Node {
     let mut node = Node::new(NodeId(0), "MatMulNBits", inputs, outputs);
-    node.domain = "com.microsoft".into();
+    node.set_domain("com.microsoft");
     for (name, value) in [("K", k), ("N", n), ("block_size", 16), ("bits", 4)] {
         node.attributes
             .insert(name.into(), Attribute::Int(value as i64));
@@ -505,8 +505,8 @@ fn provider_case(
 
 fn graph(k: usize, n: usize) -> Graph {
     let mut graph = Graph::new();
-    graph.opset_imports.insert(String::new(), 24);
-    graph.opset_imports.insert("com.microsoft".into(), 1);
+    graph.set_opset_import(String::new(), 24);
+    graph.set_opset_import("com.microsoft", 1);
     let a = graph.create_named_value("a", DataType::Float32, static_shape([1, k]));
     graph.add_input(a);
     let mut init = |name: &str, dtype, dims: Vec<usize>, bytes| {
@@ -721,7 +721,7 @@ fn input_presence_case(
     assert!(overrides <= defaults && required + defaults > 0);
     let mut model = Graph::new();
     model.ir_version = Some(10);
-    model.opset_imports.insert(String::new(), 17);
+    model.set_opset_import(String::new(), 17);
     let names = (0..required)
         .map(|i| format!("required_{i}"))
         .chain((0..defaults).map(|i| format!("default_{i}")))

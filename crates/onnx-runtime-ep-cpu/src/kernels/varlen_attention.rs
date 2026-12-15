@@ -83,11 +83,11 @@ pub fn unsupported_reason(
     input_dtypes: &[DataType],
 ) -> Option<Cow<'static, str>> {
     let fail = |detail: String| Some(Cow::Owned(format!("{OP}: {detail}")));
-    if !(5..=6).contains(&node.inputs.len()) || node.outputs.len() != 1 {
+    if !(5..=6).contains(&node.inputs().len()) || node.outputs().len() != 1 {
         return fail(format!(
             "expected 5 or 6 inputs and 1 output, got {} inputs and {} outputs",
-            node.inputs.len(),
-            node.outputs.len()
+            node.inputs().len(),
+            node.outputs().len()
         ));
     }
     if shapes.len() < 5 || input_dtypes.len() < 5 {
@@ -113,8 +113,8 @@ pub fn unsupported_reason(
             ));
         }
     }
-    for index in 3..node.inputs.len() {
-        if node.inputs[index].is_none() {
+    for index in 3..node.inputs().len() {
+        if node.inputs()[index].is_none() {
             continue;
         }
         if !matches!(input_dtypes[index], DataType::Int32 | DataType::Int64) {

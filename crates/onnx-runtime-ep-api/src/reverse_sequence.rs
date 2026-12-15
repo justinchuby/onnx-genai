@@ -85,8 +85,8 @@ pub struct Axes {
 
 impl Axes {
     pub fn from_node(node: &Node) -> Result<Self> {
-        if !matches!(node.inputs.as_slice(), [Some(_), Some(_)])
-            || !matches!(node.outputs.as_slice(), [Some(_)])
+        if !matches!(node.inputs(), [Some(_), Some(_)])
+            || !matches!(node.outputs(), [Some(_)])
         {
             return Err(fail("expected two present inputs and one present output"));
         }

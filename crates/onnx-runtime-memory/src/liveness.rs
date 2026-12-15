@@ -94,7 +94,7 @@ pub fn compute_liveness(
 
     // 1. Seed intervals for every buffer owner at its definition point.
     let mut intervals: HashMap<ValueId, Interval> = HashMap::new();
-    for vid in graph.values.keys() {
+    for vid in graph.values().keys() {
         if !is_buffer_owner(graph, view_map, options, vid) {
             continue;
         }
@@ -108,7 +108,7 @@ pub fn compute_liveness(
 
     // 2. Extend each root owner's interval by every activation value (the owner
     //    itself or any view folding to it): its consumers and output status.
-    for vid in graph.values.keys() {
+    for vid in graph.values().keys() {
         // Skip values that are neither owners nor views (e.g. excluded graph
         // inputs and initializers); their root is not in `intervals`.
         let root = view_map.root(vid);

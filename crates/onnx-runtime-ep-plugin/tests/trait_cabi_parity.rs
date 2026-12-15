@@ -38,7 +38,7 @@ use onnx_runtime_ir::{DataType, Dim, Graph, GraphView, GraphViewCache, Node, Nod
 /// everything because opset 0 is not a registered version.
 fn single_op_graph(op_type: &str, domain: &str, input_shapes: &[&[usize]]) -> Graph {
     let mut graph = Graph::default();
-    graph.opset_imports.insert(String::new(), 13);
+    graph.set_opset_import(String::new(), 13);
 
     let shape_for = |dims: &[usize]| -> Vec<Dim> { dims.iter().map(|&d| Dim::Static(d)).collect() };
 
@@ -65,7 +65,7 @@ fn single_op_graph(op_type: &str, domain: &str, input_shapes: &[&[usize]]) -> Gr
         input_vids.iter().map(|v| Some(*v)).collect(),
         vec![out_vid],
     );
-    node.domain = domain.to_string();
+    node.set_domain(domain);
     graph.insert_node(node);
 
     graph
@@ -385,7 +385,7 @@ fn capability_parity_mixed_graph() {
     let mut graph = Graph::default();
     // Without opset imports, effective_opset returns None → 0 → registry check
     // declines everything. Set opset 13 to match what single_op_graph does.
-    graph.opset_imports.insert(String::new(), 13);
+    graph.set_opset_import(String::new(), 13);
 
     let shape4: Vec<Dim> = vec![Dim::Static(4)];
 

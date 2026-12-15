@@ -59,7 +59,7 @@ fn run(
 ) -> onnx_runtime_ep_api::Result<(Vec<f32>, Vec<f32>)> {
     let (domain, opset) = registration;
     let mut graph = Graph::new();
-    graph.opset_imports.insert(domain.into(), opset);
+    graph.set_opset_import(domain, opset);
     let x = graph.create_named_value("x", DataType::Float32, static_shape(shape.iter().copied()));
     let scale_id =
         graph.create_named_value("scale", DataType::Float32, static_shape([scale.len()]));
@@ -78,7 +78,7 @@ fn run(
         vec![Some(x), Some(scale_id)],
         vec![y, invstd],
     );
-    node.domain = domain.into();
+    node.set_domain(domain);
     node.attributes.insert("axis".into(), Attribute::Int(axis));
     node.attributes
         .insert("epsilon".into(), Attribute::Float(epsilon));

@@ -355,7 +355,7 @@ fn model_node_formats(
     fc3_format: Option<&str>,
 ) -> (Graph, NodeId) {
     let mut graph = Graph::new();
-    graph.opset_imports.insert(DOMAIN.into(), 1);
+    graph.set_opset_import(DOMAIN, 1);
     let values = inputs
         .iter()
         .enumerate()
@@ -391,7 +391,7 @@ fn model_node_formats(
         static_shape([config.rows, config.hidden]),
     );
     let mut node = Node::new(NodeId(0), "BlockQuantizedMoE", values, vec![output]);
-    node.domain = DOMAIN.into();
+    node.set_domain(DOMAIN);
     node.attributes
         .insert("k".into(), Attribute::Int(config.k as i64));
     node.attributes.insert(
@@ -541,7 +541,7 @@ fn prepare_gpu_kernel(
         .iter()
         .enumerate()
         .map(|(index, input)| {
-            let value = node_ref.inputs.get(index).copied().flatten()?;
+            let value = node_ref.inputs().get(index).copied().flatten()?;
             graph.initializers().contains_key(&value).then(|| {
                 let input = input.as_ref().expect("initializer input must be present");
                 KernelConstantInput {
@@ -1923,7 +1923,7 @@ fn block_quantized_moe_claim_gate_matches_implemented_config() {
     let mut bad_format = graph.clone();
     bad_format
         .node_mut(node)
-        .attributes
+        .attributes_mut()
         .insert("fc1_format".into(), Attribute::String(b"q4_0".to_vec()));
     let bad_model = Model::new(&bad_format);
     assert!(matches!(

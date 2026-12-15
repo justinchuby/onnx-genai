@@ -4,7 +4,7 @@ use onnx_runtime_ir::{Graph, Node, NodeId, WeightRef, static_shape};
 
 fn graph(shape: [usize; 2]) -> Graph {
     let mut graph = Graph::new();
-    graph.opset_imports.insert("".into(), 21);
+    graph.set_opset_import("", 21);
     let x = graph.create_named_value("x", IrDataType::Float32, static_shape([1, 3]));
     let w = graph.create_named_value("w", IrDataType::Float32, static_shape(shape));
     let y = graph.create_named_value("y", IrDataType::Float32, static_shape([1, 2]));

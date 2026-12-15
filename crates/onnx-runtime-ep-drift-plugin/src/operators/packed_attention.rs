@@ -9,7 +9,7 @@ use super::{
 };
 
 pub(super) fn matches(node: &Node, opset: u64) -> bool {
-    node.domain == "com.microsoft" && node.op_type == "PackedMultiHeadAttention" && opset == 1
+    node.domain() == "com.microsoft" && node.op_type == "PackedMultiHeadAttention" && opset == 1
 }
 
 fn failure(reason: impl std::fmt::Display) -> EpError {
@@ -26,12 +26,12 @@ struct Attributes {
 
 impl Attributes {
     fn parse(node: &Node) -> Result<Self> {
-        if !(6..=7).contains(&node.inputs.len())
-            || !matches!(node.outputs.as_slice(), [Some(_)])
+        if !(6..=7).contains(&node.inputs().len())
+            || !matches!(node.outputs(), [Some(_)])
             || [0, 4, 5]
                 .into_iter()
-                .any(|slot| node.inputs[slot].is_none())
-            || node.inputs[1].is_some() != node.inputs[2].is_some()
+                .any(|slot| node.inputs()[slot].is_none())
+            || node.inputs()[1].is_some() != node.inputs()[2].is_some()
         {
             return Err(failure(
                 "requires QKV or matched separate Q, K and V, packing metadata and one output",
@@ -67,9 +67,9 @@ impl Attributes {
         Ok(Self {
             heads: heads.ok_or_else(|| failure("num_heads must be a positive integer"))?,
             scale,
-            packed: node.inputs[1].is_none(),
-            bias: node.inputs[3].is_some(),
-            mask: node.inputs.get(6).is_some_and(Option::is_some),
+            packed: node.inputs()[1].is_none(),
+            bias: node.inputs()[3].is_some(),
+            mask: node.inputs().get(6).is_some_and(Option::is_some),
         })
     }
 
@@ -259,7 +259,7 @@ struct Geometry {
 pub(super) fn admit(node: &Node, shapes: &[Shape], dtypes: &[DataType]) -> Result<()> {
     let attrs = Attributes::parse(node)?;
     let dtype = attrs.check_dtypes(dtypes)?;
-    if shapes.len() < node.inputs.len()
+    if shapes.len() < node.inputs().len()
         || shapes[0].len() != if attrs.packed { 4 } else { 2 }
         || (!attrs.packed && (shapes[1].len() != 2 || shapes[2].len() != 2))
         || (attrs.bias && shapes[3].len() != 1)

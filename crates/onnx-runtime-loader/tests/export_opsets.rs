@@ -16,14 +16,14 @@ fn identity(version: Option<i64>) -> Graph {
 
 fn with_body(body: Graph, indexed: bool, list: bool) -> Graph {
     let mut graph = identity(None);
-    let owner = graph.nodes.keys().next().unwrap();
+    let owner = graph.nodes().keys().next().unwrap();
     if indexed {
         let location = if list {
             onnx_runtime_ir::GraphAttribute::element("body", 0)
         } else {
             "body".into()
         };
-        graph.subgraphs.insert((owner, location), body);
+        graph.set_subgraph(owner, location, body);
     } else {
         let attribute = if list {
             Attribute::Graphs(vec![body])
@@ -32,7 +32,7 @@ fn with_body(body: Graph, indexed: bool, list: bool) -> Graph {
         };
         graph
             .node_mut(owner)
-            .attributes
+            .attributes_mut()
             .insert("body".into(), attribute);
     }
     graph
@@ -52,7 +52,7 @@ fn nested_node_versions_are_checked_against_the_serialized_model_scope() {
     for indexed in [false, true] {
         for list in [false, true] {
             let mut graph = with_body(with_body(identity(Some(24)), indexed, list), indexed, list);
-            graph.opset_imports.insert(String::new(), 13);
+            graph.set_opset_import(String::new(), 13);
             rejection(&graph, &["rewritten_identity", "24", "13", "body"]);
         }
     }
@@ -61,7 +61,7 @@ fn nested_node_versions_are_checked_against_the_serialized_model_scope() {
 #[test]
 fn nested_matching_versions_inherit_model_imports_without_local_import_tables() {
     let mut graph = with_body(identity(Some(13)), true, false);
-    graph.opset_imports.insert(String::new(), 13);
+    graph.set_opset_import(String::new(), 13);
     let encoded = encode_model_proto(&Model::new(&graph)).unwrap();
     assert_eq!(encoded.opset_import[0].version, 13);
     assert_eq!(
@@ -78,9 +78,9 @@ fn nested_matching_versions_inherit_model_imports_without_local_import_tables() 
 #[test]
 fn nested_local_imports_cannot_silently_change_implicit_node_versions() {
     let mut body = identity(None);
-    body.opset_imports.insert(String::new(), 24);
+    body.set_opset_import(String::new(), 24);
     let mut graph = with_body(body, false, false);
-    graph.opset_imports.insert(String::new(), 13);
+    graph.set_opset_import(String::new(), 13);
     rejection(
         &graph,
         &["rewritten_identity", "24", "13", "body", "import"],
@@ -89,7 +89,7 @@ fn nested_local_imports_cannot_silently_change_implicit_node_versions() {
 
 fn function_model(body: Graph, declared_version: i64) -> Graph {
     let mut graph = identity(None);
-    graph.opset_imports.insert(String::new(), 24);
+    graph.set_opset_import(String::new(), 24);
     graph.model_functions.insert(
         onnx_runtime_ir::ModelFunctionKey::new("local", "F", ""),
         ModelFunction {
@@ -134,7 +134,7 @@ fn function_uses_its_own_declared_imports_including_nested_bodies() {
 fn function_body_imports_cannot_override_the_serialized_declaration() {
     for version in [None, Some(24)] {
         let mut body = identity(version);
-        body.opset_imports.insert(String::new(), 24);
+        body.set_opset_import(String::new(), 24);
         rejection(
             &function_model(body, 13),
             &["local::F", "24", "13", "import"],
@@ -151,11 +151,11 @@ fn generated_default_model_import_is_used_for_version_checks() {
 #[test]
 fn only_effective_indexed_bodies_are_checked_and_explicit_versions_take_precedence() {
     let mut graph = with_body(identity(Some(24)), false, false);
-    graph.opset_imports.insert(String::new(), 13);
-    let owner = graph.nodes.keys().next().unwrap();
+    graph.set_opset_import(String::new(), 13);
+    let owner = graph.nodes().keys().next().unwrap();
     let mut active = identity(Some(13));
-    active.opset_imports.insert(String::new(), 24);
-    graph.subgraphs.insert((owner, "body".into()), active);
+    active.set_opset_import(String::new(), 24);
+    graph.set_subgraph(owner, "body", active);
     let encoded = encode_model_proto(&Model::new(&graph)).unwrap();
     assert_eq!(
         encoded.graph.unwrap().node[0].attribute[0]
@@ -171,21 +171,21 @@ fn only_effective_indexed_bodies_are_checked_and_explicit_versions_take_preceden
 #[test]
 fn canonical_domain_names_are_used_for_nested_import_checks() {
     let mut body = identity(None);
-    body.opset_imports.insert("ai.onnx".into(), 24);
+    body.set_opset_import("ai.onnx", 24);
     let mut graph = with_body(body, true, true);
-    graph.opset_imports.insert(String::new(), 13);
+    graph.set_opset_import(String::new(), 13);
     rejection(&graph, &["local opset 24", "imports 13", "body"]);
     let mut body = identity(Some(13));
-    body.nodes.values_mut().next().unwrap().domain = "ai.onnx".into();
+    body.nodes_mut().next().unwrap().set_domain("ai.onnx");
     let mut graph = with_body(body, true, false);
-    graph.opset_imports.insert("ai.onnx".into(), 13);
+    graph.set_opset_import("ai.onnx", 13);
     assert!(encode_model_proto(&Model::new(&graph)).is_ok());
 }
 
 #[test]
 fn missing_or_invalid_import_versions_fail_actionably() {
     let mut body = identity(Some(0));
-    body.nodes.values_mut().next().unwrap().domain = "custom".into();
+    body.nodes_mut().next().unwrap().set_domain("custom");
     let graph = with_body(body, true, false);
     rejection(&graph, &["custom", "opset version 0", "body"]);
     let mut graph = function_model(identity(None), 0);
@@ -216,21 +216,17 @@ fn missing_or_invalid_import_versions_fail_actionably() {
 fn invalid_nested_import_tables_are_rejected_at_the_body_location() {
     for version in [0, u64::MAX] {
         let mut body = identity(None);
-        body.opset_imports.insert(String::new(), version);
+        body.set_opset_import(String::new(), version);
         rejection(
             &with_body(body, true, false),
             &["body", "invalid opset", "positive version"],
         );
     }
+    // Duplicate default-domain spellings canonicalize onto one key instead of
+    // leaving both `""` and `"ai.onnx"` in `opset_imports`.
     let mut body = identity(None);
-    body.opset_imports.insert(String::new(), 24);
-    body.opset_imports.insert("ai.onnx".into(), 24);
-    rejection(
-        &with_body(body, false, false),
-        &[
-            "body",
-            "duplicate canonical",
-            "declare each canonical domain once",
-        ],
-    );
+    body.set_opset_import(String::new(), 24);
+    body.set_opset_import("ai.onnx", 24);
+    assert_eq!(body.opset_imports().len(), 1);
+    assert_eq!(body.opset_import(""), Some(24));
 }

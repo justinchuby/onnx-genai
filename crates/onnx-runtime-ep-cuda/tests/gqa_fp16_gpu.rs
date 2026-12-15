@@ -104,7 +104,7 @@ fn gqa_node() -> (Graph, NodeId, Vec<onnx_runtime_ir::Shape>, Vec<DataType>) {
         (DataType::Float16, vec![ROTARY_ROWS, HEAD_DIM / 2]),
     ];
     let mut graph = Graph::new();
-    graph.opset_imports.insert("com.microsoft".into(), 1);
+    graph.set_opset_import("com.microsoft", 1);
     let inputs = specs
         .iter()
         .enumerate()
@@ -135,7 +135,7 @@ fn gqa_node() -> (Graph, NodeId, Vec<onnx_runtime_ir::Shape>, Vec<DataType>) {
         })
         .collect();
     let mut node = Node::new(NodeId(0), "GroupQueryAttention", inputs, outputs);
-    node.domain = "com.microsoft".into();
+    node.set_domain("com.microsoft");
     node.attributes
         .insert("num_heads".into(), Attribute::Int(QUERY_HEADS as i64));
     node.attributes

@@ -13,7 +13,7 @@ use onnx_runtime_session::{InferenceSession, PluginExecutionProvider, Tensor};
 
 fn graph(channels: usize, second_op: &str) -> Graph {
     let mut graph = Graph::new();
-    graph.opset_imports.insert(String::new(), 18);
+    graph.set_opset_import(String::new(), 18);
     let mut value =
         |name| graph.create_named_value(name, DataType::Float32, static_shape([1, channels]));
     let (left, right, sum, result) = (value("left"), value("right"), value("sum"), value("result"));
@@ -132,7 +132,7 @@ fn check_metal_shared_tensor_batch(
     let shape = vec![2, 3, 5, 7];
     let length = shape.iter().product();
     let mut graph = Graph::new();
-    graph.opset_imports.insert(String::new(), 18);
+    graph.set_opset_import(String::new(), 18);
     let mut inputs = Vec::new();
     let mut outputs = Vec::new();
     let mut input_names = Vec::new();
@@ -163,7 +163,7 @@ fn check_metal_shared_tensor_batch(
 
     let mut session = build(graph)?;
     anyhow::ensure!(
-        session.graph().nodes.len() == 1,
+        session.graph().nodes().len() == 1,
         "shared transfer regression must exercise one fused partition"
     );
     let mut input_buffers = Vec::new();
@@ -304,7 +304,7 @@ fn packed_expert_projection() -> anyhow::Result<()> {
             let down_width = 7;
             let packed_down = mlp.then(|| make_bank(Format::Q4K, down_width, columns, 63));
             let mut graph = Graph::new();
-            graph.opset_imports.insert(String::new(), 29);
+            graph.set_opset_import(String::new(), 29);
             let row_dim = Dim::Symbolic(graph.intern_symbol("rows"));
             let (route_rows, output_rows) = if format == Format::Q4K {
                 (
@@ -372,16 +372,16 @@ fn packed_expert_projection() -> anyhow::Result<()> {
                 let gate = graph.create_value(DataType::Float32, shape.clone());
                 let up = graph.create_value(DataType::Float32, shape.clone());
                 let activated = graph.create_value(DataType::Float32, shape);
-                projection.outputs = vec![Some(gate)];
+                projection.set_outputs(vec![Some(gate)]);
                 graph.insert_node(projection.clone());
-                decode.inputs = vec![Some(weights_up)];
-                decode.outputs = vec![Some(decoded_up)];
+                decode.set_inputs(vec![Some(weights_up)]);
+                decode.set_outputs(vec![Some(decoded_up)]);
                 decode
                     .attributes
                     .insert("format".into(), Attribute::String(up_format.name().into()));
                 graph.insert_node(decode);
-                projection.inputs[1] = Some(decoded_up);
-                projection.outputs = vec![Some(up)];
+                projection.set_input(1, Some(decoded_up));
+                projection.set_outputs(vec![Some(up)]);
                 graph.insert_node(projection);
                 graph.insert_node(Node::new(
                     NodeId(0),
@@ -401,7 +401,7 @@ fn packed_expert_projection() -> anyhow::Result<()> {
                     .run(&mut escaping, &PassContext::new())?;
                 PackedGroupedSwiGluFusion::selecting(|_| true)
                     .run(&mut escaping, &PassContext::new())?;
-                assert!(!escaping.nodes.values().any(|node| {
+                assert!(!escaping.nodes().values().any(|node| {
                     node.op_type == onnx_runtime_ir::quantized_grouped::PACKED_SWIGLU_OP
                 }));
             } else {
@@ -555,7 +555,7 @@ fn packed_expert_projection() -> anyhow::Result<()> {
                 mismatch.value_mut(x).set_dim(0, Dim::Static(1));
                 mismatch.value_mut(indices).set_dim(0, Dim::Static(2));
                 let group = mismatch
-                    .nodes
+                    .nodes()
                     .values()
                     .find(|node| node.op_type == "GroupedMatMul")
                     .unwrap();
@@ -569,7 +569,7 @@ fn packed_expert_projection() -> anyhow::Result<()> {
                 .run(&mut shared, &PassContext::new())
                 .map_err(|error| anyhow::anyhow!("{error:?}"))?;
                 assert_eq!(
-                    shared.nodes.len(),
+                    shared.nodes().len(),
                     2,
                     "the decoded bank escapes as an output"
                 );
@@ -583,20 +583,20 @@ fn packed_expert_projection() -> anyhow::Result<()> {
                 .execution_provider(provider.clone())
                 .build()?;
             anyhow::ensure!(
-                session.graph().nodes.len() == 1
+                session.graph().nodes().len() == 1
                     && session
                         .graph()
-                        .nodes
+                        .nodes()
                         .values()
                         .all(onnx_runtime_session::plugin_interop::is_plugin_fused_node),
                 "{format:?}: the complete source must be claimed by the real plugin"
             );
             let source = onnx_runtime_session::plugin_interop::plugin_shape_graph(
-                session.graph().nodes.values().next().unwrap(),
+                session.graph().nodes().values().next().unwrap(),
             )
             .context("missing plugin source graph")?;
             anyhow::ensure!(
-                source.nodes.len()
+                source.nodes().len()
                     == if mixture {
                         14
                     } else if mlp {
@@ -607,11 +607,11 @@ fn packed_expert_projection() -> anyhow::Result<()> {
                         2
                     }
                     && source
-                        .nodes
+                        .nodes()
                         .values()
                         .any(|node| node.op_type == "DequantizePacked")
                     && source
-                        .nodes
+                        .nodes()
                         .values()
                         .any(|node| node.op_type == "GroupedMatMul"),
                 "{format:?}: the test did not reach the plugin rewrite with both source operations"
@@ -761,7 +761,7 @@ fn packed_matrix_projection() -> anyhow::Result<()> {
         (DataType::Uint8, 384, 133, Source::Inline),
     ] {
         let mut graph = Graph::new();
-        graph.opset_imports.insert(String::new(), 29);
+        graph.set_opset_import(String::new(), 29);
         let rows = Dim::Symbolic(graph.intern_symbol("rows"));
         let mut bytes = Vec::new();
         if dtype == DataType::Uint8 {
@@ -1042,7 +1042,7 @@ fn packed_matrix_projection() -> anyhow::Result<()> {
         };
         if dtype != DataType::Uint8 {
             let matmul = graph
-                .nodes
+                .nodes()
                 .values()
                 .find(|node| node.op_type == "MatMul")
                 .unwrap();
@@ -1073,19 +1073,19 @@ fn packed_matrix_projection() -> anyhow::Result<()> {
             .build()?;
         if second.is_some() {
             assert_eq!(
-                session.graph().nodes.len(),
+                session.graph().nodes().len(),
                 1,
                 "siblings must share a plugin partition"
             );
             let node = session
                 .graph()
-                .nodes
+                .nodes()
                 .values()
                 .next()
                 .context("missing plugin node")?;
             let source = onnx_runtime_session::plugin_interop::plugin_shape_graph(node)
                 .context("missing plugin source graph")?;
-            assert_eq!(source.nodes.len(), if swiglu { 11 } else { 6 });
+            assert_eq!(source.nodes().len(), if swiglu { 11 } else { 6 });
         }
         let weights = Tensor::from_raw(dtype, weight_shape, &bytes)?;
         for rows in [1, 1, 19, 2, 2] {
@@ -1166,7 +1166,7 @@ fn packed_matrix_decode_tiles() -> anyhow::Result<()> {
     }
 
     let mut graph = Graph::new();
-    graph.opset_imports.insert(String::new(), 29);
+    graph.set_opset_import(String::new(), 29);
     let rows = Dim::Symbolic(graph.intern_symbol("projection_rows"));
     let x = graph.create_named_value("x", DataType::Float32, vec![rows, Dim::Static(depth)]);
     let packed = graph.create_named_value("packed", DataType::Uint8, static_shape([bytes.len()]));
@@ -1239,7 +1239,7 @@ fn check_grouped_matmul(
     let make = |dtype, route_dtype, dims: [usize; 4], transposed, bias: Option<bool>| {
         let [m, k, n, groups] = dims;
         let mut graph = Graph::new();
-        graph.opset_imports.insert(String::new(), 29);
+        graph.set_opset_import(String::new(), 29);
         let route_count = Dim::Symbolic(graph.intern_symbol("routes_per_token"));
         let x = graph.create_named_value("x", dtype, static_shape([m, k]));
         let weights = if transposed {
@@ -1458,7 +1458,7 @@ fn check_log_cum_sum_exp(
 ) -> anyhow::Result<()> {
     let graph = |dtype, rank: usize, axis: Option<i64>| {
         let mut graph = Graph::new();
-        graph.opset_imports.insert(String::new(), 29);
+        graph.set_opset_import(String::new(), 29);
         let shape: Vec<_> = (0..rank)
             .map(|i| Dim::Symbolic(graph.intern_symbol(&format!("scan_dim_{i}"))))
             .collect();
@@ -1666,7 +1666,7 @@ fn check_stable_unary(
                 }
             };
             let mut graph = Graph::new();
-            graph.opset_imports.insert(String::new(), 29);
+            graph.set_opset_import(String::new(), 29);
             let x = graph.create_named_value("x", dtype, static_shape([values.len()]));
             let y = graph.create_named_value("y", dtype, static_shape([values.len()]));
             graph.add_input(x);
@@ -1779,7 +1779,7 @@ fn check_unary_math(
         let data = Tensor::from_f32(&[1, 5], &values)?;
         for fused in [false, true] {
             let mut graph = Graph::new();
-            graph.opset_imports.insert(String::new(), 20);
+            graph.set_opset_import(String::new(), 20);
             let mut value =
                 |name| graph.create_named_value(name, DataType::Float32, static_shape([1, 5]));
             let (input, unary, result) = (value("input"), value("unary"), value("result"));
@@ -1844,7 +1844,7 @@ fn check_scatter_nd(
         let indices_shape = [3, 2];
         let updates_shape = [3, 3];
         let mut graph = Graph::new();
-        graph.opset_imports.insert(String::new(), opset);
+        graph.set_opset_import(String::new(), opset);
         let x = graph.create_named_value("x", DataType::Float32, static_shape(shape));
         let i = graph.create_named_value("i", dtype, static_shape(indices_shape));
         let u = graph.create_named_value("u", DataType::Float32, static_shape(updates_shape));
@@ -1920,7 +1920,7 @@ fn check_scatter_elements(
     let update = Tensor::from_f32(&update_shape, &delta)?;
     for reduction in ["none", "add", "mul", "max", "min"] {
         let mut graph = Graph::new();
-        graph.opset_imports.insert(String::new(), 18);
+        graph.set_opset_import(String::new(), 18);
         let x = graph.create_named_value("x", DataType::Float32, static_shape(x_shape));
         let idx = graph.create_named_value("index", DataType::Int64, static_shape(update_shape));
         let src =
@@ -1985,7 +1985,7 @@ fn check_scatter_elements(
         );
     }
     let mut graph = Graph::new();
-    graph.opset_imports.insert(String::new(), 18);
+    graph.set_opset_import(String::new(), 18);
     let shape = [4101];
     let updates_shape = [4];
     let x = graph.create_named_value("x", DataType::Float32, static_shape(shape));
@@ -2033,7 +2033,7 @@ fn check_scatter_words(
         ("ScatterND", 18, DataType::Complex128, [3, 2], false),
     ] {
         let mut graph = Graph::new();
-        graph.opset_imports.insert(String::new(), opset);
+        graph.set_opset_import(String::new(), opset);
         let shape = [2, 2];
         let index_shape = [update_shape[0], 1];
         let x = graph.create_named_value("data", dtype, static_shape(shape));
@@ -2111,7 +2111,7 @@ fn check_tensor_scatter(
         ("circular", Some([2, i64::MAX]), [2, 1]),
     ] {
         let mut graph = Graph::new();
-        graph.opset_imports.insert(String::new(), 24);
+        graph.set_opset_import(String::new(), 24);
         let past = graph.create_named_value("cache", DataType::Float32, static_shape(cache_shape));
         let new = graph.create_named_value("update", DataType::Float32, static_shape(update_shape));
         let present =
@@ -2176,7 +2176,7 @@ fn check_compress(build: impl Fn(Graph) -> anyhow::Result<InferenceSession>) -> 
         let bytes: Vec<_> = (0..12 * width).map(|i| (i * 113 + 5) as u8).collect();
         let data = Tensor::from_raw(dtype, shape.to_vec(), &bytes)?;
         let mut graph = Graph::new();
-        graph.opset_imports.insert(String::new(), 18);
+        graph.set_opset_import(String::new(), 18);
         let n = onnx_runtime_ir::Dim::Symbolic(graph.intern_symbol("selected"));
         let output_shape = if axis.is_some() {
             vec![
@@ -2249,7 +2249,7 @@ fn check_dropout(build: impl Fn(Graph) -> anyhow::Result<InferenceSession>) -> a
         (22, DataType::Float8E4M3FN, false, 5),
     ] {
         let mut graph = Graph::new();
-        graph.opset_imports.insert(String::new(), opset);
+        graph.set_opset_import(String::new(), opset);
         let x = graph.create_named_value("x", dtype, static_shape([count]));
         let ratio = graph.create_named_value("ratio", DataType::Float32, vec![]);
         let training = graph.create_named_value("train", DataType::Bool, vec![]);
@@ -2316,7 +2316,7 @@ fn check_shape_metadata(
     build: impl Fn(Graph) -> anyhow::Result<InferenceSession>,
 ) -> anyhow::Result<()> {
     let mut graph = Graph::new();
-    graph.opset_imports.insert(String::new(), 23);
+    graph.set_opset_import(String::new(), 23);
     let batch = onnx_runtime_ir::Dim::Symbolic(graph.intern_symbol("batch"));
     let length = onnx_runtime_ir::Dim::Symbolic(graph.intern_symbol("length"));
     let x = graph.create_named_value(
@@ -2367,7 +2367,7 @@ fn check_eye_like(build: impl Fn(Graph) -> anyhow::Result<InferenceSession>) -> 
         (Some(DataType::Uint64), i64::MAX, 1),
     ] {
         let mut graph = Graph::new();
-        graph.opset_imports.insert(String::new(), 22);
+        graph.set_opset_import(String::new(), 22);
         let output_type = dtype.unwrap_or(DataType::Float32);
         let x = graph.create_named_value("x", DataType::Float32, static_shape(shape));
         let y = graph.create_named_value("y", output_type, static_shape(shape));
@@ -2428,7 +2428,7 @@ fn check_high_rank_transpose(
         };
         let output_shape = perm.map(|axis| input_shape[axis]);
         let mut graph = Graph::new();
-        graph.opset_imports.insert(String::new(), 18);
+        graph.set_opset_import(String::new(), 18);
         let batch = Dim::Symbolic(graph.intern_symbol("batch"));
         let mut input_dims = static_shape(input_shape);
         input_dims[0] = batch;
@@ -2494,7 +2494,7 @@ fn check_high_rank_transpose(
                 .flat_map(|i| payload[i * width..(i + 1) * width].iter().copied())
                 .collect();
             let mut graph = Graph::new();
-            graph.opset_imports.insert(String::new(), 21);
+            graph.set_opset_import(String::new(), 21);
             let x = graph.create_named_value("x", dtype, static_shape(input_shape.clone()));
             let y = graph.create_named_value("y", dtype, static_shape(output_shape.clone()));
             graph.add_input(x);
@@ -2527,7 +2527,7 @@ fn check_group_normalization(
         (21, &[2., -1., 0.5, 3.][..], &[0.5, -0.25, 2., -2.][..]),
     ] {
         let mut graph = Graph::new();
-        graph.opset_imports.insert(String::new(), opset);
+        graph.set_opset_import(String::new(), opset);
         let x = graph.create_named_value("x", DataType::Float32, static_shape(shape));
         let w = graph.create_named_value("scale", DataType::Float32, static_shape([weights.len()]));
         let b = graph.create_named_value("bias", DataType::Float32, static_shape([bias.len()]));
@@ -2592,7 +2592,7 @@ fn check_center_crop_pad(
         &[1., 2., 3., 4., 5., 6., 7., 8., 9., 10., 11., 12.],
     )?;
     let mut graph = Graph::new();
-    graph.opset_imports.insert(String::new(), 18);
+    graph.set_opset_import(String::new(), 18);
     let x = graph.create_named_value("x", DataType::Float32, static_shape([3, 4]));
     let shape = graph.create_named_value("shape", DataType::Int64, static_shape([2]));
     let rows = onnx_runtime_ir::Dim::Symbolic(graph.intern_symbol("rows"));
@@ -2642,7 +2642,7 @@ fn check_lp_pool(build: impl Fn(Graph) -> anyhow::Result<InferenceSession>) -> a
     let x = Tensor::from_f32(&[1, 1, 3, 5], &data)?;
     for power in [1i32, 2, 3] {
         let mut graph = Graph::new();
-        graph.opset_imports.insert(String::new(), 18);
+        graph.set_opset_import(String::new(), 18);
         let a = graph.create_named_value("x", DataType::Float32, static_shape([1, 1, 3, 5]));
         let b = graph.create_named_value("out", DataType::Float32, static_shape([1, 1, 4, 3]));
         graph.add_input(a);
@@ -2699,8 +2699,7 @@ fn check_reverse_sequence(
         let input = Tensor::from_raw(dtype, shape.to_vec(), &data)?;
         let mut graph = Graph::new();
         graph
-            .opset_imports
-            .insert(String::new(), if batch_first { 10 } else { 28 });
+            .set_opset_import(String::new(), if batch_first { 10 } else { 28 });
         let x = graph.create_named_value("x", dtype, static_shape(shape));
         let lengths = graph.create_named_value("lengths", DataType::Int64, static_shape([2]));
         let y = graph.create_named_value("y", dtype, static_shape(shape));
@@ -2788,7 +2787,7 @@ fn check_bit_cast(build: impl Fn(Graph) -> anyhow::Result<InferenceSession>) -> 
         }
         let input = Tensor::from_raw(from, shape.to_vec(), &data)?;
         let mut graph = Graph::new();
-        graph.opset_imports.insert(String::new(), 26);
+        graph.set_opset_import(String::new(), 26);
         let x = graph.create_named_value("x", from, static_shape(shape));
         let y = graph.create_named_value("y", to, static_shape(shape));
         graph.add_input(x);
@@ -2841,7 +2840,7 @@ fn check_cast_like(
         ),
     ] {
         let mut graph = Graph::new();
-        graph.opset_imports.insert(String::new(), 19);
+        graph.set_opset_import(String::new(), 19);
         let input = graph.create_named_value("input", source.dtype, static_shape([2, 2]));
         let target = graph.create_named_value("type", template.dtype, static_shape([3]));
         let output = graph.create_named_value("output", template.dtype, static_shape([2, 2]));
@@ -2905,7 +2904,7 @@ fn check_float_mod(
     let y = Tensor::from_f32(&[1, b.len()], &b)?;
     for (version, fmod) in [(10, 1), (28, 0)] {
         let mut graph = Graph::new();
-        graph.opset_imports.insert(String::new(), version);
+        graph.set_opset_import(String::new(), version);
         let x_id = graph.create_named_value("x", DataType::Float32, static_shape([a.len(), 1]));
         let y_id = graph.create_named_value("y", DataType::Float32, static_shape([1, b.len()]));
         let z = graph.create_named_value("z", DataType::Float32, static_shape([a.len(), b.len()]));
@@ -2977,7 +2976,7 @@ fn check_bitwise(build: impl Fn(Graph) -> anyhow::Result<InferenceSession>) -> a
         let mask = Tensor::from_raw(dtype, vec![2, 1], &encode(&masks))?;
         for op in ["BitwiseAnd", "BitwiseOr", "BitwiseXor", "BitwiseNot"] {
             let mut graph = Graph::new();
-            graph.opset_imports.insert(String::new(), 18);
+            graph.set_opset_import(String::new(), 18);
             let width = Dim::Symbolic(graph.intern_symbol("width"));
             let x = graph.create_named_value("x", dtype, vec![Dim::Static(2), width]);
             let y = graph.create_named_value("y", dtype, vec![Dim::Static(2), width]);
@@ -3040,8 +3039,7 @@ fn check_bitwise(build: impl Fn(Graph) -> anyhow::Result<InferenceSession>) -> a
         for direction in ["LEFT", "RIGHT"] {
             let mut graph = Graph::new();
             graph
-                .opset_imports
-                .insert(String::new(), if signed { 28 } else { 11 });
+                .set_opset_import(String::new(), if signed { 28 } else { 11 });
             let x = graph.create_named_value("x", dtype, static_shape([2, 1]));
             let n = graph.create_named_value("n", dtype, static_shape([1, counts.len()]));
             let y = graph.create_named_value("y", dtype, static_shape([2, counts.len()]));
@@ -3105,7 +3103,7 @@ fn check_bitwise(build: impl Fn(Graph) -> anyhow::Result<InferenceSession>) -> a
         };
         for fmod in [0, 1] {
             let mut graph = Graph::new();
-            graph.opset_imports.insert(String::new(), 28);
+            graph.set_opset_import(String::new(), 28);
             let rows = Dim::Symbolic(graph.intern_symbol("rows"));
             let x = graph.create_named_value("x", dtype, vec![rows, Dim::Static(1)]);
             let n = graph.create_named_value("n", dtype, static_shape([1, 6]));
@@ -3174,7 +3172,7 @@ fn check_predicates(
         ("Not", DataType::Bool, [1, 0, 0, 0, 1, 0]),
     ] {
         let mut graph = Graph::new();
-        graph.opset_imports.insert(String::new(), 18);
+        graph.set_opset_import(String::new(), 18);
         let a = graph.create_named_value("a", dtype, static_shape([2, 3]));
         let output = graph.create_named_value("output", DataType::Bool, static_shape([2, 3]));
         let (left, right) = if dtype == DataType::Bool {
@@ -3209,7 +3207,7 @@ fn check_predicates(
         ("IsInf", Some((0, 0)), [0, 0, 0, 0, 0]),
     ] {
         let mut graph = Graph::new();
-        graph.opset_imports.insert(String::new(), 18);
+        graph.set_opset_import(String::new(), 18);
         let x = graph.create_named_value("x", DataType::Float32, static_shape([5]));
         let y = graph.create_named_value("y", DataType::Bool, static_shape([5]));
         graph.add_input(x);
@@ -3272,7 +3270,7 @@ fn check_reductions(
         ),
     ] {
         let mut graph = Graph::new();
-        graph.opset_imports.insert(String::new(), 18);
+        graph.set_opset_import(String::new(), 18);
         let input = graph.create_named_value("data", DataType::Float32, static_shape(input_shape));
         let dims = graph.create_named_value("axes", DataType::Int64, static_shape([2]));
         let output = graph.create_named_value("output", DataType::Float32, static_shape([2, 1]));
@@ -3342,7 +3340,7 @@ fn check_reductions(
         ("ReduceMax", DataType::Int64),
     ] {
         let mut graph = Graph::new();
-        graph.opset_imports.insert(String::new(), 18);
+        graph.set_opset_import(String::new(), 18);
         let width = onnx_runtime_ir::Dim::Symbolic(graph.intern_symbol("width"));
         let input =
             graph.create_named_value("input", dtype, vec![onnx_runtime_ir::Dim::Static(2), width]);
@@ -3361,7 +3359,7 @@ fn check_reductions(
         anyhow::ensure!(
             session
                 .graph()
-                .nodes
+                .nodes()
                 .values()
                 .all(|node| node.op_type == "NativePluginFused"),
             "dynamic {op} must execute in Drift"
@@ -3411,7 +3409,7 @@ fn check_reductions(
         println!("PASS: Drift {op} specializes dynamic axes and empty groups for {dtype:?}");
     }
     let mut graph = Graph::new();
-    graph.opset_imports.insert(String::new(), 18);
+    graph.set_opset_import(String::new(), 18);
     let input = graph.create_named_value("data", DataType::Float32, static_shape([3]));
     let axes = graph.create_named_value("axes", DataType::Int64, static_shape([0]));
     let output = graph.create_named_value("output", DataType::Float32, static_shape([3]));
@@ -3450,7 +3448,7 @@ fn check_fused_matmul(
                  expected: &[f32]|
      -> anyhow::Result<()> {
         let mut graph = Graph::new();
-        graph.opset_imports.insert("com.microsoft".into(), 1);
+        graph.set_opset_import("com.microsoft", 1);
         let [a, b, y] = ["a", "b", "y"]
             .into_iter()
             .zip(shapes)
@@ -3464,7 +3462,7 @@ fn check_fused_matmul(
         graph.add_input(b);
         graph.add_output(y);
         let mut node = Node::new(NodeId(0), "FusedMatMul", vec![Some(a), Some(b)], vec![y]);
-        node.domain = "com.microsoft".into();
+        node.set_domain("com.microsoft");
         node.attributes
             .insert("alpha".into(), Attribute::Float(alpha));
         for &(name, flag) in flags {
@@ -3575,7 +3573,7 @@ fn check_gemm(build: impl Fn(Graph) -> anyhow::Result<InferenceSession>) -> anyh
         (0., [2., 6., 10., 18., 4., 8., 12., 24.]),
     ] {
         let mut graph = Graph::new();
-        graph.opset_imports.insert(String::new(), 18);
+        graph.set_opset_import(String::new(), 18);
         let left = graph.create_named_value("a", DataType::Float32, static_shape([3, 2]));
         let right = graph.create_named_value("b", DataType::Float32, static_shape([4, 3]));
         let bias = graph.create_named_value("c", DataType::Float32, static_shape([4]));
@@ -3625,7 +3623,7 @@ fn check_variadic(build: impl Fn(Graph) -> anyhow::Result<InferenceSession>) -> 
         ("Min", [-1., -1., -3., 1., 2., -3.]),
     ] {
         let mut graph = Graph::new();
-        graph.opset_imports.insert(String::new(), 18);
+        graph.set_opset_import(String::new(), 18);
         let a_id = graph.create_named_value("a", DataType::Float32, static_shape([]));
         let b_id = graph.create_named_value("b", DataType::Float32, static_shape([3]));
         let c_id = graph.create_named_value("c", DataType::Float32, static_shape([2, 1]));
@@ -3682,8 +3680,8 @@ fn check_skip_normalization(
         let skip_shape = if rms { &[2, 3][..] } else { &shape[..] };
         let skip = Tensor::from_f32(skip_shape, &skip_data[..skip_shape.iter().product()])?;
         let mut graph = Graph::new();
-        graph.opset_imports.insert(String::new(), 23);
-        graph.opset_imports.insert("com.microsoft".into(), 1);
+        graph.set_opset_import(String::new(), 23);
+        graph.set_opset_import("com.microsoft", 1);
         let x_id = graph.create_named_value("x", DataType::Float32, static_shape(shape));
         let skip_id = graph.create_named_value(
             "skip",
@@ -3719,13 +3717,13 @@ fn check_skip_normalization(
         let inverse = graph.create_named_value("inv", DataType::Float32, static_shape([2, 2, 1]));
         let sum = graph.create_named_value("sum", DataType::Float32, static_shape(shape));
         let mut node = Node::new(NodeId(0), op, inputs, vec![y, mean, inverse, sum]);
-        node.domain = "com.microsoft".into();
+        node.set_domain("com.microsoft");
         node.attributes
             .insert("epsilon".into(), Attribute::Float(0.25));
         if sparse {
-            node.outputs[1] = None;
+            node.set_output(1, None);
         }
-        for output in node.outputs.iter().flatten() {
+        for output in node.outputs().iter().flatten() {
             graph.add_output(*output);
         }
         graph.insert_node(node);
@@ -3796,7 +3794,7 @@ fn check_packed_group_normalization(
         stash: Option<i64>,
     ) -> Graph {
         let mut graph = Graph::new();
-        graph.opset_imports.insert(String::new(), opset);
+        graph.set_opset_import(String::new(), opset);
         let x = graph.create_named_value("x", dtype, static_shape(shape.iter().copied()));
         let y = graph.create_named_value("y", dtype, static_shape(shape.iter().copied()));
         let scale = graph.create_named_value("scale", dtype, static_shape([affine]));
@@ -3912,7 +3910,7 @@ fn check_packed_instance_normalization(
 ) -> anyhow::Result<()> {
     fn graph(dtype: DataType, opset: u64, shape: &[usize], affine: &[usize]) -> Graph {
         let mut graph = Graph::new();
-        graph.opset_imports.insert(String::new(), opset);
+        graph.set_opset_import(String::new(), opset);
         let x = graph.create_named_value("x", dtype, static_shape(shape.iter().copied()));
         let y = graph.create_named_value("y", dtype, static_shape(shape.iter().copied()));
         let scale = graph.create_named_value("scale", dtype, static_shape(affine.iter().copied()));
@@ -3998,7 +3996,7 @@ fn check_packed_layer_normalization(
         stats: &[bool],
     ) -> Graph {
         let mut graph = Graph::new();
-        graph.opset_imports.insert(String::new(), 17);
+        graph.set_opset_import(String::new(), 17);
         let x = graph.create_named_value("x", dtype, static_shape(shape.iter().copied()));
         let scale =
             graph.create_named_value("scale", dtype, static_shape(scale_shape.iter().copied()));
@@ -4033,7 +4031,7 @@ fn check_packed_layer_normalization(
             graph.add_output(id);
         }
         let mut node = Node::new(NodeId(0), "LayerNormalization", inputs, vec![y]);
-        node.outputs = slots;
+        node.set_outputs(slots);
         node.attributes.insert("axis".into(), Attribute::Int(axis));
         node.attributes
             .insert("epsilon".into(), Attribute::Float(0.0));
@@ -4167,9 +4165,9 @@ fn check_packed_rms_normalization(
         stats: bool,
     ) -> Graph {
         let mut graph = Graph::new();
-        graph.opset_imports.insert(String::new(), 23);
+        graph.set_opset_import(String::new(), 23);
         if !domain.is_empty() {
-            graph.opset_imports.insert(domain.into(), 1);
+            graph.set_opset_import(domain, 1);
         }
         let x = graph.create_named_value("x", x_type, static_shape(shape.iter().copied()));
         let y_type = if name == "RMSNormalization" {
@@ -4193,7 +4191,7 @@ fn check_packed_rms_normalization(
             outputs.push(inv);
         }
         let mut node = Node::new(NodeId(0), name, vec![Some(x), Some(scale)], outputs);
-        node.domain = domain.into();
+        node.set_domain(domain);
         node.attributes.insert("axis".into(), Attribute::Int(-2));
         node.attributes
             .insert("epsilon".into(), Attribute::Float(EPSILON));
@@ -4393,7 +4391,7 @@ fn check_packed_rms_normalization(
         "PASS: packed RMSNormalization and SimplifiedLayerNormalization use typed scale, stash and optional statistics"
     );
     let mut dynamic = Graph::new();
-    dynamic.opset_imports.insert(String::new(), 23);
+    dynamic.set_opset_import(String::new(), 23);
     let shape = vec![
         onnx_runtime_ir::Dim::Symbolic(onnx_runtime_ir::SymbolId(0)),
         onnx_runtime_ir::Dim::Static(3),
@@ -4417,7 +4415,7 @@ fn check_packed_rms_normalization(
     anyhow::ensure!(
         session
             .graph()
-            .nodes
+            .nodes()
             .values()
             .all(|node| node.op_type == "NativePluginFused"),
         "dynamic FP32 RMSNormalization must run in Drift"
@@ -4456,7 +4454,7 @@ fn check_normalization(
     let offsets = [0.5, -0.5];
     let epsilon = 0.001;
     let mut high_rank = Graph::new();
-    high_rank.opset_imports.insert(String::new(), 23);
+    high_rank.set_opset_import(String::new(), 23);
     let rows = Dim::Symbolic(high_rank.intern_symbol("rows"));
     let mut dims = static_shape([1, 1, 2, 1, 2]);
     dims[1] = rows;
@@ -4510,9 +4508,9 @@ fn check_normalization(
         ),
     ] {
         let mut graph = Graph::new();
-        graph.opset_imports.insert(String::new(), 23);
+        graph.set_opset_import(String::new(), 23);
         if !domain.is_empty() {
-            graph.opset_imports.insert(domain.into(), 1);
+            graph.set_opset_import(domain, 1);
         }
         let x = graph.create_named_value("x", DataType::Float32, static_shape(shape));
         let scale = graph.create_named_value("scale", DataType::Float32, static_shape([2, 2]));
@@ -4537,9 +4535,9 @@ fn check_normalization(
             outputs.push(inverse);
         }
         let mut node = Node::new(NodeId(0), name, inputs, outputs);
-        node.domain = domain.into();
+        node.set_domain(domain);
         if !stats && name == "SimplifiedLayerNormalization" {
-            node.outputs.push(None);
+            node.push_output(None);
         }
         if let Some(axis) = axis {
             node.attributes.insert("axis".into(), Attribute::Int(axis));
@@ -4607,7 +4605,7 @@ fn check_global_pooling(
         ("GlobalLpPool", Some(2), [30_f32.sqrt(), 4.]),
     ] {
         let mut graph = Graph::new();
-        graph.opset_imports.insert(String::new(), 18);
+        graph.set_opset_import(String::new(), 18);
         let input = graph.create_named_value("x", DataType::Float32, static_shape(input_shape));
         let output = graph.create_named_value("y", DataType::Float32, static_shape([1, 2, 1, 1]));
         graph.add_input(input);
@@ -4637,7 +4635,7 @@ fn check_packed_softmax(
 ) -> anyhow::Result<()> {
     fn graph(op: &str, dtype: DataType, opset: u64, shape: &[usize], axis: Option<i64>) -> Graph {
         let mut graph = Graph::new();
-        graph.opset_imports.insert(String::new(), opset);
+        graph.set_opset_import(String::new(), opset);
         let x = graph.create_named_value("x", dtype, static_shape(shape.iter().copied()));
         let y = graph.create_named_value("y", dtype, static_shape(shape.iter().copied()));
         graph.add_input(x);
@@ -4792,7 +4790,7 @@ fn check_packed_lp_normalization(
         power: Option<i64>,
     ) -> Graph {
         let mut graph = Graph::new();
-        graph.opset_imports.insert(String::new(), opset);
+        graph.set_opset_import(String::new(), opset);
         let x = graph.create_named_value("x", dtype, static_shape(shape.iter().copied()));
         let y = graph.create_named_value("y", dtype, static_shape(shape.iter().copied()));
         graph.add_input(x);
@@ -4878,7 +4876,7 @@ fn check_lp_normalization(
         (2, 0, [0., -1., 1., 0., 0., 0.]),
     ] {
         let mut graph = Graph::new();
-        graph.opset_imports.insert(String::new(), 18);
+        graph.set_opset_import(String::new(), 18);
         let input = graph.create_named_value("x", DataType::Float32, static_shape([2, 3]));
         let normalized =
             graph.create_named_value("normalized", DataType::Float32, static_shape([2, 3]));
@@ -4903,10 +4901,10 @@ fn check_lp_normalization(
         ));
         let mut session = build(graph)?;
         anyhow::ensure!(
-            session.graph().nodes.len() == 1
+            session.graph().nodes().len() == 1
                 && session
                     .graph()
-                    .nodes
+                    .nodes()
                     .values()
                     .all(|node| node.op_type == "NativePluginFused"),
             "LpNormalization and Neg must compile as one Drift region"
@@ -4952,7 +4950,7 @@ fn check_mean_variance_normalization(
         (Some(vec![-1]), [-0.5, 0.5, 0., 0., -0.5, 0.5, 0., 0.]),
     ] {
         let mut graph = Graph::new();
-        graph.opset_imports.insert(String::new(), 29);
+        graph.set_opset_import(String::new(), 29);
         let x = graph.create_named_value("x", DataType::Float32, static_shape(shape));
         let y = graph.create_named_value("y", DataType::Float32, static_shape(shape));
         graph.add_input(x);
@@ -4978,10 +4976,10 @@ fn check_mean_variance_normalization(
         let mut session = build(graph)?;
         if fused {
             anyhow::ensure!(
-                session.graph().nodes.len() == 1
+                session.graph().nodes().len() == 1
                     && session
                         .graph()
-                        .nodes
+                        .nodes()
                         .values()
                         .all(|node| node.op_type == "NativePluginFused"),
                 "MeanVarianceNormalization and Neg must compile as one Drift region"
@@ -5054,7 +5052,7 @@ fn check_dequantize(
         ),
     ] {
         let mut graph = Graph::new();
-        graph.opset_imports.insert(String::new(), 23);
+        graph.set_opset_import(String::new(), 23);
         let input = graph.create_named_value("x", dtype, static_shape([2, 3]));
         let scale = graph.create_named_value(
             "scale",
@@ -5140,7 +5138,7 @@ fn check_quantize(build: impl Fn(Graph) -> anyhow::Result<InferenceSession>) -> 
         ),
     ] {
         let mut graph = Graph::new();
-        graph.opset_imports.insert(String::new(), 23);
+        graph.set_opset_import(String::new(), 23);
         let input =
             graph.create_named_value("x", DataType::Float32, static_shape(data_shape.clone()));
         let scale = graph.create_named_value(
@@ -5193,7 +5191,7 @@ fn check_dynamic_quantize(
     build: impl Fn(Graph) -> anyhow::Result<InferenceSession>,
 ) -> anyhow::Result<()> {
     let mut graph = Graph::new();
-    graph.opset_imports.insert(String::new(), 18);
+    graph.set_opset_import(String::new(), 18);
     let input = graph.create_named_value("x", DataType::Float32, static_shape([2, 3]));
     let y = graph.create_named_value("y", DataType::Uint8, static_shape([2, 3]));
     let scale = graph.create_named_value("scale", DataType::Float32, static_shape([]));
@@ -5297,7 +5295,7 @@ fn check_matmul_integer(
         ),
     ] {
         let mut graph = Graph::new();
-        graph.opset_imports.insert(String::new(), 18);
+        graph.set_opset_import(String::new(), 18);
         let left = graph.create_named_value("a", DataType::Uint8, static_shape(a_shape.clone()));
         let right = graph.create_named_value("b", DataType::Int8, static_shape(b_shape.clone()));
         let output =
@@ -5393,7 +5391,7 @@ fn check_qlinear_matmul(
         ),
     ] {
         let mut graph = Graph::new();
-        graph.opset_imports.insert(String::new(), 18);
+        graph.set_opset_import(String::new(), 18);
         let a = Tensor::from_raw(DataType::Uint8, ashape, &a)?;
         let az = Tensor::from_raw(DataType::Uint8, azshape.clone(), &az)?;
         let a_scale = Tensor::from_f32(&azshape, &a_scale)?;
@@ -5527,7 +5525,7 @@ fn check_quantized_conv(
             feeds.push(("bias", &bias));
         }
         let mut graph = Graph::new();
-        graph.opset_imports.insert(String::new(), 18);
+        graph.set_opset_import(String::new(), 18);
         let slots = feeds
             .iter()
             .map(|(name, tensor)| {
@@ -5596,7 +5594,7 @@ fn check_quantized_conv(
         );
     }
     let mut graph = Graph::new();
-    graph.opset_imports.insert(String::new(), 18);
+    graph.set_opset_import(String::new(), 18);
     let x_shape = vec![1, 40_000, 3];
     let w_shape = vec![1, 40_000, 2];
     let x = graph.create_named_value("x", DataType::Uint8, static_shape(x_shape.clone()));
@@ -5699,8 +5697,8 @@ fn check_gather_block_quantized(
             feeds.push(("zero_points", &zeros_tensor));
         }
         let mut graph = Graph::new();
-        graph.opset_imports.insert(String::new(), 18);
-        graph.opset_imports.insert("com.microsoft".into(), 1);
+        graph.set_opset_import(String::new(), 18);
+        graph.set_opset_import("com.microsoft", 1);
         let slots = feeds
             .iter()
             .map(|(name, tensor)| {
@@ -5720,7 +5718,7 @@ fn check_gather_block_quantized(
             graph.create_named_value("y", DataType::Float32, static_shape(output_shape.clone()));
         graph.add_output(output);
         let mut node = Node::new(NodeId(0), "GatherBlockQuantized", slots, vec![output]);
-        node.domain = "com.microsoft".into();
+        node.set_domain("com.microsoft");
         node.attributes
             .insert("bits".into(), Attribute::Int(bits as i64));
         node.attributes
@@ -5782,8 +5780,8 @@ fn check_resident_gather_block_quantized(
     for runtime_table in [false, true] {
         let mut graph = Graph::new();
         graph.ir_version = Some(10);
-        graph.opset_imports.insert(String::new(), 18);
-        graph.opset_imports.insert("com.microsoft".into(), 1);
+        graph.set_opset_import(String::new(), 18);
+        graph.set_opset_import("com.microsoft", 1);
         let data = Tensor::from_raw(
             DataType::Uint8,
             vec![2, 18],
@@ -5824,7 +5822,7 @@ fn check_resident_gather_block_quantized(
             vec![Some(table), Some(indices), Some(scales), Some(zeros)],
             vec![output],
         );
-        node.domain = "com.microsoft".into();
+        node.set_domain("com.microsoft");
         node.attributes
             .insert("block_size".into(), Attribute::Int(16));
         graph.insert_node(node);
@@ -5865,7 +5863,7 @@ fn check_gated_delta_prefill(
     let (tokens, heads, query_heads, key, value) = (80, 4, 2, 64, 65);
     let width = 2 * query_heads * key + heads * value;
     let mut graph = Graph::new();
-    graph.opset_imports.insert("com.microsoft".into(), 1);
+    graph.set_opset_import("com.microsoft", 1);
     let mut tensor = |name, dtype, dimensions: &[usize]| {
         graph.create_named_value(name, dtype, static_shape(dimensions.iter().copied()))
     };
@@ -5894,7 +5892,7 @@ fn check_gated_delta_prefill(
         ],
         vec![y, present],
     );
-    node.domain = "com.microsoft".into();
+    node.set_domain("com.microsoft");
     node.attributes
         .insert("scale".into(), Attribute::Float(1.0));
     node.attributes
@@ -5972,7 +5970,7 @@ fn check_packed_ssm(
         id
     };
     let mut graph = Graph::new();
-    graph.opset_imports.insert("com.microsoft".into(), 1);
+    graph.set_opset_import("com.microsoft", 1);
     let tokens = Dim::Symbolic(graph.intern_symbol("tokens"));
     let x = make_value(
         &mut graph,
@@ -6036,7 +6034,7 @@ fn check_packed_ssm(
         vec![Some(x), Some(w), Some(cu), None, Some(past), Some(count)],
         vec![y, state, capsule],
     );
-    node.domain = "com.microsoft".into();
+    node.set_domain("com.microsoft");
     node.attributes.insert("dilation".into(), Attribute::Int(2));
     node.attributes
         .insert("state_update_capacity".into(), Attribute::Int(2));
@@ -6098,7 +6096,7 @@ fn check_packed_ssm(
     );
 
     let mut graph = Graph::new();
-    graph.opset_imports.insert("com.microsoft".into(), 1);
+    graph.set_opset_import("com.microsoft", 1);
     let tokens = Dim::Symbolic(graph.intern_symbol("tokens"));
     let qkv = make_value(
         &mut graph,
@@ -6181,7 +6179,7 @@ fn check_packed_ssm(
         ],
         vec![y, state, capsule],
     );
-    node.domain = "com.microsoft".into();
+    node.set_domain("com.microsoft");
     node.attributes
         .insert("scale".into(), Attribute::Float(1.0));
     node.attributes
@@ -6380,7 +6378,7 @@ fn check_linear_attention(
     const DV: usize = 5;
     for case in cases {
         let mut graph = Graph::new();
-        graph.opset_imports.insert(case.domain.into(), case.opset);
+        graph.set_opset_import(case.domain, case.opset);
         let time = Dim::Symbolic(graph.intern_symbol("time"));
         let shape = |hidden: usize| vec![B.into(), time, hidden.into()];
         let state_shape = [B, case.state_heads, DK, DV];
@@ -6437,7 +6435,7 @@ fn check_linear_attention(
             vec![Some(q), Some(k), Some(v), Some(p), decay, beta],
             outputs,
         );
-        node.domain = case.domain.into();
+        node.set_domain(case.domain);
         node.attributes
             .insert("q_num_heads".into(), Attribute::Int(case.q_heads as i64));
         node.attributes.insert(
@@ -6598,9 +6596,9 @@ fn check_causal_conv_with_state(
         let bias_tensor = encode(dtype, vec![channels], &bias)?;
         let graph_for = |chunk: usize, past: bool, present: bool| {
             let mut graph = Graph::new();
-            graph.opset_imports.insert(String::new(), opset);
+            graph.set_opset_import(String::new(), opset);
             if contrib {
-                graph.opset_imports.insert("com.microsoft".into(), 1);
+                graph.set_opset_import("com.microsoft", 1);
             }
             let mut input = |name, shape| {
                 let value = graph.create_named_value(name, dtype, static_shape(shape));
@@ -6632,7 +6630,7 @@ fn check_causal_conv_with_state(
             }
             let mut node = Node::new(NodeId(0), "CausalConvWithState", slots, outputs);
             if contrib {
-                node.domain = "com.microsoft".into();
+                node.set_domain("com.microsoft");
             }
             if dilation > 1 {
                 node.attributes
@@ -6757,7 +6755,7 @@ fn check_block_fp8_matmul(
                     .collect::<Vec<_>>()
             };
             let mut graph = Graph::new();
-            graph.opset_imports.insert("com.microsoft".into(), 1);
+            graph.set_opset_import("com.microsoft", 1);
             let input = graph.create_named_value("x", dtype, static_shape([1, 2, 3]));
             graph.add_input(input);
             let weight =
@@ -6827,7 +6825,7 @@ fn check_block_fp8_matmul(
                 slots,
                 vec![output],
             );
-            node.domain = "com.microsoft".into();
+            node.set_domain("com.microsoft");
             node.attributes
                 .insert("block_size".into(), Attribute::Int(2));
             graph.insert_node(node);
@@ -6876,7 +6874,7 @@ fn check_matmul_nbits(
         let scales = [1., 0.5].repeat(n);
         let bias = (0..n).map(|feature| feature as f32).collect::<Vec<_>>();
         let mut graph = Graph::new();
-        graph.opset_imports.insert("com.microsoft".into(), 1);
+        graph.set_opset_import("com.microsoft", 1);
         let mut feeds = vec![
             (
                 "a",
@@ -6923,7 +6921,7 @@ fn check_matmul_nbits(
         let output = graph.create_named_value("y", DataType::Float32, static_shape([rows, n]));
         graph.add_output(output);
         let mut node = Node::new(NodeId(0), "MatMulNBits", inputs, vec![output]);
-        node.domain = "com.microsoft".into();
+        node.set_domain("com.microsoft");
         if extra {
             node.attributes
                 .insert("accuracy_level".into(), Attribute::Int(4));
@@ -6972,7 +6970,7 @@ fn check_mrotary(build: impl Fn(Graph) -> anyhow::Result<InferenceSession>) -> a
         for layout in [0, 1] {
             for interleaved in [false, true] {
                 let mut graph = Graph::new();
-                graph.opset_imports.insert("com.microsoft".into(), 1);
+                graph.set_opset_import("com.microsoft", 1);
                 let seq = Dim::Symbolic(graph.intern_symbol("sequence"));
                 let batch = Dim::Static(BATCH);
                 let metadata = if heads_first {
@@ -7001,7 +6999,7 @@ fn check_mrotary(build: impl Fn(Graph) -> anyhow::Result<InferenceSession>) -> a
                     vec![Some(x), Some(p), Some(a), Some(b)],
                     vec![y],
                 );
-                node.domain = "com.microsoft".into();
+                node.set_domain("com.microsoft");
                 for (attr, value) in [
                     ("num_heads", HEADS as i64),
                     ("rotary_embedding_dim", (2 * HALF) as i64),
@@ -7114,7 +7112,7 @@ fn check_mrotary_packed(
         ),
     ] {
         let mut graph = Graph::new();
-        graph.opset_imports.insert("com.microsoft".into(), 1);
+        graph.set_opset_import("com.microsoft", 1);
         let x = graph.create_named_value("x", dtype, static_shape([1, 1, 3]));
         let p = graph.create_named_value("p", DataType::Int64, static_shape([3, 1, 1]));
         let c = graph.create_named_value("cos", dtype, static_shape([1, 1]));
@@ -7130,7 +7128,7 @@ fn check_mrotary_packed(
             vec![Some(x), Some(p), Some(c), Some(s)],
             vec![y],
         );
-        node.domain = "com.microsoft".into();
+        node.set_domain("com.microsoft");
         node.attributes
             .insert("num_heads".into(), Attribute::Int(1));
         node.attributes
@@ -7196,8 +7194,8 @@ fn check_rotary(build: impl Fn(Graph) -> anyhow::Result<InferenceSession>) -> an
             .map(|i| ((i + 1) % 5) as f32 * 0.25)
             .collect::<Vec<_>>();
         let mut graph = Graph::new();
-        graph.opset_imports.insert(String::new(), 23);
-        graph.opset_imports.insert("com.microsoft".into(), 1);
+        graph.set_opset_import(String::new(), 23);
+        graph.set_opset_import("com.microsoft", 1);
         let x = graph.create_named_value("x", DataType::Float32, static_shape(input_shape.clone()));
         let cos =
             graph.create_named_value("cos", DataType::Float32, static_shape(cache_shape.clone()));
@@ -7226,7 +7224,7 @@ fn check_rotary(build: impl Fn(Graph) -> anyhow::Result<InferenceSession>) -> an
         }
         let mut node = Node::new(NodeId(0), "RotaryEmbedding", slots, vec![output]);
         if contrib {
-            node.domain = "com.microsoft".into();
+            node.set_domain("com.microsoft");
         }
         node.attributes
             .insert("interleaved".into(), Attribute::Int(i64::from(interleaved)));
@@ -7323,7 +7321,7 @@ fn check_attention(
     build: impl Fn(Graph) -> anyhow::Result<InferenceSession>,
 ) -> anyhow::Result<()> {
     let mut masked = Graph::new();
-    masked.opset_imports.insert(String::new(), 24);
+    masked.set_opset_import(String::new(), 24);
     let q = masked.create_named_value("q", DataType::Float32, static_shape([1, 2, 2, 3]));
     let k = masked.create_named_value("k", DataType::Float32, static_shape([1, 1, 3, 3]));
     let v = masked.create_named_value("v", DataType::Float32, static_shape([1, 1, 3, 2]));
@@ -7363,7 +7361,7 @@ fn check_attention(
     println!("PASS: strict Attention grouped heads, broadcast mask and fully masked rows");
 
     let mut cached = Graph::new();
-    cached.opset_imports.insert(String::new(), 24);
+    cached.set_opset_import(String::new(), 24);
     let q = cached.create_named_value("q", DataType::Float32, static_shape([1, 1, 4]));
     let k = cached.create_named_value("k", DataType::Float32, static_shape([1, 1, 2]));
     let v = cached.create_named_value("v", DataType::Float32, static_shape([1, 1, 2]));
@@ -7450,7 +7448,7 @@ fn check_paged_attention_binding(
         ),
     ] {
         let mut graph = Graph::new();
-        graph.opset_imports.insert("com.microsoft".into(), 1);
+        graph.set_opset_import("com.microsoft", 1);
         let token = Dim::Symbolic(graph.intern_symbol("tokens"));
         let mut input = |name, dtype, shape| {
             let id = graph.create_named_value(name, dtype, shape);
@@ -7482,7 +7480,7 @@ fn check_paged_attention_binding(
             ],
             vec![y, next_k, next_v],
         );
-        node.domain = "com.microsoft".into();
+        node.set_domain("com.microsoft");
         node.attributes
             .insert("num_heads".into(), Attribute::Int(2));
         node.attributes
@@ -7637,7 +7635,7 @@ fn check_paged_latent_attention_binding(
                 .collect::<Vec<_>>()
         };
         let mut graph = Graph::new();
-        graph.opset_imports.insert("com.microsoft".into(), 1);
+        graph.set_opset_import("com.microsoft", 1);
         let token = Dim::Symbolic(graph.intern_symbol("tokens"));
         let mut input = |name, dtype, shape| {
             let id = graph.create_named_value(name, dtype, shape);
@@ -7664,7 +7662,7 @@ fn check_paged_latent_attention_binding(
             ],
             vec![y, next_k],
         );
-        node.domain = "com.microsoft".into();
+        node.set_domain("com.microsoft");
         node.attributes
             .insert("kv_cache_layout".into(), Attribute::String("LATENT".into()));
         node.attributes
@@ -7841,7 +7839,7 @@ fn check_paged_attention_options(
         };
 
         let mut graph = Graph::new();
-        graph.opset_imports.insert("com.microsoft".into(), 1);
+        graph.set_opset_import("com.microsoft", 1);
         let token = Dim::Symbolic(graph.intern_symbol("tokens"));
         let pages = Dim::Symbolic(graph.intern_symbol("pages"));
         let key_cache_shape = vec![pages, 16.into(), 1.into(), DEPTH.into()];
@@ -7893,7 +7891,7 @@ fn check_paged_attention_options(
             ],
             outputs,
         );
-        node.domain = "com.microsoft".into();
+        node.set_domain("com.microsoft");
         for (key, value) in [
             (
                 "kv_cache_layout",
@@ -8087,7 +8085,7 @@ fn check_cdist_and_inverse(
 ) -> anyhow::Result<()> {
     for metric in [None, Some("sqeuclidean"), Some("euclidean")] {
         let mut graph = Graph::new();
-        graph.opset_imports.insert("com.microsoft".into(), 1);
+        graph.set_opset_import("com.microsoft", 1);
         let m = Dim::Symbolic(graph.intern_symbol("left_rows"));
         let k = Dim::Symbolic(graph.intern_symbol("right_rows"));
         let n = Dim::Symbolic(graph.intern_symbol("coordinates"));
@@ -8098,7 +8096,7 @@ fn check_cdist_and_inverse(
         graph.add_input(b);
         graph.add_output(y);
         let mut op = Node::new(NodeId(0), "CDist", vec![Some(a), Some(b)], vec![y]);
-        op.domain = "com.microsoft".into();
+        op.set_domain("com.microsoft");
         if let Some(metric) = metric {
             op.attributes
                 .insert("metric".into(), Attribute::String(metric.into()));
@@ -8170,7 +8168,7 @@ fn check_cdist_and_inverse(
     }
     let inverse_graph = || {
         let mut graph = Graph::new();
-        graph.opset_imports.insert("com.microsoft".into(), 1);
+        graph.set_opset_import("com.microsoft", 1);
         let batch = Dim::Symbolic(graph.intern_symbol("batch"));
         let order = Dim::Symbolic(graph.intern_symbol("order"));
         let x = graph.create_named_value("x", DataType::Float32, vec![batch, order, order]);
@@ -8178,7 +8176,7 @@ fn check_cdist_and_inverse(
         graph.add_input(x);
         graph.add_output(y);
         let mut op = Node::new(NodeId(0), "Inverse", vec![Some(x)], vec![y]);
-        op.domain = "com.microsoft".into();
+        op.set_domain("com.microsoft");
         graph.insert_node(op);
         graph
     };
@@ -8258,7 +8256,7 @@ fn check_matrix_fp64_cpu_fallback(
     };
     for op in ["CDist", "Inverse"] {
         let mut graph = Graph::new();
-        graph.opset_imports.insert("com.microsoft".into(), 1);
+        graph.set_opset_import("com.microsoft", 1);
         let mut values = Vec::new();
         let mut feeds = Vec::new();
         let fine = 1.0 + 2f64.powi(-35);
@@ -8281,11 +8279,11 @@ fn check_matrix_fp64_cpu_fallback(
         let y = graph.create_named_value("y", DataType::Float64, static_shape([1, 1]));
         graph.add_output(y);
         let mut node = Node::new(NodeId(0), op, values, vec![y]);
-        node.domain = "com.microsoft".into();
+        node.set_domain("com.microsoft");
         graph.insert_node(node);
         // The plugin bridge requires at least one accelerator claim in a
         // mixed Session. Include an independent FP32 chain to exercise both.
-        graph.opset_imports.insert(String::new(), 18);
+        graph.set_opset_import(String::new(), 18);
         let a = graph.create_named_value("gpu_a", DataType::Float32, static_shape([2]));
         let b = graph.create_named_value("gpu_b", DataType::Float32, static_shape([2]));
         let sum = graph.create_named_value("gpu_sum", DataType::Float32, static_shape([2]));
@@ -8318,17 +8316,17 @@ fn check_matrix_fp64_cpu_fallback(
             .model_graph(graph, Arc::new(Default::default()))
             .execution_provider(fallback.clone())
             .build()?;
-        assert_eq!(session.graph().nodes.len(), 2);
+        assert_eq!(session.graph().nodes().len(), 2);
         assert!(
             session
                 .graph()
-                .nodes
+                .nodes()
                 .values()
                 .any(|node| node.op_type == "NativePluginFused")
         );
         let original = session
             .graph()
-            .nodes
+            .nodes()
             .values()
             .find(|node| node.op_type == op)
             .unwrap();
@@ -8355,7 +8353,7 @@ fn check_sum_to_shape(
 ) -> anyhow::Result<()> {
     let graph = |dtype, rank: usize| {
         let mut graph = Graph::new();
-        graph.opset_imports.insert("pkg.onnax".into(), 1);
+        graph.set_opset_import("pkg.onnax", 1);
         let prefix = Dim::Symbolic(graph.intern_symbol("prefix"));
         let output = (0..rank)
             .map(|i| Dim::Symbolic(graph.intern_symbol(&format!("output_{i}"))))
@@ -8371,7 +8369,7 @@ fn check_sum_to_shape(
         graph.add_input(shape);
         graph.add_output(y);
         let mut node = Node::new(NodeId(0), "SumToShape", vec![Some(x), Some(shape)], vec![y]);
-        node.domain = "pkg.onnax".into();
+        node.set_domain("pkg.onnax");
         graph.insert_node(node);
         graph
     };
@@ -8458,8 +8456,8 @@ fn check_sum_to_shape_model_bytes(path: &std::path::Path, device: &str) -> anyho
 
     let model = |dtype, spoofed: bool| -> anyhow::Result<Vec<u8>> {
         let mut graph = Graph::new();
-        graph.opset_imports.insert("pkg.onnax".into(), 1);
-        graph.opset_imports.insert(String::new(), 18);
+        graph.set_opset_import("pkg.onnax", 1);
+        graph.set_opset_import(String::new(), 18);
         let x = graph.create_named_value("x", dtype, static_shape([2, 2]));
         let shape = graph.create_named_value("shape", DataType::Int64, static_shape([2]));
         let y =
@@ -8468,7 +8466,7 @@ fn check_sum_to_shape_model_bytes(path: &std::path::Path, device: &str) -> anyho
         graph.add_input(shape);
         graph.add_output(y);
         let mut call = Node::new(NodeId(0), "SumToShape", vec![Some(x), Some(shape)], vec![y]);
-        call.domain = "pkg.onnax".into();
+        call.set_domain("pkg.onnax");
         graph.insert_node(call);
 
         let mut proto = onnx::ModelProto::decode(encode_model(&Model::new(&graph))?.as_slice())?;
@@ -8518,7 +8516,7 @@ fn check_sum_to_shape_model_bytes(path: &std::path::Path, device: &str) -> anyho
     assert_eq!(
         strict
             .graph()
-            .nodes
+            .nodes()
             .values()
             .filter(|node| is_plugin_fused_node(node))
             .count(),
@@ -8560,9 +8558,9 @@ fn check_sum_to_shape_model_bytes(path: &std::path::Path, device: &str) -> anyho
     assert!(
         reflected
             .graph()
-            .nodes
+            .nodes()
             .values()
-            .all(|node| node.domain != "pkg.onnax")
+            .all(|node| node.domain() != "pkg.onnax")
     );
     use onnx_runtime_ep_api::ExecutionProvider as _;
     let mut shadowed = onnx::ModelProto::decode(model(DataType::Float32, false)?.as_slice())?;
@@ -8589,7 +8587,7 @@ fn check_sum_to_shape_model_bytes(path: &std::path::Path, device: &str) -> anyho
         &shadowed.encode_to_vec(),
         std::path::Path::new("."),
         &|node, opset, dtypes, function, has_local_calls| {
-            if node.domain == "pkg.onnax" && node.op_type == "SumToShape" {
+            if node.domain() == "pkg.onnax" && node.op_type == "SumToShape" {
                 guard_observed.set(has_local_calls);
             }
             plugin.retains_model_function(node, opset, dtypes, function, has_local_calls)
@@ -8599,13 +8597,13 @@ fn check_sum_to_shape_model_bytes(path: &std::path::Path, device: &str) -> anyho
     assert!(guard_observed.get());
     assert!(
         inlined
-            .nodes
+            .nodes()
             .values()
-            .all(|node| node.domain != "pkg.onnax")
+            .all(|node| node.domain() != "pkg.onnax")
     );
     assert!(
         inlined
-            .nodes
+            .nodes()
             .values()
             .any(|node| node.is_default_domain() && node.op_type == "Neg")
     );
@@ -8622,7 +8620,7 @@ fn check_attention_vjp(
         [(3usize, 8usize, false, 3usize, 1), (4, 32, true, 2, 0)]
     {
         let mut graph = Graph::new();
-        graph.opset_imports.insert("pkg.onnax".into(), 1);
+        graph.set_opset_import("pkg.onnax", 1);
         let (sqv, skv) = (
             Dim::Symbolic(graph.intern_symbol("queries")),
             Dim::Symbolic(graph.intern_symbol("keys")),
@@ -8671,7 +8669,7 @@ fn check_attention_vjp(
             i32::from(recompute)
         );
         let mut node = Node::new(NodeId(0), op, inputs, vec![dq, dv]);
-        node.domain = "pkg.onnax".into();
+        node.set_domain("pkg.onnax");
         graph.insert_node(node);
         let mut session = build(graph)?;
 
@@ -8813,7 +8811,7 @@ fn check_verified_onnax_attention_model_bytes(
             bytes,
             std::path::Path::new("."),
             &|node, opset, dtypes, function, has_local_calls| {
-                if node.domain == "pkg.onnax"
+                if node.domain() == "pkg.onnax"
                     && onnx_runtime_ir::attention_vjp::AttentionVjp::parse(&node.op_type).is_some()
                 {
                     predicate_called.set(true);
@@ -8824,7 +8822,7 @@ fn check_verified_onnax_attention_model_bytes(
         )?;
         assert!(predicate_called.get());
         assert_eq!(
-            graph.nodes.values().any(|node| node.domain == "pkg.onnax"),
+            graph.nodes().values().any(|node| node.domain() == "pkg.onnax"),
             should_retain
         );
         if !should_retain {
@@ -8832,7 +8830,7 @@ fn check_verified_onnax_attention_model_bytes(
             // the same name as a supported centered pullback.
             assert!(
                 graph
-                    .nodes
+                    .nodes()
                     .values()
                     .any(|node| node.is_default_domain() && node.op_type == "ScatterND")
             );
@@ -9009,15 +9007,15 @@ fn check_verified_onnax_causal_dv(path: &std::path::Path, device: &str) -> anyho
     )?;
     assert!(
         expanded
-            .nodes
+            .nodes()
             .values()
             .any(|node| node.op_type == "GreaterOrEqual")
     );
     assert!(
         expanded
-            .nodes
+            .nodes()
             .values()
-            .all(|node| node.domain != "pkg.onnax")
+            .all(|node| node.domain() != "pkg.onnax")
     );
 
     // Deleting the function exposes a standalone private call with exactly
@@ -9421,7 +9419,7 @@ fn check_verified_onnax_opset_range(path: &std::path::Path, device: &str) -> any
             },
             &Default::default(),
         )?;
-        assert!(loaded.nodes.values().any(|node| node.domain == "pkg.onnax"));
+        assert!(loaded.nodes().values().any(|node| node.domain() == "pkg.onnax"));
         let mut session = InferenceSession::builder()
             .model_bytes(bytes.to_vec())
             .execution_provider(provider.clone())
@@ -9520,7 +9518,7 @@ fn check_block_fp4_matmul(
     ] {
         for with_input_scale in [false, true] {
             let mut graph = Graph::new();
-            graph.opset_imports.insert("com.microsoft".into(), 1);
+            graph.set_opset_import("com.microsoft", 1);
             let rows = Dim::Symbolic(graph.intern_symbol("rows"));
             let mut input = |name, dtype, shape| {
                 let id = graph.create_named_value(name, dtype, shape);
@@ -9544,7 +9542,7 @@ fn check_block_fp4_matmul(
                 vec![a, b, scales, global, scale, bias_port],
                 vec![y],
             );
-            node.domain = "com.microsoft".into();
+            node.set_domain("com.microsoft");
             node.attributes
                 .insert("block_size".into(), Attribute::Int(3));
             graph.insert_node(node);
@@ -9636,7 +9634,7 @@ fn check_block_fp4_matmul(
     }
 
     let mut graph = Graph::new();
-    graph.opset_imports.insert("com.microsoft".into(), 1);
+    graph.set_opset_import("com.microsoft", 1);
     let dtype = DataType::Float16;
     let a = graph.create_named_value("a", dtype, static_shape([2, 0]));
     let b = graph.create_named_value("b", DataType::Uint8, static_shape([3, 0]));
@@ -9661,7 +9659,7 @@ fn check_block_fp4_matmul(
         ],
         vec![y],
     );
-    node.domain = "com.microsoft".into();
+    node.set_domain("com.microsoft");
     graph.insert_node(node);
     let a = Tensor::from_raw(dtype, vec![2, 0], &[])?;
     let b = Tensor::from_raw(DataType::Uint8, vec![3, 0], &[])?;
@@ -9688,7 +9686,7 @@ fn check_packed_attention(
     build: impl Fn(Graph) -> anyhow::Result<InferenceSession>,
 ) -> anyhow::Result<()> {
     let mut graph = Graph::new();
-    graph.opset_imports.insert("com.microsoft".into(), 1);
+    graph.set_opset_import("com.microsoft", 1);
     let token = Dim::Symbolic(graph.intern_symbol("tokens"));
     let input = |graph: &mut Graph, name, dtype, shape| {
         let value = graph.create_named_value(name, dtype, shape);
@@ -9712,7 +9710,7 @@ fn check_packed_attention(
         vec![q, k, v, projection, offsets, cumulative, mask],
         vec![y],
     );
-    node.domain = "com.microsoft".into();
+    node.set_domain("com.microsoft");
     node.attributes
         .insert("num_heads".into(), Attribute::Int(2));
     graph.insert_node(node);
@@ -9802,7 +9800,7 @@ fn check_packed_attention(
     .filter(|_| cfg!(target_endian = "little"))
     {
         let mut graph = Graph::new();
-        graph.opset_imports.insert("com.microsoft".into(), 1);
+        graph.set_opset_import("com.microsoft", 1);
         let qkv = input(&mut graph, "qkv", narrow, static_shape([3, 1, 3, 1]));
         let offsets = input(&mut graph, "offsets", int, static_shape([2, 2]));
         let cumulative = input(&mut graph, "cumulative", int, static_shape([3]));
@@ -9814,7 +9812,7 @@ fn check_packed_attention(
             vec![qkv, None, None, None, offsets, cumulative],
             vec![y],
         );
-        node.domain = "com.microsoft".into();
+        node.set_domain("com.microsoft");
         node.attributes
             .insert("num_heads".into(), Attribute::Int(1));
         graph.insert_node(node);
@@ -9897,7 +9895,7 @@ fn check_multi_head_attention(
             _ => vec![],
         };
         let mut graph = Graph::new();
-        graph.opset_imports.insert("com.microsoft".into(), 1);
+        graph.set_opset_import("com.microsoft", 1);
         let dtype = DataType::Float32;
         let mut input = |name, dtype, dims: &[usize]| {
             let id = graph.create_named_value(name, dtype, static_shape(dims.iter().copied()));
@@ -9935,7 +9933,7 @@ fn check_multi_head_attention(
         let pv = output("present_value", &[1, 2, total, 2]);
         let qk = output("qk", &[1, 2, 2, total]);
         let mut node = Node::new(NodeId(0), "MultiHeadAttention", inputs, vec![y, pk, pv, qk]);
-        node.domain = "com.microsoft".into();
+        node.set_domain("com.microsoft");
         node.attributes
             .insert("num_heads".into(), Attribute::Int(2));
         node.attributes
@@ -10071,7 +10069,7 @@ fn check_multi_head_attention(
     }
 
     let mut graph = Graph::new();
-    graph.opset_imports.insert("com.microsoft".into(), 1);
+    graph.set_opset_import("com.microsoft", 1);
     let length = Dim::Symbolic(graph.intern_symbol("kv_length"));
     let kv_shape = vec![Dim::Static(1), Dim::Static(1), length, Dim::Static(1)];
     let q = graph.create_named_value("q", DataType::Float32, static_shape([1, 1, 1]));
@@ -10095,8 +10093,8 @@ fn check_multi_head_attention(
         vec![Some(q), Some(k), Some(v)],
         vec![y, qk],
     );
-    node.outputs = vec![Some(y), None, None, Some(qk)];
-    node.domain = "com.microsoft".into();
+    node.set_outputs(vec![Some(y), None, None, Some(qk)]);
+    node.set_domain("com.microsoft");
     node.attributes
         .insert("num_heads".into(), Attribute::Int(1));
     node.attributes
@@ -10128,7 +10126,7 @@ fn check_external_attention(
 ) -> anyhow::Result<()> {
     for causal in [false, true] {
         let mut graph = Graph::new();
-        graph.opset_imports.insert(String::new(), 24);
+        graph.set_opset_import(String::new(), 24);
         let qshape = if causal {
             vec![3, 2, 2]
         } else {
@@ -10237,7 +10235,7 @@ fn check_external_attention(
         );
     }
     let mut graph = Graph::new();
-    graph.opset_imports.insert(String::new(), 24);
+    graph.set_opset_import(String::new(), 24);
     let q = graph.create_named_value("q", DataType::Float32, static_shape([1, 1, 1, 1]));
     let mut cache_shape = static_shape([1, 1, 1, 1]);
     let sequence = onnx_runtime_ir::Dim::Symbolic(graph.intern_symbol("sequence"));
@@ -10260,7 +10258,7 @@ fn check_external_attention(
     anyhow::ensure!(
         session
             .graph()
-            .nodes
+            .nodes()
             .values()
             .all(|node| node.op_type == "NativePluginFused"),
         "dynamic masked Attention must execute in Drift"
@@ -10300,8 +10298,8 @@ fn check_gated_operations(
         ("GatedRMSNorm", Some("sigmoid")),
     ] {
         let mut graph = Graph::new();
-        graph.opset_imports.insert(String::new(), 18);
-        graph.opset_imports.insert("com.microsoft".into(), 1);
+        graph.set_opset_import(String::new(), 18);
+        graph.set_opset_import("com.microsoft", 1);
         let inputs = [
             ("x", &x),
             ("value", if op == "GatedAdd" { &y } else { &scale }),
@@ -10322,7 +10320,7 @@ fn check_gated_operations(
         let output = graph.create_named_value("output", DataType::Float32, static_shape(shape));
         graph.add_output(output);
         let mut node = Node::new(NodeId(0), op, ports, vec![output]);
-        node.domain = "com.microsoft".into();
+        node.set_domain("com.microsoft");
         if op == "GatedRMSNorm" {
             node.attributes
                 .insert("epsilon".into(), Attribute::Float(epsilon));
@@ -10380,8 +10378,8 @@ fn check_linear_attention_gate(
         (true, true, true),
     ] {
         let mut graph = Graph::new();
-        graph.opset_imports.insert(String::new(), 18);
-        graph.opset_imports.insert("com.microsoft".into(), 1);
+        graph.set_opset_import(String::new(), 18);
+        graph.set_opset_import("com.microsoft", 1);
         let mut feeds = vec![("a", &a), ("bias", &bias_tensor), ("scale", &scale_tensor)];
         if provide_b {
             feeds.push(("b", &b));
@@ -10413,7 +10411,7 @@ fn check_linear_attention_gate(
         }
         let mut node =
             Node::new_with_output_slots(NodeId(0), "LinearAttentionGate", ports, outputs);
-        node.domain = "com.microsoft".into();
+        node.set_domain("com.microsoft");
         graph.insert_node(node);
         let mut session = build(graph)?;
         let result = session.run(&feeds)?;
@@ -10446,7 +10444,7 @@ fn check_group_query_attention(
 ) -> anyhow::Result<()> {
     for packed in [false, true] {
         let mut graph = Graph::new();
-        graph.opset_imports.insert("com.microsoft".into(), 1);
+        graph.set_opset_import("com.microsoft", 1);
         let qshape = vec![2, 1, if packed { 8 } else { 4 }];
         let past_capacity = if packed { 3 } else { 4 };
         let past_shape = [2, 1, past_capacity, 2];
@@ -10492,7 +10490,7 @@ fn check_group_query_attention(
             slots,
             vec![y, present_k, present_v],
         );
-        node.domain = "com.microsoft".into();
+        node.set_domain("com.microsoft");
         for (name, value) in [
             ("num_heads", 2),
             ("kv_num_heads", 1),
@@ -10591,7 +10589,7 @@ fn check_lrn(build: impl Fn(Graph) -> anyhow::Result<InferenceSession>) -> anyho
         (vec![2, 5, 2, 3], 8, true),
     ] {
         let mut graph = Graph::new();
-        graph.opset_imports.insert(String::new(), 18);
+        graph.set_opset_import(String::new(), 18);
         let input = graph.create_named_value("x", DataType::Float32, static_shape(shape.clone()));
         let output = graph.create_named_value("y", DataType::Float32, static_shape(shape.clone()));
         graph.add_input(input);
@@ -10666,7 +10664,7 @@ fn check_channel_normalization(
         ("InstanceNormalization", false),
     ] {
         let mut graph = Graph::new();
-        graph.opset_imports.insert(String::new(), 18);
+        graph.set_opset_import(String::new(), 18);
         let input = graph.create_named_value("x", DataType::Float32, static_shape(shape));
         let output = graph.create_named_value("y", DataType::Float32, static_shape(shape));
         graph.add_input(input);
@@ -10714,7 +10712,7 @@ fn check_clip(build: impl Fn(Graph) -> anyhow::Result<InferenceSession>) -> anyh
         (18, false, [-2., -1., 0., 1., 1.]),
     ] {
         let mut graph = Graph::new();
-        graph.opset_imports.insert(String::new(), opset);
+        graph.set_opset_import(String::new(), opset);
         let width = Dim::Symbolic(graph.intern_symbol("width"));
         let input = graph.create_named_value("x", DataType::Float32, vec![width]);
         let output = graph.create_named_value("y", DataType::Float32, vec![width]);
@@ -10768,7 +10766,7 @@ fn check_cumsum(build: impl Fn(Graph) -> anyhow::Result<InferenceSession>) -> an
         (true, true, [5., 3., 0., 11., 6., 0.]),
     ] {
         let mut graph = Graph::new();
-        graph.opset_imports.insert(String::new(), 18);
+        graph.set_opset_import(String::new(), 18);
         let input = graph.create_named_value("x", DataType::Float32, static_shape([2, 3]));
         let dim = graph.create_named_value("axis", DataType::Int32, static_shape([]));
         let output = graph.create_named_value("y", DataType::Float32, static_shape([2, 3]));
@@ -10796,7 +10794,7 @@ fn check_cumsum(build: impl Fn(Graph) -> anyhow::Result<InferenceSession>) -> an
     println!("PASS: strict FP32 CumSum with all reverse and exclusive flags");
     for (exclusive, reverse) in [(false, false), (true, false), (false, true), (true, true)] {
         let mut graph = Graph::new();
-        graph.opset_imports.insert(String::new(), 18);
+        graph.set_opset_import(String::new(), 18);
         let width = onnx_runtime_ir::Dim::Symbolic(onnx_runtime_ir::SymbolId(0));
         let shape = vec![onnx_runtime_ir::Dim::Static(2), width];
         let data = graph.create_named_value("x", DataType::Int64, shape.clone());
@@ -10880,7 +10878,7 @@ fn check_cumprod(build: impl Fn(Graph) -> anyhow::Result<InferenceSession>) -> a
         (true, true, false, [3., 1., 2., -1., 5., 1., 1., 1., 1., 1.]),
     ] {
         let mut graph = Graph::new();
-        graph.opset_imports.insert(String::new(), 26);
+        graph.set_opset_import(String::new(), 26);
         let data = graph.create_named_value("x", DataType::Float32, static_shape([2, 5]));
         let axis = graph.create_named_value("axis", DataType::Int64, static_shape([]));
         let output = graph.create_named_value("y", DataType::Float32, static_shape([2, 5]));
@@ -10918,7 +10916,7 @@ fn check_attr_activations(
 ) -> anyhow::Result<()> {
     for sigmoid_slot in [0, 1] {
         let mut graph = Graph::new();
-        graph.opset_imports.insert(String::new(), 18);
+        graph.set_opset_import(String::new(), 18);
         let rows = Dim::Symbolic(graph.intern_symbol("rows"));
         let x = graph.create_named_value("x", DataType::Float32, vec![rows, Dim::Static(1)]);
         let y = graph.create_named_value("y", DataType::Float32, static_shape([1, 3]));
@@ -10968,7 +10966,7 @@ fn check_attr_activations(
         ("Selu", 18),
     ] {
         let mut graph = Graph::new();
-        graph.opset_imports.insert(String::new(), opset);
+        graph.set_opset_import(String::new(), opset);
         let shape = if op == "Swish" {
             vec![Dim::Symbolic(graph.intern_symbol("length"))]
         } else {
@@ -11034,7 +11032,7 @@ fn check_shrink_and_bias_gelu(
 ) -> anyhow::Result<()> {
     for custom in [false, true] {
         let mut graph = Graph::new();
-        graph.opset_imports.insert(String::new(), 18);
+        graph.set_opset_import(String::new(), 18);
         let x = graph.create_named_value("x", DataType::Float32, static_shape([7]));
         let y = graph.create_named_value("y", DataType::Float32, static_shape([7]));
         let z = graph.create_named_value("z", DataType::Float32, static_shape([7]));
@@ -11072,8 +11070,8 @@ fn check_shrink_and_bias_gelu(
     println!("PASS: strict FP32 Shrink with default and explicit thresholds");
 
     let mut graph = Graph::new();
-    graph.opset_imports.insert(String::new(), 18);
-    graph.opset_imports.insert("com.microsoft".into(), 1);
+    graph.set_opset_import(String::new(), 18);
+    graph.set_opset_import("com.microsoft", 1);
     let x = graph.create_named_value("x", DataType::Float32, static_shape([2, 3]));
     let bias = graph.create_named_value("bias", DataType::Float32, static_shape([3]));
     let y = graph.create_named_value("y", DataType::Float32, static_shape([2, 3]));
@@ -11081,7 +11079,7 @@ fn check_shrink_and_bias_gelu(
     graph.add_input(bias);
     graph.add_output(y);
     let mut node = Node::new(NodeId(0), "BiasGelu", vec![Some(x), Some(bias)], vec![y]);
-    node.domain = "com.microsoft".into();
+    node.set_domain("com.microsoft");
     graph.insert_node(node);
     let x = Tensor::from_f32(&[2, 3], &[0., 0., 0., 1., 1., 1.])?;
     let bias = Tensor::from_f32(&[3], &[-1., 0., 1.])?;
@@ -11120,7 +11118,7 @@ fn check_conv2d(build: impl Fn(Graph) -> anyhow::Result<InferenceSession>) -> an
         let weight_shape = [2, 2 / group, 2, 2];
         let weight = Tensor::from_f32(&weight_shape, &values)?;
         let mut graph = Graph::new();
-        graph.opset_imports.insert(String::new(), 18);
+        graph.set_opset_import(String::new(), 18);
         let x = graph.create_named_value("x", DataType::Float32, static_shape(input_shape));
         let w = graph.create_named_value("weight", DataType::Float32, static_shape(weight_shape));
         let b = graph.create_named_value("bias", DataType::Float32, static_shape([2]));
@@ -11142,7 +11140,7 @@ fn check_conv2d(build: impl Fn(Graph) -> anyhow::Result<InferenceSession>) -> an
         println!("PASS: strict FP32 Conv2d group={group} with runtime weights and bias");
     }
     let mut graph = Graph::new();
-    graph.opset_imports.insert(String::new(), 18);
+    graph.set_opset_import(String::new(), 18);
     let x = graph.create_named_value("x", DataType::Float32, static_shape([1, 1, 3, 4]));
     let w = graph.create_named_value("weight", DataType::Float32, static_shape([1, 1, 2, 2]));
     let y = graph.create_named_value("y", DataType::Float32, static_shape([1, 1, 2, 2]));
@@ -11190,7 +11188,7 @@ fn check_top_k_payloads(path: &std::path::Path, device: &str) -> anyhow::Result<
 
     let build = |dtype, opset, axis, largest, wrong_attribute| {
         let mut graph = Graph::new();
-        graph.opset_imports.insert(String::new(), opset);
+        graph.set_opset_import(String::new(), opset);
         let x = graph.create_named_value("x", dtype, static_shape([3, 7]));
         let mut shape = static_shape([3, 7]);
         let axis_index = if axis < 0 { 1 } else { 0 };
@@ -11532,7 +11530,7 @@ fn check_space_depth(
     let run =
         |op, mode: &str, block, source: &Tensor, shape: [usize; 4]| -> anyhow::Result<Tensor> {
             let mut graph = Graph::new();
-            graph.opset_imports.insert(String::new(), 28);
+            graph.set_opset_import(String::new(), 28);
             let x = graph.create_named_value(
                 "x",
                 source.dtype,
@@ -11672,7 +11670,7 @@ fn check_range(build: impl Fn(Graph) -> anyhow::Result<InferenceSession>) -> any
         ),
     ] {
         let mut graph = Graph::new();
-        graph.opset_imports.insert(String::new(), opset);
+        graph.set_opset_import(String::new(), opset);
         let start = graph.create_named_value("start", dtype, vec![]);
         let limit = graph.create_named_value("limit", dtype, vec![]);
         let delta = graph.create_named_value("delta", dtype, vec![]);
@@ -11739,7 +11737,7 @@ fn check_float_range(
     build: impl Fn(Graph) -> anyhow::Result<InferenceSession>,
 ) -> anyhow::Result<()> {
     let mut graph = Graph::new();
-    graph.opset_imports.insert(String::new(), 11);
+    graph.set_opset_import(String::new(), 11);
     let start = graph.create_named_value("start", DataType::Float32, vec![]);
     let limit = graph.create_named_value("limit", DataType::Float32, vec![]);
     let delta = graph.create_named_value("delta", DataType::Float32, vec![]);
@@ -11808,7 +11806,7 @@ fn check_stft(build: impl Fn(Graph) -> anyhow::Result<InferenceSession>) -> anyh
         (0, 1, true, true, true),
     ] {
         let mut graph = Graph::new();
-        graph.opset_imports.insert(String::new(), 17);
+        graph.set_opset_import(String::new(), 17);
         let signal_shape = [batch, 11, components];
         let x = graph.create_named_value("x", DataType::Float32, static_shape(signal_shape));
         let step = graph.create_named_value("step", DataType::Int64, vec![]);
@@ -11949,7 +11947,7 @@ fn check_dft(build: impl Fn(Graph) -> anyhow::Result<InferenceSession>) -> anyho
         (20, false, false, [2, 0, 3, 1], &[(1, 3)][..]),
     ] {
         let mut graph = Graph::new();
-        graph.opset_imports.insert(String::new(), opset);
+        graph.set_opset_import(String::new(), opset);
         let x = graph.create_named_value("x", DataType::Float32, static_shape(shape));
         let length = graph.create_named_value("length", DataType::Int32, vec![]);
         for input in [x, length] {
@@ -12014,7 +12012,7 @@ fn check_dft(build: impl Fn(Graph) -> anyhow::Result<InferenceSession>) -> anyho
 
 fn det_graph(shape: &[usize], dtype: DataType) -> Graph {
     let mut graph = Graph::new();
-    graph.opset_imports.insert(String::new(), 22);
+    graph.set_opset_import(String::new(), 22);
     let input = graph.create_named_value("matrix", dtype, static_shape(shape.iter().copied()));
     let output = graph.create_named_value(
         "determinant",
@@ -12076,7 +12074,7 @@ fn check_gated_recurrence(
             let lstm = operation == "LSTM";
             let gates = if lstm { 4 } else { 3 };
             let mut graph = Graph::new();
-            graph.opset_imports.insert(String::new(), opset);
+            graph.set_opset_import(String::new(), opset);
             let x = if batch_first {
                 vec![2, 3, 2]
             } else {
@@ -12234,7 +12232,7 @@ fn check_gpu_sampling(
 ) -> anyhow::Result<()> {
     let graph_for = |op: &str, dtype: DataType, samples: Option<i64>| {
         let mut graph = Graph::new();
-        graph.opset_imports.insert(String::new(), 22);
+        graph.set_opset_import(String::new(), 22);
         let rows = Dim::Symbolic(graph.intern_symbol("rows"));
         let output_shape = [rows, Dim::Static(samples.unwrap_or(4).max(0) as usize)];
         let input =
@@ -12359,7 +12357,7 @@ fn check_random_generation(
 ) -> anyhow::Result<()> {
     let make_graph = |op: &str, seed: f32, invalid: bool| {
         let mut graph = Graph::new();
-        graph.opset_imports.insert(String::new(), 22);
+        graph.set_opset_import(String::new(), 22);
         let shape = if op.ends_with("Like") {
             vec![Dim::Symbolic(graph.intern_symbol("rows")), Dim::Static(3)]
         } else {
@@ -12503,7 +12501,7 @@ fn check_einsum(build: impl Fn(Graph) -> anyhow::Result<InferenceSession>) -> an
         ("ik,kj->ij", vec![vec![0, 5], vec![5, 7]], vec![0, 7]),
     ] {
         let mut graph = Graph::new();
-        graph.opset_imports.insert(String::new(), 22);
+        graph.set_opset_import(String::new(), 22);
         let mut names = Vec::new();
         let mut tensors = Vec::new();
         let mut input_ids = Vec::new();
@@ -12569,7 +12567,7 @@ fn check_einsum(build: impl Fn(Graph) -> anyhow::Result<InferenceSession>) -> an
         }
     }
     let mut graph = Graph::new();
-    graph.opset_imports.insert(String::new(), 22);
+    graph.set_opset_import(String::new(), 22);
     let rows = Dim::Symbolic(graph.intern_symbol("rows"));
     let inner = Dim::Symbolic(graph.intern_symbol("inner"));
     let columns = Dim::Symbolic(graph.intern_symbol("columns"));
@@ -12909,8 +12907,7 @@ fn check_rnn(build: impl Fn(Graph) -> anyhow::Result<InferenceSession>) -> anyho
         let mut graph = Graph::new();
         // Exercise both a resolved RNN-14 schema and newer model opset imports.
         graph
-            .opset_imports
-            .insert(String::new(), if case.batch_first { 22 } else { 14 });
+            .set_opset_import(String::new(), if case.batch_first { 22 } else { 14 });
         let shapes = [
             x_shape.to_vec(),
             vec![directions, hidden, features],
@@ -13145,7 +13142,7 @@ fn check_classification_losses(
             -91
         };
         let mut graph = Graph::new();
-        graph.opset_imports.insert(String::new(), 23);
+        graph.set_opset_import(String::new(), 23);
         let scores = graph.create_named_value("scores", DataType::Float32, static_shape(shape));
         let labels = graph.create_named_value("labels", label_type, static_shape(target_shape));
         graph.add_input(scores);
@@ -13324,13 +13321,13 @@ fn check_ml_preprocess(
     let session =
         |op: &str, dtype, out_type, shape: &[usize], attributes: Vec<(&str, Attribute)>| {
             let mut graph = Graph::new();
-            graph.opset_imports.insert("ai.onnx.ml".into(), 4);
+            graph.set_opset_import("ai.onnx.ml", 4);
             let x = graph.create_named_value("x", dtype, static_shape(shape.iter().copied()));
             let y = graph.create_named_value("y", out_type, static_shape(shape.iter().copied()));
             graph.add_input(x);
             graph.add_output(y);
             let mut node = Node::new(NodeId(0), op, vec![Some(x)], vec![y]);
-            node.domain = "ai.onnx.ml".into();
+            node.set_domain("ai.onnx.ml");
             node.attributes.extend(
                 attributes
                     .into_iter()
@@ -13498,7 +13495,7 @@ fn check_one_hot_encoder(
     ];
     let make_graph = |shape: &[usize], dtype, zeros| {
         let mut graph = Graph::new();
-        graph.opset_imports.insert("ai.onnx.ml".into(), 1);
+        graph.set_opset_import("ai.onnx.ml", 1);
         let input = graph.create_named_value("x", dtype, static_shape(shape.iter().copied()));
         let output = graph.create_named_value(
             "y",
@@ -13508,7 +13505,7 @@ fn check_one_hot_encoder(
         graph.add_input(input);
         graph.add_output(output);
         let mut node = Node::new(NodeId(0), "OneHotEncoder", vec![Some(input)], vec![output]);
-        node.domain = "ai.onnx.ml".into();
+        node.set_domain("ai.onnx.ml");
         node.attributes
             .insert("cats_int64s".into(), Attribute::Ints(categories.to_vec()));
         if let Some(zeros) = zeros {
@@ -13633,7 +13630,7 @@ fn check_packed_codecs(
         let count_input = Tensor::from_raw(DataType::Int64, vec![], &(count as i64).to_le_bytes())?;
         let make = |unpack: bool| {
             let mut graph = Graph::new();
-            graph.opset_imports.insert(String::new(), 29);
+            graph.set_opset_import(String::new(), 29);
             let (op, in_type, in_shape, out_type, out_shape) = if unpack {
                 ("Unpack", word, packed_shape, DataType::Uint8, input_shape)
             } else {
@@ -13723,7 +13720,7 @@ fn check_packed_codecs(
                 }
             }
             let mut graph = Graph::new();
-            graph.opset_imports.insert(String::new(), 29);
+            graph.set_opset_import(String::new(), 29);
             let input =
                 graph.create_named_value("x", DataType::Uint8, static_shape([packed.len()]));
             let output = graph.create_named_value("y", dtype, static_shape([2, width]));
@@ -13757,7 +13754,7 @@ fn check_packed_codecs(
             if matches!(format, Format::Q8_0 | Format::Iq4Nl) {
                 let op = onnx_runtime_ir::dequantize_packed_gather::OP;
                 let domain = onnx_runtime_ir::RUNTIME_DOMAIN;
-                graph.opset_imports.insert(domain.into(), 1);
+                graph.set_opset_import(domain, 1);
                 let rows = Dim::Symbolic(graph.intern_symbol("selected_rows"));
                 let ids = graph.create_named_value("indices", DataType::Int64, vec![rows]);
                 let gathered =
@@ -13766,7 +13763,7 @@ fn check_packed_codecs(
                 graph.set_outputs(vec![gathered]);
                 let mut gather =
                     Node::new(NodeId(0), op, vec![Some(input), Some(ids)], vec![gathered]);
-                gather.domain = domain.into();
+                gather.set_domain(domain);
                 gather.version = Some(1);
                 gather.attributes = graph.node(NodeId(0)).attributes.clone();
                 graph.replace_node(NodeId(0), gather);
@@ -13843,7 +13840,7 @@ fn check_qmoe(
             data
         };
         let mut graph = Graph::new();
-        graph.opset_imports.insert("com.microsoft".into(), 1);
+        graph.set_opset_import("com.microsoft", 1);
         let scale_shape = |outputs| {
             if block == 0 {
                 vec![experts, outputs]
@@ -13885,7 +13882,7 @@ fn check_qmoe(
             ],
             vec![out],
         );
-        node.domain = "com.microsoft".into();
+        node.set_domain("com.microsoft");
         let k = if normalize == 0 { 1 } else { 2 };
         node.attributes
             .insert("expert_weight_bits".into(), Attribute::Int(bits as i64));
@@ -14172,8 +14169,8 @@ fn check_linear_regressor(
     for (x, targets, coefficients, intercepts, transform, expected) in cases {
         let rows = if x.shape.len() == 1 { 1 } else { x.shape[0] };
         let mut graph = Graph::new();
-        graph.opset_imports.insert(String::new(), 18);
-        graph.opset_imports.insert("ai.onnx.ml".into(), 1);
+        graph.set_opset_import(String::new(), 18);
+        graph.set_opset_import("ai.onnx.ml", 1);
         let input = graph.create_named_value("x", x.dtype, static_shape(x.shape.clone()));
         let y_shape = vec![rows, targets];
         let output =
@@ -14186,7 +14183,7 @@ fn check_linear_regressor(
             vec![Some(input)],
             vec![output],
         );
-        node.domain = "ai.onnx.ml".into();
+        node.set_domain("ai.onnx.ml");
         node.attributes
             .insert("targets".into(), Attribute::Int(targets as i64));
         node.attributes
@@ -14233,8 +14230,8 @@ fn check_elementary_contrib(
                 attrs: &[(&str, Attribute)],
                 omit_scale| {
         let mut graph = Graph::new();
-        graph.opset_imports.insert(String::new(), 18);
-        graph.opset_imports.insert("com.microsoft".into(), 1);
+        graph.set_opset_import(String::new(), 18);
+        graph.set_opset_import("com.microsoft", 1);
         let mut ports = Vec::new();
         for (i, &(dtype, shape)) in inputs.iter().enumerate() {
             let id = graph.create_named_value(
@@ -14251,7 +14248,7 @@ fn check_elementary_contrib(
         let y = graph.create_named_value("y", output.0, static_shape(output.1.iter().copied()));
         graph.add_output(y);
         let mut node = Node::new(NodeId(0), op, ports, vec![y]);
-        node.domain = "com.microsoft".into();
+        node.set_domain("com.microsoft");
         node.attributes.extend(
             attrs
                 .iter()
@@ -14472,8 +14469,8 @@ fn check_linear_classifier(
         let labels_shape = vec![rows];
         let scores_shape = vec![rows, classes.len()];
         let mut graph = Graph::new();
-        graph.opset_imports.insert(String::new(), 18);
-        graph.opset_imports.insert("ai.onnx.ml".into(), 1);
+        graph.set_opset_import(String::new(), 18);
+        graph.set_opset_import("ai.onnx.ml", 1);
         let input = graph.create_named_value("x", x.dtype, static_shape(x.shape.clone()));
         let y = graph.create_named_value("y", DataType::Int64, static_shape(labels_shape.clone()));
         let z =
@@ -14482,7 +14479,7 @@ fn check_linear_classifier(
         graph.add_output(y);
         graph.add_output(z);
         let mut node = Node::new(NodeId(0), "LinearClassifier", vec![Some(input)], vec![y, z]);
-        node.domain = "ai.onnx.ml".into();
+        node.set_domain("ai.onnx.ml");
         node.attributes
             .insert("coefficients".into(), Attribute::Floats(coefficients));
         node.attributes
@@ -14550,14 +14547,14 @@ fn check_svm_regressor(
             _ => unreachable!(),
         };
         let mut graph = Graph::new();
-        graph.opset_imports.insert(String::new(), 18);
-        graph.opset_imports.insert("ai.onnx.ml".into(), 1);
+        graph.set_opset_import(String::new(), 18);
+        graph.set_opset_import("ai.onnx.ml", 1);
         let value = graph.create_named_value("x", dtype, static_shape(shape.clone()));
         let y = graph.create_named_value("y", DataType::Float32, static_shape(shape.clone()));
         graph.add_input(value);
         graph.add_output(y);
         let mut node = Node::new(NodeId(0), "SVMRegressor", vec![Some(value)], vec![y]);
-        node.domain = "ai.onnx.ml".into();
+        node.set_domain("ai.onnx.ml");
         node.attributes
             .insert("rho".into(), Attribute::Floats(vec![rho]));
         node.attributes
@@ -14640,8 +14637,8 @@ fn check_svm_classifier(
                      scores: usize,
                      attrs: Vec<(&str, Attribute)>| {
         let mut graph = Graph::new();
-        graph.opset_imports.insert(String::new(), 18);
-        graph.opset_imports.insert("ai.onnx.ml".into(), 1);
+        graph.set_opset_import(String::new(), 18);
+        graph.set_opset_import("ai.onnx.ml", 1);
         let input = graph.create_named_value("x", dtype, static_shape([rows, features]));
         let y = graph.create_named_value("y", DataType::Int64, static_shape([rows]));
         let z = graph.create_named_value("z", DataType::Float32, static_shape([rows, scores]));
@@ -14649,7 +14646,7 @@ fn check_svm_classifier(
         graph.add_output(y);
         graph.add_output(z);
         let mut node = Node::new(NodeId(0), "SVMClassifier", vec![Some(input)], vec![y, z]);
-        node.domain = "ai.onnx.ml".into();
+        node.set_domain("ai.onnx.ml");
         node.attributes
             .insert("classlabels_ints".into(), Attribute::Ints(labels.to_vec()));
         for (name, attr) in attrs {
@@ -14778,15 +14775,15 @@ fn check_label_encoder(
     let other_nan = f32::from_bits(0xffc0_0300);
     for opset in [2, 4] {
         let mut graph = Graph::new();
-        graph.opset_imports.insert(String::new(), 18);
-        graph.opset_imports.insert("ai.onnx.ml".into(), opset);
+        graph.set_opset_import(String::new(), 18);
+        graph.set_opset_import("ai.onnx.ml", opset);
         let dim = Dim::Symbolic(graph.intern_symbol("label_count"));
         let x = graph.create_named_value("x", DataType::Float32, vec![dim]);
         let y = graph.create_named_value("y", DataType::Int64, vec![dim]);
         graph.add_input(x);
         graph.add_output(y);
         let mut node = Node::new(NodeId(0), "LabelEncoder", vec![Some(x)], vec![y]);
-        node.domain = "ai.onnx.ml".into();
+        node.set_domain("ai.onnx.ml");
         node.attributes.insert(
             "keys_floats".into(),
             Attribute::Floats(vec![0.0, -0.0, nan, 1.0, 1.0]),
@@ -14810,14 +14807,14 @@ fn check_label_encoder(
         }
     }
     let mut graph = Graph::new();
-    graph.opset_imports.insert(String::new(), 18);
-    graph.opset_imports.insert("ai.onnx.ml".into(), 4);
+    graph.set_opset_import(String::new(), 18);
+    graph.set_opset_import("ai.onnx.ml", 4);
     let x = graph.create_named_value("x", DataType::Int64, static_shape([4]));
     let y = graph.create_named_value("y", DataType::Float32, static_shape([4]));
     graph.add_input(x);
     graph.add_output(y);
     let mut node = Node::new(NodeId(0), "LabelEncoder", vec![Some(x)], vec![y]);
-    node.domain = "ai.onnx.ml".into();
+    node.set_domain("ai.onnx.ml");
     node.attributes.insert(
         "keys_int64s".into(),
         Attribute::Ints(vec![-1, i64::MIN, i64::MAX]),
@@ -14854,7 +14851,7 @@ fn check_ml_features(
                    shape: &[usize],
                    attributes: Vec<(&str, Attribute)>| {
         let mut graph = Graph::new();
-        graph.opset_imports.insert("ai.onnx.ml".into(), 4);
+        graph.set_opset_import("ai.onnx.ml", 4);
         let inputs = inputs
             .iter()
             .map(|(name, tensor)| {
@@ -14870,7 +14867,7 @@ fn check_ml_features(
         let y = graph.create_named_value("y", dtype, static_shape(shape.iter().copied()));
         graph.add_output(y);
         let mut node = Node::new(NodeId(0), op, inputs, vec![y]);
-        node.domain = "ai.onnx.ml".into();
+        node.set_domain("ai.onnx.ml");
         node.attributes.extend(
             attributes
                 .into_iter()
@@ -15093,7 +15090,7 @@ fn check_tfidf(build: impl Fn(Graph) -> anyhow::Result<InferenceSession>) -> any
     ] {
         let features = *indexes.iter().max().unwrap() as usize + 1;
         let mut graph = Graph::new();
-        graph.opset_imports.insert(String::new(), 23);
+        graph.set_opset_import(String::new(), 23);
         let seq = Dim::Symbolic(graph.intern_symbol("tokens_per_document"));
         let output_shape = if input_shape.len() == 1 {
             vec![features]
@@ -15181,7 +15178,7 @@ fn check_structural_values(
     build: impl Fn(Graph) -> anyhow::Result<InferenceSession>,
 ) -> anyhow::Result<()> {
     let mut graph = Graph::new();
-    graph.opset_imports.insert(String::new(), 28);
+    graph.set_opset_import(String::new(), 28);
     let x = graph.create_named_value("x", DataType::Float32, static_shape([2, 2]));
     graph.add_input(x);
     let first = graph.create_named_value("first", DataType::Float32, static_shape([2, 2]));
@@ -15212,7 +15209,7 @@ fn check_structural_values(
     let mut session = build(graph)?;
     let partitions = session
         .graph()
-        .nodes
+        .nodes()
         .values()
         .filter(|node| node.op_type == "NativePluginFused")
         .count();
@@ -15239,7 +15236,7 @@ fn check_control_flow(
     // geometry. Both branches use runtime captures, and Add also uses an
     // immutable lexical capture from the enclosing graph.
     let mut graph = Graph::new();
-    graph.opset_imports.insert(String::new(), 18);
+    graph.set_opset_import(String::new(), 18);
     let lhs = value(&mut graph, "lhs", DataType::Float32, &[]);
     let rhs = value(&mut graph, "rhs", DataType::Float32, &[]);
     let data = value(&mut graph, "data", DataType::Float32, &[2]);
@@ -15349,7 +15346,7 @@ fn check_control_flow(
                 concat.attributes.insert("axis".into(), Attribute::Int(0));
                 leaf.insert_node(concat);
                 leaf.add_output(output);
-                body.subgraphs.insert((inner, name.into()), leaf);
+                body.set_subgraph(inner, name, leaf);
             }
             result
         };
@@ -15373,18 +15370,12 @@ fn check_control_flow(
             vec![unwrapped],
         ));
         body.add_output(unwrapped);
-        graph.subgraphs.insert(
-            (
-                branch,
-                if is_then {
+        graph.set_subgraph(branch, if is_then {
                     "then_branch"
                 } else {
                     "else_branch"
                 }
-                .into(),
-            ),
-            body,
-        );
+                , body);
     }
     let mut session = build(graph).map_err(|e| anyhow::anyhow!("build strict Drift If: {e:#}"))?;
     let rhs = Tensor::from_f32(&[], &[0.0])?;
@@ -15412,7 +15403,7 @@ fn check_control_flow(
     // Loop state and scan outputs reflect the actual number of body calls:
     // runtime trip count bounds execution while a GPU comparison stops early.
     let mut graph = Graph::new();
-    graph.opset_imports.insert(String::new(), 18);
+    graph.set_opset_import(String::new(), 18);
     let trip = value(&mut graph, "trip", DataType::Int64, &[]);
     let condition = value(&mut graph, "condition", DataType::Bool, &[]);
     let initial = value(&mut graph, "initial", DataType::Float32, &[]);
@@ -15473,7 +15464,7 @@ fn check_control_flow(
     for result in [continue_loop, current, scan] {
         body.add_output(result);
     }
-    graph.subgraphs.insert((owner, "body".into()), body);
+    graph.set_subgraph(owner, "body", body);
     let mut session =
         build(graph).map_err(|e| anyhow::anyhow!("build strict Drift Loop: {e:#}"))?;
     let condition = Tensor::from_raw(DataType::Bool, vec![], &[1])?;
@@ -15499,7 +15490,7 @@ fn check_control_flow(
     // Scan advances along a nonleading axis in reverse; output direction is
     // independent of input direction, and a zero-axis input returns no steps.
     let mut graph = Graph::new();
-    graph.opset_imports.insert(String::new(), 18);
+    graph.set_opset_import(String::new(), 18);
     let state = value(&mut graph, "state", DataType::Float32, &[2]);
     let length = Dim::Symbolic(graph.intern_symbol("scan_length"));
     let input = graph.create_named_value("input", DataType::Float32, vec![Dim::Static(2), length]);
@@ -15548,7 +15539,7 @@ fn check_control_flow(
     ));
     body.add_output(current);
     body.add_output(snapshot);
-    graph.subgraphs.insert((owner, "body".into()), body);
+    graph.set_subgraph(owner, "body", body);
     let mut session =
         build(graph).map_err(|e| anyhow::anyhow!("build strict Drift Scan: {e:#}"))?;
     let state = Tensor::from_f32(&[2], &[0.0, 0.0])?;
@@ -15634,7 +15625,7 @@ fn check_unique(build: impl Fn(Graph) -> anyhow::Result<InferenceSession>) -> an
         ),
     ] {
         let mut graph = Graph::new();
-        graph.opset_imports.insert(String::new(), 11);
+        graph.set_opset_import(String::new(), 11);
         let n = Dim::Symbolic(graph.intern_symbol("unique_groups"));
         let x = graph.create_named_value("x", dtype, static_shape(shape.iter().copied()));
         graph.add_input(x);
@@ -15730,7 +15721,7 @@ fn check_non_max_suppression(
     const BOXES: usize = 67;
     for (opset, center) in [(10, false), (11, true)] {
         let mut graph = Graph::new();
-        graph.opset_imports.insert(String::new(), opset);
+        graph.set_opset_import(String::new(), opset);
         let mut ports = Vec::new();
         for (name, dtype, shape) in [
             ("boxes", DataType::Float32, vec![2, BOXES, 4]),
@@ -15913,7 +15904,7 @@ fn check_image_decoder(
     ] {
         let channels = if format == Some("Grayscale") { 1 } else { 3 };
         let mut graph = Graph::new();
-        graph.opset_imports.insert(String::new(), 20);
+        graph.set_opset_import(String::new(), 20);
         let length = Dim::Symbolic(graph.intern_symbol("encoded_len"));
         let width = Dim::Symbolic(graph.intern_symbol("image_width"));
         let height = Dim::Symbolic(graph.intern_symbol("image_height"));
@@ -16031,7 +16022,7 @@ fn check_image_decoder(
 fn check_nonzero(build: impl Fn(Graph) -> anyhow::Result<InferenceSession>) -> anyhow::Result<()> {
     let make = |dtype, rank: usize| {
         let mut graph = Graph::new();
-        graph.opset_imports.insert(String::new(), 13);
+        graph.set_opset_import(String::new(), 13);
         let dims = (0..rank)
             .map(|axis| Dim::Symbolic(graph.intern_symbol(&format!("nonzero_axis_{axis}"))))
             .collect();
@@ -16185,7 +16176,7 @@ fn check_max_unpool(
         (DataType::Float16, 22, true, 0, Vec::new()),
     ] {
         let mut graph = Graph::new();
-        graph.opset_imports.insert(String::new(), opset);
+        graph.set_opset_import(String::new(), opset);
         let shape = [1, 1, elements];
         let x = graph.create_named_value("x", dtype, static_shape(shape));
         let indices = graph.create_named_value("indices", DataType::Int64, static_shape(shape));
@@ -16255,7 +16246,7 @@ fn check_max_roi_pool(
 ) -> anyhow::Result<()> {
     for (opset, shape) in [(1, [2, 2, 4, 5]), (22, [2, 2, 0, 5])] {
         let mut graph = Graph::new();
-        graph.opset_imports.insert(String::new(), opset);
+        graph.set_opset_import(String::new(), opset);
         let n = Dim::Symbolic(graph.intern_symbol("num_rois"));
         let x = graph.create_named_value("x", DataType::Float32, static_shape(shape));
         let rois = graph.create_named_value("rois", DataType::Float32, vec![n, Dim::Static(5)]);
@@ -16347,7 +16338,7 @@ fn check_roi_align(
         (22, "max", 2, true, [2, 2, 0, 5]),
     ] {
         let mut graph = Graph::new();
-        graph.opset_imports.insert(String::new(), opset);
+        graph.set_opset_import(String::new(), opset);
         let count = Dim::Symbolic(graph.intern_symbol("num_rois"));
         let x = graph.create_named_value("x", DataType::Float32, static_shape(feature_shape));
         let rois = graph.create_named_value("rois", DataType::Float32, vec![count, Dim::Static(4)]);
@@ -16453,7 +16444,7 @@ fn check_resize(build: impl Fn(Graph) -> anyhow::Result<InferenceSession>) -> an
         (19, true, "linear", "tf_crop_and_resize", true),
     ] {
         let mut graph = Graph::new();
-        graph.opset_imports.insert(String::new(), opset);
+        graph.set_opset_import(String::new(), opset);
         let shape = [1, 2, 3, 4];
         let x = graph.create_named_value("x", DataType::Float32, static_shape(shape));
         graph.add_input(x);
@@ -16581,7 +16572,7 @@ fn check_narrow_resize(
     ] {
         for (mode, with_roi) in [("nearest", false), ("nearest", true), ("linear", false)] {
             let mut graph = Graph::new();
-            graph.opset_imports.insert(String::new(), 19);
+            graph.set_opset_import(String::new(), 19);
             let x = graph.create_named_value("x", dtype, static_shape([5]));
             let shape = graph.create_named_value("sizes", DataType::Int64, static_shape([1]));
             let output = graph.create_named_value("output", dtype, static_shape([9]));
@@ -16676,7 +16667,7 @@ fn check_upsample(build: impl Fn(Graph) -> anyhow::Result<InferenceSession>) -> 
     let input = Tensor::from_f32(&[1, 1, 2, 2], &[0.0, 2.0, 4.0, 6.0])?;
     for (opset, mode) in [(1, "bilinear"), (7, "linear"), (9, "nearest")] {
         let mut graph = Graph::new();
-        graph.opset_imports.insert(String::new(), opset);
+        graph.set_opset_import(String::new(), opset);
         let x = graph.create_named_value("x", DataType::Float32, static_shape([1, 1, 2, 2]));
         graph.add_input(x);
         let mut inputs = vec![Some(x)];
@@ -16763,7 +16754,7 @@ fn check_deform_conv_packed16(
     ] {
         let make_graph = |shapes: &[Vec<usize>], output: &[usize], pads: [i64; 4]| {
             let mut graph = Graph::new();
-            graph.opset_imports.insert(String::new(), 22);
+            graph.set_opset_import(String::new(), 22);
             let names = ["x", "w", "offset", "bias", "mask"];
             let mut inputs = Vec::new();
             for (name, shape) in names.iter().zip(shapes) {
@@ -16861,7 +16852,7 @@ fn check_deform_conv(
                       channels: usize,
                       output_channels: usize| {
         let mut graph = Graph::new();
-        graph.opset_imports.insert(String::new(), 22);
+        graph.set_opset_import(String::new(), 22);
         let batch = Dim::Symbolic(graph.intern_symbol("deform_batch"));
         let height = Dim::Symbolic(graph.intern_symbol("deform_height"));
         let width = Dim::Symbolic(graph.intern_symbol("deform_width"));
@@ -17049,7 +17040,7 @@ fn check_grid_sample(
             for padding in ["zeros", "border", "reflection"] {
                 for align in [0, 1] {
                     let mut graph = Graph::new();
-                    graph.opset_imports.insert(String::new(), opset);
+                    graph.set_opset_import(String::new(), opset);
                     let x = graph.create_named_value(
                         "x",
                         DataType::Float32,
@@ -17118,7 +17109,7 @@ fn check_grid_sample(
 
     // Exercise the producer and consumer through the plugin boundary with a dynamic grid.
     let mut graph = Graph::new();
-    graph.opset_imports.insert(String::new(), 20);
+    graph.set_opset_import(String::new(), 20);
     let theta = graph.create_named_value("theta", DataType::Float32, static_shape([1, 2, 3]));
     let size = graph.create_named_value("size", DataType::Int64, static_shape([4]));
     let input = graph.create_named_value("x", DataType::Float32, static_shape([1, 1, 2, 2]));
@@ -17187,7 +17178,7 @@ fn check_col2im(build: impl Fn(Graph) -> anyhow::Result<InferenceSession>) -> an
         ),
     ] {
         let mut graph = Graph::new();
-        graph.opset_imports.insert(String::new(), 18);
+        graph.set_opset_import(String::new(), 18);
         let data = graph.create_named_value("data", DataType::Float32, static_shape(input_shape));
         let image = graph.create_named_value("image", DataType::Int64, static_shape([rank]));
         let block = graph.create_named_value("block", DataType::Int64, static_shape([rank]));
@@ -17278,7 +17269,7 @@ fn check_affine_grid(
         ),
     ] {
         let mut graph = Graph::new();
-        graph.opset_imports.insert(String::new(), 20);
+        graph.set_opset_import(String::new(), 20);
         let batch = theta.len() / (rank * (rank + 1));
         let theta_shape = vec![batch, rank, rank + 1];
         let theta_port = graph.create_named_value(
@@ -17368,7 +17359,7 @@ fn check_mel_weight_matrix(
     build: impl Fn(Graph) -> anyhow::Result<InferenceSession>,
 ) -> anyhow::Result<()> {
     let mut graph = Graph::new();
-    graph.opset_imports.insert(String::new(), 17);
+    graph.set_opset_import(String::new(), 17);
     let names = ["bins", "dft", "rate", "lower", "upper"];
     let ports = names
         .into_iter()
@@ -17469,7 +17460,7 @@ fn check_signal_windows(
     for op in ["HannWindow", "HammingWindow", "BlackmanWindow"] {
         for (periodic, dtype) in [(true, DataType::Int64), (false, DataType::Int32)] {
             let mut graph = Graph::new();
-            graph.opset_imports.insert(String::new(), 17);
+            graph.set_opset_import(String::new(), 17);
             let size = graph.create_named_value("size", dtype, vec![]);
             let length = graph.intern_symbol("window_length");
             let output = graph.create_named_value(
@@ -17523,7 +17514,7 @@ fn check_one_hot(build: impl Fn(Graph) -> anyhow::Result<InferenceSession>) -> a
         (-1, DataType::Float32),
     ] {
         let mut graph = Graph::new();
-        graph.opset_imports.insert(String::new(), 11);
+        graph.set_opset_import(String::new(), 11);
         let indices = graph.create_named_value("indices", DataType::Int64, static_shape([2, 3]));
         let depth = graph.create_named_value("depth", DataType::Int64, vec![]);
         let values = graph.create_named_value("values", dtype, static_shape([2]));
@@ -17600,7 +17591,7 @@ fn check_trigonometry(
     let input = Tensor::from_f32(&[angles.len()], &angles)?;
     for (op, reference) in [("Sin", f32::sin as fn(f32) -> f32), ("Cos", f32::cos)] {
         let mut graph = Graph::new();
-        graph.opset_imports.insert(String::new(), 13);
+        graph.set_opset_import(String::new(), 13);
         let a = graph.create_named_value("angles", DataType::Float32, static_shape([angles.len()]));
         let y = graph.create_named_value("values", DataType::Float32, static_shape([angles.len()]));
         graph.add_input(a);
@@ -17638,7 +17629,7 @@ fn check_pow(build: impl Fn(Graph) -> anyhow::Result<InferenceSession>) -> anyho
         (vec![1, 1, 2, 2, 2], vec![1, 1, 2, 2, 2]),
     ] {
         let mut graph = Graph::new();
-        graph.opset_imports.insert(String::new(), 15);
+        graph.set_opset_import(String::new(), 15);
         let a = graph.create_named_value(
             "base",
             DataType::Float32,
@@ -17684,7 +17675,7 @@ fn check_pow(build: impl Fn(Graph) -> anyhow::Result<InferenceSession>) -> anyho
     let base_shape = [2, 3, 2, 5];
     let exponent_shape = [1, 3, 1, 1];
     let mut graph = Graph::new();
-    graph.opset_imports.insert(String::new(), 15);
+    graph.set_opset_import(String::new(), 15);
     let a = graph.create_named_value("base", DataType::Float32, static_shape(base_shape));
     let b = graph.create_named_value("exponent", DataType::Float32, static_shape(exponent_shape));
     let y = graph.create_named_value("output", DataType::Float32, static_shape(base_shape));
@@ -17716,7 +17707,7 @@ fn check_pow(build: impl Fn(Graph) -> anyhow::Result<InferenceSession>) -> anyho
 
 fn check_gather(build: impl Fn(Graph) -> anyhow::Result<InferenceSession>) -> anyhow::Result<()> {
     let mut metadata = Graph::new();
-    metadata.opset_imports.insert(String::new(), 13);
+    metadata.set_opset_import(String::new(), 13);
     let shape = metadata.create_named_value("shape", DataType::Int64, static_shape([3]));
     let axes = metadata.create_named_value("axes", DataType::Int32, static_shape([2]));
     let extents = metadata.create_named_value("extents", DataType::Int64, static_shape([2]));
@@ -17769,7 +17760,7 @@ fn check_gather(build: impl Fn(Graph) -> anyhow::Result<InferenceSession>) -> an
         (vec![0], vec![], vec![2, 0, 2]),
     ] {
         let mut graph = Graph::new();
-        graph.opset_imports.insert(String::new(), 13);
+        graph.set_opset_import(String::new(), 13);
         let x = graph.create_named_value("data", DataType::Int64, static_shape([2, 3, 2]));
         let ids = graph.create_named_value(
             "indices",
@@ -17842,7 +17833,7 @@ fn check_gather_elements(
         ),
     ] {
         let mut graph = Graph::new();
-        graph.opset_imports.insert(String::new(), 18);
+        graph.set_opset_import(String::new(), 18);
         let x = graph.create_named_value(
             "data",
             DataType::Float32,
@@ -17899,7 +17890,7 @@ fn check_gather_elements(
         (0, [2, 3], [-1, 0, -1, 0, 1, 0], [3, 1, 5, 0, 4, 2]),
     ] {
         let mut graph = Graph::new();
-        graph.opset_imports.insert(String::new(), 18);
+        graph.set_opset_import(String::new(), 18);
         let x = graph.create_named_value("x", DataType::Int64, static_shape([2, 3]));
         let ids = graph.create_named_value("ids", DataType::Int64, static_shape(shape));
         let y = graph.create_named_value("y", DataType::Int64, static_shape(shape));
@@ -17927,7 +17918,7 @@ fn check_gather_elements(
     }
 
     let mut graph = Graph::new();
-    graph.opset_imports.insert(String::new(), 18);
+    graph.set_opset_import(String::new(), 18);
     let shape = [2, 1, 2, 2];
     let dtype = DataType::Complex128;
     let data = graph.create_named_value("x", dtype, static_shape(shape));
@@ -17971,7 +17962,7 @@ fn check_window_pool(
         ("AveragePool", true, [0.25, 1.25, 2.75, 7.]),
     ] {
         let mut graph = Graph::new();
-        graph.opset_imports.insert(String::new(), 18);
+        graph.set_opset_import(String::new(), 18);
         let input = graph.create_named_value("x", DataType::Float32, static_shape([1, 1, 3, 3]));
         let output = graph.create_named_value("y", DataType::Float32, static_shape([1, 1, 2, 2]));
         graph.add_input(input);
@@ -18022,7 +18013,7 @@ fn check_split(build: impl Fn(Graph) -> anyhow::Result<InferenceSession>) -> any
         ),
     ] {
         let mut graph = Graph::new();
-        graph.opset_imports.insert(String::new(), opset);
+        graph.set_opset_import(String::new(), opset);
         let input = graph.create_named_value("x", DataType::Float32, static_shape([2, 5]));
         graph.add_input(input);
         let mut inputs = vec![Some(input)];
@@ -18098,7 +18089,7 @@ fn check_pad(build: impl Fn(Graph) -> anyhow::Result<InferenceSession>) -> anyho
     ] {
         let pads_value = Tensor::from_i64(&[pads.len()], &pads)?;
         let mut graph = Graph::new();
-        graph.opset_imports.insert(String::new(), 19);
+        graph.set_opset_import(String::new(), 19);
         let batch = Dim::Symbolic(graph.intern_symbol("batch"));
         let x = graph.create_named_value("data", DataType::Float32, vec![batch, Dim::Static(3)]);
         let pads = graph.create_named_value("pads", DataType::Int64, static_shape([pads.len()]));
@@ -18130,7 +18121,7 @@ fn check_pad(build: impl Fn(Graph) -> anyhow::Result<InferenceSession>) -> anyho
         println!("PASS: strict FP32 Pad mode={mode}");
     }
     let mut graph = Graph::new();
-    graph.opset_imports.insert(String::new(), 19);
+    graph.set_opset_import(String::new(), 19);
     let length = Dim::Symbolic(graph.intern_symbol("length"));
     let padded = Dim::Symbolic(graph.intern_symbol("padded"));
     let x = graph.create_named_value("x", DataType::Float32, vec![length]);
@@ -18170,7 +18161,7 @@ fn check_conv_transpose(
     let x = Tensor::from_f32(&[1, 1, 2, 2], &[1., 2., 3., 4.])?;
     let w = Tensor::from_f32(&[1, 1, 2, 2], &[1.; 4])?;
     let mut graph = Graph::new();
-    graph.opset_imports.insert(String::new(), 18);
+    graph.set_opset_import(String::new(), 18);
     let input = graph.create_named_value("x", DataType::Float32, static_shape([1, 1, 2, 2]));
     let weight = graph.create_named_value("w", DataType::Float32, static_shape([1, 1, 2, 2]));
     let output = graph.create_named_value("y", DataType::Float32, static_shape([1, 1, 5, 5]));
@@ -18204,7 +18195,7 @@ fn check_conv_transpose(
 
 fn trilu_graph(shape: &[usize], upper: Option<bool>, k: bool) -> Graph {
     let mut graph = Graph::new();
-    graph.opset_imports.insert(String::new(), 14);
+    graph.set_opset_import(String::new(), 14);
     let data = graph.create_named_value(
         "data",
         DataType::Float32,
@@ -18369,7 +18360,7 @@ fn strict_numeric_cast() -> anyhow::Result<()> {
     ] {
         for count in [0, 1, 3, 4, 5, 9, 16] {
             let mut graph = Graph::new();
-            graph.opset_imports.insert(String::new(), 18);
+            graph.set_opset_import(String::new(), 18);
             let length = Dim::Symbolic(graph.intern_symbol("length"));
             let input = graph.create_named_value("input", from, vec![length]);
             let output = graph.create_named_value("output", to, vec![length]);
@@ -18410,10 +18401,10 @@ fn strict_numeric_cast() -> anyhow::Result<()> {
                 .execution_provider(provider.clone())
                 .build()?;
             anyhow::ensure!(
-                session.graph().nodes.len() == 1
+                session.graph().nodes().len() == 1
                     && session
                         .graph()
-                        .nodes
+                        .nodes()
                         .values()
                         .all(|node| node.op_type == "NativePluginFused"),
                 "Cast {from:?} to {to:?} was not claimed by the strict Drift plugin"
@@ -18445,7 +18436,7 @@ fn check_fused_binary_broadcast(
         (vec![2, 3], vec![1.0, 2.0, 3.0, 4.0, 5.0, 6.0]),
     ] {
         let mut graph = Graph::new();
-        graph.opset_imports.insert(String::new(), 18);
+        graph.set_opset_import(String::new(), 18);
         let left = graph.create_named_value(
             "left",
             DataType::Float32,
@@ -18474,10 +18465,10 @@ fn check_fused_binary_broadcast(
         let before = unsafe { region_count() };
         let mut session = build(graph)?;
         anyhow::ensure!(
-            session.graph().nodes.len() == 1
+            session.graph().nodes().len() == 1
                 && session
                     .graph()
-                    .nodes
+                    .nodes()
                     .values()
                     .all(|node| node.op_type == "NativePluginFused"),
             "{op} and Mul must compile into one strict Drift partition"
@@ -18583,7 +18574,7 @@ fn strict_session() -> anyhow::Result<()> {
         // SAFETY: diagnostic symbols remain backed by the live library.
         let before = unsafe { (region_count(), regions()) };
         let mut session = build(graph(channels, "Mul"))?;
-        let nodes = &session.graph().nodes;
+        let nodes = &session.graph().nodes();
         anyhow::ensure!(
             nodes.len() == 1
                 && nodes
@@ -18617,7 +18608,7 @@ fn strict_session() -> anyhow::Result<()> {
         // even when a one-row initializer happens to have contiguous storage.
         let shape = [2, 2, 3, 5];
         let mut model = Graph::new();
-        model.opset_imports.insert(String::new(), 18);
+        model.set_opset_import(String::new(), 18);
         let input = model.create_named_value("input", DataType::Float32, static_shape(shape));
         let constant = model.create_named_value("constant", DataType::Float32, static_shape(shape));
         let sum = model.create_named_value("sum", DataType::Float32, static_shape(shape));
@@ -18660,7 +18651,7 @@ fn strict_session() -> anyhow::Result<()> {
     }
 
     let mut matmul = Graph::new();
-    matmul.opset_imports.insert(String::new(), 18);
+    matmul.set_opset_import(String::new(), 18);
     let batch = Dim::Symbolic(matmul.intern_symbol("batch"));
     let width = Dim::Symbolic(matmul.intern_symbol("width"));
     let left = matmul.create_named_value(
@@ -18709,7 +18700,7 @@ fn strict_session() -> anyhow::Result<()> {
     let (batch, depth, width) = (3, 131, 5);
     for right_batch in [1, batch] {
         let mut matmul = Graph::new();
-        matmul.opset_imports.insert(String::new(), 18);
+        matmul.set_opset_import(String::new(), 18);
         let left_shape = [batch, 1, depth];
         let right_shape = [right_batch, width, depth];
         let y_shape = [batch, 1, width];
@@ -18761,7 +18752,7 @@ fn strict_session() -> anyhow::Result<()> {
         );
     }
     let mut multiple = graph(4, "Mul");
-    let intermediate = multiple.node(NodeId(0)).outputs[0].unwrap();
+    let intermediate = multiple.node(NodeId(0)).outputs()[0].unwrap();
     multiple.add_output(intermediate);
     // SAFETY: the diagnostic symbol remains backed by the live plugin.
     let before = unsafe { regions() };
@@ -18778,7 +18769,7 @@ fn strict_session() -> anyhow::Result<()> {
     println!("PASS: strict internal dependency with two ordered graph outputs");
 
     let mut projection = Graph::new();
-    projection.opset_imports.insert(String::new(), 14);
+    projection.set_opset_import(String::new(), 14);
     let x = projection.create_named_value("x", DataType::Float32, static_shape([1, 2]));
     let w = projection.create_named_value("w", DataType::Float32, static_shape([2, 2]));
     let product = projection.create_named_value("product", DataType::Float32, static_shape([1, 2]));
@@ -18842,7 +18833,7 @@ fn strict_session() -> anyhow::Result<()> {
     println!("PASS: projection initializer retained when another node reads it");
 
     let mut gather = Graph::new();
-    gather.opset_imports.insert(String::new(), 18);
+    gather.set_opset_import(String::new(), 18);
     let data = gather.create_named_value("data", DataType::Float32, static_shape([3, 2]));
     let indices = gather.create_named_value("indices", DataType::Int64, static_shape([1, 3]));
     let result = gather.create_named_value("result", DataType::Float32, static_shape([1, 3, 2]));
@@ -18896,7 +18887,7 @@ fn strict_session() -> anyhow::Result<()> {
     println!("PASS: strict Gather with signed indices and bounds checking");
 
     let mut broadcast = Graph::new();
-    broadcast.opset_imports.insert(String::new(), 18);
+    broadcast.set_opset_import(String::new(), 18);
     let numerator = broadcast.create_named_value("numerator", DataType::Float32, static_shape([3]));
     let denominator =
         broadcast.create_named_value("denominator", DataType::Float32, static_shape([2, 1]));
@@ -18929,7 +18920,7 @@ fn strict_session() -> anyhow::Result<()> {
         ("ArgMin", 0, 0, 0, vec![5], vec![1, 0, 1, 0, 0]),
     ] {
         let mut graph = Graph::new();
-        graph.opset_imports.insert(String::new(), 14);
+        graph.set_opset_import(String::new(), 14);
         let input = graph.create_named_value("x", DataType::Float32, static_shape([2, 5]));
         let result = graph.create_named_value("y", DataType::Int64, static_shape(shape.clone()));
         graph.add_input(input);
@@ -18952,7 +18943,7 @@ fn strict_session() -> anyhow::Result<()> {
 
     for (axis, largest) in [(-1, true), (0, false)] {
         let mut graph = Graph::new();
-        graph.opset_imports.insert(String::new(), 14);
+        graph.set_opset_import(String::new(), 14);
         let input = graph.create_named_value("x", DataType::Float32, static_shape([3, 5]));
         let k = graph.create_named_value("k", DataType::Int64, static_shape([1]));
         let mut size = static_shape([3, 5]);
@@ -19024,7 +19015,7 @@ fn strict_session() -> anyhow::Result<()> {
     }
 
     let mut prelu = Graph::new();
-    prelu.opset_imports.insert(String::new(), 14);
+    prelu.set_opset_import(String::new(), 14);
     let x = prelu.create_named_value("x", DataType::Float32, static_shape([2, 3]));
     let slope = prelu.create_named_value("slope", DataType::Float32, static_shape([3]));
     let y = prelu.create_named_value("y", DataType::Float32, static_shape([2, 3]));
@@ -19113,7 +19104,7 @@ fn strict_session() -> anyhow::Result<()> {
         ),
     ] {
         let mut layout = Graph::new();
-        layout.opset_imports.insert(String::new(), opset);
+        layout.set_opset_import(String::new(), opset);
         let source = layout.create_named_value("input", DataType::Float32, static_shape([2, 3]));
         let result = layout.create_named_value("result", DataType::Float32, static_shape(shape));
         layout.add_input(source);
@@ -19138,7 +19129,7 @@ fn strict_session() -> anyhow::Result<()> {
 
     for expose_power in [false, true] {
         let mut model = Graph::new();
-        model.opset_imports.insert(String::new(), 14);
+        model.set_opset_import(String::new(), 14);
         let source = model.create_named_value("base", DataType::Float32, static_shape([2, 2]));
         let exponent = model.create_named_value("exponent", DataType::Float32, static_shape([]));
         let ids = model.create_named_value("ids", DataType::Int64, static_shape([2]));
@@ -19204,7 +19195,7 @@ fn strict_session() -> anyhow::Result<()> {
 
     for len in [3, 4096, 4097] {
         let mut unsqueeze = Graph::new();
-        unsqueeze.opset_imports.insert(String::new(), 14);
+        unsqueeze.set_opset_import(String::new(), 14);
         let data = unsqueeze.create_named_value("data", DataType::Int64, static_shape([len]));
         let axes = unsqueeze.create_named_value("axes", DataType::Int64, static_shape([1]));
         let output =
@@ -19243,7 +19234,7 @@ fn strict_session() -> anyhow::Result<()> {
     println!("PASS: strict INT64 Unsqueeze preserves all bits");
 
     let mut unsqueeze_f32 = Graph::new();
-    unsqueeze_f32.opset_imports.insert(String::new(), 14);
+    unsqueeze_f32.set_opset_import(String::new(), 14);
     let data = unsqueeze_f32.create_named_value("data", DataType::Float32, static_shape([2, 2]));
     let axes = unsqueeze_f32.create_named_value("axes", DataType::Int64, static_shape([1]));
     let output =
@@ -19277,7 +19268,7 @@ fn strict_session() -> anyhow::Result<()> {
 
     for empty_past in [false, true] {
         let mut concat = Graph::new();
-        concat.opset_imports.insert(String::new(), 14);
+        concat.set_opset_import(String::new(), 14);
         let past_tokens = usize::from(!empty_past);
         let past = concat.create_named_value(
             "past",
@@ -19320,7 +19311,7 @@ fn strict_session() -> anyhow::Result<()> {
     println!("PASS: strict FP32 KV Concat for empty and populated past");
 
     let mut concat = Graph::new();
-    concat.opset_imports.insert(String::new(), 14);
+    concat.set_opset_import(String::new(), 14);
     let mut ports = Vec::new();
     let parts = [
         ("left", Tensor::from_f32(&[1, 2], &[1., 2.])?),
@@ -19349,7 +19340,7 @@ fn strict_session() -> anyhow::Result<()> {
     println!("PASS: strict variadic FP32 Concat with an empty middle input");
 
     let mut index_concat = Graph::new();
-    index_concat.opset_imports.insert(String::new(), 14);
+    index_concat.set_opset_import(String::new(), 14);
     let width = onnx_runtime_ir::Dim::Symbolic(onnx_runtime_ir::SymbolId(0));
     let result_width = onnx_runtime_ir::Dim::Symbolic(onnx_runtime_ir::SymbolId(1));
     let left = index_concat.create_named_value(
@@ -19378,7 +19369,7 @@ fn strict_session() -> anyhow::Result<()> {
     anyhow::ensure!(
         session
             .graph()
-            .nodes
+            .nodes()
             .values()
             .all(|node| node.op_type == "NativePluginFused"),
         "dynamic INT64 Concat was not placed in Drift"
@@ -19404,7 +19395,7 @@ fn strict_session() -> anyhow::Result<()> {
     println!("PASS: Drift INT64 Concat with dynamic odd and empty channel dimensions");
 
     let mut reshape = Graph::new();
-    reshape.opset_imports.insert(String::new(), 14);
+    reshape.set_opset_import(String::new(), 14);
     let rows = onnx_runtime_ir::Dim::Symbolic(onnx_runtime_ir::SymbolId(0));
     let data = reshape.create_named_value(
         "data",
@@ -19454,7 +19445,7 @@ fn strict_session() -> anyhow::Result<()> {
     // The runtime shape operand keeps Reshape out of a static shader region,
     // so the routed executor can transfer the first Neg's intermediate.
     let mut view_chain = Graph::new();
-    view_chain.opset_imports.insert(String::new(), 14);
+    view_chain.set_opset_import(String::new(), 14);
     let x = view_chain.create_named_value("x", DataType::Float32, static_shape([2, 3]));
     let target = view_chain.create_named_value("target", DataType::Int64, static_shape([2]));
     let first = view_chain.create_value(DataType::Float32, static_shape([2, 3]));
@@ -19472,10 +19463,10 @@ fn strict_session() -> anyhow::Result<()> {
     }
     let mut session = build(view_chain)?;
     anyhow::ensure!(
-        session.graph().nodes.len() == 1
+        session.graph().nodes().len() == 1
             && session
                 .graph()
-                .nodes
+                .nodes()
                 .values()
                 .all(|node| node.op_type == "NativePluginFused"),
         "routed layout regression requires one partition containing all three operators"
@@ -19490,7 +19481,7 @@ fn strict_session() -> anyhow::Result<()> {
     println!("PASS: routed Neg → Reshape → Neg preserves data in one Drift partition");
 
     let mut dynamic_add = Graph::new();
-    dynamic_add.opset_imports.insert(String::new(), 14);
+    dynamic_add.set_opset_import(String::new(), 14);
     let shape = vec![
         onnx_runtime_ir::Dim::Symbolic(onnx_runtime_ir::SymbolId(0)),
         onnx_runtime_ir::Dim::Static(3),
@@ -19511,7 +19502,7 @@ fn strict_session() -> anyhow::Result<()> {
     anyhow::ensure!(
         session
             .graph()
-            .nodes
+            .nodes()
             .values()
             .all(|node| node.op_type == "NativePluginFused"),
         "dynamic Add must execute in Drift"
@@ -19528,7 +19519,7 @@ fn strict_session() -> anyhow::Result<()> {
     println!("PASS: Drift FP32 Add rebinds dynamic broadcast shapes including empty batches");
 
     let mut softmax_graph = Graph::new();
-    softmax_graph.opset_imports.insert(String::new(), 18);
+    softmax_graph.set_opset_import(String::new(), 18);
     let shape = vec![
         onnx_runtime_ir::Dim::Symbolic(onnx_runtime_ir::SymbolId(0)),
         onnx_runtime_ir::Dim::Static(3),
@@ -19542,7 +19533,7 @@ fn strict_session() -> anyhow::Result<()> {
     anyhow::ensure!(
         session
             .graph()
-            .nodes
+            .nodes()
             .values()
             .all(|node| node.op_type == "NativePluginFused"),
         "dynamic Softmax must execute in Drift"
@@ -19579,7 +19570,7 @@ fn strict_session() -> anyhow::Result<()> {
         ("Max", i64::max),
     ] {
         let mut graph = Graph::new();
-        graph.opset_imports.insert(String::new(), 18);
+        graph.set_opset_import(String::new(), 18);
         let shape = vec![
             onnx_runtime_ir::Dim::Symbolic(onnx_runtime_ir::SymbolId(0)),
             onnx_runtime_ir::Dim::Static(3),
@@ -19600,7 +19591,7 @@ fn strict_session() -> anyhow::Result<()> {
         anyhow::ensure!(
             session
                 .graph()
-                .nodes
+                .nodes()
                 .values()
                 .all(|node| node.op_type == "NativePluginFused"),
             "dynamic INT64 {op} was not placed in Drift"
@@ -19626,7 +19617,7 @@ fn strict_session() -> anyhow::Result<()> {
     }
 
     let mut cast = Graph::new();
-    cast.opset_imports.insert(String::new(), 14);
+    cast.set_opset_import(String::new(), 14);
     let mut values = vec![0, 1, -1, i64::MIN, i64::MAX, 16_777_217, 16_777_219];
     for shift in 1..=39 {
         let halfway = (8_388_608_i64 << shift) + (1 << (shift - 1));
@@ -19652,7 +19643,7 @@ fn strict_session() -> anyhow::Result<()> {
         "strict INT64 Cast disagrees with round-to-nearest-even reference"
     );
     let mut cast_view = Graph::new();
-    cast_view.opset_imports.insert(String::new(), 14);
+    cast_view.set_opset_import(String::new(), 14);
     let data = cast_view.create_named_value("data", DataType::Int64, static_shape([3]));
     let axes = cast_view.create_named_value("axes", DataType::Int64, static_shape([1]));
     let view = cast_view.create_named_value("view", DataType::Int64, static_shape([3, 1]));
@@ -19685,7 +19676,7 @@ fn strict_session() -> anyhow::Result<()> {
     println!("PASS: strict INT64 to FP32 Cast, including ties and extrema");
 
     let mut rotary = Graph::new();
-    rotary.opset_imports.insert(String::new(), 14);
+    rotary.set_opset_import(String::new(), 14);
     let positions = rotary.create_named_value("positions", DataType::Int64, static_shape([2, 3]));
     let axes = rotary.create_named_value("axes", DataType::Int64, static_shape([1]));
     let expanded = rotary.create_named_value("expanded", DataType::Int64, static_shape([2, 1, 3]));
@@ -19774,7 +19765,7 @@ fn strict_session() -> anyhow::Result<()> {
     println!("PASS: strict typed INT64 CastView MatMul region and exposed CastView control");
 
     let mut mask = Graph::new();
-    mask.opset_imports.insert(String::new(), 14);
+    mask.set_opset_import(String::new(), 14);
     let ids = mask.create_named_value("ids", DataType::Int64, static_shape([2, 3]));
     let axes = mask.create_named_value("axes", DataType::Int64, static_shape([2]));
     let expand = mask.create_named_value("expand", DataType::Int64, static_shape([2, 1, 1, 3]));
@@ -19877,7 +19868,7 @@ fn strict_session() -> anyhow::Result<()> {
         ),
     ] {
         let mut expand = Graph::new();
-        expand.opset_imports.insert(String::new(), 14);
+        expand.set_opset_import(String::new(), 14);
         let data = expand.create_named_value(
             "data",
             DataType::Float32,
@@ -19913,7 +19904,7 @@ fn strict_session() -> anyhow::Result<()> {
     println!("PASS: strict FP32 Expand with multidirectional and rank-five broadcasting");
 
     let mut selection = Graph::new();
-    selection.opset_imports.insert(String::new(), 14);
+    selection.set_opset_import(String::new(), 14);
     let left = selection.create_named_value("left", DataType::Float32, static_shape([2, 2]));
     let right = selection.create_named_value("right", DataType::Float32, static_shape([2]));
     let x = selection.create_named_value("x", DataType::Float32, static_shape([]));
@@ -19964,7 +19955,7 @@ fn strict_session() -> anyhow::Result<()> {
     println!("PASS: strict broadcast FP32 Equal/Where with fused and shared predicates");
 
     let mut index_select = Graph::new();
-    index_select.opset_imports.insert(String::new(), 18);
+    index_select.set_opset_import(String::new(), 18);
     let rows = onnx_runtime_ir::Dim::Symbolic(onnx_runtime_ir::SymbolId(0));
     let shape = vec![rows, onnx_runtime_ir::Dim::Static(3)];
     let x = index_select.create_named_value("x", DataType::Int64, shape.clone());
@@ -19988,10 +19979,10 @@ fn strict_session() -> anyhow::Result<()> {
     ));
     let mut session = build(index_select)?;
     anyhow::ensure!(
-        session.graph().nodes.len() == 1
+        session.graph().nodes().len() == 1
             && session
                 .graph()
-                .nodes
+                .nodes()
                 .values()
                 .all(|node| node.op_type == "NativePluginFused"),
         "dynamic INT64 Less and Where must share the Drift partition"
@@ -20027,7 +20018,7 @@ fn strict_session() -> anyhow::Result<()> {
     check_grouped_matmul(build)?;
     check_unary_math(build, || unsafe { region_count() })?;
     let mut squeeze = Graph::new();
-    squeeze.opset_imports.insert(String::new(), 13);
+    squeeze.set_opset_import(String::new(), 13);
     let input = squeeze.create_named_value("data", DataType::Float32, static_shape([1, 2, 1, 5]));
     let axes = squeeze.create_named_value("axes", DataType::Int64, static_shape([2]));
     let output = squeeze.create_named_value("output", DataType::Float32, static_shape([2, 5]));
@@ -20056,7 +20047,7 @@ fn strict_session() -> anyhow::Result<()> {
         ("Identity", vec![1, 2, 1, 5], None),
     ] {
         let mut view = Graph::new();
-        view.opset_imports.insert(String::new(), 18);
+        view.set_opset_import(String::new(), 18);
         let input = view.create_named_value("data", DataType::Float32, static_shape([1, 2, 1, 5]));
         let output =
             view.create_named_value("output", DataType::Float32, static_shape(output_shape));
@@ -20156,7 +20147,7 @@ fn strict_session() -> anyhow::Result<()> {
     check_attr_activations(build)?;
     check_shrink_and_bias_gelu(build)?;
     let mut tile = Graph::new();
-    tile.opset_imports.insert(String::new(), 18);
+    tile.set_opset_import(String::new(), 18);
     let source = tile.create_named_value("x", DataType::Float32, static_shape([2, 2]));
     let repeat = tile.create_named_value("repeat", DataType::Int64, static_shape([2]));
     let output = tile.create_named_value("y", DataType::Float32, static_shape([64, 192]));
@@ -20235,7 +20226,7 @@ fn strict_session() -> anyhow::Result<()> {
     check_gather_elements(build)?;
     check_window_pool(build)?;
     let mut gather_nd = Graph::new();
-    gather_nd.opset_imports.insert(String::new(), 18);
+    gather_nd.set_opset_import(String::new(), 18);
     let x = gather_nd.create_named_value("data", DataType::Float32, static_shape([2, 2, 3, 2]));
     let count = Dim::Symbolic(gather_nd.intern_symbol("index_count"));
     let ids = gather_nd.create_named_value(
@@ -20272,7 +20263,7 @@ fn strict_session() -> anyhow::Result<()> {
     );
     println!("PASS: strict FP32 GatherND with batch dimensions and negative tuple indices");
     let mut gather_int = Graph::new();
-    gather_int.opset_imports.insert(String::new(), 29);
+    gather_int.set_opset_import(String::new(), 29);
     let x = gather_int.create_named_value("data", DataType::Int64, static_shape([2, 2]));
     let ids = gather_int.create_named_value("indices", DataType::Int32, static_shape([5, 1]));
     let y = gather_int.create_named_value("output", DataType::Int64, static_shape([5, 2]));
@@ -20315,7 +20306,7 @@ fn strict_session() -> anyhow::Result<()> {
     check_trilu(build)?;
 
     let mut slice = Graph::new();
-    slice.opset_imports.insert(String::new(), 14);
+    slice.set_opset_import(String::new(), 14);
     let rows = onnx_runtime_ir::Dim::Symbolic(onnx_runtime_ir::SymbolId(0));
     let data = slice.create_named_value(
         "data",
@@ -20374,7 +20365,7 @@ fn strict_session() -> anyhow::Result<()> {
 
     {
         let mut index_slice = Graph::new();
-        index_slice.opset_imports.insert(String::new(), 14);
+        index_slice.set_opset_import(String::new(), 14);
         let rows = onnx_runtime_ir::Dim::Symbolic(onnx_runtime_ir::SymbolId(0));
         let data = index_slice.create_named_value(
             "data",
@@ -20407,7 +20398,7 @@ fn strict_session() -> anyhow::Result<()> {
         anyhow::ensure!(
             session
                 .graph()
-                .nodes
+                .nodes()
                 .values()
                 .all(|node| node.op_type == "NativePluginFused"),
             "dynamic INT64 Slice was not placed in Drift"
@@ -20456,7 +20447,7 @@ fn strict_session() -> anyhow::Result<()> {
     }
 
     let mut fill = Graph::new();
-    fill.opset_imports.insert(String::new(), 14);
+    fill.set_opset_import(String::new(), 14);
     let shape = fill.create_named_value("shape", DataType::Int64, static_shape([2]));
     let output = fill.create_named_value("output", DataType::Float32, static_shape([2, 3]));
     fill.add_input(shape);
@@ -20485,7 +20476,7 @@ fn strict_session() -> anyhow::Result<()> {
     println!("PASS: strict FP32 ConstantOfShape fills a runtime shape");
 
     let mut integer_fill = Graph::new();
-    integer_fill.opset_imports.insert(String::new(), 18);
+    integer_fill.set_opset_import(String::new(), 18);
     let shape = integer_fill.create_named_value("shape", DataType::Int64, static_shape([2]));
     let width = onnx_runtime_ir::Dim::Symbolic(integer_fill.intern_symbol("width"));
     let output = integer_fill.create_named_value(
@@ -20515,7 +20506,7 @@ fn strict_session() -> anyhow::Result<()> {
     anyhow::ensure!(
         session
             .graph()
-            .nodes
+            .nodes()
             .values()
             .all(|node| node.op_type == "NativePluginFused"),
         "INT64 ConstantOfShape must execute in Drift"
@@ -20537,7 +20528,7 @@ fn strict_session() -> anyhow::Result<()> {
     );
 
     let mut index_expand = Graph::new();
-    index_expand.opset_imports.insert(String::new(), 18);
+    index_expand.set_opset_import(String::new(), 18);
     let rows = onnx_runtime_ir::Dim::Symbolic(index_expand.intern_symbol("rows"));
     let x = index_expand.create_named_value(
         "x",
@@ -20563,7 +20554,7 @@ fn strict_session() -> anyhow::Result<()> {
     anyhow::ensure!(
         session
             .graph()
-            .nodes
+            .nodes()
             .values()
             .all(|node| node.op_type == "NativePluginFused"),
         "INT64 Expand must execute in Drift"
@@ -20596,7 +20587,7 @@ fn strict_session() -> anyhow::Result<()> {
     let mut unsupported = graph(5, "Mod");
     unsupported
         .node_mut(NodeId(1))
-        .attributes
+        .attributes_mut()
         .insert("fmod".into(), Attribute::Int(0));
     match build(unsupported) {
         Ok(_) => {
@@ -20632,7 +20623,7 @@ fn strict_whole_partition() -> anyhow::Result<()> {
     )?;
     let provider = Arc::new(provider);
     let mut dynamic = graph(4, "Mul");
-    for value in dynamic.values.values_mut() {
+    for mut value in dynamic.values_mut() {
         value.set_dim(0, Dim::Symbolic(onnx_runtime_ir::SymbolId(0)));
     }
     let shape = dynamic.create_value(DataType::Int64, static_shape([2]));
@@ -20658,15 +20649,15 @@ fn strict_whole_partition() -> anyhow::Result<()> {
         .execution_provider(provider.clone())
         .build()?;
     assert_eq!(
-        session.graph().nodes.len(),
+        session.graph().nodes().len(),
         1,
         "whole graph must have exactly one partition"
     );
-    let node = session.graph().nodes.values().next().unwrap();
+    let node = session.graph().nodes().values().next().unwrap();
     assert_eq!(
         onnx_runtime_session::plugin_interop::plugin_shape_graph(node)
             .unwrap()
-            .nodes
+            .nodes()
             .len(),
         4
     );
@@ -20684,7 +20675,7 @@ fn strict_whole_partition() -> anyhow::Result<()> {
     // a partial four-value slice, and exporting the transpose keeps it live.
     for export_transpose in [false, true] {
         let mut model = Graph::new();
-        model.opset_imports.insert(String::new(), 18);
+        model.set_opset_import(String::new(), 18);
         let left = model.create_named_value("left", DataType::Float32, static_shape([1, 5]));
         let right = model.create_named_value("right", DataType::Float32, static_shape([3, 5]));
         let view = model.create_value(DataType::Float32, static_shape([5, 3]));
@@ -20711,7 +20702,7 @@ fn strict_whole_partition() -> anyhow::Result<()> {
             .model_graph(model, Arc::new(Default::default()))
             .execution_provider(provider.clone())
             .build()?;
-        assert_eq!(session.graph().nodes.len(), 1);
+        assert_eq!(session.graph().nodes().len(), 1);
         let a = Tensor::from_f32(&[1, 5], &[1., 2., 3., 4., 5.])?;
         let b = Tensor::from_f32(
             &[3, 5],
@@ -20729,7 +20720,7 @@ fn strict_whole_partition() -> anyhow::Result<()> {
     // Exercise the short-row packed Q8_0 projection and the adjacent
     // column-parallel path with a tail K block and a partial output vector.
     let mut packed = Graph::new();
-    packed.opset_imports.insert(String::new(), 29);
+    packed.set_opset_import(String::new(), 29);
     let (depth, columns) = (1056, 6);
     let rows = packed.intern_symbol("packed_rows");
     let x = packed.create_named_value(
@@ -20782,7 +20773,7 @@ fn strict_whole_partition() -> anyhow::Result<()> {
         .model_graph(packed, Arc::new(Default::default()))
         .execution_provider(provider.clone())
         .build()?;
-    assert_eq!(packed_session.graph().nodes.len(), 1);
+    assert_eq!(packed_session.graph().nodes().len(), 1);
     let mut bytes = Vec::new();
     for column in 0..columns {
         for _ in 0..depth / 32 {
@@ -20809,7 +20800,7 @@ fn strict_whole_partition() -> anyhow::Result<()> {
         );
     }
     let mut model = Graph::new();
-    model.opset_imports.insert(String::new(), 18);
+    model.set_opset_import(String::new(), 18);
     let x = model.create_named_value("x", DataType::Float32, static_shape([1, 5]));
     let weights = model.create_named_value("w", DataType::Float32, static_shape([4, 5]));
     let gate_weights = model.create_named_value("g", DataType::Float32, static_shape([1, 5]));
@@ -20841,7 +20832,7 @@ fn strict_whole_partition() -> anyhow::Result<()> {
         .model_graph(model, Arc::new(Default::default()))
         .execution_provider(provider)
         .build()?;
-    assert_eq!(session.graph().nodes.len(), 1);
+    assert_eq!(session.graph().nodes().len(), 1);
     let outputs = session.run(&[
         ("x", &Tensor::from_f32(&[1, 5], &[1., 2., 3., 4., 5.])?),
         (

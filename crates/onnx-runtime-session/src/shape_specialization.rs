@@ -72,7 +72,7 @@ pub(super) fn apply(graph: &mut Graph, overrides: &[(String, usize, usize)]) -> 
         }
     }
 
-    for value in graph.values.values_mut() {
+    for mut value in graph.values_mut() {
         value.map_shape_dims(|dim| match dim {
             Dim::Symbolic(symbol) => bindings
                 .get(&symbol)

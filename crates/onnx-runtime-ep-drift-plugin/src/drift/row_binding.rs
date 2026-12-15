@@ -192,7 +192,7 @@ impl RowBinding {
         compact.set_inputs(ids);
         let live: std::collections::HashSet<_> = nodes.into_iter().collect();
         let discard: Vec<_> = compact
-            .nodes
+            .nodes()
             .keys()
             .filter(|id| !live.contains(id))
             .collect();

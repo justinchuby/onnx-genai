@@ -817,7 +817,7 @@ mod tests {
 
     fn kernel(attrs: &[(&str, Attribute)]) -> Result<Box<dyn Kernel>> {
         let mut node = Node::new(NodeId(0), "Attention", vec![], vec![]);
-        node.domain = "com.microsoft".to_string();
+        node.set_domain("com.microsoft");
         for (name, value) in attrs {
             node.attributes.insert((*name).to_string(), value.clone());
         }

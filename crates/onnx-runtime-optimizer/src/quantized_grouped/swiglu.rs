@@ -32,15 +32,15 @@ fn projection(graph: &Graph, value: ValueId) -> Option<(Node, Vec<NodeId>, [Valu
         return None;
     }
     let (mut source, packed) =
-        if node.domain == RUNTIME_DOMAIN && node.op_type == PACKED_OP && node.version == Some(1) {
+        if node.domain() == RUNTIME_DOMAIN && node.op_type == PACKED_OP && node.version == Some(1) {
             (Vec::new(), node.clone())
         } else {
             recognize_packed(graph, node).ok()?
         };
-    let [Some(x), Some(w), Some(routes)] = packed.inputs.as_slice() else {
+    let [Some(x), Some(w), Some(routes)] = packed.inputs() else {
         return None;
     };
-    if packed.outputs.as_slice() != [Some(value)]
+    if packed.outputs() != [Some(value)]
         // The fused SwiGLU kernels compute float32 activations only; keep a
         // declared integer projection standalone where it is honored.
         || onnx_runtime_ir::packed_arithmetic::ActivationArithmetic::from_node(&packed)
@@ -48,7 +48,7 @@ fn projection(graph: &Graph, value: ValueId) -> Option<(Node, Vec<NodeId>, [Valu
     {
         return None;
     }
-    source.push(node.id);
+    source.push(node.id());
     let inputs = [*x, *w, *routes];
     Some((packed, source, inputs))
 }
@@ -60,7 +60,7 @@ fn recognize(
     other: ValueId,
 ) -> Option<ClosedReplacement> {
     let swish = producer(graph, activated)?;
-    let [Some(gate_value)] = swish.inputs.as_slice() else {
+    let [Some(gate_value)] = swish.inputs() else {
         return None;
     };
     if !swish.is_default_domain()
@@ -69,7 +69,7 @@ fn recognize(
             .effective_opset(swish)
             .is_none_or(|version| version < 24)
         || !swish.overload.is_empty()
-        || swish.outputs.as_slice() != [Some(activated)]
+        || swish.outputs() != [Some(activated)]
         || !(swish.attributes.is_empty()
             || swish.attributes.len() == 1
                 && matches!(swish.attr("alpha"), Some(Attribute::Float(alpha)) if *alpha == 1.0))
@@ -80,7 +80,7 @@ fn recognize(
     let (up, up_source, [up_activation, up_bank, up_routes]) = projection(graph, other)?;
     if onnx_runtime_ir::quantized_grouped::skips_negative_one(&gate)
         != onnx_runtime_ir::quantized_grouped::skips_negative_one(&up)
-        || gate.id == up.id
+        || gate.id() == up.id()
         || activation != up_activation
         || routes != up_routes
         || gate.attr("shape").and_then(Attribute::as_ints)?
@@ -89,20 +89,20 @@ fn recognize(
         return None;
     }
     let mut fused = root.clone();
-    fused.domain = RUNTIME_DOMAIN.into();
+    fused.set_domain(RUNTIME_DOMAIN);
     fused.op_type = PACKED_SWIGLU_OP.into();
     fused.version = Some(1);
-    fused.inputs = vec![
+    fused.set_inputs(vec![
         Some(activation),
         Some(gate_bank),
         Some(routes),
         Some(up_bank),
-    ];
+    ]);
     fused.attributes = gate.attributes.clone();
     fused
         .attributes
         .insert("up_format".into(), up.attr("format")?.clone());
-    let mut source_nodes = vec![root.id, swish.id];
+    let mut source_nodes = vec![root.id(), swish.id()];
     source_nodes.extend(gate_source);
     source_nodes.extend(up_source);
     source_nodes.sort_unstable();
@@ -115,7 +115,7 @@ fn recognize(
 
 fn flatten(graph: &Graph, value: ValueId, width: i64) -> Option<(&Node, ValueId)> {
     let reshape = producer(graph, value)?;
-    let [Some(data), Some(shape)] = reshape.inputs.as_slice() else {
+    let [Some(data), Some(shape)] = reshape.inputs() else {
         return None;
     };
     (reshape.is_default_domain()
@@ -129,14 +129,14 @@ fn flatten(graph: &Graph, value: ValueId, width: i64) -> Option<(&Node, ValueId)
 }
 
 fn gate_up(graph: &Graph, root: &Node) -> Option<ClosedReplacement> {
-    if root.domain == RUNTIME_DOMAIN && root.op_type == PACKED_SWIGLU_OP && root.version == Some(1)
+    if root.domain() == RUNTIME_DOMAIN && root.op_type == PACKED_SWIGLU_OP && root.version == Some(1)
     {
         return Some(ClosedReplacement {
-            source_nodes: vec![root.id],
+            source_nodes: vec![root.id()],
             replacement: root.clone(),
         });
     }
-    let [Some(left), Some(right)] = root.inputs.as_slice() else {
+    let [Some(left), Some(right)] = root.inputs() else {
         return None;
     };
     if !root.is_default_domain()
@@ -164,12 +164,13 @@ fn expert_mlp(graph: &Graph, output: ValueId) -> Option<ClosedReplacement> {
         != onnx_runtime_ir::quantized_grouped::skips_negative_one(&gate.replacement)
         || groups != gate_groups
         || width != gate_width
-        || gate.replacement.inputs.get(2).copied().flatten() != Some(routes)
+        || gate.replacement.inputs().get(2).copied().flatten() != Some(routes)
     {
         return None;
     }
     let mut fused = down.clone();
     fused.op_type = PACKED_EXPERT_MLP_OP.into();
+    fused.set_inputs(gate.replacement.inputs().to_vec());
     fused.attributes = gate.replacement.attributes;
     fused
         .attributes
@@ -177,11 +178,10 @@ fn expert_mlp(graph: &Graph, output: ValueId) -> Option<ClosedReplacement> {
     fused
         .attributes
         .insert("down_shape".into(), down.attr("shape")?.clone());
-    fused.inputs = gate.replacement.inputs;
-    fused.inputs.push(Some(down_bank));
+    fused.push_input(Some(down_bank));
     let mut source_nodes = gate.source_nodes;
     source_nodes.extend(down_nodes);
-    source_nodes.extend([reshape_activation.id, reshape_routes.id]);
+    source_nodes.extend([reshape_activation.id(), reshape_routes.id()]);
     source_nodes.sort_unstable();
     source_nodes.dedup();
     Some(ClosedReplacement {
@@ -197,7 +197,7 @@ fn standard<'a>(graph: &'a Graph, value: ValueId, op: &str) -> Option<&'a Node> 
 
 fn expert_mixture(graph: &Graph, output: ValueId) -> Option<ClosedReplacement> {
     let reduce = standard(graph, output, "ReduceSum")?;
-    let [Some(product), Some(axes)] = reduce.inputs.as_slice() else {
+    let [Some(product), Some(axes)] = reduce.inputs() else {
         return None;
     };
     if reduce.attributes.len() != 1
@@ -207,7 +207,7 @@ fn expert_mixture(graph: &Graph, output: ValueId) -> Option<ClosedReplacement> {
         return None;
     }
     let mul = standard(graph, *product, "Mul")?;
-    let [Some(a), Some(b)] = mul.inputs.as_slice() else {
+    let [Some(a), Some(b)] = mul.inputs() else {
         return None;
     };
     if !mul.attributes.is_empty() {
@@ -215,7 +215,7 @@ fn expert_mixture(graph: &Graph, output: ValueId) -> Option<ClosedReplacement> {
     }
     let match_inputs = |projected, mixture| {
         let reshape = standard(graph, projected, "Reshape")?;
-        let [Some(down), Some(shape)] = reshape.inputs.as_slice() else {
+        let [Some(down), Some(shape)] = reshape.inputs() else {
             return None;
         };
         let [minus_one, selections, width] = super::literal(graph, &PassContext::new(), *shape)?
@@ -225,7 +225,7 @@ fn expert_mixture(graph: &Graph, output: ValueId) -> Option<ClosedReplacement> {
             return None;
         }
         let weights = standard(graph, mixture, "Reshape")?;
-        let [Some(coefficients), Some(shape)] = weights.inputs.as_slice() else {
+        let [Some(coefficients), Some(shape)] = weights.inputs() else {
             return None;
         };
         if !weights.attributes.is_empty()
@@ -237,7 +237,7 @@ fn expert_mixture(graph: &Graph, output: ValueId) -> Option<ClosedReplacement> {
         let [_, output_width, _] = mlp.replacement.attr("down_shape")?.as_ints()? else {
             return None;
         };
-        let routes = mlp.replacement.inputs[2]?;
+        let routes = mlp.replacement.inputs()[2]?;
         let route_info = graph.value(routes);
         let coefficient_info = graph.value(*coefficients);
         if *output_width != width
@@ -248,10 +248,10 @@ fn expert_mixture(graph: &Graph, output: ValueId) -> Option<ClosedReplacement> {
             return None;
         }
         mlp.source_nodes
-            .extend([reduce.id, mul.id, reshape.id, weights.id]);
-        mlp.replacement.id = reduce.id;
-        mlp.replacement.outputs = vec![Some(output)];
-        mlp.replacement.inputs.push(Some(*coefficients));
+            .extend([reduce.id(), mul.id(), reshape.id(), weights.id()]);
+        mlp.replacement.set_id(reduce.id());
+        mlp.replacement.set_outputs(vec![Some(output)]);
+        mlp.replacement.push_input(Some(*coefficients));
         mlp.replacement
             .attributes
             .insert("mixture_selections".into(), Attribute::Int(selections));
@@ -274,8 +274,8 @@ impl OptimizationPass for PackedGroupedSwiGluFusion {
             expert_mlp,
             |graph, output| gate_up(graph, producer(graph, output)?),
         ] {
-            for root in graph.nodes.values() {
-                let [Some(output)] = root.outputs.as_slice() else {
+            for root in graph.nodes().values() {
+                let [Some(output)] = root.outputs() else {
                     continue;
                 };
                 let Some(proposal) = recognize(graph, *output) else {
@@ -302,14 +302,12 @@ impl OptimizationPass for PackedGroupedSwiGluFusion {
             replacement,
         } in self.closed_replacements(graph)?
         {
-            let root = replacement.id;
+            let root = replacement.id();
             let dead: Vec<_> = source_nodes.into_iter().filter(|&id| id != root).collect();
             graph.replace_node(root, replacement);
             graph.remove_nodes(&dead);
             graph
-                .opset_imports
-                .entry(RUNTIME_DOMAIN.into())
-                .or_insert(1);
+                .ensure_opset_import(RUNTIME_DOMAIN, 1);
         }
         Ok(())
     }
@@ -322,8 +320,8 @@ mod tests {
     fn gated(arithmetic: Option<(&str, i64)>) -> Graph {
         let shape = |dims: &[usize]| dims.iter().copied().map(Dim::Static).collect();
         let mut graph = Graph::new();
-        graph.opset_imports.insert(String::new(), 24);
-        graph.opset_imports.insert(RUNTIME_DOMAIN.into(), 1);
+        graph.set_opset_import(String::new(), 24);
+        graph.set_opset_import(RUNTIME_DOMAIN, 1);
         let x = graph.create_named_value("x", DataType::Float32, shape(&[3, 32]));
         let routes = graph.create_named_value("routes", DataType::Int64, shape(&[3, 2]));
         let gate_bank = graph.create_named_value("gate_bank", DataType::Uint8, shape(&[272]));
@@ -344,7 +342,7 @@ mod tests {
                 vec![Some(x), Some(bank), Some(routes)],
                 vec![projected],
             );
-            node.domain = RUNTIME_DOMAIN.into();
+            node.set_domain(RUNTIME_DOMAIN);
             node.version = Some(1);
             node.attributes
                 .insert("format".into(), Attribute::String(b"gguf:q8_0".to_vec()));
@@ -390,12 +388,12 @@ mod tests {
                 .run(&mut graph, &PassContext::new())
                 .unwrap();
             let swiglu = graph
-                .nodes
+                .nodes()
                 .values()
                 .filter(|node| node.op_type == PACKED_SWIGLU_OP)
                 .count();
             let standalone = graph
-                .nodes
+                .nodes()
                 .values()
                 .filter(|node| node.op_type == PACKED_OP)
                 .count();

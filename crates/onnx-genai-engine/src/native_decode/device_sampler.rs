@@ -190,7 +190,7 @@ impl DeviceLogitsSampler {
         logits_shape: &[usize],
     ) -> anyhow::Result<InferenceSession> {
         let mut graph = Graph::new();
-        graph.opset_imports.insert(RUNTIME_DOMAIN.into(), 1);
+        graph.set_opset_import(RUNTIME_DOMAIN, 1);
         let ir_shape = Shape::from(
             logits_shape
                 .iter()
@@ -198,14 +198,14 @@ impl DeviceLogitsSampler {
                 .collect::<Vec<_>>(),
         );
         let l_id = graph.create_value(DataType::Float32, ir_shape);
-        graph.value_mut(l_id).name = Some("logits".into());
+        graph.value_mut(l_id).set_name(Some("logits".into()));
         let p_id = graph.create_value(
             DataType::Float32,
             onnx_runtime_ir::static_shape([PARAMS_LEN]),
         );
-        graph.value_mut(p_id).name = Some("params".into());
+        graph.value_mut(p_id).set_name(Some("params".into()));
         let r_id = graph.create_value(DataType::Int32, onnx_runtime_ir::static_shape([RESULT_LEN]));
-        graph.value_mut(r_id).name = Some("result".into());
+        graph.value_mut(r_id).set_name(Some("result".into()));
         graph.add_input(l_id);
         graph.add_input(p_id);
         graph.add_output(r_id);
@@ -215,7 +215,7 @@ impl DeviceLogitsSampler {
             vec![Some(l_id), Some(p_id)],
             vec![r_id],
         );
-        node.domain = RUNTIME_DOMAIN.into();
+        node.set_domain(RUNTIME_DOMAIN);
         node.version = Some(1);
         graph.insert_node(node);
 

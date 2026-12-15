@@ -99,7 +99,7 @@ mod tests {
                 .count(),
             1
         );
-        assert!(built.nodes.iter().any(|(_, n)| n.op_type == "Where"));
+        assert!(built.nodes().iter().any(|(_, n)| n.op_type == "Where"));
         Ok(())
     }
 }

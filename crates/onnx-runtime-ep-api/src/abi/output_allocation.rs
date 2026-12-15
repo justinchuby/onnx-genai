@@ -95,8 +95,7 @@ mod tests {
             vec![rows, scalar],
         ));
         graph
-            .subgraphs
-            .insert((NodeId(0), "then_branch".into()), Graph::new());
+            .set_subgraph(NodeId(0), "then_branch", Graph::new());
         assert_eq!(
             kernel_sized_dtypes(&graph, &claim).unwrap(),
             None,
@@ -159,12 +158,12 @@ mod tests {
     fn dynamic_claim_rejects_non_tensor_output_without_undefined_fallback() {
         let mut graph = Graph::new();
         let output = graph.create_named_value("sequence", DataType::Float32, vec![]);
-        graph.value_mut(output).declared_type = Some(onnx_runtime_ir::TypeProto {
+        graph.value_mut(output).set_declared_type(Some(onnx_runtime_ir::TypeProto {
             value: Some(onnx_runtime_ir::onnx::type_proto::Value::SequenceType(
                 Default::default(),
             )),
             ..Default::default()
-        });
+        }));
         let claim = SubgraphClaim {
             ep_id: EpId(0),
             node_ids: vec![NodeId(0)],

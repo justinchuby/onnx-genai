@@ -637,7 +637,7 @@ pub(crate) fn unsupported_reason(
     capabilities: CudaDeviceCapabilities,
 ) -> Option<String> {
     let reject = || -> std::result::Result<(), String> {
-        if node.inputs.len() != 1 || !(1..=4).contains(&node.outputs.len()) {
+        if node.inputs().len() != 1 || !(1..=4).contains(&node.outputs().len()) {
             return Err("requires one input and 1..=4 positional outputs".into());
         }
         if node.attr("axis").is_some() {

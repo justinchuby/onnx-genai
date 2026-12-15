@@ -139,7 +139,7 @@ fn recursive_declared_types_unknown_rank_and_dimensions_roundtrip() {
             .unwrap();
         assert_eq!(encoded.input[0].r#type, ty);
         assert_eq!(encoded.output[0].r#type, ty);
-        let root = graph.nodes.keys().next().unwrap();
+        let root = graph.nodes().keys().next().unwrap();
         let session = MatchSession::new(&graph).unwrap();
         assert!(
             session
@@ -349,7 +349,7 @@ fn sparse_initializer_payload_identity_and_input_overlap_roundtrip() {
                 .unwrap()
                 .match_at(
                     &pattern,
-                    graph.nodes.keys().next().unwrap(),
+                    graph.nodes().keys().next().unwrap(),
                     Default::default()
                 )
                 .unwrap()
@@ -463,7 +463,7 @@ fn dense_initializer_remains_an_overridable_graph_input_not_a_literal() {
             .unwrap()
             .match_at(
                 &pattern,
-                graph.nodes.keys().next().unwrap(),
+                graph.nodes().keys().next().unwrap(),
                 Default::default()
             )
             .unwrap()
@@ -650,7 +650,7 @@ fn loaded_graph_lists_match_each_authoritative_body_once() {
         ..Default::default()
     });
     let mut graph = load_model_ir_bytes(&source.encode_to_vec(), &Default::default()).unwrap();
-    let root = graph.nodes.keys().next().unwrap();
+    let root = graph.nodes().keys().next().unwrap();
     let pattern = PatternLibrary::parse_native(
         "pattern Body(x){return Identity(x)} pattern Root(x){return custom.Region(x,bodies=[Body,Body])}",
         &|domain, op| domain.is_empty() && op == "Identity",
@@ -663,14 +663,12 @@ fn loaded_graph_lists_match_each_authoritative_body_once() {
             .is_some()
     );
     graph
-        .subgraphs
-        .get_mut(&(root, onnx_runtime_ir::GraphAttribute::element("bodies", 1)))
+        .subgraph_mut(root, &onnx_runtime_ir::GraphAttribute::element("bodies", 1))
         .unwrap()
-        .nodes
-        .values_mut()
+        .nodes_mut()
         .next()
         .unwrap()
-        .op_type = "Neg".into();
+        .set_op_type("Neg");
     assert!(
         MatchSession::new(&graph)
             .unwrap()
@@ -730,8 +728,8 @@ fn nested_external_initializer_shadows_ancestor_and_retains_live_bytes() {
         &Default::default(),
     )
     .unwrap();
-    let root = graph.nodes.keys().next().unwrap();
-    let child = &graph.subgraphs[&(root, "body".into())];
+    let root = graph.nodes().keys().next().unwrap();
+    let child = &graph.subgraphs()[&(root, "body".into())];
     let (&id, weight) = child.initializers().iter().next().unwrap();
     assert_eq!(store.bytes(weight), Some(payload.as_slice()));
     assert!(child.is_constant_initializer(id));
@@ -799,11 +797,11 @@ fn literal_graph_name_cannot_alias_a_graph_list_element() {
         },
     ];
     let graph = load_model_ir_bytes(&source.encode_to_vec(), &Default::default()).unwrap();
-    let root = graph.nodes.keys().next().unwrap();
-    assert_eq!(graph.subgraphs.len(), 2);
+    let root = graph.nodes().keys().next().unwrap();
+    assert_eq!(graph.subgraphs().len(), 2);
     assert_eq!(
-        graph.subgraphs[&(root, "bodies[0]".into())]
-            .nodes
+        graph.subgraphs()[&(root, "bodies[0]".into())]
+            .nodes()
             .values()
             .next()
             .unwrap()
@@ -812,8 +810,8 @@ fn literal_graph_name_cannot_alias_a_graph_list_element() {
     );
     let list = onnx_runtime_ir::GraphAttribute::element("bodies", 0);
     assert_eq!(
-        graph.subgraphs[&(root, list)]
-            .nodes
+        graph.subgraphs()[&(root, list)]
+            .nodes()
             .values()
             .next()
             .unwrap()

@@ -128,7 +128,7 @@ impl GraphBuilder {
     pub fn with_registry(limits: Limits, registry: InferenceRegistry) -> Self {
         let mut graph = Graph::new();
         graph.ir_version = Some(11);
-        graph.opset_imports.insert(String::new(), ONNX_OPSET);
+        graph.set_opset_import(String::new(), ONNX_OPSET);
         Self {
             graph,
             origin: Arc::new(()),
@@ -235,7 +235,7 @@ impl GraphBuilder {
             self.names.remove(previous);
         }
         self.names.insert(name.into());
-        self.graph.value_mut(out).name = Some(name.into());
+        self.graph.value_mut(out).set_name(Some(name.into()));
         self.graph.add_output(out);
         Ok(())
     }
@@ -549,7 +549,7 @@ impl OpBuilder<'_> {
             (0..operator.outputs).map(|i| ValueId(i as u32)).collect(),
         );
         node.name = format!("_mobius_n{}", b.graph.num_nodes());
-        node.domain = operator.domain.into();
+        node.set_domain(operator.domain);
         node.version = Some(i64::try_from(operator.version).map_err(|_| {
             invalid(format!(
                 "operator {:?} opset {} exceeds the IR version range",
@@ -605,15 +605,15 @@ impl OpBuilder<'_> {
                 }
             }
         }
-        node.inputs = slots
+        node.set_inputs(slots
             .iter()
             .map(|s| match s {
                 Slot::Missing => None,
                 _ => Some(ValueId(0)),
             })
-            .collect();
+            .collect());
         let mut interner = SymbolInterner::new(b.next_symbol);
-        let inferred=b.registry.infer_node(&node,&b.graph.opset_imports,infos,MergePolicy::Strict,&mut interner).map_err(|e|invalid(format!("{}::{} inference rejected inputs: {e}; correct input geometry/type or operator attributes",operator.domain,operator.name)))?;
+        let inferred=b.registry.infer_node(&node,b.graph.opset_imports(),infos,MergePolicy::Strict,&mut interner).map_err(|e|invalid(format!("{}::{} inference rejected inputs: {e}; correct input geometry/type or operator attributes",operator.domain,operator.name)))?;
         if inferred.len() != operator.outputs {
             return Err(invalid(format!(
                 "canonical {} contract returned wrong output arity",
@@ -641,28 +641,27 @@ impl OpBuilder<'_> {
             .into_iter()
             .map(|c| self.commit_constant(c))
             .collect::<Vec<_>>();
-        node.inputs = slots
+        node.set_inputs(slots
             .into_iter()
             .map(|s| match s {
                 Slot::Missing => None,
                 Slot::Existing(id) => Some(id),
                 Slot::New(i) => Some(constant_ids[i]),
             })
-            .collect();
+            .collect());
         let mut handles = vec![];
-        node.outputs.clear();
+        node.set_outputs(Vec::new());
         for facts in inferred {
             let id = self.builder.auto_value();
             self.builder.facts.insert(id, facts);
-            node.outputs.push(Some(id));
+            node.push_output(Some(id));
             handles.push(self.builder.handle(id));
         }
-        self.builder
+        let imported = self
+            .builder
             .graph
-            .opset_imports
-            .entry(operator.domain.into())
-            .and_modify(|v| *v = (*v).max(operator.version))
-            .or_insert(operator.version);
+            .ensure_opset_import(operator.domain, operator.version);
+        *imported = (*imported).max(operator.version);
         self.builder.graph.insert_node(node);
         self.builder.next_symbol = next;
         self.builder.register_interner(&interner);
@@ -923,14 +922,14 @@ mod tests {
                 );
             }
             let names = graph
-                .values
+                .values()
                 .iter()
                 .filter_map(|(_, v)| v.name.as_deref())
                 .collect::<HashSet<_>>();
             assert_eq!(names.len(), graph.num_values());
             assert_eq!(
                 graph
-                    .nodes
+                    .nodes()
                     .iter()
                     .map(|(_, n)| n.name.as_str())
                     .collect::<HashSet<_>>()
@@ -1013,10 +1012,10 @@ mod tests {
         let y = builder.ops().onnx("Neg", &[(&x).into()], &[])?;
         builder.output("y", &y)?;
         let graph = builder.finish()?;
-        assert_eq!(graph.opset_imports.len(), 1);
-        assert_eq!(graph.opset_imports.get(""), Some(&ONNX_OPSET));
+        assert_eq!(graph.opset_imports().len(), 1);
+        assert_eq!(graph.opset_imports().get(""), Some(&ONNX_OPSET));
         assert_eq!(
-            graph.nodes.values().next().unwrap().version,
+            graph.nodes().values().next().unwrap().version,
             Some(ONNX_OPSET as i64)
         );
         Ok(())
@@ -1075,13 +1074,13 @@ mod tests {
         graph.output("indices", &top[1])?;
         let graph = graph.finish()?;
         let node = graph
-            .nodes
+            .nodes()
             .iter()
             .find(|(_, n)| n.op_type == "Dropout")
             .unwrap()
             .1;
-        assert_eq!(node.inputs.len(), 3);
-        assert!(node.inputs[1].is_none());
+        assert_eq!(node.inputs().len(), 3);
+        assert!(node.inputs()[1].is_none());
         Ok(())
     }
     #[test]
@@ -1102,13 +1101,13 @@ mod tests {
             .onnx("Conv", &[(&x).into(), (&w).into(), Input::Missing], &[])?;
         graph.output("y", &y)?;
         let graph = graph.finish()?;
-        let node = graph.nodes.iter().next().unwrap().1;
+        let node = graph.nodes().iter().next().unwrap().1;
         assert_eq!(
-            node.inputs.len(),
+            node.inputs().len(),
             2,
             "no dummy runtime tensor for absent bias"
         );
-        assert!(node.inputs.iter().all(Option::is_some));
+        assert!(node.inputs().iter().all(Option::is_some));
         Ok(())
     }
     #[test]
@@ -1264,11 +1263,11 @@ mod tests {
         assert_eq!(graph.value(graph.outputs()[1]).producer(), Some(producer));
         let attention = graph.node(producer);
         assert_eq!(attention.op_type, "Attention");
-        assert_eq!(attention.outputs[1], Some(outputs[1].id));
-        assert_eq!(attention.outputs[2], Some(outputs[2].id));
+        assert_eq!(attention.outputs()[1], Some(outputs[1].id));
+        assert_eq!(attention.outputs()[2], Some(outputs[2].id));
         let alias = graph.node(graph.value(graph.outputs()[2]).producer().unwrap());
         assert_eq!(alias.op_type, "Identity");
-        assert_eq!(alias.inputs, vec![Some(outputs[1].id)]);
+        assert_eq!(alias.inputs(), vec![Some(outputs[1].id)]);
         assert_eq!(
             graph.value(outputs[1].id).name.as_deref(),
             Some("present.key")
@@ -1308,7 +1307,7 @@ mod tests {
         for (output, original) in graph.outputs().iter().zip([input.id, weight.id]) {
             let alias = graph.node(graph.value(*output).producer().unwrap());
             assert_eq!(alias.op_type, "Identity");
-            assert_eq!(alias.inputs, vec![Some(original)]);
+            assert_eq!(alias.inputs(), vec![Some(original)]);
         }
         Ok(())
     }

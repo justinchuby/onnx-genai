@@ -1212,8 +1212,8 @@ pub(crate) fn all_pasts_consumed_by_gqa(
         return Err("decoder has no growable KV pairs".to_string());
     }
     fn subgraph_mentions_name(graph: &onnx_runtime_ir::Graph, name: &str) -> bool {
-        graph.subgraphs.values().any(|sub| {
-            sub.values.values().any(|v| v.name.as_deref() == Some(name))
+        graph.subgraphs().values().any(|sub| {
+            sub.values().values().any(|v| v.name.as_deref() == Some(name))
                 || subgraph_mentions_name(sub, name)
         })
     }
@@ -1258,17 +1258,17 @@ pub(crate) fn all_pasts_consumed_by_gqa(
             ));
         };
         let node = graph.node(consumer_id);
-        if node.domain != "com.microsoft"
+        if node.domain() != "com.microsoft"
             || node.op_type != "GroupQueryAttention"
             || !matches!(slot, 3 | 4)
         {
             return Err(format!(
                 "past KV '{past}' is consumed by {}::{} at slot {slot}, which requires logical length",
-                node.domain, node.op_type
+                node.domain(), node.op_type
             ));
         }
         let expected_output_slot = if slot == 3 { 1 } else { 2 };
-        if node.outputs.get(expected_output_slot).copied().flatten() != Some(present_id) {
+        if node.outputs().get(expected_output_slot).copied().flatten() != Some(present_id) {
             return Err(format!(
                 "present KV '{present}' is not produced by the GroupQueryAttention node consuming '{past}'"
             ));
@@ -1301,8 +1301,8 @@ fn eligible_storage_attention_kv_pairs(
     state_bindings: &state_bindings::NativeStateBindings,
 ) -> Vec<(String, String)> {
     fn subgraph_mentions_name(graph: &onnx_runtime_ir::Graph, name: &str) -> bool {
-        graph.subgraphs.values().any(|sub| {
-            sub.values.values().any(|v| v.name.as_deref() == Some(name))
+        graph.subgraphs().values().any(|sub| {
+            sub.values().values().any(|v| v.name.as_deref() == Some(name))
                 || subgraph_mentions_name(sub, name)
         })
     }
@@ -1341,14 +1341,14 @@ fn eligible_storage_attention_kv_pairs(
             continue;
         };
         let node = graph.node(consumer_id);
-        if node.domain != onnx_runtime_ir::RUNTIME_DOMAIN
+        if node.domain() != onnx_runtime_ir::RUNTIME_DOMAIN
             || node.op_type != onnx_runtime_ir::storage_attention::OP
             || !matches!(slot, 4 | 5)
         {
             continue;
         }
         let expected_output_slot = if slot == 4 { 1 } else { 2 };
-        if node.outputs.get(expected_output_slot).copied().flatten() != Some(present_id) {
+        if node.outputs().get(expected_output_slot).copied().flatten() != Some(present_id) {
             continue;
         }
         let entry = by_node.entry(consumer_id).or_insert((None, None));

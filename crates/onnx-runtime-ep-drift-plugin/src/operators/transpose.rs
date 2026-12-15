@@ -22,8 +22,8 @@ impl FlatTranspose {
             || node.op_type != "Transpose"
             || opset == 0
             || node.attributes.keys().any(|name| name != "perm")
-            || !matches!(node.inputs.as_slice(), [Some(_)])
-            || !matches!(node.outputs.as_slice(), [Some(_)])
+            || !matches!(node.inputs(), [Some(_)])
+            || !matches!(node.outputs(), [Some(_)])
         {
             return None;
         }
@@ -52,8 +52,8 @@ impl FlatTranspose {
         let &[n, c, h, w] = shape.as_slice() else {
             return None;
         };
-        if !matches!(node.inputs.as_slice(), [Some(_)])
-            || !matches!(node.outputs.as_slice(), [Some(_)])
+        if !matches!(node.inputs(), [Some(_)])
+            || !matches!(node.outputs(), [Some(_)])
             || node
                 .attributes
                 .keys()

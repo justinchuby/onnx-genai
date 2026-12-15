@@ -34,7 +34,7 @@ fn placed_mlx_experts_reuse_certified_sources_across_routes_and_mapping_owners()
         .run(&mut graph, &PassContext::new())
         .unwrap();
     let node = graph
-        .nodes
+        .nodes()
         .values()
         .find(|n| n.op_type == onnx_runtime_ir::routed_moe::OP)
         .unwrap();
@@ -43,7 +43,7 @@ fn placed_mlx_experts_reuse_certified_sources_across_routes_and_mapping_owners()
         .operands()
         .iter()
         .map(|operand| {
-            let id = node.inputs[operand.source().get()].unwrap();
+            let id = node.inputs()[operand.source().get()].unwrap();
             (
                 graph.value(id).name.clone().unwrap(),
                 operand.expert_bytes(),
@@ -236,7 +236,7 @@ fn placed_mlx_experts_reuse_certified_sources_across_routes_and_mapping_owners()
             onnx_runtime_ep_api::ExpertPlacementPolicy::StaticEligible,
         )
         .unwrap();
-    let kernel = compile(&graph, node.id, &configured);
+    let kernel = compile(&graph, node.id(), &configured);
     let mut first = None;
     // Three certified view sets: original offset, alternate offset, new owner.
     // Ordinary mutable inputs in between must use their current bytes instead.
@@ -274,7 +274,7 @@ fn placed_mlx_experts_reuse_certified_sources_across_routes_and_mapping_owners()
             );
         }
         let tensors: Vec<_> = node
-            .inputs
+            .inputs()
             .iter()
             .map(|id| {
                 let name = graph.value(id.unwrap()).name.as_ref().unwrap();
@@ -297,7 +297,7 @@ fn placed_mlx_experts_reuse_certified_sources_across_routes_and_mapping_owners()
             .enumerate()
             .map(|(slot, (tensor, stride))| {
                 let name = graph
-                    .value(node.inputs[slot].unwrap())
+                    .value(node.inputs()[slot].unwrap())
                     .name
                     .as_ref()
                     .unwrap();

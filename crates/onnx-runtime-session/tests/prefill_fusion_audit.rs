@@ -24,11 +24,11 @@ fn model_path() -> PathBuf {
 
 fn op_histogram(graph: &Graph) -> HashMap<String, usize> {
     let mut counts: HashMap<String, usize> = HashMap::new();
-    for node in graph.nodes.values() {
-        let key = if node.domain.is_empty() {
+    for node in graph.nodes().values() {
+        let key = if node.domain().is_empty() {
             node.op_type.clone()
         } else {
-            format!("{}::{}", node.domain, node.op_type)
+            format!("{}::{}", node.domain(), node.op_type)
         };
         *counts.entry(key).or_default() += 1;
     }
@@ -255,14 +255,14 @@ fn prefill_fusion_audit() {
         println!("\n⚠️  SDPA FUSION IS NOT FIRING despite {softmax_count} Softmax nodes in graph!");
         println!("    This is the primary investigation target.");
         println!("\n    Softmax node details:");
-        for (id, node) in graph.nodes.iter() {
+        for (id, node) in graph.nodes().iter() {
             if node.op_type == "Softmax" {
                 println!(
                     "      NodeId({}) axis={:?} inputs={:?} outputs={:?}",
                     id.0,
                     node.attr("axis"),
-                    node.inputs,
-                    node.outputs,
+                    node.inputs(),
+                    node.outputs(),
                 );
             }
         }
@@ -273,10 +273,10 @@ fn prefill_fusion_audit() {
 
     // Count sibling projections sharing same input (gate/up merge candidates)
     let mut input_to_matmul: HashMap<ValueId, Vec<NodeId>> = HashMap::new();
-    for (id, node) in graph.nodes.iter() {
+    for (id, node) in graph.nodes().iter() {
         if ((node.op_type == "MatMul" && node.is_default_domain())
-            || (node.op_type == "FusedMatMulBias" && node.domain == "com.microsoft"))
-            && let Some(Some(input)) = node.inputs.first()
+            || (node.op_type == "FusedMatMulBias" && node.domain() == "com.microsoft"))
+            && let Some(Some(input)) = node.inputs().first()
         {
             input_to_matmul.entry(*input).or_default().push(id);
         }
@@ -306,7 +306,7 @@ fn prefill_fusion_audit() {
         for &nid in nodes.iter() {
             let n = graph.node(nid);
             let out_shape: Vec<_> = n
-                .outputs
+                .outputs()
                 .iter()
                 .filter_map(|&o| o)
                 .map(|o| {
@@ -318,7 +318,7 @@ fn prefill_fusion_audit() {
                 "    {} {} (domain={}) → shape {}",
                 nid.0,
                 n.op_type,
-                n.domain,
+                n.domain(),
                 out_shape.join(", ")
             );
         }

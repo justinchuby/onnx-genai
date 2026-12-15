@@ -183,7 +183,7 @@ pub fn bnns_prefill_stats() -> (usize, u64) {
 /// represented by WeightRef and rely on actual grants when prepared.
 pub fn weight_transpose_cache_predicted_bytes(graph: &Graph) -> u64 {
     let mut total = 0_u64;
-    for node in graph.nodes.values() {
+    for node in graph.nodes().values() {
         total = total.saturating_add(node_weight_transpose_cache_bytes(node, graph));
     }
     total
@@ -193,7 +193,7 @@ pub fn weight_transpose_cache_predicted_bytes(graph: &Graph) -> u64 {
 /// `None` when `B` is absent, non-constant, or not rank-2. Shared by both arms
 /// of [`weight_transpose_cache_predicted_bytes`].
 fn constant_b_numel(node: &Node, graph: &Graph) -> Option<(u64, DataType)> {
-    let b_value = (*node.inputs.get(1)?)?;
+    let b_value = (*node.inputs().get(1)?)?;
     let weight = graph.initializers().get(&b_value)?;
     let dims = weight.dims();
     // MatMul promotes a vector B[K] to B[K,1]; Gemm requires a matrix.
@@ -217,7 +217,7 @@ fn node_weight_transpose_cache_bytes(node: &Node, graph: &Graph) -> u64 {
     // therefore silently zeroed every fused projection -- the node this
     // predictor most needs to account for after #1702 was the one node it
     // could never see. Each op below states the domain it actually ships in.
-    let contrib = node.domain == "com.microsoft";
+    let contrib = node.domain() == "com.microsoft";
     if !node.is_default_domain() && !contrib {
         return 0;
     }
@@ -302,7 +302,7 @@ fn node_weight_transpose_cache_bytes(node: &Node, graph: &Graph) -> u64 {
 /// obtain actual grants at execution even though this graph estimate sees zero.
 pub fn matmul_dense_cache_predicted_bytes(graph: &Graph) -> u64 {
     let mut total = 0_u64;
-    for node in graph.nodes.values() {
+    for node in graph.nodes().values() {
         total = total.saturating_add(node_matmul_dense_cache_bytes(node, graph));
     }
     total
@@ -315,7 +315,7 @@ fn node_matmul_dense_cache_bytes(node: &Node, graph: &Graph) -> u64 {
     // preparation. Scalar/transpose/epilogue attributes do not change the
     // pre-operation widening bytes. The predictor and real-factory regression
     // cover the same resource-bearing family, including both fused forms.
-    let uses_dense_prepack = match node.domain.as_str() {
+    let uses_dense_prepack = match node.domain() {
         "" | "ai.onnx" => matches!(node.op_type.as_str(), "MatMul" | "Gemm"),
         "com.microsoft" => matches!(node.op_type.as_str(), "FusedMatMulBias" | "FusedGemm"),
         _ => false,
@@ -327,13 +327,13 @@ fn node_matmul_dense_cache_bytes(node: &Node, graph: &Graph) -> u64 {
     // Include output/bias facts: mixed floating extensions select the widest
     // projection domain just like execution, not only the constant B dtype.
     if node
-        .inputs
+        .inputs()
         .iter()
         .flatten()
-        .chain(node.outputs.iter().flatten())
+        .chain(node.outputs().iter().flatten())
         .any(|id| {
             graph
-                .values
+                .values()
                 .get(*id)
                 .is_some_and(|value| value.dtype() == DataType::Float64)
                 || graph
@@ -356,7 +356,7 @@ fn node_matmul_dense_cache_bytes(node: &Node, graph: &Graph) -> u64 {
 /// `4 * numel` for a constant non-f32-float initializer, else 0. See
 /// [`matmul_dense_cache_predicted_bytes`] for the reasoning.
 fn dense_operand_cache_bytes(node: &Node, graph: &Graph, index: usize) -> u64 {
-    let Some(Some(value)) = node.inputs.get(index) else {
+    let Some(Some(value)) = node.inputs().get(index) else {
         return 0;
     };
     let Some(weight) = graph.initializers().get(value) else {
@@ -1171,7 +1171,7 @@ impl Default for MatMulFactory {
 impl KernelFactory for MatMulFactory {
     fn weight_delivery(&self, node: &Node) -> onnx_runtime_ep_api::NodeWeightDelivery {
         onnx_runtime_ep_api::NodeWeightDelivery::Independent(
-            (0..node.inputs.len().min(2))
+            (0..node.inputs().len().min(2))
                 .map(|slot| {
                     (
                         slot,
@@ -4362,7 +4362,7 @@ mod tests {
             let provider = crate::CpuExecutionProvider::with_resources(Default::default()).unwrap();
             let mut node = Node::new(NodeId(0), op, vec![], vec![]);
             if matches!(op, "FusedMatMulBias" | "FusedGemm") {
-                node.domain = "com.microsoft".into();
+                node.set_domain("com.microsoft");
             }
             let mut kernel = provider
                 .get_kernel(&node, &[vec![1, 2], vec![2, 1], vec![1]], 17)
@@ -4728,7 +4728,7 @@ mod tests {
                 assert_eq!(provider.backend(), CpuBackend::Accelerate);
                 let mut node = Node::new(NodeId(0), op, vec![], vec![]);
                 if fused {
-                    node.domain = "com.microsoft".into();
+                    node.set_domain("com.microsoft");
                 }
                 if gemm {
                     node.attributes.insert("transB".into(), Attribute::Int(1));
@@ -4830,7 +4830,7 @@ mod tests {
             let provider = crate::CpuExecutionProvider::with_resources(resources).unwrap();
             let mut node = Node::new(NodeId(0), op, vec![], vec![]);
             if fused {
-                node.domain = "com.microsoft".into();
+                node.set_domain("com.microsoft");
             }
             let mut kernel = provider
                 .get_kernel(&node, &[vec![1, 3], vec![3, 2]], 17)
@@ -5039,7 +5039,7 @@ mod tests {
             assert_eq!(provider.backend(), CpuBackend::Accelerate);
             let mut node = Node::new(NodeId(0), op, vec![], vec![]);
             if fused {
-                node.domain = "com.microsoft".into();
+                node.set_domain("com.microsoft");
             }
             if gemm {
                 node.attributes.insert("transB".into(), Attribute::Int(1));
@@ -5074,7 +5074,7 @@ mod tests {
                 ),
             );
             let mut forecast_node = node.clone();
-            forecast_node.inputs = vec![Some(a_id), Some(b_id)];
+            forecast_node.set_inputs(vec![Some(a_id), Some(b_id)]);
             graph.insert_node(forecast_node);
             assert_eq!(
                 weight_transpose_cache_predicted_bytes(&graph),
@@ -5327,7 +5327,7 @@ mod tests {
             assert_eq!(provider.backend(), CpuBackend::Accelerate);
             let mut node = Node::new(NodeId(0), op, vec![], vec![]);
             if op == "FusedMatMulBias" {
-                node.domain = "com.microsoft".into();
+                node.set_domain("com.microsoft");
             }
             let mut kernel = provider
                 .get_kernel(&node, &[vec![1, 5], vec![5, 7]], 17)
@@ -5597,7 +5597,7 @@ mod tests {
                     crate::CpuExecutionProvider::with_resources(Default::default()).unwrap();
                 let mut node = Node::new(NodeId(0), op, vec![], vec![]);
                 if matches!(op, "FusedMatMulBias" | "FusedGemm") {
-                    node.domain = "com.microsoft".into();
+                    node.set_domain("com.microsoft");
                 }
                 let (m, k, n) = if slot == 0 { (2, 3, 2) } else { (2, 2, 3) };
                 let a = Owned::f64(&[m, k], &vec![1.; m * k]);
@@ -5701,7 +5701,7 @@ mod tests {
                 let provider = crate::CpuExecutionProvider::with_resources(resources).unwrap();
                 let mut node = Node::new(NodeId(0), op, vec![], vec![]);
                 if matches!(op, "FusedMatMulBias" | "FusedGemm") {
-                    node.domain = "com.microsoft".into();
+                    node.set_domain("com.microsoft");
                 }
                 let (a_shape, b_shape, next_a, next_b) = if constant_slot == 0 {
                     ([2, 3], [3, 4], [2, 3], [3, 1])
@@ -6161,17 +6161,16 @@ mod tests {
         let expected = 3 * 2 * 4;
         for op in ["MatMul", "Gemm", "FusedMatMulBias", "FusedGemm"] {
             let mut graph = original.clone();
-            let node = graph.nodes.values_mut().next().unwrap();
-            node.op_type = op.into();
-            node.domain = if matches!(op, "FusedMatMulBias" | "FusedGemm") {
+            let mut node = graph.nodes_mut().next().unwrap();
+            node.set_op_type(op);
+            node.set_domain(if matches!(op, "FusedMatMulBias" | "FusedGemm") {
                 "com.microsoft"
             } else {
                 ""
-            }
-            .into();
+            });
             assert_eq!(matmul_dense_cache_predicted_bytes(&graph), expected, "{op}");
-            let node = graph.nodes.values_mut().next().unwrap();
-            node.domain = "unregistered.example".into();
+            let mut node = graph.nodes_mut().next().unwrap();
+            node.set_domain("unregistered.example");
             assert_eq!(
                 matmul_dense_cache_predicted_bytes(&graph),
                 0,
@@ -6628,7 +6627,7 @@ mod tests {
                 let provider = crate::CpuExecutionProvider::with_resources(resources).unwrap();
                 let mut node = Node::new(NodeId(0), op, vec![], vec![]);
                 if matches!(op, "FusedMatMulBias" | "FusedGemm") {
-                    node.domain = "com.microsoft".into();
+                    node.set_domain("com.microsoft");
                 }
                 let mut kernel = provider
                     .get_kernel(&node, &[vec![2, 3], vec![3, 2], vec![2]], 17)
@@ -6757,7 +6756,7 @@ mod tests {
             vec![Some(a), Some(b), Some(bias)],
             vec![y],
         );
-        node.domain = "com.microsoft".to_string();
+        node.set_domain("com.microsoft");
         graph.insert_node(node);
         graph.add_output(y);
         graph.set_initializer(
@@ -6935,7 +6934,7 @@ mod tests {
             ("FusedMatMulBias", "com.microsoft"),
         ] {
             let mut node = Node::new(NodeId(0), op, vec![], vec![]);
-            node.domain = domain.into();
+            node.set_domain(domain);
             for (admitted, constant_a) in [(false, false), (true, false), (true, true)] {
                 let resources = crate::CpuMemoryResources::default()
                     .with_cache_retention(crate::CpuCacheRetention::new(admitted));
@@ -11474,7 +11473,7 @@ mod weight_cache_accounting {
             );
         }
         let mut node = Node::new(NodeId(0), op_type, inputs, vec![y]);
-        node.domain = domain.to_string();
+        node.set_domain(domain);
         graph.insert_node(node);
         graph.add_output(y);
         graph.set_initializer(
@@ -11509,7 +11508,7 @@ mod weight_cache_accounting {
             // `gemm.rs` reconciles at f32 width; this graph builder feeds the
             // 16-bit `transB = 0` route the MatMul family shares.
             let graph = transpose_weight_graph(&key.op_type, &key.domain, k, n);
-            let node = graph.nodes.values().next().expect("single-node graph");
+            let node = graph.nodes().values().next().expect("single-node graph");
             let predicted = node_weight_transpose_cache_bytes(node, &graph);
             // A binary predicts exactly what its own kernels allocate. The
             // shared 16-bit decode GEMV exists only on x86. Apple's Accelerate
@@ -11578,7 +11577,7 @@ mod weight_cache_accounting {
             // contrib-domain op while still looking correct in a test that
             // hardcodes `domain = ""`.
             let graph = transpose_weight_graph(&key.op_type, &key.domain, k, n);
-            let node = graph.nodes.values().next().expect("single-node graph");
+            let node = graph.nodes().values().next().expect("single-node graph");
 
             // `Gemm` is excluded from the dense predictor by design (it has its
             // own f32 transpose accounting), so only the MatMul family is
@@ -11626,7 +11625,7 @@ mod weight_cache_accounting {
         let (k, n) = (83usize, 41usize);
         let bytes = |op: &str, domain: &str| {
             let graph = transpose_weight_graph(op, domain, k, n);
-            let node = graph.nodes.values().next().unwrap();
+            let node = graph.nodes().values().next().unwrap();
             node_weight_transpose_cache_bytes(node, &graph)
         };
         // Arch-independent: whatever `MatMul` is budgeted on this target,
@@ -11666,11 +11665,11 @@ mod weight_cache_accounting {
             vec![Some(a), Some(b)],
             vec![y],
         );
-        node.domain = "com.microsoft".to_string();
+        node.set_domain("com.microsoft");
         graph.insert_node(node);
         graph.add_output(y);
         // No `set_initializer`: `B` stays an activation.
-        let node = graph.nodes.values().next().unwrap();
+        let node = graph.nodes().values().next().unwrap();
         assert_eq!(
             node_weight_transpose_cache_bytes(node, &graph),
             0,

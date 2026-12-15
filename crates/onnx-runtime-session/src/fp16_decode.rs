@@ -73,11 +73,11 @@ pub(crate) fn maybe_convert_decode_fp16(
 /// `Float32` initializer — the fingerprint of an fp32-activation quantized
 /// decoder. Native fp16 models carry fp16 scales and never match.
 fn graph_has_fp32_matmul_nbits(graph: &Graph) -> bool {
-    graph.nodes.iter().any(|(_, node)| {
+    graph.nodes().iter().any(|(_, node)| {
         if node.op_type != "MatMulNBits" {
             return false;
         }
-        let Some(&Some(scales)) = node.inputs.get(2) else {
+        let Some(&Some(scales)) = node.inputs().get(2) else {
             return false;
         };
         graph
@@ -116,7 +116,7 @@ fn convert_graph_fp32_to_fp16(graph: &mut Graph, weights: &WeightStore) {
 
     // 3. Node-level rewrites: Constant float tensors, Cast(to=float32) targets,
     //    and recursion into inline subgraph attributes.
-    let node_ids: Vec<NodeId> = graph.nodes.iter().map(|(id, _)| id).collect();
+    let node_ids: Vec<NodeId> = graph.nodes().iter().map(|(id, _)| id).collect();
     for node_id in node_ids {
         rewrite_node_attributes_fp32_to_fp16(graph.node_mut(node_id));
     }
@@ -124,15 +124,11 @@ fn convert_graph_fp32_to_fp16(graph: &mut Graph, weights: &WeightStore) {
     // 4. Recurse into the indexed control-flow subgraphs (If cos/sin branches),
     //    so the later on-device select lowering materializes fp16 caches. These
     //    branches are pure `Constant` selections with no external initializers.
-    let subgraph_keys: Vec<_> = graph.subgraphs.keys().cloned().collect();
-    for key in subgraph_keys {
-        if let Some(mut sub) = graph.subgraphs.remove(&key) {
-            retype_float_values(&mut sub);
-            let sub_nodes: Vec<NodeId> = sub.nodes.iter().map(|(id, _)| id).collect();
-            for node_id in sub_nodes {
-                rewrite_node_attributes_fp32_to_fp16(sub.node_mut(node_id));
-            }
-            graph.subgraphs.insert(key, sub);
+    for sub in graph.subgraph_values_mut() {
+        retype_float_values(sub);
+        let sub_nodes: Vec<NodeId> = sub.nodes().iter().map(|(id, _)| id).collect();
+        for node_id in sub_nodes {
+            rewrite_node_attributes_fp32_to_fp16(sub.node_mut(node_id));
         }
     }
 }
@@ -140,13 +136,13 @@ fn convert_graph_fp32_to_fp16(graph: &mut Graph, weights: &WeightStore) {
 /// Retype every `Float32` value declaration in `graph` to `Float16`.
 fn retype_float_values(graph: &mut Graph) {
     let float_values: Vec<ValueId> = graph
-        .values
+        .values()
         .iter()
         .filter(|(_, value)| value.tensor_dtype() == Some(DataType::Float32))
         .map(|(id, _)| id)
         .collect();
     for id in float_values {
-        if let Some(value) = graph.values.get_mut(id) {
+        if let Some(mut value) = graph.try_value_mut(id) {
             value.set_dtype(DataType::Float16);
         }
     }
@@ -154,9 +150,9 @@ fn retype_float_values(graph: &mut Graph) {
 
 /// Convert a node's inline attributes: `Constant`/tensor floats to fp16, a
 /// `Cast(to=float32)` retargeted to fp16, and any nested subgraph attribute.
-fn rewrite_node_attributes_fp32_to_fp16(node: &mut onnx_runtime_ir::Node) {
+fn rewrite_node_attributes_fp32_to_fp16(mut node: onnx_runtime_ir::NodeMut<'_>) {
     let is_cast = node.op_type == "Cast" && node.is_default_domain();
-    for (name, attr) in node.attributes.iter_mut() {
+    for (name, attr) in node.attributes_mut().iter_mut() {
         match attr {
             Attribute::Int(v)
                 if is_cast && name == "to" && *v == DataType::Float32.to_onnx() as i64 =>
@@ -185,7 +181,7 @@ fn rewrite_node_attributes_fp32_to_fp16(node: &mut onnx_runtime_ir::Node) {
 /// data and is therefore idempotent).
 fn convert_inline_subgraph_fp32_to_fp16(sub: &mut Graph) {
     retype_float_values(sub);
-    let node_ids: Vec<NodeId> = sub.nodes.iter().map(|(id, _)| id).collect();
+    let node_ids: Vec<NodeId> = sub.nodes().iter().map(|(id, _)| id).collect();
     for node_id in node_ids {
         rewrite_node_attributes_fp32_to_fp16(sub.node_mut(node_id));
     }

@@ -50,7 +50,7 @@ impl TopKIndexProof {
             let node = graph.try_node(id).ok_or("routing producer is missing")?;
             if !is_default_domain(&node.domain)
                 || !node.overload.is_empty()
-                || graph.subgraphs.keys().any(|(owner, _)| *owner == id)
+                || graph.subgraphs().keys().any(|(owner, _)| *owner == id)
             {
                 return Err("routing producer is not a standard ONNX operation");
             }
@@ -195,7 +195,7 @@ mod tests {
 
     fn fixture(reflect: bool) -> (Graph, ValueId, ValueId, ValueId, Vec<NodeId>) {
         let mut graph = Graph::new();
-        graph.opset_imports.insert(String::new(), 29);
+        graph.set_opset_import(String::new(), 29);
         let scores = graph.create_value(DataType::Float32, static_shape([2, 3]));
         graph.add_input(scores);
         let k = graph.create_value(DataType::Int64, static_shape([1]));
@@ -323,17 +323,18 @@ mod tests {
         let (graph, _, _, out, region) = fixture(false);
         for op in ["Add", "Cast", "Gather", "Expand", "Tile", "Neg"] {
             let mut invalid = graph.clone();
-            invalid.node_mut(region[1]).op_type = op.into();
+            invalid.node_mut(region[1]).set_op_type(op);
             assert!(recognize(&invalid, out, &region).is_err(), "{op}");
         }
         let mut wrong = graph.clone();
-        wrong.node_mut(region[0]).outputs.swap(0, 1);
+        let outs = wrong.node(region[0]).outputs().to_vec();
+        wrong.set_node_outputs(region[0], vec![outs[1], outs[0]]);
         assert!(recognize(&wrong, out, &region).is_err());
         let mut custom = graph.clone();
-        custom.node_mut(region[1]).domain = "custom".into();
+        custom.node_mut(region[1]).set_domain("custom");
         assert!(recognize(&custom, out, &region).is_err());
         let mut overloaded = graph.clone();
-        overloaded.node_mut(region[1]).overload = "other".into();
+        overloaded.node_mut(region[1]).set_overload("other");
         assert!(recognize(&overloaded, out, &region).is_err());
     }
 
@@ -353,7 +354,8 @@ mod tests {
             assert!(recognize(&invalid, out, &region).is_err());
         }
         let mut wrong = graph.clone();
-        wrong.node_mut(region[1]).inputs.swap(0, 1);
+        let ins = wrong.node(region[1]).inputs().to_vec();
+        wrong.set_node_inputs(region[1], vec![ins[1], ins[0]]);
         assert!(recognize(&wrong, out, &region).is_err());
         let mut vector = graph.clone();
         vector.set_initializer(
@@ -372,24 +374,24 @@ mod tests {
         let (graph, _, _, out, region) = fixture(false);
         let mut axis = graph.clone();
         axis.node_mut(region[0])
-            .attributes
+            .attributes_mut()
             .insert("axis".into(), Attribute::Int(1));
         let proof = recognize(&axis, out, &region).unwrap();
         assert_eq!(proof.rows_per_index(&[2i32, 3, 2], 3).unwrap().get(), 4);
         assert!(proof.rows_per_index(&[2i32], 3).is_err());
         for version in [10, 11, 29] {
             let mut valid = graph.clone();
-            valid.node_mut(region[0]).version = Some(version);
+            valid.node_mut(region[0]).set_version(Some(version));
             assert!(recognize(&valid, out, &region).is_ok());
         }
         for version in [1, 30] {
             let mut invalid = graph.clone();
-            invalid.node_mut(region[0]).version = Some(version);
+            invalid.node_mut(region[0]).set_version(Some(version));
             assert!(recognize(&invalid, out, &region).is_err());
         }
         let mut attr = graph.clone();
         attr.node_mut(region[0])
-            .attributes
+            .attributes_mut()
             .insert("axis".into(), Attribute::Float(1.));
         assert!(recognize(&attr, out, &region).is_err());
         let mut dtype = graph.clone();
@@ -399,20 +401,19 @@ mod tests {
     #[test]
     fn legacy_topk_and_cycles_keep_their_semantic_boundaries() {
         let (mut graph, _, _, out, region) = fixture(false);
-        graph.node_mut(region[0]).version = Some(1);
-        graph.node_mut(region[0]).inputs.truncate(1);
+        graph.node_mut(region[0]).set_version(Some(1));
+        graph.truncate_inputs(region[0], 1);
         graph
             .node_mut(region[0])
-            .attributes
+            .attributes_mut()
             .insert("k".into(), Attribute::Int(2));
         let proof = recognize(&graph, out, &region).unwrap();
         assert_eq!(proof.rows_per_index(&[2i32, 3], 3).unwrap().get(), 2);
         let mut cycle = graph.clone();
-        cycle.node_mut(region[1]).inputs[0] = Some(out);
+        cycle.replace_input(region[1], 0, Some(out));
         assert!(recognize(&cycle, out, &region).is_err());
         graph
-            .subgraphs
-            .insert((region[1], "body".into()), Graph::new());
+            .set_subgraph(region[1], "body", Graph::new());
         assert!(recognize(&graph, out, &region).is_err());
     }
 
@@ -438,7 +439,7 @@ mod tests {
                 3i64.to_le_bytes().to_vec(),
             ))),
         );
-        graph.node_mut(node).inputs[0] = Some(other);
+        graph.replace_input(node, 0, Some(other));
         assert!(recognize(&graph, reflected, &region).is_err());
     }
 }

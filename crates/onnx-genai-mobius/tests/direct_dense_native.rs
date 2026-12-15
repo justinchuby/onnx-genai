@@ -365,12 +365,12 @@ fn assert_fixture(
         .unwrap()
         .graph;
         let attention_nodes = wrong_graph
-            .nodes
+            .nodes()
             .iter()
             .filter_map(|(id, node)| (node.op_type == "Attention").then_some(id))
             .collect::<Vec<_>>();
         for id in attention_nodes {
-            assert!(wrong_graph.node(id).inputs[3].is_some());
+            assert!(wrong_graph.node(id).inputs()[3].is_some());
             wrong_graph.replace_input(id, 3, None);
         }
         let mut wrong = InferenceSession::builder()

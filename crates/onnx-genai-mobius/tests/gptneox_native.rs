@@ -120,7 +120,7 @@ fn check(parallel: bool, kv: usize, rotary: Option<usize>, dtype: DataType) {
     let make = |embeds| {
         let model = gguf::build(&admitted_group, options(dtype, embeds)).unwrap();
         assert_eq!(model.max_sequence_length, 4);
-        assert_eq!(model.graph.opset_imports.get(""), Some(&29));
+        assert_eq!(model.graph.opset_imports().get(""), Some(&29));
         let expected_inputs: Vec<String> = (0..2)
             .flat_map(|layer| {
                 [

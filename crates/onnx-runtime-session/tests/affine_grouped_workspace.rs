@@ -16,8 +16,8 @@ fn bytes(t: usize) -> u64 {
 }
 fn model(int32: bool, echo: bool) -> Vec<u8> {
     let mut g = Graph::new();
-    g.opset_imports.insert(RUNTIME_DOMAIN.into(), 1);
-    g.opset_imports.insert(String::new(), 29);
+    g.set_opset_import(RUNTIME_DOMAIN, 1);
+    g.set_opset_import(String::new(), 29);
     let t = Dim::Symbolic(g.create_symbol(Some("tokens".into())));
     let shapes = [
         vec![t, Dim::Static(4)],
@@ -63,7 +63,7 @@ fn model(int32: bool, echo: bool) -> Vec<u8> {
         inputs,
         vec![y],
     );
-    n.domain = RUNTIME_DOMAIN.into();
+    n.set_domain(RUNTIME_DOMAIN);
     for (key, value) in [("depth", 4), ("block_size", 2), ("zero", 7)] {
         n.attributes.insert(key.into(), Attribute::Int(value));
     }

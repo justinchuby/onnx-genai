@@ -607,11 +607,11 @@ pub(crate) fn unsupported_reason(
     input_layouts: &[TensorLayout],
 ) -> Option<String> {
     let reject = || -> std::result::Result<(), String> {
-        if node.outputs.len() != 1 || !(2..=4).contains(&node.inputs.len()) {
+        if node.outputs().len() != 1 || !(2..=4).contains(&node.inputs().len()) {
             return Err("requires 2..=4 inputs and exactly 1 output".into());
         }
-        if node.inputs.first().is_none_or(Option::is_none)
-            || node.inputs.get(1).is_none_or(Option::is_none)
+        if node.inputs().first().is_none_or(Option::is_none)
+            || node.inputs().get(1).is_none_or(Option::is_none)
         {
             return Err("signal and frame_step inputs must be present".into());
         }
@@ -633,8 +633,8 @@ pub(crate) fn unsupported_reason(
                 input_shapes.get(1)
             ));
         }
-        let has_window = node.inputs.get(2).is_some_and(Option::is_some);
-        let has_frame_length = node.inputs.get(3).is_some_and(Option::is_some);
+        let has_window = node.inputs().get(2).is_some_and(Option::is_some);
+        let has_frame_length = node.inputs().get(3).is_some_and(Option::is_some);
         if !has_window && !has_frame_length {
             return Err("either optional window or frame_length must be provided".into());
         }
@@ -708,7 +708,7 @@ pub(crate) fn unsupported_reason(
                 ));
             }
         }
-        for (index, input) in node.inputs.iter().enumerate() {
+        for (index, input) in node.inputs().iter().enumerate() {
             if input.is_none() {
                 continue;
             }

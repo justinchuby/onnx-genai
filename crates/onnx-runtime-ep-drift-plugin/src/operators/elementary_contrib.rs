@@ -38,13 +38,13 @@ fn storage(dtype: DataType) -> Option<i32> {
 
 impl Spec {
     pub(super) fn claim(node: &Node, graph: &Graph, opset: u64) -> Option<Self> {
-        if node.domain != "com.microsoft" || opset < 1 {
+        if node.domain() != "com.microsoft" || opset < 1 {
             return None;
         }
-        let [Some(output)] = node.outputs.as_slice() else {
+        let [Some(output)] = node.outputs() else {
             return None;
         };
-        let x = graph.value(*node.inputs.first()?.as_ref()?);
+        let x = graph.value(*node.inputs().first()?.as_ref()?);
         let output = graph.value(*output);
         let alpha = |default| match node.attr("alpha") {
             None => Some(default),
@@ -63,7 +63,7 @@ impl Spec {
                     .all(|(a, b)| !matches!((a, b), (Dim::Static(a), Dim::Static(b)) if a != b))
         };
         let kind = storage(x.dtype())?;
-        let (op, name) = match (node.op_type.as_str(), node.inputs.as_slice()) {
+        let (op, name) = match (node.op_type.as_str(), node.inputs()) {
             ("QuickGelu", [Some(_)]) if kind < 3 => (
                 Op::QuickGelu {
                     alpha: alpha(1.702)?,

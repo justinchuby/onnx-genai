@@ -6,7 +6,7 @@ use onnx_runtime_ir::{DataType, Node, Shape};
 use super::{Backend, word_gather::WordGather};
 
 pub(super) fn matches(node: &Node, opset: u64) -> bool {
-    node.domain == "ai.onnx.ml" && opset >= 1 && node.op_type == "ArrayFeatureExtractor"
+    node.domain() == "ai.onnx.ml" && opset >= 1 && node.op_type == "ArrayFeatureExtractor"
 }
 
 fn failure(reason: impl std::fmt::Display) -> EpError {
@@ -23,8 +23,8 @@ fn data_width(dtype: DataType) -> Option<usize> {
 
 pub(super) fn admit(node: &Node, shapes: &[Shape], dtypes: &[DataType]) -> Result<()> {
     if !node.attributes.is_empty()
-        || !matches!(node.inputs.as_slice(), [Some(_), Some(_)])
-        || !matches!(node.outputs.as_slice(), [Some(_)])
+        || !matches!(node.inputs(), [Some(_), Some(_)])
+        || !matches!(node.outputs(), [Some(_)])
     {
         return Err(failure(
             "expects data, indices and a single output without attributes",

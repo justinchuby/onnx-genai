@@ -596,7 +596,7 @@ mod tests {
 
     fn kernel(silu: bool) -> Box<dyn Kernel> {
         let mut node = Node::new(NodeId(0), "CausalConvWithState", vec![], vec![]);
-        node.domain = "com.microsoft".to_string();
+        node.set_domain("com.microsoft");
         node.attributes
             .insert("ndim".to_string(), Attribute::Int(1));
         node.attributes.insert(
@@ -626,7 +626,7 @@ mod tests {
     fn optional_bias_and_state_default_to_zero() {
         // Without bias/state: a single-channel K=2 conv over [0, x] = pure taps.
         let mut node = Node::new(NodeId(0), "CausalConvWithState", vec![], vec![]);
-        node.domain = "com.microsoft".to_string();
+        node.set_domain("com.microsoft");
         node.attributes
             .insert("ndim".to_string(), Attribute::Int(1));
         node.attributes.insert(
@@ -654,7 +654,7 @@ mod tests {
         // with `direct_out = true` and `apply_silu_fused = true`. Pre-fill `y`
         // with NaN to catch any regression that skips writing `primary_output[0]`.
         let mut node = Node::new(NodeId(0), "CausalConvWithState", vec![], vec![]);
-        node.domain = "com.microsoft".to_string();
+        node.set_domain("com.microsoft");
         node.attributes.insert(
             "activation".to_string(),
             Attribute::String(b"silu".to_vec()),
@@ -713,7 +713,7 @@ mod tests {
     #[test]
     fn rejects_unknown_activation() {
         let mut node = Node::new(NodeId(0), "CausalConvWithState", vec![], vec![]);
-        node.domain = "com.microsoft".to_string();
+        node.set_domain("com.microsoft");
         node.attributes.insert(
             "activation".to_string(),
             Attribute::String(b"gelu".to_vec()),

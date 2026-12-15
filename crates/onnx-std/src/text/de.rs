@@ -86,7 +86,7 @@ impl<'a> Parser<'a> {
 
         let (graph_name, mut graph) = self.parse_graph()?;
         metadata.graph_name = graph_name;
-        graph.opset_imports = imports;
+        graph.set_opset_imports(imports);
         if self.pos != self.lines.len() {
             return self.fail(
                 self.lines[self.pos].number,
@@ -350,7 +350,7 @@ fn parse_node(
         return Err(parse_error(line.number, "node is missing an op type"));
     }
     let mut node = Node::new(NodeId(0), op_type, inputs, output_ids);
-    node.domain = domain;
+    node.set_domain(domain);
     node.attributes = attrs;
     Ok(graph.insert_node(node))
 }
@@ -670,8 +670,9 @@ fn attach_subgraph(
         name: name.clone(),
         index,
     };
-    graph.subgraphs.insert((node_id, key), subgraph.clone());
-    let attrs = &mut graph.node_mut(node_id).attributes;
+    graph.set_subgraph(node_id, key, subgraph.clone());
+    let mut node = graph.node_mut(node_id);
+    let attrs = node.attributes_mut();
     match index {
         None => {
             attrs.insert(name, Attribute::Graph(Box::new(subgraph)));
@@ -960,7 +961,7 @@ mod tests {
 
     fn node_by_op<'a>(graph: &'a Graph, op: &str) -> &'a Node {
         graph
-            .nodes
+            .nodes()
             .values()
             .find(|node| node.op_type == op)
             .unwrap()
@@ -969,13 +970,13 @@ mod tests {
     #[test]
     fn round_trips_simple_graph_and_domain_imports() {
         let mut graph = Graph::new();
-        graph.opset_imports.insert(String::new(), 21);
-        graph.opset_imports.insert("com.acme".into(), 3);
+        graph.set_opset_import(String::new(), 21);
+        graph.set_opset_import("com.acme", 3);
         let x = graph.create_named_value("X", DataType::Float32, static_shape([2, 3]));
         let y = graph.create_named_value("Y", DataType::Float32, static_shape([2, 3]));
         graph.add_input(x);
         let mut node = Node::new(NodeId(0), "CustomAdd", vec![Some(x)], vec![y]);
-        node.domain = "com.acme".into();
+        node.set_domain("com.acme");
         graph.insert_node(node);
         graph.add_output(y);
         let metadata = ModelMetadata {
@@ -988,19 +989,19 @@ mod tests {
         let parsed = from_text(&to_text(&model)).unwrap();
         assert_eq!(parsed.metadata.ir_version, 9);
         assert_eq!(parsed.metadata.graph_name, "compute");
-        assert_eq!(parsed.graph.opset_imports, model.graph.opset_imports);
+        assert_eq!(parsed.graph.opset_imports(), model.graph.opset_imports());
         assert_eq!(parsed.graph.inputs().len(), 1);
         assert_eq!(parsed.graph.outputs().len(), 1);
         let node = node_by_op(&parsed.graph, "CustomAdd");
-        assert_eq!(node.domain, "com.acme");
-        assert_eq!(node.inputs.len(), 1);
-        assert_eq!(node.outputs.len(), 1);
+        assert_eq!(node.domain(), "com.acme");
+        assert_eq!(node.inputs().len(), 1);
+        assert_eq!(node.outputs().len(), 1);
     }
 
     #[test]
     fn round_trips_lists_tensor_attribute_and_initializer_reference() {
         let mut graph = Graph::new();
-        graph.opset_imports.insert(String::new(), 21);
+        graph.set_opset_import(String::new(), 21);
         let x = graph.create_named_value("X", DataType::Float32, static_shape([2]));
         let w = graph.create_named_value("W", DataType::Float32, static_shape([2]));
         let y = graph.create_named_value("Y", DataType::Float32, static_shape([2]));
@@ -1052,7 +1053,7 @@ mod tests {
     #[test]
     fn round_trips_empty_typed_attribute_lists() {
         let mut graph = Graph::new();
-        graph.opset_imports.insert(String::new(), 21);
+        graph.set_opset_import(String::new(), 21);
         let x = graph.create_named_value("X", DataType::Float32, static_shape([2]));
         let y = graph.create_named_value("Y", DataType::Float32, static_shape([2]));
         graph.add_input(x);
@@ -1099,7 +1100,7 @@ mod tests {
         let case_zero = branch("case0_in", "case0_out", "Identity");
         let case_one = branch("case1_in", "case1_out", "Abs");
         let mut graph = Graph::new();
-        graph.opset_imports.insert(String::new(), 21);
+        graph.set_opset_import(String::new(), 21);
         let cond = graph.create_named_value("cond", DataType::Bool, static_shape([]));
         let out = graph.create_named_value("out", DataType::Float32, static_shape([2]));
         graph.add_input(cond);
@@ -1118,17 +1119,13 @@ mod tests {
         );
         let node_id = graph.insert_node(node);
         graph
-            .subgraphs
-            .insert((node_id, "then_branch".into()), then_branch);
+            .set_subgraph(node_id, "then_branch", then_branch);
         graph
-            .subgraphs
-            .insert((node_id, "else_branch".into()), else_branch);
+            .set_subgraph(node_id, "else_branch", else_branch);
         graph
-            .subgraphs
-            .insert((node_id, "cases[0]".into()), case_zero);
+            .set_subgraph(node_id, "cases[0]", case_zero);
         graph
-            .subgraphs
-            .insert((node_id, "cases[1]".into()), case_one);
+            .set_subgraph(node_id, "cases[1]", case_one);
         graph.add_output(out);
 
         let parsed = from_text(&to_text(&Model::new(graph))).unwrap();
@@ -1147,7 +1144,7 @@ mod tests {
                 if node_by_op(&graphs[0], "Identity").op_type == "Identity"
                     && node_by_op(&graphs[1], "Abs").op_type == "Abs"
         ));
-        assert_eq!(parsed.graph.subgraphs.len(), 4);
+        assert_eq!(parsed.graph.subgraphs().len(), 4);
     }
 
     #[test]

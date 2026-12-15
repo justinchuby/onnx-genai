@@ -94,7 +94,7 @@ fn node_violation(
 /// A stable display label for a node: its name, or `<op_type#id>` if anonymous.
 fn node_label(node: &onnx_runtime_ir::Node) -> String {
     if node.name.is_empty() {
-        format!("<{}#{}>", node.op_type, node.id.0)
+        format!("<{}#{}>", node.op_type, node.id().0)
     } else {
         node.name.clone()
     }
@@ -136,7 +136,7 @@ mod tests {
 
     fn if_model(subgraph: Graph, output_count: usize, include_else_branch: bool) -> Model {
         let mut graph = Graph::new();
-        graph.opset_imports.insert(String::new(), 21);
+        graph.set_opset_import(String::new(), 21);
         let cond = graph.create_named_value("cond", DataType::Bool, static_shape([]));
         let outputs = (0..output_count)
             .map(|index| {
@@ -161,12 +161,10 @@ mod tests {
         }
         let node_id = graph.insert_node(node);
         graph
-            .subgraphs
-            .insert((node_id, "then_branch".into()), subgraph.clone());
+            .set_subgraph(node_id, "then_branch", subgraph.clone());
         if include_else_branch {
             graph
-                .subgraphs
-                .insert((node_id, "else_branch".into()), subgraph);
+                .set_subgraph(node_id, "else_branch", subgraph);
         }
         for output in outputs {
             graph.add_output(output);
@@ -180,7 +178,7 @@ mod tests {
 
     fn one_node_model(op_type: &str, inputs: usize, outputs: usize) -> Model {
         let mut graph = Graph::new();
-        graph.opset_imports.insert(String::new(), 21);
+        graph.set_opset_import(String::new(), 21);
         let input_ids = (0..inputs)
             .map(|index| {
                 graph.create_named_value(
@@ -677,7 +675,7 @@ mod tests {
             vec![subgraph_output],
         ));
         subgraph.add_output(subgraph_output);
-        graph.subgraphs.insert((node_id, "body".into()), subgraph);
+        graph.set_subgraph(node_id, "body", subgraph);
         graph.add_output(final_output);
 
         assert!(
@@ -730,7 +728,7 @@ mod tests {
             vec![output],
         ));
         subgraph.add_output(output);
-        graph.subgraphs.insert((node_id, "body".into()), subgraph);
+        graph.set_subgraph(node_id, "body", subgraph);
 
         assert!(
             rule.check(&Model::new(graph), &ValidationContext::default())
@@ -794,7 +792,7 @@ mod tests {
     fn schema_type_constraints_skip_unknown_placeholder_types() {
         let rule = TypeConstraintSatisfiedRule;
         let mut graph = Graph::new();
-        graph.opset_imports.insert(String::new(), 21);
+        graph.set_opset_import(String::new(), 21);
         let input = graph.create_named_value("X", DataType::Int64, static_shape([1]));
         let output = graph.create_named_value("Y", DataType::Float32, Vec::new());
         graph.mark_value_type_unknown(output);
@@ -818,7 +816,7 @@ mod tests {
     fn schema_type_constraint_violation_is_flagged() {
         let rule = TypeConstraintSatisfiedRule;
         let mut graph = Graph::new();
-        graph.opset_imports.insert(String::new(), 21);
+        graph.set_opset_import(String::new(), 21);
         let input = graph.create_named_value("X", DataType::Int64, static_shape([1]));
         let output = graph.create_named_value("Y", DataType::Int64, static_shape([1]));
         graph.add_input(input);
@@ -846,7 +844,7 @@ mod tests {
     #[test]
     fn concrete_schema_input_type_is_enforced() {
         let mut graph = Graph::new();
-        graph.opset_imports.insert(String::new(), 24);
+        graph.set_opset_import(String::new(), 24);
         let data = graph.create_named_value("data", DataType::Float32, static_shape([2]));
         let shape = graph.create_named_value("shape", DataType::Float32, static_shape([1]));
         let output = graph.create_named_value("output", DataType::Float32, static_shape([2]));
@@ -878,7 +876,7 @@ mod tests {
         for op_type in ["Elu", "HardSigmoid", "Selu", "Softplus", "Softsign"] {
             let model = |opset| {
                 let mut graph = Graph::new();
-                graph.opset_imports.insert(String::new(), opset);
+                graph.set_opset_import(String::new(), opset);
                 let input = graph.create_named_value("X", DataType::BFloat16, static_shape([2]));
                 let output = graph.create_named_value("Y", DataType::BFloat16, static_shape([2]));
                 graph.add_input(input);
@@ -1337,7 +1335,7 @@ mod tests {
     #[test]
     fn present_opset_import_passes() {
         let mut g = Graph::new();
-        g.opset_imports.insert(String::new(), 21);
+        g.set_opset_import(String::new(), 21);
         let x = g.create_named_value("X", DataType::Float32, static_shape([2]));
         let y = g.create_named_value("Y", DataType::Float32, static_shape([2]));
         g.add_input(x);
@@ -1353,7 +1351,7 @@ mod tests {
     fn duplicate_value_name_is_flagged() {
         let rule = DuplicateValueNameRule;
         let mut g = Graph::new();
-        g.opset_imports.insert(String::new(), 21);
+        g.set_opset_import(String::new(), 21);
         // Two distinct values that share the name "dup".
         g.create_named_value("dup", DataType::Float32, static_shape([1]));
         g.create_named_value("dup", DataType::Float32, static_shape([1]));
@@ -1391,7 +1389,7 @@ mod tests {
         let y = subgraph.create_named_value("y", DataType::Float32, static_shape([1]));
         subgraph.add_input(x);
         let mut node = Node::new(NodeId(0), "Custom", vec![Some(x)], vec![y]);
-        node.domain = "example.custom".into();
+        node.set_domain("example.custom");
         subgraph.insert_node(node);
         subgraph.add_output(y);
 
@@ -1465,7 +1463,7 @@ mod tests {
             ("RMSNormalization", 2),
         ] {
             let mut model = one_node_model(op_type, inputs, 1);
-            model.graph.opset_imports.insert(String::new(), 24);
+            model.graph.set_opset_import(String::new(), 24);
             if matches!(op_type, "ArgMax" | "ArgMin") {
                 let output = model.graph.outputs()[0];
                 model.graph.value_mut(output).set_dtype(DataType::Int64);
@@ -1497,7 +1495,7 @@ mod tests {
             ("Split", 1, 2, vec![], vec![], vec![], vec![]),
         ] {
             let mut model = one_node_model(op_type, inputs, outputs);
-            model.graph.opset_imports.insert(String::new(), 25);
+            model.graph.set_opset_import(String::new(), 25);
             for index in int64_inputs {
                 let value = model.graph.inputs()[index];
                 model.graph.value_mut(value).set_dtype(DataType::Int64);
@@ -1525,17 +1523,17 @@ mod tests {
         }
 
         let mut cast = one_node_model("Cast", 1, 1);
-        cast.graph.opset_imports.insert(String::new(), 25);
+        cast.graph.set_opset_import(String::new(), 25);
         let output = cast.graph.outputs()[0];
         cast.graph.value_mut(output).set_dtype(DataType::Int64);
-        let node = cast.graph.nodes.keys().next().unwrap();
-        cast.graph.node_mut(node).attributes.insert(
+        let node = cast.graph.nodes().keys().next().unwrap();
+        cast.graph.node_mut(node).attributes_mut().insert(
             "to".into(),
             Attribute::Int(i64::from(DataType::Int64.to_onnx())),
         );
         assert!(cast.validate().is_valid());
 
-        cast.graph.node_mut(node).attributes.remove("to");
+        cast.graph.node_mut(node).attributes_mut().remove("to");
         assert!(cast.validate().violations.iter().any(|violation| {
             violation.rule_id == "schema.node_conforms"
                 && violation.message.contains("required attribute 'to'")
@@ -1552,7 +1550,7 @@ mod tests {
             ("ConstantOfShape", 1, vec![0]),
         ] {
             let mut model = one_node_model(op_type, inputs, 1);
-            model.graph.opset_imports.insert(String::new(), 25);
+            model.graph.set_opset_import(String::new(), 25);
             for index in int64_inputs {
                 let value = model.graph.inputs()[index];
                 model.graph.value_mut(value).set_dtype(DataType::Int64);
@@ -1566,12 +1564,12 @@ mod tests {
         }
 
         let mut pad_with_axes = one_node_model("Pad", 4, 1);
-        pad_with_axes.graph.opset_imports.insert(String::new(), 25);
+        pad_with_axes.graph.set_opset_import(String::new(), 25);
         let pads = pad_with_axes.graph.inputs()[1];
         let axes = pad_with_axes.graph.inputs()[3];
         pad_with_axes.graph.value_mut(pads).set_dtype(DataType::Int64);
         pad_with_axes.graph.value_mut(axes).set_dtype(DataType::Int32);
-        let node = pad_with_axes.graph.nodes.keys().next().unwrap();
+        let node = pad_with_axes.graph.nodes().keys().next().unwrap();
         pad_with_axes.graph.replace_input(node, 2, None);
         assert!(
             pad_with_axes.validate().is_valid(),
@@ -1583,12 +1581,12 @@ mod tests {
     fn round_seven_schemas_accept_official_minimal_forms() {
         for op_type in ["MaxPool", "AveragePool"] {
             let mut model = one_node_model(op_type, 1, 1);
-            model.graph.opset_imports.insert(String::new(), 25);
-            let node = model.graph.nodes.keys().next().unwrap();
+            model.graph.set_opset_import(String::new(), 25);
+            let node = model.graph.nodes().keys().next().unwrap();
             model
                 .graph
                 .node_mut(node)
-                .attributes
+                .attributes_mut()
                 .insert("kernel_shape".into(), Attribute::Ints(vec![1]));
             assert!(
                 model.validate().is_valid(),
@@ -1598,34 +1596,33 @@ mod tests {
 
         for op_type in ["GlobalAveragePool", "GlobalMaxPool"] {
             let mut model = one_node_model(op_type, 1, 1);
-            model.graph.opset_imports.insert(String::new(), 25);
+            model.graph.set_opset_import(String::new(), 25);
             assert!(model.validate().is_valid(), "{op_type}");
         }
 
         let mut max_pool_indices = one_node_model("MaxPool", 1, 2);
         max_pool_indices
             .graph
-            .opset_imports
-            .insert(String::new(), 25);
-        let node = max_pool_indices.graph.nodes.keys().next().unwrap();
+            .set_opset_import(String::new(), 25);
+        let node = max_pool_indices.graph.nodes().keys().next().unwrap();
         max_pool_indices
             .graph
             .node_mut(node)
-            .attributes
+            .attributes_mut()
             .insert("kernel_shape".into(), Attribute::Ints(vec![1]));
         let indices = max_pool_indices.graph.outputs()[1];
         max_pool_indices.graph.value_mut(indices).set_dtype(DataType::Int64);
         assert!(max_pool_indices.validate().is_valid());
 
         let mut resize = one_node_model("Resize", 1, 1);
-        resize.graph.opset_imports.insert(String::new(), 25);
+        resize.graph.set_opset_import(String::new(), 25);
         assert!(
             resize.validate().is_valid(),
             "the official checker schema does not require either optional input"
         );
 
         let mut quantize = one_node_model("QuantizeLinear", 2, 1);
-        quantize.graph.opset_imports.insert(String::new(), 25);
+        quantize.graph.set_opset_import(String::new(), 25);
         let output = quantize.graph.outputs()[0];
         quantize.graph.value_mut(output).set_dtype(DataType::Uint8);
         assert!(
@@ -1634,7 +1631,7 @@ mod tests {
         );
 
         let mut dequantize = one_node_model("DequantizeLinear", 2, 1);
-        dequantize.graph.opset_imports.insert(String::new(), 25);
+        dequantize.graph.set_opset_import(String::new(), 25);
         let input = dequantize.graph.inputs()[0];
         dequantize.graph.value_mut(input).set_dtype(DataType::Uint8);
         assert!(
@@ -1643,7 +1640,7 @@ mod tests {
         );
 
         let mut dynamic = one_node_model("DynamicQuantizeLinear", 1, 3);
-        dynamic.graph.opset_imports.insert(String::new(), 25);
+        dynamic.graph.set_opset_import(String::new(), 25);
         for output in [dynamic.graph.outputs()[0], dynamic.graph.outputs()[2]] {
             dynamic.graph.value_mut(output).set_dtype(DataType::Uint8);
         }
@@ -1654,13 +1651,13 @@ mod tests {
     fn window_pool_bfloat16_starts_at_opset_22() {
         for op_type in ["AveragePool", "MaxPool"] {
             let mut model = one_node_model(op_type, 1, 1);
-            let node = model.graph.nodes.keys().next().unwrap();
+            let node = model.graph.nodes().keys().next().unwrap();
             model
                 .graph
                 .node_mut(node)
-                .attributes
+                .attributes_mut()
                 .insert("kernel_shape".into(), Attribute::Ints(vec![1]));
-            model.graph.opset_imports.insert(String::new(), 21);
+            model.graph.set_opset_import(String::new(), 21);
             assert!(
                 model.validate().is_valid(),
                 "{op_type}-21 must preserve its legacy float32 schema"
@@ -1673,7 +1670,7 @@ mod tests {
                 !model.validate().is_valid(),
                 "{op_type}-21 must reject bfloat16"
             );
-            model.graph.opset_imports.insert(String::new(), 22);
+            model.graph.set_opset_import(String::new(), 22);
             assert!(
                 model.validate().is_valid(),
                 "{op_type}-22 must accept bfloat16"
@@ -1706,10 +1703,10 @@ mod tests {
     #[test]
     fn schema_rule_checks_arity_required_and_typed_attributes() {
         let mut model = one_node_model("Gemm", 1, 2);
-        let node_id = model.graph.nodes.iter().next().unwrap().0;
-        let node = model.graph.node_mut(node_id);
-        node.attributes.insert("alpha".into(), Attribute::Int(1));
-        node.attributes.insert("unknown".into(), Attribute::Int(1));
+        let node_id = model.graph.nodes().iter().next().unwrap().0;
+        let mut node = model.graph.node_mut(node_id);
+        node.attributes_mut().insert("alpha".into(), Attribute::Int(1));
+        node.attributes_mut().insert("unknown".into(), Attribute::Int(1));
         let result = model.validate();
         let messages = result
             .violations
@@ -1746,7 +1743,7 @@ outputs: [{ name: Y, type_str: T }]
         let mut schemas = SchemaRegistry::new();
         schemas.load_yaml(yaml).unwrap();
         let mut model = one_node_model("NeedsAxis", 1, 1);
-        model.graph.opset_imports.insert(String::new(), 13);
+        model.graph.set_opset_import(String::new(), 13);
         let checker = super::super::OnnxChecker::with_schema_registry(schemas.clone());
         let result = checker.check(&model);
         assert!(result.violations.iter().any(|violation| {
@@ -1754,7 +1751,7 @@ outputs: [{ name: Y, type_str: T }]
                 && violation.message.contains("required attribute 'axis'")
         }));
 
-        model.graph.opset_imports.insert(String::new(), 21);
+        model.graph.set_opset_import(String::new(), 21);
         let result = super::super::OnnxChecker::with_schema_registry(schemas).check(&model);
         assert!(result.violations.iter().any(|violation| {
             violation.rule_id == "schema.node_conforms"

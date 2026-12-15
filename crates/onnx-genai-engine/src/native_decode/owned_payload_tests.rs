@@ -193,7 +193,7 @@ fn actual_routed_numeric_views_preserve_transposed_and_padded_layouts_under_admi
         let mut graph = original.graph().clone();
         drop(original);
         let ports = graph
-            .values
+            .values()
             .iter()
             .filter_map(|(id, value)| {
                 matches!(

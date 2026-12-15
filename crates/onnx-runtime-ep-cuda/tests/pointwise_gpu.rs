@@ -240,7 +240,7 @@ fn run_predicate(
         ep.device_id(),
     );
     let mut graph = Graph::new();
-    graph.opset_imports.insert(String::new(), 17);
+    graph.set_opset_import(String::new(), 17);
     let a_value = graph.create_named_value("a", dtype, static_shape(a_shape.iter().copied()));
     let b_value = graph.create_named_value("b", dtype, static_shape(b_shape.iter().copied()));
     let y_value =

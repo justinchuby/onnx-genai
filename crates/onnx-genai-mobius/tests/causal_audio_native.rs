@@ -195,14 +195,14 @@ fn run(path: &std::path::Path, packed: bool) {
         assert!(
             session
                 .graph()
-                .nodes
+                .nodes()
                 .iter()
                 .any(|(_, n)| n.op_type == "BlockQuantizedMatMul")
         );
         assert!(
             !session
                 .graph()
-                .nodes
+                .nodes()
                 .iter()
                 .any(|(_, n)| n.op_type == "DequantizePacked")
         );
@@ -423,14 +423,14 @@ fn run_codec(path: &std::path::Path, packed: bool) {
         assert!(
             session
                 .graph()
-                .nodes
+                .nodes()
                 .iter()
                 .any(|(_, n)| n.op_type == "BlockQuantizedMatMul")
         );
         assert!(
             !session
                 .graph()
-                .nodes
+                .nodes()
                 .iter()
                 .any(|(_, n)| n.op_type == "DequantizePacked")
         );
@@ -772,20 +772,20 @@ fn run_depth(path: &std::path::Path, expected: Option<&BTreeMap<String, Vec<f32>
     if expected.is_none() {
         assert!(
             pass.graph()
-                .nodes
+                .nodes()
                 .iter()
                 .any(|(_, n)| n.op_type == "DequantizePackedGather")
         );
         assert!(
             pass.graph()
-                .nodes
+                .nodes()
                 .iter()
                 .any(|(_, n)| n.op_type == "PackedGroupedMatMul")
         );
         assert!(
             !pass
                 .graph()
-                .nodes
+                .nodes()
                 .iter()
                 .any(|(_, n)| n.op_type == "DequantizePacked")
         );

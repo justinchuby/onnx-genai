@@ -1024,11 +1024,11 @@ pub(crate) fn resolve_nested_weights(
         }
         resolve_nested_weights(graph, model_dir, store)
     }
-    for child in graph.subgraphs.values_mut() {
+    for child in graph.subgraph_values_mut() {
         body(child, model_dir, store)?;
     }
-    for node in graph.nodes.values_mut() {
-        for attribute in node.attributes.values_mut() {
+    for mut node in graph.nodes_mut() {
+        for attribute in node.attributes_mut().values_mut() {
             match attribute {
                 onnx_runtime_ir::Attribute::Graph(child) => body(child, model_dir, store)?,
                 onnx_runtime_ir::Attribute::Graphs(children) => {

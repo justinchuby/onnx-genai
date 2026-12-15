@@ -94,7 +94,7 @@ pub fn target_greedy_map(root: &Path) -> anyhow::Result<Vec<i64>> {
         &onnx_runtime_loader::OnnxLoadLimits::default(),
     )?;
     let (id, _) = graph
-        .values
+        .values()
         .iter()
         .find(|(_, value)| value.name.as_deref() == Some("lm_table"))
         .expect("the target declares an lm_table initializer");

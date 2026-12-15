@@ -21,7 +21,7 @@ const TOPK_SLOTS: usize = MAX_FAST_TOP_K; // 64
 const TOPK_BUF: usize = TOPK_SLOTS * 2; // 128
 
 pub(crate) fn matches(node: &Node) -> bool {
-    node.domain == RUNTIME_DOMAIN && node.op_type == sample_logits::OP && node.version == Some(1)
+    node.domain() == RUNTIME_DOMAIN && node.op_type == sample_logits::OP && node.version == Some(1)
 }
 
 pub(crate) fn admit(shapes: &[Shape], dtypes: &[DataType]) -> bool {
@@ -552,7 +552,7 @@ impl Kernel for SampleLogitsKernel {
             .is_none_or(|(shape, _)| shape.as_slice() != logits.shape)
         {
             let mut g = onnx_runtime_ir::Graph::new();
-            g.opset_imports.insert(RUNTIME_DOMAIN.into(), 1);
+            g.set_opset_import(RUNTIME_DOMAIN, 1);
             let l_shape = Shape::from(
                 logits
                     .shape
@@ -575,7 +575,7 @@ impl Kernel for SampleLogitsKernel {
                 vec![Some(l_id), Some(p_id)],
                 vec![r_id],
             );
-            n.domain = RUNTIME_DOMAIN.into();
+            n.set_domain(RUNTIME_DOMAIN);
             n.version = Some(1);
             g.insert_node(n);
             let kernel = crate::drift::graph::prepare(self.backend.primitive_api.clone(), &g)?;

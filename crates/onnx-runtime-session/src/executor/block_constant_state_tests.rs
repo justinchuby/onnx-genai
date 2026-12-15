@@ -67,8 +67,8 @@ fn block_weight_state_is_node_scoped_across_shapes_eviction_and_sessions() {
         for nodes in [1usize, 2] {
             let mut graph = streamed_workspace_graph();
             let original = graph.node(NodeId(0)).clone();
-            let packed = original.inputs[1].unwrap();
-            let shape = graph.value(original.outputs[0].unwrap()).shape().to_vec();
+            let packed = original.inputs()[1].unwrap();
+            let shape = graph.value(original.outputs()[0].unwrap()).shape().to_vec();
             for index in 1..nodes {
                 let output = graph.create_named_value(
                     format!("peer_{index}"),
@@ -76,8 +76,8 @@ fn block_weight_state_is_node_scoped_across_shapes_eviction_and_sessions() {
                     shape.clone(),
                 );
                 let mut node = original.clone();
-                node.id = NodeId(index as u32);
-                node.outputs = vec![Some(output)];
+                node.set_id(NodeId(index as u32));
+                node.set_outputs(vec![Some(output)]);
                 graph.insert_node(node);
                 graph.add_output(output);
             }

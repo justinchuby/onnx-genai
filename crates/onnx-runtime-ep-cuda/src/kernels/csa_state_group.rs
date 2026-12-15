@@ -173,8 +173,8 @@ impl CsaStateGroupDescriptor {
             device_count,
             // Frozen v1 threads the compressed records as input 6 and the carry
             // as input 7; a node missing either has no state edge to thread.
-            has_compressed_state: node.inputs.get(6).map(Option::is_some).unwrap_or(false),
-            has_carry_state: node.inputs.get(7).map(Option::is_some).unwrap_or(false),
+            has_compressed_state: node.inputs().get(6).map(Option::is_some).unwrap_or(false),
+            has_carry_state: node.inputs().get(7).map(Option::is_some).unwrap_or(false),
         })
     }
 
@@ -272,7 +272,7 @@ mod tests {
             .map(|_| Some(onnx_runtime_ir::ValueId(0)))
             .collect();
         let mut node = Node::new(NodeId(0), "CompressedSparseAttention", inputs, vec![]);
-        node.domain = "pkg.nxrt._private".into();
+        node.set_domain("pkg.nxrt._private");
         node.attributes
             .insert("compression_ratio".into(), Attribute::Int(128));
         node.attributes

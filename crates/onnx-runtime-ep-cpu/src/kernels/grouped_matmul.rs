@@ -24,7 +24,7 @@ impl KernelFactory for Factory {
         // This driver's tensor boundary is FLOAT. Preserve other native
         // floating-point capabilities without casting their arithmetic.
         if node
-            .inputs
+            .inputs()
             .first()
             .copied()
             .flatten()
@@ -34,7 +34,7 @@ impl KernelFactory for Factory {
             return Ok(None);
         }
         if node
-            .inputs
+            .inputs()
             .get(1)
             .copied()
             .flatten()
@@ -54,7 +54,7 @@ impl KernelFactory for Factory {
         onnx_runtime_ep_api::NodeWeightDelivery::Atomic(onnx_runtime_ep_api::AtomicWeightBank::new(
             vec![1, 3]
                 .into_iter()
-                .filter(|&slot| slot < node.inputs.len())
+                .filter(|&slot| slot < node.inputs().len())
                 .collect(),
             onnx_runtime_ep_api::LazyWeightDelivery::Resident,
         ))
@@ -164,7 +164,7 @@ impl KernelFactory for AffineFactory {
     ) -> Result<Option<Box<dyn onnx_runtime_ep_api::ExpertProgramBuilder>>> {
         // Empty expert banks retain the native validation/read-free contract.
         if node
-            .inputs
+            .inputs()
             .get(1)
             .copied()
             .flatten()
@@ -184,7 +184,7 @@ impl KernelFactory for AffineFactory {
         onnx_runtime_ep_api::NodeWeightDelivery::Atomic(onnx_runtime_ep_api::AtomicWeightBank::new(
             vec![1, 3, 4]
                 .into_iter()
-                .filter(|&slot| slot < node.inputs.len())
+                .filter(|&slot| slot < node.inputs().len())
                 .collect(),
             onnx_runtime_ep_api::LazyWeightDelivery::Resident,
         ))
@@ -221,7 +221,7 @@ impl KernelFactory for PackedFactory {
         // The original kernel preserves its read-free result or zero-K route validation.
         // This expert program snapshots one activation per token.
         let per_route = node
-            .inputs
+            .inputs()
             .first()
             .copied()
             .flatten()
@@ -244,7 +244,7 @@ impl KernelFactory for PackedFactory {
         onnx_runtime_ep_api::NodeWeightDelivery::Atomic(onnx_runtime_ep_api::AtomicWeightBank::new(
             vec![1]
                 .into_iter()
-                .filter(|&slot| slot < node.inputs.len())
+                .filter(|&slot| slot < node.inputs().len())
                 .collect(),
             onnx_runtime_ep_api::LazyWeightDelivery::Resident,
         ))
@@ -430,7 +430,7 @@ mod dense_placement_capability_tests {
 
     fn graph(dtype: DataType, bank: [usize; 3]) -> (Graph, Node) {
         let mut graph = Graph::new();
-        graph.opset_imports.insert(String::new(), 29);
+        graph.set_opset_import(String::new(), 29);
         let x = graph.create_value(dtype, static_shape([1, bank[1]]));
         let w = graph.create_value(dtype, static_shape(bank));
         let ids = graph.create_value(DataType::Int64, static_shape([1, 1]));

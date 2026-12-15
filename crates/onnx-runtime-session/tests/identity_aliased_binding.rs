@@ -3,7 +3,7 @@ use onnx_runtime_session::InferenceSession;
 #[test]
 fn public_identity_binding_can_share_input_output_backing_without_workspace() {
     let mut graph = Graph::new();
-    graph.opset_imports.insert(String::new(), 13);
+    graph.set_opset_import(String::new(), 13);
     let x = graph.create_named_value("X", DataType::Float32, static_shape([2, 4]));
     graph.add_input(x);
     let y = graph.create_named_value("Y", DataType::Float32, static_shape([2, 4]));

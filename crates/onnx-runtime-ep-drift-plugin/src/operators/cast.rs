@@ -4,8 +4,8 @@ pub(super) fn is_cast_like(node: &Node, opset: u64) -> bool {
     node.is_default_domain()
         && node.op_type == "CastLike"
         && opset >= 15
-        && matches!(node.inputs.as_slice(), [Some(_), Some(_)])
-        && matches!(node.outputs.as_slice(), [Some(_)])
+        && matches!(node.inputs(), [Some(_), Some(_)])
+        && matches!(node.outputs(), [Some(_)])
         && node.attributes.iter().all(|(name, attr)| {
             opset >= 19 && name == "saturate" && matches!(attr.as_int(), Some(0 | 1))
         })
@@ -66,8 +66,8 @@ pub(super) fn cast_target(node: &Node, opset: u64) -> Option<DataType> {
         || !node.is_default_domain()
         || node.op_type != "Cast"
         || opset < 6
-        || !matches!(node.inputs.as_slice(), [Some(_)])
-        || node.outputs.len() != 1
+        || !matches!(node.inputs(), [Some(_)])
+        || node.outputs().len() != 1
         || !node.attributes.iter().all(|(name, attr)| {
             name == "to"
                 || (opset >= 19 && name == "saturate" && matches!(attr.as_int(), Some(0 | 1)))

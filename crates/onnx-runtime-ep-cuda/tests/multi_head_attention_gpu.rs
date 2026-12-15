@@ -583,7 +583,7 @@ fn mha_prepared_workspace_reuses_backing_and_preserves_present_output_holes() {
             vec![Some(ValueId(0)), Some(ValueId(1)), Some(ValueId(2))],
             outputs,
         );
-        node.domain = DOMAIN.into();
+        node.set_domain(DOMAIN);
         node.attributes
             .insert("num_heads".into(), Attribute::Int(1));
         node

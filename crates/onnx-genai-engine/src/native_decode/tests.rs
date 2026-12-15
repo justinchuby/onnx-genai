@@ -526,7 +526,7 @@ fn insert_op(
 
 pub(super) fn tiny_decoder(last_token_logits: bool) -> InferenceSession {
     let mut graph = Graph::new();
-    graph.opset_imports.insert(String::new(), 11);
+    graph.set_opset_import(String::new(), 11);
     let batch = graph.intern_symbol("batch");
     let sequence = graph.intern_symbol("sequence");
     let total = graph.intern_symbol("total");
@@ -662,7 +662,7 @@ pub(super) fn tiny_decoder(last_token_logits: bool) -> InferenceSession {
 /// I/O fallback can classify them without a declared `io:` block.
 fn tiny_hybrid_decoder() -> InferenceSession {
     let mut graph = Graph::new();
-    graph.opset_imports.insert(String::new(), 11);
+    graph.set_opset_import(String::new(), 11);
     let batch = graph.intern_symbol("batch");
     let sequence = graph.intern_symbol("sequence");
     let total = graph.intern_symbol("total");
@@ -820,7 +820,7 @@ fn tiny_hybrid_decoder() -> InferenceSession {
 /// the model exercises the mixed recurrent + attention rewind seam.
 fn mutating_hybrid_decoder() -> InferenceSession {
     let mut graph = Graph::new();
-    graph.opset_imports.insert(String::new(), 13);
+    graph.set_opset_import(String::new(), 13);
     let batch = graph.intern_symbol("batch");
     let sequence = graph.intern_symbol("sequence");
     let total = graph.intern_symbol("total");
@@ -1282,7 +1282,7 @@ fn cpu_hybrid_exact_checkpoint_resumes_pending_token_without_replay() -> anyhow:
 /// restore contract is load-bearing for the emitted logits, not only the state.
 pub(crate) fn state_coupled_hybrid_decoder() -> InferenceSession {
     let mut graph = Graph::new();
-    graph.opset_imports.insert(String::new(), 13);
+    graph.set_opset_import(String::new(), 13);
     let batch = graph.intern_symbol("batch");
     let sequence = graph.intern_symbol("sequence");
     let total = graph.intern_symbol("total");
@@ -1616,7 +1616,7 @@ fn fixed_attention_context_refusal_preserves_committed_history() -> anyhow::Resu
 
     fn decoder(capacity: usize) -> anyhow::Result<NativeDecodeSession> {
         let mut graph = Graph::new();
-        graph.opset_imports.insert(String::new(), 11);
+        graph.set_opset_import(String::new(), 11);
         let batch = graph.intern_symbol("batch");
         let rows = graph.intern_symbol("rows");
         let step_shape = vec![batch.into(), rows.into()];
@@ -1945,7 +1945,7 @@ fn native_decoder_requires_explicit_ambiguous_io() {
 
 pub(super) fn tiny_embedding_target(with_routed_input: bool) -> InferenceSession {
     let mut graph = Graph::new();
-    graph.opset_imports.insert(String::new(), 11);
+    graph.set_opset_import(String::new(), 11);
     let batch = graph.intern_symbol("batch");
     let sequence = graph.intern_symbol("sequence");
     let total = graph.intern_symbol("total");
@@ -2022,7 +2022,7 @@ pub(super) fn tiny_embedding_target(with_routed_input: bool) -> InferenceSession
 
 fn tiny_step_producer() -> InferenceSession {
     let mut graph = Graph::new();
-    graph.opset_imports.insert(String::new(), 13);
+    graph.set_opset_import(String::new(), 13);
     let input = graph.create_named_value(
         "producer_input",
         DataType::Float32,
@@ -4622,8 +4622,8 @@ fn graph_with_gqa_consuming_past(
     add_shape_consumer: bool,
 ) -> Graph {
     let mut graph = Graph::new();
-    graph.opset_imports.insert(String::new(), 11);
-    graph.opset_imports.insert("com.microsoft".to_string(), 1);
+    graph.set_opset_import(String::new(), 11);
+    graph.set_opset_import("com.microsoft", 1);
     let batch = graph.intern_symbol("batch");
     let past = graph.intern_symbol("past");
     let q = graph.create_named_value(
@@ -4665,7 +4665,7 @@ fn graph_with_gqa_consuming_past(
         vec![Some(q), None, None, Some(past_key), Some(past_val)],
         vec![attn_out, present_key, present_val],
     );
-    node.domain = "com.microsoft".to_string();
+    node.set_domain("com.microsoft");
     graph.insert_node(node);
     if add_shape_consumer {
         let shape_out = graph.create_named_value("past_shape", DataType::Int64, vec![4.into()]);
@@ -5983,14 +5983,14 @@ fn request_static_decoder_from(
         .find(|&id| graph.value(id).name.as_deref() == Some("logits"))
         .unwrap();
     let producer = graph.value(logits).producer().unwrap();
-    let mut node = graph.node(producer).clone();
     let original = graph.create_value(DataType::Float32, graph.value(logits).shape().to_vec());
-    *node
-        .outputs
-        .iter_mut()
-        .find(|output| **output == Some(logits))
-        .unwrap() = Some(original);
-    graph.replace_node(producer, node);
+    let out_idx = graph
+        .node(producer)
+        .outputs()
+        .iter()
+        .position(|output| *output == Some(logits))
+        .unwrap();
+    graph.replace_output(producer, out_idx, Some(original));
     let conditioning =
         graph.create_named_value("explicit.conditioning", DataType::Float32, static_shape([]));
     graph.add_input(conditioning);
@@ -6005,7 +6005,7 @@ fn request_static_decoder_from(
         .find(|&id| graph.value(id).name.as_deref() == Some(kv_outputs[0].as_str()))
         .unwrap();
     let concat = graph.value(present_key).producer().unwrap();
-    let current = graph.node(concat).inputs[1].unwrap();
+    let current = graph.node(concat).inputs()[1].unwrap();
     let conditioned_current =
         graph.create_value(DataType::Float32, graph.value(current).shape().to_vec());
     insert_op(
@@ -6025,7 +6025,7 @@ fn request_static_decoder_from(
             let producer = graph.value(output).producer().unwrap();
             let mut node = graph.node(producer).clone();
             assert_eq!(node.op_type, "Concat");
-            node.inputs[1] = Some(conditioned_current);
+            node.set_input(1, Some(conditioned_current));
             graph.replace_node(producer, node);
         }
     }
@@ -6586,15 +6586,15 @@ fn request_static_recurrent_snapshots_refuse_mixed_conditioning_before_writes() 
         .find(|&id| graph.value(id).name.as_deref() == Some("input_ids"))
         .unwrap();
     let cast_node = graph
-        .nodes
+        .nodes()
         .iter()
-        .find(|(_, node)| node.op_type == "Cast" && node.inputs.first() == Some(&Some(token)))
+        .find(|(_, node)| node.op_type == "Cast" && node.inputs().first() == Some(&Some(token)))
         .map(|(id, _)| id)
         .unwrap();
-    let cast = graph.node(cast_node).outputs[0].unwrap();
+    let cast = graph.node(cast_node).outputs()[0].unwrap();
     let raw = graph.create_value(DataType::Float32, graph.value(cast).shape().to_vec());
     let mut node = graph.node(cast_node).clone();
-    node.outputs[0] = Some(raw);
+    node.set_output(0, Some(raw));
     graph.replace_node(cast_node, node);
     let conditioning =
         graph.create_named_value("explicit.conditioning", DataType::Float32, static_shape([]));
@@ -6677,13 +6677,13 @@ fn automatic_parameter_decoder(
         .unwrap();
     let producer = graph.value(logits).producer().unwrap();
     let scalar = graph.create_value(DataType::Float32, graph.value(logits).shape().to_vec());
-    let mut node = graph.node(producer).clone();
-    *node
-        .outputs
-        .iter_mut()
-        .find(|output| **output == Some(logits))
-        .unwrap() = Some(scalar);
-    graph.replace_node(producer, node);
+    let out_idx = graph
+        .node(producer)
+        .outputs()
+        .iter()
+        .position(|output| *output == Some(logits))
+        .unwrap();
+    graph.replace_output(producer, out_idx, Some(scalar));
     let two = graph.create_named_value("source.literal.two", DataType::Float32, static_shape([]));
     graph.set_initializer(
         two,
@@ -6727,13 +6727,13 @@ fn automatic_parameter_decoder(
             },
         ))),
     );
-    graph.value_mut(weight).initializer_metadata_props.push(
+    graph.value_mut(weight).initializer_metadata_props_mut().push(
         onnx_runtime_ir::onnx::StringStringEntryProto {
             key: "explicit.source.axes".into(),
             value: stored_axes.into(),
         },
     );
-    graph.value_mut(weight).initializer_metadata_props.push(
+    graph.value_mut(weight).initializer_metadata_props_mut().push(
         onnx_runtime_ir::onnx::StringStringEntryProto {
             key: "export.original.parameter".into(),
             value: "模块.投影.weight".into(),
@@ -7373,13 +7373,13 @@ fn automatic_two_parameter_decoder(
         .unwrap();
     let producer = graph.value(logits).producer().unwrap();
     let scalar = graph.create_value(DataType::Float32, graph.value(logits).shape().to_vec());
-    let mut node = graph.node(producer).clone();
-    *node
-        .outputs
-        .iter_mut()
-        .find(|output| **output == Some(logits))
-        .unwrap() = Some(scalar);
-    graph.replace_node(producer, node);
+    let out_idx = graph
+        .node(producer)
+        .outputs()
+        .iter()
+        .position(|output| *output == Some(logits))
+        .unwrap();
+    graph.replace_output(producer, out_idx, Some(scalar));
     let two = graph.create_named_value("source.literal.two", DataType::Float32, static_shape([]));
     graph.set_initializer(
         two,
@@ -7423,13 +7423,13 @@ fn automatic_two_parameter_decoder(
             },
         ))),
     );
-    graph.value_mut(weight).initializer_metadata_props.push(
+    graph.value_mut(weight).initializer_metadata_props_mut().push(
         onnx_runtime_ir::onnx::StringStringEntryProto {
             key: "explicit.source.axes".into(),
             value: stored_axes.into(),
         },
     );
-    graph.value_mut(weight).initializer_metadata_props.push(
+    graph.value_mut(weight).initializer_metadata_props_mut().push(
         onnx_runtime_ir::onnx::StringStringEntryProto {
             key: "export.original.parameter".into(),
             value: "模块.投影.weight".into(),
@@ -7487,13 +7487,13 @@ fn automatic_two_parameter_decoder(
     // own retained source provenance. Both targets execute in the same graph.
     let first_output = graph.create_value(dtype, graph.value(projected).shape().to_vec());
     let producer = graph.value(projected).producer().unwrap();
-    let mut node = graph.node(producer).clone();
-    *node
-        .outputs
-        .iter_mut()
-        .find(|output| **output == Some(projected))
-        .unwrap() = Some(first_output);
-    graph.replace_node(producer, node);
+    let out_idx = graph
+        .node(producer)
+        .outputs()
+        .iter()
+        .position(|output| *output == Some(projected))
+        .unwrap();
+    graph.replace_output(producer, out_idx, Some(first_output));
     let second_weight =
         graph.create_named_value("second.opaque.matrix", dtype, static_shape([2, 2]));
     graph.set_initializer(
@@ -7506,14 +7506,14 @@ fn automatic_two_parameter_decoder(
     );
     graph
         .value_mut(second_weight)
-        .initializer_metadata_props
+        .initializer_metadata_props_mut()
         .push(onnx_runtime_ir::onnx::StringStringEntryProto {
             key: "export.original.parameter".into(),
             value: second_identity.into(),
         });
     graph
         .value_mut(second_weight)
-        .initializer_metadata_props
+        .initializer_metadata_props_mut()
         .push(onnx_runtime_ir::onnx::StringStringEntryProto {
             key: "explicit.source.axes".into(),
             value: "in_out".into(),
@@ -7920,7 +7920,7 @@ fn governed_external_file_native_loader_preserves_warm_decoder_values() -> anyho
     let source = tiny_decoder(false);
     let mut graph = source.graph().clone();
     let raw_logits = graph.outputs()[0];
-    graph.value_mut(raw_logits).name = Some("unbiased_logits".into());
+    graph.value_mut(raw_logits).set_name(Some("unbiased_logits".into()));
     let logits = graph.create_named_value(
         "logits",
         DataType::Float32,
@@ -8062,7 +8062,7 @@ mod generic_producer_context;
 #[test]
 fn native_declared_int32_positions_keep_exact_coordinates_and_checked_bounds() {
     let mut graph = Graph::new();
-    graph.opset_imports.insert(String::new(), 11);
+    graph.set_opset_import(String::new(), 11);
     let ids = graph.create_named_value("tokens", DataType::Int64, static_shape([1, 1]));
     let positions = graph.create_named_value("coordinates", DataType::Int32, static_shape([1, 1]));
     let logits = graph.create_named_value("scores", DataType::Float32, static_shape([1, 1]));

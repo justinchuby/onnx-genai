@@ -72,7 +72,7 @@ fn cases() -> [Case; 3] {
 
 fn model(case: &Case, opset: u64) -> Vec<u8> {
     let mut graph = Graph::new();
-    graph.opset_imports.insert(String::new(), opset);
+    graph.set_opset_import(String::new(), opset);
     let x = graph.create_named_value("X", case.dtype, static_shape(case.shape));
     let y = graph.create_named_value("Y", case.dtype, static_shape(case.output_shape));
     let mut node = Node::new(NodeId(0), "LpPool", vec![Some(x)], vec![y]);

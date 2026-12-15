@@ -133,9 +133,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         }
         let mut operators = std::collections::BTreeMap::<String, usize>::new();
         let mut packed = Vec::new();
-        for (_, node) in model.graph().nodes.iter() {
+        for (_, node) in model.graph().nodes().iter() {
             *operators
-                .entry(format!("{}::{}", node.domain, node.op_type))
+                .entry(format!("{}::{}", node.domain(), node.op_type))
                 .or_default() += 1;
             if matches!(
                 node.op_type.as_str(),
@@ -167,18 +167,18 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                         Some((name.clone(), value))
                     })
                     .collect::<std::collections::BTreeMap<_, _>>();
-                packed.push(serde_json::json!({"domain":node.domain,"op":node.op_type,"attributes":attributes,"inputs":node.inputs.iter().map(|id|id.map(&describe)).collect::<Vec<_>>(),"outputs":node.outputs.iter().map(|id|id.map(&describe)).collect::<Vec<_>>()}));
+                packed.push(serde_json::json!({"domain":node.domain(),"op":node.op_type,"attributes":attributes,"inputs":node.inputs().iter().map(|id|id.map(&describe)).collect::<Vec<_>>(),"outputs":node.outputs().iter().map(|id|id.map(&describe)).collect::<Vec<_>>()}));
             }
         }
         println!(
             "{}",
-            serde_json::json!({"scope":"header_only_cpu_graph_rewrite","unvalidated_source_values":unvalidated,"source_values_validated":false,"original_weight_payload_access":false,"compiled":false,"executed":false,"members":headers.len(),"source_tensors":group.index.tensors.len(),"graph_nodes":model.graph().nodes.iter().count(),"input_vocab":model.input_vocab(),"output_vocab":model.output_vocab(),"passes":passes,"operators":operators,"packed_operators":packed})
+            serde_json::json!({"scope":"header_only_cpu_graph_rewrite","unvalidated_source_values":unvalidated,"source_values_validated":false,"original_weight_payload_access":false,"compiled":false,"executed":false,"members":headers.len(),"source_tensors":group.index.tensors.len(),"graph_nodes":model.graph().nodes().iter().count(),"input_vocab":model.input_vocab(),"output_vocab":model.output_vocab(),"passes":passes,"operators":operators,"packed_operators":packed})
         );
         return Ok(());
     }
     println!(
         "{}",
-        serde_json::json!({"scope":"header_only_graph_construction","unvalidated_source_values":unvalidated,"source_values_validated":false,"members":headers.len(),"source_tensors":group.index.tensors.len(),"graph_nodes":model.graph().nodes.iter().count(),"input_vocab":model.input_vocab(),"output_vocab":model.output_vocab()})
+        serde_json::json!({"scope":"header_only_graph_construction","unvalidated_source_values":unvalidated,"source_values_validated":false,"members":headers.len(),"source_tensors":group.index.tensors.len(),"graph_nodes":model.graph().nodes().iter().count(),"input_vocab":model.input_vocab(),"output_vocab":model.output_vocab()})
     );
     Ok(())
 }
@@ -263,12 +263,12 @@ fn inspect_body(
         .map(|&id| {
             let node = region.node(id);
             *operators
-                .entry(format!("{}::{}", node.domain, node.op_type))
+                .entry(format!("{}::{}", node.domain(), node.op_type))
                 .or_default() += 1;
             serde_json::json!({
-                "id":id.0, "domain":node.domain, "op":node.op_type,
-                "inputs":node.inputs.iter().map(|id| id.map(|id| id.0)).collect::<Vec<_>>(),
-                "outputs":node.outputs.iter().map(|id| id.map(|id| id.0)).collect::<Vec<_>>(),
+                "id":id.0, "domain":node.domain(), "op":node.op_type,
+                "inputs":node.inputs().iter().map(|id| id.map(|id| id.0)).collect::<Vec<_>>(),
+                "outputs":node.outputs().iter().map(|id| id.map(|id| id.0)).collect::<Vec<_>>(),
             })
         })
         .collect::<Vec<_>>();
@@ -297,7 +297,7 @@ fn compile_region(
     if std::env::var("NXRT_DRIFT_COMPILE_PARTITION").as_deref() != Ok("1") {
         return Err("set NXRT_DRIFT_COMPILE_PARTITION=1 for the whole-partition compiler".into());
     }
-    let nodes = region.nodes.len();
+    let nodes = region.nodes().len();
     let provider = PluginExecutionProvider::new(
         onnx_runtime_session::plugin_interop::NativePluginSpec::host(
             plugin,
@@ -318,12 +318,12 @@ fn compile_region(
     let session = build.build()?;
     let graph = session.graph();
     let partitions = graph
-        .nodes
+        .nodes()
         .values()
         .filter(|node| onnx_runtime_session::plugin_interop::is_plugin_fused_node(node))
         .count();
     let deferred_shapes: Vec<_> = graph
-        .nodes
+        .nodes()
         .values()
         .filter_map(onnx_runtime_session::plugin_interop::plugin_shape_graph)
         .flat_map(|body| {
@@ -338,7 +338,7 @@ fn compile_region(
                             let value = body.value(value);
                             let shape = value.tensor_shape()?;
                             shape.iter().any(|dim| !dim.is_static()).then(|| serde_json::json!({
-                        "node": node.id.0, "operator": node.op_type, "value": value.name,
+                        "node": node.id().0, "operator": node.op_type, "value": value.name,
                         "shape": format!("{shape:?}"),
                     }))
                         })
@@ -352,14 +352,14 @@ fn compile_region(
             "scope":"header_only_drift_partition_compile",
             "unresolved_shape_examples": deferred_shapes,
             "source_nodes": nodes,
-            "compiled_graph_nodes": graph.nodes.len(),
+            "compiled_graph_nodes": graph.nodes().len(),
             "plugin_partitions": partitions,
             "original_weight_payload_access": false,
             "executed": false,
         })
     );
-    if partitions != 1 || graph.nodes.len() != 1 {
-        return Err(format!("whole body requires one compiled partition, got {partitions} partitions and {} graph nodes", graph.nodes.len()).into());
+    if partitions != 1 || graph.nodes().len() != 1 {
+        return Err(format!("whole body requires one compiled partition, got {partitions} partitions and {} graph nodes", graph.nodes().len()).into());
     }
     Ok(())
 }

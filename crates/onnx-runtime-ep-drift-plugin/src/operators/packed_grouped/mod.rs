@@ -47,7 +47,7 @@ fn invalid(detail: impl std::fmt::Display) -> EpError {
 }
 
 pub(super) fn matches(node: &Node) -> bool {
-    node.domain == RUNTIME_DOMAIN
+    node.domain() == RUNTIME_DOMAIN
         && matches!(
             node.op_type.as_str(),
             PACKED_OP | PACKED_SWIGLU_OP | PACKED_EXPERT_MLP_OP
@@ -874,9 +874,9 @@ pub(super) fn admit(node: &Node, shapes: &[Shape], dtypes: &[DataType]) -> Resul
     let metadata = projection_metadata(node)?;
     let input_count = metadata.input_count();
     let bank_count = input_count - usize::from(metadata.mixture.is_some());
-    if node.inputs.len() != input_count
-        || node.inputs.iter().any(Option::is_none)
-        || !matches!(node.outputs.as_slice(), [Some(_)])
+    if node.inputs().len() != input_count
+        || node.inputs().iter().any(Option::is_none)
+        || !matches!(node.outputs(), [Some(_)])
         || shapes.len() != input_count
         || !matches!(shapes.get(..bank_count), Some([x, weights, indices, remaining @ ..])
             if matches!(x.len(), 2 | 3)

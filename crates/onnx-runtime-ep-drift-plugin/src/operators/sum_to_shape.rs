@@ -10,7 +10,7 @@ use super::{
 };
 
 pub(super) fn matches(node: &Node, opset: u64) -> bool {
-    node.domain == "pkg.onnax" && node.op_type == "SumToShape" && opset == 1
+    node.domain() == "pkg.onnax" && node.op_type == "SumToShape" && opset == 1
 }
 
 fn failure(reason: impl std::fmt::Display) -> EpError {
@@ -27,8 +27,8 @@ fn storage(dtype: DataType) -> Option<Option<WordFormat>> {
 }
 
 pub(super) fn admit(node: &Node, shapes: &[Shape], types: &[DataType]) -> Result<()> {
-    if !matches!(node.inputs.as_slice(), [Some(_), Some(_)])
-        || !matches!(node.outputs.as_slice(), [Some(_)])
+    if !matches!(node.inputs(), [Some(_), Some(_)])
+        || !matches!(node.outputs(), [Some(_)])
         || !node.attributes.is_empty()
     {
         return Err(failure(

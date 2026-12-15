@@ -9,7 +9,7 @@ use std::sync::Arc;
 
 fn model() -> Vec<u8> {
     let mut g = Graph::new();
-    g.opset_imports.insert(RUNTIME_DOMAIN.into(), 1);
+    g.set_opset_import(RUNTIME_DOMAIN, 1);
     let x = g.create_named_value("x", DataType::Float32, static_shape([3, 32]));
     let router = g.create_named_value("router", DataType::Float32, static_shape([3, 2]));
     let w1 = g.create_named_value("w1", DataType::Uint8, static_shape([2, 32, 1, 34]));
@@ -28,7 +28,7 @@ fn model() -> Vec<u8> {
         vec![Some(x), Some(router), Some(w1), None, Some(w2)],
         vec![y],
     );
-    node.domain = RUNTIME_DOMAIN.into();
+    node.set_domain(RUNTIME_DOMAIN);
     for (name, value) in [
         ("fc1_format", Attribute::String(b"q8_0".to_vec())),
         ("fc2_format", Attribute::String(b"q8_0".to_vec())),

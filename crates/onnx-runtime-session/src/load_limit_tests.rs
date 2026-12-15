@@ -9,7 +9,7 @@ fn model() -> Vec<u8> {
 
 fn relu_model(extent: Option<usize>) -> Vec<u8> {
     let mut graph = Graph::new();
-    graph.opset_imports.insert(String::new(), 17);
+    graph.set_opset_import(String::new(), 17);
     let dim = extent.map_or_else(|| Dim::Symbolic(graph.intern_symbol("n")), Dim::Static);
     let x = graph.create_named_value("x", DataType::Float32, vec![dim]);
     let y = graph.create_named_value("y", DataType::Float32, vec![dim]);

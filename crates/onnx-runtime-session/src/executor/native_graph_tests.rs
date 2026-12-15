@@ -20,7 +20,7 @@ fn compile(graph: &Graph, node: NodeId, ep: &CpuExecutionProvider) -> Box<dyn Ke
         ep.claim_graph(graph).unwrap().contains(&node),
         "whole graph must be claimed"
     );
-    let mut inputs = graph.node(node).inputs.clone();
+    let mut inputs = graph.node(node).inputs().to_vec();
     for capture in graph
         .captured_inputs_by_node()
         .get(&node)
@@ -76,7 +76,7 @@ fn floats(output: &[Option<KernelSizedOutput>]) -> Vec<f32> {
 }
 fn if_graph() -> (Graph, NodeId) {
     let mut graph = Graph::new();
-    graph.opset_imports.insert(String::new(), 24);
+    graph.set_opset_import(String::new(), 24);
     let noise = graph.create_named_value("noise", DataType::Float32, static_shape([2]));
     graph.add_input(noise);
     let unused = graph.create_named_value("unused", DataType::Float32, static_shape([2]));
@@ -133,7 +133,7 @@ fn if_graph() -> (Graph, NodeId) {
             y
         };
         body.add_output(y);
-        graph.subgraphs.insert((node, name.into()), body);
+        graph.set_subgraph(node, name, body);
     }
     (graph, node)
 }
@@ -193,7 +193,7 @@ fn native_compiler_executes_arbitrary_if_bodies_and_rebinds_dynamic_inputs() {
         .unwrap();
     let executor = native.executor.lock().unwrap();
     assert_eq!(
-        executor.graph.nodes.len(),
+        executor.graph.nodes().len(),
         1,
         "unrelated owning-graph siblings are not executed"
     );
@@ -207,7 +207,7 @@ fn native_compiler_executes_arbitrary_if_bodies_and_rebinds_dynamic_inputs() {
 
 fn loop_scan_graph(op: &str) -> (Graph, NodeId) {
     let mut graph = Graph::new();
-    graph.opset_imports.insert(String::new(), 24);
+    graph.set_opset_import(String::new(), 24);
     let bank = graph.create_named_value("bank", DataType::Float32, static_shape([2]));
     graph.set_initializer(
         bank,
@@ -263,7 +263,7 @@ fn loop_scan_graph(op: &str) -> (Graph, NodeId) {
             .insert("num_scan_inputs".into(), Attribute::Int(1));
     }
     let node = graph.insert_node(node);
-    graph.subgraphs.insert((node, "body".into()), body);
+    graph.set_subgraph(node, "body", body);
     (graph, node)
 }
 
@@ -336,7 +336,7 @@ fn compile_errors_name_the_missing_capture_or_unsupported_body() {
         scope: GraphKernelScope::Unscoped,
         graph: &graph,
         node: graph.node(node),
-        inputs: &graph.node(node).inputs,
+        inputs: graph.node(node).inputs(),
     };
     let error = match ep.get_graph_kernel(request, &[vec![]], 24) {
         Ok(_) => panic!("missing capture"),
@@ -347,13 +347,12 @@ fn compile_errors_name_the_missing_capture_or_unsupported_body() {
         "{error}"
     );
     graph
-        .subgraphs
-        .get_mut(&(node, "then_branch".into()))
+        .subgraph_mut(node, &"then_branch".into())
         .unwrap()
         .node_mut(NodeId(0))
-        .op_type = "UnsupportedBodyOperation".into();
+        .set_op_type("UnsupportedBodyOperation");
     assert!(!ep.claim_graph(&graph).unwrap().contains(&node));
-    let inputs = [graph.node(node).inputs[0], Some(graph.inputs()[2])];
+    let inputs = [graph.node(node).inputs()[0], Some(graph.inputs()[2])];
     let request = GraphKernelRequest {
         initializer_resolver: None,
         execution_resources: None,
@@ -407,7 +406,7 @@ fn scoped_capture_bank_needs_no_cold_or_warm_staging_and_forgets_addresses() {
         }
     }
     let mut graph = Graph::new();
-    graph.opset_imports.insert(String::new(), 24);
+    graph.set_opset_import(String::new(), 24);
     let cond = graph.create_named_value("condition", DataType::Bool, static_shape([]));
     let bank = graph.create_named_value("bank", DataType::Float32, static_shape([ELEMENTS]));
     graph.add_input(cond);
@@ -425,7 +424,7 @@ fn scoped_capture_bank_needs_no_cold_or_warm_staging_and_forgets_addresses() {
             .insert("keepdims".into(), Attribute::Int(0));
         body.insert_node(reduce);
         body.add_output(sum);
-        graph.subgraphs.insert((node, name.into()), body);
+        graph.set_subgraph(node, name, body);
     }
     let allocations = Arc::new(Allocations::default());
     let mut ep = CpuExecutionProvider::new()
@@ -516,7 +515,7 @@ fn scoped_capture_bank_needs_no_cold_or_warm_staging_and_forgets_addresses() {
 #[test]
 fn native_required_empty_tensor_may_have_a_null_address() {
     let mut graph = Graph::new();
-    graph.opset_imports.insert(String::new(), 24);
+    graph.set_opset_import(String::new(), 24);
     let condition = graph.create_named_value("condition", DataType::Bool, static_shape([]));
     let input = graph.create_named_value("empty", DataType::Float32, static_shape([0]));
     let output = graph.create_named_value("result", DataType::Float32, static_shape([0]));
@@ -540,7 +539,7 @@ fn native_required_empty_tensor_may_have_a_null_address() {
             vec![output],
         ));
         body.add_output(output);
-        graph.subgraphs.insert((node, name.into()), body);
+        graph.set_subgraph(node, name, body);
     }
     let ep = provider(Arc::new(WeightStore::new()));
     let kernel = compile(&graph, node, &ep);
@@ -567,7 +566,7 @@ fn native_required_empty_tensor_may_have_a_null_address() {
 #[test]
 fn native_branch_materializes_a_strided_view_of_scoped_capture() {
     let mut graph = Graph::new();
-    graph.opset_imports.insert(String::new(), 24);
+    graph.set_opset_import(String::new(), 24);
     let condition = graph.create_named_value("condition", DataType::Bool, static_shape([]));
     let input = graph.create_named_value("bank", DataType::Float32, static_shape([2, 3]));
     let output = graph.create_named_value("result", DataType::Float32, static_shape([3, 2]));
@@ -591,7 +590,7 @@ fn native_branch_materializes_a_strided_view_of_scoped_capture() {
             vec![output],
         ));
         body.add_output(output);
-        graph.subgraphs.insert((node, name.into()), body);
+        graph.set_subgraph(node, name, body);
     }
     let ep = provider(Arc::new(WeightStore::new()));
     let kernel = compile(&graph, node, &ep);
@@ -714,7 +713,7 @@ fn native_control_flow_fuses_standard_grouped_matmul_moe_inside_selected_bodies(
             .banks
             .map(|bank| body.value(bank).shape()[0].as_static().unwrap());
         let mut graph = Graph::new();
-        graph.opset_imports = body.opset_imports.clone();
+        graph.set_opset_imports(body.opset_imports().clone());
         let condition = graph.create_named_value("condition", DataType::Bool, static_shape([]));
         graph.add_input(condition);
         let mut inputs = Vec::new();
@@ -766,10 +765,9 @@ fn native_control_flow_fuses_standard_grouped_matmul_moe_inside_selected_bodies(
             vec![negated],
         ));
         negative.set_outputs(vec![negated]);
-        graph.subgraphs.insert((node, "then_branch".into()), body);
+        graph.set_subgraph(node, "then_branch", body);
         graph
-            .subgraphs
-            .insert((node, "else_branch".into()), negative);
+            .set_subgraph(node, "else_branch", negative);
         let ep = provider(Arc::new(WeightStore::new()));
         let kernel = compile(&graph, node, &ep);
         let mut first_output = None;
@@ -865,7 +863,7 @@ fn native_control_flow_fuses_standard_grouped_matmul_moe_inside_selected_bodies(
             let plan = &child.compiled[0].exec;
             let fused = plan
                 .graph
-                .nodes
+                .nodes()
                 .values()
                 .filter(|node| node.op_type == onnx_runtime_ir::routed_moe::OP)
                 .collect::<Vec<_>>();
@@ -874,20 +872,20 @@ fn native_control_flow_fuses_standard_grouped_matmul_moe_inside_selected_bodies(
                 1,
                 "{formats:?}, {branch}: each body must contain exactly one fused routed region"
             );
-            assert_eq!(fused[0].domain, onnx_runtime_ir::RUNTIME_DOMAIN);
+            assert_eq!(fused[0].domain(), onnx_runtime_ir::RUNTIME_DOMAIN);
             let target = plan
                 .graph
                 .node(plan.graph.value(plan.graph.outputs()[0]).producer().unwrap());
             if branch.name == "else_branch" {
                 assert_eq!(target.op_type, "Neg");
                 assert_eq!(
-                    target.inputs[0], fused[0].outputs[0],
+                    target.inputs()[0], fused[0].outputs()[0],
                     "the fusion must feed the remaining branch consumer"
                 );
             } else {
-                assert_eq!(target.id, fused[0].id);
+                assert_eq!(target.id(), fused[0].id());
             }
-            assert!(!plan.graph.nodes.values().any(|node| matches!(
+            assert!(!plan.graph.nodes().values().any(|node| matches!(
                 node.op_type.as_str(),
                 "GroupedMatMul" | "PackedGroupedMatMul"
             )));
@@ -900,7 +898,7 @@ fn extracted_complete_expert_region_executes_with_original_weights_and_math() {
     // The surrounding router/combine are intentionally outside this boundary.
     // An expert body is a real closed graph, not a fabricated control-flow op.
     let mut graph = Graph::new();
-    graph.opset_imports.insert(String::new(), 24);
+    graph.set_opset_import(String::new(), 24);
     let x = graph.create_named_value("x", DataType::Float32, static_shape([2, 2]));
     graph.add_input(x);
     let mut constant = |name: &str, shape: Vec<usize>, values: &[f32]| {
@@ -999,7 +997,7 @@ fn extracted_complete_expert_region_executes_with_original_weights_and_math() {
         assert!(
             !executor
                 .graph
-                .nodes
+                .nodes()
                 .values()
                 .any(|node| node.op_type == "Neg" || node.op_type == "If")
         );
@@ -1070,7 +1068,7 @@ fn extracted_complete_expert_region_executes_with_original_weights_and_math() {
 fn tensor_body_compilation_rejects_invalid_regions_and_missing_compilers() {
     let ep = provider(Arc::new(WeightStore::new()));
     let mut graph = Graph::new();
-    graph.opset_imports.insert(String::new(), 24);
+    graph.set_opset_import(String::new(), 24);
     let x = graph.create_named_value("x", DataType::Float32, static_shape([2]));
     graph.add_input(x);
     let y = graph.create_named_value("y", DataType::Float32, static_shape([2]));
@@ -1099,7 +1097,7 @@ fn tensor_body_compilation_rejects_invalid_regions_and_missing_compilers() {
         missing.contains("boundary omits dependency") && missing.contains("tensor body"),
         "{missing}"
     );
-    graph.node_mut(node).op_type = "UnsupportedExpertBody".into();
+    graph.node_mut(node).set_op_type("UnsupportedExpertBody");
     let unsupported = error(
         ep.as_ref(),
         TensorBodyRequest {
@@ -1157,7 +1155,7 @@ fn mlx_tensor_body_executes_runtime_experts_without_cpu_fallback() {
     )
     .unwrap();
     let mut graph = Graph::new();
-    graph.opset_imports.insert(String::new(), 29);
+    graph.set_opset_import(String::new(), 29);
     let rows = graph.intern_symbol("expert_rows");
     let shape = vec![Dim::Symbolic(rows), Dim::Static(2)];
     let x = graph.create_named_value("x", DataType::Float32, shape.clone());
@@ -1354,7 +1352,7 @@ fn mlx_whole_packed_moe_mutable_bank_latency_sample() {
 
 fn plugin_config_test_graph() -> Graph {
     let mut graph = Graph::new();
-    graph.opset_imports.insert(String::new(), 21);
+    graph.set_opset_import(String::new(), 21);
     let x = graph.create_named_value("x", DataType::Float32, static_shape([1]));
     graph.add_input(x);
     let y = graph.create_named_value("y", DataType::Float32, static_shape([1]));
@@ -1497,9 +1495,9 @@ fn check_whole_packed_moe(
         );
         let tokens = graph.intern_symbol("tokens");
         let pairs = graph.intern_symbol("token_expert_pairs");
-        let values: Vec<_> = graph.values.iter().map(|(id, _)| id).collect();
+        let values: Vec<_> = graph.values().iter().map(|(id, _)| id).collect();
         for id in values {
-            let value = graph.value_mut(id);
+            let mut value = graph.value_mut(id);
             let counterpart = other.graph.value(id);
             assert_eq!(value.shape().len(), counterpart.shape().len());
             let mut new_shape = value.shape().to_vec();
@@ -1628,18 +1626,18 @@ fn check_whole_packed_moe(
     builder = builder.execution_resources(resources);
     let mut target = builder.build().unwrap();
     assert_eq!(
-        target.graph().nodes.len(),
+        target.graph().nodes().len(),
         1,
         "one whole-layer device region is required"
     );
     assert!(
         target
             .graph()
-            .nodes
+            .nodes()
             .values()
             .all(crate::plugin_provider::is_plugin_fused_node)
     );
-    let fused = target.graph().nodes.values().next().unwrap();
+    let fused = target.graph().nodes().values().next().unwrap();
     let source = crate::plugin_provider::plugin_shape_graph(fused)
         .expect("inspect the actual compiled partition's retained source");
     for (op, count) in [
@@ -1650,7 +1648,7 @@ fn check_whole_packed_moe(
     ] {
         assert_eq!(
             source
-                .nodes
+                .nodes()
                 .values()
                 .filter(|node| node.op_type == op)
                 .count(),

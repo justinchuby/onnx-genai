@@ -23,8 +23,8 @@ impl EyeLike {
                 .attributes
                 .keys()
                 .any(|name| !matches!(name.as_str(), "k" | "dtype"))
-            || !matches!(node.inputs.as_slice(), [Some(_)])
-            || !matches!(node.outputs.as_slice(), [Some(_)])
+            || !matches!(node.inputs(), [Some(_)])
+            || !matches!(node.outputs(), [Some(_)])
         {
             return None;
         }

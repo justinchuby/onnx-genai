@@ -80,7 +80,7 @@ fn immutable_interleave_pins_replay_and_dynamic_weights_bypass_cached_copies() {
     let out_strides = compute_contiguous_strides(&out_shape)
         .expect("fixture shape has representable contiguous strides");
     let mut graph = Graph::new();
-    graph.opset_imports.insert("com.microsoft".into(), 1);
+    graph.set_opset_import("com.microsoft", 1);
     let values: Vec<_> = shapes
         .iter()
         .enumerate()
@@ -105,7 +105,7 @@ fn immutable_interleave_pins_replay_and_dynamic_weights_bypass_cached_copies() {
         values.iter().copied().map(Some).collect(),
         vec![output],
     );
-    node.domain = "com.microsoft".into();
+    node.set_domain("com.microsoft");
     for (name, value) in [
         ("K", k),
         ("N", n),

@@ -15,23 +15,21 @@ impl OptimizationPass for RankHistogramLookup {
 
     fn run(&self, graph: &mut Graph, _: &PassContext) -> Result<()> {
         let matches: Vec<_> = graph
-            .nodes
+            .nodes()
             .values()
             .filter_map(|node| {
                 let (counts, ranks) = recognize(graph, node)?;
                 let mut replacement = node.clone();
-                replacement.domain = RUNTIME_DOMAIN.into();
+                replacement.set_domain(RUNTIME_DOMAIN);
                 replacement.op_type = OP.into();
                 replacement.version = Some(1);
-                replacement.inputs = vec![Some(counts), Some(ranks)];
-                Some((node.id, replacement))
+                replacement.set_inputs(vec![Some(counts), Some(ranks)]);
+                Some((node.id(), replacement))
             })
             .collect();
         if !matches.is_empty() {
             graph
-                .opset_imports
-                .entry(RUNTIME_DOMAIN.into())
-                .or_insert(1);
+                .ensure_opset_import(RUNTIME_DOMAIN, 1);
             for (id, node) in matches {
                 // Leave any shared producers in place. Liveness cleanup
                 // removes the histogram when nothing else consumes it.
@@ -44,7 +42,7 @@ impl OptimizationPass for RankHistogramLookup {
 
 fn recognize(graph: &Graph, terminal: &Node) -> Option<(ValueId, ValueId)> {
     let matcher = Lookup(graph);
-    if !plain(terminal, "Where") || terminal.outputs.len() != 1 {
+    if !plain(terminal, "Where") || terminal.outputs().len() != 1 {
         return None;
     }
     let [condition, zero, selected] = operands(terminal)?;
@@ -143,7 +141,7 @@ fn plain(node: &Node, op: &str) -> bool {
 }
 
 fn operands<const N: usize>(node: &Node) -> Option<[ValueId; N]> {
-    node.inputs
+    node.inputs()
         .iter()
         .copied()
         .collect::<Option<Vec<_>>>()?
@@ -158,7 +156,7 @@ impl<'a> Lookup<'a> {
         let node = self.0.node(self.0.value(output).producer()?);
         (node.is_default_domain()
             && node.op_type == op
-            && node.outputs.as_slice() == [Some(output)]
+            && node.outputs() == [Some(output)]
             && !node.has_runtime_artifact()
             && node.overload.is_empty())
         .then_some(node)

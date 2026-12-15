@@ -117,7 +117,7 @@ impl ExecutionProvider for ObservedProvider {
     ) -> onnx_runtime_ep_api::Result<Box<dyn Kernel>> {
         let inner = self.inner.get_kernel(node, shapes, opset)?;
         Ok(
-            if node.domain.is_empty() && matches!(node.op_type.as_str(), "Add" | "Mul") {
+            if node.domain().is_empty() && matches!(node.op_type.as_str(), "Add" | "Mul") {
                 Box::new(ObservedKernel {
                     inner,
                     observation: self.observation.clone(),
@@ -192,7 +192,7 @@ fn fixture() -> Graph {
         branch
     };
     let mut graph = Graph::new();
-    graph.opset_imports.insert(String::new(), 29);
+    graph.set_opset_import(String::new(), 29);
     let rows = graph.intern_symbol("rows");
     let shape = vec![Dim::Symbolic(rows)];
     let condition = graph.create_named_value("condition", DataType::Bool, vec![]);
@@ -203,11 +203,9 @@ fn fixture() -> Graph {
     graph.add_output(y);
     let owner = graph.insert_node(Node::new(NodeId(0), "If", vec![Some(condition)], vec![y]));
     graph
-        .subgraphs
-        .insert((owner, "then_branch".into()), branch("Add"));
+        .set_subgraph(owner, "then_branch", branch("Add"));
     graph
-        .subgraphs
-        .insert((owner, "else_branch".into()), branch("Mul"));
+        .set_subgraph(owner, "else_branch", branch("Mul"));
     graph
 }
 
@@ -450,7 +448,7 @@ fn funded_mlx_compiled_quantized_projection_uses_current_runtime_weights() {
             session
                 .exec
                 .graph
-                .nodes
+                .nodes()
                 .values()
                 .any(|node| node.op_type == crate::plugin_provider::PLUGIN_FUSED_OP),
             "the projection must actually execute through the plugin"
@@ -517,7 +515,7 @@ fn quantized_projection_graph(bits: usize, rows: Option<usize>) -> Graph {
     let rows = rows
         .map(Dim::Static)
         .unwrap_or_else(|| Dim::Symbolic(graph.intern_symbol("projection_rows")));
-    graph.opset_imports.insert("com.microsoft".into(), 1);
+    graph.set_opset_import("com.microsoft", 1);
     let x = graph.create_named_value("x", DataType::Float32, vec![rows, Dim::Static(64)]);
     let w = graph.create_named_value("w", DataType::Uint8, static_shape([32, 2, 32 * bits / 8]));
     let scales = graph.create_named_value("scales", DataType::Float32, static_shape([32, 2]));
@@ -537,7 +535,7 @@ fn quantized_projection_graph(bits: usize, rows: Option<usize>) -> Graph {
         vec![Some(x), Some(w), Some(scales), Some(zero)],
         vec![y],
     );
-    node.domain = "com.microsoft".into();
+    node.set_domain("com.microsoft");
     for (key, value) in [
         ("K", 64),
         ("N", 32),
@@ -652,7 +650,7 @@ fn mlx_compiled_retraces_release_each_step_while_plan_remains_live() {
         graph.create_named_value("mirror", DataType::Float32, graph.value(y).shape().to_vec());
     let mut identity = Node::new(NodeId(1), "Identity", vec![Some(y)], vec![mirror]);
     identity.name = "shared_projection_view".into();
-    graph.opset_imports.insert(String::new(), 29);
+    graph.set_opset_import(String::new(), 29);
     graph.insert_node(identity);
     graph.add_output(mirror);
     let ids = graph.topological_order().unwrap();
@@ -859,7 +857,7 @@ fn check_mlx_immutable_source_import(compiled: bool) {
         graph.create_named_value("mirror", DataType::Float32, graph.value(y).shape().to_vec());
     let mut identity = Node::new(NodeId(1), "Identity", vec![Some(y)], vec![mirror]);
     identity.name = "shared_projection_view".into();
-    graph.opset_imports.insert(String::new(), 29);
+    graph.set_opset_import(String::new(), 29);
     graph.insert_node(identity);
     graph.add_output(mirror);
     let ids = graph.topological_order().unwrap();
@@ -1109,7 +1107,7 @@ fn mlx_eager_f64_certified_source_keeps_cpu_dtype_and_original_funding() {
     )
     .unwrap();
     let mut graph = Graph::new();
-    graph.opset_imports.insert(String::new(), 29);
+    graph.set_opset_import(String::new(), 29);
     let x = graph.create_named_value("x", DataType::Float64, static_shape([4]));
     let y = graph.create_named_value("y", DataType::Float64, static_shape([4]));
     let z = graph.create_named_value("z", DataType::Float64, static_shape([4]));
@@ -1353,7 +1351,7 @@ fn mlx_shared_initializer_reuses_scope_without_crossing_funding_domains() {
     )
     .unwrap();
     let mut graph = Graph::new();
-    graph.opset_imports.insert(String::new(), 17);
+    graph.set_opset_import(String::new(), 17);
     let x = graph.create_named_value("x", DataType::Float32, static_shape([1, width]));
     let w = graph.create_named_value("w", DataType::Float32, static_shape([width, width]));
     let y = graph.create_named_value("y", DataType::Float32, static_shape([1, width]));
@@ -1601,7 +1599,7 @@ fn mlx_fixed_mapped_initializer_import_retains_original_owner_across_retraces() 
     assert_eq!(lease.bytes().len(), 128);
     let weak = Arc::downgrade(&lease);
     let mut graph = Graph::new();
-    graph.opset_imports.insert(String::new(), 29);
+    graph.set_opset_import(String::new(), 29);
     let rows = graph.intern_symbol("fixed_initializer_rows");
     let x = graph.create_named_value(
         "x",

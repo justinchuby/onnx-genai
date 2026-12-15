@@ -142,7 +142,7 @@ pub(super) fn lower(graph: &mut Graph, node: &Node) -> Result<Node, String> {
     });
 
     let mut body = Graph::new();
-    body.opset_imports.insert(String::new(), 18);
+    body.set_opset_import(String::new(), 18);
     let mut symbols = std::collections::HashMap::new();
     let mut input = |name, shape: Vec<Dim>| {
         let shape = shape
@@ -216,7 +216,7 @@ pub(super) fn lower(graph: &mut Graph, node: &Node) -> Result<Node, String> {
             .insert("scan_output_directions".into(), Attribute::Ints(vec![0, 1]));
     }
     let scan = graph.insert_node(scan);
-    graph.subgraphs.insert((scan, "body".into()), body);
+    graph.set_subgraph(scan, "body", body);
     let mut last = if let Some(all) = all_states
         && let Some(tokens) = xs[1].as_static()
     {

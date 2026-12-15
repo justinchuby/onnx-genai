@@ -1154,7 +1154,7 @@ fn filtered_keeps_function_as_op_when_predicate_claims_it() {
                 _function: &onnx_runtime_ir::onnx::FunctionProto,
                 _local_calls: bool| {
         assert_eq!(node.op_type, "Fused");
-        assert_eq!(node.domain, "com.microsoft");
+        assert_eq!(node.domain(), "com.microsoft");
         assert_eq!(opset, 1);
         node.op_type == "Fused" && dtypes.first() == Some(&DataType::Float16)
     };

@@ -209,7 +209,7 @@ fn count_include_pad(node: &Node, op: &str) -> Result<bool> {
 impl CudnnPoolParams {
     fn parse(node: &Node, kind: PoolKind) -> Result<Self> {
         let op = kind.name();
-        if kind == PoolKind::Max && node.outputs.len() > 1 {
+        if kind == PoolKind::Max && node.outputs().len() > 1 {
             return Err(EpError::KernelFailed(
                 "cuda_ep unsupported: MaxPool Indices output; cuDNN pooling forward does not produce ONNX flat indices"
                     .into(),
@@ -612,10 +612,10 @@ pub(super) fn validate_average_claim(
         .map_err(not_implemented)?;
     let rank = dilated_average_rank(node, opset >= 19)?;
     let op = "AveragePool";
-    if node.inputs.len() != 1
-        || node.inputs[0].is_none()
-        || node.outputs.len() != 1
-        || node.outputs[0].is_none()
+    if node.inputs().len() != 1
+        || node.inputs()[0].is_none()
+        || node.outputs().len() != 1
+        || node.outputs()[0].is_none()
     {
         return Err(EpError::KernelFailed(
             "cuda_ep AveragePool: expected one present input and one present output".into(),

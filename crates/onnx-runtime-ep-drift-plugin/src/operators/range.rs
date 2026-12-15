@@ -16,8 +16,8 @@ pub(super) fn matches(node: &Node, opset: u64, shapes: &[Vec<usize>]) -> bool {
     node.is_default_domain()
         && node.op_type == "Range"
         && opset >= 11
-        && matches!(node.inputs.as_slice(), [Some(_), Some(_), Some(_)])
-        && matches!(node.outputs.as_slice(), [Some(_)])
+        && matches!(node.inputs(), [Some(_), Some(_), Some(_)])
+        && matches!(node.outputs(), [Some(_)])
         && node.attributes.iter().all(|(name, value)| {
             opset >= 27 && name == "stash_type" && matches!(value.as_int(), Some(1 | 11))
         })

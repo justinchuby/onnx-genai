@@ -239,7 +239,7 @@ fn run_case_with_bits(
     let blob_size = block_size * bits / 8;
     let zp_row_bytes = (blocks * bits).div_ceil(8);
     let mut graph = Graph::new();
-    graph.opset_imports.insert("com.microsoft".into(), 1);
+    graph.set_opset_import("com.microsoft", 1);
     let a = graph.create_named_value(
         "A",
         DataType::Float32,
@@ -269,7 +269,7 @@ fn run_case_with_bits(
         static_shape(output_shape.iter().copied()),
     );
     let mut node = Node::new(NodeId(0), "MatMulNBits", node_inputs, vec![output]);
-    node.domain = "com.microsoft".into();
+    node.set_domain("com.microsoft");
     node.attributes.insert("K".into(), Attribute::Int(k as i64));
     node.attributes.insert("N".into(), Attribute::Int(n as i64));
     node.attributes
@@ -467,7 +467,7 @@ fn run_f16_case_with_bits_and_shape(
     let zp_row_bytes = (blocks * bits).div_ceil(8);
     let m = a_shape[..a_shape.len() - 1].iter().product::<usize>();
     let mut graph = Graph::new();
-    graph.opset_imports.insert("com.microsoft".into(), 1);
+    graph.set_opset_import("com.microsoft", 1);
     let a = graph.create_named_value(
         "A",
         DataType::Float16,
@@ -497,7 +497,7 @@ fn run_f16_case_with_bits_and_shape(
         static_shape(output_shape.iter().copied()),
     );
     let mut node = Node::new(NodeId(0), "MatMulNBits", node_inputs, vec![output]);
-    node.domain = "com.microsoft".into();
+    node.set_domain("com.microsoft");
     node.attributes.insert("K".into(), Attribute::Int(k as i64));
     node.attributes.insert("N".into(), Attribute::Int(n as i64));
     node.attributes
@@ -644,7 +644,7 @@ fn run_cpu_case_with_bits(
     let blob_size = block_size * bits / 8;
     let zp_row_bytes = (blocks * bits).div_ceil(8);
     let mut graph = Graph::new();
-    graph.opset_imports.insert("com.microsoft".into(), 1);
+    graph.set_opset_import("com.microsoft", 1);
     let a = graph.create_named_value(
         "A",
         DataType::Float32,
@@ -674,7 +674,7 @@ fn run_cpu_case_with_bits(
         static_shape(output_shape.iter().copied()),
     );
     let mut node = Node::new(NodeId(0), "MatMulNBits", node_inputs, vec![output]);
-    node.domain = "com.microsoft".into();
+    node.set_domain("com.microsoft");
     node.attributes.insert("K".into(), Attribute::Int(k as i64));
     node.attributes.insert("N".into(), Attribute::Int(n as i64));
     node.attributes
@@ -1050,7 +1050,7 @@ fn matmul_nbits_gpu_int8_block32_capture_replay_is_bit_exact() {
         .collect();
 
     let mut graph = Graph::new();
-    graph.opset_imports.insert("com.microsoft".into(), 1);
+    graph.set_opset_import("com.microsoft", 1);
     let a = graph.create_named_value("A", DataType::Float32, static_shape([1, k]));
     let b = graph.create_named_value("B", DataType::Uint8, static_shape([n, blocks, block_size]));
     let scales_value =
@@ -1066,7 +1066,7 @@ fn matmul_nbits_gpu_int8_block32_capture_replay_is_bit_exact() {
         vec![Some(a), Some(b), Some(scales_value), Some(zp)],
         vec![output],
     );
-    node.domain = "com.microsoft".into();
+    node.set_domain("com.microsoft");
     node.attributes.insert("K".into(), Attribute::Int(k as i64));
     node.attributes.insert("N".into(), Attribute::Int(n as i64));
     node.attributes.insert("bits".into(), Attribute::Int(8));
@@ -1259,7 +1259,7 @@ fn matmul_nbits_gpu_accuracy4_m1_capture_replay_is_bit_exact() {
         let zp_row_bytes = blocks.div_ceil(2);
         let zero_points = vec![0x68u8; n * zp_row_bytes];
         let mut graph = Graph::new();
-        graph.opset_imports.insert("com.microsoft".into(), 1);
+        graph.set_opset_import("com.microsoft", 1);
         let a = graph.create_named_value("A", DataType::Float32, static_shape([1, k]));
         let b =
             graph.create_named_value("B", DataType::Uint8, static_shape([n, blocks, blob_size]));
@@ -1284,7 +1284,7 @@ fn matmul_nbits_gpu_accuracy4_m1_capture_replay_is_bit_exact() {
         }
         let output = graph.create_named_value("Y", DataType::Float32, static_shape([1, n]));
         let mut node = Node::new(NodeId(0), "MatMulNBits", node_inputs, vec![output]);
-        node.domain = "com.microsoft".into();
+        node.set_domain("com.microsoft");
         node.attributes.insert("K".into(), Attribute::Int(k as i64));
         node.attributes.insert("N".into(), Attribute::Int(n as i64));
         node.attributes.insert("bits".into(), Attribute::Int(4));

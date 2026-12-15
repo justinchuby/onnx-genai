@@ -129,6 +129,14 @@ impl<K: ArenaKey, T> Arena<K, T> {
         self.slots.iter().filter_map(Option::as_ref)
     }
 
+    /// Iterate over `(key, &mut value)` for all live entries, in ascending key order.
+    pub fn iter_mut(&mut self) -> impl Iterator<Item = (K, &mut T)> {
+        self.slots
+            .iter_mut()
+            .enumerate()
+            .filter_map(|(i, slot)| slot.as_mut().map(|v| (K::from_raw(i as u32), v)))
+    }
+
     /// Iterate over `&mut value` for all live entries.
     pub fn values_mut(&mut self) -> impl Iterator<Item = &mut T> {
         self.slots.iter_mut().filter_map(Option::as_mut)

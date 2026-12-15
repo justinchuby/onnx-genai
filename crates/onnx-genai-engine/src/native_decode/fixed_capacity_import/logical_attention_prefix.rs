@@ -5,7 +5,7 @@ use onnx_runtime_ir::{
 };
 
 fn input(node: &Node, index: usize) -> Result<ValueId, String> {
-    node.inputs.get(index).copied().flatten().ok_or_else(|| {
+    node.inputs().get(index).copied().flatten().ok_or_else(|| {
         format!(
             "logical attention prefix requires input {index} of {}",
             node.op_type
@@ -18,7 +18,7 @@ fn producer<'a>(graph: &'a Graph, value: ValueId, op_type: &str) -> Result<&'a N
         .value(value)
         .producer()
         .and_then(|id| graph.try_node(id))
-        .filter(|node| node.domain.is_empty() && node.op_type == op_type)
+        .filter(|node| node.domain().is_empty() && node.op_type == op_type)
         .ok_or_else(|| format!("logical attention prefix expected {value:?} from {op_type}"))
 }
 
@@ -43,10 +43,10 @@ fn append(graph: &mut Graph, op_type: &str, inputs: &[ValueId], output: ValueId)
 
 pub(super) fn lower(graph: &mut Graph, capacity: usize) -> Result<(), String> {
     let attention = graph
-        .nodes
+        .nodes()
         .values()
-        .filter(|node| node.domain.is_empty() && node.op_type == "Attention")
-        .map(|node| node.id)
+        .filter(|node| node.domain().is_empty() && node.op_type == "Attention")
+        .map(|node| node.id())
         .collect::<Vec<_>>();
     if attention.is_empty() {
         return Err("logical prefix requires fixed all-visible Attention".into());
@@ -55,7 +55,7 @@ pub(super) fn lower(graph: &mut Graph, capacity: usize) -> Result<(), String> {
     let mut shared = None;
     for id in attention {
         let node = graph.node(id);
-        if node.inputs.len() != 4 || node.outputs.len() != 1 {
+        if node.inputs().len() != 4 || node.outputs().len() != 1 {
             return Err(format!(
                 "logical prefix requires the fixed Attention ABI at {id:?}"
             ));
@@ -100,7 +100,7 @@ pub(super) fn lower(graph: &mut Graph, capacity: usize) -> Result<(), String> {
                     "logical prefix requires exclusive BNSH K/V casts and shared write positions at {id:?} input {slot}"
                 ));
             }
-            Ok((cast.id, present, output))
+            Ok((cast.id(), present, output))
         };
         verified.push((id, verify_cast(1)?, verify_cast(2)?));
     }
@@ -153,7 +153,7 @@ pub(super) fn lower(graph: &mut Graph, capacity: usize) -> Result<(), String> {
         for (cast, present, output) in [key, value] {
             let sliced = slice(graph, present, kv_axis, 2);
             let mut cast_node = graph.node(cast).clone();
-            cast_node.inputs[0] = Some(sliced);
+            cast_node.set_input(0, Some(sliced));
             let shape = graph.value(sliced).shape().to_vec();
             graph
                 .value_mut(output)
@@ -161,7 +161,7 @@ pub(super) fn lower(graph: &mut Graph, capacity: usize) -> Result<(), String> {
             graph.replace_node(cast, cast_node);
         }
         let mut node = graph.node(id).clone();
-        node.inputs[3] = Some(mask);
+        node.set_input(3, Some(mask));
         graph.replace_node(id, node);
     }
     Ok(())

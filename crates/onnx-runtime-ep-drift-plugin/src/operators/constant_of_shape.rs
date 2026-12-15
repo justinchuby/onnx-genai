@@ -18,8 +18,8 @@ pub(super) fn constant_fill(node: &Node, opset: u64) -> Option<Fill> {
     if !node.is_default_domain()
         || node.op_type != "ConstantOfShape"
         || opset < 9
-        || !matches!(node.inputs.as_slice(), [Some(_)])
-        || node.outputs.len() != 1
+        || !matches!(node.inputs(), [Some(_)])
+        || node.outputs().len() != 1
         || node.attributes.len() > 1
     {
         return None;

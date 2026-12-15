@@ -392,9 +392,9 @@ impl<'a> IrFunctionExpansionBudget<'a> {
         depth: usize,
     ) -> Result<(), LoaderError> {
         self.budget.depth(depth)?;
-        self.budget.items(graph.values.capacity())?;
-        self.budget.items(graph.nodes.capacity())?;
-        for (_, value) in graph.values.iter() {
+        self.budget.items(graph.values().capacity())?;
+        self.budget.items(graph.nodes().capacity())?;
+        for (_, value) in graph.values().iter() {
             if let Some(name) = &value.name {
                 self.budget.bytes(name.len())?;
             }
@@ -411,14 +411,14 @@ impl<'a> IrFunctionExpansionBudget<'a> {
                 self.budget.bytes(tp.encoded_len())?;
             }
         }
-        for domain in graph.opset_imports.keys() {
+        for domain in graph.opset_imports().keys() {
             self.budget.items(1)?;
             self.budget.bytes(domain.len())?;
         }
-        for (_, node) in graph.nodes.iter() {
+        for (_, node) in graph.nodes().iter() {
             self.node(node, depth)?;
         }
-        for nested in graph.subgraphs.values() {
+        for nested in graph.subgraphs().values() {
             self.graph(nested, depth + 1)?;
         }
         for function in graph.model_functions.values() {
@@ -458,9 +458,14 @@ impl<'a> IrFunctionExpansionBudget<'a> {
     }
     pub fn node(&mut self, node: &Node, depth: usize) -> Result<(), LoaderError> {
         self.budget.visit(depth)?;
-        self.budget.items(node.inputs.len())?;
-        self.budget.items(node.outputs.len())?;
-        for text in [&node.name, &node.op_type, &node.domain, &node.overload] {
+        self.budget.items(node.inputs().len())?;
+        self.budget.items(node.outputs().len())?;
+        for text in [
+            node.name.as_str(),
+            node.op_type.as_str(),
+            node.domain(),
+            node.overload.as_str(),
+        ] {
             self.budget.bytes(text.len())?;
         }
         for (name, attr) in &node.attributes {
@@ -618,7 +623,7 @@ pub fn bind_ir_function_attributes_with_budget(
         depth: usize,
     ) -> Result<(), LoaderError> {
         budget.budget.depth(depth)?;
-        let node_ids: Vec<_> = graph.nodes.keys().collect();
+        let node_ids: Vec<_> = graph.nodes().keys().collect();
         for node_id in node_ids {
             let keys: Vec<String> = graph.node(node_id).attributes.keys().cloned().collect();
             for key in keys {
@@ -633,7 +638,7 @@ pub fn bind_ir_function_attributes_with_budget(
                                 &function.declaration,
                                 fmt_key(&fn_key_of_function(&function.declaration)),
                                 if call.name.is_empty() {
-                                    format!("{}::{}", call.domain, call.op_type)
+                                    format!("{}::{}", call.domain(), call.op_type)
                                 } else {
                                     call.name.clone()
                                 },
@@ -661,15 +666,15 @@ pub fn bind_ir_function_attributes_with_budget(
                         value => Some(value),
                     };
                 if let Some(replacement) = replacement {
-                    graph.node_mut(node_id).attributes.insert(key, replacement);
+                    graph.node_mut(node_id).attributes_mut().insert(key, replacement);
                 } else {
-                    graph.node_mut(node_id).attributes.remove(&key);
+                    graph.node_mut(node_id).attributes_mut().remove(&key);
                 }
             }
 
             let keys: Vec<String> = graph.node(node_id).attributes.keys().cloned().collect();
             for key in keys {
-                if let Some(attribute) = graph.node_mut(node_id).attributes.get_mut(&key) {
+                if let Some(attribute) = graph.node_mut(node_id).attributes_mut().get_mut(&key) {
                     match attribute {
                         Attribute::Graph(nested) => {
                             bind_graph(nested, call, function, budget, depth + 1)?
@@ -745,7 +750,7 @@ impl InlineFilter<'_> {
 fn claim_view_node(np: &NodeProto) -> Node {
     let mut node = Node::new(NodeId(0), np.op_type.clone(), Vec::new(), Vec::new());
     node.name = np.name.clone();
-    node.domain = normalize_domain(&np.domain).to_string();
+    node.set_domain(normalize_domain(&np.domain));
     node.overload = np.overload.clone();
     for ap in &np.attribute {
         if let Some(attr) = scalar_attribute(ap) {

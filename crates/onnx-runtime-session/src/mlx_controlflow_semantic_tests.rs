@@ -37,14 +37,14 @@ fn session(graph: Graph, ep: Arc<PluginExecutionProvider>) -> InferenceSession {
         .build()
         .unwrap();
     assert_eq!(
-        session.graph().nodes.len(),
+        session.graph().nodes().len(),
         1,
         "whole source control-flow graph must be claimed, not split into CPU branches"
     );
     assert!(
         session
             .graph()
-            .nodes
+            .nodes()
             .values()
             .all(crate::plugin_provider::is_plugin_fused_node)
     );
@@ -74,7 +74,7 @@ fn condition(value: bool) -> Tensor {
 }
 fn if_graph(random_else: bool) -> Graph {
     let mut graph = Graph::new();
-    graph.opset_imports.insert(String::new(), 24);
+    graph.set_opset_import(String::new(), 24);
     let cond = graph.create_named_value("condition", DataType::Bool, static_shape([]));
     let x = graph.create_named_value("x", DataType::Float32, static_shape([4]));
     let y = graph.create_named_value("y", DataType::Float32, static_shape([4]));
@@ -116,13 +116,13 @@ fn if_graph(random_else: bool) -> Graph {
             ));
         }
         body.add_output(output);
-        graph.subgraphs.insert((owner, name.into()), body);
+        graph.set_subgraph(owner, name, body);
     }
     graph
 }
 fn loop_graph(random_body: bool) -> Graph {
     let mut graph = Graph::new();
-    graph.opset_imports.insert(String::new(), 24);
+    graph.set_opset_import(String::new(), 24);
     let trip = graph.create_named_value("trip", DataType::Int64, static_shape([]));
     let cond = graph.create_named_value("condition", DataType::Bool, static_shape([]));
     let x = graph.create_named_value("x", DataType::Float32, static_shape([4]));
@@ -181,7 +181,7 @@ fn loop_graph(random_body: bool) -> Graph {
     }
     body.add_output(cond_out);
     body.add_output(output);
-    graph.subgraphs.insert((owner, "body".into()), body);
+    graph.set_subgraph(owner, "body", body);
     graph
 }
 fn run_if(session: &mut InferenceSession, selected: bool, values: [f32; 4]) -> Vec<f32> {

@@ -13,7 +13,7 @@ use super::{
 };
 
 pub(super) fn matches(node: &Node, opset: u64) -> bool {
-    node.domain == "ai.onnx.ml" && node.op_type == "LabelEncoder" && opset >= 2
+    node.domain() == "ai.onnx.ml" && node.op_type == "LabelEncoder" && opset >= 2
 }
 
 fn failure(reason: impl std::fmt::Display) -> EpError {
@@ -61,8 +61,8 @@ pub(super) fn words(value: u64) -> [i32; 2] {
 
 impl Table {
     fn parse(node: &Node, opset: u64) -> Result<Self> {
-        if !matches!(node.inputs.as_slice(), [Some(_)])
-            || !matches!(node.outputs.as_slice(), [Some(_)])
+        if !matches!(node.inputs(), [Some(_)])
+            || !matches!(node.outputs(), [Some(_)])
         {
             return Err(failure("expected one input and one output"));
         }

@@ -51,7 +51,7 @@ fn is_all_finite(ctx: &mut InferenceContext) -> Result<(), ShapeInferError> {
 
 fn linear_attention_gate(ctx: &mut InferenceContext) -> Result<(), ShapeInferError> {
     unary(ctx)?;
-    if ctx.node.outputs.get(1).is_some_and(Option::is_some) {
+    if ctx.node.outputs().get(1).is_some_and(Option::is_some) {
         if !ctx.has_input(3) {
             return Err(ShapeInferError::Invalid {
                 op: "LinearAttentionGate".into(),
@@ -67,9 +67,9 @@ fn linear_attention_gate(ctx: &mut InferenceContext) -> Result<(), ShapeInferErr
 
 fn trig(ctx: &mut InferenceContext) -> Result<(), ShapeInferError> {
     let node = ctx.node;
-    let opset = ctx.opset(&node.domain);
+    let opset = ctx.opset(node.domain());
     if let Some(reason) = ctx.input_dtype(0).and_then(|dtype| {
-        onnx_runtime_ir::trig::bf16_unsupported_reason(&node.op_type, &node.domain, opset, dtype)
+        onnx_runtime_ir::trig::bf16_unsupported_reason(&node.op_type, node.domain(), opset, dtype)
     }) {
         return Err(ShapeInferError::Invalid {
             op: node.op_type.clone(),

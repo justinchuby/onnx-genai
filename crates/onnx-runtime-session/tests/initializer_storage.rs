@@ -4,7 +4,7 @@ use onnx_runtime_session::InferenceSession;
 #[test]
 fn metadata_only_initializer_cannot_execute_until_storage_is_bound() {
     let mut graph = Graph::new();
-    graph.opset_imports.insert(String::new(), 24);
+    graph.set_opset_import(String::new(), 24);
     let weight = graph.create_named_value("expert_bank", DataType::Float32, static_shape([2]));
     graph.set_initializer(
         weight,

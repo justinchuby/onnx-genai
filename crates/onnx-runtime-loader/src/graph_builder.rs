@@ -78,7 +78,7 @@ pub(crate) fn build_graph(
     graph.model_metadata_props = model_metadata;
     graph.model_functions = model_functions;
 
-    graph.opset_imports = import_opsets(&model.opset_import, "model")?;
+    graph.set_opset_imports(import_opsets(&model.opset_import, "model")?);
 
     let graph_proto = model
         .graph
@@ -150,7 +150,7 @@ fn build_model_function_catalog(
             ..Default::default()
         };
         let mut body = build_subgraph(&gp, Some(model.ir_version), model_metadata.clone())?;
-        body.opset_imports = import_opsets(&func.opset_import, &function_label(&key))?;
+        body.set_opset_imports(import_opsets(&func.opset_import, &function_label(&key))?);
         onnx_runtime_ir::pattern::MatchSession::new(&body).map_err(|error| {
             LoaderError::GraphBuild(format!(
                 "model-local function {} has invalid graph structure: {error}",
@@ -292,7 +292,7 @@ fn build_graph_proto(
         let shape: Shape = dims_vec.iter().copied().map(Dim::Static).collect();
         let vid = graph.create_named_value(init.name.clone(), dtype, shape);
         merge_value_metadata(
-            &mut graph.value_mut(vid).initializer_metadata_props,
+            graph.value_mut(vid).initializer_metadata_props_mut(),
             &init.metadata_props,
             &init.name,
         )?;
@@ -386,11 +386,11 @@ fn build_graph_proto(
                 validate_initializer_type(graph, vid, tp, &vi.name)?;
             }
             if graph.ir_version.is_some_and(|version| version < 4) {
-                graph.value_mut(vid).declared_type = vi.r#type.clone();
+                graph.value_mut(vid).set_declared_type(vi.r#type.clone());
             } else {
                 let (dtype, shape, type_known, shape_known) = value_info_type(graph, vi)?;
-                let value = graph.value_mut(vid);
-                value.declared_type = vi.r#type.clone();
+                let mut value = graph.value_mut(vid);
+                value.set_declared_type(vi.r#type.clone());
                 value.set_dtype(dtype);
                 value.set_shape(shape);
                 mark_unknown_type_info(graph, vid, type_known, shape_known);
@@ -400,7 +400,7 @@ fn build_graph_proto(
         }
         let (dtype, shape, type_known, shape_known) = value_info_type(graph, vi)?;
         let vid = graph.create_named_value(vi.name.clone(), dtype, shape);
-        graph.value_mut(vid).declared_type = vi.r#type.clone();
+        graph.value_mut(vid).set_declared_type(vi.r#type.clone());
         mark_unknown_type_info(graph, vid, type_known, shape_known);
         names.insert(vi.name.clone(), vid);
         graph.add_input(vid);
@@ -413,7 +413,7 @@ fn build_graph_proto(
         }
         let (dtype, shape, type_known, shape_known) = value_info_type(graph, vi)?;
         let vid = graph.create_named_value(vi.name.clone(), dtype, shape);
-        graph.value_mut(vid).declared_type = vi.r#type.clone();
+        graph.value_mut(vid).set_declared_type(vi.r#type.clone());
         mark_unknown_type_info(graph, vid, type_known, shape_known);
         names.insert(vi.name.clone(), vid);
     }
@@ -426,7 +426,7 @@ fn build_graph_proto(
         if !names.contains_key(&vi.name) {
             let (dtype, shape, type_known, shape_known) = value_info_type(graph, vi)?;
             let vid = graph.create_named_value(vi.name.clone(), dtype, shape);
-            graph.value_mut(vid).declared_type = vi.r#type.clone();
+            graph.value_mut(vid).set_declared_type(vi.r#type.clone());
             mark_unknown_type_info(graph, vid, type_known, shape_known);
             names.insert(vi.name.clone(), vid);
         }
@@ -435,7 +435,7 @@ fn build_graph_proto(
     for vi in gp.input.iter().chain(&gp.value_info).chain(&gp.output) {
         if let Some(&vid) = names.get(&vi.name) {
             merge_value_metadata(
-                &mut graph.value_mut(vid).metadata_props,
+                graph.value_mut(vid).metadata_props_mut(),
                 &vi.metadata_props,
                 &vi.name,
             )?;
@@ -470,7 +470,7 @@ fn build_graph_proto(
 
         let mut node = Node::new_with_output_slots(NodeId(0), np.op_type.clone(), inputs, outputs);
         node.name = np.name.clone();
-        node.domain = normalize_domain(&np.domain).to_string();
+        node.set_domain(normalize_domain(&np.domain));
         node.overload = np.overload.clone();
         if !np.doc_string.is_empty() {
             node.doc_string = Some(np.doc_string.clone());
@@ -516,19 +516,13 @@ pub(crate) fn register_subgraphs(graph: &mut Graph, nid: NodeId) {
         match graph.node(nid).attributes.get(&key) {
             Some(Attribute::Graph(g)) => {
                 let sub = (**g).clone();
-                graph.subgraphs.insert((nid, key.into()), sub);
+                graph.set_subgraph(nid, key, sub);
             }
             Some(Attribute::Graphs(_)) => {
                 for i in 0..count {
                     if let Some(Attribute::Graphs(gs)) = graph.node(nid).attributes.get(&key) {
                         let sub = gs[i].clone();
-                        graph.subgraphs.insert(
-                            (
-                                nid,
-                                onnx_runtime_ir::GraphAttribute::element(key.clone(), i),
-                            ),
-                            sub,
-                        );
+                        graph.set_subgraph(nid, onnx_runtime_ir::GraphAttribute::element(key.clone(), i), sub);
                     }
                 }
             }

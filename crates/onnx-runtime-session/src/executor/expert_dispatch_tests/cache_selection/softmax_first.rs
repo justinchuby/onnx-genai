@@ -135,7 +135,7 @@ fn authored(graph: Graph) -> Graph {
     assert_eq!(
         session
             .graph()
-            .nodes
+            .nodes()
             .values()
             .filter(|node| { node.op_type == onnx_runtime_ir::routed_moe::softmax_first::OP })
             .count(),
@@ -166,7 +166,7 @@ fn warm_and_split_source(hardware: bool, private: bool) {
     ] {
         assert_eq!(
             graph
-                .nodes
+                .nodes()
                 .values()
                 .filter(|node| node.op_type == op)
                 .count(),
@@ -241,7 +241,7 @@ fn dynamic_source(hardware: bool, private: bool) {
     for source in [&mut graph, &mut oracle] {
         let tokens = source.intern_symbol("placed_tokens");
         let routes = source.intern_symbol("placed_routes");
-        let ids: Vec<_> = source.values.iter().map(|(id, _)| id).collect();
+        let ids: Vec<_> = source.values().iter().map(|(id, _)| id).collect();
         for id in ids {
             let new_shape = source
                 .value(id)
@@ -261,7 +261,7 @@ fn dynamic_source(hardware: bool, private: bool) {
     assert!(
         !session
             .graph()
-            .nodes
+            .nodes()
             .values()
             .any(|node| node.op_type == onnx_runtime_ir::routed_moe::softmax_first::OP)
     );
@@ -331,14 +331,14 @@ fn authored_softmax_first_packed_and_mixed_projections_execute_against_unfused_o
         assert!(
             !session
                 .graph()
-                .nodes
+                .nodes()
                 .values()
                 .any(|n| n.op_type == onnx_runtime_ir::routed_moe::softmax_first::OP)
         );
         assert_eq!(
             session
                 .graph()
-                .nodes
+                .nodes()
                 .values()
                 .filter(|n| n.op_type == "Exp")
                 .count(),
@@ -357,7 +357,7 @@ fn authored_softmax_first_packed_and_mixed_projections_execute_against_unfused_o
             assert_eq!(
                 session
                     .graph()
-                    .nodes
+                    .nodes()
                     .values()
                     .filter(|n| n.op_type == op)
                     .count(),

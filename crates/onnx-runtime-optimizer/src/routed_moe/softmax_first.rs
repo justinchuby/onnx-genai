@@ -38,9 +38,9 @@ impl OptimizationPass for Fusion {
     }
 
     fn run(&self, g: &mut Graph, ctx: &PassContext) -> Result<()> {
-        if g.opset_imports
+        if g.opset_imports()
             .get("")
-            .or_else(|| g.opset_imports.get("ai.onnx"))
+            .or_else(|| g.opset_imports().get("ai.onnx"))
             != Some(&29)
         {
             return Ok(());
@@ -139,7 +139,7 @@ fn candidate(
     admit: fn(DispatchGeometry<Dim>, [&BankEncoding; 2]) -> bool,
 ) -> std::result::Result<Candidate, &'static str> {
     require(root, "ReduceSum", &[("keepdims", 0)])?;
-    let [Some(out)] = root.outputs.as_slice() else {
+    let [Some(out)] = root.outputs() else {
         return Err("expected one combined output");
     };
     let [weighted, sum_axis] = inputs(root)?;
@@ -150,10 +150,10 @@ fn candidate(
             && literal(g, ctx, v).as_deref() == Some(expected)
     };
     let float = |v| g.value(v).dtype() == DataType::Float32;
-    let mut region = HashSet::from([root.id]);
+    let mut region = HashSet::from([root.id()]);
     let mut get = |v, op| {
         let n = producer(g, v, op)?;
-        region.insert(n.id);
+        region.insert(n.id());
         Ok::<_, &'static str>(n)
     };
     let [down, routing3] = inputs(get(weighted, "Mul")?)?;
@@ -188,7 +188,7 @@ fn candidate(
         routing
     };
     let top = get(routing, "TopK")?;
-    let [Some(weights), Some(selected)] = top.outputs.as_slice() else {
+    let [Some(weights), Some(selected)] = top.outputs() else {
         return Err("expected TopK values and indices");
     };
     let default_one = |key| top.attr(key).is_none_or(|a| a.as_int() == Some(1));
@@ -286,7 +286,7 @@ fn candidate(
         gate32
     };
     let split = get(gate, "Split")?;
-    let [Some(gate_out), Some(up_out)] = split.outputs.as_slice() else {
+    let [Some(gate_out), Some(up_out)] = split.outputs() else {
         return Err("expected two Split outputs");
     };
     let [first_proj, split_sizes] = inputs(split)?;
@@ -404,16 +404,16 @@ fn candidate(
             }
         }
     }
-    region.extend([p1.node.id, p2.node.id]);
+    region.extend([p1.node.id(), p2.node.id()]);
     let mut node = root.clone();
     node.op_type = OP.into();
-    node.domain = RUNTIME_DOMAIN.into();
+    node.set_domain(RUNTIME_DOMAIN);
     node.version = Some(1);
-    node.inputs = [Some(x), Some(probabilities)]
+    node.set_inputs([Some(x), Some(probabilities)]
         .into_iter()
         .chain(p1.slots)
         .chain(p2.slots)
-        .collect();
+        .collect());
     onnx_runtime_ir::routed_moe::softmax_first::Attributes {
         k: k.try_into().map_err(|_| "TopK k must be positive")?,
         first: p1.encoding,
@@ -422,7 +422,7 @@ fn candidate(
     .write_attributes(&mut node)
     .map_err(|_| "expert bank attributes exceed canonical FLOAT/INT64 contract")?;
     if node
-        .inputs
+        .inputs()
         .iter()
         .flatten()
         .any(|v| g.value(*v).producer().is_some_and(|id| region.contains(&id)))
@@ -433,6 +433,6 @@ fn candidate(
         region,
         replacement: node,
         out: *out,
-        projections: [p1.node.id, p2.node.id],
+        projections: [p1.node.id(), p2.node.id()],
     })
 }

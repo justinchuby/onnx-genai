@@ -151,7 +151,7 @@ fn run_node(
     attrs: &[(&str, Attribute)],
 ) -> Result<Vec<u8>> {
     let mut graph = Graph::new();
-    graph.opset_imports.insert(domain.to_string(), opset);
+    graph.set_opset_import(domain, opset);
     let input_values = inputs
         .iter()
         .enumerate()
@@ -170,7 +170,7 @@ fn run_node(
     let output_value =
         graph.create_named_value("output", out_dtype, static_shape(out_shape.iter().copied()));
     let mut node = Node::new(NodeId(0), op, node_inputs, vec![output_value]);
-    node.domain = domain.into();
+    node.set_domain(domain);
     for (name, value) in attrs {
         node.attributes.insert((*name).into(), value.clone());
     }

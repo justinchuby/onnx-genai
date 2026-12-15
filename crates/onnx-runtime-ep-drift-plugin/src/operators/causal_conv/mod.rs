@@ -18,7 +18,7 @@ mod shader;
 pub(super) fn matches(node: &Node, opset: u64) -> bool {
     node.op_type == OP
         && ((node.is_default_domain() && opset >= 27)
-            || (node.domain == "com.microsoft" && opset >= 1))
+            || (node.domain() == "com.microsoft" && opset >= 1))
 }
 
 // The fused plugin ABI treats opset 29 dilation as a standalone graph rule.
@@ -32,7 +32,7 @@ pub(super) fn claims_dilated(node: &Node, graph: &onnx_runtime_ir::Graph) -> boo
         return false;
     };
     let shapes: Vec<_> = node
-        .inputs
+        .inputs()
         .iter()
         .map(|slot| {
             slot.and_then(|id| graph.value(id).tensor_shape().cloned())
@@ -40,7 +40,7 @@ pub(super) fn claims_dilated(node: &Node, graph: &onnx_runtime_ir::Graph) -> boo
         })
         .collect();
     let dtypes: Vec<_> = node
-        .inputs
+        .inputs()
         .iter()
         .map(|slot| {
             slot.and_then(|id| graph.value(id).tensor_dtype())
@@ -66,7 +66,7 @@ pub(super) fn claims_dilated(node: &Node, graph: &onnx_runtime_ir::Graph) -> boo
     ) else {
         return false;
     };
-    node.outputs
+    node.outputs()
         .iter()
         .zip([x, vec![batch, channels, history]])
         .all(|(slot, expected)| {
@@ -111,10 +111,10 @@ pub(crate) const NORMALIZATION_WORKGROUP: u32 = 128;
 impl Spec {
     pub(super) fn parse(node: &Node, opset: u64) -> Result<Self> {
         let standard = node.is_default_domain();
-        let present = node.outputs.get(1).is_some_and(Option::is_some);
+        let present = node.outputs().get(1).is_some_and(Option::is_some);
         if !matches(node, opset)
-            || !matches!(node.inputs.as_slice(), [Some(_), Some(_), optional @ ..] if optional.len() <= 2)
-            || !matches!(node.outputs.as_slice(), [Some(_), optional @ ..] if optional.len() <= 1)
+            || !matches!(node.inputs(), [Some(_), Some(_), optional @ ..] if optional.len() <= 2)
+            || !matches!(node.outputs(), [Some(_), optional @ ..] if optional.len() <= 1)
             || (standard && !present)
         {
             return Err(error(
@@ -140,8 +140,8 @@ impl Spec {
                 node.attr("activation").and_then(|a| a.as_str()),
                 Some("silu" | "swish")
             ),
-            bias: node.inputs.get(2).is_some_and(Option::is_some),
-            past: node.inputs.get(3).is_some_and(Option::is_some),
+            bias: node.inputs().get(2).is_some_and(Option::is_some),
+            past: node.inputs().get(3).is_some_and(Option::is_some),
             present,
         })
     }

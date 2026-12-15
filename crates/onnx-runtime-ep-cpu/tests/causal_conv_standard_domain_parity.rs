@@ -303,7 +303,7 @@ fn causal_conv_rejects_dilation_in_older_schemas_and_invalid_opset29_values() {
         ("", 29, Attribute::Float(2.0), "integer >= 1"),
     ] {
         let mut node = Node::new(NodeId(0), "CausalConvWithState", vec![], vec![]);
-        node.domain = domain.into();
+        node.set_domain(domain);
         node.attributes.insert("dilation".into(), attr);
         let error = ep.get_kernel(&node, &[], opset).err().unwrap().to_string();
         assert!(error.contains(message), "opset {opset}: {error}");

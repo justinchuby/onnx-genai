@@ -59,7 +59,7 @@ pub(super) fn admit(node: &Node, shapes: &[Shape], dtypes: &[DataType]) -> Resul
         return Err(invalid());
     }
     let expected = |slot: usize, rank, allowed: &[DataType]| {
-        node.inputs.get(slot).copied().flatten().is_none()
+        node.inputs().get(slot).copied().flatten().is_none()
             || (shapes.get(slot).is_some_and(|s| s.len() == rank)
                 && dtypes.get(slot).is_some_and(|d| allowed.contains(d)))
     };

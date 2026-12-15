@@ -68,7 +68,7 @@ fn run_result_core(
 ) -> Result<Vec<Vec<u8>>> {
     let ep = CudaExecutionProvider::new_default().expect("CUDA runtime must be available");
     let mut graph = Graph::new();
-    graph.opset_imports.insert(String::new(), opset);
+    graph.set_opset_import(String::new(), opset);
     let input_values = inputs
         .iter()
         .enumerate()
@@ -227,7 +227,7 @@ fn run_cpu_opt(
     attrs: &[(&str, Attribute)],
 ) -> Vec<Vec<u8>> {
     let mut graph = Graph::new();
-    graph.opset_imports.insert(String::new(), opset);
+    graph.set_opset_import(String::new(), opset);
     let input_values = inputs
         .iter()
         .enumerate()

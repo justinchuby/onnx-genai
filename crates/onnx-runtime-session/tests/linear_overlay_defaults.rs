@@ -33,7 +33,7 @@ fn floats(values: &[f32]) -> Vec<u8> {
 fn source_graph(overlay: bool) -> Graph {
     let mut graph = Graph::new();
     graph.ir_version = Some(10);
-    graph.opset_imports.insert(String::new(), 17);
+    graph.set_opset_import(String::new(), 17);
     let batch = graph.intern_symbol("rows");
     let x = graph.create_named_value(
         "source",
@@ -99,7 +99,7 @@ fn source_graph(overlay: bool) -> Graph {
     let choose = graph.insert_node(Node::new(NodeId(0), "If", vec![Some(active)], vec![output]));
     for enabled in [false, true] {
         let mut body = Graph::new();
-        body.opset_imports.insert(String::new(), 17);
+        body.set_opset_import(String::new(), 17);
         let batch = body.intern_symbol("rows");
         let rank = body.intern_symbol("overlay_rank");
         let base = body.create_named_value(
@@ -165,18 +165,12 @@ fn source_graph(overlay: bool) -> Graph {
             ));
         }
         body.add_output(output);
-        graph.subgraphs.insert(
-            (
-                choose,
-                if enabled {
+        graph.set_subgraph(choose, if enabled {
                     "then_branch"
                 } else {
                     "else_branch"
                 }
-                .into(),
-            ),
-            body,
-        );
+                , body);
     }
     graph.add_output(output);
     graph
@@ -194,7 +188,7 @@ fn empty_factor_defaults_preserve_base_and_true_overrides_do_not_leak_to_next_ru
             )
             .unwrap();
             assert!(
-                graph.nodes.values().any(|node| node.op_type == "If"),
+                graph.nodes().values().any(|node| node.op_type == "If"),
                 "overridable false is not an immutable graph constant"
             );
         }
@@ -259,7 +253,7 @@ fn parameter_graph(
 ) -> (Graph, Arc<TensorData>) {
     let mut graph = Graph::new();
     graph.ir_version = Some(if legacy { 3 } else { 10 });
-    graph.opset_imports.insert(String::new(), 17);
+    graph.set_opset_import(String::new(), 17);
     let value = graph.create_named_value("parameter", DataType::Float32, static_shape([2]));
     graph.add_input(value);
     let source = Arc::new(TensorData::from_raw(
@@ -413,7 +407,7 @@ fn string_defaults_restore_and_string_control_flow_preserves_explicit_refusal() 
     use onnx_runtime_session::Tensor;
     let mut graph = Graph::new();
     graph.ir_version = Some(10);
-    graph.opset_imports.insert(String::new(), 17);
+    graph.set_opset_import(String::new(), 17);
     let parameter = graph.create_named_value("parameter", DataType::String, static_shape([2]));
     graph.add_input(parameter);
     let mut source = TensorData::from_raw(DataType::String, vec![2], Vec::new());
@@ -438,7 +432,7 @@ fn string_defaults_restore_and_string_control_flow_preserves_explicit_refusal() 
     ));
     for branch in ["then_branch", "else_branch"] {
         let mut body = Graph::new();
-        body.opset_imports.insert(String::new(), 17);
+        body.set_opset_import(String::new(), 17);
         let capture = body.create_named_value("parameter", DataType::String, static_shape([2]));
         let output = body.create_named_value("result", DataType::String, static_shape([2]));
         body.insert_node(Node::new(
@@ -448,7 +442,7 @@ fn string_defaults_restore_and_string_control_flow_preserves_explicit_refusal() 
             vec![output],
         ));
         body.add_output(output);
-        graph.subgraphs.insert((choose, branch.into()), body);
+        graph.set_subgraph(choose, branch, body);
     }
     graph.add_output(output);
     let mut unsupported = InferenceSession::from_graph(graph).unwrap();
@@ -685,7 +679,7 @@ fn duplicate_default_sources_refuse_and_do_not_leak_into_the_next_run() {
 fn modern_loop_formal_cannot_also_be_an_initializer_default() {
     let mut graph = Graph::new();
     graph.ir_version = Some(10);
-    graph.opset_imports.insert(String::new(), 17);
+    graph.set_opset_import(String::new(), 17);
     let trips = constant(
         &mut graph,
         "trips",
@@ -720,7 +714,7 @@ fn modern_loop_formal_cannot_also_be_an_initializer_default() {
     graph.add_output(result);
     let mut body = Graph::new();
     body.ir_version = Some(10);
-    body.opset_imports.insert(String::new(), 17);
+    body.set_opset_import(String::new(), 17);
     let iteration = body.create_named_value("iteration", DataType::Int64, vec![]);
     let keep = body.create_named_value("keep", DataType::Bool, vec![]);
     let carried = constant(
@@ -736,7 +730,7 @@ fn modern_loop_formal_cannot_also_be_an_initializer_default() {
     body.add_input(carried);
     body.add_output(keep);
     body.add_output(carried);
-    graph.subgraphs.insert((loop_node, "body".into()), body);
+    graph.set_subgraph(loop_node, "body", body);
     let reason = InferenceSession::from_graph(graph)
         .err()
         .expect("modern Loop formal/default overlap must be rejected before execution")
@@ -809,7 +803,7 @@ fn prepare_and_run_refresh_input_presence_before_default_shape_binding() {
 fn many_default_inputs_restore_after_large_then_sparse_host_overrides() {
     let mut graph = Graph::new();
     graph.ir_version = Some(10);
-    graph.opset_imports.insert(String::new(), 17);
+    graph.set_opset_import(String::new(), 17);
     let names = (0..128)
         .map(|i| format!("parameter_{i}"))
         .collect::<Vec<_>>();

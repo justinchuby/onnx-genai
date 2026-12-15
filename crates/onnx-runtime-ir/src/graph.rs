@@ -7,11 +7,11 @@ use std::sync::Arc;
 use crate::arena::Arena;
 use crate::dtype::DataType;
 use crate::error::GraphError;
-use crate::node::{Node, NodeId};
+use crate::node::{Node, NodeId, NodeMut};
 use crate::onnx::FunctionProto;
 use crate::shape::{Shape, SymbolConstraints, SymbolId};
 use crate::tensor::WeightRef;
-use crate::value::{Value, ValueId};
+use crate::value::{Value, ValueId, ValueMut};
 
 /// A computation graph in SSA form.
 ///
@@ -26,8 +26,8 @@ pub struct Graph {
     /// Original model-level custom properties, in source order. Graph-backed
     /// compilers retain these through extraction; nested ABI scopes inherit them.
     pub model_metadata_props: Arc<[crate::onnx::StringStringEntryProto]>,
-    pub nodes: Arena<NodeId, Node>,
-    pub values: Arena<ValueId, Value>,
+    nodes: Arena<NodeId, Node>,
+    values: Arena<ValueId, Value>,
     /// Graph inputs, in order. These have no producer.
     inputs: Vec<ValueId>,
     /// Graph outputs, in order.
@@ -77,10 +77,10 @@ pub struct Graph {
     /// classifier uses it to distinguish a provably-rooted symbol from an
     /// inference-minted (potentially-unknown) one.
     pub inference_symbol_floor: Option<u32>,
-    /// Imported opsets: domain → version.
-    pub opset_imports: HashMap<String, u64>,
+    /// Imported opsets: canonical domain → version.
+    opset_imports: HashMap<String, u64>,
     /// Graph-valued bodies keyed by owner and typed attribute/list location.
-    pub subgraphs: HashMap<(NodeId, GraphAttribute), Graph>,
+    subgraphs: HashMap<(NodeId, GraphAttribute), Graph>,
     /// Model-local functions keyed by canonical `(domain, name, overload)`.
     pub model_functions: HashMap<ModelFunctionKey, ModelFunction>,
 
@@ -247,36 +247,234 @@ impl Graph {
             .or_else(|| self.opset_imports.get(node.domain.as_str()).copied())
     }
 
+    /// Read-only view of the node arena.
+    #[inline]
+    pub fn nodes(&self) -> &Arena<NodeId, Node> {
+        &self.nodes
+    }
+
+    /// Read-only view of the value arena.
+    #[inline]
+    pub fn values(&self) -> &Arena<ValueId, Value> {
+        &self.values
+    }
+
+    /// Read-only view of imported opsets (`canonical domain -> version`).
+    #[inline]
+    pub fn opset_imports(&self) -> &HashMap<String, u64> {
+        &self.opset_imports
+    }
+
+    /// Look up the imported opset version for `domain` (canonicalizing
+    /// `"ai.onnx"` to `""`).
+    #[inline]
+    pub fn opset_import(&self, domain: &str) -> Option<u64> {
+        self.opset_imports
+            .get(crate::normalize_domain(domain))
+            .copied()
+    }
+
+    /// Read-only view of indexed control-flow subgraphs.
+    #[inline]
+    pub fn subgraphs(&self) -> &HashMap<(NodeId, GraphAttribute), Graph> {
+        &self.subgraphs
+    }
+
+    /// Look up an indexed subgraph by owning node and attribute location.
+    #[inline]
+    pub fn subgraph(&self, owner: NodeId, attribute: &GraphAttribute) -> Option<&Graph> {
+        self.subgraphs.get(&(owner, attribute.clone()))
+    }
+
     /// Borrow a node. Panics if `id` is not live; use
     /// [`Graph::try_node`] for a checked lookup.
+    #[inline]
     pub fn node(&self, id: NodeId) -> &Node {
         self.nodes.get(id).expect("node id not live in graph")
     }
 
-    /// Mutably borrow a node. Panics if `id` is not live.
-    pub fn node_mut(&mut self, id: NodeId) -> &mut Node {
-        self.nodes.get_mut(id).expect("node id not live in graph")
+    /// Mutably borrow a live node's metadata via [`NodeMut`]. Panics if `id`
+    /// is not live.
+    #[inline]
+    pub fn node_mut(&mut self, id: NodeId) -> NodeMut<'_> {
+        NodeMut::new(self.nodes.get_mut(id).expect("node id not live in graph"))
+    }
+
+    /// Checked mutable metadata borrow of a live node.
+    #[inline]
+    pub fn try_node_mut(&mut self, id: NodeId) -> Option<NodeMut<'_>> {
+        self.nodes.get_mut(id).map(NodeMut::new)
+    }
+
+    /// Iterate mutably over live nodes' metadata via [`NodeMut`].
+    #[inline]
+    pub fn nodes_mut(&mut self) -> impl Iterator<Item = NodeMut<'_>> + '_ {
+        self.nodes.values_mut().map(NodeMut::new)
+    }
+
+    /// Iterate mutably over `(NodeId, NodeMut)` pairs for all live nodes.
+    #[inline]
+    pub fn nodes_iter_mut(&mut self) -> impl Iterator<Item = (NodeId, NodeMut<'_>)> + '_ {
+        self.nodes
+            .iter_mut()
+            .map(|(id, node)| (id, NodeMut::new(node)))
     }
 
     /// Checked node lookup.
+    #[inline]
     pub fn try_node(&self, id: NodeId) -> Option<&Node> {
         self.nodes.get(id)
     }
 
     /// Borrow a value. Panics if `id` is not live; use
     /// [`Graph::try_value`] for a checked lookup.
+    #[inline]
     pub fn value(&self, id: ValueId) -> &Value {
         self.values.get(id).expect("value id not live in graph")
     }
 
-    /// Mutably borrow a value. Panics if `id` is not live.
-    pub fn value_mut(&mut self, id: ValueId) -> &mut Value {
+    /// Crate-private raw mutable borrow for internal edge/flag maintenance.
+    #[inline]
+    fn value_raw_mut(&mut self, id: ValueId) -> &mut Value {
         self.values.get_mut(id).expect("value id not live in graph")
     }
 
+    /// Mutably borrow a live value's metadata and facts via [`ValueMut`].
+    /// Panics if `id` is not live.
+    #[inline]
+    pub fn value_mut(&mut self, id: ValueId) -> ValueMut<'_> {
+        ValueMut::new(self.value_raw_mut(id))
+    }
+
+    /// Checked mutable value metadata/fact lookup via [`ValueMut`].
+    #[inline]
+    pub fn try_value_mut(&mut self, id: ValueId) -> Option<ValueMut<'_>> {
+        self.values.get_mut(id).map(ValueMut::new)
+    }
+
+    /// Iterate mutably over live values via [`ValueMut`].
+    #[inline]
+    pub fn values_mut(&mut self) -> impl Iterator<Item = ValueMut<'_>> + '_ {
+        self.values.values_mut().map(ValueMut::new)
+    }
+
+    /// Iterate mutably over `(ValueId, ValueMut)` pairs for all live values.
+    #[inline]
+    pub fn values_iter_mut(&mut self) -> impl Iterator<Item = (ValueId, ValueMut<'_>)> + '_ {
+        self.values
+            .iter_mut()
+            .map(|(id, value)| (id, ValueMut::new(value)))
+    }
+
     /// Checked value lookup.
+    #[inline]
     pub fn try_value(&self, id: ValueId) -> Option<&Value> {
         self.values.get(id)
+    }
+
+    /// Set the opset import for `domain` (canonicalizing `"ai.onnx"` to `""`).
+    pub fn set_opset_import(&mut self, domain: impl AsRef<str>, version: u64) -> Option<u64> {
+        let key = crate::normalize_domain(domain.as_ref()).to_owned();
+        self.opset_imports.insert(key, version)
+    }
+
+    /// Ensure an opset import exists for `domain` (canonicalizing `"ai.onnx"`
+    /// to `""`), inserting `version` if absent.
+    pub fn ensure_opset_import(&mut self, domain: impl AsRef<str>, version: u64) -> &mut u64 {
+        let key = crate::normalize_domain(domain.as_ref()).to_owned();
+        self.opset_imports.entry(key).or_insert(version)
+    }
+
+    /// Remove an opset import for `domain` (canonicalizing `"ai.onnx"` to `""`).
+    pub fn remove_opset_import(&mut self, domain: &str) -> Option<u64> {
+        self.opset_imports.remove(crate::normalize_domain(domain))
+    }
+
+    /// Replace the graph's opset-import table, canonicalizing domain keys.
+    pub fn set_opset_imports(&mut self, imports: HashMap<String, u64>) {
+        self.opset_imports.clear();
+        for (domain, version) in imports {
+            let canonical = crate::normalize_domain(&domain);
+            let entry = self
+                .opset_imports
+                .entry(canonical.to_owned())
+                .or_insert(version);
+            *entry = (*entry).max(version);
+        }
+    }
+
+    /// Remove all opset imports.
+    pub fn clear_opset_imports(&mut self) {
+        self.opset_imports.clear();
+    }
+
+    /// Attach an indexed subgraph to a live owning node.
+    ///
+    /// # Panics
+    /// Panics if `owner` is not live in this graph.
+    pub fn set_subgraph(
+        &mut self,
+        owner: NodeId,
+        attribute: impl Into<GraphAttribute>,
+        body: Graph,
+    ) -> Option<Graph> {
+        assert!(
+            self.nodes.contains(owner),
+            "set_subgraph: owner node {owner:?} not live in graph"
+        );
+        self.subgraphs.insert((owner, attribute.into()), body)
+    }
+
+    /// Remove an indexed subgraph by owning node and attribute location.
+    pub fn remove_subgraph(
+        &mut self,
+        owner: NodeId,
+        attribute: &GraphAttribute,
+    ) -> Option<Graph> {
+        self.subgraphs.remove(&(owner, attribute.clone()))
+    }
+
+    /// Retain only indexed subgraphs matching `keep`.
+    pub fn retain_subgraphs(
+        &mut self,
+        keep: impl FnMut(&(NodeId, GraphAttribute), &mut Graph) -> bool,
+    ) {
+        self.subgraphs.retain(keep);
+    }
+
+    /// Remove all indexed subgraphs.
+    pub fn clear_subgraphs(&mut self) {
+        self.subgraphs.clear();
+    }
+
+    /// Mutably borrow an indexed subgraph in place.
+    #[inline]
+    pub fn subgraph_mut(
+        &mut self,
+        owner: NodeId,
+        attribute: &GraphAttribute,
+    ) -> Option<&mut Graph> {
+        self.subgraphs.get_mut(&(owner, attribute.clone()))
+    }
+
+    /// Iterate mutably over existing indexed subgraphs with their keys.
+    #[inline]
+    pub fn subgraphs_mut(
+        &mut self,
+    ) -> impl Iterator<Item = (&(NodeId, GraphAttribute), &mut Graph)> + '_ {
+        self.subgraphs.iter_mut()
+    }
+
+    /// Iterate mutably over existing indexed subgraph bodies.
+    #[inline]
+    pub fn subgraph_values_mut(&mut self) -> impl Iterator<Item = &mut Graph> + '_ {
+        self.subgraphs.values_mut()
+    }
+
+    /// Remove a value from the arena directly (crate-internal, e.g. region
+    /// isolation after all edges and boundary lists have been detached).
+    pub(crate) fn remove_value_raw(&mut self, id: ValueId) -> Option<Value> {
+        self.values.remove(id)
     }
 
     /// Consuming input slots sorted by `(NodeId, input_index)`.
@@ -323,23 +521,35 @@ impl Graph {
 
     /// Mark a value's placeholder element type as unknown.
     pub fn mark_value_type_unknown(&mut self, id: ValueId) {
-        self.value_mut(id).tensor_type_known = false;
+        self.values
+            .get_mut(id)
+            .expect("value id not live in graph")
+            .tensor_type_known = false;
     }
 
     /// Mark a value's element type as known.
     pub fn mark_value_type_known(&mut self, id: ValueId) {
-        self.value_mut(id).tensor_type_known = true;
+        self.values
+            .get_mut(id)
+            .expect("value id not live in graph")
+            .tensor_type_known = true;
     }
 
     /// Mark a value's placeholder shape as unknown.
     pub fn mark_value_shape_unknown(&mut self, id: ValueId) {
-        self.value_mut(id).tensor_shape_known = false;
+        self.values
+            .get_mut(id)
+            .expect("value id not live in graph")
+            .tensor_shape_known = false;
     }
 
     /// Mark a value's shape as known (e.g. after seeding a control-flow
     /// subgraph's formal input from the owning node's operand shape).
     pub fn mark_value_shape_known(&mut self, id: ValueId) {
-        self.value_mut(id).tensor_shape_known = true;
+        self.values
+            .get_mut(id)
+            .expect("value id not live in graph")
+            .tensor_shape_known = true;
     }
 
     // === Symbolic dimensions ===
@@ -381,7 +591,7 @@ impl Graph {
         shape: Shape,
     ) -> ValueId {
         let id = self.create_value(dtype, shape);
-        self.value_mut(id).name = Some(name.into());
+        self.value_mut(id).set_name(Some(name.into()));
         id
     }
 
@@ -441,7 +651,7 @@ impl Graph {
 
     /// Register `value` as a graph input.
     pub fn add_input(&mut self, value: ValueId) {
-        self.value_mut(value).is_graph_input = true;
+        self.value_raw_mut(value).is_graph_input = true;
         self.inputs.push(value);
         debug_assert!(self.value(value).is_graph_input);
     }
@@ -453,14 +663,14 @@ impl Graph {
             "insert_input: index {index} out of bounds for {} inputs",
             self.inputs.len()
         );
-        self.value_mut(value).is_graph_input = true;
+        self.value_raw_mut(value).is_graph_input = true;
         self.inputs.insert(index, value);
         debug_assert!(self.value(value).is_graph_input);
     }
 
     /// Register `value` as a graph output.
     pub fn add_output(&mut self, value: ValueId) {
-        self.value_mut(value).is_graph_output = true;
+        self.value_raw_mut(value).is_graph_output = true;
         self.outputs.push(value);
         debug_assert!(self.value(value).is_graph_output);
     }
@@ -472,7 +682,7 @@ impl Graph {
             "insert_output: index {index} out of bounds for {} outputs",
             self.outputs.len()
         );
-        self.value_mut(value).is_graph_output = true;
+        self.value_raw_mut(value).is_graph_output = true;
         self.outputs.insert(index, value);
         debug_assert!(self.value(value).is_graph_output);
     }
@@ -481,7 +691,7 @@ impl Graph {
     pub fn remove_input(&mut self, index: usize) -> ValueId {
         let value = self.inputs.remove(index);
         if !self.inputs.contains(&value) {
-            self.value_mut(value).is_graph_input = false;
+            self.value_raw_mut(value).is_graph_input = false;
         }
         debug_assert_eq!(
             self.value(value).is_graph_input,
@@ -494,7 +704,7 @@ impl Graph {
     pub fn remove_output(&mut self, index: usize) -> ValueId {
         let value = self.outputs.remove(index);
         if !self.outputs.contains(&value) {
-            self.value_mut(value).is_graph_output = false;
+            self.value_raw_mut(value).is_graph_output = false;
         }
         debug_assert_eq!(
             self.value(value).is_graph_output,
@@ -541,7 +751,7 @@ impl Graph {
             }
         }
         for &value in &inputs {
-            self.value_mut(value).is_graph_input = true;
+            self.value_raw_mut(value).is_graph_input = true;
         }
         self.inputs = inputs;
         debug_assert!(
@@ -565,7 +775,7 @@ impl Graph {
             }
         }
         for &value in &outputs {
-            self.value_mut(value).is_graph_output = true;
+            self.value_raw_mut(value).is_graph_output = true;
         }
         self.outputs = outputs;
         debug_assert!(
@@ -1052,20 +1262,186 @@ impl Graph {
         if old_value == new_value {
             return old_value;
         }
-        if let Some(value) = old_value {
-            let removed = self
-                .value_mut(value)
-                .consumers
-                .remove(node, input_index as u32);
+        if let Some(value) = old_value
+            && let Some(meta) = self.values.get_mut(value)
+        {
+            let removed = meta.consumers.remove(node, input_index as u32);
             debug_assert!(removed, "old input edge must be present");
         }
-        self.node_mut(node).inputs[input_index] = new_value;
+        self.nodes.get_mut(node).expect("node live").inputs[input_index] = new_value;
         if let Some(value) = new_value {
-            self.value_mut(value)
+            self.value_raw_mut(value)
                 .consumers
                 .insert(node, input_index as u32);
         }
         old_value
+    }
+
+    /// Append one positional input slot to `node` and wire its consumer link.
+    pub fn push_input(&mut self, node: NodeId, value: Option<ValueId>) -> usize {
+        assert!(self.nodes.contains(node), "push_input: node id not live");
+        if let Some(value) = value {
+            assert!(self.values.contains(value), "push_input: value id not live");
+        }
+        let inputs = &mut self.nodes.get_mut(node).expect("node live").inputs;
+        let index = inputs.len();
+        inputs.push(value);
+        if let Some(value) = value {
+            self.value_raw_mut(value)
+                .consumers
+                .insert(node, index as u32);
+        }
+        index
+    }
+
+    /// Truncate `node`'s positional input slots to `len`, disconnecting any
+    /// dropped consumer edges.
+    pub fn truncate_inputs(&mut self, node: NodeId, len: usize) {
+        assert!(
+            self.nodes.contains(node),
+            "truncate_inputs: node id not live"
+        );
+        let dropped: Vec<(usize, Option<ValueId>)> = {
+            let inputs = &mut self.nodes.get_mut(node).expect("node live").inputs;
+            if len >= inputs.len() {
+                return;
+            }
+            inputs
+                .drain(len..)
+                .enumerate()
+                .map(|(offset, slot)| (len + offset, slot))
+                .collect()
+        };
+        for (idx, value) in dropped {
+            if let Some(value) = value
+                && let Some(meta) = self.values.get_mut(value)
+            {
+                meta.consumers.remove(node, idx as u32);
+            }
+        }
+    }
+
+    /// Resize `node`'s positional input slots to `len`, padding with `None` or
+    /// disconnecting truncated slots.
+    pub fn resize_inputs(&mut self, node: NodeId, len: usize) {
+        assert!(self.nodes.contains(node), "resize_inputs: node id not live");
+        let current = self.node(node).inputs.len();
+        if len < current {
+            self.truncate_inputs(node, len);
+        } else if len > current {
+            self.nodes
+                .get_mut(node)
+                .expect("node live")
+                .inputs
+                .resize(len, None);
+        }
+    }
+
+    /// Replace all positional input slots of `node` atomically, keeping value
+    /// consumer sets consistent. Tolerates dangling old slots so callers can
+    /// repair a malformed node without panicking mid-update.
+    pub fn set_node_inputs(&mut self, node: NodeId, inputs: Vec<Option<ValueId>>) {
+        assert!(
+            self.nodes.contains(node),
+            "set_node_inputs: node id not live"
+        );
+        for value in inputs.iter().flatten() {
+            assert!(
+                self.values.contains(*value),
+                "set_node_inputs: value id {value:?} not live"
+            );
+        }
+        let old_inputs = std::mem::replace(
+            &mut self.nodes.get_mut(node).expect("node live").inputs,
+            inputs,
+        );
+        for (idx, value) in old_inputs.into_iter().enumerate() {
+            if let Some(value) = value
+                && let Some(meta) = self.values.get_mut(value)
+            {
+                meta.consumers.remove(node, idx as u32);
+            }
+        }
+        let new_inputs = self.node(node).inputs.clone();
+        for (idx, value) in new_inputs.into_iter().enumerate() {
+            if let Some(value) = value {
+                self.values
+                    .get_mut(value)
+                    .expect("validated live")
+                    .consumers
+                    .insert(node, idx as u32);
+            }
+        }
+    }
+
+    /// Append one positional output slot to `node` and wire [`Value::producer`].
+    pub fn push_output(&mut self, node: NodeId, value: Option<ValueId>) -> usize {
+        assert!(self.nodes.contains(node), "push_output: node id not live");
+        if let Some(value) = value {
+            assert!(
+                self.values.contains(value),
+                "push_output: value id not live"
+            );
+            assert!(
+                self.value(value).producer.is_none(),
+                "push_output: value {value:?} already has a producer ({:?}); SSA values must have at most one producer",
+                self.value(value).producer
+            );
+        }
+        let outputs = &mut self.nodes.get_mut(node).expect("node live").outputs;
+        let index = outputs.len();
+        outputs.push(value);
+        if let Some(value) = value {
+            self.values
+                .get_mut(value)
+                .expect("validated live")
+                .producer = Some(node);
+        }
+        index
+    }
+
+    /// Replace all positional output slots of `node` atomically, keeping
+    /// [`Value::producer`] consistent and rejecting duplicate SSA output ids.
+    pub fn set_node_outputs(&mut self, node: NodeId, outputs: Vec<Option<ValueId>>) {
+        assert!(
+            self.nodes.contains(node),
+            "set_node_outputs: node id not live"
+        );
+        let mut seen = HashSet::with_capacity(outputs.len());
+        for value in outputs.iter().flatten() {
+            assert!(
+                seen.insert(*value),
+                "set_node_outputs: duplicate output value {value:?}; SSA values must be defined once"
+            );
+            assert!(
+                self.values.contains(*value),
+                "set_node_outputs: value id {value:?} not live"
+            );
+            let producer = self.value(*value).producer;
+            assert!(
+                producer.is_none() || producer == Some(node),
+                "set_node_outputs: value {value:?} already has another producer ({producer:?})"
+            );
+        }
+        let old_outputs = std::mem::replace(
+            &mut self.nodes.get_mut(node).expect("node live").outputs,
+            outputs,
+        );
+        for old in old_outputs.into_iter().flatten() {
+            if !self.node(node).outputs.contains(&Some(old))
+                && let Some(meta) = self.values.get_mut(old)
+                && meta.producer == Some(node)
+            {
+                meta.producer = None;
+            }
+        }
+        let new_outputs = self.node(node).outputs.clone();
+        for value in new_outputs.into_iter().flatten() {
+            self.values
+                .get_mut(value)
+                .expect("validated live")
+                .producer = Some(node);
+        }
     }
 
     /// Replace one node output slot and keep [`Value::producer`] consistent.
@@ -1102,7 +1478,7 @@ impl Graph {
                 self.value(value).producer
             );
         }
-        self.node_mut(node).outputs[output_index] = new_value;
+        self.nodes.get_mut(node).expect("node live").outputs[output_index] = new_value;
         if let Some(old) = old_value
             && !self.node(node).outputs.contains(&Some(old))
             && let Some(meta) = self.values.get_mut(old)
@@ -1111,7 +1487,7 @@ impl Graph {
             meta.producer = None;
         }
         if let Some(value) = new_value {
-            self.value_mut(value).producer = Some(node);
+            self.value_raw_mut(value).producer = Some(node);
         }
         old_value
     }
@@ -1124,7 +1500,7 @@ impl Graph {
             "truncate_outputs: node id not live"
         );
         let dropped: Vec<Option<ValueId>> = {
-            let outputs = &mut self.node_mut(node).outputs;
+            let outputs = &mut self.nodes.get_mut(node).expect("node live").outputs;
             if len >= outputs.len() {
                 return;
             }
@@ -1284,8 +1660,11 @@ impl Graph {
             }
         }
 
-        // 8. Subgraphs validate recursively.
-        for sub in self.subgraphs.values() {
+        // 8. Subgraphs must belong to live owner nodes and validate recursively.
+        for ((owner, _), sub) in &self.subgraphs {
+            if !self.nodes.contains(*owner) {
+                errors.push(GraphError::DanglingNode(*owner));
+            }
             if let Err(mut sub_errors) = sub.validate() {
                 errors.append(&mut sub_errors);
             }
@@ -2222,6 +2601,106 @@ mod tests {
         let s3 = g.intern_symbol("seq");
         assert_eq!(s1, s2);
         assert_ne!(s1, s3);
+    }
+
+    #[test]
+    fn managed_node_edge_mutators_keep_producer_and_consumers_in_sync() {
+        let mut g = Graph::new();
+        let a = g.create_value(DataType::Float32, static_shape([2]));
+        let b = g.create_value(DataType::Float32, static_shape([2]));
+        let c = g.create_value(DataType::Float32, static_shape([2]));
+        let out0 = g.create_value(DataType::Float32, static_shape([2]));
+        let out1 = g.create_value(DataType::Float32, static_shape([2]));
+        g.add_input(a);
+        g.add_input(b);
+        g.add_input(c);
+        let id = g.insert_node(Node::new(NodeId(0), "Op", vec![Some(a)], vec![out0]));
+
+        assert_eq!(g.push_input(id, Some(b)), 1);
+        assert_eq!(g.uses(b), vec![(id, 1)]);
+        g.resize_inputs(id, 4);
+        assert_eq!(g.node(id).inputs(), &[Some(a), Some(b), None, None]);
+        g.replace_input(id, 3, Some(c));
+        assert_eq!(g.uses(c), vec![(id, 3)]);
+        g.truncate_inputs(id, 2);
+        assert!(g.uses(c).is_empty());
+        g.set_node_inputs(id, vec![Some(c), None, Some(a)]);
+        assert!(g.uses(b).is_empty());
+        assert_eq!(g.uses(c), vec![(id, 0)]);
+        assert_eq!(g.uses(a), vec![(id, 2)]);
+
+        assert_eq!(g.push_output(id, Some(out1)), 1);
+        assert_eq!(g.value(out1).producer(), Some(id));
+        g.set_node_outputs(id, vec![Some(out1)]);
+        assert_eq!(g.value(out0).producer(), None);
+        assert_eq!(g.value(out1).producer(), Some(id));
+        g.add_output(out1);
+        g.validate().unwrap();
+    }
+
+    #[test]
+    fn managed_opset_imports_canonicalize_default_domain() {
+        let mut g = Graph::new();
+        g.set_opset_import("ai.onnx", 17);
+        assert_eq!(g.opset_import(""), Some(17));
+        assert_eq!(g.opset_import("ai.onnx"), Some(17));
+        assert_eq!(*g.ensure_opset_import("ai.onnx", 21), 17);
+        assert_eq!(g.remove_opset_import("ai.onnx"), Some(17));
+        assert!(g.opset_imports().is_empty());
+
+        g.set_opset_imports(HashMap::from([
+            ("ai.onnx".to_owned(), 21),
+            (String::new(), 17),
+        ]));
+        assert_eq!(g.opset_imports().len(), 1);
+        assert_eq!(g.opset_import(""), Some(21));
+    }
+
+    #[test]
+    #[should_panic(expected = "not live in graph")]
+    fn set_subgraph_panics_for_dangling_owner() {
+        let mut g = Graph::new();
+        g.set_subgraph(NodeId(99), "body", Graph::new());
+    }
+
+    #[test]
+    fn validate_detects_dangling_subgraph_owner() {
+        let mut g = Graph::new();
+        g.subgraphs.insert((NodeId(42), "body".into()), Graph::new());
+        let errors = g.validate().unwrap_err();
+        assert!(errors.contains(&GraphError::DanglingNode(NodeId(42))));
+    }
+
+    #[test]
+    #[should_panic(expected = "duplicate output value")]
+    fn set_node_outputs_rejects_duplicate_ssa_value() {
+        let mut g = Graph::new();
+        let x = g.create_value(DataType::Float32, static_shape([2]));
+        let y = g.create_value(DataType::Float32, static_shape([2]));
+        g.add_input(x);
+        let id = g.insert_node(Node::new(NodeId(0), "Op", vec![Some(x)], vec![y]));
+        g.set_node_outputs(id, vec![Some(y), Some(y)]);
+    }
+
+    #[test]
+    fn set_node_inputs_repairs_dangling_old_slot_without_panicking() {
+        let mut g = Graph::new();
+        let a = g.create_value(DataType::Float32, static_shape([2]));
+        let b = g.create_value(DataType::Float32, static_shape([2]));
+        let out = g.create_value(DataType::Float32, static_shape([2]));
+        g.add_input(a);
+        g.add_input(b);
+        g.add_output(out);
+        let id = g.insert_node(Node::new(
+            NodeId(0),
+            "Add",
+            vec![Some(a), Some(ValueId(999))],
+            vec![out],
+        ));
+        g.set_node_inputs(id, vec![Some(b), Some(a)]);
+        assert_eq!(g.uses(b), vec![(id, 0)]);
+        assert_eq!(g.uses(a), vec![(id, 1)]);
+        g.validate().unwrap();
     }
 }
 

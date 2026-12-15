@@ -12,7 +12,7 @@ use roi_align_vectors::{CASES, ROIS, X};
 
 fn graph(opset: u64, dtype: DataType, count: usize, case: &roi_align_vectors::Case) -> Graph {
     let mut graph = Graph::new();
-    graph.opset_imports.insert(String::new(), opset);
+    graph.set_opset_import(String::new(), opset);
     let x = graph.create_named_value("X", dtype, static_shape([2, 2, 3, 3]));
     let rois = graph.create_named_value("rois", dtype, static_shape([count, 4]));
     let b = graph.create_named_value("batch_indices", DataType::Int64, static_shape([count]));

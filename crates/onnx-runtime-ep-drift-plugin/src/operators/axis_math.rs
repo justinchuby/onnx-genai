@@ -88,7 +88,7 @@ pub(super) fn packed_normalization(node: &Node, graph: &Graph, opset: u64) -> Op
     {
         return None;
     }
-    let ([Some(x)], [Some(y)]) = (node.inputs.as_slice(), node.outputs.as_slice()) else {
+    let ([Some(x)], [Some(y)]) = (node.inputs(), node.outputs()) else {
         return None;
     };
     let x = graph.value(*x);
@@ -127,8 +127,8 @@ pub(super) fn packed_normalization(node: &Node, graph: &Graph, opset: u64) -> Op
 fn scan(node: &Node, opset: u64, rank: usize) -> Result<Operation> {
     if opset < 29
         || node.attributes.keys().any(|key| key != "axis")
-        || !matches!(node.inputs.as_slice(), [Some(_)])
-        || !matches!(node.outputs.as_slice(), [Some(_)])
+        || !matches!(node.inputs(), [Some(_)])
+        || !matches!(node.outputs(), [Some(_)])
     {
         return Err(failure(
             "LogCumSumExp",

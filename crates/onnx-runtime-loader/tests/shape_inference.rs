@@ -15,7 +15,7 @@ fn bert_toy_fully_resolves() {
     assert!(total > 0, "model has values");
 
     let registry = InferenceRegistry::default_registry();
-    let opsets = graph.opset_imports.clone();
+    let opsets = graph.opset_imports().clone();
     let report = registry
         .infer_graph(&mut graph, &opsets, MergePolicy::Permissive)
         .expect("infer bert_toy");

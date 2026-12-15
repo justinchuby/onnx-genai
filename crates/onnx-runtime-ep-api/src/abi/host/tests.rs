@@ -358,7 +358,7 @@ fn mapped_fixed_compute_slots_preserve_compile_order_readonly_storage_and_owner(
     });
     let original = bytes.as_ptr();
     let mut graph = Graph::new();
-    graph.opset_imports.insert(String::new(), 29);
+    graph.set_opset_import(String::new(), 29);
     let x = graph.create_named_value("x", DataType::Float32, vec![Dim::Static(1)]);
     let y = graph.create_named_value("y", DataType::Float32, vec![Dim::Static(1)]);
     graph.add_input(x);
@@ -528,7 +528,7 @@ fn bind_host_fixed_inputs_overlays_fixed_slots_and_falls_back_on_caller_mismatch
     });
     let weight_ptr = bytes.as_ptr();
     let mut graph = Graph::new();
-    graph.opset_imports.insert(String::new(), 29);
+    graph.set_opset_import(String::new(), 29);
     let x = graph.create_named_value("x", DataType::Float32, vec![Dim::Static(1)]);
     graph.add_input(x);
     let w = graph.create_named_value("w", DataType::Float32, vec![Dim::Static(1)]);
@@ -801,7 +801,7 @@ fn cold_initializer_owners_survive_model_projection_and_all_runtime_release_call
         };
         let pointer = store.retained_bytes(&weight).unwrap().as_ptr() as usize;
         let mut graph = Graph::new();
-        graph.opset_imports.insert(String::new(), 29);
+        graph.set_opset_import(String::new(), 29);
         let x = graph.create_named_value("x", DataType::Uint8, static_shape([4]));
         graph.add_input(x);
         let w = graph.create_named_value("w", DataType::Uint8, static_shape([4]));
@@ -1204,7 +1204,7 @@ fn status_code_and_message_are_readable_through_public_ort_api() {
 #[test]
 fn live_unnamed_values_have_unique_stable_ort_identities_across_claims() {
     let mut graph = Graph::new();
-    graph.opset_imports.insert(String::new(), 29);
+    graph.set_opset_import(String::new(), 29);
     let x = graph.create_named_value("__nxrt_value_1", DataType::Float32, static_shape([2]));
     let middle = graph.create_value(DataType::Float32, static_shape([2]));
     let y = graph.create_named_value("", DataType::Float32, static_shape([2]));
@@ -1272,7 +1272,7 @@ fn live_unnamed_values_have_unique_stable_ort_identities_across_claims() {
 #[test]
 fn empty_named_values_bind_by_id_instead_of_aliasing_the_last_empty_name() {
     let mut graph = Graph::new();
-    graph.opset_imports.insert(String::new(), 29);
+    graph.set_opset_import(String::new(), 29);
     let x = graph.create_named_value("", DataType::Float32, static_shape([1]));
     let y = graph.create_named_value("", DataType::Float32, static_shape([1]));
     let z = graph.create_value(DataType::Float32, static_shape([1]));
@@ -1309,7 +1309,7 @@ fn anonymous_scope_values_do_not_shadow_names_captured_by_nested_bodies() {
     ));
     grandchild.add_output(result);
     let mut child = Graph::new();
-    child.opset_imports.insert(String::new(), 29);
+    child.set_opset_import(String::new(), 29);
     let anonymous = child.create_value(DataType::Float32, static_shape([1]));
     child.add_input(anonymous);
     let condition = child.create_named_value("condition", DataType::Bool, static_shape([]));
@@ -1322,11 +1322,9 @@ fn anonymous_scope_values_do_not_shadow_names_captured_by_nested_bodies() {
         vec![output],
     ));
     child
-        .subgraphs
-        .insert((owner, "then_branch".into()), grandchild.clone());
+        .set_subgraph(owner, "then_branch", grandchild.clone());
     child
-        .subgraphs
-        .insert((owner, "else_branch".into()), grandchild);
+        .set_subgraph(owner, "else_branch", grandchild);
     child.add_output(output);
     let child_host = HostGraph::new_with_order(
         &child,
@@ -1336,7 +1334,7 @@ fn anonymous_scope_values_do_not_shadow_names_captured_by_nested_bodies() {
         1,
         HostGraphScope {
             initializer_resolver: None,
-            opsets: &root.opset_imports,
+            opsets: root.opset_imports(),
             values: &lexical,
             ir_version: None,
             model_metadata: root.model_metadata_props.clone(),
@@ -1761,7 +1759,7 @@ fn nested_graph_projection_preserves_names_parent_links_and_inherited_opsets() {
     body.insert_node(Node::new(NodeId(0), "Relu", vec![Some(x)], vec![y]));
     let mut graph = Graph::new();
     graph.ir_version = Some(11);
-    graph.opset_imports.insert(String::new(), 24);
+    graph.set_opset_import(String::new(), 24);
     let cond = graph.create_named_value("cond", DataType::Bool, vec![]);
     let result = graph.create_named_value("result", DataType::Float32, static_shape([2]));
     graph.add_input(cond);
@@ -1770,9 +1768,8 @@ fn nested_graph_projection_preserves_names_parent_links_and_inherited_opsets() {
     graph.add_output(result);
     let node = graph.insert_node(Node::new(NodeId(0), "If", vec![Some(cond)], vec![result]));
     graph
-        .subgraphs
-        .insert((node, "then_branch".into()), body.clone());
-    graph.subgraphs.insert((node, "else_branch".into()), body);
+        .set_subgraph(node, "then_branch", body.clone());
+    graph.set_subgraph(node, "else_branch", body);
     let host = HostGraph::new(&graph, None, None).unwrap();
     let parent = (&*host.nodes[0] as *const HostNode).cast::<ort::OrtNode>();
     // Moving the outer owner must not invalidate child or parent pointers.
@@ -1820,7 +1817,7 @@ fn nested_graph_projection_preserves_names_parent_links_and_inherited_opsets() {
 #[test]
 fn projects_graph_and_records_fused_claim_boundaries() {
     let mut graph = Graph::new();
-    graph.opset_imports.insert(String::new(), 21);
+    graph.set_opset_import(String::new(), 21);
     let x = graph.create_named_value("x", DataType::Float32, static_shape([2]));
     let y = graph.create_named_value("y", DataType::Float32, static_shape([2]));
     let z = graph.create_named_value("z", DataType::Float32, static_shape([2]));
@@ -1988,7 +1985,7 @@ fn mlx_native_device_add_readback_and_quarantine() {
             .with_device_execution()
     };
     let mut graph = Graph::new();
-    graph.opset_imports.insert(String::new(), 18);
+    graph.set_opset_import(String::new(), 18);
     let shape = [2, 3];
     let strides = [3, 1];
     let x = graph.create_named_value("x", DataType::Float32, static_shape(shape));

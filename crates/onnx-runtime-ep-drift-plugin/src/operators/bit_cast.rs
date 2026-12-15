@@ -17,8 +17,8 @@ impl BitCast {
             || node.op_type != "BitCast"
             || opset < 26
             || node.attributes.len() != 1
-            || !matches!(node.inputs.as_slice(), [Some(_)])
-            || !matches!(node.outputs.as_slice(), [Some(_)])
+            || !matches!(node.inputs(), [Some(_)])
+            || !matches!(node.outputs(), [Some(_)])
         {
             return None;
         }

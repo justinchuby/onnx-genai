@@ -351,7 +351,7 @@ fn gather_block_quantized_odd_blocks_per_row_with_zero_points_declines() {
             vec![Some(data), Some(indices), Some(scales), Some(zero_points)],
             vec![out],
         );
-        n.domain = "com.microsoft".into();
+        n.set_domain("com.microsoft");
         n.attributes.insert("bits".into(), Attribute::Int(4));
         n.attributes.insert("block_size".into(), Attribute::Int(16));
         n.attributes.insert("gather_axis".into(), Attribute::Int(0));

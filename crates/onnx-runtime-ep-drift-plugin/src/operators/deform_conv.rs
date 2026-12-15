@@ -56,7 +56,7 @@ pub(super) fn validate(
     shapes: &[Shape],
     dtypes: &[DataType],
 ) -> Result<()> {
-    if opset < 19 || !matches!(node.outputs.as_slice(), [Some(_)]) {
+    if opset < 19 || !matches!(node.outputs(), [Some(_)]) {
         return Err(failure(
             "provide DeformConv opset 19 or newer with one output",
         ));
@@ -71,7 +71,7 @@ pub(super) fn validate(
             "remove attributes outside the standard DeformConv schema",
         ));
     }
-    for (i, slot) in node.inputs.iter().enumerate() {
+    for (i, slot) in node.inputs().iter().enumerate() {
         if slot.is_none() {
             continue;
         }

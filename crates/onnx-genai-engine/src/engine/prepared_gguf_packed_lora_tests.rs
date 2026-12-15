@@ -226,10 +226,10 @@ fn packed_base_gate(q4: bool) {
         b"gguf:q8_0".as_slice()
     };
     let packed_nodes = graph
-        .nodes
+        .nodes()
         .iter()
         .filter(|(_, node)| {
-            node.domain == onnx_runtime_ir::RUNTIME_DOMAIN && node.op_type == "BlockQuantizedMatMul"
+            node.domain() == onnx_runtime_ir::RUNTIME_DOMAIN && node.op_type == "BlockQuantizedMatMul"
         })
         .map(|(_, node)| node)
         .collect::<Vec<_>>();
@@ -254,7 +254,7 @@ fn packed_base_gate(q4: bool) {
     );
     assert!(
         !graph
-            .nodes
+            .nodes()
             .iter()
             .any(|(_, node)| node.op_type == "DequantizePacked"),
         "only packed q-projection exists; its full DQP must disappear from actual compiled graph"

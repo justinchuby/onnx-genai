@@ -316,7 +316,7 @@ mod tests {
         out: &mut Owned,
     ) -> onnx_runtime_ep_api::Result<()> {
         let mut graph = Graph::new();
-        graph.opset_imports.insert(String::new(), 13);
+        graph.set_opset_import(String::new(), 13);
         let data_value =
             graph.create_named_value("data", data.dtype, static_shape(data.shape.iter().copied()));
         let indices_value = graph.create_named_value(

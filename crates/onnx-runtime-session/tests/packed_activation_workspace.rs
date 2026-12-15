@@ -15,7 +15,7 @@ fn bytes(rows: usize) -> u64 {
 
 fn model(dtype: DataType, with_bias: bool) -> Vec<u8> {
     let mut graph = Graph::new();
-    graph.opset_imports.insert(RUNTIME_DOMAIN.into(), 1);
+    graph.set_opset_import(RUNTIME_DOMAIN, 1);
     let rows = Dim::Symbolic(graph.create_symbol(Some("rows".into())));
     let x = graph.create_named_value("x", dtype, vec![rows, Dim::Static(32)]);
     let w = graph.create_named_value("w", DataType::Uint8, static_shape([2, 1, 34]));
@@ -39,7 +39,7 @@ fn model(dtype: DataType, with_bias: bool) -> Vec<u8> {
             .collect(),
         vec![y],
     );
-    node.domain = RUNTIME_DOMAIN.into();
+    node.set_domain(RUNTIME_DOMAIN);
     for (name, value) in [
         ("K", Attribute::Int(32)),
         ("N", Attribute::Int(2)),

@@ -10,7 +10,7 @@ use std::sync::Arc;
 
 fn model() -> Vec<u8> {
     let mut g = Graph::new();
-    g.opset_imports.insert(RUNTIME_DOMAIN.into(), 1);
+    g.set_opset_import(RUNTIME_DOMAIN, 1);
     let t = Dim::Symbolic(g.create_symbol(Some("tokens".into())));
     let shapes = [
         vec![t, Dim::Static(4)],
@@ -44,7 +44,7 @@ fn model() -> Vec<u8> {
     let y = g.create_named_value("y", DataType::Float32, vec![t, Dim::Static(4)]);
     g.add_output(y);
     let mut n = Node::new(NodeId(0), onnx_runtime_ir::routed_moe::OP, inputs, vec![y]);
-    n.domain = RUNTIME_DOMAIN.into();
+    n.set_domain(RUNTIME_DOMAIN);
     for key in ["first_format", "down_format"] {
         n.attributes
             .insert(key.into(), Attribute::String("affine:u4".into()));

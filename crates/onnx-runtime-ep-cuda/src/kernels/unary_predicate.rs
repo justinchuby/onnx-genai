@@ -287,15 +287,15 @@ impl Kernel for PredicateKernel {
 /// never claimed onto CUDA.
 pub(crate) fn unsupported_reason(node: &Node, input_dtypes: &[DataType]) -> Option<String> {
     let op = node.op_type.as_str();
-    if node.inputs.len() != 1
-        || node.outputs.len() != 1
-        || node.inputs.iter().any(Option::is_none)
+    if node.inputs().len() != 1
+        || node.outputs().len() != 1
+        || node.inputs().iter().any(Option::is_none)
         || input_dtypes.len() != 1
     {
         return Some(format!(
             "{op}: requires 1 present input and 1 output, got {} inputs and {} outputs",
-            node.inputs.len(),
-            node.outputs.len()
+            node.inputs().len(),
+            node.outputs().len()
         ));
     }
     if !matches!(

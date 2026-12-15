@@ -95,7 +95,7 @@ pub struct MatMulFactory {
 impl KernelFactory for MatMulFactory {
     fn weight_delivery(&self, node: &Node) -> onnx_runtime_ep_api::NodeWeightDelivery {
         onnx_runtime_ep_api::NodeWeightDelivery::Independent(
-            (0..node.inputs.len().min(2))
+            (0..node.inputs().len().min(2))
                 .map(|slot| {
                     (
                         slot,

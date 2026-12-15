@@ -277,7 +277,7 @@ fn comb(
     }
 
     let mut body = Graph::new();
-    body.opset_imports.insert(String::new(), 18);
+    body.set_opset_import(String::new(), 18);
     let token_dim = match tokens {
         Dim::Static(n) => Dim::Static(n),
         Dim::Symbolic(_) => Dim::Symbolic(body.create_symbol(None)),
@@ -316,6 +316,6 @@ fn comb(
     );
     loop_node.version = Some(18);
     let owner = graph.insert_node(loop_node);
-    graph.subgraphs.insert((owner, "body".into()), body);
+    graph.set_subgraph(owner, "body", body);
     Ok(output)
 }

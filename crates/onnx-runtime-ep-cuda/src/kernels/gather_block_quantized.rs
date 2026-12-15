@@ -544,7 +544,7 @@ fn normalize_axis(axis: i64, rank: usize, what: &str) -> Result<usize> {
 pub(crate) fn unsupported_reason(node: &Node, shapes: &[Shape]) -> Option<Cow<'static, str>> {
     // Zero points are the optional 4th input; without them the layout gap cannot
     // occur.
-    let has_zero_points = matches!(node.inputs.get(3), Some(Some(_)));
+    let has_zero_points = matches!(node.inputs().get(3), Some(Some(_)));
     if !has_zero_points {
         return None;
     }

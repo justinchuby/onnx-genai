@@ -112,8 +112,8 @@ pub(super) fn swish_alpha(node: &Node, opset: u64) -> Option<f32> {
     if !node.is_default_domain()
         || node.op_type != "Swish"
         || opset < 24
-        || !matches!(node.inputs.as_slice(), [Some(_)])
-        || !matches!(node.outputs.as_slice(), [Some(_)])
+        || !matches!(node.inputs(), [Some(_)])
+        || !matches!(node.outputs(), [Some(_)])
     {
         return None;
     }
@@ -133,11 +133,11 @@ use crate::drift::DRIFT_DOMAIN as DOMAIN;
 pub(super) const SIGMOID_MUL: &str = "SigmoidMul";
 
 pub(super) fn sigmoid_mul_slot(node: &Node, opset: u64) -> Option<usize> {
-    if node.domain != DOMAIN
+    if node.domain() != DOMAIN
         || node.op_type != SIGMOID_MUL
         || opset != 1
-        || !matches!(node.inputs.as_slice(), [Some(_), Some(_)])
-        || !matches!(node.outputs.as_slice(), [Some(_)])
+        || !matches!(node.inputs(), [Some(_), Some(_)])
+        || !matches!(node.outputs(), [Some(_)])
         || node.attributes.len() != 1
     {
         return None;
@@ -153,7 +153,7 @@ pub(super) fn claims_sigmoid_mul(node: &Node, graph: &Graph) -> bool {
     if sigmoid_mul_slot(node, opset).is_none() {
         return false;
     }
-    let [Some(left_id), Some(right_id)] = node.inputs.as_slice() else {
+    let [Some(left_id), Some(right_id)] = node.inputs() else {
         return false;
     };
     let (left, right) = (graph.value(*left_id), graph.value(*right_id));
@@ -236,7 +236,7 @@ impl OptimizationPass for FuseSigmoidMul {
             {
                 continue;
             }
-            let slot = usize::from(mul.inputs[1] == Some(intermediate));
+            let slot = usize::from(mul.inputs()[1] == Some(intermediate));
             let operands = if slot == 0 {
                 [input, other]
             } else {
@@ -255,12 +255,12 @@ impl OptimizationPass for FuseSigmoidMul {
                 continue;
             }
             let mut fused = Node::new(
-                mul.id,
+                mul.id(),
                 SIGMOID_MUL,
                 operands.into_iter().map(Some).collect(),
                 vec![output],
             );
-            fused.domain = DOMAIN.into();
+            fused.set_domain(DOMAIN);
             fused.version = Some(1);
             fused.name.clone_from(&mul.name);
             fused
@@ -271,7 +271,7 @@ impl OptimizationPass for FuseSigmoidMul {
             groups.push((vec![sig_id, mul_id], fused));
         }
         if !groups.is_empty() {
-            graph.opset_imports.entry(DOMAIN.into()).or_insert(1);
+            graph.ensure_opset_import(DOMAIN, 1);
         }
         let outputs = graph.outputs().iter().copied().collect();
         graph.replace_node_groups(groups, &outputs);
@@ -505,7 +505,7 @@ mod tests {
         for sigmoid_slot in [0, 1] {
             for exposed in [false, true] {
                 let mut graph = Graph::new();
-                graph.opset_imports.insert(String::new(), 18);
+                graph.set_opset_import(String::new(), 18);
                 let rows = Dim::Symbolic(graph.intern_symbol("rows"));
                 let x =
                     graph.create_named_value("x", DataType::Float32, vec![rows, Dim::Static(1)]);
@@ -530,19 +530,19 @@ mod tests {
                 FuseSigmoidMul.run(&mut graph, &PassContext::new()).unwrap();
                 graph.validate().unwrap();
                 if exposed {
-                    assert_eq!(graph.nodes.len(), 2);
+                    assert_eq!(graph.nodes().len(), 2);
                 } else {
-                    assert_eq!(graph.nodes.len(), 1);
-                    let fused = graph.nodes.values().next().unwrap();
-                    assert_eq!(fused.domain, crate::drift::DRIFT_DOMAIN);
+                    assert_eq!(graph.nodes().len(), 1);
+                    let fused = graph.nodes().values().next().unwrap();
+                    assert_eq!(fused.domain(), crate::drift::DRIFT_DOMAIN);
                     assert_eq!(
-                        graph.opset_imports.get(crate::drift::DRIFT_DOMAIN),
+                        graph.opset_imports().get(crate::drift::DRIFT_DOMAIN),
                         Some(&1)
                     );
                     assert!(claims_sigmoid_mul(fused, &graph));
                     assert_eq!(sigmoid_mul_slot(fused, 1), Some(sigmoid_slot));
-                    assert_eq!(fused.inputs[sigmoid_slot], Some(x));
-                    assert_eq!(fused.inputs[1 - sigmoid_slot], Some(y));
+                    assert_eq!(fused.inputs()[sigmoid_slot], Some(x));
+                    assert_eq!(fused.inputs()[1 - sigmoid_slot], Some(y));
                 }
             }
         }

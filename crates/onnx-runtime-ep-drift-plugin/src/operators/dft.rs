@@ -25,9 +25,9 @@ impl Dft {
             || node.op_type != "DFT"
             || opset < 17
             || rank < 2
-            || !(1..=max_inputs).contains(&node.inputs.len())
-            || !matches!(node.inputs.first(), Some(Some(_)))
-            || !matches!(node.outputs.as_slice(), [Some(_)])
+            || !(1..=max_inputs).contains(&node.inputs().len())
+            || !matches!(node.inputs().first(), Some(Some(_)))
+            || !matches!(node.outputs(), [Some(_)])
             || node
                 .attributes
                 .iter()
@@ -47,9 +47,9 @@ impl Dft {
 
     pub(super) fn supports(node: &Node, dtypes: &[DataType]) -> bool {
         dtypes.first() == Some(&DataType::Float32)
-            && node.inputs.len() == dtypes.len()
+            && node.inputs().len() == dtypes.len()
             && node
-                .inputs
+                .inputs()
                 .iter()
                 .zip(dtypes)
                 .enumerate()

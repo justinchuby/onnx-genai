@@ -13,19 +13,19 @@ pub(super) fn replacement(
     decode: &impl Fn(ValueId, &mut Vec<NodeId>) -> Result<(), Rejection>,
     region: &mut Vec<NodeId>,
 ) -> Result<Node, Rejection> {
-    let [Some(a), Some(w), Some(idx)] = root.inputs.as_slice() else {
+    let [Some(a), Some(w), Some(idx)] = root.inputs() else {
         return Err(Rejection::Structure {
             value: None,
             reason: "expected three present GroupedMatMul operands without bias",
         });
     };
     if root.op_type != "GroupedMatMul"
-        || !is_default_domain(&root.domain)
+        || !is_default_domain(root.domain())
         || !root.overload.is_empty()
         || g.effective_opset(root) != Some(29)
         || root.attributes.len() != 1
         || root.attr("transB").and_then(Attribute::as_int) != Some(1)
-        || !matches!(root.outputs.as_slice(), [Some(y)] if g.value(*y).dtype() == DataType::Float32)
+        || !matches!(root.outputs(), [Some(y)] if g.value(*y).dtype() == DataType::Float32)
         || g.value(*a).dtype() != DataType::Float32
         || !matches!(g.value(*idx).dtype(), DataType::Int32 | DataType::Int64)
         || g.value(*a).rank() != Some(2)
@@ -40,8 +40,8 @@ pub(super) fn replacement(
         value: Some(*w),
         reason: "expected one standard-domain DequantizeLinear producer for grouped weights",
     })?;
-    region.push(dq.id);
-    let (codes, scale, zero) = match dq.inputs.as_slice() {
+    region.push(dq.id());
+    let (codes, scale, zero) = match dq.inputs() {
         [Some(c), Some(s)] | [Some(c), Some(s), None] => (*c, *s, None),
         [Some(c), Some(s), Some(z)] => (*c, *s, Some(*z)),
         _ => return Err("unexpected dequantize operands".into()),
@@ -88,9 +88,9 @@ pub(super) fn replacement(
         {
             return Err("expected unsigned four-bit cast");
         }
-        match cast.inputs.as_slice() {
+        match cast.inputs() {
             [Some(input)] if shape(*input) == shape(id) => {
-                region.push(cast.id);
+                region.push(cast.id());
                 Ok(*input)
             }
             _ => Err("unexpected nibble cast input"),
@@ -108,7 +108,7 @@ pub(super) fn replacement(
         }
         let unpacked_z = strip_cast(z, region)?;
         if let Ok(fill) = standard_producer(g, unpacked_z, "ConstantOfShape") {
-            let [Some(dims)] = fill.inputs.as_slice() else {
+            let [Some(dims)] = fill.inputs() else {
                 return Err("invalid static zero points".into());
             };
             if g.effective_opset(fill) != Some(29)
@@ -118,14 +118,14 @@ pub(super) fn replacement(
                 || !(literal(*dims).as_deref() == Some(&[*e as i64, *n as i64, blocks as i64])
                     || standard_producer(g, *dims, "Shape").is_ok_and(|n| {
                         g.effective_opset(n) == Some(29)
-                            && n.inputs.as_slice() == [Some(scale)]
+                            && n.inputs() == [Some(scale)]
                             && n.attributes.is_empty()
                     }))
             {
                 return Err("unsupported zero-point source".into());
             }
             implicit_zero = 8;
-            region.push(fill.id);
+            region.push(fill.id());
             None
         } else {
             Some(zero_source(g, unpacked_z, blocks, literal, decode, region)?)
@@ -134,7 +134,7 @@ pub(super) fn replacement(
         None
     };
     let mut replacement = root.clone();
-    replacement.domain = RUNTIME_DOMAIN.into();
+    replacement.set_domain(RUNTIME_DOMAIN);
     replacement.op_type = OP.into();
     replacement.version = Some(1);
     replacement.attributes.clear();
@@ -147,9 +147,9 @@ pub(super) fn replacement(
     replacement
         .attributes
         .insert("zero".into(), Attribute::Int(implicit_zero));
-    replacement.inputs = vec![Some(*a), Some(packed), Some(*idx), Some(scale)];
+    replacement.set_inputs(vec![Some(*a), Some(packed), Some(*idx), Some(scale)]);
     if let Some(z) = packed_zero {
-        replacement.inputs.push(Some(z));
+        replacement.push_input(Some(z));
     }
     Ok(replacement)
 }
@@ -163,7 +163,7 @@ fn zero_source(
     region: &mut Vec<NodeId>,
 ) -> Result<ValueId, Rejection> {
     if let Ok(slice) = standard_producer(g, v, "Slice") {
-        let [Some(data), Some(start), Some(end), Some(axis)] = slice.inputs.as_slice() else {
+        let [Some(data), Some(start), Some(end), Some(axis)] = slice.inputs() else {
             return Err("unsupported zero-point Slice inputs".into());
         };
         let exact = |id, val| {
@@ -196,7 +196,7 @@ fn zero_source(
                 "Slice must remove only the optional trailing padding nibble in each row".into(),
             );
         }
-        region.push(slice.id);
+        region.push(slice.id());
         decode(*data, region)?;
         Ok(nibble_source(g, *data, padded, literal)?)
     } else {
@@ -326,9 +326,9 @@ fn standard_producer<'g>(g: &'g Graph, v: ValueId, op: &str) -> Result<&'g Node,
     let id = g.value(v).producer().ok_or("value has no producer")?;
     let n = g.node(id);
     if n.op_type != op
-        || !is_default_domain(&n.domain)
+        || !is_default_domain(n.domain())
         || !n.overload.is_empty()
-        || n.outputs.as_slice() != [Some(v)]
+        || n.outputs() != [Some(v)]
     {
         return Err("unexpected producer");
     }
@@ -336,5 +336,5 @@ fn standard_producer<'g>(g: &'g Graph, v: ValueId, op: &str) -> Result<&'g Node,
 }
 
 fn input(n: &Node, slot: usize) -> ValueId {
-    n.inputs[slot].expect("matched operand")
+    n.inputs()[slot].expect("matched operand")
 }

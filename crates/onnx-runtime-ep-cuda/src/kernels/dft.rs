@@ -766,12 +766,12 @@ pub(crate) fn unsupported_reason(
 ) -> Option<String> {
     let reject = || -> std::result::Result<(), String> {
         let max_inputs = if opset >= 20 { 3 } else { 2 };
-        if node.outputs.len() != 1 || node.inputs.is_empty() || node.inputs.len() > max_inputs {
+        if node.outputs().len() != 1 || node.inputs().is_empty() || node.inputs().len() > max_inputs {
             return Err(format!(
                 "opset {opset} requires 1..={max_inputs} inputs and exactly 1 output"
             ));
         }
-        if node.inputs[0].is_none() {
+        if node.inputs()[0].is_none() {
             return Err("data input must be present".into());
         }
         data_kernels(
@@ -779,7 +779,7 @@ pub(crate) fn unsupported_reason(
             input_dtypes.first().copied().unwrap_or(DataType::Undefined),
         )?;
         for (index, name) in [(1usize, "dft_length"), (2usize, "axis")] {
-            if node.inputs.get(index).is_some_and(Option::is_some) {
+            if node.inputs().get(index).is_some_and(Option::is_some) {
                 validate_scalar_dtype(
                     input_dtypes
                         .get(index)
@@ -814,10 +814,10 @@ pub(crate) fn unsupported_reason(
         if let Some(components) = shape.last().and_then(|dimension| dimension.as_static()) {
             mode.validate_components(components)?;
         }
-        if node.inputs.get(2).is_none_or(Option::is_none) {
+        if node.inputs().get(2).is_none_or(Option::is_none) {
             let axis =
                 dft_rules::normalize_axis(dft_rules::default_axis(node, opset), shape.len())?;
-            if node.inputs.get(1).is_none_or(Option::is_none)
+            if node.inputs().get(1).is_none_or(Option::is_none)
                 && let Some(extent) = shape[axis].as_static()
             {
                 mode.default_length(extent)?;

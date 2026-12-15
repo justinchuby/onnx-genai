@@ -347,18 +347,16 @@ impl OptimizationPass for CudaSiluFusion {
                 let mul = graph.node(mul_id);
                 let mut silu = mul.clone();
                 silu.op_type = "Silu".to_string();
-                silu.domain = MICROSOFT_DOMAIN.to_string();
+                silu.set_domain(MICROSOFT_DOMAIN);
                 silu.version = None;
-                silu.inputs = vec![Some(x)];
+                silu.set_inputs(vec![Some(x)]);
                 silu.attributes.clear();
                 silu.attributes
                     .insert(DECOMPOSED_SILU_ATTR.into(), Attribute::Int(1));
                 graph.replace_node(mul_id, silu);
                 graph.remove_node(sigmoid_id);
                 graph
-                    .opset_imports
-                    .entry(MICROSOFT_DOMAIN.to_string())
-                    .or_insert(1);
+                    .ensure_opset_import(MICROSOFT_DOMAIN, 1);
             },
         )?;
 
@@ -433,7 +431,7 @@ impl OptimizationPass for CudaRsqrtFusion {
             |graph, (sqrt_id, recip_id, x)| {
                 let recip = graph.node(recip_id);
                 let mut rsqrt = recip.clone();
-                rsqrt.inputs = vec![Some(x)];
+                rsqrt.set_inputs(vec![Some(x)]);
                 rsqrt
                     .attributes
                     .insert(CUDA_RSQRT_ATTR.into(), Attribute::Int(1));
@@ -516,7 +514,7 @@ impl CudaL2NormalizeFusion {
             return (axes.len() == 1).then(|| axes[0]);
         }
         // opset >= 18: axes is the second (optional) input, an int64 initializer.
-        if let Some(Some(axes_val)) = rss.inputs.get(1) {
+        if let Some(Some(axes_val)) = rss.inputs().get(1) {
             if let Some(WeightRef::Inline(t)) = graph.initializers().get(axes_val)
                 && t.dtype == DataType::Int64
                 && t.numel() == 1
@@ -531,9 +529,9 @@ impl CudaL2NormalizeFusion {
             return None;
         }
         // No axes given: derive from the static shapes (the one dim reduced to 1).
-        let x = rss.inputs.first().copied().flatten()?;
+        let x = rss.inputs().first().copied().flatten()?;
         let in_shape = &graph.value(x).shape();
-        let out_shape = &graph.value(rss.outputs[0]?).shape();
+        let out_shape = &graph.value(rss.outputs()[0]?).shape();
         if in_shape.len() != out_shape.len() {
             return None;
         }
@@ -597,9 +595,9 @@ impl OptimizationPass for CudaL2NormalizeFusion {
                 // then drop the now-dead Sqrt and ReduceSumSquare.
                 let mut lpnorm = div.clone();
                 lpnorm.op_type = "LpNormalization".to_string();
-                lpnorm.domain = String::new();
+                lpnorm.set_domain(String::new());
                 lpnorm.version = None;
-                lpnorm.inputs = vec![Some(x)];
+                lpnorm.set_inputs(vec![Some(x)]);
                 lpnorm.attributes.clear();
                 lpnorm.attributes.insert("p".into(), Attribute::Int(2));
                 lpnorm
@@ -699,9 +697,9 @@ impl CudaLinearAttentionGatingFusion {
     /// `q, k, v, past, decay, beta` slots.
     fn is_gated_delta_la(node: &Node) -> bool {
         node.op_type == "LinearAttention"
-            && node.domain == MICROSOFT_DOMAIN
-            && node.inputs.len() >= 6
-            && node.outputs.len() == 2
+            && node.domain() == MICROSOFT_DOMAIN
+            && node.inputs().len() >= 6
+            && node.outputs().len() == 2
     }
 
     /// Match `beta = Sigmoid(raw)` where `raw` shares `io_dtype`.
@@ -807,7 +805,7 @@ impl OptimizationPass for CudaLinearAttentionGatingFusion {
             return Ok(());
         }
         let la_ids: Vec<NodeId> = graph
-            .nodes
+            .nodes()
             .iter()
             .filter_map(|(id, node)| Self::is_gated_delta_la(node).then_some(id))
             .collect();
@@ -819,14 +817,14 @@ impl OptimizationPass for CudaLinearAttentionGatingFusion {
             };
             // The kernel widens every input to f32 and rounds folded gates back
             // through this storage dtype, so all folded operands must match it.
-            let Some(io_dtype) = la.inputs[0].map(|v| graph.value(v).dtype()) else {
+            let Some(io_dtype) = la.inputs()[0].map(|v| graph.value(v).dtype()) else {
                 continue;
             };
-            let beta_slot = la.inputs.get(5).copied().flatten();
-            let decay_slot = la.inputs.get(4).copied().flatten();
+            let beta_slot = la.inputs().get(5).copied().flatten();
+            let decay_slot = la.inputs().get(4).copied().flatten();
             // Only fold decay when no trailing operands are present yet, so the
             // rewrite owns input slots 6/7.
-            let decay_foldable = la.inputs.len() == 6;
+            let decay_foldable = la.inputs().len() == 6;
 
             let beta_fold = match beta_slot {
                 Some(beta) => Self::match_beta_sigmoid(graph, &session, beta, la_id, io_dtype)?,
@@ -853,16 +851,16 @@ impl OptimizationPass for CudaLinearAttentionGatingFusion {
             let mut new_la = la.clone();
             let mut dead = Vec::new();
             if let Some(fold) = beta_fold {
-                new_la.inputs[5] = Some(fold.raw);
+                new_la.set_input(5, Some(fold.raw));
                 new_la
                     .attributes
                     .insert(FUSE_BETA_SIGMOID_ATTR.into(), Attribute::Int(1));
                 dead.push(fold.sigmoid_id);
             }
             if let Some(fold) = decay_fold {
-                new_la.inputs[4] = Some(fold.a);
-                new_la.inputs.push(Some(fold.dt_bias));
-                new_la.inputs.push(Some(fold.neg_exp_a));
+                new_la.set_input(4, Some(fold.a));
+                new_la.push_input(Some(fold.dt_bias));
+                new_la.push_input(Some(fold.neg_exp_a));
                 new_la
                     .attributes
                     .insert(FUSE_DECAY_SOFTPLUS_ATTR.into(), Attribute::Int(1));
@@ -993,7 +991,7 @@ impl OptimizationPass for CudaDropNormalizationCasts {
             let session = MatchSession::new(graph)?;
             let casts = cast_index(&session)?;
             let candidates: Vec<NodeId> = graph
-                .nodes
+                .nodes()
                 .iter()
                 .filter_map(|(id, node)| Self::activation_input_indices(node).map(|_| id))
                 .collect();
@@ -1018,7 +1016,7 @@ impl CudaDropNormalizationCasts {
     fn apply_fold(&self, graph: &mut Graph, plan: NormCastFoldPlan) {
         // 1. Rewire the norm onto its pre-cast fp16 activation inputs.
         let mut node = graph.node(plan.node_id).clone();
-        node.inputs = plan.new_inputs;
+        node.set_inputs(plan.new_inputs);
         // `RMSNormalization` (ai.onnx opset 23) is the one supported norm whose
         // output element type follows the *scale* (`V`), not the activation `X`
         // (`T`) — see the ONNX schema and `rms_norm` in the shape-inference
@@ -1033,7 +1031,7 @@ impl CudaDropNormalizationCasts {
         // arithmetic (fp32 accumulation, f32 scale, single round-to-nearest-even
         // on the narrow output — byte-identical to the removed `Cast`) while
         // letting inference keep the narrow output dtype.
-        if node.op_type == "RMSNormalization" && matches!(node.domain.as_str(), "" | "ai.onnx") {
+        if node.op_type == "RMSNormalization" && matches!(node.domain(), "" | "ai.onnx") {
             node.op_type = "SimplifiedLayerNormalization".into();
         }
         graph.replace_node(plan.node_id, node);
@@ -1054,7 +1052,7 @@ impl CudaDropNormalizationCasts {
         for cast_id in plan.dead_input_casts {
             if let Some(cast) = graph.try_node(cast_id) {
                 let cast_output = cast
-                    .outputs
+                    .outputs()
                     .first()
                     .copied()
                     .flatten()
@@ -1077,7 +1075,7 @@ impl CudaDropNormalizationCasts {
     /// weight (`gamma` / `scale`) and any bias are left untouched (they may be
     /// producer-less initializers or a constant `weight + 1` scale expression).
     fn activation_input_indices(node: &onnx_runtime_ir::Node) -> Option<&'static [usize]> {
-        match (node.op_type.as_str(), node.domain.as_str()) {
+        match (node.op_type.as_str(), node.domain()) {
             ("SkipSimplifiedLayerNormalization", MICROSOFT_DOMAIN) => Some(&[0, 1]),
             ("SimplifiedLayerNormalization", "" | "ai.onnx") => Some(&[0]),
             ("RMSNormalization", "" | "ai.onnx")
@@ -1127,7 +1125,7 @@ impl CudaDropNormalizationCasts {
 
         // A norm bias (index 3 for the skip form) is left conservatively alone.
         if node.op_type == "SkipSimplifiedLayerNormalization"
-            && node.inputs.get(3).copied().flatten().is_some()
+            && node.inputs().get(3).copied().flatten().is_some()
         {
             return None;
         }
@@ -1138,18 +1136,18 @@ impl CudaDropNormalizationCasts {
         // output, so decline any `RMSNormalization` that also emits the optional
         // `InvStdDev` stat (whose f32 dtype the synonym's inference would not
         // preserve). Muse-Glimmer's decode norms emit only `Y`.
-        if node.op_type == "RMSNormalization" && node.outputs.len() != 1 {
+        if node.op_type == "RMSNormalization" && node.outputs().len() != 1 {
             return None;
         }
 
         // Every activation input must be a narrow (fp16/bf16) → fp32 `Cast`;
         // rewire it to the narrow source. All activation inputs must share the
         // same narrow dtype.
-        let mut new_inputs = node.inputs.clone();
+        let mut new_inputs = node.inputs().to_vec();
         let mut dead_input_casts = Vec::new();
         let mut narrow_dtype: Option<DataType> = None;
         for &index in activation_indices {
-            let value = node.inputs.get(index).copied().flatten()?;
+            let value = node.inputs().get(index).copied().flatten()?;
             let (cast_id, source, source_dtype) =
                 self.fp32_cast_from_narrow(graph, value, casts)?;
             if *narrow_dtype.get_or_insert(source_dtype) != source_dtype {
@@ -1186,7 +1184,7 @@ impl CudaDropNormalizationCasts {
 
         // The primary (normalized) output must actually be one we retyped; the
         // kernel requires the output dtype to match the narrow input dtype.
-        let primary = node.outputs.first().copied().flatten()?;
+        let primary = node.outputs().first().copied().flatten()?;
         if !retyped_outputs.contains(&primary) {
             return None;
         }
@@ -1292,16 +1290,14 @@ impl OptimizationPass for CudaSkipRmsNormFusion {
                     vec![Some(plan.a), Some(plan.b), Some(plan.gamma)],
                     vec![plan.normalized_out, mean_v, invstd_v, plan.residual_sum],
                 );
-                skip.domain = MICROSOFT_DOMAIN.to_string();
+                skip.set_domain(MICROSOFT_DOMAIN);
                 skip.attributes
                     .insert("epsilon".into(), Attribute::Float(plan.epsilon));
                 // Reuse the norm's NodeId (and reclaim `normalized_out`/`residual_sum`
                 // producers) by replacing the norm node in place.
                 graph.replace_node(plan.norm_id, skip);
                 graph
-                    .opset_imports
-                    .entry(MICROSOFT_DOMAIN.to_string())
-                    .or_insert(1);
+                    .ensure_opset_import(MICROSOFT_DOMAIN, 1);
             },
         )?;
 
@@ -1322,15 +1318,15 @@ impl CudaSkipRmsNormFusion {
         let norm = graph.try_node(norm_id)?;
         // Only the single normalized output; a norm that also emits stats is left
         // alone (the folded kernel's stats are unused placeholders).
-        if norm.outputs.len() != 1 || norm.inputs.len() < 2 {
+        if norm.outputs().len() != 1 || norm.inputs().len() < 2 {
             return None;
         }
-        let norm_input = norm.inputs[0]?;
-        let gamma = norm.inputs[1]?;
-        if norm.inputs.get(2).copied().flatten().is_some() {
+        let norm_input = norm.inputs()[0]?;
+        let gamma = norm.inputs()[1]?;
+        if norm.inputs().get(2).copied().flatten().is_some() {
             return None; // no bias slot support in the byte-exact fused path
         }
-        let normalized_out = norm.outputs.first().copied().flatten()?;
+        let normalized_out = norm.outputs().first().copied().flatten()?;
         if graph.value(normalized_out).is_graph_output() {
             return None;
         }
@@ -1346,9 +1342,9 @@ impl CudaSkipRmsNormFusion {
         }
 
         let add = graph.try_node(add_id)?;
-        let a = add.inputs[0]?;
-        let b = add.inputs[1]?;
-        let residual_sum = add.outputs.first().copied().flatten()?;
+        let a = add.inputs()[0]?;
+        let b = add.inputs()[1]?;
+        let residual_sum = add.outputs().first().copied().flatten()?;
         if residual_sum != norm_input || graph.value(residual_sum).is_graph_output() {
             return None;
         }
@@ -1442,13 +1438,13 @@ impl OptimizationPass for CudaFoldConstantTranspose {
 
     fn run(&self, graph: &mut Graph, ctx: &PassContext) -> OptimizerResult<()> {
         let candidates: Vec<NodeId> = graph
-            .nodes
+            .nodes()
             .iter()
             .filter_map(|(id, node)| {
                 (node.op_type == "Transpose"
-                    && matches!(node.domain.as_str(), "" | "ai.onnx")
-                    && node.inputs.len() == 1
-                    && node.outputs.len() == 1)
+                    && matches!(node.domain(), "" | "ai.onnx")
+                    && node.inputs().len() == 1
+                    && node.outputs().len() == 1)
                     .then_some(id)
             })
             .collect();
@@ -1470,7 +1466,7 @@ impl OptimizationPass for CudaFoldConstantTranspose {
             if graph.try_value(plan.output).is_none() {
                 continue;
             }
-            let value = graph.value_mut(plan.output);
+            let mut value = graph.value_mut(plan.output);
             value.set_dtype(plan.dtype);
             value.set_shape(static_shape(plan.out_dims.clone()));
             let tensor = TensorData::from_raw(plan.dtype, plan.out_dims, plan.bytes);
@@ -1492,8 +1488,8 @@ impl CudaFoldConstantTranspose {
         node_id: NodeId,
     ) -> Option<TransposeFoldPlan> {
         let node = graph.try_node(node_id)?;
-        let input = node.inputs[0]?;
-        let output = node.outputs[0]?;
+        let input = node.inputs()[0]?;
+        let output = node.outputs()[0]?;
 
         // The input must be an immutable, producer-less constant initializer.
         if graph.try_value(input)?.producer().is_some() {
@@ -1656,13 +1652,13 @@ impl OptimizationPass for CudaFoldConstantCast {
             return Ok(());
         }
         let candidates: Vec<NodeId> = graph
-            .nodes
+            .nodes()
             .iter()
             .filter_map(|(id, node)| {
                 (node.op_type == "Cast"
-                    && matches!(node.domain.as_str(), "" | "ai.onnx")
-                    && node.inputs.len() == 1
-                    && node.outputs.len() == 1)
+                    && matches!(node.domain(), "" | "ai.onnx")
+                    && node.inputs().len() == 1
+                    && node.outputs().len() == 1)
                     .then_some(id)
             })
             .collect();
@@ -1684,7 +1680,7 @@ impl OptimizationPass for CudaFoldConstantCast {
             if graph.try_value(plan.output).is_none() {
                 continue;
             }
-            let value = graph.value_mut(plan.output);
+            let mut value = graph.value_mut(plan.output);
             value.set_dtype(plan.dtype);
             value.set_shape(static_shape(plan.dims.clone()));
             let tensor = TensorData::from_raw(plan.dtype, plan.dims, plan.bytes);
@@ -1701,8 +1697,8 @@ impl OptimizationPass for CudaFoldConstantCast {
 impl CudaFoldConstantCast {
     fn plan_fold(&self, graph: &Graph, ctx: &PassContext, node_id: NodeId) -> Option<CastFoldPlan> {
         let node = graph.try_node(node_id)?;
-        let input = node.inputs[0]?;
-        let output = node.outputs[0]?;
+        let input = node.inputs()[0]?;
+        let output = node.outputs()[0]?;
 
         // The input must be an immutable, producer-less constant initializer.
         if graph.try_value(input)?.producer().is_some() {
@@ -1838,13 +1834,13 @@ impl OptimizationPass for CudaDropIdentityCast {
             return Ok(());
         }
         let candidates: Vec<NodeId> = graph
-            .nodes
+            .nodes()
             .iter()
             .filter_map(|(id, node)| {
                 ((node.op_type == "Cast" || node.op_type == "CastLike")
-                    && matches!(node.domain.as_str(), "" | "ai.onnx")
-                    && !node.inputs.is_empty()
-                    && node.outputs.len() == 1)
+                    && matches!(node.domain(), "" | "ai.onnx")
+                    && !node.inputs().is_empty()
+                    && node.outputs().len() == 1)
                     .then_some(id)
             })
             .collect();
@@ -1856,10 +1852,10 @@ impl OptimizationPass for CudaDropIdentityCast {
             let Some(node) = graph.try_node(node_id) else {
                 continue;
             };
-            let Some(input) = node.inputs[0] else {
+            let Some(input) = node.inputs()[0] else {
                 continue;
             };
-            let Some(output) = node.outputs[0] else {
+            let Some(output) = node.outputs()[0] else {
                 continue;
             };
             if input == output {
@@ -1933,11 +1929,11 @@ impl OptimizationPass for CudaMatMulNBitsBiasFusion {
                 graph.replace_all_uses(plan.add_out, plan.matmul_out);
                 graph.remove_node(plan.add_id);
                 if downstream_name.is_some() {
-                    graph.value_mut(plan.matmul_out).name = downstream_name;
+                    graph.value_mut(plan.matmul_out).set_name(downstream_name);
                 }
 
                 let mut fused = graph.node(plan.matmul_id).clone();
-                fused.inputs = vec![
+                fused.set_inputs(vec![
                     plan.matmul_inputs[0],
                     plan.matmul_inputs[1],
                     plan.matmul_inputs[2],
@@ -1949,7 +1945,7 @@ impl OptimizationPass for CudaMatMulNBitsBiasFusion {
                     // slot is always empty here.
                     None,
                     Some(plan.bias),
-                ];
+                ]);
                 fused
                     .attributes
                     .insert(MATMUL_NBITS_FOLDED_BIAS_ATTR.into(), Attribute::Int(1));
@@ -1983,7 +1979,7 @@ impl CudaMatMulNBitsBiasFusion {
         bias: ValueId,
     ) -> Option<BiasFoldPlan> {
         let add = graph.try_node(add_id)?;
-        let add_out = add.outputs[0]?;
+        let add_out = add.outputs()[0]?;
 
         // The GEMV output must feed only this Add and must not escape as a
         // graph output (folding would otherwise drop an observable value).
@@ -2005,23 +2001,23 @@ impl CudaMatMulNBitsBiasFusion {
         // time, each costing about as much as the int4 GEMV it followed.
         const MATMUL_NBITS_ZERO_POINTS_INPUT: usize = 3;
         const MATMUL_NBITS_GROUP_INDEX_INPUT: usize = 4;
-        if matmul.inputs.len() > MATMUL_NBITS_GROUP_INDEX_INPUT
+        if matmul.inputs().len() > MATMUL_NBITS_GROUP_INDEX_INPUT
             && matmul
-                .inputs
+                .inputs()
                 .iter()
                 .skip(MATMUL_NBITS_GROUP_INDEX_INPUT)
                 .any(Option::is_some)
         {
             return None;
         }
-        if matmul.inputs.first().copied().flatten().is_none()
-            || matmul.inputs.get(1).copied().flatten().is_none()
-            || matmul.inputs.get(2).copied().flatten().is_none()
+        if matmul.inputs().first().copied().flatten().is_none()
+            || matmul.inputs().get(1).copied().flatten().is_none()
+            || matmul.inputs().get(2).copied().flatten().is_none()
         {
             return None;
         }
         let zero_points = matmul
-            .inputs
+            .inputs()
             .get(MATMUL_NBITS_ZERO_POINTS_INPUT)
             .copied()
             .flatten();
@@ -2052,9 +2048,9 @@ impl CudaMatMulNBitsBiasFusion {
             add_id,
             matmul_id,
             matmul_inputs: [
-                matmul.inputs[0],
-                matmul.inputs[1],
-                matmul.inputs[2],
+                matmul.inputs()[0],
+                matmul.inputs()[1],
+                matmul.inputs()[2],
                 zero_points,
             ],
             matmul_out,
@@ -2346,11 +2342,11 @@ impl OptimizationPass for CudaSkipRmsNormMatMulFusion {
                 .collect()
         };
         let skip_nodes: Vec<NodeId> = graph
-            .nodes
+            .nodes()
             .iter()
             .filter_map(|(id, node)| {
                 (node.op_type == "SkipSimplifiedLayerNormalization"
-                    && node.domain == MICROSOFT_DOMAIN)
+                    && node.domain() == MICROSOFT_DOMAIN)
                     .then_some(id)
             })
             .collect();
@@ -2418,10 +2414,10 @@ impl OptimizationPass for CudaSkipRmsNormMatMulFusion {
                 } else {
                     6
                 };
-                while fused.inputs.len() <= gamma_slot {
-                    fused.inputs.push(None);
+                while fused.inputs().len() <= gamma_slot {
+                    fused.push_input(None);
                 }
-                fused.inputs[gamma_slot] = Some(plan.gamma);
+                fused.set_input(gamma_slot, Some(plan.gamma));
                 fused
                     .attributes
                     .insert(MATMUL_NBITS_RMSNORM_PROLOGUE_ATTR.into(), Attribute::Int(1));
@@ -2436,14 +2432,14 @@ impl OptimizationPass for CudaSkipRmsNormMatMulFusion {
             //    bias slot (post-round semantics), preserving any asymmetric
             //    zero point at slot 3, then drop the norm node.
             let mut preceding = graph.node(plan.preceding_id).clone();
-            preceding.inputs = vec![
+            preceding.set_inputs(vec![
                 Some(plan.preceding_inputs[0]),
                 Some(plan.preceding_inputs[1]),
                 Some(plan.preceding_inputs[2]),
                 plan.preceding_zero_points,
                 None,
                 Some(residual),
-            ];
+            ]);
             preceding
                 .attributes
                 .insert(MATMUL_NBITS_FOLDED_BIAS_ATTR.into(), Attribute::Int(1));
@@ -2469,26 +2465,26 @@ impl CudaSkipRmsNormMatMulFusion {
         let skip = graph.try_node(skip_id)?;
         // Inputs: [input, skip, gamma, (bias)]. A norm bias would break the
         // warp_half4 byte-identity contract, so require it absent.
-        if skip.inputs.len() < 3 {
+        if skip.inputs().len() < 3 {
             return None;
         }
-        let input_value = skip.inputs[0]?;
-        let skip_value = skip.inputs[1]?;
-        let gamma = skip.inputs[2]?;
-        if skip.inputs.get(3).copied().flatten().is_some() {
+        let input_value = skip.inputs()[0]?;
+        let skip_value = skip.inputs()[1]?;
+        let gamma = skip.inputs()[2]?;
+        if skip.inputs().get(3).copied().flatten().is_some() {
             return None;
         }
 
         // Outputs: [normalized, mean, inv_std, residual_sum]. mean/inv_std must
         // be unused (the fused path does not compute stats).
-        let normalized_out = skip.outputs.first().copied().flatten()?;
-        for stat in skip.outputs.iter().skip(1).take(2) {
+        let normalized_out = skip.outputs().first().copied().flatten()?;
+        for stat in skip.outputs().iter().skip(1).take(2) {
             let Some(stat) = *stat else { continue };
             if !graph.consumers(stat).is_empty() || graph.value(stat).is_graph_output() {
                 return None;
             }
         }
-        let sum_out = skip.outputs.get(3).copied().flatten();
+        let sum_out = skip.outputs().get(3).copied().flatten();
         if graph.value(normalized_out).is_graph_output() {
             return None;
         }
@@ -2558,14 +2554,14 @@ impl CudaSkipRmsNormMatMulFusion {
 
         let preceding = graph.node(preceding_id);
         let preceding_inputs = [
-            preceding.inputs[0]?,
-            preceding.inputs[1]?,
-            preceding.inputs[2]?,
+            preceding.inputs()[0]?,
+            preceding.inputs()[1]?,
+            preceding.inputs()[2]?,
         ];
         // Preserve an optional asymmetric zero point (slot 3) so the residual
         // fold below does not silently drop it (Phi-4-mini's o_proj is int4 with
         // an explicit zero point).
-        let preceding_zero_points = preceding.inputs.get(3).copied().flatten();
+        let preceding_zero_points = preceding.inputs().get(3).copied().flatten();
 
         // The normalized output must feed at least one, and only, prologue-capable
         // following GEMV(s).
@@ -2665,11 +2661,11 @@ impl CudaSkipRmsNormMatMulFusion {
         if !(value_count == 3 || value_count == 4) {
             return Err("producer is not the A/B/scales(+zero-points) form");
         }
-        if node.inputs.iter().skip(4).any(Option::is_some) {
+        if node.inputs().iter().skip(4).any(Option::is_some) {
             return Err("producer has a group index or pre-existing bias");
         }
         // A present zero point (slot 3) must be uint8.
-        if let Some(zero_points) = node.inputs.get(3).copied().flatten()
+        if let Some(zero_points) = node.inputs().get(3).copied().flatten()
             && graph.try_value(zero_points).map(|value| value.dtype()) != Some(DataType::Uint8)
         {
             return Err("producer zero-points are not uint8");
@@ -2733,13 +2729,13 @@ impl CudaSkipRmsNormMatMulFusion {
         // fused GEMVs dequant it exactly as the non-fused path. No group index
         // (slot 4), no pre-existing gamma (slot 6); an optional bias (slot 5) is
         // allowed.
-        if let Some(zero_points) = node.inputs.get(3).copied().flatten()
+        if let Some(zero_points) = node.inputs().get(3).copied().flatten()
             && graph.try_value(zero_points).map(|value| value.dtype()) != Some(DataType::Uint8)
         {
             return false;
         }
-        if node.inputs.get(4).copied().flatten().is_some()
-            || node.inputs.get(6).copied().flatten().is_some()
+        if node.inputs().get(4).copied().flatten().is_some()
+            || node.inputs().get(6).copied().flatten().is_some()
         {
             return false;
         }
@@ -2766,7 +2762,7 @@ impl CudaSkipRmsNormMatMulFusion {
             return false;
         }
         // Scales (input 2) must be fp16 so the general scales_f16 kernel runs.
-        let Some(scales) = node.inputs.get(2).copied().flatten() else {
+        let Some(scales) = node.inputs().get(2).copied().flatten() else {
             return false;
         };
         graph
@@ -2787,13 +2783,13 @@ impl CudaSwiGluFusion {
     /// `CudaGateUpSwiGluFusion` too, since that pass keys off the marker this
     /// one writes (#1528).
     fn is_silu(node: &Node) -> bool {
-        if node.inputs.len() != 1 || node.outputs.len() != 1 {
+        if node.inputs().len() != 1 || node.outputs().len() != 1 {
             return false;
         }
         match node.op_type.as_str() {
-            "Silu" => node.domain == MICROSOFT_DOMAIN,
+            "Silu" => node.domain() == MICROSOFT_DOMAIN,
             "Swish" => {
-                matches!(node.domain.as_str(), "" | "ai.onnx")
+                matches!(node.domain(), "" | "ai.onnx")
                     && node.attributes.keys().all(|name| name.as_str() == "alpha")
                     && node
                         .attr("alpha")
@@ -2848,7 +2844,7 @@ impl OptimizationPass for CudaSwiGluFusion {
             |graph, (silu_id, mul_id, gate, up, decomposed)| {
                 let mul = graph.node(mul_id);
                 let mut fused = mul.clone();
-                fused.inputs = vec![Some(gate), Some(up)];
+                fused.set_inputs(vec![Some(gate), Some(up)]);
                 fused
                     .attributes
                     .insert(SILU_MUL_FUSION_ATTR.into(), Attribute::Int(1));
@@ -2942,25 +2938,25 @@ impl OptimizationPass for CudaGateUpSwiGluFusion {
                 // outputs lose their only consumer and are GC'd by `remove_node`,
                 // leaving no dangling values.
                 let mut fused = graph.node(plan.gate_matmul_id).clone();
-                fused.id = plan.mul_id;
-                fused.inputs = vec![
+                fused.set_id(plan.mul_id);
+                fused.set_inputs(vec![
                     Some(plan.activation),
                     Some(plan.gate_weight),
                     Some(plan.gate_scales),
                     Some(plan.up_weight),
                     Some(plan.up_scales),
-                ];
+                ]);
                 // Asymmetric weights carry per-projection zero points at slots 6/7.
                 // Slot 5 is reserved for the RMS-norm gamma that
                 // `CudaSkipRmsNormMatMulFusion` folds in later, so leave it empty
                 // (None) here; symmetric weights add no trailing slots at all and
                 // stay byte-identical to the pre-zero-point contract.
                 if let (Some(gate_zp), Some(up_zp)) = (plan.gate_zero_points, plan.up_zero_points) {
-                    fused.inputs.push(None);
-                    fused.inputs.push(Some(gate_zp));
-                    fused.inputs.push(Some(up_zp));
+                    fused.push_input(None);
+                    fused.push_input(Some(gate_zp));
+                    fused.push_input(Some(up_zp));
                 }
-                fused.outputs = graph.node(plan.mul_id).outputs.clone();
+                fused.set_outputs(graph.node(plan.mul_id).outputs().to_vec());
                 fused
                     .attributes
                     .insert(GATE_UP_SWIGLU_FUSION_ATTR.into(), Attribute::Int(1));
@@ -2994,8 +2990,8 @@ impl CudaGateUpSwiGluFusion {
     ) -> Option<GateUpSwiGluPlan> {
         let mul = graph.try_node(mul_id)?;
         // `CudaSwiGluFusion` always emits `[gate, up]` in this order.
-        let gate_out = mul.inputs[0]?;
-        let up_out = mul.inputs[1]?;
+        let gate_out = mul.inputs()[0]?;
+        let up_out = mul.inputs()[1]?;
         if gate_out == up_out {
             return None;
         }
@@ -3055,11 +3051,11 @@ impl CudaGateUpSwiGluFusion {
         // index (slot 4) and bias (slot 5), which the kernel does not model.
         let present: Vec<ValueId> = matmul.input_values().collect();
         if !(present.len() == 3 || present.len() == 4)
-            || matmul.inputs.iter().skip(4).any(Option::is_some)
+            || matmul.inputs().iter().skip(4).any(Option::is_some)
         {
             return None;
         }
-        let zero_points = matmul.inputs.get(3).copied().flatten();
+        let zero_points = matmul.inputs().get(3).copied().flatten();
 
         let n = matmul.attr("N").and_then(Attribute::as_int)? as usize;
         let k = matmul.attr("K").and_then(Attribute::as_int)? as usize;
@@ -3076,9 +3072,9 @@ impl CudaGateUpSwiGluFusion {
             return None;
         }
 
-        let activation = matmul.inputs[0]?;
-        let weight = matmul.inputs[1]?;
-        let scales = matmul.inputs[2]?;
+        let activation = matmul.inputs()[0]?;
+        let weight = matmul.inputs()[1]?;
+        let scales = matmul.inputs()[2]?;
 
         // A single half-precision dtype shared by activation, output and scales,
         // plus persistent (initializer) weights/scales: the exact form the paired
@@ -3093,7 +3089,7 @@ impl CudaGateUpSwiGluFusion {
         // unfused two-GEMV + `swish` + `mul` path (#1528).
         let activation_dtype = graph.value(activation).dtype();
         if !matches!(activation_dtype, DataType::Float16 | DataType::BFloat16)
-            || graph.value(matmul.outputs[0]?).dtype() != activation_dtype
+            || graph.value(matmul.outputs()[0]?).dtype() != activation_dtype
             || graph.value(scales).dtype() != activation_dtype
         {
             return None;
@@ -3233,10 +3229,10 @@ impl CudaQkvProjectionFusion {
     /// fusion logic directly without mutating process-global environment state.
     fn fuse_all(&self, graph: &mut Graph, ctx: &PassContext) -> OptimizerResult<()> {
         let gqa_nodes: Vec<NodeId> = graph
-            .nodes
+            .nodes()
             .iter()
             .filter_map(|(id, node)| {
-                (node.op_type == "GroupQueryAttention" && node.domain == MICROSOFT_DOMAIN)
+                (node.op_type == "GroupQueryAttention" && node.domain() == MICROSOFT_DOMAIN)
                     .then_some(id)
             })
             .collect();
@@ -3246,7 +3242,7 @@ impl CudaQkvProjectionFusion {
         for gqa_id in gqa_nodes {
             let gqa = graph.node(gqa_id);
             let mut projections = Vec::new();
-            for input in gqa.inputs.iter().take(3) {
+            for input in gqa.inputs().iter().take(3) {
                 let Some(input) = input else { break };
                 let Some(matched) = session.match_upstream(
                     &QUANTIZED_PROJECTION,
@@ -3347,11 +3343,11 @@ impl CudaQkvProjectionFusion {
         // (slot 3). Reject a group index (slot 4) or bias (slot 5).
         let present: Vec<ValueId> = node.input_values().collect();
         if !(present.len() == 3 || present.len() == 4)
-            || node.inputs.iter().skip(4).any(Option::is_some)
+            || node.inputs().iter().skip(4).any(Option::is_some)
         {
             return None;
         }
-        let zero_points = node.inputs.get(3).copied().flatten();
+        let zero_points = node.inputs().get(3).copied().flatten();
 
         let n = node.attr("N").and_then(Attribute::as_int)? as usize;
         let k = node.attr("K").and_then(Attribute::as_int)? as usize;
@@ -3365,9 +3361,9 @@ impl CudaQkvProjectionFusion {
             return None;
         }
 
-        let activation = node.inputs[0]?;
-        let weight = node.inputs[1]?;
-        let scales = node.inputs[2]?;
+        let activation = node.inputs()[0]?;
+        let weight = node.inputs()[1]?;
+        let scales = node.inputs()[2]?;
         if !graph.initializers().contains_key(&weight) || !graph.initializers().contains_key(&scales) {
             return None;
         }
@@ -3379,7 +3375,7 @@ impl CudaQkvProjectionFusion {
 
         // The projection output must feed exactly one consumer and not escape as
         // a graph output, so reusing it as a `Split` output is safe.
-        let out = node.outputs[0]?;
+        let out = node.outputs()[0]?;
         if graph.consumers(out).len() != 1 || graph.value(out).is_graph_output() {
             return None;
         }
@@ -3496,7 +3492,7 @@ impl CudaQkvProjectionFusion {
             fused_inputs.push(Some(zero));
         }
         let mut fused_matmul = Node::new(NodeId(0), "MatMulNBits", fused_inputs, vec![fused_out]);
-        fused_matmul.domain = MICROSOFT_DOMAIN.into();
+        fused_matmul.set_domain(MICROSOFT_DOMAIN);
         fused_matmul.version = version;
         fused_matmul.attributes = attributes;
         graph.insert_node(fused_matmul);
@@ -3640,10 +3636,10 @@ impl OptimizationPass for CudaOnDeviceConstantSelect {
 
     fn run(&self, graph: &mut Graph, ctx: &PassContext) -> OptimizerResult<()> {
         let candidates: Vec<NodeId> = graph
-            .nodes
+            .nodes()
             .iter()
             .filter_map(|(id, node)| {
-                (node.op_type == "If" && matches!(node.domain.as_str(), "" | "ai.onnx"))
+                (node.op_type == "If" && matches!(node.domain(), "" | "ai.onnx"))
                     .then_some(id)
             })
             .collect();
@@ -3664,10 +3660,10 @@ impl OptimizationPass for CudaOnDeviceConstantSelect {
         }
         let mut plans: Vec<SelectPlan> = Vec::new();
         for if_node in candidates {
-            let Some(then_branch) = graph.subgraphs.get(&(if_node, "then_branch".into())) else {
+            let Some(then_branch) = graph.subgraphs().get(&(if_node, "then_branch".into())) else {
                 continue;
             };
-            let Some(else_branch) = graph.subgraphs.get(&(if_node, "else_branch".into())) else {
+            let Some(else_branch) = graph.subgraphs().get(&(if_node, "else_branch".into())) else {
                 continue;
             };
             if !branch_is_pure_constants(then_branch)? || !branch_is_pure_constants(else_branch)? {
@@ -3684,8 +3680,8 @@ impl OptimizationPass for CudaOnDeviceConstantSelect {
             // downstream consumers still reference them, so they can be reused
             // as the `Where` outputs (SSA: one producer, now the `Where`).
             graph.remove_node(plan.if_node);
-            graph.subgraphs.remove(&plan.then_key);
-            graph.subgraphs.remove(&plan.else_key);
+            graph.remove_subgraph(plan.then_key.0, &plan.then_key.1);
+            graph.remove_subgraph(plan.else_key.0, &plan.else_key.1);
             for (index, out) in plan.outputs.into_iter().enumerate() {
                 if graph.try_value(out.value).is_none() {
                     continue;
@@ -3706,7 +3702,7 @@ impl OptimizationPass for CudaOnDeviceConstantSelect {
                     ),
                 );
 
-                let value = graph.value_mut(out.value);
+                let mut value = graph.value_mut(out.value);
                 value.set_dtype(out.dtype);
                 value.set_shape(shape);
 
@@ -3737,13 +3733,13 @@ impl CudaOnDeviceConstantSelect {
         thresholds: &std::collections::HashMap<ValueId, ValueId>,
     ) -> Option<SelectPlan> {
         let node = graph.try_node(if_node)?;
-        let cond = node.inputs.first().copied().flatten()?;
+        let cond = node.inputs().first().copied().flatten()?;
         let then_key = (if_node, "then_branch".into());
         let else_key = (if_node, "else_branch".into());
-        let then_branch = graph.subgraphs.get(&then_key)?;
-        let else_branch = graph.subgraphs.get(&else_key)?;
+        let then_branch = graph.subgraphs().get(&then_key)?;
+        let else_branch = graph.subgraphs().get(&else_key)?;
 
-        let output_count = node.outputs.len();
+        let output_count = node.outputs().len();
         if output_count == 0
             || then_branch.outputs().len() != output_count
             || else_branch.outputs().len() != output_count
@@ -3783,7 +3779,7 @@ impl CudaOnDeviceConstantSelect {
             let plan = if then_dims == else_dims {
                 // Equal-shaped select: byte-exact for either predicate value.
                 SelectOutput {
-                    value: node.outputs[i]?,
+                    value: node.outputs()[i]?,
                     dtype,
                     out_dims: then_dims,
                     x_bytes: then_bytes.to_vec(),
@@ -3811,7 +3807,7 @@ impl CudaOnDeviceConstantSelect {
                 let pad_rows = then_lead.checked_sub(else_lead)?;
                 y_bytes.resize(else_bytes.len() + pad_rows.checked_mul(row_bytes)?, 0);
                 SelectOutput {
-                    value: node.outputs[i]?,
+                    value: node.outputs()[i]?,
                     dtype,
                     out_dims: then_dims,
                     x_bytes: then_bytes.to_vec(),
@@ -3978,7 +3974,7 @@ mod tests {
     /// observable.
     fn bf16_skip_seam_graph(hidden: usize, gamma_dtype: DataType) -> Graph {
         let mut graph = Graph::new();
-        graph.opset_imports.insert(String::new(), 17);
+        graph.set_opset_import(String::new(), 17);
 
         let a = value(&mut graph, "a", DataType::BFloat16, hidden);
         let b = value(&mut graph, "b", DataType::BFloat16, hidden);
@@ -4063,7 +4059,7 @@ mod tests {
             // The fold is opt-in; without the flag the seam is left intact.
             assert!(
                 graph
-                    .nodes
+                    .nodes()
                     .values()
                     .any(|n| n.op_type == "SimplifiedLayerNormalization"),
                 "default (flag unset) leaves the standalone norm (gamma={gamma_dtype:?})"
@@ -4075,13 +4071,13 @@ mod tests {
             result.unwrap();
             assert!(
                 graph
-                    .nodes
+                    .nodes()
                     .values()
                     .all(|n| n.op_type != "SimplifiedLayerNormalization"),
                 "the standalone norm must be deleted (gamma={gamma_dtype:?})"
             );
             let skip_nodes: Vec<&Node> = graph
-                .nodes
+                .nodes()
                 .values()
                 .filter(|n| n.op_type == "SkipSimplifiedLayerNormalization")
                 .collect();
@@ -4091,20 +4087,20 @@ mod tests {
                 "exactly one skip node (gamma={gamma_dtype:?})"
             );
             let skip = skip_nodes[0];
-            assert_eq!(skip.domain, MICROSOFT_DOMAIN);
+            assert_eq!(skip.domain(), MICROSOFT_DOMAIN);
             assert_eq!(
-                skip.inputs,
+                skip.inputs(),
                 vec![Some(a), Some(b), Some(gamma)],
                 "skip inputs = [a, b, gamma] (gamma={gamma_dtype:?})"
             );
             // Output[0] = normalized (reused), output[3] = residual sum (reused).
-            assert_eq!(skip.outputs[0], Some(normalized));
-            assert_eq!(skip.outputs[3], Some(sum));
-            assert_eq!(skip.outputs.len(), 4);
+            assert_eq!(skip.outputs()[0], Some(normalized));
+            assert_eq!(skip.outputs()[3], Some(sum));
+            assert_eq!(skip.outputs().len(), 4);
 
             // The residual sum is now produced by the skip node and still feeds
             // the next block's residual add.
-            assert_eq!(graph.value(sum).producer(), Some(skip.id));
+            assert_eq!(graph.value(sum).producer(), Some(skip.id()));
             let sum_consumers = graph.consumers(sum);
             assert_eq!(sum_consumers.len(), 1);
             assert_eq!(graph.node(sum_consumers[0]).op_type, "Add");
@@ -4112,7 +4108,7 @@ mod tests {
             // No standalone residual Add feeding the (now gone) norm remains for
             // that seam: only the *next* block's Add survives.
             assert_eq!(
-                graph.nodes.values().filter(|n| n.op_type == "Add").count(),
+                graph.nodes().values().filter(|n| n.op_type == "Add").count(),
                 1,
                 "only the next-block residual Add remains (gamma={gamma_dtype:?})"
             );
@@ -4136,14 +4132,14 @@ mod tests {
         result.unwrap();
         assert!(
             graph
-                .nodes
+                .nodes()
                 .values()
                 .any(|n| n.op_type == "SimplifiedLayerNormalization"),
             "fp16 seam must be left for CudaSkipRmsNormMatMulFusion, not folded here"
         );
         assert!(
             graph
-                .nodes
+                .nodes()
                 .values()
                 .all(|n| n.op_type != "SkipSimplifiedLayerNormalization"),
         );
@@ -4151,8 +4147,8 @@ mod tests {
 
     fn swiglu_graph(dtype: DataType, gate_width: usize, up_width: usize) -> Graph {
         let mut graph = Graph::new();
-        graph.opset_imports.insert(String::new(), 17);
-        graph.opset_imports.insert(MICROSOFT_DOMAIN.into(), 1);
+        graph.set_opset_import(String::new(), 17);
+        graph.set_opset_import(MICROSOFT_DOMAIN, 1);
         let gate = value(&mut graph, "gate", dtype, gate_width);
         let up = value(&mut graph, "up", dtype, up_width);
         let silu_output = value(&mut graph, "silu", dtype, gate_width);
@@ -4160,7 +4156,7 @@ mod tests {
         graph.add_input(gate);
         graph.add_input(up);
         let mut silu = Node::new(NodeId(0), "Silu", vec![Some(gate)], vec![silu_output]);
-        silu.domain = MICROSOFT_DOMAIN.into();
+        silu.set_domain(MICROSOFT_DOMAIN);
         graph.insert_node(silu);
         graph.insert_node(Node::new(
             NodeId(0),
@@ -4177,7 +4173,7 @@ mod tests {
     /// layer) instead of the `com.microsoft.Silu` contrib op.
     fn swish_swiglu_graph(alpha: Option<f32>) -> Graph {
         let mut graph = Graph::new();
-        graph.opset_imports.insert(String::new(), 24);
+        graph.set_opset_import(String::new(), 24);
         let gate = value(&mut graph, "gate", DataType::BFloat16, 7);
         let up = value(&mut graph, "up", DataType::BFloat16, 7);
         let swish_output = value(&mut graph, "swish", DataType::BFloat16, 7);
@@ -4215,7 +4211,7 @@ mod tests {
                 .unwrap();
 
             assert_eq!(graph.num_nodes(), 1, "alpha={alpha:?}");
-            let fused = graph.nodes.values().next().unwrap();
+            let fused = graph.nodes().values().next().unwrap();
             assert_eq!(fused.op_type, "Mul");
             assert_eq!(
                 fused.attr(SILU_MUL_FUSION_ATTR).and_then(Attribute::as_int),
@@ -4239,7 +4235,7 @@ mod tests {
         assert_eq!(graph.num_nodes(), 2);
         assert!(
             graph
-                .nodes
+                .nodes()
                 .values()
                 .all(|node| node.attr(SILU_MUL_FUSION_ATTR).is_none())
         );
@@ -4253,13 +4249,13 @@ mod tests {
             .unwrap();
 
         assert_eq!(graph.num_nodes(), 1);
-        let fused = graph.nodes.values().next().unwrap();
+        let fused = graph.nodes().values().next().unwrap();
         assert_eq!(fused.op_type, "Mul");
         assert_eq!(
             fused.attr(SILU_MUL_FUSION_ATTR).and_then(Attribute::as_int),
             Some(1)
         );
-        assert_eq!(fused.inputs.len(), 2);
+        assert_eq!(fused.inputs().len(), 2);
         assert!(graph.validate().is_ok());
     }
 
@@ -4273,7 +4269,7 @@ mod tests {
         assert_eq!(graph.num_nodes(), 2);
         assert!(
             graph
-                .nodes
+                .nodes()
                 .values()
                 .all(|node| node.attr(SILU_MUL_FUSION_ATTR).is_none())
         );
@@ -4287,7 +4283,7 @@ mod tests {
     /// collapse is observed in isolation.
     fn decomposed_swiglu_glue_graph(dtype: DataType) -> Graph {
         let mut graph = Graph::new();
-        graph.opset_imports.insert(String::new(), 17);
+        graph.set_opset_import(String::new(), 17);
         let x = value(&mut graph, "x", dtype, 7);
         let up = value(&mut graph, "up", dtype, 7);
         let sigmoid_out = value(&mut graph, "sigmoid", dtype, 7);
@@ -4326,7 +4322,7 @@ mod tests {
             .unwrap();
 
         assert_eq!(graph.num_nodes(), 1, "Sigmoid + inner Mul must be removed");
-        let fused = graph.nodes.values().next().unwrap();
+        let fused = graph.nodes().values().next().unwrap();
         assert_eq!(fused.op_type, "Mul");
         assert_eq!(
             fused.attr(SILU_MUL_FUSION_ATTR).and_then(Attribute::as_int),
@@ -4349,7 +4345,7 @@ mod tests {
         // No fp32 decomposed-SiLU kernel: the Sigmoid must not lower to Silu.
         assert_eq!(graph.num_nodes(), 3);
         assert!(
-            graph.nodes.values().all(|node| node.op_type != "Silu"),
+            graph.nodes().values().all(|node| node.op_type != "Silu"),
             "fp32 has no byte-exact decomposed SiLU kernel; must stay unfused"
         );
     }
@@ -4363,7 +4359,7 @@ mod tests {
     /// value ids for assertions.
     fn rsqrt_glue_graph(dtype: DataType) -> (Graph, ValueId, ValueId) {
         let mut graph = Graph::new();
-        graph.opset_imports.insert(String::new(), 17);
+        graph.set_opset_import(String::new(), 17);
         let sumsq = value(&mut graph, "sumsq", dtype, 5);
         let eps = value(&mut graph, "eps", dtype, 5);
         let x = value(&mut graph, "x", dtype, 5);
@@ -4407,11 +4403,11 @@ mod tests {
         // Sqrt removed; Reciprocal retagged and rewired to the pre-sqrt value.
         assert_eq!(graph.num_nodes(), 3, "Sqrt must be removed");
         assert!(
-            graph.nodes.values().all(|n| n.op_type != "Sqrt"),
+            graph.nodes().values().all(|n| n.op_type != "Sqrt"),
             "Sqrt node must be gone"
         );
         let recip = graph
-            .nodes
+            .nodes()
             .values()
             .find(|n| n.op_type == "Reciprocal")
             .expect("Reciprocal must remain");
@@ -4425,7 +4421,7 @@ mod tests {
             "fused Reciprocal must carry the rsqrt marker"
         );
         // Reciprocal now reads the pre-Sqrt value ("denom"), not the Sqrt output.
-        assert_eq!(recip.inputs[0], Some(denom));
+        assert_eq!(recip.inputs()[0], Some(denom));
         assert!(graph.validate().is_ok());
     }
 
@@ -4442,12 +4438,12 @@ mod tests {
             .run(&mut graph, &PassContext::new())
             .unwrap();
         assert!(
-            graph.nodes.values().any(|n| n.op_type == "Sqrt"),
+            graph.nodes().values().any(|n| n.op_type == "Sqrt"),
             "Sqrt with a second consumer must be preserved"
         );
         assert!(
             graph
-                .nodes
+                .nodes()
                 .values()
                 .filter(|n| n.op_type == "Reciprocal")
                 .all(|n| n.attr(CUDA_RSQRT_ATTR).is_none()),
@@ -4463,7 +4459,7 @@ mod tests {
     /// intermediate `sq`/`nrm` values so escape tests can add a second consumer.
     fn l2_norm_glue_graph(dtype: DataType, width: usize) -> (Graph, ValueId, ValueId) {
         let mut graph = Graph::new();
-        graph.opset_imports.insert(String::new(), 13);
+        graph.set_opset_import(String::new(), 13);
         let x = value(&mut graph, "x", dtype, width);
         let sq = graph.create_named_value("sq", dtype, vec![Dim::Static(1), Dim::Static(1)]);
         let nrm = graph.create_named_value("nrm", dtype, vec![Dim::Static(1), Dim::Static(1)]);
@@ -4502,13 +4498,13 @@ mod tests {
         );
         assert!(
             graph
-                .nodes
+                .nodes()
                 .values()
                 .all(|n| n.op_type != "ReduceSumSquare" && n.op_type != "Sqrt"),
             "ReduceSumSquare and Sqrt must be removed"
         );
         let lp = graph
-            .nodes
+            .nodes()
             .values()
             .find(|n| n.op_type == "LpNormalization")
             .expect("Div must be rewritten to LpNormalization");
@@ -4520,8 +4516,8 @@ mod tests {
             lp.version, None,
             "optimizer-created LpNormalization inherits the graph opset"
         );
-        assert_eq!(lp.inputs, vec![Some(x)], "reads the pre-norm activation x");
-        assert_eq!(lp.outputs, vec![Some(output)], "keeps the Div output value");
+        assert_eq!(lp.inputs(), vec![Some(x)], "reads the pre-norm activation x");
+        assert_eq!(lp.outputs(), vec![Some(output)], "keeps the Div output value");
         assert_eq!(
             lp.attr("p").and_then(Attribute::as_int),
             Some(2),
@@ -4546,7 +4542,7 @@ mod tests {
         // axis from the input/output static shapes (the dim reduced to 1).
         let (mut graph, _sq, _nrm) = l2_norm_glue_graph(DataType::BFloat16, 8);
         let rss_id = graph
-            .nodes
+            .nodes()
             .iter()
             .find(|(_, n)| n.op_type == "ReduceSumSquare")
             .map(|(id, _)| id)
@@ -4560,7 +4556,7 @@ mod tests {
             .run(&mut graph, &PassContext::new())
             .unwrap();
         let lp = graph
-            .nodes
+            .nodes()
             .values()
             .find(|n| n.op_type == "LpNormalization")
             .expect("shape-derived axis must still fuse");
@@ -4584,13 +4580,13 @@ mod tests {
             .run(&mut graph, &PassContext::new())
             .unwrap();
         assert!(
-            graph.nodes.values().any(|n| n.op_type == "ReduceSumSquare")
-                && graph.nodes.values().any(|n| n.op_type == "Sqrt")
-                && graph.nodes.values().any(|n| n.op_type == "Div"),
+            graph.nodes().values().any(|n| n.op_type == "ReduceSumSquare")
+                && graph.nodes().values().any(|n| n.op_type == "Sqrt")
+                && graph.nodes().values().any(|n| n.op_type == "Div"),
             "an escaping norm must leave the ReduceSumSquare/Sqrt/Div chain intact"
         );
         assert!(
-            graph.nodes.values().all(|n| n.op_type != "LpNormalization"),
+            graph.nodes().values().all(|n| n.op_type != "LpNormalization"),
             "no fusion when the norm escapes"
         );
     }
@@ -4603,20 +4599,20 @@ mod tests {
         let other = value(&mut graph, "other", DataType::BFloat16, 8);
         graph.add_input(other);
         let div_id = graph
-            .nodes
+            .nodes()
             .iter()
             .find(|(_, n)| n.op_type == "Div")
             .map(|(id, _)| id)
             .unwrap();
         let mut div = graph.node(div_id).clone();
-        div.inputs[0] = Some(other); // divide a *different* tensor by ‖x‖₂
+        div.set_input(0, Some(other)); // divide a *different* tensor by ‖x‖₂
         graph.replace_node(div_id, div);
 
         CudaL2NormalizeFusion
             .run(&mut graph, &PassContext::new())
             .unwrap();
         assert!(
-            graph.nodes.values().all(|n| n.op_type != "LpNormalization"),
+            graph.nodes().values().all(|n| n.op_type != "LpNormalization"),
             "Div numerator ≠ ReduceSumSquare input ⇒ not an L2 normalize"
         );
     }
@@ -4633,7 +4629,7 @@ mod tests {
     /// architecture.
     fn const_transpose_graph(rows: usize, cols: usize, perm: Option<Vec<i64>>) -> (Graph, ValueId) {
         let mut graph = Graph::new();
-        graph.opset_imports.insert(String::new(), 17);
+        graph.set_opset_import(String::new(), 17);
 
         let weight = graph.create_named_value(
             "weight",
@@ -4686,7 +4682,7 @@ mod tests {
     }
 
     fn static_shape_of(graph: &Graph, value: ValueId) -> Vec<usize> {
-        onnx_runtime_ir::as_static_shape(&graph.value(value).shape()).unwrap()
+        onnx_runtime_ir::as_static_shape(graph.value(value).shape()).unwrap()
     }
 
     #[test]
@@ -4698,7 +4694,7 @@ mod tests {
             .run(&mut graph, &PassContext::new())
             .unwrap();
 
-        assert!(graph.nodes.values().all(|node| node.op_type != "Transpose"));
+        assert!(graph.nodes().values().all(|node| node.op_type != "Transpose"));
         let value = graph.value(transposed);
         assert!(value.producer().is_none());
         assert_eq!(static_shape_of(&graph, transposed), vec![4, 3]);
@@ -4723,7 +4719,7 @@ mod tests {
         CudaFoldConstantTranspose
             .run(&mut graph, &PassContext::new())
             .unwrap();
-        assert!(graph.nodes.values().all(|node| node.op_type != "Transpose"));
+        assert!(graph.nodes().values().all(|node| node.op_type != "Transpose"));
         assert_eq!(static_shape_of(&graph, transposed), vec![5, 2]);
     }
 
@@ -4739,7 +4735,7 @@ mod tests {
         dst_dtype: DataType,
     ) -> (Graph, ValueId) {
         let mut graph = Graph::new();
-        graph.opset_imports.insert(String::new(), 17);
+        graph.set_opset_import(String::new(), 17);
 
         let weight = graph.create_named_value("weight", src_dtype, vec![Dim::Static(n)]);
         graph.set_initializer(
@@ -4786,7 +4782,7 @@ mod tests {
             .unwrap();
 
         // Cast node gone; the value is now a producer-less f32 initializer.
-        assert!(graph.nodes.values().all(|node| node.op_type != "Cast"));
+        assert!(graph.nodes().values().all(|node| node.op_type != "Cast"));
         assert!(graph.value(cast_out).producer().is_none());
         assert_eq!(graph.value(cast_out).dtype(), DataType::Float32);
         let WeightRef::Inline(tensor) = graph.initializers().get(&cast_out).unwrap() else {
@@ -4837,7 +4833,7 @@ mod tests {
     fn leaves_cast_of_non_constant() {
         // A Cast whose input is a graph input (not an initializer) is left alone.
         let mut graph = Graph::new();
-        graph.opset_imports.insert(String::new(), 17);
+        graph.set_opset_import(String::new(), 17);
         let x = graph.create_named_value("x", DataType::BFloat16, vec![Dim::Static(4)]);
         graph.add_input(x);
         let cast_out =
@@ -4856,7 +4852,7 @@ mod tests {
 
         assert_eq!(
             graph
-                .nodes
+                .nodes()
                 .values()
                 .filter(|node| node.op_type == "Cast")
                 .count(),
@@ -4868,7 +4864,7 @@ mod tests {
     fn leaves_sub_byte_constant_cast() {
         // An int4-packed constant must not be folded by the byte-wise path.
         let mut graph = Graph::new();
-        graph.opset_imports.insert(String::new(), 17);
+        graph.set_opset_import(String::new(), 17);
         let weight = graph.create_named_value("weight", DataType::Int4, vec![Dim::Static(4)]);
         graph.set_initializer(
             weight,
@@ -4892,7 +4888,7 @@ mod tests {
 
         assert_eq!(
             graph
-                .nodes
+                .nodes()
                 .values()
                 .filter(|node| node.op_type == "Cast")
                 .count(),
@@ -4914,7 +4910,7 @@ mod tests {
         result.unwrap();
         assert_eq!(
             graph
-                .nodes
+                .nodes()
                 .values()
                 .filter(|node| node.op_type == "Cast")
                 .count(),
@@ -4927,7 +4923,7 @@ mod tests {
         // A Transpose whose input is a graph input (not an initializer) must not
         // be folded — its bytes are only known at run time.
         let mut graph = Graph::new();
-        graph.opset_imports.insert(String::new(), 17);
+        graph.set_opset_import(String::new(), 17);
         let input =
             graph.create_named_value("x", DataType::Float16, vec![Dim::Static(3), Dim::Static(4)]);
         graph.add_input(input);
@@ -4944,7 +4940,7 @@ mod tests {
             .unwrap();
         assert_eq!(
             graph
-                .nodes
+                .nodes()
                 .values()
                 .filter(|n| n.op_type == "Transpose")
                 .count(),
@@ -4958,7 +4954,7 @@ mod tests {
         // Sub-byte packed weights cannot be byte-permuted; the pass must skip
         // them rather than emit a wrong constant.
         let mut graph = Graph::new();
-        graph.opset_imports.insert(String::new(), 17);
+        graph.set_opset_import(String::new(), 17);
         let weight =
             graph.create_named_value("w", DataType::Int4, vec![Dim::Static(4), Dim::Static(4)]);
         graph.set_initializer(
@@ -4988,7 +4984,7 @@ mod tests {
             .unwrap();
         assert_eq!(
             graph
-                .nodes
+                .nodes()
                 .values()
                 .filter(|n| n.op_type == "Transpose")
                 .count(),
@@ -5002,7 +4998,7 @@ mod tests {
         // Generic over rank: permute a [2, 3, 4] fp16 constant with perm [2, 0, 1].
         let (rows, mid, cols) = (2usize, 3usize, 4usize);
         let mut graph = Graph::new();
-        graph.opset_imports.insert(String::new(), 17);
+        graph.set_opset_import(String::new(), 17);
         let weight = graph.create_named_value(
             "w",
             DataType::Float16,
@@ -5064,7 +5060,7 @@ mod tests {
 
     fn matmul_nbits(inputs: Vec<Option<ValueId>>, output: ValueId, k: usize, n: usize) -> Node {
         let mut node = Node::new(NodeId(0), "MatMulNBits", inputs, vec![output]);
-        node.domain = MICROSOFT_DOMAIN.into();
+        node.set_domain(MICROSOFT_DOMAIN);
         node.attributes.insert("K".into(), Attribute::Int(k as i64));
         node.attributes.insert("N".into(), Attribute::Int(n as i64));
         node.attributes
@@ -5078,8 +5074,8 @@ mod tests {
     fn qkv_bias_graph(dtype: DataType, n: usize, bias_is_initializer: bool) -> Graph {
         let k = 896usize;
         let mut graph = Graph::new();
-        graph.opset_imports.insert(String::new(), 17);
-        graph.opset_imports.insert(MICROSOFT_DOMAIN.into(), 1);
+        graph.set_opset_import(String::new(), 17);
+        graph.set_opset_import(MICROSOFT_DOMAIN, 1);
         let x = value(&mut graph, "x", dtype, k);
         let packed = vec1d(&mut graph, "packed", DataType::Uint8, n * (k / 32) * 16);
         let scales = vec1d(&mut graph, "scales", dtype, n * (k / 32));
@@ -5135,8 +5131,8 @@ mod tests {
     fn qkv_bias_graph_with_extra_input(dtype: DataType, n: usize, slot: usize) -> (Graph, ValueId) {
         let k = 896usize;
         let mut graph = Graph::new();
-        graph.opset_imports.insert(String::new(), 17);
-        graph.opset_imports.insert(MICROSOFT_DOMAIN.into(), 1);
+        graph.set_opset_import(String::new(), 17);
+        graph.set_opset_import(MICROSOFT_DOMAIN, 1);
         let x = value(&mut graph, "x", dtype, k);
         let packed = vec1d(&mut graph, "packed", DataType::Uint8, n * (k / 32) * 16);
         let scales = vec1d(&mut graph, "scales", dtype, n * (k / 32));
@@ -5204,7 +5200,7 @@ mod tests {
             .unwrap();
 
         assert_eq!(graph.num_nodes(), 1, "the Add must be folded away");
-        let fused = graph.nodes.values().next().unwrap();
+        let fused = graph.nodes().values().next().unwrap();
         assert_eq!(fused.op_type, "MatMulNBits");
         assert_eq!(
             fused
@@ -5212,12 +5208,12 @@ mod tests {
                 .and_then(Attribute::as_int),
             Some(1)
         );
-        assert_eq!(fused.inputs.len(), 6, "bias occupies input slot 5");
-        assert!(fused.inputs[3].is_none() && fused.inputs[4].is_none());
-        assert!(fused.inputs[5].is_some(), "bias must be wired at index 5");
+        assert_eq!(fused.inputs().len(), 6, "bias occupies input slot 5");
+        assert!(fused.inputs()[3].is_none() && fused.inputs()[4].is_none());
+        assert!(fused.inputs()[5].is_some(), "bias must be wired at index 5");
         // The fused node's single output is still the (sole) graph output and
         // inherits the folded Add output's name so output binding is stable.
-        let out = fused.outputs[0].unwrap();
+        let out = fused.outputs()[0].unwrap();
         assert_eq!(graph.outputs(), vec![out]);
         assert_eq!(graph.value(out).name.as_deref(), Some("out"));
         assert!(graph.validate().is_ok());
@@ -5232,7 +5228,7 @@ mod tests {
         assert_eq!(graph.num_nodes(), 2, "a runtime bias must not be folded");
         assert!(
             graph
-                .nodes
+                .nodes()
                 .values()
                 .all(|node| node.attr(MATMUL_NBITS_FOLDED_BIAS_ATTR).is_none())
         );
@@ -5244,7 +5240,7 @@ mod tests {
         // Retype the bias initializer value to a 2-D shape so it no longer
         // matches the `[N]` epilogue contract.
         let bias = graph
-            .values
+            .values()
             .iter()
             .find_map(|(id, v)| (v.name.as_deref() == Some("bias")).then_some(id))
             .unwrap();
@@ -5261,7 +5257,7 @@ mod tests {
         // Add a second consumer of the MatMulNBits output so the GEMV result
         // escapes beyond the Add; folding would drop that observable value.
         let mm_out = graph
-            .values
+            .values()
             .iter()
             .find_map(|(id, v)| (v.name.as_deref() == Some("mm_out")).then_some(id))
             .unwrap();
@@ -5273,7 +5269,7 @@ mod tests {
             .unwrap();
         assert!(
             graph
-                .nodes
+                .nodes()
                 .values()
                 .all(|node| node.attr(MATMUL_NBITS_FOLDED_BIAS_ATTR).is_none()),
             "a shared GEMV output must not be folded"
@@ -5359,8 +5355,8 @@ mod tests {
 
     fn gate_up_graph_dtype_impl(k: usize, n: usize, shared: bool, dtype: DataType) -> Graph {
         let mut graph = Graph::new();
-        graph.opset_imports.insert(String::new(), 17);
-        graph.opset_imports.insert(MICROSOFT_DOMAIN.into(), 1);
+        graph.set_opset_import(String::new(), 17);
+        graph.set_opset_import(MICROSOFT_DOMAIN, 1);
         let x = value(&mut graph, "x", dtype, k);
         graph.add_input(x);
         let up_x = if shared {
@@ -5391,8 +5387,8 @@ mod tests {
     /// elementwise `Mul`, so it must never fuse.
     fn gate_up_graph_asymmetric(k: usize, n_gate: usize, n_up: usize) -> Graph {
         let mut graph = Graph::new();
-        graph.opset_imports.insert(String::new(), 17);
-        graph.opset_imports.insert(MICROSOFT_DOMAIN.into(), 1);
+        graph.set_opset_import(String::new(), 17);
+        graph.set_opset_import(MICROSOFT_DOMAIN, 1);
         let x = value(&mut graph, "x", DataType::Float16, k);
         graph.add_input(x);
         let gate_out = projection(&mut graph, "gate", x, k, n_gate);
@@ -5428,7 +5424,7 @@ mod tests {
             1,
             "a BFloat16 gate/up pair must collapse into one node just like fp16"
         );
-        let fused = graph.nodes.values().next().unwrap();
+        let fused = graph.nodes().values().next().unwrap();
         assert_eq!(fused.op_type, "MatMulNBits");
         assert_eq!(
             fused
@@ -5446,10 +5442,10 @@ mod tests {
         // `run_bf16` stages on the strength of a single uniform dtype.
         let mut graph = gate_up_graph_dtype(QWEN_GATE_UP_K, QWEN_GATE_UP_N, DataType::BFloat16);
         let scales = graph
-            .nodes
+            .nodes()
             .values()
             .find(|node| node.op_type == "MatMulNBits")
-            .and_then(|node| node.inputs[2])
+            .and_then(|node| node.inputs()[2])
             .expect("the projection carries a scales input");
         graph.value_mut(scales).set_dtype(DataType::Float16);
         CudaGateUpSwiGluFusion
@@ -5470,9 +5466,9 @@ mod tests {
             1,
             "both projections and the Mul collapse into one node"
         );
-        let fused = graph.nodes.values().next().unwrap();
+        let fused = graph.nodes().values().next().unwrap();
         assert_eq!(fused.op_type, "MatMulNBits");
-        assert_eq!(fused.domain, MICROSOFT_DOMAIN);
+        assert_eq!(fused.domain(), MICROSOFT_DOMAIN);
         assert_eq!(
             fused
                 .attr(GATE_UP_SWIGLU_FUSION_ATTR)
@@ -5484,18 +5480,18 @@ mod tests {
             "the silu_mul marker must not leak onto the fused MatMulNBits"
         );
         assert_eq!(
-            fused.inputs.len(),
+            fused.inputs().len(),
             5,
             "inputs are [x, W_gate, scales_gate, W_up, scales_up]"
         );
-        assert!(fused.inputs.iter().all(Option::is_some));
+        assert!(fused.inputs().iter().all(Option::is_some));
         assert_eq!(
             fused.attr("N").and_then(Attribute::as_int),
             Some(QWEN_GATE_UP_N as i64)
         );
         // The fused node keeps the Mul's output value, so downstream binding is
         // stable.
-        let out = fused.outputs[0].unwrap();
+        let out = fused.outputs()[0].unwrap();
         assert_eq!(graph.outputs(), vec![out]);
         assert_eq!(graph.value(out).name.as_deref(), Some("output"));
         assert!(graph.validate().is_ok());
@@ -5517,7 +5513,7 @@ mod tests {
                 1,
                 "gate/up SwiGLU must fuse for non-Qwen shape K={k}, N={n}"
             );
-            let fused = graph.nodes.values().next().unwrap();
+            let fused = graph.nodes().values().next().unwrap();
             assert_eq!(
                 fused
                     .attr(GATE_UP_SWIGLU_FUSION_ATTR)
@@ -5543,7 +5539,7 @@ mod tests {
         );
         assert!(
             graph
-                .nodes
+                .nodes()
                 .values()
                 .all(|node| node.attr(GATE_UP_SWIGLU_FUSION_ATTR).is_none())
         );
@@ -5552,14 +5548,14 @@ mod tests {
     /// Set an integer attribute on every `MatMulNBits` in the graph.
     fn set_matmul_attr(graph: &mut Graph, name: &str, value: i64) {
         let ids: Vec<NodeId> = graph
-            .nodes
+            .nodes()
             .iter()
             .filter_map(|(id, node)| (node.op_type == "MatMulNBits").then_some(id))
             .collect();
         for id in ids {
             graph
                 .node_mut(id)
-                .attributes
+                .attributes_mut()
                 .insert(name.into(), Attribute::Int(value));
         }
     }
@@ -5572,7 +5568,7 @@ mod tests {
         );
         assert!(
             graph
-                .nodes
+                .nodes()
                 .values()
                 .all(|node| node.attr(GATE_UP_SWIGLU_FUSION_ATTR).is_none())
         );
@@ -5625,7 +5621,7 @@ mod tests {
         // three nodes are untouched.
         assert!(
             graph
-                .nodes
+                .nodes()
                 .values()
                 .all(|node| node.attr(GATE_UP_SWIGLU_FUSION_ATTR).is_none())
         );
@@ -5637,13 +5633,13 @@ mod tests {
         // Strip the silu_mul marker: without it the multiply is an ordinary
         // elementwise op, not a SwiGLU, and must be left alone.
         let mul_id = graph
-            .nodes
+            .nodes()
             .iter()
             .find_map(|(id, node)| (node.op_type == "Mul").then_some(id))
             .unwrap();
         graph
             .node_mut(mul_id)
-            .attributes
+            .attributes_mut()
             .remove(SILU_MUL_FUSION_ATTR);
         CudaGateUpSwiGluFusion
             .run(&mut graph, &PassContext::new())
@@ -5657,7 +5653,7 @@ mod tests {
         // x*Sigmoid(x) decomposition becomes Silu, then the SwiGLU passes
         // collapse both projections and the trailing activation/multiply.
         let mut graph = Graph::new();
-        graph.opset_imports.insert(String::new(), 17);
+        graph.set_opset_import(String::new(), 17);
         let x = value(&mut graph, "x", DataType::Float16, QWEN_GATE_UP_K);
         graph.add_input(x);
         let gate_out = projection(&mut graph, "gate", x, QWEN_GATE_UP_K, QWEN_GATE_UP_N);
@@ -5690,7 +5686,7 @@ mod tests {
         }
 
         assert_eq!(graph.num_nodes(), 1);
-        let fused = graph.nodes.values().next().unwrap();
+        let fused = graph.nodes().values().next().unwrap();
         assert_eq!(fused.op_type, "MatMulNBits");
         assert_eq!(
             fused
@@ -5723,8 +5719,8 @@ mod tests {
     /// materializes omitted optional outputs.
     fn skip_rms_graph(norm_size: usize, following_n: usize) -> Graph {
         let mut graph = Graph::new();
-        graph.opset_imports.insert(String::new(), 17);
-        graph.opset_imports.insert(MICROSOFT_DOMAIN.into(), 1);
+        graph.set_opset_import(String::new(), 17);
+        graph.set_opset_import(MICROSOFT_DOMAIN, 1);
 
         // Preceding GEMV: any activation width → the hidden width.
         let pre_x = value(&mut graph, "pre_x", DataType::Float16, norm_size + 128);
@@ -5755,7 +5751,7 @@ mod tests {
             vec![Some(pre_out), Some(residual), Some(gamma)],
             vec![normalized, stat_mean, stat_inv_std, sum],
         );
-        skip.domain = MICROSOFT_DOMAIN.into();
+        skip.set_domain(MICROSOFT_DOMAIN);
         skip.attributes
             .insert("epsilon".into(), Attribute::Float(9.999_999e-7));
         graph.insert_node(skip);
@@ -5780,7 +5776,7 @@ mod tests {
 
     fn value_id_by_name(graph: &Graph, name: &str) -> ValueId {
         graph
-            .values
+            .values()
             .iter()
             .find_map(|(id, v)| (v.name.as_deref() == Some(name)).then_some(id))
             .unwrap()
@@ -5806,9 +5802,9 @@ mod tests {
             let mut node = graph.node(producer).clone();
             if extra_output {
                 let extra = graph.create_value(DataType::Float16, vec![]);
-                node.outputs.push(Some(extra));
+                node.push_output(Some(extra));
             } else {
-                node.domain = "other".into();
+                node.set_domain("other");
             }
             graph.replace_node(producer, node);
 
@@ -5818,11 +5814,11 @@ mod tests {
 
             assert!(
                 graph
-                    .nodes
+                    .nodes()
                     .values()
                     .any(|node| { node.op_type == "SkipSimplifiedLayerNormalization" })
             );
-            assert!(graph.nodes.values().all(|node| {
+            assert!(graph.nodes().values().all(|node| {
                 node.attr(MATMUL_NBITS_RMSNORM_PROLOGUE_ATTR).is_none()
                     && node.attr(MATMUL_NBITS_FOLDED_BIAS_ATTR).is_none()
             }));
@@ -5845,7 +5841,7 @@ mod tests {
         // The standalone norm launch is gone.
         assert!(
             graph
-                .nodes
+                .nodes()
                 .values()
                 .all(|node| node.op_type != "SkipSimplifiedLayerNormalization"),
             "the SkipSimplifiedLayerNormalization must be deleted"
@@ -5860,20 +5856,20 @@ mod tests {
                 .and_then(Attribute::as_int),
             Some(1)
         );
-        assert_eq!(preceding.inputs.len(), 6);
-        assert_eq!(preceding.inputs[5], Some(residual), "residual at slot 5");
-        assert!(preceding.inputs[3].is_none() && preceding.inputs[4].is_none());
+        assert_eq!(preceding.inputs().len(), 6);
+        assert_eq!(preceding.inputs()[5], Some(residual), "residual at slot 5");
+        assert!(preceding.inputs()[3].is_none() && preceding.inputs()[4].is_none());
 
         // Following GEMV carries the norm prologue: gamma at slot 6, markers set,
         // and its activation input is now the preceding residual sum.
         let post_out = value_id_by_name(&graph, "post_out");
         let following = node_producing(&graph, post_out);
         assert_eq!(
-            following.inputs[0],
+            following.inputs()[0],
             Some(pre_out),
             "activation is residual sum"
         );
-        assert_eq!(following.inputs.get(6).copied().flatten(), Some(gamma));
+        assert_eq!(following.inputs().get(6).copied().flatten(), Some(gamma));
         assert_eq!(
             following
                 .attr(MATMUL_NBITS_RMSNORM_PROLOGUE_ATTR)
@@ -5889,11 +5885,11 @@ mod tests {
 
         // The residual-sum consumer (Identity) is rewired onto the preceding GEMV.
         let identity = graph
-            .nodes
+            .nodes()
             .values()
             .find(|node| node.op_type == "Identity")
             .unwrap();
-        assert_eq!(identity.inputs[0], Some(pre_out));
+        assert_eq!(identity.inputs()[0], Some(pre_out));
 
         assert!(graph.validate().is_ok());
     }
@@ -5915,7 +5911,7 @@ mod tests {
 
         assert!(
             graph
-                .nodes
+                .nodes()
                 .values()
                 .all(|node| node.op_type != "SkipSimplifiedLayerNormalization"),
             "int8 skip-rmsnorm must fuse just like int4"
@@ -5929,7 +5925,7 @@ mod tests {
         );
         let post_out = value_id_by_name(&graph, "post_out");
         let following = node_producing(&graph, post_out);
-        assert_eq!(following.inputs.get(6).copied().flatten(), Some(gamma));
+        assert_eq!(following.inputs().get(6).copied().flatten(), Some(gamma));
         assert_eq!(
             following
                 .attr(MATMUL_NBITS_RMSNORM_PROLOGUE_ATTR)
@@ -5949,7 +5945,7 @@ mod tests {
             .unwrap();
         assert!(
             graph
-                .nodes
+                .nodes()
                 .values()
                 .any(|node| node.op_type == "SkipSimplifiedLayerNormalization"),
             "an unaligned hidden size must keep the standalone norm"
@@ -5966,7 +5962,7 @@ mod tests {
             .unwrap();
         assert!(
             graph
-                .nodes
+                .nodes()
                 .values()
                 .any(|node| node.op_type == "SkipSimplifiedLayerNormalization"),
             "a down-variant following GEMV must block the fusion"
@@ -5987,12 +5983,12 @@ mod tests {
             ),
         );
         let skip_id = graph
-            .nodes
+            .nodes()
             .iter()
             .find_map(|(id, n)| (n.op_type == "SkipSimplifiedLayerNormalization").then_some(id))
             .unwrap();
         let mut skip = graph.node(skip_id).clone();
-        skip.inputs.push(Some(bias));
+        skip.push_input(Some(bias));
         graph.replace_node(skip_id, skip);
 
         CudaSkipRmsNormMatMulFusion::default()
@@ -6000,7 +5996,7 @@ mod tests {
             .unwrap();
         assert!(
             graph
-                .nodes
+                .nodes()
                 .values()
                 .any(|node| node.op_type == "SkipSimplifiedLayerNormalization"),
             "a norm bias must block the fusion"
@@ -6023,7 +6019,7 @@ mod tests {
             .unwrap();
         assert!(
             graph
-                .nodes
+                .nodes()
                 .values()
                 .any(|node| node.op_type == "SkipSimplifiedLayerNormalization"),
             "a shared preceding GEMV must block the fusion"
@@ -6043,7 +6039,7 @@ mod tests {
             .unwrap();
         assert!(
             graph
-                .nodes
+                .nodes()
                 .values()
                 .any(|node| node.op_type == "SkipSimplifiedLayerNormalization"),
             "a broadcast skip must block the fusion"
@@ -6076,7 +6072,7 @@ mod tests {
 
         assert!(
             graph
-                .nodes
+                .nodes()
                 .values()
                 .all(|node| node.op_type != "SkipSimplifiedLayerNormalization"),
             "symbolic batch/sequence dims must not block the fusion"
@@ -6102,7 +6098,7 @@ mod tests {
         }
         assert!(
             graph
-                .nodes
+                .nodes()
                 .values()
                 .all(|node| node.op_type != "SkipSimplifiedLayerNormalization"),
             "the fusion must fire through the full pass list"
@@ -6123,7 +6119,7 @@ mod tests {
             .unwrap();
         assert!(
             graph
-                .nodes
+                .nodes()
                 .values()
                 .any(|node| node.op_type == "SkipSimplifiedLayerNormalization"),
             "a hidden below the size floor must keep the standalone norm"
@@ -6141,7 +6137,7 @@ mod tests {
             .unwrap();
         assert!(
             graph
-                .nodes
+                .nodes()
                 .values()
                 .all(|node| node.op_type != "SkipSimplifiedLayerNormalization"),
             "a hidden at the size floor must fuse"
@@ -6215,7 +6211,7 @@ mod tests {
             .unwrap();
         assert!(
             folded
-                .nodes
+                .nodes()
                 .values()
                 .all(|node| node.op_type != "SkipSimplifiedLayerNormalization"),
             "a 24-SM device must fold hidden 896 (floor 256)"
@@ -6227,7 +6223,7 @@ mod tests {
             .run(&mut kept, &PassContext::new())
             .unwrap();
         assert!(
-            kept.nodes
+            kept.nodes()
                 .values()
                 .any(|node| node.op_type == "SkipSimplifiedLayerNormalization"),
             "device-unknown (H200 fallback) must keep the standalone norm at 896"
@@ -6266,8 +6262,8 @@ mod tests {
     /// skip-rmsnorm fold must route its RMS prologue through that single node.
     fn post_attention_swiglu_graph(hidden: usize, intermediate: usize) -> Graph {
         let mut graph = Graph::new();
-        graph.opset_imports.insert(String::new(), 17);
-        graph.opset_imports.insert(MICROSOFT_DOMAIN.into(), 1);
+        graph.set_opset_import(String::new(), 17);
+        graph.set_opset_import(MICROSOFT_DOMAIN, 1);
 
         let pre_x = value(&mut graph, "pre_x", DataType::Float16, hidden + 128);
         graph.add_input(pre_x);
@@ -6294,7 +6290,7 @@ mod tests {
             vec![Some(pre_out), Some(residual), Some(gamma)],
             vec![normalized, stat_mean, stat_inv_std, sum],
         );
-        skip.domain = MICROSOFT_DOMAIN.into();
+        skip.set_domain(MICROSOFT_DOMAIN);
         skip.attributes
             .insert("epsilon".into(), Attribute::Float(9.999_999e-7));
         graph.insert_node(skip);
@@ -6305,7 +6301,7 @@ mod tests {
         let silu_out = value(&mut graph, "silu", DataType::Float16, intermediate);
         let out = value(&mut graph, "output", DataType::Float16, intermediate);
         let mut silu = Node::new(NodeId(0), "Silu", vec![Some(gate_out)], vec![silu_out]);
-        silu.domain = MICROSOFT_DOMAIN.into();
+        silu.set_domain(MICROSOFT_DOMAIN);
         graph.insert_node(silu);
         graph.insert_node(Node::new(
             NodeId(0),
@@ -6342,13 +6338,13 @@ mod tests {
         // Norm is gone and gate/up are collapsed into one SwiGLU node.
         assert!(
             graph
-                .nodes
+                .nodes()
                 .values()
                 .all(|node| node.op_type != "SkipSimplifiedLayerNormalization"),
             "the standalone norm must be folded away"
         );
         let swiglu = graph
-            .nodes
+            .nodes()
             .values()
             .find(|node| node.attr(GATE_UP_SWIGLU_FUSION_ATTR).is_some())
             .expect("a fused gate/up SwiGLU node must exist");
@@ -6360,12 +6356,12 @@ mod tests {
         // and the prologue markers are set. A single reduction now serves both
         // projections.
         assert_eq!(
-            swiglu.inputs[0],
+            swiglu.inputs()[0],
             Some(pre_out),
             "activation is the preceding residual sum"
         );
-        assert_eq!(swiglu.inputs.len(), 6, "gamma appended at slot 5");
-        assert_eq!(swiglu.inputs.get(5).copied().flatten(), Some(gamma));
+        assert_eq!(swiglu.inputs().len(), 6, "gamma appended at slot 5");
+        assert_eq!(swiglu.inputs().get(5).copied().flatten(), Some(gamma));
         assert_eq!(
             swiglu
                 .attr(MATMUL_NBITS_RMSNORM_PROLOGUE_ATTR)
@@ -6396,13 +6392,13 @@ mod tests {
 
         assert!(
             graph
-                .nodes
+                .nodes()
                 .values()
                 .any(|node| node.op_type == "SkipSimplifiedLayerNormalization"),
             "below the floor the standalone norm must survive"
         );
         let swiglu = graph
-            .nodes
+            .nodes()
             .values()
             .find(|node| node.attr(GATE_UP_SWIGLU_FUSION_ATTR).is_some())
             .expect("the gate/up pair still fuses on its own");
@@ -6423,8 +6419,8 @@ mod tests {
         let hidden = RMSNORM_FUSION_MIN_HIDDEN;
         let following_n = hidden + 256;
         let mut graph = Graph::new();
-        graph.opset_imports.insert(String::new(), 17);
-        graph.opset_imports.insert(MICROSOFT_DOMAIN.into(), 1);
+        graph.set_opset_import(String::new(), 17);
+        graph.set_opset_import(MICROSOFT_DOMAIN, 1);
 
         // The residual stream entering block 0.
         let res_in = value(&mut graph, "res_in", DataType::Float16, hidden);
@@ -6456,7 +6452,7 @@ mod tests {
             vec![Some(pre0), Some(res_in), Some(gamma0)],
             vec![norm0, mean0, inv0, sum0],
         );
-        skip0.domain = MICROSOFT_DOMAIN.into();
+        skip0.set_domain(MICROSOFT_DOMAIN);
         skip0
             .attributes
             .insert("epsilon".into(), Attribute::Float(1e-6));
@@ -6480,7 +6476,7 @@ mod tests {
             vec![Some(pre1), Some(sum0), Some(gamma1)],
             vec![norm1, mean1, inv1, sum1],
         );
-        skip1.domain = MICROSOFT_DOMAIN.into();
+        skip1.set_domain(MICROSOFT_DOMAIN);
         skip1
             .attributes
             .insert("epsilon".into(), Attribute::Float(1e-6));
@@ -6505,7 +6501,7 @@ mod tests {
         // Both norms fold and the graph stays structurally valid.
         assert!(
             graph
-                .nodes
+                .nodes()
                 .values()
                 .all(|node| node.op_type != "SkipSimplifiedLayerNormalization"),
             "both chained norms must fold"
@@ -6521,7 +6517,7 @@ mod tests {
         let pre1_out = value_id_by_name(&graph, "pre1_out");
         let pre1_node = node_producing(&graph, pre1_out);
         assert_eq!(
-            pre1_node.inputs.get(5).copied().flatten(),
+            pre1_node.inputs().get(5).copied().flatten(),
             Some(pre0_out),
             "block 1 folds the redirected residual (block 0's preceding output)"
         );
@@ -6549,8 +6545,8 @@ mod tests {
     /// activation values and the fp32 gamma so tests can assert the rewiring.
     fn cast_wrapped_skip_norm_graph(hidden: usize) -> (Graph, ValueId, ValueId, ValueId) {
         let mut graph = Graph::new();
-        graph.opset_imports.insert(String::new(), 17);
-        graph.opset_imports.insert(MICROSOFT_DOMAIN.into(), 1);
+        graph.set_opset_import(String::new(), 17);
+        graph.set_opset_import(MICROSOFT_DOMAIN, 1);
 
         let residual = value(&mut graph, "residual", DataType::Float16, hidden);
         let mm = value(&mut graph, "mm", DataType::Float16, hidden);
@@ -6574,7 +6570,7 @@ mod tests {
             vec![Some(in0), Some(in1), Some(gamma)],
             vec![norm_out, sum_out],
         );
-        skip.domain = MICROSOFT_DOMAIN.into();
+        skip.set_domain(MICROSOFT_DOMAIN);
         skip.attributes
             .insert("epsilon".into(), Attribute::Float(1e-5));
         graph.insert_node(skip);
@@ -6609,19 +6605,19 @@ mod tests {
 
         // Every wrapping Cast is gone.
         assert_eq!(
-            graph.nodes.values().filter(|n| n.op_type == "Cast").count(),
+            graph.nodes().values().filter(|n| n.op_type == "Cast").count(),
             0,
             "all cast wrappers must be removed"
         );
 
         // The norm now reads its fp16 activations directly and keeps fp32 gamma.
         let skip = graph
-            .nodes
+            .nodes()
             .values()
             .find(|n| n.op_type == "SkipSimplifiedLayerNormalization")
             .expect("norm node retained");
         assert_eq!(
-            skip.inputs,
+            skip.inputs(),
             vec![Some(residual), Some(mm), Some(gamma)],
             "activation inputs rewired to fp16 sources; gamma untouched"
         );
@@ -6645,8 +6641,8 @@ mod tests {
         // be left byte-for-byte unchanged.
         let hidden = 128;
         let mut graph = Graph::new();
-        graph.opset_imports.insert(String::new(), 17);
-        graph.opset_imports.insert(MICROSOFT_DOMAIN.into(), 1);
+        graph.set_opset_import(String::new(), 17);
+        graph.set_opset_import(MICROSOFT_DOMAIN, 1);
         let residual = value(&mut graph, "residual", DataType::Float16, hidden);
         let mm = value(&mut graph, "mm", DataType::Float16, hidden);
         graph.add_input(residual);
@@ -6665,22 +6661,22 @@ mod tests {
             vec![Some(residual), Some(mm), Some(gamma)],
             vec![norm_out],
         );
-        skip.domain = MICROSOFT_DOMAIN.into();
+        skip.set_domain(MICROSOFT_DOMAIN);
         graph.insert_node(skip);
         graph.add_output(norm_out);
 
-        let before = graph.nodes.len();
+        let before = graph.nodes().len();
         CudaDropNormalizationCasts
             .run(&mut graph, &PassContext::new())
             .unwrap();
 
-        assert_eq!(graph.nodes.len(), before, "no nodes added or removed");
+        assert_eq!(graph.nodes().len(), before, "no nodes added or removed");
         let skip = graph
-            .nodes
+            .nodes()
             .values()
             .find(|n| n.op_type == "SkipSimplifiedLayerNormalization")
             .expect("norm retained");
-        assert_eq!(skip.inputs, vec![Some(residual), Some(mm), Some(gamma)]);
+        assert_eq!(skip.inputs(), vec![Some(residual), Some(mm), Some(gamma)]);
         assert_eq!(graph.value(norm_out).dtype(), DataType::Float16);
     }
 
@@ -6693,7 +6689,7 @@ mod tests {
             pass.run(&mut graph, &PassContext::new()).unwrap();
         }
         assert_eq!(
-            graph.nodes.values().filter(|n| n.op_type == "Cast").count(),
+            graph.nodes().values().filter(|n| n.op_type == "Cast").count(),
             0,
             "cast wrappers must be gone after the full pass list"
         );
@@ -6708,8 +6704,8 @@ mod tests {
         // the pass must leave the whole norm — casts and all — as exported.
         let hidden = 128;
         let mut graph = Graph::new();
-        graph.opset_imports.insert(String::new(), 17);
-        graph.opset_imports.insert(MICROSOFT_DOMAIN.into(), 1);
+        graph.set_opset_import(String::new(), 17);
+        graph.set_opset_import(MICROSOFT_DOMAIN, 1);
 
         let residual = value(&mut graph, "residual", DataType::Float16, hidden);
         let mm = value(&mut graph, "mm", DataType::Float16, hidden);
@@ -6732,7 +6728,7 @@ mod tests {
             vec![Some(in0), Some(in1), Some(gamma)],
             vec![norm_out],
         );
-        skip.domain = MICROSOFT_DOMAIN.into();
+        skip.set_domain(MICROSOFT_DOMAIN);
         graph.insert_node(skip);
 
         // Consumer A: the usual `Cast(-> fp16)` back to the residual stream.
@@ -6754,7 +6750,7 @@ mod tests {
         ));
         graph.add_output(fp32_kept);
 
-        let casts_before = graph.nodes.values().filter(|n| n.op_type == "Cast").count();
+        let casts_before = graph.nodes().values().filter(|n| n.op_type == "Cast").count();
         CudaDropNormalizationCasts
             .run(&mut graph, &PassContext::new())
             .unwrap();
@@ -6762,16 +6758,16 @@ mod tests {
         // Nothing folded: both input casts survive, the norm still reads them,
         // and its output stays fp32 for the fp32 consumer.
         assert_eq!(
-            graph.nodes.values().filter(|n| n.op_type == "Cast").count(),
+            graph.nodes().values().filter(|n| n.op_type == "Cast").count(),
             casts_before,
             "a fp32 boundary consumer must block the fold"
         );
         let skip = graph
-            .nodes
+            .nodes()
             .values()
             .find(|n| n.op_type == "SkipSimplifiedLayerNormalization")
             .expect("norm retained");
-        assert_eq!(skip.inputs, vec![Some(in0), Some(in1), Some(gamma)]);
+        assert_eq!(skip.inputs(), vec![Some(in0), Some(in1), Some(gamma)]);
         assert_eq!(graph.value(norm_out).dtype(), DataType::Float32);
         assert!(graph.validate().is_ok());
     }
@@ -6785,8 +6781,8 @@ mod tests {
         // source and no `Cast` survives, with the graph structurally valid.
         let hidden = 128;
         let mut graph = Graph::new();
-        graph.opset_imports.insert(String::new(), 17);
-        graph.opset_imports.insert(MICROSOFT_DOMAIN.into(), 1);
+        graph.set_opset_import(String::new(), 17);
+        graph.set_opset_import(MICROSOFT_DOMAIN, 1);
 
         let x = value(&mut graph, "x", DataType::Float16, hidden);
         let res_a = value(&mut graph, "res_a", DataType::Float16, hidden);
@@ -6819,7 +6815,7 @@ mod tests {
             vec![Some(shared), Some(skip_a_in), Some(gamma_a)],
             vec![norm_a],
         );
-        skip_a.domain = MICROSOFT_DOMAIN.into();
+        skip_a.set_domain(MICROSOFT_DOMAIN);
         graph.insert_node(skip_a);
 
         let norm_b = value(&mut graph, "norm_b", DataType::Float32, hidden);
@@ -6829,7 +6825,7 @@ mod tests {
             vec![Some(shared), Some(skip_b_in), Some(gamma_b)],
             vec![norm_b],
         );
-        skip_b.domain = MICROSOFT_DOMAIN.into();
+        skip_b.set_domain(MICROSOFT_DOMAIN);
         graph.insert_node(skip_b);
 
         let out_a = cast_node(&mut graph, "out_a", norm_a, DataType::Float16, hidden);
@@ -6844,19 +6840,19 @@ mod tests {
         // Both norms fold: every Cast (shared input, per-norm inputs, outputs)
         // is gone and each norm now reads the pre-cast fp16 sources directly.
         assert_eq!(
-            graph.nodes.values().filter(|n| n.op_type == "Cast").count(),
+            graph.nodes().values().filter(|n| n.op_type == "Cast").count(),
             0,
             "the shared input cast and all wrappers must be removed once unused"
         );
         let norms: Vec<_> = graph
-            .nodes
+            .nodes()
             .values()
             .filter(|n| n.op_type == "SkipSimplifiedLayerNormalization")
             .collect();
         assert_eq!(norms.len(), 2, "both norms retained");
         for norm in norms {
             assert_eq!(
-                norm.inputs[0],
+                norm.inputs()[0],
                 Some(x),
                 "both norms read the shared pre-cast fp16 source"
             );
@@ -6873,7 +6869,7 @@ mod tests {
     /// plain fp32 initializer, since the pass only touches activation index 0).
     fn cast_wrapped_rms_norm_graph_bf16(hidden: usize) -> (Graph, ValueId, ValueId) {
         let mut graph = Graph::new();
-        graph.opset_imports.insert(String::new(), 17);
+        graph.set_opset_import(String::new(), 17);
 
         let x_bf16 = value(&mut graph, "x_bf16", DataType::BFloat16, hidden);
         graph.add_input(x_bf16);
@@ -6919,7 +6915,7 @@ mod tests {
 
         // Every wrapping Cast is gone.
         assert_eq!(
-            graph.nodes.values().filter(|n| n.op_type == "Cast").count(),
+            graph.nodes().values().filter(|n| n.op_type == "Cast").count(),
             0,
             "all bf16 cast wrappers must be removed"
         );
@@ -6930,25 +6926,25 @@ mod tests {
         // it back to the f32 scale dtype.
         assert!(
             graph
-                .nodes
+                .nodes()
                 .values()
                 .all(|n| n.op_type != "RMSNormalization"),
             "narrowed RMSNormalization must be converted to SimplifiedLayerNormalization"
         );
         let rms = graph
-            .nodes
+            .nodes()
             .values()
             .find(|n| n.op_type == "SimplifiedLayerNormalization")
             .expect("converted norm node retained");
-        assert_eq!(rms.domain, "", "converted norm stays in the ai.onnx domain");
+        assert_eq!(rms.domain(), "", "converted norm stays in the ai.onnx domain");
         assert_eq!(
-            rms.inputs,
+            rms.inputs(),
             vec![Some(x_bf16), Some(scale)],
             "activation input rewired to bf16 source; scale untouched"
         );
         // Its consumed float output is retyped to bf16, matching the input.
         assert_eq!(
-            graph.value(rms.outputs[0].unwrap()).dtype(),
+            graph.value(rms.outputs()[0].unwrap()).dtype(),
             DataType::BFloat16
         );
         // The fp32 scale weight is preserved (kernel upcasts activation, applies
@@ -6962,7 +6958,7 @@ mod tests {
         // Re-running shape inference (as the session does after optimization) must
         // preserve the bf16 output — the whole point of the op conversion.
         let registry = onnx_runtime_shape_inference::InferenceRegistry::default_registry();
-        let opsets = graph.opset_imports.clone();
+        let opsets = graph.opset_imports().clone();
         registry
             .infer_graph(
                 &mut graph,
@@ -6971,11 +6967,11 @@ mod tests {
             )
             .unwrap();
         let rms_out = graph
-            .nodes
+            .nodes()
             .values()
             .find(|n| n.op_type == "SimplifiedLayerNormalization")
             .expect("converted norm retained after inference")
-            .outputs[0]
+            .outputs()[0]
             .unwrap();
         assert_eq!(
             graph.value(rms_out).dtype(),
@@ -6988,12 +6984,11 @@ mod tests {
     fn preserves_casts_around_alternate_stash_rms_norm() {
         let hidden = 128;
         let (mut graph, _, _) = cast_wrapped_rms_norm_graph_bf16(hidden);
-        let rms = graph
-            .nodes
-            .values_mut()
+        let mut rms = graph
+            .nodes_mut()
             .find(|node| node.op_type == "RMSNormalization")
             .expect("RMSNormalization node exists");
-        rms.attributes
+        rms.attributes_mut()
             .insert("stash_type".into(), Attribute::Int(16));
 
         CudaDropNormalizationCasts
@@ -7002,7 +6997,7 @@ mod tests {
 
         assert_eq!(
             graph
-                .nodes
+                .nodes()
                 .values()
                 .filter(|node| node.op_type == "Cast")
                 .count(),
@@ -7011,7 +7006,7 @@ mod tests {
         );
         assert!(
             graph
-                .nodes
+                .nodes()
                 .values()
                 .any(|node| node.op_type == "RMSNormalization"),
             "alternate-stash RMSNormalization must not be rewritten to the default-stash synonym"
@@ -7024,7 +7019,7 @@ mod tests {
         // be left byte-for-byte unchanged.
         let hidden = 128;
         let mut graph = Graph::new();
-        graph.opset_imports.insert(String::new(), 17);
+        graph.set_opset_import(String::new(), 17);
         let x = value(&mut graph, "x", DataType::BFloat16, hidden);
         graph.add_input(x);
         let scale = vec1d(&mut graph, "scale", DataType::BFloat16, hidden);
@@ -7047,18 +7042,18 @@ mod tests {
         graph.insert_node(rms);
         graph.add_output(norm_out);
 
-        let before = graph.nodes.len();
+        let before = graph.nodes().len();
         CudaDropNormalizationCasts
             .run(&mut graph, &PassContext::new())
             .unwrap();
 
-        assert_eq!(graph.nodes.len(), before, "no nodes added or removed");
+        assert_eq!(graph.nodes().len(), before, "no nodes added or removed");
         let rms = graph
-            .nodes
+            .nodes()
             .values()
             .find(|n| n.op_type == "RMSNormalization")
             .expect("norm retained");
-        assert_eq!(rms.inputs, vec![Some(x), Some(scale)]);
+        assert_eq!(rms.inputs(), vec![Some(x), Some(scale)]);
         assert_eq!(graph.value(norm_out).dtype(), DataType::BFloat16);
     }
 
@@ -7069,8 +7064,8 @@ mod tests {
         // must be left exactly as exported.
         let hidden = 128;
         let mut graph = Graph::new();
-        graph.opset_imports.insert(String::new(), 17);
-        graph.opset_imports.insert(MICROSOFT_DOMAIN.into(), 1);
+        graph.set_opset_import(String::new(), 17);
+        graph.set_opset_import(MICROSOFT_DOMAIN, 1);
 
         let a = value(&mut graph, "a", DataType::Float16, hidden);
         let b = value(&mut graph, "b", DataType::BFloat16, hidden);
@@ -7093,7 +7088,7 @@ mod tests {
             vec![Some(in0), Some(in1), Some(gamma)],
             vec![norm_out],
         );
-        skip.domain = MICROSOFT_DOMAIN.into();
+        skip.set_domain(MICROSOFT_DOMAIN);
         graph.insert_node(skip);
         let normalized = cast_node(
             &mut graph,
@@ -7104,13 +7099,13 @@ mod tests {
         );
         graph.add_output(normalized);
 
-        let casts_before = graph.nodes.values().filter(|n| n.op_type == "Cast").count();
+        let casts_before = graph.nodes().values().filter(|n| n.op_type == "Cast").count();
         CudaDropNormalizationCasts
             .run(&mut graph, &PassContext::new())
             .unwrap();
 
         assert_eq!(
-            graph.nodes.values().filter(|n| n.op_type == "Cast").count(),
+            graph.nodes().values().filter(|n| n.op_type == "Cast").count(),
             casts_before,
             "a mixed fp16/bf16 activation norm must not be folded"
         );
@@ -7159,7 +7154,7 @@ mod tests {
         cond_from_greater: bool,
     ) -> (Graph, ValueId, ValueId) {
         let mut graph = Graph::new();
-        graph.opset_imports.insert(String::new(), 17);
+        graph.set_opset_import(String::new(), 17);
 
         let cond = if cond_from_greater {
             let seq = graph.create_named_value("seq_len", DataType::Int64, Vec::new());
@@ -7215,26 +7210,20 @@ mod tests {
         let then_sin = fp16_bytes(then_dims[0], then_dims[1], THEN_SIN_SENTINEL);
         let else_cos = fp16_bytes(else_dims[0], else_dims[1], ELSE_COS_SENTINEL);
         let else_sin = fp16_bytes(else_dims[0], else_dims[1], ELSE_SIN_SENTINEL);
-        graph.subgraphs.insert(
-            (if_node, "then_branch".into()),
-            constant_branch(&[
+        graph.set_subgraph(if_node, "then_branch", constant_branch(&[
                 ("cos_large", DataType::Float16, then_dims.clone(), then_cos),
                 ("sin_large", DataType::Float16, then_dims.clone(), then_sin),
-            ]),
-        );
-        graph.subgraphs.insert(
-            (if_node, "else_branch".into()),
-            constant_branch(&[
+            ]));
+        graph.set_subgraph(if_node, "else_branch", constant_branch(&[
                 ("cos_small", DataType::Float16, else_dims.clone(), else_cos),
                 ("sin_small", DataType::Float16, else_dims.clone(), else_sin),
-            ]),
-        );
+            ]));
         (graph, cos, sin)
     }
 
     fn where_nodes(graph: &Graph) -> Vec<NodeId> {
         graph
-            .nodes
+            .nodes()
             .iter()
             .filter_map(|(id, n)| (n.op_type == "Where").then_some(id))
             .collect()
@@ -7250,10 +7239,10 @@ mod tests {
             .unwrap();
 
         assert!(
-            graph.nodes.values().all(|n| n.op_type != "If"),
+            graph.nodes().values().all(|n| n.op_type != "If"),
             "the host If must be gone"
         );
-        assert!(graph.subgraphs.is_empty(), "If subgraphs must be removed");
+        assert!(graph.subgraphs().is_empty(), "If subgraphs must be removed");
         let wheres = where_nodes(&graph);
         assert_eq!(wheres.len(), 2, "one Where per If output");
 
@@ -7264,8 +7253,8 @@ mod tests {
         for &w in &wheres {
             let node = graph.node(w);
             // cond wired to input 0; x/y are constant initializers.
-            let x = node.inputs[1].unwrap();
-            let y = node.inputs[2].unwrap();
+            let x = node.inputs()[1].unwrap();
+            let y = node.inputs()[2].unwrap();
             let x_bytes = match graph.initializers().get(&x).unwrap() {
                 WeightRef::Inline(t) => &t.data,
                 _ => panic!("x must be inline"),
@@ -7274,7 +7263,7 @@ mod tests {
                 WeightRef::Inline(t) => &t.data,
                 _ => panic!("y must be inline"),
             };
-            let (then_sentinel, else_sentinel) = match node.outputs[0] {
+            let (then_sentinel, else_sentinel) = match node.outputs()[0] {
                 Some(output) if output == cos => (THEN_COS_SENTINEL, ELSE_COS_SENTINEL),
                 Some(output) if output == sin => (THEN_SIN_SENTINEL, ELSE_SIN_SENTINEL),
                 output => panic!("unexpected Where output {output:?}"),
@@ -7316,12 +7305,12 @@ mod tests {
         CudaOnDeviceConstantSelect
             .run(&mut graph, &PassContext::new())
             .unwrap();
-        assert!(graph.nodes.values().all(|n| n.op_type != "If"));
+        assert!(graph.nodes().values().all(|n| n.op_type != "If"));
         let wheres = where_nodes(&graph);
         assert_eq!(wheres.len(), 2);
         for &w in &wheres {
             let node = graph.node(w);
-            let y = node.inputs[2].unwrap();
+            let y = node.inputs()[2].unwrap();
             let y_bytes = match graph.initializers().get(&y).unwrap() {
                 WeightRef::Inline(t) => &t.data,
                 _ => panic!(),
@@ -7338,25 +7327,25 @@ mod tests {
         // is no longer a pure constant selection.
         let key = (
             graph
-                .nodes
+                .nodes()
                 .iter()
                 .find_map(|(id, n)| (n.op_type == "If").then_some(id))
                 .unwrap(),
             "then_branch".into(),
         );
-        let branch = graph.subgraphs.get_mut(&key).unwrap();
+        let branch = graph.subgraph_mut(key.0, &key.1).unwrap();
         let victim = branch
-            .nodes
+            .nodes()
             .iter()
             .find_map(|(id, n)| (n.op_type == "Constant").then_some(id))
             .unwrap();
-        branch.node_mut(victim).op_type = "Add".into();
+        branch.node_mut(victim).set_op_type("Add");
 
         CudaOnDeviceConstantSelect
             .run(&mut graph, &PassContext::new())
             .unwrap();
         assert!(
-            graph.nodes.values().any(|n| n.op_type == "If"),
+            graph.nodes().values().any(|n| n.op_type == "If"),
             "a non-constant branch must not be rewritten"
         );
         assert!(where_nodes(&graph).is_empty());
@@ -7370,7 +7359,7 @@ mod tests {
         CudaOnDeviceConstantSelect
             .run(&mut graph, &PassContext::new())
             .unwrap();
-        assert!(graph.nodes.values().any(|n| n.op_type == "If"));
+        assert!(graph.nodes().values().any(|n| n.op_type == "If"));
         assert!(where_nodes(&graph).is_empty());
     }
 
@@ -7382,7 +7371,7 @@ mod tests {
         CudaOnDeviceConstantSelect
             .run(&mut graph, &PassContext::new())
             .unwrap();
-        assert!(graph.nodes.values().any(|n| n.op_type == "If"));
+        assert!(graph.nodes().values().any(|n| n.op_type == "If"));
         assert!(where_nodes(&graph).is_empty());
     }
 
@@ -7394,7 +7383,7 @@ mod tests {
         CudaOnDeviceConstantSelect
             .run(&mut graph, &PassContext::new())
             .unwrap();
-        assert!(graph.nodes.values().any(|n| n.op_type == "If"));
+        assert!(graph.nodes().values().any(|n| n.op_type == "If"));
         assert!(where_nodes(&graph).is_empty());
     }
 
@@ -7420,8 +7409,8 @@ mod tests {
         let blob = 16; // 32 * 4 / 8
         let dt = DataType::BFloat16;
         let mut graph = Graph::new();
-        graph.opset_imports.insert(String::new(), 17);
-        graph.opset_imports.insert(MICROSOFT_DOMAIN.into(), 1);
+        graph.set_opset_import(String::new(), 17);
+        graph.set_opset_import(MICROSOFT_DOMAIN, 1);
 
         let x = graph.create_named_value("x", dt, vec![Dim::Static(1), Dim::Static(k)]);
         graph.add_input(x);
@@ -7486,7 +7475,7 @@ mod tests {
                 vec![Dim::Static(1), Dim::Static(n)],
             );
             let mut mm = Node::new(NodeId(0), "MatMulNBits", inputs, vec![out]);
-            mm.domain = MICROSOFT_DOMAIN.into();
+            mm.set_domain(MICROSOFT_DOMAIN);
             mm.attributes.insert("K".into(), Attribute::Int(k as i64));
             mm.attributes.insert("N".into(), Attribute::Int(n as i64));
             mm.attributes
@@ -7524,7 +7513,7 @@ mod tests {
             vec![Some(q_res), Some(k_res), Some(v_out)],
             vec![attn],
         );
-        gqa.domain = MICROSOFT_DOMAIN.into();
+        gqa.set_domain(MICROSOFT_DOMAIN);
         graph.insert_node(gqa);
 
         QkvGraph {
@@ -7555,7 +7544,7 @@ mod tests {
 
         let matmuls: Vec<_> = g
             .graph
-            .nodes
+            .nodes()
             .values()
             .filter(|n| n.op_type == "MatMulNBits")
             .collect();
@@ -7571,7 +7560,7 @@ mod tests {
 
         let splits: Vec<_> = g
             .graph
-            .nodes
+            .nodes()
             .values()
             .filter(|n| n.op_type == "Split")
             .collect();
@@ -7583,10 +7572,10 @@ mod tests {
         );
         assert_eq!(split.attr("axis").and_then(Attribute::as_int), Some(1));
         // Split re-attaches the original consumer edges.
-        assert_eq!(split.outputs, vec![Some(q_out), Some(k_out), Some(v_out)]);
+        assert_eq!(split.outputs(), vec![Some(q_out), Some(k_out), Some(v_out)]);
 
         // Fused weight bytes are the byte concatenation of Q||K||V weights.
-        let fused_weight = fused.inputs[1].unwrap();
+        let fused_weight = fused.inputs()[1].unwrap();
         let bytes = inline_bytes(&g.graph, fused_weight);
         let n_blocks = 2usize;
         let blob = 16usize;
@@ -7615,7 +7604,7 @@ mod tests {
             .unwrap();
         let fused = g
             .graph
-            .nodes
+            .nodes()
             .values()
             .find(|n| n.op_type == "MatMulNBits")
             .unwrap();
@@ -7642,7 +7631,7 @@ mod tests {
             .unwrap();
         let matmuls = g
             .graph
-            .nodes
+            .nodes()
             .values()
             .filter(|n| n.op_type == "MatMulNBits")
             .count();
@@ -7663,7 +7652,7 @@ mod tests {
             .unwrap();
         let unfused = g
             .graph
-            .nodes
+            .nodes()
             .values()
             .filter(|n| n.op_type == "MatMulNBits")
             .count();
@@ -7678,7 +7667,7 @@ mod tests {
         result.unwrap();
         let fused = g
             .graph
-            .nodes
+            .nodes()
             .values()
             .filter(|n| n.op_type == "MatMulNBits")
             .count();
@@ -7693,7 +7682,7 @@ mod tests {
         // opt-out test that sets it.
         let _env = EnvVarGuard::without_var(IDENTITY_CAST_FOLD_DISABLE_ENV);
         let mut g = Graph::new();
-        g.opset_imports.insert(String::new(), 17);
+        g.set_opset_import(String::new(), 17);
         let x = value(&mut g, "x", DataType::Float32, 4);
         g.add_input(x);
         let y = cast_node(&mut g, "y", x, DataType::Float32, 4);
@@ -7701,17 +7690,17 @@ mod tests {
         g.insert_node(Node::new(NodeId(0), "Relu", vec![Some(y)], vec![out]));
         g.add_output(out);
 
-        assert_eq!(g.nodes.values().filter(|n| n.op_type == "Cast").count(), 1);
+        assert_eq!(g.nodes().values().filter(|n| n.op_type == "Cast").count(), 1);
         CudaDropIdentityCast
             .run(&mut g, &PassContext::new())
             .unwrap();
 
         assert_eq!(
-            g.nodes.values().filter(|n| n.op_type == "Cast").count(),
+            g.nodes().values().filter(|n| n.op_type == "Cast").count(),
             0,
             "identity cast removed"
         );
-        let relu = g.nodes.values().find(|n| n.op_type == "Relu").unwrap();
+        let relu = g.nodes().values().find(|n| n.op_type == "Relu").unwrap();
         assert!(
             relu.input_values().any(|v| v == x),
             "consumer rewired onto the pre-cast value"
@@ -7727,7 +7716,7 @@ mod tests {
         // opt-out test that sets it.
         let _env = EnvVarGuard::without_var(IDENTITY_CAST_FOLD_DISABLE_ENV);
         let mut g = Graph::new();
-        g.opset_imports.insert(String::new(), 17);
+        g.set_opset_import(String::new(), 17);
         let x = value(&mut g, "x", DataType::Float32, 4);
         g.add_input(x);
         let y = cast_node(&mut g, "y", x, DataType::Float16, 4);
@@ -7737,7 +7726,7 @@ mod tests {
             .run(&mut g, &PassContext::new())
             .unwrap();
         assert_eq!(
-            g.nodes.values().filter(|n| n.op_type == "Cast").count(),
+            g.nodes().values().filter(|n| n.op_type == "Cast").count(),
             1,
             "narrowing cast preserved"
         );
@@ -7751,7 +7740,7 @@ mod tests {
         // opt-out test that sets it.
         let _env = EnvVarGuard::without_var(IDENTITY_CAST_FOLD_DISABLE_ENV);
         let mut g = Graph::new();
-        g.opset_imports.insert(String::new(), 17);
+        g.set_opset_import(String::new(), 17);
         let x = value(&mut g, "x", DataType::Float32, 4);
         g.add_input(x);
         let y = cast_node(&mut g, "y", x, DataType::Float32, 4);
@@ -7761,7 +7750,7 @@ mod tests {
             .run(&mut g, &PassContext::new())
             .unwrap();
         assert_eq!(
-            g.nodes.values().filter(|n| n.op_type == "Cast").count(),
+            g.nodes().values().filter(|n| n.op_type == "Cast").count(),
             1,
             "graph-output cast preserved"
         );
@@ -7772,7 +7761,7 @@ mod tests {
     fn opt_out_env_preserves_identity_cast() {
         let _env = EnvVarGuard::with_var(IDENTITY_CAST_FOLD_DISABLE_ENV, "1");
         let mut g = Graph::new();
-        g.opset_imports.insert(String::new(), 17);
+        g.set_opset_import(String::new(), 17);
         let x = value(&mut g, "x", DataType::Float32, 4);
         g.add_input(x);
         let y = cast_node(&mut g, "y", x, DataType::Float32, 4);
@@ -7783,7 +7772,7 @@ mod tests {
         let result = CudaDropIdentityCast.run(&mut g, &PassContext::new());
         result.unwrap();
         assert_eq!(
-            g.nodes.values().filter(|n| n.op_type == "Cast").count(),
+            g.nodes().values().filter(|n| n.op_type == "Cast").count(),
             1,
             "opt-out preserves the identity cast"
         );
@@ -7809,8 +7798,8 @@ mod tests {
         neg_exp_from_a_log: bool,
     ) -> Graph {
         let mut graph = Graph::new();
-        graph.opset_imports.insert(String::new(), 17);
-        graph.opset_imports.insert(MICROSOFT_DOMAIN.into(), 1);
+        graph.set_opset_import(String::new(), 17);
+        graph.set_opset_import(MICROSOFT_DOMAIN, 1);
 
         let q = value(&mut graph, "q", DataType::Float32, heads);
         let k = value(&mut graph, "k", DataType::Float32, heads);
@@ -7919,7 +7908,7 @@ mod tests {
             ],
             vec![out, present],
         );
-        la.domain = MICROSOFT_DOMAIN.into();
+        la.set_domain(MICROSOFT_DOMAIN);
         graph.insert_node(la);
         graph.add_output(out);
         graph.add_output(present);
@@ -7945,13 +7934,13 @@ mod tests {
             // Every folded elementwise node is gone.
             for op in ["Sigmoid", "Softplus", "Add", "Mul", "Cast"] {
                 assert!(
-                    graph.nodes.values().all(|n| n.op_type != op),
+                    graph.nodes().values().all(|n| n.op_type != op),
                     "{op} must be folded away (trailing_cast={trailing_cast})"
                 );
             }
 
             let la = graph
-                .nodes
+                .nodes()
                 .values()
                 .find(|n| n.op_type == "LinearAttention")
                 .unwrap();
@@ -7966,11 +7955,11 @@ mod tests {
             );
             // beta slot rewired onto the pre-Sigmoid value; decay slot onto `a`;
             // dt_bias / neg_exp_A appended as trailing operands.
-            assert_eq!(la.inputs[5], Some(raw));
-            assert_eq!(la.inputs[4], Some(a));
-            assert_eq!(la.inputs.len(), 8);
-            assert_eq!(la.inputs[6], Some(dt_bias));
-            assert_eq!(la.inputs[7], Some(neg_exp_a));
+            assert_eq!(la.inputs()[5], Some(raw));
+            assert_eq!(la.inputs()[4], Some(a));
+            assert_eq!(la.inputs().len(), 8);
+            assert_eq!(la.inputs()[6], Some(dt_bias));
+            assert_eq!(la.inputs()[7], Some(neg_exp_a));
         }
     }
 
@@ -7992,13 +7981,13 @@ mod tests {
             // folded into the kernel.
             for op in ["Sigmoid", "Softplus", "Add", "Mul", "Cast", "Exp", "Neg"] {
                 assert!(
-                    graph.nodes.values().all(|n| n.op_type != op),
+                    graph.nodes().values().all(|n| n.op_type != op),
                     "{op} must be folded away (trailing_cast={trailing_cast})"
                 );
             }
 
             let la = graph
-                .nodes
+                .nodes()
                 .values()
                 .find(|n| n.op_type == "LinearAttention")
                 .unwrap();
@@ -8013,10 +8002,10 @@ mod tests {
                 Some(1)
             );
             // The neg_exp_A slot now carries the raw `A_log` initializer.
-            assert_eq!(la.inputs[4], Some(a));
-            assert_eq!(la.inputs.len(), 8);
-            assert_eq!(la.inputs[6], Some(dt_bias));
-            assert_eq!(la.inputs[7], Some(a_log));
+            assert_eq!(la.inputs()[4], Some(a));
+            assert_eq!(la.inputs().len(), 8);
+            assert_eq!(la.inputs()[6], Some(dt_bias));
+            assert_eq!(la.inputs()[7], Some(a_log));
         }
     }
 
@@ -8033,7 +8022,7 @@ mod tests {
             .run(&mut graph, &PassContext::new())
             .unwrap();
         let la = graph
-            .nodes
+            .nodes()
             .values()
             .find(|n| n.op_type == "LinearAttention")
             .unwrap();
@@ -8062,11 +8051,11 @@ mod tests {
             .unwrap();
 
         assert!(
-            graph.nodes.values().any(|n| n.op_type == "Sigmoid"),
+            graph.nodes().values().any(|n| n.op_type == "Sigmoid"),
             "the escaping beta Sigmoid is preserved"
         );
         let la = graph
-            .nodes
+            .nodes()
             .values()
             .find(|n| n.op_type == "LinearAttention")
             .unwrap();
@@ -8077,7 +8066,7 @@ mod tests {
                 .and_then(Attribute::as_int),
             Some(1)
         );
-        assert_eq!(la.inputs.len(), 8);
+        assert_eq!(la.inputs().len(), 8);
     }
 
     #[test]
@@ -8091,18 +8080,18 @@ mod tests {
         result.unwrap();
         for op in ["Sigmoid", "Softplus", "Add", "Mul", "Cast"] {
             assert!(
-                graph.nodes.values().any(|n| n.op_type == op),
+                graph.nodes().values().any(|n| n.op_type == op),
                 "opt-out preserves the standalone {op}"
             );
         }
         let la = graph
-            .nodes
+            .nodes()
             .values()
             .find(|n| n.op_type == "LinearAttention")
             .unwrap();
         assert!(la.attr(FUSE_BETA_SIGMOID_ATTR).is_none());
         assert!(la.attr(FUSE_DECAY_SOFTPLUS_ATTR).is_none());
-        assert_eq!(la.inputs.len(), 6);
+        assert_eq!(la.inputs().len(), 6);
     }
     #[test]
     fn folds_bias_for_asymmetrically_quantized_weights() {
@@ -8118,7 +8107,7 @@ mod tests {
             .unwrap();
 
         assert_eq!(graph.num_nodes(), 1, "the Add must be folded away");
-        let fused = graph.nodes.values().next().expect("fused node");
+        let fused = graph.nodes().values().next().expect("fused node");
         assert_eq!(
             fused
                 .attr(MATMUL_NBITS_FOLDED_BIAS_ATTR)
@@ -8126,11 +8115,11 @@ mod tests {
             Some(1)
         );
         assert_eq!(
-            fused.inputs[3],
+            fused.inputs()[3],
             Some(zp),
             "zero-points must survive the fold"
         );
-        assert!(fused.inputs[5].is_some(), "bias must be wired at index 5");
+        assert!(fused.inputs()[5].is_some(), "bias must be wired at index 5");
         assert!(graph.validate().is_ok());
     }
 

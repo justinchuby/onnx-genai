@@ -283,7 +283,7 @@ fn string_attr<'a>(node: &'a Node, name: &str) -> std::result::Result<Option<&'a
 }
 
 fn validate_arity(node: &Node) -> std::result::Result<(), String> {
-    if matches!(node.inputs.as_slice(), [Some(_), Some(_)]) && node.outputs.len() == 1 {
+    if matches!(node.inputs(), [Some(_), Some(_)]) && node.outputs().len() == 1 {
         Ok(())
     } else {
         Err("expected two present inputs (X and grid) and exactly one output".into())

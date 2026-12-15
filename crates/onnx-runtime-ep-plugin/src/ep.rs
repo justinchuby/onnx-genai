@@ -279,7 +279,7 @@ pub(crate) fn excludes_schema_revision(
     exclusions: OperatorExclusions,
     node: &onnx_runtime_ir::Node,
 ) -> bool {
-    first_excluded_revision(exclusions, &node.domain, &node.op_type).is_some_and(|since| {
+    first_excluded_revision(exclusions, node.domain(), &node.op_type).is_some_and(|since| {
         // ORT's Node_GetSinceVersion is authoritative, not the graph import.
         node.version
             .is_none_or(|version| version <= 0 || version >= i64::from(since))
@@ -666,7 +666,7 @@ fn ep_get_capability_inner(
                 exclusions,
                 |node, graph_kernel| {
                     let ir_node = view.node(node);
-                    if rewritten_nodes.contains(&ir_node.id) {
+                    if rewritten_nodes.contains(&ir_node.id()) {
                         return false;
                     }
                     if exceeded_ort_schema_max(
@@ -684,7 +684,7 @@ fn ep_get_capability_inner(
                         {
                             return false;
                         }
-                        graph_kernel_nodes.insert(ir_node.id);
+                        graph_kernel_nodes.insert(ir_node.id());
                         return true;
                     }
                     if is_gpu_ep && !owns_initializers && !node_inputs_all_routable(&view, node) {
@@ -711,7 +711,7 @@ fn ep_get_capability_inner(
                             ir_graph,
                             Some(reader.initializer_metadata()),
                             &input_shapes,
-                            ir_node.outputs.len(),
+                            ir_node.outputs().len(),
                         );
                         if shape_inference_reads_runtime_values(&strategy, ir_node) {
                             return false;
@@ -748,22 +748,22 @@ fn ep_get_capability_inner(
                 if rewritten_nodes.contains(&nid) || graph_kernel_nodes.contains(&nid) {
                     return true;
                 }
-                let node = ir_graph.nodes.get(nid);
+                let node = ir_graph.nodes().get(nid);
                 if node.is_none() {
                     return false;
                 }
                 let node = node.unwrap();
                 let input_shapes: Vec<Vec<Option<usize>>> = node
-                    .inputs
+                    .inputs()
                     .iter()
                     .map(|input| {
                         input
-                            .and_then(|vid| ir_graph.values.get(vid))
+                            .and_then(|vid| ir_graph.values().get(vid))
                             .map(|v| v.shape().iter().map(|d| d.as_static()).collect())
                             .unwrap_or_default()
                     })
                     .collect();
-                let num_outputs = node.outputs.len();
+                let num_outputs = node.outputs().len();
                 let si = crate::compute::ShapeInference::for_graph_node(
                     node,
                     ir_graph,
@@ -798,13 +798,13 @@ fn ep_get_capability_inner(
                 if rewritten_nodes.contains(&nid) {
                     return true;
                 }
-                let Some(node) = ir_graph.nodes.get(nid) else {
+                let Some(node) = ir_graph.nodes().get(nid) else {
                     return false;
                 };
                 // Fail-closed: every output must have a resolved, producible dtype
                 // UNLESS it is an intentionally absent optional output slot.
                 for vid in node.output_values() {
-                    let Some(value) = ir_graph.values.get(vid) else {
+                    let Some(value) = ir_graph.values().get(vid) else {
                         return false;
                     };
                     if value.dtype() == DataType::Undefined {
@@ -839,7 +839,7 @@ fn ep_get_capability_inner(
     };
     if owns_initializers
         && !exported.staged_device_partitions
-        && (claims.len() != 1 || claims[0].node_ids.len() != ir_graph.nodes.len())
+        && (claims.len() != 1 || claims[0].node_ids.len() != ir_graph.nodes().len())
     {
         return ok_status();
     }
@@ -958,7 +958,7 @@ fn ort_schema_max_version(op_type: &str, domain: &str) -> Option<u64> {
 }
 
 pub(super) fn exceeded_ort_schema_max(node: &onnx_runtime_ir::Node, opset: u64) -> Option<u64> {
-    ort_schema_max_version(&node.op_type, &node.domain).filter(|&max| opset > max)
+    ort_schema_max_version(&node.op_type, node.domain()).filter(|&max| opset > max)
 }
 
 fn ort_descriptor_end_version(entry: &KernelRegistryEntry) -> i32 {
@@ -972,7 +972,7 @@ fn ort_descriptor_end_version(entry: &KernelRegistryEntry) -> i32 {
 }
 
 fn is_standard_bitshift(node: &onnx_runtime_ir::Node) -> bool {
-    node.op_type == "BitShift" && onnx_runtime_ir::normalize_domain(&node.domain).is_empty()
+    node.op_type == "BitShift" && onnx_runtime_ir::normalize_domain(node.domain()).is_empty()
 }
 
 pub(crate) fn query_plugin_capabilities(
@@ -1021,7 +1021,7 @@ pub(crate) fn node_passes_dtype_filter(
     let domain = if is_standard_bitshift(node) {
         ""
     } else {
-        node.domain.as_str()
+        node.domain()
     };
     let matching = entries
         .iter()
@@ -1041,17 +1041,17 @@ pub(crate) fn node_passes_dtype_filter(
     if node.is_default_domain() && node.op_type == "BitCast" {
         use onnx_runtime_ir::opset26::{bit_cast_target, validate_bit_cast};
         let input = node
-            .inputs
+            .inputs()
             .first()
             .copied()
             .flatten()
-            .and_then(|id| ir_graph.values.get(id));
+            .and_then(|id| ir_graph.values().get(id));
         let output = node
-            .outputs
+            .outputs()
             .first()
             .copied()
             .flatten()
-            .and_then(|id| ir_graph.values.get(id));
+            .and_then(|id| ir_graph.values().get(id));
         if !matches!(
             (input, output, bit_cast_target(node)),
             (Some(x), Some(y), Ok(to)) if y.dtype() == to && validate_bit_cast(x.dtype(), to).is_ok()
@@ -1065,18 +1065,18 @@ pub(crate) fn node_passes_dtype_filter(
         let Ok(metadata) = onnx_runtime_ir::dequantize_packed::Metadata::from_node(node) else {
             return false;
         };
-        let output = node.outputs.first().copied().flatten();
+        let output = node.outputs().first().copied().flatten();
         if output
-            .and_then(|id| ir_graph.values.get(id))
+            .and_then(|id| ir_graph.values().get(id))
             .map(|value| value.dtype())
             != Some(metadata.dtype())
         {
             return false;
         }
     }
-    for (slot, input) in node.inputs.iter().enumerate() {
+    for (slot, input) in node.inputs().iter().enumerate() {
         let Some(vid) = input else { continue };
-        let Some(value) = ir_graph.values.get(*vid) else {
+        let Some(value) = ir_graph.values().get(*vid) else {
             continue;
         };
         if value.dtype() == DataType::Undefined {
@@ -1094,9 +1094,9 @@ pub(crate) fn node_passes_dtype_filter(
             return false;
         }
     }
-    for (slot, &vid) in node.outputs.iter().enumerate() {
+    for (slot, &vid) in node.outputs().iter().enumerate() {
         let Some(vid) = vid else { continue };
-        let Some(value) = ir_graph.values.get(vid) else {
+        let Some(value) = ir_graph.values().get(vid) else {
             continue;
         };
         if value.dtype() == DataType::Undefined {
@@ -1123,11 +1123,11 @@ pub(super) fn shape_inference_reads_runtime_values(
     match strategy {
         ShapeInference::NativeRegistry { shape_operands, .. } => !shape_operands.is_empty(),
         ShapeInference::SharedNative { node, .. } if node.op_type == "DFT" => {
-            node.inputs.get(1).is_some_and(Option::is_some)
-                || node.inputs.get(2).is_some_and(Option::is_some)
+            node.inputs().get(1).is_some_and(Option::is_some)
+                || node.inputs().get(2).is_some_and(Option::is_some)
         }
         ShapeInference::ReductionFromInput { .. } | ShapeInference::SqueezeFromInput => {
-            node.inputs.get(1).is_some_and(Option::is_some)
+            node.inputs().get(1).is_some_and(Option::is_some)
         }
         ShapeInference::SharedNative { .. }
         | ShapeInference::ReshapeData { .. }
@@ -1138,8 +1138,8 @@ pub(super) fn shape_inference_reads_runtime_values(
         | ShapeInference::Window
         | ShapeInference::Compress { .. } => true,
         ShapeInference::Dft { .. } => {
-            node.inputs.get(1).is_some_and(Option::is_some)
-                || node.inputs.get(2).is_some_and(Option::is_some)
+            node.inputs().get(1).is_some_and(Option::is_some)
+                || node.inputs().get(2).is_some_and(Option::is_some)
         }
         _ => false,
     }
@@ -1153,7 +1153,7 @@ fn compiled_output_dtypes(
     requires_scratch: bool,
     absent_dtype: impl Fn(usize) -> Option<DataType>,
 ) -> Result<Vec<DataType>, String> {
-    node.outputs.iter().enumerate().map(|(slot, value)| {
+    node.outputs().iter().enumerate().map(|(slot, value)| {
         if let Some(value) = value {
             return Ok(graph.value(*value).dtype());
         }
@@ -1163,7 +1163,7 @@ fn compiled_output_dtypes(
         }
         Err(format!(
             "node #{} ('{}::{}') absent output slot {slot} has no resolved element type; expose this slot's ORT type information or add a schema inference rule before compiling scratch storage",
-            node.id.0, node.domain, node.op_type,
+            node.id().0, node.domain(), node.op_type,
         ))
     }).collect()
 }
@@ -1290,7 +1290,7 @@ fn ep_compile_inner(
         };
         let owns_initializers = !owned_initializers.is_empty();
         // Keep ORT schema admission identical to the ordinary compilation path.
-        let partition_allowed = source.nodes.values().all(|node| {
+        let partition_allowed = source.nodes().values().all(|node| {
             !excludes_schema_revision(exported.operator_exclusions, node)
                 && exceeded_ort_schema_max(node, source.effective_opset(node).unwrap_or(0))
                     .is_none()
@@ -1424,7 +1424,7 @@ fn ep_compile_inner(
             cleanup_partial_infos(out_infos, i);
             return fail_status(&format!(
                 "Compile: the ORT plugin cannot run {}::{} node '{}' at schema revision {:?}; use standalone nxrt or a plugin supporting that revision",
-                onnx_runtime_ir::normalize_domain(&node.domain),
+                onnx_runtime_ir::normalize_domain(node.domain()),
                 node.op_type,
                 node.name,
                 node.version,
@@ -1461,11 +1461,11 @@ fn ep_compile_inner(
             }
             let graph_kernel = graph_claims
                 .as_ref()
-                .is_some_and(|claims| claims.contains(node.id));
+                .is_some_and(|claims| claims.contains(node.id()));
             let kernel_inputs = if graph_kernel {
-                node.inputs_with_captures(captures.get(&node.id).into_iter().flatten().copied())
+                node.inputs_with_captures(captures.get(&node.id()).into_iter().flatten().copied())
             } else {
-                node.inputs.clone()
+                node.inputs().to_vec()
             };
 
             // Preserve rank: map each dim to Option<usize> so symbolic dims
@@ -1510,14 +1510,14 @@ fn ep_compile_inner(
                 cleanup_partial_infos(out_infos, i);
                 return fail_status(&format!(
                     "Compile: subgraph {i}, node #{}: {}-{opset} is available only in standalone nxrt; use standalone nxrt or a model using a schema through opset {max}",
-                    node.id.0, node.op_type
+                    node.id().0, node.op_type
                 ));
             }
 
             let compiled = exported.ep.with(|ep| {
                 if graph_kernel {
                     if ep.executor_kernel_scope(node) == onnx_runtime_ep_api::executor_artifacts::ExecutorKernelScope::Required {
-                        return Err(onnx_runtime_ep_api::EpError::KernelFailed(format!("graph node #{} requires a native executor namespace; it cannot compile in an unscoped ORT callback", node.id.0)));
+                        return Err(onnx_runtime_ep_api::EpError::KernelFailed(format!("graph node #{} requires a native executor namespace; it cannot compile in an unscoped ORT callback", node.id().0)));
                     }
                     ep.get_graph_kernel(onnx_runtime_ep_api::GraphKernelRequest { initializer_resolver: None, execution_resources: None,
                         scope: onnx_runtime_ep_api::GraphKernelScope::Unscoped,
@@ -1565,7 +1565,7 @@ fn ep_compile_inner(
                     let node_output_vals = view.node_outputs(node_idx);
                     let require_known_absent_output_dtype = !kernel.has_kernel_sized_outputs();
                     let needs_inferred_output_dtype = require_known_absent_output_dtype
-                        && node.outputs.iter().enumerate().any(|(slot, output)| {
+                        && node.outputs().iter().enumerate().any(|(slot, output)| {
                             output.is_none()
                                 && reader
                                     .absent_output_dtype(node, slot)
@@ -1617,7 +1617,7 @@ fn ep_compile_inner(
                             crate::compute::ShapeInference::KernelSizedOutputs
                         } else {
                             let static_shapes = node
-                                .outputs
+                                .outputs()
                                 .iter()
                                 .map(|slot| {
                                     slot.map_or(Some(Vec::new()), |value| {
@@ -1631,7 +1631,7 @@ fn ep_compile_inner(
                                 crate::compute::ShapeInference::StaticOutputs(static_shapes)
                             } else if kernel.supports_metadata_output_shapes() {
                                 let declared_outputs = node
-                                    .outputs
+                                    .outputs()
                                     .iter()
                                     .map(|slot| {
                                         slot.and_then(|value| {
@@ -1644,7 +1644,7 @@ fn ep_compile_inner(
                                 cleanup_partial_infos(out_infos, i);
                                 return fail_status(&format!(
                                     "Compile: graph node #{} ('{}') has unresolved output shapes; its kernel must implement kernel-sized outputs or metadata-only output shape resolution",
-                                    node.id.0, node.op_type
+                                    node.id().0, node.op_type
                                 ));
                             }
                         }
@@ -1922,7 +1922,7 @@ pub(super) fn build_subgraph_routing(
         // Build input sources.
         let node = view.node(node_idx);
         let node_inputs =
-            node.inputs_with_captures(captures.get(&node.id).into_iter().flatten().copied());
+            node.inputs_with_captures(captures.get(&node.id()).into_iter().flatten().copied());
         let mut sources = Vec::with_capacity(node_inputs.len());
         for input_slot in node_inputs {
             match input_slot {
@@ -2513,7 +2513,7 @@ mod tests {
         let strategy =
             crate::compute::ShapeInference::for_node(&dft, &[vec![Some(1), Some(8), Some(1)]], 1);
         assert!(!shape_inference_reads_runtime_values(&strategy, &dft));
-        dft.inputs.push(Some(ValueId(1)));
+        dft.push_input(Some(ValueId(1)));
         let strategy = crate::compute::ShapeInference::for_node(
             &dft,
             &[vec![Some(1), Some(8), Some(1)], vec![]],
@@ -2538,7 +2538,7 @@ mod tests {
             crate::compute::ShapeInference::SqueezeFromInput
         ));
         assert!(shape_inference_reads_runtime_values(&strategy, &squeeze));
-        squeeze.inputs[1] = None;
+        squeeze.set_input(1, None);
         let strategy = crate::compute::ShapeInference::for_node(
             &squeeze,
             &[vec![Some(1), Some(1), Some(3)], vec![]],
@@ -2567,7 +2567,7 @@ mod tests {
             crate::compute::ShapeInference::ReductionFromInput { .. }
         ));
         assert!(shape_inference_reads_runtime_values(&strategy, &reduction));
-        reduction.inputs[1] = None;
+        reduction.set_input(1, None);
         let strategy = crate::compute::ShapeInference::for_node(
             &reduction,
             &[vec![Some(2), Some(3), Some(4)], vec![]],
@@ -2704,7 +2704,7 @@ mod tests {
     #[test]
     fn ort_one_hot_stops_before_standalone_schema() {
         let mut graph = onnx_runtime_ir::Graph::new();
-        graph.opset_imports.insert(String::new(), 28);
+        graph.set_opset_import(String::new(), 28);
         let mut node =
             onnx_runtime_ir::Node::new(onnx_runtime_ir::NodeId(0), "OneHot", vec![], vec![]);
         let entry = |domain, since_version, end_version| KernelRegistryEntry {
@@ -2739,7 +2739,7 @@ mod tests {
                 "ORT must gate on the resolved node schema, not the model opset"
             );
         }
-        node.domain = "com.example".into();
+        node.set_domain("com.example");
         assert!(exceeded_ort_schema_max(&node, 28).is_none());
     }
 
@@ -2772,8 +2772,8 @@ mod tests {
             &[],
             &[DataType::Float32, DataType::Int64, DataType::Bool],
         );
-        graph.node_mut(id).outputs[1] = None;
-        graph.node_mut(id).outputs[2] = None;
+        graph.replace_output(id, 1, None);
+        graph.replace_output(id, 2, None);
         let node = graph.node(id);
         let dtypes = compiled_output_dtypes(node, &graph, true, |slot| match slot {
             1 => Some(DataType::Int64),
@@ -2807,7 +2807,7 @@ mod tests {
             &[DataType::Float32],
             &[DataType::Float32, DataType::Bool],
         );
-        graph.node_mut(id).outputs[1] = None;
+        graph.replace_output(id, 1, None);
         let node = graph.node(id);
         let inferred = [Some(DataType::Float32), Some(DataType::Bool)];
         assert_eq!(
@@ -2866,7 +2866,7 @@ mod tests {
             .map(|&dt| g.create_named_value(format!("out_{dt:?}"), dt, Shape::default()))
             .collect();
         let mut node = Node::new(NodeId(0), op_type, inputs, outputs);
-        node.domain = domain.to_string();
+        node.set_domain(domain);
         let nid = g.insert_node(node);
         (g, nid)
     }
@@ -2995,10 +2995,7 @@ mod tests {
             ("", Some(0), false),
         ] {
             let mut graph = Graph::new();
-            graph.opset_imports.insert(
-                domain.into(),
-                if domain == "com.microsoft" { 1 } else { 29 },
-            );
+            graph.set_opset_import(domain, if domain == "com.microsoft" { 1 } else { 29 });
             let x = graph.create_named_value("x", DataType::Float32, static_shape([1, 2, 4]));
             let w = graph.create_named_value("w", DataType::Float32, static_shape([2, 1, 3]));
             let y = graph.create_named_value("y", DataType::Float32, static_shape([1, 2, 4]));
@@ -3014,7 +3011,7 @@ mod tests {
                 vec![Some(x), Some(w)],
                 vec![y, state],
             );
-            node.domain = domain.into();
+            node.set_domain(domain);
             node.version = revision;
             let id = graph.insert_node(node);
             let cache = GraphViewCache::build(&graph).unwrap();
@@ -3055,7 +3052,7 @@ mod tests {
             ("ai.onnx", 29, false),
         ] {
             let mut node = Node::new(NodeId(0), "CausalConvWithState", vec![], vec![]);
-            node.domain = domain.into();
+            node.set_domain(domain);
             node.version = Some(revision);
             let strategy = ShapeInference::for_node(
                 &node,
@@ -3309,9 +3306,9 @@ mod tests {
         ] {
             let (mut graph, selected) =
                 graph_with_node(op_type, domain, &[DataType::Float32], &[DataType::Float32]);
-            graph.node_mut(selected).version = version;
-            let selected_input = graph.node(selected).inputs[0].unwrap();
-            let selected_output = graph.node(selected).outputs[0];
+            graph.node_mut(selected).set_version(version);
+            let selected_input = graph.node(selected).inputs()[0].unwrap();
+            let selected_output = graph.node(selected).outputs()[0];
             graph.add_input(selected_input);
             let output = graph.create_named_value("neighbor", DataType::Float32, Shape::default());
             let neighbor = graph.insert_node(Node::new(
@@ -3338,7 +3335,7 @@ mod tests {
                     &[],
                     SHIPPED_ORT_EXCLUSIONS,
                     |node, via_graph| {
-                        if view.node(node).id == selected {
+                        if view.node(node).id() == selected {
                             assert_eq!(via_graph, graph_kernel);
                             saw_selected = true;
                         }
@@ -3375,7 +3372,7 @@ mod tests {
             &[DataType::Float32, DataType::Float32],
             &[DataType::Float32],
         );
-        let node = g.nodes.get(nid).unwrap();
+        let node = g.nodes().get(nid).unwrap();
         assert!(super::node_passes_dtype_filter(node, &g, &entries,));
     }
 
@@ -3439,7 +3436,7 @@ mod tests {
             &[DataType::Int64, DataType::Int64],
             &[DataType::Int64],
         );
-        let node = g.nodes.get(nid).unwrap();
+        let node = g.nodes().get(nid).unwrap();
         assert!(!super::node_passes_dtype_filter(node, &g, &entries,));
     }
 
@@ -3472,7 +3469,7 @@ mod tests {
                 &[DataType::BFloat16, DataType::BFloat16],
                 &[DataType::BFloat16],
             );
-            graph.node_mut(id).version = Some(version);
+            graph.node_mut(id).set_version(Some(version));
             assert_eq!(
                 super::node_passes_dtype_filter(graph.node(id), &graph, &entries),
                 accepted,
@@ -3559,7 +3556,7 @@ mod tests {
             &[DataType::Float32],
         );
         assert!(super::node_passes_dtype_filter(
-            good.nodes.get(good_id).unwrap(),
+            good.nodes().get(good_id).unwrap(),
             &good,
             &entries,
         ));
@@ -3577,7 +3574,7 @@ mod tests {
             &[DataType::Float32],
         );
         assert!(
-            !super::node_passes_dtype_filter(bad.nodes.get(bad_id).unwrap(), &bad, &entries,),
+            !super::node_passes_dtype_filter(bad.nodes().get(bad_id).unwrap(), &bad, &entries,),
             "a float16 zero_points node must not be claimed: the kernel rejects it"
         );
 
@@ -3595,7 +3592,7 @@ mod tests {
         );
         assert!(
             !super::node_passes_dtype_filter(
-                swapped.nodes.get(swapped_id).unwrap(),
+                swapped.nodes().get(swapped_id).unwrap(),
                 &swapped,
                 &entries,
             ),
@@ -3623,12 +3620,12 @@ mod tests {
             (DataType::Float32, DataType::Float64, false),
         ] {
             let (mut graph, id) = graph_with_node("DequantizePacked", "", &[input], &[output]);
-            let node = graph.nodes.get_mut(id).unwrap();
-            node.attributes
+            let mut node = graph.try_node_mut(id).unwrap();
+            node.attributes_mut()
                 .insert("format".into(), Attribute::String(b"gguf:q4_0".to_vec()));
-            node.attributes
+            node.attributes_mut()
                 .insert("shape".into(), Attribute::Ints(vec![32]));
-            node.attributes
+            node.attributes_mut()
                 .insert("output_dtype".into(), Attribute::Int(11));
             assert_eq!(
                 super::node_passes_dtype_filter(graph.node(id), &graph, &entries),
@@ -3673,7 +3670,7 @@ mod tests {
             &[DataType::Int64],
         );
         assert!(super::node_passes_dtype_filter(
-            good.nodes.get(good_id).unwrap(),
+            good.nodes().get(good_id).unwrap(),
             &good,
             &entries,
         ));
@@ -3690,7 +3687,7 @@ mod tests {
             &[DataType::Float32],
         );
         assert!(
-            !super::node_passes_dtype_filter(bad.nodes.get(bad_id).unwrap(), &bad, &entries,),
+            !super::node_passes_dtype_filter(bad.nodes().get(bad_id).unwrap(), &bad, &entries,),
             "a Float32 selected_indices output must be declined before Compile/Compute"
         );
     }
@@ -3708,7 +3705,7 @@ mod tests {
             output_dtype_constraints: &[],
         }];
         let (g, nid) = graph_with_node("Add", "", &[DataType::Undefined], &[DataType::Float32]);
-        let node = g.nodes.get(nid).unwrap();
+        let node = g.nodes().get(nid).unwrap();
         assert!(!super::node_passes_dtype_filter(node, &g, &entries,));
     }
 
@@ -3725,7 +3722,7 @@ mod tests {
             output_dtype_constraints: &[],
         }];
         let (g, nid) = graph_with_node("UnknownOp", "", &[DataType::Float32], &[DataType::Float32]);
-        let node = g.nodes.get(nid).unwrap();
+        let node = g.nodes().get(nid).unwrap();
         assert!(!super::node_passes_dtype_filter(node, &g, &entries,));
     }
 
@@ -3733,7 +3730,7 @@ mod tests {
     #[test]
     fn dtype_filter_bypassed_when_no_entries() {
         let (g, nid) = graph_with_node("Add", "", &[DataType::Int64], &[DataType::Int64]);
-        let node = g.nodes.get(nid).unwrap();
+        let node = g.nodes().get(nid).unwrap();
         assert!(super::node_passes_dtype_filter(node, &g, &[],));
     }
 
@@ -3752,7 +3749,7 @@ mod tests {
 
         let node = Node::new(NodeId(0), "Add", vec![Some(input)], vec![forgery]);
         let _nid = g.insert_node(node);
-        let node = g.nodes.iter().next().unwrap().1;
+        let node = g.nodes().iter().next().unwrap().1;
 
         let entries = vec![KernelRegistryEntry {
             op_type: "Add",
@@ -3891,7 +3888,7 @@ mod tests {
         assert_eq!(
             super::constant_input_flags(
                 view.graph(),
-                &view.node(node).inputs,
+                view.node(node).inputs(),
                 &constant_initializers
             ),
             vec![false, true, true, false],
@@ -3925,7 +3922,7 @@ mod tests {
         assert_eq!(
             super::constant_input_flags(
                 view.graph(),
-                &view.node(node).inputs,
+                view.node(node).inputs(),
                 &std::collections::HashSet::new()
             ),
             vec![false, false],

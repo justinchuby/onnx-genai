@@ -53,7 +53,7 @@ fn ensure_provider_supports_initializer_defaults(
 /// decide whether a decode-inline plan is warranted.
 fn default_domain_scan_count(graph: &Graph) -> usize {
     graph
-        .nodes
+        .nodes()
         .iter()
         .filter(|(_, node)| node.is_default_domain() && node.op_type == "Scan")
         .count()
@@ -100,7 +100,7 @@ pub(super) fn run_ep_scoped_passes(
     // a failure neither aborts the build nor leaves the graph partially updated;
     // the executor's own resolution still validates shapes at run time.
     let registry = InferenceRegistry::native_runtime_registry();
-    let opset_imports = graph.opset_imports.clone();
+    let opset_imports = graph.opset_imports().clone();
     let mut refreshed = graph.clone();
     if registry
         .infer_graph(&mut refreshed, &opset_imports, MergePolicy::Permissive)
@@ -181,13 +181,13 @@ pub(super) fn rewrite_kv_capacity_appends(graph: &mut Graph, ep: &dyn ExecutionP
         // A KV-growth append is always binary: `Concat(past, current)`. A
         // node that structurally matched but is not exactly this shape is not
         // one this rewrite understands; leave it as an ordinary Concat.
-        if node.inputs.len() != 2 {
+        if node.inputs().len() != 2 {
             continue;
         }
-        let (Some(past), Some(current)) = (node.inputs[0], node.inputs[1]) else {
+        let (Some(past), Some(current)) = (node.inputs()[0], node.inputs()[1]) else {
             continue;
         };
-        let Some(present) = node.outputs[0] else {
+        let Some(present) = node.outputs()[0] else {
             continue;
         };
 
@@ -229,7 +229,7 @@ pub(super) fn rewrite_kv_capacity_appends(graph: &mut Graph, ep: &dyn ExecutionP
             vec![Some(past), Some(current), Some(position_ids)],
             vec![present],
         );
-        candidate.domain = KV_CAPACITY_APPEND_DOMAIN.to_string();
+        candidate.set_domain(KV_CAPACITY_APPEND_DOMAIN);
 
         let shapes = [past, current, position_ids].map(|value| graph.value(value).shape().to_vec());
         let dtypes = [past, current, position_ids].map(|value| graph.value(value).dtype());
@@ -251,9 +251,7 @@ pub(super) fn rewrite_kv_capacity_appends(graph: &mut Graph, ep: &dyn ExecutionP
 
         graph.replace_node(node_id, candidate);
         graph
-            .opset_imports
-            .entry(KV_CAPACITY_APPEND_DOMAIN.to_string())
-            .or_insert(KV_CAPACITY_APPEND_OPSET);
+            .ensure_opset_import(KV_CAPACITY_APPEND_DOMAIN, KV_CAPACITY_APPEND_OPSET);
         rewritten = true;
     }
 
@@ -268,10 +266,10 @@ pub(super) fn rewrite_kv_capacity_appends(graph: &mut Graph, ep: &dyn ExecutionP
 }
 
 pub(super) fn validate_if_branch_outputs(graph: &Graph, node: &Node) -> Result<()> {
-    let Some(then_branch) = graph.subgraphs.get(&(node.id, "then_branch".into())) else {
+    let Some(then_branch) = graph.subgraphs().get(&(node.id(), "then_branch".into())) else {
         return Ok(());
     };
-    let Some(else_branch) = graph.subgraphs.get(&(node.id, "else_branch".into())) else {
+    let Some(else_branch) = graph.subgraphs().get(&(node.id(), "else_branch".into())) else {
         return Ok(());
     };
 
@@ -286,12 +284,12 @@ pub(super) fn validate_if_branch_outputs(graph: &Graph, node: &Node) -> Result<(
             ),
         });
     }
-    if then_branch.outputs().len() != node.outputs.len() {
+    if then_branch.outputs().len() != node.outputs().len() {
         return Err(SessionError::ControlFlow {
             op: "If".to_string(),
             reason: format!(
                 "node declares {} output(s), but each branch declares {}",
-                node.outputs.len(),
+                node.outputs().len(),
                 then_branch.outputs().len()
             ),
         });
@@ -326,8 +324,8 @@ pub(super) fn validate_control_flow_signatures(graph: &Graph) -> Result<()> {
     // they cannot also have initializer defaults; lexical captures are
     // separate values and remain supported. Custom graph attributes retain
     // their operator-defined signatures.
-    for ((owner, attribute), body) in &graph.subgraphs {
-        let node = graph.nodes.get(*owner).ok_or_else(|| SessionError::Internal(format!("subgraph '{attribute}' refers to missing node #{}; rebuild the graph's control-flow ownership before creating a session", owner.0)))?;
+    for ((owner, attribute), body) in graph.subgraphs() {
+        let node = graph.nodes().get(*owner).ok_or_else(|| SessionError::Internal(format!("subgraph '{attribute}' refers to missing node #{}; rebuild the graph's control-flow ownership before creating a session", owner.0)))?;
         if node.is_default_domain()
             && matches!(node.op_type.as_str(), "If" | "Loop" | "Scan")
             && let Some(input) = body.overridable_initializer_inputs().next()
@@ -341,17 +339,17 @@ pub(super) fn validate_control_flow_signatures(graph: &Graph) -> Result<()> {
                 op: node.op_type.clone(),
                 reason: format!(
                     "node #{} subgraph '{attribute}' formal input '{name}' is also an initializer default; ONNX IR >= 4 forbids initializer defaults on these control-flow formals; remove this initializer and pass its value as a node input instead",
-                    node.id.0
+                    node.id().0
                 ),
             });
         }
     }
-    for (_, node) in graph.nodes.iter() {
-        if node.op_type == "If" && matches!(node.domain.as_str(), "" | "ai.onnx") {
+    for (_, node) in graph.nodes().iter() {
+        if node.op_type == "If" && matches!(node.domain(), "" | "ai.onnx") {
             validate_if_branch_outputs(graph, node)?;
         }
     }
-    for subgraph in graph.subgraphs.values() {
+    for subgraph in graph.subgraphs().values() {
         validate_control_flow_signatures(subgraph)?;
     }
     Ok(())
@@ -372,7 +370,7 @@ pub(super) fn hetero_placement_env_enabled() -> bool {
 fn needs_cuda_host_strings(graph: &Graph, ep: &dyn ExecutionProvider) -> bool {
     ep.device_type() == DeviceType::Cuda
         && (graph
-            .nodes
+            .nodes()
             .iter()
             .any(|(_, node)| super::host_strings::uses_managed_strings(graph, node))
             || super::host_strings::producerless_string_outputs(graph)
@@ -422,7 +420,7 @@ fn check_operator_coverage(
     defer_model_functions: bool,
 ) -> Result<()> {
     let graph_claims = onnx_runtime_ep_api::GraphKernelClaims::query(ep, graph)?;
-    for (node_id, node) in graph.nodes.iter() {
+    for (node_id, node) in graph.nodes().iter() {
         if ordered_probe
             && !ep.device_id().is_host_accessible()
             && super::host_strings::uses_managed_strings(graph, node)
@@ -437,15 +435,15 @@ fn check_operator_coverage(
             });
         }
         if graph_claims.contains(node_id)
-            || onnx_runtime_loader::is_ep_context_op(&node.op_type, &node.domain)
-            || is_control_flow_op(&node.op_type, &node.domain)
-            || is_container_op(&node.op_type, &node.domain)
+            || onnx_runtime_loader::is_ep_context_op(&node.op_type, node.domain())
+            || is_control_flow_op(&node.op_type, node.domain())
+            || is_container_op(&node.op_type, node.domain())
         {
             continue;
         }
 
         let shapes = node
-            .inputs
+            .inputs()
             .iter()
             .map(|input| {
                 input
@@ -459,7 +457,7 @@ fn check_operator_coverage(
             continue;
         }
         let input_dtypes = node
-            .inputs
+            .inputs()
             .iter()
             .map(|input| {
                 input
@@ -526,7 +524,7 @@ fn check_operator_coverage(
         }
         // A graph-backed claim owns its entire region; its child graphs do
         // not dispatch through this provider's per-op kernels.
-        for ((node_id, attribute), subgraph) in &graph.subgraphs {
+        for ((node_id, attribute), subgraph) in graph.subgraphs() {
             if !graph_claims.contains(*node_id) {
                 check_operator_coverage(
                     subgraph,
@@ -581,13 +579,13 @@ pub(super) fn cuda_fallback_report(
 
 pub(super) fn collect_executable_ops(graph: &Graph, ops: &mut BTreeSet<String>) -> usize {
     let mut count = 0;
-    for (_, node) in graph.nodes.iter() {
-        if !onnx_runtime_loader::is_ep_context_op(&node.op_type, &node.domain) {
+    for (_, node) in graph.nodes().iter() {
+        if !onnx_runtime_loader::is_ep_context_op(&node.op_type, node.domain()) {
             count += 1;
             ops.insert(format!("{}::{}", canonical_domain(node), node.op_type));
         }
     }
-    for subgraph in graph.subgraphs.values() {
+    for subgraph in graph.subgraphs().values() {
         count += collect_executable_ops(subgraph, ops);
     }
     count
@@ -635,7 +633,7 @@ pub(super) fn collect_cuda_coverage_issues(
     require_cuda: bool,
 ) -> Result<()> {
     let graph_claims = onnx_runtime_ep_api::GraphKernelClaims::query(ep, graph)?;
-    for (node_id, node) in graph.nodes.iter() {
+    for (node_id, node) in graph.nodes().iter() {
         if super::host_strings::uses_managed_strings(graph, node) {
             issues.push(ExecutionProviderDecline {
                 node: format_node_identity(scope, node_id, node),
@@ -646,15 +644,15 @@ pub(super) fn collect_cuda_coverage_issues(
             continue;
         }
         if graph_claims.contains(node_id)
-            || onnx_runtime_loader::is_ep_context_op(&node.op_type, &node.domain)
-            || is_control_flow_op(&node.op_type, &node.domain)
-            || is_container_op(&node.op_type, &node.domain)
+            || onnx_runtime_loader::is_ep_context_op(&node.op_type, node.domain())
+            || is_control_flow_op(&node.op_type, node.domain())
+            || is_container_op(&node.op_type, node.domain())
         {
             continue;
         }
 
         let shapes = node
-            .inputs
+            .inputs()
             .iter()
             .map(|input| {
                 input
@@ -663,7 +661,7 @@ pub(super) fn collect_cuda_coverage_issues(
             })
             .collect::<Vec<_>>();
         let layouts = node
-            .inputs
+            .inputs()
             .iter()
             .map(|input| {
                 input
@@ -672,7 +670,7 @@ pub(super) fn collect_cuda_coverage_issues(
             })
             .collect::<Vec<_>>();
         let input_dtypes = node
-            .inputs
+            .inputs()
             .iter()
             .map(|input| {
                 input
@@ -735,7 +733,7 @@ pub(super) fn collect_cuda_coverage_issues(
         }
     }
 
-    for ((node_id, attribute), subgraph) in &graph.subgraphs {
+    for ((node_id, attribute), subgraph) in graph.subgraphs() {
         if graph_claims.contains(*node_id) {
             continue;
         }
@@ -768,10 +766,10 @@ pub(super) fn collect_cuda_coverage_issues(
 }
 
 pub(super) fn canonical_domain(node: &Node) -> String {
-    if node.domain.is_empty() {
+    if node.domain().is_empty() {
         "ai.onnx".to_string()
     } else {
-        node.domain.clone()
+        node.domain().to_owned()
     }
 }
 
@@ -796,7 +794,7 @@ pub(super) fn resolve_selected_node_contracts(
 ) -> onnx_runtime_ep_api::Result<HashMap<NodeId, SelectedNodeContract>> {
     let claims = onnx_runtime_ep_api::GraphKernelClaims::query(ep, graph)?;
     graph
-        .nodes
+        .nodes()
         .iter()
         .map(|(id, node)| {
             let weight_delivery = ep.weight_delivery(node, effective_opset(graph, node));
@@ -830,14 +828,14 @@ pub(super) fn build_lazy_weight_handles_and_candidates(
         ValueId,
         Vec<onnx_runtime_ir::weight_layout::ExpertTensorLayout>,
     > = HashMap::new();
-    for (_, node) in graph.nodes.iter() {
+    for (_, node) in graph.nodes().iter() {
         for fact in ep.expert_bank_metadata(graph, node)? {
-            if graph.values.get(fact.value).is_none() || !node.inputs.contains(&Some(fact.value)) {
+            if graph.values().get(fact.value).is_none() || !node.inputs().contains(&Some(fact.value)) {
                 return Err(SessionError::Internal(format!(
                     "provider '{}' returned expert-bank metadata for value#{} outside node#{} inputs; return only actual source operand bindings",
                     ep.name(),
                     fact.value.0,
-                    node.id.0,
+                    node.id().0,
                 )));
             }
             if is_immutable_initializer(graph, fact.value) {
@@ -862,7 +860,7 @@ pub(super) fn build_lazy_weight_handles_and_candidates(
         return Ok((handles, candidates));
     }
     for candidate in
-        lazy_weight_candidates(graph, |node| contracts[&node.id].weight_delivery.clone())
+        lazy_weight_candidates(graph, |node| contracts[&node.id()].weight_delivery.clone())
     {
         let value = candidate.value;
         let boundary = candidate.boundary;
@@ -895,7 +893,7 @@ pub(super) fn build_lazy_weight_handles_and_candidates(
         })?;
         handles.insert(value, WeightHandle::Lazy(lazy));
     }
-    let groups = expert_weight_groups(graph, |node| contracts[&node.id].weight_delivery.clone());
+    let groups = expert_weight_groups(graph, |node| contracts[&node.id()].weight_delivery.clone());
     let mut eligible: HashSet<_> = handles.keys().copied().collect();
     // The group can only be admitted when every source has independently
     // validated geometry and actual backing; geometry does not define membership.
@@ -940,7 +938,7 @@ pub(super) fn finalized_expert_banks(
     handles: &HashMap<ValueId, WeightHandle>,
     catalogs: &HashMap<ValueId, onnx_runtime_ir::weight_layout::WeightRegionCatalog>,
 ) -> std::result::Result<Vec<FinalizedExpertBank>, onnx_runtime_ep_api::WeightHandleError> {
-    expert_weight_groups(graph, |node| contracts[&node.id].weight_delivery.clone())
+    expert_weight_groups(graph, |node| contracts[&node.id()].weight_delivery.clone())
         .into_iter()
         .map(|group| {
             let members: Option<Vec<_>> = group
@@ -1562,9 +1560,10 @@ impl Executor {
         limits: &onnx_runtime_loader::OnnxLoadLimits,
     ) -> Result<(Self, Result<()>)> {
         let mut parent = Graph::new();
-        parent.opset_imports = graph.opset_imports.clone();
-        let key = (NodeId(0), "then_branch".into());
-        parent.subgraphs.insert(key.clone(), graph.clone());
+        parent.set_opset_imports(graph.opset_imports().clone());
+        let owner = parent.insert_node(Node::new(NodeId(0), "If", vec![], vec![]));
+        let key = (owner, "then_branch".into());
+        parent.set_subgraph(owner, "then_branch", graph.clone());
         let parent_scope = NodeStateScope::root(&parent, Arc::clone(&ep));
         let child_scope = parent_scope.child(&key)?;
         let exec = Self::build_with_mode_and_state(
@@ -2244,7 +2243,7 @@ impl Executor {
                 )? {
                     exec.cache
                         .constant_states
-                        .entry(node.id)
+                        .entry(node.id())
                         .or_default()
                         .load_time = Some(ConstantState {
                         constant_inputs,
@@ -2319,7 +2318,7 @@ impl Executor {
         // Re-resolve the merged interior shapes (Squeeze/Unsqueeze boundaries and
         // remapped body values) before build, mirroring `ChildExecutor::compile`.
         let registry = InferenceRegistry::native_runtime_registry();
-        let opset_imports = graph.opset_imports.clone();
+        let opset_imports = graph.opset_imports().clone();
         registry.infer_graph(&mut graph, &opset_imports, MergePolicy::Permissive)?;
 
         let policy = crate::SiblingStoragePolicy::resolve(
@@ -2370,7 +2369,7 @@ impl Executor {
         // Re-resolve interior shapes on the cloned (post-placement) graph before
         // build, mirroring `build_decode_inline_sibling`'s permissive re-inference.
         let registry = InferenceRegistry::native_runtime_registry();
-        let opset_imports = graph.opset_imports.clone();
+        let opset_imports = graph.opset_imports().clone();
         registry.infer_graph(&mut graph, &opset_imports, MergePolicy::Permissive)?;
         let policy = crate::SiblingStoragePolicy::resolve(
             storage,
@@ -2757,7 +2756,7 @@ impl Executor {
         let mut sequence_values: HashSet<ValueId> = HashSet::new();
         for &nid in order {
             let node = graph.node(nid);
-            if produces_sequence_output(&node.op_type, &node.domain) {
+            if produces_sequence_output(&node.op_type, node.domain()) {
                 for out in node.output_values() {
                     sequence_values.insert(out);
                 }
@@ -2767,7 +2766,7 @@ impl Executor {
         let mut control_flow_output_values: HashSet<ValueId> = HashSet::new();
         for &nid in order {
             let node = graph.node(nid);
-            if is_control_flow_op(&node.op_type, &node.domain) {
+            if is_control_flow_op(&node.op_type, node.domain()) {
                 for out in node.output_values() {
                     control_flow_output_values.insert(out);
                 }
@@ -2801,7 +2800,7 @@ impl Executor {
             // consume path (§55.3). They must never be resolved as ordinary
             // kernels — the CPU EP has no `EPContext` kernel — so skip them
             // here.
-            if onnx_runtime_loader::is_ep_context_op(&node.op_type, &node.domain) {
+            if onnx_runtime_loader::is_ep_context_op(&node.op_type, node.domain()) {
                 if plan_span.is_some() {
                     skipped_epcontext += 1;
                 }
@@ -2814,7 +2813,7 @@ impl Executor {
             let inputs = if graph_kernel {
                 node.inputs_with_captures(captures_by_node.get(&nid).into_iter().flatten().copied())
             } else {
-                node.inputs.clone()
+                node.inputs().to_vec()
             };
             let outputs: Vec<ValueId> = node.output_values().collect();
             let dtype = |vid: ValueId| -> Result<DataType> {
@@ -2839,7 +2838,7 @@ impl Executor {
             let lazy_weight_delivery: Vec<_> = inputs
                 .iter()
                 .enumerate()
-                .map(|(i, _)| contracts[&node.id].weight_delivery.input(i))
+                .map(|(i, _)| contracts[&node.id()].weight_delivery.input(i))
                 .collect();
             let has_lazy_bindings = inputs.iter().flatten().any(|value| {
                 weight_handles
@@ -2851,7 +2850,7 @@ impl Executor {
                     weight_handles
                         .get(&value)
                         .is_some_and(|handle| handle.is_lazy_for(&capabilities))
-                }) && contracts[&node.id]
+                }) && contracts[&node.id()]
                     .weight_delivery
                     .atomic_bank()
                     .is_some_and(|bank| bank.slots().contains(&slot))
@@ -2953,7 +2952,7 @@ impl Executor {
                     .with("topological_nodes", order.len() as u64)
                     .with("plan_len", plan.len() as u64)
                     .with("skipped_epcontext_nodes", skipped_epcontext)
-                    .with("values", graph.values.len() as u64)
+                    .with("values", graph.values().len() as u64)
                     .with("inputs", graph.inputs().len() as u64)
                     .with("outputs", graph.outputs().len() as u64)
                     .with("has_symbols", has_symbols),
@@ -2989,7 +2988,7 @@ impl Executor {
         }
 
         let mut name_index = HashMap::new();
-        for (vid, value) in graph.values.iter() {
+        for (vid, value) in graph.values().iter() {
             if let Some(name) = &value.name {
                 name_index.insert(name.clone(), vid);
             }
@@ -3635,7 +3634,7 @@ impl Executor {
             // Control-flow ops (If/Loop/Scan) are not leaf kernels — they execute
             // nested subgraphs through the executor's own path, so they have no
             // entry in the EP kernel registry and must not be compiled here.
-            if !self.plan[i].graph_kernel && is_control_flow_op(&node.op_type, &node.domain) {
+            if !self.plan[i].graph_kernel && is_control_flow_op(&node.op_type, node.domain()) {
                 if span.is_some() {
                     skipped_control_flow += 1;
                 }
@@ -3644,7 +3643,7 @@ impl Executor {
             // Sequence ops are executor-handled (they operate on sequence-of-
             // tensor values, not tensor views) — they have no EP kernel and must
             // not be compiled here, exactly like control-flow ops.
-            if is_container_op(&node.op_type, &node.domain) {
+            if is_container_op(&node.op_type, node.domain()) {
                 if span.is_some() {
                     skipped_sequence += 1;
                 }
@@ -4107,8 +4106,8 @@ impl Executor {
         self.plan.iter().find_map(|planned| {
             let node = self.graph.node(planned.node_id);
             (planned.managed_strings
-                || is_container_op(&node.op_type, &node.domain)
-                || (!planned.graph_kernel && is_control_flow_op(&node.op_type, &node.domain)))
+                || is_container_op(&node.op_type, node.domain())
+                || (!planned.graph_kernel && is_control_flow_op(&node.op_type, node.domain())))
             .then_some(node)
         })
     }

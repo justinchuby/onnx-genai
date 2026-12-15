@@ -193,7 +193,7 @@ fn resources(
 }
 fn graph() -> Graph {
     let mut graph = Graph::new();
-    graph.opset_imports.insert(String::new(), 17);
+    graph.set_opset_import(String::new(), 17);
     let y = graph.create_named_value("y", DataType::Float32, static_shape([1]));
     graph.insert_node(Node::new(NodeId(0), "OptionalWorkspace", vec![], vec![y]));
     graph.add_output(y);
@@ -481,7 +481,7 @@ fn native_conv_session_funds_one_matrix_lane_and_reuses_it_without_warm_issuer_c
     };
     let make_graph = || {
         let mut graph = Graph::new();
-        graph.opset_imports.insert(String::new(), 17);
+        graph.set_opset_import(String::new(), 17);
         let a = graph.create_named_value("a", DataType::Float32, static_shape([2, 4, 5, 7]));
         let b = graph.create_named_value("b", DataType::Float32, static_shape([6, 2, 2, 3]));
         let y = graph.create_named_value("y", DataType::Float32, static_shape([2, 6, 4, 6]));
@@ -492,7 +492,7 @@ fn native_conv_session_funds_one_matrix_lane_and_reuses_it_without_warm_issuer_c
         graph
     };
     let graph = make_graph();
-    let node = graph.nodes.values().next().unwrap();
+    let node = graph.nodes().values().next().unwrap();
     let probe = CpuExecutionProvider::new()
         .unwrap()
         .get_kernel(node, &[vec![2, 4, 5, 7], vec![6, 2, 2, 3]], 17)
@@ -593,7 +593,7 @@ fn deform_conv_session_reuses_one_whole_operation_without_warm_issuer_calls() {
     };
     let make_graph = || {
         let mut graph = Graph::new();
-        graph.opset_imports.insert(String::new(), 22);
+        graph.set_opset_import(String::new(), 22);
         let a = graph.create_named_value("a", DataType::Float32, static_shape([2, 6, 1, 131]));
         let b = graph.create_named_value("b", DataType::Float32, static_shape([4, 3, 1, 1]));
         let y = graph.create_named_value("y", DataType::Float32, static_shape([2, 4, 1, 131]));
@@ -607,7 +607,7 @@ fn deform_conv_session_reuses_one_whole_operation_without_warm_issuer_calls() {
         graph
     };
     let graph = make_graph();
-    let node = graph.nodes.values().next().unwrap();
+    let node = graph.nodes().values().next().unwrap();
     let probe = CpuExecutionProvider::new()
         .unwrap()
         .get_kernel(

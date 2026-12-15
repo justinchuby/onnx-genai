@@ -115,7 +115,7 @@ pub fn build_kernel(
         shapes.push(vec![n, blocks.div_ceil(2)]);
     }
     let mut node = Node::new(NodeId(0), "MatMulNBits", vec![], vec![]);
-    node.domain = "com.microsoft".into();
+    node.set_domain("com.microsoft");
     for (name, value) in [
         ("K", Attribute::Int(k as i64)),
         ("N", Attribute::Int(n as i64)),

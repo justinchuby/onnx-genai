@@ -1530,7 +1530,7 @@ mod tests {
         use onnx_runtime_ir::{Attribute, Graph, GraphView, GraphViewCache, NodeId, static_shape};
 
         let mut graph = Graph::new();
-        graph.opset_imports.insert(String::new(), 29);
+        graph.set_opset_import(String::new(), 29);
         let x = graph.create_named_value("x", DataType::Float32, static_shape([1, 2, 4]));
         graph.add_input(x);
         let mut q = x;
@@ -1643,7 +1643,7 @@ mod tests {
         let ep = CpuExecutionProvider::new().unwrap();
         for revision in [14, 22] {
             let mut graph = Graph::new();
-            graph.opset_imports.insert(String::new(), revision as u64);
+            graph.set_opset_import(String::new(), revision as u64);
             let mut value = |name, shape| graph.create_named_value(name, DataType::Float32, shape);
             let x = value("x", static_shape([1, 1, 1]));
             let w = value("w", static_shape([1, 1, 1]));
@@ -1777,7 +1777,7 @@ mod tests {
         ep.initialize(&EpConfig::default()).unwrap();
         for opset in [10, 28] {
             let mut graph = Graph::new();
-            graph.opset_imports.insert(String::new(), opset);
+            graph.set_opset_import(String::new(), opset);
             let x = graph.create_named_value("x", DataType::Float32, static_shape([3, 2]));
             let lengths = graph.create_named_value("lengths", DataType::Int64, static_shape([2]));
             let reversed =

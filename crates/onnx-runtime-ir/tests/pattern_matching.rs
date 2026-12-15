@@ -8,7 +8,7 @@ use onnx_runtime_ir::{
 
 fn input(graph: &mut Graph, name: &str) -> ValueId {
     let value = graph.create_value(DataType::Float32, vec![2.into()]);
-    graph.value_mut(value).name = Some(name.into());
+    graph.value_mut(value).set_name(Some(name.into()));
     let mut inputs = graph.inputs().to_vec();
     inputs.push(value);
     graph.set_inputs(inputs);
@@ -168,21 +168,21 @@ fn builder_sequences_aliases_and_ordered_alternatives_have_text_parity() {
                     for swapped in [false, true] {
                         for domain in ["vendor", ""] {
                             let mut graph = Graph::new();
-                            graph.opset_imports.insert("vendor".into(), 1);
+                            graph.set_opset_import("vendor", 1);
                             let x = input(&mut graph, "x");
                             let other = input(&mut graph, "other");
                             let slots = vec![if absent { None } else { Some(x) }; length];
                             let mut first_inputs = vec![Some(x)];
                             first_inputs.extend_from_slice(&slots);
                             let (a_node, a) = op(&mut graph, "Custom", &first_inputs, 1);
-                            graph.node_mut(a_node).domain = "vendor".into();
+                            graph.node_mut(a_node).set_domain("vendor");
                             let mut second_inputs = vec![Some(a[0])];
                             second_inputs.extend_from_slice(&slots);
                             if !same && length != 0 {
                                 second_inputs[1] = Some(other);
                             }
                             let (b_node, b) = op(&mut graph, "Custom", &second_inputs, 1);
-                            graph.node_mut(b_node).domain = domain.into();
+                            graph.node_mut(b_node).set_domain(domain);
                             let choice = if negate {
                                 op(&mut graph, "Neg", &[Some(a[0])], 1).1[0]
                             } else {
@@ -289,14 +289,14 @@ fn builder_alternative_attributes_and_domains_stay_branch_local() {
         for domain in ["", "vendor"] {
             for alpha in [None, Some(Attribute::Float(0.25)), Some(Attribute::Int(1))] {
                 let mut graph = Graph::new();
-                graph.opset_imports.insert("vendor".into(), 1);
+                graph.set_opset_import("vendor", 1);
                 let x = input(&mut graph, "x");
                 let (root, outputs) = op(&mut graph, name, &[Some(x)], 1);
-                graph.node_mut(root).domain = domain.into();
+                graph.node_mut(root).set_domain(domain);
                 if let Some(alpha) = &alpha {
                     graph
                         .node_mut(root)
-                        .attributes
+                        .attributes_mut()
                         .insert("alpha".into(), alpha.clone());
                 }
                 graph.set_outputs(outputs);
@@ -479,25 +479,25 @@ fn builder_domains_and_attribute_captures_share_text_semantics() {
         for second in [None, Some(Attribute::Int(1)), Some(Attribute::Int(2))] {
             for domain in ["vendor", ""] {
                 let mut graph = Graph::new();
-                graph.opset_imports.insert("vendor".into(), 1);
+                graph.set_opset_import("vendor", 1);
                 let x = input(&mut graph, "x");
                 let (a, values) = op(&mut graph, "Act", &[Some(x)], 1);
                 let (root, outputs) = op(&mut graph, "Act", &[Some(values[0])], 1);
-                graph.node_mut(a).domain = domain.into();
-                graph.node_mut(root).domain = domain.into();
+                graph.node_mut(a).set_domain(domain);
+                graph.node_mut(root).set_domain(domain);
                 for (name, value) in [
                     ("alpha", Attribute::Float(0.25)),
                     ("tag", Attribute::String(b"ok".to_vec())),
                     ("axes", Attribute::Ints(vec![1, 2])),
                     ("weights", Attribute::Floats(vec![0.5, 1.0])),
                 ] {
-                    graph.node_mut(a).attributes.insert(name.into(), value);
+                    graph.node_mut(a).attributes_mut().insert(name.into(), value);
                 }
                 for (node, attr) in [(a, &first), (root, &second)] {
                     if let Some(attr) = attr {
                         graph
                             .node_mut(node)
-                            .attributes
+                            .attributes_mut()
                             .insert("axis".into(), attr.clone());
                     }
                 }
@@ -598,12 +598,12 @@ fn builder_control_flow_bodies_are_hygienic_and_cover_complete_graphs() {
         for attr in ["then_branch", "else_branch"] {
             let mut body = branch("outer");
             if dead_work && attr == "then_branch" {
-                let x = body.node(NodeId(0)).inputs[0];
+                let x = body.node(NodeId(0)).inputs()[0];
                 op(&mut body, "Neg", &[x], 1);
             }
             graph
                 .node_mut(root)
-                .attributes
+                .attributes_mut()
                 .insert(attr.into(), Attribute::Graph(Box::new(body)));
         }
         graph.set_outputs(outputs);
@@ -881,7 +881,7 @@ fn native_optional_values_do_not_require_tensor_metadata() {
         assert_eq!(matched.value("x").unwrap().unwrap().id(), x);
         for inputs in [vec![None], vec![]] {
             let mut node = graph.node(root).clone();
-            node.inputs = inputs;
+            node.set_inputs(inputs);
             graph.replace_node(root, node);
             let matched = MatchSession::new(&graph)
                 .unwrap()
@@ -910,7 +910,7 @@ fn compiled_chain_uses_arbitrary_ports_and_rolls_back_dead_outputs() {
     let x = input(&mut graph, "x");
     let (split, parts) = op(&mut graph, "Split", &[Some(x)], 2);
     let mut split_node = graph.node(split).clone();
-    split_node.outputs.insert(1, None);
+    split_node.insert_output(1, None);
     graph.replace_node(split, split_node);
     let (concat, joined) = op(
         &mut graph,
@@ -1000,7 +1000,7 @@ fn compiled_chain_checks_domains_and_terminal_identity() {
             .is_none()
     );
     let mut node = graph.node(copy).clone();
-    node.domain = "com.test".into();
+    node.set_domain("com.test");
     graph.replace_node(copy, node);
     assert!(
         MatchSession::new(&graph)
@@ -1010,7 +1010,7 @@ fn compiled_chain_checks_domains_and_terminal_identity() {
             .is_some()
     );
     let mut node = graph.node(copy).clone();
-    node.outputs.push(None);
+    node.push_output(None);
     graph.replace_node(copy, node);
     assert!(
         MatchSession::new(&graph)
@@ -1097,7 +1097,7 @@ fn anonymous_calls_have_independent_attribute_and_dimension_scopes() {
             let (node, values) = op(&mut graph, "LeakyRelu", &[Some(value)], 1);
             graph
                 .node_mut(node)
-                .attributes
+                .attributes_mut()
                 .insert("alpha".into(), Attribute::Float(alpha));
             let value_shape = graph.value(value).shape().to_vec();
             graph.value_mut(values[0]).set_shape(value_shape.clone());
@@ -1272,13 +1272,13 @@ fn discovered_inputs_and_attributes_are_not_callable_ports() {
     let (a_node, a) = op(&mut graph, "Softmax", &[Some(a[0])], 1);
     graph
         .node_mut(a_node)
-        .attributes
+        .attributes_mut()
         .insert("axis".into(), Attribute::Int(0));
     let (_, b) = op(&mut graph, "Mul", &[Some(z), Some(beta)], 1);
     let (b_node, b) = op(&mut graph, "Softmax", &[Some(b[0])], 1);
     graph
         .node_mut(b_node)
-        .attributes
+        .attributes_mut()
         .insert("axis".into(), Attribute::Int(1));
     let (root, output) = op(&mut graph, "Add", &[Some(a[0]), Some(b[0])], 1);
     graph.set_outputs(output);
@@ -1737,7 +1737,7 @@ fn multioutput_identity_and_connected_multi_sink_enumeration() {
     let (split, outputs) = op(&mut graph, "Split", &[Some(x)], 2);
     graph
         .node_mut(split)
-        .attributes
+        .attributes_mut()
         .insert("axis".into(), Attribute::Int(0));
     let (good, _) = op(&mut graph, "Sub", &[Some(outputs[0]), Some(outputs[1])], 1);
     let (bad, _) = op(&mut graph, "Sub", &[Some(outputs[0]), Some(outputs[0])], 1);
@@ -1806,7 +1806,7 @@ fn attributes_optional_presence_types_and_repeated_values() {
     }
     graph
         .node_mut(first)
-        .attributes
+        .attributes_mut()
         .insert("perm".into(), Attribute::Ints(vec![0]));
     assert!(
         MatchSession::new(&graph)
@@ -1817,7 +1817,7 @@ fn attributes_optional_presence_types_and_repeated_values() {
     );
     graph
         .node_mut(root)
-        .attributes
+        .attributes_mut()
         .insert("perm".into(), Attribute::Ints(vec![0]));
     assert!(
         MatchSession::new(&graph)
@@ -1828,7 +1828,7 @@ fn attributes_optional_presence_types_and_repeated_values() {
     );
     graph
         .node_mut(root)
-        .attributes
+        .attributes_mut()
         .insert("perm".into(), Attribute::Int(0));
     assert!(
         MatchSession::new(&graph)
@@ -1953,7 +1953,7 @@ fn constants_preserve_dtype_rank_immutability_and_storage_errors() {
 #[test]
 fn unresolved_initializer_is_local_but_cannot_prove_a_literal_until_bound() {
     let mut graph = Graph::new();
-    graph.opset_imports.insert(String::new(), 24);
+    graph.set_opset_import(String::new(), 24);
     let x = graph.create_named_value("x", DataType::Int64, vec![]);
     graph.add_input(x);
     let constant = graph.create_named_value("local", DataType::Int64, vec![]);
@@ -2003,7 +2003,7 @@ fn unresolved_initializer_is_local_but_cannot_prove_a_literal_until_bound() {
 fn branch(name: &str) -> Graph {
     let mut graph = Graph::new();
     let capture = graph.create_value(DataType::Float32, vec![2.into()]);
-    graph.value_mut(capture).name = Some(name.into());
+    graph.value_mut(capture).set_name(Some(name.into()));
     let (_, output) = op(&mut graph, "Identity", &[Some(capture)], 1);
     graph.set_outputs(output);
     graph
@@ -2018,13 +2018,13 @@ pattern Conditional(c){y=If(c,then_branch=Branch,else_branch=Branch);return y}",
     .unwrap();
     let pattern = library.pattern("Conditional").unwrap();
     let mut graph = Graph::new();
-    graph.opset_imports.insert(String::new(), 24);
+    graph.set_opset_import(String::new(), 24);
     let condition = graph.create_named_value("condition", DataType::Bool, vec![]);
     graph.add_input(condition);
     let outer = input(&mut graph, "bank");
     let (root, outputs) = op(&mut graph, "If", &[Some(condition)], 1);
     let mut local = branch("bank");
-    let local_value = local.node(NodeId(0)).inputs[0].unwrap();
+    let local_value = local.node(NodeId(0)).inputs()[0].unwrap();
     local.set_initializer(
         local_value,
         WeightRef::Unresolved {
@@ -2036,9 +2036,9 @@ pattern Conditional(c){y=If(c,then_branch=Branch,else_branch=Branch);return y}",
     for (name, body) in [("then_branch", local), ("else_branch", otherwise)] {
         graph
             .node_mut(root)
-            .attributes
+            .attributes_mut()
             .insert(name.into(), Attribute::Graph(Box::new(body.clone())));
-        graph.subgraphs.insert((root, name.into()), body);
+        graph.set_subgraph(root, name, body);
     }
     graph.set_outputs(outputs);
     assert_eq!(graph.captured_inputs_by_node()[&root], [outer]);
@@ -2078,11 +2078,11 @@ fn graph_attributes_have_independent_scopes_and_explicit_origin_resolution() {
     let condition = input(&mut graph, "cond");
     let outer = input(&mut graph, "outer");
     let (root, _) = op(&mut graph, "If", &[Some(condition)], 1);
-    graph.node_mut(root).attributes.insert(
+    graph.node_mut(root).attributes_mut().insert(
         "then_branch".into(),
         Attribute::Graph(Box::new(branch("outer"))),
     );
-    graph.node_mut(root).attributes.insert(
+    graph.node_mut(root).attributes_mut().insert(
         "else_branch".into(),
         Attribute::Graph(Box::new(branch("outer"))),
     );
@@ -2154,7 +2154,8 @@ fn invalid_ir_diagnostics_and_budgets_are_not_nonmatches() {
             .kind,
         PatternErrorKind::InvalidGraph
     );
-    graph.node_mut(root).inputs[0] = Some(ValueId(999));
+    let bad_root = graph.node(root).clone().with_inputs(vec![Some(ValueId(999))]);
+    graph.replace_node(root, bad_root);
     assert_eq!(
         MatchSession::new(&graph).err().unwrap().kind,
         PatternErrorKind::InvalidGraph
@@ -2287,7 +2288,7 @@ fn native_operator_wildcard_and_graph_lists_are_explicit() {
     let mut graph = Graph::new();
     let x = input(&mut graph, "x");
     let (node, _) = op(&mut graph, "Anything", &[Some(x)], 1);
-    graph.node_mut(node).domain = "vendor".into();
+    graph.node_mut(node).set_domain("vendor");
     assert_eq!(
         MatchSession::new(&graph)
             .unwrap()
@@ -2304,10 +2305,10 @@ fn native_operator_wildcard_and_graph_lists_are_explicit() {
     let formal = input(&mut body, "local");
     body.set_outputs(vec![formal]);
     let (root, _) = op(&mut graph, "Owner", &[Some(x)], 1);
-    graph.node_mut(root).domain = "custom".into();
+    graph.node_mut(root).set_domain("custom");
     graph
         .node_mut(root)
-        .attributes
+        .attributes_mut()
         .insert("bodies".into(), Attribute::Graphs(vec![body.clone(), body]));
     let matched = MatchSession::new(&graph)
         .unwrap()
@@ -2338,11 +2339,11 @@ fn nested_loop_if_formals_captures_and_local_values_do_not_escape() {
     let body_state = input(&mut body, "body_state");
     let (_, continue_loop) = op(&mut body, "Identity", &[Some(body_cond)], 1);
     let (conditional, next) = op(&mut body, "If", &[Some(body_cond)], 1);
-    body.node_mut(conditional).attributes.insert(
+    body.node_mut(conditional).attributes_mut().insert(
         "then_branch".into(),
         Attribute::Graph(Box::new(branch("body_state"))),
     );
-    body.node_mut(conditional).attributes.insert(
+    body.node_mut(conditional).attributes_mut().insert(
         "else_branch".into(),
         Attribute::Graph(Box::new(branch("body_state"))),
     );
@@ -2350,7 +2351,7 @@ fn nested_loop_if_formals_captures_and_local_values_do_not_escape() {
     let (root, _) = op(&mut graph, "Loop", &[None, Some(cond), Some(state)], 1);
     graph
         .node_mut(root)
-        .attributes
+        .attributes_mut()
         .insert("body".into(), Attribute::Graph(Box::new(body)));
     let session = MatchSession::new(&graph).unwrap();
     let matched = session
@@ -2385,23 +2386,23 @@ fn grandparent_capture_can_resolve_through_an_intermediate_proxy() {
     let mut middle = Graph::new();
     let cond = input(&mut middle, "middle_cond");
     let proxy = middle.create_value(DataType::Float32, vec![2.into()]);
-    middle.value_mut(proxy).name = Some("outside".into());
+    middle.value_mut(proxy).set_name(Some("outside".into()));
     let (_, local) = op(&mut middle, "Identity", &[Some(proxy)], 1);
     let (conditional, y) = op(&mut middle, "If", &[Some(cond)], 1);
-    middle.node_mut(conditional).attributes.insert(
+    middle.node_mut(conditional).attributes_mut().insert(
         "then_branch".into(),
         Attribute::Graph(Box::new(branch("outside"))),
     );
-    middle.node_mut(conditional).attributes.insert(
+    middle.node_mut(conditional).attributes_mut().insert(
         "else_branch".into(),
         Attribute::Graph(Box::new(branch("outside"))),
     );
     middle.set_outputs(vec![local[0], y[0]]);
     let (root, _) = op(&mut graph, "Region", &[Some(c)], 2);
-    graph.node_mut(root).domain = "custom".into();
+    graph.node_mut(root).set_domain("custom");
     graph
         .node_mut(root)
-        .attributes
+        .attributes_mut()
         .insert("body".into(), Attribute::Graph(Box::new(middle)));
     let session = MatchSession::new(&graph).unwrap();
     let matched = session
@@ -2420,10 +2421,10 @@ fn descendant_capture_is_a_boundary_use_and_capture_dependencies_cannot_cycle() 
     let mut graph = Graph::new();
     let x = input(&mut graph, "x");
     let (_, a) = op(&mut graph, "Identity", &[Some(x)], 1);
-    graph.value_mut(a[0]).name = Some("captured".into());
+    graph.value_mut(a[0]).set_name(Some("captured".into()));
     let (root, _) = op(&mut graph, "Neg", &[Some(a[0])], 1);
     let (owner, _) = op(&mut graph, "Region", &[], 1);
-    graph.node_mut(owner).attributes.insert(
+    graph.node_mut(owner).attributes_mut().insert(
         "body".into(),
         Attribute::Graph(Box::new(branch("captured"))),
     );
@@ -2442,7 +2443,7 @@ fn descendant_capture_is_a_boundary_use_and_capture_dependencies_cannot_cycle() 
     );
     drop(session);
     // owner -> a -> capture(owner) is an implicit dependency cycle.
-    let replacement = Node::new(NodeId(0), "Identity", vec![graph.node(owner).outputs[0]], a);
+    let replacement = Node::new(NodeId(0), "Identity", vec![graph.node(owner).outputs()[0]], a);
     graph.replace_node(NodeId(0), replacement);
     let error = MatchSession::new(&graph).err().unwrap();
     assert_eq!(error.kind, PatternErrorKind::InvalidGraph);
@@ -2493,7 +2494,7 @@ fn required_callee_attribute_cannot_be_weakened_by_optional_caller() {
     let mut graph = Graph::new();
     let x = input(&mut graph, "x");
     let (root, _) = op(&mut graph, "Op", &[Some(x)], 1);
-    graph.node_mut(root).domain = "custom".into();
+    graph.node_mut(root).set_domain("custom");
     assert!(
         MatchSession::new(&graph)
             .unwrap()
@@ -2513,14 +2514,14 @@ fn domains_comments_strings_and_float_literal_zero_equality() {
     let x = input(&mut graph, "x");
     let (_, a) = op(&mut graph, "Identity", &[Some(x)], 1);
     let (root, _) = op(&mut graph, "Op", &[Some(a[0])], 1);
-    graph.node_mut(root).domain = "custom".into();
+    graph.node_mut(root).set_domain("custom");
     graph
         .node_mut(root)
-        .attributes
+        .attributes_mut()
         .insert("text".into(), Attribute::String(b"a#b".to_vec()));
     graph
         .node_mut(root)
-        .attributes
+        .attributes_mut()
         .insert("value".into(), Attribute::Float(0.0));
     assert!(
         MatchSession::new(&graph)
@@ -2529,7 +2530,7 @@ fn domains_comments_strings_and_float_literal_zero_equality() {
             .unwrap()
             .is_some()
     );
-    graph.node_mut(NodeId(0)).domain = "other".into();
+    graph.node_mut(NodeId(0)).set_domain("other");
     assert!(
         MatchSession::new(&graph)
             .unwrap()
@@ -2783,7 +2784,7 @@ fn repeated_sparse_attributes_compare_float_representation_bits() {
             let (first, a) = op(&mut graph, "Identity", &[Some(x)], 1);
             let (root, _) = op(&mut graph, "Identity", &[Some(a[0])], 1);
             for (node, bits) in [(first, left), (root, right)] {
-                graph.node_mut(node).attributes.insert(
+                graph.node_mut(node).attributes_mut().insert(
                     "value".into(),
                     Attribute::SparseTensor(SparseTensorData {
                         dims: vec![1],
@@ -2838,7 +2839,7 @@ fn repeated_tensor_attributes_charge_string_names_and_sparse_dimensions() {
         for node in [first, root] {
             graph
                 .node_mut(node)
-                .attributes
+                .attributes_mut()
                 .insert("value".into(), attribute.clone());
         }
         let session = MatchSession::new(&graph).unwrap();
@@ -2882,7 +2883,7 @@ fn literal_attribute_comparisons_obey_the_byte_budget() {
         let (root, _) = op(&mut graph, "Identity", &[Some(x)], 1);
         graph
             .node_mut(root)
-            .attributes
+            .attributes_mut()
             .insert("value".into(), attribute);
         let session = MatchSession::new(&graph).unwrap();
         assert!(

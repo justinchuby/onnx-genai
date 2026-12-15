@@ -5,7 +5,7 @@ use onnx_runtime_session::InferenceSession;
 fn session() -> InferenceSession {
     let mut graph = Graph::new();
     graph.ir_version = Some(10);
-    graph.opset_imports.insert(String::new(), 17);
+    graph.set_opset_import(String::new(), 17);
     let output = graph.create_named_value("random", DataType::Float32, static_shape([2]));
     let mut node = Node::new(NodeId(0), "RandomUniform", vec![], vec![output]);
     node.name = "seeded".into();

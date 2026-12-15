@@ -129,7 +129,7 @@ impl<'g> EpContextNode<'g> {
     /// otherwise `None`. Attribute parsing is defensive: missing or wrong-typed
     /// attributes fall back to the §55.2 defaults rather than erroring.
     pub fn from_node(node: &'g Node) -> Option<Self> {
-        if !is_ep_context_op(&node.op_type, &node.domain) {
+        if !is_ep_context_op(&node.op_type, node.domain()) {
             return None;
         }
         let a = &node.attributes;
@@ -144,7 +144,7 @@ impl<'g> EpContextNode<'g> {
             .map(EmbedMode::from_attr_int)
             .unwrap_or(EmbedMode::Embedded);
         Some(EpContextNode {
-            node: node.id,
+            node: node.id(),
             source: str_attr(node, attr::SOURCE),
             main_context,
             embed_mode,
@@ -157,12 +157,12 @@ impl<'g> EpContextNode<'g> {
     /// The node's variadic input value slots (partition boundary inputs, in
     /// order). `None` slots preserve positional arity for skipped optionals.
     pub fn inputs(&self) -> &'g [Option<ValueId>] {
-        &self.inner.inputs
+        self.inner.inputs()
     }
 
     /// The node's variadic output values (partition boundary outputs, in order).
     pub fn outputs(&self) -> &'g [Option<ValueId>] {
-        &self.inner.outputs
+        self.inner.outputs()
     }
 
     /// The backing [`Node`].
@@ -201,7 +201,7 @@ fn str_attr<'g>(node: &'g Node, name: &str) -> Option<&'g str> {
 /// (§55.3, recognition helper). The session dispatches each one on its `source`
 /// key via the `EpContextRegistry` (§55.6, owned by ep-api/session).
 pub fn ep_context_nodes(graph: &Graph) -> impl Iterator<Item = EpContextNode<'_>> {
-    graph.nodes.values().filter_map(EpContextNode::from_node)
+    graph.nodes().values().filter_map(EpContextNode::from_node)
 }
 
 /// The [`NodeId`]s of the `EPContext` nodes in `graph`, in node-arena order.

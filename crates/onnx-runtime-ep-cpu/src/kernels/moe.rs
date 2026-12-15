@@ -2137,7 +2137,7 @@ mod tests {
         attrs: &[(&str, Attribute)],
     ) -> (Graph, NodeId) {
         let mut graph = Graph::new();
-        graph.opset_imports.insert("com.microsoft".into(), 1);
+        graph.set_opset_import("com.microsoft", 1);
         let inputs = input_shapes
             .iter()
             .enumerate()
@@ -2159,7 +2159,7 @@ mod tests {
             static_shape(output_shape.iter().copied()),
         );
         let mut node = Node::new(NodeId(0), "MoE", inputs, vec![output]);
-        node.domain = "com.microsoft".into();
+        node.set_domain("com.microsoft");
         for (name, value) in attrs {
             node.attributes.insert((*name).into(), value.clone());
         }

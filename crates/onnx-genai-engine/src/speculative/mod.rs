@@ -817,8 +817,7 @@ fn build_quantized_draft_lm_head(
     };
     let mut projection_graph = onnx_runtime_ir::Graph::default();
     projection_graph
-        .opset_imports
-        .insert("com.microsoft".to_string(), 1);
+        .set_opset_import("com.microsoft", 1);
     let hidden_value = projection_graph.create_named_value(
         "draft_hidden",
         IrDataType::Float32,
@@ -851,7 +850,7 @@ fn build_quantized_draft_lm_head(
         static_shape([1, n]),
     );
     let mut projection_node = Node::new(NodeId(0), "MatMulNBits", inputs, vec![logits_value]);
-    projection_node.domain = "com.microsoft".to_string();
+    projection_node.set_domain("com.microsoft");
     projection_node
         .attributes
         .insert("K".to_string(), Attribute::Int(k as i64));
@@ -3571,7 +3570,7 @@ mod tests {
         let scales = vec![1.0f32; n * k_blocks];
 
         let mut graph = Graph::default();
-        graph.opset_imports.insert("com.microsoft".to_string(), 1);
+        graph.set_opset_import("com.microsoft", 1);
         let activation = graph.create_named_value("A", DataType::Float32, static_shape([1, k]));
         let weight_value = graph.create_named_value(
             "lm_head.weight",
@@ -3608,7 +3607,7 @@ mod tests {
             vec![Some(activation), Some(weight_value), Some(scales_value)],
             vec![logits_value],
         );
-        node.domain = "com.microsoft".to_string();
+        node.set_domain("com.microsoft");
         node.attributes
             .insert("K".to_string(), Attribute::Int(k as i64));
         node.attributes

@@ -89,15 +89,15 @@ fn fixed_multi_slot_partition(
     if scatter.op_type != "ScatterElements" {
         return None;
     }
-    let [Some(_), Some(indices), Some(_)] = scatter.inputs.as_slice() else {
+    let [Some(_), Some(indices), Some(_)] = scatter.inputs() else {
         return None;
     };
     let expand = body.node(body.value(*indices).producer()?);
-    let unsqueezed = expand.inputs.first().copied().flatten()?;
+    let unsqueezed = expand.inputs().first().copied().flatten()?;
     let unsqueeze = body.node(body.value(unsqueezed).producer()?);
     let mut axes: Vec<i64> = if let Some(Attribute::Ints(values)) = unsqueeze.attr("axes") {
         values.clone()
-    } else if let Some(Some(axes_id)) = unsqueeze.inputs.get(1) {
+    } else if let Some(Some(axes_id)) = unsqueeze.inputs().get(1) {
         let decode_i64 = |td: &onnx_runtime_ir::TensorData| -> Option<Vec<i64>> {
             (td.dtype == DataType::Int64 && td.data.len().is_multiple_of(8)).then(|| {
                 td.data
@@ -140,7 +140,7 @@ fn fixed_multi_slot_partition(
     if axes != [1, 3] {
         return None;
     }
-    Some(producer.id)
+    Some(producer.id())
 }
 
 fn fixed_kv_partition<'a>(
@@ -222,13 +222,13 @@ fn fixed_kv_body(
     let scatter = producer_of(output)?;
     if !scatter.is_default_domain()
         || !scatter.overload.is_empty()
-        || scatter.inputs.first().copied().flatten() != Some(input)
+        || scatter.inputs().first().copied().flatten() != Some(input)
     {
         return None;
     }
     // All other consumers must read the outgoing state. Aliasing could
     // otherwise expose overwritten rows to a reader of the previous version.
-    if private_incoming_use(body, input)? != (scatter.id, 0) {
+    if private_incoming_use(body, input)? != (scatter.id(), 0) {
         return None;
     }
     let slot = match scatter.op_type.as_str() {
@@ -245,12 +245,12 @@ fn fixed_kv_body(
             {
                 return None;
             }
-            let [Some(_), Some(update), Some(indices)] = scatter.inputs.as_slice() else {
+            let [Some(_), Some(update), Some(indices)] = scatter.inputs() else {
                 return None;
             };
             if !single_slot {
                 let gather = producer_of(*indices)?;
-                let positions = gather.inputs.first().copied().flatten()?;
+                let positions = gather.inputs().first().copied().flatten()?;
                 complete_tail_shape(body, input, *update, positions)?;
             }
             // Validate the writer's extent independently of the position shape:
@@ -264,7 +264,7 @@ fn fixed_kv_body(
                 return None;
             }
             let gather = producer_of(*indices)?;
-            let [Some(slot), Some(index)] = gather.inputs.as_slice() else {
+            let [Some(slot), Some(index)] = gather.inputs() else {
                 return None;
             };
             let Some(onnx_runtime_ir::WeightRef::Inline(index_value)) =
@@ -289,8 +289,8 @@ fn fixed_kv_body(
             if matches!(scatter.attr("axis"), Some(Attribute::Int(2 | -2)))
                 && scatter.attr("reduction").is_none() =>
         {
-            let expand = producer_of(scatter.inputs.get(1).copied().flatten()?)?;
-            let unsqueeze = producer_of(expand.inputs.first().copied().flatten()?)?;
+            let expand = producer_of(scatter.inputs().get(1).copied().flatten()?)?;
+            let unsqueeze = producer_of(expand.inputs().first().copied().flatten()?)?;
             if !expand.is_default_domain()
                 || expand.op_type != "Expand"
                 || !expand.overload.is_empty()
@@ -300,13 +300,13 @@ fn fixed_kv_body(
             {
                 return None;
             }
-            let slot = unsqueeze.inputs.first().copied().flatten()?;
+            let slot = unsqueeze.inputs().first().copied().flatten()?;
             if !single_slot {
-                let [Some(_), Some(_), Some(updates)] = scatter.inputs.as_slice() else {
+                let [Some(_), Some(_), Some(updates)] = scatter.inputs() else {
                     return None;
                 };
                 complete_tail_shape(body, input, *updates, slot)?;
-                let [Some(_), Some(axes)] = unsqueeze.inputs.as_slice() else {
+                let [Some(_), Some(axes)] = unsqueeze.inputs() else {
                     return None;
                 };
                 let onnx_runtime_ir::WeightRef::Inline(axes_values) =
@@ -332,7 +332,7 @@ fn fixed_kv_body(
                 if axes != [1, 3] {
                     return None;
                 }
-                let [Some(_), Some(target)] = expand.inputs.as_slice() else {
+                let [Some(_), Some(target)] = expand.inputs() else {
                     return None;
                 };
                 let shape = producer_of(*target)?;
@@ -343,7 +343,7 @@ fn fixed_kv_body(
                 {
                     return None;
                 }
-                let [Some(shape_source)] = shape.inputs.as_slice() else {
+                let [Some(shape_source)] = shape.inputs() else {
                     return None;
                 };
                 if shape_source != updates
@@ -1231,7 +1231,7 @@ pub(super) mod fixed_slot_tests {
 
     fn scatter_graph() -> (Graph, ValueId, ValueId) {
         let mut body = Graph::new();
-        body.opset_imports.insert(String::new(), 29);
+        body.set_opset_import(String::new(), 29);
         let past = body.create_named_value("past", DataType::Float32, static_shape([1, 1, 4, 1]));
         let present =
             body.create_named_value("present", DataType::Float32, static_shape([1, 1, 4, 1]));
@@ -1291,9 +1291,9 @@ pub(super) mod fixed_slot_tests {
         assert!(fixed_slot_body(&body, past, present, "positions").is_some());
 
         let scatter = body.value(present).producer().unwrap();
-        body.node_mut(scatter).overload = "alternate".into();
+        body.node_mut(scatter).set_overload("alternate");
         assert!(fixed_slot_body(&body, past, present, "positions").is_none());
-        body.node_mut(scatter).overload.clear();
+        body.node_mut(scatter).overload_mut().clear();
 
         let old_reader = body.create_value(DataType::Float16, static_shape([1, 2, 8, 4]));
         body.insert_node(Node::new(
@@ -1333,15 +1333,11 @@ pub(super) mod fixed_slot_tests {
             graph
         };
         for name in ["then_branch", "else_branch"] {
-            body.subgraphs
-                .insert((reader, GraphAttribute::single(name)), branch("present"));
+            body.set_subgraph(reader, GraphAttribute::single(name), branch("present"));
         }
         assert!(fixed_slot_body(&body, past, present, "positions").is_some());
 
-        body.subgraphs.insert(
-            (reader, GraphAttribute::single("then_branch")),
-            branch("past"),
-        );
+        body.set_subgraph(reader, GraphAttribute::single("then_branch"), branch("past"));
         assert!(fixed_slot_body(&body, past, present, "positions").is_none());
     }
 
@@ -1425,7 +1421,7 @@ pub(super) mod fixed_slot_tests {
             .build()?;
         let partition = session
             .graph()
-            .nodes
+            .nodes()
             .values()
             .find_map(onnx_runtime_session::plugin_interop::plugin_shape_graph)
             .context("fixture ScatterElements must be compiled into the mock partition")?;
@@ -1555,7 +1551,7 @@ pub(super) mod fixed_slot_tests {
             graph.output("next_counter", &next_counter)?;
         }
         let mut graph = graph.finish()?;
-        graph.opset_imports.insert(String::new(), 29);
+        graph.set_opset_import(String::new(), 29);
         let present = graph.outputs()[0];
         graph
             .value_mut(present)
@@ -1704,16 +1700,16 @@ pub(super) mod fixed_slot_tests {
         let partition = fixed_kv_partition(session.graph(), "past", "present", "positions", false, false)
             .with_context(|| {
                 let describe = |graph: &Graph| {
-                    graph.nodes.values().map(|node| {
+                    graph.nodes().values().map(|node| {
                         let names = |value| graph.value(value).name.as_deref().unwrap_or("unnamed");
                         format!("{}({:?}) -> {:?}", node.op_type,
-                            node.inputs.iter().flatten().copied().map(names).collect::<Vec<_>>(),
-                            node.outputs.iter().flatten().copied().map(names).collect::<Vec<_>>())
+                            node.inputs().iter().flatten().copied().map(names).collect::<Vec<_>>(),
+                            node.outputs().iter().flatten().copied().map(names).collect::<Vec<_>>())
                     }).collect::<Vec<_>>()
                 };
                 format!("the fixture must have an isolated, positions-indexed compiled KV update: outer {:?}, body {:?}",
                     describe(session.graph()),
-                    session.graph().nodes.values().filter_map(onnx_runtime_session::plugin_interop::plugin_shape_graph).map(describe).collect::<Vec<_>>())
+                    session.graph().nodes().values().filter_map(onnx_runtime_session::plugin_interop::plugin_shape_graph).map(describe).collect::<Vec<_>>())
             })?;
         assert_eq!(
             onnx_runtime_session::plugin_interop::plugin_host_kv_tail_rows(
@@ -1873,18 +1869,18 @@ pub(super) mod fixed_slot_tests {
             if expected {
                 let mut graph = graph;
                 let scatter = graph.node(graph.value(present).producer().unwrap());
-                let indices = scatter.inputs[1].unwrap();
-                let updates = scatter.inputs[2].unwrap();
+                let indices = scatter.inputs()[1].unwrap();
+                let updates = scatter.inputs()[2].unwrap();
                 let expand_id = graph.value(indices).producer().unwrap();
                 let expand = graph.node(expand_id);
-                let original_target = expand.inputs[1];
+                let original_target = expand.inputs()[1];
                 let unsqueeze =
-                    graph.node(graph.value(expand.inputs[0].unwrap()).producer().unwrap());
-                let axes = unsqueeze.inputs[1].unwrap();
+                    graph.node(graph.value(expand.inputs()[0].unwrap()).producer().unwrap());
+                let axes = unsqueeze.inputs()[1].unwrap();
                 let shape_id = graph.value(original_target.unwrap()).producer().unwrap();
                 let update_shape = graph.value(updates).tensor_shape().unwrap().clone();
                 let equivalent = graph.create_value(DataType::Float32, update_shape);
-                graph.node_mut(shape_id).inputs[0] = Some(equivalent);
+                graph.replace_input(shape_id, 0, Some(equivalent));
                 assert!(
                     fixed_kv_body(&graph, &graph, past, present, "positions", false, false)
                         .is_none()
@@ -1897,20 +1893,20 @@ pub(super) mod fixed_slot_tests {
                     DataType::Float16,
                     onnx_runtime_ir::static_shape([1, 1, 2, 2]),
                 );
-                graph.node_mut(shape_id).inputs[0] = Some(narrow);
+                graph.replace_input(shape_id, 0, Some(narrow));
                 assert!(
                     fixed_kv_body(&graph, &graph, past, present, "positions", false, true)
                         .is_none()
                 );
-                graph.node_mut(shape_id).inputs[0] = Some(updates);
+                graph.replace_input(shape_id, 0, Some(updates));
                 let target =
                     graph.create_value(DataType::Int64, onnx_runtime_ir::static_shape([4]));
-                graph.node_mut(expand_id).inputs[1] = Some(target);
+                graph.replace_input(expand_id, 1, Some(target));
                 assert!(
                     fixed_kv_body(&graph, &graph, past, present, "positions", false, false)
                         .is_none()
                 );
-                graph.node_mut(expand_id).inputs[1] = original_target;
+                graph.replace_input(expand_id, 1, original_target);
                 graph.set_initializer(
                     axes,
                     onnx_runtime_ir::WeightRef::Inline(Arc::new(
@@ -2071,7 +2067,7 @@ pub(super) mod fixed_slot_tests {
             (1, None, None, 1, 29, false),
         ] {
             let mut body = Graph::new();
-            body.opset_imports.insert(String::new(), opset);
+            body.set_opset_import(String::new(), opset);
             let past = body.create_value(DataType::Float16, static_shape([1, 2, 8, 4]));
             let present = body.create_value(DataType::Float16, static_shape([1, 2, 8, 4]));
             let positions =

@@ -10,9 +10,9 @@ pub(super) fn is_slice(node: &Node, opset: u64) -> bool {
     node.is_default_domain()
         && node.op_type == "Slice"
         && opset >= 10
-        && matches!(node.inputs.as_slice(), [Some(_), Some(_), Some(_), ..])
-        && node.inputs.len() <= 5
-        && node.outputs.len() == 1
+        && matches!(node.inputs(), [Some(_), Some(_), Some(_), ..])
+        && node.inputs().len() <= 5
+        && node.outputs().len() == 1
         && node.attributes.is_empty()
 }
 
@@ -24,12 +24,12 @@ fn parameter_count(node: &Node, rank: usize, shapes: &[Shape]) -> Option<usize> 
         return None;
     };
     let count = count.as_static()?;
-    if shapes.len() != node.inputs.len()
+    if shapes.len() != node.inputs().len()
         || data.len() != rank
         || !(1..=4).contains(&rank)
         || count > rank
         || starts != ends
-        || node.inputs[3..]
+        || node.inputs()[3..]
             .iter()
             .zip(optional)
             .any(|(slot, shape)| slot.is_some() && shape != starts)
@@ -52,10 +52,10 @@ pub(super) fn supports(node: &Node, shapes: &[Shape], dtypes: &[DataType]) -> bo
                 .collect::<Vec<_>>(),
         )
         .is_some()
-        && dtypes.len() == node.inputs.len()
+        && dtypes.len() == node.inputs().len()
         && (dtypes[0] == DataType::Float32
             || (cfg!(target_endian = "little") && dtypes[0] == DataType::Int64))
-        && node.inputs[1..]
+        && node.inputs()[1..]
             .iter()
             .zip(&dtypes[1..])
             .all(|(slot, &kind)| slot.is_none() || kind == DataType::Int64)

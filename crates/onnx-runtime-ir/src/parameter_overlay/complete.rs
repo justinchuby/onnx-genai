@@ -31,7 +31,7 @@ pub fn inspect_complete_linear_parameter(
     // parent's name->ValueId map: ambiguous duplicate names cannot hide an
     // escape behind whichever value that map happened to retain.
     let captures = graph
-        .subgraphs
+        .subgraphs()
         .values()
         .flat_map(Graph::required_outer_names)
         .collect::<HashSet<_>>();
@@ -132,7 +132,7 @@ mod tests {
     fn matrix_graph() -> (Graph, ValueId, ValueId) {
         let mut graph = Graph::new();
         graph.ir_version = Some(10);
-        graph.opset_imports.insert(String::new(), 29);
+        graph.set_opset_import(String::new(), 29);
         let input = graph.create_named_value("activation", DataType::Float32, static_shape([1, 3]));
         graph.add_input(input);
         let weight =
@@ -208,7 +208,7 @@ mod tests {
         for transposed in [false, true] {
             let mut graph = Graph::new();
             graph.ir_version = Some(10);
-            graph.opset_imports.insert(String::new(), 29);
+            graph.set_opset_import(String::new(), 29);
             let input =
                 graph.create_named_value("activation", DataType::Float32, static_shape([2, 2]));
             graph.add_input(input);
@@ -254,7 +254,7 @@ mod tests {
     }
     fn capturing_body(name: &str) -> Graph {
         let mut body = Graph::new();
-        body.opset_imports.insert(String::new(), 29);
+        body.set_opset_import(String::new(), 29);
         let outer = body.create_named_value(name, DataType::Float32, static_shape([3, 2]));
         let out = body.create_named_value("body.result", DataType::Float32, static_shape([3, 2]));
         body.insert_node(Node::new(
@@ -274,14 +274,8 @@ mod tests {
         let out =
             graph.create_named_value("branch.result", DataType::Float32, static_shape([3, 2]));
         let owner = graph.insert_node(Node::new(NodeId(0), "If", vec![Some(condition)], vec![out]));
-        graph.subgraphs.insert(
-            (owner, "then_branch".into()),
-            capturing_body("weight.transposed"),
-        );
-        graph.subgraphs.insert(
-            (owner, "else_branch".into()),
-            capturing_body("weight.transposed"),
-        );
+        graph.set_subgraph(owner, "then_branch", capturing_body("weight.transposed"));
+        graph.set_subgraph(owner, "else_branch", capturing_body("weight.transposed"));
         graph.add_output(out);
         let error = inspect_complete_linear_parameter(&graph, "original.weight").unwrap_err();
         assert!(error.to_string().contains("subgraph capture"), "{error}");

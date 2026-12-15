@@ -3,7 +3,7 @@ use onnx_runtime_session::{InferenceSession, Tensor};
 
 fn one_hot_graph(opset: u64, dtype: DataType) -> Graph {
     let mut graph = Graph::new();
-    graph.opset_imports.insert(String::new(), opset);
+    graph.set_opset_import(String::new(), opset);
     let indices = graph.create_named_value("indices", DataType::Int64, static_shape([2, 3]));
     let depth = graph.create_named_value("depth", DataType::Int64, static_shape([]));
     let values = graph.create_named_value("values", dtype, static_shape([2]));

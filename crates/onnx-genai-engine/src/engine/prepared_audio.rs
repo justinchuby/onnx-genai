@@ -588,7 +588,7 @@ pub(super) fn attach(
 fn vocabulary_projection_is_lazy_without_dropping_recurrent_outputs_or_weight_owners() {
     use onnx_runtime_ir::{DataType, Graph, Node, NodeId, TensorData, WeightRef, static_shape};
     let mut graph = Graph::new();
-    graph.opset_imports.insert(String::new(), 24);
+    graph.set_opset_import(String::new(), 24);
     let input = graph.create_named_value("input", DataType::Float32, static_shape([1, 2]));
     graph.add_input(input);
     let hidden =

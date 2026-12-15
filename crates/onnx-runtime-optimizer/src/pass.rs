@@ -25,7 +25,7 @@ pub fn run_passes(
 ) -> Result<()> {
     for pass in passes {
         let nodes_before = graph.num_nodes();
-        let values_before = graph.values.len();
+        let values_before = graph.values().len();
         let mut span = optimizer_span(pass.name());
         if let Some(span) = span.as_mut() {
             span.set_args(
@@ -49,7 +49,7 @@ pub fn run_passes(
                         graph.num_nodes() as i64 - nodes_before as i64,
                     )
                     .with("values_before", values_before as u64)
-                    .with("values_after", graph.values.len() as u64),
+                    .with("values_after", graph.values().len() as u64),
             );
         }
     }

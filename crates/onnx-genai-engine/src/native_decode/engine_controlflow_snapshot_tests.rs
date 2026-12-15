@@ -27,7 +27,7 @@ fn package() -> anyhow::Result<tempfile::TempDir> {
     let source = tiny_decoder(false);
     let mut graph = source.graph().clone();
     let raw = graph.outputs()[0];
-    graph.value_mut(raw).name = Some("unbiased_logits".into());
+    graph.value_mut(raw).set_name(Some("unbiased_logits".into()));
     let raw_shape = graph.value(raw).shape().to_vec();
     let past = graph
         .inputs()
@@ -58,7 +58,7 @@ fn package() -> anyhow::Result<tempfile::TempDir> {
         // Both inputs are current outer lexical captures, not body formals.
         insert_op(&mut body, op, vec![token, h], result, &[]);
         body.add_output(result);
-        graph.subgraphs.insert((owner, name.into()), body);
+        graph.set_subgraph(owner, name, body);
     }
     let trip = constant(
         &mut graph,
@@ -91,7 +91,7 @@ fn package() -> anyhow::Result<tempfile::TempDir> {
     insert_op(&mut body, "Add", vec![carried, h], sum, &[]);
     body.add_output(cond_out);
     body.add_output(sum);
-    graph.subgraphs.insert((loop_node, "body".into()), body);
+    graph.set_subgraph(loop_node, "body", body);
     let signs = constant(
         &mut graph,
         "signs",

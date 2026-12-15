@@ -639,14 +639,14 @@ fn opcode(node: &Node, opset: u64) -> Option<Lowering> {
         Lowering::Elementwise { inputs, .. } => inputs,
         Lowering::MatMul => 2,
         Lowering::Layout(_) => 1,
-        Lowering::Concat => node.inputs.len(),
+        Lowering::Concat => node.inputs().len(),
     };
-    if !matches!(node.domain.as_str(), "" | "ai.onnx")
+    if !matches!(node.domain(), "" | "ai.onnx")
         || opset < minimum
         || inputs == 0
-        || node.inputs.len() != inputs
-        || node.inputs.iter().any(Option::is_none)
-        || node.outputs.len() != 1
+        || node.inputs().len() != inputs
+        || node.inputs().iter().any(Option::is_none)
+        || node.outputs().len() != 1
         || (!matches!(lowering, Lowering::Concat | Lowering::Layout(_))
             && node.op_type != "Gelu"
             && !node.attributes.is_empty())
@@ -1013,7 +1013,7 @@ impl ExecutionProvider for DriftProvider {
 
     fn claim_graph(&self, graph: &onnx_runtime_ir::Graph) -> Result<Vec<onnx_runtime_ir::NodeId>> {
         let mut claims: Vec<_> = graph
-            .nodes
+            .nodes()
             .values()
             .filter(|node| {
                 region::is_region(node)
@@ -1048,7 +1048,7 @@ impl ExecutionProvider for DriftProvider {
                     || image_decoder::claim(node, graph, graph.effective_opset(node).unwrap_or(0))
                         .is_some()
             })
-            .map(|node| node.id)
+            .map(|node| node.id())
             .collect();
         if let Some(compiler) = &self.graph_compiler {
             claims.extend(compiler.claim_graph(graph, &self.control_flow_leaf())?);
@@ -1146,12 +1146,12 @@ impl ExecutionProvider for DriftProvider {
             ));
         }
         if region::is_cast_view(request.node) {
-            let [Some(input)] = request.node.inputs.as_slice() else {
+            let [Some(input)] = request.node.inputs() else {
                 return Err(EpError::KernelFailed(
                     "ML Drift cast view requires one INT64 input".into(),
                 ));
             };
-            let [Some(output)] = request.node.outputs.as_slice() else {
+            let [Some(output)] = request.node.outputs() else {
                 return Err(EpError::KernelFailed(
                     "ML Drift cast view requires one FP32 output".into(),
                 ));
@@ -1193,8 +1193,8 @@ impl ExecutionProvider for DriftProvider {
             return KernelMatch::Supported {
                 workspace_planning: WorkspacePlanning::Metadata,
                 cost: onnx_runtime_ep_api::Cost::ZERO,
-                required_input_layouts: Some(vec![TensorLayout::contiguous(); node.inputs.len()]),
-                output_layouts: vec![TensorLayout::contiguous(); node.outputs.len()],
+                required_input_layouts: Some(vec![TensorLayout::contiguous(); node.inputs().len()]),
+                output_layouts: vec![TensorLayout::contiguous(); node.outputs().len()],
             };
         }
         if block_fp4_matmul::matches(node, opset) {
@@ -1204,7 +1204,7 @@ impl ExecutionProvider for DriftProvider {
             return KernelMatch::Supported {
                 workspace_planning: WorkspacePlanning::Metadata,
                 cost: onnx_runtime_ep_api::Cost::ZERO,
-                required_input_layouts: Some(vec![TensorLayout::contiguous(); node.inputs.len()]),
+                required_input_layouts: Some(vec![TensorLayout::contiguous(); node.inputs().len()]),
                 output_layouts: vec![TensorLayout::contiguous()],
             };
         }
@@ -1215,7 +1215,7 @@ impl ExecutionProvider for DriftProvider {
             return KernelMatch::Supported {
                 workspace_planning: WorkspacePlanning::Metadata,
                 cost: onnx_runtime_ep_api::Cost::ZERO,
-                required_input_layouts: Some(vec![TensorLayout::contiguous(); node.inputs.len()]),
+                required_input_layouts: Some(vec![TensorLayout::contiguous(); node.inputs().len()]),
                 output_layouts: vec![TensorLayout::contiguous(); 3],
             };
         }
@@ -1226,7 +1226,7 @@ impl ExecutionProvider for DriftProvider {
             return KernelMatch::Supported {
                 workspace_planning: WorkspacePlanning::Metadata,
                 cost: onnx_runtime_ep_api::Cost::ZERO,
-                required_input_layouts: Some(vec![TensorLayout::contiguous(); node.inputs.len()]),
+                required_input_layouts: Some(vec![TensorLayout::contiguous(); node.inputs().len()]),
                 output_layouts: vec![TensorLayout::contiguous()],
             };
         }
@@ -1250,8 +1250,8 @@ impl ExecutionProvider for DriftProvider {
             return KernelMatch::Supported {
                 workspace_planning: WorkspacePlanning::Metadata,
                 cost: onnx_runtime_ep_api::Cost::ZERO,
-                required_input_layouts: Some(vec![TensorLayout::contiguous(); node.inputs.len()]),
-                output_layouts: vec![TensorLayout::contiguous(); node.outputs.len()],
+                required_input_layouts: Some(vec![TensorLayout::contiguous(); node.inputs().len()]),
+                output_layouts: vec![TensorLayout::contiguous(); node.outputs().len()],
             };
         }
         if packed_ssm::matches(node, opset) {
@@ -1261,8 +1261,8 @@ impl ExecutionProvider for DriftProvider {
             return KernelMatch::Supported {
                 workspace_planning: WorkspacePlanning::Metadata,
                 cost: onnx_runtime_ep_api::Cost::ZERO,
-                required_input_layouts: Some(vec![TensorLayout::contiguous(); node.inputs.len()]),
-                output_layouts: vec![TensorLayout::contiguous(); node.outputs.len()],
+                required_input_layouts: Some(vec![TensorLayout::contiguous(); node.inputs().len()]),
+                output_layouts: vec![TensorLayout::contiguous(); node.outputs().len()],
             };
         }
         if causal_conv::matches(node, opset) {
@@ -1274,8 +1274,8 @@ impl ExecutionProvider for DriftProvider {
             return KernelMatch::Supported {
                 workspace_planning: WorkspacePlanning::Metadata,
                 cost: onnx_runtime_ep_api::Cost::ZERO,
-                required_input_layouts: Some(vec![TensorLayout::contiguous(); node.inputs.len()]),
-                output_layouts: vec![TensorLayout::contiguous(); node.outputs.len()],
+                required_input_layouts: Some(vec![TensorLayout::contiguous(); node.inputs().len()]),
+                output_layouts: vec![TensorLayout::contiguous(); node.outputs().len()],
             };
         }
         if deform_conv::matches(node) {
@@ -1285,7 +1285,7 @@ impl ExecutionProvider for DriftProvider {
             return KernelMatch::Supported {
                 workspace_planning: WorkspacePlanning::Metadata,
                 cost: onnx_runtime_ep_api::Cost::ZERO,
-                required_input_layouts: Some(vec![TensorLayout::contiguous(); node.inputs.len()]),
+                required_input_layouts: Some(vec![TensorLayout::contiguous(); node.inputs().len()]),
                 output_layouts: vec![TensorLayout::contiguous()],
             };
         }
@@ -1296,8 +1296,8 @@ impl ExecutionProvider for DriftProvider {
             return KernelMatch::Supported {
                 workspace_planning: WorkspacePlanning::Metadata,
                 cost: onnx_runtime_ep_api::Cost::ZERO,
-                required_input_layouts: Some(vec![TensorLayout::contiguous(); node.inputs.len()]),
-                output_layouts: vec![TensorLayout::contiguous(); node.outputs.len()],
+                required_input_layouts: Some(vec![TensorLayout::contiguous(); node.inputs().len()]),
+                output_layouts: vec![TensorLayout::contiguous(); node.outputs().len()],
             };
         }
         if random::matches(node) {
@@ -1339,7 +1339,7 @@ impl ExecutionProvider for DriftProvider {
             return KernelMatch::Supported {
                 workspace_planning: WorkspacePlanning::Metadata,
                 cost: onnx_runtime_ep_api::Cost::ZERO,
-                required_input_layouts: Some(vec![TensorLayout::contiguous(); node.inputs.len()]),
+                required_input_layouts: Some(vec![TensorLayout::contiguous(); node.inputs().len()]),
                 output_layouts: vec![TensorLayout::contiguous()],
             };
         }
@@ -1350,7 +1350,7 @@ impl ExecutionProvider for DriftProvider {
             return KernelMatch::Supported {
                 workspace_planning: WorkspacePlanning::Metadata,
                 cost: onnx_runtime_ep_api::Cost::ZERO,
-                required_input_layouts: Some(vec![TensorLayout::contiguous(); node.inputs.len()]),
+                required_input_layouts: Some(vec![TensorLayout::contiguous(); node.inputs().len()]),
                 output_layouts: vec![TensorLayout::contiguous()],
             };
         }
@@ -1361,8 +1361,8 @@ impl ExecutionProvider for DriftProvider {
             return KernelMatch::Supported {
                 workspace_planning: WorkspacePlanning::Metadata,
                 cost: onnx_runtime_ep_api::Cost::ZERO,
-                required_input_layouts: Some(vec![TensorLayout::contiguous(); node.inputs.len()]),
-                output_layouts: vec![TensorLayout::contiguous(); node.outputs.len()],
+                required_input_layouts: Some(vec![TensorLayout::contiguous(); node.inputs().len()]),
+                output_layouts: vec![TensorLayout::contiguous(); node.outputs().len()],
             };
         }
         if grouped_matmul::matches(node) {
@@ -1372,7 +1372,7 @@ impl ExecutionProvider for DriftProvider {
             return KernelMatch::Supported {
                 workspace_planning: WorkspacePlanning::Metadata,
                 cost: onnx_runtime_ep_api::Cost::ZERO,
-                required_input_layouts: Some(vec![TensorLayout::contiguous(); node.inputs.len()]),
+                required_input_layouts: Some(vec![TensorLayout::contiguous(); node.inputs().len()]),
                 output_layouts: vec![TensorLayout::contiguous()],
             };
         }
@@ -1385,7 +1385,7 @@ impl ExecutionProvider for DriftProvider {
             return KernelMatch::Supported {
                 workspace_planning: WorkspacePlanning::Metadata,
                 cost: onnx_runtime_ep_api::Cost::ZERO,
-                required_input_layouts: Some(vec![TensorLayout::contiguous(); node.inputs.len()]),
+                required_input_layouts: Some(vec![TensorLayout::contiguous(); node.inputs().len()]),
                 output_layouts: vec![TensorLayout::contiguous()],
             };
         }
@@ -1399,7 +1399,7 @@ impl ExecutionProvider for DriftProvider {
                     cost: onnx_runtime_ep_api::Cost::ZERO,
                     required_input_layouts: Some(vec![
                         TensorLayout::contiguous();
-                        node.inputs.len()
+                        node.inputs().len()
                     ]),
                     output_layouts: vec![TensorLayout::contiguous()],
                 }
@@ -1419,9 +1419,9 @@ impl ExecutionProvider for DriftProvider {
                     cost: onnx_runtime_ep_api::Cost::ZERO,
                     required_input_layouts: Some(vec![
                         TensorLayout::contiguous();
-                        node.inputs.len()
+                        node.inputs().len()
                     ]),
-                    output_layouts: vec![TensorLayout::contiguous(); node.outputs.len()],
+                    output_layouts: vec![TensorLayout::contiguous(); node.outputs().len()],
                 },
                 Err(error) => KernelMatch::unsupported(error.to_string()),
             };
@@ -1499,8 +1499,8 @@ impl ExecutionProvider for DriftProvider {
             return KernelMatch::Supported {
                 workspace_planning: WorkspacePlanning::Metadata,
                 cost: onnx_runtime_ep_api::Cost::ZERO,
-                required_input_layouts: Some(vec![TensorLayout::contiguous(); node.inputs.len()]),
-                output_layouts: vec![TensorLayout::contiguous(); node.outputs.len()],
+                required_input_layouts: Some(vec![TensorLayout::contiguous(); node.inputs().len()]),
+                output_layouts: vec![TensorLayout::contiguous(); node.outputs().len()],
             };
         }
         if axis_math::matches_scan(node) {
@@ -1563,7 +1563,7 @@ impl ExecutionProvider for DriftProvider {
             return KernelMatch::Supported {
                 workspace_planning: WorkspacePlanning::Metadata,
                 cost: onnx_runtime_ep_api::Cost::ZERO,
-                required_input_layouts: Some(vec![TensorLayout::contiguous(); node.inputs.len()]),
+                required_input_layouts: Some(vec![TensorLayout::contiguous(); node.inputs().len()]),
                 output_layouts: vec![TensorLayout::contiguous()],
             };
         }
@@ -1574,7 +1574,7 @@ impl ExecutionProvider for DriftProvider {
             return KernelMatch::Supported {
                 workspace_planning: WorkspacePlanning::Metadata,
                 cost: onnx_runtime_ep_api::Cost::ZERO,
-                required_input_layouts: Some(vec![TensorLayout::contiguous(); node.inputs.len()]),
+                required_input_layouts: Some(vec![TensorLayout::contiguous(); node.inputs().len()]),
                 output_layouts: vec![TensorLayout::contiguous()],
             };
         }
@@ -1585,7 +1585,7 @@ impl ExecutionProvider for DriftProvider {
             return KernelMatch::Supported {
                 workspace_planning: WorkspacePlanning::Metadata,
                 cost: onnx_runtime_ep_api::Cost::ZERO,
-                required_input_layouts: Some(vec![TensorLayout::contiguous(); node.inputs.len()]),
+                required_input_layouts: Some(vec![TensorLayout::contiguous(); node.inputs().len()]),
                 output_layouts: vec![TensorLayout::contiguous()],
             };
         }
@@ -1651,7 +1651,7 @@ impl ExecutionProvider for DriftProvider {
             return KernelMatch::Supported {
                 workspace_planning: WorkspacePlanning::Metadata,
                 cost: onnx_runtime_ep_api::Cost::ZERO,
-                required_input_layouts: Some(vec![TensorLayout::contiguous(); node.inputs.len()]),
+                required_input_layouts: Some(vec![TensorLayout::contiguous(); node.inputs().len()]),
                 output_layouts: vec![TensorLayout::contiguous()],
             };
         }
@@ -1662,8 +1662,8 @@ impl ExecutionProvider for DriftProvider {
             return KernelMatch::Supported {
                 workspace_planning: WorkspacePlanning::Metadata,
                 cost: onnx_runtime_ep_api::Cost::ZERO,
-                required_input_layouts: Some(vec![TensorLayout::contiguous(); node.inputs.len()]),
-                output_layouts: vec![TensorLayout::contiguous(); node.outputs.len()],
+                required_input_layouts: Some(vec![TensorLayout::contiguous(); node.inputs().len()]),
+                output_layouts: vec![TensorLayout::contiguous(); node.outputs().len()],
             };
         }
         if sum_to_shape::matches(node, opset) {
@@ -1722,7 +1722,7 @@ impl ExecutionProvider for DriftProvider {
             return KernelMatch::Supported {
                 workspace_planning: WorkspacePlanning::Metadata,
                 cost: onnx_runtime_ep_api::Cost::ZERO,
-                required_input_layouts: Some(vec![TensorLayout::contiguous(); node.inputs.len()]),
+                required_input_layouts: Some(vec![TensorLayout::contiguous(); node.inputs().len()]),
                 output_layouts: vec![TensorLayout::contiguous()],
             };
         }
@@ -1736,7 +1736,7 @@ impl ExecutionProvider for DriftProvider {
                 workspace_planning: WorkspacePlanning::Metadata,
                 cost: onnx_runtime_ep_api::Cost::ZERO,
                 required_input_layouts: Some(vec![TensorLayout::contiguous()]),
-                output_layouts: vec![TensorLayout::contiguous(); node.outputs.len()],
+                output_layouts: vec![TensorLayout::contiguous(); node.outputs().len()],
             };
         }
         if node.is_default_domain() && node.op_type == "NonMaxSuppression" {
@@ -1751,7 +1751,7 @@ impl ExecutionProvider for DriftProvider {
             return KernelMatch::Supported {
                 workspace_planning: WorkspacePlanning::Metadata,
                 cost: onnx_runtime_ep_api::Cost::ZERO,
-                required_input_layouts: Some(vec![TensorLayout::contiguous(); node.inputs.len()]),
+                required_input_layouts: Some(vec![TensorLayout::contiguous(); node.inputs().len()]),
                 output_layouts: vec![TensorLayout::contiguous()],
             };
         }
@@ -1765,7 +1765,7 @@ impl ExecutionProvider for DriftProvider {
             return KernelMatch::Supported {
                 workspace_planning: WorkspacePlanning::Metadata,
                 cost: onnx_runtime_ep_api::Cost::ZERO,
-                required_input_layouts: Some(vec![TensorLayout::contiguous(); node.inputs.len()]),
+                required_input_layouts: Some(vec![TensorLayout::contiguous(); node.inputs().len()]),
                 output_layouts: vec![TensorLayout::contiguous()],
             };
         }
@@ -1823,7 +1823,7 @@ impl ExecutionProvider for DriftProvider {
             return KernelMatch::Supported {
                 workspace_planning: WorkspacePlanning::Metadata,
                 cost: onnx_runtime_ep_api::Cost::ZERO,
-                required_input_layouts: Some(vec![TensorLayout::contiguous(); node.inputs.len()]),
+                required_input_layouts: Some(vec![TensorLayout::contiguous(); node.inputs().len()]),
                 output_layouts: vec![TensorLayout::contiguous()],
             };
         }
@@ -2018,7 +2018,7 @@ impl ExecutionProvider for DriftProvider {
                     cost: onnx_runtime_ep_api::Cost::ZERO,
                     required_input_layouts: Some(vec![
                         TensorLayout::contiguous();
-                        node.inputs.len()
+                        node.inputs().len()
                     ]),
                     output_layouts: vec![TensorLayout::contiguous()],
                 }
@@ -2031,16 +2031,16 @@ impl ExecutionProvider for DriftProvider {
             .map(|shape| as_static_shape(shape))
             .collect::<Option<Vec<_>>>();
         let supported = shapes.as_deref().is_some_and(|shapes| {
-            let float_inputs = dtypes.len() == node.inputs.len()
+            let float_inputs = dtypes.len() == node.inputs().len()
                 && dtypes.iter().all(|dtype| *dtype == DataType::Float32);
             if region::GatedOperation::parse(node, opset, shapes).is_some() {
                 return float_inputs;
             }
             if region::LinearAttentionGate::parse(node, opset, shapes).is_some() {
-                return dtypes.len() == node.inputs.len()
+                return dtypes.len() == node.inputs().len()
                     && dtypes
                         .iter()
-                        .zip(&node.inputs)
+                        .zip(node.inputs())
                         .all(|(dtype, slot)| slot.is_none() || *dtype == DataType::Float32);
             }
             if let Some(scatter) = scatter::Scatter::parse(node, opset, shapes) {
@@ -2221,8 +2221,8 @@ impl ExecutionProvider for DriftProvider {
         KernelMatch::Supported {
             workspace_planning: WorkspacePlanning::Metadata,
             cost: onnx_runtime_ep_api::Cost::ZERO,
-            required_input_layouts: Some(vec![TensorLayout::contiguous(); node.inputs.len()]),
-            output_layouts: vec![TensorLayout::contiguous(); node.outputs.len()],
+            required_input_layouts: Some(vec![TensorLayout::contiguous(); node.inputs().len()]),
+            output_layouts: vec![TensorLayout::contiguous(); node.outputs().len()],
         }
     }
 
@@ -2871,8 +2871,8 @@ impl ExecutionProvider for DriftProvider {
 fn metadata_op(node: &Node, opset: u64) -> bool {
     node.is_default_domain()
         && opset >= 1
-        && matches!(node.inputs.as_slice(), [Some(_)])
-        && matches!(node.outputs.as_slice(), [Some(_)])
+        && matches!(node.inputs(), [Some(_)])
+        && matches!(node.outputs(), [Some(_)])
         && match node.op_type.as_str() {
             "Shape" => node.attributes.iter().all(|(name, value)| {
                 opset >= 15 && matches!(name.as_str(), "start" | "end") && value.as_int().is_some()
@@ -3287,9 +3287,9 @@ mod tests {
         );
         assert_eq!(opcode(&node, 7).and_then(Lowering::code), Some(0));
         assert!(opcode(&node, 6).is_none());
-        node.domain = "private".into();
+        node.set_domain("private");
         assert!(opcode(&node, 18).is_none());
-        node.domain.clear();
+        node.set_domain("");
         node.op_type = "Mul".into();
         assert_eq!(opcode(&node, 18).and_then(Lowering::code), Some(1));
         node.attributes

@@ -29,19 +29,19 @@ pub fn qmoe_metadata(graph: &Graph, node: &Node) -> Vec<ExpertBankMetadata> {
     };
     let mut result = Vec::new();
     for (packed, scales, zero) in [(2, 3, 11), (5, 6, 12), (8, 9, 13)] {
-        if node.inputs.get(packed).copied().flatten().is_none() {
+        if node.inputs().get(packed).copied().flatten().is_none() {
             continue;
         }
-        let blocks = node.inputs.get(scales).copied().flatten().and_then(|v| {
+        let blocks = node.inputs().get(scales).copied().flatten().and_then(|v| {
             if let Some(weight) = graph.initializers().get(&v) {
                 (weight.dims().len() == 3).then(|| weight.dims()[2])
             } else {
-                let shape = &graph.values.get(v)?.shape();
+                let shape = &graph.values().get(v)?.shape();
                 (shape.len() == 3).then(|| shape[2].as_static()).flatten()
             }
         });
         for slot in [packed, scales, zero] {
-            let Some(value) = node.inputs.get(slot).copied().flatten() else {
+            let Some(value) = node.inputs().get(slot).copied().flatten() else {
                 continue;
             };
             let Some(weight) = graph.initializers().get(&value) else {
@@ -94,10 +94,10 @@ mod tests {
         let facts = qmoe_metadata(&graph, &node);
         assert_eq!(facts.len(), 4);
         assert!(facts.iter().all(|fact| fact.layout.experts == 3));
-        let source = node.inputs[3].unwrap();
+        let source = node.inputs()[3].unwrap();
         let cast = graph.create_value(DataType::Float32, static_shape([3, 8, 1]));
         graph.insert_node(Node::new(NodeId(0), "Cast", vec![Some(source)], vec![cast]));
-        node.inputs[3] = Some(cast);
+        node.set_input(3, Some(cast));
         let facts = qmoe_metadata(&graph, &node);
         assert_eq!(facts.len(), 3);
         assert!(
@@ -120,7 +120,7 @@ mod tests {
         assert_eq!(facts.len(), 2);
         assert!(
             facts.iter().all(
-                |fact| Some(fact.value) == node.inputs[5] || Some(fact.value) == node.inputs[6]
+                |fact| Some(fact.value) == node.inputs()[5] || Some(fact.value) == node.inputs()[6]
             )
         );
     }

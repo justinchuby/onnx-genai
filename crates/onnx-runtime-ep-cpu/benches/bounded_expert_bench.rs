@@ -104,7 +104,7 @@ fn main() {
         ],
         vec![ValueId(5)],
     );
-    node.domain = onnx_runtime_ir::RUNTIME_DOMAIN.into();
+    node.set_domain(onnx_runtime_ir::RUNTIME_DOMAIN);
     for (name, value) in [
         ("fc1_format", Attribute::String(b"mxfp4".to_vec())),
         ("fc2_format", Attribute::String(b"mxfp4".to_vec())),

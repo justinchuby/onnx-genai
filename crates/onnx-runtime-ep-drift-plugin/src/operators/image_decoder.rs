@@ -28,7 +28,7 @@ pub(super) fn claim(node: &Node, graph: &Graph, opset: u64) -> Option<DecodeImag
     if node.attributes.keys().any(|name| name != "pixel_format") {
         return None;
     }
-    let ([Some(input)], [Some(output)]) = (node.inputs.as_slice(), node.outputs.as_slice()) else {
+    let ([Some(input)], [Some(output)]) = (node.inputs(), node.outputs()) else {
         return None;
     };
     if graph.value(*input).dtype() != DataType::Uint8 || graph.value(*output).dtype() != DataType::Uint8

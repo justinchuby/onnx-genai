@@ -76,7 +76,7 @@ fn build_body() -> Graph {
 /// present-state and scan-output value ids (stable across the transform).
 fn build_hybrid() -> (Graph, ValueId, ValueId) {
     let mut g = Graph::new();
-    g.opset_imports.insert(String::new(), 18);
+    g.set_opset_import(String::new(), 18);
 
     let x = g.create_named_value("x", DataType::Float32, static_shape([1, 2, 4]));
     g.add_input(x);
@@ -103,7 +103,7 @@ fn build_hybrid() -> (Graph, ValueId, ValueId) {
     scan.attributes
         .insert("scan_output_axes".to_string(), Attribute::Ints(vec![0]));
     let scan = g.insert_node(scan);
-    g.subgraphs.insert((scan, "body".into()), build_body());
+    g.set_subgraph(scan, "body", build_body());
 
     g.add_output(present_state);
     g.add_output(scan_out);
@@ -129,7 +129,7 @@ fn permissive_inference_reconverges_over_inlined_scan_body() {
 
     // Sanity: the transform actually fired (Scan lowered to straight-line ops).
     assert!(
-        inlined.nodes.iter().all(|(_, n)| n.op_type != "Scan"),
+        inlined.nodes().iter().all(|(_, n)| n.op_type != "Scan"),
         "the eligible Scan should have been inlined away"
     );
     inlined
@@ -141,7 +141,7 @@ fn permissive_inference_reconverges_over_inlined_scan_body() {
     // inputs and initializers through the inlined nodes. Only sources (graph
     // inputs / initializers) keep their seed shapes.
     let produced: Vec<ValueId> = inlined
-        .values
+        .values()
         .iter()
         .filter(|(_, v)| v.producer().is_some())
         .map(|(vid, _)| vid)
@@ -151,7 +151,7 @@ fn permissive_inference_reconverges_over_inlined_scan_body() {
     }
 
     let registry = InferenceRegistry::default_registry();
-    let opsets = inlined.opset_imports.clone();
+    let opsets = inlined.opset_imports().clone();
     registry
         .infer_graph(&mut inlined, &opsets, MergePolicy::Permissive)
         .expect("Permissive shape inference must converge over the inlined graph");

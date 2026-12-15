@@ -366,7 +366,7 @@ mod tests {
     #[cfg(feature = "native-backend")]
     fn tiny_hybrid_native_decoder() -> onnx_runtime_session::InferenceSession {
         let mut graph = Graph::new();
-        graph.opset_imports.insert(String::new(), 11);
+        graph.set_opset_import(String::new(), 11);
         let batch = graph.intern_symbol("batch");
         let sequence = graph.intern_symbol("sequence");
         let total = graph.intern_symbol("total");
@@ -569,7 +569,7 @@ mod tests {
     #[cfg(feature = "native-backend")]
     pub(super) fn tiny_dense_native_decoder() -> onnx_runtime_session::InferenceSession {
         let mut graph = Graph::new();
-        graph.opset_imports.insert(String::new(), 11);
+        graph.set_opset_import(String::new(), 11);
         let batch = graph.intern_symbol("batch");
         let sequence = graph.intern_symbol("sequence");
         let total = graph.intern_symbol("total");
@@ -1083,7 +1083,7 @@ mod tests {
         use prost::Message;
 
         let mut graph = Graph::new();
-        graph.opset_imports.insert(String::new(), 17);
+        graph.set_opset_import(String::new(), 17);
         for (index, &(domain, op_type)) in nodes.iter().enumerate() {
             let output = graph.create_named_value(
                 format!("output_{index}"),
@@ -1091,7 +1091,7 @@ mod tests {
                 static_shape([]),
             );
             let mut node = Node::new(NodeId(index as u32), op_type, vec![], vec![output]);
-            node.domain = domain.to_string();
+            node.set_domain(domain);
             graph.insert_node(node);
             graph.add_output(output);
         }

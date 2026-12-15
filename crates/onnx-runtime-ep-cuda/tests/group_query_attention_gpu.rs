@@ -167,7 +167,7 @@ fn run_with_backend(
     backend: Option<GroupQueryAttentionBackend>,
 ) -> onnx_runtime_ep_api::Result<Vec<Vec<f32>>> {
     let mut graph = Graph::new();
-    graph.opset_imports.insert("com.microsoft".into(), 1);
+    graph.set_opset_import("com.microsoft", 1);
     let node_inputs = inputs
         .iter()
         .enumerate()
@@ -209,7 +209,7 @@ fn run_with_backend(
         node_inputs,
         node_outputs.clone(),
     );
-    node.domain = "com.microsoft".into();
+    node.set_domain("com.microsoft");
     for (name, value) in attrs {
         node.attributes.insert((*name).into(), value.clone());
     }
@@ -694,7 +694,7 @@ fn run_packed_step(
         Some((DataType::Int64, vec![1, seq])),
     ];
     let mut graph = Graph::new();
-    graph.opset_imports.insert("com.microsoft".into(), 1);
+    graph.set_opset_import("com.microsoft", 1);
     let node_inputs = input_specs
         .iter()
         .enumerate()
@@ -732,7 +732,7 @@ fn run_packed_step(
         node_inputs,
         node_outputs.clone(),
     );
-    node.domain = "com.microsoft".into();
+    node.set_domain("com.microsoft");
     node.attributes
         .insert("num_heads".into(), Attribute::Int(NUM_HEADS as i64));
     node.attributes
@@ -3713,7 +3713,7 @@ fn gqa_gpu_rejected_features_return_clear_errors() {
     // must be claimable; `unsupported_reason` rejects a node that is missing
     // `num_heads`/`kv_num_heads`, so a bare node is legitimately unsupported.
     let mut registered = Node::new(NodeId(0), "GroupQueryAttention", vec![], vec![]);
-    registered.domain = "com.microsoft".into();
+    registered.set_domain("com.microsoft");
     registered
         .attributes
         .insert("num_heads".into(), Attribute::Int(4));

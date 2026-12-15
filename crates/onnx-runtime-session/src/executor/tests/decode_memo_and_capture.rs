@@ -12,7 +12,7 @@ fn quarantined_op_type_is_forced_to_a_capture_recording_failed_seam() {
     use onnx_runtime_ir::{Attribute, static_shape};
 
     let mut graph = Graph::new();
-    graph.opset_imports.insert(String::new(), 13);
+    graph.set_opset_import(String::new(), 13);
     let x = graph.create_named_value("x", DataType::Int64, static_shape([4]));
     graph.add_input(x);
     let y = graph.create_named_value("y", DataType::Float32, static_shape([4]));
@@ -85,7 +85,7 @@ fn quarantined_op_type_is_forced_to_a_capture_recording_failed_seam() {
 #[test]
 fn set_graph_slot_is_non_resetting_and_per_slot_isolated() {
     let mut graph = Graph::new();
-    graph.opset_imports.insert(String::new(), 17);
+    graph.set_opset_import(String::new(), 17);
     let x = graph.create_named_value("x", DataType::Int64, static_shape([4]));
     graph.add_input(x);
     let y = graph.create_named_value("y", DataType::Float32, static_shape([4]));
@@ -162,7 +162,7 @@ struct DecodeMemoIds {
 fn decode_memo_test_graph() -> (Graph, DecodeMemoIds) {
     use onnx_runtime_ir::TensorData;
     let mut graph = Graph::new();
-    graph.opset_imports.insert(String::new(), 17);
+    graph.set_opset_import(String::new(), 17);
     let batch = graph.intern_symbol("batch");
     let seq = graph.intern_symbol("seq");
 
@@ -361,7 +361,7 @@ fn decode_plan_memo_fires_on_persistent_kv_bindings() {
     // KV-like length-variant spine: kv[L] -> Relu -> kvout[L], aliased into
     // one persistent device buffer. Static invariant tail: y[4] * w[4].
     let mut graph = Graph::new();
-    graph.opset_imports.insert(String::new(), 17);
+    graph.set_opset_import(String::new(), 17);
     let l = graph.intern_symbol("L");
     let kv = graph.create_named_value("kv", DataType::Float32, vec![l.into()]);
     graph.add_input(kv);
@@ -461,7 +461,7 @@ fn decode_plan_memo_fires_on_persistent_kv_bindings() {
 fn stage2_view_graph() -> (Graph, ValueId) {
     use onnx_runtime_ir::{TensorData, static_shape};
     let mut graph = Graph::new();
-    graph.opset_imports.insert(String::new(), 17);
+    graph.set_opset_import(String::new(), 17);
     let l = graph.intern_symbol("L");
     let kv = graph.create_named_value("kv", DataType::Float32, vec![l.into()]);
     graph.add_input(kv);
@@ -739,7 +739,7 @@ fn kernel_prebinding_fast_path_fires_on_static_graph() {
     use super::PREBIND_FAST_PATH_TEST_HITS;
 
     let mut graph = Graph::new();
-    graph.opset_imports.insert(String::new(), 17);
+    graph.set_opset_import(String::new(), 17);
     let a = graph.create_named_value("a", DataType::Float32, static_shape([4]));
     let b = graph.create_named_value("b", DataType::Float32, static_shape([4]));
     graph.add_input(a);
@@ -807,7 +807,7 @@ fn kernel_prebinding_fallback_fires_on_shape_change() {
     use onnx_runtime_ir::SymbolId;
 
     let mut graph = Graph::new();
-    graph.opset_imports.insert(String::new(), 17);
+    graph.set_opset_import(String::new(), 17);
 
     // Dynamic first dim (simulates sequence length changes).
     let seq_sym = graph.intern_symbol("seq");
@@ -891,7 +891,7 @@ fn scan_inline_test_graph(steps: usize) -> Graph {
     const W: usize = 3;
 
     let mut body = Graph::new();
-    body.opset_imports.insert(String::new(), 17);
+    body.set_opset_import(String::new(), 17);
     let state = body.create_named_value("state", DataType::Float32, static_shape([W]));
     let x = body.create_named_value("x", DataType::Float32, static_shape([W]));
     let y = body.create_named_value("y", DataType::Float32, static_shape([W]));
@@ -923,7 +923,7 @@ fn scan_inline_test_graph(steps: usize) -> Graph {
     body.add_output(scan_out);
 
     let mut graph = Graph::new();
-    graph.opset_imports.insert(String::new(), 17);
+    graph.set_opset_import(String::new(), 17);
     let initial = init_inline(&mut graph, "initial", &[W], vec![0.0; W]);
     let x_in = graph.create_named_value("X", DataType::Float32, static_shape([steps, W]));
     let y_in = graph.create_named_value("Y", DataType::Float32, static_shape([steps, W]));
@@ -941,7 +941,7 @@ fn scan_inline_test_graph(steps: usize) -> Graph {
     scan.attributes
         .insert("num_scan_inputs".to_string(), Attribute::Int(2));
     let scan_id = graph.insert_node(scan);
-    graph.subgraphs.insert((scan_id, "body".into()), body);
+    graph.set_subgraph(scan_id, "body", body);
     graph.add_output(final_state);
     graph.add_output(scan_output);
     graph
@@ -1047,7 +1047,7 @@ fn recurrent_state_graph() -> Graph {
     const W: usize = 3;
 
     let mut body = Graph::new();
-    body.opset_imports.insert(String::new(), 17);
+    body.set_opset_import(String::new(), 17);
     let state = body.create_named_value("state", DataType::Float32, static_shape([W]));
     let scan_in = body.create_named_value("scan_in", DataType::Float32, static_shape([W]));
     body.add_input(state);
@@ -1070,7 +1070,7 @@ fn recurrent_state_graph() -> Graph {
     body.add_output(y);
 
     let mut g = Graph::new();
-    g.opset_imports.insert(String::new(), 17);
+    g.set_opset_import(String::new(), 17);
     let seq = g.intern_symbol("seq");
     let past_state = g.create_named_value("past_state", DataType::Float32, static_shape([W]));
     g.add_input(past_state);
@@ -1091,7 +1091,7 @@ fn recurrent_state_graph() -> Graph {
     scan.attributes
         .insert("num_scan_inputs".to_string(), Attribute::Int(1));
     let scan_id = g.insert_node(scan);
-    g.subgraphs.insert((scan_id, "body".into()), body);
+    g.set_subgraph(scan_id, "body", body);
     g.add_output(present_state);
     g.add_output(scan_out);
     g
@@ -1123,7 +1123,7 @@ fn decode_inline_sibling_is_byte_exact_with_scan_and_preserves_state() {
 
     // The sibling is a distinct plan with the Scan lowered away.
     assert!(
-        !sib.graph.nodes.iter().any(|(_, n)| n.op_type == "Scan"),
+        !sib.graph.nodes().iter().any(|(_, n)| n.op_type == "Scan"),
         "decode-inline sibling must have no Scan node"
     );
 
@@ -1286,7 +1286,7 @@ fn decode_inline_sibling_preserves_state_output_order_and_resolves_shapes() {
 fn decode_inline_sibling_none_for_dense_graph() {
     use onnx_runtime_ir::static_shape;
     let mut g = Graph::new();
-    g.opset_imports.insert(String::new(), 17);
+    g.set_opset_import(String::new(), 17);
     let x = g.create_named_value("x", DataType::Float32, static_shape([2, 4]));
     g.add_input(x);
     let y = g.create_named_value("y", DataType::Float32, static_shape([2, 4]));
@@ -1312,7 +1312,7 @@ fn an_external_buffer_is_used_in_place_rather_than_copied() {
     use onnx_runtime_ir::static_shape;
 
     let mut graph = Graph::new();
-    graph.opset_imports.insert(String::new(), 17);
+    graph.set_opset_import(String::new(), 17);
     let kv = graph.create_named_value("kv", DataType::Float32, static_shape([4]));
     graph.add_input(kv);
     let kvout = graph.create_named_value("kvout", DataType::Float32, static_shape([4]));
@@ -1375,7 +1375,7 @@ fn an_undersized_external_buffer_is_refused_with_the_size_it_needed() {
     use onnx_runtime_ir::static_shape;
 
     let mut graph = Graph::new();
-    graph.opset_imports.insert(String::new(), 17);
+    graph.set_opset_import(String::new(), 17);
     let kv = graph.create_named_value("kv", DataType::Float32, static_shape([4]));
     graph.add_input(kv);
     let kvout = graph.create_named_value("kvout", DataType::Float32, static_shape([4]));
@@ -1436,7 +1436,7 @@ fn a_null_external_buffer_is_refused() {
     use onnx_runtime_ir::static_shape;
 
     let mut graph = Graph::new();
-    graph.opset_imports.insert(String::new(), 17);
+    graph.set_opset_import(String::new(), 17);
     let kv = graph.create_named_value("kv", DataType::Float32, static_shape([4]));
     graph.add_input(kv);
     let kvout = graph.create_named_value("kvout", DataType::Float32, static_shape([4]));
@@ -1479,7 +1479,7 @@ fn an_external_buffer_can_be_bound_as_an_output_only() {
     use onnx_runtime_ir::static_shape;
 
     let mut graph = Graph::new();
-    graph.opset_imports.insert(String::new(), 17);
+    graph.set_opset_import(String::new(), 17);
     let x = graph.create_named_value("x", DataType::Float32, static_shape([4]));
     graph.add_input(x);
     let y = graph.create_named_value("y", DataType::Float32, static_shape([4]));
@@ -1540,7 +1540,7 @@ fn an_external_output_binding_for_a_producer_less_value_is_seeded_every_run() {
     use onnx_runtime_ir::{TensorData, static_shape};
 
     let mut graph = Graph::new();
-    graph.opset_imports.insert(String::new(), 17);
+    graph.set_opset_import(String::new(), 17);
     let x = graph.create_named_value("x", DataType::Float32, static_shape([3]));
     graph.add_input(x);
 
@@ -1612,7 +1612,7 @@ fn an_external_buffer_bound_to_nothing_is_refused() {
     use onnx_runtime_ir::static_shape;
 
     let mut graph = Graph::new();
-    graph.opset_imports.insert(String::new(), 17);
+    graph.set_opset_import(String::new(), 17);
     let x = graph.create_named_value("x", DataType::Float32, static_shape([4]));
     graph.add_input(x);
     let y = graph.create_named_value("y", DataType::Float32, static_shape([4]));
@@ -1651,7 +1651,7 @@ fn a_misaligned_external_buffer_is_refused() {
     use onnx_runtime_ir::static_shape;
 
     let mut graph = Graph::new();
-    graph.opset_imports.insert(String::new(), 17);
+    graph.set_opset_import(String::new(), 17);
     let kv = graph.create_named_value("kv", DataType::Float32, static_shape([4]));
     graph.add_input(kv);
     let kvout = graph.create_named_value("kvout", DataType::Float32, static_shape([4]));
@@ -1701,7 +1701,7 @@ fn a_misaligned_external_buffer_is_refused() {
 #[test]
 fn gqa_fixed_capacity_kv_seq_symbol_is_pinned_and_admits_the_node() {
     let mut graph = Graph::new();
-    graph.opset_imports.insert(String::new(), 17);
+    graph.set_opset_import(String::new(), 17);
 
     let sym = Dim::Symbolic;
     let st = Dim::Static;
@@ -1755,7 +1755,7 @@ fn gqa_fixed_capacity_kv_seq_symbol_is_pinned_and_admits_the_node() {
         ],
         vec![attn_out, present_key, present_value],
     );
-    gqa.domain = "com.microsoft".to_string();
+    gqa.set_domain("com.microsoft");
     graph.insert_node(gqa.clone());
 
     let kv_out = graph.create_named_value(
@@ -1822,7 +1822,7 @@ fn gqa_fixed_capacity_kv_seq_symbol_is_pinned_and_admits_the_node() {
 #[test]
 fn growing_kv_paths_are_not_pinned_and_stay_vetoed() {
     let mut graph = Graph::new();
-    graph.opset_imports.insert(String::new(), 17);
+    graph.set_opset_import(String::new(), 17);
 
     let sym = Dim::Symbolic;
     let st = Dim::Static;
@@ -1880,7 +1880,7 @@ fn growing_kv_paths_are_not_pinned_and_stay_vetoed() {
         vec![Some(csa_q)],
         vec![csa_q, csa_records_out, csa_q, csa_records_out],
     );
-    csa.domain = "com.microsoft".to_string();
+    csa.set_domain("com.microsoft");
     graph.insert_node(csa);
 
     let pinned = collect_capacity_pinned_kv_symbols(&graph);
@@ -1907,8 +1907,8 @@ fn growing_kv_paths_are_not_pinned_and_stay_vetoed() {
 #[test]
 fn executor_pin_fixed_capacity_kv_admits_gqa() {
     let mut graph = Graph::new();
-    graph.opset_imports.insert(String::new(), 17);
-    graph.opset_imports.insert("com.microsoft".into(), 1);
+    graph.set_opset_import(String::new(), 17);
+    graph.set_opset_import("com.microsoft", 1);
 
     let sym = Dim::Symbolic;
     let st = Dim::Static;
@@ -1954,11 +1954,11 @@ fn executor_pin_fixed_capacity_kv_admits_gqa() {
         vec![Some(q), Some(q), Some(q), Some(past_key), Some(past_value)],
         vec![attn_out, present_key, present_value],
     );
-    gqa.domain = "com.microsoft".to_string();
+    gqa.set_domain("com.microsoft");
     gqa.attributes.insert("num_heads".into(), Attribute::Int(8));
     gqa.attributes
         .insert("kv_num_heads".into(), Attribute::Int(2));
-    let gqa_node_id = gqa.id;
+    let gqa_node_id = gqa.id();
     graph.insert_node(gqa);
     let shape_out = graph.create_named_value("past_shape", DataType::Int64, vec![st(4)]);
     graph.add_output(shape_out);
@@ -2000,7 +2000,7 @@ fn executor_pin_fixed_capacity_kv_admits_gqa() {
         let (_, key) = exec
             .cache
             .get_or_create(
-                node.id,
+                node.id(),
                 &node,
                 &[vec![1, 2, 16, 128]],
                 &[DataType::Float32],
@@ -2083,7 +2083,7 @@ fn einsum_lowered_weight_owner_is_shared_by_shapes_and_isolated_by_sessions() {
     let provider: Arc<dyn ExecutionProvider> =
         Arc::new(CpuExecutionProvider::initialized_with_resources(resources).unwrap());
     let mut graph = Graph::new();
-    graph.opset_imports.insert(String::new(), 17);
+    graph.set_opset_import(String::new(), 17);
     let rows = graph.create_symbol(None);
     let a = graph.create_named_value(
         "a",
@@ -2128,7 +2128,7 @@ fn einsum_lowered_weight_owner_is_shared_by_shapes_and_isolated_by_sessions() {
     assert!(
         first
             .graph
-            .nodes
+            .nodes()
             .values()
             .any(|node| node.op_type == "Einsum"),
         "regression must exercise the native Einsum lowering"
@@ -2274,7 +2274,7 @@ mod einsum_workspace_tests {
     fn sequential_reductions_use_one_prepared_peak_without_weight_retention() {
         let fixture = Fixture::new(24);
         let mut graph = Graph::new();
-        graph.opset_imports.insert(String::new(), 17);
+        graph.set_opset_import(String::new(), 17);
         let input = graph.create_named_value("input", DataType::Float32, static_shape([2, 3, 4]));
         let middle = graph.create_named_value("middle", DataType::Float32, static_shape([2, 3]));
         let output = graph.create_named_value("output", DataType::Float32, static_shape([2]));
@@ -2341,18 +2341,16 @@ mod einsum_workspace_tests {
         branch.add_output(output);
         branch.insert_node(einsum(0, input, output, "ij->j"));
         let mut graph = Graph::new();
-        graph.opset_imports.insert(String::new(), 17);
+        graph.set_opset_import(String::new(), 17);
         let cond = graph.create_named_value("cond", DataType::Bool, static_shape([]));
         graph.add_input(cond);
         let output = graph.create_named_value("output", DataType::Float32, static_shape([2]));
         graph.add_output(output);
         graph.insert_node(Node::new(NodeId(0), "If", vec![Some(cond)], vec![output]));
         graph
-            .subgraphs
-            .insert((NodeId(0), "then_branch".into()), branch.clone());
+            .set_subgraph(NodeId(0), "then_branch", branch.clone());
         graph
-            .subgraphs
-            .insert((NodeId(0), "else_branch".into()), branch);
+            .set_subgraph(NodeId(0), "else_branch", branch);
         let mut executor = Executor::build(
             graph,
             Arc::new(WeightStore::new()),
@@ -2475,7 +2473,7 @@ fn check_qlinear_prepared_graph_peak(plugin_fallback: bool) {
         cpu.clone()
     };
     let mut graph = Graph::new();
-    graph.opset_imports.insert(String::new(), 17);
+    graph.set_opset_import(String::new(), 17);
     let rows = graph.create_symbol(None);
     let row_shape = |width| vec![Dim::Symbolic(rows), Dim::Static(width)];
     let a = graph.create_named_value("a", DataType::Uint8, row_shape(3));
@@ -2628,18 +2626,16 @@ fn nested_gemm_workspace_graph() -> Graph {
         .insert("transA".into(), onnx_runtime_ir::Attribute::Int(1));
     branch.insert_node(gemm);
     let mut graph = Graph::new();
-    graph.opset_imports.insert(String::new(), 17);
+    graph.set_opset_import(String::new(), 17);
     let cond = graph.create_named_value("cond", DataType::Bool, static_shape([]));
     graph.add_input(cond);
     let output = graph.create_named_value("out", DataType::Float32, static_shape([2, 2]));
     graph.add_output(output);
     graph.insert_node(Node::new(NodeId(0), "If", vec![Some(cond)], vec![output]));
     graph
-        .subgraphs
-        .insert((NodeId(0), "then_branch".into()), branch.clone());
+        .set_subgraph(NodeId(0), "then_branch", branch.clone());
     graph
-        .subgraphs
-        .insert((NodeId(0), "else_branch".into()), branch);
+        .set_subgraph(NodeId(0), "else_branch", branch);
     graph
 }
 
@@ -2821,7 +2817,7 @@ fn sequential_gemm_layouts_share_managed_peak_and_reuse_on_next_run() {
     .unwrap();
     let ep = Arc::new(CpuExecutionProvider::initialized_with_resources(resources).unwrap());
     let mut graph = Graph::new();
-    graph.opset_imports.insert(String::new(), 17);
+    graph.set_opset_import(String::new(), 17);
     let a = graph.create_named_value("a", DataType::Float32, static_shape([3, 2]));
     let b = graph.create_named_value("b", DataType::Float32, static_shape([3, 4]));
     let c = graph.create_named_value("c", DataType::Float32, static_shape([2, 3]));
@@ -2902,7 +2898,7 @@ fn cpu_fixture_workspace(
     output_shape: &[usize],
 ) -> WorkspaceRequirement {
     let node = graph.node(node_id);
-    assert_eq!(node.inputs.len(), inputs.len());
+    assert_eq!(node.inputs().len(), inputs.len());
     let shapes = inputs
         .iter()
         .map(|tensor| tensor.shape.clone())
@@ -2928,7 +2924,7 @@ fn cpu_fixture_workspace(
         .iter()
         .map(|view| TensorMetadata::new(view.dtype, view.shape, true))
         .collect::<Vec<_>>();
-    let dtype = graph.value(node.outputs[0].unwrap()).dtype();
+    let dtype = graph.value(node.outputs()[0].unwrap()).dtype();
     let mut storage =
         vec![0u128; (output_shape.iter().product::<usize>() * dtype.byte_size()).div_ceil(16)];
     let output_strides = compute_contiguous_strides(output_shape).unwrap();
@@ -2945,7 +2941,7 @@ fn cpu_fixture_workspace(
         .unwrap();
     kernel.set_constant_inputs(
         &node
-            .inputs
+            .inputs()
             .iter()
             .map(|input| input.is_some_and(|id| graph.initializers().contains_key(&id)))
             .collect::<Vec<_>>(),
@@ -2975,7 +2971,7 @@ fn check_sequential_nbits_funded_peak() {
         ProcessMemoryManager,
     };
     let mut graph = Graph::new();
-    graph.opset_imports.insert("com.microsoft".into(), 1);
+    graph.set_opset_import("com.microsoft", 1);
     let a = graph.create_named_value("a", DataType::Float16, static_shape([2, 16]));
     let b = graph.create_named_value("b", DataType::Uint8, static_shape([8, 1, 8]));
     let c = graph.create_named_value("c", DataType::Uint8, static_shape([2, 1, 8]));
@@ -2996,7 +2992,7 @@ fn check_sequential_nbits_funded_peak() {
             vec![Some(lhs), Some(rhs), Some(scales)],
             vec![out],
         );
-        node.domain = "com.microsoft".into();
+        node.set_domain("com.microsoft");
         for (name, value) in [("K", k), ("N", n), ("bits", 4), ("block_size", 16)] {
             node.attributes
                 .insert(name.into(), onnx_runtime_ir::Attribute::Int(value));
@@ -3132,7 +3128,7 @@ fn check_sequential_nbits_funded_peak() {
 
 fn minimal_workspace_executor() -> Executor {
     let mut graph = Graph::new();
-    graph.opset_imports.insert(String::new(), 17);
+    graph.set_opset_import(String::new(), 17);
     let a = graph.create_named_value("a", DataType::Float32, static_shape([1]));
     graph.add_input(a);
     let out = graph.create_named_value("out", DataType::Float32, static_shape([1]));
@@ -3350,7 +3346,7 @@ fn prepare_workspace_exact_resolution_is_unchanged() {
 #[test]
 fn prepare_workspace_resolves_reshape_flatten_chain_exactly() {
     let mut graph = Graph::new();
-    graph.opset_imports.insert(String::new(), 17);
+    graph.set_opset_import(String::new(), 17);
     let batch = graph.create_symbol(Some("batch".into()));
     let seq = graph.create_symbol(Some("sequence_len".into()));
     let flat = graph.create_symbol(Some("batch_times_sequence".into()));
@@ -3449,7 +3445,7 @@ fn sequence_promotion_never_retains_a_borrowed_input_alias() {
     use onnx_runtime_ir::{TensorData, WeightRef, static_shape};
 
     let mut graph = Graph::new();
-    graph.opset_imports.insert(String::new(), 17);
+    graph.set_opset_import(String::new(), 17);
     let input = graph.create_named_value("input", DataType::Float32, static_shape([2]));
     graph.add_input(input);
     let zero = graph.create_named_value("zero", DataType::Int64, static_shape([]));

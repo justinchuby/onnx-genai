@@ -19,9 +19,9 @@ pub(super) fn parse(node: &Node, opset: u64, rank: usize) -> Option<DftMode> {
         || node.op_type != "STFT"
         || opset < 17
         || rank != 3
-        || !(2..=4).contains(&node.inputs.len())
-        || !matches!(node.inputs[..2], [Some(_), Some(_)])
-        || !matches!(node.outputs.as_slice(), [Some(_)])
+        || !(2..=4).contains(&node.inputs().len())
+        || !matches!(node.inputs()[..2], [Some(_), Some(_)])
+        || !matches!(node.outputs(), [Some(_)])
         || node.attributes.keys().any(|key| key != "onesided")
     {
         return None;
@@ -35,9 +35,9 @@ pub(super) fn parse(node: &Node, opset: u64, rank: usize) -> Option<DftMode> {
 
 pub(super) fn supports(node: &Node, dtypes: &[DataType]) -> bool {
     dtypes.first() == Some(&DataType::Float32)
-        && dtypes.len() == node.inputs.len()
+        && dtypes.len() == node.inputs().len()
         && node
-            .inputs
+            .inputs()
             .iter()
             .zip(dtypes)
             .enumerate()

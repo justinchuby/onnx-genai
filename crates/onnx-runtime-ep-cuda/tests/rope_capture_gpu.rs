@@ -51,7 +51,7 @@ fn require_cuda() -> CudaExecutionProvider {
 
 fn standalone_rope_kernel(ep: &CudaExecutionProvider) -> Box<dyn Kernel> {
     let mut graph = Graph::new();
-    graph.opset_imports.insert(String::new(), 23);
+    graph.set_opset_import(String::new(), 23);
     let x = graph.create_named_value(
         "decode_hidden_states",
         DataType::Float16,

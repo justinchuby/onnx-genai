@@ -19,7 +19,7 @@ pub(super) fn check_affine_expert_source(use_mlx: bool, funded: bool) {
         .into_iter()
         .rfind(|&id| fixture.graph.node(id).op_type == "GroupedMatMul")
         .unwrap();
-    let down = fixture.graph.node(down).outputs[0].unwrap();
+    let down = fixture.graph.node(down).outputs()[0].unwrap();
     let first = fixture
         .graph
         .topological_order()
@@ -27,7 +27,7 @@ pub(super) fn check_affine_expert_source(use_mlx: bool, funded: bool) {
         .into_iter()
         .find(|&id| fixture.graph.node(id).op_type == "GroupedMatMul")
         .unwrap();
-    let first = fixture.graph.node(first).outputs[0].unwrap();
+    let first = fixture.graph.node(first).outputs()[0].unwrap();
     let mut original = unfused_reference(&fixture.graph, fixture.banks);
     let selected_output = original.outputs().len();
     original.add_output(fixture.selected);
@@ -37,19 +37,19 @@ pub(super) fn check_affine_expert_source(use_mlx: bool, funded: bool) {
     original.add_output(first);
     let routing = fixture
         .graph
-        .nodes
+        .nodes()
         .values()
         .find(|node| node.op_type == "Softmax")
         .unwrap()
-        .outputs[0]
+        .outputs()[0]
         .unwrap();
     let active = fixture
         .graph
-        .nodes
+        .nodes()
         .values()
         .find(|node| node.op_type == "Greater")
         .unwrap()
-        .outputs[0]
+        .outputs()[0]
         .unwrap();
     let routing_output = original.outputs().len();
     original.add_output(routing);
@@ -64,7 +64,7 @@ pub(super) fn check_affine_expert_source(use_mlx: bool, funded: bool) {
         .run(&mut fused, &PassContext::new())
         .unwrap();
     let nodes: Vec<_> = fused
-        .nodes
+        .nodes()
         .values()
         .filter(|node| node.op_type == onnx_runtime_ir::routed_moe::OP)
         .collect();
@@ -200,10 +200,10 @@ pub(super) fn check_affine_expert_source(use_mlx: bool, funded: bool) {
                 .unwrap()
                 .claim_graph(&fused)
                 .unwrap()
-                .contains(&source_node.id),
+                .contains(&source_node.id()),
             "native leaf forks must retain explicit expert placement"
         );
-        let kernel = compile(&fused, source_node.id, &configured);
+        let kernel = compile(&fused, source_node.id(), &configured);
         assert!(
             kernel.routed_program().is_some(),
             "factory must finish an actual routed kernel"
@@ -219,7 +219,7 @@ pub(super) fn check_affine_expert_source(use_mlx: bool, funded: bool) {
         };
         let executor = build_session(fused.clone(), configured.clone());
         let mut nested_graph = Graph::new();
-        nested_graph.opset_imports = fused.opset_imports.clone();
+        nested_graph.set_opset_imports(fused.opset_imports().clone());
         let condition =
             nested_graph.create_named_value("condition", DataType::Bool, static_shape([]));
         nested_graph.add_input(condition);
@@ -245,11 +245,9 @@ pub(super) fn check_affine_expert_source(use_mlx: bool, funded: bool) {
         let mut branch = fused.clone();
         branch.set_inputs(vec![]);
         nested_graph
-            .subgraphs
-            .insert((owner, "then_branch".into()), branch.clone());
+            .set_subgraph(owner, "then_branch", branch.clone());
         nested_graph
-            .subgraphs
-            .insert((owner, "else_branch".into()), branch);
+            .set_subgraph(owner, "else_branch", branch);
         let nested = build_session(nested_graph, configured);
         Some((kernel, executor, nested))
     };
@@ -302,7 +300,7 @@ pub(super) fn check_affine_expert_source(use_mlx: bool, funded: bool) {
                                 // deliberately zero down-projection expert.
                                 // Native experts remain nonzero, with the full
                                 // original standard graph as the final-Y oracle.
-                                let blocks = fused.value(source_node.inputs[6].unwrap()).shape()[2]
+                                let blocks = fused.value(source_node.inputs()[6].unwrap()).shape()[2]
                                     .as_static()
                                     .unwrap();
                                 let block = (i % shape[2]) / (shape[2] / blocks);
@@ -382,7 +380,7 @@ pub(super) fn check_affine_expert_source(use_mlx: bool, funded: bool) {
             let name = fused.value(id).name.as_ref().unwrap();
             &inputs.iter().find(|(key, _)| key == name).unwrap().1
         };
-        let x = source(source_node.inputs[0].unwrap()).to_vec_f32();
+        let x = source(source_node.inputs()[0].unwrap()).to_vec_f32();
         let tile_rows = [2, 3, 1, 2, 3][iteration];
         for start in (0..3).step_by(tile_rows) {
             for group in routes.groups() {
@@ -402,7 +400,7 @@ pub(super) fn check_affine_expert_source(use_mlx: bool, funded: bool) {
                     .collect();
                 let mut tensors = vec![Tensor::from_f32(&[slots.len(), 48], &gathered).unwrap()];
                 for operand in body.operands() {
-                    let bank = source(source_node.inputs[operand.source().get()].unwrap());
+                    let bank = source(source_node.inputs()[operand.source().get()].unwrap());
                     let bytes = operand.expert_bytes();
                     tensors.push(
                         Tensor::from_raw(
@@ -519,7 +517,7 @@ pub(super) fn check_affine_expert_source(use_mlx: bool, funded: bool) {
         }
         if let Some((kernel, executor, nested)) = &mut mixed {
             let tensors: Vec<_> = source_node
-                .inputs
+                .inputs()
                 .iter()
                 .map(|id| source(id.unwrap()))
                 .collect();
@@ -1245,7 +1243,7 @@ fn routed_expert_target_is_strict_and_does_not_change_default_cpu_encoding_suppo
         .run(&mut graph, &PassContext::new())
         .unwrap();
     let node = graph
-        .nodes
+        .nodes()
         .values()
         .find(|node| node.op_type == onnx_runtime_ir::routed_moe::OP)
         .unwrap();
@@ -1275,10 +1273,10 @@ fn routed_expert_target_is_strict_and_does_not_change_default_cpu_encoding_suppo
         0
     );
     let shapes: Vec<_> = node
-        .inputs
+        .inputs()
         .iter()
         .map(|id| {
-            id.map(|id| onnx_runtime_ir::as_static_shape(&graph.value(id).shape()).unwrap())
+            id.map(|id| onnx_runtime_ir::as_static_shape(graph.value(id).shape()).unwrap())
                 .unwrap_or_default()
         })
         .collect();
@@ -1331,7 +1329,7 @@ fn routed_expert_empty_batch_uses_no_workspace_or_body_calls() {
         .run(&mut graph, &PassContext::new())
         .unwrap();
     let node = graph
-        .nodes
+        .nodes()
         .values()
         .find(|node| node.op_type == onnx_runtime_ir::routed_moe::OP)
         .unwrap();
@@ -1349,9 +1347,9 @@ fn routed_expert_empty_batch_uses_no_workspace_or_body_calls() {
             onnx_runtime_ep_api::ExpertPlacementPolicy::StaticEligible,
         )
         .unwrap();
-    let kernel = compile(&graph, node.id, &configured);
+    let kernel = compile(&graph, node.id(), &configured);
     let tensors: Vec<_> = node
-        .inputs
+        .inputs()
         .iter()
         .map(|id| {
             let value = graph.value(id.unwrap());

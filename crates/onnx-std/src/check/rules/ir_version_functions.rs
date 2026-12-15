@@ -65,12 +65,12 @@ impl ValidationRule for IrVersionFeatureRule {
     fn check(&self, model: &Model, _ctx: &ValidationContext) -> Vec<Violation> {
         let ir_version = model.metadata.ir_version;
         let mut violations = Vec::new();
-        if ir_version >= 3 && model.graph.opset_imports.is_empty() {
+        if ir_version >= 3 && model.graph.opset_imports().is_empty() {
             violations.push(model_violation(
                 self.id(),
                 format!("model with IR version {ir_version} must specify opset_import"),
             ));
-        } else if ir_version < 3 && !model.graph.opset_imports.is_empty() {
+        } else if ir_version < 3 && !model.graph.opset_imports().is_empty() {
             violations.push(model_violation(
                 self.id(),
                 "models with IR version below 3 must not specify opset_import",

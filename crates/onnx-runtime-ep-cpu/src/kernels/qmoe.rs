@@ -149,7 +149,7 @@ impl KernelFactory for QMoEFactory {
 
     fn weight_delivery(&self, node: &Node) -> onnx_runtime_ep_api::NodeWeightDelivery {
         onnx_runtime_ep_api::NodeWeightDelivery::Atomic(onnx_runtime_ep_api::AtomicWeightBank::new(
-            (2..node.inputs.len().min(14)).collect(),
+            (2..node.inputs().len().min(14)).collect(),
             onnx_runtime_ep_api::LazyWeightDelivery::BorrowHostMapping {
                 boundary: onnx_runtime_ep_api::LazyWeightBoundary::QMoe,
             },
@@ -193,7 +193,7 @@ impl QMoEKernel {
     fn new(node: &Node, host_cache: WeightOffloadHostCache) -> Result<Self> {
         let (attributes, bits, block_size) = quantized_moe_attributes(node)?;
         Ok(Self {
-            layer_id: node.id.0,
+            layer_id: node.id().0,
             attributes,
             bits,
             block_size,
@@ -4202,7 +4202,7 @@ mod tests {
         attrs: &[(&str, Attribute)],
     ) -> (Graph, NodeId) {
         let mut graph = Graph::new();
-        graph.opset_imports.insert("com.microsoft".into(), 1);
+        graph.set_opset_import("com.microsoft", 1);
         let inputs = inputs
             .iter()
             .enumerate()
@@ -4224,7 +4224,7 @@ mod tests {
             static_shape(output_shape.iter().copied()),
         );
         let mut node = Node::new(NodeId(0), op, inputs, vec![output]);
-        node.domain = "com.microsoft".into();
+        node.set_domain("com.microsoft");
         for (name, value) in attrs {
             node.attributes.insert((*name).into(), value.clone());
         }
@@ -4562,12 +4562,12 @@ mod tests {
             load_model_with_weights(&fixture, &onnx_runtime_loader::OnnxLoadLimits::default())
                 .expect("load ONNX IR QMoE fixture");
         let node = graph
-            .nodes
+            .nodes()
             .iter()
             .find_map(|(id, node)| (node.op_type == "QMoE").then_some(id))
             .expect("QMoE fixture node");
         for input in [2usize, 3, 5, 6] {
-            let value = graph.node(node).inputs[input].expect("initializer input");
+            let value = graph.node(node).inputs()[input].expect("initializer input");
             assert!(matches!(
                 graph.initializers().get(&value),
                 Some(WeightRef::External { .. })
@@ -4577,7 +4577,7 @@ mod tests {
         let mut attributes = MoeAttributes::from_node(graph.node(node)).expect("attributes");
         attributes.k = k;
         let kernel = QMoEKernel {
-            layer_id: graph.node(node).id.0,
+            layer_id: graph.node(node).id().0,
             attributes,
             bits: BITS,
             block_size: BLOCK,
@@ -4770,7 +4770,7 @@ mod tests {
         let attributes = MoeAttributes::from_node(graph.node(node)).expect("attributes");
         reset_offload_test_state(host_cache_budget);
         let kernel = QMoEKernel {
-            layer_id: graph.node(node).id.0,
+            layer_id: graph.node(node).id().0,
             attributes,
             bits,
             block_size: block,

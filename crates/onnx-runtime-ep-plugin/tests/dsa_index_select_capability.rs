@@ -96,10 +96,9 @@ impl DsaSpec {
 
     fn build(&self) -> Graph {
         let mut graph = Graph::default();
-        graph.opset_imports.insert(String::new(), 17);
+        graph.set_opset_import(String::new(), 17);
         graph
-            .opset_imports
-            .insert(self.domain.clone(), self.imported_version);
+            .set_opset_import(self.domain.clone(), self.imported_version);
 
         let query =
             graph.create_named_value("query", self.query_dtype, Self::shape(&self.query_shape));
@@ -126,7 +125,7 @@ impl DsaSpec {
             vec![Some(query), Some(key), Some(weights), Some(bias)],
             vec![output],
         );
-        node.domain = self.domain.clone();
+        node.set_domain(self.domain.clone());
         node.version = self.resolved_schema_version;
         node.attributes.insert("top_k".into(), self.top_k.clone());
         if let Some(scale) = &self.scale {

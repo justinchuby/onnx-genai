@@ -151,21 +151,21 @@ fn recognize(
         return None;
     }
 
-    let original_first = add.inputs[0] == Some(original);
-    let block_first = mul.inputs[0] == Some(block_u);
+    let original_first = add.inputs()[0] == Some(original);
+    let block_first = mul.inputs()[0] == Some(block_u);
     let mut inputs = vec![Some(original), Some(block), Some(gates)];
     let mut source_nodes = matched.nodes().to_vec();
     if !graph.outputs().contains(&block)
-        && graph.uses(block).as_slice() == [(block_node.id, 0)]
+        && graph.uses(block).as_slice() == [(block_node.id(), 0)]
         && let Some(combine) = graph.value(block).producer().map(|id| graph.node(id))
-        && !claimed.contains(&combine.id)
+        && !claimed.contains(&combine.id())
         && standard(graph, combine, "Add", 7)
-        && let [Some(lhs), Some(rhs)] = combine.inputs.as_slice()
-        && combine.outputs.as_slice() == [Some(block)]
+        && let [Some(lhs), Some(rhs)] = combine.inputs()
+        && combine.outputs() == [Some(block)]
         && shape(graph, *lhs)? == block_shape
         && shape(graph, *rhs)? == block_shape
     {
-        source_nodes.push(combine.id);
+        source_nodes.push(combine.id());
         if session
             .first_escaping_use(&source_nodes, &[output])
             .is_none()
@@ -176,7 +176,7 @@ fn recognize(
             source_nodes.pop();
         }
     }
-    let mut replacement = drift_node(add.id, OP, inputs, vec![output]);
+    let mut replacement = drift_node(add.id(), OP, inputs, vec![output]);
     replacement.attributes.insert(
         "order".into(),
         Attribute::Int(i64::from(original_first) | (i64::from(block_first) << 1)),
@@ -488,16 +488,16 @@ impl OptimizationPass for FuseMix {
                 let Some((replacement, _)) = recognize_mix(graph, &matched, self_product) else {
                     continue;
                 };
-                if seen.insert(replacement.id) {
+                if seen.insert(replacement.id()) {
                     replacements.push(replacement);
                 }
             }
         }
         if !replacements.is_empty() {
-            graph.opset_imports.entry(DRIFT_DOMAIN.into()).or_insert(1);
+            graph.ensure_opset_import(DRIFT_DOMAIN, 1);
         }
         for node in replacements {
-            graph.replace_node(node.id, node);
+            graph.replace_node(node.id(), node);
         }
         Ok(())
     }
@@ -578,9 +578,9 @@ fn recognize_mix(
     {
         return None;
     }
-    let gate_first = mul.inputs[0] == Some(gate);
+    let gate_first = mul.inputs()[0] == Some(gate);
     let mut replacement = drift_node(
-        mean.id,
+        mean.id(),
         MIX_OP,
         vec![Some(projected), Some(input)],
         vec![output],
@@ -588,7 +588,7 @@ fn recognize_mix(
     replacement
         .attributes
         .insert("gate_first".into(), Attribute::Int(i64::from(gate_first)));
-    Some((replacement, [sigmoid.id, mul.id, reshape.id]))
+    Some((replacement, [sigmoid.id(), mul.id(), reshape.id()]))
 }
 
 pub(super) fn emit_mix(
@@ -675,10 +675,10 @@ pub(super) fn projection_tail(
     let mut skipped = Vec::new();
     let replacement;
     let (node, consumer) = if is_drift_op(node, MIX_OP) {
-        (node, node.id)
+        (node, node.id())
     } else {
         let mut found = None;
-        let _ = session.visit_at(&STREAM_MIX, node.id, closed_options(), |matched| {
+        let _ = session.visit_at(&STREAM_MIX, node.id(), closed_options(), |matched| {
             if let Some(pair) = recognize_mix(graph, &matched, false) {
                 found = Some(pair);
                 return Ok(false);
@@ -691,7 +691,7 @@ pub(super) fn projection_tail(
         (&replacement, chain[0])
     };
     let ([Some(projected), Some(residual)], [Some(output)]) =
-        (node.inputs.as_slice(), node.outputs.as_slice())
+        (node.inputs(), node.outputs())
     else {
         return None;
     };
@@ -699,15 +699,15 @@ pub(super) fn projection_tail(
         return None;
     }
     let projection = graph.node(graph.value(*projected).producer()?);
-    if projection.domain != RUNTIME_DOMAIN
+    if projection.domain() != RUNTIME_DOMAIN
         || projection.version != Some(1)
         || projection.has_runtime_artifact()
         || !projection.overload.is_empty()
-        || projection.outputs.as_slice() != [Some(*projected)]
+        || projection.outputs() != [Some(*projected)]
     {
         return None;
     }
-    let [Some(x), Some(weights)] = projection.inputs.as_slice() else {
+    let [Some(x), Some(weights)] = projection.inputs() else {
         return None;
     };
     let ([flat, depth], dtype) = if projection.op_type == HALF_OP {
@@ -760,7 +760,7 @@ pub(super) fn projection_tail(
         1 => true,
         _ => return None,
     };
-    skipped.push(projection.id);
+    skipped.push(projection.id());
     Some(ProjectionTail {
         skipped,
         x: *x,
@@ -1265,7 +1265,7 @@ fn stream_slice_bounds(
     if axis != -1 && axis != rank - 1 {
         return None;
     }
-    if slice.inputs.get(4).is_some_and(Option::is_some)
+    if slice.inputs().get(4).is_some_and(Option::is_some)
         && constant_i64(graph, slice, 4).ok()?.as_slice() != [1]
     {
         return None;

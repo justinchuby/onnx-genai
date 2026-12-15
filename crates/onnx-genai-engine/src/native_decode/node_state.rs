@@ -468,7 +468,7 @@ mod tests {
     fn semantic_capsule_clone_retains_its_real_host_process_scope_after_session_drop()
     -> anyhow::Result<()> {
         let mut graph = Graph::new();
-        graph.opset_imports.insert(String::new(), 18);
+        graph.set_opset_import(String::new(), 18);
         let input = graph.create_named_value("input", DataType::Float32, static_shape([1]));
         graph.add_input(input);
         let output = graph.create_named_value("output", DataType::Float32, static_shape([1]));

@@ -45,20 +45,30 @@ impl PackedArithmeticPolicy {
         })
     }
 
-    /// Stamp the selected arithmetic and its ABI version on `node`.
-    fn stamp(&self, node: &mut Node, format: &str) {
+    fn stamp_attributes(
+        &self,
+        attributes: &mut std::collections::HashMap<String, Attribute>,
+        format: &str,
+    ) {
         if let Some(selected) = self.select(format) {
-            stamp_arithmetic(node, selected);
+            stamp_arithmetic_attributes(attributes, selected);
         }
     }
 }
 
 fn stamp_arithmetic(node: &mut Node, arithmetic: ActivationArithmetic) {
-    node.attributes.insert(
+    stamp_arithmetic_attributes(&mut node.attributes, arithmetic);
+}
+
+fn stamp_arithmetic_attributes(
+    attributes: &mut std::collections::HashMap<String, Attribute>,
+    arithmetic: ActivationArithmetic,
+) {
+    attributes.insert(
         onnx_runtime_ir::packed_arithmetic::ATTRIBUTE.into(),
         Attribute::String(arithmetic.name().as_bytes().to_vec()),
     );
-    node.attributes.insert(
+    attributes.insert(
         onnx_runtime_ir::packed_arithmetic::LAYOUT_ATTRIBUTE.into(),
         Attribute::Int(arithmetic.layout_version()),
     );
@@ -78,8 +88,8 @@ impl OptimizationPass for PackedGroupedArithmeticStamp {
     }
 
     fn run(&self, graph: &mut Graph, _ctx: &PassContext) -> Result<()> {
-        for node in graph.nodes.values_mut() {
-            if node.domain != onnx_runtime_ir::RUNTIME_DOMAIN
+        for mut node in graph.nodes_mut() {
+            if node.domain() != onnx_runtime_ir::RUNTIME_DOMAIN
                 || node.op_type != onnx_runtime_ir::quantized_grouped::PACKED_OP
                 || node
                     .attributes
@@ -94,7 +104,7 @@ impl OptimizationPass for PackedGroupedArithmeticStamp {
             let Ok(format) = String::from_utf8(format.clone()) else {
                 continue;
             };
-            self.policy.stamp(node, &format);
+            self.policy.stamp_attributes(node.attributes_mut(), &format);
         }
         Ok(())
     }
@@ -107,7 +117,7 @@ impl OptimizationPass for AffineMatMulFusion {
 
     fn run(&self, graph: &mut Graph, ctx: &PassContext) -> Result<()> {
         let candidates: Vec<_> = graph
-            .nodes
+            .nodes()
             .iter()
             .filter_map(|(id, node)| {
                 (node.is_default_domain() && node.op_type == "MatMul"
@@ -152,7 +162,7 @@ impl OptimizationPass for AffineMatMulFusion {
                 vec![Some(pattern.activation), b, s, z],
                 vec![pattern.output],
             );
-            fused.domain = "com.microsoft".into();
+            fused.set_domain("com.microsoft");
             for (name, value) in [
                 ("K", pattern.k as i64),
                 ("N", pattern.n as i64),
@@ -163,7 +173,7 @@ impl OptimizationPass for AffineMatMulFusion {
             ] {
                 fused.attributes.insert(name.into(), Attribute::Int(value));
             }
-            graph.opset_imports.entry(fused.domain.clone()).or_insert(1);
+            graph.ensure_opset_import(fused.domain(), 1);
             graph.replace_node(id, fused);
             graph.remove_nodes(&pattern.removed);
             let count = match pattern.codes {
@@ -245,7 +255,7 @@ fn lower_gguf(
         vec![Some(p.activation), Some(packed)],
         vec![p.output],
     );
-    fused.domain = onnx_runtime_ir::RUNTIME_DOMAIN.into();
+    fused.set_domain(onnx_runtime_ir::RUNTIME_DOMAIN);
     fused
         .attributes
         .insert("K".into(), Attribute::Int(p.k as i64));
@@ -268,7 +278,7 @@ fn lower_gguf(
     fused
         .attributes
         .insert(STREAM_DECODED_ROWS.into(), Attribute::Int(1));
-    graph.opset_imports.entry(fused.domain.clone()).or_insert(1);
+    graph.ensure_opset_import(fused.domain(), 1);
     graph.replace_node(id, fused);
     graph.remove_nodes(&p.removed);
     if owned {
@@ -437,7 +447,7 @@ mod ownership_tests {
 
     fn q8_0_packed_matmul() -> (Graph, NodeId, ValueId, Vec<u8>) {
         let mut graph = Graph::new();
-        graph.opset_imports.insert(String::new(), 29);
+        graph.set_opset_import(String::new(), 29);
         let input = graph.create_named_value("input", DataType::Float32, static_shape([1, 32]));
         let weight = graph.create_named_value("packed", DataType::Uint8, static_shape([68]));
         let decoded = graph.create_named_value("decoded", DataType::Float32, static_shape([2, 32]));
@@ -579,12 +589,13 @@ mod ownership_tests {
         ] {
             let (mut graph, node, _, _) = q8_0_packed_matmul();
             let dq = graph
-                .nodes
+                .nodes()
                 .iter()
                 .find(|(_, n)| n.op_type == "DequantizePacked")
                 .map(|(id, _)| id)
                 .unwrap();
-            let attributes = &mut graph.node_mut(dq).attributes;
+            let mut dq_node = graph.node_mut(dq);
+            let attributes = dq_node.attributes_mut();
             attributes.insert(
                 onnx_runtime_ir::packed_arithmetic::ATTRIBUTE.into(),
                 Attribute::String(declared.into()),
@@ -621,7 +632,7 @@ mod ownership_tests {
         }
         let (graph, _, _, _) = q8_0_packed_matmul();
         let mut dq = graph
-            .nodes
+            .nodes()
             .iter()
             .find(|(_, n)| n.op_type == "DequantizePacked")
             .map(|(_, n)| n.clone())
@@ -659,7 +670,7 @@ mod ownership_tests {
                 vec![],
                 vec![],
             );
-            node.domain = onnx_runtime_ir::RUNTIME_DOMAIN.into();
+            node.set_domain(onnx_runtime_ir::RUNTIME_DOMAIN);
             node.attributes
                 .insert("format".into(), Attribute::String(format.into()));
             if let Some(declared) = declared {
@@ -722,7 +733,7 @@ mod ownership_tests {
             "BlockQuantizedMatMul",
             "the real recognizer must select the packed rewrite"
         );
-        let rewritten = graph.node(node).inputs[1].unwrap();
+        let rewritten = graph.node(node).inputs()[1].unwrap();
         let WeightRef::Inline(changed) = graph.initializers().get(&rewritten).unwrap() else {
             panic!("inline rewrite");
         };

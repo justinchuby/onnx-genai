@@ -66,7 +66,7 @@ fn initializer(graph: &mut Graph, name: &str, tensor: TensorData) -> ValueId {
 
 fn target_model() -> Model {
     let mut graph = Graph::new();
-    graph.opset_imports.insert(String::new(), 24);
+    graph.set_opset_import(String::new(), 24);
     let batch = graph.intern_symbol("batch");
     let verify = graph.intern_symbol("verify");
     let target_sequence = graph.intern_symbol("target_sequence");
@@ -245,7 +245,7 @@ fn target_model() -> Model {
 
 fn proposer_model() -> Model {
     let mut graph = Graph::new();
-    graph.opset_imports.insert(String::new(), 24);
+    graph.set_opset_import(String::new(), 24);
     let batch = graph.intern_symbol("batch");
     let verify = graph.intern_symbol("verify");
     let total = graph.intern_symbol("total");

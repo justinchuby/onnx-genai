@@ -146,7 +146,7 @@ pub(super) fn lower(graph: &mut Graph, node: &Node) -> Result<Node, String> {
     }
 
     let mut body = Graph::new();
-    body.opset_imports.insert(String::new(), 18);
+    body.set_opset_import(String::new(), 18);
     let mut symbols = std::collections::HashMap::new();
     let mut input = |name, dims: &[Dim]| {
         let dims = dims
@@ -238,6 +238,6 @@ pub(super) fn lower(graph: &mut Graph, node: &Node) -> Result<Node, String> {
     );
     scan.attributes
         .insert("scan_output_axes".into(), Attribute::Ints(vec![1]));
-    graph.subgraphs.insert((node.id, "body".into()), body);
+    graph.set_subgraph(node.id, "body", body);
     Ok(scan)
 }

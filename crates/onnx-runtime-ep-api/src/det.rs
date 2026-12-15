@@ -30,11 +30,11 @@ pub fn unsupported_reason(
     shapes: &[Shape],
     dtypes: &[DataType],
 ) -> Option<String> {
-    if node.op_type != "Det" || !matches!(node.domain.as_str(), "" | "ai.onnx") {
+    if node.op_type != "Det" || !matches!(node.domain(), "" | "ai.onnx") {
         return None;
     }
     let check = || {
-        if !matches!(node.inputs.as_slice(), [Some(_)]) || node.outputs.len() != 1 {
+        if !matches!(node.inputs(), [Some(_)]) || node.outputs().len() != 1 {
             return Err("Det: expected one present input and one output".into());
         }
         if let Some(&dtype) = dtypes.first()

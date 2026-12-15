@@ -112,7 +112,7 @@ impl InferenceRegistry {
         let mut scope_sources_added = false;
         let mut pending_scope_values = Vec::new();
         let mut remaining_subgraph_nodes = graph
-            .subgraphs
+            .subgraphs()
             .keys()
             .map(|(owner, _)| *owner)
             .collect::<HashSet<_>>()
@@ -195,7 +195,7 @@ impl InferenceRegistry {
         graph.inference_symbol_floor = Some(interner.initial_floor());
 
         let unresolved: Vec<ValueId> = graph
-            .values
+            .values()
             .keys()
             .filter(|vid| !types.contains_key(vid))
             .collect();
@@ -230,9 +230,9 @@ impl InferenceRegistry {
         interner: &mut SymbolInterner,
     ) -> Result<HashMap<GraphAttribute, ScopedInference>, ShapeInferError> {
         let mut child_keys: Vec<_> = graph
-            .subgraphs
+            .subgraphs()
             .keys()
-            .filter(|(owner, _)| *owner == node.id)
+            .filter(|(owner, _)| *owner == node.id())
             .cloned()
             .collect();
         child_keys.sort_by(|left, right| left.1.cmp(&right.1));
@@ -245,7 +245,7 @@ impl InferenceRegistry {
         if !*scope_sources_added {
             let formal_inputs: HashSet<_> = graph.inputs().iter().copied().collect();
             let source_values: Vec<_> = graph
-                .values
+                .values()
                 .iter()
                 .filter(|(vid, _)| {
                     formal_inputs.contains(vid) || graph.initializers().contains_key(vid)
@@ -276,8 +276,7 @@ impl InferenceRegistry {
         for key in child_keys {
             let subgraph =
                 graph
-                    .subgraphs
-                    .get_mut(&key)
+                    .subgraph_mut(key.0, &key.1)
                     .ok_or_else(|| ShapeInferError::Invalid {
                         op: node.op_type.clone(),
                         detail: format!("subgraph attribute `{}` disappeared", key.1),
@@ -324,7 +323,7 @@ impl InferenceRegistry {
     ) -> Result<(), ShapeInferError> {
         let inputs = gather_inputs(node, types, shape_data, containers);
         let outputs = self.infer_node(node, opset_imports, inputs, policy, interner)?;
-        for (slot, io) in node.outputs.iter().zip(outputs) {
+        for (slot, io) in node.outputs().iter().zip(outputs) {
             let Some(slot) = *slot else { continue };
             if let Some(type_info) = io.type_info {
                 types.insert(slot, type_info);
@@ -352,7 +351,7 @@ fn effective_version(node: &Node, opset_imports: &HashMap<String, u64>) -> u64 {
     if node.is_default_domain() {
         opset_imports.get("").copied().unwrap_or(1)
     } else {
-        opset_imports.get(&node.domain).copied().unwrap_or(1)
+        opset_imports.get(node.domain()).copied().unwrap_or(1)
     }
 }
 
@@ -417,7 +416,7 @@ fn apply_cf_outputs(
     shape_data: &mut HashMap<ValueId, ShapeData>,
     containers: &mut HashMap<ValueId, ValueType>,
 ) {
-    for (slot, output) in node.outputs.iter().zip(outputs) {
+    for (slot, output) in node.outputs().iter().zip(outputs) {
         let Some(slot) = *slot else { continue };
         match output {
             CfOutput::Container(value_type) => {
@@ -434,7 +433,7 @@ fn apply_cf_outputs(
             CfOutput::UnknownRank(element_type) => {
                 types.remove(&slot);
                 shape_data.remove(&slot);
-                let value = graph.value_mut(slot);
+                let mut value = graph.value_mut(slot);
                 value.set_dtype(element_type);
                 graph.mark_value_type_known(slot);
                 graph.mark_value_shape_unknown(slot);
@@ -504,10 +503,10 @@ fn validate_control_flow_schema(
     let first_schema_value_input = match node.op_type.as_str() {
         "Loop" => 2,
         "Scan" => 0,
-        _ => node.inputs.len(),
+        _ => node.inputs().len(),
     };
     for (slot, input) in node
-        .inputs
+        .inputs()
         .iter()
         .enumerate()
         .skip(first_schema_value_input)
@@ -528,7 +527,7 @@ fn validate_control_flow_schema(
     }
 
     let loop_carried = if node.op_type == "Loop" {
-        node.inputs.len().saturating_sub(2)
+        node.inputs().len().saturating_sub(2)
     } else {
         0
     };
@@ -563,7 +562,7 @@ fn validate_control_flow_schema(
                 validate_concrete_control_flow_dtype(node, version, "output", slot, *dtype)?;
             }
             CfOutput::Unresolved => {
-                let Some(output) = node.outputs.get(slot).copied().flatten() else {
+                let Some(output) = node.outputs().get(slot).copied().flatten() else {
                     continue;
                 };
                 if let Some(value_type) = containers.get(&output) {
@@ -751,12 +750,12 @@ fn infer_if_outputs(
     if !is_standard_if(node) {
         return Ok(None);
     }
-    let then_key = (node.id, "then_branch".into());
-    let else_key = (node.id, "else_branch".into());
-    let Some(then_branch) = graph.subgraphs.get(&then_key) else {
+    let then_key = (node.id(), "then_branch".into());
+    let else_key = (node.id(), "else_branch".into());
+    let Some(then_branch) = graph.subgraphs().get(&then_key) else {
         return Ok(None);
     };
-    let Some(else_branch) = graph.subgraphs.get(&else_key) else {
+    let Some(else_branch) = graph.subgraphs().get(&else_key) else {
         return Ok(None);
     };
     let Some(then_result) = subgraph_results.get(&"then_branch".into()) else {
@@ -769,11 +768,11 @@ fn infer_if_outputs(
     let else_resolved: HashSet<_> = else_result.report.resolved.iter().copied().collect();
 
     let paired_outputs = node
-        .outputs
+        .outputs()
         .len()
         .min(then_branch.outputs().len())
         .min(else_branch.outputs().len());
-    let mut outputs = Vec::with_capacity(node.outputs.len());
+    let mut outputs = Vec::with_capacity(node.outputs().len());
     for (&then_id, &else_id) in then_branch
         .outputs()
         .iter()
@@ -870,7 +869,7 @@ fn infer_if_outputs(
             .collect();
         outputs.push(CfOutput::Typed(TypeInfo::new(then_value.dtype(), shape)));
     }
-    outputs.resize_with(node.outputs.len(), || CfOutput::Unresolved);
+    outputs.resize_with(node.outputs().len(), || CfOutput::Unresolved);
 
     Ok(Some(outputs))
 }
@@ -1121,7 +1120,7 @@ fn map_container_dim(
 
 /// The value id of the node's input at slot `i`, if that slot is connected.
 fn node_input(node: &Node, i: usize) -> Option<ValueId> {
-    node.inputs.get(i).copied().flatten()
+    node.inputs().get(i).copied().flatten()
 }
 
 /// Lower a symbolic shape to IR dims in the owning graph's symbol space.
@@ -1302,8 +1301,8 @@ fn infer_loop_outputs(
     subgraph_results: &HashMap<GraphAttribute, ScopedInference>,
     interner: &mut SymbolInterner,
 ) -> Result<Option<Vec<CfOutput>>, ShapeInferError> {
-    let key = (node.id, "body".into());
-    let Some(body) = graph.subgraphs.get(&key) else {
+    let key = (node.id(), "body".into());
+    let Some(body) = graph.subgraphs().get(&key) else {
         return Ok(None);
     };
     let Some(result) = subgraph_results.get(&"body".into()) else {
@@ -1318,8 +1317,8 @@ fn infer_loop_outputs(
     let carried = body.inputs().len().saturating_sub(2);
     let trip_count = interner.fresh_dim();
 
-    let mut outputs = Vec::with_capacity(node.outputs.len());
-    for slot in 0..node.outputs.len() {
+    let mut outputs = Vec::with_capacity(node.outputs().len());
+    for slot in 0..node.outputs().len() {
         // Body output 0 is `cond_out`; carried/scan outputs start at index 1.
         let body_index = slot + 1;
         let Some(&body_output) = body.outputs().get(body_index) else {
@@ -1386,8 +1385,8 @@ fn infer_scan_outputs(
     types: &HashMap<ValueId, TypeInfo>,
     interner: &mut SymbolInterner,
 ) -> Result<Option<Vec<CfOutput>>, ShapeInferError> {
-    let key = (node.id, "body".into());
-    let Some(body) = graph.subgraphs.get(&key) else {
+    let key = (node.id(), "body".into());
+    let Some(body) = graph.subgraphs().get(&key) else {
         return Ok(None);
     };
     let Some(result) = subgraph_results.get(&"body".into()) else {
@@ -1402,8 +1401,8 @@ fn infer_scan_outputs(
     let sequence_length = scan_sequence_length(node, types, num_state, interner);
     let output_axes = node.attr("scan_output_axes").and_then(Attribute::as_ints);
 
-    let mut outputs = Vec::with_capacity(node.outputs.len());
-    for slot in 0..node.outputs.len() {
+    let mut outputs = Vec::with_capacity(node.outputs().len());
+    for slot in 0..node.outputs().len() {
         let Some(&body_output) = body.outputs().get(slot) else {
             outputs.push(CfOutput::Unresolved);
             continue;
@@ -1469,8 +1468,8 @@ fn infer_sequence_map_outputs(
     subgraph_results: &HashMap<GraphAttribute, ScopedInference>,
     interner: &mut SymbolInterner,
 ) -> Result<Option<Vec<CfOutput>>, ShapeInferError> {
-    let key = (node.id, "body".into());
-    let Some(body) = graph.subgraphs.get(&key) else {
+    let key = (node.id(), "body".into());
+    let Some(body) = graph.subgraphs().get(&key) else {
         return Ok(None);
     };
     let Some(result) = subgraph_results.get(&"body".into()) else {
@@ -1479,8 +1478,8 @@ fn infer_sequence_map_outputs(
     let resolved: HashSet<_> = result.report.resolved.iter().copied().collect();
     let parent_symbols = body_parent_symbols(body);
 
-    let mut outputs = Vec::with_capacity(node.outputs.len());
-    for slot in 0..node.outputs.len() {
+    let mut outputs = Vec::with_capacity(node.outputs().len());
+    for slot in 0..node.outputs().len() {
         let Some(&body_output) = body.outputs().get(slot) else {
             outputs.push(CfOutput::Unresolved);
             continue;
@@ -1518,7 +1517,7 @@ fn seed_sources(
     types: &mut HashMap<ValueId, TypeInfo>,
     shape_data: &mut HashMap<ValueId, ShapeData>,
 ) {
-    for (vid, value) in graph.values.iter() {
+    for (vid, value) in graph.values().iter() {
         if !graph.value_type_is_known(vid) || !graph.value_shape_is_known(vid) {
             continue;
         }
@@ -1546,7 +1545,7 @@ fn bind_captures(
     containers: &mut HashMap<ValueId, ValueType>,
 ) {
     let formal_inputs: HashSet<_> = graph.inputs().iter().copied().collect();
-    for (vid, value) in graph.values.iter() {
+    for (vid, value) in graph.values().iter() {
         if value.producer().is_some()
             || formal_inputs.contains(&vid)
             || graph.initializers().contains_key(&vid)
@@ -1601,7 +1600,7 @@ fn import_scope(
 fn local_value_names(graph: &Graph) -> HashSet<&str> {
     let formal_inputs: HashSet<_> = graph.inputs().iter().copied().collect();
     graph
-        .values
+        .values()
         .iter()
         .filter(|(vid, value)| {
             value.producer().is_some()
@@ -1771,7 +1770,7 @@ fn gather_inputs(
     shape_data: &HashMap<ValueId, ShapeData>,
     containers: &HashMap<ValueId, ValueType>,
 ) -> Vec<NodeIo> {
-    node.inputs
+    node.inputs()
         .iter()
         .map(|slot| match slot {
             Some(vid) => NodeIo {
@@ -1791,7 +1790,7 @@ fn seed_next_symbol(graph: &Graph) -> u32 {
     for &SymbolId(id) in graph.symbol_constraints.keys() {
         max = max.max(id);
     }
-    for value in graph.values.values() {
+    for value in graph.values().values() {
         for dim in value.shape() {
             if let Dim::Symbolic(SymbolId(id)) = dim {
                 max = max.max(*id);

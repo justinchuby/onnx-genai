@@ -31,7 +31,7 @@ fn public_dense_cache_sources_share_one_admitted_lane_and_leave_warm_scratch_unt
     .unwrap();
     let provider = CpuExecutionProvider::initialized_with_resources(resources).unwrap();
     let mut node = Node::new(NodeId(0), "MatMulNBits", vec![], vec![]);
-    node.domain = "com.microsoft".into();
+    node.set_domain("com.microsoft");
     for (name, value) in [("K", 16), ("N", 4), ("bits", 4), ("block_size", 16)] {
         node.attributes.insert(name.into(), Attribute::Int(value));
     }

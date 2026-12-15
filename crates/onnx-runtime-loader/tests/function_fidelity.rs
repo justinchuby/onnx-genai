@@ -82,11 +82,11 @@ fn overload_identity_and_calls_round_trip() {
             .model_functions
             .contains_key(&ModelFunctionKey::new("local", "F", "precise"))
     );
-    assert_eq!(graph.nodes.values().next().unwrap().overload, "precise");
+    assert_eq!(graph.nodes().values().next().unwrap().overload, "precise");
     assert_eq!(
         graph.model_functions[&ModelFunctionKey::new("local", "F", "fast")]
             .body
-            .opset_imports[""],
+            .opset_imports()[""],
         17
     );
 
@@ -261,7 +261,7 @@ fn ir_function_binding_uses_declared_default() {
         &Default::default(),
     )
     .unwrap();
-    let call = graph.nodes.values().next().unwrap().clone();
+    let call = graph.nodes().values().next().unwrap().clone();
     let function = graph
         .model_functions
         .get(&ModelFunctionKey::new("local", "F", ""))
@@ -276,7 +276,7 @@ fn ir_function_binding_uses_declared_default() {
     )
     .unwrap();
 
-    let body_node = body.nodes.values().next().unwrap();
+    let body_node = body.nodes().values().next().unwrap();
     assert_eq!(
         body_node
             .attr("alpha")
@@ -300,7 +300,7 @@ fn ir_function_binding_rejects_missing_required_value() {
         &Default::default(),
     )
     .unwrap();
-    let call = graph.nodes.values().next().unwrap().clone();
+    let call = graph.nodes().values().next().unwrap().clone();
     let function = graph
         .model_functions
         .get(&ModelFunctionKey::new("local", "F", ""))
@@ -351,7 +351,7 @@ fn function_attribute_binding_rejects_call_site_and_default_kind_mismatches() {
                 .unwrap_err()
                 .to_string();
         let graph = load_model_ir_bytes(&source.encode_to_vec(), &Default::default()).unwrap();
-        let call = graph.nodes.values().next().unwrap();
+        let call = graph.nodes().values().next().unwrap();
         let function = &graph.model_functions[&ModelFunctionKey::new("local", "F", "")];
         let mut body = function.body.clone();
         let ir_error = onnx_runtime_loader::function_inline::bind_ir_function_attributes(

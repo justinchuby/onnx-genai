@@ -190,23 +190,21 @@ fn kv_axis_slicing_keeps_requested_suffix_in_order() {
 /// `local_window_size` is `Some(w)`, the op carries that attribute; when `None`,
 /// the op has no window attribute (global attention).
 fn gqa_graph(local_window_size: Option<i64>) -> onnx_runtime_ir::Graph {
-    use onnx_runtime_ir::{Attribute, Graph, Node};
+    use onnx_runtime_ir::{Attribute, Graph, Node, NodeId};
     let mut graph = Graph::default();
-    graph.nodes.insert_with(|id| {
-        let mut node = Node::new(id, "GroupQueryAttention", vec![], vec![]);
-        node.domain = "com.microsoft".to_string();
+    let mut node = Node::new(NodeId(0), "GroupQueryAttention", vec![], vec![]);
+    node.set_domain("com.microsoft");
+    node.attributes
+        .insert("num_heads".to_string(), Attribute::Int(32));
+    node.attributes
+        .insert("kv_num_heads".to_string(), Attribute::Int(2));
+    node.attributes
+        .insert("do_rotary".to_string(), Attribute::Int(1));
+    if let Some(window) = local_window_size {
         node.attributes
-            .insert("num_heads".to_string(), Attribute::Int(32));
-        node.attributes
-            .insert("kv_num_heads".to_string(), Attribute::Int(2));
-        node.attributes
-            .insert("do_rotary".to_string(), Attribute::Int(1));
-        if let Some(window) = local_window_size {
-            node.attributes
-                .insert("local_window_size".to_string(), Attribute::Int(window));
-        }
-        node
-    });
+            .insert("local_window_size".to_string(), Attribute::Int(window));
+    }
+    graph.insert_node(node);
     graph
 }
 
@@ -214,19 +212,17 @@ fn gqa_graph(local_window_size: Option<i64>) -> onnx_runtime_ir::Graph {
 /// (domain `""`), the operator that derives `total_sequence_length` from the
 /// past KV tensor and cross-checks it against the attention mask.
 fn standard_attention_graph(domain: &str) -> onnx_runtime_ir::Graph {
-    use onnx_runtime_ir::{Attribute, Graph, Node};
+    use onnx_runtime_ir::{Attribute, Graph, Node, NodeId};
     let mut graph = Graph::default();
-    graph.nodes.insert_with(|id| {
-        let mut node = Node::new(id, "Attention", vec![], vec![]);
-        node.domain = domain.to_string();
-        node.attributes
-            .insert("is_causal".to_string(), Attribute::Int(1));
-        node.attributes
-            .insert("kv_num_heads".to_string(), Attribute::Int(8));
-        node.attributes
-            .insert("q_num_heads".to_string(), Attribute::Int(16));
-        node
-    });
+    let mut node = Node::new(NodeId(0), "Attention", vec![], vec![]);
+    node.set_domain(domain);
+    node.attributes
+        .insert("is_causal".to_string(), Attribute::Int(1));
+    node.attributes
+        .insert("kv_num_heads".to_string(), Attribute::Int(8));
+    node.attributes
+        .insert("q_num_heads".to_string(), Attribute::Int(16));
+    graph.insert_node(node);
     graph
 }
 
@@ -257,15 +253,13 @@ fn group_query_attention_graph_accepts_a_capacity_padded_past() {
 fn a_single_standard_attention_node_disqualifies_a_mixed_graph() {
     // One cross-checking op is enough to break the whole decode step, so the
     // predicate must be "all ops accept" rather than "any op accepts".
-    use onnx_runtime_ir::{Attribute, Node};
+    use onnx_runtime_ir::{Attribute, Node, NodeId};
     let mut graph = gqa_graph(None);
-    graph.nodes.insert_with(|id| {
-        let mut node = Node::new(id, "Attention", vec![], vec![]);
-        node.domain = String::new();
-        node.attributes
-            .insert("is_causal".to_string(), Attribute::Int(1));
-        node
-    });
+    let mut node = Node::new(NodeId(0), "Attention", vec![], vec![]);
+    node.set_domain("");
+    node.attributes
+        .insert("is_causal".to_string(), Attribute::Int(1));
+    graph.insert_node(node);
     assert!(!graph_accepts_padded_past(&graph));
 }
 
@@ -300,11 +294,9 @@ fn the_share_buffer_predicates_are_not_inverses_of_each_other() {
     // an unrecognised op cannot silently switch the shared buffer on. A graph of
     // ops we do not classify must therefore be allowed by one and rejected by
     // the other.
-    use onnx_runtime_ir::{Graph, Node};
+    use onnx_runtime_ir::{Graph, Node, NodeId};
     let mut graph = Graph::default();
-    graph
-        .nodes
-        .insert_with(|id| Node::new(id, "MatMul", vec![], vec![]));
+    graph.insert_node(Node::new(NodeId(0), "MatMul", vec![], vec![]));
     assert!(
         graph_accepts_padded_past(&graph),
         "an unrecognised op must not trip the veto"

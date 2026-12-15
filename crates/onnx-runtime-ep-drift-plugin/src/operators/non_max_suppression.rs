@@ -18,9 +18,9 @@ pub(super) fn parse(node: &Node, opset: u64) -> Option<bool> {
     if !node.is_default_domain()
         || node.op_type != "NonMaxSuppression"
         || opset < 10
-        || !(2..=5).contains(&node.inputs.len())
-        || node.inputs[..2].iter().any(Option::is_none)
-        || !matches!(node.outputs.as_slice(), [Some(_)])
+        || !(2..=5).contains(&node.inputs().len())
+        || node.inputs()[..2].iter().any(Option::is_none)
+        || !matches!(node.outputs(), [Some(_)])
         || node.attributes.keys().any(|key| key != "center_point_box")
     {
         return None;
@@ -41,9 +41,9 @@ pub(super) fn supports(node: &Node, dtypes: &[DataType], ranks: &[usize]) -> boo
         DataType::Float32,
     ];
     matches!(ranks, [3, 3, ..])
-        && dtypes.len() == node.inputs.len()
+        && dtypes.len() == node.inputs().len()
         && node
-            .inputs
+            .inputs()
             .iter()
             .zip(dtypes.iter().zip(types))
             .all(|(slot, (&dtype, expected))| slot.is_none() || dtype == expected)

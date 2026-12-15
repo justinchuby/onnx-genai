@@ -885,7 +885,7 @@ fn scan_proto_graph(graph: GraphProto) -> MetadataHints {
 /// Build a tiny `Z = Add(X, Y)` graph with a named node.
 fn add_graph() -> Graph {
     let mut g = Graph::new();
-    g.opset_imports.insert(String::new(), 21);
+    g.set_opset_import(String::new(), 21);
     let x = g.create_named_value("X", DataType::Float32, static_shape([2, 3]));
     let y = g.create_named_value("Y", DataType::Float32, static_shape([2, 3]));
     let z = g.create_named_value("Z", DataType::Float32, static_shape([2, 3]));

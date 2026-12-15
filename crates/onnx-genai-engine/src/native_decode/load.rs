@@ -651,16 +651,16 @@ impl NativeDecodeSession {
         session: &InferenceSession,
         policy: crate::decode::KeySequenceLengthsPolicy,
     ) -> anyhow::Result<()> {
-        for (_, node) in session.graph().nodes.iter() {
+        for (_, node) in session.graph().nodes().iter() {
             // This registry is semantic, not name inference: each supported attention
             // schema declares the input position carrying key-sequence lengths.
             // Add future attention schemas here when their native kernel lands.
-            let key_sequence_lengths_index = match (node.domain.as_str(), node.op_type.as_str()) {
+            let key_sequence_lengths_index = match (node.domain(), node.op_type.as_str()) {
                 ("com.microsoft", "GroupQueryAttention") => 5,
                 _ => continue,
             };
             let Some(value_id) = node
-                .inputs
+                .inputs()
                 .get(key_sequence_lengths_index)
                 .and_then(|input| *input)
             else {
@@ -1652,29 +1652,29 @@ impl NativeDecodeSession {
         let has_sparse_indexed_attention = has_plugin_fused && {
             let mut saw_attention = false;
             let mut all_sparse = true;
-            for node in session.graph().nodes.values() {
+            for node in session.graph().nodes().values() {
                 let Some(body) = onnx_runtime_session::plugin_interop::plugin_shape_graph(node)
                 else {
                     continue;
                 };
-                for attn in body.nodes.values() {
+                for attn in body.nodes().values() {
                     if !attn.is_default_domain() || attn.op_type != "Attention" {
                         continue;
                     }
                     saw_attention = true;
                     let is_sparse_vis = attn
-                        .inputs
+                        .inputs()
                         .get(3)
                         .copied()
                         .flatten()
                         .and_then(|mask| body.value(mask).producer())
                         .map(|pid| body.node(pid))
                         .filter(|unsq| unsq.is_default_domain() && unsq.op_type == "Unsqueeze")
-                        .and_then(|unsq| unsq.inputs.first().copied().flatten())
+                        .and_then(|unsq| unsq.inputs().first().copied().flatten())
                         .and_then(|vis| body.value(vis).producer())
                         .map(|pid| body.node(pid))
                         .filter(|gt| gt.is_default_domain() && gt.op_type == "Greater")
-                        .and_then(|gt| gt.inputs.first().copied().flatten())
+                        .and_then(|gt| gt.inputs().first().copied().flatten())
                         .and_then(|cnt| body.value(cnt).producer())
                         .map(|pid| body.node(pid))
                         .is_some_and(|sc| {

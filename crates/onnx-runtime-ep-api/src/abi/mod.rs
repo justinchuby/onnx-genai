@@ -976,9 +976,9 @@ impl PluginExecutionPlan {
         }
         if device_contract.is_some()
             && (claims.len() != 1
-                || claims[0].node_ids.len() != graph.nodes.len()
+                || claims[0].node_ids.len() != graph.nodes().len()
                 || claims[0].node_ids.iter().copied().collect::<HashSet<_>>()
-                    != graph.nodes.keys().collect::<HashSet<_>>()
+                    != graph.nodes().keys().collect::<HashSet<_>>()
                 || claims[0].input_values != graph.inputs()
                 || claims[0].output_values != graph.outputs())
         {
@@ -989,7 +989,7 @@ impl PluginExecutionPlan {
         if claims.is_empty() {
             if requirement == PluginClaimRequirement::AllowNoNodes
                 || (requirement != PluginClaimRequirement::CompleteTensorBody
-                    && graph.nodes.values().any(|node| node.has_runtime_artifact()))
+                    && graph.nodes().values().any(|node| node.has_runtime_artifact()))
             {
                 // Existing opaque nodes remain independently owned. There is
                 // no new Compile work, not an authorization to re-wrap them.
@@ -1013,13 +1013,13 @@ impl PluginExecutionPlan {
             let complete = claims.len() == 1 && {
                 let nodes: HashSet<_> = claims[0].node_ids.iter().copied().collect();
                 nodes.len() == claims[0].node_ids.len()
-                    && nodes.len() == graph.nodes.len()
-                    && graph.nodes.keys().all(|id| nodes.contains(&id))
+                    && nodes.len() == graph.nodes().len()
+                    && graph.nodes().keys().all(|id| nodes.contains(&id))
             };
             if !complete {
                 return Err(EpError::KernelFailed(format!(
                     "plugin tensor body requires one complete claim for {} nodes, got {} claims; select a provider that supports the whole expert body instead of CPU fallback or split execution",
-                    graph.nodes.len(),
+                    graph.nodes().len(),
                     claims.len()
                 )));
             }
@@ -1234,7 +1234,7 @@ impl<'view, 'graph> OrtGraphView<'view, 'graph> {
             .view
             .nodes()
             .filter(|&node| {
-                let graph_kernel = graph_claims.contains(self.view.node(node).id);
+                let graph_kernel = graph_claims.contains(self.view.node(node).id());
                 if !node_admissible(node, graph_kernel) {
                     return false;
                 }

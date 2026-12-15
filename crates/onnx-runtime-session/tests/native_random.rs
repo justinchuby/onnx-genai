@@ -14,7 +14,7 @@ fn random_model_with_input(
     input_dtype: DataType,
 ) -> Vec<u8> {
     let mut graph = Graph::new();
-    graph.opset_imports.insert(String::new(), version);
+    graph.set_opset_import(String::new(), version);
     let like = op.ends_with("Like");
     let (inputs, shape) = if like {
         let shape = vec![Dim::Symbolic(graph.intern_symbol("count"))];

@@ -56,7 +56,7 @@ fn model(root: &Fixture, inline: bool) -> InferenceSession {
     let mut store = WeightStore::new();
     store.map_external(&path).unwrap();
     let mut graph = Graph::new();
-    graph.opset_imports.insert(String::new(), 17);
+    graph.set_opset_import(String::new(), 17);
     let sequence = graph.create_symbol(Some("sequence".into()));
     let shape = vec![Dim::Static(1), Dim::Symbolic(sequence), Dim::Static(2)];
     let input = graph.create_named_value("input", DataType::Float32, shape.clone());
@@ -272,7 +272,7 @@ fn ungoverned_worker_refusal_is_retryable_and_does_not_retain_backing() {
 #[test]
 fn worker_workspace_denial_releases_claims_and_keeps_plan_retryable() {
     let mut graph = Graph::new();
-    graph.opset_imports.insert(String::new(), 17);
+    graph.set_opset_import(String::new(), 17);
     let input = graph.create_named_value("input", DataType::Float16, static_shape([1, 4]));
     let output = graph.create_named_value("output", DataType::Float16, static_shape([1, 4]));
     graph.add_input(input);

@@ -42,7 +42,7 @@ pub fn infer_shapes_with_registry(
     model: &mut Model,
     registry: &InferenceRegistry,
 ) -> Result<ShapeInferenceResult, ShapeError> {
-    let opsets = model.graph.opset_imports.clone();
+    let opsets = model.graph.opset_imports().clone();
     let report = registry.infer_graph(&mut model.graph, &opsets, MergePolicy::Permissive)?;
     Ok(ShapeInferenceResult {
         inferred: report.num_resolved(),
@@ -104,7 +104,7 @@ mod tests {
     #[test]
     fn infers_matmul_and_add_output_shapes() {
         let mut graph = Graph::new();
-        graph.opset_imports.insert(String::new(), 21);
+        graph.set_opset_import(String::new(), 21);
 
         let x =
             graph.create_named_value("x", DataType::Float32, vec![Dim::Static(2), Dim::Static(3)]);
@@ -160,12 +160,12 @@ mod tests {
     #[test]
     fn custom_rule_uses_underlying_registry() {
         let mut graph = Graph::new();
-        graph.opset_imports.insert("example".to_string(), 1);
+        graph.set_opset_import("example", 1);
         let input = graph.create_named_value("input", DataType::Float32, vec![Dim::Static(7)]);
         let output = graph.create_named_value("output", DataType::Float32, Shape::new());
         graph.add_input(input);
         let mut node = Node::new(NodeId(0), "CopyShape", vec![Some(input)], vec![output]);
-        node.domain = "example".to_string();
+        node.set_domain("example");
         graph.insert_node(node);
         graph.add_output(output);
 
@@ -189,7 +189,7 @@ mod tests {
     #[test]
     fn infers_added_elementwise_expand_where_and_reduction_schemas() {
         let mut graph = Graph::new();
-        graph.opset_imports.insert(String::new(), 18);
+        graph.set_opset_import(String::new(), 18);
 
         let x = graph.create_named_value(
             "x",
@@ -303,7 +303,7 @@ mod tests {
     #[test]
     fn infers_existing_conv_norm_and_movement_schemas() {
         let mut graph = Graph::new();
-        graph.opset_imports.insert(String::new(), 21);
+        graph.set_opset_import(String::new(), 21);
 
         let image = graph.create_named_value(
             "image",
@@ -472,7 +472,7 @@ mod tests {
     #[test]
     fn infers_round_four_normalization_reduction_and_arg_shapes() {
         let mut graph = Graph::new();
-        graph.opset_imports.insert(String::new(), 24);
+        graph.set_opset_import(String::new(), 24);
         let x = graph.create_named_value(
             "x",
             DataType::Float32,
@@ -595,7 +595,7 @@ mod tests {
     #[test]
     fn infers_round_five_index_predicate_and_shape_ops() {
         let mut graph = Graph::new();
-        graph.opset_imports.insert(String::new(), 25);
+        graph.set_opset_import(String::new(), 25);
 
         let data = graph.create_named_value(
             "data",
@@ -847,7 +847,7 @@ mod tests {
     #[test]
     fn round_five_shape_arithmetic_rejects_unrepresentable_values() {
         let mut range_graph = Graph::new();
-        range_graph.opset_imports.insert(String::new(), 25);
+        range_graph.set_opset_import(String::new(), 25);
         let start = i64_scalar_initializer(&mut range_graph, "start", i64::MIN);
         let limit = i64_scalar_initializer(&mut range_graph, "limit", i64::MAX);
         let delta = i64_scalar_initializer(&mut range_graph, "delta", 1);
@@ -863,7 +863,7 @@ mod tests {
         assert!(error.to_string().contains("exceeds isize::MAX"));
 
         let mut split_graph = Graph::new();
-        split_graph.opset_imports.insert(String::new(), 25);
+        split_graph.set_opset_import(String::new(), 25);
         let input = split_graph.create_named_value(
             "input",
             DataType::Float32,
@@ -894,7 +894,7 @@ mod tests {
         }
 
         let mut graph = Graph::new();
-        graph.opset_imports.insert(String::new(), 21);
+        graph.set_opset_import(String::new(), 21);
         let condition = graph.create_named_value("condition", DataType::Bool, Vec::<Dim>::new());
         graph.add_input(condition);
         let output = graph.create_named_value("output", DataType::Float32, Shape::new());
@@ -904,14 +904,8 @@ mod tests {
             vec![Some(condition)],
             vec![output],
         ));
-        graph.subgraphs.insert(
-            (node, "then_branch".into()),
-            branch(vec![Dim::Static(2), Dim::Static(4)]),
-        );
-        graph.subgraphs.insert(
-            (node, "else_branch".into()),
-            branch(vec![Dim::Static(3), Dim::Static(4)]),
-        );
+        graph.set_subgraph(node, "then_branch", branch(vec![Dim::Static(2), Dim::Static(4)]));
+        graph.set_subgraph(node, "else_branch", branch(vec![Dim::Static(3), Dim::Static(4)]));
         graph.add_output(output);
 
         let mut model = Model::new(graph);
@@ -942,7 +936,7 @@ mod tests {
         }
 
         let mut graph = Graph::new();
-        graph.opset_imports.insert(String::new(), 21);
+        graph.set_opset_import(String::new(), 21);
         let condition = graph.create_named_value("condition", DataType::Bool, Vec::<Dim>::new());
         graph.add_input(condition);
         let output = graph.create_named_value("output", DataType::Float32, Shape::new());
@@ -954,11 +948,9 @@ mod tests {
             vec![output],
         ));
         graph
-            .subgraphs
-            .insert((node, "then_branch".into()), unresolved_branch());
+            .set_subgraph(node, "then_branch", unresolved_branch());
         graph
-            .subgraphs
-            .insert((node, "else_branch".into()), unresolved_branch());
+            .set_subgraph(node, "else_branch", unresolved_branch());
         graph.add_output(output);
 
         let mut model = Model::new(graph);
@@ -984,7 +976,7 @@ mod tests {
         }
 
         let mut graph = Graph::new();
-        graph.opset_imports.insert(String::new(), 21);
+        graph.set_opset_import(String::new(), 21);
         let condition = graph.create_named_value("condition", DataType::Bool, Shape::new());
         graph.add_input(condition);
         let output = graph.create_named_value("output", DataType::Float32, Shape::new());
@@ -996,11 +988,9 @@ mod tests {
             vec![output],
         ));
         graph
-            .subgraphs
-            .insert((node, "then_branch".into()), scalar_branch());
+            .set_subgraph(node, "then_branch", scalar_branch());
         graph
-            .subgraphs
-            .insert((node, "else_branch".into()), scalar_branch());
+            .set_subgraph(node, "else_branch", scalar_branch());
         graph.add_output(output);
 
         let mut model = Model::new(graph);

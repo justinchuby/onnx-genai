@@ -35,7 +35,7 @@ fn decoded(graph: &mut Graph, name: &str, shape: &[usize]) -> (ValueId, NodeId) 
 }
 fn fixture(table_shape: &[usize], shared_expert_decode: bool) -> Fixture {
     let mut graph = Graph::new();
-    graph.opset_imports.insert(String::new(), 29);
+    graph.set_opset_import(String::new(), 29);
     let indices = graph.create_named_value("indices", DataType::Int64, static_shape([1]));
     graph.add_input(indices);
     let (table, sparse_decode) = decoded(&mut graph, "table", table_shape);
@@ -102,12 +102,12 @@ fn run(graph: &mut Graph, passes: Vec<Box<dyn OptimizationPass>>) {
 }
 fn signature(graph: &Graph) -> Vec<String> {
     graph
-        .nodes
+        .nodes()
         .iter()
         .map(|(id, n)| {
             format!(
                 "{id:?} {}::{} {:?} {:?}",
-                n.domain, n.op_type, n.inputs, n.outputs
+                n.domain(), n.op_type, n.inputs(), n.outputs()
             )
         })
         .collect()
@@ -168,7 +168,7 @@ fn explicit_expert_partition_preparation_canonicalizes_both_disjoint_boundaries(
 }
 
 fn transpose_expert_bank(f: &mut Fixture) -> NodeId {
-    let bank = f.graph.node(f.grouped).inputs[1].unwrap();
+    let bank = f.graph.node(f.grouped).inputs()[1].unwrap();
     let shape = f.graph.value(bank).shape().to_vec();
     let view = f.graph.create_named_value(
         "transposed_expert_bank",
@@ -183,7 +183,7 @@ fn transpose_expert_bank(f: &mut Fixture) -> NodeId {
     f.graph.replace_input(f.grouped, 1, Some(view));
     f.graph
         .node_mut(f.grouped)
-        .attributes
+        .attributes_mut()
         .insert("transB".into(), Attribute::Int(0));
     id
 }
@@ -230,7 +230,7 @@ fn observed_transposed_bank_keeps_decode_and_its_original_output() {
         .unwrap();
     let mut f = fixture(&[4, 32], false);
     let transpose = transpose_expert_bank(&mut f);
-    let view = f.graph.node(transpose).outputs[0].unwrap();
+    let view = f.graph.node(transpose).outputs()[0].unwrap();
     f.graph.add_output(view);
     run(&mut f.graph, hybrid.partition_preparation_passes());
     assert!(f.graph.try_node(transpose).is_some());

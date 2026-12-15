@@ -20,7 +20,7 @@ fn standard(graph: &Graph, node: &Node, op: &str, minimum_opset: u64) -> bool {
 }
 
 fn reshape(graph: &Graph, node: &Node) -> Option<(ValueId, Vec<i64>)> {
-    let [Some(data), Some(target)] = node.inputs.as_slice() else {
+    let [Some(data), Some(target)] = node.inputs() else {
         return None;
     };
     if !standard(graph, node, "Reshape", 14)
@@ -48,11 +48,11 @@ fn recognize(
 ) -> Option<ClosedReplacement> {
     let producer = |value| graph.value(value).producer().map(|id| graph.node(id));
     let rms = producer(weighted)?;
-    let [Some(readout), Some(scale)] = rms.inputs.as_slice() else {
+    let [Some(readout), Some(scale)] = rms.inputs() else {
         return None;
     };
     if !standard(graph, rms, "RMSNormalization", 23)
-        || rms.outputs.as_slice() != [Some(weighted)]
+        || rms.outputs() != [Some(weighted)]
         || !rms
             .attributes
             .keys()
@@ -71,11 +71,11 @@ fn recognize(
         Some(value) => value.as_float().filter(|e| e.is_finite() && *e >= 0.0)?,
     };
     let act = producer(activated)?;
-    let [Some(gate)] = act.inputs.as_slice() else {
+    let [Some(gate)] = act.inputs() else {
         return None;
     };
     let sigmoid = standard(graph, act, "Sigmoid", 13) && act.attributes.is_empty();
-    if act.outputs.as_slice() != [Some(activated)]
+    if act.outputs() != [Some(activated)]
         || !(sigmoid
             || standard(graph, act, "Swish", 24)
                 && act.attributes.iter().all(|(k, v)| {
@@ -89,10 +89,10 @@ fn recognize(
     let [0, 0, heads, width] = target.as_slice() else {
         return None;
     };
-    let [Some(input), Some(_)] = root.inputs.as_slice() else {
+    let [Some(input), Some(_)] = root.inputs() else {
         return None;
     };
-    let [Some(output)] = root.outputs.as_slice() else {
+    let [Some(output)] = root.outputs() else {
         return None;
     };
     if *heads <= 0 || *width <= 0 {
@@ -116,8 +116,8 @@ fn recognize(
     }
     let attention = producer(original)?;
     if !standard(graph, attention, "LinearAttention", 29)
-        || attention.outputs.first().copied().flatten() != Some(original)
-        || attention.inputs.len() > 6
+        || attention.outputs().first().copied().flatten() != Some(original)
+        || attention.inputs().len() > 6
     {
         return None;
     }
@@ -127,13 +127,13 @@ fn recognize(
     }
     let multiply = producer(*input)?;
     let mut replacement = attention.clone();
-    replacement.id = root.id;
+    replacement.set_id(root.id());
     replacement.op_type = READOUT_OP.into();
-    replacement.domain = RUNTIME_DOMAIN.into();
+    replacement.set_domain(RUNTIME_DOMAIN);
     replacement.version = Some(1);
-    replacement.inputs.resize(6, None);
-    replacement.inputs.extend([Some(*scale), Some(*gate)]);
-    replacement.outputs[0] = Some(*output);
+    replacement.resize_inputs(6, None);
+    replacement.extend_inputs([Some(*scale), Some(*gate)]);
+    replacement.set_output(0, Some(*output));
     replacement
         .attributes
         .insert("readout_epsilon".into(), Attribute::Float(epsilon));
@@ -141,7 +141,7 @@ fn recognize(
         .attributes
         .insert("readout_gate".into(), Attribute::Int(i64::from(sigmoid)));
     Some(ClosedReplacement {
-        source_nodes: vec![attention.id, split.id, rms.id, act.id, multiply.id, root.id],
+        source_nodes: vec![attention.id(), split.id(), rms.id(), act.id(), multiply.id(), root.id()],
         replacement,
     })
 }
@@ -156,8 +156,8 @@ fn extend_head_transpose(graph: &Graph, proposal: &mut ClosedReplacement) -> Opt
         };
         Some(graph.node(*id))
     };
-    let primary = proposal.replacement.outputs[0]?;
-    let gate = proposal.replacement.inputs[7]?;
+    let primary = proposal.replacement.outputs()[0]?;
+    let gate = proposal.replacement.inputs()[7]?;
     let shape = graph.value(gate).tensor_shape()?;
     let [_, _, Dim::Static(heads), Dim::Static(width)] = shape.as_slice() else {
         return None;
@@ -175,23 +175,23 @@ fn extend_head_transpose(graph: &Graph, proposal: &mut ClosedReplacement) -> Opt
     {
         return None;
     }
-    let [Some(split_value)] = split.outputs.as_slice() else {
+    let [Some(split_value)] = split.outputs() else {
         return None;
     };
     let transpose = next(*split_value)?;
     if !standard(graph, transpose, "Transpose", 1)
-        || transpose.inputs.as_slice() != [Some(*split_value)]
+        || transpose.inputs() != [Some(*split_value)]
         || transpose.attributes.len() != 1
         || transpose.attr("perm").and_then(Attribute::as_ints) != Some(&[0, 1, 3, 2, 4])
     {
         return None;
     }
-    let [Some(transposed)] = transpose.outputs.as_slice() else {
+    let [Some(transposed)] = transpose.outputs() else {
         return None;
     };
     let flatten = next(*transposed)?;
     let (input, target) = reshape(graph, flatten)?;
-    let [Some(output)] = flatten.outputs.as_slice() else {
+    let [Some(output)] = flatten.outputs() else {
         return None;
     };
     if input != *transposed
@@ -202,9 +202,9 @@ fn extend_head_transpose(graph: &Graph, proposal: &mut ClosedReplacement) -> Opt
     }
     proposal
         .source_nodes
-        .extend([split.id, transpose.id, flatten.id]);
-    proposal.replacement.id = flatten.id;
-    proposal.replacement.outputs[0] = Some(*output);
+        .extend([split.id(), transpose.id(), flatten.id()]);
+    proposal.replacement.set_id(flatten.id());
+    proposal.replacement.set_output(0, Some(*output));
     proposal
         .replacement
         .attributes
@@ -219,11 +219,11 @@ fn extend_projection(
 ) -> Option<()> {
     use onnx_runtime_ir::dequantize_packed::{Format, Metadata};
 
-    let primary = proposal.replacement.outputs[0]?;
+    let primary = proposal.replacement.outputs()[0]?;
     let users = graph.consumers(primary);
     let [id] = users.as_slice() else { return None };
     let matmul = graph.node(*id);
-    let (removed, packed) = if matmul.domain == RUNTIME_DOMAIN
+    let (removed, packed) = if matmul.domain() == RUNTIME_DOMAIN
         && matmul.op_type == onnx_runtime_ir::packed_matmul::OP
         && matmul.version == Some(1)
         && matmul.overload.is_empty()
@@ -233,10 +233,10 @@ fn extend_projection(
     } else {
         crate::packed_matmul::projection(graph, matmul, captured)?
     };
-    let [Some(activation), Some(weight)] = packed.inputs.as_slice() else {
+    let [Some(activation), Some(weight)] = packed.inputs() else {
         return None;
     };
-    let [Some(output)] = packed.outputs.as_slice() else {
+    let [Some(output)] = packed.outputs() else {
         return None;
     };
     let metadata = Metadata::from_node(&packed).ok()?;
@@ -253,10 +253,10 @@ fn extend_projection(
         return None;
     }
     proposal.source_nodes.extend(removed);
-    proposal.source_nodes.push(matmul.id);
-    proposal.replacement.id = matmul.id;
-    proposal.replacement.outputs[0] = Some(*output);
-    proposal.replacement.inputs.push(Some(*weight));
+    proposal.source_nodes.push(matmul.id());
+    proposal.replacement.set_id(matmul.id());
+    proposal.replacement.set_output(0, Some(*output));
+    proposal.replacement.push_input(Some(*weight));
     proposal.replacement.attributes.insert(
         "readout_projection".into(),
         Attribute::Ints(vec![
@@ -276,11 +276,11 @@ fn input_head_transpose(
     let flatten = producer(output)?;
     let (transposed, flat_shape) = reshape(graph, flatten)?;
     let transpose = producer(transposed)?;
-    let [Some(factored)] = transpose.inputs.as_slice() else {
+    let [Some(factored)] = transpose.inputs() else {
         return None;
     };
     if !standard(graph, transpose, "Transpose", 1)
-        || transpose.outputs.as_slice() != [Some(transposed)]
+        || transpose.outputs() != [Some(transposed)]
         || transpose.attributes.len() != 1
         || transpose.attr("perm").and_then(Attribute::as_ints) != Some(&[0, 1, 3, 2, 4])
     {
@@ -304,7 +304,7 @@ fn input_head_transpose(
     {
         return None;
     }
-    Some(([split.id, transpose.id, flatten.id], input, *outer))
+    Some(([split.id(), transpose.id(), flatten.id()], input, *outer))
 }
 
 fn flatten_readout_gate(
@@ -326,7 +326,7 @@ fn flatten_readout_gate(
     {
         return None;
     }
-    let mut nodes = vec![reshape_node.id];
+    let mut nodes = vec![reshape_node.id()];
     let mut group = 1;
     if let Some((shuffle, original, outer)) = input_head_transpose(graph, input, heads) {
         nodes.extend(shuffle);
@@ -341,18 +341,18 @@ fn input_beta_sigmoid(
     output: ValueId,
 ) -> Option<(onnx_runtime_ir::NodeId, ValueId)> {
     let sigmoid = graph.node(graph.value(output).producer()?);
-    let [Some(input)] = sigmoid.inputs.as_slice() else {
+    let [Some(input)] = sigmoid.inputs() else {
         return None;
     };
     if !standard(graph, sigmoid, "Sigmoid", 13)
         || !sigmoid.attributes.is_empty()
-        || sigmoid.outputs.as_slice() != [Some(output)]
+        || sigmoid.outputs() != [Some(output)]
         || graph.value(*input).dtype() != DataType::Float32
         || graph.value(*input).tensor_shape()? != graph.value(output).tensor_shape()?
     {
         return None;
     }
-    Some((sigmoid.id, *input))
+    Some((sigmoid.id(), *input))
 }
 
 // Recognize a per-head log decay without moving the bias or multiplier
@@ -365,7 +365,7 @@ fn input_decay(
     let producer = |value: ValueId, op, since| {
         let node = graph.node(graph.value(value).producer()?);
         (standard(graph, node, op, since)
-            && node.outputs.as_slice() == [Some(value)]
+            && node.outputs() == [Some(value)]
             && node.attributes.is_empty()
             && graph.value(value).dtype() == DataType::Float32)
             .then_some(node)
@@ -382,15 +382,15 @@ fn input_decay(
                 .is_some_and(|shape| shape.as_slice() == [Dim::Static(heads)])
     };
     let mul = producer(output, "Mul", 13)?;
-    let [Some(step), Some(multiplier)] = mul.inputs.as_slice() else {
+    let [Some(step), Some(multiplier)] = mul.inputs() else {
         return None;
     };
     let softplus = producer(*step, "Softplus", 1)?;
-    let [Some(shifted)] = softplus.inputs.as_slice() else {
+    let [Some(shifted)] = softplus.inputs() else {
         return None;
     };
     let add = producer(*shifted, "Add", 13)?;
-    let [Some(input), Some(bias)] = add.inputs.as_slice() else {
+    let [Some(input), Some(bias)] = add.inputs() else {
         return None;
     };
     if !vector(*bias)
@@ -400,7 +400,7 @@ fn input_decay(
     {
         return None;
     }
-    Some(([add.id, softplus.id, mul.id], *input, *bias, *multiplier))
+    Some(([add.id(), softplus.id(), mul.id()], *input, *bias, *multiplier))
 }
 
 // Match X / sqrt(sum(X², axis=-1, keepdims=1) + epsilon) on individual heads.
@@ -413,7 +413,7 @@ fn head_l2(
     let pure = |value, op, since| {
         let node = producer(value)?;
         (standard(graph, node, op, since)
-            && node.outputs.as_slice() == [Some(value)]
+            && node.outputs() == [Some(value)]
             && node.attributes.is_empty()
             && graph.value(value).dtype() == DataType::Float32)
             .then_some(node)
@@ -421,7 +421,7 @@ fn head_l2(
     let flatten = producer(output)?;
     let (normalized, flat) = reshape(graph, flatten)?;
     let divide = pure(normalized, "Div", 13)?;
-    let [Some(grouped), Some(norm)] = divide.inputs.as_slice() else {
+    let [Some(grouped), Some(norm)] = divide.inputs() else {
         return None;
     };
     let split = producer(*grouped)?;
@@ -438,11 +438,11 @@ fn head_l2(
         return None;
     }
     let sqrt = pure(*norm, "Sqrt", 13)?;
-    let [Some(shifted)] = sqrt.inputs.as_slice() else {
+    let [Some(shifted)] = sqrt.inputs() else {
         return None;
     };
     let add = pure(*shifted, "Add", 13)?;
-    let [Some(sum), Some(epsilon)] = add.inputs.as_slice() else {
+    let [Some(sum), Some(epsilon)] = add.inputs() else {
         return None;
     };
     let inline = |value| {
@@ -463,7 +463,7 @@ fn head_l2(
         return None;
     }
     let sum = producer(*sum)?;
-    let [Some(squared), Some(axes)] = sum.inputs.as_slice() else {
+    let [Some(squared), Some(axes)] = sum.inputs() else {
         return None;
     };
     if !standard(graph, sum, "ReduceSum", 13)
@@ -485,12 +485,12 @@ fn head_l2(
         return None;
     }
     let square = pure(*squared, "Mul", 13)?;
-    if square.inputs.as_slice() != [Some(*grouped), Some(*grouped)] {
+    if square.inputs() != [Some(*grouped), Some(*grouped)] {
         return None;
     }
     Some((
         [
-            split.id, square.id, sum.id, add.id, sqrt.id, divide.id, flatten.id,
+            split.id(), square.id(), sum.id(), add.id(), sqrt.id(), divide.id(), flatten.id(),
         ],
         input,
         epsilon,
@@ -515,16 +515,16 @@ fn convolution_qkv(graph: &Graph, proposal: &mut ClosedReplacement) -> Option<()
     let mut widths = Vec::new();
     let mut common = None;
     let mut start = 0i64;
-    for input in &proposal.replacement.inputs[..3] {
+    for input in &proposal.replacement.inputs()[..3] {
         let output = (*input)?;
         let node = producer(output)?;
-        let [Some(x), Some(begin), Some(end), Some(axis), steps @ ..] = node.inputs.as_slice()
+        let [Some(x), Some(begin), Some(end), Some(axis), steps @ ..] = node.inputs()
         else {
             return None;
         };
         if !standard(graph, node, "Slice", 10)
             || !node.attributes.is_empty()
-            || node.outputs.as_slice() != [Some(output)]
+            || node.outputs() != [Some(output)]
             || !matches!(steps, [] | [None] | [Some(_)])
             || matches!(steps, [Some(step)] if scalar(*step) != Some(1))
             || scalar(*begin)? != start
@@ -543,12 +543,12 @@ fn convolution_qkv(graph: &Graph, proposal: &mut ClosedReplacement) -> Option<()
             return None;
         }
         widths.push(width);
-        slices.push(node.id);
+        slices.push(node.id());
         common = Some(*x);
         start = end;
     }
     let transpose = producer(common?)?;
-    let [Some(input)] = transpose.inputs.as_slice() else {
+    let [Some(input)] = transpose.inputs() else {
         return None;
     };
     let source = graph.value(*input);
@@ -563,8 +563,10 @@ fn convolution_qkv(graph: &Graph, proposal: &mut ClosedReplacement) -> Option<()
         return None;
     }
     proposal.source_nodes.extend(slices);
-    proposal.source_nodes.push(transpose.id);
-    proposal.replacement.inputs[..3].copy_from_slice(&[Some(*input), None, None]);
+    proposal.source_nodes.push(transpose.id());
+    proposal.replacement.set_input(0, Some(*input));
+    proposal.replacement.set_input(1, None);
+    proposal.replacement.set_input(2, None);
     proposal
         .replacement
         .attributes
@@ -575,7 +577,7 @@ fn convolution_qkv(graph: &Graph, proposal: &mut ClosedReplacement) -> Option<()
 fn extend_convolution(graph: &Graph, proposal: &mut ClosedReplacement) -> Option<()> {
     use onnx_runtime_ir::causal_conv_with_state::Dilation;
 
-    let input = proposal.replacement.inputs[0]?;
+    let input = proposal.replacement.inputs()[0]?;
     let conv = graph.node(graph.value(input).producer()?);
     if !standard(graph, conv, "CausalConvWithState", 29)
         || !conv
@@ -585,10 +587,10 @@ fn extend_convolution(graph: &Graph, proposal: &mut ClosedReplacement) -> Option
     {
         return None;
     }
-    let [Some(x), Some(w), None, Some(past)] = conv.inputs.as_slice() else {
+    let [Some(x), Some(w), None, Some(past)] = conv.inputs() else {
         return None;
     };
-    let [Some(y), Some(present)] = conv.outputs.as_slice() else {
+    let [Some(y), Some(present)] = conv.outputs() else {
         return None;
     };
     if *y != input
@@ -619,24 +621,24 @@ fn extend_convolution(graph: &Graph, proposal: &mut ClosedReplacement) -> Option
         _ => return None,
     };
     let taps = i64::try_from(*taps).ok()?;
-    proposal.source_nodes.push(conv.id);
+    proposal.source_nodes.push(conv.id());
     let transpose = graph.value(*x).producer().map(|id| graph.node(id));
     let source = transpose.and_then(|node| {
-        let [Some(source)] = node.inputs.as_slice() else {
+        let [Some(source)] = node.inputs() else {
             return None;
         };
         let original = graph.value(*source);
         if standard(graph, node, "Transpose", 1)
-            && node.outputs.as_slice() == [Some(*x)]
+            && node.outputs() == [Some(*x)]
             && node.attributes.len() == 1
             && node.attr("perm").and_then(Attribute::as_ints) == Some(&[0, 2, 1])
-            && graph.consumers(*x) == [conv.id]
+            && graph.consumers(*x) == [conv.id()]
             && original.dtype() == DataType::Float32
             && original
                 .tensor_shape()
                 .is_some_and(|shape| shape.len() == 3 && shape[2].as_static() == Some(*channels))
         {
-            Some((node.id, *source))
+            Some((node.id(), *source))
         } else {
             None
         }
@@ -647,13 +649,13 @@ fn extend_convolution(graph: &Graph, proposal: &mut ClosedReplacement) -> Option
     } else {
         (*x, 0)
     };
-    proposal.replacement.inputs[0] = Some(input);
-    proposal.replacement.inputs.resize(11, None);
+    proposal.replacement.set_input(0, Some(input));
+    proposal.replacement.resize_inputs(11, None);
     let mut weight = *w;
     if let Some(view) = graph.value(*w).producer().map(|id| graph.node(id))
         && let Some((matrix, target)) = reshape(graph, view)
         && target == [i64::try_from(*channels).ok()?, 1, taps]
-        && graph.consumers(*w) == [conv.id]
+        && graph.consumers(*w) == [conv.id()]
         && graph.value(matrix).dtype() == DataType::Float32
         && graph.value(matrix).tensor_shape()?.as_slice()
             == [
@@ -661,17 +663,16 @@ fn extend_convolution(graph: &Graph, proposal: &mut ClosedReplacement) -> Option
                 Dim::Static(usize::try_from(taps).ok()?),
             ]
     {
-        proposal.source_nodes.push(view.id);
+        proposal.source_nodes.push(view.id());
         weight = matrix;
     }
     proposal
         .replacement
-        .inputs
-        .extend([Some(weight), Some(*past)]);
-    if proposal.replacement.outputs.last() == Some(&None) {
-        proposal.replacement.outputs.pop();
+        .extend_inputs([Some(weight), Some(*past)]);
+    if proposal.replacement.outputs().last() == Some(&None) {
+        proposal.replacement.pop_output();
     }
-    proposal.replacement.outputs.push(Some(*present));
+    proposal.replacement.push_output(Some(*present));
     proposal.replacement.attributes.insert(
         "qkv_convolution".into(),
         Attribute::Ints(vec![taps, dilation.value(), silu, token_major]),
@@ -687,7 +688,7 @@ fn projection_pair(
 ) -> Option<(Vec<onnx_runtime_ir::NodeId>, Node, [usize; 2])> {
     let slice = |value| {
         let node = graph.node(graph.value(value).producer()?);
-        let [Some(x), Some(start), Some(end), Some(axis), steps @ ..] = node.inputs.as_slice()
+        let [Some(x), Some(start), Some(end), Some(axis), steps @ ..] = node.inputs()
         else {
             return None;
         };
@@ -714,7 +715,7 @@ fn projection_pair(
             return None;
         }
         Some((
-            node.id,
+            node.id(),
             *x,
             usize::try_from(literal(*start)?).ok()?,
             usize::try_from(literal(*end)?).ok()?,
@@ -732,7 +733,7 @@ fn projection_pair(
     }
     let matmul = graph.node(graph.value(producer).producer()?);
     let (mut nodes, packed) = crate::packed_matmul::projection(graph, matmul, captured)?;
-    nodes.extend([matmul.id, left, right]);
+    nodes.extend([matmul.id(), left, right]);
     Some((nodes, packed, [mid, end - mid]))
 }
 
@@ -745,17 +746,17 @@ fn extend_input_projections(
     let op = &proposal.replacement;
     if !matches!(op.attr("qkv_convolution")?.as_ints(), Some([_, _, _, 1]))
         || op.attr("readout_gate_input_group").is_none()
-        || op.inputs.len() != 13
+        || op.inputs().len() != 13
     {
         return None;
     }
-    let (mut nodes, qkv, widths) = projection_pair(graph, op.inputs[0]?, op.inputs[7]?, captured)?;
+    let (mut nodes, qkv, widths) = projection_pair(graph, op.inputs()[0]?, op.inputs()[7]?, captured)?;
     let (gates, beta, gate_widths) =
-        projection_pair(graph, op.inputs[5]?, op.inputs[4]?, captured)?;
-    let [Some(source), Some(qkv_weight)] = qkv.inputs.as_slice() else {
+        projection_pair(graph, op.inputs()[5]?, op.inputs()[4]?, captured)?;
+    let [Some(source), Some(qkv_weight)] = qkv.inputs() else {
         return None;
     };
-    let [Some(same), Some(gate_weight)] = beta.inputs.as_slice() else {
+    let [Some(same), Some(gate_weight)] = beta.inputs() else {
         return None;
     };
     if source != same || gate_widths[0] != gate_widths[1] {
@@ -781,12 +782,11 @@ fn extend_input_projections(
     nodes.extend(gates);
     proposal.source_nodes.extend(nodes);
     for slot in [0, 4, 5, 7] {
-        proposal.replacement.inputs[slot] = Some(*source);
+        proposal.replacement.set_input(slot, Some(*source));
     }
     proposal
         .replacement
-        .inputs
-        .extend([Some(*qkv_weight), Some(*gate_weight)]);
+        .extend_inputs([Some(*qkv_weight), Some(*gate_weight)]);
     proposal.replacement.attributes.insert(
         "attention_input_projections".into(),
         Attribute::Ints(
@@ -815,7 +815,7 @@ impl OptimizationPass for LinearAttentionReadoutFusion {
         let mut proposals = Vec::new();
         let mut taken = std::collections::HashSet::new();
         for root in graph
-            .nodes
+            .nodes()
             .values()
             .filter(|node| node.op_type == "Reshape")
         {
@@ -825,12 +825,12 @@ impl OptimizationPass for LinearAttentionReadoutFusion {
             let Some(mul) = graph.value(product).producer().map(|id| graph.node(id)) else {
                 continue;
             };
-            let [Some(left), Some(right)] = mul.inputs.as_slice() else {
+            let [Some(left), Some(right)] = mul.inputs() else {
                 continue;
             };
             if !standard(graph, mul, "Mul", 13)
                 || !mul.attributes.is_empty()
-                || mul.outputs.as_slice() != [Some(product)]
+                || mul.outputs() != [Some(product)]
             {
                 continue;
             }
@@ -871,7 +871,7 @@ impl OptimizationPass for LinearAttentionReadoutFusion {
             if let Ok(heads) =
                 onnx_runtime_ir::linear_attention::Heads::from_node(&proposal.replacement, Some(29))
             {
-                if let Some(output) = proposal.replacement.inputs[7]
+                if let Some(output) = proposal.replacement.inputs()[7]
                     && let Some((nodes, input, group)) =
                         flatten_readout_gate(graph, output, heads.output)
                 {
@@ -880,7 +880,7 @@ impl OptimizationPass for LinearAttentionReadoutFusion {
                         replacement: proposal.replacement.clone(),
                     };
                     flattened.source_nodes.extend(nodes);
-                    flattened.replacement.inputs[7] = Some(input);
+                    flattened.replacement.set_input(7, Some(input));
                     flattened
                         .replacement
                         .attributes
@@ -891,7 +891,7 @@ impl OptimizationPass for LinearAttentionReadoutFusion {
                 }
                 let mut groups = [1; 3];
                 for (group, slot) in groups.iter_mut().zip([2, 4, 5]) {
-                    let Some(output) = proposal.replacement.inputs[slot] else {
+                    let Some(output) = proposal.replacement.inputs()[slot] else {
                         continue;
                     };
                     let Some((nodes, input, outer)) =
@@ -904,7 +904,7 @@ impl OptimizationPass for LinearAttentionReadoutFusion {
                         replacement: proposal.replacement.clone(),
                     };
                     reordered.source_nodes.extend(nodes);
-                    reordered.replacement.inputs[slot] = Some(input);
+                    reordered.replacement.set_input(slot, Some(input));
                     if closed(&reordered) {
                         proposal = reordered;
                         *group = outer;
@@ -916,7 +916,7 @@ impl OptimizationPass for LinearAttentionReadoutFusion {
                         Attribute::Ints(groups.to_vec()),
                     );
                 }
-                if let Some(output) = proposal.replacement.inputs[5]
+                if let Some(output) = proposal.replacement.inputs()[5]
                     && let Some((node, input)) = input_beta_sigmoid(graph, output)
                 {
                     let mut activated = ClosedReplacement {
@@ -924,7 +924,7 @@ impl OptimizationPass for LinearAttentionReadoutFusion {
                         replacement: proposal.replacement.clone(),
                     };
                     activated.source_nodes.push(node);
-                    activated.replacement.inputs[5] = Some(input);
+                    activated.replacement.set_input(5, Some(input));
                     if closed(&activated) {
                         proposal = activated;
                         proposal
@@ -933,7 +933,7 @@ impl OptimizationPass for LinearAttentionReadoutFusion {
                             .insert("beta_sigmoid".into(), Attribute::Int(1));
                     }
                 }
-                if let Some(output) = proposal.replacement.inputs[4]
+                if let Some(output) = proposal.replacement.inputs()[4]
                     && let Some((nodes, input, bias, multiplier)) =
                         input_decay(graph, output, heads.state)
                 {
@@ -942,12 +942,11 @@ impl OptimizationPass for LinearAttentionReadoutFusion {
                         replacement: proposal.replacement.clone(),
                     };
                     fused_decay.source_nodes.extend(nodes);
-                    fused_decay.replacement.inputs[4] = Some(input);
-                    fused_decay.replacement.inputs.resize(9, None);
+                    fused_decay.replacement.set_input(4, Some(input));
+                    fused_decay.replacement.resize_inputs(9, None);
                     fused_decay
                         .replacement
-                        .inputs
-                        .extend([Some(bias), Some(multiplier)]);
+                        .extend_inputs([Some(bias), Some(multiplier)]);
                     fused_decay
                         .replacement
                         .attributes
@@ -960,7 +959,7 @@ impl OptimizationPass for LinearAttentionReadoutFusion {
                     (0, heads.query, "query_l2_epsilon"),
                     (1, heads.key, "key_l2_epsilon"),
                 ] {
-                    let Some(output) = proposal.replacement.inputs[slot] else {
+                    let Some(output) = proposal.replacement.inputs()[slot] else {
                         continue;
                     };
                     let Some((nodes, activation, epsilon)) = head_l2(graph, output, count) else {
@@ -971,7 +970,7 @@ impl OptimizationPass for LinearAttentionReadoutFusion {
                         replacement: proposal.replacement.clone(),
                     };
                     normalized.source_nodes.extend(nodes);
-                    normalized.replacement.inputs[slot] = Some(activation);
+                    normalized.replacement.set_input(slot, Some(activation));
                     normalized
                         .replacement
                         .attributes
@@ -1024,9 +1023,7 @@ impl OptimizationPass for LinearAttentionReadoutFusion {
                 &outputs,
             );
             graph
-                .opset_imports
-                .entry(RUNTIME_DOMAIN.into())
-                .or_insert(1);
+                .ensure_opset_import(RUNTIME_DOMAIN, 1);
         }
         Ok(())
     }
@@ -1051,7 +1048,7 @@ impl OptimizationPass for StreamAttentionFusion {
             .iter()
             .filter_map(|stream| {
                 Some((
-                    stream.replacement.outputs.get(1).copied().flatten()?,
+                    stream.replacement.outputs().get(1).copied().flatten()?,
                     stream,
                 ))
             })
@@ -1067,10 +1064,10 @@ impl OptimizationPass for StreamAttentionFusion {
             else {
                 continue;
             };
-            let [Some(y), Some(state), Some(history)] = node.outputs.as_slice() else {
+            let [Some(y), Some(state), Some(history)] = node.outputs() else {
                 continue;
             };
-            let Some(mixed) = node.inputs[0] else {
+            let Some(mixed) = node.inputs()[0] else {
                 continue;
             };
             let Some(stream) = streams.get(&mixed) else {
@@ -1084,10 +1081,10 @@ impl OptimizationPass for StreamAttentionFusion {
             else {
                 continue;
             };
-            let [Some(source), Some(up), Some(down)] = stream.replacement.inputs.as_slice() else {
+            let [Some(source), Some(up), Some(down)] = stream.replacement.inputs() else {
                 continue;
             };
-            let [Some(projected), Some(_)] = stream.replacement.outputs.as_slice() else {
+            let [Some(projected), Some(_)] = stream.replacement.outputs() else {
                 continue;
             };
             if stage.down_dtype != DataType::Uint8
@@ -1095,10 +1092,10 @@ impl OptimizationPass for StreamAttentionFusion {
                 || stage.down_width / stage.mean_groups != *depth as usize
                 || ![0, 4, 5, 7]
                     .into_iter()
-                    .all(|slot| node.inputs[slot] == Some(mixed))
+                    .all(|slot| node.inputs()[slot] == Some(mixed))
                 || ![3, 8, 11, 12, 13, 14]
                     .into_iter()
-                    .all(|slot| node.inputs[slot] != Some(mixed))
+                    .all(|slot| node.inputs()[slot] != Some(mixed))
             {
                 continue;
             }
@@ -1124,10 +1121,10 @@ impl OptimizationPass for StreamAttentionFusion {
                 continue;
             };
             for slot in [0, 4, 5, 7] {
-                node.inputs[slot] = Some(*source);
+                node.set_input(slot, Some(*source));
             }
-            node.inputs.extend([Some(*up), Some(*down)]);
-            node.outputs.push(Some(*projected));
+            node.extend_inputs([Some(*up), Some(*down)]);
+            node.push_output(Some(*projected));
             node.attributes
                 .insert("stream_mix_projection".into(), Attribute::Ints(geometry));
             node.attributes
@@ -1153,9 +1150,7 @@ impl OptimizationPass for StreamAttentionFusion {
                 &outputs,
             );
             graph
-                .opset_imports
-                .entry(RUNTIME_DOMAIN.into())
-                .or_insert(1);
+                .ensure_opset_import(RUNTIME_DOMAIN, 1);
         }
         Ok(())
     }
@@ -1170,7 +1165,7 @@ mod tests {
     #[test]
     fn readout_preserves_state_and_declines_an_escaping_attention_value() {
         let mut graph = Graph::new();
-        graph.opset_imports.insert(String::new(), 29);
+        graph.set_opset_import(String::new(), 29);
         let mut arg = |dims: &[usize]| {
             let id = graph.create_value(DataType::Float32, static_shape(dims.iter().copied()));
             graph.add_input(id);
@@ -1258,9 +1253,9 @@ mod tests {
             .unwrap();
         assert_eq!(matched.len(), 1);
         assert_eq!(matched[0].source_nodes.len(), 6);
-        assert_eq!(matched[0].replacement.outputs, [Some(readout), Some(state)]);
+        assert_eq!(matched[0].replacement.outputs(), [Some(readout), Some(state)]);
         assert_eq!(
-            matched[0].replacement.inputs[6..],
+            matched[0].replacement.inputs()[6..],
             [Some(scale), Some(gate)]
         );
         let factored = graph.create_value(DataType::Float32, static_shape([1, 2, 2, 2, 8]));
@@ -1296,7 +1291,7 @@ mod tests {
         assert_eq!(matched.len(), 1);
         assert_eq!(matched[0].source_nodes.len(), 9);
         assert_eq!(
-            matched[0].replacement.outputs,
+            matched[0].replacement.outputs(),
             [Some(reordered), Some(state)]
         );
         assert_eq!(
@@ -1316,7 +1311,7 @@ mod tests {
             vec![Some(reordered), Some(weights)],
             vec![projected],
         );
-        projection.domain = RUNTIME_DOMAIN.into();
+        projection.set_domain(RUNTIME_DOMAIN);
         projection.version = Some(1);
         projection
             .attributes
@@ -1331,9 +1326,9 @@ mod tests {
             .unwrap();
         assert_eq!(matched.len(), 1);
         assert_eq!(matched[0].source_nodes.len(), 10);
-        assert_eq!(matched[0].replacement.inputs[8], Some(weights));
+        assert_eq!(matched[0].replacement.inputs()[8], Some(weights));
         assert_eq!(
-            matched[0].replacement.outputs,
+            matched[0].replacement.outputs(),
             [Some(projected), Some(state)]
         );
 

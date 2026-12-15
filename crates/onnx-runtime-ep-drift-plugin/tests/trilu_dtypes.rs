@@ -7,7 +7,7 @@ use onnx_runtime_session::{InferenceSession, PluginExecutionProvider, Tensor};
 
 fn trilu_graph(shape: &[usize], dtype: DataType, upper: bool) -> Graph {
     let mut graph = Graph::new();
-    graph.opset_imports.insert(String::new(), 14);
+    graph.set_opset_import(String::new(), 14);
     let input = graph.create_named_value("input", dtype, static_shape(shape.iter().copied()));
     let diagonal = graph.create_named_value("k", DataType::Int64, static_shape([]));
     let output = graph.create_named_value("output", dtype, static_shape(shape.iter().copied()));
@@ -88,10 +88,10 @@ fn trilu_preserves_fixed_width_bits_and_runtime_diagonals() -> anyhow::Result<()
                     .execution_provider(provider.clone())
                     .build()?;
                 anyhow::ensure!(
-                    session.graph().nodes.len() == 1
+                    session.graph().nodes().len() == 1
                         && session
                             .graph()
-                            .nodes
+                            .nodes()
                             .values()
                             .all(|node| node.op_type == "NativePluginFused"),
                     "Trilu {dtype:?} must execute as one strict Drift partition"

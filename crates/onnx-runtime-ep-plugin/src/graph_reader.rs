@@ -231,8 +231,7 @@ impl OutboundGraphReader {
                 .map_err(|error| format!("opset domain is not UTF-8: {error}"))?
                 .to_owned();
             if ir_graph
-                .opset_imports
-                .insert(domain.clone(), version as u64)
+                .set_opset_import(domain.clone(), version as u64)
                 .is_some()
             {
                 return Err(format!(
@@ -426,7 +425,7 @@ impl OutboundGraphReader {
 
             let mut node = Node::new_with_output_slots(NodeId(0), &op_type, inputs, outputs);
             node.name = name;
-            node.domain = domain.clone();
+            node.set_domain(domain.clone());
             if let Some((verified_function, overload)) = verified_function {
                 // SAFETY: the node was returned by this same live host graph.
                 let tag = unsafe { verified_function(*ort_node) };
@@ -503,9 +502,9 @@ impl OutboundGraphReader {
                     let body = body_reader.into_owned_body();
                     ir_graph
                         .node_mut(nid)
-                        .attributes
+                        .attributes_mut()
                         .insert(name.clone(), Attribute::Graph(Box::new(body.clone())));
-                    ir_graph.subgraphs.insert((nid, name.into()), body);
+                    ir_graph.set_subgraph(nid, name, body);
                 }
             }
             for (slot, (name, dtype)) in node_output_names[i].iter().enumerate() {
@@ -641,20 +640,20 @@ impl OutboundGraphReader {
     /// Validate the flat partition from declarations alone.
     pub(crate) fn ownable_partition_initializers(&self) -> Option<Vec<ValueId>> {
         let graph = &self.graph;
-        if graph.nodes.is_empty() || !graph.subgraphs.is_empty() {
+        if graph.nodes().is_empty() || !graph.subgraphs().is_empty() {
             return None;
         }
         if !graph.outputs().iter().all(|id| {
             graph
                 .value(*id)
                 .producer()
-                .is_some_and(|id| graph.nodes.get(id).is_some())
+                .is_some_and(|id| graph.nodes().get(id).is_some())
         }) {
             return None;
         }
         let mut constants = Vec::new();
         let mut seen = HashSet::new();
-        for id in graph.nodes.values().flat_map(|node| node.input_values()) {
+        for id in graph.nodes().values().flat_map(|node| node.input_values()) {
             let value = graph.value(id);
             if value
                 .name
@@ -668,7 +667,7 @@ impl OutboundGraphReader {
             } else if !graph.inputs().contains(&id)
                 && !value
                     .producer()
-                    .is_some_and(|id| graph.nodes.get(id).is_some())
+                    .is_some_and(|id| graph.nodes().get(id).is_some())
             {
                 return None;
             }
@@ -684,7 +683,7 @@ impl OutboundGraphReader {
     ) -> Option<bool> {
         if self
             .graph
-            .subgraphs
+            .subgraphs()
             .keys()
             .any(|(node, _)| claim.node_ids.contains(node))
         {
@@ -800,18 +799,18 @@ impl OutboundGraphReader {
 
     /// An absent slot can still have an authoritative ORT element type.
     pub fn absent_output_dtype(&self, node: &Node, slot: usize) -> Option<DataType> {
-        let source = self.graph.nodes.get(node.id)?;
+        let source = self.graph.nodes().get(node.id())?;
         // Rewrites can replace an operator in place or reuse its arena ID.
         // Imported absent-slot metadata belongs to the original operator schema
         // and output slots, not to an arbitrary node with the same integer ID.
         if source.op_type != node.op_type
-            || source.domain != node.domain
+            || source.domain() != node.domain()
             || source.version != node.version
-            || source.outputs != node.outputs
+            || source.outputs() != node.outputs()
         {
             return None;
         }
-        self.absent_output_dtypes.get(&(node.id, slot)).copied()
+        self.absent_output_dtypes.get(&(node.id(), slot)).copied()
     }
 
     /// Names of the graph's **constant** initializers, i.e. the values ORT
@@ -2747,7 +2746,7 @@ mod tests {
             assert_eq!(body.inputs(), [scale]);
             assert_eq!(body.value(scale).name.as_deref(), Some("scale"));
             assert!(!body.is_constant_initializer(scale));
-            let alias = body.node(node).inputs[0].unwrap();
+            let alias = body.node(node).inputs()[0].unwrap();
             assert_ne!(alias, scale);
             let WeightRef::Inline(tensor) = &body.initializers()[&alias] else {
                 panic!("owned fact");
@@ -2769,12 +2768,12 @@ mod tests {
         let inputs = graph.inputs().to_vec();
         let outputs = graph.outputs().to_vec();
         let mut metadata = HashMap::new();
-        for id in graph.nodes.keys().collect::<Vec<_>>() {
+        for id in graph.nodes().keys().collect::<Vec<_>>() {
             let node = graph.node(id);
             if node.op_type != "Constant" {
                 continue;
             }
-            let value = node.outputs[0].unwrap();
+            let value = node.outputs()[0].unwrap();
             let tensor = match node.attributes.values().next().unwrap() {
                 Attribute::Ints(values) => TensorData::from_raw(
                     DataType::Int64,
@@ -2788,7 +2787,7 @@ mod tests {
                 other => panic!("unexpected fixture literal: {other:?}"),
             };
             let name = format!("literal_{}", value.0);
-            graph.value_mut(value).name = Some(name.clone());
+            graph.value_mut(value).set_name(Some(name.clone()));
             metadata.insert(name, Arc::new(tensor));
             graph.remove_node(id);
         }
@@ -2829,7 +2828,7 @@ mod tests {
             "body facts must survive the reader for composed affine/packed MoE fusion"
         );
         assert_eq!(
-            optimized.nodes.values().next().unwrap().op_type,
+            optimized.nodes().values().next().unwrap().op_type,
             onnx_runtime_ir::routed_moe::OP
         );
     }
@@ -2839,7 +2838,7 @@ mod tests {
         let mut graph = Graph::new();
         let y = graph.create_value(DataType::Float32, vec![]);
         let mut node = Node::new(NodeId(0), "Original", vec![], vec![y]);
-        node.outputs.push(None);
+        node.push_output(None);
         let id = graph.insert_node(node);
         let reader = OutboundGraphReader {
             graph,

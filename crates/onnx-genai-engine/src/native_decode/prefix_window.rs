@@ -21,12 +21,12 @@ pub(super) struct Binding {
 impl Binding {
     pub fn resolve(graph: &Graph, abi: &DecoderAbi) -> Option<Self> {
         graph
-            .nodes
+            .nodes()
             .values()
             .filter(|n| {
-                n.domain.is_empty()
+                n.domain().is_empty()
                     && n.op_type == "Attention"
-                    && n.inputs.get(3).is_some_and(Option::is_some)
+                    && n.inputs().get(3).is_some_and(Option::is_some)
             })
             .find_map(|node| {
                 let proof = match prove(graph, abi, node) {
@@ -179,15 +179,15 @@ fn op<'a>(graph: &'a Graph, output: ValueId, kind: &str, arity: usize) -> Result
             .context("expected a produced mask edge")?,
     );
     ensure!(
-        node.domain.is_empty()
+        node.domain().is_empty()
             && node.op_type == kind
-            && node.inputs.len() == arity
-            && node.inputs.iter().all(Option::is_some)
-            && node.outputs.as_slice() == [Some(output)]
+            && node.inputs().len() == arity
+            && node.inputs().iter().all(Option::is_some)
+            && node.outputs() == [Some(output)]
             && !node.has_runtime_artifact()
             && node.overload.is_empty(),
         "expected standard {kind} in prefix-window mask, found {}::{}",
-        node.domain,
+        node.domain(),
         node.op_type
     );
     Ok(node)
@@ -225,7 +225,7 @@ fn literal(
 }
 
 fn input(node: &Node, index: usize) -> ValueId {
-    node.inputs[index].expect("checked node arity and presence")
+    node.inputs()[index].expect("checked node arity and presence")
 }
 
 pub(super) fn prove(
@@ -233,15 +233,15 @@ pub(super) fn prove(
     abi: &DecoderAbi,
     attention: &Node,
 ) -> Result<PrefixWindowProof> {
-    let [Some(q), Some(k), Some(v), Some(mask), Some(pk), Some(pv)] = attention.inputs.as_slice()
+    let [Some(q), Some(k), Some(v), Some(mask), Some(pk), Some(pv)] = attention.inputs()
     else {
         anyhow::bail!("prefix-window Attention requires six explicit Q/K/V/mask/past operands");
     };
-    let [Some(_), Some(ck), Some(cv)] = attention.outputs.as_slice() else {
+    let [Some(_), Some(ck), Some(cv)] = attention.outputs() else {
         anyhow::bail!("prefix-window Attention requires explicit context and present K/V outputs");
     };
     ensure!(
-        attention.domain.is_empty()
+        attention.domain().is_empty()
             && attention.op_type == "Attention"
             && attention.attr("is_causal").and_then(|a| a.as_int()) == Some(0)
             && !attention.has_runtime_artifact()
@@ -287,7 +287,7 @@ pub(super) fn prove(
         ensure!(
             owned_input(from)
                 && owned_output(to)
-                && graph.uses(from) == [(attention.id, 4 + index as u32)],
+                && graph.uses(from) == [(attention.id(), 4 + index as u32)],
             "prefix-window K/V ports are shared, captured or not graph-owned"
         );
     }
@@ -341,8 +341,8 @@ pub(super) fn prove(
             && graph.outputs().contains(&history_out)
             && !graph.inputs().contains(&history_out)
             && uncaptured(history_out)
-            && graph.uses(history_in) == [(append.id, 0)]
-            && graph.uses(history_out) == [(history_cast.id, 0)]
+            && graph.uses(history_in) == [(append.id(), 0)]
+            && graph.uses(history_out) == [(history_cast.id(), 0)]
             && abi
                 .state_pairs
                 .as_deref()
@@ -354,19 +354,19 @@ pub(super) fn prove(
     let key_layout = op(graph, key_matrix, "Unsqueeze", 2)?;
     let query_layout = op(graph, query_matrix, "Unsqueeze", 2)?;
     for (edge, users) in [
-        (input(key_layout, 0), vec![(key_layout.id, 0)]),
-        (input(query_layout, 0), vec![(query_layout.id, 0)]),
+        (input(key_layout, 0), vec![(key_layout.id(), 0)]),
+        (input(query_layout, 0), vec![(query_layout.id(), 0)]),
         (
             key_matrix,
-            vec![(causal.id, 0), (local.id, 0), (prefix_test.id, 0)],
+            vec![(causal.id(), 0), (local.id(), 0), (prefix_test.id(), 0)],
         ),
-        (query_matrix, vec![(causal.id, 1), (lower.id, 0)]),
-        (input(local, 1), vec![(local.id, 1)]),
-        (input(union, 0), vec![(union.id, 0)]),
-        (input(union, 1), vec![(union.id, 1)]),
-        (input(and, 0), vec![(and.id, 0)]),
-        (input(and, 1), vec![(and.id, 1)]),
-        (*mask, vec![(attention.id, 3)]),
+        (query_matrix, vec![(causal.id(), 1), (lower.id(), 0)]),
+        (input(local, 1), vec![(local.id(), 1)]),
+        (input(union, 0), vec![(union.id(), 0)]),
+        (input(union, 1), vec![(union.id(), 1)]),
+        (input(and, 0), vec![(and.id(), 0)]),
+        (input(and, 1), vec![(and.id(), 1)]),
+        (*mask, vec![(attention.id(), 3)]),
     ] {
         let actual = graph.uses(edge);
         ensure!(
@@ -378,7 +378,7 @@ pub(super) fn prove(
         );
     }
     ensure!(
-        query_cast.id != history_cast.id,
+        query_cast.id() != history_cast.id(),
         "prefix-window query and history must be independent edges"
     );
 

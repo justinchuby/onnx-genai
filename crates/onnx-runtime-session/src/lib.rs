@@ -520,10 +520,10 @@ mod error {
             execution_providers: impl Into<String>,
             reason: impl Into<String>,
         ) -> Self {
-            let domain = if node.domain.is_empty() {
+            let domain = if node.domain().is_empty() {
                 "ai.onnx".to_string()
             } else {
-                node.domain.clone()
+                node.domain().to_owned()
             };
             let node_display = if node.name.is_empty() {
                 format!("<unnamed node #{}>", node_id.0)
@@ -1518,7 +1518,7 @@ fn optimize_graph(graph: &mut onnx_runtime_ir::Graph, level: OptimizationLevel) 
     }
 
     let registry = onnx_runtime_shape_inference::InferenceRegistry::native_runtime_registry();
-    let opset_imports = graph.opset_imports.clone();
+    let opset_imports = graph.opset_imports().clone();
     loop {
         let nodes_before = graph.num_nodes();
         {
@@ -1559,7 +1559,7 @@ fn optimize_graph(graph: &mut onnx_runtime_ir::Graph, level: OptimizationLevel) 
         // Shape inference can resolve a runtime tensor's geometry after its
         // shape arguments were folded. Revisit Shape consumers of those facts.
         if graph.num_nodes() >= nodes_before
-            || !graph.nodes.values().any(|node| {
+            || !graph.nodes().values().any(|node| {
                 node.is_default_domain()
                     && node.op_type == "Shape"
                     && node.input_values().next().is_some_and(|input| {
@@ -1951,7 +1951,7 @@ impl InferenceSession {
                 span.set_args(
                     Args::new()
                         .with("nodes", graph.num_nodes() as u64)
-                        .with("values", graph.values.len() as u64),
+                        .with("values", graph.values().len() as u64),
                 );
             }
         }
@@ -2918,27 +2918,27 @@ impl InferenceSession {
 }
 
 fn reject_mixed_versions_for_ep_context_export(graph: &onnx_runtime_ir::Graph) -> Result<()> {
-    for node in graph.nodes.values() {
+    for node in graph.nodes().values() {
         // A version no reader honours is not lost by an export that drops it,
         // so judge representability with the same rule everything else uses.
         let Some(node_version) = node.local_opset() else {
             continue;
         };
-        let graph_version = graph.opset_imports.get(node.domain.as_str()).copied();
+        let graph_version = graph.opset_imports().get(node.domain()).copied();
         if graph_version == Some(node_version) {
             continue;
         }
         return Err(SessionError::EpContextMixedNodeVersion {
             op_type: node.op_type.clone(),
             node: if node.name.is_empty() {
-                format!("#{}", node.id.0)
+                format!("#{}", node.id().0)
             } else {
                 node.name.clone()
             },
-            domain: if node.domain.is_empty() {
+            domain: if node.domain().is_empty() {
                 "ai.onnx".to_string()
             } else {
-                node.domain.clone()
+                node.domain().to_owned()
             },
             node_version,
             graph_version: graph_version.map_or_else(|| "missing".to_string(), |v| v.to_string()),
@@ -2966,7 +2966,7 @@ mod device_binding_tests {
     #[test]
     fn persistent_binding_aliases_input_output_and_suppresses_materialization() {
         let mut graph = Graph::new();
-        graph.opset_imports.insert("".into(), 13);
+        graph.set_opset_import("", 13);
         let length = graph.intern_symbol("length");
         let input = graph.create_named_value("input", DataType::Float32, vec![length.into()]);
         graph.add_input(input);
@@ -3579,7 +3579,7 @@ mod option_tests {
     #[test]
     fn ep_context_export_rejects_mixed_node_version() {
         let mut graph = onnx_runtime_ir::Graph::new();
-        graph.opset_imports.insert(String::new(), 21);
+        graph.set_opset_import(String::new(), 21);
         let x = graph.create_named_value(
             "x",
             onnx_runtime_ir::DataType::Float32,
@@ -3616,7 +3616,7 @@ mod option_tests {
         };
 
         let mut graph = Graph::new();
-        graph.opset_imports.insert(String::new(), 14);
+        graph.set_opset_import(String::new(), 14);
         let data = graph.create_named_value("data", DataType::Float32, static_shape([4]));
         let start = graph.create_named_value("start", DataType::Int64, static_shape([1]));
         let end = graph.create_named_value("end", DataType::Int64, static_shape([1]));
@@ -3664,7 +3664,7 @@ mod option_tests {
         use onnx_runtime_ir::{DataType, Graph, Node, NodeId, static_shape};
 
         let mut graph = Graph::new();
-        graph.opset_imports.insert(String::new(), 13);
+        graph.set_opset_import(String::new(), 13);
         let input = graph.create_named_value("x", DataType::Float32, static_shape([1]));
         let output = graph.create_named_value("y", DataType::Float32, static_shape([1]));
         graph.add_input(input);

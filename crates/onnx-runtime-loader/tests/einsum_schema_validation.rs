@@ -86,7 +86,7 @@ fn model(
 
 fn find(graph: &Graph, name: &str) -> onnx_runtime_ir::ValueId {
     graph
-        .values
+        .values()
         .iter()
         .find_map(|(id, value)| (value.name.as_deref() == Some(name)).then_some(id))
         .unwrap_or_else(|| panic!("value {name:?} was not loaded"))
@@ -94,7 +94,7 @@ fn find(graph: &Graph, name: &str) -> onnx_runtime_ir::ValueId {
 
 fn einsum_graph(opset: u64, dtype: DataType) -> Graph {
     let mut graph = Graph::new();
-    graph.opset_imports.insert(String::new(), opset);
+    graph.set_opset_import(String::new(), opset);
     let input = graph.create_named_value("input", dtype, static_shape([]));
     let output = graph.create_named_value("output", dtype, static_shape([]));
     graph.add_input(input);
@@ -379,7 +379,7 @@ fn partial_metadata_still_rejects_every_known_invalid_fact() {
     assert!(invalid_rank.to_string().contains("rank 2 does not match"));
 
     let mut one_known_bad_shape = Graph::new();
-    one_known_bad_shape.opset_imports.insert(String::new(), 12);
+    one_known_bad_shape.set_opset_import(String::new(), 12);
     let left =
         one_known_bad_shape.create_named_value("left", DataType::Float32, static_shape([2, 3]));
     let right = one_known_bad_shape.create_named_value("right", DataType::Float32, Vec::new());
@@ -432,7 +432,7 @@ fn malformed_dtype(dtype: DeclaredDType) -> DataType {
 
 fn malformed_graph(case: &MalformedCase) -> Graph {
     let mut graph = Graph::new();
-    graph.opset_imports.insert(String::new(), case.opset);
+    graph.set_opset_import(String::new(), case.opset);
     let mut inputs = Vec::new();
     for (index, (&dtype, shape)) in case.input_dtypes.iter().zip(&case.input_shapes).enumerate() {
         let value = graph.create_named_value(
@@ -473,7 +473,7 @@ fn loader_accepts_the_independent_64_operand_legal_case() {
         .find(|case| case.id == "scalar-product-64-operands")
         .expect("high-arity conformance case");
     let mut graph = Graph::new();
-    graph.opset_imports.insert(String::new(), case.opset);
+    graph.set_opset_import(String::new(), case.opset);
     let mut inputs = Vec::new();
     for (index, shape) in case.input_shapes.iter().enumerate() {
         let value = graph.create_named_value(

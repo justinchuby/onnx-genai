@@ -161,9 +161,7 @@ pub fn dump_ep_context(
     // EPContext lives in the `com.microsoft` opset; ensure the produced model
     // declares it so it is a valid ONNX model and round-trips through ORT.
     graph
-        .opset_imports
-        .entry(MS_DOMAIN.to_string())
-        .or_insert(1);
+        .ensure_opset_import(MS_DOMAIN, 1);
 
     // Splicing removes/inserts nodes and updates value edges, but never rewrites
     // graph.outputs: boundary output values survive and the EPContext node
@@ -235,7 +233,7 @@ fn prepare_partition(
     };
 
     let mut node = Node::new(NodeId(0), EP_CONTEXT_OP, inputs, outputs);
-    node.domain = MS_DOMAIN.to_string();
+    node.set_domain(MS_DOMAIN);
     let attrs = &mut node.attributes;
     attrs.insert(
         attr::MAIN_CONTEXT.to_string(),
@@ -303,7 +301,7 @@ fn partition_boundary(
 
     for nid in &ordered {
         let node = graph.node(*nid);
-        for slot in &node.inputs {
+        for slot in node.inputs() {
             let Some(vid) = *slot else { continue };
             let external = match graph.value(vid).producer() {
                 Some(prod) => !covered.contains(&prod),

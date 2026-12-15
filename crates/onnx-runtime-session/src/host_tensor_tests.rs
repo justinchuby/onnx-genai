@@ -102,7 +102,7 @@ fn zero_size_and_clone_keep_actual_capacity_funded() {
 fn transpose_copy_output_remains_readable_and_funded_after_session_drop() {
     let (provider, manager, governor, memory) = fixture(256);
     let mut graph = Graph::new();
-    graph.opset_imports.insert(String::new(), 17);
+    graph.set_opset_import(String::new(), 17);
     let input = graph.create_named_value("input", DataType::Float32, static_shape([2, 2]));
     let output = graph.create_named_value("output", DataType::Float32, static_shape([2, 2]));
     graph.add_input(input);

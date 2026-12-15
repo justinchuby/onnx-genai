@@ -62,7 +62,7 @@ fn node_op(
 /// are intermediate and eligible for the sibling merge.
 fn build_qkv_sibling_graph() -> (Vec<u8>, Vec<f32>) {
     let mut g = Graph::new();
-    g.opset_imports.insert(String::new(), 17);
+    g.set_opset_import(String::new(), 17);
 
     let seq = 2;
     let k_dim = 4;
@@ -138,11 +138,11 @@ fn build_qkv_sibling_graph() -> (Vec<u8>, Vec<f32>) {
     );
     let v_out = node_op(&mut g, "Abs", "V", vec![Some(v_bias)], &[seq, n_v]);
 
-    g.value_mut(q_out).name = Some("Q".to_string());
+    g.value_mut(q_out).set_name(Some("Q".to_string()));
     g.add_output(q_out);
-    g.value_mut(k_out).name = Some("K".to_string());
+    g.value_mut(k_out).set_name(Some("K".to_string()));
     g.add_output(k_out);
-    g.value_mut(v_out).name = Some("V".to_string());
+    g.value_mut(v_out).set_name(Some("V".to_string()));
     g.add_output(v_out);
 
     let act_data: Vec<f32> = (0..seq * k_dim).map(|i| (i as f32) * 0.1 - 0.4).collect();
@@ -153,7 +153,7 @@ fn build_qkv_sibling_graph() -> (Vec<u8>, Vec<f32>) {
 /// Build a graph with 2 sibling plain MatMul (gate/up pattern) + downstream Relu:
 fn build_gate_up_sibling_graph() -> (Vec<u8>, Vec<f32>) {
     let mut g = Graph::new();
-    g.opset_imports.insert(String::new(), 17);
+    g.set_opset_import(String::new(), 17);
 
     let seq = 2;
     let k_dim = 4;
@@ -189,9 +189,9 @@ fn build_gate_up_sibling_graph() -> (Vec<u8>, Vec<f32>) {
     );
     let up_out = node_op(&mut g, "Relu", "up", vec![Some(up_mm)], &[seq, n_up]);
 
-    g.value_mut(gate_out).name = Some("gate".to_string());
+    g.value_mut(gate_out).set_name(Some("gate".to_string()));
     g.add_output(gate_out);
-    g.value_mut(up_out).name = Some("up".to_string());
+    g.value_mut(up_out).set_name(Some("up".to_string()));
     g.add_output(up_out);
 
     let act_data: Vec<f32> = (0..seq * k_dim).map(|i| (i as f32) * 0.1 - 0.4).collect();
@@ -314,8 +314,8 @@ fn sibling_qkv_merge_dispatch_reachability() {
     let mut matmul_count = 0;
     let mut add_count = 0;
 
-    for node in fg.nodes.values() {
-        match (node.domain.as_str(), node.op_type.as_str()) {
+    for node in fg.nodes().values() {
+        match (node.domain(), node.op_type.as_str()) {
             ("com.microsoft", "FusedMatMulBias") => fused_count += 1,
             ("", "Split") => split_count += 1,
             ("", "MatMul") => matmul_count += 1,
@@ -354,8 +354,8 @@ fn sibling_gate_up_merge_dispatch_reachability() {
     let mut matmul_count = 0;
     let mut split_count = 0;
 
-    for node in fg.nodes.values() {
-        match (node.domain.as_str(), node.op_type.as_str()) {
+    for node in fg.nodes().values() {
+        match (node.domain(), node.op_type.as_str()) {
             ("", "MatMul") => matmul_count += 1,
             ("", "Split") => split_count += 1,
             _ => {}

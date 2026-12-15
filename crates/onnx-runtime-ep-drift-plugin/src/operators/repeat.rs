@@ -4,8 +4,8 @@ pub(super) fn is_expand(node: &Node, opset: u64) -> bool {
     node.is_default_domain()
         && node.op_type == "Expand"
         && opset >= 8
-        && matches!(node.inputs.as_slice(), [Some(_), Some(_)])
-        && node.outputs.len() == 1
+        && matches!(node.inputs(), [Some(_), Some(_)])
+        && node.outputs().len() == 1
         && node.attributes.is_empty()
 }
 
@@ -13,8 +13,8 @@ pub(super) fn is_tile(node: &Node, opset: u64) -> bool {
     node.is_default_domain()
         && node.op_type == "Tile"
         && opset >= 6
-        && matches!(node.inputs.as_slice(), [Some(_), Some(_)])
-        && node.outputs.len() == 1
+        && matches!(node.inputs(), [Some(_), Some(_)])
+        && node.outputs().len() == 1
         && node.attributes.is_empty()
 }
 

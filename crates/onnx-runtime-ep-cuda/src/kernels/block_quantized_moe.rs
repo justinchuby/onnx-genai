@@ -936,7 +936,7 @@ fn optional_format_attr(node: &Node, name: &str) -> Result<Option<BlockFormat>> 
 fn parse_projection_formats(node: &Node) -> Result<ProjectionFormats> {
     let fc1 = parse_format_attr(node, "fc1_format")?;
     let fc2 = parse_format_attr(node, "fc2_format")?;
-    let fc3_wired = node.inputs.get(6).is_some_and(Option::is_some);
+    let fc3_wired = node.inputs().get(6).is_some_and(Option::is_some);
     let fc3_attr = optional_format_attr(node, "fc3_format")?;
     match (fc3_wired, fc3_attr) {
         (true, Some(fc3)) => Ok(ProjectionFormats {
@@ -971,7 +971,7 @@ fn claim_projection_formats(
         "BlockQuantizedMoE: missing required string attribute 'fc2_format'",
     ))?;
     let fc3 = claim_format_attr(node, "fc3_format")?;
-    let fc3_wired = node.inputs.get(6).is_some_and(Option::is_some);
+    let fc3_wired = node.inputs().get(6).is_some_and(Option::is_some);
     match (fc3_wired, fc3) {
         (true, Some(fc3)) => Ok(ProjectionFormats {
             fc1,
@@ -1039,15 +1039,15 @@ impl PreparedMoeGeometry {
         attributes: MoeAttributes,
         formats: ProjectionFormats,
     ) -> Result<Self> {
-        if !(5..=9).contains(&input_shapes.len()) || input_shapes.len() != node.inputs.len() {
+        if !(5..=9).contains(&input_shapes.len()) || input_shapes.len() != node.inputs().len() {
             return Err(error(format!(
                 "expected 5 to 9 positional input shapes, got {} shapes for {} node inputs",
                 input_shapes.len(),
-                node.inputs.len()
+                node.inputs().len()
             )));
         }
         for &index in &[0usize, 1, 2, 4] {
-            if node.inputs[index].is_none() || input_shapes[index].is_empty() {
+            if node.inputs()[index].is_none() || input_shapes[index].is_empty() {
                 return Err(error(format!(
                     "required input {index} ('{}') is absent",
                     INPUT_NAMES[index]
@@ -1149,7 +1149,7 @@ impl PreparedMoeGeometry {
             &[experts, hidden],
         )?;
 
-        let fc3_wired = node.inputs.get(6).is_some_and(Option::is_some);
+        let fc3_wired = node.inputs().get(6).is_some_and(Option::is_some);
         let uses_separate_gate = attributes.uses_separate_gate(fc3_wired);
         if fc3_wired != uses_separate_gate {
             return Err(error(
@@ -1180,7 +1180,7 @@ impl PreparedMoeGeometry {
                 "fc3_experts_bias",
                 &[experts, inter],
             )?;
-        } else if node.inputs.get(7).is_some_and(Option::is_some) {
+        } else if node.inputs().get(7).is_some_and(Option::is_some) {
             return Err(error(
                 "fc3_experts_bias is invalid without fc3_experts_weights",
             ));
@@ -1226,7 +1226,7 @@ fn require_optional_prepared_shape(
     name: &str,
     expected: &[usize],
 ) -> Result<()> {
-    match node.inputs.get(index).copied().flatten() {
+    match node.inputs().get(index).copied().flatten() {
         Some(_) => require_prepared_shape(name, &input_shapes[index], expected),
         None => {
             if input_shapes
@@ -1343,7 +1343,7 @@ pub(crate) struct BlockQuantizedMoEFactory {
 impl KernelFactory for BlockQuantizedMoEFactory {
     fn weight_delivery(&self, node: &Node) -> onnx_runtime_ep_api::NodeWeightDelivery {
         onnx_runtime_ep_api::NodeWeightDelivery::Atomic(onnx_runtime_ep_api::AtomicWeightBank::new(
-            (2..node.inputs.len().min(9)).collect(),
+            (2..node.inputs().len().min(9)).collect(),
             onnx_runtime_ep_api::LazyWeightDelivery::PageBeforeExecution {
                 boundary: onnx_runtime_ep_api::LazyWeightBoundary::BlockQuantizedMoe,
                 prefetch: true,
@@ -1423,7 +1423,7 @@ pub(crate) fn unsupported_reason(
     // The CUDA kernel is Phase-2 all-f32: activations, router logits/weights, and
     // the output are Float32; packed weights and the optional FC3 weights are
     // Uint8. Decline anything else so the CPU oracle keeps ownership.
-    for (index, input) in node.inputs.iter().enumerate() {
+    for (index, input) in node.inputs().iter().enumerate() {
         if input.is_none() {
             continue;
         }

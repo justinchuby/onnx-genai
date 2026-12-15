@@ -617,7 +617,7 @@ mod tests {
             .unwrap(),
         );
         let mut graph = Graph::new();
-        graph.opset_imports.insert(String::new(), 17);
+        graph.set_opset_import(String::new(), 17);
         let value = graph.create_named_value("input", DataType::Uint8, static_shape([0]));
         graph.add_input(value);
         graph.add_output(value);

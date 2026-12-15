@@ -97,13 +97,13 @@ pub(super) fn admit(node: &Node, shapes: &[Shape], dtypes: &[DataType], opset: u
         ));
     }
     config.validate_types(dtypes.iter().copied())?;
-    if shapes.len() != node.inputs.len() || dtypes.len() != node.inputs.len() {
+    if shapes.len() != node.inputs().len() || dtypes.len() != node.inputs().len() {
         return Err(failure(
             config.cell,
             "input metadata must describe every ONNX input slot",
         ));
     }
-    if node.outputs.len() > config.cell.outputs() || !node.outputs.iter().any(Option::is_some) {
+    if node.outputs().len() > config.cell.outputs() || !node.outputs().iter().any(Option::is_some) {
         return Err(failure(
             config.cell,
             "requires a valid requested sequence or state output",
@@ -116,7 +116,7 @@ pub(super) fn admit(node: &Node, shapes: &[Shape], dtypes: &[DataType], opset: u
     {
         let geometry = config.geometry(&concrete[0], &concrete[2])?;
         let expected = config.input_shapes(&geometry)?;
-        for (slot, (input, actual)) in node.inputs.iter().zip(&concrete).enumerate() {
+        for (slot, (input, actual)) in node.inputs().iter().zip(&concrete).enumerate() {
             if input.is_some() && *actual != expected[slot] {
                 return Err(failure(
                     config.cell,
@@ -127,8 +127,8 @@ pub(super) fn admit(node: &Node, shapes: &[Shape], dtypes: &[DataType], opset: u
                 ));
             }
         }
-        let inputs = mask(node.inputs.iter().map(Option::is_some));
-        let outputs = mask(node.outputs.iter().map(Option::is_some));
+        let inputs = mask(node.inputs().iter().map(Option::is_some));
+        let outputs = mask(node.outputs().iter().map(Option::is_some));
         plan(&config, &geometry, inputs, outputs)?;
     }
     Ok(())

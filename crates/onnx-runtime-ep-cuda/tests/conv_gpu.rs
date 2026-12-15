@@ -74,7 +74,7 @@ fn build_conv_model(
     group: i64,
 ) -> (Graph, NodeId) {
     let mut graph = Graph::new();
-    graph.opset_imports.insert(String::new(), 17);
+    graph.set_opset_import(String::new(), 17);
     let x = graph.create_named_value("X", dtype, static_shape(x_shape.iter().copied()));
     graph.add_input(x);
     let w = initializer(&mut graph, "W", dtype, w_shape, weights);
@@ -153,12 +153,12 @@ fn run_model(
 ) -> Vec<f32> {
     let graph = model.graph;
     let node = graph.node(node_id);
-    let x_id = node.inputs[0].unwrap();
-    let w_id = node.inputs[1].unwrap();
-    let b_id = node.inputs[2].unwrap();
-    let y_id = node.outputs[0].unwrap();
-    let x_shape = as_static_shape(&graph.value(x_id).shape()).unwrap();
-    let y_shape = as_static_shape(&graph.value(y_id).shape()).unwrap();
+    let x_id = node.inputs()[0].unwrap();
+    let w_id = node.inputs()[1].unwrap();
+    let b_id = node.inputs()[2].unwrap();
+    let y_id = node.outputs()[0].unwrap();
+    let x_shape = as_static_shape(graph.value(x_id).shape()).unwrap();
+    let y_shape = as_static_shape(graph.value(y_id).shape()).unwrap();
     let dtype = graph.value(x_id).dtype();
     let WeightRef::Inline(w) = &graph.initializers()[&w_id] else {
         panic!("test weight must be inline")

@@ -154,7 +154,7 @@ fn constant_fp8_tensor_requires_its_schema_opset() {
 
         model.opset_import[0].version = minimum;
         let graph = load_model_bytes(&model.encode_to_vec(), &Default::default()).unwrap();
-        let (_, node) = graph.nodes.iter().next().unwrap();
+        let (_, node) = graph.nodes().iter().next().unwrap();
         let Some(onnx_runtime_ir::Attribute::Tensor(value)) = node.attr("value") else {
             panic!("loader must preserve the Constant node's tensor-valued attribute");
         };

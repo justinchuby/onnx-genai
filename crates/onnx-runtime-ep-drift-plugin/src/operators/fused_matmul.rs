@@ -22,7 +22,7 @@ fn failure(detail: impl std::fmt::Display) -> EpError {
 }
 
 pub(super) fn matches(node: &Node, opset: u64) -> bool {
-    node.domain == "com.microsoft" && node.op_type == "FusedMatMul" && opset == 1
+    node.domain() == "com.microsoft" && node.op_type == "FusedMatMul" && opset == 1
 }
 
 struct Spec {
@@ -33,8 +33,8 @@ struct Spec {
 
 impl Spec {
     fn parse(node: &Node) -> Result<Self> {
-        if !matches!(node.inputs.as_slice(), [Some(_), Some(_)])
-            || !matches!(node.outputs.as_slice(), [Some(_)])
+        if !matches!(node.inputs(), [Some(_), Some(_)])
+            || !matches!(node.outputs(), [Some(_)])
         {
             return Err(failure("expected two present inputs and one output"));
         }

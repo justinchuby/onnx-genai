@@ -87,7 +87,7 @@ fn skip_metadata_replacement_and_capture_keep_one_immutable_owner() {
         vec![],
         vec![],
     );
-    node.domain = "com.microsoft".into();
+    node.set_domain("com.microsoft");
     let kernel = ep.get_kernel(&node, &[], 1).unwrap();
     let execute = |shape: &[usize], skip_shape: &[usize]| {
         let strides = compute_contiguous_strides(shape)
@@ -274,7 +274,7 @@ fn run(
     epsilon: f32,
 ) -> onnx_runtime_ep_api::Result<Vec<Vec<f32>>> {
     let mut graph = Graph::new();
-    graph.opset_imports.insert("com.microsoft".into(), 1);
+    graph.set_opset_import("com.microsoft", 1);
     let input_id = graph.create_named_value(
         "input",
         DataType::Float32,
@@ -322,7 +322,7 @@ fn run(
         vec![Some(input_id), Some(skip_id), Some(gamma_id), Some(bias_id)],
         vec![y, mean, invstd, sum],
     );
-    node.domain = "com.microsoft".into();
+    node.set_domain("com.microsoft");
     node.attributes
         .insert("epsilon".into(), Attribute::Float(epsilon));
     let node_id = graph.insert_node(node);
@@ -649,7 +649,7 @@ fn skip_simplified_layer_norm_fixed_decode_capture_replays_bit_identically() {
     let bias = [0.125f32, -0.25, 0.375, -0.5];
 
     let mut graph = Graph::new();
-    graph.opset_imports.insert("com.microsoft".into(), 1);
+    graph.set_opset_import("com.microsoft", 1);
     let input_id = graph.create_named_value("input", DataType::Float32, static_shape(input_shape));
     let skip_id = graph.create_named_value("skip", DataType::Float32, static_shape(skip_shape));
     let gamma_id = graph.create_named_value("gamma", DataType::Float32, static_shape([4]));
@@ -665,7 +665,7 @@ fn skip_simplified_layer_norm_fixed_decode_capture_replays_bit_identically() {
         vec![Some(input_id), Some(skip_id), Some(gamma_id), Some(bias_id)],
         vec![output_id],
     );
-    node.domain = "com.microsoft".into();
+    node.set_domain("com.microsoft");
     let node_id = graph.insert_node(node);
     graph.add_output(output_id);
     let model = Model::new(&graph);
