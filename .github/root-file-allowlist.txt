@@ -50,10 +50,6 @@
 .cargo
 .github
 .squad
-bench-scripts
-bench-seqmajor
-bench-tokenmajor
-benchmarks
 conformance
 crates
 docs

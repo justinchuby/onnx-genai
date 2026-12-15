@@ -69,7 +69,8 @@ Under token-major, reading one layer's K strides by the **full per-token KV size
 measured as fine — so the risk is **not coalescing, it is TLB pressure**: each
 256-byte run lands on a different page.
 
-Microbenchmark: `bench-tokenmajor/` (this branch). One warp per (plane, head)
+Microbenchmark: former `bench-tokenmajor/` (historical standalone experiment,
+removed from `main` and preserved in git history). One warp per (plane, head)
 streams its `L × head_dim` KV run once with a fused query-dot reduction (every
 load live — faithful decode traffic and the warp-shuffle reduction of
 `gqa_decode_fp16`). The buffer holds the **identical bytes** for every layout;
@@ -384,7 +385,8 @@ big-bang kernel rewrite.
 ### Reproduction
 
 ```
-# TLB stride sweep (§1–2); its own workspace, run from inside it with CUDA on PATH
+# TLB stride sweep (§1–2); historical standalone crate removed from main after 2a2a7482c.
+# Check out a pre-removal revision (e.g. `git checkout 2a2a7482c`) and run with CUDA on PATH:
 cd bench-tokenmajor
 cargo run --release            # prints the stride×L bandwidth table
 

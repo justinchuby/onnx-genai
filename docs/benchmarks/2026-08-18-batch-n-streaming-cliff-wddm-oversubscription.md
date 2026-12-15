@@ -39,7 +39,7 @@ per-expert MoE workstream (#1308) deliberately creates *more, smaller* regions.
   is shared with build agents and the OS itself pages our VMM granules under system-wide pressure
   (#863) — **wall-clock driver timing here is not contention-immune**, which is itself part of the
   finding below.
-- **Instrument:** `bench-seqmajor/src/bin/churn_cliff.rs` — a **bare driver-API** microbenchmark
+- **Instrument:** former `bench-seqmajor/src/bin/churn_cliff.rs` (historical standalone experiment, removed from `main` and preserved in git history) — a **bare driver-API** microbenchmark
   (cudarc `driver::sys`, **no `Arena`, no `Spans` BTreeMap, no `granule_refs`, none of
   `vmm_allocator.rs`**). It reserves 11 GiB of VA (physical is 8 GiB, so it *can* oversubscribe) and
   times each op — `cuMemCreate` / `cuMemMap` / `cuMemSetAccess` / touch (`cuMemsetD8`+
@@ -169,6 +169,8 @@ VRAM. Recommend the owner connect the two slices on the shared cap; no edits to 
 ```powershell
 $nv = "$env:LOCALAPPDATA\anaconda3\Lib\site-packages\nvidia"
 $env:PATH = "$nv\cu13\bin\x86_64;$nv\cudnn\bin;$env:PATH"
+# Historical standalone crate removed from main after 2a2a7482c; check out a pre-removal
+# revision (e.g. `git checkout 2a2a7482c`) before running:
 cd bench-seqmajor
 cargo run --release --bin churn_cliff   # run several times — Phase 3 magnitude varies with
                                          # system memory pressure; the DIRECTION (over>under for
