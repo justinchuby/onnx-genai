@@ -8,7 +8,7 @@
 use onnx_runtime_ep_api::{EpError, Kernel, KernelFactory, Result, TensorMut, TensorView};
 use onnx_runtime_ir::Node;
 
-use super::elem_size;
+use super::{elem_size, to_dense_bytes, view_may_overlap_output};
 
 /// Concat kernel carrying the raw `axis` attribute (may be negative).
 pub struct ConcatKernel {
@@ -104,6 +104,16 @@ impl Kernel for ConcatKernel {
                 output.shape
             ))
         })?;
+        if !output.device.is_host_accessible() {
+            return Err(EpError::InvalidTensorView {
+                reason: format!(
+                    "Concat: WHAT: output tensor is on non-host device {:?}. \
+                     WHY: the CPU Concat kernel can only write host-accessible memory. \
+                     HOW: allocate the Concat output on CPU.",
+                    output.device
+                ),
+            });
+        }
         if !output.is_contiguous() {
             return Err(EpError::KernelFailed(format!(
                 "Concat: WHAT: output shape {:?} has non-contiguous strides {:?}. \
@@ -135,6 +145,16 @@ impl Kernel for ConcatKernel {
                     input.shape
                 ))
             })?;
+            if !input.device.is_host_accessible() {
+                return Err(EpError::InvalidTensorView {
+                    reason: format!(
+                        "Concat: WHAT: input {i} is on non-host device {:?}. \
+                         WHY: the CPU Concat kernel can only read host-accessible memory. \
+                         HOW: transfer input {i} to CPU before concatenating.",
+                        input.device
+                    ),
+                });
+            }
             if input.shape.len() != rank {
                 return Err(EpError::KernelFailed(format!(
                     "Concat: WHAT: input {i} shape {:?} has rank {}, but input 0 shape {:?} has \
@@ -184,6 +204,9 @@ impl Kernel for ConcatKernel {
                 output.shape, expected_shape, expected_shape
             )));
         }
+        if expected_shape.contains(&0) {
+            return Ok(());
+        }
 
         let outer = shape_product("Concat", &expected_shape[..axis], "outer block count")?;
         let inner_elems =
@@ -207,9 +230,21 @@ impl Kernel for ConcatKernel {
             return Ok(());
         }
 
+        // Snapshot only inputs whose backing storage overlaps `output` (e.g.
+        // persistent `DeviceIoBinding` aliasing) before writing any output byte,
+        // keeping the common disjoint case zero-allocation.
+        let mut snapshots: Vec<Option<Vec<u8>>> = Vec::with_capacity(inputs.len());
+        for input in inputs {
+            if input.shape[axis] > 0 && view_may_overlap_output(input, output) {
+                snapshots.push(Some(to_dense_bytes(input)?));
+            } else {
+                snapshots.push(None);
+            }
+        }
+
         let dst = output.data_ptr_mut::<u8>();
         let mut axis_prefix = 0usize;
-        for input in inputs {
+        for (input, snapshot) in inputs.iter().zip(&snapshots) {
             let axis_len = input.shape[axis];
             if axis_len == 0 {
                 continue;
@@ -223,15 +258,29 @@ impl Kernel for ConcatKernel {
                 ))
             })?;
 
-            if input.is_contiguous() {
+            if let Some(dense) = snapshot {
+                let src = dense.as_ptr();
+                for outer_idx in 0..outer {
+                    let src_offset = outer_idx * slab_bytes;
+                    let dst_offset = (outer_idx * expected_shape[axis] + axis_prefix) * inner_bytes;
+                    // SAFETY: `dense` is a freshly-allocated snapshot disjoint from `dst`;
+                    // each `(input, outer_idx)` destination slab is unique and in-bounds.
+                    unsafe {
+                        std::ptr::copy_nonoverlapping(
+                            src.add(src_offset),
+                            dst.add(dst_offset),
+                            slab_bytes,
+                        );
+                    }
+                }
+            } else if input.is_contiguous() {
                 let src = input.data_ptr::<u8>();
                 for outer_idx in 0..outer {
                     let src_offset = outer_idx * slab_bytes;
                     let dst_offset = (outer_idx * expected_shape[axis] + axis_prefix) * inner_bytes;
-                    // SAFETY: validated contiguous input/output views are bounds-gated by the
-                    // executor. SSA supplies a distinct output allocation. Each (input, outer)
-                    // pair owns a unique destination slab, and this single-threaded kernel
-                    // writes every slab exactly once, so ranges neither overlap nor race.
+                    // SAFETY: validated host-accessible contiguous views proven disjoint
+                    // from `dst` by `view_may_overlap_output`; each `(input, outer_idx)`
+                    // destination slab is unique and in-bounds.
                     unsafe {
                         std::ptr::copy_nonoverlapping(
                             src.add(src_offset),
@@ -261,8 +310,8 @@ impl Kernel for ConcatKernel {
                                 (outer_idx * expected_shape[axis] + axis_prefix + axis_idx)
                                     * inner_elems
                                     + inner_idx;
-                            // SAFETY: the source index is within the validated, executor
-                            // bounds-gated strided view; destination logical indices are unique.
+                            // SAFETY: validated host-accessible strided input proven disjoint
+                            // from `dst`; destination logical indices are unique and in-bounds.
                             unsafe {
                                 std::ptr::copy_nonoverlapping(
                                     src.offset(src_elem * esize as isize),
@@ -384,5 +433,121 @@ mod tests {
         let mut expected = a.to_u16_bits();
         expected.extend(b.to_u16_bits());
         assert_eq!(out.to_u16_bits(), expected);
+    }
+
+    #[test]
+    fn concat_handles_overlapping_input_and_uninitialized_output() {
+        use onnx_runtime_ep_api::{DevicePtr, DevicePtrMut};
+        use onnx_runtime_ir::DeviceId;
+        use std::mem::MaybeUninit;
+
+        // Overlap input 0 and input 1 with output along axis 1 (multi-row slabs
+        // where direct non-snapshotted writes would corrupt unread rows).
+        // Derive all views from one mutable root pointer for Stacked Borrows soundness.
+        let mut storage = [1.0f32, 2.0, 3.0, 4.0, 10.0, 20.0, 30.0, 40.0];
+        let base = storage.as_mut_ptr();
+        let in0 = TensorView::new(
+            DevicePtr(base.cast()),
+            DataType::Float32,
+            &[2, 2],
+            &[2, 1],
+            DeviceId::cpu(),
+        );
+        // Reversed strided view overlapping the upper half of `storage`.
+        let in1 = TensorView::new(
+            DevicePtr(base.cast()),
+            DataType::Float32,
+            &[2, 2],
+            &[-2, -1],
+            DeviceId::cpu(),
+        )
+        .with_byte_offset(7 * std::mem::size_of::<f32>());
+        let out = TensorMut::new(
+            DevicePtrMut(base.cast()),
+            DataType::Float32,
+            &[2, 4],
+            &[4, 1],
+            DeviceId::cpu(),
+        );
+        ConcatKernel { axis: 1 }
+            .execute(&[in0, in1], &mut [out])
+            .unwrap();
+        assert_eq!(storage, [1.0, 2.0, 40.0, 30.0, 3.0, 4.0, 20.0, 10.0]);
+
+        // Uninitialized output buffer (simulates fresh HostAllocator memory).
+        let a = Owned::f32(&[2, 1], &[5.0, 6.0]);
+        let b = Owned::f32(&[2, 2], &[7.0, 8.0, 9.0, 10.0]);
+        let mut raw = [MaybeUninit::<u8>::uninit(); 6 * 4];
+        let uninit_out = TensorMut::new(
+            DevicePtrMut(raw.as_mut_ptr().cast()),
+            DataType::Float32,
+            &[2, 3],
+            &[3, 1],
+            DeviceId::cpu(),
+        );
+        ConcatKernel { axis: 1 }
+            .execute(&[a.view(), b.view()], &mut [uninit_out])
+            .unwrap();
+        let bytes: Vec<u8> = raw.iter().map(|b| unsafe { b.assume_init() }).collect();
+        let values: Vec<f32> = bytes
+            .chunks_exact(4)
+            .map(|c| f32::from_le_bytes(c.try_into().unwrap()))
+            .collect();
+        assert_eq!(values, vec![5.0, 7.0, 8.0, 6.0, 9.0, 10.0]);
+
+        // Huge non-zero outer axes paired with an empty concat axis must succeed cleanly.
+        let huge = 1usize << (usize::BITS / 2 + 1);
+        let empty_shape = [huge, huge, 0];
+        let empty_in = TensorView::new(
+            DevicePtr(std::ptr::NonNull::<u8>::dangling().as_ptr().cast()),
+            DataType::Float32,
+            &empty_shape,
+            &[0, 0, 1],
+            DeviceId::cpu(),
+        );
+        let empty_out = TensorMut::new(
+            DevicePtrMut(std::ptr::NonNull::<u8>::dangling().as_ptr().cast()),
+            DataType::Float32,
+            &empty_shape,
+            &[0, 0, 1],
+            DeviceId::cpu(),
+        );
+        ConcatKernel { axis: 2 }
+            .execute(&[empty_in, empty_in], &mut [empty_out])
+            .unwrap();
+    }
+
+    #[test]
+    fn concat_rejects_non_host_tensors_before_dereference() {
+        use onnx_runtime_ep_api::{DevicePtr, DevicePtrMut};
+        use onnx_runtime_ir::DeviceId;
+
+        let cpu = Owned::f32(&[1, 2], &[1.0, 2.0]);
+        let mut cpu_out = Owned::zeros_f32(&[2, 2]);
+        let gpu_in = TensorView::new(
+            DevicePtr(std::ptr::NonNull::<u8>::dangling().as_ptr().cast()),
+            DataType::Float32,
+            &[1, 2],
+            &[2, 1],
+            DeviceId::cuda(0),
+        );
+        let err = ConcatKernel { axis: 0 }
+            .execute(&[cpu.view(), gpu_in], &mut [cpu_out.view_mut()])
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("non-host"), "{err}");
+
+        let gpu_out = TensorMut::new(
+            DevicePtrMut(std::ptr::NonNull::<u8>::dangling().as_ptr().cast()),
+            DataType::Float32,
+            &[2, 2],
+            &[2, 1],
+            DeviceId::cuda(0),
+        );
+        let err = ConcatKernel { axis: 0 }
+            .execute(&[cpu.view(), cpu.view()], &mut [gpu_out])
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("non-host"), "{err}");
     }
 }
