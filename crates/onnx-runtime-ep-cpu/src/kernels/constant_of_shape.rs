@@ -11,8 +11,8 @@
 use onnx_runtime_ep_api::{EpError, Kernel, KernelFactory, Result, TensorMut, TensorView};
 use onnx_runtime_ir::{Attribute, DataType, Node};
 
-use super::{check_arity, elem_size, to_dense_i64, write_dense_bytes};
-use crate::strided::numel;
+use super::{check_arity, checked_dense_byte_len, elem_size, fill_dense_elements, to_dense_i64};
+use crate::strided::{elem_offset, next_index};
 
 /// `ConstantOfShape` kernel carrying the decoded fill element (`dtype` plus its
 /// little-endian bytes). Output shape is read from input 0 at execution time.
@@ -83,17 +83,26 @@ impl Kernel for ConstantOfShapeKernel {
         let dims = to_dense_i64(&inputs[0])?;
         let mut out_shape = Vec::with_capacity(dims.len());
         for &d in &dims {
-            if d < 0 {
-                return Err(EpError::KernelFailed(format!(
-                    "ConstantOfShape: WHAT: shape entry {d} is negative. \
-                     WHY: output dimensions must be non-negative. \
-                     HOW: supply a shape tensor with non-negative dimensions."
-                )));
-            }
-            out_shape.push(d as usize);
+            let dim = usize::try_from(d).map_err(|_| {
+                EpError::KernelFailed(format!(
+                    "ConstantOfShape: WHAT: shape entry {d} is negative or exceeds usize::MAX. \
+                     WHY: output dimensions must be non-negative and addressable. \
+                     HOW: supply a shape tensor with valid non-negative dimensions."
+                ))
+            })?;
+            out_shape.push(dim);
         }
 
         let out = &mut outputs[0];
+        out.validate()?;
+        if !out.device.is_host_accessible() {
+            return Err(EpError::InvalidTensorView {
+                reason: format!(
+                    "ConstantOfShape: output tensor is on non-host device {:?}; allocate the output on CPU",
+                    out.device
+                ),
+            });
+        }
         if out.dtype != self.dtype {
             return Err(EpError::KernelFailed(format!(
                 "ConstantOfShape: WHAT: output dtype {:?} differs from `value` dtype {:?}. \
@@ -111,9 +120,7 @@ impl Kernel for ConstantOfShapeKernel {
             )));
         }
 
-        let n = numel(&out_shape);
         if self.dtype.is_sub_byte() {
-            out.validate()?;
             if !out.is_contiguous() {
                 return Err(EpError::InvalidTensorView {
                     reason: format!(
@@ -123,30 +130,58 @@ impl Kernel for ConstantOfShapeKernel {
                     ),
                 });
             }
-            if n == 0 {
+            if out_shape.contains(&0) {
                 return Ok(());
             }
+            let n = onnx_runtime_ir::checked_numel(&out_shape).ok_or_else(|| {
+                EpError::KernelFailed(format!(
+                    "ConstantOfShape: packed output shape {out_shape:?} overflows element count; reduce dimensions"
+                ))
+            })?;
+            let len = self.dtype.checked_storage_bytes(n).ok_or_else(|| {
+                EpError::KernelFailed(format!(
+                    "ConstantOfShape: packed output shape {out_shape:?} overflows byte length; reduce dimensions"
+                ))
+            })?;
             let bits = self.dtype.bit_size();
             let lane_mask = u8::MAX >> (8 - bits);
             let pattern = (self.fill[0] & lane_mask) * (u8::MAX / lane_mask);
-            let len = self.dtype.storage_bytes(n);
-            // SAFETY: the CPU executor bounds-checks the contiguous view's
-            // writable packed extent; TensorMut gives exclusive write access.
-            let dst = unsafe { std::slice::from_raw_parts_mut(out.data_ptr_mut::<u8>(), len) };
-            dst.fill(pattern);
-            let tail_bits = (n % (8 / bits)) * bits;
-            if tail_bits != 0 {
-                dst[len - 1] &= u8::MAX >> (8 - tail_bits);
+            let dst = out.data_ptr_mut::<u8>();
+            // SAFETY: validated contiguous host output covers `len` writable bytes;
+            // raw-pointer writes avoid forming `&mut [u8]` over uninitialized storage.
+            unsafe {
+                std::ptr::write_bytes(dst, pattern, len);
+                let tail_bits = (n % (8 / bits)) * bits;
+                if tail_bits != 0 {
+                    dst.add(len - 1).write(pattern & (u8::MAX >> (8 - tail_bits)));
+                }
             }
             return Ok(());
         }
 
         let esize = elem_size(self.dtype)?;
-        let mut buf = vec![0u8; n * esize];
-        for chunk in buf.chunks_exact_mut(esize) {
-            chunk.copy_from_slice(&self.fill);
+        let (n, _) = checked_dense_byte_len(&out_shape, esize)?;
+        if n == 0 {
+            return Ok(());
         }
-        write_dense_bytes(out, &buf)
+        let origin = out.data_ptr_mut::<u8>();
+        if out.is_contiguous() {
+            // SAFETY: validated host-accessible contiguous output covers `n * esize`
+            // writable bytes (disjoint from `self.fill`, which lives on the kernel).
+            unsafe { fill_dense_elements(origin, n, &self.fill) };
+            return Ok(());
+        }
+        let mut idx = vec![0usize; out.shape.len()];
+        loop {
+            let off = elem_offset(out.strides, &idx) * esize as isize;
+            // SAFETY: validated host-accessible strided output bounds every logical
+            // index; `self.fill` is disjoint from `out`.
+            unsafe { std::ptr::copy_nonoverlapping(self.fill.as_ptr(), origin.offset(off), esize) };
+            if !next_index(out.shape, &mut idx) {
+                break;
+            }
+        }
+        Ok(())
     }
 }
 
@@ -266,5 +301,110 @@ mod tests {
         let mut out = Owned::zeros(DataType::BFloat16, &[3]);
         k.execute(&[shape.view()], &mut [out.view_mut()]).unwrap();
         assert_eq!(out.to_u16_bits(), vec![bits; 3]);
+    }
+
+    #[test]
+    fn constant_of_shape_uninit_strided_packed_empty_large_and_non_host() {
+        use onnx_runtime_ep_api::{DevicePtr, DevicePtrMut};
+        use onnx_runtime_ir::DeviceId;
+        use std::mem::MaybeUninit;
+
+        // Uninitialized output buffer for multi-byte non-uniform fill, uniform zero fill, and packed Uint4.
+        let k_f32 = kernel_with(Some(tensor_value(
+            DataType::Float32,
+            (-3.25f32).to_le_bytes().to_vec(),
+        )));
+        let shape = Owned::i64(&[2], &[2, 3]);
+        let mut raw = [MaybeUninit::<u8>::uninit(); 6 * 4];
+        let uninit_out = TensorMut::new(
+            DevicePtrMut(raw.as_mut_ptr().cast()),
+            DataType::Float32,
+            &[2, 3],
+            &[3, 1],
+            DeviceId::cpu(),
+        );
+        k_f32.execute(&[shape.view()], &mut [uninit_out]).unwrap();
+        let bytes: Vec<u8> = raw.iter().map(|b| unsafe { b.assume_init() }).collect();
+        let vals: Vec<f32> = bytes
+            .chunks_exact(4)
+            .map(|c| f32::from_le_bytes(c.try_into().unwrap()))
+            .collect();
+        assert_eq!(vals, vec![-3.25; 6]);
+
+        // Strided output view writes only logical slots without touching gaps.
+        let mut strided_buf = vec![99.0f32; 8];
+        let strided_out = TensorMut::new(
+            DevicePtrMut(strided_buf.as_mut_ptr().cast()),
+            DataType::Float32,
+            &[2, 2],
+            &[4, 2],
+            DeviceId::cpu(),
+        );
+        let s22 = Owned::i64(&[2], &[2, 2]);
+        k_f32.execute(&[s22.view()], &mut [strided_out]).unwrap();
+        assert_eq!(
+            strided_buf,
+            vec![-3.25, 99.0, -3.25, 99.0, -3.25, 99.0, -3.25, 99.0]
+        );
+
+        // Packed Uint4 into uninitialized output masks unused high tail nibble to 0.
+        let k_u4 = kernel_with(Some(tensor_value(DataType::Uint4, vec![0x0B])));
+        let s3 = Owned::i64(&[1], &[3]);
+        let mut raw_u4 = [MaybeUninit::<u8>::uninit(); 2];
+        let uninit_u4 = TensorMut::new(
+            DevicePtrMut(raw_u4.as_mut_ptr().cast()),
+            DataType::Uint4,
+            &[3],
+            &[1],
+            DeviceId::cpu(),
+        );
+        k_u4.execute(&[s3.view()], &mut [uninit_u4]).unwrap();
+        let u4_bytes = [unsafe { raw_u4[0].assume_init() }, unsafe {
+            raw_u4[1].assume_init()
+        }];
+        assert_eq!(u4_bytes, [0xBB, 0x0B]);
+
+        // Huge non-zero dims paired with a zero dim succeed cleanly without overflow.
+        let huge = 1usize << (usize::BITS / 2 + 1);
+        let empty_shape = [huge, huge, 0];
+        let empty_dims = Owned::i64(&[3], &[huge as i64, huge as i64, 0]);
+        let empty_out = TensorMut::new(
+            DevicePtrMut(std::ptr::NonNull::<u8>::dangling().as_ptr().cast()),
+            DataType::Float32,
+            &empty_shape,
+            &[0, 0, 1],
+            DeviceId::cpu(),
+        );
+        k_f32
+            .execute(&[empty_dims.view()], &mut [empty_out])
+            .unwrap();
+
+        // Non-host output or shape input rejected cleanly.
+        let gpu_out = TensorMut::new(
+            DevicePtrMut(std::ptr::NonNull::<u8>::dangling().as_ptr().cast()),
+            DataType::Uint4,
+            &[3],
+            &[1],
+            DeviceId::cuda(0),
+        );
+        let err = k_u4
+            .execute(&[s3.view()], &mut [gpu_out])
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("non-host"), "{err}");
+
+        let gpu_shape = TensorView::new(
+            DevicePtr(std::ptr::NonNull::<u8>::dangling().as_ptr().cast()),
+            DataType::Int64,
+            &[1],
+            &[1],
+            DeviceId::cuda(0),
+        );
+        let mut cpu_out = Owned::zeros_f32(&[3]);
+        let err = k_f32
+            .execute(&[gpu_shape], &mut [cpu_out.view_mut()])
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("Host-accessible"), "{err}");
     }
 }

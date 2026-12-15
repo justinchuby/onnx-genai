@@ -1197,25 +1197,10 @@ fn widen_rotary_prefix(op: &str, view: &TensorView, rows: usize, half: usize) ->
 }
 
 fn write_decode_output(out: &mut TensorMut, data: &[f32]) -> Result<()> {
-    if out.dtype != onnx_runtime_ir::DataType::Float32 || !out.is_contiguous() {
-        return write_dense_f32_narrow("GroupQueryAttention", out, data);
+    if out.dtype == onnx_runtime_ir::DataType::Float32 && out.is_contiguous() {
+        out.validate()?;
     }
-    out.validate()?;
-    if out.numel() != data.len() {
-        return Err(EpError::KernelFailed(format!(
-            "GroupQueryAttention: output element count {} does not match produced {}",
-            out.numel(),
-            data.len()
-        )));
-    }
-    if data.is_empty() {
-        return Ok(());
-    }
-    // SAFETY: validation plus the contiguous Float32 layout prove the output
-    // spans exactly data.len() writable f32 elements.
-    let dst = unsafe { std::slice::from_raw_parts_mut(out.data_ptr_mut::<f32>(), data.len()) };
-    dst.copy_from_slice(data);
-    Ok(())
+    write_dense_f32_narrow("GroupQueryAttention", out, data)
 }
 
 // ── temporary within-GQA phase profiling (gated by ONNX_GENAI_PROFILE_GQA) ────
