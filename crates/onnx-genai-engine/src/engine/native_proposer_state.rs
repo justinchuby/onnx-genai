@@ -172,5 +172,5 @@ pub(super) fn seeded_native_mtp_test_engine() -> anyhow::Result<(tempfile::TempD
 {
     let root = tests::fixture()?;
     let engine = tests::engine(root.path())?;
-    Ok((root, engine))
+    Ok((root, *engine))
 }

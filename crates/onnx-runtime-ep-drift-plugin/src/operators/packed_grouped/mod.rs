@@ -611,8 +611,8 @@ pub(crate) fn emit_graph(
         }?;
         return Ok((graph.reshape(&mixed[0], output.shape())?, failed));
     }
-    if let Some(fr) = &fused_router {
-        if !fast_q4k
+    if let Some(fr) = &fused_router
+        && (!fast_q4k
             || tokens != 1
             || fr.k != layout.selections
             || fr.channels > layout.groups
@@ -622,12 +622,11 @@ pub(crate) fn emit_graph(
             || !fr.k.is_multiple_of(4)
             || fr.scores.shape() != [1, 1, 1, fr.channels as i32]
             || down.is_none()
-            || mixture != Some(fr.k)
-        {
-            return Err(invalid(
-                "fused router requires single-token subgroup fast Q4_K SwiGLU + down mixture with matching score geometry",
-            ));
-        }
+            || mixture != Some(fr.k))
+    {
+        return Err(invalid(
+            "fused router requires single-token subgroup fast Q4_K SwiGLU + down mixture with matching score geometry",
+        ));
     }
     let slices = (columns as u32).div_ceil(4);
     let sg_per_wg = if fast_q4k && slices >= 4 && graph.supports_x_workgroup(128)? {

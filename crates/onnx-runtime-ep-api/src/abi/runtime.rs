@@ -82,6 +82,7 @@ impl PluginRuntime {
             .with_staged_marker(library.execution == super::PluginExecution::StagedDevice);
         // SAFETY: the aligned arrays, immutable options and EP out-pointer
         // remain live for this synchronous CreateEp call.
+        let mut ep = ptr::null_mut();
         let status = unsafe {
             let create_ep = (*runtime.factory)
                 .CreateEp
@@ -97,16 +98,26 @@ impl PluginRuntime {
                 hardware.len(),
                 session_options.as_ort(),
                 ptr::null(),
-                &mut runtime.ep,
+                &mut ep,
             )
         };
         check_status(library_path, "OrtEpFactory.CreateEp", status)?;
-        if runtime.ep.is_null() {
+        if ep.is_null() {
             return Err(EpError::EpLoadFailed {
                 path: library_path.to_path_buf(),
                 reason: "OrtEpFactory.CreateEp returned a null EP; check plugin Host-device support and session options".into(),
             });
         }
+        if !ep.is_aligned() {
+            return Err(EpError::EpLoadFailed {
+                path: library_path.to_path_buf(),
+                reason: format!(
+                    "OrtEpFactory.CreateEp returned a misaligned OrtEp pointer ({ep:p}, required alignment {}); return a properly aligned OrtEp struct",
+                    std::mem::align_of::<ort::OrtEp>()
+                ),
+            });
+        }
+        runtime.ep = ep;
         if let Some(registration) = &runtime.registered_device {
             let explicit = runtime.default_memory_device()?;
             let info = registration.resolve(explicit).ok_or_else(|| runtime.load_error(

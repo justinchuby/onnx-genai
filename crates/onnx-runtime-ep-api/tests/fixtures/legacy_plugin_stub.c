@@ -20,7 +20,15 @@ typedef struct OrtEpFactory {
   void (*release_ep)(struct OrtEpFactory *factory, void *ep);
 } OrtEpFactory;
 
-static unsigned char synthetic_ep;
+typedef struct OrtEp {
+  uint32_t ort_version_supported;
+  void *reserved[32];
+} OrtEp;
+
+static OrtEp synthetic_ep = {
+    .ort_version_supported = 1,
+    .reserved = {NULL},
+};
 
 static const char *get_name(const OrtEpFactory *factory) {
   (void)factory;

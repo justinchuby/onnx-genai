@@ -508,10 +508,12 @@ MAIN_FUNCTION($0) {{
     )
 }
 
+type CompiledSampleLogits = Option<(Vec<usize>, Box<dyn Kernel>)>;
+
 /// Standalone compiled kernel wrapper for single-node `SampleLogits` sessions.
 pub(crate) struct SampleLogitsKernel {
     backend: Arc<crate::Backend>,
-    compiled: std::sync::Mutex<Option<(Vec<usize>, Box<dyn Kernel>)>>,
+    compiled: std::sync::Mutex<CompiledSampleLogits>,
 }
 
 pub(crate) fn prepare(_node: &Node, backend: Arc<crate::Backend>) -> Result<Box<dyn Kernel>> {

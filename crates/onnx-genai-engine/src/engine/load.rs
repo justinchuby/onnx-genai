@@ -106,7 +106,8 @@ impl NativeCpuEngineWorkerFactory {
                 Some(&self.shared_cpu_derived_weights),
                 #[cfg(feature = "native-backend")]
                 self.shared_decoder_source.clone(),
-            ),
+            )
+            .map(|engine| *engine),
             None => Engine::from_dir_with_memory_authority_provider(
                 &self.path,
                 self.config.clone(),
@@ -762,7 +763,8 @@ impl Engine {
                 None,
                 #[cfg(feature = "native-backend")]
                 None,
-            );
+            )
+            .map(|engine| *engine);
         }
         if !Self::decode_core_covers_declared_workflow(
             model_dir,
@@ -770,19 +772,21 @@ impl Engine {
             &selection,
             &config.onnx_load_limits,
         )? {
-            return Self::from_interpreted_dir(model_dir, config, session_options, provider);
+            return Self::from_interpreted_dir(model_dir, config, session_options, provider)
+                .map(|engine| *engine);
         }
         Self::from_dir_impl(model_dir, config, session_options, programmatic, provider)
     }
 
     /// Load a package whose every declared component the interpreter invokes
     /// from its own artifact.
+    #[inline(never)]
     fn from_interpreted_dir(
         model_dir: &Path,
         config: EngineConfig,
         session_options: SessionOptions,
         provider: Option<Arc<dyn MemoryAuthorityProvider>>,
-    ) -> anyhow::Result<Self> {
+    ) -> anyhow::Result<Box<Self>> {
         #[cfg(feature = "native-backend")]
         anyhow::ensure!(
             config.native_shared_kv_axes.is_none(),
@@ -874,6 +878,7 @@ impl Engine {
             #[cfg(feature = "native-backend")]
             None,
         )
+        .map(|engine| *engine)
     }
 
     pub fn from_prepared_with_memory_authority_provider(
@@ -892,6 +897,7 @@ impl Engine {
             #[cfg(feature = "native-backend")]
             None,
         )
+        .map(|engine| *engine)
     }
 
     fn from_dir_impl(
@@ -924,9 +930,11 @@ impl Engine {
             #[cfg(feature = "native-backend")]
             None,
         )
+        .map(|engine| *engine)
     }
 
     #[allow(clippy::too_many_arguments)]
+    #[inline(never)]
     fn from_prepared_impl(
         prepared: Arc<PreparedModel>,
         config: EngineConfig,
@@ -939,7 +947,7 @@ impl Engine {
         #[cfg(feature = "native-backend")] shared_decoder_source: Option<
             crate::native_model_source::NativeModelSource,
         >,
-    ) -> anyhow::Result<Self> {
+    ) -> anyhow::Result<Box<Self>> {
         let config = admit_native_only_device_backend(config)?;
         prepared.validate_authority(&config, authority_provider.as_ref())?;
         #[cfg(feature = "native-backend")]
@@ -1059,9 +1067,9 @@ impl Engine {
             !interpreted || shared_kv.is_none(),
             "shared KV package load requires a workflow with a hosted native decoder step"
         );
-        // Keep the large Engine result in this frame. An enclosing fallible
-        // closure otherwise retains another set of Engine return-value slots
-        // throughout Native session construction on the actual owner thread.
+        // Keep the Engine boxed across internal construction frames so debug
+        // and coverage builds do not retain multiple unboxed Engine return
+        // slots on the stack during Native session construction.
         let result = if interpreted {
             Self::from_interpreted_dir(
                 prepared.original_source(),
@@ -1107,6 +1115,7 @@ impl Engine {
     }
 
     #[allow(clippy::too_many_arguments)]
+    #[inline(never)]
     fn from_prepared_inner(
         prepared: Arc<PreparedModel>,
         mut config: EngineConfig,
@@ -1119,7 +1128,7 @@ impl Engine {
         #[cfg(feature = "native-backend")] shared_decoder_source: Option<
             crate::native_model_source::NativeModelSource,
         >,
-    ) -> anyhow::Result<Self> {
+    ) -> anyhow::Result<Box<Self>> {
         session_options.onnx_load_limits = config.onnx_load_limits;
         let model_directory = prepared.model_directory().clone();
         let operator_vram_limit = config.limits.vram_limit;
@@ -1255,6 +1264,7 @@ impl Engine {
             metadata,
             authority_provider,
         )
+        .map(Box::new)
     }
 
     // Backend-specific construction lives in separate frames: Native owners
@@ -1575,6 +1585,7 @@ impl Engine {
     }
 
     #[cfg(feature = "native-backend")]
+    #[inline(never)]
     fn from_native_model_directory(
         model_directory: ModelDirectory,
         config: EngineConfig,
@@ -1583,7 +1594,7 @@ impl Engine {
         native_device: crate::native_decode::NativeDecodeDevice,
         authority: NativeLoadAuthority<'_>,
         prepared: &Arc<PreparedModel>,
-    ) -> anyhow::Result<Self> {
+    ) -> anyhow::Result<Box<Self>> {
         if matches!(
             prepared.hosted_workflow(),
             Some(crate::pipeline::HostedWorkflowSource::Files(_))
@@ -2662,118 +2673,24 @@ impl Engine {
             trunk_gguf_sources: trunk_gguf_sources.clone(),
             trunk_tap_layers: trunk_tap_layers.clone(),
         });
-        let mut pool = crate::speculative::pool::ProposerPool::new();
-        if let Some(mtp_path) = &config.speculative_pool.mtp_sidecar {
-            if !trunk_supports_mtp {
-                anyhow::bail!(
-                    "cannot load --mtp-model '{}': trunk does not export mtp_hidden_state and verify trajectories (requires a Plugin/Metal Qwen4Exp GGUF trunk)",
-                    mtp_path.display()
-                );
-            }
-            let runner = crate::native_speculative::qwen4_mtp::Qwen4MtpRunner::load_from_gguf(
-                mtp_path,
-                native_device.clone(),
-                config.context_limit,
-                config.gguf_import.kv_storage,
-                &config.gguf_import,
-                &config.onnx_load_limits,
-                &governor,
-            )?;
-            pool.install_mtp(runner);
-        }
-        if let Some(dflash_path) = &config.speculative_pool.dflash_sidecar {
-            if !trunk_supports_dflash2 {
-                anyhow::bail!(
-                    "cannot load --dflash-model '{}': trunk does not export hidden_tap_features and verify trajectories (requires a Plugin/Metal Qwen4Exp GGUF trunk)",
-                    dflash_path.display()
-                );
-            }
-            let runner = crate::native_speculative::dflash2::DFlash2Runner::load_from_gguf(
-                dflash_path,
-                &trunk_gguf_sources,
-                native_device.clone(),
-                config.gguf_import.kv_storage,
-                &config.gguf_import,
-                &config.onnx_load_limits,
-                &governor,
-            )?;
-            anyhow::ensure!(
-                runner.metadata().target_layers == trunk_tap_layers,
-                "cannot load --dflash-model '{}': sidecar expects target_layers {:?}, but loaded trunk exports {:?}",
-                dflash_path.display(),
-                runner.metadata().target_layers,
-                trunk_tap_layers
-            );
-            pool.install_dflash2(runner);
-        }
-        if let Some(eagle3_path) = &config.speculative_pool.eagle3_sidecar {
-            if !trunk_supports_dflash2 {
-                anyhow::bail!(
-                    "cannot load --eagle3-model '{}': trunk does not export hidden_tap_features and verify trajectories",
-                    eagle3_path.display()
-                );
-            }
-            let runner = crate::native_speculative::eagle3::GgufEagle3Runner::load_from_gguf(
-                eagle3_path,
-                &trunk_gguf_sources,
-                &trunk_tap_layers,
-                native_device.clone(),
-                config.context_limit,
-                config.gguf_import.kv_storage,
-                &config.gguf_import,
-                &config.onnx_load_limits,
-                &governor,
-            )?;
-            pool.install_eagle3(runner);
-        }
-        pool.validate_mode(
-            &config.speculative_mode,
+        let proposer_pool = build_sidecar_proposer_pool(
+            &config,
+            &native_device,
+            &trunk_gguf_sources,
+            &trunk_tap_layers,
             trunk_supports_mtp,
             trunk_supports_dflash2,
+            &governor,
         )?;
-        let proposer_pool = Arc::new(std::sync::Mutex::new(pool));
         let tiered_prefix_store = config.open_tiered_prefix_store()?;
-        // Content-backed fingerprint of the model artifact (size + mtime +
-        // SHA-256 of head and tail 64 KiB) so replacing weights in place at
-        // the same filesystem path never collides with stale SSD checkpoints.
-        let tiered_prefix_model_hint = {
-            use sha2::Digest as _;
-            use std::io::{Read as _, Seek as _, SeekFrom};
-            let mut h = sha2::Sha256::new();
-            h.update(b"nxrt-model-artifact-fp-v1");
-            h.update(model_directory.model_path.to_string_lossy().as_bytes());
-            h.update(
-                (metadata
-                    .model
-                    .as_ref()
-                    .and_then(|m| m.vocab_size)
-                    .unwrap_or(0) as u64)
-                    .to_le_bytes(),
-            );
-            if let Ok(mut f) = std::fs::File::open(&model_directory.model_path)
-                && let Ok(meta) = f.metadata()
-            {
-                let len = meta.len();
-                h.update(len.to_le_bytes());
-                if let Ok(mtime) = meta.modified()
-                    && let Ok(dur) = mtime.duration_since(std::time::UNIX_EPOCH)
-                {
-                    h.update(dur.as_secs().to_le_bytes());
-                    h.update(dur.subsec_nanos().to_le_bytes());
-                }
-                let mut buf = [0u8; 65536];
-                if let Ok(n) = f.read(&mut buf) {
-                    h.update(&buf[..n]);
-                }
-                if len > buf.len() as u64
-                    && f.seek(SeekFrom::End(-(buf.len() as i64))).is_ok()
-                    && let Ok(n) = f.read(&mut buf)
-                {
-                    h.update(&buf[..n]);
-                }
-            }
-            h.finalize().to_vec()
-        };
+        let tiered_prefix_model_hint = compute_model_artifact_fingerprint(
+            &model_directory.model_path,
+            metadata
+                .model
+                .as_ref()
+                .and_then(|m| m.vocab_size)
+                .unwrap_or(0) as u64,
+        );
         if let Some(ref store) = tiered_prefix_store {
             let s = store.stats();
             tracing::info!(
@@ -2785,7 +2702,7 @@ impl Engine {
         }
         workflow.install_hosted_program_sources(&native_session)?;
         workflow.admit_named_programs()?;
-        Ok(Self {
+        Ok(Box::new(Self {
             context_limit: config.context_limit,
             session_fork_origin: SessionForkOrigin::new(),
             workflow,
@@ -2837,7 +2754,7 @@ impl Engine {
             external_kv_request: None,
             _prepared_model: None,
             _environment: None,
-        })
+        }))
     }
 
     #[cfg(not(feature = "native-backend"))]
@@ -2846,11 +2763,132 @@ impl Engine {
         _config: EngineConfig,
         _metadata_hints: MetadataHints,
         _metadata: InferenceMetadata,
-    ) -> anyhow::Result<Self> {
+    ) -> anyhow::Result<Box<Self>> {
         anyhow::bail!(
             "native decoder backend requires building onnx-genai-engine with the 'native-backend' feature"
         )
     }
+}
+
+#[cfg(feature = "native-backend")]
+#[inline(never)]
+fn build_sidecar_proposer_pool(
+    config: &EngineConfig,
+    native_device: &crate::native_decode::NativeDecodeDevice,
+    trunk_gguf_sources: &[onnx_runtime_loader::AdmittedWeightSource],
+    trunk_tap_layers: &[usize],
+    trunk_supports_mtp: bool,
+    trunk_supports_dflash2: bool,
+    governor: &Arc<EngineResourceGovernor>,
+) -> anyhow::Result<Arc<std::sync::Mutex<crate::speculative::pool::ProposerPool>>> {
+    let mut pool = crate::speculative::pool::ProposerPool::new();
+    if let Some(mtp_path) = &config.speculative_pool.mtp_sidecar {
+        if !trunk_supports_mtp {
+            anyhow::bail!(
+                "cannot load --mtp-model '{}': trunk does not export mtp_hidden_state and verify trajectories (requires a Plugin/Metal Qwen4Exp GGUF trunk)",
+                mtp_path.display()
+            );
+        }
+        let runner = crate::native_speculative::qwen4_mtp::Qwen4MtpRunner::load_from_gguf(
+            mtp_path,
+            native_device.clone(),
+            config.context_limit,
+            config.gguf_import.kv_storage,
+            &config.gguf_import,
+            &config.onnx_load_limits,
+            governor,
+        )?;
+        pool.install_mtp(runner);
+    }
+    if let Some(dflash_path) = &config.speculative_pool.dflash_sidecar {
+        if !trunk_supports_dflash2 {
+            anyhow::bail!(
+                "cannot load --dflash-model '{}': trunk does not export hidden_tap_features and verify trajectories (requires a Plugin/Metal Qwen4Exp GGUF trunk)",
+                dflash_path.display()
+            );
+        }
+        let runner = crate::native_speculative::dflash2::DFlash2Runner::load_from_gguf(
+            dflash_path,
+            trunk_gguf_sources,
+            native_device.clone(),
+            config.gguf_import.kv_storage,
+            &config.gguf_import,
+            &config.onnx_load_limits,
+            governor,
+        )?;
+        anyhow::ensure!(
+            runner.metadata().target_layers == trunk_tap_layers,
+            "cannot load --dflash-model '{}': sidecar expects target_layers {:?}, but loaded trunk exports {:?}",
+            dflash_path.display(),
+            runner.metadata().target_layers,
+            trunk_tap_layers
+        );
+        pool.install_dflash2(runner);
+    }
+    if let Some(eagle3_path) = &config.speculative_pool.eagle3_sidecar {
+        if !trunk_supports_dflash2 {
+            anyhow::bail!(
+                "cannot load --eagle3-model '{}': trunk does not export hidden_tap_features and verify trajectories",
+                eagle3_path.display()
+            );
+        }
+        let runner = crate::native_speculative::eagle3::GgufEagle3Runner::load_from_gguf(
+            eagle3_path,
+            trunk_gguf_sources,
+            trunk_tap_layers,
+            native_device.clone(),
+            config.context_limit,
+            config.gguf_import.kv_storage,
+            &config.gguf_import,
+            &config.onnx_load_limits,
+            governor,
+        )?;
+        pool.install_eagle3(runner);
+    }
+    pool.validate_mode(
+        &config.speculative_mode,
+        trunk_supports_mtp,
+        trunk_supports_dflash2,
+    )?;
+    Ok(Arc::new(std::sync::Mutex::new(pool)))
+}
+
+/// Content-backed fingerprint of the model artifact (size + mtime + SHA-256 of
+/// head and tail 64 KiB) so replacing weights in place at the same filesystem
+/// path never collides with stale SSD checkpoints. Uses a heap-allocated 64 KiB
+/// read buffer to keep `Engine::from_native_model_directory`'s stack frame small.
+#[cfg(feature = "native-backend")]
+#[inline(never)]
+fn compute_model_artifact_fingerprint(model_path: &Path, vocab_size: u64) -> Vec<u8> {
+    use sha2::Digest as _;
+    use std::io::{Read as _, Seek as _, SeekFrom};
+    let mut h = sha2::Sha256::new();
+    h.update(b"nxrt-model-artifact-fp-v1");
+    h.update(model_path.to_string_lossy().as_bytes());
+    h.update(vocab_size.to_le_bytes());
+    if let Ok(mut f) = std::fs::File::open(model_path)
+        && let Ok(meta) = f.metadata()
+    {
+        let len = meta.len();
+        h.update(len.to_le_bytes());
+        if let Ok(mtime) = meta.modified()
+            && let Ok(dur) = mtime.duration_since(std::time::UNIX_EPOCH)
+        {
+            h.update(dur.as_secs().to_le_bytes());
+            h.update(dur.subsec_nanos().to_le_bytes());
+        }
+        let mut buf = vec![0u8; 65536];
+        if let Ok(n) = f.read(&mut buf) {
+            h.update(&buf[..n]);
+        }
+        if len > buf.len() as u64
+            && f.seek(SeekFrom::End(-(buf.len() as i64))).is_ok()
+            && let Ok(n) = f.read(&mut buf)
+        {
+            h.update(&buf[..n]);
+        }
+    }
+    h.finalize().to_vec()
 }
 
 /// Fill the resolved decode ABI from the ONNX graph's declared ports when the
