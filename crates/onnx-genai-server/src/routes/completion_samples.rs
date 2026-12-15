@@ -116,6 +116,7 @@ pub(super) async fn serve(
     }
     if count.get() == 1 {
         let handle = super::completions::resolve_body_model(&state, &body).await?;
+        let _model_lease = handle.acquire_lease();
         return single(state, headers, body, handle, endpoint).await;
     }
     if headers.contains_key(SESSION_ID_HEADER)
@@ -174,6 +175,7 @@ pub(super) async fn serve(
     // Independent count/expansion/header/projection/ping admission above must
     // finish before resolving a possibly unloaded model into an actual owner.
     let handle = super::completions::resolve_body_model(&state, &body).await?;
+    let _model_lease = handle.acquire_lease();
     // Resolve mutable adapter defaults once. Explicit caller values still pass
     // through the original selection validator in each actual transaction.
     if !body.contains_key("lora")

@@ -71,6 +71,7 @@ grammar=root ::= "\"hello\""
                 )
                 .unwrap(),
             ),
+            pinned: false,
         })
         .collect();
     let router = app(AppState::load_from_specs(

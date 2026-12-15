@@ -3593,6 +3593,7 @@ async fn native_parallel_shared_host_quota_rolls_back_failed_model_and_same_load
         package_variant: None,
         eager,
         warmup: false,
+        pinned: false,
     };
     let mut config = ServerConfig {
         parallel: ParallelWorkerCount::ONE,
@@ -4985,6 +4986,7 @@ fn two_model_state() -> AppState {
             path: path.clone().into(),
             eager: true,
             warmup: false,
+            pinned: false,
         },
         ModelSpec {
             preset: None,
@@ -4993,6 +4995,7 @@ fn two_model_state() -> AppState {
             path: path.clone().into(),
             eager: true,
             warmup: false,
+            pinned: false,
         },
     ];
     AppState::load_from_specs(specs, ServerConfig::default()).expect("load two tiny-llm fixtures")
@@ -5199,6 +5202,7 @@ fn lazy_state(config: ServerConfig) -> AppState {
             path: path.clone().into(),
             eager: true,
             warmup: false,
+            pinned: false,
         },
         ModelSpec {
             preset: None,
@@ -5207,6 +5211,7 @@ fn lazy_state(config: ServerConfig) -> AppState {
             path: path.clone().into(),
             eager: false,
             warmup: false,
+            pinned: false,
         },
     ];
     AppState::load_from_specs(specs, config).expect("load lazy two-model state")
@@ -5445,6 +5450,7 @@ async fn configured_warmup_runs_when_an_eager_model_loads() {
             path: path.into(),
             eager: true,
             warmup: true,
+            pinned: false,
         }],
         ServerConfig::default(),
     )
@@ -6985,6 +6991,7 @@ async fn colliding_two_model_sessions(
             path: path.clone().into(),
             eager: true,
             warmup: false,
+            pinned: false,
         },
         ModelSpec {
             preset: None,
@@ -6993,6 +7000,7 @@ async fn colliding_two_model_sessions(
             path: path.into(),
             eager: true,
             warmup: false,
+            pinned: false,
         },
     ];
     let state = AppState::load_from_specs(specs, config).expect("load two tiny-llm fixtures");

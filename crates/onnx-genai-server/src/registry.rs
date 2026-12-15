@@ -5,7 +5,7 @@ use std::{
     path::PathBuf,
     sync::{
         Arc, PoisonError, RwLock, RwLockReadGuard, RwLockWriteGuard,
-        atomic::{AtomicBool, AtomicU64, Ordering},
+        atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
     },
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
@@ -74,11 +74,30 @@ pub(crate) struct ModelHandle {
     /// Epoch-millisecond timestamp of the last call to `ModelRegistry::resolve`.
     /// Initialised to construction time; updated on every resolve for LRU eviction.
     pub(crate) last_request_at: AtomicU64,
+    /// When `true`, this model is exempt from LRU count and byte-budget eviction.
+    pinned: AtomicBool,
+    /// Estimated/governed resident memory footprint (bytes) used by
+    /// `--max-loaded-memory` admission and eviction.
+    resident_bytes: AtomicU64,
+    /// Explicit active request leases guarding this handle against eviction.
+    active_requests: AtomicUsize,
     /// Set only after a warmup generation completes successfully.
     warmed: AtomicBool,
     warmup_lock: std::sync::Mutex<()>,
     /// Last: the admitted source/cache outlives every serving consumer.
     pub(crate) prepared_model: Option<Arc<onnx_genai_engine::PreparedModel>>,
+}
+
+/// RAII lease marking a [`ModelHandle`] as actively serving an in-flight
+/// request so LRU count and byte-budget eviction skip it until the lease drops.
+pub(crate) struct ModelRequestLease {
+    handle: Arc<ModelHandle>,
+}
+
+impl Drop for ModelRequestLease {
+    fn drop(&mut self) {
+        self.handle.active_requests.fetch_sub(1, Ordering::AcqRel);
+    }
 }
 
 /// Everything needed to construct a [`ModelHandle`].
@@ -127,6 +146,7 @@ impl ModelHandle {
         // that keys a session or a lease reads it back off the driver, which is
         // why the two can never disagree.
         engine.bind_model(&id);
+        let initial_bytes = crate::models_config::estimate_model_path_bytes(&model_path);
         Self {
             id,
             model_path,
@@ -146,9 +166,56 @@ impl ModelHandle {
             world_model,
             response_template,
             last_request_at: AtomicU64::new(now_millis()),
+            pinned: AtomicBool::new(false),
+            resident_bytes: AtomicU64::new(initial_bytes),
+            active_requests: AtomicUsize::new(0),
             warmed: AtomicBool::new(false),
             warmup_lock: std::sync::Mutex::new(()),
         }
+    }
+
+    pub(crate) fn is_pinned(&self) -> bool {
+        self.pinned.load(Ordering::Acquire)
+    }
+
+    pub(crate) fn set_pinned(&self, pinned: bool) {
+        self.pinned.store(pinned, Ordering::Release);
+    }
+
+    pub(crate) fn resident_bytes(&self) -> u64 {
+        self.resident_bytes.load(Ordering::Relaxed)
+    }
+
+    pub(crate) fn acquire_lease(self: &Arc<Self>) -> ModelRequestLease {
+        self.active_requests.fetch_add(1, Ordering::AcqRel);
+        ModelRequestLease {
+            handle: Arc::clone(self),
+        }
+    }
+
+    pub(crate) fn active_request_count(&self) -> usize {
+        let explicit = self.active_requests.load(Ordering::Acquire);
+        let worker_turns: usize = self
+            .engine
+            .worker_statuses()
+            .into_iter()
+            .map(|status| status.worker.active_turns)
+            .sum();
+        explicit.max(worker_turns)
+    }
+
+    /// True while this handle must not be selected by LRU count or memory
+    /// eviction: either pinned, explicitly leased, running active worker turns,
+    /// or held by an in-flight route handler (`Arc::strong_count > 1`).
+    fn is_eviction_protected(handle: &Arc<Self>) -> bool {
+        handle.is_pinned()
+            || handle.active_requests.load(Ordering::Acquire) > 0
+            || Arc::strong_count(handle) > 1
+            || handle
+                .engine
+                .worker_statuses()
+                .iter()
+                .any(|status| status.worker.active_turns > 0)
     }
 
     /// Stop this model's engine worker and wait for it to exit.
@@ -232,6 +299,54 @@ pub(crate) struct ModelStatus {
     pub(crate) is_default: bool,
     /// `last_request_at` (epoch millis) if the model is currently loaded.
     pub(crate) last_request_at: Option<u64>,
+    /// Whether this model is pinned against LRU eviction.
+    pub(crate) pinned: bool,
+    /// Estimated/governed resident bytes while loaded.
+    pub(crate) resident_bytes: Option<u64>,
+    /// Active in-flight requests / turns on this model while loaded.
+    pub(crate) active_requests: usize,
+}
+
+/// Typed 503 error returned when `--max-loaded-memory` cannot admit a model
+/// because every remaining loaded model is pinned or serving in-flight work.
+#[derive(Debug, thiserror::Error)]
+#[error(
+    "cannot load model '{model}' (~{incoming_bytes} B): loaded models already use {loaded_bytes} B \
+     of the {budget_bytes} B --max-loaded-memory budget and remaining loaded models are pinned or \
+     serving active requests ({blocking}); unpin or unload an idle model, wait for active requests \
+     to finish, or raise --max-loaded-memory"
+)]
+pub(crate) struct ModelMemoryBudgetExceeded {
+    pub(crate) model: String,
+    pub(crate) incoming_bytes: u64,
+    pub(crate) loaded_bytes: u64,
+    pub(crate) budget_bytes: u64,
+    pub(crate) blocking: String,
+}
+
+/// Typed 409 error returned by `POST /v1/admin/reload` when an incoming spec
+/// collides with a managed cache/preset entry or duplicates an ID.
+#[derive(Debug, thiserror::Error)]
+#[error("{message}")]
+pub(crate) struct ReloadConflictError {
+    pub(crate) message: String,
+}
+
+/// Summary returned by `POST /v1/admin/reload` / [`ModelRegistry::reload_specs`].
+#[derive(Debug, Clone, Default, serde::Serialize)]
+pub(crate) struct ReloadReport {
+    pub(crate) added: Vec<String>,
+    pub(crate) updated: Vec<String>,
+    pub(crate) removed: Vec<String>,
+    pub(crate) unchanged: Vec<String>,
+    pub(crate) loaded: Vec<String>,
+    pub(crate) failed: Vec<ReloadFailure>,
+}
+
+#[derive(Debug, Clone, serde::Serialize)]
+pub(crate) struct ReloadFailure {
+    pub(crate) id: String,
+    pub(crate) error: String,
 }
 
 /// A configured path never grants managed-cache deletion authority.
@@ -491,6 +606,38 @@ struct RegistryInner {
     /// Every configured spec, whether currently loaded or not.  Populated fully
     /// at startup so that lazy / unloaded models can be (re)loaded on demand.
     available: Registrations,
+    /// Admin pin/unpin overrides persisted across unload/reload cycles.
+    pinned_overrides: HashMap<String, bool>,
+    /// Estimated byte reservations held by in-flight model loads so concurrent
+    /// loads of distinct IDs cannot jointly exceed `--max-loaded-memory`.
+    in_flight_load_bytes: HashMap<String, u64>,
+    /// Bytes of recently removed/unloaded incarnations whose engine workers have
+    /// not yet exited (e.g., still draining an in-flight request).
+    retired_bytes: Vec<(Vec<crate::worker::WorkerExitWitness>, u64)>,
+}
+
+/// RAII guard releasing an `in_flight_load_bytes` reservation on error,
+/// cancellation, or publication.
+struct LoadBudgetReservation {
+    inner: Arc<RwLock<RegistryInner>>,
+    id: String,
+    active: bool,
+}
+
+impl LoadBudgetReservation {
+    fn disarm(&mut self) {
+        self.active = false;
+    }
+}
+
+impl Drop for LoadBudgetReservation {
+    fn drop(&mut self) {
+        if self.active
+            && let Ok(mut inner) = self.inner.write()
+        {
+            inner.in_flight_load_bytes.remove(&self.id);
+        }
+    }
 }
 
 #[derive(Debug)]
@@ -554,6 +701,9 @@ pub(crate) struct ModelRegistry {
     /// build the model only once; the second waiter observes the first result.
     load_locks: Arc<tokio::sync::Mutex<HashMap<String, std::sync::Weak<tokio::sync::Mutex<()>>>>>,
     policy_lock: Arc<tokio::sync::RwLock<()>>,
+    /// Serializes `POST /v1/admin/reload` calls so concurrent reloads diff
+    /// against a consistent registry snapshot.
+    reload_lock: Arc<tokio::sync::Mutex<()>>,
     authority_provider: Arc<ServerMemoryAuthorities>,
     manager: Arc<std::sync::Mutex<Option<crate::model_management::WeakModelManager>>>,
 }
@@ -948,6 +1098,9 @@ impl ModelRegistry {
                 entries: available,
                 loading: HashMap::new(),
             },
+            pinned_overrides: HashMap::new(),
+            in_flight_load_bytes: HashMap::new(),
+            retired_bytes: Vec::new(),
         };
         let authority_provider = Arc::new(ServerMemoryAuthorities::new(
             config.engine_config.limits.vram_limit,
@@ -959,10 +1112,23 @@ impl ModelRegistry {
             config: Arc::new(config.clone()),
             load_locks: Arc::new(tokio::sync::Mutex::new(HashMap::new())),
             policy_lock: Arc::new(tokio::sync::RwLock::new(())),
+            reload_lock: Arc::new(tokio::sync::Mutex::new(())),
             authority_provider,
             manager: Arc::new(std::sync::Mutex::new(None)),
         };
         for spec in specs.iter().filter(|s| s.eager) {
+            if let Some(max_bytes) = config.max_loaded_memory_bytes {
+                let incoming_bytes = crate::models_config::estimate_model_path_bytes(&spec.path);
+                let pre_evicted = registry.write()?.evict_for_incoming_budget(
+                    max_bytes,
+                    incoming_bytes,
+                    &spec.id,
+                    false,
+                )?;
+                if !pre_evicted.is_empty() {
+                    release_handles(pre_evicted);
+                }
+            }
             tracing::info!(id = %spec.id, path = %spec.path.display(), "loading model");
             let handle = build_handle_with_authorities(
                 spec,
@@ -976,7 +1142,28 @@ impl ModelRegistry {
                     spec.path.display()
                 )
             })?;
-            registry.write()?.insert_loaded(Arc::new(handle));
+            let post_evicted = {
+                let mut inner = registry.write()?;
+                let mut evicted = Vec::new();
+                if let Some(max_bytes) = config.max_loaded_memory_bytes {
+                    evicted.extend(inner.evict_for_incoming_budget(
+                        max_bytes,
+                        handle.resident_bytes(),
+                        &spec.id,
+                        false,
+                    )?);
+                }
+                inner.insert_loaded(Arc::new(handle));
+                evicted.extend(inner.enforce_eviction(
+                    config.max_loaded_models,
+                    config.max_loaded_memory_bytes,
+                    &spec.id,
+                ));
+                evicted
+            };
+            if !post_evicted.is_empty() {
+                release_handles(post_evicted);
+            }
             if spec.warmup {
                 let warmup_registry = registry.clone();
                 let warmup_id = spec.id.clone();
@@ -1263,6 +1450,9 @@ impl ModelRegistry {
                     transfer: active_transfer.map(|job| job.snapshot()),
                     is_default: default == Some(id.as_str()),
                     last_request_at: loaded.map(|h| h.last_request_at.load(Ordering::Relaxed)),
+                    pinned: inner.effective_pinned(id),
+                    resident_bytes: loaded.map(|h| h.resident_bytes()),
+                    active_requests: loaded.map_or(0, |h| h.active_request_count()),
                 }
             })
             .collect();
@@ -1469,6 +1659,30 @@ impl ModelRegistry {
         if let Some(package) = registration.package() {
             package.apply_source_defaults(&mut spec);
         }
+        // Pre-load byte-budget admission & reservation: atomically plan and
+        // evict idle unpinned LRU models *before* constructing the incoming
+        // model, and reserve `incoming_bytes` across construction so concurrent
+        // loads of distinct IDs cannot jointly exceed `--max-loaded-memory`.
+        let mut budget_reservation = if let Some(max_bytes) = self.config.max_loaded_memory_bytes {
+            let incoming_bytes = crate::models_config::estimate_model_path_bytes(&spec.path);
+            let pre_evicted = {
+                let mut inner = self.write()?;
+                inner.evict_for_incoming_budget(max_bytes, incoming_bytes, id, true)?
+            };
+            let guard = LoadBudgetReservation {
+                inner: Arc::clone(&self.inner),
+                id: id.to_owned(),
+                active: true,
+            };
+            if !pre_evicted.is_empty() {
+                tokio::task::spawn_blocking(move || release_handles(pre_evicted))
+                    .await
+                    .context("pre-load model eviction task panicked")?;
+            }
+            Some(guard)
+        } else {
+            None
+        };
         let config = self.config_for_load()?;
         let authority_provider = Arc::clone(&self.authority_provider);
         let spec_for_build = spec.clone();
@@ -1512,10 +1726,30 @@ impl ModelRegistry {
             if let Some(prepared) = &handle.prepared_model {
                 prepared.checkpoint(onnx_genai_engine::ModelLoadPhase::RegistryPublication)?;
             }
+            inner.in_flight_load_bytes.remove(id);
+            if let Some(guard) = &mut budget_reservation {
+                guard.disarm();
+            }
+            let mut evicted = Vec::new();
+            if let Some(max_bytes) = self.config.max_loaded_memory_bytes {
+                evicted.extend(inner.evict_for_incoming_budget(
+                    max_bytes,
+                    handle.resident_bytes(),
+                    id,
+                    false,
+                )?);
+            }
             inner.available.finish_load(id, &attempt.control)?;
+            let effective_pinned = inner.effective_pinned(id);
+            handle.set_pinned(effective_pinned);
             inner.insert_loaded(Arc::clone(&handle));
             attempt.published = true;
-            Ok(inner.enforce_eviction(self.config.max_loaded_models, id))
+            evicted.extend(inner.enforce_eviction(
+                self.config.max_loaded_models,
+                self.config.max_loaded_memory_bytes,
+                id,
+            ));
+            Ok(evicted)
         })();
         let evicted = match publication {
             Ok(evicted) => evicted,
@@ -1571,6 +1805,221 @@ impl ModelRegistry {
     /// Acknowledges either a removed ready model or a revoked preparing ticket.
     /// Cancellation does not claim that the constructor's backing has already exited.
     /// A genuinely idle id remains an actionable not-loaded error.
+    /// Pin or unpin a registered model so LRU count and memory-budget eviction
+    /// exempt it. Persists across unload/reload cycles and immediately updates
+    /// any currently loaded handle.
+    pub(crate) fn set_pinned(&self, id: &str, pinned: bool) -> anyhow::Result<bool> {
+        let mut inner = self.write()?;
+        if !inner.available.contains_key(id) && !inner.models.contains_key(id) {
+            anyhow::bail!("model '{id}' not found");
+        }
+        inner.pinned_overrides.insert(id.to_owned(), pinned);
+        if let Some(handle) = inner.models.get(id) {
+            handle.set_pinned(pinned);
+        }
+        tracing::info!(id = %id, pinned, "updated model pin status");
+        Ok(pinned)
+    }
+
+    /// Re-read the configured `--models-config` or `--models-dir` source and
+    /// reconcile the registry live: unchanged models stay hot and serving,
+    /// removed/updated models drain gracefully, and newly added/updated eager
+    /// models are loaded.
+    pub(crate) async fn reload_from_source(&self) -> anyhow::Result<ReloadReport> {
+        let Some(source) = self.config.reload_source.clone() else {
+            anyhow::bail!(
+                "live reload is unavailable because the server was not started with \
+                 --models-config or --models-dir"
+            );
+        };
+        let specs = tokio::task::spawn_blocking(move || source.load_specs())
+            .await
+            .context("reload config reader task panicked")??;
+        self.reload_specs(specs).await
+    }
+
+    /// Diff `new_specs` against currently registered configured models, keeping
+    /// unchanged loaded handles hot, draining removed/updated handles off-executor,
+    /// and loading added/updated eager specs.
+    pub(crate) async fn reload_specs(
+        &self,
+        new_specs: Vec<ModelSpec>,
+    ) -> anyhow::Result<ReloadReport> {
+        self.ensure_running()?;
+        let _reload_guard = self.reload_lock.lock().await;
+        let _policy = self.policy_lock.write().await;
+
+        let mut report = ReloadReport::default();
+        let mut to_drain: Vec<Arc<ModelHandle>> = Vec::new();
+        let mut to_eager_load: Vec<String> = Vec::new();
+
+        {
+            let mut inner = self.write()?;
+            self.ensure_running()?;
+
+            let mut incoming: HashMap<String, ModelSpec> = HashMap::with_capacity(new_specs.len());
+            let mut incoming_order: Vec<String> = Vec::with_capacity(new_specs.len());
+            for spec in new_specs {
+                if incoming.contains_key(&spec.id) {
+                    return Err(ReloadConflictError {
+                        message: format!("duplicate model id '{}' in reload specs", spec.id),
+                    }
+                    .into());
+                }
+                if let Some(existing) = inner.available.get(&spec.id)
+                    && !matches!(existing, Registration::Configured(_))
+                {
+                    return Err(ReloadConflictError {
+                        message: format!(
+                            "reload model id '{}' conflicts with a managed cache or preset \
+                             registration; remove the conflicting registration or choose a \
+                             distinct id",
+                            spec.id
+                        ),
+                    }
+                    .into());
+                }
+                incoming_order.push(spec.id.clone());
+                incoming.insert(spec.id.clone(), spec);
+            }
+
+            let existing_configured: Vec<(String, ModelSpec)> = inner
+                .available
+                .iter()
+                .filter_map(|(id, reg)| match reg {
+                    Registration::Configured(spec) => Some((id.clone(), spec.clone())),
+                    _ => None,
+                })
+                .collect();
+
+            // 1. Remove configured entries no longer present in `incoming`.
+            for (id, _) in &existing_configured {
+                if !incoming.contains_key(id) {
+                    inner.available.remove(id);
+                    inner.pinned_overrides.remove(id);
+                    if let Some(handle) = inner.remove_loaded(id) {
+                        to_drain.push(handle);
+                    }
+                    report.removed.push(id.clone());
+                }
+            }
+
+            // 2. Apply additions, updates, and in-place metadata updates.
+            for id in &incoming_order {
+                let new_spec = incoming.remove(id).expect("incoming key exists");
+                match inner.available.get(id).cloned() {
+                    Some(Registration::Configured(old_spec)) => {
+                        if old_spec.path == new_spec.path
+                            && old_spec.package_variant == new_spec.package_variant
+                        {
+                            // Unchanged weights: keep loaded handle HOT!
+                            let pin_changed = old_spec.pinned != new_spec.pinned;
+                            if pin_changed {
+                                inner.pinned_overrides.remove(id);
+                            }
+                            let effective_pin = inner
+                                .pinned_overrides
+                                .get(id)
+                                .copied()
+                                .unwrap_or(new_spec.pinned);
+                            if let Some(handle) = inner.models.get(id) {
+                                handle.set_pinned(effective_pin);
+                            } else if !old_spec.eager && new_spec.eager {
+                                // Only trigger eager load on an explicit lazy -> eager
+                                // transition; do not re-load an unchanged eager model
+                                // that was previously evicted by a cap/budget.
+                                to_eager_load.push(id.clone());
+                            }
+                            inner
+                                .available
+                                .entries
+                                .insert(id.clone(), Registration::Configured(new_spec));
+                            report.unchanged.push(id.clone());
+                        } else {
+                            // Path or variant changed: gracefully drain old handle and re-register.
+                            inner
+                                .available
+                                .insert(id.clone(), Registration::Configured(new_spec.clone()));
+                            if old_spec.pinned != new_spec.pinned {
+                                inner.pinned_overrides.remove(id);
+                            }
+                            if let Some(handle) = inner.remove_loaded(id) {
+                                to_drain.push(handle);
+                            }
+                            if new_spec.eager {
+                                to_eager_load.push(id.clone());
+                            }
+                            report.updated.push(id.clone());
+                        }
+                    }
+                    None => {
+                        let eager = new_spec.eager;
+                        inner
+                            .available
+                            .insert(id.clone(), Registration::Configured(new_spec));
+                        if eager {
+                            to_eager_load.push(id.clone());
+                        }
+                        report.added.push(id.clone());
+                    }
+                    Some(_) => unreachable!("validated non-Configured conflicts before mutating"),
+                }
+            }
+
+            // Reconcile default_id if the previous default was removed.
+            if inner
+                .default_id
+                .as_deref()
+                .is_none_or(|default| !inner.available.contains_key(default))
+            {
+                inner.default_id = incoming_order
+                    .first()
+                    .cloned()
+                    .or_else(|| inner.available.keys().min().cloned());
+            }
+        }
+
+        // Gracefully drain removed/updated handles off the async executor while
+        // still holding `_policy` write lock so no concurrent request-driven load
+        // can race ahead of teardown and exceed `--max-loaded-memory`.
+        if !to_drain.is_empty() {
+            tokio::task::spawn_blocking(move || release_handles(to_drain))
+                .await
+                .context("reload graceful-drain task panicked")?;
+        }
+
+        // Release the policy write lock before calling `self.load()` (which takes
+        // `policy_lock.read()`). Any still-in-flight retired workers remain charged
+        // via `retired_bytes` until their exit witnesses complete.
+        drop(_policy);
+
+        for id in to_eager_load {
+            match self.load(&id).await {
+                Ok(_) => report.loaded.push(id),
+                Err(err) => report.failed.push(ReloadFailure {
+                    id,
+                    error: format!("{err:#}"),
+                }),
+            }
+        }
+
+        report.added.sort();
+        report.updated.sort();
+        report.removed.sort();
+        report.unchanged.sort();
+        report.loaded.sort();
+        tracing::info!(
+            added = report.added.len(),
+            updated = report.updated.len(),
+            removed = report.removed.len(),
+            unchanged = report.unchanged.len(),
+            loaded = report.loaded.len(),
+            failed = report.failed.len(),
+            "completed live model registry reload"
+        );
+        Ok(report)
+    }
+
     pub(crate) fn unload(&self, id: &str) -> anyhow::Result<UnloadOutcome> {
         // The write lock is released before the join: waiting for a generation
         // to finish while holding it would stall every other model's requests.
@@ -1929,58 +2378,213 @@ impl RegistryInner {
     /// `available` for later reloads.
     fn remove_loaded(&mut self, id: &str) -> Option<Arc<ModelHandle>> {
         let removed = self.models.remove(id)?;
+        let witnesses = removed.engine.workers.exit_witnesses();
+        let bytes = removed.resident_bytes();
         self.retired.retain(|owner| !owner.is_complete());
-        self.retired.extend(removed.engine.workers.exit_witnesses());
+        self.retired.extend(witnesses.iter().cloned());
+        self.retired_bytes
+            .retain(|(owners, _)| owners.iter().any(|w| !w.is_complete()));
+        if bytes > 0 && witnesses.iter().any(|w| !w.is_complete()) {
+            self.retired_bytes.push((witnesses, bytes));
+        }
         self.order.retain(|existing| existing != id);
         Some(removed)
     }
 
-    /// Evict least-recently-used models until `models.len() <= max`.
-    ///
-    /// The model currently being loaded (`loading_id`) is never evicted, and the
-    /// default model is only evicted as a last resort.  Because eviction only
-    /// runs when `len > max` and `max >= 1`, the registry never drops below one
-    /// loaded model.
-    ///
-    /// Returns the evicted handles so the caller can stop their workers once the
-    /// registry lock is released.
+    fn effective_pinned(&self, id: &str) -> bool {
+        if let Some(&override_pin) = self.pinned_overrides.get(id) {
+            return override_pin;
+        }
+        if let Some(handle) = self.models.get(id) {
+            return handle.is_pinned();
+        }
+        match self.available.get(id) {
+            Some(Registration::Configured(spec) | Registration::Preset { spec, .. }) => spec.pinned,
+            _ => false,
+        }
+    }
+
+    fn total_loaded_bytes(&self) -> u64 {
+        self.models
+            .values()
+            .fold(0_u64, |acc, h| acc.saturating_add(h.resident_bytes()))
+    }
+
+    fn prune_completed_retired_bytes(&mut self) {
+        self.retired_bytes
+            .retain(|(owners, _)| owners.iter().any(|w| !w.is_complete()));
+    }
+
+    fn live_retired_bytes(&self) -> u64 {
+        self.retired_bytes
+            .iter()
+            .filter(|(owners, _)| owners.iter().any(|w| !w.is_complete()))
+            .fold(0_u64, |acc, (_, bytes)| acc.saturating_add(*bytes))
+    }
+
+    fn other_in_flight_load_bytes(&self, loading_id: &str) -> u64 {
+        self.in_flight_load_bytes
+            .iter()
+            .filter(|(id, _)| id.as_str() != loading_id)
+            .fold(0_u64, |acc, (_, bytes)| acc.saturating_add(*bytes))
+    }
+
+    fn total_accounted_bytes_excluding_load(&self, loading_id: &str) -> u64 {
+        self.total_loaded_bytes()
+            .saturating_add(self.other_in_flight_load_bytes(loading_id))
+            .saturating_add(self.live_retired_bytes())
+    }
+
+    fn blocking_models_summary(&self, loading_id: &str) -> String {
+        let mut labels: Vec<String> = self
+            .models
+            .iter()
+            .filter(|(id, _)| id.as_str() != loading_id)
+            .map(|(id, handle)| {
+                let mut reasons = Vec::new();
+                if handle.is_pinned() {
+                    reasons.push("pinned");
+                }
+                if handle.active_request_count() > 0 || Arc::strong_count(handle) > 1 {
+                    reasons.push("in-flight");
+                }
+                if reasons.is_empty() {
+                    format!("{id} ({} B)", handle.resident_bytes())
+                } else {
+                    format!(
+                        "{id} ({}, {} B)",
+                        reasons.join("+"),
+                        handle.resident_bytes()
+                    )
+                }
+            })
+            .collect();
+        for (id, bytes) in &self.in_flight_load_bytes {
+            if id != loading_id {
+                labels.push(format!("{id} (loading, {bytes} B)"));
+            }
+        }
+        let draining = self.live_retired_bytes();
+        if draining > 0 {
+            labels.push(format!("draining-workers ({draining} B)"));
+        }
+        labels.sort();
+        if labels.is_empty() {
+            "none (model alone exceeds budget)".to_string()
+        } else {
+            labels.join(", ")
+        }
+    }
+
+    /// Two-phase atomic byte-budget admission: simulates selecting idle unpinned
+    /// LRU victims first and only removes them (and optionally reserves
+    /// `incoming_bytes`) once the full victim set is proven to free enough room.
+    /// A rejected 503 never evicts any healthy model.
+    fn evict_for_incoming_budget(
+        &mut self,
+        max_bytes: u64,
+        incoming_bytes: u64,
+        loading_id: &str,
+        reserve: bool,
+    ) -> Result<Vec<Arc<ModelHandle>>, ModelMemoryBudgetExceeded> {
+        self.prune_completed_retired_bytes();
+        let initial_accounted = self.total_accounted_bytes_excluding_load(loading_id);
+        let mut simulated_bytes = initial_accounted;
+        let mut planned_victims: Vec<String> = Vec::new();
+
+        while simulated_bytes.saturating_add(incoming_bytes) > max_bytes {
+            let Some(victim) = self.pick_lru_victim_excluding(loading_id, &planned_victims) else {
+                return Err(ModelMemoryBudgetExceeded {
+                    model: loading_id.to_owned(),
+                    incoming_bytes,
+                    loaded_bytes: initial_accounted,
+                    budget_bytes: max_bytes,
+                    blocking: self.blocking_models_summary(loading_id),
+                });
+            };
+            let victim_bytes = self.models.get(&victim).map_or(0, |h| h.resident_bytes());
+            simulated_bytes = simulated_bytes.saturating_sub(victim_bytes);
+            planned_victims.push(victim);
+        }
+
+        let mut evicted = Vec::with_capacity(planned_victims.len());
+        for victim in planned_victims {
+            tracing::info!(
+                id = %victim,
+                budget_bytes = max_bytes,
+                incoming_bytes,
+                "evicting idle model (LRU) to make room under --max-loaded-memory"
+            );
+            evicted.extend(self.remove_loaded(&victim));
+        }
+        if reserve {
+            self.in_flight_load_bytes
+                .insert(loading_id.to_owned(), incoming_bytes);
+        }
+        Ok(evicted)
+    }
+
     fn enforce_eviction(
         &mut self,
         max_loaded: Option<usize>,
+        max_memory_bytes: Option<u64>,
         loading_id: &str,
     ) -> Vec<Arc<ModelHandle>> {
         let mut evicted = Vec::new();
-        let Some(max) = max_loaded else {
-            return evicted;
-        };
-        while self.models.len() > max {
-            let Some(victim) = self.pick_lru_victim(loading_id) else {
-                break;
-            };
-            tracing::info!(id = %victim, "evicting model (LRU)");
-            evicted.extend(self.remove_loaded(&victim));
+        if let Some(max) = max_loaded {
+            while self.models.len() > max {
+                let Some(victim) = self.pick_lru_victim(loading_id) else {
+                    break;
+                };
+                tracing::info!(id = %victim, "evicting model (LRU count cap)");
+                evicted.extend(self.remove_loaded(&victim));
+            }
+        }
+        if let Some(max_bytes) = max_memory_bytes {
+            while self.models.len() > 1 && self.total_accounted_bytes_excluding_load("") > max_bytes
+            {
+                let Some(victim) = self.pick_lru_victim(loading_id) else {
+                    break;
+                };
+                tracing::info!(
+                    id = %victim,
+                    budget_bytes = max_bytes,
+                    "evicting model (LRU --max-loaded-memory budget)"
+                );
+                evicted.extend(self.remove_loaded(&victim));
+            }
         }
         evicted
     }
 
-    /// Choose the LRU victim, excluding `loading_id` and preferring non-default
-    /// models.  Returns `None` if nothing else is evictable.
+    /// Choose the LRU victim, excluding `loading_id`, pinned models, and any
+    /// model currently serving in-flight requests, preferring non-default
+    /// models. Returns `None` if nothing else is evictable.
     fn pick_lru_victim(&self, loading_id: &str) -> Option<String> {
+        self.pick_lru_victim_excluding(loading_id, &[])
+    }
+
+    fn pick_lru_victim_excluding(&self, loading_id: &str, skip: &[String]) -> Option<String> {
         let default = self.default_id.as_deref();
-        // Prefer evicting a non-default model.
+        let evictable = |(id, handle): &(&String, &Arc<ModelHandle>)| {
+            id.as_str() != loading_id
+                && !skip.iter().any(|s| s == *id)
+                && !ModelHandle::is_eviction_protected(handle)
+        };
+        // Prefer evicting a non-default idle unpinned model.
         let non_default = self
             .models
             .iter()
-            .filter(|(id, _)| id.as_str() != loading_id && Some(id.as_str()) != default)
+            .filter(|entry| evictable(entry) && Some(entry.0.as_str()) != default)
             .min_by_key(|(_, h)| h.last_request_at.load(Ordering::Relaxed))
             .map(|(id, _)| id.clone());
         if non_default.is_some() {
             return non_default;
         }
-        // Fall back to evicting the default only if it is the sole candidate.
+        // Fall back to evicting the default only if it is idle, unpinned, and the sole candidate.
         self.models
             .iter()
-            .filter(|(id, _)| id.as_str() != loading_id)
+            .filter(evictable)
             .min_by_key(|(_, h)| h.last_request_at.load(Ordering::Relaxed))
             .map(|(id, _)| id.clone())
     }
@@ -2039,10 +2643,14 @@ impl ModelRegistry {
                 order: Vec::new(),
                 default_id: None,
                 available: Registrations::default(),
+                pinned_overrides: HashMap::new(),
+                in_flight_load_bytes: HashMap::new(),
+                retired_bytes: Vec::new(),
             })),
             config: Arc::new(ServerConfig::default()),
             load_locks: Arc::new(tokio::sync::Mutex::new(HashMap::new())),
             policy_lock: Arc::new(tokio::sync::RwLock::new(())),
+            reload_lock: Arc::new(tokio::sync::Mutex::new(())),
             manager: Arc::new(std::sync::Mutex::new(None)),
             authority_provider: Arc::new(ServerMemoryAuthorities::new(
                 ServerConfig::default().engine_config.limits.vram_limit,
@@ -2073,9 +2681,24 @@ impl ModelRegistry {
     pub(crate) fn enforce_eviction_for_test(&self, max_loaded: Option<usize>, loading_id: &str) {
         let evicted = {
             let mut inner = self.inner.write().unwrap();
-            inner.enforce_eviction(max_loaded, loading_id)
+            inner.enforce_eviction(max_loaded, self.config.max_loaded_memory_bytes, loading_id)
         };
         release_handles(evicted);
+    }
+
+    pub(crate) fn enforce_memory_eviction_for_test(
+        &self,
+        max_memory_bytes: u64,
+        incoming_bytes: u64,
+        loading_id: &str,
+    ) -> Result<usize, ModelMemoryBudgetExceeded> {
+        let evicted = {
+            let mut inner = self.inner.write().unwrap();
+            inner.evict_for_incoming_budget(max_memory_bytes, incoming_bytes, loading_id, false)?
+        };
+        let count = evicted.len();
+        release_handles(evicted);
+        Ok(count)
     }
 
     /// Replace the default model's `fim_config` in place (test-only helper).
@@ -2141,6 +2764,7 @@ mod tests {
                     package_variant: None,
                     eager: false,
                     warmup: false,
+                    pinned: false,
                 }],
                 policy,
             )
@@ -2296,6 +2920,7 @@ mod tests {
                 path: root.path().into(),
                 eager: false,
                 warmup: false,
+                pinned: false,
             }],
             Vec::new(),
             ServerConfig::default(),
@@ -2396,6 +3021,7 @@ mod tests {
                 path: PathBuf::from("replacement-source").into(),
                 eager: false,
                 warmup: false,
+                pinned: false,
             }),
         );
         assert!(
@@ -2440,6 +3066,7 @@ mod tests {
                 path: PathBuf::from("must-not-be-opened").into(),
                 eager: false,
                 warmup: false,
+                pinned: false,
             }),
         );
         let guard = registry.load_guard("removed").await;
@@ -2501,6 +3128,9 @@ mod tests {
             world_model: None,
             response_template: None,
             last_request_at: AtomicU64::new(last_request_at),
+            pinned: AtomicBool::new(false),
+            resident_bytes: AtomicU64::new(0),
+            active_requests: AtomicUsize::new(0),
             warmed: AtomicBool::new(false),
             warmup_lock: std::sync::Mutex::new(()),
             prepared_model: None,
@@ -2582,6 +3212,7 @@ mod tests {
                 path: model_dir.clone().into(),
                 eager: true,
                 warmup: false,
+                pinned: false,
             },
             ModelSpec {
                 preset: None,
@@ -2590,6 +3221,7 @@ mod tests {
                 path: model_dir.into(),
                 eager: true,
                 warmup: false,
+                pinned: false,
             },
         ];
         let registry =
@@ -2651,6 +3283,7 @@ mod tests {
                 path: model_dir.clone().into(),
                 eager: true,
                 warmup: false,
+                pinned: false,
             },
             ModelSpec {
                 preset: None,
@@ -2659,6 +3292,7 @@ mod tests {
                 path: model_dir.into(),
                 eager: false,
                 warmup: false,
+                pinned: false,
             },
         ];
         let mut config = ServerConfig::default();
@@ -2690,6 +3324,7 @@ mod tests {
             path: model_dir.into(),
             eager: true,
             warmup: false,
+            pinned: false,
         }];
         let mut config = ServerConfig::default();
         config.engine_config.allow_runtime_override = true;
@@ -2728,6 +3363,7 @@ mod tests {
                 path: model_dir.clone().into(),
                 eager: true,
                 warmup: false,
+                pinned: false,
             },
             ModelSpec {
                 preset: None,
@@ -2736,6 +3372,7 @@ mod tests {
                 path: model_dir.into(),
                 eager: false,
                 warmup: false,
+                pinned: false,
             },
         ];
         let mut config = ServerConfig::default();
@@ -2831,6 +3468,7 @@ mod tests {
             path: model_dir.into(),
             eager: true,
             warmup: false,
+            pinned: false,
         }];
         let registry =
             ModelRegistry::from_sources(&specs, Vec::new(), ServerConfig::default()).unwrap();
@@ -2865,6 +3503,7 @@ mod tests {
             path: model_dir.into(),
             eager: true,
             warmup: false,
+            pinned: false,
         }];
         let registry =
             ModelRegistry::from_sources(&specs, Vec::new(), ServerConfig::default()).unwrap();
@@ -2895,6 +3534,7 @@ mod tests {
             path: model_dir.into(),
             eager: true,
             warmup: false,
+            pinned: false,
         }];
         let registry =
             ModelRegistry::from_sources(&specs, Vec::new(), ServerConfig::default()).unwrap();
@@ -2954,6 +3594,7 @@ mod tests {
             package_variant: None,
             eager: false,
             warmup: false,
+            pinned: false,
         };
         let registry =
             ModelRegistry::from_sources(&[spec("alpha"), spec("beta")], Vec::new(), make_config())
@@ -3166,6 +3807,7 @@ mod shutdown_load_tests {
                 package_variant: None,
                 eager: false,
                 warmup: false,
+                pinned: false,
             }],
             config,
         )
@@ -3355,3 +3997,336 @@ mod gguf_role_execution_tests {
 
 #[cfg(all(test, feature = "native-backend"))]
 mod lifecycle_tests;
+
+#[cfg(test)]
+mod phase_d_multi_model_tests {
+    use super::*;
+    use axum::{
+        body::Body,
+        http::{Request, StatusCode},
+    };
+    use tower::ServiceExt;
+
+    async fn json_body(resp: axum::response::Response) -> serde_json::Value {
+        let bytes = axum::body::to_bytes(resp.into_body(), usize::MAX)
+            .await
+            .expect("read response body");
+        serde_json::from_slice(&bytes).expect("parse json response")
+    }
+
+    fn load_test_tokenizer() -> Arc<Tokenizer> {
+        let path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../../tests/fixtures/tiny-llm/tokenizer.json");
+        Arc::new(Tokenizer::from_file(&path).expect("load tiny-llm tokenizer"))
+    }
+
+    fn sized_stub(id: &str, tokenizer: Arc<Tokenizer>, ts: u64, bytes: u64) -> Arc<ModelHandle> {
+        Arc::new(ModelHandle {
+            output_constraint: None,
+            id: id.to_string(),
+            model_path: PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+                .join("../../tests/fixtures/tiny-llm")
+                .into(),
+            engine: EngineDriver::detached_registry_stub(),
+            tokenizer,
+            chat_template: None,
+            tool_protocol: None,
+            tool_protocol_metadata_path: None,
+            model_max_context: None,
+            generation_defaults: None,
+            fim_config: None,
+            multimodal: None,
+            speech: None,
+            image_pipeline: None,
+            world_model: None,
+            response_template: None,
+            last_request_at: AtomicU64::new(ts),
+            pinned: AtomicBool::new(false),
+            resident_bytes: AtomicU64::new(bytes),
+            active_requests: AtomicUsize::new(0),
+            warmed: AtomicBool::new(false),
+            warmup_lock: std::sync::Mutex::new(()),
+            prepared_model: None,
+        })
+    }
+
+    #[test]
+    fn byte_budget_evicts_lru_and_spares_pinned_and_in_flight_models() {
+        let tok = load_test_tokenizer();
+        let registry = ModelRegistry::new_for_test();
+        let a = sized_stub("a", Arc::clone(&tok), 100, 1_000); // default
+        let b = sized_stub("b", Arc::clone(&tok), 200, 1_000); // oldest non-default -> pinned
+        let c = sized_stub("c", Arc::clone(&tok), 300, 1_000); // middle -> in-flight lease
+        let d = sized_stub("d", Arc::clone(&tok), 400, 1_000); // newest -> evictable!
+
+        b.set_pinned(true);
+        registry.insert_for_test(a);
+        registry.insert_for_test(b);
+        let c_lease = c.acquire_lease();
+        registry.insert_for_test(c);
+        registry.insert_for_test(d);
+
+        // Budget is 3_500 B, incoming model is 500 B -> need to free 1_000 B.
+        // 'b' is pinned, 'c' is in-flight, 'a' is default -> must evict 'd'!
+        let evicted = registry
+            .enforce_memory_eviction_for_test(3_500, 500, "incoming")
+            .expect("should evict idle unpinned 'd'");
+        assert_eq!(evicted, 1);
+        let mut ids = registry.ids().unwrap();
+        ids.sort();
+        assert_eq!(ids, vec!["a", "b", "c"]);
+
+        // Atomic two-phase guarantee: an impossible 503 request (incoming 2_600 B
+        // against 3_500 B budget while 'b' pinned + 'c' in-flight = 2_000 B)
+        // MUST reject WITHOUT evicting idle unpinned 'a'!
+        let err_atomic = registry
+            .enforce_memory_eviction_for_test(3_500, 2_600, "too-big")
+            .expect_err("cannot fit 2_600 B alongside 2_000 B of pinned/in-flight models");
+        assert!(err_atomic.to_string().contains("too-big"));
+        let mut ids_untouched = registry.ids().unwrap();
+        ids_untouched.sort();
+        assert_eq!(
+            ids_untouched,
+            vec!["a", "b", "c"],
+            "a rejected 503 must not evict healthy idle models"
+        );
+
+        // Now pin 'a' too; all 3 loaded models (3_000 B) are pinned or leased!
+        registry.set_pinned("a", true).unwrap();
+        let err = registry
+            .enforce_memory_eviction_for_test(3_500, 1_000, "incoming-large")
+            .expect_err("all remaining models are pinned or leased");
+        let msg = err.to_string();
+        assert!(msg.contains("incoming-large"), "{msg}");
+        assert!(msg.contains("pinned"), "{msg}");
+        assert!(msg.contains("in-flight"), "{msg}");
+
+        // Dropping c's in-flight lease makes 'c' evictable again!
+        drop(c_lease);
+        let evicted_after = registry
+            .enforce_memory_eviction_for_test(3_500, 1_000, "incoming-large")
+            .expect("dropping lease frees 'c' for eviction");
+        assert_eq!(evicted_after, 1);
+        let mut ids_after = registry.ids().unwrap();
+        ids_after.sort();
+        assert_eq!(ids_after, vec!["a", "b"]);
+    }
+
+    #[test]
+    fn pin_and_unpin_admin_override_controls_eviction() {
+        let tok = load_test_tokenizer();
+        let registry = ModelRegistry::new_for_test();
+        registry.insert_for_test(sized_stub("default", Arc::clone(&tok), 100, 500));
+        registry.insert_for_test(sized_stub("older", Arc::clone(&tok), 200, 500));
+        registry.insert_for_test(sized_stub("newer", Arc::clone(&tok), 300, 500));
+
+        // Pin "older", then enforce max_loaded = 2 -> must evict "newer" instead of "older".
+        assert!(registry.set_pinned("older", true).unwrap());
+        registry.enforce_eviction_for_test(Some(2), "default");
+        let mut ids = registry.ids().unwrap();
+        ids.sort();
+        assert_eq!(ids, vec!["default", "older"]);
+
+        // Unpin "older" -> now "older" can be evicted when cap drops to 1.
+        assert!(!registry.set_pinned("older", false).unwrap());
+        registry.enforce_eviction_for_test(Some(1), "default");
+        assert_eq!(registry.ids().unwrap(), vec!["default"]);
+    }
+
+    #[cfg(feature = "native-backend")]
+    #[tokio::test]
+    async fn live_reload_keeps_unchanged_hot_and_drains_removed_or_updated() {
+        let model_dir =
+            PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../tests/fixtures/tiny-llm");
+        let mut config = ServerConfig::default();
+        config.engine_config.decode_backend = onnx_genai_engine::EngineDecodeBackend::Native;
+
+        let initial_specs = vec![
+            ModelSpec {
+                preset: None,
+                package_variant: None,
+                id: "keep-hot".into(),
+                path: model_dir.clone().into(),
+                eager: true,
+                warmup: false,
+                pinned: false,
+            },
+            ModelSpec {
+                preset: None,
+                package_variant: None,
+                id: "remove-me".into(),
+                path: model_dir.clone().into(),
+                eager: true,
+                warmup: false,
+                pinned: false,
+            },
+        ];
+        let registry = ModelRegistry::from_sources(&initial_specs, Vec::new(), config).unwrap();
+        let before_hot = registry.lookup_loaded("keep-hot").unwrap().unwrap();
+        let removed_worker = {
+            let h = registry.lookup_loaded("remove-me").unwrap().unwrap();
+            Arc::clone(h.engine.workers.primary())
+        };
+        assert!(!before_hot.is_pinned());
+        assert!(removed_worker.is_running());
+
+        // Reload: keep-hot stays at same path (pinned flipped to true), remove-me dropped, new-model added.
+        let reloaded_specs = vec![
+            ModelSpec {
+                preset: None,
+                package_variant: None,
+                id: "keep-hot".into(),
+                path: model_dir.clone().into(),
+                eager: true,
+                warmup: false,
+                pinned: true,
+            },
+            ModelSpec {
+                preset: None,
+                package_variant: None,
+                id: "added-eager".into(),
+                path: model_dir.into(),
+                eager: true,
+                warmup: false,
+                pinned: false,
+            },
+        ];
+        let report = registry.reload_specs(reloaded_specs).await.unwrap();
+        assert_eq!(report.unchanged, vec!["keep-hot"]);
+        assert_eq!(report.removed, vec!["remove-me"]);
+        assert_eq!(report.added, vec!["added-eager"]);
+        assert_eq!(report.loaded, vec!["added-eager"]);
+        assert!(
+            report.failed.is_empty(),
+            "unexpected reload failures: {:?}",
+            report.failed
+        );
+
+        // Unchanged model MUST retain exact same Arc handle (zero downtime) and pick up pinned=true!
+        let after_hot = registry.lookup_loaded("keep-hot").unwrap().unwrap();
+        assert!(
+            Arc::ptr_eq(&before_hot, &after_hot),
+            "unchanged model must remain hot across live reload"
+        );
+        assert!(after_hot.is_pinned(), "in-place pinned change must apply");
+        assert!(
+            removed_worker.is_joined(),
+            "removed model worker must be gracefully drained and joined"
+        );
+        assert!(registry.lookup_loaded("remove-me").unwrap().is_none());
+        assert!(registry.lookup_loaded("added-eager").unwrap().is_some());
+    }
+
+    #[cfg(feature = "native-backend")]
+    #[tokio::test]
+    async fn admin_http_pin_unpin_and_reload_endpoints() {
+        let model_dir =
+            PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../tests/fixtures/tiny-llm");
+        let scratch = tempfile::tempdir().unwrap();
+        let cfg_path = scratch.path().join("models.toml");
+        std::fs::write(
+            &cfg_path,
+            format!(
+                "[[models]]\nid = \"m1\"\npath = \"{}\"\neager = true\npinned = false\n",
+                model_dir.display()
+            ),
+        )
+        .unwrap();
+
+        let specs = crate::models_config::ModelsConfig::from_file(&cfg_path)
+            .unwrap()
+            .models;
+        let mut config = ServerConfig {
+            enable_admin_endpoints: true,
+            reload_source: Some(crate::models_config::ModelReloadSource::ConfigFile(
+                cfg_path.clone(),
+            )),
+            ..Default::default()
+        };
+        config.engine_config.decode_backend = onnx_genai_engine::EngineDecodeBackend::Native;
+        let state = crate::AppState::load_from_specs(specs, config).unwrap();
+        let router = crate::app(state.clone());
+
+        // 1. Pin m1 via POST /v1/admin/models/m1/pin
+        let resp = router
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/v1/admin/models/m1/pin")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let body = json_body(resp).await;
+        assert_eq!(body["pinned"], true);
+
+        // 2. GET /v1/admin/models reports pinned=true and resident_bytes > 0
+        let resp = router
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("GET")
+                    .uri("/v1/admin/models")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let list = json_body(resp).await;
+        assert_eq!(list["data"][0]["id"], "m1");
+        assert_eq!(list["data"][0]["pinned"], true);
+        assert!(list["data"][0]["resident_bytes"].as_u64().unwrap() > 0);
+        assert_eq!(list["data"][0]["active_requests"], 0);
+
+        // 3. Unpin m1 via DELETE /v1/admin/models/m1/pin
+        let resp = router
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("DELETE")
+                    .uri("/v1/admin/models/m1/pin")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let body = json_body(resp).await;
+        assert_eq!(body["pinned"], false);
+
+        // 4. Edit models.toml on disk to add m2, then POST /v1/admin/reload
+        std::fs::write(
+            &cfg_path,
+            format!(
+                "[[models]]\nid = \"m1\"\npath = \"{0}\"\neager = true\n\n\
+                 [[models]]\nid = \"m2\"\npath = \"{0}\"\neager = true\npinned = true\n",
+                model_dir.display()
+            ),
+        )
+        .unwrap();
+        let resp = router
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/v1/admin/reload")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let reload_json = json_body(resp).await;
+        assert_eq!(reload_json["unchanged"], serde_json::json!(["m1"]));
+        assert_eq!(reload_json["added"], serde_json::json!(["m2"]));
+        assert_eq!(reload_json["loaded"], serde_json::json!(["m2"]));
+
+        // Drop live router/state handles before tempdir cleanup (Windows lock portability).
+        drop(router);
+        drop(state);
+    }
+}

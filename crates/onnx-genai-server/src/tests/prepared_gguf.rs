@@ -94,6 +94,7 @@ async fn bare_gguf_lazy_model_load_tokenize_complete_and_stream_use_real_native_
             package_variant: None,
             eager: false,
             warmup: false,
+            pinned: false,
         }],
         config(),
     )
@@ -208,6 +209,7 @@ async fn bare_gguf_http_real_host_refusal_leaves_no_model_and_corrected_authorit
         package_variant: None,
         eager: false,
         warmup: false,
+        pinned: false,
     };
     let mut policy = config();
     policy.engine_config.limits.host_ram_limit = ResourceLimit::Bytes(1);
@@ -273,6 +275,7 @@ async fn bare_gguf_typed_context_rejects_oversized_preset_and_keeps_healthy_owne
         package_variant: None,
         eager: false,
         warmup: false,
+        pinned: false,
     };
     let state = AppState::load_from_specs(
         vec![make_spec("oversized", 129), make_spec("healthy", 64)],

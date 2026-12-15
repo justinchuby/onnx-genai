@@ -389,6 +389,7 @@ fn prepare_declaration(
             eager: false,
             warmup: false,
             preset: None,
+            pinned: false,
         });
         spec.id = id.into();
         spec.path = path;
@@ -770,6 +771,7 @@ mod tests {
             eager: false,
             warmup: true,
             preset: None,
+            pinned: false,
         }));
         let file = ModelPresets::parse(
             std::path::Path::new("sources.ini"),

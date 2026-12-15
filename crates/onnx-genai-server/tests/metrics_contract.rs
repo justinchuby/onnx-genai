@@ -680,6 +680,7 @@ async fn unload_reload_preserves_server_lifetime_totals_across_two_real_models()
             package_variant: None,
             eager: true,
             warmup: false,
+            pinned: false,
         })
         .collect();
     let router = app(AppState::load_from_specs(specs, c).unwrap());

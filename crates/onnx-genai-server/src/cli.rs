@@ -403,6 +403,17 @@ pub struct ServeArgs {
     #[arg(long, env = "ONNX_GENAI_MAX_LOADED_MODELS")]
     pub max_loaded_models: Option<usize>,
 
+    /// Maximum combined memory budget across loaded models (e.g. `32GiB`, `48G`).
+    /// Idle unpinned models are evicted in LRU order before loading a new model.
+    /// Omit for unlimited. Falls back to ONNX_GENAI_MAX_LOADED_MEMORY.
+    #[arg(
+        long,
+        value_name = "BYTES",
+        env = "ONNX_GENAI_MAX_LOADED_MEMORY",
+        value_parser = crate::runtime_args::parse_limit
+    )]
+    pub max_loaded_memory: Option<onnx_genai_engine::ResourceLimit>,
+
     /// Storage dtype for the host-side paged KV cache mirror.
     /// Accepted values: f32, int8, fp8_e4m3fn, fp8_e5m2.
     /// Falls back to ONNX_GENAI_KV_CACHE_DTYPE. Defaults to f32 (no quantisation).
@@ -486,6 +497,24 @@ fn server_config_from_args(args: &ServeArgs) -> anyhow::Result<ServerConfig> {
         engine_config.native_decode_batch = Some(max_batch);
     }
 
+    let max_loaded_memory_bytes = match args.max_loaded_memory {
+        Some(onnx_genai_engine::ResourceLimit::Bytes(bytes)) => Some(bytes),
+        Some(_) => {
+            anyhow::bail!("--max-loaded-memory must be an explicit byte size such as 32GiB or 48G")
+        }
+        None => None,
+    };
+    let reload_source = if let Some(config_path) = &args.source.models_config {
+        Some(crate::models_config::ModelReloadSource::ConfigFile(
+            config_path.clone(),
+        ))
+    } else {
+        args.source
+            .models_dir
+            .clone()
+            .map(crate::models_config::ModelReloadSource::ModelsDir)
+    };
+
     Ok(ServerConfig {
         #[cfg(test)]
         model_load_observer: None,
@@ -561,6 +590,8 @@ fn server_config_from_args(args: &ServeArgs) -> anyhow::Result<ServerConfig> {
         slot_save_max_total_bytes: args.slot_save_max_total_bytes,
         slot_save_max_files: args.slot_save_max_files,
         max_loaded_models: args.max_loaded_models,
+        max_loaded_memory_bytes,
+        reload_source,
         eviction_policy: Default::default(),
         engine_config,
     })
@@ -607,6 +638,7 @@ pub(crate) async fn prepare_serve(
             path: model_path.into(),
             eager: true,
             warmup: false,
+            pinned: false,
         }]
     } else {
         if args.model_id.is_some() && args.source.hf_repo.is_none() {
@@ -1389,6 +1421,7 @@ mod tests {
                         eager: false,
                         warmup: false,
                         preset: None,
+                        pinned: false,
                     },
                     None,
                     false,
@@ -2766,5 +2799,27 @@ mod tests {
             let error = TestCli::try_parse_from(["test", "model-dir", flag, "0"]).unwrap_err();
             assert!(error.to_string().contains(flag));
         }
+    }
+
+    #[test]
+    fn serve_max_loaded_memory_and_reload_source_reach_server_config() {
+        let cli = TestCli::parse_from([
+            "test",
+            "--models-config",
+            "/tmp/models.toml",
+            "--max-loaded-memory",
+            "32GiB",
+        ]);
+        let config = server_config_from_args(&cli.serve).unwrap();
+        assert_eq!(
+            config.max_loaded_memory_bytes,
+            Some(32 * 1024 * 1024 * 1024)
+        );
+        assert_eq!(
+            config.reload_source,
+            Some(crate::models_config::ModelReloadSource::ConfigFile(
+                std::path::PathBuf::from("/tmp/models.toml")
+            ))
+        );
     }
 }

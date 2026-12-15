@@ -315,7 +315,12 @@ pub fn app(state: AppState) -> Router {
                 "/v1/admin/models/{id}/warm",
                 post(routes::admin_warmup_model),
             )
+            .route(
+                "/v1/admin/models/{id}/pin",
+                post(routes::admin_pin_model).delete(routes::admin_unpin_model),
+            )
             .route("/v1/admin/models/{id}", delete(routes::admin_unload_model))
+            .route("/v1/admin/reload", post(routes::admin_reload_models))
             .route(
                 "/v1/admin/resources/vram-limit",
                 post(routes::admin_set_vram_limit),

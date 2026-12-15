@@ -923,9 +923,11 @@ async fn run(prepared: PreparedNative, index: usize) -> Result<NativeOutput, Api
         return Ok(NativeOutput::Buffered(response_fields.project(value)));
     }
     let mut source = generation.events;
+    let model_lease = handle.acquire_lease();
     let (tx, rx) = mpsc::channel::<Result<Event, Infallible>>(16);
     let (completed, outcome) = oneshot::channel();
     tokio::spawn(async move {
+        let _model_lease = model_lease;
         let mut stop_buffer =
             StopBoundaryBuffer::new(stops.clone()).with_minimum_indent(minimum_indent);
         let mut published = String::new();

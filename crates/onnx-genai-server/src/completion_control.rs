@@ -296,6 +296,7 @@ mod tests {
             path: fixture.clone().into(),
             eager: id != "idle-model",
             warmup: false,
+            pinned: false,
         });
         let state =
             crate::AppState::load_from_specs(specs.to_vec(), crate::ServerConfig::default())?;

@@ -63,6 +63,102 @@ pub struct ModelSpec {
     /// runtime allocations before the first user request. Defaults to `false`.
     #[serde(default)]
     pub warmup: bool,
+    /// If `true`, exempt this model from LRU count and memory-budget eviction.
+    /// Defaults to `false`.
+    #[serde(default)]
+    pub pinned: bool,
+}
+
+/// Live-reload source for multi-model server configurations.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ModelReloadSource {
+    ConfigFile(PathBuf),
+    ModelsDir(PathBuf),
+}
+
+impl ModelReloadSource {
+    pub fn load_specs(&self) -> anyhow::Result<Vec<ModelSpec>> {
+        match self {
+            Self::ConfigFile(path) => Ok(ModelsConfig::from_file(path)?.models),
+            Self::ModelsDir(dir) => from_models_dir(dir),
+        }
+    }
+}
+
+/// Estimate the resident memory footprint of a model source on disk so the
+/// multi-model memory budget can evict idle models *before* loading an
+/// incoming model. For sharded GGUF files (`*-00001-of-0000N.gguf`), sums all
+/// matching shards in the same directory; for directories, sums regular files
+/// up to depth 2 without following symlinks.
+pub(crate) fn estimate_model_path_bytes(path: &Path) -> u64 {
+    let Ok(meta) = std::fs::symlink_metadata(path) else {
+        return 0;
+    };
+    if meta.file_type().is_file() {
+        if let Some(total) = sum_gguf_shards(path) {
+            return total;
+        }
+        return meta.len();
+    }
+    if meta.file_type().is_dir() {
+        return sum_dir_files(path, 2);
+    }
+    0
+}
+
+fn sum_gguf_shards(path: &Path) -> Option<u64> {
+    let name = path.file_name()?.to_str()?;
+    let stem = name.strip_suffix(".gguf")?;
+    let (prefix_and_idx, total_str) = stem.rsplit_once("-of-")?;
+    if total_str.len() != 5 || !total_str.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    let (prefix, idx_str) = prefix_and_idx.rsplit_once('-')?;
+    if idx_str.len() != 5 || !idx_str.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    let parent = path.parent()?;
+    let suffix = format!("-of-{total_str}.gguf");
+    let mut sum = 0_u64;
+    let Ok(entries) = std::fs::read_dir(parent) else {
+        return None;
+    };
+    for entry in entries.flatten() {
+        let Ok(fname) = entry.file_name().into_string() else {
+            continue;
+        };
+        if fname.starts_with(prefix)
+            && fname.ends_with(&suffix)
+            && let Ok(m) = entry.metadata()
+            && m.is_file()
+        {
+            sum = sum.saturating_add(m.len());
+        }
+    }
+    (sum > 0).then_some(sum)
+}
+
+fn sum_dir_files(dir: &Path, depth: usize) -> u64 {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return 0;
+    };
+    let mut total = 0_u64;
+    for entry in entries.flatten() {
+        let Ok(ft) = entry.file_type() else {
+            continue;
+        };
+        if ft.is_symlink() {
+            continue;
+        }
+        if ft.is_file() {
+            if let Ok(m) = entry.metadata() {
+                total = total.saturating_add(m.len());
+            }
+        } else if ft.is_dir() && depth > 1 {
+            total = total.saturating_add(sum_dir_files(&entry.path(), depth - 1));
+        }
+    }
+    total
 }
 
 /// Resolve each immutable input backing once per startup/cache authority.
@@ -185,6 +281,7 @@ pub fn from_models_dir(dir: &Path) -> anyhow::Result<Vec<ModelSpec>> {
             path: entry.path.into(),
             eager: true,
             warmup: false,
+            pinned: false,
         })
         .collect())
 }

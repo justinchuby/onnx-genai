@@ -367,6 +367,7 @@ impl PublishedPackage {
             },
             eager: false,
             warmup: false,
+            pinned: false,
         }
     }
 }

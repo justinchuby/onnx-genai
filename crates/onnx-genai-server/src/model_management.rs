@@ -1697,6 +1697,7 @@ mod tests {
             path: root.path().join("future").into(),
             eager: false,
             warmup: false,
+            pinned: false,
         };
         let error = crate::AppState::load_from_specs(vec![spec], config.clone())
             .err()
@@ -1715,6 +1716,7 @@ mod tests {
                 path: external.path().into(),
                 eager: false,
                 warmup: false,
+                pinned: false,
             }],
             config,
         )

@@ -559,6 +559,14 @@ pub struct ServerConfig {
     /// means unlimited. When set, loading an additional model beyond the cap evicts
     /// the least-recently-used loaded model (never dropping below one model).
     pub max_loaded_models: Option<usize>,
+    /// Maximum combined resident memory budget (in bytes) across loaded models.
+    /// `None` (the default) means unlimited. When set, idle unpinned models are
+    /// evicted in LRU order before and after loading a new model; if all loaded
+    /// models are pinned or serving in-flight requests, admission returns 503.
+    pub max_loaded_memory_bytes: Option<u64>,
+    /// Optional multi-model configuration source (`--models-config` or
+    /// `--models-dir`) used by `POST /v1/admin/reload`.
+    pub reload_source: Option<crate::models_config::ModelReloadSource>,
     /// Policy used to pick an eviction victim when `max_loaded_models` is exceeded.
     pub eviction_policy: EvictionPolicy,
     /// Engine configuration, including KV cache storage dtype.
@@ -647,6 +655,8 @@ impl Default for ServerConfig {
             slot_save_max_files: std::num::NonZeroUsize::new(128)
                 .expect("positive slot file count"),
             max_loaded_models: None,
+            max_loaded_memory_bytes: None,
+            reload_source: None,
             eviction_policy: EvictionPolicy::Lru,
             engine_config: EngineConfig::default(),
         }
@@ -716,6 +726,9 @@ impl ServerConfig {
         if self.max_loaded_models == Some(0) {
             anyhow::bail!("max_loaded_models must be greater than zero when set");
         }
+        if self.max_loaded_memory_bytes == Some(0) {
+            anyhow::bail!("max_loaded_memory_bytes must be greater than zero when set");
+        }
         Ok(self)
     }
 }
@@ -740,6 +753,7 @@ impl AppState {
             path: model_dir.to_path_buf().into(),
             eager: true,
             warmup: false,
+            pinned: false,
         };
         Self::load_from_specs(vec![spec], config)
     }
@@ -1065,6 +1079,18 @@ pub(crate) fn build_handle_with_authorities(
 }
 
 pub(crate) fn build_handle_with_authorities_and_control(
+    spec: &ModelSpec,
+    config: &ServerConfig,
+    authorities: Arc<ServerMemoryAuthorities>,
+    control: onnx_genai_engine::ModelLoadControl,
+) -> anyhow::Result<ModelHandle> {
+    let handle =
+        build_handle_with_authorities_and_control_inner(spec, config, authorities, control)?;
+    handle.set_pinned(spec.pinned);
+    Ok(handle)
+}
+
+fn build_handle_with_authorities_and_control_inner(
     spec: &ModelSpec,
     config: &ServerConfig,
     authorities: Arc<ServerMemoryAuthorities>,
@@ -1917,6 +1943,7 @@ fn per_model_context_is_resolved_before_any_local_or_hub_loader_and_global_min_w
         package_variant: None,
         eager: false,
         warmup: false,
+        pinned: false,
         preset: Some(crate::ModelPresetRuntime {
             context: Some(16),
             ..Default::default()
@@ -1954,6 +1981,7 @@ fn authored_capacity_advertisement_intersects_global_and_preset_before_handle_pu
         package_variant: None,
         eager: false,
         warmup: false,
+        pinned: false,
         preset: Some(crate::ModelPresetRuntime {
             context: Some(32),
             ..Default::default()
@@ -1989,6 +2017,7 @@ fn explicit_gguf_source_configs_reach_every_cold_loader_without_discovery() {
         package_variant: None,
         eager: false,
         warmup: false,
+        pinned: false,
         preset: Some(crate::ModelPresetRuntime {
             hf_config: Some("original model/config.json".into()),
             ..Default::default()

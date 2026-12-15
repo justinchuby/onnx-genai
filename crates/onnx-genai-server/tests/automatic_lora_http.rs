@@ -1282,6 +1282,7 @@ async fn native_automatic_lora_rejects_ambiguous_peft_lazy_load_before_publicati
                 path: control.path().into(),
                 eager: true,
                 warmup: false,
+                pinned: false,
             },
             onnx_genai_server::ModelSpec {
                 preset: None,
@@ -1290,6 +1291,7 @@ async fn native_automatic_lora_rejects_ambiguous_peft_lazy_load_before_publicati
                 path: invalid.path().into(),
                 eager: false,
                 warmup: false,
+                pinned: false,
             },
         ],
         ServerConfig {
