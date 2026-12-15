@@ -13,8 +13,11 @@ use onnx_runtime_ep_api::{EpError, Kernel, KernelFactory, Result, TensorMut, Ten
 use onnx_runtime_ir::pad::{self, Mode as PadMode};
 use onnx_runtime_ir::{Attribute, DataType, Node, compute_contiguous_strides};
 
-use super::{elem_size, to_dense_bytes, to_dense_i64, write_dense_bytes};
-use crate::strided::{next_index, numel};
+use super::{
+    checked_dense_byte_len, elem_size, to_dense_bytes, to_dense_i64, view_may_overlap_output,
+    write_dense_bytes,
+};
+use crate::strided::next_index;
 
 /// `Pad` kernel carrying the resolved `mode` and the legacy compile-time
 /// `pads` / `value` attributes (used only when the corresponding inputs are
@@ -90,6 +93,151 @@ fn scalar_bytes(dtype: DataType, val: f64) -> Vec<u8> {
         DataType::Uint8 => vec![val as u8],
         DataType::Bool => vec![u8::from(val != 0.0)],
         other => vec![0u8; other.byte_size().max(1)],
+    }
+}
+
+/// Fill `count` consecutive elements at `dst` with repeated copies of `fill`
+/// using doubling `copy_nonoverlapping`.
+///
+/// # Safety
+/// `dst` must be writable for `count * fill.len()` bytes (need not be initialized)
+/// and disjoint from `fill`.
+unsafe fn fill_slab(dst: *mut u8, count: usize, fill: &[u8]) {
+    if count == 0 || fill.is_empty() {
+        return;
+    }
+    let esize = fill.len();
+    let total_bytes = count * esize;
+    // SAFETY: `dst` covers at least `esize` writable bytes disjoint from `fill`.
+    unsafe { std::ptr::copy_nonoverlapping(fill.as_ptr(), dst, esize) };
+    let mut filled = esize;
+    while filled < total_bytes {
+        let chunk = filled.min(total_bytes - filled);
+        // SAFETY: `[dst, dst + chunk)` is initialized and disjoint from
+        // `[dst + filled, dst + filled + chunk)` because `chunk <= filled`.
+        unsafe { std::ptr::copy_nonoverlapping(dst, dst.add(filled), chunk) };
+        filled += chunk;
+    }
+}
+
+/// Iteratively write a `PadMode::Constant` output straight into a contiguous
+/// disjoint destination using bulk interior row copies and doubling fill slabs.
+///
+/// # Safety
+/// - `src` must cover the validated dense `in_shape` (ignored when `n_out` is
+///   pure fill, i.e. any axis has `lo[d] == hi[d]`).
+/// - `dst` must be writable for `n_out * esize` bytes (need not be initialized)
+///   and disjoint from `src` and `fill`.
+#[allow(clippy::too_many_arguments)]
+unsafe fn pad_constant_dense_into_raw(
+    src: *const u8,
+    dst: *mut u8,
+    in_shape: &[usize],
+    out_shape: &[usize],
+    begin: &[i64],
+    fill: &[u8],
+    n_out: usize,
+) {
+    let rank = out_shape.len();
+    let esize = fill.len();
+    if rank == 0 {
+        // Scalar: 1 element copied directly.
+        unsafe { std::ptr::copy_nonoverlapping(src, dst, esize) };
+        return;
+    }
+
+    let mut lo = Vec::with_capacity(rank);
+    let mut hi = Vec::with_capacity(rank);
+    let mut src_start = Vec::with_capacity(rank);
+    let mut all_fill = false;
+    for d in 0..rank {
+        let out_dim = out_shape[d] as i128;
+        let in_dim = in_shape[d] as i128;
+        let b = i128::from(begin[d]);
+        let l = b.clamp(0, out_dim) as usize;
+        let h = (b + in_dim).clamp(0, out_dim).max(l as i128) as usize;
+        if l == h {
+            all_fill = true;
+        }
+        lo.push(l);
+        hi.push(h);
+        src_start.push(if h > l { (l as i128 - b) as usize } else { 0 });
+    }
+    if all_fill {
+        unsafe { fill_slab(dst, n_out, fill) };
+        return;
+    }
+
+    let mut in_stride_bytes = vec![esize; rank];
+    let mut out_stride_elems = vec![1usize; rank];
+    let mut out_stride_bytes = vec![esize; rank];
+    for d in (0..rank - 1).rev() {
+        in_stride_bytes[d] = in_stride_bytes[d + 1] * in_shape[d + 1];
+        out_stride_elems[d] = out_stride_elems[d + 1] * out_shape[d + 1];
+        out_stride_bytes[d] = out_stride_elems[d] * esize;
+    }
+
+    let mut coords = vec![0usize; rank];
+    let mut src_ptrs = vec![src; rank];
+    let mut dst_ptrs = vec![dst; rank];
+    let mut depth = 0usize;
+
+    loop {
+        let cur_src = src_ptrs[depth];
+        let cur_dst = dst_ptrs[depth];
+        let l = lo[depth];
+        let h = hi[depth];
+        let out_dim = out_shape[depth];
+
+        if depth + 1 == rank {
+            unsafe {
+                if l > 0 {
+                    fill_slab(cur_dst, l, fill);
+                }
+                std::ptr::copy_nonoverlapping(
+                    cur_src.add(src_start[depth] * esize),
+                    cur_dst.add(l * esize),
+                    (h - l) * esize,
+                );
+                if h < out_dim {
+                    fill_slab(cur_dst.add(h * esize), out_dim - h, fill);
+                }
+            }
+            loop {
+                if depth == 0 {
+                    return;
+                }
+                depth -= 1;
+                coords[depth] += 1;
+                if coords[depth] < hi[depth] {
+                    let delta = coords[depth] - lo[depth];
+                    src_ptrs[depth + 1] = unsafe {
+                        src_ptrs[depth].add((src_start[depth] + delta) * in_stride_bytes[depth])
+                    };
+                    dst_ptrs[depth + 1] =
+                        unsafe { dst_ptrs[depth].add(coords[depth] * out_stride_bytes[depth]) };
+                    depth += 1;
+                    break;
+                }
+                if hi[depth] < out_shape[depth] {
+                    unsafe {
+                        fill_slab(
+                            dst_ptrs[depth].add(hi[depth] * out_stride_bytes[depth]),
+                            (out_shape[depth] - hi[depth]) * out_stride_elems[depth],
+                            fill,
+                        );
+                    }
+                }
+            }
+        } else {
+            if l > 0 {
+                unsafe { fill_slab(cur_dst, l * out_stride_elems[depth], fill) };
+            }
+            coords[depth] = l;
+            src_ptrs[depth + 1] = unsafe { cur_src.add(src_start[depth] * in_stride_bytes[depth]) };
+            dst_ptrs[depth + 1] = unsafe { cur_dst.add(l * out_stride_bytes[depth]) };
+            depth += 1;
+        }
     }
 }
 
@@ -170,10 +318,29 @@ impl Kernel for PadKernel {
             return self.execute_packed(inputs, &mut outputs[0], &begin, &end);
         }
         let esize = elem_size(dtype)?;
-        let src = to_dense_bytes(&inputs[0])?;
+        inputs[0].validate()?;
+        outputs[0].validate()?;
+        if !inputs[0].device.is_host_accessible() {
+            return Err(EpError::InvalidTensorView {
+                reason: format!(
+                    "Pad: input tensor is on non-host device {:?}; transfer it to CPU first",
+                    inputs[0].device
+                ),
+            });
+        }
+        if !outputs[0].device.is_host_accessible() {
+            return Err(EpError::InvalidTensorView {
+                reason: format!(
+                    "Pad: output tensor is on non-host device {:?}; allocate the output on CPU",
+                    outputs[0].device
+                ),
+            });
+        }
         let mut out_shape = Vec::with_capacity(rank);
         for d in 0..rank {
-            let dim = in_shape[d] as i64 + begin[d] + end[d];
+            let dim = i128::from(in_shape[d] as u64)
+                + i128::from(begin[d])
+                + i128::from(end[d]);
             if dim < 0 {
                 return Err(EpError::KernelFailed(format!(
                     "Pad: WHAT: axis {d} pads {begin:?}/{end:?} crop past extent {}. \
@@ -182,7 +349,14 @@ impl Kernel for PadKernel {
                     in_shape[d]
                 )));
             }
-            if self.mode != PadMode::Constant && dim > 0 && in_shape[d] == 0 {
+            let dim_usize = usize::try_from(dim).map_err(|_| {
+                EpError::KernelFailed(format!(
+                    "Pad: WHAT: axis {d} padded extent {dim} exceeds usize::MAX. \
+                     WHY: the padded tensor cannot be addressed on this platform. \
+                     HOW: reduce the pad amounts or input shape."
+                ))
+            })?;
+            if self.mode != PadMode::Constant && dim_usize > 0 && in_shape[d] == 0 {
                 return Err(EpError::KernelFailed(format!(
                     "Pad: WHAT: {:?} mode needs a non-empty axis {d} to sample from. \
                      WHY: reflect/edge/wrap read existing elements. \
@@ -190,67 +364,162 @@ impl Kernel for PadKernel {
                     self.mode
                 )));
             }
-            out_shape.push(dim as usize);
+            out_shape.push(dim_usize);
+        }
+        if outputs[0].dtype != dtype {
+            return Err(EpError::KernelFailed(format!(
+                "Pad: output dtype {:?} must match input dtype {dtype:?}",
+                outputs[0].dtype
+            )));
+        }
+        if outputs[0].shape != out_shape {
+            return Err(EpError::KernelFailed(format!(
+                "Pad: output shape {:?} does not match expected padded shape {out_shape:?}",
+                outputs[0].shape
+            )));
         }
 
         // Constant fill: constant_value input, else legacy `value` attribute,
         // else zero.
         let fill: Vec<u8> = if inputs.len() >= 3 && !inputs[2].is_absent() {
-            let cv = to_dense_bytes(&inputs[2])?;
-            if cv.len() < esize {
-                return Err(EpError::KernelFailed(
-                    "Pad: WHAT: constant_value holds fewer bytes than one element. \
-                     WHY: it must be a scalar of the data dtype. \
-                     HOW: provide a one-element constant_value."
-                        .into(),
-                ));
+            if inputs[2].dtype != dtype {
+                return Err(EpError::KernelFailed(format!(
+                    "Pad: WHAT: constant_value has dtype {:?}, expected data dtype {dtype:?}. \
+                     WHY: Pad fills with raw elements of the data tensor's dtype. \
+                     HOW: cast constant_value to {dtype:?}.",
+                    inputs[2].dtype
+                )));
             }
-            cv[..esize].to_vec()
+            let cv = to_dense_bytes(&inputs[2])?;
+            if cv.len() != esize {
+                return Err(EpError::KernelFailed(format!(
+                    "Pad: WHAT: constant_value holds {} bytes, expected exactly one {dtype:?} element ({esize} bytes). \
+                     WHY: constant_value must be a single scalar element of the data dtype. \
+                     HOW: provide a scalar constant_value.",
+                    cv.len()
+                )));
+            }
+            cv
         } else if let Some(v) = self.value_attr {
             scalar_bytes(inputs[0].dtype, v as f64)
         } else {
             vec![pad::default_fill_byte(dtype); esize]
         };
 
-        let in_strides = compute_contiguous_strides(&in_shape)?;
-        let n_out = numel(&out_shape);
-        let mut out = vec![0u8; n_out * esize];
+        let (n_out, out_bytes) = checked_dense_byte_len(&out_shape, esize)?;
         if n_out == 0 {
+            return Ok(());
+        }
+
+        // Constant mode: unified iterative bulk row/slab implementation for both
+        // contiguous outputs (zero-copy direct write) and strided outputs (staged
+        // dense buffer -> `write_dense_bytes`), avoiding duplicate coordinate math.
+        if self.mode == PadMode::Constant {
+            let direct_output = outputs[0].is_contiguous();
+            let all_fill = (0..rank).any(|d| {
+                let out_dim = out_shape[d] as i128;
+                let in_dim = in_shape[d] as i128;
+                let b = i128::from(begin[d]);
+                let l = b.clamp(0, out_dim);
+                let h = (b + in_dim).clamp(0, out_dim).max(l);
+                l == h
+            });
+            let owned_src = if all_fill
+                || (inputs[0].is_contiguous()
+                    && (!direct_output || !view_may_overlap_output(&inputs[0], &outputs[0])))
+            {
+                None
+            } else {
+                Some(to_dense_bytes(&inputs[0])?)
+            };
+            let src_ptr = match &owned_src {
+                Some(buf) => buf.as_ptr(),
+                None => inputs[0].data_ptr::<u8>(),
+            };
+            if direct_output {
+                // SAFETY: `inputs[0]` and `outputs[0]` are validated host-accessible
+                // views proven disjoint (or `owned_src` is a fresh snapshot / `all_fill`
+                // never reads `src_ptr`); `outputs[0]` is contiguous and covers `out_bytes`.
+                unsafe {
+                    pad_constant_dense_into_raw(
+                        src_ptr,
+                        outputs[0].data_ptr_mut::<u8>(),
+                        &in_shape,
+                        &out_shape,
+                        &begin,
+                        &fill,
+                        n_out,
+                    );
+                }
+                return Ok(());
+            }
+            if out_bytes > isize::MAX as usize {
+                return Err(EpError::KernelFailed(format!(
+                    "Pad: output shape {out_shape:?} ({out_bytes} bytes) exceeds allocation limit; reduce pads or shape"
+                )));
+            }
+            let mut out = Vec::new();
+            out.try_reserve_exact(out_bytes).map_err(|_| {
+                EpError::KernelFailed(format!(
+                    "Pad: failed to allocate {out_bytes} bytes for output shape {out_shape:?}"
+                ))
+            })?;
+            out.resize(out_bytes, 0u8);
+            // SAFETY: `out` is a fresh uniquely-owned buffer of `out_bytes` disjoint from `src_ptr`.
+            unsafe {
+                pad_constant_dense_into_raw(
+                    src_ptr,
+                    out.as_mut_ptr(),
+                    &in_shape,
+                    &out_shape,
+                    &begin,
+                    &fill,
+                    n_out,
+                );
+            }
             return write_dense_bytes(&mut outputs[0], &out);
         }
+
+        let axes: Vec<_> = in_shape
+            .iter()
+            .enumerate()
+            .map(|(d, &dim)| {
+                pad::packed_axis(self.mode, d, dim, begin[d], end[d]).map_err(EpError::KernelFailed)
+            })
+            .collect::<Result<_>>()?;
+        let src = to_dense_bytes(&inputs[0])?;
+        let in_strides = compute_contiguous_strides(&in_shape)?;
+        if out_bytes > isize::MAX as usize {
+            return Err(EpError::KernelFailed(format!(
+                "Pad: output shape {out_shape:?} ({out_bytes} bytes) exceeds allocation limit; reduce pads or shape"
+            )));
+        }
+        let mut out = Vec::new();
+        out.try_reserve_exact(out_bytes).map_err(|_| {
+            EpError::KernelFailed(format!(
+                "Pad: failed to allocate {out_bytes} bytes for output shape {out_shape:?}"
+            ))
+        })?;
+        out.resize(out_bytes, 0u8);
 
         let mut idx = vec![0usize; rank];
         let mut w = 0usize;
         loop {
             let mut in_off = 0i64;
-            let mut in_range = true;
-            for d in 0..rank {
-                let i = idx[d] as i64 - begin[d];
-                let n = in_shape[d] as i64;
+            for (d, axis) in axes.iter().enumerate() {
+                let coord = idx[d] as i64 - axis.pad_begin;
+                let n = axis.cropped as i64;
                 let mapped = match self.mode {
-                    PadMode::Constant => {
-                        if i < 0 || i >= n {
-                            in_range = false;
-                            0
-                        } else {
-                            i
-                        }
-                    }
-                    PadMode::Reflect => reflect_index(i, n),
-                    PadMode::Edge => i.clamp(0, n - 1),
-                    PadMode::Wrap => ((i % n) + n) % n,
+                    PadMode::Constant => unreachable!("handled above"),
+                    PadMode::Reflect if (0..n).contains(&coord) => coord,
+                    PadMode::Reflect => reflect_index(coord, n),
+                    PadMode::Edge => coord.clamp(0, n - 1),
+                    PadMode::Wrap => coord.rem_euclid(n),
                 };
-                if !in_range {
-                    break;
-                }
-                in_off += in_strides[d] * mapped;
+                in_off += in_strides[d] * (axis.crop_start as i64 + mapped);
             }
-            if in_range {
-                let s = in_off as usize * esize;
-                out[w..w + esize].copy_from_slice(&src[s..s + esize]);
-            } else {
-                out[w..w + esize].copy_from_slice(&fill);
-            }
+            let s = in_off as usize * esize;
+            out[w..w + esize].copy_from_slice(&src[s..s + esize]);
             w += esize;
             if !next_index(&out_shape, &mut idx) {
                 break;
@@ -291,6 +560,14 @@ impl PadKernel {
         }
         data.validate()?;
         output.validate()?;
+        if !data.device.is_host_accessible() || !output.device.is_host_accessible() {
+            return Err(EpError::InvalidTensorView {
+                reason: format!(
+                    "Pad: packed {dtype:?} requires Host-accessible input ({:?}) and output ({:?}) buffers",
+                    data.device, output.device
+                ),
+            });
+        }
         if !output.is_contiguous() {
             return Err(EpError::KernelFailed(
                 "Pad: packed output must be contiguous; allocate a dense output".into(),
@@ -312,13 +589,27 @@ impl PadKernel {
                 )));
             }
             value.validate()?;
+            if !value.device.is_host_accessible() {
+                return Err(EpError::InvalidTensorView {
+                    reason: format!(
+                        "Pad: packed constant_value must be Host-accessible, got {:?}",
+                        value.device
+                    ),
+                });
+            }
             packed_lane(value, 0, lanes, bits, mask)?
         } else {
             0
         };
         let has_source = axes.iter().all(|axis| axis.cropped != 0);
         let mut idx = vec![0; shape.len()];
-        let mut dense = vec![0; bytes];
+        let mut dense = Vec::new();
+        dense.try_reserve_exact(bytes).map_err(|_| {
+            EpError::KernelFailed(format!(
+                "Pad: failed to allocate {bytes} bytes for packed output shape {shape:?}"
+            ))
+        })?;
+        dense.resize(bytes, 0u8);
         for i in 0..elements {
             let mut offset = 0i128;
             let mut present = has_source;
@@ -728,5 +1019,167 @@ mod tests {
             out.to_u16_bits(),
             vec![0, x.to_u16_bits()[0], x.to_u16_bits()[1], 0]
         );
+    }
+
+    #[test]
+    fn pad_constant_fast_path_covers_3d_crop_empty_input_alias_uninit_and_non_host() {
+        use onnx_runtime_ep_api::{DevicePtr, DevicePtrMut};
+        use onnx_runtime_ir::DeviceId;
+        use std::mem::MaybeUninit;
+
+        // 3-D mixed pad + negative crop + custom fill value.
+        let x = Owned::i32(&[2, 2, 3], &(1..=12).collect::<Vec<_>>());
+        // axis 0: +1 before, 0 after -> 3; axis 1: -1 before (crop row 0), +1 after -> 2;
+        // axis 2: +1 before, -1 after (crop col 2) -> 3.
+        let pads = Owned::i64(&[6], &[1, -1, 1, 0, 1, -1]);
+        let cv = Owned::i32(&[], &[-7]);
+        let mut out = Owned::zeros(DataType::Int32, &[3, 2, 3]);
+        constant_kernel(None)
+            .execute(&[x.view(), pads.view(), cv.view()], &mut [out.view_mut()])
+            .unwrap();
+        assert_eq!(
+            out.to_i32(),
+            vec![
+                // plane 0: all fill
+                -7, -7, -7, -7, -7, -7,
+                // plane 1 (in plane 0): row 0 is in row 1 [4, 5], row 1 is fill
+                -7, 4, 5, -7, -7, -7,
+                // plane 2 (in plane 1): row 0 is in row 1 [10, 11], row 1 is fill
+                -7, 10, 11, -7, -7, -7,
+            ]
+        );
+
+        // Padding an empty axis with constant fill produces pure fill cleanly.
+        let empty_x = Owned::zeros_f32(&[0, 2]);
+        let empty_pads = Owned::i64(&[4], &[1, 0, 1, 0]);
+        let fill_f32 = Owned::f32(&[], &[5.5]);
+        let mut filled = Owned::zeros_f32(&[2, 2]);
+        constant_kernel(None)
+            .execute(
+                &[empty_x.view(), empty_pads.view(), fill_f32.view()],
+                &mut [filled.view_mut()],
+            )
+            .unwrap();
+        assert_eq!(filled.to_f32(), vec![5.5; 4]);
+
+        // Overlapping input/output (single root pointer for Stacked Borrows soundness).
+        let mut buf = [1.0f32, 2.0, 3.0, 4.0, 0.0, 0.0, 0.0, 0.0];
+        let base = buf.as_mut_ptr();
+        let alias_in = TensorView::new(
+            DevicePtr(base.cast()),
+            DataType::Float32,
+            &[2, 2],
+            &[2, 1],
+            DeviceId::cpu(),
+        );
+        let alias_out = TensorMut::new(
+            DevicePtrMut(base.cast()),
+            DataType::Float32,
+            &[2, 4],
+            &[4, 1],
+            DeviceId::cpu(),
+        );
+        let alias_pads = Owned::i64(&[4], &[0, 1, 0, 1]);
+        let alias_cv = Owned::f32(&[], &[9.0]);
+        constant_kernel(None)
+            .execute(&[alias_in, alias_pads.view(), alias_cv.view()], &mut [alias_out])
+            .unwrap();
+        assert_eq!(buf, [9.0, 1.0, 2.0, 9.0, 9.0, 3.0, 4.0, 9.0]);
+
+        // Uninitialized output buffer.
+        let mut raw = [MaybeUninit::<u8>::uninit(); 4 * 4];
+        let uninit_out = TensorMut::new(
+            DevicePtrMut(raw.as_mut_ptr().cast()),
+            DataType::Float32,
+            &[4],
+            &[1],
+            DeviceId::cpu(),
+        );
+        let s = Owned::f32(&[2], &[10.0, 20.0]);
+        let sp = Owned::i64(&[2], &[1, 1]);
+        constant_kernel(None)
+            .execute(&[s.view(), sp.view(), alias_cv.view()], &mut [uninit_out])
+            .unwrap();
+        let bytes: Vec<u8> = raw.iter().map(|b| unsafe { b.assume_init() }).collect();
+        let vals: Vec<f32> = bytes
+            .chunks_exact(4)
+            .map(|c| f32::from_le_bytes(c.try_into().unwrap()))
+            .collect();
+        assert_eq!(vals, vec![9.0, 10.0, 20.0, 9.0]);
+
+        // Non-host input/output rejection (standard and packed).
+        let gpu_in = TensorView::new(
+            DevicePtr(std::ptr::NonNull::<u8>::dangling().as_ptr().cast()),
+            DataType::Float32,
+            &[2],
+            &[1],
+            DeviceId::cuda(0),
+        );
+        let mut cpu_out = Owned::zeros_f32(&[4]);
+        let err = constant_kernel(None)
+            .execute(&[gpu_in, sp.view()], &mut [cpu_out.view_mut()])
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("non-host"), "{err}");
+
+        let gpu_packed = TensorView::new(
+            DevicePtr(std::ptr::NonNull::<u8>::dangling().as_ptr().cast()),
+            DataType::Uint4,
+            &[2],
+            &[1],
+            DeviceId::cuda(0),
+        );
+        let mut packed_out_buf = [0u8; 2];
+        let packed_out = TensorMut::new(
+            DevicePtrMut(packed_out_buf.as_mut_ptr().cast()),
+            DataType::Uint4,
+            &[4],
+            &[1],
+            DeviceId::cpu(),
+        );
+        let err = constant_kernel(None)
+            .execute(&[gpu_packed, sp.view()], &mut [packed_out])
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("Host-accessible"), "{err}");
+
+        // Byte-wide Wrap with negative crop wraps over the cropped extent (matches ONNX & packed).
+        let wx = Owned::i32(&[4], &[10, 20, 30, 40]);
+        let wp = Owned::i64(&[2], &[-1, 2]);
+        let mut wy = Owned::zeros(DataType::Int32, &[5]);
+        PadKernel {
+            opset: 25,
+            mode: PadMode::Wrap,
+            pads_attr: None,
+            value_attr: None,
+        }
+        .execute(&[wx.view(), wp.view()], &mut [wy.view_mut()])
+        .unwrap();
+        assert_eq!(wy.to_i32(), vec![20, 30, 40, 20, 30]);
+
+        // Mismatched constant_value dtype must be rejected.
+        let bad_cv = Owned::f32(&[], &[1.0]);
+        let mut bad_out = Owned::zeros(DataType::Int32, &[6]);
+        let err = constant_kernel(None)
+            .execute(&[wx.view(), sp.view(), bad_cv.view()], &mut [bad_out.view_mut()])
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("dtype"), "{err}");
+
+        // Strided output with extreme i64::MIN / i64::MAX all-fill pads must succeed without overflow.
+        let ex_in = Owned::f32(&[2, 2], &[1.0, 2.0, 3.0, 4.0]);
+        let ex_pads = Owned::i64(&[4], &[i64::MIN, 0, i64::MAX, 0]);
+        let mut strided_buf = vec![0.0f32; 4];
+        let strided_out = TensorMut::new(
+            DevicePtrMut(strided_buf.as_mut_ptr().cast()),
+            DataType::Float32,
+            &[1, 2],
+            &[4, 2],
+            DeviceId::cpu(),
+        );
+        constant_kernel(None)
+            .execute(&[ex_in.view(), ex_pads.view(), alias_cv.view()], &mut [strided_out])
+            .unwrap();
+        assert_eq!([strided_buf[0], strided_buf[2]], [9.0, 9.0]);
     }
 }

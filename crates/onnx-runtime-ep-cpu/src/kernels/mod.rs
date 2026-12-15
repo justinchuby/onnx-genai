@@ -2648,12 +2648,32 @@ pub(crate) fn build_cpu_registry_with_resources(
 pub fn to_dense_f32(view: &TensorView) -> Result<Vec<f32>> {
     view.validate()?;
     require_dtype(view.dtype, DataType::Float32, "f32 kernel input")?;
-    let n = numel(view.shape);
-    let origin = view.data_ptr::<f32>();
-    let mut out = Vec::with_capacity(n);
-    if n == 0 {
-        return Ok(out);
+    if !view.device.is_host_accessible() {
+        return Err(EpError::InvalidTensorView {
+            reason: format!(
+                "CPU f32 read requires Host-accessible input storage, got {:?}; transfer the tensor to CPU first",
+                view.device
+            ),
+        });
     }
+    let (n, byte_len) = checked_dense_byte_len(view.shape, std::mem::size_of::<f32>())?;
+    if n == 0 {
+        return Ok(Vec::new());
+    }
+    if byte_len > isize::MAX as usize {
+        return Err(EpError::KernelFailed(format!(
+            "CPU f32 read: shape {:?} ({byte_len} bytes) exceeds addressable allocation limit; reduce tensor dimensions",
+            view.shape
+        )));
+    }
+    let mut out = Vec::<f32>::new();
+    out.try_reserve_exact(n).map_err(|_| {
+        EpError::KernelFailed(format!(
+            "CPU f32 read: failed to allocate {n} f32 elements for shape {:?}",
+            view.shape
+        ))
+    })?;
+    let origin = view.data_ptr::<f32>();
     if view.is_contiguous() {
         // Contiguous row-major: the element origin addresses `n` consecutive
         // f32, so a single bulk copy replaces the per-element strided walk. This
@@ -2672,7 +2692,7 @@ pub fn to_dense_f32(view: &TensorView) -> Result<Vec<f32>> {
             std::ptr::copy_nonoverlapping(
                 origin.cast::<u8>(),
                 out.as_mut_ptr().cast::<u8>(),
-                n * std::mem::size_of::<f32>(),
+                byte_len,
             );
             out.set_len(n);
         }
@@ -2704,6 +2724,9 @@ pub(crate) fn contiguous_f32_slice<'a>(view: &'a TensorView<'_>) -> Result<&'a [
             reason: "direct f32 slice requires a contiguous host-accessible tensor".into(),
         });
     }
+    if view.shape.contains(&0) {
+        return Ok(&[]);
+    }
     let elements = view
         .shape
         .iter()
@@ -2716,9 +2739,6 @@ pub(crate) fn contiguous_f32_slice<'a>(view: &'a TensorView<'_>) -> Result<&'a [
         .ok_or_else(|| EpError::InvalidTensorView {
             reason: "direct f32 slice byte count overflow or exceeds isize::MAX".into(),
         })?;
-    if len == 0 {
-        return Ok(&[]);
-    }
     if !view.data_ptr::<f32>().is_aligned() {
         return Err(EpError::InvalidTensorView {
             reason: "direct f32 slice requires an aligned element origin; use the owned conversion for byte-backed unaligned storage".into(),
@@ -2797,7 +2817,15 @@ pub fn to_dense_i64(view: &TensorView) -> Result<Vec<i64>> {
 pub fn write_dense_f32(out: &mut TensorMut, data: &[f32]) -> Result<()> {
     out.validate()?;
     require_dtype(out.dtype, DataType::Float32, "f32 kernel output")?;
-    let n = numel(out.shape);
+    if !out.device.is_host_accessible() {
+        return Err(EpError::InvalidTensorView {
+            reason: format!(
+                "CPU f32 write requires Host-accessible output storage, got {:?}; allocate the output on CPU",
+                out.device
+            ),
+        });
+    }
+    let (n, _) = checked_dense_byte_len(out.shape, std::mem::size_of::<f32>())?;
     if data.len() != n {
         return Err(EpError::KernelFailed(format!(
             "output element count {n} does not match produced {}",
@@ -2865,7 +2893,7 @@ pub fn elem_size(dtype: DataType) -> Result<usize> {
     Ok(size)
 }
 
-fn checked_dense_byte_len(shape: &[usize], esize: usize) -> Result<(usize, usize)> {
+pub(super) fn checked_dense_byte_len(shape: &[usize], esize: usize) -> Result<(usize, usize)> {
     if shape.contains(&0) {
         return Ok((0, 0));
     }
@@ -4933,6 +4961,23 @@ mod tests {
         );
         let err = to_dense_bytes(&giant).unwrap_err().to_string();
         assert!(err.contains("allocation limit"), "{err}");
+
+        // `to_dense_f32` and `write_dense_f32` share the same host & empty-shape guards.
+        assert!(
+            to_dense_f32(&gpu_in)
+                .unwrap_err()
+                .to_string()
+                .contains("Host-accessible")
+        );
+        assert!(
+            write_dense_f32(&mut gpu_out, &[0.0, 0.0])
+                .unwrap_err()
+                .to_string()
+                .contains("Host-accessible")
+        );
+        assert!(to_dense_f32(&empty_in).unwrap().is_empty());
+        assert!(contiguous_f32_slice(&empty_in).unwrap().is_empty());
+        write_dense_f32(&mut empty_out, &[]).unwrap();
     }
 }
 
