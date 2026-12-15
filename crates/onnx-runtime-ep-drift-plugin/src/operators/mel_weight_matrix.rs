@@ -11,10 +11,7 @@ pub(super) fn matches(node: &Node, opset: u64, shapes: &[Vec<usize>]) -> bool {
     node.is_default_domain()
         && node.op_type == "MelWeightMatrix"
         && opset >= 17
-        && matches!(
-            node.inputs(),
-            [Some(_), Some(_), Some(_), Some(_), Some(_)]
-        )
+        && matches!(node.inputs(), [Some(_), Some(_), Some(_), Some(_), Some(_)])
         && matches!(node.outputs(), [Some(_)])
         && shapes.len() == 5
         && shapes.iter().all(Vec::is_empty)

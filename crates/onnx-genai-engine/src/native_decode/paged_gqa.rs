@@ -154,7 +154,9 @@ impl CompactGqaBinding {
         let nodes = source
             .nodes()
             .values()
-            .filter(|node| node.domain() == "com.microsoft" && node.op_type == "GroupQueryAttention")
+            .filter(|node| {
+                node.domain() == "com.microsoft" && node.op_type == "GroupQueryAttention"
+            })
             .filter(|node| {
                 node.outputs().iter().flatten().any(|&id| {
                     source
@@ -509,10 +511,12 @@ pub(super) fn lower_exclusive_state_ports(
     node.set_domain("nxrt.internal");
     node.op_type = "CompactGroupQueryAttention".into();
     node.version = Some(1);
-    node.set_inputs([q, k, v, past[0], past[1], positions[0], positions[1]]
-        .into_iter()
-        .map(Some)
-        .collect());
+    node.set_inputs(
+        [q, k, v, past[0], past[1], positions[0], positions[1]]
+            .into_iter()
+            .map(Some)
+            .collect(),
+    );
     let trimmed_outputs = node.outputs()[..node.outputs().len().min(3)].to_vec();
     node.set_outputs(trimmed_outputs);
     graph.set_opset_import(node.domain(), 1);

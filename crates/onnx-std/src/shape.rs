@@ -904,8 +904,16 @@ mod tests {
             vec![Some(condition)],
             vec![output],
         ));
-        graph.set_subgraph(node, "then_branch", branch(vec![Dim::Static(2), Dim::Static(4)]));
-        graph.set_subgraph(node, "else_branch", branch(vec![Dim::Static(3), Dim::Static(4)]));
+        graph.set_subgraph(
+            node,
+            "then_branch",
+            branch(vec![Dim::Static(2), Dim::Static(4)]),
+        );
+        graph.set_subgraph(
+            node,
+            "else_branch",
+            branch(vec![Dim::Static(3), Dim::Static(4)]),
+        );
         graph.add_output(output);
 
         let mut model = Model::new(graph);
@@ -947,10 +955,8 @@ mod tests {
             vec![Some(condition)],
             vec![output],
         ));
-        graph
-            .set_subgraph(node, "then_branch", unresolved_branch());
-        graph
-            .set_subgraph(node, "else_branch", unresolved_branch());
+        graph.set_subgraph(node, "then_branch", unresolved_branch());
+        graph.set_subgraph(node, "else_branch", unresolved_branch());
         graph.add_output(output);
 
         let mut model = Model::new(graph);
@@ -987,10 +993,8 @@ mod tests {
             vec![Some(condition)],
             vec![output],
         ));
-        graph
-            .set_subgraph(node, "then_branch", scalar_branch());
-        graph
-            .set_subgraph(node, "else_branch", scalar_branch());
+        graph.set_subgraph(node, "then_branch", scalar_branch());
+        graph.set_subgraph(node, "else_branch", scalar_branch());
         graph.add_output(output);
 
         let mut model = Model::new(graph);

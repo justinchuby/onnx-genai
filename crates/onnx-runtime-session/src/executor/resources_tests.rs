@@ -202,10 +202,8 @@ fn fixture() -> Graph {
     graph.add_input(x);
     graph.add_output(y);
     let owner = graph.insert_node(Node::new(NodeId(0), "If", vec![Some(condition)], vec![y]));
-    graph
-        .set_subgraph(owner, "then_branch", branch("Add"));
-    graph
-        .set_subgraph(owner, "else_branch", branch("Mul"));
+    graph.set_subgraph(owner, "then_branch", branch("Add"));
+    graph.set_subgraph(owner, "else_branch", branch("Mul"));
     graph
 }
 

@@ -173,7 +173,7 @@ fn build_matmulnbits_graph(
     blob: usize,
 ) -> (Graph, NodeId) {
     let mut graph = Graph::new();
-    graph.opset_imports.insert("com.microsoft".into(), 1);
+    graph.set_opset_import("com.microsoft", 1);
     let mut inputs = Vec::new();
     for (name, dtype, shape) in [
         ("A", DataType::Float32, vec![1, k]),
@@ -186,7 +186,7 @@ fn build_matmulnbits_graph(
     }
     let output = graph.create_named_value("Y", DataType::Float32, static_shape(vec![1, n]));
     let mut node = Node::new(NodeId(0), "MatMulNBits", inputs, vec![output]);
-    node.domain = "com.microsoft".into();
+    node.set_domain("com.microsoft");
     node.attributes.insert("K".into(), Attribute::Int(k as i64));
     node.attributes.insert("N".into(), Attribute::Int(n as i64));
     node.attributes.insert("bits".into(), Attribute::Int(4));

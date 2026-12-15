@@ -816,8 +816,7 @@ fn build_quantized_draft_lm_head(
         _ => unreachable!("validated supported scale dtype"),
     };
     let mut projection_graph = onnx_runtime_ir::Graph::default();
-    projection_graph
-        .set_opset_import("com.microsoft", 1);
+    projection_graph.set_opset_import("com.microsoft", 1);
     let hidden_value = projection_graph.create_named_value(
         "draft_hidden",
         IrDataType::Float32,

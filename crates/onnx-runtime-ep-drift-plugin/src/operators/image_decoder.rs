@@ -31,7 +31,8 @@ pub(super) fn claim(node: &Node, graph: &Graph, opset: u64) -> Option<DecodeImag
     let ([Some(input)], [Some(output)]) = (node.inputs(), node.outputs()) else {
         return None;
     };
-    if graph.value(*input).dtype() != DataType::Uint8 || graph.value(*output).dtype() != DataType::Uint8
+    if graph.value(*input).dtype() != DataType::Uint8
+        || graph.value(*output).dtype() != DataType::Uint8
     {
         return None;
     }

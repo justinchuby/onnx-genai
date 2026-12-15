@@ -250,8 +250,7 @@ pub(super) fn rewrite_kv_capacity_appends(graph: &mut Graph, ep: &dyn ExecutionP
         }
 
         graph.replace_node(node_id, candidate);
-        graph
-            .ensure_opset_import(KV_CAPACITY_APPEND_DOMAIN, KV_CAPACITY_APPEND_OPSET);
+        graph.ensure_opset_import(KV_CAPACITY_APPEND_DOMAIN, KV_CAPACITY_APPEND_OPSET);
         rewritten = true;
     }
 
@@ -830,7 +829,9 @@ pub(super) fn build_lazy_weight_handles_and_candidates(
     > = HashMap::new();
     for (_, node) in graph.nodes().iter() {
         for fact in ep.expert_bank_metadata(graph, node)? {
-            if graph.values().get(fact.value).is_none() || !node.inputs().contains(&Some(fact.value)) {
+            if graph.values().get(fact.value).is_none()
+                || !node.inputs().contains(&Some(fact.value))
+            {
                 return Err(SessionError::Internal(format!(
                     "provider '{}' returned expert-bank metadata for value#{} outside node#{} inputs; return only actual source operand bindings",
                     ep.name(),
@@ -848,7 +849,8 @@ pub(super) fn build_lazy_weight_handles_and_candidates(
     }
     let mut candidates = HashMap::new();
     for (value, layouts) in declarations {
-        if let Some(catalog) = weights.expert_region_catalog(&graph.initializers()[&value], layouts) {
+        if let Some(catalog) = weights.expert_region_catalog(&graph.initializers()[&value], layouts)
+        {
             candidates.insert(value, catalog);
         }
     }
@@ -2622,9 +2624,13 @@ impl Executor {
             let prepared_only = !overridable
                 && !value.is_graph_output()
                 && !value.consumers().is_empty()
-                && value.consumers().uses().into_iter().all(|(node, input_idx)| {
-                    ep.prepares_immutable_constant(graph.node(node), input_idx as usize)
-                });
+                && value
+                    .consumers()
+                    .uses()
+                    .into_iter()
+                    .all(|(node, input_idx)| {
+                        ep.prepares_immutable_constant(graph.node(node), input_idx as usize)
+                    });
             if !ep.device_id().is_host_accessible() && prepared_only {
                 if initializer_span.is_some() {
                     prepared_initializers += 1;

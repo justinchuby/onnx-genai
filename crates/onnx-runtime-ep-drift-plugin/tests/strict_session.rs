@@ -2698,8 +2698,7 @@ fn check_reverse_sequence(
         let data: Vec<_> = (0..24 * width).map(|i| (i * 123 + 57) as u8).collect();
         let input = Tensor::from_raw(dtype, shape.to_vec(), &data)?;
         let mut graph = Graph::new();
-        graph
-            .set_opset_import(String::new(), if batch_first { 10 } else { 28 });
+        graph.set_opset_import(String::new(), if batch_first { 10 } else { 28 });
         let x = graph.create_named_value("x", dtype, static_shape(shape));
         let lengths = graph.create_named_value("lengths", DataType::Int64, static_shape([2]));
         let y = graph.create_named_value("y", dtype, static_shape(shape));
@@ -3038,8 +3037,7 @@ fn check_bitwise(build: impl Fn(Graph) -> anyhow::Result<InferenceSession>) -> a
         let width_mask = u64::MAX >> (64 - bits);
         for direction in ["LEFT", "RIGHT"] {
             let mut graph = Graph::new();
-            graph
-                .set_opset_import(String::new(), if signed { 28 } else { 11 });
+            graph.set_opset_import(String::new(), if signed { 28 } else { 11 });
             let x = graph.create_named_value("x", dtype, static_shape([2, 1]));
             let n = graph.create_named_value("n", dtype, static_shape([1, counts.len()]));
             let y = graph.create_named_value("y", dtype, static_shape([2, counts.len()]));
@@ -8822,7 +8820,10 @@ fn check_verified_onnax_attention_model_bytes(
         )?;
         assert!(predicate_called.get());
         assert_eq!(
-            graph.nodes().values().any(|node| node.domain() == "pkg.onnax"),
+            graph
+                .nodes()
+                .values()
+                .any(|node| node.domain() == "pkg.onnax"),
             should_retain
         );
         if !should_retain {
@@ -9419,7 +9420,12 @@ fn check_verified_onnax_opset_range(path: &std::path::Path, device: &str) -> any
             },
             &Default::default(),
         )?;
-        assert!(loaded.nodes().values().any(|node| node.domain() == "pkg.onnax"));
+        assert!(
+            loaded
+                .nodes()
+                .values()
+                .any(|node| node.domain() == "pkg.onnax")
+        );
         let mut session = InferenceSession::builder()
             .model_bytes(bytes.to_vec())
             .execution_provider(provider.clone())
@@ -12906,8 +12912,7 @@ fn check_rnn(build: impl Fn(Graph) -> anyhow::Result<InferenceSession>) -> anyho
         };
         let mut graph = Graph::new();
         // Exercise both a resolved RNN-14 schema and newer model opset imports.
-        graph
-            .set_opset_import(String::new(), if case.batch_first { 22 } else { 14 });
+        graph.set_opset_import(String::new(), if case.batch_first { 22 } else { 14 });
         let shapes = [
             x_shape.to_vec(),
             vec![directions, hidden, features],
@@ -15370,12 +15375,15 @@ fn check_control_flow(
             vec![unwrapped],
         ));
         body.add_output(unwrapped);
-        graph.set_subgraph(branch, if is_then {
-                    "then_branch"
-                } else {
-                    "else_branch"
-                }
-                , body);
+        graph.set_subgraph(
+            branch,
+            if is_then {
+                "then_branch"
+            } else {
+                "else_branch"
+            },
+            body,
+        );
     }
     let mut session = build(graph).map_err(|e| anyhow::anyhow!("build strict Drift If: {e:#}"))?;
     let rhs = Tensor::from_f32(&[], &[0.0])?;

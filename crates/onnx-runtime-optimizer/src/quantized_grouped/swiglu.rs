@@ -31,12 +31,14 @@ fn projection(graph: &Graph, value: ValueId) -> Option<(Node, Vec<NodeId>, [Valu
     {
         return None;
     }
-    let (mut source, packed) =
-        if node.domain() == RUNTIME_DOMAIN && node.op_type == PACKED_OP && node.version == Some(1) {
-            (Vec::new(), node.clone())
-        } else {
-            recognize_packed(graph, node).ok()?
-        };
+    let (mut source, packed) = if node.domain() == RUNTIME_DOMAIN
+        && node.op_type == PACKED_OP
+        && node.version == Some(1)
+    {
+        (Vec::new(), node.clone())
+    } else {
+        recognize_packed(graph, node).ok()?
+    };
     let [Some(x), Some(w), Some(routes)] = packed.inputs() else {
         return None;
     };
@@ -129,7 +131,9 @@ fn flatten(graph: &Graph, value: ValueId, width: i64) -> Option<(&Node, ValueId)
 }
 
 fn gate_up(graph: &Graph, root: &Node) -> Option<ClosedReplacement> {
-    if root.domain() == RUNTIME_DOMAIN && root.op_type == PACKED_SWIGLU_OP && root.version == Some(1)
+    if root.domain() == RUNTIME_DOMAIN
+        && root.op_type == PACKED_SWIGLU_OP
+        && root.version == Some(1)
     {
         return Some(ClosedReplacement {
             source_nodes: vec![root.id()],
@@ -306,8 +310,7 @@ impl OptimizationPass for PackedGroupedSwiGluFusion {
             let dead: Vec<_> = source_nodes.into_iter().filter(|&id| id != root).collect();
             graph.replace_node(root, replacement);
             graph.remove_nodes(&dead);
-            graph
-                .ensure_opset_import(RUNTIME_DOMAIN, 1);
+            graph.ensure_opset_import(RUNTIME_DOMAIN, 1);
         }
         Ok(())
     }

@@ -252,8 +252,7 @@ pub fn build_graph(
     let mut graph = Graph::new();
     // Always import a default-domain opset so shape inference / claim gates have
     // a base version, and additionally import the op's own (contrib) domain.
-    graph
-        .set_opset_import(String::new(), if domain.is_empty() { opset } else { 21 });
+    graph.set_opset_import(String::new(), if domain.is_empty() { opset } else { 21 });
     if !domain.is_empty() {
         graph.set_opset_import(domain, opset);
     }

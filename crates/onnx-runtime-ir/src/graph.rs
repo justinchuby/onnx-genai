@@ -426,11 +426,7 @@ impl Graph {
     }
 
     /// Remove an indexed subgraph by owning node and attribute location.
-    pub fn remove_subgraph(
-        &mut self,
-        owner: NodeId,
-        attribute: &GraphAttribute,
-    ) -> Option<Graph> {
+    pub fn remove_subgraph(&mut self, owner: NodeId, attribute: &GraphAttribute) -> Option<Graph> {
         self.subgraphs.remove(&(owner, attribute.clone()))
     }
 
@@ -1392,10 +1388,7 @@ impl Graph {
         let index = outputs.len();
         outputs.push(value);
         if let Some(value) = value {
-            self.values
-                .get_mut(value)
-                .expect("validated live")
-                .producer = Some(node);
+            self.values.get_mut(value).expect("validated live").producer = Some(node);
         }
         index
     }
@@ -1437,10 +1430,7 @@ impl Graph {
         }
         let new_outputs = self.node(node).outputs.clone();
         for value in new_outputs.into_iter().flatten() {
-            self.values
-                .get_mut(value)
-                .expect("validated live")
-                .producer = Some(node);
+            self.values.get_mut(value).expect("validated live").producer = Some(node);
         }
     }
 
@@ -1455,7 +1445,10 @@ impl Graph {
         output_index: usize,
         new_value: Option<ValueId>,
     ) -> Option<ValueId> {
-        assert!(self.nodes.contains(node), "replace_output: node id not live");
+        assert!(
+            self.nodes.contains(node),
+            "replace_output: node id not live"
+        );
         assert!(
             output_index < self.node(node).outputs.len(),
             "replace_output: output index out of bounds"
@@ -2666,7 +2659,8 @@ mod tests {
     #[test]
     fn validate_detects_dangling_subgraph_owner() {
         let mut g = Graph::new();
-        g.subgraphs.insert((NodeId(42), "body".into()), Graph::new());
+        g.subgraphs
+            .insert((NodeId(42), "body".into()), Graph::new());
         let errors = g.validate().unwrap_err();
         assert!(errors.contains(&GraphError::DanglingNode(NodeId(42))));
     }

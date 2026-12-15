@@ -119,7 +119,8 @@ fn fixed_multi_slot_partition(
                 .keys()
                 .copied()
                 .find(|&id| graph.value(id).name.as_deref() == Some(name))
-            && let Some(onnx_runtime_ir::WeightRef::Inline(td)) = graph.initializers().get(&outer_id)
+            && let Some(onnx_runtime_ir::WeightRef::Inline(td)) =
+                graph.initializers().get(&outer_id)
         {
             decode_i64(td)?
         } else {
@@ -1337,7 +1338,11 @@ pub(super) mod fixed_slot_tests {
         }
         assert!(fixed_slot_body(&body, past, present, "positions").is_some());
 
-        body.set_subgraph(reader, GraphAttribute::single("then_branch"), branch("past"));
+        body.set_subgraph(
+            reader,
+            GraphAttribute::single("then_branch"),
+            branch("past"),
+        );
         assert!(fixed_slot_body(&body, past, present, "positions").is_none());
     }
 

@@ -1321,10 +1321,8 @@ fn anonymous_scope_values_do_not_shadow_names_captured_by_nested_bodies() {
         vec![Some(condition)],
         vec![output],
     ));
-    child
-        .set_subgraph(owner, "then_branch", grandchild.clone());
-    child
-        .set_subgraph(owner, "else_branch", grandchild);
+    child.set_subgraph(owner, "then_branch", grandchild.clone());
+    child.set_subgraph(owner, "else_branch", grandchild);
     child.add_output(output);
     let child_host = HostGraph::new_with_order(
         &child,
@@ -1767,8 +1765,7 @@ fn nested_graph_projection_preserves_names_parent_links_and_inherited_opsets() {
     graph.add_input(captured);
     graph.add_output(result);
     let node = graph.insert_node(Node::new(NodeId(0), "If", vec![Some(cond)], vec![result]));
-    graph
-        .set_subgraph(node, "then_branch", body.clone());
+    graph.set_subgraph(node, "then_branch", body.clone());
     graph.set_subgraph(node, "else_branch", body);
     let host = HostGraph::new(&graph, None, None).unwrap();
     let parent = (&*host.nodes[0] as *const HostNode).cast::<ort::OrtNode>();

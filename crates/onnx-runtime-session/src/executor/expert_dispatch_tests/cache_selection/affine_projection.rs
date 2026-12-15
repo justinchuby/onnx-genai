@@ -49,8 +49,7 @@ impl Fixture {
 fn fixture(rows: usize, lanes: usize, packed_zeros: bool) -> Fixture {
     let mut graph = Graph::new();
     graph.set_opset_import(String::new(), 29);
-    graph
-        .set_opset_import(onnx_runtime_ir::RUNTIME_DOMAIN, 1);
+    graph.set_opset_import(onnx_runtime_ir::RUNTIME_DOMAIN, 1);
     let x = graph.create_named_value("x", DataType::Float32, static_shape([rows, DEPTH]));
     let routes = graph.create_named_value("routes", DataType::Int64, static_shape([rows, lanes]));
     graph.add_input(x);

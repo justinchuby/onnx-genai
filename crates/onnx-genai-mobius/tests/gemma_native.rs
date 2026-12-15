@@ -286,37 +286,48 @@ fn assert_fixture(fixture: Fixture, dtype: DataType, wrong_control: bool) {
         .iter()
         .filter(|(_, node)| {
             node.op_type == "Mul"
-                && node.inputs().first().copied().flatten().is_some_and(|input| {
-                    model.graph.nodes().values().any(|producer| {
-                        producer.op_type == "Gather"
-                            && producer.outputs().contains(&Some(input))
-                            && producer
-                                .inputs()
-                                .first()
-                                .copied()
-                                .flatten()
-                                .is_some_and(|table| {
-                                    let source = model.input_embedding.name.as_str();
-                                    model.graph.value(table).name.as_deref() == Some(source)
-                                        || model.graph.value(table).producer().is_some_and(|id| {
-                                            let decode = model.graph.node(id);
-                                            matches!(
-                                                decode.op_type.as_str(),
-                                                "Cast" | "DequantizePacked"
-                                            ) && decode
-                                                .inputs()
-                                                .first()
-                                                .copied()
-                                                .flatten()
-                                                .is_some_and(|raw| {
-                                                    model.graph.initializers().contains_key(&raw)
-                                                        && model.graph.value(raw).name.as_deref()
-                                                            == Some(source)
-                                                })
-                                        })
-                                })
+                && node
+                    .inputs()
+                    .first()
+                    .copied()
+                    .flatten()
+                    .is_some_and(|input| {
+                        model.graph.nodes().values().any(|producer| {
+                            producer.op_type == "Gather"
+                                && producer.outputs().contains(&Some(input))
+                                && producer.inputs().first().copied().flatten().is_some_and(
+                                    |table| {
+                                        let source = model.input_embedding.name.as_str();
+                                        model.graph.value(table).name.as_deref() == Some(source)
+                                            || model.graph.value(table).producer().is_some_and(
+                                                |id| {
+                                                    let decode = model.graph.node(id);
+                                                    matches!(
+                                                        decode.op_type.as_str(),
+                                                        "Cast" | "DequantizePacked"
+                                                    ) && decode
+                                                        .inputs()
+                                                        .first()
+                                                        .copied()
+                                                        .flatten()
+                                                        .is_some_and(|raw| {
+                                                            model
+                                                                .graph
+                                                                .initializers()
+                                                                .contains_key(&raw)
+                                                                && model
+                                                                    .graph
+                                                                    .value(raw)
+                                                                    .name
+                                                                    .as_deref()
+                                                                    == Some(source)
+                                                        })
+                                                },
+                                            )
+                                    },
+                                )
+                        })
                     })
-                })
         })
         .map(|(id, _)| id)
         .collect::<Vec<_>>();

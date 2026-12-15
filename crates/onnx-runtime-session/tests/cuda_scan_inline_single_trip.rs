@@ -49,7 +49,7 @@ fn body_op(body: &mut Graph, op_type: &str, inputs: &[ValueId], name: &str) -> V
 ///   `scan_out  = Sub(state_out, x)` (stacked on the scan axis)
 fn scan_body() -> Graph {
     let mut body = Graph::new();
-    body.opset_imports.insert(String::new(), 17);
+    body.set_opset_import("", 17);
     let state = body.create_named_value("state", DataType::Float32, static_shape([W]));
     let x = body.create_named_value("x", DataType::Float32, static_shape([W]));
     let y = body.create_named_value("y", DataType::Float32, static_shape([W]));
@@ -66,7 +66,7 @@ fn scan_body() -> Graph {
 
 fn scan_model(steps: usize) -> Vec<u8> {
     let mut graph = Graph::new();
-    graph.opset_imports.insert(String::new(), 17);
+    graph.set_opset_import("", 17);
     let initial = init(&mut graph, "initial", &[W], &[0.0; W]);
     let x_in = graph.create_named_value("X", DataType::Float32, static_shape([steps, W]));
     let y_in = graph.create_named_value("Y", DataType::Float32, static_shape([steps, W]));
@@ -87,7 +87,7 @@ fn scan_model(steps: usize) -> Vec<u8> {
     scan.attributes
         .insert("body".into(), Attribute::Graph(Box::new(body.clone())));
     let scan_id = graph.insert_node(scan);
-    graph.subgraphs.insert((scan_id, "body".into()), body);
+    graph.set_subgraph(scan_id, "body", body);
     graph.add_output(final_state);
     graph.add_output(scan_output);
     encode_model(&Model::new(&graph)).expect("encode scan model")

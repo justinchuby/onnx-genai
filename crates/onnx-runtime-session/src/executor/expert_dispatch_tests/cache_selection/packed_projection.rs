@@ -24,8 +24,7 @@ fn fixture_layout(rows: usize, lanes: usize, experts: usize, transpose_input: bo
     assert!((1..=3).contains(&experts));
     let mut graph = Graph::new();
     graph.set_opset_import(String::new(), 29);
-    graph
-        .set_opset_import(onnx_runtime_ir::RUNTIME_DOMAIN, 1);
+    graph.set_opset_import(onnx_runtime_ir::RUNTIME_DOMAIN, 1);
     let input_shape = if transpose_input {
         [DEPTH, rows]
     } else {

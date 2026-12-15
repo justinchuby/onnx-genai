@@ -489,7 +489,8 @@ fn dequantize_linear(node: &Node, input_dtypes: &[DataType]) -> Result<(), Strin
     {
         return Err(format!(
             "requires x, scale, optional zero_point, and one present output; got input slots {:?} and output slots {:?}",
-            node.inputs(), node.outputs()
+            node.inputs(),
+            node.outputs()
         ));
     }
     // Some placement callers compact missing trailing inputs out of metadata.
@@ -911,7 +912,9 @@ fn float_activation(node: &Node, input_dtypes: &[DataType]) -> Result<(), String
 
 /// `Sum`/`Mean`: variadic float inputs (f32/f16/bf16), all sharing one dtype.
 fn variadic_float(node: &Node, input_dtypes: &[DataType]) -> Result<(), String> {
-    if node.inputs().is_empty() || node.outputs().len() != 1 || node.inputs().iter().any(Option::is_none)
+    if node.inputs().is_empty()
+        || node.outputs().len() != 1
+        || node.inputs().iter().any(Option::is_none)
     {
         return Err(format!(
             "requires 1+ present inputs and 1 output, got {} inputs and {} outputs",

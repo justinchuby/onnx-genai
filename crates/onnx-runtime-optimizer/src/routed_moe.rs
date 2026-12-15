@@ -272,11 +272,13 @@ fn candidate(
     n.op_type = OP.into();
     n.set_domain(RUNTIME_DOMAIN);
     n.version = Some(1);
-    n.set_inputs([Some(x), Some(router)]
-        .into_iter()
-        .chain(p1.slots)
-        .chain(p2.slots)
-        .collect());
+    n.set_inputs(
+        [Some(x), Some(router)]
+            .into_iter()
+            .chain(p1.slots)
+            .chain(p2.slots)
+            .collect(),
+    );
     n.attributes = [
         ("k", Attribute::Int(k)),
         ("alpha", Attribute::Float(*alpha)),
@@ -292,11 +294,11 @@ fn candidate(
     p2.encoding
         .write_attributes(&mut n, "down")
         .map_err(|_| "down bank attributes exceed INT64")?;
-    if n.inputs()
-        .iter()
-        .flatten()
-        .any(|v| g.value(*v).producer().is_some_and(|id| region.contains(&id)))
-    {
+    if n.inputs().iter().flatten().any(|v| {
+        g.value(*v)
+            .producer()
+            .is_some_and(|id| region.contains(&id))
+    }) {
         return Err("fused input is produced by a removed node");
     }
     Ok((region, n))
@@ -330,11 +332,7 @@ fn require(n: &Node, op: &str, attrs: &[(&str, i64)]) -> std::result::Result<(),
 }
 
 fn inputs<const N: usize>(n: &Node) -> std::result::Result<[ValueId; N], &'static str> {
-    let slots: &[Option<ValueId>; N] = n
-        .inputs()
-        
-        .try_into()
-        .map_err(|_| "wrong input count")?;
+    let slots: &[Option<ValueId>; N] = n.inputs().try_into().map_err(|_| "wrong input count")?;
     if slots.iter().any(Option::is_none) {
         return Err("missing input");
     }

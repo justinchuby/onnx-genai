@@ -540,7 +540,10 @@ mod tests {
         fold_sliding_window_masks(&mut g);
 
         let attn_node = g.node(attn);
-        assert!(attn_node.inputs()[3].is_none(), "mask input must be cleared");
+        assert!(
+            attn_node.inputs()[3].is_none(),
+            "mask input must be cleared"
+        );
         assert!(
             matches!(
                 attn_node.attributes.get("left_window_size"),

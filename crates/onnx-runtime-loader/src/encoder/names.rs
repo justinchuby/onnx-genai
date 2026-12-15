@@ -225,7 +225,9 @@ impl<'a> GraphNames<'a> {
                             scope,
                             format!(
                                 "node {} ({}) {kind} slot {index} references missing value {}; reconnect it to a live SSA value",
-                                node.id().0, node.op_type, id.0
+                                node.id().0,
+                                node.op_type,
+                                id.0
                             ),
                         ));
                     }

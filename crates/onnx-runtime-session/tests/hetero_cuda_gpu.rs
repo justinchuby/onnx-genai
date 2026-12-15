@@ -143,7 +143,7 @@ impl ExecutionProvider for CudaDecliningAbs {
 
 fn graph() -> Graph {
     let mut graph = Graph::new();
-    graph.opset_imports.insert(String::new(), 17);
+    graph.set_opset_import("", 17);
     let input = graph.create_named_value("x", DataType::Float32, static_shape([4]));
     graph.add_input(input);
     let relu = graph.create_named_value("relu", DataType::Float32, static_shape([4]));
@@ -163,7 +163,7 @@ fn eye_like_22_unknown_input_rank_runs_without_cpu_fallback() {
     cuda.initialize(&EpConfig::default())
         .expect("initialize CUDA");
     let mut graph = Graph::new();
-    graph.opset_imports.insert(String::new(), 22);
+    graph.set_opset_import("", 22);
     let dtype = DataType::BFloat16;
     let input = graph.create_named_value("x", dtype, vec![]);
     graph.mark_value_shape_unknown(input);
@@ -203,7 +203,7 @@ fn eye_like_22_unknown_input_rank_runs_without_cpu_fallback() {
 
 fn einsum_graph(opset: u64) -> Graph {
     let mut graph = Graph::new();
-    graph.opset_imports.insert(String::new(), opset);
+    graph.set_opset_import("", opset);
     let lhs = graph.create_named_value("lhs", DataType::BFloat16, static_shape([2, 3]));
     let rhs = graph.create_named_value("rhs", DataType::BFloat16, static_shape([3, 2]));
     let output = graph.create_named_value("output", DataType::BFloat16, static_shape([2, 2]));
@@ -297,10 +297,10 @@ fn einsum_bf16_executes_at_v27_and_v28_in_strict_single_cuda_sessions() {
 
     for opset in [27, 28] {
         let graph = einsum_graph(opset);
-        assert_eq!(graph.opset_imports.get("").copied(), Some(opset));
+        assert_eq!(graph.opset_import(""), Some(opset));
         assert!(
             graph
-                .nodes
+                .nodes()
                 .values()
                 .all(|node| node.local_opset().is_none()),
             "the session must resolve the graph import without rewriting node-local opsets"

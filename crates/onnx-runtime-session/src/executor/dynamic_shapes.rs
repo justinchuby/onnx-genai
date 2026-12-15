@@ -715,13 +715,7 @@ pub(super) fn plugin_fused_output_shapes(
     };
     for (index, &value) in shape_graph.inputs().iter().enumerate() {
         let shape = input_shapes.get(index)?.clone();
-        if bind_shape_symbols(
-            shape_graph.value(value).shape(),
-            &shape,
-            &mut bindings,
-        )
-        .is_none()
-        {
+        if bind_shape_symbols(shape_graph.value(value).shape(), &shape, &mut bindings).is_none() {
             report_failure(
                 "boundary_input_symbol_binding",
                 None,
@@ -746,13 +740,7 @@ pub(super) fn plugin_fused_output_shapes(
 
     for (&value, weight) in shape_graph.initializers() {
         let dims = weight.dims().to_vec();
-        if bind_shape_symbols(
-            shape_graph.value(value).shape(),
-            &dims,
-            &mut bindings,
-        )
-        .is_none()
-        {
+        if bind_shape_symbols(shape_graph.value(value).shape(), &dims, &mut bindings).is_none() {
             report_failure(
                 "initializer_symbol_binding",
                 None,
@@ -904,12 +892,8 @@ pub(super) fn plugin_fused_output_shapes(
             }
             for (&output, shape) in inner.outputs().iter().zip(out_shapes) {
                 let Some(output) = output else { continue };
-                if bind_shape_symbols(
-                    shape_graph.value(output).shape(),
-                    &shape,
-                    &mut bindings,
-                )
-                .is_none()
+                if bind_shape_symbols(shape_graph.value(output).shape(), &shape, &mut bindings)
+                    .is_none()
                 {
                     report_failure(
                         "dynamic_output_symbol_binding",

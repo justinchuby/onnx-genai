@@ -3026,7 +3026,7 @@ mod device_binding_tests {
         onnx_runtime_ep_api::ExecutionProvider::initialize(&mut ep, &Default::default()).unwrap();
 
         let mut graph = Graph::new();
-        graph.opset_imports.insert("".into(), 13);
+        graph.set_opset_import("", 13);
         let input = graph.create_named_value("input", DataType::Int64, static_shape([1]));
         graph.add_input(input);
         let output = graph.create_named_value("output", DataType::Float32, static_shape([1]));
@@ -3112,7 +3112,7 @@ mod device_binding_tests {
         onnx_runtime_ep_api::ExecutionProvider::initialize(&mut ep, &Default::default()).unwrap();
 
         let mut graph = Graph::new();
-        graph.opset_imports.insert("".into(), 13);
+        graph.set_opset_import("", 13);
         let input = graph.create_named_value("input", DataType::Int64, static_shape([1]));
         graph.add_input(input);
         let output = graph.create_named_value("output", DataType::Float32, static_shape([1]));
@@ -3214,7 +3214,7 @@ mod device_binding_tests {
         // clip the chain round-trips to the identity.
         let n = 4usize;
         let mut graph = Graph::new();
-        graph.opset_imports.insert("".into(), 13);
+        graph.set_opset_import("", 13);
         let input = graph.create_named_value("input", DataType::Int64, static_shape([n]));
         graph.add_input(input);
         let as_float = graph.create_named_value("as_float", DataType::Float32, static_shape([n]));
@@ -3352,7 +3352,7 @@ mod device_binding_tests {
         // one scan input at decode extent 1. Body: present = state + scan_in;
         // scan_out = present * scan_in. Distinct present/past (no in-place alias).
         let mut body = Graph::new();
-        body.opset_imports.insert(String::new(), 17);
+        body.set_opset_import("", 17);
         let state = body.create_named_value("state", DataType::Float32, static_shape([W]));
         let scan_in = body.create_named_value("scan_in", DataType::Float32, static_shape([W]));
         body.add_input(state);
@@ -3375,7 +3375,7 @@ mod device_binding_tests {
         body.add_output(y);
 
         let mut graph = Graph::new();
-        graph.opset_imports.insert(String::new(), 17);
+        graph.set_opset_import("", 17);
         let seq = graph.intern_symbol("seq");
         let past_state =
             graph.create_named_value("past_state", DataType::Float32, static_shape([W]));
@@ -3399,7 +3399,7 @@ mod device_binding_tests {
         scan.attributes
             .insert("num_scan_inputs".to_string(), Attribute::Int(1));
         let scan_id = graph.insert_node(scan);
-        graph.subgraphs.insert((scan_id, "body".into()), body);
+        graph.set_subgraph(scan_id, "body", body);
         graph.add_output(present_state);
         graph.add_output(scan_out);
 

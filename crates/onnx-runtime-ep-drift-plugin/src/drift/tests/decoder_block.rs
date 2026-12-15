@@ -3255,7 +3255,9 @@ fn metal_v5_whole_graph_packed_row_gather() -> anyhow::Result<()> {
     graph.set_opset_import(RUNTIME_DOMAIN, 1);
     let bank = graph.create_value(DataType::Uint8, static_shape([288]));
     let indices = graph.create_value(DataType::Int64, static_shape([2]));
-    graph.value_mut(indices).set_name(Some("row_indices".into()));
+    graph
+        .value_mut(indices)
+        .set_name(Some("row_indices".into()));
     let rows = graph.create_value(DataType::Float32, static_shape([2, 32]));
     let repeated = graph.create_value(DataType::Float32, static_shape([4, 32]));
     let output = graph.create_value(DataType::Float32, static_shape([4, 32]));
@@ -8362,8 +8364,12 @@ fn metal_v5_whole_graph_flat_tail_state_reuse_and_reset() -> anyhow::Result<()> 
     let next = graph.create_value(DataType::Float32, static_shape([1, 1, 256]));
     let joined = graph.create_value(DataType::Float32, static_shape([1, 5, 256]));
     let present = graph.create_value(DataType::Float32, static_shape([1, 4, 256]));
-    graph.value_mut(past).set_name(Some("past_state.0.tail".into()));
-    graph.value_mut(present).set_name(Some("present_state.0.tail".into()));
+    graph
+        .value_mut(past)
+        .set_name(Some("past_state.0.tail".into()));
+    graph
+        .value_mut(present)
+        .set_name(Some("present_state.0.tail".into()));
     graph.add_input(past);
     graph.add_input(next);
     graph.add_output(present);

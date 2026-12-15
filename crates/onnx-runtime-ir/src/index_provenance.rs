@@ -105,7 +105,8 @@ impl TopKIndexProof {
                     {
                         return Err("index reflection constant is overridable");
                     }
-                    let Some(WeightRef::Inline(tensor)) = graph.initializers().get(&constant) else {
+                    let Some(WeightRef::Inline(tensor)) = graph.initializers().get(&constant)
+                    else {
                         return Err("index reflection requires an owned immutable integer scalar");
                     };
                     if graph
@@ -412,8 +413,7 @@ mod tests {
         let mut cycle = graph.clone();
         cycle.replace_input(region[1], 0, Some(out));
         assert!(recognize(&cycle, out, &region).is_err());
-        graph
-            .set_subgraph(region[1], "body", Graph::new());
+        graph.set_subgraph(region[1], "body", Graph::new());
         assert!(recognize(&graph, out, &region).is_err());
     }
 

@@ -485,7 +485,11 @@ fn register_node_subgraphs(graph: &mut Graph, node_id: NodeId) {
             }
             onnx_runtime_ir::Attribute::Graphs(nested) => {
                 for (index, graph_body) in nested.into_iter().enumerate() {
-                    graph.set_subgraph(node_id, onnx_runtime_ir::GraphAttribute::element(name.clone(), index), graph_body);
+                    graph.set_subgraph(
+                        node_id,
+                        onnx_runtime_ir::GraphAttribute::element(name.clone(), index),
+                        graph_body,
+                    );
                 }
             }
             _ => {}
@@ -506,7 +510,10 @@ fn inline_model_function_node(
     let function: &ModelFunction = graph.model_functions.get(&key).ok_or_else(|| {
         SessionError::Internal(format!(
             "node {}::{} overload {:?} (node #{}) is not a model-local function",
-            call.domain(), call.op_type, call.overload, node_id.0
+            call.domain(),
+            call.op_type,
+            call.overload,
+            node_id.0
         ))
     })?;
     budget.function(function, depth + 1)?;
@@ -1316,7 +1323,8 @@ fn extract_subgraph(parent: &Graph, partition: &Partition) -> SubgraphExtraction
                 return child;
             }
             let pv = parent.value(v);
-            let child = sub.create_named_value(subgraph_value_name(v), pv.dtype(), pv.shape().to_vec());
+            let child =
+                sub.create_named_value(subgraph_value_name(v), pv.dtype(), pv.shape().to_vec());
             remap.insert(v, child);
             child
         };
@@ -1834,7 +1842,8 @@ impl HeterogeneousExecutor {
             })
             .collect();
         for &value in self.graph.inputs() {
-            if !self.graph.initializers().contains_key(&value) && !input_by_value.contains_key(&value)
+            if !self.graph.initializers().contains_key(&value)
+                && !input_by_value.contains_key(&value)
             {
                 return Err(SessionError::Internal(format!(
                     "missing required heterogeneous graph input '{}'",

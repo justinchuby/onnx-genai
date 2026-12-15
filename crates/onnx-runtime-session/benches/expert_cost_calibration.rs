@@ -245,16 +245,16 @@ struct Data {
 fn data(c: &Config) -> Result<Data> {
     let f = fixture_banks(c.rows, c.hidden, c.intermediate, [None, None]);
     let mut inputs = Vec::new();
-    for &id in &f.graph.inputs {
+    for &id in f.graph.inputs() {
         let v = f.graph.value(id);
         let name = v
             .name
             .clone()
             .ok_or_else(|| reject("fixture input has no name"))?;
-        let shape = onnx_runtime_ir::as_static_shape(&v.shape)
+        let shape = onnx_runtime_ir::as_static_shape(v.shape())
             .ok_or_else(|| reject("fixture input shape is not static"))?;
         let count = product(&shape)?;
-        let tensor = if v.dtype == DataType::Float32 {
+        let tensor = if v.dtype() == DataType::Float32 {
             let values = (0..count)
                 .map(|n| {
                     if name == "router" {
@@ -366,23 +366,16 @@ fn files(data: &Data, c: &Config, owner: usize) -> Result<Files> {
             .find(|(n, _)| n == name)
             .ok_or_else(|| reject("bank input missing"))?
             .1;
-        let dtype = v.dtype;
-        let shape = onnx_runtime_ir::as_static_shape(&v.shape)
+        let dtype = v.dtype();
+        let shape = onnx_runtime_ir::as_static_shape(v.shape())
             .ok_or_else(|| reject("bank shape unknown"))?;
         let bytes = t.as_bytes().to_vec();
-        graph.initializers.insert(
+        graph.set_initializer(
             id,
             WeightRef::Inline(Arc::new(TensorData::from_raw(dtype, shape, bytes))),
         );
     }
-    graph.set_inputs(
-        graph
-            .inputs
-            .iter()
-            .copied()
-            .filter(|id| !ids.contains(id))
-            .collect(),
-    );
+    graph.retain_inputs(|id| !ids.contains(&id));
     let mut model =
         onnx_runtime_loader::encode_model_proto(&onnx_runtime_loader::Model::new(&graph))?;
     // 64KiB alignment is a multiple of Apple 16KiB and ordinary 4KiB pages.
@@ -590,10 +583,10 @@ fn dynamic_routed_graph(data: &Data) -> Result<onnx_runtime_ir::Graph> {
         .run(&mut source, &PassContext::new())?;
     onnx_runtime_optimizer::routed_moe::RoutedMoeFusion.run(&mut source, &PassContext::new())?;
     let nodes = source
-        .nodes
+        .nodes()
         .values()
         .filter(|n| {
-            n.domain == onnx_runtime_ir::RUNTIME_DOMAIN
+            n.domain() == onnx_runtime_ir::RUNTIME_DOMAIN
                 && n.op_type == onnx_runtime_ir::routed_moe::OP
         })
         .collect::<Vec<_>>();
@@ -605,9 +598,9 @@ fn dynamic_routed_graph(data: &Data) -> Result<onnx_runtime_ir::Graph> {
     let node = nodes[0];
     let mut graph = Graph::new();
     let axis = graph.intern_symbol("N");
-    graph.opset_imports = source.opset_imports.clone();
+    graph.set_opset_imports(source.opset_imports().clone());
     let mut inputs = Vec::new();
-    for input in &node.inputs {
+    for input in node.inputs() {
         let id = input
             .ok_or_else(|| reject("dynamic fixture Routed boundary contains an absent input"))?;
         let value = source.value(id);
@@ -615,26 +608,26 @@ fn dynamic_routed_graph(data: &Data) -> Result<onnx_runtime_ir::Graph> {
             .name
             .as_ref()
             .ok_or_else(|| reject("dynamic fixture boundary unnamed"))?;
-        let mut shape = value.shape.clone();
+        let mut shape = value.shape().to_vec();
         if name == "x" {
             shape[1] = Dim::Symbolic(axis);
         }
         if name == "router" {
             shape[0] = Dim::Symbolic(axis);
         }
-        let id = graph.create_named_value(name, value.dtype, shape);
+        let id = graph.create_named_value(name, value.dtype(), shape);
         graph.add_input(id);
         inputs.push(Some(id));
     }
-    let output_id = node.outputs.first().copied().flatten().ok_or_else(|| {
+    let output_id = node.outputs().first().copied().flatten().ok_or_else(|| {
         reject("cold fused Routed node has no output value; cannot export dynamic benchmark graph")
     })?;
     let value = source.value(output_id);
-    let mut shape = value.shape.clone();
+    let mut shape = value.shape().to_vec();
     shape[1] = Dim::Symbolic(axis);
-    let output = graph.create_named_value("y", value.dtype, shape);
+    let output = graph.create_named_value("y", value.dtype(), shape);
     let mut lowered = Node::new(NodeId(0), &node.op_type, inputs, vec![output]);
-    lowered.domain = node.domain.clone();
+    lowered.set_domain(node.domain());
     lowered.attributes = node.attributes.clone();
     graph.insert_node(lowered);
     graph.add_output(output);
@@ -672,7 +665,7 @@ fn workload(c: &Config, rows: usize, route: &str, banks: &Data) -> Result<Worklo
         }
     }
     let mut graph = unfused_reference(&data.graph, data.banks);
-    let selected = graph.outputs.len();
+    let selected = graph.outputs().len();
     graph.add_output(data.selected);
     let mut oracle = InferenceSession::from_graph(graph)?;
     let inputs = [

@@ -74,17 +74,15 @@ impl CapacityPair {
     pub(super) fn with_logical_prefix(mut self) -> Result<Self, String> {
         for model in [&mut self.old, &mut self.new] {
             logical_prefix::lower(&mut model.graph, model.max_sequence_length)?;
-            let inline_bytes =
-                model
-                    .graph
-                    .initializers()
-                    .values()
-                    .try_fold(0usize, |total, weight| match weight {
-                        onnx_runtime_ir::WeightRef::Inline(value) => {
-                            total.checked_add(value.data.len())
-                        }
-                        _ => Some(total),
-                    });
+            let inline_bytes = model.graph.initializers().values().try_fold(
+                0usize,
+                |total, weight| match weight {
+                    onnx_runtime_ir::WeightRef::Inline(value) => {
+                        total.checked_add(value.data.len())
+                    }
+                    _ => Some(total),
+                },
+            );
             if model.graph.nodes().len() > self.max_nodes
                 || inline_bytes.is_none_or(|bytes| bytes > self.max_inline_bytes)
             {

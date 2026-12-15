@@ -132,8 +132,7 @@ mod tests {
                 vec![local_out],
             ));
             enclosing.add_output(local_out);
-            enclosing
-                .set_subgraph(inner, "then_branch", body);
+            enclosing.set_subgraph(inner, "then_branch", body);
             body = enclosing;
         }
         graph.set_subgraph(owner, "then_branch", body);

@@ -345,7 +345,7 @@ fn real_dense_session_funds_native_or_retains_generic_without_warm_issuer_calls(
             for op in ["Gemm", "MatMul"] {
                 let make_graph = || {
                     let mut graph = Graph::new();
-                    graph.opset_imports.insert(String::new(), 17);
+                    graph.set_opset_import("", 17);
                     let a = graph.create_named_value("a", DataType::Float32, static_shape([2, 16]));
                     let b = graph.create_named_value("b", DataType::Float32, static_shape([16, 3]));
                     let y = graph.create_named_value("y", DataType::Float32, static_shape([2, 3]));

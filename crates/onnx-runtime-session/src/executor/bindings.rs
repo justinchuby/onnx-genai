@@ -132,7 +132,9 @@ pub(super) fn collect_workspace_inventory(
             {
                 out.push(format!(
                     "{prefix}node#{} '{}::{}'",
-                    id.0, node.domain(), node.op_type
+                    id.0,
+                    node.domain(),
+                    node.op_type
                 ));
                 witness.get_or_insert_with(|| WorkspaceSite {
                     scope: scope.clone(),
@@ -667,13 +669,18 @@ impl Executor {
         if policy == WorkspaceCollectionPolicy::ExecutionExact {
             return Ok(PlannedInputShape::Deferred(format!(
                 "node #{} ('{}::{}') input {index} value#{} has no exact runtime shape; defer workspace planning until its live metadata is available",
-                node_id.0, node.domain(), node.op_type, value.0
+                node_id.0,
+                node.domain(),
+                node.op_type,
+                value.0
             )));
         }
         let Some(shape) = self.value_shapes.get(&value).and_then(Option::as_ref) else {
             return Ok(PlannedInputShape::Deferred(format!(
                 "node #{} ('{}::{}') input {index} has unknown rank/shape; resolve runtime bindings before admission",
-                node_id.0, node.domain(), node.op_type
+                node_id.0,
+                node.domain(),
+                node.op_type
             )));
         };
         let mut dims = Vec::with_capacity(shape.len());
@@ -705,7 +712,9 @@ impl Executor {
                              axis bounded by max_seq_len/KV capacity nor an axis with a configured \
                              maximum — its extent is genuinely unknown, so reserving against a \
                              guess would under-reserve",
-                            node_id.0, node.domain(), node.op_type
+                            node_id.0,
+                            node.domain(),
+                            node.op_type
                         )));
                     }
                 }
@@ -1130,7 +1139,9 @@ impl Executor {
                     eprintln!(
                         "[onnx-genai-workspace] node {} ('{}::{}') input {index} \
                          over-reserved against bounded axis: dims={dims:?} bounds={applied:?}",
-                        node_id.0, node.domain(), node.op_type
+                        node_id.0,
+                        node.domain(),
+                        node.op_type
                     );
                 }
             }
@@ -1262,7 +1273,8 @@ impl Executor {
                     node.id(),
                     format!(
                         "('{}::{}') requires live tensor bindings or runtime values",
-                        node.domain(), node.op_type
+                        node.domain(),
+                        node.op_type
                     ),
                 ));
                 return Ok(WorkspaceSitePreparation::Deferred(pending));
@@ -1510,7 +1522,8 @@ impl Executor {
                             node.id(),
                             format!(
                                 "('{}::{}') requires live tensor bindings or runtime values",
-                                node.domain(), node.op_type
+                                node.domain(),
+                                node.op_type
                             ),
                         ),
                     ]));
@@ -2634,7 +2647,9 @@ fn workspace_output_metadata(
                         dtype: bound.dtype,
                         shape: std::borrow::Cow::Owned(bound.shape.clone()),
                     },
-                    _ => OutputMetadata::Unresolved { dtype: spec.dtype() },
+                    _ => OutputMetadata::Unresolved {
+                        dtype: spec.dtype(),
+                    },
                 },
                 Some(shape) => {
                     let shape = external

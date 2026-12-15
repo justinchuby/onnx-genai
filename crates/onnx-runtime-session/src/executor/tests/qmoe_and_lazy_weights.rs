@@ -1530,7 +1530,7 @@ fn sealed_bqmoe_session_graph() -> Graph {
     }
 
     let mut graph = Graph::new();
-    graph.opset_imports.insert("pkg.nxrt._private".into(), 1);
+    graph.set_opset_import("pkg.nxrt._private", 1);
     let x = graph.create_named_value("x", DataType::Float32, static_shape([1, 32]));
     graph.add_input(x);
     let router = graph.create_named_value("router", DataType::Float32, static_shape([1, 2]));
@@ -1574,7 +1574,7 @@ fn sealed_bqmoe_session_graph() -> Graph {
         ],
         vec![output],
     );
-    node.domain = "pkg.nxrt._private".into();
+    node.set_domain("pkg.nxrt._private");
     node.attributes.insert("k".into(), Attribute::Int(2));
     node.attributes.insert(
         "activation_type".into(),
@@ -1673,7 +1673,7 @@ fn unique_28_bfloat16_executes_in_strict_cuda_session() {
     // test_unique_bfloat16_sorted_without_axis, with concrete fixture output
     // extents because the standalone executor preallocates leaf outputs.
     let mut graph = Graph::new();
-    graph.opset_imports.insert(String::new(), 28);
+    graph.set_opset_import("", 28);
     let input_id = graph.create_named_value("x", DataType::BFloat16, static_shape([6]));
     graph.add_input(input_id);
     let outputs = [
@@ -2804,7 +2804,7 @@ fn glm52_real_gated_top8_runs_through_production_session_with_f64_oracle() {
 
     fn real_graph(path: &std::path::Path, case: &Case) -> (Graph, [ValueId; 3]) {
         let mut graph = Graph::new();
-        graph.opset_imports.insert("pkg.nxrt._private".into(), 1);
+        graph.set_opset_import("pkg.nxrt._private", 1);
         let rows = graph.intern_symbol("rows");
         let x = graph.create_named_value(
             "x",
@@ -2862,7 +2862,7 @@ fn glm52_real_gated_top8_runs_through_production_session_with_f64_oracle() {
             ],
             vec![output],
         );
-        node.domain = "pkg.nxrt._private".into();
+        node.set_domain("pkg.nxrt._private");
         node.attributes.insert("k".into(), Attribute::Int(K as i64));
         node.attributes.insert(
             "activation_type".into(),
@@ -2913,7 +2913,7 @@ fn glm52_real_gated_top8_runs_through_production_session_with_f64_oracle() {
     ) -> Vec<f64> {
         let banks = weights.map(|value| {
             store
-                .bytes(graph.initializers.get(&value).unwrap())
+                .bytes(graph.initializer(value).unwrap())
                 .unwrap()
         });
         let gate_stride = projection_len(case.gate_format, I, H) / EXPERTS;
@@ -4809,8 +4809,8 @@ fn static_qmoe_with_optional_decline_tail(include_decline_tail: bool) -> Graph {
     }
 
     let mut graph = Graph::new();
-    graph.opset_imports.insert(String::new(), 17);
-    graph.opset_imports.insert("com.microsoft".into(), 1);
+    graph.set_opset_import("", 17);
+    graph.set_opset_import("com.microsoft", 1);
     let hidden = graph.create_named_value("hidden", DataType::Float32, static_shape([4]));
     let router = graph.create_named_value("router", DataType::Float32, static_shape([4]));
     graph.add_input(hidden);
@@ -4840,7 +4840,7 @@ fn static_qmoe_with_optional_decline_tail(include_decline_tail: bool) -> Graph {
         ],
         vec![qmoe_output],
     );
-    qmoe.domain = "com.microsoft".into();
+    qmoe.set_domain("com.microsoft");
     for (name, value) in [
         ("expert_weight_bits", Attribute::Int(4)),
         ("block_size", Attribute::Int(16)),

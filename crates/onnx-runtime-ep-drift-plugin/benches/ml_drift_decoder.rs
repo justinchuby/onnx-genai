@@ -51,7 +51,8 @@ fn decoder_dimensions(
         if value.shape().len() != expected_rank || value.dtype() != dtype {
             return Err(invalid(format!(
                 "decoder input {name:?} needs rank {expected_rank} and {dtype:?}, got {:?} {:?}",
-                value.shape(), value.dtype()
+                value.shape(),
+                value.dtype()
             ))
             .into());
         }
@@ -68,7 +69,8 @@ fn decoder_dimensions(
         if value.shape().len() != rank || value.dtype() != DataType::Float32 {
             return Err(invalid(format!(
                 "decoder output {name:?} needs rank {rank} FP32, got {:?} {:?}",
-                value.shape(), value.dtype()
+                value.shape(),
+                value.dtype()
             ))
             .into());
         }

@@ -33,9 +33,7 @@ struct Spec {
 
 impl Spec {
     fn parse(node: &Node) -> Result<Self> {
-        if !matches!(node.inputs(), [Some(_), Some(_)])
-            || !matches!(node.outputs(), [Some(_)])
-        {
+        if !matches!(node.inputs(), [Some(_), Some(_)]) || !matches!(node.outputs(), [Some(_)]) {
             return Err(failure("expected two present inputs and one output"));
         }
         let flag = |name| match node.attr(name) {

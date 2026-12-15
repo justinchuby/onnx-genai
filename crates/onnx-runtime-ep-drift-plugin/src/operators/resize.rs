@@ -109,7 +109,8 @@ pub(super) fn parse(node: &Node, opset: u64, rank: usize) -> Option<Sampling> {
 }
 
 pub(super) fn supports(node: &Node, dtypes: &[DataType], opset: u64) -> bool {
-    if dtypes.first().copied().and_then(storage_mode).is_none() || dtypes.len() != node.inputs().len()
+    if dtypes.first().copied().and_then(storage_mode).is_none()
+        || dtypes.len() != node.inputs().len()
     {
         return false;
     }

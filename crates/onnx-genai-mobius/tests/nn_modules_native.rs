@@ -393,7 +393,11 @@ fn module_foreign_input_refuses_before_coarse_node_limit_then_native_retry() {
     task.output("linear", &output).unwrap();
     let graph = task.finish().unwrap();
     assert_eq!(graph.num_nodes(), 1, "only the retry's Gemm");
-    assert_eq!(graph.initializers().len(), 1, "only healthy source parameter");
+    assert_eq!(
+        graph.initializers().len(),
+        1,
+        "only healthy source parameter"
+    );
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("parameters.safetensors");
     fixture.write(&path);
@@ -445,7 +449,11 @@ fn unpacked_parameter_geometry_refuses_before_registration_then_native_retry() {
     task.output("linear", &output).unwrap();
     let graph = task.finish().unwrap();
     assert_eq!(graph.num_nodes(), 1, "only the retry's Gemm");
-    assert_eq!(graph.initializers().len(), 1, "only healthy source parameter");
+    assert_eq!(
+        graph.initializers().len(),
+        1,
+        "only healthy source parameter"
+    );
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("parameters.safetensors");
     fixture.write(&path);
@@ -946,7 +954,12 @@ fn non_affine_layer_norm_and_original_head_scales_execute_with_one_shared_scalar
         vec![4],
         "shared scalar unit, not a counterfeit original norm parameter or feature-sized vector"
     );
-    assert!(graph.nodes().iter().all(|(_, node)| node.op_type != "Expand"));
+    assert!(
+        graph
+            .nodes()
+            .iter()
+            .all(|(_, node)| node.op_type != "Expand")
+    );
     let directory = tempfile::tempdir().unwrap();
     let path = directory.path().join("norms.safetensors");
     fixture.write(&path);

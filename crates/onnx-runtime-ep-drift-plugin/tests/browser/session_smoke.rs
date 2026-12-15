@@ -11,7 +11,7 @@ mod decoder_smoke;
 
 fn run_qmoe(provider: Arc<PluginExecutionProvider>) -> Result<(), Box<dyn std::error::Error>> {
     let mut graph = Graph::new();
-    graph.opset_imports.insert("com.microsoft".into(), 1);
+    graph.set_opset_import("com.microsoft", 1);
     let x = graph.create_named_value("x", DataType::Float32, static_shape([1, 1]));
     let router = graph.create_named_value("router", DataType::Float32, static_shape([1, 2]));
     let y = graph.create_named_value("y", DataType::Float32, static_shape([1, 1]));
@@ -48,7 +48,7 @@ fn run_qmoe(provider: Arc<PluginExecutionProvider>) -> Result<(), Box<dyn std::e
         ],
         vec![y],
     );
-    node.domain = "com.microsoft".into();
+    node.set_domain("com.microsoft");
     node.attributes
         .insert("normalize_routing_weights".into(), Attribute::Int(1));
     graph.insert_node(node);
@@ -57,10 +57,10 @@ fn run_qmoe(provider: Arc<PluginExecutionProvider>) -> Result<(), Box<dyn std::e
         .model_graph(graph, Arc::new(WeightStore::new()))
         .execution_provider(provider)
         .build()?;
-    if session.graph().nodes.len() != 1
+    if session.graph().nodes().len() != 1
         || !session
             .graph()
-            .nodes
+            .nodes()
             .values()
             .any(|node| node.op_type == "NativePluginFused")
     {
@@ -86,8 +86,8 @@ fn run_sum_to_shape(
     provider: Arc<PluginExecutionProvider>,
 ) -> Result<(), Box<dyn std::error::Error>> {
     let mut graph = Graph::new();
-    graph.opset_imports.insert(String::new(), 24);
-    graph.opset_imports.insert("pkg.onnax".into(), 1);
+    graph.set_opset_import("", 24);
+    graph.set_opset_import("pkg.onnax", 1);
     let gradient = graph.create_named_value("gradient", DataType::Float32, static_shape([2, 2]));
     let target = graph.create_named_value("target", DataType::Int64, static_shape([2]));
     let output = graph.create_named_value("output", DataType::Float32, static_shape([1, 2]));
@@ -100,7 +100,7 @@ fn run_sum_to_shape(
         vec![Some(gradient), Some(target)],
         vec![output],
     );
-    op.domain = "pkg.onnax".into();
+    op.set_domain("pkg.onnax");
     graph.insert_node(op);
     let mut model = encode_model_proto(&Model::new(&graph))?;
     model
@@ -113,7 +113,7 @@ fn run_sum_to_shape(
         .build()?;
     let compiled: Vec<_> = session
         .graph()
-        .nodes
+        .nodes()
         .values()
         .map(|node| node.op_type.as_str())
         .collect();
@@ -138,7 +138,7 @@ fn run_grouped_matmul(
     provider: Arc<PluginExecutionProvider>,
 ) -> Result<(), Box<dyn std::error::Error>> {
     let mut graph = Graph::new();
-    graph.opset_imports.insert(String::new(), 29);
+    graph.set_opset_import("", 29);
     let dtype = DataType::Float32;
     let x = graph.create_named_value("x", dtype, static_shape([1, 2]));
     let weights = graph.create_named_value("weights", dtype, static_shape([2, 2, 1]));
@@ -161,7 +161,7 @@ fn run_grouped_matmul(
         .build()?;
     let compiled: Vec<_> = session
         .graph()
-        .nodes
+        .nodes()
         .values()
         .map(|node| node.op_type.as_str())
         .collect();
@@ -306,7 +306,7 @@ fn run_packed_top_k(
     let k = Tensor::from_i64(&[1], &[3])?;
     for (dtype, data, expected) in cases {
         let mut graph = Graph::new();
-        graph.opset_imports.insert(String::new(), 24);
+        graph.set_opset_import("", 24);
         let x = graph.create_named_value("x", dtype, static_shape([5]));
         let count = graph.create_named_value("k", DataType::Int64, static_shape([1]));
         let values = graph.create_named_value("values", dtype, static_shape([3]));
@@ -364,7 +364,7 @@ fn run_packed_trilu(
         let input = Tensor::from_raw(dtype, shape.to_vec(), &bytes)?;
         for upper in [false, true] {
             let mut graph = Graph::new();
-            graph.opset_imports.insert(String::new(), 14);
+            graph.set_opset_import("", 14);
             let x = graph.create_named_value("x", dtype, static_shape(shape));
             let k = graph.create_named_value("k", DataType::Int64, static_shape([]));
             let y = graph.create_named_value("y", dtype, static_shape(shape));
@@ -379,10 +379,10 @@ fn run_packed_trilu(
                 .model_graph(graph, Arc::new(WeightStore::new()))
                 .execution_provider(provider.clone())
                 .build()?;
-            if session.graph().nodes.len() != 1
+            if session.graph().nodes().len() != 1
                 || !session
                     .graph()
-                    .nodes
+                    .nodes()
                     .values()
                     .all(|node| node.op_type == "NativePluginFused")
             {
@@ -426,7 +426,7 @@ fn run_packed_log_softmax(
     provider: Arc<PluginExecutionProvider>,
 ) -> Result<(), Box<dyn std::error::Error>> {
     let mut graph = Graph::new();
-    graph.opset_imports.insert(String::new(), 13);
+    graph.set_opset_import("", 13);
     let dtype = DataType::Float16;
     let x = graph.create_named_value("x", dtype, static_shape([2, 2]));
     let y = graph.create_named_value("y", dtype, static_shape([2, 2]));
@@ -463,7 +463,7 @@ fn run_packed_rms_normalization(
     provider: Arc<PluginExecutionProvider>,
 ) -> Result<(), Box<dyn std::error::Error>> {
     let mut graph = Graph::new();
-    graph.opset_imports.insert(String::new(), 23);
+    graph.set_opset_import("", 23);
     let x = graph.create_named_value("x", DataType::Float16, static_shape([1, 3]));
     let scale = graph.create_named_value("scale", DataType::BFloat16, static_shape([3]));
     let y = graph.create_named_value("y", DataType::BFloat16, static_shape([1, 3]));
@@ -514,7 +514,7 @@ fn run_image_decoder(
     provider: Arc<PluginExecutionProvider>,
 ) -> Result<(), Box<dyn std::error::Error>> {
     let mut graph = Graph::new();
-    graph.opset_imports.insert(String::new(), 20);
+    graph.set_opset_import("", 20);
     let bytes = graph.intern_symbol("encoded_bytes");
     let height = graph.intern_symbol("height");
     let width = graph.intern_symbol("width");
@@ -563,7 +563,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
         return decoder_smoke::run();
     }
     let mut graph = Graph::new();
-    graph.opset_imports.insert(String::new(), 18);
+    graph.set_opset_import("", 18);
     let x = graph.create_named_value("x", DataType::Float32, static_shape([4]));
     let y = graph.create_named_value("y", DataType::Float32, static_shape([4]));
     let z = graph.create_named_value("z", DataType::Float32, static_shape([4]));
@@ -600,7 +600,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
         .build()?;
     let compiled: Vec<_> = session
         .graph()
-        .nodes
+        .nodes()
         .values()
         .map(|node| node.op_type.as_str())
         .collect();

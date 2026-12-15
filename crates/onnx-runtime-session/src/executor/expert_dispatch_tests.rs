@@ -233,8 +233,11 @@ pub(super) fn check_affine_expert_source(use_mlx: bool, funded: bool) {
             nested_graph.add_input(input);
         }
         let result = fused.value(fused.outputs()[0]);
-        let output =
-            nested_graph.create_named_value("nested_output", result.dtype(), result.shape().to_vec());
+        let output = nested_graph.create_named_value(
+            "nested_output",
+            result.dtype(),
+            result.shape().to_vec(),
+        );
         nested_graph.add_output(output);
         let owner = nested_graph.insert_node(Node::new(
             NodeId(0),
@@ -244,10 +247,8 @@ pub(super) fn check_affine_expert_source(use_mlx: bool, funded: bool) {
         ));
         let mut branch = fused.clone();
         branch.set_inputs(vec![]);
-        nested_graph
-            .set_subgraph(owner, "then_branch", branch.clone());
-        nested_graph
-            .set_subgraph(owner, "else_branch", branch);
+        nested_graph.set_subgraph(owner, "then_branch", branch.clone());
+        nested_graph.set_subgraph(owner, "else_branch", branch);
         let nested = build_session(nested_graph, configured);
         Some((kernel, executor, nested))
     };
@@ -300,9 +301,10 @@ pub(super) fn check_affine_expert_source(use_mlx: bool, funded: bool) {
                                 // deliberately zero down-projection expert.
                                 // Native experts remain nonzero, with the full
                                 // original standard graph as the final-Y oracle.
-                                let blocks = fused.value(source_node.inputs()[6].unwrap()).shape()[2]
-                                    .as_static()
-                                    .unwrap();
+                                let blocks = fused.value(source_node.inputs()[6].unwrap()).shape()
+                                    [2]
+                                .as_static()
+                                .unwrap();
                                 let block = (i % shape[2]) / (shape[2] / blocks);
                                 let zero = [
                                     6 + iteration as u8,

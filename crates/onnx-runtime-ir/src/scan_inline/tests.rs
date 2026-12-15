@@ -315,7 +315,11 @@ fn lowers_single_trip_scan_to_straight_line_body() {
 /// Assert two graphs are structurally identical for the properties the
 /// transform is supposed to preserve on a no-op.
 fn assert_unchanged(before: &Graph, after: &Graph) {
-    assert_eq!(before.nodes().len(), after.nodes().len(), "node count changed");
+    assert_eq!(
+        before.nodes().len(),
+        after.nodes().len(),
+        "node count changed"
+    );
     assert_eq!(
         before.values().len(),
         after.values().len(),
@@ -367,7 +371,10 @@ fn leaves_non_recurrent_scan_untouched() {
     g.add_output(y);
 
     let out = inline_single_trip_scan_bodies(&g);
-    assert!(out.nodes().contains(scan), "non-recurrent Scan must survive");
+    assert!(
+        out.nodes().contains(scan),
+        "non-recurrent Scan must survive"
+    );
     assert_unchanged(&g, &out);
 }
 

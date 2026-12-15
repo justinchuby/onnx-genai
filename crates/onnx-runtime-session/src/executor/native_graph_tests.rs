@@ -747,8 +747,11 @@ fn native_control_flow_fuses_standard_grouped_matmul_moe_inside_selected_bodies(
         }
         body.set_inputs(Vec::new());
         let source_output = body.value(body.outputs()[0]);
-        let output =
-            graph.create_named_value("result", source_output.dtype(), source_output.shape().to_vec());
+        let output = graph.create_named_value(
+            "result",
+            source_output.dtype(),
+            source_output.shape().to_vec(),
+        );
         graph.add_output(output);
         let node = graph.insert_node(Node::new(
             NodeId(0),
@@ -766,8 +769,7 @@ fn native_control_flow_fuses_standard_grouped_matmul_moe_inside_selected_bodies(
         ));
         negative.set_outputs(vec![negated]);
         graph.set_subgraph(node, "then_branch", body);
-        graph
-            .set_subgraph(node, "else_branch", negative);
+        graph.set_subgraph(node, "else_branch", negative);
         let ep = provider(Arc::new(WeightStore::new()));
         let kernel = compile(&graph, node, &ep);
         let mut first_output = None;
@@ -873,13 +875,17 @@ fn native_control_flow_fuses_standard_grouped_matmul_moe_inside_selected_bodies(
                 "{formats:?}, {branch}: each body must contain exactly one fused routed region"
             );
             assert_eq!(fused[0].domain(), onnx_runtime_ir::RUNTIME_DOMAIN);
-            let target = plan
-                .graph
-                .node(plan.graph.value(plan.graph.outputs()[0]).producer().unwrap());
+            let target = plan.graph.node(
+                plan.graph
+                    .value(plan.graph.outputs()[0])
+                    .producer()
+                    .unwrap(),
+            );
             if branch.name == "else_branch" {
                 assert_eq!(target.op_type, "Neg");
                 assert_eq!(
-                    target.inputs()[0], fused[0].outputs()[0],
+                    target.inputs()[0],
+                    fused[0].outputs()[0],
                     "the fusion must feed the remaining branch consumer"
                 );
             } else {

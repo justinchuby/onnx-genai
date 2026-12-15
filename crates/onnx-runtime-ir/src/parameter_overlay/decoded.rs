@@ -455,7 +455,10 @@ mod tests {
             .node_mut(mm)
             .attributes_mut()
             .remove(crate::packed_arithmetic::ATTRIBUTE);
-        graph.node_mut(mm).attributes_mut().remove("block_layout_version");
+        graph
+            .node_mut(mm)
+            .attributes_mut()
+            .remove("block_layout_version");
         graph
             .node_mut(mm)
             .attributes_mut()

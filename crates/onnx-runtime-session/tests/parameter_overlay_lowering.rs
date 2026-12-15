@@ -510,28 +510,31 @@ fn loaded_parameter_identity_uses_declared_metadata_and_preserves_unicode_proven
     };
     let mut graph = model(case, &[1., 2., 3., 4., 5., 6.]).0;
     let source = *graph.initializers().keys().next().unwrap();
-    graph.value_mut(source).set_name(Some("opaque.initializer.73".into()));
-    let property = "producer.original.parameter";
-    let identity = "模块.矩阵.weight";
-    graph.value_mut(source).initializer_metadata_props_mut().push(
-        onnx_runtime_ir::onnx::StringStringEntryProto {
-            key: property.into(),
-            value: identity.into(),
-        },
-    );
-    graph.value_mut(source).initializer_metadata_props_mut().push(
-        onnx_runtime_ir::onnx::StringStringEntryProto {
-            key: "producer.saved.axes".into(),
-            value: "in_out".into(),
-        },
-    );
     graph
         .value_mut(source)
-        .metadata_props_mut()
+        .set_name(Some("opaque.initializer.73".into()));
+    let property = "producer.original.parameter";
+    let identity = "模块.矩阵.weight";
+    graph
+        .value_mut(source)
+        .initializer_metadata_props_mut()
         .push(onnx_runtime_ir::onnx::StringStringEntryProto {
+            key: property.into(),
+            value: identity.into(),
+        });
+    graph
+        .value_mut(source)
+        .initializer_metadata_props_mut()
+        .push(onnx_runtime_ir::onnx::StringStringEntryProto {
+            key: "producer.saved.axes".into(),
+            value: "in_out".into(),
+        });
+    graph.value_mut(source).metadata_props_mut().push(
+        onnx_runtime_ir::onnx::StringStringEntryProto {
             key: "export.note".into(),
             value: "保留此来源".into(),
-        });
+        },
+    );
     let bytes =
         onnx_runtime_loader::encode_model(&onnx_runtime_loader::Model::new(&graph)).unwrap();
     let loaded = onnx_runtime_loader::load_model_ir_bytes(
@@ -615,12 +618,13 @@ fn parameter_source_identity_rejects_conflicts_ambiguity_and_same_backing_aliase
         property: property.into(),
         name: "saved.weight".into(),
     };
-    graph.value_mut(source).initializer_metadata_props_mut().push(
-        onnx_runtime_ir::onnx::StringStringEntryProto {
+    graph
+        .value_mut(source)
+        .initializer_metadata_props_mut()
+        .push(onnx_runtime_ir::onnx::StringStringEntryProto {
             key: property.into(),
             value: "saved.weight".into(),
-        },
-    );
+        });
     assert_eq!(
         resolve_parameter_sources(&graph, std::slice::from_ref(&query)).unwrap(),
         ["arbitrary.source.weight"]

@@ -525,8 +525,7 @@ impl Region {
         for store in self.stores {
             graph.remove_node(store);
         }
-        graph
-            .ensure_opset_import(crate::RUNTIME_DOMAIN, 1);
+        graph.ensure_opset_import(crate::RUNTIME_DOMAIN, 1);
         graph.replace_node(self.source.id, self.replacement);
         for (shape, target) in self.output_shape_users {
             graph.replace_input(shape, 0, Some(target));
@@ -658,7 +657,12 @@ mod tests {
             assert_eq!(f.graph.node(f.shape_past).inputs[0], Some(f.past));
             assert_eq!(f.graph.node(f.shape_present).inputs[0], Some(f.present));
             assert!(f.graph.try_node(f.past_load).is_none());
-            assert!(f.graph.nodes().iter().all(|(_, node)| node.op_type != "Cast"));
+            assert!(
+                f.graph
+                    .nodes()
+                    .iter()
+                    .all(|(_, node)| node.op_type != "Cast")
+            );
         }
     }
 

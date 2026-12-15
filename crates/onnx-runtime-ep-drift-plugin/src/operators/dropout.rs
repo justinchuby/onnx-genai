@@ -132,7 +132,8 @@ fn failure(reason: impl std::fmt::Display) -> EpError {
 
 impl Kernel for DropoutKernel {
     fn execute(&self, inputs: &[TensorView], outputs: &mut [TensorMut]) -> Result<()> {
-        if inputs.len() != self.spec.shapes.len() || outputs.len() != self.spec.node.outputs().len() {
+        if inputs.len() != self.spec.shapes.len() || outputs.len() != self.spec.node.outputs().len()
+        {
             return Err(failure("tensor slots differ from the compiled signature"));
         }
         let data = &inputs[0];

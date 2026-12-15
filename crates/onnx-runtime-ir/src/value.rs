@@ -467,7 +467,13 @@ mod tests {
             DataType::Float32,
             vec![Dim::Symbolic(sym), Dim::Static(4)],
         );
-        value.map_shape_dims(|d| if d == Dim::Symbolic(sym) { Dim::Static(16) } else { d });
+        value.map_shape_dims(|d| {
+            if d == Dim::Symbolic(sym) {
+                Dim::Static(16)
+            } else {
+                d
+            }
+        });
         assert_eq!(value.tensor_shape(), Some(&static_shape([16, 4])));
 
         // Unknown-rank values remain unknown after mapping.

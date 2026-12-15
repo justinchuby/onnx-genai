@@ -296,15 +296,15 @@ fn cuda_optional_preserves_sequence_payload_residency() {
         &[],
         None,
     );
-    g.value_mut(get).name = Some("out".into());
-    g.value_mut(get).declared_type = Some(TypeProto {
+    g.value_mut(get).set_name(Some("out".into()));
+    g.value_mut(get).set_declared_type(Some(TypeProto {
         value: Some(type_proto::Value::SequenceType(Box::new(
             type_proto::Sequence {
                 elem_type: Some(Box::new(tensor_type())),
             },
         ))),
         ..Default::default()
-    });
+    }));
     g.add_output(get);
     let model = encode_model(&Model::new(&g)).unwrap();
     let mut session = InferenceSession::builder()

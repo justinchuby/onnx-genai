@@ -815,8 +815,7 @@ fn graphs_attribute_encodes_every_indexed_body() {
     );
     let node_id = graph.insert_node(node);
     graph.set_subgraph(node_id, GraphAttribute::element("bodies", 0), body("Relu"));
-    graph
-        .set_subgraph(node_id, GraphAttribute::element("bodies", 1), body("Neg"));
+    graph.set_subgraph(node_id, GraphAttribute::element("bodies", 1), body("Neg"));
     graph.add_output(y);
 
     let proto = encode_model_proto(&Model::new(&graph)).expect("encode Graphs attribute");

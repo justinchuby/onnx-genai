@@ -108,7 +108,8 @@ pub(super) fn lower(graph: &mut Graph, node: &Node) -> Result<Node, String> {
         None
     };
     if let Some(sinks) = sinks {
-        if graph.value(sinks).dtype() != DataType::Float32 || shape(graph, sinks, "sinks")? != [heads]
+        if graph.value(sinks).dtype() != DataType::Float32
+            || shape(graph, sinks, "sinks")? != [heads]
         {
             return Err(format!("SoftMax sinks must be FLOAT with shape [{heads}]"));
         }

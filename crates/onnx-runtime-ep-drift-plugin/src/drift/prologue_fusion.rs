@@ -1305,8 +1305,7 @@ pub(super) fn match_ngram_hash(
                 internal_nodes.insert(where_id);
                 internal_vals.insert(sh_val);
 
-                let [Some(cond_val), Some(prev_val), Some(eos_val)] = where_node.inputs()
-                else {
+                let [Some(cond_val), Some(prev_val), Some(eos_val)] = where_node.inputs() else {
                     return None;
                 };
                 let eos = read_const_i64_scalar(graph, *eos_val)?;

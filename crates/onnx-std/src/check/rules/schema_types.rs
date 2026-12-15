@@ -1025,7 +1025,10 @@ fn check_graph_schemas(
             continue;
         };
         let Some(schema) = ctx.schemas().lookup(&node.op_type, node.domain(), opset) else {
-            let reason = if ctx.schemas().contains_operator(&node.op_type, node.domain()) {
+            let reason = if ctx
+                .schemas()
+                .contains_operator(&node.op_type, node.domain())
+            {
                 format!("has no schema valid at opset {opset}")
             } else {
                 "is not present in the schema registry".to_string()
@@ -1095,7 +1098,8 @@ fn check_node_arity(
         ));
     }
     for (index, spec) in schema.inputs.iter().enumerate() {
-        if !spec.optional && !spec.variadic && node.inputs().get(index).is_some_and(Option::is_none) {
+        if !spec.optional && !spec.variadic && node.inputs().get(index).is_some_and(Option::is_none)
+        {
             violations.push(node_violation(
                 rule_id,
                 graph_name,
@@ -1121,7 +1125,9 @@ fn check_node_arity(
         .sum();
     let max_outputs =
         (!schema.outputs.iter().any(|spec| spec.variadic)).then_some(schema.outputs.len());
-    if node.outputs().len() < min_outputs || max_outputs.is_some_and(|max| node.outputs().len() > max) {
+    if node.outputs().len() < min_outputs
+        || max_outputs.is_some_and(|max| node.outputs().len() > max)
+    {
         violations.push(node_violation(
             rule_id,
             graph_name,

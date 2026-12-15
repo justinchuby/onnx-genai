@@ -307,21 +307,21 @@ fn verify_signal_fixture(name: &str, model: &onnx_std::Model) {
     use onnx_runtime_ir::DataType;
 
     assert_eq!(model.metadata.ir_version, 11);
-    assert_eq!(model.graph.opset_imports.get("").copied(), Some(24));
-    assert!(model.graph.initializers.is_empty());
+    assert_eq!(model.graph.opset_imports().get("").copied(), Some(24));
+    assert!(model.graph.initializers().is_empty());
     assert_eq!(
-        model.graph.inputs.len(),
+        model.graph.inputs().len(),
         3,
         "{name}: signal plus two device-resident scalar operands"
     );
-    assert_eq!(model.graph.outputs.len(), 1);
-    let input = model.graph.value(model.graph.inputs[0]);
-    let output = model.graph.value(model.graph.outputs[0]);
+    assert_eq!(model.graph.outputs().len(), 1);
+    let input = model.graph.value(model.graph.inputs()[0]);
+    let output = model.graph.value(model.graph.outputs()[0]);
     assert_eq!(input.name.as_deref(), Some("X"));
-    assert_eq!(input.dtype, DataType::Float32);
+    assert_eq!(input.dtype(), DataType::Float32);
     assert_eq!(output.name.as_deref(), Some("Y"));
-    assert_eq!(output.dtype, DataType::Float32);
-    let nodes: Vec<_> = model.graph.nodes.iter().map(|(_, node)| node).collect();
+    assert_eq!(output.dtype(), DataType::Float32);
+    let nodes: Vec<_> = model.graph.nodes().iter().map(|(_, node)| node).collect();
     let signal_op = if name == "dft_device_shape" {
         "DFT"
     } else {
@@ -338,20 +338,20 @@ fn verify_squeeze_fixture(model: &onnx_std::Model) {
     use onnx_runtime_ir::DataType;
 
     assert_eq!(model.metadata.ir_version, 11);
-    assert_eq!(model.graph.opset_imports.get("").copied(), Some(24));
-    assert!(model.graph.initializers.is_empty());
-    assert_eq!(model.graph.inputs.len(), 2);
-    assert_eq!(model.graph.outputs.len(), 1);
-    let input = model.graph.value(model.graph.inputs[0]);
-    let axes = model.graph.value(model.graph.inputs[1]);
-    let output = model.graph.value(model.graph.outputs[0]);
+    assert_eq!(model.graph.opset_imports().get("").copied(), Some(24));
+    assert!(model.graph.initializers().is_empty());
+    assert_eq!(model.graph.inputs().len(), 2);
+    assert_eq!(model.graph.outputs().len(), 1);
+    let input = model.graph.value(model.graph.inputs()[0]);
+    let axes = model.graph.value(model.graph.inputs()[1]);
+    let output = model.graph.value(model.graph.outputs()[0]);
     assert_eq!(input.name.as_deref(), Some("X"));
-    assert_eq!(input.dtype, DataType::Float32);
+    assert_eq!(input.dtype(), DataType::Float32);
     assert_eq!(axes.name.as_deref(), Some("axes_input"));
-    assert_eq!(axes.dtype, DataType::Int64);
+    assert_eq!(axes.dtype(), DataType::Int64);
     assert_eq!(output.name.as_deref(), Some("Y"));
-    assert_eq!(output.dtype, DataType::Float32);
-    let nodes: Vec<_> = model.graph.nodes.iter().map(|(_, node)| node).collect();
+    assert_eq!(output.dtype(), DataType::Float32);
+    let nodes: Vec<_> = model.graph.nodes().iter().map(|(_, node)| node).collect();
     assert!(nodes.iter().any(|node| node.op_type == "Identity"));
     assert!(nodes.iter().any(|node| node.op_type == "Squeeze"));
 }
@@ -360,20 +360,20 @@ fn verify_reduce_sum_fixture(model: &onnx_std::Model) {
     use onnx_runtime_ir::DataType;
 
     assert_eq!(model.metadata.ir_version, 11);
-    assert_eq!(model.graph.opset_imports.get("").copied(), Some(24));
-    assert!(model.graph.initializers.is_empty());
-    assert_eq!(model.graph.inputs.len(), 2);
-    assert_eq!(model.graph.outputs.len(), 1);
-    let input = model.graph.value(model.graph.inputs[0]);
-    let axes = model.graph.value(model.graph.inputs[1]);
-    let output = model.graph.value(model.graph.outputs[0]);
+    assert_eq!(model.graph.opset_imports().get("").copied(), Some(24));
+    assert!(model.graph.initializers().is_empty());
+    assert_eq!(model.graph.inputs().len(), 2);
+    assert_eq!(model.graph.outputs().len(), 1);
+    let input = model.graph.value(model.graph.inputs()[0]);
+    let axes = model.graph.value(model.graph.inputs()[1]);
+    let output = model.graph.value(model.graph.outputs()[0]);
     assert_eq!(input.name.as_deref(), Some("X"));
-    assert_eq!(input.dtype, DataType::Float32);
+    assert_eq!(input.dtype(), DataType::Float32);
     assert_eq!(axes.name.as_deref(), Some("axes_input"));
-    assert_eq!(axes.dtype, DataType::Int64);
+    assert_eq!(axes.dtype(), DataType::Int64);
     assert_eq!(output.name.as_deref(), Some("Y"));
-    assert_eq!(output.dtype, DataType::Float32);
-    let nodes: Vec<_> = model.graph.nodes.iter().map(|(_, node)| node).collect();
+    assert_eq!(output.dtype(), DataType::Float32);
+    let nodes: Vec<_> = model.graph.nodes().iter().map(|(_, node)| node).collect();
     assert!(nodes.iter().any(|node| node.op_type == "Identity"));
     let reduction = nodes
         .iter()
@@ -518,51 +518,54 @@ fn verify_fixture(name: &str, model: &onnx_std::Model) {
 
     assert_eq!(model.metadata.ir_version, 11, "{name}: IR version");
     assert_eq!(
-        model.graph.opset_imports.get("").copied(),
+        model.graph.opset_imports().get("").copied(),
         Some(24),
         "{name}: ai.onnx opset"
     );
     if name == "nms_device_workspace" {
-        assert_eq!(model.graph.inputs.len(), 5);
-        let nodes: Vec<_> = model.graph.nodes.iter().map(|(_, node)| node).collect();
+        assert_eq!(model.graph.inputs().len(), 5);
+        let nodes: Vec<_> = model.graph.nodes().iter().map(|(_, node)| node).collect();
         assert_eq!(nodes.len(), 1);
         assert_eq!(nodes[0].op_type, "NonMaxSuppression");
-        assert_eq!(model.graph.outputs.len(), 1);
+        assert_eq!(model.graph.outputs().len(), 1);
         assert_eq!(
-            model.graph.value(model.graph.outputs[0]).dtype,
+            model.graph.value(model.graph.outputs()[0]).dtype(),
             DataType::Int64
         );
         return;
     }
-    assert!(model.graph.initializers.is_empty(), "{name}: initializers");
-    assert_eq!(model.graph.inputs.len(), 1, "{name}: graph inputs");
-    let input = model.graph.value(model.graph.inputs[0]);
+    assert!(
+        model.graph.initializers().is_empty(),
+        "{name}: initializers"
+    );
+    assert_eq!(model.graph.inputs().len(), 1, "{name}: graph inputs");
+    let input = model.graph.value(model.graph.inputs()[0]);
     assert_eq!(input.name.as_deref(), Some("X"), "{name}: input name");
-    assert_eq!(input.dtype, DataType::Float32, "{name}: input dtype");
+    assert_eq!(input.dtype(), DataType::Float32, "{name}: input dtype");
 
-    let nodes: Vec<_> = model.graph.nodes.iter().map(|(_, node)| node).collect();
+    let nodes: Vec<_> = model.graph.nodes().iter().map(|(_, node)| node).collect();
     assert_eq!(nodes.len(), 1, "{name}: node count");
     let node = nodes[0];
     assert_eq!(node.op_type, "Unique", "{name}: op type");
-    assert_eq!(node.inputs.len(), 1, "{name}: node input slots");
-    assert_eq!(node.outputs.len(), 4, "{name}: positional output slots");
+    assert_eq!(node.inputs().len(), 1, "{name}: node input slots");
+    assert_eq!(node.outputs().len(), 4, "{name}: positional output slots");
     let sorted = match node.attr("sorted") {
         Some(Attribute::Int(value)) => *value,
         other => panic!("{name}: expected integer sorted attribute, got {other:?}"),
     };
 
     let output_names: Vec<_> = node
-        .outputs
+        .outputs()
         .iter()
         .map(|output| output.and_then(|output| model.graph.value(output).name.as_deref()))
         .collect();
     let graph_outputs: Vec<_> = model
         .graph
-        .outputs
+        .outputs()
         .iter()
         .map(|&output| {
             let value = model.graph.value(output);
-            (value.name.as_deref(), value.dtype)
+            (value.name.as_deref(), value.dtype())
         })
         .collect();
     match name {

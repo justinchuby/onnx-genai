@@ -111,7 +111,8 @@ fn check_projection_boundary(
             node.op_type, node.id, node.name
         )
     };
-    if source.value(x).dtype() != DataType::Float32 || source.value(y).dtype() != DataType::Float32 {
+    if source.value(x).dtype() != DataType::Float32 || source.value(y).dtype() != DataType::Float32
+    {
         return Err(fail(
             "projection boundary requires FLOAT activation and output; preserve the original dtype",
         ));
@@ -1286,7 +1287,10 @@ mod tests {
             ("transB", Attribute::String(b"1".to_vec())),
             ("extra", Attribute::Int(0)),
         ] {
-            graph.node_mut(id).attributes_mut().insert(name.into(), value);
+            graph
+                .node_mut(id)
+                .attributes_mut()
+                .insert(name.into(), value);
             assert!(ExpertTensorProgram::from_dense_projection(&graph, graph.node(id)).is_err());
             graph.replace_node(id, original.clone());
         }
@@ -1557,8 +1561,12 @@ mod tests {
                     graph.value_mut(value).set_dim(0, m);
                 }
                 let values = [x, routes, y];
-                graph.value_mut(values[known_pair[0]]).set_dim(0, Dim::Static(2));
-                graph.value_mut(values[known_pair[1]]).set_dim(0, Dim::Static(3));
+                graph
+                    .value_mut(values[known_pair[0]])
+                    .set_dim(0, Dim::Static(2));
+                graph
+                    .value_mut(values[known_pair[1]])
+                    .set_dim(0, Dim::Static(3));
                 assert!(export(&graph).is_err());
             }
             for value in [x, routes, y] {

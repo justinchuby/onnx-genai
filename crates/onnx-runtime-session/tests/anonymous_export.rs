@@ -39,10 +39,8 @@ fn exported_anonymous_edges_and_index_only_branches_execute_through_native_sessi
         vec![captured],
     ));
     let choose = graph.insert_node(Node::new(NodeId(0), "If", vec![Some(cond)], vec![out]));
-    graph
-        .set_subgraph(choose, "then_branch", branch(false));
-    graph
-        .set_subgraph(choose, "else_branch", branch(true));
+    graph.set_subgraph(choose, "then_branch", branch(false));
+    graph.set_subgraph(choose, "else_branch", branch(true));
     let bytes =
         onnx_runtime_loader::encode_model(&onnx_runtime_loader::Model::new(&graph)).unwrap();
     let mut session = InferenceSession::builder()

@@ -160,8 +160,7 @@ pub fn dump_ep_context(
 
     // EPContext lives in the `com.microsoft` opset; ensure the produced model
     // declares it so it is a valid ONNX model and round-trips through ORT.
-    graph
-        .ensure_opset_import(MS_DOMAIN, 1);
+    graph.ensure_opset_import(MS_DOMAIN, 1);
 
     // Splicing removes/inserts nodes and updates value edges, but never rewrites
     // graph.outputs: boundary output values survive and the EPContext node

@@ -353,7 +353,9 @@ impl CpuExecutionProvider {
         let builder = factory.expert_program(graph, node).map_err(|source| {
             EpError::KernelFailed(format!(
                 "expert program export for node #{} {}::{}: {source}",
-                node.id().0, node.domain(), node.op_type
+                node.id().0,
+                node.domain(),
+                node.op_type
             ))
         })?;
         if let (Some(builder), Some(target)) = (&builder, &self.expert_target)
@@ -731,9 +733,7 @@ impl ExecutionProvider for CpuExecutionProvider {
         if let Some(target) = &self.expert_target
             && let Some(builder) = self.expert_builder(request.graph, request.node)?
         {
-            if request.inputs != request.node.inputs()
-                || shapes.len() != request.inputs.len()
-            {
+            if request.inputs != request.node.inputs() || shapes.len() != request.inputs.len() {
                 return Err(EpError::KernelFailed(format!(
                     "expert node #{} requires its original positional input boundary and matching shapes; preserve the selected factory's input slots",
                     request.node.id().0
@@ -899,7 +899,11 @@ impl ExecutionProvider for CpuExecutionProvider {
         } else {
             op.domain()
         };
-        let Some(factory) = self.context.registry.lookup(&op.op_type, op.domain(), opset) else {
+        let Some(factory) = self
+            .context
+            .registry
+            .lookup(&op.op_type, op.domain(), opset)
+        else {
             if let Some(since) = self
                 .context
                 .registry

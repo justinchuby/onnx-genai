@@ -761,9 +761,10 @@ impl ExecutionProvider for CudaExecutionProvider {
 
     fn executor_kernel_scope(&self, op: &Node) -> ExecutorKernelScope {
         if self.route_residency_config == ExecutorRouteResidencyConfig::Enabled
-            && onnx_runtime_ep_api::LazyWeightBoundary::for_op(op.domain(), &op.op_type).is_some_and(
-                |boundary| boundary.route_telemetry_producer_may_appear_after_compilation(),
-            )
+            && onnx_runtime_ep_api::LazyWeightBoundary::for_op(op.domain(), &op.op_type)
+                .is_some_and(|boundary| {
+                    boundary.route_telemetry_producer_may_appear_after_compilation()
+                })
         {
             ExecutorKernelScope::Required
         } else {

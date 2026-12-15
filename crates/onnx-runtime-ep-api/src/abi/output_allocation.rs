@@ -94,8 +94,7 @@ mod tests {
             vec![],
             vec![rows, scalar],
         ));
-        graph
-            .set_subgraph(NodeId(0), "then_branch", Graph::new());
+        graph.set_subgraph(NodeId(0), "then_branch", Graph::new());
         assert_eq!(
             kernel_sized_dtypes(&graph, &claim).unwrap(),
             None,
@@ -134,20 +133,26 @@ mod tests {
             None,
             "boundary input binds its own runtime shape, even when it came from a data-dependent preceding claim"
         );
-        graph.value_mut(output).set_dim(0, Dim::Symbolic(SymbolId(0)));
+        graph
+            .value_mut(output)
+            .set_dim(0, Dim::Symbolic(SymbolId(0)));
         assert_eq!(
             kernel_sized_dtypes(&graph, &claim).unwrap(),
             None,
             "outer graph input symbols are already bound by Session"
         );
-        graph.value_mut(output).set_dim(0, Dim::Symbolic(SymbolId(2)));
+        graph
+            .value_mut(output)
+            .set_dim(0, Dim::Symbolic(SymbolId(2)));
         assert_eq!(
             kernel_sized_dtypes(&graph, &claim).unwrap(),
             Some(vec![DataType::Float32]),
             "new data-dependent dimensions require the existing kernel-sized protocol"
         );
         graph.mark_value_shape_unknown(boundary);
-        graph.value_mut(output).set_dim(0, Dim::Symbolic(SymbolId(1)));
+        graph
+            .value_mut(output)
+            .set_dim(0, Dim::Symbolic(SymbolId(1)));
         assert!(
             kernel_sized_dtypes(&graph, &claim).unwrap().is_some(),
             "unknown-rank placeholder dimensions cannot mint binding facts"
@@ -158,12 +163,14 @@ mod tests {
     fn dynamic_claim_rejects_non_tensor_output_without_undefined_fallback() {
         let mut graph = Graph::new();
         let output = graph.create_named_value("sequence", DataType::Float32, vec![]);
-        graph.value_mut(output).set_declared_type(Some(onnx_runtime_ir::TypeProto {
-            value: Some(onnx_runtime_ir::onnx::type_proto::Value::SequenceType(
-                Default::default(),
-            )),
-            ..Default::default()
-        }));
+        graph
+            .value_mut(output)
+            .set_declared_type(Some(onnx_runtime_ir::TypeProto {
+                value: Some(onnx_runtime_ir::onnx::type_proto::Value::SequenceType(
+                    Default::default(),
+                )),
+                ..Default::default()
+            }));
         let claim = SubgraphClaim {
             ep_id: EpId(0),
             node_ids: vec![NodeId(0)],

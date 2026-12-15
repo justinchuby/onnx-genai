@@ -81,8 +81,12 @@ fn source_graph(overlay: bool) -> Graph {
         Vec::new(),
         true,
     );
-    graph.value_mut(a).set_shape(vec![Dim::Static(2), Dim::Symbolic(rank)]);
-    graph.value_mut(b).set_shape(vec![Dim::Symbolic(rank), Dim::Static(2)]);
+    graph
+        .value_mut(a)
+        .set_shape(vec![Dim::Static(2), Dim::Symbolic(rank)]);
+    graph
+        .value_mut(b)
+        .set_shape(vec![Dim::Symbolic(rank), Dim::Static(2)]);
     let active = constant(
         &mut graph,
         "overlay_active",
@@ -165,12 +169,15 @@ fn source_graph(overlay: bool) -> Graph {
             ));
         }
         body.add_output(output);
-        graph.set_subgraph(choose, if enabled {
-                    "then_branch"
-                } else {
-                    "else_branch"
-                }
-                , body);
+        graph.set_subgraph(
+            choose,
+            if enabled {
+                "then_branch"
+            } else {
+                "else_branch"
+            },
+            body,
+        );
     }
     graph.add_output(output);
     graph

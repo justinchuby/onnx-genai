@@ -97,8 +97,7 @@ impl DsaSpec {
     fn build(&self) -> Graph {
         let mut graph = Graph::default();
         graph.set_opset_import(String::new(), 17);
-        graph
-            .set_opset_import(self.domain.clone(), self.imported_version);
+        graph.set_opset_import(self.domain.clone(), self.imported_version);
 
         let query =
             graph.create_named_value("query", self.query_dtype, Self::shape(&self.query_shape));

@@ -259,7 +259,9 @@ impl<'a> Body<'a> {
             Some(name) => name,
             None => {
                 let name = self.names.fresh("capture");
-                self.parent.value_mut(parent_value).set_name(Some(name.clone()));
+                self.parent
+                    .value_mut(parent_value)
+                    .set_name(Some(name.clone()));
                 name
             }
         };
@@ -380,8 +382,7 @@ fn lower_use(
     let base_capture = inactive.capture(base);
     let result = inactive.unary("Identity", base_capture, parameter.output_dtype);
     let inactive = inactive.publish(result);
-    graph
-        .set_subgraph(conditional, "else_branch", inactive);
+    graph.set_subgraph(conditional, "else_branch", inactive);
 
     let mut body = Body::new(graph, names);
     let base = body.capture(base);
@@ -444,7 +445,6 @@ fn lower_use(
     choose.version = Some(16);
     body.graph.insert_node(choose);
     let body = body.publish(result);
-    graph
-        .set_subgraph(conditional, "then_branch", body);
+    graph.set_subgraph(conditional, "then_branch", body);
     base_output_name
 }

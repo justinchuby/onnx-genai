@@ -1118,14 +1118,10 @@ mod tests {
             Attribute::Graphs(vec![case_zero.clone(), case_one.clone()]),
         );
         let node_id = graph.insert_node(node);
-        graph
-            .set_subgraph(node_id, "then_branch", then_branch);
-        graph
-            .set_subgraph(node_id, "else_branch", else_branch);
-        graph
-            .set_subgraph(node_id, "cases[0]", case_zero);
-        graph
-            .set_subgraph(node_id, "cases[1]", case_one);
+        graph.set_subgraph(node_id, "then_branch", then_branch);
+        graph.set_subgraph(node_id, "else_branch", else_branch);
+        graph.set_subgraph(node_id, "cases[0]", case_zero);
+        graph.set_subgraph(node_id, "cases[1]", case_one);
         graph.add_output(out);
 
         let parsed = from_text(&to_text(&Model::new(graph))).unwrap();

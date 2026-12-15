@@ -417,8 +417,13 @@ pub(super) fn admit(
                         .unwrap_or_default()
                 })
                 .collect::<Vec<_>>();
-            let strategy =
-                ShapeInference::for_graph_node(node, candidate, None, &shapes, node.outputs().len());
+            let strategy = ShapeInference::for_graph_node(
+                node,
+                candidate,
+                None,
+                &shapes,
+                node.outputs().len(),
+            );
             !matches!(strategy, ShapeInference::Declined { .. })
                 && (provider.device_type() == onnx_runtime_ir::DeviceType::Cpu
                     || !ep::shape_inference_reads_runtime_values(&strategy, node))
@@ -433,7 +438,9 @@ pub(super) fn admit(
         if !covered.contains(&id) {
             return Err(format!(
                 "rewrite node #{} ('{}::{}') is not executable by this ORT plugin",
-                id.0, node.domain(), node.op_type
+                id.0,
+                node.domain(),
+                node.op_type
             ));
         }
     }
@@ -497,8 +504,7 @@ mod tests {
             vec![output],
         ));
         body.add_output(output);
-        graph
-            .set_subgraph(owner, "then_branch", body.clone());
+        graph.set_subgraph(owner, "then_branch", body.clone());
         graph.set_subgraph(owner, "else_branch", body);
         let tensor = TensorData::from_raw(
             DataType::Float32,

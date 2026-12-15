@@ -141,7 +141,14 @@ fn recognize(
         .attributes
         .insert("readout_gate".into(), Attribute::Int(i64::from(sigmoid)));
     Some(ClosedReplacement {
-        source_nodes: vec![attention.id(), split.id(), rms.id(), act.id(), multiply.id(), root.id()],
+        source_nodes: vec![
+            attention.id(),
+            split.id(),
+            rms.id(),
+            act.id(),
+            multiply.id(),
+            root.id(),
+        ],
         replacement,
     })
 }
@@ -400,7 +407,12 @@ fn input_decay(
     {
         return None;
     }
-    Some(([add.id(), softplus.id(), mul.id()], *input, *bias, *multiplier))
+    Some((
+        [add.id(), softplus.id(), mul.id()],
+        *input,
+        *bias,
+        *multiplier,
+    ))
 }
 
 // Match X / sqrt(sum(X², axis=-1, keepdims=1) + epsilon) on individual heads.
@@ -490,7 +502,13 @@ fn head_l2(
     }
     Some((
         [
-            split.id(), square.id(), sum.id(), add.id(), sqrt.id(), divide.id(), flatten.id(),
+            split.id(),
+            square.id(),
+            sum.id(),
+            add.id(),
+            sqrt.id(),
+            divide.id(),
+            flatten.id(),
         ],
         input,
         epsilon,
@@ -518,8 +536,7 @@ fn convolution_qkv(graph: &Graph, proposal: &mut ClosedReplacement) -> Option<()
     for input in &proposal.replacement.inputs()[..3] {
         let output = (*input)?;
         let node = producer(output)?;
-        let [Some(x), Some(begin), Some(end), Some(axis), steps @ ..] = node.inputs()
-        else {
+        let [Some(x), Some(begin), Some(end), Some(axis), steps @ ..] = node.inputs() else {
             return None;
         };
         if !standard(graph, node, "Slice", 10)
@@ -688,8 +705,7 @@ fn projection_pair(
 ) -> Option<(Vec<onnx_runtime_ir::NodeId>, Node, [usize; 2])> {
     let slice = |value| {
         let node = graph.node(graph.value(value).producer()?);
-        let [Some(x), Some(start), Some(end), Some(axis), steps @ ..] = node.inputs()
-        else {
+        let [Some(x), Some(start), Some(end), Some(axis), steps @ ..] = node.inputs() else {
             return None;
         };
         let literal = |id| {
@@ -750,7 +766,8 @@ fn extend_input_projections(
     {
         return None;
     }
-    let (mut nodes, qkv, widths) = projection_pair(graph, op.inputs()[0]?, op.inputs()[7]?, captured)?;
+    let (mut nodes, qkv, widths) =
+        projection_pair(graph, op.inputs()[0]?, op.inputs()[7]?, captured)?;
     let (gates, beta, gate_widths) =
         projection_pair(graph, op.inputs()[5]?, op.inputs()[4]?, captured)?;
     let [Some(source), Some(qkv_weight)] = qkv.inputs() else {
@@ -1022,8 +1039,7 @@ impl OptimizationPass for LinearAttentionReadoutFusion {
                     .collect(),
                 &outputs,
             );
-            graph
-                .ensure_opset_import(RUNTIME_DOMAIN, 1);
+            graph.ensure_opset_import(RUNTIME_DOMAIN, 1);
         }
         Ok(())
     }
@@ -1149,8 +1165,7 @@ impl OptimizationPass for StreamAttentionFusion {
                     .collect(),
                 &outputs,
             );
-            graph
-                .ensure_opset_import(RUNTIME_DOMAIN, 1);
+            graph.ensure_opset_import(RUNTIME_DOMAIN, 1);
         }
         Ok(())
     }
@@ -1253,7 +1268,10 @@ mod tests {
             .unwrap();
         assert_eq!(matched.len(), 1);
         assert_eq!(matched[0].source_nodes.len(), 6);
-        assert_eq!(matched[0].replacement.outputs(), [Some(readout), Some(state)]);
+        assert_eq!(
+            matched[0].replacement.outputs(),
+            [Some(readout), Some(state)]
+        );
         assert_eq!(
             matched[0].replacement.inputs()[6..],
             [Some(scale), Some(gate)]

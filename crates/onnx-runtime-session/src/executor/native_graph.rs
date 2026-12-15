@@ -54,7 +54,8 @@ impl NativeGraphCompiler {
         if !is_control_flow_op(&node.op_type, node.domain()) {
             return Ok(PreparedGraph::Declined(format!(
                 "{}::{} is not native control flow",
-                node.domain(), node.op_type
+                node.domain(),
+                node.op_type
             )));
         }
         let boundary = Self::boundary(graph, node);
@@ -103,12 +104,17 @@ impl NativeGraphCompiler {
         program: Graph,
         provider: &dyn ExecutionProvider,
     ) -> onnx_runtime_ep_api::Result<PreparedGraph> {
-        if program.inputs().iter().chain(program.outputs()).any(|&value| {
-            program
-                .value(value)
-                .tensor_dtype()
-                .is_none_or(|dtype| dtype.bit_size() == 0)
-        }) {
+        if program
+            .inputs()
+            .iter()
+            .chain(program.outputs())
+            .any(|&value| {
+                program
+                    .value(value)
+                    .tensor_dtype()
+                    .is_none_or(|dtype| dtype.bit_size() == 0)
+            })
+        {
             return Ok(PreparedGraph::Declined("native graph boundaries require fixed-width tensor metadata; provide known tensor dtypes instead of string or container boundaries".into()));
         }
         // Discovery only asks the registered source operators about metadata.
@@ -158,7 +164,9 @@ impl NativeGraphCompiler {
             if opset == 0 {
                 return Some(format!(
                     "node #{} {}::{} has no effective opset; retain inherited model imports",
-                    node.id().0, node.domain(), node.op_type
+                    node.id().0,
+                    node.domain(),
+                    node.op_type
                 ));
             }
             if is_control_flow_op(&node.op_type, node.domain()) {
@@ -175,7 +183,8 @@ impl NativeGraphCompiler {
                 {
                     return Some(format!(
                         "{} node #{} requires present fixed-width tensor outputs; preserve its declared output slots and dtypes",
-                        node.op_type, node.id().0
+                        node.op_type,
+                        node.id().0
                     ));
                 }
                 let bodies: Vec<_> = graph
@@ -186,14 +195,16 @@ impl NativeGraphCompiler {
                 if bodies.is_empty() {
                     return Some(format!(
                         "{} node #{} has no registered bodies; send its complete owning graph",
-                        node.op_type, node.id().0
+                        node.op_type,
+                        node.id().0
                     ));
                 }
                 for ((_, attribute), body) in bodies {
                     if let Some(reason) = self.unsupported_reason(body, provider, &imports) {
                         return Some(format!(
                             "{} node #{} body {attribute}: {reason}",
-                            node.op_type, node.id().0
+                            node.op_type,
+                            node.id().0
                         ));
                     }
                 }
@@ -231,7 +242,9 @@ impl NativeGraphCompiler {
                 {
                     return Some(format!(
                         "node #{} {}::{} opset {opset}: {reason}",
-                        node.id().0, node.domain(), node.op_type
+                        node.id().0,
+                        node.domain(),
+                        node.op_type
                     ));
                 }
             }

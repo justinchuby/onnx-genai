@@ -79,7 +79,6 @@ pub fn encode_packed_ops(graph: &mut onnx_runtime_ir::Graph) -> (usize, usize, u
             decoded += 1;
         }
     }
-    graph
-        .set_opset_import(ai_ggml::DOMAIN, ai_ggml::VERSION);
+    graph.set_opset_import(ai_ggml::DOMAIN, ai_ggml::VERSION);
     (dense, grouped, decoded)
 }

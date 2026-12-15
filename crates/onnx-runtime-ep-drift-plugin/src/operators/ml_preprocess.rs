@@ -69,9 +69,7 @@ impl Operation {
     fn parse(node: &Node) -> Result<Self> {
         let op = node.op_type.as_str();
         let err = |reason| failure(op, reason);
-        if !matches!(node.inputs(), [Some(_)])
-            || !matches!(node.outputs(), [Some(_)])
-        {
+        if !matches!(node.inputs(), [Some(_)]) || !matches!(node.outputs(), [Some(_)]) {
             return Err(err("expected exactly one input and one output"));
         }
         let known = match op {

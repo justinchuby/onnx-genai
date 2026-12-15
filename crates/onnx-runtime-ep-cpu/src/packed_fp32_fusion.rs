@@ -413,9 +413,11 @@ impl OptimizationPass for CpuBlockQuantizedBiasFusion {
             let Some(add_node) = graph.try_node(add_id) else {
                 continue;
             };
-            let (Some(in0), Some(in1), Some(add_out)) =
-                (add_node.inputs()[0], add_node.inputs()[1], add_node.outputs()[0])
-            else {
+            let (Some(in0), Some(in1), Some(add_out)) = (
+                add_node.inputs()[0],
+                add_node.inputs()[1],
+                add_node.outputs()[0],
+            ) else {
                 continue;
             };
             if in0 == in1 {
@@ -775,9 +777,11 @@ impl OptimizationPass for CpuBlockQuantizedShortConvFusion {
             {
                 continue;
             }
-            let (Some(pm0), Some(pm1), Some(gated)) =
-                (post_mul.inputs()[0], post_mul.inputs()[1], post_mul.outputs()[0])
-            else {
+            let (Some(pm0), Some(pm1), Some(gated)) = (
+                post_mul.inputs()[0],
+                post_mul.inputs()[1],
+                post_mul.outputs()[0],
+            ) else {
                 continue;
             };
             let c_cand = if pm0 == conv_out {
@@ -1071,9 +1075,11 @@ impl OptimizationPass for CpuBlockQuantizedSwiGluFusion {
             let Some(mul_node) = graph.try_node(mul_id) else {
                 continue;
             };
-            let (Some(in0), Some(in1), Some(mul_out)) =
-                (mul_node.inputs()[0], mul_node.inputs()[1], mul_node.outputs()[0])
-            else {
+            let (Some(in0), Some(in1), Some(mul_out)) = (
+                mul_node.inputs()[0],
+                mul_node.inputs()[1],
+                mul_node.outputs()[0],
+            ) else {
                 continue;
             };
             if in0 == in1 {
@@ -1102,9 +1108,10 @@ impl OptimizationPass for CpuBlockQuantizedSwiGluFusion {
                 if !is_private_single_consumer(graph, gate_out, act_id, &protected) {
                     continue;
                 }
-                let (Some(gate_id), Some(up_id)) =
-                    (graph.value(gate_out).producer(), graph.value(up_out).producer())
-                else {
+                let (Some(gate_id), Some(up_id)) = (
+                    graph.value(gate_out).producer(),
+                    graph.value(up_out).producer(),
+                ) else {
                     continue;
                 };
                 if gate_id == up_id {
@@ -1853,7 +1860,9 @@ mod tests {
             None,
             static_shape([1, 4, 32]),
         );
-        qkv_graph.value_mut(y_lora).set_name(Some("__nxrt.parameter.0.base".to_string()));
+        qkv_graph
+            .value_mut(y_lora)
+            .set_name(Some("__nxrt.parameter.0.base".to_string()));
         for out in [yq, yk, yv, yg, y_int, y_lora] {
             qkv_graph.add_output(out);
         }

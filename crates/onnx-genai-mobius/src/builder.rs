@@ -605,13 +605,15 @@ impl OpBuilder<'_> {
                 }
             }
         }
-        node.set_inputs(slots
-            .iter()
-            .map(|s| match s {
-                Slot::Missing => None,
-                _ => Some(ValueId(0)),
-            })
-            .collect());
+        node.set_inputs(
+            slots
+                .iter()
+                .map(|s| match s {
+                    Slot::Missing => None,
+                    _ => Some(ValueId(0)),
+                })
+                .collect(),
+        );
         let mut interner = SymbolInterner::new(b.next_symbol);
         let inferred=b.registry.infer_node(&node,b.graph.opset_imports(),infos,MergePolicy::Strict,&mut interner).map_err(|e|invalid(format!("{}::{} inference rejected inputs: {e}; correct input geometry/type or operator attributes",operator.domain,operator.name)))?;
         if inferred.len() != operator.outputs {
@@ -641,14 +643,16 @@ impl OpBuilder<'_> {
             .into_iter()
             .map(|c| self.commit_constant(c))
             .collect::<Vec<_>>();
-        node.set_inputs(slots
-            .into_iter()
-            .map(|s| match s {
-                Slot::Missing => None,
-                Slot::Existing(id) => Some(id),
-                Slot::New(i) => Some(constant_ids[i]),
-            })
-            .collect());
+        node.set_inputs(
+            slots
+                .into_iter()
+                .map(|s| match s {
+                    Slot::Missing => None,
+                    Slot::Existing(id) => Some(id),
+                    Slot::New(i) => Some(constant_ids[i]),
+                })
+                .collect(),
+        );
         let mut handles = vec![];
         node.set_outputs(Vec::new());
         for facts in inferred {

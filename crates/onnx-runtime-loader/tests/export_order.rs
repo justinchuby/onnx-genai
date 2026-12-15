@@ -140,8 +140,7 @@ fn lexical_cycles_fail_actionably_but_inactive_inline_bodies_do_not_create_cycle
     }
     let mut graph = parent(leaf("result", false), false, false);
     let owner = graph.nodes().keys().next().unwrap();
-    graph
-        .set_subgraph(owner, "body", leaf("x", false));
+    graph.set_subgraph(owner, "body", leaf("x", false));
     assert_eq!(node_names(&graph), ["owner", "producer"]);
 }
 

@@ -78,10 +78,10 @@ impl Tally {
 }
 
 fn op_key(node: &Node) -> String {
-    if node.domain.is_empty() {
+    if node.domain().is_empty() {
         node.op_type.clone()
     } else {
-        format!("{}::{}", node.domain, node.op_type)
+        format!("{}::{}", node.domain(), node.op_type)
     }
 }
 
@@ -92,20 +92,23 @@ fn capability_inputs(
     node: &Node,
 ) -> (Vec<Vec<Dim>>, Vec<DataType>, Vec<TensorLayout>) {
     let shapes = node
-        .inputs
-        .iter()
-        .map(|i| i.map(|v| graph.value(v).shape.clone()).unwrap_or_default())
-        .collect();
-    let dtypes = node
-        .inputs
+        .inputs()
         .iter()
         .map(|i| {
-            i.map(|v| graph.value(v).dtype)
+            i.map(|v| graph.value(v).shape().to_vec())
+                .unwrap_or_default()
+        })
+        .collect();
+    let dtypes = node
+        .inputs()
+        .iter()
+        .map(|i| {
+            i.map(|v| graph.value(v).dtype())
                 .unwrap_or(DataType::Undefined)
         })
         .collect();
     let layouts = node
-        .inputs
+        .inputs()
         .iter()
         .map(|i| {
             i.map(|v| graph.value(v).layout.clone())
@@ -116,7 +119,7 @@ fn capability_inputs(
 }
 
 fn walk(graph: &Graph, ep: &CudaExecutionProvider, tally: &mut Tally) {
-    for (_, node) in graph.nodes.iter() {
+    for (_, node) in graph.nodes().iter() {
         let key = op_key(node);
         *tally.total.entry(key.clone()).or_default() += 1;
         let (shapes, dtypes, layouts) = capability_inputs(graph, node);

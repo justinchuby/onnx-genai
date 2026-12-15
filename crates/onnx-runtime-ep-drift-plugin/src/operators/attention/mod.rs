@@ -43,10 +43,7 @@ impl AttentionSpec {
         if node.op_type != "Attention"
             || !node.is_default_domain()
             || opset < 23
-            || !matches!(
-                node.outputs(),
-                [Some(_)] | [Some(_), Some(_), Some(_)]
-            )
+            || !matches!(node.outputs(), [Some(_)] | [Some(_), Some(_), Some(_)])
         {
             return None;
         }

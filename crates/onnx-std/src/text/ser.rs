@@ -519,12 +519,9 @@ mod tests {
             Attribute::Graphs(vec![first_case.clone(), second_case.clone()]),
         );
         let node_id = graph.insert_node(node);
-        graph
-            .set_subgraph(node_id, "then_branch", then_branch);
-        graph
-            .set_subgraph(node_id, "branches[0]", first_case);
-        graph
-            .set_subgraph(node_id, "branches[1]", second_case);
+        graph.set_subgraph(node_id, "then_branch", then_branch);
+        graph.set_subgraph(node_id, "branches[0]", first_case);
+        graph.set_subgraph(node_id, "branches[1]", second_case);
         graph.add_output(out);
 
         let text = to_text(&Model::new(graph));

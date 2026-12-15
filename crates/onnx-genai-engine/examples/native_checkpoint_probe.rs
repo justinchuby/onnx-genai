@@ -16,17 +16,17 @@ fn report_staged_kv_tail(graph: &onnx_runtime_ir::Graph) {
         plugin_interop::plugin_uses_kernel_sized_outputs_for_test,
     };
 
-    for (id, node) in graph.nodes.iter() {
+    for (id, node) in graph.nodes().iter() {
         let Some(kernel_sized) = plugin_uses_kernel_sized_outputs_for_test(node) else {
             continue;
         };
         let body = plugin_shape_graph(node).expect("a compiled claim must retain its shape graph");
         let inputs = body
-            .inputs
+            .inputs()
             .iter()
             .filter_map(|&id| body.value(id).name.as_deref());
         let outputs = body
-            .outputs
+            .outputs()
             .iter()
             .filter_map(|&id| body.value(id).name.as_deref());
         let inputs: std::collections::BTreeSet<_> = inputs.collect();
@@ -63,10 +63,10 @@ fn report_staged_kv_tail(graph: &onnx_runtime_ir::Graph) {
             serde_json::json!({
                 "probe":"staged_kv_tail",
                 "partition":id.0,
-                "nodes":body.nodes.len(),
+                "nodes":body.nodes().len(),
                 "kernel_sized_outputs":kernel_sized,
                 "position_ids_on_boundary":inputs.contains("position_ids"),
-                "output_count":body.outputs.len(),
+                "output_count":body.outputs().len(),
                 "fixed_kv":kv,
             })
         );

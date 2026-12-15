@@ -48,20 +48,16 @@ impl Dft {
     pub(super) fn supports(node: &Node, dtypes: &[DataType]) -> bool {
         dtypes.first() == Some(&DataType::Float32)
             && node.inputs().len() == dtypes.len()
-            && node
-                .inputs()
-                .iter()
-                .zip(dtypes)
-                .enumerate()
-                .skip(1)
-                .all(|(index, (slot, &dtype))| {
+            && node.inputs().iter().zip(dtypes).enumerate().skip(1).all(
+                |(index, (slot, &dtype))| {
                     slot.is_none()
                         || if index == 1 {
                             dft::is_length_dtype(dtype)
                         } else {
                             dtype == DataType::Int64
                         }
-                })
+                },
+            )
     }
 
     pub(super) fn prepare(self, backend: Arc<Backend>) -> Box<dyn Kernel> {

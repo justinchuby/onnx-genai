@@ -28,8 +28,7 @@ impl OptimizationPass for RankHistogramLookup {
             })
             .collect();
         if !matches.is_empty() {
-            graph
-                .ensure_opset_import(RUNTIME_DOMAIN, 1);
+            graph.ensure_opset_import(RUNTIME_DOMAIN, 1);
             for (id, node) in matches {
                 // Leave any shared producers in place. Liveness cleanup
                 // removes the histogram when nothing else consumes it.

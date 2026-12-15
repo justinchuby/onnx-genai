@@ -2066,8 +2066,8 @@ mod route_telemetry_impl {
             .iter()
             .enumerate()
             .map(|(index, input)| {
-                let value = node_ref.inputs.get(index).copied().flatten()?;
-                model.graph.initializers.contains_key(&value).then(|| {
+                let value = node_ref.inputs().get(index).copied().flatten()?;
+                model.graph.initializers().contains_key(&value).then(|| {
                     let input = input.as_ref().expect("initializer input must be present");
                     KernelConstantInput {
                         dtype: input.dtype,
