@@ -13,7 +13,6 @@ use onnx_runtime_ep_api::{EpError, Kernel, KernelFactory, Result, TensorMut, Ten
 use onnx_runtime_ir::{Attribute, Node};
 
 use super::{elem_size, to_dense_i64, write_dense_bytes};
-use crate::strided::numel;
 
 /// `Split` kernel carrying the resolved `axis` and the optional compile-time
 /// split configuration (legacy `split` attribute / opset-18 `num_outputs`).
@@ -130,6 +129,12 @@ impl Kernel for SplitKernel {
         // Resolve split sizes in ONNX precedence: `split` input, then legacy
         // `split` attribute, then an even division (opset-18 `num_outputs`).
         let sizes: Vec<usize> = if inputs.len() == 2 && !inputs[1].is_absent() {
+            if !inputs[1].device.is_host_accessible() {
+                return Err(EpError::KernelFailed(format!(
+                    "Split: split sizes input is on non-host-accessible device {:?}; transfer to host before running CPU Split",
+                    inputs[1].device
+                )));
+            }
             to_dense_i64(&inputs[1])?
                 .into_iter()
                 .map(|v| {
@@ -179,33 +184,149 @@ impl Kernel for SplitKernel {
             )));
         }
 
-        let src = super::to_dense_bytes(&inputs[0])?;
-        let outer = numel(&in_shape[..axis]);
-        let inner_bytes = numel(&in_shape[axis + 1..]) * esize;
-        let axis_stride_bytes = axis_dim * inner_bytes;
-
-        let mut prefix = 0usize;
+        // Validate every input/output view, host accessibility, dtype, and shape
+        // before the first write so an invalid later output cannot leave earlier
+        // outputs partially populated.
+        let src_view = &inputs[0];
+        src_view.validate()?;
+        if !src_view.device.is_host_accessible() {
+            return Err(EpError::KernelFailed(format!(
+                "Split: input 0 is on non-host-accessible device {:?}; transfer to host before running CPU Split",
+                src_view.device
+            )));
+        }
         for (k, &sz) in sizes.iter().enumerate() {
+            outputs[k].validate()?;
+            if !outputs[k].device.is_host_accessible() {
+                return Err(EpError::KernelFailed(format!(
+                    "Split: output {k} is on non-host-accessible device {:?}; transfer to host before running CPU Split",
+                    outputs[k].device
+                )));
+            }
             let mut expected_shape = in_shape.clone();
             expected_shape[axis] = sz;
-            if outputs[k].dtype != inputs[0].dtype || outputs[k].shape != expected_shape {
+            if outputs[k].dtype != src_view.dtype || outputs[k].shape != expected_shape {
                 return Err(EpError::KernelFailed(format!(
                     "Split: output {k} must have dtype {:?} and shape {expected_shape:?}, got \
                      {:?}{:?}",
-                    inputs[0].dtype, outputs[k].dtype, outputs[k].shape
+                    src_view.dtype, outputs[k].dtype, outputs[k].shape
                 )));
             }
-            let chunk_bytes = sz * inner_bytes;
-            let mut buf = vec![0u8; outer * chunk_bytes];
-            if chunk_bytes != 0 {
+        }
+
+        // Zero-aware empty check before multiplying non-zero dimensions so valid
+        // empty shapes like `[0, 2, 2^61]` do not hit spurious stride overflow.
+        if in_shape.contains(&0) {
+            return Ok(());
+        }
+
+        let outer = in_shape[..axis].iter().try_fold(1usize, |acc, &d| {
+            acc.checked_mul(d).ok_or_else(|| {
+                EpError::KernelFailed("Split: outer element count overflowed".into())
+            })
+        })?;
+        let inner = in_shape[axis + 1..].iter().try_fold(1usize, |acc, &d| {
+            acc.checked_mul(d).ok_or_else(|| {
+                EpError::KernelFailed("Split: inner element count overflowed".into())
+            })
+        })?;
+        let inner_bytes = inner.checked_mul(esize).ok_or_else(|| {
+            EpError::KernelFailed("Split: inner slice byte count overflowed".into())
+        })?;
+        let axis_stride_bytes = axis_dim.checked_mul(inner_bytes).ok_or_else(|| {
+            EpError::KernelFailed("Split: axis stride byte count overflowed".into())
+        })?;
+        let src_total_bytes = outer
+            .checked_mul(axis_stride_bytes)
+            .ok_or_else(|| EpError::KernelFailed("Split: input byte count overflowed".into()))?;
+
+        // Borrow contiguous host input directly only when we can prove it is
+        // disjoint from EVERY non-empty output; if any output is strided or may
+        // overlap `src`, snapshot the input once before writing any output.
+        let can_borrow_src = src_view.is_contiguous() && {
+            let src_start = src_view.data_ptr::<u8>() as usize;
+            src_start
+                .checked_add(src_total_bytes)
+                .is_some_and(|src_end| {
+                    outputs.iter_mut().zip(&sizes).all(|(out, &sz)| {
+                        let Some(out_bytes) = sz
+                            .checked_mul(inner_bytes)
+                            .and_then(|c| outer.checked_mul(c))
+                        else {
+                            return false;
+                        };
+                        if out_bytes == 0 {
+                            return true;
+                        }
+                        if !out.is_contiguous() {
+                            return false;
+                        }
+                        let dst_start = out.data_ptr_mut::<u8>() as usize;
+                        dst_start
+                            .checked_add(out_bytes)
+                            .is_some_and(|dst_end| src_end <= dst_start || dst_end <= src_start)
+                    })
+                })
+        };
+        let owned_src;
+        let src: &[u8] = if can_borrow_src {
+            // SAFETY: `src_view` is validated host-accessible contiguous memory
+            // covering `src_total_bytes` and proved disjoint from every output.
+            unsafe { std::slice::from_raw_parts(src_view.data_ptr::<u8>(), src_total_bytes) }
+        } else {
+            owned_src = super::to_dense_bytes(src_view)?;
+            &owned_src
+        };
+
+        let mut prefix = 0usize;
+        for (k, &sz) in sizes.iter().enumerate() {
+            let chunk_bytes = sz.checked_mul(inner_bytes).ok_or_else(|| {
+                EpError::KernelFailed("Split: output chunk byte count overflowed".into())
+            })?;
+            let out_bytes = outer.checked_mul(chunk_bytes).ok_or_else(|| {
+                EpError::KernelFailed("Split: output byte count overflowed".into())
+            })?;
+            if out_bytes == 0 {
+                prefix += sz;
+                continue;
+            }
+            let prefix_bytes = prefix * inner_bytes;
+            if outputs[k].is_contiguous() {
+                // Write through raw pointers rather than `&mut [u8]` so
+                // uninitialized `HostAllocator` outputs never violate slice validity.
+                let dst = outputs[k].data_ptr_mut::<u8>();
+                let src_ptr = src.as_ptr();
+                if outer == 1 {
+                    // SAFETY: `src` is either an owned snapshot or proved disjoint
+                    // from every output; both ranges have exact length `chunk_bytes`.
+                    unsafe {
+                        std::ptr::copy_nonoverlapping(src_ptr.add(prefix_bytes), dst, chunk_bytes);
+                    }
+                } else {
+                    for o in 0..outer {
+                        let src_off = o * axis_stride_bytes + prefix_bytes;
+                        let dst_off = o * chunk_bytes;
+                        // SAFETY: as above; `src_off + chunk_bytes <= src.len()` and
+                        // `dst_off + chunk_bytes <= out_bytes`.
+                        unsafe {
+                            std::ptr::copy_nonoverlapping(
+                                src_ptr.add(src_off),
+                                dst.add(dst_off),
+                                chunk_bytes,
+                            );
+                        }
+                    }
+                }
+            } else {
+                let mut buf = vec![0u8; out_bytes];
                 for o in 0..outer {
-                    let src_off = o * axis_stride_bytes + prefix * inner_bytes;
+                    let src_off = o * axis_stride_bytes + prefix_bytes;
                     let dst_off = o * chunk_bytes;
                     buf[dst_off..dst_off + chunk_bytes]
                         .copy_from_slice(&src[src_off..src_off + chunk_bytes]);
                 }
+                write_dense_bytes(&mut outputs[k], &buf)?;
             }
-            write_dense_bytes(&mut outputs[k], &buf)?;
             prefix += sz;
         }
         Ok(())
@@ -369,5 +490,56 @@ mod tests {
             .unwrap();
         assert_eq!(a.to_u16_bits(), x.to_u16_bits()[..2]);
         assert_eq!(b.to_u16_bits(), x.to_u16_bits()[2..]);
+    }
+
+    #[test]
+    fn split_3d_middle_axis_contiguous_and_rejects_bad_later_output_before_writing() {
+        // [2, 3, 2] split along axis 1 into [2, 1, 2] and [2, 2, 2]
+        let x = Owned::f32(
+            &[2, 3, 2],
+            &[1., 2., 3., 4., 5., 6., 7., 8., 9., 10., 11., 12.],
+        );
+        let mut a = Owned::zeros_f32(&[2, 1, 2]);
+        let mut b = Owned::zeros_f32(&[2, 2, 2]);
+        kernel(1, Some(vec![1, 2]), None)
+            .execute(&[x.view()], &mut [a.view_mut(), b.view_mut()])
+            .unwrap();
+        assert_eq!(a.to_f32(), vec![1., 2., 7., 8.]);
+        assert_eq!(b.to_f32(), vec![3., 4., 5., 6., 9., 10., 11., 12.]);
+
+        // Mismatched second output must fail before touching output 0.
+        let mut untouched = Owned::f32(&[2, 1, 2], &[9.; 4]);
+        let mut wrong = Owned::zeros_f32(&[2, 1, 2]);
+        assert!(
+            kernel(1, Some(vec![1, 2]), None)
+                .execute(&[x.view()], &mut [untouched.view_mut(), wrong.view_mut()])
+                .is_err()
+        );
+        assert_eq!(untouched.to_f32(), vec![9.; 4]);
+
+        // Overlapping input and output 0 must snapshot input before writing so
+        // output 1 still reads the original input bytes.
+        let mut shared = vec![1.0f32, 2., 3., 4., 5., 6.];
+        let mut out1 = Owned::zeros_f32(&[2, 2]);
+        let ptr = shared.as_mut_ptr();
+        let in_view = TensorView::new(
+            onnx_runtime_ep_api::DevicePtr(ptr.cast()),
+            DataType::Float32,
+            &[2, 3],
+            &[3, 1],
+            onnx_runtime_ir::DeviceId::cpu(),
+        );
+        let out0_view = TensorMut::new(
+            onnx_runtime_ep_api::DevicePtrMut(ptr.cast()),
+            DataType::Float32,
+            &[2, 1],
+            &[1, 1],
+            onnx_runtime_ir::DeviceId::cpu(),
+        );
+        kernel(1, Some(vec![1, 2]), None)
+            .execute(&[in_view], &mut [out0_view, out1.view_mut()])
+            .unwrap();
+        assert_eq!(&shared[..2], &[1., 4.]);
+        assert_eq!(out1.to_f32(), vec![2., 3., 5., 6.]);
     }
 }
