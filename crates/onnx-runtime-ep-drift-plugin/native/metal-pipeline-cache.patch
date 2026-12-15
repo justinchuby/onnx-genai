@@ -123,7 +123,7 @@
  
    for (auto& external_tensor : create_info.external_mutable_tensors) {
      ABSL_RETURN_IF_ERROR(memory_manager_.SetExternalTensor(GetKey(external_tensor.first), nullptr));
-@@ -274,8 +301,30 @@
+@@ -274,9 +301,32 @@
  }
  
  absl::Status InferenceContext::CompileOperations(Environment* env) {
@@ -149,13 +149,29 @@
 +  jobs.reserve(workers - 1);
 +  for (size_t worker = 1; worker < workers; ++worker) {
 +    jobs.push_back(std::async(std::launch::async, compile, worker));
-+  }
+   }
 +  ABSL_RETURN_IF_ERROR(compile(0));
 +  for (auto& job : jobs) {
 +    ABSL_RETURN_IF_ERROR(job.get());
-   }
++  }
++  FlushBinaryPipelineCache(env->device());
    return absl::OkStatus();
  }
+ 
+@@ -360,7 +410,12 @@
+ 
+ void InferenceContext::EncodeWithEncoder(
+     id<MTLComputeCommandEncoder> command_encoder) {
+-  for (int i = 0; i < nodes_.size(); ++i) {
++  EncodeRange(command_encoder, 0, nodes_.size());
++}
++
++void InferenceContext::EncodeRange(
++    id<MTLComputeCommandEncoder> command_encoder, size_t begin, size_t end) {
++  for (size_t i = begin; i < end; ++i) {
+     if (absl::c_any_of(nodes_[i].optional_tag,
+                        [&](int t) { return !enabled_tags_.contains(t); })) {
+       continue;
 --- a/ml_drift/metal/memory_manager.h
 +++ b/ml_drift/metal/memory_manager.h
 @@ -101,6 +101,7 @@
@@ -477,36 +493,51 @@
  
    /// Inserts all GPU compute kernels into the command buffer. For every task
    /// will be used separate
---- a/ml_drift/metal/inference_context.mm
-+++ b/ml_drift/metal/inference_context.mm
-@@ -360,7 +360,12 @@
+--- a/ml_drift/metal/common.h
++++ b/ml_drift/metal/common.h
+@@ -30,6 +30,10 @@
+ MetalLanguageVersion ToMetalLanguageVersion(MTLLanguageVersion version);
+ MTLLanguageVersion GetMaxSupportedMTLLanguageVersion(id<MTLDevice> device);
  
- void InferenceContext::EncodeWithEncoder(
-     id<MTLComputeCommandEncoder> command_encoder) {
--  for (int i = 0; i < nodes_.size(); ++i) {
-+  EncodeRange(command_encoder, 0, nodes_.size());
-+}
++// Flushes any newly compiled Metal compute pipelines for `device` to the
++// persistent on-disk MTLBinaryArchive cache (no-op when disabled or clean).
++void FlushBinaryPipelineCache(id<MTLDevice> device);
 +
-+void InferenceContext::EncodeRange(
-+    id<MTLComputeCommandEncoder> command_encoder, size_t begin, size_t end) {
-+  for (size_t i = begin; i < end; ++i) {
-     if (absl::c_any_of(nodes_[i].optional_tag,
-                        [&](int t) { return !enabled_tags_.contains(t); })) {
-       continue;
+ absl::Status CreateComputeProgram(
+     id<MTLDevice> device, const std::string& code,
+     const std::string& function_name,
 --- a/ml_drift/metal/common.mm
 +++ b/ml_drift/metal/common.mm
-@@ -18,7 +18,10 @@
+@@ -18,8 +18,28 @@
  #import <Metal/Metal.h>
  
  #include <Availability.h>
++#include <TargetConditionals.h>
++#include <dirent.h>
++#if !TARGET_OS_IPHONE
++#include <sys/acl.h>
++#endif
++#include <algorithm>
++#include <cerrno>
++#include <chrono>
++#include <cstdio>
 +#include <cstdlib>
++#include <cstring>
++#include <fcntl.h>
  #include <map>
++#include <memory>
 +#include <mutex>
-+#include <unordered_map>
  #include <string>
++#include <sys/file.h>
++#include <sys/param.h>
++#include <sys/stat.h>
++#include <sys/sysctl.h>
++#include <unistd.h>
++#include <unordered_map>
  #include <utility>
  #include <vector>
-@@ -144,7 +147,25 @@
+ 
+@@ -144,7 +164,25 @@
    }
    [options setPreprocessorMacros:macros_dict];
    NSError* error = nil;
@@ -533,7 +564,7 @@
                                           encoding:[NSString defaultCStringEncoding]];
    id<MTLLibrary> library = [device newLibraryWithSource:code_ns options:options error:&error];
    if (!library) {
-@@ -166,14 +187,9 @@
+@@ -166,14 +204,9 @@
  }  // namespace
  
  MetalLanguageVersion ToMetalLanguageVersion(MTLLanguageVersion version) {
@@ -543,15 +574,14 @@
 -    if (version == MTLLanguageVersion4_0) {
 -      return MetalLanguageVersion::kMetal4_0;
 -    }
--  }
--#endif
 +  if (static_cast<NSUInteger>(version) == (4u << 16)) {
 +    return MetalLanguageVersion::kMetal4_0;
-+  }
+   }
+-#endif
    if (@available(macOS 15.0, iOS 18.0, tvOS 18.0, *)) {
      if (version == MTLLanguageVersion3_2) {
        return MetalLanguageVersion::kMetal3_2;
-@@ -268,6 +284,57 @@
+@@ -268,9 +301,654 @@
      }
    }
  #endif
@@ -609,3 +639,659 @@
    return max_supported_version;
  }
  
++// Persistent on-disk MTLBinaryArchive cache shared across processes on the
++// same Metal device, OS build, and Metal language version. Avoids cold
++// MTLCompilerService shader JIT storms after restarts or cache eviction.
++constexpr size_t kMaxArchivePipelines = 4096;
++constexpr off_t kMaxArchiveBytes = 256LL * 1024 * 1024;
++
++std::string StripTrailingSlashes(std::string path) {
++  while (path.size() > 1 && path.back() == '/') path.pop_back();
++  return path;
++}
++
++std::string ResolvePipelineCacheDir() {
++  const char* override_dir = std::getenv("NXRT_DRIFT_METAL_PIPELINE_CACHE_DIR");
++  if (override_dir != nullptr) {
++    if (override_dir[0] == '\0' || std::strcmp(override_dir, "0") == 0 ||
++        std::strcmp(override_dir, "off") == 0 ||
++        std::strcmp(override_dir, "none") == 0) {
++      return "";
++    }
++    // Reject relative paths and bare "/" so cache files never land in an
++    // arbitrary working directory or filesystem root.
++    std::string normalized = StripTrailingSlashes(std::string(override_dir));
++    if (normalized.size() <= 1 || normalized[0] != '/') {
++      if (std::getenv("NXRT_DRIFT_METAL_TIMING") != nullptr) {
++        std::fprintf(stderr,
++                     "drift-metal-binary-cache ignored invalid NXRT_DRIFT_METAL_PIPELINE_CACHE_DIR='%s' "
++                     "(expected an absolute non-root directory path or '0'/'off'/'none' to disable)\n",
++                     override_dir);
++      }
++      return "";
++    }
++    return normalized;
++  }
++#if TARGET_OS_IPHONE
++  NSArray<NSString*>* dirs =
++      NSSearchPathForDirectoriesInDomains(NSCachesDirectory, NSUserDomainMask, YES);
++  if (dirs.count > 0 && dirs.firstObject.length > 0) {
++    const char* caches = dirs.firstObject.UTF8String;
++    if (caches && caches[0] == '/') {
++      return StripTrailingSlashes(std::string(caches)) + "/onnx-genai/metal-pipelines";
++    }
++  }
++  return "";
++#else
++  const char* xdg = std::getenv("XDG_CACHE_HOME");
++  if (xdg != nullptr && xdg[0] == '/') {
++    return StripTrailingSlashes(std::string(xdg)) + "/onnx-genai/metal-pipelines";
++  }
++  const char* home = std::getenv("HOME");
++  if (home != nullptr && home[0] == '/') {
++    return StripTrailingSlashes(std::string(home)) + "/.cache/onnx-genai/metal-pipelines";
++  }
++  return "";
++#endif
++}
++
++#if !TARGET_OS_IPHONE
++bool AclHasAllowEntry(acl_t acl) {
++  if (!acl) return false;
++  acl_entry_t entry = nullptr;
++  for (int id = ACL_FIRST_ENTRY; acl_get_entry(acl, id, &entry) == 0;
++       id = ACL_NEXT_ENTRY) {
++    acl_tag_t tag = ACL_UNDEFINED_TAG;
++    if (acl_get_tag_type(entry, &tag) == 0 && tag == ACL_EXTENDED_ALLOW) {
++      return true;
++    }
++  }
++  return false;
++}
++
++bool HasNoAllowAclOnFd(int fd) {
++  errno = 0;
++  acl_t acl = acl_get_fd_np(fd, ACL_TYPE_EXTENDED);
++  if (!acl) {
++    return errno == ENOENT || errno == ENOTSUP || errno == EOPNOTSUPP;
++  }
++  const bool has_allow = AclHasAllowEntry(acl);
++  acl_free(acl);
++  return !has_allow;
++}
++
++bool HasNoAllowAclOnPath(const char* path) {
++  errno = 0;
++  acl_t acl = acl_get_link_np(path, ACL_TYPE_EXTENDED);
++  if (!acl) {
++    return errno == ENOENT || errno == ENOTSUP || errno == EOPNOTSUPP;
++  }
++  const bool has_allow = AclHasAllowEntry(acl);
++  acl_free(acl);
++  return !has_allow;
++}
++#else
++bool HasNoAllowAclOnFd(int) { return true; }
++bool HasNoAllowAclOnPath(const char*) { return true; }
++#endif
++
++// Verifies that every ancestor along a canonical path is a real directory
++// owned by root or the current user, has neither group- nor world-write bits,
++// and carries no extended ALLOW ACL that could grant another user write access.
++bool HasTrustedAncestry(const std::string& canonical_dir) {
++  if (canonical_dir.size() <= 1 || canonical_dir[0] != '/') return false;
++  const uid_t self_uid = geteuid();
++  std::string prefix;
++  prefix.reserve(canonical_dir.size());
++  for (size_t i = 0; i < canonical_dir.size(); ++i) {
++    prefix.push_back(canonical_dir[i]);
++    if (i == 0 || canonical_dir[i] == '/' || i + 1 == canonical_dir.size()) {
++      std::string check = StripTrailingSlashes(prefix);
++      struct stat st {};
++      if (lstat(check.c_str(), &st) != 0 || !S_ISDIR(st.st_mode)) {
++        return false;
++      }
++      if ((st.st_uid != 0 && st.st_uid != self_uid) || (st.st_mode & 0022) != 0) {
++        return false;
++      }
++      if (!HasNoAllowAclOnPath(check.c_str())) {
++        return false;
++      }
++    }
++  }
++  return true;
++}
++
++// Opens and validates the private cache directory, returning a retained
++// O_DIRECTORY|O_NOFOLLOW descriptor and its kernel-resolved canonical path.
++// Returns -1 on failure.
++int OpenVerifiedPrivateCacheDir(const std::string& raw_path,
++                                std::string* canonical_out) {
++  const std::string path = StripTrailingSlashes(raw_path);
++  if (path.size() <= 1 || path[0] != '/') return -1;
++  std::string current;
++  current.reserve(path.size());
++  for (size_t i = 0; i < path.size(); ++i) {
++    current.push_back(path[i]);
++    if (i > 0 && (path[i] == '/' || i + 1 == path.size())) {
++      std::string dir = StripTrailingSlashes(current);
++      struct stat existing {};
++      if (stat(dir.c_str(), &existing) == 0 && S_ISDIR(existing.st_mode)) {
++        continue;
++      }
++      if (mkdir(dir.c_str(), 0700) != 0 && errno != EEXIST) {
++        return -1;
++      }
++    }
++  }
++  const int fd =
++      open(path.c_str(), O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC);
++  if (fd < 0) return -1;
++  struct stat st {};
++  if (fstat(fd, &st) != 0 || !S_ISDIR(st.st_mode) || st.st_uid != geteuid() ||
++      (st.st_mode & 0022) != 0 || !HasNoAllowAclOnFd(fd)) {
++    close(fd);
++    return -1;
++  }
++  char resolved[MAXPATHLEN] = {};
++  if (fcntl(fd, F_GETPATH, resolved) != 0 || resolved[0] != '/') {
++    close(fd);
++    return -1;
++  }
++  std::string canonical = StripTrailingSlashes(std::string(resolved));
++  if (!HasTrustedAncestry(canonical)) {
++    close(fd);
++    return -1;
++  }
++  if (canonical_out) *canonical_out = std::move(canonical);
++  return fd;
++}
++
++std::string SanitizeTag(const std::string& raw, size_t max_len) {
++  std::string out;
++  out.reserve(std::min(raw.size(), max_len));
++  for (char c : raw) {
++    if (out.size() >= max_len) break;
++    const bool safe = (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') ||
++                      (c >= '0' && c <= '9') || c == '-' || c == '_';
++    out.push_back(safe ? c : '-');
++  }
++  while (!out.empty() && out.back() == '-') out.pop_back();
++  return out.empty() ? "unknown" : out;
++}
++
++std::string GetOsBuildVersion() {
++  char buf[64] = {};
++  size_t len = sizeof(buf) - 1;
++  if (sysctlbyname("kern.osversion", buf, &len, nullptr, 0) == 0 && len > 0) {
++    buf[std::min(len, sizeof(buf) - 1)] = '\0';
++    return SanitizeTag(buf, 32);
++  }
++  return "unknown";
++}
++
++bool ValidateExistingArchiveAt(int dir_fd, const char* filename,
++                               struct stat* out_st) {
++  const int fd =
++      openat(dir_fd, filename, O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC);
++  if (fd < 0) return false;
++  struct stat st {};
++  const bool ok = fstat(fd, &st) == 0 && S_ISREG(st.st_mode) &&
++                  st.st_uid == geteuid() && (st.st_mode & 0022) == 0 &&
++                  st.st_size > 0 && st.st_size <= kMaxArchiveBytes &&
++                  HasNoAllowAclOnFd(fd);
++  close(fd);
++  if (ok && out_st) *out_st = st;
++  return ok;
++}
++
++// Removes stale v1-*.metallib archives (e.g. from older OS builds) when total
++// directory archive bytes exceed kMaxArchiveBytes, keeping `active_filename`.
++void PruneObsoleteArchivesLocked(int dir_fd, const std::string& active_filename) {
++  const int scan_fd =
++      openat(dir_fd, ".", O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC);
++  if (scan_fd < 0) return;
++  DIR* dir = fdopendir(scan_fd);
++  if (!dir) {
++    close(scan_fd);
++    return;
++  }
++  struct Candidate {
++    std::string name;
++    off_t size;
++    time_t mtime;
++  };
++  std::vector<Candidate> others;
++  off_t total_bytes = 0;
++  for (struct dirent* ent = readdir(dir); ent != nullptr; ent = readdir(dir)) {
++    const std::string name(ent->d_name);
++    if (name.size() <= 12 || name.compare(0, 3, "v1-") != 0 ||
++        name.compare(name.size() - 9, 9, ".metallib") != 0) {
++      continue;
++    }
++    struct stat st {};
++    if (fstatat(dir_fd, name.c_str(), &st, AT_SYMLINK_NOFOLLOW) != 0 ||
++        !S_ISREG(st.st_mode)) {
++      continue;
++    }
++    total_bytes += st.st_size;
++    if (name != active_filename) {
++      others.push_back({name, st.st_size, st.st_mtime});
++    }
++  }
++  closedir(dir);
++  if (total_bytes <= kMaxArchiveBytes || others.empty()) return;
++  std::sort(others.begin(), others.end(),
++            [](const Candidate& a, const Candidate& b) { return a.mtime < b.mtime; });
++  for (const auto& candidate : others) {
++    if (total_bytes <= kMaxArchiveBytes) break;
++    if (unlinkat(dir_fd, candidate.name.c_str(), 0) == 0) {
++      total_bytes -= candidate.size;
++    }
++  }
++}
++
++struct ScopedFileLock {
++  int fd = -1;
++  explicit ScopedFileLock(int dir_fd) {
++    const int lfd = openat(
++        dir_fd, ".archive.lock",
++        O_CREAT | O_RDWR | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC, 0600);
++    if (lfd < 0) return;
++    struct stat st {};
++    if (fstat(lfd, &st) != 0 || !S_ISREG(st.st_mode) ||
++        st.st_uid != geteuid() || (st.st_mode & 0022) != 0 ||
++        !HasNoAllowAclOnFd(lfd)) {
++      close(lfd);
++      return;
++    }
++    if (flock(lfd, LOCK_EX) == 0) {
++      fd = lfd;
++    } else {
++      close(lfd);
++    }
++  }
++  bool Locked() const { return fd >= 0; }
++  ~ScopedFileLock() {
++    if (fd >= 0) {
++      (void)flock(fd, LOCK_UN);
++      close(fd);
++    }
++  }
++};
++
++struct BinaryArchiveEntry {
++  std::mutex mutex;
++  id archive = nil;  // id<MTLBinaryArchive> on macOS 11+ / iOS 14+ (guarded by mutex)
++  int dir_fd = -1;
++  std::string dir;
++  std::string filename;
++  std::string path;
++  dev_t disk_dev = 0;
++  ino_t disk_ino = 0;
++  off_t disk_size = 0;
++  bool loaded_from_disk = false;
++  bool dirty = false;
++  bool frozen = false;
++  size_t added_count = 0;
++  size_t hits = 0;
++  size_t misses = 0;
++  // Transient descriptors compiled since the last durable flush, bounded by
++  // kMaxArchivePipelines so concurrent-writer merges never drop admitted
++  // pipelines. Cleared immediately after a durable flush or terminal freeze.
++  std::vector<id> pending_descs;
++
++  ~BinaryArchiveEntry() {
++    if (dir_fd >= 0) close(dir_fd);
++  }
++};
++
++std::shared_ptr<BinaryArchiveEntry> GetBinaryArchiveEntry(id<MTLDevice> device) {
++  if (@available(macOS 11.0, iOS 14.0, tvOS 14.0, *)) {
++    static std::mutex registry_mutex;
++    static std::unordered_map<uint64_t, std::shared_ptr<BinaryArchiveEntry>> registry;
++    const uint64_t dev_id = device.registryID;
++    {
++      std::lock_guard<std::mutex> lock(registry_mutex);
++      auto it = registry.find(dev_id);
++      if (it != registry.end()) return it->second;
++    }
++
++    std::shared_ptr<BinaryArchiveEntry> entry;
++    const std::string requested_dir = ResolvePipelineCacheDir();
++    std::string canonical_dir;
++    const int dir_fd = requested_dir.empty()
++                           ? -1
++                           : OpenVerifiedPrivateCacheDir(requested_dir, &canonical_dir);
++    if (dir_fd >= 0) {
++      const char* raw_name = device.name ? device.name.UTF8String : "metal";
++      const std::string dev_tag = SanitizeTag(raw_name ? raw_name : "metal", 32);
++      const std::string os_tag = GetOsBuildVersion();
++      const unsigned long lang_ver =
++          static_cast<unsigned long>(GetMaxSupportedMTLLanguageVersion(device));
++      char filename[256];
++      std::snprintf(filename, sizeof(filename), "v1-%s-%llx-%s-%lx.metallib",
++                    dev_tag.c_str(), static_cast<unsigned long long>(dev_id),
++                    os_tag.c_str(), lang_ver);
++      const std::string archive_path = canonical_dir + "/" + filename;
++
++      id<MTLBinaryArchive> archive = nil;
++      bool loaded = false;
++      bool saw_existing_file = false;
++      struct stat disk_st {};
++      NSError* err = nil;
++      {
++        ScopedFileLock file_lock(dir_fd);
++        if (ValidateExistingArchiveAt(dir_fd, filename, &disk_st)) {
++          saw_existing_file = true;
++          MTLBinaryArchiveDescriptor* desc = [[MTLBinaryArchiveDescriptor alloc] init];
++          desc.url = [NSURL fileURLWithPath:[NSString stringWithUTF8String:archive_path.c_str()]];
++          archive = [device newBinaryArchiveWithDescriptor:desc error:&err];
++          if (archive != nil) loaded = true;
++        }
++      }
++      if (!archive) {
++        MTLBinaryArchiveDescriptor* desc = [[MTLBinaryArchiveDescriptor alloc] init];
++        archive = [device newBinaryArchiveWithDescriptor:desc error:&err];
++      }
++      if (archive) {
++        entry = std::make_shared<BinaryArchiveEntry>();
++        entry->archive = archive;
++        entry->dir_fd = dir_fd;
++        entry->dir = canonical_dir;
++        entry->filename = filename;
++        entry->path = archive_path;
++        entry->loaded_from_disk = loaded;
++        // Record the stat of either a loaded archive or a confirmed corrupt
++        // startup snapshot so flush replaces an unchanged corrupt file while
++        // still merging if a peer publishes a newer archive.
++        if (saw_existing_file) {
++          entry->disk_dev = disk_st.st_dev;
++          entry->disk_ino = disk_st.st_ino;
++          entry->disk_size = disk_st.st_size;
++        }
++      } else {
++        close(dir_fd);
++      }
++    }
++
++    std::lock_guard<std::mutex> lock(registry_mutex);
++    auto [it, inserted] = registry.emplace(dev_id, entry);
++    return it->second;
++  }
++  return nullptr;
++}
++
++absl::Status CreatePipelineStateWithArchive(id<MTLDevice> device,
++                                            MTLComputePipelineDescriptor* pipeline_desc,
++                                            id<MTLComputePipelineState>* program) {
++  if (@available(macOS 11.0, iOS 14.0, tvOS 14.0, *)) {
++    if (auto entry = GetBinaryArchiveEntry(device)) {
++      bool has_archive = false;
++      {
++        std::lock_guard<std::mutex> lock(entry->mutex);
++        if (entry->archive) {
++          has_archive = true;
++          id<MTLBinaryArchive> archive = static_cast<id<MTLBinaryArchive>>(entry->archive);
++          pipeline_desc.binaryArchives = @[ archive ];
++          NSError* miss_err = nil;
++          *program = [device newComputePipelineStateWithDescriptor:pipeline_desc
++                                                           options:MTLPipelineOptionFailOnBinaryArchiveMiss
++                                                        reflection:nullptr
++                                                             error:&miss_err];
++          if (*program) {
++            ++entry->hits;
++            return absl::OkStatus();
++          }
++          pipeline_desc.binaryArchives = nil;
++        }
++      }
++      if (has_archive) {
++        NSError* error = nil;
++        *program = [device newComputePipelineStateWithDescriptor:pipeline_desc
++                                                         options:MTLPipelineOptionNone
++                                                      reflection:nullptr
++                                                           error:&error];
++        if (!*program) {
++          NSString* error_string =
++              [NSString stringWithFormat:@"newComputePipelineStateWithDescriptor: %@",
++                                         [error localizedDescription]];
++          return absl::InternalError([error_string UTF8String]);
++        }
++        {
++          std::lock_guard<std::mutex> lock(entry->mutex);
++          ++entry->misses;
++          if (entry->archive && !entry->frozen &&
++              entry->added_count < kMaxArchivePipelines) {
++            id<MTLBinaryArchive> archive = static_cast<id<MTLBinaryArchive>>(entry->archive);
++            NSError* add_err = nil;
++            if ([archive addComputePipelineFunctionsWithDescriptor:pipeline_desc error:&add_err]) {
++              ++entry->added_count;
++              entry->dirty = true;
++              entry->pending_descs.push_back([pipeline_desc copy]);
++            }
++          }
++        }
++        return absl::OkStatus();
++      }
++    }
++  }
++
++  NSError* error = nil;
++  *program = [device newComputePipelineStateWithDescriptor:pipeline_desc
++                                                   options:MTLPipelineOptionNone
++                                                reflection:nullptr
++                                                     error:&error];
++  if (!*program) {
++    NSString* error_string =
++        [NSString stringWithFormat:@"newComputePipelineStateWithDescriptor: %@",
++                                   [error localizedDescription]];
++    return absl::InternalError([error_string UTF8String]);
++  }
++  return absl::OkStatus();
++}
++
++void FlushBinaryPipelineCache(id<MTLDevice> device) {
++  if (@available(macOS 11.0, iOS 14.0, tvOS 14.0, *)) {
++    auto entry = GetBinaryArchiveEntry(device);
++    if (!entry || entry->dir_fd < 0 || entry->path.empty()) return;
++    const bool timing = std::getenv("NXRT_DRIFT_METAL_TIMING") != nullptr;
++    std::lock_guard<std::mutex> lock(entry->mutex);
++    if (!entry->archive) return;
++    if (!entry->dirty) {
++      if (timing && (entry->hits > 0 || entry->misses > 0)) {
++        std::fprintf(stderr,
++                     "drift-metal-binary-cache path=%s loaded=%d hits=%zu misses=%zu flushed=0\n",
++                     entry->path.c_str(), entry->loaded_from_disk ? 1 : 0,
++                     entry->hits, entry->misses);
++      }
++      return;
++    }
++    const auto t0 = std::chrono::steady_clock::now();
++    bool flushed = false;
++    bool merged = false;
++    size_t written_bytes = 0;
++
++    // Re-verify our retained directory fd still maps to the same trusted
++    // canonical path (including ACL checks) before acquiring the cross-process
++    // lock and writing via *at().
++    char cur_resolved[MAXPATHLEN] = {};
++    struct stat dir_st {};
++    const bool dir_valid =
++        fstat(entry->dir_fd, &dir_st) == 0 && S_ISDIR(dir_st.st_mode) &&
++        dir_st.st_uid == geteuid() && (dir_st.st_mode & 0022) == 0 &&
++        HasNoAllowAclOnFd(entry->dir_fd) &&
++        fcntl(entry->dir_fd, F_GETPATH, cur_resolved) == 0 &&
++        StripTrailingSlashes(std::string(cur_resolved)) == entry->dir &&
++        HasTrustedAncestry(entry->dir);
++
++    if (dir_valid) {
++      ScopedFileLock file_lock(entry->dir_fd);
++      if (file_lock.Locked()) {
++        // If a peer process updated the on-disk archive since our last load or
++        // flush, reload its snapshot and replay every pending descriptor. Abort
++        // the flush (keeping dirty=true) if reload or replay fails so we never
++        // overwrite a peer's archive with a partial snapshot.
++        bool merge_ok = true;
++        struct stat disk_st {};
++        if (ValidateExistingArchiveAt(entry->dir_fd, entry->filename.c_str(), &disk_st) &&
++            (disk_st.st_dev != entry->disk_dev || disk_st.st_ino != entry->disk_ino ||
++             disk_st.st_size != entry->disk_size)) {
++          MTLBinaryArchiveDescriptor* desc = [[MTLBinaryArchiveDescriptor alloc] init];
++          desc.url = [NSURL fileURLWithPath:[NSString stringWithUTF8String:entry->path.c_str()]];
++          NSError* reload_err = nil;
++          id<MTLBinaryArchive> fresh =
++              [device newBinaryArchiveWithDescriptor:desc error:&reload_err];
++          if (!fresh) {
++            merge_ok = false;
++          } else {
++            for (id pending_obj : entry->pending_descs) {
++              MTLComputePipelineDescriptor* pending_desc =
++                  static_cast<MTLComputePipelineDescriptor*>(pending_obj);
++              NSError* replay_err = nil;
++              if (![fresh addComputePipelineFunctionsWithDescriptor:pending_desc
++                                                              error:&replay_err]) {
++                merge_ok = false;
++                break;
++              }
++            }
++            if (merge_ok) {
++              entry->archive = fresh;
++              merged = true;
++            }
++          }
++        }
++
++        if (merge_ok) {
++          std::string tmp_path = entry->dir + "/.archive.XXXXXX";
++          const int fd = mkstemp(tmp_path.data());
++          if (fd >= 0) {
++            const std::string tmp_name = tmp_path.substr(entry->dir.size() + 1);
++            (void)fchmod(fd, 0600);
++            close(fd);
++            id<MTLBinaryArchive> archive = static_cast<id<MTLBinaryArchive>>(entry->archive);
++            NSURL* tmp_url =
++                [NSURL fileURLWithPath:[NSString stringWithUTF8String:tmp_path.c_str()]];
++            NSError* err = nil;
++            const BOOL saved = [archive serializeToURL:tmp_url error:&err];
++            struct stat st {};
++            if (saved &&
++                fstatat(entry->dir_fd, tmp_name.c_str(), &st, AT_SYMLINK_NOFOLLOW) == 0 &&
++                S_ISREG(st.st_mode) && st.st_size > 0 && st.st_size <= kMaxArchiveBytes) {
++              (void)fchmodat(entry->dir_fd, tmp_name.c_str(), 0600, AT_SYMLINK_NOFOLLOW);
++              bool file_synced = false;
++              const int sfd = openat(entry->dir_fd, tmp_name.c_str(),
++                                     O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC);
++              if (sfd >= 0) {
++                file_synced = (fsync(sfd) == 0);
++                close(sfd);
++              }
++              if (file_synced &&
++                  renameat(entry->dir_fd, tmp_name.c_str(),
++                           entry->dir_fd, entry->filename.c_str()) == 0) {
++                if (fsync(entry->dir_fd) == 0) {
++                  flushed = true;
++                  written_bytes = static_cast<size_t>(st.st_size);
++                  entry->disk_dev = st.st_dev;
++                  entry->disk_ino = st.st_ino;
++                  entry->disk_size = st.st_size;
++                  PruneObsoleteArchivesLocked(entry->dir_fd, entry->filename);
++                }
++              } else {
++                (void)unlinkat(entry->dir_fd, tmp_name.c_str(), 0);
++              }
++            } else {
++              if (saved &&
++                  fstatat(entry->dir_fd, tmp_name.c_str(), &st, AT_SYMLINK_NOFOLLOW) == 0 &&
++                  st.st_size > kMaxArchiveBytes) {
++                entry->frozen = true;
++              }
++              (void)unlinkat(entry->dir_fd, tmp_name.c_str(), 0);
++            }
++          }
++        }
++      }
++    }
++
++    // Clear dirty and release pending descriptors only after a durable flush
++    // or terminal size-cap freeze; transient I/O errors keep dirty=true so a
++    // subsequent compilation can retry persistence.
++    if (flushed || entry->frozen) {
++      entry->dirty = false;
++      entry->pending_descs.clear();
++    }
++    if (timing) {
++      const double flush_ms = std::chrono::duration<double, std::milli>(
++                                  std::chrono::steady_clock::now() - t0)
++                                  .count();
++      std::fprintf(stderr,
++                   "drift-metal-binary-cache path=%s loaded=%d hits=%zu misses=%zu flushed=%d merged=%d bytes=%zu flush_ms=%.2f\n",
++                   entry->path.c_str(), entry->loaded_from_disk ? 1 : 0,
++                   entry->hits, entry->misses, flushed ? 1 : 0, merged ? 1 : 0,
++                   written_bytes, flush_ms);
++    }
++  }
++}
++
+ absl::Status CreateComputeProgram(id<MTLDevice> device, const std::string& code,
+                                   const std::string& function_name,
+                                   const std::map<std::string, std::string>& macros,
+@@ -278,15 +956,9 @@
+   id<MTLFunction> function;
+   ABSL_RETURN_IF_ERROR(CreateFunction(device, code, function_name, macros, &function));
+ 
+-  NSError* error = nil;
+-  *program = [device newComputePipelineStateWithFunction:function error:&error];
+-  if (!*program) {
+-    NSString* errorString =
+-        [NSString stringWithFormat:@"newComputePipelineStateWithFunction error: %@",
+-                                   [error localizedDescription]];
+-    return absl::InternalError([errorString UTF8String]);
+-  }
+-  return absl::OkStatus();
++  MTLComputePipelineDescriptor* pipeline_desc = [[MTLComputePipelineDescriptor alloc] init];
++  pipeline_desc.computeFunction = function;
++  return CreatePipelineStateWithArchive(device, pipeline_desc, program);
+ }
+ 
+ absl::Status CreateComputeProgramWithArgumentBuffer(
+@@ -302,18 +974,7 @@
+     }
+     MTLComputePipelineDescriptor* pipeline_desc = [[MTLComputePipelineDescriptor alloc] init];
+     pipeline_desc.computeFunction = function;
+-    NSError* error = nil;
+-    *program = [device newComputePipelineStateWithDescriptor:pipeline_desc
+-                                                     options:MTLPipelineOptionNone
+-                                                  reflection:nullptr
+-                                                       error:&error];
+-    if (!*program) {
+-      NSString* error_string =
+-          [NSString stringWithFormat:@"newComputePipelineStateWithDescriptor: %@",
+-                                     [error localizedDescription]];
+-      return absl::InternalError([error_string UTF8String]);
+-    }
+-    return absl::OkStatus();
++    return CreatePipelineStateWithArchive(device, pipeline_desc, program);
+   } else {
+     return absl::InternalError("Metal argument buffers available since ios 11, tvos 11 or macos "
+                                "10.13.");
+@@ -335,18 +996,7 @@
+     MTLComputePipelineDescriptor* pipeline_desc = [[MTLComputePipelineDescriptor alloc] init];
+     pipeline_desc.computeFunction = function;
+     pipeline_desc.supportIndirectCommandBuffers = TRUE;
+-    NSError* error = nil;
+-    *program = [device newComputePipelineStateWithDescriptor:pipeline_desc
+-                                                     options:MTLPipelineOptionNone
+-                                                  reflection:nullptr
+-                                                       error:&error];
+-    if (!*program) {
+-      NSString* error_string =
+-          [NSString stringWithFormat:@"newComputePipelineStateWithDescriptor: %@",
+-                                     [error localizedDescription]];
+-      return absl::InternalError([error_string UTF8String]);
+-    }
+-    return absl::OkStatus();
++    return CreatePipelineStateWithArchive(device, pipeline_desc, program);
+   } else {
+     return absl::InternalError("Indirect compute command buffer available since ios 13, tvos 13 "
+                                "or macos 11.00");
