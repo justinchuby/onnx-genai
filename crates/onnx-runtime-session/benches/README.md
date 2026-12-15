@@ -151,6 +151,16 @@ protocol; retain all samples and unresolved results.
 
 ## Cached expert calibration
 
+Hold the shared host lock across compilation, warmup and measurement on Linux
+(with `OUTPUT` set to a fresh output path and `PLUGIN` pointing to a compatible
+resource-enabled plugin library):
+
+```bash
+scripts/hostlock.sh run --owner session-expert-cost-calibration --reason "governed expert cost calibration measurement" -- \
+  cargo bench -p onnx-runtime-session --features expert-cost-calibration --bench expert_cost_calibration -- \
+  --output "$OUTPUT" --plugin "$PLUGIN"
+```
+
 `expert_cost_calibration` also accepts `--cache-mib N` (positive). Omitting it
 uses the original estimated-cost forcing policy. Supplying it selects the
 production Cached policy: MLX gets the declared encoded-source byte budget,

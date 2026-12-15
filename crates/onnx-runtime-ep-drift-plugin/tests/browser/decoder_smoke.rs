@@ -171,7 +171,7 @@ pub(super) fn run() -> Result<(), Box<dyn Error>> {
         let mut session = builder.build()?;
         let regions: Vec<_> = session
             .graph()
-            .nodes
+            .nodes()
             .values()
             .map(|n| n.op_type.as_str())
             .collect();
