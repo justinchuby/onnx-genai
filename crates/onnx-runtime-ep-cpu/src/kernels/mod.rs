@@ -2893,6 +2893,39 @@ pub fn elem_size(dtype: DataType) -> Result<usize> {
     Ok(size)
 }
 
+/// Fill `count` consecutive `fill.len()`-byte elements at `dst` with repeated
+/// copies of `fill`. Uses `write_bytes` (`memset`) when every byte of `fill`
+/// is identical (including all-zero fills and 1-byte dtypes), and doubling
+/// `copy_nonoverlapping` otherwise.
+///
+/// # Safety
+/// - `count * fill.len()` must not overflow `usize` (callers verify byte length
+///   up front).
+/// - `dst` must be writable for `count * fill.len()` bytes (need not be
+///   initialized) and disjoint from `fill`.
+pub(super) unsafe fn fill_dense_elements(dst: *mut u8, count: usize, fill: &[u8]) {
+    if count == 0 || fill.is_empty() {
+        return;
+    }
+    let esize = fill.len();
+    let total_bytes = count * esize;
+    if fill.iter().all(|&b| b == fill[0]) {
+        // SAFETY: `dst` covers `total_bytes` writable bytes.
+        unsafe { std::ptr::write_bytes(dst, fill[0], total_bytes) };
+        return;
+    }
+    // SAFETY: `dst` covers at least `esize` writable bytes disjoint from `fill`.
+    unsafe { std::ptr::copy_nonoverlapping(fill.as_ptr(), dst, esize) };
+    let mut filled = esize;
+    while filled < total_bytes {
+        let chunk = filled.min(total_bytes - filled);
+        // SAFETY: `[dst, dst + chunk)` is initialized and disjoint from
+        // `[dst + filled, dst + filled + chunk)` because `chunk <= filled`.
+        unsafe { std::ptr::copy_nonoverlapping(dst, dst.add(filled), chunk) };
+        filled += chunk;
+    }
+}
+
 pub(super) fn checked_dense_byte_len(shape: &[usize], esize: usize) -> Result<(usize, usize)> {
     if shape.contains(&0) {
         return Ok((0, 0));

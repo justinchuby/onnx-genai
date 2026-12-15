@@ -14,8 +14,8 @@ use onnx_runtime_ir::pad::{self, Mode as PadMode};
 use onnx_runtime_ir::{Attribute, DataType, Node, compute_contiguous_strides};
 
 use super::{
-    checked_dense_byte_len, elem_size, to_dense_bytes, to_dense_i64, view_may_overlap_output,
-    write_dense_bytes,
+    checked_dense_byte_len, elem_size, fill_dense_elements, to_dense_bytes, to_dense_i64,
+    view_may_overlap_output, write_dense_bytes,
 };
 use crate::strided::next_index;
 
@@ -96,32 +96,8 @@ fn scalar_bytes(dtype: DataType, val: f64) -> Vec<u8> {
     }
 }
 
-/// Fill `count` consecutive elements at `dst` with repeated copies of `fill`
-/// using doubling `copy_nonoverlapping`.
-///
-/// # Safety
-/// `dst` must be writable for `count * fill.len()` bytes (need not be initialized)
-/// and disjoint from `fill`.
-unsafe fn fill_slab(dst: *mut u8, count: usize, fill: &[u8]) {
-    if count == 0 || fill.is_empty() {
-        return;
-    }
-    let esize = fill.len();
-    let total_bytes = count * esize;
-    // SAFETY: `dst` covers at least `esize` writable bytes disjoint from `fill`.
-    unsafe { std::ptr::copy_nonoverlapping(fill.as_ptr(), dst, esize) };
-    let mut filled = esize;
-    while filled < total_bytes {
-        let chunk = filled.min(total_bytes - filled);
-        // SAFETY: `[dst, dst + chunk)` is initialized and disjoint from
-        // `[dst + filled, dst + filled + chunk)` because `chunk <= filled`.
-        unsafe { std::ptr::copy_nonoverlapping(dst, dst.add(filled), chunk) };
-        filled += chunk;
-    }
-}
-
 /// Iteratively write a `PadMode::Constant` output straight into a contiguous
-/// disjoint destination using bulk interior row copies and doubling fill slabs.
+/// disjoint destination using bulk interior row copies and `fill_dense_elements`.
 ///
 /// # Safety
 /// - `src` must cover the validated dense `in_shape` (ignored when `n_out` is
@@ -164,7 +140,7 @@ unsafe fn pad_constant_dense_into_raw(
         src_start.push(if h > l { (l as i128 - b) as usize } else { 0 });
     }
     if all_fill {
-        unsafe { fill_slab(dst, n_out, fill) };
+        unsafe { fill_dense_elements(dst, n_out, fill) };
         return;
     }
 
@@ -192,7 +168,7 @@ unsafe fn pad_constant_dense_into_raw(
         if depth + 1 == rank {
             unsafe {
                 if l > 0 {
-                    fill_slab(cur_dst, l, fill);
+                    fill_dense_elements(cur_dst, l, fill);
                 }
                 std::ptr::copy_nonoverlapping(
                     cur_src.add(src_start[depth] * esize),
@@ -200,7 +176,7 @@ unsafe fn pad_constant_dense_into_raw(
                     (h - l) * esize,
                 );
                 if h < out_dim {
-                    fill_slab(cur_dst.add(h * esize), out_dim - h, fill);
+                    fill_dense_elements(cur_dst.add(h * esize), out_dim - h, fill);
                 }
             }
             loop {
@@ -221,7 +197,7 @@ unsafe fn pad_constant_dense_into_raw(
                 }
                 if hi[depth] < out_shape[depth] {
                     unsafe {
-                        fill_slab(
+                        fill_dense_elements(
                             dst_ptrs[depth].add(hi[depth] * out_stride_bytes[depth]),
                             (out_shape[depth] - hi[depth]) * out_stride_elems[depth],
                             fill,
@@ -231,7 +207,7 @@ unsafe fn pad_constant_dense_into_raw(
             }
         } else {
             if l > 0 {
-                unsafe { fill_slab(cur_dst, l * out_stride_elems[depth], fill) };
+                unsafe { fill_dense_elements(cur_dst, l * out_stride_elems[depth], fill) };
             }
             coords[depth] = l;
             src_ptrs[depth + 1] = unsafe { cur_src.add(src_start[depth] * in_stride_bytes[depth]) };
