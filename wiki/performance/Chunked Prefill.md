@@ -13,7 +13,7 @@ tags:
 status: maintained
 lang: zh-CN
 created: 2026-08-19
-updated: 2026-08-19
+updated: 2026-12-15
 ---
 
 # Chunked Prefill
@@ -214,6 +214,7 @@ prompt,显存在 39–53 GB 之间振荡。
 
 ## 相关阅读
 
+- [[performance/Continuous Batching]] —— 多序列连续批处理如何结合分块 prefill 与 decode-repay 节拍器
 - [[memory/Virtual Memory for KV Cache]] —— KV cache 如何在不搬运、不换指针的情况下增长
 - [[memory/Memory Management for Beginners]] —— 分配、驻留、治理器的基础
 - [[performance/Performance Engineering Playbook]] —— 怎么判断一个性能数字说的是运行时还是实验本身

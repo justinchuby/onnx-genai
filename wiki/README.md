@@ -53,6 +53,7 @@ updated: 2026-12-15
 - **追踪:** [[observability/Tracing and Profiling]]
 - **性能工程:** [[performance/Performance Engineering Playbook]]
 - **分块 prefill:** [[performance/Chunked Prefill]]
+- **连续批处理:** [[performance/Continuous Batching]]
 - **推测解码与 MTP:** [[performance/Speculative Decoding and MTP]]
 - **API 设计:** [[api/API Design Principles]]
 - **契约:** [[contracts/Runtime Contracts]]
