@@ -35,7 +35,7 @@ fn float_bytes(dtype: DataType, values: &[f32]) -> Vec<u8> {
 
 fn model(opset: u64, dtype: DataType) -> Vec<u8> {
     let mut graph = Graph::new();
-    graph.opset_imports.insert(String::new(), opset);
+    graph.set_opset_import(String::new(), opset);
     let x = graph.create_named_value("X", dtype, static_shape(SHAPE));
     let scale = graph.create_named_value("scale", dtype, static_shape([2]));
     let bias = graph.create_named_value("B", dtype, static_shape([2]));

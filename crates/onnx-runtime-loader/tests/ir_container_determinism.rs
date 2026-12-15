@@ -18,7 +18,7 @@ impl TestRng {
 
 fn graph() -> (Graph, ValueId) {
     let mut graph = Graph::new();
-    graph.opset_imports.insert(String::new(), 17);
+    graph.set_opset_import(String::new(), 17);
     let hub = graph.create_named_value("hub", DataType::Float32, static_shape([1]));
     graph.add_input(hub);
     for index in 0..32 {
@@ -44,33 +44,6 @@ fn shuffle(mut values: Vec<(NodeId, u32)>) -> Vec<(NodeId, u32)> {
         values.swap(index, state as usize % (index + 1));
     }
     values
-}
-
-fn reference_remove_node(graph: &mut Graph, node: NodeId) {
-    if !graph.nodes.contains(node) {
-        return;
-    }
-    let (input_count, outputs) = {
-        let metadata = graph.node(node);
-        (metadata.inputs.len(), metadata.outputs.clone())
-    };
-    for input_index in 0..input_count {
-        graph.replace_input(node, input_index, None);
-    }
-    graph.truncate_outputs(node, 0);
-    graph.nodes.remove(node);
-    for output in outputs.into_iter().flatten() {
-        let orphan = graph.try_value(output).is_some_and(|value| {
-            value.producer().is_none()
-                && !graph.has_uses(output)
-                && !graph.inputs().contains(&output)
-                && !graph.outputs().contains(&output)
-                && !graph.initializers().contains_key(&output)
-        });
-        if orphan {
-            graph.values.remove(output);
-        }
-    }
 }
 
 #[test]
@@ -102,7 +75,7 @@ fn randomized_single_removal_matches_reference_serialization() {
     let mut rng = TestRng(0x510e_527f_ade6_82d1);
     for trial in 0..250 {
         let mut original = Graph::new();
-        original.opset_imports.insert(String::new(), 17);
+        original.set_opset_import(String::new(), 17);
         let input_count = 1 + rng.usize(3);
         let node_count = 1 + rng.usize(32);
         let mut values = Vec::new();
@@ -138,10 +111,10 @@ fn randomized_single_removal_matches_reference_serialization() {
 
         let mut actual = original.clone();
         let mut reference = original;
-        for node in nodes {
+        for &node in &nodes {
             actual.remove_node(node);
-            reference_remove_node(&mut reference, node);
         }
+        reference.remove_nodes(&nodes);
 
         assert_eq!(
             encode_model(&Model::new(&actual)).unwrap(),

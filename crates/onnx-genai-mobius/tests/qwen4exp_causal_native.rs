@@ -156,20 +156,20 @@ fn run_with_qsa_profiles(
     if let Some(limit) = context_limit {
         let attention = built
             .graph
-            .nodes
+            .nodes()
             .values()
             .find(|n| n.op_type == "Attention")
             .unwrap();
         if fixed_qsa || fixed_sparse_qsa {
-            assert_eq!(attention.inputs.len(), 4);
-            assert!(attention.inputs[3].is_some());
+            assert_eq!(attention.inputs().len(), 4);
+            assert!(attention.inputs()[3].is_some());
         } else {
             let expect_causal = limit <= 5;
             assert_eq!(
                 attention.attr("is_causal").and_then(|a| a.as_int()),
                 Some(i64::from(expect_causal))
             );
-            assert_eq!(attention.inputs[3].is_none(), expect_causal);
+            assert_eq!(attention.inputs()[3].is_none(), expect_causal);
         }
     }
     let hidden_width = built.input_embedding.logical_shape[1];

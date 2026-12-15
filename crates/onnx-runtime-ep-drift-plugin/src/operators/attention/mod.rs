@@ -44,23 +44,23 @@ impl AttentionSpec {
             || !node.is_default_domain()
             || opset < 23
             || !matches!(
-                node.outputs.as_slice(),
+                node.outputs(),
                 [Some(_)] | [Some(_), Some(_), Some(_)]
             )
         {
             return None;
         }
-        let [Some(_), Some(_), Some(_), ..] = node.inputs.as_slice() else {
+        let [Some(_), Some(_), Some(_), ..] = node.inputs() else {
             return None;
         };
-        if node.inputs.len() > 7 {
+        if node.inputs().len() > 7 {
             return None;
         }
-        let mask_present = node.inputs.get(3).is_some_and(Option::is_some);
-        let has_past = node.inputs.get(4).is_some_and(Option::is_some);
-        let external_cache = node.inputs.get(6).is_some_and(Option::is_some);
-        if has_past != node.inputs.get(5).is_some_and(Option::is_some)
-            || (external_cache && (opset < 24 || has_past || node.outputs.len() != 1))
+        let mask_present = node.inputs().get(3).is_some_and(Option::is_some);
+        let has_past = node.inputs().get(4).is_some_and(Option::is_some);
+        let external_cache = node.inputs().get(6).is_some_and(Option::is_some);
+        if has_past != node.inputs().get(5).is_some_and(Option::is_some)
+            || (external_cache && (opset < 24 || has_past || node.outputs().len() != 1))
         {
             return None;
         }
@@ -99,7 +99,7 @@ impl AttentionSpec {
             mask_present,
             has_past,
             external_cache,
-            present: node.outputs.len() == 3,
+            present: node.outputs().len() == 3,
         })
     }
 

@@ -336,7 +336,7 @@ impl ShapeInference {
             && matches!(node.op_type.as_str(), "Squeeze" | "Unsqueeze")
             && node.local_opset().is_some_and(|version| version >= 13)
             && node.attr("axes").is_none()
-            && let Some(Some(value)) = node.inputs.get(1)
+            && let Some(Some(value)) = node.inputs().get(1)
         {
             let initializer = if graph.is_constant_initializer(*value) {
                 match graph.initializers().get(value) {
@@ -387,14 +387,14 @@ impl ShapeInference {
         // Plugin callers can construct nodes before the loader's canonical
         // IR boundary. Normalize once here so registry and shared rules use
         // the same domain identity, including the node retained for inference.
-        let domain = onnx_runtime_ir::normalize_domain(&node.domain);
-        if domain != node.domain {
+        let domain = onnx_runtime_ir::normalize_domain(node.domain());
+        if domain != node.domain() {
             let mut canonical = node.clone();
-            canonical.domain = domain.into();
+            canonical.set_domain(domain);
             return Self::for_node(&canonical, input_shapes, num_outputs);
         }
         let op = node.op_type.as_str();
-        let domain = node.domain.as_str();
+        let domain = node.domain();
         if crate::ep::excludes_schema_revision(crate::ep::STANDALONE_CAUSAL_CONV, node) {
             return Self::Declined {
                 op_type: op.into(),
@@ -451,7 +451,7 @@ impl ShapeInference {
                 },
                 SharedNativeShapeRule::Einsum => Self::Declined {
                     op_type: "Einsum".into(),
-                    domain: node.domain.clone(),
+                    domain: node.domain().to_owned(),
                     reason: DeclineReason::NodeNotShapeable(
                         "the shared native Einsum rule did not resolve concrete extents",
                     ),
@@ -688,7 +688,7 @@ impl ShapeInference {
                 // an absent input retains the schema default (all unit dims).
                 if let Some(axes) = ints_attr("axes") {
                     Self::Squeeze { axes }
-                } else if opset >= 13 && node.inputs.get(1).is_some_and(Option::is_some) {
+                } else if opset >= 13 && node.inputs().get(1).is_some_and(Option::is_some) {
                     Self::SqueezeFromInput
                 } else {
                     Self::SqueezeAllUnitDims
@@ -928,10 +928,10 @@ pub(super) fn build_dsa_index_select(
     {
         return Err("DsaIndexSelect has an attribute outside the frozen v1 ABI");
     }
-    if node.inputs.len() != 4 || input_shapes.len() != 4 {
+    if node.inputs().len() != 4 || input_shapes.len() != 4 {
         return Err("DsaIndexSelect requires four input shapes");
     }
-    if node.inputs.iter().any(Option::is_none) {
+    if node.inputs().iter().any(Option::is_none) {
         return Err("DsaIndexSelect inputs are all required");
     }
     if num_outputs != 1 {

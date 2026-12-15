@@ -17,7 +17,7 @@ use super::{
 };
 
 pub(super) fn matches(node: &Node, opset: u64) -> bool {
-    node.domain == "com.microsoft" && node.op_type == "PagedAttention" && opset == 1
+    node.domain() == "com.microsoft" && node.op_type == "PagedAttention" && opset == 1
 }
 
 fn failure(reason: impl std::fmt::Display) -> EpError {
@@ -63,8 +63,8 @@ impl Attributes {
                 _ => return Err(failure("kv_cache_layout must be SEPARATE or LATENT")),
             },
         };
-        if !(8..=17).contains(&node.inputs.len())
-            || CORE_SLOTS.iter().any(|&slot| node.inputs[slot].is_none())
+        if !(8..=17).contains(&node.inputs().len())
+            || CORE_SLOTS.iter().any(|&slot| node.inputs()[slot].is_none())
         {
             return Err(failure(
                 "query, key, key cache and three position inputs are required",
@@ -73,12 +73,12 @@ impl Attributes {
         let separate = layout == Layout::Separate;
         if [2, 4]
             .iter()
-            .any(|&slot| node.inputs[slot].is_some() != separate)
+            .any(|&slot| node.inputs()[slot].is_some() != separate)
             || if separate {
-                !matches!(node.outputs.as_slice(), [Some(_), Some(_), Some(_)])
+                !matches!(node.outputs(), [Some(_), Some(_), Some(_)])
             } else {
                 !matches!(
-                    node.outputs.as_slice(),
+                    node.outputs(),
                     [Some(_), Some(_)] | [Some(_), Some(_), None]
                 )
             }
@@ -165,7 +165,7 @@ impl Attributes {
                 }
             }
         }
-        let has_input = |slot: usize| node.inputs.get(slot).is_some_and(Option::is_some);
+        let has_input = |slot: usize| node.inputs().get(slot).is_some_and(Option::is_some);
         if has_input(8) != has_input(9) || (do_rotary && !has_input(8)) {
             return Err(failure(
                 "cos_cache and sin_cache must be supplied together and are required when do_rotary=1",

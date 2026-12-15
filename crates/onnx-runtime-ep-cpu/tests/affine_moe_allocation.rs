@@ -79,7 +79,7 @@ fn check_allocations(op: &str) {
     let provider = CpuExecutionProvider::new().unwrap();
     for packed in [[false, false], [true, true], [true, false], [false, true]] {
         let mut node = Node::new(NodeId(0), op, vec![], vec![]);
-        node.domain = onnx_runtime_ir::RUNTIME_DOMAIN.into();
+        node.set_domain(onnx_runtime_ir::RUNTIME_DOMAIN);
         for key in ["first_format", "down_format"] {
             node.attributes
                 .insert(key.into(), Attribute::String("affine:u4".into()));

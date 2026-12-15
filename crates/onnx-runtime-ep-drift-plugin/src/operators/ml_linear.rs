@@ -18,7 +18,7 @@ use super::{
 };
 
 pub(super) fn matches(node: &Node, opset: u64) -> bool {
-    node.domain == regressor::DOMAIN
+    node.domain() == regressor::DOMAIN
         && matches!(
             node.op_type.as_str(),
             regressor::OP | classifier::OP | svm::OP | svm_class::OP

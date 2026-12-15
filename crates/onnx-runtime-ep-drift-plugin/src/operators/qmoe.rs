@@ -19,7 +19,7 @@ use super::{
 const BANK_SLOTS: [usize; 4] = [2, 3, 5, 6];
 
 pub(super) fn matches(node: &Node, opset: u64) -> bool {
-    node.domain == "com.microsoft" && node.op_type == "QMoE" && opset == 1
+    node.domain() == "com.microsoft" && node.op_type == "QMoE" && opset == 1
 }
 
 pub(super) fn admit(node: &Node, shapes: &[Shape], dtypes: &[DataType]) -> bool {
@@ -48,7 +48,7 @@ pub(super) fn admit(node: &Node, shapes: &[Shape], dtypes: &[DataType]) -> bool 
         return false;
     };
     // Absent optional operands carry no shape even when other slots are symbolic.
-    for (slot, shape) in node.inputs.iter().zip(&mut probe) {
+    for (slot, shape) in node.inputs().iter().zip(&mut probe) {
         if slot.is_none() {
             shape.clear();
         }
@@ -73,12 +73,12 @@ struct Spec {
 
 impl Spec {
     fn parse(node: &Node, shapes: &[Vec<usize>]) -> Option<Self> {
-        if !matches!(node.outputs.as_slice(), [Some(_)])
+        if !matches!(node.outputs(), [Some(_)])
             || !matches!(
-                node.inputs.as_slice(),
+                node.inputs(),
                 [Some(_), Some(_), Some(_), Some(_), _, Some(_), Some(_), ..]
             )
-            || node.inputs.iter().skip(8).any(Option::is_some)
+            || node.inputs().iter().skip(8).any(Option::is_some)
         {
             return None;
         }
@@ -153,7 +153,7 @@ impl Spec {
             return None;
         }
         let shape = |slot| {
-            node.inputs
+            node.inputs()
                 .get(slot)
                 .is_some_and(Option::is_some)
                 .then(|| &shapes[slot])
@@ -169,7 +169,7 @@ impl Spec {
         };
         let groups1 = hidden.checked_div(block).unwrap_or(1);
         let groups2 = inter.checked_div(block).unwrap_or(1);
-        if shapes.len() < node.inputs.len()
+        if shapes.len() < node.inputs().len()
             || !scale_shape(3, fc1, groups1)
             || !scale_shape(6, fc2, groups2)
             || shape(4).is_some_and(|s| s.as_slice() != [experts, fc1])
@@ -202,7 +202,7 @@ impl Spec {
             ],
             activation: [alpha, beta, limit],
             shapes: node
-                .inputs
+                .inputs()
                 .iter()
                 .zip(shapes)
                 .map(|(input, shape)| input.map(|_| shape.clone()))

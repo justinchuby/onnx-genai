@@ -25,8 +25,8 @@ pub(super) fn is_sampling(node: &Node) -> bool {
 pub(super) fn parse(node: &Node, opset: u64, rank: usize) -> Option<Sampling> {
     if !node.is_default_domain()
         || !(1..=4).contains(&rank)
-        || !matches!(node.outputs.as_slice(), [Some(_)])
-        || !matches!(node.inputs.first(), Some(Some(_)))
+        || !matches!(node.outputs(), [Some(_)])
+        || !matches!(node.inputs().first(), Some(Some(_)))
         || node
             .attr("antialias")
             .is_some_and(|value| value.as_int() != Some(0))
@@ -40,7 +40,7 @@ pub(super) fn parse(node: &Node, opset: u64, rank: usize) -> Option<Sampling> {
             Some(mode) => mode.as_str()?,
         };
         let (mode, attribute_scales, allowed) = match opset {
-            1..=6 if node.inputs.len() == 1 && rank == 4 => {
+            1..=6 if node.inputs().len() == 1 && rank == 4 => {
                 let height = node.attr("height_scale")?.as_float()?;
                 let width = node.attr("width_scale")?.as_float()?;
                 let mode = match mode {
@@ -54,13 +54,13 @@ pub(super) fn parse(node: &Node, opset: u64, rank: usize) -> Option<Sampling> {
                     &["height_scale", "width_scale"][..],
                 )
             }
-            7..=8 if node.inputs.len() == 1 => {
+            7..=8 if node.inputs().len() == 1 => {
                 let Attribute::Floats(scales) = node.attr("scales")? else {
                     return None;
                 };
                 (mode, Some(scales.clone()), &["scales"][..])
             }
-            9 if matches!(node.inputs.as_slice(), [Some(_), Some(_)]) => (mode, None, &[][..]),
+            9 if matches!(node.inputs(), [Some(_), Some(_)]) => (mode, None, &[][..]),
             _ => return None,
         };
         if !matches!(mode, "nearest" | "linear")
@@ -91,9 +91,9 @@ pub(super) fn parse(node: &Node, opset: u64, rank: usize) -> Option<Sampling> {
     }
     let version = match opset {
         0..=9 => return None,
-        10 if matches!(node.inputs.as_slice(), [Some(_), Some(_)]) => 10,
+        10 if matches!(node.inputs(), [Some(_), Some(_)]) => 10,
         10 => return None,
-        _ if (3..=4).contains(&node.inputs.len()) => 11,
+        _ if (3..=4).contains(&node.inputs().len()) => 11,
         _ => return None,
     };
     let resize = ResizeFactory {
@@ -109,12 +109,12 @@ pub(super) fn parse(node: &Node, opset: u64, rank: usize) -> Option<Sampling> {
 }
 
 pub(super) fn supports(node: &Node, dtypes: &[DataType], opset: u64) -> bool {
-    if dtypes.first().copied().and_then(storage_mode).is_none() || dtypes.len() != node.inputs.len()
+    if dtypes.first().copied().and_then(storage_mode).is_none() || dtypes.len() != node.inputs().len()
     {
         return false;
     }
     dtypes.iter().enumerate().skip(1).all(|(slot, &dtype)| {
-        node.inputs[slot].is_none()
+        node.inputs()[slot].is_none()
             || dtype
                 == if opset >= 11 && slot == 3 {
                     DataType::Int64

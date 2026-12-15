@@ -559,7 +559,7 @@ impl<'g> MatchSession<'g> {
         for plan in pattern.plans.iter() {
             let node = &plan.nodes[plan.anchor.unwrap_or(plan.nodes.len() - 1)];
             if node.op == "*" {
-                roots.extend(self.scopes[0].graph.nodes.keys());
+                roots.extend(self.scopes[0].graph.nodes().keys());
             } else if let Some(bucket) = self.scopes[0]
                 .roots
                 .get(&node.domain)
@@ -629,7 +629,7 @@ impl<'g> MatchSession<'g> {
         validate_edges(graph)?;
         let mut origins = BTreeMap::new();
         let mut names = HashMap::new();
-        for (id, value) in graph.values.iter() {
+        for (id, value) in graph.values().iter() {
             if let Some(name) = value.name.as_deref()
                 && !name.is_empty()
                 && names.insert(name, id).is_some()
@@ -695,7 +695,7 @@ impl<'g> MatchSession<'g> {
             ))
         })?;
         let mut roots: BTreeMap<String, BTreeMap<String, Vec<NodeId>>> = BTreeMap::new();
-        for (id, node) in graph.nodes.iter() {
+        for (id, node) in graph.nodes().iter() {
             roots
                 .entry(crate::normalize_domain(&node.domain).into())
                 .or_default()
@@ -713,7 +713,7 @@ impl<'g> MatchSession<'g> {
             capture_owners: BTreeMap::new(),
             names,
         });
-        for (owner, node) in graph.nodes.iter() {
+        for (owner, node) in graph.nodes().iter() {
             let mut bodies: BTreeMap<(String, usize), &Graph> = BTreeMap::new();
             let mut indexed = std::collections::BTreeSet::new();
             for (name, attribute) in &node.attributes {
@@ -724,7 +724,7 @@ impl<'g> MatchSession<'g> {
                         // The executor's indexed body is authoritative when present.
                         bodies.insert(
                             (name.clone(), 0),
-                            graph.subgraphs.get(&(owner, key)).unwrap_or(body),
+                            graph.subgraphs().get(&(owner, key)).unwrap_or(body),
                         );
                     }
                     Attribute::Graphs(list) => {
@@ -733,14 +733,14 @@ impl<'g> MatchSession<'g> {
                             indexed.insert(key.clone());
                             bodies.insert(
                                 (name.clone(), index),
-                                graph.subgraphs.get(&(owner, key)).unwrap_or(body),
+                                graph.subgraphs().get(&(owner, key)).unwrap_or(body),
                             );
                         }
                     }
                     _ => {}
                 }
             }
-            for ((node_id, location), body) in &graph.subgraphs {
+            for ((node_id, location), body) in graph.subgraphs() {
                 if *node_id == owner && !indexed.contains(location) {
                     if location.index.is_some() || node.attributes.contains_key(&location.name) {
                         return Err(graph_error(format!(
@@ -1334,7 +1334,7 @@ impl<'g> MatchSession<'g> {
         }
         if whole
             && graph
-                .nodes
+                .nodes()
                 .keys()
                 .any(|node| !nodes.contains(&node) && !literals.contains(&node))
         {
@@ -1876,7 +1876,7 @@ fn constant_equal(
 
 fn validate_edges(graph: &Graph) -> Result<()> {
     let mut producers = HashMap::new();
-    for (id, node) in graph.nodes.iter() {
+    for (id, node) in graph.nodes().iter() {
         if node.id != id {
             return Err(graph_error(
                 "node arena key disagrees with node.id; repair IR identity",
@@ -1910,7 +1910,7 @@ fn validate_edges(graph: &Graph) -> Result<()> {
             }
         }
     }
-    for (id, value) in graph.values.iter() {
+    for (id, value) in graph.values().iter() {
         if value.id != id || value.producer != producers.get(&id).copied() {
             return Err(graph_error(format!(
                 "value {id:?} has inconsistent producer/identity metadata; repair graph edges"
@@ -1955,12 +1955,12 @@ fn validate_edges(graph: &Graph) -> Result<()> {
             )));
         }
     }
-    if graph.opset_imports.values().any(|version| *version == 0) {
+    if graph.opset_imports().values().any(|version| *version == 0) {
         return Err(graph_error(
             "opset import zero is invalid; supply a positive version",
         ));
     }
-    for (owner, _) in graph.subgraphs.keys() {
+    for (owner, _) in graph.subgraphs().keys() {
         if graph.try_node(*owner).is_none() {
             return Err(graph_error(format!(
                 "subgraph owner {owner:?} is missing; repair the body index"
@@ -1973,8 +1973,8 @@ fn validate_edges(graph: &Graph) -> Result<()> {
 fn validate_capture_cycles(scope: &Scope<'_>) -> Result<()> {
     let graph = scope.graph;
     let mut edges = HashMap::<NodeId, BTreeSet<NodeId>>::new();
-    let mut indegree: HashMap<_, usize> = graph.nodes.keys().map(|node| (node, 0)).collect();
-    for (id, node) in graph.nodes.iter() {
+    let mut indegree: HashMap<_, usize> = graph.nodes().keys().map(|node| (node, 0)).collect();
+    for (id, node) in graph.nodes().iter() {
         for value in node.input_values() {
             if let Some(producer) = graph.value(value).producer {
                 edges.entry(producer).or_default().insert(id);

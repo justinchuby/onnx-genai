@@ -61,7 +61,7 @@ impl MemoryGovernor for Books {
 fn graph() -> Graph {
     let mut graph = Graph::new();
     graph.ir_version = Some(11);
-    graph.opset_imports.insert(String::new(), 29);
+    graph.set_opset_import(String::new(), 29);
     let n = Dim::Symbolic(graph.intern_symbol("elements"));
     let x = graph.create_named_value("x", DataType::Float32, vec![n]);
     let y = graph.create_named_value("y", DataType::Float32, vec![n]);
@@ -341,7 +341,7 @@ fn mlx_fixed_scatter_copies_only_one_aliased_row() {
     let path = std::env::var_os("NXRT_MLX_PLUGIN_PATH").unwrap();
     let trace = std::env::var_os("ONNXRUNTIME_EP_MLX_TRACE").unwrap();
     let mut g = Graph::new();
-    g.opset_imports.insert(String::new(), 29);
+    g.set_opset_import(String::new(), 29);
     let data = g.create_named_value("data", DataType::Float32, static_shape([1, 2, 8, 4]));
     let index = g.create_named_value("slot", DataType::Int64, static_shape([]));
     let updates = g.create_named_value("updates", DataType::Float32, static_shape([1, 2, 1, 4]));
@@ -422,7 +422,7 @@ fn mlx_fixed_scatter_copies_only_one_aliased_row() {
         .unwrap();
     let partition = session
         .graph()
-        .nodes
+        .nodes()
         .values()
         .find(|node| crate::plugin_interop::plugin_shape_graph(node).is_some())
         .expect("fixture must execute through the compiled MLX partition");
@@ -577,7 +577,7 @@ fn mlx_linear_tensor_scatter_publishes_only_the_aliased_interval() {
     let path = std::env::var_os("NXRT_MLX_PLUGIN_PATH").unwrap();
     let trace = std::env::var_os("ONNXRUNTIME_EP_MLX_TRACE").unwrap();
     let mut graph = Graph::new();
-    graph.opset_imports.insert(String::new(), 29);
+    graph.set_opset_import(String::new(), 29);
     let data = graph.create_named_value("data", DataType::Float32, static_shape([1, 2, 8, 4]));
     let updates =
         graph.create_named_value("updates", DataType::Float32, static_shape([1, 2, 2, 4]));

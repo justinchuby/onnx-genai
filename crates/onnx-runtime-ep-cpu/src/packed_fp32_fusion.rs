@@ -81,7 +81,7 @@ fn collect_protected_values(graph: &Graph) -> HashSet<ValueId> {
         protected.extend(values.iter().copied());
     }
     let captured_names: HashSet<String> = graph
-        .subgraphs
+        .subgraphs()
         .values()
         .flat_map(Graph::required_outer_names)
         .chain(
@@ -91,7 +91,7 @@ fn collect_protected_values(graph: &Graph) -> HashSet<ValueId> {
                 .flat_map(|func| func.body.required_outer_names()),
         )
         .collect();
-    for (vid, info) in graph.values.iter() {
+    for (vid, info) in graph.values().iter() {
         if let Some(name) = info.name.as_deref()
             && (is_parameter_overlay_base_name(name) || captured_names.contains(name))
         {
@@ -110,7 +110,7 @@ fn collect_overlay_or_captured_values(graph: &Graph) -> HashSet<ValueId> {
         excluded.extend(values.iter().copied());
     }
     let captured_names: HashSet<String> = graph
-        .subgraphs
+        .subgraphs()
         .values()
         .flat_map(Graph::required_outer_names)
         .chain(
@@ -120,7 +120,7 @@ fn collect_overlay_or_captured_values(graph: &Graph) -> HashSet<ValueId> {
                 .flat_map(|func| func.body.required_outer_names()),
         )
         .collect();
-    for (vid, info) in graph.values.iter() {
+    for (vid, info) in graph.values().iter() {
         if let Some(name) = info.name.as_deref()
             && (is_parameter_overlay_base_name(name) || captured_names.contains(name))
         {
@@ -225,7 +225,7 @@ impl ParsedFp32Bqmm {
     /// arithmetic that the fused kernels implement for this weight format.
     fn parse_bank(graph: &Graph, node_id: NodeId) -> Option<Self> {
         let node = graph.try_node(node_id)?;
-        if node.domain != RUNTIME_DOMAIN
+        if node.domain() != RUNTIME_DOMAIN
             || node.op_type != "BlockQuantizedMatMul"
             || !node.overload.is_empty()
             || node.has_runtime_artifact()
@@ -250,13 +250,13 @@ impl ParsedFp32Bqmm {
                 return None;
             }
         }
-        if !(2..=3).contains(&node.inputs.len()) || node.outputs.len() != 1 {
+        if !(2..=3).contains(&node.inputs().len()) || node.outputs().len() != 1 {
             return None;
         }
-        let x = node.inputs[0]?;
-        let w = node.inputs[1]?;
-        let bias = node.inputs.get(2).copied().flatten();
-        let y = node.outputs[0]?;
+        let x = node.inputs()[0]?;
+        let w = node.inputs()[1]?;
+        let bias = node.inputs().get(2).copied().flatten();
+        let y = node.outputs()[0]?;
 
         let k = positive_usize_attr(node, "K")?;
         let n = positive_usize_attr(node, "N")?;
@@ -334,7 +334,7 @@ fn is_valid_const_bias(graph: &Graph, bias: ValueId, expected_dtype: DataType, n
 }
 
 fn is_silu_activation_node(node: &Node) -> bool {
-    if !node.overload.is_empty() || node.inputs.len() != 1 || node.outputs.len() != 1 {
+    if !node.overload.is_empty() || node.inputs().len() != 1 || node.outputs().len() != 1 {
         return false;
     }
     if node.is_default_domain() && node.op_type == "Swish" {
@@ -343,7 +343,7 @@ fn is_silu_activation_node(node: &Node) -> bool {
             Some(a) => a.as_float().is_some_and(|v| v == 1.0),
         }
     } else {
-        node.domain == MICROSOFT_DOMAIN && node.op_type == "Silu" && node.attributes.is_empty()
+        node.domain() == MICROSOFT_DOMAIN && node.op_type == "Silu" && node.attributes.is_empty()
     }
 }
 
@@ -395,15 +395,15 @@ impl OptimizationPass for CpuBlockQuantizedBiasFusion {
     fn run(&self, graph: &mut Graph, _ctx: &PassContext) -> OptimizerResult<()> {
         let protected = collect_protected_values(graph);
         let add_ids: Vec<NodeId> = graph
-            .nodes
+            .nodes()
             .iter()
             .filter_map(|(id, n)| {
                 (n.is_default_domain()
                     && n.op_type == "Add"
                     && n.overload.is_empty()
                     && n.attributes.is_empty()
-                    && n.inputs.len() == 2
-                    && n.outputs.len() == 1)
+                    && n.inputs().len() == 2
+                    && n.outputs().len() == 1)
                     .then_some(id)
             })
             .collect();
@@ -414,7 +414,7 @@ impl OptimizationPass for CpuBlockQuantizedBiasFusion {
                 continue;
             };
             let (Some(in0), Some(in1), Some(add_out)) =
-                (add_node.inputs[0], add_node.inputs[1], add_node.outputs[0])
+                (add_node.inputs()[0], add_node.inputs()[1], add_node.outputs()[0])
             else {
                 continue;
             };
@@ -451,8 +451,8 @@ impl OptimizationPass for CpuBlockQuantizedBiasFusion {
             };
 
             let mut updated = graph.node(bqmm.node_id).clone();
-            updated.inputs = vec![Some(bqmm.x), Some(bqmm.w), Some(bias_val)];
-            updated.outputs = vec![Some(add_out)];
+            updated.set_inputs(vec![Some(bqmm.x), Some(bqmm.w), Some(bias_val)]);
+            updated.set_outputs(vec![Some(add_out)]);
             stamp_canonical_fp32_attrs(&mut updated.attributes, bqmm.stream_decoded_rows);
             graph.replace_node(bqmm.node_id, updated);
             graph.remove_node(add_id);
@@ -483,8 +483,8 @@ fn is_transpose_021(node: &Node) -> bool {
     node.is_default_domain()
         && node.op_type == "Transpose"
         && node.overload.is_empty()
-        && node.inputs.len() == 1
-        && node.outputs.len() == 1
+        && node.inputs().len() == 1
+        && node.outputs().len() == 1
         && node
             .attr("perm")
             .and_then(Attribute::as_ints)
@@ -513,8 +513,8 @@ fn match_bcx_three_way_split(
         if !split.is_default_domain()
             || split.op_type != "Split"
             || !split.overload.is_empty()
-            || split.outputs.len() != 3
-            || split.inputs.first().copied().flatten() != Some(bcx_out)
+            || split.outputs().len() != 3
+            || split.inputs().first().copied().flatten() != Some(bcx_out)
         {
             return None;
         }
@@ -523,7 +523,7 @@ fn match_bcx_three_way_split(
             return None;
         }
         let mut init_operands = Vec::new();
-        if let Some(Some(split_in)) = split.inputs.get(1) {
+        if let Some(Some(split_in)) = split.inputs().get(1) {
             let widths = read_const_ints(graph, ctx, *split_in)?;
             if widths.as_slice() != [h_i64, h_i64, h_i64] {
                 return None;
@@ -534,9 +534,9 @@ fn match_bcx_three_way_split(
         {
             return None;
         }
-        let p0 = split.outputs[0]?;
-        let p1 = split.outputs[1]?;
-        let p2 = split.outputs[2]?;
+        let p0 = split.outputs()[0]?;
+        let p1 = split.outputs()[1]?;
+        let p2 = split.outputs()[2]?;
         return Some(ShortConvSplitMatch {
             pieces: [p0, p1, p2],
             split_nodes: vec![split_id],
@@ -552,15 +552,15 @@ fn match_bcx_three_way_split(
             if !slice.is_default_domain()
                 || slice.op_type != "Slice"
                 || !slice.overload.is_empty()
-                || slice.outputs.len() != 1
-                || slice.inputs.first().copied().flatten() != Some(bcx_out)
+                || slice.outputs().len() != 1
+                || slice.inputs().first().copied().flatten() != Some(bcx_out)
             {
                 return None;
             }
-            let out_val = slice.outputs[0]?;
-            let (start, end, axis, step) = if slice.inputs.len() >= 3 {
-                let starts_id = slice.inputs[1]?;
-                let ends_id = slice.inputs[2]?;
+            let out_val = slice.outputs()[0]?;
+            let (start, end, axis, step) = if slice.inputs().len() >= 3 {
+                let starts_id = slice.inputs()[1]?;
+                let ends_id = slice.inputs()[2]?;
                 let starts = read_const_ints(graph, ctx, starts_id)?;
                 let ends = read_const_ints(graph, ctx, ends_id)?;
                 if starts.len() != 1 || ends.len() != 1 {
@@ -568,7 +568,7 @@ fn match_bcx_three_way_split(
                 }
                 init_operands.push(starts_id);
                 init_operands.push(ends_id);
-                let axis = if let Some(Some(axes_id)) = slice.inputs.get(3) {
+                let axis = if let Some(Some(axes_id)) = slice.inputs().get(3) {
                     let axes = read_const_ints(graph, ctx, *axes_id)?;
                     if axes.len() != 1 {
                         return None;
@@ -578,7 +578,7 @@ fn match_bcx_three_way_split(
                 } else {
                     0
                 };
-                let step = if let Some(Some(steps_id)) = slice.inputs.get(4) {
+                let step = if let Some(Some(steps_id)) = slice.inputs().get(4) {
                     let steps = read_const_ints(graph, ctx, *steps_id)?;
                     if steps.len() != 1 {
                         return None;
@@ -647,10 +647,10 @@ impl OptimizationPass for CpuBlockQuantizedShortConvFusion {
     fn run(&self, graph: &mut Graph, ctx: &PassContext) -> OptimizerResult<()> {
         let protected = collect_protected_values(graph);
         let conv_ids: Vec<NodeId> = graph
-            .nodes
+            .nodes()
             .iter()
             .filter_map(|(id, n)| {
-                ((n.is_default_domain() || n.domain == MICROSOFT_DOMAIN)
+                ((n.is_default_domain() || n.domain() == MICROSOFT_DOMAIN)
                     && n.op_type == "CausalConvWithState"
                     && n.overload.is_empty())
                 .then_some(id)
@@ -683,21 +683,21 @@ impl OptimizationPass for CpuBlockQuantizedShortConvFusion {
                     Some("swish") => b"swish".to_vec(),
                     Some(_) => continue,
                 };
-            if !(2..=4).contains(&conv_node.inputs.len())
-                || !(1..=2).contains(&conv_node.outputs.len())
+            if !(2..=4).contains(&conv_node.inputs().len())
+                || !(1..=2).contains(&conv_node.outputs().len())
             {
                 continue;
             }
             let (Some(bx_t), Some(conv_w_in), Some(conv_raw_out)) = (
-                conv_node.inputs[0],
-                conv_node.inputs[1],
-                conv_node.outputs[0],
+                conv_node.inputs()[0],
+                conv_node.inputs()[1],
+                conv_node.outputs()[0],
             ) else {
                 continue;
             };
-            let b_conv = conv_node.inputs.get(2).copied().flatten();
-            let past_state = conv_node.inputs.get(3).copied().flatten();
-            let present_state = conv_node.outputs.get(1).copied().flatten();
+            let b_conv = conv_node.inputs().get(2).copied().flatten();
+            let past_state = conv_node.inputs().get(3).copied().flatten();
+            let present_state = conv_node.outputs().get(1).copied().flatten();
 
             // Pre-transpose: bx_t = Transpose(bx, perm=[0, 2, 1])
             if !is_private_single_consumer(graph, bx_t, conv_id, &protected) {
@@ -712,7 +712,7 @@ impl OptimizationPass for CpuBlockQuantizedShortConvFusion {
             if !is_transpose_021(pre_tr) {
                 continue;
             }
-            let Some(bx) = pre_tr.inputs[0] else {
+            let Some(bx) = pre_tr.inputs()[0] else {
                 continue;
             };
 
@@ -730,11 +730,11 @@ impl OptimizationPass for CpuBlockQuantizedShortConvFusion {
                 || pre_mul.op_type != "Mul"
                 || !pre_mul.overload.is_empty()
                 || !pre_mul.attributes.is_empty()
-                || pre_mul.inputs.len() != 2
+                || pre_mul.inputs().len() != 2
             {
                 continue;
             }
-            let (Some(mul_a), Some(mul_b)) = (pre_mul.inputs[0], pre_mul.inputs[1]) else {
+            let (Some(mul_a), Some(mul_b)) = (pre_mul.inputs()[0], pre_mul.inputs()[1]) else {
                 continue;
             };
             if mul_a == mul_b {
@@ -753,7 +753,7 @@ impl OptimizationPass for CpuBlockQuantizedShortConvFusion {
             if !is_transpose_021(post_tr) {
                 continue;
             }
-            let Some(conv_out) = post_tr.outputs[0] else {
+            let Some(conv_out) = post_tr.outputs()[0] else {
                 continue;
             };
 
@@ -770,13 +770,13 @@ impl OptimizationPass for CpuBlockQuantizedShortConvFusion {
                 || post_mul.op_type != "Mul"
                 || !post_mul.overload.is_empty()
                 || !post_mul.attributes.is_empty()
-                || post_mul.inputs.len() != 2
-                || post_mul.outputs.len() != 1
+                || post_mul.inputs().len() != 2
+                || post_mul.outputs().len() != 1
             {
                 continue;
             }
             let (Some(pm0), Some(pm1), Some(gated)) =
-                (post_mul.inputs[0], post_mul.inputs[1], post_mul.outputs[0])
+                (post_mul.inputs()[0], post_mul.inputs()[1], post_mul.outputs()[0])
             else {
                 continue;
             };
@@ -794,7 +794,7 @@ impl OptimizationPass for CpuBlockQuantizedShortConvFusion {
             };
             let Some(bcx_out) = graph
                 .try_node(slice_or_split_id)
-                .and_then(|n| n.inputs.first().copied().flatten())
+                .and_then(|n| n.inputs().first().copied().flatten())
             else {
                 continue;
             };
@@ -868,8 +868,8 @@ impl OptimizationPass for CpuBlockQuantizedShortConvFusion {
                 && reshape_node.is_default_domain()
                 && reshape_node.op_type == "Reshape"
                 && reshape_node.overload.is_empty()
-                && reshape_node.inputs.len() == 2
-                && let Some(raw_w) = reshape_node.inputs[0]
+                && reshape_node.inputs().len() == 2
+                && let Some(raw_w) = reshape_node.inputs()[0]
                 && graph.value(raw_w).dtype() == in_proj.x_dtype
                 && graph.value(raw_w).tensor_shape().is_some_and(|s| {
                     s.as_slice() == [Dim::Static(h), Dim::Static(conv_kernel)]
@@ -878,7 +878,7 @@ impl OptimizationPass for CpuBlockQuantizedShortConvFusion {
                 })
             {
                 actual_conv_w = raw_w;
-                peeled_reshape = Some((reshape_id, reshape_node.inputs[1]));
+                peeled_reshape = Some((reshape_id, reshape_node.inputs()[1]));
             }
 
             if let Some(bc) = b_conv {
@@ -956,7 +956,7 @@ impl OptimizationPass for CpuBlockQuantizedShortConvFusion {
                 ],
                 outputs,
             );
-            fused.domain = RUNTIME_DOMAIN.to_string();
+            fused.set_domain(RUNTIME_DOMAIN);
             fused.version = Some(1);
             fused
                 .attributes
@@ -1053,15 +1053,15 @@ impl OptimizationPass for CpuBlockQuantizedSwiGluFusion {
     fn run(&self, graph: &mut Graph, _ctx: &PassContext) -> OptimizerResult<()> {
         let protected = collect_protected_values(graph);
         let mul_ids: Vec<NodeId> = graph
-            .nodes
+            .nodes()
             .iter()
             .filter_map(|(id, n)| {
                 (n.is_default_domain()
                     && n.op_type == "Mul"
                     && n.overload.is_empty()
                     && n.attributes.is_empty()
-                    && n.inputs.len() == 2
-                    && n.outputs.len() == 1)
+                    && n.inputs().len() == 2
+                    && n.outputs().len() == 1)
                     .then_some(id)
             })
             .collect();
@@ -1072,7 +1072,7 @@ impl OptimizationPass for CpuBlockQuantizedSwiGluFusion {
                 continue;
             };
             let (Some(in0), Some(in1), Some(mul_out)) =
-                (mul_node.inputs[0], mul_node.inputs[1], mul_node.outputs[0])
+                (mul_node.inputs()[0], mul_node.inputs()[1], mul_node.outputs()[0])
             else {
                 continue;
             };
@@ -1096,7 +1096,7 @@ impl OptimizationPass for CpuBlockQuantizedSwiGluFusion {
                 if !is_silu_activation_node(act_node) {
                     continue;
                 }
-                let Some(gate_out) = act_node.inputs[0] else {
+                let Some(gate_out) = act_node.inputs()[0] else {
                     continue;
                 };
                 if !is_private_single_consumer(graph, gate_out, act_id, &protected) {
@@ -1192,7 +1192,7 @@ impl OptimizationPass for CpuBlockQuantizedSwiGluFusion {
                 ],
                 vec![Some(final_out)],
             );
-            fused.domain = RUNTIME_DOMAIN.to_string();
+            fused.set_domain(RUNTIME_DOMAIN);
             fused.version = Some(1);
             fused
                 .attributes
@@ -1275,7 +1275,7 @@ impl OptimizationPass for CpuBlockQuantizedSiblingFusion {
         let mut groups: Vec<((ValueId, usize, DataType), Vec<ParsedFp32Bqmm>)> = Vec::new();
         let mut group_idx: HashMap<(ValueId, usize, DataType), usize> = HashMap::new();
 
-        for (node_id, _) in graph.nodes.iter() {
+        for (node_id, _) in graph.nodes().iter() {
             let Some(bqmm) = ParsedFp32Bqmm::parse_bank(graph, node_id) else {
                 continue;
             };
@@ -1327,7 +1327,7 @@ impl OptimizationPass for CpuBlockQuantizedSiblingFusion {
                 }
 
                 let mut fused = Node::new_with_output_slots(NodeId(0), OP_MULTI, inputs, outputs);
-                fused.domain = RUNTIME_DOMAIN.to_string();
+                fused.set_domain(RUNTIME_DOMAIN);
                 fused.version = Some(1);
                 fused
                     .attributes
@@ -1366,10 +1366,10 @@ fn match_activation_epilogue(
     act_node: &Node,
     bqmm: &ParsedFp32Bqmm,
 ) -> Option<(&'static [u8], Option<ValueId>)> {
-    if !act_node.overload.is_empty() || act_node.outputs.len() != 1 {
+    if !act_node.overload.is_empty() || act_node.outputs().len() != 1 {
         return None;
     }
-    if act_node.inputs.first().copied().flatten() != Some(bqmm.y) {
+    if act_node.inputs().first().copied().flatten() != Some(bqmm.y) {
         return None;
     }
 
@@ -1377,7 +1377,7 @@ fn match_activation_epilogue(
         return Some((b"silu", None));
     }
 
-    if act_node.is_default_domain() && act_node.op_type == "Gelu" && act_node.inputs.len() == 1 {
+    if act_node.is_default_domain() && act_node.op_type == "Gelu" && act_node.inputs().len() == 1 {
         for key in act_node.attributes.keys() {
             if key != "approximate" {
                 return None;
@@ -1390,11 +1390,11 @@ fn match_activation_epilogue(
         };
     }
 
-    if act_node.domain == MICROSOFT_DOMAIN && act_node.attributes.is_empty() {
+    if act_node.domain() == MICROSOFT_DOMAIN && act_node.attributes.is_empty() {
         match act_node.op_type.as_str() {
-            "Gelu" if act_node.inputs.len() == 1 => return Some((b"gelu_erf", None)),
-            "FastGelu" if act_node.inputs.len() == 1 => return Some((b"gelu_tanh", None)),
-            "FastGelu" if act_node.inputs.len() == 2 => match act_node.inputs[1] {
+            "Gelu" if act_node.inputs().len() == 1 => return Some((b"gelu_erf", None)),
+            "FastGelu" if act_node.inputs().len() == 1 => return Some((b"gelu_tanh", None)),
+            "FastGelu" if act_node.inputs().len() == 2 => match act_node.inputs()[1] {
                 None => return Some((b"gelu_tanh", None)),
                 Some(bias)
                     if bqmm.bias.is_none()
@@ -1404,8 +1404,8 @@ fn match_activation_epilogue(
                 }
                 Some(_) => return None,
             },
-            "BiasGelu" if act_node.inputs.len() == 2 && bqmm.bias.is_none() => {
-                let bias = act_node.inputs[1]?;
+            "BiasGelu" if act_node.inputs().len() == 2 && bqmm.bias.is_none() => {
+                let bias = act_node.inputs()[1]?;
                 if is_valid_const_bias(graph, bias, bqmm.x_dtype, bqmm.n) {
                     return Some((b"gelu_erf", Some(bias)));
                 }
@@ -1424,7 +1424,7 @@ impl OptimizationPass for CpuBlockQuantizedEpilogueFusion {
 
     fn run(&self, graph: &mut Graph, _ctx: &PassContext) -> OptimizerResult<()> {
         let protected = collect_protected_values(graph);
-        let bqmm_ids: Vec<NodeId> = graph.nodes.keys().collect();
+        let bqmm_ids: Vec<NodeId> = graph.nodes().keys().collect();
 
         let mut changed = false;
         for bqmm_id in bqmm_ids {
@@ -1448,7 +1448,7 @@ impl OptimizationPass for CpuBlockQuantizedEpilogueFusion {
             else {
                 continue;
             };
-            let Some(act_out) = act_node.outputs[0] else {
+            let Some(act_out) = act_node.outputs()[0] else {
                 continue;
             };
             if graph.value(act_out).dtype() != bqmm.x_dtype {
@@ -1457,12 +1457,12 @@ impl OptimizationPass for CpuBlockQuantizedEpilogueFusion {
 
             let mut updated = graph.node(bqmm.node_id).clone();
             let final_bias = bqmm.bias.or(extra_bias);
-            updated.inputs = if let Some(b) = final_bias {
+            updated.set_inputs(if let Some(b) = final_bias {
                 vec![Some(bqmm.x), Some(bqmm.w), Some(b)]
             } else {
                 vec![Some(bqmm.x), Some(bqmm.w)]
-            };
-            updated.outputs = vec![Some(act_out)];
+            });
+            updated.set_outputs(vec![Some(act_out)]);
             updated
                 .attributes
                 .insert("epilogue".to_string(), Attribute::String(epilogue.to_vec()));
@@ -1558,7 +1558,7 @@ mod tests {
             vec![Some(x), Some(w)],
             vec![y],
         );
-        node.domain = RUNTIME_DOMAIN.to_string();
+        node.set_domain(RUNTIME_DOMAIN);
         node.version = Some(1);
         node.attributes
             .insert("K".to_string(), Attribute::Int(k as i64));
@@ -1621,11 +1621,11 @@ mod tests {
             .run(&mut graph, &ctx)
             .unwrap();
 
-        assert_eq!(graph.nodes.len(), 1);
-        let (_, fused) = graph.nodes.iter().next().unwrap();
+        assert_eq!(graph.nodes().len(), 1);
+        let (_, fused) = graph.nodes().iter().next().unwrap();
         assert_eq!(fused.op_type, "BlockQuantizedMatMul");
-        assert_eq!(fused.inputs, vec![Some(x), Some(w), Some(const_bias)]);
-        assert_eq!(fused.outputs, vec![Some(y_gelu)]);
+        assert_eq!(fused.inputs(), vec![Some(x), Some(w), Some(const_bias)]);
+        assert_eq!(fused.outputs(), vec![Some(y_gelu)]);
         assert_eq!(
             fused.attr("epilogue").and_then(Attribute::as_str),
             Some("gelu_erf")
@@ -1663,7 +1663,7 @@ mod tests {
         CpuBlockQuantizedBiasFusion
             .run(&mut dyn_graph, &ctx)
             .unwrap();
-        assert_eq!(dyn_graph.nodes.len(), 2);
+        assert_eq!(dyn_graph.nodes().len(), 2);
     }
 
     /// LFM3 ShortConv chain (H=32, so every projection K is Q8_0
@@ -1676,7 +1676,7 @@ mod tests {
     ) -> (Graph, ValueId, ValueId, ValueId) {
         let mut sc_graph = Graph::new();
         // `dilation` on CausalConvWithState requires default-domain opset 29.
-        sc_graph.opset_imports.insert(String::new(), 29);
+        sc_graph.set_opset_import(String::new(), 29);
         let sx = sc_graph.create_value(DataType::Float32, static_shape([1, 5, 32]));
         let spast = sc_graph.create_value(DataType::Float32, static_shape([1, 32, 2]));
         sc_graph.add_input(sx);
@@ -1853,7 +1853,7 @@ mod tests {
             None,
             static_shape([1, 4, 32]),
         );
-        qkv_graph.value_mut(y_lora).name = Some("__nxrt.parameter.0.base".to_string());
+        qkv_graph.value_mut(y_lora).set_name(Some("__nxrt.parameter.0.base".to_string()));
         for out in [yq, yk, yv, yg, y_int, y_lora] {
             qkv_graph.add_output(out);
         }
@@ -1862,9 +1862,9 @@ mod tests {
         CpuBlockQuantizedSiblingFusion
             .run(&mut qkv_graph, &ctx)
             .unwrap();
-        assert_eq!(qkv_graph.nodes.len(), 3);
+        assert_eq!(qkv_graph.nodes().len(), 3);
         let multi = qkv_graph
-            .nodes
+            .nodes()
             .values()
             .find(|n| n.op_type == OP_MULTI)
             .expect("4 FP32 siblings must fuse into BlockQuantizedMultiMatMul");
@@ -1934,8 +1934,8 @@ mod tests {
         CpuBlockQuantizedSwiGluFusion
             .run(&mut ffn_graph, &ctx)
             .unwrap();
-        assert_eq!(ffn_graph.nodes.len(), 1);
-        let (_, swiglu) = ffn_graph.nodes.iter().next().unwrap();
+        assert_eq!(ffn_graph.nodes().len(), 1);
+        let (_, swiglu) = ffn_graph.nodes().iter().next().unwrap();
         assert_eq!(swiglu.op_type, OP_SWIGLU);
         assert_eq!(swiglu.attr("has_down").and_then(Attribute::as_int), Some(1));
 
@@ -1943,31 +1943,31 @@ mod tests {
         let (mut sc_graph, raw_conv_w, sy, spresent) = shortconv_graph(None, None);
 
         // Missing opset (empty opset_imports and `conv.version == None`) must fail closed.
-        sc_graph.opset_imports.clear();
-        let sc_nodes_unimported = sc_graph.nodes.len();
+        sc_graph.clear_opset_imports();
+        let sc_nodes_unimported = sc_graph.nodes().len();
         CpuBlockQuantizedShortConvFusion
             .run(&mut sc_graph, &ctx)
             .unwrap();
         assert_eq!(
-            sc_graph.nodes.len(),
+            sc_graph.nodes().len(),
             sc_nodes_unimported,
             "ShortConv must fail closed when effective opset cannot be resolved"
         );
 
         // Once default-domain opset >= 29 is imported (`dilation` requires opset 29), ShortConv fuses.
-        sc_graph.opset_imports.insert(String::new(), 29);
+        sc_graph.set_opset_import(String::new(), 29);
         CpuBlockQuantizedShortConvFusion
             .run(&mut sc_graph, &ctx)
             .unwrap();
-        assert_eq!(sc_graph.nodes.len(), 1);
-        let (_, sc_node) = sc_graph.nodes.iter().next().unwrap();
+        assert_eq!(sc_graph.nodes().len(), 1);
+        let (_, sc_node) = sc_graph.nodes().iter().next().unwrap();
         assert_eq!(sc_node.op_type, OP_SHORTCONV);
         assert_eq!(
             sc_node.attr("has_out_proj").and_then(Attribute::as_int),
             Some(1)
         );
-        assert_eq!(sc_node.inputs[2], Some(raw_conv_w));
-        assert_eq!(sc_node.outputs, vec![Some(sy), Some(spresent)]);
+        assert_eq!(sc_node.inputs()[2], Some(raw_conv_w));
+        assert_eq!(sc_node.outputs(), vec![Some(sy), Some(spresent)]);
         assert_eq!(
             sc_node.attr("piece_order").and_then(Attribute::as_ints),
             Some(&[0, 2, 1][..])
@@ -1995,8 +1995,8 @@ mod tests {
         CpuBlockQuantizedShortConvFusion
             .run(&mut uniform, &ctx)
             .unwrap();
-        assert_eq!(uniform.nodes.len(), 1);
-        let (_, node) = uniform.nodes.iter().next().unwrap();
+        assert_eq!(uniform.nodes().len(), 1);
+        let (_, node) = uniform.nodes().iter().next().unwrap();
         assert_eq!(node.op_type, OP_SHORTCONV);
         assert_eq!(
             ActivationArithmetic::from_node(node).unwrap(),
@@ -2019,8 +2019,8 @@ mod tests {
         CpuBlockQuantizedShortConvFusion
             .run(&mut mixed, &ctx)
             .unwrap();
-        assert_eq!(mixed.nodes.len(), 1);
-        let (_, node) = mixed.nodes.iter().next().unwrap();
+        assert_eq!(mixed.nodes().len(), 1);
+        let (_, node) = mixed.nodes().iter().next().unwrap();
         assert_eq!(
             ActivationArithmetic::from_node(node).unwrap(),
             ActivationArithmetic::Float32
@@ -2029,11 +2029,11 @@ mod tests {
 
         // Unimplemented pairing (q8_k on Q8_0) must not fuse.
         let (mut refused, _, _, _) = shortconv_graph(Some(b"q8_k"), None);
-        let before = refused.nodes.len();
+        let before = refused.nodes().len();
         CpuBlockQuantizedShortConvFusion
             .run(&mut refused, &ctx)
             .unwrap();
-        assert_eq!(refused.nodes.len(), before);
+        assert_eq!(refused.nodes().len(), before);
 
         // SwiGLU: q8_k gate/up on Q4_K, q8_0 down on Q8_0.
         let mut ffn = Graph::new();
@@ -2088,8 +2088,8 @@ mod tests {
         );
         ffn.add_output(down_y);
         CpuBlockQuantizedSwiGluFusion.run(&mut ffn, &ctx).unwrap();
-        assert_eq!(ffn.nodes.len(), 1);
-        let (_, swiglu) = ffn.nodes.iter().next().unwrap();
+        assert_eq!(ffn.nodes().len(), 1);
+        let (_, swiglu) = ffn.nodes().iter().next().unwrap();
         assert_eq!(swiglu.op_type, OP_SWIGLU);
         assert_eq!(swiglu.attr("has_down").and_then(Attribute::as_int), Some(1));
         assert_eq!(
@@ -2135,7 +2135,7 @@ mod tests {
             }
             CpuBlockQuantizedSiblingFusion.run(&mut sib, &ctx).unwrap();
             assert_eq!(
-                sib.nodes.len(),
+                sib.nodes().len(),
                 2,
                 "{dtype:?}: integer banks must not fuse over narrow activations"
             );
@@ -2178,7 +2178,7 @@ mod tests {
             vec![Some(x), Some(w)],
             vec![y],
         );
-        node.domain = RUNTIME_DOMAIN.to_string();
+        node.set_domain(RUNTIME_DOMAIN);
         node.version = Some(1);
         node.attributes
             .insert("K".to_string(), Attribute::Int(k as i64));
@@ -2234,7 +2234,7 @@ mod tests {
                 .run(&mut ep_graph, &ctx)
                 .unwrap();
             assert_eq!(
-                ep_graph.nodes.len(),
+                ep_graph.nodes().len(),
                 3,
                 "{dtype:?}: Bias and Gelu epilogue must fail closed to preserve narrowing boundaries"
             );
@@ -2261,7 +2261,7 @@ mod tests {
                 .run(&mut gelu_graph, &ctx)
                 .unwrap();
             assert_eq!(
-                gelu_graph.nodes.len(),
+                gelu_graph.nodes().len(),
                 2,
                 "{dtype:?}: Epilogue must fail closed"
             );
@@ -2323,14 +2323,14 @@ mod tests {
                 .run(&mut ffn_graph, &ctx)
                 .unwrap();
             assert_eq!(
-                ffn_graph.nodes.len(),
+                ffn_graph.nodes().len(),
                 5,
                 "{dtype:?}: SwiGLU must fail closed to preserve half/BF16 intermediate rounding"
             );
 
             // 3. ShortConv (with valid H=32 / K=32 Q8_0 out_proj) must fail closed on F16/BF16.
             let mut sc_graph = Graph::new();
-            sc_graph.opset_imports.insert(String::new(), 29);
+            sc_graph.set_opset_import(String::new(), 29);
             let sx = sc_graph.create_value(dtype, static_shape([1, 5, 32]));
             let spast = sc_graph.create_value(dtype, static_shape([1, 32, 2]));
             sc_graph.add_input(sx);
@@ -2416,12 +2416,12 @@ mod tests {
             sc_graph.add_output(sy);
             sc_graph.add_output(spresent);
 
-            let sc_nodes_before = sc_graph.nodes.len();
+            let sc_nodes_before = sc_graph.nodes().len();
             CpuBlockQuantizedShortConvFusion
                 .run(&mut sc_graph, &ctx)
                 .unwrap();
             assert_eq!(
-                sc_graph.nodes.len(),
+                sc_graph.nodes().len(),
                 sc_nodes_before,
                 "{dtype:?}: ShortConv must fail closed to preserve half/BF16 intermediate rounding"
             );
@@ -2459,7 +2459,7 @@ mod tests {
                 .run(&mut sib_cached_graph, &ctx)
                 .unwrap();
             assert_eq!(
-                sib_cached_graph.nodes.len(),
+                sib_cached_graph.nodes().len(),
                 2,
                 "{dtype:?}: non-streamed Sibling MultiMatMul must fail closed"
             );
@@ -2491,13 +2491,12 @@ mod tests {
                 b"gguf:q6_k",
                 static_shape([2, 32]),
             );
-            let sib_node_ids: Vec<NodeId> = sib_graph.nodes.iter().map(|(id, _)| id).collect();
+            let sib_node_ids: Vec<NodeId> = sib_graph.nodes().iter().map(|(id, _)| id).collect();
             for node_id in sib_node_ids {
                 sib_graph
-                    .nodes
-                    .get_mut(node_id)
+                    .try_node_mut(node_id)
                     .expect("live sibling node")
-                    .attributes
+                    .attributes_mut()
                     .insert(STREAM_DECODED_ROWS_ATTR.to_string(), Attribute::Int(1));
             }
             sib_graph.add_output(yq);
@@ -2506,7 +2505,7 @@ mod tests {
                 .run(&mut sib_graph, &ctx)
                 .unwrap();
             assert_eq!(
-                sib_graph.nodes.len(),
+                sib_graph.nodes().len(),
                 1,
                 "{dtype:?}: streamed Sibling MultiMatMul should fuse"
             );

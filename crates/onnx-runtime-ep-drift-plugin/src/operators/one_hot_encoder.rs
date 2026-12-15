@@ -13,7 +13,7 @@ use super::{
 };
 
 pub(super) fn matches(node: &Node, opset: u64) -> bool {
-    node.domain == "ai.onnx.ml" && node.op_type == "OneHotEncoder" && opset >= 1
+    node.domain() == "ai.onnx.ml" && node.op_type == "OneHotEncoder" && opset >= 1
 }
 
 fn failure(reason: impl std::fmt::Display) -> EpError {
@@ -21,7 +21,7 @@ fn failure(reason: impl std::fmt::Display) -> EpError {
 }
 
 fn categories(node: &Node) -> Result<&[i64]> {
-    if !matches!(node.inputs.as_slice(), [Some(_)]) || !matches!(node.outputs.as_slice(), [Some(_)])
+    if !matches!(node.inputs(), [Some(_)]) || !matches!(node.outputs(), [Some(_)])
     {
         return Err(failure("expected one input and one output"));
     }

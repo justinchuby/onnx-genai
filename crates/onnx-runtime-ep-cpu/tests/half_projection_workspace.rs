@@ -51,7 +51,7 @@ fn half_projection_factories_declare_and_require_their_complete_operation_lane()
                 let opset = if name == "MatMul" {
                     13
                 } else {
-                    node.domain = "com.microsoft".into();
+                    node.set_domain("com.microsoft");
                     if name == "FusedAttention" {
                         node.attributes
                             .insert("k_transposed".into(), Attribute::Int(1));
@@ -178,7 +178,7 @@ fn half_inputs_with_direct_f32_bias_output_need_no_half_lane() {
         .install(|| {
             let provider = CpuExecutionProvider::new().unwrap();
             let mut node = Node::new(NodeId(0), "FusedMatMulBias", vec![], vec![]);
-            node.domain = "com.microsoft".into();
+            node.set_domain("com.microsoft");
             let kernel = provider.get_kernel(&node, &[], 1).unwrap();
             let a = Tensor::floats(FloatDType::F16, &[2, 3], &[1.; 6]);
             let b = Tensor::floats(FloatDType::F16, &[3, 2], &[1., 2., 1., 2., 1., 2.]);
@@ -230,7 +230,7 @@ fn bias_aliasing_f32_output_uses_staging_and_keeps_original_bias_readable() {
         .install(|| {
             let provider = CpuExecutionProvider::new().unwrap();
             let mut node = Node::new(NodeId(0), "FusedMatMulBias", vec![], vec![]);
-            node.domain = "com.microsoft".into();
+            node.set_domain("com.microsoft");
             let kernel = provider.get_kernel(&node, &[], 1).unwrap();
             let a = Tensor::floats(FloatDType::F16, &[2, 3], &[1.; 6]);
             let b = Tensor::floats(FloatDType::F16, &[3, 2], &[1., 2., 1., 2., 1., 2.]);
@@ -294,7 +294,7 @@ fn bias_aliasing_f32_output_uses_staging_and_keeps_original_bias_readable() {
 fn direct_f32_output_rejects_oversized_buffer_before_writing() {
     let provider = CpuExecutionProvider::new().unwrap();
     let mut node = Node::new(NodeId(0), "FusedMatMulBias", vec![], vec![]);
-    node.domain = "com.microsoft".into();
+    node.set_domain("com.microsoft");
     let kernel = provider.get_kernel(&node, &[], 1).unwrap();
     let a = Tensor::floats(FloatDType::F16, &[2, 3], &[1.; 6]);
     let b = Tensor::floats(FloatDType::F16, &[3, 2], &[1.; 6]);
@@ -322,7 +322,7 @@ fn direct_f32_output_rejects_oversized_buffer_before_writing() {
 fn empty_direct_f32_output_accepts_zero_width_bias_without_workspace() {
     let provider = CpuExecutionProvider::new().unwrap();
     let mut node = Node::new(NodeId(0), "FusedMatMulBias", vec![], vec![]);
-    node.domain = "com.microsoft".into();
+    node.set_domain("com.microsoft");
     let kernel = provider.get_kernel(&node, &[], 1).unwrap();
     let a = Tensor::floats(FloatDType::F16, &[2, 3], &[1.; 6]);
     let b = Tensor::floats(FloatDType::F16, &[3, 0], &[]);

@@ -7,7 +7,7 @@ pub const OP: &str = "NegativeLogLikelihoodLoss";
 pub const SOFTMAX_CROSS_ENTROPY: &str = "SoftmaxCrossEntropyLoss";
 
 pub fn is_loss(node: &Node) -> bool {
-    onnx_runtime_ir::is_default_domain(&node.domain)
+    onnx_runtime_ir::is_default_domain(node.domain())
         && matches!(node.op_type.as_str(), OP | SOFTMAX_CROSS_ENTROPY)
 }
 pub const VERSIONS: [u64; 3] = [12, 13, 22];

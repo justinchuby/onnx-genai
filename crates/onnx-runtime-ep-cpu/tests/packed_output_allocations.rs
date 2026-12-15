@@ -43,7 +43,7 @@ fn packed_matmul_reuses_output_staging_and_borrows_contiguous_f32_bias() {
             let bias = Tensor::floats(dtype, &[N], &[1.; N]);
             for (arithmetic, streamed) in [("float32", true), ("float32", false), ("q8_0", true)] {
                 let mut node = Node::new(NodeId(0), "BlockQuantizedMatMul", vec![], vec![]);
-                node.domain = onnx_runtime_ir::RUNTIME_DOMAIN.into();
+                node.set_domain(onnx_runtime_ir::RUNTIME_DOMAIN);
                 for (name, value) in [
                     ("K", Attribute::Int(K as i64)),
                     ("N", Attribute::Int(N as i64)),

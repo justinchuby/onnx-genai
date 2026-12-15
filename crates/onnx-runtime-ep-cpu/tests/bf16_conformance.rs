@@ -64,7 +64,7 @@ fn build_tensors(inputs: &[Inp], dtype: FloatDType) -> Vec<Tensor> {
 
 fn try_run_case(case: &OpCase, dtype: FloatDType) -> onnx_runtime_ep_api::Result<Vec<f32>> {
     let mut node = Node::new(NodeId(0), case.op, vec![], vec![]);
-    node.domain = case.domain.to_string();
+    node.set_domain(case.domain);
     for (name, value) in &case.attrs {
         node.attributes.insert((*name).into(), value.clone());
     }

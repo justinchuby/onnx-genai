@@ -282,16 +282,16 @@ fn assert_fixture(fixture: Fixture, dtype: DataType, wrong_control: bool) {
     // private SSA spelling. Its source table remains the original tied weight.
     let gain_nodes = model
         .graph
-        .nodes
+        .nodes()
         .iter()
         .filter(|(_, node)| {
             node.op_type == "Mul"
-                && node.inputs.first().copied().flatten().is_some_and(|input| {
-                    model.graph.nodes.values().any(|producer| {
+                && node.inputs().first().copied().flatten().is_some_and(|input| {
+                    model.graph.nodes().values().any(|producer| {
                         producer.op_type == "Gather"
-                            && producer.outputs.contains(&Some(input))
+                            && producer.outputs().contains(&Some(input))
                             && producer
-                                .inputs
+                                .inputs()
                                 .first()
                                 .copied()
                                 .flatten()
@@ -304,7 +304,7 @@ fn assert_fixture(fixture: Fixture, dtype: DataType, wrong_control: bool) {
                                                 decode.op_type.as_str(),
                                                 "Cast" | "DequantizePacked"
                                             ) && decode
-                                                .inputs
+                                                .inputs()
                                                 .first()
                                                 .copied()
                                                 .flatten()
@@ -325,7 +325,7 @@ fn assert_fixture(fixture: Fixture, dtype: DataType, wrong_control: bool) {
         1,
         "one gain on the actual raw token lookup"
     );
-    let gain_id = model.graph.node(gain_nodes[0]).inputs[1].unwrap();
+    let gain_id = model.graph.node(gain_nodes[0]).inputs()[1].unwrap();
     let gain = &model.graph.initializers()[&gain_id];
     let onnx_runtime_ir::WeightRef::Inline(gain) = gain else {
         panic!("lookup gain must be the actual inline F32 graph parameter");
@@ -357,14 +357,14 @@ fn assert_fixture(fixture: Fixture, dtype: DataType, wrong_control: bool) {
         "wrong control removes only lookup gain, never raw tied output weights"
     );
     for id in gain_nodes {
-        assert_eq!(wrong_graph.node(id).inputs[1], Some(gain_id));
+        assert_eq!(wrong_graph.node(id).inputs()[1], Some(gain_id));
         // Disconnect through the public graph API before shortening the node,
         // so the gain initializer cannot retain a dangling consumer slot.
         assert_eq!(wrong_graph.replace_input(id, 1, None), Some(gain_id));
-        let node = wrong_graph.node_mut(id);
-        node.op_type = "Identity".into();
-        node.inputs.truncate(1);
-        node.attributes.clear();
+        wrong_graph.truncate_inputs(id, 1);
+        let mut node = wrong_graph.node_mut(id);
+        node.set_op_type("Identity");
+        node.attributes_mut().clear();
     }
     assert!(wrong_graph.value(gain_id).consumers().is_empty());
     let mut session = InferenceSession::builder()

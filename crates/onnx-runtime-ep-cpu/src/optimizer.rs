@@ -287,9 +287,9 @@ impl OptimizationPass for CpuSiluFusion {
                 let mul = graph.node(mul_id);
                 let mut fused = mul.clone();
                 fused.op_type = "Swish".to_string();
-                fused.domain.clear();
+                fused.set_domain("");
                 fused.version = Some(24);
-                fused.inputs = vec![Some(x)];
+                fused.set_inputs(vec![Some(x)]);
                 fused.attributes.clear();
                 graph.replace_node(mul_id, fused);
                 graph.remove_node(sigmoid_id);
@@ -340,7 +340,7 @@ impl OptimizationPass for ProjectionFusion {
 }
 
 fn is_silu_like_activation(node: &Node) -> bool {
-    if node.op_type == "Silu" && node.domain == MICROSOFT_DOMAIN {
+    if node.op_type == "Silu" && node.domain() == MICROSOFT_DOMAIN {
         return true;
     }
     if node.op_type != "Swish" || !node.is_default_domain() {
@@ -436,7 +436,7 @@ impl MatMulNBitsBias {
             return false;
         }
         // A bias input (contrib index 5) already present means nothing to fold.
-        if matmul.inputs.get(5).copied().flatten().is_some() {
+        if matmul.inputs().get(5).copied().flatten().is_some() {
             return false;
         }
         // The intermediate MatMulNBits result must be private to this Add so it
@@ -463,10 +463,10 @@ impl MatMulNBitsBias {
         let mut fused = graph.node(self.matmul_id).clone();
         // Grow the input list to the contrib bias slot, leaving the optional
         // zero_points / g_idx slots disconnected when the source op omitted them.
-        if fused.inputs.len() < 6 {
-            fused.inputs.resize(6, None);
+        if fused.inputs().len() < 6 {
+            fused.resize_inputs(6, None);
         }
-        fused.inputs[5] = Some(self.bias);
+        fused.set_input(5, Some(self.bias));
         graph.replace_node(self.matmul_id, fused);
 
         // Route the Add's consumers (and any graph-output slot) onto the fused
@@ -495,10 +495,10 @@ impl Projection {
     fn parse(graph: &Graph, node_id: NodeId, ctx: &PassContext) -> Option<Self> {
         let node = graph.try_node(node_id)?;
         if node.op_type != "MatMulNBits"
-            || node.domain != MICROSOFT_DOMAIN
-            || node.outputs.len() != 1
-            || !(3..=6).contains(&node.inputs.len())
-            || node.inputs.iter().skip(3).any(Option::is_some)
+            || node.domain() != MICROSOFT_DOMAIN
+            || node.outputs().len() != 1
+            || !(3..=6).contains(&node.inputs().len())
+            || node.inputs().iter().skip(3).any(Option::is_some)
         {
             return None;
         }
@@ -518,10 +518,10 @@ impl Projection {
             return None;
         }
 
-        let activation = node.inputs[0]?;
-        let weight = node.inputs[1]?;
-        let scales = node.inputs[2]?;
-        let output = node.outputs[0]?;
+        let activation = node.inputs()[0]?;
+        let weight = node.inputs()[1]?;
+        let scales = node.inputs()[2]?;
+        let output = node.outputs()[0]?;
         let k = positive_attr(node, "K")?;
         let n = positive_attr(node, "N")?;
         let bits = optional_nonnegative_attr(node, "bits", 4)?;
@@ -622,7 +622,7 @@ impl GateUpCandidate {
         if !is_silu_like_activation(activation) {
             return None;
         }
-        let activation_output = activation.outputs[0]?;
+        let activation_output = activation.outputs()[0]?;
         if graph.outputs().contains(&gate_output)
             || graph.outputs().contains(&activation_output)
             || graph.consumers(gate_output) != [activation_id]
@@ -740,12 +740,12 @@ impl GateUpCandidate {
 
         let mut fused_node = graph.node(self.gate.node_id).clone();
         fused_node.name = format!("fused_projection_gate_up_{first_id}");
-        fused_node.inputs = vec![
+        fused_node.set_inputs(vec![
             Some(self.gate.activation),
             Some(fused_weight_value),
             Some(fused_scale_value),
-        ];
-        fused_node.outputs = vec![Some(fused_output)];
+        ]);
+        fused_node.set_outputs(vec![Some(fused_output)]);
         fused_node
             .attributes
             .insert("N".to_string(), Attribute::Int(total_n as i64));
@@ -874,8 +874,8 @@ impl ConvBnFusion {
         ctx: &PassContext,
     ) -> Option<Self> {
         let bn = graph.try_node(bn_id)?;
-        let conv_output = bn.inputs[0]?;
-        let bn_output = bn.outputs[0]?;
+        let conv_output = bn.inputs()[0]?;
+        let bn_output = bn.outputs()[0]?;
 
         let conv = graph.try_node(conv_id)?;
         if conv.attr("activation").is_some() {
@@ -886,7 +886,7 @@ impl ConvBnFusion {
             return None;
         }
 
-        let weight = conv.inputs.get(1).copied().flatten()?;
+        let weight = conv.inputs().get(1).copied().flatten()?;
         let weight_ref = graph.initializers().get(&weight)?;
         if weight_ref.dtype() != DataType::Float32 || weight_ref.dims().len() != 4 {
             return None;
@@ -901,7 +901,7 @@ impl ConvBnFusion {
             return None;
         }
 
-        let old_bias = conv.inputs.get(2).copied().flatten();
+        let old_bias = conv.inputs().get(2).copied().flatten();
         let bias_vals = match old_bias {
             Some(bias) => {
                 let bias_ref = graph.initializers().get(&bias)?;
@@ -917,7 +917,7 @@ impl ConvBnFusion {
         let mut bn_params: Vec<ValueId> = Vec::with_capacity(4);
         let mut params: Vec<Vec<f32>> = Vec::with_capacity(4);
         for slot in 0..4 {
-            let value = bn.inputs[slot + 1]?;
+            let value = bn.inputs()[slot + 1]?;
             let param_ref = graph.initializers().get(&value)?;
             if param_ref.dtype() != DataType::Float32 || param_ref.dims() != [out_ch] {
                 return None;
@@ -1007,11 +1007,11 @@ impl ConvBnFusion {
         );
 
         let mut conv = graph.node(self.conv_id).clone();
-        if conv.inputs.len() < 3 {
-            conv.inputs.resize(3, None);
+        if conv.inputs().len() < 3 {
+            conv.resize_inputs(3, None);
         }
-        conv.inputs[1] = Some(weight_value);
-        conv.inputs[2] = Some(bias_value);
+        conv.set_input(1, Some(weight_value));
+        conv.set_input(2, Some(bias_value));
         if self.relu.is_some() {
             conv.attributes
                 .insert("activation".into(), Attribute::String(b"Relu".to_vec()));
@@ -1019,7 +1019,7 @@ impl ConvBnFusion {
         // Keep the final value ID, name and declared metadata: it may be an
         // ORT output or a lexical capture, not just a positional consumer.
         let output = self.relu.map_or(self.bn_output, |(_, output)| output);
-        conv.outputs = vec![Some(output)];
+        conv.set_outputs(vec![Some(output)]);
         graph.replace_node(self.conv_id, conv);
         graph.remove_node(self.bn_id);
         if let Some((relu_id, _)) = self.relu {
@@ -1237,7 +1237,7 @@ fn select_sibling_group(
         let mut valid = true;
         for &nid in &candidates {
             let node = graph.node(nid);
-            let output = node.outputs[0]?;
+            let output = node.outputs()[0]?;
 
             // The output must not be a graph output.
             if graph.outputs().contains(&output) {
@@ -1248,22 +1248,22 @@ fn select_sibling_group(
             // Extract weight and bias.
             let weight = if has_bias {
                 // FusedMatMulBias inputs: [A, B, bias]
-                if node.inputs.len() != 3 {
+                if node.inputs().len() != 3 {
                     valid = false;
                     break;
                 }
-                node.inputs[1]?
+                node.inputs()[1]?
             } else {
                 // MatMul inputs: [A, B]
-                if node.inputs.len() != 2 {
+                if node.inputs().len() != 2 {
                     valid = false;
                     break;
                 }
-                node.inputs[1]?
+                node.inputs()[1]?
             };
 
             let bias = if has_bias {
-                Some(node.inputs[2]?)
+                Some(node.inputs()[2]?)
             } else {
                 None
             };
@@ -1452,7 +1452,7 @@ fn apply_sibling_merge(graph: &mut Graph, group: &SiblingGroup, ctx: &PassContex
     );
     let mut merged_node = merged_node;
     if group.has_bias {
-        merged_node.domain = MICROSOFT_DOMAIN.to_string();
+        merged_node.set_domain(MICROSOFT_DOMAIN);
     }
     graph.insert_node(merged_node);
 
@@ -1566,7 +1566,7 @@ mod tests {
 
     fn silu_decomposition_graph(opset: u64, extra_sigmoid_consumer: bool) -> (Graph, ValueId) {
         let mut graph = Graph::new();
-        graph.opset_imports.insert(String::new(), opset);
+        graph.set_opset_import(String::new(), opset);
         let shape = static_shape([2]);
         let x = graph.create_named_value("x", DataType::Float32, shape.clone());
         let sigmoid_out = graph.create_named_value("sigmoid", DataType::Float32, shape.clone());
@@ -1605,12 +1605,12 @@ mod tests {
         CpuSiluFusion.run(&mut graph, &PassContext::new()).unwrap();
 
         assert_eq!(graph.num_nodes(), 1);
-        let fused = graph.nodes.values().next().unwrap();
+        let fused = graph.nodes().values().next().unwrap();
         assert_eq!(fused.op_type, "Swish");
-        assert!(fused.domain.is_empty());
+        assert!(fused.domain().is_empty());
         assert_eq!(fused.version, Some(24));
-        assert_eq!(fused.inputs, vec![Some(x)]);
-        assert!(!graph.opset_imports.contains_key(MICROSOFT_DOMAIN));
+        assert_eq!(fused.inputs(), vec![Some(x)]);
+        assert!(!graph.opset_imports().contains_key(MICROSOFT_DOMAIN));
     }
 
     #[test]
@@ -1620,12 +1620,12 @@ mod tests {
         CpuSiluFusion.run(&mut graph, &PassContext::new()).unwrap();
 
         assert_eq!(graph.num_nodes(), 1);
-        let fused = graph.nodes.values().next().unwrap();
+        let fused = graph.nodes().values().next().unwrap();
         assert_eq!(fused.op_type, "Swish");
-        assert!(fused.domain.is_empty());
+        assert!(fused.domain().is_empty());
         assert_eq!(fused.version, Some(24));
-        assert_eq!(fused.inputs, vec![Some(x)]);
-        assert_eq!(graph.opset_imports[""], 21);
+        assert_eq!(fused.inputs(), vec![Some(x)]);
+        assert_eq!(graph.opset_imports()[""], 21);
     }
 
     #[test]
@@ -1633,7 +1633,7 @@ mod tests {
         for case in 0..3 {
             let (mut graph, _) = silu_decomposition_graph(24, false);
             let (sigmoid_id, mut sigmoid) = graph
-                .nodes
+                .nodes()
                 .iter()
                 .find(|(_, node)| node.op_type == "Sigmoid")
                 .map(|(id, node)| (id, node.clone()))
@@ -1643,15 +1643,15 @@ mod tests {
                     let other =
                         graph.create_named_value("other", DataType::Float32, static_shape([2]));
                     graph.add_input(other);
-                    sigmoid.inputs[0] = Some(other);
+                    sigmoid.set_input(0, Some(other));
                 }
                 1 => {
-                    sigmoid.domain = "custom".into();
-                    graph.opset_imports.insert("custom".into(), 1);
+                    sigmoid.set_domain("custom");
+                    graph.set_opset_import("custom", 1);
                 }
                 _ => {
                     let second = graph.create_value(DataType::Float32, static_shape([2]));
-                    sigmoid.outputs.push(Some(second));
+                    sigmoid.push_output(Some(second));
                 }
             }
             graph.replace_node(sigmoid_id, sigmoid);
@@ -1669,7 +1669,7 @@ mod tests {
 
         assert_eq!(
             graph
-                .nodes
+                .nodes()
                 .values()
                 .filter(|node| node.op_type == "Sigmoid")
                 .count(),
@@ -1677,7 +1677,7 @@ mod tests {
         );
         assert_eq!(
             graph
-                .nodes
+                .nodes()
                 .values()
                 .filter(|node| node.op_type == "Mul")
                 .count(),
@@ -1691,8 +1691,8 @@ mod tests {
     /// the first Add operand to check operand-order independence.
     fn matmul_bias_graph(bias_shape: &[Dim], swap_add_inputs: bool) -> (Graph, NodeId, ValueId) {
         let mut graph = Graph::new();
-        graph.opset_imports.insert(String::new(), 17);
-        graph.opset_imports.insert(MICROSOFT_DOMAIN.to_string(), 1);
+        graph.set_opset_import(String::new(), 17);
+        graph.set_opset_import(MICROSOFT_DOMAIN, 1);
 
         let a = graph.create_named_value("a", DataType::Float32, static_shape([1, K]));
         let weight = graph.create_named_value("w", DataType::Uint8, static_shape([N, 1, 4]));
@@ -1709,7 +1709,7 @@ mod tests {
             vec![Some(a), Some(weight), Some(scales)],
             vec![mm_out],
         );
-        mm.domain = MICROSOFT_DOMAIN.to_string();
+        mm.set_domain(MICROSOFT_DOMAIN);
         mm.attributes.insert("K".into(), Attribute::Int(K as i64));
         mm.attributes.insert("N".into(), Attribute::Int(N as i64));
         mm.attributes.insert("bits".into(), Attribute::Int(4));
@@ -1732,7 +1732,7 @@ mod tests {
 
     fn count(graph: &Graph, op_type: &str) -> usize {
         graph
-            .nodes
+            .nodes()
             .values()
             .filter(|node| node.op_type == op_type)
             .count()
@@ -1752,14 +1752,14 @@ mod tests {
         assert_eq!(count(&graph, "Add"), 0, "standalone Add should be folded");
         assert_eq!(count(&graph, "MatMulNBits"), 1);
         let mm = graph.node(mm_id);
-        assert_eq!(mm.inputs.len(), 6, "bias occupies contrib input slot 5");
-        assert_eq!(mm.inputs[3], None);
-        assert_eq!(mm.inputs[4], None);
-        assert_eq!(mm.inputs[5], Some(bias));
+        assert_eq!(mm.inputs().len(), 6, "bias occupies contrib input slot 5");
+        assert_eq!(mm.inputs()[3], None);
+        assert_eq!(mm.inputs()[4], None);
+        assert_eq!(mm.inputs()[5], Some(bias));
         // The fused MatMulNBits output now feeds the graph output directly.
         assert_eq!(
             graph.outputs(),
-            vec![mm.outputs[0].expect("MatMul output must be present")]
+            vec![mm.outputs()[0].expect("MatMul output must be present")]
         );
         assert!(graph.validate().is_ok());
     }
@@ -1770,7 +1770,7 @@ mod tests {
         run_pass(&mut graph);
 
         assert_eq!(count(&graph, "Add"), 0);
-        assert_eq!(graph.node(mm_id).inputs[5], Some(bias));
+        assert_eq!(graph.node(mm_id).inputs()[5], Some(bias));
     }
 
     #[test]
@@ -1779,7 +1779,7 @@ mod tests {
         let existing_bias =
             graph.create_named_value("existing_bias", DataType::Float32, static_shape([N]));
         graph.add_input(existing_bias);
-        graph.node_mut(mm_id).inputs.resize(6, None);
+        graph.resize_inputs(mm_id, 6);
         graph.replace_input(mm_id, 5, Some(existing_bias));
 
         run_pass(&mut graph);
@@ -1789,8 +1789,8 @@ mod tests {
             1,
             "already-biased MatMulNBits must not fold"
         );
-        assert_eq!(graph.node(mm_id).inputs[5], Some(existing_bias));
-        assert_ne!(graph.node(mm_id).inputs[5], Some(add_bias));
+        assert_eq!(graph.node(mm_id).inputs()[5], Some(existing_bias));
+        assert_ne!(graph.node(mm_id).inputs()[5], Some(add_bias));
         assert!(graph.validate().is_ok());
     }
 
@@ -1801,7 +1801,7 @@ mod tests {
         run_pass(&mut graph);
 
         assert_eq!(count(&graph, "Add"), 1, "non-row bias must not be folded");
-        assert_eq!(graph.node(mm_id).inputs.len(), 3);
+        assert_eq!(graph.node(mm_id).inputs().len(), 3);
     }
 
     #[test]
@@ -1809,7 +1809,7 @@ mod tests {
         let (mut graph, mm_id, _) = matmul_bias_graph(&static_shape([N]), false);
         // Add a second consumer of the MatMulNBits output so it is no longer
         // private to the Add and cannot be dropped.
-        let mm_out = graph.node(mm_id).outputs[0].expect("MatMul output must be present");
+        let mm_out = graph.node(mm_id).outputs()[0].expect("MatMul output must be present");
         let other = graph.create_named_value("other", DataType::Float32, static_shape([1, N]));
         graph.insert_node(Node::new(
             NodeId(0),
@@ -1822,7 +1822,7 @@ mod tests {
         run_pass(&mut graph);
 
         assert_eq!(count(&graph, "Add"), 1, "shared output blocks the fold");
-        assert_eq!(graph.node(mm_id).inputs.len(), 3);
+        assert_eq!(graph.node(mm_id).inputs().len(), 3);
     }
 
     #[test]
@@ -1830,7 +1830,7 @@ mod tests {
         let (mut graph, mm_id, _) = matmul_bias_graph(&static_shape([N]), false);
         // Expose the intermediate MatMulNBits result as a graph output; folding
         // would remove an observable value.
-        let mm_out = graph.node(mm_id).outputs[0].expect("MatMul output must be present");
+        let mm_out = graph.node(mm_id).outputs()[0].expect("MatMul output must be present");
         let mut outputs = graph.outputs().to_vec();
         outputs.push(mm_out);
         graph.set_outputs(outputs);
@@ -1838,7 +1838,7 @@ mod tests {
         run_pass(&mut graph);
 
         assert_eq!(count(&graph, "Add"), 1);
-        assert_eq!(graph.node(mm_id).inputs.len(), 3);
+        assert_eq!(graph.node(mm_id).inputs().len(), 3);
     }
 
     use super::{ConvBatchNormActivationFusion, f32_to_bytes};
@@ -1884,7 +1884,7 @@ mod tests {
         with_relu: bool,
     ) -> (Graph, NodeId) {
         let mut graph = Graph::new();
-        graph.opset_imports.insert(String::new(), 17);
+        graph.set_opset_import(String::new(), 17);
         let out_ch = weight_dims[0];
 
         let x = graph.create_named_value("x", DataType::Float32, static_shape([1, 3, 8, 8]));
@@ -1966,7 +1966,7 @@ mod tests {
                 true,
             );
             let value = graph
-                .values
+                .values()
                 .iter()
                 .find(|(_, value)| value.name.as_deref() == Some(target))
                 .unwrap()
@@ -1983,7 +1983,7 @@ mod tests {
             ));
             graph.add_output(observed);
             let mut body = Graph::new();
-            body.opset_imports.insert(String::new(), 17);
+            body.set_opset_import(String::new(), 17);
             let capture = body.create_named_value(target, DataType::Float32, shape.clone());
             let output = body.create_value(DataType::Float32, shape);
             body.insert_node(Node::new(
@@ -1994,9 +1994,8 @@ mod tests {
             ));
             body.add_output(output);
             graph
-                .subgraphs
-                .insert((owner, "then_branch".into()), body.clone());
-            graph.subgraphs.insert((owner, "else_branch".into()), body);
+                .set_subgraph(owner, "then_branch", body.clone());
+            graph.set_subgraph(owner, "else_branch", body);
             let boundary = graph.outputs().to_vec();
             run_conv_bn_pass(&mut graph);
             assert_eq!(graph.outputs(), boundary);
@@ -2068,8 +2067,8 @@ mod tests {
             conv.attr("activation").and_then(Attribute::as_str),
             Some("Relu")
         );
-        let folded_w = read_f32_initializer(&graph, conv.inputs[1].unwrap());
-        let folded_b = read_f32_initializer(&graph, conv.inputs[2].unwrap());
+        let folded_w = read_f32_initializer(&graph, conv.inputs()[1].unwrap());
+        let folded_b = read_f32_initializer(&graph, conv.inputs()[2].unwrap());
 
         for c in 0..out_ch {
             let a = scale[c] / (var[c] + epsilon).sqrt();
@@ -2112,7 +2111,7 @@ mod tests {
         assert_eq!(count(&graph, "BatchNormalization"), 0);
         let conv = graph.node(conv_id);
         assert!(conv.attr("activation").is_none(), "no Relu to fold");
-        let folded_b = read_f32_initializer(&graph, conv.inputs[2].unwrap());
+        let folded_b = read_f32_initializer(&graph, conv.inputs()[2].unwrap());
         for c in 0..out_ch {
             let a = scale[c] / (var[c] + epsilon).sqrt();
             let expected_b = (0.0 - mean[c]) * a + beta[c];
@@ -2139,7 +2138,7 @@ mod tests {
         );
         // Expose the Conv output as a graph output so folding would drop an
         // observable value.
-        let conv_out = graph.node(conv_id).outputs[0].expect("Conv output must be present");
+        let conv_out = graph.node(conv_id).outputs()[0].expect("Conv output must be present");
         let mut outputs = graph.outputs().to_vec();
         outputs.push(conv_out);
         graph.set_outputs(outputs);

@@ -280,7 +280,7 @@ fn full_optimization_actually_fuses_layernorm_and_matmul_bias() {
     .expect("load bert_toy");
 
     let count = |g: &onnx_runtime_ir::Graph, op: &str| -> usize {
-        g.nodes.values().filter(|n| n.op_type == op).count()
+        g.nodes().values().filter(|n| n.op_type == op).count()
     };
 
     // Before fusion: raw decomposition, no fused ops.

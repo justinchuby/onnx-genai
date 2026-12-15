@@ -46,7 +46,7 @@ impl TailLayouts {
             };
             let node = graph.node(*concat);
             let ([Some(first), Some(suffix)], [Some(joined)]) =
-                (node.inputs.as_slice(), node.outputs.as_slice())
+                (node.inputs(), node.outputs())
             else {
                 continue;
             };

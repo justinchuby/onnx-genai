@@ -431,7 +431,7 @@ fn typed_keyed_graph(
     dims: &[usize],
 ) -> onnx_runtime_ir::Graph {
     let mut graph = onnx_runtime_ir::Graph::new();
-    graph.opset_imports.insert("".into(), 21);
+    graph.set_opset_import("", 21);
     let id = graph.create_named_value(
         name,
         dtype,
@@ -488,10 +488,7 @@ fn typed_graph_keyed_gguf_uses_original_admitted_map_and_nested_weight_windows()
             dims: vec![36],
         },
     );
-    graph.subgraphs.insert(
-        (onnx_runtime_ir::NodeId(0), "nested".into()),
-        typed_keyed_graph("matrix", DataType::Float32, &[2, 3]),
-    );
+    graph.set_subgraph(onnx_runtime_ir::NodeId(0), "nested", typed_keyed_graph("matrix", DataType::Float32, &[2, 3]));
     let file = KeyedWeightFile::gguf_source(source.clone());
     let (graph, store) =
         bind_graph_keyed_weights(graph, &[file], Some(policy.clone()), &Default::default())
@@ -502,7 +499,7 @@ fn typed_graph_keyed_gguf_uses_original_admitted_map_and_nested_weight_windows()
         "binding must retain the original map, not reopen or re-admit it"
     );
     for weight in graph.initializers().values().chain(
-        graph.subgraphs[&(onnx_runtime_ir::NodeId(0), "nested".into())]
+        graph.subgraphs()[&(onnx_runtime_ir::NodeId(0), "nested".into())]
             .initializers()
             .values(),
     ) {
@@ -614,10 +611,7 @@ fn typed_graph_keyed_weights_refuse_unused_rename_invalid_range_and_nested_confl
     .unwrap_err();
     assert!(error.to_string().contains("external window"), "{error}");
     let mut graph = typed_keyed_graph("matrix", DataType::Float32, &[2, 3]);
-    graph.subgraphs.insert(
-        (onnx_runtime_ir::NodeId(0), "nested".into()),
-        typed_keyed_graph("matrix", DataType::Float32, &[3, 2]),
-    );
+    graph.set_subgraph(onnx_runtime_ir::NodeId(0), "nested", typed_keyed_graph("matrix", DataType::Float32, &[3, 2]));
     let error = bind_graph_keyed_weights(
         graph,
         &[KeyedWeightFile::gguf(&path)],
@@ -691,11 +685,9 @@ fn typed_graph_keyed_weights_preserve_coarse_depth_and_inline_limits_and_explici
     let mut nested = graph.clone();
     let mut middle = graph.clone();
     middle
-        .subgraphs
-        .insert((onnx_runtime_ir::NodeId(0), "inner".into()), graph);
+        .set_subgraph(onnx_runtime_ir::NodeId(0), "inner", graph);
     nested
-        .subgraphs
-        .insert((onnx_runtime_ir::NodeId(0), "middle".into()), middle);
+        .set_subgraph(onnx_runtime_ir::NodeId(0), "middle", middle);
     let limits = OnnxLoadLimits {
         nesting_depth: std::num::NonZeroUsize::new(1).unwrap(),
         ..Default::default()

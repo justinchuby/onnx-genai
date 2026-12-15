@@ -116,9 +116,9 @@ extern "C" __global__ void dynamic_quantize_u8(
 "#;
 
 pub fn unsupported_reason(op: &Node, shapes: &[Shape], dtypes: &[DataType]) -> Option<String> {
-    let compact_optional_zp = op.inputs.get(2) == Some(&None) && shapes.len() == 2;
-    if !(2..=3).contains(&op.inputs.len())
-        || (shapes.len() != op.inputs.len() && !compact_optional_zp)
+    let compact_optional_zp = op.inputs().get(2) == Some(&None) && shapes.len() == 2;
+    if !(2..=3).contains(&op.inputs().len())
+        || (shapes.len() != op.inputs().len() && !compact_optional_zp)
     {
         return Some(format!(
             "{} requires 2 or 3 present inputs with shape metadata",
@@ -139,7 +139,7 @@ pub fn unsupported_reason(op: &Node, shapes: &[Shape], dtypes: &[DataType]) -> O
             && shapes[0].len() == shapes[1].len()
             && shapes
                 .get(2)
-                .is_none_or(|shape| op.inputs[2].is_none() || shape == &shapes[1])
+                .is_none_or(|shape| op.inputs()[2].is_none() || shape == &shapes[1])
         {
             return None;
         }
@@ -170,7 +170,7 @@ pub(super) fn claim_int16(
     let zp = dtypes
         .get(2)
         .copied()
-        .filter(|_| node.inputs.get(2).is_some_and(Option::is_some));
+        .filter(|_| node.inputs().get(2).is_some_and(Option::is_some));
     let code = if quantize {
         let attr = attr.ok().flatten();
         if !zp.is_some_and(q16::is_code) && !attr.is_some_and(q16::is_code) {
@@ -185,16 +185,16 @@ pub(super) fn claim_int16(
     };
     Some((|| {
         q16::validate_revision(node, opset, shapes.get(1).map(|shape| shape.len()))?;
-        if !(2..=3).contains(&node.inputs.len())
-            || node.inputs[..2].iter().any(Option::is_none)
-            || !matches!(node.outputs.as_slice(), [Some(_)])
+        if !(2..=3).contains(&node.inputs().len())
+            || node.inputs()[..2].iter().any(Option::is_none)
+            || !matches!(node.outputs(), [Some(_)])
         {
             return Err("requires x, scale, optional zero_point and one output".into());
         }
         let [x, scale, ..] = dtypes else {
             return Err("requires x and scale dtype metadata".into());
         };
-        if node.inputs.get(2).is_some_and(Option::is_some) && zp != Some(code) {
+        if node.inputs().get(2).is_some_and(Option::is_some) && zp != Some(code) {
             return Err(format!(
                 "zero_point must match the quantized dtype {code:?}"
             ));

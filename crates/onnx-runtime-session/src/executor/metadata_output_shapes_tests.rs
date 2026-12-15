@@ -8,7 +8,7 @@ fn fixture(dtype: DataType, shape: Vec<Dim>) -> (Graph, Node, ValueId) {
     let mut graph = Graph::new();
     let output = graph.create_named_value("result", dtype, shape);
     let mut node = Node::new(NodeId(0), "DeclaredProjection", vec![], vec![output]);
-    node.outputs.push(None);
+    node.push_output(None);
     (graph, node, output)
 }
 fn matrix(dtype: DataType) -> (Graph, Node, ValueId) {
@@ -18,7 +18,7 @@ fn error(graph: &Graph, node: &Node, shapes: Vec<Vec<usize>>) -> String {
     validate_graph_metadata_output_shapes(
         graph,
         node,
-        &node.inputs,
+        node.inputs(),
         shapes,
         &FastMap::default(),
         "shape_target",
@@ -34,7 +34,7 @@ fn graph_metadata_shapes_preserve_optional_slots_and_zero_extents() {
     let actual = validate_graph_metadata_output_shapes(
         &graph,
         &node,
-        &node.inputs,
+        node.inputs(),
         vec![vec![0, 4], vec![usize::MAX]],
         &known,
         "shape_target",
@@ -68,7 +68,7 @@ fn graph_metadata_shapes_reject_conflicting_current_facts() {
     let message = validate_graph_metadata_output_shapes(
         &graph,
         &node,
-        &node.inputs,
+        node.inputs(),
         vec![vec![3, 4], vec![]],
         &known,
         "shape_target",
@@ -114,7 +114,7 @@ fn graph_metadata_shapes_keep_scalar_and_missing_response_distinct() {
     let scalar = validate_graph_metadata_output_shapes(
         &graph,
         &node,
-        &node.inputs,
+        node.inputs(),
         vec![vec![], vec![]],
         &FastMap::default(),
         "shape_target",
@@ -134,12 +134,12 @@ fn graph_metadata_shapes_preserve_local_symbol_equalities() {
         "{message}"
     );
     let input = graph.create_named_value("input", DataType::Float32, vec![symbol, symbol]);
-    node.inputs.push(Some(input));
+    node.push_input(Some(input));
     let known: FastMap<_, _> = [(input, vec![2, 2])].into_iter().collect();
     let message = validate_graph_metadata_output_shapes(
         &graph,
         &node,
-        &node.inputs,
+        node.inputs(),
         vec![vec![3, 3], vec![]],
         &known,
         "shape_target",
@@ -148,8 +148,8 @@ fn graph_metadata_shapes_preserve_local_symbol_equalities() {
     .to_string();
     assert!(message.contains("already resolves to 2"), "{message}");
     let second = graph.create_named_value("second", DataType::Float32, vec![symbol, symbol]);
-    node.inputs.clear();
-    node.outputs.push(Some(second));
+    node.set_inputs(Vec::new());
+    node.push_output(Some(second));
     let message = error(&graph, &node, vec![vec![2, 2], vec![], vec![3, 3]]);
     assert!(message.contains("already resolves to 2"), "{message}");
 }

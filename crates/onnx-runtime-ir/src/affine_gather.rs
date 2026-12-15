@@ -93,7 +93,7 @@ mod tests {
     #[test]
     fn declines_captured_and_shared_decode_and_non_scalar_scale() {
         let mut g = Graph::new();
-        g.opset_imports.insert(String::new(), 29);
+        g.set_opset_import(String::new(), 29);
         let w = g.create_named_value("w", DataType::Uint8, static_shape([3, 4]));
         let s = g.create_named_value("s", DataType::Float32, vec![]);
         let i = g.create_named_value("i", DataType::Int32, vec![]);

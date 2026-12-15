@@ -394,7 +394,7 @@ impl<'a> InferenceContext<'a> {
         policy: MergePolicy,
         interner: &'a mut SymbolInterner,
     ) -> Self {
-        let outputs = vec![NodeIo::default(); node.outputs.len()];
+        let outputs = vec![NodeIo::default(); node.outputs().len()];
         Self {
             node,
             opset_imports,
@@ -425,7 +425,7 @@ impl<'a> InferenceContext<'a> {
     /// Whether input slot `i` is present (a value is connected).
     pub fn has_input(&self, i: usize) -> bool {
         self.node
-            .inputs
+            .inputs()
             .get(i)
             .map(Option::is_some)
             .unwrap_or(false)
@@ -509,7 +509,7 @@ impl<'a> InferenceContext<'a> {
     /// that node's operator schema, not every domain a shape rule may consult.
     pub fn opset(&self, domain: &str) -> u64 {
         let domain = normalize_domain(domain);
-        if domain == self.node.domain
+        if domain == self.node.domain()
             && let Some(version) = self.node.local_opset()
         {
             return version;

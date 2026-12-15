@@ -24,7 +24,7 @@ fn prefix_window_dense_export_executes_attention_with_discontinuous_history() ->
     );
     let attention = exported
         .graph
-        .nodes
+        .nodes()
         .values()
         .find(|node| node.op_type == "Attention")
         .unwrap();
@@ -35,29 +35,29 @@ fn prefix_window_dense_export_executes_attention_with_discontinuous_history() ->
     let producer = |value| {
         exported
             .graph
-            .nodes
+            .nodes()
             .values()
-            .find(|node| node.outputs.contains(&Some(value)))
+            .find(|node| node.outputs().contains(&Some(value)))
             .unwrap()
     };
-    let mask = producer(attention.inputs[3].unwrap());
+    let mask = producer(attention.inputs()[3].unwrap());
     assert_eq!(mask.op_type, "And");
-    let union = producer(mask.inputs[0].unwrap());
+    let union = producer(mask.inputs()[0].unwrap());
     assert_eq!(union.op_type, "Or");
-    assert_eq!(producer(union.inputs[0].unwrap()).op_type, "Less");
-    assert_eq!(producer(union.inputs[1].unwrap()).op_type, "Greater");
-    let causal = producer(mask.inputs[1].unwrap());
+    assert_eq!(producer(union.inputs()[0].unwrap()).op_type, "Less");
+    assert_eq!(producer(union.inputs()[1].unwrap()).op_type, "Greater");
+    let causal = producer(mask.inputs()[1].unwrap());
     assert_eq!(causal.op_type, "LessOrEqual");
-    let history_layout = producer(causal.inputs[0].unwrap());
+    let history_layout = producer(causal.inputs()[0].unwrap());
     assert_eq!(history_layout.op_type, "Unsqueeze");
-    let history_cast = producer(history_layout.inputs[0].unwrap());
+    let history_cast = producer(history_layout.inputs()[0].unwrap());
     assert_eq!(history_cast.op_type, "Cast");
-    let history = producer(history_cast.inputs[0].unwrap());
+    let history = producer(history_cast.inputs()[0].unwrap());
     assert_eq!(history.op_type, "Concat");
     assert_eq!(
         exported
             .graph
-            .value(history.inputs[0].unwrap())
+            .value(history.inputs()[0].unwrap())
             .name
             .as_deref(),
         Some("past_position_history")
@@ -65,7 +65,7 @@ fn prefix_window_dense_export_executes_attention_with_discontinuous_history() ->
     assert_eq!(
         exported
             .graph
-            .value(history.inputs[1].unwrap())
+            .value(history.inputs()[1].unwrap())
             .name
             .as_deref(),
         Some("position_ids")
@@ -285,7 +285,7 @@ fn position_order_task_declares_real_i32_bounded_history_without_fake_kv_or_sour
         assert_eq!(positions.dtype, "int32");
         for (_, node) in built
             .graph
-            .nodes
+            .nodes()
             .iter()
             .filter(|(_, n)| n.op_type == "Attention")
         {
@@ -426,6 +426,6 @@ fn position_history_requires_exact_coordinate_cache_contract_before_nodes_then_v
         fresh.initializers().len(),
         "refused history contracts must not emit parameters or literals"
     );
-    assert!(graph.nodes.iter().any(|(_, n)| n.op_type == "Attention"));
+    assert!(graph.nodes().iter().any(|(_, n)| n.op_type == "Attention"));
     Ok(())
 }

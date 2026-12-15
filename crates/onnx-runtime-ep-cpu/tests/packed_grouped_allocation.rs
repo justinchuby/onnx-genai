@@ -149,7 +149,7 @@ fn packed_projection_payloads_reuse_one_lane_for_all_supported_input_layouts() {
         vec![],
         vec![],
     );
-    node.domain = onnx_runtime_ir::RUNTIME_DOMAIN.into();
+    node.set_domain(onnx_runtime_ir::RUNTIME_DOMAIN);
     node.attributes
         .insert("format".into(), Attribute::String("gguf:q4_0".into()));
     node.attributes.insert(

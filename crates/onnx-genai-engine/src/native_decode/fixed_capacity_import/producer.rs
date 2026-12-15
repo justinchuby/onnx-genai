@@ -56,15 +56,15 @@ pub(super) struct CapacityPair {
 fn all_visible_fixed(model: &BuiltModel) -> bool {
     let graph = &model.graph;
     let mut attention = graph
-        .nodes
+        .nodes()
         .values()
         .filter(|n| n.op_type == "Attention")
         .peekable();
     attention.peek().is_some()
         && attention.all(|node| {
-            node.inputs.get(3).copied().flatten().is_some_and(|mask| {
-                graph.nodes.values().any(|producer| {
-                    producer.op_type == "LessOrEqual" && producer.outputs.contains(&Some(mask))
+            node.inputs().get(3).copied().flatten().is_some_and(|mask| {
+                graph.nodes().values().any(|producer| {
+                    producer.op_type == "LessOrEqual" && producer.outputs().contains(&Some(mask))
                 })
             })
         })
@@ -85,7 +85,7 @@ impl CapacityPair {
                         }
                         _ => Some(total),
                     });
-            if model.graph.nodes.len() > self.max_nodes
+            if model.graph.nodes().len() > self.max_nodes
                 || inline_bytes.is_none_or(|bytes| bytes > self.max_inline_bytes)
             {
                 return Err("logical-prefix graph exceeds the prepared node or inline byte limit; increase the original graph limits or request a smaller ceiling".into());
@@ -99,23 +99,23 @@ impl CapacityPair {
         for model in [&mut self.old, &mut self.new] {
             let graph = &mut model.graph;
             let attention = graph
-                .nodes
+                .nodes()
                 .values()
-                .filter(|node| node.domain.is_empty() && node.op_type == "Attention")
-                .map(|node| node.id)
+                .filter(|node| node.domain().is_empty() && node.op_type == "Attention")
+                .map(|node| node.id())
                 .collect::<Vec<_>>();
             if attention.is_empty() {
                 return Err("QK arithmetic control requires fixed Attention nodes".into());
             }
             for id in attention {
                 let mut node = graph.node(id).clone();
-                if node.outputs.len() != 1 {
+                if node.outputs().len() != 1 {
                     return Err(format!(
                         "QK control expected one Attention output at {id:?}"
                     ));
                 }
                 let shape = |index: usize| {
-                    node.inputs.get(index).copied().flatten().map(|value| {
+                    node.inputs().get(index).copied().flatten().map(|value| {
                         let value = graph.value(value);
                         (value.dtype(), value.shape().to_vec())
                     }).filter(|(dtype, shape)| *dtype == DataType::Float32 && shape.len() == 4)
@@ -132,7 +132,7 @@ impl CapacityPair {
                         DataType::Float32,
                         shape,
                     );
-                    node.outputs.push(Some(output));
+                    node.push_output(Some(output));
                     graph.add_output(output);
                 }
                 graph.replace_node(id, node);

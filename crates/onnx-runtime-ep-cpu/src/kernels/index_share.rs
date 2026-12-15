@@ -689,37 +689,37 @@ fn validate_claim_metadata(
     dtypes: &[DataType],
     attrs: Attributes,
 ) -> std::result::Result<(), String> {
-    if !(6..=7).contains(&node.inputs.len()) {
+    if !(6..=7).contains(&node.inputs().len()) {
         return Err(format!(
             "expected 6 or 7 positional inputs, got {}",
-            node.inputs.len()
+            node.inputs().len()
         ));
     }
-    if !matches!(node.outputs.len(), 1 | 3) {
+    if !matches!(node.outputs().len(), 1 | 3) {
         return Err(format!(
             "expected 1 output or 3 outputs, got {}",
-            node.outputs.len()
+            node.outputs().len()
         ));
     }
-    if shapes.len() != node.inputs.len() || dtypes.len() != node.inputs.len() {
+    if shapes.len() != node.inputs().len() || dtypes.len() != node.inputs().len() {
         return Err(format!(
             "claim metadata must cover all {} positional inputs",
-            node.inputs.len()
+            node.inputs().len()
         ));
     }
     for &index in &[0, 1, 2, 5] {
-        if node.inputs[index].is_none() {
+        if node.inputs()[index].is_none() {
             return Err(format!(
                 "required input {index} ('{}') is omitted",
                 INPUT_NAMES[index]
             ));
         }
     }
-    if node.inputs[3].is_some() != node.inputs[4].is_some() {
+    if node.inputs()[3].is_some() != node.inputs()[4].is_some() {
         return Err("past_key and past_value must be provided together".into());
     }
-    for index in 0..node.inputs.len() {
-        if node.inputs[index].is_none() {
+    for index in 0..node.inputs().len() {
+        if node.inputs()[index].is_none() {
             if dtypes[index] != DataType::Undefined {
                 return Err(format!(
                     "omitted input {index} ('{}') must use dtype Undefined",
@@ -750,7 +750,7 @@ fn validate_claim_metadata(
         }
     }
     for index in [3, 4] {
-        if node.inputs[index].is_some() && shapes[index].len() != 4 {
+        if node.inputs()[index].is_some() && shapes[index].len() != 4 {
             return Err(format!(
                 "input {index} ('{}') rank {} unsupported; expected 4",
                 INPUT_NAMES[index],
@@ -758,7 +758,7 @@ fn validate_claim_metadata(
             ));
         }
     }
-    if node.inputs.get(6).is_some_and(Option::is_some) && shapes[6].len() > 4 {
+    if node.inputs().get(6).is_some_and(Option::is_some) && shapes[6].len() > 4 {
         return Err(format!(
             "input 6 ('attention_bias') rank {} unsupported; expected at most 4",
             shapes[6].len()
@@ -786,7 +786,7 @@ fn validate_claim_metadata(
     if shapes[5][3].as_static() == Some(0) {
         return Err("selected_indices K dimension must be nonzero".into());
     }
-    if node.inputs[3].is_some() {
+    if node.inputs()[3].is_some() {
         for index in [3, 4] {
             check_static_dim(&shapes[index], 1, attrs.kv_num_heads, "past kv_num_heads")?;
             require_same_static(&shapes[0], 0, &shapes[index], 0, "query/past batch")?;
@@ -794,12 +794,12 @@ fn validate_claim_metadata(
         }
         require_same_static(&shapes[3], 2, &shapes[4], 2, "past key/value sequence")?;
     }
-    if node.inputs.get(6).is_some_and(Option::is_some) {
+    if node.inputs().get(6).is_some_and(Option::is_some) {
         validate_static_bias_shape(
             &shapes[6],
             &shapes[0],
             &shapes[1],
-            node.inputs[3].is_some().then_some(&shapes[3]),
+            node.inputs()[3].is_some().then_some(&shapes[3]),
         )?;
     }
     Ok(())
@@ -984,7 +984,7 @@ mod tests {
 
     fn node(case: Case, with_past: bool, with_bias: bool, outputs: usize) -> (Graph, NodeId) {
         let mut graph = Graph::new();
-        graph.opset_imports.insert("pkg.nxrt._private".into(), 1);
+        graph.set_opset_import("pkg.nxrt._private", 1);
         let specs = [
             Some((
                 DataType::Float32,
@@ -1057,7 +1057,7 @@ mod tests {
             }
         }
         let mut node = Node::new(NodeId(0), OP, inputs, node_outputs);
-        node.domain = "pkg.nxrt._private".into();
+        node.set_domain("pkg.nxrt._private");
         node.attributes
             .insert("num_heads".into(), Attribute::Int(case.q_heads as i64));
         node.attributes
@@ -1542,7 +1542,7 @@ mod tests {
         bias: &[f32],
     ) -> Result<(Vec<f32>, Vec<f32>, Vec<f32>)> {
         let mut graph = Graph::new();
-        graph.opset_imports.insert("pkg.nxrt._private".into(), 1);
+        graph.set_opset_import("pkg.nxrt._private", 1);
         let specs = [
             (
                 DataType::Float32,
@@ -1599,7 +1599,7 @@ mod tests {
             ));
         }
         let mut node = Node::new(NodeId(0), OP, inputs, node_outputs);
-        node.domain = "pkg.nxrt._private".into();
+        node.set_domain("pkg.nxrt._private");
         node.attributes
             .insert("num_heads".into(), Attribute::Int(case.q_heads as i64));
         node.attributes
@@ -1919,12 +1919,12 @@ mod tests {
         let (graph, id) = node(case, false, false, 1);
         let node = graph.node(id);
         let shapes = node
-            .inputs
+            .inputs()
             .iter()
             .map(|input| input.map_or_else(Vec::new, |value| graph.value(value).shape().to_vec()))
             .collect::<Vec<_>>();
         let mut dtypes = node
-            .inputs
+            .inputs()
             .iter()
             .map(|input| input.map_or(DataType::Undefined, |value| graph.value(value).dtype()))
             .collect::<Vec<_>>();

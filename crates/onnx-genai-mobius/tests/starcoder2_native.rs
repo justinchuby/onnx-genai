@@ -254,12 +254,12 @@ fn assert_fixture(dtype: DataType, export: bool, window: Option<usize>) {
     assert_eq!(model.input_vocab, fixture.vocab);
     let mut wrong_graph = model.graph.clone();
     for id in wrong_graph
-        .nodes
+        .nodes()
         .iter()
         .filter_map(|(id, n)| (n.op_type == "Attention").then_some(id))
         .collect::<Vec<_>>()
     {
-        assert_eq!(wrong_graph.node(id).inputs[3].is_some(), window.is_some());
+        assert_eq!(wrong_graph.node(id).inputs()[3].is_some(), window.is_some());
         wrong_graph.replace_input(id, 3, None);
     }
     let make_session = |graph| {

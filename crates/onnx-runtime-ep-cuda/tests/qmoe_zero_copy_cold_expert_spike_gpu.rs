@@ -468,7 +468,7 @@ fn qmoe_node(fixture: &Fixture) -> (Graph, NodeId, [usize; 2]) {
     let shape = fixture.shape;
     let rows = fixture.x.len() / shape.hidden;
     let mut graph = Graph::new();
-    graph.opset_imports.insert("com.microsoft".into(), 1);
+    graph.set_opset_import("com.microsoft", 1);
     // Positional input order matches `qmoe_gpu.rs::model_node`/`case_inputs`:
     // 0 input, 1 router_probs, 2 fc1_packed, 3 fc1_scales, 4 fc1_bias(absent),
     // 5 fc2_packed, 6 fc2_scales, 7 fc2_bias(absent), 8 fc3_packed,
@@ -523,7 +523,7 @@ fn qmoe_node(fixture: &Fixture) -> (Graph, NodeId, [usize; 2]) {
         Some(values[8]), // router_weights
     ];
     let mut node = Node::new(NodeId(0), "QMoE", full_values, vec![output]);
-    node.domain = "com.microsoft".into();
+    node.set_domain("com.microsoft");
     for (name, value) in [
         ("expert_weight_bits", Attribute::Int(BITS as i64)),
         ("block_size", Attribute::Int(BLOCK_SIZE as i64)),

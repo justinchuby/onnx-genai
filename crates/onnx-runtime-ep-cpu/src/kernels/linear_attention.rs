@@ -103,7 +103,7 @@ pub struct LinearAttentionFactory;
 
 impl KernelFactory for LinearAttentionFactory {
     fn create(&self, node: &Node, _input_shapes: &[Vec<usize>]) -> Result<Box<dyn Kernel>> {
-        let opset = matches!(node.domain.as_str(), "" | "ai.onnx")
+        let opset = matches!(node.domain(), "" | "ai.onnx")
             .then(|| node.local_opset().unwrap_or(27));
         let heads = Heads::from_node(node, opset)
             .map_err(|detail| EpError::KernelFailed(format!("LinearAttention: {detail}")))?;
@@ -1268,7 +1268,7 @@ mod tests {
 
     fn kernel(h: i64, scale: f32) -> Box<dyn Kernel> {
         let mut node = Node::new(NodeId(0), "LinearAttention", vec![], vec![]);
-        node.domain = "com.microsoft".to_string();
+        node.set_domain("com.microsoft");
         node.attributes
             .insert("q_num_heads".to_string(), Attribute::Int(h));
         node.attributes
@@ -1349,7 +1349,7 @@ mod tests {
     fn scale_zero_resolves_to_inv_sqrt_dk() {
         // scale attribute 0.0 -> 1/sqrt(d_k). Verify by comparing to explicit.
         let mut node = Node::new(NodeId(0), "LinearAttention", vec![], vec![]);
-        node.domain = "com.microsoft".to_string();
+        node.set_domain("com.microsoft");
         node.attributes
             .insert("q_num_heads".to_string(), Attribute::Int(1));
         node.attributes

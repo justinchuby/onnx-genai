@@ -89,18 +89,18 @@ impl Graph {
         graph.retain_initializers(|value, _| keep.contains(value));
         graph.retain_sparse_initializers(|value, _| keep.contains(value));
         let removed: Vec<_> = graph
-            .nodes
+            .nodes()
             .keys()
             .filter(|id| !selected.contains(id))
             .collect();
         graph.remove_nodes(&removed);
         let removed: Vec<_> = graph
-            .values
+            .values()
             .keys()
             .filter(|value| !keep.contains(value))
             .collect();
         for value in removed {
-            graph.values.remove(value);
+            graph.remove_value_raw(value);
         }
         graph.validate().map_err(IrError::GraphInvalid)?;
         Ok(graph)
@@ -116,7 +116,7 @@ mod tests {
     #[test]
     fn region_preserves_internal_edges_output_order_and_shared_constants() {
         let mut graph = Graph::new();
-        graph.opset_imports.insert(String::new(), 24);
+        graph.set_opset_import(String::new(), 24);
         let x = graph.create_named_value("x", DataType::Float32, static_shape([2]));
         graph.add_input(x);
         let a = graph.create_named_value("a", DataType::Float32, static_shape([2]));
@@ -145,7 +145,7 @@ mod tests {
             panic!("shared inline weight")
         };
         assert!(Arc::ptr_eq(owner, &payload));
-        assert_eq!(graph.nodes.len(), 3);
+        assert_eq!(graph.nodes().len(), 3);
         assert_eq!(graph.value(a).consumers.nodes().len(), 2);
         for (nodes, inputs, outputs, message) in [
             (vec![], vec![x, w], vec![y], "no nodes"),
@@ -172,7 +172,7 @@ mod tests {
     #[test]
     fn region_retains_nested_bodies_and_internal_lexical_producers() {
         let mut graph = Graph::new();
-        graph.opset_imports.insert(String::new(), 24);
+        graph.set_opset_import(String::new(), 24);
         let x = graph.create_named_value("x", DataType::Float32, static_shape([2]));
         let condition = graph.create_named_value("condition", DataType::Bool, static_shape([]));
         graph.set_inputs(vec![x, condition]);
@@ -191,13 +191,13 @@ mod tests {
                 vec![output],
             ));
             body.add_output(output);
-            graph.subgraphs.insert((owner, name.into()), body);
+            graph.set_subgraph(owner, name, body);
         }
         graph.add_output(y);
         let extracted = graph
             .isolate_region(&[first, owner], &[condition, x], &[y])
             .unwrap();
-        assert_eq!(extracted.subgraphs.len(), 2);
+        assert_eq!(extracted.subgraphs().len(), 2);
         assert_eq!(extracted.captured_inputs_by_node()[&owner], [captured]);
         assert_eq!(extracted.value(captured).producer, Some(first));
         assert!(
@@ -211,13 +211,13 @@ mod tests {
             .isolate_region(&[owner], &[condition, captured], &[y])
             .unwrap();
         assert!(isolated.value(captured).producer.is_none());
-        assert_eq!(isolated.subgraphs.len(), 2);
+        assert_eq!(isolated.subgraphs().len(), 2);
     }
 
     #[test]
     fn isolation_keeps_only_the_node_boundary_and_shares_owned_initializers() {
         let mut graph = Graph::new();
-        graph.opset_imports.insert(String::new(), 24);
+        graph.set_opset_import(String::new(), 24);
         let a = graph.create_named_value("a", DataType::Float32, static_shape([2]));
         graph.add_input(a);
         let intermediate =
@@ -242,8 +242,8 @@ mod tests {
         let extracted = graph
             .isolate_region(&[selected], &[intermediate, weight], &[output])
             .unwrap();
-        assert_eq!(extracted.nodes.len(), 1);
-        assert_eq!(extracted.values.len(), 3);
+        assert_eq!(extracted.nodes().len(), 1);
+        assert_eq!(extracted.values().len(), 3);
         assert_eq!(extracted.inputs(), [intermediate, weight]);
         assert_eq!(extracted.outputs(), [output]);
         assert!(extracted.value(intermediate).producer.is_none());

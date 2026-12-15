@@ -15,7 +15,7 @@ enum Spelling {
 
 fn graph(spelling: Spelling) -> Graph {
     let mut g = Graph::new();
-    g.opset_imports.insert(String::new(), 29);
+    g.set_opset_import(String::new(), 29);
     let mut input = |n, d, s: &[usize]| {
         let v = g.create_named_value(n, d, static_shape(s.iter().copied()));
         g.add_input(v);
@@ -270,11 +270,11 @@ fn verify(build: impl Fn(Graph) -> InferenceSession) {
         assert!(
             fused
                 .graph()
-                .nodes
+                .nodes()
                 .values()
                 .any(|n| n.op_type == "AffineQuantizedGroupedMatMul")
         );
-        assert!(!fused.graph().nodes.values().any(|n| {
+        assert!(!fused.graph().nodes().values().any(|n| {
             matches!(
                 n.op_type.as_str(),
                 "GroupedMatMul" | "Unpack" | "DequantizeLinear" | "BitwiseAnd" | "Cast"
@@ -319,18 +319,18 @@ fn matcher_keeps_unfused_graph_on_unsupported_version_or_shared_output() {
         } else {
             "Unsqueeze"
         };
-        let n = g.nodes.values().find(|n| n.op_type == op).unwrap();
+        let n = g.nodes().values().find(|n| n.op_type == op).unwrap();
         if shared {
-            g.add_output(n.outputs[0].unwrap());
+            g.add_output(n.outputs()[0].unwrap());
         } else {
-            let id = n.id;
-            g.node_mut(id).version = Some(11);
+            let id = n.id();
+            g.node_mut(id).set_version(Some(11));
         }
         QuantizedGroupedFusion
             .run(&mut g, &PassContext::new())
             .unwrap();
-        assert!(g.nodes.values().any(|n| n.op_type == "GroupedMatMul"));
-        assert!(g.nodes.values().any(|n| n.op_type == "DequantizeLinear"));
+        assert!(g.nodes().values().any(|n| n.op_type == "GroupedMatMul"));
+        assert!(g.nodes().values().any(|n| n.op_type == "DequantizeLinear"));
     }
 }
 
@@ -353,19 +353,19 @@ fn affine_explanation_distinguishes_topology_eligibility_and_escape() {
         } else {
             Spelling::Bitwise
         });
-        let find = |op| g.nodes.values().find(|n| n.op_type == op).unwrap().id;
+        let find = |op| g.nodes().values().find(|n| n.op_type == op).unwrap().id();
         let anchor = find("GroupedMatMul");
         let low = find("BitwiseAnd");
         let high = find("BitShift");
         let dq = find("DequantizeLinear");
         let wrapper = match case {
-            "Cast" | "Slice" | "ConstantOfShape" => g.node(find(case)).outputs[0],
+            "Cast" | "Slice" | "ConstantOfShape" => g.node(find(case)).outputs()[0],
             _ => None,
         };
-        let low_output = g.node(low).outputs[0].unwrap();
-        g.value_mut(low_output).name = Some("low_nibbles".into());
+        let low_output = g.node(low).outputs()[0].unwrap();
+        g.value_mut(low_output).set_name(Some("low_nibbles".into()));
         match case {
-            "domain" => g.node_mut(low).domain = "custom".into(),
+            "domain" => g.node_mut(low).set_domain("custom"),
             "packed input" => {
                 let other = g.create_value(D::Uint8, static_shape([2, 2, 2]));
                 g.add_input(other);
@@ -389,7 +389,7 @@ fn affine_explanation_distinguishes_topology_eligibility_and_escape() {
             "graph output" => g.add_output(low_output),
             "Cast" | "Slice" | "ConstantOfShape" => {
                 let wrapper = wrapper.unwrap();
-                g.value_mut(wrapper).name = Some("wrapper_output".into());
+                g.value_mut(wrapper).set_name(Some("wrapper_output".into()));
                 g.add_output(wrapper);
             }
             "capture" => {
@@ -403,8 +403,7 @@ fn affine_explanation_distinguishes_topology_eligibility_and_escape() {
                     let capture =
                         body.create_named_value("low_nibbles", D::Uint8, static_shape([2, 2, 2]));
                     body.add_output(capture);
-                    g.subgraphs
-                        .insert((owner, GraphAttribute::single(branch)), body);
+                    g.set_subgraph(owner, GraphAttribute::single(branch), body);
                 }
             }
             _ => unreachable!(),
@@ -434,20 +433,20 @@ fn affine_explanation_distinguishes_topology_eligibility_and_escape() {
 fn affine_rewrite_erases_an_internally_shared_decode_but_keeps_projection_output() {
     let mut g = graph(Spelling::Unpack);
     let dq = g
-        .nodes
+        .nodes()
         .values()
         .find(|n| n.op_type == "DequantizeLinear")
         .unwrap()
-        .id;
-    let codes = g.node(dq).inputs[0].unwrap();
+        .id();
+    let codes = g.node(dq).inputs()[0].unwrap();
     let decode = g.value(codes).producer().unwrap();
-    let bank = g.node(dq).outputs[0].unwrap();
+    let bank = g.node(dq).outputs()[0].unwrap();
     let scale = g.create_value(D::Float32, static_shape([2, 2, 4]));
     g.add_input(scale);
     g.replace_input(dq, 1, Some(scale));
     g.replace_input(dq, 2, Some(codes));
     g.node_mut(dq)
-        .attributes
+        .attributes_mut()
         .insert("block_size".into(), Attribute::Int(1));
     let output = g.outputs()[0];
     let anchor = g.value(output).producer().unwrap();
@@ -455,7 +454,7 @@ fn affine_rewrite_erases_an_internally_shared_decode_but_keeps_projection_output
     assert!(explain_at(&g, &ctx, anchor).unwrap().contains("eligible"));
     QuantizedGroupedFusion.run(&mut g, &ctx).unwrap();
     assert_eq!(g.node(anchor).op_type, quantized_grouped::OP);
-    assert_eq!(g.node(anchor).inputs[1], g.node(anchor).inputs[4]);
+    assert_eq!(g.node(anchor).inputs()[1], g.node(anchor).inputs()[4]);
     assert_eq!(g.outputs(), [output]);
     assert_eq!(g.value(output).producer(), Some(anchor));
     assert!(g.try_node(dq).is_none());
@@ -470,25 +469,26 @@ fn affine_rewrite_preserves_order_and_outputs_for_independent_projections() {
     let mut g = graph(Spelling::Unpack);
     let first_output = g.outputs()[0];
     let first = g.value(first_output).producer().unwrap();
-    let bank = g.node(first).inputs[1].unwrap();
+    let bank = g.node(first).inputs()[1].unwrap();
     let mut dq = g.node(g.value(bank).producer().unwrap()).clone();
-    let codes = dq.inputs[0].unwrap();
+    let codes = dq.inputs()[0].unwrap();
     let mut unpack = g.node(g.value(codes).producer().unwrap()).clone();
     let packed = g.create_value(D::Uint8, static_shape([2, 2, 2]));
     let decoded = g.create_value(D::Uint8, static_shape([2, 2, 4]));
     g.add_input(packed);
-    unpack.inputs[0] = Some(packed);
-    unpack.outputs[0] = Some(decoded);
+    unpack.set_input(0, Some(packed));
+    unpack.set_output(0, Some(decoded));
     let unpack = g.insert_node(unpack);
     let new_bank = g.create_value(D::Float32, static_shape([2, 2, 4]));
-    dq.inputs[0] = Some(decoded);
-    dq.inputs.truncate(2);
-    dq.outputs[0] = Some(new_bank);
+    dq.set_input(0, Some(decoded));
+    let dq_inputs = dq.inputs()[..2].to_vec();
+    dq.set_inputs(dq_inputs);
+    dq.set_output(0, Some(new_bank));
     let dq = g.insert_node(dq);
     let output = g.create_value(D::Float32, static_shape([2, 2, 2]));
     let mut second = g.node(first).clone();
-    second.inputs[1] = Some(new_bank);
-    second.outputs[0] = Some(output);
+    second.set_input(1, Some(new_bank));
+    second.set_output(0, Some(output));
     let second = g.insert_node(second);
     g.add_output(output);
 
@@ -504,7 +504,7 @@ fn affine_rewrite_preserves_order_and_outputs_for_independent_projections() {
         .filter(|&id| g.node(id).op_type == quantized_grouped::OP)
         .collect();
     assert_eq!(fused, [first, second]);
-    assert_eq!(g.node(second).inputs[1], Some(packed));
+    assert_eq!(g.node(second).inputs()[1], Some(packed));
     assert!(g.try_node(unpack).is_none());
     assert!(g.try_node(dq).is_none());
     g.validate().unwrap();

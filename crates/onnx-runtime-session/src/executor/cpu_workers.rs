@@ -92,7 +92,7 @@ impl Executor {
 
 fn validate_graph(graph: &Graph) -> Result<()> {
     let refusal = |reason: String| SessionError::UnsupportedCpuWorkerPlan { reason };
-    if !graph.subgraphs.is_empty()
+    if !graph.subgraphs().is_empty()
         || !graph.model_functions.is_empty()
         || !graph.sparse_initializers().is_empty()
     {
@@ -104,7 +104,7 @@ fn validate_graph(graph: &Graph) -> Result<()> {
     {
         return Err(refusal("EPContext payloads require provider-specific rehydration and are not admitted by the CPU worker plan".into()));
     }
-    for (_, node) in graph.nodes.iter() {
+    for (_, node) in graph.nodes().iter() {
         if node.is_default_domain() && node.op_type == "Constant" {
             return Err(refusal(format!(
                 "node {:?} is Constant; its compiled kernel owns a copied payload, so fold it into external initializers before requesting workers",
@@ -223,7 +223,7 @@ mod mapped_range_tests {
         let mut weights = WeightStore::new();
         weights.map_external(&path).unwrap();
         let mut graph = Graph::new();
-        graph.opset_imports.insert(String::new(), 17);
+        graph.set_opset_import(String::new(), 17);
         let input = graph.create_named_value(
             "input",
             DataType::Float32,

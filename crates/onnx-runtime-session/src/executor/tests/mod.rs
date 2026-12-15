@@ -889,7 +889,7 @@ fn executor_build_rejects_foreign_provider_device_before_compilation() {
     ep.return_foreign_config_device
         .store(true, Ordering::Relaxed);
     let mut graph = Graph::new();
-    graph.opset_imports.insert(String::new(), 17);
+    graph.set_opset_import(String::new(), 17);
     let input = graph.create_named_value("input", DataType::Float32, static_shape([2]));
     graph.add_input(input);
     let output = graph.create_named_value("output", DataType::Float32, static_shape([2]));
@@ -1080,7 +1080,7 @@ fn deferred_validation_bound_fixture_for_provider(
     ep: Arc<DeferredValidationEp>,
 ) -> (Executor, Vec<DeviceIoBinding>) {
     let mut graph = Graph::new();
-    graph.opset_imports.insert(String::new(), 17);
+    graph.set_opset_import(String::new(), 17);
     let input = graph.create_named_value("input", DataType::Float32, static_shape([2]));
     graph.add_input(input);
     let output = graph.create_named_value("output", DataType::Float32, static_shape([2]));
@@ -1131,7 +1131,7 @@ fn deferred_validation_bound_fixture() -> (Executor, Arc<DeferredValidationEp>, 
 #[test]
 fn deferred_device_validation_is_request_local_and_checked_after_sync() {
     let mut graph = Graph::new();
-    graph.opset_imports.insert(String::new(), 17);
+    graph.set_opset_import(String::new(), 17);
     let input = graph.create_named_value("input", DataType::Float32, static_shape([2]));
     graph.add_input(input);
     let output = graph.create_named_value("output", DataType::Float32, static_shape([2]));
@@ -1472,7 +1472,7 @@ fn failed_graph_reset_preserves_the_exact_local_installation_token() {
 #[test]
 fn device_bound_validation_is_deferred_until_a_partial_host_read() {
     let mut graph = Graph::new();
-    graph.opset_imports.insert(String::new(), 17);
+    graph.set_opset_import(String::new(), 17);
     let input = graph.create_named_value("input", DataType::Float32, static_shape([2]));
     graph.add_input(input);
     let output = graph.create_named_value("output", DataType::Float32, static_shape([2]));
@@ -1600,7 +1600,7 @@ fn route_residency_boundary_fires_once_per_top_level_run_after_sync() {
     // request lifecycle exactly once per top-level `run`, and only after the
     // request synchronization boundary (`sync`), never per kernel.
     let mut graph = Graph::new();
-    graph.opset_imports.insert(String::new(), 17);
+    graph.set_opset_import(String::new(), 17);
     let input = graph.create_named_value("input", DataType::Float32, static_shape([2]));
     graph.add_input(input);
     let output = graph.create_named_value("output", DataType::Float32, static_shape([2]));
@@ -1666,7 +1666,7 @@ fn route_residency_boundary_skips_nested_control_flow_runs() {
     // never for the nested subgraph run, even though two kernels execute.
     fn deferred_branch() -> Graph {
         let mut b = Graph::new();
-        b.opset_imports.insert(String::new(), 17);
+        b.set_opset_import(String::new(), 17);
         // Producer-less "X": a capture bound from the enclosing scope by name.
         let x = b.create_named_value("X", DataType::Float32, static_shape([2]));
         let out = b.create_named_value("branch_out", DataType::Float32, static_shape([2]));
@@ -1681,7 +1681,7 @@ fn route_residency_boundary_skips_nested_control_flow_runs() {
     }
 
     let mut graph = Graph::new();
-    graph.opset_imports.insert(String::new(), 17);
+    graph.set_opset_import(String::new(), 17);
     let cond = graph.create_named_value("cond", DataType::Bool, static_shape([1]));
     graph.add_input(cond);
     let x = graph.create_named_value("X", DataType::Float32, static_shape([2]));
@@ -1696,11 +1696,9 @@ fn route_residency_boundary_skips_nested_control_flow_runs() {
     let y = graph.create_named_value("Y", DataType::Float32, static_shape([2]));
     let if_node = graph.insert_node(Node::new(NodeId(0), "If", vec![Some(cond)], vec![y]));
     graph
-        .subgraphs
-        .insert((if_node, "then_branch".into()), deferred_branch());
+        .set_subgraph(if_node, "then_branch", deferred_branch());
     graph
-        .subgraphs
-        .insert((if_node, "else_branch".into()), deferred_branch());
+        .set_subgraph(if_node, "else_branch", deferred_branch());
     graph.add_output(top_out);
     graph.add_output(y);
 
@@ -1743,7 +1741,7 @@ fn route_residency_boundary_skips_nested_control_flow_runs() {
 #[test]
 fn device_validation_reset_failure_is_not_ignored_after_a_run() {
     let mut graph = Graph::new();
-    graph.opset_imports.insert(String::new(), 17);
+    graph.set_opset_import(String::new(), 17);
     let input = graph.create_named_value("input", DataType::Float32, static_shape([1]));
     graph.add_input(input);
     let output = graph.create_named_value("output", DataType::Float32, static_shape([1]));
@@ -1937,7 +1935,7 @@ fn phase_profile_gating_and_accumulation() {
 fn zero_copy_output_move_reallocates_and_preserves_producer_less_output() {
     use onnx_runtime_ir::TensorData;
     let mut graph = Graph::new();
-    graph.opset_imports.insert(String::new(), 17);
+    graph.set_opset_import(String::new(), 17);
 
     let a = graph.create_named_value("a", DataType::Float32, static_shape([3]));
     let b = graph.create_named_value("b", DataType::Float32, static_shape([3]));
@@ -2012,7 +2010,7 @@ fn zero_copy_output_move_reallocates_and_preserves_producer_less_output() {
 
 fn inplace_chain_graph(keep_input_output: bool, keep_input_live: bool) -> Graph {
     let mut graph = Graph::new();
-    graph.opset_imports.insert(String::new(), 17);
+    graph.set_opset_import(String::new(), 17);
     let input = graph.create_named_value("input", DataType::Float32, static_shape([4]));
     graph.add_input(input);
     let first = graph.create_named_value("first", DataType::Float32, static_shape([4]));
@@ -2109,7 +2107,7 @@ fn compute_in_place_refuses_live_and_graph_output_inputs() {
 /// `h` by name (a producer-less named value bound from the enclosing scope).
 fn identity_capture_body() -> Graph {
     let mut body = Graph::new();
-    body.opset_imports.insert(String::new(), 17);
+    body.set_opset_import(String::new(), 17);
     let captured = body.create_named_value("h", DataType::Float32, static_shape([4]));
     let out = body.create_named_value("branch_out", DataType::Float32, static_shape([4]));
     body.insert_node(Node::new(
@@ -2129,7 +2127,7 @@ fn identity_capture_body() -> Graph {
 /// buffer away, so the later capture would read freed memory.
 fn inplace_capture_if_graph() -> Graph {
     let mut graph = Graph::new();
-    graph.opset_imports.insert(String::new(), 17);
+    graph.set_opset_import(String::new(), 17);
     let x = graph.create_named_value("x", DataType::Float32, static_shape([4]));
     graph.add_input(x);
     let cond = graph.create_named_value("cond", DataType::Bool, static_shape([1]));
@@ -2141,11 +2139,9 @@ fn inplace_capture_if_graph() -> Graph {
     let y = graph.create_named_value("y", DataType::Float32, static_shape([4]));
     graph.insert_node(Node::new(NodeId(2), "If", vec![Some(cond)], vec![y]));
     graph
-        .subgraphs
-        .insert((NodeId(2), "then_branch".into()), identity_capture_body());
+        .set_subgraph(NodeId(2), "then_branch", identity_capture_body());
     graph
-        .subgraphs
-        .insert((NodeId(2), "else_branch".into()), identity_capture_body());
+        .set_subgraph(NodeId(2), "else_branch", identity_capture_body());
     graph.add_output(y);
     graph
 }
@@ -2214,7 +2210,7 @@ fn compute_in_place_preserves_control_flow_captures() {
 /// reference, so the byte-identical assertion below fails.
 fn decode_shaped_residual_graph() -> Graph {
     let mut graph = Graph::new();
-    graph.opset_imports.insert(String::new(), 17);
+    graph.set_opset_import(String::new(), 17);
     let x = graph.create_named_value("x", DataType::Float32, static_shape([4]));
     graph.add_input(x);
 
@@ -2271,7 +2267,7 @@ fn view_shaped_activation_graph() -> Graph {
     use onnx_runtime_ir::{TensorData, WeightRef};
 
     let mut graph = Graph::new();
-    graph.opset_imports.insert(String::new(), 17);
+    graph.set_opset_import(String::new(), 17);
     let x = graph.create_named_value("x", DataType::Float32, static_shape([4]));
     graph.add_input(x);
 
@@ -2503,7 +2499,7 @@ fn build_identity_capture_fixture() -> (Executor, Vec<KernelKey>, FastMap<ValueI
     use onnx_runtime_ir::static_shape;
 
     let mut graph = Graph::new();
-    graph.opset_imports.insert(String::new(), 17);
+    graph.set_opset_import(String::new(), 17);
     for index in 0..2 {
         let input = graph.create_named_value(
             format!("input_{index}"),
@@ -2641,11 +2637,11 @@ fn disqualified_control_flow_node_reports_host_seam_not_device_seam() {
 
     // Turn node 0 into a control-flow (`If`) node the EP structural policy
     // classifies as `HostControlFlowOrSequence`.
-    executor.graph.node_mut(executor.plan[0].node_id).op_type = "If".to_string();
+    executor.graph.node_mut(executor.plan[0].node_id).set_op_type("If".to_string());
     assert!(
         is_control_flow_op(
             &executor.graph.node(executor.plan[0].node_id).op_type,
-            &executor.graph.node(executor.plan[0].node_id).domain,
+            executor.graph.node(executor.plan[0].node_id).domain(),
         ),
         "fixture node must be recognized as control flow"
     );
@@ -2698,8 +2694,8 @@ fn disqualified_control_flow_node_reports_host_seam_not_device_seam() {
 #[test]
 fn kernel_capture_reason_propagates_into_structured_report() {
     let mut node = Node::new(NodeId(9), "MatMulNBits", vec![], vec![]);
-    node.domain = "com.microsoft".to_string();
-    let decline = kernel_capture_decline(node.id, &node, &CaptureDecliningKernel).expect("decline");
+    node.set_domain("com.microsoft");
+    let decline = kernel_capture_decline(node.id(), &node, &CaptureDecliningKernel).expect("decline");
     let report = CaptureDeclineReport::one(decline);
 
     assert_eq!(
@@ -2769,8 +2765,8 @@ fn ep_structural_plan_plus_executor_kernel_checks_matches_legacy_declines() {
     ) -> Option<CaptureDecline> {
         let plan = &executor.plan[pi];
         let node = executor.graph.node(plan.node_id);
-        if is_control_flow_op(&node.op_type, &node.domain)
-            || is_sequence_op(&node.op_type, &node.domain)
+        if is_control_flow_op(&node.op_type, node.domain())
+            || is_sequence_op(&node.op_type, node.domain())
         {
             return Some(CaptureDecline::node(
                 plan.node_id,
@@ -2825,7 +2821,7 @@ fn ep_structural_plan_plus_executor_kernel_checks_matches_legacy_declines() {
     }
 
     let mut graph = Graph::new();
-    graph.opset_imports.insert(String::new(), 17);
+    graph.set_opset_import(String::new(), 17);
     for index in 0..6 {
         let input = graph.create_named_value(
             format!("input_{index}"),
@@ -2886,7 +2882,7 @@ fn ep_structural_plan_plus_executor_kernel_checks_matches_legacy_declines() {
         })
         .collect::<Vec<_>>();
 
-    executor.graph.node_mut(executor.plan[0].node_id).op_type = "If".to_string();
+    executor.graph.node_mut(executor.plan[0].node_id).set_op_type("If".to_string());
     resolved.remove(&executor.plan[0].outputs[0]);
     resolved.remove(&executor.plan[0].inputs[0].expect("present input"));
     resolved.remove(&executor.plan[1].outputs[0]);
@@ -2964,7 +2960,7 @@ fn capture_shapes_seed_unresolved_external_values_without_overwriting_resolved_s
 #[test]
 fn only_gqa_cache_inputs_use_physical_capacity_as_kernel_geometry() {
     let mut gqa = Node::new(NodeId(0), "GroupQueryAttention", vec![], vec![]);
-    gqa.domain = "com.microsoft".to_string();
+    gqa.set_domain("com.microsoft");
     let attention = Node::new(NodeId(1), "Attention", vec![], vec![]);
 
     assert!(kernel_input_uses_physical_capacity(&gqa, 3));
@@ -2991,7 +2987,7 @@ fn only_gqa_cache_inputs_use_physical_capacity_as_kernel_geometry() {
 #[test]
 fn growing_symbol_classifier_admits_pinned_and_rejects_growing_and_aliased_ops() {
     let mut graph = Graph::new();
-    graph.opset_imports.insert(String::new(), 17);
+    graph.set_opset_import(String::new(), 17);
 
     let sym = Dim::Symbolic;
     let st = Dim::Static;
@@ -3036,7 +3032,7 @@ fn growing_symbol_classifier_admits_pinned_and_rejects_growing_and_aliased_ops()
         ],
         vec![],
     );
-    gqa.domain = "com.microsoft".to_string();
+    gqa.set_domain("com.microsoft");
     graph.insert_node(gqa);
 
     let growing = compute_capture_growing_symbols(&graph);
@@ -3089,7 +3085,7 @@ fn growing_symbol_classifier_admits_pinned_and_rejects_growing_and_aliased_ops()
 #[test]
 fn growing_symbol_alias_keeps_downstream_consumer_eager() {
     let mut graph = Graph::new();
-    graph.opset_imports.insert(String::new(), 17);
+    graph.set_opset_import(String::new(), 17);
 
     let sym = Dim::Symbolic;
     let st = Dim::Static;
@@ -3121,7 +3117,7 @@ fn growing_symbol_alias_keeps_downstream_consumer_eager() {
         ],
         vec![],
     );
-    gqa.domain = "com.microsoft".to_string();
+    gqa.set_domain("com.microsoft");
     graph.insert_node(gqa);
 
     // Aliasing broadcast op: input carries the growing `seq_kv`, the other input
@@ -3164,7 +3160,7 @@ fn growing_symbol_alias_keeps_downstream_consumer_eager() {
     // the single `broadcast_dim` chokepoint, persisting it onto
     // `graph.symbol_unifications` — the authoritative record the closure reads.
     let registry = InferenceRegistry::default_registry();
-    let opsets = graph.opset_imports.clone();
+    let opsets = graph.opset_imports().clone();
     registry
         .infer_graph(&mut graph, &opsets, MergePolicy::Permissive)
         .expect("inference on the alias graph must succeed");
@@ -3217,7 +3213,7 @@ fn growing_symbol_alias_keeps_downstream_consumer_eager() {
 #[test]
 fn matmul_batch_alias_keeps_downstream_consumer_eager() {
     let mut graph = Graph::new();
-    graph.opset_imports.insert(String::new(), 17);
+    graph.set_opset_import(String::new(), 17);
 
     let sym = Dim::Symbolic;
     let st = Dim::Static;
@@ -3271,7 +3267,7 @@ fn matmul_batch_alias_keeps_downstream_consumer_eager() {
 
     // Real inference records union(seq_kv, batch) at the MatMul batch broadcast.
     let registry = InferenceRegistry::default_registry();
-    let opsets = graph.opset_imports.clone();
+    let opsets = graph.opset_imports().clone();
     registry
         .infer_graph(&mut graph, &opsets, MergePolicy::Permissive)
         .expect("inference on the MatMul-alias graph must succeed");
@@ -3311,7 +3307,7 @@ fn matmul_batch_alias_keeps_downstream_consumer_eager() {
 #[test]
 fn reshape_derived_growing_symbol_keeps_downstream_consumer_eager() {
     let mut graph = Graph::new();
-    graph.opset_imports.insert(String::new(), 17);
+    graph.set_opset_import(String::new(), 17);
 
     let sym = Dim::Symbolic;
     let st = Dim::Static;
@@ -3360,7 +3356,7 @@ fn reshape_derived_growing_symbol_keeps_downstream_consumer_eager() {
     graph.add_output(sig_out);
 
     let registry = InferenceRegistry::default_registry();
-    let opsets = graph.opset_imports.clone();
+    let opsets = graph.opset_imports().clone();
     registry
         .infer_graph(&mut graph, &opsets, MergePolicy::Permissive)
         .expect("inference on the reshape-derived graph must succeed");
@@ -3397,7 +3393,7 @@ fn reshape_derived_growing_symbol_keeps_downstream_consumer_eager() {
 #[test]
 fn flatten_derived_growing_symbol_keeps_downstream_consumer_eager() {
     let mut graph = Graph::new();
-    graph.opset_imports.insert(String::new(), 17);
+    graph.set_opset_import(String::new(), 17);
 
     let sym = Dim::Symbolic;
     let st = Dim::Static;
@@ -3431,7 +3427,7 @@ fn flatten_derived_growing_symbol_keeps_downstream_consumer_eager() {
     graph.add_output(sig_out);
 
     let registry = InferenceRegistry::default_registry();
-    let opsets = graph.opset_imports.clone();
+    let opsets = graph.opset_imports().clone();
     registry
         .infer_graph(&mut graph, &opsets, MergePolicy::Permissive)
         .expect("inference on the flatten-derived graph must succeed");
@@ -3462,7 +3458,7 @@ fn flatten_derived_growing_symbol_keeps_downstream_consumer_eager() {
 #[test]
 fn failsafe_pinned_derived_fresh_symbol_stays_capturable() {
     let mut graph = Graph::new();
-    graph.opset_imports.insert(String::new(), 17);
+    graph.set_opset_import(String::new(), 17);
 
     let sym = Dim::Symbolic;
     let st = Dim::Static;
@@ -3499,7 +3495,7 @@ fn failsafe_pinned_derived_fresh_symbol_stays_capturable() {
     graph.add_output(sig_out);
 
     let registry = InferenceRegistry::default_registry();
-    let opsets = graph.opset_imports.clone();
+    let opsets = graph.opset_imports().clone();
     registry
         .infer_graph(&mut graph, &opsets, MergePolicy::Permissive)
         .expect("inference must succeed");
@@ -3535,7 +3531,7 @@ fn failsafe_pinned_derived_fresh_symbol_stays_capturable() {
 #[test]
 fn failsafe_untraceable_minted_symbol_is_eager_but_denylist_admits_it() {
     let mut graph = Graph::new();
-    graph.opset_imports.insert(String::new(), 17);
+    graph.set_opset_import(String::new(), 17);
 
     let sym = Dim::Symbolic;
     let st = Dim::Static;
@@ -3558,7 +3554,7 @@ fn failsafe_untraceable_minted_symbol_is_eager_but_denylist_admits_it() {
     graph.add_output(sig_out);
 
     let registry = InferenceRegistry::default_registry();
-    let opsets = graph.opset_imports.clone();
+    let opsets = graph.opset_imports().clone();
     registry
         .infer_graph(&mut graph, &opsets, MergePolicy::Permissive)
         .expect("inference must succeed");
@@ -3607,7 +3603,7 @@ fn failsafe_untraceable_minted_symbol_is_eager_but_denylist_admits_it() {
 #[test]
 fn csa_cache_record_symbol_keeps_consuming_ops_eager() {
     let mut graph = Graph::new();
-    graph.opset_imports.insert(String::new(), 17);
+    graph.set_opset_import(String::new(), 17);
 
     let sym = Dim::Symbolic;
     let st = Dim::Static;
@@ -3647,7 +3643,7 @@ fn csa_cache_record_symbol_keeps_consuming_ops_eager() {
         vec![Some(embeds)],
         vec![attn_out, cache_out],
     );
-    csa.domain = "pkg.nxrt._private".to_string();
+    csa.set_domain("pkg.nxrt._private");
     graph.insert_node(csa);
 
     let growing = compute_capture_growing_symbols(&graph);
@@ -3684,7 +3680,7 @@ fn csa_cache_record_symbol_keeps_consuming_ops_eager() {
 #[test]
 fn csa_output5_selections_symbol_keeps_consuming_ops_eager() {
     let mut graph = Graph::new();
-    graph.opset_imports.insert(String::new(), 17);
+    graph.set_opset_import(String::new(), 17);
 
     let sym = Dim::Symbolic;
     let st = Dim::Static;
@@ -3747,7 +3743,7 @@ fn csa_output5_selections_symbol_keeps_consuming_ops_eager() {
         vec![Some(embeds)],
         vec![out0, out1, out2, out3, out4, out5],
     );
-    csa.domain = "pkg.nxrt._private".to_string();
+    csa.set_domain("pkg.nxrt._private");
     graph.insert_node(csa);
 
     let growing = compute_capture_growing_symbols(&graph);
@@ -3782,7 +3778,7 @@ fn csa_output5_selections_symbol_keeps_consuming_ops_eager() {
 #[test]
 fn generic_declared_present_kv_output_is_collected_as_growing() {
     let mut graph = Graph::new();
-    graph.opset_imports.insert(String::new(), 17);
+    graph.set_opset_import(String::new(), 17);
 
     let sym = Dim::Symbolic;
     let st = Dim::Static;
@@ -3826,7 +3822,7 @@ fn generic_declared_present_kv_output_is_collected_as_growing() {
 #[test]
 fn benign_fresh_symbol_is_not_growing_and_stays_capturable() {
     let mut graph = Graph::new();
-    graph.opset_imports.insert(String::new(), 17);
+    graph.set_opset_import(String::new(), 17);
 
     let sym = Dim::Symbolic;
     let st = Dim::Static;
@@ -3874,7 +3870,7 @@ fn benign_fresh_symbol_is_not_growing_and_stays_capturable() {
 #[test]
 fn recurrent_state_shapes_contribute_no_growing_symbols() {
     let mut graph = Graph::new();
-    graph.opset_imports.insert(String::new(), 17);
+    graph.set_opset_import(String::new(), 17);
 
     let batch = graph.create_symbol(None);
     let sym = Dim::Symbolic;
@@ -4018,7 +4014,7 @@ fn capacity_form_attention_mask_input_classifier() {
 fn v2lite_mask_builder_graph() -> (Graph, ValueId) {
     use onnx_runtime_ir::static_shape;
     let mut graph = Graph::new();
-    graph.opset_imports.insert(String::new(), 17);
+    graph.set_opset_import(String::new(), 17);
     let sh = || static_shape([1]);
 
     let mask = graph.create_named_value("attention_mask", DataType::Int64, sh());
@@ -4133,7 +4129,7 @@ fn deepseek_shape_feeding_slice_window_keeps_logical_width() {
     // `Shape` output is consumed like this the binding MUST keep exposing its
     // logical valid length (regression guard for the CUDA-EP coherence fix).
     let mut graph = Graph::new();
-    graph.opset_imports.insert(String::new(), 17);
+    graph.set_opset_import(String::new(), 17);
     let sh = || static_shape([1]);
 
     let mask = graph.create_named_value("attention_mask", DataType::Int64, sh());
@@ -4201,7 +4197,7 @@ fn deepseek_shape_feeding_slice_window_keeps_logical_width() {
 fn expand_mask_builder_graph(mask_derived_target: bool) -> (Graph, ValueId) {
     use onnx_runtime_ir::static_shape;
     let mut graph = Graph::new();
-    graph.opset_imports.insert(String::new(), 17);
+    graph.set_opset_import(String::new(), 17);
     let sh = || static_shape([1]);
 
     let mask = graph.create_named_value("attention_mask", DataType::Int64, sh());
@@ -4317,9 +4313,9 @@ fn expand_with_foreign_target_is_rejected() {
 #[test]
 fn precomputed_input_binding_shape_policies_match_mask_and_kv_alias_semantics() {
     let make_runnable = |mut graph: Graph| {
-        graph.opset_imports.insert(String::new(), 23);
+        graph.set_opset_import(String::new(), 23);
         let free: Vec<ValueId> = graph
-            .values
+            .values()
             .iter()
             .filter_map(|(vid, val)| {
                 (val.producer().is_none()
@@ -4390,7 +4386,7 @@ fn precomputed_input_binding_shape_policies_match_mask_and_kv_alias_semantics() 
 
     // 3) Static padded-safe mask + KV alias input (`binds_output = true`).
     let mut kv_graph = Graph::new();
-    kv_graph.opset_imports.insert(String::new(), 23);
+    kv_graph.set_opset_import(String::new(), 23);
     let mask = kv_graph.create_named_value("attention_mask", DataType::Int64, static_shape([1, 8]));
     let q = kv_graph.create_named_value("q", DataType::Float32, static_shape([1, 1, 1, 4]));
     let past_k =
@@ -4476,7 +4472,7 @@ fn minimal_cast_to_capacity_attention_routes_to_padded_capacity() {
     use onnx_runtime_ir::static_shape;
     // The tiny-fixture shape: attention_mask → Cast(bool) → capacity-form Attention.
     let mut graph = Graph::new();
-    graph.opset_imports.insert(String::new(), 17);
+    graph.set_opset_import(String::new(), 17);
     let sh = || static_shape([1]);
     let mask = graph.create_named_value("attention_mask", DataType::Int64, sh());
     graph.add_input(mask);
@@ -4501,7 +4497,7 @@ fn glm_indexer_add_mask_keeps_logical_width() {
     // Cast→Add. `Add` is not an additive-mask-builder op, so the cone is rejected
     // and the mask keeps exposing its logical valid length (regression guard).
     let mut graph = Graph::new();
-    graph.opset_imports.insert(String::new(), 17);
+    graph.set_opset_import(String::new(), 17);
     let sh = || static_shape([1]);
     let mask = graph.create_named_value("attention_mask", DataType::Int64, sh());
     graph.add_input(mask);
@@ -4531,7 +4527,7 @@ fn glm_indexer_add_mask_keeps_logical_width() {
 fn decomposed_kv_growth_score_graph() -> (Graph, ValueId, ValueId) {
     use onnx_runtime_ir::static_shape;
     let mut graph = Graph::new();
-    graph.opset_imports.insert(String::new(), 17);
+    graph.set_opset_import(String::new(), 17);
     let sh = || static_shape([1]);
     let mask = graph.create_named_value("attention_mask", DataType::Float32, sh());
     graph.add_input(mask);
@@ -4603,7 +4599,7 @@ fn decomposed_add_over_kv_cache_growth_score_then_softmax_is_capacity_safe() {
 #[test]
 fn decomposed_add_then_softmax_with_absent_axis_at_old_opset_is_rejected() {
     let (mut graph, mask, score) = decomposed_kv_growth_score_graph();
-    graph.opset_imports.insert(String::new(), 12);
+    graph.set_opset_import(String::new(), 12);
     let add = graph.create_named_value("add", DataType::Float32, static_shape([1]));
     graph.insert_node(Node::new(
         NodeId(2),
@@ -5031,13 +5027,13 @@ impl ExecutionProvider for KvCapacityAppendTestEp {
         input_dtypes: &[DataType],
         layouts: &[TensorLayout],
     ) -> KernelMatch {
-        if op.domain == "pkg.nxrt._private" && op.op_type == "KvCacheCapacityAppend" {
+        if op.domain() == "pkg.nxrt._private" && op.op_type == "KvCacheCapacityAppend" {
             return if self.accept_capacity_append {
                 KernelMatch::Supported {
                     workspace_planning: onnx_runtime_ep_api::WorkspacePlanning::Metadata,
                     cost: Cost::ZERO,
                     required_input_layouts: None,
-                    output_layouts: vec![TensorLayout::contiguous(); op.outputs.len()],
+                    output_layouts: vec![TensorLayout::contiguous(); op.outputs().len()],
                 }
             } else {
                 KernelMatch::unsupported(
@@ -5103,15 +5099,15 @@ impl ExecutionProvider for KvCapacityAppendTestEp {
 fn shape_kv_growth_concat_as_rank4_axis2(graph: &mut Graph, concat_id: NodeId) {
     let node = graph.node(concat_id);
     let axis = 2;
-    let past = node.inputs[0].expect("KV-growth Concat must have a past operand");
-    let current = node.inputs[1].expect("KV-growth Concat must have a current operand");
-    let present = node.outputs[0].expect("Concat output must be present");
+    let past = node.inputs()[0].expect("KV-growth Concat must have a past operand");
+    let current = node.inputs()[1].expect("KV-growth Concat must have a current operand");
+    let present = node.outputs()[0].expect("Concat output must be present");
     graph.value_mut(past).set_shape(static_shape([1, 2, 4, 8]));
     graph.value_mut(current).set_shape(static_shape([1, 2, 1, 8]));
     graph.value_mut(present).set_shape(static_shape([1, 2, 4, 8]));
     graph
         .node_mut(concat_id)
-        .attributes
+        .attributes_mut()
         .insert("axis".into(), Attribute::Int(axis));
 }
 
@@ -5153,16 +5149,16 @@ fn rewrite_kv_capacity_appends_rewrites_every_eligible_concat_when_ep_supports_t
     ] {
         let node = graph.node(id);
         assert_eq!(
-            node.domain, "pkg.nxrt._private",
+            node.domain(), "pkg.nxrt._private",
             "node {id:?} must be re-domained"
         );
         assert_eq!(
             node.op_type, "KvCacheCapacityAppend",
             "node {id:?} must be re-typed"
         );
-        assert_eq!(node.inputs.len(), 3, "node {id:?} must gain position_ids");
-        let past = node.inputs[0].expect("past operand must survive");
-        let current = node.inputs[1].expect("current operand must survive");
+        assert_eq!(node.inputs().len(), 3, "node {id:?} must gain position_ids");
+        let past = node.inputs()[0].expect("past operand must survive");
+        let current = node.inputs()[1].expect("current operand must survive");
         assert_eq!(
             graph.value(past).name.as_deref(),
             Some(expected_past_name),
@@ -5174,14 +5170,14 @@ fn rewrite_kv_capacity_appends_rewrites_every_eligible_concat_when_ep_supports_t
             "node {id:?}'s current operand must be preserved exactly"
         );
         assert_eq!(
-            node.inputs[2],
+            node.inputs()[2],
             Some(position_ids),
             "node {id:?}'s third input must be the graph's position_ids value"
         );
-        assert_eq!(node.outputs.len(), 1);
+        assert_eq!(node.outputs().len(), 1);
     }
     assert_eq!(
-        graph.opset_imports.get("pkg.nxrt._private"),
+        graph.opset_imports().get("pkg.nxrt._private"),
         Some(&1),
         "the pkg.nxrt._private opset-import must be recorded once a rewrite fires"
     );
@@ -5208,7 +5204,7 @@ fn rewrite_kv_capacity_appends_is_a_no_op_when_concat_axis_is_not_the_sequence_a
             decomposed_kv_growth_cone_with_position_ids();
         graph
             .node_mut(key_concat_id)
-            .attributes
+            .attributes_mut()
             .insert("axis".into(), Attribute::Int(wrong_axis));
         let ep = KvCapacityAppendTestEp::new(true);
 
@@ -5243,8 +5239,8 @@ fn rewrite_kv_capacity_appends_is_a_no_op_when_concat_axis_is_not_the_sequence_a
 fn rewrite_kv_capacity_appends_is_a_no_op_when_past_is_not_rank4() {
     let (mut graph, key_concat_id, value_concat_id, _position_ids) =
         decomposed_kv_growth_cone_with_position_ids();
-    let past = graph.node(key_concat_id).inputs[0].unwrap();
-    let present = graph.node(key_concat_id).outputs[0].expect("Concat output must be present");
+    let past = graph.node(key_concat_id).inputs()[0].unwrap();
+    let present = graph.node(key_concat_id).outputs()[0].expect("Concat output must be present");
     graph.value_mut(past).set_shape(static_shape([2, 4, 8]));
     graph.value_mut(present).set_shape(static_shape([2, 4, 8]));
     let ep = KvCapacityAppendTestEp::new(true);
@@ -5295,7 +5291,7 @@ fn rewrite_kv_capacity_appends_is_a_no_op_when_ep_does_not_support_the_op() {
         );
     }
     assert!(
-        !graph.opset_imports.contains_key("pkg.nxrt._private"),
+        !graph.opset_imports().contains_key("pkg.nxrt._private"),
         "no pkg.nxrt._private opset-import may be introduced when nothing was rewritten"
     );
 }
@@ -5380,7 +5376,7 @@ fn mask_builder_without_capacity_attention_is_rejected() {
     // output) must not be classified padded-safe: there is no capacity-form
     // consumer, so the mask keeps exposing its logical valid length.
     let mut graph = Graph::new();
-    graph.opset_imports.insert(String::new(), 17);
+    graph.set_opset_import(String::new(), 17);
     let sh = || static_shape([1]);
     let mask = graph.create_named_value("attention_mask", DataType::Int64, sh());
     graph.add_input(mask);
@@ -5399,7 +5395,7 @@ fn mask_feeding_only_shape_is_not_padded_capacity_via_topology() {
     // A mask that reaches no capacity-form Attention (only Shape) is not blessed by
     // the topology path: `reached_attention` stays false.
     let mut graph = Graph::new();
-    graph.opset_imports.insert(String::new(), 17);
+    graph.set_opset_import(String::new(), 17);
     let sh = || static_shape([1]);
     let mask = graph.create_named_value("attention_mask", DataType::Int64, sh());
     graph.add_input(mask);
@@ -5415,7 +5411,7 @@ fn mask_feeding_non_builder_consumer_is_rejected() {
     // A mask consumed by an arbitrary op (here MatMul) that is neither a shape read,
     // a builder op, nor a capacity-form Attention input disqualifies the binding.
     let mut graph = Graph::new();
-    graph.opset_imports.insert(String::new(), 17);
+    graph.set_opset_import(String::new(), 17);
     let sh = || static_shape([1]);
     let mask = graph.create_named_value("attention_mask", DataType::Float32, sh());
     graph.add_input(mask);
@@ -5440,7 +5436,7 @@ fn mask_builder_to_attention_without_past_kv_is_rejected() {
     // past caches. The cone must reach no valid capacity-form Attention, so the
     // mask keeps exposing its logical valid length.
     let mut graph = Graph::new();
-    graph.opset_imports.insert(String::new(), 17);
+    graph.set_opset_import(String::new(), 17);
     let sh = || static_shape([1]);
     let mask = graph.create_named_value("attention_mask", DataType::Int64, sh());
     graph.add_input(mask);
@@ -5474,7 +5470,7 @@ fn mask_builder_to_attention_without_past_kv_is_rejected() {
 // binding, the mask/bias length symbol, and the capacity-form `Attention` node.
 fn v2lite_symbolic_mask_graph() -> (Graph, ValueId, SymbolId, Node) {
     let mut graph = Graph::new();
-    graph.opset_imports.insert(String::new(), 17);
+    graph.set_opset_import(String::new(), 17);
     let sym = Dim::Symbolic;
     let st = Dim::Static;
 
@@ -5636,7 +5632,7 @@ fn freeze_safe_mask_symbols_empty_for_non_freeze_safe_masks() {
     // symbol is collected — the mask keeps exposing its logical length every step
     // and its symbol must never be pinned into capture.
     let mut graph = Graph::new();
-    graph.opset_imports.insert(String::new(), 17);
+    graph.set_opset_import(String::new(), 17);
     let sym = Dim::Symbolic;
     let batch = graph.create_symbol(None);
     let seq = graph.create_symbol(None);
@@ -5671,7 +5667,7 @@ fn mask_binding_that_is_graph_output_is_rejected() {
     // a capacity-form Attention. Freezing it to physical width would leak the
     // padded `max_len` into the output escape, so the root must be rejected too.
     let mut graph = Graph::new();
-    graph.opset_imports.insert(String::new(), 17);
+    graph.set_opset_import(String::new(), 17);
     let sh = || static_shape([1]);
     let mask = graph.create_named_value("attention_mask", DataType::Int64, sh());
     graph.add_input(mask);
@@ -6047,7 +6043,7 @@ impl ExecutionProvider for WeightDeliveryEp {
                 Ok(Vec::new())
             };
         }
-        if node.op_type == "QMoE" && node.domain == "com.microsoft" {
+        if node.op_type == "QMoE" && node.domain() == "com.microsoft" {
             Ok(onnx_runtime_ep_api::expert_banks::qmoe_metadata(
                 graph, node,
             ))
@@ -6069,7 +6065,7 @@ impl ExecutionProvider for WeightDeliveryEp {
             let declaration = self.cpu.weight_delivery(node, opset);
             // Observation remains per-slot for existing assertions; only one
             // actual selected-factory query is performed for this node.
-            for slot in 0..node.inputs.len() {
+            for slot in 0..node.inputs().len() {
                 self.native_delivery_queries.lock().unwrap().push((
                     node.name.clone(),
                     node.op_type.clone(),
@@ -6081,7 +6077,7 @@ impl ExecutionProvider for WeightDeliveryEp {
         }
         // A transport-only mock has one independent weight operand. It does
         // not advertise an incomplete expert bank as an atomic MoE operation.
-        if node.domain == "test.weight_delivery" && node.op_type == "CopyWeight" {
+        if node.domain() == "test.weight_delivery" && node.op_type == "CopyWeight" {
             return onnx_runtime_ep_api::NodeWeightDelivery::Independent(vec![(
                 0,
                 onnx_runtime_ep_api::LazyWeightDelivery::PageBeforeExecution {
@@ -6090,7 +6086,7 @@ impl ExecutionProvider for WeightDeliveryEp {
                 },
             )]);
         }
-        let Some(boundary) = LazyWeightBoundary::for_op(&node.domain, &node.op_type) else {
+        let Some(boundary) = LazyWeightBoundary::for_op(node.domain(), &node.op_type) else {
             return onnx_runtime_ep_api::NodeWeightDelivery::Resident;
         };
         if matches!(
@@ -6099,7 +6095,7 @@ impl ExecutionProvider for WeightDeliveryEp {
         ) {
             return onnx_runtime_ep_api::NodeWeightDelivery::Atomic(
                 onnx_runtime_ep_api::AtomicWeightBank::new(
-                    (2..node.inputs.len()).collect(),
+                    (2..node.inputs().len()).collect(),
                     onnx_runtime_ep_api::LazyWeightDelivery::PageBeforeExecution {
                         boundary,
                         prefetch: boundary == LazyWeightBoundary::BlockQuantizedMoe,
@@ -6108,11 +6104,11 @@ impl ExecutionProvider for WeightDeliveryEp {
             );
         }
         onnx_runtime_ep_api::NodeWeightDelivery::Independent(
-            (0..node.inputs.len())
+            (0..node.inputs().len())
                 .map(|slot| {
                     (
                         slot,
-                        if self.host_mapping_slots.contains(&(node.id, slot)) {
+                        if self.host_mapping_slots.contains(&(node.id(), slot)) {
                             onnx_runtime_ep_api::LazyWeightDelivery::BorrowHostMapping { boundary }
                         } else {
                             onnx_runtime_ep_api::LazyWeightDelivery::PageBeforeExecution {
@@ -6173,7 +6169,7 @@ impl ExecutionProvider for WeightDeliveryEp {
         }
         if self.optional_input_contract && op.op_type == "OptionalContract" {
             let expected: Vec<_> = op
-                .inputs
+                .inputs()
                 .iter()
                 .enumerate()
                 .map(|(index, input)| {
@@ -6187,7 +6183,7 @@ impl ExecutionProvider for WeightDeliveryEp {
                     }
                 })
                 .collect();
-            if input_dtypes == expected && _shapes.len() == op.inputs.len() {
+            if input_dtypes == expected && _shapes.len() == op.inputs().len() {
                 self.deliveries.lock().unwrap().push("optional.claim");
                 return KernelMatch::Supported {
                     workspace_planning: onnx_runtime_ep_api::WorkspacePlanning::Metadata,
@@ -6201,7 +6197,7 @@ impl ExecutionProvider for WeightDeliveryEp {
             ));
         }
         if self.support_index_share_workspace
-            && op.domain == onnx_runtime_ir::RUNTIME_DOMAIN
+            && op.domain() == onnx_runtime_ir::RUNTIME_DOMAIN
             && op.op_type == "IndexShare"
         {
             return KernelMatch::Supported {
@@ -6211,10 +6207,10 @@ impl ExecutionProvider for WeightDeliveryEp {
                 output_layouts: vec![TensorLayout::contiguous()],
             };
         }
-        if (op.domain == "test.weight_delivery" && op.op_type == "CopyWeight")
-            || LazyWeightBoundary::BlockQuantizedMoe.matches(&op.domain, &op.op_type)
-            || LazyWeightBoundary::MatMulNBits.matches(&op.domain, &op.op_type)
-            || LazyWeightBoundary::QMoe.matches(&op.domain, &op.op_type)
+        if (op.domain() == "test.weight_delivery" && op.op_type == "CopyWeight")
+            || LazyWeightBoundary::BlockQuantizedMoe.matches(op.domain(), &op.op_type)
+            || LazyWeightBoundary::MatMulNBits.matches(op.domain(), &op.op_type)
+            || LazyWeightBoundary::QMoe.matches(op.domain(), &op.op_type)
             || (op.is_default_domain() && op.op_type == "Identity")
         {
             KernelMatch::Supported {
@@ -6238,7 +6234,7 @@ impl ExecutionProvider for WeightDeliveryEp {
         }
         assert_eq!(graph.num_nodes(), 1);
         self.deliveries.lock().unwrap().push("graph.mapped.claim");
-        Ok(graph.nodes.iter().map(|(id, _)| id).collect())
+        Ok(graph.nodes().iter().map(|(id, _)| id).collect())
     }
 
     fn get_graph_kernel(
@@ -6251,7 +6247,7 @@ impl ExecutionProvider for WeightDeliveryEp {
             .graph_mapping
             .expect("only the mapped graph witness claims nodes");
         assert_eq!(request.node.op_type, "MatMul");
-        assert_eq!(request.inputs, request.node.inputs.as_slice());
+        assert_eq!(request.inputs, request.node.inputs());
         assert!(matches!(
             request.scope,
             onnx_runtime_ep_api::GraphKernelScope::Executor { .. }
@@ -6295,19 +6291,19 @@ impl ExecutionProvider for WeightDeliveryEp {
         if self.optional_input_contract && op.op_type == "OptionalContract" {
             assert_eq!(
                 _shapes.len(),
-                op.inputs.len(),
+                op.inputs().len(),
                 "compilation must preserve every optional slot"
             );
             assert_eq!(_shapes[0], [1]);
             assert!(_shapes[1..].iter().all(Vec::is_empty));
             self.deliveries.lock().unwrap().push("optional.compile");
             return Ok(Box::new(OptionalSlotContractKernel {
-                arity: op.inputs.len(),
+                arity: op.inputs().len(),
                 deliveries: Arc::clone(&self.deliveries),
             }));
         }
         if self.support_index_share_workspace
-            && op.domain == onnx_runtime_ir::RUNTIME_DOMAIN
+            && op.domain() == onnx_runtime_ir::RUNTIME_DOMAIN
             && op.op_type == "IndexShare"
         {
             return Ok(Box::new(WorkspaceOnlyKernel {
@@ -6517,7 +6513,7 @@ fn weight_delivery_fixture() -> (Graph, Arc<WeightStore>, std::path::PathBuf) {
     std::fs::write(&path, [1u8, 2, 3, 4]).unwrap();
 
     let mut graph = Graph::new();
-    graph.opset_imports.insert("test.weight_delivery".into(), 1);
+    graph.set_opset_import("test.weight_delivery", 1);
     let weight = graph.create_named_value("weight", DataType::Uint8, static_shape([4]));
     graph.set_initializer(
         weight,
@@ -6531,7 +6527,7 @@ fn weight_delivery_fixture() -> (Graph, Arc<WeightStore>, std::path::PathBuf) {
     );
     let output = graph.create_named_value("output", DataType::Uint8, static_shape([4]));
     let mut node = Node::new(NodeId(0), "CopyWeight", vec![Some(weight)], vec![output]);
-    node.domain = "test.weight_delivery".into();
+    node.set_domain("test.weight_delivery");
     graph.insert_node(node);
     graph.add_output(output);
 
@@ -6574,17 +6570,16 @@ fn prepare_reserves_static_nested_qmoe_workspace_and_child_reuses_it() {
             vec![Some(input)],
             vec![output],
         );
-        node.domain = onnx_runtime_ir::RUNTIME_DOMAIN.into();
+        node.set_domain(onnx_runtime_ir::RUNTIME_DOMAIN);
         graph.insert_node(node);
         graph.add_output(output);
         graph
     }
 
     let mut graph = Graph::new();
-    graph.opset_imports.insert(String::new(), 17);
+    graph.set_opset_import(String::new(), 17);
     graph
-        .opset_imports
-        .insert(onnx_runtime_ir::RUNTIME_DOMAIN.into(), 1);
+        .set_opset_import(onnx_runtime_ir::RUNTIME_DOMAIN, 1);
     let cond = graph.create_named_value("cond", DataType::Bool, static_shape([]));
     graph.add_input(cond);
     let output = graph.create_named_value("output", DataType::Float32, static_shape([4]));
@@ -6592,11 +6587,9 @@ fn prepare_reserves_static_nested_qmoe_workspace_and_child_reuses_it() {
     let if_id = NodeId(0);
     graph.insert_node(Node::new(if_id, "If", vec![Some(cond)], vec![output]));
     graph
-        .subgraphs
-        .insert((if_id, "then_branch".into()), branch("then"));
+        .set_subgraph(if_id, "then_branch", branch("then"));
     graph
-        .subgraphs
-        .insert((if_id, "else_branch".into()), branch("else"));
+        .set_subgraph(if_id, "else_branch", branch("else"));
 
     let deliveries = Arc::new(std::sync::Mutex::new(Vec::new()));
     let mut ep = WeightDeliveryEp::new(false, deliveries);
@@ -6637,8 +6630,7 @@ fn prepare_reserves_static_nested_qmoe_workspace_and_child_reuses_it() {
 fn prepare_reserves_static_index_share_workspace() {
     let mut graph = Graph::new();
     graph
-        .opset_imports
-        .insert(onnx_runtime_ir::RUNTIME_DOMAIN.into(), 1);
+        .set_opset_import(onnx_runtime_ir::RUNTIME_DOMAIN, 1);
     let q = graph.create_named_value("q", DataType::Float32, static_shape([1, 2, 3, 4]));
     let k = graph.create_named_value("k", DataType::Float32, static_shape([1, 1, 3, 4]));
     let v = graph.create_named_value("v", DataType::Float32, static_shape([1, 1, 3, 4]));
@@ -6655,7 +6647,7 @@ fn prepare_reserves_static_index_share_workspace() {
         vec![Some(q), Some(k), Some(v), None, None, Some(selected)],
         vec![out],
     );
-    node.domain = onnx_runtime_ir::RUNTIME_DOMAIN.into();
+    node.set_domain(onnx_runtime_ir::RUNTIME_DOMAIN);
     graph.insert_node(node);
 
     let deliveries = Arc::new(std::sync::Mutex::new(Vec::new()));
@@ -6715,8 +6707,7 @@ fn prepare_reserves_static_index_share_workspace() {
 fn inference_session_fallback_workspace_grows_retries_and_reuses() {
     let mut graph = Graph::new();
     graph
-        .opset_imports
-        .insert(onnx_runtime_ir::RUNTIME_DOMAIN.into(), 1);
+        .set_opset_import(onnx_runtime_ir::RUNTIME_DOMAIN, 1);
     let rows = SymbolId(0);
     let shape = vec![Dim::Symbolic(rows)];
     let input = graph.create_named_value("input", DataType::Float32, shape.clone());
@@ -6729,7 +6720,7 @@ fn inference_session_fallback_workspace_grows_retries_and_reuses() {
         vec![Some(input)],
         vec![output],
     );
-    node.domain = onnx_runtime_ir::RUNTIME_DOMAIN.into();
+    node.set_domain(onnx_runtime_ir::RUNTIME_DOMAIN);
     graph.insert_node(node);
 
     let inputs = crate::io_meta(&graph, graph.inputs());
@@ -6850,8 +6841,7 @@ fn inference_session_fallback_workspace_grows_retries_and_reuses() {
 fn prepared_session_reprepares_workspace_when_execution_rebuckets() {
     let mut graph = Graph::new();
     graph
-        .opset_imports
-        .insert(onnx_runtime_ir::RUNTIME_DOMAIN.into(), 1);
+        .set_opset_import(onnx_runtime_ir::RUNTIME_DOMAIN, 1);
     let rows = SymbolId(0);
     let shape = vec![Dim::Symbolic(rows)];
     let input = graph.create_named_value("input", DataType::Float32, shape.clone());
@@ -6864,7 +6854,7 @@ fn prepared_session_reprepares_workspace_when_execution_rebuckets() {
         vec![Some(input)],
         vec![output],
     );
-    node.domain = onnx_runtime_ir::RUNTIME_DOMAIN.into();
+    node.set_domain(onnx_runtime_ir::RUNTIME_DOMAIN);
     graph.insert_node(node);
 
     let inputs = crate::io_meta(&graph, graph.inputs());

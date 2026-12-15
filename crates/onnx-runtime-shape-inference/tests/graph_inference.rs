@@ -30,13 +30,11 @@ fn if_graph(then_branch: Graph, else_branch: Graph) -> (Graph, ValueId) {
     graph.mark_value_shape_unknown(output);
     let if_node = graph.insert_node(node(0, "If", vec![Some(condition)], vec![output]));
     graph
-        .subgraphs
-        .insert((if_node, "then_branch".into()), then_branch);
+        .set_subgraph(if_node, "then_branch", then_branch);
     graph
-        .subgraphs
-        .insert((if_node, "else_branch".into()), else_branch);
+        .set_subgraph(if_node, "else_branch", else_branch);
     graph.add_output(output);
-    graph.opset_imports.insert(String::new(), 21);
+    graph.set_opset_import(String::new(), 21);
     (graph, output)
 }
 
@@ -63,12 +61,10 @@ fn if_graph_with_output_count(
         .collect();
     let if_node = graph.insert_node(node(0, "If", vec![Some(condition)], outputs.clone()));
     graph
-        .subgraphs
-        .insert((if_node, "then_branch".into()), then_branch);
+        .set_subgraph(if_node, "then_branch", then_branch);
     graph
-        .subgraphs
-        .insert((if_node, "else_branch".into()), else_branch);
-    graph.opset_imports.insert(String::new(), 21);
+        .set_subgraph(if_node, "else_branch", else_branch);
+    graph.set_opset_import(String::new(), 21);
     (graph, outputs)
 }
 
@@ -95,14 +91,8 @@ fn nested_captured_if_branch(value_name: &str, condition_name: &str) -> Graph {
     branch.mark_value_type_unknown(output);
     branch.mark_value_shape_unknown(output);
     let if_node = branch.insert_node(node(0, "If", vec![Some(condition)], vec![output]));
-    branch.subgraphs.insert(
-        (if_node, "then_branch".into()),
-        captured_identity_branch(value_name),
-    );
-    branch.subgraphs.insert(
-        (if_node, "else_branch".into()),
-        captured_identity_branch(value_name),
-    );
+    branch.set_subgraph(if_node, "then_branch", captured_identity_branch(value_name));
+    branch.set_subgraph(if_node, "else_branch", captured_identity_branch(value_name));
     branch.add_output(output);
     branch
 }
@@ -169,7 +159,7 @@ fn if_branch_inference_binds_lexically_captured_outer_value() {
     graph.add_input(captured);
 
     let registry = InferenceRegistry::default_registry();
-    let opsets = graph.opset_imports.clone();
+    let opsets = graph.opset_imports().clone();
     registry
         .infer_graph(&mut graph, &opsets, MergePolicy::Permissive)
         .expect("infer If with lexical capture");
@@ -202,19 +192,13 @@ fn nested_if_captures_prior_outer_node_output() {
     graph.mark_value_type_unknown(output);
     graph.mark_value_shape_unknown(output);
     let if_node = graph.insert_node(node(1, "If", vec![Some(condition)], vec![output]));
-    graph.subgraphs.insert(
-        (if_node, "then_branch".into()),
-        nested_captured_if_branch("captured", "condition"),
-    );
-    graph.subgraphs.insert(
-        (if_node, "else_branch".into()),
-        nested_captured_if_branch("captured", "condition"),
-    );
+    graph.set_subgraph(if_node, "then_branch", nested_captured_if_branch("captured", "condition"));
+    graph.set_subgraph(if_node, "else_branch", nested_captured_if_branch("captured", "condition"));
     graph.add_output(output);
-    graph.opset_imports.insert(String::new(), 21);
+    graph.set_opset_import(String::new(), 21);
 
     let registry = InferenceRegistry::default_registry();
-    let opsets = graph.opset_imports.clone();
+    let opsets = graph.opset_imports().clone();
     registry
         .infer_graph(&mut graph, &opsets, MergePolicy::Permissive)
         .expect("infer doubly nested If with lexical capture");
@@ -224,14 +208,14 @@ fn nested_if_captures_prior_outer_node_output() {
     assert_eq!(graph.value(output).shape(), expected_shape);
 
     for outer_attr in ["then_branch", "else_branch"] {
-        let outer_branch = &graph.subgraphs[&(if_node, outer_attr.into())];
+        let outer_branch = &graph.subgraphs()[&(if_node, outer_attr.into())];
         let nested_if = NodeId(0);
         let nested_output = outer_branch.outputs()[0];
         assert_eq!(outer_branch.value(nested_output).dtype(), DataType::Float16);
         assert_eq!(outer_branch.value(nested_output).shape(), expected_shape);
 
         for inner_attr in ["then_branch", "else_branch"] {
-            let inner_branch = &outer_branch.subgraphs[&(nested_if, inner_attr.into())];
+            let inner_branch = &outer_branch.subgraphs()[&(nested_if, inner_attr.into())];
             let inner_output = inner_branch.outputs()[0];
             assert_eq!(inner_branch.value(inner_output).dtype(), DataType::Float16);
             assert_eq!(inner_branch.value(inner_output).shape(), expected_shape);
@@ -244,7 +228,7 @@ fn if_branch_local_symbols_merge_to_fresh_parent_symbol() {
     let (mut graph, output) = if_graph(nonzero_branch(), nonzero_branch());
 
     let registry = InferenceRegistry::default_registry();
-    let opsets = graph.opset_imports.clone();
+    let opsets = graph.opset_imports().clone();
     let report = registry
         .infer_graph(&mut graph, &opsets, MergePolicy::Permissive)
         .expect("infer If with independent branch symbols");
@@ -253,8 +237,8 @@ fn if_branch_local_symbols_merge_to_fresh_parent_symbol() {
         panic!("expected [1, fresh_symbol] output shape");
     };
     let if_node = graph.node(NodeId(0));
-    let then_branch = &graph.subgraphs[&(if_node.id, "then_branch".into())];
-    let else_branch = &graph.subgraphs[&(if_node.id, "else_branch".into())];
+    let then_branch = &graph.subgraphs()[&(if_node.id(), "then_branch".into())];
+    let else_branch = &graph.subgraphs()[&(if_node.id(), "else_branch".into())];
     let Dim::Symbolic(then_symbol) = then_branch.value(then_branch.outputs()[0]).shape()[1] else {
         panic!("expected then-branch local symbol");
     };
@@ -290,7 +274,7 @@ fn if_captured_symbol_maps_back_to_parent_namespace() {
     graph.add_input(captured);
 
     let registry = InferenceRegistry::default_registry();
-    let opsets = graph.opset_imports.clone();
+    let opsets = graph.opset_imports().clone();
     registry
         .infer_graph(&mut graph, &opsets, MergePolicy::Permissive)
         .expect("infer If with captured parent symbol");
@@ -309,7 +293,7 @@ fn if_equal_concrete_branch_dims_stay_concrete() {
     );
 
     let registry = InferenceRegistry::default_registry();
-    let opsets = graph.opset_imports.clone();
+    let opsets = graph.opset_imports().clone();
     registry
         .infer_graph(&mut graph, &opsets, MergePolicy::Permissive)
         .expect("infer If with equal concrete dimensions");
@@ -329,7 +313,7 @@ fn if_fewer_declared_outputs_infers_paired_outputs_and_ignores_branch_extras() {
     );
 
     let registry = InferenceRegistry::default_registry();
-    let opsets = graph.opset_imports.clone();
+    let opsets = graph.opset_imports().clone();
     registry
         .infer_graph(&mut graph, &opsets, MergePolicy::Permissive)
         .expect("extra branch outputs must be ignored");
@@ -346,7 +330,7 @@ fn if_more_declared_outputs_leaves_unpaired_outputs_unresolved() {
     );
 
     let registry = InferenceRegistry::default_registry();
-    let opsets = graph.opset_imports.clone();
+    let opsets = graph.opset_imports().clone();
     let report = registry
         .infer_graph(&mut graph, &opsets, MergePolicy::Permissive)
         .expect("missing branch outputs must leave node outputs unresolved");
@@ -366,7 +350,7 @@ fn assert_if_rank_mismatch_is_dynamic(then_rank: usize, else_rank: usize) {
     );
 
     let registry = InferenceRegistry::default_registry();
-    let opsets = graph.opset_imports.clone();
+    let opsets = graph.opset_imports().clone();
     let report = registry
         .infer_graph(&mut graph, &opsets, MergePolicy::Permissive)
         .expect("branch rank mismatch must produce a dynamic-rank output");
@@ -395,7 +379,7 @@ fn if_branch_element_type_mismatch_is_an_error() {
     );
 
     let registry = InferenceRegistry::default_registry();
-    let opsets = graph.opset_imports.clone();
+    let opsets = graph.opset_imports().clone();
     let error = registry
         .infer_graph(&mut graph, &opsets, MergePolicy::Permissive)
         .expect_err("branch element type mismatch must fail");
@@ -414,7 +398,7 @@ fn dtype_boundary_graph(op: &str, opset: u64, dtype: DataType) -> (Graph, ValueI
                 identity_branch_with_element_type(dtype, vec![Dim::Static(2)]),
                 identity_branch_with_element_type(dtype, vec![Dim::Static(2)]),
             );
-            graph.opset_imports.insert(String::new(), opset);
+            graph.set_opset_import(String::new(), opset);
             (graph, output)
         }
         "Loop" => {
@@ -460,9 +444,9 @@ fn dtype_boundary_graph(op: &str, opset: u64, dtype: DataType) -> (Graph, ValueI
                 vec![Some(trip_count), Some(condition), Some(carried)],
                 vec![output],
             ));
-            graph.subgraphs.insert((loop_id, "body".into()), body);
+            graph.set_subgraph(loop_id, "body", body);
             graph.add_output(output);
-            graph.opset_imports.insert(String::new(), opset);
+            graph.set_opset_import(String::new(), opset);
             (graph, output)
         }
         "Scan" => {
@@ -510,10 +494,10 @@ fn dtype_boundary_graph(op: &str, opset: u64, dtype: DataType) -> (Graph, ValueI
             scan.attributes
                 .insert("num_scan_inputs".into(), Attribute::Int(1));
             let scan_id = graph.insert_node(scan);
-            graph.subgraphs.insert((scan_id, "body".into()), body);
+            graph.set_subgraph(scan_id, "body", body);
             graph.add_output(state_output);
             graph.add_output(scan_output);
-            graph.opset_imports.insert(String::new(), opset);
+            graph.set_opset_import(String::new(), opset);
             (graph, state_output)
         }
         _ => unreachable!("unsupported control-flow op"),
@@ -541,7 +525,7 @@ fn control_flow_tensor_dtypes_are_not_schema_opset_gated() {
     for op in ["If", "Loop", "Scan"] {
         for dtype in dtypes {
             let (mut graph, output) = dtype_boundary_graph(op, 18, dtype);
-            let imports = graph.opset_imports.clone();
+            let imports = graph.opset_imports().clone();
             registry
                 .infer_graph(&mut graph, &imports, MergePolicy::Permissive)
                 .unwrap_or_else(|error| {
@@ -569,8 +553,8 @@ fn unresolved_if_branch_outputs_remain_deferred() {
     }
 
     let (mut graph, output) = if_graph(unresolved_branch(), unresolved_branch());
-    graph.opset_imports.insert(String::new(), 18);
-    let imports = graph.opset_imports.clone();
+    graph.set_opset_import(String::new(), 18);
+    let imports = graph.opset_imports().clone();
     let report = InferenceRegistry::default_registry()
         .infer_graph(&mut graph, &imports, MergePolicy::Permissive)
         .expect("unknown branch output types must remain deferred");
@@ -599,15 +583,13 @@ fn unresolved_if_output_preserves_a_known_declared_dtype() {
     graph.mark_value_shape_unknown(output);
     let if_id = graph.insert_node(node(0, "If", vec![Some(condition)], vec![output]));
     graph
-        .subgraphs
-        .insert((if_id, "then_branch".into()), unresolved_branch());
+        .set_subgraph(if_id, "then_branch", unresolved_branch());
     graph
-        .subgraphs
-        .insert((if_id, "else_branch".into()), unresolved_branch());
+        .set_subgraph(if_id, "else_branch", unresolved_branch());
     graph.add_output(output);
-    graph.opset_imports.insert(String::new(), 18);
+    graph.set_opset_import(String::new(), 18);
 
-    let imports = graph.opset_imports.clone();
+    let imports = graph.opset_imports().clone();
     let report = InferenceRegistry::default_registry()
         .infer_graph(&mut graph, &imports, MergePolicy::Permissive)
         .expect("an implemented declared dtype remains valid while branches are unresolved");
@@ -673,10 +655,10 @@ fn symbolic_batch_survives_matmul_add_reshape() {
     g.insert_node(node(2, "Add", vec![Some(m), Some(bias)], vec![a]));
     g.insert_node(node(3, "Reshape", vec![Some(a), Some(target)], vec![r]));
     g.add_output(r);
-    g.opset_imports.insert(String::new(), 13);
+    g.set_opset_import(String::new(), 13);
 
     let reg = InferenceRegistry::default_registry();
-    let opsets = g.opset_imports.clone();
+    let opsets = g.opset_imports().clone();
     let report = reg
         .infer_graph(&mut g, &opsets, MergePolicy::Permissive)
         .unwrap();
@@ -760,10 +742,10 @@ fn shape_data_chain_drives_reshape() {
     g.insert_node(cnode);
     g.insert_node(node(4, "Reshape", vec![Some(x), Some(target)], vec![out]));
     g.add_output(out);
-    g.opset_imports.insert(String::new(), 13);
+    g.set_opset_import(String::new(), 13);
 
     let reg = InferenceRegistry::default_registry();
-    let opsets = g.opset_imports.clone();
+    let opsets = g.opset_imports().clone();
     let report = reg
         .infer_graph(&mut g, &opsets, MergePolicy::Permissive)
         .unwrap();
@@ -783,7 +765,7 @@ fn shape_data_chain_drives_reshape() {
 #[test]
 fn dynamic_slice_extent_flows_through_unsqueeze_and_broadcast() {
     let mut graph = Graph::new();
-    graph.opset_imports.insert(String::new(), 17);
+    graph.set_opset_import(String::new(), 17);
 
     let data = graph.create_named_value(
         "data",
@@ -852,7 +834,7 @@ fn dynamic_slice_extent_flows_through_unsqueeze_and_broadcast() {
     graph.add_output(compared);
 
     let registry = InferenceRegistry::default_registry();
-    let opsets = graph.opset_imports.clone();
+    let opsets = graph.opset_imports().clone();
     registry
         .infer_graph(&mut graph, &opsets, MergePolicy::Permissive)
         .unwrap();
@@ -884,7 +866,7 @@ fn dynamic_slice_extent_flows_through_unsqueeze_and_broadcast() {
 #[test]
 fn unsqueeze_with_runtime_axes_preserves_known_output_rank() {
     let mut graph = Graph::new();
-    graph.opset_imports.insert(String::new(), 17);
+    graph.set_opset_import(String::new(), 17);
     let data = graph.create_named_value(
         "data",
         DataType::Float32,
@@ -903,7 +885,7 @@ fn unsqueeze_with_runtime_axes_preserves_known_output_rank() {
     graph.add_output(output);
 
     let registry = InferenceRegistry::default_registry();
-    let opsets = graph.opset_imports.clone();
+    let opsets = graph.opset_imports().clone();
     registry
         .infer_graph(&mut graph, &opsets, MergePolicy::Permissive)
         .unwrap();
@@ -920,7 +902,7 @@ fn unsqueeze_with_runtime_axes_preserves_known_output_rank() {
 #[test]
 fn declared_intermediate_shape_drives_downstream_gather() {
     let mut graph = Graph::new();
-    graph.opset_imports.insert(String::new(), 13);
+    graph.set_opset_import(String::new(), 13);
 
     let opaque_input = graph.create_named_value("opaque_input", DataType::Int64, Shape::new());
     graph.add_input(opaque_input);
@@ -953,7 +935,7 @@ fn declared_intermediate_shape_drives_downstream_gather() {
     graph.add_output(output);
 
     let registry = InferenceRegistry::default_registry();
-    let opsets = graph.opset_imports.clone();
+    let opsets = graph.opset_imports().clone();
     registry
         .infer_graph(&mut graph, &opsets, MergePolicy::Permissive)
         .expect("infer Gather from declared intermediate value_info");
@@ -991,15 +973,15 @@ fn skip_simplified_layer_norm_resolves_outputs_without_value_info() {
         vec![Some(input), Some(skip), Some(gamma)],
         vec![output, mean, inv_std_var, input_skip_bias_sum],
     );
-    norm.domain = "com.microsoft".into();
+    norm.set_domain("com.microsoft");
     graph.insert_node(norm);
     graph.add_output(output);
     graph.add_output(input_skip_bias_sum);
-    graph.opset_imports.insert(String::new(), 21);
-    graph.opset_imports.insert("com.microsoft".into(), 1);
+    graph.set_opset_import(String::new(), 21);
+    graph.set_opset_import("com.microsoft", 1);
 
     let registry = InferenceRegistry::default_registry();
-    let opsets = graph.opset_imports.clone();
+    let opsets = graph.opset_imports().clone();
     let report = registry
         .infer_graph(&mut graph, &opsets, MergePolicy::Permissive)
         .expect("infer SkipSimplifiedLayerNormalization graph");
@@ -1088,11 +1070,10 @@ fn build_loop(trip_count: Option<i64>, carried_shape: Shape) -> (Graph, ValueId,
         vec![carried_out, scan],
     ));
     graph
-        .subgraphs
-        .insert((loop_node, "body".into()), loop_passthrough_body());
+        .set_subgraph(loop_node, "body", loop_passthrough_body());
     graph.add_output(carried_out);
     graph.add_output(scan);
-    graph.opset_imports.insert(String::new(), 21);
+    graph.set_opset_import(String::new(), 21);
     (graph, carried_out, scan)
 }
 
@@ -1101,7 +1082,7 @@ fn loop_static_trip_count_stacks_scan_output_and_propagates_carried_shape() {
     let (mut graph, carried_out, scan) = build_loop(Some(5), vec![Dim::Static(2), Dim::Static(3)]);
 
     let registry = InferenceRegistry::default_registry();
-    let opsets = graph.opset_imports.clone();
+    let opsets = graph.opset_imports().clone();
     registry
         .infer_graph(&mut graph, &opsets, MergePolicy::Permissive)
         .expect("infer Loop with static trip count");
@@ -1128,7 +1109,7 @@ fn loop_dynamic_trip_count_uses_symbolic_leading_scan_dim() {
     let (mut graph, carried_out, scan) = build_loop(None, vec![Dim::Static(2), Dim::Static(3)]);
 
     let registry = InferenceRegistry::default_registry();
-    let opsets = graph.opset_imports.clone();
+    let opsets = graph.opset_imports().clone();
     registry
         .infer_graph(&mut graph, &opsets, MergePolicy::Permissive)
         .expect("infer Loop with dynamic trip count");
@@ -1175,14 +1156,13 @@ fn loop_preserves_symbolic_carried_dimension_through_the_body() {
         vec![carried_out, scan],
     ));
     graph
-        .subgraphs
-        .insert((loop_node, "body".into()), loop_passthrough_body());
+        .set_subgraph(loop_node, "body", loop_passthrough_body());
     graph.add_output(carried_out);
     graph.add_output(scan);
-    graph.opset_imports.insert(String::new(), 21);
+    graph.set_opset_import(String::new(), 21);
 
     let registry = InferenceRegistry::default_registry();
-    let opsets = graph.opset_imports.clone();
+    let opsets = graph.opset_imports().clone();
     registry
         .infer_graph(&mut graph, &opsets, MergePolicy::Permissive)
         .expect("infer Loop with symbolic carried dim");
@@ -1263,11 +1243,10 @@ fn build_scan(
     }
     let scan_id = graph.insert_node(scan_node);
     graph
-        .subgraphs
-        .insert((scan_id, "body".into()), scan_passthrough_body());
+        .set_subgraph(scan_id, "body", scan_passthrough_body());
     graph.add_output(state_out);
     graph.add_output(scan_out);
-    graph.opset_imports.insert(String::new(), opset);
+    graph.set_opset_import(String::new(), opset);
     (graph, state_out, scan_out)
 }
 
@@ -1282,7 +1261,7 @@ fn scan_strips_input_axis_and_reinserts_output_axis() {
     );
 
     let registry = InferenceRegistry::default_registry();
-    let opsets = graph.opset_imports.clone();
+    let opsets = graph.opset_imports().clone();
     registry
         .infer_graph(&mut graph, &opsets, MergePolicy::Permissive)
         .expect("infer Scan");
@@ -1307,7 +1286,7 @@ fn scan_honours_non_default_input_and_output_axes() {
     );
 
     let registry = InferenceRegistry::default_registry();
-    let opsets = graph.opset_imports.clone();
+    let opsets = graph.opset_imports().clone();
     registry
         .infer_graph(&mut graph, &opsets, MergePolicy::Permissive)
         .expect("infer Scan with custom axes");
@@ -1331,7 +1310,7 @@ fn scan_opset_eight_is_not_modelled_and_leaves_outputs_unresolved() {
     );
 
     let registry = InferenceRegistry::default_registry();
-    let opsets = graph.opset_imports.clone();
+    let opsets = graph.opset_imports().clone();
     let report = registry
         .infer_graph(&mut graph, &opsets, MergePolicy::Permissive)
         .expect("infer legacy Scan");
@@ -1417,15 +1396,14 @@ fn scan_two_scan_inputs_strip_and_reinsert_per_input_axes() {
         .insert("scan_output_axes".into(), Attribute::Ints(vec![0, 1]));
     let scan_id = graph.insert_node(scan_node);
     graph
-        .subgraphs
-        .insert((scan_id, "body".into()), scan_two_input_body());
+        .set_subgraph(scan_id, "body", scan_two_input_body());
     for out in &outs {
         graph.add_output(*out);
     }
-    graph.opset_imports.insert(String::new(), 16);
+    graph.set_opset_import(String::new(), 16);
 
     let registry = InferenceRegistry::default_registry();
-    let opsets = graph.opset_imports.clone();
+    let opsets = graph.opset_imports().clone();
     registry
         .infer_graph(&mut graph, &opsets, MergePolicy::Permissive)
         .expect("infer Scan with two scan inputs");
@@ -1510,15 +1488,14 @@ fn loop_multiple_carried_and_scan_outputs_share_one_trip_count() {
         outs.clone(),
     ));
     graph
-        .subgraphs
-        .insert((loop_node, "body".into()), loop_two_carried_body());
+        .set_subgraph(loop_node, "body", loop_two_carried_body());
     for out in &outs {
         graph.add_output(*out);
     }
-    graph.opset_imports.insert(String::new(), 21);
+    graph.set_opset_import(String::new(), 21);
 
     let registry = InferenceRegistry::default_registry();
-    let opsets = graph.opset_imports.clone();
+    let opsets = graph.opset_imports().clone();
     registry
         .infer_graph(&mut graph, &opsets, MergePolicy::Permissive)
         .expect("infer Loop with two carried deps");
@@ -1560,14 +1537,8 @@ fn loop_body_with_nested_if_resolves_through_both_subgraph_levels() {
     body.mark_value_type_unknown(w);
     body.mark_value_shape_unknown(w);
     let if_node = body.insert_node(node(0, "If", vec![Some(cond_in)], vec![w]));
-    body.subgraphs.insert(
-        (if_node, "then_branch".into()),
-        captured_identity_branch("v"),
-    );
-    body.subgraphs.insert(
-        (if_node, "else_branch".into()),
-        captured_identity_branch("v"),
-    );
+    body.set_subgraph(if_node, "then_branch", captured_identity_branch("v"));
+    body.set_subgraph(if_node, "else_branch", captured_identity_branch("v"));
 
     let cond_out = body.create_named_value("cond_out", DataType::Bool, Shape::new());
     body.insert_node(node(1, "Identity", vec![Some(cond_in)], vec![cond_out]));
@@ -1601,13 +1572,13 @@ fn loop_body_with_nested_if_resolves_through_both_subgraph_levels() {
         vec![Some(m), Some(cond), Some(v)],
         vec![carried_out, scan],
     ));
-    graph.subgraphs.insert((loop_node, "body".into()), body);
+    graph.set_subgraph(loop_node, "body", body);
     graph.add_output(carried_out);
     graph.add_output(scan);
-    graph.opset_imports.insert(String::new(), 21);
+    graph.set_opset_import(String::new(), 21);
 
     let registry = InferenceRegistry::default_registry();
-    let opsets = graph.opset_imports.clone();
+    let opsets = graph.opset_imports().clone();
     registry
         .infer_graph(&mut graph, &opsets, MergePolicy::Permissive)
         .expect("infer nested Loop/If");
@@ -1658,7 +1629,7 @@ fn tensor_only_path_is_byte_identical_after_container_type_model() {
     graph.insert_node(node(1, "Add", vec![Some(mm), Some(b)], vec![add]));
     graph.insert_node(node(2, "Relu", vec![Some(add)], vec![y]));
     graph.add_output(y);
-    graph.opset_imports.insert(String::new(), 21);
+    graph.set_opset_import(String::new(), 21);
 
     let mut opsets = std::collections::HashMap::new();
     opsets.insert(String::new(), 21);
@@ -1707,7 +1678,7 @@ fn sequence_construct_branch(element_type: DataType, shape: Shape) -> Graph {
 fn run_if(then_branch: Graph, else_branch: Graph) -> (Graph, ValueId, InferenceReport) {
     let (mut graph, output) = if_graph(then_branch, else_branch);
     let registry = InferenceRegistry::default_registry();
-    let opsets = graph.opset_imports.clone();
+    let opsets = graph.opset_imports().clone();
     let report = registry
         .infer_graph(&mut graph, &opsets, MergePolicy::Permissive)
         .expect("infer If with container branches");
@@ -1741,8 +1712,8 @@ fn if_sequence_tensor_dtype_is_not_opset_gated() {
             sequence_construct_branch(DataType::Int4, vec![Dim::Static(8)]),
             sequence_construct_branch(DataType::Int4, vec![Dim::Static(8)]),
         );
-        graph.opset_imports.insert(String::new(), opset);
-        let imports = graph.opset_imports.clone();
+        graph.set_opset_import(String::new(), opset);
+        let imports = graph.opset_imports().clone();
         let result = InferenceRegistry::default_registry().infer_graph(
             &mut graph,
             &imports,
@@ -1786,7 +1757,7 @@ fn if_sequence_branch_dtype_disagreement_errors() {
         sequence_construct_branch(DataType::Int64, vec![Dim::Static(2)]),
     );
     let registry = InferenceRegistry::default_registry();
-    let opsets = graph.opset_imports.clone();
+    let opsets = graph.opset_imports().clone();
     let error = registry
         .infer_graph(&mut graph, &opsets, MergePolicy::Permissive)
         .expect_err("mismatched sequence element dtypes must error");
@@ -1804,7 +1775,7 @@ fn if_container_versus_tensor_branch_disagreement_errors() {
         identity_branch(vec![Dim::Static(2)]),
     );
     let registry = InferenceRegistry::default_registry();
-    let opsets = graph.opset_imports.clone();
+    let opsets = graph.opset_imports().clone();
     let error = registry
         .infer_graph(&mut graph, &opsets, MergePolicy::Permissive)
         .expect_err("a container branch and a tensor branch cannot unify");
@@ -1827,7 +1798,7 @@ fn if_known_sequence_and_unknown_branch_output_remain_deferred() {
         sequence_construct_branch(DataType::Float32, vec![Dim::Static(2)]),
         unknown,
     );
-    let imports = graph.opset_imports.clone();
+    let imports = graph.opset_imports().clone();
     let report = InferenceRegistry::default_registry()
         .infer_graph(&mut graph, &imports, MergePolicy::Permissive)
         .expect("an unknown branch must not be treated as a tensor branch");
@@ -1930,12 +1901,12 @@ fn run_sequence_loop(
         vec![Some(m), Some(cond), Some(seq0)],
         vec![carried_out],
     ));
-    graph.subgraphs.insert((loop_node, "body".into()), body);
+    graph.set_subgraph(loop_node, "body", body);
     graph.add_output(carried_out);
-    graph.opset_imports.insert(String::new(), 21);
+    graph.set_opset_import(String::new(), 21);
 
     let registry = InferenceRegistry::default_registry();
-    let opsets = graph.opset_imports.clone();
+    let opsets = graph.opset_imports().clone();
     let report = registry
         .infer_graph(&mut graph, &opsets, MergePolicy::Permissive)
         .expect("infer Loop carrying a sequence");
@@ -1993,15 +1964,12 @@ fn loop_passthrough_preserves_seeded_sequence_dtype() {
         vec![Some(m), Some(cond), Some(seq0)],
         vec![carried_out],
     ));
-    graph.subgraphs.insert(
-        (loop_node, "body".into()),
-        sequence_passthrough_loop_body(DataType::Float16),
-    );
+    graph.set_subgraph(loop_node, "body", sequence_passthrough_loop_body(DataType::Float16));
     graph.add_output(carried_out);
-    graph.opset_imports.insert(String::new(), 21);
+    graph.set_opset_import(String::new(), 21);
 
     let registry = InferenceRegistry::default_registry();
-    let opsets = graph.opset_imports.clone();
+    let opsets = graph.opset_imports().clone();
     let report = registry
         .infer_graph(&mut graph, &opsets, MergePolicy::Permissive)
         .expect("infer Loop passing a seeded sequence through");
@@ -2069,12 +2037,12 @@ fn run_unary_sequence_map(body: Graph, elem_shape: Vec<Dim>) -> (ValueId, Infere
     graph.mark_value_type_unknown(map_out);
     graph.mark_value_shape_unknown(map_out);
     let map_node = graph.insert_node(node(1, "SequenceMap", vec![Some(seq0)], vec![map_out]));
-    graph.subgraphs.insert((map_node, "body".into()), body);
+    graph.set_subgraph(map_node, "body", body);
     graph.add_output(map_out);
-    graph.opset_imports.insert(String::new(), 21);
+    graph.set_opset_import(String::new(), 21);
 
     let registry = InferenceRegistry::default_registry();
-    let opsets = graph.opset_imports.clone();
+    let opsets = graph.opset_imports().clone();
     let report = registry
         .infer_graph(&mut graph, &opsets, MergePolicy::Permissive)
         .expect("infer SequenceMap");
@@ -2127,11 +2095,11 @@ fn sequence_map_is_not_subject_to_if_loop_scan_dtype_boundaries() {
     graph.mark_value_type_unknown(map_output);
     graph.mark_value_shape_unknown(map_output);
     let map_id = graph.insert_node(node(1, "SequenceMap", vec![Some(seq)], vec![map_output]));
-    graph.subgraphs.insert((map_id, "body".into()), body);
+    graph.set_subgraph(map_id, "body", body);
     graph.add_output(map_output);
-    graph.opset_imports.insert(String::new(), 17);
+    graph.set_opset_import(String::new(), 17);
 
-    let imports = graph.opset_imports.clone();
+    let imports = graph.opset_imports().clone();
     let report = InferenceRegistry::default_registry()
         .infer_graph(&mut graph, &imports, MergePolicy::Permissive)
         .expect("SequenceMap-17 has its own schema and must not use If/Loop/Scan dtype gates");
@@ -2208,12 +2176,12 @@ fn sequence_map_zips_two_input_sequences() {
         vec![Some(seq_a), Some(seq_b)],
         vec![map_out],
     ));
-    graph.subgraphs.insert((map_node, "body".into()), body);
+    graph.set_subgraph(map_node, "body", body);
     graph.add_output(map_out);
-    graph.opset_imports.insert(String::new(), 21);
+    graph.set_opset_import(String::new(), 21);
 
     let registry = InferenceRegistry::default_registry();
-    let opsets = graph.opset_imports.clone();
+    let opsets = graph.opset_imports().clone();
     let report = registry
         .infer_graph(&mut graph, &opsets, MergePolicy::Permissive)
         .expect("infer SequenceMap zip");
@@ -2270,12 +2238,12 @@ fn sequence_map_additional_tensor_input_is_broadcast() {
         vec![Some(seq_a), Some(bias)],
         vec![map_out],
     ));
-    graph.subgraphs.insert((map_node, "body".into()), body);
+    graph.set_subgraph(map_node, "body", body);
     graph.add_output(map_out);
-    graph.opset_imports.insert(String::new(), 21);
+    graph.set_opset_import(String::new(), 21);
 
     let registry = InferenceRegistry::default_registry();
-    let opsets = graph.opset_imports.clone();
+    let opsets = graph.opset_imports().clone();
     let report = registry
         .infer_graph(&mut graph, &opsets, MergePolicy::Permissive)
         .expect("infer SequenceMap with additional tensor input");
@@ -2324,19 +2292,13 @@ fn if_branches_capture_outer_scope_sequence() {
     graph.mark_value_type_unknown(output);
     graph.mark_value_shape_unknown(output);
     let if_node = graph.insert_node(node(1, "If", vec![Some(condition)], vec![output]));
-    graph.subgraphs.insert(
-        (if_node, "then_branch".into()),
-        captured_sequence_branch("seq0"),
-    );
-    graph.subgraphs.insert(
-        (if_node, "else_branch".into()),
-        captured_sequence_branch("seq0"),
-    );
+    graph.set_subgraph(if_node, "then_branch", captured_sequence_branch("seq0"));
+    graph.set_subgraph(if_node, "else_branch", captured_sequence_branch("seq0"));
     graph.add_output(output);
-    graph.opset_imports.insert(String::new(), 21);
+    graph.set_opset_import(String::new(), 21);
 
     let registry = InferenceRegistry::default_registry();
-    let opsets = graph.opset_imports.clone();
+    let opsets = graph.opset_imports().clone();
     let report = registry
         .infer_graph(&mut graph, &opsets, MergePolicy::Permissive)
         .expect("infer If capturing an outer sequence");
@@ -2414,13 +2376,13 @@ fn scan_rejects_sequence_state_variable() {
         .attributes
         .insert("num_scan_inputs".into(), Attribute::Int(1));
     let scan_id = graph.insert_node(scan_node);
-    graph.subgraphs.insert((scan_id, "body".into()), body);
+    graph.set_subgraph(scan_id, "body", body);
     graph.add_output(final_state);
     graph.add_output(scan_result);
-    graph.opset_imports.insert(String::new(), 21);
+    graph.set_opset_import(String::new(), 21);
 
     let registry = InferenceRegistry::default_registry();
-    let opsets = graph.opset_imports.clone();
+    let opsets = graph.opset_imports().clone();
     let error = registry
         .infer_graph(&mut graph, &opsets, MergePolicy::Permissive)
         .expect_err("Scan must reject a sequence state variable");
@@ -2476,7 +2438,7 @@ fn sole_symbol(dim: &Dim) -> onnx_runtime_ir::SymbolId {
 #[test]
 fn broadcast_keeps_anonymous_cardinality_independent_for_matmul_batch_dims() {
     let mut graph = Graph::new();
-    graph.opset_imports.insert(String::new(), 17);
+    graph.set_opset_import(String::new(), 17);
     let a = graph.intern_symbol("a");
     // An anonymous extent, as minted for a value inference could not track.
     let anon = onnx_runtime_ir::SymbolId(ANON_FLOOR + 7);
@@ -2498,7 +2460,7 @@ fn broadcast_keeps_anonymous_cardinality_independent_for_matmul_batch_dims() {
     graph.add_output(out);
 
     let registry = InferenceRegistry::default_registry();
-    let opsets = graph.opset_imports.clone();
+    let opsets = graph.opset_imports().clone();
     registry
         .infer_graph(&mut graph, &opsets, MergePolicy::Permissive)
         .expect("infer MatMul with an anonymous batch dim");
@@ -2518,7 +2480,7 @@ fn broadcast_keeps_anonymous_cardinality_independent_for_matmul_batch_dims() {
 #[test]
 fn broadcast_of_two_named_dims_stays_unknown_for_matmul_batch_dims() {
     let mut graph = Graph::new();
-    graph.opset_imports.insert(String::new(), 17);
+    graph.set_opset_import(String::new(), 17);
     let a = graph.intern_symbol("a");
     let b = graph.intern_symbol("b");
     let lhs = graph.create_named_value(
@@ -2539,7 +2501,7 @@ fn broadcast_of_two_named_dims_stays_unknown_for_matmul_batch_dims() {
     graph.add_output(out);
 
     let registry = InferenceRegistry::default_registry();
-    let opsets = graph.opset_imports.clone();
+    let opsets = graph.opset_imports().clone();
     registry
         .infer_graph(&mut graph, &opsets, MergePolicy::Permissive)
         .expect("infer MatMul with distinct symbolic batch dims");
@@ -2569,7 +2531,7 @@ fn broadcast_of_two_named_dims_stays_unknown_for_matmul_batch_dims() {
 #[test]
 fn equality_records_symbol_unification_for_concat_non_concat_axes() {
     let mut graph = Graph::new();
-    graph.opset_imports.insert(String::new(), 17);
+    graph.set_opset_import(String::new(), 17);
     let a = graph.intern_symbol("a");
     let anon = onnx_runtime_ir::SymbolId(ANON_FLOOR + 7);
     // Concatenate along axis 1; the non-concat axis 0 requires a == anon.
@@ -2593,7 +2555,7 @@ fn equality_records_symbol_unification_for_concat_non_concat_axes() {
     graph.add_output(out);
 
     let registry = InferenceRegistry::default_registry();
-    let opsets = graph.opset_imports.clone();
+    let opsets = graph.opset_imports().clone();
     registry
         .infer_graph(&mut graph, &opsets, MergePolicy::Permissive)
         .expect("infer Concat with distinct symbolic non-concat dims");
@@ -2621,7 +2583,7 @@ fn equality_records_symbol_unification_for_concat_non_concat_axes() {
 #[test]
 fn rank_mismatched_matmul_does_not_collapse_sequence_onto_batch() {
     let mut graph = Graph::new();
-    graph.opset_imports.insert(String::new(), 17);
+    graph.set_opset_import(String::new(), 17);
     let batch = graph.intern_symbol("batch_size");
     let seq = graph.intern_symbol("sequence_length");
     let total = graph.intern_symbol("total_sequence_length");
@@ -2649,7 +2611,7 @@ fn rank_mismatched_matmul_does_not_collapse_sequence_onto_batch() {
     graph.add_output(out);
 
     let registry = InferenceRegistry::default_registry();
-    let opsets = graph.opset_imports.clone();
+    let opsets = graph.opset_imports().clone();
     registry
         .infer_graph(&mut graph, &opsets, MergePolicy::Permissive)
         .expect("infer rank-mismatched MatMul");
@@ -2677,7 +2639,7 @@ fn rank_mismatched_matmul_does_not_collapse_sequence_onto_batch() {
 fn inferred_tensor_facts_are_visible_without_fabricating_unknown_rank() {
     for known_rank in [false, true] {
         let mut graph = Graph::new();
-        graph.opset_imports.insert(String::new(), 17);
+        graph.set_opset_import(String::new(), 17);
         let x = graph.create_named_value("x", DataType::Float32, vec![2.into()]);
         graph.add_input(x);
         if !known_rank {
@@ -2688,7 +2650,7 @@ fn inferred_tensor_facts_are_visible_without_fabricating_unknown_rank() {
         graph.mark_value_shape_unknown(y);
         let root = graph.insert_node(node(0, "Identity", vec![Some(x)], vec![y]));
         graph.add_output(y);
-        let imports = graph.opset_imports.clone();
+        let imports = graph.opset_imports().clone();
         InferenceRegistry::default_registry()
             .infer_graph(&mut graph, &imports, MergePolicy::Permissive)
             .unwrap();

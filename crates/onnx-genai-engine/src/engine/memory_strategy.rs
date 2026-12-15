@@ -958,7 +958,7 @@ pub(crate) fn analyze_graph_memory(graph: &Graph) -> GraphMemoryEvidence {
         Routed,
     }
     let category = |node: &onnx_runtime_ir::Node| match (
-        onnx_runtime_ir::normalize_domain(&node.domain),
+        onnx_runtime_ir::normalize_domain(node.domain()),
         node.op_type.as_str(),
     ) {
         ("", "MatMul") | ("com.microsoft", "MatMulNBits") => Some(Access::Dense),
@@ -1146,7 +1146,7 @@ mod tests {
             vec![Some(input), Some(weight)],
             vec![output],
         );
-        node.domain = domain.to_string();
+        node.set_domain(domain);
         node.name = "layer.0".to_string();
         graph.insert_node(node);
         analyze_graph_memory(&graph)
@@ -1173,7 +1173,7 @@ mod tests {
                     let mut node =
                         Node::new(NodeId(id), op, vec![Some(weight), Some(weight)], vec![out]);
                     if op == "QMoE" {
-                        node.domain = "com.microsoft".into();
+                        node.set_domain("com.microsoft");
                     }
                     graph.insert_node(node);
                 }

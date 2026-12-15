@@ -41,7 +41,7 @@ fn invalid(reason: impl std::fmt::Display) -> EpError {
 }
 
 pub(super) fn matches(node: &Node) -> bool {
-    node.domain == RUNTIME_DOMAIN
+    node.domain() == RUNTIME_DOMAIN
         && matches!(node.op_type.as_str(), OP | HALF_OP)
         && node.version == Some(1)
 }
@@ -129,8 +129,8 @@ pub(super) fn accepts(node: &Node) -> bool {
 
 pub(super) fn admit(node: &Node, shapes: &[Shape], dtypes: &[DataType]) -> Result<()> {
     let matrix = Matrix::from_node(node)?;
-    if !matches!(node.inputs.as_slice(), [Some(_), Some(_)])
-        || !matches!(node.outputs.as_slice(), [Some(_)])
+    if !matches!(node.inputs(), [Some(_), Some(_)])
+        || !matches!(node.outputs(), [Some(_)])
         || dtypes != [DataType::Float32, matrix.weights]
         || !matches!(shapes, [activation, weights]
             if activation.last().and_then(|dim| dim.as_static()) == Some(matrix.k)
@@ -4156,7 +4156,7 @@ pub(super) mod parallel {
     };
 
     pub(crate) fn matches(node: &Node) -> bool {
-        node.domain == RUNTIME_DOMAIN && node.op_type == PARALLEL_OP && node.version == Some(1)
+        node.domain() == RUNTIME_DOMAIN && node.op_type == PARALLEL_OP && node.version == Some(1)
     }
 
     struct Geometry {

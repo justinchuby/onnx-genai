@@ -3,7 +3,7 @@ use onnx_runtime_session::{InferenceSession, Tensor};
 
 fn matrix_graph(op: &str, metric: Option<&str>) -> Graph {
     let mut graph = Graph::new();
-    graph.opset_imports.insert("com.microsoft".into(), 1);
+    graph.set_opset_import("com.microsoft", 1);
     let mut dim = |name| Dim::Symbolic(graph.intern_symbol(name));
     let (input, output, second) = if op == "CDist" {
         let (m, k, d) = (dim("m"), dim("k"), dim("d"));
@@ -24,7 +24,7 @@ fn matrix_graph(op: &str, metric: Option<&str>) -> Graph {
         inputs.push(Some(b));
     }
     let mut node = Node::new(NodeId(0), op, inputs, vec![y]);
-    node.domain = "com.microsoft".into();
+    node.set_domain("com.microsoft");
     if let Some(metric) = metric {
         node.attributes
             .insert("metric".into(), Attribute::String(metric.into()));

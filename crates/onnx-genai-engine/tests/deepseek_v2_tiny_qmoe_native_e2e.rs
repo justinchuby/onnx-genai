@@ -75,9 +75,9 @@ fn assert_current_emission(dir: &Path) -> anyhow::Result<()> {
         onnx_runtime_loader::load_model(&model, &onnx_runtime_loader::OnnxLoadLimits::default())?;
     assert_eq!(
         graph
-            .nodes
+            .nodes()
             .values()
-            .filter(|node| node.domain.is_empty() && node.op_type == "Attention")
+            .filter(|node| node.domain().is_empty() && node.op_type == "Attention")
             .count(),
         1,
         "{} must contain exactly one standard ai.onnx::Attention node",
@@ -85,9 +85,9 @@ fn assert_current_emission(dir: &Path) -> anyhow::Result<()> {
     );
     assert_eq!(
         graph
-            .nodes
+            .nodes()
             .values()
-            .filter(|node| node.domain.is_empty() && node.op_type == "RotaryEmbedding")
+            .filter(|node| node.domain().is_empty() && node.op_type == "RotaryEmbedding")
             .count(),
         2,
         "{} must contain q/k ai.onnx::RotaryEmbedding nodes",
@@ -95,17 +95,17 @@ fn assert_current_emission(dir: &Path) -> anyhow::Result<()> {
     );
     assert!(
         graph
-            .nodes
+            .nodes()
             .values()
-            .any(|node| node.domain == "com.microsoft" && node.op_type == "QMoE"),
+            .any(|node| node.domain() == "com.microsoft" && node.op_type == "QMoE"),
         "{} does not contain fused integer QMoE",
         model.display()
     );
     assert!(
         !graph
-            .nodes
+            .nodes()
             .values()
-            .any(|node| node.domain == "pkg.nxrt._private" && node.op_type == "IndexShare"),
+            .any(|node| node.domain() == "pkg.nxrt._private" && node.op_type == "IndexShare"),
         "{} should lock the DeepSeek path, not the GLM IndexShare path",
         model.display()
     );

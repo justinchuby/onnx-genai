@@ -35,7 +35,7 @@ pub(super) fn analyze(
         .collect::<HashMap<_, _>>();
     // Name-based capture handling also refuses ambiguous same-name escapes.
     let captured_names = graph
-        .subgraphs
+        .subgraphs()
         .values()
         .flat_map(Graph::required_outer_names)
         .chain(
@@ -46,7 +46,7 @@ pub(super) fn analyze(
         )
         .collect::<HashSet<_>>();
     let captured = graph
-        .values
+        .values()
         .iter()
         .filter_map(|(id, v)| {
             v.name
@@ -56,7 +56,7 @@ pub(super) fn analyze(
         })
         .collect();
     let mut result: HashMap<ValueId, DecodedParameter> = HashMap::new();
-    for (_, node) in graph.nodes.iter() {
+    for (_, node) in graph.nodes().iter() {
         let Ok(pattern) = PackedMatMul::recognize(graph, node, &captured, |format| {
             crate::dequantize_packed::Format::parse(format).and_then(|format| {
                 matches!(
@@ -167,7 +167,7 @@ impl StreamingBase {
     ) -> Result<(&'a WeightRef, &'a WeightRef), ParameterOverlayError> {
         let fail = |reason: String| refusal(parameter, "compiled packed base", reason);
         let outputs = graph
-            .values
+            .values()
             .iter()
             .filter(|(_, v)| v.name.as_deref() == Some(self.output_name.as_str()))
             .map(|(id, _)| id)
@@ -267,7 +267,7 @@ mod tests {
     fn fixture(q4: bool) -> (Graph, ValueId, ValueId, NodeId) {
         let mut graph = Graph::new();
         graph.ir_version = Some(10);
-        graph.opset_imports.insert(String::new(), 29);
+        graph.set_opset_import(String::new(), 29);
         let (k, n, bytes, format) = if q4 {
             (256, 8, 8 * 144, "gguf:q4_k")
         } else {
@@ -380,7 +380,7 @@ mod tests {
             .unwrap()
             .into_parts();
         let output = graph
-            .values
+            .values()
             .iter()
             .find(|(_, v)| {
                 v.name.as_deref().is_some_and(|name| {
@@ -427,13 +427,13 @@ mod tests {
         );
         graph.retain_inputs(|id| id != packed);
 
-        graph.node_mut(mm).attributes.insert(
+        graph.node_mut(mm).attributes_mut().insert(
             crate::packed_arithmetic::ATTRIBUTE.into(),
             Attribute::String(b"q8_0".to_vec()),
         );
         graph
             .node_mut(mm)
-            .attributes
+            .attributes_mut()
             .insert("block_layout_version".into(), Attribute::Int(2));
         assert!(
             ports[0]
@@ -443,7 +443,7 @@ mod tests {
                 .contains("Float32 arithmetic"),
             "same packed source with quantized activation arithmetic is not the original DQP29 F32 computation"
         );
-        graph.node_mut(mm).attributes.insert(
+        graph.node_mut(mm).attributes_mut().insert(
             crate::packed_arithmetic::ATTRIBUTE.into(),
             Attribute::String(b"float32".to_vec()),
         );
@@ -453,21 +453,21 @@ mod tests {
         );
         graph
             .node_mut(mm)
-            .attributes
+            .attributes_mut()
             .remove(crate::packed_arithmetic::ATTRIBUTE);
-        graph.node_mut(mm).attributes.remove("block_layout_version");
+        graph.node_mut(mm).attributes_mut().remove("block_layout_version");
         graph
             .node_mut(mm)
-            .attributes
+            .attributes_mut()
             .insert("K".into(), Attribute::Int(64));
         assert!(ports[0].compiled_packed_sources(&graph).is_err());
         graph
             .node_mut(mm)
-            .attributes
+            .attributes_mut()
             .insert("K".into(), Attribute::Int(32));
         graph
             .node_mut(mm)
-            .attributes
+            .attributes_mut()
             .insert("_nxrt_stream_decoded_rows".into(), Attribute::Int(0));
         assert!(ports[0].compiled_packed_sources(&graph).is_err());
     }
@@ -476,15 +476,15 @@ mod tests {
         for case in 0..4 {
             let (mut graph, _, rhs, _) = fixture(false);
             let dq = graph
-                .nodes
+                .nodes()
                 .iter()
                 .find(|(_, n)| n.op_type == "DequantizePacked")
                 .unwrap()
                 .0;
             match case {
-                0 => graph.node_mut(dq).version = Some(28),
+                0 => graph.node_mut(dq).set_version(Some(28)),
                 1 => {
-                    graph.node_mut(dq).attributes.insert(
+                    graph.node_mut(dq).attributes_mut().insert(
                         "output_dtype".into(),
                         Attribute::Int(DataType::Float16.to_onnx().into()),
                     );
@@ -492,7 +492,7 @@ mod tests {
                 2 => {
                     graph
                         .node_mut(dq)
-                        .attributes
+                        .attributes_mut()
                         .insert("format".into(), Attribute::String(b"gguf:q4_0".to_vec()));
                 }
                 _ => graph.add_output(rhs),

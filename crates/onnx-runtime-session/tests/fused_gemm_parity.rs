@@ -70,7 +70,7 @@ fn op(g: &mut Graph, op_type: &str, name: &str, inputs: &[ValueId], out_dims: &[
 /// the `Relu` actually clamps (proving the fused activation runs).
 fn build_model_bytes() -> Vec<u8> {
     let mut g = Graph::new();
-    g.opset_imports.insert(String::new(), 17);
+    g.set_opset_import(String::new(), 17);
 
     // X @ W = [[1,2,3],[4,5,6]] @ [[1,-1],[1,-1],[1,-1]] = [[6,-6],[15,-15]].
     // + bias [0.5, 1.0] -> [[6.5, -5.0], [15.5, -14.0]].
@@ -91,7 +91,7 @@ fn build_model_bytes() -> Vec<u8> {
 }
 
 fn count(g: &onnx_runtime_ir::Graph, op: &str) -> usize {
-    g.nodes.values().filter(|n| n.op_type == op).count()
+    g.nodes().values().filter(|n| n.op_type == op).count()
 }
 
 /// End-to-end: the fused `"all"` output equals the unfused `"none"` output, and
@@ -132,12 +132,12 @@ fn fused_gemm_parity_and_fusion_fires() {
     assert_eq!(count(fg, "Add"), 0, "no standalone Add should survive");
     assert_eq!(count(fg, "Relu"), 0, "no standalone Relu should survive");
     let fused_node = fg
-        .nodes
+        .nodes()
         .values()
         .find(|n| n.op_type == "FusedGemm")
         .unwrap();
     assert_eq!(
-        fused_node.domain, "com.microsoft",
+        fused_node.domain(), "com.microsoft",
         "FusedGemm must be emitted in the contrib domain"
     );
 

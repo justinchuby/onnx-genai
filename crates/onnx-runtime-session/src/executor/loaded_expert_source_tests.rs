@@ -372,7 +372,7 @@ fn check_loaded_sources(q4: bool) {
     assert!(
         session
             .graph()
-            .nodes
+            .nodes()
             .values()
             .any(|node| node.op_type == onnx_runtime_ir::routed_moe::OP),
         "production EP passes must fuse the loaded standard source graph"

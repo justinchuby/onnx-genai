@@ -564,7 +564,7 @@ mod tests {
                 vec![],
                 vec![],
             );
-            node.outputs = vec![None; outputs];
+            node.set_outputs(vec![None; outputs]);
             for attribute in [
                 onnx_runtime_ir::Attribute::Int(16),
                 onnx_runtime_ir::Attribute::Int(11),

@@ -5,7 +5,7 @@ use onnx_runtime_session::{InferenceSession, Tensor};
 
 fn extrema_graph(op: &str, opset: u64, width: usize, dtype: DataType) -> Graph {
     let mut graph = Graph::new();
-    graph.opset_imports.insert(String::new(), opset);
+    graph.set_opset_import(String::new(), opset);
     let data = graph.create_named_value("data", dtype, static_shape([2, width]));
     let axes = graph.create_named_value("axes", DataType::Int64, static_shape([1]));
     let output = graph.create_named_value("reduced", dtype, static_shape([2, 1]));

@@ -115,7 +115,7 @@ fn candidate(
             "runtime-authored nodes cannot be removed by grouped fusion".into(),
         ));
     }
-    for v in replacement.inputs.iter().flatten().copied() {
+    for v in replacement.inputs().iter().flatten().copied() {
         if g.value(v)
             .producer()
             .is_some_and(|node| region.contains(&node))
@@ -126,7 +126,7 @@ fn candidate(
     // The existing projection output survives in place; every other region
     // output disappears. Check the same combined region that will be erased,
     // including decoders shared internally by the weight and zero-point paths.
-    let [Some(output)] = root.outputs.as_slice() else {
+    let [Some(output)] = root.outputs() else {
         unreachable!("eligibility checks the exact projection output")
     };
     region.push(id);
@@ -197,7 +197,7 @@ pub fn explain_at(graph: &Graph, ctx: &PassContext, anchor: NodeId) -> Result<St
 }
 
 fn is_anchor(node: &Node) -> bool {
-    node.op_type == "GroupedMatMul" && onnx_runtime_ir::is_default_domain(&node.domain)
+    node.op_type == "GroupedMatMul" && onnx_runtime_ir::is_default_domain(node.domain())
 }
 
 pub struct QuantizedGroupedFusion;
@@ -287,9 +287,7 @@ fn run_selected(graph: &mut Graph, ctx: &PassContext, accepts: fn(&Node) -> bool
             dead.dedup();
             graph.remove_nodes(&dead);
             graph
-                .opset_imports
-                .entry(RUNTIME_DOMAIN.into())
-                .or_insert(1);
+                .ensure_opset_import(RUNTIME_DOMAIN, 1);
         }
     }
     Ok(())
@@ -310,10 +308,10 @@ pub(crate) fn literal(graph: &Graph, ctx: &PassContext, id: ValueId) -> Option<V
     } else {
         let node = graph.node(value.producer()?);
         if node.op_type != "Constant"
-            || !onnx_runtime_ir::is_default_domain(&node.domain)
+            || !onnx_runtime_ir::is_default_domain(node.domain())
             || graph.effective_opset(node) != Some(29)
             || !node.overload.is_empty()
-            || !node.inputs.is_empty()
+            || !node.inputs().is_empty()
             || node.attributes.len() != 1
         {
             return None;

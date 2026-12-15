@@ -30,7 +30,7 @@ fn drift_plugin_provider() -> Option<Arc<dyn ExecutionProvider>> {
 
 fn conv3d_graph() -> Graph {
     let mut g = Graph::new();
-    g.opset_imports.insert(String::new(), 24);
+    g.set_opset_import(String::new(), 24);
     let x = g.create_named_value("x", DataType::Float32, static_shape([1, 4, 3, 4, 5]));
     let w = g.create_named_value("w", DataType::Float32, static_shape([6, 4, 3, 3, 3]));
     let b = g.create_named_value("b", DataType::Float32, static_shape([6]));
@@ -48,7 +48,7 @@ fn conv3d_graph() -> Graph {
 
 fn conv_transpose_1d_graph() -> Graph {
     let mut g = Graph::new();
-    g.opset_imports.insert(String::new(), 24);
+    g.set_opset_import(String::new(), 24);
     let x = g.create_named_value("x", DataType::Float32, static_shape([1, 8, 6]));
     let w = g.create_named_value("w", DataType::Float32, static_shape([8, 4, 10]));
     let b = g.create_named_value("b", DataType::Float32, static_shape([4]));
@@ -75,7 +75,7 @@ fn conv_transpose_1d_graph() -> Graph {
 
 fn bidirectional_gqa_attention_graph() -> Graph {
     let mut g = Graph::new();
-    g.opset_imports.insert(String::new(), 24);
+    g.set_opset_import(String::new(), 24);
     // Non-multiple-of-4 total_keys (13) with GQA 8 query heads / 2 KV heads, unmasked bidirectional.
     let q = g.create_named_value("q", DataType::Float32, static_shape([1, 8, 9, 16]));
     let k = g.create_named_value("k", DataType::Float32, static_shape([1, 2, 13, 16]));
@@ -241,7 +241,7 @@ fn drift_metal_matches_cpu_for_conv3d_conv_transpose1d_and_bidirectional_flash_a
             "BidirectionalGqaAttentionM4DenseF32",
             {
                 let mut g = Graph::new();
-                g.opset_imports.insert(String::new(), 24);
+                g.set_opset_import(String::new(), 24);
                 let q = g.create_named_value("q", DataType::Float32, static_shape([1, 8, 19, 64]));
                 let k = g.create_named_value("k", DataType::Float32, static_shape([1, 2, 37, 64]));
                 let v = g.create_named_value("v", DataType::Float32, static_shape([1, 2, 37, 64]));
@@ -296,7 +296,7 @@ fn drift_metal_matches_cpu_for_conv3d_conv_transpose1d_and_bidirectional_flash_a
             "Conv3dPointwise1x1x1",
             {
                 let mut g = Graph::new();
-                g.opset_imports.insert(String::new(), 24);
+                g.set_opset_import(String::new(), 24);
                 let x = g.create_named_value("x", DataType::Float32, static_shape([1, 8, 3, 4, 5]));
                 let w =
                     g.create_named_value("w", DataType::Float32, static_shape([12, 8, 1, 1, 1]));
@@ -348,7 +348,7 @@ fn drift_metal_matches_cpu_for_conv3d_conv_transpose1d_and_bidirectional_flash_a
             "Conv1dK7Unaligned",
             {
                 let mut g = Graph::new();
-                g.opset_imports.insert(String::new(), 24);
+                g.set_opset_import(String::new(), 24);
                 let x = g.create_named_value("x", DataType::Float32, static_shape([1, 6, 13]));
                 let w = g.create_named_value("w", DataType::Float32, static_shape([8, 6, 7]));
                 let b = g.create_named_value("b", DataType::Float32, static_shape([8]));
@@ -415,7 +415,7 @@ fn drift_metal_matches_cpu_for_conv3d_conv_transpose1d_and_bidirectional_flash_a
     // Regression: padded horizontal tap with +Inf weight must be masked out and yield 6.0 (not NaN).
     {
         let mut g = Graph::new();
-        g.opset_imports.insert(String::new(), 24);
+        g.set_opset_import(String::new(), 24);
         let x = g.create_named_value("x", DataType::Float32, static_shape([1, 1, 1]));
         let w = g.create_named_value("w", DataType::Float32, static_shape([1, 1, 2]));
         let y = g.create_named_value("y", DataType::Float32, static_shape([1, 1, 1]));
@@ -478,7 +478,7 @@ fn bench_world_model_ops_metal() -> anyhow::Result<()> {
     // 1. Cosmos3-Nano Bidirectional MoT Attention: [1, 32, 1024, 128] x [1, 8, 1024, 128]
     {
         let mut g = Graph::new();
-        g.opset_imports.insert(String::new(), 24);
+        g.set_opset_import(String::new(), 24);
         let q = g.create_named_value("q", DataType::Float32, static_shape([1, 32, 1024, 128]));
         let k = g.create_named_value("k", DataType::Float32, static_shape([1, 8, 1024, 128]));
         let v = g.create_named_value("v", DataType::Float32, static_shape([1, 8, 1024, 128]));
@@ -522,7 +522,7 @@ fn bench_world_model_ops_metal() -> anyhow::Result<()> {
     // 2. Wan 2.2 3D Causal Conv (3x3x3, constant weights): [1, 128, 5, 32, 32]
     {
         let mut g = Graph::new();
-        g.opset_imports.insert(String::new(), 24);
+        g.set_opset_import(String::new(), 24);
         let x = g.create_named_value("x", DataType::Float32, static_shape([1, 128, 5, 32, 32]));
         let w = make_f32_initializer(
             &mut g,
@@ -562,7 +562,7 @@ fn bench_world_model_ops_metal() -> anyhow::Result<()> {
     // 3. Wan 2.2 Pointwise 3D Conv (1x1x1, constant weights): [1, 256, 5, 32, 32]
     {
         let mut g = Graph::new();
-        g.opset_imports.insert(String::new(), 24);
+        g.set_opset_import(String::new(), 24);
         let x = g.create_named_value("x", DataType::Float32, static_shape([1, 256, 5, 32, 32]));
         let w = make_f32_initializer(
             &mut g,
@@ -600,7 +600,7 @@ fn bench_world_model_ops_metal() -> anyhow::Result<()> {
     // 4. Cosmos3 Audio VAE 1D Conv (k=7, constant weights): [1, 320, 4096]
     {
         let mut g = Graph::new();
-        g.opset_imports.insert(String::new(), 24);
+        g.set_opset_import(String::new(), 24);
         let x = g.create_named_value("x", DataType::Float32, static_shape([1, 320, 4096]));
         let w = make_f32_initializer(&mut g, "w", &[320, 320, 7], &pattern(320 * 320 * 7, 7, 17));
         let b = make_f32_initializer(&mut g, "b", &[320], &pattern(320, 5, 13));
@@ -635,7 +635,7 @@ fn bench_world_model_ops_metal() -> anyhow::Result<()> {
     // 5. Cosmos3 Audio VAE 1D ConvTranspose (k=10, s=5, constant weights): [1, 320, 1024] -> [1, 160, 5120]
     {
         let mut g = Graph::new();
-        g.opset_imports.insert(String::new(), 24);
+        g.set_opset_import(String::new(), 24);
         let x = g.create_named_value("x", DataType::Float32, static_shape([1, 320, 1024]));
         let w = make_f32_initializer(
             &mut g,

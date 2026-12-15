@@ -52,12 +52,12 @@ fn parses_upstream_basic_model_golden() {
     let model = from_text(BASIC_MODEL).expect("parse ONNX parser_test.py model");
     assert_eq!(model.metadata.ir_version, 7);
     assert_eq!(model.metadata.graph_name, "agraph");
-    assert_eq!(model.graph.opset_imports[""], 10);
-    assert_eq!(model.graph.opset_imports["com.microsoft"], 1);
+    assert_eq!(model.graph.opset_imports()[""], 10);
+    assert_eq!(model.graph.opset_imports()["com.microsoft"], 1);
 
     let ops: Vec<_> = model
         .graph
-        .nodes
+        .nodes()
         .values()
         .map(|node| node.op_type.as_str())
         .collect();
@@ -87,7 +87,7 @@ main (float[2] x) => (float[2] y) {
 }
 "#;
     let model = assert_print_stable(source);
-    let node = model.graph.nodes.values().next().unwrap();
+    let node = model.graph.nodes().values().next().unwrap();
     assert!(
         matches!(node.attr("alpha"), Some(Attribute::Ref { name, kind })
         if name == "formal,\"a\":x"
@@ -145,11 +145,11 @@ main (float[2] x) => (float[2] y) {
 }
 "#,
     );
-    let root = model.graph.nodes.keys().next().unwrap();
-    assert_eq!(model.graph.subgraphs.len(), 2);
+    let root = model.graph.nodes().keys().next().unwrap();
+    assert_eq!(model.graph.subgraphs().len(), 2);
     assert_eq!(
-        model.graph.subgraphs[&(root, "bodies[0]".into())]
-            .nodes
+        model.graph.subgraphs()[&(root, "bodies[0]".into())]
+            .nodes()
             .values()
             .next()
             .unwrap()
@@ -157,8 +157,8 @@ main (float[2] x) => (float[2] y) {
         "Neg"
     );
     assert_eq!(
-        model.graph.subgraphs[&(root, onnx_runtime_ir::GraphAttribute::element("bodies", 0))]
-            .nodes
+        model.graph.subgraphs()[&(root, onnx_runtime_ir::GraphAttribute::element("bodies", 0))]
+            .nodes()
             .values()
             .next()
             .unwrap()
@@ -188,8 +188,8 @@ agraph (float["M + N"] x) => (float["M + N"] y) {
 #[test]
 fn printer_matches_upstream_style_golden() {
     let mut graph = Graph::new();
-    graph.opset_imports.insert(String::new(), 10);
-    graph.opset_imports.insert("com.microsoft".into(), 1);
+    graph.set_opset_import(String::new(), 10);
+    graph.set_opset_import("com.microsoft", 1);
     let n = graph.intern_symbol("N");
     let x = graph.create_named_value("X", DataType::Float32, vec![Dim::Symbolic(n), 128.into()]);
     let w = graph.create_named_value("W", DataType::Float32, vec![128.into(), 10.into()]);
@@ -240,8 +240,8 @@ agraph (float[N] x) => (float[N] out) {
 }
 "#;
     let model = from_text(source).expect("parse custom-domain attribute model");
-    let node = model.graph.nodes.values().next().expect("Selu node");
-    assert_eq!(node.domain, "custom_domain");
+    let node = model.graph.nodes().values().next().expect("Selu node");
+    assert_eq!(node.domain(), "custom_domain");
     assert_eq!(node.attr("alpha").and_then(Attribute::as_float), Some(2.0));
     assert_eq!(node.attr("gamma").and_then(Attribute::as_float), Some(3.0));
 }
@@ -260,19 +260,19 @@ node_test (float[2] in1, float[2] in2) => (float[2] out1, float[2] out2) {
 }
 "#;
     let model = assert_print_stable(source);
-    let node = model.graph.nodes.values().next().expect("SomeOp node");
+    let node = model.graph.nodes().values().next().expect("SomeOp node");
 
-    assert_eq!(node.domain, "SomeDomain");
+    assert_eq!(node.domain(), "SomeDomain");
     assert_eq!(node.op_type, "SomeOp");
-    assert_eq!(node.inputs.len(), 2);
-    assert_eq!(node.outputs.len(), 2);
+    assert_eq!(node.inputs().len(), 2);
+    assert_eq!(node.outputs().len(), 2);
     assert_eq!(node.attr("attr1").and_then(Attribute::as_int), Some(1));
 }
 
 #[test]
 fn parses_upstream_attribute_value_kinds() {
     let model = assert_print_stable(ATTRIBUTE_MODEL);
-    let node = model.graph.nodes.values().next().expect("Decorated node");
+    let node = model.graph.nodes().values().next().expect("Decorated node");
 
     assert_eq!(node.attr("mode").and_then(Attribute::as_int), Some(7));
     assert_eq!(node.attr("alpha").and_then(Attribute::as_float), Some(0.25));
@@ -414,7 +414,7 @@ float_test () => (float[] Y) {{
         let model = assert_print_stable(&source);
         let value = model
             .graph
-            .nodes
+            .nodes()
             .values()
             .next()
             .and_then(|node| node.attr("value_float"))

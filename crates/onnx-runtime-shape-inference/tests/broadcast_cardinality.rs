@@ -5,7 +5,7 @@ use onnx_runtime_shape_inference::{InferenceRegistry, MergePolicy};
 
 fn cardinality_graph(unknown_input_rank: bool) -> (Graph, [NodeId; 2], [ValueId; 2], ValueId) {
     let mut graph = Graph::new();
-    graph.opset_imports.insert(String::new(), 17);
+    graph.set_opset_import(String::new(), 17);
     let mut producers = Vec::new();
     let mut counts = Vec::new();
     for (name, symbol) in [
@@ -53,7 +53,7 @@ fn cardinality_graph(unknown_input_rank: bool) -> (Graph, [NodeId; 2], [ValueId;
 }
 
 fn infer(graph: &mut Graph) -> Result<(), onnx_runtime_shape_inference::ShapeInferError> {
-    let imports = graph.opset_imports.clone();
+    let imports = graph.opset_imports().clone();
     InferenceRegistry::default_registry().infer_graph(graph, &imports, MergePolicy::Strict)?;
     Ok(())
 }
@@ -130,7 +130,7 @@ fn concat_nonconcat_axes_retain_actual_symbol_equalities_and_reject_unit_mismatc
         (SymbolId(0x8000_0007), SymbolId(0x8000_0009)),
     ] {
         let mut graph = Graph::new();
-        graph.opset_imports.insert(String::new(), 17);
+        graph.set_opset_import(String::new(), 17);
         let a = graph.create_named_value(
             "a",
             DataType::Float32,

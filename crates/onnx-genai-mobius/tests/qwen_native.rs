@@ -84,7 +84,7 @@ fn check(authored: QwenSource, factor: f32, label: &str) {
     let make = |embeds| {
         let built = gguf::build(&admitted_group, options(embeds)).unwrap();
         assert_eq!(built.max_sequence_length, 6);
-        assert_eq!(built.graph.opset_imports.get(""), Some(&29));
+        assert_eq!(built.graph.opset_imports().get(""), Some(&29));
         assert_eq!(built.source_bindings.len(), index.tensors.len());
         assert_eq!(
             built

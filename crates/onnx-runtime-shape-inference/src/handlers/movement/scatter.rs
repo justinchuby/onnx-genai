@@ -75,7 +75,7 @@ pub fn scatter_nd(ctx: &mut InferenceContext) -> Result<(), ShapeInferError> {
     };
     validate_reduction(ctx, data.dtype)?;
     if let Some(indices) = ctx.input_type(1) {
-        validate_nd_index_type("ScatterND", ctx.opset(&ctx.node.domain), indices.dtype).map_err(
+        validate_nd_index_type("ScatterND", ctx.opset(ctx.node.domain()), indices.dtype).map_err(
             |detail| ShapeInferError::Invalid {
                 op: ctx.op().into(),
                 detail,
@@ -169,7 +169,7 @@ fn check_known_dims<'a>(
 }
 
 fn validate_reduction(ctx: &InferenceContext, dtype: DataType) -> Result<(), ShapeInferError> {
-    let opset = ctx.opset(&ctx.node.domain);
+    let opset = ctx.opset(ctx.node.domain());
     let invalid = |detail| ShapeInferError::Invalid {
         op: ctx.op().into(),
         detail,

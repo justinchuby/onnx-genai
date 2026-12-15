@@ -681,14 +681,14 @@ mod tests {
         assert!(
             built
                 .draft_graph
-                .nodes
+                .nodes()
                 .values()
                 .any(|n| n.op_type == "TopK")
         );
         assert!(
             built
                 .draft_graph
-                .nodes
+                .nodes()
                 .values()
                 .any(|n| n.op_type == "Attention")
         );

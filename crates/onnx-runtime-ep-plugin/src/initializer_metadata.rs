@@ -10,7 +10,7 @@ pub(crate) fn seed_metadata<'a>(
     metadata: &HashMap<String, Arc<onnx_runtime_ir::TensorData>>,
 ) -> Cow<'a, Graph> {
     let mut graph = Cow::Borrowed(original);
-    for (value, info) in original.values.iter() {
+    for (value, info) in original.values().iter() {
         if info.producer().is_some() {
             continue;
         }
@@ -84,7 +84,7 @@ mod tests {
         ));
         let metadata = HashMap::from([("scale".into(), tensor.clone())]);
         let bound = seed_metadata(&graph, &metadata);
-        assert_eq!(bound.node(node).inputs, [Some(local)]);
+        assert_eq!(bound.node(node).inputs(), [Some(local)]);
         assert_eq!(bound.initializers().len(), 1);
         assert!(bound.required_outer_names().is_empty());
         let WeightRef::Inline(payload) = &bound.initializers()[&local] else {

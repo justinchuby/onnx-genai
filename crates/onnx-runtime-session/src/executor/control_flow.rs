@@ -2,14 +2,14 @@ use super::*;
 use crate::tensor::copy_storage_elements;
 
 fn required_node_output(node: &Node, index: usize, op: &str) -> Result<ValueId> {
-    node.outputs
+    node.outputs()
         .get(index)
         .copied()
         .flatten()
         .ok_or_else(|| SessionError::UnsupportedModel {
             reason: format!(
                 "{op} node {:?} omits required output slot {index}; execution rejects optional output holes before planning",
-                node.id
+                node.id()
             ),
         })
 }
@@ -92,7 +92,7 @@ fn close_immutable_captures(
             continue; // Unbound storage cannot become an execution capability.
         }
         let existing = body
-            .values
+            .values()
             .iter()
             .find(|(_, value)| value.name.as_deref() == Some(&name))
             .map(|(id, _)| id);
@@ -161,7 +161,7 @@ impl ChildExecutor {
         node_state_scope: Option<Arc<NodeStateScope>>,
         limits: &onnx_runtime_loader::OnnxLoadLimits,
     ) -> Result<Self> {
-        body.opset_imports = inherited_opsets.clone();
+        body.set_opset_imports(inherited_opsets.clone());
         let node_state_scope =
             node_state_scope.unwrap_or_else(|| NodeStateScope::root(&body, Arc::clone(&ep)));
         let name = name.into();
@@ -236,10 +236,10 @@ impl ChildExecutor {
         let mut graph = self.template.clone();
         // GraphProto has no opset table: nested graphs inherit the model-level
         // imports from their enclosing graph.
-        graph.opset_imports = self.inherited_opsets.clone();
+        graph.set_opset_imports(self.inherited_opsets.clone());
 
         let mut body_names = graph
-            .values
+            .values()
             .iter()
             .filter_map(|(vid, value)| value.name.clone().map(|name| (name, vid)))
             .collect::<HashMap<_, _>>();
@@ -274,7 +274,7 @@ impl ChildExecutor {
                     self.name
                 ))
             })?;
-            let value = graph.value_mut(vid);
+            let mut value = graph.value_mut(vid);
             value.set_tensor_facts(
                 tensor.dtype,
                 tensor.shape.iter().map(|&dim| Dim::Static(dim)).collect(),
@@ -965,7 +965,7 @@ impl Executor {
         key: &(NodeId, onnx_runtime_ir::GraphAttribute),
     ) -> Result<()> {
         if !self.subgraph_execs.contains_key(key) {
-            let mut body = self.graph.subgraphs.get(key).cloned().ok_or_else(|| {
+            let mut body = self.graph.subgraphs().get(key).cloned().ok_or_else(|| {
                 SessionError::Internal(format!(
                     "control-flow node #{} has no registered subgraph '{}'",
                     key.0.0, key.1
@@ -975,7 +975,7 @@ impl Executor {
             let mut child = ChildExecutor::new(
                 format!("node#{}/{}", key.0.0, key.1),
                 body,
-                self.graph.opset_imports.clone(),
+                self.graph.opset_imports().clone(),
                 self.weights.clone(),
                 self.ep.clone(),
                 self.fallback_ep.clone(),
@@ -1069,16 +1069,16 @@ impl Executor {
         {
             let then_branch = self
                 .graph
-                .subgraphs
-                .get(&(node.id, "then_branch".into()))
+                .subgraphs()
+                .get(&(node.id(), "then_branch".into()))
                 .ok_or_else(|| SessionError::ControlFlow {
                     op: "If".to_string(),
                     reason: "missing required 'then_branch' subgraph".to_string(),
                 })?;
             let else_branch = self
                 .graph
-                .subgraphs
-                .get(&(node.id, "else_branch".into()))
+                .subgraphs()
+                .get(&(node.id(), "else_branch".into()))
                 .ok_or_else(|| SessionError::ControlFlow {
                     op: "If".to_string(),
                     reason: "missing required 'else_branch' subgraph".to_string(),
@@ -1099,7 +1099,7 @@ impl Executor {
         }
 
         let cond_vid =
-            node.inputs
+            node.inputs()
                 .first()
                 .and_then(|s| *s)
                 .ok_or_else(|| SessionError::ControlFlow {
@@ -1132,9 +1132,9 @@ impl Executor {
         // downstream captured segment reads the unchanged buffers correctly. A
         // branch that reads loop-varying outer values is never memoized, so a
         // stale output is impossible.
-        if self.if_last_predicate.get(&node.id) == Some(&cond)
+        if self.if_last_predicate.get(&node.id()) == Some(&cond)
             && node
-                .outputs
+                .outputs()
                 .iter()
                 .flatten()
                 .all(|v| resolved.contains_key(v))
@@ -1147,34 +1147,34 @@ impl Executor {
         // steps, so its output is not loop-invariant and must never be memoized.
         let taken_branch_is_invariant = self
             .graph
-            .subgraphs
-            .get(&(node.id, attr_key.into()))
+            .subgraphs()
+            .get(&(node.id(), attr_key.into()))
             .map(|body| body.required_outer_names().is_empty())
             .unwrap_or(false);
         let prepared = {
             let _s = phase_span!("execif.prepare_subgraph");
-            self.prepare_subgraph(node.id, attr_key, resolved, outer_scope, external)?
+            self.prepare_subgraph(node.id(), attr_key, resolved, outer_scope, external)?
         };
         let outs = {
             let _s = phase_span!("execif.run_subgraph");
             self.run_subgraph(&prepared, &[])?
         };
 
-        if outs.len() != node.outputs.len() {
+        if outs.len() != node.outputs().len() {
             return Err(SessionError::OutputShapeCountMismatch {
                 op: format!("If/{attr_key}"),
-                expected: node.outputs.len(),
+                expected: node.outputs().len(),
                 got: outs.len(),
             });
         }
         {
             let _s = phase_span!("execif.store_output");
-            for (vid, t) in node.outputs.iter().zip(outs.iter()) {
+            for (vid, t) in node.outputs().iter().zip(outs.iter()) {
                 let Some(vid) = *vid else {
                     return Err(SessionError::UnsupportedModel {
                         reason: format!(
                             "If node {:?} omits an output slot produced by branch {attr_key}",
-                            node.id
+                            node.id()
                         ),
                     });
                 };
@@ -1184,9 +1184,9 @@ impl Executor {
         // Only enable future skips when the taken branch is loop-invariant.
         // Otherwise drop any stale memo so this `If` always re-runs.
         if taken_branch_is_invariant {
-            self.if_last_predicate.insert(node.id, cond);
+            self.if_last_predicate.insert(node.id(), cond);
         } else {
-            self.if_last_predicate.remove(&node.id);
+            self.if_last_predicate.remove(&node.id());
         }
         Ok(())
     }
@@ -1202,8 +1202,8 @@ impl Executor {
     ) -> Result<OptionalTensorSpecs> {
         let body = self
             .graph
-            .subgraphs
-            .get(&(node.id, "body".into()))
+            .subgraphs()
+            .get(&(node.id(), "body".into()))
             .ok_or_else(|| SessionError::ControlFlow {
                 op: "Loop".to_string(),
                 reason: "missing required 'body' subgraph".to_string(),
@@ -1274,13 +1274,13 @@ impl Executor {
         body.outputs()
             .iter()
             .skip(1 + carried.len())
-            .zip(node.outputs.iter().skip(carried.len()))
+            .zip(node.outputs().iter().skip(carried.len()))
             .enumerate()
             .map(|(index, (&body_output, &node_output))| {
                 let node_output = node_output.ok_or_else(|| SessionError::UnsupportedModel {
                     reason: format!(
                         "Loop node {:?} omits required scan output slot {}",
-                        node.id,
+                        node.id(),
                         carried.len() + index
                     ),
                 })?;
@@ -1331,7 +1331,7 @@ impl Executor {
     ) -> Result<()> {
         // Inputs: [M, cond, v_initial...]. M and cond may be omitted (None slot)
         // or an empty-name optional; absence means "unbounded" / "true".
-        let m: Option<i64> = match node.inputs.first().and_then(|s| *s) {
+        let m: Option<i64> = match node.inputs().first().and_then(|s| *s) {
             Some(vid) => {
                 let t = self.value_tensor(vid, resolved, external)?;
                 if t.dtype != DataType::Int64 {
@@ -1353,7 +1353,7 @@ impl Executor {
             None => None,
         };
         let mut cond: Option<bool> =
-            match node.inputs.get(1).and_then(|s| *s) {
+            match node.inputs().get(1).and_then(|s| *s) {
                 Some(vid) => {
                     let t = self.value_tensor(vid, resolved, external)?;
                     if t.dtype != DataType::Bool {
@@ -1376,7 +1376,7 @@ impl Executor {
 
         // Initial loop-carried dependencies (inputs after M and cond).
         let mut carried: Vec<Tensor> = Vec::new();
-        for slot in node.inputs.iter().skip(2) {
+        for slot in node.inputs().iter().skip(2) {
             let vid = slot.ok_or_else(|| {
                 SessionError::Internal(
                     "Loop: an interior loop-carried input is omitted (empty), which ONNX does not \
@@ -1393,7 +1393,7 @@ impl Executor {
             .collect();
         // Loop outputs = carried finals ++ scan outputs. Scan-output count is
         // whatever remains after the carried finals.
-        let num_outputs = node.outputs.len();
+        let num_outputs = node.outputs().len();
         if num_outputs < num_carried {
             return Err(SessionError::Internal(format!(
                 "Loop: node declares {num_outputs} output(s) but has {num_carried} loop-carried \
@@ -1405,7 +1405,7 @@ impl Executor {
         let mut scan_acc: Vec<TensorStackAccumulator> = (0..num_scan)
             .map(|_| TensorStackAccumulator::new())
             .collect();
-        let prepared = self.prepare_subgraph(node.id, "body", resolved, outer_scope, external)?;
+        let prepared = self.prepare_subgraph(node.id(), "body", resolved, outer_scope, external)?;
         let mut iter_tensor = scalar_i64_tensor(0)?;
         let mut cond_tensor = scalar_bool_tensor(cond.unwrap_or(true))?;
 
@@ -1523,8 +1523,8 @@ impl Executor {
     ) -> Result<OptionalTensorSpecs> {
         let body = self
             .graph
-            .subgraphs
-            .get(&(node.id, "body".into()))
+            .subgraphs()
+            .get(&(node.id(), "body".into()))
             .ok_or_else(|| SessionError::ControlFlow {
                 op: "Scan".to_string(),
                 reason: "missing required 'body' subgraph".to_string(),
@@ -1586,7 +1586,7 @@ impl Executor {
             let mut slice_shape = input.shape.clone();
             slice_shape.remove(axis);
             if body.value_shape_is_known(formal)
-                && let Some(shape) = as_static_shape(&body.value(formal).shape())
+                && let Some(shape) = as_static_shape(body.value(formal).shape())
                 && shape != slice_shape
             {
                 return Err(SessionError::ControlFlow {
@@ -1603,14 +1603,14 @@ impl Executor {
         body.outputs()
             .iter()
             .skip(state.len())
-            .zip(node.outputs.iter().skip(state.len()))
+            .zip(node.outputs().iter().skip(state.len()))
             .zip(output_axes)
             .enumerate()
             .map(|(index, ((&body_output, &node_output), &axis))| {
                 let node_output = node_output.ok_or_else(|| SessionError::UnsupportedModel {
                     reason: format!(
                         "Scan node {:?} omits required scan output slot {}",
-                        node.id,
+                        node.id(),
                         state.len() + index
                     ),
                 })?;
@@ -1688,7 +1688,7 @@ impl Executor {
                 ),
             })?;
 
-        let total_inputs = node.inputs.len();
+        let total_inputs = node.inputs().len();
         if total_inputs < num_scan_inputs {
             return Err(SessionError::ControlFlow {
                 op: "Scan".to_string(),
@@ -1698,16 +1698,16 @@ impl Executor {
             });
         }
         let num_state = total_inputs - num_scan_inputs;
-        if node.outputs.len() < num_state {
+        if node.outputs().len() < num_state {
             return Err(SessionError::ControlFlow {
                 op: "Scan".to_string(),
                 reason: format!(
                     "declares {} output(s) but has {num_state} state variable(s)",
-                    node.outputs.len()
+                    node.outputs().len()
                 ),
             });
         }
-        let num_scan_outputs = node.outputs.len() - num_state;
+        let num_scan_outputs = node.outputs().len() - num_state;
         let input_axes_raw = scan_list_attr(node, "scan_input_axes", num_scan_inputs, 0)?;
         let input_directions = scan_list_attr(node, "scan_input_directions", num_scan_inputs, 0)?;
         let output_axes = scan_list_attr(node, "scan_output_axes", num_scan_outputs, 0)?;
@@ -1730,7 +1730,7 @@ impl Executor {
         }
 
         let mut state: Vec<Tensor> = Vec::with_capacity(num_state);
-        for slot in node.inputs.iter().take(num_state) {
+        for slot in node.inputs().iter().take(num_state) {
             let vid = slot.ok_or_else(|| SessionError::ControlFlow {
                 op: "Scan".to_string(),
                 reason: "an initial-state input is omitted (empty), which ONNX does not allow"
@@ -1739,7 +1739,7 @@ impl Executor {
             state.push(self.value_tensor(vid, resolved, external)?);
         }
         let mut scan_inputs: Vec<Tensor> = Vec::with_capacity(num_scan_inputs);
-        for slot in node.inputs.iter().skip(num_state) {
+        for slot in node.inputs().iter().skip(num_state) {
             let vid = slot.ok_or_else(|| SessionError::ControlFlow {
                 op: "Scan".to_string(),
                 reason: "a scan input is omitted (empty), which ONNX does not allow".to_string(),
@@ -1790,7 +1790,7 @@ impl Executor {
         let mut scan_acc: Vec<TensorStackAccumulator> = (0..num_scan_outputs)
             .map(|_| TensorStackAccumulator::new())
             .collect();
-        let prepared = self.prepare_subgraph(node.id, "body", resolved, outer_scope, external)?;
+        let prepared = self.prepare_subgraph(node.id(), "body", resolved, outer_scope, external)?;
         let mut scan_slices = Vec::with_capacity(num_scan_inputs);
         if trip_count != 0 {
             for (index, ((input, &axis), &direction)) in scan_inputs
@@ -2136,7 +2136,7 @@ mod initializer_capture_tests {
 
     fn close(body: &mut Graph, parent: &Graph, weights: &WeightStore) -> Result<()> {
         let names = parent
-            .values
+            .values()
             .iter()
             .filter_map(|(id, value)| value.name.clone().map(|name| (name, id)))
             .collect();
@@ -2177,7 +2177,7 @@ mod initializer_capture_tests {
         drop(parent);
         drop(payload);
         assert_eq!(owner.data.len(), 8);
-        assert_eq!(body.node(NodeId(0)).inputs, [Some(bank)]);
+        assert_eq!(body.node(NodeId(0)).inputs(), [Some(bank)]);
     }
 
     #[test]
@@ -2280,11 +2280,10 @@ mod initializer_capture_tests {
         let (grandchild, bank) = body();
         let mut middle = Graph::new();
         middle
-            .subgraphs
-            .insert((NodeId(0), "body".into()), grandchild);
+            .set_subgraph(NodeId(0), "body", grandchild);
         close(&mut middle, &parent, &WeightStore::new()).unwrap();
         assert!(middle.required_outer_names().is_empty());
-        let mut grandchild = middle.subgraphs[&(NodeId(0), "body".into())].clone();
+        let mut grandchild = middle.subgraphs()[&(NodeId(0), "body".into())].clone();
         close(&mut grandchild, &middle, &WeightStore::new()).unwrap();
         let WeightRef::Inline(owner) = &grandchild.initializers()[&bank] else {
             panic!("inline owner")

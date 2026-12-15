@@ -59,7 +59,7 @@ impl GraphViewCache {
         let topo_nodes = graph
             .topological_order()
             .map_err(|_| IrError::CycleDetected)?;
-        let live_values: Vec<_> = graph.values.keys().collect();
+        let live_values: Vec<_> = graph.values().keys().collect();
 
         let node_lookup_len = topo_nodes
             .iter()
@@ -135,7 +135,7 @@ impl GraphViewCache {
             .collect();
         // Ascending raw node ID plus positional input order preserves the existing
         // public `(NodeId, input slot)` consumer ordering.
-        for (node_id, node_payload) in graph.nodes.iter() {
+        for (node_id, node_payload) in graph.nodes().iter() {
             let node = node_index_by_raw_id[node_id.0 as usize]
                 .expect("every live node must have a dense index");
             for (slot, input) in node_payload.inputs.iter().enumerate() {
@@ -351,7 +351,7 @@ mod tests {
 
     fn chain() -> (Graph, NodeId, NodeId, ValueId, ValueId, ValueId) {
         let mut graph = Graph::new();
-        graph.opset_imports.insert(String::new(), 17);
+        graph.set_opset_import(String::new(), 17);
         let input = graph.create_value(DataType::Float32, static_shape([2]));
         let middle = graph.create_value(DataType::Float32, static_shape([2]));
         let output = graph.create_value(DataType::Float32, static_shape([2]));
@@ -413,7 +413,7 @@ mod tests {
             assert_eq!(view.node(view.node_index(first).unwrap()).device, None);
         }
         let mut graph = frozen.into_graph();
-        graph.node_mut(first).name = "mutated-after-view-dropped".into();
+        graph.node_mut(first).set_name("mutated-after-view-dropped");
         assert_eq!(graph.node(first).name, "mutated-after-view-dropped");
     }
 }

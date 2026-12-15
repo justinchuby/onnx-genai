@@ -216,7 +216,7 @@ impl FusionPattern {
         let (Some(&matmul), Some(&add)) = (matched.nodes.first(), matched.nodes.get(1)) else {
             return false;
         };
-        let Some(mm_out) = graph.node(matmul).outputs[0] else {
+        let Some(mm_out) = graph.node(matmul).outputs()[0] else {
             return false;
         };
         let Some(bias) = graph.node(add).input_values().find(|&v| v != mm_out) else {
@@ -299,14 +299,14 @@ impl FusionPattern {
         fused.attributes = attributes;
         #[cfg(not(test))]
         {
-            fused.domain = CONTRIB_DOMAIN.into();
+            fused.set_domain(CONTRIB_DOMAIN);
         }
         #[cfg(test)]
         {
-            fused.domain = self.replacement_domain.clone();
+            fused.set_domain(self.replacement_domain.clone());
         }
-        if !fused.domain.is_empty() {
-            graph.opset_imports.entry(fused.domain.clone()).or_insert(1);
+        if !fused.domain().is_empty() {
+            graph.ensure_opset_import(fused.domain(), 1);
         }
         Ok(graph.insert_node(fused))
     }
@@ -333,24 +333,24 @@ impl FusionPattern {
         } else {
             sub
         };
-        let x = sub.inputs.first().copied().flatten()?;
-        let mean_out = mean.outputs[0]?;
-        let numerator_out = numerator.outputs[0]?;
-        let std = graph.node(nodes[5]).outputs[0]?;
-        if sub.inputs.as_slice() != [Some(x), Some(mean_out)]
-            || numerator.inputs.as_slice() != [Some(x), Some(mean_out)]
-            || div.inputs.as_slice() != [Some(numerator_out), Some(std)]
+        let x = sub.inputs().first().copied().flatten()?;
+        let mean_out = mean.outputs()[0]?;
+        let numerator_out = numerator.outputs()[0]?;
+        let std = graph.node(nodes[5]).outputs()[0]?;
+        if sub.inputs() != [Some(x), Some(mean_out)]
+            || numerator.inputs() != [Some(x), Some(mean_out)]
+            || div.inputs() != [Some(numerator_out), Some(std)]
         {
             return None;
         }
-        let norm = div.outputs[0]?;
-        let scaled = mul.outputs[0]?;
+        let norm = div.outputs()[0]?;
+        let scaled = mul.outputs()[0]?;
         let scale = mul.input_values().find(|&v| v != norm)?;
         let bias = final_add.input_values().find(|&v| v != scaled)?;
-        let var = variance.outputs[0]?;
+        let var = variance.outputs()[0]?;
         let eps = add_eps.input_values().find(|&v| v != var)?;
-        let diff = sub.outputs.first().copied().flatten()?;
-        let exponent = graph.node(nodes[2]).inputs.get(1).copied().flatten()?;
+        let diff = sub.outputs().first().copied().flatten()?;
+        let exponent = graph.node(nodes[2]).inputs().get(1).copied().flatten()?;
         if read_scalar_const_f32(graph, exponent, diff, ctx) != Some(2.0) {
             return None;
         }
@@ -405,7 +405,7 @@ impl FusionPattern {
     ) -> Option<FusedNodeSpec> {
         let nodes = &matched.nodes;
         let softmax = graph.node(*nodes.first()?);
-        let rank = graph.value(softmax.inputs[0]?).shape().len();
+        let rank = graph.value(softmax.inputs()[0]?).shape().len();
         if rank == 0 {
             return None;
         }
@@ -414,7 +414,7 @@ impl FusionPattern {
         if axis != rank as i64 - 1 {
             return None;
         }
-        let scores = graph.node(nodes[1]).outputs[0]?;
+        let scores = graph.node(nodes[1]).outputs()[0]?;
         let scale = matching::score_multiplier(graph, scores, graph.node(nodes[2]), ctx)?;
         let masked = matched.external_inputs.len() == 4;
         let absorbed = nodes.len() == 4 + usize::from(masked) + 1;
@@ -445,7 +445,7 @@ impl FusionPattern {
         {
             return None;
         }
-        let erf_out = graph.node(nodes[0]).outputs[0]?;
+        let erf_out = graph.node(nodes[0]).outputs()[0]?;
         let one = add.input_values().find(|&v| v != erf_out)?;
         if !approx(read_scalar_const_f32(graph, one, erf_out, ctx)?, 1.0) {
             return None;
@@ -462,7 +462,7 @@ fn reduce_suffix_axis(graph: &Graph, node: &Node, rank: usize, ctx: &PassContext
     let mut axes = if let Some(attribute) = node.attr("axes") {
         attribute.as_ints()?.to_vec()
     } else {
-        read_i64_vector(graph, node.inputs.get(1).copied().flatten()?, ctx)?
+        read_i64_vector(graph, node.inputs().get(1).copied().flatten()?, ctx)?
     };
     if axes.is_empty() {
         return None;
@@ -497,7 +497,7 @@ fn read_i64_vector(graph: &Graph, value: ValueId, ctx: &PassContext) -> Option<V
         );
     }
     let node = graph.node(graph.value(value).producer()?);
-    if node.op_type != "Constant" || !onnx_runtime_ir::is_default_domain(&node.domain) {
+    if node.op_type != "Constant" || !onnx_runtime_ir::is_default_domain(node.domain()) {
         return None;
     }
     if let Some(Attribute::Tensor(tensor)) = node.attr("value") {
@@ -606,7 +606,7 @@ impl OpFusion {
         mut observe_fusion: impl FnMut(&str, ScanCandidateSource, NodeId, &[NodeId], &[NodeId], NodeId),
     ) -> Result<()> {
         for pattern in &self.patterns {
-            let candidates: Vec<u32> = graph.nodes.keys().map(|id| id.0).collect();
+            let candidates: Vec<u32> = graph.nodes().keys().map(|id| id.0).collect();
             let mut cursor = 0;
             let mut revisits = BTreeSet::new();
             let mut prepared = pattern.prepare_matches(graph, ctx)?;

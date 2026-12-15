@@ -1532,7 +1532,7 @@ pub struct QMoEFactory {
 impl KernelFactory for QMoEFactory {
     fn weight_delivery(&self, node: &Node) -> onnx_runtime_ep_api::NodeWeightDelivery {
         onnx_runtime_ep_api::NodeWeightDelivery::Atomic(onnx_runtime_ep_api::AtomicWeightBank::new(
-            (2..node.inputs.len().min(14)).collect(),
+            (2..node.inputs().len().min(14)).collect(),
             onnx_runtime_ep_api::LazyWeightDelivery::PageBeforeExecution {
                 boundary: onnx_runtime_ep_api::LazyWeightBoundary::QMoe,
                 prefetch: false,
@@ -1553,7 +1553,7 @@ impl KernelFactory for QMoEFactory {
     fn create(&self, node: &Node, input_shapes: &[Vec<usize>]) -> Result<Box<dyn Kernel>> {
         let routes_per_row = MoeAttributes::from_node(node)?.k;
         let telemetry = self.telemetry_registry.source_for_current(
-            node.id,
+            node.id(),
             Arc::clone(&self.runtime),
             routes_per_row,
         );
@@ -3445,7 +3445,7 @@ mod tests {
 
     fn node(attrs: &[(&str, Attribute)]) -> Node {
         let mut node = Node::new(NodeId(0), "QMoE", Vec::new(), Vec::new());
-        node.domain = "com.microsoft".into();
+        node.set_domain("com.microsoft");
         for (name, value) in attrs {
             node.attributes.insert((*name).into(), value.clone());
         }

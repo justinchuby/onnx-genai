@@ -11,7 +11,7 @@ use std::{path::Path, sync::Arc};
 fn graph() -> Graph {
     let mut graph = Graph::new();
     graph.ir_version = Some(10);
-    graph.opset_imports.insert(String::new(), 11);
+    graph.set_opset_import(String::new(), 11);
     let n = graph.intern_symbol("n");
     let weights = graph.create_named_value("weights", DataType::Float32, vec![n.into()]);
     graph.add_input(weights);
@@ -52,8 +52,7 @@ fn graph() -> Graph {
     ));
     body.add_output(sum);
     graph
-        .subgraphs
-        .insert((conditional, "then_branch".into()), body);
+        .set_subgraph(conditional, "then_branch", body);
     let mut body = Graph::new();
     let state = body.create_named_value("state", DataType::Float32, static_shape([]));
     let output = body.create_value(DataType::Float32, static_shape([]));
@@ -65,8 +64,7 @@ fn graph() -> Graph {
     ));
     body.add_output(output);
     graph
-        .subgraphs
-        .insert((conditional, "else_branch".into()), body);
+        .set_subgraph(conditional, "else_branch", body);
     graph
 }
 struct Harness {

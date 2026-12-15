@@ -210,7 +210,7 @@ impl ExecutionProvider for PatternGraphEp {
     fn claim_graph(&self, graph: &Graph) -> onnx_runtime_ep_api::Result<Vec<NodeId>> {
         use onnx_runtime_ir::pattern::{MatchBudgetScope, MatchOptions, MatchSession};
         if self.data_dependent_rows {
-            return Ok(graph.nodes.keys().collect());
+            return Ok(graph.nodes().keys().collect());
         }
         if let Some(claims) = &self.claim_override {
             return Ok(claims.clone());
@@ -276,7 +276,7 @@ impl ExecutionProvider for PatternGraphEp {
         ));
         assert_eq!(request.graph.num_nodes(), 3);
         assert_eq!(
-            request.graph.subgraphs.len(),
+            request.graph.subgraphs().len(),
             if request.node.op_type == "If" { 2 } else { 1 }
         );
         assert_eq!(request.inputs.len(), shapes.len());
@@ -373,7 +373,7 @@ impl ExecutionProvider for PatternGraphEp {
 fn if_graph() -> Graph {
     let mut graph = Graph::new();
     graph.ir_version = Some(11);
-    graph.opset_imports.insert(String::new(), 24);
+    graph.set_opset_import(String::new(), 24);
     let n = graph.create_symbol(Some("n".into()));
     let x = graph.create_named_value("x", DataType::Float32, vec![Dim::Symbolic(n)]);
     let condition = graph.create_named_value("condition", DataType::Bool, vec![]);
@@ -422,9 +422,9 @@ fn if_graph() -> Graph {
         body.insert_node(node);
         graph
             .node_mut(owner)
-            .attributes
+            .attributes_mut()
             .insert(name.into(), Attribute::Graph(Box::new(body.clone())));
-        graph.subgraphs.insert((owner, name.into()), body);
+        graph.set_subgraph(owner, name, body);
     }
     graph
 }
@@ -627,7 +627,7 @@ impl Kernel for AccumulatingKernel {
 
 fn accumulating_graph(is_loop: bool, iterations: usize) -> Graph {
     let mut body = Graph::new();
-    body.opset_imports.insert(String::new(), 24);
+    body.set_opset_import(String::new(), 24);
     let state = body.create_named_value("state", DataType::Float32, static_shape([2]));
     let captured = body.create_named_value("captured", DataType::Float32, static_shape([2]));
     let next = body.create_named_value("next", DataType::Float32, static_shape([2]));
@@ -662,7 +662,7 @@ fn accumulating_graph(is_loop: bool, iterations: usize) -> Graph {
     }
     let mut graph = Graph::new();
     graph.ir_version = Some(11);
-    graph.opset_imports.insert(String::new(), 24);
+    graph.set_opset_import(String::new(), 24);
     let initial = graph.create_named_value("initial", DataType::Float32, static_shape([2]));
     let delta = graph.create_named_value("delta", DataType::Float32, static_shape([2]));
     let captured = graph.create_named_value("captured", DataType::Float32, static_shape([2]));
@@ -702,7 +702,7 @@ fn accumulating_graph(is_loop: bool, iterations: usize) -> Graph {
     node.attributes
         .insert("body".into(), Attribute::Graph(Box::new(body.clone())));
     let owner = graph.insert_node(node);
-    graph.subgraphs.insert((owner, "body".into()), body);
+    graph.set_subgraph(owner, "body", body);
     graph.insert_node(Node::new(
         NodeId(0),
         "Identity",
@@ -843,7 +843,7 @@ fn whole_graph_dynamic_outputs_reject_incompatible_external_storage_before_writi
     ] {
         let graph = if_graph();
         let selected = graph
-            .values
+            .values()
             .iter()
             .find(|(_, value)| value.name.as_deref() == Some("selected"))
             .unwrap()
@@ -897,7 +897,7 @@ fn whole_graph_dynamic_outputs_reject_incompatible_external_storage_before_writi
 fn whole_graph_unknown_rank_inputs_follow_runtime_rank_changes() {
     let mut graph = if_graph();
     let unknown = graph
-        .values
+        .values()
         .iter()
         .filter_map(|(id, value)| {
             matches!(value.name.as_deref(), Some("x" | "captured")).then_some(id)
@@ -1169,7 +1169,7 @@ impl Kernel for RowsBoundaryKernel {
 fn data_dependent_claim_boundaries_change_rows_and_recover_in_one_session() {
     use onnx_runtime_ir::{Dim, SymbolId};
     let mut graph = Graph::new();
-    graph.opset_imports.insert(String::new(), 18);
+    graph.set_opset_import(String::new(), 18);
     let x = graph.create_named_value("x", DataType::Float32, vec![Dim::Symbolic(SymbolId(0))]);
     let unique = graph.create_named_value(
         "unique",

@@ -14,7 +14,7 @@ fn model_with_dtypes(
     mask_len: usize,
 ) -> Vec<u8> {
     let mut graph = Graph::new();
-    graph.opset_imports.insert(String::new(), opset);
+    graph.set_opset_import(String::new(), opset);
     let x = graph.create_named_value("X", input_dtype, static_shape([2, 3]));
     let mask = graph.create_named_value("mask", DataType::Bool, static_shape([mask_len]));
     graph.add_input(x);

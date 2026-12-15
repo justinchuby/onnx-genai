@@ -85,11 +85,11 @@ pub fn unsupported_reason(
     input_dtypes: &[DataType],
 ) -> Option<Cow<'static, str>> {
     let fail = |detail: String| Some(Cow::Owned(format!("{OP}: {detail}")));
-    if node.inputs.len() != 5 || node.outputs.len() != 1 {
+    if node.inputs().len() != 5 || node.outputs().len() != 1 {
         return fail(format!(
             "expected 5 inputs and 1 output, got {} inputs and {} outputs",
-            node.inputs.len(),
-            node.outputs.len()
+            node.inputs().len(),
+            node.outputs().len()
         ));
     }
     if shapes.len() < 5 || input_dtypes.len() < 5 {

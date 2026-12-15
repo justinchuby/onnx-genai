@@ -55,7 +55,7 @@ impl GraphBinding<'_> {
         crate::limits::check("nesting_depth", depth, limits.nesting_depth.get())?;
         self.nodes = self
             .nodes
-            .checked_add(graph.nodes.len())
+            .checked_add(graph.nodes().len())
             .ok_or(LoaderError::LoadLimit {
                 limit: "expanded_nodes",
                 requested: usize::MAX,
@@ -65,7 +65,7 @@ impl GraphBinding<'_> {
         let mut ids = graph.initializers().keys().copied().collect::<Vec<_>>();
         ids.sort_unstable();
         for id in ids {
-            let name = graph.values.get(id)
+            let name = graph.values().get(id)
             .ok_or_else(|| LoaderError::GraphBuild(format!("typed initializer {id:?} has no graph value; correct the IR before binding weights")))?
             .name.clone();
             let weight = graph
@@ -146,11 +146,11 @@ impl GraphBinding<'_> {
             requested: usize::MAX,
             maximum: limits.nesting_depth.get(),
         })?;
-        for child in graph.subgraphs.values_mut() {
+        for child in graph.subgraph_values_mut() {
             self.bind_body(child, next_depth, false)?;
         }
-        for node in graph.nodes.values_mut() {
-            for attr in node.attributes.values_mut() {
+        for mut node in graph.nodes_mut() {
+            for attr in node.attributes_mut().values_mut() {
                 match attr {
                     Attribute::Graph(child) => self.bind_body(child, next_depth, false)?,
                     Attribute::Graphs(children) => {

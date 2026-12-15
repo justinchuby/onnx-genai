@@ -41,7 +41,7 @@ pub(super) struct Reduction {
 
 impl Reduction {
     pub(super) fn for_node(node: &Node, opset: u64) -> Option<Self> {
-        if !node.is_default_domain() || node.outputs.len() != 1 {
+        if !node.is_default_domain() || node.outputs().len() != 1 {
             return None;
         }
         let scan_operation = match node.op_type.as_str() {
@@ -50,7 +50,7 @@ impl Reduction {
             _ => None,
         };
         if let Some((operation, minimum)) = scan_operation {
-            if opset < minimum || !matches!(node.inputs.as_slice(), [Some(_), Some(_)]) {
+            if opset < minimum || !matches!(node.inputs(), [Some(_), Some(_)]) {
                 return None;
             }
             let mut scan = Scan {
@@ -80,7 +80,7 @@ impl Reduction {
             "GlobalAveragePool" | "GlobalMaxPool" | "GlobalLpPool"
         );
         if spatial_only {
-            if !matches!(node.inputs.as_slice(), [Some(_)]) {
+            if !matches!(node.inputs(), [Some(_)]) {
                 return None;
             }
             let operation = match node.op_type.as_str() {
@@ -129,9 +129,9 @@ impl Reduction {
             } else {
                 18
             };
-        let runtime_axes = matches!(node.inputs.as_slice(), [Some(_), Some(_)]);
+        let runtime_axes = matches!(node.inputs(), [Some(_), Some(_)]);
         if !matches!(
-            node.inputs.as_slice(),
+            node.inputs(),
             [Some(_)] | [Some(_), None] | [Some(_), Some(_)]
         ) || (runtime_axes && !modern)
         {

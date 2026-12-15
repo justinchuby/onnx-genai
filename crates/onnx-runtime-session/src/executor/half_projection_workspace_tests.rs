@@ -63,8 +63,8 @@ fn half_bytes(count: usize, bits: u16) -> Vec<u8> {
 }
 fn graph() -> Graph {
     let mut graph = Graph::new();
-    graph.opset_imports.insert(String::new(), 17);
-    graph.opset_imports.insert("com.microsoft".into(), 1);
+    graph.set_opset_import(String::new(), 17);
+    graph.set_opset_import("com.microsoft", 1);
     let rows = graph.create_symbol(None);
     let row_shape = |width| vec![Dim::Symbolic(rows), Dim::Static(width)];
     let a = graph.create_named_value("a", DataType::Float16, row_shape(3));
@@ -111,7 +111,7 @@ fn graph() -> Graph {
             vec![Some(left), Some(right), Some(bias)],
             vec![result],
         );
-        node.domain = "com.microsoft".into();
+        node.set_domain("com.microsoft");
         graph.insert_node(node);
     }
     graph

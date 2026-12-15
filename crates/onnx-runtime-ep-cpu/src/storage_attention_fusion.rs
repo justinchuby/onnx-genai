@@ -66,7 +66,7 @@ impl OptimizationPass for StorageAttentionFusion {
                 ))
             })?;
             let mut regions = Vec::new();
-            for (id, _) in graph.nodes.iter() {
+            for (id, _) in graph.nodes().iter() {
                 match recognize(graph, &session, id, precision).map_err(|error| {
                     OptimizerError::Fusion(format!(
                         "{}: storage-boundary recognition failed at node {id:?}: {error}",
@@ -124,13 +124,13 @@ fn fold_sliding_window_masks(graph: &mut Graph) {
             return false;
         };
         let g = graph.node(g_id);
-        if !g.is_default_domain() || g.op_type != "Gather" || g.inputs.len() != 2 {
+        if !g.is_default_domain() || g.op_type != "Gather" || g.inputs().len() != 2 {
             return false;
         }
         if g.attr("axis").and_then(|a| a.as_int()).unwrap_or(0) != 0 {
             return false;
         }
-        let (Some(data), Some(idx)) = (g.inputs[0], g.inputs[1]) else {
+        let (Some(data), Some(idx)) = (g.inputs()[0], g.inputs()[1]) else {
             return false;
         };
         if scalar_i64(graph, idx) != Some(axis_idx) {
@@ -142,16 +142,16 @@ fn fold_sliding_window_masks(graph: &mut Graph) {
         let s = graph.node(s_id);
         s.is_default_domain()
             && s.op_type == "Shape"
-            && s.inputs.first().copied().flatten() == Some(target_val)
+            && s.inputs().first().copied().flatten() == Some(target_val)
             && s.attr("start").is_none()
             && s.attr("end").is_none()
     }
 
     let candidates: Vec<(NodeId, ValueId, i64)> = graph
-        .nodes
+        .nodes()
         .iter()
         .filter_map(|(id, node)| {
-            if node.domain != onnx_runtime_ir::RUNTIME_DOMAIN || node.op_type != OP {
+            if node.domain() != onnx_runtime_ir::RUNTIME_DOMAIN || node.op_type != OP {
                 return None;
             }
             let source_opset = node.attr(SOURCE_OPSET)?.as_int()?;
@@ -164,9 +164,9 @@ fn fold_sliding_window_masks(graph: &mut Graph) {
             if node.attr("left_window_size").is_some() || node.attr("right_window_size").is_some() {
                 return None;
             }
-            let q = node.inputs.first().copied().flatten()?;
-            let mask = node.inputs.get(3).copied().flatten()?;
-            let past_key = node.inputs.get(4).copied().flatten()?;
+            let q = node.inputs().first().copied().flatten()?;
+            let mask = node.inputs().get(3).copied().flatten()?;
+            let past_key = node.inputs().get(4).copied().flatten()?;
             let q_rank = graph.value(q).tensor_shape()?.len();
             let q_seq_axis = match q_rank {
                 3 => 1i64,
@@ -178,11 +178,11 @@ fn fold_sliding_window_masks(graph: &mut Graph) {
             let and_node = graph.node(and_id);
             if !and_node.is_default_domain()
                 || and_node.op_type != "And"
-                || and_node.inputs.len() != 2
+                || and_node.inputs().len() != 2
             {
                 return None;
             }
-            let (a0, a1) = (and_node.inputs[0]?, and_node.inputs[1]?);
+            let (a0, a1) = (and_node.inputs()[0]?, and_node.inputs()[1]?);
             let (n0, n1) = (
                 graph.node(graph.value(a0).producer()?),
                 graph.node(graph.value(a1).producer()?),
@@ -202,11 +202,11 @@ fn fold_sliding_window_masks(graph: &mut Graph) {
             } else {
                 return None;
             };
-            if gt_node.inputs.len() != 2 || le_node.inputs.len() != 2 {
+            if gt_node.inputs().len() != 2 || le_node.inputs().len() != 2 {
                 return None;
             }
-            let (keys_gt, lower_val) = (gt_node.inputs[0]?, gt_node.inputs[1]?);
-            let (keys_le, query_val) = (le_node.inputs[0]?, le_node.inputs[1]?);
+            let (keys_gt, lower_val) = (gt_node.inputs()[0]?, gt_node.inputs()[1]?);
+            let (keys_le, query_val) = (le_node.inputs()[0]?, le_node.inputs()[1]?);
             if keys_gt != keys_le {
                 return None;
             }
@@ -214,14 +214,14 @@ fn fold_sliding_window_masks(graph: &mut Graph) {
             let sub_node = graph.node(graph.value(lower_val).producer()?);
             if !sub_node.is_default_domain()
                 || sub_node.op_type != "Sub"
-                || sub_node.inputs.len() != 2
+                || sub_node.inputs().len() != 2
             {
                 return None;
             }
-            if sub_node.inputs[0]? != query_val {
+            if sub_node.inputs()[0]? != query_val {
                 return None;
             }
-            let width = scalar_i64(graph, sub_node.inputs[1]?)?;
+            let width = scalar_i64(graph, sub_node.inputs()[1]?)?;
             if width <= 0 {
                 return None;
             }
@@ -229,36 +229,36 @@ fn fold_sliding_window_masks(graph: &mut Graph) {
             let unsq_node = graph.node(graph.value(query_val).producer()?);
             if !unsq_node.is_default_domain()
                 || unsq_node.op_type != "Unsqueeze"
-                || unsq_node.inputs.len() != 2
+                || unsq_node.inputs().len() != 2
             {
                 return None;
             }
-            if ints_1(graph, unsq_node.inputs[1]?) != Some(1) {
+            if ints_1(graph, unsq_node.inputs()[1]?) != Some(1) {
                 return None;
             }
-            let q_range = graph.node(graph.value(unsq_node.inputs[0]?).producer()?);
+            let q_range = graph.node(graph.value(unsq_node.inputs()[0]?).producer()?);
             let k_range = graph.node(graph.value(keys_gt).producer()?);
             if !q_range.is_default_domain()
                 || q_range.op_type != "Range"
-                || q_range.inputs.len() != 3
+                || q_range.inputs().len() != 3
                 || !k_range.is_default_domain()
                 || k_range.op_type != "Range"
-                || k_range.inputs.len() != 3
+                || k_range.inputs().len() != 3
             {
                 return None;
             }
             // k_range = Range(0, total, 1), q_range = Range(past_len, total, 1)
-            if scalar_i64(graph, k_range.inputs[0]?) != Some(0)
-                || scalar_i64(graph, k_range.inputs[2]?) != Some(1)
-                || scalar_i64(graph, q_range.inputs[2]?) != Some(1)
+            if scalar_i64(graph, k_range.inputs()[0]?) != Some(0)
+                || scalar_i64(graph, k_range.inputs()[2]?) != Some(1)
+                || scalar_i64(graph, q_range.inputs()[2]?) != Some(1)
             {
                 return None;
             }
-            let total_val = k_range.inputs[1]?;
-            if q_range.inputs[1]? != total_val {
+            let total_val = k_range.inputs()[1]?;
+            if q_range.inputs()[1]? != total_val {
                 return None;
             }
-            let past_len_val = q_range.inputs[0]?;
+            let past_len_val = q_range.inputs()[0]?;
             if !is_shape_gather(graph, past_len_val, past_key, 2) {
                 return None;
             }
@@ -266,11 +266,11 @@ fn fold_sliding_window_masks(graph: &mut Graph) {
             let add_node = graph.node(graph.value(total_val).producer()?);
             if !add_node.is_default_domain()
                 || add_node.op_type != "Add"
-                || add_node.inputs.len() != 2
+                || add_node.inputs().len() != 2
             {
                 return None;
             }
-            let (add0, add1) = (add_node.inputs[0]?, add_node.inputs[1]?);
+            let (add0, add1) = (add_node.inputs()[0]?, add_node.inputs()[1]?);
             let q_len_val = if add0 == past_len_val {
                 add1
             } else if add1 == past_len_val {
@@ -293,15 +293,15 @@ fn fold_sliding_window_masks(graph: &mut Graph) {
         graph.replace_input(node_id, 3, None);
         graph
             .node_mut(node_id)
-            .attributes
+            .attributes_mut()
             .insert("left_window_size".into(), Attribute::Int(left_window));
         dead_roots.push(mask_vid);
     }
     // Collect all value names referenced in nested subgraphs so lexical
     // captures are never mistaken for dead producers during pruning.
     fn collect_subgraph_names(graph: &Graph, out: &mut std::collections::HashSet<String>) {
-        for sub in graph.subgraphs.values() {
-            for val in sub.values.values() {
+        for sub in graph.subgraphs().values() {
+            for val in sub.values().values() {
                 if let Some(name) = &val.name {
                     out.insert(name.clone());
                 }
@@ -318,7 +318,7 @@ fn fold_sliding_window_masks(graph: &mut Graph) {
     // is removed, so we rely on `graph.values.get(vid)` rather than a visited set.
     let mut queue = dead_roots;
     while let Some(vid) = queue.pop() {
-        let Some(val) = graph.values.get(vid) else {
+        let Some(val) = graph.values().get(vid) else {
             continue;
         };
         if graph.outputs().contains(&vid)
@@ -336,18 +336,18 @@ fn fold_sliding_window_masks(graph: &mut Graph) {
         let Some(prod) = graph.try_node(prod_id) else {
             continue;
         };
-        if prod.outputs.iter().flatten().any(|&out_id| {
+        if prod.outputs().iter().flatten().any(|&out_id| {
             graph.outputs().contains(&out_id)
                 || graph.has_uses(out_id)
                 || graph
-                    .values
+                    .values()
                     .get(out_id)
                     .and_then(|v| v.name.as_deref())
                     .is_some_and(|n| captured_names.contains(n))
         }) {
             continue;
         }
-        let upstream: Vec<ValueId> = prod.inputs.iter().flatten().copied().collect();
+        let upstream: Vec<ValueId> = prod.inputs().iter().flatten().copied().collect();
         graph.remove_node(prod_id);
         queue.extend(upstream);
     }
@@ -432,7 +432,7 @@ mod tests {
             vec![q_len],
         ));
         g.node_mut(gq)
-            .attributes
+            .attributes_mut()
             .insert("axis".into(), Attribute::Int(0));
 
         let pk_shape = g.create_named_value("pk_shape", DataType::Int64, vec![]);
@@ -450,7 +450,7 @@ mod tests {
             vec![p_len],
         ));
         g.node_mut(gp)
-            .attributes
+            .attributes_mut()
             .insert("axis".into(), Attribute::Int(0));
 
         let total = g.create_named_value("total", DataType::Int64, vec![]);
@@ -522,7 +522,7 @@ mod tests {
             vec![Some(q), Some(k), Some(v), Some(mask), Some(pk), Some(pv)],
             vec![y, pr_k, pr_v],
         );
-        attn_node.domain = RUNTIME_DOMAIN.into();
+        attn_node.set_domain(RUNTIME_DOMAIN);
         attn_node
             .attributes
             .insert(SOURCE_OPSET.into(), Attribute::Int(25));
@@ -540,7 +540,7 @@ mod tests {
         fold_sliding_window_masks(&mut g);
 
         let attn_node = g.node(attn);
-        assert!(attn_node.inputs[3].is_none(), "mask input must be cleared");
+        assert!(attn_node.inputs()[3].is_none(), "mask input must be cleared");
         assert!(
             matches!(
                 attn_node.attributes.get("left_window_size"),
@@ -549,7 +549,7 @@ mod tests {
             "left_window_size must be width - 1 = 255"
         );
         assert_eq!(
-            g.nodes.len(),
+            g.nodes().len(),
             1,
             "all dead SlidingWindowMask nodes must be pruned"
         );

@@ -353,7 +353,7 @@ fn skip_norm_workspace_bf16_broadcast_holes_capture_and_failure_revoke_warm_proo
             Some(onnx_runtime_ir::ValueId(6)),
         ],
     );
-    node.domain = "com.microsoft".into();
+    node.set_domain("com.microsoft");
     let shapes = facts.map(|input| onnx_runtime_ir::static_shape(input.shape.iter().copied()));
     let dtypes = facts.map(|input| input.dtype);
     let claim = ep.supports_op(&node, 1, &shapes, &dtypes, &[]);

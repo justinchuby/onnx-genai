@@ -355,10 +355,10 @@ fn unsupported_reason(
         Err(error) => return Some(Cow::Owned(error.to_string())),
     };
 
-    if shapes.len() != node.inputs.len() || input_dtypes.len() != node.inputs.len() {
+    if shapes.len() != node.inputs().len() || input_dtypes.len() != node.inputs().len() {
         return Some(Cow::Owned(format!(
             "{OP}: claim metadata must cover all {} positional inputs (got {} shapes and {} dtypes)",
-            node.inputs.len(),
+            node.inputs().len(),
             shapes.len(),
             input_dtypes.len()
         )));
@@ -557,7 +557,7 @@ fn validate_attention_bias_claim(
     shapes: &[Shape],
     input_dtypes: &[DataType],
 ) -> std::result::Result<(), String> {
-    if !node.inputs.get(19).is_some_and(Option::is_some) {
+    if !node.inputs().get(19).is_some_and(Option::is_some) {
         return Ok(());
     }
 
@@ -2851,20 +2851,20 @@ fn accumulate_value(
 }
 
 fn validate_frozen_v1_schema(node: &Node) -> Result<()> {
-    if !(FROZEN_V1_REQUIRED_INPUTS..=FROZEN_V1_MAX_INPUTS).contains(&node.inputs.len()) {
+    if !(FROZEN_V1_REQUIRED_INPUTS..=FROZEN_V1_MAX_INPUTS).contains(&node.inputs().len()) {
         return Err(error(format!(
             "frozen v1 requires {FROZEN_V1_REQUIRED_INPUTS}..={FROZEN_V1_MAX_INPUTS} positional inputs, got {}",
-            node.inputs.len()
+            node.inputs().len()
         )));
     }
-    if !(FROZEN_V1_REQUIRED_OUTPUTS..=FROZEN_V1_MAX_OUTPUTS).contains(&node.outputs.len()) {
+    if !(FROZEN_V1_REQUIRED_OUTPUTS..=FROZEN_V1_MAX_OUTPUTS).contains(&node.outputs().len()) {
         return Err(error(format!(
             "frozen v1 requires {FROZEN_V1_REQUIRED_OUTPUTS}..={FROZEN_V1_MAX_OUTPUTS} outputs, got {}",
-            node.outputs.len()
+            node.outputs().len()
         )));
     }
     for (index, name) in FROZEN_V1_REQUIRED_INPUT_NAMES.iter().enumerate() {
-        if node.inputs[index].is_none() {
+        if node.inputs()[index].is_none() {
             return Err(error(format!(
                 "required frozen-v1 input {index} ('{name}') is omitted"
             )));
@@ -2876,28 +2876,28 @@ fn validate_frozen_v1_schema(node: &Node) -> Result<()> {
 fn validate_ratio_specific_v1_schema(node: &Node, compression_ratio: usize) -> Result<()> {
     match compression_ratio {
         4 => {
-            if node.inputs.len() < 19 || node.inputs[11..19].iter().any(Option::is_none) {
+            if node.inputs().len() < 19 || node.inputs()[11..19].iter().any(Option::is_none) {
                 return Err(error(
                     "ratio-4 requires all eight positional index inputs (11..=18)",
                 ));
             }
-            if !(5..=6).contains(&node.outputs.len()) {
+            if !(5..=6).contains(&node.outputs().len()) {
                 return Err(error(format!(
                     "ratio-4 requires 5 or 6 outputs, got {}",
-                    node.outputs.len()
+                    node.outputs().len()
                 )));
             }
         }
         128 => {
-            if node.inputs.iter().skip(11).take(8).any(Option::is_some) {
+            if node.inputs().iter().skip(11).take(8).any(Option::is_some) {
                 return Err(unsupported(
                     "ratio-4-only inputs (11..=18) are not supported by the ratio-128 stateful path",
                 ));
             }
-            if node.outputs.len() != FROZEN_V1_REQUIRED_OUTPUTS {
+            if node.outputs().len() != FROZEN_V1_REQUIRED_OUTPUTS {
                 return Err(unsupported(format!(
                     "ratio-128 supports exactly {FROZEN_V1_REQUIRED_OUTPUTS} outputs, got {}",
-                    node.outputs.len()
+                    node.outputs().len()
                 )));
             }
         }
@@ -3478,7 +3478,7 @@ mod tests {
         shapes: &[Vec<usize>],
     ) -> Result<Box<dyn Kernel>> {
         let mut graph = Graph::new();
-        graph.opset_imports.insert("pkg.nxrt._private".into(), 1);
+        graph.set_opset_import("pkg.nxrt._private", 1);
         let cache_dtype = if cache_format.unwrap_or("f32") == "f32" {
             DataType::Float32
         } else {
@@ -3503,7 +3503,7 @@ mod tests {
             static_shape(shapes[0].iter().copied()),
         );
         let mut node = onnx_runtime_ir::Node::new(NodeId(0), OP, inputs, vec![output]);
-        node.domain = "pkg.nxrt._private".into();
+        node.set_domain("pkg.nxrt._private");
         node.attributes
             .insert("num_heads".into(), Attribute::Int(shapes[0][2] as i64));
         node.attributes
@@ -3554,7 +3554,7 @@ mod tests {
             })
             .collect();
         let mut node = Node::new(NodeId(0), OP, inputs, outputs);
-        node.domain = "pkg.nxrt._private".into();
+        node.set_domain("pkg.nxrt._private");
         node.attributes
             .insert("num_heads".into(), Attribute::Int(1));
         node.attributes
@@ -3642,7 +3642,7 @@ mod tests {
             sink,
         ];
         let mut graph = Graph::new();
-        graph.opset_imports.insert("pkg.nxrt._private".into(), 1);
+        graph.set_opset_import("pkg.nxrt._private", 1);
         let node_inputs = FROZEN_V1_REQUIRED_INPUT_NAMES
             .iter()
             .zip(inputs)
@@ -3673,7 +3673,7 @@ mod tests {
             ),
         ];
         let mut node = Node::new(NodeId(0), OP, node_inputs, outputs.to_vec());
-        node.domain = "pkg.nxrt._private".into();
+        node.set_domain("pkg.nxrt._private");
         node.attributes
             .insert("num_heads".into(), Attribute::Int(query.shape[2] as i64));
         node.attributes
@@ -3760,7 +3760,7 @@ mod tests {
             past_index_carry,
         ];
         let mut graph = Graph::new();
-        graph.opset_imports.insert("pkg.nxrt._private".into(), 1);
+        graph.set_opset_import("pkg.nxrt._private", 1);
         let names = [
             "query",
             "current_kv",
@@ -3833,7 +3833,7 @@ mod tests {
             ),
         ];
         let mut node = Node::new(NodeId(0), OP, node_inputs, outputs.to_vec());
-        node.domain = "pkg.nxrt._private".into();
+        node.set_domain("pkg.nxrt._private");
         node.attributes
             .insert("num_heads".into(), Attribute::Int(query.shape[2] as i64));
         node.attributes

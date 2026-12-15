@@ -2541,7 +2541,7 @@ mod tests {
 
     fn kernel(attrs: &[(&str, Attribute)]) -> Box<dyn Kernel> {
         let mut graph = Graph::new();
-        graph.opset_imports.insert("com.microsoft".into(), 1);
+        graph.set_opset_import("com.microsoft", 1);
         let inputs = [
             ("query", DataType::Float32, vec![1, 1, 8]),
             ("key", DataType::Float32, vec![1, 1, 4]),
@@ -2560,7 +2560,7 @@ mod tests {
         .collect();
         let output = graph.create_named_value("output", DataType::Float32, static_shape([1, 1, 8]));
         let mut node = Node::new(NodeId(0), "GroupQueryAttention", inputs, vec![output]);
-        node.domain = "com.microsoft".into();
+        node.set_domain("com.microsoft");
         for (name, value) in attrs {
             node.attributes.insert((*name).into(), value.clone());
         }

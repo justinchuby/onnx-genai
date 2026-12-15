@@ -5,7 +5,7 @@ use onnx_runtime_session::{InferenceSession, Tensor};
 
 fn graph(opset: u64) -> Graph {
     let mut graph = Graph::new();
-    graph.opset_imports.insert(String::new(), opset);
+    graph.set_opset_import(String::new(), opset);
     graph
 }
 
@@ -400,11 +400,9 @@ fn control_flow_declines_managed_string_outputs_without_panicking() {
     let output = model.create_named_value("output", DataType::String, static_shape([]));
     let if_node = node(&mut model, "If", &[condition], &[output], &[]);
     model
-        .subgraphs
-        .insert((if_node, "then_branch".into()), branch.clone());
+        .set_subgraph(if_node, "then_branch", branch.clone());
     model
-        .subgraphs
-        .insert((if_node, "else_branch".into()), branch);
+        .set_subgraph(if_node, "else_branch", branch);
     model.add_output(output);
     let condition = Tensor::from_raw(DataType::Bool, vec![], &[1]).unwrap();
     let error = match InferenceSession::from_graph(model) {

@@ -194,7 +194,7 @@ mod tests {
             )?,
         );
         let mut graph = onnx_runtime_ir::Graph::new();
-        graph.opset_imports.insert(String::new(), 17);
+        graph.set_opset_import(String::new(), 17);
         let input = graph.create_named_value(
             "input",
             onnx_runtime_ir::DataType::Uint8,

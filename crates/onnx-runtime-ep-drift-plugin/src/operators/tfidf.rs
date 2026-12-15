@@ -233,8 +233,8 @@ impl Vocabulary {
 
 pub(super) fn admit(node: &Node, opset: u64, shapes: &[Shape], dtypes: &[DataType]) -> Result<()> {
     if opset < 9
-        || !matches!(node.inputs.as_slice(), [Some(_)])
-        || !matches!(node.outputs.as_slice(), [Some(_)])
+        || !matches!(node.inputs(), [Some(_)])
+        || !matches!(node.outputs(), [Some(_)])
         || !matches!(dtypes, [DataType::Int32 | DataType::Int64])
         || !matches!(shapes, [shape] if (1..=2).contains(&shape.len()))
     {

@@ -346,14 +346,14 @@ impl CpuExecutionProvider {
         let Some(factory) = self
             .context
             .registry
-            .lookup(&node.op_type, &node.domain, opset)
+            .lookup(&node.op_type, node.domain(), opset)
         else {
             return Ok(None);
         };
         let builder = factory.expert_program(graph, node).map_err(|source| {
             EpError::KernelFailed(format!(
                 "expert program export for node #{} {}::{}: {source}",
-                node.id.0, node.domain, node.op_type
+                node.id().0, node.domain(), node.op_type
             ))
         })?;
         if let (Some(builder), Some(target)) = (&builder, &self.expert_target)
@@ -364,7 +364,7 @@ impl CpuExecutionProvider {
         {
             return Err(EpError::KernelFailed(format!(
                 "node #{} expert placement {:?} is outside 0..{}; select global expert IDs valid for this node",
-                node.id.0,
+                node.id().0,
                 target.eligible_experts,
                 builder.experts()
             )));
@@ -713,7 +713,7 @@ impl ExecutionProvider for CpuExecutionProvider {
             None => Ok(Vec::new()),
         }?;
         if self.expert_target.is_some() {
-            for (id, node) in graph.nodes.iter() {
+            for (id, node) in graph.nodes().iter() {
                 if self.expert_builder(graph, node)?.is_some() && !claims.contains(&id) {
                     claims.push(id);
                 }
@@ -731,12 +731,12 @@ impl ExecutionProvider for CpuExecutionProvider {
         if let Some(target) = &self.expert_target
             && let Some(builder) = self.expert_builder(request.graph, request.node)?
         {
-            if request.inputs != request.node.inputs.as_slice()
+            if request.inputs != request.node.inputs()
                 || shapes.len() != request.inputs.len()
             {
                 return Err(EpError::KernelFailed(format!(
                     "expert node #{} requires its original positional input boundary and matching shapes; preserve the selected factory's input slots",
-                    request.node.id.0
+                    request.node.id().0
                 )));
             }
             let graph = builder.graph();
@@ -770,7 +770,7 @@ impl ExecutionProvider for CpuExecutionProvider {
             );
         }
         let compiler = self.graph_compiler.as_ref().ok_or_else(|| EpError::KernelFailed(format!(
-            "CPU graph node #{} has no compiler; install a GraphKernelCompiler before claiming graph-backed nodes", request.node.id.0
+            "CPU graph node #{} has no compiler; install a GraphKernelCompiler before claiming graph-backed nodes", request.node.id().0
         )))?;
         compiler.compile(request, self.fork_for_native_execution()?, shapes, opset)
     }
@@ -794,7 +794,7 @@ impl ExecutionProvider for CpuExecutionProvider {
         node: &Node,
         opset: u64,
     ) -> Result<Option<Box<dyn onnx_runtime_ep_api::NodeRunState>>> {
-        let factory = self.context.registry.lookup(&node.op_type, &node.domain, opset)
+        let factory = self.context.registry.lookup(&node.op_type, node.domain(), opset)
             .ok_or_else(|| EpError::KernelFailed(format!(
                 "CPU semantic-state inventory has no factory for node '{}' ({} opset{}); use a supported registered operator",
                 node.name, node.op_type, opset
@@ -805,7 +805,7 @@ impl ExecutionProvider for CpuExecutionProvider {
     fn weight_delivery(&self, node: &Node, opset: u64) -> onnx_runtime_ep_api::NodeWeightDelivery {
         self.context
             .registry
-            .lookup(&node.op_type, &node.domain, opset)
+            .lookup(&node.op_type, node.domain(), opset)
             .map_or(
                 onnx_runtime_ep_api::NodeWeightDelivery::Resident,
                 |factory| factory.weight_delivery(node),
@@ -821,7 +821,7 @@ impl ExecutionProvider for CpuExecutionProvider {
     ) -> Result<Option<std::sync::Arc<dyn std::any::Any + Send + Sync>>> {
         self.context
             .registry
-            .lookup(&node.op_type, &node.domain, opset)
+            .lookup(&node.op_type, node.domain(), opset)
             .map_or(Ok(None), |factory| {
                 factory.prepare_static_constants(node, constant_inputs, constants)
             })
@@ -894,16 +894,16 @@ impl ExecutionProvider for CpuExecutionProvider {
         // accepts standard default-domain (`""`/`ai.onnx`) ops and any contrib
         // ops (e.g. fused `com.microsoft` ops) the registry knows, without a
         // hardcoded op/domain whitelist.
-        let domain = if op.domain.is_empty() {
+        let domain = if op.domain().is_empty() {
             "ai.onnx"
         } else {
-            &op.domain
+            op.domain()
         };
-        let Some(factory) = self.context.registry.lookup(&op.op_type, &op.domain, opset) else {
+        let Some(factory) = self.context.registry.lookup(&op.op_type, op.domain(), opset) else {
             if let Some(since) = self
                 .context
                 .registry
-                .earliest_since_version(&op.op_type, &op.domain)
+                .earliest_since_version(&op.op_type, op.domain())
             {
                 deny!(
                     "no handler for {}::{} at opset {} — this EP registers {} since opset {} (or: add a claim+handler)",
@@ -944,7 +944,7 @@ impl ExecutionProvider for CpuExecutionProvider {
             return KernelMatch::unsupported(reason);
         }
         if let Some(reason) = input_dtypes.first().and_then(|&dtype| {
-            onnx_runtime_ir::trig::bf16_unsupported_reason(&op.op_type, &op.domain, opset, dtype)
+            onnx_runtime_ir::trig::bf16_unsupported_reason(&op.op_type, op.domain(), opset, dtype)
         }) {
             return KernelMatch::unsupported(reason);
         }
@@ -955,7 +955,7 @@ impl ExecutionProvider for CpuExecutionProvider {
         }
         if self.standalone
             && op.op_type == "Celu"
-            && onnx_runtime_ir::is_default_domain(&op.domain)
+            && onnx_runtime_ir::is_default_domain(op.domain())
             && let Some(&dtype) = input_dtypes.first()
         {
             let allowed = crate::kernels::supported_dtypes_for_op("Celu", "");
@@ -977,7 +977,7 @@ impl ExecutionProvider for CpuExecutionProvider {
         }
         if self.standalone
             && op.op_type == "Mod"
-            && onnx_runtime_ir::is_default_domain(&op.domain)
+            && onnx_runtime_ir::is_default_domain(op.domain())
             && let Err(reason) = onnx_runtime_ir::modulo::ModMode::parse(op).and_then(|mode| {
                 input_dtypes
                     .first()
@@ -987,7 +987,7 @@ impl ExecutionProvider for CpuExecutionProvider {
             deny!("Mod: {reason}");
         }
         if op.op_type == "Equal"
-            && onnx_runtime_ir::is_default_domain(&op.domain)
+            && onnx_runtime_ir::is_default_domain(op.domain())
             && input_dtypes.contains(&DataType::String)
         {
             let since = crate::kernels::logical::EQUAL_STRING_SINCE;
@@ -1023,7 +1023,7 @@ impl ExecutionProvider for CpuExecutionProvider {
             return KernelMatch::unsupported(reason);
         }
         if op.op_type == onnx_runtime_ir::packed_matmul::OP
-            && op.domain == onnx_runtime_ir::RUNTIME_DOMAIN
+            && op.domain() == onnx_runtime_ir::RUNTIME_DOMAIN
             && let Some(shape) = shapes.first()
             && !shape.is_empty()
             && shape.len() != 2
@@ -1033,21 +1033,21 @@ impl ExecutionProvider for CpuExecutionProvider {
             );
         }
         if op.op_type == "DequantizePacked"
-            && onnx_runtime_ir::is_default_domain(&op.domain)
+            && onnx_runtime_ir::is_default_domain(op.domain())
             && let Err(reason) =
                 onnx_runtime_ir::dequantize_packed::validate_claim(op, shapes, input_dtypes)
         {
             deny!("DequantizePacked: {reason}");
         }
         if op.op_type == "Dropout"
-            && onnx_runtime_ir::is_default_domain(&op.domain)
+            && onnx_runtime_ir::is_default_domain(op.domain())
             && let Err(reason) =
                 onnx_runtime_ir::dropout::validate_claim(op, opset, shapes, input_dtypes)
         {
             deny!("Dropout: {reason}");
         }
         if op.op_type == "InstanceNormalization"
-            && onnx_runtime_ir::is_default_domain(&op.domain)
+            && onnx_runtime_ir::is_default_domain(op.domain())
             && opset < 22
             && input_dtypes.first() == Some(&DataType::BFloat16)
         {
@@ -1056,14 +1056,14 @@ impl ExecutionProvider for CpuExecutionProvider {
             );
         }
         if op.op_type == "OneHot"
-            && onnx_runtime_ir::is_default_domain(&op.domain)
+            && onnx_runtime_ir::is_default_domain(op.domain())
             && let Err(reason) =
                 onnx_runtime_ep_api::one_hot::validate_values_dtype(opset, input_dtypes)
         {
             deny!("OneHot: {reason}");
         }
         if op.op_type == "EyeLike"
-            && onnx_runtime_ir::is_default_domain(&op.domain)
+            && onnx_runtime_ir::is_default_domain(op.domain())
             && let Err(reason) =
                 onnx_runtime_ir::eye_like::validate_claim(op, opset, shapes, input_dtypes)
         {
@@ -1071,7 +1071,7 @@ impl ExecutionProvider for CpuExecutionProvider {
         }
         // The numeric extrema kernel predates BOOL, which entered both schemas in opset 20.
         if opset < 20
-            && onnx_runtime_ir::is_default_domain(&op.domain)
+            && onnx_runtime_ir::is_default_domain(op.domain())
             && matches!(op.op_type.as_str(), "ReduceMax" | "ReduceMin")
             && input_dtypes.first() == Some(&DataType::Bool)
         {
@@ -1081,7 +1081,7 @@ impl ExecutionProvider for CpuExecutionProvider {
             );
         }
         if opset >= 28
-            && onnx_runtime_ir::is_default_domain(&op.domain)
+            && onnx_runtime_ir::is_default_domain(op.domain())
             && matches!(op.op_type.as_str(), "ReduceLogSum" | "ReduceLogSumExp")
             && let Some(&dtype) = input_dtypes.first()
             && !matches!(
@@ -1142,7 +1142,7 @@ impl ExecutionProvider for CpuExecutionProvider {
             return KernelMatch::unsupported(reason);
         }
         if op.op_type == "GatherND"
-            && (op.domain.is_empty() || op.domain == "ai.onnx")
+            && (op.domain().is_empty() || op.domain() == "ai.onnx")
             && let Some(&dtype) = input_dtypes.get(1)
             && let Err(reason) =
                 onnx_runtime_ir::scatter::validate_nd_index_type("GatherND", opset, dtype)
@@ -1151,7 +1151,7 @@ impl ExecutionProvider for CpuExecutionProvider {
         }
         // The reference kernels produce contiguous row-major outputs and accept
         // strided inputs, so no input layout is required.
-        let output_layouts = vec![TensorLayout::contiguous(); op.outputs.len()];
+        let output_layouts = vec![TensorLayout::contiguous(); op.outputs().len()];
         // Report *structure only*, never a machine rate (issue #995). The EP
         // knows how many bytes this node reads from its real dtypes and shapes;
         // it does NOT know this host's memory bandwidth, FLOP/s, or launch
@@ -1169,7 +1169,7 @@ impl ExecutionProvider for CpuExecutionProvider {
             workspace_planning: self
                 .context
                 .registry
-                .workspace_planning(&op.op_type, &op.domain, opset)
+                .workspace_planning(&op.op_type, op.domain(), opset)
                 .expect("supported kernel has a versioned registration"),
             cost,
             required_input_layouts: None,
@@ -1188,7 +1188,7 @@ impl ExecutionProvider for CpuExecutionProvider {
         let Some(factory) = self
             .context
             .registry
-            .lookup(&node.op_type, &node.domain, opset)
+            .lookup(&node.op_type, node.domain(), opset)
         else {
             return Ok(Vec::new());
         };
@@ -1203,12 +1203,12 @@ impl ExecutionProvider for CpuExecutionProvider {
         let factory = self
             .context
             .registry
-            .lookup(&op.op_type, &op.domain, opset)
+            .lookup(&op.op_type, op.domain(), opset)
             .ok_or_else(|| EpError::NoEpForOp {
-                domain: if op.domain.is_empty() {
+                domain: if op.domain().is_empty() {
                     "ai.onnx".to_string()
                 } else {
-                    op.domain.clone()
+                    op.domain().to_owned()
                 },
                 op_type: op.op_type.clone(),
                 opset,
@@ -1734,7 +1734,7 @@ mod tests {
             (0..3).map(|id| Some(ValueId(id))).collect(),
             vec![ValueId(3)],
         );
-        node.domain = onnx_runtime_ir::RUNTIME_DOMAIN.into();
+        node.set_domain(onnx_runtime_ir::RUNTIME_DOMAIN);
         node.version = Some(1);
         node.attributes
             .insert(SOURCE_OPSET.into(), Attribute::Int(25));
@@ -1779,7 +1779,7 @@ mod tests {
         );
 
         node.op_type = "Attention".into();
-        node.domain.clear();
+        node.set_domain("");
         node.version = Some(25);
         node.attributes.clear();
         let claim = ep.supports_op(&node, 25, &shapes, &[DataType::Float32; 3], &[]);
@@ -1830,7 +1830,7 @@ mod tests {
                 node: &Node,
             ) -> Result<Vec<ExpertBankMetadata>> {
                 Ok(vec![ExpertBankMetadata {
-                    value: node.inputs[0].unwrap(),
+                    value: node.inputs()[0].unwrap(),
                     layout: ExpertTensorLayout {
                         version: 1,
                         source_shape: vec![1],
@@ -1875,7 +1875,7 @@ mod tests {
             vec![Some(value)],
             vec![],
         );
-        node.domain = "test.expert".into();
+        node.set_domain("test.expert");
         assert!(
             provider
                 .expert_bank_metadata(&graph, &node)
@@ -1889,7 +1889,7 @@ mod tests {
             (7, Some(5)),
             (8, None),
         ] {
-            graph.opset_imports.insert(node.domain.clone(), opset);
+            graph.set_opset_import(node.domain(), opset);
             assert_eq!(
                 provider
                     .weight_delivery(&node, graph.effective_opset(&node).unwrap())
@@ -2086,7 +2086,7 @@ mod tests {
             ("pkg.nxrt._private", 3, Some(7)),
         ] {
             let mut node = Node::new(onnx_runtime_ir::NodeId(0), "ConstantProbe", vec![], vec![]);
-            node.domain = domain.into();
+            node.set_domain(domain);
             let state = provider
                 .prepare_static_constants(&node, opset, &[false, true], &constants)
                 .unwrap();
@@ -2219,7 +2219,7 @@ mod tests {
             })
             .collect();
         let mut node = Node::new(NodeId(0), "CompressedSparseAttention", inputs, outputs);
-        node.domain = "pkg.nxrt._private".into();
+        node.set_domain("pkg.nxrt._private");
         node.attributes
             .insert("num_heads".into(), Attribute::Int(1));
         node.attributes
@@ -2704,7 +2704,7 @@ mod tests {
     #[test]
     fn graph_view_capabilities_follow_the_cpu_kernel_registry() {
         let mut graph = Graph::new();
-        graph.opset_imports.insert(String::new(), 17);
+        graph.set_opset_import(String::new(), 17);
         let input = graph.create_value(DataType::Float32, static_shape([2]));
         let add_out = graph.create_value(DataType::Float32, static_shape([2]));
         let custom_out = graph.create_value(DataType::Float32, static_shape([2]));
@@ -3068,7 +3068,7 @@ mod tests {
 
         for (op, domain, opset, (attr, value), extra) in cases {
             let mut node = Node::new(NodeId(0), *op, vec![], vec![]);
-            node.domain = (*domain).into();
+            node.set_domain(*domain);
             for (name, extra_value) in *extra {
                 node.attributes.insert((*name).into(), extra_value.clone());
             }
@@ -3111,7 +3111,7 @@ mod tests {
         let output =
             graph.create_named_value("output".to_string(), DataType::Float32, static_shape([]));
         let mut node = Node::new(NodeId(0), "PackedMultiHeadAttention", inputs, vec![output]);
-        node.domain = "com.microsoft".into();
+        node.set_domain("com.microsoft");
         node.attributes
             .insert("num_heads".into(), Attribute::Int(2));
         node.attributes
@@ -3204,7 +3204,7 @@ mod tests {
             );
         }
         let mut node = Node::new(NodeId(0), "FactoryMetadataProbe", vec![], vec![]);
-        node.domain = "pkg.claim".into();
+        node.set_domain("pkg.claim");
         node.attributes
             .insert("marker".into(), onnx_runtime_ir::Attribute::Int(42));
         for opset in [1, 12, 13, 29] {
@@ -3230,7 +3230,7 @@ mod tests {
             Box::new(NoGate),
         );
         let mut node = Node::new(NodeId(1), "NoExtraGate", vec![], vec![]);
-        node.domain = "pkg.claim".into();
+        node.set_domain("pkg.claim");
         assert!(ep.supports_op(&node, 1, &[], &[], &[]).is_supported());
     }
 
@@ -3367,7 +3367,7 @@ mod tests {
         for domain in ["", "ai.onnx"] {
             let ep = CpuExecutionProvider::new().unwrap();
             let mut node = Node::new(NodeId(0), "STFT", vec![], vec![]);
-            node.domain = domain.into();
+            node.set_domain(domain);
             let unsupported =
                 ep.supports_op(&node, 17, &[], &[DataType::Float64, DataType::Int64], &[]);
             let reason = unsupported
@@ -3447,7 +3447,7 @@ mod tests {
             onnx_runtime_ir::static_shape([1, 2, 3, 3]),
         ];
         for domain in ["", "ai.onnx"] {
-            node.domain = domain.into();
+            node.set_domain(domain);
             let old = ep.supports_op(&node, 19, &shapes, &[DataType::BFloat16; 3], &[]);
             let reason = old.reason().expect("BF16 entered DeformConv at opset 22");
             assert!(reason.contains("bfloat16 requires opset 22+"), "{reason}");
@@ -3465,9 +3465,9 @@ mod tests {
             !ep.supports_op(&node, 19, &partial, &[DataType::Float32; 3], &[])
                 .is_supported()
         );
-        node.inputs.push(Some(onnx_runtime_ir::ValueId(4)));
-        node.inputs.push(Some(onnx_runtime_ir::ValueId(5)));
-        node.inputs.push(Some(onnx_runtime_ir::ValueId(6)));
+        node.push_input(Some(onnx_runtime_ir::ValueId(4)));
+        node.push_input(Some(onnx_runtime_ir::ValueId(5)));
+        node.push_input(Some(onnx_runtime_ir::ValueId(6)));
         assert!(
             !ep.supports_op(&node, 19, &[], &[DataType::Float32; 6], &[])
                 .is_supported()
@@ -3672,7 +3672,7 @@ mod tests {
     fn supports_op_rejects_malformed_csa_ratio_specific_arity() {
         let ep = CpuExecutionProvider::new().unwrap();
         let mut ratio4_missing_index = stateful_csa_node(4, 19, 5);
-        ratio4_missing_index.inputs[17] = None;
+        ratio4_missing_index.set_input(17, None);
         for (node, expected) in [
             (
                 ratio4_missing_index,
@@ -3720,7 +3720,7 @@ mod tests {
             static_shape([]),
         );
         let mut node = Node::new(NodeId(0), "DsaIndexSelect", inputs, vec![output]);
-        node.domain = "pkg.nxrt._private".into();
+        node.set_domain("pkg.nxrt._private");
         node.attributes.insert("top_k".into(), Attribute::Int(2));
         node.attributes
             .insert("scale".into(), Attribute::Float(1.0));
@@ -3848,7 +3848,7 @@ mod tests {
             vec![],
             vec![],
         );
-        fused.domain = "com.microsoft".to_string();
+        fused.set_domain("com.microsoft");
         assert!(ep.supports_op(&fused, 1, &[], &[], &[]).is_supported());
         assert!(ep.get_kernel(&fused, &[], 1).is_ok());
 
@@ -3860,14 +3860,14 @@ mod tests {
             vec![],
             vec![],
         );
-        fmb.domain = "com.microsoft".to_string();
+        fmb.set_domain("com.microsoft");
         assert!(ep.supports_op(&fmb, 1, &[], &[], &[]).is_supported());
         assert!(ep.get_kernel(&fmb, &[], 1).is_ok());
 
         // The fused `FusedGemm` (MatMul+Add+Relu) now has a contrib-domain
         // kernel too, so it is supported and instantiable.
         let mut fg = Node::new(onnx_runtime_ir::NodeId(2), "FusedGemm", vec![], vec![]);
-        fg.domain = "com.microsoft".to_string();
+        fg.set_domain("com.microsoft");
         assert!(ep.supports_op(&fg, 1, &[], &[], &[]).is_supported());
         assert!(ep.get_kernel(&fg, &[], 1).is_ok());
 
@@ -3875,7 +3875,7 @@ mod tests {
         // domain; its factory needs the synthesized `scale` attribute to
         // instantiate.
         let mut fa = Node::new(onnx_runtime_ir::NodeId(4), "FusedAttention", vec![], vec![]);
-        fa.domain = "com.microsoft".to_string();
+        fa.set_domain("com.microsoft");
         assert!(ep.supports_op(&fa, 1, &[], &[], &[]).is_supported());
         fa.attributes
             .insert("scale".to_string(), onnx_runtime_ir::Attribute::Float(0.5));
@@ -3889,7 +3889,7 @@ mod tests {
             vec![],
             vec![],
         );
-        unknown.domain = "com.microsoft".to_string();
+        unknown.set_domain("com.microsoft");
         assert!(!ep.supports_op(&unknown, 1, &[], &[], &[]).is_supported());
     }
     #[test]
@@ -3937,7 +3937,7 @@ mod graph_execution_context_tests {
                 leaf.claim_graph(graph)?.is_empty(),
                 "leaf query cannot recurse into this compiler"
             );
-            Ok(graph.nodes.keys().collect())
+            Ok(graph.nodes().keys().collect())
         }
         fn compile(
             &self,

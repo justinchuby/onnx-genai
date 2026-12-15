@@ -10,7 +10,7 @@ pub fn infer_space_depth(ctx: &mut InferenceContext) -> Result<(), ShapeInferErr
         op: node.op_type.clone(),
         detail,
     };
-    let params = SpaceDepth::parse(node, ctx.opset(&node.domain)).map_err(invalid)?;
+    let params = SpaceDepth::parse(node, ctx.opset(node.domain())).map_err(invalid)?;
     let Some(input) = ctx.input_type(0).cloned() else {
         return Ok(());
     };

@@ -22,10 +22,10 @@ pub(super) fn matches(node: &Node) -> bool {
 fn operation(node: &Node, opset: u64) -> Result<Op> {
     if opset < 29
         || !matches!(
-            node.inputs.as_slice(),
+            node.inputs(),
             [Some(_), Some(_), Some(_)] | [Some(_), Some(_), Some(_), _]
         )
-        || !matches!(node.outputs.as_slice(), [Some(_)])
+        || !matches!(node.outputs(), [Some(_)])
         || node.attributes.keys().any(|key| key != "transB")
     {
         return Err(EpError::KernelFailed(
@@ -57,7 +57,7 @@ pub(super) fn admit(node: &Node, opset: u64, shapes: &[Shape], dtypes: &[DataTyp
         .into_iter()
         .enumerate()
     {
-        if node.inputs.get(index).is_some_and(Option::is_some)
+        if node.inputs().get(index).is_some_and(Option::is_some)
             && shapes.get(index).is_none_or(|shape| shape.len() != rank)
         {
             return Err(fail(op, format_args!("{name} must have rank {rank}")));

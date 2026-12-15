@@ -143,7 +143,7 @@ fn run_u16(
 
 fn causal_conv_node(silu: bool) -> Node {
     let mut node = Node::new(NodeId(0), "CausalConvWithState", vec![], vec![]);
-    node.domain = "com.microsoft".to_string();
+    node.set_domain("com.microsoft");
     node.attributes.insert("ndim".into(), Attribute::Int(1));
     node.attributes.insert(
         "activation".into(),
@@ -154,7 +154,7 @@ fn causal_conv_node(silu: bool) -> Node {
 
 fn linear_attention_node(heads: usize, scale: f32) -> Node {
     let mut node = Node::new(NodeId(0), "LinearAttention", vec![], vec![]);
-    node.domain = "com.microsoft".to_string();
+    node.set_domain("com.microsoft");
     node.attributes
         .insert("q_num_heads".into(), Attribute::Int(heads as i64));
     node.attributes
@@ -360,7 +360,7 @@ fn linear_attention_standard_domain_matches_com_microsoft() {
 
     let msft_node = linear_attention_node(heads, g::LAA_SCALE);
     let mut std_node = linear_attention_node(heads, g::LAA_SCALE);
-    std_node.domain = String::new();
+    std_node.set_domain(String::new());
     std_node.version = Some(27);
 
     let msft = run_f32(&msft_node, &input_shapes, &input_data, &output_shapes);

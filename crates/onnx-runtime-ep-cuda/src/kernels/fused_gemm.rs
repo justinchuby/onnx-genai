@@ -372,7 +372,7 @@ mod tests {
     #[test]
     fn placement_decline_explains_rank_contract() {
         let mut node = Node::new(NodeId(0), "FusedGemm", vec![], vec![]);
-        node.domain = "com.microsoft".into();
+        node.set_domain("com.microsoft");
         let reason = unsupported_reason(
             &node,
             &[

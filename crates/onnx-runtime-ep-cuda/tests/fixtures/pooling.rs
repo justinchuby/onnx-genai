@@ -15,7 +15,7 @@ pub fn build_pool_model(
     count_include_pad: Option<i64>,
 ) -> (Graph, NodeId) {
     let mut graph = Graph::new();
-    graph.opset_imports.insert(String::new(), 17);
+    graph.set_opset_import(String::new(), 17);
     let input = graph.create_named_value("X", dtype, static_shape(input_shape.iter().copied()));
     graph.add_input(input);
     let output = graph.create_named_value("Y", dtype, static_shape(output_shape.iter().copied()));
@@ -71,18 +71,15 @@ pub fn dilated_cases() -> Vec<PoolCase> {
             pads,
             Some(include_pad),
         );
-        graph.opset_imports.insert(
-            String::new(),
-            if dtype == DataType::BFloat16 { 22 } else { 19 },
-        );
-        let node = graph.node_mut(id);
-        node.attributes
+        graph.set_opset_import(String::new(), if dtype == DataType::BFloat16 { 22 } else { 19 });
+        let mut node = graph.node_mut(id);
+        node.attributes_mut()
             .insert("dilations".into(), Attribute::Ints(dilations.to_vec()));
-        node.attributes
+        node.attributes_mut()
             .insert("ceil_mode".into(), Attribute::Int(ceil));
         if let Some(auto_pad) = auto_pad {
-            node.attributes.remove("pads");
-            node.attributes
+            node.attributes_mut().remove("pads");
+            node.attributes_mut()
                 .insert("auto_pad".into(), Attribute::String(auto_pad.into()));
         }
         cases.push((graph, id, input, expected));

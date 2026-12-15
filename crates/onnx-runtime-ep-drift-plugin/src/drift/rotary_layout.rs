@@ -82,7 +82,7 @@ pub(super) fn recognize(
         _ => return None,
     };
     let mut found = None;
-    let _ = matcher.visit_at(pattern, root.id, closed_options(), |matched| {
+    let _ = matcher.visit_at(pattern, root.id(), closed_options(), |matched| {
         if let Some(layout) = validate_rope_match(graph, &matched, has_tail, allow_rms) {
             found = Some(layout);
             return Ok(false);
@@ -112,7 +112,7 @@ fn validate_rope_match(
         let node = graph.node(capture_node(matched, name).ok()?);
         if !crate::slice::is_slice(node, graph.effective_opset(node)?)
             || !node.attributes.is_empty()
-            || node.inputs.len() != 4
+            || node.inputs().len() != 4
             || constant_i64(graph, node, 3).ok()?.as_slice() != [-1]
         {
             return None;
@@ -223,31 +223,31 @@ fn validate_rope_match(
                 break;
             }
             if p.op_type == "Reshape"
-                && let [Some(src), Some(sh)] = p.inputs.as_slice()
+                && let [Some(src), Some(sh)] = p.inputs()
                 && graph.is_constant_initializer(*sh)
                 && !graph.outputs().contains(src)
                 && !graph.value(*src).is_graph_input()
-                && graph.uses(*src).as_slice() == [(p.id, 0)]
+                && graph.uses(*src).as_slice() == [(p.id(), 0)]
                 && graph.value(*src).dtype() == DataType::Float32
                 && logical_shape(graph, *src)
                     .ok()
                     .and_then(|s| s.last().copied())
                     == Some(width)
             {
-                mid_nodes.push(p.id);
+                mid_nodes.push(p.id());
                 cur_val = *src;
             } else if p.op_type == "Transpose"
                 && p.attr("perm").and_then(|v| v.as_ints()) == Some(&[0, 2, 1, 3])
-                && let [Some(src)] = p.inputs.as_slice()
+                && let [Some(src)] = p.inputs()
                 && !graph.outputs().contains(src)
                 && !graph.value(*src).is_graph_input()
-                && graph.uses(*src).as_slice() == [(p.id, 0)]
+                && graph.uses(*src).as_slice() == [(p.id(), 0)]
                 && matches!(
                     logical_shape(graph, *src).ok().as_deref(),
                     Some([1, _, 1, w] | [1, 1, _, w]) if *w == width
                 )
             {
-                mid_nodes.push(p.id);
+                mid_nodes.push(p.id());
                 cur_val = *src;
             } else {
                 break;
@@ -258,7 +258,7 @@ fn validate_rope_match(
             && norm.op_type == "RMSNormalization"
             && norm.overload.is_empty()
             && !norm.has_runtime_artifact()
-            && let [Some(rms_in), Some(rms_scale)] = norm.inputs.as_slice()
+            && let [Some(rms_in), Some(rms_scale)] = norm.inputs()
             && let Ok(rms_in_shape) = logical_shape(graph, *rms_in)
             && let Ok(rms_scale_shape) = logical_shape(graph, *rms_scale)
             && let Some(spec) = crate::layer_normalization::Spec::rms(
@@ -274,10 +274,10 @@ fn validate_rope_match(
             && onnx_runtime_ir::checked_numel(&rms_scale_shape) == Some(width)
         {
             removed.extend(mid_nodes);
-            removed.push(norm.id);
+            removed.push(norm.id());
             final_input = *rms_in;
             // Also unwrap up to 2 private Reshapes on `rms_in` (e.g. [1,1,512]->[1,1,2,256]->[1,1,2,1,256]).
-            let mut consumer_id = norm.id;
+            let mut consumer_id = norm.id();
             for _ in 0..2 {
                 if !graph.outputs().contains(&final_input)
                     && !graph.value(final_input).is_graph_input()
@@ -287,7 +287,7 @@ fn validate_rope_match(
                     && rsh.op_type == "Reshape"
                     && rsh.overload.is_empty()
                     && !rsh.has_runtime_artifact()
-                    && let [Some(raw_in), Some(sh)] = rsh.inputs.as_slice()
+                    && let [Some(raw_in), Some(sh)] = rsh.inputs()
                     && graph.is_constant_initializer(*sh)
                     && graph.value(*raw_in).dtype() == DataType::Float32
                     && let Ok(raw_shape) = logical_shape(graph, *raw_in)
@@ -300,8 +300,8 @@ fn validate_rope_match(
                         [1, 1, h, w] if *h == heads && *w == width
                     )
                 {
-                    removed.push(rsh.id);
-                    consumer_id = rsh.id;
+                    removed.push(rsh.id());
+                    consumer_id = rsh.id();
                     final_input = *raw_in;
                 } else {
                     break;

@@ -5,7 +5,7 @@ use std::{path::PathBuf, sync::Arc, time::Instant};
 
 fn graph(n: usize, heads: usize, query_heads: usize, width: usize) -> Graph {
     let mut graph = Graph::new();
-    graph.opset_imports.insert("com.microsoft".into(), 1);
+    graph.set_opset_import("com.microsoft", 1);
     let mut val = |name, ty, dims: &[usize]| {
         graph.create_named_value(name, ty, static_shape(dims.iter().copied()))
     };
@@ -44,7 +44,7 @@ fn graph(n: usize, heads: usize, query_heads: usize, width: usize) -> Graph {
         ],
         vec![y, present],
     );
-    node.domain = "com.microsoft".into();
+    node.set_domain("com.microsoft");
     node.attributes
         .insert("qk_l2_norm".into(), Attribute::Int(1));
     node.attributes.insert(

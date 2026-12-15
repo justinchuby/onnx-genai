@@ -150,7 +150,7 @@ fn graph(source: &AdmittedWeightSource) -> Graph {
     let graph = g.finish().unwrap();
     assert_eq!(
         graph
-            .nodes
+            .nodes()
             .values()
             .filter(|n| n.op_type == "DequantizePacked")
             .count(),
@@ -158,7 +158,7 @@ fn graph(source: &AdmittedWeightSource) -> Graph {
     );
     assert_eq!(
         graph
-            .nodes
+            .nodes()
             .values()
             .filter(|n| n.op_type == "Gather")
             .count(),
@@ -204,13 +204,13 @@ fn session(
         // optimization option only controls device-independent passes, not EP
         // fusion, so "none" by itself is not an unfused execution control.
         let decoded = graph
-            .nodes
+            .nodes()
             .values()
             .find(|node| node.op_type == "DequantizePacked")
             .unwrap()
-            .outputs[0]
+            .outputs()[0]
             .expect("DequantizePacked has its required decoded output");
-        graph.value_mut(decoded).name = Some("full_decoded_table_control".into());
+        graph.value_mut(decoded).set_name(Some("full_decoded_table_control".into()));
         graph.add_output(decoded);
     }
     InferenceSession::builder()
@@ -331,7 +331,7 @@ fn iq4nl_original_ngram_selected_rows_fuse_and_run_under_cap_that_refuses_full_t
                 assert_eq!(
                     session
                         .graph()
-                        .nodes
+                        .nodes()
                         .values()
                         .filter(|node| node.op_type == op)
                         .count(),
@@ -353,7 +353,7 @@ fn iq4nl_original_ngram_selected_rows_fuse_and_run_under_cap_that_refuses_full_t
     assert_eq!(
         optimized
             .graph()
-            .nodes
+            .nodes()
             .values()
             .filter(|n| n.op_type == "DequantizePackedGather")
             .count(),
@@ -362,7 +362,7 @@ fn iq4nl_original_ngram_selected_rows_fuse_and_run_under_cap_that_refuses_full_t
     assert_eq!(
         optimized
             .graph()
-            .nodes
+            .nodes()
             .values()
             .filter(|n| n.op_type == "DequantizePacked")
             .count(),

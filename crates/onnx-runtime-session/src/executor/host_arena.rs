@@ -378,14 +378,14 @@ impl ArenaInventory {
         }
         let mut inventory = Self {
             values: 0,
-            nodes: executor.graph.nodes.len(),
+            nodes: executor.graph.nodes().len(),
             rank_words: 0,
             kernel_shape_words: 0,
             inline_owners: 0,
             constant_flags: 0,
             maximum_runs,
         };
-        for (id, value) in executor.graph.values.iter() {
+        for (id, value) in executor.graph.values().iter() {
             let dtype = value.tensor_dtype();
             if !dtype.is_some_and(|dtype| dtype.bit_size() > 0) {
                 return Err(SessionError::UnsupportedModel {
@@ -399,8 +399,8 @@ impl ArenaInventory {
             inventory.values = plus(inventory.values, 1)?;
             inventory.rank_words = plus(inventory.rank_words, shape.len())?;
         }
-        for (_, node) in executor.graph.nodes.iter() {
-            for input in node.inputs.iter().flatten() {
+        for (_, node) in executor.graph.nodes().iter() {
+            for input in node.inputs().iter().flatten() {
                 let rank = executor
                     .graph
                     .value(*input)
@@ -408,7 +408,7 @@ impl ArenaInventory {
                     .ok_or_else(|| SessionError::UnsupportedModel {
                         reason: format!(
                             "private kernel input {input:?} of node {:?} has no rank fact",
-                            node.id
+                            node.id()
                         ),
                     })?
                     .len();
@@ -633,7 +633,7 @@ impl Executor {
                 });
             }
         }
-        if !self.graph.subgraphs.is_empty()
+        if !self.graph.subgraphs().is_empty()
             || !self.subgraph_execs.is_empty()
             || !self.sequence_values.is_empty()
             || !self.optional_values.is_empty()

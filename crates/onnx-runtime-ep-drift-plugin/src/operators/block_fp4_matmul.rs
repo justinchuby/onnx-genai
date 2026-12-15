@@ -14,7 +14,7 @@ const OP: &str = "MatMulBlockQuantizedFp4Weight";
 const MAX_ELEMENTS: usize = (i32::MAX - 7) as usize;
 
 pub(super) fn matches(node: &Node, opset: u64) -> bool {
-    node.domain == "com.microsoft" && node.op_type == OP && opset == 1
+    node.domain() == "com.microsoft" && node.op_type == OP && opset == 1
 }
 
 fn failure(reason: impl std::fmt::Display) -> EpError {
@@ -29,8 +29,8 @@ struct Attributes {
 
 impl Attributes {
     fn parse(node: &Node) -> Result<Self> {
-        if !matches!(node.inputs.as_slice(), [Some(_), Some(_), Some(_), Some(_), optional @ ..] if optional.len() <= 2)
-            || !matches!(node.outputs.as_slice(), [Some(_)])
+        if !matches!(node.inputs(), [Some(_), Some(_), Some(_), Some(_), optional @ ..] if optional.len() <= 2)
+            || !matches!(node.outputs(), [Some(_)])
             || node.attributes.keys().any(|name| name != "block_size")
         {
             return Err(failure(
@@ -47,8 +47,8 @@ impl Attributes {
         };
         Ok(Self {
             block,
-            input_scale: node.inputs.get(4).is_some_and(Option::is_some),
-            bias: node.inputs.get(5).is_some_and(Option::is_some),
+            input_scale: node.inputs().get(4).is_some_and(Option::is_some),
+            bias: node.inputs().get(5).is_some_and(Option::is_some),
         })
     }
 
@@ -141,7 +141,7 @@ struct Geometry {
 pub(super) fn admit(node: &Node, shapes: &[Shape], dtypes: &[DataType]) -> Result<()> {
     let attrs = Attributes::parse(node)?;
     let dtype = attrs.check_dtypes(dtypes)?;
-    if shapes.len() < node.inputs.len()
+    if shapes.len() < node.inputs().len()
         || shapes[0].is_empty()
         || shapes[1].len() != 2
         || shapes[2].len() != 2

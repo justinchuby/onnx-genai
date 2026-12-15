@@ -96,7 +96,7 @@ pub(crate) fn native_shape_operands(node: &Node) -> Option<&'static [usize]> {
     // Lowered ggml geometry comes entirely from metadata, including packed
     // byte extents and indices-only TopK. Reuse its native signature rules
     // before the legacy ONNX dispatch can assign different semantics.
-    if node.domain == onnx_runtime_ir::RUNTIME_DOMAIN
+    if node.domain() == onnx_runtime_ir::RUNTIME_DOMAIN
         && opset == ai_ggml::VERSION
         && (ai_ggml::reduction::Reduction::parse(op).is_some()
             || ai_ggml::normalization::Kind::parse(op).is_some()
@@ -119,7 +119,7 @@ pub(crate) fn native_shape_operands(node: &Node) -> Option<&'static [usize]> {
     if opset == 1 && onnx_runtime_ir::attention_vjp::AttentionVjp::from_node(node).is_some() {
         return Some(&[]);
     }
-    if node.domain == onnx_runtime_ir::gguf_functions::DOMAIN
+    if node.domain() == onnx_runtime_ir::gguf_functions::DOMAIN
         && opset == 1
         && matches!(
             node.verified_function_specialization()
@@ -133,13 +133,13 @@ pub(crate) fn native_shape_operands(node: &Node) -> Option<&'static [usize]> {
     {
         return Some(&[]);
     }
-    if node.domain == "pkg.onnax" && op == "SumToShape" && opset == 1 {
+    if node.domain() == "pkg.onnax" && op == "SumToShape" && opset == 1 {
         return Some(&[1]);
     }
-    if node.domain == "ai.onnx.ml" && op == "LabelEncoder" && opset >= 2 {
+    if node.domain() == "ai.onnx.ml" && op == "LabelEncoder" && opset >= 2 {
         return Some(&[]);
     }
-    if node.domain == "com.microsoft"
+    if node.domain() == "com.microsoft"
         && matches!(
             op,
             "CDist"
@@ -160,7 +160,7 @@ pub(crate) fn native_shape_operands(node: &Node) -> Option<&'static [usize]> {
     {
         return Some(&[]);
     }
-    if node.domain == "ai.onnx.ml"
+    if node.domain() == "ai.onnx.ml"
         && opset >= 1
         && matches!(
             op,
@@ -231,7 +231,7 @@ pub(crate) fn native_shape_operands(node: &Node) -> Option<&'static [usize]> {
         if opset >= 29 && onnx_runtime_ir::packed_routed::OPS.contains(&op) {
             return Some(if op == "Unpack" { &[1] } else { &[] });
         }
-    } else if (node.domain == "com.microsoft"
+    } else if (node.domain() == "com.microsoft"
         && matches!(
             op,
             "GatherBlockQuantized"
@@ -239,7 +239,7 @@ pub(crate) fn native_shape_operands(node: &Node) -> Option<&'static [usize]> {
                 | onnx_runtime_ir::packed_ssm::GATED_DELTA
         )
         && opset >= 1)
-        || (node.domain == onnx_runtime_ir::RUNTIME_DOMAIN
+        || (node.domain() == onnx_runtime_ir::RUNTIME_DOMAIN
             && matches!(
                 op,
                 "BlockQuantizedMatMul"
@@ -283,7 +283,7 @@ pub(crate) fn infer_native_node(
     };
     let opset = node.local_opset().unwrap_or(1);
     let mut imports = HashMap::new();
-    imports.insert(normalize_domain(&node.domain).to_string(), opset);
+    imports.insert(normalize_domain(node.domain()).to_string(), opset);
     let mut interner = SymbolInterner::new(0x8000_0000);
 
     let outputs = match registry().infer_node(
@@ -331,14 +331,14 @@ pub(crate) fn infer_node_output_dtypes(
 ) -> Result<Vec<Option<DataType>>, String> {
     let mut max_symbol = 0x8000_0000_u32.saturating_sub(1);
     let inputs = node
-        .inputs
+        .inputs()
         .iter()
         .map(|input| {
             let Some(value_id) = input else {
                 return Ok(NodeIo::default());
             };
             let value = graph
-                .values
+                .values()
                 .get(*value_id)
                 .ok_or_else(|| format!("input value {value_id:?} is missing from the graph; reconnect the input to a live value before compiling"))?;
             let (Some(dtype), Some(shape)) = (value.tensor_dtype(), value.tensor_shape()) else {
@@ -364,7 +364,7 @@ pub(crate) fn infer_node_output_dtypes(
     let outputs = registry()
         .infer_node(
             node,
-            &graph.opset_imports,
+            graph.opset_imports(),
             inputs,
             MergePolicy::Permissive,
             &mut interner,
@@ -432,7 +432,7 @@ fn tensor_shape_data(input: &TensorView<'_>) -> Option<ShapeData> {
 #[cfg(test)]
 mod tests {
     use onnx_runtime_ep_api::DevicePtr;
-    use onnx_runtime_ir::{DataType, DeviceId, Graph, NodeId, Value, ValueId, static_shape};
+    use onnx_runtime_ir::{DataType, DeviceId, Graph, NodeId, ValueId, static_shape};
 
     use super::*;
 
@@ -523,7 +523,7 @@ mod tests {
             ("BlockQuantizedMoE", 5, vec![2, 32]),
         ] {
             let mut node = node_at(op, inputs, Some(1));
-            node.domain = onnx_runtime_ir::RUNTIME_DOMAIN.into();
+            node.set_domain(onnx_runtime_ir::RUNTIME_DOMAIN);
             node.attributes.insert("N".into(), Attribute::Int(7));
             assert_eq!(native_shape_operands(&node), Some(&[][..]));
             // A device pointer is deliberately unreadable: these shape rules
@@ -553,7 +553,7 @@ mod tests {
     fn packed_matmul_shape_reads_metadata_not_weight_bytes() {
         use onnx_runtime_ir::Attribute;
         let mut node = node_at(onnx_runtime_ir::packed_matmul::OP, 2, Some(1));
-        node.domain = onnx_runtime_ir::RUNTIME_DOMAIN.into();
+        node.set_domain(onnx_runtime_ir::RUNTIME_DOMAIN);
         node.attributes
             .insert("format".into(), Attribute::String(b"gguf:q8_0".to_vec()));
         node.attributes
@@ -575,17 +575,11 @@ mod tests {
     #[test]
     fn absent_normalization_outputs_use_schema_dtypes() {
         let mut graph = Graph::default();
-        graph.opset_imports.insert(String::new(), 17);
-        graph.opset_imports.insert("com.microsoft".to_string(), 1);
-        let x = graph
-            .values
-            .insert_with(|id| Value::new(id, DataType::Float16, static_shape([2, 4])));
-        let scale = graph
-            .values
-            .insert_with(|id| Value::new(id, DataType::Float16, static_shape([4])));
-        let bias = graph
-            .values
-            .insert_with(|id| Value::new(id, DataType::Float16, static_shape([4])));
+        graph.set_opset_import(String::new(), 17);
+        graph.set_opset_import("com.microsoft", 1);
+        let x = graph.create_value(DataType::Float16, static_shape([2, 4]));
+        let scale = graph.create_value(DataType::Float16, static_shape([4]));
+        let bias = graph.create_value(DataType::Float16, static_shape([4]));
 
         let mut layer = Node::new(
             NodeId(0),
@@ -594,7 +588,7 @@ mod tests {
             vec![ValueId(100)],
         );
         layer.version = Some(17);
-        layer.outputs = vec![Some(ValueId(100)), None, None];
+        layer.set_outputs(vec![Some(ValueId(100)), None, None]);
         assert_eq!(
             infer_node_output_dtypes(&graph, &layer).unwrap(),
             vec![
@@ -610,9 +604,9 @@ mod tests {
             vec![Some(x), Some(x), Some(scale)],
             vec![ValueId(101)],
         );
-        skip.domain = "com.microsoft".into();
+        skip.set_domain("com.microsoft");
         skip.version = Some(1);
-        skip.outputs = vec![Some(ValueId(101)), None, None, Some(ValueId(102))];
+        skip.set_outputs(vec![Some(ValueId(101)), None, None, Some(ValueId(102))]);
         assert_eq!(
             infer_node_output_dtypes(&graph, &skip).unwrap(),
             vec![
@@ -627,10 +621,10 @@ mod tests {
     #[test]
     fn absent_dtype_adapter_preserves_mixed_types_and_leaves_unknown_metadata_unresolved() {
         let mut graph = Graph::new();
-        graph.opset_imports.insert(String::new(), 17);
+        graph.set_opset_import(String::new(), 17);
         let x = graph.create_value(DataType::Float16, static_shape([2, 4]));
         let mut node = Node::new(NodeId(0), "Dropout", vec![Some(x)], vec![]);
-        node.outputs = vec![Some(ValueId(100)), None];
+        node.set_outputs(vec![Some(ValueId(100)), None]);
         assert_eq!(
             infer_node_output_dtypes(&graph, &node).unwrap(),
             vec![Some(DataType::Float16), Some(DataType::Bool)]
@@ -653,7 +647,7 @@ mod tests {
             vec![None, None]
         );
         graph.mark_value_type_known(x);
-        node.inputs[0] = Some(ValueId(999));
+        node.set_input(0, Some(ValueId(999)));
         let error = infer_node_output_dtypes(&graph, &node).unwrap_err();
         assert!(
             error.contains("999") && error.contains("missing"),
@@ -754,7 +748,7 @@ mod tests {
     #[test]
     fn shared_rule_selection_requires_the_default_domain() {
         let mut foreign = node("Expand", 2);
-        foreign.domain = "example.foreign".into();
+        foreign.set_domain("example.foreign");
         assert_eq!(SharedNativeShapeRule::for_node(&foreign), None);
         assert_eq!(
             SharedNativeShapeRule::for_node(&node("Expand", 2)),

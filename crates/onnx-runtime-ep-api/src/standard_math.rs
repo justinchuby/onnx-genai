@@ -8,14 +8,14 @@ use onnx_runtime_ir::{
 
 /// Check the known parts of the input contract without requiring concrete dimensions.
 pub fn unsupported_reason(node: &Node, shapes: &[Shape], dtypes: &[DataType]) -> Option<String> {
-    if !matches!(node.domain.as_str(), "" | "ai.onnx")
+    if !matches!(node.domain(), "" | "ai.onnx")
         || !OPS.iter().any(|&(name, _)| name == node.op_type)
     {
         return None;
     }
     let check = || {
         let op = Math::from_node(node)?;
-        if node.inputs.len() != op.input_count() || node.outputs.len() != 1 {
+        if node.inputs().len() != op.input_count() || node.outputs().len() != 1 {
             return Err(format!(
                 "{}: expected {} input(s) and one output",
                 op.name(),

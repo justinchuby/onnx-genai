@@ -37,10 +37,10 @@ impl ExecutionProvider for CudaExecutionProvider {
     }
 
     fn prepares_immutable_constant(&self, node: &Node, input_idx: usize) -> bool {
-        node.domain == onnx_runtime_ir::RUNTIME_DOMAIN
+        node.domain() == onnx_runtime_ir::RUNTIME_DOMAIN
             && node.op_type == "BlockQuantizedMoE"
             && matches!(input_idx, 2 | 4 | 6)
-            && node.inputs.get(input_idx).is_some_and(Option::is_some)
+            && node.inputs().get(input_idx).is_some_and(Option::is_some)
     }
 
     fn upload_sealed_constant(
@@ -317,15 +317,15 @@ impl ExecutionProvider for CudaExecutionProvider {
     ) -> KernelMatch {
         // Keyed on (op_type, domain, opset) via the registry, the same single
         // source of truth the CPU EP uses.
-        let Some(factory) = self.registry.lookup(&op.op_type, &op.domain, opset) else {
-            let domain = if op.domain.is_empty() {
+        let Some(factory) = self.registry.lookup(&op.op_type, op.domain(), opset) else {
+            let domain = if op.domain().is_empty() {
                 "ai.onnx"
             } else {
-                &op.domain
+                op.domain()
             };
             if let Some(since) = self
                 .registry
-                .earliest_since_version(&op.op_type, &op.domain)
+                .earliest_since_version(&op.op_type, op.domain())
             {
                 deny!(
                     "no handler for {}::{} at opset {} — this EP registers {} since opset {} (or: add a claim+handler)",
@@ -358,7 +358,7 @@ impl ExecutionProvider for CudaExecutionProvider {
         {
             return KernelMatch::unsupported(reason);
         }
-        if onnx_runtime_ep_api::random::is_native_only(&op.op_type, &op.domain)
+        if onnx_runtime_ep_api::random::is_native_only(&op.op_type, op.domain())
             && input_dtypes.first() == Some(&DataType::String)
         {
             deny!(
@@ -372,7 +372,7 @@ impl ExecutionProvider for CudaExecutionProvider {
             return KernelMatch::unsupported(reason);
         }
         if let Some(reason) = input_dtypes.first().and_then(|&dtype| {
-            onnx_runtime_ir::trig::bf16_unsupported_reason(&op.op_type, &op.domain, opset, dtype)
+            onnx_runtime_ir::trig::bf16_unsupported_reason(&op.op_type, op.domain(), opset, dtype)
         }) {
             return KernelMatch::unsupported(reason);
         }
@@ -413,13 +413,13 @@ impl ExecutionProvider for CudaExecutionProvider {
             return KernelMatch::unsupported(reason);
         }
         if matches!(op.op_type.as_str(), "FusedMatMulBias" | "FusedGemm")
-            && op.domain == "com.microsoft"
+            && op.domain() == "com.microsoft"
             && let Some(reason) = crate::kernels::fused_gemm::unsupported_reason(op, shapes)
         {
             return KernelMatch::unsupported(reason);
         }
         if op.op_type == "Einsum"
-            && (op.domain.is_empty() || op.domain == "ai.onnx")
+            && (op.domain().is_empty() || op.domain() == "ai.onnx")
             && let Some(reason) = if self.native_einsum_dtype_extensions {
                 crate::kernels::einsum::unsupported_reason_for_native_opset(
                     op,
@@ -444,21 +444,21 @@ impl ExecutionProvider for CudaExecutionProvider {
             return KernelMatch::unsupported(error.to_string());
         }
         if op.op_type == "DFT"
-            && (op.domain.is_empty() || op.domain == "ai.onnx")
+            && (op.domain().is_empty() || op.domain() == "ai.onnx")
             && let Some(reason) =
                 crate::kernels::dft::unsupported_reason(op, opset, shapes, input_dtypes, layouts)
         {
             return KernelMatch::unsupported(reason);
         }
         if op.op_type == "STFT"
-            && (op.domain.is_empty() || op.domain == "ai.onnx")
+            && (op.domain().is_empty() || op.domain() == "ai.onnx")
             && let Some(reason) =
                 crate::kernels::stft::unsupported_reason(op, shapes, input_dtypes, layouts)
         {
             return KernelMatch::unsupported(reason);
         }
         if op.op_type == "Unique"
-            && (op.domain.is_empty() || op.domain == "ai.onnx")
+            && (op.domain().is_empty() || op.domain() == "ai.onnx")
             && let Some(reason) = crate::kernels::unique::unsupported_reason(
                 op,
                 opset,
@@ -471,7 +471,7 @@ impl ExecutionProvider for CudaExecutionProvider {
             return KernelMatch::unsupported(reason);
         }
         if op.op_type == "NonMaxSuppression"
-            && (op.domain.is_empty() || op.domain == "ai.onnx")
+            && (op.domain().is_empty() || op.domain() == "ai.onnx")
             && let Some(reason) = crate::kernels::non_max_suppression::unsupported_reason(
                 op,
                 shapes,
@@ -482,20 +482,20 @@ impl ExecutionProvider for CudaExecutionProvider {
             return KernelMatch::unsupported(reason);
         }
         if op.op_type == "BlockQuantizedMatMul"
-            && op.domain == onnx_runtime_ir::RUNTIME_DOMAIN
+            && op.domain() == onnx_runtime_ir::RUNTIME_DOMAIN
             && let Some(reason) = crate::kernels::block_quantized_matmul::unsupported_reason(op)
         {
             return KernelMatch::unsupported(reason);
         }
         if op.op_type == "BlockQuantizedMoE"
-            && op.domain == onnx_runtime_ir::RUNTIME_DOMAIN
+            && op.domain() == onnx_runtime_ir::RUNTIME_DOMAIN
             && let Some(reason) =
                 crate::kernels::block_quantized_moe::unsupported_reason(op, shapes, input_dtypes)
         {
             return KernelMatch::unsupported(reason);
         }
         if op.op_type == "CompressedSparseAttention"
-            && op.domain == onnx_runtime_ir::RUNTIME_DOMAIN
+            && op.domain() == onnx_runtime_ir::RUNTIME_DOMAIN
             && let Some(reason) = crate::kernels::compressed_sparse_attention::unsupported_reason(
                 op,
                 shapes,
@@ -505,82 +505,82 @@ impl ExecutionProvider for CudaExecutionProvider {
             return KernelMatch::unsupported(reason);
         }
         if op.op_type == "KvCacheCapacityAppend"
-            && op.domain == onnx_runtime_ir::RUNTIME_DOMAIN
+            && op.domain() == onnx_runtime_ir::RUNTIME_DOMAIN
             && let Some(reason) =
                 crate::kernels::kv_cache_capacity_append::unsupported_reason(shapes, input_dtypes)
         {
             return KernelMatch::unsupported(reason);
         }
         if op.op_type == "IndexShare"
-            && op.domain == onnx_runtime_ir::RUNTIME_DOMAIN
+            && op.domain() == onnx_runtime_ir::RUNTIME_DOMAIN
             && let Some(reason) =
                 crate::kernels::index_share::unsupported_reason(op, shapes, input_dtypes)
         {
             return KernelMatch::unsupported(reason);
         }
         if op.op_type == "DsaIndexSelect"
-            && op.domain == onnx_runtime_ir::RUNTIME_DOMAIN
+            && op.domain() == onnx_runtime_ir::RUNTIME_DOMAIN
             && let Some(reason) =
                 crate::kernels::dsa_index_select::unsupported_reason(op, shapes, input_dtypes)
         {
             return KernelMatch::unsupported(reason);
         }
         if op.op_type == "PackedVarlenAttention"
-            && op.domain == onnx_runtime_ir::RUNTIME_DOMAIN
+            && op.domain() == onnx_runtime_ir::RUNTIME_DOMAIN
             && let Some(reason) =
                 crate::kernels::packed_varlen_attention::unsupported_reason(op, input_dtypes)
         {
             return KernelMatch::unsupported(reason);
         }
         if op.op_type == "VarlenAttention"
-            && op.domain == onnx_runtime_ir::RUNTIME_DOMAIN
+            && op.domain() == onnx_runtime_ir::RUNTIME_DOMAIN
             && let Some(reason) =
                 crate::kernels::varlen_attention::unsupported_reason(op, input_dtypes)
         {
             return KernelMatch::unsupported(reason);
         }
         if op.op_type == "QMoE"
-            && op.domain == "com.microsoft"
+            && op.domain() == "com.microsoft"
             && let Some(reason) = crate::kernels::qmoe::unsupported_reason(op)
         {
             return KernelMatch::unsupported(reason);
         }
         if op.op_type == "GroupQueryAttention"
-            && op.domain == "com.microsoft"
+            && op.domain() == "com.microsoft"
             && let Some(reason) = crate::kernels::group_query_attention::unsupported_reason(op)
         {
             return KernelMatch::unsupported(reason);
         }
         if op.op_type == "MultiHeadAttention"
-            && op.domain == "com.microsoft"
+            && op.domain() == "com.microsoft"
             && let Some(reason) =
                 crate::kernels::multi_head_attention::unsupported_reason(op, shapes, input_dtypes)
         {
             return KernelMatch::unsupported(reason);
         }
         if op.op_type == "GatherBlockQuantized"
-            && op.domain == "com.microsoft"
+            && op.domain() == "com.microsoft"
             && let Some(reason) =
                 crate::kernels::gather_block_quantized::unsupported_reason(op, shapes)
         {
             return KernelMatch::unsupported(reason);
         }
         if op.op_type == "CausalConvWithState"
-            && (op.is_default_domain() || op.domain == "com.microsoft")
+            && (op.is_default_domain() || op.domain() == "com.microsoft")
             && let Some(reason) =
                 crate::kernels::causal_conv_with_state::unsupported_reason(op, opset, input_dtypes)
         {
             return KernelMatch::unsupported(reason);
         }
         if op.op_type == "LinearAttention"
-            && matches!(op.domain.as_str(), "" | "ai.onnx" | "com.microsoft")
+            && matches!(op.domain(), "" | "ai.onnx" | "com.microsoft")
             && let Some(reason) =
                 crate::kernels::linear_attention::unsupported_reason(op, opset, input_dtypes)
         {
             return KernelMatch::unsupported(reason);
         }
         if op.op_type == "Attention"
-            && (op.domain.is_empty() || op.domain == "ai.onnx")
+            && (op.domain().is_empty() || op.domain() == "ai.onnx")
             && let Some(reason) = crate::kernels::standard_attention::unsupported_reason(
                 op,
                 opset,
@@ -591,29 +591,29 @@ impl ExecutionProvider for CudaExecutionProvider {
             return KernelMatch::unsupported(reason);
         }
         if op.op_type == "RotaryEmbedding"
-            && matches!(op.domain.as_str(), "" | "ai.onnx" | "com.microsoft")
+            && matches!(op.domain(), "" | "ai.onnx" | "com.microsoft")
             && let Some(reason) = crate::kernels::rotary_embedding::unsupported_reason(
-                op.domain == "com.microsoft",
+                op.domain() == "com.microsoft",
                 input_dtypes,
             )
         {
             return KernelMatch::unsupported(reason);
         }
         if op.op_type == "DeformConv"
-            && (op.domain.is_empty() || op.domain == "ai.onnx")
+            && (op.domain().is_empty() || op.domain() == "ai.onnx")
             && let Some(reason) =
                 crate::kernels::deform_conv::unsupported_reason(op, opset, shapes, input_dtypes)
         {
             return KernelMatch::unsupported(reason);
         }
         if op.op_type == "MaxRoiPool"
-            && (op.domain.is_empty() || op.domain == "ai.onnx")
+            && (op.domain().is_empty() || op.domain() == "ai.onnx")
             && let Err(reason) =
                 onnx_runtime_ir::max_roi_pool::validate_claim(op, opset, shapes, input_dtypes)
         {
             return KernelMatch::unsupported(format!("MaxRoiPool: {reason}"));
         }
-        if (op.domain.is_empty() || op.domain == "ai.onnx")
+        if (op.domain().is_empty() || op.domain() == "ai.onnx")
             && let Some(reason) = crate::kernels::standard_claims::unsupported_reason_at_opset(
                 op,
                 opset,
@@ -627,14 +627,14 @@ impl ExecutionProvider for CudaExecutionProvider {
         if matches!(
             op.op_type.as_str(),
             "Equal" | "Greater" | "Less" | "GreaterOrEqual" | "LessOrEqual"
-        ) && (op.domain.is_empty() || op.domain == "ai.onnx")
+        ) && (op.domain().is_empty() || op.domain() == "ai.onnx")
             && let Some(reason) =
                 crate::kernels::pointwise::comparison_unsupported_reason(&op.op_type, input_dtypes)
         {
             return KernelMatch::unsupported(reason);
         }
         if matches!(op.op_type.as_str(), "IsInf" | "IsNaN")
-            && (op.domain.is_empty() || op.domain == "ai.onnx")
+            && (op.domain().is_empty() || op.domain() == "ai.onnx")
             && let Some(reason) =
                 crate::kernels::unary_predicate::unsupported_reason(op, input_dtypes)
         {
@@ -649,7 +649,7 @@ impl ExecutionProvider for CudaExecutionProvider {
             return KernelMatch::unsupported(reason);
         }
         if op.op_type == "PRelu"
-            && (op.domain.is_empty() || op.domain == "ai.onnx")
+            && (op.domain().is_empty() || op.domain() == "ai.onnx")
             && let Some(reason) = crate::kernels::prelu::unsupported_reason(op, input_dtypes)
         {
             return KernelMatch::unsupported(reason);
@@ -657,20 +657,20 @@ impl ExecutionProvider for CudaExecutionProvider {
         if matches!(
             op.op_type.as_str(),
             "BitwiseAnd" | "BitwiseOr" | "BitwiseXor" | "BitwiseNot" | "BitShift"
-        ) && (op.domain.is_empty() || op.domain == "ai.onnx")
+        ) && (op.domain().is_empty() || op.domain() == "ai.onnx")
             && let Some(reason) =
                 crate::kernels::bitwise::unsupported_reason(&op.op_type, input_dtypes)
         {
             return KernelMatch::unsupported(reason);
         }
         if op.op_type == "PagedAttention"
-            && op.domain == "com.microsoft"
+            && op.domain() == "com.microsoft"
             && let Some(reason) =
                 crate::kernels::paged_attention::unsupported_reason(op, shapes, input_dtypes)
         {
             return KernelMatch::unsupported(reason);
         }
-        let output_layouts = vec![TensorLayout::contiguous(); op.outputs.len()];
+        let output_layouts = vec![TensorLayout::contiguous(); op.outputs().len()];
         // Report *structure only*, never a machine rate (issue #995). The old
         // `Cost::new(elems*0.01, elems*0.01, 0.0).with_launch_us(10.0)
         // .with_bytes_moved(elems*4)` fabricated three machine constants — a
@@ -686,14 +686,14 @@ impl ExecutionProvider for CudaExecutionProvider {
         KernelMatch::Supported {
             workspace_planning: self
                 .registry
-                .workspace_planning(&op.op_type, &op.domain, opset)
+                .workspace_planning(&op.op_type, op.domain(), opset)
                 .expect("supported kernel has a versioned registration"),
             cost,
-            required_input_layouts: match (op.domain.as_str(), op.op_type.as_str()) {
+            required_input_layouts: match (op.domain(), op.op_type.as_str()) {
                 (
                     onnx_runtime_ir::RUNTIME_DOMAIN,
                     onnx_runtime_ir::routed_moe::softmax_first::OP,
-                ) => Some(vec![TensorLayout::contiguous(); op.inputs.len()]),
+                ) => Some(vec![TensorLayout::contiguous(); op.inputs().len()]),
                 (_, onnx_runtime_ep_api::mean_variance_normalization::OP) => {
                     Some(vec![TensorLayout::contiguous()])
                 }
@@ -705,7 +705,7 @@ impl ExecutionProvider for CudaExecutionProvider {
 
     fn weight_delivery(&self, node: &Node, opset: u64) -> onnx_runtime_ep_api::NodeWeightDelivery {
         self.registry
-            .lookup(&node.op_type, &node.domain, opset)
+            .lookup(&node.op_type, node.domain(), opset)
             .map_or(
                 onnx_runtime_ep_api::NodeWeightDelivery::Resident,
                 |factory| factory.weight_delivery(node),
@@ -720,7 +720,7 @@ impl ExecutionProvider for CudaExecutionProvider {
         let Some(opset) = graph.effective_opset(node) else {
             return Ok(Vec::new());
         };
-        let Some(factory) = self.registry.lookup(&node.op_type, &node.domain, opset) else {
+        let Some(factory) = self.registry.lookup(&node.op_type, node.domain(), opset) else {
             return Ok(Vec::new());
         };
         factory.expert_bank_metadata(graph, node)
@@ -732,10 +732,10 @@ impl ExecutionProvider for CudaExecutionProvider {
                 "cuda_ep: {}::{} requires a session-owned executor lifecycle because route \
                  residency is enabled; compile it through an onnx-runtime-session executor so all \
                  kernels use the same provider generation",
-                if op.domain.is_empty() {
+                if op.domain().is_empty() {
                     "ai.onnx"
                 } else {
-                    &op.domain
+                    op.domain()
                 },
                 op.op_type,
             )));
@@ -761,7 +761,7 @@ impl ExecutionProvider for CudaExecutionProvider {
 
     fn executor_kernel_scope(&self, op: &Node) -> ExecutorKernelScope {
         if self.route_residency_config == ExecutorRouteResidencyConfig::Enabled
-            && onnx_runtime_ep_api::LazyWeightBoundary::for_op(&op.domain, &op.op_type).is_some_and(
+            && onnx_runtime_ep_api::LazyWeightBoundary::for_op(op.domain(), &op.op_type).is_some_and(
                 |boundary| boundary.route_telemetry_producer_may_appear_after_compilation(),
             )
         {

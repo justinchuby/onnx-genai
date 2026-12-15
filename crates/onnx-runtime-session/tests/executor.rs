@@ -83,7 +83,7 @@ fn op(
     out_dims: &[usize],
     attrs: &[(&str, Attribute)],
 ) -> ValueId {
-    g.opset_imports.entry(String::new()).or_insert(17);
+    g.ensure_opset_import(String::new(), 17);
     let out = g.create_value(out_dtype, static_shape(out_dims.iter().copied()));
     let mut node = Node::new(
         NodeId(0),
@@ -695,7 +695,7 @@ impl ExecutionProvider for HostDownloadCountingEp {
 
 fn unresolved_unsqueeze_model(axes_dtype: DataType, axes_shape: &[usize]) -> Vec<u8> {
     let mut g = Graph::new();
-    g.opset_imports.insert(String::new(), 17);
+    g.set_opset_import(String::new(), 17);
     let data = input(&mut g, "data", DataType::Float32, &[2]);
     let axes = input(&mut g, "axes", axes_dtype, axes_shape);
     let dynamic = g.intern_symbol("dynamic_unsqueeze_extent");
@@ -713,7 +713,7 @@ fn unresolved_unsqueeze_model(axes_dtype: DataType, axes_shape: &[usize]) -> Vec
 
 fn unresolved_unsqueeze_from_large_slice_model() -> Vec<u8> {
     let mut g = Graph::new();
-    g.opset_imports.insert(String::new(), 17);
+    g.set_opset_import(String::new(), 17);
     let len = MAX_SHAPE_DATA_ELEMS + 1;
     let source = input(&mut g, "source", DataType::Int64, &[len]);
     let starts = i64_init(&mut g, "starts", &[1], &[0]);
@@ -780,8 +780,8 @@ fn assert_shape_input_rejected_without_materialization(
 
 fn gqa_cache_graph(past_capacity: usize) -> Graph {
     let mut g = Graph::new();
-    g.opset_imports.insert(String::new(), 17);
-    g.opset_imports.insert("com.microsoft".into(), 1);
+    g.set_opset_import(String::new(), 17);
+    g.set_opset_import("com.microsoft", 1);
 
     let query = input(&mut g, "query", DataType::Float32, &[1, 1, 8]);
     let key = input(&mut g, "key", DataType::Float32, &[1, 1, 4]);
@@ -818,7 +818,7 @@ fn gqa_cache_graph(past_capacity: usize) -> Graph {
         ],
         vec![attention, present_key, present_value],
     );
-    node.domain = "com.microsoft".into();
+    node.set_domain("com.microsoft");
     node.attributes
         .insert("num_heads".into(), Attribute::Int(4));
     node.attributes
@@ -826,7 +826,7 @@ fn gqa_cache_graph(past_capacity: usize) -> Graph {
     g.insert_node(node);
 
     let registry = InferenceRegistry::default_registry();
-    let imports = g.opset_imports.clone();
+    let imports = g.opset_imports().clone();
     registry
         .infer_graph(&mut g, &imports, MergePolicy::Permissive)
         .expect("infer GQA output shapes");
@@ -879,7 +879,7 @@ fn gqa_decode_growing_cache_extends_present_to_logical_total() {
 #[test]
 fn dynamic_slice_shape_propagates_directly_to_unsqueeze_and_comparison() {
     let mut g = Graph::new();
-    g.opset_imports.insert(String::new(), 17);
+    g.set_opset_import(String::new(), 17);
 
     let data = input(&mut g, "data", DataType::Float32, &[4]);
     let one = i64_init(&mut g, "one", &[1], &[1]);
@@ -959,7 +959,7 @@ fn dynamic_slice_shape_propagates_directly_to_unsqueeze_and_comparison() {
 #[test]
 fn dynamic_slice_shape_propagates_through_movement_and_broadcast_chain() {
     let mut g = Graph::new();
-    g.opset_imports.insert(String::new(), 17);
+    g.set_opset_import(String::new(), 17);
 
     let data = input(&mut g, "data", DataType::Float32, &[4]);
     let one = i64_init(&mut g, "one", &[1], &[1]);
@@ -1097,7 +1097,7 @@ fn dynamic_slice_shape_propagates_through_movement_and_broadcast_chain() {
 #[test]
 fn elementwise_output_uses_live_shapes_after_data_dependent_chain() {
     let mut graph = Graph::new();
-    graph.opset_imports.insert(String::new(), 17);
+    graph.set_opset_import(String::new(), 17);
 
     let source = input(&mut graph, "source", DataType::Float32, &[1, 4, 4]);
     let shape_seed = input(&mut graph, "shape_seed", DataType::Float32, &[1, 4]);
@@ -1179,7 +1179,7 @@ fn elementwise_output_uses_live_shapes_after_data_dependent_chain() {
 #[test]
 fn live_elementwise_broadcast_mismatch_is_actionable() {
     let mut graph = Graph::new();
-    graph.opset_imports.insert(String::new(), 17);
+    graph.set_opset_import(String::new(), 17);
     let a_extent = graph.intern_symbol("a_extent");
     let b_extent = graph.intern_symbol("b_extent");
     let a = input_shaped(
@@ -1297,7 +1297,7 @@ fn small_shape_view_with_oversized_source_is_rejected_before_host_materializatio
 #[test]
 fn scalar_integer_shape_inputs_still_propagate_range_extent() {
     let mut g = Graph::new();
-    g.opset_imports.insert(String::new(), 17);
+    g.set_opset_import(String::new(), 17);
     let start = input(&mut g, "start", DataType::Int64, &[]);
     let limit = input(&mut g, "limit", DataType::Int64, &[]);
     let delta = input(&mut g, "delta", DataType::Int64, &[]);
@@ -1339,7 +1339,7 @@ fn op_shaped(
     out_shape: Shape,
     attrs: &[(&str, Attribute)],
 ) -> ValueId {
-    g.opset_imports.entry(String::new()).or_insert(17);
+    g.ensure_opset_import(String::new(), 17);
     let out = g.create_value(out_dtype, out_shape);
     let mut node = Node::new(
         NodeId(0),
@@ -1357,7 +1357,7 @@ fn op_shaped(
 #[test]
 fn unsupported_op_error_is_actionable() {
     let mut graph = Graph::new();
-    graph.opset_imports.insert(String::new(), 17);
+    graph.set_opset_import(String::new(), 17);
     let x = input(&mut graph, "x", DataType::Float32, &[1]);
     let y = graph.create_named_value("y", DataType::Float32, static_shape([1]));
     let mut node = Node::new(NodeId(0), UNSUPPORTED_OP_SENTINEL, vec![Some(x)], vec![y]);
@@ -1395,7 +1395,7 @@ fn eye_like_22_native_cpu_matches_onnx_reference() {
         (Float32, BFloat16, Some(BFloat16), Some(1), &[1, 5][..]),
     ] {
         let mut graph = Graph::new();
-        graph.opset_imports.insert(String::new(), 22);
+        graph.set_opset_import(String::new(), 22);
         let x = input(&mut graph, "x", input_dtype, &[2, 3]);
         let attrs: Vec<_> = dtype_attr
             .map(|dtype| ("dtype", Attribute::Int(i64::from(dtype.to_onnx()))))
@@ -1465,7 +1465,7 @@ fn eye_like_22_cpu_claim_gates_input_and_output_bf16_independently() {
 
 fn standard_gelu_graph(opset: u64) -> Graph {
     let mut graph = Graph::new();
-    graph.opset_imports.insert(String::new(), opset);
+    graph.set_opset_import(String::new(), opset);
     let x = input(&mut graph, "x", DataType::Float32, &[2]);
     let y = graph.create_named_value("y", DataType::Float32, static_shape([2]));
     graph.insert_node(Node::new(NodeId(0), "Gelu", vec![Some(x)], vec![y]));
@@ -1477,7 +1477,7 @@ fn standard_gelu_graph(opset: u64) -> Graph {
 fn session_topk_bfloat16_requires_opset_24() {
     let graph = |opset| {
         let mut graph = Graph::new();
-        graph.opset_imports.insert(String::new(), opset);
+        graph.set_opset_import(String::new(), opset);
         let x = input(&mut graph, "x", DataType::BFloat16, &[2]);
         let k = i64_init(&mut graph, "k", &[1], &[1]);
         let values = graph.create_named_value("values", DataType::BFloat16, static_shape([1]));
@@ -1541,7 +1541,7 @@ fn kernel_is_claimed_at_its_supported_since_opset() {
 #[test]
 fn unsupported_op_error_formats_unnamed_node_gracefully() {
     let mut graph = Graph::new();
-    graph.opset_imports.insert(String::new(), 0);
+    graph.set_opset_import(String::new(), 0);
     let x = input(&mut graph, "x", DataType::Float32, &[1]);
     let y = graph.create_named_value("y", DataType::Float32, static_shape([1]));
     graph.insert_node(Node::new(
@@ -1689,7 +1689,7 @@ fn legacy_initializer_inputs_execute_as_constants_not_runtime_feeds() {
 #[test]
 fn optional_output_holes_execute_without_compacting_kernel_slots() {
     let mut graph = Graph::new();
-    graph.opset_imports.insert(String::new(), 17);
+    graph.set_opset_import(String::new(), 17);
     let x = input(&mut graph, "x", DataType::Float32, &[2, 2]);
     let scale = f32_init(&mut graph, "scale", &[2], &[1.0, 1.0]);
     let y = graph.create_named_value("y", DataType::Float32, static_shape([2, 2]));
@@ -1702,7 +1702,7 @@ fn optional_output_holes_execute_without_compacting_kernel_slots() {
     ));
     graph
         .node_mut(node)
-        .attributes
+        .attributes_mut()
         .insert("axis".into(), Attribute::Int(-1));
     graph.add_output(y);
     graph.add_output(inv_std);
@@ -1714,7 +1714,7 @@ fn optional_output_holes_execute_without_compacting_kernel_slots() {
     assert_close(&outputs[0].to_vec_f32(), &[-inv, inv, -inv, inv]);
     assert_close(&outputs[1].to_vec_f32(), &[inv, inv]);
     assert_eq!(
-        source.node(node).outputs,
+        source.node(node).outputs(),
         vec![Some(y), None, Some(inv_std)]
     );
 }
@@ -2204,7 +2204,7 @@ fn symbolic_input_static_dim_mismatch_is_rejected() {
 #[test]
 fn from_graph_rejects_unimplemented_control_flow_subgraph_at_build() {
     let mut graph = Graph::new();
-    graph.opset_imports.insert(String::new(), 17);
+    graph.set_opset_import(String::new(), 17);
     let x = input(&mut graph, "x", DataType::Float32, &[1]);
     let y = graph.create_named_value("y", DataType::Float32, static_shape([1]));
     // `SequenceMap` is a real ONNX subgraph-bearing op this runtime does not
@@ -2230,7 +2230,7 @@ fn from_graph_rejects_unimplemented_control_flow_subgraph_at_build() {
 #[test]
 fn from_graph_rejects_dangling_tensor_reference_at_build() {
     let mut graph = Graph::new();
-    graph.opset_imports.insert(String::new(), 17);
+    graph.set_opset_import(String::new(), 17);
     let x = input(&mut graph, "x", DataType::Float32, &[2]);
     // `z` is created but never sourced (no input, initializer, or producer).
     let z = graph.create_named_value("z", DataType::Float32, static_shape([2]));
@@ -2254,7 +2254,7 @@ fn from_graph_rejects_dangling_tensor_reference_at_build() {
 #[test]
 fn executor_topologically_orders_reverse_inserted_dependencies_deterministically() {
     let mut graph = Graph::new();
-    graph.opset_imports.insert(String::new(), 17);
+    graph.set_opset_import(String::new(), 17);
     let x = input(&mut graph, "x", DataType::Float32, &[3]);
     let intermediate =
         graph.create_named_value("intermediate", DataType::Float32, static_shape([3]));
@@ -2295,7 +2295,7 @@ fn executor_topologically_orders_reverse_inserted_dependencies_deterministically
 #[test]
 fn from_graph_rejects_cyclic_execution_plan() {
     let mut graph = Graph::new();
-    graph.opset_imports.insert(String::new(), 17);
+    graph.set_opset_import(String::new(), 17);
     let a = graph.create_named_value("a", DataType::Float32, static_shape([1]));
     let b = graph.create_named_value("b", DataType::Float32, static_shape([1]));
     graph.insert_node(Node::new(NodeId(0), "Relu", vec![Some(b)], vec![a]));
@@ -2320,7 +2320,7 @@ fn from_graph_rejects_cyclic_execution_plan() {
 #[test]
 fn from_graph_rejects_initializer_reused_as_node_output() {
     let mut graph = Graph::new();
-    graph.opset_imports.insert(String::new(), 17);
+    graph.set_opset_import(String::new(), 17);
     let x = input(&mut graph, "x", DataType::Float32, &[2]);
     let weight = f32_init(&mut graph, "weight", &[2], &[1.0, 2.0]);
     let mut overwrite = Node::new(NodeId(0), "Relu", vec![Some(x)], vec![weight]);
@@ -2347,7 +2347,7 @@ fn static_gelu_model() -> Vec<u8> {
 
 fn symbolic_gelu_model() -> Vec<u8> {
     let mut graph = Graph::new();
-    graph.opset_imports.insert(String::new(), 20);
+    graph.set_opset_import(String::new(), 20);
     let extent = graph.intern_symbol("dynamic_extent");
     let shape = vec![Dim::Symbolic(extent)];
     let x = input_shaped(&mut graph, "x", DataType::Float32, shape.clone());
@@ -2359,7 +2359,7 @@ fn symbolic_gelu_model() -> Vec<u8> {
 
 fn runtime_dispatch_specialization_model() -> Vec<u8> {
     let mut graph = Graph::new();
-    graph.opset_imports.insert(String::new(), 20);
+    graph.set_opset_import(String::new(), 20);
     let elements = graph.intern_symbol("elements");
     let data = input_shaped(
         &mut graph,
@@ -3293,7 +3293,7 @@ fn decomposed_layernorm_suffix_fusion_matches_cpu_execution() {
             .unwrap();
         assert_eq!(fused.num_nodes(), 1);
         assert_eq!(
-            fused.nodes.values().next().unwrap().op_type,
+            fused.nodes().values().next().unwrap().op_type,
             "LayerNormalization"
         );
         let x = Tensor::from_f32(&shape, &data).unwrap();

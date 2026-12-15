@@ -3012,8 +3012,8 @@ pub trait ExecutionProvider: Send + Sync {
         Err(EpError::KernelFailed(format!(
             "{} claimed graph node #{} ('{}::{}') but provides no graph compiler; implement get_graph_kernel or decline this node in claim_graph",
             self.name(),
-            request.node.id.0,
-            request.node.domain,
+            request.node.id().0,
+            request.node.domain(),
             request.node.op_type,
         )))
     }
@@ -3080,7 +3080,7 @@ fn unsupported_graph_slot(ep: &str, slot: DeviceGraphSlot) -> EpError {
 }
 
 fn is_control_flow_or_sequence(node: &Node) -> bool {
-    if !(node.domain.is_empty() || node.domain == "ai.onnx") {
+    if !(node.domain().is_empty() || node.domain() == "ai.onnx") {
         return false;
     }
     matches!(

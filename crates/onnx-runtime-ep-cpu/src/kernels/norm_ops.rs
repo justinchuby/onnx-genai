@@ -379,7 +379,7 @@ mod tests {
         attrs: &[(&str, Attribute)],
     ) -> (Graph, NodeId) {
         let mut graph = Graph::new();
-        graph.opset_imports.insert(String::new(), opset);
+        graph.set_opset_import(String::new(), opset);
         let inputs = input_shapes
             .iter()
             .enumerate()
@@ -734,7 +734,7 @@ mod tests {
 
         graph
             .node_mut(node)
-            .attributes
+            .attributes_mut()
             .insert("training_mode".into(), Attribute::Int(0));
         let x = Owned::f32(&[1, 1, 2], &[1.0, 2.0]);
         let param = Owned::f32(&[1], &[1.0]);

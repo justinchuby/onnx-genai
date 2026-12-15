@@ -405,7 +405,7 @@ pub fn load_model_bytes_with_keyed_weights_filtered_and_shared_mappings(
     infer_shapes(&mut graph)?;
     validate_topk_nodes(&graph)?;
     validate_split_to_sequence_nodes(&graph)?;
-    validate_shape_only_types(&graph, graph.opset_imports.get("").copied())?;
+    validate_shape_only_types(&graph, graph.opset_imports().get("").copied())?;
     validate_compress_dtypes(&graph)?;
 
     if let Ok(mut shared) = shared_mappings.lock() {
@@ -446,7 +446,7 @@ fn build_from_bytes_with_weights(
     // Serialized graphs can omit intermediate value types until inference.
     validate_topk_nodes(&graph)?;
     validate_split_to_sequence_nodes(&graph)?;
-    validate_shape_only_types(&graph, graph.opset_imports.get("").copied())?;
+    validate_shape_only_types(&graph, graph.opset_imports().get("").copied())?;
     validate_compress_dtypes(&graph)?;
 
     Ok((graph, Arc::new(store)))
@@ -478,10 +478,10 @@ fn prepare_graph_for_execution_without_infer(graph: &mut Graph) -> Result<bool, 
             changed |= inputs.len() != graph.inputs().len();
             graph.set_inputs(inputs);
         }
-        let nodes: Vec<_> = graph.nodes.keys().collect();
+        let nodes: Vec<_> = graph.nodes().keys().collect();
         for id in nodes {
             let node = graph.node(id);
-            if node.domain == onnx_runtime_ir::ai_ggml::DOMAIN {
+            if node.domain() == onnx_runtime_ir::ai_ggml::DOMAIN {
                 let node = node.clone();
                 let lowered = onnx_runtime_ir::ai_ggml::lower(graph, &node).map_err(|detail| {
                     LoaderError::InvalidGgml {
@@ -491,7 +491,8 @@ fn prepare_graph_for_execution_without_infer(graph: &mut Graph) -> Result<bool, 
                 })?;
                 // The node-local version selects the lowered schema. Keep
                 // any original domain import for unrelated serialized nodes.
-                graph.opset_imports.entry(lowered.domain.clone()).or_insert(
+                graph.ensure_opset_import(
+                    lowered.domain(),
                     lowered
                         .local_opset()
                         .expect("ai.ggml lowering sets a version"),
@@ -499,7 +500,7 @@ fn prepare_graph_for_execution_without_infer(graph: &mut Graph) -> Result<bool, 
                 graph.replace_node(id, lowered);
                 changed = true;
             }
-            let outputs = &graph.node(id).outputs;
+            let outputs = &graph.node(id).outputs();
             let count = outputs
                 .iter()
                 .rposition(Option::is_some)
@@ -516,7 +517,7 @@ fn prepare_graph_for_execution_without_infer(graph: &mut Graph) -> Result<bool, 
                 graph.mark_value_shape_unknown(scratch);
                 graph.replace_output(id, slot, Some(scratch));
             }
-            for attribute in graph.node_mut(id).attributes.values_mut() {
+            for attribute in graph.node_mut(id).attributes_mut().values_mut() {
                 match attribute {
                     onnx_runtime_ir::Attribute::Graph(body) => changed |= lower(body)?,
                     onnx_runtime_ir::Attribute::Graphs(bodies) => {
@@ -528,7 +529,7 @@ fn prepare_graph_for_execution_without_infer(graph: &mut Graph) -> Result<bool, 
                 }
             }
         }
-        for body in graph.subgraphs.values_mut() {
+        for body in graph.subgraph_values_mut() {
             changed |= lower(body)?;
         }
         if changed && graph.ir_version.is_some_and(|version| version < 4) {
@@ -640,7 +641,7 @@ fn build_graph(
         span.set_args(
             Args::new()
                 .with("nodes", built.graph.num_nodes() as u64)
-                .with("values", built.graph.values.len() as u64)
+                .with("values", built.graph.values().len() as u64)
                 .with("inputs", built.graph.inputs().len() as u64)
                 .with("outputs", built.graph.outputs().len() as u64)
                 .with("initializers", built.graph.initializers().len() as u64),
@@ -715,7 +716,7 @@ fn validate_ir(graph: &Graph) -> Result<(), LoaderError> {
         span.set_args(
             Args::new()
                 .with("nodes", graph.num_nodes() as u64)
-                .with("values", graph.values.len() as u64)
+                .with("values", graph.values().len() as u64)
                 .with("initializers", graph.initializers().len() as u64),
         );
     }
@@ -742,15 +743,15 @@ fn infer_shapes(graph: &mut Graph) -> Result<(), LoaderError> {
     // (genuinely data-dependent extents) are left for the session's JIT
     // fallback to resolve at run time.
     let registry = InferenceRegistry::native_runtime_registry();
-    let opset_imports = graph.opset_imports.clone();
+    let opset_imports = graph.opset_imports().clone();
     let mut span = trace_span("load.shape_inference", "load");
     registry.infer_graph(graph, &opset_imports, MergePolicy::Permissive)?;
     if let Some(span) = span.as_mut() {
         span.set_args(
             Args::new()
                 .with("nodes", graph.num_nodes() as u64)
-                .with("values", graph.values.len() as u64)
-                .with("opset_domains", graph.opset_imports.len() as u64),
+                .with("values", graph.values().len() as u64)
+                .with("opset_domains", graph.opset_imports().len() as u64),
         );
     }
     Ok(())
@@ -801,7 +802,7 @@ fn infer_shapes(graph: &mut Graph) -> Result<(), LoaderError> {
 /// this function adds the checks that path does not cover.
 pub fn validate_model(graph: &Graph) -> Result<(), LoaderError> {
     validate_model_structure(graph, EinsumValidationPolicy::OfficialSchema)?;
-    validate_shape_only_types(graph, graph.opset_imports.get("").copied())
+    validate_shape_only_types(graph, graph.opset_imports().get("").copied())
 }
 
 /// Validate a graph for standalone native execution.
@@ -811,7 +812,7 @@ pub fn validate_model(graph: &Graph) -> Result<(), LoaderError> {
 /// [`validate_model`]'s official schema boundary.
 pub fn validate_model_for_native_execution(graph: &Graph) -> Result<(), LoaderError> {
     validate_model_structure(graph, EinsumValidationPolicy::NativeRuntime)?;
-    validate_shape_only_types(graph, graph.opset_imports.get("").copied())
+    validate_shape_only_types(graph, graph.opset_imports().get("").copied())
 }
 
 #[derive(Clone, Copy)]
@@ -839,7 +840,7 @@ fn validate_compress_dtypes(graph: &Graph) -> Result<(), LoaderError> {
     use onnx_runtime_ir::DataType;
 
     fn check_graph(graph: &Graph, model_opset: Option<u64>) -> Result<(), LoaderError> {
-        for (_, node) in graph.nodes.iter() {
+        for (_, node) in graph.nodes().iter() {
             if !node.is_default_domain() || node.op_type != "Compress" {
                 continue;
             }
@@ -851,8 +852,8 @@ fn validate_compress_dtypes(graph: &Graph) -> Result<(), LoaderError> {
                 // by the import validator and kernel registry, respectively.
                 _ => continue,
             };
-            let data = node.inputs.first().copied().flatten();
-            let output = node.outputs.first().copied().flatten();
+            let data = node.inputs().first().copied().flatten();
+            let output = node.outputs().first().copied().flatten();
             for (port, id) in [("input", data), ("output", output)] {
                 let Some(id) = id.filter(|&id| graph.value_type_is_known(id)) else {
                     continue;
@@ -890,13 +891,13 @@ fn validate_compress_dtypes(graph: &Graph) -> Result<(), LoaderError> {
                 }
             }
         }
-        for subgraph in graph.subgraphs.values() {
+        for subgraph in graph.subgraphs().values() {
             check_graph(subgraph, model_opset)?;
         }
         Ok(())
     }
 
-    check_graph(graph, graph.opset_imports.get("").copied())
+    check_graph(graph, graph.opset_imports().get("").copied())
 }
 
 fn validate_shape_only_types(
@@ -905,7 +906,7 @@ fn validate_shape_only_types(
 ) -> Result<(), LoaderError> {
     use onnx_runtime_ir::DataType;
 
-    for node in graph.nodes.values().filter(|node| node.is_default_domain()) {
+    for node in graph.nodes().values().filter(|node| node.is_default_domain()) {
         // Pinned ONNX 622adf94: only Reshape has a separate IR9 schema.
         let ir9_since = match node.op_type.as_str() {
             "Reshape" => 19,
@@ -918,8 +919,8 @@ fn validate_shape_only_types(
         // Both data input and output bind schema type T. Check either side
         // even if the other lacks type metadata; the shape/axes input is not T.
         for (slot, id) in [
-            ("input", node.inputs.first().copied().flatten()),
-            ("output", node.outputs.first().copied().flatten()),
+            ("input", node.inputs().first().copied().flatten()),
+            ("output", node.outputs().first().copied().flatten()),
         ] {
             let Some(dtype) = id
                 .and_then(|id| graph.try_value(id))
@@ -950,7 +951,7 @@ fn validate_shape_only_types(
             }
         }
     }
-    for subgraph in graph.subgraphs.values() {
+    for subgraph in graph.subgraphs().values() {
         validate_shape_only_types(subgraph, imported_opset)?;
     }
     Ok(())
@@ -958,11 +959,11 @@ fn validate_shape_only_types(
 
 fn validate_topk_nodes(graph: &Graph) -> Result<(), LoaderError> {
     fn check(graph: &Graph, default_opset: Option<u64>) -> Result<(), LoaderError> {
-        let default_opset = graph.opset_imports.get("").copied().or(default_opset);
-        for (_, node) in graph.nodes.iter() {
+        let default_opset = graph.opset_imports().get("").copied().or(default_opset);
+        for (_, node) in graph.nodes().iter() {
             if let Some(opset) = node.local_opset().or(default_opset)
-                && let Some(input) = node.inputs.first().copied().flatten()
-                && let Some(value) = graph.values.get(input)
+                && let Some(input) = node.inputs().first().copied().flatten()
+                && let Some(value) = graph.values().get(input)
             {
                 onnx_runtime_ir::topk::validate_bfloat16_opset(node, opset, value.dtype()).map_err(
                     |detail| LoaderError::InvalidTopK {
@@ -972,7 +973,7 @@ fn validate_topk_nodes(graph: &Graph) -> Result<(), LoaderError> {
                 )?;
             }
         }
-        for subgraph in graph.subgraphs.values() {
+        for subgraph in graph.subgraphs().values() {
             check(subgraph, default_opset)?;
         }
         Ok(())
@@ -1002,11 +1003,11 @@ pub fn validate_split_to_sequence_nodes(graph: &Graph) -> Result<(), LoaderError
             if !producer.is_default_domain()
                 || producer.op_type != "Identity"
                 || !producer.overload.is_empty()
-                || producer.outputs.as_slice() != [Some(value)]
+                || producer.outputs() != [Some(value)]
             {
                 return DataType::Undefined;
             }
-            let Some(input) = producer.inputs.first().copied().flatten() else {
+            let Some(input) = producer.inputs().first().copied().flatten() else {
                 return DataType::Undefined;
             };
             value = input;
@@ -1038,7 +1039,7 @@ pub fn validate_split_to_sequence_nodes(graph: &Graph) -> Result<(), LoaderError
         graph: &Graph,
         imports: &std::collections::HashMap<String, u64>,
     ) -> Result<(), LoaderError> {
-        for (_, node) in graph.nodes.iter() {
+        for (_, node) in graph.nodes().iter() {
             if !node.is_default_domain() || node.op_type != "SplitToSequence" {
                 continue;
             }
@@ -1054,7 +1055,7 @@ pub fn validate_split_to_sequence_nodes(graph: &Graph) -> Result<(), LoaderError
                     ),
                 });
             }
-            let Some(input_id) = node.inputs.first().copied().flatten() else {
+            let Some(input_id) = node.inputs().first().copied().flatten() else {
                 continue;
             };
             let dtype = dtype_through_identity(graph, input_id);
@@ -1075,13 +1076,13 @@ pub fn validate_split_to_sequence_nodes(graph: &Graph) -> Result<(), LoaderError
                 });
             }
         }
-        for subgraph in graph.subgraphs.values() {
+        for subgraph in graph.subgraphs().values() {
             check_graph(subgraph, imports)?;
         }
         Ok(())
     }
 
-    check_graph(graph, &graph.opset_imports)
+    check_graph(graph, graph.opset_imports())
 }
 
 /// Resolve and validate every default-domain `Einsum` against the model's
@@ -1101,7 +1102,7 @@ fn validate_einsum_nodes_with_policy(
         imports: &std::collections::HashMap<String, u64>,
         policy: EinsumValidationPolicy,
     ) -> Result<(), LoaderError> {
-        for (_, node) in graph.nodes.iter() {
+        for (_, node) in graph.nodes().iter() {
             if !node.is_default_domain() || node.op_type != "Einsum" {
                 continue;
             }
@@ -1126,16 +1127,16 @@ fn validate_einsum_nodes_with_policy(
                     });
                 }
             };
-            if node.outputs.len() != 1 {
+            if node.outputs().len() != 1 {
                 return Err(LoaderError::InvalidEinsum {
                     node: node_label(node),
                     detail: format!(
                         "equation `{equation}` requires exactly 1 output, but the node declares {} outputs",
-                        node.outputs.len()
+                        node.outputs().len()
                     ),
                 });
             }
-            let Some(output_id) = node.outputs[0] else {
+            let Some(output_id) = node.outputs()[0] else {
                 return Err(LoaderError::InvalidEinsum {
                     node: node_label(node),
                     detail: format!(
@@ -1143,7 +1144,7 @@ fn validate_einsum_nodes_with_policy(
                     ),
                 });
             };
-            let output = graph.values.get(output_id).ok_or_else(|| LoaderError::InvalidEinsum {
+            let output = graph.values().get(output_id).ok_or_else(|| LoaderError::InvalidEinsum {
                 node: node_label(node),
                 detail: format!(
                     "equation `{equation}` declares 1 output, but output #0 references missing value {output_id:?}"
@@ -1157,15 +1158,15 @@ fn validate_einsum_nodes_with_policy(
                     ),
                 });
             }
-            let mut metadata = Vec::with_capacity(node.inputs.len());
-            for (input, slot) in node.inputs.iter().enumerate() {
+            let mut metadata = Vec::with_capacity(node.inputs().len());
+            for (input, slot) in node.inputs().iter().enumerate() {
                 let value_id = slot.ok_or_else(|| LoaderError::InvalidEinsum {
                     node: node_label(node),
                     detail: format!("input #{input} is omitted from a variadic required operand"),
                 })?;
                 let value =
                     graph
-                        .values
+                        .values()
                         .get(value_id)
                         .ok_or_else(|| LoaderError::InvalidEinsum {
                             node: node_label(node),
@@ -1249,13 +1250,13 @@ fn validate_einsum_nodes_with_policy(
                 }
             }
         }
-        for subgraph in graph.subgraphs.values() {
+        for subgraph in graph.subgraphs().values() {
             check_graph(subgraph, imports, policy)?;
         }
         Ok(())
     }
 
-    check_graph(graph, &graph.opset_imports, policy)
+    check_graph(graph, graph.opset_imports(), policy)
 }
 
 /// Validate ONNX model metadata and protobuf-level graph invariants before
@@ -1390,7 +1391,7 @@ pub fn validate_model_proto(model: &proto::onnx::ModelProto) -> Result<(), Loade
 /// synthetic `<unnamed node #id>` when the model left it blank.
 fn node_label(node: &onnx_runtime_ir::Node) -> String {
     if node.name.is_empty() {
-        format!("<unnamed node #{}>", node.id.0)
+        format!("<unnamed node #{}>", node.id().0)
     } else {
         format!("{:?}", node.name)
     }
@@ -1429,7 +1430,7 @@ pub fn validate_no_control_flow(graph: &Graph) -> Result<(), LoaderError> {
     }
 
     fn check_graph(graph: &Graph) -> Result<(), LoaderError> {
-        for (_, node) in graph.nodes.iter() {
+        for (_, node) in graph.nodes().iter() {
             // Report attributes in a deterministic order for stable diagnostics.
             let mut subgraph_attrs: Vec<&String> = node
                 .attributes
@@ -1445,7 +1446,7 @@ pub fn validate_no_control_flow(graph: &Graph) -> Result<(), LoaderError> {
                     return Err(LoaderError::UnsupportedControlFlow {
                         op_type: node.op_type.clone(),
                         node: node_label(node),
-                        domain: display_domain(&node.domain),
+                        domain: display_domain(node.domain()),
                         attr: (*attr).clone(),
                     });
                 }
@@ -1453,7 +1454,7 @@ pub fn validate_no_control_flow(graph: &Graph) -> Result<(), LoaderError> {
         }
         // Descend into nested bodies so an unimplemented construct inside an
         // implemented op's subgraph is still caught at load time.
-        for subgraph in graph.subgraphs.values() {
+        for subgraph in graph.subgraphs().values() {
             check_graph(subgraph)?;
         }
         Ok(())
@@ -1479,9 +1480,9 @@ pub fn validate_no_dangling_refs(graph: &Graph) -> Result<(), LoaderError> {
 
     let graph_inputs: HashSet<_> = graph.inputs().iter().copied().collect();
 
-    for (_, node) in graph.nodes.iter() {
+    for (_, node) in graph.nodes().iter() {
         for vid in node.input_values() {
-            let Some(value) = graph.values.get(vid) else {
+            let Some(value) = graph.values().get(vid) else {
                 // A dangling value id is caught by IR-level structural
                 // validation; nothing to report here.
                 continue;
@@ -1497,7 +1498,7 @@ pub fn validate_no_dangling_refs(graph: &Graph) -> Result<(), LoaderError> {
                 return Err(LoaderError::DanglingTensorRef {
                     op_type: node.op_type.clone(),
                     node: node_label(node),
-                    domain: display_domain(&node.domain),
+                    domain: display_domain(node.domain()),
                     tensor,
                 });
             }
@@ -1529,7 +1530,7 @@ pub fn validate_no_initializer_producer(graph: &Graph) -> Result<(), LoaderError
         .keys()
         .chain(graph.sparse_initializers().keys())
     {
-        let Some(value) = graph.values.get(vid) else {
+        let Some(value) = graph.values().get(vid) else {
             continue;
         };
         if let Some(producer) = value.producer() {
@@ -1537,7 +1538,7 @@ pub fn validate_no_initializer_producer(graph: &Graph) -> Result<(), LoaderError
                 .name
                 .clone()
                 .unwrap_or_else(|| format!("<anonymous value #{}>", vid.0));
-            let node = if graph.nodes.contains(producer) {
+            let node = if graph.nodes().contains(producer) {
                 node_label(graph.node(producer))
             } else {
                 format!("<node #{}>", producer.0)
@@ -1555,16 +1556,16 @@ pub fn validate_opset_imports(graph: &Graph) -> Result<(), LoaderError> {
         graph: &Graph,
         imports: &std::collections::HashMap<String, u64>,
     ) -> Result<(), LoaderError> {
-        for (_, node) in graph.nodes.iter() {
+        for (_, node) in graph.nodes().iter() {
             // Loaded IR uses canonical domains for both nodes and imports.
-            if !imports.contains_key(&node.domain) {
-                let domain = if node.domain.is_empty() {
+            if !imports.contains_key(node.domain()) {
+                let domain = if node.domain().is_empty() {
                     "ai.onnx".to_string()
                 } else {
-                    node.domain.clone()
+                    node.domain().to_owned()
                 };
                 let node_name = if node.name.is_empty() {
-                    format!("<unnamed node #{}>", node.id.0)
+                    format!("<unnamed node #{}>", node.id().0)
                 } else {
                     format!("{:?}", node.name)
                 };
@@ -1575,13 +1576,13 @@ pub fn validate_opset_imports(graph: &Graph) -> Result<(), LoaderError> {
                 });
             }
         }
-        for subgraph in graph.subgraphs.values() {
+        for subgraph in graph.subgraphs().values() {
             validate_graph(subgraph, imports)?;
         }
         Ok(())
     }
 
-    validate_graph(graph, &graph.opset_imports)?;
+    validate_graph(graph, graph.opset_imports())?;
     validate_constant_value_opsets(graph)
 }
 
@@ -1613,7 +1614,7 @@ fn validate_constant_value_opset(
 
 fn validate_constant_value_opsets(graph: &Graph) -> Result<(), LoaderError> {
     fn walk(graph: &Graph, opset: u64) -> Result<(), LoaderError> {
-        for (_, node) in graph.nodes.iter() {
+        for (_, node) in graph.nodes().iter() {
             if node.op_type == "Constant"
                 && node.is_default_domain()
                 && let Some(onnx_runtime_ir::Attribute::Tensor(value)) = node.attr("value")
@@ -1625,7 +1626,7 @@ fn validate_constant_value_opsets(graph: &Graph) -> Result<(), LoaderError> {
                 )?;
             }
         }
-        for subgraph in graph.subgraphs.values() {
+        for subgraph in graph.subgraphs().values() {
             walk(subgraph, opset)?;
         }
         for function in graph.model_functions.values() {
@@ -1633,5 +1634,5 @@ fn validate_constant_value_opsets(graph: &Graph) -> Result<(), LoaderError> {
         }
         Ok(())
     }
-    walk(graph, graph.opset_imports.get("").copied().unwrap_or(0))
+    walk(graph, graph.opset_imports().get("").copied().unwrap_or(0))
 }

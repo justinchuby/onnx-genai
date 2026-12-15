@@ -672,7 +672,7 @@ impl KernelFactory for IndexShareFactory {
             num_heads,
             kv_num_heads,
             scale,
-            present_outputs: node.outputs.len() == 3,
+            present_outputs: node.outputs().len() == 3,
             warmed: AtomicBool::new(false),
         }))
     }

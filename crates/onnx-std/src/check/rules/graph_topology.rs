@@ -25,7 +25,7 @@ impl ValidationRule for MissingOpsetImportRule {
         // Pre-normalise the declared import domains once.
         let declared: std::collections::HashSet<&str> = model
             .graph
-            .opset_imports
+            .opset_imports()
             .keys()
             .map(|d| normalize_domain(d))
             .collect();
@@ -128,7 +128,7 @@ fn check_graph_io_declared(graph: &Graph, graph_name: &str, rule_id: &str) -> Ve
             }
         }
     }
-    for subgraph in graph.subgraphs.values() {
+    for subgraph in graph.subgraphs().values() {
         violations.extend(check_graph_io_declared(subgraph, graph_name, rule_id));
     }
     violations
@@ -143,8 +143,8 @@ fn check_graph_connections(
     let mut violations = Vec::new();
     let inputs: HashSet<ValueId> = graph.inputs().iter().copied().collect();
     let graph_outputs: HashSet<ValueId> = graph.outputs().iter().copied().collect();
-    for (_node_id, node) in graph.nodes.iter() {
-        for (index, value_id) in node.inputs.iter().enumerate() {
+    for (_node_id, node) in graph.nodes().iter() {
+        for (index, value_id) in node.inputs().iter().enumerate() {
             let Some(value_id) = value_id else { continue };
             let problem = match graph.try_value(*value_id) {
                 None => Some(format!(
@@ -170,7 +170,7 @@ fn check_graph_connections(
                 Some(value)
                     if value
                         .producer()
-                        .is_some_and(|producer| !graph.nodes.contains(producer)) =>
+                        .is_some_and(|producer| !graph.nodes().contains(producer)) =>
                 {
                     Some(format!(
                         "input {index} references '{}' whose producer is missing",
@@ -188,7 +188,7 @@ fn check_graph_connections(
                 ));
             }
         }
-        for (index, &slot) in node.outputs.iter().enumerate() {
+        for (index, &slot) in node.outputs().iter().enumerate() {
             let Some(value_id) = slot else { continue };
             let problem = match graph.try_value(value_id) {
                 None => Some(format!(
@@ -224,13 +224,13 @@ fn check_graph_connections(
     let mut visible_names = outer_scope.clone();
     visible_names.extend(
         graph
-            .values
+            .values()
             .values()
             .filter_map(|value| value.name.as_ref())
             .filter(|name| !name.is_empty())
             .cloned(),
     );
-    for subgraph in graph.subgraphs.values() {
+    for subgraph in graph.subgraphs().values() {
         violations.extend(check_graph_connections(
             subgraph,
             graph_name,
@@ -242,14 +242,14 @@ fn check_graph_connections(
 }
 
 fn subgraphs_capture_name(graph: &Graph, name: &str) -> bool {
-    graph.subgraphs.values().any(|subgraph| {
-        let locally_defined = subgraph.values.values().any(|value| {
+    graph.subgraphs().values().any(|subgraph| {
+        let locally_defined = subgraph.values().values().any(|value| {
             value.name.as_deref() == Some(name)
                 && (value.producer().is_some()
                     || subgraph.inputs().contains(&value.id())
                     || subgraph.initializers().contains_key(&value.id()))
         });
-        let directly_captured = subgraph.nodes.values().any(|node| {
+        let directly_captured = subgraph.nodes().values().any(|node| {
             node.input_values().any(|value_id| {
                 subgraph.try_value(value_id).is_some_and(|value| {
                     value.name.as_deref() == Some(name)
@@ -270,8 +270,8 @@ fn check_graph_opset_imports(
     rule_id: &str,
 ) -> Vec<Violation> {
     let mut violations = Vec::new();
-    for (_nid, node) in graph.nodes.iter() {
-        let domain = normalize_domain(&node.domain);
+    for (_nid, node) in graph.nodes().iter() {
+        let domain = normalize_domain(node.domain());
         if !declared.contains(domain) {
             violations.push(Violation {
                 rule_id: rule_id.to_string(),
@@ -280,10 +280,10 @@ fn check_graph_opset_imports(
                     "node '{}' ({}) uses domain '{}' but no matching opset_import is declared",
                     node_label(node),
                     node.op_type,
-                    if node.domain.is_empty() {
+                    if node.domain().is_empty() {
                         "ai.onnx"
                     } else {
-                        &node.domain
+                        node.domain()
                     },
                 ),
                 location: ViolationLocation::Node {
@@ -293,7 +293,7 @@ fn check_graph_opset_imports(
             });
         }
     }
-    for subgraph in graph.subgraphs.values() {
+    for subgraph in graph.subgraphs().values() {
         violations.extend(check_graph_opset_imports(
             subgraph, graph_name, declared, rule_id,
         ));
@@ -303,7 +303,7 @@ fn check_graph_opset_imports(
 
 fn check_graph_duplicate_names(graph: &Graph, rule_id: &str) -> Vec<Violation> {
     let mut counts: HashMap<&str, usize> = HashMap::new();
-    for (_vid, value) in graph.values.iter() {
+    for (_vid, value) in graph.values().iter() {
         if let Some(name) = value.name.as_deref()
             && !name.is_empty()
         {
@@ -325,7 +325,7 @@ fn check_graph_duplicate_names(graph: &Graph, rule_id: &str) -> Vec<Violation> {
             },
         })
         .collect();
-    for subgraph in graph.subgraphs.values() {
+    for subgraph in graph.subgraphs().values() {
         violations.extend(check_graph_duplicate_names(subgraph, rule_id));
     }
     violations
@@ -362,7 +362,7 @@ fn check_graph_acyclic(graph: &Graph, graph_name: &str, rule_id: &str) -> Vec<Vi
             },
         });
     }
-    for sub in graph.subgraphs.values() {
+    for sub in graph.subgraphs().values() {
         violations.extend(check_graph_acyclic(sub, graph_name, rule_id));
     }
     violations

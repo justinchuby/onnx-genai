@@ -51,10 +51,10 @@ impl OptimizationPass for Fuse {
             }
         }
         if !replacements.is_empty() {
-            graph.opset_imports.entry(DRIFT_DOMAIN.into()).or_insert(1);
+            graph.ensure_opset_import(DRIFT_DOMAIN, 1);
         }
         for node in replacements {
-            graph.replace_node(node.id, node);
+            graph.replace_node(node.id(), node);
         }
         Ok(())
     }
@@ -140,7 +140,7 @@ fn recognize(graph: &Graph, matched: &Match<'_>) -> Option<Node> {
     if !zero_base {
         return None;
     }
-    let mut replacement = drift_node(out_node.id, OP, vec![Some(indices)], vec![output]);
+    let mut replacement = drift_node(out_node.id(), OP, vec![Some(indices)], vec![output]);
     replacement.name.clone_from(&out_node.name);
     Some(replacement)
 }

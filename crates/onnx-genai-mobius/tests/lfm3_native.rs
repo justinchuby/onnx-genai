@@ -468,14 +468,14 @@ fn native_lfm3_prefill_and_cached_decode_match_scalar_with_original_packed_weigh
             assert!(
                 session
                     .graph()
-                    .nodes
+                    .nodes()
                     .iter()
                     .any(|(_, n)| n.op_type == "DequantizePackedGather")
             );
             assert!(
                 !session
                     .graph()
-                    .nodes
+                    .nodes()
                     .iter()
                     .any(|(_, n)| n.op_type == "DequantizePacked"),
                 "no full weight decode in the Native CPU graph"
@@ -751,7 +751,7 @@ fn vendor_lfm3(
         .build()
         .unwrap();
     let mut counts = BTreeMap::new();
-    for (_, node) in session.graph().nodes.iter() {
+    for (_, node) in session.graph().nodes().iter() {
         *counts.entry(node.op_type.as_str()).or_insert(0) += 1;
     }
     projection_inventory::record("backbone_and_head", &session);

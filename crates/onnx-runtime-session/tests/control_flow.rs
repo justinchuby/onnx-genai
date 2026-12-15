@@ -96,8 +96,8 @@ fn control_flow_node(
 /// Register a body subgraph under `(node_id, attr_key)` — the key the executor
 /// looks up when it runs the control-flow node.
 fn register(parent: &mut Graph, node_id: NodeId, attr_key: &str, mut body: Graph) {
-    body.opset_imports.entry(String::new()).or_insert(17);
-    parent.subgraphs.insert((node_id, attr_key.into()), body);
+    body.ensure_opset_import(String::new(), 17);
+    parent.set_subgraph(node_id, attr_key, body);
 }
 
 fn new_parent() -> Graph {
@@ -106,7 +106,7 @@ fn new_parent() -> Graph {
 
 fn new_parent_at_opset(opset: u64) -> Graph {
     let mut g = Graph::new();
-    g.opset_imports.insert(String::new(), opset);
+    g.set_opset_import(String::new(), opset);
     g
 }
 
@@ -139,7 +139,7 @@ fn if_branch(bin_op: &str) -> Graph {
 
 fn if_matmul_nbits_bias_branch(bias: [f32; 2]) -> Graph {
     let mut b = Graph::new();
-    b.opset_imports.insert("com.microsoft".to_string(), 1);
+    b.set_opset_import("com.microsoft", 1);
     let x = capture(&mut b, "X", DataType::Float32, &[1, 16]);
     let weight = init(
         &mut b,
@@ -163,7 +163,7 @@ fn if_matmul_nbits_bias_branch(bias: [f32; 2]) -> Graph {
         vec![Some(x), Some(weight), Some(scales)],
         vec![mm],
     );
-    matmul.domain = "com.microsoft".to_string();
+    matmul.set_domain("com.microsoft");
     matmul.attributes.insert("K".into(), Attribute::Int(16));
     matmul.attributes.insert("N".into(), Attribute::Int(2));
     matmul.attributes.insert("bits".into(), Attribute::Int(4));
@@ -470,7 +470,7 @@ fn if_rejects_mismatched_branch_output_dtypes() {
 #[test]
 fn if_runs_fuseable_matmul_nbits_bias_branches() {
     let mut g = new_parent();
-    g.opset_imports.insert("com.microsoft".to_string(), 1);
+    g.set_opset_import("com.microsoft", 1);
     let cond = input(&mut g, "cond", DataType::Bool, &[]);
     let _x = input(&mut g, "X", DataType::Float32, &[1, 16]);
     let y = g.create_named_value("Y", DataType::Float32, static_shape([1, 2]));

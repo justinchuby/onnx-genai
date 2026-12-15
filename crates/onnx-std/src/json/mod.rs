@@ -36,7 +36,7 @@ mod tests {
     #[test]
     fn simple_model_round_trips() {
         let mut graph = Graph::new();
-        graph.opset_imports.insert(String::new(), 21);
+        graph.set_opset_import(String::new(), 21);
         let input = graph.create_named_value("X", DataType::Float32, static_shape([2, 3]));
         let output = graph.create_named_value("Y", DataType::Float32, static_shape([2, 3]));
         graph.add_input(input);

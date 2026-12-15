@@ -50,7 +50,7 @@ impl Match {
             return None;
         }
         let matched = session
-            .match_at(&PACKED_RHS_MATMUL, matmul.id, closed_options())
+            .match_at(&PACKED_RHS_MATMUL, matmul.id(), closed_options())
             .ok()??;
         if !no_artifacts_or_overload(graph, &matched) {
             return None;
@@ -103,7 +103,7 @@ impl Match {
             left,
             right,
             right_dtype,
-            views: [cast.id, transpose.id, expand.id],
+            views: [cast.id(), transpose.id(), expand.id()],
             relu: private_relu(graph, output),
         })
     }
@@ -125,12 +125,12 @@ fn private_relu(graph: &Graph, input: ValueId) -> Option<(NodeId, ValueId)> {
         return None;
     };
     let relu = graph.node(*id);
-    let [Some(output)] = relu.outputs.as_slice() else {
+    let [Some(output)] = relu.outputs() else {
         return None;
     };
     if !plain(relu, "Relu")
         || !relu.attributes.is_empty()
-        || relu.inputs.as_slice() != [Some(input)]
+        || relu.inputs() != [Some(input)]
         || graph.effective_opset(relu).is_none_or(|opset| opset < 6)
         || graph.value(*output).dtype() != DataType::Float32
         || super::graph::logical_shape(graph, *output).ok()?
@@ -160,7 +160,7 @@ pub(super) fn private_head_sum(graph: &Graph, input: ValueId) -> Option<(NodeId,
     };
     let node = graph.node(*id);
     let ([Some(source), Some(_)], [Some(output)]) =
-        (node.inputs.as_slice(), node.outputs.as_slice())
+        (node.inputs(), node.outputs())
     else {
         return None;
     };
@@ -221,12 +221,12 @@ pub(super) fn masked_scores(
     input: ValueId,
 ) -> Option<MaskedScores> {
     let div = sole_user(graph, input, 0)?;
-    let [Some(divided)] = div.outputs.as_slice() else {
+    let [Some(divided)] = div.outputs() else {
         return None;
     };
     let select = sole_user(graph, *divided, 1)?;
     let matched = session
-        .match_at(&MASKED_SCORES, select.id, closed_options())
+        .match_at(&MASKED_SCORES, select.id(), closed_options())
         .ok()??;
     if !no_artifacts_or_overload(graph, &matched)
         || capture_value(&matched, "scores").ok()? != input
@@ -258,8 +258,8 @@ pub(super) fn masked_scores(
         return None;
     }
     Some(MaskedScores {
-        divide: div.id,
-        select: select.id,
+        divide: div.id(),
+        select: select.id(),
         mask,
         output,
         scale,
@@ -882,7 +882,7 @@ mod tests {
     #[test]
     fn matches_only_private_narrow_packed_rhs_views() {
         let mut graph = Graph::new();
-        graph.opset_imports.insert(String::new(), 23);
+        graph.set_opset_import(String::new(), 23);
         let q = graph.create_value(DataType::Float32, static_shape([1, 2, 3, 128]));
         let pool = graph.create_value(DataType::Float16, static_shape([1, 9, 128]));
         let widened = graph.create_value(DataType::Float32, static_shape([1, 9, 128]));

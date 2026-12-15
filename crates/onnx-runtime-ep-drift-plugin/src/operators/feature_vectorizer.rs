@@ -10,7 +10,7 @@ use super::{
 };
 
 pub(super) fn matches(node: &Node, opset: u64) -> bool {
-    node.domain == "ai.onnx.ml" && opset >= 1 && node.op_type == "FeatureVectorizer"
+    node.domain() == "ai.onnx.ml" && opset >= 1 && node.op_type == "FeatureVectorizer"
 }
 
 fn failure(reason: impl std::fmt::Display) -> EpError {
@@ -26,9 +26,9 @@ struct Widths {
 
 impl Widths {
     fn read(node: &Node) -> Result<Self> {
-        if node.inputs.is_empty()
-            || node.inputs.iter().any(Option::is_none)
-            || !matches!(node.outputs.as_slice(), [Some(_)])
+        if node.inputs().is_empty()
+            || node.inputs().iter().any(Option::is_none)
+            || !matches!(node.outputs(), [Some(_)])
             || node.attributes.len() != 1
         {
             return Err(failure(
@@ -38,7 +38,7 @@ impl Widths {
         let raw = node
             .attr("inputdimensions")
             .and_then(|value| value.as_ints())
-            .filter(|values| values.len() == node.inputs.len())
+            .filter(|values| values.len() == node.inputs().len())
             .ok_or_else(|| failure("inputdimensions must be one positive width per input"))?;
         let capacities = raw
             .iter()
@@ -80,7 +80,7 @@ pub(super) fn admit(node: &Node, shapes: &[Shape], dtypes: &[DataType]) -> Resul
         .first()
         .ok_or_else(|| failure("input element type is missing"))?;
     storage(dtype)?;
-    if shapes.len() != node.inputs.len()
+    if shapes.len() != node.inputs().len()
         || dtypes.len() != shapes.len()
         || dtypes.iter().any(|&d| d != dtype)
     {

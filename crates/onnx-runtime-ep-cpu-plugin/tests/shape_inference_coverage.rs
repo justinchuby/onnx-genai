@@ -31,7 +31,7 @@ fn ggml_node(op: &str, inputs: usize, attrs: &[(&str, Attribute)]) -> Node {
         (0..inputs).map(|i| Some(ValueId(i as u32))).collect(),
         vec![ValueId(100)],
     );
-    node.domain = onnx_runtime_ir::RUNTIME_DOMAIN.into();
+    node.set_domain(onnx_runtime_ir::RUNTIME_DOMAIN);
     node.version = Some(1);
     node.attributes = attrs
         .iter()
@@ -240,9 +240,9 @@ fn lowered_ggml_geometry_uses_signatures_not_onnx_namesakes() {
     assert!(error.contains("exceeds row width"), "{error}");
 
     let mut onnx_topk = ggml_node("TopK", 2, &[]);
-    onnx_topk.domain.clear();
+    onnx_topk.set_domain("");
     onnx_topk.version = Some(11);
-    onnx_topk.outputs.push(Some(ValueId(101)));
+    onnx_topk.push_output(Some(ValueId(101)));
     assert!(matches!(
         ShapeInference::for_node(&onnx_topk, &[vec![None, None], vec![Some(1)]], 2),
         ShapeInference::TopK { legacy_k: None, .. }
@@ -259,7 +259,7 @@ fn linear_attention_plugin_shape_admission_uses_resolved_schema_revision() {
             vec![Some(ValueId(0)), Some(ValueId(1)), Some(ValueId(2))],
             vec![ValueId(3), ValueId(4)],
         );
-        node.domain = domain.into();
+        node.set_domain(domain);
         node.attributes
             .insert("q_num_heads".into(), Attribute::Int(1));
         node.attributes
@@ -429,7 +429,7 @@ fn declines_at(op_type: &str, domain: &str, opsets: &[i64]) -> bool {
     if (domain, op_type) == ("pkg.nxrt._private", "DsaIndexSelect") {
         let inputs = (0..4).map(|i| Some(ValueId(i))).collect();
         let mut node = Node::new(NodeId(0), op_type, inputs, vec![ValueId(100)]);
-        node.domain = domain.to_string();
+        node.set_domain(domain.to_string());
         node.version = Some(1);
         node.attributes.insert("top_k".into(), Attribute::Int(4));
         node.attributes
@@ -468,7 +468,7 @@ fn declines_at(op_type: &str, domain: &str, opsets: &[i64]) -> bool {
                     let inputs: Vec<Option<ValueId>> =
                         (0..arity).map(|i| Some(ValueId(i as u32))).collect();
                     let mut node = Node::new(NodeId(0), op_type, inputs, vec![ValueId(100)]);
-                    node.domain = domain.to_string();
+                    node.set_domain(domain.to_string());
                     node.version = Some(opset);
                     for (name, value) in *attrs {
                         node.attributes
@@ -616,7 +616,7 @@ fn kernel_sized_output_strategy_census_is_exact_and_registered() {
             "{domain}::{op_type} has a kernel-sized strategy but no registered CPU kernel"
         );
         let mut node = Node::new(NodeId(0), op_type, vec![Some(ValueId(0))], vec![ValueId(1)]);
-        node.domain = domain.to_string();
+        node.set_domain(domain.to_string());
         assert!(
             matches!(
                 ShapeInference::for_node(&node, &[vec![Some(4)]], 1),

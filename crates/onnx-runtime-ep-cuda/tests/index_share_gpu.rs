@@ -154,7 +154,7 @@ fn build_node(
     outputs: usize,
 ) -> (Graph, NodeId, Vec<OutputSpec>) {
     let mut graph = Graph::new();
-    graph.opset_imports.insert(DOMAIN.into(), 1);
+    graph.set_opset_import(DOMAIN, 1);
     let node_inputs: Vec<Option<_>> = inputs
         .iter()
         .enumerate()
@@ -198,7 +198,7 @@ fn build_node(
     }
 
     let mut node = Node::new(NodeId(0), "IndexShare", node_inputs, node_outputs.clone());
-    node.domain = DOMAIN.into();
+    node.set_domain(DOMAIN);
     node.attributes
         .insert("num_heads".into(), Attribute::Int(case.q_heads as i64));
     node.attributes
@@ -221,7 +221,7 @@ fn build_node_capacity(
     present_seq: usize,
 ) -> (Graph, NodeId, Vec<OutputSpec>) {
     let mut graph = Graph::new();
-    graph.opset_imports.insert(DOMAIN.into(), 1);
+    graph.set_opset_import(DOMAIN, 1);
     let node_inputs: Vec<Option<_>> = inputs
         .iter()
         .enumerate()
@@ -263,7 +263,7 @@ fn build_node_capacity(
     }
 
     let mut node = Node::new(NodeId(0), "IndexShare", node_inputs, node_outputs.clone());
-    node.domain = DOMAIN.into();
+    node.set_domain(DOMAIN);
     node.attributes
         .insert("num_heads".into(), Attribute::Int(case.q_heads as i64));
     node.attributes

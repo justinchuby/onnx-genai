@@ -205,7 +205,7 @@ pub fn dequantize_packed_gather(ctx: &mut InferenceContext) -> Result<(), ShapeI
     if ctx.num_inputs() != 2
         || !ctx.has_input(0)
         || !ctx.has_input(1)
-        || !matches!(ctx.node.outputs.as_slice(), [Some(_)])
+        || !matches!(ctx.node.outputs(), [Some(_)])
     {
         return Err(invalid(
             "DequantizePackedGather requires packed data, indices, and one output".into(),

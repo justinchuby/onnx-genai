@@ -11,11 +11,11 @@ impl Trilu {
         if !node.is_default_domain()
             || node.op_type != "Trilu"
             || opset < 14
-            || node.outputs.len() != 1
+            || node.outputs().len() != 1
         {
             return None;
         }
-        let has_diagonal = match node.inputs.as_slice() {
+        let has_diagonal = match node.inputs() {
             [Some(_)] | [Some(_), None] => false,
             [Some(_), Some(_)] => true,
             _ => return None,

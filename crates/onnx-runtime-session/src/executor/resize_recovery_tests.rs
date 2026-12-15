@@ -211,7 +211,7 @@ impl ExecutionProvider for ManagedCpu {
 fn fixture(limit: u64) -> (Executor, Arc<ManagedCpu>, ValueId) {
     let ep = ManagedCpu::new(limit);
     let mut graph = Graph::new();
-    graph.opset_imports.insert(String::new(), 17);
+    graph.set_opset_import(String::new(), 17);
     let n = graph.create_symbol(Some("elements".into()));
     let shape = vec![Dim::Symbolic(n)];
     let input = graph.create_named_value("input", DataType::Float32, shape.clone());

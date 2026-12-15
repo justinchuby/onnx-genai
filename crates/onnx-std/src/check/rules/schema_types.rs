@@ -29,7 +29,7 @@ impl ValidationRule for SchemaNodeConformsRule {
     fn check(&self, model: &Model, ctx: &ValidationContext) -> Vec<Violation> {
         check_graph_schemas(
             &model.graph,
-            &model.graph.opset_imports,
+            model.graph.opset_imports(),
             &model.metadata.graph_name,
             ctx,
             self.id(),
@@ -53,7 +53,7 @@ impl ValidationRule for TypeConstraintSatisfiedRule {
     fn check(&self, model: &Model, ctx: &ValidationContext) -> Vec<Violation> {
         check_graph_type_constraints(
             &model.graph,
-            &model.graph.opset_imports,
+            model.graph.opset_imports(),
             &model.metadata.graph_name,
             ctx,
             self.id(),
@@ -69,11 +69,11 @@ fn check_graph_type_constraints(
     rule_id: &str,
 ) -> Vec<Violation> {
     let mut violations = Vec::new();
-    for (_node_id, node) in graph.nodes.iter() {
-        let Some(opset) = imported_opset(opset_imports, &node.domain) else {
+    for (_node_id, node) in graph.nodes().iter() {
+        let Some(opset) = imported_opset(opset_imports, node.domain()) else {
             continue;
         };
-        let Some(schema) = ctx.schemas().lookup(&node.op_type, &node.domain, opset) else {
+        let Some(schema) = ctx.schemas().lookup(&node.op_type, node.domain(), opset) else {
             continue;
         };
         let mut bindings = HashMap::new();
@@ -145,7 +145,7 @@ fn check_graph_type_constraints(
             }
         }
     }
-    for subgraph in graph.subgraphs.values() {
+    for subgraph in graph.subgraphs().values() {
         violations.extend(check_graph_type_constraints(
             subgraph,
             opset_imports,
@@ -199,9 +199,9 @@ fn schema_value_bindings<'a>(
     let mut bindings = Vec::new();
     for (index, spec) in schema.inputs.iter().enumerate() {
         let slots = if spec.variadic {
-            node.inputs.get(index..).unwrap_or_default()
+            node.inputs().get(index..).unwrap_or_default()
         } else {
-            node.inputs
+            node.inputs()
                 .get(index..index.saturating_add(1))
                 .unwrap_or_default()
         };
@@ -214,9 +214,9 @@ fn schema_value_bindings<'a>(
     }
     for (index, spec) in schema.outputs.iter().enumerate() {
         let values = if spec.variadic {
-            node.outputs.get(index..).unwrap_or_default()
+            node.outputs().get(index..).unwrap_or_default()
         } else {
-            node.outputs
+            node.outputs()
                 .get(index..index.saturating_add(1))
                 .unwrap_or_default()
         };
@@ -294,7 +294,7 @@ fn check_graph_initializer_types(graph: &Graph, rule_id: &str) -> Vec<Violation>
             Some(_) => {}
         }
     }
-    for subgraph in graph.subgraphs.values() {
+    for subgraph in graph.subgraphs().values() {
         violations.extend(check_graph_initializer_types(subgraph, rule_id));
     }
     violations
@@ -1020,12 +1020,12 @@ fn check_graph_schemas(
     rule_id: &str,
 ) -> Vec<Violation> {
     let mut violations = Vec::new();
-    for (_node_id, node) in graph.nodes.iter() {
-        let Some(opset) = imported_opset(opset_imports, &node.domain) else {
+    for (_node_id, node) in graph.nodes().iter() {
+        let Some(opset) = imported_opset(opset_imports, node.domain()) else {
             continue;
         };
-        let Some(schema) = ctx.schemas().lookup(&node.op_type, &node.domain, opset) else {
-            let reason = if ctx.schemas().contains_operator(&node.op_type, &node.domain) {
+        let Some(schema) = ctx.schemas().lookup(&node.op_type, node.domain(), opset) else {
+            let reason = if ctx.schemas().contains_operator(&node.op_type, node.domain()) {
                 format!("has no schema valid at opset {opset}")
             } else {
                 "is not present in the schema registry".to_string()
@@ -1037,7 +1037,7 @@ fn check_graph_schemas(
                 format!(
                     "node '{}' ({}::{}) {reason}",
                     node_label(node),
-                    normalize_domain(&node.domain),
+                    normalize_domain(node.domain()),
                     node.op_type
                 ),
             ));
@@ -1046,7 +1046,7 @@ fn check_graph_schemas(
         check_node_arity(schema, node, graph_name, rule_id, &mut violations);
         check_node_attributes(schema, node, graph_name, rule_id, &mut violations);
     }
-    for subgraph in graph.subgraphs.values() {
+    for subgraph in graph.subgraphs().values() {
         violations.extend(check_graph_schemas(
             subgraph,
             opset_imports,
@@ -1086,16 +1086,16 @@ fn check_node_arity(
         .sum();
     let max_inputs =
         (!schema.inputs.iter().any(|spec| spec.variadic)).then_some(schema.inputs.len());
-    if node.inputs.len() < min_inputs || max_inputs.is_some_and(|max| node.inputs.len() > max) {
+    if node.inputs().len() < min_inputs || max_inputs.is_some_and(|max| node.inputs().len() > max) {
         violations.push(node_violation(
             rule_id,
             graph_name,
             node,
-            arity_message("input", node.inputs.len(), min_inputs, max_inputs),
+            arity_message("input", node.inputs().len(), min_inputs, max_inputs),
         ));
     }
     for (index, spec) in schema.inputs.iter().enumerate() {
-        if !spec.optional && !spec.variadic && node.inputs.get(index).is_some_and(Option::is_none) {
+        if !spec.optional && !spec.variadic && node.inputs().get(index).is_some_and(Option::is_none) {
             violations.push(node_violation(
                 rule_id,
                 graph_name,
@@ -1121,12 +1121,12 @@ fn check_node_arity(
         .sum();
     let max_outputs =
         (!schema.outputs.iter().any(|spec| spec.variadic)).then_some(schema.outputs.len());
-    if node.outputs.len() < min_outputs || max_outputs.is_some_and(|max| node.outputs.len() > max) {
+    if node.outputs().len() < min_outputs || max_outputs.is_some_and(|max| node.outputs().len() > max) {
         violations.push(node_violation(
             rule_id,
             graph_name,
             node,
-            arity_message("output", node.outputs.len(), min_outputs, max_outputs),
+            arity_message("output", node.outputs().len(), min_outputs, max_outputs),
         ));
     }
 }

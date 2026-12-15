@@ -50,7 +50,7 @@ fn dropping_an_executor_with_a_parked_input_buffer_leaks_nothing() {
     }
 
     let mut graph = Graph::new();
-    graph.opset_imports.insert(String::new(), 17);
+    graph.set_opset_import(String::new(), 17);
     let input = graph.create_named_value("input", DataType::Float32, static_shape([64]));
     graph.add_input(input);
     let out = graph.create_named_value("out", DataType::Float32, static_shape([64]));
@@ -151,7 +151,7 @@ fn f32_scalar_initializer(graph: &mut Graph, name: &str, value: f32) -> ValueId 
 #[test]
 fn prepare_workspace_resolves_deepseek_additive_mask_query_axis_exactly() {
     let mut graph = Graph::new();
-    graph.opset_imports.insert(String::new(), 17);
+    graph.set_opset_import(String::new(), 17);
     let batch = graph.create_symbol(Some("batch".into()));
     let total = graph.create_symbol(Some("past_seq_len + seq_len".into()));
     let seq = graph.create_symbol(Some("sequence_len".into()));
@@ -601,8 +601,8 @@ fn execution_trims_absent_trailing_outputs_without_changing_the_source() {
 
     let source = graph.clone();
     prepare_execution(&mut graph).unwrap();
-    assert_eq!(graph.node(NodeId(0)).outputs, vec![Some(output)]);
-    assert_eq!(source.node(NodeId(0)).outputs, vec![Some(output), None]);
+    assert_eq!(graph.node(NodeId(0)).outputs(), vec![Some(output)]);
+    assert_eq!(source.node(NodeId(0)).outputs(), vec![Some(output), None]);
 }
 
 #[test]
@@ -613,7 +613,7 @@ fn qlinear_native_shape_variants_use_only_governed_operation_workspace() {
         ProcessMemoryManager,
     };
     let mut graph = Graph::new();
-    graph.opset_imports.insert(String::new(), 21);
+    graph.set_opset_import(String::new(), 21);
     let rows = graph.create_symbol(None);
     let a = graph.create_named_value(
         "a",
@@ -738,8 +738,8 @@ fn nbits_shape_variants_share_one_native_pack_within_the_session_node() {
         ProcessMemoryManager,
     };
     let mut graph = Graph::new();
-    graph.opset_imports.insert(String::new(), 24);
-    graph.opset_imports.insert("com.microsoft".into(), 1);
+    graph.set_opset_import(String::new(), 24);
+    graph.set_opset_import("com.microsoft", 1);
     let rows = graph.create_symbol(None);
     let a = graph.create_named_value(
         "a",
@@ -773,7 +773,7 @@ fn nbits_shape_variants_share_one_native_pack_within_the_session_node() {
         vec![Some(a), Some(b), Some(scales)],
         vec![y],
     );
-    node.domain = "com.microsoft".into();
+    node.set_domain("com.microsoft");
     for (name, value) in [("K", 33), ("N", 3), ("bits", 2), ("block_size", 16)] {
         node.attributes
             .insert(name.into(), onnx_runtime_ir::Attribute::Int(value));
@@ -914,7 +914,7 @@ fn matmul_shape_variants_share_node_weights_without_crossing_nodes_or_sessions()
         };
         for nodes in [1usize, 2] {
             let mut graph = Graph::new();
-            graph.opset_imports.insert(String::new(), 24);
+            graph.set_opset_import(String::new(), 24);
             let a = graph.create_named_value("a", activation_dtype, vec![]);
             graph.mark_value_shape_unknown(a);
             graph.add_input(a);
@@ -1127,8 +1127,8 @@ fn nbits_shape_variants_share_one_dense_weight_within_the_session_node() {
         ProcessMemoryManager,
     };
     let mut graph = Graph::new();
-    graph.opset_imports.insert(String::new(), 24);
-    graph.opset_imports.insert("com.microsoft".into(), 1);
+    graph.set_opset_import(String::new(), 24);
+    graph.set_opset_import("com.microsoft", 1);
     let a = graph.create_named_value("a", DataType::Float32, vec![]);
     let y = graph.create_named_value("y", DataType::Float32, vec![]);
     // Unknown-rank ONNX inputs allow vector/matrix/batched-vector shapes. All
@@ -1162,7 +1162,7 @@ fn nbits_shape_variants_share_one_dense_weight_within_the_session_node() {
         vec![Some(a), Some(b), Some(scales), None, Some(groups)],
         vec![y],
     );
-    node.domain = "com.microsoft".into();
+    node.set_domain("com.microsoft");
     for (name, value) in [("K", 33), ("N", 3), ("bits", 4), ("block_size", 16)] {
         node.attributes
             .insert(name.into(), onnx_runtime_ir::Attribute::Int(value));
@@ -1264,8 +1264,8 @@ fn nbits_native_shape_variants_borrow_wire_weights_without_retained_packs() {
         ProcessMemoryManager,
     };
     let mut graph = Graph::new();
-    graph.opset_imports.insert(String::new(), 24);
-    graph.opset_imports.insert("com.microsoft".into(), 1);
+    graph.set_opset_import(String::new(), 24);
+    graph.set_opset_import("com.microsoft", 1);
     let a = graph.create_named_value("a", DataType::Float32, vec![]);
     let y = graph.create_named_value("y", DataType::Float32, vec![]);
     // Dynamic rows compile distinct shape variants of one native wire-weight node.
@@ -1292,7 +1292,7 @@ fn nbits_native_shape_variants_borrow_wire_weights_without_retained_packs() {
         vec![Some(a), Some(b), Some(scales)],
         vec![y],
     );
-    node.domain = "com.microsoft".into();
+    node.set_domain("com.microsoft");
     for (name, value) in [("K", 128), ("N", 16), ("bits", 4), ("block_size", 32)] {
         node.attributes
             .insert(name.into(), onnx_runtime_ir::Attribute::Int(value));
@@ -1406,8 +1406,8 @@ fn apple_nbits_prefill_and_decode_share_one_dense_expansion() {
         ProcessMemoryManager,
     };
     let mut graph = Graph::new();
-    graph.opset_imports.insert(String::new(), 24);
-    graph.opset_imports.insert("com.microsoft".into(), 1);
+    graph.set_opset_import(String::new(), 24);
+    graph.set_opset_import("com.microsoft", 1);
     let rows = graph.create_symbol(None);
     let a = graph.create_named_value(
         "a",
@@ -1446,7 +1446,7 @@ fn apple_nbits_prefill_and_decode_share_one_dense_expansion() {
         vec![Some(a), Some(b), Some(scales), None, Some(groups)],
         vec![y],
     );
-    node.domain = "com.microsoft".into();
+    node.set_domain("com.microsoft");
     for (name, value) in [("K", 33), ("N", 3), ("bits", 4), ("block_size", 16)] {
         node.attributes
             .insert(name.into(), onnx_runtime_ir::Attribute::Int(value));
@@ -1548,10 +1548,9 @@ fn apple_nbits_prefill_and_decode_share_one_dense_expansion() {
 /// including compressed projections absent from the old runtime op inventory.
 fn streamed_workspace_graph() -> Graph {
     let mut graph = Graph::new();
-    graph.opset_imports.insert(String::new(), 24);
+    graph.set_opset_import(String::new(), 24);
     graph
-        .opset_imports
-        .insert(onnx_runtime_ir::RUNTIME_DOMAIN.into(), 1);
+        .set_opset_import(onnx_runtime_ir::RUNTIME_DOMAIN, 1);
     let rows = graph.create_symbol(None);
     let a = graph.create_named_value(
         "a",
@@ -1580,7 +1579,7 @@ fn streamed_workspace_graph() -> Graph {
         vec![Some(a), Some(b)],
         vec![y],
     );
-    node.domain = onnx_runtime_ir::RUNTIME_DOMAIN.into();
+    node.set_domain(onnx_runtime_ir::RUNTIME_DOMAIN);
     node.attributes
         .insert("K".into(), onnx_runtime_ir::Attribute::Int(35));
     node.attributes
@@ -1699,10 +1698,9 @@ fn streamed_moe_deferred_prepare_and_live_admission_reuse_workspace_across_shape
         ProcessMemoryManager,
     };
     let mut graph = Graph::new();
-    graph.opset_imports.insert(String::new(), 24);
+    graph.set_opset_import(String::new(), 24);
     graph
-        .opset_imports
-        .insert(onnx_runtime_ir::RUNTIME_DOMAIN.into(), 1);
+        .set_opset_import(onnx_runtime_ir::RUNTIME_DOMAIN, 1);
     let rows = graph.create_symbol(None);
     let a = graph.create_named_value(
         "a",
@@ -1741,7 +1739,7 @@ fn streamed_moe_deferred_prepare_and_live_admission_reuse_workspace_across_shape
         vec![Some(a), Some(router), Some(fc1), None, Some(fc2)],
         vec![y],
     );
-    node.domain = onnx_runtime_ir::RUNTIME_DOMAIN.into();
+    node.set_domain(onnx_runtime_ir::RUNTIME_DOMAIN);
     for (name, value) in [
         ("fc1_format", Attribute::String(b"mxfp4".to_vec())),
         ("fc2_format", Attribute::String(b"mxfp4".to_vec())),
@@ -2247,7 +2245,7 @@ fn completed_workspace_fixture_with_demand(
     ep.fail_next.store(false, Ordering::Relaxed);
     let ep = Arc::new(ep);
     let mut graph = Graph::new();
-    graph.opset_imports.insert(String::new(), 17);
+    graph.set_opset_import(String::new(), 17);
     let elements = graph.create_symbol(None);
     let input = graph.create_named_value("input", DataType::Float32, vec![Dim::Symbolic(elements)]);
     let output =
@@ -2940,7 +2938,7 @@ fn bound_workspace_session_retries_failures_and_reuses_final_root_capacity() {
         plans: Default::default(),
     });
     let mut graph = Graph::new();
-    graph.opset_imports.insert(String::new(), 17);
+    graph.set_opset_import(String::new(), 17);
     let output = graph.create_named_value("output", DataType::Float32, static_shape([3]));
     graph.add_output(output);
     let mut node = Node::new(NodeId(0), "OutputWorkspaceProbe", vec![], vec![output]);
@@ -3028,7 +3026,7 @@ impl ExecutionProvider for OutputWorkspaceProbeEp {
                     && node.attr("workspace_known").and_then(Attribute::as_int) != Some(1),
                 failure: self.failure.clone(),
                 origin: AtomicUsize::new(0),
-                slots: node.outputs.iter().map(Option::is_some).collect(),
+                slots: node.outputs().iter().map(Option::is_some).collect(),
                 plans: self.plans.clone(),
             };
             if node.attr("bound_workspace").and_then(Attribute::as_int) == Some(1) {
@@ -3137,7 +3135,7 @@ fn deferred_workspace_strict_prepare_keeps_partial_collection_without_poisoning_
         plans: Default::default(),
     });
     let mut graph = Graph::new();
-    graph.opset_imports.insert(String::new(), 17);
+    graph.set_opset_import(String::new(), 17);
     let output = graph.create_named_value("output", DataType::Float32, static_shape([3]));
     graph.add_output(output);
     graph.insert_node(Node::new(
@@ -3184,7 +3182,7 @@ fn output_workspace_metadata_tracks_physical_bindings_and_memo() {
         plans: Default::default(),
     });
     let mut graph = Graph::new();
-    graph.opset_imports.insert(String::new(), 24);
+    graph.set_opset_import(String::new(), 24);
     let input = graph.create_named_value("input", DataType::Float32, static_shape([2]));
     let y = graph.create_named_value("y", DataType::Float32, static_shape([1]));
     let cache = graph.create_named_value("cache", DataType::Float32, static_shape([1, 1, 2, 4]));
@@ -3207,7 +3205,7 @@ fn output_workspace_metadata_tracks_physical_bindings_and_memo() {
     )
     .unwrap();
     assert_eq!(
-        executor.graph.node(NodeId(0)).outputs,
+        executor.graph.node(NodeId(0)).outputs(),
         vec![Some(y), Some(cache)]
     );
     let input = Tensor::from_f32(&[2], &[1., 2.]).unwrap();
@@ -3275,11 +3273,11 @@ fn output_workspace_metadata_matches_lowered_trailing_outputs() {
         plans: Default::default(),
     });
     let mut graph = Graph::new();
-    graph.opset_imports.insert(String::new(), 17);
+    graph.set_opset_import(String::new(), 17);
     let y = graph.create_named_value("y", DataType::Float32, static_shape([3]));
     graph.add_output(y);
     let mut node = Node::new(NodeId(0), "OutputWorkspaceProbe", vec![], vec![y]);
-    node.outputs = vec![Some(y), None, None];
+    node.set_outputs(vec![Some(y), None, None]);
     graph.insert_node(node);
     let mut executor = Executor::build(
         graph,
@@ -3320,10 +3318,10 @@ fn output_workspace_metadata_reaches_nested_control_flow_preparation() {
     let value = child.create_named_value("child_output", DataType::Float32, static_shape([3]));
     child.add_output(value);
     let mut node = Node::new(NodeId(0), "OutputWorkspaceProbe", vec![], vec![value]);
-    node.outputs = vec![Some(value), None];
+    node.set_outputs(vec![Some(value), None]);
     child.insert_node(node);
     let mut graph = Graph::new();
-    graph.opset_imports.insert(String::new(), 17);
+    graph.set_opset_import(String::new(), 17);
     let condition = graph.create_named_value("condition", DataType::Bool, static_shape([]));
     let output = graph.create_named_value("output", DataType::Float32, static_shape([3]));
     graph.add_input(condition);
@@ -3335,11 +3333,9 @@ fn output_workspace_metadata_reaches_nested_control_flow_preparation() {
         vec![output],
     ));
     graph
-        .subgraphs
-        .insert((NodeId(0), "then_branch".into()), child.clone());
+        .set_subgraph(NodeId(0), "then_branch", child.clone());
     graph
-        .subgraphs
-        .insert((NodeId(0), "else_branch".into()), child);
+        .set_subgraph(NodeId(0), "else_branch", child);
     let mut executor = Executor::build(
         graph,
         Arc::new(WeightStore::new()),
@@ -3544,7 +3540,7 @@ fn output_backings_survive_workspace_planning_admission_execution_errors_and_unw
             plans: Default::default(),
         });
         let mut graph = Graph::new();
-        graph.opset_imports.insert(String::new(), 17);
+        graph.set_opset_import(String::new(), 17);
         let outputs = ["left", "right"].map(|name| {
             let value = graph.create_named_value(name, DataType::Float32, static_shape([3]));
             graph.add_output(value);
@@ -3615,7 +3611,7 @@ fn run_storage_fixture(stage: u8) -> (Executor, Arc<OutputWorkspaceProbeEp>, Val
         plans: Default::default(),
     });
     let mut graph = Graph::new();
-    graph.opset_imports.insert(String::new(), 17);
+    graph.set_opset_import(String::new(), 17);
     let first = graph.create_named_value("first", DataType::Float32, static_shape([64]));
     let second = graph.create_named_value("second", DataType::Float32, static_shape([64]));
     graph.add_input(first);
@@ -3970,7 +3966,7 @@ fn stft_frames_share_one_prepared_peak_and_scalar_lengths_refine_before_dispatch
         .unwrap();
         let ep = Arc::new(CpuExecutionProvider::initialized_with_resources(resources).unwrap());
         let mut graph = Graph::new();
-        graph.opset_imports.insert(String::new(), 17);
+        graph.set_opset_import(String::new(), 17);
         let signal = graph.create_named_value("signal", DataType::Float32, static_shape([1, 8, 1]));
         let step = graph.create_named_value("step", DataType::Int64, static_shape([]));
         graph.add_input(signal);
@@ -4097,7 +4093,7 @@ fn captured_external_initializer_skips_materialization_from_the_first_branch_run
     weights.map_external(&path).unwrap();
     let weights = Arc::new(weights);
     let mut graph = Graph::new();
-    graph.opset_imports.insert(String::new(), 24);
+    graph.set_opset_import(String::new(), 24);
     let bank = graph.create_named_value("bank", DataType::Float32, static_shape([values.len()]));
     graph.set_initializer(
         bank,
@@ -4136,7 +4132,7 @@ fn captured_external_initializer_skips_materialization_from_the_first_branch_run
             vec![out],
         ));
         body.add_output(out);
-        graph.subgraphs.insert((node, name.into()), body);
+        graph.set_subgraph(node, name, body);
     }
     let ep = auto_detect_cpu_ep().unwrap();
     let mut executor = Executor::build(
@@ -4211,7 +4207,7 @@ fn captured_external_initializer_is_shared_in_loop_and_scan() {
     let weights = Arc::new(store);
     for op in ["Loop", "Scan"] {
         let mut graph = Graph::new();
-        graph.opset_imports.insert(String::new(), 24);
+        graph.set_opset_import(String::new(), 24);
         let bank = graph.create_named_value("bank", DataType::Float32, static_shape([2]));
         graph.set_initializer(
             bank,
@@ -4278,7 +4274,7 @@ fn captured_external_initializer_is_shared_in_loop_and_scan() {
                 .insert("num_scan_inputs".into(), Attribute::Int(1));
         }
         let node = graph.insert_node(node);
-        graph.subgraphs.insert((node, "body".into()), body);
+        graph.set_subgraph(node, "body", body);
         let ep = auto_detect_cpu_ep().unwrap();
         let mut executor = Executor::build(
             graph,
@@ -4394,7 +4390,7 @@ fn nested_kernel_unwind_restores_parent_and_child_input_loans() {
         plans: Default::default(),
     });
     let mut graph = Graph::new();
-    graph.opset_imports.insert(String::new(), 24);
+    graph.set_opset_import(String::new(), 24);
     let input = graph.create_named_value("input", DataType::Float32, static_shape([64]));
     graph.add_input(input);
     let condition = graph.create_named_value("condition", DataType::Bool, static_shape([]));
@@ -4423,7 +4419,7 @@ fn nested_kernel_unwind_restores_parent_and_child_input_loans() {
             vec![out],
         ));
         body.add_output(out);
-        graph.subgraphs.insert((node, name.into()), body);
+        graph.set_subgraph(node, name, body);
     }
     let mut executor = Executor::build(
         graph,
@@ -4537,7 +4533,7 @@ fn temporary_external_inputs_forget_addresses_after_planning_execution_errors_an
             plans: Default::default(),
         });
         let mut graph = Graph::new();
-        graph.opset_imports.insert(String::new(), 17);
+        graph.set_opset_import(String::new(), 17);
         let input = graph.create_named_value("borrowed", DataType::Float32, static_shape([3]));
         graph.add_input(input);
         let output = graph.create_named_value("result", DataType::Float32, static_shape([3]));
@@ -4739,7 +4735,7 @@ fn streaming_transient_run_reclaims_view_roots_and_preserves_output() {
     use onnx_runtime_ir::{TensorData, WeightRef};
 
     let mut graph = Graph::new();
-    graph.opset_imports.insert(String::new(), 17);
+    graph.set_opset_import(String::new(), 17);
     let x = graph.create_named_value("x", DataType::Float32, static_shape([2, 4]));
     let bias = graph.create_named_value("bias", DataType::Float32, static_shape([2, 4]));
     let shape_id = graph.create_named_value("shape", DataType::Int64, static_shape([2]));

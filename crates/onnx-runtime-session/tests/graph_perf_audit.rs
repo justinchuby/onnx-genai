@@ -12,7 +12,7 @@ const SIZES: [usize; 4] = [1_000, 5_000, 10_000, 20_000];
 
 fn chain_graph(nodes: usize, op_type: &str) -> Graph {
     let mut graph = Graph::new();
-    graph.opset_imports.insert(String::new(), 17);
+    graph.set_opset_import(String::new(), 17);
     let mut value = graph.create_named_value("input", DataType::Float32, static_shape([1]));
     graph.add_input(value);
     for _ in 0..nodes {
@@ -25,7 +25,7 @@ fn chain_graph(nodes: usize, op_type: &str) -> Graph {
         ));
         value = output;
     }
-    graph.value_mut(value).name = Some("output".to_string());
+    graph.value_mut(value).set_name(Some("output".to_string()));
     graph.add_output(value);
     graph
 }
@@ -33,7 +33,7 @@ fn chain_graph(nodes: usize, op_type: &str) -> Graph {
 fn silu_chain_graph(nodes: usize) -> Graph {
     assert!(nodes.is_multiple_of(2));
     let mut graph = Graph::new();
-    graph.opset_imports.insert(String::new(), 17);
+    graph.set_opset_import(String::new(), 17);
     let mut value = graph.create_named_value("input", DataType::Float32, static_shape([1]));
     graph.add_input(value);
     for _ in 0..nodes / 2 {
@@ -53,14 +53,14 @@ fn silu_chain_graph(nodes: usize) -> Graph {
         ));
         value = output;
     }
-    graph.value_mut(value).name = Some("output".to_string());
+    graph.value_mut(value).set_name(Some("output".to_string()));
     graph.add_output(value);
     graph
 }
 
 fn wide_graph(nodes: usize, outputs: bool) -> Graph {
     let mut graph = Graph::new();
-    graph.opset_imports.insert(String::new(), 17);
+    graph.set_opset_import(String::new(), 17);
     let input = graph.create_named_value("input", DataType::Float32, static_shape([1]));
     graph.add_input(input);
     for i in 0..nodes {
@@ -72,7 +72,7 @@ fn wide_graph(nodes: usize, outputs: bool) -> Graph {
             vec![output],
         ));
         if outputs {
-            graph.value_mut(output).name = Some(format!("output_{i}"));
+            graph.value_mut(output).set_name(Some(format!("output_{i}")));
             graph.add_output(output);
         }
     }
@@ -97,7 +97,7 @@ fn dce_wide_graph(nodes: usize) -> Graph {
 fn fusion_pair_graph(nodes: usize) -> Graph {
     assert!(nodes.is_multiple_of(2));
     let mut graph = Graph::new();
-    graph.opset_imports.insert(String::new(), 17);
+    graph.set_opset_import(String::new(), 17);
     let a = graph.create_named_value("a", DataType::Float32, static_shape([1, 1]));
     let w = graph.create_named_value("w", DataType::Float32, static_shape([1, 1]));
     let bias = graph.create_named_value("bias", DataType::Float32, static_shape([1]));
@@ -130,7 +130,7 @@ fn fusion_pair_graph(nodes: usize) -> Graph {
 
 fn reverse_constant_chain_graph(nodes: usize) -> Graph {
     let mut graph = Graph::new();
-    graph.opset_imports.insert(String::new(), 17);
+    graph.set_opset_import(String::new(), 17);
     let zero = graph.create_named_value("zero", DataType::Int64, static_shape([1]));
     graph.set_initializer(
         zero,
@@ -158,7 +158,7 @@ fn reverse_constant_chain_graph(nodes: usize) -> Graph {
             vec![values[i]],
         ));
     }
-    graph.value_mut(values[nodes]).name = Some("output".to_string());
+    graph.value_mut(values[nodes]).set_name(Some("output".to_string()));
     graph.add_output(values[nodes]);
     graph
 }
@@ -252,7 +252,7 @@ fn graph_partition_performance_audit() {
         let elapsed = measure(
             || {
                 let mut graph = chain_graph(nodes, "Relu");
-                let imports = graph.opset_imports.clone();
+                let imports = graph.opset_imports().clone();
                 let registry = InferenceRegistry::default_registry();
                 let start = Instant::now();
                 registry
@@ -342,7 +342,7 @@ fn graph_partition_performance_audit() {
         let elapsed = measure(
             || {
                 let graph = wide_graph(nodes, true);
-                let covered: Vec<Vec<NodeId>> = graph.nodes.keys().map(|node| vec![node]).collect();
+                let covered: Vec<Vec<NodeId>> = graph.nodes().keys().map(|node| vec![node]).collect();
                 let partitions: Vec<EpContextPartition<'_>> = covered
                     .iter()
                     .map(|nodes| EpContextPartition {

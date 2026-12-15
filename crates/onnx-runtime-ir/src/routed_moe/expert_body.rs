@@ -397,7 +397,7 @@ impl ExpertTensorProgram {
         let mut graph = Graph::new();
         graph.ir_version = source.ir_version;
         graph.model_metadata_props = source.model_metadata_props.clone();
-        graph.opset_imports.insert(String::new(), 29);
+        graph.set_opset_import(String::new(), 29);
         let rows = graph.intern_symbol("expert_rows");
         let activation = graph.create_named_value(
             "expert_input",
@@ -542,8 +542,8 @@ impl ExpertTensorProgram {
         let mut graph = Graph::new();
         graph.ir_version = source.ir_version;
         graph.model_metadata_props = source.model_metadata_props.clone();
-        graph.opset_imports.insert(String::new(), 29);
-        graph.opset_imports.insert("com.microsoft".into(), 1);
+        graph.set_opset_import(String::new(), 29);
+        graph.set_opset_import("com.microsoft", 1);
         let rows = graph.intern_symbol("expert_rows");
         let activation = graph.create_named_value(
             "expert_input",
@@ -655,7 +655,7 @@ impl ExpertTensorProgram {
         let mut graph = Graph::new();
         graph.ir_version = source.ir_version;
         graph.model_metadata_props = source.model_metadata_props.clone();
-        graph.opset_imports.insert(String::new(), 29);
+        graph.set_opset_import(String::new(), 29);
         let rows = graph.intern_symbol("expert_rows");
         let activation = graph.create_named_value(
             "expert_input",
@@ -872,8 +872,8 @@ impl SelectedExpertBody {
         let mut graph = Graph::new();
         graph.ir_version = source.ir_version;
         graph.model_metadata_props = source.model_metadata_props.clone();
-        graph.opset_imports.insert(String::new(), 29);
-        graph.opset_imports.insert("com.microsoft".into(), 1);
+        graph.set_opset_import(String::new(), 29);
+        graph.set_opset_import("com.microsoft", 1);
         let rows = graph.intern_symbol("expert_rows");
         let activation = graph.create_named_value(
             "expert_input",
@@ -1142,7 +1142,7 @@ mod tests {
         width: usize,
     ) -> (Graph, NodeId) {
         let mut graph = Graph::new();
-        graph.opset_imports.insert(String::new(), 29);
+        graph.set_opset_import(String::new(), 29);
         let weights = if transposed {
             vec![3, width, depth]
         } else {
@@ -1181,7 +1181,7 @@ mod tests {
                     let (mut graph, id) = dense_projection(transposed, biased, depth, width);
                     // Both spellings of an omitted optional operand have the same body.
                     if !biased {
-                        graph.node_mut(id).inputs.push(None);
+                        graph.push_input(id, None);
                     }
                     let program =
                         ExpertTensorProgram::from_dense_projection(&graph, graph.node(id)).unwrap();
@@ -1286,16 +1286,16 @@ mod tests {
             ("transB", Attribute::String(b"1".to_vec())),
             ("extra", Attribute::Int(0)),
         ] {
-            graph.node_mut(id).attributes.insert(name.into(), value);
+            graph.node_mut(id).attributes_mut().insert(name.into(), value);
             assert!(ExpertTensorProgram::from_dense_projection(&graph, graph.node(id)).is_err());
-            *graph.node_mut(id) = original.clone();
+            graph.replace_node(id, original.clone());
         }
-        graph.node_mut(id).domain = "custom".into();
+        graph.node_mut(id).set_domain("custom");
         assert!(ExpertTensorProgram::from_dense_projection(&graph, graph.node(id)).is_err());
-        *graph.node_mut(id) = original.clone();
-        graph.node_mut(id).inputs[2] = None;
+        graph.replace_node(id, original.clone());
+        graph.replace_input(id, 2, None);
         assert!(ExpertTensorProgram::from_dense_projection(&graph, graph.node(id)).is_err());
-        *graph.node_mut(id) = original.clone();
+        graph.replace_node(id, original.clone());
         let routes = original.inputs[2].unwrap();
         graph.value_mut(routes).set_shape(static_shape([3, 2]));
         assert!(ExpertTensorProgram::from_dense_projection(&graph, graph.node(id)).is_err());
@@ -1317,7 +1317,7 @@ mod tests {
 
     fn affine_projection(explicit_zero: bool) -> (Graph, NodeId) {
         let mut graph = Graph::new();
-        graph.opset_imports.insert(crate::RUNTIME_DOMAIN.into(), 1);
+        graph.set_opset_import(crate::RUNTIME_DOMAIN, 1);
         let mut inputs = Vec::new();
         for (dtype, dims) in [
             (DataType::Float32, vec![2, 48]),
@@ -1448,10 +1448,10 @@ mod tests {
         ] {
             graph
                 .node_mut(id)
-                .attributes
+                .attributes_mut()
                 .insert(name.into(), Attribute::Int(value));
             assert!(ExpertTensorProgram::from_affine_projection(&graph, graph.node(id)).is_err());
-            *graph.node_mut(id) = original.clone();
+            graph.replace_node(id, original.clone());
         }
         let scales = original.inputs[3].unwrap();
         graph.value_mut(scales).set_dtype(DataType::Uint8);
@@ -1461,7 +1461,7 @@ mod tests {
         let (mut graph, id) = affine_projection(true);
         graph
             .node_mut(id)
-            .attributes
+            .attributes_mut()
             .insert("zero".into(), Attribute::Int(3));
         assert!(ExpertTensorProgram::from_affine_projection(&graph, graph.node(id)).is_ok());
     }
@@ -1471,7 +1471,7 @@ mod tests {
         selected_input: bool,
     ) -> (Graph, NodeId) {
         let mut graph = Graph::new();
-        graph.opset_imports.insert(crate::RUNTIME_DOMAIN.into(), 1);
+        graph.set_opset_import(crate::RUNTIME_DOMAIN, 1);
         let depth = format.block().0 * 2;
         let width = 5;
         let experts = 3;
@@ -1659,7 +1659,7 @@ mod tests {
                 _ => {
                     graph
                         .node_mut(id)
-                        .attributes
+                        .attributes_mut()
                         .insert("shape".into(), Attribute::Ints(vec![0, 5, 512]));
                     "must be positive"
                 }
@@ -1675,7 +1675,7 @@ mod tests {
 
     fn source() -> (Graph, NodeId) {
         let mut graph = Graph::new();
-        graph.opset_imports.insert(crate::RUNTIME_DOMAIN.into(), 1);
+        graph.set_opset_import(crate::RUNTIME_DOMAIN, 1);
         let mut inputs = Vec::new();
         for (dtype, shape) in [
             (DataType::Float32, vec![2, 16]),
@@ -1717,7 +1717,7 @@ mod tests {
         down: crate::dequantize_packed::Format,
     ) -> (Graph, NodeId) {
         let mut graph = Graph::new();
-        graph.opset_imports.insert(crate::RUNTIME_DOMAIN.into(), 1);
+        graph.set_opset_import(crate::RUNTIME_DOMAIN, 1);
         let x = graph.create_value(DataType::Float32, static_shape([2, 32]));
         let router = graph.create_value(DataType::Float32, static_shape([2, 3]));
         graph.add_input(x);
@@ -1787,7 +1787,7 @@ mod tests {
         let mut decoded = Vec::new();
         for node in body
             .graph()
-            .nodes
+            .nodes()
             .values()
             .filter(|n| n.op_type == "DequantizePacked")
         {
@@ -1800,7 +1800,7 @@ mod tests {
         assert_eq!(decoded, vec![vec![32, 64], vec![128, 32]]);
         assert_eq!(
             body.graph()
-                .nodes
+                .nodes()
                 .values()
                 .filter(|n| n.op_type == "MatMul")
                 .count(),
@@ -1808,7 +1808,7 @@ mod tests {
         );
         assert_eq!(
             body.graph()
-                .nodes
+                .nodes()
                 .values()
                 .filter(|n| n.op_type == "Transpose"
                     && n.attr("perm").and_then(Attribute::as_ints) == Some(&[1, 0][..]))
@@ -1817,7 +1817,7 @@ mod tests {
         );
         assert!(
             body.graph()
-                .nodes
+                .nodes()
                 .values()
                 .all(|n| !matches!(n.op_type.as_str(), "MatMulNBits" | "TopK" | "Softmax"))
         );
@@ -1891,7 +1891,7 @@ mod tests {
         assert_eq!(body.program.operands[0].body_shape(), [32, 1, 8]);
         assert_eq!(body.program.operands[0].source_shape(), [3, 32, 8]);
         assert_eq!(body.program.operands[0].expert_bytes(), 256);
-        let nodes: Vec<_> = body.program.graph.nodes.values().collect();
+        let nodes: Vec<_> = body.program.graph.nodes().values().collect();
         assert_eq!(
             nodes.iter().filter(|x| x.op_type == "MatMulNBits").count(),
             2
@@ -1914,10 +1914,10 @@ mod tests {
     #[test]
     fn conversion_declines_incompatible_block_and_implicit_zero_without_changing_math() {
         let (mut graph, node) = source();
-        graph.node_mut(node).inputs[4] = None;
+        graph.replace_input(node, 4, None);
         graph
             .node_mut(node)
-            .attributes
+            .attributes_mut()
             .insert("first_zero".into(), Attribute::Int(7));
         let reason = SelectedExpertBody::from_source(&graph, graph.node(node))
             .err()
@@ -1925,12 +1925,12 @@ mod tests {
         assert!(reason.contains("default 8"), "{reason}");
         graph
             .node_mut(node)
-            .attributes
+            .attributes_mut()
             .insert("first_zero".into(), Attribute::Int(8));
         assert!(SelectedExpertBody::from_source(&graph, graph.node(node)).is_ok());
         graph
             .node_mut(node)
-            .attributes
+            .attributes_mut()
             .insert("first_block".into(), Attribute::Int(8));
         let reason = SelectedExpertBody::from_source(&graph, graph.node(node))
             .err()

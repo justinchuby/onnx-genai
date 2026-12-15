@@ -7,7 +7,7 @@ use onnx_runtime_session::{InferenceSession, Tensor, WorkspacePreparationReport}
 use std::sync::Arc;
 fn model(dtype: DataType, two: bool) -> Vec<u8> {
     let mut graph = Graph::new();
-    graph.opset_imports.insert(String::new(), 29);
+    graph.set_opset_import(String::new(), 29);
     let shape = (0..3)
         .map(|i| Dim::Symbolic(graph.create_symbol(Some(format!("d{i}")))))
         .collect::<Vec<_>>();

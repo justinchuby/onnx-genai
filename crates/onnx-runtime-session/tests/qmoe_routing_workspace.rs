@@ -12,7 +12,7 @@ const E: usize = 3;
 const K: usize = 2;
 fn model(aggregation: bool) -> Vec<u8> {
     let mut g = Graph::new();
-    g.opset_imports.insert("com.microsoft".into(), 1);
+    g.set_opset_import("com.microsoft", 1);
     let rows = Dim::Symbolic(g.create_symbol(Some("rows".into())));
     let x = g.create_named_value("x", DataType::Float32, vec![rows, Dim::Static(H)]);
     let router = g.create_named_value("router", DataType::Float32, vec![rows, Dim::Static(E)]);
@@ -41,7 +41,7 @@ fn model(aggregation: bool) -> Vec<u8> {
     let y = g.create_named_value("y", DataType::Float32, vec![rows, Dim::Static(H)]);
     g.add_output(y);
     let mut node = Node::new(NodeId(0), "QMoE", inputs, vec![y]);
-    node.domain = "com.microsoft".into();
+    node.set_domain("com.microsoft");
     for (name, value) in [
         ("expert_weight_bits", Attribute::Int(8)),
         ("block_size", Attribute::Int(16)),

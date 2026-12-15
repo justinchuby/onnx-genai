@@ -7,7 +7,7 @@ pub fn infer(ctx: &mut InferenceContext) -> Result<(), ShapeInferError> {
         op: "RoiAlign".into(),
         detail,
     };
-    let params = RoiAlign::parse(ctx.node, ctx.opset(&ctx.node.domain)).map_err(invalid)?;
+    let params = RoiAlign::parse(ctx.node, ctx.opset(ctx.node.domain())).map_err(invalid)?;
     let dtype = ctx.input_dtype(0);
     params
         .validate_dtypes(dtype, ctx.input_dtype(1), ctx.input_dtype(2))

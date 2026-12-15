@@ -66,7 +66,7 @@ impl ImportedAdapterProduct {
             };
             match result {
                 Ok(proof) => {
-                    let value = product.graph.value_mut(proof.initializer());
+                    let mut value = product.graph.value_mut(proof.initializer());
                     ensure!(
                         !value
                             .initializer_metadata_props
@@ -76,7 +76,7 @@ impl ImportedAdapterProduct {
                         "original GGUF parameter {:?} already contains adapter source identity metadata; reject conflicting provenance",
                         binding.name
                     );
-                    value.initializer_metadata_props.push(
+                    value.initializer_metadata_props_mut().push(
                         onnx_runtime_ir::onnx::StringStringEntryProto {
                             key: ORIGINAL_LINEAR.into(),
                             value: binding.name.clone(),

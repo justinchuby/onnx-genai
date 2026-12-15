@@ -48,7 +48,7 @@ fn package_with_external_layout(
     let source = tiny_decoder(false);
     let mut graph = source.graph().clone();
     let raw = graph.outputs()[0];
-    graph.value_mut(raw).name = Some("unbiased_logits".into());
+    graph.value_mut(raw).set_name(Some("unbiased_logits".into()));
     let mut shape = graph.value(raw).shape().to_vec();
     *shape.last_mut().unwrap() = 2.into();
     let logits = graph.create_named_value("logits", DataType::Float32, shape);

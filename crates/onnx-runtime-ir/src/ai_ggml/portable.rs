@@ -79,7 +79,7 @@ pub fn lower_portable_body(body: &mut Graph, lowered: Node) -> Option<()> {
     } else {
         body.replace_node(owner, last);
     }
-    let projections: Vec<_> = body.nodes.keys().collect();
+    let projections: Vec<_> = body.nodes().keys().collect();
     for id in projections {
         let node = body.node(id);
         if node.domain != crate::RUNTIME_DOMAIN {

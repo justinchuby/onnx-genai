@@ -22,7 +22,7 @@ impl<'a> ExportAttributes<'a> {
         let mut result = Self {
             by_node: HashMap::new(),
         };
-        for ((owner, key), body) in &graph.subgraphs {
+        for ((owner, key), body) in graph.subgraphs() {
             if graph.try_node(*owner).is_none() {
                 return Err(invalid(
                     "graph",
@@ -50,7 +50,7 @@ impl<'a> ExportAttributes<'a> {
         &self,
         node: &'a Node,
     ) -> Result<Vec<(&'a str, ExportAttribute<'a>)>, LoaderError> {
-        let bodies = self.by_node.get(&node.id);
+        let bodies = self.by_node.get(&node.id());
         let mut keys = node
             .attributes
             .keys()
@@ -63,7 +63,7 @@ impl<'a> ExportAttributes<'a> {
         for key in keys {
             let fail = |detail| {
                 invalid(
-                    &format!("node {} ({}) attribute {key:?}", node.id.0, node.op_type),
+                    &format!("node {} ({}) attribute {key:?}", node.id().0, node.op_type),
                     detail,
                 )
             };

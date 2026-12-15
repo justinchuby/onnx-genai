@@ -2,7 +2,7 @@ use super::*;
 
 fn mixed_graph() -> Graph {
     let mut graph = Graph::new();
-    graph.opset_imports.insert(String::new(), 17);
+    graph.set_opset_import(String::new(), 17);
     let input = graph.create_named_value("input", DataType::Float32, static_shape([2]));
     let middle = graph.create_named_value("middle", DataType::Float32, static_shape([2]));
     let output = graph.create_named_value("output", DataType::Float32, static_shape([2]));
@@ -286,7 +286,7 @@ fn nested_control_flow_borrows_both_lifetimes_without_child_idle_registration() 
     let mut body = mixed_graph();
     body.set_inputs(Vec::new());
     let mut graph = Graph::new();
-    graph.opset_imports.insert(String::new(), 17);
+    graph.set_opset_import(String::new(), 17);
     let input = graph.create_named_value("input", DataType::Float32, static_shape([2]));
     let cond = graph.create_named_value("cond", DataType::Bool, static_shape([]));
     let output = graph.create_named_value("output", DataType::Float32, static_shape([2]));
@@ -295,11 +295,9 @@ fn nested_control_flow_borrows_both_lifetimes_without_child_idle_registration() 
     graph.add_output(output);
     graph.insert_node(Node::new(NodeId(0), "If", vec![Some(cond)], vec![output]));
     graph
-        .subgraphs
-        .insert((NodeId(0), "then_branch".into()), body.clone());
+        .set_subgraph(NodeId(0), "then_branch", body.clone());
     graph
-        .subgraphs
-        .insert((NodeId(0), "else_branch".into()), body);
+        .set_subgraph(NodeId(0), "else_branch", body);
     let mut executor = Executor::build(
         graph,
         base.weights.clone(),

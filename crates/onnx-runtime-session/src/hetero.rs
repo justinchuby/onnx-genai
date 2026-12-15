@@ -175,7 +175,7 @@ impl ExecutionProvider for AssignedOracle<'_> {
         input_dtypes: &[DataType],
         layouts: &[TensorLayout],
     ) -> KernelMatch {
-        if self.assigned.contains(&op.id) {
+        if self.assigned.contains(&op.id()) {
             self.inner
                 .supports_op(op, opset, shapes, input_dtypes, layouts)
         } else {
@@ -219,7 +219,7 @@ fn node_capability_inputs(
     node: &Node,
 ) -> (Vec<Shape>, Vec<DataType>, Vec<TensorLayout>) {
     let shapes = node
-        .inputs
+        .inputs()
         .iter()
         .map(|input| {
             input
@@ -228,7 +228,7 @@ fn node_capability_inputs(
         })
         .collect::<Vec<_>>();
     let dtypes = node
-        .inputs
+        .inputs()
         .iter()
         .map(|input| {
             input
@@ -237,7 +237,7 @@ fn node_capability_inputs(
         })
         .collect::<Vec<_>>();
     let layouts = node
-        .inputs
+        .inputs()
         .iter()
         .map(|input| {
             input
@@ -259,9 +259,9 @@ fn node_capability(graph: &Graph, node: &Node, provider: &dyn ExecutionProvider)
 }
 
 fn executor_owns_node(node: &Node) -> bool {
-    crate::executor::is_control_flow_op(&node.op_type, &node.domain)
-        || crate::executor::is_container_op(&node.op_type, &node.domain)
-        || onnx_runtime_loader::is_ep_context_op(&node.op_type, &node.domain)
+    crate::executor::is_control_flow_op(&node.op_type, node.domain())
+        || crate::executor::is_container_op(&node.op_type, node.domain())
+        || onnx_runtime_loader::is_ep_context_op(&node.op_type, node.domain())
 }
 
 /// Assign every node to the highest-priority provider that supports it.
@@ -270,7 +270,7 @@ fn executor_owns_node(node: &Node) -> bool {
 /// fails before any execution (design invariant §6.7).
 fn assign_nodes(graph: &Graph, providers: &[ProviderPlacement]) -> Result<HashMap<NodeId, EpId>> {
     let mut placement = HashMap::new();
-    for (node_id, node) in graph.nodes.iter() {
+    for (node_id, node) in graph.nodes().iter() {
         if let [provider] = providers
             && executor_owns_node(node)
         {
@@ -325,14 +325,14 @@ fn model_function_key(node: &Node) -> ModelFunctionKey {
 
 fn function_like_node_bound(graph: &Graph) -> usize {
     let mut count = graph
-        .nodes
+        .nodes()
         .iter()
         .filter(|(_, node)| {
             let key = model_function_key(node);
             graph.model_functions.contains_key(&key)
         })
         .count();
-    for subgraph in graph.subgraphs.values() {
+    for subgraph in graph.subgraphs().values() {
         count += function_like_node_bound(subgraph);
     }
     for function in graph.model_functions.values() {
@@ -346,7 +346,7 @@ fn unsupported_function_nodes(
     providers: &[ProviderPlacement],
 ) -> Result<Vec<NodeId>> {
     let mut out = Vec::new();
-    for (node_id, node) in graph.nodes.iter() {
+    for (node_id, node) in graph.nodes().iter() {
         if providers.len() == 1 && executor_owns_node(node) {
             continue;
         }
@@ -413,7 +413,7 @@ fn assigned_function_mismatches(
 
 fn value_by_name(graph: &Graph, name: &str) -> Option<ValueId> {
     graph
-        .values
+        .values()
         .iter()
         .find_map(|(vid, value)| (value.name.as_deref() == Some(name)).then_some(vid))
 }
@@ -441,21 +441,21 @@ fn create_remapped_value(
 fn rename_function_captures(graph: &mut Graph, names: &HashMap<String, String>) {
     let local_inputs: HashSet<_> = graph.inputs().iter().copied().collect();
     let initializer_values: HashSet<_> = graph.initializers().keys().copied().collect();
-    let value_ids: Vec<_> = graph.values.keys().collect();
+    let value_ids: Vec<_> = graph.values().keys().collect();
     for value_id in value_ids {
-        let value = graph.value_mut(value_id);
+        let mut value = graph.value_mut(value_id);
         if value.producer().is_none()
             && !local_inputs.contains(&value_id)
             && !initializer_values.contains(&value_id)
-            && let Some(name) = value.name.as_mut()
+            && let Some(name) = value.name_mut().as_mut()
             && let Some(replacement) = names.get(name)
         {
             *name = replacement.clone();
         }
     }
-    let node_ids: Vec<_> = graph.nodes.keys().collect();
+    let node_ids: Vec<_> = graph.nodes().keys().collect();
     for node_id in node_ids {
-        for attribute in graph.node_mut(node_id).attributes.values_mut() {
+        for attribute in graph.node_mut(node_id).attributes_mut().values_mut() {
             match attribute {
                 onnx_runtime_ir::Attribute::Graph(nested) => {
                     rename_function_captures(nested.as_mut(), names);
@@ -481,17 +481,11 @@ fn register_node_subgraphs(graph: &mut Graph, node_id: NodeId) {
     for (name, attribute) in attributes {
         match attribute {
             onnx_runtime_ir::Attribute::Graph(nested) => {
-                graph.subgraphs.insert((node_id, name.into()), *nested);
+                graph.set_subgraph(node_id, name, *nested);
             }
             onnx_runtime_ir::Attribute::Graphs(nested) => {
                 for (index, graph_body) in nested.into_iter().enumerate() {
-                    graph.subgraphs.insert(
-                        (
-                            node_id,
-                            onnx_runtime_ir::GraphAttribute::element(name.clone(), index),
-                        ),
-                        graph_body,
-                    );
+                    graph.set_subgraph(node_id, onnx_runtime_ir::GraphAttribute::element(name.clone(), index), graph_body);
                 }
             }
             _ => {}
@@ -512,7 +506,7 @@ fn inline_model_function_node(
     let function: &ModelFunction = graph.model_functions.get(&key).ok_or_else(|| {
         SessionError::Internal(format!(
             "node {}::{} overload {:?} (node #{}) is not a model-local function",
-            call.domain, call.op_type, call.overload, node_id.0
+            call.domain(), call.op_type, call.overload, node_id.0
         ))
     })?;
     budget.function(function, depth + 1)?;
@@ -530,13 +524,13 @@ fn inline_model_function_node(
     let mut remap: HashMap<ValueId, Option<ValueId>> = HashMap::new();
     for (index, formal) in function.declaration.input.iter().enumerate() {
         if let Some(body_value) = value_by_name(&body, formal) {
-            remap.insert(body_value, call.inputs.get(index).copied().flatten());
+            remap.insert(body_value, call.inputs().get(index).copied().flatten());
         }
     }
 
     let mut aliases: Vec<(ValueId, ValueId)> = Vec::new();
     for (index, formal) in function.declaration.output.iter().enumerate() {
-        let Some(actual) = call.outputs.get(index).copied().flatten() else {
+        let Some(actual) = call.outputs().get(index).copied().flatten() else {
             continue;
         };
         let Some(body_value) = value_by_name(&body, formal) else {
@@ -576,7 +570,7 @@ fn inline_model_function_node(
     let order = body.topological_order().map_err(|error| {
         SessionError::Internal(format!(
             "cannot legalize model-local function node {}::{} (node #{}): function body is invalid: {error}",
-            call.domain, call.op_type, node_id.0
+            call.domain(), call.op_type, node_id.0
         ))
     })?;
     let mut new_nodes = Vec::new();
@@ -584,12 +578,12 @@ fn inline_model_function_node(
         let body_node = body.node(body_node_id);
         budget.node(body_node, depth + 1)?;
         let inputs = body_node
-            .inputs
+            .inputs()
             .iter()
             .map(|slot| slot.and_then(|value| get_or_create(graph, &mut remap, value)))
             .collect::<Vec<_>>();
         let outputs = body_node
-            .outputs
+            .outputs()
             .iter()
             .map(|slot| slot.and_then(|value| get_or_create(graph, &mut remap, value)))
             .collect::<Vec<_>>();
@@ -599,10 +593,10 @@ fn inline_model_function_node(
         if body_node.is_default_domain()
             && body_node.op_type == "Constant"
             && body_node.overload.is_empty()
-            && body_node.inputs.is_empty()
+            && body_node.inputs().is_empty()
             && body_node.attributes.len() == 1
             && let [Some(output)] = outputs.as_slice()
-            && !call.outputs.contains(&Some(*output))
+            && !call.outputs().contains(&Some(*output))
             && let Some(onnx_runtime_ir::Attribute::Tensor(tensor)) = body_node.attr("value")
         {
             let shape = tensor
@@ -624,7 +618,7 @@ fn inline_model_function_node(
         } else {
             format!("__fn{}_{}", node_id.0, body_node.name)
         };
-        node.domain = body_node.domain.clone();
+        node.set_domain(body_node.domain());
         node.overload = body_node.overload.clone();
         node.version = body
             .effective_opset(body_node)
@@ -675,7 +669,7 @@ fn inline_model_function_node(
 
 fn refresh_shapes(graph: &mut Graph) -> Result<()> {
     let registry = onnx_runtime_shape_inference::InferenceRegistry::native_runtime_registry();
-    let opset_imports = graph.opset_imports.clone();
+    let opset_imports = graph.opset_imports().clone();
     registry.infer_graph(
         graph,
         &opset_imports,
@@ -722,7 +716,7 @@ fn legalize_function_fallbacks(
                 budget.function(function, depth + 1)?;
             }
             let model_functions = graph.model_functions.clone();
-            for subgraph in graph.subgraphs.values_mut() {
+            for subgraph in graph.subgraph_values_mut() {
                 if subgraph.model_functions.is_empty() {
                     for function in model_functions.values() {
                         budget.function(function, depth + 1)?;
@@ -907,7 +901,7 @@ fn plan_transfers(
 
 pub(crate) fn validate_execution_subset(graph: &Graph) -> Result<()> {
     validate_top_level_tensor_graph(graph)?;
-    for (value_id, value) in graph.values.iter() {
+    for (value_id, value) in graph.values().iter() {
         if value
             .tensor_shape()
             .and_then(|shape| as_static_shape(shape))
@@ -929,24 +923,24 @@ pub(crate) fn validate_execution_subset(graph: &Graph) -> Result<()> {
 }
 
 pub(crate) fn validate_top_level_tensor_graph(graph: &Graph) -> Result<()> {
-    if !graph.subgraphs.is_empty() {
+    if !graph.subgraphs().is_empty() {
         return Err(SessionError::HeterogeneousExecutionUnsupported {
             placement_summary: format!(
                 "the graph contains {} control-flow subgraph body/bodies; the first execution \
                  slice supports only tensor-only acyclic graphs without If/Loop/Scan. Keep \
                  the graph on a single provider until child heterogeneous executors are implemented",
-                graph.subgraphs.len()
+                graph.subgraphs().len()
             ),
         });
     }
-    for (node_id, node) in graph.nodes.iter() {
-        let domain = if node.domain.is_empty() {
+    for (node_id, node) in graph.nodes().iter() {
+        let domain = if node.domain().is_empty() {
             "ai.onnx"
         } else {
-            node.domain.as_str()
+            node.domain()
         };
         let opset = graph.effective_opset(node).unwrap_or(u64::MAX);
-        if crate::executor::is_control_flow_op(&node.op_type, &node.domain) {
+        if crate::executor::is_control_flow_op(&node.op_type, node.domain()) {
             return Err(SessionError::HeterogeneousExecutionUnsupported {
                 placement_summary: format!(
                     "node {} ({domain}::{}@{opset}) is control flow; the first execution slice \
@@ -955,7 +949,7 @@ pub(crate) fn validate_top_level_tensor_graph(graph: &Graph) -> Result<()> {
                 ),
             });
         }
-        if crate::executor::is_container_op(&node.op_type, &node.domain) {
+        if crate::executor::is_container_op(&node.op_type, node.domain()) {
             return Err(SessionError::HeterogeneousExecutionUnsupported {
                 placement_summary: format!(
                     "node {} ({domain}::{}@{opset}) uses a structural container operator; the first \
@@ -964,7 +958,7 @@ pub(crate) fn validate_top_level_tensor_graph(graph: &Graph) -> Result<()> {
                 ),
             });
         }
-        if onnx_runtime_loader::is_ep_context_op(&node.op_type, &node.domain) {
+        if onnx_runtime_loader::is_ep_context_op(&node.op_type, node.domain()) {
             return Err(SessionError::HeterogeneousExecutionUnsupported {
                 placement_summary: format!(
                     "node {} ({domain}::{}@{opset}) is a compiled EPContext; the first execution \
@@ -996,12 +990,12 @@ pub(crate) fn contains_model_function_calls(graph: &Graph) -> bool {
         } else {
             graph
         };
-        graph.nodes.values().any(|node| {
+        graph.nodes().values().any(|node| {
             catalog
                 .model_functions
                 .contains_key(&model_function_key(node))
         }) || graph
-            .subgraphs
+            .subgraphs()
             .values()
             .any(|subgraph| contains(subgraph, catalog))
     }
@@ -1177,7 +1171,7 @@ pub(crate) fn classify_ordered_mixed_placement(
     validate_execution_subset(graph)?;
     for slot in providers {
         let claims = onnx_runtime_ep_api::GraphKernelClaims::query(slot.provider.as_ref(), graph)?;
-        if graph.nodes.iter().any(|(id, _)| claims.contains(id)) {
+        if graph.nodes().iter().any(|(id, _)| claims.contains(id)) {
             return Err(SessionError::HeterogeneousExecutionUnsupported {
                 placement_summary: format!(
                     "provider '{}' uses graph-backed claims that cannot be carried into extracted partitions",
@@ -1241,10 +1235,10 @@ pub fn placement_summary(
     for (&node, &ep) in &plan.node_placement {
         if Some(ep) != primary {
             let node = graph.node(node);
-            let domain = if node.domain.is_empty() {
+            let domain = if node.domain().is_empty() {
                 "ai.onnx"
             } else {
-                node.domain.as_str()
+                node.domain()
             };
             fallback_ops.insert(format!("{domain}::{}", node.op_type));
         }
@@ -1313,7 +1307,7 @@ struct SubgraphExtraction {
 
 fn extract_subgraph(parent: &Graph, partition: &Partition) -> SubgraphExtraction {
     let mut sub = Graph::new();
-    sub.opset_imports = parent.opset_imports.clone();
+    sub.set_opset_imports(parent.opset_imports().clone());
 
     let mut remap: HashMap<ValueId, ValueId> = HashMap::new();
     let get_or_create =
@@ -1344,19 +1338,19 @@ fn extract_subgraph(parent: &Graph, partition: &Partition) -> SubgraphExtraction
     for &node_id in &partition.nodes {
         let node = parent.node(node_id);
         let inputs = node
-            .inputs
+            .inputs()
             .iter()
             .map(|slot| slot.map(|v| get_or_create(&mut sub, &mut remap, v)))
             .collect::<Vec<_>>();
         let outputs = node
-            .outputs
+            .outputs()
             .iter()
             .map(|slot| slot.map(|v| get_or_create(&mut sub, &mut remap, v)))
             .collect::<Vec<_>>();
         let mut new_node =
             Node::new_with_output_slots(NodeId(0), node.op_type.clone(), inputs, outputs);
         new_node.name = node.name.clone();
-        new_node.domain = node.domain.clone();
+        new_node.set_domain(node.domain());
         new_node.overload = node.overload.clone();
         new_node.version = node.version;
         new_node.attributes = node.attributes.clone();
@@ -1517,12 +1511,12 @@ impl HeterogeneousExecutor {
                 ))
             })?;
             let shapes = node
-                .inputs
+                .inputs()
                 .iter()
                 .map(|input| {
                     input
                         .map(|value| {
-                            as_static_shape(&graph.value(value).shape()).ok_or_else(|| {
+                            as_static_shape(graph.value(value).shape()).ok_or_else(|| {
                                 SessionError::HeterogeneousExecutionUnsupported {
                                     placement_summary: format!(
                                         "node {} ({}) has a symbolic input after static-shape \
@@ -1545,10 +1539,10 @@ impl HeterogeneousExecutor {
                          lifecycle before it is built. Keep this route-residency-required graph on \
                          one provider until heterogeneous lifecycle binding is implemented",
                         node_id.0,
-                        if node.domain.is_empty() {
+                        if node.domain().is_empty() {
                             "ai.onnx"
                         } else {
-                            &node.domain
+                            node.domain()
                         },
                         node.op_type,
                     ),
@@ -1564,10 +1558,10 @@ impl HeterogeneousExecutor {
                 )
             })?;
             if kernel.has_kernel_sized_outputs() {
-                let domain = if node.domain.is_empty() {
+                let domain = if node.domain().is_empty() {
                     "ai.onnx"
                 } else {
-                    node.domain.as_str()
+                    node.domain()
                 };
                 return Err(SessionError::HeterogeneousExecutionUnsupported {
                     placement_summary: format!(
@@ -1585,15 +1579,15 @@ impl HeterogeneousExecutor {
                 });
             }
             let input_dtypes = node
-                .inputs
+                .inputs()
                 .iter()
                 .map(|input| input.map_or(DataType::Undefined, |value| graph.value(value).dtype()))
                 .collect::<Vec<_>>();
             if kernel.may_produce_views(&input_dtypes) {
-                let domain = if node.domain.is_empty() {
+                let domain = if node.domain().is_empty() {
                     "ai.onnx"
                 } else {
-                    node.domain.as_str()
+                    node.domain()
                 };
                 return Err(SessionError::HeterogeneousExecutionUnsupported {
                     placement_summary: format!(

@@ -23,7 +23,7 @@ fn bytes(t: usize, dt: DataType, strided: bool) -> u64 {
 }
 fn model(int32: bool, echo: bool, dt: DataType) -> Vec<u8> {
     let mut g = Graph::new();
-    g.opset_imports.insert(String::new(), 29);
+    g.set_opset_import(String::new(), 29);
     let t = Dim::Symbolic(g.create_symbol(Some("tokens".into())));
     let x = g.create_named_value("x", dt, vec![t, Dim::Static(64)]);
     let w = g.create_named_value("weights", dt, static_shape([3, 64, 2]));

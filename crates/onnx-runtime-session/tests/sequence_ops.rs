@@ -68,7 +68,7 @@ fn op(
     out_dims: &[usize],
     attrs: &[(&str, Attribute)],
 ) -> ValueId {
-    g.opset_imports.entry(String::new()).or_insert(17);
+    g.ensure_opset_import(String::new(), 17);
     let out = g.create_value(out_dtype, static_shape(out_dims.iter().copied()));
     let mut node = Node::new(
         NodeId(0),
@@ -379,7 +379,7 @@ fn split_then_concat_roundtrips() {
 #[test]
 fn split_bfloat16_runs_at_opset_24_with_exact_bits() {
     let mut g = Graph::new();
-    g.opset_imports.insert(String::new(), 24);
+    g.set_opset_import(String::new(), 24);
     let bits = [0x3f80, 0x4000, 0x4040, 0x4080];
     let data = bf16_init(&mut g, "data", &[2, 2], &bits);
     let seq = op(
@@ -414,7 +414,7 @@ fn split_bfloat16_runs_at_opset_24_with_exact_bits() {
 #[test]
 fn split_bfloat16_is_rejected_before_opset_24() {
     let mut g = Graph::new();
-    g.opset_imports.insert(String::new(), 23);
+    g.set_opset_import(String::new(), 23);
     let data = bf16_init(&mut g, "data", &[2], &[0x3f80, 0x4000]);
     let seq = op(
         &mut g,
@@ -440,7 +440,7 @@ fn split_bfloat16_is_rejected_before_opset_24() {
 #[test]
 fn split_is_rejected_before_its_opset_11_introduction() {
     let mut g = Graph::new();
-    g.opset_imports.insert(String::new(), 10);
+    g.set_opset_import(String::new(), 10);
     let data = f32_init(&mut g, "data", &[2], &[1.0, 2.0]);
     let seq = op(
         &mut g,
@@ -464,7 +464,7 @@ fn split_is_rejected_before_its_opset_11_introduction() {
 #[test]
 fn split_rejects_known_newer_dtype_even_when_type_metadata_is_unknown() {
     let mut g = Graph::new();
-    g.opset_imports.insert(String::new(), 24);
+    g.set_opset_import(String::new(), 24);
     let data = g.create_named_value("data", DataType::Float8E4M3FN, static_shape([2]));
     g.mark_value_type_unknown(data);
     g.add_input(data);
@@ -491,7 +491,7 @@ fn split_rejects_known_newer_dtype_even_when_type_metadata_is_unknown() {
 #[test]
 fn split_rejects_bfloat16_from_unannotated_identity_direct_graph() {
     let mut g = Graph::new();
-    g.opset_imports.insert(String::new(), 23);
+    g.set_opset_import(String::new(), 23);
     let data = bf16_init(&mut g, "data", &[2], &[0x3f80, 0x4000]);
     let inferred = g.create_value(DataType::Undefined, static_shape([2]));
     g.insert_node(Node::new(
@@ -967,7 +967,7 @@ fn sequence_at_writes_bound_output_bytes() {
         &[2],
         &[],
     );
-    g.value_mut(output).name = Some("output".to_string());
+    g.value_mut(output).set_name(Some("output".to_string()));
     g.add_output(output);
     let mut s = InferenceSession::from_graph(g).expect("build");
     let mut binding = s
@@ -995,7 +995,7 @@ fn sequence_length_writes_bound_output_bytes() {
         &[],
     );
     let output = op(&mut g, "SequenceLength", &[seq], DataType::Int64, &[], &[]);
-    g.value_mut(output).name = Some("output".to_string());
+    g.value_mut(output).set_name(Some("output".to_string()));
     g.add_output(output);
     let mut s = InferenceSession::from_graph(g).expect("build");
     assert_eq!(
@@ -1035,7 +1035,7 @@ fn concat_from_sequence_writes_bound_output_bytes() {
         &[4],
         &[("axis", Attribute::Int(0))],
     );
-    g.value_mut(output).name = Some("output".to_string());
+    g.value_mut(output).set_name(Some("output".to_string()));
     g.add_output(output);
     let mut s = InferenceSession::from_graph(g).expect("build");
     let mut binding = s

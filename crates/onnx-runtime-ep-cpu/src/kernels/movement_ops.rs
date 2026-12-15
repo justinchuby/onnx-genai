@@ -533,7 +533,7 @@ mod tests {
     /// Build a Trilu-14 graph with an initializer-backed optional `k` input.
     fn trilu_model(upper: bool, k: Option<i64>) -> (Graph, NodeId) {
         let mut graph = Graph::new();
-        graph.opset_imports.insert(String::new(), 14);
+        graph.set_opset_import(String::new(), 14);
         let input = graph.create_named_value("input", DataType::Float32, static_shape([2, 3]));
         graph.add_input(input);
         let mut inputs = vec![Some(input)];

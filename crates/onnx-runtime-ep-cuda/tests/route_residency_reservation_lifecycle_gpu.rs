@@ -138,7 +138,7 @@ fn provider_delivery_for_fixture(
     node: &onnx_runtime_ir::Node,
 ) -> onnx_runtime_ep_api::NodeWeightDelivery {
     onnx_runtime_ep_api::NodeWeightDelivery::Atomic(onnx_runtime_ep_api::AtomicWeightBank::new(
-        (2..node.inputs.len()).collect(),
+        (2..node.inputs().len()).collect(),
         onnx_runtime_ep_api::LazyWeightDelivery::PageBeforeExecution {
             boundary: LazyWeightBoundary::QMoe,
             prefetch: false,
@@ -148,7 +148,7 @@ fn provider_delivery_for_fixture(
 
 fn qmoe_graph_and_bank(mapping_id: usize) -> (Graph, NodeId, FinalizedExpertBank) {
     let mut graph = Graph::new();
-    graph.opset_imports.insert("com.microsoft".into(), 1);
+    graph.set_opset_import("com.microsoft", 1);
     let input = graph.create_named_value("hidden", DataType::Float32, static_shape([1, 4]));
     let router = graph.create_named_value(
         "router_probs",
@@ -177,7 +177,7 @@ fn qmoe_graph_and_bank(mapping_id: usize) -> (Graph, NodeId, FinalizedExpertBank
         ],
         vec![output],
     );
-    node.domain = "com.microsoft".into();
+    node.set_domain("com.microsoft");
     for (name, value) in [
         ("expert_weight_bits", Attribute::Int(4)),
         ("block_size", Attribute::Int(16)),
@@ -913,9 +913,9 @@ fn bqmoe_without_real_telemetry_and_catalog_contract_typed_declines() {
         return;
     };
     let (mut graph, node, bank) = qmoe_graph_and_bank(41);
-    let bqmoe = graph.nodes.get_mut(node).expect("QMoE node");
-    bqmoe.domain = "pkg.nxrt._private".into();
-    bqmoe.op_type = "BlockQuantizedMoE".into();
+    let mut bqmoe = graph.try_node_mut(node).expect("QMoE node");
+    bqmoe.set_domain("pkg.nxrt._private");
+    bqmoe.set_op_type("BlockQuantizedMoE");
     let artifact = artifact_scope(&provider);
 
     assert_eq!(

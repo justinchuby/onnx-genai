@@ -73,11 +73,11 @@ impl Names {
         fn collect(graph: &Graph, names: &mut HashSet<String>) {
             names.extend(
                 graph
-                    .values
+                    .values()
                     .iter()
                     .filter_map(|(_, value)| value.name.clone()),
             );
-            for body in graph.subgraphs.values() {
+            for body in graph.subgraphs().values() {
                 collect(body, names);
             }
         }
@@ -224,7 +224,7 @@ impl<'a> Body<'a> {
     fn new(parent: &'a mut Graph, names: &'a mut Names) -> Self {
         let mut graph = Graph::new();
         graph.ir_version = parent.ir_version;
-        graph.opset_imports = parent.opset_imports.clone();
+        graph.set_opset_imports(parent.opset_imports().clone());
         Self {
             graph,
             parent,
@@ -259,7 +259,7 @@ impl<'a> Body<'a> {
             Some(name) => name,
             None => {
                 let name = self.names.fresh("capture");
-                self.parent.value_mut(parent_value).name = Some(name.clone());
+                self.parent.value_mut(parent_value).set_name(Some(name.clone()));
                 name
             }
         };
@@ -381,8 +381,7 @@ fn lower_use(
     let result = inactive.unary("Identity", base_capture, parameter.output_dtype);
     let inactive = inactive.publish(result);
     graph
-        .subgraphs
-        .insert((conditional, "else_branch".into()), inactive);
+        .set_subgraph(conditional, "else_branch", inactive);
 
     let mut body = Body::new(graph, names);
     let base = body.capture(base);
@@ -446,7 +445,6 @@ fn lower_use(
     body.graph.insert_node(choose);
     let body = body.publish(result);
     graph
-        .subgraphs
-        .insert((conditional, "then_branch".into()), body);
+        .set_subgraph(conditional, "then_branch", body);
     base_output_name
 }

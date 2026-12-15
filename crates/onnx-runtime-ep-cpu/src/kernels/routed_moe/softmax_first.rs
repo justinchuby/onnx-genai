@@ -17,7 +17,7 @@ impl KernelFactory for Factory {
             return onnx_runtime_ep_api::NodeWeightDelivery::Resident;
         }
         onnx_runtime_ep_api::NodeWeightDelivery::Atomic(onnx_runtime_ep_api::AtomicWeightBank::new(
-            (2..node.inputs.len().min(8)).collect(),
+            (2..node.inputs().len().min(8)).collect(),
             onnx_runtime_ep_api::LazyWeightDelivery::Resident,
         ))
     }

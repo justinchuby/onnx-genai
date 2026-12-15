@@ -1020,7 +1020,7 @@ impl RebindFixture {
         )
         .unwrap();
         let mut graph = Box::new(Graph::new());
-        graph.opset_imports.insert(String::new(), 29);
+        graph.set_opset_import(String::new(), 29);
         let n = graph.intern_symbol("N");
         let x = graph.create_named_value(
             "x",
@@ -1073,7 +1073,7 @@ impl RebindFixture {
                 scope: self.scope,
                 graph: &self.graph,
                 node,
-                inputs: &node.inputs,
+                inputs: node.inputs(),
             });
         let (cached, key) = self.cache.get_or_create(
             self.node,

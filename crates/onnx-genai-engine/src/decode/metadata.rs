@@ -103,7 +103,7 @@ pub(crate) fn graph_accepts_padded_past(graph: &onnx_runtime_ir::Graph) -> bool 
         // The standard opset `Attention` (domain "" / "ai.onnx") is the case that
         // cross-checks. The `com.microsoft` attention ops take an explicit valid
         // length and are fine with a padded past.
-        if node.op_type == "Attention" && matches!(node.domain.as_str(), "" | "ai.onnx") {
+        if node.op_type == "Attention" && matches!(node.domain(), "" | "ai.onnx") {
             return true;
         }
         node.attributes.values().any(|attr| match attr {
@@ -114,7 +114,7 @@ pub(crate) fn graph_accepts_padded_past(graph: &onnx_runtime_ir::Graph) -> bool 
             _ => false,
         })
     }
-    !graph.nodes.values().any(node_rejects_padded_past)
+    !graph.nodes().values().any(node_rejects_padded_past)
 }
 
 /// What the runtime is able to offer for a single aliased ("shared") KV buffer.
@@ -162,7 +162,7 @@ pub(crate) fn graph_uses_explicit_kv_length_attention(graph: &onnx_runtime_ir::G
             _ => false,
         })
     }
-    graph.nodes.values().any(node_takes_explicit_kv_length)
+    graph.nodes().values().any(node_takes_explicit_kv_length)
 }
 
 pub(crate) fn detect_model_decode_path(
@@ -415,17 +415,15 @@ mod aliasing_tests {
         // `Attention`, which cross-checks `total_sequence_length` against the mask
         // and would otherwise fail at the first decode step.
         use super::graph_accepts_padded_past;
-        use onnx_runtime_ir::{Attribute, Graph, Node};
+        use onnx_runtime_ir::{Attribute, Graph, Node, NodeId};
 
         let standard_attention = {
             let mut graph = Graph::default();
-            graph.nodes.insert_with(|id| {
-                let mut node = Node::new(id, "Attention", vec![], vec![]);
-                node.domain = String::new();
-                node.attributes
-                    .insert("is_causal".to_string(), Attribute::Int(1));
-                node
-            });
+            let mut node = Node::new(NodeId(0), "Attention", vec![], vec![]);
+            node.set_domain("");
+            node.attributes
+                .insert("is_causal".to_string(), Attribute::Int(1));
+            graph.insert_node(node);
             graph
         };
         assert!(

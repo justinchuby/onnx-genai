@@ -190,7 +190,7 @@ impl ExecutionProvider for ContextCountingCpu {
                 }
                 Box::new(HostAdmissionProbeKernel {
                     state: state.clone(),
-                    cold_site: n.id == NodeId(0),
+                    cold_site: n.id() == NodeId(0),
                 })
             } else {
                 self.cpu.get_kernel(n, s, v)?
@@ -263,8 +263,8 @@ fn qmoe_context_graph() -> Graph {
     const I: usize = 32;
     const E: usize = 4;
     let mut graph = Graph::new();
-    graph.opset_imports.insert(String::new(), 24);
-    graph.opset_imports.insert("com.microsoft".into(), 1);
+    graph.set_opset_import(String::new(), 24);
+    graph.set_opset_import("com.microsoft", 1);
     let x = graph.create_named_value("x", DataType::Float32, static_shape([R, H]));
     let router = graph.create_named_value("router", DataType::Float32, static_shape([R, E]));
     let y = graph.create_named_value("y", DataType::Float32, static_shape([R, H]));
@@ -315,7 +315,7 @@ fn qmoe_context_graph() -> Graph {
         ],
         vec![y],
     );
-    node.domain = "com.microsoft".into();
+    node.set_domain("com.microsoft");
     for (name, attr) in [
         ("expert_weight_bits", Attribute::Int(4)),
         ("block_size", Attribute::Int(16)),
@@ -351,7 +351,7 @@ fn same_shapes_reprepare_workspace_when_selected_pool_changes() {
 fn block_context_graph(experts: bool) -> Graph {
     use onnx_runtime_ir::TensorData;
     let mut graph = Graph::new();
-    graph.opset_imports.insert("pkg.nxrt._private".into(), 1);
+    graph.set_opset_import("pkg.nxrt._private", 1);
     let x = graph.create_named_value("x", DataType::Float32, static_shape([3, 32]));
     let router = graph.create_named_value("router", DataType::Float32, static_shape([3, 4]));
     let y = graph.create_named_value(
@@ -393,7 +393,7 @@ fn block_context_graph(experts: bool) -> Graph {
             vec![y],
         )
     };
-    node.domain = "pkg.nxrt._private".into();
+    node.set_domain("pkg.nxrt._private");
     node.attributes
         .insert("block_layout_version".into(), Attribute::Int(1));
     if experts {
@@ -556,8 +556,7 @@ fn cpu_three_node_runs_share_one_checkout_and_warm_calls_keep_the_original_grant
     assert!(ep.cpu.workspace_pressure_registry().unwrap().is_none());
     let mut graph = Graph::new();
     graph
-        .opset_imports
-        .insert(onnx_runtime_ir::RUNTIME_DOMAIN.into(), 1);
+        .set_opset_import(onnx_runtime_ir::RUNTIME_DOMAIN, 1);
     let x = graph.create_named_value("x", DataType::Float32, static_shape([3, 32]));
     graph.add_input(x);
     let w = graph.create_named_value("w", DataType::Uint8, static_shape([32, 1, 34]));
@@ -583,7 +582,7 @@ fn cpu_three_node_runs_share_one_checkout_and_warm_calls_keep_the_original_grant
             vec![Some(previous), Some(w)],
             vec![y],
         );
-        node.domain = onnx_runtime_ir::RUNTIME_DOMAIN.into();
+        node.set_domain(onnx_runtime_ir::RUNTIME_DOMAIN);
         for (name, value) in [
             ("K", Attribute::Int(32)),
             ("N", Attribute::Int(32)),
@@ -682,7 +681,7 @@ fn native_no_workspace_nodes_keep_original_unmemoized_dispatch() {
         workspace_calls: calls.clone(),
     });
     let mut graph = Graph::new();
-    graph.opset_imports.insert(String::new(), 17);
+    graph.set_opset_import(String::new(), 17);
     let x = graph.create_named_value("x", DataType::Float32, static_shape([2]));
     let y = graph.create_named_value("y", DataType::Float32, static_shape([2]));
     graph.add_input(x);
@@ -768,7 +767,7 @@ fn native_deferred_memo_keeps_one_kernel_while_actual_packed_strides_change() {
                 workspace_calls: calls.clone(),
             });
             let mut graph = block_context_graph(true);
-            let w1 = graph.node(NodeId(0)).inputs[2].unwrap();
+            let w1 = graph.node(NodeId(0)).inputs()[2].unwrap();
             // Use runtime weight storage and expose the same logical output so
             // fixed-stride device bindings can lend the source.
             graph.remove_initializer(w1);
@@ -1232,7 +1231,7 @@ fn session_host_admission_preserves_later_workspace_and_warm_weights_avoid_quota
         ep.deallocate_workspace(history).unwrap();
         assert_eq!(manager.process_used(Tier::Host), 128);
         let mut graph = Graph::new();
-        graph.opset_imports.insert(String::new(), 17);
+        graph.set_opset_import(String::new(), 17);
         let input = graph.create_named_value("input", DataType::Float32, static_shape([4]));
         graph.add_input(input);
         let mut value = input;
@@ -1408,7 +1407,7 @@ fn session_optional_upgrade_runs_after_weights_and_preserves_scope_minimum() {
             workspace_calls: Default::default(),
         });
         let mut graph = Graph::new();
-        graph.opset_imports.insert(String::new(), 17);
+        graph.set_opset_import(String::new(), 17);
         let input = graph.create_named_value("input", DataType::Float32, static_shape([4]));
         graph.add_input(input);
         let middle = graph.create_named_value("middle", DataType::Float32, static_shape([4]));
@@ -1633,7 +1632,7 @@ fn inherited_parent_floor_is_restored_before_a_nested_host_weight_ticket() {
         workspace_calls: Default::default(),
     });
     let mut body = Graph::new();
-    body.opset_imports.insert(String::new(), 17);
+    body.set_opset_import(String::new(), 17);
     let capture = body.create_named_value("input", DataType::Float32, static_shape([4]));
     let output = body.create_named_value("body_output", DataType::Float32, static_shape([4]));
     body.insert_node(Node::new(
@@ -1644,7 +1643,7 @@ fn inherited_parent_floor_is_restored_before_a_nested_host_weight_ticket() {
     ));
     body.add_output(output);
     let mut graph = Graph::new();
-    graph.opset_imports.insert(String::new(), 17);
+    graph.set_opset_import(String::new(), 17);
     let input = graph.create_named_value("input", DataType::Float32, static_shape([4]));
     graph.add_input(input);
     let condition = graph.create_named_value("condition", DataType::Bool, static_shape([]));
@@ -1658,11 +1657,9 @@ fn inherited_parent_floor_is_restored_before_a_nested_host_weight_ticket() {
         vec![middle],
     ));
     graph
-        .subgraphs
-        .insert((NodeId(0), "then_branch".into()), body.clone());
+        .set_subgraph(NodeId(0), "then_branch", body.clone());
     graph
-        .subgraphs
-        .insert((NodeId(0), "else_branch".into()), body);
+        .set_subgraph(NodeId(0), "else_branch", body);
     graph.insert_node(Node::new(
         NodeId(1),
         "Identity",
@@ -1734,7 +1731,7 @@ fn automatic_run_metadata_tracks_dynamic_block_shapes_without_explicit_prepare()
         let rows = graph.create_symbol(None);
         for name in ["x", "router", "y"] {
             let value = graph
-                .values
+                .values()
                 .iter()
                 .find(|(_, value)| value.name.as_deref() == Some(name))
                 .map(|(id, _)| id)
@@ -1743,7 +1740,7 @@ fn automatic_run_metadata_tracks_dynamic_block_shapes_without_explicit_prepare()
         }
         if overridable_weight {
             let weight = graph
-                .values
+                .values()
                 .iter()
                 .find(|(_, value)| value.name.as_deref() == Some("w1"))
                 .map(|(id, _)| id)
@@ -1866,7 +1863,7 @@ fn actual_if_child_metadata_protects_later_minimum_without_retiring_unknown_pare
         ));
         body.add_output(result);
         let mut graph = Graph::new();
-        graph.opset_imports.insert(String::new(), 17);
+        graph.set_opset_import(String::new(), 17);
         let input = graph.create_named_value("input", DataType::Float32, static_shape([4]));
         let condition = graph.create_named_value("condition", DataType::Bool, static_shape([]));
         let output = graph.create_named_value("output", DataType::Float32, static_shape([4]));
@@ -1880,11 +1877,9 @@ fn actual_if_child_metadata_protects_later_minimum_without_retiring_unknown_pare
             vec![output],
         ));
         graph
-            .subgraphs
-            .insert((NodeId(0), "then_branch".into()), body.clone());
+            .set_subgraph(NodeId(0), "then_branch", body.clone());
         graph
-            .subgraphs
-            .insert((NodeId(0), "else_branch".into()), body);
+            .set_subgraph(NodeId(0), "else_branch", body);
         let mut executor = Executor::build(
             graph,
             Arc::new(WeightStore::new()),
@@ -2009,7 +2004,7 @@ fn moe_control_flow_workspace_graph(op: &str, kind: ControlFlowMoEKind) -> Graph
         ControlFlowMoEKind::Block => block_context_graph(true),
     };
     let [x, router, y] = ["x", "router", "y"].map(|name| {
-        body.values
+        body.values()
             .iter()
             .find(|(_, value)| value.name.as_deref() == Some(name))
             .unwrap()
@@ -2026,8 +2021,8 @@ fn moe_control_flow_workspace_graph(op: &str, kind: ControlFlowMoEKind) -> Graph
         body.set_outputs(vec![condition, y, router]);
     }
     let mut graph = Graph::new();
-    graph.opset_imports = body.opset_imports.clone();
-    graph.opset_imports.insert(String::new(), 24);
+    graph.set_opset_imports(body.opset_imports().clone());
+    graph.set_opset_import(String::new(), 24);
     let rows = graph.create_symbol(None);
     let shape = |width| {
         if op == "Loop" {
@@ -2071,7 +2066,7 @@ fn moe_control_flow_workspace_graph(op: &str, kind: ControlFlowMoEKind) -> Graph
             .insert("scan_output_axes".into(), Attribute::Ints(vec![0]));
     }
     graph.insert_node(node);
-    graph.subgraphs.insert((NodeId(0), "body".into()), body);
+    graph.set_subgraph(NodeId(0), "body", body);
     graph
 }
 
@@ -2375,7 +2370,7 @@ fn run_metadata_exact_policy_does_not_compile_reservation_bounds() {
             workspace_calls: Default::default(),
         });
         let mut graph = Graph::new();
-        graph.opset_imports.insert(String::new(), 17);
+        graph.set_opset_import(String::new(), 17);
         let dynamic = graph.create_symbol(Some("actual_selected_count".into()));
         graph.symbol_constraints.get_mut(&dynamic).unwrap().max = Some(4096);
         let capacity = graph.create_symbol(Some("unrelated_capacity".into()));
@@ -2603,7 +2598,7 @@ fn run_exact_metadata_does_not_construct_unselected_child_kernels() {
     }
     no.add_output(previous);
     let mut graph = Graph::new();
-    graph.opset_imports.insert(String::new(), 17);
+    graph.set_opset_import(String::new(), 17);
     let output_size = graph.create_symbol(None);
     let input = graph.create_named_value("input", DataType::Float32, static_shape([4]));
     let condition = graph.create_named_value("condition", DataType::Bool, static_shape([]));
@@ -2630,11 +2625,9 @@ fn run_exact_metadata_does_not_construct_unselected_child_kernels() {
         vec![auxiliary],
     ));
     graph
-        .subgraphs
-        .insert((NodeId(0), "then_branch".into()), yes);
+        .set_subgraph(NodeId(0), "then_branch", yes);
     graph
-        .subgraphs
-        .insert((NodeId(0), "else_branch".into()), no);
+        .set_subgraph(NodeId(0), "else_branch", no);
     let mut executor = Executor::build(
         graph,
         Arc::new(WeightStore::new()),
@@ -2738,7 +2731,7 @@ fn exact_collection_keeps_one_full_path_witness_for_deep_child_workspaces() {
     let mut child = nested_gemm_workspace_graph();
     child.set_inputs(vec![]); // `cond` becomes an outer capture in each If body.
     let mut graph = Graph::new();
-    graph.opset_imports.insert(String::new(), 17);
+    graph.set_opset_import(String::new(), 17);
     let cond = graph.create_named_value("cond", DataType::Bool, static_shape([]));
     let out = graph.create_named_value("out", DataType::Float32, static_shape([2, 2]));
     graph.add_input(cond);
@@ -2746,8 +2739,7 @@ fn exact_collection_keeps_one_full_path_witness_for_deep_child_workspaces() {
     let owner = graph.insert_node(Node::new(NodeId(0), "If", vec![Some(cond)], vec![out]));
     for attribute in ["then_branch", "else_branch"] {
         graph
-            .subgraphs
-            .insert((owner, attribute.into()), child.clone());
+            .set_subgraph(owner, attribute, child.clone());
     }
     let cpu = CpuExecutionProvider::initialized_with_resources(Default::default()).unwrap();
     let mut executor = Executor::build(

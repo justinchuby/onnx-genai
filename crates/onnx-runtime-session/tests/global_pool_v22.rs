@@ -51,7 +51,7 @@ fn bf16_bytes(values: &[f32]) -> Vec<u8> {
 
 fn model(case: &Case) -> Vec<u8> {
     let mut graph = Graph::new();
-    graph.opset_imports.insert(String::new(), 22);
+    graph.set_opset_import(String::new(), 22);
     let x = graph.create_named_value("X", DTYPE, static_shape(INPUT_SHAPE));
     let y = graph.create_named_value("Y", DTYPE, static_shape(OUTPUT_SHAPE));
     let mut node = Node::new(NodeId(0), case.op, vec![Some(x)], vec![y]);

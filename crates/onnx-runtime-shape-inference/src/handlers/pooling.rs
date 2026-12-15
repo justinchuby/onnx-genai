@@ -144,7 +144,7 @@ fn require_convolution_inputs(
     weight_index: usize,
 ) -> Result<(), ShapeInferError> {
     for (index, name) in [(0, "X"), (weight_index, "W")] {
-        if ctx.node.inputs.get(index).is_none_or(Option::is_none) {
+        if ctx.node.inputs().get(index).is_none_or(Option::is_none) {
             return Err(ShapeInferError::Invalid {
                 op: ctx.op().into(),
                 detail: format!(
@@ -751,7 +751,7 @@ fn deform_conv(ctx: &mut InferenceContext) -> Result<(), ShapeInferError> {
         shapes.map(|s| s.and_then(|s| s.iter().map(as_usize).collect::<Option<Vec<_>>>()));
     if ctx
         .node
-        .inputs
+        .inputs()
         .iter()
         .enumerate()
         .all(|(i, slot)| slot.is_none() || concrete[i].is_some())

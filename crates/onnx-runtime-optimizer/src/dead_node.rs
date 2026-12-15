@@ -53,7 +53,7 @@ impl OptimizationPass for DeadNodeElimination {
     fn run(&self, graph: &mut Graph, _ctx: &PassContext) -> Result<()> {
         let live = Self::live_nodes(graph);
         let dead: Vec<NodeId> = graph
-            .nodes
+            .nodes()
             .keys()
             .filter(|nid| !live.contains(nid))
             .collect();
@@ -71,7 +71,7 @@ mod tests {
     /// `a -> Neg -> e` branch whose result `e` feeds nothing.
     fn graph_with_dangling_branch() -> (Graph, NodeId, NodeId) {
         let mut g = Graph::new();
-        g.opset_imports.insert(String::new(), 17);
+        g.set_opset_import(String::new(), 17);
         let a = g.create_named_value("a", DataType::Float32, static_shape([4]));
         let c = g.create_named_value("c", DataType::Float32, static_shape([4]));
         g.add_input(a);
@@ -133,11 +133,10 @@ mod tests {
             ));
             enclosing.add_output(local_out);
             enclosing
-                .subgraphs
-                .insert((inner, "then_branch".into()), body);
+                .set_subgraph(inner, "then_branch", body);
             body = enclosing;
         }
-        graph.subgraphs.insert((owner, "then_branch".into()), body);
+        graph.set_subgraph(owner, "then_branch", body);
         graph.add_output(if owner_live { out } else { x });
         (graph, producer, owner)
     }
@@ -171,7 +170,7 @@ mod tests {
                 .unwrap();
             assert!(graph.try_node(producer).is_none());
             assert_eq!(graph.try_node(owner).is_some(), owner_live);
-            assert_eq!(graph.subgraphs.len(), usize::from(owner_live));
+            assert_eq!(graph.subgraphs().len(), usize::from(owner_live));
             assert!(graph.validate().is_ok());
         }
     }
@@ -213,7 +212,7 @@ mod tests {
     #[test]
     fn noop_on_all_live_graph() {
         let mut g = Graph::new();
-        g.opset_imports.insert(String::new(), 17);
+        g.set_opset_import(String::new(), 17);
         let a = g.create_named_value("a", DataType::Float32, static_shape([2]));
         g.add_input(a);
         let b = g.create_named_value("b", DataType::Float32, static_shape([2]));
@@ -231,7 +230,7 @@ mod tests {
     fn removes_transitively_dead_chain() {
         // a(in) -> Relu -> b -> Neg -> e ; and a -> Abs -> out. b/e are dead.
         let mut g = Graph::new();
-        g.opset_imports.insert(String::new(), 17);
+        g.set_opset_import(String::new(), 17);
         let a = g.create_named_value("a", DataType::Float32, static_shape([2]));
         g.add_input(a);
 

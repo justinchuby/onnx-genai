@@ -240,7 +240,7 @@ mod tests {
 
     fn empty_model() -> Model {
         let mut g = onnx_runtime_ir::Graph::new();
-        g.opset_imports.insert(String::new(), 21);
+        g.set_opset_import(String::new(), 21);
         Model::new(g)
     }
 

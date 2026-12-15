@@ -29,7 +29,7 @@ fn boolean(values: &[u8]) -> Result<Tensor> {
 fn scalar_condition(session: &InferenceSession, name: &str) {
     let (_, value) = session
         .graph()
-        .values
+        .values()
         .iter()
         .find(|(_, v)| v.name.as_deref() == Some(name))
         .unwrap();

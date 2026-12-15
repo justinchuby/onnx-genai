@@ -48,7 +48,7 @@ fn fixture(
     override_source: bool,
 ) -> Fixture {
     let mut graph = Graph::new();
-    graph.opset_imports.insert(String::new(), 29);
+    graph.set_opset_import(String::new(), 29);
     let k = 2 * format.block().0;
     let mut activation_shape = leading_shape.to_vec();
     activation_shape.push(k);
@@ -132,7 +132,7 @@ fn fixture(
 fn count(session: &InferenceSession, op: &str) -> usize {
     session
         .graph()
-        .nodes
+        .nodes()
         .values()
         .filter(|node| node.op_type == op)
         .count()
@@ -194,12 +194,12 @@ fn packed_bias_cpu_passes_keep_streamed_two_input_base_original_add_and_payload_
                 assert_eq!(count(&reference, "DequantizePacked"), 1);
                 let graph = session.graph();
                 let base = graph
-                    .nodes
+                    .nodes()
                     .values()
                     .find(|node| node.op_type == "BlockQuantizedMatMul")
                     .unwrap();
                 assert_eq!(
-                    base.inputs.len(),
+                    base.inputs().len(),
                     2,
                     "LoRA cold base proof retains exactly two inputs"
                 );
@@ -212,19 +212,19 @@ fn packed_bias_cpu_passes_keep_streamed_two_input_base_original_add_and_payload_
                     ActivationArithmetic::from_node(base).unwrap(),
                     ActivationArithmetic::Float32
                 );
-                let output = base.outputs[0].unwrap();
+                let output = base.outputs()[0].unwrap();
                 assert_eq!(graph.value(output).name.as_deref(), Some("base"));
                 let add = graph
-                    .nodes
+                    .nodes()
                     .values()
                     .find(|node| node.op_type == "Add")
                     .unwrap();
                 assert_eq!(
-                    add.inputs[usize::from(swap)],
+                    add.inputs()[usize::from(swap)],
                     Some(output),
                     "original Add order preserved"
                 );
-                let rewritten = graph.initializers().get(&base.inputs[1].unwrap()).unwrap();
+                let rewritten = graph.initializers().get(&base.inputs()[1].unwrap()).unwrap();
                 let (WeightRef::Inline(before), WeightRef::Inline(after)) = (&original, rewritten)
                 else {
                     panic!("actual original inline source");

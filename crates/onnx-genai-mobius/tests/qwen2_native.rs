@@ -270,16 +270,15 @@ fn assert_fixture(fixture: Fixture, dtype: DataType, wrong_control: bool) {
     let io = model.graph_info().unwrap();
     assert_eq!(io.inputs.len(), 2 + 2 * fixture.head_dims.len());
     let mut wrong_graph = model.graph.clone();
-    for node in wrong_graph
-        .nodes
-        .values_mut()
+    for mut node in wrong_graph
+        .nodes_mut()
         .filter(|node| node.op_type == "RotaryEmbedding")
     {
         assert!(matches!(
             node.attributes["interleaved"],
             onnx_runtime_ir::Attribute::Int(0)
         ));
-        node.attributes
+        node.attributes_mut()
             .insert("interleaved".into(), onnx_runtime_ir::Attribute::Int(1));
     }
     let mut session = InferenceSession::builder()

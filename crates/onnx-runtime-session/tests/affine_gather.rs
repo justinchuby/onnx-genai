@@ -3,7 +3,7 @@ use onnx_runtime_session::{InferenceSession, Tensor};
 
 fn graph(expose_decoded: bool) -> Graph {
     let mut g = Graph::new();
-    g.opset_imports.insert(String::new(), 29);
+    g.set_opset_import(String::new(), 29);
     let w = g.create_named_value("W", DataType::Int8, static_shape([3, 4]));
     let idx = g.create_named_value("indices", DataType::Int64, static_shape([2]));
     let s = g.create_named_value("scale", DataType::Float32, vec![]);
@@ -32,7 +32,7 @@ fn graph(expose_decoded: bool) -> Graph {
 fn verify(mut fused: InferenceSession, mut reference: InferenceSession) {
     let ops = |s: &InferenceSession, name: &str| {
         s.graph()
-            .nodes
+            .nodes()
             .values()
             .filter(|n| n.op_type == name)
             .count()

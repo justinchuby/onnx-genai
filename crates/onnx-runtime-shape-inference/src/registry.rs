@@ -148,11 +148,11 @@ impl InferenceRegistry {
             if node.is_default_domain() {
                 opset_imports.get("").copied().unwrap_or(1)
             } else {
-                opset_imports.get(&node.domain).copied().unwrap_or(1)
+                opset_imports.get(node.domain()).copied().unwrap_or(1)
             }
         };
-        let Some(rule) = self.get(&node.domain, &node.op_type, version) else {
-            return Ok(vec![NodeIo::default(); node.outputs.len()]);
+        let Some(rule) = self.get(node.domain(), &node.op_type, version) else {
+            return Ok(vec![NodeIo::default(); node.outputs().len()]);
         };
         let mut ctx = InferenceContext::new(node, inputs, opset_imports, policy, interner);
         rule(&mut ctx)?;

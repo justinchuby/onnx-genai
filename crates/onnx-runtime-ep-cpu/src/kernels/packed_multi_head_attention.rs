@@ -92,22 +92,22 @@ fn unsupported_reason(
     input_dtypes: &[DataType],
 ) -> Option<Cow<'static, str>> {
     let fail = |detail: String| Some(Cow::Owned(format!("{OP}: {detail}")));
-    if !(6..=7).contains(&node.inputs.len()) || node.outputs.len() != 1 {
+    if !(6..=7).contains(&node.inputs().len()) || node.outputs().len() != 1 {
         return fail(format!(
             "expected 6 or 7 inputs and 1 output, got {} inputs and {} outputs",
-            node.inputs.len(),
-            node.outputs.len()
+            node.inputs().len(),
+            node.outputs().len()
         ));
     }
-    if node.inputs.get(3).is_some_and(Option::is_some) {
+    if node.inputs().get(3).is_some_and(Option::is_some) {
         return fail("input 3 Q/K/V bias is unsupported".into());
     }
-    if node.inputs.get(6).is_some_and(Option::is_some) {
+    if node.inputs().get(6).is_some_and(Option::is_some) {
         return fail("input 6 attention_bias is unsupported".into());
     }
     if [0, 1, 2, 4, 5]
         .into_iter()
-        .any(|index| node.inputs.get(index).is_none_or(Option::is_none))
+        .any(|index| node.inputs().get(index).is_none_or(Option::is_none))
     {
         return fail("Q, K, V, token_offset, and cumulative_sequence_length are required".into());
     }
@@ -459,7 +459,7 @@ mod tests {
             ],
             vec![ValueId(6)],
         );
-        node.domain = DOMAIN.into();
+        node.set_domain(DOMAIN);
         node.attributes
             .insert("num_heads".into(), Attribute::Int(2));
         let shapes = vec![
@@ -482,11 +482,11 @@ mod tests {
         ];
         assert!(unsupported_reason(&node, &shapes, &dtypes).is_none());
 
-        node.inputs[6] = Some(ValueId(7));
+        node.set_input(6, Some(ValueId(7)));
         let reason = unsupported_reason(&node, &shapes, &dtypes).unwrap();
         assert!(reason.contains("attention_bias"));
-        node.inputs[6] = None;
-        node.inputs[3] = Some(ValueId(3));
+        node.set_input(6, None);
+        node.set_input(3, Some(ValueId(3)));
         let reason = unsupported_reason(&node, &shapes, &dtypes).unwrap();
         assert!(reason.contains("Q/K/V bias"));
     }

@@ -38,8 +38,8 @@ struct Model {
 fn model(bits: usize, asymmetric: bool, bias: bool, shared: bool) -> Model {
     let mut graph = Graph::new();
     graph.ir_version = Some(10);
-    graph.opset_imports.insert(String::new(), 17);
-    graph.opset_imports.insert("com.microsoft".into(), 1);
+    graph.set_opset_import(String::new(), 17);
+    graph.set_opset_import("com.microsoft", 1);
     let blocks = K.div_ceil(BLOCK);
     let blob = BLOCK * bits / 8;
     let levels = 1usize << bits;
@@ -147,7 +147,7 @@ fn model(bits: usize, asymmetric: bool, bias: bool, shared: bool) -> Model {
             ],
             vec![output],
         );
-        node.domain = "com.microsoft".into();
+        node.set_domain("com.microsoft");
         for (name, value) in [("K", K), ("N", N), ("block_size", BLOCK), ("bits", bits)] {
             node.attributes
                 .insert(name.into(), Attribute::Int(value as i64));
@@ -221,7 +221,7 @@ fn packed_base_low_rank_updates_match_scalar_coefficients_tail_bias_alias_sites_
                 let (graph, _) = lowered.into_parts();
                 assert_eq!(
                     graph
-                        .nodes
+                        .nodes()
                         .iter()
                         .filter(|(_, n)| n.op_type == "MatMulNBits")
                         .count(),
@@ -331,14 +331,14 @@ fn inconsistent_decode_contracts_and_dynamic_quantization_refuse_before_lowering
                 model
                     .graph
                     .node_mut(model.nodes[1])
-                    .attributes
+                    .attributes_mut()
                     .insert("K".into(), Attribute::Int(18));
             }
             "encoding" => {
                 model
                     .graph
                     .node_mut(model.nodes[1])
-                    .attributes
+                    .attributes_mut()
                     .insert("weight_prepacked".into(), Attribute::Int(1));
             }
             "encoding_default_presence" => {
@@ -347,18 +347,18 @@ fn inconsistent_decode_contracts_and_dynamic_quantization_refuse_before_lowering
                 model
                     .graph
                     .node_mut(model.nodes[1])
-                    .attributes
+                    .attributes_mut()
                     .insert("weight_prepacked".into(), Attribute::Int(0));
             }
             "rounding" => {
                 model
                     .graph
                     .node_mut(model.nodes[1])
-                    .attributes
+                    .attributes_mut()
                     .insert("_nxrt_round_affine_weights".into(), Attribute::Int(1));
             }
             "dynamic" => {
-                let scale = model.graph.node(model.nodes[0]).inputs[2].unwrap();
+                let scale = model.graph.node(model.nodes[0]).inputs()[2].unwrap();
                 model.graph.add_input(scale);
             }
             _ => unreachable!(),
@@ -416,12 +416,12 @@ fn packed_half_bases_use_f32_factors_and_preserve_original_projection_rounding()
             let mut model = model(bits, true, true, false);
             let values = model
                 .graph
-                .values
+                .values()
                 .iter()
                 .map(|(id, _)| id)
                 .collect::<Vec<_>>();
             for id in values {
-                let value = model.graph.value_mut(id);
+                let mut value = model.graph.value_mut(id);
                 if value.dtype() == DataType::Float32 {
                     value.set_tensor_facts(dtype, value.shape().to_vec());
                 }
@@ -509,7 +509,7 @@ fn packed_half_bases_use_f32_factors_and_preserve_original_projection_rounding()
 fn ordinary_double_matrix_keeps_double_factor_and_activation_precision() {
     let mut graph = Graph::new();
     graph.ir_version = Some(10);
-    graph.opset_imports.insert(String::new(), 17);
+    graph.set_opset_import(String::new(), 17);
     let a = graph.create_named_value("activation", DataType::Float64, static_shape([1, 2]));
     graph.add_input(a);
     let weight = constant(
@@ -586,7 +586,7 @@ fn fixed_group_indices_and_identity_decode_operands_preserve_one_coefficient_sou
             model.graph.replace_input(node, 4, Some(group));
         }
         for slot in [2, 3, 4] {
-            let original = model.graph.node(model.nodes[0]).inputs[slot].unwrap();
+            let original = model.graph.node(model.nodes[0]).inputs()[slot].unwrap();
             let value = model.graph.value(original);
             let alias = model.graph.create_named_value(
                 format!("decode.alias{slot}"),
@@ -606,13 +606,13 @@ fn fixed_group_indices_and_identity_decode_operands_preserve_one_coefficient_sou
             model
                 .graph
                 .node_mut(model.nodes[1])
-                .attributes
+                .attributes_mut()
                 .remove("bits");
         }
         model
             .graph
             .node_mut(model.nodes[1])
-            .attributes
+            .attributes_mut()
             .insert("accuracy_level".into(), Attribute::Int(1));
         for n in 0..N {
             for (k, &group) in groups.iter().enumerate() {

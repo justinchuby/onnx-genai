@@ -13,7 +13,7 @@ pub const DTYPES: &[DataType] = &[
 ];
 
 pub fn unsupported_reason(node: &Node, shapes: &[Shape], dtypes: &[DataType]) -> Option<String> {
-    if node.op_type != OP || !matches!(node.domain.as_str(), "" | "ai.onnx") {
+    if node.op_type != OP || !matches!(node.domain(), "" | "ai.onnx") {
         return None;
     }
     if let Some(dtype) = dtypes.first()

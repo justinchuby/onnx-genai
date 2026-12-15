@@ -1075,8 +1075,8 @@ fn fixture_schemas(graph: &onnx_runtime_ir::Graph) -> Box<[ConformanceOp]> {
     >::new();
     let mut scopes = vec![graph];
     while let Some(graph) = scopes.pop() {
-        scopes.extend(graph.subgraphs.values());
-        for node in graph.nodes.values() {
+        scopes.extend(graph.subgraphs().values());
+        for node in graph.nodes().values() {
             assert!(
                 node.is_default_domain(),
                 "fixture schema bridge only accepts standard-domain nodes"
@@ -1090,7 +1090,7 @@ fn fixture_schemas(graph: &onnx_runtime_ir::Graph) -> Box<[ConformanceOp]> {
                     })
                     .collect::<Vec<_>>()
             };
-            let (inputs, outputs) = (types(&node.inputs), types(&node.outputs));
+            let (inputs, outputs) = (types(&node.inputs()), types(&node.outputs()));
             if let Some((old_inputs, old_outputs)) = signatures.get_mut(&node.op_type) {
                 // Missing trailing operands do not create new dtype alternatives.
                 if inputs.len() > old_inputs.len() {
@@ -8122,12 +8122,12 @@ impl Drop for TemporaryRoutedModel {
 /// Materialize shared fixture literals as ordinary ONNX initializers.
 fn materialize_routed_fixture_literals(graph: &mut onnx_runtime_ir::Graph) {
     use onnx_runtime_ir::{Attribute, DataType, TensorData, WeightRef};
-    for id in graph.nodes.keys().collect::<Vec<_>>() {
+    for id in graph.nodes().keys().collect::<Vec<_>>() {
         let node = graph.node(id);
         if node.op_type != "Constant" {
             continue;
         }
-        let value = node.outputs[0].unwrap();
+        let value = node.outputs()[0].unwrap();
         let tensor = match node.attributes.values().next().unwrap() {
             Attribute::Ints(values) => TensorData::from_raw(
                 DataType::Int64,
@@ -8202,14 +8202,14 @@ fn whole_routed_moe_fuses_and_executes_in_real_ort_without_cpu_fallback() {
         graph.set_inputs(graph.inputs()[..2].to_vec());
         materialize_routed_fixture_literals(&mut graph);
         let output = graph.outputs()[0];
-        graph.value_mut(output).name = Some("Y".into());
+        graph.value_mut(output).set_name(Some("Y".into()));
         let original_nodes = graph.num_nodes();
         let mut oracle =
             InferenceSession::from_graph(unfused_reference(&graph, fixture.banks)).unwrap();
         assert!(
             !oracle
                 .graph()
-                .nodes
+                .nodes()
                 .values()
                 .any(|node| node.op_type == onnx_runtime_ir::routed_moe::OP)
         );
@@ -8329,7 +8329,7 @@ fn native_control_flow_runs_routed_moe_with_mutable_captured_banks_in_real_ort()
         let mut reference =
             InferenceSession::from_graph(unfused_reference(&body, fixture.banks)).unwrap();
         let mut graph = Graph::new();
-        graph.opset_imports = body.opset_imports.clone();
+        graph.set_opset_imports(body.opset_imports().clone());
         let condition = graph.create_named_value("condition", DataType::Bool, static_shape([]));
         graph.add_input(condition);
         let mut operands = Vec::new();
@@ -8361,10 +8361,9 @@ fn native_control_flow_runs_routed_moe_with_mutable_captured_banks_in_real_ort()
             vec![negated],
         ));
         negative.set_outputs(vec![negated]);
-        graph.subgraphs.insert((owner, "then_branch".into()), body);
+        graph.set_subgraph(owner, "then_branch", body);
         graph
-            .subgraphs
-            .insert((owner, "else_branch".into()), negative);
+            .set_subgraph(owner, "else_branch", negative);
         let file = TemporaryRoutedModel(
             std::env::temp_dir().join(format!("nxrt_{name}_{}.onnx", std::process::id())),
         );
@@ -12088,17 +12087,16 @@ fn native_control_flow_if_runs_in_real_cpu_plugin() {
                 &onnx_runtime_loader::OnnxLoadLimits::default(),
             )
             .unwrap();
-            for body in graph.subgraphs.values_mut() {
-                for value in body
-                    .values
+            for body in graph.subgraph_values_mut() {
+                for mut value in body
                     .values_mut()
                     .filter(|value| value.producer().is_some())
                 {
-                    value.name = None;
+                    value.set_name(None);
                 }
             }
-            for node in graph.nodes.values_mut() {
-                node.attributes.clear();
+            for mut node in graph.nodes_mut() {
+                node.attributes_mut().clear();
             }
             let bytes = onnx_runtime_loader::encode_model(&onnx_runtime_loader::Model::new(&graph))
                 .unwrap();

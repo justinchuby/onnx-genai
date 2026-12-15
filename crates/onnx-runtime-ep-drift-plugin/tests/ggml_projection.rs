@@ -19,7 +19,7 @@ fn graph(
 ) -> Graph {
     let [_, width, depth] = shape;
     let mut graph = Graph::new();
-    graph.opset_imports.insert(String::new(), 29);
+    graph.set_opset_import(String::new(), 29);
     let x = graph.create_named_value("x", DataType::Float32, static_shape([1, depth]));
     let ids = graph.create_named_value("ids", DataType::Int32, static_shape([1, selections]));
     let y = graph.create_named_value("y", DataType::Float32, static_shape([1, selections, width]));
@@ -60,15 +60,14 @@ fn add_projection(
     ];
     if direct {
         graph
-            .opset_imports
-            .insert(ai_ggml::DOMAIN.into(), ai_ggml::VERSION);
+            .set_opset_import(ai_ggml::DOMAIN, ai_ggml::VERSION);
         let mut node = Node::new(
             NodeId(0),
             ai_ggml::MUL_MAT_ID,
             vec![Some(x), Some(bank), Some(ids)],
             vec![y],
         );
-        node.domain = ai_ggml::DOMAIN.into();
+        node.set_domain(ai_ggml::DOMAIN);
         node.attributes.extend(packed_attributes);
         graph.insert_node(node);
     } else {
@@ -342,8 +341,7 @@ fn check_batched_mul_mat(
 ) -> anyhow::Result<()> {
     let mut graph = Graph::new();
     graph
-        .opset_imports
-        .insert(ai_ggml::DOMAIN.into(), ai_ggml::VERSION);
+        .set_opset_import(ai_ggml::DOMAIN, ai_ggml::VERSION);
     let x = graph.create_named_value("x", DataType::Float32, static_shape([2, 1, 2, 32]));
     let w = graph.create_named_value("w", DataType::Uint8, static_shape([68]));
     let y = graph.create_named_value("y", DataType::Float32, static_shape([2, 1, 2, 2]));
@@ -362,14 +360,14 @@ fn check_batched_mul_mat(
         ))),
     );
     let mut node = Node::new(NodeId(0), ai_ggml::MUL_MAT, vec![Some(x), Some(w)], vec![y]);
-    node.domain = ai_ggml::DOMAIN.into();
+    node.set_domain(ai_ggml::DOMAIN);
     node.attributes
         .insert("shape".into(), Attribute::Ints(vec![2, 32]));
     node.attributes
         .insert("format".into(), Attribute::String(b"gguf:q8_0".to_vec()));
     let wrong = graph.create_value(DataType::Float32, static_shape([2, 2, 1, 2]));
     let mut invalid = node.clone();
-    invalid.outputs[0] = Some(wrong);
+    invalid.set_output(0, Some(wrong));
     let error = ai_ggml::lower(&mut graph, &invalid).expect_err("reject swapped leading axes");
     assert!(error.contains("X/Y axis 1"), "{error}");
     graph.insert_node(node);
@@ -394,8 +392,7 @@ fn set_rows_graph(capacity: usize, width: usize, direct: bool) -> Graph {
     let mut graph = Graph::new();
     let domain = if direct { ai_ggml::DOMAIN } else { "" };
     graph
-        .opset_imports
-        .insert(domain.into(), if direct { 1 } else { 18 });
+        .set_opset_import(domain, if direct { 1 } else { 18 });
     let cache =
         graph.create_named_value("cache", DataType::Float32, static_shape([capacity, width]));
     let ids = graph.create_named_value("rows", DataType::Int64, static_shape([1, 1]));
@@ -419,7 +416,7 @@ fn set_rows_graph(capacity: usize, width: usize, direct: bool) -> Graph {
         vec![Some(cache), Some(ids), Some(row)],
         vec![present],
     );
-    node.domain = domain.into();
+    node.set_domain(domain);
     graph.insert_node(node);
     graph
 }
@@ -486,7 +483,7 @@ fn ggml_set_rows_metal() -> anyhow::Result<()> {
 fn ggml_stateful_attention_metal() -> anyhow::Result<()> {
     for direct in [false, true] {
         let mut graph = set_rows_graph(4, 2, direct);
-        graph.opset_imports.entry(String::new()).or_insert(24);
+        graph.ensure_opset_import(String::new(), 24);
         let domain = if direct { ai_ggml::DOMAIN } else { "" };
         let updated = graph.outputs()[0];
         let shape = graph.create_value(DataType::Int64, static_shape([4]));
@@ -525,7 +522,7 @@ fn ggml_stateful_attention_metal() -> anyhow::Result<()> {
             vec![Some(q), Some(kv), Some(kv), Some(mask)],
             vec![y],
         );
-        attention.domain = domain.into();
+        attention.set_domain(domain);
         attention.version = Some(if direct { 1 } else { 24 });
         attention
             .attributes
@@ -567,8 +564,7 @@ fn ggml_gated_delta_net_metal() -> anyhow::Result<()> {
         let mut graph = Graph::new();
         let domain = if direct { ai_ggml::DOMAIN } else { "" };
         graph
-            .opset_imports
-            .insert(domain.into(), if direct { 1 } else { 29 });
+            .set_opset_import(domain, if direct { 1 } else { 29 });
         let (inputs, outputs) = {
             let mut port = |name, shape: &[usize]| {
                 graph.create_named_value(
@@ -605,7 +601,7 @@ fn ggml_gated_delta_net_metal() -> anyhow::Result<()> {
             inputs.into_iter().map(Some).collect(),
             outputs.to_vec(),
         );
-        node.domain = domain.into();
+        node.set_domain(domain);
         node.attributes.insert("scale".into(), Attribute::Float(1.));
         if direct {
             node.attributes
@@ -691,8 +687,7 @@ fn check_quantized_formats(
         let (width, bytes) = format.block();
         let mut graph = Graph::new();
         graph
-            .opset_imports
-            .insert(ai_ggml::DOMAIN.into(), ai_ggml::VERSION);
+            .set_opset_import(ai_ggml::DOMAIN, ai_ggml::VERSION);
         let bank = graph.create_named_value("bank", DataType::Uint8, static_shape([2 * bytes]));
         let ids = graph.create_named_value("ids", DataType::Int64, static_shape([3]));
         let full = graph.create_named_value("full", DataType::Float32, static_shape([2, width]));
@@ -717,7 +712,7 @@ fn check_quantized_formats(
             ),
         ] {
             let mut node = Node::new(NodeId(0), op, inputs, vec![output]);
-            node.domain = ai_ggml::DOMAIN.into();
+            node.set_domain(ai_ggml::DOMAIN);
             node.attributes
                 .insert("shape".into(), Attribute::Ints(vec![2, width as i64]));
             node.attributes.insert(
@@ -807,8 +802,7 @@ fn ggml_explicit_fused_experts_metal() -> anyhow::Result<()> {
     );
     let mut graph = Graph::new();
     graph
-        .opset_imports
-        .insert(ai_ggml::DOMAIN.into(), ai_ggml::VERSION);
+        .set_opset_import(ai_ggml::DOMAIN, ai_ggml::VERSION);
     let x = graph.create_named_value("x", DataType::Float32, static_shape([1, 2048]));
     let ids = graph.create_named_value("ids", DataType::Int32, static_shape([1, 8]));
     let coefficients =
@@ -850,7 +844,7 @@ fn ggml_explicit_fused_experts_metal() -> anyhow::Result<()> {
             inputs.push(Some(coefficients));
         }
         let mut node = Node::new(NodeId(0), op, inputs, vec![output]);
-        node.domain = ai_ggml::DOMAIN.into();
+        node.set_domain(ai_ggml::DOMAIN);
         node.attributes
             .insert("shape".into(), Attribute::Ints(vec![256, 512, 2048]));
         for name in ["format", "up_format"] {
@@ -958,8 +952,7 @@ fn check_parallel_mul_mat(
     ] {
         let mut graph = Graph::new();
         graph
-            .opset_imports
-            .insert(ai_ggml::DOMAIN.into(), ai_ggml::VERSION);
+            .set_opset_import(ai_ggml::DOMAIN, ai_ggml::VERSION);
         let input = graph.create_named_value("x", DataType::Float32, static_shape([1, 32]));
         graph.add_input(input);
         let mut inputs = vec![Some(input)];
@@ -992,7 +985,7 @@ fn check_parallel_mul_mat(
             })
             .collect::<Vec<_>>();
         let mut node = Node::new(NodeId(0), ai_ggml::PARALLEL_MUL_MAT, inputs, outputs);
-        node.domain = ai_ggml::DOMAIN.into();
+        node.set_domain(ai_ggml::DOMAIN);
         node.attributes.insert("depth".into(), Attribute::Int(32));
         node.attributes
             .insert("widths".into(), Attribute::Ints(vec![32; banks]));
@@ -1053,8 +1046,7 @@ fn ggml_split_glu_cpu() -> anyhow::Result<()> {
     ] {
         let mut graph = Graph::new();
         graph
-            .opset_imports
-            .insert(ai_ggml::DOMAIN.into(), ai_ggml::VERSION);
+            .set_opset_import(ai_ggml::DOMAIN, ai_ggml::VERSION);
         let gate = graph.create_named_value("gate", DataType::Float32, static_shape([2]));
         let up = graph.create_named_value("up", DataType::Float32, static_shape([2]));
         let y = graph.create_named_value("y", DataType::Float32, static_shape([2]));
@@ -1062,7 +1054,7 @@ fn ggml_split_glu_cpu() -> anyhow::Result<()> {
         graph.add_input(up);
         graph.add_output(y);
         let mut node = Node::new(NodeId(0), op, vec![Some(gate), Some(up)], vec![y]);
-        node.domain = ai_ggml::DOMAIN.into();
+        node.set_domain(ai_ggml::DOMAIN);
         if matches!(op, ai_ggml::SWIGLU_OAI | ai_ggml::SWIGLU_CLAMP) {
             let err = ai_ggml::lower(&mut graph, &node).unwrap_err();
             assert!(err.contains("limit"));
@@ -1157,7 +1149,7 @@ fn check_split_glu_low_precision(
         let gate = input([-3.25, -1.75, -0.3125, 0.625, 1.375, 3.75])?;
         let up = input([1.75, -0.9375, -3.125, 1.625, -2.75, 0.3125])?;
         let mut graph = Graph::new();
-        graph.opset_imports.insert(ai_ggml::DOMAIN.into(), 1);
+        graph.set_opset_import(ai_ggml::DOMAIN, 1);
         let a = graph.create_named_value("gate", dtype, static_shape([2, 3]));
         let b = graph.create_named_value("up", dtype, static_shape([2, 3]));
         graph.add_input(a);
@@ -1166,7 +1158,7 @@ fn check_split_glu_low_precision(
             let output = graph.create_named_value(op, dtype, static_shape([2, 3]));
             graph.add_output(output);
             let mut node = Node::new(NodeId(0), op, vec![Some(a), Some(b)], vec![output]);
-            node.domain = ai_ggml::DOMAIN.into();
+            node.set_domain(ai_ggml::DOMAIN);
             if matches!(op, ai_ggml::SWIGLU_OAI | ai_ggml::SWIGLU_CLAMP) {
                 node.attributes
                     .insert("limit".into(), Attribute::Float(0.5));
@@ -1216,7 +1208,7 @@ fn ggml_scaled_projection_cpu() -> anyhow::Result<()> {
         let shape_ir = static_shape(shape.iter().copied());
         let scale_id = graph.create_named_value("scale", DataType::Float32, shape_ir);
         graph.add_input(scale_id);
-        let id = graph.nodes.keys().next().unwrap();
+        let id = graph.nodes().keys().next().unwrap();
         let mut node = graph.node(id).clone();
         node.op_type = ai_ggml::MUL_MAT_ID_EXT.into();
         assert!(
@@ -1224,7 +1216,7 @@ fn ggml_scaled_projection_cpu() -> anyhow::Result<()> {
                 .unwrap_err()
                 .contains("weight scale")
         );
-        node.inputs.push(Some(scale_id));
+        node.push_input(Some(scale_id));
         graph.replace_node(id, node);
         let mut session = InferenceSession::builder()
             .model_graph(graph, Arc::new(Default::default()))
@@ -1282,11 +1274,11 @@ fn check_per_route_projection(
         let scale = Tensor::from_f32(&[2], &[2., 0.5])?;
         for scaled in [false, true] {
             let mut graph = graph(weights.clone(), true, [2, 2, 32], selections, "gguf:q8_0");
-            let id = graph.nodes.keys().next().unwrap();
+            let id = graph.nodes().keys().next().unwrap();
             let mut node = graph.node(id).clone();
-            let x_id = node.inputs[0].unwrap();
-            graph.value_mut(node.inputs[2].unwrap()).set_shape(static_shape([tokens, selections]));
-            graph.value_mut(node.outputs[0].unwrap()).set_shape(static_shape([tokens, selections, 2]));
+            let x_id = node.inputs()[0].unwrap();
+            graph.value_mut(node.inputs()[2].unwrap()).set_shape(static_shape([tokens, selections]));
+            graph.value_mut(node.outputs()[0].unwrap()).set_shape(static_shape([tokens, selections, 2]));
             graph.value_mut(x_id).set_shape(static_shape([tokens, slots + 1, 32]));
             assert!(
                 ai_ggml::lower(&mut graph, &node)
@@ -1299,7 +1291,7 @@ fn check_per_route_projection(
                     graph.create_named_value("scale", DataType::Float32, static_shape([2]));
                 graph.add_input(scale_id);
                 node.op_type = ai_ggml::MUL_MAT_ID_EXT.into();
-                node.inputs.push(Some(scale_id));
+                node.push_input(Some(scale_id));
                 graph.replace_node(id, node);
             }
             let mut session = InferenceSession::builder()
@@ -1346,8 +1338,7 @@ fn ggml_get_rows_metal() -> anyhow::Result<()> {
         let (width, bytes) = format.block();
         let mut graph = Graph::new();
         graph
-            .opset_imports
-            .insert(ai_ggml::DOMAIN.into(), ai_ggml::VERSION);
+            .set_opset_import(ai_ggml::DOMAIN, ai_ggml::VERSION);
         let bank = graph.create_named_value("bank", DataType::Uint8, static_shape([2 * bytes]));
         let indices = graph.create_named_value("ids", DataType::Int64, static_shape([3]));
         let output =
@@ -1361,7 +1352,7 @@ fn ggml_get_rows_metal() -> anyhow::Result<()> {
             vec![Some(bank), Some(indices)],
             vec![output],
         );
-        node.domain = ai_ggml::DOMAIN.into();
+        node.set_domain(ai_ggml::DOMAIN);
         node.attributes
             .insert("shape".into(), Attribute::Ints(vec![2, width as i64]));
         node.attributes.insert(
@@ -1418,8 +1409,7 @@ fn ggml_codec_mul_mat_metal() -> anyhow::Result<()> {
         let depth = 2 * width;
         let mut graph = Graph::new();
         graph
-            .opset_imports
-            .insert(ai_ggml::DOMAIN.into(), ai_ggml::VERSION);
+            .set_opset_import(ai_ggml::DOMAIN, ai_ggml::VERSION);
         let rows = Dim::Symbolic(graph.intern_symbol("rows"));
         let x = graph.create_named_value("x", DataType::Float32, vec![rows, Dim::Static(depth)]);
         let bank = graph.create_named_value("bank", DataType::Uint8, static_shape([4 * bytes]));
@@ -1434,7 +1424,7 @@ fn ggml_codec_mul_mat_metal() -> anyhow::Result<()> {
             vec![Some(x), Some(bank)],
             vec![output],
         );
-        node.domain = ai_ggml::DOMAIN.into();
+        node.set_domain(ai_ggml::DOMAIN);
         node.attributes
             .insert("shape".into(), Attribute::Ints(vec![2, depth as i64]));
         node.attributes.insert(
@@ -1544,8 +1534,8 @@ fn ggml_codec_grouped_metal() -> anyhow::Result<()> {
         let depth = format.block().0;
         let (packed, weights) = codec_reference_bank(&directory, format, 1, depth)?;
         let mut graph = graph(packed, true, [2, 1, depth], 3, format.name());
-        let node = graph.nodes.values().next().unwrap();
-        graph.value_mut(node.inputs[2].unwrap()).set_dtype(DataType::Int64);
+        let node = graph.nodes().values().next().unwrap();
+        graph.value_mut(node.inputs()[2].unwrap()).set_dtype(DataType::Int64);
         let mut session = InferenceSession::builder()
             .model_graph(graph, Arc::new(Default::default()))
             .execution_provider(provider.clone())
@@ -1599,8 +1589,7 @@ fn check_mixed_codec_expert_metal(
 ) -> anyhow::Result<()> {
     let mut graph = Graph::new();
     graph
-        .opset_imports
-        .insert(ai_ggml::DOMAIN.into(), ai_ggml::VERSION);
+        .set_opset_import(ai_ggml::DOMAIN, ai_ggml::VERSION);
     let x_shape = if per_route {
         vec![2, 2, 256]
     } else {
@@ -1645,7 +1634,7 @@ fn check_mixed_codec_expert_metal(
         vec![Some(x), Some(gate), Some(ids), Some(up), Some(down)],
         vec![output],
     );
-    node.domain = ai_ggml::DOMAIN.into();
+    node.set_domain(ai_ggml::DOMAIN);
     node.attributes
         .insert("shape".into(), Attribute::Ints(vec![2, hidden as i64, 256]));
     node.attributes.insert(
@@ -1663,15 +1652,16 @@ fn check_mixed_codec_expert_metal(
         );
     }
     let mut combined = node.clone();
-    combined.inputs.push(Some(coefficients));
-    combined.outputs = vec![Some(mixture)];
+    combined.push_input(Some(coefficients));
+    combined.set_outputs(vec![Some(mixture)]);
     combined
         .attributes
         .insert("mixture_selections".into(), Attribute::Int(4));
     let mut gate_up = node.clone();
     gate_up.op_type = ai_ggml::MUL_MAT_ID_SWIGLU.into();
-    gate_up.inputs.truncate(4);
-    gate_up.outputs = vec![Some(fused)];
+    let gate_up_inputs = gate_up.inputs()[..4].to_vec();
+    gate_up.set_inputs(gate_up_inputs);
+    gate_up.set_outputs(vec![Some(fused)]);
     gate_up.attributes.remove("down_shape");
     gate_up.attributes.remove("down_format");
     for node in [gate_up, node, combined] {
@@ -1782,8 +1772,7 @@ fn check_indexed_attention(
 ) -> anyhow::Result<()> {
     let mut graph = Graph::new();
     graph
-        .opset_imports
-        .insert(ai_ggml::DOMAIN.into(), ai_ggml::VERSION);
+        .set_opset_import(ai_ggml::DOMAIN, ai_ggml::VERSION);
     let q = graph.create_named_value("q", DataType::Float32, static_shape([2, 2, 2, 1]));
     let k = graph.create_named_value("k", DataType::Float32, static_shape([1, 1, 3, 1]));
     let v = graph.create_named_value("v", DataType::Float32, static_shape([1, 1, 3, 2]));
@@ -1800,7 +1789,7 @@ fn check_indexed_attention(
         vec![Some(q), Some(k), Some(v), Some(mask), Some(rows)],
         vec![y],
     );
-    node.domain = ai_ggml::DOMAIN.into();
+    node.set_domain(ai_ggml::DOMAIN);
     node.attributes
         .insert("scale".into(), Attribute::Float(0.5));
     graph.insert_node(node);
@@ -1917,8 +1906,7 @@ fn check_indexed_bias(
         let batches = if indexed { 1 } else { 2 };
         let mut graph = Graph::new();
         graph
-            .opset_imports
-            .insert(ai_ggml::DOMAIN.into(), ai_ggml::VERSION);
+            .set_opset_import(ai_ggml::DOMAIN, ai_ggml::VERSION);
         let q_id = graph.create_named_value("q", DataType::Float32, static_shape([2, 2, 2, 1]));
         let k_id =
             graph.create_named_value("k", DataType::Float32, static_shape([batches, 1, 3, 1]));
@@ -1952,7 +1940,7 @@ fn check_indexed_bias(
             operands.push(Some(sink));
         }
         let mut node = Node::new(NodeId(0), op, operands, vec![y]);
-        node.domain = ai_ggml::DOMAIN.into();
+        node.set_domain(ai_ggml::DOMAIN);
         node.attributes
             .insert("scale".into(), Attribute::Float(0.5));
         node.attributes
@@ -2058,7 +2046,7 @@ fn ggml_gated_delta_replay_metal() -> anyhow::Result<()> {
 fn check_gated_delta_replay(metal: bool, local_function: bool) -> anyhow::Result<()> {
     for (keep, vector) in [(false, false), (true, false), (false, true), (true, true)] {
         let mut graph = Graph::new();
-        graph.opset_imports.insert(ai_ggml::DOMAIN.into(), 1);
+        graph.set_opset_import(ai_ggml::DOMAIN, 1);
         let factors = [0.5_f32.ln(), 0.25_f32.ln()];
         let current_gate = factors.repeat(2);
         let pending_gate = factors.repeat(4);
@@ -2140,7 +2128,7 @@ fn check_gated_delta_replay(metal: bool, local_function: bool) -> anyhow::Result
             inputs,
             vec![y, state],
         );
-        node.domain = ai_ggml::DOMAIN.into();
+        node.set_domain(ai_ggml::DOMAIN);
         node.attributes
             .insert("num_heads".into(), Attribute::Int(1));
         node.attributes.insert("scale".into(), Attribute::Float(1.));
@@ -2233,7 +2221,7 @@ fn ggml_ssm_conv_metal() -> anyhow::Result<()> {
 
 fn ssm_conv_fixture(channels: usize) -> Graph {
     let mut graph = Graph::new();
-    graph.opset_imports.insert(ai_ggml::DOMAIN.into(), 1);
+    graph.set_opset_import(ai_ggml::DOMAIN, 1);
     let x = graph.create_named_value("history", DataType::Float32, static_shape([2, 2, 4]));
     let w = graph.create_named_value("weights", DataType::Float32, static_shape([channels, 3]));
     let y = graph.create_named_value("y", DataType::Float32, static_shape([2, 2, 2]));
@@ -2246,7 +2234,7 @@ fn ssm_conv_fixture(channels: usize) -> Graph {
         vec![Some(x), Some(w)],
         vec![y],
     );
-    node.domain = ai_ggml::DOMAIN.into();
+    node.set_domain(ai_ggml::DOMAIN);
     graph.insert_node(node);
     graph
 }
@@ -2346,7 +2334,7 @@ fn check_ssm_scan(metal: bool, local_function: bool) -> anyhow::Result<()> {
             continue;
         }
         let mut graph = Graph::new();
-        graph.opset_imports.insert(ai_ggml::DOMAIN.into(), 1);
+        graph.set_opset_import(ai_ggml::DOMAIN, 1);
         let kept = snapshots.min(TOKENS);
         let tokens = onnx_runtime_ir::Dim::Symbolic(graph.intern_symbol("tokens"));
         let bank: Vec<_> = (1..=BATCH * HEADS * WIDTH)
@@ -2396,7 +2384,7 @@ fn check_ssm_scan(metal: bool, local_function: bool) -> anyhow::Result<()> {
         graph.add_output(y);
         graph.add_output(state);
         let mut scan = Node::new(NodeId(0), ai_ggml::SSM_SCAN, ids, vec![y, state]);
-        scan.domain = ai_ggml::DOMAIN.into();
+        scan.set_domain(ai_ggml::DOMAIN);
         scan.attributes
             .insert("snapshot_count".into(), Attribute::Int(snapshots as i64));
         graph.insert_node(scan);
@@ -2516,7 +2504,7 @@ fn check_rwkv_and_gated_linear(metal: bool, local_function: bool) -> anyhow::Res
         let state: Vec<_> = (0..S).map(|i| fixture(i, 8)).collect();
 
         let mut graph = Graph::new();
-        graph.opset_imports.insert(ai_ggml::DOMAIN.into(), 1);
+        graph.set_opset_import(ai_ggml::DOMAIN, 1);
         let mut tensors = Vec::new();
         let mut ids = Vec::new();
         let order: &[(&str, &[usize], &[f32])] = if v6 {
@@ -2563,7 +2551,7 @@ fn check_rwkv_and_gated_linear(metal: bool, local_function: bool) -> anyhow::Res
         graph.add_output(y);
         graph.add_output(present);
         let mut node = Node::new(NodeId(0), op, ids, vec![y, present]);
-        node.domain = ai_ggml::DOMAIN.into();
+        node.set_domain(ai_ggml::DOMAIN);
         if !v6 && !v7 {
             node.attributes
                 .insert("scale".into(), Attribute::Float(0.5));
@@ -2571,7 +2559,7 @@ fn check_rwkv_and_gated_linear(metal: bool, local_function: bool) -> anyhow::Res
         let id = graph.insert_node(node);
         if !metal && op == ai_ggml::GATED_LINEAR_ATTN {
             let mut invalid = graph.clone();
-            invalid.node_mut(id).attributes.remove("scale");
+            invalid.node_mut(id).attributes_mut().remove("scale");
             let loaded = InferenceSession::builder()
                 .model_graph(invalid, Arc::new(Default::default()))
                 .execution_provider(Arc::new(CpuExecutionProvider::new()?))
@@ -2664,7 +2652,7 @@ fn check_attention_max_bias(
 ) -> anyhow::Result<()> {
     for (indexed, bias) in [(false, false), (false, true), (true, true)] {
         let mut graph = Graph::new();
-        graph.opset_imports.insert(ai_ggml::DOMAIN.into(), 1);
+        graph.set_opset_import(ai_ggml::DOMAIN, 1);
         let mut ports = Vec::new();
         let mut input = |name, dtype, dims: &[usize], value| {
             let id = graph.create_named_value(name, dtype, static_shape(dims.iter().copied()));
@@ -2745,7 +2733,7 @@ fn check_attention_max_bias(
             inputs,
             vec![y],
         );
-        attention.domain = ai_ggml::DOMAIN.into();
+        attention.set_domain(ai_ggml::DOMAIN);
         attention
             .attributes
             .insert("scale".into(), Attribute::Float(1.));
@@ -2829,10 +2817,10 @@ fn check_skipped_experts(
             let scale =
                 graph.create_named_value("weight_scale", DataType::Float32, static_shape([]));
             graph.add_input(scale);
-            let node = graph.nodes.keys().next().unwrap();
+            let node = graph.nodes().keys().next().unwrap();
             let mut projection = graph.node(node).clone();
             projection.op_type = ai_ggml::MUL_MAT_ID_EXT.into();
-            projection.inputs.push(Some(scale));
+            projection.push_input(Some(scale));
             graph.replace_node(node, projection);
         }
         let compile = || -> anyhow::Result<_> {
@@ -2928,7 +2916,7 @@ fn check_delta_broadcast(
 ) -> anyhow::Result<()> {
     for replay in [false, true] {
         let mut graph = Graph::new();
-        graph.opset_imports.insert(ai_ggml::DOMAIN.into(), 1);
+        graph.set_opset_import(ai_ggml::DOMAIN, 1);
         let mut ports = Vec::new();
         let mut inputs = Vec::new();
         let mut input = |name, dtype, shape: &[usize], value| {
@@ -2992,7 +2980,7 @@ fn check_delta_broadcast(
             ai_ggml::GATED_DELTA_NET
         };
         let mut node = Node::new(NodeId(0), op, inputs, vec![y, state]);
-        node.domain = ai_ggml::DOMAIN.into();
+        node.set_domain(ai_ggml::DOMAIN);
         for (name, size) in [("num_heads", 4), ("q_num_heads", 2), ("k_num_heads", 2)] {
             node.attributes.insert(name.into(), Attribute::Int(size));
         }
@@ -3058,7 +3046,7 @@ fn check_delta_attention(
         (false, Some(4)),
     ] {
         let mut graph = Graph::new();
-        graph.opset_imports.insert(ai_ggml::DOMAIN.into(), 1);
+        graph.set_opset_import(ai_ggml::DOMAIN, 1);
         let q = [1., 0.5, 0., 1., 2., -1.];
         let k = [0.5, 1., 1., -0.5, 0.5, 0.5];
         let v = [1., 2., 3., -1., 0., 2.];
@@ -3109,7 +3097,7 @@ fn check_delta_attention(
         graph.add_output(y);
         graph.add_output(s);
         let mut node = Node::new(NodeId(0), ai_ggml::GATED_DELTA_NET, inputs, vec![y, s]);
-        node.domain = ai_ggml::DOMAIN.into();
+        node.set_domain(ai_ggml::DOMAIN);
         node.attributes
             .insert("num_heads".into(), Attribute::Int(1));
         node.attributes
@@ -3201,7 +3189,7 @@ fn check_f8_e4m3_codes(
     local_functions: bool,
 ) -> anyhow::Result<()> {
     let mut graph = Graph::new();
-    graph.opset_imports.insert(ai_ggml::DOMAIN.into(), 1);
+    graph.set_opset_import(ai_ggml::DOMAIN, 1);
     let bank = graph.create_named_value("bank", DataType::Uint8, static_shape([256]));
     let indices = graph.create_named_value("ids", DataType::Int64, static_shape([3]));
     let decoded = graph.create_named_value("decoded", DataType::Float32, static_shape([2, 128]));
@@ -3213,7 +3201,7 @@ fn check_f8_e4m3_codes(
         (ai_ggml::GET_ROWS, vec![Some(bank), Some(indices)], rows),
     ] {
         let mut node = Node::new(NodeId(0), op, inputs, vec![output]);
-        node.domain = ai_ggml::DOMAIN.into();
+        node.set_domain(ai_ggml::DOMAIN);
         node.attributes
             .insert("format".into(), Attribute::String(b"gguf:f8_e4m3".to_vec()));
         node.attributes
@@ -3317,7 +3305,7 @@ fn check_hyper_connections(
             .map(|i| ((i * 3 % 11) as f32 - 5.) * 0.25)
             .collect();
         let mut graph = Graph::new();
-        graph.opset_imports.insert(ai_ggml::DOMAIN.into(), 1);
+        graph.set_opset_import(ai_ggml::DOMAIN, 1);
         let mut feeds = Vec::new();
         let mut input = |name, shape: &[usize], values: &[f32]| -> anyhow::Result<ValueId> {
             let id = graph.create_named_value(
@@ -3349,7 +3337,7 @@ fn check_hyper_connections(
                     inputs.iter().copied().map(Some).collect(),
                     vec![id],
                 );
-                node.domain = ai_ggml::DOMAIN.into();
+                node.set_domain(ai_ggml::DOMAIN);
                 node.attributes.extend(
                     attrs
                         .iter()
@@ -3477,7 +3465,7 @@ fn check_hyper_connections(
 #[test]
 fn ggml_hyper_connection_bfloat16_cpu() -> anyhow::Result<()> {
     let mut graph = Graph::new();
-    graph.opset_imports.insert(ai_ggml::DOMAIN.into(), 1);
+    graph.set_opset_import(ai_ggml::DOMAIN, 1);
     let dtype = DataType::BFloat16;
     let x = graph.create_named_value("x", dtype, static_shape([1, 2, 2]));
     let w = graph.create_named_value("w", dtype, static_shape([1, 2]));
@@ -3491,7 +3479,7 @@ fn ggml_hyper_connection_bfloat16_cpu() -> anyhow::Result<()> {
         vec![Some(x), Some(w)],
         vec![y],
     );
-    node.domain = ai_ggml::DOMAIN.into();
+    node.set_domain(ai_ggml::DOMAIN);
     let mut invalid = graph.clone();
     invalid.value_mut(w).set_shape(static_shape([1, 3]));
     assert!(
@@ -3534,7 +3522,7 @@ fn check_sparse_attention(
 ) -> anyhow::Result<()> {
     for packed in [false, true] {
         let mut graph = Graph::new();
-        graph.opset_imports.insert(ai_ggml::DOMAIN.into(), 1);
+        graph.set_opset_import(ai_ggml::DOMAIN, 1);
         let q = graph.create_named_value("q", DataType::Float32, static_shape([4, 1, 2, 32]));
         let k = if packed {
             graph.create_named_value("k", DataType::Uint8, static_shape([8 * 34]))
@@ -3554,7 +3542,7 @@ fn check_sparse_attention(
             vec![Some(q), Some(k), Some(w), Some(m)],
             vec![y],
         );
-        node.domain = ai_ggml::DOMAIN.into();
+        node.set_domain(ai_ggml::DOMAIN);
         if packed {
             node.attributes
                 .insert("format".into(), Attribute::String(b"gguf:q8_0".to_vec()));
@@ -3619,7 +3607,7 @@ fn check_sparse_attention(
         (true, true, true),
     ] {
         let mut graph = Graph::new();
-        graph.opset_imports.insert(ai_ggml::DOMAIN.into(), 1);
+        graph.set_opset_import(ai_ggml::DOMAIN, 1);
         let mut inputs = Vec::new();
         let mut feeds = Vec::new();
         let mut bind = |name, dtype, shape: &[usize], tensor| {
@@ -3709,7 +3697,7 @@ fn check_sparse_attention(
         ] {
             let out = graph.create_named_value(name, dtype, static_shape([1, 1, 4, capacity]));
             let mut node = Node::new(NodeId(0), op, inputs[1..].to_vec(), vec![out]);
-            node.domain = ai_ggml::DOMAIN.into();
+            node.set_domain(ai_ggml::DOMAIN);
             node.attributes
                 .insert("num_cells".into(), Attribute::Int(5));
             node.attributes
@@ -3727,8 +3715,8 @@ fn check_sparse_attention(
             graph.add_output(out);
         }
         let mut node = Node::new(NodeId(0), ai_ggml::TOP_K_MASK, inputs, vec![y]);
-        node.domain = ai_ggml::DOMAIN.into();
-        let mask_id = node.inputs[0].unwrap();
+        node.set_domain(ai_ggml::DOMAIN);
+        let mask_id = node.inputs()[0].unwrap();
         let mut invalid = graph.clone();
         invalid.value_mut(mask_id).set_shape(static_shape([1, 1, 3, 5]));
         assert!(
@@ -3868,7 +3856,7 @@ fn check_grouped_topk_rows(
     local_function: bool,
 ) -> anyhow::Result<()> {
     let mut graph = Graph::new();
-    graph.opset_imports.insert(ai_ggml::DOMAIN.into(), 1);
+    graph.set_opset_import(ai_ggml::DOMAIN, 1);
     let mut ports = Vec::new();
     let mut input = |name, dtype, shape: &[usize], tensor| {
         let value = graph.create_named_value(name, dtype, static_shape(shape.iter().copied()));
@@ -3967,7 +3955,7 @@ fn check_grouped_topk_rows(
     ] {
         let out = graph.create_named_value(name, dtype, static_shape([1, 1, rows, 12]));
         let mut node = Node::new(NodeId(0), op, vec![picks, scores, blocks, extra], vec![out]);
-        node.domain = ai_ggml::DOMAIN.into();
+        node.set_domain(ai_ggml::DOMAIN);
         for (name, value) in [("num_cells", 8), ("group_size", 2), ("capacity", 12)] {
             node.attributes.insert(name.into(), Attribute::Int(value));
         }
@@ -3993,7 +3981,7 @@ fn check_grouped_topk_rows(
         vec![q, k, v, row_maps[2], row_maps[0]],
         vec![result],
     );
-    attention.domain = ai_ggml::DOMAIN.into();
+    attention.set_domain(ai_ggml::DOMAIN);
     attention
         .attributes
         .insert("scale".into(), Attribute::Float(1.));
@@ -4012,8 +4000,8 @@ fn check_grouped_topk_rows(
     let biased = graph.create_named_value("biased", DataType::Float32, static_shape([1, 2, 3, 1]));
     graph.add_output(biased);
     let mut with_bias = attention.clone();
-    with_bias.outputs = vec![Some(biased)];
-    with_bias.inputs.extend([table, bins, sinks]);
+    with_bias.set_outputs(vec![Some(biased)]);
+    with_bias.extend_inputs([table, bins, sinks]);
     with_bias
         .attributes
         .insert("max_bias".into(), Attribute::Float(2.));
@@ -4084,7 +4072,7 @@ fn check_solve_tri(
     provider: Arc<dyn onnx_runtime_ep_api::ExecutionProvider>,
 ) -> anyhow::Result<()> {
     let mut graph = Graph::new();
-    graph.opset_imports.insert(ai_ggml::DOMAIN.into(), 1);
+    graph.set_opset_import(ai_ggml::DOMAIN, 1);
     let a = graph.create_named_value("a", DataType::Float32, static_shape([2, 2, 3, 3]));
     let b = graph.create_named_value("b", DataType::Float32, static_shape([2, 2, 3, 2]));
     let out = graph.create_named_value("x", DataType::Float32, static_shape([2, 2, 3, 2]));
@@ -4097,7 +4085,7 @@ fn check_solve_tri(
         vec![Some(a), Some(b)],
         vec![out],
     );
-    node.domain = ai_ggml::DOMAIN.into();
+    node.set_domain(ai_ggml::DOMAIN);
     let mut invalid = node.clone();
     invalid.attributes.insert("left".into(), Attribute::Int(0));
     assert!(
@@ -4204,13 +4192,13 @@ fn check_im2col(provider: Arc<dyn onnx_runtime_ep_api::ExecutionProvider>) -> an
             (DataType::Float16, DataType::Float16),
         ] {
             let mut graph = Graph::new();
-            graph.opset_imports.insert(ai_ggml::DOMAIN.into(), 1);
+            graph.set_opset_import(ai_ggml::DOMAIN, 1);
             let x = graph.create_named_value("x", from, static_shape(shape.iter().copied()));
             let y = graph.create_named_value("y", to, static_shape(output.iter().copied()));
             graph.add_input(x);
             graph.add_output(y);
             let mut node = Node::new(NodeId(0), ai_ggml::IM2COL, vec![Some(x)], vec![y]);
-            node.domain = ai_ggml::DOMAIN.into();
+            node.set_domain(ai_ggml::DOMAIN);
             for (key, value) in [
                 ("kernel_shape", &kernel),
                 ("strides", &strides),
@@ -4268,7 +4256,7 @@ fn check_out_prod(provider: Arc<dyn onnx_runtime_ep_api::ExecutionProvider>) -> 
     let run =
         |a: Tensor, b: Tensor, out_shape: &[usize], packed: bool| -> anyhow::Result<Vec<f32>> {
             let mut graph = Graph::new();
-            graph.opset_imports.insert(ai_ggml::DOMAIN.into(), 1);
+            graph.set_opset_import(ai_ggml::DOMAIN, 1);
             let a_type = if packed { DataType::Uint8 } else { a.dtype };
             let lhs = graph.create_named_value("a", a_type, static_shape(a.shape.iter().copied()));
             let rhs = graph.create_named_value(
@@ -4290,7 +4278,7 @@ fn check_out_prod(provider: Arc<dyn onnx_runtime_ep_api::ExecutionProvider>) -> 
                 vec![Some(lhs), Some(rhs)],
                 vec![out],
             );
-            node.domain = ai_ggml::DOMAIN.into();
+            node.set_domain(ai_ggml::DOMAIN);
             if packed {
                 node.attributes
                     .insert("format".into(), Attribute::String("gguf:q4_0".into()));
@@ -4409,7 +4397,7 @@ fn check_ggml_conv2d(
         let count = if op == ai_ggml::CONV_2D_DW { 3 } else { 2 };
         for &dtype in &types[..count] {
             let mut graph = Graph::new();
-            graph.opset_imports.insert(ai_ggml::DOMAIN.into(), 1);
+            graph.set_opset_import(ai_ggml::DOMAIN, 1);
             let w = graph.create_named_value("w", dtype, static_shape(weight_shape));
             let x = graph.create_named_value("x", DataType::Float32, static_shape(input_shape));
             let y = graph.create_named_value("y", DataType::Float32, static_shape(output_shape));
@@ -4417,7 +4405,7 @@ fn check_ggml_conv2d(
             graph.add_input(x);
             graph.add_output(y);
             let mut node = Node::new(NodeId(0), op, vec![Some(w), Some(x)], vec![y]);
-            node.domain = ai_ggml::DOMAIN.into();
+            node.set_domain(ai_ggml::DOMAIN);
             for (name, values) in [
                 ("strides", strides),
                 ("pads", pads),
@@ -4510,7 +4498,7 @@ fn check_ggml_conv_transpose(
     ] {
         for dtype in [DataType::Float32, DataType::Float16] {
             let mut graph = Graph::new();
-            graph.opset_imports.insert(ai_ggml::DOMAIN.into(), 1);
+            graph.set_opset_import(ai_ggml::DOMAIN, 1);
             let w = graph.create_named_value("w", dtype, static_shape(wshape.iter().copied()));
             let x = graph.create_named_value(
                 "x",
@@ -4526,7 +4514,7 @@ fn check_ggml_conv_transpose(
             graph.add_input(x);
             graph.add_output(y);
             let mut node = Node::new(NodeId(0), op, vec![Some(w), Some(x)], vec![y]);
-            node.domain = ai_ggml::DOMAIN.into();
+            node.set_domain(ai_ggml::DOMAIN);
             node.attributes
                 .insert("stride".into(), Attribute::Int(stride));
             let mut invalid = node.clone();
@@ -4602,13 +4590,13 @@ fn check_col2im(provider: Arc<dyn onnx_runtime_ep_api::ExecutionProvider>) -> an
             .collect();
         for dtype in [DataType::Float32, DataType::Float16, DataType::BFloat16] {
             let mut graph = Graph::new();
-            graph.opset_imports.insert(ai_ggml::DOMAIN.into(), 1);
+            graph.set_opset_import(ai_ggml::DOMAIN, 1);
             let x = graph.create_named_value("x", dtype, static_shape(input));
             let y = graph.create_named_value("y", dtype, static_shape(output));
             graph.add_input(x);
             graph.add_output(y);
             let mut node = Node::new(NodeId(0), ai_ggml::COL2IM_1D, vec![Some(x)], vec![y]);
-            node.domain = ai_ggml::DOMAIN.into();
+            node.set_domain(ai_ggml::DOMAIN);
             for (name, value) in [
                 ("stride", stride),
                 ("channels", output[0] as i64),
@@ -4708,7 +4696,7 @@ fn check_ggml_pool(
     ] {
         for dtype in [DataType::Float32, DataType::Float16] {
             let mut graph = Graph::new();
-            graph.opset_imports.insert(ai_ggml::DOMAIN.into(), 1);
+            graph.set_opset_import(ai_ggml::DOMAIN, 1);
             let x = graph.create_named_value("x", dtype, static_shape(input_shape.iter().copied()));
             let y = graph.create_named_value(
                 "y",
@@ -4718,7 +4706,7 @@ fn check_ggml_pool(
             graph.add_input(x);
             graph.add_output(y);
             let mut node = Node::new(NodeId(0), op, vec![Some(x)], vec![y]);
-            node.domain = ai_ggml::DOMAIN.into();
+            node.set_domain(ai_ggml::DOMAIN);
             node.attributes
                 .insert("mode".into(), Attribute::String(mode.into()));
             node.attributes
@@ -4798,13 +4786,13 @@ fn check_ggml_layout(
         ),
     ] {
         let mut graph = Graph::new();
-        graph.opset_imports.insert(ai_ggml::DOMAIN.into(), 1);
+        graph.set_opset_import(ai_ggml::DOMAIN, 1);
         let x = graph.create_named_value("x", DataType::Float32, static_shape([2, 4]));
         let y = graph.create_named_value("y", DataType::Float32, static_shape(output));
         graph.add_input(x);
         graph.add_output(y);
         let mut node = Node::new(NodeId(0), op, vec![Some(x)], vec![y]);
-        node.domain = ai_ggml::DOMAIN.into();
+        node.set_domain(ai_ggml::DOMAIN);
         node.attributes
             .insert(key.into(), Attribute::Ints(attributes.to_vec()));
         let mut bad = node.clone();
@@ -4845,7 +4833,7 @@ fn check_ggml_signal(
     use half::{bf16, f16};
 
     let mut graph = Graph::new();
-    graph.opset_imports.insert(ai_ggml::DOMAIN.into(), 1);
+    graph.set_opset_import(ai_ggml::DOMAIN, 1);
     let x = graph.create_named_value("x", DataType::Float32, static_shape([3]));
     graph.add_input(x);
     for dim in [5, 4, 1] {
@@ -4861,7 +4849,7 @@ fn check_ggml_signal(
             vec![Some(x)],
             vec![y],
         );
-        node.domain = ai_ggml::DOMAIN.into();
+        node.set_domain(ai_ggml::DOMAIN);
         node.attributes
             .insert("dim".into(), Attribute::Int(dim as i64));
         node.attributes
@@ -4919,7 +4907,7 @@ fn check_ggml_signal(
     };
     for dtype in [DataType::Float32, DataType::Float16, DataType::BFloat16] {
         let mut graph = Graph::new();
-        graph.opset_imports.insert(ai_ggml::DOMAIN.into(), 1);
+        graph.set_opset_import(ai_ggml::DOMAIN, 1);
         let x = graph.create_named_value("x", dtype, static_shape([2, 2, 2]));
         graph.add_input(x);
         let modes = [
@@ -4932,7 +4920,7 @@ fn check_ggml_signal(
             let y = graph.create_named_value(mode, dtype, static_shape([2, 2, 2]));
             graph.add_output(y);
             let mut node = Node::new(NodeId(0), ai_ggml::TRI, vec![Some(x)], vec![y]);
-            node.domain = ai_ggml::DOMAIN.into();
+            node.set_domain(ai_ggml::DOMAIN);
             node.attributes
                 .insert("mode".into(), Attribute::String(mode.into()));
             graph.insert_node(node);
@@ -4984,7 +4972,7 @@ fn check_ggml_add_id(
     for shape in [vec![2, 2, 2], vec![2, 2, 2, 2]] {
         let dtype = DataType::Int32;
         let mut graph = Graph::new();
-        graph.opset_imports.insert(ai_ggml::DOMAIN.into(), 1);
+        graph.set_opset_import(ai_ggml::DOMAIN, 1);
         let x =
             graph.create_named_value("x", DataType::Float32, static_shape(shape.iter().copied()));
         let bank = graph.create_named_value("bias", DataType::Float32, static_shape([2, 2]));
@@ -5001,7 +4989,7 @@ fn check_ggml_add_id(
             vec![Some(x), Some(bank), Some(ids)],
             vec![y],
         );
-        node.domain = ai_ggml::DOMAIN.into();
+        node.set_domain(ai_ggml::DOMAIN);
         graph.insert_node(node);
         let build = || {
             InferenceSession::builder()
@@ -5059,7 +5047,7 @@ fn check_strided_update(
         (ai_ggml::SET, DataType::Int32),
     ] {
         let mut graph = Graph::new();
-        graph.opset_imports.insert(ai_ggml::DOMAIN.into(), 1);
+        graph.set_opset_import(ai_ggml::DOMAIN, 1);
         let base = graph.create_named_value("base", dtype, static_shape([4, 4]));
         let patch = graph.create_named_value("patch", dtype, static_shape([2, 2, 2]));
         let y = graph.create_named_value("y", dtype, static_shape([4, 4]));
@@ -5067,7 +5055,7 @@ fn check_strided_update(
         graph.add_input(patch);
         graph.add_output(y);
         let mut node = Node::new(NodeId(0), op, vec![Some(base), Some(patch)], vec![y]);
-        node.domain = ai_ggml::DOMAIN.into();
+        node.set_domain(ai_ggml::DOMAIN);
         node.attributes.insert("offset".into(), Attribute::Int(1));
         node.attributes
             .insert("strides".into(), Attribute::Ints(vec![2, 6]));
@@ -5174,7 +5162,7 @@ fn check_ggml_volume(
         let conv = op == ai_ggml::CONV_3D;
         let out_type = if conv { DataType::Float32 } else { dtype };
         let mut graph = Graph::new();
-        graph.opset_imports.insert(ai_ggml::DOMAIN.into(), 1);
+        graph.set_opset_import(ai_ggml::DOMAIN, 1);
         let x = graph.create_named_value("x", DataType::Float32, static_shape(x_shape));
         graph.add_input(x);
         let mut inputs = vec![Some(x)];
@@ -5196,7 +5184,7 @@ fn check_ggml_volume(
         let y = graph.create_named_value("y", out_type, static_shape(output_shape));
         graph.add_output(y);
         let mut node = Node::new(NodeId(0), op, inputs, vec![y]);
-        node.domain = ai_ggml::DOMAIN.into();
+        node.set_domain(ai_ggml::DOMAIN);
         node.attributes
             .insert("pads".into(), Attribute::Ints(vec![1, 0, 0]));
         node.attributes
@@ -5239,7 +5227,7 @@ fn check_ggml_windows(
 ) -> anyhow::Result<()> {
     for (h, w) in [(3usize, 5usize), (2, 4)] {
         let mut graph = Graph::new();
-        graph.opset_imports.insert(ai_ggml::DOMAIN.into(), 1);
+        graph.set_opset_import(ai_ggml::DOMAIN, 1);
         let x = graph.create_named_value("image", DataType::Float32, static_shape([h, w, 2]));
         let window_shape = [h.div_ceil(2) * w.div_ceil(2), 2, 2, 2];
         let windows =
@@ -5249,12 +5237,12 @@ fn check_ggml_windows(
         graph.add_output(windows);
         graph.add_output(y);
         let mut part = Node::new(NodeId(0), ai_ggml::WIN_PART, vec![Some(x)], vec![windows]);
-        part.domain = ai_ggml::DOMAIN.into();
+        part.set_domain(ai_ggml::DOMAIN);
         part.attributes
             .insert("window_size".into(), Attribute::Int(2));
         graph.insert_node(part);
         let mut unpart = Node::new(NodeId(0), ai_ggml::WIN_UNPART, vec![Some(windows)], vec![y]);
-        unpart.domain = ai_ggml::DOMAIN.into();
+        unpart.set_domain(ai_ggml::DOMAIN);
         for (key, value) in [
             ("window_size", 2),
             ("height", h as i64),
@@ -5311,8 +5299,8 @@ fn check_relative_position(
     provider: Arc<dyn onnx_runtime_ep_api::ExecutionProvider>,
 ) -> anyhow::Result<()> {
     let mut graph = Graph::new();
-    graph.opset_imports.insert(ai_ggml::DOMAIN.into(), 1);
-    graph.opset_imports.insert(String::new(), 13);
+    graph.set_opset_import(ai_ggml::DOMAIN, 1);
+    graph.set_opset_import(String::new(), 13);
     let table = graph.create_named_value("table", DataType::Float16, static_shape([5, 3]));
     let lookup = graph.create_named_value("lookup", DataType::Float16, static_shape([3, 3, 3]));
     let scores = graph.create_named_value("scores", DataType::Float32, static_shape([2, 2, 4]));
@@ -5333,7 +5321,7 @@ fn check_relative_position(
         ),
     ] {
         let mut node = Node::new(NodeId(0), op, inputs, vec![y]);
-        node.domain = ai_ggml::DOMAIN.into();
+        node.set_domain(ai_ggml::DOMAIN);
         graph.insert_node(node);
     }
     let bytes = graph.create_named_value("bytes", DataType::Uint8, static_shape([3, 3, 1]));
@@ -5460,7 +5448,7 @@ fn check_ggml_softmax(
     let input_data: Vec<_> = [0., 2., 4.].repeat(24);
     for dtype in [DataType::Float32, DataType::Float16] {
         let mut graph = Graph::new();
-        graph.opset_imports.insert(ai_ggml::DOMAIN.into(), 1);
+        graph.set_opset_import(ai_ggml::DOMAIN, 1);
         let x = graph.create_named_value("x", DataType::Float32, static_shape(x_shape));
         let mask = graph.create_named_value("mask", dtype, static_shape(mask_shape));
         let sink = graph.create_named_value("sinks", DataType::Float32, static_shape([6]));
@@ -5475,13 +5463,13 @@ fn check_ggml_softmax(
             vec![Some(x), Some(mask), Some(sink)],
             vec![y],
         );
-        node.domain = ai_ggml::DOMAIN.into();
+        node.set_domain(ai_ggml::DOMAIN);
         node.attributes
             .insert("scale".into(), Attribute::Float(0.5));
         node.attributes
             .insert("max_bias".into(), Attribute::Float(4.));
         let mut invalid = node.clone();
-        invalid.inputs[1] = None;
+        invalid.set_input(1, None);
         assert!(
             ai_ggml::lower(&mut graph.clone(), &invalid)
                 .unwrap_err()
@@ -5581,7 +5569,7 @@ fn check_ggml_rope(
     for (layout, mode) in ["normal", "neox"].into_iter().enumerate() {
         for dtype in [DataType::Float32, DataType::Float16, DataType::BFloat16] {
             let mut graph = Graph::new();
-            graph.opset_imports.insert(ai_ggml::DOMAIN.into(), 1);
+            graph.set_opset_import(ai_ggml::DOMAIN, 1);
             let x = graph.create_named_value("x", dtype, static_shape([2, 1, 6]));
             let pos = graph.create_named_value("positions", DataType::Int32, static_shape([2]));
             let factors = graph.create_named_value("factors", DataType::Float32, static_shape([3]));
@@ -5596,7 +5584,7 @@ fn check_ggml_rope(
                 vec![Some(x), Some(pos), Some(factors)],
                 vec![y],
             );
-            node.domain = ai_ggml::DOMAIN.into();
+            node.set_domain(ai_ggml::DOMAIN);
             node.attributes
                 .insert("mode".into(), Attribute::String(mode.into()));
             for (key, v) in [
@@ -5738,7 +5726,7 @@ fn check_multistream_rope(
         ],
     ];
     let mut graph = Graph::new();
-    graph.opset_imports.insert(ai_ggml::DOMAIN.into(), 1);
+    graph.set_opset_import(ai_ggml::DOMAIN, 1);
     let x = graph.create_named_value("x", DataType::Float32, static_shape([1, 2, 1, 8]));
     let pos = graph.create_named_value("positions", DataType::Int32, static_shape([4, 2]));
     graph.add_input(x);
@@ -5756,7 +5744,7 @@ fn check_multistream_rope(
         );
         graph.add_output(y);
         let mut node = Node::new(NodeId(0), op, vec![Some(x), Some(pos)], vec![y]);
-        node.domain = ai_ggml::DOMAIN.into();
+        node.set_domain(ai_ggml::DOMAIN);
         node.attributes
             .insert("mode".into(), Attribute::String(mode.into()));
         node.attributes
@@ -5799,10 +5787,9 @@ fn ggml_serialized_biased_expert_metal() -> anyhow::Result<()> {
             .context("set NXRT_GGML_PROJECTION_DIR to the reference fixture directory")?,
     );
     let mut graph = Graph::new();
-    graph.opset_imports.insert(String::new(), 29);
+    graph.set_opset_import(String::new(), 29);
     graph
-        .opset_imports
-        .insert(ai_ggml::DOMAIN.into(), ai_ggml::VERSION);
+        .set_opset_import(ai_ggml::DOMAIN, ai_ggml::VERSION);
     let x = graph.create_named_value("x", DataType::Float32, static_shape([1, 2048]));
     let ids = graph.create_named_value("ids", DataType::Int32, static_shape([1, 4]));
     graph.add_input(x);
@@ -5845,7 +5832,7 @@ fn ggml_serialized_biased_expert_metal() -> anyhow::Result<()> {
                 vec![Some(raw), Some(bias), Some(ids)],
                 vec![biased],
             );
-            add.domain = ai_ggml::DOMAIN.into();
+            add.set_domain(ai_ggml::DOMAIN);
             g.insert_node(add);
             Ok(biased)
         };
@@ -5858,7 +5845,7 @@ fn ggml_serialized_biased_expert_metal() -> anyhow::Result<()> {
         vec![Some(gate), Some(up)],
         vec![hidden],
     );
-    glu.domain = ai_ggml::DOMAIN.into();
+    glu.set_domain(ai_ggml::DOMAIN);
     graph.insert_node(glu);
     let final_output = projection_and_bias(
         &mut graph,
@@ -5881,9 +5868,9 @@ fn ggml_serialized_biased_expert_metal() -> anyhow::Result<()> {
     ] {
         assert_eq!(
             source
-                .nodes
+                .nodes()
                 .iter()
-                .filter(|(_, node)| node.domain == ai_ggml::DOMAIN && node.op_type == op)
+                .filter(|(_, node)| node.domain() == ai_ggml::DOMAIN && node.op_type == op)
                 .count(),
             count
         );
@@ -5960,7 +5947,7 @@ fn check_periodic_broadcast(
     provider: Arc<dyn onnx_runtime_ep_api::ExecutionProvider>,
 ) -> anyhow::Result<()> {
     let mut graph = Graph::new();
-    graph.opset_imports.insert(ai_ggml::DOMAIN.into(), 1);
+    graph.set_opset_import(ai_ggml::DOMAIN, 1);
     let a = graph.create_named_value("a", DataType::Float32, static_shape([4, 6]));
     let b = graph.create_named_value("b", DataType::Float32, static_shape([2, 3]));
     let raw = graph.create_named_value("raw", DataType::Float16, static_shape([3]));
@@ -5971,12 +5958,12 @@ fn check_periodic_broadcast(
         let y = graph.create_named_value(op, DataType::Float32, static_shape([4, 6]));
         graph.add_output(y);
         let mut node = Node::new(NodeId(0), op, vec![Some(a), Some(b)], vec![y]);
-        node.domain = ai_ggml::DOMAIN.into();
+        node.set_domain(ai_ggml::DOMAIN);
         graph.insert_node(node);
     }
     let y = graph.create_named_value("repeated", DataType::Float16, static_shape([3, 3]));
     let mut node = Node::new(NodeId(0), ai_ggml::REPEAT, vec![Some(raw)], vec![y]);
-    node.domain = ai_ggml::DOMAIN.into();
+    node.set_domain(ai_ggml::DOMAIN);
     node.attributes
         .insert("shape".into(), Attribute::Ints(vec![3, 3]));
     let mut invalid = node.clone();
@@ -6041,7 +6028,7 @@ fn check_mixed_arithmetic(
     provider: Arc<dyn onnx_runtime_ep_api::ExecutionProvider>,
 ) -> anyhow::Result<()> {
     let mut graph = Graph::new();
-    graph.opset_imports.insert(ai_ggml::DOMAIN.into(), 1);
+    graph.set_opset_import(ai_ggml::DOMAIN, 1);
     let a = graph.create_named_value("a", DataType::Float16, static_shape([2, 32]));
     let b = graph.create_named_value("b", DataType::Float32, static_shape([2, 32]));
     let packed = graph.create_named_value("packed", DataType::Uint8, static_shape([36]));
@@ -6056,7 +6043,7 @@ fn check_mixed_arithmetic(
         let out = graph.create_named_value(name, dtype, static_shape([2, 32]));
         graph.add_output(out);
         let mut node = Node::new(NodeId(0), op, vec![Some(lhs), Some(b)], vec![out]);
-        node.domain = ai_ggml::DOMAIN.into();
+        node.set_domain(ai_ggml::DOMAIN);
         if lhs == packed {
             node.attributes
                 .insert("format".into(), Attribute::String("gguf:q4_0".into()));
@@ -6200,7 +6187,7 @@ fn packed_add_session(
     local_function: bool,
 ) -> anyhow::Result<InferenceSession> {
     let mut graph = Graph::new();
-    graph.opset_imports.insert(ai_ggml::DOMAIN.into(), 1);
+    graph.set_opset_import(ai_ggml::DOMAIN, 1);
     let a = graph.create_named_value("a", DataType::Uint8, static_shape([block_bytes]));
     let b = graph.create_named_value("b", DataType::Float32, static_shape(shape.iter().copied()));
     let y = graph.create_named_value("y", DataType::Uint8, static_shape([block_bytes]));
@@ -6208,7 +6195,7 @@ fn packed_add_session(
     graph.add_input(b);
     graph.add_output(y);
     let mut node = Node::new(NodeId(0), ai_ggml::ADD, vec![Some(a), Some(b)], vec![y]);
-    node.domain = ai_ggml::DOMAIN.into();
+    node.set_domain(ai_ggml::DOMAIN);
     node.attributes
         .insert("format".into(), Attribute::String(format.into()));
     node.attributes.insert(
@@ -6514,7 +6501,7 @@ fn check_scalar_arithmetic(
             _ => bf16::from_f32(value).to_le_bytes().to_vec(),
         };
         let mut graph = Graph::new();
-        graph.opset_imports.insert(ai_ggml::DOMAIN.into(), 1);
+        graph.set_opset_import(ai_ggml::DOMAIN, 1);
         let x = graph.create_named_value("x", dtype, static_shape([values.len()]));
         graph.add_input(x);
         for (name, op, attrs) in [
@@ -6525,7 +6512,7 @@ fn check_scalar_arithmetic(
             let out = graph.create_named_value(name, dtype, static_shape([values.len()]));
             graph.add_output(out);
             let mut node = Node::new(NodeId(0), op, vec![Some(x)], vec![out]);
-            node.domain = ai_ggml::DOMAIN.into();
+            node.set_domain(ai_ggml::DOMAIN);
             node.attributes
                 .extend(attrs.map(|(key, value)| (key.into(), Attribute::Float(value))));
             let mut invalid = node.clone();
@@ -6616,14 +6603,14 @@ fn check_elementwise_math(
     ];
     for dtype in [DataType::Float32, DataType::Float16, DataType::BFloat16] {
         let mut graph = Graph::new();
-        graph.opset_imports.insert(ai_ggml::DOMAIN.into(), 1);
+        graph.set_opset_import(ai_ggml::DOMAIN, 1);
         let input = graph.create_named_value("x", dtype, static_shape([x.len()]));
         graph.add_input(input);
         for (op, _) in operators {
             let y = graph.create_named_value(op, dtype, static_shape([x.len()]));
             graph.add_output(y);
             let mut node = Node::new(NodeId(0), op, vec![Some(input)], vec![y]);
-            node.domain = ai_ggml::DOMAIN.into();
+            node.set_domain(ai_ggml::DOMAIN);
             if op == ai_ggml::LEAKY_RELU {
                 node.attributes
                     .insert("negative_slope".into(), Attribute::Float(0.25));
@@ -6690,7 +6677,7 @@ fn check_reductions_function(local_function: bool) -> anyhow::Result<()> {
     use half::{bf16, f16};
 
     let mut graph = Graph::new();
-    graph.opset_imports.insert(ai_ggml::DOMAIN.into(), 1);
+    graph.set_opset_import(ai_ggml::DOMAIN, 1);
     let x = graph.create_named_value("x", DataType::Float32, static_shape([3, 4]));
     let a = graph.create_named_value("a", DataType::Int32, static_shape([2, 4]));
     let b = graph.create_named_value("b", DataType::Int32, static_shape([2, 4]));
@@ -6731,7 +6718,7 @@ fn check_reductions_function(local_function: bool) -> anyhow::Result<()> {
         let out = graph.create_named_value(name, dtype, static_shape(shape));
         graph.add_output(out);
         let mut node = Node::new(NodeId(0), op.name(), inputs, vec![out]);
-        node.domain = ai_ggml::DOMAIN.into();
+        node.set_domain(ai_ggml::DOMAIN);
         graph.insert_node(node);
     }
 
@@ -6862,7 +6849,7 @@ fn gguf_local_row_selection_cpu() -> anyhow::Result<()> {
 fn check_row_selection_function(local_function: bool) -> anyhow::Result<()> {
     use ai_ggml::selection::{ARG_SORT, TOP_K};
     let mut graph = Graph::new();
-    graph.opset_imports.insert(ai_ggml::DOMAIN.into(), 1);
+    graph.set_opset_import(ai_ggml::DOMAIN, 1);
     let x = graph.create_named_value("x", DataType::Float32, static_shape([3, 5]));
     graph.add_input(x);
     for (name, op, attribute, value, width) in [
@@ -6874,7 +6861,7 @@ fn check_row_selection_function(local_function: bool) -> anyhow::Result<()> {
         let output = graph.create_named_value(name, DataType::Int32, static_shape([3, width]));
         graph.add_output(output);
         let mut node = Node::new(NodeId(0), op, vec![Some(x)], vec![output]);
-        node.domain = ai_ggml::DOMAIN.into();
+        node.set_domain(ai_ggml::DOMAIN);
         node.attributes
             .insert(attribute.into(), Attribute::Int(value));
         if name == "top" {
@@ -6952,7 +6939,7 @@ fn ggml_geometry_metal() -> anyhow::Result<()> {
 
 fn check_geometry(provider: Arc<dyn onnx_runtime_ep_api::ExecutionProvider>) -> anyhow::Result<()> {
     let mut graph = Graph::new();
-    graph.opset_imports.insert(ai_ggml::DOMAIN.into(), 1);
+    graph.set_opset_import(ai_ggml::DOMAIN, 1);
     let x = graph.create_named_value("x", DataType::Float32, static_shape([3]));
     let h = graph.create_named_value("h", DataType::Float16, static_shape([2, 1, 3]));
     graph.add_input(x);
@@ -6994,7 +6981,7 @@ fn check_geometry(provider: Arc<dyn onnx_runtime_ep_api::ExecutionProvider>) -> 
         let out = graph.create_named_value(name, dtype, static_shape(shape));
         graph.add_output(out);
         let mut node = Node::new(NodeId(0), op, input, vec![out]);
-        node.domain = ai_ggml::DOMAIN.into();
+        node.set_domain(ai_ggml::DOMAIN);
         node.attributes.extend(
             attrs
                 .into_iter()
@@ -7075,7 +7062,7 @@ fn check_pad_upscale(
 ) -> anyhow::Result<()> {
     use ai_ggml::geometry::{PAD, UPSCALE};
     let mut graph = Graph::new();
-    graph.opset_imports.insert(ai_ggml::DOMAIN.into(), 1);
+    graph.set_opset_import(ai_ggml::DOMAIN, 1);
     let x = graph.create_named_value("x", DataType::Float32, static_shape([2, 3]));
     graph.add_input(x);
     let cases = [
@@ -7130,7 +7117,7 @@ fn check_pad_upscale(
             UPSCALE
         };
         let mut node = Node::new(NodeId(0), op, vec![Some(x)], vec![out]);
-        node.domain = ai_ggml::DOMAIN.into();
+        node.set_domain(ai_ggml::DOMAIN);
         if op == PAD {
             let pads = if name == "padded" {
                 vec![1, -1, 0, 2]
@@ -7202,7 +7189,7 @@ fn check_normalization_function(local_function: bool) -> anyhow::Result<()> {
     use half::bf16;
 
     let mut graph = Graph::new();
-    graph.opset_imports.insert(ai_ggml::DOMAIN.into(), 1);
+    graph.set_opset_import(ai_ggml::DOMAIN, 1);
     let shape = [1, 3, 4, 2];
     let x = graph.create_named_value("x", DataType::Float32, static_shape(shape));
     let w = graph.create_named_value("w", DataType::Float32, static_shape([2, 2]));
@@ -7263,7 +7250,7 @@ fn check_normalization_function(local_function: bool) -> anyhow::Result<()> {
         let output = graph.create_named_value(name, dtype, static_shape(size));
         graph.add_output(output);
         let mut node = Node::new(NodeId(0), op.name(), inputs, vec![output]);
-        node.domain = ai_ggml::DOMAIN.into();
+        node.set_domain(ai_ggml::DOMAIN);
         node.attributes
             .insert("epsilon".into(), Attribute::Float(epsilon));
         if op == GroupNorm {
@@ -7271,7 +7258,7 @@ fn check_normalization_function(local_function: bool) -> anyhow::Result<()> {
         }
         if op == RmsNormMul {
             let mut invalid = node.clone();
-            invalid.inputs[1] = Some(bf);
+            invalid.set_input(1, Some(bf));
             assert!(
                 ai_ggml::lower(&mut graph.clone(), &invalid)
                     .unwrap_err()
@@ -7352,7 +7339,7 @@ fn check_movement(
 ) -> anyhow::Result<()> {
     use ai_ggml::movement::*;
     let mut graph = Graph::new();
-    graph.opset_imports.insert(ai_ggml::DOMAIN.into(), 1);
+    graph.set_opset_import(ai_ggml::DOMAIN, 1);
     let x = graph.create_named_value("x", DataType::Float16, static_shape([2, 3, 2]));
     let perm = graph.create_named_value("perm", DataType::Float16, static_shape([2, 2, 3]));
     let a = graph.create_named_value("a", DataType::Uint8, static_shape([36]));
@@ -7365,7 +7352,7 @@ fn check_movement(
     }
     graph.add_output(perm);
     let mut node = Node::new(NodeId(0), PERMUTE, vec![Some(x)], vec![perm]);
-    node.domain = ai_ggml::DOMAIN.into();
+    node.set_domain(ai_ggml::DOMAIN);
     node.attributes
         .insert("axes".into(), Attribute::Ints(vec![1, 2, 0]));
     let mut invalid = node.clone();
@@ -7452,7 +7439,7 @@ fn check_movement(
         let out = graph.create_named_value(name, dtype, static_shape(dims));
         graph.add_output(out);
         let mut node = Node::new(NodeId(0), op, inputs, vec![out]);
-        node.domain = ai_ggml::DOMAIN.into();
+        node.set_domain(ai_ggml::DOMAIN);
         node.attributes
             .extend(attrs.into_iter().map(|(key, value)| (key.into(), value)));
         graph.insert_node(node);
@@ -7461,7 +7448,7 @@ fn check_movement(
         graph.create_named_value("long_out", DataType::Uint8, static_shape([blocks * 18]));
     graph.add_output(long_out);
     let mut long_dup = Node::new(NodeId(0), DUP, vec![Some(long)], vec![long_out]);
-    long_dup.domain = ai_ggml::DOMAIN.into();
+    long_dup.set_domain(ai_ggml::DOMAIN);
     long_dup
         .attributes
         .insert("format".into(), Attribute::String("gguf:q4_0".into()));
@@ -7543,7 +7530,7 @@ fn check_view_copy(
 ) -> anyhow::Result<()> {
     use ai_ggml::movement::{CPY, VIEW};
     let mut graph = Graph::new();
-    graph.opset_imports.insert(ai_ggml::DOMAIN.into(), 1);
+    graph.set_opset_import(ai_ggml::DOMAIN, 1);
     let x = graph.create_named_value("x", DataType::Float16, static_shape([4]));
     let dest = graph.create_named_value("dest", DataType::Float32, static_shape([2, 2]));
     let packed = graph.create_named_value("packed", DataType::Uint8, static_shape([72]));
@@ -7614,7 +7601,7 @@ fn check_view_copy(
         let y = graph.create_named_value(name, dtype, static_shape(dims));
         graph.add_output(y);
         let mut node = Node::new(NodeId(0), kind, inputs, vec![y]);
-        node.domain = ai_ggml::DOMAIN.into();
+        node.set_domain(ai_ggml::DOMAIN);
         node.attributes
             .extend(attrs.into_iter().map(|(n, v)| (n.into(), v)));
         if kind == VIEW {
@@ -7706,7 +7693,7 @@ fn check_quantizing_copy_function(local_function: bool) -> anyhow::Result<()> {
     .concat();
     for dtype in [DataType::Float32, DataType::Float16, DataType::BFloat16] {
         let mut graph = Graph::new();
-        graph.opset_imports.insert(ai_ggml::DOMAIN.into(), 1);
+        graph.set_opset_import(ai_ggml::DOMAIN, 1);
         let x = graph.create_named_value("x", dtype, static_shape([2, 32]));
         let b = graph.create_named_value("b", DataType::Uint8, static_shape([36]));
         let y = graph.create_named_value("y", DataType::Uint8, static_shape([36]));
@@ -7714,7 +7701,7 @@ fn check_quantizing_copy_function(local_function: bool) -> anyhow::Result<()> {
         graph.add_input(b);
         graph.add_output(y);
         let mut node = Node::new(NodeId(0), CPY, vec![Some(x), Some(b)], vec![y]);
-        node.domain = ai_ggml::DOMAIN.into();
+        node.set_domain(ai_ggml::DOMAIN);
         node.attributes
             .insert("format".into(), Attribute::String("gguf:q4_0".into()));
         node.attributes
@@ -8001,14 +7988,14 @@ fn check_unary_family(
             .filter(|(kind, _)| !direct_only || kind.direct())
             .collect();
         let mut graph = Graph::new();
-        graph.opset_imports.insert(ai_ggml::DOMAIN.into(), 1);
+        graph.set_opset_import(ai_ggml::DOMAIN, 1);
         let x = graph.create_named_value("x", dtype, static_shape([6]));
         graph.add_input(x);
         for &(kind, _) in &kinds {
             let y = graph.create_named_value(kind.name(), dtype, static_shape([6]));
             graph.add_output(y);
             let mut node = Node::new(NodeId(0), kind.name(), vec![Some(x)], vec![y]);
-            node.domain = ai_ggml::DOMAIN.into();
+            node.set_domain(ai_ggml::DOMAIN);
             if kind == Kind::Xielu {
                 node.attributes.extend(
                     [
@@ -8119,7 +8106,7 @@ fn check_activation_back(
         .zip(expected)
     {
         let mut graph = Graph::new();
-        graph.opset_imports.insert(ai_ggml::DOMAIN.into(), 1);
+        graph.set_opset_import(ai_ggml::DOMAIN, 1);
         let dy = graph.create_named_value("dy", dtype, static_shape([2, 3]));
         let x = graph.create_named_value("x", dtype, static_shape([2, 3]));
         graph.add_input(dy);
@@ -8128,11 +8115,11 @@ fn check_activation_back(
             let dx = graph.create_named_value(op, dtype, static_shape([2, 3]));
             graph.add_output(dx);
             let mut node = Node::new(NodeId(0), op, vec![Some(dy), Some(x)], vec![dx]);
-            node.domain = ai_ggml::DOMAIN.into();
+            node.set_domain(ai_ggml::DOMAIN);
             let mut invalid_graph = graph.clone();
             let wrong_dy = invalid_graph.create_value(dtype, static_shape([3, 2]));
             let mut invalid = node.clone();
-            invalid.inputs[0] = Some(wrong_dy);
+            invalid.set_input(0, Some(wrong_dy));
             let error =
                 ai_ggml::lower(&mut invalid_graph, &invalid).expect_err("reject mismatched DY");
             assert!(error.contains("DY and X with identical shape"), "{error}");
@@ -8185,13 +8172,13 @@ fn check_activation_back(
 #[test]
 fn ggml_repeat_back_cpu() -> anyhow::Result<()> {
     let mut graph = Graph::new();
-    graph.opset_imports.insert(ai_ggml::DOMAIN.into(), 1);
+    graph.set_opset_import(ai_ggml::DOMAIN, 1);
     let x = graph.create_named_value("x", DataType::Float32, static_shape([2, 4, 6]));
     let y = graph.create_named_value("y", DataType::Float32, static_shape([2, 3]));
     graph.add_input(x);
     graph.add_output(y);
     let mut node = Node::new(NodeId(0), ai_ggml::REPEAT_BACK, vec![Some(x)], vec![y]);
-    node.domain = ai_ggml::DOMAIN.into();
+    node.set_domain(ai_ggml::DOMAIN);
     node.attributes
         .insert("shape".into(), Attribute::Ints(vec![2, 4]));
     let error = ai_ggml::lower(&mut graph, &node).expect_err("reject fractional repeat factors");
@@ -8232,7 +8219,7 @@ fn check_softmax_back(
     provider: Arc<dyn onnx_runtime_ep_api::ExecutionProvider>,
 ) -> anyhow::Result<()> {
     let mut graph = Graph::new();
-    graph.opset_imports.insert(ai_ggml::DOMAIN.into(), 1);
+    graph.set_opset_import(ai_ggml::DOMAIN, 1);
     let dy = graph.create_named_value("dy", DataType::Float32, static_shape([2, 3]));
     let y = graph.create_named_value("y", DataType::Float32, static_shape([2, 3]));
     let dx = graph.create_named_value("dx", DataType::Float32, static_shape([2, 3]));
@@ -8245,7 +8232,7 @@ fn check_softmax_back(
         vec![Some(dy), Some(y)],
         vec![dx],
     );
-    node.domain = ai_ggml::DOMAIN.into();
+    node.set_domain(ai_ggml::DOMAIN);
     node.attributes
         .insert("scale".into(), Attribute::Float(0.625));
     node.attributes
@@ -8301,7 +8288,7 @@ fn check_packed_out_prod_reference(
         let bytes = 2 * 2 * 3 * 2 * block_bytes;
         let out_shape = [2, 2, 2, width];
         let mut graph = Graph::new();
-        graph.opset_imports.insert(ai_ggml::DOMAIN.into(), 1);
+        graph.set_opset_import(ai_ggml::DOMAIN, 1);
         let lhs = graph.create_named_value("a", DataType::Uint8, static_shape([bytes]));
         let rhs = graph.create_named_value("b", DataType::Float32, static_shape([2, 2, 3, 2]));
         let out = graph.create_named_value("y", DataType::Float32, static_shape(out_shape));
@@ -8314,7 +8301,7 @@ fn check_packed_out_prod_reference(
             vec![Some(lhs), Some(rhs)],
             vec![out],
         );
-        node.domain = ai_ggml::DOMAIN.into();
+        node.set_domain(ai_ggml::DOMAIN);
         node.attributes.insert(
             "format".into(),
             Attribute::String(format.name().as_bytes().to_vec()),
@@ -8382,7 +8369,7 @@ fn gguf_local_rms_norm_back_cpu() -> anyhow::Result<()> {
 
 fn check_rms_norm_back_function(local_function: bool) -> anyhow::Result<()> {
     let mut graph = Graph::new();
-    graph.opset_imports.insert(ai_ggml::DOMAIN.into(), 1);
+    graph.set_opset_import(ai_ggml::DOMAIN, 1);
     let dy = graph.create_named_value("dy", DataType::Float32, static_shape([2, 4]));
     let x = graph.create_named_value("x", DataType::Float32, static_shape([2, 4]));
     let dx = graph.create_named_value("dx", DataType::Float32, static_shape([2, 4]));
@@ -8395,14 +8382,14 @@ fn check_rms_norm_back_function(local_function: bool) -> anyhow::Result<()> {
         vec![Some(dy), Some(x)],
         vec![dx],
     );
-    node.domain = ai_ggml::DOMAIN.into();
+    node.set_domain(ai_ggml::DOMAIN);
     node.attributes
         .insert("epsilon".into(), Attribute::Float(0.25));
     let mut wrong = graph.clone();
-    node.inputs[1] = Some(wrong.create_value(DataType::Float32, static_shape([4, 2])));
+    node.set_input(1, Some(wrong.create_value(DataType::Float32, static_shape([4, 2]))));
     let error = ai_ggml::lower(&mut wrong, &node).expect_err("reject mismatched X");
     assert!(error.contains("matching DY shape"), "{error}");
-    node.inputs[1] = Some(x);
+    node.set_input(1, Some(x));
     graph.insert_node(node);
     let builder =
         InferenceSession::builder().execution_provider(Arc::new(CpuExecutionProvider::new()?));
@@ -8466,7 +8453,7 @@ fn check_get_rows_back_function(local_function: bool) -> anyhow::Result<()> {
         (DataType::Float16, 32768.0, 1.0),
     ] {
         let mut graph = Graph::new();
-        graph.opset_imports.insert(ai_ggml::DOMAIN.into(), 1);
+        graph.set_opset_import(ai_ggml::DOMAIN, 1);
         let dy = graph.create_named_value("dy", dtype, static_shape([4, 2]));
         let rows = graph.create_named_value("ids", DataType::Int32, static_shape([4]));
         let dx = graph.create_named_value("dx", DataType::Float32, static_shape([3, 2]));
@@ -8479,7 +8466,7 @@ fn check_get_rows_back_function(local_function: bool) -> anyhow::Result<()> {
             vec![Some(dy), Some(rows)],
             vec![dx],
         );
-        node.domain = ai_ggml::DOMAIN.into();
+        node.set_domain(ai_ggml::DOMAIN);
         node.attributes.insert("rows".into(), Attribute::Int(3));
         graph.insert_node(node);
         let builder =
@@ -8542,7 +8529,7 @@ fn check_cross_entropy(
     provider: Arc<dyn onnx_runtime_ep_api::ExecutionProvider>,
 ) -> anyhow::Result<()> {
     let mut graph = Graph::new();
-    graph.opset_imports.insert(ai_ggml::DOMAIN.into(), 1);
+    graph.set_opset_import(ai_ggml::DOMAIN, 1);
     let x = graph.create_named_value("x", DataType::Float32, static_shape([2, 2, 3]));
     let labels = graph.create_named_value("labels", DataType::Float32, static_shape([2, 2, 3]));
     let dy = graph.create_named_value("dy", DataType::Float32, static_shape([1]));
@@ -8565,11 +8552,11 @@ fn check_cross_entropy(
     ] {
         graph.add_output(out);
         let mut node = Node::new(NodeId(0), op, inputs, vec![out]);
-        node.domain = ai_ggml::DOMAIN.into();
+        node.set_domain(ai_ggml::DOMAIN);
         if op == ai_ggml::CROSS_ENTROPY_LOSS_BACK {
             let mut invalid = graph.clone();
             let mut wrong_grad = node.clone();
-            wrong_grad.inputs[0] = Some(invalid.create_value(DataType::Float32, static_shape([2])));
+            wrong_grad.set_input(0, Some(invalid.create_value(DataType::Float32, static_shape([2]))));
             let error = ai_ggml::lower(&mut invalid, &wrong_grad).expect_err("reject nonscalar DY");
             assert!(error.contains("DY with scalar or [1] shape"), "{error}");
         }
@@ -8633,7 +8620,7 @@ fn gguf_local_pool_2d_back_cpu() -> anyhow::Result<()> {
 
 fn check_pool_2d_back_function(local_function: bool) -> anyhow::Result<()> {
     let mut graph = Graph::new();
-    graph.opset_imports.insert(ai_ggml::DOMAIN.into(), 1);
+    graph.set_opset_import(ai_ggml::DOMAIN, 1);
     let dy = graph.create_named_value("dy", DataType::Float32, static_shape([2, 1, 4]));
     let x = graph.create_named_value("x", DataType::Float32, static_shape([2, 2, 3]));
     graph.add_input(dy);
@@ -8647,7 +8634,7 @@ fn check_pool_2d_back_function(local_function: bool) -> anyhow::Result<()> {
             vec![Some(dy), Some(x)],
             vec![dx],
         );
-        node.domain = ai_ggml::DOMAIN.into();
+        node.set_domain(ai_ggml::DOMAIN);
         node.attributes
             .insert("mode".into(), Attribute::String(mode.as_bytes().to_vec()));
         node.attributes
@@ -8715,7 +8702,7 @@ fn check_im2col_back_function(local_function: bool) -> anyhow::Result<()> {
     ] {
         let two_dimensional = target.len() == 4;
         let mut graph = Graph::new();
-        graph.opset_imports.insert(ai_ggml::DOMAIN.into(), 1);
+        graph.set_opset_import(ai_ggml::DOMAIN, 1);
         let dy = graph.create_named_value(
             "dy",
             DataType::Float32,
@@ -8729,7 +8716,7 @@ fn check_im2col_back_function(local_function: bool) -> anyhow::Result<()> {
         graph.add_input(dy);
         graph.add_output(dx);
         let mut node = Node::new(NodeId(0), ai_ggml::IM2COL_BACK, vec![Some(dy)], vec![dx]);
-        node.domain = ai_ggml::DOMAIN.into();
+        node.set_domain(ai_ggml::DOMAIN);
         let spatial = |h, w| Attribute::Ints(if two_dimensional { vec![h, w] } else { vec![w] });
         node.attributes.extend([
             (
@@ -8814,7 +8801,7 @@ fn check_optimizer_steps(
         let is_adamw = op == ai_ggml::OPT_STEP_ADAMW;
         let param_count = if is_adamw { 7 } else { 2 };
         let mut graph = Graph::new();
-        graph.opset_imports.insert(ai_ggml::DOMAIN.into(), 1);
+        graph.set_opset_import(ai_ggml::DOMAIN, 1);
         let mut inputs = Vec::new();
         let mut input_names = vec!["w", "g"];
         if is_adamw {
@@ -8840,10 +8827,10 @@ fn check_optimizer_steps(
             outputs.push(id);
         }
         let mut node = Node::new(NodeId(0), op, inputs, outputs);
-        node.domain = ai_ggml::DOMAIN.into();
+        node.set_domain(ai_ggml::DOMAIN);
         if is_adamw {
             let mut invalid = node.clone();
-            invalid.outputs.pop();
+            invalid.pop_output();
             let error =
                 ai_ggml::lower(&mut graph, &invalid).expect_err("require both moment outputs");
             assert!(error.contains("M_next, V_next"), "{error}");
@@ -8951,7 +8938,7 @@ fn check_dense_get_rows(
                 DataType::Float32
             };
             let mut graph = Graph::new();
-            graph.opset_imports.insert(ai_ggml::DOMAIN.into(), 1);
+            graph.set_opset_import(ai_ggml::DOMAIN, 1);
             let bank =
                 graph.create_named_value("w", dtype, static_shape(bank_shape.iter().copied()));
             let rows = graph.create_named_value(
@@ -8970,14 +8957,14 @@ fn check_dense_get_rows(
                 vec![Some(bank), Some(rows)],
                 vec![out],
             );
-            node.domain = ai_ggml::DOMAIN.into();
+            node.set_domain(ai_ggml::DOMAIN);
             if rank == 4 {
                 let wrong = graph.create_value(DataType::Int32, static_shape([1, 2, 2]));
-                node.inputs[1] = Some(wrong);
+                node.set_input(1, Some(wrong));
                 let error =
                     ai_ggml::lower(&mut graph, &node).expect_err("reject mismatched batch axes");
                 assert!(error.contains("followed by a selection axis"), "{error}");
-                node.inputs[1] = Some(rows);
+                node.set_input(1, Some(rows));
             }
             graph.insert_node(node);
             let elements = bank_shape.iter().product::<usize>();
@@ -9051,7 +9038,7 @@ fn check_batched_packed_get_rows(
             .flat_map(|row| [0, 60].into_iter().chain([(row as u8 + 1) * 17; 16]))
             .collect();
         let mut graph = Graph::new();
-        graph.opset_imports.insert(ai_ggml::DOMAIN.into(), 1);
+        graph.set_opset_import(ai_ggml::DOMAIN, 1);
         let w = graph.create_named_value("w", DataType::Uint8, static_shape([bytes.len()]));
         let ids = graph.create_named_value(
             "ids",
@@ -9069,7 +9056,7 @@ fn check_batched_packed_get_rows(
             vec![Some(w), Some(ids)],
             vec![y],
         );
-        node.domain = ai_ggml::DOMAIN.into();
+        node.set_domain(ai_ggml::DOMAIN);
         node.attributes
             .insert("format".into(), Attribute::String(b"gguf:q4_0".to_vec()));
         node.attributes.insert(
@@ -9189,7 +9176,7 @@ fn check_batched_packed_get_rows_reference(
             };
             for &dtype in dtypes {
                 let mut graph = Graph::new();
-                graph.opset_imports.insert(ai_ggml::DOMAIN.into(), 1);
+                graph.set_opset_import(ai_ggml::DOMAIN, 1);
                 let bank = graph.create_named_value("w", w.dtype, static_shape([packed.len()]));
                 let rows = graph.create_named_value(
                     "ids",
@@ -9210,7 +9197,7 @@ fn check_batched_packed_get_rows_reference(
                     vec![Some(bank), Some(rows)],
                     vec![out],
                 );
-                node.domain = ai_ggml::DOMAIN.into();
+                node.set_domain(ai_ggml::DOMAIN);
                 node.attributes.extend([
                     (
                         "format".into(),
@@ -9323,7 +9310,7 @@ fn check_dense_mul_mat(
     ];
     for dtype in [DataType::Float32, DataType::Float16, DataType::BFloat16] {
         let mut graph = Graph::new();
-        graph.opset_imports.insert(ai_ggml::DOMAIN.into(), 1);
+        graph.set_opset_import(ai_ggml::DOMAIN, 1);
         let x = graph.create_named_value("x", DataType::Float32, static_shape(x_shape));
         let w = graph.create_named_value("w", dtype, static_shape(w_shape));
         let y = graph.create_named_value("y", DataType::Float32, static_shape(y_shape));
@@ -9331,7 +9318,7 @@ fn check_dense_mul_mat(
         graph.add_input(w);
         graph.add_output(y);
         let mut node = Node::new(NodeId(0), ai_ggml::MUL_MAT, vec![Some(x), Some(w)], vec![y]);
-        node.domain = ai_ggml::DOMAIN.into();
+        node.set_domain(ai_ggml::DOMAIN);
         let mut invalid = graph.clone();
         invalid
             .value_mut(w)
@@ -9428,7 +9415,7 @@ fn check_dense_mul_mat_id(
     });
     for (extended, dtype) in cases {
         let mut graph = Graph::new();
-        graph.opset_imports.insert(ai_ggml::DOMAIN.into(), 1);
+        graph.set_opset_import(ai_ggml::DOMAIN, 1);
         let a = graph.create_named_value("x", DataType::Float32, static_shape(x_shape));
         let w = graph.create_named_value("w", dtype, static_shape([2, 2, 3]));
         let ids = graph.create_named_value("ids", DataType::Int32, static_shape([2, 4]));
@@ -9453,7 +9440,7 @@ fn check_dense_mul_mat_id(
             inputs,
             vec![y],
         );
-        node.domain = ai_ggml::DOMAIN.into();
+        node.set_domain(ai_ggml::DOMAIN);
         graph.insert_node(node);
         let bytes: Vec<_> = weights
             .into_iter()
@@ -9686,7 +9673,7 @@ fn check_flash_attn_back(
         .collect::<Result<Vec<_>, _>>()?;
     for (masked, expected) in expected.into_iter().enumerate() {
         let mut graph = Graph::new();
-        graph.opset_imports.insert(ai_ggml::DOMAIN.into(), 1);
+        graph.set_opset_import(ai_ggml::DOMAIN, 1);
         let inputs_wire = names
             .iter()
             .zip(shapes)
@@ -9711,7 +9698,7 @@ fn check_flash_attn_back(
             inputs_wire,
             outputs_wire,
         );
-        node.domain = ai_ggml::DOMAIN.into();
+        node.set_domain(ai_ggml::DOMAIN);
         node.attributes
             .insert("masked".into(), Attribute::Int(masked as i64));
         graph.insert_node(node);
@@ -9791,7 +9778,7 @@ fn ggml_mul_mat_q8_activation_cpu() -> anyhow::Result<()> {
             (vec![1, 2, 2, 64], vec![1, 2, 2, 2]),
         ] {
             let mut graph = Graph::new();
-            graph.opset_imports.insert(ai_ggml::DOMAIN.into(), 1);
+            graph.set_opset_import(ai_ggml::DOMAIN, 1);
             let x = graph.create_named_value(
                 "x",
                 DataType::Float32,
@@ -9819,7 +9806,7 @@ fn ggml_mul_mat_q8_activation_cpu() -> anyhow::Result<()> {
                     vec![Some(x), Some(w)],
                     vec![output],
                 );
-                node.domain = ai_ggml::DOMAIN.into();
+                node.set_domain(ai_ggml::DOMAIN);
                 node.attributes.extend([
                     ("format".into(), Attribute::String(format.into())),
                     ("shape".into(), Attribute::Ints(vec![2, 64])),
@@ -9868,7 +9855,7 @@ fn gguf_local_q8_activation_checkpoint_boundary_cpu() -> anyhow::Result<()> {
 
 fn check_ggml_q8_activation_checkpoint_boundary_cpu(local_function: bool) -> anyhow::Result<()> {
     let mut graph = Graph::new();
-    graph.opset_imports.insert(ai_ggml::DOMAIN.into(), 1);
+    graph.set_opset_import(ai_ggml::DOMAIN, 1);
     let x = graph.create_named_value("x", DataType::Float32, static_shape([2, 32]));
     let w = graph.create_named_value("w", DataType::Uint8, static_shape([34]));
     let y = graph.create_named_value("y", DataType::Float32, static_shape([2, 1]));
@@ -9876,7 +9863,7 @@ fn check_ggml_q8_activation_checkpoint_boundary_cpu(local_function: bool) -> any
     graph.add_input(w);
     graph.add_output(y);
     let mut node = Node::new(NodeId(0), ai_ggml::MUL_MAT, vec![Some(x), Some(w)], vec![y]);
-    node.domain = ai_ggml::DOMAIN.into();
+    node.set_domain(ai_ggml::DOMAIN);
     node.attributes.extend([
         ("format".into(), Attribute::String(b"gguf:q8_0".to_vec())),
         ("shape".into(), Attribute::Ints(vec![1, 32])),
@@ -10003,7 +9990,7 @@ fn check_ggml_mul_mat_id_q8_activation_cpu(local_function: bool) -> anyhow::Resu
             .collect::<Vec<_>>();
         let w = Tensor::from_raw(DataType::Uint8, vec![packed.len()], &packed)?;
         let mut graph = Graph::new();
-        graph.opset_imports.insert(ai_ggml::DOMAIN.into(), 1);
+        graph.set_opset_import(ai_ggml::DOMAIN, 1);
         let x_id = graph.create_named_value("x", DataType::Float32, static_shape([2, 2, 64]));
         let w_id = graph.create_named_value("w", DataType::Uint8, static_shape([packed.len()]));
         let ids_id = graph.create_named_value("ids", DataType::Int64, static_shape([2, 4]));
@@ -10028,7 +10015,7 @@ fn check_ggml_mul_mat_id_q8_activation_cpu(local_function: bool) -> anyhow::Resu
                 inputs.push(Some(scale_id));
             }
             let mut node = Node::new(NodeId(0), op, inputs, vec![output]);
-            node.domain = ai_ggml::DOMAIN.into();
+            node.set_domain(ai_ggml::DOMAIN);
             node.attributes.extend([
                 ("format".into(), Attribute::String(format.into())),
                 ("shape".into(), Attribute::Ints(vec![2, 2, 64])),
@@ -10099,13 +10086,13 @@ fn gguf_local_scale_cpu() -> anyhow::Result<()> {
     use prost::Message;
 
     let mut graph = Graph::new();
-    graph.opset_imports.insert(ai_ggml::DOMAIN.into(), 1);
+    graph.set_opset_import(ai_ggml::DOMAIN, 1);
     let x = graph.create_named_value("x", DataType::Float32, static_shape([2]));
     let y = graph.create_named_value("y", DataType::Float32, static_shape([2]));
     graph.add_input(x);
     graph.add_output(y);
     let mut call = Node::new(NodeId(0), ai_ggml::SCALE, vec![Some(x)], vec![y]);
-    call.domain = ai_ggml::DOMAIN.into();
+    call.set_domain(ai_ggml::DOMAIN);
     call.attributes
         .insert("scale".into(), Attribute::Float(2.0));
     graph.insert_node(call);
@@ -10179,8 +10166,8 @@ fn check_gguf_local_mul_mat(
     use onnx_runtime_loader::{Model, encode_gguf_model};
 
     let mut graph = Graph::new();
-    graph.opset_imports.insert(ai_ggml::DOMAIN.into(), 1);
-    graph.opset_imports.insert(String::new(), 29);
+    graph.set_opset_import(ai_ggml::DOMAIN, 1);
+    graph.set_opset_import(String::new(), 29);
     let depth = if dynamic_depth {
         onnx_runtime_ir::Dim::Symbolic(graph.intern_symbol("depth"))
     } else {
@@ -10197,7 +10184,7 @@ fn check_gguf_local_mul_mat(
     graph.add_input(w);
     graph.add_output(y);
     let mut call = Node::new(NodeId(0), ai_ggml::MUL_MAT, vec![Some(x), Some(w)], vec![y]);
-    call.domain = ai_ggml::DOMAIN.into();
+    call.set_domain(ai_ggml::DOMAIN);
     call.attributes
         .insert("format".into(), Attribute::String(b"gguf:q8_0".to_vec()));
     call.attributes
@@ -10210,21 +10197,21 @@ fn check_gguf_local_mul_mat(
         .build()?;
     let claimed_call = session
         .graph()
-        .nodes
+        .nodes()
         .values()
         .filter_map(onnx_runtime_session::plugin_interop::plugin_shape_graph)
-        .flat_map(|body| body.nodes.values())
+        .flat_map(|body| body.nodes().values())
         .any(|node| {
-            node.domain == gguf_functions::DOMAIN && node.op_type == gguf_functions::PACKED_MUL_MAT
+            node.domain() == gguf_functions::DOMAIN && node.op_type == gguf_functions::PACKED_MUL_MAT
         });
     assert_eq!(claimed_call, direct);
     if !direct {
         assert!(
             session
                 .graph()
-                .nodes
+                .nodes()
                 .values()
-                .all(|node| node.domain != gguf_functions::DOMAIN)
+                .all(|node| node.domain() != gguf_functions::DOMAIN)
         );
     }
     let x = Tensor::from_f32(&[1, 32], &[1.; 32])?;
@@ -10262,8 +10249,8 @@ fn check_gguf_local_expert_mlp(
 ) -> anyhow::Result<()> {
     use onnx_runtime_loader::{Model, encode_gguf_model};
     let mut graph = Graph::new();
-    graph.opset_imports.insert(ai_ggml::DOMAIN.into(), 1);
-    graph.opset_imports.insert(String::new(), 29);
+    graph.set_opset_import(ai_ggml::DOMAIN, 1);
+    graph.set_opset_import(String::new(), 29);
     let shape: &[usize] = if slotwise { &[1, 2, 32] } else { &[1, 32] };
     let x = graph.create_named_value("x", DataType::Float32, static_shape(shape.iter().copied()));
     let gate = graph.create_named_value("gate", DataType::Uint8, static_shape([2176]));
@@ -10283,7 +10270,7 @@ fn check_gguf_local_expert_mlp(
         inputs.into_iter().map(Some).collect(),
         vec![y],
     );
-    call.domain = ai_ggml::DOMAIN.into();
+    call.set_domain(ai_ggml::DOMAIN);
     for key in ["format", "up_format", "down_format"] {
         call.attributes
             .insert(key.into(), Attribute::String(b"gguf:q8_0".to_vec()));
@@ -10302,8 +10289,9 @@ fn check_gguf_local_expert_mlp(
             graph.add_output(value);
             let mut projection = call.clone();
             projection.op_type = op.into();
-            projection.inputs.truncate(ports);
-            projection.outputs = vec![Some(value)];
+            let proj_inputs = projection.inputs()[..ports].to_vec();
+            projection.set_inputs(proj_inputs);
+            projection.set_outputs(vec![Some(value)]);
             projection.attributes.remove("mixture_selections");
             if ports == 4 {
                 projection.attributes.remove("down_format");
@@ -10327,12 +10315,12 @@ fn check_gguf_local_expert_mlp(
         .build()?;
     let claimed = session
         .graph()
-        .nodes
+        .nodes()
         .values()
         .filter_map(onnx_runtime_session::plugin_interop::plugin_shape_graph)
-        .flat_map(|body| body.nodes.values())
+        .flat_map(|body| body.nodes().values())
         .any(|node| {
-            node.domain == onnx_runtime_ir::gguf_functions::DOMAIN
+            node.domain() == onnx_runtime_ir::gguf_functions::DOMAIN
                 && node.op_type == onnx_runtime_ir::gguf_functions::PACKED_EXPERT_MLP
         });
     assert_eq!(claimed, direct);
@@ -10382,7 +10370,7 @@ fn check_gguf_local_grouped_projection(
     direct: bool,
 ) -> anyhow::Result<()> {
     let mut graph = Graph::new();
-    graph.opset_imports.insert(ai_ggml::DOMAIN.into(), 1);
+    graph.set_opset_import(ai_ggml::DOMAIN, 1);
     let x = graph.create_named_value("x", DataType::Float32, static_shape([1, 32]));
     let gate = graph.create_named_value("gate", DataType::Uint8, static_shape([68]));
     let ids = graph.create_named_value("ids", DataType::Int32, static_shape([1, 2]));
@@ -10401,7 +10389,7 @@ fn check_gguf_local_grouped_projection(
             inputs.push(Some(up));
         }
         let mut projection = Node::new(NodeId(0), op, inputs, vec![value]);
-        projection.domain = ai_ggml::DOMAIN.into();
+        projection.set_domain(ai_ggml::DOMAIN);
         projection.attributes.extend([
             ("format".into(), Attribute::String(b"gguf:q8_0".to_vec())),
             ("shape".into(), Attribute::Ints(vec![2, 1, 32])),
@@ -10427,11 +10415,11 @@ fn check_gguf_local_grouped_projection(
         .build()?;
     let claimed = session
         .graph()
-        .nodes
+        .nodes()
         .values()
         .filter_map(onnx_runtime_session::plugin_interop::plugin_shape_graph)
-        .flat_map(|body| body.nodes.values())
-        .filter(|node| node.domain == "pkg.gguf")
+        .flat_map(|body| body.nodes().values())
+        .filter(|node| node.domain() == "pkg.gguf")
         .count();
     assert_eq!(claimed, if direct { 2 } else { 0 });
     let block = |code| [0, 60].into_iter().chain([code; 32]).collect::<Vec<_>>();
@@ -10454,7 +10442,7 @@ fn check_gguf_local_grouped_projection(
 #[test]
 fn gguf_local_set_rows_cpu() -> anyhow::Result<()> {
     let mut graph = Graph::new();
-    graph.opset_imports.insert(ai_ggml::DOMAIN.into(), 1);
+    graph.set_opset_import(ai_ggml::DOMAIN, 1);
     let cache = graph.create_named_value("cache", DataType::Float32, static_shape([3, 2]));
     let ids = graph.create_named_value("ids", DataType::Int64, static_shape([2, 1]));
     let update = graph.create_named_value("update", DataType::Float32, static_shape([2, 2]));
@@ -10469,7 +10457,7 @@ fn gguf_local_set_rows_cpu() -> anyhow::Result<()> {
         vec![Some(cache), Some(ids), Some(update)],
         vec![out],
     );
-    call.domain = ai_ggml::DOMAIN.into();
+    call.set_domain(ai_ggml::DOMAIN);
     graph.insert_node(call);
     let (bytes, model) = encode_checked_gguf(&graph)?;
     assert!(

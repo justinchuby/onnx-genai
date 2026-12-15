@@ -325,7 +325,7 @@ mod tests {
 
     fn tiny_model() -> OnnxModel {
         let mut graph = Graph::new();
-        graph.opset_imports.insert(String::new(), 21);
+        graph.set_opset_import(String::new(), 21);
         let x = graph.create_named_value("X", DataType::Float32, static_shape([1]));
         let y = graph.create_named_value("Y", DataType::Float32, static_shape([1]));
         let z = graph.create_named_value("Z", DataType::Float32, static_shape([1]));

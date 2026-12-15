@@ -261,7 +261,7 @@ fn ratio128_carry_for_positions(start: usize, count: usize) -> HostTensor {
 
 fn ratio128_node(inputs: &[HostTensor], next_records: usize) -> (Graph, NodeId) {
     let mut graph = Graph::new();
-    graph.opset_imports.insert(DOMAIN.into(), 1);
+    graph.set_opset_import(DOMAIN, 1);
     let names = [
         "query",
         "current_kv",
@@ -314,7 +314,7 @@ fn ratio128_node(inputs: &[HostTensor], next_records: usize) -> (Graph, NodeId) 
         node_inputs,
         outputs.clone(),
     );
-    node.domain = DOMAIN.into();
+    node.set_domain(DOMAIN);
     node.attributes
         .insert("num_heads".into(), Attribute::Int(1));
     node.attributes
@@ -351,8 +351,8 @@ fn ratio128_node_with_bias(
         static_shape(bias.shape.iter().copied()),
     );
     graph.add_input(attention_bias);
-    graph.node_mut(node).inputs.resize(19, None);
-    graph.node_mut(node).inputs.push(Some(attention_bias));
+    graph.resize_inputs(node, 19);
+    graph.push_input(node, Some(attention_bias));
     (graph, node)
 }
 
@@ -444,7 +444,7 @@ fn ratio4_inputs() -> Vec<HostTensor> {
 
 fn ratio4_node(inputs: &[HostTensor]) -> (Graph, NodeId) {
     let mut graph = Graph::new();
-    graph.opset_imports.insert(DOMAIN.into(), 1);
+    graph.set_opset_import(DOMAIN, 1);
     let names = [
         "query",
         "current_kv",
@@ -518,7 +518,7 @@ fn ratio4_node(inputs: &[HostTensor]) -> (Graph, NodeId) {
         node_inputs,
         outputs.clone(),
     );
-    node.domain = DOMAIN.into();
+    node.set_domain(DOMAIN);
     node.attributes
         .insert("num_heads".into(), Attribute::Int(1));
     node.attributes
@@ -561,8 +561,8 @@ fn ratio4_node_with_bias(inputs: &[HostTensor], bias: &HostTensor) -> (Graph, No
         static_shape(bias.shape.iter().copied()),
     );
     graph.add_input(value);
-    graph.node_mut(node).inputs.resize(19, None);
-    graph.node_mut(node).inputs.push(Some(value));
+    graph.resize_inputs(node, 19);
+    graph.push_input(node, Some(value));
     (graph, node)
 }
 
@@ -575,10 +575,12 @@ fn ratio4_node_with_bias(inputs: &[HostTensor], bias: &HostTensor) -> (Graph, No
 fn ratio4_node_five_outputs(inputs: &[HostTensor]) -> (Graph, NodeId) {
     let (mut graph, node) = ratio4_node(inputs);
     let dropped = graph
-        .node_mut(node)
-        .outputs
-        .pop()
+        .node(node)
+        .outputs()
+        .last()
+        .copied()
         .expect("ratio4_node builds 6 outputs");
+    graph.truncate_outputs(node, graph.node(node).outputs().len() - 1);
     if let Some(dropped) = dropped
         && let Some(index) = graph.outputs().iter().position(|&value| value == dropped)
     {
@@ -1106,7 +1108,7 @@ fn ratio128_fp8_decode_capture_replay_matches_cpu() {
 /// f32 `[batch, next_records, DIM]`.
 fn ratio128_node_f32(inputs: &[HostTensor], next_records: usize) -> (Graph, NodeId) {
     let mut graph = Graph::new();
-    graph.opset_imports.insert(DOMAIN.into(), 1);
+    graph.set_opset_import(DOMAIN, 1);
     let names = [
         "query",
         "current_kv",
@@ -1159,7 +1161,7 @@ fn ratio128_node_f32(inputs: &[HostTensor], next_records: usize) -> (Graph, Node
         node_inputs,
         outputs.clone(),
     );
-    node.domain = DOMAIN.into();
+    node.set_domain(DOMAIN);
     node.attributes
         .insert("num_heads".into(), Attribute::Int(1));
     node.attributes
@@ -1503,7 +1505,7 @@ fn ratio4_node_topk(inputs: &[HostTensor], index_topk: usize) -> (Graph, NodeId)
     let topk = index_topk.min(next_records);
     graph
         .node_mut(node)
-        .attributes
+        .attributes_mut()
         .insert("index_topk".into(), Attribute::Int(index_topk as i64));
     // Re-point `selected_indices` (output 5) at a value with the correct top-k
     // width. The other outputs already match `records` from `ratio4_node`.
@@ -1512,7 +1514,7 @@ fn ratio4_node_topk(inputs: &[HostTensor], index_topk: usize) -> (Graph, NodeId)
         DataType::Int32,
         static_shape([1, RATIO4_INDEX_HEADS, sequence, topk]),
     );
-    graph.node_mut(node).outputs[5] = Some(selected);
+    graph.replace_output(node, 5, Some(selected));
     let _ = records;
     (graph, node)
 }
@@ -1858,7 +1860,7 @@ fn ratio4_five_output_fused_attention_falls_back_to_host_oracle_bit_exact() {
         let gpu = run_gpu(&ep, &graph, node, &inputs, &specs).expect("CUDA ratio-4 CSA");
         let layer = ep
             .csa_metrics()
-            .layer(graph.node(node).id.0 as u64)
+            .layer(graph.node(node).id().0 as u64)
             .expect("5-output decode must record §8 metrics");
         assert_eq!(
             layer.mode,
@@ -1943,9 +1945,9 @@ fn supports_op_rejects_unsupported_configs() {
 
     // Unsupported compression_ratio (only 4 and 128 are frozen) → rejected.
     let (mut graph_bad, node_bad) = ratio128_node(&inputs, 0);
-    let node_ref = graph_bad.node_mut(node_bad);
+    let mut node_ref = graph_bad.node_mut(node_bad);
     node_ref
-        .attributes
+        .attributes_mut()
         .insert("compression_ratio".into(), Attribute::Int(8));
     let model_bad = Model::new(&graph_bad);
     assert!(
@@ -1964,7 +1966,7 @@ fn supports_op_rejects_unsupported_configs() {
 
     // Unsupported cache_format string → rejected.
     let (mut graph_fmt, node_fmt) = ratio128_node(&inputs, 0);
-    graph_fmt.node_mut(node_fmt).attributes.insert(
+    graph_fmt.node_mut(node_fmt).attributes_mut().insert(
         "cache_format".into(),
         Attribute::String("int4_block16".as_bytes().to_vec()),
     );
@@ -2026,7 +2028,7 @@ fn supports_op_rejects_ratio4_non_128_index_head_dim() {
     let (mut graph, node) = ratio4_node(&inputs);
     graph
         .node_mut(node)
-        .attributes
+        .attributes_mut()
         .insert("index_head_dim".into(), Attribute::Int(64));
     let (shapes, dtypes) = claim_metadata(&inputs);
     assert!(
@@ -2047,7 +2049,7 @@ fn supports_op_rejects_ratio4_missing_index_inputs() {
     let ep = require_cuda();
     let inputs = ratio4_inputs();
     let (mut graph, node) = ratio4_node(&inputs);
-    graph.node_mut(node).inputs.truncate(11);
+    graph.truncate_inputs(node, 11);
     let (mut shapes, mut dtypes) = claim_metadata(&inputs);
     shapes.truncate(11);
     dtypes.truncate(11);
@@ -2069,7 +2071,7 @@ fn supports_op_rejects_ratio4_wrong_output_count() {
     let ep = require_cuda();
     let inputs = ratio4_inputs();
     let (mut graph, node) = ratio4_node(&inputs);
-    graph.node_mut(node).outputs.truncate(4);
+    graph.truncate_outputs(node, 4);
     let (shapes, dtypes) = claim_metadata(&inputs);
     assert!(
         matches!(
@@ -2096,7 +2098,7 @@ fn supports_op_rejects_ratio128_fp4_cache_format() {
     };
     let inputs = ratio128_inputs(1, 0, 0, 1, 1, &ape, &norm, &sink, &state);
     let (mut graph, node) = ratio128_node(&inputs, 0);
-    graph.node_mut(node).attributes.insert(
+    graph.node_mut(node).attributes_mut().insert(
         "cache_format".into(),
         Attribute::String("fp4_e2m1_block32".as_bytes().to_vec()),
     );
@@ -2132,7 +2134,7 @@ fn supports_op_rejects_ratio128_ratio4_only_input() {
         static_shape([1, 1, 1, RATIO4_INDEX_DIM]),
     );
     graph.add_input(index_query);
-    graph.node_mut(node).inputs.push(Some(index_query));
+    graph.push_input(node, Some(index_query));
     let (mut shapes, mut dtypes) = claim_metadata(&inputs);
     shapes.push(static_shape([1, 1, 1, RATIO4_INDEX_DIM]));
     dtypes.push(DataType::Float32);
@@ -2222,7 +2224,7 @@ fn supports_op_claims_omitted_ratio128_attention_bias() {
     };
     let inputs = ratio128_inputs(1, 0, 0, 1, 1, &ape, &norm, &sink, &state);
     let (mut graph, node) = ratio128_node(&inputs, 0);
-    graph.node_mut(node).inputs.resize(20, None);
+    graph.resize_inputs(node, 20);
     let (mut shapes, mut dtypes) = claim_metadata(&inputs);
     shapes.resize(20, Vec::new());
     dtypes.resize(20, DataType::Undefined);
@@ -3191,7 +3193,7 @@ fn ratio4_device_default_populates_observability_metrics() {
     let specs = ratio4_topk_output_specs(1, (PREFILL + 1) / RATIO4, 1);
     run_gpu(&ep, &graph, node, &decode, &specs).expect("device decode");
 
-    let layer_id = graph.node(node).id.0 as u64;
+    let layer_id = graph.node(node).id().0 as u64;
     let layer = ep
         .csa_metrics()
         .layer(layer_id)

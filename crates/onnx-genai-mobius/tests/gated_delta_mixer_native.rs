@@ -518,7 +518,7 @@ fn gated_rms_f32_uses_canonical_normalization() {
     let graph = builder.finish().unwrap();
     let weighted = graph.node(graph.value(graph.outputs()[1]).producer().unwrap());
     assert_eq!(weighted.op_type, "RMSNormalization");
-    assert_eq!(weighted.inputs[0], Some(graph.inputs()[0]));
+    assert_eq!(weighted.inputs()[0], Some(graph.inputs()[0]));
 }
 
 // Observe the actual reusable semantic stage; end-to-end projection tolerance

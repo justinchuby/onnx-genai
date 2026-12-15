@@ -18,14 +18,14 @@ pub(super) fn validate_graph_metadata_output_shapes(
     let fail = |detail: String| {
         SessionError::Ep(EpError::KernelFailed(format!(
             "provider '{provider}' graph node #{} ('{}') metadata output shapes: {detail}",
-            node.id.0, node.op_type,
+            node.id().0, node.op_type,
         )))
     };
-    if shapes.len() != node.outputs.len() {
+    if shapes.len() != node.outputs().len() {
         return Err(fail(format!(
             "kernel returned {} output slots, expected {}; preserve every positional output slot, including omitted outputs",
             shapes.len(),
-            node.outputs.len(),
+            node.outputs().len(),
         )));
     }
     // Keep already declared symbolic equalities local to this boundary. The
@@ -59,8 +59,8 @@ pub(super) fn validate_graph_metadata_output_shapes(
             }
         }
     }
-    let mut present = Vec::with_capacity(node.outputs.len());
-    for (slot, (output, shape)) in node.outputs.iter().zip(shapes).enumerate() {
+    let mut present = Vec::with_capacity(node.outputs().len());
+    for (slot, (output, shape)) in node.outputs().iter().zip(shapes).enumerate() {
         let Some(output) = output else {
             continue;
         };
@@ -295,8 +295,8 @@ impl Executor {
         let (is_control_flow, is_sequence, _span) = {
             let node = self.graph.node(self.plan[pi].node_id);
             let is_control_flow =
-                !self.plan[pi].graph_kernel && is_control_flow_op(&node.op_type, &node.domain);
-            let is_sequence = is_sequence_op(&node.op_type, &node.domain);
+                !self.plan[pi].graph_kernel && is_control_flow_op(&node.op_type, node.domain());
+            let is_sequence = is_sequence_op(&node.op_type, node.domain());
             // Open the span only when tracing is live so an untraced decode step
             // never allocates a span name or touches the thread-local span stack.
             // Everything that clones a node field lives inside this closure for
@@ -322,7 +322,7 @@ impl Executor {
                 // coverage structural instead of something each kernel must
                 // remember.
                 annotate_current_span_with(|| {
-                    let mut args = Args::new().with("node_id", node.id.0 as u64);
+                    let mut args = Args::new().with("node_id", node.id().0 as u64);
                     if !node.name.is_empty() {
                         args = args.with("node", node.name.clone());
                     }
@@ -330,8 +330,8 @@ impl Executor {
                     // and `MatMulNBits` exist in both the default and
                     // `com.microsoft` domains, so the op type alone is ambiguous
                     // for custom ops.
-                    if !node.domain.is_empty() {
-                        args = args.with("domain", node.domain.clone());
+                    if !node.domain().is_empty() {
+                        args = args.with("domain", node.domain());
                     }
                     if let Some(device) = node.device {
                         args = args.with(
@@ -352,7 +352,7 @@ impl Executor {
             self.exec_control_flow(pi, resolved, outer_scope, external)
         } else if optional_ops::is_optional_op(
             &self.graph.node(self.plan[pi].node_id).op_type,
-            &self.graph.node(self.plan[pi].node_id).domain,
+            self.graph.node(self.plan[pi].node_id).domain(),
         ) {
             self.exec_optional_node(pi, resolved, external)
         } else if is_sequence {
@@ -981,7 +981,7 @@ impl Executor {
             } else if info.prepared_unresolved {
                 return Err(SessionError::Internal(format!(
                     "{}:{} kernel did not supply promised immutable override for input {index}",
-                    node.domain, node.op_type
+                    node.domain(), node.op_type
                 )));
             }
         }
@@ -1014,9 +1014,9 @@ impl Executor {
                 std::mem::take(&mut self.scratch_materialized_inputs),
             )?;
             let views = kernel_input_views(kernel, in_infos, &materialized, node, external)?;
-            let requested = node.outputs.iter().map(Option::is_some).collect::<Vec<_>>();
+            let requested = node.outputs().iter().map(Option::is_some).collect::<Vec<_>>();
             let declared = node
-                .outputs
+                .outputs()
                 .iter()
                 .map(|slot| {
                     slot.map(|value| {
@@ -1043,7 +1043,7 @@ impl Executor {
             );
             let mut owned = requested.clone();
             let bound_outputs: Vec<_> = node
-                .outputs
+                .outputs()
                 .iter()
                 .map(|slot| {
                     let binding = external.outputs.get(&(*slot)?)?;
@@ -1096,7 +1096,7 @@ impl Executor {
                 ),
             )
             .map_err(EpError::KernelFailed)?;
-            let output_ids = node.outputs.clone();
+            let output_ids = node.outputs().to_vec();
             for (value, output) in output_ids.iter().zip(&result) {
                 if let (Some(value), Some(output)) = (value, output)
                     && let Some(binding) = external.outputs.get(value)
@@ -1129,7 +1129,7 @@ impl Executor {
                     resolved.insert(*value, binding.shape.clone());
                 }
             }
-            for (value, output) in output_ids.into_iter().zip(result) {
+            for (&value, output) in output_ids.iter().zip(result) {
                 if let (Some(value), Some(output)) = (value, output) {
                     self.store_output_bytes(
                         value,
@@ -1424,7 +1424,7 @@ impl Executor {
             // unnecessary and, in eager decode, the dominant blocking-D2H launch
             // cost. Skip materializing them; `dynamic_output_shapes` sizes present
             // from the past-KV capacity when the total value is absent.
-            let is_gqa = node.domain == "com.microsoft" && node.op_type == "GroupQueryAttention";
+            let is_gqa = node.domain() == "com.microsoft" && node.op_type == "GroupQueryAttention";
             // Only skip the shape-input read-backs when the present-KV outputs are
             // externally (persistently) bound: their bound buffer shape is the
             // authoritative fixed physical capacity, aliased in-place to past-KV,
@@ -2262,7 +2262,7 @@ fn kernel_input_views<'a>(
         } else if info.prepared_unresolved {
             return Err(SessionError::Internal(format!(
                 "{}:{} kernel did not supply promised immutable override for input {index}",
-                node.domain, node.op_type
+                node.domain(), node.op_type
             )));
         }
     }
@@ -2639,7 +2639,7 @@ impl KernelDispatchContext<'_> {
                 .and_then(|memo| {
                     memo.current_retirement(self.ep.workspace_preparation_context().read())
                 })
-                .map(|plan| plan.floor_for_root(node.id, minimum.requirement().lifetime))
+                .map(|plan| plan.floor_for_root(node.id(), minimum.requirement().lifetime))
                 .unwrap_or(onnx_runtime_ep_api::WorkspaceTightFloor::Unresolved),
             _ => onnx_runtime_ep_api::WorkspaceTightFloor::Unresolved,
         };
@@ -2693,14 +2693,14 @@ impl KernelDispatchContext<'_> {
                     super::workspace_reuse::WorkspaceReplacement::CapturePinned
                 ))
         {
-            return Err(EpError::KernelFailed(format!("node #{} ('{}::{}') cannot retire workspace referenced by an active or installed device graph; reset every installed graph before cold Host replacement",node.id.0,node.domain,node.op_type)).into());
+            return Err(EpError::KernelFailed(format!("node #{} ('{}::{}') cannot retire workspace referenced by an active or installed device graph; reset every installed graph before cold Host replacement",node.id().0,node.domain(),node.op_type)).into());
         }
         if !requirement.capacity.is_empty()
             && workspace_planning == onnx_runtime_ep_api::WorkspacePlanning::None
         {
             return Err(EpError::KernelFailed(format!(
             "provider '{}' declared no executor workspace for node #{} ('{}::{}') but execution declares workspace capacity {:?}; declare Metadata workspace planning for this selected implementation before preparing the session",
-            self.ep.name(), node.id.0, node.domain, node.op_type, requirement.capacity,
+            self.ep.name(), node.id().0, node.domain(), node.op_type, requirement.capacity,
         )).into());
         }
         if !requirement.capacity.is_empty()
@@ -2708,7 +2708,7 @@ impl KernelDispatchContext<'_> {
         {
             return Err(EpError::KernelFailed(format!(
             "node #{} ('{}::{}') requested invalid workspace alignment {}; declare a nonzero power-of-two alignment",
-            node.id.0, node.domain, node.op_type, requirement.alignment,
+            node.id().0, node.domain(), node.op_type, requirement.alignment,
         )).into());
         }
         let prepared = match requirement.lifetime {
@@ -2759,7 +2759,7 @@ impl KernelDispatchContext<'_> {
             if tight.is_none() && needs_replacement && self.capturing {
                 return Err(EpError::KernelFailed(format!(
                     "node #{} ('{}::{}') cannot grow workspace while recording a device graph; eagerly warm the exact route and its workspace before capture",
-                    node.id.0, node.domain, node.op_type
+                    node.id().0, node.domain(), node.op_type
                 )).into());
             }
             if tight.is_none() && needs_replacement {
@@ -2776,14 +2776,14 @@ impl KernelDispatchContext<'_> {
             let prepared = prepared.as_mut().ok_or_else(|| {
                 EpError::KernelFailed(format!(
                     "node {} (op '{}::{}') reached execution without prepared {:?} workspace",
-                    node.id.0, node.domain, node.op_type, requirement.lifetime
+                    node.id().0, node.domain(), node.op_type, requirement.lifetime
                 ))
             })?;
             if required > prepared.bytes || requirement.alignment > prepared.alignment {
                 Err(EpError::KernelFailed(format!(
                     "node {} (op '{}::{}') workspace invariant mismatch: execute requires {} bytes aligned to {}, prepared {} bytes aligned to {}",
-                    node.id.0,
-                    node.domain,
+                    node.id().0,
+                    node.domain(),
                     node.op_type,
                     required,
                     requirement.alignment,
@@ -2801,7 +2801,7 @@ impl KernelDispatchContext<'_> {
             {
                 return Err(EpError::KernelFailed(format!(
                     "node #{} ('{}::{}') workspace backing at {address:#x} cannot cover {required} bytes aligned to {}; prepare and lend a live, aligned enclosing workspace",
-                    node.id.0, node.domain, node.op_type, requirement.alignment
+                    node.id().0, node.domain(), node.op_type, requirement.alignment
                 )).into());
             }
             Some(WorkspaceView::new(
@@ -2988,7 +2988,7 @@ impl KernelDispatchContext<'_> {
                     .collect::<Vec<_>>();
                 SessionError::Internal(format!(
                     "node {} ({:?}, op '{}::{}', inputs {input_names:?} {input_types:?} {input_shapes:?}, outputs {output_names:?} {output_types:?} {output_shapes:?}) failed: {error}",
-                    node.id.0, node.name, node.domain, node.op_type,
+                    node.id().0, node.name, node.domain(), node.op_type,
                 ))
             })?;
 
@@ -3031,7 +3031,7 @@ pub(super) fn unresolved_output_metadata(
     node: &Node,
     graph: &Graph,
 ) -> SmallVec<[OutputMetadata<'static>; 8]> {
-    node.outputs
+    node.outputs()
         .iter()
         .map(|slot| match slot {
             None => OutputMetadata::Absent,

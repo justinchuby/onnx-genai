@@ -29,9 +29,9 @@ impl TopK {
             || !node.is_default_domain()
             || opset == 0
             || !(1..=4).contains(&rank)
-            || !matches!(node.outputs.as_slice(), [Some(_), Some(_)])
+            || !matches!(node.outputs(), [Some(_), Some(_)])
             || !matches!(
-                (opset < 10, node.inputs.as_slice()),
+                (opset < 10, node.inputs()),
                 (true, [Some(_)]) | (false, [Some(_), Some(_)])
             )
         {

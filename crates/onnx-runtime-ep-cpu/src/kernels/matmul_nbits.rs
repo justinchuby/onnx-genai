@@ -1055,7 +1055,7 @@ impl MatMulNBitsFactory {
 impl KernelFactory for MatMulNBitsFactory {
     fn weight_delivery(&self, node: &Node) -> onnx_runtime_ep_api::NodeWeightDelivery {
         onnx_runtime_ep_api::NodeWeightDelivery::Independent(
-            (1..node.inputs.len().min(6))
+            (1..node.inputs().len().min(6))
                 .map(|slot| {
                     (
                         slot,
@@ -2913,13 +2913,13 @@ pub fn planned_nbits_node_retained_bytes(
 /// promises capacity and cannot replace live accounting.
 pub fn planned_nbits_retained_bytes(graph: &Graph) -> u64 {
     let mut total = 0_u64;
-    for node in graph.nodes.values() {
-        if !LazyWeightBoundary::MatMulNBits.matches(&node.domain, &node.op_type) {
+    for node in graph.nodes().values() {
+        if !LazyWeightBoundary::MatMulNBits.matches(node.domain(), &node.op_type) {
             continue;
         }
         // Only constant weights are cached; a non-constant B input rebuilds a
         // transient dequant per call, so it never holds a resident expansion.
-        let Some(Some(weight_value)) = node.inputs.get(1) else {
+        let Some(Some(weight_value)) = node.inputs().get(1) else {
             continue;
         };
         if !graph.initializers().contains_key(weight_value) {
@@ -2949,8 +2949,8 @@ pub fn planned_nbits_retained_bytes(graph: &Graph) -> u64 {
             continue;
         }
         let (n, k) = (n as u64, k as u64);
-        let has_zero_points = matches!(node.inputs.get(3), Some(Some(_)));
-        let has_g_idx = matches!(node.inputs.get(4), Some(Some(_)));
+        let has_zero_points = matches!(node.inputs().get(3), Some(Some(_)));
+        let has_g_idx = matches!(node.inputs().get(4), Some(Some(_)));
         total = total.saturating_add(planned_nbits_node_retained_bytes(
             bits,
             block_size,
@@ -9938,7 +9938,7 @@ mod tests {
         block_size: usize,
     ) -> (Graph, NodeId) {
         let mut graph = Graph::new();
-        graph.opset_imports.insert("com.microsoft".into(), 1);
+        graph.set_opset_import("com.microsoft", 1);
         let mut inputs = Vec::new();
         for (name, dtype, shape) in [
             ("A", DataType::Float32, a_shape),
@@ -9964,7 +9964,7 @@ mod tests {
             static_shape(output_shape.iter().copied()),
         );
         let mut node = Node::new(NodeId(0), "MatMulNBits", inputs, vec![output]);
-        node.domain = "com.microsoft".into();
+        node.set_domain("com.microsoft");
         node.attributes.insert("K".into(), Attribute::Int(k as i64));
         node.attributes.insert("N".into(), Attribute::Int(n as i64));
         node.attributes.insert("bits".into(), Attribute::Int(4));
@@ -9997,7 +9997,7 @@ mod tests {
     }
     fn governed_dense_node(k: usize, n: usize, bits: usize, block: usize) -> Node {
         let mut node = Node::new(NodeId(0), "MatMulNBits", vec![], vec![]);
-        node.domain = "com.microsoft".into();
+        node.set_domain("com.microsoft");
         for (name, value) in [("K", k), ("N", n), ("bits", bits), ("block_size", block)] {
             node.attributes
                 .insert(name.into(), Attribute::Int(value as i64));
@@ -12214,7 +12214,7 @@ mod tests {
         let a_t = Owned::f32(&[1, k], &a_vals);
 
         let mut node = Node::new(NodeId(0), "MatMulNBits", vec![], vec![]);
-        node.domain = "com.microsoft".to_string();
+        node.set_domain("com.microsoft");
         node.attributes.insert("K".into(), Attribute::Int(k as i64));
         node.attributes.insert("N".into(), Attribute::Int(n as i64));
         node.attributes.insert("bits".into(), Attribute::Int(4));
@@ -12743,7 +12743,7 @@ mod tests {
                 .collect::<Vec<_>>(),
         );
         let mut node = Node::new(NodeId(0), "MatMulNBits", vec![], vec![]);
-        node.domain = "com.microsoft".into();
+        node.set_domain("com.microsoft");
         for (key, value) in [("K", k), ("N", n), ("bits", 4), ("block_size", block_size)] {
             node.attributes
                 .insert(key.into(), Attribute::Int(value as i64));
@@ -13914,7 +13914,7 @@ mod tests {
         if let Some(level) = accuracy_level {
             graph
                 .node_mut(node)
-                .attributes
+                .attributes_mut()
                 .insert("accuracy_level".into(), Attribute::Int(level));
         }
         let model = Model::new(&graph);
@@ -13963,7 +13963,7 @@ mod tests {
         if let Some(level) = accuracy_level {
             graph
                 .node_mut(node)
-                .attributes
+                .attributes_mut()
                 .insert("accuracy_level".into(), Attribute::Int(level));
         }
         let model = Model::new(&graph);
@@ -14062,7 +14062,7 @@ mod tests {
         );
         graph
             .node_mut(node)
-            .attributes
+            .attributes_mut()
             .insert("accuracy_level".into(), Attribute::Int(4));
         let model = Model::new(&graph);
         let kernel = CpuExecutionProvider::new()
@@ -14124,7 +14124,7 @@ mod tests {
         );
         graph
             .node_mut(node)
-            .attributes
+            .attributes_mut()
             .insert("accuracy_level".into(), Attribute::Int(4));
         let proto = encode_model_proto(&Model::new(&graph)).expect("IR model must encode to ONNX");
         let attribute = &proto.graph.as_ref().unwrap().node[0].attribute;
@@ -14275,7 +14275,7 @@ mod tests {
             );
             graph
                 .node_mut(node)
-                .attributes
+                .attributes_mut()
                 .insert("accuracy_level".into(), Attribute::Int(4));
             let model = Model::new(&graph);
             let kernel = CpuExecutionProvider::new()
@@ -15975,11 +15975,11 @@ mod tests {
             );
             graph
                 .node_mut(node)
-                .attributes
+                .attributes_mut()
                 .insert("bits".into(), Attribute::Int(8));
             graph
                 .node_mut(node)
-                .attributes
+                .attributes_mut()
                 .insert("accuracy_level".into(), Attribute::Int(accuracy_level));
             let model = Model::new(&graph);
             let kernel = CpuExecutionProvider::new()
@@ -16085,7 +16085,7 @@ mod tests {
         let mut graph = graph;
         graph
             .node_mut(node)
-            .attributes
+            .attributes_mut()
             .insert("bits".into(), Attribute::Int(8));
         let model = Model::new(&graph);
         let kernel = CpuExecutionProvider::new()
@@ -16155,11 +16155,11 @@ mod tests {
         let mut graph = graph;
         graph
             .node_mut(node)
-            .attributes
+            .attributes_mut()
             .insert("bits".into(), Attribute::Int(8));
         graph
             .node_mut(node)
-            .attributes
+            .attributes_mut()
             .insert("accuracy_level".into(), Attribute::Int(accuracy_level));
         let model = Model::new(&graph);
         let kernel = CpuExecutionProvider::new()
@@ -18217,7 +18217,7 @@ mod tests {
         let mut graph = graph;
         graph
             .node_mut(node)
-            .attributes
+            .attributes_mut()
             .insert("bits".into(), Attribute::Int(2));
         let model = Model::new(&graph);
         let kernel = CpuExecutionProvider::new()
@@ -19207,7 +19207,7 @@ mod tests {
         let _probe = lock_dispatch_probe();
         let k = 32;
         let mut graph = Graph::new();
-        graph.opset_imports.insert("com.microsoft".into(), 1);
+        graph.set_opset_import("com.microsoft", 1);
         let a_value = graph.create_named_value("A", DataType::Float32, static_shape([1, k]));
         let b_value = graph.create_named_value("B", DataType::Uint8, static_shape([1, 2, 8]));
         let scales_value =
@@ -19229,7 +19229,7 @@ mod tests {
             ],
             vec![output],
         );
-        node.domain = "com.microsoft".into();
+        node.set_domain("com.microsoft");
         node.attributes.insert("K".into(), Attribute::Int(k as i64));
         node.attributes.insert("N".into(), Attribute::Int(1));
         node.attributes.insert("bits".into(), Attribute::Int(4));
@@ -19267,7 +19267,7 @@ mod tests {
         let mut graph = graph;
         graph
             .node_mut(node)
-            .attributes
+            .attributes_mut()
             .insert("bits".into(), Attribute::Int(3));
         let model = Model::new(&graph);
         let error = CpuExecutionProvider::new()
@@ -19284,7 +19284,7 @@ mod tests {
         let mut graph = graph;
         graph
             .node_mut(node)
-            .attributes
+            .attributes_mut()
             .insert("bits".into(), Attribute::Int(8));
         let model = Model::new(&graph);
         CpuExecutionProvider::new()
@@ -19299,7 +19299,7 @@ mod tests {
         let k = 16;
         let (graph, node) = model_node(&[1, k], &[1, 1, 8], &[1], None, &[1, 1], k, 1, 16);
         let mut graph = graph;
-        graph.node_mut(node).attributes.remove("bits");
+        graph.node_mut(node).attributes_mut().remove("bits");
         let model = Model::new(&graph);
         let kernel = CpuExecutionProvider::new()
             .unwrap()
@@ -19327,7 +19327,7 @@ mod tests {
                 model_node(&[1, 16], &[1, 1, 8], &[1], None, &[1, 1], 16, 1, 16);
             graph
                 .node_mut(node)
-                .attributes
+                .attributes_mut()
                 .insert("weight_prepacked".into(), Attribute::Int(packed_layout));
             let model = Model::new(&graph);
             let error = CpuExecutionProvider::new()

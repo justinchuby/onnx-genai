@@ -209,7 +209,7 @@ fn dequantize_packed_resolves_shape_and_checks_exact_payload() {
 fn dequantize_packed_gather_enforces_row_block_and_operand_contracts() {
     let packed_gather = |dims: Vec<i64>| {
         let mut n = node("DequantizePackedGather", 2, 1);
-        n.domain = "pkg.nxrt._private".into();
+        n.set_domain("pkg.nxrt._private");
         n = with_attr(n, "format", Attribute::String(b"gguf:q5_1".to_vec()));
         with_attr(n, "shape", Attribute::Ints(dims))
     };
@@ -269,7 +269,7 @@ fn dequantize_packed_gather_enforces_row_block_and_operand_contracts() {
     }
 
     let mut missing_input = packed_gather(vec![2, 64]);
-    missing_input.inputs[0] = None;
+    missing_input.set_input(0, None);
     assert_invalid(
         try_run(
             &missing_input,
@@ -393,7 +393,7 @@ fn with_attr(mut n: Node, name: &str, attr: Attribute) -> Node {
 }
 
 fn with_domain(mut n: Node, domain: &str) -> Node {
-    n.domain = domain.to_string();
+    n.set_domain(domain);
     n
 }
 
@@ -799,8 +799,8 @@ fn contrib_cdist_and_inverse_validate_matrix_geometry() {
 #[test]
 fn packed_ssm_shapes_preserve_tokens_and_compact_state_geometry() {
     let mut conv = node("VarlenCausalConvWithState", 6, 3);
-    conv.domain = "com.microsoft".into();
-    conv.inputs[3] = None;
+    conv.set_domain("com.microsoft");
+    conv.set_input(3, None);
     conv.attributes
         .insert("state_update_capacity".into(), Attribute::Int(3));
     let shapes = run(
@@ -821,9 +821,9 @@ fn packed_ssm_shapes_preserve_tokens_and_compact_state_geometry() {
     assert_eq!(out_dtype(&shapes[2..]), DataType::BFloat16);
 
     let mut delta = node("GatedDeltaNet", 10, 3);
-    delta.domain = "com.microsoft".into();
+    delta.set_domain("com.microsoft");
     for slot in [1, 2, 4, 5, 7, 8] {
-        delta.inputs[slot] = None;
+        delta.set_input(slot, None);
     }
     delta
         .attributes
@@ -1183,7 +1183,7 @@ fn recurrent_optional_inputs_do_not_change_output_shape() {
         let output_count = if op == "LSTM" { 3 } else { 2 };
         // X plus five trailing optional inputs (contents irrelevant to shape).
         let mut node = recurrent_node(op, output_count, "bidirectional", 13);
-        node.inputs = vec![Some(ValueId(0)); 6];
+        node.set_inputs(vec![Some(ValueId(0)); 6]);
         let mut inputs = vec![f32in(vec![sym(94), sym(95), c(7)])];
         inputs.resize(6, f32in(vec![c(1)]));
         let outputs = run(&node, inputs, 14);
@@ -2166,7 +2166,7 @@ fn storage_attention_keeps_query_and_independent_cache_dtypes() {
         "source_opset",
         Attribute::Int(25),
     );
-    n.inputs[3] = None;
+    n.set_input(3, None);
     let inputs = vec![
         f32in(vec![c(2), c(6), c(3), c(13)]),
         tin(DataType::Float16, vec![c(2), c(2), c(3), c(13)]),
@@ -2331,7 +2331,7 @@ fn msft_attention_without_past_sets_precise_present_shape() {
         "qkv_hidden_sizes",
         Attribute::Ints(vec![32, 32, 64]),
     );
-    n.inputs[4] = None;
+    n.set_input(4, None);
     let outs = run(
         &n,
         vec![
@@ -3172,7 +3172,7 @@ fn linear_attention_29_infers_independent_state_heads_and_trajectory() {
         assert_eq!(output.shape, shape.into_iter().map(c).collect::<Vec<_>>());
     }
     let mut omitted = linear.clone();
-    omitted.outputs[2] = None;
+    omitted.set_output(2, None);
     assert!(run(&omitted, inputs(), 29)[2].type_info.is_none());
     assert!(try_run(&linear, inputs(), 28).is_err());
     for (attr, n) in [("v_num_heads", -1), ("v_num_heads", 5), ("q_num_heads", 4)] {
@@ -3361,7 +3361,7 @@ fn squeeze_and_unsqueeze_static_axes_and_dynamic_axes() {
 fn elementary_contrib_output_shapes_follow_operator_contracts() {
     let shape = vec![c(2), sym(0), c(5)];
     let mut op = node("BiasAdd", 3, 1);
-    op.domain = "com.microsoft".into();
+    op.set_domain("com.microsoft");
     let output = run(
         &op,
         vec![
@@ -3373,14 +3373,14 @@ fn elementary_contrib_output_shapes_follow_operator_contracts() {
     );
     assert_eq!(out_shape(&output), shape);
     let mut op = node("ScaledSiLU", 2, 1);
-    op.domain = "com.microsoft".into();
+    op.set_domain("com.microsoft");
     assert_eq!(
         out_shape(&run(&op, vec![f32in(shape.clone()), f32in(vec![])], 1)),
         shape
     );
     assert!(try_run(&op, vec![f32in(shape.clone()), f32in(vec![c(1)])], 1).is_err());
     let mut op = node("IsAllFinite", 2, 1);
-    op.domain = "com.microsoft".into();
+    op.set_domain("com.microsoft");
     let output = run(&op, vec![f32in(shape), f32in(vec![c(0)])], 1);
     assert!(out_shape(&output).is_empty());
     assert_eq!(out_dtype(&output), DataType::Bool);
@@ -4558,8 +4558,8 @@ fn skip_layer_norm_emits_x_shaped_skip_bias_sum() {
     assert_eq!(outs[3].type_info.as_ref().unwrap().dtype, DataType::Float16);
 
     let mut absent = n;
-    absent.outputs[1] = None;
-    absent.outputs[2] = None;
+    absent.set_output(1, None);
+    absent.set_output(2, None);
     let outs = run(
         &absent,
         vec![
@@ -4580,8 +4580,8 @@ fn contributed_normalization_stat_types_do_not_depend_on_omitted_outputs() {
             for absent in [false, true] {
                 let mut n = with_domain(node(op, 3, 4), "com.microsoft");
                 if absent {
-                    n.outputs[1] = None;
-                    n.outputs[2] = None;
+                    n.set_output(1, None);
+                    n.set_output(2, None);
                 }
                 let outs = run(
                     &n,
@@ -4720,8 +4720,8 @@ fn group_query_attention_packed_qkv_splits_output_and_cache_shapes() {
     inputs[1] = NodeIo::default();
     inputs[2] = NodeIo::default();
     let mut packed_node = gqa_node();
-    packed_node.inputs[1] = None;
-    packed_node.inputs[2] = None;
+    packed_node.set_input(1, None);
+    packed_node.set_input(2, None);
     let outs = run(&packed_node, inputs, 1);
     assert_eq!(out_shape(&outs), vec![c(1), c(1), c(8)]);
     assert_eq!(
@@ -4770,7 +4770,7 @@ fn quantized_routed_moe_preserves_symbolic_activation_geometry() {
     let op = onnx_runtime_ir::routed_moe::OP;
     let mut n = with_domain(node(op, 8, 1), onnx_runtime_ir::RUNTIME_DOMAIN);
     for slot in [3, 4, 6, 7] {
-        n.inputs[slot] = None;
+        n.set_input(slot, None);
     }
     for shape in [vec![sym(0), c(32)], vec![sym(0), sym(1), c(32)]] {
         let mut inputs = vec![NodeIo::default(); 8];
@@ -4799,7 +4799,7 @@ fn quantized_routed_moe_rejects_invalid_activation_contracts() {
         assert_invalid(try_run(&n, inputs, 1).unwrap_err(), op, message);
     }
     let mut missing = n.clone();
-    missing.inputs[5] = None;
+    missing.set_input(5, None);
     assert_invalid(
         try_run(&missing, vec![NodeIo::default(); 8], 1).unwrap_err(),
         op,
@@ -5877,8 +5877,8 @@ fn resize_infers_constant_scales_and_sizes() {
     assert_eq!(out_shape(&legacy), vec![c(2), c(3), c(6)]);
 
     let mut scales_node = node("Resize", 4, 1);
-    scales_node.inputs[1] = None;
-    scales_node.inputs[3] = None;
+    scales_node.set_input(1, None);
+    scales_node.set_input(3, None);
     let scales = run(
         &scales_node,
         vec![
@@ -5892,8 +5892,8 @@ fn resize_infers_constant_scales_and_sizes() {
     assert_eq!(out_shape(&scales), vec![c(2), c(3), c(6)]);
 
     let mut sizes_node = with_attr(node("Resize", 4, 1), "axes", Attribute::Ints(vec![-2, -1]));
-    sizes_node.inputs[1] = None;
-    sizes_node.inputs[2] = None;
+    sizes_node.set_input(1, None);
+    sizes_node.set_input(2, None);
     let sizes = run(
         &sizes_node,
         vec![
@@ -5911,11 +5911,11 @@ fn resize_infers_constant_scales_and_sizes() {
 fn resize_dynamic_scales_and_sizes_leave_extents_unresolved() {
     for use_scales in [true, false] {
         let mut n = node("Resize", 4, 1);
-        n.inputs[1] = None;
+        n.set_input(1, None);
         if use_scales {
-            n.inputs[3] = None;
+            n.set_input(3, None);
         } else {
-            n.inputs[2] = None;
+            n.set_input(2, None);
         }
         let vector = if use_scales {
             tin(DataType::Float32, vec![c(3)])
@@ -5959,9 +5959,9 @@ fn resize_accepts_ignored_roi_and_absent_extent_inputs() {
             Attribute::String("asymmetric".into()),
         );
         if !has_roi {
-            resize.inputs[1] = None;
+            resize.set_input(1, None);
         }
-        resize.inputs[3] = None;
+        resize.set_input(3, None);
         let outputs = run(
             &resize,
             vec![
@@ -5976,9 +5976,9 @@ fn resize_accepts_ignored_roi_and_absent_extent_inputs() {
     }
 
     let mut neither = node("Resize", 4, 1);
-    neither.inputs[1] = None;
-    neither.inputs[2] = None;
-    neither.inputs[3] = None;
+    neither.set_input(1, None);
+    neither.set_input(2, None);
+    neither.set_input(3, None);
     let shape = out_shape(&run(
         &neither,
         vec![
@@ -6000,7 +6000,7 @@ fn resize_accepts_ignored_roi_and_absent_extent_inputs() {
 #[test]
 fn resize_rejects_both_scales_and_sizes() {
     let mut both = node("Resize", 4, 1);
-    both.inputs[1] = None;
+    both.set_input(1, None);
     assert!(
         try_run(
             &both,
@@ -6019,8 +6019,8 @@ fn resize_rejects_both_scales_and_sizes() {
 #[test]
 fn resize_accepts_maximum_extent_with_unit_scale() {
     let mut resize = node("Resize", 4, 1);
-    resize.inputs[1] = None;
-    resize.inputs[3] = None;
+    resize.set_input(1, None);
+    resize.set_input(3, None);
     let outputs = run(
         &resize,
         vec![
@@ -6038,8 +6038,8 @@ fn resize_accepts_maximum_extent_with_unit_scale() {
         "keep_aspect_ratio_policy",
         Attribute::String("not_larger".into()),
     );
-    aspect_resize.inputs[1] = None;
-    aspect_resize.inputs[2] = None;
+    aspect_resize.set_input(1, None);
+    aspect_resize.set_input(2, None);
     let outputs = run(
         &aspect_resize,
         vec![
@@ -6071,7 +6071,7 @@ fn resize_accepts_maximum_extent_with_unit_scale() {
 #[test]
 fn quantize_and_dequantize_preserve_shape_and_infer_dtype() {
     let mut quantize = with_attr(node("QuantizeLinear", 3, 1), "axis", Attribute::Int(-1));
-    quantize.inputs[2] = None;
+    quantize.set_input(2, None);
     let quantized = run(
         &quantize,
         vec![
@@ -6288,7 +6288,7 @@ fn pad_expanded_attention_axes_shape_and_bytes() {
 #[test]
 fn pad_dynamic_pads_only_clear_selected_axes() {
     let mut n = node("Pad", 4, 1);
-    n.inputs[2] = None;
+    n.set_input(2, None);
     let outs = run(
         &n,
         vec![
@@ -7429,7 +7429,7 @@ fn dft_v20_axis_input_default_and_unknown() {
 
     // Axis supplied as a resolved input (dft_length slot omitted).
     let mut axis_only = node("DFT", 3, 1);
-    axis_only.inputs[1] = None;
+    axis_only.set_input(1, None);
     let axis_input = run(
         &axis_only,
         vec![
@@ -7444,7 +7444,7 @@ fn dft_v20_axis_input_default_and_unknown() {
     // Axis input present but unknown, without onesided/dft_length: the input
     // shape is preserved except the trailing complex 2.
     let mut unknown = node("DFT", 3, 1);
-    unknown.inputs[1] = None;
+    unknown.set_input(1, None);
     let unknown_plain = run(
         &unknown,
         vec![
@@ -7459,7 +7459,7 @@ fn dft_v20_axis_input_default_and_unknown() {
     // Axis input unknown *and* onesided: every signal extent is unknowable, so
     // each becomes a fresh symbol, with the trailing 2 pinned.
     let mut unknown_os = with_attr(node("DFT", 3, 1), "onesided", Attribute::Int(1));
-    unknown_os.inputs[1] = None;
+    unknown_os.set_input(1, None);
     let unknown_onesided = run(
         &unknown_os,
         vec![
@@ -7513,7 +7513,7 @@ fn stft_frame_length_window_and_onesided_default() {
     // frame_length = 16, frame_step = 4, signal_length = 64, onesided default 1
     // -> frames = (64-16)/4 + 1 = 13, bins = 16/2 + 1 = 9.
     let mut frame_length_node = node("STFT", 4, 1);
-    frame_length_node.inputs[2] = None;
+    frame_length_node.set_input(2, None);
     let with_frame_length = run(
         &frame_length_node,
         vec![
@@ -7528,7 +7528,7 @@ fn stft_frame_length_window_and_onesided_default() {
 
     // Two-sided: bins == frame_length.
     let mut two_sided_node = with_attr(node("STFT", 4, 1), "onesided", Attribute::Int(0));
-    two_sided_node.inputs[2] = None;
+    two_sided_node.set_input(2, None);
     let two_sided = run(
         &two_sided_node,
         vec![
@@ -7544,7 +7544,7 @@ fn stft_frame_length_window_and_onesided_default() {
     // Transform size taken from the window vector length when frame_length is
     // absent (input slot 3 skipped).
     let mut windowed = node("STFT", 4, 1);
-    windowed.inputs[3] = None;
+    windowed.set_input(3, None);
     let window_driven = run(
         &windowed,
         vec![
@@ -7564,7 +7564,7 @@ fn stft_symbolic_signal_degrades_frame_count() {
     // Unknown signal length -> unknown frame count (fresh), but batch/bins/2
     // stay resolved.
     let mut stft = node("STFT", 4, 1);
-    stft.inputs[2] = None;
+    stft.set_input(2, None);
     let symbolic = run(
         &stft,
         vec![
@@ -7601,7 +7601,7 @@ fn stft_symbolic_signal_degrades_frame_count() {
 #[test]
 fn stft_rejects_invalid_static_contracts() {
     let mut frame_length_node = node("STFT", 4, 1);
-    frame_length_node.inputs[2] = None;
+    frame_length_node.set_input(2, None);
 
     let zero_step = try_run(
         &frame_length_node,
@@ -8975,7 +8975,7 @@ fn dft_real_inverse_shapes_match_implicit_explicit_and_unknown_controls() {
         "onesided",
         Attribute::Int(1),
     );
-    n.inputs[1] = None;
+    n.set_input(1, None);
     let unknown = run(
         &n,
         vec![
@@ -9018,7 +9018,7 @@ fn softmax_first_moe_preserves_shape_and_checks_its_contract() {
     assert_eq!(out_shape(&run(&n, inputs.clone(), 1)), vec![sym(0), c(16)]);
     inputs[1] = tin(DataType::Float16, vec![sym(0), c(3)]);
     assert_invalid(try_run(&n, inputs, 1).unwrap_err(), op, "rank-two FLOAT");
-    n.inputs[3] = None;
+    n.set_input(3, None);
     assert_invalid(
         try_run(&n, vec![NodeIo::default(); 8], 1).unwrap_err(),
         op,
@@ -9040,13 +9040,13 @@ fn packed_softmax_first_shape_requires_absent_affine_slots() {
         );
     }
     for slot in [3, 4, 6, 7] {
-        n.inputs[slot] = None;
+        n.set_input(slot, None);
     }
     let mut inputs = vec![NodeIo::default(); 8];
     inputs[0] = f32in(vec![sym(0), c(32)]);
     inputs[1] = f32in(vec![sym(0), c(3)]);
     assert_eq!(out_shape(&run(&n, inputs.clone(), 1)), vec![sym(0), c(32)]);
-    n.inputs[3] = Some(ValueId(3));
+    n.set_input(3, Some(ValueId(3)));
     assert_invalid(try_run(&n, inputs, 1).unwrap_err(), op, "absent scale/zero");
 }
 

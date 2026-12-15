@@ -36,7 +36,7 @@ impl<'a> MatMulInteger<'a> {
         if !node.is_default_domain()
             || opset < 10
             || !node.attributes.is_empty()
-            || !matches!(node.outputs.as_slice(), [Some(_)])
+            || !matches!(node.outputs(), [Some(_)])
         {
             return None;
         }
@@ -44,8 +44,8 @@ impl<'a> MatMulInteger<'a> {
             let [left, a_scale, az, right, b_scale, bz, y_scale, yz] = shapes else {
                 return None;
             };
-            if node.inputs.len() != 8
-                || node.inputs.iter().any(Option::is_none)
+            if node.inputs().len() != 8
+                || node.inputs().iter().any(Option::is_none)
                 || a_scale != az
                 || b_scale != bz
                 || y_scale != yz
@@ -55,7 +55,7 @@ impl<'a> MatMulInteger<'a> {
             }
             (left, right, [true; 2], Some(az), Some(bz))
         } else {
-            let [Some(_), Some(_), optional @ ..] = node.inputs.as_slice() else {
+            let [Some(_), Some(_), optional @ ..] = node.inputs() else {
                 return None;
             };
             let [left, right, ..] = shapes else {

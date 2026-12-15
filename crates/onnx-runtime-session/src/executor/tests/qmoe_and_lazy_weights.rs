@@ -10,7 +10,7 @@ fn two_node_weight_delivery_fixture() -> (Graph, Arc<WeightStore>, std::path::Pa
     std::fs::write(&path, [1u8, 2, 3, 4, 5, 6, 7, 8]).unwrap();
 
     let mut graph = Graph::new();
-    graph.opset_imports.insert("com.microsoft".into(), 1);
+    graph.set_opset_import("com.microsoft", 1);
     let first_weight = graph.create_named_value("first_weight", DataType::Uint8, static_shape([4]));
     let second_weight =
         graph.create_named_value("second_weight", DataType::Uint8, static_shape([4]));
@@ -42,7 +42,7 @@ fn two_node_weight_delivery_fixture() -> (Graph, Arc<WeightStore>, std::path::Pa
         vec![Some(first_weight)],
         vec![first_output],
     );
-    first.domain = "com.microsoft".into();
+    first.set_domain("com.microsoft");
     graph.insert_node(first);
     let mut second = Node::new(
         NodeId(1),
@@ -50,7 +50,7 @@ fn two_node_weight_delivery_fixture() -> (Graph, Arc<WeightStore>, std::path::Pa
         vec![Some(second_weight), Some(first_output)],
         vec![final_output],
     );
-    second.domain = "com.microsoft".into();
+    second.set_domain("com.microsoft");
     graph.insert_node(second);
     graph.add_output(final_output);
 
@@ -81,7 +81,7 @@ fn qmoe_expert_region_diagnostic_fixture() -> (Graph, Arc<WeightStore>, std::pat
     std::fs::write(&path, [0u8; 24 + 6]).unwrap();
 
     let mut graph = Graph::new();
-    graph.opset_imports.insert("com.microsoft".into(), 1);
+    graph.set_opset_import("com.microsoft", 1);
     let activation =
         graph.create_named_value("activation", DataType::Float32, static_shape([1, 4]));
     graph.add_input(activation);
@@ -122,7 +122,7 @@ fn qmoe_expert_region_diagnostic_fixture() -> (Graph, Arc<WeightStore>, std::pat
         ],
         vec![output],
     );
-    node.domain = "com.microsoft".to_owned();
+    node.set_domain("com.microsoft");
     node.attributes
         .insert("expert_weight_bits".to_owned(), Attribute::Int(4));
     node.attributes
@@ -165,13 +165,13 @@ fn atomic_qmoe_shared_source_conflict_keeps_complete_bank_resident_and_executes_
     )
     .unwrap();
     let qmoe = graph
-        .nodes
+        .nodes()
         .values()
         .find(|node| node.op_type == "QMoE")
         .unwrap()
         .clone();
-    let x = qmoe.inputs[0].unwrap();
-    let router = qmoe.inputs[1].unwrap();
+    let x = qmoe.inputs()[0].unwrap();
+    let router = qmoe.inputs()[1].unwrap();
     let x_values: Vec<f32> = (0..64).map(|i| i as f32 * 0.03125 - 1.).collect();
     let router_values = [
         9., 0., 0., 0., 0., 9., 0., 0., 0., 0., 9., 0., 0., 0., 0., 9.,
@@ -192,7 +192,7 @@ fn atomic_qmoe_shared_source_conflict_keeps_complete_bank_resident_and_executes_
             ))),
         );
     }
-    let scales = qmoe.inputs[3].unwrap();
+    let scales = qmoe.inputs()[3].unwrap();
     let scales_meta = graph.value(scales).clone();
     let observed = graph.create_value(scales_meta.dtype(), scales_meta.shape().to_vec());
     graph.insert_node(Node::new(
@@ -279,12 +279,12 @@ fn nested_if_captured_external_qmoe_conflict_is_resident_and_preserves_scope() {
     )
     .unwrap();
     let original = flat
-        .nodes
+        .nodes()
         .values()
         .find(|node| node.op_type == "QMoE")
         .unwrap()
         .clone();
-    let scales = original.inputs[3].unwrap();
+    let scales = original.inputs()[3].unwrap();
     let scale_metadata = flat.value(scales).clone();
     let expected_echo: Vec<f32> = weights
         .bytes(&flat.initializers()[&scales])
@@ -294,9 +294,9 @@ fn nested_if_captured_external_qmoe_conflict_is_resident_and_preserves_scope() {
         .collect();
     let mut graph = Graph::new();
     graph.ir_version = flat.ir_version;
-    graph.opset_imports = flat.opset_imports.clone();
-    graph.opset_imports.insert(String::new(), 18);
-    graph.opset_imports.insert("com.microsoft".into(), 1);
+    graph.set_opset_imports(flat.opset_imports().clone());
+    graph.set_opset_import(String::new(), 18);
+    graph.set_opset_import("com.microsoft", 1);
     let condition = graph.create_named_value("condition", DataType::Bool, vec![]);
     let x = graph.create_named_value("X", DataType::Float32, static_shape([4, 16]));
     let router = graph.create_named_value("router", DataType::Float32, static_shape([4, 4]));
@@ -328,15 +328,15 @@ fn nested_if_captured_external_qmoe_conflict_is_resident_and_preserves_scope() {
     for (attribute, negative) in [("then_branch", false), ("else_branch", true)] {
         let mut body = flat.clone();
         // GraphProto bodies inherit imports; no made-up body-level model table.
-        body.opset_imports.clear();
+        body.clear_opset_imports();
         while !body.inputs().is_empty() {
             body.remove_input(0);
         }
         body.clear_initializers();
-        let qmoe = body.nodes.keys().next().unwrap();
+        let qmoe = body.nodes().keys().next().unwrap();
         assert_eq!(qmoe, owner, "overlapping local NodeIds must not mix scopes");
-        body.node_mut(qmoe).version = None; // inherit real com.microsoft revision 1
-        let source_y = body.node(qmoe).outputs[0].unwrap();
+        body.node_mut(qmoe).set_version(None); // inherit real com.microsoft revision 1
+        let source_y = body.node(qmoe).outputs()[0].unwrap();
         let scale_echo = body.create_named_value(
             "nested_scale_echo_value",
             scale_metadata.dtype(),
@@ -363,9 +363,9 @@ fn nested_if_captured_external_qmoe_conflict_is_resident_and_preserves_scope() {
         assert!(!body.required_outer_names().is_empty());
         graph
             .node_mut(owner)
-            .attributes
+            .attributes_mut()
             .insert(attribute.into(), Attribute::Graph(Box::new(body.clone())));
-        graph.subgraphs.insert((owner, attribute.into()), body);
+        graph.set_subgraph(owner, attribute, body);
     }
     let mut reference = Executor::build(
         flat,
@@ -446,8 +446,8 @@ fn nested_if_captured_external_qmoe_conflict_is_resident_and_preserves_scope() {
         for compiled in &child.compiled {
             let child_exec = &compiled.exec;
             assert!(Arc::ptr_eq(&child_exec.weights, &weights));
-            assert_eq!(child_exec.graph.opset_imports[""], 18);
-            assert_eq!(child_exec.graph.opset_imports["com.microsoft"], 1);
+            assert_eq!(child_exec.graph.opset_imports()[""], 18);
+            assert_eq!(child_exec.graph.opset_imports()["com.microsoft"], 1);
             assert_eq!(
                 child_exec.graph.initializers().len(),
                 root_banks.len(),
@@ -529,7 +529,7 @@ fn nested_if_captured_external_qmoe_conflict_is_resident_and_preserves_scope() {
 #[test]
 fn claimed_graph_preserves_host_mapping_without_pager_or_leaf_fallback() {
     let mut graph = Graph::new();
-    graph.opset_imports.insert("".into(), 18);
+    graph.set_opset_import("", 18);
     let x = graph.create_named_value("x", DataType::Float32, static_shape([2, 2]));
     let w = graph.create_named_value("w", DataType::Float32, static_shape([2, 2]));
     let y = graph.create_named_value("y", DataType::Float32, static_shape([2, 2]));
@@ -639,7 +639,7 @@ fn claimed_graph_preserves_host_mapping_without_pager_or_leaf_fallback() {
 #[test]
 fn grouped_external_bank_keeps_bias_and_shared_consumer_resident_across_route_changes() {
     let mut graph = Graph::new();
-    graph.opset_imports.insert("".into(), 29);
+    graph.set_opset_import("", 29);
     let x = graph.create_named_value("x", DataType::Float32, static_shape([2, 2]));
     let routes = graph.create_named_value("routes", DataType::Int64, static_shape([2, 1]));
     let w = graph.create_named_value("w", DataType::Float32, static_shape([2, 2, 2]));
@@ -779,12 +779,12 @@ fn routed_factory_catalogs_real_fused_external_banks_without_paging_or_body_comp
             .run(&mut graph, &PassContext::new())
             .unwrap();
         let node = graph
-            .nodes
+            .nodes()
             .values()
             .find(|node| node.op_type == onnx_runtime_ir::routed_moe::OP)
             .expect("real standard grouped source must fuse")
             .clone();
-        let banks: Vec<_> = node.inputs[2..].iter().copied().flatten().collect();
+        let banks: Vec<_> = node.inputs()[2..].iter().copied().flatten().collect();
         let path = std::env::temp_dir().join(format!(
             "cold-expert-metadata-{}-{}.bin",
             std::process::id(),
@@ -1126,7 +1126,7 @@ fn qmoe_dispatch_acquires_exactly_one_routed_residency_guard_per_node() {
 #[test]
 fn non_qmoe_dispatch_never_acquires_a_routed_residency_guard() {
     let mut graph = Graph::new();
-    graph.opset_imports.insert(String::new(), 18);
+    graph.set_opset_import(String::new(), 18);
     let input = graph.create_named_value("input", DataType::Float32, static_shape([1, 4]));
     graph.add_input(input);
     let output = graph.create_named_value("output", DataType::Float32, static_shape([1, 4]));
@@ -1159,7 +1159,7 @@ fn non_qmoe_dispatch_never_acquires_a_routed_residency_guard() {
 #[test]
 fn claim_time_optional_input_dtype_is_undefined_not_silently_float32() {
     let mut graph = Graph::new();
-    graph.opset_imports.insert(String::new(), 1);
+    graph.set_opset_import(String::new(), 1);
     let data = graph.create_named_value("data", DataType::Float32, static_shape([1]));
     let training_mode = graph.create_named_value("training_mode", DataType::Bool, static_shape([]));
     let output = graph.create_named_value("output", DataType::Float32, static_shape([1]));
@@ -1235,7 +1235,7 @@ fn optional_input_slots_agree_through_claim_compile_and_public_execution() {
         for prepared in [false, true] {
             for trailing in [false, true] {
                 let mut graph = Graph::new();
-                graph.opset_imports.insert("test.optional".into(), 1);
+                graph.set_opset_import("test.optional", 1);
                 let data = graph.create_named_value("data", DataType::Float32, static_shape([1]));
                 let training =
                     graph.create_named_value("training", DataType::Bool, static_shape([]));
@@ -1249,7 +1249,7 @@ fn optional_input_slots_agree_through_claim_compile_and_public_execution() {
                     inputs.extend([None, None]);
                 }
                 let mut node = Node::new(NodeId(0), "OptionalContract", inputs, vec![output]);
-                node.domain = "test.optional".into();
+                node.set_domain("test.optional");
                 graph.insert_node(node);
                 let deliveries = Arc::new(std::sync::Mutex::new(Vec::new()));
                 let mut provider = WeightDeliveryEp::new(false, Arc::clone(&deliveries));
@@ -1307,8 +1307,7 @@ fn public_block_moe_accepts_preserved_trailing_optional_inputs() {
         for trailing in [0, 2, 4, 5] {
             let mut graph = Graph::new();
             graph
-                .opset_imports
-                .insert(onnx_runtime_ir::RUNTIME_DOMAIN.into(), 1);
+                .set_opset_import(onnx_runtime_ir::RUNTIME_DOMAIN, 1);
             let data = graph.create_named_value("data", DataType::Float32, static_shape([1, H]));
             let router =
                 graph.create_named_value("router", DataType::Float32, static_shape([1, 2]));
@@ -1339,7 +1338,7 @@ fn public_block_moe_accepts_preserved_trailing_optional_inputs() {
             let mut inputs = vec![Some(data), Some(router), Some(fc1), None, Some(fc2)];
             inputs.extend(std::iter::repeat_n(None, trailing));
             let mut node = Node::new(NodeId(0), "BlockQuantizedMoE", inputs, vec![output]);
-            node.domain = onnx_runtime_ir::RUNTIME_DOMAIN.into();
+            node.set_domain(onnx_runtime_ir::RUNTIME_DOMAIN);
             for (name, attr) in [
                 (
                     "fc1_format",
@@ -3531,7 +3530,7 @@ fn lazy_weight_workspace_metadata_follows_execution_slots() {
     // retains the built input plan while removing the explicit descriptor slot;
     // it does not claim graph-kernel lazy capture support.
     let node = executor.plan[0].node_id;
-    executor.graph.node_mut(node).inputs.clear();
+    executor.graph.truncate_inputs(node, 0);
     assert_eq!(executor.plan[0].inputs.len(), 1);
     let output = executor.run(&[]).unwrap();
     assert_eq!(output[0].as_bytes(), &[1, 2, 3, 4]);
@@ -3624,8 +3623,8 @@ fn host_mapping_delivery_is_per_consumer_and_skips_only_its_lookahead() {
         for shared in [false, true] {
             let (mut graph, weights, path) = two_node_weight_delivery_fixture();
             if shared {
-                let first_weight = graph.node(NodeId(0)).inputs[0];
-                graph.node_mut(NodeId(1)).inputs[0] = first_weight;
+                let first_weight = graph.node(NodeId(0)).inputs()[0];
+                graph.replace_input(NodeId(1), 0, first_weight);
             }
             let deliveries = Arc::new(std::sync::Mutex::new(Vec::new()));
             let mut ep = WeightDeliveryEp::new(true, deliveries.clone());
@@ -3705,9 +3704,9 @@ fn non_host_lazy_only_initializer_skips_eager_device_residency() {
 #[test]
 fn initializer_shared_with_resident_consumer_uses_one_device_copy() {
     let (mut graph, weights, path) = weight_delivery_fixture();
-    graph.opset_imports.insert(String::new(), 17);
+    graph.set_opset_import(String::new(), 17);
     let weight = graph
-        .values
+        .values()
         .iter()
         .find_map(|(vid, value)| (value.name.as_deref() == Some("weight")).then_some(vid))
         .unwrap();
@@ -3756,7 +3755,7 @@ fn initializer_shared_with_resident_consumer_uses_one_device_copy() {
 #[test]
 fn coverage_collector_surfaces_ep_decline_reason() {
     let mut graph = Graph::new();
-    graph.opset_imports.insert(String::new(), 17);
+    graph.set_opset_import(String::new(), 17);
     let input = graph.create_named_value("x", DataType::Float32, vec![Dim::Static(1)]);
     let output = graph.create_named_value("y", DataType::Float32, vec![Dim::Static(1)]);
     graph.insert_node(Node::new(
@@ -3805,7 +3804,7 @@ fn coverage_collector_surfaces_ep_decline_reason() {
 #[test]
 fn cuda_coverage_report_groups_all_distinct_failure_classes_deterministically() {
     let mut graph = Graph::new();
-    graph.opset_imports.insert(String::new(), 17);
+    graph.set_opset_import(String::new(), 17);
     let input = graph.create_named_value("x", DataType::Float32, vec![Dim::Static(1)]);
 
     let op_types = [
@@ -4030,7 +4029,7 @@ fn static_preparation_reaches_first_kernels_and_keeps_unrecognized_owners_alive(
         ) -> onnx_runtime_ep_api::Result<Box<dyn Kernel>> {
             Ok(Box::new(PreparedKernel {
                 inner: self.cpu.get_kernel(node, shapes, opset)?,
-                node: node.id,
+                node: node.id(),
                 flags: Vec::new(),
                 ready: None,
                 probe: self.probe.clone(),
@@ -4052,7 +4051,7 @@ fn static_preparation_reaches_first_kernels_and_keeps_unrecognized_owners_alive(
             );
             let state: Arc<dyn std::any::Any + Send + Sync> = if self.recognized {
                 Arc::new(Ready {
-                    node: node.id,
+                    node: node.id(),
                     flags: constant_inputs.to_vec(),
                     value,
                 })
@@ -4101,7 +4100,7 @@ fn static_preparation_reaches_first_kernels_and_keeps_unrecognized_owners_alive(
                 continue;
             }
             let mut graph = Graph::new();
-            graph.opset_imports.insert(String::new(), 17);
+            graph.set_opset_import(String::new(), 17);
             let shape = if symbolic {
                 let batch = graph.create_symbol(None);
                 vec![Dim::Symbolic(batch), Dim::Static(2)]
@@ -4256,7 +4255,7 @@ fn static_preparation_reaches_first_kernels_and_keeps_unrecognized_owners_alive(
 #[test]
 fn producer_backed_initializer_defaults_never_freeze_runtime_operands() {
     let mut graph = Graph::new();
-    graph.opset_imports.insert(String::new(), 17);
+    graph.set_opset_import(String::new(), 17);
     let x = graph.create_named_value("x", DataType::Float64, static_shape([1, 5]));
     graph.add_input(x);
     let scale = graph.create_named_value("scale", DataType::Float64, static_shape([1]));
@@ -4341,7 +4340,7 @@ fn producer_backed_initializer_defaults_never_freeze_runtime_operands() {
 fn symbolic_cpu_session_prepares_constants_at_load_with_own_retention_policy() {
     for admitted in [false, true] {
         let mut graph = Graph::new();
-        graph.opset_imports.insert(String::new(), 17);
+        graph.set_opset_import(String::new(), 17);
         let batch = graph.create_symbol(None);
         let x = graph.create_named_value(
             "x",
@@ -4411,7 +4410,7 @@ fn symbolic_cpu_session_prepares_constants_at_load_with_own_retention_policy() {
 #[test]
 fn static_constant_preparation_never_caches_producer_backed_initializer_defaults() {
     let mut graph = Graph::new();
-    graph.opset_imports.insert(String::new(), 17);
+    graph.set_opset_import(String::new(), 17);
     let x = graph.create_named_value("x", DataType::Float32, static_shape([1, 5]));
     let source = graph.create_named_value("source", DataType::Float16, static_shape([5, 7]));
     let b = graph.create_named_value("b", DataType::Float16, static_shape([5, 7]));
@@ -4466,7 +4465,7 @@ fn static_constant_preparation_never_caches_producer_backed_initializer_defaults
 fn configured_cpu_fallback_is_used_and_non_cpu_fallback_is_rejected() {
     let make_graph = || {
         let mut graph = Graph::new();
-        graph.opset_imports.insert(String::new(), 17);
+        graph.set_opset_import(String::new(), 17);
         let x = graph.create_named_value("x", DataType::Float32, vec![Dim::Static(1)]);
         let y = graph.create_named_value("y", DataType::Float32, vec![Dim::Static(1)]);
         graph.add_input(x);
@@ -4510,7 +4509,7 @@ fn configured_cpu_fallback_is_used_and_non_cpu_fallback_is_rejected() {
     let mut child = ChildExecutor::new(
         "configured-fallback-child",
         make_graph(),
-        exec.graph.opset_imports.clone(),
+        exec.graph.opset_imports().clone(),
         Arc::new(WeightStore::new()),
         Arc::clone(&cuda),
         Some(Arc::clone(&cpu)),
@@ -4552,7 +4551,7 @@ fn configured_cpu_fallback_is_used_and_non_cpu_fallback_is_rejected() {
 fn cuda_decline_warns_and_falls_back_to_cpu_unless_strict() {
     let graph = || {
         let mut graph = Graph::new();
-        graph.opset_imports.insert(String::new(), 17);
+        graph.set_opset_import(String::new(), 17);
         let input = graph.create_named_value("input", DataType::Float32, vec![Dim::Static(1)]);
         let output = graph.create_named_value("output", DataType::Float32, vec![Dim::Static(1)]);
         graph.add_input(input);
@@ -5193,7 +5192,7 @@ impl ExecutionProvider for BuildTransactionProbeEp {
                     )));
                 }
             }
-            if scope.producers.insert(op.id) {
+            if scope.producers.insert(op.id()) {
                 state.producer_setups += 1;
             }
         }
@@ -5345,7 +5344,7 @@ impl ExecutionProvider for BuildTransactionProbeEp {
 
 fn build_transaction_probe_graph(names: &[&str]) -> Graph {
     let mut graph = Graph::new();
-    graph.opset_imports.insert(String::new(), 17);
+    graph.set_opset_import(String::new(), 17);
     let mut value = graph.create_named_value("input", DataType::Float32, vec![Dim::Static(1)]);
     graph.add_input(value);
     for (index, name) in names.iter().enumerate() {
@@ -5580,7 +5579,7 @@ fn sequence_executor_preserves_element_arc_identity() {
     use onnx_runtime_ir::{TensorData, WeightRef, static_shape};
 
     let mut graph = Graph::new();
-    graph.opset_imports.insert(String::new(), 17);
+    graph.set_opset_import(String::new(), 17);
 
     let input = graph.create_named_value("input", DataType::Float32, static_shape([2]));
     graph.set_initializer(
@@ -5897,7 +5896,7 @@ fn compress_runs_with_image_sized_condition_including_empty_and_full() {
 
     for (selected, expected_len) in scenarios {
         let mut graph = Graph::new();
-        graph.opset_imports.insert(String::new(), 17);
+        graph.set_opset_import(String::new(), 17);
 
         let x = graph.create_named_value("x", DataType::Float32, static_shape([n]));
         graph.add_input(x);
@@ -6059,7 +6058,7 @@ fn dynamic_output_shapes_slice_is_single_output() {
     assert_eq!(out[0], vec![2, 2]);
 
     let mut custom_slice = Node::new(NodeId(1), "Slice", vec![], vec![ValueId(0)]);
-    custom_slice.domain = "example.custom".into();
+    custom_slice.set_domain("example.custom");
     assert!(
         dynamic_output_shapes(
             &custom_slice,
@@ -6199,7 +6198,7 @@ fn dynamic_output_shapes_gqa_supports_packed_qkv() {
         ],
         vec![ValueId(7), ValueId(8), ValueId(9)],
     );
-    node.domain = "com.microsoft".into();
+    node.set_domain("com.microsoft");
     node.attributes
         .insert("num_heads".into(), Attribute::Int(14));
     node.attributes
@@ -6245,11 +6244,11 @@ fn dynamic_output_shapes_gqa_supports_packed_qkv() {
 #[test]
 fn effective_opset_reads_graph_import() {
     let mut graph = Graph::default();
-    graph.opset_imports.insert(String::new(), 12);
+    graph.set_opset_import(String::new(), 12);
     let node = Node::new(NodeId(0), "Softmax", vec![], vec![]);
     assert_eq!(effective_opset(&graph, &node), 12);
 
-    graph.opset_imports.insert(String::new(), 0);
+    graph.set_opset_import(String::new(), 0);
     assert_eq!(effective_opset(&graph, &node), 0);
 }
 
@@ -6521,7 +6520,7 @@ fn aligned_external_initializer_is_borrowed_zero_copy() {
     store.map_external(&path).unwrap();
 
     let mut g = Graph::new();
-    g.opset_imports.insert(String::new(), 17);
+    g.set_opset_import(String::new(), 17);
     let w = g.create_named_value("W", DataType::Float32, static_shape([4]));
     g.set_initializer(
         w,
@@ -6578,7 +6577,7 @@ fn device_unaligned_external_initializer_is_borrowed_at_dtype_alignment() {
     store.map_external(&path).unwrap();
 
     let mut g = Graph::new();
-    g.opset_imports.insert(String::new(), 17);
+    g.set_opset_import(String::new(), 17);
     let w = g.create_named_value("W", DataType::Float32, static_shape([4]));
     g.set_initializer(
         w,
@@ -6746,7 +6745,7 @@ fn producer_backed_initializer_is_not_borrowed() {
     store.map_external(&path).unwrap();
 
     let mut g = Graph::new();
-    g.opset_imports.insert(String::new(), 17);
+    g.set_opset_import(String::new(), 17);
     let x = g.create_named_value("X", DataType::Float32, static_shape([4]));
     g.add_input(x);
     let w = g.create_named_value("W", DataType::Float32, static_shape([4]));
@@ -6806,7 +6805,7 @@ fn scoped_shape_operands_follow_live_external_loans() {
         (DataType::Float32, true),
     ] {
         let mut graph = Graph::new();
-        graph.opset_imports.insert(String::new(), 13);
+        graph.set_opset_import(String::new(), 13);
         let offset = graph.create_named_value("offset", dtype, static_shape([]));
         let width_input = graph.create_named_value("width", dtype, static_shape([]));
         let delta = graph.create_named_value("delta", dtype, static_shape([]));
@@ -6919,7 +6918,7 @@ fn warm_decode_seeding_admits_previously_unresolved_capture_safe_node() {
     use onnx_runtime_ir::{Attribute, static_shape};
 
     let mut graph = Graph::new();
-    graph.opset_imports.insert(String::new(), 13);
+    graph.set_opset_import(String::new(), 13);
     // Range(start, limit, delta) with all three supplied at run time, so
     // static shape inference cannot pin the output length: it stays symbolic
     // (data-dependent) and `resolve_soft` omits it.

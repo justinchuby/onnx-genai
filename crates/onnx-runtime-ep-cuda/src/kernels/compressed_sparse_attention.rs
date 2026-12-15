@@ -1059,7 +1059,7 @@ impl KernelFactory for CompressedSparseAttentionFactory {
             ratio == 128 && matches!(cache_format.as_str(), "f32" | "fp8_e4m3_block64");
         let device_resident_ratio128 = ratio == 128
             && matches!(cache_format.as_str(), "f32" | "fp8_e4m3_block64")
-            && node.outputs.len() == 3;
+            && node.outputs().len() == 3;
         // B6: ratio-4 main KV compression (outputs 1/2) on device — the last
         // host-staged ratio-4 stage. With it the whole ratio-4 decode is
         // device-resident.
@@ -1077,7 +1077,7 @@ impl KernelFactory for CompressedSparseAttentionFactory {
                 && device_index_compression
                 && device_index_scoring
                 && device_ratio4_attention
-                && node.outputs.len() == 6);
+                && node.outputs().len() == 6);
         let configured_scale = node
             .attr("scale")
             .and_then(|attribute| attribute.as_float())
@@ -1123,7 +1123,7 @@ impl KernelFactory for CompressedSparseAttentionFactory {
             // for differential debugging (never an automatic production fallback).
             force_host: force_host_from_env(),
             metrics: self.metrics.clone(),
-            layer_id: node.id.0 as u64,
+            layer_id: node.id().0 as u64,
             ratio: ratio as u64,
             qk_rope_head_dim: usize::try_from(
                 node.attr("qk_rope_head_dim")
@@ -2764,10 +2764,10 @@ pub(crate) fn unsupported_reason(
         return Some(Cow::Owned(format!("{OP}: {error}")));
     }
 
-    if shapes.len() != node.inputs.len() || input_dtypes.len() != node.inputs.len() {
+    if shapes.len() != node.inputs().len() || input_dtypes.len() != node.inputs().len() {
         return Some(Cow::Owned(format!(
             "{OP}: claim metadata must cover all {} positional inputs (got {} shapes and {} dtypes)",
-            node.inputs.len(),
+            node.inputs().len(),
             shapes.len(),
             input_dtypes.len()
         )));
@@ -2808,13 +2808,13 @@ fn validate_ratio4_claim(
     input_dtypes: &[DataType],
     cache_format: &str,
 ) -> std::result::Result<(), String> {
-    if node.inputs.len() < 19 || node.inputs[11..19].iter().any(Option::is_none) {
+    if node.inputs().len() < 19 || node.inputs()[11..19].iter().any(Option::is_none) {
         return Err("ratio-4 requires all eight index inputs (11..=18)".into());
     }
-    if !(5..=6).contains(&node.outputs.len()) {
+    if !(5..=6).contains(&node.outputs().len()) {
         return Err(format!(
             "ratio-4 requires 5 or 6 outputs, got {}",
-            node.outputs.len()
+            node.outputs().len()
         ));
     }
     if node
@@ -2920,17 +2920,17 @@ fn validate_ratio128_claim(
     input_dtypes: &[DataType],
     cache_format: &str,
 ) -> std::result::Result<(), String> {
-    for (index, input) in node.inputs.iter().enumerate().take(19).skip(11) {
+    for (index, input) in node.inputs().iter().enumerate().take(19).skip(11) {
         if input.is_some() {
             return Err(format!(
                 "ratio-4-only input {index} is unsupported for ratio-128"
             ));
         }
     }
-    if node.outputs.len() != 3 {
+    if node.outputs().len() != 3 {
         return Err(format!(
             "ratio-128 requires exactly 3 outputs, got {}",
-            node.outputs.len()
+            node.outputs().len()
         ));
     }
     if cache_format == "fp4_e2m1_block32" {
@@ -2999,7 +2999,7 @@ fn validate_attention_bias_claim(
     shapes: &[Shape],
     input_dtypes: &[DataType],
 ) -> std::result::Result<(), String> {
-    if !node.inputs.get(19).is_some_and(Option::is_some)
+    if !node.inputs().get(19).is_some_and(Option::is_some)
         || input_dtypes.get(19) == Some(&DataType::Undefined)
     {
         return Ok(());

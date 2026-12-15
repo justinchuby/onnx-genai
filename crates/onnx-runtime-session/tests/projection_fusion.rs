@@ -74,7 +74,7 @@ fn build(bytes: &[u8], enabled: bool) -> InferenceSession {
 
 fn count(graph: &Graph, op_type: &str) -> usize {
     graph
-        .nodes
+        .nodes()
         .values()
         .filter(|node| node.op_type == op_type)
         .count()
@@ -122,12 +122,12 @@ fn projection_fusion_matches_unfused_and_concatenates_rows() {
 
     let fused_matmul = fused
         .graph()
-        .nodes
+        .nodes()
         .values()
         .find(|node| node.op_type == "MatMulNBits")
         .unwrap();
-    let fused_weight = fused_matmul.inputs[1].unwrap();
-    let fused_scales = fused_matmul.inputs[2].unwrap();
+    let fused_weight = fused_matmul.inputs()[1].unwrap();
+    let fused_scales = fused_matmul.inputs()[2].unwrap();
     let WeightRef::Inline(fused_weight_data) =
         fused.graph().initializers().get(&fused_weight).unwrap()
     else {
@@ -232,11 +232,11 @@ fn projection_fusion_materializes_int64_split_initializer() {
     let session = build(&bytes, true);
     let split = session
         .graph()
-        .nodes
+        .nodes()
         .values()
         .find(|node| node.op_type == "Split")
         .unwrap();
-    let split_value = split.inputs[1].expect("explicit Split sizes input");
+    let split_value = split.inputs()[1].expect("explicit Split sizes input");
     assert_eq!(session.graph().value(split_value).dtype(), DataType::Int64);
     let WeightRef::Inline(split_data) = session.graph().initializers().get(&split_value).unwrap()
     else {

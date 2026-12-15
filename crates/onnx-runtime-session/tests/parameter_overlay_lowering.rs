@@ -42,7 +42,7 @@ struct Case {
 fn model(case: Case, weight: &[f32]) -> (Graph, Vec<usize>) {
     let mut graph = Graph::new();
     graph.ir_version = Some(10);
-    graph.opset_imports.insert(String::new(), 17);
+    graph.set_opset_import(String::new(), 17);
     let source = constant(&mut graph, "arbitrary.source.weight", &[2, 3], weight);
     let view = if case.view_transpose {
         let view = graph.create_named_value("view", DataType::Float32, static_shape([3, 2]));
@@ -109,7 +109,7 @@ fn model(case: Case, weight: &[f32]) -> (Graph, Vec<usize>) {
             .map(|i| (i + 1) as f32 * 0.125)
             .collect::<Vec<_>>();
         let bias = constant(&mut graph, "bias", &output, &bias);
-        node.inputs.push(Some(bias));
+        node.push_input(Some(bias));
         for (name, value) in [
             ("transA", i64::from(case.trans_a)),
             ("transB", i64::from(case.trans_b)),
@@ -183,7 +183,7 @@ fn generated_parameter_overlay_matches_real_stored_weight_update_for_all_matrix_
         let lowered = plan.lower().unwrap();
         let ports = lowered.inputs()[0].clone();
         let (graph, _) = lowered.into_parts();
-        assert!(graph.nodes.iter().any(|(_, node)| node.op_type == "If"));
+        assert!(graph.nodes().iter().any(|(_, node)| node.op_type == "If"));
         let mut actual = InferenceSession::from_graph(graph).unwrap();
         let mut original = InferenceSession::from_graph(model(case, &weight).0).unwrap();
         let mut oracle = InferenceSession::from_graph(model(case, &updated).0).unwrap();
@@ -510,16 +510,16 @@ fn loaded_parameter_identity_uses_declared_metadata_and_preserves_unicode_proven
     };
     let mut graph = model(case, &[1., 2., 3., 4., 5., 6.]).0;
     let source = *graph.initializers().keys().next().unwrap();
-    graph.value_mut(source).name = Some("opaque.initializer.73".into());
+    graph.value_mut(source).set_name(Some("opaque.initializer.73".into()));
     let property = "producer.original.parameter";
     let identity = "模块.矩阵.weight";
-    graph.value_mut(source).initializer_metadata_props.push(
+    graph.value_mut(source).initializer_metadata_props_mut().push(
         onnx_runtime_ir::onnx::StringStringEntryProto {
             key: property.into(),
             value: identity.into(),
         },
     );
-    graph.value_mut(source).initializer_metadata_props.push(
+    graph.value_mut(source).initializer_metadata_props_mut().push(
         onnx_runtime_ir::onnx::StringStringEntryProto {
             key: "producer.saved.axes".into(),
             value: "in_out".into(),
@@ -527,7 +527,7 @@ fn loaded_parameter_identity_uses_declared_metadata_and_preserves_unicode_proven
     );
     graph
         .value_mut(source)
-        .metadata_props
+        .metadata_props_mut()
         .push(onnx_runtime_ir::onnx::StringStringEntryProto {
             key: "export.note".into(),
             value: "保留此来源".into(),
@@ -615,7 +615,7 @@ fn parameter_source_identity_rejects_conflicts_ambiguity_and_same_backing_aliase
         property: property.into(),
         name: "saved.weight".into(),
     };
-    graph.value_mut(source).initializer_metadata_props.push(
+    graph.value_mut(source).initializer_metadata_props_mut().push(
         onnx_runtime_ir::onnx::StringStringEntryProto {
             key: property.into(),
             value: "saved.weight".into(),
@@ -641,7 +641,7 @@ fn parameter_source_identity_rejects_conflicts_ambiguity_and_same_backing_aliase
         "a conflicting original-name annotation must never be bypassed by the SSA display name"
     );
     let mut conflicting = graph.clone();
-    conflicting.value_mut(source).metadata_props.push(
+    conflicting.value_mut(source).metadata_props_mut().push(
         onnx_runtime_ir::onnx::StringStringEntryProto {
             key: property.into(),
             value: "different.weight".into(),
@@ -676,7 +676,7 @@ fn parameter_source_identity_rejects_conflicts_ambiguity_and_same_backing_aliase
 fn generated_parameter_overlay_preserves_inactive_half_bias_fusion_bits() {
     let mut graph = Graph::new();
     graph.ir_version = Some(10);
-    graph.opset_imports.insert(String::new(), 17);
+    graph.set_opset_import(String::new(), 17);
     let x = graph.create_named_value("activation", DataType::Float16, static_shape([1, 1]));
     graph.add_input(x);
     let weight =
@@ -722,9 +722,9 @@ fn generated_parameter_overlay_preserves_inactive_half_bias_fusion_bits() {
     assert!(
         reference
             .graph()
-            .nodes
+            .nodes()
             .iter()
-            .any(|(_, node)| node.domain == "com.microsoft" && node.op_type == "FusedMatMulBias"),
+            .any(|(_, node)| node.domain() == "com.microsoft" && node.op_type == "FusedMatMulBias"),
         "the control must really compile the unmodified half projection/bias fusion"
     );
     let activation =

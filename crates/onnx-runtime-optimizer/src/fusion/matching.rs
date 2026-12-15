@@ -241,8 +241,8 @@ pub(super) fn score_multiplier(
     node: &Node,
     ctx: &PassContext,
 ) -> Option<f32> {
-    let a = node.inputs[0]?;
-    let b = node.inputs[1]?;
+    let a = node.inputs()[0]?;
+    let b = node.inputs()[1]?;
     if node.op_type == "Div" {
         if a != scores {
             return None;
@@ -262,7 +262,7 @@ pub(super) fn score_multiplier(
 }
 
 pub(super) fn transpose_eligible(graph: &Graph, node: &Node, score: NodeId) -> bool {
-    node.outputs
+    node.outputs()
         .first()
         .copied()
         .flatten()
@@ -283,7 +283,7 @@ pub(super) fn scaled_is(
     factor: f32,
     ctx: &PassContext,
 ) -> bool {
-    match node.inputs.as_slice() {
+    match node.inputs() {
         [Some(a), Some(b)] if node.op_type == "Div" && *a == x => {
             read_scalar_const_f32(graph, *b, x, ctx).is_some_and(|value| approx(value, divisor))
         }

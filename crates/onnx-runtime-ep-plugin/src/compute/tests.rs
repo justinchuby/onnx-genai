@@ -396,7 +396,7 @@ fn matmul_family_ops_resolve_to_their_own_strategies() {
     use onnx_runtime_ir::{Node, NodeId};
     let node = |op: &str, domain: &str| {
         let mut n = Node::new(NodeId(0), op, Vec::new(), Vec::new());
-        n.domain = domain.to_string();
+        n.set_domain(domain);
         n
     };
     assert!(matches!(
@@ -525,7 +525,7 @@ fn native_registry_unpack_stages_count_for_both_default_domain_spellings() {
             vec![Some(ValueId(0)), Some(ValueId(1))],
             vec![ValueId(2)],
         );
-        node.domain = domain.into();
+        node.set_domain(domain);
         node.version = Some(29);
         node.attributes.insert("bits".into(), Attribute::Int(4));
         let rule = ShapeInference::for_node(&node, &[], 1);
@@ -783,7 +783,7 @@ fn dsa_index_select_node(domain: &str, version: i64, top_k: Attribute) -> Node {
         (0..4).map(|index| Some(ValueId(index))).collect(),
         vec![ValueId(100)],
     );
-    node.domain = domain.into();
+    node.set_domain(domain);
     node.version = Some(version);
     node.attributes.insert("top_k".into(), top_k);
     node.attributes
@@ -1090,7 +1090,7 @@ fn foreign_domain_expand_is_not_a_shared_native_rule() {
         vec![None, None],
         vec![onnx_runtime_ir::ValueId(2)],
     );
-    node.domain = "example.foreign".into();
+    node.set_domain("example.foreign");
     node.version = Some(8);
     assert!(
         !matches!(
@@ -1242,11 +1242,11 @@ fn dft_shared_and_plugin_defaults_agree_across_opsets() {
     assert_eq!(infer(&strategy, &[x]).unwrap(), vec![vec![1, 8, 4, 2]]);
 
     let mut input_node = make_node(20);
-    input_node.inputs = vec![
+    input_node.set_inputs(vec![
         Some(onnx_runtime_ir::ValueId(0)),
         None,
         Some(onnx_runtime_ir::ValueId(2)),
-    ];
+    ]);
     let axis_value = [1i64];
     let axis = i64_scalar(&axis_value, &[], &[]);
     let absent_length = TensorView::absent(DataType::Int64);
@@ -1636,7 +1636,7 @@ fn attention_for_node_routes_each_domain_to_its_own_rule() {
     // rule, and `plugin_ort_e2e`'s `msft_attention_assignment_f32` fixture
     // is the end-to-end falsifier for that.
     let mut contrib = Node::new(NodeId(0), "Attention", Vec::new(), Vec::new());
-    contrib.domain = "com.microsoft".into();
+    contrib.set_domain("com.microsoft");
     assert!(matches!(
         ShapeInference::for_node(&contrib, &[], 1),
         ShapeInference::MsftAttention { .. }
@@ -1865,8 +1865,8 @@ fn ranked_symbolic_append_strategy_resolves_empty_and_growing_past() {
     let output =
         graph.create_named_value("present", DataType::Float32, vec![Dim::Symbolic(present)]);
     let mut node = bare_node("Concat");
-    node.inputs = vec![Some(input), Some(append)];
-    node.outputs = vec![Some(output)];
+    node.set_inputs(vec![Some(input), Some(append)]);
+    node.set_outputs(vec![Some(output)]);
     let strategy =
         ShapeInference::for_graph_node(&node, &graph, None, &[vec![None], vec![Some(1)]], 1);
     for extent in [0, 1, 2] {
@@ -3312,7 +3312,7 @@ fn for_node_layer_norm_family_resolves() {
         ("SkipSimplifiedLayerNormalization", "com.microsoft"),
     ] {
         let mut node = bare_node(op);
-        node.domain = domain.to_string();
+        node.set_domain(domain);
         assert!(
             matches!(
                 ShapeInference::for_node(&node, &[], 2),

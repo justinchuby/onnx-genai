@@ -13,7 +13,7 @@ pub(super) enum Kind {
 
 impl Kind {
     pub(super) fn of(node: &Node, opset: u64) -> Option<Self> {
-        if node.domain != "com.microsoft" || opset != 1 {
+        if node.domain() != "com.microsoft" || opset != 1 {
             return None;
         }
         match node.op_type.as_str() {

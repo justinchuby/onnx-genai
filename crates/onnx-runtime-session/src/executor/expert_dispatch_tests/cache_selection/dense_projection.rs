@@ -71,7 +71,7 @@ impl Fixture {
 }
 fn fixture(rows: usize, lanes: usize, transposed: bool, with_bias: bool) -> Fixture {
     let mut graph = Graph::new();
-    graph.opset_imports.insert(String::new(), 29);
+    graph.set_opset_import(String::new(), 29);
     let x = graph.create_named_value("x", DataType::Float32, static_shape([rows, DEPTH]));
     let routes = graph.create_named_value("routes", DataType::Int64, static_shape([rows, lanes]));
     graph.add_input(x);
@@ -210,14 +210,14 @@ fn warm_and_split(hardware: bool) {
             if signature == 1 {
                 // The standard optional bias also permits an explicit absent
                 // fourth positional slot, not just a three-input signature.
-                source
+                let gmm_id = source
                     .graph
-                    .nodes
-                    .values_mut()
-                    .find(|node| node.op_type == "GroupedMatMul")
+                    .nodes()
+                    .iter()
+                    .find(|(_, node)| node.op_type == "GroupedMatMul")
                     .unwrap()
-                    .inputs
-                    .push(None);
+                    .0;
+                source.graph.push_input(gmm_id, None);
             }
             let (mut session, observation) = configured_impl(
                 source.graph.clone(),
@@ -608,7 +608,7 @@ fn matrix_transpose_source(transposed: bool, observed: bool) -> (Fixture, ValueI
 }
 fn assert_matrix_transpose_folded(graph: &Graph, transposed: bool, observed: bool) {
     let projections = graph
-        .nodes
+        .nodes()
         .values()
         .filter(|n| n.op_type == "GroupedMatMul")
         .collect::<Vec<_>>();
@@ -618,7 +618,7 @@ fn assert_matrix_transpose_folded(graph: &Graph, transposed: bool, observed: boo
         node.attr("transB").and_then(Attribute::as_int),
         Some(i64::from(!transposed))
     );
-    let bank = node.inputs[1].unwrap();
+    let bank = node.inputs()[1].unwrap();
     assert_eq!(graph.value(bank).name.as_deref(), Some("original_bank"));
     assert!(
         graph.initializers().contains_key(&bank),
@@ -626,7 +626,7 @@ fn assert_matrix_transpose_folded(graph: &Graph, transposed: bool, observed: boo
     );
     assert_eq!(
         graph
-            .nodes
+            .nodes()
             .values()
             .filter(|n| n.op_type == "Transpose")
             .count(),

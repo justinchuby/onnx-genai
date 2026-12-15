@@ -84,7 +84,7 @@ fn check(authored: Olmo1Source, fused: bool, factor: f32, label: &str) {
     let make = |embeds| {
         let built = gguf::build(&admitted_group, options(embeds)).unwrap();
         assert_eq!(built.max_sequence_length, 6);
-        assert_eq!(built.graph.opset_imports.get(""), Some(&29));
+        assert_eq!(built.graph.opset_imports().get(""), Some(&29));
         let actual_sources = built
             .graph
             .initializers()
@@ -115,7 +115,7 @@ fn check(authored: Olmo1Source, fused: bool, factor: f32, label: &str) {
         assert_eq!(
             built
                 .graph
-                .nodes
+                .nodes()
                 .iter()
                 .filter(|(_, n)| n.op_type == "Clip")
                 .count(),
@@ -367,7 +367,7 @@ fn olmo1_original_normless_roles_geometry_clamp_and_unknown_facts_refuse_then_ma
         assert_eq!(
             inspected
                 .graph()
-                .nodes
+                .nodes()
                 .iter()
                 .filter(|(_, n)| n.op_type == "Clip")
                 .count(),

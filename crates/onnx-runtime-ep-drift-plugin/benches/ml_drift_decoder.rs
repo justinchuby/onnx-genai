@@ -210,21 +210,21 @@ fn run_stage(
     let build = start.elapsed();
     let expected_partitions = session
         .graph()
-        .nodes
+        .nodes()
         .values()
-        .filter(|node| node.domain == RUNTIME_DOMAIN && node.op_type == "NativePluginFused")
+        .filter(|node| node.domain() == RUNTIME_DOMAIN && node.op_type == "NativePluginFused")
         .map(|node| {
             let device = node
                 .device
-                .ok_or_else(|| invalid(format!("Drift partition {} has no device", node.id.0)))?;
+                .ok_or_else(|| invalid(format!("Drift partition {} has no device", node.id().0)))?;
             Ok((
-                u64::from(node.id.0),
+                u64::from(node.id().0),
                 device.device_type.trace_name().into_owned(),
             ))
         })
         .collect::<Result<BTreeMap<_, _>>>()?;
     let partitions = expected_partitions.len();
-    let host_nodes = session.graph().nodes.len() - partitions;
+    let host_nodes = session.graph().nodes().len() - partitions;
     if require_full_ep && host_nodes != 0 {
         return Err(invalid(format!(
             "strict decoder expected every node on the EP, found {host_nodes} nodes outside EP partitions"

@@ -548,7 +548,7 @@ fn graph_input_shape(graph: &onnx_runtime_ir::Graph, port: &str) -> Option<Vec<O
     let value = graph
         .inputs()
         .iter()
-        .filter_map(|id| graph.values.get(*id))
+        .filter_map(|id| graph.values().get(*id))
         .find(|value| value.name.as_deref() == Some(port))?;
     Some(
         value

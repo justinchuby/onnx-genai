@@ -10,7 +10,7 @@ use prost::Message;
 #[test]
 fn anonymous_edges_boundaries_and_weights_survive_without_changing_optional_holes() {
     let mut graph = Graph::new();
-    graph.opset_imports.insert(String::new(), 17);
+    graph.set_opset_import(String::new(), 17);
     let x = graph.create_value(DataType::Float32, static_shape([2]));
     graph.add_input(x);
     let weight = graph.create_value(DataType::Float32, static_shape([2]));
@@ -26,7 +26,7 @@ fn anonymous_edges_boundaries_and_weights_survive_without_changing_optional_hole
         ),
     );
     let mid = graph.create_value(DataType::Float32, static_shape([2]));
-    graph.value_mut(mid).name = Some(String::new());
+    graph.value_mut(mid).set_name(Some(String::new()));
     let y = graph.create_named_value("__nxrt_value_0", DataType::Float32, static_shape([2]));
     let inverse = graph.create_value(DataType::Float32, static_shape([1]));
     graph.create_value(DataType::Undefined, static_shape([])); // Dead anonymous metadata stays omitted.
@@ -42,7 +42,7 @@ fn anonymous_edges_boundaries_and_weights_survive_without_changing_optional_hole
         vec![Some(mid), Some(weight), None],
         vec![y],
     );
-    norm.outputs = vec![Some(y), None, Some(inverse)];
+    norm.set_outputs(vec![Some(y), None, Some(inverse)]);
     graph.insert_node(norm);
     graph.add_output(y);
     graph.add_output(inverse);
@@ -65,14 +65,14 @@ fn anonymous_edges_boundaries_and_weights_survive_without_changing_optional_hole
     assert!(graph.value(x).name.is_none());
     assert_eq!(graph.value(mid).name.as_deref(), Some(""));
     let (loaded, _) = load_model_ir_bytes_with_weights(&bytes, ".", &Default::default()).unwrap();
-    let nodes = loaded.nodes.values().collect::<Vec<_>>();
-    assert_eq!(nodes[0].outputs[0], nodes[1].inputs[0]);
-    assert!(nodes[1].inputs[2].is_none() && nodes[1].outputs[1].is_none());
-    assert_eq!(nodes[1].outputs[2], Some(loaded.outputs()[1]));
+    let nodes = loaded.nodes().values().collect::<Vec<_>>();
+    assert_eq!(nodes[0].outputs()[0], nodes[1].inputs()[0]);
+    assert!(nodes[1].inputs()[2].is_none() && nodes[1].outputs()[1].is_none());
+    assert_eq!(nodes[1].outputs()[2], Some(loaded.outputs()[1]));
 }
 fn branch(last: &str) -> Graph {
     let mut graph = Graph::new();
-    graph.opset_imports.insert(String::new(), 17);
+    graph.set_opset_import(String::new(), 17);
     let capture = graph.create_named_value("__nxrt_value_0", DataType::Float32, static_shape([2]));
     let local = graph.create_named_value("__nxrt_value_1", DataType::Float32, static_shape([2]));
     let mid = graph.create_value(DataType::Float32, static_shape([2]));
@@ -91,7 +91,7 @@ fn branch(last: &str) -> Graph {
 #[test]
 fn nested_scope_names_reserve_explicit_names_and_preserve_indexed_captures() {
     let mut graph = Graph::new();
-    graph.opset_imports.insert(String::new(), 17);
+    graph.set_opset_import(String::new(), 17);
     let cond = graph.create_named_value("cond", DataType::Bool, static_shape([]));
     graph.add_input(cond);
     let x = graph.create_named_value("x", DataType::Float32, static_shape([2]));
@@ -115,8 +115,7 @@ fn nested_scope_names_reserve_explicit_names_and_preserve_indexed_captures() {
     }
     let id = graph.insert_node(choose);
     graph
-        .subgraphs
-        .insert((id, "else_branch".into()), branch("Neg"));
+        .set_subgraph(id, "else_branch", branch("Neg"));
     let proto = encode_model_proto(&Model::new(&graph)).unwrap();
     let encoded = proto.graph.as_ref().unwrap();
     assert_eq!(encoded.node[0].output[0], "__nxrt_value_2");
@@ -142,12 +141,12 @@ fn nested_scope_names_reserve_explicit_names_and_preserve_indexed_captures() {
     }
     let loaded = load_model_ir_bytes(&proto.encode_to_vec(), &Default::default()).unwrap();
     let choose = loaded
-        .nodes
+        .nodes()
         .values()
         .find(|node| node.op_type == "If")
         .unwrap();
     for key in ["then_branch", "else_branch"] {
-        let body = &loaded.subgraphs[&(choose.id, key.into())];
+        let body = &loaded.subgraphs()[&(choose.id(), key.into())];
         assert_eq!(
             body.required_outer_names(),
             std::collections::HashSet::from(["__nxrt_value_0".to_owned()])
@@ -161,17 +160,17 @@ fn nested_scope_names_reserve_explicit_names_and_preserve_indexed_captures() {
 }
 fn function_model() -> Graph {
     let mut graph = Graph::new();
-    graph.opset_imports.insert(String::new(), 17);
-    graph.opset_imports.insert("local".into(), 1);
+    graph.set_opset_import(String::new(), 17);
+    graph.set_opset_import("local", 1);
     let x = graph.create_named_value("x", DataType::Float32, static_shape([2]));
     let y = graph.create_named_value("y", DataType::Float32, static_shape([2]));
     graph.add_input(x);
     graph.add_output(y);
     let mut call = Node::new(NodeId(0), "F", vec![Some(x)], vec![y]);
-    call.domain = "local".into();
+    call.set_domain("local");
     graph.insert_node(call);
     let mut body = Graph::new();
-    body.opset_imports.insert(String::new(), 17);
+    body.set_opset_import(String::new(), 17);
     let input = body.create_value(DataType::Float32, static_shape([2]));
     let mid = body.create_value(DataType::Float32, static_shape([2]));
     let output = body.create_value(DataType::Float32, static_shape([2]));
@@ -240,23 +239,29 @@ fn function_anonymous_formals_use_declared_names_and_defaults_remain_intact() {
 fn invalid_value_bindings_fail_actionably_instead_of_becoming_holes() {
     for mode in ["dangling", "duplicate", "free"] {
         let mut graph = Graph::new();
-        graph.opset_imports.insert(String::new(), 17);
+        graph.set_opset_import(String::new(), 17);
         let x = graph.create_named_value("x", DataType::Float32, static_shape([2]));
         graph.add_input(x);
         let y = graph.create_named_value("y", DataType::Float32, static_shape([2]));
         graph.add_output(y);
-        graph.insert_node(Node::new(NodeId(0), "Identity", vec![Some(x)], vec![y]));
+        let identity = graph.insert_node(Node::new(NodeId(0), "Identity", vec![Some(x)], vec![y]));
         let expected = match mode {
             "dangling" => {
-                graph.values.remove(x);
+                let bad = Node::new(
+                    NodeId(0),
+                    "Identity",
+                    vec![Some(onnx_runtime_ir::ValueId(999))],
+                    vec![y],
+                );
+                graph.replace_node(identity, bad);
                 "input slot 0 references missing value"
             }
             "duplicate" => {
-                graph.value_mut(y).name = Some("x".into());
+                graph.value_mut(y).set_name(Some("x".into()));
                 "assign unique names"
             }
             _ => {
-                graph.value_mut(x).name = None;
+                graph.value_mut(x).set_name(None);
                 graph.set_inputs(Vec::new());
                 "name its outer-scope capture"
             }
@@ -283,7 +288,7 @@ fn inconsistent_function_formals_are_rejected_before_exporting_invalid_edges() {
             }
             "mismatch" => {
                 let input = function.body.inputs()[0];
-                function.body.value_mut(input).name = Some("other".into());
+                function.body.value_mut(input).set_name(Some("other".into()));
                 "align declaration and body names"
             }
             _ => {
@@ -308,29 +313,23 @@ fn inconsistent_function_formals_are_rejected_before_exporting_invalid_edges() {
 fn index_only_graph_attributes_are_exported_with_their_typed_locations() {
     use onnx_runtime_ir::GraphAttribute;
     let mut graph = Graph::new();
-    graph.opset_imports.insert(String::new(), 17);
-    graph.opset_imports.insert("local".into(), 1);
+    graph.set_opset_import(String::new(), 17);
+    graph.set_opset_import("local", 1);
     let x = graph.create_named_value("__nxrt_value_0", DataType::Float32, static_shape([2]));
     graph.add_input(x);
     let y = graph.create_named_value("y", DataType::Float32, static_shape([2]));
     graph.add_output(y);
     let mut node = Node::new(NodeId(0), "Custom", vec![Some(x)], vec![y]);
-    node.domain = "local".into();
+    node.set_domain("local");
     let id = graph.insert_node(node);
     graph
-        .subgraphs
-        .insert((id, GraphAttribute::single("choice")), branch("Relu"));
-    graph.subgraphs.insert(
-        (id, GraphAttribute::element("bodies", 0)),
-        branch("Identity"),
-    );
+        .set_subgraph(id, GraphAttribute::single("choice"), branch("Relu"));
+    graph.set_subgraph(id, GraphAttribute::element("bodies", 0), branch("Identity"));
     graph
-        .subgraphs
-        .insert((id, GraphAttribute::element("bodies", 1)), branch("Neg"));
+        .set_subgraph(id, GraphAttribute::element("bodies", 1), branch("Neg"));
     // A bracketed literal name is independent of the list element location.
     graph
-        .subgraphs
-        .insert((id, GraphAttribute::single("bodies[0]")), branch("Relu"));
+        .set_subgraph(id, GraphAttribute::single("bodies[0]"), branch("Relu"));
     let proto = encode_model_proto(&Model::new(&graph)).unwrap();
     let attrs = &proto.graph.as_ref().unwrap().node[0].attribute;
     assert_eq!(
@@ -365,7 +364,7 @@ fn invalid_body_registrations_fail_without_allocating_for_missing_list_elements(
     use onnx_runtime_ir::GraphAttribute;
     for mode in ["scalar", "mixed", "kind", "gap", "huge_gap", "owner"] {
         let mut graph = Graph::new();
-        graph.opset_imports.insert(String::new(), 17);
+        graph.set_opset_import(String::new(), 17);
         let x = graph.create_named_value("x", DataType::Float32, static_shape([2]));
         graph.add_input(x);
         let y = graph.create_named_value("y", DataType::Float32, static_shape([2]));
@@ -375,48 +374,44 @@ fn invalid_body_registrations_fail_without_allocating_for_missing_list_elements(
             "scalar" => {
                 graph
                     .node_mut(id)
-                    .attributes
+                    .attributes_mut()
                     .insert("body".into(), Attribute::Int(1));
                 graph
-                    .subgraphs
-                    .insert((id, GraphAttribute::single("body")), branch("Identity"));
+                    .set_subgraph(id, GraphAttribute::single("body"), branch("Identity"));
                 "non-graph attribute"
             }
             "mixed" => {
                 graph
-                    .subgraphs
-                    .insert((id, GraphAttribute::single("body")), branch("Identity"));
+                    .set_subgraph(id, GraphAttribute::single("body"), branch("Identity"));
                 graph
-                    .subgraphs
-                    .insert((id, GraphAttribute::element("body", 0)), branch("Identity"));
+                    .set_subgraph(id, GraphAttribute::element("body", 0), branch("Identity"));
                 "choose one attribute kind"
             }
             "kind" => {
-                graph.node_mut(id).attributes.insert(
+                graph.node_mut(id).attributes_mut().insert(
                     "body".into(),
                     Attribute::Graph(Box::new(branch("Identity"))),
                 );
                 graph
-                    .subgraphs
-                    .insert((id, GraphAttribute::element("body", 0)), branch("Identity"));
+                    .set_subgraph(id, GraphAttribute::element("body", 0), branch("Identity"));
                 "align the declaration"
             }
             "owner" => {
-                graph.subgraphs.insert(
-                    (NodeId(999), GraphAttribute::single("body")),
-                    branch("Identity"),
-                );
-                "missing owner node 999"
+                let err = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    graph.set_subgraph(
+                        NodeId(999),
+                        GraphAttribute::single("body"),
+                        branch("Identity"),
+                    );
+                }));
+                assert!(err.is_err(), "set_subgraph must reject non-live owner node 999");
+                continue;
             }
             _ => {
                 graph
-                    .subgraphs
-                    .insert((id, GraphAttribute::element("body", 0)), branch("Identity"));
+                    .set_subgraph(id, GraphAttribute::element("body", 0), branch("Identity"));
                 let index = if mode == "gap" { 2 } else { usize::MAX };
-                graph.subgraphs.insert(
-                    (id, GraphAttribute::element("body", index)),
-                    branch("Identity"),
-                );
+                graph.set_subgraph(id, GraphAttribute::element("body", index), branch("Identity"));
                 "missing index 1"
             }
         };

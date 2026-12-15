@@ -60,11 +60,11 @@ fn check_dynamic_selection(use_mlx: bool, choice: Choice, direct: bool) {
         .run(&mut graph, &PassContext::new())
         .unwrap();
     let node = graph
-        .nodes
+        .nodes()
         .values()
         .find(|n| n.op_type == onnx_runtime_ir::routed_moe::OP)
         .unwrap();
-    let node_id = node.id;
+    let node_id = node.id();
     let manager = ProcessMemoryManager::new().unwrap();
     let books = Arc::new(LedgerGovernor::new(LeaseLedger::new_for_device(
         DeviceKey::HOST,
@@ -225,7 +225,7 @@ fn check_dynamic_selection(use_mlx: bool, choice: Choice, direct: bool) {
         let mut before_rows = observation.rows.lock().unwrap().len();
         let actual = if let Some(kernel) = &kernel {
             let tensors: Vec<_> = node
-                .inputs
+                .inputs()
                 .iter()
                 .map(|id| {
                     let name = graph.value(id.unwrap()).name.as_ref().unwrap();

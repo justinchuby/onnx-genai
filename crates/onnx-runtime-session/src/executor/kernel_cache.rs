@@ -170,7 +170,7 @@ struct KvCacheSlots {
 }
 
 fn attention_kv_cache_slots(node: &Node) -> Option<KvCacheSlots> {
-    if node.domain == "com.microsoft" && node.op_type == "GroupQueryAttention" {
+    if node.domain() == "com.microsoft" && node.op_type == "GroupQueryAttention" {
         return Some(KvCacheSlots {
             past_inputs: &[3, 4],
             present_outputs: &[1, 2],
@@ -184,14 +184,14 @@ fn attention_kv_cache_slots(node: &Node) -> Option<KvCacheSlots> {
             last_axis_outputs: &[],
         });
     }
-    if node.domain == "pkg.nxrt._private" && node.op_type == "IndexShare" {
+    if node.domain() == "pkg.nxrt._private" && node.op_type == "IndexShare" {
         return Some(KvCacheSlots {
             past_inputs: &[3, 4],
             present_outputs: &[1, 2],
             last_axis_outputs: &[],
         });
     }
-    if (node.domain == "pkg.nxrt._private" || node.domain == "com.microsoft")
+    if (node.domain() == "pkg.nxrt._private" || node.domain() == "com.microsoft")
         && node.op_type == "CompressedSparseAttention"
     {
         // CSA cache records (derived from total_sequence_length) live on the
@@ -313,12 +313,12 @@ fn collect_structural_growing_symbols_excluding(
     pinned: &HashSet<SymbolId>,
 ) -> HashSet<SymbolId> {
     let mut growing = HashSet::new();
-    for node in graph.nodes.values() {
+    for node in graph.nodes().values() {
         let Some(slots) = attention_kv_cache_slots(node) else {
             continue;
         };
         for &idx in slots.past_inputs {
-            if let Some(Some(vid)) = node.inputs.get(idx).copied()
+            if let Some(Some(vid)) = node.inputs().get(idx).copied()
                 && let Some(value) = graph.try_value(vid)
                 && let Some(sym) = kv_growing_symbol(value.shape())
             {
@@ -330,7 +330,7 @@ fn collect_structural_growing_symbols_excluding(
         // present_sequence, head_dim]`, seq axis = penultimate). CSA cache
         // records land on outputs[1]/[3] (`[query[0], records, width]`).
         for &idx in slots.present_outputs {
-            if let Some(Some(vid)) = node.outputs.get(idx).copied()
+            if let Some(Some(vid)) = node.outputs().get(idx).copied()
                 && let Some(value) = graph.try_value(vid)
                 && let Some(sym) = kv_growing_symbol(value.shape())
             {
@@ -340,7 +340,7 @@ fn collect_structural_growing_symbols_excluding(
         // CSA ratio-4 output 5 carries the growing `selections` symbol on its
         // LAST axis (`[query[0], index_heads, query_seq, selections]`).
         for &idx in slots.last_axis_outputs {
-            if let Some(Some(vid)) = node.outputs.get(idx).copied()
+            if let Some(Some(vid)) = node.outputs().get(idx).copied()
                 && let Some(value) = graph.try_value(vid)
                 && let Some(sym) = last_axis_growing_symbol(value.shape())
             {
@@ -426,8 +426,8 @@ pub(super) fn collect_freeze_safe_mask_symbols(graph: &Graph) -> HashSet<SymbolI
 
     // value → consumers as (node id, input slot).
     let mut consumers: HashMap<ValueId, Vec<(NodeId, usize)>> = HashMap::new();
-    for (node_id, node) in graph.nodes.iter() {
-        for (slot, value) in node.inputs.iter().enumerate() {
+    for (node_id, node) in graph.nodes().iter() {
+        for (slot, value) in node.inputs().iter().enumerate() {
             if let Some(vid) = value {
                 consumers.entry(*vid).or_default().push((node_id, slot));
             }
@@ -482,7 +482,7 @@ pub(super) fn collect_freeze_safe_mask_symbols(graph: &Graph) -> HashSet<SymbolI
 
 pub(super) fn collect_capacity_pinned_kv_symbols(graph: &Graph) -> HashSet<SymbolId> {
     let mut pinned = HashSet::new();
-    for node in graph.nodes.values() {
+    for node in graph.nodes().values() {
         let Some(slots) = attention_kv_cache_slots(node) else {
             continue;
         };
@@ -498,7 +498,7 @@ pub(super) fn collect_capacity_pinned_kv_symbols(graph: &Graph) -> HashSet<Symbo
             continue;
         }
         for &idx in slots.past_inputs {
-            if let Some(Some(vid)) = node.inputs.get(idx).copied()
+            if let Some(Some(vid)) = node.inputs().get(idx).copied()
                 && let Some(value) = graph.try_value(vid)
                 && let Some(sym) = kv_growing_symbol(value.shape())
             {
@@ -506,7 +506,7 @@ pub(super) fn collect_capacity_pinned_kv_symbols(graph: &Graph) -> HashSet<Symbo
             }
         }
         for &idx in slots.present_outputs {
-            if let Some(Some(vid)) = node.outputs.get(idx).copied()
+            if let Some(Some(vid)) = node.outputs().get(idx).copied()
                 && let Some(value) = graph.try_value(vid)
                 && let Some(sym) = kv_growing_symbol(value.shape())
             {
@@ -802,7 +802,7 @@ pub(super) fn node_capture_seq_independent(
     node: &Node,
     growing: &HashSet<SymbolId>,
 ) -> bool {
-    if node.outputs.is_empty() {
+    if node.outputs().is_empty() {
         return false;
     }
     let edge_free_of_growing = |vid: ValueId| {
@@ -810,11 +810,11 @@ pub(super) fn node_capture_seq_independent(
             .try_value(vid)
             .is_none_or(|value| !shape_references_any(value.shape(), growing))
     };
-    node.outputs
+    node.outputs()
         .iter()
         .all(|slot| slot.is_none_or(edge_free_of_growing))
         && node
-            .inputs
+            .inputs()
             .iter()
             .all(|input| input.is_none_or(edge_free_of_growing))
 }
@@ -853,9 +853,9 @@ impl ShapeEvolutionClassifier {
         node: &Node,
         capture_disqualifying: &HashSet<SymbolId>,
     ) -> KernelShapeFacts {
-        let mut unknown = node.outputs.iter().all(Option::is_none);
+        let mut unknown = node.outputs().iter().all(Option::is_none);
         let mut growing = false;
-        for value in node.inputs.iter().chain(&node.outputs).flatten() {
+        for value in node.inputs().iter().chain(node.outputs()).flatten() {
             match graph
                 .try_value(*value)
                 .and_then(|value| value.tensor_shape())

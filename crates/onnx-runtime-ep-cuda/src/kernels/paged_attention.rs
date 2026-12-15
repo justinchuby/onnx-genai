@@ -347,7 +347,7 @@ pub fn unsupported_reason(
         }
     }
     // Optional inputs the LATENT slice does not implement yet.
-    let present = |i: usize| op.inputs.get(i).is_some_and(Option::is_some);
+    let present = |i: usize| op.inputs().get(i).is_some_and(Option::is_some);
     if present(IN_HEAD_SINK) {
         return Some(
             "cuda_ep PagedAttention: head_sink is not implemented in the LATENT slice".into(),
@@ -816,7 +816,7 @@ mod tests {
 
     fn latent_node() -> Node {
         let mut node = Node::new(NodeId(0), "PagedAttention", vec![None; 11], vec![]);
-        node.domain = "com.microsoft".to_string();
+        node.set_domain("com.microsoft");
         node.attributes.insert(
             "kv_cache_layout".into(),
             Attribute::String(b"LATENT".to_vec()),
@@ -893,7 +893,7 @@ mod tests {
             let mut node = latent_node();
             let mut inputs = vec![None; idx + 1];
             inputs[idx] = Some(ValueId(idx as u32));
-            node.inputs = inputs;
+            node.set_inputs(inputs);
             let reason =
                 unsupported_reason(&node, &[], &[DataType::Float16]).expect("optional rejected");
             assert!(reason.contains(needle), "idx {idx}: {reason}");

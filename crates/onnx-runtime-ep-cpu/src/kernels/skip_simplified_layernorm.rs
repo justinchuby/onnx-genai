@@ -355,7 +355,7 @@ mod tests {
 
     fn kernel(epsilon: Option<f32>, with_bias: bool, with_sum: bool) -> Box<dyn Kernel> {
         let mut graph = Graph::new();
-        graph.opset_imports.insert("com.microsoft".into(), 1);
+        graph.set_opset_import("com.microsoft", 1);
         let mut inputs = Vec::new();
         for (name, shape) in [
             ("input", vec![1, 2, 4]),
@@ -392,7 +392,7 @@ mod tests {
             inputs,
             outputs,
         );
-        node.domain = "com.microsoft".into();
+        node.set_domain("com.microsoft");
         if let Some(epsilon) = epsilon {
             node.attributes
                 .insert("epsilon".into(), Attribute::Float(epsilon));

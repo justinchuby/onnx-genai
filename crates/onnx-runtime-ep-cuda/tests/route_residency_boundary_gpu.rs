@@ -1091,7 +1091,7 @@ fn inline_bank_initializer(graph: &mut Graph, name: &str) -> ValueId {
 /// so they are never mistaken for banks.
 fn two_bank_qmoe_graph() -> (Graph, NodeId, ValueId, ValueId) {
     let mut graph = Graph::new();
-    graph.opset_imports.insert("com.microsoft".into(), 1);
+    graph.set_opset_import("com.microsoft", 1);
     let hidden = graph.create_named_value("hidden", DataType::Float32, static_shape([4]));
     let router = graph.create_named_value("router_probs", DataType::Float32, static_shape([4]));
     let fc1 = inline_bank_initializer(&mut graph, "fc1_experts_weights");
@@ -1103,7 +1103,7 @@ fn two_bank_qmoe_graph() -> (Graph, NodeId, ValueId, ValueId) {
         vec![Some(hidden), Some(router), Some(fc1), Some(fc2)],
         vec![output],
     );
-    node.domain = "com.microsoft".to_string();
+    node.set_domain("com.microsoft");
     let node_id = graph.insert_node(node);
     (graph, node_id, fc1, fc2)
 }

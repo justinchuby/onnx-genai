@@ -21,12 +21,12 @@ const OP: &str = "LinearAttention";
 pub(super) fn matches(node: &Node, opset: u64) -> bool {
     is_readout(node, opset)
         || node.op_type == OP
-            && ((node.domain == "com.microsoft" && opset >= 1)
+            && ((node.domain() == "com.microsoft" && opset >= 1)
                 || (node.is_default_domain() && opset >= 27))
 }
 
 fn is_readout(node: &Node, opset: u64) -> bool {
-    node.domain == RUNTIME_DOMAIN && node.op_type == READOUT_OP && opset == 1
+    node.domain() == RUNTIME_DOMAIN && node.op_type == READOUT_OP && opset == 1
 }
 
 #[derive(Clone, Copy)]
@@ -441,8 +441,8 @@ impl Spec {
         let fused = is_readout(node, opset);
         let opset = if fused { 29 } else { opset };
         let standard = fused || node.is_default_domain();
-        let slot = |index| node.inputs.get(index).is_some_and(Option::is_some);
-        let output = |index| node.outputs.get(index).is_some_and(Option::is_some);
+        let slot = |index| node.inputs().get(index).is_some_and(Option::is_some);
+        let output = |index| node.outputs().get(index).is_some_and(Option::is_some);
         let present = output(1);
         let convolution_qkv = node
             .attr("convolution_qkv_widths")
@@ -499,7 +499,7 @@ impl Spec {
                 } else {
                     8 + usize::from(projected)
                 };
-                node.inputs.len() != arity + 2 * usize::from(stream.is_some())
+                node.inputs().len() != arity + 2 * usize::from(stream.is_some())
                     || !slot(6)
                     || !slot(7)
                     || slot(8) != projected
@@ -508,12 +508,12 @@ impl Spec {
                     || (qkv_convolution.is_some()
                         && (convolution_qkv.is_none() || !(slot(11) && slot(12) && output(2))))
             } else {
-                node.inputs.len() > 6
+                node.inputs().len() > 6
             }
             || !(slot(0) && output(0))
             || slot(1) != convolution_qkv.is_none()
             || slot(2) != convolution_qkv.is_none()
-            || node.outputs.len()
+            || node.outputs().len()
                 > if qkv_convolution.is_some() {
                     4
                 } else if standard && has_trajectory(opset) {

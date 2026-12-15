@@ -14,12 +14,12 @@ pub fn encode_packed_ops(graph: &mut onnx_runtime_ir::Graph) -> (usize, usize, u
         .collect();
     let mut grouped = 0;
     let mut candidates = BTreeSet::new();
-    for id in graph.nodes.keys().collect::<Vec<_>>() {
+    for id in graph.nodes().keys().collect::<Vec<_>>() {
         let root = graph.node(id);
         if let Ok((decoded, mut wire)) = quantized_grouped::recognize_packed(graph, root) {
             wire.op_type = ai_ggml::MUL_MAT_ID.into();
             wire.version = None;
-            wire.domain = ai_ggml::DOMAIN.into();
+            wire.set_domain(ai_ggml::DOMAIN);
             wire.attributes.remove("output_dtype");
             graph.replace_node(id, wire);
             candidates.extend(decoded);
@@ -36,8 +36,8 @@ pub fn encode_packed_ops(graph: &mut onnx_runtime_ir::Graph) -> (usize, usize, u
         }
     }
     let mut dense = 0;
-    for id in graph.nodes.keys().collect::<Vec<_>>() {
-        if !graph.nodes.contains(id) {
+    for id in graph.nodes().keys().collect::<Vec<_>>() {
+        if !graph.nodes().contains(id) {
             continue;
         }
         let root = graph.node(id);
@@ -52,7 +52,7 @@ pub fn encode_packed_ops(graph: &mut onnx_runtime_ir::Graph) -> (usize, usize, u
             vec![Some(spec.activation), Some(spec.weight)],
             vec![spec.output],
         );
-        wire.domain = ai_ggml::DOMAIN.into();
+        wire.set_domain(ai_ggml::DOMAIN);
         wire.name.clone_from(&root.name);
         wire.attributes.extend([
             ("format".into(), Attribute::String(spec.format.into_bytes())),
@@ -68,19 +68,18 @@ pub fn encode_packed_ops(graph: &mut onnx_runtime_ir::Graph) -> (usize, usize, u
         dense += 1;
     }
     let mut decoded = 0;
-    for id in graph.nodes.keys().collect::<Vec<_>>() {
+    for id in graph.nodes().keys().collect::<Vec<_>>() {
         let node = graph.node(id);
         if node.op_type == "DequantizePacked" && node.is_default_domain() {
             let mut wire = node.clone();
             wire.op_type = ai_ggml::DEQUANTIZE.into();
-            wire.domain = ai_ggml::DOMAIN.into();
+            wire.set_domain(ai_ggml::DOMAIN);
             wire.version = None;
             graph.replace_node(id, wire);
             decoded += 1;
         }
     }
     graph
-        .opset_imports
-        .insert(ai_ggml::DOMAIN.into(), ai_ggml::VERSION);
+        .set_opset_import(ai_ggml::DOMAIN, ai_ggml::VERSION);
     (dense, grouped, decoded)
 }

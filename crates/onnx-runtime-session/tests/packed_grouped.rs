@@ -14,7 +14,7 @@ fn graph(format: Format, expose_decoded: bool) -> Graph {
     }
 
     let mut graph = Graph::new();
-    graph.opset_imports.insert(String::new(), 29);
+    graph.set_opset_import(String::new(), 29);
     let activation = graph.create_named_value("A", DataType::Float32, static_shape([m, k]));
     let indices = graph.create_named_value("I", DataType::Int64, static_shape([m, selections]));
     graph.add_input(activation);
@@ -74,7 +74,7 @@ fn compare(build: impl Fn(Graph) -> InferenceSession) {
         assert!(
             fused
                 .graph()
-                .nodes
+                .nodes()
                 .values()
                 .any(|node| node.op_type == "PackedGroupedMatMul"),
             "{format:?}"
@@ -82,7 +82,7 @@ fn compare(build: impl Fn(Graph) -> InferenceSession) {
         assert!(
             !fused
                 .graph()
-                .nodes
+                .nodes()
                 .values()
                 .any(|node| matches!(node.op_type.as_str(), "DequantizePacked" | "GroupedMatMul")),
             "{format:?}"
@@ -119,14 +119,14 @@ fn packed_grouped_keeps_shared_decode_as_fallback() {
     assert!(
         session
             .graph()
-            .nodes
+            .nodes()
             .values()
             .any(|node| node.op_type == "DequantizePacked")
     );
     assert!(
         session
             .graph()
-            .nodes
+            .nodes()
             .values()
             .any(|node| node.op_type == "GroupedMatMul")
     );

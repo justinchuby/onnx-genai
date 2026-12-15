@@ -1375,7 +1375,7 @@ fn discover_in_place_kv_pairs(
     let mut past_counts: HashMap<String, usize> = HashMap::new();
     let mut seen_outputs: std::collections::HashSet<usize> = std::collections::HashSet::new();
 
-    for producer in graph.nodes.values() {
+    for producer in graph.nodes().values() {
         let Some(body) = onnx_runtime_session::plugin_interop::plugin_shape_graph(producer) else {
             continue;
         };
@@ -1393,7 +1393,7 @@ fn discover_in_place_kv_pairs(
             if scatter.op_type != "ScatterElements" {
                 continue;
             }
-            let [Some(data_id), Some(indices_id), Some(_updates_id)] = scatter.inputs.as_slice()
+            let [Some(data_id), Some(indices_id), Some(_updates_id)] = scatter.inputs()
             else {
                 continue;
             };
@@ -1406,7 +1406,7 @@ fn discover_in_place_kv_pairs(
             // Ensure `outer_past_id` is consumed exclusively by this single partition
             // and is not directly returned as a graph output.
             if graph.outputs().contains(&outer_past_id)
-                || graph.consumers(outer_past_id).as_slice() != [producer.id]
+                || graph.consumers(outer_past_id).as_slice() != [producer.id()]
             {
                 continue;
             }
@@ -1414,14 +1414,14 @@ fn discover_in_place_kv_pairs(
                 continue;
             };
             let expand = body.node(expand_id);
-            let Some(Some(unsq_id)) = expand.inputs.first() else {
+            let Some(Some(unsq_id)) = expand.inputs().first() else {
                 continue;
             };
             let Some(unsq_node_id) = body.value(*unsq_id).producer() else {
                 continue;
             };
             let unsq = body.node(unsq_node_id);
-            let Some(Some(pos_id)) = unsq.inputs.first() else {
+            let Some(Some(pos_id)) = unsq.inputs().first() else {
                 continue;
             };
             let Some(positions_name) = body.value(*pos_id).name.as_deref() else {
@@ -1447,7 +1447,7 @@ fn discover_in_place_kv_pairs(
                     past: past_name.to_owned(),
                     present: present_name.to_owned(),
                     positions: positions_name.to_owned(),
-                    producer: producer.id,
+                    producer: producer.id(),
                     output_slot,
                 });
             }

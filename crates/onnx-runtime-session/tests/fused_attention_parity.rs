@@ -80,7 +80,7 @@ fn node(
 /// broadcasts across queries.
 fn build_model_bytes(masked: bool) -> Vec<u8> {
     let mut g = Graph::new();
-    g.opset_imports.insert(String::new(), 12);
+    g.set_opset_import(String::new(), 12);
 
     // seq_q = 2, head_dim = 3, seq_k = 2.
     let q = input(&mut g, "Q", &[1, 2, 3]);
@@ -113,7 +113,7 @@ fn build_model_bytes(masked: bool) -> Vec<u8> {
 }
 
 fn count(g: &Graph, op: &str) -> usize {
-    g.nodes.values().filter(|n| n.op_type == op).count()
+    g.nodes().values().filter(|n| n.op_type == op).count()
 }
 
 fn run_variant(masked: bool) {
@@ -173,12 +173,12 @@ fn run_variant(masked: bool) {
         );
     }
     let fa = fg
-        .nodes
+        .nodes()
         .values()
         .find(|n| n.op_type == "FusedAttention")
         .unwrap();
     assert_eq!(
-        fa.domain, "com.microsoft",
+        fa.domain(), "com.microsoft",
         "FusedAttention must be emitted in the contrib domain"
     );
     assert_eq!(
@@ -192,7 +192,7 @@ fn run_variant(masked: bool) {
         "[masked={masked}] pre-transposed K → k_transposed=1"
     );
     // masked → 4 inputs [Q,K,V,mask]; unmasked → 3 inputs [Q,K,V].
-    assert_eq!(fa.inputs.len(), if masked { 4 } else { 3 });
+    assert_eq!(fa.inputs().len(), if masked { 4 } else { 3 });
 
     let fused_out = fused.run(&feeds).expect("run fused");
 

@@ -156,7 +156,7 @@ pub use layout::{
     ContiguousStridePlan, MemoryFormat, TensorLayout, ViewElementRange, ViewElementRangeError,
     broadcast_shapes, compute_contiguous_strides, is_contiguous, is_dense,
 };
-pub use node::{Attribute, Node, NodeId, RUNTIME_DOMAIN};
+pub use node::{Attribute, Node, NodeId, NodeMut, RUNTIME_DOMAIN};
 pub use scan_inline::inline_single_trip_scan_bodies;
 pub use shape::{
     Dim, Shape, SymbolConstraints, SymbolId, as_static_shape, is_fully_static, static_shape,
@@ -166,4 +166,4 @@ pub use tensor::{
     TensorBytes, TensorData, TypeProto, WeightRef, checked_expected_bytes, checked_numel,
     read_scalar_le, read_vec_le,
 };
-pub use value::{Consumers, Usage, Value, ValueId};
+pub use value::{Consumers, Usage, Value, ValueId, ValueMut};

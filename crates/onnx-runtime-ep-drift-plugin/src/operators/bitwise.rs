@@ -17,8 +17,8 @@ pub(super) fn integer_arithmetic(node: &Node, opset: u64) -> Option<(u32, u32)> 
     if !cfg!(target_endian = "little")
         || !node.is_default_domain()
         || !node.attributes.is_empty()
-        || !matches!(node.inputs.as_slice(), [Some(_), Some(_)])
-        || !matches!(node.outputs.as_slice(), [Some(_)])
+        || !matches!(node.inputs(), [Some(_), Some(_)])
+        || !matches!(node.outputs(), [Some(_)])
     {
         return None;
     }
@@ -131,14 +131,14 @@ fn is_signed(dtype: DataType) -> bool {
 
 impl Bitwise {
     pub(super) fn opcode(node: &Node, opset: u64) -> Option<u32> {
-        if !node.is_default_domain() || !matches!(node.outputs.as_slice(), [Some(_)]) {
+        if !node.is_default_domain() || !matches!(node.outputs(), [Some(_)]) {
             return None;
         }
         let code = if node.op_type == "BitShift" {
             use onnx_runtime_ep_api::bitshift::SINCE_VERSION;
             if opset < SINCE_VERSION
                 || node.attributes.len() != 1
-                || !matches!(node.inputs.as_slice(), [Some(_), Some(_)])
+                || !matches!(node.inputs(), [Some(_), Some(_)])
             {
                 return None;
             }
@@ -151,7 +151,7 @@ impl Bitwise {
             use onnx_runtime_ir::modulo::ModMode;
             if opset < 10
                 || node.attributes.keys().any(|key| key != "fmod")
-                || !matches!(node.inputs.as_slice(), [Some(_), Some(_)])
+                || !matches!(node.inputs(), [Some(_), Some(_)])
             {
                 return None;
             }
@@ -163,7 +163,7 @@ impl Bitwise {
             if opset < 18 || !node.attributes.is_empty() {
                 return None;
             }
-            match (node.op_type.as_str(), node.inputs.as_slice()) {
+            match (node.op_type.as_str(), node.inputs()) {
                 ("BitwiseAnd", [Some(_), Some(_)]) => 15,
                 ("BitwiseOr", [Some(_), Some(_)]) => 16,
                 ("BitwiseXor", [Some(_), Some(_)]) => 17,
@@ -180,7 +180,7 @@ impl Bitwise {
         shapes: &[Shape],
         dtypes: &[DataType],
     ) -> bool {
-        let arity = node.inputs.len();
+        let arity = node.inputs().len();
         if !shapes.iter().all(|shape| shape.len() <= 4)
             || !super::elementwise::supports(arity, shapes, &vec![DataType::Float32; arity])
         {
@@ -195,7 +195,7 @@ impl Bitwise {
 
     pub(super) fn parse(node: &Node, opset: u64, shapes: &[Vec<usize>]) -> Option<Self> {
         let code = Self::opcode(node, opset)?;
-        if node.inputs.len() != shapes.len() {
+        if node.inputs().len() != shapes.len() {
             return None;
         }
         let actual_output = shapes.iter().try_fold(Vec::new(), |output, input| {

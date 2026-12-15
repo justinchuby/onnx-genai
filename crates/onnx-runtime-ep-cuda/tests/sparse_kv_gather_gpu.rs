@@ -109,7 +109,7 @@ fn model_node(
     out_dtype: DataType,
 ) -> (Graph, NodeId) {
     let mut graph = Graph::new();
-    graph.opset_imports.insert(DOMAIN.into(), 1);
+    graph.set_opset_import(DOMAIN, 1);
     let names = ["cache", "indices", "valid_lengths"];
     let mut node_inputs = Vec::new();
     for (input, name) in inputs.iter().zip(names) {
@@ -124,7 +124,7 @@ fn model_node(
         static_shape(output_shape.iter().copied()),
     );
     let mut node = Node::new(NodeId(0), "SparseKvGather", node_inputs, vec![output]);
-    node.domain = DOMAIN.into();
+    node.set_domain(DOMAIN);
     node.attributes
         .insert("index_layout_version".into(), Attribute::Int(1));
     node.attributes.insert(

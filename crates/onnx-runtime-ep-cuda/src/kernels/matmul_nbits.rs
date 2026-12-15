@@ -7046,7 +7046,7 @@ pub struct MatMulNBitsFactory {
 impl KernelFactory for MatMulNBitsFactory {
     fn weight_delivery(&self, node: &Node) -> onnx_runtime_ep_api::NodeWeightDelivery {
         onnx_runtime_ep_api::NodeWeightDelivery::Independent(
-            (1..node.inputs.len().min(6))
+            (1..node.inputs().len().min(6))
                 .map(|slot| {
                     (
                         slot,

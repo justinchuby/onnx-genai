@@ -4,9 +4,9 @@ use std::collections::BTreeMap;
 pub fn record(component: &str, session: &InferenceSession) {
     let mut operators = BTreeMap::<String, usize>::new();
     let mut projections = Vec::new();
-    for (_, node) in session.graph().nodes.iter() {
+    for (_, node) in session.graph().nodes().iter() {
         *operators
-            .entry(format!("{}::{}", node.domain, node.op_type))
+            .entry(format!("{}::{}", node.domain(), node.op_type))
             .or_default() += 1;
         if node.op_type.contains("MatMul")
             || node.op_type == "DequantizePackedGather"
@@ -14,7 +14,7 @@ pub fn record(component: &str, session: &InferenceSession) {
         {
             projections.push(serde_json::json!({
                 "name": node.name,
-                "domain": node.domain,
+                "domain": node.domain(),
                 "op_type": node.op_type,
                 "activation_arithmetic": node
                     .attr("activation_arithmetic")

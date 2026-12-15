@@ -44,8 +44,8 @@ impl Sampler {
         };
         if !matches(node)
             || opset < min_opset
-            || !matches!(node.inputs.as_slice(), [Some(_)])
-            || !matches!(node.outputs.as_slice(), [Some(_)])
+            || !matches!(node.inputs(), [Some(_)])
+            || !matches!(node.outputs(), [Some(_)])
             || node.attributes.keys().any(|name| {
                 !matches!(name.as_str(), "dtype" | "seed") && (bernoulli || name != "sample_size")
             })

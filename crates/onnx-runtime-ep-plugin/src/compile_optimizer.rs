@@ -89,7 +89,7 @@ pub(crate) fn rewritten_whole_graph_claim(
     exclusions: OperatorExclusions,
 ) -> Result<Option<onnx_runtime_ep_api::abi::SubgraphClaim>, String> {
     if original
-        .nodes
+        .nodes()
         .values()
         .any(|node| excludes_source(node, original, entries, exclusions))
     {
@@ -97,7 +97,7 @@ pub(crate) fn rewritten_whole_graph_claim(
     }
     let mut source = original.clone();
     let mut inputs = source.inputs().to_vec();
-    for (value, info) in source.values.iter() {
+    for (value, info) in source.values().iter() {
         if info.producer().is_none()
             && info
                 .name
@@ -117,7 +117,7 @@ pub(crate) fn rewritten_whole_graph_claim(
             return Ok(None);
         }
     }
-    if original.nodes.is_empty() {
+    if original.nodes().is_empty() {
         return Ok(None);
     }
     let cache = GraphViewCache::build(original)
@@ -180,7 +180,7 @@ pub(crate) fn rewritten_region_claims(
         let region: HashSet<_> = proposal.source_nodes.iter().copied().collect();
         let outputs: Vec<_> = node.output_values().collect();
         if outputs.is_empty()
-            || outputs.len() != node.outputs.len()
+            || outputs.len() != node.outputs().len()
             || outputs.iter().copied().collect::<HashSet<_>>().len() != outputs.len()
             || outputs.iter().any(|&id| {
                 original
@@ -194,7 +194,7 @@ pub(crate) fn rewritten_region_claims(
         let Some(version) = node.version.and_then(|raw| u64::try_from(raw).ok()) else {
             continue;
         };
-        if region.len() < 2 || !region.contains(&node.id) || !claimed.is_disjoint(&region) {
+        if region.len() < 2 || !region.contains(&node.id()) || !claimed.is_disjoint(&region) {
             continue;
         }
         let members: Vec<_> = order
@@ -257,18 +257,15 @@ pub(crate) fn rewritten_region_claims(
         source.remove_nodes(&outside);
         let source = seed_metadata(&source, metadata);
         let mut rewritten = source.as_ref().clone();
-        rewritten.replace_node(node.id, node.clone());
+        rewritten.replace_node(node.id(), node.clone());
         let dead: Vec<_> = members
             .iter()
             .rev()
             .copied()
-            .filter(|id| *id != node.id)
+            .filter(|id| *id != node.id())
             .collect();
         rewritten.remove_nodes(&dead);
-        rewritten
-            .opset_imports
-            .entry(node.domain.clone())
-            .or_insert(version);
+        rewritten.ensure_opset_import(node.domain(), version);
         if admit(source.as_ref(), &rewritten, provider, entries, exclusions).is_err() {
             continue;
         }
@@ -405,7 +402,7 @@ pub(super) fn admit(
                 return provider.executor_kernel_scope(node) != ExecutorKernelScope::Required;
             }
             let shapes = node
-                .inputs
+                .inputs()
                 .iter()
                 .map(|input| {
                     input
@@ -421,7 +418,7 @@ pub(super) fn admit(
                 })
                 .collect::<Vec<_>>();
             let strategy =
-                ShapeInference::for_graph_node(node, candidate, None, &shapes, node.outputs.len());
+                ShapeInference::for_graph_node(node, candidate, None, &shapes, node.outputs().len());
             !matches!(strategy, ShapeInference::Declined { .. })
                 && (provider.device_type() == onnx_runtime_ir::DeviceType::Cpu
                     || !ep::shape_inference_reads_runtime_values(&strategy, node))
@@ -432,11 +429,11 @@ pub(super) fn admit(
         .into_iter()
         .flat_map(|claim| claim.node_ids)
         .collect();
-    for (id, node) in candidate.nodes.iter() {
+    for (id, node) in candidate.nodes().iter() {
         if !covered.contains(&id) {
             return Err(format!(
                 "rewrite node #{} ('{}::{}') is not executable by this ORT plugin",
-                id.0, node.domain, node.op_type
+                id.0, node.domain(), node.op_type
             ));
         }
     }
@@ -450,7 +447,7 @@ mod tests {
 
     fn silu_graph(expose_sigmoid: bool) -> Graph {
         let mut graph = Graph::new();
-        graph.opset_imports.insert(String::new(), 24);
+        graph.set_opset_import(String::new(), 24);
         let unused = graph.create_named_value("unused", DataType::Float32, static_shape([3]));
         let x = graph.create_named_value("x", DataType::Float32, static_shape([3]));
         graph.add_input(unused);
@@ -501,9 +498,8 @@ mod tests {
         ));
         body.add_output(output);
         graph
-            .subgraphs
-            .insert((owner, "then_branch".into()), body.clone());
-        graph.subgraphs.insert((owner, "else_branch".into()), body);
+            .set_subgraph(owner, "then_branch", body.clone());
+        graph.set_subgraph(owner, "else_branch", body);
         let tensor = TensorData::from_raw(
             DataType::Float32,
             vec![3],
@@ -540,8 +536,8 @@ mod tests {
     #[test]
     fn rejected_passes_do_not_publish_unadmitted_metadata_bindings() {
         let mut graph = silu_graph(false);
-        for id in graph.nodes.keys().collect::<Vec<_>>() {
-            graph.node_mut(id).op_type = "NotRegistered".into();
+        for id in graph.nodes().keys().collect::<Vec<_>>() {
+            graph.node_mut(id).set_op_type("NotRegistered");
         }
         let tensor = TensorData::from_raw(DataType::Float32, vec![3], vec![0; 12]);
         let metadata = HashMap::from([("x".into(), Arc::new(tensor))]);
@@ -589,7 +585,7 @@ mod tests {
         assert_eq!(merged[0].input_values, [graph.inputs()[1]]);
         assert_eq!(merged[0].output_values, graph.outputs());
 
-        graph.node_mut(order[1]).op_type = "NotRegistered".into();
+        graph.node_mut(order[1]).set_op_type("NotRegistered");
         let unmerged = merge(&graph);
         assert_eq!(unmerged.len(), 2);
         assert_eq!(unmerged[0].node_ids, [order[0]]);
@@ -603,7 +599,7 @@ mod tests {
         let optimized = optimize(&graph, &HashMap::new(), &provider, &[], &[]).unwrap();
         assert_eq!(graph.num_nodes(), 2, "the original partition is immutable");
         assert_eq!(optimized.num_nodes(), 1);
-        assert_eq!(optimized.nodes.iter().next().unwrap().1.op_type, "Swish");
+        assert_eq!(optimized.nodes().iter().next().unwrap().1.op_type, "Swish");
         assert_eq!(optimized.inputs(), graph.inputs());
         assert_eq!(optimized.outputs(), graph.outputs());
         let cache = GraphViewCache::build(&optimized).unwrap();
@@ -624,7 +620,7 @@ mod tests {
         };
         use std::sync::{Arc, Mutex};
         let mut graph = Graph::new();
-        graph.opset_imports.insert(String::new(), 17);
+        graph.set_opset_import(String::new(), 17);
         let x = graph.create_value(DataType::Float32, static_shape([1, 1, 1, 2]));
         graph.add_input(x);
         let mut initializer = |dims: Vec<usize>, data: Vec<f32>| {
@@ -693,9 +689,9 @@ mod tests {
             routing.input_sources[0][1],
             crate::compute::NodeInputSource::Weight(_)
         ));
-        let node = optimized.nodes.iter().next().unwrap().1;
-        let weight = plan.slots[&node.inputs[1].unwrap()];
-        let bias = plan.slots[&node.inputs[2].unwrap()];
+        let node = optimized.nodes().iter().next().unwrap().1;
+        let weight = plan.slots[&node.inputs()[1].unwrap()];
+        let bias = plan.slots[&node.inputs()[2].unwrap()];
         let mut kernel = provider
             .get_kernel(node, &[vec![1, 1, 1, 2], vec![1, 1, 1, 1], vec![1]], 17)
             .unwrap();
@@ -751,7 +747,7 @@ mod tests {
                 "{formats:?}: the intermediate TopK must not prevent later whole-region fusion"
             );
             assert_eq!(
-                optimized.nodes.values().next().unwrap().op_type,
+                optimized.nodes().values().next().unwrap().op_type,
                 onnx_runtime_ir::routed_moe::OP
             );
             let claim = rewritten_whole_graph_claim(
@@ -845,8 +841,8 @@ mod tests {
         );
         assert!(admit(&graph, &candidate, &provider, &[], &[]).is_ok());
         let mut candidate = graph.clone();
-        let node = candidate.nodes.keys().next().unwrap();
-        candidate.node_mut(node).op_type = "NotRegistered".into();
+        let node = candidate.nodes().keys().next().unwrap();
+        candidate.node_mut(node).set_op_type("NotRegistered");
         assert!(
             admit(&graph, &candidate, &provider, &[], &[])
                 .unwrap_err()

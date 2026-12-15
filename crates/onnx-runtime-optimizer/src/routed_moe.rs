@@ -20,9 +20,9 @@ impl OptimizationPass for RoutedMoeFusion {
     }
 
     fn run(&self, g: &mut Graph, ctx: &PassContext) -> Result<()> {
-        if g.opset_imports
+        if g.opset_imports()
             .get("")
-            .or_else(|| g.opset_imports.get("ai.onnx"))
+            .or_else(|| g.opset_imports().get("ai.onnx"))
             != Some(&29)
         {
             return Ok(());
@@ -38,7 +38,7 @@ impl OptimizationPass for RoutedMoeFusion {
             let Ok((region, replacement)) = candidate(g, ctx, root) else {
                 continue;
             };
-            let out = root.outputs[0].expect("candidate verified its output");
+            let out = root.outputs()[0].expect("candidate verified its output");
             let mut closed: Vec<_> = order
                 .iter()
                 .rev()
@@ -66,7 +66,7 @@ fn candidate(
     ctx: &PassContext,
     root: &Node,
 ) -> std::result::Result<(HashSet<NodeId>, Node), &'static str> {
-    let mut region = HashSet::from([root.id]);
+    let mut region = HashSet::from([root.id()]);
     let mut get = |v, op, attrs: &[(&str, i64)]| {
         let n = g
             .value(v)
@@ -74,12 +74,12 @@ fn candidate(
             .and_then(|id| g.try_node(id))
             .ok_or("missing producer")?;
         require(n, op, attrs)?;
-        region.insert(n.id);
+        region.insert(n.id());
         Ok(n)
     };
     let require = |n: &Node, attrs: &[(&str, i64)]| require(n, "Reshape", attrs);
     require(root, &[("allowzero", 1)])?;
-    let [Some(out)] = root.outputs.as_slice() else {
+    let [Some(out)] = root.outputs() else {
         return Err("expected one MoE output");
     };
     let [sum, shape] = inputs(root)?;
@@ -91,7 +91,7 @@ fn candidate(
     let [mask_routing, threshold] = inputs(get(active2, "Greater", &[])?)?;
     let [logits] = inputs(get(routing, "Softmax", &[("axis", 1)])?)?;
     let top = get(logits, "TopK", &[("axis", 1), ("sorted", 1)])?;
-    let [Some(vals), Some(indices)] = top.outputs.as_slice() else {
+    let [Some(vals), Some(indices)] = top.outputs() else {
         return Err("missing TopK outputs");
     };
     let [reversed, k_value] = inputs(top)?;
@@ -133,7 +133,7 @@ fn candidate(
             return Err("result shape must come from the input activation");
         }
     }
-    region.extend([activation.id, p1.node.id, p2.node.id]);
+    region.extend([activation.id(), p1.node.id(), p2.node.id()]);
 
     let dims = |v| g.value(v).tensor_shape().and_then(|s| as_static_shape(s));
     let xd = g
@@ -270,13 +270,13 @@ fn candidate(
     }
     let mut n = root.clone();
     n.op_type = OP.into();
-    n.domain = RUNTIME_DOMAIN.into();
+    n.set_domain(RUNTIME_DOMAIN);
     n.version = Some(1);
-    n.inputs = [Some(x), Some(router)]
+    n.set_inputs([Some(x), Some(router)]
         .into_iter()
         .chain(p1.slots)
         .chain(p2.slots)
-        .collect();
+        .collect());
     n.attributes = [
         ("k", Attribute::Int(k)),
         ("alpha", Attribute::Float(*alpha)),
@@ -292,7 +292,7 @@ fn candidate(
     p2.encoding
         .write_attributes(&mut n, "down")
         .map_err(|_| "down bank attributes exceed INT64")?;
-    if n.inputs
+    if n.inputs()
         .iter()
         .flatten()
         .any(|v| g.value(*v).producer().is_some_and(|id| region.contains(&id)))
@@ -331,8 +331,8 @@ fn require(n: &Node, op: &str, attrs: &[(&str, i64)]) -> std::result::Result<(),
 
 fn inputs<const N: usize>(n: &Node) -> std::result::Result<[ValueId; N], &'static str> {
     let slots: &[Option<ValueId>; N] = n
-        .inputs
-        .as_slice()
+        .inputs()
+        
         .try_into()
         .map_err(|_| "wrong input count")?;
     if slots.iter().any(Option::is_none) {
@@ -357,10 +357,10 @@ fn projection(g: &Graph, v: ValueId) -> std::result::Result<Projection<'_>, &'st
         .producer()
         .and_then(|id| g.try_node(id))
         .ok_or("expected grouped expert projection")?;
-    if node.domain != RUNTIME_DOMAIN
+    if node.domain() != RUNTIME_DOMAIN
         || !node.overload.is_empty()
         || g.effective_opset(node) != Some(1)
-        || node.outputs.as_slice() != [Some(v)]
+        || node.outputs() != [Some(v)]
     {
         return Err("expected a recognized private grouped projection");
     }
@@ -369,7 +369,7 @@ fn projection(g: &Graph, v: ValueId) -> std::result::Result<Projection<'_>, &'st
             if node.attributes.len() != 3 {
                 return Err("unexpected affine projection attributes");
             }
-            let (a, c, r, s, z) = match node.inputs.as_slice() {
+            let (a, c, r, s, z) = match node.inputs() {
                 [Some(a), Some(c), Some(r), Some(s)] => (*a, *c, *r, *s, None),
                 [Some(a), Some(c), Some(r), Some(s), Some(z)] => (*a, *c, *r, *s, Some(*z)),
                 _ => return Err("malformed affine projection inputs"),
@@ -461,7 +461,7 @@ fn scalar(g: &Graph, ctx: &PassContext, v: ValueId) -> Option<f32> {
         && node.is_default_domain()
         && node.overload.is_empty()
         && node.attributes.len() == 1
-        && node.inputs.is_empty()
+        && node.inputs().is_empty()
     {
         match node.attr("value_float") {
             Some(Attribute::Float(f)) => return Some(*f),

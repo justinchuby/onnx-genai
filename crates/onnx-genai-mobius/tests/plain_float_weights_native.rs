@@ -403,7 +403,7 @@ fn assert_plain(storage: Storage, qwen3: bool, tied: bool) {
             .find(|(id, _)| {
                 model
                     .graph
-                    .values
+                    .values()
                     .get(**id)
                     .expect("initializer has graph value")
                     .name
@@ -414,9 +414,9 @@ fn assert_plain(storage: Storage, qwen3: bool, tied: bool) {
         let dtype = index.tensors[name].storage.dtype;
         assert_eq!(weight.dtype(), dtype);
         let casts_to_f32 = |source| {
-            model.graph.nodes.values().any(|n| {
+            model.graph.nodes().values().any(|n| {
                 n.op_type == "Cast"
-                    && n.inputs.first() == Some(&Some(source))
+                    && n.inputs().first() == Some(&Some(source))
                     && matches!(
                         n.attributes.get("to"),
                         Some(onnx_runtime_ir::Attribute::Int(1))
@@ -427,10 +427,10 @@ fn assert_plain(storage: Storage, qwen3: bool, tied: bool) {
             if name == "token_embd.weight" {
                 let rows = model
                     .graph
-                    .nodes
+                    .nodes()
                     .values()
-                    .find(|n| n.op_type == "Gather" && n.inputs.first() == Some(&Some(id)))
-                    .and_then(|n| n.outputs[0])
+                    .find(|n| n.op_type == "Gather" && n.inputs().first() == Some(&Some(id)))
+                    .and_then(|n| n.outputs()[0])
                     .expect("gather original narrow rows before casting");
                 assert!(casts_to_f32(rows));
                 assert_eq!(casts_to_f32(id), tied);
@@ -462,7 +462,7 @@ fn assert_plain(storage: Storage, qwen3: bool, tied: bool) {
         .keys()
         .copied()
         .find(|id| {
-            bad.values
+            bad.values()
                 .get(*id)
                 .expect("initializer has graph value")
                 .name

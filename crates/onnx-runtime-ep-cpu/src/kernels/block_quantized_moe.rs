@@ -1107,7 +1107,7 @@ fn optional_format_attr(node: &Node, name: &str) -> Result<Option<BlockFormat>> 
 fn parse_projection_formats(node: &Node) -> Result<ProjectionFormats> {
     let fc1 = parse_format_attr(node, "fc1_format")?;
     let fc2 = parse_format_attr(node, "fc2_format")?;
-    let fc3_wired = node.inputs.get(6).is_some_and(Option::is_some);
+    let fc3_wired = node.inputs().get(6).is_some_and(Option::is_some);
     let fc3_attr = optional_format_attr(node, "fc3_format")?;
     match (fc3_wired, fc3_attr) {
         (true, Some(fc3)) => Ok(ProjectionFormats {
@@ -1161,36 +1161,36 @@ fn validate_claim_metadata(
     attributes: &MoeAttributes,
     formats: ProjectionFormats,
 ) -> std::result::Result<(), String> {
-    if !(5..=9).contains(&node.inputs.len()) {
+    if !(5..=9).contains(&node.inputs().len()) {
         return Err(format!(
             "expected 5 to 9 positional inputs, got {}",
-            node.inputs.len()
+            node.inputs().len()
         ));
     }
-    if node.outputs.len() != 1 {
+    if node.outputs().len() != 1 {
         return Err(format!(
             "expected exactly 1 output, got {}",
-            node.outputs.len()
+            node.outputs().len()
         ));
     }
-    if shapes.len() != node.inputs.len() || dtypes.len() != node.inputs.len() {
+    if shapes.len() != node.inputs().len() || dtypes.len() != node.inputs().len() {
         return Err(format!(
             "claim metadata must cover all {} positional inputs (got {} shapes and {} dtypes)",
-            node.inputs.len(),
+            node.inputs().len(),
             shapes.len(),
             dtypes.len()
         ));
     }
     for &index in &[0, 1, 2, 4] {
-        if node.inputs[index].is_none() {
+        if node.inputs()[index].is_none() {
             return Err(format!(
                 "required input {index} ('{}') is omitted",
                 INPUT_NAMES[index]
             ));
         }
     }
-    for index in 0..node.inputs.len() {
-        if node.inputs[index].is_none() {
+    for index in 0..node.inputs().len() {
+        if node.inputs()[index].is_none() {
             if dtypes[index] != DataType::Undefined {
                 return Err(format!(
                     "omitted input {index} ('{}') must use dtype Undefined",
@@ -1233,7 +1233,7 @@ fn validate_claim_metadata(
         }
     }
     for &index in &[3, 5, 7, 8] {
-        if node.inputs.get(index).is_some_and(Option::is_some) && shapes[index].len() != 2 {
+        if node.inputs().get(index).is_some_and(Option::is_some) && shapes[index].len() != 2 {
             return Err(format!(
                 "input {index} ('{}') rank {} unsupported; expected 2",
                 INPUT_NAMES[index],
@@ -1241,7 +1241,7 @@ fn validate_claim_metadata(
             ));
         }
     }
-    if node.inputs.get(6).is_some_and(Option::is_some) && shapes[6].len() != 4 {
+    if node.inputs().get(6).is_some_and(Option::is_some) && shapes[6].len() != 4 {
         return Err(format!(
             "input 6 ('fc3_experts_weights') rank {} unsupported; expected 4",
             shapes[6].len()
@@ -1319,7 +1319,7 @@ fn validate_partial_claim_shapes(
     check_static_optional_shape(node, shapes, 3, experts, fc1_size)?;
     check_static_optional_shape(node, shapes, 5, experts, hidden)?;
 
-    let has_fc3 = node.inputs.get(6).is_some_and(Option::is_some);
+    let has_fc3 = node.inputs().get(6).is_some_and(Option::is_some);
     if attributes.uses_separate_gate(has_fc3) {
         if !has_fc3 {
             return Err("unfused swiglu requires fc3_experts_weights".into());
@@ -1329,7 +1329,7 @@ fn validate_partial_claim_shapes(
             .ok_or_else(|| "fc3_experts_weights requires the fc3_format attribute".to_string())?;
         check_static_packed_shape(shapes, 6, experts, inter, hidden, fc3_format)?;
         check_static_optional_shape(node, shapes, 7, experts, inter)?;
-    } else if has_fc3 || node.inputs.get(7).is_some_and(Option::is_some) {
+    } else if has_fc3 || node.inputs().get(7).is_some_and(Option::is_some) {
         return Err("fc3 inputs are only valid for unfused swiglu or silu gated-GLU".into());
     }
     check_static_optional_shape(node, shapes, 8, rows, experts)?;
@@ -1380,7 +1380,7 @@ fn check_static_optional_shape(
     rows: Option<usize>,
     width: Option<usize>,
 ) -> std::result::Result<(), String> {
-    if node.inputs.get(index).is_some_and(Option::is_some) {
+    if node.inputs().get(index).is_some_and(Option::is_some) {
         check_static_axis(shapes, index, 0, rows, "dimension 0")?;
         check_static_axis(shapes, index, 1, width, "dimension 1")?;
     }
@@ -1647,7 +1647,7 @@ mod tests {
         attrs: &[(&str, Attribute)],
     ) -> (Graph, NodeId) {
         let mut graph = Graph::new();
-        graph.opset_imports.insert("pkg.nxrt._private".into(), 1);
+        graph.set_opset_import("pkg.nxrt._private", 1);
         let inputs = shapes
             .iter()
             .enumerate()
@@ -1665,7 +1665,7 @@ mod tests {
             .collect();
         let output = graph.create_named_value("output", DataType::Float32, static_shape([1, H]));
         let mut node = Node::new(NodeId(0), OP, inputs, vec![output]);
-        node.domain = "pkg.nxrt._private".into();
+        node.set_domain("pkg.nxrt._private");
         for (name, value) in attrs {
             node.attributes.insert((*name).into(), value.clone());
         }
@@ -3612,7 +3612,7 @@ mod tests {
         assert!(rejected.reason().unwrap().contains("dtype"));
 
         let (mut graph, node, shapes, dtypes) = claim_fixture();
-        graph.node_mut(node).attributes.insert(
+        graph.node_mut(node).attributes_mut().insert(
             "fc1_format".into(),
             Attribute::String(b"k3_unpublished".to_vec()),
         );
@@ -3622,7 +3622,7 @@ mod tests {
         let (mut graph, node, shapes, dtypes) = claim_fixture();
         graph
             .node_mut(node)
-            .attributes
+            .attributes_mut()
             .insert("use_sparse_mixer".into(), Attribute::Int(0));
         let rejected = ep.supports_op(graph.node(node), 1, &shapes, &dtypes, &[]);
         assert!(
@@ -3633,7 +3633,7 @@ mod tests {
         );
 
         let (mut graph, node, mut shapes, mut dtypes) = claim_fixture();
-        graph.node_mut(node).inputs.truncate(4);
+        graph.truncate_inputs(node, 4);
         shapes.truncate(4);
         dtypes.truncate(4);
         let rejected = ep.supports_op(graph.node(node), 1, &shapes, &dtypes, &[]);

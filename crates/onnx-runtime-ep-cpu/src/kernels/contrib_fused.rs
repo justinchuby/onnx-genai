@@ -569,7 +569,7 @@ mod tests {
 
     fn simplified_layer_norm_kernel(domain: &str, opset: u64) -> Box<dyn Kernel> {
         let mut graph = Graph::new();
-        graph.opset_imports.insert(domain.into(), opset);
+        graph.set_opset_import(domain, opset);
         let x = graph.create_named_value("x", DataType::Float32, static_shape([2, 4]));
         let scale = graph.create_named_value("scale", DataType::Float32, static_shape([4]));
         let output = graph.create_named_value("output", DataType::Float32, static_shape([2, 4]));
@@ -581,7 +581,7 @@ mod tests {
             vec![Some(x), Some(scale)],
             vec![output],
         );
-        node.domain = domain.into();
+        node.set_domain(domain);
         node.attributes
             .insert("epsilon".into(), Attribute::Float(1e-5));
         let node_id = graph.insert_node(node);

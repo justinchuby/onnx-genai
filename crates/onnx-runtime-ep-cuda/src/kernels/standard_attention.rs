@@ -1362,14 +1362,14 @@ fn std_attention_workspace_requirement(
 }
 
 fn std_attention_output_slots(node: &Node) -> Result<[bool; 4]> {
-    if !(1..=4).contains(&node.outputs.len()) || node.outputs[0].is_none() {
+    if !(1..=4).contains(&node.outputs().len()) || node.outputs()[0].is_none() {
         return Err(EpError::KernelFailed(
             "Attention: declare required Y and at most three positional optional output slots"
                 .into(),
         ));
     }
     Ok(std::array::from_fn(|index| {
-        node.outputs.get(index).is_some_and(Option::is_some)
+        node.outputs().get(index).is_some_and(Option::is_some)
     }))
 }
 

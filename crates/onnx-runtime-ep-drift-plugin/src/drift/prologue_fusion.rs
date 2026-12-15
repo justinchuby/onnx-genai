@@ -121,7 +121,7 @@ fn private_node(graph: &Graph, val: ValueId, expected_consumer: NodeId) -> Optio
 
 fn rms_epsilon(graph: &Graph, norm_id: NodeId) -> Option<f32> {
     let node = graph.node(norm_id);
-    let rank = logical_shape(graph, node.inputs[0]?).ok()?.len();
+    let rank = logical_shape(graph, node.inputs()[0]?).ok()?.len();
     let spec = crate::layer_normalization::Spec::rms(node, graph.effective_opset(node)?, rank)?;
     Some(spec.epsilon_value())
 }
@@ -149,7 +149,7 @@ fn resolve_ready_scale(
     }
     let sn = graph.node(spid);
     if standard(sn, "Reshape")
-        && let [Some(raw_scale), Some(sh)] = sn.inputs.as_slice()
+        && let [Some(raw_scale), Some(sh)] = sn.inputs()
         && graph.is_constant_initializer(*sh)
         && graph.value(*raw_scale).dtype() == DataType::Float32
         && ready(*raw_scale)
@@ -828,7 +828,7 @@ pub(super) fn match_residual_add_rms(
             {
                 return Ok(true);
             }
-            let outer_other_first = graph.node(outer_id).inputs[0] == Some(outer_other);
+            let outer_other_first = graph.node(outer_id).inputs()[0] == Some(outer_other);
             selected = Some((inner_id, inner_a, inner_b, outer_other, outer_other_first));
             Ok(false)
         });
@@ -1051,7 +1051,7 @@ fn match_slice_1d(
     if !standard(node, "Slice") {
         return None;
     }
-    let inputs = node.inputs.as_slice();
+    let inputs = node.inputs();
     if inputs.len() < 4 || inputs.len() > 5 {
         return None;
     }
@@ -1091,7 +1091,7 @@ pub(super) fn match_ngram_hash(
         if axis != -1 && axis != 2 {
             continue;
         }
-        let [Some(indices_val)] = concat.outputs.as_slice() else {
+        let [Some(indices_val)] = concat.outputs() else {
             continue;
         };
         if graph.value(*indices_val).dtype() != DataType::Int64 {
@@ -1107,7 +1107,7 @@ pub(super) fn match_ngram_hash(
         if total_heads < 2 || total_heads % 2 != 0 || total_heads > 64 {
             continue;
         }
-        let num_blocks = concat.inputs.len();
+        let num_blocks = concat.inputs().len();
         if num_blocks == 0 || num_blocks > 8 || total_heads % num_blocks != 0 {
             continue;
         }
@@ -1123,16 +1123,16 @@ pub(super) fn match_ngram_hash(
             let mut head_offsets = Vec::with_capacity(total_heads);
             let mut mixed_vals = Vec::with_capacity(num_blocks);
 
-            for &block_opt in &concat.inputs {
+            for &block_opt in concat.inputs() {
                 let block_val = block_opt?;
                 let add_node = private_node(graph, block_val, concat_id)?;
                 if !standard(add_node, "Add") {
                     return None;
                 }
-                internal_nodes.insert(add_node.id);
+                internal_nodes.insert(add_node.id());
                 internal_vals.insert(block_val);
 
-                let [Some(aa), Some(ab)] = add_node.inputs.as_slice() else {
+                let [Some(aa), Some(ab)] = add_node.inputs() else {
                     return None;
                 };
                 let (mod_val, offset_vals) = if let Some(off) = read_const_i64_values(graph, *ab) {
@@ -1147,7 +1147,7 @@ pub(super) fn match_ngram_hash(
                 }
                 head_offsets.extend(offset_vals);
 
-                let mod_node = private_node(graph, mod_val, add_node.id)?;
+                let mod_node = private_node(graph, mod_val, add_node.id())?;
                 if !standard(mod_node, "Mod")
                     || mod_node
                         .attr("fmod")
@@ -1157,10 +1157,10 @@ pub(super) fn match_ngram_hash(
                 {
                     return None;
                 }
-                internal_nodes.insert(mod_node.id);
+                internal_nodes.insert(mod_node.id());
                 internal_vals.insert(mod_val);
 
-                let [Some(expanded_val), Some(vocab_id)] = mod_node.inputs.as_slice() else {
+                let [Some(expanded_val), Some(vocab_id)] = mod_node.inputs() else {
                     return None;
                 };
                 let vocab_vals = read_const_i64_values(graph, *vocab_id)?;
@@ -1169,11 +1169,11 @@ pub(super) fn match_ngram_hash(
                 }
                 head_vocab_sizes.extend(vocab_vals);
 
-                let unsq_node = private_node(graph, *expanded_val, mod_node.id)?;
+                let unsq_node = private_node(graph, *expanded_val, mod_node.id())?;
                 if !standard(unsq_node, "Unsqueeze") {
                     return None;
                 }
-                let [Some(mix_val), Some(unsq_axes)] = unsq_node.inputs.as_slice() else {
+                let [Some(mix_val), Some(unsq_axes)] = unsq_node.inputs() else {
                     return None;
                 };
                 if read_const_i64_values(graph, *unsq_axes).as_deref() != Some(&[-1])
@@ -1181,7 +1181,7 @@ pub(super) fn match_ngram_hash(
                 {
                     return None;
                 }
-                internal_nodes.insert(unsq_node.id);
+                internal_nodes.insert(unsq_node.id());
                 internal_vals.insert(*expanded_val);
                 mixed_vals.push(*mix_val);
             }
@@ -1204,7 +1204,7 @@ pub(super) fn match_ngram_hash(
                 internal_nodes.insert(xor_id);
                 internal_vals.insert(cur_mix);
 
-                let [Some(xa), Some(xb)] = xor_node.inputs.as_slice() else {
+                let [Some(xa), Some(xb)] = xor_node.inputs() else {
                     return None;
                 };
                 // Identify which branch is Mul(shifts[order], mult[order]) vs prev_mix.
@@ -1225,7 +1225,7 @@ pub(super) fn match_ngram_hash(
                         return None;
                     }
                     let is_where_mul = |n: &Node| {
-                        n.inputs.iter().flatten().any(|&v| {
+                        n.inputs().iter().flatten().any(|&v| {
                             graph
                                 .value(v)
                                 .producer()
@@ -1245,9 +1245,9 @@ pub(super) fn match_ngram_hash(
                 if !standard(mul_node, "Mul") {
                     return None;
                 }
-                internal_nodes.insert(mul_node.id);
+                internal_nodes.insert(mul_node.id());
                 internal_vals.insert(prod_val);
-                let [Some(ma), Some(mb)] = mul_node.inputs.as_slice() else {
+                let [Some(ma), Some(mb)] = mul_node.inputs() else {
                     return None;
                 };
                 let (sh_val, m_const) = if let Some(m) = read_const_i64_scalar(graph, *mb) {
@@ -1270,7 +1270,7 @@ pub(super) fn match_ngram_hash(
             }
             internal_nodes.insert(mul0_id);
             internal_vals.insert(cur_mix);
-            let [Some(m0a), Some(m0b)] = mul0.inputs.as_slice() else {
+            let [Some(m0a), Some(m0b)] = mul0.inputs() else {
                 return None;
             };
             let (token_ids, m0) = if let Some(m) = read_const_i64_scalar(graph, *m0b) {
@@ -1305,7 +1305,7 @@ pub(super) fn match_ngram_hash(
                 internal_nodes.insert(where_id);
                 internal_vals.insert(sh_val);
 
-                let [Some(cond_val), Some(prev_val), Some(eos_val)] = where_node.inputs.as_slice()
+                let [Some(cond_val), Some(prev_val), Some(eos_val)] = where_node.inputs()
                 else {
                     return None;
                 };
@@ -1326,7 +1326,7 @@ pub(super) fn match_ngram_hash(
                 }
                 internal_nodes.insert(prev_reshape_id);
                 internal_vals.insert(*prev_val);
-                let [Some(sliced_val), Some(qshape_val)] = prev_reshape.inputs.as_slice() else {
+                let [Some(sliced_val), Some(qshape_val)] = prev_reshape.inputs() else {
                     return None;
                 };
                 if let Some(sp) = graph.value(*qshape_val).producer()
@@ -1344,7 +1344,7 @@ pub(super) fn match_ngram_hash(
                 } else {
                     history_val = Some(h);
                 }
-                internal_nodes.insert(slice_node.id);
+                internal_nodes.insert(slice_node.id());
                 internal_vals.insert(*sliced_val);
 
                 // Match cond_val: shift == 1 -> Not(Equal(prev_val, eos));
@@ -1359,7 +1359,7 @@ pub(super) fn match_ngram_hash(
                     }
                     internal_nodes.insert(and_id);
                     internal_vals.insert(*cond_val);
-                    let [Some(aa), Some(ab)] = and_node.inputs.as_slice() else {
+                    let [Some(aa), Some(ab)] = and_node.inputs() else {
                         return None;
                     };
                     let pv = prev_valid?;
@@ -1379,16 +1379,16 @@ pub(super) fn match_ngram_hash(
                 internal_nodes.insert(not_id);
                 internal_vals.insert(not_val);
 
-                let [Some(eq_val)] = not_node.inputs.as_slice() else {
+                let [Some(eq_val)] = not_node.inputs() else {
                     return None;
                 };
                 let eq_node = private_node(graph, *eq_val, not_id)?;
                 if !standard(eq_node, "Equal") {
                     return None;
                 }
-                internal_nodes.insert(eq_node.id);
+                internal_nodes.insert(eq_node.id());
                 internal_vals.insert(*eq_val);
-                let [Some(ea), Some(eb)] = eq_node.inputs.as_slice() else {
+                let [Some(ea), Some(eb)] = eq_node.inputs() else {
                     return None;
                 };
                 let eq_ok = (*ea == *prev_val && read_const_i64_scalar(graph, *eb) == Some(eos))
@@ -1408,7 +1408,7 @@ pub(super) fn match_ngram_hash(
             {
                 return None;
             }
-            let [Some(past_tokens), Some(tok_in)] = hist_concat.inputs.as_slice() else {
+            let [Some(past_tokens), Some(tok_in)] = hist_concat.inputs() else {
                 return None;
             };
             if *tok_in != token_ids
@@ -1432,7 +1432,7 @@ pub(super) fn match_ngram_hash(
                 }
                 let cand = graph.node(use_id);
                 if match_slice_1d(graph, cand, -(context as i64), i64::MAX) == Some(history_val) {
-                    let [Some(sl_out)] = cand.outputs.as_slice() else {
+                    let [Some(sl_out)] = cand.outputs() else {
                         return None;
                     };
                     if graph.outputs().contains(sl_out) || graph.uses(*sl_out).len() != 1 {
@@ -1443,10 +1443,10 @@ pub(super) fn match_ngram_hash(
                     if !standard(reshape_node, "Reshape") || !reshape_node.attributes.is_empty() {
                         return None;
                     }
-                    let [Some(r_in), Some(r_sh)] = reshape_node.inputs.as_slice() else {
+                    let [Some(r_in), Some(r_sh)] = reshape_node.inputs() else {
                         return None;
                     };
-                    let [Some(pres_out)] = reshape_node.outputs.as_slice() else {
+                    let [Some(pres_out)] = reshape_node.outputs() else {
                         return None;
                     };
                     if *r_in != *sl_out
@@ -1479,7 +1479,7 @@ pub(super) fn match_ngram_hash(
 
             // Add private Shape nodes whose only uses are inside internal_nodes.
             for sp in shape_nodes_to_check {
-                if let [Some(sv)] = graph.node(sp).outputs.as_slice()
+                if let [Some(sv)] = graph.node(sp).outputs()
                     && !graph.outputs().contains(sv)
                     && graph
                         .uses(*sv)

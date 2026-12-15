@@ -15,9 +15,9 @@ pub(super) fn supports(node: &Node, opset: u64, dtypes: &[DataType]) -> bool {
     node.is_default_domain()
         && node.op_type == "Unique"
         && opset >= 11
-        && matches!(node.inputs.as_slice(), [Some(_)])
-        && (1..=4).contains(&node.outputs.len())
-        && node.outputs[0].is_some()
+        && matches!(node.inputs(), [Some(_)])
+        && (1..=4).contains(&node.outputs().len())
+        && node.outputs()[0].is_some()
         && matches!(dtypes, [dtype] if UniqueFactory::supports(*dtype, opset))
         && UniqueFactory.parse(node, opset).is_ok()
 }

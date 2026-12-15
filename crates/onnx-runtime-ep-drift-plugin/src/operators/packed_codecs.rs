@@ -203,7 +203,7 @@ fn run_decode(
 }
 
 pub(super) fn is_dequantize_gather(node: &Node, opset: u64) -> bool {
-    node.domain == onnx_runtime_ir::RUNTIME_DOMAIN
+    node.domain() == onnx_runtime_ir::RUNTIME_DOMAIN
         && node.op_type == packed_gather::OP
         && node
             .attr("batch_dims")
@@ -212,8 +212,8 @@ pub(super) fn is_dequantize_gather(node: &Node, opset: u64) -> bool {
             == 0
         && Metadata::from_node(node).is_ok_and(|metadata| !iq::needs_grid(metadata.format()))
         && opset == 1
-        && matches!(node.inputs.as_slice(), [Some(_), Some(_)])
-        && matches!(node.outputs.as_slice(), [Some(_)])
+        && matches!(node.inputs(), [Some(_), Some(_)])
+        && matches!(node.outputs(), [Some(_)])
 }
 
 pub(super) fn dequantize_gather_admit(node: &Node, shapes: &[Shape], dtypes: &[DataType]) -> bool {
@@ -517,7 +517,7 @@ impl Kernel for DequantizeGather {
 }
 
 pub(super) fn is_gather(node: &Node, opset: u64) -> bool {
-    node.domain == RUNTIME_DOMAIN && node.op_type == dequantize_packed_gather::OP && opset == 1
+    node.domain() == RUNTIME_DOMAIN && node.op_type == dequantize_packed_gather::OP && opset == 1
 }
 
 pub(super) fn gather_admit(node: &Node, shapes: &[Shape], dtypes: &[DataType]) -> bool {
@@ -527,8 +527,8 @@ pub(super) fn gather_admit(node: &Node, shapes: &[Shape], dtypes: &[DataType]) -
     let Ok(batch_dims) = dequantize_packed_gather::batch_dims(node, &metadata) else {
         return false;
     };
-    matches!(node.inputs.as_slice(), [Some(_), Some(_)])
-        && matches!(node.outputs.as_slice(), [Some(_)])
+    matches!(node.inputs(), [Some(_), Some(_)])
+        && matches!(node.outputs(), [Some(_)])
         && matches!(dtypes, [DataType::Uint8, DataType::Int32 | DataType::Int64])
         && matches!(shapes, [packed, indices] if packed.len() == 1 && indices.len() == batch_dims + 1
             && packed[0].as_static().is_none_or(|bytes| bytes == metadata.packed_bytes())
@@ -701,13 +701,13 @@ pub(super) fn packing_admit(node: &Node, shapes: &[Shape], dtypes: &[DataType]) 
         _ => return false,
     };
     let inputs_match = if unpack {
-        matches!(node.inputs.as_slice(), [Some(_), Some(_)])
+        matches!(node.inputs(), [Some(_), Some(_)])
             && matches!(shapes, [_, count] if count.is_empty())
     } else {
-        matches!(node.inputs.as_slice(), [Some(_)])
+        matches!(node.inputs(), [Some(_)])
     };
     inputs_match
-        && matches!(node.outputs.as_slice(), [Some(_)])
+        && matches!(node.outputs(), [Some(_)])
         && shapes
             .first()
             .is_some_and(|shape| packing.axis(shape.len()).is_ok())

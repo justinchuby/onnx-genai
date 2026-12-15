@@ -211,7 +211,7 @@ fn gqa_kernel(
     input_shapes: &[Vec<usize>],
 ) -> Box<dyn Kernel> {
     let mut node = Node::new(NodeId(0), "GroupQueryAttention", vec![], vec![]);
-    node.domain = "com.microsoft".into();
+    node.set_domain("com.microsoft");
     node.attributes
         .insert("num_heads".into(), Attribute::Int(num_heads as i64));
     node.attributes

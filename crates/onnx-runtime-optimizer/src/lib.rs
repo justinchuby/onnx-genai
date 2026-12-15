@@ -103,7 +103,7 @@ mod tests {
     fn run_passes_pipeline_on_matmul_add_with_dead_branch() {
         // MatMul+Add feeding an output, plus a dead Neg branch off `a`.
         let mut g = Graph::new();
-        g.opset_imports.insert(String::new(), 17);
+        g.set_opset_import(String::new(), 17);
         let mk =
             |g: &mut Graph, n: &str| g.create_named_value(n, DataType::Float32, static_shape([4]));
         let a = mk(&mut g, "a");
@@ -137,7 +137,7 @@ mod tests {
         // runtime default pipeline, so the standard MatMul/Add pair remains.
         assert_eq!(g.num_nodes(), 2);
         assert_eq!(
-            g.nodes
+            g.nodes()
                 .values()
                 .filter(|node| matches!(node.op_type.as_str(), "MatMul" | "Add"))
                 .count(),

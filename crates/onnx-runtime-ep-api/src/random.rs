@@ -166,10 +166,10 @@ impl Generator {
             "RandomUniformLike" => (false, true),
             _ => return Err(invalid(op, "expected a standard random generator")),
         };
-        if node.inputs.len() != usize::from(like)
-            || node.inputs.iter().any(Option::is_none)
-            || node.outputs.len() != 1
-            || node.outputs[0].is_none()
+        if node.inputs().len() != usize::from(like)
+            || node.inputs().iter().any(Option::is_none)
+            || node.outputs().len() != 1
+            || node.outputs()[0].is_none()
         {
             return Err(invalid(
                 op,
@@ -455,7 +455,7 @@ impl CounterStream {
 }
 
 pub fn unsupported_reason(node: &Node, opset: u64, input_dtypes: &[DataType]) -> Option<String> {
-    if !is_native_only(&node.op_type, &node.domain) {
+    if !is_native_only(&node.op_type, node.domain()) {
         return None;
     }
     Generator::from_node(node, opset)

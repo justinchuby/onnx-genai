@@ -1631,7 +1631,7 @@ mod optional_workspace_tests {
             ],
             vec![onnx_runtime_ir::ValueId(2)],
         );
-        node.domain = "nxrt.ml_drift".into();
+        node.set_domain("nxrt.ml_drift");
         node.version = Some(1);
         let strategy =
             ShapeInference::for_node(&node, &[vec![Some(2), Some(3)], vec![Some(2), Some(3)]], 1);

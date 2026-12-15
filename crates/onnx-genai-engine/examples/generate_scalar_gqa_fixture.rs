@@ -39,7 +39,7 @@ fn insert_node(
         inputs.into_iter().map(Some).collect(),
         outputs,
     );
-    node.domain = domain.to_string();
+    node.set_domain(domain);
     for (name, value) in attributes {
         node.attributes.insert((*name).to_string(), value.clone());
     }
@@ -53,8 +53,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     std::fs::create_dir_all(&root)?;
 
     let mut graph = Graph::new();
-    graph.opset_imports.insert(String::new(), 24);
-    graph.opset_imports.insert("com.microsoft".into(), 1);
+    graph.set_opset_import(String::new(), 24);
+    graph.set_opset_import("com.microsoft", 1);
     let batch = graph.intern_symbol("batch");
     let sequence = graph.intern_symbol("sequence");
     let total = graph.intern_symbol("total");

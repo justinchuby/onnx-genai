@@ -30,9 +30,7 @@ impl OptimizationPass for AffineGatherFusion {
         }
         if changed {
             graph
-                .opset_imports
-                .entry(RUNTIME_DOMAIN.into())
-                .or_insert(1);
+                .ensure_opset_import(RUNTIME_DOMAIN, 1);
         }
         Ok(())
     }

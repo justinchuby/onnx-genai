@@ -48,7 +48,7 @@ pub(super) fn no_artifacts_or_overload(graph: &Graph, matched: &Match<'_>) -> bo
 
 /// Check whether `node` is a version-1 operator in `pkg.nxrt._private.drift`.
 pub(crate) fn is_drift_op(node: &Node, op: &str) -> bool {
-    node.domain == DRIFT_DOMAIN
+    node.domain() == DRIFT_DOMAIN
         && node.op_type == op
         && node.version == Some(1)
         && node.overload.is_empty()
@@ -63,7 +63,7 @@ pub(super) fn drift_node(
     outputs: Vec<ValueId>,
 ) -> Node {
     let mut node = Node::new(id, op, inputs, outputs);
-    node.domain = DRIFT_DOMAIN.into();
+    node.set_domain(DRIFT_DOMAIN);
     node.version = Some(1);
     node
 }
@@ -74,7 +74,7 @@ pub(super) fn apply_closed_replacements(graph: &mut Graph, replacements: Vec<Clo
     if replacements.is_empty() {
         return;
     }
-    graph.opset_imports.entry(DRIFT_DOMAIN.into()).or_insert(1);
+    graph.ensure_opset_import(DRIFT_DOMAIN, 1);
     let groups = replacements
         .into_iter()
         .map(|replacement| (replacement.source_nodes, replacement.replacement))
@@ -112,7 +112,7 @@ mod tests {
     fn drift_private_passes_rewrite_into_pkg_nxrt_private_drift_domain() {
         // 1) IndexVisibility pass emits pkg.nxrt._private.drift::IndexVisibility (opset 1).
         let mut g = Graph::default();
-        g.opset_imports.insert(String::new(), 29);
+        g.set_opset_import(String::new(), 29);
         let indices = g.create_value(DataType::Int64, static_shape([1, 2, 4]));
         g.add_input(indices);
         let empty = i64_const(&mut g, &[0; 16], vec![1, 2, 8]);
@@ -184,16 +184,16 @@ mod tests {
             .run(&mut g, &PassContext::new())
             .unwrap();
         g.validate().unwrap();
-        assert_eq!(g.opset_imports.get(DRIFT_DOMAIN), Some(&1));
+        assert_eq!(g.opset_imports().get(DRIFT_DOMAIN), Some(&1));
         let vis = g.node(g.value(out).producer().unwrap());
-        assert_eq!(vis.domain, DRIFT_DOMAIN);
+        assert_eq!(vis.domain(), DRIFT_DOMAIN);
         assert_eq!(vis.op_type, crate::drift::visibility::OP);
         assert_eq!(vis.version, Some(1));
-        assert_eq!(vis.inputs, vec![Some(indices)]);
+        assert_eq!(vis.inputs(), vec![Some(indices)]);
 
         // 2) StreamWriteback matches commutative Add/Mul and rejects escaping intermediates.
         let mut sw = Graph::default();
-        sw.opset_imports.insert(String::new(), 29);
+        sw.set_opset_import(String::new(), 29);
         let orig = sw.create_value(DataType::Float32, static_shape([1, 1, 16]));
         let blk = sw.create_value(DataType::Float32, static_shape([1, 1, 4]));
         let gates = sw.create_value(DataType::Float32, static_shape([1, 1, 4]));
@@ -254,16 +254,16 @@ mod tests {
             .run(&mut sw, &PassContext::new())
             .unwrap();
         sw.validate().unwrap();
-        assert_eq!(sw.opset_imports.get(DRIFT_DOMAIN), Some(&1));
-        assert_eq!(sw.nodes.len(), 1);
+        assert_eq!(sw.opset_imports().get(DRIFT_DOMAIN), Some(&1));
+        assert_eq!(sw.nodes().len(), 1);
         let fused = sw.node(sw.value(sw_out).producer().unwrap());
-        assert_eq!(fused.domain, DRIFT_DOMAIN);
+        assert_eq!(fused.domain(), DRIFT_DOMAIN);
         assert_eq!(fused.op_type, crate::drift::stream_writeback::OP);
         assert_eq!(fused.attr("order").and_then(Attribute::as_int), Some(0));
 
         // 3) FuseMix handles self-product Mul(Sigmoid(x), Sigmoid(x)).
         let mut mx = Graph::default();
-        mx.opset_imports.insert(String::new(), 29);
+        mx.set_opset_import(String::new(), 29);
         let proj = mx.create_value(DataType::Float32, static_shape([1, 1, 8]));
         mx.add_input(proj);
         let sh = i64_const(&mut mx, &[0, 0, 2, 4], vec![4]);
@@ -299,14 +299,14 @@ mod tests {
             .unwrap();
         mx.validate().unwrap();
         let mix_node = mx.node(mx.value(out_m).producer().unwrap());
-        assert_eq!(mix_node.domain, DRIFT_DOMAIN);
+        assert_eq!(mix_node.domain(), DRIFT_DOMAIN);
         assert_eq!(mix_node.op_type, crate::drift::stream_writeback::MIX_OP);
-        assert_eq!(mix_node.inputs, vec![Some(proj), Some(sig)]);
+        assert_eq!(mix_node.inputs(), vec![Some(proj), Some(sig)]);
 
         // 4) FuseProjectionSlices matches [0:8] head + [8:12] tail even when an
         // earlier [0:4] head slice shares the same source.
         let mut ps = Graph::default();
-        ps.opset_imports.insert(String::new(), 29);
+        ps.set_opset_import(String::new(), 29);
         let src = ps.create_value(DataType::Float32, static_shape([1, 1, 12]));
         ps.add_input(src);
         let f32_const = |g: &mut Graph, val: f32| {
@@ -390,9 +390,9 @@ mod tests {
             .closed_replacements(&ps)
             .unwrap();
         assert_eq!(reps.len(), 1);
-        assert_eq!(reps[0].replacement.domain, DRIFT_DOMAIN);
+        assert_eq!(reps[0].replacement.domain(), DRIFT_DOMAIN);
         assert_eq!(
-            reps[0].replacement.outputs,
+            reps[0].replacement.outputs(),
             vec![Some(d_head), Some(gate_t)]
         );
     }

@@ -24,9 +24,9 @@ fn failure(reason: impl std::fmt::Display) -> EpError {
 }
 
 fn plan<D: EinsumDimensionValue>(node: &Node, shapes: &[Vec<D>], opset: u64) -> Result<EinsumPlan> {
-    if node.inputs.len() != shapes.len()
-        || node.inputs.iter().any(Option::is_none)
-        || node.outputs.len() != 1
+    if node.inputs().len() != shapes.len()
+        || node.inputs().iter().any(Option::is_none)
+        || node.outputs().len() != 1
     {
         return Err(failure(
             "requires one tensor per equation operand and exactly one output",
@@ -387,10 +387,10 @@ impl Kernel for EinsumKernel {
         let [output] = outputs else {
             return Err(failure("requires one output"));
         };
-        if inputs.len() != self.node.inputs.len() {
+        if inputs.len() != self.node.inputs().len() {
             return Err(failure(format_args!(
                 "expected {} operands, got {}",
-                self.node.inputs.len(),
+                self.node.inputs().len(),
                 inputs.len()
             )));
         }

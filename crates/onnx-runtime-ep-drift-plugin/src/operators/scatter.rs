@@ -56,8 +56,8 @@ pub(super) fn supports_elements(
         return false;
     };
     if data != update
-        || !matches!(node.inputs.as_slice(), [Some(_), Some(_), Some(_)])
-        || !matches!(node.outputs.as_slice(), [Some(_)])
+        || !matches!(node.inputs(), [Some(_), Some(_), Some(_)])
+        || !matches!(node.outputs(), [Some(_)])
         || node
             .attributes
             .keys()
@@ -1213,8 +1213,8 @@ impl Scatter {
         };
         if !node.is_default_domain()
             || opset < minimum_opset
-            || !matches!(node.inputs.as_slice(), [Some(_), Some(_), Some(_)])
-            || !matches!(node.outputs.as_slice(), [Some(_)])
+            || !matches!(node.inputs(), [Some(_), Some(_), Some(_)])
+            || !matches!(node.outputs(), [Some(_)])
             || node
                 .attributes
                 .keys()
@@ -1274,10 +1274,10 @@ impl Scatter {
         if !node.is_default_domain()
             || opset < 24
             || !matches!(
-                node.inputs.as_slice(),
+                node.inputs(),
                 [Some(_), Some(_)] | [Some(_), Some(_), Some(_)]
             )
-            || !matches!(node.outputs.as_slice(), [Some(_)])
+            || !matches!(node.outputs(), [Some(_)])
             || node
                 .attributes
                 .keys()

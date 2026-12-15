@@ -19,8 +19,8 @@ impl AffineGrid {
         if !node.is_default_domain()
             || node.op_type != "AffineGrid"
             || opset < 20
-            || !matches!(node.inputs.as_slice(), [Some(_), Some(_)])
-            || !matches!(node.outputs.as_slice(), [Some(_)])
+            || !matches!(node.inputs(), [Some(_), Some(_)])
+            || !matches!(node.outputs(), [Some(_)])
             || !matches!(shapes, [theta, size]
                 if matches!((theta.as_slice(), size.as_slice()),
                     ([_, 2, 3], [4]) | ([_, 3, 4], [5])))

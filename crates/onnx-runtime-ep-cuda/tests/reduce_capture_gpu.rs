@@ -112,7 +112,7 @@ fn reduce_kernel(
     out_shape: &[usize],
 ) -> Box<dyn Kernel> {
     let mut graph = Graph::new();
-    graph.opset_imports.insert(String::new(), 18);
+    graph.set_opset_import(String::new(), 18);
     let data = graph.create_named_value("data", dtype, static_shape(in_shape.to_vec()));
     let axes = graph.create_named_value("axes", DataType::Int64, static_shape([n_axes]));
     graph.add_input(data);

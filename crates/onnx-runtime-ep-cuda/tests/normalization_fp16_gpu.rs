@@ -64,7 +64,7 @@ fn run_norm(
 ) -> Result<Vec<Vec<u8>>> {
     let ep = CudaExecutionProvider::new_default()?;
     let mut graph = Graph::new();
-    graph.opset_imports.insert(String::new(), opset);
+    graph.set_opset_import(String::new(), opset);
     let input_ids = inputs
         .iter()
         .enumerate()

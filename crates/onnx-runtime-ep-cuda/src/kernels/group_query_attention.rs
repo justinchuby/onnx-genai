@@ -3593,7 +3593,7 @@ mod tests {
 
     fn gqa_node(attrs: &[(&str, Attribute)]) -> Node {
         let mut node = Node::new(NodeId(0), "GroupQueryAttention", vec![], vec![]);
-        node.domain = "com.microsoft".to_string();
+        node.set_domain("com.microsoft");
         for (name, value) in attrs {
             node.attributes.insert((*name).into(), value.clone());
         }

@@ -20,7 +20,7 @@ impl OptimizationPass for ShareIndexExpressions {
         let mut redundant = Vec::new();
         for id in order {
             let node = graph.node(id);
-            let [Some(output)] = node.outputs.as_slice() else {
+            let [Some(output)] = node.outputs() else {
                 continue;
             };
             let output = *output;
@@ -58,7 +58,7 @@ impl OptimizationPass for ShareIndexExpressions {
                         | "Greater"
                         | "GreaterOrEqual"
                 )
-                || node.inputs.iter().flatten().any(|&input| {
+                || node.inputs().iter().flatten().any(|&input| {
                     !matches!(graph.value(input).dtype(), DataType::Int64 | DataType::Bool)
                 })
             {
@@ -81,7 +81,7 @@ impl OptimizationPass for ShareIndexExpressions {
             };
             attributes.sort_unstable();
             let inputs: Vec<_> = node
-                .inputs
+                .inputs()
                 .iter()
                 .map(|input| {
                     input.map(|port| {
@@ -136,7 +136,7 @@ mod tests {
     #[test]
     fn shares_typed_integer_literals_and_keeps_output_identity() {
         let mut graph = Graph::default();
-        graph.opset_imports.insert(String::new(), 29);
+        graph.set_opset_import(String::new(), 29);
         let input = graph.create_value(DataType::Int64, static_shape([2]));
         graph.add_input(input);
         let mut out = Vec::new();
@@ -167,9 +167,9 @@ mod tests {
         ShareIndexExpressions
             .run(&mut graph, &PassContext::new())
             .unwrap();
-        assert_eq!(graph.nodes.len(), 4);
+        assert_eq!(graph.nodes().len(), 4);
         assert_eq!(
-            graph.node(NodeId(4)).inputs.as_slice(),
+            graph.node(NodeId(4)).inputs(),
             &[Some(out[0]), Some(out[2])]
         );
         assert_eq!(graph.outputs(), &[result, out[3]]);

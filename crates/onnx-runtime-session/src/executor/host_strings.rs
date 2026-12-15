@@ -10,9 +10,9 @@ pub(crate) const MANAGED_STRING_DEVICE_DECLINE: &str =
     "managed tensor(string) values have no device representation; use a string-aware host provider";
 
 pub(crate) fn uses_managed_strings(graph: &Graph, node: &Node) -> bool {
-    node.inputs
+    node.inputs()
         .iter()
-        .chain(&node.outputs)
+        .chain(node.outputs())
         .flatten()
         .any(|&value| graph.value(value).tensor_dtype() == Some(DataType::String))
 }

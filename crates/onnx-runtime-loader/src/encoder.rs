@@ -195,8 +195,8 @@ fn reject_unrepresentable_node_versions(
     imports: &HashMap<String, u64>,
     scope: &str,
 ) -> Result<(), LoaderError> {
-    let mut local_imports = HashMap::with_capacity(graph.opset_imports.len());
-    for (domain, &version) in &graph.opset_imports {
+    let mut local_imports = HashMap::with_capacity(graph.opset_imports().len());
+    for (domain, &version) in graph.opset_imports() {
         let domain = onnx_runtime_ir::normalize_domain(domain);
         if version == 0 || version > i64::MAX as u64 {
             return Err(names::invalid(
@@ -215,8 +215,8 @@ fn reject_unrepresentable_node_versions(
             ));
         }
     }
-    for node in graph.nodes.values() {
-        let domain = onnx_runtime_ir::normalize_domain(&node.domain);
+    for node in graph.nodes().values() {
+        let domain = onnx_runtime_ir::normalize_domain(node.domain());
         let graph_version = imports.get(domain).copied().unwrap_or(0);
         if let Some(node_version) = node.version {
             if u64::try_from(node_version)
@@ -227,12 +227,12 @@ fn reject_unrepresentable_node_versions(
             return Err(LoaderError::NodeVersionNotRepresentable {
                 scope: scope.to_owned(),
                 node: if node.name.is_empty() {
-                    format!("#{}", node.id.0)
+                    format!("#{}", node.id().0)
                 } else {
                     node.name.clone()
                 },
                 op_type: node.op_type.clone(),
-                domain: node.domain.clone(),
+                domain: node.domain().to_owned(),
                 node_version,
                 graph_version,
             });
@@ -244,7 +244,7 @@ fn reject_unrepresentable_node_versions(
                 scope,
                 format!(
                     "node #{} {:?} ({}) resolves domain {domain:?} at local opset {local_version}, but the serialized scope imports {graph_version}; align the enclosing model/function imports or preserve this node's intended version explicitly before exporting",
-                    node.id.0, node.name, node.op_type
+                    node.id().0, node.name, node.op_type
                 ),
             ));
         }
@@ -465,10 +465,12 @@ fn standard_gguf_function(source: &Graph, call: &Node) -> Option<FunctionProto> 
     use onnx_runtime_ir::{ai_ggml, gguf_functions};
 
     let mut body = Graph::new();
-    body.opset_imports = source.opset_imports.clone();
+    body.set_opset_imports(source.opset_imports().clone());
     let mut lowered = call.clone();
     lowered.name.clear();
-    for (is_input, slots) in [(true, &mut lowered.inputs), (false, &mut lowered.outputs)] {
+    let mut lowered_inputs = lowered.inputs().to_vec();
+    let mut lowered_outputs = lowered.outputs().to_vec();
+    for (is_input, slots) in [(true, &mut lowered_inputs), (false, &mut lowered_outputs)] {
         for (index, slot) in slots.iter_mut().enumerate() {
             let Some(original) = *slot else { continue };
             let value = source.value(original);
@@ -492,6 +494,8 @@ fn standard_gguf_function(source: &Graph, call: &Node) -> Option<FunctionProto> 
             *slot = Some(id);
         }
     }
+    lowered.set_inputs(lowered_inputs);
+    lowered.set_outputs(lowered_outputs);
     ai_ggml::lower_portable_body(&mut body, lowered)?;
     let version = gguf_body_version(&body)?;
     set_gguf_body_version(&mut body, version)?;
@@ -514,7 +518,7 @@ fn standard_gguf_function(source: &Graph, call: &Node) -> Option<FunctionProto> 
     Some(FunctionProto {
         domain: gguf_functions::DOMAIN.into(),
         name: call.op_type.clone(),
-        overload: format!("lowered_{}", call.id.0),
+        overload: format!("lowered_{}", call.id().0),
         input: proto.input.into_iter().map(|value| value.name).collect(),
         output: proto.output.into_iter().map(|value| value.name).collect(),
         node,
@@ -530,7 +534,7 @@ fn gguf_body_version(graph: &Graph) -> Option<u64> {
     if !graph.sparse_initializers().is_empty() {
         return None;
     }
-    let local = graph.nodes.values().try_fold(1, |max, node| {
+    let local = graph.nodes().values().try_fold(1, |max, node| {
         if node.is_default_domain() && node.overload.is_empty() {
             Some(max.max(graph.effective_opset(node)?))
         } else {
@@ -538,24 +542,24 @@ fn gguf_body_version(graph: &Graph) -> Option<u64> {
         }
     })?;
     graph
-        .subgraphs
+        .subgraphs()
         .values()
         .try_fold(local, |max, body| Some(max.max(gguf_body_version(body)?)))
 }
 
 fn set_gguf_body_version(graph: &mut Graph, version: u64) -> Option<()> {
-    let ids: Vec<_> = graph.nodes.keys().collect();
+    let ids: Vec<_> = graph.nodes().keys().collect();
     for id in ids {
         let node = graph.node(id);
         let from = graph.effective_opset(node)?;
         if from != version && !portable_gguf_revision(node, from, version) {
             return None;
         }
-        graph.node_mut(id).version = Some(version as i64);
+        graph.node_mut(id).set_version(Some(version as i64));
     }
-    graph.opset_imports.clear();
-    graph.opset_imports.insert(String::new(), version);
-    for body in graph.subgraphs.values_mut() {
+    graph.clear_opset_imports();
+    graph.set_opset_import(String::new(), version);
+    for body in graph.subgraph_values_mut() {
         set_gguf_body_version(body, version)?;
     }
     Some(())
@@ -607,7 +611,7 @@ pub fn encode_model_proto(model: &Model) -> Result<ModelProto, LoaderError> {
     // Opset imports sorted by domain for deterministic output.
     let mut opset_import: Vec<OperatorSetIdProto> = model
         .graph
-        .opset_imports
+        .opset_imports()
         .iter()
         .map(|(domain, &version)| OperatorSetIdProto {
             domain: domain.clone(),
@@ -679,7 +683,7 @@ pub fn encode_model_function(
         &function.declaration.opset_import,
         "model-local function verification",
     )?;
-    if !function.body.initializers().is_empty() || function.body.opset_imports != imports {
+    if !function.body.initializers().is_empty() || function.body.opset_imports() != &imports {
         return Err(LoaderError::GraphBuild(
             "model-local function body has initializers or imports inconsistent with its declaration".into(),
         ));
@@ -776,7 +780,7 @@ fn encode_graph_proto<'a>(
             .filter(|&id| graph.value(id).metadata_props.is_empty()),
     );
     let mut value_info = Vec::new();
-    for (vid, _) in graph.values.iter() {
+    for (vid, _) in graph.values().iter() {
         if excluded.contains(&vid) {
             continue;
         }
@@ -839,7 +843,7 @@ fn encode_node<'a>(
     scope: &ExportScope,
 ) -> Result<NodeProto, LoaderError> {
     let input: Vec<String> = node
-        .inputs
+        .inputs()
         .iter()
         .map(|slot| match slot {
             Some(vid) => names.get(*vid).to_string(),
@@ -847,7 +851,7 @@ fn encode_node<'a>(
         })
         .collect();
     let output: Vec<String> = node
-        .outputs
+        .outputs()
         .iter()
         .map(|slot| match slot {
             Some(vid) => names.get(*vid).to_string(),
@@ -867,7 +871,7 @@ fn encode_node<'a>(
         output,
         name: node.name.clone(),
         op_type: node.op_type.clone(),
-        domain: node.domain.clone(),
+        domain: node.domain().to_owned(),
         overload: node.overload.clone(),
         attribute,
         doc_string: node.doc_string.clone().unwrap_or_default(),
@@ -893,7 +897,7 @@ fn encode_attribute<'a>(
     let body_path = || {
         format!(
             "{} / node {} ({}) attribute {name:?}",
-            scope.path, node.id.0, node.op_type
+            scope.path, node.id().0, node.op_type
         )
     };
     let attr = match attr {
@@ -1132,7 +1136,7 @@ mod node_version_tests {
 
     fn graph_with_node_version(version: Option<i64>) -> Graph {
         let mut graph = Graph::new();
-        graph.opset_imports.insert(String::new(), 13);
+        graph.set_opset_import(String::new(), 13);
         let x = graph.create_named_value("x", DataType::Float32, vec![Dim::Static(2)]);
         let y = graph.create_named_value("y", DataType::Float32, vec![Dim::Static(2)]);
         graph.add_input(x);
@@ -1148,8 +1152,8 @@ mod node_version_tests {
     fn runtime_artifact_is_shared_by_clone_but_never_encoded_in_onnx() {
         struct NativeOwner;
         let mut graph = graph_with_node_version(None);
-        let id = graph.nodes.keys().next().unwrap();
-        graph.node_mut(id).op_type = "Identity".into();
+        let id = graph.nodes().keys().next().unwrap();
+        graph.node_mut(id).set_op_type("Identity");
         let original = encode_model(&Model::new(&graph)).unwrap();
         graph
             .node_mut(id)
@@ -1169,7 +1173,7 @@ mod node_version_tests {
         let loaded = crate::load_model_ir_bytes(&encoded, &Default::default()).unwrap();
         assert!(
             loaded
-                .nodes
+                .nodes()
                 .values()
                 .all(|node| !node.has_runtime_artifact())
         );
@@ -1185,7 +1189,7 @@ mod node_version_tests {
     fn refuses_to_write_a_node_whose_version_the_format_cannot_hold() {
         let graph = graph_with_node_version(Some(24));
         let error =
-            reject_unrepresentable_node_versions(&graph, &graph.opset_imports, "test graph")
+            reject_unrepresentable_node_versions(&graph, graph.opset_imports(), "test graph")
                 .expect_err("a mixed-version graph must not serialise");
         let text = error.to_string();
         assert!(text.contains("swish"), "must name the node: {text}");
@@ -1202,13 +1206,13 @@ mod node_version_tests {
     fn allows_versions_the_format_can_represent() {
         reject_unrepresentable_node_versions(
             &graph_with_node_version(None),
-            &graph_with_node_version(None).opset_imports,
+            graph_with_node_version(None).opset_imports(),
             "test graph",
         )
         .expect("an unversioned node is the ordinary case");
         reject_unrepresentable_node_versions(
             &graph_with_node_version(Some(13)),
-            &graph_with_node_version(Some(13)).opset_imports,
+            graph_with_node_version(Some(13)).opset_imports(),
             "test graph",
         )
         .expect("a node agreeing with the graph loses nothing when written");

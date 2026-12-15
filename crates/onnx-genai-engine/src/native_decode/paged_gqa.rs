@@ -51,11 +51,11 @@ pub(super) struct CompactGqaBinding {
 impl CompactGqaBinding {
     pub fn resolve(graph: &Graph) -> Result<Vec<Self>> {
         let mut ports = std::collections::HashSet::new();
-        graph.nodes.values().filter(|node| {
-            node.domain == "nxrt.internal" && node.op_type == "CompactGroupQueryAttention"
+        graph.nodes().values().filter(|node| {
+            node.domain() == "nxrt.internal" && node.op_type == "CompactGroupQueryAttention"
         }).map(|node| {
         let port = |index: usize| {
-            node.inputs
+            node.inputs()
                 .get(index)
                 .copied()
                 .flatten()
@@ -152,11 +152,11 @@ impl CompactGqaBinding {
             .flat_map(|group| group.ports.iter().map(|port| port.output.as_str()))
             .collect();
         let nodes = source
-            .nodes
+            .nodes()
             .values()
-            .filter(|node| node.domain == "com.microsoft" && node.op_type == "GroupQueryAttention")
+            .filter(|node| node.domain() == "com.microsoft" && node.op_type == "GroupQueryAttention")
             .filter(|node| {
-                node.outputs.iter().flatten().any(|&id| {
+                node.outputs().iter().flatten().any(|&id| {
                     source
                         .value(id)
                         .name
@@ -191,8 +191,8 @@ impl CompactGqaBinding {
         use onnx_runtime_ir::{DataType, Dim};
         if node.has_runtime_artifact()
             || !node.overload.is_empty()
-            || node.inputs.iter().skip(7).any(Option::is_some)
-            || node.outputs.iter().skip(3).any(Option::is_some)
+            || node.inputs().iter().skip(7).any(Option::is_some)
+            || node.outputs().iter().skip(3).any(Option::is_some)
             || node
                 .attr("local_window_size")
                 .and_then(|attr| attr.as_int())
@@ -207,10 +207,10 @@ impl CompactGqaBinding {
         {
             return Ok(false);
         }
-        let [Some(q), Some(k), Some(v), Some(pk), Some(pv), ..] = node.inputs.as_slice() else {
+        let [Some(q), Some(k), Some(v), Some(pk), Some(pv), ..] = node.inputs() else {
             return Ok(false);
         };
-        let [Some(_), Some(ck), Some(cv), ..] = node.outputs.as_slice() else {
+        let [Some(_), Some(ck), Some(cv), ..] = node.outputs() else {
             return Ok(false);
         };
         if !abi.state_groups.iter().any(|group| {
@@ -272,7 +272,7 @@ impl CompactGqaBinding {
             return Ok(false);
         }
         if let Err(reason) =
-            prove_exclusive_state_ports(graph, node.id, [*pk, *pv], [*ck, *cv], pairs)
+            prove_exclusive_state_ports(graph, node.id(), [*pk, *pv], [*ck, *cv], pairs)
         {
             tracing::debug!(%reason, "retaining dense Native CPU GQA state ports");
             return Ok(false);
@@ -292,15 +292,15 @@ impl CompactGqaBinding {
             (query, format!("__nxrt_compact_query{suffix}")),
         ] {
             if graph
-                .values
+                .values()
                 .values()
                 .any(|value| value.name.as_deref() == Some(name.as_str()))
             {
                 return Ok(false);
             }
-            graph.value_mut(id).name = Some(name);
+            graph.value_mut(id).set_name(Some(name));
         }
-        lower_exclusive_state_ports(graph, node.id, [*pk, *pv], [*ck, *cv], [positions, query])?;
+        lower_exclusive_state_ports(graph, node.id(), [*pk, *pv], [*ck, *cv], [positions, query])?;
         Ok(true)
     }
 
@@ -468,7 +468,7 @@ pub(super) fn prove_exclusive_state_ports(
         anyhow::ensure!(
             graph.outputs().contains(&output)
                 && !graph.inputs().contains(&output)
-                && node.outputs.get(1 + index) == Some(&Some(output))
+                && node.outputs().get(1 + index) == Some(&Some(output))
                 && !graph.has_uses(output)
                 && !captures
                     .values()
@@ -487,13 +487,13 @@ pub(super) fn lower_exclusive_state_ports(
     positions: [ValueId; 2],
 ) -> Result<()> {
     let mut node = graph.node(attention).clone();
-    let [Some(q), Some(k), Some(v), ..] = node.inputs.as_slice() else {
+    let [Some(q), Some(k), Some(v), ..] = node.inputs() else {
         anyhow::bail!(
             "compact GQA requires separate Q, K and V inputs; keep the packed form dense"
         );
     };
     let (q, k, v) = (*q, *k, *v);
-    let output = node.outputs[0].context("compact GQA must have a live attention output")?;
+    let output = node.outputs()[0].context("compact GQA must have a live attention output")?;
     let q_shape = graph.value(q).shape().to_vec();
     graph.value_mut(output).set_shape(q_shape);
     for (candidate, retained) in present.into_iter().zip(past) {
@@ -506,15 +506,16 @@ pub(super) fn lower_exclusive_state_ports(
             .context("compact GQA query must declare its sequence axis")?;
         graph.value_mut(candidate).set_shape(shape);
     }
-    node.domain = "nxrt.internal".into();
+    node.set_domain("nxrt.internal");
     node.op_type = "CompactGroupQueryAttention".into();
     node.version = Some(1);
-    node.inputs = [q, k, v, past[0], past[1], positions[0], positions[1]]
+    node.set_inputs([q, k, v, past[0], past[1], positions[0], positions[1]]
         .into_iter()
         .map(Some)
-        .collect();
-    node.outputs.truncate(3);
-    graph.opset_imports.insert(node.domain.clone(), 1);
+        .collect());
+    let trimmed_outputs = node.outputs()[..node.outputs().len().min(3)].to_vec();
+    node.set_outputs(trimmed_outputs);
+    graph.set_opset_import(node.domain(), 1);
     graph.replace_node(attention, node);
     for position in positions {
         if !graph.inputs().contains(&position) {
@@ -1061,8 +1062,8 @@ mod tests {
             (pk, nk, "past_key", "present_key"),
             (pv, nv, "past_value", "present_value"),
         ] {
-            graph.value_mut(past).name = Some(past_name.into());
-            graph.value_mut(present).name = Some(present_name.into());
+            graph.value_mut(past).set_name(Some(past_name.into()));
+            graph.value_mut(present).set_name(Some(present_name.into()));
             graph.add_input(past);
             graph.add_output(present);
             pairs.insert(present_name.into(), past_name.into());
@@ -1123,7 +1124,7 @@ mod tests {
         ];
         let values = io.map(|(name, dtype, shape)| {
             let id = graph.create_value(dtype, shape.into_iter().map(Dim::Static).collect());
-            graph.value_mut(id).name = Some(name.into());
+            graph.value_mut(id).set_name(Some(name.into()));
             id
         });
         let rows = Dim::Symbolic(graph.create_symbol(Some("retained_rows".into())));
@@ -1142,7 +1143,7 @@ mod tests {
             values[..5].iter().copied().map(Some).collect(),
             values[7..].to_vec(),
         );
-        node.domain = "com.microsoft".into();
+        node.set_domain("com.microsoft");
         node.version = Some(1);
         for (name, value) in [
             ("num_heads", 2),
@@ -1220,15 +1221,14 @@ mod tests {
         dense_abi.state_groups.clear();
         assert!(CompactGqaBinding::lower_admitted_compact_gqa(&graph, &dense_abi)?.is_none());
         let mut dense = graph.clone();
-        dense.opset_imports.insert("com.microsoft".into(), 1);
+        dense.set_opset_import("com.microsoft", 1);
         dense.value_mut(values[5]).set_shape(vec![Dim::Static(1)]);
         dense.value_mut(values[5]).set_dtype(DataType::Int32);
         dense.value_mut(values[6]).set_dtype(DataType::Int32);
         dense.add_input(values[5]);
         dense.add_input(values[6]);
-        dense.node_mut(attention).inputs.extend([None, None]);
-        dense.replace_input(attention, 5, Some(values[5]));
-        dense.replace_input(attention, 6, Some(values[6]));
+        dense.push_input(attention, Some(values[5]));
+        dense.push_input(attention, Some(values[6]));
         let present_rows = Dim::Symbolic(dense.create_symbol(Some("present_rows".into())));
         for id in [values[8], values[9]] {
             dense.value_mut(id).set_dim(2, present_rows);
@@ -1428,8 +1428,8 @@ mod tests {
         graph.add_input(pv2);
         graph.set_outputs(vec![y2, ck, cv, ck2, cv2]);
         let mut second = graph.node(first_node).clone();
-        second.inputs = [y, k, v, pk2, pv2].into_iter().map(Some).collect();
-        second.outputs = vec![Some(y2), Some(ck2), Some(cv2)];
+        second.set_inputs([y, k, v, pk2, pv2].into_iter().map(Some).collect());
+        second.set_outputs(vec![Some(y2), Some(ck2), Some(cv2)]);
         second
             .attributes
             .insert("local_window_size".into(), Attribute::Int(2));
@@ -1580,9 +1580,9 @@ mod tests {
         abi.state_groups[1].kind = StateKind::FullAttention;
         graph
             .node_mut(global)
-            .attributes
+            .attributes_mut()
             .remove("local_window_size");
-        graph.opset_imports.insert("com.microsoft".into(), 1);
+        graph.set_opset_import("com.microsoft", 1);
         graph.value_mut(lengths).set_shape(vec![Dim::Static(1)]);
         graph.value_mut(lengths).set_dtype(DataType::Int32);
         graph.value_mut(total).set_dtype(DataType::Int32);
@@ -1590,10 +1590,9 @@ mod tests {
         graph.add_input(total);
         let present = Dim::Symbolic(graph.create_symbol(None));
         for node in [local, global] {
-            graph.node_mut(node).inputs.extend([None, None]);
-            graph.replace_input(node, 5, Some(lengths));
-            graph.replace_input(node, 6, Some(total));
-            let &[Some(_), Some(key), Some(value)] = graph.node(node).outputs.as_slice() else {
+            graph.push_input(node, Some(lengths));
+            graph.push_input(node, Some(total));
+            let &[Some(_), Some(key), Some(value)] = graph.node(node).outputs() else {
                 anyhow::bail!("GQA fixture must produce logits and both present KV outputs");
             };
             for id in [key, value] {
@@ -1603,8 +1602,8 @@ mod tests {
         let hybrid = CompactGqaBinding::lower_admitted_compact_gqa(&graph, &abi)?
             .context("explicit local/global groups were not admitted")?;
         assert_ne!(hybrid.value(pk).shape()[2], hybrid.value(pk2).shape()[2]);
-        assert_eq!(hybrid.node(global).inputs, graph.node(global).inputs);
-        assert_eq!(hybrid.node(global).domain, "com.microsoft");
+        assert_eq!(hybrid.node(global).inputs(), graph.node(global).inputs());
+        assert_eq!(hybrid.node(global).domain(), "com.microsoft");
         let mut dense =
             NativeDecodeSession::from_session_with_io(InferenceSession::from_graph(graph)?, &abi)?;
         let mut hybrid =
@@ -1770,11 +1769,11 @@ mod tests {
         builder.output("next_history", &history)?;
         let mut graph = builder.finish()?;
         let attention = graph
-            .nodes
+            .nodes()
             .values()
             .find(|node| node.op_type == "Attention")
             .unwrap()
-            .id;
+            .id();
         let proof = super::super::prefix_window::prove(&graph, &abi, graph.node(attention))?;
         assert_eq!((proof.prefix, proof.window), (2, 3));
         use super::super::{
@@ -1857,11 +1856,11 @@ mod tests {
         );
         assert_eq!(step(&mut compact, 6, [6, 7])?.last(), expected.last());
         let causal = graph
-            .nodes
+            .nodes()
             .values()
             .find(|node| node.op_type == "LessOrEqual")
             .unwrap();
-        graph.add_output(causal.inputs[0].unwrap());
+        graph.add_output(causal.inputs()[0].unwrap());
         let error = super::super::prefix_window::prove(&graph, &abi, graph.node(attention))
             .err()
             .context("exposed history view was accepted")?;

@@ -246,7 +246,7 @@ mod tests {
         let cpu = crate::CpuExecutionProvider::new().unwrap();
         let mut node = Node::new(onnx_runtime_ir::NodeId(0), "BitShift", vec![], vec![]);
         for domain in ["", "ai.onnx"] {
-            node.domain = domain.into();
+            node.set_domain(domain);
             let claim =
                 |opset, dtypes: &[DataType]| cpu.supports_op(&node, opset, &[], dtypes, &[]);
             let signed = &[DataType::Int32; 2];

@@ -326,11 +326,11 @@ fn fixture(rows: usize) -> (Graph, Graph, NodeId, u64) {
         .run(&mut graph, &PassContext::new())
         .unwrap();
     let node = graph
-        .nodes
+        .nodes()
         .values()
         .find(|n| n.op_type == onnx_runtime_ir::routed_moe::OP)
         .unwrap();
-    let id = node.id;
+    let id = node.id();
     let bytes = SelectedExpertBody::from_source(&graph, node)
         .unwrap()
         .operands()
@@ -583,18 +583,18 @@ fn hybrid_cache_gpu_retains_nonzero_experts_and_splits_cpu_misses() {
 fn hybrid_cache_uses_current_mutable_operands_without_retaining_programs() {
     let (mut graph, mut original, _, bytes) = fixture(1);
     let scale = graph
-        .values
+        .values()
         .iter()
         .find(|(_, v)| v.name.as_deref() == Some("s1"))
         .map(|(id, _)| id)
         .unwrap();
-    let shape = onnx_runtime_ir::as_static_shape(&graph.value(scale).shape()).unwrap();
+    let shape = onnx_runtime_ir::as_static_shape(graph.value(scale).shape()).unwrap();
     let mut graph_inputs = graph.inputs().to_vec();
     graph_inputs.push(scale);
     graph.set_inputs(graph_inputs);
     graph.remove_initializer(scale);
     let reference_scale = original
-        .values
+        .values()
         .iter()
         .find(|(_, v)| v.name.as_deref() == Some("s1"))
         .map(|(id, _)| id)
@@ -781,7 +781,7 @@ fn selected_row_shape_rebinding(hardware: bool) {
     for graph in [&mut graph, &mut original] {
         let tokens = Dim::Symbolic(graph.intern_symbol("retained_selected_tokens"));
         let occurrences = Dim::Symbolic(graph.intern_symbol("retained_selected_occurrences"));
-        let values = graph.values.iter().map(|(id, _)| id).collect::<Vec<_>>();
+        let values = graph.values().iter().map(|(id, _)| id).collect::<Vec<_>>();
         for id in values {
             let new_shape = graph
                 .value(id)

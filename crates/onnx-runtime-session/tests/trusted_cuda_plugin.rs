@@ -21,7 +21,7 @@ fn cuda_plugin_path() -> Result<PathBuf, Box<dyn std::error::Error>> {
 
 fn relu_graph(extent: usize) -> Graph {
     let mut graph = Graph::new();
-    graph.opset_imports.insert(String::new(), 13);
+    graph.set_opset_import(String::new(), 13);
     let input = graph.create_named_value("x", DataType::Float32, static_shape([extent]));
     let output = graph.create_named_value("y", DataType::Float32, static_shape([extent]));
     graph.add_input(input);
@@ -70,7 +70,7 @@ fn trusted_cuda_plugin_executes_without_cpu_fallback() -> Result<(), Box<dyn std
     let mut session = build(library.clone(), 4)?;
     let nodes: Vec<_> = session
         .graph()
-        .nodes
+        .nodes()
         .values()
         .map(|n| n.op_type.as_str())
         .collect();
@@ -194,7 +194,7 @@ fn governed_cuda_plugin_denies_then_runs_with_host_funding()
     let mut funded = build(relu_graph(4))?;
     let nodes: Vec<_> = funded
         .graph()
-        .nodes
+        .nodes()
         .values()
         .map(|n| n.op_type.as_str())
         .collect();
@@ -208,7 +208,7 @@ fn governed_cuda_plugin_denies_then_runs_with_host_funding()
 
     let add_graph = || {
         let mut graph = Graph::new();
-        graph.opset_imports.insert(String::new(), 13);
+        graph.set_opset_import(String::new(), 13);
         let x = graph.create_named_value("x", DataType::Float32, static_shape([4]));
         let bias = graph.create_named_value("bias", DataType::Float32, static_shape([1]));
         let next_bias = graph.create_named_value("next_bias", DataType::Float32, static_shape([1]));
@@ -264,7 +264,7 @@ fn governed_cuda_plugin_denies_then_runs_with_host_funding()
     assert_eq!(
         funded
             .graph()
-            .nodes
+            .nodes()
             .values()
             .map(|n| n.op_type.as_str())
             .collect::<Vec<_>>(),

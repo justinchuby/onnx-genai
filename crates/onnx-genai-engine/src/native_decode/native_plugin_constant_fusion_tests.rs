@@ -58,7 +58,7 @@ fn op(
     shape: &[usize],
     attrs: &[(&str, Attribute)],
 ) -> ValueId {
-    let output_name = format!("v{}", graph.nodes.len());
+    let output_name = format!("v{}", graph.nodes().len());
     let output = value(graph, &output_name, dtype, shape);
     let mut node = Node::new(
         NodeId(0),
@@ -133,13 +133,13 @@ fn native_session(
         .execution_resources(Arc::new(resources))
         .build()?;
     anyhow::ensure!(
-        !session.graph().nodes.is_empty()
+        !session.graph().nodes().is_empty()
             && session
                 .graph()
-                .nodes
+                .nodes()
                 .iter()
                 .all(|(_, node)| node.op_type == "NativePluginFused"
-                    && node.domain == onnx_runtime_ir::RUNTIME_DOMAIN),
+                    && node.domain() == onnx_runtime_ir::RUNTIME_DOMAIN),
         "the complete standard ONNX graph must be compiled by the actual plugin, without CPU fallback"
     );
     Ok((session, governor))
@@ -164,7 +164,7 @@ fn assert_close(actual: &[f32], expected: &[f32], exact: bool) {
 fn native_constant_context_selects_binary_and_general_qdq_fusions() -> anyhow::Result<()> {
     for binary in [true, false] {
         let mut graph = Graph::new();
-        graph.opset_imports.insert(String::new(), 24);
+        graph.set_opset_import(String::new(), 24);
         let x = value(&mut graph, "x", DataType::Uint8, &[M, K]);
         graph.add_input(x);
         let weights: Vec<u8> = (0..K * N)
@@ -261,7 +261,7 @@ fn native_constant_context_executes_blocked_lookup4_fusion() -> anyhow::Result<(
         .collect();
     assert!(packed.len() > 16 && scales.len() > 16 && book.len() == 16);
     let mut graph = Graph::new();
-    graph.opset_imports.insert(String::new(), 18);
+    graph.set_opset_import(String::new(), 18);
     let x = value(&mut graph, "x", DataType::Float32, &[M, K]);
     graph.add_input(x);
     let p = constant(

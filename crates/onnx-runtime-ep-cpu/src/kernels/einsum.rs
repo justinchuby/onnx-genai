@@ -4537,7 +4537,7 @@ mod tests {
         output_shape: &[usize],
     ) -> FrozenGraph {
         let mut graph = Graph::new();
-        graph.opset_imports.insert(String::new(), 24);
+        graph.set_opset_import(String::new(), 24);
         let left = graph.create_named_value("A", dtype, static_shape([2, 3]));
         let right = graph.create_named_value("B", dtype, static_shape([3, 2]));
         let output =

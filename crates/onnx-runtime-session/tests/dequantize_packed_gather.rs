@@ -51,7 +51,7 @@ fn gather_graph(
         .find_map(|&(name, _, bytes)| (name == profile).then_some(bytes))
         .unwrap();
     let mut graph = Graph::new();
-    graph.opset_imports.insert(String::new(), 29);
+    graph.set_opset_import(String::new(), 29);
     let packed = graph.create_named_value(
         "packed",
         DataType::Uint8,
@@ -116,7 +116,7 @@ fn corpus(profile: &str, bytes: usize) -> Vec<u8> {
 fn ops(session: &InferenceSession, name: &str) -> usize {
     session
         .graph()
-        .nodes
+        .nodes()
         .values()
         .filter(|node| node.op_type == name)
         .count()
@@ -239,7 +239,7 @@ fn rank_one_graph(profile: &str, width: usize, expose_decoded: bool) -> Graph {
         .find_map(|&(name, _, bytes)| (name == profile).then_some(bytes))
         .unwrap();
     let mut graph = Graph::new();
-    graph.opset_imports.insert(String::new(), 29);
+    graph.set_opset_import(String::new(), 29);
     let packed = graph.create_named_value("packed", DataType::Uint8, static_shape([3 * bytes]));
     let indices = graph.create_named_value("indices", DataType::Int64, static_shape([4]));
     let decoded = graph.create_named_value("decoded", DataType::Float32, static_shape([elements]));

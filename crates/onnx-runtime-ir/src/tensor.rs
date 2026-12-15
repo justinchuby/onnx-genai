@@ -376,7 +376,7 @@ mod tests {
         };
         assert!(Arc::ptr_eq(&a.strings, &b.strings));
         assert_eq!(a.strings[0], b"a\0b");
-        cloned.node_mut(id).name = "independent clone metadata".into();
+        cloned.node_mut(id).set_name("independent clone metadata");
         assert_ne!(graph.node(id).name, cloned.node(id).name);
         drop(graph);
         assert!(numeric_lifetime.upgrade().is_some());

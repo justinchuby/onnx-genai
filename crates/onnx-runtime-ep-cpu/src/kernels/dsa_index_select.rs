@@ -353,23 +353,23 @@ fn validate_claim_metadata(
     dtypes: &[DataType],
     attrs: Attributes,
 ) -> std::result::Result<(), String> {
-    if node.inputs.len() != 4 {
+    if node.inputs().len() != 4 {
         return Err(format!(
             "expected 4 positional inputs, got {}",
-            node.inputs.len()
+            node.inputs().len()
         ));
     }
-    if node.outputs.len() != 1 {
-        return Err(format!("expected 1 output, got {}", node.outputs.len()));
+    if node.outputs().len() != 1 {
+        return Err(format!("expected 1 output, got {}", node.outputs().len()));
     }
-    if shapes.len() != node.inputs.len() || dtypes.len() != node.inputs.len() {
+    if shapes.len() != node.inputs().len() || dtypes.len() != node.inputs().len() {
         return Err(format!(
             "claim metadata must cover all {} positional inputs",
-            node.inputs.len()
+            node.inputs().len()
         ));
     }
     for (index, name) in INPUT_NAMES.iter().enumerate() {
-        if node.inputs[index].is_none() {
+        if node.inputs()[index].is_none() {
             return Err(format!("required input {index} ('{name}') is omitted"));
         }
         if !is_supported_float(dtypes[index]) {
@@ -515,7 +515,7 @@ mod tests {
 
     fn node(case: Case, dtype: DataType, out_dtype: DataType) -> (Graph, NodeId) {
         let mut graph = Graph::new();
-        graph.opset_imports.insert("pkg.nxrt._private".into(), 1);
+        graph.set_opset_import("pkg.nxrt._private", 1);
         let specs = [
             (
                 dtype,
@@ -547,7 +547,7 @@ mod tests {
             static_shape([case.batch, 1, case.q_seq, case.top_k]),
         );
         let mut n = Node::new(NodeId(0), OP, inputs, vec![output]);
-        n.domain = "pkg.nxrt._private".into();
+        n.set_domain("pkg.nxrt._private");
         n.attributes
             .insert("top_k".into(), Attribute::Int(case.top_k as i64));
         n.attributes
@@ -1014,7 +1014,7 @@ mod tests {
         let (mut graph, id) = node(case, DataType::Float32, DataType::Int64);
         graph
             .node_mut(id)
-            .attributes
+            .attributes_mut()
             .insert("mystery".into(), Attribute::Int(1));
         let err = create_err(&graph, id);
         assert!(err.contains("not part of the frozen v1 ABI"), "{err}");
@@ -1023,12 +1023,12 @@ mod tests {
     #[test]
     fn rejects_missing_top_k() {
         let mut graph = Graph::new();
-        graph.opset_imports.insert("pkg.nxrt._private".into(), 1);
+        graph.set_opset_import("pkg.nxrt._private", 1);
         let v = graph.create_named_value("q", DataType::Float32, static_shape([1, 1, 1, 2]));
         graph.add_input(v);
         let out = graph.create_named_value("o", DataType::Int64, static_shape([1, 1, 1, 2]));
         let mut n = Node::new(NodeId(0), OP, vec![Some(v)], vec![out]);
-        n.domain = "pkg.nxrt._private".into();
+        n.set_domain("pkg.nxrt._private");
         n.attributes.insert("scale".into(), Attribute::Float(1.0));
         let id = graph.insert_node(n);
         let err = create_err(&graph, id);

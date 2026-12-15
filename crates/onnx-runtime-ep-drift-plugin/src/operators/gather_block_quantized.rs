@@ -19,15 +19,15 @@ pub(super) struct Gather {
 
 impl Gather {
     pub(super) fn parse(node: &Node, opset: u64, shapes: &[Vec<usize>]) -> Option<Self> {
-        if node.domain != "com.microsoft"
+        if node.domain() != "com.microsoft"
             || node.op_type != OP
             || opset < 1
-            || !matches!(node.outputs.as_slice(), [Some(_)])
+            || !matches!(node.outputs(), [Some(_)])
             || !matches!(
-                node.inputs.as_slice(),
+                node.inputs(),
                 [Some(_), Some(_), Some(_)] | [Some(_), Some(_), Some(_), _]
             )
-            || node.inputs.len() != shapes.len()
+            || node.inputs().len() != shapes.len()
         {
             return None;
         }
@@ -69,7 +69,7 @@ impl Gather {
         if scales != &expected_scales {
             return None;
         }
-        let zeros = node.inputs.get(3).is_some_and(Option::is_some);
+        let zeros = node.inputs().get(3).is_some_and(Option::is_some);
         if zeros {
             *expected_scales.last_mut()? = zero_bytes;
             if shapes.get(3) != Some(&expected_scales) {

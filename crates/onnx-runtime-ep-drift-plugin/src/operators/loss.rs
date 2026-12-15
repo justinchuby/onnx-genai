@@ -20,9 +20,9 @@ use super::{
 pub(super) fn admit(node: &Node, opset: u64, shapes: &[Shape], dtypes: &[DataType]) -> Result<()> {
     let loss = Loss::from_node(node, opset)?;
     if opset < 12
-        || !matches!(node.inputs.as_slice(), [Some(_), Some(_), ..] if node.inputs.len() <= 3)
-        || !matches!(node.outputs.as_slice(), [Some(_), ..]
-            if node.outputs.len() <= 1 + usize::from(loss.is_softmax()))
+        || !matches!(node.inputs(), [Some(_), Some(_), ..] if node.inputs().len() <= 3)
+        || !matches!(node.outputs(), [Some(_), ..]
+            if node.outputs().len() <= 1 + usize::from(loss.is_softmax()))
         || !matches!(
             dtypes,
             [DataType::Float32, DataType::Int32 | DataType::Int64]

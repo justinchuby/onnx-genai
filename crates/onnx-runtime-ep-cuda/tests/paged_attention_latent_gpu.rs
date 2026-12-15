@@ -325,7 +325,7 @@ fn upload(ctx: &Ctx, bytes: &[u8]) -> onnx_runtime_ep_api::DeviceBuffer {
 fn build_node(b: &BuiltScenario) -> Node {
     let p = &b.params;
     let mut node = Node::new(NodeId(0), "PagedAttention", vec![None; 11], vec![]);
-    node.domain = "com.microsoft".to_string();
+    node.set_domain("com.microsoft");
     let mut set = |k: &str, v: Attribute| {
         node.attributes.insert(k.to_string(), v);
     };

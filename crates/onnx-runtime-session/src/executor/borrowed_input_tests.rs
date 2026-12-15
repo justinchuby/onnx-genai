@@ -63,7 +63,7 @@ fn fixture() -> Fixture {
     ];
     let mut graph = Graph::new();
     graph.ir_version = Some(11);
-    graph.opset_imports.insert(String::new(), 24);
+    graph.set_opset_import(String::new(), 24);
     let a = graph.create_named_value(
         "state",
         DataType::Uint8,

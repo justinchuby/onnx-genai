@@ -11,7 +11,7 @@ use super::{
 };
 
 pub(super) fn is_multimodal(node: &Node, opset: u64) -> bool {
-    node.op_type == "MRotaryEmbedding" && node.domain == "com.microsoft" && opset == 1
+    node.op_type == "MRotaryEmbedding" && node.domain() == "com.microsoft" && opset == 1
 }
 
 struct RotaryAttributes {
@@ -101,8 +101,8 @@ pub(super) fn admit_multimodal(node: &Node, shapes: &[Shape], dtypes: &[DataType
         return Err(failure());
     }
     let attrs = RotaryAttributes::parse(node, true).ok_or_else(failure)?;
-    if !matches!(node.inputs.as_slice(), [Some(_), Some(_), Some(_), Some(_)])
-        || !matches!(node.outputs.as_slice(), [Some(_)])
+    if !matches!(node.inputs(), [Some(_), Some(_), Some(_), Some(_)])
+        || !matches!(node.outputs(), [Some(_)])
         || positions.len() != 3
         || cos.len() != 2
         || sin.len() != 2
@@ -193,18 +193,18 @@ impl<'a> Rotary<'a> {
     pub(super) fn parse(node: &Node, opset: u64, shapes: &'a [Vec<usize>]) -> Option<Self> {
         let multimodal = is_multimodal(node, opset);
         if (node.op_type != "RotaryEmbedding" && !multimodal)
-            || !matches!(node.outputs.as_slice(), [Some(_)])
+            || !matches!(node.outputs(), [Some(_)])
         {
             return None;
         }
-        let contrib = node.domain == "com.microsoft" && opset == 1;
+        let contrib = node.domain() == "com.microsoft" && opset == 1;
         let (cos, sin, position) = if contrib || multimodal {
-            if !matches!(node.inputs.as_slice(), [Some(_), Some(_), Some(_), Some(_)]) {
+            if !matches!(node.inputs(), [Some(_), Some(_), Some(_), Some(_)]) {
                 return None;
             }
             (2, 3, Some(1))
         } else if node.is_default_domain() && opset >= 23 {
-            match node.inputs.as_slice() {
+            match node.inputs() {
                 [Some(_), Some(_), Some(_)] | [Some(_), Some(_), Some(_), None] => (1, 2, None),
                 [Some(_), Some(_), Some(_), Some(_)] => (1, 2, Some(3)),
                 _ => return None,

@@ -901,7 +901,7 @@ mod tests {
         ] {
             for (rows, width, depth) in [(1, 7, 35), (3, 19, 67)] {
                 let mut node = Node::new(NodeId(0), HALF_OP, vec![], vec![]);
-                node.domain = onnx_runtime_ir::RUNTIME_DOMAIN.into();
+                node.set_domain(onnx_runtime_ir::RUNTIME_DOMAIN);
                 node.version = Some(1);
                 node.attributes.insert(
                     "shape".into(),
@@ -956,7 +956,7 @@ mod tests {
     #[test]
     fn cpu_optimizer_fuses_bf16_cast_transpose_matmul_into_transposed_half_matmul() {
         let mut graph = Graph::new();
-        graph.opset_imports.insert(String::new(), 21);
+        graph.set_opset_import(String::new(), 21);
         let x = graph.create_value(DataType::Float32, static_shape([1, 16]));
         let w = graph.create_value(DataType::BFloat16, static_shape([8, 16]));
         let w_f32 = graph.create_value(DataType::Float32, static_shape([8, 16]));
@@ -988,14 +988,14 @@ mod tests {
         }
         assert!(
             graph
-                .nodes
+                .nodes()
                 .values()
-                .any(|n| n.domain == onnx_runtime_ir::RUNTIME_DOMAIN && n.op_type == HALF_OP),
+                .any(|n| n.domain() == onnx_runtime_ir::RUNTIME_DOMAIN && n.op_type == HALF_OP),
             "expected {HALF_OP} after cpu_compute_optimization_passes, got: {:?}",
             graph
-                .nodes
+                .nodes()
                 .values()
-                .map(|n| (&n.domain, &n.op_type))
+                .map(|n| (n.domain(), &n.op_type))
                 .collect::<Vec<_>>()
         );
     }

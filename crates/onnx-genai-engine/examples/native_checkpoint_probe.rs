@@ -460,9 +460,9 @@ fn main() -> anyhow::Result<()> {
     report_staged_kv_tail(graph);
     let mut operators = BTreeMap::<String, usize>::new();
     let mut packed = Vec::new();
-    for (_, node) in graph.nodes.iter() {
+    for (_, node) in graph.nodes().iter() {
         *operators
-            .entry(format!("{}::{}", node.domain, node.op_type))
+            .entry(format!("{}::{}", node.domain(), node.op_type))
             .or_default() += 1;
         if matches!(
             node.op_type.as_str(),
@@ -483,7 +483,7 @@ fn main() -> anyhow::Result<()> {
                         Attribute::Float(value) => serde_json::json!(value),
                         Attribute::Floats(value) => serde_json::json!(value),
                         Attribute::String(value) => {
-                            serde_json::json!(String::from_utf8_lossy(value))
+                            serde_json::json!(String::from_utf8_lossy(value.as_slice()))
                         }
 
                         _ => return None,
@@ -492,9 +492,9 @@ fn main() -> anyhow::Result<()> {
                 })
                 .collect::<BTreeMap<_, _>>();
             packed.push(serde_json::json!({
-                "domain": node.domain,
+                "domain": node.domain(),
                 "op": node.op_type,
-                "inputs": node.inputs.iter().map(|id| id.map(|id| serde_json::json!({"name":graph.value(id).name,"shape":format!("{:?}",graph.value(id).shape()),"dtype":format!("{:?}",graph.value(id).dtype())}))).collect::<Vec<_>>(),
+                "inputs": node.inputs().iter().map(|id| id.map(|id| serde_json::json!({"name":graph.value(id).name,"shape":format!("{:?}",graph.value(id).shape()),"dtype":format!("{:?}",graph.value(id).dtype())}))).collect::<Vec<_>>(),
                 "attributes": attributes,
                 "stream_decoded_rows": node.attr("_nxrt_stream_decoded_rows").and_then(onnx_runtime_ir::Attribute::as_int),
             }));
@@ -502,18 +502,18 @@ fn main() -> anyhow::Result<()> {
     }
     // Retain actual claim boundaries, not inferred device labels. A consumer
     // can audit packed source/consumer co-location before permitting forward.
-    let partitions: Vec<_> = graph.nodes.iter().filter_map(|(id, node)| {
+    let partitions: Vec<_> = graph.nodes().iter().filter_map(|(id, node)| {
         let source = onnx_runtime_session::plugin_interop::plugin_shape_graph(node)?;
-        let nodes: Vec<_> = source.nodes.iter().map(|(id, node)| {
+        let nodes: Vec<_> = source.nodes().iter().map(|(id, node)| {
             let packed = if node.is_default_domain() && node.op_type == "DequantizePacked" {
                 Some(onnx_runtime_ir::dequantize_packed::Metadata::from_node(node).map_or_else(
                     |error| serde_json::json!({"error":error}),
                     |m| serde_json::json!({"shape":m.shape(),"format":format!("{:?}",m.format()),"encoded_bytes":m.packed_bytes()}),
                 ))
             } else { None };
-            serde_json::json!({"id":id.0,"domain":node.domain,"op":node.op_type,
-                "inputs":node.inputs.iter().map(|v| v.map(|v| v.0)).collect::<Vec<_>>(),
-                "outputs":node.outputs.iter().map(|v| v.map(|v| v.0)).collect::<Vec<_>>(),"packed":packed})
+            serde_json::json!({"id":id.0,"domain":node.domain(),"op":node.op_type,
+                "inputs":node.inputs().iter().map(|v| v.map(|v| v.0)).collect::<Vec<_>>(),
+                "outputs":node.outputs().iter().map(|v| v.map(|v| v.0)).collect::<Vec<_>>(),"packed":packed})
         }).collect();
         Some(serde_json::json!({"node":id.0,"name":node.name,
             "inputs":source.inputs().iter().map(|v| v.0).collect::<Vec<_>>(),

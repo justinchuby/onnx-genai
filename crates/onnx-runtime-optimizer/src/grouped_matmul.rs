@@ -27,15 +27,15 @@ fn candidate(graph: &Graph, root: &Node) -> std::result::Result<Candidate, &'sta
     let onnx_runtime_ir::packed_routed::Op::GroupedMatMul { mut transposed } = op else {
         return Err("expected a grouped projection orientation");
     };
-    let (x, mut weight, routes, bias) = match root.inputs.as_slice() {
+    let (x, mut weight, routes, bias) = match root.inputs() {
         [Some(x), Some(w), Some(routes)] => (*x, *w, *routes, None),
         [Some(x), Some(w), Some(routes), bias] => (*x, *w, *routes, *bias),
         _ => return Err("expected activation, bank, routes and optional bias inputs"),
     };
-    let [Some(output)] = root.outputs.as_slice() else {
+    let [Some(output)] = root.outputs() else {
         return Err("expected one grouped output");
     };
-    for id in root.inputs.iter().flatten().chain(std::iter::once(output)) {
+    for id in root.inputs().iter().flatten().chain(std::iter::once(output)) {
         if graph.try_value(*id).is_none() {
             return Err("grouped input/output is not live; supply a complete graph");
         }
@@ -77,7 +77,7 @@ fn candidate(graph: &Graph, root: &Node) -> std::result::Result<Candidate, &'sta
                 "bank Transpose must have a known supported standard opset 1 through 29 and exactly perm [0,2,1]",
             );
         }
-        let ([Some(input)], [Some(out)]) = (node.inputs.as_slice(), node.outputs.as_slice()) else {
+        let ([Some(input)], [Some(out)]) = (node.inputs(), node.outputs()) else {
             return Err("bank Transpose must have exactly one input and output");
         };
         if *out != weight || graph.try_value(*input).is_none() {
@@ -108,7 +108,7 @@ fn candidate(graph: &Graph, root: &Node) -> std::result::Result<Candidate, &'sta
         return Err("weight input has no proved rank-three bank Transpose");
     }
     let mut replacement = root.clone();
-    replacement.inputs[1] = Some(weight);
+    replacement.set_input(1, Some(weight));
     replacement
         .attributes
         .insert("transB".into(), Attribute::Int(i64::from(transposed)));
@@ -168,7 +168,7 @@ impl OptimizationPass for GroupedMatMulTransposeFusion {
                 continue;
             }
             let node = graph.node(id);
-            if node.outputs.iter().flatten().all(|&value| {
+            if node.outputs().iter().flatten().all(|&value| {
                 graph.value(value).consumers().is_empty()
                     && !graph.outputs().contains(&value)
                     && !captured.contains(&value)
@@ -191,7 +191,7 @@ mod tests {
         chain: usize,
     ) -> (Graph, NodeId, ValueId, Vec<NodeId>) {
         let mut graph = Graph::new();
-        graph.opset_imports.insert(String::new(), 29);
+        graph.set_opset_import(String::new(), 29);
         let x = graph.create_value(DataType::Float32, static_shape([2, 5]));
         graph.add_input(x);
         let mut dims = if transposed {
@@ -244,7 +244,7 @@ mod tests {
     #[test]
     fn standalone_diagnostics_bound_cycles_and_report_missing_anchors() {
         let (mut graph, root, _, nodes) = fixture(false, false, 2);
-        let last = graph.node(nodes[1]).outputs[0].unwrap();
+        let last = graph.node(nodes[1]).outputs()[0].unwrap();
         graph.replace_input(nodes[0], 0, Some(last));
         let message = explain_at(&graph, &PassContext::default(), root).unwrap();
         assert!(
@@ -252,13 +252,13 @@ mod tests {
             "{message}"
         );
         assert!(explain_at(&graph, &PassContext::default(), NodeId(u32::MAX)).is_err());
-        let before = format!("{:?}", graph.nodes);
+        let before = format!("{:?}", graph.nodes());
         assert!(
             GroupedMatMulTransposeFusion
                 .run(&mut graph, &PassContext::default())
                 .is_err()
         );
-        assert_eq!(format!("{:?}", graph.nodes), before);
+        assert_eq!(format!("{:?}", graph.nodes()), before);
     }
 
     #[test]
@@ -269,9 +269,9 @@ mod tests {
                     let (mut graph, root, original, nodes) = fixture(transposed, bias, chain);
                     let before = graph.node(root).clone();
                     run(&mut graph);
-                    assert_eq!(graph.node(root).inputs[1], Some(original));
-                    assert_eq!(graph.node(root).inputs[3..], before.inputs[3..]);
-                    assert_eq!(graph.node(root).outputs, before.outputs);
+                    assert_eq!(graph.node(root).inputs()[1], Some(original));
+                    assert_eq!(graph.node(root).inputs()[3..], before.inputs()[3..]);
+                    assert_eq!(graph.node(root).outputs(), before.outputs());
                     assert_eq!(
                         graph.node(root).attr("transB").and_then(Attribute::as_int),
                         Some(i64::from(transposed ^ (chain % 2 == 1)))
@@ -296,16 +296,16 @@ mod tests {
                     Some(value) => {
                         graph
                             .node_mut(root)
-                            .attributes
+                            .attributes_mut()
                             .insert("transB".into(), Attribute::Int(value));
                     }
                     None => {
-                        graph.node_mut(root).attributes.remove("transB");
+                        graph.node_mut(root).attributes_mut().remove("transB");
                     }
                 }
-                graph.node_mut(nodes[0]).version = Some(version);
+                graph.node_mut(nodes[0]).set_version(Some(version));
                 run(&mut graph);
-                assert_eq!(graph.node(root).inputs[1], Some(original));
+                assert_eq!(graph.node(root).inputs()[1], Some(original));
                 assert_eq!(
                     graph.node(root).attr("transB").and_then(Attribute::as_int),
                     Some(i64::from(!transposed))
@@ -322,11 +322,11 @@ mod tests {
         let mut second = graph.node(root).clone();
         let y = graph.create_value(DataType::Float32, static_shape([2, 2, 4]));
         graph.add_output(y);
-        second.outputs = vec![Some(y)];
+        second.set_outputs(vec![Some(y)]);
         let second = graph.insert_node(second);
         run(&mut graph);
-        assert_eq!(graph.node(root).inputs[1], Some(original));
-        assert_eq!(graph.node(second).inputs[1], Some(original));
+        assert_eq!(graph.node(root).inputs()[1], Some(original));
+        assert_eq!(graph.node(second).inputs()[1], Some(original));
         assert!(graph.try_node(nodes[0]).is_none());
         graph.validate().unwrap();
     }
@@ -335,7 +335,7 @@ mod tests {
     fn remaining_positional_graph_output_and_lexical_uses_keep_transpose() {
         for protection in 0..3 {
             let (mut graph, root, original, nodes) = fixture(false, false, 1);
-            let weight = graph.node(root).inputs[1].unwrap();
+            let weight = graph.node(root).inputs()[1].unwrap();
             match protection {
                 0 => {
                     let y =
@@ -368,11 +368,11 @@ mod tests {
                         graph.value(weight).shape().to_vec(),
                     );
                     body.add_output(captured);
-                    graph.subgraphs.insert((owner, "then_branch".into()), body);
+                    graph.set_subgraph(owner, "then_branch", body);
                 }
             }
             run(&mut graph);
-            assert_eq!(graph.node(root).inputs[1], Some(original));
+            assert_eq!(graph.node(root).inputs()[1], Some(original));
             assert!(graph.try_node(nodes[0]).is_some());
         }
     }
@@ -383,46 +383,46 @@ mod tests {
             let (mut graph, root, _, nodes) = fixture(false, false, 1);
             let transpose = nodes[0];
             match change {
-                0 => graph.node_mut(transpose).domain = "custom".into(),
-                1 => graph.node_mut(transpose).version = Some(30),
+                0 => graph.node_mut(transpose).set_domain("custom"),
+                1 => graph.node_mut(transpose).set_version(Some(30)),
                 2 => {
                     graph
                         .node_mut(transpose)
-                        .attributes
+                        .attributes_mut()
                         .insert("perm".into(), Attribute::Ints(vec![2, 1, 0]));
                 }
-                3 => graph.node_mut(root).overload = "custom".into(),
+                3 => graph.node_mut(root).set_overload("custom"),
                 4 => {
                     graph
                         .node_mut(root)
-                        .attributes
+                        .attributes_mut()
                         .insert("transB".into(), Attribute::Float(2.0));
                 }
                 5 => {
-                    let w = graph.node(root).inputs[1].unwrap();
+                    let w = graph.node(root).inputs()[1].unwrap();
                     graph.value_mut(w).set_dtype(DataType::Float64);
                 }
                 6 => {
-                    let w = graph.node(root).inputs[1].unwrap();
+                    let w = graph.node(root).inputs()[1].unwrap();
                     graph.value_mut(w).set_shape(static_shape([3, 5]));
                 }
                 7 => {
-                    let w = graph.node(root).inputs[1].unwrap();
+                    let w = graph.node(root).inputs()[1].unwrap();
                     let s = graph.intern_symbol("unknown_width");
                     graph.value_mut(w).set_dim(1, Dim::Symbolic(s));
                 }
                 _ => {
-                    graph.node_mut(transpose).inputs.push(None);
+                    graph.push_input(transpose, None);
                 }
             }
-            let input = graph.node(root).inputs[1];
+            let input = graph.node(root).inputs()[1];
             assert!(
                 explain_at(&graph, &PassContext::default(), root)
                     .unwrap()
                     .contains("retain the original graph")
             );
             run(&mut graph);
-            assert_eq!(graph.node(root).inputs[1], input);
+            assert_eq!(graph.node(root).inputs()[1], input);
             assert!(graph.try_node(transpose).is_some());
         }
     }
@@ -431,11 +431,11 @@ mod tests {
     fn shared_symbolic_permutation_is_proved_but_distinct_symbols_are_not() {
         let (mut graph, root, original, nodes) = fixture(false, false, 1);
         let symbol = Dim::Symbolic(graph.intern_symbol("bank_axis"));
-        let out = graph.node(root).inputs[1].unwrap();
+        let out = graph.node(root).inputs()[1].unwrap();
         graph.value_mut(original).set_dim(2, symbol);
         graph.value_mut(out).set_dim(1, symbol);
         run(&mut graph);
-        assert_eq!(graph.node(root).inputs[1], Some(original));
+        assert_eq!(graph.node(root).inputs()[1], Some(original));
         assert!(graph.try_node(nodes[0]).is_none());
     }
 }

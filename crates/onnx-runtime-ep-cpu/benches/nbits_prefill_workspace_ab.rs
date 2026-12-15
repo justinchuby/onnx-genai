@@ -91,7 +91,7 @@ fn nbits(m: usize, k: usize, n: usize, strided: bool, retained: bool, samples: u
     )
     .unwrap();
     let mut node = Node::new(NodeId(0), "MatMulNBits", vec![], vec![]);
-    node.domain = "com.microsoft".into();
+    node.set_domain("com.microsoft");
     for (name, value) in [("K", k), ("N", n), ("block_size", block), ("bits", 4)] {
         node.attributes
             .insert(name.into(), Attribute::Int(value as i64));

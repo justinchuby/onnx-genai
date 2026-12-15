@@ -298,15 +298,15 @@ impl Kernel for PReluKernel {
 /// one output. Shape broadcastability is validated at execute (the claim path
 /// has no operand shapes), matching the other CUDA broadcasting ops.
 pub(crate) fn unsupported_reason(node: &Node, input_dtypes: &[DataType]) -> Option<String> {
-    if node.inputs.len() != 2
-        || node.outputs.len() != 1
-        || node.inputs.iter().any(Option::is_none)
+    if node.inputs().len() != 2
+        || node.outputs().len() != 1
+        || node.inputs().iter().any(Option::is_none)
         || input_dtypes.len() != 2
     {
         return Some(format!(
             "PRelu: requires 2 present inputs and 1 output, got {} inputs and {} outputs",
-            node.inputs.len(),
-            node.outputs.len()
+            node.inputs().len(),
+            node.outputs().len()
         ));
     }
     if !matches!(

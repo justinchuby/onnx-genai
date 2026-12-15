@@ -946,7 +946,7 @@ fn non_affine_layer_norm_and_original_head_scales_execute_with_one_shared_scalar
         vec![4],
         "shared scalar unit, not a counterfeit original norm parameter or feature-sized vector"
     );
-    assert!(graph.nodes.iter().all(|(_, node)| node.op_type != "Expand"));
+    assert!(graph.nodes().iter().all(|(_, node)| node.op_type != "Expand"));
     let directory = tempfile::tempdir().unwrap();
     let path = directory.path().join("norms.safetensors");
     fixture.write(&path);

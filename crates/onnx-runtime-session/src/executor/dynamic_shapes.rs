@@ -111,7 +111,7 @@ pub(super) fn dynamic_output_shapes(
     // rule can describe its outputs. It carries a subgraph the executor
     // replays instead, which is exact rather than reconstructed -- a wrong KV
     // shape here would corrupt the cache while still producing plausible text.
-    if node.domain == crate::plugin_provider::PLUGIN_FUSED_DOMAIN
+    if node.domain() == crate::plugin_provider::PLUGIN_FUSED_DOMAIN
         && node.op_type == crate::plugin_provider::PLUGIN_FUSED_OP
     {
         return plugin_fused_output_shapes(
@@ -323,7 +323,7 @@ pub(super) fn dynamic_output_shapes(
             .ok()?;
             Some(vec![vec![selected.len(), 3]])
         }
-        "GroupQueryAttention" if node.domain == "com.microsoft" => {
+        "GroupQueryAttention" if node.domain() == "com.microsoft" => {
             let query = input_shapes.first()?;
             let past_key = input_shapes.get(3)?;
             if query.len() != 3 || past_key.len() != 4 {
@@ -334,7 +334,7 @@ pub(super) fn dynamic_output_shapes(
             if num_heads == 0 || kv_heads == 0 {
                 return None;
             }
-            let (output, head_dim) = if node.inputs.get(1).and_then(|input| *input).is_some() {
+            let (output, head_dim) = if node.inputs().get(1).and_then(|input| *input).is_some() {
                 let key = input_shapes.get(1)?;
                 if key.len() != 3 || !key[2].is_multiple_of(kv_heads) {
                     return None;
@@ -367,10 +367,10 @@ pub(super) fn dynamic_output_shapes(
             };
             let present = vec![query[0], kv_heads, present_sequence, head_dim];
             let mut shapes = vec![output];
-            if node.outputs.len() >= 2 {
+            if node.outputs().len() >= 2 {
                 shapes.push(present.clone());
             }
-            if node.outputs.len() >= 3 {
+            if node.outputs().len() >= 3 {
                 shapes.push(present);
             }
             Some(shapes)
@@ -378,19 +378,19 @@ pub(super) fn dynamic_output_shapes(
         "Cast" | "Sigmoid" | "Relu" | "Neg" | "Abs" | "Sqrt" | "Exp" | "Log" | "Tanh"
         | "Softplus" | "Floor" | "Ceil" | "Not" | "Identity" | "Softmax" | "Reciprocal" | "Sin"
         | "Cos" | "Erf" | "Gelu" | "Silu"
-            if node.is_default_domain() && node.outputs.len() == 1 =>
+            if node.is_default_domain() && node.outputs().len() == 1 =>
         {
             Some(vec![input_shapes.first()?.clone()])
         }
         "Add" | "Sub" | "Mul" | "Div" | "Pow" | "Mod" | "Equal" | "Less" | "LessOrEqual"
         | "Greater" | "GreaterOrEqual" | "And" | "Or" | "Xor" | "BitwiseAnd" | "BitwiseOr"
         | "BitwiseXor"
-            if node.is_default_domain() && input_shapes.len() == 2 && node.outputs.len() == 1 =>
+            if node.is_default_domain() && input_shapes.len() == 2 && node.outputs().len() == 1 =>
         {
             Some(vec![broadcast_vec(&input_shapes[0], &input_shapes[1])?])
         }
         "Where"
-            if node.is_default_domain() && input_shapes.len() == 3 && node.outputs.len() == 1 =>
+            if node.is_default_domain() && input_shapes.len() == 3 && node.outputs().len() == 1 =>
         {
             let tmp = broadcast_vec(&input_shapes[0], &input_shapes[1])?;
             Some(vec![broadcast_vec(&tmp, &input_shapes[2])?])
@@ -565,7 +565,7 @@ pub(super) fn dynamic_output_shapes(
                     .filter_map(|(i, &d)| (!drop_mask[i]).then_some(d))
                     .collect();
                 Some(vec![out])
-            } else if node.inputs.len() == 1 || node.inputs.get(1).is_none_or(Option::is_none) {
+            } else if node.inputs().len() == 1 || node.inputs().get(1).is_none_or(Option::is_none) {
                 Some(vec![data.iter().copied().filter(|&d| d != 1).collect()])
             } else {
                 None
@@ -578,7 +578,7 @@ pub(super) fn dynamic_output_shapes(
             // ops after a data-dependent node without duplicating their ONNX
             // semantics here (notably Unsqueeze axis normalization).
             let inputs = node
-                .inputs
+                .inputs()
                 .iter()
                 .enumerate()
                 .map(|(i, input)| {
@@ -605,7 +605,7 @@ pub(super) fn dynamic_output_shapes(
                 })
                 .collect::<Option<Vec<_>>>()?;
             let mut imports = HashMap::new();
-            imports.insert(node.domain.clone(), opset);
+            imports.insert(node.domain().to_owned(), opset);
             let mut interner = SymbolInterner::new(0x8000_0000);
             static REGISTRY: std::sync::OnceLock<InferenceRegistry> = std::sync::OnceLock::new();
             REGISTRY
@@ -668,7 +668,7 @@ pub(super) fn plugin_fused_output_shapes(
             .collect();
         let inner_inputs = inner.map(|inner| {
             inner
-                .inputs
+                .inputs()
                 .iter()
                 .enumerate()
                 .map(|(slot, value)| {
@@ -701,14 +701,14 @@ pub(super) fn plugin_fused_output_shapes(
              boundary_missing_int_value_slots={missing_int_slots:?}; \
              boundary_missing_float_value_slots={missing_float_slots:?}; \
              inner_inputs(slot,value,name,dtype,declared,resolved,has_int_data,has_float_data)={inner_inputs:?}",
-            node.id.0,
+            node.id().0,
             node.name,
-            node.domain,
+            node.domain(),
             node.op_type,
             inner.map(|inner| (
-                inner.id,
+                inner.id(),
                 inner.name.as_str(),
-                inner.domain.as_str(),
+                inner.domain(),
                 inner.op_type.as_str()
             )),
         );
@@ -776,12 +776,12 @@ pub(super) fn plugin_fused_output_shapes(
     let order = shape_graph.topological_order().ok()?;
     for node_id in order {
         let inner = shape_graph.node(node_id);
-        let mut node_input_shapes = Vec::with_capacity(inner.inputs.len());
-        let mut node_input_dtypes = Vec::with_capacity(inner.inputs.len());
-        let mut node_input_values = Vec::with_capacity(inner.inputs.len());
-        let mut node_input_float_values = Vec::with_capacity(inner.inputs.len());
+        let mut node_input_shapes = Vec::with_capacity(inner.inputs().len());
+        let mut node_input_dtypes = Vec::with_capacity(inner.inputs().len());
+        let mut node_input_values = Vec::with_capacity(inner.inputs().len());
+        let mut node_input_float_values = Vec::with_capacity(inner.inputs().len());
         let inputs = inner
-            .inputs
+            .inputs()
             .iter()
             .map(|slot| {
                 let Some(value) = slot else {
@@ -830,12 +830,12 @@ pub(super) fn plugin_fused_output_shapes(
         let mut interner = SymbolInterner::new(0x8000_0000);
         if let Ok(outputs) = registry.infer_node(
             inner,
-            &shape_graph.opset_imports,
+            shape_graph.opset_imports(),
             inputs,
             MergePolicy::Strict,
             &mut interner,
         ) {
-            for (&output, io) in inner.outputs.iter().zip(outputs) {
+            for (&output, io) in inner.outputs().iter().zip(outputs) {
                 let Some(output) = output else { continue };
                 if let Some(type_info) = io.type_info {
                     let concrete = type_info
@@ -874,7 +874,7 @@ pub(super) fn plugin_fused_output_shapes(
         }
 
         if inner
-            .outputs
+            .outputs()
             .iter()
             .flatten()
             .any(|output| !resolved.contains_key(output))
@@ -899,10 +899,10 @@ pub(super) fn plugin_fused_output_shapes(
                 );
                 return None;
             };
-            if out_shapes.len() != inner.outputs.len() {
+            if out_shapes.len() != inner.outputs().len() {
                 return None;
             }
-            for (&output, shape) in inner.outputs.iter().zip(out_shapes) {
+            for (&output, shape) in inner.outputs().iter().zip(out_shapes) {
                 let Some(output) = output else { continue };
                 if bind_shape_symbols(
                     shape_graph.value(output).shape(),

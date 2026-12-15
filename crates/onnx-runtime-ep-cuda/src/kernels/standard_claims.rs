@@ -320,11 +320,11 @@ fn conv_transpose(
     input_dtypes: &[DataType],
     contract: super::conv_transpose::Contract,
 ) -> Result<(), String> {
-    if !(2..=3).contains(&node.inputs.len()) || node.outputs.len() != 1 {
+    if !(2..=3).contains(&node.inputs().len()) || node.outputs().len() != 1 {
         return Err("requires X, W, optional B, and one output".into());
     }
     metadata_arity(node, input_dtypes)?;
-    if node.inputs.iter().any(Option::is_none) {
+    if node.inputs().iter().any(Option::is_none) {
         return Err("all declared inputs must be present".into());
     }
     match contract {
@@ -407,11 +407,11 @@ fn require_input_rank(
 }
 
 fn resize(node: &Node, input_dtypes: &[DataType]) -> Result<(), String> {
-    if node.outputs.len() != 1 || node.inputs.is_empty() || node.inputs.len() > 4 {
+    if node.outputs().len() != 1 || node.inputs().is_empty() || node.inputs().len() > 4 {
         return Err("requires 1..=4 inputs and exactly 1 output".into());
     }
     metadata_arity(node, input_dtypes)?;
-    if node.inputs[0].is_none() {
+    if node.inputs()[0].is_none() {
         return Err("requires present data input".into());
     }
     require_one_of(input_dtypes, 0, CUDA_FLOAT_DTYPES, "X")?;
@@ -444,14 +444,14 @@ fn resize(node: &Node, input_dtypes: &[DataType]) -> Result<(), String> {
         None | Some("stretch") => {}
         Some(value) => return Err(format!("keep_aspect_ratio_policy {value:?} unsupported")),
     }
-    if node.inputs.len() == 2 {
-        if node.inputs[1].is_none() {
+    if node.inputs().len() == 2 {
+        if node.inputs()[1].is_none() {
             return Err("opset-10 form requires a present scales input".into());
         }
         return require_dtype(input_dtypes, 1, DataType::Float32, "scales");
     }
-    let scales_present = node.inputs.get(2).is_some_and(Option::is_some);
-    let sizes_present = node.inputs.get(3).is_some_and(Option::is_some);
+    let scales_present = node.inputs().get(2).is_some_and(Option::is_some);
+    let sizes_present = node.inputs().get(3).is_some_and(Option::is_some);
     if !scales_present && !sizes_present {
         return Err("requires a present scales or sizes input".into());
     }
@@ -465,8 +465,8 @@ fn resize(node: &Node, input_dtypes: &[DataType]) -> Result<(), String> {
 }
 
 fn quantize_linear(node: &Node, input_dtypes: &[DataType]) -> Result<(), String> {
-    required_arity(node, input_dtypes, node.inputs.len(), 1, 1)?;
-    if !(2..=3).contains(&node.inputs.len()) {
+    required_arity(node, input_dtypes, node.inputs().len(), 1, 1)?;
+    if !(2..=3).contains(&node.inputs().len()) {
         return Err("requires 2 or 3 inputs".into());
     }
     require_dtype(input_dtypes, 0, DataType::Float32, "x")?;
@@ -483,17 +483,17 @@ fn quantize_linear(node: &Node, input_dtypes: &[DataType]) -> Result<(), String>
 }
 
 fn dequantize_linear(node: &Node, input_dtypes: &[DataType]) -> Result<(), String> {
-    if !(2..=3).contains(&node.inputs.len())
-        || node.inputs[..2].iter().any(Option::is_none)
-        || !matches!(node.outputs.as_slice(), [Some(_)])
+    if !(2..=3).contains(&node.inputs().len())
+        || node.inputs()[..2].iter().any(Option::is_none)
+        || !matches!(node.outputs(), [Some(_)])
     {
         return Err(format!(
             "requires x, scale, optional zero_point, and one present output; got input slots {:?} and output slots {:?}",
-            node.inputs, node.outputs
+            node.inputs(), node.outputs()
         ));
     }
     // Some placement callers compact missing trailing inputs out of metadata.
-    if node.inputs.get(2) != Some(&None) || input_dtypes.len() != 2 {
+    if node.inputs().get(2) != Some(&None) || input_dtypes.len() != 2 {
         metadata_arity(node, input_dtypes)?;
     }
     require_one_of(
@@ -508,7 +508,7 @@ fn dequantize_linear(node: &Node, input_dtypes: &[DataType]) -> Result<(), Strin
         "x",
     )?;
     require_dtype(input_dtypes, 1, DataType::Float32, "scale")?;
-    if node.inputs.get(2).is_some_and(Option::is_some) && input_dtypes[2] != input_dtypes[0] {
+    if node.inputs().get(2).is_some_and(Option::is_some) && input_dtypes[2] != input_dtypes[0] {
         return Err("zero_point dtype must match x".into());
     }
     Ok(())
@@ -536,25 +536,25 @@ fn required_arity(
     min_outputs: usize,
     max_outputs: usize,
 ) -> Result<(), String> {
-    if node.inputs.len() != inputs
-        || !(min_outputs..=max_outputs).contains(&node.outputs.len())
-        || node.inputs.iter().any(Option::is_none)
+    if node.inputs().len() != inputs
+        || !(min_outputs..=max_outputs).contains(&node.outputs().len())
+        || node.inputs().iter().any(Option::is_none)
     {
         return Err(format!(
             "requires {inputs} present inputs and {min_outputs}..={max_outputs} outputs, got {} inputs and {} outputs",
-            node.inputs.len(),
-            node.outputs.len()
+            node.inputs().len(),
+            node.outputs().len()
         ));
     }
     metadata_arity(node, input_dtypes)
 }
 
 fn metadata_arity(node: &Node, input_dtypes: &[DataType]) -> Result<(), String> {
-    if input_dtypes.len() != node.inputs.len() {
+    if input_dtypes.len() != node.inputs().len() {
         return Err(format!(
             "claim dtype metadata covers {} inputs, expected {}",
             input_dtypes.len(),
-            node.inputs.len()
+            node.inputs().len()
         ));
     }
     Ok(())
@@ -646,14 +646,14 @@ fn rms_normalization(node: &Node, input_dtypes: &[DataType]) -> Result<(), Strin
 }
 
 fn rotary_embedding(node: &Node, input_dtypes: &[DataType]) -> Result<(), String> {
-    if !(3..=4).contains(&node.inputs.len())
-        || node.outputs.len() != 1
-        || node.inputs[..3].iter().any(Option::is_none)
+    if !(3..=4).contains(&node.inputs().len())
+        || node.outputs().len() != 1
+        || node.inputs()[..3].iter().any(Option::is_none)
     {
         return Err(format!(
             "requires 3-4 inputs with X/cos_cache/sin_cache present and 1 output, got {} inputs and {} outputs",
-            node.inputs.len(),
-            node.outputs.len()
+            node.inputs().len(),
+            node.outputs().len()
         ));
     }
     metadata_arity(node, input_dtypes)?;
@@ -671,7 +671,7 @@ fn rotary_embedding(node: &Node, input_dtypes: &[DataType]) -> Result<(), String
             ));
         }
     }
-    if node.inputs.get(3).is_some_and(Option::is_some) {
+    if node.inputs().get(3).is_some_and(Option::is_some) {
         require_dtype(input_dtypes, 3, DataType::Int64, "position_ids")?;
     }
     bool_attribute(node, "interleaved")?;
@@ -703,19 +703,19 @@ fn cumsum(node: &Node, input_dtypes: &[DataType]) -> Result<(), String> {
 }
 
 fn trilu(node: &Node, input_dtypes: &[DataType]) -> Result<(), String> {
-    if !(1..=2).contains(&node.inputs.len())
-        || node.outputs.len() != 1
-        || node.inputs.first().is_none_or(Option::is_none)
+    if !(1..=2).contains(&node.inputs().len())
+        || node.outputs().len() != 1
+        || node.inputs().first().is_none_or(Option::is_none)
     {
         return Err(format!(
             "requires 1-2 inputs with the matrix present and 1 output, got {} inputs and {} outputs",
-            node.inputs.len(),
-            node.outputs.len()
+            node.inputs().len(),
+            node.outputs().len()
         ));
     }
     metadata_arity(node, input_dtypes)?;
     require_fixed_width(input_dtypes, 0, "input")?;
-    if node.inputs.get(1).is_some_and(Option::is_some) {
+    if node.inputs().get(1).is_some_and(Option::is_some) {
         require_dtype(input_dtypes, 1, DataType::Int64, "k")?;
     }
     bool_attribute(node, "upper")
@@ -874,14 +874,14 @@ fn one_hot(node: &Node, opset: u64, input_dtypes: &[DataType]) -> Result<(), Str
 /// `ReduceLogSumExp`: floating-point block reductions with f32 accumulation and
 /// an optional opset-18 int32/int64 `axes` input.
 fn reduce_float(node: &Node, input_dtypes: &[DataType]) -> Result<(), String> {
-    if !(1..=2).contains(&node.inputs.len())
-        || node.outputs.len() != 1
-        || node.inputs.first().is_none_or(Option::is_none)
+    if !(1..=2).contains(&node.inputs().len())
+        || node.outputs().len() != 1
+        || node.inputs().first().is_none_or(Option::is_none)
     {
         return Err(format!(
             "requires 1-2 inputs with data present and 1 output, got {} inputs and {} outputs",
-            node.inputs.len(),
-            node.outputs.len()
+            node.inputs().len(),
+            node.outputs().len()
         ));
     }
     metadata_arity(node, input_dtypes)?;
@@ -891,7 +891,7 @@ fn reduce_float(node: &Node, input_dtypes: &[DataType]) -> Result<(), String> {
         &[DataType::Float16, DataType::Float32, DataType::BFloat16],
         "data",
     )?;
-    if node.inputs.get(1).is_some_and(Option::is_some) {
+    if node.inputs().get(1).is_some_and(Option::is_some) {
         require_one_of(input_dtypes, 1, &[DataType::Int32, DataType::Int64], "axes")?;
     }
     bool_attribute(node, "keepdims")?;
@@ -911,12 +911,12 @@ fn float_activation(node: &Node, input_dtypes: &[DataType]) -> Result<(), String
 
 /// `Sum`/`Mean`: variadic float inputs (f32/f16/bf16), all sharing one dtype.
 fn variadic_float(node: &Node, input_dtypes: &[DataType]) -> Result<(), String> {
-    if node.inputs.is_empty() || node.outputs.len() != 1 || node.inputs.iter().any(Option::is_none)
+    if node.inputs().is_empty() || node.outputs().len() != 1 || node.inputs().iter().any(Option::is_none)
     {
         return Err(format!(
             "requires 1+ present inputs and 1 output, got {} inputs and {} outputs",
-            node.inputs.len(),
-            node.outputs.len()
+            node.inputs().len(),
+            node.outputs().len()
         ));
     }
     metadata_arity(node, input_dtypes)?;

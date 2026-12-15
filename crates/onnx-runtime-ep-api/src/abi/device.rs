@@ -730,14 +730,14 @@ impl PartitionTemplate {
     pub(super) fn new(graph: &Graph) -> Result<Self> {
         let inputs: HashSet<_> = graph.inputs().iter().copied().collect();
         let outputs: HashSet<_> = graph.outputs().iter().copied().collect();
-        if graph.nodes.is_empty()
+        if graph.nodes().is_empty()
             || inputs.is_empty()
             || inputs.len() != graph.inputs().len()
             || outputs.is_empty()
             || outputs.len() != graph.outputs().len()
             || !inputs.is_disjoint(&outputs)
             || !graph.sparse_initializers().is_empty()
-            || !graph.subgraphs.is_empty()
+            || !graph.subgraphs().is_empty()
             || !graph.model_functions.is_empty()
         {
             return Err(kernel_error(
@@ -746,7 +746,7 @@ impl PartitionTemplate {
         }
         let constants: HashSet<_> = graph.initializers().keys().copied().collect();
         for (&id, weight) in graph.initializers() {
-            if !graph.values.contains(id)
+            if !graph.values().contains(id)
                 || inputs.contains(&id)
                 || outputs.contains(&id)
                 || matches!(weight, onnx_runtime_ir::WeightRef::Unresolved { .. })
@@ -771,7 +771,7 @@ impl PartitionTemplate {
         for id in order {
             let node = graph.node(id);
             if node.has_runtime_artifact()
-                || node.inputs.iter().any(|input| {
+                || node.inputs().iter().any(|input| {
                     input.is_none_or(|value| {
                         !inputs.contains(&value)
                             && !constants.contains(&value)
@@ -784,9 +784,9 @@ impl PartitionTemplate {
                     node.name
                 )));
             }
-            for value in &node.outputs {
+            for value in node.outputs() {
                 let Some(value) = value.filter(|value| {
-                    graph.values.contains(*value)
+                    graph.values().contains(*value)
                         && !inputs.contains(value)
                         && !constants.contains(value)
                 }) else {
@@ -809,15 +809,15 @@ impl PartitionTemplate {
         while let Some(value) = pending.pop() {
             if let Some(&id) = producers.get(&value) {
                 if reached.insert(id) {
-                    pending.extend(graph.node(id).inputs.iter().flatten().copied());
+                    pending.extend(graph.node(id).inputs().iter().flatten().copied());
                 }
             } else {
                 used_inputs.insert(value);
             }
         }
-        if reached.len() != graph.nodes.len()
+        if reached.len() != graph.nodes().len()
             || used_inputs != inputs.union(&constants).copied().collect()
-            || inputs.iter().any(|&id| !graph.values.contains(id))
+            || inputs.iter().any(|&id| !graph.values().contains(id))
         {
             return Err(kernel_error(
                 "the Device outputs must depend on every node, explicit input and initializer; use one closed region or the Host profile",

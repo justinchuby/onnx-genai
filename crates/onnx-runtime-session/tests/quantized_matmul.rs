@@ -42,7 +42,7 @@ fn graph(
     n: usize,
 ) -> Graph {
     let mut g = Graph::new();
-    g.opset_imports.insert(String::new(), 29);
+    g.set_opset_import(String::new(), 29);
     let block = 16;
     let blocks = k.div_ceil(block);
     let (shape, scales, axis) = if transposed {
@@ -160,7 +160,7 @@ fn assert_selection(session: &InferenceSession, fused: bool) {
     let graph = session.graph();
     assert_eq!(
         graph
-            .nodes
+            .nodes()
             .values()
             .filter(|n| n.op_type == "MatMulNBits")
             .count(),
@@ -168,7 +168,7 @@ fn assert_selection(session: &InferenceSession, fused: bool) {
     );
     assert_eq!(
         graph
-            .nodes
+            .nodes()
             .values()
             .filter(|n| n.op_type == "DequantizeLinear")
             .count(),
@@ -219,7 +219,7 @@ fn gguf_parity(build: impl Fn(Graph) -> InferenceSession, m: usize) {
         let (width, bytes) = format.block();
         let k = 2 * width;
         let mut g = Graph::new();
-        g.opset_imports.insert(String::new(), 29);
+        g.set_opset_import(String::new(), 29);
         let a = g.create_named_value("A", DataType::Float32, static_shape([m, k]));
         g.add_input(a);
         let mut encoded = Vec::new();
@@ -270,7 +270,7 @@ fn gguf_parity(build: impl Fn(Graph) -> InferenceSession, m: usize) {
         assert!(
             baseline
                 .graph()
-                .nodes
+                .nodes()
                 .values()
                 .any(|n| n.op_type == "DequantizePacked")
         );
@@ -278,7 +278,7 @@ fn gguf_parity(build: impl Fn(Graph) -> InferenceSession, m: usize) {
         assert!(
             fused
                 .graph()
-                .nodes
+                .nodes()
                 .values()
                 .any(|n| n.op_type == "BlockQuantizedMatMul")
         );
@@ -305,7 +305,7 @@ fn gguf_parity(build: impl Fn(Graph) -> InferenceSession, m: usize) {
             assert!(
                 unfused
                     .graph()
-                    .nodes
+                    .nodes()
                     .values()
                     .any(|n| n.op_type == "DequantizePacked")
             );

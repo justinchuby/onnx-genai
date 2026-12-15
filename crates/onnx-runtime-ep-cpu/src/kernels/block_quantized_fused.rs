@@ -3126,7 +3126,7 @@ mod tests {
     fn make_node(op_type: &str, attrs: BTreeMap<String, Attribute>) -> Node {
         let mut node = Node::new(onnx_runtime_ir::NodeId(0), op_type, Vec::new(), Vec::new());
         node.name = op_type.to_string();
-        node.domain = RUNTIME_DOMAIN.to_string();
+        node.set_domain(RUNTIME_DOMAIN);
         node.version = Some(1);
         node.attributes.extend(attrs);
         node
@@ -4073,7 +4073,7 @@ mod tests {
         );
 
         let mut graph = Graph::new();
-        graph.opset_imports.insert(String::new(), 29);
+        graph.set_opset_import(String::new(), 29);
         let x = graph.create_named_value("x", DataType::Float32, static_shape([rows, k]));
         graph.add_input(x);
         let mut projections = Vec::new();
@@ -4143,26 +4143,26 @@ mod tests {
         }
 
         let multi: Vec<&Node> = graph
-            .nodes
+            .nodes()
             .values()
             .filter(|n| n.op_type == OP_MULTI)
             .collect();
         assert_eq!(multi.len(), 1, "expected one fused MultiMatMul");
         let multi = multi[0];
         let standalone: Vec<&Node> = graph
-            .nodes
+            .nodes()
             .values()
             .filter(|n| n.op_type == "BlockQuantizedMatMul")
             .collect();
         assert_eq!(standalone.len(), 1);
-        assert_eq!(standalone[0].outputs, vec![Some(projections[4].0)]);
+        assert_eq!(standalone[0].outputs(), vec![Some(projections[4].0)]);
         assert_eq!(
             ActivationArithmetic::from_node(standalone[0]).unwrap(),
             ActivationArithmetic::Q8_0
         );
 
         let bank_of: Vec<usize> = multi
-            .outputs
+            .outputs()
             .iter()
             .map(|y| projections.iter().position(|p| Some(p.0) == *y).unwrap())
             .collect();

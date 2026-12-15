@@ -3,7 +3,7 @@ use onnx_runtime_session::{InferenceSession, Tensor};
 
 fn graph(opset: u64, dtype: DataType, explicit: bool) -> Graph {
     let mut g = Graph::new();
-    g.opset_imports.insert(String::new(), opset);
+    g.set_opset_import(String::new(), opset);
     let x = g.create_named_value("X", dtype, static_shape([1, 1, 2, 2]));
     let i = g.create_named_value("I", DataType::Int64, static_shape([1, 1, 2, 2]));
     let mut inputs = vec![Some(x), Some(i)];
@@ -168,7 +168,7 @@ fn max_unpool_cpu_preserves_f64_bits_and_bfloat16_schema_gate() {
 #[test]
 fn max_unpool_cpu_max_pool_indices_are_global_row_major() {
     let mut g = Graph::new();
-    g.opset_imports.insert(String::new(), 22);
+    g.set_opset_import(String::new(), 22);
     let x = g.create_named_value("X", DataType::Float32, static_shape([2, 2, 4]));
     let pooled = g.create_named_value("pooled", DataType::Float32, static_shape([2, 2, 2]));
     let indices = g.create_named_value("I", DataType::Int64, static_shape([2, 2, 2]));

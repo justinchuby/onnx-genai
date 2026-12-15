@@ -72,7 +72,7 @@ impl KernelFactory for GatherFactory {
             runtime: self.runtime.clone(),
             axis: node.attr("axis").and_then(|a| a.as_int()).unwrap_or(0),
             last_call_capture_safe: AtomicBool::new(false),
-            affine: node.domain == onnx_runtime_ir::RUNTIME_DOMAIN
+            affine: node.domain() == onnx_runtime_ir::RUNTIME_DOMAIN
                 && node.op_type == onnx_runtime_ir::affine_gather::OP,
         }))
     }

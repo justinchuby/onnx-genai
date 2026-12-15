@@ -8,7 +8,7 @@ use std::sync::Arc;
 
 fn model(opset: u64, dtype: DataType) -> Vec<u8> {
     let mut graph = Graph::new();
-    graph.opset_imports.insert(String::new(), opset);
+    graph.set_opset_import(String::new(), opset);
     let shape = (0..3)
         .map(|i| Dim::Symbolic(graph.create_symbol(Some(format!("d{i}")))))
         .collect::<Vec<_>>();

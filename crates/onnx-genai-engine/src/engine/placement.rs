@@ -62,7 +62,7 @@ struct OwnedLayerWeightRegions {
 
 fn qmoe_layers(graph: &Graph) -> anyhow::Result<Vec<OwnedLayerWeightRegions>> {
     let mut layers = Vec::new();
-    for (_, node) in graph.nodes.iter() {
+    for (_, node) in graph.nodes().iter() {
         if !is_qmoe(node) {
             continue;
         }
@@ -74,7 +74,7 @@ fn qmoe_layers(graph: &Graph) -> anyhow::Result<Vec<OwnedLayerWeightRegions>> {
 }
 
 fn is_qmoe(node: &Node) -> bool {
-    node.op_type == "QMoE" && (node.domain.is_empty() || node.domain == "com.microsoft")
+    node.op_type == "QMoE" && (node.domain().is_empty() || node.domain() == "com.microsoft")
 }
 
 fn qmoe_layer(
@@ -96,7 +96,7 @@ fn qmoe_layer(
     let quant = QmoeQuant { bits, block_size };
     push_qmoe_pair(graph, node, QmoeExpertSlots::FC1, quant, &mut regions)?;
     push_qmoe_pair(graph, node, QmoeExpertSlots::FC2, quant, &mut regions)?;
-    if node.inputs.get(8).and_then(|slot| *slot).is_some() {
+    if node.inputs().get(8).and_then(|slot| *slot).is_some() {
         push_qmoe_pair(graph, node, QmoeExpertSlots::FC3, quant, &mut regions)?;
     }
     if regions.is_empty() {
@@ -106,7 +106,7 @@ fn qmoe_layer(
     Ok(Some(OwnedLayerWeightRegions {
         layer_index,
         name: if node.name.is_empty() {
-            format!("node#{}", node.id.0)
+            format!("node#{}", node.id().0)
         } else {
             node.name.clone()
         },
@@ -195,7 +195,7 @@ fn required_initializer<'a>(
     input_index: usize,
 ) -> anyhow::Result<&'a WeightRef> {
     let value = node
-        .inputs
+        .inputs()
         .get(input_index)
         .and_then(|slot| *slot)
         .with_context(|| format!("QMoE input {input_index} is absent"))?;
@@ -208,7 +208,7 @@ fn optional_initializer<'a>(
     node: &Node,
     input_index: usize,
 ) -> anyhow::Result<Option<&'a WeightRef>> {
-    let Some(value) = node.inputs.get(input_index).and_then(|slot| *slot) else {
+    let Some(value) = node.inputs().get(input_index).and_then(|slot| *slot) else {
         return Ok(None);
     };
     Ok(Some(
@@ -225,10 +225,10 @@ fn initializer_or_initializer_cast(
     if let Some(weight) = graph.initializers().get(&value) {
         return Some(weight);
     }
-    let producer = graph.values.get(value)?.producer()?;
-    let node = graph.nodes.get(producer)?;
-    if node.domain.is_empty() && node.op_type == "Cast" {
-        let source = node.inputs.first().and_then(|slot| *slot)?;
+    let producer = graph.values().get(value)?.producer()?;
+    let node = graph.nodes().get(producer)?;
+    if node.domain().is_empty() && node.op_type == "Cast" {
+        let source = node.inputs().first().and_then(|slot| *slot)?;
         return graph.initializers().get(&source);
     }
     None
@@ -293,7 +293,7 @@ mod tests {
             ],
             vec![output],
         );
-        node.domain = "com.microsoft".to_owned();
+        node.set_domain("com.microsoft");
         node.attributes
             .insert("block_size".to_owned(), Attribute::Int(32));
         graph.insert_node(node);

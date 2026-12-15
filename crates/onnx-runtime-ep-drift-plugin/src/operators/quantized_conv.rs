@@ -162,12 +162,12 @@ impl QuantizedConv {
     pub(super) fn parse(node: &Node, opset: u64, shapes: &[Vec<usize>]) -> Option<Self> {
         if !node.is_default_domain()
             || opset < 10
-            || !matches!(node.outputs.as_slice(), [Some(_)])
-            || node.inputs.len() != shapes.len()
+            || !matches!(node.outputs(), [Some(_)])
+            || node.inputs().len() != shapes.len()
         {
             return None;
         }
-        let inputs = &node.inputs;
+        let inputs = &node.inputs();
         let present = |index| inputs.get(index).is_some_and(Option::is_some);
         let mode = match node.op_type.as_str() {
             "ConvInteger" if (2..=4).contains(&inputs.len()) && present(0) && present(1) => {

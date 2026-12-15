@@ -101,8 +101,8 @@ fn download(ep: &CudaExecutionProvider, buffer: &DeviceBuffer, len: usize) -> Ve
 /// `kv_capacity_write_eligible_concats`).
 fn kv_capacity_append_kernel(ep: &CudaExecutionProvider) -> Box<dyn Kernel> {
     let mut graph = Graph::new();
-    graph.opset_imports.insert(String::new(), 23);
-    graph.opset_imports.insert(DOMAIN.into(), 1);
+    graph.set_opset_import(String::new(), 23);
+    graph.set_opset_import(DOMAIN, 1);
     let past = graph.create_named_value(
         "past_key",
         onnx_runtime_ir::DataType::Float32,
@@ -133,7 +133,7 @@ fn kv_capacity_append_kernel(ep: &CudaExecutionProvider) -> Box<dyn Kernel> {
         vec![Some(past), Some(current), Some(position_ids)],
         vec![present],
     );
-    node.domain = DOMAIN.into();
+    node.set_domain(DOMAIN);
     let node_id = graph.insert_node(node);
     let model = Model::new(&graph);
     let shapes = vec![
@@ -568,8 +568,8 @@ fn kv_capacity_append_handles_multi_batch_multi_token_current_without_cross_talk
     let ep = require_cuda();
 
     let mut graph = Graph::new();
-    graph.opset_imports.insert(String::new(), 23);
-    graph.opset_imports.insert(DOMAIN.into(), 1);
+    graph.set_opset_import(String::new(), 23);
+    graph.set_opset_import(DOMAIN, 1);
     let past = graph.create_named_value(
         "past_key",
         onnx_runtime_ir::DataType::Float32,
@@ -600,7 +600,7 @@ fn kv_capacity_append_handles_multi_batch_multi_token_current_without_cross_talk
         vec![Some(past), Some(current), Some(position_ids)],
         vec![present],
     );
-    node.domain = DOMAIN.into();
+    node.set_domain(DOMAIN);
     let node_id = graph.insert_node(node);
     let model = Model::new(&graph);
     let shapes = vec![

@@ -64,7 +64,7 @@ fn fixture(
         ),
     };
     let mut g = Graph::new();
-    g.opset_imports.insert(String::new(), 29);
+    g.set_opset_import(String::new(), 29);
     let ids: Vec<_> = inputs
         .iter()
         .map(|(name, tensor)| {
@@ -171,14 +171,14 @@ fn measure(device: &str, build: impl Fn(Graph) -> InferenceSession) {
             let mut baseline = build(baseline);
             let selected = candidate
                 .graph()
-                .nodes
+                .nodes()
                 .values()
                 .any(|node| node.op_type == fused_op);
             assert_eq!(selected, !control);
             assert!(
                 baseline
                     .graph()
-                    .nodes
+                    .nodes()
                     .values()
                     .any(|node| node.op_type == "DequantizePacked")
             );
@@ -199,14 +199,14 @@ fn measure(device: &str, build: impl Fn(Graph) -> InferenceSession) {
                 if selected && format == Format::Q8_0 && matches!(workload, Workload::MatMul(_)) {
                     let mut graph = candidate.graph().clone();
                     let id = graph
-                        .nodes
+                        .nodes()
                         .values()
                         .find(|node| node.op_type == fused_op)
                         .unwrap()
-                        .id;
+                        .id();
                     graph
                         .node_mut(id)
-                        .attributes
+                        .attributes_mut()
                         .insert("format".into(), Attribute::String(b"q8_0".to_vec()));
                     let mut session = build(graph);
                     assert_eq!(a, session.run(&inputs).unwrap()[0].to_vec_f32());

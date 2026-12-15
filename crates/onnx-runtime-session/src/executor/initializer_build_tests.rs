@@ -191,7 +191,7 @@ impl ExecutionProvider for FaultCpu {
 }
 fn graph() -> Graph {
     let mut graph = Graph::new();
-    graph.opset_imports.insert(String::new(), 17);
+    graph.set_opset_import(String::new(), 17);
     let mut inputs = Vec::new();
     for (name, value) in [("a", 1_f32), ("b", 2_f32), ("c", 3_f32)] {
         let id = graph.create_named_value(name, DataType::Float32, vec![Dim::Static(2)]);
@@ -291,7 +291,7 @@ fn build(ep: Arc<FaultCpu>) -> Result<crate::InferenceSession> {
         graph.add_output(branch_output);
         for attribute in ["then_branch", "else_branch"] {
             let mut body = Graph::new();
-            body.opset_imports.insert(String::new(), 17);
+            body.set_opset_import(String::new(), 17);
             let captured =
                 body.create_named_value("result", DataType::Float32, vec![Dim::Static(2)]);
             let output =
@@ -303,7 +303,7 @@ fn build(ep: Arc<FaultCpu>) -> Result<crate::InferenceSession> {
                 vec![output],
             ));
             body.add_output(output);
-            graph.subgraphs.insert((NodeId(2), attribute.into()), body);
+            graph.set_subgraph(NodeId(2), attribute, body);
         }
     }
     crate::InferenceSession::from_graph_with_provider(

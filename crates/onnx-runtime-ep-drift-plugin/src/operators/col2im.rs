@@ -20,8 +20,8 @@ impl Col2Im {
         if !node.is_default_domain()
             || node.op_type != "Col2Im"
             || opset < 18
-            || !matches!(node.inputs.as_slice(), [Some(_), Some(_), Some(_)])
-            || !matches!(node.outputs.as_slice(), [Some(_)])
+            || !matches!(node.inputs(), [Some(_), Some(_), Some(_)])
+            || !matches!(node.outputs(), [Some(_)])
             || node
                 .attributes
                 .keys()

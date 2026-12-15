@@ -17,19 +17,19 @@ pub(super) struct MatMulNBits<'a> {
 impl<'a> MatMulNBits<'a> {
     pub(super) fn parse(node: &Node, opset: u64, shapes: &'a [Vec<usize>]) -> Option<Self> {
         if node.op_type != "MatMulNBits"
-            || node.domain != "com.microsoft"
+            || node.domain() != "com.microsoft"
             || opset != 1
-            || !matches!(node.outputs.as_slice(), [Some(_)])
+            || !matches!(node.outputs(), [Some(_)])
         {
             return None;
         }
-        let [Some(_), Some(_), Some(_), ..] = node.inputs.as_slice() else {
+        let [Some(_), Some(_), Some(_), ..] = node.inputs() else {
             return None;
         };
-        if node.inputs.len() > 6 {
+        if node.inputs().len() > 6 {
             return None;
         }
-        let optional = [3, 4, 5].map(|slot| node.inputs.get(slot).is_some_and(Option::is_some));
+        let optional = [3, 4, 5].map(|slot| node.inputs().get(slot).is_some_and(Option::is_some));
         let mut k = None;
         let mut n = None;
         let mut block = None;

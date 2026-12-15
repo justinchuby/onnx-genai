@@ -8,7 +8,7 @@ use onnx_runtime_ir::{
 };
 
 pub fn unsupported_reason(node: &Node, _: &[Shape], dtypes: &[DataType]) -> Option<String> {
-    if matches!(node.domain.as_str(), "" | "ai.onnx") && OPS.contains(&node.op_type.as_str()) {
+    if matches!(node.domain(), "" | "ai.onnx") && OPS.contains(&node.op_type.as_str()) {
         Op::from_node(node)
             .and_then(|op| op.validate_dtypes(dtypes))
             .err()

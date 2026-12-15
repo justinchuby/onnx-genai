@@ -302,7 +302,7 @@ mod tests {
 
     fn graph() -> (Graph, NodeId, ValueId) {
         let mut graph = Graph::new();
-        graph.opset_imports.insert(String::new(), 29);
+        graph.set_opset_import(String::new(), 29);
         let packed = graph.create_named_value("packed", DataType::Uint8, static_shape([72]));
         let indices = graph.create_named_value("indices", DataType::Int64, static_shape([2]));
         let decoded = graph.create_named_value("decoded", DataType::Float32, static_shape([2, 64]));
@@ -351,7 +351,7 @@ mod tests {
             .set_tensor_facts(DataType::Float32, static_shape([2, 3, 64]));
         graph
             .node_mut(dq_id)
-            .attributes
+            .attributes_mut()
             .insert("shape".into(), Attribute::Ints(vec![2, 3, 64]));
         let table = graph.create_named_value("table", DataType::Float32, static_shape([6, 64]));
         let mut flatten = Node::new(NodeId(0), "Flatten", vec![Some(decoded)], vec![table]);
@@ -372,7 +372,7 @@ mod tests {
         }
         graph
             .node_mut(flatten)
-            .attributes
+            .attributes_mut()
             .insert("axis".into(), Attribute::Int(1));
         assert!(recognize(&graph, graph.node(gather), &|_| false).is_err());
     }
@@ -382,12 +382,12 @@ mod tests {
         let (mut graph, gather, decoded) = graph();
         graph
             .node_mut(gather)
-            .attributes
+            .attributes_mut()
             .insert("axis".into(), Attribute::Int(1));
         assert!(recognize(&graph, graph.node(gather), &|_| false).is_err());
         graph
             .node_mut(gather)
-            .attributes
+            .attributes_mut()
             .insert("axis".into(), Attribute::Int(0));
         graph.add_output(decoded);
         assert!(recognize(&graph, graph.node(gather), &|_| false).is_err());
@@ -406,7 +406,7 @@ mod tests {
     #[test]
     fn declines_rank_one_and_overflowing_zero_row_decode() {
         let mut graph = Graph::new();
-        graph.opset_imports.insert(String::new(), 29);
+        graph.set_opset_import(String::new(), 29);
         let packed = graph.create_named_value("packed", DataType::Uint8, static_shape([36]));
         let indices = graph.create_named_value("indices", DataType::Int64, static_shape([2]));
         let decoded = graph.create_named_value("decoded", DataType::Float32, static_shape([64]));
@@ -446,7 +446,7 @@ mod tests {
         graph
             .value_mut(output)
             .set_tensor_facts(DataType::Float32, static_shape([2, big, big, 64]));
-        graph.node_mut(dq_id).attributes.insert(
+        graph.node_mut(dq_id).attributes_mut().insert(
             "shape".into(),
             Attribute::Ints(vec![0, big_attr, big_attr, 64]),
         );
@@ -466,7 +466,7 @@ mod tests {
         graph
             .value_mut(output)
             .set_tensor_facts(DataType::Float32, static_shape([2, 64]));
-        graph.node_mut(gather).outputs = vec![None];
+        graph.set_node_outputs(gather, vec![None]);
         assert!(recognize(&graph, graph.node(gather), &|_| false).is_err());
     }
 }

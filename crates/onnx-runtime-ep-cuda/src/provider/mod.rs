@@ -1440,7 +1440,7 @@ impl CudaExecutionProvider {
             self.conv_transpose_contract,
             ConvTransposeContract::OrtPlugin
         ) && node.op_type == "DFT"
-            && onnx_runtime_ir::is_default_domain(&node.domain)
+            && onnx_runtime_ir::is_default_domain(node.domain())
             && onnx_runtime_ir::dft::DftMode::parse(node).map_err(EpError::KernelFailed)?
                 == onnx_runtime_ir::dft::DftMode::RealInverse
         {
@@ -1477,12 +1477,12 @@ impl CudaExecutionProvider {
         self.validate_execution_surface(op)?;
         let factory = self
             .registry
-            .lookup(&op.op_type, &op.domain, opset)
+            .lookup(&op.op_type, op.domain(), opset)
             .ok_or_else(|| EpError::NoEpForOp {
-                domain: if op.domain.is_empty() {
+                domain: if op.domain().is_empty() {
                     "ai.onnx".to_string()
                 } else {
-                    op.domain.clone()
+                    op.domain().to_owned()
                 },
                 op_type: op.op_type.clone(),
                 opset,

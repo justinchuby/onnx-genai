@@ -193,12 +193,12 @@ impl VersionConverter {
         target_opset: u32,
         report: &mut ConvertReport,
     ) -> Result<(), ConvertError> {
-        let node_ids = graph.nodes.keys().collect::<Vec<_>>();
+        let node_ids = graph.nodes().keys().collect::<Vec<_>>();
         for node_id in node_ids {
             self.convert_subgraphs(graph, node_id, source_opset, target_opset, report)?;
 
             let node = graph.node(node_id).clone();
-            if is_default_domain(&node.domain) {
+            if is_default_domain(node.domain()) {
                 self.convert_node(graph, node_id, source_opset, target_opset, report)?;
             }
         }
@@ -222,7 +222,8 @@ impl VersionConverter {
 
         for attribute_name in attribute_names {
             let converted = {
-                let Some(attribute) = graph.node_mut(node_id).attributes.get_mut(&attribute_name)
+                let mut node = graph.node_mut(node_id);
+                let Some(attribute) = node.attributes_mut().get_mut(&attribute_name)
                 else {
                     continue;
                 };
@@ -253,7 +254,7 @@ impl VersionConverter {
             };
 
             for (key, subgraph) in converted {
-                graph.subgraphs.insert((node_id, key), subgraph);
+                graph.set_subgraph(node_id, key, subgraph);
             }
         }
         Ok(())
@@ -268,7 +269,7 @@ impl VersionConverter {
         report: &mut ConvertReport,
     ) -> Result<(), ConvertError> {
         let original = graph.node(node_id).clone();
-        let domain = normalize_domain(&original.domain);
+        let domain = normalize_domain(original.domain());
         let mut current = source_opset;
         let mut rewritten = false;
         let mut decomposed = false;
@@ -413,8 +414,8 @@ impl OpAdapter for ReshapeAllowZeroAdapter {
             return Ok(AdaptResult::Compatible);
         }
         graph
-            .node_mut(node.id)
-            .attributes
+            .node_mut(node.id())
+            .attributes_mut()
             .insert("allowzero".to_string(), Attribute::Int(0));
         Ok(AdaptResult::Rewritten)
     }
@@ -443,17 +444,17 @@ impl OpAdapter for Softmax12To13Adapter {
     }
 
     fn adapt(&self, node: &Node, graph: &mut Graph) -> Result<AdaptResult, ConvertError> {
-        if node.inputs.len() != 1 || node.outputs.len() != 1 {
+        if node.inputs().len() != 1 || node.outputs().len() != 1 {
             return Ok(AdaptResult::Incompatible {
                 reason: format!("{} requires exactly one input and one output", self.op_type),
             });
         }
-        let Some(input) = node.inputs.first().copied().flatten() else {
+        let Some(input) = node.inputs().first().copied().flatten() else {
             return Ok(AdaptResult::Incompatible {
                 reason: format!("{} requires one present input", self.op_type),
             });
         };
-        let Some(output) = node.outputs.first().copied().flatten() else {
+        let Some(output) = node.outputs().first().copied().flatten() else {
             return Ok(AdaptResult::Incompatible {
                 reason: format!("{} requires one output", self.op_type),
             });
@@ -506,8 +507,8 @@ impl OpAdapter for Softmax12To13Adapter {
 
         if normalized_axis == rank_i64 - 1 {
             graph
-                .node_mut(node.id)
-                .attributes
+                .node_mut(node.id())
+                .attributes_mut()
                 .insert("axis".into(), Attribute::Int(-1));
             return Ok(AdaptResult::Rewritten);
         }
@@ -535,9 +536,9 @@ impl OpAdapter for Softmax12To13Adapter {
         flatten.device = node.device;
 
         let mut softmax = node.clone();
-        softmax.id = NodeId(0);
-        softmax.inputs = vec![Some(flattened)];
-        softmax.outputs = vec![Some(intermediate)];
+        softmax.set_id(NodeId(0));
+        softmax.set_inputs(vec![Some(flattened)]);
+        softmax.set_outputs(vec![Some(intermediate)]);
         softmax.attributes.insert("axis".into(), Attribute::Int(-1));
 
         let mut reshape = Node::new(
@@ -557,9 +558,9 @@ impl OpAdapter for Softmax12To13Adapter {
 
 fn default_opset(graph: &Graph) -> Result<u32, ConvertError> {
     graph
-        .opset_imports
+        .opset_imports()
         .get("")
-        .or_else(|| graph.opset_imports.get("ai.onnx"))
+        .or_else(|| graph.opset_imports().get("ai.onnx"))
         .copied()
         .ok_or(ConvertError::MissingDefaultOpset)?
         .try_into()
@@ -567,8 +568,8 @@ fn default_opset(graph: &Graph) -> Result<u32, ConvertError> {
 }
 
 fn set_default_opset(graph: &mut Graph, target: u32) {
-    graph.opset_imports.remove("ai.onnx");
-    graph.opset_imports.insert(String::new(), u64::from(target));
+    graph.remove_opset_import("ai.onnx");
+    graph.set_opset_import(String::new(), u64::from(target));
 }
 
 fn is_default_domain(domain: &str) -> bool {
@@ -600,7 +601,7 @@ fn reject(
 ) {
     let detail = IncompatibleOp {
         node_name: node.name.clone(),
-        domain: node.domain.clone(),
+        domain: node.domain().to_owned(),
         op_type: node.op_type.clone(),
         source_version,
         target_version,
@@ -636,7 +637,7 @@ mod tests {
 
     fn unary_model(op_type: &str, opset: u32) -> Model {
         let mut graph = Graph::new();
-        graph.opset_imports.insert(String::new(), u64::from(opset));
+        graph.set_opset_import(String::new(), u64::from(opset));
         let input = graph.create_named_value("X", DataType::Float32, static_shape([2, 3]));
         let output = graph.create_named_value("Y", DataType::Float32, static_shape([2, 3]));
         graph.add_input(input);
@@ -661,7 +662,7 @@ mod tests {
 
     fn if_model(branch_op: &str, include_root_reshape: bool) -> Model {
         let mut graph = Graph::new();
-        graph.opset_imports.insert(String::new(), 13);
+        graph.set_opset_import(String::new(), 13);
 
         if include_root_reshape {
             let input = graph.create_named_value("root_X", DataType::Float32, static_shape([2, 3]));
@@ -687,8 +688,7 @@ mod tests {
         );
         let if_node_id = graph.insert_node(if_node);
         graph
-            .subgraphs
-            .insert((if_node_id, "then_branch".into()), branch);
+            .set_subgraph(if_node_id, "then_branch", branch);
 
         Model::new(graph)
     }
@@ -696,7 +696,7 @@ mod tests {
     #[test]
     fn schema_compatible_bump_requires_a_known_later_boundary() {
         let mut model = unary_model("StableOp", 1);
-        let before = model.graph.nodes.values().next().unwrap().clone();
+        let before = model.graph.nodes().values().next().unwrap().clone();
         let mut converter = VersionConverter::empty();
         converter
             .schemas
@@ -721,11 +721,11 @@ since_version: 5
 
         let report = converter.convert(&mut model, 4).unwrap();
 
-        let after = model.graph.nodes.values().next().unwrap();
-        assert_eq!(model.graph.opset_imports[""], 4);
+        let after = model.graph.nodes().values().next().unwrap();
+        assert_eq!(model.graph.opset_imports()[""], 4);
         assert_eq!(after.op_type, before.op_type);
-        assert_eq!(after.inputs, before.inputs);
-        assert_eq!(after.outputs, before.outputs);
+        assert_eq!(after.inputs(), before.inputs());
+        assert_eq!(after.outputs(), before.outputs());
         assert_eq!(report.ops_unchanged, 1);
         assert_eq!(report.ops_converted, 0);
         assert_eq!(report.ops_rejected, 0);
@@ -739,14 +739,14 @@ since_version: 5
 
         let report = converter.convert(&mut model, 14).unwrap();
 
-        assert_eq!(model.graph.opset_imports[""], 14);
+        assert_eq!(model.graph.opset_imports()[""], 14);
         assert_eq!(report.ops_converted, 1);
         assert_eq!(report.ops_unchanged, 1);
         assert_eq!(report.ops_rejected, 0);
 
         let if_node = model
             .graph
-            .nodes
+            .nodes()
             .values()
             .find(|node| node.op_type == "If")
             .unwrap();
@@ -754,12 +754,12 @@ since_version: 5
             panic!("then_branch must be a graph");
         };
         assert_eq!(
-            branch.nodes.values().next().unwrap().attributes["allowzero"].as_int(),
+            branch.nodes().values().next().unwrap().attributes["allowzero"].as_int(),
             Some(0)
         );
-        let indexed = &model.graph.subgraphs[&(if_node.id, "then_branch".into())];
+        let indexed = &model.graph.subgraphs()[&(if_node.id(), "then_branch".into())];
         assert_eq!(
-            indexed.nodes.values().next().unwrap().attributes["allowzero"].as_int(),
+            indexed.nodes().values().next().unwrap().attributes["allowzero"].as_int(),
             Some(0)
         );
     }
@@ -772,7 +772,7 @@ since_version: 5
 
         let report = converter.convert(&mut model, 14).unwrap();
 
-        assert_eq!(model.graph.opset_imports[""], 13);
+        assert_eq!(model.graph.opset_imports()[""], 13);
         assert_eq!(report.ops_rejected, 1);
         assert_eq!(
             report.ops_incompatible[0].node_name,
@@ -780,7 +780,7 @@ since_version: 5
         );
         let root_reshape = model
             .graph
-            .nodes
+            .nodes()
             .values()
             .find(|node| node.name == "Reshape_root")
             .unwrap();
@@ -793,7 +793,7 @@ since_version: 5
 
         let report = VersionConverter::new().convert(&mut model, 22).unwrap();
 
-        assert_eq!(model.graph.opset_imports[""], 11);
+        assert_eq!(model.graph.opset_imports()[""], 11);
         assert_eq!(report.ops_rejected, 1);
         assert_eq!(report.ops_incompatible[0].op_type, "Conv");
         assert!(
@@ -809,12 +809,12 @@ since_version: 5
 
         let report = VersionConverter::new().convert(&mut model, 14).unwrap();
 
-        let node = model.graph.nodes.values().next().unwrap();
+        let node = model.graph.nodes().values().next().unwrap();
         assert_eq!(
             node.attributes.get("allowzero").and_then(Attribute::as_int),
             Some(0)
         );
-        assert_eq!(model.graph.opset_imports[""], 14);
+        assert_eq!(model.graph.opset_imports()[""], 14);
         assert_eq!(report.ops_converted, 1);
         assert_eq!(report.ops_unchanged, 0);
         assert_eq!(report.ops_rejected, 0);
@@ -836,9 +836,9 @@ since_version: 5
 
         let report = VersionConverter::new().convert(&mut model, 13).unwrap();
 
-        let node = model.graph.nodes.values().next().unwrap();
+        let node = model.graph.nodes().values().next().unwrap();
         assert_eq!(node.attributes["axis"].as_int(), Some(-1));
-        assert_eq!(model.graph.opset_imports[""], 13);
+        assert_eq!(model.graph.opset_imports()[""], 13);
         assert_eq!(report.ops_converted, 1);
         assert_eq!(report.ops_decomposed, 0);
         assert_eq!(report.ops_rejected, 0);
@@ -847,7 +847,7 @@ since_version: 5
     #[test]
     fn softmax_non_last_axis_uses_official_flatten_reshape_rewrite() {
         let mut graph = Graph::new();
-        graph.opset_imports.insert(String::new(), 12);
+        graph.set_opset_import(String::new(), 12);
         let input = graph.create_named_value("X", DataType::Float32, static_shape([2, 3, 4]));
         let output = graph.create_named_value("Y", DataType::Float32, static_shape([2, 3, 4]));
         graph.add_input(input);
@@ -860,7 +860,7 @@ since_version: 5
 
         let report = VersionConverter::new().convert(&mut model, 13).unwrap();
 
-        assert_eq!(model.graph.opset_imports[""], 13);
+        assert_eq!(model.graph.opset_imports()[""], 13);
         assert_eq!(report.ops_decomposed, 1);
         assert_eq!(report.ops_converted, 0);
         assert_eq!(report.ops_rejected, 0);
@@ -869,25 +869,25 @@ since_version: 5
 
         let shape = model
             .graph
-            .nodes
+            .nodes()
             .values()
             .find(|node| node.op_type == "Shape")
             .unwrap();
         let flatten = model
             .graph
-            .nodes
+            .nodes()
             .values()
             .find(|node| node.op_type == "Flatten")
             .unwrap();
         let converted = model
             .graph
-            .nodes
+            .nodes()
             .values()
             .find(|node| node.op_type == "Softmax")
             .unwrap();
         let reshape = model
             .graph
-            .nodes
+            .nodes()
             .values()
             .find(|node| node.op_type == "Reshape")
             .unwrap();
@@ -895,24 +895,24 @@ since_version: 5
         assert_eq!(flatten.attributes["axis"].as_int(), Some(1));
         assert_eq!(converted.attributes["axis"].as_int(), Some(-1));
         assert_eq!(
-            model.graph.value(flatten.inputs[0].unwrap()).id(),
-            shape.inputs[0].unwrap()
+            model.graph.value(flatten.inputs()[0].unwrap()).id(),
+            shape.inputs()[0].unwrap()
         );
         assert_eq!(
-            model.graph.value(converted.inputs[0].unwrap()).producer(),
-            Some(flatten.id)
+            model.graph.value(converted.inputs()[0].unwrap()).producer(),
+            Some(flatten.id())
         );
         assert_eq!(
-            model.graph.value(reshape.inputs[0].unwrap()).producer(),
-            Some(converted.id)
+            model.graph.value(reshape.inputs()[0].unwrap()).producer(),
+            Some(converted.id())
         );
         assert_eq!(
-            model.graph.value(reshape.inputs[1].unwrap()).producer(),
-            Some(shape.id)
+            model.graph.value(reshape.inputs()[1].unwrap()).producer(),
+            Some(shape.id())
         );
-        assert_eq!(model.graph.value(output).producer(), Some(reshape.id));
-        let flattened_output = flatten.outputs[0].expect("Flatten output must be present");
-        let converted_output = converted.outputs[0].expect("converted output must be present");
+        assert_eq!(model.graph.value(output).producer(), Some(reshape.id()));
+        let flattened_output = flatten.outputs()[0].expect("Flatten output must be present");
+        let converted_output = converted.outputs()[0].expect("converted output must be present");
 
         crate::infer_shapes(&mut model).unwrap();
         assert_eq!(
@@ -932,7 +932,7 @@ since_version: 5
 
         let report = VersionConverter::new().convert(&mut model, 11).unwrap();
 
-        assert_eq!(model.graph.opset_imports[""], 10);
+        assert_eq!(model.graph.opset_imports()[""], 10);
         assert_eq!(report.ops_rejected, 1);
         assert_eq!(report.ops_incompatible.len(), 1);
         assert!(report.ops_incompatible[0].reason.contains("no adapter"));
@@ -957,6 +957,6 @@ since_version: 5
                 target: 13
             }
         ));
-        assert_eq!(model.graph.opset_imports[""], 14);
+        assert_eq!(model.graph.opset_imports()[""], 14);
     }
 }

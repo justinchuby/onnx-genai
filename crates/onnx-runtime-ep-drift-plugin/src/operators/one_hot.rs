@@ -23,8 +23,8 @@ impl OneHot {
             || opset < 11
             || !depth.is_empty()
             || values.as_slice() != [2]
-            || !matches!(node.inputs.as_slice(), [Some(_), Some(_), Some(_)])
-            || !matches!(node.outputs.as_slice(), [Some(_)])
+            || !matches!(node.inputs(), [Some(_), Some(_), Some(_)])
+            || !matches!(node.outputs(), [Some(_)])
             || node.attributes.keys().any(|key| key != "axis")
         {
             return None;

@@ -128,7 +128,7 @@ fn early_mapping_domain_reaches_final_provider_and_real_external_file_run() -> a
     bytes.extend(3_f32.to_le_bytes());
     std::fs::write(root.path().join("weights.bin"), bytes)?;
     let mut graph = Graph::new();
-    graph.opset_imports.insert(String::new(), 17);
+    graph.set_opset_import(String::new(), 17);
     let x = graph.create_named_value("x", DataType::Float32, vec![Dim::Static(2)]);
     let w = graph.create_named_value("w", DataType::Float32, vec![Dim::Static(2)]);
     let y = graph.create_named_value("y", DataType::Float32, vec![Dim::Static(2)]);

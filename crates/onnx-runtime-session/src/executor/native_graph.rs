@@ -36,7 +36,7 @@ impl NativeGraphCompiler {
     fn boundary(graph: &Graph, node: &Node) -> Vec<ValueId> {
         let captures = graph.captured_inputs_by_node();
         let mut values: Vec<_> = node
-            .inputs_with_captures(captures.get(&node.id).into_iter().flatten().copied())
+            .inputs_with_captures(captures.get(&node.id()).into_iter().flatten().copied())
             .into_iter()
             .flatten()
             .collect();
@@ -51,10 +51,10 @@ impl NativeGraphCompiler {
         node: &Node,
         provider: &dyn ExecutionProvider,
     ) -> onnx_runtime_ep_api::Result<PreparedGraph> {
-        if !is_control_flow_op(&node.op_type, &node.domain) {
+        if !is_control_flow_op(&node.op_type, node.domain()) {
             return Ok(PreparedGraph::Declined(format!(
                 "{}::{} is not native control flow",
-                node.domain, node.op_type
+                node.domain(), node.op_type
             )));
         }
         let boundary = Self::boundary(graph, node);
@@ -73,7 +73,7 @@ impl NativeGraphCompiler {
         }
         let mut program = graph
             .isolate_region(
-                &[node.id],
+                &[node.id()],
                 &boundary,
                 &node.output_values().collect::<Vec<_>>(),
             )
@@ -114,7 +114,7 @@ impl NativeGraphCompiler {
         // Discovery only asks the registered source operators about metadata.
         // The native build applies EP passes once, with its real ownership and
         // admission context; capability queries must not fold/pack weight bytes.
-        if let Some(reason) = self.unsupported_reason(&program, provider, &program.opset_imports) {
+        if let Some(reason) = self.unsupported_reason(&program, provider, program.opset_imports()) {
             return Ok(PreparedGraph::Declined(reason));
         }
         Ok(PreparedGraph::Ready(Box::new(program)))
@@ -129,7 +129,7 @@ impl NativeGraphCompiler {
         let mut imports = inherited.clone();
         imports.extend(
             graph
-                .opset_imports
+                .opset_imports()
                 .iter()
                 .map(|(domain, &version)| (domain.clone(), version)),
         );
@@ -146,26 +146,26 @@ impl NativeGraphCompiler {
                 ));
             }
         }
-        for (_, node) in graph.nodes.iter() {
+        for (_, node) in graph.nodes().iter() {
             let opset = graph
                 .effective_opset(node)
                 .or_else(|| {
                     imports
-                        .get(onnx_runtime_ir::normalize_domain(&node.domain))
+                        .get(onnx_runtime_ir::normalize_domain(node.domain()))
                         .copied()
                 })
                 .unwrap_or(0);
             if opset == 0 {
                 return Some(format!(
                     "node #{} {}::{} has no effective opset; retain inherited model imports",
-                    node.id.0, node.domain, node.op_type
+                    node.id().0, node.domain(), node.op_type
                 ));
             }
-            if is_control_flow_op(&node.op_type, &node.domain) {
+            if is_control_flow_op(&node.op_type, node.domain()) {
                 if node.op_type == "Scan" && opset < 9 {
                     return Some("Scan-8 uses sequence_lens and batch-axis semantics; use Scan-9 or newer for this native graph compiler".into());
                 }
-                if node.outputs.iter().any(Option::is_none)
+                if node.outputs().iter().any(Option::is_none)
                     || node.output_values().any(|id| {
                         graph
                             .value(id)
@@ -175,31 +175,31 @@ impl NativeGraphCompiler {
                 {
                     return Some(format!(
                         "{} node #{} requires present fixed-width tensor outputs; preserve its declared output slots and dtypes",
-                        node.op_type, node.id.0
+                        node.op_type, node.id().0
                     ));
                 }
                 let bodies: Vec<_> = graph
-                    .subgraphs
+                    .subgraphs()
                     .iter()
-                    .filter(|((owner, _), _)| *owner == node.id)
+                    .filter(|((owner, _), _)| *owner == node.id())
                     .collect();
                 if bodies.is_empty() {
                     return Some(format!(
                         "{} node #{} has no registered bodies; send its complete owning graph",
-                        node.op_type, node.id.0
+                        node.op_type, node.id().0
                     ));
                 }
                 for ((_, attribute), body) in bodies {
                     if let Some(reason) = self.unsupported_reason(body, provider, &imports) {
                         return Some(format!(
                             "{} node #{} body {attribute}: {reason}",
-                            node.op_type, node.id.0
+                            node.op_type, node.id().0
                         ));
                     }
                 }
-            } else if !is_container_op(&node.op_type, &node.domain) {
+            } else if !is_container_op(&node.op_type, node.domain()) {
                 let shapes: Vec<_> = node
-                    .inputs
+                    .inputs()
                     .iter()
                     .map(|value| {
                         value
@@ -208,7 +208,7 @@ impl NativeGraphCompiler {
                     })
                     .collect();
                 let dtypes: Vec<_> = node
-                    .inputs
+                    .inputs()
                     .iter()
                     .map(|value| {
                         value
@@ -217,7 +217,7 @@ impl NativeGraphCompiler {
                     })
                     .collect();
                 let layouts: Vec<_> = node
-                    .inputs
+                    .inputs()
                     .iter()
                     .map(|value| {
                         value
@@ -231,7 +231,7 @@ impl NativeGraphCompiler {
                 {
                     return Some(format!(
                         "node #{} {}::{} opset {opset}: {reason}",
-                        node.id.0, node.domain, node.op_type
+                        node.id().0, node.domain(), node.op_type
                     ));
                 }
             }
@@ -250,7 +250,7 @@ impl GraphKernelCompiler for NativeGraphCompiler {
             return Ok(Vec::new());
         }
         let mut claims = Vec::new();
-        for (id, node) in graph.nodes.iter() {
+        for (id, node) in graph.nodes().iter() {
             match self.prepare(graph, node, leaf_provider)? {
                 PreparedGraph::Ready(_) => {
                     claims.push(id);
@@ -273,7 +273,7 @@ impl GraphKernelCompiler for NativeGraphCompiler {
         if shapes.len() != request.inputs.len() {
             return Err(EpError::KernelFailed(format!(
                 "native graph node #{} has {} input slots but {} shape entries; preserve positional and lexical capture slots",
-                request.node.id.0,
+                request.node.id().0,
                 request.inputs.len(),
                 shapes.len()
             )));
@@ -283,16 +283,16 @@ impl GraphKernelCompiler for NativeGraphCompiler {
             PreparedGraph::Declined(reason) => {
                 return Err(EpError::KernelFailed(format!(
                     "compile native graph node #{}: {reason}",
-                    request.node.id.0
+                    request.node.id().0
                 )));
             }
         };
         self.compile_program(
             graph,
             request.inputs,
-            request.node.outputs.len(),
+            request.node.outputs().len(),
             leaf_provider,
-            &format!("native graph node #{}", request.node.id.0),
+            &format!("native graph node #{}", request.node.id().0),
             request.execution_resources,
         )
     }
@@ -352,13 +352,13 @@ impl NativeGraphCompiler {
             } else {
                 let mut name = format!("__nxrt_input_{}", value.0);
                 while graph
-                    .values
+                    .values()
                     .iter()
                     .any(|(_, value)| value.name.as_deref() == Some(&name))
                 {
                     name.push('_');
                 }
-                graph.value_mut(value).name = Some(name.clone());
+                graph.value_mut(value).set_name(Some(name.clone()));
                 name
             };
             inputs.push((name, slot));

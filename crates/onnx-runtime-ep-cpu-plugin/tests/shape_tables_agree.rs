@@ -152,7 +152,7 @@ fn assert_agree(
         .iter()
         .map(|input| input.shape.iter().copied().map(Some).collect())
         .collect();
-    let strategy = ShapeInference::for_node(node, &input_shapes, node.outputs.len());
+    let strategy = ShapeInference::for_node(node, &input_shapes, node.outputs().len());
     let ShapeInference::SharedNative { fallback, .. } = &strategy else {
         panic!(
             "{what}: the production registry stopped routing this op through the shared adapter"
@@ -304,14 +304,14 @@ fn opset_28_29_and_affine_rules_resolve_through_the_plugin() {
             .unwrap_or_else(|err| panic!("{}: {err}", n.op_type));
         assert_eq!(shapes, [expected.to_vec()], "{}", n.op_type);
         let mut wrong_domain = n.clone();
-        wrong_domain.domain = "example".into();
+        wrong_domain.set_domain("example");
         assert!(matches!(
             ShapeInference::for_node(&wrong_domain, &[], 1),
             ShapeInference::Declined { .. }
         ));
-        if n.domain.is_empty() {
+        if n.domain().is_empty() {
             let mut alias = n.clone();
-            alias.domain = onnx_runtime_ir::AI_ONNX_DOMAIN.into();
+            alias.set_domain(onnx_runtime_ir::AI_ONNX_DOMAIN);
             let alias_rule = ShapeInference::for_node(&alias, &[], 1);
             assert!(
                 matches!(alias_rule, ShapeInference::NativeRegistry { .. }),
@@ -373,7 +373,7 @@ fn opset_28_29_and_affine_rules_resolve_through_the_plugin() {
         &[2, 2, 3],
     );
     let mut gather = node("AffineQuantizedGather", 3, &[("axis", -1)], 1);
-    gather.domain = onnx_runtime_ir::RUNTIME_DOMAIN.into();
+    gather.set_domain(onnx_runtime_ir::RUNTIME_DOMAIN);
     shape_only(
         &gather,
         &[
@@ -384,7 +384,7 @@ fn opset_28_29_and_affine_rules_resolve_through_the_plugin() {
         &[3, 2, 2],
     );
     let mut packed_gather = node("DequantizePackedGather", 2, &[], 1);
-    packed_gather.domain = onnx_runtime_ir::RUNTIME_DOMAIN.into();
+    packed_gather.set_domain(onnx_runtime_ir::RUNTIME_DOMAIN);
     packed_gather
         .attributes
         .insert("format".into(), Attribute::String(b"gguf:q8_0".to_vec()));
@@ -398,7 +398,7 @@ fn opset_28_29_and_affine_rules_resolve_through_the_plugin() {
         &[2, 2, 32],
     );
     let mut packed_grouped = node("PackedGroupedMatMul", 3, &[], 1);
-    packed_grouped.domain = onnx_runtime_ir::RUNTIME_DOMAIN.into();
+    packed_grouped.set_domain(onnx_runtime_ir::RUNTIME_DOMAIN);
     packed_grouped
         .attributes
         .insert("format".into(), Attribute::String(b"gguf:q8_0".to_vec()));
@@ -427,7 +427,7 @@ fn opset_28_29_and_affine_rules_resolve_through_the_plugin() {
         &[("depth", 4), ("block_size", 2), ("zero", 0)],
         1,
     );
-    grouped.domain = onnx_runtime_ir::RUNTIME_DOMAIN.into();
+    grouped.set_domain(onnx_runtime_ir::RUNTIME_DOMAIN);
     shape_only(
         &grouped,
         &[
@@ -456,9 +456,9 @@ fn opset_28_29_and_affine_rules_resolve_through_the_plugin() {
             Attribute::String("affine:u4".into()),
         );
     }
-    softmax_moe.domain = onnx_runtime_ir::RUNTIME_DOMAIN.into();
-    softmax_moe.inputs[4] = None;
-    softmax_moe.inputs[7] = None;
+    softmax_moe.set_domain(onnx_runtime_ir::RUNTIME_DOMAIN);
+    softmax_moe.set_input(4, None);
+    softmax_moe.set_input(7, None);
     let first_codes = [0u8; 48];
     let scales = [1f32; 96];
     shape_only(
@@ -496,7 +496,7 @@ fn opset_28_29_and_affine_rules_resolve_through_the_plugin() {
         &[("k", 2)],
         1,
     );
-    packed_moe.domain = onnx_runtime_ir::RUNTIME_DOMAIN.into();
+    packed_moe.set_domain(onnx_runtime_ir::RUNTIME_DOMAIN);
     for (prefix, format, rows) in [("first", "gguf:q4_0", 64), ("down", "gguf:q8_0", 32)] {
         packed_moe
             .attributes
@@ -507,7 +507,7 @@ fn opset_28_29_and_affine_rules_resolve_through_the_plugin() {
         );
     }
     for slot in [3, 4, 6, 7] {
-        packed_moe.inputs[slot] = None;
+        packed_moe.set_input(slot, None);
     }
     let x = [0f32; 64];
     let first = [0u8; 3456];
@@ -594,7 +594,7 @@ fn stft_agrees_on_overlapping_frames_and_onesided_bins() {
     let frame = view(DataType::Int64, &[], &[], frame_value.as_ptr().cast());
     let absent_window = TensorView::absent(DataType::Float32);
     let mut stft = node("STFT", 4, &[], 17);
-    stft.inputs[2] = None;
+    stft.set_input(2, None);
 
     let plugin_inputs = [signal, step, absent_window, frame];
     let native_inputs = vec![
@@ -740,9 +740,9 @@ fn malformed_dequantize_preserves_the_plugin_permissiveness_boundary() {
 #[test]
 fn routed_moe_plugin_shapes_use_metadata_without_reading_payloads() {
     let mut n = node(onnx_runtime_ir::routed_moe::OP, 8, &[], 1);
-    n.domain = onnx_runtime_ir::RUNTIME_DOMAIN.into();
+    n.set_domain(onnx_runtime_ir::RUNTIME_DOMAIN);
     for slot in [3, 4, 6, 7] {
-        n.inputs[slot] = None;
+        n.set_input(slot, None);
     }
     let selected = ShapeInference::for_node(&n, &[], 1);
     assert!(matches!(
@@ -778,7 +778,7 @@ fn routed_moe_plugin_shapes_use_metadata_without_reading_payloads() {
         error.contains("X input 0") && error.contains("FLOAT"),
         "{error}"
     );
-    n.domain = "example".into();
+    n.set_domain("example");
     assert!(matches!(
         ShapeInference::for_node(&n, &[], 1),
         ShapeInference::Declined { .. }
