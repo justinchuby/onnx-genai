@@ -794,6 +794,7 @@ static WHEEL_SEARCH: std::sync::Mutex<WheelSearch> =
     std::sync::Mutex::new(WheelSearch::Unconfigured);
 
 #[derive(Clone, Default)]
+#[cfg_attr(not(feature = "cuda"), allow(dead_code))]
 pub(crate) struct PluginPreFactoryConfig {
     ordinal: Option<u32>,
     offload_policy: Option<onnx_runtime_ep_api::offload::DeviceOffloadPolicy>,
@@ -919,6 +920,81 @@ static FACTORY_EPS: std::sync::LazyLock<
     std::sync::Mutex<std::collections::HashMap<usize, RegisteredFactory>>,
 > = std::sync::LazyLock::new(|| std::sync::Mutex::new(std::collections::HashMap::new()));
 
+#[derive(Default)]
+struct ParsedPreFactoryOptions {
+    wheel_roots: Option<Vec<std::path::PathBuf>>,
+    ordinal: Option<u32>,
+    offload_pairs: Vec<(String, String)>,
+}
+
+/// Parse and eagerly validate `cuda.wheel_search_paths`, `cuda.device_ordinal`,
+/// and `cuda.offload.*` key/value pairs shared by both `nxrt_ep_configure_v1`
+/// and `nxrt_ep_create_configured_factory_v1`.
+unsafe fn parse_cuda_plugin_kv_pairs(
+    keys: *const *const std::ffi::c_char,
+    values: *const *const std::ffi::c_char,
+    count: usize,
+    caller: &str,
+) -> Result<ParsedPreFactoryOptions, String> {
+    if count == 0 {
+        return Ok(ParsedPreFactoryOptions::default());
+    }
+    if keys.is_null() || values.is_null() {
+        return Err(format!(
+            "{caller}: keys/values pointer is null for nonzero count"
+        ));
+    }
+    let mut parsed = ParsedPreFactoryOptions::default();
+    let mut probe = onnx_runtime_ep_api::offload::DeviceOffloadPolicy::default();
+    for idx in 0..count {
+        let (key, value) = unsafe { (*keys.add(idx), *values.add(idx)) };
+        if key.is_null() || value.is_null() {
+            return Err(format!("{caller}: null key or value at index {idx}"));
+        }
+        let key_str = unsafe { std::ffi::CStr::from_ptr(key) }
+            .to_str()
+            .map_err(|_| format!("{caller}: non-UTF-8 key at index {idx}"))?;
+        let value_cstr = unsafe { std::ffi::CStr::from_ptr(value) };
+        let value_str = value_cstr
+            .to_str()
+            .map_err(|_| format!("{caller}: non-UTF-8 value for '{key_str}'"))?;
+        if key_str == "cuda.wheel_search_paths" {
+            let paths = parse_wheel_search_paths(value_cstr).ok_or_else(|| {
+                format!("{caller}: '{key_str}' must contain absolute UTF-8 paths")
+            })?;
+            parsed.wheel_roots = Some(paths);
+        } else if key_str == "cuda.device_ordinal" {
+            let ordinal = value_str
+                .parse::<u32>()
+                .map_err(|_| format!("{caller}: invalid cuda.device_ordinal '{value_str}'"))?;
+            parsed.ordinal = Some(ordinal);
+        } else if key_str.starts_with("cuda.offload.") {
+            let applied = probe
+                .apply_configure_pair(key_str, value_str)
+                .map_err(|e| e.to_string())?;
+            if !applied {
+                return Err(format!("{caller}: unknown cuda.offload option '{key_str}'"));
+            }
+            parsed
+                .offload_pairs
+                .push((key_str.to_owned(), value_str.to_owned()));
+        } else {
+            return Err(format!("{caller}: unknown pre-factory option '{key_str}'"));
+        }
+    }
+    Ok(parsed)
+}
+
+#[cfg(feature = "cuda")]
+fn install_wheel_search_paths(paths: Vec<std::path::PathBuf>) -> u32 {
+    let Ok(mut search) = WHEEL_SEARCH.lock() else {
+        return 3;
+    };
+    search.configure(paths, |roots| {
+        onnx_runtime_ep_cuda::set_wheel_search_paths(roots.iter().cloned());
+    })
+}
+
 /// Pre-factory configuration for this CUDA plugin image.
 ///
 /// Supported keys:
@@ -931,7 +1007,8 @@ static FACTORY_EPS: std::sync::LazyLock<
 /// installed, or 5 if probing started without wheel roots.
 ///
 /// # Safety
-/// For nonzero `count`, both arrays must hold `count` readable pointers.
+///
+/// When `count > 0`, `keys` and `values` must point to arrays of `count` entries.
 /// Non-null entries must point to NUL-terminated UTF-8 strings valid for the call.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn nxrt_ep_configure_v1(
@@ -943,72 +1020,33 @@ pub unsafe extern "C" fn nxrt_ep_configure_v1(
         if count == 0 {
             return 0;
         }
-        if keys.is_null() || values.is_null() {
+        let Ok(parsed) =
+            (unsafe { parse_cuda_plugin_kv_pairs(keys, values, count, "nxrt_ep_configure_v1") })
+        else {
             return 1;
-        }
-        let mut parsed_wheel_roots: Option<Vec<std::path::PathBuf>> = None;
-        let mut parsed_ordinal: Option<u32> = None;
-        let mut offload_pairs: Vec<(String, String)> = Vec::new();
-
-        for idx in 0..count {
-            let (key, value) = unsafe { (*keys.add(idx), *values.add(idx)) };
-            if key.is_null() || value.is_null() {
-                return 1;
-            }
-            let Ok(key_str) = (unsafe { std::ffi::CStr::from_ptr(key) }).to_str() else {
-                return 1;
-            };
-            let value_cstr = unsafe { std::ffi::CStr::from_ptr(value) };
-            let Ok(value_str) = value_cstr.to_str() else {
-                return 1;
-            };
-            if key_str == "cuda.wheel_search_paths" {
-                let Some(paths) = parse_wheel_search_paths(value_cstr) else {
-                    return 1;
-                };
-                parsed_wheel_roots = Some(paths);
-            } else if key_str == "cuda.device_ordinal" {
-                let Ok(ordinal) = value_str.parse::<u32>() else {
-                    return 1;
-                };
-                parsed_ordinal = Some(ordinal);
-            } else if key_str.starts_with("cuda.offload.") {
-                let mut probe = onnx_runtime_ep_api::offload::DeviceOffloadPolicy::default();
-                match probe.apply_configure_pair(key_str, value_str) {
-                    Ok(true) => offload_pairs.push((key_str.to_owned(), value_str.to_owned())),
-                    _ => return 1,
-                }
-            } else {
-                return 1;
-            }
-        }
+        };
 
         #[cfg(feature = "cuda")]
         {
-            if let Some(paths) = parsed_wheel_roots {
-                let Ok(mut search) = WHEEL_SEARCH.lock() else {
-                    return 3;
-                };
-                let rc = search.configure(paths, |roots| {
-                    onnx_runtime_ep_cuda::set_wheel_search_paths(roots.iter().cloned());
-                });
+            if let Some(paths) = parsed.wheel_roots {
+                let rc = install_wheel_search_paths(paths);
                 if rc != 0 {
                     return rc;
                 }
             }
-            if parsed_ordinal.is_some() || !offload_pairs.is_empty() {
+            if parsed.ordinal.is_some() || !parsed.offload_pairs.is_empty() {
                 let Ok(mut cfg) = PLUGIN_CONFIG.lock() else {
                     return 3;
                 };
                 let mut next = cfg.clone();
-                if let Some(ordinal) = parsed_ordinal {
+                if let Some(ordinal) = parsed.ordinal {
                     next.ordinal = Some(ordinal);
                 }
-                if !offload_pairs.is_empty() {
+                if !parsed.offload_pairs.is_empty() {
                     let policy = next.offload_policy.get_or_insert_with(
                         onnx_runtime_ep_api::offload::DeviceOffloadPolicy::default,
                     );
-                    for (k, v) in &offload_pairs {
+                    for (k, v) in &parsed.offload_pairs {
                         if !matches!(policy.apply_configure_pair(k, v), Ok(true)) {
                             return 1;
                         }
@@ -1020,7 +1058,7 @@ pub unsafe extern "C" fn nxrt_ep_configure_v1(
         }
         #[cfg(not(feature = "cuda"))]
         {
-            let _ = (parsed_wheel_roots, parsed_ordinal, offload_pairs);
+            let _ = parsed;
             2
         }
     })
@@ -1366,68 +1404,12 @@ pub unsafe extern "C" fn nxrt_ep_create_configured_factory_v1(
     }
     unsafe { out.write(std::ptr::null_mut()) };
 
-    let parsed = std::panic::catch_unwind(
-        || -> Result<(Option<Vec<std::path::PathBuf>>, PluginPreFactoryConfig), String> {
-            if count == 0 {
-                return Ok((None, PluginPreFactoryConfig::default()));
-            }
-            if keys.is_null() || values.is_null() {
-                return Err("nxrt_ep_create_configured_factory_v1: keys/values pointer is null for nonzero count".into());
-            }
-            let mut wheel_roots: Option<Vec<std::path::PathBuf>> = None;
-            let mut cfg = PluginPreFactoryConfig::default();
-            for idx in 0..count {
-                let (key, value) = unsafe { (*keys.add(idx), *values.add(idx)) };
-                if key.is_null() || value.is_null() {
-                    return Err(format!(
-                        "nxrt_ep_create_configured_factory_v1: null key or value at index {idx}"
-                    ));
-                }
-                let key_str = unsafe { std::ffi::CStr::from_ptr(key) }
-                    .to_str()
-                    .map_err(|_| {
-                        format!(
-                            "nxrt_ep_create_configured_factory_v1: non-UTF-8 key at index {idx}"
-                        )
-                    })?;
-                let value_cstr = unsafe { std::ffi::CStr::from_ptr(value) };
-                let value_str = value_cstr.to_str().map_err(|_| {
-                    format!("nxrt_ep_create_configured_factory_v1: non-UTF-8 value for '{key_str}'")
-                })?;
-                if key_str == "cuda.wheel_search_paths" {
-                    let paths = parse_wheel_search_paths(value_cstr).ok_or_else(|| {
-                    format!("nxrt_ep_create_configured_factory_v1: '{key_str}' must contain absolute UTF-8 paths")
-                })?;
-                    wheel_roots = Some(paths);
-                } else if key_str == "cuda.device_ordinal" {
-                    let ordinal = value_str.parse::<u32>().map_err(|_| {
-                    format!("nxrt_ep_create_configured_factory_v1: invalid cuda.device_ordinal '{value_str}'")
-                })?;
-                    cfg.ordinal = Some(ordinal);
-                } else if key_str.starts_with("cuda.offload.") {
-                    let policy = cfg.offload_policy.get_or_insert_with(
-                        onnx_runtime_ep_api::offload::DeviceOffloadPolicy::default,
-                    );
-                    let applied = policy
-                        .apply_configure_pair(key_str, value_str)
-                        .map_err(|e| e.to_string())?;
-                    if !applied {
-                        return Err(format!(
-                            "nxrt_ep_create_configured_factory_v1: unknown cuda.offload option '{key_str}'"
-                        ));
-                    }
-                } else {
-                    return Err(format!(
-                        "nxrt_ep_create_configured_factory_v1: unknown pre-factory option '{key_str}'"
-                    ));
-                }
-            }
-            Ok((wheel_roots, cfg))
-        },
-    );
+    let parsed = std::panic::catch_unwind(|| unsafe {
+        parse_cuda_plugin_kv_pairs(keys, values, count, "nxrt_ep_create_configured_factory_v1")
+    });
 
-    let (wheel_roots, per_factory_cfg) = match parsed {
-        Ok(Ok(pair)) => pair,
+    let parsed = match parsed {
+        Ok(Ok(parsed)) => parsed,
         Ok(Err(msg)) => return create_status_for_api_base(api_base, &msg),
         Err(_) => {
             return create_status_for_api_base(
@@ -1438,13 +1420,8 @@ pub unsafe extern "C" fn nxrt_ep_create_configured_factory_v1(
     };
 
     #[cfg(feature = "cuda")]
-    if let Some(paths) = wheel_roots {
-        let rc = match WHEEL_SEARCH.lock() {
-            Ok(mut search) => search.configure(paths, |roots| {
-                onnx_runtime_ep_cuda::set_wheel_search_paths(roots.iter().cloned());
-            }),
-            Err(_) => 3,
-        };
+    if let Some(paths) = parsed.wheel_roots {
+        let rc = install_wheel_search_paths(paths);
         if rc != 0 {
             return create_status_for_api_base(
                 api_base,
@@ -1454,8 +1431,21 @@ pub unsafe extern "C" fn nxrt_ep_create_configured_factory_v1(
             );
         }
     }
-    #[cfg(not(feature = "cuda"))]
-    let _ = wheel_roots;
+
+    let mut per_factory_cfg = PluginPreFactoryConfig {
+        ordinal: parsed.ordinal,
+        offload_policy: None,
+    };
+    if !parsed.offload_pairs.is_empty() {
+        let policy = per_factory_cfg
+            .offload_policy
+            .get_or_insert_with(onnx_runtime_ep_api::offload::DeviceOffloadPolicy::default);
+        for (k, v) in &parsed.offload_pairs {
+            if let Err(err) = policy.apply_configure_pair(k, v) {
+                return create_status_for_api_base(api_base, &err.to_string());
+            }
+        }
+    }
 
     let retained_governed = if governed.is_null() {
         None
@@ -2483,10 +2473,12 @@ mod cuda_ext_hooks {
     ) -> *mut ort::OrtStatus {
         match std::panic::catch_unwind(|| -> Result<(), String> {
             let reg = lookup_factory(factory)?;
+            reject_if_capture_active(&reg, "rt_wait_for_deferred_releases")?;
             let guard = reg
                 .ep
                 .lock()
                 .map_err(|_| "CUDA plugin EP mutex poisoned".to_owned())?;
+            reject_if_capture_active(&reg, "rt_wait_for_deferred_releases")?;
             guard
                 .wait_for_deferred_releases()
                 .map_err(|e| e.to_string())
@@ -2508,10 +2500,12 @@ mod cuda_ext_hooks {
     ) -> *mut ort::OrtStatus {
         match std::panic::catch_unwind(|| -> Result<(), String> {
             let reg = lookup_factory(factory)?;
+            reject_if_capture_active(&reg, "rt_set_weight_residency_budget")?;
             let guard = reg
                 .ep
                 .lock()
                 .map_err(|_| "CUDA plugin EP mutex poisoned".to_owned())?;
+            reject_if_capture_active(&reg, "rt_set_weight_residency_budget")?;
             let prev = guard
                 .set_weight_residency_budget(budget_bytes)
                 .map_err(|e| e.to_string())?;

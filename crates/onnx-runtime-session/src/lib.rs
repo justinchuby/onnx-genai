@@ -1399,32 +1399,12 @@ pub fn load_cuda_plugin_provider(
     };
 
     let library = cuda_plugin::discover_cuda_plugin_library()?;
-    let mut entries: Vec<(String, String)> = Vec::new();
-    let wheel_roots = cuda_plugin::cuda_plugin_search_paths();
-    if !wheel_roots.is_empty() {
-        let joined = std::env::join_paths(&wheel_roots).map_err(|error| {
-            SessionError::ExecutionProviderUnavailable(format!(
-                "cannot encode CUDA wheel search roots for plugin configuration: {error}"
-            ))
-        })?;
-        let joined = joined.into_string().map_err(|_| {
-            SessionError::ExecutionProviderUnavailable(
-                "CUDA wheel search roots must be valid UTF-8 paths".into(),
-            )
-        })?;
-        entries.push((
-            "nxrt.pre_factory.cuda.wheel_search_paths".to_owned(),
-            joined,
-        ));
-    }
-    entries.push((
-        "nxrt.pre_factory.cuda.device_ordinal".to_owned(),
-        ordinal.to_string(),
-    ));
-    let policy = offload_policy.unwrap_or_default();
-    for (key, value) in policy.to_configure_pairs() {
-        entries.push((format!("nxrt.pre_factory.{key}"), value));
-    }
+    let entries: Vec<(String, String)> =
+        cuda_plugin::cuda_plugin_pre_factory_pairs(ordinal, offload_policy)
+            .map_err(|error| SessionError::ExecutionProviderUnavailable(error.to_string()))?
+            .into_iter()
+            .map(|(key, value)| (format!("nxrt.pre_factory.{key}"), value))
+            .collect();
     let options = PluginSessionOptions::new(entries)?;
     let factory = match governor {
         Some(gov) => {

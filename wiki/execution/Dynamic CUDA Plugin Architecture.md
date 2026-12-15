@@ -176,10 +176,10 @@ retire owners** → **`ep.sync()`** → **将 `deferred_buffers` 与 `live_buffe
 `ep` 互斥锁来 `end_capture` / `abort_capture`，两者就会死锁。
 
 因此 `rt_allocate`、`rt_deallocate`、非空 `rt_copy_from_host` / `rt_copy_from_host_at` /
-`rt_copy_to_host` 以及 `rt_sync` 在获取 `reg.ep` 锁**之前**先无锁检查本 factory 的原子标志
+`rt_copy_to_host`、`rt_sync`、`rt_wait_for_deferred_releases` 以及
+`rt_set_weight_residency_budget` 在获取 `reg.ep` 锁**之前**都先无锁检查本 factory 的原子标志
 `owned_capture_active`（并在拿锁后复查一次），只要同一 factory 上有受管捕获进行中就立即
-fail closed 返回可操作错误，绝不持锁阻塞。（`rt_wait_for_deferred_releases` 不做该前置检查，
-不应在活跃捕获期间从外部线程调用。）
+fail closed 返回可操作错误，绝不持锁阻塞。
 
 ### 5. 未初始化 C 输出缓冲区的安全回传
 
