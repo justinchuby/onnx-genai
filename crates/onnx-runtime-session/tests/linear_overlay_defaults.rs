@@ -81,8 +81,8 @@ fn source_graph(overlay: bool) -> Graph {
         Vec::new(),
         true,
     );
-    graph.value_mut(a).shape = vec![Dim::Static(2), Dim::Symbolic(rank)];
-    graph.value_mut(b).shape = vec![Dim::Symbolic(rank), Dim::Static(2)];
+    graph.value_mut(a).set_shape(vec![Dim::Static(2), Dim::Symbolic(rank)]);
+    graph.value_mut(b).set_shape(vec![Dim::Symbolic(rank), Dim::Static(2)]);
     let active = constant(
         &mut graph,
         "overlay_active",
@@ -272,7 +272,7 @@ fn parameter_graph(
         InputContract::Static => {}
         InputContract::Symbolic => {
             let n = graph.intern_symbol("width");
-            graph.value_mut(value).shape = vec![Dim::Symbolic(n)];
+            graph.value_mut(value).set_shape(vec![Dim::Symbolic(n)]);
         }
         InputContract::UnknownRank => graph.mark_value_shape_unknown(value),
     }
@@ -282,7 +282,7 @@ fn parameter_graph(
         let output = graph.create_named_value(
             "output",
             DataType::Float32,
-            graph.value(value).shape.clone(),
+            graph.value(value).shape().to_vec(),
         );
         if matches!(contract, InputContract::UnknownRank) {
             graph.mark_value_shape_unknown(output);

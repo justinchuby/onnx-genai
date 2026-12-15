@@ -215,7 +215,7 @@ pub(crate) fn admits_source(graph: &Graph) -> bool {
             let value = graph.value(id);
             value.tensor_shape().is_some()
                 && matches!(
-                    value.dtype,
+                    value.dtype(),
                     DataType::Float32
                         | DataType::Float16
                         | DataType::BFloat16
@@ -259,7 +259,7 @@ pub(crate) fn admits_source(graph: &Graph) -> bool {
                         node.outputs.as_slice(),
                         [Some(out)]
                             if matches!(
-                                graph.value(*out).dtype,
+                                graph.value(*out).dtype(),
                                 DataType::Float32 | DataType::Int64
                             )
                     ))
@@ -425,7 +425,7 @@ fn recurrent_boundary_layouts(graph: &Graph, subgroup: bool) -> Result<HashMap<V
                     if node
                         .input_values()
                         .chain(node.output_values())
-                        .any(|id| graph.value(id).dtype != DataType::Float32)
+                        .any(|id| graph.value(id).dtype() != DataType::Float32)
                     {
                         return None;
                     }
@@ -484,7 +484,7 @@ fn recurrent_boundary_layouts(graph: &Graph, subgroup: bool) -> Result<HashMap<V
                 .filter(|id| graph.outputs().contains(id) && graph.consumers(*id).is_empty());
             for id in past.into_iter().chain(present) {
                 let shape = logical_shape(graph, id)?;
-                if graph.value(id).dtype == DataType::Float32
+                if graph.value(id).dtype() == DataType::Float32
                     && shape.len() == 3
                     && let Some(words) = onnx_runtime_ir::checked_numel(&shape)
                         .and_then(|n| i32::try_from(n).ok())
@@ -519,7 +519,7 @@ fn recurrent_boundary_layouts(graph: &Graph, subgroup: bool) -> Result<HashMap<V
             };
             let query_shape = logical_shape(graph, query)?;
             for id in past.into_iter().chain(present) {
-                if graph.value(id).dtype == DataType::Float32
+                if graph.value(id).dtype() == DataType::Float32
                     && let Some(wire) =
                         spec.graph_state_wire(&query_shape, &logical_shape(graph, id)?, subgroup)
                 {
@@ -527,7 +527,7 @@ fn recurrent_boundary_layouts(graph: &Graph, subgroup: bool) -> Result<HashMap<V
                 }
             }
             if let Some(traj_id) = trajectory_out
-                && graph.value(traj_id).dtype == DataType::Float32
+                && graph.value(traj_id).dtype() == DataType::Float32
                 && subgroup
                 && query_shape.get(1).copied().unwrap_or(0) > 1
             {
@@ -583,7 +583,7 @@ fn direct_matmul_source(graph: &Graph, transpose: &Node) -> Option<(NodeId, Valu
         || !matmul.attributes.is_empty()
         || [left, right, view, output]
             .into_iter()
-            .any(|&id| graph.value(id).dtype != DataType::Float32)
+            .any(|&id| graph.value(id).dtype() != DataType::Float32)
         || logical_shape(graph, *right).ok()?.len() != 2
     {
         return None;
@@ -643,7 +643,7 @@ fn pair_ordered_matmuls(
         } else {
             right
         };
-        if !graph.inputs().contains(&weights) || graph.value(weights).dtype != DataType::Float32 {
+        if !graph.inputs().contains(&weights) || graph.value(weights).dtype() != DataType::Float32 {
             continue;
         }
         let layout = tensor(graph, right)?;
@@ -695,7 +695,7 @@ fn pair_ordered_matmuls(
             || node.has_runtime_artifact()
             || !node.attributes.is_empty()
             || node.inputs.as_slice() != [Some(gate.output)]
-            || graph.value(*output).dtype != DataType::Float32
+            || graph.value(*output).dtype() != DataType::Float32
             || tensor(graph, *output)?.shape() != [1, 1, rows, 1]
         {
             continue;
@@ -729,7 +729,7 @@ fn packed_attention_casts(graph: &Graph) -> HashMap<ValueId, ValueId> {
         let ([Some(input)], [Some(output)]) = (cast.inputs.as_slice(), cast.outputs.as_slice()) else {
             return None;
         };
-        let in_dtype = graph.value(*input).dtype;
+        let in_dtype = graph.value(*input).dtype();
         let align = match in_dtype {
             DataType::Float16 => 8,
             DataType::Float8E4M3FN => 16,
@@ -738,7 +738,7 @@ fn packed_attention_casts(graph: &Graph) -> HashMap<ValueId, ValueId> {
         if cast.has_runtime_artifact()
             || !cast.overload.is_empty()
             || crate::cast::cast_target(cast, graph.effective_opset(cast)?) != Some(DataType::Float32)
-            || graph.value(*output).dtype != DataType::Float32
+            || graph.value(*output).dtype() != DataType::Float32
             || graph.outputs().contains(output)
         {
             return None;
@@ -774,8 +774,8 @@ fn flat_scatter_cache_layouts(graph: &Graph) -> Result<HashMap<ValueId, Tensor>>
             || graph.outputs().contains(data)
             || graph.consumers(*data).as_slice() != [node.id]
             || !graph.outputs().contains(output)
-            || graph.value(*data).dtype != DataType::Float32
-            || graph.value(*output).dtype != DataType::Float32
+            || graph.value(*data).dtype() != DataType::Float32
+            || graph.value(*output).dtype() != DataType::Float32
         {
             continue;
         }
@@ -861,8 +861,8 @@ fn conv_input_prefix(graph: &Graph, slice: &Node) -> Option<(NodeId, NodeId, Val
         return None;
     };
     if !(0 < channels && channels < full && usize::try_from(end).ok()? == channels)
-        || graph.value(source).dtype != DataType::Float32
-        || graph.value(*prefix).dtype != DataType::Float32
+        || graph.value(source).dtype() != DataType::Float32
+        || graph.value(*prefix).dtype() != DataType::Float32
         || graph.outputs().contains(prefix)
     {
         return None;
@@ -967,7 +967,7 @@ fn conv_channel_parts(
         let width = end.checked_sub(start)?;
         if width == 0
             || !width.is_multiple_of(4)
-            || graph.value(*part).dtype != DataType::Float32
+            || graph.value(*part).dtype() != DataType::Float32
             || logical_shape(graph, *part).ok()? != [1, 1, width]
         {
             return None;
@@ -1006,7 +1006,7 @@ fn conv_part_reshape(
         || reshape.has_runtime_artifact()
         || !reshape.attributes.is_empty()
         || !graph.is_constant_initializer(*shape)
-        || graph.value(*output).dtype != DataType::Float32
+        || graph.value(*output).dtype() != DataType::Float32
     {
         return None;
     }
@@ -1094,7 +1094,7 @@ fn recurrent_gate_transposes(graph: &Graph) -> Result<HashMap<ValueId, (ValueId,
                     != Some(&[0, 1, 3, 2, 4])
                 || [*source, *transposed, gate]
                     .iter()
-                    .any(|&id| graph.value(id).dtype != DataType::Float32)
+                    .any(|&id| graph.value(id).dtype() != DataType::Float32)
             {
                 continue;
             }
@@ -1239,7 +1239,7 @@ fn match_valid_tokens_mask(
         return None;
     };
     if !graph.inputs().contains(vt_id)
-        || graph.value(*vt_id).dtype != DataType::Int64
+        || graph.value(*vt_id).dtype() != DataType::Int64
         || logical_shape(graph, *vt_id).ok().as_deref() != Some(&[1])
     {
         return None;
@@ -1291,7 +1291,7 @@ fn match_conv_valid_indices(
     };
     let check_pair = |vt: ValueId, offs: ValueId| -> Option<ValueId> {
         if !graph.inputs().contains(&vt)
-            || graph.value(vt).dtype != DataType::Int64
+            || graph.value(vt).dtype() != DataType::Int64
             || logical_shape(graph, vt).ok().as_deref() != Some(&[1])
         {
             return None;
@@ -1699,7 +1699,7 @@ fn simplify_single_token_valid_prefix(graph: &mut Graph) {
     let is_named_valid_tokens = |g: &Graph, id: ValueId| -> bool {
         g.inputs().contains(&id)
             && g.value(id).name.as_deref() == Some("valid_tokens")
-            && g.value(id).dtype == DataType::Int64
+            && g.value(id).dtype() == DataType::Int64
             && logical_shape(g, id).ok().as_deref() == Some(&[1])
     };
     let mut la_rewires: Vec<(NodeId, usize, ValueId)> = Vec::new();
@@ -2014,7 +2014,7 @@ fn compile_graph(
             }
             let right = node.inputs[1].expect("validated Gemm right input");
             let info = candidate.value(right);
-            let mut shape = info.shape.clone();
+            let mut shape = info.shape().to_vec();
             if shape.len() != 2 {
                 return Err(unsupported(
                     &node,
@@ -2022,7 +2022,7 @@ fn compile_graph(
                 ));
             }
             shape.swap(0, 1);
-            let transposed = candidate.create_value(info.dtype, shape);
+            let transposed = candidate.create_value(info.dtype(), shape);
             let transpose = Node::new(id, "Transpose", vec![Some(right)], vec![transposed]);
             candidate.insert_node(transpose);
             node.op_type = "MatMul".into();
@@ -2103,7 +2103,7 @@ fn compile_graph(
         .inputs()
         .iter()
         .chain(graph.outputs())
-        .any(|&id| graph.value(id).dtype == DataType::Bool)
+        .any(|&id| graph.value(id).dtype() == DataType::Bool)
     {
         return Err(invalid(
             "whole graph BOOL masks use internal word storage and cannot be boundary tensors",
@@ -2154,7 +2154,7 @@ fn compile_graph(
         {
             continue;
         }
-        let dtype = graph.value(*data).dtype;
+        let dtype = graph.value(*data).dtype();
         let narrow = packed_update_casts.contains_key(updates);
         if !matches!(
             (dtype, narrow),
@@ -2410,7 +2410,7 @@ fn compile_graph(
         {
             continue;
         }
-        let packed_bytes = if graph.value(id).dtype == DataType::Uint8 {
+        let packed_bytes = if graph.value(id).dtype() == DataType::Uint8 {
             let shape = logical_shape(graph, id)?;
             match shape.as_slice() {
                 &[bytes] if bytes > chunk_limit => Some(bytes),
@@ -2815,7 +2815,7 @@ fn compile_graph(
             else {
                 continue;
             };
-            if graph.value(*w).dtype != DataType::Uint8 {
+            if graph.value(*w).dtype() != DataType::Uint8 {
                 continue;
             }
             let Ok(in_shape) = logical_shape(graph, *x) else {
@@ -2889,8 +2889,8 @@ fn compile_graph(
             else {
                 continue;
             };
-            if graph.value(*x).dtype != DataType::Float32
-                || graph.value(*out).dtype != DataType::Float32
+            if graph.value(*x).dtype() != DataType::Float32
+                || graph.value(*out).dtype() != DataType::Float32
                 || graph.value(*w).producer().is_some()
             {
                 continue;
@@ -2908,7 +2908,7 @@ fn compile_graph(
                 continue;
             }
             if node.op_type == onnx_runtime_ir::packed_matmul::OP
-                && graph.value(*w).dtype == DataType::Uint8
+                && graph.value(*w).dtype() == DataType::Uint8
                 && let Ok(meta) = onnx_runtime_ir::dequantize_packed::Metadata::from_node(node)
                 && meta.format() == onnx_runtime_ir::dequantize_packed::Format::Q8_0
                 && meta.dtype() == DataType::Float32
@@ -2920,7 +2920,7 @@ fn compile_graph(
                 q8_by_act.entry((*x, depth)).or_default().push(nid);
             } else if node.op_type == onnx_runtime_ir::packed_matmul::HALF_OP
                 && matches!(
-                    graph.value(*w).dtype,
+                    graph.value(*w).dtype(),
                     DataType::BFloat16 | DataType::Float16
                 )
                 && let Ok(([n, k], _)) = onnx_runtime_ir::packed_matmul::half_metadata(node)
@@ -3149,7 +3149,7 @@ fn compile_graph(
                     || conv_node
                         .input_values()
                         .chain(conv_node.output_values())
-                        .any(|vid| graph.value(vid).dtype != DataType::Float32)
+                        .any(|vid| graph.value(vid).dtype() != DataType::Float32)
                 {
                     continue;
                 }
@@ -3626,7 +3626,7 @@ fn compile_graph(
                 let Some(pg_out) = pg_node.outputs[0] else {
                     continue;
                 };
-                if graph.value(pg_out).dtype != DataType::Float32 {
+                if graph.value(pg_out).dtype() != DataType::Float32 {
                     continue;
                 }
                 let Some(act_id) = pg_node.inputs[0] else {
@@ -3757,7 +3757,7 @@ fn compile_graph(
         if node
             .input_values()
             .chain(node.output_values())
-            .any(|id| graph.value(id).dtype != DataType::Float32)
+            .any(|id| graph.value(id).dtype() != DataType::Float32)
         {
             continue;
         }
@@ -3934,7 +3934,7 @@ fn compile_graph(
                 }
                 if wb
                     .input_values()
-                    .any(|vid| graph.value(vid).dtype != DataType::Float32)
+                    .any(|vid| graph.value(vid).dtype() != DataType::Float32)
                 {
                     continue;
                 }
@@ -3959,7 +3959,7 @@ fn compile_graph(
                         && !sn.has_runtime_artifact()
                         && let [Some(raw_scale), Some(sh)] = sn.inputs.as_slice()
                         && graph.is_constant_initializer(*sh)
-                        && graph.value(*raw_scale).dtype == DataType::Float32
+                        && graph.value(*raw_scale).dtype() == DataType::Float32
                         && scale_ready(*raw_scale)
                         && let Ok(rt) = tensor(graph, *raw_scale)
                         && (rt.shape() == [1, 1, 1, fusion.streams * fusion.width]
@@ -4078,7 +4078,7 @@ fn compile_graph(
             else {
                 continue;
             };
-            let dtype = graph.value(*data).dtype;
+            let dtype = graph.value(*data).dtype();
             let narrow = packed_update_casts.contains_key(updates);
             if !matches!(
                 (dtype, narrow),
@@ -4178,8 +4178,8 @@ fn compile_graph(
             let vis = graph.node(vis_id);
             let attn = graph.node(attn_id);
             if !is_drift_op(vis, super::visibility::OP)
-                || graph.value(src_indices).dtype != DataType::Int64
-                || graph.value(vis_out).dtype != DataType::Bool
+                || graph.value(src_indices).dtype() != DataType::Int64
+                || graph.value(vis_out).dtype() != DataType::Bool
             {
                 continue;
             }
@@ -4237,8 +4237,8 @@ fn compile_graph(
             && is_drift_op(node, super::visibility::OP)
             && let ([Some(source)], [Some(output)]) =
                 (node.inputs.as_slice(), node.outputs.as_slice())
-            && graph.value(*source).dtype == DataType::Int64
-            && graph.value(*output).dtype == DataType::Bool
+            && graph.value(*source).dtype() == DataType::Int64
+            && graph.value(*output).dtype() == DataType::Bool
             && let [1, 1, width] = logical_shape(graph, *output)?.as_slice()
             && (1025..=1_048_576).contains(width)
             && width.is_multiple_of(4)
@@ -4542,7 +4542,7 @@ fn compile_graph(
             let facts = ids
                 .iter()
                 .zip(&shapes)
-                .map(|(&vid, shape)| TensorMetadata::new(graph.value(vid).dtype, shape, true))
+                .map(|(&vid, shape)| TensorMetadata::new(graph.value(vid).dtype(), shape, true))
                 .collect::<Vec<_>>();
             let scores = bind_value(graph, &mut builder, &mut values, router.scores)?;
             let mut pg_inputs = Vec::with_capacity(ids.len());
@@ -5007,7 +5007,7 @@ MAIN_FUNCTION($0) {{
                 &upd_a,
                 &upd_b,
                 &[shape, idx_shape, upd_shape],
-                graph.value(*da).dtype,
+                graph.value(*da).dtype(),
                 exp_a,
                 exp_b,
                 report_invalid,
@@ -5226,7 +5226,7 @@ MAIN_FUNCTION($0) {{
                 slot == 0
                     && crate::packed_matmul::accepts_graph(projection)
                     && matches!(projection.inputs.as_slice(), [Some(_), Some(weights)]
-                        if graph.value(*weights).dtype == DataType::Uint8)
+                        if graph.value(*weights).dtype() == DataType::Uint8)
             });
             if recurrent_value || packed_projection {
                 let backing =
@@ -5293,7 +5293,7 @@ MAIN_FUNCTION($0) {{
             if node
                 .input_values()
                 .chain(node.output_values())
-                .any(|id| graph.value(id).dtype != DataType::Float32)
+                .any(|id| graph.value(id).dtype() != DataType::Float32)
             {
                 return Err(unsupported(
                     node,
@@ -5478,7 +5478,7 @@ MAIN_FUNCTION($0) {{
             if node
                 .input_values()
                 .chain(node.output_values())
-                .any(|id| graph.value(id).dtype != DataType::Float32)
+                .any(|id| graph.value(id).dtype() != DataType::Float32)
             {
                 return Err(unsupported(
                     node,
@@ -5771,14 +5771,14 @@ MAIN_FUNCTION($0) {{
                 .get(3)
                 .copied()
                 .flatten()
-                .is_some_and(|id| graph.value(id).dtype == DataType::Bool);
+                .is_some_and(|id| graph.value(id).dtype() == DataType::Bool);
             if node.inputs.iter().enumerate().any(|(slot, id)| {
                 id.is_some_and(|id| {
-                    graph.value(id).dtype != DataType::Float32 && !(slot == 3 && bool_mask)
+                    graph.value(id).dtype() != DataType::Float32 && !(slot == 3 && bool_mask)
                 })
             }) || node
                 .output_values()
-                .any(|id| graph.value(id).dtype != DataType::Float32)
+                .any(|id| graph.value(id).dtype() != DataType::Float32)
             {
                 return Err(unsupported(
                     node,
@@ -5788,7 +5788,7 @@ MAIN_FUNCTION($0) {{
             let flat_caches = [1, 2].map(|slot| {
                 let id = node.inputs.get(slot).copied().flatten()?;
                 if let Some(&src) = packed_cache_casts.get(&id) {
-                    match graph.value(src).dtype {
+                    match graph.value(src).dtype() {
                         DataType::Float8E4M3FN => Some(crate::attention::FlatCache::PackedF8E4M3),
                         _ => Some(crate::attention::FlatCache::PackedF16),
                     }
@@ -5891,7 +5891,7 @@ MAIN_FUNCTION($0) {{
                 (node.inputs.as_slice(), node.outputs.as_slice())
             && [*start, *limit, *delta, *output]
                 .into_iter()
-                .all(|value| graph.value(value).dtype == DataType::Int64)
+                .all(|value| graph.value(value).dtype() == DataType::Int64)
             && [*start, *limit, *delta]
                 .into_iter()
                 .all(|value| logical_shape(graph, value).is_ok_and(|shape| shape.is_empty()))
@@ -5933,9 +5933,9 @@ MAIN_FUNCTION($0) {{
             .ok_or_else(|| unsupported(node, "invalid TopK signature"))?;
             let expected = logical_shape(graph, *selected)?;
             if logical_shape(graph, *indices)? != expected
-                || graph.value(*scores).dtype != DataType::Float32
-                || graph.value(*selected).dtype != DataType::Float32
-                || graph.value(*indices).dtype != DataType::Int64
+                || graph.value(*scores).dtype() != DataType::Float32
+                || graph.value(*selected).dtype() != DataType::Float32
+                || graph.value(*indices).dtype() != DataType::Int64
             {
                 return Err(unsupported(
                     node,
@@ -5981,7 +5981,7 @@ MAIN_FUNCTION($0) {{
         {
             let shape = logical_shape(graph, *input)?;
             if shape.contains(&0) {
-                if graph.value(*input).dtype != DataType::Float32 {
+                if graph.value(*input).dtype() != DataType::Float32 {
                     return Err(unsupported(node, "empty Pad requires FP32 input"));
                 }
                 let result = emit_pad(graph, &mut builder, node, None, &shape, *output, opset)?;
@@ -6019,8 +6019,8 @@ MAIN_FUNCTION($0) {{
             && node.overload.is_empty()
             && !node.has_runtime_artifact()
             && matches!(node.inputs.as_slice(), [Some(data), Some(indices)]
-                if graph.value(*data).dtype == DataType::Float32
-                    && graph.value(*indices).dtype == DataType::Int64
+                if graph.value(*data).dtype() == DataType::Float32
+                    && graph.value(*indices).dtype() == DataType::Int64
                     && !graph.is_constant_initializer(*indices));
         let projection_view = node
             .inputs
@@ -6090,8 +6090,8 @@ MAIN_FUNCTION($0) {{
             let bank_shape = logical_shape(graph, *bank)?;
             let index_shape = logical_shape(graph, *indices)?;
             let facts = [
-                TensorMetadata::new(graph.value(*bank).dtype, &bank_shape, true),
-                TensorMetadata::new(graph.value(*indices).dtype, &index_shape, true),
+                TensorMetadata::new(graph.value(*bank).dtype(), &bank_shape, true),
+                TensorMetadata::new(graph.value(*indices).dtype(), &index_shape, true),
             ];
             let (packed, indices, first_row) = match (chunked.get(bank), inputs.as_slice()) {
                 (Some((parts, first_row)), [indices]) => (parts.as_slice(), indices, *first_row),
@@ -6113,14 +6113,14 @@ MAIN_FUNCTION($0) {{
                     first_row,
                     compact.get(bank),
                     &facts,
-                    graph.value(*output).dtype,
+                    graph.value(*output).dtype(),
                     &logical_shape(graph, *output)?,
                     expected,
                 )
                 .map_err(|error| unsupported(node, error))?,
             )
         } else if crate::packed_grouped::accepts_graph(node) {
-            if graph.value(*output).dtype != DataType::Float32 {
+            if graph.value(*output).dtype() != DataType::Float32 {
                 return Err(unsupported(node, "packed projection requires FLOAT output"));
             }
             let ids = node.input_values().collect::<Vec<_>>();
@@ -6131,7 +6131,7 @@ MAIN_FUNCTION($0) {{
             let facts = ids
                 .iter()
                 .zip(&shapes)
-                .map(|(&id, shape)| TensorMetadata::new(graph.value(id).dtype, shape, true))
+                .map(|(&id, shape)| TensorMetadata::new(graph.value(id).dtype(), shape, true))
                 .collect::<Vec<_>>();
             let shared_down_vals = fused_grouped_shared_downs
                 .remove(&id)
@@ -6170,7 +6170,7 @@ MAIN_FUNCTION($0) {{
             continue;
         } else if runtime_gather
             && let [Some(data), Some(indices)] = node.inputs.as_slice()
-            && graph.value(*output).dtype == DataType::Float32
+            && graph.value(*output).dtype() == DataType::Float32
         {
             Some(
                 crate::gather::emit_checked(
@@ -6192,11 +6192,11 @@ MAIN_FUNCTION($0) {{
             && !node.has_runtime_artifact()
             && let [Some(data), Some(indices)] = node.inputs.as_slice()
             && matches!(
-                graph.value(*data).dtype,
+                graph.value(*data).dtype(),
                 DataType::Float32 | DataType::Int64
             )
-            && graph.value(*indices).dtype == DataType::Int64
-            && graph.value(*output).dtype == graph.value(*data).dtype
+            && graph.value(*indices).dtype() == DataType::Int64
+            && graph.value(*output).dtype() == graph.value(*data).dtype()
         {
             let shape = logical_shape(graph, *indices)?;
             if shape != logical_shape(graph, *output)? {
@@ -6212,7 +6212,7 @@ MAIN_FUNCTION($0) {{
                     &inputs,
                     &logical_shape(graph, *data)?,
                     &shape,
-                    graph.value(*data).dtype,
+                    graph.value(*data).dtype(),
                     expected,
                 )
                 .map_err(|error| unsupported(node, error))?,
@@ -6222,16 +6222,16 @@ MAIN_FUNCTION($0) {{
             && !node.has_runtime_artifact()
             && let [Some(data), Some(indices), Some(updates)] = node.inputs.as_slice()
             && matches!(
-                graph.value(*data).dtype,
+                graph.value(*data).dtype(),
                 DataType::Float32
                     | DataType::Float16
                     | DataType::BFloat16
                     | DataType::Float8E4M3FN
                     | DataType::Int64
             )
-            && graph.value(*indices).dtype == DataType::Int64
-            && graph.value(*updates).dtype == graph.value(*data).dtype
-            && graph.value(*output).dtype == graph.value(*data).dtype
+            && graph.value(*indices).dtype() == DataType::Int64
+            && graph.value(*updates).dtype() == graph.value(*data).dtype()
+            && graph.value(*output).dtype() == graph.value(*data).dtype()
         {
             let shape = logical_shape(graph, *data)?;
             if shape != logical_shape(graph, *output)? {
@@ -6266,7 +6266,7 @@ MAIN_FUNCTION($0) {{
                     &inputs[0],
                     &inputs[1],
                     &[shape, logical_shape(graph, index_source)?, update_shape],
-                    graph.value(*data).dtype,
+                    graph.value(*data).dtype(),
                     expected,
                     report_invalid,
                     packed_update_casts.contains_key(updates),
@@ -6278,7 +6278,7 @@ MAIN_FUNCTION($0) {{
                     version,
                     &inputs,
                     &[shape, logical_shape(graph, index_source)?, update_shape],
-                    graph.value(*data).dtype,
+                    graph.value(*data).dtype(),
                     expected,
                     report_invalid,
                     packed_update_casts.contains_key(updates),
@@ -6385,7 +6385,7 @@ fn bind_value(
         return Err(invalid(format!(
             "whole-graph value {id:?} {:?} {:?} {:?} has no bound Drift value: {source}",
             value.name,
-            value.dtype,
+            value.dtype(),
             value.tensor_shape(),
         )));
     };
@@ -6484,7 +6484,7 @@ fn aligned_wire(shape: &[usize], output: &[usize]) -> Option<[i32; 4]> {
 
 pub(super) fn tensor(graph: &Graph, id: ValueId) -> Result<Tensor> {
     let shape = logical_shape(graph, id)?;
-    match graph.value(id).dtype {
+    match graph.value(id).dtype() {
         DataType::Float32 => {
             let shape = wire_shape(&shape).ok_or_else(|| {
                 invalid(format!(
@@ -6593,7 +6593,7 @@ fn packed_scatter_casts(graph: &Graph, aliased_outputs: &[bool]) -> HashMap<Valu
             else {
                 return None;
             };
-            let narrow_dtype = graph.value(*data).dtype;
+            let narrow_dtype = graph.value(*data).dtype();
             let align = match narrow_dtype {
                 DataType::Float16 => 8,
                 DataType::Float8E4M3FN => 16,
@@ -6601,7 +6601,7 @@ fn packed_scatter_casts(graph: &Graph, aliased_outputs: &[bool]) -> HashMap<Valu
             };
             if [data, updates, output]
                 .into_iter()
-                .any(|&id| graph.value(id).dtype != narrow_dtype)
+                .any(|&id| graph.value(id).dtype() != narrow_dtype)
                 || graph.outputs().contains(updates)
                 || graph.uses(*updates).as_slice() != [(node.id, 2)]
             {
@@ -6614,7 +6614,7 @@ fn packed_scatter_casts(graph: &Graph, aliased_outputs: &[bool]) -> HashMap<Valu
                 return None;
             };
             if target != updates
-                || graph.value(*source).dtype != DataType::Float32
+                || graph.value(*source).dtype() != DataType::Float32
                 || cast.has_runtime_artifact()
                 || !cast.overload.is_empty()
                 || crate::cast::cast_target(cast, graph.effective_opset(cast)?)
@@ -6681,8 +6681,8 @@ fn scatter_index_expand(
     else {
         return None;
     };
-    if graph.value(*input).dtype != DataType::Int64
-        || graph.value(*expanded).dtype != DataType::Int64
+    if graph.value(*input).dtype() != DataType::Int64
+        || graph.value(*expanded).dtype() != DataType::Int64
     {
         return None;
     }
@@ -6847,7 +6847,7 @@ fn l2_square_reduction(
     if !graph.is_constant_initializer(epsilon)
         || [x, square_value, sum, shifted, norm, out]
             .into_iter()
-            .any(|id| graph.value(id).dtype != DataType::Float32)
+            .any(|id| graph.value(id).dtype() != DataType::Float32)
     {
         return None;
     }
@@ -6957,7 +6957,7 @@ fn emit_static_fill(
     output: ValueId,
 ) -> Result<Value> {
     let shape = logical_shape(graph, output)?;
-    let dtype = graph.value(output).dtype;
+    let dtype = graph.value(output).dtype();
     let invalid_value = || unsupported(node, "fill requires a matching static shape and one value");
     let vector = match dtype {
         DataType::Int64 => {
@@ -7074,8 +7074,8 @@ fn emit_view(
         .ok_or_else(|| unsupported(node, "missing data input"))?;
     let shape = logical_shape(graph, input_id)?;
     let expected = logical_shape(graph, output)?;
-    let dtype = graph.value(input_id).dtype;
-    if dtype != graph.value(output).dtype
+    let dtype = graph.value(input_id).dtype();
+    if dtype != graph.value(output).dtype()
         || !matches!(dtype, DataType::Float32 | DataType::Bool | DataType::Int64)
     {
         return Err(unsupported(
@@ -7335,7 +7335,7 @@ fn emit_pad(
     opset: u64,
 ) -> Result<Value> {
     use onnx_runtime_ir::Attribute;
-    if graph.value(output).dtype != DataType::Float32
+    if graph.value(output).dtype() != DataType::Float32
         || opset < 11
         || shape.len() > 4
         || !(2..=if opset >= 18 { 4 } else { 3 }).contains(&node.inputs.len())
@@ -7467,9 +7467,9 @@ fn emit_selection(
     use crate::SelectOp;
     let types: Vec<_> = node
         .input_values()
-        .map(|id| graph.value(id).dtype)
+        .map(|id| graph.value(id).dtype())
         .collect();
-    let output_type = graph.value(output).dtype;
+    let output_type = graph.value(output).dtype();
     let word_predicate = matches!(
         (op, types.as_slice(), output_type),
         (
@@ -7605,7 +7605,7 @@ fn match_flat_stream_rms(
             .all(|name| matches!(name.as_str(), "axis" | "epsilon" | "stash_type"))
         || [input, expanded, scale, normalized, output]
             .into_iter()
-            .any(|id| graph.value(id).dtype != DataType::Float32)
+            .any(|id| graph.value(id).dtype() != DataType::Float32)
     {
         return None;
     }
@@ -7707,7 +7707,7 @@ fn unwrap_private_channel_slice(
         let rank = src_shape.len();
         if rank < 2
             || src_shape[..rank - 1].iter().any(|&d| d != 1)
-            || graph.value(src).dtype != DataType::Float32
+            || graph.value(src).dtype() != DataType::Float32
             || (*axis != -1 && *axis != (rank - 1) as i64)
             || *start < 0
             || *start % 4 != 0
@@ -7767,7 +7767,7 @@ fn match_gated_rms(graph: &Graph, matcher: &MatchSession<'_>, node: &Node) -> Op
         || shape.last() != Some(&channels)
         || [input, scale, gate, output]
             .into_iter()
-            .any(|id| graph.value(id).dtype != DataType::Float32)
+            .any(|id| graph.value(id).dtype() != DataType::Float32)
         || logical_shape(graph, gate).ok()? != shape
         || logical_shape(graph, output).ok()? != shape
     {
@@ -7859,8 +7859,8 @@ fn match_q8_swiglu_pair(
             let output = capture_value(&matched, "out")?;
             if gn != un
                 || gk != uk
-                || graph.value(gw).dtype != DataType::Uint8
-                || graph.value(uw).dtype != DataType::Uint8
+                || graph.value(gw).dtype() != DataType::Uint8
+                || graph.value(uw).dtype() != DataType::Uint8
             {
                 return Ok(true);
             }
@@ -8030,7 +8030,7 @@ fn match_recurrent_gates(
                 && src_shape[0] == 1
                 && src_shape[1] == seq
                 && src_shape[2] >= *end as usize
-                && graph.value(src).dtype == DataType::Float32
+                && graph.value(src).dtype() == DataType::Float32
             {
                 skipped.push(sl.id);
                 return (src, *start as i32);
@@ -8064,7 +8064,7 @@ fn match_recurrent_gates(
             for (sp_slot, sp_val, mult_val) in [(0u32, *ma, *mb), (1u32, *mb, *ma)] {
                 if !private_to(sp_val, mul.id, sp_slot)
                     || logical_shape(graph, mult_val).ok().as_deref() != Some(&[heads])
-                    || graph.value(mult_val).dtype != DataType::Float32
+                    || graph.value(mult_val).dtype() != DataType::Float32
                 {
                     continue;
                 }
@@ -8092,8 +8092,8 @@ fn match_recurrent_gates(
                 for (a_slot, a_val, dt_val) in [(0u32, *aa, *ab), (1u32, *ab, *aa)] {
                     if logical_shape(graph, dt_val).ok().as_deref() != Some(&[heads])
                         || logical_shape(graph, a_val).ok().as_deref() != Some(&[1, seq, heads])
-                        || graph.value(dt_val).dtype != DataType::Float32
-                        || graph.value(a_val).dtype != DataType::Float32
+                        || graph.value(dt_val).dtype() != DataType::Float32
+                        || graph.value(a_val).dtype() != DataType::Float32
                     {
                         continue;
                     }
@@ -8135,7 +8135,7 @@ fn match_recurrent_gates(
             && sig.attributes.is_empty()
             && let [Some(raw_b)] = sig.inputs.as_slice()
             && logical_shape(graph, *raw_b).ok().as_deref() == Some(&[1, seq, heads])
-            && graph.value(*raw_b).dtype == DataType::Float32
+            && graph.value(*raw_b).dtype() == DataType::Float32
         {
             b_skipped.push(sig.id);
             let (src, off) = unwrap_slice(*raw_b, sig.id, 0, &mut b_skipped);
@@ -8222,7 +8222,7 @@ fn match_q8_split_gate(
     else {
         return None;
     };
-    if graph.value(*w).dtype != DataType::Uint8 || graph.outputs().contains(proj_out) {
+    if graph.value(*w).dtype() != DataType::Uint8 || graph.outputs().contains(proj_out) {
         return None;
     }
     let in_shape = logical_shape(graph, *x).ok()?;
@@ -8411,9 +8411,9 @@ fn match_q8_vector_input_gate(
     else {
         return None;
     };
-    if graph.value(*weights).dtype != DataType::Uint8
-        || graph.value(*mul_out).dtype != DataType::Float32
-        || graph.value(*output).dtype != DataType::Float32
+    if graph.value(*weights).dtype() != DataType::Uint8
+        || graph.value(*mul_out).dtype() != DataType::Float32
+        || graph.value(*output).dtype() != DataType::Float32
         || graph.outputs().contains(mul_out)
         || graph.value(*mul_out).is_graph_input()
         || graph.uses(*mul_out).as_slice() != [(proj.id, 0)]
@@ -8442,8 +8442,8 @@ fn match_q8_vector_input_gate(
         return None;
     };
     if *mo != *mul_out
-        || graph.value(*a).dtype != DataType::Float32
-        || graph.value(*b).dtype != DataType::Float32
+        || graph.value(*a).dtype() != DataType::Float32
+        || graph.value(*b).dtype() != DataType::Float32
         || logical_shape(graph, *a).ok().as_deref() != Some(mul_shape.as_slice())
         || logical_shape(graph, *b).ok().as_deref() != Some(mul_shape.as_slice())
     {
@@ -8578,8 +8578,8 @@ fn match_q8_scalar_gate(
             let x = capture_value(&matched, "x")?;
             let w = capture_value(&matched, "w")?;
             let gate_val = capture_value(&matched, "gate_scalar")?;
-            if graph.value(w).dtype != DataType::Uint8
-                || graph.value(gate_val).dtype != DataType::Float32
+            if graph.value(w).dtype() != DataType::Uint8
+                || graph.value(gate_val).dtype() != DataType::Float32
             {
                 return Ok(true);
             }
@@ -8655,7 +8655,7 @@ fn permuted_sigmoid_gate(
                 || !reshape.attributes.is_empty()
                 || !graph.is_constant_initializer(r2_shape)
                 || [data, output, gate, view].into_iter().any(|value| {
-                    graph.value(value).dtype != DataType::Float32
+                    graph.value(value).dtype() != DataType::Float32
                         || logical_shape(graph, value)
                             .ok()
                             .and_then(|shape| onnx_runtime_ir::checked_numel(&shape))
@@ -8752,7 +8752,7 @@ fn router_projection(
         )
         || !clip.attributes.is_empty()
         || !divide.attributes.is_empty()
-        || graph.value(indices).dtype != DataType::Int64
+        || graph.value(indices).dtype() != DataType::Int64
         || !graph.is_constant_initializer(minimum)
     {
         return None;
@@ -8773,7 +8773,7 @@ fn router_projection(
         || floor <= 0.0
         || [scores, soft, selected, sum, clamped, weights]
             .into_iter()
-            .any(|v| graph.value(v).dtype != DataType::Float32)
+            .any(|v| graph.value(v).dtype() != DataType::Float32)
         || logical_shape(graph, soft).ok()? != [rows, channels]
         || logical_shape(graph, selected).ok()? != [rows, k]
         || logical_shape(graph, sum).ok()? != [rows, 1]
@@ -8828,7 +8828,7 @@ fn packed_head_view(graph: &Graph, input: ValueId) -> Option<(ValueId, [i32; 3])
         || permute.attr("perm").and_then(|attr| attr.as_ints()) != Some(&[0, 1, 3, 2, 4])
         || [input, *permuted, *source]
             .iter()
-            .any(|&id| graph.value(id).dtype != DataType::Float32)
+            .any(|&id| graph.value(id).dtype() != DataType::Float32)
     {
         return None;
     }
@@ -8878,8 +8878,8 @@ fn emit(
         let ([indices], [Some(index_id)]) = (inputs, node.inputs.as_slice()) else {
             return Err(unsupported(node, "index visibility requires one tensor"));
         };
-        if graph.value(*index_id).dtype != DataType::Int64
-            || graph.value(output).dtype != DataType::Bool
+        if graph.value(*index_id).dtype() != DataType::Int64
+            || graph.value(output).dtype() != DataType::Bool
         {
             return Err(unsupported(
                 node,
@@ -8922,7 +8922,7 @@ fn emit(
         if node
             .input_values()
             .chain([output])
-            .any(|id| graph.value(id).dtype != DataType::Float32)
+            .any(|id| graph.value(id).dtype() != DataType::Float32)
         {
             return Err(unsupported(node, "stream mix requires FP32 tensors"));
         }
@@ -8962,7 +8962,7 @@ fn emit(
             || node
                 .input_values()
                 .chain([output])
-                .any(|id| graph.value(id).dtype != DataType::Float32)
+                .any(|id| graph.value(id).dtype() != DataType::Float32)
         {
             return Err(unsupported(
                 node,
@@ -8987,12 +8987,12 @@ fn emit(
                 "packed projection requires an activation and a weight",
             ));
         };
-        if graph.value(*x).dtype != DataType::Float32
+        if graph.value(*x).dtype() != DataType::Float32
             || !matches!(
-                graph.value(*w).dtype,
+                graph.value(*w).dtype(),
                 DataType::Uint8 | DataType::BFloat16 | DataType::Float16
             )
-            || graph.value(output).dtype != DataType::Float32
+            || graph.value(output).dtype() != DataType::Float32
         {
             return Err(unsupported(
                 node,
@@ -9005,7 +9005,7 @@ fn emit(
             activation,
             weights,
             &logical_shape(graph, *x)?,
-            (graph.value(*w).dtype, &logical_shape(graph, *w)?),
+            (graph.value(*w).dtype(), &logical_shape(graph, *w)?),
             &logical_shape(graph, output)?,
             subgroup,
             projection_view,
@@ -9021,13 +9021,13 @@ fn emit(
         && let ([input], [Some(source)]) = (inputs, node.inputs.as_slice())
     {
         let shape = logical_shape(graph, *source)?;
-        if target != graph.value(output).dtype || shape != logical_shape(graph, output)? {
+        if target != graph.value(output).dtype() || shape != logical_shape(graph, output)? {
             return Err(unsupported(
                 node,
                 "Cast type or shape differs from the declaration",
             ));
         }
-        let dtype = graph.value(*source).dtype;
+        let dtype = graph.value(*source).dtype();
         if dtype == target {
             return Ok(input.clone());
         }
@@ -9090,11 +9090,11 @@ fn emit(
         let ([input], Some(data)) = (inputs, node.input_values().next()) else {
             return Err(unsupported(node, "expected one data operand for reduction"));
         };
-        let dtype = graph.value(data).dtype;
+        let dtype = graph.value(data).dtype();
         if spec.graph_int64_scan() {
             let shape = logical_shape(graph, data)?;
             if dtype != DataType::Int64
-                || graph.value(output).dtype != dtype
+                || graph.value(output).dtype() != dtype
                 || shape != logical_shape(graph, output)?
             {
                 return Err(unsupported(
@@ -9107,7 +9107,7 @@ fn emit(
                 .emit_graph_int64_scan(builder, input, &shape, axis)
                 .map_err(|error| unsupported(node, error));
         }
-        if graph.value(output).dtype != dtype
+        if graph.value(output).dtype() != dtype
             || !(dtype == DataType::Float32
                 || (dtype == DataType::Int64 && spec.graph_int64_extreme()))
         {
@@ -9156,9 +9156,9 @@ fn emit(
         };
     }
     if node.op_type == "Concat" && version >= 4 && node.attributes.len() == 1 {
-        let dtype = graph.value(output).dtype;
+        let dtype = graph.value(output).dtype();
         if !matches!(dtype, DataType::Float32 | DataType::Int64 | DataType::Bool)
-            || node.input_values().any(|id| graph.value(id).dtype != dtype)
+            || node.input_values().any(|id| graph.value(id).dtype() != dtype)
         {
             return Err(unsupported(
                 node,
@@ -9210,7 +9210,7 @@ fn emit(
     {
         return Ok(result);
     }
-    if graph.value(output).dtype == DataType::Int64
+    if graph.value(output).dtype() == DataType::Int64
         && let Some(code) = crate::bitwise::integer_arithmetic(node, version)
             .map(|(code, _)| code)
             .or_else(|| {
@@ -9224,7 +9224,7 @@ fn emit(
         };
         if [*a, *b]
             .into_iter()
-            .any(|id| graph.value(id).dtype != DataType::Int64)
+            .any(|id| graph.value(id).dtype() != DataType::Int64)
         {
             return Err(unsupported(node, "INT64 arithmetic needs INT64 operands"));
         }
@@ -9259,7 +9259,7 @@ fn emit(
     if node
         .input_values()
         .chain([output])
-        .any(|id| graph.value(id).dtype != DataType::Float32)
+        .any(|id| graph.value(id).dtype() != DataType::Float32)
     {
         return Err(unsupported(node, "this operator requires FP32 tensors"));
     }
@@ -9620,7 +9620,7 @@ fn mapped_weight_slots(graph: &Graph) -> Vec<usize> {
         .filter_map(|(slot, &id)| {
             (graph.initializers().contains_key(&id)
                 || matches!(
-                    graph.value(id).dtype,
+                    graph.value(id).dtype(),
                     DataType::Uint8
                         | DataType::BFloat16
                         | DataType::Float16
@@ -9660,14 +9660,14 @@ fn discover_host_alias_pairs(graph: &Graph) -> Vec<(usize, usize, ValueId)> {
         if graph.outputs().contains(data) || graph.consumers(*data).as_slice() != [prod_id] {
             continue;
         }
-        let dtype = graph.value(*data).dtype;
+        let dtype = graph.value(*data).dtype();
         let align = match dtype {
             DataType::Float32 => 4usize,
             DataType::Float16 => 8,
             DataType::Float8E4M3FN => 16,
             _ => continue,
         };
-        if graph.value(out_id).dtype != dtype || graph.value(*updates).dtype != dtype {
+        if graph.value(out_id).dtype() != dtype || graph.value(*updates).dtype() != dtype {
             continue;
         }
         let Some(shape) = graph.value(*data).tensor_shape() else {
@@ -9880,10 +9880,10 @@ impl SymbolicGraph {
                         actual.shape
                     ))
                 })?;
-            if !actual.present || actual.dtype != port.dtype {
+            if !actual.present || actual.dtype != port.dtype() {
                 return Err(invalid(format!(
                     "whole graph input {slot} requires a present {:?} tensor",
-                    port.dtype
+                    port.dtype()
                 )));
             }
             for (&fact, &extent) in shape.iter().zip(actual.shape) {
@@ -9918,13 +9918,13 @@ impl SymbolicGraph {
     fn specialize(&self, bindings: &HashMap<onnx_runtime_ir::SymbolId, usize>) -> Result<Graph> {
         let mut graph = self.graph.clone();
         for value in graph.values.values_mut() {
-            for dim in &mut value.shape {
-                if let onnx_runtime_ir::Dim::Symbolic(symbol) = dim
-                    && let Some(&extent) = bindings.get(symbol)
-                {
-                    *dim = onnx_runtime_ir::Dim::Static(extent);
-                }
-            }
+            value.map_shape_dims(|dim| match dim {
+                onnx_runtime_ir::Dim::Symbolic(symbol) => bindings
+                    .get(&symbol)
+                    .copied()
+                    .map_or(dim, onnx_runtime_ir::Dim::Static),
+                other => other,
+            });
         }
         if graph.values.values().any(|v| {
             v.tensor_shape()
@@ -10209,7 +10209,7 @@ fn prepare_graph_kernel(
         ports
             .iter()
             .map(|&id| {
-                let dtype = graph.value(id).dtype;
+                let dtype = graph.value(id).dtype();
                 let shape = logical_shape(graph, id)?;
                 let bytes = onnx_runtime_ir::checked_expected_bytes(dtype, &shape)
                     .ok_or_else(|| invalid("whole graph boundary byte size overflows"))?;
@@ -10281,8 +10281,8 @@ fn prepare_graph_kernel(
             for (input_port, output_port) in [(4, 1), (5, 2)] {
                 if let Some((past, present, input, output)) =
                     boundary_pair(node, input_port, output_port)
-                    && graph.value(past).dtype == DataType::Float32
-                    && graph.value(present).dtype == DataType::Float32
+                    && graph.value(past).dtype() == DataType::Float32
+                    && graph.value(present).dtype() == DataType::Float32
                     && let (Ok(past_shape), Ok(present_shape)) =
                         (logical_shape(graph, past), logical_shape(graph, present))
                     && let ([pb, ph, pl, pw], [nb, nh, nl, nw]) =

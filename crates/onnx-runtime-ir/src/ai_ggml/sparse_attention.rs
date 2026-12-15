@@ -24,7 +24,7 @@ fn dimensions(
 }
 
 fn dtype(graph: &Graph, id: ValueId, port: &str, accepted: &[DataType]) -> Result<(), String> {
-    let actual = graph.value(id).dtype;
+    let actual = graph.value(id).dtype();
     if !accepted.contains(&actual) {
         return Err(format!("{port} has type {actual:?}; provide {accepted:?}"));
     }
@@ -37,7 +37,7 @@ fn reshape(graph: &mut Graph, id: ValueId, shape: &[i64], dtype: DataType) -> Va
 }
 
 fn cast(graph: &mut Graph, id: ValueId, to: DataType) -> ValueId {
-    if graph.value(id).dtype == to {
+    if graph.value(id).dtype() == to {
         return id;
     }
     emit_node(
@@ -56,7 +56,7 @@ fn gather(graph: &mut Graph, data: ValueId, indices: ValueId, axis: i64) -> Valu
         "Gather",
         13,
         vec![Some(data), Some(indices)],
-        graph.value(data).dtype,
+        graph.value(data).dtype(),
         [("axis", Attribute::Int(axis))],
     )
 }
@@ -113,7 +113,7 @@ pub(super) fn lower_indexer(graph: &mut Graph, node: &Node) -> Result<Node, Stri
     }
     let keys = ms[2];
     let expected = [streams, keys, depth];
-    let k = if graph.value(*k).dtype == DataType::Uint8 {
+    let k = if graph.value(*k).dtype() == DataType::Uint8 {
         if node
             .attributes
             .keys()
@@ -244,7 +244,7 @@ fn expand(graph: &mut Graph, src: ValueId, shape: &[usize]) -> ValueId {
         "Expand",
         13,
         vec![Some(src), Some(shape)],
-        graph.value(src).dtype,
+        graph.value(src).dtype(),
         [],
     )
 }
@@ -459,7 +459,7 @@ pub(super) fn lower_mask(graph: &mut Graph, node: &Node) -> Result<Node, String>
         "TopKMask mask",
         &[DataType::Float16, DataType::Float32],
     )?;
-    let result_type = graph.value(*mask).dtype;
+    let result_type = graph.value(*mask).dtype();
     dtype(
         graph,
         *output,
@@ -586,7 +586,7 @@ pub(super) fn lower_rows(graph: &mut Graph, node: &Node) -> Result<Node, String>
         return Err("TopKRows group_size must be from 1 through 32".into());
     }
     let list = node.op_type == super::TOP_K_ROWS;
-    let result_type = graph.value(*output).dtype;
+    let result_type = graph.value(*output).dtype();
     dtype(
         graph,
         *output,

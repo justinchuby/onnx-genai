@@ -363,7 +363,7 @@ type_test (float[1] X) => ({spelling}[1] C) {{
         );
         let model = assert_print_stable(&source);
         assert_eq!(
-            model.graph.value(model.graph.outputs()[0]).dtype,
+            model.graph.value(model.graph.outputs()[0]).dtype(),
             expected,
             "dtype spelling {spelling}"
         );

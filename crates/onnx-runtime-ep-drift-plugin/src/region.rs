@@ -151,7 +151,7 @@ fn instruction(graph: &Graph, node: &Node) -> Option<Instruction> {
     let opset = graph.effective_opset(node)?;
     let fp32_shape = |id| {
         let value = graph.try_value(id)?;
-        if value.dtype != DataType::Float32 {
+        if value.dtype() != DataType::Float32 {
             return None;
         }
         as_static_shape(value.tensor_shape()?)
@@ -381,7 +381,7 @@ impl OptimizationPass for FuseCastViews {
                 let intermediate = cast.input_values().next()?;
                 let metadata = graph.try_value(intermediate)?;
                 let id = metadata.producer()?;
-                if metadata.dtype != DataType::Int64
+                if metadata.dtype() != DataType::Int64
                     || metadata.is_graph_output()
                     || captured.contains(&intermediate)
                     || graph.consumers(intermediate) != [cast.id]
@@ -400,7 +400,7 @@ impl OptimizationPass for FuseCastViews {
                 let data_info = graph.try_value(*data)?;
                 let output_id = cast.output_values().next()?;
                 let output_info = graph.try_value(output_id)?;
-                if data_info.dtype != DataType::Int64 || output_info.dtype != DataType::Float32 {
+                if data_info.dtype() != DataType::Int64 || output_info.dtype() != DataType::Float32 {
                     return None;
                 }
                 let shape = as_static_shape(data_info.tensor_shape()?)?;
@@ -457,7 +457,7 @@ impl OptimizationPass for FuseCompareSelect {
                 };
                 let metadata = graph.try_value(*condition)?;
                 let compare = graph.node(metadata.producer()?);
-                if metadata.dtype != DataType::Bool
+                if metadata.dtype() != DataType::Bool
                     || metadata.is_graph_output()
                     || captured.contains(condition)
                     || graph.consumers(*condition) != [select.id]
@@ -616,7 +616,7 @@ fn cast_import(
         || !is_cast_view(cast)
         || cast.has_runtime_artifact()
         || cast.outputs.as_slice() != [Some(operand)]
-        || value.dtype != DataType::Float32
+        || value.dtype() != DataType::Float32
         || value.is_graph_output()
         || captured.contains(&operand)
     {
@@ -634,7 +634,7 @@ fn cast_import(
         return None;
     };
     let raw = graph.try_value(*source)?;
-    if raw.dtype != DataType::Int64
+    if raw.dtype() != DataType::Int64
         || graph.is_constant_initializer(*source)
         || raw.producer().is_some_and(|id| internal.contains(&id))
     {
@@ -802,7 +802,7 @@ pub(super) fn compile(
     if node.inputs.iter().zip(&dimensions).any(|(value, port)| {
         value
             .and_then(|id| graph.try_value(id))
-            .is_none_or(|input| input.dtype != port.dtype())
+            .is_none_or(|input| input.dtype() != port.dtype())
     }) {
         return Err(invalid());
     }
@@ -811,7 +811,7 @@ pub(super) fn compile(
         .iter()
         .map(|output| {
             let value = graph.try_value((*output)?)?;
-            if value.dtype != DataType::Float32 {
+            if value.dtype() != DataType::Float32 {
                 return None;
             }
             as_static_shape(value.tensor_shape()?)

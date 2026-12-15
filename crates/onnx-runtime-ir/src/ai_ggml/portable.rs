@@ -36,7 +36,7 @@ pub fn lower_portable_body(body: &mut Graph, lowered: Node) -> Option<()> {
         let mut indices = *indices;
         if batch > 0 {
             let mut index_shape = body.value(indices).tensor_shape()?.clone();
-            if body.value(indices).dtype != DataType::Int64 {
+            if body.value(indices).dtype() != DataType::Int64 {
                 let cast_indices = body.create_value(DataType::Int64, index_shape.clone());
                 let mut cast = Node::new(last.id, "Cast", vec![Some(indices)], vec![cast_indices]);
                 cast.version = Some(29);

@@ -137,7 +137,7 @@ fn cold(source: &AdmittedWeightSource, authored: &MptSource, embeds: bool) -> gg
             .find(|id| built.graph.value(**id).name.as_deref() == Some(name))
             .unwrap();
         assert_eq!(
-            built.graph.value(*id).dtype,
+            built.graph.value(*id).dtype(),
             DataType::Int32,
             "{} {name}",
             authored.label
@@ -149,7 +149,7 @@ fn cold(source: &AdmittedWeightSource, authored: &MptSource, embeds: bool) -> gg
         .iter()
         .find(|id| built.graph.value(**id).name.as_deref() == Some("present_position_history"))
         .unwrap();
-    assert_eq!(built.graph.value(*history).dtype, DataType::Int32);
+    assert_eq!(built.graph.value(*history).dtype(), DataType::Int32);
     for layer in 0..2 {
         for (kind, role) in [
             ("key", onnx_genai_metadata::StatePortRole::Key),

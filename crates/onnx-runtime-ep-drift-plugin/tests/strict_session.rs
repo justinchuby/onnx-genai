@@ -368,7 +368,7 @@ fn packed_expert_projection() -> anyhow::Result<()> {
                 graph.add_input(weights_up);
                 let decoded_up =
                     graph.create_value(DataType::Float32, static_shape([groups, columns, k]));
-                let shape = graph.value(output).shape.clone();
+                let shape = graph.value(output).shape().to_vec();
                 let gate = graph.create_value(DataType::Float32, shape.clone());
                 let up = graph.create_value(DataType::Float32, shape.clone());
                 let activated = graph.create_value(DataType::Float32, shape);
@@ -552,8 +552,8 @@ fn packed_expert_projection() -> anyhow::Result<()> {
                 use onnx_runtime_optimizer::quantized_grouped::QuantizedGroupedFusion;
 
                 let mut mismatch = graph.clone();
-                mismatch.value_mut(x).shape[0] = Dim::Static(1);
-                mismatch.value_mut(indices).shape[0] = Dim::Static(2);
+                mismatch.value_mut(x).set_dim(0, Dim::Static(1));
+                mismatch.value_mut(indices).set_dim(0, Dim::Static(2));
                 let group = mismatch
                     .nodes
                     .values()
@@ -20633,12 +20633,12 @@ fn strict_whole_partition() -> anyhow::Result<()> {
     let provider = Arc::new(provider);
     let mut dynamic = graph(4, "Mul");
     for value in dynamic.values.values_mut() {
-        value.shape[0] = Dim::Symbolic(onnx_runtime_ir::SymbolId(0));
+        value.set_dim(0, Dim::Symbolic(onnx_runtime_ir::SymbolId(0)));
     }
     let shape = dynamic.create_value(DataType::Int64, static_shape([2]));
     let output = dynamic.create_value(
         DataType::Float32,
-        dynamic.value(dynamic.outputs()[0]).shape.clone(),
+        dynamic.value(dynamic.outputs()[0]).shape().to_vec(),
     );
     dynamic.insert_node(Node::new(
         NodeId(2),

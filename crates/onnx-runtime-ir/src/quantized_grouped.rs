@@ -54,9 +54,9 @@ pub fn recognize_packed(
         || g.effective_opset(root) != Some(29)
         || root.attributes.len() != 1
         || root.attr("transB").and_then(Attribute::as_int) != Some(1)
-        || g.value(*a).dtype != DataType::Float32
-        || g.value(*y).dtype != DataType::Float32
-        || !matches!(g.value(*idx).dtype, DataType::Int32 | DataType::Int64)
+        || g.value(*a).dtype() != DataType::Float32
+        || g.value(*y).dtype() != DataType::Float32
+        || !matches!(g.value(*idx).dtype(), DataType::Int32 | DataType::Int64)
     {
         return Err("expected transposed FLOAT GroupedMatMul with integer routes and no bias");
     }
@@ -129,9 +129,9 @@ pub fn recognize_packed(
         || output_lanes != lanes
         || *output_width != n
         || metadata.dtype() != DataType::Float32
-        || g.value(*w).dtype != DataType::Float32
+        || g.value(*w).dtype() != DataType::Float32
         || shape(*w).as_deref() != Some(metadata.shape())
-        || g.value(*packed).dtype != DataType::Uint8
+        || g.value(*packed).dtype() != DataType::Uint8
         || shape(*packed).as_deref() != Some(&[metadata.packed_bytes()])
     {
         return Err("packed expert bank or grouped projection shapes are incompatible");

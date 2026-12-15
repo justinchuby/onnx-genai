@@ -36,11 +36,11 @@ pub(super) fn lower(graph: &mut Graph, node: &Node) -> Result<Node, String> {
         ));
     };
     let add = node.op_type == ACC;
-    let dtype = graph.value(*base).dtype;
+    let dtype = graph.value(*base).dtype();
     let target = graph.value(*output);
     if !(dtype == DataType::Float32 || (!add && dtype == DataType::Int32))
-        || graph.value(*update).dtype != dtype
-        || (target.dtype != dtype && target.dtype != DataType::Undefined)
+        || graph.value(*update).dtype() != dtype
+        || (target.dtype() != dtype && target.dtype() != DataType::Undefined)
     {
         return Err(format!(
             "{} tensors must share FLOAT, or INT32 for Set",

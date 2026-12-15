@@ -41,17 +41,17 @@ fn candidate(graph: &Graph, root: &Node) -> std::result::Result<Candidate, &'sta
         }
     }
     let mut dtypes = vec![
-        graph.value(x).dtype,
-        graph.value(weight).dtype,
-        graph.value(routes).dtype,
+        graph.value(x).dtype(),
+        graph.value(weight).dtype(),
+        graph.value(routes).dtype(),
     ];
     if let Some(bias) = bias {
-        dtypes.push(graph.value(bias).dtype);
+        dtypes.push(graph.value(bias).dtype());
     }
     op.validate_dtypes(&dtypes).map_err(
         |_| "grouped operands must retain matching supported floating dtypes and integer routes",
     )?;
-    if graph.value(*output).dtype != graph.value(x).dtype {
+    if graph.value(*output).dtype() != graph.value(x).dtype() {
         return Err("grouped output dtype must match activation; preserve source dtype");
     }
     let mut bypassed = Vec::new();
@@ -90,7 +90,7 @@ fn candidate(graph: &Graph, root: &Node) -> std::result::Result<Candidate, &'sta
         else {
             return Err("bank Transpose requires declared source and output rank-three geometry");
         };
-        if source.dtype != target.dtype
+        if source.dtype() != target.dtype()
             || source_shape.len() != 3
             || target_shape.len() != 3
             || [source_shape[0], source_shape[2], source_shape[1]].as_slice()
@@ -339,7 +339,7 @@ mod tests {
             match protection {
                 0 => {
                     let y =
-                        graph.create_value(DataType::Float32, graph.value(weight).shape.clone());
+                        graph.create_value(DataType::Float32, graph.value(weight).shape().to_vec());
                     graph.insert_node(Node::new(
                         NodeId(0),
                         "Identity",
@@ -353,7 +353,7 @@ mod tests {
                     let condition = graph.create_value(DataType::Bool, static_shape([]));
                     graph.add_input(condition);
                     let y =
-                        graph.create_value(DataType::Float32, graph.value(weight).shape.clone());
+                        graph.create_value(DataType::Float32, graph.value(weight).shape().to_vec());
                     let owner = graph.insert_node(Node::new(
                         NodeId(0),
                         "If",
@@ -365,7 +365,7 @@ mod tests {
                     let captured = body.create_named_value(
                         "bank_0",
                         DataType::Float32,
-                        graph.value(weight).shape.clone(),
+                        graph.value(weight).shape().to_vec(),
                     );
                     body.add_output(captured);
                     graph.subgraphs.insert((owner, "then_branch".into()), body);
@@ -400,16 +400,16 @@ mod tests {
                 }
                 5 => {
                     let w = graph.node(root).inputs[1].unwrap();
-                    graph.value_mut(w).dtype = DataType::Float64;
+                    graph.value_mut(w).set_dtype(DataType::Float64);
                 }
                 6 => {
                     let w = graph.node(root).inputs[1].unwrap();
-                    graph.value_mut(w).shape = static_shape([3, 5]);
+                    graph.value_mut(w).set_shape(static_shape([3, 5]));
                 }
                 7 => {
                     let w = graph.node(root).inputs[1].unwrap();
                     let s = graph.intern_symbol("unknown_width");
-                    graph.value_mut(w).shape[1] = Dim::Symbolic(s);
+                    graph.value_mut(w).set_dim(1, Dim::Symbolic(s));
                 }
                 _ => {
                     graph.node_mut(transpose).inputs.push(None);
@@ -432,8 +432,8 @@ mod tests {
         let (mut graph, root, original, nodes) = fixture(false, false, 1);
         let symbol = Dim::Symbolic(graph.intern_symbol("bank_axis"));
         let out = graph.node(root).inputs[1].unwrap();
-        graph.value_mut(original).shape[2] = symbol;
-        graph.value_mut(out).shape[1] = symbol;
+        graph.value_mut(original).set_dim(2, symbol);
+        graph.value_mut(out).set_dim(1, symbol);
         run(&mut graph);
         assert_eq!(graph.node(root).inputs[1], Some(original));
         assert!(graph.try_node(nodes[0]).is_none());

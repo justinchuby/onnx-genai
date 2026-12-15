@@ -5984,7 +5984,7 @@ fn request_static_decoder_from(
         .unwrap();
     let producer = graph.value(logits).producer().unwrap();
     let mut node = graph.node(producer).clone();
-    let original = graph.create_value(DataType::Float32, graph.value(logits).shape.clone());
+    let original = graph.create_value(DataType::Float32, graph.value(logits).shape().to_vec());
     *node
         .outputs
         .iter_mut()
@@ -6007,7 +6007,7 @@ fn request_static_decoder_from(
     let concat = graph.value(present_key).producer().unwrap();
     let current = graph.node(concat).inputs[1].unwrap();
     let conditioned_current =
-        graph.create_value(DataType::Float32, graph.value(current).shape.clone());
+        graph.create_value(DataType::Float32, graph.value(current).shape().to_vec());
     insert_op(
         &mut graph,
         "Add",
@@ -6046,7 +6046,7 @@ fn request_static_decoder_from(
         &[("keepdims", Attribute::Int(0))],
     );
     let conditioned_logits =
-        graph.create_value(DataType::Float32, graph.value(logits).shape.clone());
+        graph.create_value(DataType::Float32, graph.value(logits).shape().to_vec());
     insert_op(
         &mut graph,
         "Add",
@@ -6065,7 +6065,7 @@ fn request_static_decoder_from(
         let features = graph.create_named_value(
             "checkpoint_features",
             DataType::Float32,
-            graph.value(logits).shape.clone(),
+            graph.value(logits).shape().to_vec(),
         );
         insert_op(&mut graph, "Identity", vec![logits], features, &[]);
         graph.add_output(features);
@@ -6592,7 +6592,7 @@ fn request_static_recurrent_snapshots_refuse_mixed_conditioning_before_writes() 
         .map(|(id, _)| id)
         .unwrap();
     let cast = graph.node(cast_node).outputs[0].unwrap();
-    let raw = graph.create_value(DataType::Float32, graph.value(cast).shape.clone());
+    let raw = graph.create_value(DataType::Float32, graph.value(cast).shape().to_vec());
     let mut node = graph.node(cast_node).clone();
     node.outputs[0] = Some(raw);
     graph.replace_node(cast_node, node);
@@ -6676,7 +6676,7 @@ fn automatic_parameter_decoder(
         .find(|&id| graph.value(id).name.as_deref() == Some("logits"))
         .unwrap();
     let producer = graph.value(logits).producer().unwrap();
-    let scalar = graph.create_value(DataType::Float32, graph.value(logits).shape.clone());
+    let scalar = graph.create_value(DataType::Float32, graph.value(logits).shape().to_vec());
     let mut node = graph.node(producer).clone();
     *node
         .outputs
@@ -6693,11 +6693,11 @@ fn automatic_parameter_decoder(
             2f32.to_le_bytes().to_vec(),
         ))),
     );
-    let second = graph.create_value(DataType::Float32, graph.value(scalar).shape.clone());
+    let second = graph.create_value(DataType::Float32, graph.value(scalar).shape().to_vec());
     insert_op(&mut graph, "Mul", vec![scalar, two], second, &[]);
-    let mut shape = graph.value(logits).shape.clone();
+    let mut shape = graph.value(logits).shape().to_vec();
     *shape.last_mut().unwrap() = Dim::Static(2);
-    graph.value_mut(logits).shape = shape.clone();
+    graph.value_mut(logits).set_shape(shape.clone());
     let activation = graph.create_value(DataType::Float32, shape);
     insert_op(
         &mut graph,
@@ -6755,7 +6755,7 @@ fn automatic_parameter_decoder(
     let activation = if dtype == DataType::Float32 {
         activation
     } else {
-        let cast = graph.create_value(dtype, graph.value(activation).shape.clone());
+        let cast = graph.create_value(dtype, graph.value(activation).shape().to_vec());
         insert_op(
             &mut graph,
             "Cast",
@@ -6768,7 +6768,7 @@ fn automatic_parameter_decoder(
     let projected = if dtype == DataType::Float32 {
         logits
     } else {
-        graph.create_value(dtype, graph.value(logits).shape.clone())
+        graph.create_value(dtype, graph.value(logits).shape().to_vec())
     };
     insert_op(
         &mut graph,
@@ -7372,7 +7372,7 @@ fn automatic_two_parameter_decoder(
         .find(|&id| graph.value(id).name.as_deref() == Some("logits"))
         .unwrap();
     let producer = graph.value(logits).producer().unwrap();
-    let scalar = graph.create_value(DataType::Float32, graph.value(logits).shape.clone());
+    let scalar = graph.create_value(DataType::Float32, graph.value(logits).shape().to_vec());
     let mut node = graph.node(producer).clone();
     *node
         .outputs
@@ -7389,11 +7389,11 @@ fn automatic_two_parameter_decoder(
             2f32.to_le_bytes().to_vec(),
         ))),
     );
-    let second = graph.create_value(DataType::Float32, graph.value(scalar).shape.clone());
+    let second = graph.create_value(DataType::Float32, graph.value(scalar).shape().to_vec());
     insert_op(&mut graph, "Mul", vec![scalar, two], second, &[]);
-    let mut shape = graph.value(logits).shape.clone();
+    let mut shape = graph.value(logits).shape().to_vec();
     *shape.last_mut().unwrap() = Dim::Static(2);
-    graph.value_mut(logits).shape = shape.clone();
+    graph.value_mut(logits).set_shape(shape.clone());
     let activation = graph.create_value(DataType::Float32, shape);
     insert_op(
         &mut graph,
@@ -7451,7 +7451,7 @@ fn automatic_two_parameter_decoder(
     let activation = if dtype == DataType::Float32 {
         activation
     } else {
-        let cast = graph.create_value(dtype, graph.value(activation).shape.clone());
+        let cast = graph.create_value(dtype, graph.value(activation).shape().to_vec());
         insert_op(
             &mut graph,
             "Cast",
@@ -7464,7 +7464,7 @@ fn automatic_two_parameter_decoder(
     let projected = if dtype == DataType::Float32 {
         logits
     } else {
-        graph.create_value(dtype, graph.value(logits).shape.clone())
+        graph.create_value(dtype, graph.value(logits).shape().to_vec())
     };
     insert_op(
         &mut graph,
@@ -7485,7 +7485,7 @@ fn automatic_two_parameter_decoder(
 
     // The second physical target is an ordinary identity projection with its
     // own retained source provenance. Both targets execute in the same graph.
-    let first_output = graph.create_value(dtype, graph.value(projected).shape.clone());
+    let first_output = graph.create_value(dtype, graph.value(projected).shape().to_vec());
     let producer = graph.value(projected).producer().unwrap();
     let mut node = graph.node(producer).clone();
     *node
@@ -7924,7 +7924,7 @@ fn governed_external_file_native_loader_preserves_warm_decoder_values() -> anyho
     let logits = graph.create_named_value(
         "logits",
         DataType::Float32,
-        graph.value(raw_logits).shape.clone(),
+        graph.value(raw_logits).shape().to_vec(),
     );
     let bias = graph.create_named_value("external_bias", DataType::Float32, static_shape([1]));
     graph.set_initializer(

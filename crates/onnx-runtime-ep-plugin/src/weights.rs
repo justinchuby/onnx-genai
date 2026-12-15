@@ -77,8 +77,8 @@ impl WeightPlan {
                     "fusion initializer {value:?} also has a node producer; remove the producer before binding immutable storage"
                 ));
             }
-            if metadata.dtype != tensor.dtype
-                || onnx_runtime_ir::as_static_shape(&metadata.shape).as_deref()
+            if metadata.dtype() != tensor.dtype
+                || onnx_runtime_ir::as_static_shape(metadata.shape()).as_deref()
                     != Some(tensor.dims.as_slice())
             {
                 return Err(format!(

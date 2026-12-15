@@ -494,7 +494,7 @@ fn main() -> anyhow::Result<()> {
             packed.push(serde_json::json!({
                 "domain": node.domain,
                 "op": node.op_type,
-                "inputs": node.inputs.iter().map(|id| id.map(|id| serde_json::json!({"name":graph.value(id).name,"shape":format!("{:?}",graph.value(id).shape),"dtype":format!("{:?}",graph.value(id).dtype)}))).collect::<Vec<_>>(),
+                "inputs": node.inputs.iter().map(|id| id.map(|id| serde_json::json!({"name":graph.value(id).name,"shape":format!("{:?}",graph.value(id).shape()),"dtype":format!("{:?}",graph.value(id).dtype())}))).collect::<Vec<_>>(),
                 "attributes": attributes,
                 "stream_decoded_rows": node.attr("_nxrt_stream_decoded_rows").and_then(onnx_runtime_ir::Attribute::as_int),
             }));
@@ -528,7 +528,7 @@ fn main() -> anyhow::Result<()> {
                 prefixes
                     .iter()
                     .any(|prefix| name.starts_with(prefix))
-                    .then(|| serde_json::json!({"name":name,"dtype":format!("{:?}",value.dtype)}))
+                    .then(|| serde_json::json!({"name":name,"dtype":format!("{:?}",value.dtype())}))
             })
             .collect::<Vec<_>>()
     };

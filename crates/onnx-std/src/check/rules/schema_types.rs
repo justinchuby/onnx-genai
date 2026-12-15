@@ -85,7 +85,7 @@ fn check_graph_type_constraints(
                 continue;
             }
             if let Some(expected) = concrete_tensor_dtype(type_param) {
-                if value.dtype != expected {
+                if value.dtype() != expected {
                     violations.push(node_violation(
                         rule_id,
                         graph_name,
@@ -95,7 +95,7 @@ fn check_graph_type_constraints(
                             type_param,
                             expected,
                             value_label(value_id, value.name.as_deref()),
-                            value.dtype
+                            value.dtype()
                         ),
                     ));
                 }
@@ -108,7 +108,7 @@ fn check_graph_type_constraints(
             else {
                 continue;
             };
-            if !constraint.allowed.contains(&value.dtype) {
+            if !constraint.allowed.contains(&value.dtype()) {
                 violations.push(node_violation(
                     rule_id,
                     graph_name,
@@ -116,7 +116,7 @@ fn check_graph_type_constraints(
                     format!(
                         "type parameter '{}' does not allow {:?} for value '{}'",
                         type_param,
-                        value.dtype,
+                        value.dtype(),
                         value_label(value_id, value.name.as_deref())
                     ),
                 ));
@@ -124,10 +124,10 @@ fn check_graph_type_constraints(
             }
             match bindings.entry(type_param) {
                 std::collections::hash_map::Entry::Vacant(entry) => {
-                    entry.insert(value.dtype);
+                    entry.insert(value.dtype());
                 }
                 std::collections::hash_map::Entry::Occupied(entry)
-                    if *entry.get() != value.dtype =>
+                    if *entry.get() != value.dtype() =>
                 {
                     violations.push(node_violation(
                         rule_id,
@@ -137,7 +137,7 @@ fn check_graph_type_constraints(
                             "type parameter '{}' is bound to both {:?} and {:?}",
                             type_param,
                             entry.get(),
-                            value.dtype
+                            value.dtype()
                         ),
                     ));
                 }
@@ -260,14 +260,14 @@ fn check_graph_initializer_types(graph: &Graph, rule_id: &str) -> Vec<Violation>
                     value_name: format!("<value#{}>", value_id.0),
                 },
             }),
-            Some(value) if value.dtype != initializer.dtype() => violations.push(Violation {
+            Some(value) if value.dtype() != initializer.dtype() => violations.push(Violation {
                 rule_id: rule_id.to_string(),
                 severity: Severity::Error,
                 message: format!(
                     "initializer '{}' has dtype {:?} but its declared value type is {:?}",
                     value_label(value_id, value.name.as_deref()),
                     initializer.dtype(),
-                    value.dtype
+                    value.dtype()
                 ),
                 location: ViolationLocation::Value {
                     value_name: value_label(value_id, value.name.as_deref()),
@@ -275,7 +275,7 @@ fn check_graph_initializer_types(graph: &Graph, rule_id: &str) -> Vec<Violation>
             }),
             Some(value)
                 if graph.value_shape_is_known(value_id)
-                    && initializer_shape_mismatch(&value.shape, initializer.dims()) =>
+                    && initializer_shape_mismatch(value.shape(), initializer.dims()) =>
             {
                 violations.push(Violation {
                     rule_id: rule_id.to_string(),
@@ -284,7 +284,7 @@ fn check_graph_initializer_types(graph: &Graph, rule_id: &str) -> Vec<Violation>
                         "initializer '{}' has shape {:?} but its declared value shape is {:?}",
                         value_label(value_id, value.name.as_deref()),
                         initializer.dims(),
-                        value.shape
+                        value.shape()
                     ),
                     location: ViolationLocation::Value {
                         value_name: value_label(value_id, value.name.as_deref()),

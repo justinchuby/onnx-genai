@@ -56,18 +56,18 @@ pub fn recognize(
     };
     let codes_value = graph.value(codes);
     let scale_value = graph.value(scale);
-    if !matches!(codes_value.dtype, DataType::Int8 | DataType::Uint8)
+    if !matches!(codes_value.dtype(), DataType::Int8 | DataType::Uint8)
         || codes_value.tensor_shape() != data_value.tensor_shape()
-        || scale_value.dtype != DataType::Float32
+        || scale_value.dtype() != DataType::Float32
         || scale_value.rank() != Some(0)
-        || data_value.dtype != DataType::Float32
+        || data_value.dtype() != DataType::Float32
         || !matches!(
-            graph.value(*indices).dtype,
+            graph.value(*indices).dtype(),
             DataType::Int32 | DataType::Int64
         )
         || zero.is_some_and(|id| {
             let z = graph.value(id);
-            z.dtype != codes_value.dtype || z.rank() != Some(0)
+            z.dtype() != codes_value.dtype() || z.rank() != Some(0)
         })
     {
         return Err(
@@ -121,7 +121,7 @@ mod tests {
             "decoded data has other uses",
         );
         let mut per_axis = g.clone();
-        per_axis.value_mut(s).shape = static_shape([4]);
+        per_axis.value_mut(s).set_shape(static_shape([4]));
         assert!(recognize(&per_axis, per_axis.node(root), &|_| false).is_err());
         let y2 = g.create_named_value("y2", DataType::Float32, static_shape([4]));
         g.insert_node(Node::new(

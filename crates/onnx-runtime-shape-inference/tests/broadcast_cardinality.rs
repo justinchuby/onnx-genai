@@ -63,7 +63,7 @@ fn anonymous_cardinality_broadcast_keeps_independent_extents_across_growth_and_r
     for unknown_input_rank in [false, true] {
         let (mut graph, producers, inputs, output) = cardinality_graph(unknown_input_rank);
         infer(&mut graph).unwrap();
-        let symbol = |value| match graph.value(value).shape[1] {
+        let symbol = |value| match graph.value(value).shape()[1] {
             Dim::Symbolic(symbol) => symbol,
             other => panic!("expected unknown cardinality, got {other:?}"),
         };
@@ -109,7 +109,7 @@ fn anonymous_cardinality_broadcast_keeps_independent_extents_across_growth_and_r
                 Ok(expected) => {
                     infer(&mut concrete).unwrap();
                     assert_eq!(
-                        concrete.value(output).shape,
+                        concrete.value(output).shape(),
                         expected.into_iter().map(Dim::Static).collect::<Vec<_>>(),
                         "unknown_input_rank={unknown_input_rank}: {a} versus {b}"
                     );
@@ -171,7 +171,7 @@ fn concat_nonconcat_axes_retain_actual_symbol_equalities_and_reject_unit_mismatc
             if left_extent == right_extent {
                 infer(&mut concrete).unwrap();
                 assert_eq!(
-                    concrete.value(output).shape,
+                    concrete.value(output).shape(),
                     vec![Dim::Static(left_extent), Dim::Static(8)]
                 );
             } else {

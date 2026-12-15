@@ -20,7 +20,7 @@
 use std::fmt::Write as _;
 
 use onnx_runtime_ir::{
-    Attribute, DataType, Dim, Graph, NodeId, Shape, ValueId, WeightRef, is_default_domain,
+    Attribute, DataType, Dim, Graph, NodeId, ValueId, WeightRef, is_default_domain,
 };
 
 use crate::model::Model;
@@ -255,15 +255,15 @@ fn is_subgraph_attr(attr: &Attribute) -> bool {
 fn typed_value(graph: &Graph, vid: ValueId) -> String {
     let value = graph.value(vid);
     let ty = if graph.value_shape_is_known(vid) {
-        type_string(value.dtype, &value.shape, graph)
+        type_string(value.dtype(), value.shape(), graph)
     } else {
-        dtype_name(value.dtype).to_string()
+        dtype_name(value.dtype()).to_string()
     };
     format!("{} {}", ty, value_name(graph, vid))
 }
 
 /// `dtype[d0, d1, ...]`, with symbolic dims shown by name.
-fn type_string(dtype: DataType, shape: &Shape, graph: &Graph) -> String {
+fn type_string(dtype: DataType, shape: &[Dim], graph: &Graph) -> String {
     let dims = shape
         .iter()
         .map(|d| dim_string(*d, graph))

@@ -13,8 +13,8 @@ pub(super) fn lower(graph: &mut Graph, node: &Node) -> Result<Node, String> {
         _ => return Err("bind CrossEntropyLossBack inputs DY, X and labels".into()),
     };
     let dims = arithmetic::shape(graph, x, "cross entropy X")?;
-    if graph.value(x).dtype != DataType::Float32
-        || graph.value(labels).dtype != DataType::Float32
+    if graph.value(x).dtype() != DataType::Float32
+        || graph.value(labels).dtype() != DataType::Float32
         || arithmetic::shape(graph, labels, "cross entropy labels")? != dims
     {
         return Err(format!(
@@ -24,7 +24,7 @@ pub(super) fn lower(graph: &mut Graph, node: &Node) -> Result<Node, String> {
     let rows = dims[..dims.len() - 1].iter().product::<usize>() as f32;
     let inputs = if let Some(grad) = grad {
         let value = graph.value(grad);
-        if value.dtype != DataType::Float32
+        if value.dtype() != DataType::Float32
             || !value.tensor_shape().is_some_and(|shape| {
                 shape.is_empty() || (shape.len() == 1 && shape[0].as_static() == Some(1))
             })

@@ -3036,7 +3036,7 @@ pub(super) fn unresolved_output_metadata(
         .map(|slot| match slot {
             None => OutputMetadata::Absent,
             Some(value) => OutputMetadata::Unresolved {
-                dtype: graph.value(*value).dtype,
+                dtype: graph.value(*value).dtype(),
             },
         })
         .collect()

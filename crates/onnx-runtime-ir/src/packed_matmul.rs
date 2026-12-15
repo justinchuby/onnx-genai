@@ -336,8 +336,8 @@ impl PackedMatMul {
         } else {
             [k, n]
         };
-        if as_static_shape(&graph.value(decoded).shape).as_deref() != Some(&[n, k])
-            || as_static_shape(&graph.value(*rhs).shape).as_deref() != Some(&rhs_shape)
+        if as_static_shape(graph.value(decoded).shape()).as_deref() != Some(&[n, k])
+            || as_static_shape(graph.value(*rhs).shape()).as_deref() != Some(&rhs_shape)
         {
             return Err("decoded RHS must be a plain [N,K] to [K,N] transpose");
         }
@@ -346,8 +346,8 @@ impl PackedMatMul {
             block_layout(format).ok_or("device cannot execute this packed GGUF layout")?;
         if (width, bytes) != metadata.format().block()
             || !k.is_multiple_of(width)
-            || graph.value(*weight).dtype != DataType::Uint8
-            || as_static_shape(&graph.value(*weight).shape).as_deref()
+            || graph.value(*weight).dtype() != DataType::Uint8
+            || as_static_shape(graph.value(*weight).shape()).as_deref()
                 != Some(&[metadata.packed_bytes()])
             || require_initializer && !graph.is_constant_initializer(*weight)
         {
@@ -359,12 +359,12 @@ impl PackedMatMul {
         let y = graph.value(*output);
         if !graph.value_type_is_known(*activation)
             || !graph.value_type_is_known(*output)
-            || a.dtype != DataType::Float32
-            || y.dtype != DataType::Float32
+            || a.dtype() != DataType::Float32
+            || y.dtype() != DataType::Float32
         {
             return Err("packed GGUF MatMul requires Float32 activation and result");
         }
-        let Some((Dim::Static(depth), leading)) = a.shape.split_last() else {
+        let Some((Dim::Static(depth), leading)) = a.shape().split_last() else {
             return Err("activation must have known nonzero rank and K");
         };
         if *depth != k {
@@ -400,7 +400,7 @@ fn private_fp32_producer<'a>(
     {
         return Err("decoded weight escapes the MatMul chain");
     }
-    if !graph.value_type_is_known(value) || value_info.dtype != DataType::Float32 {
+    if !graph.value_type_is_known(value) || value_info.dtype() != DataType::Float32 {
         return Err("fused MatMul requires a Float32 intermediate weight path");
     }
     let producer = value_info
@@ -509,8 +509,8 @@ pub fn recognize_half(
     if !matches!(dtype, DataType::Float16 | DataType::BFloat16)
         || *n == 0
         || *k == 0
-        || as_static_shape(&graph.value(cast_output).shape).as_deref() != Some(&[*n, *k])
-        || as_static_shape(&graph.value(*rhs).shape).as_deref() != Some(&rhs_shape)
+        || as_static_shape(graph.value(cast_output).shape()).as_deref() != Some(&[*n, *k])
+        || as_static_shape(graph.value(*rhs).shape()).as_deref() != Some(&rhs_shape)
         || graph.value(*activation).tensor_dtype() != Some(DataType::Float32)
         || graph.value(*output).tensor_dtype() != Some(DataType::Float32)
         || graph

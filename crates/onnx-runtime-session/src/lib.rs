@@ -1776,8 +1776,8 @@ fn io_meta(graph: &onnx_runtime_ir::Graph, values: &[onnx_runtime_ir::ValueId]) 
             let v = graph.value(vid);
             IoMeta {
                 name: v.name.clone().unwrap_or_default(),
-                dtype: v.dtype,
-                shape: v.shape.clone(),
+                dtype: v.dtype(),
+                shape: v.shape().to_vec(),
             }
         })
         .collect()

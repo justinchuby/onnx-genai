@@ -167,7 +167,7 @@ fn recursive_declared_types_unknown_rank_and_dimensions_roundtrip() {
             is_tensor
         );
         if !is_tensor {
-            assert_eq!(graph.value(graph.inputs()[0]).dtype, DataType::Undefined);
+            assert_eq!(graph.value(graph.inputs()[0]).dtype(), DataType::Undefined);
             assert!(!graph.value_type_is_known(graph.inputs()[0]));
         }
     }

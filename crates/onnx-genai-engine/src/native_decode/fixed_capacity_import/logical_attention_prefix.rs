@@ -89,10 +89,10 @@ pub(super) fn lower(graph: &mut Graph, capacity: usize) -> Result<(), String> {
             let index_positions = producer(graph, input(indices, 0)?, "Unsqueeze")?;
             if input(index_positions, 0)? != positions
                 || !matches!(scatter.attributes.get("axis"), Some(Attribute::Int(2)))
-                || graph.value(present).shape.get(2) != Some(&Dim::Static(capacity))
-                || graph.value(present).shape.len() != 4
-                || graph.value(output).shape.len() != 4
-                || graph.value(output).dtype != DataType::Float32
+                || graph.value(present).shape().get(2) != Some(&Dim::Static(capacity))
+                || graph.value(present).shape().len() != 4
+                || graph.value(output).shape().len() != 4
+                || graph.value(output).dtype() != DataType::Float32
                 || graph.value(output).is_graph_output()
                 || graph.num_uses(output) != 1
             {
@@ -105,10 +105,10 @@ pub(super) fn lower(graph: &mut Graph, capacity: usize) -> Result<(), String> {
         verified.push((id, verify_cast(1)?, verify_cast(2)?));
     }
     let (mask, positions) = shared.ok_or("logical prefix has no shared causal mask")?;
-    if graph.value(mask).dtype != DataType::Bool
-        || graph.value(mask).shape.len() != 4
-        || graph.value(positions).dtype != DataType::Int64
-        || graph.value(positions).shape.len() != 2
+    if graph.value(mask).dtype() != DataType::Bool
+        || graph.value(mask).shape().len() != 4
+        || graph.value(positions).dtype() != DataType::Int64
+        || graph.value(positions).shape().len() != 2
     {
         return Err(
             "logical prefix requires rank-four boolean masks and rank-two INT64 positions".into(),
@@ -142,9 +142,9 @@ pub(super) fn lower(graph: &mut Graph, capacity: usize) -> Result<(), String> {
     let active = Dim::Symbolic(graph.intern_symbol("logical_attention_prefix"));
     let slice = |graph: &mut Graph, value, axis_value, axis: usize| {
         let input = graph.value(value);
-        let mut shape = input.shape.clone();
+        let mut shape = input.shape().to_vec();
         shape[axis] = active;
-        let output = graph.create_value(input.dtype, shape);
+        let output = graph.create_value(input.dtype(), shape);
         append(graph, "Slice", &[value, zero, end, axis_value], output);
         output
     };
@@ -154,7 +154,7 @@ pub(super) fn lower(graph: &mut Graph, capacity: usize) -> Result<(), String> {
             let sliced = slice(graph, present, kv_axis, 2);
             let mut cast_node = graph.node(cast).clone();
             cast_node.inputs[0] = Some(sliced);
-            let shape = graph.value(sliced).shape.clone();
+            let shape = graph.value(sliced).shape().to_vec();
             graph
                 .value_mut(output)
                 .set_tensor_facts(DataType::Float32, shape);

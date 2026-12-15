@@ -58,7 +58,7 @@ pub(super) fn lower(graph: &mut Graph, node: &Node) -> Result<Node, String> {
     let ([Some(x), ..], [Some(y)]) = (node.inputs.as_slice(), node.outputs.as_slice()) else {
         return Err("provide hyper-connection inputs and one output".into());
     };
-    let dtype = graph.value(*x).dtype;
+    let dtype = graph.value(*x).dtype();
     if !matches!(dtype, DataType::Float32 | DataType::BFloat16)
         || (node.op_type == DSV4_HC_COMB && dtype != DataType::Float32)
     {
@@ -81,7 +81,7 @@ pub(super) fn lower(graph: &mut Graph, node: &Node) -> Result<Node, String> {
             })
     };
     for port in node.inputs.iter().chain(&node.outputs).flatten() {
-        let actual = graph.value(*port).dtype;
+        let actual = graph.value(*port).dtype();
         if actual != dtype && actual != DataType::Undefined {
             return Err(format!(
                 "{} tensors must share {dtype:?} type",

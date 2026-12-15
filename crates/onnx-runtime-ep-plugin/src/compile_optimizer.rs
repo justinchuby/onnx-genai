@@ -361,8 +361,8 @@ pub(super) fn admit(
     for &value in original.inputs().iter().chain(original.outputs()) {
         let before = original.value(value);
         let after = candidate.value(value);
-        if before.dtype != after.dtype
-            || before.shape != after.shape
+        if before.dtype() != after.dtype()
+            || before.shape() != after.shape()
             || before.declared_type != after.declared_type
         {
             return Err(format!(
@@ -396,7 +396,7 @@ pub(super) fn admit(
                 .is_some()
                 || !ep::node_passes_dtype_filter(node, candidate, entries)
                 || node.output_values().any(|value| {
-                    candidate.value(value).dtype == onnx_runtime_ir::DataType::Undefined
+                    candidate.value(value).dtype() == onnx_runtime_ir::DataType::Undefined
                 })
             {
                 return false;
@@ -412,7 +412,7 @@ pub(super) fn admit(
                         .map(|value| {
                             candidate
                                 .value(value)
-                                .shape
+                                .shape()
                                 .iter()
                                 .map(|dimension| dimension.as_static())
                                 .collect()

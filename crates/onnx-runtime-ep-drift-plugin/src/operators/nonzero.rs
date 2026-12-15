@@ -24,7 +24,7 @@ pub(super) fn claims(node: &Node, graph: &Graph, opset: u64) -> bool {
     let ([Some(input)], [Some(output)]) = (node.inputs.as_slice(), node.outputs.as_slice()) else {
         return false;
     };
-    supports(graph.value(*input).dtype, opset) && graph.value(*output).dtype == DataType::Int64
+    supports(graph.value(*input).dtype(), opset) && graph.value(*output).dtype() == DataType::Int64
 }
 
 fn supports(dtype: DataType, opset: u64) -> bool {

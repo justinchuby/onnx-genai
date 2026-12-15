@@ -1925,7 +1925,7 @@ pub(crate) fn diagnose_native_failure(session: &InferenceSession, error: &str) -
         for (_, node) in session.graph().nodes.iter() {
             if node.op_type == "Gather"
                 && let Some(data) = node.inputs.first().copied().flatten()
-                && session.graph().value(data).dtype == DataType::Int64
+                && session.graph().value(data).dtype() == DataType::Int64
             {
                 return " (native CPU Gather lacks Int64 data support)".to_string();
             }

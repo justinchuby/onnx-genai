@@ -26,7 +26,7 @@ impl TailLayouts {
                 continue;
             };
             if !name.ends_with(".tail")
-                || value.dtype != DataType::Float32
+                || value.dtype() != DataType::Float32
                 || graph.outputs().contains(&past)
             {
                 continue;
@@ -35,8 +35,8 @@ impl TailLayouts {
             let Some(present) = graph.outputs().iter().copied().find(|&id| {
                 let current = graph.value(id);
                 current.name.as_deref() == Some(present_name.as_str())
-                    && current.dtype == value.dtype
-                    && current.shape == value.shape
+                    && current.dtype() == value.dtype()
+                    && current.shape() == value.shape()
             }) else {
                 continue;
             };
@@ -60,7 +60,7 @@ impl TailLayouts {
                 || node.attr("axis").and_then(|v| v.as_int()) != Some(1)
                 || [suffix, joined]
                     .into_iter()
-                    .any(|&id| graph.value(id).dtype != DataType::Float32)
+                    .any(|&id| graph.value(id).dtype() != DataType::Float32)
             {
                 continue;
             }

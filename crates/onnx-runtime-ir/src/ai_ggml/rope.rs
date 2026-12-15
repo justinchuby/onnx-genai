@@ -129,13 +129,13 @@ pub(super) fn lower(graph: &mut Graph, node: &Node) -> Result<Node, String> {
         [factors] => *factors,
         _ => return Err("Rope takes at most three input slots".into()),
     };
-    let dtype = graph.value(*x).dtype;
+    let dtype = graph.value(*x).dtype();
     let target = graph.value(*y);
     if !matches!(
         dtype,
         DataType::Float32 | DataType::Float16 | DataType::BFloat16
-    ) || (target.dtype != dtype && target.dtype != DataType::Undefined)
-        || graph.value(*positions).dtype != DataType::Int32
+    ) || (target.dtype() != dtype && target.dtype() != DataType::Undefined)
+        || graph.value(*positions).dtype() != DataType::Int32
     {
         return Err(
             "Rope requires matching FLOAT, FLOAT16, or BFLOAT16 X and output, with INT32 positions"
@@ -252,7 +252,7 @@ pub(super) fn lower(graph: &mut Graph, node: &Node) -> Result<Node, String> {
     let factor_len = if let Some(id) = factors {
         let shape = shape(graph, id, "frequency factors")?;
         match shape.as_slice() {
-            &[len] if len >= half && graph.value(id).dtype == DataType::Float32 => len,
+            &[len] if len >= half && graph.value(id).dtype() == DataType::Float32 => len,
             _ => {
                 return Err(format!(
                     "Rope frequency factors must be a FLOAT vector with at least {half} elements"

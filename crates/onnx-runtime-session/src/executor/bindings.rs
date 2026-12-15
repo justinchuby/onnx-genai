@@ -61,7 +61,7 @@ pub(super) fn workspace_planning_for_node(
         .iter()
         .map(|input| {
             input
-                .map(|v| graph.value(v).shape.clone())
+                .map(|v| graph.value(v).shape().to_vec())
                 .unwrap_or_default()
         })
         .collect::<Vec<_>>();
@@ -70,7 +70,7 @@ pub(super) fn workspace_planning_for_node(
         .iter()
         .map(|input| {
             input
-                .map(|v| graph.value(v).dtype)
+                .map(|v| graph.value(v).dtype())
                 .unwrap_or(DataType::Undefined)
         })
         .collect::<Vec<_>>();
@@ -1491,7 +1491,7 @@ impl Executor {
                 .zip(&inputs)
                 .map(|(shape, input)| {
                     let dtype = input
-                        .map(|value| graph.value(value).dtype)
+                        .map(|value| graph.value(value).dtype())
                         .unwrap_or(DataType::Undefined);
                     TensorMetadata::new(dtype, shape, input.is_some())
                 })
@@ -2634,7 +2634,7 @@ fn workspace_output_metadata(
                         dtype: bound.dtype,
                         shape: std::borrow::Cow::Owned(bound.shape.clone()),
                     },
-                    _ => OutputMetadata::Unresolved { dtype: spec.dtype },
+                    _ => OutputMetadata::Unresolved { dtype: spec.dtype() },
                 },
                 Some(shape) => {
                     let shape = external
@@ -2645,7 +2645,7 @@ fn workspace_output_metadata(
                         })
                         .map_or(shape, <[usize]>::to_vec);
                     OutputMetadata::Tensor {
-                        dtype: spec.dtype,
+                        dtype: spec.dtype(),
                         shape: std::borrow::Cow::Owned(shape),
                     }
                 }

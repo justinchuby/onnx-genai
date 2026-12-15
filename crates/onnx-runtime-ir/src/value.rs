@@ -9,7 +9,7 @@ use crate::device::DeviceId;
 use crate::dtype::DataType;
 use crate::layout::TensorLayout;
 use crate::node::NodeId;
-use crate::shape::Shape;
+use crate::shape::{Dim, Shape};
 
 /// Unique identifier for a [`Value`] within a [`Graph`](crate::Graph).
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Debug)]
@@ -115,8 +115,8 @@ pub struct Value {
     /// `dtype`/`shape` below are tensor inference facts, not substitutes for this
     /// descriptor. Non-tensor and untyped values use `DataType::Undefined`.
     pub declared_type: Option<TypeProto>,
-    pub dtype: DataType,
-    pub shape: Shape,
+    dtype: DataType,
+    shape: Shape,
     pub(crate) tensor_type_known: bool,
     pub(crate) tensor_shape_known: bool,
     pub layout: TensorLayout,
@@ -195,6 +195,73 @@ impl Value {
         self.producer.is_none()
     }
 
+    /// Raw stored tensor element type (may be `DataType::Undefined` or a
+    /// placeholder when unknown). Prefer [`Self::tensor_dtype`] when
+    /// unknown/container states matter.
+    #[inline]
+    pub const fn dtype(&self) -> DataType {
+        self.dtype
+    }
+
+    /// Raw stored tensor shape dimensions (read-only). Prefer
+    /// [`Self::tensor_shape`] when unknown-rank vs scalar (`[]`) matters.
+    #[inline]
+    pub fn shape(&self) -> &[Dim] {
+        &self.shape
+    }
+
+    /// Set the tensor element type and synchronize its known-type flag
+    /// (`dtype != DataType::Undefined`).
+    #[inline]
+    pub fn set_dtype(&mut self, dtype: DataType) {
+        self.dtype = dtype;
+        self.tensor_type_known = dtype != DataType::Undefined;
+    }
+
+    /// Set a known-rank tensor shape and mark the shape as known.
+    /// An empty `Vec` represents a known scalar (`[]`).
+    #[inline]
+    pub fn set_shape(&mut self, shape: Shape) {
+        self.shape = shape;
+        self.tensor_shape_known = true;
+    }
+
+    /// Update one dimension of a known-rank shape in place.
+    ///
+    /// # Panics
+    /// Panics if the value's rank is unknown or `axis >= self.shape().len()`.
+    #[inline]
+    pub fn set_dim(&mut self, axis: usize, dim: Dim) {
+        assert!(
+            self.tensor_shape_known,
+            "set_dim: cannot update axis {axis} on a value with unknown rank"
+        );
+        self.shape[axis] = dim;
+    }
+
+    /// Transform stored dimensions in place without allocating or altering
+    /// `tensor_shape_known` (used by symbol specialization passes).
+    #[inline]
+    pub fn map_shape_dims(&mut self, mut f: impl FnMut(Dim) -> Dim) {
+        for dim in &mut self.shape {
+            *dim = f(*dim);
+        }
+    }
+
+    /// Clear the tensor element type to `DataType::Undefined` and mark it unknown.
+    #[inline]
+    pub fn clear_dtype(&mut self) {
+        self.dtype = DataType::Undefined;
+        self.tensor_type_known = false;
+    }
+
+    /// Clear the tensor shape and mark its rank as unknown.
+    #[inline]
+    pub fn clear_shape(&mut self) {
+        self.shape.clear();
+        self.tensor_shape_known = false;
+    }
+
     /// Publish resolved tensor metadata together with its known-state flags.
     /// An empty shape here is a known scalar. This does not replace the source
     /// `declared_type`, and container declarations remain non-tensor values.
@@ -228,5 +295,67 @@ impl Value {
                 None | Some(crate::onnx::type_proto::Value::TensorType(_))
             )
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::shape::static_shape;
+
+    #[test]
+    fn dtype_and_shape_mutators_keep_known_flags_in_sync() {
+        let mut value = Value::new(ValueId(0), DataType::Undefined, Vec::new());
+        assert_eq!(value.dtype(), DataType::Undefined);
+        assert_eq!(value.tensor_dtype(), None);
+        assert_eq!(value.tensor_shape(), Some(&Vec::new()));
+
+        value.clear_shape();
+        assert_eq!(value.tensor_shape(), None);
+        assert!(value.shape().is_empty());
+
+        // Setting dtype and shape restores known flags without manual mark_value_* calls.
+        value.set_dtype(DataType::Float16);
+        assert_eq!(value.tensor_dtype(), Some(DataType::Float16));
+        assert_eq!(value.tensor_shape(), None);
+
+        value.set_shape(static_shape([2, 4]));
+        assert_eq!(value.tensor_shape(), Some(&static_shape([2, 4])));
+        assert_eq!(value.shape(), &[Dim::Static(2), Dim::Static(4)]);
+
+        value.set_dim(1, Dim::Static(8));
+        assert_eq!(value.shape(), &[Dim::Static(2), Dim::Static(8)]);
+
+        value.set_dtype(DataType::Undefined);
+        assert_eq!(value.tensor_dtype(), None);
+
+        value.clear_dtype();
+        assert_eq!(value.dtype(), DataType::Undefined);
+        assert_eq!(value.tensor_dtype(), None);
+    }
+
+    #[test]
+    #[should_panic(expected = "unknown rank")]
+    fn set_dim_panics_when_rank_is_unknown() {
+        let mut value = Value::new(ValueId(0), DataType::Float32, static_shape([2, 4]));
+        value.clear_shape();
+        value.set_dim(0, Dim::Static(3));
+    }
+
+    #[test]
+    fn map_shape_dims_updates_in_place_and_preserves_known_flag() {
+        let sym = crate::shape::SymbolId(7);
+        let mut value = Value::new(
+            ValueId(0),
+            DataType::Float32,
+            vec![Dim::Symbolic(sym), Dim::Static(4)],
+        );
+        value.map_shape_dims(|d| if d == Dim::Symbolic(sym) { Dim::Static(16) } else { d });
+        assert_eq!(value.tensor_shape(), Some(&static_shape([16, 4])));
+
+        // Unknown-rank values remain unknown after mapping.
+        value.clear_shape();
+        value.map_shape_dims(|d| d);
+        assert_eq!(value.tensor_shape(), None);
     }
 }

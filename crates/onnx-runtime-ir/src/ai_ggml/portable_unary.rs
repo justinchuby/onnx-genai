@@ -10,7 +10,7 @@ pub fn expand(graph: &mut Graph, node: &Node) -> Option<Node> {
     let ([Some(input)], [Some(output)]) = (node.inputs.as_slice(), node.outputs.as_slice()) else {
         return None;
     };
-    let dtype = graph.value(*input).dtype;
+    let dtype = graph.value(*input).dtype();
     let mut body = Body(graph);
     let x = if dtype == Float32 {
         *input

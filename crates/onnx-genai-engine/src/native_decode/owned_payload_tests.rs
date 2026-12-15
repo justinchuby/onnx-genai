@@ -204,7 +204,8 @@ fn actual_routed_numeric_views_preserve_transposed_and_padded_layouts_under_admi
             })
             .collect::<Vec<_>>();
         for port in ports {
-            *graph.value_mut(port).shape.last_mut().unwrap() = Dim::Static(2);
+            let last = graph.value(port).shape().len() - 1;
+            graph.value_mut(port).set_dim(last, Dim::Static(2));
         }
         let session = InferenceSession::from_graph_with_provider(
             graph,

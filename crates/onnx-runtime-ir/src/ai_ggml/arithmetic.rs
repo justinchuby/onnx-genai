@@ -38,7 +38,7 @@ pub(super) fn validate_output(
     expected: &[usize],
 ) -> Result<(), String> {
     let target = graph.value(output);
-    if (target.dtype != dtype && target.dtype != DataType::Undefined)
+    if (target.dtype() != dtype && target.dtype() != DataType::Undefined)
         || target.tensor_shape().is_some_and(|actual| {
             actual.len() != expected.len()
                 || actual
@@ -93,7 +93,7 @@ pub(super) fn lower(graph: &mut Graph, node: &Node) -> Result<Node, String> {
         let [Some(x)] = node.inputs.as_slice() else {
             return Err("provide Repeat one input X".into());
         };
-        let dtype = graph.value(*x).dtype;
+        let dtype = graph.value(*x).dtype();
         if !matches!(
             dtype,
             DataType::Float32
@@ -120,8 +120,8 @@ pub(super) fn lower(graph: &mut Graph, node: &Node) -> Result<Node, String> {
         let [Some(a), Some(b)] = node.inputs.as_slice() else {
             return Err(format!("provide {} two operands A and B", node.op_type));
         };
-        let lhs = graph.value(*a).dtype;
-        let rhs = graph.value(*b).dtype;
+        let lhs = graph.value(*a).dtype();
+        let rhs = graph.value(*b).dtype();
         let low_precision = matches!(lhs, DataType::Float16 | DataType::BFloat16);
         let dims = if (add_cast || node.op_type == ADD)
             && lhs == DataType::Uint8
@@ -159,7 +159,7 @@ pub(super) fn lower(graph: &mut Graph, node: &Node) -> Result<Node, String> {
                     return Err(format!("packed Add B must have A's logical shape {dims:?}"));
                 }
                 let target = graph.value(*output);
-                if !matches!(target.dtype, DataType::Undefined | DataType::Uint8)
+                if !matches!(target.dtype(), DataType::Undefined | DataType::Uint8)
                     || target.tensor_shape().is_some_and(|shape| {
                         shape.len() != 1
                             || shape[0]
@@ -251,7 +251,7 @@ pub(super) fn lower(graph: &mut Graph, node: &Node) -> Result<Node, String> {
 
     let cast_attrs = |to: DataType| [("to", Attribute::Int(i64::from(to.to_onnx())))];
     let to_float = |graph: &mut Graph, id| {
-        if graph.value(id).dtype == DataType::Float32 {
+        if graph.value(id).dtype() == DataType::Float32 {
             id
         } else {
             emit_node(
@@ -332,7 +332,7 @@ pub(super) fn lower_scalar(graph: &mut Graph, node: &Node) -> Result<Node, Strin
             node.op_type
         ));
     };
-    let dtype = graph.value(*x).dtype;
+    let dtype = graph.value(*x).dtype();
     if !matches!(
         dtype,
         DataType::Float32 | DataType::Float16 | DataType::BFloat16
@@ -490,10 +490,10 @@ pub(super) fn lower_activation_back(graph: &mut Graph, node: &Node) -> Result<No
     if !node.attributes.is_empty() {
         return Err(format!("remove attributes from {op}"));
     }
-    let dtype = graph.value(*x).dtype;
+    let dtype = graph.value(*x).dtype();
     let dims = shape(graph, *x, "X")?;
     if !matches!(dtype, DataType::Float32 | DataType::Float16)
-        || graph.value(*dy).dtype != dtype
+        || graph.value(*dy).dtype() != dtype
         || shape(graph, *dy, "DY")? != dims
     {
         return Err(format!(

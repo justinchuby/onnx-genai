@@ -237,7 +237,7 @@ fn projection_fusion_materializes_int64_split_initializer() {
         .find(|node| node.op_type == "Split")
         .unwrap();
     let split_value = split.inputs[1].expect("explicit Split sizes input");
-    assert_eq!(session.graph().value(split_value).dtype, DataType::Int64);
+    assert_eq!(session.graph().value(split_value).dtype(), DataType::Int64);
     let WeightRef::Inline(split_data) = session.graph().initializers().get(&split_value).unwrap()
     else {
         panic!("split sizes must be an inline initializer");

@@ -207,7 +207,7 @@ pub(super) fn rewrite_kv_capacity_appends(graph: &mut Graph, ep: &dyn ExecutionP
         // `past`'s rank, and decline unless it resolves to exactly axis 2 of
         // a rank-4 tensor -- leaving the original `Concat`, which is
         // axis-generic, untouched.
-        let past_rank = graph.value(past).shape.len();
+        let past_rank = graph.value(past).shape().len();
         let normalized_axis = node
             .attr("axis")
             .and_then(Attribute::as_int)
@@ -231,8 +231,8 @@ pub(super) fn rewrite_kv_capacity_appends(graph: &mut Graph, ep: &dyn ExecutionP
         );
         candidate.domain = KV_CAPACITY_APPEND_DOMAIN.to_string();
 
-        let shapes = [past, current, position_ids].map(|value| graph.value(value).shape.clone());
-        let dtypes = [past, current, position_ids].map(|value| graph.value(value).dtype);
+        let shapes = [past, current, position_ids].map(|value| graph.value(value).shape().to_vec());
+        let dtypes = [past, current, position_ids].map(|value| graph.value(value).dtype());
         let layouts = vec![TensorLayout::contiguous(); shapes.len()];
         if !ep
             .supports_op(
@@ -305,8 +305,8 @@ pub(super) fn validate_if_branch_outputs(graph: &Graph, node: &Node) -> Result<(
         if then_branch.value_type_is_known(then_output)
             && else_branch.value_type_is_known(else_output)
         {
-            let then_dtype = then_branch.value(then_output).dtype;
-            let else_dtype = else_branch.value(else_output).dtype;
+            let then_dtype = then_branch.value(then_output).dtype();
+            let else_dtype = else_branch.value(else_output).dtype();
             if then_dtype != else_dtype {
                 return Err(SessionError::ControlFlow {
                     op: "If".to_string(),
@@ -449,7 +449,7 @@ fn check_operator_coverage(
             .iter()
             .map(|input| {
                 input
-                    .map(|value| graph.value(value).shape.clone())
+                    .map(|value| graph.value(value).shape().to_vec())
                     .unwrap_or_default()
             })
             .collect::<Vec<_>>();
@@ -463,7 +463,7 @@ fn check_operator_coverage(
             .iter()
             .map(|input| {
                 input
-                    .map(|value| graph.value(value).dtype)
+                    .map(|value| graph.value(value).dtype())
                     .unwrap_or(DataType::Undefined)
             })
             .collect::<Vec<_>>();
@@ -658,7 +658,7 @@ pub(super) fn collect_cuda_coverage_issues(
             .iter()
             .map(|input| {
                 input
-                    .map(|value| graph.value(value).shape.clone())
+                    .map(|value| graph.value(value).shape().to_vec())
                     .unwrap_or_default()
             })
             .collect::<Vec<_>>();
@@ -676,7 +676,7 @@ pub(super) fn collect_cuda_coverage_issues(
             .iter()
             .map(|input| {
                 input
-                    .map(|value| graph.value(value).dtype)
+                    .map(|value| graph.value(value).dtype())
                     .unwrap_or(DataType::Undefined)
             })
             .collect::<Vec<_>>();
@@ -2726,14 +2726,14 @@ impl Executor {
             value_shapes
                 .entry(vid)
                 .or_insert_with(|| graph.value(vid).tensor_shape().cloned());
-            value_dtypes.entry(vid).or_insert(graph.value(vid).dtype);
+            value_dtypes.entry(vid).or_insert(graph.value(vid).dtype());
         }
         for &nid in order {
             for out in graph.node(nid).output_values() {
                 value_shapes
                     .entry(out)
                     .or_insert_with(|| graph.value(out).tensor_shape().cloned());
-                value_dtypes.entry(out).or_insert(graph.value(out).dtype);
+                value_dtypes.entry(out).or_insert(graph.value(out).dtype());
             }
         }
 

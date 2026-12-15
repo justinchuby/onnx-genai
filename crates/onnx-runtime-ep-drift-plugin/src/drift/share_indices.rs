@@ -28,7 +28,7 @@ impl OptimizationPass for ShareIndexExpressions {
                 || !node.overload.is_empty()
                 || node.has_runtime_artifact()
                 || graph.outputs().contains(&output)
-                || !matches!(graph.value(output).dtype, DataType::Int64 | DataType::Bool)
+                || !matches!(graph.value(output).dtype(), DataType::Int64 | DataType::Bool)
                 || !matches!(
                     node.op_type.as_str(),
                     "Add"
@@ -59,7 +59,7 @@ impl OptimizationPass for ShareIndexExpressions {
                         | "GreaterOrEqual"
                 )
                 || node.inputs.iter().flatten().any(|&input| {
-                    !matches!(graph.value(input).dtype, DataType::Int64 | DataType::Bool)
+                    !matches!(graph.value(input).dtype(), DataType::Int64 | DataType::Bool)
                 })
             {
                 continue;
@@ -110,7 +110,7 @@ impl OptimizationPass for ShareIndexExpressions {
                 graph.effective_opset(node),
                 attributes,
                 inputs,
-                value.dtype,
+                value.dtype(),
                 shape,
             );
             match compiled.entry(key) {

@@ -103,10 +103,10 @@ fn cpu_dilated_averagepool_matches_expected_vectors() {
     let ep = CpuExecutionProvider::new().unwrap();
     for (graph, node_id, input, expected) in dilated_cases() {
         let node = graph.node(node_id);
-        let shape = |id| as_static_shape(&graph.value(id).shape).unwrap();
+        let shape = |id| as_static_shape(&graph.value(id).shape()).unwrap();
         let input_shape = shape(node.inputs[0].unwrap());
         let output_shape = shape(node.outputs[0].unwrap());
-        let dtype = graph.value(node.inputs[0].unwrap()).dtype;
+        let dtype = graph.value(node.inputs[0].unwrap()).dtype();
         let narrow_input: Vec<u16> = match dtype {
             DataType::Float16 => input.iter().map(|&x| f16::from_f32(x).to_bits()).collect(),
             DataType::BFloat16 => input.iter().map(|&x| bf16::from_f32(x).to_bits()).collect(),

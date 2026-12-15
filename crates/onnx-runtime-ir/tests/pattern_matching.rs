@@ -1091,7 +1091,7 @@ fn anonymous_calls_have_independent_attribute_and_dimension_scopes() {
         let mut graph = Graph::new();
         let x = input(&mut graph, "x");
         let y = input(&mut graph, "y");
-        graph.value_mut(y).shape = vec![3.into()];
+        graph.value_mut(y).set_shape(vec![3.into()]);
         let mut returned = Vec::new();
         for (value, alpha) in [(x, 0.1), (y, 0.2)] {
             let (node, values) = op(&mut graph, "LeakyRelu", &[Some(value)], 1);
@@ -1099,10 +1099,11 @@ fn anonymous_calls_have_independent_attribute_and_dimension_scopes() {
                 .node_mut(node)
                 .attributes
                 .insert("alpha".into(), Attribute::Float(alpha));
-            graph.value_mut(values[0]).shape = graph.value(value).shape.clone();
+            let value_shape = graph.value(value).shape().to_vec();
+            graph.value_mut(values[0]).set_shape(value_shape.clone());
             let result = if body.contains("pair(") {
                 let (_, output) = op(&mut graph, "Identity", &[Some(values[0])], 1);
-                graph.value_mut(output[0]).shape = graph.value(value).shape.clone();
+                graph.value_mut(output[0]).set_shape(value_shape);
                 output[0]
             } else {
                 values[0]
@@ -1132,10 +1133,10 @@ fn pinned_interfaces_anonymous_alternatives_and_hygienic_scopes() {
         let mut graph = Graph::new();
         let x = input(&mut graph, "x");
         let z = input(&mut graph, "z");
-        graph.value_mut(z).shape = vec![3.into()];
+        graph.value_mut(z).set_shape(vec![3.into()]);
         let (_, a) = op(&mut graph, "Identity", &[Some(x)], 1);
         let (_, b) = op(&mut graph, "Identity", &[Some(z)], 1);
-        graph.value_mut(b[0]).shape = vec![3.into()];
+        graph.value_mut(b[0]).set_shape(vec![3.into()]);
         let (root, outputs) = op(&mut graph, "Add", &[Some(a[0]), Some(b[0])], 1);
         graph.set_outputs(outputs);
         let mut attempts = 0;
@@ -1322,7 +1323,7 @@ fn interface_alias_outputs_and_required_callee_inputs_cannot_bind_absence() {
             }
             if scenario == 2 {
                 let min = input(&mut graph, "min");
-                graph.value_mut(min).shape.clear();
+                graph.value_mut(min).set_shape(Vec::new());
                 inputs.push(Some(min));
             }
             let (root, output) = op(&mut graph, "Clip", &inputs, 1);
@@ -1396,9 +1397,9 @@ fn inferred_results_do_not_add_constraints_from_other_alternatives() {
         let mut graph = Graph::new();
         let x = input(&mut graph, "x");
         let anonymous = graph.create_symbol(None);
-        graph.value_mut(x).shape = vec![onnx_runtime_ir::Dim::Symbolic(anonymous)];
+        graph.value_mut(x).set_shape(vec![onnx_runtime_ir::Dim::Symbolic(anonymous)]);
         let (_, y) = op(&mut graph, "Identity", &[Some(x)], 1);
-        graph.value_mut(y[0]).shape = vec![onnx_runtime_ir::Dim::Symbolic(anonymous)];
+        graph.value_mut(y[0]).set_shape(vec![onnx_runtime_ir::Dim::Symbolic(anonymous)]);
         let (root, output) = op(&mut graph, "Sigmoid", &[Some(y[0])], 1);
         graph.set_outputs(output);
         let mut count = 0;
@@ -1430,12 +1431,12 @@ fn annotation_search_order_survives_reordered_and_aliased_calls() {
     for entry in ["F", "Reordered", "Aliased", "Nested"] {
         let mut graph = Graph::new();
         let v = input(&mut graph, "v");
-        graph.value_mut(v).shape = vec![2.into(), 3.into()];
+        graph.value_mut(v).set_shape(vec![2.into(), 3.into()]);
         let w = if entry == "Aliased" {
             v
         } else {
             let w = input(&mut graph, "w");
-            graph.value_mut(w).shape = vec![2.into(), 3.into()];
+            graph.value_mut(w).set_shape(vec![2.into(), 3.into()]);
             w
         };
         let (root, output) = op(&mut graph, "CastLike", &[Some(w), Some(v)], 1);
@@ -1845,7 +1846,7 @@ fn global_type_alternative_search_repeated_unknown_dimensions_and_unknown_rank()
     let mut graph = Graph::new();
     let x = input(&mut graph, "x");
     let y = input(&mut graph, "y");
-    graph.value_mut(x).shape = vec![3.into(), 2.into()];
+    graph.value_mut(x).set_shape(vec![3.into(), 2.into()]);
     let (root, _) = op(&mut graph, "Add", &[Some(x), Some(y)], 1);
     {
         let session = MatchSession::new(&graph).unwrap();
@@ -1859,7 +1860,7 @@ fn global_type_alternative_search_repeated_unknown_dimensions_and_unknown_rank()
         );
     }
     let symbol = graph.create_symbol(None);
-    graph.value_mut(y).shape = vec![symbol.into()];
+    graph.value_mut(y).set_shape(vec![symbol.into()]);
     assert!(
         MatchSession::new(&graph)
             .unwrap()
@@ -1868,7 +1869,7 @@ fn global_type_alternative_search_repeated_unknown_dimensions_and_unknown_rank()
             .is_none()
     );
     let singleton = Pattern::parse_ort("(x:float[_,N])=>return Identity(x)").unwrap();
-    graph.value_mut(x).shape = vec![2.into(), symbol.into()];
+    graph.value_mut(x).set_shape(vec![2.into(), symbol.into()]);
     let (id, _) = op(&mut graph, "Identity", &[Some(x)], 1);
     assert!(
         MatchSession::new(&graph)
@@ -2614,9 +2615,9 @@ fn pinned_upstream_optional_and_union_expectations() {
         Pattern::parse_ort(include_str!("fixtures/patterns/type_union.ortpattern")).unwrap();
     let mut graph = Graph::new();
     let x = input(&mut graph, "x");
-    graph.value_mut(x).shape = vec![2.into(), 3.into()];
+    graph.value_mut(x).set_shape(vec![2.into(), 3.into()]);
     let y = input(&mut graph, "y");
-    graph.value_mut(y).shape = vec![3.into()];
+    graph.value_mut(y).set_shape(vec![3.into()]);
     let (root, _) = op(&mut graph, "CastLike", &[Some(x), Some(y)], 1);
     let matched = MatchSession::new(&graph)
         .unwrap()

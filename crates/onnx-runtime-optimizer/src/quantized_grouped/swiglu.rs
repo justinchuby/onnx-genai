@@ -241,9 +241,9 @@ fn expert_mixture(graph: &Graph, output: ValueId) -> Option<ClosedReplacement> {
         let route_info = graph.value(routes);
         let coefficient_info = graph.value(*coefficients);
         if *output_width != width
-            || coefficient_info.dtype != DataType::Float32
-            || coefficient_info.shape != route_info.shape
-            || !matches!(route_info.shape.as_slice(), [_, Dim::Static(count)] if *count == selections as usize)
+            || coefficient_info.dtype() != DataType::Float32
+            || coefficient_info.shape() != route_info.shape()
+            || !matches!(route_info.shape(), [_, Dim::Static(count)] if *count == selections as usize)
         {
             return None;
         }

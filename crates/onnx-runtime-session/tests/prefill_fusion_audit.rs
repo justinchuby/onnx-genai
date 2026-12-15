@@ -311,7 +311,7 @@ fn prefill_fusion_audit() {
                 .filter_map(|&o| o)
                 .map(|o| {
                     let v = graph.value(o);
-                    format!("{:?}", v.shape)
+                    format!("{:?}", v.shape())
                 })
                 .collect();
             println!(

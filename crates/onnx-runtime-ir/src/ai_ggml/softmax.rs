@@ -72,8 +72,8 @@ pub(super) fn lower(graph: &mut Graph, node: &Node) -> Result<Node, String> {
         return Err("provide a SoftMax additive mask when max_bias is positive".into());
     }
     let target = graph.value(*y);
-    if graph.value(*x).dtype != DataType::Float32
-        || !matches!(target.dtype, DataType::Float32 | DataType::Undefined)
+    if graph.value(*x).dtype() != DataType::Float32
+        || !matches!(target.dtype(), DataType::Float32 | DataType::Undefined)
     {
         return Err("SoftMax input X and output must be FLOAT".into());
     }
@@ -92,7 +92,7 @@ pub(super) fn lower(graph: &mut Graph, node: &Node) -> Result<Node, String> {
     }
     let mask_shape = if let Some(mask) = mask {
         if !matches!(
-            graph.value(mask).dtype,
+            graph.value(mask).dtype(),
             DataType::Float32 | DataType::Float16
         ) {
             return Err("SoftMax additive mask must be FLOAT or FLOAT16".into());
@@ -108,7 +108,7 @@ pub(super) fn lower(graph: &mut Graph, node: &Node) -> Result<Node, String> {
         None
     };
     if let Some(sinks) = sinks {
-        if graph.value(sinks).dtype != DataType::Float32 || shape(graph, sinks, "sinks")? != [heads]
+        if graph.value(sinks).dtype() != DataType::Float32 || shape(graph, sinks, "sinks")? != [heads]
         {
             return Err(format!("SoftMax sinks must be FLOAT with shape [{heads}]"));
         }
@@ -121,7 +121,7 @@ pub(super) fn lower(graph: &mut Graph, node: &Node) -> Result<Node, String> {
         logits = emit_float_node(graph, "Mul", 14, vec![Some(logits), Some(scalar)]);
     }
     if let (Some(mask), Some(dims)) = (mask, mask_shape) {
-        let mask = if graph.value(mask).dtype == DataType::Float16 {
+        let mask = if graph.value(mask).dtype() == DataType::Float16 {
             emit_node(
                 graph,
                 "Cast",
@@ -221,8 +221,8 @@ pub(super) fn lower_back(graph: &mut Graph, node: &Node) -> Result<Node, String>
         _ => return Err("set SoftMaxBack max_bias to FLOAT zero".into()),
     }
     let dims = super::arithmetic::shape(graph, *dy, "SoftMaxBack DY")?;
-    if graph.value(*dy).dtype != DataType::Float32
-        || graph.value(*y).dtype != DataType::Float32
+    if graph.value(*dy).dtype() != DataType::Float32
+        || graph.value(*y).dtype() != DataType::Float32
         || super::arithmetic::shape(graph, *y, "SoftMaxBack Y")? != dims
     {
         return Err("SoftMaxBack requires FLOAT DY and Y of identical shape".into());

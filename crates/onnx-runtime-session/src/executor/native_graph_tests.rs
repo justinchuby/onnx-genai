@@ -38,7 +38,7 @@ fn compile(graph: &Graph, node: NodeId, ep: &CpuExecutionProvider) -> Box<dyn Ke
                 .map(|id| {
                     graph
                         .value(id)
-                        .shape
+                        .shape()
                         .iter()
                         .map(|dim| dim.as_static().unwrap_or(0))
                         .collect()
@@ -712,7 +712,7 @@ fn native_control_flow_fuses_standard_grouped_matmul_moe_inside_selected_bodies(
         let mut body = fixture.graph;
         let experts = fixture
             .banks
-            .map(|bank| body.value(bank).shape[0].as_static().unwrap());
+            .map(|bank| body.value(bank).shape()[0].as_static().unwrap());
         let mut graph = Graph::new();
         graph.opset_imports = body.opset_imports.clone();
         let condition = graph.create_named_value("condition", DataType::Bool, static_shape([]));
@@ -721,11 +721,11 @@ fn native_control_flow_fuses_standard_grouped_matmul_moe_inside_selected_bodies(
         for &id in body.inputs() {
             let value = body.value(id);
             let name = value.name.clone().unwrap();
-            let shape = onnx_runtime_ir::as_static_shape(&value.shape).unwrap();
-            let parent = graph.create_named_value(&name, value.dtype, value.shape.clone());
+            let shape = onnx_runtime_ir::as_static_shape(value.shape()).unwrap();
+            let parent = graph.create_named_value(&name, value.dtype(), value.shape().to_vec());
             graph.add_input(parent);
             let elements = shape.iter().product::<usize>();
-            let tensor = if value.dtype == DataType::Float32 {
+            let tensor = if value.dtype() == DataType::Float32 {
                 let values = (0..elements)
                     .map(|i| {
                         if name == "router" {
@@ -738,7 +738,7 @@ fn native_control_flow_fuses_standard_grouped_matmul_moe_inside_selected_bodies(
                 Tensor::from_f32(&shape, &values).unwrap()
             } else {
                 Tensor::from_raw(
-                    value.dtype,
+                    value.dtype(),
                     shape,
                     &vec![if name.starts_with('z') { 0x88 } else { 0x99 }; elements],
                 )
@@ -749,7 +749,7 @@ fn native_control_flow_fuses_standard_grouped_matmul_moe_inside_selected_bodies(
         body.set_inputs(Vec::new());
         let source_output = body.value(body.outputs()[0]);
         let output =
-            graph.create_named_value("result", source_output.dtype, source_output.shape.clone());
+            graph.create_named_value("result", source_output.dtype(), source_output.shape().to_vec());
         graph.add_output(output);
         let node = graph.insert_node(Node::new(
             NodeId(0),
@@ -758,7 +758,7 @@ fn native_control_flow_fuses_standard_grouped_matmul_moe_inside_selected_bodies(
             vec![output],
         ));
         let mut negative = body.clone();
-        let negated = negative.create_value(source_output.dtype, source_output.shape.clone());
+        let negated = negative.create_value(source_output.dtype(), source_output.shape().to_vec());
         negative.insert_node(Node::new(
             NodeId(0),
             "Neg",
@@ -1202,7 +1202,7 @@ fn mlx_tensor_body_executes_runtime_experts_without_cpu_fallback() {
     let unsupported = rejected.create_named_value(
         "unsupported_output",
         DataType::Float32,
-        rejected.value(y).shape.clone(),
+        rejected.value(y).shape().to_vec(),
     );
     let unsupported_node = rejected.insert_node(Node::new(
         NodeId(0),
@@ -1501,8 +1501,9 @@ fn check_whole_packed_moe(
         for id in values {
             let value = graph.value_mut(id);
             let counterpart = other.graph.value(id);
-            assert_eq!(value.shape.len(), counterpart.shape.len());
-            for (dim, other_dim) in value.shape.iter_mut().zip(&counterpart.shape) {
+            assert_eq!(value.shape().len(), counterpart.shape().len());
+            let mut new_shape = value.shape().to_vec();
+            for (dim, other_dim) in new_shape.iter_mut().zip(counterpart.shape()) {
                 if dim != other_dim {
                     let symbol = match (dim.as_static(), other_dim.as_static()) {
                         (Some(3), Some(5)) => tokens,
@@ -1514,6 +1515,7 @@ fn check_whole_packed_moe(
                     *dim = Dim::Symbolic(symbol);
                 }
             }
+            value.set_shape(new_shape);
         }
     }
     let reference_graph = graph.clone();
@@ -1542,8 +1544,8 @@ fn check_whole_packed_moe(
             graph.set_initializer(
                 *id,
                 WeightRef::Inline(Arc::new(TensorData::from_raw(
-                    value.dtype,
-                    onnx_runtime_ir::as_static_shape(&value.shape).unwrap(),
+                    value.dtype(),
+                    onnx_runtime_ir::as_static_shape(value.shape()).unwrap(),
                     tensor.as_bytes().to_vec(),
                 ))),
             );
@@ -1735,9 +1737,9 @@ fn whole_packed_moe_inputs(
         .map(|&id| {
             let value = graph.value(id);
             let name = value.name.clone().unwrap();
-            let shape = onnx_runtime_ir::as_static_shape(&value.shape).unwrap();
+            let shape = onnx_runtime_ir::as_static_shape(value.shape()).unwrap();
             let count = shape.iter().product::<usize>();
-            let tensor = if value.dtype == DataType::Float32 {
+            let tensor = if value.dtype() == DataType::Float32 {
                 let values: Vec<_> = (0..count)
                     .map(|i| {
                         if name == "router" {
@@ -1766,7 +1768,7 @@ fn whole_packed_moe_inputs(
                     }
                 }
                 assert_eq!(bytes.len(), count);
-                Tensor::from_raw(value.dtype, shape, &bytes).unwrap()
+                Tensor::from_raw(value.dtype(), shape, &bytes).unwrap()
             };
             (name, tensor)
         })

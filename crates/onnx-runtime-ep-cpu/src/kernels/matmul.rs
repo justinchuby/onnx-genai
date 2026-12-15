@@ -335,7 +335,7 @@ fn node_matmul_dense_cache_bytes(node: &Node, graph: &Graph) -> u64 {
             graph
                 .values
                 .get(*id)
-                .is_some_and(|value| value.dtype == DataType::Float64)
+                .is_some_and(|value| value.dtype() == DataType::Float64)
                 || graph
                     .initializers()
                     .get(id)

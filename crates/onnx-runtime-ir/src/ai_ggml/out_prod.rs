@@ -37,10 +37,10 @@ pub(super) fn lower(graph: &mut Graph, node: &Node) -> Result<Node, String> {
     else {
         return Err("provide OutProd A, B, and one output".into());
     };
-    let dtype = graph.value(*a).dtype;
-    if graph.value(*b).dtype != DataType::Float32
+    let dtype = graph.value(*a).dtype();
+    if graph.value(*b).dtype() != DataType::Float32
         || !matches!(
-            graph.value(*out).dtype,
+            graph.value(*out).dtype(),
             DataType::Float32 | DataType::Undefined
         )
     {

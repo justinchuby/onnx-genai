@@ -105,7 +105,7 @@ pub(super) fn lower(graph: &Graph, node: &Node, op: Reduction) -> Result<Node, S
                     .collect::<Option<Vec<_>>>()
             })
             .ok_or_else(|| format!("declare static {} input dimensions", op.name()))?;
-        Ok::<_, String>((value.dtype, dims))
+        Ok::<_, String>((value.dtype(), dims))
     });
     let (dtype, dims) = parsed.next().ok_or("provide the first reduction input")??;
     if let Some(other) = parsed.next()
@@ -156,7 +156,7 @@ pub(super) fn lower_repeat_back(graph: &Graph, node: &Node) -> Result<Node, Stri
     let ([Some(x)], [Some(out)]) = (node.inputs.as_slice(), node.outputs.as_slice()) else {
         return Err("provide RepeatBack one input X and one output".into());
     };
-    let dtype = graph.value(*x).dtype;
+    let dtype = graph.value(*x).dtype();
     let source = super::arithmetic::shape(graph, *x, "RepeatBack X")?;
     let target = repeat_back_shape(node, dtype, &source)?;
     super::arithmetic::validate_output(graph, *out, super::REPEAT_BACK, dtype, &target)?;
@@ -196,9 +196,9 @@ pub(super) fn lower_get_rows_back(graph: &Graph, node: &Node) -> Result<Node, St
         return Err("provide GetRowsBack inputs DY and IDs and one output".into());
     };
     if !matches!(
-        graph.value(*dy).dtype,
+        graph.value(*dy).dtype(),
         DataType::Float32 | DataType::Float16
-    ) || graph.value(*ids).dtype != DataType::Int32
+    ) || graph.value(*ids).dtype() != DataType::Int32
     {
         return Err("GetRowsBack requires FLOAT or FLOAT16 DY and INT32 IDs".into());
     }

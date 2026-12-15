@@ -15,7 +15,7 @@ fn shape(graph: &Graph, id: ValueId, name: &str) -> Result<Vec<usize>, String> {
 
 fn output(graph: &Graph, id: ValueId, dtype: DataType, expected: &[usize]) -> Result<(), String> {
     let value = graph.value(id);
-    if (value.dtype != dtype && value.dtype != DataType::Undefined)
+    if (value.dtype() != dtype && value.dtype() != DataType::Undefined)
         || value.tensor_shape().is_some_and(|dims| {
             dims.len() != expected.len()
                 || dims
@@ -51,7 +51,7 @@ pub(super) fn get(graph: &mut Graph, node: &Node) -> Result<Node, String> {
     let ([Some(input)], [Some(y)]) = (node.inputs.as_slice(), node.outputs.as_slice()) else {
         return Err("provide GetRelPos the relative position table and one output".into());
     };
-    if !node.attributes.is_empty() || graph.value(*input).dtype != DataType::Float16 {
+    if !node.attributes.is_empty() || graph.value(*input).dtype() != DataType::Float16 {
         return Err("GetRelPos uses a FLOAT16 table and no attributes".into());
     }
     let dims = shape(graph, *input, "GetRelPos table")?;
@@ -93,7 +93,7 @@ pub(super) fn add(graph: &mut Graph, node: &Node) -> Result<Node, String> {
     if !node.attributes.is_empty()
         || [*base, *width, *height]
             .into_iter()
-            .any(|id| graph.value(id).dtype != DataType::Float32)
+            .any(|id| graph.value(id).dtype() != DataType::Float32)
     {
         return Err("AddRelPos uses FLOAT operands and no attributes".into());
     }

@@ -29,10 +29,10 @@ pub(super) fn lower(graph: &mut Graph, node: &Node) -> Result<Node, String> {
         ));
     };
     let depthwise = node.op_type == CONV_2D_DW;
-    let weight_type = graph.value(*weights).dtype;
-    if graph.value(*input).dtype != DataType::Float32
+    let weight_type = graph.value(*weights).dtype();
+    if graph.value(*input).dtype() != DataType::Float32
         || !matches!(
-            graph.value(*output).dtype,
+            graph.value(*output).dtype(),
             DataType::Float32 | DataType::Undefined
         )
     {

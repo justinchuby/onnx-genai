@@ -6,9 +6,9 @@ pub(super) fn lower(graph: &mut Graph, node: &Node) -> Result<Node, String> {
         return Err(format!("provide {} input X and one output", node.op_type));
     };
     let value = graph.value(*input);
-    if value.dtype != DataType::Float32
+    if value.dtype() != DataType::Float32
         || !matches!(
-            graph.value(*output).dtype,
+            graph.value(*output).dtype(),
             DataType::Float32 | DataType::Undefined
         )
     {

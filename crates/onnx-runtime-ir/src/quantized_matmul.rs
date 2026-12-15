@@ -99,7 +99,7 @@ impl AffineMatMul {
         {
             return Err("DequantizeLinear attributes must preserve FP32 weight rounding");
         }
-        let shape = as_static_shape(&graph.value(x).shape).ok_or("weight shape is not static")?;
+        let shape = as_static_shape(graph.value(x).shape()).ok_or("weight shape is not static")?;
         let [d0, d1] = shape.as_slice() else {
             return Err("weight must have rank two");
         };
@@ -123,22 +123,22 @@ impl AffineMatMul {
         }
         let blocks = k.div_ceil(block);
         let scale_shape = if transposed { [n, blocks] } else { [blocks, n] };
-        if as_static_shape(&graph.value(scale).shape).as_deref() != Some(&scale_shape) {
+        if as_static_shape(graph.value(scale).shape()).as_deref() != Some(&scale_shape) {
             return Err("scale shape must preserve N and replace K with ceil(K/block_size)");
         }
         for id in [*activation, scale, *dq_output, *rhs, *output] {
-            if !graph.value_type_is_known(id) || graph.value(id).dtype != DataType::Float32 {
+            if !graph.value_type_is_known(id) || graph.value(id).dtype() != DataType::Float32 {
                 return Err("packed dot requires FP32 activation, scales, and results");
             }
         }
-        let dtype = graph.value(x).dtype;
+        let dtype = graph.value(x).dtype();
         if let Some(zp) = zero_point
-            && (graph.value(zp).dtype != dtype
-                || as_static_shape(&graph.value(zp).shape).as_deref() != Some(&scale_shape))
+            && (graph.value(zp).dtype() != dtype
+                || as_static_shape(graph.value(zp).shape()).as_deref() != Some(&scale_shape))
         {
             return Err("zero point must match the quantized weight dtype and scale shape");
         }
-        let Some((last, leading)) = graph.value(*activation).shape.split_last() else {
+        let Some((last, leading)) = graph.value(*activation).shape().split_last() else {
             return Err("activation must have known nonzero rank");
         };
         if *last != Dim::Static(k) {
@@ -180,11 +180,11 @@ impl AffineMatMul {
                 if packing.radix != 16
                     || packing.group != 1
                     || packing.axis(2).ok() != Some(k_axis as usize)
-                    || graph.value(*weight).dtype != DataType::Uint8
-                    || as_static_shape(&graph.value(*weight).shape).as_deref()
+                    || graph.value(*weight).dtype() != DataType::Uint8
+                    || as_static_shape(graph.value(*weight).shape()).as_deref()
                         != Some(&packed_shape)
-                    || graph.value(*count).dtype != DataType::Int64
-                    || as_static_shape(&graph.value(*count).shape).as_deref() != Some(&[])
+                    || graph.value(*count).dtype() != DataType::Int64
+                    || as_static_shape(graph.value(*count).shape()).as_deref() != Some(&[])
                 {
                     return Err("Unpack must expose unsigned nibbles along K from UINT8 words");
                 }

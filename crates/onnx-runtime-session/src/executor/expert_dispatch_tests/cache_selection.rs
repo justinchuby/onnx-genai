@@ -299,9 +299,9 @@ fn fixture(rows: usize) -> (Graph, Graph, NodeId, u64) {
         }
         let v = graph.value(id);
         let name = v.name.as_deref().unwrap();
-        let shape = onnx_runtime_ir::as_static_shape(&v.shape).unwrap();
+        let shape = onnx_runtime_ir::as_static_shape(v.shape()).unwrap();
         let count = shape.iter().product::<usize>();
-        let bytes: Vec<u8> = if v.dtype == DataType::Float32 {
+        let bytes: Vec<u8> = if v.dtype() == DataType::Float32 {
             (0..count)
                 .flat_map(|i| (0.01f32 * (1 + i % 5) as f32).to_le_bytes())
                 .collect()
@@ -316,7 +316,7 @@ fn fixture(rows: usize) -> (Graph, Graph, NodeId, u64) {
                 })
                 .collect()
         };
-        graph.set_initializer(id, aligned_fixture_weight(v.dtype, shape, &bytes));
+        graph.set_initializer(id, aligned_fixture_weight(v.dtype(), shape, &bytes));
     }
     let reference = unfused_reference(&graph, fixture.banks);
     onnx_runtime_optimizer::quantized_grouped::QuantizedGroupedFusion
@@ -588,7 +588,7 @@ fn hybrid_cache_uses_current_mutable_operands_without_retaining_programs() {
         .find(|(_, v)| v.name.as_deref() == Some("s1"))
         .map(|(id, _)| id)
         .unwrap();
-    let shape = onnx_runtime_ir::as_static_shape(&graph.value(scale).shape).unwrap();
+    let shape = onnx_runtime_ir::as_static_shape(&graph.value(scale).shape()).unwrap();
     let mut graph_inputs = graph.inputs().to_vec();
     graph_inputs.push(scale);
     graph.set_inputs(graph_inputs);
@@ -783,13 +783,17 @@ fn selected_row_shape_rebinding(hardware: bool) {
         let occurrences = Dim::Symbolic(graph.intern_symbol("retained_selected_occurrences"));
         let values = graph.values.iter().map(|(id, _)| id).collect::<Vec<_>>();
         for id in values {
-            for dim in &mut graph.value_mut(id).shape {
-                *dim = match *dim {
+            let new_shape = graph
+                .value(id)
+                .shape()
+                .iter()
+                .map(|&dim| match dim {
                     Dim::Static(5) => tokens,
                     Dim::Static(10) => occurrences,
                     other => other,
-                };
-            }
+                })
+                .collect();
+            graph.value_mut(id).set_shape(new_shape);
         }
     }
     let mut reference = crate::InferenceSession::from_graph(original).unwrap();

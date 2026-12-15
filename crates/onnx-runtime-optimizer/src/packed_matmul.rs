@@ -158,7 +158,7 @@ fn single_row_weight_view(
         return None;
     };
     let value = graph.value(*vector);
-    if value.dtype != DataType::Float32
+    if value.dtype() != DataType::Float32
         || value.tensor_shape()?.as_slice() != [Dim::Static(depth)]
         || !graph.is_constant_initializer(*shape)
     {
@@ -298,7 +298,7 @@ fn sigmoid_product_mean(
         })
         || [*gates, *product, *grouped, *output]
             .iter()
-            .any(|&id| graph.value(id).dtype != DataType::Float32)
+            .any(|&id| graph.value(id).dtype() != DataType::Float32)
     {
         return None;
     }
@@ -375,7 +375,7 @@ fn slice_swish_chain(
     }
     let literal = |value| {
         let info = graph.value(value);
-        if !matches!(info.dtype, DataType::Int64 | DataType::Int32)
+        if !matches!(info.dtype(), DataType::Int64 | DataType::Int32)
             || info.tensor_shape()?.as_slice() != [Dim::Static(1)]
         {
             return None;
@@ -414,7 +414,7 @@ fn slice_swish_chain(
             .any(|&id| graph.value(id).producer().is_some())
         || [*projected, *sliced, *divided, *activated]
             .iter()
-            .any(|&id| graph.value(id).dtype != DataType::Float32)
+            .any(|&id| graph.value(id).dtype() != DataType::Float32)
     {
         return None;
     }

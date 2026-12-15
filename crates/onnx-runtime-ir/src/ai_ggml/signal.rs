@@ -11,9 +11,9 @@ fn ports(node: &Node) -> Result<(ValueId, ValueId), String> {
 pub(super) fn lower_embedding(graph: &mut Graph, node: &Node) -> Result<Node, String> {
     let (input, output) = ports(node)?;
     let value = graph.value(input);
-    if value.dtype != DataType::Float32
+    if value.dtype() != DataType::Float32
         || !matches!(
-            graph.value(output).dtype,
+            graph.value(output).dtype(),
             DataType::Float32 | DataType::Undefined
         )
     {
@@ -122,12 +122,12 @@ pub(super) fn lower_embedding(graph: &mut Graph, node: &Node) -> Result<Node, St
 pub(super) fn lower_tri(graph: &mut Graph, node: &Node) -> Result<Node, String> {
     let (input, output) = ports(node)?;
     let value = graph.value(input);
-    let dtype = value.dtype;
+    let dtype = value.dtype();
     let target = graph.value(output);
     if !matches!(
         dtype,
         DataType::Float32 | DataType::Float16 | DataType::BFloat16
-    ) || (target.dtype != dtype && target.dtype != DataType::Undefined)
+    ) || (target.dtype() != dtype && target.dtype() != DataType::Undefined)
     {
         return Err("Tri requires matching FLOAT, FLOAT16 or BFLOAT16 input and output".into());
     }
@@ -185,7 +185,7 @@ pub(super) fn lower_tri(graph: &mut Graph, node: &Node) -> Result<Node, String> 
 
 pub(super) fn lower_diag(graph: &mut Graph, node: &Node) -> Result<Node, String> {
     let (input, output) = ports(node)?;
-    let dtype = graph.value(input).dtype;
+    let dtype = graph.value(input).dtype();
     if !matches!(
         dtype,
         DataType::Float32 | DataType::Float16 | DataType::BFloat16
@@ -260,7 +260,7 @@ fn index_bytes(count: usize) -> Result<Vec<u8>, String> {
 
 pub(super) fn lower_fill(graph: &mut Graph, node: &Node) -> Result<Node, String> {
     let (input, output) = ports(node)?;
-    let dtype = graph.value(input).dtype;
+    let dtype = graph.value(input).dtype();
     if !matches!(dtype, DataType::Float32 | DataType::Float16) {
         return Err("Fill requires FLOAT or FLOAT16 input".into());
     }

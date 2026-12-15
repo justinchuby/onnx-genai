@@ -185,7 +185,7 @@ fn validate_rope_match(
             .any(|x| logical_shape(graph, x).ok().as_deref() != Some(&[1, rows, rotary]))
         || [input, cos, sin, output]
             .into_iter()
-            .any(|x| graph.value(x).dtype != DataType::Float32)
+            .any(|x| graph.value(x).dtype() != DataType::Float32)
     {
         return None;
     }
@@ -228,7 +228,7 @@ fn validate_rope_match(
                 && !graph.outputs().contains(src)
                 && !graph.value(*src).is_graph_input()
                 && graph.uses(*src).as_slice() == [(p.id, 0)]
-                && graph.value(*src).dtype == DataType::Float32
+                && graph.value(*src).dtype() == DataType::Float32
                 && logical_shape(graph, *src)
                     .ok()
                     .and_then(|s| s.last().copied())
@@ -266,8 +266,8 @@ fn validate_rope_match(
                 graph.effective_opset(norm).unwrap_or(0),
                 rms_in_shape.len(),
             )
-            && graph.value(*rms_in).dtype == DataType::Float32
-            && graph.value(*rms_scale).dtype == DataType::Float32
+            && graph.value(*rms_in).dtype() == DataType::Float32
+            && graph.value(*rms_scale).dtype() == DataType::Float32
             && rms_in_shape.last().copied() == Some(width)
             && onnx_runtime_ir::checked_numel(&rms_in_shape) == Some(heads * width)
             && rms_scale_shape.last().copied() == Some(width)
@@ -289,7 +289,7 @@ fn validate_rope_match(
                     && !rsh.has_runtime_artifact()
                     && let [Some(raw_in), Some(sh)] = rsh.inputs.as_slice()
                     && graph.is_constant_initializer(*sh)
-                    && graph.value(*raw_in).dtype == DataType::Float32
+                    && graph.value(*raw_in).dtype() == DataType::Float32
                     && let Ok(raw_shape) = logical_shape(graph, *raw_in)
                     && onnx_runtime_ir::checked_numel(&raw_shape) == Some(heads * width)
                     && matches!(

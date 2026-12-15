@@ -133,7 +133,7 @@ pub(super) fn lower(graph: &mut Graph, node: &Node) -> Result<Node, String> {
         ));
     };
     let input = arithmetic::shape(graph, *x, "geometry input")?;
-    let dtype = graph.value(*x).dtype;
+    let dtype = graph.value(*x).dtype();
     if node.op_type == UPSCALE {
         let spec = Upscale::from_node(node)?;
         let dims = spec.output_shape(dtype, &input)?;
