@@ -1239,7 +1239,7 @@ impl Engine {
                     .sessions
                     .remove(&session)
                     .context("prefill session disappeared before admission")?;
-                let outcome = (|| -> anyhow::Result<PrefillResult> {
+                (|| -> anyhow::Result<PrefillResult> {
                     let turn = DecoderTurnParticipant::admit(
                         self.workflow.next_turn_transaction_id(),
                         &mut state,
@@ -1342,8 +1342,7 @@ impl Engine {
                             }
                         },
                     )
-                })();
-                outcome
+                })()
             })();
             self.scheduler.complete(session);
             result

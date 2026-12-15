@@ -1668,7 +1668,7 @@ fn try_run_native_component_host_in_place_kv(
                 onnx_runtime_session::ExternalTensorBinding::alias_host(
                     &pair.past,
                     &pair.present,
-                    &mut **guard,
+                    guard,
                 )
             })
             .collect();
