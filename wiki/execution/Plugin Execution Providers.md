@@ -12,7 +12,7 @@ tags:
 status: maintained
 lang: zh-CN
 created: 2026-08-17
-updated: 2026-08-19
+updated: 2026-12-15
 ---
 
 # Plugin Execution Providers
@@ -52,6 +52,34 @@ host 在验证之后,把这个 ABI 包装为安全的 Rust 类型。
 host 与第一方 plugin 共享 `onnx-runtime-ep-api::abi::extensions`（及 C 头文件
 `crates/onnx-runtime-ep-api/include/nxrt_ep_extensions.h`）定义的 `NxrtEpExtensionsV1`
 扩展发现表，叠加在标准 ORT Plugin EP C ABI（`CreateEpFactories` / `ReleaseEpFactory`）之上。
+
+## 版本化扩展表（`nxrt_ep_query_extensions_v1`）
+
+为了避免为每个后端维护平行的私有线协议，所有第一方动态插件（CPU、CUDA、Drift）
+均在标准 ORT 入口之上提供可选的 `nxrt_ep_query_extensions_v1` 作为权威扩展发现机制
+（部分插件同时保留单独导出的 C 符号如 `nxrt_ep_configure_v1`、
+`nxrt_ep_create_configured_factory_v1` 以兼容直接加载路径）：
+
+- **前缀兼容协商**：调用方在 `struct_size` 写入自身缓冲区字节数，插件侧
+  `respond_extensions_v1` 通过 `negotiated_v1_size` 向下对齐到最大的完整回调槽位边界，
+  并用 `allowed_v1_capabilities_for_size` 屏蔽掉超出协商前缀的能力位后再拷贝。这样新旧
+  host 与 plugin 混配时绝不会发生半个指针的越界拷贝。
+- **按能力位声明（fail-closed）**：宿主侧 `validate_extensions_table` 逐位校验——
+  声明了能力位但对应函数指针为空，或声明了 host 不认识的能力位，都会在握手期直接拒绝
+  加载；未声明能力位对应的回调指针会在宿主解析为 `None`，防止隐式调用。
+- **典型能力位**：
+  - `CAP_CONFIGURE_V1` / `CAP_CREATE_CONFIGURED_FACTORY_V1`：预配置与单次原子配置构造
+    （后者把 `cuda.device_ordinal` 与 `cuda.offload.*` 隔离到按 factory 不可变配置，而
+    `cuda.wheel_search_paths` 仍按插件镜像一次性安装）。
+  - `CAP_DEVICE_PROBE_V1` / `CAP_OFFLOAD_TELEMETRY_V1`：无 factory 构造的设备可用性
+    探测，以及权重 offload、paging 与驻留热集遥测。
+  - `CAP_DEVICE_ARGMAX_V1` / `CAP_DEVICE_GRAPH_V1` / `CAP_DEVICE_RUNTIME_V1`：
+    设备端 argmax、受管 CUDA Graph 捕获/回放，以及按 factory 追踪的设备内存分配、
+    H2D/D2H/D2D 拷贝与流同步（另含 `CAP_GOVERNED_FACTORY_V1`、
+    `CAP_CUDA_LEGACY_STREAM_FENCE_V1`、`CAP_VALIDATE_EXTERNAL_DEVICE_RANGE_V1`）。
+
+关于 CUDA 动态插件的发现、按 factory 生命周期、图引脚延迟释放与宿主绑定隔离，
+详见专题 [[execution/Dynamic CUDA Plugin Architecture]]。
 
 ## ORT plugin 导出
 
@@ -104,6 +132,7 @@ host/版本/平台约束。
 
 ## 相关笔记
 
+- [[execution/Dynamic CUDA Plugin Architecture]]
 - [[execution/Execution Provider Contract]]
 - [[contracts/Runtime Contracts]]
 - [[api/API Design Principles]]

@@ -9,7 +9,7 @@ tags:
 status: maintained
 lang: zh-CN
 created: 2026-08-18
-updated: 2026-08-19
+updated: 2026-12-15
 ---
 
 # onnx-genai Knowledge Base
@@ -36,6 +36,7 @@ updated: 2026-08-19
 - [[execution/CPU Execution Provider]]
 - [[execution/CUDA Execution Provider]]
 - [[execution/Plugin Execution Providers]]
+- [[execution/Dynamic CUDA Plugin Architecture]]
 
 ### 理解内存
 
