@@ -1109,7 +1109,19 @@ mod ffi_coverage {
     /// never happen is a member appearing here with no instrumentation to
     /// account for it.
     const EXPECTED: &[(&str, &str, usize, usize)] = &[
-        ("compute.rs", include_str!("compute.rs"), 10, 11),
+        ("compute/mod.rs", include_str!("compute/mod.rs"), 10, 11),
+        (
+            "compute/shape_inference.rs",
+            include_str!("compute/shape_inference.rs"),
+            0,
+            0,
+        ),
+        (
+            "compute/workspace.rs",
+            include_str!("compute/workspace.rs"),
+            0,
+            0,
+        ),
         ("kernel_ctx.rs", include_str!("kernel_ctx.rs"), 15, 16),
         ("status.rs", include_str!("status.rs"), 1, 1),
         ("host_pool.rs", include_str!("host_pool.rs"), 2, 2),
