@@ -149,6 +149,10 @@ struct ContinuousBatchTurn {
     baseline: ContinuousBatchRowBaseline,
     backend: onnx_genai_ort::decode::BatchedRowSnapshot,
     output_baseline: usize,
+    /// Offset into `staged_tokens` marking where the current workflow pass's
+    /// provisional emits begin (0 initially; advanced on pass rollover so
+    /// multi-pass staggered rows reconcile every pass accurately).
+    pass_staged_start: usize,
     staged_tokens: Vec<TokenId>,
     staged_events: Vec<ContinuousBatchEvent>,
 }
@@ -296,6 +300,59 @@ pub struct ContinuousBatchManager<'a> {
     /// token stream. Counting passes is what makes it visible: a batch driven
     /// to completion is one pass.
     passes: usize,
+    /// Adaptive chunked-prefill + decode-repay pacer active when the underlying
+    /// batched session supports multi-token chunked prefill.
+    prefill_pacer: DecodeRepayPacer,
+}
+
+/// Adaptive chunked-prefill pacer that protects active decode latency (ITL)
+/// when new prompts arrive mid-batch.
+///
+/// Mirrors the decode-repay pacing discipline:
+/// - Chunk size shrinks smoothly as concurrent decode rows rise (`512` with 0
+///   active decoders, `256` with 1-2 active decoders, `128` with 3+ active
+///   decoders).
+/// - Each prefill chunk charges its wall time (ms) as `prefill_debt_ms`
+///   (capped at `MAX_PREFILL_DEBT_MS` to guarantee forward progress).
+/// - Each subsequent decode round repays its wall time from `prefill_debt_ms`;
+///   another prefill chunk is admitted once `active_decode_rows == 0` or
+///   `prefill_debt_ms <= 0.0`.
+#[derive(Debug, Clone, Copy, Default)]
+struct DecodeRepayPacer {
+    prefill_debt_ms: f64,
+}
+
+impl DecodeRepayPacer {
+    const CHUNK_NO_DECODERS: usize = 512;
+    const CHUNK_LIGHT_DECODE: usize = 256;
+    const CHUNK_HEAVY_DECODE: usize = 128;
+    const DEBT_RATIO: f64 = 0.25;
+    const MAX_PREFILL_DEBT_MS: f64 = 80.0;
+
+    fn chunk_size(&self, active_decode_rows: usize) -> usize {
+        match active_decode_rows {
+            0 => Self::CHUNK_NO_DECODERS,
+            1..=2 => Self::CHUNK_LIGHT_DECODE,
+            _ => Self::CHUNK_HEAVY_DECODE,
+        }
+    }
+
+    fn can_prefill(&self, active_decode_rows: usize) -> bool {
+        active_decode_rows == 0 || self.prefill_debt_ms <= 0.0
+    }
+
+    fn charge_prefill(&mut self, elapsed_ms: f64) {
+        if elapsed_ms.is_finite() && elapsed_ms > 0.0 {
+            self.prefill_debt_ms = (self.prefill_debt_ms + elapsed_ms * Self::DEBT_RATIO)
+                .min(Self::MAX_PREFILL_DEBT_MS);
+        }
+    }
+
+    fn repay_decode(&mut self, elapsed_ms: f64) {
+        if elapsed_ms.is_finite() && elapsed_ms > 0.0 {
+            self.prefill_debt_ms = (self.prefill_debt_ms - elapsed_ms).max(0.0);
+        }
+    }
 }
 
 /// How many sequences actually shared each batched forward pass.
@@ -436,6 +493,7 @@ impl<'a> ContinuousBatchManager<'a> {
             committed_per_row: vec![Vec::new(); max_batch],
             pending_output_rollbacks: Vec::new(),
             passes: 0,
+            prefill_pacer: DecodeRepayPacer::default(),
         })
     }
 
@@ -586,15 +644,28 @@ impl<'a> ContinuousBatchManager<'a> {
     fn finish_pass(&mut self, emitted: &[Vec<i64>]) -> anyhow::Result<()> {
         for (row, committed) in self.committed_per_row.iter().enumerate() {
             let published = emitted.get(row).map_or(&[][..], Vec::as_slice);
+            let mut expected = committed.clone();
+            if let Some(live) = &self.rows[row] {
+                expected.extend(
+                    live.turn.staged_tokens[live.turn.pass_staged_start..]
+                        .iter()
+                        .copied()
+                        .map(i64::from),
+                );
+            }
             anyhow::ensure!(
-                published == committed,
+                published == expected,
                 "the authored continuous-batch loop emitted {published:?} into row {row} \
-                 while its executor committed {committed:?}; the declared token stream and the \
+                 while its executor committed {expected:?}; the declared token stream and the \
                  generated one must be the same stream"
             );
         }
         self.cursor = None;
         self.committed_per_row = vec![Vec::new(); self.rows.len()];
+        for live in self.rows.iter_mut().flatten() {
+            live.turn.pass_staged_start = live.turn.staged_tokens.len();
+            live.turn.output_baseline = 0;
+        }
         self.passes += 1;
         Ok(())
     }
@@ -744,8 +815,12 @@ impl<'a> ContinuousBatchManager<'a> {
                 )?;
                 continue;
             }
-            self.committed_per_row[row_index]
-                .extend(row.turn.staged_tokens.iter().copied().map(i64::from));
+            self.committed_per_row[row_index].extend(
+                row.turn.staged_tokens[row.turn.pass_staged_start..]
+                    .iter()
+                    .copied()
+                    .map(i64::from),
+            );
             row.turn.authority.commit_runtime_participant()?;
             self.events.extend(row.turn.staged_events);
         }
@@ -1096,45 +1171,63 @@ impl<'a> ContinuousBatchManager<'a> {
         self.decode
             .assign_row(row_index)
             .map_err(|e| anyhow::anyhow!("Failed to assign continuous row: {e}"))?;
-        if let Some(ticket) = &pending.options.execution_ticket {
-            ticket.start()?;
+        let rollback_ticket = pending.options.execution_ticket.clone();
+        let mut ticket_started = false;
+        let setup = (|| -> anyhow::Result<ContinuousBatchRow> {
+            if let Some(ticket) = &pending.options.execution_ticket {
+                ticket.start()?;
+                ticket_started = true;
+            }
+            let rng = SamplingRng::for_row(pending.options.seed, row_index);
+            let loop_state = DecodeLoopState::with_rng(
+                0,
+                rng,
+                pending.options.top_logprobs,
+                pending.chain.allocation_scope().clone(),
+            );
+            let baseline =
+                ContinuousBatchRowBaseline::capture(&pending.prompt_tokens, &loop_state)?;
+            let backend = self.decode.snapshot_row(row_index).map_err(|error| {
+                anyhow::anyhow!(
+                    "cannot admit atomic continuous row {row_index}: failed to snapshot its \
+                     assigned backend state: {error}"
+                )
+            })?;
+            Ok(ContinuousBatchRow {
+                handle: pending.handle,
+                context_tokens: pending.prompt_tokens,
+                options: pending.options,
+                chain: pending.chain,
+                max_context: pending.max_context,
+                state: loop_state,
+                pending: None,
+                pending_rate: None,
+                turn: ContinuousBatchTurn {
+                    authority: crate::pipeline::TurnTransaction::admit_runtime_participant(
+                        self.runtime.next_turn_transaction_id(),
+                    ),
+                    baseline,
+                    backend,
+                    output_baseline: self.committed_per_row[row_index].len(),
+                    pass_staged_start: 0,
+                    staged_tokens: Vec::new(),
+                    staged_events: Vec::new(),
+                },
+            })
+        })();
+        match setup {
+            Ok(row) => {
+                self.rows[row_index] = Some(row);
+                Ok(())
+            }
+            Err(error) => {
+                if ticket_started && let Some(ticket) = &rollback_ticket {
+                    ticket.finish();
+                }
+                let _ = self.decode.deactivate_row(row_index);
+                Err(error)
+            }
         }
-        let rng = SamplingRng::for_row(pending.options.seed, row_index);
-        let loop_state = DecodeLoopState::with_rng(
-            0,
-            rng,
-            pending.options.top_logprobs,
-            pending.chain.allocation_scope().clone(),
-        );
-        let baseline = ContinuousBatchRowBaseline::capture(&pending.prompt_tokens, &loop_state)?;
-        let backend = self.decode.snapshot_row(row_index).map_err(|error| {
-            anyhow::anyhow!(
-                "cannot admit atomic continuous row {row_index}: failed to snapshot its assigned \
-                 backend state: {error}"
-            )
-        })?;
-        let row = ContinuousBatchRow {
-            handle: pending.handle,
-            context_tokens: pending.prompt_tokens,
-            options: pending.options,
-            chain: pending.chain,
-            max_context: pending.max_context,
-            state: loop_state,
-            pending: None,
-            pending_rate: None,
-            turn: ContinuousBatchTurn {
-                authority: crate::pipeline::TurnTransaction::admit_runtime_participant(
-                    self.runtime.next_turn_transaction_id(),
-                ),
-                baseline,
-                backend,
-                output_baseline: self.committed_per_row[row_index].len(),
-                staged_tokens: Vec::new(),
-                staged_events: Vec::new(),
-            },
-        };
-        self.rows[row_index] = Some(row);
-        Ok(())
     }
 
     fn advance_row(&mut self, row: &mut ContinuousBatchRow) -> anyhow::Result<(TokenId, bool)> {
@@ -1359,6 +1452,9 @@ impl<'a> ContinuousBatchManager<'a> {
         if advancing_rows.is_empty() {
             return Ok(());
         }
+        if self.decode.supports_chunked_prefill() {
+            return self.decode_next_pending_rows_chunked(advancing_rows);
+        }
         // One physical batch owns one rate observation. Each pending row keeps
         // a share across scheduler yields; only the last selection/abort flushes
         // its duration and all selected rows into a scrape window together.
@@ -1465,6 +1561,173 @@ impl<'a> ContinuousBatchManager<'a> {
             })
             .collect::<Vec<_>>();
         for physical_row in extract_rows {
+            self.take_row_pending(&mut logits, physical_row, physical_row)?;
+        }
+        Ok(())
+    }
+
+    /// Chunked-prefill + decode-repay interleaved step for backends that
+    /// support multi-token per-row prefill (`supports_chunked_prefill() == true`).
+    ///
+    /// Partitioning advancing rows into `prefill_rows` (>= 2 prompt tokens left)
+    /// and `decode_rows` (1 token left to produce logits) lets active decoders
+    /// emit tokens every step while new arrivals prefill in bounded chunks
+    /// governed by [`DecodeRepayPacer`].
+    fn decode_next_pending_rows_chunked(
+        &mut self,
+        advancing_rows: Vec<usize>,
+    ) -> anyhow::Result<()> {
+        let mut prefill_rows = Vec::new();
+        let mut decode_rows = Vec::new();
+        for row_index in advancing_rows {
+            let mut row_len = self
+                .decode
+                .row_len(row_index)
+                .map_err(|e| anyhow::anyhow!("Failed to read continuous row length: {e}"))?;
+            let (context_len, allow_prefix_restore) = {
+                let row = self.rows[row_index]
+                    .as_ref()
+                    .context("advancing continuous row is not assigned")?;
+                (row.context_tokens.len(), !row.options.cold_start)
+            };
+            if row_len == 0 && allow_prefix_restore && context_len > 1 {
+                let restored = {
+                    let row = self.rows[row_index]
+                        .as_ref()
+                        .context("advancing continuous row is not assigned")?;
+                    self.decode
+                        .try_restore_prefix_for_row(row_index, &row.context_tokens)
+                        .map_err(|e| {
+                            anyhow::anyhow!(
+                                "Failed to restore tiered prefix for continuous row {row_index}: {e}"
+                            )
+                        })?
+                };
+                if restored > 0 {
+                    row_len = self.decode.row_len(row_index).map_err(|e| {
+                        anyhow::anyhow!("Failed to read continuous row length: {e}")
+                    })?;
+                    if let Some(row) = &mut self.rows[row_index] {
+                        row.state.prefix_cache_hit_len = restored;
+                    }
+                }
+            }
+            if row_len + 1 < context_len {
+                prefill_rows.push((row_index, row_len, context_len));
+            } else {
+                decode_rows.push((row_index, row_len));
+            }
+        }
+
+        // Admit at most one prefill chunk when no decode rows are waiting or
+        // previous prefill debt has been repaid by decode rounds. Prefer the
+        // row with the shortest remaining prefill so short prompts enter
+        // active decode immediately without head-of-line blocking behind a
+        // long-context prompt.
+        let next_prefill = prefill_rows
+            .iter()
+            .copied()
+            .min_by_key(|&(_, row_len, context_len)| context_len.saturating_sub(row_len));
+        if let Some((row_index, row_len, context_len)) = next_prefill
+            && self.prefill_pacer.can_prefill(decode_rows.len())
+        {
+            let chunk_cap = self.prefill_pacer.chunk_size(decode_rows.len());
+            let end = (row_len + chunk_cap).min(context_len);
+            let want_logits = end == context_len;
+            let token_ids: Vec<i64> = {
+                let row = self.rows[row_index]
+                    .as_ref()
+                    .context("prefill continuous row is not assigned")?;
+                row.context_tokens[row_len..end]
+                    .iter()
+                    .map(|&t| i64::from(t))
+                    .collect()
+            };
+            let rate = if want_logits {
+                let rate = crate::execution_metrics::rate_step();
+                if let Some(row) = &mut self.rows[row_index] {
+                    row.pending_rate = Some(rate.clone());
+                }
+                Some(rate)
+            } else {
+                None
+            };
+            let _rate_binding = rate.as_ref().map(|r| r.enter());
+            self.record_forward(1, "prefill_row_chunk");
+            let position_ids = [row_len as i64];
+            let execution = self.observe_forward(&[row_index], &position_ids);
+            let _batch_owner =
+                crate::execution_metrics::phase(crate::execution_metrics::ExecutionClass::Prompt);
+            let started = std::time::Instant::now();
+            let maybe_logits = self
+                .decode
+                .prefill_row_chunk(row_index, &token_ids, row_len, want_logits)
+                .map_err(|e| {
+                    crate::execution_metrics::uncovered_operation();
+                    anyhow::anyhow!("Continuous chunked prefill failed for row {row_index}: {e}")
+                })?;
+            let elapsed_ms = started.elapsed().as_secs_f64() * 1_000.0;
+            execution.completed();
+            drop(_batch_owner);
+            self.prefill_pacer.charge_prefill(elapsed_ms);
+            if want_logits {
+                let row_logits = maybe_logits.with_context(|| {
+                    format!(
+                        "chunked prefill for row {row_index} completed prompt without returning logits"
+                    )
+                })?;
+                let mut wrapped =
+                    onnx_genai_ort::decode::BatchStepLogits::HostRows(vec![Some(row_logits)]);
+                self.take_row_pending(&mut wrapped, row_index, 0)?;
+            }
+        }
+
+        if decode_rows.is_empty() {
+            return Ok(());
+        }
+
+        let rate = crate::execution_metrics::rate_step();
+        let _rate_binding = rate.enter();
+        for &(row_index, _) in &decode_rows {
+            if let Some(row) = &mut self.rows[row_index] {
+                row.pending_rate = Some(rate.clone());
+            }
+        }
+
+        let mut input_ids = vec![0_i64; self.max_batch()];
+        let mut position_ids = vec![0_i64; self.max_batch()];
+        let mut advance_rows = vec![false; self.max_batch()];
+        let mut decode_indices = Vec::with_capacity(decode_rows.len());
+        self.record_forward(decode_rows.len(), "step_select_decode");
+        for (row_index, row_len) in decode_rows {
+            let row = self.rows[row_index]
+                .as_ref()
+                .context("decode continuous row is not assigned")?;
+            let token = *row.context_tokens.get(row_len).with_context(|| {
+                format!("continuous row {row_index} has no token to advance at offset {row_len}")
+            })?;
+            input_ids[row_index] = i64::from(token);
+            position_ids[row_index] = row_len as i64;
+            advance_rows[row_index] = true;
+            decode_indices.push(row_index);
+        }
+        let execution = self.observe_forward(&decode_indices, &position_ids);
+        let _batch_owner =
+            crate::execution_metrics::phase(crate::execution_metrics::ExecutionClass::NestedBatch);
+        let started = std::time::Instant::now();
+        let mut logits = self
+            .decode
+            .step_select(&input_ids, &position_ids, &advance_rows)
+            .map_err(|e| {
+                crate::execution_metrics::uncovered_operation();
+                anyhow::anyhow!("Continuous interleaved decode step failed: {e}")
+            })?;
+        let elapsed_ms = started.elapsed().as_secs_f64() * 1_000.0;
+        execution.completed();
+        drop(_batch_owner);
+        self.prefill_pacer.repay_decode(elapsed_ms);
+        self.account_device_step(&logits);
+        for physical_row in decode_indices {
             self.take_row_pending(&mut logits, physical_row, physical_row)?;
         }
         Ok(())
@@ -1630,6 +1893,22 @@ impl Engine {
                     ),
                 };
             }
+            #[cfg(feature = "native-backend")]
+            if let Some(batch) = self
+                .native_session
+                .as_ref()
+                .map(crate::native_decode::NativeDecodeSession::slot_continuous_batch_limit)
+                .filter(|&batch| batch >= 2)
+            {
+                return BatchingCapability {
+                    max_concurrent_sequences: Some(batch),
+                    reason: format!(
+                        "the native decoder supports multi-slot interleaved continuous batching \
+                         with chunked prefill and decode-repay pacing for up to {batch} \
+                         concurrent sequences (--max-batch {batch})"
+                    ),
+                };
+            }
             return BatchingCapability {
                 max_concurrent_sequences: Some(1),
                 reason: "the native decode backend advances exactly one sequence \
@@ -1732,6 +2011,21 @@ impl Engine {
                 .model
                 .as_ref()
                 .and_then(|model| model.max_sequence_length);
+            let tiered_prefix_store = if self.tiered_prefix_reuse_permitted() {
+                self.tiered_prefix_store.clone()
+            } else {
+                None
+            };
+            let tiered_prefix_model_hint = self.tiered_prefix_model_hint.clone();
+            let use_slot_batch = self.native_session.as_ref().is_some_and(|s| {
+                s.native_decode_batch() < 2 && s.slot_continuous_batch_limit() >= 2
+            });
+            if use_slot_batch && self.native_active_session.is_some() {
+                // Preserve any active conversation's materialized boundary
+                // before multi-slot batching resets the shared decoder.
+                self.retain_active_native_owner()?;
+                self.native_active_session = None;
+            }
             let tokenizer = self.tokenizer.as_ref().context(
                 "continuous batching requires a tokenizer, which this package does not declare",
             )?;
@@ -1740,7 +2034,18 @@ impl Engine {
                  decode session; none is loaded",
             )?;
             let decode: Box<dyn BatchedDecodeSession<'_> + '_> =
-                Box::new(NativeBatchedDecodeSession::new(session, max_batch)?);
+                if session.native_decode_batch() >= 2 {
+                    Box::new(NativeBatchedDecodeSession::new(session, max_batch)?)
+                } else if use_slot_batch {
+                    Box::new(NativeSlotBatchedDecodeSession::new(
+                        session,
+                        max_batch,
+                        tiered_prefix_store,
+                        tiered_prefix_model_hint,
+                    )?)
+                } else {
+                    Box::new(NativeBatchedDecodeSession::new(session, max_batch)?)
+                };
             return ContinuousBatchManager::new(
                 decode,
                 tokenizer,
@@ -2413,6 +2718,387 @@ impl<'a> BatchedDecodeSession<'a> for NativeBatchedDecodeSession<'a> {
 
     fn logits_d2h_stats(&self) -> Option<onnx_genai_ort::decode::LogitsD2hStats> {
         Some(self.d2h)
+    }
+}
+
+/// Multi-slot interleaved continuous-batch adapter for non-CUDA native
+/// decoders (Drift Metal, CPU, hybrid GDN/Conv/PLE/QSA).
+///
+/// Each active row owns an isolated [`crate::native_decode::NativeSlotState`]
+/// holding its full KV + recurrent/compressed state map. Switching slots on
+/// the underlying [`crate::native_decode::NativeDecodeSession`] is an `O(1)`
+/// pointer swap with zero tensor copies or Metal UMA buffer re-imports, and
+/// prompts are prefetched via Phase B [`onnx_genai_kv::TieredPrefixStore`]
+/// before advancing in paced multi-token chunks via `prefill_row_chunk`.
+#[cfg(feature = "native-backend")]
+struct NativeSlotBatchedDecodeSession<'a> {
+    session: &'a mut crate::native_decode::NativeDecodeSession,
+    slots: Vec<crate::native_decode::NativeSlotState>,
+    max_len: usize,
+    tiered_prefix_store: Option<std::sync::Arc<onnx_genai_kv::TieredPrefixStore>>,
+    tiered_prefix_model_hint: Vec<u8>,
+}
+
+#[cfg(feature = "native-backend")]
+impl<'a> NativeSlotBatchedDecodeSession<'a> {
+    fn new(
+        session: &'a mut crate::native_decode::NativeDecodeSession,
+        max_batch: usize,
+        tiered_prefix_store: Option<std::sync::Arc<onnx_genai_kv::TieredPrefixStore>>,
+        tiered_prefix_model_hint: Vec<u8>,
+    ) -> anyhow::Result<Self> {
+        let limit = session.slot_continuous_batch_limit();
+        if limit < 2 {
+            anyhow::bail!(
+                "multi-slot continuous batching is not enabled on this native decode session \
+                 (pass --max-batch >= 2)"
+            );
+        }
+        if max_batch == 0 || max_batch > limit {
+            anyhow::bail!(
+                "native multi-slot continuous batch size {max_batch} must be in 1..={limit}"
+            );
+        }
+        session.reset()?;
+        let max_len = session.slot_batch_max_len();
+        let slots = (0..max_batch)
+            .map(|_| crate::native_decode::NativeSlotState::empty())
+            .collect();
+        Ok(Self {
+            session,
+            slots,
+            max_len,
+            tiered_prefix_store,
+            tiered_prefix_model_hint,
+        })
+    }
+
+    fn slot(&self, row: usize) -> onnx_genai_ort::Result<&crate::native_decode::NativeSlotState> {
+        self.slots.get(row).ok_or_else(|| {
+            onnx_genai_ort::OrtError::InvalidArgument(format!(
+                "native slot continuous batch row {row} out of range for max_batch {}",
+                self.slots.len()
+            ))
+        })
+    }
+
+    fn slot_mut(
+        &mut self,
+        row: usize,
+    ) -> onnx_genai_ort::Result<&mut crate::native_decode::NativeSlotState> {
+        let len = self.slots.len();
+        self.slots.get_mut(row).ok_or_else(|| {
+            onnx_genai_ort::OrtError::InvalidArgument(format!(
+                "native slot continuous batch row {row} out of range for max_batch {len}"
+            ))
+        })
+    }
+
+    fn decode_one_slot(
+        &mut self,
+        row: usize,
+        token: crate::logits::TokenId,
+        past_len: usize,
+    ) -> onnx_genai_ort::Result<Vec<f32>> {
+        let slot = self.slots.get_mut(row).ok_or_else(|| {
+            onnx_genai_ort::OrtError::InvalidArgument(format!(
+                "native slot continuous batch row {row} out of range"
+            ))
+        })?;
+        if !slot.is_active() {
+            return Err(onnx_genai_ort::OrtError::InvalidArgument(format!(
+                "native slot continuous batch row {row} is not active"
+            )));
+        }
+        if slot.current_len() != past_len {
+            return Err(onnx_genai_ort::OrtError::InvalidArgument(format!(
+                "native slot continuous batch row {row} expected past_len {} but received {past_len}",
+                slot.current_len()
+            )));
+        }
+        let logits = self
+            .session
+            .with_slot_state(slot, |s| s.decode_next_logits(&[token], past_len))
+            .map_err(|e| native_err("native slot decode_next_logits", e))?;
+        let last = logits
+            .last()
+            .ok_or_else(|| {
+                onnx_genai_ort::OrtError::InvalidArgument(format!(
+                    "native slot continuous batch row {row} produced empty logits"
+                ))
+            })?
+            .to_vec();
+        Ok(last)
+    }
+}
+
+#[cfg(feature = "native-backend")]
+impl Drop for NativeSlotBatchedDecodeSession<'_> {
+    fn drop(&mut self) {
+        self.slots.clear();
+        let _ = self.session.reset();
+    }
+}
+
+#[cfg(feature = "native-backend")]
+impl<'a> BatchedDecodeSession<'a> for NativeSlotBatchedDecodeSession<'a> {
+    fn batch_size(&self) -> usize {
+        self.slots.len()
+    }
+
+    fn max_len(&self) -> usize {
+        self.max_len
+    }
+
+    fn row_len(&self, row: usize) -> onnx_genai_ort::Result<usize> {
+        Ok(self.slot(row)?.current_len())
+    }
+
+    fn active_rows(&self) -> Vec<usize> {
+        self.slots
+            .iter()
+            .enumerate()
+            .filter_map(|(idx, slot)| slot.is_active().then_some(idx))
+            .collect()
+    }
+
+    fn deactivate_row(&mut self, row: usize) -> onnx_genai_ort::Result<()> {
+        self.slot_mut(row)?.deactivate();
+        Ok(())
+    }
+
+    fn assign_row(&mut self, row: usize) -> onnx_genai_ort::Result<()> {
+        let slot = self.slot_mut(row)?;
+        if slot.is_active() {
+            return Err(onnx_genai_ort::OrtError::InvalidArgument(format!(
+                "native slot continuous batch row {row} is already active"
+            )));
+        }
+        slot.assign();
+        Ok(())
+    }
+
+    fn snapshot_row(
+        &mut self,
+        row: usize,
+    ) -> onnx_genai_ort::Result<onnx_genai_ort::decode::BatchedRowSnapshot> {
+        let slot = self.slot(row)?;
+        let cloned = self
+            .session
+            .clone_slot_state(slot)
+            .map_err(|e| native_err("native slot snapshot_row", e))?;
+        Ok(
+            onnx_genai_ort::decode::BatchedRowSnapshot::with_backend_state(
+                row,
+                cloned.current_len(),
+                cloned.is_active(),
+                cloned,
+            ),
+        )
+    }
+
+    fn restore_row(
+        &mut self,
+        row: usize,
+        snapshot: &onnx_genai_ort::decode::BatchedRowSnapshot,
+    ) -> onnx_genai_ort::Result<()> {
+        if snapshot.row() != row {
+            return Err(onnx_genai_ort::OrtError::InvalidArgument(format!(
+                "native slot snapshot belongs to row {}, not row {row}",
+                snapshot.row()
+            )));
+        }
+        let saved = snapshot
+            .backend_state::<crate::native_decode::NativeSlotState>()
+            .ok_or_else(|| {
+                onnx_genai_ort::OrtError::InvalidArgument(format!(
+                    "native slot snapshot for row {row} is missing backend state"
+                ))
+            })?;
+        let restored = self
+            .session
+            .clone_slot_state(saved)
+            .map_err(|e| native_err("native slot restore_row", e))?;
+        *self.slot_mut(row)? = restored;
+        Ok(())
+    }
+
+    fn step_select(
+        &mut self,
+        next_token_ids: &[i64],
+        position_ids: &[i64],
+        advance_rows: &[bool],
+    ) -> onnx_genai_ort::Result<onnx_genai_ort::decode::BatchStepLogits> {
+        let batch = self.slots.len();
+        if next_token_ids.len() != batch
+            || position_ids.len() != batch
+            || advance_rows.len() != batch
+        {
+            return Err(onnx_genai_ort::OrtError::InvalidArgument(format!(
+                "native slot step_select expects length {batch}, got tokens={} pos={} mask={}",
+                next_token_ids.len(),
+                position_ids.len(),
+                advance_rows.len()
+            )));
+        }
+        let mut rows = vec![None; batch];
+        for row in 0..batch {
+            if !advance_rows[row] {
+                continue;
+            }
+            let token = crate::logits::TokenId::try_from(next_token_ids[row]).map_err(|_| {
+                onnx_genai_ort::OrtError::InvalidArgument(format!(
+                    "native slot token id {} is out of range for u32",
+                    next_token_ids[row]
+                ))
+            })?;
+            let past_len = usize::try_from(position_ids[row]).map_err(|_| {
+                onnx_genai_ort::OrtError::InvalidArgument(format!(
+                    "native slot position id {} is negative or out of range",
+                    position_ids[row]
+                ))
+            })?;
+            rows[row] = Some(self.decode_one_slot(row, token, past_len)?);
+        }
+        Ok(onnx_genai_ort::decode::BatchStepLogits::HostRows(rows))
+    }
+
+    fn step_active(
+        &mut self,
+        next_token_ids: &[i64],
+        position_ids: &[i64],
+    ) -> onnx_genai_ort::Result<onnx_genai_ort::decode::BatchStepLogits> {
+        let active = self.active_rows();
+        if next_token_ids.len() != active.len() || position_ids.len() != active.len() {
+            return Err(onnx_genai_ort::OrtError::InvalidArgument(format!(
+                "native slot step_active expects {} active rows, got tokens={} pos={}",
+                active.len(),
+                next_token_ids.len(),
+                position_ids.len()
+            )));
+        }
+        let tokens = native_token_ids(next_token_ids)?;
+        let past_lens = native_past_lens(position_ids)?;
+        let mut rows = Vec::with_capacity(active.len());
+        for (idx, &slot_row) in active.iter().enumerate() {
+            rows.push(Some(self.decode_one_slot(
+                slot_row,
+                tokens[idx],
+                past_lens[idx],
+            )?));
+        }
+        Ok(onnx_genai_ort::decode::BatchStepLogits::HostRows(rows))
+    }
+
+    fn supports_chunked_prefill(&self) -> bool {
+        true
+    }
+
+    fn try_restore_prefix_for_row(
+        &mut self,
+        row: usize,
+        prompt_tokens: &[u32],
+    ) -> onnx_genai_ort::Result<usize> {
+        let Some(store) = self.tiered_prefix_store.as_ref() else {
+            return Ok(0);
+        };
+        if self.slot(row)?.current_len() != 0
+            || prompt_tokens.len() <= store.block_tokens()
+            || !self.session.supports_tiered_prefix_blocks()
+        {
+            return Ok(0);
+        }
+        let (chain, sidecar_sig) = self.session.tiered_prefix_block_chain(
+            &self.tiered_prefix_model_hint,
+            prompt_tokens,
+            store.block_tokens(),
+        );
+        let Some((matched, block, tier)) =
+            store.find_longest_prefix(&chain, 0, sidecar_sig.as_deref())
+        else {
+            return Ok(0);
+        };
+        let slot = self.slots.get_mut(row).ok_or_else(|| {
+            onnx_genai_ort::OrtError::InvalidArgument(format!(
+                "native slot continuous batch row {row} out of range"
+            ))
+        })?;
+        match self
+            .session
+            .with_slot_state(slot, |s| s.import_tiered_prefix_block(&block))
+        {
+            Ok(()) => {
+                store.record_restored_tokens(matched);
+                tracing::info!(
+                    row,
+                    matched_tokens = matched,
+                    prompt_tokens = prompt_tokens.len(),
+                    ?tier,
+                    "restored tiered RAM/SSD prefix checkpoint into continuous-batch slot"
+                );
+                Ok(matched)
+            }
+            Err(err) => {
+                tracing::warn!(
+                    row,
+                    matched_tokens = matched,
+                    error = %err,
+                    "tiered prefix restore into continuous-batch slot failed; falling back to chunked prefill"
+                );
+                Ok(0)
+            }
+        }
+    }
+
+    fn prefill_row_chunk(
+        &mut self,
+        row: usize,
+        token_ids: &[i64],
+        start_pos: usize,
+        want_logits: bool,
+    ) -> onnx_genai_ort::Result<Option<Vec<f32>>> {
+        if token_ids.is_empty() {
+            return Err(onnx_genai_ort::OrtError::InvalidArgument(
+                "native slot prefill_row_chunk requires at least one token".to_string(),
+            ));
+        }
+        let tokens = native_token_ids(token_ids)?;
+        let slot = self.slots.get_mut(row).ok_or_else(|| {
+            onnx_genai_ort::OrtError::InvalidArgument(format!(
+                "native slot continuous batch row {row} out of range"
+            ))
+        })?;
+        if !slot.is_active() {
+            return Err(onnx_genai_ort::OrtError::InvalidArgument(format!(
+                "native slot continuous batch row {row} is not active"
+            )));
+        }
+        if slot.current_len() != start_pos {
+            return Err(onnx_genai_ort::OrtError::InvalidArgument(format!(
+                "native slot prefill_row_chunk row {row} expected start_pos {} but got {start_pos}",
+                slot.current_len()
+            )));
+        }
+        if want_logits {
+            let logits = self
+                .session
+                .with_slot_state(slot, |s| s.decode_next_logits(&tokens, start_pos))
+                .map_err(|e| native_err("native slot prefill_row_chunk logits", e))?;
+            let last = logits
+                .last()
+                .ok_or_else(|| {
+                    onnx_genai_ort::OrtError::InvalidArgument(format!(
+                        "native slot prefill_row_chunk row {row} produced empty logits"
+                    ))
+                })?
+                .to_vec();
+            Ok(Some(last))
+        } else {
+            self.session
+                .with_slot_state(slot, |s| s.prefill_prefix(&tokens))
+                .map_err(|e| native_err("native slot prefill_row_chunk", e))?;
+            Ok(None)
+        }
     }
 }
 
@@ -3877,5 +4563,533 @@ mod tests {
         assert_eq!(occupancy.mean_rows_per_step(), None);
         assert_eq!(occupancy.peak_utilization(), 0.0);
         assert_eq!(occupancy.max_batch, 1);
+    }
+
+    #[test]
+    fn decode_repay_pacer_shrinks_chunks_and_repays_debt() {
+        let mut pacer = DecodeRepayPacer::default();
+        assert_eq!(pacer.chunk_size(0), 512);
+        assert_eq!(pacer.chunk_size(1), 256);
+        assert_eq!(pacer.chunk_size(2), 256);
+        assert_eq!(pacer.chunk_size(3), 128);
+        assert_eq!(pacer.chunk_size(8), 128);
+
+        assert!(pacer.can_prefill(0));
+        assert!(pacer.can_prefill(2));
+
+        pacer.charge_prefill(120.0); // 120 * 0.25 = 30.0 ms debt
+        assert!(
+            pacer.can_prefill(0),
+            "must still allow prefill when zero decode rows are active"
+        );
+        assert!(
+            !pacer.can_prefill(1),
+            "active decoders must repay prefill debt before admitting another chunk"
+        );
+
+        pacer.repay_decode(12.0);
+        assert!(!pacer.can_prefill(1));
+        pacer.repay_decode(18.0);
+        assert!(pacer.can_prefill(1));
+
+        pacer.charge_prefill(50_000.0);
+        assert_eq!(pacer.prefill_debt_ms, DecodeRepayPacer::MAX_PREFILL_DEBT_MS);
+    }
+
+    struct ScriptedChunkedDecode {
+        batch: usize,
+        vocab: usize,
+        row_len: Vec<usize>,
+        active: Vec<bool>,
+        row_tokens: Vec<Vec<i64>>,
+        row_logits: Vec<Vec<f32>>,
+        prefix_restore_len: usize,
+        prefill_chunks: std::rc::Rc<std::cell::RefCell<Vec<(usize, usize, bool)>>>,
+        decode_steps: std::rc::Rc<std::cell::RefCell<Vec<Vec<usize>>>>,
+        timeline: std::rc::Rc<std::cell::RefCell<Vec<String>>>,
+        restored_rows: std::rc::Rc<std::cell::RefCell<Vec<usize>>>,
+    }
+
+    impl ScriptedChunkedDecode {
+        fn new(row_logits: Vec<Vec<f32>>, vocab: usize, prefix_restore_len: usize) -> Self {
+            let batch = row_logits.len();
+            Self {
+                batch,
+                vocab,
+                row_len: vec![0; batch],
+                active: vec![false; batch],
+                row_tokens: vec![Vec::new(); batch],
+                row_logits,
+                prefix_restore_len,
+                prefill_chunks: std::rc::Rc::new(std::cell::RefCell::new(Vec::new())),
+                decode_steps: std::rc::Rc::new(std::cell::RefCell::new(Vec::new())),
+                timeline: std::rc::Rc::new(std::cell::RefCell::new(Vec::new())),
+                restored_rows: std::rc::Rc::new(std::cell::RefCell::new(Vec::new())),
+            }
+        }
+    }
+
+    impl<'a> BatchedDecodeSession<'a> for ScriptedChunkedDecode {
+        fn batch_size(&self) -> usize {
+            self.batch
+        }
+
+        fn max_len(&self) -> usize {
+            4096
+        }
+
+        fn row_len(&self, row: usize) -> onnx_genai_ort::Result<usize> {
+            Ok(self.row_len[row])
+        }
+
+        fn active_rows(&self) -> Vec<usize> {
+            self.active
+                .iter()
+                .enumerate()
+                .filter_map(|(i, &a)| a.then_some(i))
+                .collect()
+        }
+
+        fn deactivate_row(&mut self, row: usize) -> onnx_genai_ort::Result<()> {
+            self.active[row] = false;
+            self.row_len[row] = 0;
+            self.row_tokens[row].clear();
+            Ok(())
+        }
+
+        fn assign_row(&mut self, row: usize) -> onnx_genai_ort::Result<()> {
+            self.active[row] = true;
+            self.row_len[row] = 0;
+            self.row_tokens[row].clear();
+            Ok(())
+        }
+
+        fn snapshot_row(
+            &mut self,
+            row: usize,
+        ) -> onnx_genai_ort::Result<onnx_genai_ort::decode::BatchedRowSnapshot> {
+            Ok(
+                onnx_genai_ort::decode::BatchedRowSnapshot::with_backend_state(
+                    row,
+                    self.row_len[row],
+                    self.active[row],
+                    self.row_tokens[row].clone(),
+                ),
+            )
+        }
+
+        fn restore_row(
+            &mut self,
+            row: usize,
+            snapshot: &onnx_genai_ort::decode::BatchedRowSnapshot,
+        ) -> onnx_genai_ort::Result<()> {
+            self.row_len[row] = snapshot.logical_len();
+            self.active[row] = snapshot.active();
+            if let Some(tokens) = snapshot.backend_state::<Vec<i64>>() {
+                self.row_tokens[row] = tokens.clone();
+            }
+            self.restored_rows.borrow_mut().push(row);
+            Ok(())
+        }
+
+        fn step_select(
+            &mut self,
+            next_token_ids: &[i64],
+            position_ids: &[i64],
+            advance_rows: &[bool],
+        ) -> onnx_genai_ort::Result<BatchStepLogits> {
+            let mut stepped = Vec::new();
+            let mut rows = vec![None; self.batch];
+            for row in 0..self.batch {
+                if !advance_rows[row] {
+                    continue;
+                }
+                assert_eq!(position_ids[row] as usize, self.row_len[row]);
+                self.row_tokens[row].push(next_token_ids[row]);
+                self.row_len[row] += 1;
+                stepped.push(row);
+                rows[row] = Some(self.row_logits[row].clone());
+            }
+            self.decode_steps.borrow_mut().push(stepped.clone());
+            self.timeline
+                .borrow_mut()
+                .push(format!("decode:{stepped:?}"));
+            Ok(BatchStepLogits::HostRows(rows))
+        }
+
+        fn step_active(
+            &mut self,
+            next_token_ids: &[i64],
+            position_ids: &[i64],
+        ) -> onnx_genai_ort::Result<BatchStepLogits> {
+            let active = self.active_rows();
+            let mut rows = Vec::with_capacity(active.len());
+            for (idx, &row) in active.iter().enumerate() {
+                assert_eq!(position_ids[idx] as usize, self.row_len[row]);
+                self.row_tokens[row].push(next_token_ids[idx]);
+                self.row_len[row] += 1;
+                rows.push(Some(self.row_logits[row].clone()));
+            }
+            self.decode_steps.borrow_mut().push(active);
+            Ok(BatchStepLogits::HostRows(rows))
+        }
+
+        fn supports_chunked_prefill(&self) -> bool {
+            true
+        }
+
+        fn try_restore_prefix_for_row(
+            &mut self,
+            row: usize,
+            prompt_tokens: &[u32],
+        ) -> onnx_genai_ort::Result<usize> {
+            if self.prefix_restore_len > 0 && prompt_tokens.len() > self.prefix_restore_len {
+                self.row_len[row] = self.prefix_restore_len;
+                self.row_tokens[row] = prompt_tokens[..self.prefix_restore_len]
+                    .iter()
+                    .map(|&t| i64::from(t))
+                    .collect();
+                Ok(self.prefix_restore_len)
+            } else {
+                Ok(0)
+            }
+        }
+
+        fn prefill_row_chunk(
+            &mut self,
+            row: usize,
+            token_ids: &[i64],
+            start_pos: usize,
+            want_logits: bool,
+        ) -> onnx_genai_ort::Result<Option<Vec<f32>>> {
+            assert_eq!(start_pos, self.row_len[row]);
+            self.row_tokens[row].extend_from_slice(token_ids);
+            self.row_len[row] += token_ids.len();
+            self.prefill_chunks
+                .borrow_mut()
+                .push((row, token_ids.len(), want_logits));
+            self.timeline.borrow_mut().push(format!(
+                "prefill:row={row}:len={}:done={want_logits}",
+                token_ids.len()
+            ));
+            let _ = self.vocab;
+            Ok(want_logits.then(|| self.row_logits[row].clone()))
+        }
+    }
+
+    #[test]
+    fn chunked_prefill_interleaves_with_active_decode_and_backfills() {
+        let tokenizer = test_tokenizer();
+        let vocab = 8;
+        let mut logits_row0 = vec![0.0; vocab];
+        logits_row0[2] = 5.0;
+        let mut logits_row1 = vec![0.0; vocab];
+        logits_row1[3] = 5.0;
+        let backend = ScriptedChunkedDecode::new(vec![logits_row0, logits_row1], vocab, 256);
+        let chunks = backend.prefill_chunks.clone();
+        let decode_steps = backend.decode_steps.clone();
+        let timeline = backend.timeline.clone();
+        let mut manager = ContinuousBatchManager::new(
+            Box::new(backend),
+            &tokenizer,
+            crate::engine::EndTokenPolicy::new(Vec::new(), None).unwrap(),
+            None,
+            Some(vocab),
+            2,
+            batch_runtime(),
+            crate::ProcessorAllocationScope::standalone(1024 * 1024 * 1024),
+        )
+        .unwrap();
+
+        // Row 0: short prompt (16 tokens) generating 4 tokens.
+        // Row 1: long prompt (900 tokens; 256 restored from prefix cache, 644 left) generating 2 tokens.
+        // Row 2: queued backfill request (20 tokens) generating 2 tokens.
+        let mut short_req = GenerateRequest::new(GeneratePrompt::TokenIds(vec![1; 16]));
+        short_req.options = GenerateOptions {
+            greedy: true,
+            max_new_tokens: 4,
+            ..Default::default()
+        };
+        let mut long_req = GenerateRequest::new(GeneratePrompt::TokenIds(vec![1; 900]));
+        long_req.options = GenerateOptions {
+            greedy: true,
+            max_new_tokens: 2,
+            ..Default::default()
+        };
+        let mut backfill_req = GenerateRequest::new(GeneratePrompt::TokenIds(vec![1; 20]));
+        backfill_req.options = GenerateOptions {
+            greedy: true,
+            max_new_tokens: 2,
+            ..Default::default()
+        };
+
+        let h0 = manager.submit(short_req).unwrap();
+        let h1 = manager.submit(long_req).unwrap();
+        let h2 = manager.submit(backfill_req).unwrap();
+
+        let mut finished: HashMap<usize, GenerateResult> = HashMap::new();
+        while manager.has_pending_work() {
+            manager.step().unwrap();
+            for event in manager.poll() {
+                match event {
+                    ContinuousBatchEvent::Finished { handle, result } => {
+                        finished.insert(handle.id, result);
+                    }
+                    ContinuousBatchEvent::Aborted { error, .. } => {
+                        panic!("unexpected abort: {error}");
+                    }
+                    ContinuousBatchEvent::Token { .. } => {}
+                }
+            }
+        }
+        manager.drain().unwrap();
+
+        let events = timeline.borrow();
+        let first_row0_decode = events
+            .iter()
+            .position(|e| e == "decode:[0]")
+            .expect("row 0 must advance through interleaved decode");
+        let row1_prefill_done = events
+            .iter()
+            .position(|e| e.starts_with("prefill:row=1:") && e.ends_with(":done=true"))
+            .expect("row 1 must complete chunked prefill");
+        assert!(
+            first_row0_decode < row1_prefill_done,
+            "short request must decode before long request finishes chunked prefill: {events:?}"
+        );
+        assert_eq!(finished[&h0.id].token_ids, vec![2, 2, 2, 2]);
+        assert_eq!(finished[&h1.id].token_ids, vec![3, 3]);
+        assert_eq!(
+            finished[&h1.id].prefix_cache_hit_len, 256,
+            "restored tiered prefix length must be propagated to row result"
+        );
+        assert_eq!(finished[&h2.id].token_ids, vec![2, 2]);
+
+        let recorded_chunks = chunks.borrow();
+        let row1_chunks: Vec<usize> = recorded_chunks
+            .iter()
+            .filter(|&&(row, _, _)| row == 1)
+            .map(|&(_, len, _)| len)
+            .collect();
+        assert_eq!(
+            row1_chunks.iter().sum::<usize>(),
+            900 - 256,
+            "remaining prompt tokens after prefix restore must sum exactly"
+        );
+        assert!(
+            row1_chunks.iter().all(|&len| len <= 512),
+            "prefill chunks must respect DecodeRepayPacer bounds: {row1_chunks:?}"
+        );
+        assert!(
+            !decode_steps.borrow().is_empty(),
+            "active decode rows must advance through step_select"
+        );
+    }
+
+    #[test]
+    fn chunked_prefill_cancellation_rolls_back_atomically() {
+        let tokenizer = test_tokenizer();
+        let vocab = 8;
+        let mut logits_row0 = vec![0.0; vocab];
+        logits_row0[2] = 5.0;
+        let mut logits_row1 = vec![0.0; vocab];
+        logits_row1[3] = 5.0;
+        let backend = ScriptedChunkedDecode::new(vec![logits_row0, logits_row1], vocab, 0);
+        let restored = backend.restored_rows.clone();
+        let mut manager = ContinuousBatchManager::new(
+            Box::new(backend),
+            &tokenizer,
+            crate::engine::EndTokenPolicy::new(Vec::new(), None).unwrap(),
+            None,
+            Some(vocab),
+            2,
+            batch_runtime(),
+            crate::ProcessorAllocationScope::standalone(1024 * 1024 * 1024),
+        )
+        .unwrap();
+
+        let mut req0 = GenerateRequest::new(GeneratePrompt::TokenIds(vec![1; 1200]));
+        req0.options = GenerateOptions {
+            greedy: true,
+            max_new_tokens: 3,
+            ..Default::default()
+        };
+        let mut req1 = GenerateRequest::new(GeneratePrompt::TokenIds(vec![1; 16]));
+        req1.options = GenerateOptions {
+            greedy: true,
+            max_new_tokens: 3,
+            ..Default::default()
+        };
+        let h0 = manager.submit(req0).unwrap();
+        let h1 = manager.submit(req1).unwrap();
+
+        // Advance one step so row 0 has partially prefilled (512 / 1200 tokens), then cancel row 0.
+        manager.step().unwrap();
+        assert!(manager.cancel(h0).unwrap());
+
+        let mut aborted_h0 = false;
+        let mut finished_h1 = None;
+        for event in manager.poll() {
+            match event {
+                ContinuousBatchEvent::Aborted { handle, .. } if handle == h0 => {
+                    aborted_h0 = true;
+                }
+                ContinuousBatchEvent::Finished { handle, result } if handle == h1 => {
+                    finished_h1 = Some(result);
+                }
+                _ => {}
+            }
+        }
+        while manager.has_pending_work() {
+            manager.step().unwrap();
+            for event in manager.poll() {
+                if let ContinuousBatchEvent::Finished { handle, result } = event
+                    && handle == h1
+                {
+                    finished_h1 = Some(result);
+                }
+            }
+        }
+        manager.drain().unwrap();
+
+        assert!(aborted_h0, "cancelled mid-prefill row must emit Aborted");
+        assert!(
+            restored.borrow().contains(&0),
+            "cancelled mid-prefill row must restore its snapshot baseline"
+        );
+        assert_eq!(
+            finished_h1
+                .expect("sibling row must finish cleanly")
+                .token_ids,
+            vec![3, 3, 3]
+        );
+    }
+
+    #[cfg(feature = "native-backend")]
+    #[test]
+    fn native_slot_continuous_batch_matches_single_request_greedy_on_tiny_llm() {
+        let fixture = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/fixtures/tiny-llm");
+
+        // Default config (no native_decode_batch) keeps single-sequence capability.
+        let default_engine = Engine::from_dir(
+            &fixture,
+            crate::EngineConfig {
+                decode_backend: EngineDecodeBackend::Native,
+                ..Default::default()
+            },
+        )
+        .expect("load tiny-llm default native engine");
+        assert_eq!(
+            default_engine
+                .batching_capability()
+                .max_concurrent_sequences,
+            Some(1)
+        );
+        drop(default_engine);
+
+        // Requesting native_decode_batch = Some(3) unlocks NativeSlotBatchedDecodeSession.
+        let mut engine = Engine::from_dir(
+            &fixture,
+            crate::EngineConfig {
+                decode_backend: EngineDecodeBackend::Native,
+                native_decode_batch: Some(3),
+                ..Default::default()
+            },
+        )
+        .expect("load tiny-llm multi-slot native engine");
+        assert_eq!(
+            engine.batching_capability().max_concurrent_sequences,
+            Some(3)
+        );
+
+        let prompts: Vec<Vec<TokenId>> =
+            vec![vec![1, 2, 3, 4], vec![5, 6, 7, 8, 9, 10], vec![2, 4, 6]];
+        let make_req = |tokens: &[TokenId]| {
+            let mut req = GenerateRequest::new(GeneratePrompt::TokenIds(tokens.to_vec()));
+            req.options = GenerateOptions {
+                greedy: true,
+                max_new_tokens: 6,
+                ..Default::default()
+            };
+            req
+        };
+
+        let expected: Vec<Vec<TokenId>> = prompts
+            .iter()
+            .map(|tokens| {
+                engine
+                    .generate(make_req(tokens))
+                    .expect("single-request reference generation")
+                    .token_ids
+                    .to_vec()
+            })
+            .collect();
+
+        let batched_requests: Vec<GenerateRequest> = prompts.iter().map(|t| make_req(t)).collect();
+        let batched = engine
+            .run_continuous_batch(batched_requests, 3)
+            .expect("native slot continuous batch generation");
+        let actual: Vec<Vec<TokenId>> = batched.into_iter().map(|r| r.token_ids.to_vec()).collect();
+
+        assert_eq!(
+            actual, expected,
+            "multi-slot native continuous batch must produce bit-identical greedy tokens to solo generation"
+        );
+    }
+
+    #[test]
+    fn chunked_prefill_pass_rollover_preserves_live_staged_tokens() {
+        let tokenizer = test_tokenizer();
+        let vocab = 8;
+        let mut logits_row0 = vec![0.0; vocab];
+        logits_row0[2] = 5.0;
+        let mut logits_row1 = vec![0.0; vocab];
+        logits_row1[3] = 5.0;
+        let backend = ScriptedChunkedDecode::new(vec![logits_row0, logits_row1], vocab, 0);
+        // Tight metadata_max_context = 8 forces a workflow pass rollover while
+        // staggered rows still hold staged tokens.
+        let mut manager = ContinuousBatchManager::new(
+            Box::new(backend),
+            &tokenizer,
+            crate::engine::EndTokenPolicy::new(Vec::new(), None).unwrap(),
+            Some(8),
+            Some(vocab),
+            2,
+            batch_runtime(),
+            crate::ProcessorAllocationScope::standalone(1024 * 1024 * 1024),
+        )
+        .unwrap();
+
+        let mut req0 = GenerateRequest::new(GeneratePrompt::TokenIds(vec![1, 2]));
+        req0.options = GenerateOptions {
+            greedy: true,
+            max_new_tokens: 6,
+            ..Default::default()
+        };
+        let mut req1 = GenerateRequest::new(GeneratePrompt::TokenIds(vec![1, 2]));
+        req1.options = GenerateOptions {
+            greedy: true,
+            max_new_tokens: 6,
+            ..Default::default()
+        };
+        let h0 = manager.submit(req0).unwrap();
+        let h1 = manager.submit(req1).unwrap();
+
+        let mut finished: HashMap<usize, GenerateResult> = HashMap::new();
+        while manager.has_pending_work() {
+            manager.step().unwrap();
+            for event in manager.poll() {
+                if let ContinuousBatchEvent::Finished { handle, result } = event {
+                    finished.insert(handle.id, result);
+                }
+            }
+        }
+        manager.drain().unwrap();
+        assert!(
+            manager.passes >= 2,
+            "tight bound must exercise pass rollover"
+        );
+        assert_eq!(finished[&h0.id].token_ids, vec![2; 6]);
+        assert_eq!(finished[&h1.id].token_ids, vec![3; 6]);
     }
 }

@@ -14,7 +14,7 @@ impl Engine {
 
     /// Retain the actual closed physical owner before a cold rollback guard
     /// could detach it. Immutable retained capsules share their original lease.
-    pub(in super::super) fn retain_active_native_owner(&mut self) -> anyhow::Result<()> {
+    pub(crate) fn retain_active_native_owner(&mut self) -> anyhow::Result<()> {
         let Some(previous) = self.native_active_session else {
             return Ok(());
         };
@@ -150,6 +150,25 @@ impl Engine {
         };
         self.native_active_session = Some(target.id());
         Ok(Some(reused))
+    }
+
+    /// Whether tiered RAM/SSD prefix checkpoint reuse is permitted by this
+    /// package's policy and state-group declarations. Shared between the
+    /// single-request native path and multi-slot continuous batching.
+    pub(crate) fn tiered_prefix_reuse_permitted(&self) -> bool {
+        self.prefix_reuse_permitted()
+            || self.metadata.decoder_io().is_some_and(|io| {
+                let has_position_history =
+                    io.state_groups.iter().any(|g| g.name == "position_history");
+                !has_position_history
+                    && io.state_groups.iter().any(|g| {
+                        matches!(
+                            g.kind,
+                            onnx_genai_metadata::StateKind::Recurrent
+                                | onnx_genai_metadata::StateKind::CompressedAttention
+                        )
+                    })
+            })
     }
 
     pub(super) fn prepare_native_session_prompt(
@@ -368,19 +387,7 @@ impl Engine {
         // reuse across non-recurrent attention state (e.g., coordinate position
         // history), while allowing exact-boundary full-state checkpoints on
         // standard and hybrid recurrent (GDN/Conv/QSA) decoders.
-        let tiered_reuse_permitted = prefix_reuse_permitted
-            || self.metadata.decoder_io().is_some_and(|io| {
-                let has_position_history =
-                    io.state_groups.iter().any(|g| g.name == "position_history");
-                !has_position_history
-                    && io.state_groups.iter().any(|g| {
-                        matches!(
-                            g.kind,
-                            onnx_genai_metadata::StateKind::Recurrent
-                                | onnx_genai_metadata::StateKind::CompressedAttention
-                        )
-                    })
-            });
+        let tiered_reuse_permitted = self.tiered_prefix_reuse_permitted();
         if let Some(store) = self.tiered_prefix_store.clone()
             && tiered_reuse_permitted
             && !options.cold_start

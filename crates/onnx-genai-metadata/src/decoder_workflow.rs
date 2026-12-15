@@ -931,13 +931,36 @@ pub fn iteration_variant(
     // re-authoring of one loop instead of a second description of it: a package
     // that binds an extra decoder port, or a static-cache package whose policy
     // publishes `cache_lengths`, carries that through untouched.
+    let mut block_ports = ComponentPorts {
+        inputs: decoder.ports.inputs.clone(),
+        outputs: merged(&decoder.ports.outputs, &token_policy.ports.outputs),
+        roles: decoder.ports.roles.clone(),
+    };
+    if matches!(policy, IterationPolicy::ContinuousBatch) {
+        // A graph exported with a pinned single-sequence batch axis (`[1, ...]`)
+        // still runs inside the row-major continuous-batch host block (for
+        // example via multi-slot interleaved execution). Lift any request-
+        // aligned axis-0 `Fixed(1)` on the re-authored block's ports to the
+        // symbolic `"batch"` axis so the loop validator accepts `max_batch >= 2`.
+        for contract in block_ports
+            .inputs
+            .values_mut()
+            .chain(block_ports.outputs.values_mut())
+        {
+            if matches!(
+                contract.batch_layout,
+                BatchLayout::RequestAligned { axis: 0 }
+            ) && matches!(
+                contract.shape.first(),
+                Some(crate::schema::TensorDimension::Fixed(1))
+            ) {
+                contract.shape[0] = crate::schema::TensorDimension::Symbol("batch".to_string());
+            }
+        }
+    }
     let block = WorkflowComponent {
         implementation: ComponentImplementation::Binding,
-        ports: ComponentPorts {
-            inputs: decoder.ports.inputs.clone(),
-            outputs: merged(&decoder.ports.outputs, &token_policy.ports.outputs),
-            roles: decoder.ports.roles.clone(),
-        },
+        ports: block_ports,
         contract: Some(crate::schema::ComponentContract {
             id: contract.to_string(),
             version: ITERATION_CONTRACT_VERSION.to_string(),
@@ -2975,6 +2998,42 @@ mod resolved_initializer_tests {
         assert_eq!(
             port.initializer.as_ref().unwrap().contract.shape[1],
             TensorDimension::Fixed(0)
+        );
+    }
+
+    #[test]
+    fn continuous_batch_iteration_variant_lifts_fixed_single_sequence_batch_axis() {
+        let abi = DecoderAbi {
+            token_input: Some("input_ids".into()),
+            logits_output: Some("logits".into()),
+            ..DecoderAbi::default()
+        };
+        let mut fixed_tokens = token_contract();
+        fixed_tokens.shape[0] = TensorDimension::Fixed(1);
+        let mut fixed_logits = logits_contract();
+        fixed_logits.shape[0] = TensorDimension::Fixed(1);
+        let workflow = decoder_workflow(
+            &abi,
+            ComponentImplementation::Graph,
+            &DecoderFacts {
+                max_sequence_length: Some(32),
+                port_contracts: BTreeMap::from([
+                    ("input_ids".into(), fixed_tokens),
+                    ("logits".into(), fixed_logits),
+                ]),
+            },
+        )
+        .unwrap();
+
+        let batched = iteration_variant(&workflow, IterationPolicy::ContinuousBatch).unwrap();
+        let block = &batched.components[BATCH_STEP_COMPONENT];
+        assert_eq!(
+            block.ports.inputs["input_ids"].shape[0],
+            TensorDimension::Symbol("batch".into())
+        );
+        assert_eq!(
+            block.ports.outputs["logits"].shape[0],
+            TensorDimension::Symbol("batch".into())
         );
     }
 }
