@@ -79,7 +79,7 @@ fn vram_budget_bytes() -> u64 {
 
 struct Run {
     token_ids: Vec<u32>,
-    stats: onnx_runtime_ep_cuda::GlobalOffloadStats,
+    stats: onnx_runtime_ep_api::offload::GlobalOffloadStats,
     elapsed: Duration,
 }
 
@@ -92,8 +92,8 @@ fn decode_once(dir: &std::path::Path, budget: u64, capture: bool) -> anyhow::Res
         std::env::set_var("ONNX_GENAI_EP", "cuda");
         // Managed no-spill comes from the explicit byte vram_limit below, not the
         // env offload knobs — clear them so this measures the #716 path only.
-        std::env::remove_var(onnx_runtime_ep_cuda::WEIGHT_OFFLOAD_ENV);
-        std::env::remove_var(onnx_runtime_ep_cuda::WEIGHT_OFFLOAD_DEVICE_BYTES_ENV);
+        std::env::remove_var(onnx_runtime_ep_api::offload::WEIGHT_OFFLOAD_ENV);
+        std::env::remove_var(onnx_runtime_ep_api::offload::WEIGHT_OFFLOAD_DEVICE_BYTES_ENV);
         // Force capture ON/OFF explicitly; `_explicit` honors an explicit 0.
         std::env::set_var("ONNX_GENAI_CUDA_GRAPH", if capture { "1" } else { "0" });
     }
