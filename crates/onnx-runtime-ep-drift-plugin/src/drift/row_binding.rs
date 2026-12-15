@@ -107,8 +107,8 @@ impl RowBinding {
             && spec.context <= 8
             && spec.context * spec.heads_per_order == count
             && let (Some(past_slot), Some(tok_slot)) = (
-                graph.inputs.iter().position(|&v| v == spec.past_tokens),
-                graph.inputs.iter().position(|&v| v == spec.token_ids),
+                graph.inputs().iter().position(|&v| v == spec.past_tokens),
+                graph.inputs().iter().position(|&v| v == spec.token_ids),
             )
         {
             return Some(Self {
@@ -130,7 +130,7 @@ impl RowBinding {
                 count,
             });
         }
-        let nodes = graph.nodes_between(&graph.inputs, &[indices]);
+        let nodes = graph.nodes_between(graph.inputs(), &[indices]);
         if nodes.len() > 128
             || nodes.iter().any(|&id| {
                 let node = graph.node(id);
@@ -164,7 +164,7 @@ impl RowBinding {
         values.insert(indices);
         let mut inputs = Vec::new();
         let mut ids = Vec::new();
-        for (slot, &value) in graph.inputs.iter().enumerate() {
+        for (slot, &value) in graph.inputs().iter().enumerate() {
             if !values.contains(&value) {
                 continue;
             }
@@ -181,7 +181,7 @@ impl RowBinding {
         }
         if values.iter().any(|&value| {
             graph
-                .initializers
+                .initializers()
                 .get(&value)
                 .is_some_and(|weight| !matches!(weight, WeightRef::Inline(_)))
         }) {
@@ -197,7 +197,7 @@ impl RowBinding {
             .filter(|id| !live.contains(id))
             .collect();
         compact.remove_nodes(&discard);
-        compact.initializers.retain(|id, _| values.contains(id));
+        compact.retain_initializers(|id, _| values.contains(id));
         compact.validate().ok()?;
         Some(Self {
             evaluator: IndexEvaluator::Session {

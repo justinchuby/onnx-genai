@@ -370,8 +370,8 @@ fn partial_metadata_still_rejects_every_known_invalid_fact() {
     assert!(malformed_equation.to_string().contains("invalid character"));
 
     let mut known_shape_unknown_type = einsum_graph(12, DataType::Float32);
-    let input = known_shape_unknown_type.inputs[0];
-    let output = known_shape_unknown_type.outputs[0];
+    let input = known_shape_unknown_type.inputs()[0];
+    let output = known_shape_unknown_type.outputs()[0];
     known_shape_unknown_type.value_mut(input).shape = static_shape([2, 3]);
     known_shape_unknown_type.mark_value_type_unknown(input);
     known_shape_unknown_type.mark_value_type_unknown(output);

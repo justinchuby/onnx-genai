@@ -5977,12 +5977,12 @@ fn request_static_decoder_from(
 ) -> NativeDecodeSession {
     let mut graph = session.graph().clone();
     let logits = graph
-        .outputs
+        .outputs()
         .iter()
         .copied()
         .find(|&id| graph.value(id).name.as_deref() == Some("logits"))
         .unwrap();
-    let producer = graph.value(logits).producer.unwrap();
+    let producer = graph.value(logits).producer().unwrap();
     let mut node = graph.node(producer).clone();
     let original = graph.create_value(DataType::Float32, graph.value(logits).shape.clone());
     *node
@@ -5999,12 +5999,12 @@ fn request_static_decoder_from(
     // not only via the adapter's cursor metadata.
     let kv_outputs = io.kv_outputs.as_ref().unwrap();
     let present_key = graph
-        .outputs
+        .outputs()
         .iter()
         .copied()
         .find(|&id| graph.value(id).name.as_deref() == Some(kv_outputs[0].as_str()))
         .unwrap();
-    let concat = graph.value(present_key).producer.unwrap();
+    let concat = graph.value(present_key).producer().unwrap();
     let current = graph.node(concat).inputs[1].unwrap();
     let conditioned_current =
         graph.create_value(DataType::Float32, graph.value(current).shape.clone());
@@ -6015,14 +6015,14 @@ fn request_static_decoder_from(
         conditioned_current,
         &[],
     );
-    for output in graph.outputs.clone() {
+    for output in graph.outputs().to_vec() {
         if graph
             .value(output)
             .name
             .as_deref()
             .is_some_and(|name| kv_outputs.iter().any(|output| output == name))
         {
-            let producer = graph.value(output).producer.unwrap();
+            let producer = graph.value(output).producer().unwrap();
             let mut node = graph.node(producer).clone();
             assert_eq!(node.op_type, "Concat");
             node.inputs[1] = Some(conditioned_current);
@@ -6030,7 +6030,7 @@ fn request_static_decoder_from(
         }
     }
     let past_key = graph
-        .inputs
+        .inputs()
         .iter()
         .copied()
         .find(|&id| {
@@ -6468,7 +6468,7 @@ fn request_static_optional_defaults_are_resolved_once_and_restore_after_override
     let mut graph = original.session.graph().clone();
     drop(original);
     let input = graph
-        .inputs
+        .inputs()
         .iter()
         .copied()
         .find(|&id| graph.value(id).name.as_deref() == Some("explicit.conditioning"))
@@ -6513,7 +6513,7 @@ fn request_static_default_decoder() -> NativeDecodeSession {
     let mut graph = original.session.graph().clone();
     drop(original);
     let input = graph
-        .inputs
+        .inputs()
         .iter()
         .copied()
         .find(|&id| graph.value(id).name.as_deref() == Some("explicit.conditioning"))
@@ -6580,7 +6580,7 @@ fn request_static_full_snapshots_restore_context_outside_a_scope_and_refuse_acti
 fn request_static_recurrent_snapshots_refuse_mixed_conditioning_before_writes() {
     let mut graph = mutating_hybrid_decoder().graph().clone();
     let token = graph
-        .inputs
+        .inputs()
         .iter()
         .copied()
         .find(|&id| graph.value(id).name.as_deref() == Some("input_ids"))
@@ -6670,12 +6670,12 @@ fn automatic_parameter_decoder(
     let mut graph = original.session.graph().clone();
     drop(original);
     let logits = graph
-        .outputs
+        .outputs()
         .iter()
         .copied()
         .find(|&id| graph.value(id).name.as_deref() == Some("logits"))
         .unwrap();
-    let producer = graph.value(logits).producer.unwrap();
+    let producer = graph.value(logits).producer().unwrap();
     let scalar = graph.create_value(DataType::Float32, graph.value(logits).shape.clone());
     let mut node = graph.node(producer).clone();
     *node
@@ -7366,12 +7366,12 @@ fn automatic_two_parameter_decoder(
     let mut graph = original.session.graph().clone();
     drop(original);
     let logits = graph
-        .outputs
+        .outputs()
         .iter()
         .copied()
         .find(|&id| graph.value(id).name.as_deref() == Some("logits"))
         .unwrap();
-    let producer = graph.value(logits).producer.unwrap();
+    let producer = graph.value(logits).producer().unwrap();
     let scalar = graph.create_value(DataType::Float32, graph.value(logits).shape.clone());
     let mut node = graph.node(producer).clone();
     *node
@@ -7486,7 +7486,7 @@ fn automatic_two_parameter_decoder(
     // The second physical target is an ordinary identity projection with its
     // own retained source provenance. Both targets execute in the same graph.
     let first_output = graph.create_value(dtype, graph.value(projected).shape.clone());
-    let producer = graph.value(projected).producer.unwrap();
+    let producer = graph.value(projected).producer().unwrap();
     let mut node = graph.node(producer).clone();
     *node
         .outputs
@@ -7919,7 +7919,7 @@ fn governed_external_file_native_loader_preserves_warm_decoder_values() -> anyho
     let root = tempfile::tempdir()?;
     let source = tiny_decoder(false);
     let mut graph = source.graph().clone();
-    let raw_logits = graph.outputs[0];
+    let raw_logits = graph.outputs()[0];
     graph.value_mut(raw_logits).name = Some("unbiased_logits".into());
     let logits = graph.create_named_value(
         "logits",
@@ -7927,7 +7927,7 @@ fn governed_external_file_native_loader_preserves_warm_decoder_values() -> anyho
         graph.value(raw_logits).shape.clone(),
     );
     let bias = graph.create_named_value("external_bias", DataType::Float32, static_shape([1]));
-    graph.initializers.insert(
+    graph.set_initializer(
         bias,
         WeightRef::Inline(Arc::new(TensorData::from_raw(
             DataType::Float32,
@@ -7936,7 +7936,7 @@ fn governed_external_file_native_loader_preserves_warm_decoder_values() -> anyho
         ))),
     );
     insert_op(&mut graph, "Add", vec![raw_logits, bias], logits, &[]);
-    let mut outputs = graph.outputs.clone();
+    let mut outputs = graph.outputs().to_vec();
     outputs[0] = logits;
     graph.set_outputs(outputs);
     let mut model =

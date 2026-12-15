@@ -1244,13 +1244,13 @@ fn decode_inline_sibling_preserves_state_output_order_and_resolves_shapes() {
 
     let main_out_names: Vec<_> = main
         .graph
-        .outputs
+        .outputs()
         .iter()
         .map(|&v| main.graph.value(v).name.clone())
         .collect();
     let sib_out_names: Vec<_> = sib
         .graph
-        .outputs
+        .outputs()
         .iter()
         .map(|&v| sib.graph.value(v).name.clone())
         .collect();
@@ -1266,7 +1266,7 @@ fn decode_inline_sibling_preserves_state_output_order_and_resolves_shapes() {
 
     // The present-state output resolves to a concrete static shape after the
     // Permissive re-inference the sibling build performed.
-    let present = sib.graph.outputs[0];
+    let present = sib.graph.outputs()[0];
     let dims: Option<Vec<usize>> = sib
         .graph
         .value(present)
@@ -2947,7 +2947,7 @@ fn cpu_fixture_workspace(
         &node
             .inputs
             .iter()
-            .map(|input| input.is_some_and(|id| graph.initializers.contains_key(&id)))
+            .map(|input| input.is_some_and(|id| graph.initializers().contains_key(&id)))
             .collect::<Vec<_>>(),
     );
     kernel

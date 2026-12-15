@@ -55,7 +55,7 @@ fn candidate(graph: &Graph, root: &Node) -> std::result::Result<Candidate, &'sta
         return Err("grouped output dtype must match activation; preserve source dtype");
     }
     let mut bypassed = Vec::new();
-    while let Some(id) = graph.value(weight).producer {
+    while let Some(id) = graph.value(weight).producer() {
         // run() rejects cycles topologically; explain_at() must also remain
         // bounded when diagnosing an invalid source graph on its own.
         if bypassed.len() >= graph.num_nodes() {
@@ -169,8 +169,8 @@ impl OptimizationPass for GroupedMatMulTransposeFusion {
             }
             let node = graph.node(id);
             if node.outputs.iter().flatten().all(|&value| {
-                graph.value(value).consumers.is_empty()
-                    && !graph.outputs.contains(&value)
+                graph.value(value).consumers().is_empty()
+                    && !graph.outputs().contains(&value)
                     && !captured.contains(&value)
             }) {
                 graph.remove_node(id);

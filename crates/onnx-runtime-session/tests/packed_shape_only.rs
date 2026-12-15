@@ -146,7 +146,7 @@ fn shape_only_serialized_admission_checks_inferred_input_type() {
     let mut graph = graph(20, dtype, CASES[1]);
     graph.ir_version = Some(13);
     let flatten = graph.nodes.keys().next().unwrap();
-    let input = graph.inputs[0];
+    let input = graph.inputs()[0];
     let intermediate = graph.create_named_value("intermediate", dtype, static_shape([5, 1, 1]));
     graph.mark_value_type_unknown(intermediate);
     graph.insert_node(Node::new(
@@ -177,7 +177,7 @@ fn shape_only_serialized_admission_checks_inferred_input_type() {
 fn shape_only_admission_uses_node_version_and_known_output_type() {
     let mut graph = graph(21, DataType::Int4, CASES[0]);
     let reshape = graph.nodes.keys().next().unwrap();
-    let input = graph.inputs[0];
+    let input = graph.inputs()[0];
     graph.mark_value_type_unknown(input);
     let node = graph.node_mut(reshape);
     node.domain = "ai.onnx".into();

@@ -1304,7 +1304,7 @@ fn temporary_host_arena_readiness_rejects_actual_overridable_initializer_before_
     use onnx_runtime_memory_governor::MemoryGovernor;
     let fixture = ManagedArenaFixture::new();
     let mut graph = fixture.session.exec.graph.clone();
-    graph.initializers.insert(
+    graph.set_initializer(
         fixture.input,
         onnx_runtime_ir::WeightRef::Inline(Arc::new(onnx_runtime_ir::TensorData::from_raw(
             DataType::Float32,

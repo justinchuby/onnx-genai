@@ -99,7 +99,7 @@ pub fn target_greedy_map(root: &Path) -> anyhow::Result<Vec<i64>> {
         .find(|(_, value)| value.name.as_deref() == Some("lm_table"))
         .expect("the target declares an lm_table initializer");
     let weight = graph
-        .initializers
+        .initializers()
         .get(&id)
         .expect("lm_table is an initializer");
     let bytes = weights.bytes(weight).expect("lm_table has bytes");

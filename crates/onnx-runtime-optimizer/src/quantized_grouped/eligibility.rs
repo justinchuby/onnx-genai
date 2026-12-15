@@ -319,11 +319,11 @@ fn nibble_source(
 }
 
 fn producer(g: &Graph, v: ValueId) -> &Node {
-    g.node(g.value(v).producer.expect("matched operator output"))
+    g.node(g.value(v).producer().expect("matched operator output"))
 }
 
 fn standard_producer<'g>(g: &'g Graph, v: ValueId, op: &str) -> Result<&'g Node, &'static str> {
-    let id = g.value(v).producer.ok_or("value has no producer")?;
+    let id = g.value(v).producer().ok_or("value has no producer")?;
     let n = g.node(id);
     if n.op_type != op
         || !is_default_domain(&n.domain)

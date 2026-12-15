@@ -11,7 +11,7 @@ pub(crate) fn seed_metadata<'a>(
 ) -> Cow<'a, Graph> {
     let mut graph = Cow::Borrowed(original);
     for (value, info) in original.values.iter() {
-        if info.producer.is_some() {
+        if info.producer().is_some() {
             continue;
         }
         let Some(tensor) = info.name.as_ref().and_then(|name| metadata.get(name)) else {
@@ -24,7 +24,7 @@ pub(crate) fn seed_metadata<'a>(
             continue;
         }
         if original.is_constant_initializer(value) {
-            if matches!(original.initializers.get(&value), Some(onnx_runtime_ir::WeightRef::Inline(owner)) if Arc::ptr_eq(owner, tensor))
+            if matches!(original.initializers().get(&value), Some(onnx_runtime_ir::WeightRef::Inline(owner)) if Arc::ptr_eq(owner, tensor))
             {
                 continue;
             }
@@ -85,9 +85,9 @@ mod tests {
         let metadata = HashMap::from([("scale".into(), tensor.clone())]);
         let bound = seed_metadata(&graph, &metadata);
         assert_eq!(bound.node(node).inputs, [Some(local)]);
-        assert_eq!(bound.initializers.len(), 1);
+        assert_eq!(bound.initializers().len(), 1);
         assert!(bound.required_outer_names().is_empty());
-        let WeightRef::Inline(payload) = &bound.initializers[&local] else {
+        let WeightRef::Inline(payload) = &bound.initializers()[&local] else {
             panic!("bound inline metadata");
         };
         assert!(Arc::ptr_eq(payload, &tensor));
@@ -96,7 +96,7 @@ mod tests {
             "rebinding the same owned facts must not clone or mutate the graph"
         );
         assert!(
-            matches!(graph.initializers[&local], WeightRef::Unresolved { .. }),
+            matches!(graph.initializers()[&local], WeightRef::Unresolved { .. }),
             "source snapshot stays independent"
         );
     }

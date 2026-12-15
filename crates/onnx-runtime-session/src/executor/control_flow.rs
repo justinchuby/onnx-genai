@@ -82,10 +82,10 @@ fn close_immutable_captures(
         let Some(&source) = parent_names.get(&name) else {
             continue;
         };
-        if parent.value(source).producer.is_some() || !parent.is_constant_initializer(source) {
+        if parent.value(source).producer().is_some() || !parent.is_constant_initializer(source) {
             continue;
         }
-        let Some(weight) = parent.initializers.get(&source) else {
+        let Some(weight) = parent.initializers().get(&source) else {
             continue; // Sparse storage is not a readable dense bank.
         };
         if weights.bytes(weight).is_none() {
@@ -100,7 +100,7 @@ fn close_immutable_captures(
             let value = body.value(id);
             // required_outer_names already excludes these local definitions;
             // keep the ownership guard explicit at the mutation boundary too.
-            if value.producer.is_some() || body.inputs.contains(&id) || body.is_initializer(id) {
+            if value.producer().is_some() || body.inputs().contains(&id) || body.is_initializer(id) {
                 continue;
             }
             let dtype_conflict = value
@@ -166,7 +166,7 @@ impl ChildExecutor {
             node_state_scope.unwrap_or_else(|| NodeStateScope::root(&body, Arc::clone(&ep)));
         let name = name.into();
         let formal_names = body
-            .inputs
+            .inputs()
             .iter()
             .map(|&vid| {
                 body.value(vid).name.clone().ok_or_else(|| {
@@ -262,7 +262,7 @@ impl ChildExecutor {
                 body_names.insert(name.clone(), vid);
                 vid
             };
-            if !graph.inputs.contains(&vid) {
+            if !graph.inputs().contains(&vid) {
                 graph.add_input(vid);
             }
         }
@@ -650,7 +650,7 @@ impl Executor {
         if self
             .graph
             .try_value(vid)
-            .is_none_or(|value| value.producer.is_none())
+            .is_none_or(|value| value.producer().is_none())
         {
             return Ok(None);
         }
@@ -659,13 +659,13 @@ impl Executor {
         // `exec_if`). Moving that buffer out would leave the next memoized skip
         // handing back freed/reallocated memory, so fall back to the copy path
         // and keep the produced buffer resident for reuse.
-        if let Some(producer) = self.graph.try_value(vid).and_then(|value| value.producer)
+        if let Some(producer) = self.graph.try_value(vid).and_then(|value| value.producer())
             && self.if_last_predicate.contains_key(&producer)
         {
             return Ok(None);
         }
         // A value listed as a graph output more than once would be taken twice.
-        if self.graph.outputs.iter().filter(|&&o| o == vid).count() != 1 {
+        if self.graph.outputs().iter().filter(|&&o| o == vid).count() != 1 {
             return Ok(None);
         }
         let value_name = || format!("value#{}", vid.0);
@@ -1084,14 +1084,14 @@ impl Executor {
                     reason: "missing required 'else_branch' subgraph".to_string(),
                 })?;
 
-            if !then_branch.inputs.is_empty() || !else_branch.inputs.is_empty() {
+            if !then_branch.inputs().is_empty() || !else_branch.inputs().is_empty() {
                 return Err(SessionError::ControlFlow {
                     op: "If".to_string(),
                     reason: format!(
                         "branch subgraphs must declare zero formal inputs, but then_branch has {} \
                          and else_branch has {}",
-                        then_branch.inputs.len(),
-                        else_branch.inputs.len()
+                        then_branch.inputs().len(),
+                        else_branch.inputs().len()
                     ),
                 });
             }
@@ -1209,28 +1209,28 @@ impl Executor {
                 reason: "missing required 'body' subgraph".to_string(),
             })?;
         let expected_inputs = 2 + carried.len();
-        if body.inputs.len() != expected_inputs {
+        if body.inputs().len() != expected_inputs {
             return Err(SessionError::ControlFlow {
                 op: "Loop".to_string(),
                 reason: format!(
                     "body declares {} formal input(s), expected {expected_inputs}",
-                    body.inputs.len()
+                    body.inputs().len()
                 ),
             });
         }
         let expected_outputs = 1 + carried.len() + num_scan;
-        if body.outputs.len() != expected_outputs {
+        if body.outputs().len() != expected_outputs {
             return Err(SessionError::ControlFlow {
                 op: "Loop".to_string(),
                 reason: format!(
                     "body declares {} output(s), expected {expected_outputs}",
-                    body.outputs.len()
+                    body.outputs().len()
                 ),
             });
         }
 
         for (index, expected) in [(0, DataType::Int64), (1, DataType::Bool)] {
-            let input = body.inputs[index];
+            let input = body.inputs()[index];
             if body.value_type_is_known(input) && body.value(input).dtype != expected {
                 return Err(SessionError::ControlFlow {
                     op: "Loop".to_string(),
@@ -1241,7 +1241,7 @@ impl Executor {
                 });
             }
         }
-        let cond_out = body.outputs[0];
+        let cond_out = body.outputs()[0];
         if body.value_type_is_known(cond_out) && body.value(cond_out).dtype != DataType::Bool {
             return Err(SessionError::ControlFlow {
                 op: "Loop".to_string(),
@@ -1254,8 +1254,8 @@ impl Executor {
 
         for (index, initial) in carried.iter().enumerate() {
             for (kind, value) in [
-                ("formal input", body.inputs[2 + index]),
-                ("output", body.outputs[1 + index]),
+                ("formal input", body.inputs()[2 + index]),
+                ("output", body.outputs()[1 + index]),
             ] {
                 if body.value_type_is_known(value) && body.value(value).dtype != initial.dtype {
                     return Err(SessionError::ControlFlow {
@@ -1271,7 +1271,7 @@ impl Executor {
             }
         }
 
-        body.outputs
+        body.outputs()
             .iter()
             .skip(1 + carried.len())
             .zip(node.outputs.iter().skip(carried.len()))
@@ -1530,30 +1530,30 @@ impl Executor {
                 reason: "missing required 'body' subgraph".to_string(),
             })?;
         let expected_inputs = state.len() + scan_inputs.len();
-        if body.inputs.len() != expected_inputs {
+        if body.inputs().len() != expected_inputs {
             return Err(SessionError::ControlFlow {
                 op: "Scan".to_string(),
                 reason: format!(
                     "body declares {} formal input(s), expected {expected_inputs}",
-                    body.inputs.len()
+                    body.inputs().len()
                 ),
             });
         }
         let expected_outputs = state.len() + num_scan_outputs;
-        if body.outputs.len() != expected_outputs {
+        if body.outputs().len() != expected_outputs {
             return Err(SessionError::ControlFlow {
                 op: "Scan".to_string(),
                 reason: format!(
                     "body declares {} output(s), expected {expected_outputs}",
-                    body.outputs.len()
+                    body.outputs().len()
                 ),
             });
         }
 
         for (index, initial) in state.iter().enumerate() {
             for (kind, value) in [
-                ("formal input", body.inputs[index]),
-                ("output", body.outputs[index]),
+                ("formal input", body.inputs()[index]),
+                ("output", body.outputs()[index]),
             ] {
                 if body.value_type_is_known(value) && body.value(value).dtype != initial.dtype {
                     return Err(SessionError::ControlFlow {
@@ -1570,7 +1570,7 @@ impl Executor {
         for (index, ((input, &axis), &formal)) in scan_inputs
             .iter()
             .zip(input_axes)
-            .zip(body.inputs.iter().skip(state.len()))
+            .zip(body.inputs().iter().skip(state.len()))
             .enumerate()
         {
             if body.value_type_is_known(formal) && body.value(formal).dtype != input.dtype {
@@ -1600,7 +1600,7 @@ impl Executor {
             }
         }
 
-        body.outputs
+        body.outputs()
             .iter()
             .skip(state.len())
             .zip(node.outputs.iter().skip(state.len()))
@@ -2170,7 +2170,7 @@ mod initializer_capture_tests {
         let (mut body, bank) = body();
         close(&mut body, &parent, &WeightStore::new()).unwrap();
         assert!(body.required_outer_names().is_empty());
-        let WeightRef::Inline(owner) = &body.initializers[&bank] else {
+        let WeightRef::Inline(owner) = &body.initializers()[&bank] else {
             panic!("inline owner")
         };
         assert!(Arc::ptr_eq(owner, &payload));
@@ -2186,11 +2186,11 @@ mod initializer_capture_tests {
         parent.add_input(bank);
         let (mut body, _) = body();
         close(&mut body, &parent, &WeightStore::new()).unwrap();
-        assert!(body.initializers.is_empty());
+        assert!(body.initializers().is_empty());
         assert!(body.required_outer_names().contains("bank"));
-        parent.initializers.remove(&bank);
+        parent.remove_initializer(bank);
         close(&mut body, &parent, &WeightStore::new()).unwrap();
-        assert!(body.initializers.is_empty());
+        assert!(body.initializers().is_empty());
     }
 
     #[test]
@@ -2206,7 +2206,7 @@ mod initializer_capture_tests {
         ));
         let (mut child, _) = body();
         close(&mut child, &parent, &WeightStore::new()).unwrap();
-        assert!(child.initializers.is_empty());
+        assert!(child.initializers().is_empty());
         assert!(child.required_outer_names().contains("bank"));
     }
 
@@ -2238,7 +2238,7 @@ mod initializer_capture_tests {
             }
             close(&mut body, &parent, &WeightStore::new()).unwrap();
             assert!(
-                !matches!(body.initializers.get(&bank), Some(WeightRef::Inline(owner)) if Arc::ptr_eq(owner, &ancestor))
+                !matches!(body.initializers().get(&bank), Some(WeightRef::Inline(owner)) if Arc::ptr_eq(owner, &ancestor))
             );
         }
     }
@@ -2255,7 +2255,7 @@ mod initializer_capture_tests {
         );
         let (mut child, _) = body();
         close(&mut child, &parent, &WeightStore::new()).unwrap();
-        assert!(child.initializers.is_empty());
+        assert!(child.initializers().is_empty());
         let (parent, _, _) = self::parent();
         for (dtype, dims) in [(DataType::Int64, vec![2]), (DataType::Float32, vec![3])] {
             let (mut child, bank) = body();
@@ -2270,7 +2270,7 @@ mod initializer_capture_tests {
                     && error.contains("correct the child capture declaration"),
                 "{error}"
             );
-            assert!(child.initializers.is_empty());
+            assert!(child.initializers().is_empty());
         }
     }
 
@@ -2286,7 +2286,7 @@ mod initializer_capture_tests {
         assert!(middle.required_outer_names().is_empty());
         let mut grandchild = middle.subgraphs[&(NodeId(0), "body".into())].clone();
         close(&mut grandchild, &middle, &WeightStore::new()).unwrap();
-        let WeightRef::Inline(owner) = &grandchild.initializers[&bank] else {
+        let WeightRef::Inline(owner) = &grandchild.initializers()[&bank] else {
             panic!("inline owner")
         };
         assert!(Arc::ptr_eq(owner, &payload));

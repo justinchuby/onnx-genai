@@ -274,7 +274,7 @@ fn check_prepared_native_frontend_source_with_state<F: Fn(&[u32]) -> Vec<f32>>(
         .collect::<std::collections::BTreeSet<_>>();
     let actual_active = imported
         .graph
-        .initializers
+        .initializers()
         .iter()
         .filter(|(_, weight)| matches!(weight, onnx_runtime_ir::WeightRef::Unresolved { .. }))
         .map(|(id, _)| imported.graph.value(*id).name.clone().unwrap())

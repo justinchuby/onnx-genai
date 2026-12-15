@@ -155,7 +155,7 @@ struct Lookup<'a>(&'a Graph);
 
 impl<'a> Lookup<'a> {
     fn node(&self, output: ValueId, op: &str) -> Option<&'a Node> {
-        let node = self.0.node(self.0.value(output).producer?);
+        let node = self.0.node(self.0.value(output).producer()?);
         (node.is_default_domain()
             && node.op_type == op
             && node.outputs.as_slice() == [Some(output)]
@@ -219,7 +219,7 @@ impl<'a> Lookup<'a> {
         if !self.0.is_constant_initializer(value) {
             return None;
         }
-        match self.0.initializers.get(&value)? {
+        match self.0.initializers().get(&value)? {
             WeightRef::Inline(value) => Some(value),
             _ => None,
         }

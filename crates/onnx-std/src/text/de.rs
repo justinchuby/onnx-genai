@@ -989,8 +989,8 @@ mod tests {
         assert_eq!(parsed.metadata.ir_version, 9);
         assert_eq!(parsed.metadata.graph_name, "compute");
         assert_eq!(parsed.graph.opset_imports, model.graph.opset_imports);
-        assert_eq!(parsed.graph.inputs.len(), 1);
-        assert_eq!(parsed.graph.outputs.len(), 1);
+        assert_eq!(parsed.graph.inputs().len(), 1);
+        assert_eq!(parsed.graph.outputs().len(), 1);
         let node = node_by_op(&parsed.graph, "CustomAdd");
         assert_eq!(node.domain, "com.acme");
         assert_eq!(node.inputs.len(), 1);
@@ -1044,7 +1044,7 @@ mod tests {
         assert!(
             matches!(&node.attributes["value"], Attribute::Tensor(t) if t.dtype == DataType::Int64 && t.dims == [2])
         );
-        let initializer = parsed.graph.initializers.values().next().unwrap();
+        let initializer = parsed.graph.initializers().values().next().unwrap();
         assert_eq!(initializer.dtype(), DataType::Float32);
         assert_eq!(initializer.dims(), &[2]);
     }

@@ -222,14 +222,14 @@ fn initializer_or_initializer_cast(
     graph: &Graph,
     value: onnx_runtime_ir::ValueId,
 ) -> Option<&WeightRef> {
-    if let Some(weight) = graph.initializers.get(&value) {
+    if let Some(weight) = graph.initializers().get(&value) {
         return Some(weight);
     }
-    let producer = graph.values.get(value)?.producer?;
+    let producer = graph.values.get(value)?.producer()?;
     let node = graph.nodes.get(producer)?;
     if node.domain.is_empty() && node.op_type == "Cast" {
         let source = node.inputs.first().and_then(|slot| *slot)?;
-        return graph.initializers.get(&source);
+        return graph.initializers().get(&source);
     }
     None
 }

@@ -674,10 +674,10 @@ mod tests {
             max_inline_bytes: 1 << 20,
         };
         let built = build_dflash2_models(&facts, limits, DataType::Float16).unwrap();
-        assert_eq!(built.inject_graph.inputs.len(), 2);
-        assert_eq!(built.inject_graph.outputs.len(), 4);
-        assert_eq!(built.draft_graph.inputs.len(), 3 + 4);
-        assert_eq!(built.draft_graph.outputs.len(), 3);
+        assert_eq!(built.inject_graph.inputs().len(), 2);
+        assert_eq!(built.inject_graph.outputs().len(), 4);
+        assert_eq!(built.draft_graph.inputs().len(), 3 + 4);
+        assert_eq!(built.draft_graph.outputs().len(), 3);
         assert!(
             built
                 .draft_graph

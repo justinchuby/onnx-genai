@@ -557,8 +557,8 @@ impl MaskConeIndex {
                 producer.insert(out, node_id);
             }
         }
-        let graph_inputs: FastSet<ValueId> = graph.inputs.iter().copied().collect();
-        let graph_outputs: FastSet<ValueId> = graph.outputs.iter().copied().collect();
+        let graph_inputs: FastSet<ValueId> = graph.inputs().iter().copied().collect();
+        let graph_outputs: FastSet<ValueId> = graph.outputs().iter().copied().collect();
         Self {
             consumers,
             producer,
@@ -1002,13 +1002,13 @@ pub(super) fn is_kv_cache_growth_concat(graph: &Graph, node: &Node) -> bool {
             .first()
             .copied()
             .flatten()
-            .is_some_and(|input| graph.inputs.contains(&input))
+            .is_some_and(|input| graph.inputs().contains(&input))
         && node
             .outputs
             .first()
             .copied()
             .flatten()
-            .is_some_and(|output| graph.outputs.contains(&output))
+            .is_some_and(|output| graph.outputs().contains(&output))
 }
 
 /// The shape-relabelling/scaling op set that carries an operand's length axis
@@ -1093,7 +1093,7 @@ pub(super) fn mask_binding_feeds_additive_causal_builder(graph: &Graph, mask: Va
 pub(super) fn kv_capacity_write_eligible_concats(graph: &Graph) -> HashSet<NodeId> {
     let index = MaskConeIndex::new(graph);
     let mut eligible = HashSet::new();
-    for &input in &graph.inputs {
+    for &input in graph.inputs() {
         if let Ok(concats) = index.mask_cone_walk(graph, input, ShapeConsumptionPolicy::Allow) {
             eligible.extend(concats);
         }

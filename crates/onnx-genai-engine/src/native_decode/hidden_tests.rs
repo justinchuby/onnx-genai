@@ -43,7 +43,7 @@ fn decoder_with_memory() -> (
     let mut graph = original.graph().clone();
     drop(original);
     let logits = *graph
-        .outputs
+        .outputs()
         .iter()
         .find(|&&id| graph.value(id).name.as_deref() == Some("logits"))
         .unwrap();

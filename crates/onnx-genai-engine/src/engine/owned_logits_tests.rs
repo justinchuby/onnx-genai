@@ -80,7 +80,7 @@ fn numeric_admission_bytes(
         .logits_output
         .context("fixture logits role")?;
     let output = graph
-        .outputs
+        .outputs()
         .iter()
         .copied()
         .find(|id| graph.value(*id).name.as_deref() == Some(name.as_str()))

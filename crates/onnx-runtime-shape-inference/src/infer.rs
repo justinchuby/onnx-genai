@@ -98,7 +98,7 @@ impl InferenceRegistry {
 
         // Snapshot graph outputs' declared shapes for the final merge.
         let declared_outputs: HashMap<ValueId, Vec<Dim>> = graph
-            .outputs
+            .outputs()
             .iter()
             .filter_map(|&vid| {
                 graph
@@ -243,12 +243,12 @@ impl InferenceRegistry {
 
         let scope = child_scope.get_or_insert_with(|| imported_scope.clone());
         if !*scope_sources_added {
-            let formal_inputs: HashSet<_> = graph.inputs.iter().copied().collect();
+            let formal_inputs: HashSet<_> = graph.inputs().iter().copied().collect();
             let source_values: Vec<_> = graph
                 .values
                 .iter()
                 .filter(|(vid, _)| {
-                    formal_inputs.contains(vid) || graph.initializers.contains_key(vid)
+                    formal_inputs.contains(vid) || graph.initializers().contains_key(vid)
                 })
                 .map(|(vid, _)| vid)
                 .collect();
@@ -771,13 +771,13 @@ fn infer_if_outputs(
     let paired_outputs = node
         .outputs
         .len()
-        .min(then_branch.outputs.len())
-        .min(else_branch.outputs.len());
+        .min(then_branch.outputs().len())
+        .min(else_branch.outputs().len());
     let mut outputs = Vec::with_capacity(node.outputs.len());
     for (&then_id, &else_id) in then_branch
-        .outputs
+        .outputs()
         .iter()
-        .zip(&else_branch.outputs)
+        .zip(else_branch.outputs())
         .take(paired_outputs)
     {
         // Container outputs (sequence/optional/map) live in the parallel
@@ -926,7 +926,7 @@ fn seed_sequence_map_body(
     containers: &HashMap<ValueId, ValueType>,
     interner: &mut SymbolInterner,
 ) {
-    for (i, &dst) in body.inputs.clone().iter().enumerate() {
+    for (i, &dst) in body.inputs().to_vec().iter().enumerate() {
         let Some(src) = node_input(node, i) else {
             continue;
         };
@@ -967,7 +967,7 @@ fn body_container_seeds(
         // Body inputs are (iter_num, cond_in, v_1..v_N); carried operand `2 + i`
         // seeds carried body input `2 + i`.
         "Loop" => {
-            let carried = body.inputs.len().saturating_sub(2);
+            let carried = body.inputs().len().saturating_sub(2);
             for i in 0..carried {
                 seed_container_input(node, body, containers, 2 + i, 2 + i, &mut seeds);
             }
@@ -975,8 +975,8 @@ fn body_container_seeds(
         // The first `num_state` body inputs are loop-state variables, bound to
         // node operands `0..num_state`; a container state var seeds its input.
         "Scan" if version >= 9 => {
-            if let Some(num_scan) = scan_num_scan_inputs(node, body.inputs.len()) {
-                let num_state = body.inputs.len() - num_scan;
+            if let Some(num_scan) = scan_num_scan_inputs(node, body.inputs().len()) {
+                let num_state = body.inputs().len() - num_scan;
                 for i in 0..num_state {
                     seed_container_input(node, body, containers, i, i, &mut seeds);
                 }
@@ -985,7 +985,7 @@ fn body_container_seeds(
         // Body input `i` takes the per-element type of operand `i`; a container
         // element (a sequence of sequences) seeds the body input as a container.
         "SequenceMap" => {
-            for i in 0..body.inputs.len() {
+            for i in 0..body.inputs().len() {
                 let Some(src) = node_input(node, i) else {
                     continue;
                 };
@@ -996,7 +996,7 @@ fn body_container_seeds(
                     continue;
                 };
                 if !matches!(element, ValueType::Tensor(_))
-                    && let Some(&dst) = body.inputs.get(i)
+                    && let Some(&dst) = body.inputs().get(i)
                 {
                     seeds.insert(dst, element.clone());
                 }
@@ -1023,7 +1023,7 @@ fn seed_container_input(
     let Some(value_type) = containers.get(&src) else {
         return;
     };
-    if let Some(&dst) = body.inputs.get(body_idx) {
+    if let Some(&dst) = body.inputs().get(body_idx) {
         seeds.insert(dst, value_type.clone());
     }
 }
@@ -1145,7 +1145,7 @@ fn seed_loop_body(
     types: &HashMap<ValueId, TypeInfo>,
     interner: &mut SymbolInterner,
 ) {
-    let body_inputs = body.inputs.clone();
+    let body_inputs = body.inputs().to_vec();
     if let Some(&iter) = body_inputs.first() {
         set_body_input(body, iter, DataType::Int64, Vec::new());
     }
@@ -1175,7 +1175,7 @@ fn seed_scan_body(
     types: &HashMap<ValueId, TypeInfo>,
     interner: &mut SymbolInterner,
 ) {
-    let body_inputs = body.inputs.clone();
+    let body_inputs = body.inputs().to_vec();
     let Some(num_scan) = scan_num_scan_inputs(node, body_inputs.len()) else {
         return;
     };
@@ -1231,7 +1231,7 @@ fn normalize_axis(axis: i64, rank: usize) -> Option<usize> {
 /// is remapped to a fresh parent symbol (its identity is meaningless outside).
 fn body_parent_symbols(body: &Graph) -> HashSet<SymbolId> {
     let mut symbols = HashSet::new();
-    for &vid in &body.inputs {
+    for &vid in body.inputs() {
         if let Some(value) = body.try_value(vid) {
             for dim in &value.shape {
                 if let Dim::Symbolic(symbol) = dim {
@@ -1315,14 +1315,14 @@ fn infer_loop_outputs(
     // Body inputs: iter_num, cond_in, then N carried. Body outputs: cond_out,
     // then N carried, then K scan outputs. All scan outputs share one iteration
     // count, so they share one trip-count symbol.
-    let carried = body.inputs.len().saturating_sub(2);
+    let carried = body.inputs().len().saturating_sub(2);
     let trip_count = interner.fresh_dim();
 
     let mut outputs = Vec::with_capacity(node.outputs.len());
     for slot in 0..node.outputs.len() {
         // Body output 0 is `cond_out`; carried/scan outputs start at index 1.
         let body_index = slot + 1;
-        let Some(&body_output) = body.outputs.get(body_index) else {
+        let Some(&body_output) = body.outputs().get(body_index) else {
             outputs.push(CfOutput::Unresolved);
             continue;
         };
@@ -1393,10 +1393,10 @@ fn infer_scan_outputs(
     let Some(result) = subgraph_results.get(&"body".into()) else {
         return Ok(None);
     };
-    let Some(num_scan) = scan_num_scan_inputs(node, body.inputs.len()) else {
+    let Some(num_scan) = scan_num_scan_inputs(node, body.inputs().len()) else {
         return Ok(None);
     };
-    let num_state = body.inputs.len() - num_scan;
+    let num_state = body.inputs().len() - num_scan;
     let resolved: HashSet<_> = result.report.resolved.iter().copied().collect();
     let parent_symbols = body_parent_symbols(body);
     let sequence_length = scan_sequence_length(node, types, num_state, interner);
@@ -1404,7 +1404,7 @@ fn infer_scan_outputs(
 
     let mut outputs = Vec::with_capacity(node.outputs.len());
     for slot in 0..node.outputs.len() {
-        let Some(&body_output) = body.outputs.get(slot) else {
+        let Some(&body_output) = body.outputs().get(slot) else {
             outputs.push(CfOutput::Unresolved);
             continue;
         };
@@ -1481,7 +1481,7 @@ fn infer_sequence_map_outputs(
 
     let mut outputs = Vec::with_capacity(node.outputs.len());
     for slot in 0..node.outputs.len() {
-        let Some(&body_output) = body.outputs.get(slot) else {
+        let Some(&body_output) = body.outputs().get(slot) else {
             outputs.push(CfOutput::Unresolved);
             continue;
         };
@@ -1526,8 +1526,8 @@ fn seed_sources(
         types.insert(vid, TypeInfo::new(value.dtype, shape));
     }
     // Initializers carry concrete data; capture their shape-data too.
-    for (&vid, weight) in &graph.initializers {
-        if graph.inputs.contains(&vid) {
+    for (&vid, weight) in graph.initializers() {
+        if graph.inputs().contains(&vid) {
             continue;
         }
         if let WeightRef::Inline(t) = weight
@@ -1545,11 +1545,11 @@ fn bind_captures(
     shape_data: &mut HashMap<ValueId, ShapeData>,
     containers: &mut HashMap<ValueId, ValueType>,
 ) {
-    let formal_inputs: HashSet<_> = graph.inputs.iter().copied().collect();
+    let formal_inputs: HashSet<_> = graph.inputs().iter().copied().collect();
     for (vid, value) in graph.values.iter() {
-        if value.producer.is_some()
+        if value.producer().is_some()
             || formal_inputs.contains(&vid)
-            || graph.initializers.contains_key(&vid)
+            || graph.initializers().contains_key(&vid)
         {
             continue;
         }
@@ -1599,14 +1599,14 @@ fn import_scope(
 }
 
 fn local_value_names(graph: &Graph) -> HashSet<&str> {
-    let formal_inputs: HashSet<_> = graph.inputs.iter().copied().collect();
+    let formal_inputs: HashSet<_> = graph.inputs().iter().copied().collect();
     graph
         .values
         .iter()
         .filter(|(vid, value)| {
-            value.producer.is_some()
+            value.producer().is_some()
                 || formal_inputs.contains(vid)
-                || graph.initializers.contains_key(vid)
+                || graph.initializers().contains_key(vid)
         })
         .filter_map(|(_, value)| value.name.as_deref())
         .collect()

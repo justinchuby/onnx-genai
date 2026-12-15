@@ -86,10 +86,8 @@ impl Graph {
         let mut graph = self.clone();
         graph.set_inputs(boundary.to_vec());
         graph.set_outputs(outputs.to_vec());
-        graph.initializers.retain(|value, _| keep.contains(value));
-        graph
-            .sparse_initializers
-            .retain(|value, _| keep.contains(value));
+        graph.retain_initializers(|value, _| keep.contains(value));
+        graph.retain_sparse_initializers(|value, _| keep.contains(value));
         let removed: Vec<_> = graph
             .nodes
             .keys()
@@ -136,14 +134,14 @@ mod tests {
             .isolate_region(&[second, first], &[w, x], &[y, a])
             .unwrap();
         extracted.validate().unwrap();
-        assert_eq!(extracted.inputs, [w, x]);
-        assert_eq!(extracted.outputs, [y, a]);
+        assert_eq!(extracted.inputs(), [w, x]);
+        assert_eq!(extracted.outputs(), [y, a]);
         assert_eq!(extracted.topological_order().unwrap(), [first, second]);
         assert_eq!(extracted.value(a).producer, Some(first));
         assert_eq!(extracted.value(a).consumers.nodes(), [second]);
         assert!(extracted.try_node(unrelated).is_none());
         assert!(extracted.try_value(other).is_none());
-        let WeightRef::Inline(owner) = &extracted.initializers[&w] else {
+        let WeightRef::Inline(owner) = &extracted.initializers()[&w] else {
             panic!("shared inline weight")
         };
         assert!(Arc::ptr_eq(owner, &payload));
@@ -246,10 +244,10 @@ mod tests {
             .unwrap();
         assert_eq!(extracted.nodes.len(), 1);
         assert_eq!(extracted.values.len(), 3);
-        assert_eq!(extracted.inputs, [intermediate, weight]);
-        assert_eq!(extracted.outputs, [output]);
+        assert_eq!(extracted.inputs(), [intermediate, weight]);
+        assert_eq!(extracted.outputs(), [output]);
         assert!(extracted.value(intermediate).producer.is_none());
-        let WeightRef::Inline(owner) = &extracted.initializers[&weight] else {
+        let WeightRef::Inline(owner) = &extracted.initializers()[&weight] else {
             panic!("inline owner")
         };
         assert!(Arc::ptr_eq(owner, &payload));

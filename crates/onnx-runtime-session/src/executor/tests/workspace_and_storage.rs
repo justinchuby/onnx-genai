@@ -445,7 +445,7 @@ fn weight_derived_cache_owners_are_released_before_their_buffers_are_freed() {
 #[test]
 fn qmoe_residency_plan_default_policy_matches_whole_bank_resident_for_pageable_candidates() {
     let (graph, weights) = complete_qmoe_weight_delivery_fixture();
-    let bank_count = graph.initializers.len();
+    let bank_count = graph.initializers().len();
     let deliveries = Arc::new(std::sync::Mutex::new(Vec::new()));
     let ep = WeightDeliveryEp::new(true, deliveries);
     let executor = Executor::build(
@@ -482,7 +482,7 @@ fn qmoe_residency_plan_default_policy_matches_whole_bank_resident_for_pageable_c
 fn qmoe_non_pageable_diagnostic_keeps_complete_bank_resident_without_lazy_handles() {
     let (mut graph, weights, path) = qmoe_expert_region_diagnostic_fixture();
     let packed_value = graph
-        .initializers
+        .initializers()
         .keys()
         .copied()
         .find(|value| graph.value(*value).name.as_deref() == Some("fc1_packed"))
@@ -548,7 +548,7 @@ fn qmoe_residency_plan_seam_is_substitutable_with_an_alternate_policy() {
     }
 
     let (graph, weights) = complete_qmoe_weight_delivery_fixture();
-    let bank_count = graph.initializers.len();
+    let bank_count = graph.initializers().len();
     let deliveries = Arc::new(std::sync::Mutex::new(Vec::new()));
     let ep = WeightDeliveryEp::new(true, deliveries);
     let executor = Executor::build(
@@ -627,7 +627,7 @@ fn qlinear_native_shape_variants_use_only_governed_operation_workspace() {
     );
     let mut init = |name: &str, dtype, dims: Vec<usize>, bytes| {
         let value = graph.create_named_value(name, dtype, static_shape(dims.iter().copied()));
-        graph.initializers.insert(
+        graph.set_initializer(
             value,
             WeightRef::Inline(onnx_runtime_ir::TensorData::from_raw(dtype, dims, bytes).into()),
         );
@@ -753,7 +753,7 @@ fn nbits_shape_variants_share_one_native_pack_within_the_session_node() {
     );
     let mut init = |name: &str, dtype, dims: Vec<usize>, bytes| {
         let value = graph.create_named_value(name, dtype, static_shape(dims.iter().copied()));
-        graph.initializers.insert(
+        graph.set_initializer(
             value,
             WeightRef::Inline(onnx_runtime_ir::TensorData::from_raw(dtype, dims, bytes).into()),
         );
@@ -919,7 +919,7 @@ fn matmul_shape_variants_share_node_weights_without_crossing_nodes_or_sessions()
             graph.mark_value_shape_unknown(a);
             graph.add_input(a);
             let b = graph.create_named_value("b", weight_dtype, static_shape([3, 2]));
-            graph.initializers.insert(
+            graph.set_initializer(
                 b,
                 WeightRef::Inline(
                     onnx_runtime_ir::TensorData::from_raw(
@@ -1137,7 +1137,7 @@ fn nbits_shape_variants_share_one_dense_weight_within_the_session_node() {
     graph.mark_value_shape_unknown(y);
     let mut init = |name: &str, dtype, dims: Vec<usize>, bytes| {
         let value = graph.create_named_value(name, dtype, static_shape(dims.iter().copied()));
-        graph.initializers.insert(
+        graph.set_initializer(
             value,
             WeightRef::Inline(onnx_runtime_ir::TensorData::from_raw(dtype, dims, bytes).into()),
         );
@@ -1273,7 +1273,7 @@ fn nbits_native_shape_variants_borrow_wire_weights_without_retained_packs() {
     graph.mark_value_shape_unknown(y);
     let mut init = |name: &str, dtype, dims: Vec<usize>, bytes| {
         let value = graph.create_named_value(name, dtype, static_shape(dims.iter().copied()));
-        graph.initializers.insert(
+        graph.set_initializer(
             value,
             WeightRef::Inline(onnx_runtime_ir::TensorData::from_raw(dtype, dims, bytes).into()),
         );
@@ -1421,7 +1421,7 @@ fn apple_nbits_prefill_and_decode_share_one_dense_expansion() {
     );
     let mut init = |name: &str, dtype, dims: Vec<usize>, bytes| {
         let value = graph.create_named_value(name, dtype, static_shape(dims.iter().copied()));
-        graph.initializers.insert(
+        graph.set_initializer(
             value,
             WeightRef::Inline(onnx_runtime_ir::TensorData::from_raw(dtype, dims, bytes).into()),
         );
@@ -4154,7 +4154,7 @@ fn captured_external_initializer_skips_materialization_from_the_first_branch_run
     // this bank; pointer checks below would catch retaining that path.
     let copied = executor.value_tensor(bank, &resolved, &external).unwrap();
     let source = weights
-        .bytes(&executor.graph.initializers[&bank])
+        .bytes(&executor.graph.initializers()[&bank])
         .unwrap()
         .as_ptr();
     assert_ne!(copied.as_bytes().as_ptr(), source);
@@ -4183,7 +4183,7 @@ fn captured_external_initializer_skips_materialization_from_the_first_branch_run
                 let (id, weight) = plan
                     .exec
                     .graph
-                    .initializers
+                    .initializers()
                     .iter()
                     .find(|(id, _)| plan.exec.graph.value(**id).name.as_deref() == Some("bank"))
                     .unwrap();
@@ -4229,7 +4229,7 @@ fn captured_external_initializer_is_shared_in_loop_and_scan() {
                 let input = body.create_named_value(name, dtype, static_shape([]));
                 body.add_input(input);
             }
-            body.add_output(body.inputs[1]);
+            body.add_output(body.inputs()[1]);
         }
         let value = body.create_named_value("value", DataType::Float32, static_shape([2]));
         body.add_input(value);
@@ -4290,7 +4290,7 @@ fn captured_external_initializer_is_shared_in_loop_and_scan() {
         )
         .unwrap();
         let source = weights
-            .bytes(&executor.graph.initializers[&bank])
+            .bytes(&executor.graph.initializers()[&bank])
             .unwrap()
             .as_ptr();
         let input =
@@ -4318,7 +4318,7 @@ fn captured_external_initializer_is_shared_in_loop_and_scan() {
                 let (id, weight) = plan
                     .exec
                     .graph
-                    .initializers
+                    .initializers()
                     .iter()
                     .find(|(id, _)| plan.exec.graph.value(**id).name.as_deref() == Some("bank"))
                     .unwrap();

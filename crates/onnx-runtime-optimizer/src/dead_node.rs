@@ -24,7 +24,7 @@ impl DeadNodeElimination {
     fn live_nodes(graph: &Graph) -> HashSet<NodeId> {
         let mut live: HashSet<NodeId> = HashSet::new();
         let mut seen_values: HashSet<ValueId> = HashSet::new();
-        let mut stack: Vec<ValueId> = graph.outputs.clone();
+        let mut stack: Vec<ValueId> = graph.outputs().to_vec();
         let captures = graph.captured_inputs_by_node();
 
         while let Some(v) = stack.pop() {
@@ -34,7 +34,7 @@ impl DeadNodeElimination {
             let Some(val) = graph.try_value(v) else {
                 continue;
             };
-            if let Some(prod) = val.producer
+            if let Some(prod) = val.producer()
                 && live.insert(prod)
             {
                 stack.extend(graph.node(prod).input_values());

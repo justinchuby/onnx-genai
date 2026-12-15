@@ -62,15 +62,14 @@ impl GraphBinding<'_> {
                 maximum: limits.expanded_nodes.get(),
             })?;
         crate::limits::check("expanded_nodes", self.nodes, limits.expanded_nodes.get())?;
-        let mut ids = graph.initializers.keys().copied().collect::<Vec<_>>();
+        let mut ids = graph.initializers().keys().copied().collect::<Vec<_>>();
         ids.sort_unstable();
         for id in ids {
             let name = graph.values.get(id)
             .ok_or_else(|| LoaderError::GraphBuild(format!("typed initializer {id:?} has no graph value; correct the IR before binding weights")))?
             .name.clone();
             let weight = graph
-                .initializers
-                .get_mut(&id)
+                .initializer_mut(id)
                 .expect("collected initializer remains present");
             if let WeightRef::Unresolved { dtype, dims } = weight {
                 let name = name.as_deref().filter(|name| !name.is_empty()).ok_or_else(|| {

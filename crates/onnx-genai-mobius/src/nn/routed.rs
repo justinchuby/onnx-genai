@@ -437,13 +437,13 @@ mod tests {
             .values()
             .find(|node| node.op_type == "Softmax")
             .unwrap();
-        let producer = |id| graph.node(graph.value(id).producer.unwrap());
+        let producer = |id| graph.node(graph.value(id).producer().unwrap());
         let flattened = producer(softmax.inputs[0].unwrap());
         assert_eq!(flattened.op_type, "Flatten");
         let router = producer(flattened.inputs[0].unwrap());
         assert_eq!(router.op_type, "Gemm");
         assert_eq!(router.attr("transB").and_then(Attribute::as_int), Some(1));
-        assert_eq!(router.inputs[0], Some(graph.inputs[0]));
+        assert_eq!(router.inputs[0], Some(graph.inputs()[0]));
         assert_eq!(
             graph
                 .value(flattened.outputs[0].unwrap())
@@ -471,7 +471,7 @@ mod tests {
             task.output("y", &y)?;
             task.output("z", &z)?;
             let graph = task.finish()?;
-            for &id in &graph.outputs {
+            for &id in graph.outputs() {
                 assert_eq!(
                     graph.value(id).tensor_shape(),
                     Some(&vec![batch, seq, 32.into()])
@@ -479,7 +479,7 @@ mod tests {
             }
             assert_eq!(
                 graph
-                    .initializers
+                    .initializers()
                     .values()
                     .filter(|v| matches!(v, onnx_runtime_ir::WeightRef::Unresolved { .. }))
                     .count(),
@@ -536,7 +536,7 @@ mod tests {
             let source = fused.inputs[1].unwrap();
             assert_eq!(graph.value(source).tensor_dtype(), Some(DataType::Uint8));
             assert!(matches!(
-                graph.initializers.get(&source),
+                graph.initializers().get(&source),
                 Some(onnx_runtime_ir::WeightRef::Unresolved {
                     dtype: DataType::Uint8,
                     ..
@@ -544,7 +544,7 @@ mod tests {
             ));
         }
         assert_eq!(
-            graph.value(graph.outputs[0]).tensor_shape(),
+            graph.value(graph.outputs()[0]).tensor_shape(),
             Some(&vec![1.into(), 3.into(), 32.into()])
         );
         Ok(())
@@ -567,7 +567,7 @@ mod tests {
         let graph = task.finish()?;
         assert_eq!(
             graph
-                .initializers
+                .initializers()
                 .values()
                 .filter(|w| matches!(w, onnx_runtime_ir::WeightRef::Unresolved { .. }))
                 .count(),

@@ -147,8 +147,8 @@ fn complete_qmoe_weight_delivery_fixture() -> (Graph, Arc<WeightStore>) {
         &onnx_runtime_loader::OnnxLoadLimits::default(),
     )
     .unwrap();
-    assert_eq!(graph.initializers.len(), 4);
-    assert!(graph.initializers.values().all(|weight| {
+    assert_eq!(graph.initializers().len(), 4);
+    assert!(graph.initializers().values().all(|weight| {
         matches!(weight, WeightRef::External { .. })
             && weights.external_mmap_provenance(weight).is_some()
     }));
@@ -180,7 +180,7 @@ fn atomic_qmoe_shared_source_conflict_keeps_complete_bank_resident_and_executes_
         (x, vec![4, 16], x_values.as_slice()),
         (router, vec![4, 4], router_values.as_slice()),
     ] {
-        while let Some(index) = graph.inputs.iter().position(|input| *input == value) {
+        while let Some(index) = graph.inputs().iter().position(|input| *input == value) {
             graph.remove_input(index);
         }
         graph.set_initializer(
@@ -287,7 +287,7 @@ fn nested_if_captured_external_qmoe_conflict_is_resident_and_preserves_scope() {
     let scales = original.inputs[3].unwrap();
     let scale_metadata = flat.value(scales).clone();
     let expected_echo: Vec<f32> = weights
-        .bytes(&flat.initializers[&scales])
+        .bytes(&flat.initializers()[&scales])
         .unwrap()
         .chunks_exact(4)
         .map(|bytes| f32::from_le_bytes(bytes.try_into().unwrap()))
@@ -302,7 +302,7 @@ fn nested_if_captured_external_qmoe_conflict_is_resident_and_preserves_scope() {
     let router = graph.create_named_value("router", DataType::Float32, static_shape([4, 4]));
     graph.set_inputs(vec![condition, x, router]);
     let mut root_banks = HashMap::new();
-    for (&value, weight) in &flat.initializers {
+    for (&value, weight) in flat.initializers() {
         let name = flat.value(value).name.as_ref().unwrap().clone();
         let root = graph.create_named_value(
             &name,
@@ -329,10 +329,10 @@ fn nested_if_captured_external_qmoe_conflict_is_resident_and_preserves_scope() {
         let mut body = flat.clone();
         // GraphProto bodies inherit imports; no made-up body-level model table.
         body.opset_imports.clear();
-        while !body.inputs.is_empty() {
+        while !body.inputs().is_empty() {
             body.remove_input(0);
         }
-        body.initializers.clear();
+        body.clear_initializers();
         let qmoe = body.nodes.keys().next().unwrap();
         assert_eq!(qmoe, owner, "overlapping local NodeIds must not mix scopes");
         body.node_mut(qmoe).version = None; // inherit real com.microsoft revision 1
@@ -449,7 +449,7 @@ fn nested_if_captured_external_qmoe_conflict_is_resident_and_preserves_scope() {
             assert_eq!(child_exec.graph.opset_imports[""], 18);
             assert_eq!(child_exec.graph.opset_imports["com.microsoft"], 1);
             assert_eq!(
-                child_exec.graph.initializers.len(),
+                child_exec.graph.initializers().len(),
                 root_banks.len(),
                 "every external bank must really close as an immutable child initializer"
             );
@@ -462,7 +462,7 @@ fn nested_if_captured_external_qmoe_conflict_is_resident_and_preserves_scope() {
                 "fallback must be caused by the shared consumer, not missing geometry/backing"
             );
             assert!(
-                child_exec.graph.initializers.keys().any(|local| *local
+                child_exec.graph.initializers().keys().any(|local| *local
                     != root_banks[child_exec.graph.value(*local).name.as_ref().unwrap()])
             );
             assert!(child_exec.weight_handles.is_empty());
@@ -491,12 +491,12 @@ fn nested_if_captured_external_qmoe_conflict_is_resident_and_preserves_scope() {
                 onnx_runtime_ep_api::ExpertBankDelivery::Resident
             ));
             assert!(banks[0].lazy_members().is_none());
-            for (&local, weight) in &child_exec.graph.initializers {
+            for (&local, weight) in child_exec.graph.initializers() {
                 let name = child_exec.graph.value(local).name.as_ref().unwrap();
                 let parent = root_banks[name];
-                assert_eq!(weight, &exec.graph.initializers[&parent]);
+                assert_eq!(weight, &exec.graph.initializers()[&parent]);
                 let provenance = weights
-                    .external_mmap_provenance(&exec.graph.initializers[&parent])
+                    .external_mmap_provenance(&exec.graph.initializers()[&parent])
                     .expect("real external parent mapping remains live");
                 assert_eq!(
                     child_exec.weights.external_mmap_provenance(weight),
@@ -567,7 +567,7 @@ fn claimed_graph_preserves_host_mapping_without_pager_or_leaf_fallback() {
     weights.map_external(&path).unwrap();
     let weights = Arc::new(weights);
     let (mapping_id, offset, len) = weights
-        .external_mmap_provenance(&graph.initializers[&w])
+        .external_mmap_provenance(&graph.initializers()[&w])
         .unwrap();
     let source = GraphMappingWitness {
         region: onnx_runtime_ep_api::ExternalMmapRegion {
@@ -575,7 +575,7 @@ fn claimed_graph_preserves_host_mapping_without_pager_or_leaf_fallback() {
             offset,
             len,
         },
-        pointer: weights.bytes(&graph.initializers[&w]).unwrap().as_ptr() as usize,
+        pointer: weights.bytes(&graph.initializers()[&w]).unwrap().as_ptr() as usize,
     };
     let observations = Arc::new(std::sync::Mutex::new(Vec::new()));
     let mut provider = WeightDeliveryEp::new(true, observations.clone());
@@ -627,7 +627,7 @@ fn claimed_graph_preserves_host_mapping_without_pager_or_leaf_fallback() {
     assert!(!events.contains(&"graph.mapped.forbidden_page"));
     drop(events);
     assert_eq!(
-        weights.external_mmap_provenance(&exec.graph.initializers[&w]),
+        weights.external_mmap_provenance(&exec.graph.initializers()[&w]),
         Some((mapping_id, offset, len))
     );
     drop(exec);
@@ -688,7 +688,7 @@ fn grouped_external_bank_keeps_bias_and_shared_consumer_resident_across_route_ch
     store.map_external(&path).unwrap();
     let store = Arc::new(store);
     let original = store
-        .external_mmap_provenance(&graph.initializers[&w])
+        .external_mmap_provenance(&graph.initializers()[&w])
         .unwrap();
     let mut observer = WeightDeliveryEp::new(true, Arc::new(std::sync::Mutex::new(Vec::new())));
     observer.native_metadata_observer = Some(true);
@@ -755,7 +755,7 @@ fn grouped_external_bank_keeps_bias_and_shared_consumer_resident_across_route_ch
     assert_eq!(observer.routed_residency_calls.load(Ordering::Relaxed), 0);
     assert_eq!(
         store
-            .external_mmap_provenance(&graph.initializers[&w])
+            .external_mmap_provenance(&graph.initializers()[&w])
             .unwrap(),
         original
     );
@@ -819,7 +819,7 @@ fn routed_factory_catalogs_real_fused_external_banks_without_paging_or_body_comp
                     if name.starts_with('z') { 0x77 } else { 0x88 },
                 );
             }
-            graph.inputs.retain(|&input| input != value);
+            graph.retain_inputs(|input| input != value);
             graph.set_initializer(value, weight);
         }
         std::fs::write(&path, payload).unwrap();
@@ -837,7 +837,7 @@ fn routed_factory_catalogs_real_fused_external_banks_without_paging_or_body_comp
         assert!(handles.is_empty());
         assert_eq!(catalogs.len(), banks.len());
         for &value in &banks {
-            let weight = &graph.initializers[&value];
+            let weight = &graph.initializers()[&value];
             let catalog = &catalogs[&value];
             assert!(catalog.is_pageable(), "{:?}", catalog.pageability());
             assert_eq!(catalog.layout().source_shape, weight.dims());
@@ -957,7 +957,7 @@ fn expert_metadata_discovery_without_paging_keeps_lazy_delivery_disabled() {
     assert!(handles.is_empty());
     assert_eq!(candidates.len(), 2);
     assert!(candidates.values().all(|catalog| catalog.is_pageable()));
-    let value = *graph.initializers.keys().next().unwrap();
+    let value = *graph.initializers().keys().next().unwrap();
     graph.add_input(value);
     let (_, filtered) = super::build::build_lazy_weight_handles_and_candidates(
         &graph,
@@ -981,7 +981,7 @@ fn expert_metadata_discovery_without_paging_keeps_lazy_delivery_disabled() {
 #[test]
 fn qmoe_expert_region_candidates_partition_expert_major_bank_without_changing_handle_output() {
     let (graph, weights) = complete_qmoe_weight_delivery_fixture();
-    let bank_count = graph.initializers.len();
+    let bank_count = graph.initializers().len();
     let deliveries = Arc::new(std::sync::Mutex::new(Vec::new()));
     let ep = WeightDeliveryEp::new(true, deliveries);
     let executor = Executor::build(
@@ -1030,7 +1030,7 @@ fn qmoe_expert_region_candidates_omit_unknown_geometry_and_keep_atomic_bank_resi
     // an expert-major layout; discovery must omit unknown geometry rather
     // than invent an interleaved storage contract.
     let packed_value = graph
-        .initializers
+        .initializers()
         .keys()
         .copied()
         .find(|value| graph.value(*value).name.as_deref() == Some("fc1_packed"))
@@ -1080,7 +1080,7 @@ fn qmoe_expert_region_candidates_omit_unknown_geometry_and_keep_atomic_bank_resi
 #[test]
 fn qmoe_dispatch_acquires_exactly_one_routed_residency_guard_per_node() {
     let (graph, weights) = complete_qmoe_weight_delivery_fixture();
-    assert_eq!(graph.initializers.len(), 4);
+    assert_eq!(graph.initializers().len(), 4);
     let deliveries = Arc::new(std::sync::Mutex::new(Vec::new()));
     let ep = WeightDeliveryEp::new(true, deliveries);
     let calls = Arc::clone(&ep.routed_residency_calls);
@@ -4116,7 +4116,7 @@ fn static_preparation_reaches_first_kernels_and_keeps_unrecognized_owners_alive(
                     DataType::Float32,
                     static_shape([1]),
                 );
-                graph.initializers.insert(
+                graph.set_initializer(
                     b,
                     WeightRef::Inline(
                         onnx_runtime_ir::TensorData::from_raw(
@@ -4260,7 +4260,7 @@ fn producer_backed_initializer_defaults_never_freeze_runtime_operands() {
     let x = graph.create_named_value("x", DataType::Float64, static_shape([1, 5]));
     graph.add_input(x);
     let scale = graph.create_named_value("scale", DataType::Float64, static_shape([1]));
-    graph.initializers.insert(
+    graph.set_initializer(
         scale,
         WeightRef::Inline(
             onnx_runtime_ir::TensorData::from_raw(
@@ -4272,7 +4272,7 @@ fn producer_backed_initializer_defaults_never_freeze_runtime_operands() {
         ),
     );
     let a = graph.create_named_value("a", DataType::Float64, static_shape([1, 5]));
-    graph.initializers.insert(
+    graph.set_initializer(
         a,
         WeightRef::Inline(
             onnx_runtime_ir::TensorData::from_raw(
@@ -4284,7 +4284,7 @@ fn producer_backed_initializer_defaults_never_freeze_runtime_operands() {
         ),
     );
     let b = graph.create_named_value("b", DataType::Float64, static_shape([5, 7]));
-    graph.initializers.insert(
+    graph.set_initializer(
         b,
         WeightRef::Inline(
             onnx_runtime_ir::TensorData::from_raw(
@@ -4354,7 +4354,7 @@ fn symbolic_cpu_session_prepares_constants_at_load_with_own_retention_policy() {
             DataType::Float32,
             vec![Dim::Symbolic(batch), Dim::Static(7)],
         );
-        graph.initializers.insert(
+        graph.set_initializer(
             b,
             WeightRef::Inline(
                 onnx_runtime_ir::TensorData::from_raw(
@@ -4417,7 +4417,7 @@ fn static_constant_preparation_never_caches_producer_backed_initializer_defaults
     let b = graph.create_named_value("b", DataType::Float16, static_shape([5, 7]));
     let y = graph.create_named_value("y", DataType::Float32, static_shape([1, 7]));
     for (value, bits) in [(source, [0u8, 0x3c]), (b, [0u8, 0x34])] {
-        graph.initializers.insert(
+        graph.set_initializer(
             value,
             WeightRef::Inline(
                 onnx_runtime_ir::TensorData::from_raw(
@@ -6540,7 +6540,7 @@ fn aligned_external_initializer_is_borrowed_zero_copy() {
     let ep = auto_detect_cpu_ep().unwrap();
     let exec = Executor::build(g, Arc::new(store), ep, None, None, &Default::default()).unwrap();
 
-    let weight = &exec.graph.initializers[&w];
+    let weight = &exec.graph.initializers()[&w];
     let src = exec.weights().bytes(weight).unwrap();
     assert!(
         (src.as_ptr() as usize).is_multiple_of(align),
@@ -6600,7 +6600,7 @@ fn device_unaligned_external_initializer_is_borrowed_at_dtype_alignment() {
     let mut exec =
         Executor::build(g, Arc::new(store), ep, None, None, &Default::default()).unwrap();
 
-    let weight = &exec.graph.initializers[&w];
+    let weight = &exec.graph.initializers()[&w];
     let src = exec.weights().bytes(weight).unwrap();
     assert!(
         !(src.as_ptr() as usize).is_multiple_of(align),
@@ -6701,7 +6701,7 @@ fn unaligned_external_qmoe_keeps_route_first_enabled_and_matches_legacy() {
         &Default::default(),
     )
     .unwrap();
-    for (&value, weight) in &offload.graph.initializers {
+    for (&value, weight) in offload.graph.initializers() {
         let WeightRef::External { .. } = weight else {
             continue;
         };
@@ -6768,14 +6768,14 @@ fn producer_backed_initializer_is_not_borrowed() {
     g.add_output(y);
 
     assert!(
-        g.value(w).producer.is_some(),
+        g.value(w).producer().is_some(),
         "test setup: initializer value must have a producer",
     );
 
     let ep = auto_detect_cpu_ep().unwrap();
     let exec = Executor::build(g, Arc::new(store), ep, None, None, &Default::default()).unwrap();
 
-    let weight = &exec.graph.initializers[&w];
+    let weight = &exec.graph.initializers()[&w];
     let src = exec.weights().bytes(weight).unwrap();
     assert!(
         (src.as_ptr() as usize).is_multiple_of(align),

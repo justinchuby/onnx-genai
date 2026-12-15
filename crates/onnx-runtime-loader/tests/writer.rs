@@ -651,7 +651,7 @@ fn custom_model_metadata_survives_graph_loading_extraction_and_default_encoding(
     let loaded = onnx_runtime_loader::load_model_ir_bytes(&bytes, &Default::default()).unwrap();
     assert_eq!(loaded.model_metadata_props, graph.model_metadata_props);
     let isolated = loaded
-        .isolate_region(&nodes, &loaded.inputs, &loaded.outputs)
+        .isolate_region(&nodes, loaded.inputs(), loaded.outputs())
         .unwrap();
     assert_eq!(isolated.model_metadata_props, graph.model_metadata_props);
     let bytes = onnx_runtime_loader::encode_model(&Model::new(&isolated)).unwrap();

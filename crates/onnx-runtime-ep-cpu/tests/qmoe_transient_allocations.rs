@@ -88,7 +88,7 @@ fn serial_qmoe_reuses_fc_backing_after_the_first_expert() {
         .iter()
         .find_map(|(_, n)| (n.op_type == "QMoE").then_some(n))
         .unwrap();
-    let refs = [2, 3, 5, 6].map(|i| &graph.initializers[&node.inputs[i].unwrap()]);
+    let refs = [2, 3, 5, 6].map(|i| &graph.initializers()[&node.inputs[i].unwrap()]);
     let strides = refs.map(|weight| {
         let mut stride = 1i64;
         let mut result = vec![0; weight.dims().len()];

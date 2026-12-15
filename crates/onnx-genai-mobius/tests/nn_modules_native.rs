@@ -295,7 +295,7 @@ fn run(dtype: DataType) {
     let (mut second, _) = modules.graph(Some(&foreign));
     let refs = session
         .graph()
-        .initializers
+        .initializers()
         .iter()
         .filter_map(|(id, weight)| {
             session
@@ -306,7 +306,7 @@ fn run(dtype: DataType) {
                 .map(|name| (name.clone(), weight.clone()))
         })
         .collect::<BTreeMap<_, _>>();
-    let unresolved = second.initializers.keys().copied().collect::<Vec<_>>();
+    let unresolved = second.initializers().keys().copied().collect::<Vec<_>>();
     for id in unresolved {
         let name = second.value(id).name.as_ref().unwrap();
         let bound = refs[name].clone();
@@ -393,7 +393,7 @@ fn module_foreign_input_refuses_before_coarse_node_limit_then_native_retry() {
     task.output("linear", &output).unwrap();
     let graph = task.finish().unwrap();
     assert_eq!(graph.num_nodes(), 1, "only the retry's Gemm");
-    assert_eq!(graph.initializers.len(), 1, "only healthy source parameter");
+    assert_eq!(graph.initializers().len(), 1, "only healthy source parameter");
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("parameters.safetensors");
     fixture.write(&path);
@@ -445,7 +445,7 @@ fn unpacked_parameter_geometry_refuses_before_registration_then_native_retry() {
     task.output("linear", &output).unwrap();
     let graph = task.finish().unwrap();
     assert_eq!(graph.num_nodes(), 1, "only the retry's Gemm");
-    assert_eq!(graph.initializers.len(), 1, "only healthy source parameter");
+    assert_eq!(graph.initializers().len(), 1, "only healthy source parameter");
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("parameters.safetensors");
     fixture.write(&path);
@@ -594,7 +594,7 @@ fn original_activation_views(dtype: DataType) {
         let graph = graph.finish().unwrap();
         assert_eq!(
             graph
-                .initializers
+                .initializers()
                 .values()
                 .filter(|w| matches!(w, onnx_runtime_ir::WeightRef::Unresolved { .. }))
                 .count(),
@@ -827,7 +827,7 @@ fn concatenated_gated_mlp_keeps_whole_original_affine_and_both_biases() {
     }
     let graph = graph.finish().unwrap();
     let actual_names = graph
-        .initializers
+        .initializers()
         .iter()
         .filter(|(_, w)| matches!(w, onnx_runtime_ir::WeightRef::Unresolved { .. }))
         .map(|(id, _)| graph.value(*id).name.clone().unwrap())
@@ -931,7 +931,7 @@ fn non_affine_layer_norm_and_original_head_scales_execute_with_one_shared_scalar
     }
     let graph = graph.finish().unwrap();
     let inline = graph
-        .initializers
+        .initializers()
         .values()
         .filter_map(|w| {
             if let onnx_runtime_ir::WeightRef::Inline(t) = w {

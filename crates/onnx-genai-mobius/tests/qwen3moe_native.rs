@@ -324,16 +324,16 @@ fn assert_fixture(fixture: Fixture, dtype: DataType, wrong_control: bool) {
             if node.op_type != "Div" || node.inputs.len() != 2 {
                 return None;
             }
-            let numerator = wrong_graph.value(node.inputs[0]?).producer?;
+            let numerator = wrong_graph.value(node.inputs[0]?).producer()?;
             if wrong_graph.node(numerator).op_type != "TopK" {
                 return None;
             }
-            let denominator = wrong_graph.value(node.inputs[1]?).producer?;
+            let denominator = wrong_graph.value(node.inputs[1]?).producer()?;
             let clip = wrong_graph.node(denominator);
             if clip.op_type != "Clip" {
                 return None;
             }
-            let sum = wrong_graph.node(wrong_graph.value(clip.inputs[0]?).producer?);
+            let sum = wrong_graph.node(wrong_graph.value(clip.inputs[0]?).producer()?);
             (sum.op_type == "ReduceSum" && sum.inputs[0] == node.inputs[0]).then_some(id)
         })
         .collect::<Vec<_>>();

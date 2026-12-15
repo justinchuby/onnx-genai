@@ -89,7 +89,7 @@ fn if_graph(random_else: bool) -> Graph {
         let output = body.create_named_value("branch_output", DataType::Float32, static_shape([4]));
         if then {
             let bias = body.create_named_value("bias", DataType::Float32, static_shape([]));
-            body.initializers.insert(
+            body.set_initializer(
                 bias,
                 WeightRef::Inline(Arc::new(TensorData::from_raw(
                     DataType::Float32,
@@ -164,7 +164,7 @@ fn loop_graph(random_body: bool) -> Graph {
         ));
     } else {
         let delta = body.create_named_value("delta", DataType::Float32, static_shape([]));
-        body.initializers.insert(
+        body.set_initializer(
             delta,
             WeightRef::Inline(Arc::new(TensorData::from_raw(
                 DataType::Float32,

@@ -134,7 +134,7 @@ fn constant_i64(graph: &Graph, parameter: ValueId) -> Option<Vec<i64>> {
     if !graph.is_constant_initializer(parameter) {
         return None;
     }
-    let onnx_runtime_ir::WeightRef::Inline(tensor) = graph.initializers.get(&parameter)? else {
+    let onnx_runtime_ir::WeightRef::Inline(tensor) = graph.initializers().get(&parameter)? else {
         return None;
     };
     if tensor.dtype != DataType::Int64 || !matches!(tensor.dims.as_slice(), [0..=5]) {
@@ -380,9 +380,9 @@ impl OptimizationPass for FuseCastViews {
                 }
                 let intermediate = cast.input_values().next()?;
                 let metadata = graph.try_value(intermediate)?;
-                let id = metadata.producer?;
+                let id = metadata.producer()?;
                 if metadata.dtype != DataType::Int64
-                    || metadata.is_graph_output
+                    || metadata.is_graph_output()
                     || captured.contains(&intermediate)
                     || graph.consumers(intermediate) != [cast.id]
                 {
@@ -420,7 +420,7 @@ impl OptimizationPass for FuseCastViews {
         if !groups.is_empty() {
             graph.opset_imports.entry(DOMAIN.into()).or_insert(1);
         }
-        let outputs = graph.outputs.iter().copied().collect();
+        let outputs = graph.outputs().iter().copied().collect();
         graph.replace_node_groups(groups, &outputs);
         Ok(())
     }
@@ -456,9 +456,9 @@ impl OptimizationPass for FuseCompareSelect {
                     return None;
                 };
                 let metadata = graph.try_value(*condition)?;
-                let compare = graph.node(metadata.producer?);
+                let compare = graph.node(metadata.producer()?);
                 if metadata.dtype != DataType::Bool
-                    || metadata.is_graph_output
+                    || metadata.is_graph_output()
                     || captured.contains(condition)
                     || graph.consumers(*condition) != [select.id]
                     || SelectOp::for_node(compare, graph.effective_opset(compare)?)?
@@ -486,7 +486,7 @@ impl OptimizationPass for FuseCompareSelect {
         if !groups.is_empty() {
             graph.opset_imports.entry(DOMAIN.into()).or_insert(1);
         }
-        let outputs = graph.outputs.iter().copied().collect();
+        let outputs = graph.outputs().iter().copied().collect();
         graph.replace_node_groups(groups, &outputs);
         Ok(())
     }
@@ -556,7 +556,7 @@ impl OptimizationPass for FuseRegions {
         if !groups.is_empty() {
             graph.opset_imports.entry(DOMAIN.into()).or_insert(1);
         }
-        let outputs = graph.outputs.iter().copied().collect();
+        let outputs = graph.outputs().iter().copied().collect();
         graph.replace_node_groups(groups, &outputs);
         Ok(())
     }
@@ -583,9 +583,9 @@ fn absorb_mean_powers(
         .flat_map(Node::input_values)
         .filter_map(|operand| {
             let value = graph.value(operand);
-            let producer = value.producer?;
+            let producer = value.producer()?;
             let &position = standalone_powers.get(&producer)?;
-            (!value.is_graph_output
+            (!value.is_graph_output()
                 && !captured.contains(&operand)
                 && graph.node(producer).outputs.as_slice() == [Some(operand)]
                 && graph
@@ -610,14 +610,14 @@ fn cast_import(
     operand: ValueId,
 ) -> Option<(NodeId, ValueId, [i32; 4])> {
     let value = graph.try_value(operand)?;
-    let producer = value.producer?;
+    let producer = value.producer()?;
     let cast = graph.node(producer);
     if !cfg!(target_endian = "little")
         || !is_cast_view(cast)
         || cast.has_runtime_artifact()
         || cast.outputs.as_slice() != [Some(operand)]
         || value.dtype != DataType::Float32
-        || value.is_graph_output
+        || value.is_graph_output()
         || captured.contains(&operand)
     {
         return None;
@@ -636,7 +636,7 @@ fn cast_import(
     let raw = graph.try_value(*source)?;
     if raw.dtype != DataType::Int64
         || graph.is_constant_initializer(*source)
-        || raw.producer.is_some_and(|id| internal.contains(&id))
+        || raw.producer().is_some_and(|id| internal.contains(&id))
     {
         return None;
     }
@@ -666,7 +666,7 @@ fn make_node(
         {
             if !graph
                 .value(operand)
-                .producer
+                .producer()
                 .is_some_and(|producer| internal.contains(&producer))
             {
                 let next = boundary.len();
@@ -716,7 +716,7 @@ fn make_node(
     let mut output_slots = Vec::new();
     for &id in members {
         let value = graph.node(id).output_values().next()?;
-        if graph.value(value).is_graph_output
+        if graph.value(value).is_graph_output()
             || graph
                 .consumers(value)
                 .into_iter()

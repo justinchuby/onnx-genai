@@ -169,9 +169,9 @@ pub fn dump_ep_context(
     // graph.outputs: boundary output values survive and the EPContext node
     // re-produces them. Reuse this invariant set for every partition boundary
     // and for the batched orphan-value checks.
-    let graph_outputs: HashSet<ValueId> = graph.outputs.iter().copied().collect();
+    let graph_outputs: HashSet<ValueId> = graph.outputs().iter().copied().collect();
     #[cfg(debug_assertions)]
-    let original_graph_outputs = graph.outputs.clone();
+    let original_graph_outputs = graph.outputs().to_vec();
 
     let mut replacements = Vec::with_capacity(partitions.len());
     for (index, part) in partitions.iter().enumerate() {
@@ -187,7 +187,7 @@ pub fn dump_ep_context(
     }
     graph.replace_node_groups(replacements, &graph_outputs);
     #[cfg(debug_assertions)]
-    debug_assert_eq!(graph.outputs, original_graph_outputs);
+    debug_assert_eq!(graph.outputs(), original_graph_outputs);
 
     let out_model = Model {
         graph: &graph,
@@ -305,7 +305,7 @@ fn partition_boundary(
         let node = graph.node(*nid);
         for slot in &node.inputs {
             let Some(vid) = *slot else { continue };
-            let external = match graph.value(vid).producer {
+            let external = match graph.value(vid).producer() {
                 Some(prod) => !covered.contains(&prod),
                 None => true, // graph input / initializer / source
             };

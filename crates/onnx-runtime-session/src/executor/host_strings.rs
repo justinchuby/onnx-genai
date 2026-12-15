@@ -18,9 +18,9 @@ pub(crate) fn uses_managed_strings(graph: &Graph, node: &Node) -> bool {
 }
 
 pub(crate) fn producerless_string_outputs(graph: &Graph) -> impl Iterator<Item = ValueId> + '_ {
-    graph.outputs.iter().copied().filter(|&value_id| {
+    graph.outputs().iter().copied().filter(|&value_id| {
         let value = graph.value(value_id);
-        value.producer.is_none() && value.tensor_dtype() == Some(DataType::String)
+        value.producer().is_none() && value.tensor_dtype() == Some(DataType::String)
     })
 }
 
@@ -61,7 +61,7 @@ impl Executor {
         ep: &dyn ExecutionProvider,
     ) -> Result<HashMap<ValueId, Tensor>> {
         let mut initializers = HashMap::new();
-        for (&value, weight) in &graph.initializers {
+        for (&value, weight) in graph.initializers() {
             if weight.dtype() != DataType::String {
                 continue;
             }

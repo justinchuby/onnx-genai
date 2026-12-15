@@ -615,7 +615,7 @@ mod tests {
             assert!(
                 model
                     .graph
-                    .initializers
+                    .initializers()
                     .values()
                     .filter(|w| matches!(w, WeightRef::Unresolved { .. }))
                     .count()

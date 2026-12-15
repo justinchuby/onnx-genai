@@ -183,7 +183,7 @@ impl HostSupportInfo {
                     {
                         let outside = graph
                             .value(value_id)
-                            .producer
+                            .producer()
                             .is_none_or(|p| !node_set.contains(&p));
                         if outside && !input_values.contains(&value_id) {
                             input_values.push(value_id);
@@ -191,9 +191,9 @@ impl HostSupportInfo {
                     }
                     for value_id in node.output_values() {
                         let value = graph.value(value_id);
-                        let leaves = value.is_graph_output
+                        let leaves = value.is_graph_output()
                             || value
-                                .consumers
+                                .consumers()
                                 .nodes()
                                 .iter()
                                 .any(|n| !node_set.contains(n))
@@ -413,8 +413,8 @@ impl<'resolver> HostGraph<'resolver> {
         Self::new_with_order(
             graph,
             order,
-            graph.inputs.clone(),
-            graph.outputs.clone(),
+            graph.inputs().to_vec(),
+            graph.outputs().to_vec(),
             0,
             HostGraphScope {
                 initializer_resolver,
@@ -496,7 +496,7 @@ impl<'resolver> HostGraph<'resolver> {
         let mut values: HashMap<ValueId, Box<HostValueInfo>> = HashMap::new();
         for (value_id, value) in graph.values.iter() {
             let initializer = graph
-                .initializers
+                .initializers()
                 .get(&value_id)
                 .filter(|_| required.contains(&value_id))
                 .map(|weight| LazyInitializer {
@@ -520,8 +520,8 @@ impl<'resolver> HostGraph<'resolver> {
         let mut lexical_values = inherited.values.clone();
         for (id, value) in graph.values.iter() {
             if let Some(name) = value.name.as_ref().filter(|name| !name.is_empty())
-                && (value.producer.is_some()
-                    || graph.inputs.contains(&id)
+                && (value.producer().is_some()
+                    || graph.inputs().contains(&id)
                     || graph.is_initializer(id)
                     || !lexical_values.contains_key(name))
             {
@@ -624,8 +624,8 @@ impl<'resolver> HostGraph<'resolver> {
                     Self::new_with_order(
                         body,
                         body_order,
-                        body.inputs.clone(),
-                        body.outputs.clone(),
+                        body.inputs().to_vec(),
+                        body.outputs().to_vec(),
                         depth + 1,
                         HostGraphScope {
                             initializer_resolver: inherited.initializer_resolver,
@@ -663,7 +663,7 @@ impl<'resolver> HostGraph<'resolver> {
             .filter_map(|v| values.get(v).map(|value| value_ptr(value)))
             .collect();
         let initializers = graph
-            .initializers
+            .initializers()
             .keys()
             .filter(|v| required.contains(v))
             .filter_map(|v| values.get(v).map(|value| value_ptr(value)))
@@ -730,8 +730,8 @@ impl HostNode<'_> {
         let mut owned_values = Vec::new();
         for value in value_ptrs.into_iter().chain(output_value_ptrs) {
             owned_values.push(Box::new(HostValueInfo {
-                id: value.id,
-                name: names[&value.id].clone(),
+                id: value.id(),
+                name: names[&value.id()].clone(),
                 type_info: HostTypeInfo::for_value(graph, value)?,
                 initializer: None,
                 producer: None,

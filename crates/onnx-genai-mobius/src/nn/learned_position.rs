@@ -83,7 +83,7 @@ mod tests {
         graph.output("probe", &wrong)?;
         let rejected = graph.finish()?;
         assert_eq!(rejected.num_nodes(), 1);
-        assert!(rejected.initializers.is_empty());
+        assert!(rejected.initializers().is_empty());
         let mut graph = GraphBuilder::new(limits);
         let ids = graph.input("ids", DataType::Int64, vec![1.into(), 2.into()])?;
         let first = module.forward(&mut graph.ops(), ids.clone())?;
@@ -93,7 +93,7 @@ mod tests {
         let built = graph.finish()?;
         assert_eq!(
             built
-                .initializers
+                .initializers()
                 .values()
                 .filter(|v| matches!(v, WeightRef::Unresolved { .. }))
                 .count(),

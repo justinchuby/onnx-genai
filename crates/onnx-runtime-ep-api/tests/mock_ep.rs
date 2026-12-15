@@ -365,8 +365,8 @@ fn graph_view_capability_claims_all_supported_connected_nodes() {
     let claims = native_claims(&frozen, &ep);
     assert_eq!(claims.len(), 1);
     assert_eq!(claims[0].node_ids.len(), 2);
-    assert_eq!(claims[0].input_values, frozen.view().graph().inputs);
-    assert_eq!(claims[0].output_values, frozen.view().graph().outputs);
+    assert_eq!(claims[0].input_values, frozen.view().graph().inputs());
+    assert_eq!(claims[0].output_values, frozen.view().graph().outputs());
     for &node in &claims[0].node_ids {
         let node = frozen.view().graph().node(node);
         assert!(ep.registry.supports(&node.op_type, &node.domain, 17));

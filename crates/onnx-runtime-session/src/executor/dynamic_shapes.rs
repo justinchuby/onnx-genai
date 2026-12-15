@@ -634,7 +634,7 @@ pub(super) fn plugin_fused_output_shapes(
     input_float_values: &[Option<Vec<f64>>],
 ) -> Option<Vec<Vec<usize>>> {
     let shape_graph = crate::plugin_provider::plugin_shape_graph(node)?;
-    if shape_graph.inputs.len() != input_shapes.len() {
+    if shape_graph.inputs().len() != input_shapes.len() {
         return None;
     }
 
@@ -713,7 +713,7 @@ pub(super) fn plugin_fused_output_shapes(
             )),
         );
     };
-    for (index, &value) in shape_graph.inputs.iter().enumerate() {
+    for (index, &value) in shape_graph.inputs().iter().enumerate() {
         let shape = input_shapes.get(index)?.clone();
         if bind_shape_symbols(
             shape_graph.value(value).shape.as_slice(),
@@ -744,7 +744,7 @@ pub(super) fn plugin_fused_output_shapes(
         }
     }
 
-    for (&value, weight) in &shape_graph.initializers {
+    for (&value, weight) in shape_graph.initializers() {
         let dims = weight.dims().to_vec();
         if bind_shape_symbols(
             shape_graph.value(value).shape.as_slice(),
@@ -928,7 +928,7 @@ pub(super) fn plugin_fused_output_shapes(
     }
 
     shape_graph
-        .outputs
+        .outputs()
         .iter()
         .map(|output| {
             resolved
@@ -938,7 +938,7 @@ pub(super) fn plugin_fused_output_shapes(
                 .or_else(|| {
                     let producer = shape_graph
                         .value(*output)
-                        .producer
+                        .producer()
                         .map(|id| shape_graph.node(id));
                     report_failure(
                         "boundary_output_resolution",

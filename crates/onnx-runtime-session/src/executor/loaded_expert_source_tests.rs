@@ -40,13 +40,13 @@ fn check_loaded_sources(q4: bool) {
     let repeats = if q4 { 2 } else { 1 };
     let fixture = fixture_banks(3 * repeats, width, width, formats);
     let mut oracle_graph = unfused_reference(&fixture.graph, fixture.banks);
-    let selected_output = oracle_graph.outputs.len();
+    let selected_output = oracle_graph.outputs().len();
     oracle_graph.add_output(fixture.selected);
     let mut reference = crate::InferenceSession::from_graph(oracle_graph).unwrap();
     let inputs_for = |route: usize, generation: usize| -> Vec<(String, Tensor)> {
         fixture
             .graph
-            .inputs
+            .inputs()
             .iter()
             .map(|&id| {
                 let value = fixture.graph.value(id);
@@ -150,7 +150,7 @@ fn check_loaded_sources(q4: bool) {
     // Keep the source standard ONNX graph. Only source storage changes here;
     // production CPU provider passes must discover and fuse the MoE pattern.
     let bank_ids: Vec<_> = graph
-        .inputs
+        .inputs()
         .iter()
         .copied()
         .filter(|&id| {
@@ -237,7 +237,7 @@ fn check_loaded_sources(q4: bool) {
             ),
             1usize,
         );
-        graph.initializers.insert(
+        graph.set_initializer(
             id,
             WeightRef::Inline(Arc::new(onnx_runtime_ir::TensorData::from_raw(
                 dtype,
@@ -248,7 +248,7 @@ fn check_loaded_sources(q4: bool) {
     }
     graph.set_inputs(
         graph
-            .inputs
+            .inputs()
             .iter()
             .copied()
             .filter(|id| !bank_ids.contains(id))

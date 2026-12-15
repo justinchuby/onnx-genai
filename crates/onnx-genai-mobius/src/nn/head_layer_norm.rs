@@ -98,7 +98,7 @@ mod tests {
                 1,
                 "only the pre-existing public output alias may exist"
             );
-            assert!(graph.initializers.is_empty());
+            assert!(graph.initializers().is_empty());
         }
         let mut graph = builder();
         let x = graph.input(
@@ -112,7 +112,7 @@ mod tests {
         assert!(graph.num_nodes() > 0);
         assert!(
             graph
-                .initializers
+                .initializers()
                 .keys()
                 .any(|id| graph.value(*id).name.as_deref() == Some("original/head-scale"))
         );
@@ -133,7 +133,7 @@ mod tests {
         graph.output("y", &y)?;
         let graph = graph.finish()?;
         let inline = graph
-            .initializers
+            .initializers()
             .values()
             .filter_map(|w| {
                 if let onnx_runtime_ir::WeightRef::Inline(t) = w {
@@ -186,12 +186,12 @@ mod tests {
             "only the two healthy standard normalization operations"
         );
         assert_eq!(
-            graph.initializers.len(),
+            graph.initializers().len(),
             1,
             "one scalar shared across actual norm calls; no failed-call constant"
         );
         assert!(
-            matches!(graph.initializers.values().next().unwrap(),onnx_runtime_ir::WeightRef::Inline(t) if t.data.len()==4)
+            matches!(graph.initializers().values().next().unwrap(),onnx_runtime_ir::WeightRef::Inline(t) if t.data.len()==4)
         );
         Ok(())
     }

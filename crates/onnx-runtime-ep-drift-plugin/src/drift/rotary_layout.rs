@@ -101,7 +101,7 @@ fn validate_rope_match(
     if !no_artifacts_or_overload(graph, matched) {
         return None;
     }
-    let producer = |id| graph.value(id).producer.and_then(|id| graph.try_node(id));
+    let producer = |id| graph.value(id).producer().and_then(|id| graph.try_node(id));
     let plain = |node: &Node| node.is_default_domain() && node.attributes.is_empty();
     let concat_last = |node: &Node| {
         node.is_default_domain()
@@ -207,8 +207,8 @@ fn validate_rope_match(
     if allow_rms
         && rows == 1
         && width <= 256
-        && !graph.outputs.contains(&input)
-        && !graph.value(input).is_graph_input
+        && !graph.outputs().contains(&input)
+        && !graph.value(input).is_graph_input()
         && graph
             .uses(input)
             .iter()
@@ -225,8 +225,8 @@ fn validate_rope_match(
             if p.op_type == "Reshape"
                 && let [Some(src), Some(sh)] = p.inputs.as_slice()
                 && graph.is_constant_initializer(*sh)
-                && !graph.outputs.contains(src)
-                && !graph.value(*src).is_graph_input
+                && !graph.outputs().contains(src)
+                && !graph.value(*src).is_graph_input()
                 && graph.uses(*src).as_slice() == [(p.id, 0)]
                 && graph.value(*src).dtype == DataType::Float32
                 && logical_shape(graph, *src)
@@ -239,8 +239,8 @@ fn validate_rope_match(
             } else if p.op_type == "Transpose"
                 && p.attr("perm").and_then(|v| v.as_ints()) == Some(&[0, 2, 1, 3])
                 && let [Some(src)] = p.inputs.as_slice()
-                && !graph.outputs.contains(src)
-                && !graph.value(*src).is_graph_input
+                && !graph.outputs().contains(src)
+                && !graph.value(*src).is_graph_input()
                 && graph.uses(*src).as_slice() == [(p.id, 0)]
                 && matches!(
                     logical_shape(graph, *src).ok().as_deref(),
@@ -279,8 +279,8 @@ fn validate_rope_match(
             // Also unwrap up to 2 private Reshapes on `rms_in` (e.g. [1,1,512]->[1,1,2,256]->[1,1,2,1,256]).
             let mut consumer_id = norm.id;
             for _ in 0..2 {
-                if !graph.outputs.contains(&final_input)
-                    && !graph.value(final_input).is_graph_input
+                if !graph.outputs().contains(&final_input)
+                    && !graph.value(final_input).is_graph_input()
                     && graph.uses(final_input).as_slice() == [(consumer_id, 0)]
                     && let Some(rsh) = producer(final_input)
                     && rsh.is_default_domain()

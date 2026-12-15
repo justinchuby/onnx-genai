@@ -112,7 +112,7 @@ fn gemma2_real_9b_27b_headers_require_matching_companion_and_construct_bounded_g
         let product = resolved;
         assert_eq!(product.max_sequence_length(), 16);
         assert!(
-            !product.graph().initializers.is_empty(),
+            !product.graph().initializers().is_empty(),
             "actual original tensor roles must resolve, not only metadata architecture admission"
         );
         let mut wrong = value.clone();

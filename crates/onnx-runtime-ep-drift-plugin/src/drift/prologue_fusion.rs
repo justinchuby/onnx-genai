@@ -62,14 +62,14 @@ fn standard(node: &Node, op: &str) -> bool {
 }
 
 fn read_const_f32_scalar(graph: &Graph, id: ValueId) -> Option<f32> {
-    if let Some(WeightRef::Inline(t)) = graph.initializers.get(&id)
+    if let Some(WeightRef::Inline(t)) = graph.initializers().get(&id)
         && t.dtype == DataType::Float32
         && onnx_runtime_ir::checked_numel(&t.dims) == Some(1)
         && t.data.len() == 4
     {
         return Some(f32::from_le_bytes(t.data.as_slice().try_into().ok()?));
     }
-    if let Some(pid) = graph.value(id).producer {
+    if let Some(pid) = graph.value(id).producer() {
         let node = graph.node(pid);
         if standard(node, "Constant")
             && let Some(Attribute::Tensor(t)) = node.attr("value")
@@ -84,13 +84,13 @@ fn read_const_f32_scalar(graph: &Graph, id: ValueId) -> Option<f32> {
 }
 
 fn read_const_i64_values(graph: &Graph, id: ValueId) -> Option<Vec<i64>> {
-    if let Some(WeightRef::Inline(t)) = graph.initializers.get(&id)
+    if let Some(WeightRef::Inline(t)) = graph.initializers().get(&id)
         && t.dtype == DataType::Int64
         && t.checked_expected_bytes() == Some(t.data.len())
     {
         return onnx_runtime_ir::read_vec_le::<i64>(&t.data).ok();
     }
-    if let Some(pid) = graph.value(id).producer {
+    if let Some(pid) = graph.value(id).producer() {
         let node = graph.node(pid);
         if standard(node, "Constant")
             && let Some(Attribute::Tensor(t)) = node.attr("value")
@@ -109,14 +109,14 @@ fn read_const_i64_scalar(graph: &Graph, id: ValueId) -> Option<i64> {
 }
 
 fn private_node(graph: &Graph, val: ValueId, expected_consumer: NodeId) -> Option<&Node> {
-    if graph.outputs.contains(&val) {
+    if graph.outputs().contains(&val) {
         return None;
     }
     let uses = graph.uses(val);
     if uses.len() != 1 || uses[0].0 != expected_consumer {
         return None;
     }
-    Some(graph.node(graph.value(val).producer?))
+    Some(graph.node(graph.value(val).producer()?))
 }
 
 fn rms_epsilon(graph: &Graph, norm_id: NodeId) -> Option<f32> {
@@ -136,14 +136,14 @@ fn resolve_ready_scale(
     order_pos: &HashMap<NodeId, usize>,
     skipped_views: &HashSet<NodeId>,
 ) -> Option<(ValueId, Option<NodeId>)> {
-    let ready = |vid: ValueId| match graph.value(vid).producer {
+    let ready = |vid: ValueId| match graph.value(vid).producer() {
         None => true,
         Some(pid) => order_pos.get(&pid).is_some_and(|&p| p < anchor_pos),
     };
     if ready(scale) {
         return Some((scale, None));
     }
-    let spid = graph.value(scale).producer?;
+    let spid = graph.value(scale).producer()?;
     if skipped_views.contains(&spid) {
         return None;
     }
@@ -157,7 +157,7 @@ fn resolve_ready_scale(
         && (rt.shape() == [1, 1, 1, streams * width] || rt.shape() == [1, 1, streams, width])
     {
         let private_scale =
-            !graph.outputs.contains(&scale) && graph.uses(scale).as_slice() == [(norm_id, 1)];
+            !graph.outputs().contains(&scale) && graph.uses(scale).as_slice() == [(norm_id, 1)];
         return Some((*raw_scale, private_scale.then_some(spid)));
     }
     None
@@ -221,10 +221,10 @@ pub(super) fn match_conditioned_ngram_gate(
         };
 
         let raw_val = conv_rms.input;
-        if graph.outputs.contains(&raw_val) {
+        if graph.outputs().contains(&raw_val) {
             continue;
         }
-        let Some(raw_reshape_id) = graph.value(raw_val).producer else {
+        let Some(raw_reshape_id) = graph.value(raw_val).producer() else {
             continue;
         };
         if skipped_views.contains(&raw_reshape_id) {
@@ -309,7 +309,7 @@ pub(super) fn match_conditioned_ngram_gate(
             flat_by_output.get(&val).is_some_and(|&fid| {
                 fid != conv_fid
                     && !claimed.contains(&fid)
-                    && !graph.outputs.contains(&val)
+                    && !graph.outputs().contains(&val)
                     && graph.uses(val).as_slice() == [(reshape_id, 0)]
             })
         };
@@ -333,7 +333,7 @@ pub(super) fn match_conditioned_ngram_gate(
             continue;
         };
 
-        let ready = |vid: ValueId| match graph.value(vid).producer {
+        let ready = |vid: ValueId| match graph.value(vid).producer() {
             None => true,
             Some(pid) => order_pos.get(&pid).is_some_and(|&p| p < anchor_pos),
         };
@@ -344,7 +344,7 @@ pub(super) fn match_conditioned_ngram_gate(
             && query_fid != key_fid
             && query_fid != conv_fid
             && !claimed.contains(&query_fid)
-            && !graph.outputs.contains(&query_norm_val)
+            && !graph.outputs().contains(&query_norm_val)
             && graph.uses(query_norm_val).as_slice() == [(q_reshape_id, 0)]
         {
             let query_rms = &flat_norms[&query_fid];
@@ -790,7 +790,7 @@ pub(super) fn match_residual_add_rms(
             continue;
         }
         let sum_out = fusion.input;
-        let Some(outer_id) = graph.value(sum_out).producer else {
+        let Some(outer_id) = graph.value(sum_out).producer() else {
             continue;
         };
         if skipped_views.contains(&outer_id) || claimed_outer.contains(&outer_id) {
@@ -850,7 +850,7 @@ pub(super) fn match_residual_add_rms(
         ) else {
             continue;
         };
-        let ready = |vid: ValueId| match graph.value(vid).producer {
+        let ready = |vid: ValueId| match graph.value(vid).producer() {
             None => true,
             Some(pid) => order_pos.get(&pid).is_some_and(|&p| p < outer_pos),
         };
@@ -1196,7 +1196,7 @@ pub(super) fn match_ngram_hash(
                 if cur_mix != mixed_vals[order_idx - 1] {
                     return None;
                 }
-                let xor_id = graph.value(cur_mix).producer?;
+                let xor_id = graph.value(cur_mix).producer()?;
                 let xor_node = graph.node(xor_id);
                 if !standard(xor_node, "BitwiseXor") {
                     return None;
@@ -1219,8 +1219,8 @@ pub(super) fn match_ngram_hash(
                     }
                 } else {
                     // order_idx == 1: BOTH inputs are Mul! One is Mul(token_ids, m0), the other is Mul(Where(...), m1).
-                    let na = graph.node(graph.value(*xa).producer?);
-                    let nb = graph.node(graph.value(*xb).producer?);
+                    let na = graph.node(graph.value(*xa).producer()?);
+                    let nb = graph.node(graph.value(*xb).producer()?);
                     if !standard(na, "Mul") || !standard(nb, "Mul") {
                         return None;
                     }
@@ -1228,7 +1228,7 @@ pub(super) fn match_ngram_hash(
                         n.inputs.iter().flatten().any(|&v| {
                             graph
                                 .value(v)
-                                .producer
+                                .producer()
                                 .is_some_and(|p| standard(graph.node(p), "Where"))
                         })
                     };
@@ -1263,7 +1263,7 @@ pub(super) fn match_ngram_hash(
             }
 
             // cur_mix is now mixed[0] = Mul(token_ids, mult[0]).
-            let mul0_id = graph.value(cur_mix).producer?;
+            let mul0_id = graph.value(cur_mix).producer()?;
             let mul0 = graph.node(mul0_id);
             if !standard(mul0, "Mul") {
                 return None;
@@ -1297,7 +1297,7 @@ pub(super) fn match_ngram_hash(
 
             for shift in 1..=context {
                 let sh_val = shift_vals[shift];
-                let where_id = graph.value(sh_val).producer?;
+                let where_id = graph.value(sh_val).producer()?;
                 let where_node = graph.node(where_id);
                 if !standard(where_node, "Where") {
                     return None;
@@ -1319,7 +1319,7 @@ pub(super) fn match_ngram_hash(
                 }
 
                 // prev_val = Reshape(Slice(history, context - shift, -shift), query_shape)
-                let prev_reshape_id = graph.value(*prev_val).producer?;
+                let prev_reshape_id = graph.value(*prev_val).producer()?;
                 let prev_reshape = graph.node(prev_reshape_id);
                 if !standard(prev_reshape, "Reshape") || !prev_reshape.attributes.is_empty() {
                     return None;
@@ -1329,7 +1329,7 @@ pub(super) fn match_ngram_hash(
                 let [Some(sliced_val), Some(qshape_val)] = prev_reshape.inputs.as_slice() else {
                     return None;
                 };
-                if let Some(sp) = graph.value(*qshape_val).producer
+                if let Some(sp) = graph.value(*qshape_val).producer()
                     && standard(graph.node(sp), "Shape")
                 {
                     shape_nodes_to_check.push(sp);
@@ -1352,7 +1352,7 @@ pub(super) fn match_ngram_hash(
                 let not_val = if shift == 1 {
                     *cond_val
                 } else {
-                    let and_id = graph.value(*cond_val).producer?;
+                    let and_id = graph.value(*cond_val).producer()?;
                     let and_node = graph.node(and_id);
                     if !standard(and_node, "And") {
                         return None;
@@ -1371,7 +1371,7 @@ pub(super) fn match_ngram_hash(
                         return None;
                     }
                 };
-                let not_id = graph.value(not_val).producer?;
+                let not_id = graph.value(not_val).producer()?;
                 let not_node = graph.node(not_id);
                 if !standard(not_node, "Not") {
                     return None;
@@ -1401,7 +1401,7 @@ pub(super) fn match_ngram_hash(
 
             let eos_token = eos_token?;
             let history_val = history_val?;
-            let hist_concat_id = graph.value(history_val).producer?;
+            let hist_concat_id = graph.value(history_val).producer()?;
             let hist_concat = graph.node(hist_concat_id);
             if !standard(hist_concat, "Concat")
                 || hist_concat.attr("axis").and_then(Attribute::as_int) != Some(1)
@@ -1435,7 +1435,7 @@ pub(super) fn match_ngram_hash(
                     let [Some(sl_out)] = cand.outputs.as_slice() else {
                         return None;
                     };
-                    if graph.outputs.contains(sl_out) || graph.uses(*sl_out).len() != 1 {
+                    if graph.outputs().contains(sl_out) || graph.uses(*sl_out).len() != 1 {
                         return None;
                     }
                     let reshape_id = graph.uses(*sl_out)[0].0;
@@ -1457,7 +1457,7 @@ pub(super) fn match_ngram_hash(
                     {
                         return None;
                     }
-                    if let Some(sp) = graph.value(*r_sh).producer
+                    if let Some(sp) = graph.value(*r_sh).producer()
                         && standard(graph.node(sp), "Shape")
                     {
                         shape_nodes_to_check.push(sp);
@@ -1480,7 +1480,7 @@ pub(super) fn match_ngram_hash(
             // Add private Shape nodes whose only uses are inside internal_nodes.
             for sp in shape_nodes_to_check {
                 if let [Some(sv)] = graph.node(sp).outputs.as_slice()
-                    && !graph.outputs.contains(sv)
+                    && !graph.outputs().contains(sv)
                     && graph
                         .uses(*sv)
                         .iter()
@@ -1493,7 +1493,7 @@ pub(super) fn match_ngram_hash(
 
             // Ensure NO internal value escapes outside internal_nodes or is a graph output.
             for &v in &internal_vals {
-                if graph.outputs.contains(&v) {
+                if graph.outputs().contains(&v) {
                     return None;
                 }
                 if graph
@@ -1517,7 +1517,7 @@ pub(super) fn match_ngram_hash(
             {
                 return None;
             }
-            let ready = |vid: ValueId| match graph.value(vid).producer {
+            let ready = |vid: ValueId| match graph.value(vid).producer() {
                 None => true,
                 Some(pid) => order_pos.get(&pid).is_some_and(|&p| p < anchor_pos),
             };
@@ -1559,7 +1559,7 @@ pub(super) fn match_ngram_hash_for_indices(
     graph: &Graph,
     indices: ValueId,
 ) -> Option<FusedNgramHash> {
-    let concat_id = graph.value(indices).producer?;
+    let concat_id = graph.value(indices).producer()?;
     let order = graph.topological_order().ok()?;
     let order_pos: HashMap<NodeId, usize> = order
         .iter()

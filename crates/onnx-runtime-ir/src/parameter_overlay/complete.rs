@@ -17,7 +17,7 @@ pub fn inspect_complete_linear_parameter(
             "coefficient analysis produced no parameter",
         )
     })?;
-    let stored = &graph.initializers[&parameter.initializer];
+    let stored = &graph.initializers()[&parameter.initializer];
     if !((stored.dtype() == DataType::Float32 && stored.dims().len() == 2)
         || parameter.streaming.is_some())
     {
@@ -41,7 +41,7 @@ pub fn inspect_complete_linear_parameter(
         if !seen.insert(value) {
             continue;
         }
-        if graph.outputs.contains(&value) {
+        if graph.outputs().contains(&value) {
             return Err(refusal(
                 initializer_name,
                 "graph output",

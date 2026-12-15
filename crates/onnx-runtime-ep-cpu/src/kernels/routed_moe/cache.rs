@@ -359,8 +359,8 @@ impl ExpertCache {
                     scope: context.scope,
                     graph: &graph,
                     nodes: &nodes,
-                    inputs: &graph.inputs,
-                    outputs: &graph.outputs,
+                    inputs: graph.inputs(),
+                    outputs: graph.outputs(),
                 })
                 .map_err(|source| {
                     fail(format!(

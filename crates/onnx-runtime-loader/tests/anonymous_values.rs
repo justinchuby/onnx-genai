@@ -68,7 +68,7 @@ fn anonymous_edges_boundaries_and_weights_survive_without_changing_optional_hole
     let nodes = loaded.nodes.values().collect::<Vec<_>>();
     assert_eq!(nodes[0].outputs[0], nodes[1].inputs[0]);
     assert!(nodes[1].inputs[2].is_none() && nodes[1].outputs[1].is_none());
-    assert_eq!(nodes[1].outputs[2], Some(loaded.outputs[1]));
+    assert_eq!(nodes[1].outputs[2], Some(loaded.outputs()[1]));
 }
 fn branch(last: &str) -> Graph {
     let mut graph = Graph::new();
@@ -234,7 +234,7 @@ fn function_anonymous_formals_use_declared_names_and_defaults_remain_intact() {
     );
     let loaded = load_model_ir_bytes(&proto.encode_to_vec(), &Default::default()).unwrap();
     assert_eq!(loaded.model_functions.len(), 1);
-    assert!(function.body.value(function.body.inputs[0]).name.is_none());
+    assert!(function.body.value(function.body.inputs()[0]).name.is_none());
 }
 #[test]
 fn invalid_value_bindings_fail_actionably_instead_of_becoming_holes() {
@@ -257,7 +257,7 @@ fn invalid_value_bindings_fail_actionably_instead_of_becoming_holes() {
             }
             _ => {
                 graph.value_mut(x).name = None;
-                graph.inputs.clear();
+                graph.set_inputs(Vec::new());
                 "name its outer-scope capture"
             }
         };
@@ -282,12 +282,15 @@ fn inconsistent_function_formals_are_rejected_before_exporting_invalid_edges() {
                 "nonempty name"
             }
             "mismatch" => {
-                let input = function.body.inputs[0];
+                let input = function.body.inputs()[0];
                 function.body.value_mut(input).name = Some("other".into());
                 "align declaration and body names"
             }
             _ => {
-                function.body.outputs[0] = function.body.inputs[0];
+                let first_input = function.body.inputs()[0];
+                let mut outputs = function.body.outputs().to_vec();
+                outputs[0] = first_input;
+                function.body.set_outputs(outputs);
                 "use a distinct SSA value"
             }
         };

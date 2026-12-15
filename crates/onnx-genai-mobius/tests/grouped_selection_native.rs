@@ -248,5 +248,5 @@ fn late_foreign_count_refuses_before_any_operator_then_same_builder_retries() {
         healthy.num_nodes(),
         "foreign refusal must precede all Shape/constants/operator construction"
     );
-    assert_eq!(actual.initializers.len(), healthy.initializers.len());
+    assert_eq!(actual.initializers().len(), healthy.initializers().len());
 }

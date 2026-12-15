@@ -298,7 +298,7 @@ fn assert_fixture(fixture: Fixture, dtype: DataType, wrong_control: bool) {
                                 .is_some_and(|table| {
                                     let source = model.input_embedding.name.as_str();
                                     model.graph.value(table).name.as_deref() == Some(source)
-                                        || model.graph.value(table).producer.is_some_and(|id| {
+                                        || model.graph.value(table).producer().is_some_and(|id| {
                                             let decode = model.graph.node(id);
                                             matches!(
                                                 decode.op_type.as_str(),
@@ -309,7 +309,7 @@ fn assert_fixture(fixture: Fixture, dtype: DataType, wrong_control: bool) {
                                                 .copied()
                                                 .flatten()
                                                 .is_some_and(|raw| {
-                                                    model.graph.initializers.contains_key(&raw)
+                                                    model.graph.initializers().contains_key(&raw)
                                                         && model.graph.value(raw).name.as_deref()
                                                             == Some(source)
                                                 })
@@ -326,7 +326,7 @@ fn assert_fixture(fixture: Fixture, dtype: DataType, wrong_control: bool) {
         "one gain on the actual raw token lookup"
     );
     let gain_id = model.graph.node(gain_nodes[0]).inputs[1].unwrap();
-    let gain = &model.graph.initializers[&gain_id];
+    let gain = &model.graph.initializers()[&gain_id];
     let onnx_runtime_ir::WeightRef::Inline(gain) = gain else {
         panic!("lookup gain must be the actual inline F32 graph parameter");
     };
@@ -366,7 +366,7 @@ fn assert_fixture(fixture: Fixture, dtype: DataType, wrong_control: bool) {
         node.inputs.truncate(1);
         node.attributes.clear();
     }
-    assert!(wrong_graph.value(gain_id).consumers.is_empty());
+    assert!(wrong_graph.value(gain_id).consumers().is_empty());
     let mut session = InferenceSession::builder()
         .model_graph_with_keyed_weights(
             model.graph,

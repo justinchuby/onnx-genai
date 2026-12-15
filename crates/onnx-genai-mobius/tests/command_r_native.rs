@@ -93,7 +93,7 @@ fn check(authored: CommandRSource, fused: bool, factor: f32, label: &str) {
         assert_eq!(built.graph.opset_imports.get(""), Some(&29));
         let actual_sources = built
             .graph
-            .initializers
+            .initializers()
             .iter()
             .filter(|(_, weight)| matches!(weight, onnx_runtime_ir::WeightRef::Unresolved { .. }))
             .map(|(id, _)| built.graph.value(*id).name.clone().unwrap())
@@ -370,11 +370,11 @@ fn command_r_original_shared_norm_qk_pairs_geometry_gain_and_unknown_facts_refus
     fn logit_operator(inspection: &gguf::HeaderInspection) -> &str {
         let g = inspection.graph();
         let id = g
-            .outputs
+            .outputs()
             .iter()
             .find(|id| g.value(**id).name.as_deref() == Some("logits"))
             .unwrap();
-        g.node(g.value(*id).producer.unwrap()).op_type.as_str()
+        g.node(g.value(*id).producer().unwrap()).op_type.as_str()
     }
     let baseline = gguf::inspect_headers(&index, options(false), None).unwrap();
     assert_eq!(
@@ -701,7 +701,7 @@ fn command_r_original_sources_roundtrip_and_qk_conditioning_proof() {
                 .unwrap_or_else(|e| panic!("{label} source-only build embeds={embeds}: {e}"));
             let unresolved = built
                 .graph
-                .initializers
+                .initializers()
                 .iter()
                 .filter(|(_, w)| matches!(w, onnx_runtime_ir::WeightRef::Unresolved { .. }))
                 .map(|(id, _)| built.graph.value(*id).name.clone().unwrap())

@@ -175,7 +175,7 @@ fn op<'a>(graph: &'a Graph, output: ValueId, kind: &str, arity: usize) -> Result
     let node = graph.node(
         graph
             .value(output)
-            .producer
+            .producer()
             .context("expected a produced mask edge")?,
     );
     ensure!(
@@ -203,7 +203,7 @@ fn literal(
         graph.is_constant_initializer(value),
         "prefix-window mask control must be a non-overridable initializer"
     );
-    let Some(WeightRef::Inline(tensor)) = graph.initializers.get(&value) else {
+    let Some(WeightRef::Inline(tensor)) = graph.initializers().get(&value) else {
         anyhow::bail!("prefix-window mask control must be inline; retain dense attention");
     };
     ensure!(
@@ -252,14 +252,14 @@ pub(super) fn prove(
     let captures = graph.captured_inputs_by_node();
     let uncaptured = |id| !captures.values().any(|values| values.contains(&id));
     let owned_input = |id| {
-        graph.inputs.contains(&id)
-            && !graph.outputs.contains(&id)
+        graph.inputs().contains(&id)
+            && !graph.outputs().contains(&id)
             && !graph.is_initializer(id)
             && uncaptured(id)
     };
     let owned_output = |id| {
-        graph.outputs.contains(&id)
-            && !graph.inputs.contains(&id)
+        graph.outputs().contains(&id)
+            && !graph.inputs().contains(&id)
             && !graph.has_uses(id)
             && uncaptured(id)
     };
@@ -329,7 +329,7 @@ pub(super) fn prove(
     ensure!(
         append.attr("axis").and_then(|a| a.as_int()) == Some(1)
             && input(append, 1) == query_pos
-            && graph.inputs.contains(&query_pos)
+            && graph.inputs().contains(&query_pos)
             && name(query_pos).is_some()
             && name(query_pos) == abi.position_ids_input.as_deref(),
         "prefix-window history must append the declared current position input on axis 1"
@@ -338,8 +338,8 @@ pub(super) fn prove(
     let (history_input, history_output) = (name(history_in), name(history_out));
     ensure!(
         owned_input(history_in)
-            && graph.outputs.contains(&history_out)
-            && !graph.inputs.contains(&history_out)
+            && graph.outputs().contains(&history_out)
+            && !graph.inputs().contains(&history_out)
             && uncaptured(history_out)
             && graph.uses(history_in) == [(append.id, 0)]
             && graph.uses(history_out) == [(history_cast.id, 0)]
@@ -372,7 +372,7 @@ pub(super) fn prove(
         ensure!(
             actual.len() == users.len()
                 && users.iter().all(|user| actual.contains(user))
-                && !graph.outputs.contains(&edge)
+                && !graph.outputs().contains(&edge)
                 && uncaptured(edge),
             "prefix-window mask has shared, exposed or captured coordinate edges; keep shared history dense"
         );

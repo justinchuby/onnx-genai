@@ -41,7 +41,7 @@ impl<'a> ExportNames<'a> {
             .nodes
             .values()
             .flat_map(|node| node.input_values())
-            .chain(graph.outputs.iter().copied())
+            .chain(graph.outputs().iter().copied())
             .filter(|id| !defined.contains(id))
             .filter_map(|id| {
                 graph
@@ -189,11 +189,11 @@ pub(super) fn invalid(scope: &str, detail: String) -> LoaderError {
 
 fn local_definitions(graph: &Graph) -> HashSet<ValueId> {
     graph
-        .inputs
+        .inputs()
         .iter()
         .copied()
-        .chain(graph.initializers.keys().copied())
-        .chain(graph.sparse_initializers.keys().copied())
+        .chain(graph.initializers().keys().copied())
+        .chain(graph.sparse_initializers().keys().copied())
         .chain(graph.nodes.values().flat_map(|node| node.output_values()))
         .collect()
 }
@@ -212,7 +212,7 @@ impl<'a> GraphNames<'a> {
         let mut referenced = HashSet::new();
         let defined = local_definitions(graph);
         referenced.extend(defined.iter().copied());
-        referenced.extend(graph.outputs.iter().copied());
+        referenced.extend(graph.outputs().iter().copied());
         for (_, node) in graph.nodes.iter() {
             for (kind, slots) in [("input", &node.inputs), ("output", &node.outputs)] {
                 for (index, id) in slots
@@ -247,8 +247,8 @@ impl<'a> GraphNames<'a> {
         let mut pinned = HashMap::new();
         if let Some(formal) = formal {
             for (kind, ids, names) in [
-                ("input", &graph.inputs, &formal.input),
-                ("output", &graph.outputs, &formal.output),
+                ("input", graph.inputs(), &formal.input),
+                ("output", graph.outputs(), &formal.output),
             ] {
                 if ids.len() != names.len() {
                     return Err(invalid(

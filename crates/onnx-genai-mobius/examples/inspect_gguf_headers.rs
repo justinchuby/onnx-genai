@@ -147,7 +147,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             ) {
                 let describe = |id: onnx_runtime_ir::ValueId| {
                     let value = model.graph().value(id);
-                    serde_json::json!({"name":value.name,"dtype":format!("{:?}",value.dtype),"shape":format!("{:?}",value.tensor_shape()),"initializer":model.graph().initializers.contains_key(&id)})
+                    serde_json::json!({"name":value.name,"dtype":format!("{:?}",value.dtype),"shape":format!("{:?}",value.tensor_shape()),"initializer":model.graph().initializers().contains_key(&id)})
                 };
                 // Scalar/list metadata only; never serialize tensor attributes or
                 // initializer payloads in this bounded header diagnostic.
@@ -212,12 +212,12 @@ fn inspect_body(
                 .filter(|&value| {
                     source
                         .value(value)
-                        .producer
+                        .producer()
                         .is_none_or(|producer| !membership.contains(&producer))
                 }),
         );
         outputs.extend(node.output_values().filter(|&value| {
-            source.outputs.contains(&value)
+            source.outputs().contains(&value)
                 || captured.contains(&value)
                 || source
                     .consumers(value)
@@ -232,20 +232,18 @@ fn inspect_body(
         // Shape constants keep their owned payloads. Header-only model
         // initializers are supplied as boundary declarations at compile time.
         let runtime_inputs = region
-            .inputs
+            .inputs()
             .iter()
             .copied()
             .filter(|id| {
                 !matches!(
-                    region.initializers.get(id),
+                    region.initializers().get(id),
                     Some(onnx_runtime_ir::WeightRef::Inline(_))
                 )
             })
             .collect();
         region.set_inputs(runtime_inputs);
-        region
-            .initializers
-            .retain(|_, weight| matches!(weight, onnx_runtime_ir::WeightRef::Inline(_)));
+        region.retain_initializers(|_, weight| matches!(weight, onnx_runtime_ir::WeightRef::Inline(_)));
         return compile_region(region, plugin, dimensions);
     }
     let describe = |graph: &Graph, id: ValueId| {
@@ -256,7 +254,7 @@ fn inspect_body(
             "dtype":format!("{:?}", value.dtype),
             "shape":format!("{:?}", value.tensor_shape()),
             "initializer":source.is_constant_initializer(id),
-            "producer":source.value(id).producer.map(|node| node.0),
+            "producer":source.value(id).producer().map(|node| node.0),
         })
     };
     let mut operators = BTreeMap::<String, usize>::new();
@@ -278,8 +276,8 @@ fn inspect_body(
         "{}",
         serde_json::json!({
             "scope":"header_only_original_tensor_body",
-            "inputs":region.inputs.iter().map(|&id| describe(&region, id)).collect::<Vec<_>>(),
-            "outputs":region.outputs.iter().map(|&id| describe(&region, id)).collect::<Vec<_>>(),
+            "inputs":region.inputs().iter().map(|&id| describe(&region, id)).collect::<Vec<_>>(),
+            "outputs":region.outputs().iter().map(|&id| describe(&region, id)).collect::<Vec<_>>(),
             "operators":operators,
             "nodes":nodes,
         })

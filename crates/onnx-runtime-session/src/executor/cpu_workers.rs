@@ -19,7 +19,7 @@ impl Executor {
             });
         }
         validate_graph(&self.graph)?;
-        for (&value, weight) in &self.graph.initializers {
+        for (&value, weight) in self.graph.initializers() {
             if weight.dtype() == DataType::String
                 || !super::kernel_cache::is_immutable_initializer(&self.graph, value)
             {
@@ -94,7 +94,7 @@ fn validate_graph(graph: &Graph) -> Result<()> {
     let refusal = |reason: String| SessionError::UnsupportedCpuWorkerPlan { reason };
     if !graph.subgraphs.is_empty()
         || !graph.model_functions.is_empty()
-        || !graph.sparse_initializers.is_empty()
+        || !graph.sparse_initializers().is_empty()
     {
         return Err(refusal("nested graphs, local functions or sparse initializers have payload/child-executor ownership not yet covered by this profile; lower them before requesting a CPU worker plan".into()));
     }
@@ -269,7 +269,7 @@ mod mapped_range_tests {
         )
         .unwrap();
         executor.validate_cpu_worker_ownership().unwrap();
-        let descriptor = executor.graph.initializers.get(&weight).unwrap();
+        let descriptor = executor.graph.initializers().get(&weight).unwrap();
         let canonical = executor.weights.bytes(descriptor).unwrap();
         let canonical_ptr = canonical.as_ptr();
         let canonical_len = canonical.len();

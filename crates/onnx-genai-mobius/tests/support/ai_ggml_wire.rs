@@ -29,7 +29,7 @@ pub fn encode_packed_ops(graph: &mut onnx_runtime_ir::Graph) -> (usize, usize, u
     for id in candidates {
         if graph.node(id).output_values().all(|output| {
             graph.uses(output).is_empty()
-                && !graph.outputs.contains(&output)
+                && !graph.outputs().contains(&output)
                 && !captured.contains(&output)
         }) {
             graph.remove_node(id);

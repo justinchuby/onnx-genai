@@ -284,7 +284,7 @@ fn pair_restore_and_partial_pressure_preserve_exactly_one_owner_per_lifetime() {
 fn nested_control_flow_borrows_both_lifetimes_without_child_idle_registration() {
     let (base, ep, books, manager) = mixed_fixture(true);
     let mut body = mixed_graph();
-    body.inputs.clear();
+    body.set_inputs(Vec::new());
     let mut graph = Graph::new();
     graph.opset_imports.insert(String::new(), 17);
     let input = graph.create_named_value("input", DataType::Float32, static_shape([2]));

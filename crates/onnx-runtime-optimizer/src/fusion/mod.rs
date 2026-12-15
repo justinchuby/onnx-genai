@@ -182,7 +182,7 @@ impl FusionPattern {
         let mut frontier: Vec<(NodeId, usize)> = matched
             .external_inputs
             .iter()
-            .filter_map(|&value| graph.value(value).producer)
+            .filter_map(|&value| graph.value(value).producer())
             .map(|producer| (producer, 0))
             .collect();
         while let Some((node_id, depth)) = frontier.pop() {
@@ -193,7 +193,7 @@ impl FusionPattern {
                 graph
                     .node(node_id)
                     .input_values()
-                    .filter_map(|value| graph.value(value).producer)
+                    .filter_map(|value| graph.value(value).producer())
                     .map(|producer| (producer, depth + 1)),
             );
         }
@@ -486,17 +486,17 @@ fn reduce_suffix_axis(graph: &Graph, node: &Node, rank: usize, ctx: &PassContext
 }
 
 fn read_i64_vector(graph: &Graph, value: ValueId, ctx: &PassContext) -> Option<Vec<i64>> {
-    if graph.inputs.contains(&value) {
+    if graph.inputs().contains(&value) {
         return None;
     }
-    if let Some(weight) = graph.initializers.get(&value) {
+    if let Some(weight) = graph.initializers().get(&value) {
         return i64_axes_from_bytes(
             weight.dtype(),
             weight.dims(),
             ctx.initializer_bytes(weight)?,
         );
     }
-    let node = graph.node(graph.value(value).producer?);
+    let node = graph.node(graph.value(value).producer()?);
     if node.op_type != "Constant" || !onnx_runtime_ir::is_default_domain(&node.domain) {
         return None;
     }
@@ -532,7 +532,7 @@ fn read_scalar_const_f32(
     if !graph.is_constant_initializer(value) {
         return None;
     }
-    let weight = graph.initializers.get(&value)?;
+    let weight = graph.initializers().get(&value)?;
     let data = ctx.initializer_bytes(weight)?;
     if weight.dtype() != DataType::Float32
         || onnx_runtime_ir::checked_numel(weight.dims()) != Some(1)

@@ -749,8 +749,8 @@ pub fn graph_io_from_ir(graph: &onnx_std::ir::Graph) -> Result<GraphIoMetadata> 
         Ok(output)
     };
     Ok(GraphIoMetadata::new(
-        ports(&graph.inputs, true)?,
-        ports(&graph.outputs, false)?,
+        ports(graph.inputs(), true)?,
+        ports(graph.outputs(), false)?,
     ))
 }
 

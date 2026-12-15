@@ -16,7 +16,7 @@ fn input(node: &Node, index: usize) -> Result<ValueId, String> {
 fn producer<'a>(graph: &'a Graph, value: ValueId, op_type: &str) -> Result<&'a Node, String> {
     graph
         .value(value)
-        .producer
+        .producer()
         .and_then(|id| graph.try_node(id))
         .filter(|node| node.domain.is_empty() && node.op_type == op_type)
         .ok_or_else(|| format!("logical attention prefix expected {value:?} from {op_type}"))
@@ -63,7 +63,7 @@ pub(super) fn lower(graph: &mut Graph, capacity: usize) -> Result<(), String> {
         let mask = input(node, 3)?;
         let causal = producer(graph, mask, "LessOrEqual")?;
         let slots = input(causal, 0)?;
-        let canonical_slots = matches!(graph.initializers.get(&slots), Some(WeightRef::Inline(t))
+        let canonical_slots = matches!(graph.initializers().get(&slots), Some(WeightRef::Inline(t))
             if t.dtype == DataType::Int64 && t.dims == [capacity]
                 && t.data.len() == capacity.saturating_mul(8)
                 && t.data.chunks_exact(8).enumerate().all(|(i, bytes)| bytes == (i as i64).to_le_bytes()));
@@ -93,7 +93,7 @@ pub(super) fn lower(graph: &mut Graph, capacity: usize) -> Result<(), String> {
                 || graph.value(present).shape.len() != 4
                 || graph.value(output).shape.len() != 4
                 || graph.value(output).dtype != DataType::Float32
-                || graph.value(output).is_graph_output
+                || graph.value(output).is_graph_output()
                 || graph.num_uses(output) != 1
             {
                 return Err(format!(

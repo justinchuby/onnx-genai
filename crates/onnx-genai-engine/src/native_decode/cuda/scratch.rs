@@ -415,11 +415,11 @@ impl CsaRecordLayout {
         batch: usize,
     ) -> Option<CsaSelectedIndicesLayout> {
         let value_id = graph
-            .outputs
+            .outputs()
             .iter()
             .copied()
             .find(|&value_id| graph.value(value_id).name.as_deref() == Some(output_name))?;
-        let producer = graph.value(value_id).producer?;
+        let producer = graph.value(value_id).producer()?;
         let node = graph.node(producer);
         if node.domain != onnx_runtime_ir::RUNTIME_DOMAIN
             || node.op_type != "CompressedSparseAttention"

@@ -895,22 +895,22 @@ since_version: 5
         assert_eq!(flatten.attributes["axis"].as_int(), Some(1));
         assert_eq!(converted.attributes["axis"].as_int(), Some(-1));
         assert_eq!(
-            model.graph.value(flatten.inputs[0].unwrap()).id,
+            model.graph.value(flatten.inputs[0].unwrap()).id(),
             shape.inputs[0].unwrap()
         );
         assert_eq!(
-            model.graph.value(converted.inputs[0].unwrap()).producer,
+            model.graph.value(converted.inputs[0].unwrap()).producer(),
             Some(flatten.id)
         );
         assert_eq!(
-            model.graph.value(reshape.inputs[0].unwrap()).producer,
+            model.graph.value(reshape.inputs[0].unwrap()).producer(),
             Some(converted.id)
         );
         assert_eq!(
-            model.graph.value(reshape.inputs[1].unwrap()).producer,
+            model.graph.value(reshape.inputs[1].unwrap()).producer(),
             Some(shape.id)
         );
-        assert_eq!(model.graph.value(output).producer, Some(reshape.id));
+        assert_eq!(model.graph.value(output).producer(), Some(reshape.id));
         let flattened_output = flatten.outputs[0].expect("Flatten output must be present");
         let converted_output = converted.outputs[0].expect("converted output must be present");
 

@@ -45,12 +45,12 @@ enum SeedBytes {
 }
 
 fn private_incoming_use(graph: &Graph, input: ValueId) -> Option<(NodeId, u32)> {
-    let uses = graph.value(input).consumers.uses();
+    let uses = graph.value(input).consumers().uses();
     let &[(consumer, slot)] = uses.as_slice() else {
         return None;
     };
     // Positional uses omit both graph returns and reads through lexical capture.
-    if graph.outputs.contains(&input) || has_capture(graph, input) {
+    if graph.outputs().contains(&input) || has_capture(graph, input) {
         return None;
     }
     Some((consumer, slot))
@@ -81,20 +81,20 @@ fn fixed_multi_slot_partition(
     let producer = fixed_kv_partition(graph, past, present, positions, true, false)?;
     let body = onnx_runtime_session::plugin_interop::plugin_shape_graph(producer)?;
     let output = body
-        .outputs
+        .outputs()
         .iter()
         .copied()
         .find(|&id| body.value(id).name.as_deref() == Some(present))?;
-    let scatter = body.node(body.value(output).producer?);
+    let scatter = body.node(body.value(output).producer()?);
     if scatter.op_type != "ScatterElements" {
         return None;
     }
     let [Some(_), Some(indices), Some(_)] = scatter.inputs.as_slice() else {
         return None;
     };
-    let expand = body.node(body.value(*indices).producer?);
+    let expand = body.node(body.value(*indices).producer()?);
     let unsqueezed = expand.inputs.first().copied().flatten()?;
-    let unsqueeze = body.node(body.value(unsqueezed).producer?);
+    let unsqueeze = body.node(body.value(unsqueezed).producer()?);
     let mut axes: Vec<i64> = if let Some(Attribute::Ints(values)) = unsqueeze.attr("axes") {
         values.clone()
     } else if let Some(Some(axes_id)) = unsqueeze.inputs.get(1) {
@@ -106,20 +106,20 @@ fn fixed_multi_slot_partition(
                     .collect()
             })
         };
-        if let Some(onnx_runtime_ir::WeightRef::Inline(td)) = body.initializers.get(axes_id) {
+        if let Some(onnx_runtime_ir::WeightRef::Inline(td)) = body.initializers().get(axes_id) {
             decode_i64(td)?
-        } else if let Some(pid) = body.value(*axes_id).producer
+        } else if let Some(pid) = body.value(*axes_id).producer()
             && body.node(pid).op_type == "Constant"
             && let Some(Attribute::Tensor(td)) = body.node(pid).attr("value")
         {
             decode_i64(td)?
         } else if let Some(name) = body.value(*axes_id).name.as_deref()
             && let Some(outer_id) = graph
-                .initializers
+                .initializers()
                 .keys()
                 .copied()
                 .find(|&id| graph.value(id).name.as_deref() == Some(name))
-            && let Some(onnx_runtime_ir::WeightRef::Inline(td)) = graph.initializers.get(&outer_id)
+            && let Some(onnx_runtime_ir::WeightRef::Inline(td)) = graph.initializers().get(&outer_id)
         {
             decode_i64(td)?
         } else {
@@ -152,30 +152,30 @@ fn fixed_kv_partition<'a>(
     shared_tail_shape: bool,
 ) -> Option<&'a onnx_runtime_ir::Node> {
     let past_id = graph
-        .inputs
+        .inputs()
         .iter()
         .copied()
         .find(|&id| graph.value(id).name.as_deref() == Some(past))?;
     let present_id = graph
-        .outputs
+        .outputs()
         .iter()
         .copied()
         .find(|&id| graph.value(id).name.as_deref() == Some(present))?;
-    let producer = graph.value(present_id).producer?;
+    let producer = graph.value(present_id).producer()?;
     if private_incoming_use(graph, past_id)?.0 != producer
         || (!single_slot
-            && (!graph.value(present_id).consumers.is_empty() || has_capture(graph, present_id)))
+            && (!graph.value(present_id).consumers().is_empty() || has_capture(graph, present_id)))
     {
         return None;
     }
     let body = onnx_runtime_session::plugin_interop::plugin_shape_graph(graph.node(producer))?;
     let input = body
-        .inputs
+        .inputs()
         .iter()
         .copied()
         .find(|&id| body.value(id).name.as_deref() == Some(past))?;
     let output = body
-        .outputs
+        .outputs()
         .iter()
         .copied()
         .find(|&id| body.value(id).name.as_deref() == Some(present))?;
@@ -218,7 +218,7 @@ fn fixed_kv_body(
 ) -> Option<()> {
     use onnx_runtime_ir::Attribute;
 
-    let producer_of = |id| body.value(id).producer.map(|id| body.node(id));
+    let producer_of = |id| body.value(id).producer().map(|id| body.node(id));
     let scatter = producer_of(output)?;
     if !scatter.is_default_domain()
         || !scatter.overload.is_empty()
@@ -268,7 +268,7 @@ fn fixed_kv_body(
                 return None;
             };
             let Some(onnx_runtime_ir::WeightRef::Inline(index_value)) =
-                constant_graph.initializers.get(index)
+                constant_graph.initializers().get(index)
             else {
                 return None;
             };
@@ -310,7 +310,7 @@ fn fixed_kv_body(
                     return None;
                 };
                 let onnx_runtime_ir::WeightRef::Inline(axes_values) =
-                    constant_graph.initializers.get(axes)?
+                    constant_graph.initializers().get(axes)?
                 else {
                     return None;
                 };
@@ -359,7 +359,7 @@ fn fixed_kv_body(
 
         _ => return None,
     };
-    (body.inputs.contains(&slot) && body.value(slot).name.as_deref() == Some(positions))
+    (body.inputs().contains(&slot) && body.value(slot).name.as_deref() == Some(positions))
         .then_some(())
 }
 
@@ -1290,7 +1290,7 @@ pub(super) mod fixed_slot_tests {
         let (mut body, past, present) = scatter_graph();
         assert!(fixed_slot_body(&body, past, present, "positions").is_some());
 
-        let scatter = body.value(present).producer.unwrap();
+        let scatter = body.value(present).producer().unwrap();
         body.node_mut(scatter).overload = "alternate".into();
         assert!(fixed_slot_body(&body, past, present, "positions").is_none());
         body.node_mut(scatter).overload.clear();
@@ -1433,12 +1433,12 @@ pub(super) mod fixed_slot_tests {
             fixed_slot_body(
                 partition,
                 partition
-                    .inputs
+                    .inputs()
                     .iter()
                     .copied()
                     .find(|id| partition.value(*id).name.as_deref() == Some("past"))
                     .unwrap(),
-                partition.outputs[0],
+                partition.outputs()[0],
                 "positions"
             )
             .is_some()
@@ -1556,7 +1556,7 @@ pub(super) mod fixed_slot_tests {
         }
         let mut graph = graph.finish()?;
         graph.opset_imports.insert(String::new(), 29);
-        let present = graph.outputs[0];
+        let present = graph.outputs()[0];
         graph
             .value_mut(present)
             .set_tensor_facts(DataType::Float16, static_shape([1, 2, 8, 1]));
@@ -1860,28 +1860,28 @@ pub(super) mod fixed_slot_tests {
         for (heads, expected) in [(1, false), (2, true)] {
             let graph = verify_fixture_graph(true, heads, false)?;
             let past = graph
-                .inputs
+                .inputs()
                 .iter()
                 .copied()
                 .find(|&id| graph.value(id).name.as_deref() == Some("past"))
                 .unwrap();
-            let present = graph.outputs[0];
+            let present = graph.outputs()[0];
             assert_eq!(
                 fixed_kv_body(&graph, &graph, past, present, "positions", false, false).is_some(),
                 expected
             );
             if expected {
                 let mut graph = graph;
-                let scatter = graph.node(graph.value(present).producer.unwrap());
+                let scatter = graph.node(graph.value(present).producer().unwrap());
                 let indices = scatter.inputs[1].unwrap();
                 let updates = scatter.inputs[2].unwrap();
-                let expand_id = graph.value(indices).producer.unwrap();
+                let expand_id = graph.value(indices).producer().unwrap();
                 let expand = graph.node(expand_id);
                 let original_target = expand.inputs[1];
                 let unsqueeze =
-                    graph.node(graph.value(expand.inputs[0].unwrap()).producer.unwrap());
+                    graph.node(graph.value(expand.inputs[0].unwrap()).producer().unwrap());
                 let axes = unsqueeze.inputs[1].unwrap();
-                let shape_id = graph.value(original_target.unwrap()).producer.unwrap();
+                let shape_id = graph.value(original_target.unwrap()).producer().unwrap();
                 let update_shape = graph.value(updates).tensor_shape().unwrap().clone();
                 let equivalent = graph.create_value(DataType::Float32, update_shape);
                 graph.node_mut(shape_id).inputs[0] = Some(equivalent);

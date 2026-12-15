@@ -424,7 +424,7 @@ impl<'a> IrFunctionExpansionBudget<'a> {
         for function in graph.model_functions.values() {
             self.function(function, depth + 1)?;
         }
-        for tensor in graph.sparse_initializers.values() {
+        for tensor in graph.sparse_initializers().values() {
             self.budget.sparse_structure(tensor, depth + 1)?;
             if let Some(t) = &tensor.values {
                 self.budget.tensors.charge(t)?;

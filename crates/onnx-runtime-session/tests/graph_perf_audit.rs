@@ -82,7 +82,7 @@ fn wide_graph(nodes: usize, outputs: bool) -> Graph {
 fn dce_wide_graph(nodes: usize) -> Graph {
     assert!(nodes > 0);
     let mut graph = wide_graph(nodes - 1, false);
-    let input = graph.inputs[0];
+    let input = graph.inputs()[0];
     let output = graph.create_named_value("output", DataType::Float32, static_shape([1]));
     graph.insert_node(Node::new(
         NodeId(0),

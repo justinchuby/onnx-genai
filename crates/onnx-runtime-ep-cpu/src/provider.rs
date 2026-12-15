@@ -754,8 +754,8 @@ impl ExecutionProvider for CpuExecutionProvider {
                         scope: request.scope,
                         graph,
                         nodes: &nodes,
-                        inputs: &graph.inputs,
-                        outputs: &graph.outputs,
+                        inputs: graph.inputs(),
+                        outputs: graph.outputs(),
                     })?;
             let eligible = target.eligible_experts.resolve(builder.experts());
             return builder.finish(

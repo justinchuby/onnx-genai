@@ -469,8 +469,7 @@ fn string_split_whitespace_scalar_and_empty_tensor() {
 #[test]
 fn text_split_reads_onnx_string_initializer_and_declines_raw_binding() {
     let mut graph = split_graph(&[2], Some("."), None);
-    let input = graph.inputs.remove(0);
-    graph.value_mut(input).is_graph_input = false;
+    let input = graph.remove_input(0);
     graph.set_initializer(
         input,
         WeightRef::Inline(

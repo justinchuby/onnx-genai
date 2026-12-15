@@ -134,7 +134,7 @@ fn early_mapping_domain_reaches_final_provider_and_real_external_file_run() -> a
     let y = graph.create_named_value("y", DataType::Float32, vec![Dim::Static(2)]);
     graph.add_input(x);
     graph.add_output(y);
-    graph.initializers.insert(
+    graph.set_initializer(
         w,
         WeightRef::Inline(Arc::new(TensorData::from_raw(
             DataType::Float32,

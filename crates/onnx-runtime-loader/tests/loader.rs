@@ -259,14 +259,14 @@ fn matmul_add_layernorm_chain() {
 
     // Structure: 3 nodes; X is the only graph input; Y the only output.
     assert_eq!(graph.num_nodes(), 3);
-    assert_eq!(graph.inputs.len(), 1);
-    assert_eq!(graph.outputs.len(), 1);
+    assert_eq!(graph.inputs().len(), 1);
+    assert_eq!(graph.outputs().len(), 1);
 
     // Initializers are source values (no producer) and recorded as weights.
     let w = find(&graph, "W");
-    assert!(graph.value(w).producer.is_none());
-    assert!(graph.initializers.contains_key(&w));
-    match &graph.initializers[&w] {
+    assert!(graph.value(w).producer().is_none());
+    assert!(graph.initializers().contains_key(&w));
+    match &graph.initializers()[&w] {
         WeightRef::Inline(t) => {
             assert_eq!(t.dims, vec![4, 8]);
             assert_eq!(t.data.len(), 4 * 8 * 4);
@@ -276,14 +276,14 @@ fn matmul_add_layernorm_chain() {
 
     // Edge consistency: H is produced by the MatMul node and consumed by Add.
     let h = find(&graph, "H");
-    let matmul_nid = graph.value(h).producer.expect("H has producer");
+    let matmul_nid = graph.value(h).producer().expect("H has producer");
     assert_eq!(graph.node(matmul_nid).op_type, "MatMul");
     assert_eq!(graph.num_uses(h), 1);
 
     // X is a graph input with no producer.
     let x = find(&graph, "X");
-    assert!(graph.value(x).producer.is_none());
-    assert!(graph.inputs.contains(&x));
+    assert!(graph.value(x).producer().is_none());
+    assert!(graph.inputs().contains(&x));
 
     // Shape inference: batch is symbolic and shared; feature dim is 8.
     let y = find(&graph, "Y");
@@ -570,12 +570,12 @@ fn load_textproto_fixture_matches_binary_io() {
     // The tiny-whisper encoder takes `input_features` and produces
     // `encoder_hidden_states`.
     let input_names: Vec<&str> = graph
-        .inputs
+        .inputs()
         .iter()
         .filter_map(|v| graph.value(*v).name.as_deref())
         .collect();
     let output_names: Vec<&str> = graph
-        .outputs
+        .outputs()
         .iter()
         .filter_map(|v| graph.value(*v).name.as_deref())
         .collect();
@@ -589,7 +589,7 @@ fn load_textproto_fixture_matches_binary_io() {
     );
 
     // Any inline initializer bytes must be retrievable via the weight store.
-    for weight_ref in graph.initializers.values() {
+    for weight_ref in graph.initializers().values() {
         assert!(
             store.bytes(weight_ref).is_some(),
             "weight bytes must be resolvable for inline textproto fixture"
@@ -606,7 +606,7 @@ fn load_textproto_fixture_resolves_external_weights() {
         .unwrap_or_else(|e| panic!("failed to load external-data textproto fixture: {e}"));
 
     let external = graph
-        .initializers
+        .initializers()
         .values()
         .filter(|weight| matches!(weight, onnx_runtime_ir::WeightRef::External { .. }))
         .collect::<Vec<_>>();
@@ -651,7 +651,7 @@ fn load_bytes_with_weights_inline_survives() {
 
     // The store must be usable to get bytes for every initializer in the graph.
     let mut found_inline = false;
-    for weight_ref in graph.initializers.values() {
+    for weight_ref in graph.initializers().values() {
         match weight_ref {
             WeightRef::Inline(_) => {
                 let raw = store.bytes(weight_ref).expect("inline bytes present");
@@ -716,7 +716,7 @@ fn load_with_weights_inlined_fixtures_survive_graph_drop() {
 
         // Snapshot every initializer's WeightRef, then drop the graph and verify
         // the Arc<WeightStore> still yields the (inline) bytes.
-        let weights: Vec<_> = graph.initializers.values().cloned().collect();
+        let weights: Vec<_> = graph.initializers().values().cloned().collect();
         assert!(
             !weights.is_empty(),
             "fixture {rel} is expected to carry initializers"
@@ -933,7 +933,7 @@ fn bert_toy_optimized_every_value_resolves() {
 
     for vid in graph.values.keys() {
         let v = graph.value(vid);
-        let producer_op = v.producer.map(|n| graph.node(n).op_type.clone());
+        let producer_op = v.producer().map(|n| graph.node(n).op_type.clone());
         if v.shape.is_empty() {
             // A shape-less value is only acceptable for a genuine scalar
             // Constant or a graph source — never for a structural-op output.
@@ -1051,29 +1051,29 @@ fn loop_body_records_formal_io_and_inline_initializer_when_attr_type_is_omitted(
         .expect("Loop body");
 
     let input_names: Vec<_> = body
-        .inputs
+        .inputs()
         .iter()
         .map(|&id| body.value(id).name.as_deref().expect("named input"))
         .collect();
     assert_eq!(input_names, ["iteration", "condition_in", "carried_in"]);
-    assert_eq!(body.value(body.inputs[0]).dtype, DataType::Int64);
-    assert_eq!(body.value(body.inputs[0]).shape, Vec::<Dim>::new());
-    assert_eq!(body.value(body.inputs[1]).dtype, DataType::Bool);
-    assert_eq!(body.value(body.inputs[2]).dtype, DataType::Float32);
-    assert_eq!(body.value(body.inputs[2]).shape, vec![Dim::Static(2)]);
+    assert_eq!(body.value(body.inputs()[0]).dtype, DataType::Int64);
+    assert_eq!(body.value(body.inputs()[0]).shape, Vec::<Dim>::new());
+    assert_eq!(body.value(body.inputs()[1]).dtype, DataType::Bool);
+    assert_eq!(body.value(body.inputs()[2]).dtype, DataType::Float32);
+    assert_eq!(body.value(body.inputs()[2]).shape, vec![Dim::Static(2)]);
 
     let output_names: Vec<_> = body
-        .outputs
+        .outputs()
         .iter()
         .map(|&id| body.value(id).name.as_deref().expect("named output"))
         .collect();
     assert_eq!(output_names, ["condition_out", "carried_out"]);
-    assert_eq!(body.value(body.outputs[0]).dtype, DataType::Bool);
-    assert_eq!(body.value(body.outputs[1]).dtype, DataType::Float32);
-    assert_eq!(body.value(body.outputs[1]).shape, vec![Dim::Static(2)]);
+    assert_eq!(body.value(body.outputs()[0]).dtype, DataType::Bool);
+    assert_eq!(body.value(body.outputs()[1]).dtype, DataType::Float32);
+    assert_eq!(body.value(body.outputs()[1]).shape, vec![Dim::Static(2)]);
 
     let bias = find(body, "bias");
-    let WeightRef::Inline(tensor) = body.initializers.get(&bias).expect("body initializer") else {
+    let WeightRef::Inline(tensor) = body.initializers().get(&bias).expect("body initializer") else {
         panic!("body initializer must be inline");
     };
     assert_eq!(tensor.dtype, DataType::Float32);

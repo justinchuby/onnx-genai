@@ -70,7 +70,7 @@ fn candidate(
     let mut get = |v, op, attrs: &[(&str, i64)]| {
         let n = g
             .value(v)
-            .producer
+            .producer()
             .and_then(|id| g.try_node(id))
             .ok_or("missing producer")?;
         require(n, op, attrs)?;
@@ -103,7 +103,7 @@ fn candidate(
     let [last_expert, top_indices] = inputs(get(selected, "Sub", &[])?)?;
     let activation = g
         .value(activated)
-        .producer
+        .producer()
         .and_then(|id| g.try_node(id))
         .ok_or("missing SwiGLU")?;
     let Some(Attribute::Float(alpha)) = activation.attr("alpha") else {
@@ -126,7 +126,7 @@ fn candidate(
     let [up_proj, ustart, uend, uaxis, ustep] = inputs(get(up, "Slice", &[])?)?;
     let p1 = projection(g, proj1)?;
     let [x, flat_shape] = inputs(get(p1.activation, "Reshape", &[])?)?;
-    let shape_source = g.value(shape).producer.and_then(|id| g.try_node(id));
+    let shape_source = g.value(shape).producer().and_then(|id| g.try_node(id));
     if shape_source.is_some_and(|n| n.op_type == "Shape") {
         let [shape_x] = inputs(get(shape, "Shape", &[])?)?;
         if shape_x != x {
@@ -295,7 +295,7 @@ fn candidate(
     if n.inputs
         .iter()
         .flatten()
-        .any(|v| g.value(*v).producer.is_some_and(|id| region.contains(&id)))
+        .any(|v| g.value(*v).producer().is_some_and(|id| region.contains(&id)))
     {
         return Err("fused input is produced by a removed node");
     }
@@ -354,7 +354,7 @@ struct Projection<'a> {
 fn projection(g: &Graph, v: ValueId) -> std::result::Result<Projection<'_>, &'static str> {
     let node = g
         .value(v)
-        .producer
+        .producer()
         .and_then(|id| g.try_node(id))
         .ok_or("expected grouped expert projection")?;
     if node.domain != RUNTIME_DOMAIN
@@ -451,12 +451,12 @@ fn scalar(g: &Graph, ctx: &PassContext, v: ValueId) -> Option<f32> {
     }
     if g.is_constant_initializer(v) {
         return Some(f32::from_le_bytes(
-            ctx.initializer_bytes(g.initializers.get(&v)?)?
+            ctx.initializer_bytes(g.initializers().get(&v)?)?
                 .try_into()
                 .ok()?,
         ));
     }
-    let node = g.node(value.producer?);
+    let node = g.node(value.producer()?);
     if node.op_type == "Constant"
         && node.is_default_domain()
         && node.overload.is_empty()

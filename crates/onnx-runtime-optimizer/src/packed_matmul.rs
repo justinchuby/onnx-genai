@@ -141,7 +141,7 @@ fn single_row_weight_view(
     if width != 1 {
         return None;
     }
-    let view = graph.node(graph.value(matrix).producer?);
+    let view = graph.node(graph.value(matrix).producer()?);
     if !view.is_default_domain()
         || view.op_type != "Reshape"
         || !view.overload.is_empty()
@@ -164,7 +164,7 @@ fn single_row_weight_view(
     {
         return None;
     }
-    let WeightRef::Inline(target) = graph.initializers.get(shape)? else {
+    let WeightRef::Inline(target) = graph.initializers().get(shape)? else {
         return None;
     };
     if target.dtype != DataType::Int64
@@ -260,7 +260,7 @@ fn sigmoid_product_mean(
         if !graph.is_constant_initializer(value) {
             return None;
         }
-        let WeightRef::Inline(data) = graph.initializers.get(&value)? else {
+        let WeightRef::Inline(data) = graph.initializers().get(&value)? else {
             return None;
         };
         if data.dtype != DataType::Int64 || data.dims.len() != 1 {
@@ -310,7 +310,7 @@ fn slice_swish_chain(
     captured: &std::collections::HashSet<ValueId>,
     second: &Node,
 ) -> Option<ClosedReplacement> {
-    let producer = |value| graph.value(value).producer.map(|id| graph.node(id));
+    let producer = |value| graph.value(value).producer().map(|id| graph.node(id));
     let standard = |node: &Node, op| {
         node.is_default_domain()
             && node.op_type == op
@@ -342,7 +342,7 @@ fn slice_swish_chain(
     {
         return None;
     }
-    let WeightRef::Inline(divisor) = graph.initializers.get(divisor)? else {
+    let WeightRef::Inline(divisor) = graph.initializers().get(divisor)? else {
         return None;
     };
     let [divisor_value]: [f32; 1] = onnx_runtime_ir::read_vec_le::<f32>(&divisor.data)
@@ -411,7 +411,7 @@ fn slice_swish_chain(
         || end - start != middle
         || [*first_bank, *second_bank]
             .iter()
-            .any(|&id| graph.value(id).producer.is_some())
+            .any(|&id| graph.value(id).producer().is_some())
         || [*projected, *sliced, *divided, *activated]
             .iter()
             .any(|&id| graph.value(id).dtype != DataType::Float32)
@@ -540,7 +540,7 @@ fn extend_swiglu(
                         || depth != *width
                         || metadata.dtype() != DataType::Float32
                         || metadata.format() != Format::Q8_0
-                        || graph.value(*bank).producer.is_some()
+                        || graph.value(*bank).producer().is_some()
                     {
                         continue;
                     }
@@ -639,7 +639,7 @@ fn compose_parallel_projections(
                     .replacement
                     .input_values()
                     .skip(1)
-                    .any(|weight| graph.value(weight).producer.is_some())
+                    .any(|weight| graph.value(weight).producer().is_some())
             {
                 continue;
             }
@@ -772,7 +772,7 @@ impl ParallelPackedMatMulFusion {
                 members.push(view);
                 weight = vector;
             }
-            if graph.value(weight).producer.is_some() || source.has_runtime_artifact() {
+            if graph.value(weight).producer().is_some() || source.has_runtime_artifact() {
                 continue;
             }
             members.push(source.id);
@@ -1265,7 +1265,7 @@ mod tests {
                 .find(|node| node.op_type == "MatMul")
                 .unwrap();
             let mut gemm = matmul.clone();
-            let transpose = graph.value(matmul.inputs[1].unwrap()).producer.unwrap();
+            let transpose = graph.value(matmul.inputs[1].unwrap()).producer().unwrap();
             gemm.op_type = "Gemm".into();
             gemm.inputs[1] = graph.node(transpose).inputs[0];
             gemm.attributes.insert("transB".into(), Attribute::Int(1));
@@ -1302,11 +1302,11 @@ mod tests {
             .is_err(),
             "the existing initializer-only recognizer must remain conservative"
         );
-        let boundary = (graph.inputs.clone(), graph.outputs.clone());
+        let boundary = (graph.inputs().to_vec(), graph.outputs().to_vec());
         PackedMatMulFusion::selecting(|_| true)
             .run(&mut graph, &PassContext::new())
             .unwrap();
-        assert_eq!((graph.inputs.clone(), graph.outputs.clone()), boundary);
+        assert_eq!((graph.inputs().to_vec(), graph.outputs().to_vec()), boundary);
         assert_eq!(graph.nodes.len(), 1);
         assert_eq!(
             graph.nodes.values().next().unwrap().op_type,

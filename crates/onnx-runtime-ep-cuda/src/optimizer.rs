@@ -339,7 +339,7 @@ impl OptimizationPass for CudaSiluFusion {
                 if !matches!(graph.value(x).dtype, DataType::Float16 | DataType::BFloat16) {
                     return Ok(None);
                 }
-                Ok((!graph.outputs.contains(&sigmoid_output)
+                Ok((!graph.outputs().contains(&sigmoid_output)
                     && graph.consumers(sigmoid_output) == [mul_id])
                 .then_some((sigmoid_id, mul_id, x)))
             },
@@ -425,7 +425,7 @@ impl OptimizationPass for CudaRsqrtFusion {
                     return Ok(None);
                 }
                 let recip = graph.node(recip_id);
-                Ok((!graph.outputs.contains(&sqrt_output)
+                Ok((!graph.outputs().contains(&sqrt_output)
                     && graph.consumers(sqrt_output) == [recip_id]
                     && recip.attr(CUDA_RSQRT_ATTR).is_none())
                 .then_some((sqrt_id, recip_id, x)))
@@ -517,7 +517,7 @@ impl CudaL2NormalizeFusion {
         }
         // opset >= 18: axes is the second (optional) input, an int64 initializer.
         if let Some(Some(axes_val)) = rss.inputs.get(1) {
-            if let Some(WeightRef::Inline(t)) = graph.initializers.get(axes_val)
+            if let Some(WeightRef::Inline(t)) = graph.initializers().get(axes_val)
                 && t.dtype == DataType::Int64
                 && t.numel() == 1
                 && t.data.len() >= 8
@@ -578,11 +578,11 @@ impl OptimizationPass for CudaL2NormalizeFusion {
                 ) {
                     return Ok(None);
                 }
-                if graph.value(nrm).is_graph_output || graph.consumers(nrm).len() != 1 {
+                if graph.value(nrm).is_graph_output() || graph.consumers(nrm).len() != 1 {
                     return Ok(None);
                 }
                 let rss = graph.node(rss_id);
-                if graph.value(sq).is_graph_output || graph.consumers(sq).len() != 1 {
+                if graph.value(sq).is_graph_output() || graph.consumers(sq).len() != 1 {
                     return Ok(None);
                 }
                 let Some(axis) = Self::reduce_axis(graph, rss) else {
@@ -712,10 +712,10 @@ impl CudaLinearAttentionGatingFusion {
         la_id: NodeId,
         io_dtype: DataType,
     ) -> OptimizerResult<Option<BetaSigmoidFold>> {
-        if graph.outputs.contains(&beta) || graph.consumers(beta) != [la_id] {
+        if graph.outputs().contains(&beta) || graph.consumers(beta) != [la_id] {
             return Ok(None);
         }
-        let Some(sigmoid_id) = graph.value(beta).producer else {
+        let Some(sigmoid_id) = graph.value(beta).producer() else {
             return Ok(None);
         };
         let Some(matched) = session.match_at(
@@ -744,7 +744,7 @@ impl CudaLinearAttentionGatingFusion {
         la_id: NodeId,
         io_dtype: DataType,
     ) -> OptimizerResult<Option<DecaySoftplusFold>> {
-        let Some(root) = graph.value(decay).producer else {
+        let Some(root) = graph.value(decay).producer() else {
             return Ok(None);
         };
         for (index, pattern) in DECAY_GATES.iter().enumerate() {
@@ -759,7 +759,7 @@ impl CudaLinearAttentionGatingFusion {
                     for &node in matched.nodes() {
                         for output in graph.node(node).output_values() {
                             let consumers = graph.consumers(output);
-                            if graph.outputs.contains(&output)
+                            if graph.outputs().contains(&output)
                                 || consumers.len() != 1
                                 || (consumers[0] != la_id
                                     && !matched.nodes().contains(&consumers[0]))
@@ -770,7 +770,7 @@ impl CudaLinearAttentionGatingFusion {
                     }
                     for name in ["bias", "c"] {
                         let value = capture_value(matched, name)?;
-                        if !graph.initializers.contains_key(&value)
+                        if !graph.initializers().contains_key(&value)
                             || graph.value(value).dtype != io_dtype
                         {
                             return Ok(false);
@@ -1060,7 +1060,7 @@ impl CudaDropNormalizationCasts {
                     .flatten()
                     .expect("Cast has one present output");
                 if graph.consumers(cast_output).is_empty()
-                    && !graph.value(cast_output).is_graph_output
+                    && !graph.value(cast_output).is_graph_output()
                 {
                     graph.remove_node(cast_id);
                 }
@@ -1100,7 +1100,7 @@ impl CudaDropNormalizationCasts {
         value: ValueId,
         casts: &CastIndex,
     ) -> Option<(NodeId, ValueId, DataType)> {
-        let producer = graph.try_value(value)?.producer?;
+        let producer = graph.try_value(value)?.producer()?;
         let &(source, output) = casts.get(&producer)?;
         if output != value {
             return None;
@@ -1165,7 +1165,7 @@ impl CudaDropNormalizationCasts {
         let mut retyped_outputs = Vec::new();
         let mut output_cast_bypass = Vec::new();
         for output in node.output_values() {
-            if graph.value(output).is_graph_output {
+            if graph.value(output).is_graph_output() {
                 return None;
             }
             let consumers = graph.consumers(output);
@@ -1331,7 +1331,7 @@ impl CudaSkipRmsNormFusion {
             return None; // no bias slot support in the byte-exact fused path
         }
         let normalized_out = norm.outputs.first().copied().flatten()?;
-        if graph.value(normalized_out).is_graph_output {
+        if graph.value(normalized_out).is_graph_output() {
             return None;
         }
         // The fused kernel is byte-exact only for bf16 activations.
@@ -1349,7 +1349,7 @@ impl CudaSkipRmsNormFusion {
         let a = add.inputs[0]?;
         let b = add.inputs[1]?;
         let residual_sum = add.outputs.first().copied().flatten()?;
-        if residual_sum != norm_input || graph.value(residual_sum).is_graph_output {
+        if residual_sum != norm_input || graph.value(residual_sum).is_graph_output() {
             return None;
         }
         // Both residual operands must be dense bf16 with identical shapes (no
@@ -1496,10 +1496,10 @@ impl CudaFoldConstantTranspose {
         let output = node.outputs[0]?;
 
         // The input must be an immutable, producer-less constant initializer.
-        if graph.try_value(input)?.producer.is_some() {
+        if graph.try_value(input)?.producer().is_some() {
             return None;
         }
-        let weight = graph.initializers.get(&input)?;
+        let weight = graph.initializers().get(&input)?;
         let dtype = weight.dtype();
 
         // Byte-wise permutation is only exact for whole-byte element types.
@@ -1705,10 +1705,10 @@ impl CudaFoldConstantCast {
         let output = node.outputs[0]?;
 
         // The input must be an immutable, producer-less constant initializer.
-        if graph.try_value(input)?.producer.is_some() {
+        if graph.try_value(input)?.producer().is_some() {
             return None;
         }
-        let weight = graph.initializers.get(&input)?;
+        let weight = graph.initializers().get(&input)?;
         let src_dtype = weight.dtype();
         let dst_dtype = DataType::from_onnx(node.attr("to").and_then(Attribute::as_int)? as i32)?;
 
@@ -1873,7 +1873,7 @@ impl OptimizationPass for CudaDropIdentityCast {
                 continue;
             }
             // Preserve any cast that directly feeds a graph output slot.
-            if graph.outputs.contains(&output) {
+            if graph.outputs().contains(&output) {
                 continue;
             }
 
@@ -1987,7 +1987,7 @@ impl CudaMatMulNBitsBiasFusion {
 
         // The GEMV output must feed only this Add and must not escape as a
         // graph output (folding would otherwise drop an observable value).
-        if graph.consumers(matmul_out).len() != 1 || graph.value(matmul_out).is_graph_output {
+        if graph.consumers(matmul_out).len() != 1 || graph.value(matmul_out).is_graph_output() {
             return None;
         }
 
@@ -2030,7 +2030,7 @@ impl CudaMatMulNBitsBiasFusion {
         // Bias must be a persistent 1-D `[N]` initializer whose element type
         // matches the GEMV output, so the fused node is capture-safe and the
         // epilogue add is well-typed.
-        if !graph.initializers.contains_key(&bias) {
+        if !graph.initializers().contains_key(&bias) {
             return None;
         }
         let bias_value = graph.value(bias);
@@ -2484,16 +2484,16 @@ impl CudaSkipRmsNormMatMulFusion {
         let normalized_out = skip.outputs.first().copied().flatten()?;
         for stat in skip.outputs.iter().skip(1).take(2) {
             let Some(stat) = *stat else { continue };
-            if !graph.consumers(stat).is_empty() || graph.value(stat).is_graph_output {
+            if !graph.consumers(stat).is_empty() || graph.value(stat).is_graph_output() {
                 return None;
             }
         }
         let sum_out = skip.outputs.get(3).copied().flatten();
-        if graph.value(normalized_out).is_graph_output {
+        if graph.value(normalized_out).is_graph_output() {
             return None;
         }
         if let Some(sum_out) = sum_out
-            && graph.value(sum_out).is_graph_output
+            && graph.value(sum_out).is_graph_output()
         {
             return None;
         }
@@ -2646,7 +2646,7 @@ impl CudaSkipRmsNormMatMulFusion {
     ) -> Result<NodeId, &'static str> {
         let producer = graph
             .try_value(value)
-            .and_then(|v| v.producer)
+            .and_then(|v| v.producer())
             .ok_or("no producer")?;
         let node = graph.try_node(producer).ok_or("producer missing")?;
         if !projections.contains(&producer) {
@@ -2683,7 +2683,7 @@ impl CudaSkipRmsNormMatMulFusion {
         if graph.consumers(value).len() != 1 {
             return Err("producer output has more than one consumer");
         }
-        if graph.value(value).is_graph_output {
+        if graph.value(value).is_graph_output() {
             return Err("producer output is a graph output");
         }
         Ok(producer)
@@ -2823,7 +2823,7 @@ impl OptimizationPass for CudaSwiGluFusion {
                 let silu = graph.node(silu_id);
                 let mul = graph.node(mul_id);
                 if !Self::is_silu(silu)
-                    || graph.outputs.contains(&silu_output)
+                    || graph.outputs().contains(&silu_output)
                     || graph.consumers(silu_output) != [mul_id]
                     || !mul.attributes.is_empty()
                 {
@@ -3003,7 +3003,7 @@ impl CudaGateUpSwiGluFusion {
         // Each projection output must feed only this multiply and must not
         // escape as a graph output.
         for out in [gate_out, up_out] {
-            if graph.consumers(out).len() != 1 || graph.value(out).is_graph_output {
+            if graph.consumers(out).len() != 1 || graph.value(out).is_graph_output() {
                 return None;
             }
         }
@@ -3098,14 +3098,14 @@ impl CudaGateUpSwiGluFusion {
         {
             return None;
         }
-        if !graph.initializers.contains_key(&weight) || !graph.initializers.contains_key(&scales) {
+        if !graph.initializers().contains_key(&weight) || !graph.initializers().contains_key(&scales) {
             return None;
         }
         // A persistent zero point (uint8 initializer) is required when present so
         // the fused kernel's fixed device signature stays capture-safe.
         if let Some(zero_points) = zero_points
             && (graph.value(zero_points).dtype != DataType::Uint8
-                || !graph.initializers.contains_key(&zero_points))
+                || !graph.initializers().contains_key(&zero_points))
         {
             return None;
         }
@@ -3324,9 +3324,9 @@ impl CudaQkvProjectionFusion {
         {
             return None;
         }
-        if graph.initializers.get(&q.scales)?.dtype() != graph.initializers.get(&k.scales)?.dtype()
-            || graph.initializers.get(&q.scales)?.dtype()
-                != graph.initializers.get(&v.scales)?.dtype()
+        if graph.initializers().get(&q.scales)?.dtype() != graph.initializers().get(&k.scales)?.dtype()
+            || graph.initializers().get(&q.scales)?.dtype()
+                != graph.initializers().get(&v.scales)?.dtype()
         {
             return None;
         }
@@ -3368,11 +3368,11 @@ impl CudaQkvProjectionFusion {
         let activation = node.inputs[0]?;
         let weight = node.inputs[1]?;
         let scales = node.inputs[2]?;
-        if !graph.initializers.contains_key(&weight) || !graph.initializers.contains_key(&scales) {
+        if !graph.initializers().contains_key(&weight) || !graph.initializers().contains_key(&scales) {
             return None;
         }
         if let Some(zp) = zero_points
-            && !graph.initializers.contains_key(&zp)
+            && !graph.initializers().contains_key(&zp)
         {
             return None;
         }
@@ -3380,7 +3380,7 @@ impl CudaQkvProjectionFusion {
         // The projection output must feed exactly one consumer and not escape as
         // a graph output, so reusing it as a `Split` output is safe.
         let out = node.outputs[0]?;
-        if graph.consumers(out).len() != 1 || graph.value(out).is_graph_output {
+        if graph.consumers(out).len() != 1 || graph.value(out).is_graph_output() {
             return None;
         }
 
@@ -3427,7 +3427,7 @@ impl CudaQkvProjectionFusion {
 
         // Fused weight dims: [N_total, n_blocks, blob] cloned from Q (the three
         // share n_blocks/blob because they share K, block_size and bits).
-        let q_weight = graph.initializers.get(&q.weight).ok_or_else(|| {
+        let q_weight = graph.initializers().get(&q.weight).ok_or_else(|| {
             OptimizerError::Fusion("qkv fusion: missing q weight initializer".into())
         })?;
         let mut weight_dims = q_weight.dims().to_vec();
@@ -3440,7 +3440,7 @@ impl CudaQkvProjectionFusion {
         weight_dims[0] = n_total;
 
         let scale_dtype = graph
-            .initializers
+            .initializers()
             .get(&q.scales)
             .ok_or_else(|| OptimizerError::Fusion("qkv fusion: missing q scales".into()))?
             .dtype();
@@ -3515,7 +3515,7 @@ impl CudaQkvProjectionFusion {
                 .into_iter()
                 .flatten()
             {
-                graph.initializers.remove(&value);
+                graph.remove_initializer(value);
                 graph.gc_value_if_orphan(value);
             }
         }
@@ -3547,7 +3547,7 @@ impl CudaQkvProjectionFusion {
     ) -> OptimizerResult<Vec<u8>> {
         let mut out = Vec::new();
         for &value in values {
-            let weight = graph.initializers.get(&value).ok_or_else(|| {
+            let weight = graph.initializers().get(&value).ok_or_else(|| {
                 OptimizerError::Fusion("qkv fusion: missing initializer for concat".into())
             })?;
             let bytes = ctx.initializer_bytes(weight).ok_or_else(|| {
@@ -3745,8 +3745,8 @@ impl CudaOnDeviceConstantSelect {
 
         let output_count = node.outputs.len();
         if output_count == 0
-            || then_branch.outputs.len() != output_count
-            || else_branch.outputs.len() != output_count
+            || then_branch.outputs().len() != output_count
+            || else_branch.outputs().len() != output_count
         {
             return None;
         }
@@ -3759,8 +3759,8 @@ impl CudaOnDeviceConstantSelect {
 
         let mut outputs = Vec::with_capacity(output_count);
         for i in 0..output_count {
-            let then_tensor = branch_constant(then_branch, then_branch.outputs[i])?;
-            let else_tensor = branch_constant(else_branch, else_branch.outputs[i])?;
+            let then_tensor = branch_constant(then_branch, then_branch.outputs()[i])?;
+            let else_tensor = branch_constant(else_branch, else_branch.outputs()[i])?;
             if then_tensor.dtype != else_tensor.dtype {
                 return None;
             }
@@ -3835,7 +3835,7 @@ impl CudaOnDeviceConstantSelect {
 /// Whether every node in `branch` is a producer-less `Constant` with no formal
 /// inputs — a pure, side-effect-free constant selection with no outer captures.
 fn branch_is_pure_constants(branch: &Graph) -> OptimizerResult<bool> {
-    if !branch.inputs.is_empty() {
+    if !branch.inputs().is_empty() {
         return Ok(false);
     }
     let session = MatchSession::new(branch)?;
@@ -3858,7 +3858,7 @@ fn branch_is_pure_constants(branch: &Graph) -> OptimizerResult<bool> {
 /// Read the `Constant` tensor backing branch output `out`, or `None` if `out` is
 /// not produced by a default-domain `Constant` with a `value` tensor attribute.
 fn branch_constant(branch: &Graph, out: ValueId) -> Option<&TensorData> {
-    let producer = branch.try_value(out)?.producer?;
+    let producer = branch.try_value(out)?.producer()?;
     let node = branch.try_node(producer)?;
     match node.attr("value") {
         Some(Attribute::Tensor(tensor)) => Some(tensor),
@@ -3870,7 +3870,7 @@ fn branch_constant(branch: &Graph, out: ValueId) -> Option<&TensorData> {
 /// `Constant` node. Returns `None` for non-integer or multi-element tensors.
 fn scalar_int(graph: &Graph, ctx: &PassContext, value: ValueId) -> Option<i64> {
     let tensor_owned;
-    let tensor: &TensorData = if let Some(weight) = graph.initializers.get(&value) {
+    let tensor: &TensorData = if let Some(weight) = graph.initializers().get(&value) {
         match weight {
             WeightRef::Inline(tensor) => tensor,
             WeightRef::Unresolved { .. } => return None,
@@ -3884,7 +3884,7 @@ fn scalar_int(graph: &Graph, ctx: &PassContext, value: ValueId) -> Option<i64> {
             }
         }
     } else {
-        let producer = graph.try_value(value)?.producer?;
+        let producer = graph.try_value(value)?.producer()?;
         match graph.try_node(producer)?.attr("value") {
             Some(Attribute::Tensor(tensor)) => tensor,
             _ => return None,
@@ -4104,7 +4104,7 @@ mod tests {
 
             // The residual sum is now produced by the skip node and still feeds
             // the next block's residual add.
-            assert_eq!(graph.value(sum).producer, Some(skip.id));
+            assert_eq!(graph.value(sum).producer(), Some(skip.id));
             let sum_consumers = graph.consumers(sum);
             assert_eq!(sum_consumers.len(), 1);
             assert_eq!(graph.node(sum_consumers[0]).op_type, "Add");
@@ -4692,7 +4692,7 @@ mod tests {
     #[test]
     fn folds_constant_transpose_into_initializer() {
         let (mut graph, transposed) = const_transpose_graph(3, 4, Some(vec![1, 0]));
-        assert!(graph.value(transposed).producer.is_some());
+        assert!(graph.value(transposed).producer().is_some());
 
         CudaFoldConstantTranspose
             .run(&mut graph, &PassContext::new())
@@ -4700,9 +4700,9 @@ mod tests {
 
         assert!(graph.nodes.values().all(|node| node.op_type != "Transpose"));
         let value = graph.value(transposed);
-        assert!(value.producer.is_none());
+        assert!(value.producer().is_none());
         assert_eq!(static_shape_of(&graph, transposed), vec![4, 3]);
-        let WeightRef::Inline(tensor) = graph.initializers.get(&transposed).unwrap() else {
+        let WeightRef::Inline(tensor) = graph.initializers().get(&transposed).unwrap() else {
             panic!("expected inline initializer");
         };
         assert_eq!(tensor.dims, vec![4, 3]);
@@ -4779,7 +4779,7 @@ mod tests {
         }
         let (mut graph, cast_out) =
             const_cast_graph(n, DataType::BFloat16, bytes, DataType::Float32);
-        assert!(graph.value(cast_out).producer.is_some());
+        assert!(graph.value(cast_out).producer().is_some());
 
         CudaFoldConstantCast
             .run(&mut graph, &PassContext::new())
@@ -4787,9 +4787,9 @@ mod tests {
 
         // Cast node gone; the value is now a producer-less f32 initializer.
         assert!(graph.nodes.values().all(|node| node.op_type != "Cast"));
-        assert!(graph.value(cast_out).producer.is_none());
+        assert!(graph.value(cast_out).producer().is_none());
         assert_eq!(graph.value(cast_out).dtype, DataType::Float32);
-        let WeightRef::Inline(tensor) = graph.initializers.get(&cast_out).unwrap() else {
+        let WeightRef::Inline(tensor) = graph.initializers().get(&cast_out).unwrap() else {
             panic!("expected inline initializer");
         };
         assert_eq!(tensor.dims, vec![n]);
@@ -4823,7 +4823,7 @@ mod tests {
             .run(&mut graph, &PassContext::new())
             .unwrap();
 
-        let WeightRef::Inline(tensor) = graph.initializers.get(&cast_out).unwrap() else {
+        let WeightRef::Inline(tensor) = graph.initializers().get(&cast_out).unwrap() else {
             panic!("expected inline initializer");
         };
         for (i, v) in values.iter().enumerate() {
@@ -4950,7 +4950,7 @@ mod tests {
                 .count(),
             1
         );
-        assert!(!graph.initializers.contains_key(&out));
+        assert!(!graph.initializers().contains_key(&out));
     }
 
     #[test]
@@ -5042,7 +5042,7 @@ mod tests {
         CudaFoldConstantTranspose
             .run(&mut graph, &PassContext::new())
             .unwrap();
-        let WeightRef::Inline(tensor) = graph.initializers.get(&out).unwrap() else {
+        let WeightRef::Inline(tensor) = graph.initializers().get(&out).unwrap() else {
             panic!("expected inline initializer");
         };
         assert_eq!(tensor.dims, vec![cols, rows, mid]);
@@ -5218,7 +5218,7 @@ mod tests {
         // The fused node's single output is still the (sole) graph output and
         // inherits the folded Add output's name so output binding is stable.
         let out = fused.outputs[0].unwrap();
-        assert_eq!(graph.outputs, vec![out]);
+        assert_eq!(graph.outputs(), vec![out]);
         assert_eq!(graph.value(out).name.as_deref(), Some("out"));
         assert!(graph.validate().is_ok());
     }
@@ -5496,7 +5496,7 @@ mod tests {
         // The fused node keeps the Mul's output value, so downstream binding is
         // stable.
         let out = fused.outputs[0].unwrap();
-        assert_eq!(graph.outputs, vec![out]);
+        assert_eq!(graph.outputs(), vec![out]);
         assert_eq!(graph.value(out).name.as_deref(), Some("output"));
         assert!(graph.validate().is_ok());
     }
@@ -5787,7 +5787,7 @@ mod tests {
     }
 
     fn node_producing(graph: &Graph, output: ValueId) -> &Node {
-        let producer = graph.value(output).producer.unwrap();
+        let producer = graph.value(output).producer().unwrap();
         graph.node(producer)
     }
 
@@ -5802,7 +5802,7 @@ mod tests {
             let mut graph =
                 skip_rms_graph(RMSNORM_FUSION_MIN_HIDDEN, RMSNORM_FUSION_MIN_HIDDEN + 256);
             let value = value_id_by_name(&graph, output);
-            let producer = graph.value(value).producer.unwrap();
+            let producer = graph.value(value).producer().unwrap();
             let mut node = graph.node(producer).clone();
             if extra_output {
                 let extra = graph.create_value(DataType::Float16, vec![]);
@@ -6632,8 +6632,8 @@ mod tests {
         // The fp32 gamma weight is preserved (kernel upcasts it internally).
         assert_eq!(graph.value(gamma).dtype, DataType::Float32);
         // Graph outputs are now the norm's fp16 outputs.
-        assert_eq!(graph.outputs.len(), 2);
-        for &out in &graph.outputs {
+        assert_eq!(graph.outputs().len(), 2);
+        for &out in graph.outputs() {
             assert_eq!(graph.value(out).dtype, DataType::Float16);
         }
         assert!(graph.validate().is_ok());
@@ -6955,8 +6955,8 @@ mod tests {
         // fp32 scale).
         assert_eq!(graph.value(scale).dtype, DataType::Float32);
         // Graph output is now the norm's bf16 output.
-        assert_eq!(graph.outputs.len(), 1);
-        assert_eq!(graph.value(graph.outputs[0]).dtype, DataType::BFloat16);
+        assert_eq!(graph.outputs().len(), 1);
+        assert_eq!(graph.value(graph.outputs()[0]).dtype, DataType::BFloat16);
         assert!(graph.validate().is_ok());
 
         // Re-running shape inference (as the session does after optimization) must
@@ -7266,11 +7266,11 @@ mod tests {
             // cond wired to input 0; x/y are constant initializers.
             let x = node.inputs[1].unwrap();
             let y = node.inputs[2].unwrap();
-            let x_bytes = match graph.initializers.get(&x).unwrap() {
+            let x_bytes = match graph.initializers().get(&x).unwrap() {
                 WeightRef::Inline(t) => &t.data,
                 _ => panic!("x must be inline"),
             };
-            let y_bytes = match graph.initializers.get(&y).unwrap() {
+            let y_bytes = match graph.initializers().get(&y).unwrap() {
                 WeightRef::Inline(t) => &t.data,
                 _ => panic!("y must be inline"),
             };
@@ -7322,7 +7322,7 @@ mod tests {
         for &w in &wheres {
             let node = graph.node(w);
             let y = node.inputs[2].unwrap();
-            let y_bytes = match graph.initializers.get(&y).unwrap() {
+            let y_bytes = match graph.initializers().get(&y).unwrap() {
                 WeightRef::Inline(t) => &t.data,
                 _ => panic!(),
             };
@@ -7539,7 +7539,7 @@ mod tests {
     }
 
     fn inline_bytes(graph: &Graph, value: ValueId) -> &[u8] {
-        match graph.initializers.get(&value).unwrap() {
+        match graph.initializers().get(&value).unwrap() {
             WeightRef::Inline(t) => &t.data,
             WeightRef::External { .. } | WeightRef::Unresolved { .. } => panic!("expected inline"),
         }
@@ -7601,7 +7601,7 @@ mod tests {
 
         // The original per-projection weight initializers are retired.
         for old in [g.q_weight, g.k_weight, g.v_weight] {
-            assert!(!g.graph.initializers.contains_key(&old));
+            assert!(!g.graph.initializers().contains_key(&old));
         }
 
         g.graph.validate().unwrap();
@@ -7634,7 +7634,7 @@ mod tests {
             vec![Dim::Static(1), Dim::Static(64)],
         );
         g.graph.add_input(other);
-        let k_mm = g.graph.value(g.k_out).producer.unwrap();
+        let k_mm = g.graph.value(g.k_out).producer().unwrap();
         g.graph.replace_input(k_mm, 0, Some(other));
 
         CudaQkvProjectionFusion

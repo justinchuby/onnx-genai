@@ -50,7 +50,7 @@ pub fn capture_value(
 
 pub fn capture_node(matched: &Match<'_>, name: &str) -> std::result::Result<NodeId, PatternError> {
     let value = capture_value(matched, name)?;
-    matched.graph().value(value).producer.ok_or_else(|| {
+    matched.graph().value(value).producer().ok_or_else(|| {
         PatternError::predicate(format!(
             "recognition capture {name:?} has no producer; select an operator output"
         ))
@@ -121,7 +121,7 @@ impl RecognitionRule {
                     self.name
                 ))
             })?;
-            let node = value.value().producer.ok_or_else(|| {
+            let node = value.value().producer().ok_or_else(|| {
                 OptimizerError::Fusion(format!(
                     "recognition rule {:?} anchors on a non-produced value; select an operator output",
                     self.name
@@ -240,7 +240,7 @@ mod tests {
         )
         .unwrap();
         assert_eq!(inputs, [x, x]);
-        assert_eq!(graph.outputs, [x]);
+        assert_eq!(graph.outputs(), [x]);
         assert_eq!(graph.num_nodes(), 0);
         graph.validate().unwrap();
     }

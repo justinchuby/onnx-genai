@@ -33,7 +33,7 @@ pub fn qmoe_metadata(graph: &Graph, node: &Node) -> Vec<ExpertBankMetadata> {
             continue;
         }
         let blocks = node.inputs.get(scales).copied().flatten().and_then(|v| {
-            if let Some(weight) = graph.initializers.get(&v) {
+            if let Some(weight) = graph.initializers().get(&v) {
                 (weight.dims().len() == 3).then(|| weight.dims()[2])
             } else {
                 let shape = &graph.values.get(v)?.shape;
@@ -44,7 +44,7 @@ pub fn qmoe_metadata(graph: &Graph, node: &Node) -> Vec<ExpertBankMetadata> {
             let Some(value) = node.inputs.get(slot).copied().flatten() else {
                 continue;
             };
-            let Some(weight) = graph.initializers.get(&value) else {
+            let Some(weight) = graph.initializers().get(&value) else {
                 continue;
             };
             let Some(layout) = blocks.and_then(|blocks| {

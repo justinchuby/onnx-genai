@@ -426,7 +426,7 @@ fn packed_half_bases_use_f32_factors_and_preserve_original_projection_rounding()
                     value.set_tensor_facts(dtype, value.shape.clone());
                 }
             }
-            for weight in model.graph.initializers.values_mut() {
+            for (_, weight) in model.graph.initializers_mut() {
                 if weight.dtype() == DataType::Float32 {
                     let WeightRef::Inline(tensor) = weight else {
                         unreachable!("authored inline fixture")

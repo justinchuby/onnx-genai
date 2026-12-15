@@ -81,7 +81,7 @@ fn graph_has_fp32_matmul_nbits(graph: &Graph) -> bool {
             return false;
         };
         graph
-            .initializers
+            .initializers()
             .get(&scales)
             .is_some_and(|weight| weight.dtype() == DataType::Float32)
     })
@@ -92,7 +92,7 @@ fn graph_has_fp32_matmul_nbits(graph: &Graph) -> bool {
 fn convert_graph_fp32_to_fp16(graph: &mut Graph, weights: &WeightStore) {
     // 1. Float initializers: resolve backing bytes, down-convert, re-inline.
     let float_inits: Vec<(ValueId, WeightRef)> = graph
-        .initializers
+        .initializers()
         .iter()
         .filter(|(_, weight)| weight.dtype() == DataType::Float32)
         .map(|(id, weight)| (*id, weight.clone()))

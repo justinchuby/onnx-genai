@@ -1220,13 +1220,13 @@ pub(crate) fn all_pasts_consumed_by_gqa(
     let mut matched_gqa: HashMap<onnx_runtime_ir::NodeId, (bool, bool)> = HashMap::new();
     for (present, past) in present_to_past {
         let Some(&past_id) = graph
-            .inputs
+            .inputs()
             .iter()
             .find(|&&id| graph.value(id).name.as_deref() == Some(past.as_str()))
         else {
             return Err(format!("past KV '{past}' is not a top-level graph input"));
         };
-        if graph.outputs.contains(&past_id) {
+        if graph.outputs().contains(&past_id) {
             return Err(format!(
                 "past KV '{past}' is also a graph output and cannot alias physical capacity"
             ));
@@ -1237,7 +1237,7 @@ pub(crate) fn all_pasts_consumed_by_gqa(
             ));
         }
         let Some(&present_id) = graph
-            .outputs
+            .outputs()
             .iter()
             .find(|&&id| graph.value(id).name.as_deref() == Some(present.as_str()))
         else {
@@ -1317,17 +1317,17 @@ fn eligible_storage_attention_kv_pairs(
             continue;
         }
         let Some(&past_id) = graph
-            .inputs
+            .inputs()
             .iter()
             .find(|&&id| graph.value(id).name.as_deref() == Some(past.as_str()))
         else {
             continue;
         };
-        if graph.outputs.contains(&past_id) || subgraph_mentions_name(graph, past) {
+        if graph.outputs().contains(&past_id) || subgraph_mentions_name(graph, past) {
             continue;
         }
         let Some(&present_id) = graph
-            .outputs
+            .outputs()
             .iter()
             .find(|&&id| graph.value(id).name.as_deref() == Some(present.as_str()))
         else {

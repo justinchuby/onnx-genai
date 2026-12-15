@@ -527,7 +527,7 @@ fn standard_gguf_function(source: &Graph, call: &Node) -> Option<FunctionProto> 
 }
 
 fn gguf_body_version(graph: &Graph) -> Option<u64> {
-    if !graph.sparse_initializers.is_empty() {
+    if !graph.sparse_initializers().is_empty() {
         return None;
     }
     let local = graph.nodes.values().try_fold(1, |max, node| {
@@ -679,7 +679,7 @@ pub fn encode_model_function(
         &function.declaration.opset_import,
         "model-local function verification",
     )?;
-    if !function.body.initializers.is_empty() || function.body.opset_imports != imports {
+    if !function.body.initializers().is_empty() || function.body.opset_imports != imports {
         return Err(LoaderError::GraphBuild(
             "model-local function body has initializers or imports inconsistent with its declaration".into(),
         ));
@@ -734,11 +734,11 @@ fn encode_graph_proto<'a>(
     let names = GraphNames::new(graph, allocator, scope.path, formal)?;
     let attributes = ExportAttributes::new(graph)?;
     // 1. Initializers, ordered by value id for determinism.
-    let mut init_ids: Vec<ValueId> = graph.initializers.keys().copied().collect();
+    let mut init_ids: Vec<ValueId> = graph.initializers().keys().copied().collect();
     init_ids.sort_by_key(|v| v.0);
     let mut initializer = Vec::with_capacity(init_ids.len());
     for vid in &init_ids {
-        let weight = &graph.initializers[vid];
+        let weight = &graph.initializers()[vid];
         let iname = names.get(*vid).to_string();
         let mut encoded = encode_weight(iname, weight, weights)?;
         encoded.metadata_props = graph.value(*vid).initializer_metadata_props.clone();
@@ -747,12 +747,12 @@ fn encode_graph_proto<'a>(
 
     // 2. Graph inputs / outputs as ValueInfoProtos.
     let input: Vec<ValueInfoProto> = graph
-        .inputs
+        .inputs()
         .iter()
         .map(|&vid| encode_value_info(graph, vid, &names))
         .collect();
     let output: Vec<ValueInfoProto> = graph
-        .outputs
+        .outputs()
         .iter()
         .map(|&vid| encode_value_info(graph, vid, &names))
         .collect();
@@ -760,8 +760,8 @@ fn encode_graph_proto<'a>(
     // 3. Include live anonymous edges under their assigned export names.
     // Unreferenced anonymous arena values are omitted; None slots stay holes.
     let mut excluded: HashSet<ValueId> = HashSet::new();
-    excluded.extend(graph.inputs.iter().copied());
-    excluded.extend(graph.outputs.iter().copied());
+    excluded.extend(graph.inputs().iter().copied());
+    excluded.extend(graph.outputs().iter().copied());
     excluded.extend(
         init_ids
             .iter()
@@ -770,7 +770,7 @@ fn encode_graph_proto<'a>(
     );
     excluded.extend(
         graph
-            .sparse_initializers
+            .sparse_initializers()
             .keys()
             .copied()
             .filter(|&id| graph.value(id).metadata_props.is_empty()),
@@ -809,7 +809,7 @@ fn encode_graph_proto<'a>(
         name: if name.is_empty() { "nxrt_graph" } else { name }.to_string(),
         initializer,
         sparse_initializer: {
-            let mut initializers: Vec<_> = graph.sparse_initializers.iter().collect();
+            let mut initializers: Vec<_> = graph.sparse_initializers().iter().collect();
             initializers.sort_by_key(|(id, _)| id.0);
             initializers
                 .into_iter()

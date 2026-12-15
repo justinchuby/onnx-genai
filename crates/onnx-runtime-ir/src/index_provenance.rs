@@ -33,7 +33,7 @@ impl TopKIndexProof {
         let mut reflected_extent = None;
         for _ in 0..=region.len() {
             let v = graph.try_value(value).ok_or("routing value is missing")?;
-            if graph.inputs.contains(&value) || graph.initializers.contains_key(&value) {
+            if graph.inputs().contains(&value) || graph.initializers().contains_key(&value) {
                 return Err(
                     "routing value is a region input or initializer, not local TopK provenance",
                 );
@@ -105,7 +105,7 @@ impl TopKIndexProof {
                     {
                         return Err("index reflection constant is overridable");
                     }
-                    let Some(WeightRef::Inline(tensor)) = graph.initializers.get(&constant) else {
+                    let Some(WeightRef::Inline(tensor)) = graph.initializers().get(&constant) else {
                         return Err("index reflection requires an owned immutable integer scalar");
                     };
                     if graph

@@ -17,7 +17,7 @@ fn encoded_fixture(
 ) -> (Graph, Graph) {
     let source = softmax_first_fixture(rows, 2, hidden, intermediate, 16, formats);
     let mut graph = source.graph;
-    let banks = graph.inputs.clone();
+    let banks = graph.inputs().to_vec();
     for id in banks {
         let value = graph.value(id);
         let name = value.name.as_deref().unwrap();
@@ -72,7 +72,7 @@ fn encoded_fixture(
                 .collect(),
             _ => panic!("unexpected source bank dtype"),
         };
-        graph.remove_input(graph.inputs.iter().position(|&input| input == id).unwrap());
+        graph.remove_input(graph.inputs().iter().position(|&input| input == id).unwrap());
         graph.set_initializer(id, aligned_fixture_weight(dtype, shape, &bytes));
     }
     let oracle = unfused_reference(&graph, source.banks);
@@ -86,7 +86,7 @@ fn compare(
 ) -> Vec<f32> {
     let hidden = session
         .graph()
-        .inputs
+        .inputs()
         .iter()
         .find_map(|&id| {
             let value = session.graph().value(id);
@@ -307,7 +307,7 @@ fn authored_softmax_first_packed_and_mixed_projections_execute_against_unfused_o
         // Fund actual immutable bank payloads for all experts, without an
         // affine-only byte formula or a quota per selected expert.
         let cache_bytes = graph
-            .initializers
+            .initializers()
             .iter()
             .filter_map(|(&id, weight)| {
                 let name = graph.value(id).name.as_deref()?;

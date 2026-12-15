@@ -954,7 +954,7 @@ pub fn validate_prepared_graph_admission<'a>(
             outputs: ports(crate::GraphIo::outputs(&io))?,
             defaulted_inputs: BTreeSet::new(),
             initializers: graph
-                .initializers
+                .initializers()
                 .keys()
                 .filter_map(|&id| graph.try_value(id).and_then(|v| v.name.clone()))
                 .collect(),

@@ -422,8 +422,8 @@ fn position_history_requires_exact_coordinate_cache_contract_before_nodes_then_v
         "refused history contracts must not emit partial graph operations"
     );
     assert_eq!(
-        graph.initializers.len(),
-        fresh.initializers.len(),
+        graph.initializers().len(),
+        fresh.initializers().len(),
         "refused history contracts must not emit parameters or literals"
     );
     assert!(graph.nodes.iter().any(|(_, n)| n.op_type == "Attention"));

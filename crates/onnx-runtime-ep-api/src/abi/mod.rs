@@ -928,7 +928,7 @@ impl PluginExecutionPlan {
         check_status(library_path, "OrtEp.GetCapability", status)?;
         support.exclude_runtime_artifacts(graph)?;
         if device_contract.is_some()
-            && !graph.initializers.is_empty()
+            && !graph.initializers().is_empty()
             && !support.owns_initializers_for_complete_claim()
         {
             return Err(device::kernel_error(
@@ -943,8 +943,8 @@ impl PluginExecutionPlan {
                 if claim.input_values.iter().any(|id| {
                     graph.is_initializer(*id)
                         && (!owns_initializers
-                            || graph.inputs.contains(id)
-                            || graph.sparse_initializers.contains_key(id))
+                            || graph.inputs().contains(id)
+                            || graph.sparse_initializers().contains_key(id))
                 }) {
                     continue;
                 }
@@ -955,7 +955,7 @@ impl PluginExecutionPlan {
                     })?;
                 claim
                     .input_values
-                    .retain(|id| !graph.initializers.contains_key(id));
+                    .retain(|id| !graph.initializers().contains_key(id));
                 region.set_inputs(claim.input_values.clone());
                 contracts.push(device::DeviceContract::Static(
                     device::Partition::new(&region)?.staged_only(),
@@ -971,7 +971,7 @@ impl PluginExecutionPlan {
             for claim in &mut claims {
                 claim
                     .input_values
-                    .retain(|id| !graph.initializers.contains_key(id));
+                    .retain(|id| !graph.initializers().contains_key(id));
             }
         }
         if device_contract.is_some()
@@ -979,8 +979,8 @@ impl PluginExecutionPlan {
                 || claims[0].node_ids.len() != graph.nodes.len()
                 || claims[0].node_ids.iter().copied().collect::<HashSet<_>>()
                     != graph.nodes.keys().collect::<HashSet<_>>()
-                || claims[0].input_values != graph.inputs
-                || claims[0].output_values != graph.outputs)
+                || claims[0].input_values != graph.inputs()
+                || claims[0].output_values != graph.outputs())
         {
             return Err(device::kernel_error(
                 "the plugin did not claim the complete graph with the same I/O order; select a complete device claim without CPU fallback",
@@ -1416,7 +1416,7 @@ impl<'view, 'graph> OrtGraphView<'view, 'graph> {
                     .view
                     .dependent_nodes(output)
                     .any(|user| !membership[user.as_usize()]);
-                if (crosses_partition || self.view.value(output).is_graph_output)
+                if (crosses_partition || self.view.value(output).is_graph_output())
                     && seen_outputs.insert(output)
                 {
                     outputs.push(output);
@@ -1579,7 +1579,7 @@ mod convex_partition_tests {
     fn build_dag(node_count: usize, edges: &[(usize, usize)]) -> Graph {
         let mut graph = Graph::new();
         let root_in = graph.create_named_value("in", DataType::Float32, vec![Dim::Static(1)]);
-        graph.inputs.push(root_in);
+        graph.add_input(root_in);
         let mut outputs: Vec<ValueId> = Vec::with_capacity(node_count);
         for i in 0..node_count {
             let mut inputs: Vec<Option<ValueId>> = edges
@@ -1596,7 +1596,7 @@ mod convex_partition_tests {
             outputs.push(out);
         }
         if let Some(&last) = outputs.last() {
-            graph.outputs.push(last);
+            graph.add_output(last);
         }
         graph
     }

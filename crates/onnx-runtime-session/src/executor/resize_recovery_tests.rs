@@ -437,7 +437,7 @@ fn shared_restore_denial_preserves_owner_and_actual_run_retries_after_headroom_r
 fn shared_restore_denial_preserves_all_unprocessed_owner_entries() {
     let (mut executor, ep, middle) = fixture(128);
     run(&mut executor, &[2.0, 5.0]);
-    let input = executor.graph.inputs[0];
+    let input = executor.graph.inputs()[0];
     // Host input borrowing can leave parked backing unwritten. Initialize
     // this second retained source explicitly; the computed middle remains
     // the independent real CPU numerical oracle.
