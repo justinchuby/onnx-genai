@@ -540,6 +540,62 @@ impl DFlash2Runner {
         self.ctx_len = 0;
     }
 
+    /// Maximum power-of-two chunk width shared by both `inject` and
+    /// `warmup_pipelines` so long prompts decompose exclusively into pre-warmed
+    /// Metal shapes (`1, 2, 4, 8, 16, 32, 64, 128`).
+    fn max_inject_pow2_chunk(&self) -> usize {
+        let cap = MAX_INJECT_CHUNK
+            .min(self.metadata.sliding_window)
+            .clamp(1, 128);
+        1usize << cap.ilog2()
+    }
+
+    /// Pre-compile plugin/Metal pipelines for DFlash2 `inject` (all power-of-two
+    /// chunk widths up to `max_inject_pow2_chunk()`) and `draft` (initial
+    /// `active_ctx = 128` and `256` buckets) at startup so speculative requests
+    /// avoid `MTLCompilerService` JIT stalls, then unconditionally reset state.
+    pub(crate) fn warmup_pipelines(&mut self, vocab_bound: usize) -> anyhow::Result<()> {
+        let swa = self.metadata.sliding_window;
+        let max_chunk = self.max_inject_pow2_chunk();
+        let tap_width = self.metadata.target_layers.len() * self.metadata.hidden_size;
+        let mut width = 1usize;
+        while width <= max_chunk {
+            let dummy = vec![0.0f32; width * tap_width];
+            self.reset();
+            if let Err(err) = self.inject(&dummy, 0, width) {
+                tracing::warn!(
+                    width,
+                    error = %err,
+                    "startup plugin warmup DFlash2 inject width failed"
+                );
+            }
+            width <<= 1;
+        }
+        // Seed committed rows across initial context buckets (`128` and `256`
+        // when `swa >= 256`) so `draft` compiles both plans at startup instead
+        // of stalling mid-generation when a response crosses 128 tokens.
+        let anchor = (17 % vocab_bound.max(1)) as TokenId;
+        let k = self.metadata.block_size.saturating_sub(1).max(1);
+        for &target_pos in &[1usize, 129] {
+            if target_pos > swa {
+                continue;
+            }
+            self.reset();
+            let seed = vec![0.0f32; target_pos * tap_width];
+            if self.inject(&seed, 0, target_pos).is_ok()
+                && let Err(err) = self.draft(anchor, target_pos, k)
+            {
+                tracing::warn!(
+                    target_pos,
+                    error = %err,
+                    "startup plugin warmup DFlash2 draft failed"
+                );
+            }
+        }
+        self.reset();
+        Ok(())
+    }
+
     /// Inject `rows` committed trunk `hidden_tap_features` rows starting at
     /// `start_pos` into the 5-layer SWA ring KV cache.
     pub(crate) fn inject(
@@ -565,12 +621,15 @@ impl DFlash2Runner {
 
         // The inject graph is stateless: when `rows > swa` (e.g. long prefill),
         // older rows would immediately be overwritten in the SWA ring, so only
-        // inject the final `swa` rows. Cap each chunk at `min(MAX_INJECT_CHUNK, swa)`
-        // so scatter always wraps at most once.
-        let max_chunk = MAX_INJECT_CHUNK.min(swa).max(1);
+        // inject the final `swa` rows. Decompose along power-of-two chunk widths
+        // (`<= min(MAX_INJECT_CHUNK, swa)`) so plugin/Metal backends compile only
+        // a small bounded set of shapes (`1, 2, 4, 8, ...`) instead of JIT-compiling
+        // a fresh shader for every unseen prompt or accepted-token count.
+        let max_chunk = self.max_inject_pow2_chunk();
         let mut offset = rows.saturating_sub(swa);
         while offset < rows {
-            let chunk = (rows - offset).min(max_chunk);
+            let remaining = (rows - offset).min(max_chunk);
+            let chunk = 1usize << remaining.ilog2();
             let pos0 = start_pos + offset;
             let feat_slice = &target_features[offset * tap_width..(offset + chunk) * tap_width];
             let feat_tensor = Tensor::from_f32(&[1, chunk, tap_width], feat_slice)?;

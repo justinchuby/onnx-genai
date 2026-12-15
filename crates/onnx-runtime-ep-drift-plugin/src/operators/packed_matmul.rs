@@ -559,7 +559,7 @@ pub(crate) fn emit_graph_with_gate(
         }
     }
     if subgroup && rows >= 2 && head_view.is_none() && input_gate.is_none() {
-        let tile_m = rows.min(8);
+        let tile_m = rows.min(4);
         let row_tiles = rows.div_ceil(tile_m);
         let slices = columns.div_ceil(4);
         let has_gate = scalar_sigmoid_gate.is_some();
