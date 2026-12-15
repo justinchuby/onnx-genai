@@ -72,7 +72,7 @@ pub(super) fn lower(graph: &Graph, node: &Node) -> Result<Node, String> {
     };
     let spec = Selection::from_node(node)?;
     let shape = super::arithmetic::shape(graph, *x, "row selection input")?;
-    let shape = spec.output_shape(graph.value(*x).dtype, &shape)?;
+    let shape = spec.output_shape(graph.value(*x).dtype(), &shape)?;
     super::arithmetic::validate_output(graph, *y, &node.op_type, DataType::Int32, &shape)?;
     let mut lowered = node.clone();
     lowered.domain = RUNTIME_DOMAIN.into();

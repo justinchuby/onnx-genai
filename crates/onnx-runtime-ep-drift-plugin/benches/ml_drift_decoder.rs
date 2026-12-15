@@ -48,10 +48,10 @@ fn decoder_dimensions(
             name if name.starts_with("past_key_values.") => (4, 2, past, DataType::Float32),
             _ => return Err(invalid(format!("unsupported decoder input {name:?}")).into()),
         };
-        if value.shape.len() != expected_rank || value.dtype != dtype {
+        if value.shape().len() != expected_rank || value.dtype() != dtype {
             return Err(invalid(format!(
                 "decoder input {name:?} needs rank {expected_rank} and {dtype:?}, got {:?} {:?}",
-                value.shape, value.dtype
+                value.shape(), value.dtype()
             ))
             .into());
         }
@@ -65,10 +65,10 @@ fn decoder_dimensions(
             name if name.starts_with("present.") => (4, 2, total),
             _ => return Err(invalid(format!("unsupported decoder output {name:?}")).into()),
         };
-        if value.shape.len() != rank || value.dtype != DataType::Float32 {
+        if value.shape().len() != rank || value.dtype() != DataType::Float32 {
             return Err(invalid(format!(
                 "decoder output {name:?} needs rank {rank} FP32, got {:?} {:?}",
-                value.shape, value.dtype
+                value.shape(), value.dtype()
             ))
             .into());
         }

@@ -203,7 +203,7 @@ impl NativeGraphCompiler {
                     .iter()
                     .map(|value| {
                         value
-                            .map(|id| graph.value(id).shape.clone())
+                            .map(|id| graph.value(id).shape().to_vec())
                             .unwrap_or_default()
                     })
                     .collect();
@@ -212,7 +212,7 @@ impl NativeGraphCompiler {
                     .iter()
                     .map(|value| {
                         value
-                            .map(|id| graph.value(id).dtype)
+                            .map(|id| graph.value(id).dtype())
                             .unwrap_or(DataType::Undefined)
                     })
                     .collect();

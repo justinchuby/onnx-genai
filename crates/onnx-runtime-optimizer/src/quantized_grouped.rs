@@ -319,19 +319,19 @@ pub(crate) fn literal(graph: &Graph, ctx: &PassContext, id: ValueId) -> Option<V
             return None;
         }
         match node.attr("value") {
-            Some(Attribute::Tensor(t)) if t.dtype == value.dtype => t.data.as_slice(),
+            Some(Attribute::Tensor(t)) if t.dtype == value.dtype() => t.data.as_slice(),
             _ => match (node.attr("value_int"), node.attr("value_ints")) {
-                (Some(Attribute::Int(i)), None) if value.dtype == DataType::Int64 => {
+                (Some(Attribute::Int(i)), None) if value.dtype() == DataType::Int64 => {
                     return Some(vec![*i]);
                 }
-                (None, Some(Attribute::Ints(i))) if value.dtype == DataType::Int64 => {
+                (None, Some(Attribute::Ints(i))) if value.dtype() == DataType::Int64 => {
                     return Some(i.clone());
                 }
                 _ => return None,
             },
         }
     };
-    match value.dtype {
+    match value.dtype() {
         DataType::Uint8 => Some(bytes.iter().map(|&v| i64::from(v)).collect()),
         DataType::Int64 if bytes.len().is_multiple_of(8) => Some(
             bytes

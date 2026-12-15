@@ -148,11 +148,11 @@ impl ScanInlinePlan {
 
         let mut input_axes = Vec::with_capacity(num_scan_inputs);
         for (scan_input, &raw_axis) in scan_inputs.iter().zip(&input_axes_raw) {
-            let rank = graph.value(*scan_input).shape.len();
+            let rank = graph.value(*scan_input).shape().len();
             let axis = normalize_axis(raw_axis, rank)?;
             // Single-trip gate: refuse to statically collapse an axis that is a
             // concrete extent > 1 (a genuine multi-trip / prefill Scan).
-            if let Some(Dim::Static(extent)) = graph.value(*scan_input).shape.get(axis)
+            if let Some(Dim::Static(extent)) = graph.value(*scan_input).shape().get(axis)
                 && *extent > 1
             {
                 return None;
@@ -163,7 +163,7 @@ impl ScanInlinePlan {
         let mut output_axes = Vec::with_capacity(num_scan_outputs);
         for (scan_output, &raw_axis) in scan_outputs.iter().zip(&output_axes_raw) {
             // scan_output_axes index the *output* tensor (the body slice rank + 1).
-            let out_rank = graph.value(*scan_output).shape.len().max(1);
+            let out_rank = graph.value(*scan_output).shape().len().max(1);
             output_axes.push(normalize_axis(raw_axis, out_rank)?);
         }
 
@@ -226,7 +226,7 @@ impl ScanInlinePlan {
         // 4. Body-local initializers become parent initializers.
         for (&vid, weight) in self.body.initializers() {
             let value = self.body.value(vid);
-            let promoted = out.create_value(value.dtype, value.shape.clone());
+            let promoted = out.create_value(value.dtype(), value.shape().to_vec());
             if let Some(name) = &value.name {
                 out.value_mut(promoted).name = Some(name.clone());
             }
@@ -260,7 +260,7 @@ impl ScanInlinePlan {
             if remap.contains_key(&vid) || value.producer.is_none() {
                 continue;
             }
-            let fresh = out.create_value(value.dtype, value.shape.clone());
+            let fresh = out.create_value(value.dtype(), value.shape().to_vec());
             remap.insert(vid, fresh);
         }
 
@@ -323,7 +323,7 @@ impl ScanInlinePlan {
     fn emit_squeeze(&self, out: &mut Graph, parent_scan_in: ValueId, axis: usize) -> ValueId {
         let (dtype, mut shape) = {
             let v = out.value(parent_scan_in);
-            (v.dtype, v.shape.clone())
+            (v.dtype(), v.shape().to_vec())
         };
         if axis < shape.len() {
             shape.remove(axis);

@@ -85,7 +85,7 @@ fn recognize(graph: &Graph, terminal: &Node) -> Option<(ValueId, ValueId)> {
     if rank_batch != batch
         || [counts, ranks, terminal.output_values().next()?]
             .into_iter()
-            .any(|id| graph.value(id).dtype != DataType::Int64)
+            .any(|id| graph.value(id).dtype() != DataType::Int64)
     {
         return None;
     }

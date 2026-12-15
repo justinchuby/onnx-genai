@@ -47,7 +47,7 @@ fn decoder_with_memory() -> (
         .iter()
         .find(|&&id| graph.value(id).name.as_deref() == Some("logits"))
         .unwrap();
-    let shape = graph.value(logits).shape.clone();
+    let shape = graph.value(logits).shape().to_vec();
     let hidden = graph.create_named_value("hidden", DataType::Float32, shape);
     graph.insert_node(onnx_runtime_ir::Node::new(
         onnx_runtime_ir::NodeId(0),

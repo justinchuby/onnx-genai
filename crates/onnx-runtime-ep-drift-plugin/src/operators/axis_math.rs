@@ -92,9 +92,9 @@ pub(super) fn packed_normalization(node: &Node, graph: &Graph, opset: u64) -> Op
         return None;
     };
     let x = graph.value(*x);
-    if !matches!(storage(x.dtype), Some(1 | 2))
-        || (x.dtype == DataType::BFloat16 && opset < bf16_opset)
-        || x.dtype != graph.value(*y).dtype
+    if !matches!(storage(x.dtype()), Some(1 | 2))
+        || (x.dtype() == DataType::BFloat16 && opset < bf16_opset)
+        || x.dtype() != graph.value(*y).dtype()
     {
         return None;
     }
@@ -120,7 +120,7 @@ pub(super) fn packed_normalization(node: &Node, graph: &Graph, opset: u64) -> Op
         }
         Operation::Lp { axis, power }
     };
-    op.axis(x.shape.len()).ok()?;
+    op.axis(x.shape().len()).ok()?;
     Some(op)
 }
 

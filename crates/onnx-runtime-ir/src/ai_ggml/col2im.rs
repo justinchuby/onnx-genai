@@ -15,12 +15,12 @@ pub(super) fn lower(graph: &mut Graph, node: &Node) -> Result<Node, String> {
         return Err("provide Col2Im1d columns and one reconstructed output".into());
     };
     let value = graph.value(*input);
-    let dtype = value.dtype;
+    let dtype = value.dtype();
     let output_value = graph.value(*output);
     if !matches!(
         dtype,
         DataType::Float32 | DataType::Float16 | DataType::BFloat16
-    ) || (output_value.dtype != dtype && output_value.dtype != DataType::Undefined)
+    ) || (output_value.dtype() != dtype && output_value.dtype() != DataType::Undefined)
     {
         return Err("Col2Im1d input and output must share FLOAT, FLOAT16 or BFLOAT16".into());
     }

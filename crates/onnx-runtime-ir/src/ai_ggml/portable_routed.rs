@@ -60,7 +60,7 @@ pub fn expand(graph: &mut Graph, node: &Node) -> Option<Node> {
         return None;
     };
     let down = decode(graph, node, *down, "down_format", "down_shape")?;
-    let width = graph.value(down).shape.get(1)?.as_static()? as i64;
+    let width = graph.value(down).shape().get(1)?.as_static()? as i64;
     let activation_dims = int64_vector(graph, &[-1, *hidden as i64]);
     let activation = emit_float_node(
         graph,
@@ -69,7 +69,7 @@ pub fn expand(graph: &mut Graph, node: &Node) -> Option<Node> {
         vec![Some(activated), Some(activation_dims)],
     );
     let route_dims = int64_vector(graph, &[-1, 1]);
-    let route_type = graph.value(*ids).dtype;
+    let route_type = graph.value(*ids).dtype();
     let flat_ids = emit_node(
         graph,
         "Reshape",

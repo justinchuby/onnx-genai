@@ -540,13 +540,16 @@ mod softmax_first {
             value
                 .name
                 .get_or_insert_with(|| format!("dynamic_softmax_{}", id.0));
-            for dim in &mut value.shape {
-                *dim = match *dim {
+            let new_shape = value
+                .shape()
+                .iter()
+                .map(|&dim| match dim {
                     Dim::Static(5) => Dim::Symbolic(SymbolId(0)),
                     Dim::Static(n) if n == 5 * k => Dim::Symbolic(SymbolId(1)),
                     dim => dim,
-                };
-            }
+                })
+                .collect();
+            value.set_shape(new_shape);
         }
         f
     }
@@ -577,8 +580,8 @@ mod softmax_first {
                     if let Some(axis) = unit_axis {
                         shape.insert(axis, onnx_runtime_ir::Dim::Static(1));
                     }
-                    graph.value_mut(graph.inputs()[1]).shape = shape.clone();
-                    graph.value_mut(softmax.outputs[0].unwrap()).shape = shape;
+                    graph.value_mut(graph.inputs()[1]).set_shape(shape.clone());
+                    graph.value_mut(softmax.outputs[0].unwrap()).set_shape(shape);
                     let mut reference =
                         InferenceSession::from_graph(unfused_reference(&graph, banks)).unwrap();
                     let bytes =
@@ -732,11 +735,11 @@ mod softmax_first {
             let value = body.value(id);
             let capture = parent.create_named_value(
                 value.name.clone().unwrap(),
-                value.dtype,
-                value.shape.clone(),
+                value.dtype(),
+                value.shape().to_vec(),
             );
             if value.name.as_deref() == Some("x") {
-                let raw = parent.create_named_value("raw_x", value.dtype, value.shape.clone());
+                let raw = parent.create_named_value("raw_x", value.dtype(), value.shape().to_vec());
                 parent.add_input(raw);
                 parent.insert_node(Node::new(
                     NodeId(0),
@@ -751,8 +754,8 @@ mod softmax_first {
         let x = body.value(body.inputs()[0]).clone();
         let mut alternative = Graph::new();
         alternative.opset_imports = body.opset_imports.clone();
-        let captured = alternative.create_named_value("x", D::Float32, x.shape.clone());
-        let out = alternative.create_named_value("else_output", D::Float32, x.shape.clone());
+        let captured = alternative.create_named_value("x", D::Float32, x.shape().to_vec());
+        let out = alternative.create_named_value("else_output", D::Float32, x.shape().to_vec());
         alternative.insert_node(Node::new(
             NodeId(0),
             "Identity",
@@ -761,7 +764,7 @@ mod softmax_first {
         ));
         alternative.add_output(out);
         body.set_inputs(Vec::new());
-        let output = parent.create_named_value("parent_output", D::Float32, x.shape);
+        let output = parent.create_named_value("parent_output", D::Float32, x.shape().to_vec());
         let owner = parent.insert_node(Node::new(
             NodeId(0),
             "If",
@@ -1008,9 +1011,14 @@ mod softmax_first {
                     .id;
                 let down = graph.node(down_grouped).clone();
                 match case {
-                    0 => graph.value_mut(graph.inputs()[0]).shape[0] = symbol,
-                    1 => graph.value_mut(down.inputs[0].unwrap()).shape[0] = symbol,
-                    2 => graph.value_mut(down.outputs[0].unwrap()).shape[0] = Dim::Static(5 * k),
+                    0 => {
+                        let first_input = graph.inputs()[0];
+                        graph.value_mut(first_input).set_dim(0, symbol);
+                    }
+                    1 => graph.value_mut(down.inputs[0].unwrap()).set_dim(0, symbol),
+                    2 => graph
+                        .value_mut(down.outputs[0].unwrap())
+                        .set_dim(0, Dim::Static(5 * k)),
                     3 | 8 => {
                         let softmax = graph
                             .nodes
@@ -1023,15 +1031,18 @@ mod softmax_first {
                         } else {
                             Dim::Symbolic(SymbolId(0))
                         };
-                        graph.value_mut(graph.inputs()[1]).shape[0] = leading;
-                        graph.value_mut(softmax.outputs[0].unwrap()).shape[0] = leading;
+                        graph.value_mut(graph.inputs()[1]).set_dim(0, leading);
+                        graph.value_mut(softmax.outputs[0].unwrap()).set_dim(0, leading);
                     }
                     4 => {
                         let reshape = graph.value(down.inputs[0].unwrap()).producer().unwrap();
                         let wrong = ints(&mut graph, &[1, 32]);
                         graph.replace_input(reshape, 1, Some(wrong));
                     }
-                    5 => graph.value_mut(graph.outputs()[0]).shape[0] = symbol,
+                    5 => {
+                        let first_output = graph.outputs()[0];
+                        graph.value_mut(first_output).set_dim(0, symbol);
+                    }
                     6 => {
                         if k == 1 {
                             for value in [
@@ -1039,12 +1050,12 @@ mod softmax_first {
                                 down.inputs[2].unwrap(),
                                 down.outputs[0].unwrap(),
                             ] {
-                                graph.value_mut(value).shape[0] = symbol;
+                                graph.value_mut(value).set_dim(0, symbol);
                             }
                         } else {
                             graph
                                 .value_mut(graph.node(first_grouped).outputs[0].unwrap())
-                                .shape[0] = symbol;
+                                .set_dim(0, symbol);
                         }
                     }
                     _ => {
@@ -1058,7 +1069,7 @@ mod softmax_first {
                             down.inputs[2].unwrap(),
                             down.outputs[0].unwrap(),
                         ] {
-                            graph.value_mut(value).shape[0] = wrong_rows;
+                            graph.value_mut(value).set_dim(0, wrong_rows);
                         }
                     }
                 }
@@ -1388,7 +1399,7 @@ mod softmax_first {
             } = softmax_first_fixture(2, 2, 32, 32, 16, [Some(Format::Q4_0); 2]);
             if variant == 0 {
                 let decode = graph.value(banks[0]).producer().unwrap();
-                let rounded = graph.create_value(D::Float16, graph.value(banks[0]).shape.clone());
+                let rounded = graph.create_value(D::Float16, graph.value(banks[0]).shape().to_vec());
                 let mut n = graph.node(decode).clone();
                 n.outputs = vec![Some(rounded)];
                 n.attributes
@@ -1900,7 +1911,7 @@ mod softmax_first {
         .into();
         let metadata =
             onnx_runtime_ir::dequantize_packed::Metadata::from_node(&projection).unwrap();
-        graph.value_mut(codes).shape = static_shape([metadata.packed_bytes()]);
+        graph.value_mut(codes).set_shape(static_shape([metadata.packed_bytes()]));
         *graph.node_mut(id) = projection;
         Fusion::new(|_, banks| {
             banks.iter().all(|bank| {
@@ -2149,9 +2160,9 @@ fn standard_routed_moe_empty_tokens_preserve_empty_output() {
     let x = graph.inputs()[0];
     let router = graph.inputs()[1];
     let y = graph.outputs()[0];
-    graph.value_mut(x).shape = static_shape([1, 0, 16]);
-    graph.value_mut(router).shape = static_shape([0, 3]);
-    graph.value_mut(y).shape = static_shape([1, 0, 16]);
+    graph.value_mut(x).set_shape(static_shape([1, 0, 16]));
+    graph.value_mut(router).set_shape(static_shape([0, 3]));
+    graph.value_mut(y).set_shape(static_shape([1, 0, 16]));
     let bytes =
         onnx_runtime_loader::encode_model(&onnx_runtime_loader::Model::new(&graph)).unwrap();
     let mut reloaded = InferenceSession::from_graph(
@@ -2185,19 +2196,24 @@ fn dynamic_fixture(
         let v = graph.value_mut(id);
         v.name
             .get_or_insert_with(|| format!("dynamic_routed_{}", id.0));
-        for dim in &mut v.shape {
-            *dim = match *dim {
+        let new_shape = v
+            .shape()
+            .iter()
+            .map(|&dim| match dim {
                 Dim::Static(5) => Dim::Symbolic(SymbolId(0)),
                 Dim::Static(10) => Dim::Symbolic(SymbolId(1)),
                 dim => dim,
-            };
-        }
+            })
+            .collect();
+        v.set_shape(new_shape);
     }
     for id in [graph.inputs()[0], graph.outputs()[0]] {
-        graph.value_mut(id).shape.remove(0);
+        let mut shape = graph.value(id).shape().to_vec();
+        shape.remove(0);
         if let Some(axis) = unit_axis {
-            graph.value_mut(id).shape.insert(axis, Dim::Static(1));
+            shape.insert(axis, Dim::Static(1));
         }
+        graph.value_mut(id).set_shape(shape);
     }
     let shape_output = graph
         .nodes
@@ -2206,7 +2222,10 @@ fn dynamic_fixture(
         .unwrap()
         .outputs[0]
         .unwrap();
-    graph.value_mut(shape_output).shape = static_shape([graph.value(graph.inputs()[0]).shape.len()]);
+    let input_rank = graph.value(graph.inputs()[0]).shape().len();
+    graph
+        .value_mut(shape_output)
+        .set_shape(static_shape([input_rank]));
     fixture
 }
 
@@ -2296,7 +2315,10 @@ fn dynamic_routed_moe_requires_equal_symbols_and_input_shape_provenance() {
             ..
         } = dynamic_fixture([None, None], 32, 32, None);
         match case {
-            0 => graph.value_mut(graph.inputs()[1]).shape[0] = Dim::Symbolic(SymbolId(2)),
+            0 => {
+                let second_input = graph.inputs()[1];
+                graph.value_mut(second_input).set_dim(0, Dim::Symbolic(SymbolId(2)));
+            }
             1 => {
                 let shape = graph
                     .nodes
@@ -2341,10 +2363,10 @@ fn dynamic_packed_projection_keeps_row_width_and_output_proofs() {
         let routes = root.inputs[2].unwrap();
         let y = root.outputs[0].unwrap();
         match case {
-            0 => graph.value_mut(routes).shape[0] = Dim::Symbolic(SymbolId(2)),
-            1 => graph.value_mut(y).shape[0] = Dim::Symbolic(SymbolId(2)),
-            2 => graph.value_mut(a).shape[1] = Dim::Symbolic(SymbolId(2)),
-            3 => graph.value_mut(y).shape[2] = Dim::Static(7),
+            0 => graph.value_mut(routes).set_dim(0, Dim::Symbolic(SymbolId(2))),
+            1 => graph.value_mut(y).set_dim(0, Dim::Symbolic(SymbolId(2))),
+            2 => graph.value_mut(a).set_dim(1, Dim::Symbolic(SymbolId(2))),
+            3 => graph.value_mut(y).set_dim(2, Dim::Static(7)),
             _ => {}
         }
         assert_eq!(
@@ -2364,9 +2386,9 @@ fn static_routed_moe_shape_source_keeps_int64_dimension_guard() {
     };
     let mut graph = fixture(1).graph;
     for id in [graph.inputs()[0], graph.outputs()[0]] {
-        graph.value_mut(id).shape = static_shape([i64::MAX as usize + 1, 0, 16]);
+        graph.value_mut(id).set_shape(static_shape([i64::MAX as usize + 1, 0, 16]));
     }
-    graph.value_mut(graph.inputs()[1]).shape = static_shape([0, 3]);
+    graph.value_mut(graph.inputs()[1]).set_shape(static_shape([0, 3]));
     let ctx = PassContext::new();
     QuantizedGroupedFusion.run(&mut graph, &ctx).unwrap();
     RoutedMoeFusion.run(&mut graph, &ctx).unwrap();
@@ -2393,7 +2415,9 @@ fn routed_moe_does_not_guess_symbolic_products_from_leading_axes() {
     ] {
         let mut graph = dynamic_fixture([None, None], 32, 32, Some(0)).graph;
         for id in [graph.inputs()[0], graph.outputs()[0]] {
-            graph.value_mut(id).shape[..2].copy_from_slice(&leading);
+            let mut shape = graph.value(id).shape().to_vec();
+            shape[..2].copy_from_slice(&leading);
+            graph.value_mut(id).set_shape(shape);
         }
         let ctx = PassContext::new();
         QuantizedGroupedFusion.run(&mut graph, &ctx).unwrap();
@@ -2427,7 +2451,7 @@ fn transposed_source_banks_still_fuse_affine_packed_and_mixed_moe() {
                 .collect();
             assert_eq!(grouped.len(), 2);
             for (id, bank) in grouped {
-                let shape = graph.value(bank).shape.clone();
+                let shape = graph.value(bank).shape().to_vec();
                 let view = graph.create_named_value(
                     format!("grouped_bank_view_{}", id.0),
                     D::Float32,

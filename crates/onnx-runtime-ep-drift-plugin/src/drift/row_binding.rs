@@ -92,7 +92,7 @@ impl RowBinding {
         row_bytes: usize,
     ) -> Option<Self> {
         let output = graph.value(indices);
-        if output.dtype != DataType::Int64 || row_limit > i32::MAX as usize {
+        if output.dtype() != DataType::Int64 || row_limit > i32::MAX as usize {
             return None;
         }
         let count = onnx_runtime_ir::checked_numel(&as_static_shape(output.tensor_shape()?)?)?;
@@ -170,7 +170,7 @@ impl RowBinding {
             }
             let port = graph.value(value);
             if !matches!(
-                port.dtype,
+                port.dtype(),
                 DataType::Int32 | DataType::Int64 | DataType::Bool
             ) || onnx_runtime_ir::checked_numel(&as_static_shape(port.tensor_shape()?)?)? > 4096
             {

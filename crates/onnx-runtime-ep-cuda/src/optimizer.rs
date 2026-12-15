@@ -336,7 +336,7 @@ impl OptimizationPass for CudaSiluFusion {
                 // the SwiGLU as a standalone `Sigmoid` + `Mul(x, sigmoid)` pair in
                 // their native bf16 stream; without bf16 here the ~2 glue nodes per
                 // layer never collapse into the fused launch.
-                if !matches!(graph.value(x).dtype, DataType::Float16 | DataType::BFloat16) {
+                if !matches!(graph.value(x).dtype(), DataType::Float16 | DataType::BFloat16) {
                     return Ok(None);
                 }
                 Ok((!graph.outputs().contains(&sigmoid_output)
@@ -419,7 +419,7 @@ impl OptimizationPass for CudaRsqrtFusion {
                 // The fused `rsqrt` kernel exists for f32/f16/bf16 and reproduces the
                 // two-op rounding exactly, so restrict the fusion to those dtypes.
                 if !matches!(
-                    graph.value(x).dtype,
+                    graph.value(x).dtype(),
                     DataType::Float32 | DataType::Float16 | DataType::BFloat16
                 ) {
                     return Ok(None);
@@ -532,8 +532,8 @@ impl CudaL2NormalizeFusion {
         }
         // No axes given: derive from the static shapes (the one dim reduced to 1).
         let x = rss.inputs.first().copied().flatten()?;
-        let in_shape = &graph.value(x).shape;
-        let out_shape = &graph.value(rss.outputs[0]?).shape;
+        let in_shape = &graph.value(x).shape();
+        let out_shape = &graph.value(rss.outputs[0]?).shape();
         if in_shape.len() != out_shape.len() {
             return None;
         }
@@ -573,7 +573,7 @@ impl OptimizationPass for CudaL2NormalizeFusion {
                 let sq = capture_value(matched, "sq")?;
                 // The activation dtype must be one the LpNormalization kernel serves.
                 if !matches!(
-                    graph.value(x).dtype,
+                    graph.value(x).dtype(),
                     DataType::Float32 | DataType::Float16 | DataType::BFloat16
                 ) {
                     return Ok(None);
@@ -730,7 +730,7 @@ impl CudaLinearAttentionGatingFusion {
             return Ok(None);
         };
         let raw = capture_value(&matched, "raw")?;
-        Ok((graph.value(raw).dtype == io_dtype).then_some(BetaSigmoidFold { sigmoid_id, raw }))
+        Ok((graph.value(raw).dtype() == io_dtype).then_some(BetaSigmoidFold { sigmoid_id, raw }))
     }
 
     /// Match `decay = [Cast](Mul(neg_exp_A, Softplus(Add(a, dt_bias))))` with an
@@ -771,16 +771,16 @@ impl CudaLinearAttentionGatingFusion {
                     for name in ["bias", "c"] {
                         let value = capture_value(matched, name)?;
                         if !graph.initializers().contains_key(&value)
-                            || graph.value(value).dtype != io_dtype
+                            || graph.value(value).dtype() != io_dtype
                         {
                             return Ok(false);
                         }
                     }
                     let a = capture_value(matched, "a")?;
                     let product = capture_value(matched, "product")?;
-                    Ok(graph.value(a).dtype == io_dtype
+                    Ok(graph.value(a).dtype() == io_dtype
                         && (graph.node(root).op_type != "Cast"
-                            || graph.value(product).dtype == io_dtype))
+                            || graph.value(product).dtype() == io_dtype))
                 },
             )?;
             if let Some(matched) = matched {
@@ -819,7 +819,7 @@ impl OptimizationPass for CudaLinearAttentionGatingFusion {
             };
             // The kernel widens every input to f32 and rounds folded gates back
             // through this storage dtype, so all folded operands must match it.
-            let Some(io_dtype) = la.inputs[0].map(|v| graph.value(v).dtype) else {
+            let Some(io_dtype) = la.inputs[0].map(|v| graph.value(v).dtype()) else {
                 continue;
             };
             let beta_slot = la.inputs.get(5).copied().flatten();
@@ -1041,7 +1041,7 @@ impl CudaDropNormalizationCasts {
         // 2. Retype the consumed float outputs to the narrow activation dtype to
         //    match the inputs.
         for output in plan.retyped_outputs {
-            graph.value_mut(output).dtype = plan.narrow_dtype;
+            graph.value_mut(output).set_dtype(plan.narrow_dtype);
         }
 
         // 3. Bypass and delete the output `Cast` nodes.
@@ -1109,7 +1109,7 @@ impl CudaDropNormalizationCasts {
         if cast_target(node)? != DataType::Float32 {
             return None;
         }
-        let source_dtype = graph.try_value(source)?.dtype;
+        let source_dtype = graph.try_value(source)?.dtype();
         if source_dtype != DataType::Float16 && source_dtype != DataType::BFloat16 {
             return None;
         }
@@ -1335,12 +1335,12 @@ impl CudaSkipRmsNormFusion {
             return None;
         }
         // The fused kernel is byte-exact only for bf16 activations.
-        if graph.value(norm_input).dtype != DataType::BFloat16 {
+        if graph.value(norm_input).dtype() != DataType::BFloat16 {
             return None;
         }
         // gamma must be bf16 or f32 (a final multiplicand only; both are read at
         // full precision by the kernel).
-        let gamma_dtype = graph.value(gamma).dtype;
+        let gamma_dtype = graph.value(gamma).dtype();
         if gamma_dtype != DataType::BFloat16 && gamma_dtype != DataType::Float32 {
             return None;
         }
@@ -1358,19 +1358,19 @@ impl CudaSkipRmsNormFusion {
         let a_meta = graph.value(a);
         let b_meta = graph.value(b);
         let sum_meta = graph.value(residual_sum);
-        if a_meta.dtype != DataType::BFloat16 || b_meta.dtype != DataType::BFloat16 {
+        if a_meta.dtype() != DataType::BFloat16 || b_meta.dtype() != DataType::BFloat16 {
             return None;
         }
-        if a_meta.shape != sum_meta.shape || b_meta.shape != sum_meta.shape {
+        if a_meta.shape() != sum_meta.shape() || b_meta.shape() != sum_meta.shape() {
             return None;
         }
         // The hidden (last) dim must be known; per-group stat outputs then span
         // the leading dims.
-        if sum_meta.shape.is_empty() {
+        if sum_meta.shape().is_empty() {
             return None;
         }
         let stat_shape: onnx_runtime_ir::Shape =
-            sum_meta.shape[..sum_meta.shape.len() - 1].to_vec();
+            sum_meta.shape()[..sum_meta.shape().len() - 1].to_vec();
 
         let epsilon = norm
             .attr("epsilon")
@@ -1471,8 +1471,8 @@ impl OptimizationPass for CudaFoldConstantTranspose {
                 continue;
             }
             let value = graph.value_mut(plan.output);
-            value.dtype = plan.dtype;
-            value.shape = static_shape(plan.out_dims.clone());
+            value.set_dtype(plan.dtype);
+            value.set_shape(static_shape(plan.out_dims.clone()));
             let tensor = TensorData::from_raw(plan.dtype, plan.out_dims, plan.bytes);
             graph.set_initializer(plan.output, WeightRef::Inline(tensor.into()));
         }
@@ -1685,8 +1685,8 @@ impl OptimizationPass for CudaFoldConstantCast {
                 continue;
             }
             let value = graph.value_mut(plan.output);
-            value.dtype = plan.dtype;
-            value.shape = static_shape(plan.dims.clone());
+            value.set_dtype(plan.dtype);
+            value.set_shape(static_shape(plan.dims.clone()));
             let tensor = TensorData::from_raw(plan.dtype, plan.dims, plan.bytes);
             graph.set_initializer(plan.output, WeightRef::Inline(tensor.into()));
         }
@@ -1869,7 +1869,7 @@ impl OptimizationPass for CudaDropIdentityCast {
             if !graph.value_type_is_known(input) || !graph.value_type_is_known(output) {
                 continue;
             }
-            if graph.value(input).dtype != graph.value(output).dtype {
+            if graph.value(input).dtype() != graph.value(output).dtype() {
                 continue;
             }
             // Preserve any cast that directly feeds a graph output slot.
@@ -2035,15 +2035,15 @@ impl CudaMatMulNBitsBiasFusion {
         }
         let bias_value = graph.value(bias);
         let out_value = graph.value(matmul_out);
-        if bias_value.dtype != out_value.dtype
+        if bias_value.dtype() != out_value.dtype()
             || !matches!(
-                bias_value.dtype,
+                bias_value.dtype(),
                 DataType::Float16 | DataType::Float32 | DataType::BFloat16
             )
         {
             return None;
         }
-        let bias_dims = onnx_runtime_ir::as_static_shape(&bias_value.shape)?;
+        let bias_dims = onnx_runtime_ir::as_static_shape(bias_value.shape())?;
         if bias_dims != [n] {
             return None;
         }
@@ -2506,23 +2506,23 @@ impl CudaSkipRmsNormMatMulFusion {
         let input_meta = graph.value(input_value);
         let skip_meta = graph.value(skip_value);
         let gamma_meta = graph.value(gamma);
-        if input_meta.dtype != DataType::Float16
-            || skip_meta.dtype != DataType::Float16
-            || (gamma_meta.dtype != DataType::Float16 && gamma_meta.dtype != DataType::Float32)
+        if input_meta.dtype() != DataType::Float16
+            || skip_meta.dtype() != DataType::Float16
+            || (gamma_meta.dtype() != DataType::Float16 && gamma_meta.dtype() != DataType::Float32)
         {
             return None;
         }
-        if input_meta.shape != skip_meta.shape {
+        if input_meta.shape() != skip_meta.shape() {
             return None;
         }
         // Only the hidden (last) dimension must be static; batch/sequence dims
         // stay symbolic in the shared decode/prefill graph, so requiring the
         // whole shape static would (wrongly) never fire.
-        let norm_size = input_meta.shape.last()?.as_static()?;
+        let norm_size = input_meta.shape().last()?.as_static()?;
         if norm_size == 0 || !norm_size.is_multiple_of(RMSNORM_FUSION_WARP_HALF4_MULTIPLE) {
             return None;
         }
-        let gamma_dims = onnx_runtime_ir::as_static_shape(&gamma_meta.shape)?;
+        let gamma_dims = onnx_runtime_ir::as_static_shape(gamma_meta.shape())?;
         if gamma_dims != [norm_size] {
             return None;
         }
@@ -2552,7 +2552,7 @@ impl CudaSkipRmsNormMatMulFusion {
             (Err(_), Ok(preceding)) => (preceding, skip_value, input_value),
             _ => return None,
         };
-        if graph.value(residual).dtype != DataType::Float16 {
+        if graph.value(residual).dtype() != DataType::Float16 {
             return None;
         }
 
@@ -2670,7 +2670,7 @@ impl CudaSkipRmsNormMatMulFusion {
         }
         // A present zero point (slot 3) must be uint8.
         if let Some(zero_points) = node.inputs.get(3).copied().flatten()
-            && graph.try_value(zero_points).map(|value| value.dtype) != Some(DataType::Uint8)
+            && graph.try_value(zero_points).map(|value| value.dtype()) != Some(DataType::Uint8)
         {
             return Err("producer zero-points are not uint8");
         }
@@ -2734,7 +2734,7 @@ impl CudaSkipRmsNormMatMulFusion {
         // (slot 4), no pre-existing gamma (slot 6); an optional bias (slot 5) is
         // allowed.
         if let Some(zero_points) = node.inputs.get(3).copied().flatten()
-            && graph.try_value(zero_points).map(|value| value.dtype) != Some(DataType::Uint8)
+            && graph.try_value(zero_points).map(|value| value.dtype()) != Some(DataType::Uint8)
         {
             return false;
         }
@@ -2771,7 +2771,7 @@ impl CudaSkipRmsNormMatMulFusion {
         };
         graph
             .try_value(scales)
-            .is_some_and(|value| value.dtype == DataType::Float16)
+            .is_some_and(|value| value.dtype() == DataType::Float16)
     }
 }
 
@@ -2832,10 +2832,10 @@ impl OptimizationPass for CudaSwiGluFusion {
 
                 let gate_value = graph.value(gate);
                 let up_value = graph.value(up);
-                if gate_value.dtype != up_value.dtype
-                    || gate_value.shape != up_value.shape
+                if gate_value.dtype() != up_value.dtype()
+                    || gate_value.shape() != up_value.shape()
                     || !matches!(
-                        gate_value.dtype,
+                        gate_value.dtype(),
                         DataType::Float16 | DataType::Float32 | DataType::BFloat16
                     )
                 {
@@ -3091,10 +3091,10 @@ impl CudaGateUpSwiGluFusion {
         // fusion) before dispatching the same fp16 paired kernel. Restricting the
         // gate to Float16 was what kept every BFloat16 decode model on the
         // unfused two-GEMV + `swish` + `mul` path (#1528).
-        let activation_dtype = graph.value(activation).dtype;
+        let activation_dtype = graph.value(activation).dtype();
         if !matches!(activation_dtype, DataType::Float16 | DataType::BFloat16)
-            || graph.value(matmul.outputs[0]?).dtype != activation_dtype
-            || graph.value(scales).dtype != activation_dtype
+            || graph.value(matmul.outputs[0]?).dtype() != activation_dtype
+            || graph.value(scales).dtype() != activation_dtype
         {
             return None;
         }
@@ -3104,7 +3104,7 @@ impl CudaGateUpSwiGluFusion {
         // A persistent zero point (uint8 initializer) is required when present so
         // the fused kernel's fixed device signature stays capture-safe.
         if let Some(zero_points) = zero_points
-            && (graph.value(zero_points).dtype != DataType::Uint8
+            && (graph.value(zero_points).dtype() != DataType::Uint8
                 || !graph.initializers().contains_key(&zero_points))
         {
             return None;
@@ -3319,8 +3319,8 @@ impl CudaQkvProjectionFusion {
         }
         // Weight/scale (and zero-point) element types must match across the
         // three so the concatenated initializer stays homogeneous.
-        if graph.value(q.out).dtype != graph.value(k.out).dtype
-            || graph.value(q.out).dtype != graph.value(v.out).dtype
+        if graph.value(q.out).dtype() != graph.value(k.out).dtype()
+            || graph.value(q.out).dtype() != graph.value(v.out).dtype()
         {
             return None;
         }
@@ -3473,8 +3473,8 @@ impl CudaQkvProjectionFusion {
 
         // Fused MatMulNBits output: Q's output shape with the trailing (`N`) axis
         // widened to N_total.
-        let out_dtype = graph.value(q.out).dtype;
-        let mut fused_shape = graph.value(q.out).shape.clone();
+        let out_dtype = graph.value(q.out).dtype();
+        let mut fused_shape = graph.value(q.out).shape().to_vec();
         match fused_shape.last_mut() {
             Some(dim) => *dim = Dim::Static(n_total),
             None => {
@@ -3504,7 +3504,7 @@ impl CudaQkvProjectionFusion {
         // Drop the three now-redundant projection GEMVs. Their outputs survive
         // (each still has its downstream consumer) with a cleared producer, so
         // they can be re-attached as the Split outputs below.
-        let axis = graph.value(q.out).shape.len() as i64 - 1;
+        let axis = graph.value(q.out).shape().len() as i64 - 1;
         for proj in [&q, &k, &v] {
             graph.remove_node(proj.matmul);
         }
@@ -3707,8 +3707,8 @@ impl OptimizationPass for CudaOnDeviceConstantSelect {
                 );
 
                 let value = graph.value_mut(out.value);
-                value.dtype = out.dtype;
-                value.shape = shape;
+                value.set_dtype(out.dtype);
+                value.set_shape(shape);
 
                 let mut node = onnx_runtime_ir::Node::new(
                     NodeId(0),
@@ -4127,7 +4127,7 @@ mod tests {
         // Retype the activations to fp16.
         for name in ["a", "b", "sum", "normalized", "out", "next_res", "next_sum"] {
             let id = value_id_by_name(&graph, name);
-            graph.value_mut(id).dtype = DataType::Float16;
+            graph.value_mut(id).set_dtype(DataType::Float16);
         }
         // Enabled via the guard, which holds the env lock for the set→run→restore
         // window and returns the flag to its prior value on drop.
@@ -4686,7 +4686,7 @@ mod tests {
     }
 
     fn static_shape_of(graph: &Graph, value: ValueId) -> Vec<usize> {
-        onnx_runtime_ir::as_static_shape(&graph.value(value).shape).unwrap()
+        onnx_runtime_ir::as_static_shape(&graph.value(value).shape()).unwrap()
     }
 
     #[test]
@@ -4788,7 +4788,7 @@ mod tests {
         // Cast node gone; the value is now a producer-less f32 initializer.
         assert!(graph.nodes.values().all(|node| node.op_type != "Cast"));
         assert!(graph.value(cast_out).producer().is_none());
-        assert_eq!(graph.value(cast_out).dtype, DataType::Float32);
+        assert_eq!(graph.value(cast_out).dtype(), DataType::Float32);
         let WeightRef::Inline(tensor) = graph.initializers().get(&cast_out).unwrap() else {
             panic!("expected inline initializer");
         };
@@ -5248,7 +5248,7 @@ mod tests {
             .iter()
             .find_map(|(id, v)| (v.name.as_deref() == Some("bias")).then_some(id))
             .unwrap();
-        graph.value_mut(bias).shape = vec![Dim::Static(2), Dim::Static(1152)];
+        graph.value_mut(bias).set_shape(vec![Dim::Static(2), Dim::Static(1152)]);
         CudaMatMulNBitsBiasFusion
             .run(&mut graph, &PassContext::new())
             .unwrap();
@@ -5451,7 +5451,7 @@ mod tests {
             .find(|node| node.op_type == "MatMulNBits")
             .and_then(|node| node.inputs[2])
             .expect("the projection carries a scales input");
-        graph.value_mut(scales).dtype = DataType::Float16;
+        graph.value_mut(scales).set_dtype(DataType::Float16);
         CudaGateUpSwiGluFusion
             .run(&mut graph, &PassContext::new())
             .unwrap();
@@ -6036,7 +6036,7 @@ mod tests {
         let hidden = RMSNORM_FUSION_MIN_HIDDEN;
         let mut graph = skip_rms_graph(hidden, hidden + 256);
         let residual = value_id_by_name(&graph, "residual");
-        graph.value_mut(residual).shape = vec![Dim::Static(1), Dim::Static(1)];
+        graph.value_mut(residual).set_shape(vec![Dim::Static(1), Dim::Static(1)]);
 
         CudaSkipRmsNormMatMulFusion::default()
             .run(&mut graph, &PassContext::new())
@@ -6067,7 +6067,7 @@ mod tests {
         // Retype every hidden-width activation edge to the symbolic 3-D shape.
         for name in ["pre_out", "residual", "normalized", "sum"] {
             let id = value_id_by_name(&graph, name);
-            graph.value_mut(id).shape = symbolic.clone();
+            graph.value_mut(id).set_shape(symbolic.clone());
         }
 
         CudaSkipRmsNormMatMulFusion::default()
@@ -6627,14 +6627,14 @@ mod tests {
         );
         // Its consumed float outputs are retyped to fp16, matching the inputs.
         for out in skip.output_values() {
-            assert_eq!(graph.value(out).dtype, DataType::Float16);
+            assert_eq!(graph.value(out).dtype(), DataType::Float16);
         }
         // The fp32 gamma weight is preserved (kernel upcasts it internally).
-        assert_eq!(graph.value(gamma).dtype, DataType::Float32);
+        assert_eq!(graph.value(gamma).dtype(), DataType::Float32);
         // Graph outputs are now the norm's fp16 outputs.
         assert_eq!(graph.outputs().len(), 2);
         for &out in graph.outputs() {
-            assert_eq!(graph.value(out).dtype, DataType::Float16);
+            assert_eq!(graph.value(out).dtype(), DataType::Float16);
         }
         assert!(graph.validate().is_ok());
     }
@@ -6681,7 +6681,7 @@ mod tests {
             .find(|n| n.op_type == "SkipSimplifiedLayerNormalization")
             .expect("norm retained");
         assert_eq!(skip.inputs, vec![Some(residual), Some(mm), Some(gamma)]);
-        assert_eq!(graph.value(norm_out).dtype, DataType::Float16);
+        assert_eq!(graph.value(norm_out).dtype(), DataType::Float16);
     }
 
     #[test]
@@ -6772,7 +6772,7 @@ mod tests {
             .find(|n| n.op_type == "SkipSimplifiedLayerNormalization")
             .expect("norm retained");
         assert_eq!(skip.inputs, vec![Some(in0), Some(in1), Some(gamma)]);
-        assert_eq!(graph.value(norm_out).dtype, DataType::Float32);
+        assert_eq!(graph.value(norm_out).dtype(), DataType::Float32);
         assert!(graph.validate().is_ok());
     }
 
@@ -6861,8 +6861,8 @@ mod tests {
                 "both norms read the shared pre-cast fp16 source"
             );
         }
-        assert_eq!(graph.value(norm_a).dtype, DataType::Float16);
-        assert_eq!(graph.value(norm_b).dtype, DataType::Float16);
+        assert_eq!(graph.value(norm_a).dtype(), DataType::Float16);
+        assert_eq!(graph.value(norm_b).dtype(), DataType::Float16);
         assert!(graph.validate().is_ok());
     }
 
@@ -6948,15 +6948,15 @@ mod tests {
         );
         // Its consumed float output is retyped to bf16, matching the input.
         assert_eq!(
-            graph.value(rms.outputs[0].unwrap()).dtype,
+            graph.value(rms.outputs[0].unwrap()).dtype(),
             DataType::BFloat16
         );
         // The fp32 scale weight is preserved (kernel upcasts activation, applies
         // fp32 scale).
-        assert_eq!(graph.value(scale).dtype, DataType::Float32);
+        assert_eq!(graph.value(scale).dtype(), DataType::Float32);
         // Graph output is now the norm's bf16 output.
         assert_eq!(graph.outputs().len(), 1);
-        assert_eq!(graph.value(graph.outputs()[0]).dtype, DataType::BFloat16);
+        assert_eq!(graph.value(graph.outputs()[0]).dtype(), DataType::BFloat16);
         assert!(graph.validate().is_ok());
 
         // Re-running shape inference (as the session does after optimization) must
@@ -6978,7 +6978,7 @@ mod tests {
             .outputs[0]
             .unwrap();
         assert_eq!(
-            graph.value(rms_out).dtype,
+            graph.value(rms_out).dtype(),
             DataType::BFloat16,
             "re-inference must keep the narrow (bf16) output, not the f32 scale dtype"
         );
@@ -7059,7 +7059,7 @@ mod tests {
             .find(|n| n.op_type == "RMSNormalization")
             .expect("norm retained");
         assert_eq!(rms.inputs, vec![Some(x), Some(scale)]);
-        assert_eq!(graph.value(norm_out).dtype, DataType::BFloat16);
+        assert_eq!(graph.value(norm_out).dtype(), DataType::BFloat16);
     }
 
     #[test]
@@ -7114,7 +7114,7 @@ mod tests {
             casts_before,
             "a mixed fp16/bf16 activation norm must not be folded"
         );
-        assert_eq!(graph.value(norm_out).dtype, DataType::Float32);
+        assert_eq!(graph.value(norm_out).dtype(), DataType::Float32);
         assert!(graph.validate().is_ok());
     }
 
@@ -7258,8 +7258,8 @@ mod tests {
         assert_eq!(wheres.len(), 2, "one Where per If output");
 
         // Both cache outputs now have the long shape and are Where-produced.
-        assert_eq!(graph.value(cos).shape, static_shape([4, 2]));
-        assert_eq!(graph.value(sin).shape, static_shape([4, 2]));
+        assert_eq!(graph.value(cos).shape(), static_shape([4, 2]));
+        assert_eq!(graph.value(sin).shape(), static_shape([4, 2]));
 
         for &w in &wheres {
             let node = graph.node(w);

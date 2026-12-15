@@ -28,7 +28,7 @@ fn reshape(graph: &Graph, node: &Node) -> Option<(ValueId, Vec<i64>)> {
             .attributes
             .iter()
             .all(|(name, value)| name == "allowzero" && value.as_int() == Some(0))
-        || graph.value(*target).dtype != DataType::Int64
+        || graph.value(*target).dtype() != DataType::Int64
         || !graph.is_constant_initializer(*target)
     {
         return None;
@@ -107,7 +107,7 @@ fn recognize(
         *readout, *scale, *gate, weighted, activated, original, *input, *output,
     ]
     .into_iter()
-    .any(|id| graph.value(id).dtype != DataType::Float32)
+    .any(|id| graph.value(id).dtype() != DataType::Float32)
         || graph.value(*gate).tensor_shape()? != shape
         || graph.value(*scale).tensor_shape()?.as_slice()
             != [Dim::Static(usize::try_from(*width).ok()?)]
@@ -196,7 +196,7 @@ fn extend_head_transpose(graph: &Graph, proposal: &mut ClosedReplacement) -> Opt
     };
     if input != *transposed
         || target != [0, 0, i64::try_from(heads.checked_mul(*width)?).ok()?]
-        || graph.value(*output).dtype != DataType::Float32
+        || graph.value(*output).dtype() != DataType::Float32
     {
         return None;
     }
@@ -298,7 +298,7 @@ fn input_head_transpose(
         || *channels <= 0
         || usize::try_from(heads).ok()? != expected_heads
         || flat_shape != [0, 0, width]
-        || graph.value(input).dtype != DataType::Float32
+        || graph.value(input).dtype() != DataType::Float32
         || graph.value(input).tensor_shape()? != graph.value(output).tensor_shape()?
         || graph.value(input).tensor_shape()?.last()?.as_static() != usize::try_from(width).ok()
     {
@@ -320,7 +320,7 @@ fn flatten_readout_gate(
     let depth = count.checked_mul(*channels)?;
     if usize::try_from(*count).ok()? != heads
         || *channels <= 0
-        || graph.value(input).dtype != DataType::Float32
+        || graph.value(input).dtype() != DataType::Float32
         || graph.value(input).tensor_shape()?.len() != 3
         || graph.value(input).tensor_shape()?.last()?.as_static()? != usize::try_from(depth).ok()?
     {
@@ -347,7 +347,7 @@ fn input_beta_sigmoid(
     if !standard(graph, sigmoid, "Sigmoid", 13)
         || !sigmoid.attributes.is_empty()
         || sigmoid.outputs.as_slice() != [Some(output)]
-        || graph.value(*input).dtype != DataType::Float32
+        || graph.value(*input).dtype() != DataType::Float32
         || graph.value(*input).tensor_shape()? != graph.value(output).tensor_shape()?
     {
         return None;
@@ -367,7 +367,7 @@ fn input_decay(
         (standard(graph, node, op, since)
             && node.outputs.as_slice() == [Some(value)]
             && node.attributes.is_empty()
-            && graph.value(value).dtype == DataType::Float32)
+            && graph.value(value).dtype() == DataType::Float32)
             .then_some(node)
     };
     let output_shape = graph.value(output).tensor_shape()?;
@@ -375,7 +375,7 @@ fn input_decay(
         return None;
     }
     let vector = |value| {
-        graph.value(value).dtype == DataType::Float32
+        graph.value(value).dtype() == DataType::Float32
             && graph
                 .value(value)
                 .tensor_shape()
@@ -395,7 +395,7 @@ fn input_decay(
     };
     if !vector(*bias)
         || !vector(*multiplier)
-        || graph.value(*input).dtype != DataType::Float32
+        || graph.value(*input).dtype() != DataType::Float32
         || graph.value(*input).tensor_shape()? != output_shape
     {
         return None;
@@ -415,7 +415,7 @@ fn head_l2(
         (standard(graph, node, op, since)
             && node.outputs.as_slice() == [Some(value)]
             && node.attributes.is_empty()
-            && graph.value(value).dtype == DataType::Float32)
+            && graph.value(value).dtype() == DataType::Float32)
             .then_some(node)
     };
     let flatten = producer(output)?;
@@ -432,7 +432,7 @@ fn head_l2(
     if usize::try_from(*heads).ok()? != expected_heads
         || *width <= 0
         || flat != [0, 0, heads.checked_mul(*width)?]
-        || graph.value(input).dtype != DataType::Float32
+        || graph.value(input).dtype() != DataType::Float32
         || graph.value(input).tensor_shape()? != graph.value(output).tensor_shape()?
     {
         return None;
@@ -536,7 +536,7 @@ fn convolution_qkv(graph: &Graph, proposal: &mut ClosedReplacement) -> Option<()
         let end = scalar(*end)?;
         let width = end.checked_sub(start)?;
         if width <= 0
-            || graph.value(output).dtype != DataType::Float32
+            || graph.value(output).dtype() != DataType::Float32
             || graph.value(output).tensor_shape()?.last()?.as_static()?
                 != usize::try_from(width).ok()?
         {
@@ -558,7 +558,7 @@ fn convolution_qkv(graph: &Graph, proposal: &mut ClosedReplacement) -> Option<()
         || transpose.attr("perm").and_then(Attribute::as_ints) != Some(&[0, 2, 1])
         || shape.len() != 3
         || shape[1].as_static()? != usize::try_from(start).ok()?
-        || source.dtype != DataType::Float32
+        || source.dtype() != DataType::Float32
     {
         return None;
     }
@@ -595,7 +595,7 @@ fn extend_convolution(graph: &Graph, proposal: &mut ClosedReplacement) -> Option
         || graph.value(*x).tensor_shape()? != graph.value(input).tensor_shape()?
         || [*x, *w, *past, *present]
             .iter()
-            .any(|&id| graph.value(id).dtype != DataType::Float32)
+            .any(|&id| graph.value(id).dtype() != DataType::Float32)
     {
         return None;
     }
@@ -631,7 +631,7 @@ fn extend_convolution(graph: &Graph, proposal: &mut ClosedReplacement) -> Option
             && node.attributes.len() == 1
             && node.attr("perm").and_then(Attribute::as_ints) == Some(&[0, 2, 1])
             && graph.consumers(*x) == [conv.id]
-            && original.dtype == DataType::Float32
+            && original.dtype() == DataType::Float32
             && original
                 .tensor_shape()
                 .is_some_and(|shape| shape.len() == 3 && shape[2].as_static() == Some(*channels))
@@ -654,7 +654,7 @@ fn extend_convolution(graph: &Graph, proposal: &mut ClosedReplacement) -> Option
         && let Some((matrix, target)) = reshape(graph, view)
         && target == [i64::try_from(*channels).ok()?, 1, taps]
         && graph.consumers(*w) == [conv.id]
-        && graph.value(matrix).dtype == DataType::Float32
+        && graph.value(matrix).dtype() == DataType::Float32
         && graph.value(matrix).tensor_shape()?.as_slice()
             == [
                 Dim::Static(*channels),
@@ -708,7 +708,7 @@ fn projection_pair(
             || !matches!(literal(*axis)?, -1 | 2)
             || !matches!(steps, [] | [None] | [Some(_)])
             || matches!(steps, [Some(step)] if literal(*step) != Some(1))
-            || graph.value(value).dtype != DataType::Float32
+            || graph.value(value).dtype() != DataType::Float32
             || graph.value(value).tensor_shape()?.len() != 3
         {
             return None;

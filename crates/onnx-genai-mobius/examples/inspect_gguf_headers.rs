@@ -147,7 +147,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             ) {
                 let describe = |id: onnx_runtime_ir::ValueId| {
                     let value = model.graph().value(id);
-                    serde_json::json!({"name":value.name,"dtype":format!("{:?}",value.dtype),"shape":format!("{:?}",value.tensor_shape()),"initializer":model.graph().initializers().contains_key(&id)})
+                    serde_json::json!({"name":value.name,"dtype":format!("{:?}",value.dtype()),"shape":format!("{:?}",value.tensor_shape()),"initializer":model.graph().initializers().contains_key(&id)})
                 };
                 // Scalar/list metadata only; never serialize tensor attributes or
                 // initializer payloads in this bounded header diagnostic.
@@ -251,7 +251,7 @@ fn inspect_body(
         serde_json::json!({
             "id": id.0,
             "name":value.name,
-            "dtype":format!("{:?}", value.dtype),
+            "dtype":format!("{:?}", value.dtype()),
             "shape":format!("{:?}", value.tensor_shape()),
             "initializer":source.is_constant_initializer(id),
             "producer":source.value(id).producer().map(|node| node.0),

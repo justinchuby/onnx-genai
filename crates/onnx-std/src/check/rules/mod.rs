@@ -864,7 +864,7 @@ mod tests {
         assert_eq!(violations.len(), 1, "{violations:?}");
         assert!(violations[0].message.contains("tensor(int64)"));
 
-        model.graph.value_mut(shape).dtype = DataType::Int64;
+        model.graph.value_mut(shape).set_dtype(DataType::Int64);
         assert!(
             TypeConstraintSatisfiedRule
                 .check(&model, &ValidationContext::default())
@@ -1468,7 +1468,7 @@ mod tests {
             model.graph.opset_imports.insert(String::new(), 24);
             if matches!(op_type, "ArgMax" | "ArgMin") {
                 let output = model.graph.outputs()[0];
-                model.graph.value_mut(output).dtype = DataType::Int64;
+                model.graph.value_mut(output).set_dtype(DataType::Int64);
             }
             let result = model.validate();
             assert!(
@@ -1500,20 +1500,20 @@ mod tests {
             model.graph.opset_imports.insert(String::new(), 25);
             for index in int64_inputs {
                 let value = model.graph.inputs()[index];
-                model.graph.value_mut(value).dtype = DataType::Int64;
+                model.graph.value_mut(value).set_dtype(DataType::Int64);
             }
 
             for index in bool_inputs {
                 let value = model.graph.inputs()[index];
-                model.graph.value_mut(value).dtype = DataType::Bool;
+                model.graph.value_mut(value).set_dtype(DataType::Bool);
             }
             for index in int64_outputs {
                 let value = model.graph.outputs()[index];
-                model.graph.value_mut(value).dtype = DataType::Int64;
+                model.graph.value_mut(value).set_dtype(DataType::Int64);
             }
             for index in bool_outputs {
                 let value = model.graph.outputs()[index];
-                model.graph.value_mut(value).dtype = DataType::Bool;
+                model.graph.value_mut(value).set_dtype(DataType::Bool);
             }
 
             let result = model.validate();
@@ -1527,7 +1527,7 @@ mod tests {
         let mut cast = one_node_model("Cast", 1, 1);
         cast.graph.opset_imports.insert(String::new(), 25);
         let output = cast.graph.outputs()[0];
-        cast.graph.value_mut(output).dtype = DataType::Int64;
+        cast.graph.value_mut(output).set_dtype(DataType::Int64);
         let node = cast.graph.nodes.keys().next().unwrap();
         cast.graph.node_mut(node).attributes.insert(
             "to".into(),
@@ -1555,7 +1555,7 @@ mod tests {
             model.graph.opset_imports.insert(String::new(), 25);
             for index in int64_inputs {
                 let value = model.graph.inputs()[index];
-                model.graph.value_mut(value).dtype = DataType::Int64;
+                model.graph.value_mut(value).set_dtype(DataType::Int64);
             }
             let result = model.validate();
             assert!(
@@ -1569,8 +1569,8 @@ mod tests {
         pad_with_axes.graph.opset_imports.insert(String::new(), 25);
         let pads = pad_with_axes.graph.inputs()[1];
         let axes = pad_with_axes.graph.inputs()[3];
-        pad_with_axes.graph.value_mut(pads).dtype = DataType::Int64;
-        pad_with_axes.graph.value_mut(axes).dtype = DataType::Int32;
+        pad_with_axes.graph.value_mut(pads).set_dtype(DataType::Int64);
+        pad_with_axes.graph.value_mut(axes).set_dtype(DataType::Int32);
         let node = pad_with_axes.graph.nodes.keys().next().unwrap();
         pad_with_axes.graph.replace_input(node, 2, None);
         assert!(
@@ -1614,7 +1614,7 @@ mod tests {
             .attributes
             .insert("kernel_shape".into(), Attribute::Ints(vec![1]));
         let indices = max_pool_indices.graph.outputs()[1];
-        max_pool_indices.graph.value_mut(indices).dtype = DataType::Int64;
+        max_pool_indices.graph.value_mut(indices).set_dtype(DataType::Int64);
         assert!(max_pool_indices.validate().is_valid());
 
         let mut resize = one_node_model("Resize", 1, 1);
@@ -1627,7 +1627,7 @@ mod tests {
         let mut quantize = one_node_model("QuantizeLinear", 2, 1);
         quantize.graph.opset_imports.insert(String::new(), 25);
         let output = quantize.graph.outputs()[0];
-        quantize.graph.value_mut(output).dtype = DataType::Uint8;
+        quantize.graph.value_mut(output).set_dtype(DataType::Uint8);
         assert!(
             quantize.validate().is_valid(),
             "zero_point must remain optional"
@@ -1636,7 +1636,7 @@ mod tests {
         let mut dequantize = one_node_model("DequantizeLinear", 2, 1);
         dequantize.graph.opset_imports.insert(String::new(), 25);
         let input = dequantize.graph.inputs()[0];
-        dequantize.graph.value_mut(input).dtype = DataType::Uint8;
+        dequantize.graph.value_mut(input).set_dtype(DataType::Uint8);
         assert!(
             dequantize.validate().is_valid(),
             "zero_point must remain optional"
@@ -1645,7 +1645,7 @@ mod tests {
         let mut dynamic = one_node_model("DynamicQuantizeLinear", 1, 3);
         dynamic.graph.opset_imports.insert(String::new(), 25);
         for output in [dynamic.graph.outputs()[0], dynamic.graph.outputs()[2]] {
-            dynamic.graph.value_mut(output).dtype = DataType::Uint8;
+            dynamic.graph.value_mut(output).set_dtype(DataType::Uint8);
         }
         assert!(dynamic.validate().is_valid());
     }
@@ -1666,7 +1666,7 @@ mod tests {
                 "{op_type}-21 must preserve its legacy float32 schema"
             );
             for value in [model.graph.inputs()[0], model.graph.outputs()[0]] {
-                model.graph.value_mut(value).dtype = DataType::BFloat16;
+                model.graph.value_mut(value).set_dtype(DataType::BFloat16);
             }
 
             assert!(

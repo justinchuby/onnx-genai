@@ -169,7 +169,7 @@ fn explicit_expert_partition_preparation_canonicalizes_both_disjoint_boundaries(
 
 fn transpose_expert_bank(f: &mut Fixture) -> NodeId {
     let bank = f.graph.node(f.grouped).inputs[1].unwrap();
-    let shape = f.graph.value(bank).shape.clone();
+    let shape = f.graph.value(bank).shape().to_vec();
     let view = f.graph.create_named_value(
         "transposed_expert_bank",
         DataType::Float32,

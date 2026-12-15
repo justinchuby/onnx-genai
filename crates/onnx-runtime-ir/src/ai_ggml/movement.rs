@@ -75,7 +75,7 @@ fn concat_shape(node: &Node, a: &[usize], b: &[usize]) -> Result<(usize, Vec<usi
 fn bytes(graph: &Graph, id: ValueId, dims: &[usize], format: Format) -> Result<Vec<usize>, String> {
     let bytes = byte_shape(dims, format)?;
     let count = bytes.iter().product::<usize>();
-    if graph.value(id).dtype != DataType::Uint8
+    if graph.value(id).dtype() != DataType::Uint8
         || arithmetic::shape(graph, id, "packed input")? != [count]
     {
         return Err(format!(
@@ -100,7 +100,7 @@ pub(super) fn lower(graph: &mut Graph, node: &Node) -> Result<Node, String> {
             ));
         }
     };
-    let dtype = graph.value(x).dtype;
+    let dtype = graph.value(x).dtype();
     let mut lowered = if dtype == DataType::Uint8 {
         lower_packed(graph, node, x, other, *out)?
     } else {
@@ -155,7 +155,7 @@ fn lower_packed(
     }
     if node.op_type == CPY {
         let dest = other.ok_or("packed Cpy requires destination B")?;
-        let dest_dtype = graph.value(dest).dtype;
+        let dest_dtype = graph.value(dest).dtype();
         if dest_dtype == DataType::Uint8 && node.attributes.len() == 3 {
             let target = declared_shape(node, "b_shape")?;
             let target = bytes(graph, dest, &target, format)?;
@@ -261,14 +261,14 @@ fn lower_dense(
     }
     if node.op_type == CPY {
         let dest = other.ok_or("Cpy requires destination B")?;
-        if graph.value(dest).dtype == DataType::Uint8 {
+        if graph.value(dest).dtype() == DataType::Uint8 {
             return lower_quantizing_copy(graph, node, x, dest, out, dtype, &dims);
         }
         if !node.attributes.is_empty() {
             return Err("dense Cpy uses B shape and dtype and takes no attributes".into());
         }
         let target = arithmetic::shape(graph, dest, "Cpy B")?;
-        let to = graph.value(dest).dtype;
+        let to = graph.value(dest).dtype();
         let float = |ty| {
             matches!(
                 ty,
@@ -310,7 +310,7 @@ fn lower_dense(
     let (op, inputs, output, attr) = match node.op_type.as_str() {
         CONCAT if node.attributes.len() == 1 => {
             let b = other.ok_or("Concat requires B")?;
-            if graph.value(b).dtype != dtype {
+            if graph.value(b).dtype() != dtype {
                 return Err("Concat A and B must have the same dtype".into());
             }
             let b_dims = arithmetic::shape(graph, b, "Concat B")?;

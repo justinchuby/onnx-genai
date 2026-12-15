@@ -88,7 +88,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         .match_at(&pattern, hit, MatchOptions::default())?
         .ok_or("QDQ fixture did not match; the example's structural contract regressed")?;
     assert_eq!(
-        matched.value("packed")?.unwrap().value().dtype,
+        matched.value("packed")?.unwrap().value().dtype(),
         DataType::Uint8
     );
     assert_eq!(typed_match.nodes(), matched.nodes());

@@ -435,7 +435,7 @@ fn apply_cf_outputs(
                 types.remove(&slot);
                 shape_data.remove(&slot);
                 let value = graph.value_mut(slot);
-                value.dtype = element_type;
+                value.set_dtype(element_type);
                 graph.mark_value_type_known(slot);
                 graph.mark_value_shape_unknown(slot);
             }
@@ -833,25 +833,25 @@ fn infer_if_outputs(
                     detail: format!("else_branch output {else_id:?} is not live"),
                 })?;
 
-        if then_value.dtype != else_value.dtype {
+        if then_value.dtype() != else_value.dtype() {
             return Err(ShapeInferError::Invalid {
                 op: "If".to_string(),
                 detail: format!(
                     "branch output element types differ: {:?} != {:?}",
-                    then_value.dtype, else_value.dtype
+                    then_value.dtype(), else_value.dtype()
                 ),
             });
         }
 
-        if then_value.shape.len() != else_value.shape.len() {
-            outputs.push(CfOutput::UnknownRank(then_value.dtype));
+        if then_value.shape().len() != else_value.shape().len() {
+            outputs.push(CfOutput::UnknownRank(then_value.dtype()));
             continue;
         }
 
         let shape = then_value
-            .shape
+            .shape()
             .iter()
-            .zip(&else_value.shape)
+            .zip(else_value.shape())
             .map(|(&then_dim, &else_dim)| match (then_dim, else_dim) {
                 (Dim::Static(then_size), Dim::Static(else_size)) if then_size == else_size => {
                     i64::try_from(then_size)
@@ -868,7 +868,7 @@ fn infer_if_outputs(
                 _ => interner.fresh_dim(),
             })
             .collect();
-        outputs.push(CfOutput::Typed(TypeInfo::new(then_value.dtype, shape)));
+        outputs.push(CfOutput::Typed(TypeInfo::new(then_value.dtype(), shape)));
     }
     outputs.resize_with(node.outputs.len(), || CfOutput::Unresolved);
 
@@ -1233,7 +1233,7 @@ fn body_parent_symbols(body: &Graph) -> HashSet<SymbolId> {
     let mut symbols = HashSet::new();
     for &vid in body.inputs() {
         if let Some(value) = body.try_value(vid) {
-            for dim in &value.shape {
+            for dim in value.shape() {
                 if let Dim::Symbolic(symbol) = dim {
                     symbols.insert(*symbol);
                 }
@@ -1275,14 +1275,14 @@ fn read_body_output(
     if !branch_output_is_resolved(body, output, resolved) {
         return match body.try_value(output) {
             Some(value) if body.value_type_is_known(output) => {
-                Err(CfOutput::UnknownRank(value.dtype))
+                Err(CfOutput::UnknownRank(value.dtype()))
             }
             _ => Err(CfOutput::Unresolved),
         };
     }
     let value = body.value(output);
-    let shape = map_body_shape(&value.shape, parent_symbols, interner);
-    Ok((value.dtype, shape))
+    let shape = map_body_shape(value.shape(), parent_symbols, interner);
+    Ok((value.dtype(), shape))
 }
 
 /// Map a `Loop` body's outputs `(cond_out, v_1..v_N, scan_1..scan_K)` onto the
@@ -1522,8 +1522,8 @@ fn seed_sources(
         if !graph.value_type_is_known(vid) || !graph.value_shape_is_known(vid) {
             continue;
         }
-        let shape: TypedShape = value.shape.iter().map(|&d| DimExpr::from(d)).collect();
-        types.insert(vid, TypeInfo::new(value.dtype, shape));
+        let shape: TypedShape = value.shape().iter().map(|&d| DimExpr::from(d)).collect();
+        types.insert(vid, TypeInfo::new(value.dtype(), shape));
     }
     // Initializers carry concrete data; capture their shape-data too.
     for (&vid, weight) in graph.initializers() {
@@ -1792,7 +1792,7 @@ fn seed_next_symbol(graph: &Graph) -> u32 {
         max = max.max(id);
     }
     for value in graph.values.values() {
-        for dim in &value.shape {
+        for dim in value.shape() {
             if let Dim::Symbolic(SymbolId(id)) = dim {
                 max = max.max(*id);
             }

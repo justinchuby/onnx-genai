@@ -32,11 +32,11 @@ pub(super) fn lower(graph: &mut Graph, node: &Node) -> Result<Node, String> {
             node.op_type
         ));
     };
-    let weight_type = graph.value(*weights).dtype;
+    let weight_type = graph.value(*weights).dtype();
     if !matches!(weight_type, DataType::Float32 | DataType::Float16)
-        || graph.value(*input).dtype != DataType::Float32
+        || graph.value(*input).dtype() != DataType::Float32
         || !matches!(
-            graph.value(*output).dtype,
+            graph.value(*output).dtype(),
             DataType::Float32 | DataType::Undefined
         )
     {

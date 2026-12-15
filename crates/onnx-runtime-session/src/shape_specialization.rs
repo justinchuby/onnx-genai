@@ -73,13 +73,13 @@ pub(super) fn apply(graph: &mut Graph, overrides: &[(String, usize, usize)]) -> 
     }
 
     for value in graph.values.values_mut() {
-        for dim in &mut value.shape {
-            if let Dim::Symbolic(symbol) = dim
-                && let Some(&extent) = bindings.get(symbol)
-            {
-                *dim = Dim::Static(extent);
-            }
-        }
+        value.map_shape_dims(|dim| match dim {
+            Dim::Symbolic(symbol) => bindings
+                .get(&symbol)
+                .copied()
+                .map_or(dim, Dim::Static),
+            other => other,
+        });
     }
     Ok(())
 }
@@ -104,10 +104,10 @@ mod tests {
         )
         .unwrap_err();
         assert!(error.to_string().contains("while another axis fixes"));
-        assert_eq!(graph.value(input).shape, [symbol]);
+        assert_eq!(graph.value(input).shape(), [symbol]);
 
         apply(&mut graph, &[("input".into(), 0, 3)]).unwrap();
-        assert_eq!(graph.value(input).shape, [Dim::Static(3)]);
-        assert_eq!(graph.value(output).shape, [Dim::Static(3)]);
+        assert_eq!(graph.value(input).shape(), [Dim::Static(3)]);
+        assert_eq!(graph.value(output).shape(), [Dim::Static(3)]);
     }
 }

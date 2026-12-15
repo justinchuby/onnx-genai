@@ -254,7 +254,7 @@ fn load(
         cast: None,
         shape_users: vec![],
     };
-    if graph.value(original).dtype != DataType::Float32 {
+    if graph.value(original).dtype() != DataType::Float32 {
         return Ok(result);
     }
     let Some(producer) = graph.value(original).producer else {
@@ -346,7 +346,7 @@ pub fn recognize(
     let Some(q) = source.inputs[0] else {
         return Ok(decline("Q is absent; bind the standard query operand"));
     };
-    if graph.value(q).dtype != DataType::Float32 {
+    if graph.value(q).dtype() != DataType::Float32 {
         return Ok(decline(
             "storage-aware Float32 accumulation requires a Float32 query; do not narrow or reinterpret it implicitly",
         ));
@@ -383,7 +383,7 @@ pub fn recognize(
     }
     if let Some(past) = source.inputs.get(5).copied().flatten()
         && let Some(current) = source.inputs.get(2).copied().flatten()
-        && graph.value(current).dtype != graph.value(past).dtype
+        && graph.value(current).dtype() != graph.value(past).dtype()
     {
         return Ok(decline(
             "the source standard Attention V/past_value T2 relationship is invalid; correct the source types before lowering",
@@ -399,13 +399,13 @@ pub fn recognize(
             }
             continue;
         };
-        if (slot == 1 || slot == 4) && graph.value(value).dtype != DataType::Float32 {
+        if (slot == 1 || slot == 4) && graph.value(value).dtype() != DataType::Float32 {
             return Ok(decline(
                 "the source standard Attention Q/K/cache T1 relationship is invalid; storage lowering must not legalize a malformed source operator",
             ));
         }
         let found = load(graph, session, value)?;
-        let dtype = graph.value(found.stored).dtype;
+        let dtype = graph.value(found.stored).dtype();
         if !matches!(
             dtype,
             DataType::Float32 | DataType::Float16 | DataType::BFloat16
@@ -421,7 +421,7 @@ pub fn recognize(
         if let (Some(a), Some(b)) = (
             replacement.inputs.get(current).copied().flatten(),
             replacement.inputs.get(past).copied().flatten(),
-        ) && graph.value(a).dtype != graph.value(b).dtype
+        ) && graph.value(a).dtype() != graph.value(b).dtype()
         {
             return Ok(decline(
                 "current/past storage dtypes differ; preserve a single representation per cache",
@@ -431,7 +431,7 @@ pub fn recognize(
     if compute == KvComputePrecision::Storage
         && loads
             .iter()
-            .all(|load| graph.value(load.stored).dtype == DataType::Float32)
+            .all(|load| graph.value(load.stored).dtype() == DataType::Float32)
     {
         return Ok(decline(
             "there is no low-precision storage boundary or explicit temporary-precision policy; retain the existing Float32 attention fast path",
@@ -449,13 +449,13 @@ pub fn recognize(
         let Some(original) = source.inputs[input] else {
             continue;
         };
-        if graph.value(value).tensor_dtype() != Some(graph.value(original).dtype) {
+        if graph.value(value).tensor_dtype() != Some(graph.value(original).dtype()) {
             return Ok(decline(
                 "source present-cache dtype violates its standard input/cache relationship; correct source output type metadata before lowering",
             ));
         }
-        let dtype = graph.value(stored).dtype;
-        if graph.value(value).dtype == dtype {
+        let dtype = graph.value(stored).dtype();
+        if graph.value(value).dtype() == dtype {
             continue;
         }
         if graph.outputs().contains(&value) {
@@ -557,7 +557,7 @@ mod tests {
     use crate::{NodeId, static_shape};
 
     fn cast(graph: &mut Graph, input: ValueId, dtype: DataType) -> (ValueId, NodeId) {
-        let output = graph.create_value(dtype, graph.value(input).shape.clone());
+        let output = graph.create_value(dtype, graph.value(input).shape().to_vec());
         let mut node = Node::new(NodeId(0), "Cast", vec![Some(input)], vec![output]);
         node.attributes
             .insert("to".into(), Attribute::Int(dtype as i64));
@@ -690,7 +690,7 @@ mod tests {
         let rounded = f.graph.node(load).inputs[0].unwrap();
         let source = f
             .graph
-            .create_value(DataType::Float32, f.graph.value(rounded).shape.clone());
+            .create_value(DataType::Float32, f.graph.value(rounded).shape().to_vec());
         let mut inputs = f.graph.inputs().to_vec();
         inputs.retain(|value| *value != rounded);
         f.graph.set_inputs(inputs);
@@ -745,7 +745,7 @@ mod tests {
         let mut outputs = f.graph.outputs().to_vec();
         outputs.retain(|value| *value != f.wide_present);
         f.graph.set_outputs(outputs);
-        f.graph.value_mut(f.past).dtype = DataType::BFloat16;
+        f.graph.value_mut(f.past).set_dtype(DataType::BFloat16);
         let session = MatchSession::new(&f.graph).unwrap();
         assert!(matches!(
             recognize(&f.graph, &session, f.attention, KvComputePrecision::Storage).unwrap(),
@@ -775,13 +775,13 @@ mod tests {
             KvComputePrecision::Float16
         );
         assert_eq!(
-            f.graph.value(node.inputs[4].unwrap()).dtype,
+            f.graph.value(node.inputs[4].unwrap()).dtype(),
             DataType::Float32
         );
 
         let mut f = fixture(DataType::Float16);
         let key = f.graph.node(f.attention).inputs[1].unwrap();
-        f.graph.value_mut(key).dtype = DataType::Float16;
+        f.graph.value_mut(key).set_dtype(DataType::Float16);
         let session = MatchSession::new(&f.graph).unwrap();
         assert!(matches!(
             recognize(&f.graph, &session, f.attention, KvComputePrecision::Float16).unwrap(),

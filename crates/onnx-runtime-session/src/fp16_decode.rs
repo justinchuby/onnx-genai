@@ -142,12 +142,12 @@ fn retype_float_values(graph: &mut Graph) {
     let float_values: Vec<ValueId> = graph
         .values
         .iter()
-        .filter(|(_, value)| value.dtype == DataType::Float32)
+        .filter(|(_, value)| value.tensor_dtype() == Some(DataType::Float32))
         .map(|(id, _)| id)
         .collect();
     for id in float_values {
         if let Some(value) = graph.values.get_mut(id) {
-            value.dtype = DataType::Float16;
+            value.set_dtype(DataType::Float16);
         }
     }
 }

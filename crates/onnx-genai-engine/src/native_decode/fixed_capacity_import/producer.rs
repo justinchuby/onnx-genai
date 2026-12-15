@@ -117,7 +117,7 @@ impl CapacityPair {
                 let shape = |index: usize| {
                     node.inputs.get(index).copied().flatten().map(|value| {
                         let value = graph.value(value);
-                        (value.dtype, value.shape.clone())
+                        (value.dtype(), value.shape().to_vec())
                     }).filter(|(dtype, shape)| *dtype == DataType::Float32 && shape.len() == 4)
                     .map(|(_, shape)| shape)
                     .ok_or_else(|| format!("QK control requires rank-four Float32 Attention input {index} at {id:?}"))

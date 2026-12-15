@@ -85,7 +85,7 @@ fn standard(graph: &Graph, node: &Node, op: &str, since: u64) -> bool {
 
 fn shape(graph: &Graph, id: ValueId) -> Option<Vec<usize>> {
     let info = graph.value(id);
-    if info.dtype != DataType::Float32 {
+    if info.dtype() != DataType::Float32 {
         return None;
     }
     as_static_shape(info.tensor_shape()?)
@@ -751,7 +751,7 @@ pub(super) fn projection_tail(
     if shape(graph, *projected)? != flat_shape
         || shape(graph, *residual)? != flat_shape
         || shape(graph, *x)? != x_shape
-        || graph.value(*weights).dtype != dtype
+        || graph.value(*weights).dtype() != dtype
     {
         return None;
     }
@@ -1279,7 +1279,7 @@ fn stream_slice_bounds(
         || tensor(graph, output).ok()?.shape() != [1, 1, 1, end - start]
         || [source, sliced, output]
             .into_iter()
-            .any(|id| graph.value(id).dtype != DataType::Float32)
+            .any(|id| graph.value(id).dtype() != DataType::Float32)
     {
         return None;
     }
@@ -1382,7 +1382,7 @@ impl OptimizationPass for FuseProjectionSlices {
                         swish_node,
                         graph.effective_opset(swish_node).unwrap_or(0),
                     ) != Some(1.0)
-                    || graph.value(normalized).dtype != DataType::Float32
+                    || graph.value(normalized).dtype() != DataType::Float32
                     || tensor(graph, normalized).ok().map(|t| t.shape())
                         != tensor(graph, divided_val).ok().map(|t| t.shape())
                 {
@@ -1457,8 +1457,8 @@ impl OptimizationPass for FuseProjectionSlices {
             };
             if t_end - t_start != 4
                 || tensor(graph, gate).ok().map(|t| t.shape()) != Some([1, 1, 1, 4])
-                || graph.value(sig_val).dtype != DataType::Float32
-                || graph.value(gate).dtype != DataType::Float32
+                || graph.value(sig_val).dtype() != DataType::Float32
+                || graph.value(gate).dtype() != DataType::Float32
             {
                 continue;
             }

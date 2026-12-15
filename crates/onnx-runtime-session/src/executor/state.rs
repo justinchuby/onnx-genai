@@ -2172,7 +2172,7 @@ pub(super) fn is_decode_growth_transition(
 }
 
 /// True iff `shape` references any symbol in `symbols`.
-pub(super) fn shape_references_any(shape: &Shape, symbols: &HashSet<SymbolId>) -> bool {
+pub(super) fn shape_references_any(shape: &[Dim], symbols: &HashSet<SymbolId>) -> bool {
     shape
         .iter()
         .any(|d| matches!(d, Dim::Symbolic(s) if symbols.contains(s)))

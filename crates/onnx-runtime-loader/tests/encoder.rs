@@ -377,10 +377,10 @@ fn round_trip_structural_and_byte_exact() {
     // A symbolic input dim ("batch") survives as symbolic; the static dim stays.
     let x1 = graph2.value(graph2.inputs()[0]);
     assert!(
-        matches!(x1.shape[0], Dim::Symbolic(_)),
+        matches!(x1.shape()[0], Dim::Symbolic(_)),
         "batch stays symbolic"
     );
-    assert_eq!(x1.shape[1], Dim::Static(4));
+    assert_eq!(x1.shape()[1], Dim::Static(4));
 
     // EPContext attributes: opaque blob byte-exact, and every attribute kind
     // survives with its value.

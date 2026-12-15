@@ -649,7 +649,7 @@ fn mlx_compiled_retraces_release_each_step_while_plan_remains_live() {
     // Identity/view values after the TranslationContext wrappers disappear.
     let y = graph.outputs()[0];
     let mirror =
-        graph.create_named_value("mirror", DataType::Float32, graph.value(y).shape.clone());
+        graph.create_named_value("mirror", DataType::Float32, graph.value(y).shape().to_vec());
     let mut identity = Node::new(NodeId(1), "Identity", vec![Some(y)], vec![mirror]);
     identity.name = "shared_projection_view".into();
     graph.opset_imports.insert(String::new(), 29);
@@ -856,7 +856,7 @@ fn check_mlx_immutable_source_import(compiled: bool) {
     // Identity/view values after the TranslationContext wrappers disappear.
     let y = graph.outputs()[0];
     let mirror =
-        graph.create_named_value("mirror", DataType::Float32, graph.value(y).shape.clone());
+        graph.create_named_value("mirror", DataType::Float32, graph.value(y).shape().to_vec());
     let mut identity = Node::new(NodeId(1), "Identity", vec![Some(y)], vec![mirror]);
     identity.name = "shared_projection_view".into();
     graph.opset_imports.insert(String::new(), 29);
@@ -1612,7 +1612,7 @@ fn mlx_fixed_mapped_initializer_import_retains_original_owner_across_retraces() 
         ],
     );
     let w = graph.create_named_value("w", DataType::Float32, static_shape([32]));
-    let y = graph.create_named_value("y", DataType::Float32, graph.value(x).shape.clone());
+    let y = graph.create_named_value("y", DataType::Float32, graph.value(x).shape().to_vec());
     graph.add_input(x);
     graph.add_output(y);
     graph.set_initializer(

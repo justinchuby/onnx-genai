@@ -33,9 +33,9 @@ fn scalar_condition(session: &InferenceSession, name: &str) {
         .iter()
         .find(|(_, v)| v.name.as_deref() == Some(name))
         .unwrap();
-    assert_eq!(value.dtype, DataType::Bool);
+    assert_eq!(value.dtype(), DataType::Bool);
     assert!(
-        value.shape.is_empty(),
+        value.shape().is_empty(),
         "ONNX If/Loop condition is Bool scalar [], never a fabricated [1]"
     );
 }

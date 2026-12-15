@@ -188,7 +188,7 @@ fn max_value_raw(graph: &Graph) -> u32 {
 fn static_dims(graph: &Graph, value: ValueId) -> Option<Vec<usize>> {
     graph
         .try_value(value)?
-        .shape
+        .shape()
         .iter()
         .map(|d| match d {
             Dim::Static(n) => Some(*n),

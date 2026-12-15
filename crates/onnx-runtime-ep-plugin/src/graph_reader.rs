@@ -716,7 +716,7 @@ impl OutboundGraphReader {
         }
         let value = self.graph.value(id);
         let dims = onnx_runtime_ir::as_static_shape(value.tensor_shape()?)?;
-        (Self::weight_layout(value.dtype, dims)?.bytes != 0).then_some(())
+        (Self::weight_layout(value.dtype(), dims)?.bytes != 0).then_some(())
     }
 
     fn weight_layout(dtype: DataType, dims: Vec<usize>) -> Option<MetadataLayout> {
@@ -771,7 +771,7 @@ impl OutboundGraphReader {
             let layout = value
                 .tensor_shape()
                 .and_then(|shape| onnx_runtime_ir::as_static_shape(shape))
-                .and_then(|dims| Self::weight_layout(value.dtype, dims))
+                .and_then(|dims| Self::weight_layout(value.dtype(), dims))
                 .ok_or_else(|| {
                     format!("initializer '{name}' has an invalid device weight layout")
                 })?;
@@ -1615,10 +1615,10 @@ impl OutboundGraphReader {
                 continue;
             };
             let metadata = graph.value(value);
-            let dims = onnx_runtime_ir::as_static_shape(&metadata.shape).ok_or_else(|| format!("body initializer '{name}' has symbolic dimensions; provide its static storage shape"))?;
+            let dims = onnx_runtime_ir::as_static_shape(metadata.shape()).ok_or_else(|| format!("body initializer '{name}' has symbolic dimensions; provide its static storage shape"))?;
             let weight = if can_read_external {
                 unsafe {
-                    Self::read_external_initializer_ref(api, source, info, metadata.dtype, &dims)
+                    Self::read_external_initializer_ref(api, source, info, metadata.dtype(), &dims)
                 }
                 .map_err(|reason| format!("body initializer '{name}': {reason}"))?
             } else {
@@ -1629,7 +1629,7 @@ impl OutboundGraphReader {
             graph.set_initializer(
                 value,
                 weight.unwrap_or_else(|| onnx_runtime_ir::WeightRef::Unresolved {
-                    dtype: metadata.dtype,
+                    dtype: metadata.dtype(),
                     dims,
                 }),
             );

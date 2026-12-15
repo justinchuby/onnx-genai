@@ -174,9 +174,9 @@ fn if_branch_inference_binds_lexically_captured_outer_value() {
         .infer_graph(&mut graph, &opsets, MergePolicy::Permissive)
         .expect("infer If with lexical capture");
 
-    assert_eq!(graph.value(output).dtype, DataType::Float16);
+    assert_eq!(graph.value(output).dtype(), DataType::Float16);
     assert_eq!(
-        graph.value(output).shape,
+        graph.value(output).shape(),
         vec![Dim::Static(2), Dim::Static(3)]
     );
 }
@@ -220,21 +220,21 @@ fn nested_if_captures_prior_outer_node_output() {
         .expect("infer doubly nested If with lexical capture");
 
     let expected_shape = vec![Dim::Static(2), Dim::Static(3)];
-    assert_eq!(graph.value(output).dtype, DataType::Float16);
-    assert_eq!(graph.value(output).shape, expected_shape);
+    assert_eq!(graph.value(output).dtype(), DataType::Float16);
+    assert_eq!(graph.value(output).shape(), expected_shape);
 
     for outer_attr in ["then_branch", "else_branch"] {
         let outer_branch = &graph.subgraphs[&(if_node, outer_attr.into())];
         let nested_if = NodeId(0);
         let nested_output = outer_branch.outputs()[0];
-        assert_eq!(outer_branch.value(nested_output).dtype, DataType::Float16);
-        assert_eq!(outer_branch.value(nested_output).shape, expected_shape);
+        assert_eq!(outer_branch.value(nested_output).dtype(), DataType::Float16);
+        assert_eq!(outer_branch.value(nested_output).shape(), expected_shape);
 
         for inner_attr in ["then_branch", "else_branch"] {
             let inner_branch = &outer_branch.subgraphs[&(nested_if, inner_attr.into())];
             let inner_output = inner_branch.outputs()[0];
-            assert_eq!(inner_branch.value(inner_output).dtype, DataType::Float16);
-            assert_eq!(inner_branch.value(inner_output).shape, expected_shape);
+            assert_eq!(inner_branch.value(inner_output).dtype(), DataType::Float16);
+            assert_eq!(inner_branch.value(inner_output).shape(), expected_shape);
         }
     }
 }
@@ -249,16 +249,16 @@ fn if_branch_local_symbols_merge_to_fresh_parent_symbol() {
         .infer_graph(&mut graph, &opsets, MergePolicy::Permissive)
         .expect("infer If with independent branch symbols");
 
-    let [Dim::Static(1), Dim::Symbolic(merged)] = graph.value(output).shape.as_slice() else {
+    let [Dim::Static(1), Dim::Symbolic(merged)] = graph.value(output).shape() else {
         panic!("expected [1, fresh_symbol] output shape");
     };
     let if_node = graph.node(NodeId(0));
     let then_branch = &graph.subgraphs[&(if_node.id, "then_branch".into())];
     let else_branch = &graph.subgraphs[&(if_node.id, "else_branch".into())];
-    let Dim::Symbolic(then_symbol) = then_branch.value(then_branch.outputs()[0]).shape[1] else {
+    let Dim::Symbolic(then_symbol) = then_branch.value(then_branch.outputs()[0]).shape()[1] else {
         panic!("expected then-branch local symbol");
     };
-    let Dim::Symbolic(else_symbol) = else_branch.value(else_branch.outputs()[0]).shape[1] else {
+    let Dim::Symbolic(else_symbol) = else_branch.value(else_branch.outputs()[0]).shape()[1] else {
         panic!("expected else-branch local symbol");
     };
     assert_eq!(
@@ -296,7 +296,7 @@ fn if_captured_symbol_maps_back_to_parent_namespace() {
         .expect("infer If with captured parent symbol");
 
     assert_eq!(
-        graph.value(output).shape,
+        graph.value(output).shape(),
         vec![Dim::Symbolic(batch), Dim::Static(3)]
     );
 }
@@ -314,7 +314,7 @@ fn if_equal_concrete_branch_dims_stay_concrete() {
         .infer_graph(&mut graph, &opsets, MergePolicy::Permissive)
         .expect("infer If with equal concrete dimensions");
 
-    assert_eq!(graph.value(output).shape, vec![Dim::Static(7)]);
+    assert_eq!(graph.value(output).shape(), vec![Dim::Static(7)]);
 }
 
 #[test]
@@ -334,7 +334,7 @@ fn if_fewer_declared_outputs_infers_paired_outputs_and_ignores_branch_extras() {
         .infer_graph(&mut graph, &opsets, MergePolicy::Permissive)
         .expect("extra branch outputs must be ignored");
 
-    assert_eq!(graph.value(outputs[0]).shape, vec![Dim::Static(7)]);
+    assert_eq!(graph.value(outputs[0]).shape(), vec![Dim::Static(7)]);
 }
 
 #[test]
@@ -351,7 +351,7 @@ fn if_more_declared_outputs_leaves_unpaired_outputs_unresolved() {
         .infer_graph(&mut graph, &opsets, MergePolicy::Permissive)
         .expect("missing branch outputs must leave node outputs unresolved");
 
-    assert_eq!(graph.value(outputs[0]).shape, vec![Dim::Static(7)]);
+    assert_eq!(graph.value(outputs[0]).shape(), vec![Dim::Static(7)]);
     assert!(report.resolved.contains(&outputs[0]));
     assert!(report.unresolved.contains(&outputs[1]));
     assert!(report.unresolved.contains(&outputs[2]));
@@ -371,7 +371,7 @@ fn assert_if_rank_mismatch_is_dynamic(then_rank: usize, else_rank: usize) {
         .infer_graph(&mut graph, &opsets, MergePolicy::Permissive)
         .expect("branch rank mismatch must produce a dynamic-rank output");
 
-    assert_eq!(graph.value(output).dtype, DataType::Float16);
+    assert_eq!(graph.value(output).dtype(), DataType::Float16);
     assert!(graph.value_type_is_known(output));
     assert!(!graph.value_shape_is_known(output));
     assert!(report.unresolved.contains(&output));
@@ -547,7 +547,7 @@ fn control_flow_tensor_dtypes_are_not_schema_opset_gated() {
                 .unwrap_or_else(|error| {
                     panic!("{op}-18 must admit implemented {dtype:?}: {error}")
                 });
-            assert_eq!(graph.value(output).dtype, dtype);
+            assert_eq!(graph.value(output).dtype(), dtype);
         }
     }
 }
@@ -614,7 +614,7 @@ fn unresolved_if_output_preserves_a_known_declared_dtype() {
     assert!(report.unresolved.contains(&output));
     assert!(graph.value_type_is_known(output));
     assert!(!graph.value_shape_is_known(output));
-    assert_eq!(graph.value(output).dtype, DataType::Float8E4M3FN);
+    assert_eq!(graph.value(output).dtype(), DataType::Float8E4M3FN);
 }
 
 /// Build a small graph exercising symbolic-batch propagation through
@@ -687,7 +687,7 @@ fn symbolic_batch_survives_matmul_add_reshape() {
     );
 
     // m = [N, 8, 768]; a = [N, 8, 768]; r = [N, 8, 12, 64] with N symbolic.
-    let m_shape = g.value(m).shape.clone();
+    let m_shape = g.value(m).shape().to_vec();
     assert!(
         matches!(m_shape[0], Dim::Symbolic(_)),
         "batch stayed symbolic in MatMul"
@@ -695,7 +695,7 @@ fn symbolic_batch_survives_matmul_add_reshape() {
     assert_eq!(m_shape[1], Dim::Static(8));
     assert_eq!(m_shape[2], Dim::Static(768));
 
-    let r_shape = g.value(r).shape.clone();
+    let r_shape = g.value(r).shape().to_vec();
     assert_eq!(r_shape.len(), 4);
     assert!(
         matches!(r_shape[0], Dim::Symbolic(_)),
@@ -774,7 +774,7 @@ fn shape_data_chain_drives_reshape() {
     );
 
     // Reshape target = [N, 512] -> output [N, 512] with N symbolic.
-    let out_shape = g.value(out).shape.clone();
+    let out_shape = g.value(out).shape().to_vec();
     assert_eq!(out_shape.len(), 2);
     assert_eq!(out_shape[0], Dim::Symbolic(n_sym));
     assert_eq!(out_shape[1], Dim::Static(512));
@@ -857,14 +857,14 @@ fn dynamic_slice_extent_flows_through_unsqueeze_and_broadcast() {
         .infer_graph(&mut graph, &opsets, MergePolicy::Permissive)
         .unwrap();
 
-    let sliced_shape = graph.value(sliced).shape.clone();
+    let sliced_shape = graph.value(sliced).shape().to_vec();
     assert_eq!(sliced_shape.len(), 2);
     assert_eq!(sliced_shape[0], Dim::Static(2));
     let Dim::Symbolic(dynamic_extent) = sliced_shape[1] else {
         panic!("dynamic Slice end must produce a symbolic extent");
     };
     assert_eq!(
-        graph.value(unsqueezed).shape,
+        graph.value(unsqueezed).shape(),
         vec![
             Dim::Static(2),
             Dim::Symbolic(dynamic_extent),
@@ -872,7 +872,7 @@ fn dynamic_slice_extent_flows_through_unsqueeze_and_broadcast() {
         ]
     );
     assert_eq!(
-        graph.value(compared).shape,
+        graph.value(compared).shape(),
         vec![
             Dim::Static(2),
             Dim::Symbolic(dynamic_extent),
@@ -908,7 +908,7 @@ fn unsqueeze_with_runtime_axes_preserves_known_output_rank() {
         .infer_graph(&mut graph, &opsets, MergePolicy::Permissive)
         .unwrap();
 
-    let output_shape = &graph.value(output).shape;
+    let output_shape = &graph.value(output).shape();
     assert_eq!(output_shape.len(), 4);
     assert!(
         output_shape
@@ -959,7 +959,7 @@ fn declared_intermediate_shape_drives_downstream_gather() {
         .expect("infer Gather from declared intermediate value_info");
 
     assert_eq!(
-        graph.value(output).shape,
+        graph.value(output).shape(),
         vec![Dim::Static(1), Dim::Static(8), Dim::Static(32)]
     );
 }
@@ -1009,16 +1009,16 @@ fn skip_simplified_layer_norm_resolves_outputs_without_value_info() {
         "unresolved: {:?}",
         report.unresolved
     );
-    assert_eq!(graph.value(output).shape, input_shape);
-    assert_eq!(graph.value(input_skip_bias_sum).shape, input_shape);
-    assert_eq!(graph.value(output).dtype, DataType::Float16);
-    assert_eq!(graph.value(input_skip_bias_sum).dtype, DataType::Float16);
+    assert_eq!(graph.value(output).shape(), input_shape);
+    assert_eq!(graph.value(input_skip_bias_sum).shape(), input_shape);
+    assert_eq!(graph.value(output).dtype(), DataType::Float16);
+    assert_eq!(graph.value(input_skip_bias_sum).dtype(), DataType::Float16);
     assert_eq!(
-        graph.value(mean).shape,
+        graph.value(mean).shape(),
         vec![Dim::Static(2), Dim::Static(8), Dim::Static(1)]
     );
     assert_eq!(
-        graph.value(inv_std_var).shape,
+        graph.value(inv_std_var).shape(),
         vec![Dim::Static(2), Dim::Static(8), Dim::Static(1)]
     );
 }
@@ -1108,14 +1108,14 @@ fn loop_static_trip_count_stacks_scan_output_and_propagates_carried_shape() {
 
     // Loop-carried final keeps the body carried-output shape.
     assert_eq!(
-        graph.value(carried_out).shape,
+        graph.value(carried_out).shape(),
         vec![Dim::Static(2), Dim::Static(3)]
     );
-    assert_eq!(graph.value(carried_out).dtype, DataType::Float32);
+    assert_eq!(graph.value(carried_out).dtype(), DataType::Float32);
     // Scan output gains a leading trip-count axis. The trip count is symbolic
     // even for a static `M`, because `cond` can early-exit; execution computes
     // the true extent and eager buffer planning must not over-reserve `M` slots.
-    let shape = &graph.value(scan).shape;
+    let shape = &graph.value(scan).shape();
     assert!(
         matches!(shape[0], Dim::Symbolic(_)),
         "trip count must produce a symbolic leading dim, got {shape:?}"
@@ -1134,10 +1134,10 @@ fn loop_dynamic_trip_count_uses_symbolic_leading_scan_dim() {
         .expect("infer Loop with dynamic trip count");
 
     assert_eq!(
-        graph.value(carried_out).shape,
+        graph.value(carried_out).shape(),
         vec![Dim::Static(2), Dim::Static(3)]
     );
-    let shape = &graph.value(scan).shape;
+    let shape = &graph.value(scan).shape();
     assert!(
         matches!(shape[0], Dim::Symbolic(_)),
         "unknown trip count must produce a symbolic leading dim, got {shape:?}"
@@ -1188,10 +1188,10 @@ fn loop_preserves_symbolic_carried_dimension_through_the_body() {
         .expect("infer Loop with symbolic carried dim");
 
     assert_eq!(
-        graph.value(carried_out).shape,
+        graph.value(carried_out).shape(),
         vec![Dim::Symbolic(batch), Dim::Static(3)]
     );
-    let shape = &graph.value(scan).shape;
+    let shape = &graph.value(scan).shape();
     assert!(
         matches!(shape[0], Dim::Symbolic(_)),
         "trip count must produce a symbolic leading dim, got {shape:?}"
@@ -1288,9 +1288,9 @@ fn scan_strips_input_axis_and_reinserts_output_axis() {
         .expect("infer Scan");
 
     // Final state keeps its shape; scan output re-gains the sequence axis (6).
-    assert_eq!(graph.value(state_out).shape, vec![Dim::Static(2)]);
+    assert_eq!(graph.value(state_out).shape(), vec![Dim::Static(2)]);
     assert_eq!(
-        graph.value(scan_out).shape,
+        graph.value(scan_out).shape(),
         vec![Dim::Static(6), Dim::Static(4)]
     );
 }
@@ -1312,10 +1312,10 @@ fn scan_honours_non_default_input_and_output_axes() {
         .infer_graph(&mut graph, &opsets, MergePolicy::Permissive)
         .expect("infer Scan with custom axes");
 
-    assert_eq!(graph.value(state_out).shape, vec![Dim::Static(2)]);
+    assert_eq!(graph.value(state_out).shape(), vec![Dim::Static(2)]);
     // Per-iteration slice is [4]; the sequence axis (6) is inserted at axis 1.
     assert_eq!(
-        graph.value(scan_out).shape,
+        graph.value(scan_out).shape(),
         vec![Dim::Static(4), Dim::Static(6)]
     );
 }
@@ -1431,15 +1431,15 @@ fn scan_two_scan_inputs_strip_and_reinsert_per_input_axes() {
         .expect("infer Scan with two scan inputs");
 
     // Final state keeps its shape.
-    assert_eq!(graph.value(outs[0]).shape, vec![Dim::Static(2)]);
+    assert_eq!(graph.value(outs[0]).shape(), vec![Dim::Static(2)]);
     // scan_a_out: per-iter [4], sequence axis (5) re-inserted at output axis 0.
     assert_eq!(
-        graph.value(outs[1]).shape,
+        graph.value(outs[1]).shape(),
         vec![Dim::Static(5), Dim::Static(4)]
     );
     // scan_b_out: per-iter [3], sequence axis (5) re-inserted at output axis 1.
     assert_eq!(
-        graph.value(outs[2]).shape,
+        graph.value(outs[2]).shape(),
         vec![Dim::Static(3), Dim::Static(5)]
     );
 }
@@ -1525,15 +1525,15 @@ fn loop_multiple_carried_and_scan_outputs_share_one_trip_count() {
 
     // Both loop-carried finals keep their seeded operand shapes.
     assert_eq!(
-        graph.value(outs[0]).shape,
+        graph.value(outs[0]).shape(),
         vec![Dim::Static(2), Dim::Static(3)]
     );
-    assert_eq!(graph.value(outs[1]).shape, vec![Dim::Static(4)]);
+    assert_eq!(graph.value(outs[1]).shape(), vec![Dim::Static(4)]);
 
     // Each scan output gains a symbolic leading trip-count axis over its
     // per-iteration body shape.
-    let scan1 = graph.value(outs[2]).shape.clone();
-    let scan2 = graph.value(outs[3]).shape.clone();
+    let scan1 = graph.value(outs[2]).shape().to_vec();
+    let scan2 = graph.value(outs[3]).shape().to_vec();
     assert!(matches!(scan1[0], Dim::Symbolic(_)), "scan1 {scan1:?}");
     assert!(matches!(scan2[0], Dim::Symbolic(_)), "scan2 {scan2:?}");
     assert_eq!(scan1[1..], [Dim::Static(2), Dim::Static(3)]);
@@ -1613,10 +1613,10 @@ fn loop_body_with_nested_if_resolves_through_both_subgraph_levels() {
         .expect("infer nested Loop/If");
 
     assert_eq!(
-        graph.value(carried_out).shape,
+        graph.value(carried_out).shape(),
         vec![Dim::Static(2), Dim::Static(3)]
     );
-    let shape = &graph.value(scan).shape;
+    let shape = &graph.value(scan).shape();
     assert!(
         matches!(shape[0], Dim::Symbolic(_)),
         "trip count must produce a symbolic leading dim, got {shape:?}"
@@ -1668,8 +1668,8 @@ fn tensor_only_path_is_byte_identical_after_container_type_model() {
 
     let expected = vec![Dim::Symbolic(batch), Dim::Static(5)];
     for value in [mm, add, y] {
-        assert_eq!(graph.value(value).dtype, DataType::Float32);
-        assert_eq!(graph.value(value).shape, expected, "value {value:?}");
+        assert_eq!(graph.value(value).dtype(), DataType::Float32);
+        assert_eq!(graph.value(value).shape(), expected, "value {value:?}");
     }
 }
 
@@ -2503,7 +2503,7 @@ fn broadcast_keeps_anonymous_cardinality_independent_for_matmul_batch_dims() {
         .infer_graph(&mut graph, &opsets, MergePolicy::Permissive)
         .expect("infer MatMul with an anonymous batch dim");
 
-    let shape = &graph.value(out).shape;
+    let shape = &graph.value(out).shape();
     assert_eq!(shape[1..], [Dim::Static(8), Dim::Static(32)]);
     let fresh = sole_symbol(&shape[0]);
     assert_ne!(fresh, a);
@@ -2546,7 +2546,7 @@ fn broadcast_of_two_named_dims_stays_unknown_for_matmul_batch_dims() {
 
     // `a` and `b` are separately declared dims: either may be the 1 that
     // broadcasts up, so naming the result after either one would be a guess.
-    let shape = &graph.value(out).shape;
+    let shape = &graph.value(out).shape();
     assert_eq!(shape[1..], [Dim::Static(8), Dim::Static(32)]);
     let fresh = sole_symbol(&shape[0]);
     assert!(
@@ -2599,7 +2599,7 @@ fn equality_records_symbol_unification_for_concat_non_concat_axes() {
         .expect("infer Concat with distinct symbolic non-concat dims");
 
     assert_eq!(
-        graph.value(out).shape,
+        graph.value(out).shape(),
         vec![Dim::Symbolic(a), Dim::Static(8)],
         "Concat output non-concat axis must re-bind the anonymous dim to the named one"
     );
@@ -2654,7 +2654,7 @@ fn rank_mismatched_matmul_does_not_collapse_sequence_onto_batch() {
         .infer_graph(&mut graph, &opsets, MergePolicy::Permissive)
         .expect("infer rank-mismatched MatMul");
 
-    let shape = &graph.value(out).shape;
+    let shape = &graph.value(out).shape();
     assert_eq!(
         shape[0],
         Dim::Symbolic(batch),

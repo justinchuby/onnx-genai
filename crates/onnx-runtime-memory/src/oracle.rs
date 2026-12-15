@@ -31,12 +31,12 @@ pub fn static_size_oracle(graph: &Graph) -> impl Fn(ValueId) -> Option<usize> + 
 /// element count becomes `None` rather than a wrapped under-count.
 pub fn static_size(graph: &Graph, value: ValueId) -> Option<usize> {
     let val = graph.try_value(value)?;
-    let dims = as_static_shape(&val.shape)?;
+    let dims = as_static_shape(val.shape())?;
     let mut numel: usize = 1;
     for d in dims {
         numel = numel.checked_mul(d)?;
     }
-    val.dtype.checked_storage_bytes(numel)
+    val.dtype().checked_storage_bytes(numel)
 }
 
 /// A size oracle that resolves symbolic dimensions to caller-supplied **upper
@@ -72,12 +72,12 @@ pub fn bounded_size(
 ) -> Option<usize> {
     let val = graph.try_value(value)?;
     let mut numel: usize = 1;
-    for dim in &val.shape {
+    for dim in val.shape() {
         let extent = match *dim {
             Dim::Static(extent) => extent,
             Dim::Symbolic(symbol) => *bounds.get(&symbol)?,
         };
         numel = numel.checked_mul(extent)?;
     }
-    val.dtype.checked_storage_bytes(numel)
+    val.dtype().checked_storage_bytes(numel)
 }

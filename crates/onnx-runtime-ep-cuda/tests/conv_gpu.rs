@@ -157,9 +157,9 @@ fn run_model(
     let w_id = node.inputs[1].unwrap();
     let b_id = node.inputs[2].unwrap();
     let y_id = node.outputs[0].unwrap();
-    let x_shape = as_static_shape(&graph.value(x_id).shape).unwrap();
-    let y_shape = as_static_shape(&graph.value(y_id).shape).unwrap();
-    let dtype = graph.value(x_id).dtype;
+    let x_shape = as_static_shape(&graph.value(x_id).shape()).unwrap();
+    let y_shape = as_static_shape(&graph.value(y_id).shape()).unwrap();
+    let dtype = graph.value(x_id).dtype();
     let WeightRef::Inline(w) = &graph.initializers()[&w_id] else {
         panic!("test weight must be inline")
     };

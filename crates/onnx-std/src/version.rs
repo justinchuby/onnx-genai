@@ -513,7 +513,7 @@ impl OpAdapter for Softmax12To13Adapter {
         }
 
         let input_value = graph.value(input);
-        let dtype = input_value.dtype;
+        let dtype = input_value.dtype();
         let shape_value = graph.create_value(DataType::Int64, vec![Dim::Static(rank)]);
         let flattened = graph.create_value(dtype, Vec::new());
         let intermediate = graph.create_value(dtype, Vec::new());
@@ -916,14 +916,14 @@ since_version: 5
 
         crate::infer_shapes(&mut model).unwrap();
         assert_eq!(
-            model.graph.value(flattened_output).shape,
+            model.graph.value(flattened_output).shape(),
             static_shape([2, 12])
         );
         assert_eq!(
-            model.graph.value(converted_output).shape,
+            model.graph.value(converted_output).shape(),
             static_shape([2, 12])
         );
-        assert_eq!(model.graph.value(output).shape, static_shape([2, 3, 4]));
+        assert_eq!(model.graph.value(output).shape(), static_shape([2, 3, 4]));
     }
 
     #[test]

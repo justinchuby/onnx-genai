@@ -679,8 +679,8 @@ pub(super) fn plugin_fused_output_shapes(
                             slot,
                             value,
                             metadata.name.as_deref(),
-                            metadata.dtype,
-                            &metadata.shape,
+                            metadata.dtype(),
+                            metadata.shape(),
                             resolved.get(&value),
                             data.is_some_and(|data| shape_data_as_i64(data).is_some()),
                             data.is_some_and(|data| data.float_elems.is_some()),
@@ -691,7 +691,7 @@ pub(super) fn plugin_fused_output_shapes(
         });
         let declared = value.map(|value| {
             let metadata = shape_graph.value(value);
-            (value, metadata.name.as_deref(), &metadata.shape)
+            (value, metadata.name.as_deref(), metadata.shape())
         });
         eprintln!(
             "[onnx-genai-profile] plugin shape replay failed: boundary=#{} '{}' {}::{}; \
@@ -716,7 +716,7 @@ pub(super) fn plugin_fused_output_shapes(
     for (index, &value) in shape_graph.inputs().iter().enumerate() {
         let shape = input_shapes.get(index)?.clone();
         if bind_shape_symbols(
-            shape_graph.value(value).shape.as_slice(),
+            shape_graph.value(value).shape(),
             &shape,
             &mut bindings,
         )
@@ -747,7 +747,7 @@ pub(super) fn plugin_fused_output_shapes(
     for (&value, weight) in shape_graph.initializers() {
         let dims = weight.dims().to_vec();
         if bind_shape_symbols(
-            shape_graph.value(value).shape.as_slice(),
+            shape_graph.value(value).shape(),
             &dims,
             &mut bindings,
         )
@@ -795,15 +795,15 @@ pub(super) fn plugin_fused_output_shapes(
                 let shape = resolved
                     .get(value)
                     .cloned()
-                    .or_else(|| substitute(&value_meta.shape, &bindings))?;
+                    .or_else(|| substitute(value_meta.shape(), &bindings))?;
                 node_input_shapes.push(shape.clone());
-                node_input_dtypes.push(value_meta.dtype);
+                node_input_dtypes.push(value_meta.dtype());
                 let data = shape_data.get(value).cloned();
                 node_input_values.push(data.as_ref().and_then(shape_data_as_i64));
                 node_input_float_values.push(data.as_ref().and_then(shape_data_as_f64));
                 Some(NodeIo {
                     type_info: Some(TypeInfo::new(
-                        value_meta.dtype,
+                        value_meta.dtype(),
                         shape
                             .iter()
                             .map(|&dim| i64::try_from(dim).ok().map(DimExpr::constant))
@@ -845,7 +845,7 @@ pub(super) fn plugin_fused_output_shapes(
                         .collect::<Option<Vec<_>>>();
                     if let Some(shape) = concrete {
                         if bind_shape_symbols(
-                            shape_graph.value(output).shape.as_slice(),
+                            shape_graph.value(output).shape(),
                             &shape,
                             &mut bindings,
                         )
@@ -905,7 +905,7 @@ pub(super) fn plugin_fused_output_shapes(
             for (&output, shape) in inner.outputs.iter().zip(out_shapes) {
                 let Some(output) = output else { continue };
                 if bind_shape_symbols(
-                    shape_graph.value(output).shape.as_slice(),
+                    shape_graph.value(output).shape(),
                     &shape,
                     &mut bindings,
                 )
@@ -934,7 +934,7 @@ pub(super) fn plugin_fused_output_shapes(
             resolved
                 .get(output)
                 .cloned()
-                .or_else(|| substitute(&shape_graph.value(*output).shape, &bindings))
+                .or_else(|| substitute(shape_graph.value(*output).shape(), &bindings))
                 .or_else(|| {
                     let producer = shape_graph
                         .value(*output)

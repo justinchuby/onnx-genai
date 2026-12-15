@@ -80,8 +80,7 @@ mod tests {
             kernel_sized_dtypes(&graph, &claim).unwrap(),
             Some(vec![DataType::Float32, DataType::Int64])
         );
-        graph.mark_value_shape_unknown(rows);
-        graph.value_mut(rows).shape.clear();
+        graph.value_mut(rows).clear_shape();
         assert!(
             kernel_sized_dtypes(&graph, &claim).unwrap().is_some(),
             "unknown rank differs from scalar"
@@ -136,20 +135,20 @@ mod tests {
             None,
             "boundary input binds its own runtime shape, even when it came from a data-dependent preceding claim"
         );
-        graph.value_mut(output).shape[0] = Dim::Symbolic(SymbolId(0));
+        graph.value_mut(output).set_dim(0, Dim::Symbolic(SymbolId(0)));
         assert_eq!(
             kernel_sized_dtypes(&graph, &claim).unwrap(),
             None,
             "outer graph input symbols are already bound by Session"
         );
-        graph.value_mut(output).shape[0] = Dim::Symbolic(SymbolId(2));
+        graph.value_mut(output).set_dim(0, Dim::Symbolic(SymbolId(2)));
         assert_eq!(
             kernel_sized_dtypes(&graph, &claim).unwrap(),
             Some(vec![DataType::Float32]),
             "new data-dependent dimensions require the existing kernel-sized protocol"
         );
         graph.mark_value_shape_unknown(boundary);
-        graph.value_mut(output).shape[0] = Dim::Symbolic(SymbolId(1));
+        graph.value_mut(output).set_dim(0, Dim::Symbolic(SymbolId(1)));
         assert!(
             kernel_sized_dtypes(&graph, &claim).unwrap().is_some(),
             "unknown-rank placeholder dimensions cannot mint binding facts"

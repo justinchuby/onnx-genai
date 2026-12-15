@@ -1373,7 +1373,7 @@ fn ordered_session_can_select_a_whole_provider_for_symbolic_shapes() {
     let n = graph.create_symbol(Some("n".into()));
     let values = graph.values.iter().map(|(id, _)| id).collect::<Vec<_>>();
     for id in values {
-        graph.value_mut(id).shape = vec![onnx_runtime_ir::Dim::Symbolic(n)];
+        graph.value_mut(id).set_shape(vec![onnx_runtime_ir::Dim::Symbolic(n)]);
     }
     let order = crate::ExecutionProviderOrder::new(accel_slot(0, vec!["Relu"]).provider)
         .then(cpu_slot(1).provider);

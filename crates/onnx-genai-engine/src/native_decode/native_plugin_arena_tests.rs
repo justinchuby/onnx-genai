@@ -49,7 +49,7 @@ fn package_with_external_layout(
     let mut graph = source.graph().clone();
     let raw = graph.outputs()[0];
     graph.value_mut(raw).name = Some("unbiased_logits".into());
-    let mut shape = graph.value(raw).shape.clone();
+    let mut shape = graph.value(raw).shape().to_vec();
     *shape.last_mut().unwrap() = 2.into();
     let logits = graph.create_named_value("logits", DataType::Float32, shape);
     let past = graph
@@ -69,7 +69,7 @@ fn package_with_external_layout(
             ("keepdims", Attribute::Int(0)),
         ],
     );
-    let contextual = graph.create_value(DataType::Float32, graph.value(raw).shape.clone());
+    let contextual = graph.create_value(DataType::Float32, graph.value(raw).shape().to_vec());
     insert_op(&mut graph, "Add", vec![raw, history], contextual, &[]);
     let bias = graph.create_named_value("external_bias", DataType::Float32, static_shape([2]));
     graph.set_initializer(

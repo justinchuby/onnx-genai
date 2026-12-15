@@ -42,7 +42,7 @@ pub(super) fn lower(graph: &mut Graph, node: &Node) -> Result<Node, String> {
     };
     let shape = |id, name, dtype, rank| -> Result<Vec<Dim>, String> {
         let value = graph.value(id);
-        if value.dtype == dtype
+        if value.dtype() == dtype
             && let Some(shape) = value.tensor_shape()
             && shape.len() == rank
         {

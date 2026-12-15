@@ -652,9 +652,9 @@ mod tests {
                         .map(|(_, v)| v)
                         .find(|v| v.name.as_deref() == Some(name.as_str()))
                         .expect("actual cache port");
-                    assert_eq!(value.dtype, cache);
-                    assert_eq!(value.shape[1], Dim::Static(2));
-                    assert_eq!(value.shape[3], Dim::Static(4));
+                    assert_eq!(value.dtype(), cache);
+                    assert_eq!(value.shape()[1], Dim::Static(2));
+                    assert_eq!(value.shape()[3], Dim::Static(4));
                 }
             }
         }

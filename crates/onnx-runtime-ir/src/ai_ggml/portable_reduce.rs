@@ -13,7 +13,7 @@ pub fn expand(graph: &mut Graph, node: &Node) -> Option<Node> {
         return None;
     };
     let shape = arithmetic::shape(graph, *first, "reduction input").ok()?;
-    let dtype = graph.value(*first).dtype;
+    let dtype = graph.value(*first).dtype();
     let mut body = Body(graph);
     let value = match Reduction::parse(&node.op_type) {
         Some(Reduction::CountEqual) => {

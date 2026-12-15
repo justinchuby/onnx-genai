@@ -110,8 +110,8 @@ fn validate_types(
     y: ValueId,
     op: &str,
 ) -> Result<DataType, String> {
-    let weight_type = graph.value(w).dtype;
-    let activation_type = graph.value(x).dtype;
+    let weight_type = graph.value(w).dtype();
+    let activation_type = graph.value(x).dtype();
     if !matches!(
         weight_type,
         DataType::Float32 | DataType::Float16 | DataType::BFloat16
@@ -120,7 +120,7 @@ fn validate_types(
         DataType::Float32 | DataType::Float16 | DataType::BFloat16
     ) || (activation_type == DataType::Float16 && weight_type == DataType::BFloat16)
         || !matches!(
-            graph.value(y).dtype,
+            graph.value(y).dtype(),
             DataType::Float32 | DataType::Undefined
         )
     {
@@ -139,7 +139,7 @@ fn compute_operands(
 ) -> (ValueId, ValueId) {
     // ggml uses F16 × F32 directly. The BF16 dot narrows FLOAT
     // activations before multiplication.
-    let activation_type = graph.value(x).dtype;
+    let activation_type = graph.value(x).dtype();
     if weight_type == DataType::BFloat16 && activation_type == DataType::Float32 {
         x = cast(graph, x, DataType::BFloat16);
     }
@@ -164,7 +164,7 @@ pub(super) fn lower_routed(graph: &mut Graph, node: &Node) -> Result<Node, Strin
         );
     }
     let weight_type = validate_types(graph, *x, *w, *y, "MulMatId")?;
-    let id_type = graph.value(*ids).dtype;
+    let id_type = graph.value(*ids).dtype();
     if !matches!(id_type, DataType::Int32 | DataType::Int64) {
         return Err("dense MulMatId requires INT32 or INT64 IDs".into());
     }

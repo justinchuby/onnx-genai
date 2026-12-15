@@ -1231,23 +1231,23 @@ impl Executor {
 
         for (index, expected) in [(0, DataType::Int64), (1, DataType::Bool)] {
             let input = body.inputs()[index];
-            if body.value_type_is_known(input) && body.value(input).dtype != expected {
+            if body.value_type_is_known(input) && body.value(input).dtype() != expected {
                 return Err(SessionError::ControlFlow {
                     op: "Loop".to_string(),
                     reason: format!(
                         "body formal input {index} must be {expected:?}, got {:?}",
-                        body.value(input).dtype
+                        body.value(input).dtype()
                     ),
                 });
             }
         }
         let cond_out = body.outputs()[0];
-        if body.value_type_is_known(cond_out) && body.value(cond_out).dtype != DataType::Bool {
+        if body.value_type_is_known(cond_out) && body.value(cond_out).dtype() != DataType::Bool {
             return Err(SessionError::ControlFlow {
                 op: "Loop".to_string(),
                 reason: format!(
                     "body output 0 ('cond_out') must be Bool, got {:?}",
-                    body.value(cond_out).dtype
+                    body.value(cond_out).dtype()
                 ),
             });
         }
@@ -1257,13 +1257,13 @@ impl Executor {
                 ("formal input", body.inputs()[2 + index]),
                 ("output", body.outputs()[1 + index]),
             ] {
-                if body.value_type_is_known(value) && body.value(value).dtype != initial.dtype {
+                if body.value_type_is_known(value) && body.value(value).dtype() != initial.dtype {
                     return Err(SessionError::ControlFlow {
                         op: "Loop".to_string(),
                         reason: format!(
                             "loop-carried {kind} {index} has dtype {:?}, but its initial value has \
                              dtype {:?}",
-                            body.value(value).dtype,
+                            body.value(value).dtype(),
                             initial.dtype
                         ),
                     });
@@ -1288,24 +1288,24 @@ impl Executor {
                 let node_dtype = self.value_dtypes[&node_output];
                 let dtype = if body.value_type_is_known(body_output) {
                     if self.graph.value_type_is_known(node_output)
-                        && body_value.dtype != node_dtype
+                        && body_value.dtype() != node_dtype
                     {
                         return Err(SessionError::ControlFlow {
                             op: "Loop".to_string(),
                             reason: format!(
                                 "scan output {index} has body dtype {:?}, but the Loop node declares \
                                  {node_dtype:?}",
-                                body_value.dtype
+                                body_value.dtype()
                             ),
                         });
                     }
-                    body_value.dtype
+                    body_value.dtype()
                 } else {
                     node_dtype
                 };
                 let elem_shape = body
                     .value_shape_is_known(body_output)
-                    .then(|| as_static_shape(&body_value.shape))
+                    .then(|| as_static_shape(body_value.shape()))
                     .flatten()
                     .or_else(|| {
                         resolved
@@ -1555,12 +1555,12 @@ impl Executor {
                 ("formal input", body.inputs()[index]),
                 ("output", body.outputs()[index]),
             ] {
-                if body.value_type_is_known(value) && body.value(value).dtype != initial.dtype {
+                if body.value_type_is_known(value) && body.value(value).dtype() != initial.dtype {
                     return Err(SessionError::ControlFlow {
                         op: "Scan".to_string(),
                         reason: format!(
                             "state {kind} {index} has dtype {:?}, but its initial value has dtype {:?}",
-                            body.value(value).dtype,
+                            body.value(value).dtype(),
                             initial.dtype
                         ),
                     });
@@ -1573,12 +1573,12 @@ impl Executor {
             .zip(body.inputs().iter().skip(state.len()))
             .enumerate()
         {
-            if body.value_type_is_known(formal) && body.value(formal).dtype != input.dtype {
+            if body.value_type_is_known(formal) && body.value(formal).dtype() != input.dtype {
                 return Err(SessionError::ControlFlow {
                     op: "Scan".to_string(),
                     reason: format!(
                         "scan formal input {index} has dtype {:?}, but scan input {index} has dtype {:?}",
-                        body.value(formal).dtype,
+                        body.value(formal).dtype(),
                         input.dtype
                     ),
                 });
@@ -1586,7 +1586,7 @@ impl Executor {
             let mut slice_shape = input.shape.clone();
             slice_shape.remove(axis);
             if body.value_shape_is_known(formal)
-                && let Some(shape) = as_static_shape(&body.value(formal).shape)
+                && let Some(shape) = as_static_shape(&body.value(formal).shape())
                 && shape != slice_shape
             {
                 return Err(SessionError::ControlFlow {
@@ -1618,24 +1618,24 @@ impl Executor {
                 let node_dtype = self.value_dtypes[&node_output];
                 let dtype = if body.value_type_is_known(body_output) {
                     if self.graph.value_type_is_known(node_output)
-                        && body_value.dtype != node_dtype
+                        && body_value.dtype() != node_dtype
                     {
                         return Err(SessionError::ControlFlow {
                             op: "Scan".to_string(),
                             reason: format!(
                                 "scan output {index} has body dtype {:?}, but the Scan node declares \
                                  {node_dtype:?}",
-                                body_value.dtype
+                                body_value.dtype()
                             ),
                         });
                     }
-                    body_value.dtype
+                    body_value.dtype()
                 } else {
                     node_dtype
                 };
                 let elem_shape = body
                     .value_shape_is_known(body_output)
-                    .then(|| as_static_shape(&body_value.shape))
+                    .then(|| as_static_shape(body_value.shape()))
                     .flatten()
                     .or_else(|| {
                         resolved.get(&node_output).and_then(|shape| {

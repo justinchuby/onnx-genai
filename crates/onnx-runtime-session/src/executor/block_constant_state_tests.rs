@@ -68,7 +68,7 @@ fn block_weight_state_is_node_scoped_across_shapes_eviction_and_sessions() {
             let mut graph = streamed_workspace_graph();
             let original = graph.node(NodeId(0)).clone();
             let packed = original.inputs[1].unwrap();
-            let shape = graph.value(original.outputs[0].unwrap()).shape.clone();
+            let shape = graph.value(original.outputs[0].unwrap()).shape().to_vec();
             for index in 1..nodes {
                 let output = graph.create_named_value(
                     format!("peer_{index}"),

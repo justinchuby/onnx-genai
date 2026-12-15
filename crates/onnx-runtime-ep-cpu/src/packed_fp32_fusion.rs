@@ -274,8 +274,8 @@ impl ParsedFp32Bqmm {
         }
         let blocks_per_row = k / block_elems;
 
-        let x_dtype = graph.value(x).dtype;
-        if !is_float_compute_dtype(x_dtype) || graph.value(y).dtype != x_dtype {
+        let x_dtype = graph.value(x).dtype();
+        if !is_float_compute_dtype(x_dtype) || graph.value(y).dtype() != x_dtype {
             return None;
         }
         // Integer banks quantize float32 activations; a narrower input keeps
@@ -283,7 +283,7 @@ impl ParsedFp32Bqmm {
         if arithmetic != ActivationArithmetic::Float32 && x_dtype != DataType::Float32 {
             return None;
         }
-        if !graph.is_constant_initializer(w) || graph.value(w).dtype != DataType::Uint8 {
+        if !graph.is_constant_initializer(w) || graph.value(w).dtype() != DataType::Uint8 {
             return None;
         }
         if let Some(w_shape) = graph.value(w).tensor_shape()
@@ -327,7 +327,7 @@ fn is_valid_const_bias(graph: &Graph, bias: ValueId, expected_dtype: DataType, n
         return false;
     }
     let info = graph.value(bias);
-    info.dtype == expected_dtype
+    info.dtype() == expected_dtype
         && info
             .tensor_shape()
             .is_some_and(|s| s.as_slice() == [Dim::Static(n)])
@@ -437,7 +437,7 @@ impl OptimizationPass for CpuBlockQuantizedBiasFusion {
                 // narrowing boundary on `proj_out` for Float16/BFloat16; fail closed on non-F32.
                 if bqmm.x_dtype != DataType::Float32
                     || bqmm.bias.is_some()
-                    || graph.value(add_out).dtype != bqmm.x_dtype
+                    || graph.value(add_out).dtype() != bqmm.x_dtype
                     || !is_valid_const_bias(graph, bias_cand, bqmm.x_dtype, bqmm.n)
                 {
                     continue;
@@ -846,7 +846,7 @@ impl OptimizationPass for CpuBlockQuantizedShortConvFusion {
             let Some(w_shape_3d) = graph.value(conv_w_in).tensor_shape() else {
                 continue;
             };
-            if graph.value(conv_w_in).dtype != in_proj.x_dtype || w_shape_3d.len() != 3 {
+            if graph.value(conv_w_in).dtype() != in_proj.x_dtype || w_shape_3d.len() != 3 {
                 continue;
             }
             let (Some(w_c), Some(1), Some(conv_kernel)) = (
@@ -870,7 +870,7 @@ impl OptimizationPass for CpuBlockQuantizedShortConvFusion {
                 && reshape_node.overload.is_empty()
                 && reshape_node.inputs.len() == 2
                 && let Some(raw_w) = reshape_node.inputs[0]
-                && graph.value(raw_w).dtype == in_proj.x_dtype
+                && graph.value(raw_w).dtype() == in_proj.x_dtype
                 && graph.value(raw_w).tensor_shape().is_some_and(|s| {
                     s.as_slice() == [Dim::Static(h), Dim::Static(conv_kernel)]
                         || s.as_slice()
@@ -883,7 +883,7 @@ impl OptimizationPass for CpuBlockQuantizedShortConvFusion {
 
             if let Some(bc) = b_conv {
                 let info = graph.value(bc);
-                if info.dtype != in_proj.x_dtype
+                if info.dtype() != in_proj.x_dtype
                     || !info
                         .tensor_shape()
                         .is_some_and(|s| s.as_slice() == [Dim::Static(h)])
@@ -892,7 +892,7 @@ impl OptimizationPass for CpuBlockQuantizedShortConvFusion {
                 }
             }
             if let Some(ps) = past_state
-                && graph.value(ps).dtype != in_proj.x_dtype
+                && graph.value(ps).dtype() != in_proj.x_dtype
             {
                 continue;
             }
@@ -1123,7 +1123,7 @@ impl OptimizationPass for CpuBlockQuantizedSwiGluFusion {
                     && gate.k == up.k
                     && gate.n == up.n
                     && gate.x_dtype == up.x_dtype
-                    && graph.value(mul_out).dtype == gate.x_dtype
+                    && graph.value(mul_out).dtype() == gate.x_dtype
                 {
                     matched = Some((gate, up, act_id, act_out));
                     break;
@@ -1451,7 +1451,7 @@ impl OptimizationPass for CpuBlockQuantizedEpilogueFusion {
             let Some(act_out) = act_node.outputs[0] else {
                 continue;
             };
-            if graph.value(act_out).dtype != bqmm.x_dtype {
+            if graph.value(act_out).dtype() != bqmm.x_dtype {
                 continue;
             }
 
@@ -2130,7 +2130,7 @@ mod tests {
                 static_shape([2, 32]),
             );
             for y in [yq, yk] {
-                sib.value_mut(y).dtype = dtype;
+                sib.value_mut(y).set_dtype(dtype);
                 sib.add_output(y);
             }
             CpuBlockQuantizedSiblingFusion.run(&mut sib, &ctx).unwrap();

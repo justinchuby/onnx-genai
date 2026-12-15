@@ -667,7 +667,7 @@ impl NativeDecodeSession {
                 continue;
             };
             let value = session.graph().value(value_id);
-            if value.shape.is_empty()
+            if value.shape().is_empty()
                 && policy == crate::decode::KeySequenceLengthsPolicy::Canonical
             {
                 bail!(

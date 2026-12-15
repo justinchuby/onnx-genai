@@ -34,7 +34,7 @@ fn gather_elements(graph: &mut Graph, input: ValueId, indices: ValueId) -> Value
         "GatherElements",
         13,
         vec![Some(input), Some(indices)],
-        graph.value(input).dtype,
+        graph.value(input).dtype(),
         [("axis", Attribute::Int(3))],
     )
 }
@@ -56,7 +56,7 @@ fn scatter(
         "ScatterElements",
         18,
         vec![Some(input), Some(indices), Some(updates)],
-        graph.value(input).dtype,
+        graph.value(input).dtype(),
         [
             ("axis", Attribute::Int(3)),
             ("reduction", Attribute::String(reduction)),

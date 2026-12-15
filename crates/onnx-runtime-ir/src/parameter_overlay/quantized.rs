@@ -157,14 +157,14 @@ pub(super) fn analyze(
                 "the projection must have one tensor output; preserve its v1 positional output contract",
             ));
         };
-        let output_dtype = graph.value(*output).dtype;
-        if !output_dtype.is_float() || graph.value(activation).dtype != output_dtype {
+        let output_dtype = graph.value(*output).dtype();
+        if !output_dtype.is_float() || graph.value(activation).dtype() != output_dtype {
             return Err(refusal(
                 parameter,
                 &site,
                 format!(
                     "activation/output computation types {:?}/{output_dtype:?} are not one resolved floating type; resolve the projection's computation type independently of its packed storage",
-                    graph.value(activation).dtype
+                    graph.value(activation).dtype()
                 ),
             ));
         }

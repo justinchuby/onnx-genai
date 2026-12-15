@@ -552,7 +552,7 @@ fn graph_input_shape(graph: &onnx_runtime_ir::Graph, port: &str) -> Option<Vec<O
         .find(|value| value.name.as_deref() == Some(port))?;
     Some(
         value
-            .shape
+            .shape()
             .iter()
             .map(|dimension| dimension.as_static().and_then(|e| i64::try_from(e).ok()))
             .collect(),

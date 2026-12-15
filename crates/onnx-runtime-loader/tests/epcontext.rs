@@ -320,9 +320,9 @@ fn epcontext_output_shape_is_opaque_and_preserved() {
         .map(|(id, _)| id)
         .expect("output Y present");
     assert_eq!(
-        graph.value(y).shape,
+        graph.value(y).shape(),
         vec![Dim::Static(2), Dim::Static(8)],
         "EPContext output must keep its declared value_info shape"
     );
-    assert_eq!(graph.value(y).dtype, DataType::Float32);
+    assert_eq!(graph.value(y).dtype(), DataType::Float32);
 }

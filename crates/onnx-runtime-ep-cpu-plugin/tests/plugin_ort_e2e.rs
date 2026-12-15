@@ -1085,7 +1085,7 @@ fn fixture_schemas(graph: &onnx_runtime_ir::Graph) -> Box<[ConformanceOp]> {
                 values
                     .iter()
                     .map(|value| {
-                        graph.value(value.expect("fixture operand")).dtype.to_onnx()
+                        graph.value(value.expect("fixture operand")).dtype().to_onnx()
                             as ort::ONNXTensorElementDataType
                     })
                     .collect::<Vec<_>>()
@@ -8163,9 +8163,9 @@ fn whole_routed_moe_fuses_and_executes_in_real_ort_without_cpu_fallback() {
         let inputs = graph.inputs().to_vec();
         for id in inputs.into_iter().skip(2) {
             let value = graph.value(id);
-            let dims = onnx_runtime_ir::as_static_shape(&value.shape).unwrap();
+            let dims = onnx_runtime_ir::as_static_shape(value.shape()).unwrap();
             let count = dims.iter().product::<usize>();
-            let data = if value.dtype == DataType::Float32 {
+            let data = if value.dtype() == DataType::Float32 {
                 vec![0.125f32; count]
                     .into_iter()
                     .flat_map(f32::to_le_bytes)
@@ -8196,7 +8196,7 @@ fn whole_routed_moe_fuses_and_executes_in_real_ort_without_cpu_fallback() {
             };
             graph.set_initializer(
                 id,
-                WeightRef::Inline(TensorData::from_raw(value.dtype, dims, data).into()),
+                WeightRef::Inline(TensorData::from_raw(value.dtype(), dims, data).into()),
             );
         }
         graph.set_inputs(graph.inputs()[..2].to_vec());
@@ -8336,14 +8336,14 @@ fn native_control_flow_runs_routed_moe_with_mutable_captured_banks_in_real_ort()
         for &id in body.inputs() {
             let value = body.value(id);
             let name = value.name.clone().unwrap();
-            let shape = onnx_runtime_ir::as_static_shape(&value.shape).unwrap();
-            let parent = graph.create_named_value(&name, value.dtype, value.shape.clone());
+            let shape = onnx_runtime_ir::as_static_shape(value.shape()).unwrap();
+            let parent = graph.create_named_value(&name, value.dtype(), value.shape().to_vec());
             graph.add_input(parent);
-            operands.push((name, value.dtype, shape));
+            operands.push((name, value.dtype(), shape));
         }
         body.set_inputs(Vec::new());
         let source = body.value(body.outputs()[0]);
-        let result = graph.create_named_value("result", source.dtype, source.shape.clone());
+        let result = graph.create_named_value("result", source.dtype(), source.shape().to_vec());
         graph.add_output(result);
         let owner = graph.insert_node(Node::new(
             NodeId(0),
@@ -8353,7 +8353,7 @@ fn native_control_flow_runs_routed_moe_with_mutable_captured_banks_in_real_ort()
         ));
         // Make branch selection observable independently of fresh bank values.
         let mut negative = body.clone();
-        let negated = negative.create_value(source.dtype, source.shape.clone());
+        let negated = negative.create_value(source.dtype(), source.shape().to_vec());
         negative.insert_node(Node::new(
             NodeId(0),
             "Neg",

@@ -591,12 +591,12 @@ impl Graph {
                 // conflicting declaration rather than laundering it through
                 // the initializer's metadata.
                 let dtype = if metadata.tensor_type_known {
-                    metadata.dtype
+                    metadata.dtype()
                 } else {
                     weight.dtype()
                 };
                 let shape = if metadata.tensor_shape_known {
-                    metadata.shape.clone()
+                    metadata.shape().to_vec()
                 } else {
                     crate::static_shape(weight.dims().iter().copied())
                 };
@@ -1013,7 +1013,7 @@ impl Graph {
     pub fn insert_on_edge(&mut self, value: ValueId, new_node: Node) -> NodeId {
         let (dtype, shape) = {
             let v = self.value(value);
-            (v.dtype, v.shape.clone())
+            (v.dtype(), v.shape().to_vec())
         };
         let new_value = self.create_value(dtype, shape);
         // Redirect existing consumers onto the new value first (before the new

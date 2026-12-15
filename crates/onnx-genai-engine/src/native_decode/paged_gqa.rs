@@ -106,7 +106,7 @@ impl CompactGqaBinding {
         let Some(forward_rows) = source.inputs().iter().find_map(|&input| {
             let input = source.value(input);
             (sequence_input.is_some() && input.name.as_deref() == sequence_input)
-                .then(|| input.shape.get(1).copied())
+                .then(|| input.shape().get(1).copied())
                 .flatten()
         }) else {
             return Ok(None);
@@ -234,7 +234,7 @@ impl CompactGqaBinding {
         let (Some(q_heads), Some(kv_heads)) = (heads("num_heads"), heads("kv_num_heads")) else {
             return Ok(false);
         };
-        let [_, query_rows, Dim::Static(q_hidden)] = graph.value(*q).shape.as_slice() else {
+        let [_, query_rows, Dim::Static(q_hidden)] = graph.value(*q).shape() else {
             return Ok(false);
         };
         if *q_hidden == 0
@@ -248,9 +248,9 @@ impl CompactGqaBinding {
         let width = q_hidden / q_heads;
         if [k, v]
             .iter()
-            .any(|&&id| graph.value(id).shape.get(2) != Some(&Dim::Static(width * kv_heads)))
+            .any(|&&id| graph.value(id).shape().get(2) != Some(&Dim::Static(width * kv_heads)))
             || [pk, pv].iter().any(|&&id| {
-                let shape = &graph.value(id).shape;
+                let shape = &graph.value(id).shape();
                 shape.get(1) != Some(&Dim::Static(kv_heads))
                     || shape.get(3) != Some(&Dim::Static(width))
             })
@@ -259,12 +259,15 @@ impl CompactGqaBinding {
         }
         if [q, k, v].iter().any(|&&id| {
             let value = graph.value(id);
-            value.dtype != DataType::Float32
-                || !matches!(value.shape.as_slice(), [Dim::Static(1), rows, Dim::Static(n)] if rows == query_rows && *n > 0)
+            value.dtype() != DataType::Float32
+                || !matches!(value.shape(), [Dim::Static(1), rows, Dim::Static(n)] if rows == query_rows && *n > 0)
         }) || [pk, pv].iter().any(|&&id| {
             let value = graph.value(id);
-            value.dtype != DataType::Float32
-                || !matches!(value.shape.as_slice(), [Dim::Static(1), Dim::Static(_), Dim::Symbolic(_), Dim::Static(_)])
+            value.tensor_dtype() != Some(DataType::Float32)
+                || !matches!(
+                    value.tensor_shape().map(Vec::as_slice),
+                    Some([Dim::Static(1), Dim::Static(_), Dim::Symbolic(_), Dim::Static(_)])
+                )
         }) {
             return Ok(false);
         }
@@ -275,8 +278,8 @@ impl CompactGqaBinding {
             return Ok(false);
         }
         let retained = Dim::Symbolic(graph.create_symbol(None));
-        graph.value_mut(*pk).shape[2] = retained;
-        graph.value_mut(*pv).shape[2] = retained;
+        graph.value_mut(*pk).set_dim(2, retained);
+        graph.value_mut(*pv).set_dim(2, retained);
         let positions = graph.create_value(DataType::Int64, vec![retained]);
         let query = graph.create_value(DataType::Int64, vec![]);
         let suffix = if index == 0 {
@@ -491,16 +494,17 @@ pub(super) fn lower_exclusive_state_ports(
     };
     let (q, k, v) = (*q, *k, *v);
     let output = node.outputs[0].context("compact GQA must have a live attention output")?;
-    graph.value_mut(output).shape = graph.value(q).shape.clone();
+    let q_shape = graph.value(q).shape().to_vec();
+    graph.value_mut(output).set_shape(q_shape);
     for (candidate, retained) in present.into_iter().zip(past) {
-        let mut shape = graph.value(retained).shape.clone();
+        let mut shape = graph.value(retained).shape().to_vec();
         anyhow::ensure!(shape.len() == 4, "compact GQA state must be rank four");
         shape[2] = *graph
             .value(q)
-            .shape
+            .shape()
             .get(1)
             .context("compact GQA query must declare its sequence axis")?;
-        graph.value_mut(candidate).shape = shape;
+        graph.value_mut(candidate).set_shape(shape);
     }
     node.domain = "nxrt.internal".into();
     node.op_type = "CompactGroupQueryAttention".into();
@@ -1125,11 +1129,11 @@ mod tests {
         let rows = Dim::Symbolic(graph.create_symbol(Some("retained_rows".into())));
         let query_rows = Dim::Symbolic(graph.create_symbol(Some("forward_rows".into())));
         for id in [values[0], values[1], values[2], values[7]] {
-            graph.value_mut(id).shape[1] = query_rows;
+            graph.value_mut(id).set_dim(1, query_rows);
         }
-        graph.value_mut(values[3]).shape[2] = rows;
-        graph.value_mut(values[4]).shape[2] = rows;
-        graph.value_mut(values[5]).shape[0] = rows;
+        graph.value_mut(values[3]).set_dim(2, rows);
+        graph.value_mut(values[4]).set_dim(2, rows);
+        graph.value_mut(values[5]).set_dim(0, rows);
         graph.set_inputs(values[..5].to_vec());
         graph.set_outputs(values[7..].to_vec());
         let mut node = Node::new(
@@ -1217,9 +1221,9 @@ mod tests {
         assert!(CompactGqaBinding::lower_admitted_compact_gqa(&graph, &dense_abi)?.is_none());
         let mut dense = graph.clone();
         dense.opset_imports.insert("com.microsoft".into(), 1);
-        dense.value_mut(values[5]).shape = vec![Dim::Static(1)];
-        dense.value_mut(values[5]).dtype = DataType::Int32;
-        dense.value_mut(values[6]).dtype = DataType::Int32;
+        dense.value_mut(values[5]).set_shape(vec![Dim::Static(1)]);
+        dense.value_mut(values[5]).set_dtype(DataType::Int32);
+        dense.value_mut(values[6]).set_dtype(DataType::Int32);
         dense.add_input(values[5]);
         dense.add_input(values[6]);
         dense.node_mut(attention).inputs.extend([None, None]);
@@ -1227,7 +1231,7 @@ mod tests {
         dense.replace_input(attention, 6, Some(values[6]));
         let present_rows = Dim::Symbolic(dense.create_symbol(Some("present_rows".into())));
         for id in [values[8], values[9]] {
-            dense.value_mut(id).shape[2] = present_rows;
+            dense.value_mut(id).set_dim(2, present_rows);
         }
         let mut dense_session = InferenceSession::from_graph(dense)?;
         let graph = CompactGqaBinding::lower_admitted_compact_gqa(&graph, &abi)?
@@ -1418,7 +1422,7 @@ mod tests {
         ]
         .map(|(old, name)| {
             let value = graph.value(old);
-            graph.create_named_value(name, value.dtype, value.shape.clone())
+            graph.create_named_value(name, value.dtype(), value.shape().to_vec())
         });
         graph.add_input(pk2);
         graph.add_input(pv2);
@@ -1474,7 +1478,7 @@ mod tests {
         assert!(CompactGqaBinding::lower_admitted_compact_gqa(&graph, &crossed_abi)?.is_none());
         let graph = CompactGqaBinding::lower_admitted_compact_gqa(&graph, &abi)?
             .context("independent sliding GQA layers were not admitted")?;
-        assert_ne!(graph.value(pk).shape[2], graph.value(pk2).shape[2]);
+        assert_ne!(graph.value(pk).shape()[2], graph.value(pk2).shape()[2]);
         let mut decoder =
             NativeDecodeSession::from_session_with_io(InferenceSession::from_graph(graph)?, &abi)?;
         assert_eq!(decoder.compact_gqa.len(), 2);
@@ -1579,9 +1583,9 @@ mod tests {
             .attributes
             .remove("local_window_size");
         graph.opset_imports.insert("com.microsoft".into(), 1);
-        graph.value_mut(lengths).shape = vec![Dim::Static(1)];
-        graph.value_mut(lengths).dtype = DataType::Int32;
-        graph.value_mut(total).dtype = DataType::Int32;
+        graph.value_mut(lengths).set_shape(vec![Dim::Static(1)]);
+        graph.value_mut(lengths).set_dtype(DataType::Int32);
+        graph.value_mut(total).set_dtype(DataType::Int32);
         graph.add_input(lengths);
         graph.add_input(total);
         let present = Dim::Symbolic(graph.create_symbol(None));
@@ -1593,12 +1597,12 @@ mod tests {
                 anyhow::bail!("GQA fixture must produce logits and both present KV outputs");
             };
             for id in [key, value] {
-                graph.value_mut(id).shape[2] = present;
+                graph.value_mut(id).set_dim(2, present);
             }
         }
         let hybrid = CompactGqaBinding::lower_admitted_compact_gqa(&graph, &abi)?
             .context("explicit local/global groups were not admitted")?;
-        assert_ne!(hybrid.value(pk).shape[2], hybrid.value(pk2).shape[2]);
+        assert_ne!(hybrid.value(pk).shape()[2], hybrid.value(pk2).shape()[2]);
         assert_eq!(hybrid.node(global).inputs, graph.node(global).inputs);
         assert_eq!(hybrid.node(global).domain, "com.microsoft");
         let mut dense =

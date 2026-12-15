@@ -223,7 +223,7 @@ fn node_capability_inputs(
         .iter()
         .map(|input| {
             input
-                .map(|value| graph.value(value).shape.clone())
+                .map(|value| graph.value(value).shape().to_vec())
                 .unwrap_or_default()
         })
         .collect::<Vec<_>>();
@@ -232,7 +232,7 @@ fn node_capability_inputs(
         .iter()
         .map(|input| {
             input
-                .map(|value| graph.value(value).dtype)
+                .map(|value| graph.value(value).dtype())
                 .unwrap_or(DataType::Undefined)
         })
         .collect::<Vec<_>>();
@@ -425,7 +425,7 @@ fn create_remapped_value(
     name: String,
 ) -> ValueId {
     let metadata = body.value(value);
-    let new_value = parent.create_named_value(name, metadata.dtype, metadata.shape.clone());
+    let new_value = parent.create_named_value(name, metadata.dtype(), metadata.shape().to_vec());
     if !body.value_type_is_known(value) {
         parent.mark_value_type_unknown(new_value);
     }
@@ -920,7 +920,7 @@ pub(crate) fn validate_execution_subset(graph: &Graph) -> Result<()> {
                      allocations are validated before any node executes",
                     value_id.0,
                     value.name.as_deref().unwrap_or("<unnamed>"),
-                    value.shape
+                    value.shape()
                 ),
             });
         }
@@ -1322,7 +1322,7 @@ fn extract_subgraph(parent: &Graph, partition: &Partition) -> SubgraphExtraction
                 return child;
             }
             let pv = parent.value(v);
-            let child = sub.create_named_value(subgraph_value_name(v), pv.dtype, pv.shape.clone());
+            let child = sub.create_named_value(subgraph_value_name(v), pv.dtype(), pv.shape().to_vec());
             remap.insert(v, child);
             child
         };
@@ -1522,7 +1522,7 @@ impl HeterogeneousExecutor {
                 .map(|input| {
                     input
                         .map(|value| {
-                            as_static_shape(&graph.value(value).shape).ok_or_else(|| {
+                            as_static_shape(&graph.value(value).shape()).ok_or_else(|| {
                                 SessionError::HeterogeneousExecutionUnsupported {
                                     placement_summary: format!(
                                         "node {} ({}) has a symbolic input after static-shape \
@@ -1587,7 +1587,7 @@ impl HeterogeneousExecutor {
             let input_dtypes = node
                 .inputs
                 .iter()
-                .map(|input| input.map_or(DataType::Undefined, |value| graph.value(value).dtype))
+                .map(|input| input.map_or(DataType::Undefined, |value| graph.value(value).dtype()))
                 .collect::<Vec<_>>();
             if kernel.may_produce_views(&input_dtypes) {
                 let domain = if node.domain.is_empty() {
@@ -1795,20 +1795,20 @@ impl HeterogeneousExecutor {
 
     fn initializer_output(&self, value: ValueId, weight: &WeightRef) -> Result<Tensor> {
         let metadata = self.graph.value(value);
-        let shape = as_static_shape(&metadata.shape).expect("validated static shape");
-        if weight.dtype() != metadata.dtype || weight.dims() != shape {
+        let shape = as_static_shape(metadata.shape()).expect("validated static shape");
+        if weight.dtype() != metadata.dtype() || weight.dims() != shape {
             return Err(SessionError::Internal(format!(
                 "initializer graph output value {} ('{}') metadata {:?} {:?} does not match its \
                  canonical weight {:?} {:?}",
                 value.0,
                 metadata.name.as_deref().unwrap_or("<unnamed>"),
-                metadata.dtype,
+                metadata.dtype(),
                 shape,
                 weight.dtype(),
                 weight.dims(),
             )));
         }
-        if metadata.dtype == DataType::String {
+        if metadata.dtype() == DataType::String {
             return crate::executor::host_strings::decode_string_initializer(value, weight);
         }
         let bytes = self.weights.bytes(weight).ok_or_else(|| {
@@ -1823,7 +1823,7 @@ impl HeterogeneousExecutor {
         // partition ran on a device (`copy_from_device_buffer` above). Use the
         // same governed CPU output policy here; do not invent a hetero resident
         // for immutable initializer storage.
-        Tensor::from_raw(metadata.dtype, shape, bytes)
+        Tensor::from_raw(metadata.dtype(), shape, bytes)
     }
 
     pub(crate) fn run(&mut self, inputs: &[(&str, &Tensor)]) -> Result<Vec<Tensor>> {
@@ -1874,7 +1874,7 @@ impl HeterogeneousExecutor {
 
             for &(value, _) in &input_feeds {
                 if self.graph.value(value).producer().is_some()
-                    && self.graph.value(value).dtype != DataType::String
+                    && self.graph.value(value).dtype() != DataType::String
                     && self.materialize_on(value, ep, &mut residents)?
                 {
                     self.last_transfer_count += 1;
@@ -1896,7 +1896,7 @@ impl HeterogeneousExecutor {
                             )));
                         }
                     }
-                } else if self.graph.value(*value).dtype == DataType::String {
+                } else if self.graph.value(*value).dtype() == DataType::String {
                     let tensor = host_strings.get(value).ok_or_else(|| {
                         SessionError::Internal(format!(
                             "managed string partition input '{name}' (value#{}) was not produced",
@@ -1910,16 +1910,16 @@ impl HeterogeneousExecutor {
             let mut output_residents = Vec::with_capacity(output_values.len());
             for &value in &output_values {
                 let metadata = self.graph.value(value);
-                if metadata.dtype == DataType::String {
+                if metadata.dtype() == DataType::String {
                     continue;
                 }
-                let shape = as_static_shape(&metadata.shape).expect("validated static shape");
+                let shape = as_static_shape(metadata.shape()).expect("validated static shape");
                 let owner = Arc::clone(self.providers.get(&ep).ok_or_else(|| {
                     SessionError::Internal(format!("missing partition EpId({})", ep.0))
                 })?);
                 output_residents.push((
                     value,
-                    ResidentValue::allocate(ep, metadata.dtype, shape, owner)?,
+                    ResidentValue::allocate(ep, metadata.dtype(), shape, owner)?,
                 ));
             }
 
@@ -1928,7 +1928,7 @@ impl HeterogeneousExecutor {
                 Vec::with_capacity(input_feeds.len() + output_residents.len());
             for (value, name) in &input_feeds {
                 if self.graph.value(*value).producer().is_none()
-                    || self.graph.value(*value).dtype == DataType::String
+                    || self.graph.value(*value).dtype() == DataType::String
                 {
                     continue;
                 }
@@ -1974,7 +1974,7 @@ impl HeterogeneousExecutor {
                 ));
             }
             for (value, output) in output_values.into_iter().zip(returned) {
-                match (self.graph.value(value).dtype, output) {
+                match (self.graph.value(value).dtype(), output) {
                     (DataType::String, Some(tensor)) if tensor.dtype == DataType::String => {
                         host_strings.insert(value, tensor);
                     }
@@ -2020,16 +2020,16 @@ impl HeterogeneousExecutor {
                 let output = match self.producerless_source(value, &input_by_value)? {
                     ProducerlessSource::ExternalInput(tensor) => {
                         let metadata = self.graph.value(value);
-                        if metadata.dtype == DataType::String
+                        if metadata.dtype() == DataType::String
                             && (tensor.dtype != DataType::String
-                                || as_static_shape(&metadata.shape).as_deref()
+                                || as_static_shape(metadata.shape()).as_deref()
                                     != Some(tensor.shape.as_slice()))
                         {
                             return Err(SessionError::Internal(format!(
                                 "input '{}' is returned as a managed string output and requires \
                                  tensor(string) with shape {:?}; got {:?} {:?}. Supply a matching host tensor",
                                 metadata.name.as_deref().unwrap_or("<unnamed>"),
-                                metadata.shape,
+                                metadata.shape(),
                                 tensor.dtype,
                                 tensor.shape,
                             )));
@@ -2043,7 +2043,7 @@ impl HeterogeneousExecutor {
                 outputs.push(output);
                 continue;
             }
-            if self.graph.value(value).dtype == DataType::String {
+            if self.graph.value(value).dtype() == DataType::String {
                 outputs.push(
                     host_strings
                         .get(&value)

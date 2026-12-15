@@ -3,7 +3,7 @@ use crate::{Attribute, DataType, Graph, Node, NodeId, ValueId, static_shape};
 
 fn shape(graph: &Graph, id: ValueId, name: &str) -> Result<Vec<usize>, String> {
     let value = graph.value(id);
-    if value.dtype != DataType::Float32 {
+    if value.dtype() != DataType::Float32 {
         return Err(format!("SolveTri {name} must be FLOAT"));
     }
     value
@@ -69,7 +69,7 @@ pub(super) fn lower(graph: &mut Graph, node: &Node) -> Result<Node, String> {
         ));
     }
     let output = graph.value(*out);
-    if !matches!(output.dtype, DataType::Float32 | DataType::Undefined) {
+    if !matches!(output.dtype(), DataType::Float32 | DataType::Undefined) {
         return Err("SolveTri output X must be FLOAT".into());
     }
     if output.tensor_shape().is_some_and(|shape| {

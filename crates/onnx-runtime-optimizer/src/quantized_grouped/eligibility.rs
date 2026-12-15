@@ -25,9 +25,9 @@ pub(super) fn replacement(
         || g.effective_opset(root) != Some(29)
         || root.attributes.len() != 1
         || root.attr("transB").and_then(Attribute::as_int) != Some(1)
-        || !matches!(root.outputs.as_slice(), [Some(y)] if g.value(*y).dtype == DataType::Float32)
-        || g.value(*a).dtype != DataType::Float32
-        || !matches!(g.value(*idx).dtype, DataType::Int32 | DataType::Int64)
+        || !matches!(root.outputs.as_slice(), [Some(y)] if g.value(*y).dtype() == DataType::Float32)
+        || g.value(*a).dtype() != DataType::Float32
+        || !matches!(g.value(*idx).dtype(), DataType::Int32 | DataType::Int64)
         || g.value(*a).rank() != Some(2)
         || g.value(*idx).rank() != Some(2)
     {
@@ -69,19 +69,19 @@ pub(super) fn replacement(
         || *n == 0
         || *k == 0
         || !k.is_multiple_of(block)
-        || g.value(*w).dtype != DataType::Float32
-        || g.value(scale).dtype != DataType::Float32
+        || g.value(*w).dtype() != DataType::Float32
+        || g.value(scale).dtype() != DataType::Float32
         || shape(scale).as_deref() != Some(&[*e, *n, blocks])
         || shape(codes).as_deref() != Some(bank.as_slice())
     {
         return Err("requires opset-21–29 DequantizeLinear with static, row-wise blocked affine weights and FLOAT scales".into());
     }
     let strip_cast = |id, region: &mut Vec<NodeId>| -> Result<ValueId, &'static str> {
-        if g.value(id).dtype == DataType::Uint8 {
+        if g.value(id).dtype() == DataType::Uint8 {
             return Ok(id);
         }
         let cast = standard_producer(g, id, "Cast")?;
-        if g.value(id).dtype != DataType::Uint4
+        if g.value(id).dtype() != DataType::Uint4
             || g.effective_opset(cast) != Some(29)
             || cast.attributes.len() != 1
             || cast.attr("to").and_then(Attribute::as_int) != Some(21)
@@ -101,7 +101,7 @@ pub(super) fn replacement(
     let packed = nibble_source(g, unpacked, *k, literal)?;
     let mut implicit_zero = 0;
     let packed_zero = if let Some(z) = zero {
-        if g.value(z).dtype != g.value(codes).dtype
+        if g.value(z).dtype() != g.value(codes).dtype()
             || shape(z).as_deref() != Some(&[*e, *n, blocks])
         {
             return Err("zero points must have the blocked scale geometry and code dtype".into());
@@ -167,7 +167,7 @@ fn zero_source(
             return Err("unsupported zero-point Slice inputs".into());
         };
         let exact = |id, val| {
-            g.value(id).dtype == DataType::Int64
+            g.value(id).dtype() == DataType::Int64
                 && g.value(id).tensor_shape() == Some(&static_shape([1]))
                 && literal(id).as_deref() == Some(&[val])
         };
@@ -241,7 +241,7 @@ fn nibble_source(
             || p.axis(3).ok() != Some(2)
             || literal(count_value).as_deref() != Some(&[count as i64])
             || g.value(count_value).rank() != Some(0)
-            || g.value(count_value).dtype != DataType::Int64
+            || g.value(count_value).dtype() != DataType::Int64
         {
             return Err("expected last-axis Unpack with a scalar logical nibble count");
         }
@@ -267,14 +267,14 @@ fn nibble_source(
             width.as_static().ok_or("unknown row width")? as i64,
         ];
         let scalar_byte = |v, expected| {
-            g.value(v).dtype == DataType::Uint8
+            g.value(v).dtype() == DataType::Uint8
                 && g.value(v).rank() == Some(0)
                 && literal(v).as_deref() == Some(&[expected])
         };
         let last_axis = |n: &Node| {
             let v = input(n, 1);
             n.attributes.is_empty()
-                && g.value(v).dtype == DataType::Int64
+                && g.value(v).dtype() == DataType::Int64
                 && g.value(v).tensor_shape() == Some(&static_shape([1]))
                 && literal(v).as_deref() == Some(&[-1])
         };
@@ -283,7 +283,7 @@ fn nibble_source(
         if !reshape.attributes.is_empty()
             || dims[2] != count as i64
             || !count.is_multiple_of(2)
-            || g.value(shape_val).dtype != DataType::Int64
+            || g.value(shape_val).dtype() != DataType::Int64
             || g.value(shape_val).tensor_shape() != Some(&static_shape([3]))
             || (reshape_dims != dims && reshape_dims != [dims[0], dims[1], -1])
             || !one_attr(concat, "axis", -1)
@@ -305,8 +305,8 @@ fn nibble_source(
         .value(output)
         .tensor_shape()
         .ok_or("unknown nibble shape")?;
-    if packed.dtype != DataType::Uint8
-        || g.value(output).dtype != DataType::Uint8
+    if packed.dtype() != DataType::Uint8
+        || g.value(output).dtype() != DataType::Uint8
         || packed_shape.len() != 3
         || decoded_shape.len() != 3
         || packed_shape[..2] != decoded_shape[..2]

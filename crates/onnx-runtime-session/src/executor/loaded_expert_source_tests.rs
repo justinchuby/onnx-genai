@@ -51,9 +51,9 @@ fn check_loaded_sources(q4: bool) {
             .map(|&id| {
                 let value = fixture.graph.value(id);
                 let name = value.name.clone().unwrap();
-                let shape = onnx_runtime_ir::as_static_shape(&value.shape).unwrap();
+                let shape = onnx_runtime_ir::as_static_shape(value.shape()).unwrap();
                 let len = shape.iter().product::<usize>();
-                let tensor = if value.dtype == DataType::Float32 {
+                let tensor = if value.dtype() == DataType::Float32 {
                     let values = if name == "router" {
                         [
                             [4., 3., -2., 4., 3., -2., 4., 3., -2.],
@@ -104,7 +104,7 @@ fn check_loaded_sources(q4: bool) {
                         }
                     }
                     assert_eq!(bytes.len(), len);
-                    Tensor::from_raw(value.dtype, shape, &bytes).unwrap()
+                    Tensor::from_raw(value.dtype(), shape, &bytes).unwrap()
                 } else {
                     let projection = usize::from(name.as_bytes()[1] - b'0');
                     let seed = projection * 11;
@@ -138,7 +138,7 @@ fn check_loaded_sources(q4: bool) {
                             }
                         })
                         .collect();
-                    Tensor::from_raw(value.dtype, shape, &bytes).unwrap()
+                    Tensor::from_raw(value.dtype(), shape, &bytes).unwrap()
                 };
                 (name, tensor)
             })
@@ -206,8 +206,8 @@ fn check_loaded_sources(q4: bool) {
         let value = graph.value(id);
         let name = value.name.as_ref().unwrap();
         let tensor = &initial.iter().find(|(n, _)| n == name).unwrap().1;
-        let shape = onnx_runtime_ir::as_static_shape(&value.shape).unwrap();
-        let dtype = value.dtype;
+        let shape = onnx_runtime_ir::as_static_shape(value.shape()).unwrap();
+        let dtype = value.dtype();
         let bytes = tensor.as_bytes();
         let offset = (index + 1) * PAGE;
         assert!(bytes.len() < PAGE);

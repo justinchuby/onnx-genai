@@ -391,8 +391,8 @@ fn build_graph_proto(
                 let (dtype, shape, type_known, shape_known) = value_info_type(graph, vi)?;
                 let value = graph.value_mut(vid);
                 value.declared_type = vi.r#type.clone();
-                value.dtype = dtype;
-                value.shape = shape;
+                value.set_dtype(dtype);
+                value.set_shape(shape);
                 mark_unknown_type_info(graph, vid, type_known, shape_known);
             }
             graph.add_input(vid);
@@ -901,19 +901,19 @@ fn validate_initializer_type(
     };
     let default = graph.value(value);
     if tensor.elem_type != DataType::Undefined.to_onnx()
-        && tensor.elem_type != default.dtype.to_onnx()
+        && tensor.elem_type != default.dtype().to_onnx()
     {
         return Err(LoaderError::GraphBuild(format!(
             "initializer input {name:?} dtype {} disagrees with default {:?}; align the declaration and initializer",
-            tensor.elem_type, default.dtype
+            tensor.elem_type, default.dtype()
         )));
     }
     if let Some(shape) = &tensor.shape {
-        let compatible = shape.dim.len() == default.shape.len()
+        let compatible = shape.dim.len() == default.shape().len()
             && shape
                 .dim
                 .iter()
-                .zip(&default.shape)
+                .zip(default.shape())
                 .all(|(declared, actual)| match (&declared.value, actual) {
                     (Some(tensor_shape_proto::dimension::Value::DimValue(a)), Dim::Static(b)) => {
                         usize::try_from(*a).ok() == Some(*b)
@@ -923,7 +923,7 @@ fn validate_initializer_type(
         if !compatible {
             return Err(LoaderError::GraphBuild(format!(
                 "initializer input {name:?} shape disagrees with its default {:?}; align the declaration and initializer",
-                default.shape
+                default.shape()
             )));
         }
     }

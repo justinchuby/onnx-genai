@@ -13,7 +13,7 @@ pub fn expand(graph: &mut Graph, node: &Node) -> Option<Node> {
     else {
         return None;
     };
-    let dtype = graph.value(*first).dtype;
+    let dtype = graph.value(*first).dtype();
     let dims = arithmetic::shape(graph, *first, "normalization input").ok()?;
     let width = *dims.last()?;
     let weights = if spec.kind == Kind::RmsNormMul {

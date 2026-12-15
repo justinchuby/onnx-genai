@@ -6,10 +6,10 @@ pub(super) fn lower(graph: &mut Graph, node: &Node) -> Result<Node, String> {
         return Err(format!("provide {} one input and one output", node.op_type));
     };
     let x = graph.value(*input);
-    let dtype = x.dtype;
+    let dtype = x.dtype();
     if !matches!(dtype, DataType::Float32 | DataType::Float16)
         || !matches!(
-            graph.value(*output).dtype,
+            graph.value(*output).dtype(),
             DataType::Float32 | DataType::Undefined
         )
     {
@@ -201,7 +201,7 @@ pub(super) fn lower_back(graph: &Graph, node: &Node) -> Result<Node, String> {
     else {
         return Err("bind Pool2dBack inputs DY and X and one output DX".into());
     };
-    if graph.value(*dy).dtype != DataType::Float32 || graph.value(*x).dtype != DataType::Float32 {
+    if graph.value(*dy).dtype() != DataType::Float32 || graph.value(*x).dtype() != DataType::Float32 {
         return Err("Pool2dBack requires FLOAT DY and X".into());
     }
     let x_shape = super::arithmetic::shape(graph, *x, "Pool2dBack X")?;

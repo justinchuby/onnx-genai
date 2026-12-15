@@ -451,8 +451,8 @@ fn lower_projection(graph: &Graph, node: &Node) -> Result<Node, String> {
     let output_rank = if routes.is_some() { 3 } else { dense_rank };
     let check_port = |id, name, dtypes: &[DataType], rank| {
         let value = graph.value(id);
-        if value.dtype != DataType::Undefined && !dtypes.contains(&value.dtype) {
-            return Err(format!("{name} has {:?}; provide {dtypes:?}", value.dtype));
+        if value.dtype() != DataType::Undefined && !dtypes.contains(&value.dtype()) {
+            return Err(format!("{name} has {:?}; provide {dtypes:?}", value.dtype()));
         }
         if let Some(shape) = value.tensor_shape()
             && shape.len() != rank
@@ -568,10 +568,10 @@ fn lower_mul_mat_id_ext(graph: &mut Graph, node: &Node) -> Result<Node, String> 
         return Err("MulMatIdExt W must have shape [experts,N,K]".into());
     };
     let scale_value = graph.value(*scale);
-    if scale_value.dtype != DataType::Float32 {
+    if scale_value.dtype() != DataType::Float32 {
         return Err(format!(
             "weight scale has type {:?}; bind FLOAT",
-            scale_value.dtype
+            scale_value.dtype()
         ));
     }
     let shape = scale_value
@@ -694,7 +694,7 @@ fn lower_glu(graph: &mut Graph, node: &Node) -> Result<Node, String> {
         .then(|| positive_float("alpha"))
         .transpose()?;
     let gate = graph.value(gate_id);
-    let dtype = gate.dtype;
+    let dtype = gate.dtype();
     if !matches!(
         dtype,
         DataType::Float32 | DataType::Float16 | DataType::BFloat16
@@ -706,8 +706,8 @@ fn lower_glu(graph: &mut Graph, node: &Node) -> Result<Node, String> {
         ("up", graph.value(*up)),
         ("output", graph.value(*output)),
     ] {
-        if value.dtype != dtype && !(name == "output" && value.dtype == DataType::Undefined) {
-            return Err(format!("{name} has type {:?}; bind {dtype:?}", value.dtype));
+        if value.dtype() != dtype && !(name == "output" && value.dtype() == DataType::Undefined) {
+            return Err(format!("{name} has type {:?}; bind {dtype:?}", value.dtype()));
         }
         if let (Some(expected), Some(actual)) = (gate.tensor_shape(), value.tensor_shape())
             && (expected.len() != actual.len()
@@ -904,10 +904,10 @@ fn lower_set_rows(graph: &Graph, node: &Node) -> Result<Node, String> {
         (*output, "output", &[DataType::Float32][..]),
     ] {
         let value = graph.value(id);
-        if value.dtype != DataType::Undefined && !dtypes.contains(&value.dtype) {
+        if value.dtype() != DataType::Undefined && !dtypes.contains(&value.dtype()) {
             return Err(format!(
                 "SetRows {name} has {:?}; provide {dtypes:?}",
-                value.dtype
+                value.dtype()
             ));
         }
         if let Some(shape) = value.tensor_shape()
@@ -958,7 +958,7 @@ fn lower_ssm_conv(graph: &mut Graph, node: &Node) -> Result<Node, String> {
     }
     for (id, name, rank) in [(*x, "X", 3), (*weights, "weights", 2), (*y, "Y", 3)] {
         let value = graph.value(id);
-        if !matches!(value.dtype, DataType::Float32 | DataType::Undefined) {
+        if !matches!(value.dtype(), DataType::Float32 | DataType::Undefined) {
             return Err(format!("declare SsmConv {name} as FLOAT"));
         }
         if value
@@ -1151,7 +1151,7 @@ fn lower_gated_delta_net(graph: &mut Graph, node: &Node) -> Result<Node, String>
         ),
     ] {
         let port = graph.value(id);
-        if !matches!(port.dtype, DataType::Float32 | DataType::Undefined) {
+        if !matches!(port.dtype(), DataType::Float32 | DataType::Undefined) {
             return Err(format!("GatedDeltaNet {name} must be FLOAT"));
         }
         if port.tensor_shape().is_some_and(|shape| shape.len() != rank) {
@@ -1337,7 +1337,7 @@ fn lower_gated_delta_net_replay(graph: &mut Graph, node: &Node) -> Result<Node, 
         .and_then(|s| s.get(2))
         .and_then(|d| d.as_static());
     let counts_port = graph.value(*counts);
-    if counts_port.dtype != DataType::Int32
+    if counts_port.dtype() != DataType::Int32
         || !counts_port
             .tensor_shape()
             .is_some_and(|dims| dims.len() == 1)
@@ -1358,7 +1358,7 @@ fn lower_gated_delta_net_replay(graph: &mut Graph, node: &Node) -> Result<Node, 
         ("beta", *pb, 3),
     ] {
         let value = graph.value(port);
-        if value.dtype != DataType::Float32
+        if value.dtype() != DataType::Float32
             || !value
                 .tensor_shape()
                 .is_some_and(|dims| dims.len() == rank && dims[1].as_static() == Some(capacity))
@@ -1474,7 +1474,7 @@ fn lower_gated_delta_net_replay(graph: &mut Graph, node: &Node) -> Result<Node, 
     .map(|(port, mask)| {
         let masked = emit_float_node(graph, "Where", 16, vec![Some(mask), Some(port), Some(zero)]);
         if let Some(shape) = graph.value(port).tensor_shape().cloned() {
-            graph.value_mut(masked).shape = shape;
+            graph.value_mut(masked).set_shape(shape);
             graph.mark_value_shape_known(masked);
         }
         masked
@@ -1604,7 +1604,7 @@ fn lower_attention(graph: &Graph, node: &Node) -> Result<Node, String> {
         .chain(mask.map(|id| (id, "additive mask")))
     {
         let value = graph.value(id);
-        if !matches!(value.dtype, DataType::Float32 | DataType::Undefined) {
+        if !matches!(value.dtype(), DataType::Float32 | DataType::Undefined) {
             return Err(format!("FlashAttnExt {name} must be FLOAT"));
         }
         if value.tensor_shape().is_some_and(|shape| shape.len() != 4) {
@@ -1687,7 +1687,7 @@ fn lower_flash_attn_ext_rows(graph: &mut Graph, node: &Node) -> Result<Node, Str
     attention.inputs = vec![Some(*q), Some(*k), Some(*v), Some(*mask)];
     let mut attention = lower_attention(graph, &attention)?;
     let indices = graph.value(*rows);
-    let index_dtype = indices.dtype;
+    let index_dtype = indices.dtype();
     let index_bytes = match index_dtype {
         DataType::Int32 => 4,
         DataType::Int64 => 8,
@@ -1825,7 +1825,7 @@ fn indexed_attention_bias(
         (ids, "bias indices", DataType::Int32, 3),
     ] {
         let value = graph.value(id);
-        if value.dtype != dtype
+        if value.dtype() != dtype
             || value
                 .tensor_shape()
                 .is_some_and(|shape| shape.len() != rank)
@@ -1943,7 +1943,7 @@ fn append_attention_sink(
     };
     let (q, k, v, mask) = (*q, *k, *v, *mask);
     let value = graph.value(sink);
-    if value.dtype != DataType::Float32
+    if value.dtype() != DataType::Float32
         || value.tensor_shape().is_some_and(|shape| shape.len() != 1)
     {
         return Err("head sinks must be a FLOAT vector of query head count".into());

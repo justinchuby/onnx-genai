@@ -145,11 +145,11 @@ fn candidate(
     let [weighted, sum_axis] = inputs(root)?;
     let dims = |v| g.value(v).tensor_shape().and_then(|s| as_static_shape(s));
     let eq = |v, expected: &[i64]| {
-        g.value(v).dtype == DataType::Int64
+        g.value(v).dtype() == DataType::Int64
             && dims(v).as_deref() == Some(&[expected.len()])
             && literal(g, ctx, v).as_deref() == Some(expected)
     };
-    let float = |v| g.value(v).dtype == DataType::Float32;
+    let float = |v| g.value(v).dtype() == DataType::Float32;
     let mut region = HashSet::from([root.id]);
     let mut get = |v, op| {
         let n = producer(g, v, op)?;
@@ -369,7 +369,7 @@ fn candidate(
             return Err("incompatible FLOAT geometry in expert dispatch");
         }
     }
-    if g.value(*selected).dtype != DataType::Int64
+    if g.value(*selected).dtype() != DataType::Int64
         || g.value(*selected).tensor_shape() != Some(&vec![tokens, Dim::Static(k)])
         || g.value(p2.routes).tensor_shape() != Some(&vec![routes, Dim::Static(1)])
     {
@@ -384,7 +384,7 @@ fn candidate(
                     || !float(scale)
                     || dims(scale).as_deref() != Some(&[experts, width, blocks])
                     || p.slots[2].is_some_and(|z| {
-                        g.value(z).dtype != DataType::Uint8
+                        g.value(z).dtype() != DataType::Uint8
                             || dims(z).as_deref() != Some(&[experts, width, blocks.div_ceil(2)])
                     })
                 {

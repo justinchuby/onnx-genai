@@ -49,7 +49,7 @@ pub(super) fn lower(graph: &mut Graph, node: &Node) -> Result<Node, String> {
     }
     let dims = arithmetic::shape(graph, weight, "optimizer W")?;
     let validate_state = |id, label| {
-        if graph.value(id).dtype != DataType::Float32
+        if graph.value(id).dtype() != DataType::Float32
             || arithmetic::shape(graph, id, label)? != dims
         {
             return Err(format!("{op} requires FLOAT {label} with W shape {dims:?}"));
@@ -67,7 +67,7 @@ pub(super) fn lower(graph: &mut Graph, node: &Node) -> Result<Node, String> {
         }
     }
     let count = if moments.is_some() { 7 } else { 2 };
-    if graph.value(params).dtype != DataType::Float32
+    if graph.value(params).dtype() != DataType::Float32
         || arithmetic::shape(graph, params, "optimizer params")? != [count]
     {
         return Err(format!("bind {op} params as FLOAT [{count}]"));

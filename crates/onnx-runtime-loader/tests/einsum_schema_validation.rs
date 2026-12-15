@@ -227,8 +227,8 @@ fn loader_accepts_single_named_einsum_output_with_unknown_metadata() {
         graph.value(output).declared_type,
         source.value(find(&source, "Y")).declared_type
     );
-    assert_eq!(graph.value(output).dtype, DataType::Float32);
-    assert_eq!(graph.value(output).shape, static_shape([2]));
+    assert_eq!(graph.value(output).dtype(), DataType::Float32);
+    assert_eq!(graph.value(output).shape(), static_shape([2]));
 }
 
 #[test]
@@ -254,8 +254,8 @@ fn omitted_interior_value_info_is_inferred_after_fail_fast_validation() {
         graph.value(interior).declared_type,
         source.value(find(&source, "interior")).declared_type
     );
-    assert_eq!(graph.value(interior).dtype, DataType::Float32);
-    assert_eq!(graph.value(interior).shape, static_shape([2]));
+    assert_eq!(graph.value(interior).dtype(), DataType::Float32);
+    assert_eq!(graph.value(interior).shape(), static_shape([2]));
 }
 
 #[test]
@@ -290,9 +290,9 @@ fn unannotated_f16_and_opset28_bf16_values_do_not_claim_placeholder_f32() {
                 graph.value(value).declared_type,
                 source.value(find(&source, name)).declared_type
             );
-            assert_eq!(graph.value(value).dtype, dtype, "{name}, opset {opset}");
+            assert_eq!(graph.value(value).dtype(), dtype, "{name}, opset {opset}");
             assert_eq!(
-                graph.value(value).shape,
+                graph.value(value).shape(),
                 static_shape([3]),
                 "{name}, opset {opset}"
             );
@@ -317,8 +317,8 @@ fn tensor_type_without_shape_is_known_type_not_a_declared_scalar() {
         let value = find(&graph, name);
         assert!(graph.value_type_is_known(value), "{name}");
         assert!(!graph.value_shape_is_known(value), "{name}");
-        assert_eq!(graph.value(value).dtype, DataType::Float16, "{name}");
-        assert!(graph.value(value).shape.is_empty(), "{name}");
+        assert_eq!(graph.value(value).dtype(), DataType::Float16, "{name}");
+        assert!(graph.value(value).shape().is_empty(), "{name}");
     }
 }
 
@@ -372,7 +372,7 @@ fn partial_metadata_still_rejects_every_known_invalid_fact() {
     let mut known_shape_unknown_type = einsum_graph(12, DataType::Float32);
     let input = known_shape_unknown_type.inputs()[0];
     let output = known_shape_unknown_type.outputs()[0];
-    known_shape_unknown_type.value_mut(input).shape = static_shape([2, 3]);
+    known_shape_unknown_type.value_mut(input).set_shape(static_shape([2, 3]));
     known_shape_unknown_type.mark_value_type_unknown(input);
     known_shape_unknown_type.mark_value_type_unknown(output);
     let invalid_rank = validate_model(&known_shape_unknown_type).unwrap_err();

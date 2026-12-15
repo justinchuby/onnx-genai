@@ -226,7 +226,7 @@ impl FusionPattern {
         // Unknown or different intermediate types require a richer precision
         // contract, so retain the original operators rather than silently
         // deleting their rounding boundaries. Standalone dtype support stays.
-        let dtype = graph.value(matched.output).dtype;
+        let dtype = graph.value(matched.output).dtype();
         if !matches!(
             dtype,
             DataType::Float16 | DataType::BFloat16 | DataType::Float32 | DataType::Float64
@@ -235,12 +235,12 @@ impl FusionPattern {
                 .node(id)
                 .input_values()
                 .chain(graph.node(id).output_values())
-                .any(|value| graph.value(value).dtype != dtype)
+                .any(|value| graph.value(value).dtype() != dtype)
         }) {
             return false;
         }
-        let mm_shape = &graph.value(mm_out).shape;
-        let bias_shape = &graph.value(bias).shape;
+        let mm_shape = &graph.value(mm_out).shape();
+        let bias_shape = &graph.value(bias).shape();
         if bias_shape.len() > mm_shape.len() {
             return false;
         }
@@ -405,7 +405,7 @@ impl FusionPattern {
     ) -> Option<FusedNodeSpec> {
         let nodes = &matched.nodes;
         let softmax = graph.node(*nodes.first()?);
-        let rank = graph.value(softmax.inputs[0]?).shape.len();
+        let rank = graph.value(softmax.inputs[0]?).shape().len();
         if rank == 0 {
             return None;
         }

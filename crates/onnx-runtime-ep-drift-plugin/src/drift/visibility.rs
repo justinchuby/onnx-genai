@@ -97,7 +97,7 @@ fn recognize(graph: &Graph, matched: &Match<'_>) -> Option<Node> {
     let max_v = capture_value(matched, "max_v").ok()?;
     let zero = capture_value(matched, "zero").ok()?;
     if *rows == 0
-        || graph.value(output).dtype != DataType::Bool
+        || graph.value(output).dtype() != DataType::Bool
         || !literal(graph, zero, 0)
         || scatter.attributes.len() != 2
         || !matches!(
@@ -118,7 +118,7 @@ fn recognize(graph: &Graph, matched: &Match<'_>) -> Option<Node> {
     let [1, input_rows, count @ 1..=MAX_WIDTH] = input_shape.as_slice() else {
         return None;
     };
-    if input_rows != rows || *count > *width || graph.value(indices).dtype != DataType::Int64 {
+    if input_rows != rows || *count > *width || graph.value(indices).dtype() != DataType::Int64 {
         return None;
     }
     let zero_base = inline(graph, empty).is_some_and(|empty| {

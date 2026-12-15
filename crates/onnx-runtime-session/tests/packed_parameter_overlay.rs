@@ -422,8 +422,8 @@ fn packed_half_bases_use_f32_factors_and_preserve_original_projection_rounding()
                 .collect::<Vec<_>>();
             for id in values {
                 let value = model.graph.value_mut(id);
-                if value.dtype == DataType::Float32 {
-                    value.set_tensor_facts(dtype, value.shape.clone());
+                if value.dtype() == DataType::Float32 {
+                    value.set_tensor_facts(dtype, value.shape().to_vec());
                 }
             }
             for (_, weight) in model.graph.initializers_mut() {
@@ -590,8 +590,8 @@ fn fixed_group_indices_and_identity_decode_operands_preserve_one_coefficient_sou
             let value = model.graph.value(original);
             let alias = model.graph.create_named_value(
                 format!("decode.alias{slot}"),
-                value.dtype,
-                value.shape.clone(),
+                value.dtype(),
+                value.shape().to_vec(),
             );
             model.graph.insert_node(Node::new(
                 NodeId(0),

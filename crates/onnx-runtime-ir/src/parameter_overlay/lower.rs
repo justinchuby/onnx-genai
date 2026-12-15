@@ -267,7 +267,7 @@ impl<'a> Body<'a> {
         value(
             &mut self.graph,
             name,
-            self.parent.value(parent_value).dtype,
+            self.parent.value(parent_value).dtype(),
             shape,
         )
     }

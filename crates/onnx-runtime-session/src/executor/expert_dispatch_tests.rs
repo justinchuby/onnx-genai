@@ -227,14 +227,14 @@ pub(super) fn check_affine_expert_source(use_mlx: bool, funded: bool) {
             let value = fused.value(id);
             let input = nested_graph.create_named_value(
                 value.name.as_ref().unwrap(),
-                value.dtype,
-                value.shape.clone(),
+                value.dtype(),
+                value.shape().to_vec(),
             );
             nested_graph.add_input(input);
         }
         let result = fused.value(fused.outputs()[0]);
         let output =
-            nested_graph.create_named_value("nested_output", result.dtype, result.shape.clone());
+            nested_graph.create_named_value("nested_output", result.dtype(), result.shape().to_vec());
         nested_graph.add_output(output);
         let owner = nested_graph.insert_node(Node::new(
             NodeId(0),
@@ -269,9 +269,9 @@ pub(super) fn check_affine_expert_source(use_mlx: bool, funded: bool) {
             .map(|&id| {
                 let value = fused.value(id);
                 let name = value.name.clone().unwrap();
-                let shape = onnx_runtime_ir::as_static_shape(&value.shape).unwrap();
+                let shape = onnx_runtime_ir::as_static_shape(value.shape()).unwrap();
                 let n = shape.iter().product::<usize>();
-                let tensor = if value.dtype == DataType::Float32 {
+                let tensor = if value.dtype() == DataType::Float32 {
                     let values: Vec<_> = (0..n)
                         .map(|i| {
                             if name == "router" {
@@ -302,7 +302,7 @@ pub(super) fn check_affine_expert_source(use_mlx: bool, funded: bool) {
                                 // deliberately zero down-projection expert.
                                 // Native experts remain nonzero, with the full
                                 // original standard graph as the final-Y oracle.
-                                let blocks = fused.value(source_node.inputs[6].unwrap()).shape[2]
+                                let blocks = fused.value(source_node.inputs[6].unwrap()).shape()[2]
                                     .as_static()
                                     .unwrap();
                                 let block = (i % shape[2]) / (shape[2] / blocks);
@@ -327,7 +327,7 @@ pub(super) fn check_affine_expert_source(use_mlx: bool, funded: bool) {
                             }
                         })
                         .collect();
-                    Tensor::from_raw(value.dtype, shape, &bytes).unwrap()
+                    Tensor::from_raw(value.dtype(), shape, &bytes).unwrap()
                 };
                 (name, tensor)
             })
@@ -1278,7 +1278,7 @@ fn routed_expert_target_is_strict_and_does_not_change_default_cpu_encoding_suppo
         .inputs
         .iter()
         .map(|id| {
-            id.map(|id| onnx_runtime_ir::as_static_shape(&graph.value(id).shape).unwrap())
+            id.map(|id| onnx_runtime_ir::as_static_shape(&graph.value(id).shape()).unwrap())
                 .unwrap_or_default()
         })
         .collect();
@@ -1355,12 +1355,12 @@ fn routed_expert_empty_batch_uses_no_workspace_or_body_calls() {
         .iter()
         .map(|id| {
             let value = graph.value(id.unwrap());
-            let shape = onnx_runtime_ir::as_static_shape(&value.shape).unwrap();
+            let shape = onnx_runtime_ir::as_static_shape(value.shape()).unwrap();
             let count = shape.iter().product();
-            if value.dtype == DataType::Float32 {
+            if value.dtype() == DataType::Float32 {
                 Tensor::from_f32(&shape, &vec![1.; count]).unwrap()
             } else {
-                Tensor::from_raw(value.dtype, shape, &vec![0x88; count]).unwrap()
+                Tensor::from_raw(value.dtype(), shape, &vec![0x88; count]).unwrap()
             }
         })
         .collect();

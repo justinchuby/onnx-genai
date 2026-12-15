@@ -191,7 +191,7 @@ fn prepare(source: &Graph, node: &Node) -> std::result::Result<Expansion, String
         || attr.k.get() > *experts
         || [*x, *router, *y]
             .into_iter()
-            .any(|id| source.value(id).dtype != DataType::Float32)
+            .any(|id| source.value(id).dtype() != DataType::Float32)
     {
         return Err(fail(
             "activation/probability/output dtype or shared token/expert geometry differs; preserve FLOAT source dimensions",
@@ -256,7 +256,7 @@ fn prepare(source: &Graph, node: &Node) -> std::result::Result<Expansion, String
             if *id == *x || *id == *router {
                 dims[0] = t;
             }
-            let v = g.create_value(value.dtype, dims);
+            let v = g.create_value(value.dtype(), dims);
             g.add_input(v);
             bindings.push((v, *id));
             Some(v)
@@ -467,7 +467,7 @@ impl OptimizationPass for Expand {
                     continue;
                 }
                 let dims = value
-                    .shape
+                    .shape()
                     .iter()
                     .map(|&dim| {
                         if dim == token_symbol {
@@ -479,7 +479,7 @@ impl OptimizationPass for Expand {
                         }
                     })
                     .collect();
-                let new = g.create_value(value.dtype, dims);
+                let new = g.create_value(value.dtype(), dims);
                 values.insert(old, new);
                 if let Some(weight) = graph.initializers().get(&old) {
                     g.set_initializer(new, weight.clone());
@@ -646,15 +646,17 @@ mod tests {
                 }
                 1 => {
                     let v = original.inputs[1].unwrap();
-                    g.value_mut(v).dtype = DataType::Float16;
+                    g.value_mut(v).set_dtype(DataType::Float16);
                 }
                 2 => {
                     let v = original.inputs[5].unwrap();
-                    g.value_mut(v).shape[0] = Dim::Static(4);
+                    g.value_mut(v).set_dim(0, Dim::Static(4));
                 }
                 3 => {
                     let v = original.inputs[0].unwrap();
-                    g.value_mut(v).shape.push(Dim::Static(1));
+                    let mut shape = g.value(v).shape().to_vec();
+                    shape.push(Dim::Static(1));
+                    g.value_mut(v).set_shape(shape);
                 }
                 4 => {
                     g.node_mut(id).inputs[3] = None;
@@ -688,12 +690,12 @@ mod tests {
         let y = g.node(id).outputs[0].unwrap();
         let condition = g.create_value(DataType::Bool, static_shape([]));
         g.add_input(condition);
-        let out = g.create_value(DataType::Float32, g.value(y).shape.clone());
+        let out = g.create_value(DataType::Float32, g.value(y).shape().to_vec());
         let owner = g.insert_node(Node::new(NodeId(0), "If", vec![Some(condition)], vec![out]));
         g.add_output(out);
         let mut body = Graph::new();
         let capture =
-            body.create_named_value("result", DataType::Float32, g.value(y).shape.clone());
+            body.create_named_value("result", DataType::Float32, g.value(y).shape().to_vec());
         body.add_output(capture);
         g.subgraphs.insert((owner, "then_branch".into()), body);
         let captured = g.captured_inputs_by_node();

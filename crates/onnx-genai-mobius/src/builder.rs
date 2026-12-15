@@ -292,7 +292,7 @@ impl GraphBuilder {
             } else if let Some(onnx_runtime_shape_inference::ValueType::Tensor(t)) =
                 &facts.value_type
             {
-                self.graph.value_mut(id).dtype = t.dtype;
+                self.graph.value_mut(id).set_dtype(t.dtype);
                 self.graph.mark_value_type_known(id);
                 if let Some(shape) = &t.shape {
                     let shape = shape.iter().map(|d| interner.lower(d)).collect();

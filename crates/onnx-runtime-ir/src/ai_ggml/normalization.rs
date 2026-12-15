@@ -143,12 +143,12 @@ pub(super) fn lower(graph: &Graph, node: &Node) -> Result<Node, String> {
         (_, [Some(x)]) => (*x, None),
         _ => return Err(format!("bind one X input for {}", spec.kind.name())),
     };
-    let dtype = graph.value(first).dtype;
+    let dtype = graph.value(first).dtype();
     let dims = arithmetic::shape(graph, first, "normalization first input")?;
     spec.validate_input(dtype, &dims)?;
     if let Some(second) = second {
         let shape = arithmetic::shape(graph, second, "normalization second input")?;
-        let dtype = graph.value(second).dtype;
+        let dtype = graph.value(second).dtype();
         if spec.kind == Kind::RmsNormBack {
             spec.validate_backward_input(dtype, &shape, &dims)?;
         } else {
