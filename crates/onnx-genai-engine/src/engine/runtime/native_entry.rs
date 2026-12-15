@@ -565,7 +565,9 @@ impl Engine {
                     | NativeSpeculationKind::GgufEagle3
             )
         );
-        let admitted_turn = if force_fresh_prefill {
+        let admit_needs_reset = options.cold_start
+            || (force_fresh_prefill && matches!(target, NativeSessionTarget::Conversation(_)));
+        let admitted_turn = if admit_needs_reset {
             NativeDecoderTurnParticipant::admit_reset(self, target, &prompt_tokens)
         } else {
             NativeDecoderTurnParticipant::admit(self, target, &prompt_tokens)

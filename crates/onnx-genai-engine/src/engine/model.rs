@@ -793,6 +793,20 @@ impl Engine {
             if !native.has_plugin_fused() {
                 return Ok(());
             }
+            // Bound interactive plugin/Metal prefill chunks to 512 tokens by
+            // default (matching llama.cpp's `-ub 512`) unless overridden via
+            // `ONNX_GENAI_PREFILL_CHUNK_SIZE`: keeps each Metal submission
+            // short so macOS WindowServer stays responsive, streams smooth
+            // per-chunk `prompt_progress`, and caps Metal prefill scratch at
+            // `S=512` (never compiling cold `S=1024`/`S=2048` shapes).
+            let interactive_chunk = std::env::var("ONNX_GENAI_PREFILL_CHUNK_SIZE")
+                .ok()
+                .and_then(|v| v.parse::<usize>().ok());
+            match interactive_chunk {
+                Some(0) => native.set_interactive_prefill_chunk_cap(None),
+                Some(explicit) => native.set_interactive_prefill_chunk_cap(Some(explicit)),
+                None => native.set_interactive_prefill_chunk_cap(Some(512)),
+            }
             tracing::info!("warming plugin/Metal decode, sampler, and prefill pipelines");
             let max_ctx = self
                 .context_limit
@@ -866,19 +880,34 @@ impl Engine {
             };
             if let Some(k) = verify_k
                 && native.has_verify_trajectories()
-                && 32 + 1 + k <= max_ctx
             {
-                native.reset()?;
-                let seed_prefill = diverse_tokens(28);
-                if native.decode_next_logits(&seed_prefill, 0).is_ok() {
-                    let past = native.current_len();
-                    let verify_tokens = diverse_tokens(1 + k);
-                    if let Err(err) = native.decode_verify(&verify_tokens, past) {
-                        tracing::warn!(
-                            verify_width = 1 + k,
-                            error = %err,
-                            "startup plugin warmup verify width failed"
+                // Warm the initial adaptive width (`1 + initial_k`), `S=2`
+                // shrink floor, and `1 + max_k` ceiling so dynamic-`k`
+                // transitions (including DFlash2 `max_k=7` starting at `S=4`)
+                // hit warm Metal pipelines from step 1.
+                let max_verify_rows = (onnx_genai_mobius::gguf::MAX_VERIFY_TRAJECTORY_STEPS
+                    as usize)
+                    .min(max_ctx.saturating_sub(32));
+                if max_verify_rows >= 2 {
+                    let verify_widths =
+                        crate::native_speculative::dynamic_k::DynamicDraftWidth::warmup_verify_widths(
+                            k,
+                            max_verify_rows,
                         );
+                    for vw in verify_widths {
+                        native.reset()?;
+                        let seed_prefill = diverse_tokens(28);
+                        if native.decode_next_logits(&seed_prefill, 0).is_ok() {
+                            let past = native.current_len();
+                            let verify_tokens = diverse_tokens(vw);
+                            if let Err(err) = native.decode_verify(&verify_tokens, past) {
+                                tracing::warn!(
+                                    verify_width = vw,
+                                    error = %err,
+                                    "startup plugin warmup verify width failed"
+                                );
+                            }
+                        }
                     }
                 }
             }
