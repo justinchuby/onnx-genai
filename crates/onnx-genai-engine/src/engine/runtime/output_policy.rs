@@ -91,7 +91,7 @@ impl CommitOnlyTokenStager {
 
 #[cfg(all(feature = "native-backend", any(test, feature = "test-output-staging")))]
 thread_local! {
-    static TEST_NATIVE_OUTPUT_STAGE_LIMIT: std::cell::Cell<Option<usize>> =
+    pub(super) static TEST_NATIVE_OUTPUT_STAGE_LIMIT: std::cell::Cell<Option<usize>> =
         const { std::cell::Cell::new(None) };
 }
 
