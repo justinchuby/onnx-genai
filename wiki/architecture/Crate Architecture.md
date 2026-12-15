@@ -10,7 +10,7 @@ tags:
 status: maintained
 lang: zh-CN
 created: 2026-08-17
-updated: 2026-08-19
+updated: 2026-12-15
 ---
 
 # Crate Architecture
@@ -37,7 +37,6 @@ flowchart TB
     EPS[CPU · CUDA · dynamic plugins]
     FOUND[Memory · tracing · comm · ABI foundations]
 
-    SURFACE --> FACADE
     SURFACE --> ENGINE
     FACADE --> ENGINE
     ENGINE --> POLICY
@@ -45,7 +44,7 @@ flowchart TB
     ENGINE --> SESSION
     SESSION --> GRAPH
     SESSION --> EPAPI
-    EPAPI --> EPS
+    EPS --> EPAPI
     SESSION --> FOUND
     EPS --> FOUND
 ```
@@ -56,10 +55,10 @@ flowchart TB
 
 | Crate | 角色 |
 |---|---|
-| `onnx-genai` | 小型公共 facade;re-export 引擎、KV、metadata、ORT 与预处理 API |
+| `onnx-genai` | 纯对外叶子 facade;re-export 引擎、KV、metadata、ORT 与预处理 API（供外部 Rust 消费方使用;仓库内 CLI/server 绕过该 facade，直接依赖 `onnx-genai-engine` 与相关策略 crate） |
 | `onnx-genai-cli` | 统一的 CLI 与交互式 REPL |
-| `onnx-genai-server` | 兼容 OpenAI 的 HTTP/SSE 服务器,含会话、指标与 admin/debug 路由 |
-| `onnx-runtime-python` | 统一 `nxrt` Python API，生成入口为 `nxrt.genai` |
+| `onnx-genai-server` | 兼容 OpenAI 的 HTTP/SSE 服务器,含会话、指标、文件系统缓存与 admin/debug 路由 |
+| `onnx-runtime-python` | 统一 `nxrt` Python API，生成入口为 `nxrt.genai`（默认与 `cuda` feature 均不静态链接 `onnx-runtime-ep-cuda`） |
 | `onnx-genai-capi` | 面向 C 的 GenAI API |
 | `onnx-genai-router` | 路由/模型选择支持 |
 
@@ -67,11 +66,12 @@ flowchart TB
 
 | Crate | 角色 |
 |---|---|
-| `onnx-genai-engine` | 主协调器:加载、生成、decode 循环、采样、speculative decoding、pipeline、后端选择 |
+| `onnx-genai-engine` | 主协调器:加载、生成、统一 turn 事务、decode 循环、采样、speculative decoding、pipeline、后端选择 |
 | `onnx-genai-scheduler` | 准入、优先级、batching、字节预算、压力与抢占决策 |
-| `onnx-genai-kv` | KV page、page table、prefix cache、fork/rewind、分层后备存储与遥测 |
+| `onnx-genai-kv` | KV page、page table、prefix cache、fork/rewind、分层后备存储（RAM+SSD）与遥测 |
 | `onnx-genai-metadata` | 推理 metadata 标准结构与校验 |
-| `onnx-genai-runtime-config` | 运行时配置模型 |
+| `onnx-genai-model-io` | 模型目录发现、配置/tokenizer 解析、权重字节估算与共享多模态输入准备（实际权重张量加载归 `onnx-runtime-loader`） |
+| `onnx-genai-runtime-config` | 运行时配置模型（首次读取时惰性初始化的进程级强类型配置快照） |
 | `onnx-genai-preprocess` | 图像/音频及模型声明的预处理 |
 | `onnx-genai-ort` | 生成引擎使用的 ONNX Runtime 集成 |
 
@@ -99,16 +99,18 @@ flowchart TB
 |---|---|
 | `onnx-runtime-session` | 原生 session 构造、planning、executor、tensor 所有权与异构执行 |
 | `onnx-runtime-eager` | Eager 执行表面 |
-| `onnx-runtime-ep-api` | 原生 execution-provider 与 kernel 契约 |
-| `onnx-runtime-ep-cpu` | CPU EP 与 kernel |
-| `onnx-runtime-ep-cuda` | CUDA EP、kernel、graph capture 与设备执行 |
-| `onnx-runtime-ep-plugin` | 对 ORT 风格 plugin EP 的导出/桥接支持（叠加版本化 `nxrt_ep_query_extensions_v1` 扩展） |
+| `onnx-runtime-ep-api` | 原生 execution-provider 与 kernel 契约（`--no-default-features` 为纯 Rust 契约；可选 `ort-bridge` feature 提供入站 ORT C ABI 宿主桥接） |
+| `onnx-runtime-ep-cpu` | CPU EP 与 kernel（另有动态插件封装 `onnx-runtime-ep-cpu-plugin`） |
+| `onnx-runtime-ep-cuda` | CUDA EP、kernel、graph capture 与设备执行（另有动态插件封装 `onnx-runtime-ep-cuda-plugin`） |
+| `onnx-runtime-ep-plugin` | ORT 风格 plugin EP 的共享导出适配层（版本化 `nxrt_ep_query_extensions_v1` 契约由 `onnx-runtime-ep-api` 定义与解析，由各具体第一方插件导出） |
 
 ### 基础设施与互操作
 
 | Crate 家族 | 角色 |
 |---|---|
-| `onnx-runtime-memory*` | 内存规划、虚拟内存、CUDA 内存与治理 |
+| `onnx-runtime-memory*` | 内存规划、虚拟内存、CUDA 内存（含 GPU 设备能力探测）与治理 |
+| `onnx-runtime-ort-sys` | 底层 ORT C 头文件绑定（`bindgen`/`libclang`）与动态库加载（独占 `OrtSearchEnv`） |
+| `onnx-runtime-cuda-version-guard` | CUDA 绑定版本选择守卫与共享库发现表 |
 | `onnx-runtime-tracer` | 运行时追踪与兼容 Perfetto 的 event |
 | `onnx-runtime-comm` | 分布式通信与 buffer 所有权 |
 | `onnx-runtime-capi` / `python` / `dlpack` | 原生运行时的语言与 tensor 互操作 |
@@ -121,6 +123,9 @@ flowchart TB
 > [!important] 优先向下依赖
 > 机制(mechanism)crate 不应依赖产品策略(product-policy)crate。例如,
 > allocator 原语不应依赖生成引擎,graph IR 也不应知道 HTTP 请求。
+> `.github/scripts/workspace_test_packages.py verify` 在 CI 中硬性检查这一方向约束:
+> 整个工作区从 `onnx-runtime-*` 指向 `onnx-genai-*` 的历史例外边已收口为唯一一条
+> （`onnx-runtime-python -> onnx-genai-engine`）。
 
 1. 公共表面可以依赖引擎 API,但不能依赖引擎内部实现。
 2. 引擎可以连接 GenAI 策略与后端机制。

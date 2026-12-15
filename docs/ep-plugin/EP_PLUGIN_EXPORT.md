@@ -210,7 +210,7 @@ The **outbound** direction (upstream ORT loads our EPs as plugins) is the gap.
 onnx-runtime-ep-cpu-plugin (cdylib)
   └── onnx-runtime-ep-plugin (adapter, lib)
         └── onnx-runtime-ep-api (trait + abi types)
-        └── onnx-genai-ort-sys (vendored ORT C types)
+        └── onnx-runtime-ort-sys (vendored ORT C types)
   └── onnx-runtime-ep-cpu (the real EP)
 
 onnx-runtime-ep-cuda-plugin (cdylib)
@@ -373,7 +373,7 @@ An EP simultaneously serves three consumers:
 - The shim crate is **not** a workspace default member. `cargo build` at the
   workspace root does not build it. An explicit
   `cargo build -p onnx-runtime-ep-cpu-plugin` produces the dylib.
-- The adapter crate (`onnx-runtime-ep-plugin`) depends on `onnx-genai-ort-sys`
+- The adapter crate (`onnx-runtime-ep-plugin`) depends on `onnx-runtime-ort-sys`
   for the C type definitions, but does **not** require a linked ORT library at
   build time — it only uses the type definitions and `ORT_API_VERSION` constant,
   which are generated from vendored headers by `ort-sys`'s `build.rs`.
