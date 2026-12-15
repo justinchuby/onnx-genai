@@ -192,13 +192,12 @@ impl PluginRuntime {
                     "governed factory requires the trusted Native Device profile; select that profile".into(),
                 ));
             }
-            // SAFETY: the explicitly trusted image exports this versioned signature.
-            let create = unsafe {
-                lib.library().get::<super::CreateGovernedFactoryV1>(super::GOVERNED_FACTORY_V1)
-            }
-            .map_err(|err| error(format!(
-                "governed factory requires nxrt_ep_create_governed_factory_v1 ({err}); use a plugin with Native governed allocation support"
-            )))?;
+            let create = lib
+                .extensions()
+                .create_governed_factory
+                .ok_or_else(|| error(
+                    "governed factory requires nxrt_ep_create_governed_factory_v1 (via nxrt_ep_query_extensions_v1 or direct symbol); use a plugin with Native governed allocation support".into(),
+                ))?;
             if release_factory.is_none() {
                 return Err(error("Native governed factories require ReleaseEpFactory; use a plugin that can tear down its factory and leases".into()));
             }
@@ -288,12 +287,13 @@ pub(super) fn apply_pre_factory_options(library: &super::PluginLibrary) -> Resul
     if entries.is_empty() {
         return Ok(());
     }
-    type Configure = unsafe extern "C" fn(*const *const c_char, *const *const c_char, usize) -> u32;
-    // SAFETY: The versioned hook borrows both string arrays synchronously.
-    let configure = unsafe { library.image.library().get::<Configure>(b"nxrt_ep_configure_v1") }
-        .map_err(|err| EpError::EpLoadFailed {
+    let configure = library
+        .image
+        .extensions()
+        .configure
+        .ok_or_else(|| EpError::EpLoadFailed {
             path: library.path.clone(),
-            reason: format!("pre-factory options require a plugin exporting nxrt_ep_configure_v1 ({err}); use a compatible plugin or remove the nxrt.pre_factory entries"),
+            reason: "pre-factory options require a plugin exporting nxrt_ep_configure_v1 (via nxrt_ep_query_extensions_v1 or direct symbol); use a compatible plugin or remove the nxrt.pre_factory entries".into(),
         })?;
     let (keys, values): (Vec<_>, Vec<_>) = entries
         .iter()

@@ -47,8 +47,6 @@ pub type Allocate = unsafe extern "C" fn(
 pub type SupportsDtype = unsafe extern "C" fn(*mut c_void, i32) -> i32;
 pub type IsHostAccessible = unsafe extern "C" fn(*mut c_void) -> i32;
 pub type Release = unsafe extern "C" fn(*mut c_void);
-type Get =
-    unsafe extern "C" fn(u32, *const c_char, *mut SharedTensorApi, *mut c_char, usize) -> i32;
 
 fn failure(operation: &str, code: i32, error: &[c_char]) -> EpError {
     let bytes: Vec<_> = error
@@ -84,12 +82,7 @@ impl PluginSharedTensorAllocator {
         image: &Arc<super::code::NativeCodeImage>,
         registration: Option<&CStr>,
     ) -> Result<Option<Arc<Self>>> {
-        // SAFETY: a configured plugin image exposes the versioned symbol with this signature.
-        let Ok(get) = (unsafe {
-            image
-                .library()
-                .get::<Get>(b"nxrt_get_shared_tensor_allocator\0")
-        }) else {
+        let Some(get) = image.extensions().get_shared_tensor_allocator else {
             return Ok(None);
         };
         let mut api = SharedTensorApi::default();

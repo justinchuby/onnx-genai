@@ -354,14 +354,7 @@ impl InvocationStream {
         bytes: usize,
     ) -> Result<()> {
         self.validate_external_range_with(runtime, address, bytes, || {
-            unsafe {
-                self.runtime
-                    .lib
-                    .library()
-                    .get::<ValidateExternalRangeV1>(b"nxrt_ep_validate_external_device_range_v1\0")
-            }
-            .ok()
-            .map(|symbol| *symbol)
+            self.runtime.lib.extensions().validate_external_device_range
         })
     }
 

@@ -1,6 +1,7 @@
 [
   "_CreateEpFactories",
   "_ReleaseEpFactory",
+  "_nxrt_ep_query_extensions_v1",
   "_nxrt_plugin_retain_model_function",
   "_nxrt_get_semantic_state_api",
   "_nxrt_get_shared_tensor_allocator",

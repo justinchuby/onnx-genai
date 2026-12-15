@@ -938,6 +938,51 @@ pub unsafe extern "C" fn nxrt_ep_create_governed_factory_v1(
 
 const _: onnx_runtime_ep_api::abi::CreateGovernedFactoryV1 = nxrt_ep_create_governed_factory_v1;
 
+/// Unified versioned nxrt extension discovery table layered on top of ORT's EP ABI.
+///
+/// # Safety
+/// `out` must point to a writable [`onnx_runtime_ep_api::abi::extensions::NxrtEpExtensionsV1`]
+/// whose leading `(struct_size, version)` header is initialized; when `error_buf`
+/// is non-null, it must be writable for `error_capacity` bytes.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn nxrt_ep_query_extensions_v1(
+    out: *mut onnx_runtime_ep_api::abi::extensions::NxrtEpExtensionsV1,
+    error_buf: *mut std::ffi::c_char,
+    error_capacity: usize,
+) -> i32 {
+    use onnx_runtime_ep_api::abi::extensions::{
+        CAP_CONFIGURE_V1, CAP_GOVERNED_FACTORY_V1, NxrtEpExtensionsV1, respond_extensions_v1,
+    };
+    #[cfg(feature = "cuda")]
+    use onnx_runtime_ep_api::abi::extensions::{
+        CAP_CUDA_LEGACY_STREAM_FENCE_V1, CAP_VALIDATE_EXTERNAL_DEVICE_RANGE_V1,
+    };
+
+    #[cfg(feature = "cuda")]
+    let table = NxrtEpExtensionsV1 {
+        capabilities: CAP_CONFIGURE_V1
+            | CAP_GOVERNED_FACTORY_V1
+            | CAP_CUDA_LEGACY_STREAM_FENCE_V1
+            | CAP_VALIDATE_EXTERNAL_DEVICE_RANGE_V1,
+        configure: Some(nxrt_ep_configure_v1),
+        create_governed_factory: Some(nxrt_ep_create_governed_factory_v1),
+        cuda_legacy_stream_fence: Some(nxrt_ep_cuda_legacy_stream_fence_v1),
+        validate_external_device_range: Some(nxrt_ep_validate_external_device_range_v1),
+        ..NxrtEpExtensionsV1::default()
+    };
+    #[cfg(not(feature = "cuda"))]
+    let table = NxrtEpExtensionsV1 {
+        capabilities: CAP_CONFIGURE_V1 | CAP_GOVERNED_FACTORY_V1,
+        configure: Some(nxrt_ep_configure_v1),
+        create_governed_factory: Some(nxrt_ep_create_governed_factory_v1),
+        ..NxrtEpExtensionsV1::default()
+    };
+    // SAFETY: forwarded directly from caller contract.
+    unsafe { respond_extensions_v1(out, error_buf, error_capacity, table) }
+}
+
+const _: onnx_runtime_ep_api::abi::extensions::QueryEpExtensionsV1 = nxrt_ep_query_extensions_v1;
+
 /// The diagnostic message emitted when the plugin is built **without** the
 /// `cuda` feature. This is the exact string passed to `panic_to_fail_status`
 /// on the fail-closed path in [`CreateEpFactories`]; it is defined here (rather
