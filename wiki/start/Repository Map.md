@@ -82,7 +82,7 @@ flowchart TD
 | 原生 session/executor | `crates/onnx-runtime-session` |
 | execution-provider 契约 | `crates/onnx-runtime-ep-api` |
 | CPU 或 CUDA kernel | `crates/onnx-runtime-ep-cpu`、`crates/onnx-runtime-ep-cuda` |
-| plugin EP 互操作 | `crates/onnx-runtime-ep-plugin`、`*-plugin`、`ep-nxrt-*` |
+| plugin EP 互操作 | `crates/onnx-runtime-ep-plugin`、`*-plugin`、`onnx-runtime-ep-api::abi::extensions` |
 | 内存治理或 VMM | `crates/onnx-runtime-memory-*`,再看 [[memory/Memory Management for Beginners]] |
 | 追踪与性能分析 | `crates/onnx-runtime-tracer` 与 engine 的 `runtime_trace` |
 | 分布式 collective | `crates/onnx-runtime-comm` |
