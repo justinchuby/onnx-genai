@@ -457,6 +457,36 @@ unsafe fn elementwise_f16_neon(op: &dyn ElementwiseOp, src: &[u16], dst: &mut [u
 
 // ─── bf16 dispatch (chunked widen→f32 SIMD→narrow, zero heap allocation) ────
 
+/// Apply `op` to contiguous `bf16` slices in `HALF_STAGE_CHUNK`-sized stack
+/// buffers, widening with sNaN quieting and narrowing with IEEE RNE.
+///
+/// # Safety
+/// `dst` must point to `src.len()` aligned, writable `u16` slots (may be
+/// uninitialized) disjoint from `src`.
+unsafe fn elementwise_bf16_staged_ptr(op: &dyn ElementwiseOp, src: &[u16], dst: *mut u16) {
+    let mut widened = [0.0f32; HALF_STAGE_CHUNK];
+    let mut applied = [0.0f32; HALF_STAGE_CHUNK];
+    let mut offset = 0usize;
+    for src_chunk in src.chunks(HALF_STAGE_CHUNK) {
+        let chunk_len = src_chunk.len();
+        crate::dtype::widen_bf16_slice_quieting_into(src_chunk, &mut widened[..chunk_len]);
+        op.apply_f32_bulk(&widened[..chunk_len], &mut applied[..chunk_len]);
+        // SAFETY: caller guarantees `dst.add(offset)` has `chunk_len` aligned
+        // writable slots disjoint from `applied`.
+        unsafe {
+            crate::dtype::narrow_bf16_slice_into_ptr(&applied[..chunk_len], dst.add(offset));
+        }
+        offset += chunk_len;
+    }
+}
+
+#[cfg(test)]
+fn elementwise_bf16_staged(op: &dyn ElementwiseOp, src: &[u16], dst: &mut [u16]) {
+    assert_eq!(src.len(), dst.len(), "bf16 staging needs equal lengths");
+    // SAFETY: `src` and `dst` are disjoint equal-length slices.
+    unsafe { elementwise_bf16_staged_ptr(op, src, dst.as_mut_ptr()) };
+}
+
 fn dispatch_dense_bf16(
     op: &dyn ElementwiseOp,
     input: &TensorView,
@@ -471,19 +501,8 @@ fn dispatch_dense_bf16(
     let src_u16 = unsafe { std::slice::from_raw_parts(input.data_ptr::<u16>(), len) };
     let dst_ptr = output.data_ptr_mut::<u16>();
 
-    let mut widened = [0.0f32; HALF_STAGE_CHUNK];
-    let mut applied = [0.0f32; HALF_STAGE_CHUNK];
-    let mut offset = 0usize;
-    for src_chunk in src_u16.chunks(HALF_STAGE_CHUNK) {
-        let chunk_len = src_chunk.len();
-        crate::dtype::widen_bf16_slice_quieting_into(src_chunk, &mut widened[..chunk_len]);
-        op.apply_f32_bulk(&widened[..chunk_len], &mut applied[..chunk_len]);
-        // SAFETY: `dst_ptr.add(offset)` has `chunk_len` aligned writable slots disjoint from `applied`.
-        unsafe {
-            crate::dtype::narrow_bf16_slice_into_ptr(&applied[..chunk_len], dst_ptr.add(offset))
-        };
-        offset += chunk_len;
-    }
+    // SAFETY: `src_u16` and `dst_ptr` are verified disjoint aligned `len`-element buffers.
+    unsafe { elementwise_bf16_staged_ptr(op, src_u16, dst_ptr) };
 
     Ok(())
 }
@@ -1059,6 +1078,80 @@ mod tests {
         assert_eq!(results[2], 0.0);
         assert_eq!(results[3], 1.0);
     }
+
+    #[test]
+    fn bf16_staged_path_is_bit_identical_over_whole_domain_and_tails() {
+        let ops: Vec<(&str, Box<dyn ElementwiseOp>)> = vec![
+            ("Relu", Box::new(ReluOp)),
+            (
+                "Clip(-1,1)",
+                Box::new(ClipOp {
+                    minimum: -1.0,
+                    maximum: 1.0,
+                }),
+            ),
+            (
+                "Clip(0,inf)",
+                Box::new(ClipOp {
+                    minimum: 0.0,
+                    maximum: f32::INFINITY,
+                }),
+            ),
+        ];
+        let all: Vec<u16> = (0..=u16::MAX).collect();
+        let all_f32: Vec<f32> = all
+            .iter()
+            .map(|&bits| half::bf16::from_bits(bits).to_f32())
+            .collect();
+        let mut ref_f32 = vec![0.0f32; all.len()];
+        let mut dst = vec![0u16; all.len()];
+        for (name, op) in &ops {
+            op.apply_f32_bulk(&all_f32, &mut ref_f32);
+            elementwise_bf16_staged(op.as_ref(), &all, &mut dst);
+            for (i, (&bits, &r)) in all.iter().zip(&ref_f32).enumerate() {
+                let want = half::bf16::from_f32(r).to_bits();
+                assert_eq!(
+                    dst[i], want,
+                    "{name}: bf16 input {bits:#06x} gave {:#06x}, reference gives {want:#06x}",
+                    dst[i]
+                );
+            }
+        }
+        // Tail lengths around HALF_STAGE_CHUNK and vector widths.
+        let pattern: Vec<u16> = (0..=u16::MAX).step_by(7).collect();
+        for len in [
+            0,
+            1,
+            3,
+            7,
+            8,
+            9,
+            15,
+            16,
+            17,
+            HALF_STAGE_CHUNK - 1,
+            HALF_STAGE_CHUNK,
+            HALF_STAGE_CHUNK + 1,
+            HALF_STAGE_CHUNK + 7,
+        ] {
+            let src = &pattern[..len];
+            let src_f32: Vec<f32> = src
+                .iter()
+                .map(|&s| half::bf16::from_bits(s).to_f32())
+                .collect();
+            let mut want_f32 = vec![0.0f32; len];
+            let mut got = vec![0u16; len];
+            for (name, op) in &ops {
+                op.apply_f32_bulk(&src_f32, &mut want_f32);
+                let want: Vec<u16> = want_f32
+                    .iter()
+                    .map(|&v| half::bf16::from_f32(v).to_bits())
+                    .collect();
+                elementwise_bf16_staged(op.as_ref(), src, &mut got);
+                assert_eq!(got, want, "{name}: bf16 tail mismatch at length {len}");
+            }
+        }
+    }
 }
 
 #[cfg(all(test, any(target_arch = "x86", target_arch = "x86_64")))]
@@ -1094,8 +1187,7 @@ mod x86_stage_tests {
 
     fn vector_bf16(op: &dyn ElementwiseOp, src: &[u16]) -> Vec<u16> {
         let mut dst = vec![0u16; src.len()];
-        // SAFETY: guarded by the caller's `available()` check.
-        unsafe { elementwise_bf16_avx2(op, src, &mut dst) };
+        elementwise_bf16_staged(op, src, &mut dst);
         dst
     }
 

@@ -304,13 +304,13 @@ impl DecodeState {
                     sliding_window: None,
                     sink_tokens: 0,
                     retained_kv_len: 0,
-                    runner: Some(DecodeRunner::StaticCache(
+                    runner: Some(DecodeRunner::StaticCache(Box::new(
                         StaticCacheDecodeSession::new_owned(
                             Arc::clone(session),
                             StaticCacheDecodeOptions { batch_size: 1 },
                             io,
                         )?,
-                    )),
+                    ))),
                     #[cfg(test)]
                     test_runner_marker: false,
                 })
@@ -334,8 +334,8 @@ impl DecodeState {
                     && state.io.state_pairs.is_empty()
                     && state.positions.is_none()
                 {
-                    state.runner =
-                        Some(DecodeRunner::PastPresent(DecodeSession::new_owned_with_io(
+                    state.runner = Some(DecodeRunner::PastPresent(Box::new(
+                        DecodeSession::new_owned_with_io(
                             Arc::clone(session),
                             DecodeSessionOptions {
                                 batch_size: 1,
@@ -343,7 +343,8 @@ impl DecodeState {
                                 past_present_share_buffer: Some(*shared_buffer),
                             },
                             io,
-                        )?));
+                        )?,
+                    )));
                 }
                 Ok(state)
             }

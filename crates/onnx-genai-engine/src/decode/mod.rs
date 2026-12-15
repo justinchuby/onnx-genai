@@ -166,23 +166,22 @@ pub(crate) trait DecodeBackend {
     }
 }
 
-#[allow(clippy::large_enum_variant)]
 enum DecodeRunner {
-    StaticCache(StaticCacheDecodeSession<'static>),
-    PastPresent(DecodeSession<'static>),
+    StaticCache(Box<StaticCacheDecodeSession<'static>>),
+    PastPresent(Box<DecodeSession<'static>>),
     // Kept for the planned native DecodeState runner construction path.
     #[cfg_attr(feature = "native-backend", allow(dead_code))]
     #[cfg(feature = "native-backend")]
-    Native(crate::native_decode::NativeDecodeSession),
+    Native(Box<crate::native_decode::NativeDecodeSession>),
 }
 
 impl DecodeRunner {
     fn as_backend(&mut self) -> &mut dyn DecodeBackend {
         match self {
-            DecodeRunner::StaticCache(runner) => runner,
-            DecodeRunner::PastPresent(runner) => runner,
+            DecodeRunner::StaticCache(runner) => runner.as_mut(),
+            DecodeRunner::PastPresent(runner) => runner.as_mut(),
             #[cfg(feature = "native-backend")]
-            DecodeRunner::Native(runner) => runner,
+            DecodeRunner::Native(runner) => runner.as_mut(),
         }
     }
 
@@ -202,7 +201,7 @@ impl DecodeRunner {
     #[cfg(feature = "native-backend")]
     fn native_recurrent_mut(&mut self) -> Option<&mut crate::native_decode::NativeDecodeSession> {
         match self {
-            DecodeRunner::Native(runner) if runner.has_recurrent_state() => Some(runner),
+            DecodeRunner::Native(runner) if runner.has_recurrent_state() => Some(runner.as_mut()),
             _ => None,
         }
     }

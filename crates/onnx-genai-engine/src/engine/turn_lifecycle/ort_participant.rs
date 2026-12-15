@@ -16,7 +16,7 @@ pub(crate) struct DecoderTurnParticipant {
     connector_stats: ConnectorStats,
     decode: crate::decode::DecodeTurnBaseline,
     draft: Option<DraftTurnParticipant>,
-    full_prompt_undo: Option<FullPromptUndo>,
+    full_prompt_undo: Option<Box<FullPromptUndo>>,
 }
 
 struct DraftTurnParticipant {
@@ -189,11 +189,11 @@ impl DecoderTurnParticipant {
             }
             _ => None,
         };
-        self.full_prompt_undo = Some(FullPromptUndo {
+        self.full_prompt_undo = Some(Box::new(FullPromptUndo {
             target_decode,
             target_pages,
             draft,
-        });
+        }));
         Ok(())
     }
 

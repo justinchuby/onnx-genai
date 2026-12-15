@@ -44,7 +44,7 @@ impl Engine {
         let decode_state = self.new_target_decode_state()?;
         let id = self.kv_cache.create_sequence();
         let draft = if let Some(draft_model) = &mut self.draft {
-            Some(DraftSession {
+            Some(Box::new(DraftSession {
                 seq: draft_model.kv_cache.create_sequence(),
                 tokens: Vec::new(),
                 kv_token_count: 0,
@@ -53,7 +53,7 @@ impl Engine {
                     &draft_model.decode_path,
                     draft_model.io.as_ref(),
                 )?,
-            })
+            }))
         } else {
             None
         };
@@ -826,7 +826,7 @@ impl Engine {
     pub(super) fn prepare_active_generate(
         &mut self,
         request: PrioritizedGenerateRequest,
-    ) -> anyhow::Result<ActiveGenerate> {
+    ) -> anyhow::Result<Box<ActiveGenerate>> {
         request.request.options.validate()?;
         self.admit_stateful_ngram_request(&request.request.options)?;
         let mut options = request.request.options.clone();
@@ -976,7 +976,7 @@ impl Engine {
             options.max_new_tokens,
             request.priority,
         );
-        Ok(ActiveGenerate {
+        Ok(Box::new(ActiveGenerate {
             clock: loop_state.clock,
             cursor,
             turn,
@@ -996,7 +996,7 @@ impl Engine {
             step: loop_state.step,
             rng: loop_state.rng,
             setup_finish,
-        })
+        }))
     }
 
     pub(super) fn step_active_generate(
@@ -1132,37 +1132,38 @@ impl Engine {
 
     pub(super) fn finish_active_generate(
         &mut self,
-        mut active: ActiveGenerate,
+        active: Box<ActiveGenerate>,
     ) -> anyhow::Result<usize> {
-        let session_id = active.session_id;
+        let ActiveGenerate {
+            cursor,
+            turn,
+            session_id,
+            mut state,
+            max_context,
+            prompt_len,
+            generated_tokens,
+            ..
+        } = *active;
         let result = (|| -> anyhow::Result<()> {
             // The workflow's own emit and the tokens this drive committed describe
             // the same generation; if they disagree, one is wrong and nothing
             // outside can tell which.
             crate::pipeline::generation::verify_emitted_tokens(
                 &self.workflow,
-                &active.cursor,
-                &active.generated_tokens,
+                &cursor,
+                &generated_tokens,
             )?;
-            active.cursor.finish(&self.workflow)?;
-            if !exceeded_context_limit(active.state.tokens.len(), active.max_context) {
-                self.ensure_generated_kv_current(
-                    active.session_id,
-                    &mut active.state,
-                    active.generated_tokens.len(),
-                )?;
+            cursor.finish(&self.workflow)?;
+            if !exceeded_context_limit(state.tokens.len(), max_context) {
+                self.ensure_generated_kv_current(session_id, &mut state, generated_tokens.len())?;
             }
             Ok(())
         })();
         let result = match result {
             Ok(()) => {
-                let _outcome = active.turn.commit(self)?;
-                if !exceeded_context_limit(active.state.tokens.len(), active.max_context)
-                    && let Err(error) = self.insert_cached_prefixes(
-                        active.session_id,
-                        &active.state,
-                        active.prompt_len,
-                    )
+                let _outcome = turn.commit(self)?;
+                if !exceeded_context_limit(state.tokens.len(), max_context)
+                    && let Err(error) = self.insert_cached_prefixes(session_id, &state, prompt_len)
                 {
                     tracing::debug!(
                         %error,
@@ -1170,15 +1171,15 @@ impl Engine {
                     );
                 }
                 Ok(if self.kv_model.is_some() {
-                    active.state.kv_token_count
+                    state.kv_token_count
                 } else {
                     0
                 })
             }
-            Err(error) => match active.turn.abort(
+            Err(error) => match turn.abort(
                 self,
                 session_id,
-                &mut active.state,
+                &mut state,
                 crate::pipeline::TurnAbortReason::CommitFailure,
             ) {
                 Ok(_outcome) => Err(error),
@@ -1188,8 +1189,8 @@ impl Engine {
                 ))),
             },
         };
-        self.sessions.insert(session_id, active.state);
-        self.scheduler.complete(active.session_id);
+        self.sessions.insert(session_id, state);
+        self.scheduler.complete(session_id);
         result
     }
 

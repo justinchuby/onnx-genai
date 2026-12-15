@@ -2844,7 +2844,7 @@ impl Engine {
         let total_requests = arrivals.len();
         let mut next_arrival = 0;
         let mut generated_steps = 0;
-        let mut active: HashMap<SessionId, ActiveGenerate> = HashMap::new();
+        let mut active: HashMap<SessionId, Box<ActiveGenerate>> = HashMap::new();
         let mut results = Vec::with_capacity(total_requests);
 
         while results.len() < total_requests {
