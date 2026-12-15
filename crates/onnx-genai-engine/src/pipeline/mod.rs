@@ -1769,7 +1769,7 @@ impl WorkflowRuntime {
         let residency_ceiling_bytes = resolve_memory_strategy_hot_tier_bytes(&config.limits, None)?;
         #[cfg(feature = "native-cuda")]
         let memory_strategy_overrides = crate::engine::memory_strategy_overrides_from_cuda_env(
-            onnx_runtime_ep_cuda::DeviceOffloadPolicy::from_env(),
+            onnx_runtime_ep_api::offload::DeviceOffloadPolicy::from_env(),
         );
         #[cfg(not(feature = "native-cuda"))]
         let memory_strategy_overrides = crate::engine::MemoryStrategyOverrides::default();
@@ -1797,7 +1797,7 @@ impl WorkflowRuntime {
             minimum_useful_weight_budget_bytes,
             #[cfg(feature = "native-cuda")]
             default_dynamic_device_budget_bytes: Some(
-                onnx_runtime_ep_cuda::DEFAULT_DEVICE_OFFLOAD_BUDGET_BYTES,
+                onnx_runtime_ep_api::offload::DEFAULT_DEVICE_OFFLOAD_BUDGET_BYTES,
             ),
             #[cfg(not(feature = "native-cuda"))]
             default_dynamic_device_budget_bytes: None,

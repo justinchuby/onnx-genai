@@ -25,6 +25,7 @@ use crate::error::{EpError, Result};
 use crate::kernel::{Kernel, KernelMatch};
 use crate::provider::{DeviceBuffer, EpConfig, EpId, ExecutionProvider, Fence};
 mod code;
+pub mod cuda_plugin;
 mod device;
 pub mod extensions;
 mod ffi_helpers;

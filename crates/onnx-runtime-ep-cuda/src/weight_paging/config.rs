@@ -7,17 +7,12 @@
 use std::collections::HashSet;
 use std::sync::OnceLock;
 
-/// Parse `ONNX_GENAI_ZERO_COPY_HYBRID`. Defaults **OFF** (opt-in):
-/// only `1`/`true`/`yes`/`on` (case/whitespace-insensitive) enable it.
-pub(super) fn zero_copy_hybrid_from_env_value(value: Option<&str>) -> bool {
-    match value {
-        Some(value) => matches!(
-            value.trim().to_ascii_lowercase().as_str(),
-            "1" | "true" | "yes" | "on"
-        ),
-        None => false,
-    }
-}
+#[cfg(test)]
+use onnx_runtime_ep_api::offload::evict_order_from_env_value;
+pub use onnx_runtime_ep_api::offload::{
+    EvictOrderProbe, WEIGHT_OFFLOAD_EVICT_ORDER_ENV, evict_order_probe_from_env,
+    zero_copy_hybrid_from_env_value,
+};
 
 /// Diagnostic knob (#864): perform the deferred weight's real streaming copy
 /// instead of binding its host-mapped device pointer. Isolates the deferral/
@@ -217,61 +212,6 @@ pub(super) fn zero_copy_budget_bytes() -> u64 {
 ///
 /// This exists purely to answer the #888 discriminating question: byte-aware
 /// residency (#886) changed *two* independent things at once — it started
-/// *retaining* large tensors that used to bypass, **and** it started evicting
-/// the *smallest* resident instead of the front-of-order oldest one. If merely
-/// changing the eviction victim — while keeping the shipped size-blind
-/// always-bypass semantics — is enough to corrupt decode output, the surrounding
-/// offload path harbours a latent order-dependent defect (explanation 2). If
-/// only the full byte-aware policy (which also flips pages from bypass to
-/// retained) corrupts, the defect is specific to that retain change
-/// (explanation 1). Default (`lru`, or unset) is byte-identical to the shipped
-/// path; every other value is opt-in and experimental.
-pub const WEIGHT_OFFLOAD_EVICT_ORDER_ENV: &str = "ONNX_GENAI_WEIGHT_OFFLOAD_EVICT_ORDER";
-
-/// Eviction victim ordering for the size-blind admission path. Only the victim
-/// changes; the always-bypass decision, the strong-count-1 evictable predicate,
-/// and the pre-eviction stream drain are all identical to the shipped path.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
-pub enum EvictOrderProbe {
-    /// Front-of-order oldest evictable page — the shipped `next_evictable_key`
-    /// behaviour. Byte-identical default.
-    #[default]
-    Lru,
-    /// Most-recently-used evictable page (reverse recency). A "trivially
-    /// different but still-correct" order: it only ever targets `strong_count
-    /// == 1` pages, exactly like LRU.
-    Mru,
-    /// Smallest evictable page by bytes — the eviction *target* byte-aware uses,
-    /// but decoupled from byte-aware's retain-large decision.
-    Smallest,
-    /// Largest evictable page by bytes.
-    Largest,
-}
-
-/// Parse [`WEIGHT_OFFLOAD_EVICT_ORDER_ENV`]. Unset or unrecognised keeps the
-/// shipped `Lru` order, so the default path stays byte-identical.
-pub(crate) fn evict_order_from_env_value(value: Option<&str>) -> EvictOrderProbe {
-    match value.map(|value| value.trim().to_ascii_lowercase()) {
-        Some(value) => match value.as_str() {
-            "mru" | "reverse" => EvictOrderProbe::Mru,
-            "smallest" | "small" => EvictOrderProbe::Smallest,
-            "largest" | "large" => EvictOrderProbe::Largest,
-            _ => EvictOrderProbe::Lru,
-        },
-        None => EvictOrderProbe::Lru,
-    }
-}
-
-/// Read [`WEIGHT_OFFLOAD_EVICT_ORDER_ENV`] from the process environment.
-#[must_use]
-pub fn evict_order_probe_from_env() -> EvictOrderProbe {
-    evict_order_from_env_value(
-        std::env::var(WEIGHT_OFFLOAD_EVICT_ORDER_ENV)
-            .ok()
-            .as_deref(),
-    )
-}
-
 /// #888 diagnostic env: when truthy, drain the compute and copy streams
 /// immediately before every H2D page-in fill. Default OFF (byte-identical).
 /// Used to classify whether byte-aware residency's corruption is a

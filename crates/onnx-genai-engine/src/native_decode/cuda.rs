@@ -3369,7 +3369,7 @@ impl DecodeCudaState {
             // id + capture-error pair per sequence) plus per-sequence scratch
             // (stage 2b-impl-3, #750). At `batch == 1` this is byte-identical to
             // the previous `2 + scratch_words(vocab)` allocation.
-            2 * batch + onnx_runtime_ep_cuda::device_argmax_scratch_words(vocab, batch)
+            2 * batch + onnx_runtime_ep_api::offload::device_argmax_scratch_words(vocab, batch)
         };
         #[cfg(not(feature = "native-cuda"))]
         let argmax_words = 2 * batch;

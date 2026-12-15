@@ -50,6 +50,7 @@ pub use host_output::HostOutputBytes;
 pub mod kernel;
 pub mod mean_variance_normalization;
 pub mod negative_log_likelihood_loss;
+pub mod offload;
 pub mod one_hot;
 pub mod packed_routed;
 pub mod provider;
