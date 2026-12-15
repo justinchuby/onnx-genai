@@ -120,11 +120,11 @@ contract: the generic EP cannot report device-global capacity.
 |---|---|
 | `cargo check --offline --workspace --all-targets` | Passed; existing unrelated unused-import/dead-code warnings remain |
 | `cargo check --offline -p onnx-runtime-ep-cuda --all-targets --features gpu-tests` | Passed; compilation only, no CUDA device |
-| `cargo test --offline -p onnx-genai-ort-sys` | Passed: seven bootstrap tests and one real-library C API roundtrip |
+| `cargo test --offline -p onnx-runtime-ort-sys` | Passed: seven bootstrap tests and one real-library C API roundtrip |
 | `cargo test --offline -p onnx-genai-ort --test runtime_upgrade` | Passed: actual CPU Identity inference, without optional external fixtures |
 | `cargo test --offline -p onnx-runtime-ep-plugin --lib` | Passed: 384 tests, none ignored |
 | `cargo test --offline -p onnx-runtime-ep-cuda --lib weight_paging::config::tests::` | Passed: all four named tests, first confirmed with `--list` in the real EP crate |
-| `cargo clippy --offline -p onnx-genai-ort-sys --all-targets -- -D warnings` | Passed |
+| `cargo clippy --offline -p onnx-runtime-ort-sys --all-targets -- -D warnings` | Passed |
 
 Network access was enabled for commands whose build scripts needed to populate
 new artifact caches; Cargo dependency resolution remained offline. Source checks

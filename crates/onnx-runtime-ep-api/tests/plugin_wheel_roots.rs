@@ -23,7 +23,6 @@ fn explicit_wheel_roots_reach_the_plugin_before_factory_creation() {
             "/wheel-b:/wheel-a".into(),
         )]
         .into(),
-        ..Default::default()
     };
     for has_hook in [false, true] {
         let plugin = dir.join(if has_hook {
