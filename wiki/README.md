@@ -45,6 +45,7 @@ updated: 2026-12-15
 - **动态 CUDA 插件:** [[execution/Dynamic CUDA Plugin Architecture]]
 - **内存:** [[memory/Memory Management for Beginners]]
 - **KV cache 虚拟内存:** [[memory/Virtual Memory for KV Cache]]
+- **两层 KV 前缀缓存:** [[memory/Tiered KV Prefix Cache]]
 - **MoE 路由倾斜:** [[memory/MoE Router Skew and Always-On Experts]]
 - **对话模板:** [[prompting/Chat Templates]]
 - **追踪:** [[observability/Tracing and Profiling]]
