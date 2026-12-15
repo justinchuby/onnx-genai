@@ -3451,7 +3451,6 @@ dependencies = [
  "onnx-runtime-eager",
  "onnx-runtime-ep-api",
  "onnx-runtime-ep-cpu",
- "onnx-runtime-ep-cuda",
  "onnx-runtime-ir",
  "onnx-runtime-session",
  "onnx-runtime-tracer",

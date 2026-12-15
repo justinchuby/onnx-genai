@@ -121,7 +121,7 @@ fn select_provider(providers: &[String], cuda_available: bool) -> Result<Selecte
 
 #[cfg(feature = "cuda")]
 fn cuda_runtime_available() -> bool {
-    onnx_runtime_ep_cuda::CudaExecutionProvider::is_available(0)
+    onnx_runtime_ep_api::abi::cuda_plugin::probe_cuda_available(0)
 }
 
 #[cfg(not(feature = "cuda"))]
@@ -132,17 +132,19 @@ fn cuda_runtime_available() -> bool {
 #[cfg(feature = "cuda")]
 fn cuda_execution_provider() -> PyResult<std::sync::Arc<dyn onnx_runtime_ep_api::ExecutionProvider>>
 {
-    use onnx_runtime_ep_cuda::CudaExecutionProvider;
-
-    CudaExecutionProvider::initialized(0)
-        .map(|provider| std::sync::Arc::new(provider) as _)
-        .map_err(|error| {
-            PyRuntimeError::new_err(format!(
-                "CUDAExecutionProvider is unavailable at runtime: {error}. Install nxrt's \
-                 `cuda` extra and verify the NVIDIA driver, or request \
-                 \"CPUExecutionProvider\"."
-            ))
-        })
+    onnx_runtime_session::load_cuda_plugin_provider(
+        0,
+        None,
+        None,
+        onnx_runtime_session::cpu_allocator(),
+    )
+    .map_err(|error| {
+        PyRuntimeError::new_err(format!(
+            "CUDAExecutionProvider is unavailable at runtime: {error}. Install nxrt's \
+             `cuda` extra (or set ONNX_GENAI_CUDA_EP_LIB) and verify the NVIDIA driver, \
+             or request \"CPUExecutionProvider\"."
+        ))
+    })
 }
 
 #[cfg(not(feature = "cuda"))]
@@ -1784,15 +1786,134 @@ fn _dlpack_import_drop_on_thread(py: Python<'_>, obj: &Bound<'_, PyAny>) -> PyRe
 ///
 /// Only compiled with the `cuda` feature; the default (CPU-only) build never
 /// reaches the CUDA import path (`plan_import` falls back to a copy there).
+/// Borrowed CUDA device identity owner for zero-copy DLPack imports.
+///
+/// External DLPack producers retain lifetime ownership of the underlying CUDA
+/// allocation; this lightweight owner carries the exact `DeviceId::cuda(index)`
+/// and treats borrowed buffer release as a no-op without statically linking
+/// `onnx-runtime-ep-cuda`.
+#[cfg(feature = "cuda")]
+struct BorrowedCudaImportOwner {
+    device: onnx_runtime_ir::DeviceId,
+}
+
+#[cfg(feature = "cuda")]
+impl onnx_runtime_ep_api::ExecutionProvider for BorrowedCudaImportOwner {
+    fn name(&self) -> &str {
+        "cuda_dlpack_borrowed"
+    }
+
+    fn device_type(&self) -> onnx_runtime_ir::DeviceType {
+        onnx_runtime_ir::DeviceType::Cuda
+    }
+
+    fn device_id(&self) -> onnx_runtime_ir::DeviceId {
+        self.device
+    }
+
+    fn initialize(
+        &mut self,
+        _config: &onnx_runtime_ep_api::EpConfig,
+    ) -> onnx_runtime_ep_api::Result<()> {
+        Ok(())
+    }
+
+    fn shutdown(&mut self) -> onnx_runtime_ep_api::Result<()> {
+        Ok(())
+    }
+
+    fn supports_op(
+        &self,
+        op: &onnx_runtime_ir::Node,
+        _opset: u64,
+        _shapes: &[onnx_runtime_ir::Shape],
+        _dtypes: &[onnx_runtime_ir::DataType],
+        _layouts: &[onnx_runtime_ir::TensorLayout],
+    ) -> onnx_runtime_ep_api::KernelMatch {
+        onnx_runtime_ep_api::KernelMatch::Unsupported {
+            reason: format!(
+                "{} is a borrowed DLPack owner and does not execute '{}'",
+                self.name(),
+                op.op_type
+            )
+            .into(),
+        }
+    }
+
+    fn get_kernel(
+        &self,
+        op: &onnx_runtime_ir::Node,
+        _shapes: &[Vec<usize>],
+        _opset: u64,
+    ) -> onnx_runtime_ep_api::Result<Box<dyn onnx_runtime_ep_api::Kernel>> {
+        Err(onnx_runtime_ep_api::EpError::KernelFailed(format!(
+            "{} is a borrowed DLPack owner and does not execute '{}'",
+            self.name(),
+            op.op_type
+        )))
+    }
+
+    fn allocate(
+        &self,
+        _size: usize,
+        _alignment: usize,
+    ) -> onnx_runtime_ep_api::Result<onnx_runtime_ep_api::DeviceBuffer> {
+        Err(onnx_runtime_ep_api::EpError::KernelFailed(
+            "borrowed CUDA DLPack owner does not allocate new device memory".into(),
+        ))
+    }
+
+    fn deallocate(
+        &self,
+        buffer: onnx_runtime_ep_api::DeviceBuffer,
+    ) -> onnx_runtime_ep_api::Result<()> {
+        if buffer.is_borrowed() && buffer.device() == self.device {
+            return Ok(());
+        }
+        Err(onnx_runtime_ep_api::EpError::KernelFailed(format!(
+            "borrowed CUDA DLPack owner ({:?}) cannot free non-borrowed or foreign buffer ({:?})",
+            self.device,
+            buffer.device()
+        )))
+    }
+
+    fn copy(
+        &self,
+        _src: &onnx_runtime_ep_api::DeviceBuffer,
+        _dst: &mut onnx_runtime_ep_api::DeviceBuffer,
+        _size: usize,
+    ) -> onnx_runtime_ep_api::Result<()> {
+        Err(onnx_runtime_ep_api::EpError::KernelFailed(
+            "borrowed CUDA DLPack owner does not perform device copies".into(),
+        ))
+    }
+
+    fn copy_async(
+        &self,
+        _src: &onnx_runtime_ep_api::DeviceBuffer,
+        _dst: &mut onnx_runtime_ep_api::DeviceBuffer,
+        _size: usize,
+    ) -> onnx_runtime_ep_api::Result<onnx_runtime_ep_api::Fence> {
+        Err(onnx_runtime_ep_api::EpError::KernelFailed(
+            "borrowed CUDA DLPack owner does not perform async device copies".into(),
+        ))
+    }
+
+    fn sync(&self) -> onnx_runtime_ep_api::Result<()> {
+        Ok(())
+    }
+}
+
+/// Only compiled with the `cuda` feature; the default (CPU-only) build never
+/// reaches the CUDA import path (`plan_import` falls back to a copy there).
 #[cfg(feature = "cuda")]
 pub(crate) fn cuda_import_allocator(
     index: u32,
 ) -> PyResult<std::sync::Arc<dyn onnx_runtime_ep_api::ExecutionProvider>> {
     use onnx_runtime_ep_api::ExecutionProvider;
-    use onnx_runtime_ep_cuda::CudaExecutionProvider;
     use std::sync::{Arc, OnceLock};
 
-    type Cache = Mutex<Vec<(u32, Arc<CudaExecutionProvider>)>>;
+    type Cache = Mutex<Vec<(u32, Arc<dyn ExecutionProvider>)>>;
     static CACHE: OnceLock<Cache> = OnceLock::new();
     let cache = CACHE.get_or_init(|| Mutex::new(Vec::new()));
     let mut guard = cache
@@ -1801,18 +1922,15 @@ pub(crate) fn cuda_import_allocator(
     if let Some((_, ep)) = guard.iter().find(|(i, _)| *i == index) {
         return Ok(ep.clone());
     }
-    let mut ep = CudaExecutionProvider::new(index).map_err(|e| {
-        PyRuntimeError::new_err(format!(
-            "failed to initialize CUDA device {index} for a zero-copy DLPack \
-             import: {e}"
-        ))
-    })?;
-    ep.initialize(&Default::default()).map_err(|e| {
-        PyRuntimeError::new_err(format!(
-            "failed to bind CUDA device {index} for a zero-copy DLPack import: {e}"
-        ))
-    })?;
-    let ep = Arc::new(ep);
+    if !onnx_runtime_ep_api::abi::cuda_plugin::probe_cuda_available(index) {
+        return Err(PyRuntimeError::new_err(format!(
+            "CUDA device {index} is unavailable via the dynamic CUDA plugin for zero-copy DLPack \
+             import; install `nxrt-ep-cuda` (or set ONNX_GENAI_CUDA_EP_LIB) and verify the NVIDIA driver"
+        )));
+    }
+    let ep: Arc<dyn ExecutionProvider> = Arc::new(BorrowedCudaImportOwner {
+        device: onnx_runtime_ir::DeviceId::cuda(index),
+    });
     guard.push((index, ep.clone()));
     Ok(ep)
 }
@@ -1879,7 +1997,7 @@ fn python_package_search_paths(m: &Bound<'_, PyModule>) -> Vec<std::path::PathBu
 #[cfg(feature = "cuda")]
 fn inject_cuda_search_paths(m: &Bound<'_, PyModule>) {
     let paths = python_package_search_paths(m);
-    onnx_runtime_ep_cuda::set_wheel_search_paths(paths.clone());
+    onnx_runtime_ep_api::abi::cuda_plugin::set_cuda_plugin_search_paths(paths.clone());
     onnx_runtime_tracer::cupti::set_search_paths(paths);
 }
 
