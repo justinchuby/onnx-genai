@@ -1264,11 +1264,11 @@ impl Engine {
             metadata,
             authority_provider,
         )
-        .map(Box::new)
     }
 
     // Backend-specific construction lives in separate frames: Native owners
     // must not reserve ORT session/Engine temporaries for a branch never run.
+    #[inline(never)]
     fn from_ort_model_directory(
         model_directory: ModelDirectory,
         config: EngineConfig,
@@ -1276,7 +1276,7 @@ impl Engine {
         metadata_hints: MetadataHints,
         metadata: InferenceMetadata,
         authority_provider: Option<SharedMemoryAuthorityProvider>,
-    ) -> anyhow::Result<Self> {
+    ) -> anyhow::Result<Box<Self>> {
         // Required package semantics are known without loading an executor.
         // Reject unsupported contracts before inspecting graph resources or
         // initializing ORT, so a missing runtime cannot mask this refusal.
@@ -1512,7 +1512,7 @@ impl Engine {
             &config.onnx_load_limits,
         )?;
         workflow.admit_named_programs()?;
-        Ok(Self {
+        Ok(Box::new(Self {
             context_limit: config.context_limit,
             session_fork_origin: SessionForkOrigin::new(),
             workflow,
@@ -1581,7 +1581,7 @@ impl Engine {
             last_speculative_stats: SpeculativeStats::default(),
             connector,
             _shared_memory_plan: None,
-        })
+        }))
     }
 
     #[cfg(feature = "native-backend")]

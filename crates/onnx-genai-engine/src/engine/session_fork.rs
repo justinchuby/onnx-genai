@@ -672,12 +672,12 @@ impl Engine {
                     reason: format!("{error:#}"),
                 })?;
                 (
-                    Some(DraftSession {
+                    Some(Box::new(DraftSession {
                         seq: draft.seq,
                         tokens: draft.tokens.clone(),
                         kv_token_count: draft.kv_token_count,
                         decode_state: target,
-                    }),
+                    })),
                     Some(draft_kv),
                     Some((draft.seq, draft.tokens.clone(), draft.kv_token_count)),
                 )
