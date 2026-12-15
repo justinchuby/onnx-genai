@@ -109,3 +109,7 @@ deterministic counters before trusting wall-clock:
 - `shared_inputs` / `shared_outputs` stay constant across steady-state steps
 - `in_copies=0/0` (or only tiny step-input tensors, never multi-MiB KV)
 - `staging_allocations=0/0` and zero pool-miss spikes after full or partial accept
+
+For macOS desktop responsiveness (avoiding runtime `MTLCompilerService` JIT
+hitches, WindowServer stalls, and greedy-only WebUI fallbacks), also follow
+[`.agents/skills/drift-metal-profiling/SKILL.md`](../../../.agents/skills/drift-metal-profiling/SKILL.md#desktop--interactive-responsiveness-preventing-system-level-hitches).

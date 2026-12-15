@@ -219,14 +219,94 @@ impl Qwen4MtpRunner {
         if n > 1 {
             shifted[w..].copy_from_slice(&trunk_hidden_rows[..(n - 1) * w]);
         }
-        let h_tensor = Tensor::from_f32(&[1, n, w], &shifted)?;
-        let _ = self.session.decode_greedy_with_step_inputs(
-            prompt_tokens,
-            0,
-            &[("hidden_states".to_owned(), h_tensor)],
-        )?;
+        // Chunk MTP prefill along canonical power-of-two widths on plugin/Metal
+        // sessions so arbitrary prompt lengths (e.g. n=28, 37, 51) reuse cached
+        // Metal specializations instead of triggering a ~1.4 s JIT compile per
+        // unseen prompt length.
+        let mut offset = 0usize;
+        if self.session.has_plugin_fused() && n > 1 {
+            const MTP_PREFILL_LADDER: &[usize] = &[256, 128, 64, 32, 16, 8, 4, 2, 1];
+            while offset < n {
+                let remaining = n - offset;
+                let chunk = MTP_PREFILL_LADDER
+                    .iter()
+                    .copied()
+                    .find(|&width| width <= remaining)
+                    .unwrap_or(1);
+                let h_tensor =
+                    Tensor::from_f32(&[1, chunk, w], &shifted[offset * w..(offset + chunk) * w])?;
+                let _ = self.session.decode_greedy_with_step_inputs(
+                    &prompt_tokens[offset..offset + chunk],
+                    offset,
+                    &[("hidden_states".to_owned(), h_tensor)],
+                )?;
+                offset += chunk;
+            }
+        } else {
+            let h_tensor = Tensor::from_f32(&[1, n, w], &shifted)?;
+            let _ = self.session.decode_greedy_with_step_inputs(
+                prompt_tokens,
+                0,
+                &[("hidden_states".to_owned(), h_tensor)],
+            )?;
+        }
         self.pending_h
             .copy_from_slice(&trunk_hidden_rows[(n - 1) * w..n * w]);
+        Ok(())
+    }
+
+    /// Pre-compile plugin/Metal pipelines for common MTP prefill and fused
+    /// `accept + draft` shapes (`1..=1+draft_max`, plus small power-of-two
+    /// prefill chunks) within `vocab_bound` and `max_ctx` so the first
+    /// interactive request avoids runtime `MTLCompilerService` JIT stalls,
+    /// then unconditionally reset state cleanly.
+    pub(crate) fn warmup_pipelines(
+        &mut self,
+        draft_max: usize,
+        vocab_bound: usize,
+        max_ctx: usize,
+    ) -> anyhow::Result<()> {
+        if !self.session.has_plugin_fused() || max_ctx == 0 {
+            return Ok(());
+        }
+        let w = self.hidden_width;
+        let vocab = vocab_bound.max(1);
+        let max_s = (1 + draft_max).min(8).min(max_ctx);
+        let mut shapes: Vec<usize> = (1..=max_s).collect();
+        for &bucket in &[8usize, 16, 32] {
+            if bucket <= max_ctx && !shapes.contains(&bucket) {
+                shapes.push(bucket);
+            }
+        }
+        for s in shapes {
+            self.reset()?;
+            let tokens: Vec<TokenId> = (0..s)
+                .map(|i| ((i.wrapping_mul(997).wrapping_add(17)) % vocab) as TokenId)
+                .collect();
+            let zeros = vec![0.0f32; s * w];
+            let h_tensor = Tensor::from_f32(&[1, s, w], &zeros)?;
+            if let Err(err) = self.session.decode_greedy_with_step_inputs(
+                &tokens,
+                0,
+                &[("hidden_states".to_owned(), h_tensor)],
+            ) {
+                tracing::warn!(shape = s, error = %err, "startup MTP warmup shape failed");
+                continue;
+            }
+            // Also warm `S=1` at `past_len > 0` so post-prefill in-place KV
+            // aliasing (`aliased_outputs`) matches the live draft signature.
+            if s == 1 && max_ctx >= 2 {
+                let h1 = Tensor::from_f32(&[1, 1, w], &vec![0.0f32; w])?;
+                if let Err(err) = self.session.decode_greedy_with_step_inputs(
+                    &[(1 % vocab) as TokenId],
+                    1,
+                    &[("hidden_states".to_owned(), h1)],
+                ) {
+                    tracing::warn!(error = %err, "startup MTP S=1 post-prefill warmup failed");
+                }
+            }
+        }
+        self.reset()?;
         Ok(())
     }
 

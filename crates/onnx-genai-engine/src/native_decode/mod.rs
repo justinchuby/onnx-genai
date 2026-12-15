@@ -35,6 +35,7 @@ mod cuda;
 mod cuda_policy;
 #[cfg(all(test, feature = "native-cuda"))]
 pub(crate) use cuda::fail_cuda_fixed_completion;
+mod device_sampler;
 mod external_kv;
 pub(crate) use external_kv::ExternalKvLoop;
 pub use external_kv::{NativeDecodeExtent, NativeExternalKvDecoder};
@@ -82,6 +83,7 @@ pub use csa::{
 pub(crate) use tensor::host_tensors_for_session;
 #[cfg(feature = "native-cuda")]
 pub(crate) use tensor::recurrent_state_bytes_from_graph;
+pub(crate) use tensor::{StochasticVerifyOutcome, sample_slice_f32, verify_draft_stochastic_f32};
 #[cfg(test)]
 mod hidden_tests;
 #[cfg(test)]
@@ -170,6 +172,8 @@ pub struct NativeDecodeSession {
     shared_state_allocator:
         Option<Arc<onnx_runtime_ep_api::abi::shared_tensor::PluginSharedTensorAllocator>>,
     shared_state_pool: Option<shared_state_pool::Pool>,
+    device_sampler: Option<device_sampler::DeviceLogitsSampler>,
+    prefill_progress: Option<crate::decode_loop::PrefillProgressScope>,
     kv_dirty_rows: usize,
     session: InferenceSession,
     resident_plan: Option<resident::ResidentPlan>,
@@ -3426,6 +3430,21 @@ impl NativeDecodeSession {
                 logits = chunk_logits;
             }
             offset += slice.len();
+            if offset < token_ids.len()
+                && let Some(scope) = self.prefill_progress.as_ref()
+            {
+                scope
+                    .control
+                    .check(crate::GenerationBoundary::AfterDecoderForward)?;
+                scope
+                    .control
+                    .report_prompt_progress(crate::pipeline::PromptProgress {
+                        total: scope.total,
+                        cache: scope.cache,
+                        processed: (scope.base_processed + offset).min(scope.total),
+                        elapsed: scope.base_elapsed + scope.started.elapsed(),
+                    })?;
+            }
         }
         if collected_mtp_rows > 0 {
             self.last_mtp_hidden_rows = Some((collected_mtp_rows, collected_mtp_hidden));
@@ -3617,6 +3636,7 @@ impl NativeDecodeSession {
             return Ok(());
         }
         self.rewind(0)?;
+        self.prefill_progress = None;
         self.last_verify_traces = None;
         self.last_mtp_hidden = None;
         self.last_mtp_hidden_rows = None;

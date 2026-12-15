@@ -352,9 +352,24 @@ pub(crate) fn native_speculation_plan(
     };
     let greedy = options.selects_greedily();
     let canonical_prompt_lookup = matches!(kind, NativeSpeculationKind::PromptLookup { .. });
-    if !greedy
-        || (!canonical_prompt_lookup
-            && (!chain.supports_raw_greedy_speculation() || options.top_logprobs.is_some()))
+    let supports_stochastic_rejection = matches!(
+        kind,
+        NativeSpeculationKind::PromptLookup { .. }
+            | NativeSpeculationKind::NgramSimple(_)
+            | NativeSpeculationKind::Qwen4Mtp
+            | NativeSpeculationKind::DFlash2
+            | NativeSpeculationKind::Dmtp
+            | NativeSpeculationKind::GgufEagle3
+    );
+    if greedy {
+        if !canonical_prompt_lookup
+            && (!chain.supports_raw_greedy_speculation() || options.top_logprobs.is_some())
+        {
+            return None;
+        }
+    } else if !supports_stochastic_rejection
+        || crate::processors::device_sampling_plan(chain, options, false, false, true)
+            != crate::processors::DeviceSamplingPlan::Sampled
     {
         return None;
     }

@@ -511,7 +511,7 @@ MAIN_FUNCTION($0) {{
 /// Standalone compiled kernel wrapper for single-node `SampleLogits` sessions.
 pub(crate) struct SampleLogitsKernel {
     backend: Arc<crate::Backend>,
-    compiled: std::sync::Mutex<Option<(usize, Box<dyn Kernel>)>>,
+    compiled: std::sync::Mutex<Option<(Vec<usize>, Box<dyn Kernel>)>>,
 }
 
 pub(crate) fn prepare(_node: &Node, backend: Arc<crate::Backend>) -> Result<Box<dyn Kernel>> {
@@ -537,7 +537,7 @@ impl Kernel for SampleLogitsKernel {
                 "SampleLogits expects 1 output: result".into(),
             ));
         };
-        let vocab = sample_logits::single_row_vocab(logits.shape).ok_or_else(|| {
+        let _vocab = sample_logits::single_row_vocab(logits.shape).ok_or_else(|| {
             EpError::KernelFailed(format!(
                 "SampleLogits requires single-row logits shape, got {:?}",
                 logits.shape
@@ -547,10 +547,20 @@ impl Kernel for SampleLogitsKernel {
             .compiled
             .lock()
             .map_err(|_| EpError::KernelFailed("SampleLogits cache lock poisoned".into()))?;
-        if guard.as_ref().is_none_or(|(v, _)| *v != vocab) {
+        if guard
+            .as_ref()
+            .is_none_or(|(shape, _)| shape.as_slice() != logits.shape)
+        {
             let mut g = onnx_runtime_ir::Graph::new();
             g.opset_imports.insert(RUNTIME_DOMAIN.into(), 1);
-            let l_id = g.create_value(DataType::Float32, onnx_runtime_ir::static_shape([1, vocab]));
+            let l_shape = Shape::from(
+                logits
+                    .shape
+                    .iter()
+                    .map(|&d| onnx_runtime_ir::Dim::Static(d))
+                    .collect::<Vec<_>>(),
+            );
+            let l_id = g.create_value(DataType::Float32, l_shape);
             let p_id = g.create_value(
                 DataType::Float32,
                 onnx_runtime_ir::static_shape([PARAMS_LEN]),
@@ -569,7 +579,7 @@ impl Kernel for SampleLogitsKernel {
             n.version = Some(1);
             g.insert_node(n);
             let kernel = crate::drift::graph::prepare(self.backend.primitive_api.clone(), &g)?;
-            *guard = Some((vocab, kernel));
+            *guard = Some((logits.shape.to_vec(), kernel));
         }
         let (_, kernel) = guard.as_ref().expect("compiled above");
         kernel.execute(inputs, outputs)

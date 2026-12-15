@@ -217,9 +217,14 @@ impl Engine {
         )?;
         let observer =
             self.tool_call_observer(&tool_call_policy, &options, chain.text_execution())?;
-        if matches!(delivery, NativeStreamDelivery::Pcm { .. })
-            && native_speculation_plan(&options, &chain).is_some()
-        {
+        let executable_plan = native_speculation_plan(&options, &chain).filter(|_| {
+            options.selects_greedily()
+                || self.native_session.as_mut().is_some_and(|native| {
+                    native.has_verify_trajectories()
+                        && native.batch_verification_is_admitted().unwrap_or(false)
+                })
+        });
+        if matches!(delivery, NativeStreamDelivery::Pcm { .. }) && executable_plan.is_some() {
             return Err(crate::ProcessorConfigurationError::classify(
                 anyhow::anyhow!(
                     "selected PCM requires the authored per-token waveform path, but the resolved speculative executor {:?} bypasses that loop; disable this speculative mode or use a compatible committed waveform executor",
@@ -229,7 +234,7 @@ impl Engine {
         }
         // Legacy per-token callbacks retain their single-token durable boundary.
         let plan = if matches!(delivery, NativeStreamDelivery::Batches(_)) && observer.is_none() {
-            native_speculation_plan(&options, &chain)
+            executable_plan
         } else {
             None
         };

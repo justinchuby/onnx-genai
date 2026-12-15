@@ -84,6 +84,21 @@ impl DecodeBackend for NativeDecodeSession {
             let past_len = self.current_len;
             token = self.decode_argmax_forward(slice, past_len)?;
             offset += chunk_len;
+            if offset < token_ids.len()
+                && let Some(scope) = self.prefill_progress.as_ref()
+            {
+                scope
+                    .control
+                    .check(crate::GenerationBoundary::AfterDecoderForward)?;
+                scope
+                    .control
+                    .report_prompt_progress(crate::pipeline::PromptProgress {
+                        total: scope.total,
+                        cache: scope.cache,
+                        processed: (scope.base_processed + offset).min(scope.total),
+                        elapsed: scope.base_elapsed + scope.started.elapsed(),
+                    })?;
+            }
         }
         Ok(token)
     }
@@ -186,6 +201,70 @@ impl NativeDecodeSession {
             NativeCpuDecodeResult::Token(token) => Ok(Some(token)),
             NativeCpuDecodeResult::Logits(_) => unreachable!("greedy token decode requested"),
         }
+    }
+
+    /// Single-token sampled decode using the device/zero-copy sampler.
+    pub(crate) fn decode_single_sampled(
+        &mut self,
+        token: TokenId,
+        past_len: usize,
+        params: &onnx_genai_ort::DeviceSampleParams,
+    ) -> anyhow::Result<TokenId> {
+        self.check_fixed_attention_context(past_len, 1)?;
+        self.maybe_enable_decode_inline(&[token]);
+        if self.cuda.is_some() {
+            let logits = self
+                .decode_cuda(&[token], past_len, &[])?
+                .pop()
+                .context("native CUDA decoder produced no logits")?;
+            return Ok(tensor::sample_slice_f32(&logits, params));
+        }
+        let res = if self.cpu_kv.is_some() {
+            self.decode_cpu_inplace_with_selection(
+                &[token],
+                past_len,
+                cpu::NativeCpuSelection::Sampled(params),
+                &[],
+                cpu::NativeCpuForwardPurpose::Generation,
+            )?
+        } else {
+            self.decode_cpu_with_selection(
+                &[token],
+                past_len,
+                cpu::NativeCpuSelection::Sampled(params),
+                &[],
+                cpu::NativeCpuForwardPurpose::Generation,
+            )?
+        };
+        match res {
+            NativeCpuDecodeResult::Token(token) => Ok(token),
+            NativeCpuDecodeResult::Logits(_) => unreachable!("sampled token decode requested"),
+        }
+    }
+
+    pub(crate) fn set_prefill_progress(
+        &mut self,
+        scope: Option<crate::decode_loop::PrefillProgressScope>,
+    ) {
+        self.prefill_progress = scope;
+    }
+
+    /// Run `f` with an unwind-safe per-chunk prompt-progress scope installed;
+    /// `Drop` guarantees `self.prefill_progress` is cleared even on panic.
+    pub(crate) fn with_prefill_progress<T>(
+        &mut self,
+        scope: Option<crate::decode_loop::PrefillProgressScope>,
+        f: impl FnOnce(&mut Self) -> T,
+    ) -> T {
+        struct Guard<'a>(&'a mut NativeDecodeSession);
+        impl Drop for Guard<'_> {
+            fn drop(&mut self) {
+                self.0.prefill_progress = None;
+            }
+        }
+        self.prefill_progress = scope;
+        let guard = Guard(self);
+        f(guard.0)
     }
 
     /// Bound the tokens per prefill forward.
@@ -575,7 +654,7 @@ impl DecodeLoopBackend for NativeLoopAdapter<'_> {
     }
 
     fn sampled_fastpath_supported(&self) -> bool {
-        self.resident.is_none() && self.session.cuda.is_none() && self.session.cpu_kv.is_some()
+        self.resident.is_none() && self.session.cuda.is_none()
     }
 
     fn next_token_sampled(
@@ -589,15 +668,30 @@ impl DecodeLoopBackend for NativeLoopAdapter<'_> {
         self.session.check_fixed_attention_context(past_len, 1)?;
         self.session
             .maybe_enable_decode_inline(&self.state.pending_tokens);
-        match self.session.decode_cpu_inplace_with_selection(
-            &self.state.pending_tokens,
-            past_len,
-            cpu::NativeCpuSelection::Sampled(params),
-            &[],
-            cpu::NativeCpuForwardPurpose::Generation,
-        )? {
+        let res = if self.session.cpu_kv.is_some() {
+            self.session.decode_cpu_inplace_with_selection(
+                &self.state.pending_tokens,
+                past_len,
+                cpu::NativeCpuSelection::Sampled(params),
+                &[],
+                cpu::NativeCpuForwardPurpose::Generation,
+            )?
+        } else {
+            self.session.decode_cpu_with_selection(
+                &self.state.pending_tokens,
+                past_len,
+                cpu::NativeCpuSelection::Sampled(params),
+                &[],
+                cpu::NativeCpuForwardPurpose::Generation,
+            )?
+        };
+        match res {
             NativeCpuDecodeResult::Token(token) => Ok(Some(token)),
             NativeCpuDecodeResult::Logits(_) => unreachable!("sampled token decode requested"),
         }
+    }
+
+    fn set_prefill_progress(&mut self, scope: Option<crate::decode_loop::PrefillProgressScope>) {
+        self.session.set_prefill_progress(scope);
     }
 }

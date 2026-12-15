@@ -2213,11 +2213,25 @@ impl NativeDecodeSession {
         let result = match selection {
             NativeCpuSelection::Greedy => {
                 let _sampling_span = onnx_genai_ort::prof_span!("native.sampling");
-                NativeCpuDecodeResult::Token(argmax_logits_tensor(&logits)?)
+                let token = if let Some(sampler) = self.device_sampler.as_ref()
+                    && let Some(token) = sampler.try_sample(&logits, None)?
+                {
+                    token
+                } else {
+                    argmax_logits_tensor(&logits)?
+                };
+                NativeCpuDecodeResult::Token(token)
             }
             NativeCpuSelection::Sampled(params) => {
                 let _sampling_span = onnx_genai_ort::prof_span!("native.sampling");
-                NativeCpuDecodeResult::Token(tensor::sample_logits_tensor(&logits, params)?)
+                let token = if let Some(sampler) = self.device_sampler.as_ref()
+                    && let Some(token) = sampler.try_sample(&logits, Some(params))?
+                {
+                    token
+                } else {
+                    tensor::sample_logits_tensor(&logits, params)?
+                };
+                NativeCpuDecodeResult::Token(token)
             }
             NativeCpuSelection::Logits => {
                 let logits = tensor::extract_owned_logits(
@@ -2642,11 +2656,27 @@ impl NativeDecodeSession {
         supplied_inputs: &[(String, Tensor)],
         purpose: NativeCpuForwardPurpose<'_>,
     ) -> anyhow::Result<NativeCpuDecodeResult> {
+        let selection = if greedy {
+            NativeCpuSelection::Greedy
+        } else {
+            NativeCpuSelection::Logits
+        };
+        self.decode_cpu_with_selection(token_ids, past_len, selection, supplied_inputs, purpose)
+    }
+
+    pub(super) fn decode_cpu_with_selection(
+        &mut self,
+        token_ids: &[TokenId],
+        past_len: usize,
+        selection: NativeCpuSelection<'_>,
+        supplied_inputs: &[(String, Tensor)],
+        purpose: NativeCpuForwardPurpose<'_>,
+    ) -> anyhow::Result<NativeCpuDecodeResult> {
         self.with_host_past(|decoder, previous, undo| {
             decoder.decode_cpu_step(
                 token_ids,
                 past_len,
-                greedy,
+                selection,
                 supplied_inputs,
                 purpose,
                 previous,
@@ -2694,14 +2724,15 @@ impl NativeDecodeSession {
         &mut self,
         token_ids: &[TokenId],
         past_len: usize,
-        greedy: bool,
+        selection: NativeCpuSelection<'_>,
         supplied_inputs: &[(String, Tensor)],
         purpose: NativeCpuForwardPurpose<'_>,
         previous: &mut NativePastMap,
         undo: &mut Vec<(String, usize, Vec<u8>)>,
     ) -> anyhow::Result<NativeCpuDecodeResult> {
         let valid_rows = self.invocation_sequence_rows(token_ids, supplied_inputs)?;
-        let last_logits = greedy || matches!(purpose, NativeCpuForwardPurpose::NextToken);
+        let last_logits = !matches!(selection, NativeCpuSelection::Logits)
+            || matches!(purpose, NativeCpuForwardPurpose::NextToken);
         let padded_tokens = if valid_rows > 1
             && last_logits
             && self.supports_padded_prefill_buckets()
@@ -3236,10 +3267,10 @@ impl NativeDecodeSession {
             }
         }
         let conditioning_row = padded_tokens.is_some().then_some(valid_rows - 1);
-        let (result, conditioning) = self.prepare_cpu_logits_and_hidden_at_row(
+        let (result, conditioning) = self.prepare_cpu_logits_and_hidden_with_selection_at_row(
             logits,
             hidden,
-            greedy,
+            selection,
             purpose,
             conditioning_row,
         )?;
@@ -3252,14 +3283,23 @@ impl NativeDecodeSession {
         } else {
             drop(owned);
         }
-        let next_mtp_hidden = mtp_hidden_tensor
-            .as_ref()
-            .map(|t| super::verify_traces::extract_row_f32(t, valid_rows - 1))
-            .transpose()?;
         let next_mtp_hidden_rows = mtp_hidden_tensor
             .as_ref()
             .map(|t| super::verify_traces::extract_prefix_rows_f32(t, valid_rows))
             .transpose()?;
+        let next_mtp_hidden = if let Some((rows, ref data)) = next_mtp_hidden_rows
+            && rows > 0
+            && data.len() % rows == 0
+        {
+            let width = data.len() / rows;
+            let row_start = (rows - 1) * width;
+            Some(data[row_start..row_start + width].to_vec())
+        } else {
+            mtp_hidden_tensor
+                .as_ref()
+                .map(|t| super::verify_traces::extract_row_f32(t, valid_rows - 1))
+                .transpose()?
+        };
         let next_tap_features = tap_features_tensor
             .as_ref()
             .map(|t| super::verify_traces::extract_prefix_rows_f32(t, valid_rows))
