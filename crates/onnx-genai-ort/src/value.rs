@@ -475,7 +475,7 @@ mod clone_owned_tests {
 
 #[cfg(all(test, feature = "cuda"))]
 mod cuda_device_write_tests {
-    use super::{DataType, Value};
+    use super::{DataType, OrtValueExt, Value};
     use crate::{Allocator, Environment, Session, SessionOptions, ep_selection};
     use std::path::Path;
     use std::sync::Arc;

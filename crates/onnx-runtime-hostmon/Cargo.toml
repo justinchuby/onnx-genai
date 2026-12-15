@@ -6,10 +6,7 @@ description = "Foreign-CPU contention on a process's confined core set, for trus
 license = "MIT"
 repository = "https://github.com/justinchuby/onnx-genai"
 
-[dependencies]
-libc = "0.2"
-
-[dev-dependencies]
+[target.'cfg(target_os = "linux")'.dependencies]
 libc = "0.2"
 
 [lints]

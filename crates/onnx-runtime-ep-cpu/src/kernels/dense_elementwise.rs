@@ -335,36 +335,11 @@ fn f16_in_place(op: &dyn ElementwiseOp, values: &mut [u16]) {
 }
 
 fn bf16_in_place(op: &dyn ElementwiseOp, values: &mut [u16]) {
-    #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
-    if crate::dtype::bf16x::available() {
-        staged_half_in_place(
-            op,
-            values,
-            |src, dst| {
-                // SAFETY: runtime gating proved avx2; staging supplies
-                // equally sized disjoint input and output slices.
-                unsafe { crate::dtype::bf16x::widen_quieting(src, dst) }
-            },
-            |src, dst| {
-                // SAFETY: the same gate and chunk-size proof apply.
-                unsafe { crate::dtype::bf16x::narrow(src, dst) }
-            },
-        );
-        return;
-    }
     staged_half_in_place(
         op,
         values,
-        |src, dst| {
-            for (src, dst) in src.iter().zip(dst) {
-                *dst = half::bf16::from_bits(*src).to_f32();
-            }
-        },
-        |src, dst| {
-            for (src, dst) in src.iter().zip(dst) {
-                *dst = half::bf16::from_f32(*src).to_bits();
-            }
-        },
+        crate::dtype::widen_bf16_slice_quieting_into,
+        crate::dtype::narrow_bf16_slice_into,
     );
 }
 
@@ -480,7 +455,7 @@ unsafe fn elementwise_f16_neon(op: &dyn ElementwiseOp, src: &[u16], dst: &mut [u
     }
 }
 
-// ─── bf16 dispatch (widen→f32→narrow, scalar on all platforms) ──────────────
+// ─── bf16 dispatch (chunked widen→f32 SIMD→narrow, zero heap allocation) ────
 
 fn dispatch_dense_bf16(
     op: &dyn ElementwiseOp,
@@ -489,65 +464,28 @@ fn dispatch_dense_bf16(
 ) -> Result<()> {
     let len = numel(input.shape);
 
+    // SAFETY: `dense_storage::<half::bf16>` already verified aligned, disjoint,
+    // nonempty Host storage of `len` elements for both `input` and `output`.
+    // Writing `output` through raw pointers avoids forming `&mut [u16]` over
+    // potentially uninitialized `HostAllocator` output buffers.
     let src_u16 = unsafe { std::slice::from_raw_parts(input.data_ptr::<u16>(), len) };
-    let dst_u16 = unsafe { std::slice::from_raw_parts_mut(output.data_ptr_mut::<u16>(), len) };
+    let dst_ptr = output.data_ptr_mut::<u16>();
 
-    // bf16 has no native NEON comparison ops on current Apple Silicon.
-    // Widen to f32, process in bulk, narrow back.
-    #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
-    if crate::dtype::bf16x::available() {
-        // SAFETY: `available()` confirmed `avx2`.
-        unsafe { elementwise_bf16_avx2(op, src_u16, dst_u16) };
-        return Ok(());
-    }
-
-    let mut f32_buf: Vec<f32> = src_u16
-        .iter()
-        .map(|&bits| half::bf16::from_bits(bits).to_f32())
-        .collect();
-
-    op.apply_f32_bulk(&f32_buf.clone(), &mut f32_buf);
-
-    for (d, &v) in dst_u16.iter_mut().zip(f32_buf.iter()) {
-        *d = half::bf16::from_f32(v).to_bits();
+    let mut widened = [0.0f32; HALF_STAGE_CHUNK];
+    let mut applied = [0.0f32; HALF_STAGE_CHUNK];
+    let mut offset = 0usize;
+    for src_chunk in src_u16.chunks(HALF_STAGE_CHUNK) {
+        let chunk_len = src_chunk.len();
+        crate::dtype::widen_bf16_slice_quieting_into(src_chunk, &mut widened[..chunk_len]);
+        op.apply_f32_bulk(&widened[..chunk_len], &mut applied[..chunk_len]);
+        // SAFETY: `dst_ptr.add(offset)` has `chunk_len` aligned writable slots disjoint from `applied`.
+        unsafe {
+            crate::dtype::narrow_bf16_slice_into_ptr(&applied[..chunk_len], dst_ptr.add(offset))
+        };
+        offset += chunk_len;
     }
 
     Ok(())
-}
-
-/// x86 bf16 path: AVX2 widen, apply, narrow, in staged chunks.
-///
-/// Besides vectorising the conversion this drops two whole-tensor heap
-/// allocations — the scalar path built a `Vec<f32>` of the entire tensor and
-/// then `clone()`d it, because `apply_f32_bulk` needs disjoint source and
-/// destination.
-///
-/// `widen_quieting`, not `widen`: it replaces `half::bf16::to_f32`, which
-/// quiets a signalling NaN, so this keeps the staged `f32` identical to what
-/// the scalar path produced. For `Relu` and `Clip` the choice is not observable
-/// — they propagate NaN unchanged and `narrow` re-quiets on the way out — but
-/// an op that inspected the payload, or a future caller that read the staging
-/// buffer, would see the difference. `narrow` matches `half::bf16::from_f32`'s
-/// round-to-nearest-even.
-///
-/// # Safety
-/// The running CPU must support `avx2`; `src.len() == dst.len()`.
-#[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
-unsafe fn elementwise_bf16_avx2(op: &dyn ElementwiseOp, src: &[u16], dst: &mut [u16]) {
-    debug_assert_eq!(src.len(), dst.len(), "bf16 staging needs equal lengths");
-    let mut widened = [0.0f32; HALF_STAGE_CHUNK];
-    let mut applied = [0.0f32; HALF_STAGE_CHUNK];
-    for (src_chunk, dst_chunk) in src
-        .chunks(HALF_STAGE_CHUNK)
-        .zip(dst.chunks_mut(HALF_STAGE_CHUNK))
-    {
-        let len = src_chunk.len();
-        // SAFETY: caller guarantees avx2; the slices are equal length.
-        unsafe { crate::dtype::bf16x::widen_quieting(src_chunk, &mut widened[..len]) };
-        op.apply_f32_bulk(&widened[..len], &mut applied[..len]);
-        // SAFETY: as above.
-        unsafe { crate::dtype::bf16x::narrow(&applied[..len], dst_chunk) };
-    }
 }
 
 // ═══════════════════════════════════════════════════════════════════════════════

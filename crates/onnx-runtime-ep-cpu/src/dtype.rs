@@ -923,8 +923,18 @@ pub fn widen_f16_slice_into(src: &[u16], dst: &mut [f32]) {
         unsafe { f16c::widen(src, dst) };
         return;
     }
+    #[cfg(all(target_arch = "aarch64", not(miri)))]
+    neon_f16_to_f32_bulk(src, dst);
+    #[cfg(not(all(target_arch = "aarch64", not(miri))))]
     for (d, &s) in dst.iter_mut().zip(src) {
-        *d = half::f16::from_bits(s).to_f32();
+        #[cfg(miri)]
+        {
+            *d = half::f16::from_bits(s).to_f32_const();
+        }
+        #[cfg(not(miri))]
+        {
+            *d = half::f16::from_bits(s).to_f32();
+        }
     }
 }
 
@@ -940,6 +950,9 @@ pub fn widen_bf16_slice_into(src: &[u16], dst: &mut [f32]) {
         unsafe { bf16x::widen(src, dst) };
         return;
     }
+    #[cfg(target_arch = "aarch64")]
+    neon_bf16_to_f32_bulk(src, dst);
+    #[cfg(not(target_arch = "aarch64"))]
     for (d, &s) in dst.iter_mut().zip(src) {
         *d = f32::from_bits((s as u32) << 16);
     }
@@ -962,6 +975,9 @@ pub fn widen_bf16_slice_quieting_into(src: &[u16], dst: &mut [f32]) {
         unsafe { bf16x::widen_quieting(src, dst) };
         return;
     }
+    #[cfg(target_arch = "aarch64")]
+    neon_bf16_to_f32_quieting_bulk(src, dst);
+    #[cfg(not(target_arch = "aarch64"))]
     for (d, &s) in dst.iter_mut().zip(src) {
         *d = half::bf16::from_bits(s).to_f32();
     }
@@ -1000,6 +1016,32 @@ pub fn narrow_f16_slice_into(src: &[f32], dst: &mut [u16]) {
     }
 }
 
+/// Narrow contiguous `f32` values into raw `bf16` output pointer `dst`,
+/// rounding to nearest-even and writing through raw pointers so uninitialized
+/// output buffers remain sound.
+///
+/// # Safety
+/// `dst` must point to at least `src.len()` writable, 2-byte aligned `u16`
+/// slots (which need not be initialized) disjoint from `src`.
+pub(crate) unsafe fn narrow_bf16_slice_into_ptr(src: &[f32], dst: *mut u16) {
+    #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+    if bf16x::available() {
+        // SAFETY: `bf16x::available()` confirmed `avx2`; caller guarantees `dst`.
+        unsafe { bf16x::narrow_ptr(src, dst) };
+        return;
+    }
+    #[cfg(target_arch = "aarch64")]
+    // SAFETY: base ARMv8 NEON is always available on aarch64; caller guarantees `dst`.
+    unsafe {
+        neon_f32_to_bf16_bulk_ptr(src, dst);
+    }
+    #[cfg(not(target_arch = "aarch64"))]
+    for (i, &s) in src.iter().enumerate() {
+        // SAFETY: caller guarantees `dst` has `src.len()` writable aligned `u16` slots.
+        unsafe { dst.add(i).write(half::bf16::from_f32(s).to_bits()) };
+    }
+}
+
 /// Narrow contiguous `f32` values into `bf16` bit patterns, rounding to
 /// nearest-even. Counterpart to [`widen_bf16_slice_into`], and bit-identical to
 /// `half::bf16::from_f32` on every input.
@@ -1011,15 +1053,8 @@ pub fn narrow_bf16_slice_into(src: &[f32], dst: &mut [u16]) {
         src.len(),
         dst.len()
     );
-    #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
-    if bf16x::available() {
-        // SAFETY: `bf16x::available()` confirmed `avx2`; lengths match.
-        unsafe { bf16x::narrow(src, dst) };
-        return;
-    }
-    for (d, &s) in dst.iter_mut().zip(src) {
-        *d = half::bf16::from_f32(s).to_bits();
-    }
+    // SAFETY: `dst` is a valid aligned slice of `src.len()` writable `u16`s disjoint from `src`.
+    unsafe { narrow_bf16_slice_into_ptr(src, dst.as_mut_ptr()) };
 }
 
 /// Storage geometry used by widening and address-only execution refinement.
@@ -1150,6 +1185,22 @@ pub(crate) fn to_dense_f32_widen_into(
         neon_f16_to_f32_bulk(src, out);
         return Ok(());
     }
+    // NEON bulk widen for contiguous bf16 tensors on aarch64 (quieting sNaN to
+    // match `half::bf16::to_f32`).
+    #[cfg(target_arch = "aarch64")]
+    if view.dtype == DataType::BFloat16
+        && view.is_contiguous()
+        && view.data_ptr::<u16>().is_aligned()
+    {
+        view.validate()?;
+        let len = view.numel();
+        if len == 0 {
+            return Ok(());
+        }
+        let src = unsafe { std::slice::from_raw_parts(view.data_ptr::<u16>(), len) };
+        neon_bf16_to_f32_quieting_bulk(src, out);
+        return Ok(());
+    }
     dispatch_float!(view.dtype, op, T => {
         let origin = view.data_ptr::<T>();
         let mut index = vec![0; view.shape.len()];
@@ -1255,6 +1306,28 @@ pub fn write_dense_f32_narrow(op: &str, out: &mut TensorMut, data: &[f32]) -> Re
         // writable 2-byte elements disjoint from `data`; raw-pointer writes are
         // sound on uninitialized HostAllocator output buffers.
         unsafe { neon_f32_to_f16_bulk_ptr(data, out.data_ptr_mut::<u16>()) };
+        return Ok(());
+    }
+    // NEON bulk narrow for contiguous bf16 output on aarch64.
+    #[cfg(target_arch = "aarch64")]
+    if out.dtype == DataType::BFloat16
+        && out.is_contiguous()
+        && out.data_ptr_mut::<u16>().is_aligned()
+    {
+        let n = out.numel();
+        if data.len() != n {
+            return Err(EpError::KernelFailed(format!(
+                "output element count {n} does not match produced {}",
+                data.len()
+            )));
+        }
+        if n == 0 {
+            return Ok(());
+        }
+        // SAFETY: validated contiguous BFloat16 output addresses `n` aligned
+        // writable 2-byte elements disjoint from `data`; raw-pointer writes are
+        // sound on uninitialized HostAllocator output buffers.
+        unsafe { neon_f32_to_bf16_bulk_ptr(data, out.data_ptr_mut::<u16>()) };
         return Ok(());
     }
     // Contiguous f32→f32: memcpy directly, skipping both the identity Vec copy
@@ -1470,6 +1543,142 @@ fn neon_f32_to_f16_bulk(src: &[f32], dst: &mut [u16]) {
     );
     // SAFETY: `dst` is a valid aligned slice of `src.len()` writable `u16`s disjoint from `src`.
     unsafe { neon_f32_to_f16_bulk_ptr(src, dst.as_mut_ptr()) };
+}
+
+/// Bulk-widen contiguous bf16 (as u16 bit patterns) → f32 by raw shift using
+/// base ARMv8 NEON, writing through a raw pointer so uninitialized output
+/// buffers remain sound.
+///
+/// # Safety
+/// `dst` must point to at least `src.len()` writable, 4-byte aligned `f32`
+/// slots (which need not be initialized) disjoint from `src`.
+#[cfg(target_arch = "aarch64")]
+pub(crate) unsafe fn neon_bf16_to_f32_bulk_ptr(src: &[u16], dst: *mut f32) {
+    use std::arch::aarch64::*;
+    let n = src.len();
+    let sp = src.as_ptr();
+    let mut i = 0;
+    while i + 8 <= n {
+        unsafe {
+            let v = vld1q_u16(sp.add(i));
+            let lo = vreinterpretq_f32_u32(vshlq_n_u32::<16>(vmovl_u16(vget_low_u16(v))));
+            let hi = vreinterpretq_f32_u32(vshlq_n_u32::<16>(vmovl_high_u16(v)));
+            vst1q_f32(dst.add(i), lo);
+            vst1q_f32(dst.add(i + 4), hi);
+        }
+        i += 8;
+    }
+    while i < n {
+        unsafe { dst.add(i).write(f32::from_bits((src[i] as u32) << 16)) };
+        i += 1;
+    }
+}
+
+#[cfg(target_arch = "aarch64")]
+fn neon_bf16_to_f32_bulk(src: &[u16], dst: &mut [f32]) {
+    assert_eq!(
+        src.len(),
+        dst.len(),
+        "neon_bf16_to_f32_bulk: src length {} must equal dst length {}",
+        src.len(),
+        dst.len()
+    );
+    // SAFETY: `dst` is a valid aligned slice of `src.len()` writable `f32`s disjoint from `src`.
+    unsafe { neon_bf16_to_f32_bulk_ptr(src, dst.as_mut_ptr()) };
+}
+
+/// Bulk-widen contiguous bf16 → f32 using base ARMv8 NEON while quieting
+/// signalling NaNs, matching `half::bf16::to_f32` bit-for-bit across all
+/// 65,536 inputs.
+///
+/// # Safety
+/// `dst` must point to at least `src.len()` writable, 4-byte aligned `f32`
+/// slots (which need not be initialized) disjoint from `src`.
+#[cfg(target_arch = "aarch64")]
+pub(crate) unsafe fn neon_bf16_to_f32_quieting_bulk_ptr(src: &[u16], dst: *mut f32) {
+    use std::arch::aarch64::*;
+    let n = src.len();
+    let sp = src.as_ptr();
+    unsafe {
+        let abs_mask = vdupq_n_u16(0x7FFF);
+        let inf = vdupq_n_u16(0x7F80);
+        let quiet = vdupq_n_u16(0x0040);
+        let mut i = 0;
+        while i + 8 <= n {
+            let v = vld1q_u16(sp.add(i));
+            let is_nan = vcgtq_u16(vandq_u16(v, abs_mask), inf);
+            let q = vorrq_u16(v, vandq_u16(is_nan, quiet));
+            let lo = vreinterpretq_f32_u32(vshlq_n_u32::<16>(vmovl_u16(vget_low_u16(q))));
+            let hi = vreinterpretq_f32_u32(vshlq_n_u32::<16>(vmovl_high_u16(q)));
+            vst1q_f32(dst.add(i), lo);
+            vst1q_f32(dst.add(i + 4), hi);
+            i += 8;
+        }
+        while i < n {
+            dst.add(i).write(half::bf16::from_bits(src[i]).to_f32());
+            i += 1;
+        }
+    }
+}
+
+#[cfg(target_arch = "aarch64")]
+fn neon_bf16_to_f32_quieting_bulk(src: &[u16], dst: &mut [f32]) {
+    assert_eq!(
+        src.len(),
+        dst.len(),
+        "neon_bf16_to_f32_quieting_bulk: src length {} must equal dst length {}",
+        src.len(),
+        dst.len()
+    );
+    // SAFETY: `dst` is a valid aligned slice of `src.len()` writable `f32`s disjoint from `src`.
+    unsafe { neon_bf16_to_f32_quieting_bulk_ptr(src, dst.as_mut_ptr()) };
+}
+
+/// Bulk-narrow contiguous f32 → bf16 (round-to-nearest-even + quiet NaN) using
+/// base ARMv8 NEON, matching `half::bf16::from_f32` bit-for-bit on every input.
+///
+/// # Safety
+/// `dst` must point to at least `src.len()` writable, 2-byte aligned `u16`
+/// slots (which need not be initialized) disjoint from `src`.
+#[cfg(target_arch = "aarch64")]
+pub(crate) unsafe fn neon_f32_to_bf16_bulk_ptr(src: &[f32], dst: *mut u16) {
+    use std::arch::aarch64::*;
+    #[inline(always)]
+    unsafe fn round_4(
+        v: float32x4_t,
+        one: uint32x4_t,
+        round_bias: uint32x4_t,
+        quiet: uint32x4_t,
+    ) -> uint16x4_t {
+        unsafe {
+            let bits = vreinterpretq_u32_f32(v);
+            let shifted = vshrq_n_u32::<16>(bits);
+            let bias = vaddq_u32(round_bias, vandq_u32(shifted, one));
+            let rounded = vshrq_n_u32::<16>(vaddq_u32(bits, bias));
+            let quiet_nan = vorrq_u32(shifted, quiet);
+            let not_nan = vceqq_f32(v, v);
+            vmovn_u32(vbslq_u32(not_nan, rounded, quiet_nan))
+        }
+    }
+
+    let n = src.len();
+    let sp = src.as_ptr();
+    unsafe {
+        let one = vdupq_n_u32(1);
+        let round_bias = vdupq_n_u32(0x7FFF);
+        let quiet = vdupq_n_u32(0x0040);
+        let mut i = 0;
+        while i + 8 <= n {
+            let lo = round_4(vld1q_f32(sp.add(i)), one, round_bias, quiet);
+            let hi = round_4(vld1q_f32(sp.add(i + 4)), one, round_bias, quiet);
+            vst1q_u16(dst.add(i), vcombine_u16(lo, hi));
+            i += 8;
+        }
+        while i < n {
+            dst.add(i).write(half::bf16::from_f32(src[i]).to_bits());
+            i += 1;
+        }
+    }
 }
 
 /// Preserve the declared intermediate dtype of a homogeneous ONNX operator
@@ -1848,6 +2057,86 @@ mod tests {
         assert_eq!(r.end - r.start, 16);
         assert!(byte_ranges_overlap(&(0..10), &(5..15)));
         assert!(!byte_ranges_overlap(&(0..10), &(10..20)));
+    }
+
+    #[cfg(target_arch = "aarch64")]
+    #[test]
+    fn neon_bf16_widen_narrow_bit_identical_to_scalar() {
+        let all_bf16: Vec<u16> = (0u32..=u16::MAX as u32).map(|b| b as u16).collect();
+        for len in [0usize, 1, 7, 8, 15, 16, 65_533, all_bf16.len()] {
+            let s = &all_bf16[..len];
+            let mut raw_out = vec![std::mem::MaybeUninit::<f32>::uninit(); len];
+            let mut quiet_out = vec![std::mem::MaybeUninit::<f32>::uninit(); len];
+            unsafe {
+                neon_bf16_to_f32_bulk_ptr(s, raw_out.as_mut_ptr().cast::<f32>());
+                neon_bf16_to_f32_quieting_bulk_ptr(s, quiet_out.as_mut_ptr().cast::<f32>());
+            }
+            for (i, &bits) in s.iter().enumerate() {
+                let got_raw = unsafe { raw_out[i].assume_init() }.to_bits();
+                let want_raw = (bits as u32) << 16;
+                assert_eq!(got_raw, want_raw, "raw widen mismatch at {bits:#06x}");
+
+                let got_quiet = unsafe { quiet_out[i].assume_init() }.to_bits();
+                let want_quiet = half::bf16::from_bits(bits).to_f32().to_bits();
+                assert_eq!(
+                    got_quiet, want_quiet,
+                    "quieting widen mismatch at {bits:#06x}"
+                );
+            }
+        }
+
+        // Narrow: exhaustive edge cases (ties, subnormals, overflows, ±Inf, sNaN/qNaN) + sweep.
+        let mut vals: Vec<f32> = vec![
+            0.0,
+            -0.0,
+            1.0,
+            -1.0,
+            f32::MIN_POSITIVE,
+            -f32::MIN_POSITIVE,
+            f32::from_bits(0x0000_0001), // smallest subnormal
+            f32::from_bits(0x0000_8000), // subnormal tie to even (0)
+            f32::from_bits(0x0001_8000), // subnormal tie to even (2)
+            f32::from_bits(0x3F80_7FFF), // just below tie
+            f32::from_bits(0x3F80_8000), // exact tie, even lsb -> round down
+            f32::from_bits(0x3F80_8001), // just above tie -> round up
+            f32::from_bits(0x3F81_8000), // exact tie, odd lsb -> round up
+            f32::MAX,
+            f32::MIN,
+            f32::from_bits(0x7F7F_7FFF), // largest finite bf16
+            f32::from_bits(0x7F7F_8000), // tie overflowing to +Inf
+            f32::from_bits(0xFF7F_8000), // tie overflowing to -Inf
+            f32::INFINITY,
+            f32::NEG_INFINITY,
+            f32::NAN,
+            f32::from_bits(0x7F80_0001), // smallest +sNaN (low-only payload)
+            f32::from_bits(0xFF80_0001), // smallest -sNaN (low-only payload)
+            f32::from_bits(0x7FA0_1234), // +sNaN with high payload
+            f32::from_bits(0x7FC0_0000), // canonical +qNaN
+            f32::from_bits(0xFFFF_FFFF), // -qNaN all ones
+        ];
+        // Deterministic PRNG sweep across all exponents and rounding fractions.
+        let mut state = 0x9E37_79B9_7F4A_7C15u64;
+        for _ in 0..20_000 {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            vals.push(f32::from_bits(state as u32));
+        }
+        for len in [0usize, 1, 7, 8, 15, 16, vals.len()] {
+            let s = &vals[..len];
+            let mut out = vec![std::mem::MaybeUninit::<u16>::uninit(); len];
+            unsafe { neon_f32_to_bf16_bulk_ptr(s, out.as_mut_ptr().cast::<u16>()) };
+            for (i, &v) in s.iter().enumerate() {
+                let got = unsafe { out[i].assume_init() };
+                let want = half::bf16::from_f32(v).to_bits();
+                assert_eq!(
+                    got,
+                    want,
+                    "narrow mismatch at f32 bits {:#010x}: got {got:#06x}, want {want:#06x}",
+                    v.to_bits()
+                );
+            }
+        }
     }
 
     // ── bulk bf16 ⇄ f32 conversion ────────────────────────────────────────

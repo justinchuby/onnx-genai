@@ -54,7 +54,7 @@ fn ephemeral_node(
         .map(|i| ValueId((num_inputs + i) as u32))
         .collect();
     let mut node = Node::new(NodeId(0), op_type, inputs, outputs);
-    node.set_domain(domain.to_string());
+    node.set_domain(domain);
     node.attributes = attrs.clone();
     node
 }
