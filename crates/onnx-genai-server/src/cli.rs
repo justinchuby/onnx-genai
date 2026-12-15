@@ -499,8 +499,29 @@ fn server_config_from_args(args: &ServeArgs) -> anyhow::Result<ServerConfig> {
 
     let max_loaded_memory_bytes = match args.max_loaded_memory {
         Some(onnx_genai_engine::ResourceLimit::Bytes(bytes)) => Some(bytes),
-        Some(_) => {
-            anyhow::bail!("--max-loaded-memory must be an explicit byte size such as 32GiB or 48G")
+        Some(onnx_genai_engine::ResourceLimit::Fraction(fraction)) => {
+            let total = onnx_genai_engine::host_ram_total_bytes().ok_or_else(|| {
+                anyhow::anyhow!(
+                    "--max-loaded-memory {fraction} could not measure host RAM on this platform; \
+                     pass an explicit byte size such as 32GiB"
+                )
+            })?;
+            let resolved = ((total as f64) * f64::from(fraction)).round() as u64;
+            anyhow::ensure!(
+                resolved > 0,
+                "--max-loaded-memory {fraction} resolved to 0 bytes; use a positive fraction or explicit size"
+            );
+            Some(resolved)
+        }
+        Some(onnx_genai_engine::ResourceLimit::Auto) => {
+            let resolved =
+                onnx_genai_engine::adaptive_host_ram_budget_bytes()?.ok_or_else(|| {
+                    anyhow::anyhow!(
+                        "--max-loaded-memory auto could not measure host RAM on this platform; \
+                     pass an explicit byte size such as 32GiB"
+                    )
+                })?;
+            Some(resolved)
         }
         None => None,
     };
@@ -2821,5 +2842,30 @@ mod tests {
                 std::path::PathBuf::from("/tmp/models.toml")
             ))
         );
+
+        let cli_auto = TestCli::parse_from([
+            "test",
+            "--models-config",
+            "/tmp/models.toml",
+            "--max-loaded-memory",
+            "auto",
+        ]);
+        let auto_cfg = server_config_from_args(&cli_auto.serve).unwrap();
+        let total = onnx_genai_engine::host_ram_total_bytes().expect("host RAM measurable");
+        let auto_bytes = auto_cfg
+            .max_loaded_memory_bytes
+            .expect("auto must resolve to a real host-profile byte budget");
+        assert!(auto_bytes > 0 && auto_bytes < total);
+
+        let cli_frac = TestCli::parse_from([
+            "test",
+            "--models-config",
+            "/tmp/models.toml",
+            "--max-loaded-memory",
+            "0.5",
+        ]);
+        let frac_cfg = server_config_from_args(&cli_frac.serve).unwrap();
+        let expected_half = ((total as f64) * 0.5).round() as u64;
+        assert_eq!(frac_cfg.max_loaded_memory_bytes, Some(expected_half));
     }
 }

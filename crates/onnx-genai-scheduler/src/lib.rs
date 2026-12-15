@@ -23,9 +23,10 @@ pub use byte_budget::{
 };
 pub use governor::{
     CapacityProvider, CapacityProviders, DerivedBudget, EvictionTier, FixedCapacity,
-    GovernorReconfigureOutcome, GovernorSnapshot, ModelKvConfig, ResolvedLimits, ResourceError,
-    ResourceGovernor, ResourceLimit, ResourceLimits, TierSnapshot, UnknownCapacity, VramBreakdown,
-    derive_kv_budget, resolve_limit,
+    GovernorReconfigureOutcome, GovernorSnapshot, HostEnvironment, ModelKvConfig, ResolvedLimits,
+    ResourceError, ResourceGovernor, ResourceLimit, ResourceLimits, TierSnapshot, UnknownCapacity,
+    VramBreakdown, adaptive_host_ram_budget, adaptive_os_memory_reserve, derive_kv_budget,
+    resolve_limit,
 };
 pub use policy::FairSharePolicy;
 pub use pressure::{

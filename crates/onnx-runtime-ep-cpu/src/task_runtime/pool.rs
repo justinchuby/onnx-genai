@@ -824,6 +824,7 @@ impl TaskPool {
             match thread::Builder::new()
                 .name(format!("{TASK_THREAD_NAME_PREFIX}-{worker_id}"))
                 .spawn(move || {
+                    crate::worker_qos::configure_current_worker_qos();
                     #[cfg(test)]
                     {
                         if ready_delay_ms > 0 {

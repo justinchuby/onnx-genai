@@ -187,9 +187,10 @@ pub use onnx_genai_metadata::GenerationDefaults;
 /// the loader's executor choice is layer 2 of the same classification.
 pub use onnx_genai_metadata::is_single_decoder_workflow;
 pub use onnx_genai_scheduler::{
-    FixedCapacity, GovernorReconfigureOutcome, GovernorSnapshot, ResourceLimit, ResourceLimits,
-    resolve_limit,
+    FixedCapacity, GovernorReconfigureOutcome, GovernorSnapshot, HostEnvironment, ResourceLimit,
+    ResourceLimits, adaptive_host_ram_budget, adaptive_os_memory_reserve, resolve_limit,
 };
+pub use platform_capacity::{adaptive_host_ram_budget_bytes, host_ram_total_bytes};
 /// Provider interop and process-wide backend tuning helpers.
 ///
 /// Kept outside the crate root so the default engine surface stays focused on

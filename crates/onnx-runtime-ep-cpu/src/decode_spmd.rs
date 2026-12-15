@@ -2062,6 +2062,7 @@ impl SpmdDecodePools {
                     "{SPMD_THREAD_NAME_PREFIX}-n{node_position}-{global_index}"
                 ))
                 .spawn(move || {
+                    crate::worker_qos::configure_current_worker_qos();
                     #[cfg(test)]
                     let _affinity_call_counter =
                         crate::decode_affinity::install_affinity_call_counter(

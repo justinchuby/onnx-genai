@@ -265,6 +265,7 @@ fn build_node_pool(shard: &NodeShard) -> std::result::Result<rayon::ThreadPool, 
         .num_threads(shard.workers)
         .thread_name(move |worker| format!("onnx-genai-decode-n{node_index}-{worker}"))
         .start_handler(move |worker_index| {
+            crate::worker_qos::configure_current_worker_qos();
             let cpu = cpus[worker_index % cpus.len()];
             if let Err(message) = crate::decode_affinity::pin_current_thread_to_cpu(cpu) {
                 report_numa_fallback(&format!(
