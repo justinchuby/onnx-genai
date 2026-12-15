@@ -177,6 +177,15 @@ kernel void nxrt_copy_drift_tensors(constant CopyEntry *copies [[buffer(0)]],
 struct MetalDevice {
   id<MTLDevice> device = MTLCreateSystemDefaultDevice();
   id<MTLCommandQueue> queue = [device newCommandQueue];
+  // Persistent residency set (macOS 15+ / iOS 18+) keeping large NoCopy
+  // weight slabs pinned on device queues across command-buffer boundaries.
+  std::mutex residency_mutex;
+#if (defined(__MAC_OS_X_VERSION_MAX_ALLOWED) && __MAC_OS_X_VERSION_MAX_ALLOWED >= 150000) || \
+    (defined(__IPHONE_OS_VERSION_MAX_ALLOWED) && __IPHONE_OS_VERSION_MAX_ALLOWED >= 180000) || \
+    (defined(__TV_OS_VERSION_MAX_ALLOWED) && __TV_OS_VERSION_MAX_ALLOWED >= 180000)
+  id<MTLResidencySet> slab_residency_set API_AVAILABLE(macos(15.0), ios(18.0), tvos(18.0)) = nil;
+#endif
+  std::unordered_map<const void *, size_t> resident_slab_counts;
   // Steady-clock nanosecond timestamp before which the next GPU submission
   // should briefly wait after a heavy forward (>= 20 ms GPU time), giving
   // macOS WindowServer an uncontended compositing window without holding
@@ -186,6 +195,73 @@ struct MetalDevice {
   id<MTLComputePipelineState> shared_copy = nil;
   std::once_flag batch_copy_once;
   id<MTLComputePipelineState> batch_copy = nil;
+
+  void AttachResidencySet(id<MTLCommandQueue> target_queue) {
+#if (defined(__MAC_OS_X_VERSION_MAX_ALLOWED) && __MAC_OS_X_VERSION_MAX_ALLOWED >= 150000) || \
+    (defined(__IPHONE_OS_VERSION_MAX_ALLOWED) && __IPHONE_OS_VERSION_MAX_ALLOWED >= 180000) || \
+    (defined(__TV_OS_VERSION_MAX_ALLOWED) && __TV_OS_VERSION_MAX_ALLOWED >= 180000)
+    if (@available(macOS 15.0, iOS 18.0, tvOS 18.0, *)) {
+      if (slab_residency_set && target_queue) {
+        [target_queue addResidencySet:slab_residency_set];
+      }
+    }
+#else
+    (void)target_queue;
+#endif
+  }
+
+  void DetachResidencySet(id<MTLCommandQueue> target_queue) {
+#if (defined(__MAC_OS_X_VERSION_MAX_ALLOWED) && __MAC_OS_X_VERSION_MAX_ALLOWED >= 150000) || \
+    (defined(__IPHONE_OS_VERSION_MAX_ALLOWED) && __IPHONE_OS_VERSION_MAX_ALLOWED >= 180000) || \
+    (defined(__TV_OS_VERSION_MAX_ALLOWED) && __TV_OS_VERSION_MAX_ALLOWED >= 180000)
+    if (@available(macOS 15.0, iOS 18.0, tvOS 18.0, *)) {
+      if (slab_residency_set && target_queue) {
+        [target_queue removeResidencySet:slab_residency_set];
+      }
+    }
+#else
+    (void)target_queue;
+#endif
+  }
+
+  void PinSlab(id<MTLBuffer> buffer) {
+#if (defined(__MAC_OS_X_VERSION_MAX_ALLOWED) && __MAC_OS_X_VERSION_MAX_ALLOWED >= 150000) || \
+    (defined(__IPHONE_OS_VERSION_MAX_ALLOWED) && __IPHONE_OS_VERSION_MAX_ALLOWED >= 180000) || \
+    (defined(__TV_OS_VERSION_MAX_ALLOWED) && __TV_OS_VERSION_MAX_ALLOWED >= 180000)
+    if (@available(macOS 15.0, iOS 18.0, tvOS 18.0, *)) {
+      if (!slab_residency_set || !buffer) return;
+      std::lock_guard<std::mutex> lock(residency_mutex);
+      const void *key = (__bridge const void *)buffer;
+      if (++resident_slab_counts[key] == 1) {
+        [slab_residency_set addAllocation:buffer];
+        [slab_residency_set commit];
+        [slab_residency_set requestResidency];
+      }
+    }
+#else
+    (void)buffer;
+#endif
+  }
+
+  void UnpinSlab(id<MTLBuffer> buffer) {
+#if (defined(__MAC_OS_X_VERSION_MAX_ALLOWED) && __MAC_OS_X_VERSION_MAX_ALLOWED >= 150000) || \
+    (defined(__IPHONE_OS_VERSION_MAX_ALLOWED) && __IPHONE_OS_VERSION_MAX_ALLOWED >= 180000) || \
+    (defined(__TV_OS_VERSION_MAX_ALLOWED) && __TV_OS_VERSION_MAX_ALLOWED >= 180000)
+    if (@available(macOS 15.0, iOS 18.0, tvOS 18.0, *)) {
+      if (!slab_residency_set || !buffer) return;
+      std::lock_guard<std::mutex> lock(residency_mutex);
+      const void *key = (__bridge const void *)buffer;
+      auto it = resident_slab_counts.find(key);
+      if (it != resident_slab_counts.end() && --it->second == 0) {
+        resident_slab_counts.erase(it);
+        [slab_residency_set removeAllocation:buffer];
+        [slab_residency_set commit];
+      }
+    }
+#else
+    (void)buffer;
+#endif
+  }
 
   id<MTLComputePipelineState> BatchCopyPipeline() {
     static const bool force_serial =
@@ -240,6 +316,41 @@ struct MetalDevice {
       throw std::runtime_error("ML Drift needs a Metal-capable GPU");
     if (!queue)
       throw std::runtime_error("Metal could not create a command queue");
+#if (defined(__MAC_OS_X_VERSION_MAX_ALLOWED) && __MAC_OS_X_VERSION_MAX_ALLOWED >= 150000) || \
+    (defined(__IPHONE_OS_VERSION_MAX_ALLOWED) && __IPHONE_OS_VERSION_MAX_ALLOWED >= 180000) || \
+    (defined(__TV_OS_VERSION_MAX_ALLOWED) && __TV_OS_VERSION_MAX_ALLOWED >= 180000)
+    if (@available(macOS 15.0, iOS 18.0, tvOS 18.0, *)) {
+      MTLResidencySetDescriptor *desc = [MTLResidencySetDescriptor new];
+      desc.label = @"nxrt-drift-weight-slabs";
+      desc.initialCapacity = 32;
+      NSError *err = nil;
+      slab_residency_set = [device newResidencySetWithDescriptor:desc error:&err];
+      if (slab_residency_set) {
+        [slab_residency_set commit];
+        [slab_residency_set requestResidency];
+        [queue addResidencySet:slab_residency_set];
+      }
+      if (MetalTimingEnabled()) {
+        std::fprintf(stderr, "drift-metal-residency-set active=%d err=%s\n",
+                     slab_residency_set != nil ? 1 : 0,
+                     err ? err.localizedDescription.UTF8String : "none");
+      }
+    }
+#endif
+  }
+
+  ~MetalDevice() {
+#if (defined(__MAC_OS_X_VERSION_MAX_ALLOWED) && __MAC_OS_X_VERSION_MAX_ALLOWED >= 150000) || \
+    (defined(__IPHONE_OS_VERSION_MAX_ALLOWED) && __IPHONE_OS_VERSION_MAX_ALLOWED >= 180000) || \
+    (defined(__TV_OS_VERSION_MAX_ALLOWED) && __TV_OS_VERSION_MAX_ALLOWED >= 180000)
+    if (@available(macOS 15.0, iOS 18.0, tvOS 18.0, *)) {
+      if (slab_residency_set) {
+        if (queue) [queue removeResidencySet:slab_residency_set];
+        [slab_residency_set endResidency];
+        slab_residency_set = nil;
+      }
+    }
+#endif
   }
 };
 
@@ -664,6 +775,20 @@ struct MetalUpload {
   size_t bytes;
 };
 
+struct CachedSlab {
+  std::shared_ptr<MetalDevice> device;
+  id<MTLBuffer> buffer = nil;
+  CachedSlab(std::shared_ptr<MetalDevice> dev, id<MTLBuffer> buf)
+      : device(std::move(dev)), buffer(buf) {
+    if (device && buffer) device->PinSlab(buffer);
+  }
+  CachedSlab(const CachedSlab &) = delete;
+  CachedSlab &operator=(const CachedSlab &) = delete;
+  ~CachedSlab() {
+    if (device && buffer) device->UnpinSlab(buffer);
+  }
+};
+
 struct ImportedInput {
   id<MTLBuffer> buffer;
   size_t offset;
@@ -676,8 +801,9 @@ struct ImportedInput {
 // the same mmap eliminates severe Apple Paravirtual Metal resource-table
 // thrashing under large KV working sets.
 std::optional<ImportedInput> ImportFlatInput(
-    id<MTLDevice> device, const MappedInput &mapping, const void *input,
-    size_t bytes) {
+    const std::shared_ptr<MetalDevice> &metal_device,
+    const MappedInput &mapping, const void *input, size_t bytes) {
+  id<MTLDevice> device = metal_device->device;
   const size_t page = getpagesize();
   const uintptr_t base = reinterpret_cast<uintptr_t>(mapping.base);
   const uintptr_t data = reinterpret_cast<uintptr_t>(input);
@@ -726,8 +852,8 @@ std::optional<ImportedInput> ImportFlatInput(
       lock = std::unique_lock((*mapping.cache)->mutex);
       const auto it = (*mapping.cache)->ranges.find(key);
       if (it != (*mapping.cache)->ranges.end()) {
-        auto cached = *std::static_pointer_cast<ImportedInput>(it->second);
-        return ImportedInput{cached.buffer, offset - win_start};
+        auto cached = std::static_pointer_cast<CachedSlab>(it->second);
+        return ImportedInput{cached->buffer, offset - win_start};
       }
     }
     const auto *start = static_cast<const uint8_t *>(mapping.base) + win_start;
@@ -742,8 +868,8 @@ std::optional<ImportedInput> ImportFlatInput(
                             deallocator:nil];
     if (!borrowed) return std::nullopt;
     if (mapping.cache) {
-      (*mapping.cache)->ranges.emplace(
-          key, std::make_shared<ImportedInput>(ImportedInput{borrowed, 0}));
+      auto slab = std::make_shared<CachedSlab>(metal_device, borrowed);
+      (*mapping.cache)->ranges.emplace(key, std::move(slab));
     }
     return ImportedInput{borrowed, offset - win_start};
   };
@@ -930,6 +1056,10 @@ public:
       cached_output_ports_.clear();
     }
     binding_mutex_.reset();
+    if (range_queue_) {
+      device_->DetachResidencySet(range_queue_);
+      range_queue_ = nil;
+    }
   }
 
   std::shared_ptr<SharedTensor> AllocateSharedTensor(size_t bytes) override {
@@ -1334,7 +1464,7 @@ public:
           }
           ForgetSharedBindingLocked(*ext);
           auto descriptor = idle.GetDescriptor();
-          auto imported = mapping ? ImportFlatInput(device_->device, *mapping,
+          auto imported = mapping ? ImportFlatInput(device_, *mapping,
                                                     inputs[i], bytes)
                                   : std::nullopt;
           if (imported) {
@@ -1577,9 +1707,11 @@ public:
       // cannot consume the slots needed to finish encoding this graph.
       id<MTLCommandQueue> queue = device_->queue;
       if (split_graph || split_transfer_trace) {
-        if (!range_queue_)
+        if (!range_queue_) {
           range_queue_ = [device_->device
               newCommandQueueWithMaxCommandBufferCount:kRangeQueueCapacity];
+          if (range_queue_) device_->AttachResidencySet(range_queue_);
+        }
         if (!range_queue_)
           throw std::runtime_error("Metal could not create a split graph command queue");
         queue = range_queue_;

@@ -222,7 +222,18 @@ via three controls:
   prefill, MoE verify, Vision, or Diffusion graphs automatically adapt their
   dispatch slice size across arbitrary model architectures.
 - `NXRT_DRIFT_METAL_MAX_INFLIGHT` (default `0`; `1..=64` enables optional
-  mid-graph sliding-window CB backpressure on bare-metal GPUs).
+  mid-graph sliding-window CB backpressure on bare-metal GPUs; macOS 15+
+  bare-metal hosts also pin imported `NoCopy` weight slabs via
+  `MTLResidencySet`).
+- `NXRT_DRIFT_METAL_PIPELINE_CACHE_DIR` (default
+  `$XDG_CACHE_HOME/onnx-genai/metal-pipelines` or
+  `~/.cache/onnx-genai/metal-pipelines`, or `NSCachesDirectory` on iOS; set to
+  `0`, `off`, `none`, or empty to disable): persistent on-disk
+  `MTLBinaryArchive` compute-pipeline cache keyed by Metal device, OS build,
+  and Metal language version. Stored in a private user-owned `0700` directory
+  with `0600` atomic `fsync`-backed writes (capped at `256 MiB` on disk and
+  `4096` newly compiled pipelines per process) to eliminate cold
+  `MTLCompilerService` JIT stalls across restarts.
 
 ## Validation scope
 

@@ -117,6 +117,21 @@ def collect(root: Path, pattern: str) -> dict[str, set[str]]:
     return found
 
 
+def collect_patch_additions(root: Path) -> dict[str, set[str]]:
+    found: dict[str, set[str]] = {}
+    for path in root.rglob("*.patch"):
+        try:
+            text = path.read_text(encoding="utf-8", errors="ignore")
+        except OSError:
+            continue
+        for line in text.splitlines():
+            if not line.startswith("+") or line.startswith("+++"):
+                continue
+            for name in ENV_PATTERN.findall(line):
+                found.setdefault(name, set()).add(str(path))
+    return found
+
+
 def main() -> int:
     repo = Path(__file__).resolve().parents[2]
     documented = collect(repo / "docs", "*.md")
@@ -124,6 +139,8 @@ def main() -> int:
     for pattern in ("*.mm", "*.cc", "*.c", "*.h"):
         for name, where in collect(repo / "crates", pattern).items():
             in_code.setdefault(name, set()).update(where)
+    for name, where in collect_patch_additions(repo / "crates").items():
+        in_code.setdefault(name, set()).update(where)
     for pattern in ("*.py", "*.sh", "*.ps1"):
         for name, where in collect(repo / "scripts", pattern).items():
             in_code.setdefault(name, set()).update(where)
