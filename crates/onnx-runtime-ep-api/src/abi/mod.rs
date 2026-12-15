@@ -481,6 +481,15 @@ impl PluginLibrary {
         self.image.extensions().capabilities
     }
 
+    /// Probe whether device `ordinal` is available when this plugin advertises
+    /// [`extensions::CAP_DEVICE_PROBE_V1`].
+    #[must_use]
+    pub fn probe_device_available(&self, ordinal: u32) -> Option<bool> {
+        let probe = self.image.extensions().probe_device_available?;
+        // SAFETY: `self.image` retains the dynamic library for the duration of the call.
+        Some(unsafe { probe(ordinal) == 1 })
+    }
+
     /// Query the plugin's live retained object count when it advertises
     /// [`extensions::CAP_QUERY_UNLOAD_READINESS_V1`].
     pub fn query_unload_readiness(&self) -> Result<Option<u64>> {

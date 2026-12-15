@@ -280,6 +280,7 @@ mod cuda_impl {
         *mut std::os::raw::c_void,
         Vec<KernelRegistryEntry>,
         onnx_runtime_ep_plugin::factory::WorkspaceExecutionGuard,
+        std::sync::Arc<std::sync::atomic::AtomicBool>,
     );
 
     /// Device support for the CUDA EP: GPU, stream-aware, device-only memory.
@@ -304,28 +305,53 @@ mod cuda_impl {
             .lock()
             .map_err(|_| "CUDA wheel configuration panicked; restart with a fresh plugin image")?
             .begin_probe();
+        let cfg = super::PLUGIN_CONFIG
+            .lock()
+            .map_err(
+                |_| "CUDA plugin configuration lock poisoned; restart with a fresh plugin image",
+            )?
+            .clone();
+        let configured_ordinal = cfg.ordinal.unwrap_or(0);
+        let configured_policy = cfg.offload_policy;
         let ep = match governed {
-            Some(governor) => CudaExecutionProvider::new_for_governed_plugin(
+            Some(governor) => CudaExecutionProvider::new_for_governed_plugin_with_policy(
                 governor.ordinal(),
+                configured_policy,
                 std::sync::Arc::new(governor),
             )
             .map_err(|e| format!("governed CUDA EP construction failed: {e}")),
-            None => CudaExecutionProvider::new_for_ort_plugin().map_err(|e| {
-                format!("CUDA EP construction failed (no GPU or driver unavailable): {e}")
+            None => CudaExecutionProvider::new_for_ort_plugin_with_config(
+                configured_ordinal,
+                configured_policy,
+            )
+            .map_err(|e| {
+                format!(
+                    "CUDA EP construction (ordinal {configured_ordinal}) failed (no GPU or driver unavailable): {e}"
+                )
             }),
         }?;
         let stream_handle = ep.runtime().stream_ptr() as *mut std::os::raw::c_void;
         let entries = build_kernel_registry_entries(&ep);
         let runtime = ep.runtime().clone();
+        let owned_capture_active = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let owned_capture_for_preflight = std::sync::Arc::clone(&owned_capture_active);
         let preflight: onnx_runtime_ep_plugin::factory::WorkspaceExecutionGuard =
             std::sync::Arc::new(move || {
                 let capturing = runtime.is_capturing().map_err(|error| format!("cannot inspect the registered CUDA stream capture state: {error}; restore the CUDA context and recreate the session"))?;
-                if capturing {
+                if capturing
+                    && !owned_capture_for_preflight.load(std::sync::atomic::Ordering::Acquire)
+                {
                     return Err("ORT external CUDA graph capture has no registered workspace ownership pins; end the capture and recreate the session in ordinary execution mode".into());
                 }
                 Ok(())
             });
-        Ok((Box::new(ep), stream_handle, entries, preflight))
+        Ok((
+            Box::new(ep),
+            stream_handle,
+            entries,
+            preflight,
+            owned_capture_active,
+        ))
     }
 
     #[cfg(test)]
@@ -340,7 +366,7 @@ mod cuda_impl {
         fn cast_keeps_shipped_ort_descriptors() {
             use onnx_runtime_ir::DataType::*;
 
-            let (_, _, entries, _) = construct_ep_with_stream().expect("CUDA device 0");
+            let (_, _, entries, _, _) = construct_ep_with_stream().expect("CUDA device 0");
             let mut ranges = Vec::new();
             for entry in entries
                 .iter()
@@ -376,7 +402,7 @@ mod cuda_impl {
         fn conv_transpose_keeps_legacy_advertisement_and_compilation() {
             use onnx_runtime_ir::{Attribute, DataType, Node, NodeId, ValueId};
 
-            let (ep, _, entries, _) = construct_ep_with_stream().expect("CUDA device 0");
+            let (ep, _, entries, _, _) = construct_ep_with_stream().expect("CUDA device 0");
             let conv_transpose: Vec<_> = entries
                 .iter()
                 .filter(|entry| entry.op_type == "ConvTranspose" && entry.domain.is_empty())
@@ -546,23 +572,25 @@ unsafe fn create_factories(
             let is_governed = governed.is_some();
             // Attempt to construct the CUDA EP. If no GPU is available, fail
             // closed with an actionable error.
-            let (ep, stream_handle, entries, preflight) = match cuda_impl::construct_ep(governed) {
-                Ok(tuple) => tuple,
-                Err(msg) => {
-                    unsafe {
-                        if !out_num_raw.is_null() {
-                            *out_num_raw = 0;
+            let (ep, stream_handle, entries, preflight, owned_capture_active) =
+                match cuda_impl::construct_ep(governed) {
+                    Ok(tuple) => tuple,
+                    Err(msg) => {
+                        unsafe {
+                            if !out_num_raw.is_null() {
+                                *out_num_raw = 0;
+                            }
                         }
+                        return onnx_runtime_ep_plugin::panic_to_fail_status(&format!(
+                            "onnx-runtime-ep-cuda-plugin: {msg}. Zero factories returned."
+                        ));
                     }
-                    return onnx_runtime_ep_plugin::panic_to_fail_status(&format!(
-                        "onnx-runtime-ep-cuda-plugin: {msg}. Zero factories returned."
-                    ));
-                }
-            };
+                };
 
             let ep_name = ep.name().to_string();
             let support = cuda_impl::device_support();
             let shared_ep = std::sync::Arc::new(std::sync::Mutex::new(ep));
+            let shared_ep_for_registry = std::sync::Arc::clone(&shared_ep);
 
             // S4 fix: use create_ep_factories_for_shared_ep which takes the
             // EP name directly, avoiding the constructor call that would panic.
@@ -586,6 +614,30 @@ unsafe fn create_factories(
                 && unsafe { *out_num_raw } > 0
             {
                 let factory = unsafe { *out_factories };
+                let factory_api = if api_base.is_null() {
+                    std::ptr::null()
+                } else {
+                    unsafe {
+                        (*api_base)
+                            .GetApi
+                            .map(|get_api| {
+                                get_api(
+                                    onnx_runtime_ep_plugin::onnx_runtime_ort_sys::ORT_API_VERSION,
+                                )
+                            })
+                            .unwrap_or(std::ptr::null())
+                    }
+                };
+                if let Ok(mut map) = FACTORY_EPS.lock() {
+                    map.insert(
+                        factory as usize,
+                        RegisteredFactory {
+                            ep: shared_ep_for_registry,
+                            api: factory_api as usize,
+                            owned_capture_active,
+                        },
+                    );
+                }
                 // This factory already owns the CUDA device it can advertise.
                 unsafe {
                     let exported =
@@ -610,6 +662,9 @@ unsafe fn create_factories(
                 };
                 let domain_status = unsafe { cuda_impl::attach_dsa_custom_domain(factory, api) };
                 if !domain_status.is_null() {
+                    if let Ok(mut map) = FACTORY_EPS.lock() {
+                        map.remove(&(factory as usize));
+                    }
                     let _ = unsafe { onnx_runtime_ep_plugin::factory::release_ep_factory(factory) };
                     unsafe {
                         *out_factories = std::ptr::null_mut();
@@ -698,16 +753,50 @@ impl WheelSearch {
 static WHEEL_SEARCH: std::sync::Mutex<WheelSearch> =
     std::sync::Mutex::new(WheelSearch::Unconfigured);
 
+#[cfg(feature = "cuda")]
+#[derive(Clone, Default)]
+struct PluginPreFactoryConfig {
+    ordinal: Option<u32>,
+    offload_policy: Option<onnx_runtime_ep_api::offload::DeviceOffloadPolicy>,
+}
+
+#[cfg(feature = "cuda")]
+static PLUGIN_CONFIG: std::sync::Mutex<PluginPreFactoryConfig> =
+    std::sync::Mutex::new(PluginPreFactoryConfig {
+        ordinal: None,
+        offload_policy: None,
+    });
+
+#[cfg(feature = "cuda")]
+type SharedEpHandle = std::sync::Arc<
+    std::sync::Mutex<Box<dyn onnx_runtime_ep_api::provider::ExecutionProvider + Send>>,
+>;
+
+#[cfg(feature = "cuda")]
+#[derive(Clone)]
+struct RegisteredFactory {
+    ep: SharedEpHandle,
+    /// Owning host's `*const OrtApi` stored as `usize` so statuses are allocated
+    /// by the exact host that created this factory.
+    api: usize,
+    owned_capture_active: std::sync::Arc<std::sync::atomic::AtomicBool>,
+}
+
+#[cfg(feature = "cuda")]
+static FACTORY_EPS: std::sync::LazyLock<
+    std::sync::Mutex<std::collections::HashMap<usize, RegisteredFactory>>,
+> = std::sync::LazyLock::new(|| std::sync::Mutex::new(std::collections::HashMap::new()));
+
 /// Pre-factory configuration for this CUDA plugin image.
 ///
-/// Call before `CreateEpFactories` or any other CUDA probe; this does not
-/// invalidate cached libraries or alter the environment. The
-/// `cuda.wheel_search_paths` key takes an ordered platform path list of
-/// absolute wheel roots (e.g. Python's site-packages).
-/// Returns 0 on success, 1 for invalid input (provide absolute UTF-8 paths),
-/// 2 when built without CUDA, 3 if configuration panicked, 4 if different
-/// ordered roots are already installed, or 5 if probing started without roots.
-/// Identical ordered roots are accepted again without reinstalling them.
+/// Supported keys:
+/// - `cuda.wheel_search_paths`: ordered platform path list of absolute wheel roots.
+/// - `cuda.device_ordinal`: base-10 GPU ordinal (`u32`) for non-governed `CreateEpFactories`.
+/// - `cuda.offload.*`: typed [`onnx_runtime_ep_api::offload::DeviceOffloadPolicy`] keys.
+///
+/// Returns 0 on success, 1 for invalid input, 2 when built without CUDA,
+/// 3 if configuration panicked, 4 if conflicting wheel roots are already
+/// installed, or 5 if probing started without wheel roots.
 ///
 /// # Safety
 /// For nonzero `count`, both arrays must hold `count` readable pointers.
@@ -722,32 +811,84 @@ pub unsafe extern "C" fn nxrt_ep_configure_v1(
         if count == 0 {
             return 0;
         }
-        if count != 1 || keys.is_null() || values.is_null() {
+        if keys.is_null() || values.is_null() {
             return 1;
         }
-        let (key, value) = unsafe { (*keys, *values) };
-        if key.is_null()
-            || value.is_null()
-            || unsafe { std::ffi::CStr::from_ptr(key) } != c"cuda.wheel_search_paths"
-        {
-            return 1;
+        let mut parsed_wheel_roots: Option<Vec<std::path::PathBuf>> = None;
+        let mut parsed_ordinal: Option<u32> = None;
+        let mut offload_pairs: Vec<(String, String)> = Vec::new();
+
+        for idx in 0..count {
+            let (key, value) = unsafe { (*keys.add(idx), *values.add(idx)) };
+            if key.is_null() || value.is_null() {
+                return 1;
+            }
+            let Ok(key_str) = (unsafe { std::ffi::CStr::from_ptr(key) }).to_str() else {
+                return 1;
+            };
+            let value_cstr = unsafe { std::ffi::CStr::from_ptr(value) };
+            let Ok(value_str) = value_cstr.to_str() else {
+                return 1;
+            };
+            if key_str == "cuda.wheel_search_paths" {
+                let Some(paths) = parse_wheel_search_paths(value_cstr) else {
+                    return 1;
+                };
+                parsed_wheel_roots = Some(paths);
+            } else if key_str == "cuda.device_ordinal" {
+                let Ok(ordinal) = value_str.parse::<u32>() else {
+                    return 1;
+                };
+                parsed_ordinal = Some(ordinal);
+            } else if key_str.starts_with("cuda.offload.") {
+                let mut probe = onnx_runtime_ep_api::offload::DeviceOffloadPolicy::default();
+                match probe.apply_configure_pair(key_str, value_str) {
+                    Ok(true) => offload_pairs.push((key_str.to_owned(), value_str.to_owned())),
+                    _ => return 1,
+                }
+            } else {
+                return 1;
+            }
         }
-        let Some(paths) = parse_wheel_search_paths(unsafe { std::ffi::CStr::from_ptr(value) })
-        else {
-            return 1;
-        };
+
         #[cfg(feature = "cuda")]
         {
-            let Ok(mut search) = WHEEL_SEARCH.lock() else {
-                return 3;
-            };
-            search.configure(paths, |roots| {
-                onnx_runtime_ep_cuda::set_wheel_search_paths(roots.iter().cloned());
-            })
+            if let Some(paths) = parsed_wheel_roots {
+                let Ok(mut search) = WHEEL_SEARCH.lock() else {
+                    return 3;
+                };
+                let rc = search.configure(paths, |roots| {
+                    onnx_runtime_ep_cuda::set_wheel_search_paths(roots.iter().cloned());
+                });
+                if rc != 0 {
+                    return rc;
+                }
+            }
+            if parsed_ordinal.is_some() || !offload_pairs.is_empty() {
+                let Ok(mut cfg) = PLUGIN_CONFIG.lock() else {
+                    return 3;
+                };
+                let mut next = cfg.clone();
+                if let Some(ordinal) = parsed_ordinal {
+                    next.ordinal = Some(ordinal);
+                }
+                if !offload_pairs.is_empty() {
+                    let policy = next.offload_policy.get_or_insert_with(
+                        onnx_runtime_ep_api::offload::DeviceOffloadPolicy::default,
+                    );
+                    for (k, v) in &offload_pairs {
+                        if !matches!(policy.apply_configure_pair(k, v), Ok(true)) {
+                            return 1;
+                        }
+                    }
+                }
+                *cfg = next;
+            }
+            0
         }
         #[cfg(not(feature = "cuda"))]
         {
-            let _ = paths;
+            let _ = (parsed_wheel_roots, parsed_ordinal, offload_pairs);
             2
         }
     })
@@ -799,6 +940,47 @@ mod wheel_search_tests {
         #[cfg(not(feature = "cuda"))]
         assert_eq!(configure(c"cuda.wheel_search_paths", &roots), 2);
     }
+
+    #[test]
+    fn extensions_table_validates_and_multi_key_configure_validates_inputs() {
+        let mut table = onnx_runtime_ep_api::abi::extensions::NxrtEpExtensionsV1::default();
+        let rc = unsafe { nxrt_ep_query_extensions_v1(&mut table, std::ptr::null_mut(), 0) };
+        assert_eq!(rc, 0);
+        let resolved = onnx_runtime_ep_api::abi::extensions::validate_extensions_table(
+            std::path::Path::new("ep-cuda-plugin"),
+            &table,
+        )
+        .expect("CUDA plugin extension table must validate");
+        assert!(resolved.configure.is_some());
+        assert!(resolved.create_governed_factory.is_some());
+        assert!(resolved.probe_device_available.is_some());
+        #[cfg(feature = "cuda")]
+        {
+            assert!(resolved.query_offload_telemetry.is_some());
+            assert!(resolved.device_argmax.is_some());
+            assert!(resolved.query_device_graph_api.is_some());
+        }
+        #[cfg(not(feature = "cuda"))]
+        assert_eq!(unsafe { nxrt_ep_probe_device_available_v1(0) }, 0);
+
+        let keys = [
+            c"cuda.device_ordinal".as_ptr(),
+            c"cuda.offload.enabled".as_ptr(),
+        ];
+        let vals = [c"0".as_ptr(), c"1".as_ptr()];
+        let rc = unsafe { nxrt_ep_configure_v1(keys.as_ptr(), vals.as_ptr(), keys.len()) };
+        #[cfg(feature = "cuda")]
+        assert_eq!(rc, 0);
+        #[cfg(not(feature = "cuda"))]
+        assert_eq!(rc, 2);
+
+        let bad_keys = [c"cuda.device_ordinal".as_ptr()];
+        let bad_vals = [c"not_a_number".as_ptr()];
+        assert_eq!(
+            unsafe { nxrt_ep_configure_v1(bad_keys.as_ptr(), bad_vals.as_ptr(), 1) },
+            1
+        );
+    }
 }
 
 /// ORT plugin-EP entry point: release an EP factory.
@@ -833,6 +1015,12 @@ pub unsafe extern "C" fn ReleaseEpFactory(
     factory: *mut onnx_runtime_ep_plugin::onnx_runtime_ort_sys::OrtEpFactory,
 ) -> *mut onnx_runtime_ep_plugin::onnx_runtime_ort_sys::OrtStatus {
     let result = ::std::panic::catch_unwind(::std::panic::AssertUnwindSafe(|| {
+        #[cfg(feature = "cuda")]
+        if !factory.is_null()
+            && let Ok(mut map) = FACTORY_EPS.lock()
+        {
+            map.remove(&(factory as usize));
+        }
         // SAFETY: caller guarantees the pointer was returned by
         // CreateEpFactories from this library.
         unsafe { onnx_runtime_ep_plugin::factory::release_ep_factory(factory) }
@@ -938,6 +1126,484 @@ pub unsafe extern "C" fn nxrt_ep_create_governed_factory_v1(
 
 const _: onnx_runtime_ep_api::abi::CreateGovernedFactoryV1 = nxrt_ep_create_governed_factory_v1;
 
+/// Lightweight CUDA device availability probe without creating a factory.
+/// Returns `1` if CUDA device `ordinal` is available, `0` if unavailable or
+/// built without `cuda`, or `-1` on internal panic.
+///
+/// # Safety
+/// Takes no pointers; declared `unsafe extern "C"` to match
+/// [`onnx_runtime_ep_api::abi::extensions::ProbeDeviceAvailableV1`].
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn nxrt_ep_probe_device_available_v1(ordinal: u32) -> i32 {
+    std::panic::catch_unwind(|| {
+        #[cfg(feature = "cuda")]
+        {
+            if let Ok(mut search) = WHEEL_SEARCH.lock() {
+                search.begin_probe();
+            }
+            i32::from(onnx_runtime_ep_cuda::CudaExecutionProvider::is_available(
+                ordinal,
+            ))
+        }
+        #[cfg(not(feature = "cuda"))]
+        {
+            let _ = ordinal;
+            0
+        }
+    })
+    .unwrap_or(-1)
+}
+
+#[cfg(feature = "cuda")]
+mod cuda_ext_hooks {
+    use std::ffi::c_void;
+
+    use onnx_runtime_ep_api::abi::extensions::{NxrtDeviceGraphApiV1, NxrtOffloadTelemetryV1};
+    use onnx_runtime_ep_api::offload::{GlobalOffloadStats, WeightPagingTraceEntry};
+    use onnx_runtime_ep_api::{
+        ArgmaxTieBreak, DeviceBuffer, DeviceGraphOwner, DeviceGraphSlot, DeviceGraphToken,
+    };
+    use onnx_runtime_ep_plugin::onnx_runtime_ort_sys as ort;
+    use onnx_runtime_ir::DataType;
+
+    use std::sync::atomic::Ordering;
+
+    use super::{FACTORY_EPS, RegisteredFactory, panic_to_fail_status};
+
+    fn lookup_factory(factory: *mut ort::OrtEpFactory) -> Result<RegisteredFactory, String> {
+        if factory.is_null() {
+            return Err("CUDA plugin extension called with null OrtEpFactory*".into());
+        }
+        let guard = FACTORY_EPS
+            .lock()
+            .map_err(|_| "CUDA plugin factory registry lock poisoned".to_owned())?;
+        guard.get(&(factory as usize)).cloned().ok_or_else(|| {
+            "CUDA plugin extension called with unknown or released OrtEpFactory*".into()
+        })
+    }
+
+    /// Allocate an error `OrtStatus*` using the exact host API that created
+    /// `factory`, preventing cross-host allocator mismatch when multiple hosts
+    /// share the plugin image.
+    fn factory_fail_status(factory: *mut ort::OrtEpFactory, message: &str) -> *mut ort::OrtStatus {
+        let host_api = (!factory.is_null())
+            .then(|| {
+                FACTORY_EPS
+                    .lock()
+                    .ok()
+                    .and_then(|map| map.get(&(factory as usize)).map(|entry| entry.api))
+            })
+            .flatten()
+            .unwrap_or(0);
+        if host_api != 0 {
+            let api = host_api as *const ort::OrtApi;
+            if let Some(create_status) = unsafe { (*api).CreateStatus } {
+                let c_msg =
+                    std::ffi::CString::new(message.replace('\0', "\\0")).unwrap_or_default();
+                return unsafe { create_status(ort::ORT_FAIL, c_msg.as_ptr()) };
+            }
+        }
+        panic_to_fail_status(message)
+    }
+
+    fn decode_token(owner: u64, slot: u32, generation: u64) -> Result<DeviceGraphToken, String> {
+        let owner = DeviceGraphOwner::from_raw(owner)
+            .ok_or_else(|| "device graph owner must be non-zero".to_owned())?;
+        let slot = DeviceGraphSlot::from_index(slot)
+            .ok_or_else(|| format!("invalid device graph slot index {slot} (expected 0 or 1)"))?;
+        Ok(DeviceGraphToken::new(owner, slot, generation))
+    }
+
+    unsafe extern "C" fn query_offload_stats(out: *mut GlobalOffloadStats) -> i32 {
+        std::panic::catch_unwind(|| {
+            if out.is_null() {
+                return -1;
+            }
+            unsafe { out.write(onnx_runtime_ep_cuda::global_offload_stats()) };
+            0
+        })
+        .unwrap_or(-2)
+    }
+
+    unsafe extern "C" fn reset_offload_stats() -> i32 {
+        std::panic::catch_unwind(|| {
+            onnx_runtime_ep_cuda::reset_global_offload_stats();
+            0
+        })
+        .unwrap_or(-2)
+    }
+
+    unsafe extern "C" fn query_pinned_hot_set(keys_out: *mut u64, bytes_out: *mut u64) -> i32 {
+        std::panic::catch_unwind(|| {
+            if keys_out.is_null() || bytes_out.is_null() {
+                return -1;
+            }
+            let (keys, bytes) = onnx_runtime_ep_cuda::pinned_hot_set();
+            unsafe {
+                keys_out.write(keys);
+                bytes_out.write(bytes);
+            }
+            0
+        })
+        .unwrap_or(-2)
+    }
+
+    unsafe extern "C" fn query_weight_paging_trace(
+        out: *mut WeightPagingTraceEntry,
+        capacity: usize,
+        written_out: *mut usize,
+    ) -> i32 {
+        std::panic::catch_unwind(|| {
+            if written_out.is_null() {
+                return -1;
+            }
+            let rows = onnx_runtime_ep_cuda::weight_paging_key_trace();
+            if out.is_null() {
+                unsafe { written_out.write(rows.len()) };
+                return 0;
+            }
+            let count = rows.len().min(capacity);
+            for (idx, (key, trace)) in rows.into_iter().take(count).enumerate() {
+                unsafe { out.add(idx).write(WeightPagingTraceEntry { key, trace }) };
+            }
+            unsafe { written_out.write(count) };
+            0
+        })
+        .unwrap_or(-2)
+    }
+
+    pub(super) unsafe extern "C" fn query_offload_telemetry(
+        out: *mut NxrtOffloadTelemetryV1,
+    ) -> i32 {
+        std::panic::catch_unwind(|| {
+            if out.is_null() {
+                return -1;
+            }
+            let expected = std::mem::size_of::<NxrtOffloadTelemetryV1>() as u32;
+            let caller_size = unsafe { std::ptr::addr_of!((*out).struct_size).read() };
+            let caller_ver = unsafe { std::ptr::addr_of!((*out).version).read() };
+            if caller_size < expected
+                || caller_ver != onnx_runtime_ep_api::abi::extensions::EP_EXTENSIONS_VERSION
+            {
+                return -2;
+            }
+            unsafe {
+                out.write(NxrtOffloadTelemetryV1 {
+                    struct_size: expected,
+                    version: onnx_runtime_ep_api::abi::extensions::EP_EXTENSIONS_VERSION,
+                    query_stats: Some(query_offload_stats),
+                    reset_stats: Some(reset_offload_stats),
+                    query_pinned_hot_set: Some(query_pinned_hot_set),
+                    query_weight_paging_trace: Some(query_weight_paging_trace),
+                });
+            }
+            0
+        })
+        .unwrap_or(-3)
+    }
+
+    pub(super) unsafe extern "C" fn device_argmax(
+        factory: *mut ort::OrtEpFactory,
+        logits_ptr: *const c_void,
+        logits_bytes: usize,
+        elements: usize,
+        batch: usize,
+        dtype_onnx: i32,
+        result_ptr: *mut c_void,
+        result_bytes: usize,
+        tie_break: u32,
+    ) -> *mut ort::OrtStatus {
+        match std::panic::catch_unwind(|| -> Result<(), String> {
+            let dtype = DataType::from_onnx(dtype_onnx)
+                .ok_or_else(|| format!("device_argmax: unsupported ONNX dtype {dtype_onnx}"))?;
+            let tie_break = match tie_break {
+                0 => ArgmaxTieBreak::LowestIndex,
+                1 => ArgmaxTieBreak::HighestIndex,
+                other => {
+                    return Err(format!(
+                        "device_argmax: invalid tie_break {other} (expected 0 or 1)"
+                    ));
+                }
+            };
+            let reg = lookup_factory(factory)?;
+            let guard = reg
+                .ep
+                .lock()
+                .map_err(|_| "CUDA plugin EP mutex poisoned".to_owned())?;
+            let device = guard.device_id();
+            if logits_ptr.is_null() {
+                return Err("device_argmax: logits_ptr must be non-null".to_owned());
+            }
+            let logits = unsafe {
+                DeviceBuffer::from_borrowed_parts(logits_ptr.cast_mut(), device, logits_bytes, 1)
+            };
+            let mut result = unsafe {
+                DeviceBuffer::from_borrowed_mut_parts(result_ptr, device, result_bytes, 4)
+            }
+            .ok_or_else(|| "device_argmax: result_ptr must be non-null".to_owned())?;
+            guard
+                .device_argmax(&logits, elements, batch, dtype, &mut result, tie_break)
+                .map_err(|e| e.to_string())
+        }) {
+            Ok(Ok(())) => std::ptr::null_mut(),
+            Ok(Err(msg)) => factory_fail_status(factory, &msg),
+            Err(_) => {
+                factory_fail_status(factory, "CUDA plugin device_argmax panicked (fail-closed)")
+            }
+        }
+    }
+
+    unsafe extern "C" fn graph_begin_capture(
+        factory: *mut ort::OrtEpFactory,
+        owner: u64,
+        slot: u32,
+        has_previous: u8,
+        previous_generation: u64,
+        generation_out: *mut u64,
+    ) -> *mut ort::OrtStatus {
+        match std::panic::catch_unwind(|| -> Result<(), String> {
+            if generation_out.is_null() {
+                return Err("graph_begin_capture: generation_out must be non-null".to_owned());
+            }
+            let owner = DeviceGraphOwner::from_raw(owner)
+                .ok_or_else(|| "device graph owner must be non-zero".to_owned())?;
+            let slot = DeviceGraphSlot::from_index(slot).ok_or_else(|| {
+                format!("invalid device graph slot index {slot} (expected 0 or 1)")
+            })?;
+            let previous = (has_previous != 0).then_some(DeviceGraphToken::new(
+                owner,
+                slot,
+                previous_generation,
+            ));
+            let reg = lookup_factory(factory)?;
+            let guard = reg
+                .ep
+                .lock()
+                .map_err(|_| "CUDA plugin EP mutex poisoned".to_owned())?;
+            let minted = guard
+                .begin_owned_device_graph_capture(owner, slot, previous, &[], Vec::new())
+                .map_err(|e| e.to_string())?;
+            reg.owned_capture_active.store(true, Ordering::Release);
+            unsafe { generation_out.write(minted.generation()) };
+            Ok(())
+        }) {
+            Ok(Ok(())) => std::ptr::null_mut(),
+            Ok(Err(msg)) => factory_fail_status(factory, &msg),
+            Err(_) => factory_fail_status(factory, "CUDA plugin graph_begin_capture panicked"),
+        }
+    }
+
+    unsafe extern "C" fn graph_end_capture(
+        factory: *mut ort::OrtEpFactory,
+        owner: u64,
+        slot: u32,
+        generation: u64,
+    ) -> *mut ort::OrtStatus {
+        match std::panic::catch_unwind(|| {
+            let token = decode_token(owner, slot, generation)?;
+            let reg = lookup_factory(factory)?;
+            let guard = reg
+                .ep
+                .lock()
+                .map_err(|_| "CUDA plugin EP mutex poisoned".to_owned())?;
+            let res = guard
+                .end_owned_device_graph_capture(token)
+                .map_err(|e| e.to_string());
+            reg.owned_capture_active.store(false, Ordering::Release);
+            res
+        }) {
+            Ok(Ok(())) => std::ptr::null_mut(),
+            Ok(Err(msg)) => factory_fail_status(factory, &msg),
+            Err(_) => factory_fail_status(factory, "CUDA plugin graph_end_capture panicked"),
+        }
+    }
+
+    unsafe extern "C" fn graph_abort_capture(
+        factory: *mut ort::OrtEpFactory,
+        owner: u64,
+        slot: u32,
+        generation: u64,
+    ) -> *mut ort::OrtStatus {
+        match std::panic::catch_unwind(|| {
+            let token = decode_token(owner, slot, generation)?;
+            let reg = lookup_factory(factory)?;
+            let guard = reg
+                .ep
+                .lock()
+                .map_err(|_| "CUDA plugin EP mutex poisoned".to_owned())?;
+            let res = guard
+                .abort_owned_device_graph_capture(token)
+                .map_err(|e| e.to_string());
+            reg.owned_capture_active.store(false, Ordering::Release);
+            res
+        }) {
+            Ok(Ok(())) => std::ptr::null_mut(),
+            Ok(Err(msg)) => factory_fail_status(factory, &msg),
+            Err(_) => factory_fail_status(factory, "CUDA plugin graph_abort_capture panicked"),
+        }
+    }
+
+    unsafe extern "C" fn graph_replay(
+        factory: *mut ort::OrtEpFactory,
+        owner: u64,
+        slot: u32,
+        generation: u64,
+    ) -> *mut ort::OrtStatus {
+        match std::panic::catch_unwind(|| {
+            let token = decode_token(owner, slot, generation)?;
+            let reg = lookup_factory(factory)?;
+            let guard = reg
+                .ep
+                .lock()
+                .map_err(|_| "CUDA plugin EP mutex poisoned".to_owned())?;
+            guard
+                .replay_owned_device_graph(token)
+                .map_err(|e| e.to_string())
+        }) {
+            Ok(Ok(())) => std::ptr::null_mut(),
+            Ok(Err(msg)) => factory_fail_status(factory, &msg),
+            Err(_) => factory_fail_status(factory, "CUDA plugin graph_replay panicked"),
+        }
+    }
+
+    unsafe extern "C" fn graph_replay_segment(
+        factory: *mut ort::OrtEpFactory,
+        owner: u64,
+        slot: u32,
+        generation: u64,
+        segment_index: usize,
+    ) -> *mut ort::OrtStatus {
+        match std::panic::catch_unwind(|| {
+            let token = decode_token(owner, slot, generation)?;
+            let reg = lookup_factory(factory)?;
+            let guard = reg
+                .ep
+                .lock()
+                .map_err(|_| "CUDA plugin EP mutex poisoned".to_owned())?;
+            guard
+                .replay_owned_device_graph_segment(token, segment_index)
+                .map_err(|e| e.to_string())
+        }) {
+            Ok(Ok(())) => std::ptr::null_mut(),
+            Ok(Err(msg)) => factory_fail_status(factory, &msg),
+            Err(_) => factory_fail_status(factory, "CUDA plugin graph_replay_segment panicked"),
+        }
+    }
+
+    unsafe extern "C" fn graph_reset(
+        factory: *mut ort::OrtEpFactory,
+        owner: u64,
+        slot: u32,
+        generation: u64,
+        had_graph_out: *mut u8,
+    ) -> *mut ort::OrtStatus {
+        match std::panic::catch_unwind(|| -> Result<(), String> {
+            let token = decode_token(owner, slot, generation)?;
+            let reg = lookup_factory(factory)?;
+            let guard = reg
+                .ep
+                .lock()
+                .map_err(|_| "CUDA plugin EP mutex poisoned".to_owned())?;
+            let had = guard
+                .reset_owned_device_graph(token)
+                .map_err(|e| e.to_string())?;
+            if !had_graph_out.is_null() {
+                unsafe { had_graph_out.write(u8::from(had)) };
+            }
+            Ok(())
+        }) {
+            Ok(Ok(())) => std::ptr::null_mut(),
+            Ok(Err(msg)) => factory_fail_status(factory, &msg),
+            Err(_) => factory_fail_status(factory, "CUDA plugin graph_reset panicked"),
+        }
+    }
+
+    unsafe extern "C" fn graph_retire_owner(
+        factory: *mut ort::OrtEpFactory,
+        owner: u64,
+    ) -> *mut ort::OrtStatus {
+        match std::panic::catch_unwind(|| {
+            let owner = DeviceGraphOwner::from_raw(owner)
+                .ok_or_else(|| "device graph owner must be non-zero".to_owned())?;
+            let reg = lookup_factory(factory)?;
+            let guard = reg
+                .ep
+                .lock()
+                .map_err(|_| "CUDA plugin EP mutex poisoned".to_owned())?;
+            let res = guard
+                .retire_owned_device_graphs(owner)
+                .map_err(|e| e.to_string());
+            reg.owned_capture_active.store(false, Ordering::Release);
+            res
+        }) {
+            Ok(Ok(())) => std::ptr::null_mut(),
+            Ok(Err(msg)) => factory_fail_status(factory, &msg),
+            Err(_) => factory_fail_status(factory, "CUDA plugin graph_retire_owner panicked"),
+        }
+    }
+
+    unsafe extern "C" fn graph_has_graph(
+        factory: *mut ort::OrtEpFactory,
+        owner: u64,
+        slot: u32,
+        generation: u64,
+        has_out: *mut u8,
+    ) -> *mut ort::OrtStatus {
+        match std::panic::catch_unwind(|| {
+            if has_out.is_null() {
+                return Err("graph_has_graph: has_out must be non-null".to_owned());
+            }
+            let token = decode_token(owner, slot, generation)?;
+            let reg = lookup_factory(factory)?;
+            let guard = reg
+                .ep
+                .lock()
+                .map_err(|_| "CUDA plugin EP mutex poisoned".to_owned())?;
+            let has = guard
+                .has_owned_device_graph(token)
+                .map_err(|e| e.to_string())?;
+            unsafe { has_out.write(u8::from(has)) };
+            Ok(())
+        }) {
+            Ok(Ok(())) => std::ptr::null_mut(),
+            Ok(Err(msg)) => factory_fail_status(factory, &msg),
+            Err(_) => factory_fail_status(factory, "CUDA plugin graph_has_graph panicked"),
+        }
+    }
+
+    pub(super) unsafe extern "C" fn query_device_graph_api(out: *mut NxrtDeviceGraphApiV1) -> i32 {
+        std::panic::catch_unwind(|| {
+            if out.is_null() {
+                return -1;
+            }
+            let expected = std::mem::size_of::<NxrtDeviceGraphApiV1>() as u32;
+            let caller_size = unsafe { std::ptr::addr_of!((*out).struct_size).read() };
+            let caller_ver = unsafe { std::ptr::addr_of!((*out).version).read() };
+            if caller_size < expected
+                || caller_ver != onnx_runtime_ep_api::abi::extensions::EP_EXTENSIONS_VERSION
+            {
+                return -2;
+            }
+            unsafe {
+                out.write(NxrtDeviceGraphApiV1 {
+                    struct_size: expected,
+                    version: onnx_runtime_ep_api::abi::extensions::EP_EXTENSIONS_VERSION,
+                    begin_capture: Some(graph_begin_capture),
+                    end_capture: Some(graph_end_capture),
+                    abort_capture: Some(graph_abort_capture),
+                    replay: Some(graph_replay),
+                    replay_segment: Some(graph_replay_segment),
+                    reset: Some(graph_reset),
+                    retire_owner: Some(graph_retire_owner),
+                    has_graph: Some(graph_has_graph),
+                });
+            }
+            0
+        })
+        .unwrap_or(-3)
+    }
+}
+
 /// Unified versioned nxrt extension discovery table layered on top of ORT's EP ABI.
 ///
 /// # Safety
@@ -951,11 +1617,13 @@ pub unsafe extern "C" fn nxrt_ep_query_extensions_v1(
     error_capacity: usize,
 ) -> i32 {
     use onnx_runtime_ep_api::abi::extensions::{
-        CAP_CONFIGURE_V1, CAP_GOVERNED_FACTORY_V1, NxrtEpExtensionsV1, respond_extensions_v1,
+        CAP_CONFIGURE_V1, CAP_DEVICE_PROBE_V1, CAP_GOVERNED_FACTORY_V1, NxrtEpExtensionsV1,
+        respond_extensions_v1,
     };
     #[cfg(feature = "cuda")]
     use onnx_runtime_ep_api::abi::extensions::{
-        CAP_CUDA_LEGACY_STREAM_FENCE_V1, CAP_VALIDATE_EXTERNAL_DEVICE_RANGE_V1,
+        CAP_CUDA_LEGACY_STREAM_FENCE_V1, CAP_DEVICE_ARGMAX_V1, CAP_DEVICE_GRAPH_V1,
+        CAP_OFFLOAD_TELEMETRY_V1, CAP_VALIDATE_EXTERNAL_DEVICE_RANGE_V1,
     };
 
     #[cfg(feature = "cuda")]
@@ -963,18 +1631,27 @@ pub unsafe extern "C" fn nxrt_ep_query_extensions_v1(
         capabilities: CAP_CONFIGURE_V1
             | CAP_GOVERNED_FACTORY_V1
             | CAP_CUDA_LEGACY_STREAM_FENCE_V1
-            | CAP_VALIDATE_EXTERNAL_DEVICE_RANGE_V1,
+            | CAP_VALIDATE_EXTERNAL_DEVICE_RANGE_V1
+            | CAP_DEVICE_PROBE_V1
+            | CAP_OFFLOAD_TELEMETRY_V1
+            | CAP_DEVICE_ARGMAX_V1
+            | CAP_DEVICE_GRAPH_V1,
         configure: Some(nxrt_ep_configure_v1),
         create_governed_factory: Some(nxrt_ep_create_governed_factory_v1),
         cuda_legacy_stream_fence: Some(nxrt_ep_cuda_legacy_stream_fence_v1),
         validate_external_device_range: Some(nxrt_ep_validate_external_device_range_v1),
+        probe_device_available: Some(nxrt_ep_probe_device_available_v1),
+        query_offload_telemetry: Some(cuda_ext_hooks::query_offload_telemetry),
+        device_argmax: Some(cuda_ext_hooks::device_argmax),
+        query_device_graph_api: Some(cuda_ext_hooks::query_device_graph_api),
         ..NxrtEpExtensionsV1::default()
     };
     #[cfg(not(feature = "cuda"))]
     let table = NxrtEpExtensionsV1 {
-        capabilities: CAP_CONFIGURE_V1 | CAP_GOVERNED_FACTORY_V1,
+        capabilities: CAP_CONFIGURE_V1 | CAP_GOVERNED_FACTORY_V1 | CAP_DEVICE_PROBE_V1,
         configure: Some(nxrt_ep_configure_v1),
         create_governed_factory: Some(nxrt_ep_create_governed_factory_v1),
+        probe_device_available: Some(nxrt_ep_probe_device_available_v1),
         ..NxrtEpExtensionsV1::default()
     };
     // SAFETY: forwarded directly from caller contract.
