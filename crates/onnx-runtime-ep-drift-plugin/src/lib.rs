@@ -3044,6 +3044,34 @@ pub unsafe extern "C" fn nxrt_plugin_retain_model_function(
     onnx_runtime_ir::onnax::classify_verified_serialized_function(declaration)
 }
 
+/// Unified versioned nxrt extension discovery table layered on top of ORT's EP ABI.
+///
+/// # Safety
+/// `out` must point to a writable [`onnx_runtime_ep_api::abi::extensions::NxrtEpExtensionsV1`]
+/// whose leading `(struct_size, version)` header is initialized; when `error_buf`
+/// is non-null, it must be writable for `error_capacity` bytes.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn nxrt_ep_query_extensions_v1(
+    out: *mut onnx_runtime_ep_api::abi::extensions::NxrtEpExtensionsV1,
+    error_buf: *mut c_char,
+    error_capacity: usize,
+) -> i32 {
+    use onnx_runtime_ep_api::abi::extensions::{
+        CAP_RETAIN_MODEL_FUNCTION_V1, CAP_SHARED_TENSOR_ALLOCATOR_V1, NxrtEpExtensionsV1,
+        respond_extensions_v1,
+    };
+    let table = NxrtEpExtensionsV1 {
+        capabilities: CAP_RETAIN_MODEL_FUNCTION_V1 | CAP_SHARED_TENSOR_ALLOCATOR_V1,
+        retain_model_function: Some(nxrt_plugin_retain_model_function),
+        get_shared_tensor_allocator: Some(shared_tensor::nxrt_get_shared_tensor_allocator),
+        ..NxrtEpExtensionsV1::default()
+    };
+    // SAFETY: forwarded directly from caller contract.
+    unsafe { respond_extensions_v1(out, error_buf, error_capacity, table) }
+}
+
+const _: onnx_runtime_ep_api::abi::extensions::QueryEpExtensionsV1 = nxrt_ep_query_extensions_v1;
+
 /// # Safety
 /// All arguments must satisfy the ORT plugin C ABI.
 #[unsafe(no_mangle)]

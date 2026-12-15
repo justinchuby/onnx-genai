@@ -1,0 +1,34 @@
+# EP Plugin & External Memory ABI Architecture
+
+This document defines the single authoritative plugin wire contract for `nxrt`.
+
+## 1. Execution Provider Plugins: Standard ORT EP C ABI + Versioned nxrt Extensions
+
+Every EP plugin `cdylib` speaks the **standard ONNX Runtime Plugin EP C ABI** as its base layer:
+
+- Required base symbols: `CreateEpFactories` (and `ReleaseEpFactory` for factory teardown), returning standard `OrtEpFactory` / `OrtEp` / `OrtNodeComputeInfo` vtables.
+- **Third-party compatibility**: Any standard ORT EP plugin loads into `nxrt` with zero nxrt-specific exports.
+- **Upstream compatibility**: First-party plugins (`onnx-runtime-ep-cpu-plugin`, `onnx-runtime-ep-cuda-plugin`, `onnx-runtime-ep-drift-plugin`) remain standard ORT EP plugins usable inside upstream ONNX Runtime.
+
+### Single Extension Discovery Entry Point (`nxrt_ep_query_extensions_v1`)
+
+Plugins that opt into nxrt-native capabilities export **one** additional C symbol alongside `CreateEpFactories`:
+
+- C header: [`crates/onnx-runtime-ep-api/include/nxrt_ep_extensions.h`](../../crates/onnx-runtime-ep-api/include/nxrt_ep_extensions.h)
+- Rust contract: `onnx_runtime_ep_api::abi::extensions` (`NxrtEpExtensionsV1`, `QueryEpExtensionsV1`)
+
+Design invariants (fail-closed):
+1. **Size & version negotiation**: The host initializes `struct_size = sizeof(NxrtEpExtensionsV1)` and `version = 1`. Mismatched `version` or truncated `struct_size` fails load immediately.
+2. **Explicit capability bitmask**: Every optional callback has a dedicated `CAP_*` bit (`configure`, `create_governed_factory`, `cuda_legacy_stream_fence`, `validate_external_device_range`, `retain_model_function`, `get_shared_tensor_allocator`, `query_unload_readiness`). Unknown bits outside `CAP_KNOWN_MASK` fail closed; advertised bits with NULL pointers fail closed; unadvertised slots are ignored.
+3. **Panic containment & explicit ownership**: Every `extern "C"` entry catches panics before returning across FFI, and every owned handle has a paired release callback (plus optional `query_unload_readiness` for teardown gating).
+4. **In-kernel resource envelopes**: Per-invocation host resource/arena bindings flow through the versioned `resources.rs` envelope inside `OrtKernelContext` (preserving raw pointer provenance under Miri Stacked Borrows).
+
+Legacy plugins and C test fixtures that do not export `nxrt_ep_query_extensions_v1` fall back to individual legacy symbol probing; new plugins MUST export `nxrt_ep_query_extensions_v1`.
+
+## 2. External Memory Mechanisms (`nxmem`)
+
+External memory allocators (ordinary allocation, optional lazy virtual backing, optional shared physical prefix mapping) are orthogonal to EP graph execution and use the standalone dependency-free `nxmem` C ABI (`crates/onnx-runtime-memory-abi`, `crates/onnx-runtime-memory-host`).
+
+## 3. Retired Parallel EP ABI
+
+The earlier experimental parallel non-ORT EP ABI (`onnx-runtime-ep-nxrt-{abi,export,host,testplugin}`) is superseded by the ORT-extended contract above, which retains its version/size/capability-bit/fail-closed/unload-readiness invariants without maintaining a second incompatible EP wire protocol.

@@ -26,6 +26,7 @@ use crate::kernel::{Kernel, KernelMatch};
 use crate::provider::{DeviceBuffer, EpConfig, EpId, ExecutionProvider, Fence};
 mod code;
 mod device;
+pub mod extensions;
 mod ffi_helpers;
 mod governed;
 mod host;
@@ -425,13 +426,14 @@ impl PluginLibrary {
         ordinal: u32,
         range: Option<(std::num::NonZeroUsize, std::num::NonZeroUsize)>,
     ) -> Result<()> {
-        let fence = unsafe {
-            self.image.library().get::<CudaLegacyStreamFenceV1>(CUDA_LEGACY_STREAM_FENCE_V1)
-        }
-        .map_err(|error| EpError::EpLoadFailed {
-            path: self.path.clone(),
-            reason: format!("CUDA legacy-stream fence v1 unavailable: {error}; install a CUDA plugin exporting the v1 transport"),
-        })?;
+        let fence = self
+            .image
+            .extensions()
+            .cuda_legacy_stream_fence
+            .ok_or_else(|| EpError::EpLoadFailed {
+                path: self.path.clone(),
+                reason: "CUDA legacy-stream fence v1 unavailable; install a CUDA plugin exporting nxrt_ep_query_extensions_v1 (CAP_CUDA_LEGACY_STREAM_FENCE_V1) or nxrt_ep_cuda_legacy_stream_fence_v1".into(),
+            })?;
         let (address, bytes) =
             range.map_or((0, 0), |(address, bytes)| (address.get(), bytes.get()));
         runtime::apply_pre_factory_options(self)?;
@@ -458,14 +460,31 @@ impl PluginLibrary {
                 ),
             }
         })?;
+        // SAFETY: `library` remains owned by `NativeCodeImage` for the entire lifetime of any
+        // resolved extension callbacks.
+        let extensions =
+            unsafe { extensions::ResolvedPluginExtensions::from_library(path, &library) }?;
         Ok(Self {
             path: path.to_path_buf(),
-            image: code::NativeCodeImage::new(library),
+            image: code::NativeCodeImage::with_extensions(library, extensions),
             session_options: PluginSessionOptions::default(),
             execution: PluginExecution::Host,
             empty_device_enumeration: false,
             governed_device: None,
         })
+    }
+
+    /// Return the negotiated nxrt extension capability bitmask advertised by this plugin.
+    #[must_use]
+    pub fn extension_capabilities(&self) -> u64 {
+        self.image.extensions().capabilities
+    }
+
+    /// Query the plugin's live retained object count when it advertises
+    /// [`extensions::CAP_QUERY_UNLOAD_READINESS_V1`].
+    pub fn query_unload_readiness(&self) -> Result<Option<u64>> {
+        // SAFETY: `self.image` retains the plugin library while the callback executes.
+        unsafe { self.image.extensions().query_unload_readiness(&self.path) }
     }
 
     /// Supply validated immutable options for every EP created from this image.
@@ -526,13 +545,7 @@ impl PluginLibrary {
     /// The returned callback must only be invoked under this ABI's contract
     /// while a clone of this library remains live.
     pub unsafe fn retain_model_function(&self) -> Option<RetainModelFunction> {
-        // SAFETY: the native plugin's optional symbol uses this versioned ABI.
-        let symbol = unsafe {
-            self.image
-                .library()
-                .get::<RetainModelFunction>(RETAIN_MODEL_FUNCTION_SYMBOL)
-        };
-        symbol.ok().map(|symbol| *symbol)
+        self.image.extensions().retain_model_function
     }
 
     /// Discover the optional allocator from this already loaded plugin image.
