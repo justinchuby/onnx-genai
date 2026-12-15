@@ -4,7 +4,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{Mutex, OnceLock};
 
 use libloading::Library;
-use onnx_genai_cuda_version_guard::{HostOs, cudart_candidates_for};
+use onnx_runtime_cuda_version_guard::{HostOs, cudart_candidates_for};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum CudaLibrary {
@@ -91,7 +91,7 @@ pub(crate) fn candidates(library: CudaLibrary) -> &'static [&'static str] {
 fn candidates_for(os: TargetOs, library: CudaLibrary) -> &'static [&'static str] {
     match (os, library) {
         // The CUDA runtime (`cudart`) candidate list is the single canonical
-        // table in `onnx-genai-cuda-version-guard`, shared with `onnx-genai-ort`'s
+        // table in `onnx-runtime-cuda-version-guard`, shared with `onnx-genai-ort`'s
         // dynamically-loaded cudart shim so the two loaders can never drift
         // (see issue #1180).
         (os, CudaLibrary::Runtime) => cudart_candidates_for(host_os(os)),
@@ -162,7 +162,7 @@ fn nvidia_component(library: CudaLibrary) -> Option<&'static str> {
 
 /// Directories a wheel root may hold this library in, newest layout first.
 ///
-/// The layout itself lives in `onnx-genai-cuda-version-guard` beside the library
+/// The layout itself lives in `onnx-runtime-cuda-version-guard` beside the library
 /// names: the CUDA EP and the tracer both search wheels, and when NVIDIA
 /// republished them under a consolidated layout, two hand-written copies of the
 /// old shape both went stale at once.
@@ -173,7 +173,7 @@ fn wheel_library_directories(root: &Path, os: TargetOs, library: CudaLibrary) ->
     let Some(component) = nvidia_component(library) else {
         return Vec::new();
     };
-    onnx_genai_cuda_version_guard::wheel_component_directories(component, host_os(os))
+    onnx_runtime_cuda_version_guard::wheel_component_directories(component, host_os(os))
         .into_iter()
         .map(|relative| root.join(relative))
         .collect()
@@ -245,11 +245,11 @@ fn wheel_roots_from_environment() -> Vec<PathBuf> {
 
 /// The wheel root a library directory belongs to.
 ///
-/// Delegates to the shared definition in `onnx-genai-cuda-version-guard`; see
+/// Delegates to the shared definition in `onnx-runtime-cuda-version-guard`; see
 /// there for why the component level between `nvidia` and the library directory
 /// is load-bearing.
 fn wheel_root_of(entry: &Path) -> Option<PathBuf> {
-    onnx_genai_cuda_version_guard::wheel_root_of(entry)
+    onnx_runtime_cuda_version_guard::wheel_root_of(entry)
 }
 
 fn wheel_search_paths() -> &'static Mutex<Vec<PathBuf>> {
@@ -330,7 +330,7 @@ pub(crate) fn wheel_cuda_include_paths() -> Vec<PathBuf> {
             // Consolidated layout keeps one `include` per CUDA line; the older
             // per-component layout splits the headers NVRTC needs across the
             // runtime and nvcc wheels.
-            let consolidated = onnx_genai_cuda_version_guard::WHEEL_CUDA_MAJORS
+            let consolidated = onnx_runtime_cuda_version_guard::WHEEL_CUDA_MAJORS
                 .iter()
                 .map(|major| nvidia.join(major).join("include"))
                 .collect::<Vec<_>>();
@@ -510,7 +510,7 @@ mod tests {
     fn generates_linux_cuda_names() {
         assert_eq!(
             candidates_for(TargetOs::Linux, CudaLibrary::Runtime),
-            onnx_genai_cuda_version_guard::CUDART_CANDIDATES_LINUX
+            onnx_runtime_cuda_version_guard::CUDART_CANDIDATES_LINUX
         );
         assert_eq!(
             candidates_for(TargetOs::Linux, CudaLibrary::Cupti),
@@ -538,7 +538,7 @@ mod tests {
     fn generates_windows_cuda_names() {
         assert_eq!(
             candidates_for(TargetOs::Windows, CudaLibrary::Runtime),
-            onnx_genai_cuda_version_guard::CUDART_CANDIDATES_WINDOWS
+            onnx_runtime_cuda_version_guard::CUDART_CANDIDATES_WINDOWS
         );
         assert!(candidates_for(TargetOs::Windows, CudaLibrary::Cudnn).contains(&"cudnn64_9.dll"));
         assert!(

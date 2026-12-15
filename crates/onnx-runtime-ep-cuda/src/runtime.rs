@@ -487,9 +487,9 @@ fn nvrtc_include_paths() -> Vec<String> {
             // matching one layout's spelling: this previously only recognised
             // `nvidia/cuda_nvrtc/lib`, so a consolidated wheel's loader path
             // never yielded its sibling headers.
-            if let Some(root) = onnx_genai_cuda_version_guard::wheel_root_of(&path) {
+            if let Some(root) = onnx_runtime_cuda_version_guard::wheel_root_of(&path) {
                 candidates.extend(
-                    onnx_genai_cuda_version_guard::WHEEL_CUDA_MAJORS
+                    onnx_runtime_cuda_version_guard::WHEEL_CUDA_MAJORS
                         .iter()
                         .map(|major| root.join("nvidia").join(major).join("include")),
                 );

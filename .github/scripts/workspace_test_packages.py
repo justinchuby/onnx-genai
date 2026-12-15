@@ -504,14 +504,11 @@ ALLOWED_RUNTIME_TO_GENAI_DEPS = frozenset(
     {
         ("onnx-runtime-ep-api", "dependencies", "onnx-genai-ort-sys"),
         ("onnx-runtime-ep-cpu-plugin", "dev-dependencies", "onnx-genai-ort-sys"),
-        ("onnx-runtime-ep-cuda", "build-dependencies", "onnx-genai-cuda-version-guard"),
-        ("onnx-runtime-ep-cuda", "dependencies", "onnx-genai-cuda-version-guard"),
         ("onnx-runtime-ep-cuda-plugin", "dev-dependencies", "onnx-genai-ort-sys"),
         ("onnx-runtime-ep-plugin", "dependencies", "onnx-genai-ort-sys"),
         ("onnx-runtime-ep-shared-mock-plugin", "dev-dependencies", "onnx-genai-ort-sys"),
         ("onnx-runtime-ort-testkit", "dependencies", "onnx-genai-ort-sys"),
         ("onnx-runtime-python", "dependencies", "onnx-genai-engine"),
-        ("onnx-runtime-tracer", "dependencies", "onnx-genai-cuda-version-guard"),
     }
 )
 
