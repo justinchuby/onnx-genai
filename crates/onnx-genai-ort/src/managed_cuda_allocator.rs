@@ -191,7 +191,7 @@ impl fmt::Debug for ManagedCudaOrtAllocatorState {
 
 #[repr(C)]
 struct ManagedCudaOrtAllocator {
-    base: onnx_genai_ort_sys::OrtAllocator,
+    base: onnx_runtime_ort_sys::OrtAllocator,
     memory_info: crate::allocator::ResolvedMemoryInfo,
     state: Arc<ManagedCudaOrtAllocatorState>,
 }
@@ -207,8 +207,8 @@ impl ManagedCudaOrtAllocator {
         queue: Arc<CudaDeferredReleaseQueue>,
     ) -> Box<Self> {
         Box::new(Self {
-            base: onnx_genai_ort_sys::OrtAllocator {
-                version: onnx_genai_ort_sys::ORT_API_VERSION,
+            base: onnx_runtime_ort_sys::OrtAllocator {
+                version: onnx_runtime_ort_sys::ORT_API_VERSION,
                 Alloc: Some(managed_cuda_alloc),
                 Free: Some(managed_cuda_free),
                 Info: Some(managed_cuda_info),
@@ -235,7 +235,7 @@ impl ManagedCudaOrtAllocator {
         })
     }
 
-    fn as_ort_allocator(&mut self) -> *mut onnx_genai_ort_sys::OrtAllocator {
+    fn as_ort_allocator(&mut self) -> *mut onnx_runtime_ort_sys::OrtAllocator {
         &mut self.base
     }
 
@@ -531,13 +531,13 @@ pub(crate) fn register_managed_cuda_allocator(
 }
 
 unsafe fn managed_cuda_allocator_from_base<'a>(
-    this: *const onnx_genai_ort_sys::OrtAllocator,
+    this: *const onnx_runtime_ort_sys::OrtAllocator,
 ) -> &'a ManagedCudaOrtAllocator {
     unsafe { &*this.cast::<ManagedCudaOrtAllocator>() }
 }
 
 unsafe extern "C" fn managed_cuda_alloc(
-    this: *mut onnx_genai_ort_sys::OrtAllocator,
+    this: *mut onnx_runtime_ort_sys::OrtAllocator,
     size: usize,
 ) -> *mut c_void {
     let allocator = unsafe { managed_cuda_allocator_from_base(this) };
@@ -545,7 +545,7 @@ unsafe extern "C" fn managed_cuda_alloc(
 }
 
 unsafe extern "C" fn managed_cuda_reserve(
-    this: *mut onnx_genai_ort_sys::OrtAllocator,
+    this: *mut onnx_runtime_ort_sys::OrtAllocator,
     size: usize,
 ) -> *mut c_void {
     let allocator = unsafe { managed_cuda_allocator_from_base(this) };
@@ -557,9 +557,9 @@ unsafe extern "C" fn managed_cuda_reserve(
 }
 
 unsafe extern "C" fn managed_cuda_alloc_on_stream(
-    this: *mut onnx_genai_ort_sys::OrtAllocator,
+    this: *mut onnx_runtime_ort_sys::OrtAllocator,
     size: usize,
-    stream: *mut onnx_genai_ort_sys::OrtSyncStream,
+    stream: *mut onnx_runtime_ort_sys::OrtSyncStream,
 ) -> *mut c_void {
     let allocator = unsafe { managed_cuda_allocator_from_base(this) };
     let Some(get_handle) = error::api().ok().and_then(|api| api.SyncStream_GetHandle) else {
@@ -573,14 +573,14 @@ unsafe extern "C" fn managed_cuda_alloc_on_stream(
 }
 
 unsafe extern "C" fn managed_cuda_info(
-    this: *const onnx_genai_ort_sys::OrtAllocator,
-) -> *const onnx_genai_ort_sys::OrtMemoryInfo {
+    this: *const onnx_runtime_ort_sys::OrtAllocator,
+) -> *const onnx_runtime_ort_sys::OrtMemoryInfo {
     let allocator = unsafe { managed_cuda_allocator_from_base(this) };
     allocator.memory_info.as_ptr()
 }
 
 unsafe extern "C" fn managed_cuda_free(
-    this: *mut onnx_genai_ort_sys::OrtAllocator,
+    this: *mut onnx_runtime_ort_sys::OrtAllocator,
     p: *mut c_void,
 ) {
     if p.is_null() {

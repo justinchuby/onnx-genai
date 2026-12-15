@@ -9,8 +9,8 @@ use std::panic::AssertUnwindSafe;
 use std::ptr;
 use std::sync::{Arc, Mutex};
 
-use onnx_genai_ort_sys as ort;
 use onnx_runtime_ep_api::provider::ExecutionProvider;
+use onnx_runtime_ort_sys as ort;
 
 use crate::device::{DeviceAllocator, DeviceSupport, DeviceSyncStream};
 use crate::ep::ExportedEp;

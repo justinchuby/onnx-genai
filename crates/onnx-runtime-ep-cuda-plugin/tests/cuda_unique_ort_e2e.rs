@@ -5,7 +5,7 @@ use std::path::PathBuf;
 use std::ptr;
 use std::sync::{Mutex, MutexGuard};
 
-use onnx_genai_ort_sys as ort;
+use onnx_runtime_ort_sys as ort;
 
 static ORT_LOCK: Mutex<()> = Mutex::new(());
 

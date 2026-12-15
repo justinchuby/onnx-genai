@@ -119,8 +119,35 @@ fn load_state() -> &'static LoadState {
     STATE.get_or_init(load_onnxruntime)
 }
 
+struct OrtSearchEnv {
+    ort_lib: Option<PathBuf>,
+    ort_lib_dir: Option<PathBuf>,
+    conda_prefix: Option<PathBuf>,
+    virtual_env: Option<PathBuf>,
+}
+
+impl OrtSearchEnv {
+    fn from_env() -> Self {
+        Self::from_lookup(|key| std::env::var_os(key))
+    }
+
+    fn from_lookup(mut lookup: impl FnMut(&str) -> Option<OsString>) -> Self {
+        let non_empty_path = |key: &str, lookup: &mut dyn FnMut(&str) -> Option<OsString>| {
+            lookup(key)
+                .filter(|value| !value.is_empty())
+                .map(PathBuf::from)
+        };
+        Self {
+            ort_lib: non_empty_path("ONNX_GENAI_ORT_LIB", &mut lookup),
+            ort_lib_dir: non_empty_path("ONNX_GENAI_ORT_LIB_DIR", &mut lookup),
+            conda_prefix: non_empty_path("CONDA_PREFIX", &mut lookup),
+            virtual_env: non_empty_path("VIRTUAL_ENV", &mut lookup),
+        }
+    }
+}
+
 fn load_onnxruntime() -> LoadState {
-    let config = onnx_genai_runtime_config::runtime_config();
+    let config = OrtSearchEnv::from_env();
     let mut attempts = Vec::new();
     let mut candidates = Vec::new();
 
@@ -156,7 +183,7 @@ fn load_onnxruntime() -> LoadState {
         });
     }
 
-    candidates.extend(auto_discovery_candidates(config));
+    candidates.extend(auto_discovery_candidates(&config));
 
     for candidate in candidates {
         match try_load_candidate(&candidate) {
@@ -314,7 +341,7 @@ fn api_version_from_ort_version(version: &str) -> Option<u32> {
     }
 }
 
-fn auto_discovery_candidates(config: &onnx_genai_runtime_config::RuntimeConfig) -> Vec<Candidate> {
+fn auto_discovery_candidates(config: &OrtSearchEnv) -> Vec<Candidate> {
     let mut candidates = Vec::new();
     if let Some(prefix) = &config.conda_prefix {
         candidates.extend(candidates_from_install_prefix(
@@ -511,4 +538,49 @@ fn resolved_library_path_from_symbol(symbol: *const ()) -> Option<PathBuf> {
 #[cfg(not(any(windows, unix)))]
 fn resolved_library_path_from_symbol(_symbol: *const ()) -> Option<PathBuf> {
     None
+}
+
+#[cfg(test)]
+mod search_env_tests {
+    use super::*;
+
+    fn lookup<'a>(entries: &'a [(&'a str, &'a str)]) -> impl FnMut(&str) -> Option<OsString> + 'a {
+        move |key| {
+            entries
+                .iter()
+                .find(|(k, _)| *k == key)
+                .map(|(_, v)| OsString::from(v))
+        }
+    }
+
+    #[test]
+    fn ort_search_env_parses_non_empty_paths_and_ignores_empty_values() {
+        let populated = OrtSearchEnv::from_lookup(lookup(&[
+            ("ONNX_GENAI_ORT_LIB", "/opt/ort/lib/libonnxruntime.so.1"),
+            ("ONNX_GENAI_ORT_LIB_DIR", "/opt/ort/lib"),
+            ("CONDA_PREFIX", "/opt/conda/envs/ort"),
+            ("VIRTUAL_ENV", "/opt/venv"),
+        ]));
+        assert_eq!(
+            populated.ort_lib,
+            Some(PathBuf::from("/opt/ort/lib/libonnxruntime.so.1"))
+        );
+        assert_eq!(populated.ort_lib_dir, Some(PathBuf::from("/opt/ort/lib")));
+        assert_eq!(
+            populated.conda_prefix,
+            Some(PathBuf::from("/opt/conda/envs/ort"))
+        );
+        assert_eq!(populated.virtual_env, Some(PathBuf::from("/opt/venv")));
+
+        let empty = OrtSearchEnv::from_lookup(lookup(&[
+            ("ONNX_GENAI_ORT_LIB", ""),
+            ("ONNX_GENAI_ORT_LIB_DIR", ""),
+            ("CONDA_PREFIX", ""),
+            ("VIRTUAL_ENV", ""),
+        ]));
+        assert_eq!(empty.ort_lib, None);
+        assert_eq!(empty.ort_lib_dir, None);
+        assert_eq!(empty.conda_prefix, None);
+        assert_eq!(empty.virtual_env, None);
+    }
 }

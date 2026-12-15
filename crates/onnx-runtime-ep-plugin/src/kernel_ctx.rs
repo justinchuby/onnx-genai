@@ -24,9 +24,9 @@
 
 use std::ffi::{CStr, c_void};
 
-use onnx_genai_ort_sys as ort;
 use onnx_runtime_ep_api::tensor::{DevicePtr, DevicePtrMut, TensorMut, TensorView};
 use onnx_runtime_ir::{DataType, DeviceId, DeviceType};
+use onnx_runtime_ort_sys as ort;
 
 use crate::dim_vec::DimVec;
 

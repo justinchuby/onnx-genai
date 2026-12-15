@@ -79,7 +79,7 @@ impl BindingSession<'_> {
 /// threads and refuses two threads inside it at once. See
 /// [`crate::thread_affinity`].
 pub struct IoBinding<'s> {
-    ptr: NonNull<onnx_genai_ort_sys::OrtIoBinding>,
+    ptr: NonNull<onnx_runtime_ort_sys::OrtIoBinding>,
     affinity: OwnerThread,
     session: BindingSession<'s>,
 }
@@ -215,7 +215,7 @@ impl<'s> IoBinding<'s> {
         Ok(())
     }
 
-    pub(crate) fn as_ptr(&self) -> *const onnx_genai_ort_sys::OrtIoBinding {
+    pub(crate) fn as_ptr(&self) -> *const onnx_runtime_ort_sys::OrtIoBinding {
         self.ptr.as_ptr()
     }
 

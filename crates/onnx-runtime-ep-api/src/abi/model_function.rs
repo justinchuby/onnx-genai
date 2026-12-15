@@ -5,7 +5,7 @@ use std::{
     ptr,
 };
 
-use onnx_genai_ort_sys as ort;
+use onnx_runtime_ort_sys as ort;
 
 use super::host::HostNode;
 

@@ -3,7 +3,7 @@
 use std::{ffi::c_char, ptr};
 
 use onnx_runtime_ep_plugin::{
-    compute::ExportedComputeInfo, onnx_genai_ort_sys::OrtNodeComputeInfo,
+    compute::ExportedComputeInfo, onnx_runtime_ort_sys::OrtNodeComputeInfo,
 };
 
 // ABI defined by onnx-runtime-ep-api/include/nxrt_semantic_state.h.

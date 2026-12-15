@@ -45,7 +45,7 @@
 use std::ffi::CString;
 use std::ptr;
 
-use onnx_genai_ort_sys as ort;
+use onnx_runtime_ort_sys as ort;
 use onnx_runtime_ort_testkit as ort_path;
 
 mod cdylib_resolve;

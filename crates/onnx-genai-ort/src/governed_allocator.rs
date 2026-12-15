@@ -221,7 +221,7 @@ impl Drop for GovernedAllocatorState {
 #[repr(C)]
 pub struct GovernedAllocator {
     /// Must be first: ORT treats `&self` as an `OrtAllocator`.
-    base: onnx_genai_ort_sys::OrtAllocator,
+    base: onnx_runtime_ort_sys::OrtAllocator,
     memory_info: crate::allocator::ResolvedMemoryInfo,
     state: Arc<GovernedAllocatorState>,
 }
@@ -345,8 +345,8 @@ impl GovernedAllocator {
             )));
         }
         let mut allocator = Box::new(Self {
-            base: onnx_genai_ort_sys::OrtAllocator {
-                version: onnx_genai_ort_sys::ORT_API_VERSION,
+            base: onnx_runtime_ort_sys::OrtAllocator {
+                version: onnx_runtime_ort_sys::ORT_API_VERSION,
                 Alloc: Some(governed_alloc),
                 Free: Some(governed_free),
                 Info: Some(governed_info),
@@ -428,7 +428,7 @@ impl GovernedAllocator {
     pub fn commits_on_demand(&self) -> bool {
         self.state.memory.commits_on_demand()
     }
-    pub fn as_ort_allocator(&mut self) -> *mut onnx_genai_ort_sys::OrtAllocator {
+    pub fn as_ort_allocator(&mut self) -> *mut onnx_runtime_ort_sys::OrtAllocator {
         std::ptr::from_mut(&mut self.base)
     }
 
@@ -475,7 +475,7 @@ impl GovernedAllocator {
 /// `this` must be a pointer previously produced by
 /// [`GovernedAllocator::as_ort_allocator`].
 unsafe fn allocator_from_base<'a>(
-    this: *const onnx_genai_ort_sys::OrtAllocator,
+    this: *const onnx_runtime_ort_sys::OrtAllocator,
 ) -> &'a GovernedAllocator {
     // SAFETY: `base` is the first field of a `#[repr(C)]` struct, so the two
     // addresses coincide.
@@ -484,7 +484,7 @@ unsafe fn allocator_from_base<'a>(
 
 /// ORT's `Alloc`: memory taken during `Run`.
 unsafe extern "C" fn governed_alloc(
-    this: *mut onnx_genai_ort_sys::OrtAllocator,
+    this: *mut onnx_runtime_ort_sys::OrtAllocator,
     size: usize,
 ) -> *mut c_void {
     // SAFETY: ORT only calls this with a pointer we registered.
@@ -503,7 +503,7 @@ unsafe extern "C" fn governed_alloc(
 /// be charged to different roles, which is what eviction ordering needs — see
 /// [`AllocationRoles`].
 unsafe extern "C" fn governed_reserve(
-    this: *mut onnx_genai_ort_sys::OrtAllocator,
+    this: *mut onnx_runtime_ort_sys::OrtAllocator,
     size: usize,
 ) -> *mut c_void {
     // SAFETY: ORT only calls this with a pointer we registered.
@@ -607,7 +607,7 @@ unsafe fn governed_alloc_as(
     }
 }
 
-unsafe extern "C" fn governed_free(this: *mut onnx_genai_ort_sys::OrtAllocator, p: *mut c_void) {
+unsafe extern "C" fn governed_free(this: *mut onnx_runtime_ort_sys::OrtAllocator, p: *mut c_void) {
     if p.is_null() {
         return;
     }
@@ -686,9 +686,9 @@ unsafe extern "C" fn governed_free(this: *mut onnx_genai_ort_sys::OrtAllocator, 
 /// than reported as zero: this allocator has no arena, and a zero would read as
 /// "an arena that never extended".
 unsafe extern "C" fn governed_get_stats(
-    this: *const onnx_genai_ort_sys::OrtAllocator,
-    out: *mut *mut onnx_genai_ort_sys::OrtKeyValuePairs,
-) -> onnx_genai_ort_sys::OrtStatusPtr {
+    this: *const onnx_runtime_ort_sys::OrtAllocator,
+    out: *mut *mut onnx_runtime_ort_sys::OrtKeyValuePairs,
+) -> onnx_runtime_ort_sys::OrtStatusPtr {
     // SAFETY: ORT only calls this with a pointer we registered.
     let allocator = unsafe { allocator_from_base(this) };
     let state = &allocator.state;
@@ -747,13 +747,13 @@ unsafe extern "C" fn governed_get_stats(
 /// device-backed allocator lands it *will* have an arena, and this is the hook
 /// its pressure response belongs in.
 unsafe extern "C" fn governed_shrink(
-    _this: *mut onnx_genai_ort_sys::OrtAllocator,
-) -> onnx_genai_ort_sys::OrtStatusPtr {
+    _this: *mut onnx_runtime_ort_sys::OrtAllocator,
+) -> onnx_runtime_ort_sys::OrtStatusPtr {
     std::ptr::null_mut()
 }
 unsafe extern "C" fn governed_info(
-    this: *const onnx_genai_ort_sys::OrtAllocator,
-) -> *const onnx_genai_ort_sys::OrtMemoryInfo {
+    this: *const onnx_runtime_ort_sys::OrtAllocator,
+) -> *const onnx_runtime_ort_sys::OrtMemoryInfo {
     // SAFETY: ORT only calls this with a pointer we registered.
     let allocator = unsafe { allocator_from_base(this) };
     allocator.memory_info.as_ptr()

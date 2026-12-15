@@ -114,9 +114,9 @@ CRATES_FULL=(
 # without installing a Linux sysroot.
 #
 # Excluded from the full set:
-#   onnx-runtime-ep-api, onnx-runtime-ep-cpu — depend on onnx-genai-ort-sys
-#   onnx-runtime-session, onnx-runtime-capi  — depend on onnx-genai-ort-sys
-#   onnx-runtime-eager                       — depends on onnx-genai-ort-sys
+#   onnx-runtime-ep-api, onnx-runtime-ep-cpu — depend on onnx-runtime-ort-sys
+#   onnx-runtime-session, onnx-runtime-capi  — depend on onnx-runtime-ort-sys
+#   onnx-runtime-eager                       — depends on onnx-runtime-ort-sys
 #   onnx-runtime-cpuinfo                     — cmake build script needs gcc
 CRATES_NO_FFI=(
     onnx-genai-metadata

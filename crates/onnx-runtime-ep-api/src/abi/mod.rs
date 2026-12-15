@@ -18,8 +18,8 @@ use std::sync::{
     atomic::{AtomicU64, Ordering},
 };
 
-use onnx_genai_ort_sys as ort;
 use onnx_runtime_ir::{Graph, GraphView, NodeId, NodeIndex, ValueId, ValueIndex};
+use onnx_runtime_ort_sys as ort;
 
 use crate::error::{EpError, Result};
 use crate::kernel::{Kernel, KernelMatch};
@@ -64,9 +64,9 @@ pub type CudaLegacyStreamFenceV1 =
 pub type CreateGovernedFactoryV1 = unsafe extern "C" fn(
     *const GovernedDeviceV1,
     *const std::ffi::c_char,
-    *const onnx_genai_ort_sys::OrtApiBase,
-    *mut *mut onnx_genai_ort_sys::OrtEpFactory,
-) -> *mut onnx_genai_ort_sys::OrtStatus;
+    *const onnx_runtime_ort_sys::OrtApiBase,
+    *mut *mut onnx_runtime_ort_sys::OrtEpFactory,
+) -> *mut onnx_runtime_ort_sys::OrtStatus;
 pub mod shared_tensor;
 mod weights;
 

@@ -28,7 +28,7 @@ members = [
     "crates/onnx-genai-router",
     "crates/onnx-genai-bench",
     "crates/onnx-genai-capi",
-    "crates/onnx-genai-ort/ort-sys",
+    "crates/onnx-runtime-ort-sys",
 
     # ── ORT 2.0 runtime layer (new — see docs/architecture/ORT2.md) ──
     "crates/onnx-runtime-ir",
@@ -107,7 +107,7 @@ default-members = [
     "crates/onnx-genai-router",
     "crates/onnx-genai-bench",
     "crates/onnx-genai-capi",
-    "crates/onnx-genai-ort/ort-sys",
+    "crates/onnx-runtime-ort-sys",
     "crates/onnx-runtime-ir",
     "crates/onnx-runtime-memory",
     "crates/onnx-runtime-virtual-memory",
@@ -214,7 +214,7 @@ onnx-genai-kv = { path = "crates/onnx-genai-kv", version = "=0.1.0-dev.6" }
 onnx-genai-scheduler = { path = "crates/onnx-genai-scheduler", version = "=0.1.0-dev.6" }
 onnx-genai-engine = { path = "crates/onnx-genai-engine", version = "=0.1.0-dev.6" }
 onnx-genai-ort = { path = "crates/onnx-genai-ort", version = "=0.1.0-dev.6" }
-onnx-genai-ort-sys = { path = "crates/onnx-genai-ort/ort-sys", version = "=0.1.0-dev.6" }
+onnx-runtime-ort-sys = { path = "crates/onnx-runtime-ort-sys", version = "=0.1.0-dev.6" }
 onnx-genai-capi = { path = "crates/onnx-genai-capi", version = "=0.1.0-dev.6" }
 onnx-genai-server = { path = "crates/onnx-genai-server", version = "=0.1.0-dev.6" }
 # ORT 2.0 runtime layer (new)

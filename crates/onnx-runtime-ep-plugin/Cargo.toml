@@ -25,7 +25,7 @@ onnx-runtime-ir = { workspace = true }
 onnx-runtime-optimizer = { workspace = true }
 onnx-runtime-tracer = { workspace = true }
 onnx-runtime-shape-inference = { workspace = true }
-onnx-genai-ort-sys = { workspace = true }
+onnx-runtime-ort-sys = { workspace = true }
 
 # `pin.rs` takes one never-released reference to this library's own module so
 # ORT's unregister cannot unmap text that thread-local destructors and

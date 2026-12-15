@@ -136,8 +136,8 @@ class PublishOrderTests(unittest.TestCase):
     def test_nested_manifest_dependency_violation_is_detected(self):
         packages = [
             package(
-                "onnx-genai-ort-sys",
-                "/repo/crates/onnx-genai-ort/ort-sys/Cargo.toml",
+                "nested-sys",
+                "/repo/crates/parent/sys/Cargo.toml",
                 dependencies=[("onnx-genai-runtime-config", None)],
             ),
             package(
@@ -148,7 +148,7 @@ class PublishOrderTests(unittest.TestCase):
         graph = metadata(packages)
 
         problems, edges = check_publish_order.validate_publish_order(
-            ["onnx-genai-ort-sys", "onnx-genai-runtime-config"],
+            ["nested-sys", "onnx-genai-runtime-config"],
             graph,
             frozenset(),
         )

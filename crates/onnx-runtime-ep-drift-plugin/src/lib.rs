@@ -2988,7 +2988,7 @@ impl Kernel for DriftKernel {
     }
 }
 
-use onnx_runtime_ep_plugin::onnx_genai_ort_sys as ort;
+use onnx_runtime_ep_plugin::onnx_runtime_ort_sys as ort;
 
 // The factory can fail before the shared EP helper stores the host API.
 unsafe fn factory_error(api_base: *const ort::OrtApiBase, error: &str) -> *mut ort::OrtStatus {

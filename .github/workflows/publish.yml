@@ -171,7 +171,7 @@ jobs:
           publish_crate onnx-runtime-cuda-version-guard
           publish_crate onnx-runtime-tracer
           publish_crate onnx-genai-runtime-config
-          publish_crate onnx-genai-ort-sys
+          publish_crate onnx-runtime-ort-sys
           publish_crate onnx-runtime-einsum-conformance
           publish_crate onnx-runtime-ir
           publish_crate onnx-model-package

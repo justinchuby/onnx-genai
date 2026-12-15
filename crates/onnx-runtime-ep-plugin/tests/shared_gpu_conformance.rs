@@ -65,7 +65,6 @@ use std::ptr;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
-use onnx_genai_ort_sys as ort;
 use onnx_runtime_ep_api::{
     DeviceBuffer, EpConfig, EpError, ExecutionProvider, Fence, Kernel, KernelMatch,
     Result as EpResult,
@@ -74,6 +73,7 @@ use onnx_runtime_ep_plugin::device::DeviceSupport;
 use onnx_runtime_ep_plugin::ep::{EpHandle, ExportedEp};
 use onnx_runtime_ep_plugin::factory::{create_ep_factories_for_shared_ep, release_ep_factory};
 use onnx_runtime_ir::{DataType, DeviceId, DeviceType, Node, Shape, TensorLayout};
+use onnx_runtime_ort_sys as ort;
 
 /// Skip a test loudly when a required resource (real ORT) is missing.
 /// When `NXRT_REQUIRE_ORT_TESTS=1`, panics instead of skipping.
@@ -407,7 +407,7 @@ unsafe fn memory_device_of(
 fn create_ep_succeeds_for_shared_ep_and_shares_the_runtime_instance() {
     let ort_lib_dir = skip_if_missing!(
         ort_discovery::find_ort_lib_dir(),
-        "create_ep_succeeds_for_shared_ep: ORT not found; run `cargo build -p onnx-genai-ort-sys` first"
+        "create_ep_succeeds_for_shared_ep: ORT not found; run `cargo build -p onnx-runtime-ort-sys` first"
     );
     let ort_lib_path = ort_lib_dir.join(ort_discovery::ort_lib_name());
     let lib = unsafe { libloading::Library::new(&ort_lib_path) }

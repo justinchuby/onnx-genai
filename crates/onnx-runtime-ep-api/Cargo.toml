@@ -11,10 +11,10 @@ categories = ["science", "hardware-support"]
 [features]
 default = ["ort-bridge"]
 # Enables the inbound ORT plugin EP C ABI bridge (`abi::*`), dynamic loading
-# (`libloading`), and `onnx_genai_ort_sys` wire types. Pure-Rust EP crates
+# (`libloading`), and `onnx_runtime_ort_sys` wire types. Pure-Rust EP crates
 # (`onnx-runtime-ep-cpu`, `onnx-runtime-ep-cuda`, `onnx-runtime-eager`) can
 # disable default features to avoid pulling ORT C ABI bindings.
-ort-bridge = ["dep:libloading", "dep:onnx-genai-ort-sys"]
+ort-bridge = ["dep:libloading", "dep:onnx-runtime-ort-sys"]
 staged-kv-tail-test-probe = []
 
 [dependencies]
@@ -22,7 +22,7 @@ getrandom = "0.3"
 onnx-runtime-memory-api = { workspace = true }
 onnx-runtime-memory-governor = { workspace = true }
 libloading = { workspace = true, optional = true }
-onnx-genai-ort-sys = { workspace = true, optional = true }
+onnx-runtime-ort-sys = { workspace = true, optional = true }
 onnx-runtime-ir = { workspace = true }
 onnx-runtime-tracer = { workspace = true }
 thiserror = { workspace = true }

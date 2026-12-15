@@ -51,11 +51,10 @@ fn native_artifacts_cover_only_declared_target_pairs() {
     ] {
         let artifact = artifact_for(os, arch).unwrap();
         assert!(artifact.filename.contains(tag));
-        assert!(
-            artifact
-                .filename
-                .starts_with(&format!("onnxruntime-{}-", onnx_genai_ort_sys::ORT_VERSION))
-        );
+        assert!(artifact.filename.starts_with(&format!(
+            "onnxruntime-{}-",
+            onnx_runtime_ort_sys::ORT_VERSION
+        )));
         assert!(
             artifact
                 .url
@@ -181,9 +180,9 @@ fn bundled_headers_match_the_runtime_api() {
     assert!(header.lines().any(|line| line.trim()
         == format!(
             "#define ORT_API_VERSION {}",
-            onnx_genai_ort_sys::ORT_API_VERSION
+            onnx_runtime_ort_sys::ORT_API_VERSION
         )));
-    assert_eq!(onnx_genai_ort_sys::ORT_API_VERSION, 32);
+    assert_eq!(onnx_runtime_ort_sys::ORT_API_VERSION, 32);
     assert!(root.join("onnxruntime_ep_c_api.h").is_file());
     assert!(root.join("onnxruntime_error_code.h").is_file());
 }

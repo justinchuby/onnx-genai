@@ -1,6 +1,6 @@
 #[test]
 fn pinned_runtime_loads_and_its_c_api_status_roundtrips() {
-    use onnx_genai_ort_sys as ort;
+    use onnx_runtime_ort_sys as ort;
 
     // SAFETY: the loader retains the library for process lifetime. Every
     // pointer is checked before use, and the created status is released once.
@@ -32,7 +32,7 @@ fn pinned_runtime_loads_and_its_c_api_status_roundtrips() {
 
 #[test]
 fn string_attribute_read_preserves_embedded_and_trailing_nuls() {
-    use onnx_genai_ort_sys as ort;
+    use onnx_runtime_ort_sys as ort;
     // SAFETY: process-lifetime ORT API; the attribute is owned and released.
     unsafe {
         let base = ort::OrtGetApiBase();

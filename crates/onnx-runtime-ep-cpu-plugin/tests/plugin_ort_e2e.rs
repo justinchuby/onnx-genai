@@ -40,7 +40,7 @@ use std::path::PathBuf;
 use std::ptr;
 use std::sync::{Arc, Barrier, Mutex, MutexGuard};
 
-use onnx_genai_ort_sys as ort;
+use onnx_runtime_ort_sys as ort;
 
 /// Serialises all tests that load our EP plugin.
 ///
@@ -207,7 +207,7 @@ unsafe fn check_status(api: *const ort::OrtApi, status: *mut ort::OrtStatus, sta
 fn ort_api_sanity() {
     let process = skip_if_missing!(
         shared_ort_process(),
-        "ort_api_sanity: ORT not found; run `cargo build -p onnx-genai-ort-sys` first"
+        "ort_api_sanity: ORT not found; run `cargo build -p onnx-runtime-ort-sys` first"
     );
     let api = process.api();
 

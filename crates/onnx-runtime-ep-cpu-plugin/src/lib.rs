@@ -246,12 +246,12 @@ fn leak_str(s: &str) -> &'static str {
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn CreateEpFactories(
     _registration_name: *const ::std::ffi::c_char,
-    api_base: *const onnx_runtime_ep_plugin::onnx_genai_ort_sys::OrtApiBase,
-    _logger: *const onnx_runtime_ep_plugin::onnx_genai_ort_sys::OrtLogger,
-    out_factories: *mut *mut onnx_runtime_ep_plugin::onnx_genai_ort_sys::OrtEpFactory,
+    api_base: *const onnx_runtime_ep_plugin::onnx_runtime_ort_sys::OrtApiBase,
+    _logger: *const onnx_runtime_ep_plugin::onnx_runtime_ort_sys::OrtLogger,
+    out_factories: *mut *mut onnx_runtime_ep_plugin::onnx_runtime_ort_sys::OrtEpFactory,
     max_factories: usize,
     out_num: *mut usize,
-) -> *mut onnx_runtime_ep_plugin::onnx_genai_ort_sys::OrtStatus {
+) -> *mut onnx_runtime_ep_plugin::onnx_runtime_ort_sys::OrtStatus {
     let out_factories_raw = out_factories;
     let out_num_raw = out_num;
     let result = ::std::panic::catch_unwind(::std::panic::AssertUnwindSafe(|| {
@@ -283,7 +283,7 @@ pub unsafe extern "C" fn CreateEpFactories(
                 } else if let Some(create_status) = unsafe { (*api).CreateStatus } {
                     unsafe {
                         create_status(
-                            onnx_runtime_ep_plugin::onnx_genai_ort_sys::ORT_INVALID_ARGUMENT,
+                            onnx_runtime_ep_plugin::onnx_runtime_ort_sys::ORT_INVALID_ARGUMENT,
                             message.as_ptr(),
                         )
                     }
@@ -376,8 +376,8 @@ pub unsafe extern "C" fn CreateEpFactories(
 /// If that macro arm changes, this must change in lockstep.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn ReleaseEpFactory(
-    factory: *mut onnx_runtime_ep_plugin::onnx_genai_ort_sys::OrtEpFactory,
-) -> *mut onnx_runtime_ep_plugin::onnx_genai_ort_sys::OrtStatus {
+    factory: *mut onnx_runtime_ep_plugin::onnx_runtime_ort_sys::OrtEpFactory,
+) -> *mut onnx_runtime_ep_plugin::onnx_runtime_ort_sys::OrtStatus {
     let result = ::std::panic::catch_unwind(::std::panic::AssertUnwindSafe(|| {
         // SAFETY: caller guarantees the pointer was returned by
         // CreateEpFactories from this library.
@@ -563,8 +563,8 @@ mod tests {
 
     #[test]
     fn hosted_causal_conv_factory_advertises_only_legacy_schemas() {
-        use onnx_genai_ort_sys as ort;
         use onnx_runtime_ep_plugin::factory::ExportedFactory;
+        use onnx_runtime_ort_sys as ort;
         use std::ptr;
 
         let host = match onnx_runtime_ort_testkit::ort_test_process() {

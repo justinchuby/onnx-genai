@@ -1,5 +1,5 @@
 [package]
-name = "onnx-genai-ort-sys"
+name = "onnx-runtime-ort-sys"
 description = "Raw FFI bindings to the ONNX Runtime C API"
 version.workspace = true
 edition.workspace = true
@@ -17,7 +17,6 @@ bindgen = "0.72"
 
 [dependencies]
 libloading = { workspace = true }
-onnx-genai-runtime-config = { workspace = true }
 
 [dev-dependencies]
 sha2 = "0.10"

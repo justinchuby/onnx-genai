@@ -2,12 +2,12 @@
 //! `OrtApi::GetTensorMemoryInfo` on a CPU tensor.
 //!
 //! Lives in `onnx-runtime-ort-testkit` so `onnx-runtime-ep-api` can test with
-//! `--no-default-features` without pulling `onnx-genai-ort-sys` / `libclang`.
+//! `--no-default-features` without pulling `onnx-runtime-ort-sys` / `libclang`.
 
 use std::ptr;
 
-use onnx_genai_ort_sys as ort;
 use onnx_runtime_ir::DataType;
+use onnx_runtime_ort_sys as ort;
 
 fn assert_cpu_memory_descriptor(api: &ort::OrtApi, value: *const ort::OrtValue) {
     unsafe {
