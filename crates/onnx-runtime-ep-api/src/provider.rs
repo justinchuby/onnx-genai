@@ -355,6 +355,16 @@ impl DeviceGraphSlot {
             DeviceGraphSlot::Verify => 1,
         }
     }
+
+    /// Reconstruct a slot from its wire/array index (`0` = `Primary`, `1` = `Verify`).
+    #[inline]
+    pub const fn from_index(index: u32) -> Option<Self> {
+        match index {
+            0 => Some(DeviceGraphSlot::Primary),
+            1 => Some(DeviceGraphSlot::Verify),
+            _ => None,
+        }
+    }
 }
 
 /// Immutable identity of one executor's device-graph namespace.
@@ -384,6 +394,11 @@ impl DeviceGraphOwner {
     /// Stable process-local numeric identity.
     pub const fn get(self) -> u64 {
         self.0
+    }
+
+    /// Reconstruct a non-zero owner identity across FFI.
+    pub const fn from_raw(raw: u64) -> Option<Self> {
+        if raw == 0 { None } else { Some(Self(raw)) }
     }
 }
 

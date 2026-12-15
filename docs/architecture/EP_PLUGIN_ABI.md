@@ -19,7 +19,7 @@ Plugins that opt into nxrt-native capabilities export **one** additional C symbo
 
 Design invariants (fail-closed):
 1. **Size & version negotiation**: The host initializes `struct_size = sizeof(NxrtEpExtensionsV1)` and `version = 1`. Mismatched `version` or truncated `struct_size` fails load immediately.
-2. **Explicit capability bitmask**: Every optional callback has a dedicated `CAP_*` bit (`configure`, `create_governed_factory`, `cuda_legacy_stream_fence`, `validate_external_device_range`, `retain_model_function`, `get_shared_tensor_allocator`, `query_unload_readiness`). Unknown bits outside `CAP_KNOWN_MASK` fail closed; advertised bits with NULL pointers fail closed; unadvertised slots are ignored.
+2. **Explicit capability bitmask**: Every optional callback has a dedicated `CAP_*` bit (`configure`, `create_governed_factory`, `cuda_legacy_stream_fence`, `validate_external_device_range`, `retain_model_function`, `get_shared_tensor_allocator`, `query_unload_readiness`, `probe_device_available`, `query_offload_telemetry`, `device_argmax`, `query_device_graph_api`). Unknown bits outside `CAP_KNOWN_MASK` fail closed; advertised bits with NULL pointers fail closed; unadvertised slots are ignored.
 3. **Panic containment & explicit ownership**: Every `extern "C"` entry catches panics before returning across FFI, and every owned handle has a paired release callback (plus optional `query_unload_readiness` for teardown gating).
 4. **In-kernel resource envelopes**: Per-invocation host resource/arena bindings flow through the versioned `resources.rs` envelope inside `OrtKernelContext` (preserving raw pointer provenance under Miri Stacked Borrows).
 
