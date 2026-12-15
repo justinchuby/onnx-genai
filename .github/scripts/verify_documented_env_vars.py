@@ -121,6 +121,9 @@ def main() -> int:
     repo = Path(__file__).resolve().parents[2]
     documented = collect(repo / "docs", "*.md")
     in_code = collect(repo / "crates", "*.rs")
+    for pattern in ("*.mm", "*.cc", "*.c", "*.h"):
+        for name, where in collect(repo / "crates", pattern).items():
+            in_code.setdefault(name, set()).update(where)
     for pattern in ("*.py", "*.sh", "*.ps1"):
         for name, where in collect(repo / "scripts", pattern).items():
             in_code.setdefault(name, set()).update(where)
