@@ -566,7 +566,14 @@ impl Engine {
         let speculation_plan = tool_observer
             .is_none()
             .then(|| native_speculation_plan(&options, &chain))
-            .flatten();
+            .flatten()
+            .filter(|_| {
+                options.selects_greedily()
+                    || self.native_session.as_mut().is_some_and(|native| {
+                        native.has_verify_trajectories()
+                            && native.batch_verification_is_admitted().unwrap_or(false)
+                    })
+            });
         anyhow::ensure!(
             pipeline_request.is_none() || speculation_plan.is_none(),
             "workflow producer inputs require ordinary per-step Native decode; disable speculative token blocks for this request"
@@ -1434,7 +1441,18 @@ impl Engine {
                         native.prepare_generation_workspace_preserving_state(pending)?;
                     crate::native_decode::accept_eager_workspace_preparation(workspace);
                     let started = std::time::Instant::now();
-                    native.prefill_prefix(pending)?;
+                    let progress_scope =
+                        control.map(|control| crate::decode_loop::PrefillProgressScope {
+                            total: tokens.len(),
+                            cache: reused,
+                            base_processed: reused,
+                            base_elapsed: std::time::Duration::ZERO,
+                            started,
+                            control: control.clone(),
+                        });
+                    native.with_prefill_progress(progress_scope, |native| {
+                        native.prefill_prefix(pending)
+                    })?;
                     started.elapsed()
                 } else {
                     std::time::Duration::ZERO

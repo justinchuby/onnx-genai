@@ -45,7 +45,7 @@ pub(crate) fn parse_speculative_mode(
     match normalized.as_str() {
         "none" | "plain" | "off" => Ok(SpeculativeMode::None),
         "mtp" | "qwen4-mtp" | "native-mtp" => {
-            let k = draft_max.unwrap_or(5);
+            let k = draft_max.unwrap_or(3);
             if k == 0 || k > 11 {
                 return Err(ApiError::invalid_request(
                     "speculative.draft_max for mtp must be in 1..=11",

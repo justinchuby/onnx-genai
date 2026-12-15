@@ -256,7 +256,18 @@ impl Engine {
                     .native_session
                     .as_mut()
                     .context("native decoder session is unavailable")?;
-                native.prefill_prefix(&prompt_tokens[..boundary])?;
+                let progress_scope =
+                    control.map(|control| crate::decode_loop::PrefillProgressScope {
+                        total: prompt_tokens.len(),
+                        cache: 0,
+                        base_processed: 0,
+                        base_elapsed: std::time::Duration::ZERO,
+                        started: preparation_started,
+                        control: control.clone(),
+                    });
+                native.with_prefill_progress(progress_scope, |native| {
+                    native.prefill_prefix(&prompt_tokens[..boundary])
+                })?;
                 native.snapshot_past()
             };
             match snapshot {
@@ -437,7 +448,14 @@ impl Engine {
         let speculation = tool_observer
             .is_none()
             .then(|| native_speculation_plan(&options, &chain))
-            .flatten();
+            .flatten()
+            .filter(|_| {
+                options.selects_greedily()
+                    || self.native_session.as_mut().is_some_and(|native| {
+                        native.has_verify_trajectories()
+                            && native.batch_verification_is_admitted().unwrap_or(false)
+                    })
+            });
         let resident_dispatch = self
             .native_session
             .as_ref()
