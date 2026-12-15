@@ -287,6 +287,7 @@ pub(crate) enum NativeSpeculationKind {
     Eagle,
     Mtp,
     Qwen4Mtp,
+    DFlash2,
 }
 
 /// Decide whether a native request should run through the speculative driver.
@@ -335,6 +336,9 @@ pub(crate) fn native_speculation_plan(
         ),
         SpeculativeMode::GgufMtp { draft_max } if *draft_max > 0 => {
             (NativeSpeculationKind::Qwen4Mtp, *draft_max)
+        }
+        SpeculativeMode::DFlash2 { draft_max } if *draft_max > 0 => {
+            (NativeSpeculationKind::DFlash2, *draft_max)
         }
         _ => return None,
     };

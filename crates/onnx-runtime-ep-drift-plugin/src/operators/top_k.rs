@@ -179,7 +179,7 @@ impl TopK {
             && h == 1
             && w <= 16
             && eff_channels >= 4096
-            && (64..=1024).contains(&requested)
+            && (4..=1024).contains(&requested)
             && k % 4 == 0
             && constant_tail_start.is_none_or(|start| start >= 64)
             && builder.supports_x_workgroup(SORT_THREADS)?
