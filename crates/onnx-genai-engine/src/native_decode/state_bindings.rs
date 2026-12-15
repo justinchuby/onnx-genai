@@ -1112,13 +1112,20 @@ impl NativeDecodeSession {
             {
                 use onnx_runtime_ep_api::ExternalDeviceAllocation;
                 let host = self.session.host_tensor_allocator()?;
-                let buffer = shared_state_pool::Buffer::acquire(None, 0, bytes, || {
-                    let funding = scope.reserve_external(
-                        u64::try_from(bytes)?,
-                        crate::ProcessorAllocationRole::SemanticState,
-                    )?;
-                    Ok((allocator.allocate(dtype, &shape)?, funding))
-                })?;
+                let buffer = shared_state_pool::Buffer::acquire(
+                    None,
+                    0,
+                    name.as_str(),
+                    shared_state_pool::SlotLifetime::PersistentState,
+                    bytes,
+                    || {
+                        let funding = scope.reserve_external(
+                            u64::try_from(bytes)?,
+                            crate::ProcessorAllocationRole::SemanticState,
+                        )?;
+                        Ok((allocator.allocate(dtype, &shape)?, funding))
+                    },
+                )?;
                 // Touch/zero every page of the MetalSharedTensor once at load
                 // time so Apple Paravirtual Metal maps the backing pages before
                 // GPU command submission instead of hitting a ~200x per-submit
