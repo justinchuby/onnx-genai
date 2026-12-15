@@ -8,7 +8,10 @@
 //! native-runtime, and execution-provider spans when available. OTLP span export
 //! is intentionally deferred (see issue #13).
 
-#![forbid(unsafe_code)]
+// Deny unsafe code across the server; the lone Windows volume-filesystem
+// durability query lives behind an isolated `#[allow(unsafe_code)]` in
+// `model_cache::cache_fs::validate_windows_directory_sync`.
+#![deny(unsafe_code)]
 
 use std::{net::SocketAddr, time::Instant};
 
@@ -49,7 +52,6 @@ mod model_hub;
 mod model_management;
 mod models_config;
 mod mp4_mux;
-pub mod multimodal;
 mod ping;
 pub use ping::SsePingInterval;
 mod realtime;
@@ -79,7 +81,7 @@ mod world_model;
 
 pub use auth::ApiKeys;
 pub use models_config::{ModelSpec, ModelsConfig, from_models_dir};
-pub use multimodal::MultimodalSpecs;
+pub use onnx_genai_engine::multimodal::MultimodalSpecs;
 pub use realtime::RealtimeLimits;
 pub use registry::EvictionPolicy;
 pub use state::{

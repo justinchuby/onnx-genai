@@ -264,3 +264,5 @@ version = "0.1"
 [dev-dependencies.tracing-subscriber]
 version = "0.3.18"
 
+[lints]
+

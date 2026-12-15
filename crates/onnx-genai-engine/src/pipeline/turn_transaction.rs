@@ -110,6 +110,28 @@ pub enum TurnAbortReason {
     CommitFailure,
 }
 
+impl TurnAbortReason {
+    /// Classify an execution error into `Cancellation` or `ExecutionFailure`.
+    #[must_use]
+    pub(crate) fn from_error(error: &anyhow::Error) -> Self {
+        if error.downcast_ref::<super::GenerationCancelled>().is_some() {
+            Self::Cancellation
+        } else {
+            Self::ExecutionFailure
+        }
+    }
+
+    /// Classify a commit-stage error into `Cancellation` or `CommitFailure`.
+    #[must_use]
+    pub(crate) fn from_commit_error(error: &anyhow::Error) -> Self {
+        if error.downcast_ref::<super::GenerationCancelled>().is_some() {
+            Self::Cancellation
+        } else {
+            Self::CommitFailure
+        }
+    }
+}
+
 /// The outcome that retracts an admitted provisional turn.
 ///
 /// This is intentionally not an output revision operation.  Its identity

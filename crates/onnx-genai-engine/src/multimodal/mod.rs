@@ -3,15 +3,21 @@
 use std::path::Path;
 
 use anyhow::Context;
-use onnx_genai_engine::PipelineGenerateRequest;
 use onnx_genai_metadata::{RuntimeInputRole, SemanticInputRole, TensorDimension};
 use onnx_genai_model_io::DataType;
 use onnx_genai_model_io::PipelineModelDirectory;
 use onnx_genai_model_io::Value;
 use onnx_genai_ort::PipelineModels;
 
-pub use crate::audio_input::{AudioInputSpec, AudioTensor, preprocess_audio, preprocess_samples};
-pub use crate::media_input::MAX_EXPANDED_PROMPT_TOKENS;
+use crate::PipelineGenerateRequest;
+
+mod audio;
+pub use audio::{
+    AudioInputSpec, AudioTensor, encode_samples_wav, preprocess_audio, preprocess_samples,
+};
+
+pub const MAX_ENCODED_MEDIA_BYTES: usize = 20 * 1024 * 1024;
+pub const MAX_EXPANDED_PROMPT_TOKENS: usize = 1024 * 1024;
 
 #[derive(Debug, Clone)]
 enum EncodedImageBinding {
@@ -36,13 +42,13 @@ pub struct VisionInputSpec {
     /// package states no place in the token stream for its image features, and
     /// binding an image is refused rather than silently ignored.
     placeholder_token_id: Option<u32>,
-    structured_span: Option<onnx_genai_engine::ImageInputContract>,
+    structured_span: Option<crate::ImageInputContract>,
     /// The package's own image program, used to size each placeholder run.
     program: Option<Box<onnx_genai_metadata::VisionPreprocessingProgram>>,
 }
 
 impl VisionInputSpec {
-    pub fn structured_span(&self) -> Option<onnx_genai_engine::ImageInputContract> {
+    pub fn structured_span(&self) -> Option<crate::ImageInputContract> {
         self.structured_span
     }
     pub fn placeholder_token_id(&self) -> Option<u32> {
@@ -166,7 +172,7 @@ impl PreparedTensor {
 }
 
 impl MultimodalInput {
-    pub(crate) fn combine(mut self, other: Self) -> anyhow::Result<Self> {
+    pub fn combine(mut self, other: Self) -> anyhow::Result<Self> {
         {
             let mut names = std::collections::BTreeSet::new();
             for tensor in self.tensors.iter().chain(&other.tensors) {
@@ -239,7 +245,7 @@ impl MultimodalInput {
                 let (bytes, boundaries) =
                     onnx_genai_preprocess::image::EncodedImageBatch::from_images(
                         images,
-                        std::num::NonZeroUsize::new(crate::media_input::MAX_ENCODED_MEDIA_BYTES)
+                        std::num::NonZeroUsize::new(MAX_ENCODED_MEDIA_BYTES)
                             .context("encoded media byte budget must be nonzero")?,
                     )?
                     .into_parts();
@@ -293,7 +299,7 @@ impl MultimodalInput {
         if spec.is_encoded() {
             // The package's own program decodes a container, so a caller that
             // holds bare samples has to hand one back.
-            let bytes = crate::audio_input::encode_samples_wav(samples, sample_rate, limits)?;
+            let bytes = audio::encode_samples_wav(samples, sample_rate, limits)?;
             return Ok(Self {
                 tensors: vec![PreparedTensor::EncodedAudio {
                     name: spec.endpoint.clone(),
@@ -378,7 +384,7 @@ pub struct PipelineSetup {
 /// separately with their selected backend.
 pub fn load(
     model_dir: &Path,
-    limits: &onnx_genai_engine::OnnxLoadLimits,
+    limits: &crate::OnnxLoadLimits,
 ) -> anyhow::Result<Option<PipelineSetup>> {
     let Some(directory) = PipelineModelDirectory::load_if_declared(model_dir, limits)? else {
         return Ok(None);
@@ -438,7 +444,7 @@ pub fn tokenizer_asset(
 /// Inspect only the sealed in-memory component and preprocessing contracts.
 /// Never discover sibling metadata/tokenizers beside an imported GGUF source.
 pub fn build_from_prepared(
-    prepared: &onnx_genai_engine::PreparedModel,
+    prepared: &crate::PreparedModel,
 ) -> anyhow::Result<Option<MultimodalSpecs>> {
     let Some(directory) = prepared.pipeline_directory() else {
         return Ok(None);
@@ -480,9 +486,7 @@ pub fn build(directory: &PipelineModelDirectory) -> anyhow::Result<MultimodalSpe
     )?;
     if let Some(audio) = &mut specs.audio {
         audio.transcription =
-            onnx_genai_engine::transcription::generative::GenerativeTranscription::load(
-                &directory.root,
-            )?;
+            crate::transcription::generative::GenerativeTranscription::load(&directory.root)?;
     }
     Ok(specs)
 }

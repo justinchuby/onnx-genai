@@ -5,10 +5,10 @@ use std::sync::atomic::Ordering;
 use anyhow::Context as _;
 use onnx_genai_engine::Engine;
 use onnx_genai_engine::PipelineGenerateRequest;
+use onnx_genai_engine::multimodal;
 use onnx_genai_engine::{GenerateOptions, GeneratePrompt, GenerateRequest, GenerateToken};
 use onnx_genai_model_io::Tokenizer;
 use onnx_genai_preprocess::audio::{AudioSegment, SegmentConfig, StreamSegmenter, decode_audio};
-use onnx_genai_server::multimodal;
 
 use super::execution::{GENERATING, INTERRUPT_REQUESTED, Interrupted, install_ctrlc_handler};
 use super::profile::RunProfile;

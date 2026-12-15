@@ -1,8 +1,7 @@
 use std::path::Path;
 
 use onnx_genai_metadata::load_metadata;
-use onnx_genai_model_io::{ModelDirectory, PipelineModelDirectory};
-use onnx_genai_server::from_models_dir;
+use onnx_genai_model_io::{ModelDirectory, PipelineModelDirectory, discover_model_directories};
 
 use super::resolve_model_dir;
 
@@ -78,7 +77,7 @@ fn show_metadata(metadata_path: &Path) -> anyhow::Result<()> {
 }
 
 pub(super) fn list(models_dir: &Path) -> anyhow::Result<()> {
-    let specs = from_models_dir(models_dir)?;
+    let specs = discover_model_directories(models_dir)?;
     if specs.is_empty() {
         println!("no models found under {}", models_dir.display());
         return Ok(());

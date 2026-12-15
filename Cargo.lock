@@ -2567,15 +2567,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "onnx-genai-cache-fs"
-version = "0.1.0-dev.6"
-dependencies = [
- "anyhow",
- "tempfile",
- "windows-sys 0.61.2",
-]
-
-[[package]]
 name = "onnx-genai-capi"
 version = "0.1.0-dev.6"
 dependencies = [
@@ -2949,7 +2940,6 @@ dependencies = [
  "hyper-util",
  "image",
  "libc",
- "onnx-genai-cache-fs",
  "onnx-genai-engine",
  "onnx-genai-fancy-regex",
  "onnx-genai-metadata",
@@ -2982,6 +2972,7 @@ dependencies = [
  "tower",
  "tracing",
  "tracing-subscriber",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]

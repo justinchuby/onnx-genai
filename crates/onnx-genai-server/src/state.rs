@@ -1268,7 +1268,7 @@ fn build_selected_handle(
     };
     let (multimodal, composite) = if let Some(prepared) = prepared.as_ref() {
         (
-            crate::multimodal::build_from_prepared(prepared).with_context(|| {
+            onnx_genai_engine::multimodal::build_from_prepared(prepared).with_context(|| {
                 format!("load prepared media contracts for model {:?}", spec.id)
             })?,
             None,
@@ -1284,7 +1284,7 @@ fn build_selected_handle(
                         onnx_genai_metadata::is_single_decoder_workflow(&pipeline.workflow)
                     }) =>
             {
-                let inputs = crate::multimodal::build(&directory)?;
+                let inputs = onnx_genai_engine::multimodal::build(&directory)?;
                 ((!inputs.is_empty()).then_some(inputs), None)
             }
             Some(directory) => (None, Some(directory)),
@@ -1506,11 +1506,11 @@ fn build_pipeline_handle(
         prompt_contracts,
         tool_protocol.as_ref().map(|protocol| protocol.parsed()),
     )?;
-    let tokenizer_asset = crate::multimodal::tokenizer_asset(model_dir, &directory)?;
+    let tokenizer_asset = onnx_genai_engine::multimodal::tokenizer_asset(model_dir, &directory)?;
     let tokenizer = tokenizer_asset
         .load()
         .map_err(|e| anyhow::anyhow!("Failed to load pipeline tokenizer: {e}"))?;
-    let multimodal = crate::multimodal::build(&directory)?;
+    let multimodal = onnx_genai_engine::multimodal::build(&directory)?;
     // Bind one original output across both supported delivery contracts.
     // A buffered WAV contract alone never grants raw streaming capability.
     let speech = match crate::speech::load_speech_prompt_processor(model_dir)? {

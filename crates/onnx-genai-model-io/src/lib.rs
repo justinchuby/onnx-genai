@@ -38,9 +38,10 @@ pub mod io_roles;
 pub mod model_assets;
 pub mod pipeline_admission;
 pub use model_assets::{
-    ModelDirectory, ModelPackageMetadata, PipelineModelDirectory, PipelineTokenizerAssets,
-    graph_io_from_ir, graph_io_from_model_bytes, graph_io_from_model_path,
-    graph_io_from_model_path_for_kv_pairs, graph_io_from_model_path_for_names, model_weight_bytes,
+    DiscoveredModelDirectory, ModelDirectory, ModelPackageMetadata, PipelineModelDirectory,
+    PipelineTokenizerAssets, discover_model_directories, graph_io_from_ir,
+    graph_io_from_model_bytes, graph_io_from_model_path, graph_io_from_model_path_for_kv_pairs,
+    graph_io_from_model_path_for_names, model_weight_bytes,
 };
 pub use pipeline_admission::validate_prepared_graph_admission;
 

@@ -38,6 +38,7 @@ fn require_durable_windows_filesystem(path: &Path, filesystem: &str) -> anyhow::
 }
 
 #[cfg(windows)]
+#[allow(unsafe_code)]
 fn validate_windows_directory_sync(path: &Path, directory: &std::fs::File) -> anyhow::Result<()> {
     use std::os::windows::io::AsRawHandle;
     use windows_sys::Win32::Storage::FileSystem::GetVolumeInformationByHandleW;
@@ -78,7 +79,7 @@ fn validate_windows_directory_sync(path: &Path, directory: &std::fs::File) -> an
 ///
 /// Windows requires an NTFS volume and a writable directory handle. Callers
 /// retain transaction ordering and must still call `File::sync_all` at commit.
-pub fn open_directory_for_durability(path: &Path) -> anyhow::Result<std::fs::File> {
+pub(super) fn open_directory_for_durability(path: &Path) -> anyhow::Result<std::fs::File> {
     let directory = open_directory_for_sync(path).with_context(|| {
         format!(
             "open cache directory '{}' for transaction durability; ensure the cache directory permits metadata updates",

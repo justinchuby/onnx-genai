@@ -3,8 +3,7 @@ use std::time::Duration;
 use anyhow::Context;
 use base64::{Engine as _, engine::general_purpose::STANDARD};
 
-pub(crate) const MAX_ENCODED_MEDIA_BYTES: usize = 20 * 1024 * 1024;
-pub const MAX_EXPANDED_PROMPT_TOKENS: usize = 1024 * 1024;
+pub(crate) use onnx_genai_engine::multimodal::MAX_ENCODED_MEDIA_BYTES;
 
 pub(crate) async fn fetch_images(urls: &[String]) -> anyhow::Result<Vec<Vec<u8>>> {
     let mut images = Vec::with_capacity(urls.len());

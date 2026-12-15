@@ -58,3 +58,5 @@ version = "1.9.1"
 
 [dev-dependencies.rstest]
 version = "0.25.0"
+
+[lints]

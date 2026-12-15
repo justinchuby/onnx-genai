@@ -22,7 +22,7 @@ pub(crate) struct ArtifactPublications {
 )]
 pub(crate) struct ArtifactCommitPending(pub(super) String);
 
-use onnx_genai_cache_fs::open_directory_for_durability;
+use super::cache_fs::open_directory_for_durability;
 
 impl CacheRoot {
     fn validate_artifact_transaction_durability(&self) -> anyhow::Result<()> {

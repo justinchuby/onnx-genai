@@ -60,7 +60,6 @@ native-backend = ["onnx-genai-engine/native-backend"]
 [dependencies]
 onnx-genai-model-io = { workspace = true }
 onnx-runtime-loader = { workspace = true }
-onnx-genai-cache-fs = { path = "../onnx-genai-cache-fs", version = "=0.1.0-dev.6" }
 cap-std = "4.0.3"
 onnx-runtime-memory-api = { workspace = true }
 onnx-genai-engine = { path = "../onnx-genai-engine", version = "=0.1.0-dev.6", default-features = false }
@@ -72,7 +71,6 @@ onnx-model-package = { workspace = true }
 # binding version from this inter-crate dependency.
 onnx-genai-ort = { path = "../onnx-genai-ort", version = "=0.1.0-dev.6", default-features = false }
 onnx-runtime-cuda-memory = { workspace = true, optional = true, default-features = false }
-onnx-runtime-memory-governor = { workspace = true }
 onnx-genai-preprocess = { workspace = true }
 tokio = { workspace = true }
 axum = { workspace = true, features = ["multipart"] }
@@ -103,12 +101,19 @@ image = { workspace = true, features = ["png", "jpeg"] }
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"
 
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61", features = [
+    "Win32_Foundation",
+    "Win32_Storage_FileSystem",
+] }
+
 [dev-dependencies]
 fancy-regex = { package = "onnx-genai-fancy-regex", path = "../onnx-genai-fancy-regex", version = "=0.1.0-dev.6" }
 half = { workspace = true }
 upstream-tokenizers = { package = "tokenizers", version = "=0.23.2", default-features = false, features = ["fancy-regex"] }
 prost = { workspace = true }
 onnx-genai-engine = { path = "../onnx-genai-engine", version = "=0.1.0-dev.6", default-features = false, features = ["test-output-staging", "workflow-test-support"] }
+onnx-runtime-memory-governor = { workspace = true }
 onnx-runtime-virtual-memory = { workspace = true }
 tower = { workspace = true }
 

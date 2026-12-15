@@ -1,6 +1,7 @@
 //! Shared execution and cancellation for non-interactive CLI commands.
 use super::profile;
 use anyhow::Context as _;
+use onnx_genai_engine::multimodal::{self, MultimodalInput, MultimodalSpecs};
 use onnx_genai_engine::{
     Engine, EngineConfig, GenerateOptions, GeneratePrompt, GenerateRequest, GenerateResult,
     GenerateTokenCallback,
@@ -9,7 +10,6 @@ use onnx_genai_engine::{EngineDecodeBackend, PipelineGenerateRequest, is_missing
 use onnx_genai_metadata::GenerationDefaults;
 use onnx_genai_model_io::{ChatTemplate, Tokenizer};
 use onnx_genai_ort::SessionOptions;
-use onnx_genai_server::multimodal::{self, MultimodalInput, MultimodalSpecs};
 use std::fmt;
 use std::path::{Path, PathBuf};
 use std::sync::Once;

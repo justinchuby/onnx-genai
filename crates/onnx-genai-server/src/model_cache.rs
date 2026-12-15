@@ -1,6 +1,7 @@
 //! Server-owned, durable package transfers and atomic cache publications.
 mod artifact_shrink;
 mod artifact_transaction;
+mod cache_fs;
 use crate::{
     model_hub::{
         DownloadPlan, DownloadStatus, HubClient, HubLimits, HubProgress, STORED_PLAN_BYTES,
