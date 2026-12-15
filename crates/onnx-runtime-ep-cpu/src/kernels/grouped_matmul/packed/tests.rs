@@ -677,7 +677,7 @@ fn admitted_unique_experts(
     const EXPERTS: usize = TOKENS * SELECTIONS;
     const N: usize = 67;
     const K: usize = 512;
-    assert!(EXPERTS * N * K >= 64 * 1024);
+    const { assert!(EXPERTS * N * K >= 64 * 1024) };
     assert_ne!(N % 64, 0);
     assert_ne!((EXPERTS * N) % 4, 0);
     let k = kernel(format, [EXPERTS, N, K]);
