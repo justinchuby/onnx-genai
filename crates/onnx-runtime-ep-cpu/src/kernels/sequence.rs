@@ -6,8 +6,8 @@ use onnx_runtime_ir::standard_math::Math;
 use onnx_runtime_ir::{DataType, Node};
 
 use super::{
-    check_arity, elem_size, to_dense_bytes, to_dense_f32, to_dense_i64, write_dense_bytes,
-    write_dense_f32,
+    check_arity, elem_size, to_dense_bytes, to_dense_f32, to_dense_i64, view_may_overlap_output,
+    write_dense_bytes, write_dense_f32,
 };
 use crate::dtype::{ComputeDomain, NumericElem, to_dense, write_dense};
 use crate::strided::numel;
@@ -19,50 +19,290 @@ impl KernelFactory for TileFactory {
         Ok(Box::new(TileKernel))
     }
 }
+
+/// Replicate an already-initialized `[dst, dst + tile_bytes)` slab `rep - 1`
+/// additional times in place via doubling `copy_nonoverlapping`.
+///
+/// # Safety
+/// `[dst, dst + tile_bytes)` must be initialized and `[dst, dst + tile_bytes * rep)`
+/// must be writable.
+#[inline]
+unsafe fn replicate_in_place(dst: *mut u8, tile_bytes: usize, rep: usize) {
+    let full_bytes = tile_bytes * rep;
+    let mut copied = tile_bytes;
+    while copied < full_bytes {
+        let chunk = copied.min(full_bytes - copied);
+        // SAFETY: `[dst, dst + chunk)` was already initialized in earlier
+        // iterations and is disjoint from `[dst + copied, dst + copied + chunk)`
+        // because `chunk <= copied`.
+        unsafe { std::ptr::copy_nonoverlapping(dst, dst.add(copied), chunk) };
+        copied += chunk;
+    }
+}
+
+/// Iteratively tile a dense row-major byte source into a disjoint dense
+/// row-major byte destination without intermediate allocations, recursion, or
+/// per-element divisions.
+///
+/// # Safety
+/// - `src` must be readable for the input byte length.
+/// - `dst` must be writable for the output byte length (need not be initialized)
+///   and disjoint from `src`.
+/// - `in_shape`, `repeats`, `in_stride_bytes`, and `out_stride_bytes` must all
+///   have length `active_rank` and accurately match the non-empty collapsed shapes.
+unsafe fn tile_dense_into_raw(
+    src: *const u8,
+    dst: *mut u8,
+    in_shape: &[usize],
+    repeats: &[usize],
+    in_stride_bytes: &[usize],
+    out_stride_bytes: &[usize],
+    unit_bytes: usize,
+) {
+    let active_rank = in_shape.len();
+    if active_rank == 0 {
+        // SAFETY: caller guarantees `src` and `dst` cover `unit_bytes` disjointly.
+        unsafe { std::ptr::copy_nonoverlapping(src, dst, unit_bytes) };
+        return;
+    }
+
+    let mut coords = vec![0usize; active_rank];
+    let mut src_ptrs = vec![src; active_rank];
+    let mut dst_ptrs = vec![dst; active_rank];
+    let mut depth = 0usize;
+
+    loop {
+        let cur_src = src_ptrs[depth];
+        let cur_dst = dst_ptrs[depth];
+        if depth + 1 == active_rank {
+            let tile_bytes = in_shape[depth] * out_stride_bytes[depth];
+            // SAFETY: innermost active axis's trailing suffix is contiguous in
+            // both `src` and the first tile of `dst`.
+            unsafe {
+                std::ptr::copy_nonoverlapping(cur_src, cur_dst, tile_bytes);
+                replicate_in_place(cur_dst, tile_bytes, repeats[depth]);
+            }
+            loop {
+                if depth == 0 {
+                    return;
+                }
+                depth -= 1;
+                coords[depth] += 1;
+                if coords[depth] < in_shape[depth] {
+                    // SAFETY: `coords[depth] < in_shape[depth]` stays within the
+                    // validated source and destination slabs.
+                    src_ptrs[depth + 1] =
+                        unsafe { src_ptrs[depth].add(coords[depth] * in_stride_bytes[depth]) };
+                    dst_ptrs[depth + 1] =
+                        unsafe { dst_ptrs[depth].add(coords[depth] * out_stride_bytes[depth]) };
+                    depth += 1;
+                    break;
+                }
+                let finished_tile = in_shape[depth] * out_stride_bytes[depth];
+                // SAFETY: all `in_shape[depth]` sub-slabs of the first tile at
+                // `depth` are now materialized.
+                unsafe { replicate_in_place(dst_ptrs[depth], finished_tile, repeats[depth]) };
+            }
+        } else {
+            coords[depth] = 0;
+            src_ptrs[depth + 1] = cur_src;
+            dst_ptrs[depth + 1] = cur_dst;
+            depth += 1;
+        }
+    }
+}
+
 impl Kernel for TileKernel {
+    fn uses_workspace(&self) -> bool {
+        false
+    }
+
     fn execute(&self, inputs: &[TensorView], outputs: &mut [TensorMut]) -> Result<()> {
         check_arity("Tile", inputs, outputs, 2, 2, 1)?;
         let x = &inputs[0];
-        let repeats = to_dense_i64(&inputs[1])?;
-        if repeats.len() != x.shape.len() || repeats.iter().any(|&r| r < 0) {
-            return Err(EpError::KernelFailed(
-                "Tile: repeats must be non-negative and match input rank".into(),
-            ));
+        let output = &mut outputs[0];
+        x.validate()?;
+        output.validate()?;
+        if !x.device.is_host_accessible() {
+            return Err(EpError::InvalidTensorView {
+                reason: format!(
+                    "Tile: input tensor is on non-host device {:?}; transfer it to CPU first",
+                    x.device
+                ),
+            });
         }
-        if outputs[0].dtype != x.dtype {
-            return Err(EpError::KernelFailed(
-                "Tile: output dtype must match input".into(),
-            ));
+        if !output.device.is_host_accessible() {
+            return Err(EpError::InvalidTensorView {
+                reason: format!(
+                    "Tile: output tensor is on non-host device {:?}; allocate the output on CPU",
+                    output.device
+                ),
+            });
+        }
+        let raw_repeats = to_dense_i64(&inputs[1])?;
+        if raw_repeats.len() != x.shape.len() {
+            return Err(EpError::KernelFailed(format!(
+                "Tile: repeats length {} does not match input rank {}",
+                raw_repeats.len(),
+                x.shape.len()
+            )));
+        }
+        let mut repeats = Vec::with_capacity(raw_repeats.len());
+        for (axis, &r) in raw_repeats.iter().enumerate() {
+            let rep = usize::try_from(r).map_err(|_| {
+                EpError::KernelFailed(format!(
+                    "Tile: repeat {r} on axis {axis} must be a non-negative integer fitting in usize"
+                ))
+            })?;
+            repeats.push(rep);
+        }
+        if output.dtype != x.dtype {
+            return Err(EpError::KernelFailed(format!(
+                "Tile: output dtype {:?} must match input dtype {:?}",
+                output.dtype, x.dtype
+            )));
         }
         let esize = elem_size(x.dtype)?;
-        let src = to_dense_bytes(x)?;
-        let out_shape = outputs[0].shape.to_vec();
-        if out_shape.len() != x.shape.len()
-            || out_shape
-                .iter()
-                .zip(x.shape)
-                .zip(&repeats)
-                .any(|((&o, &d), &r)| o != d * r as usize)
+        let out_shape = output.shape;
+        if out_shape.len() != x.shape.len() {
+            return Err(EpError::KernelFailed(format!(
+                "Tile: output shape {out_shape:?} rank does not match input shape {:?}",
+                x.shape
+            )));
+        }
+        for (axis, ((&o, &d), &r)) in out_shape
+            .iter()
+            .zip(x.shape)
+            .zip(&repeats)
+            .enumerate()
         {
-            return Err(EpError::KernelFailed(
-                "Tile: output shape does not match repeats".into(),
-            ));
-        }
-        let in_strides = strides(x.shape);
-        let out_strides = strides(&out_shape);
-        let mut out = vec![0; numel(&out_shape) * esize];
-        for linear in 0..numel(&out_shape) {
-            let mut rem = linear;
-            let mut source = 0;
-            for d in 0..out_shape.len() {
-                let coordinate = rem / out_strides[d];
-                rem %= out_strides[d];
-                source += (coordinate % x.shape[d]) * in_strides[d];
+            let expected = d.checked_mul(r).ok_or_else(|| {
+                EpError::KernelFailed(format!(
+                    "Tile: output dimension overflow on axis {axis} ({d} * {r}); reduce repeats or input shape"
+                ))
+            })?;
+            if o != expected {
+                return Err(EpError::KernelFailed(format!(
+                    "Tile: output shape {out_shape:?} does not match expected extent {expected} on axis {axis} (input {d} * repeat {r})"
+                )));
             }
-            out[linear * esize..(linear + 1) * esize]
-                .copy_from_slice(&src[source * esize..(source + 1) * esize]);
         }
-        write_dense_bytes(&mut outputs[0], &out)
+        if out_shape.contains(&0) {
+            return Ok(());
+        }
+
+        // Verify byte counts fit in addressable memory before pointer math.
+        let out_elems = out_shape.iter().try_fold(1usize, |acc, &d| {
+            acc.checked_mul(d).ok_or_else(|| {
+                EpError::KernelFailed(format!(
+                    "Tile: output shape {out_shape:?} overflows element count; reduce dimensions"
+                ))
+            })
+        })?;
+        let out_bytes = out_elems.checked_mul(esize).ok_or_else(|| {
+            EpError::KernelFailed(format!(
+                "Tile: output byte count overflow ({out_elems} * {esize}); reduce dimensions"
+            ))
+        })?;
+        let _in_bytes = x
+            .shape
+            .iter()
+            .try_fold(1usize, |acc, &d| acc.checked_mul(d))
+            .and_then(|n| n.checked_mul(esize))
+            .ok_or_else(|| {
+                EpError::KernelFailed(format!(
+                    "Tile: input shape {:?} byte count overflows; reduce dimensions",
+                    x.shape
+                ))
+            })?;
+
+        // Drop no-op singleton axes (`dim == 1 && rep == 1`) and coalesce
+        // trailing `rep == 1` axes into one contiguous `unit_bytes` block.
+        let mut eff_in = Vec::with_capacity(x.shape.len());
+        let mut eff_rep = Vec::with_capacity(repeats.len());
+        let mut eff_out = Vec::with_capacity(out_shape.len());
+        for ((&d, &r), &o) in x.shape.iter().zip(&repeats).zip(out_shape) {
+            if d == 1 && r == 1 {
+                continue;
+            }
+            eff_in.push(d);
+            eff_rep.push(r);
+            eff_out.push(o);
+        }
+        let trailing_ones = eff_rep.iter().rev().take_while(|&&r| r == 1).count();
+        let active_rank = eff_in.len() - trailing_ones;
+        let unit_elems: usize = eff_in[active_rank..].iter().product();
+        let unit_bytes = unit_elems * esize;
+
+        let mut in_stride_bytes = vec![0usize; active_rank];
+        let mut out_stride_bytes = vec![0usize; active_rank];
+        if active_rank > 0 {
+            in_stride_bytes[active_rank - 1] = unit_bytes;
+            out_stride_bytes[active_rank - 1] = unit_bytes;
+            for d in (0..active_rank - 1).rev() {
+                in_stride_bytes[d] = in_stride_bytes[d + 1] * eff_in[d + 1];
+                out_stride_bytes[d] = out_stride_bytes[d + 1] * eff_out[d + 1];
+            }
+        }
+
+        // Borrow `x` zero-copy when contiguous and disjoint from a contiguous
+        // `output`; otherwise materialize a single dense source snapshot.
+        let direct_output = output.is_contiguous();
+        let owned_src =
+            if x.is_contiguous() && (!direct_output || !view_may_overlap_output(x, output)) {
+                None
+            } else {
+                Some(to_dense_bytes(x)?)
+            };
+        let src_ptr = match &owned_src {
+            Some(buf) => buf.as_ptr(),
+            None => x.data_ptr::<u8>(),
+        };
+
+        if direct_output {
+            // SAFETY: `src_ptr` covers the validated dense input and is disjoint
+            // from `output` (either snapshot-owned or proven by `view_may_overlap_output`);
+            // `output` is validated, host-accessible, contiguous, and covers `out_bytes`.
+            unsafe {
+                tile_dense_into_raw(
+                    src_ptr,
+                    output.data_ptr_mut::<u8>(),
+                    &eff_in[..active_rank],
+                    &eff_rep[..active_rank],
+                    &in_stride_bytes,
+                    &out_stride_bytes,
+                    unit_bytes,
+                );
+            }
+            Ok(())
+        } else {
+            if out_bytes > isize::MAX as usize {
+                return Err(EpError::KernelFailed(format!(
+                    "Tile: strided output staging buffer ({out_bytes} bytes) exceeds allocation limit"
+                )));
+            }
+            let mut dense_out = Vec::new();
+            dense_out.try_reserve_exact(out_bytes).map_err(|_| {
+                EpError::KernelFailed(format!(
+                    "Tile: failed to allocate {out_bytes} bytes for strided output"
+                ))
+            })?;
+            dense_out.resize(out_bytes, 0u8);
+            // SAFETY: `dense_out` is a fresh uniquely-owned buffer of `out_bytes`
+            // disjoint from `src_ptr`.
+            unsafe {
+                tile_dense_into_raw(
+                    src_ptr,
+                    dense_out.as_mut_ptr(),
+                    &eff_in[..active_rank],
+                    &eff_rep[..active_rank],
+                    &in_stride_bytes,
+                    &out_stride_bytes,
+                    unit_bytes,
+                );
+            }
+            write_dense_bytes(output, &dense_out)
+        }
     }
     fn supports_strided_input(&self, _: usize) -> bool {
         true
@@ -585,13 +825,6 @@ fn scan<T, F>(
         }
     }
 }
-fn strides(shape: &[usize]) -> Vec<usize> {
-    let mut result = vec![1; shape.len()];
-    for d in (0..shape.len()).rev().skip(1) {
-        result[d] = result[d + 1] * shape[d + 1];
-    }
-    result
-}
 
 #[cfg(test)]
 mod tests {
@@ -609,6 +842,175 @@ mod tests {
             y.to_f32(),
             vec![1., 2., 1., 2., 1., 2., 1., 2., 1., 2., 1., 2.]
         );
+    }
+
+    #[test]
+    fn tile_coalesced_trailing_ones_scalar_empty_strided_overlap_and_uninit() {
+        use onnx_runtime_ep_api::{DevicePtr, DevicePtrMut};
+        use onnx_runtime_ir::DeviceId;
+        use std::mem::MaybeUninit;
+
+        // 3-D with trailing repeat == 1 coalesced + odd repeat == 3 doubling path.
+        let x = Owned::i32(&[2, 2, 3], &(1..=12).collect::<Vec<_>>());
+        let r = Owned::i64(&[3], &[2, 3, 1]);
+        let mut y = Owned::zeros(DataType::Int32, &[4, 6, 3]);
+        TileKernel
+            .execute(&[x.view(), r.view()], &mut [y.view_mut()])
+            .unwrap();
+        let row0 = [1, 2, 3, 4, 5, 6];
+        let row1 = [7, 8, 9, 10, 11, 12];
+        let mut expected = Vec::new();
+        for _ in 0..2 {
+            for _ in 0..3 {
+                expected.extend_from_slice(&row0);
+            }
+            for _ in 0..3 {
+                expected.extend_from_slice(&row1);
+            }
+        }
+        assert_eq!(y.to_i32(), expected);
+
+        // Rank-0 scalar tile.
+        let s = Owned::f32(&[], &[42.5]);
+        let sr = Owned::i64(&[0], &[]);
+        let mut sy = Owned::zeros_f32(&[]);
+        TileKernel
+            .execute(&[s.view(), sr.view()], &mut [sy.view_mut()])
+            .unwrap();
+        assert_eq!(sy.to_f32(), vec![42.5]);
+
+        // Zero repeat produces empty output cleanly without dereferencing.
+        let zr = Owned::i64(&[3], &[0, 2, 1]);
+        let mut zy = Owned::zeros(DataType::Int32, &[0, 4, 3]);
+        TileKernel
+            .execute(&[x.view(), zr.view()], &mut [zy.view_mut()])
+            .unwrap();
+
+        // Overlapping input/output (DeviceIoBinding alias) with reversed strided input.
+        // Derive both views from one mutable root pointer for Stacked Borrows soundness.
+        let mut storage = [10.0f32, 20.0, 30.0, 40.0, 0.0, 0.0, 0.0, 0.0];
+        let base = storage.as_mut_ptr();
+        let in_rev = TensorView::new(
+            DevicePtr(base.cast()),
+            DataType::Float32,
+            &[2, 2],
+            &[-2, -1],
+            DeviceId::cpu(),
+        )
+        .with_byte_offset(3 * std::mem::size_of::<f32>());
+        let out_alias = TensorMut::new(
+            DevicePtrMut(base.cast()),
+            DataType::Float32,
+            &[2, 4],
+            &[4, 1],
+            DeviceId::cpu(),
+        );
+        let rep = Owned::i64(&[2], &[1, 2]);
+        TileKernel
+            .execute(&[in_rev, rep.view()], &mut [out_alias])
+            .unwrap();
+        assert_eq!(storage, [40.0, 30.0, 40.0, 30.0, 20.0, 10.0, 20.0, 10.0]);
+
+        // Strided output view + uninitialized contiguous output view.
+        let src = Owned::f32(&[1, 2], &[3.0, 4.0]);
+        let rep2 = Owned::i64(&[2], &[2, 2]);
+        let mut strided_buf = vec![99.0f32; 16];
+        let strided_out = TensorMut::new(
+            DevicePtrMut(strided_buf.as_mut_ptr().cast()),
+            DataType::Float32,
+            &[2, 4],
+            &[8, 2],
+            DeviceId::cpu(),
+        );
+        TileKernel
+            .execute(&[src.view(), rep2.view()], &mut [strided_out])
+            .unwrap();
+        assert_eq!(
+            [
+                strided_buf[0],
+                strided_buf[2],
+                strided_buf[4],
+                strided_buf[6],
+                strided_buf[8],
+                strided_buf[10],
+                strided_buf[12],
+                strided_buf[14],
+            ],
+            [3.0, 4.0, 3.0, 4.0, 3.0, 4.0, 3.0, 4.0]
+        );
+
+        let mut raw = [MaybeUninit::<u8>::uninit(); 8 * 4];
+        let uninit_out = TensorMut::new(
+            DevicePtrMut(raw.as_mut_ptr().cast()),
+            DataType::Float32,
+            &[2, 4],
+            &[4, 1],
+            DeviceId::cpu(),
+        );
+        TileKernel
+            .execute(&[src.view(), rep2.view()], &mut [uninit_out])
+            .unwrap();
+        let bytes: Vec<u8> = raw.iter().map(|b| unsafe { b.assume_init() }).collect();
+        let vals: Vec<f32> = bytes
+            .chunks_exact(4)
+            .map(|c| f32::from_le_bytes(c.try_into().unwrap()))
+            .collect();
+        assert_eq!(vals, vec![3.0, 4.0, 3.0, 4.0, 3.0, 4.0, 3.0, 4.0]);
+    }
+
+    #[test]
+    fn tile_rejects_overflow_and_non_host_devices() {
+        use onnx_runtime_ep_api::{DevicePtr, DevicePtrMut};
+        use onnx_runtime_ir::DeviceId;
+
+        let x = Owned::f32(&[3], &[1.0, 2.0, 3.0]);
+        let r_ovf = Owned::i64(&[1], &[i64::MAX]);
+        let mut y = Owned::zeros_f32(&[3]);
+        let err = TileKernel
+            .execute(&[x.view(), r_ovf.view()], &mut [y.view_mut()])
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("overflow"), "{err}");
+
+        let r_ok = Owned::i64(&[1], &[1]);
+        let gpu_x = TensorView::new(
+            DevicePtr(std::ptr::NonNull::<u8>::dangling().as_ptr().cast()),
+            DataType::Float32,
+            &[3],
+            &[1],
+            DeviceId::cuda(0),
+        );
+        let err = TileKernel
+            .execute(&[gpu_x, r_ok.view()], &mut [y.view_mut()])
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("non-host"), "{err}");
+
+        let gpu_r = TensorView::new(
+            DevicePtr(std::ptr::NonNull::<u8>::dangling().as_ptr().cast()),
+            DataType::Int64,
+            &[1],
+            &[1],
+            DeviceId::cuda(0),
+        );
+        let err = TileKernel
+            .execute(&[x.view(), gpu_r], &mut [y.view_mut()])
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("Host-accessible"), "{err}");
+
+        let gpu_y = TensorMut::new(
+            DevicePtrMut(std::ptr::NonNull::<u8>::dangling().as_ptr().cast()),
+            DataType::Float32,
+            &[3],
+            &[1],
+            DeviceId::cuda(0),
+        );
+        let err = TileKernel
+            .execute(&[x.view(), r_ok.view()], &mut [gpu_y])
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("non-host"), "{err}");
     }
     #[test]
     fn range_descending_int64() {
