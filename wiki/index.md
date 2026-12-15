@@ -36,6 +36,7 @@ updated: 2026-12-15
 
 - [[execution/CPU Execution Provider]]
 - [[execution/CUDA Execution Provider]]
+- [[execution/Drift Execution Provider]]
 - [[execution/Plugin Execution Providers]]
 - [[execution/Dynamic CUDA Plugin Architecture]]
 
