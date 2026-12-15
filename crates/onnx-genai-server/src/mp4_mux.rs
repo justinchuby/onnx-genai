@@ -975,7 +975,7 @@ mod tests {
         let mut vals = vec![-1.0f32; 3 * 2 * 4];
         // Frame 1 red channel = +1.0 -> 255
         for px in 0..4 {
-            vals[1 * 4 + px] = 1.0;
+            vals[4 + px] = 1.0;
         }
         let seq =
             extract_rgb_frames(&vals, &[1, 3, 2, 2, 2], PixelValueRange::NegativeOneToOne).unwrap();

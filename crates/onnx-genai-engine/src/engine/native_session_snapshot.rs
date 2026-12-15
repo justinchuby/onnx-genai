@@ -797,8 +797,7 @@ mod tests {
         );
         let retry = engine
             .generate_in_session(parked, request([0, 1], 1))
-            .err()
-            .expect("generation must not reuse a poisoned owner");
+            .expect_err("generation must not reuse a poisoned owner");
         assert!(format!("{retry:#}").contains("poison"), "{retry:#}");
         assert_eq!(engine.native_active_session, Some(peer));
         Ok(())

@@ -64,7 +64,7 @@ pub(crate) fn parse_speculative_mode(
         }
         "dmtp" => {
             let k = draft_max.unwrap_or(7);
-            if k < 2 || k > 11 {
+            if !(2..=11).contains(&k) {
                 return Err(ApiError::invalid_request(
                     "speculative.draft_max for dmtp must be in 2..=11",
                 ));

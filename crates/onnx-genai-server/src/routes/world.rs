@@ -1594,30 +1594,27 @@ pub(crate) fn build_world_execution_request(
             .tokenizer
             .encode(params.prompt)
             .map_err(|e| ApiError::invalid_request(format!("failed to tokenize prompt: {e}")))?;
-        if let Some(neg_binding) = &program.negative_prompt_tokens {
-            if !params.negative_prompt.is_empty() || neg_binding.required {
-                let mut neg_tokens =
-                    handle
-                        .tokenizer
-                        .encode(params.negative_prompt)
-                        .map_err(|e| {
-                            ApiError::invalid_request(format!(
-                                "failed to tokenize negative_prompt: {e}"
-                            ))
-                        })?;
-                let pad = ["<pad>", "[PAD]", "<|pad|>", "<|endoftext|>"]
-                    .into_iter()
-                    .find_map(|tok| handle.tokenizer.token_id(tok))
-                    .unwrap_or(0);
-                let target = prompt_tokens.len().max(neg_tokens.len()).max(1);
-                prompt_tokens.resize(target, pad);
-                neg_tokens.resize(target, pad);
-                inputs.push((
-                    neg_binding.name.clone(),
-                    token_input(neg_binding, &neg_tokens)
-                        .map_err(|e| ApiError::invalid_request(format!("{e:#}")))?,
-                ));
-            }
+        if let Some(neg_binding) = &program.negative_prompt_tokens
+            && (!params.negative_prompt.is_empty() || neg_binding.required)
+        {
+            let mut neg_tokens = handle
+                .tokenizer
+                .encode(params.negative_prompt)
+                .map_err(|e| {
+                    ApiError::invalid_request(format!("failed to tokenize negative_prompt: {e}"))
+                })?;
+            let pad = ["<pad>", "[PAD]", "<|pad|>", "<|endoftext|>"]
+                .into_iter()
+                .find_map(|tok| handle.tokenizer.token_id(tok))
+                .unwrap_or(0);
+            let target = prompt_tokens.len().max(neg_tokens.len()).max(1);
+            prompt_tokens.resize(target, pad);
+            neg_tokens.resize(target, pad);
+            inputs.push((
+                neg_binding.name.clone(),
+                token_input(neg_binding, &neg_tokens)
+                    .map_err(|e| ApiError::invalid_request(format!("{e:#}")))?,
+            ));
         }
         inputs.push((
             binding.name.clone(),

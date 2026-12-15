@@ -58,8 +58,7 @@ fn parked_named_cuda_checkpoint_restores_original_capture_bindings() -> anyhow::
     assert_ne!(peer.device_ptrs, before.device_ptrs);
     let error = engine
         .generate_in_session(a, request(vec![0, 1], 1))
-        .err()
-        .expect("generation must not implicitly resume a parked owner");
+        .expect_err("generation must not implicitly resume a parked owner");
     assert!(format!("{error:#}").contains("parked decoder"), "{error:#}");
     let after_refusal = engine.native_cuda_debug_stats().expect("unchanged peer");
     assert_eq!(after_refusal.device_ptrs, peer.device_ptrs);
