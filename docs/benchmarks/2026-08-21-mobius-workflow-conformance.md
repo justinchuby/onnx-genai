@@ -44,7 +44,7 @@ shape transition case. Use the same accepted/evaluated token history for adaptiv
 ## Required instrumentation
 
 The runtime benchmark record consumed by
-[`benchmarks.workflow_performance.compare_performance`](../../benchmarks/workflow_performance.py)
+[`workflow_performance.compare_performance`](2026-08-21-mobius-workflow-conformance/workflow_performance.py)
 contains:
 
 - throughput and unit (`tokens_per_second` or `steps_per_second`);

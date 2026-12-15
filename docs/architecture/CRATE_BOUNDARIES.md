@@ -75,11 +75,12 @@ there is no reason to merge them into a hot path solely to create a dependency.
 
 ## Non-workspace manifests
 
-`bench-seqmajor` and `bench-tokenmajor` are standalone historical experiments.
 Fuzz targets, compile-test fixtures, immutable upstream archives and dated
-benchmark source snapshots are not additional production components. Preserve
-reproducibility and original evidence; do not count or modify archived snapshots
-as live package consumers during a rename.
+benchmark source snapshots (including historical standalone microbenchmarks
+removed from the repository root, such as the former `bench-seqmajor` and
+`bench-tokenmajor` experiments) are not additional production components.
+Preserve reproducibility and original evidence; do not count or modify archived
+snapshots as live package consumers during a rename.
 
 ## Validation
 

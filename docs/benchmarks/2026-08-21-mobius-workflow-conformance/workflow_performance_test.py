@@ -7,7 +7,7 @@ import copy
 
 import pytest
 
-from benchmarks.workflow_performance import compare_performance
+from workflow_performance import compare_performance
 
 
 def _record(*, workflow: bool) -> dict:

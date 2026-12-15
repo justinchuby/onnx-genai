@@ -12,10 +12,10 @@ baseline and avoids comparing different GQA attention kernels.
 For the text-only VLM path, omit `request.image`. The runtime initializes
 `request.image_present=false`, and the false branch supplies empty image features.
 
-Run the native ORT GenAI path:
+Run the native ORT GenAI path (archived under `docs/benchmarks/2026-08-21-mobius-workflow-conformance/`):
 
 ```bash
-python benchmarks/muse/benchmark_native.py \
+python docs/benchmarks/2026-08-21-mobius-workflow-conformance/muse/benchmark_native.py \
   --model artifacts/muse-int4-package \
   --output artifacts/muse-int4-package/native-benchmark.json
 ```
@@ -25,7 +25,7 @@ the runtime revision named in the JSON config. Pass `--runtime-repo` when that
 revision is checked out in a different worktree:
 
 ```bash
-python benchmarks/muse/benchmark_workflow.py \
+python docs/benchmarks/2026-08-21-mobius-workflow-conformance/muse/benchmark_workflow.py \
   --model artifacts/muse-int4-package \
   --runner path/to/profile_native \
   --runtime-repo path/to/onnx-genai \
@@ -37,10 +37,10 @@ The workflow runner must support `--pipeline --backend ort --ep cuda`,
 intentionally leaves the image unset so results remain comparable to the
 published 61.76 tok/s baseline.
 
-Compare equivalent records with the repository-owned release gate:
+Compare generic workflow-conformance records (carrying the `identity` schema expected by `workflow_performance.py`; note that the dated `benchmark_native.py`/`benchmark_workflow.py` runners above emit the older Muse runner JSON format rather than `identity` records):
 
 ```bash
-python -m benchmarks.compare_workflow_performance \
-  --native artifacts/muse-int4-package/native-benchmark.json \
-  --workflow artifacts/muse-int4-package/workflow-benchmark.json
+python docs/benchmarks/2026-08-21-mobius-workflow-conformance/compare_workflow_performance.py \
+  --native path/to/native-conformance-record.json \
+  --workflow path/to/workflow-conformance-record.json
 ```
