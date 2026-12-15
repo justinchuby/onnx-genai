@@ -69,6 +69,8 @@ fn native_logical_len(engine: &Engine, id: SessionId) -> Option<usize> {
 
 mod output_policy;
 mod session_stores;
+#[cfg(all(feature = "native-backend", any(test, feature = "test-output-staging")))]
+use output_policy::TEST_NATIVE_OUTPUT_STAGE_LIMIT;
 use output_policy::preserve_tool_protocol_markers;
 #[cfg(all(test, feature = "native-backend"))]
 pub(crate) use output_policy::with_native_owner_admission_hook;
