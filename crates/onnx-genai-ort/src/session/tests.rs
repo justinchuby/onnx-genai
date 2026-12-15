@@ -204,15 +204,14 @@ fn rejects_unrecognized_ep_names_without_conservative_append() {
 
 #[test]
 fn named_generic_forwards_opaque_provider_options() {
-    let config = onnx_genai_runtime_config::RuntimeConfig::from_fn(|name| match name {
-        "ONNX_GENAI_EP" => Some("openvino".to_owned()),
-        "ONNX_GENAI_EP_OPTIONS" => Some("device_type=GPU,precision=FP16".to_owned()),
-        _ => None,
-    });
-    let ExecutionProviderEntry::Builtin(selection) = &config.execution_providers[0] else {
-        panic!("expected named provider selection");
-    };
-    let resolved = resolve_execution_provider(selection);
+    let mut selection = ep_selection("openvino");
+    selection
+        .options
+        .insert("device_type".to_owned(), "GPU".to_owned());
+    selection
+        .options
+        .insert("precision".to_owned(), "FP16".to_owned());
+    let resolved = resolve_execution_provider(&selection);
     assert_eq!(
         named_provider_options(&resolved),
         vec![("device_type", "GPU"), ("precision", "FP16")]
@@ -226,7 +225,7 @@ fn invalid_plugin_requests_are_preserved_as_session_creation_errors() {
         "ONNX_GENAI_EP" => Some("plugin".to_owned()),
         _ => None,
     });
-    let resolved = resolve_execution_provider_entry(&bare.execution_providers[0], &bare);
+    let resolved = resolve_execution_provider_entry(&bare.execution_providers[0]);
     let error = append_execution_provider(
         &Environment::new("bare-plugin-test").expect("environment"),
         std::ptr::null_mut(),
@@ -237,16 +236,13 @@ fn invalid_plugin_requests_are_preserved_as_session_creation_errors() {
         &["CPUExecutionProvider".to_string()],
     )
     .expect_err("bare plugin without a library must fail instead of disappearing");
-    assert!(
-        error.to_string().contains("ONNX_GENAI_EP_LIBRARY"),
-        "{error}"
-    );
+    assert!(error.to_string().contains("plugin:<library>"), "{error}");
 
     let inline = onnx_genai_runtime_config::RuntimeConfig::from_fn(|name| match name {
         "ONNX_GENAI_EP" => Some("plugin:".to_owned()),
         _ => None,
     });
-    let resolved = resolve_execution_provider_entry(&inline.execution_providers[0], &inline);
+    let resolved = resolve_execution_provider_entry(&inline.execution_providers[0]);
     let error = append_execution_provider(
         &Environment::new("empty-inline-plugin-test").expect("environment"),
         std::ptr::null_mut(),

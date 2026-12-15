@@ -1,53 +1,32 @@
 use onnx_genai_runtime_config::{
-    CudaDevice, ExecutionProviderEntry, IntraOpThreads, RuntimeConfig, runtime_config,
+    CudaDevice, ExecutionProviderEntry, IntraOpThreads, runtime_config,
 };
 
 use super::CudaAttentionMode;
 use super::ep_compat::{ResolvedEp, capability, resolve_execution_provider};
 use super::options::SessionOptions;
-use super::plugin::{
-    invalid_plugin_configuration, plugin_registration_name_from_path, resolve_inline_plugin,
-    resolve_plugin_selection,
-};
+use super::plugin::{invalid_plugin_configuration, resolve_inline_plugin};
 
 pub(super) fn execution_providers_from_env() -> Option<Vec<ResolvedEp>> {
-    let config = runtime_config();
-    let entries = &config.execution_providers;
+    let entries = &runtime_config().execution_providers;
     if entries.is_empty() {
         return None;
     }
     let providers = entries
         .iter()
-        .map(|entry| resolve_execution_provider_entry(entry, config))
+        .map(resolve_execution_provider_entry)
         .collect::<Vec<_>>();
     (!providers.is_empty()).then_some(providers)
 }
 
-pub(super) fn resolve_execution_provider_entry(
-    entry: &ExecutionProviderEntry,
-    config: &RuntimeConfig,
-) -> ResolvedEp {
+pub(super) fn resolve_execution_provider_entry(entry: &ExecutionProviderEntry) -> ResolvedEp {
     match entry {
         ExecutionProviderEntry::Builtin(selection) if selection.name == "plugin" => {
-            match config.ep_library.clone() {
-                Some(library) => {
-                    let registration_name = config
-                        .ep_registration_name
-                        .clone()
-                        .unwrap_or_else(|| plugin_registration_name_from_path(&library));
-                    resolve_plugin_selection(
-                        selection.clone(),
-                        library,
-                        registration_name,
-                        config.ep_options.clone(),
-                        config.ep_device.clone(),
-                    )
-                }
-                None => invalid_plugin_configuration(
-                    selection.clone(),
-                    "Invalid ONNX_GENAI_EP=plugin request: ONNX_GENAI_EP_LIBRARY must name a non-empty plugin library path",
-                ),
-            }
+            invalid_plugin_configuration(
+                selection.clone(),
+                "Invalid bare ONNX_GENAI_EP=plugin request: specify the plugin inline as \
+                 ONNX_GENAI_EP=plugin:<library>[|name=<registration>][|device=<CPU|GPU|NPU>][|opt.<key>=<value>]",
+            )
         }
         ExecutionProviderEntry::Builtin(selection) => resolve_execution_provider(selection),
         ExecutionProviderEntry::Plugin(spec) => resolve_inline_plugin(spec),
