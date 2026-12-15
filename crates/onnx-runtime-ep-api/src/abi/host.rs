@@ -2374,10 +2374,15 @@ pub(super) fn check_compute_status(
     }
     // SAFETY: Plugin statuses in this bridge are created by our CreateStatus callback.
     let boxed = unsafe { Box::from_raw(status.cast::<HostStatus>()) };
+    #[allow(
+        clippy::unnecessary_cast,
+        reason = "OrtErrorCode is u32 on Unix and i32 on Windows MSVC"
+    )]
+    let code = boxed.code as u32;
     Err(EpError::PluginExecutionFailed {
         path: path.to_path_buf(),
         fusion_index,
-        code: boxed.code,
+        code,
         message: boxed.msg.to_string_lossy().into_owned(),
     })
 }
@@ -3873,7 +3878,12 @@ mod tests {
                 } => {
                     assert_eq!(actual_path, path);
                     assert_eq!(fusion_index, 7);
-                    assert_eq!(actual_code, code);
+                    #[allow(
+                        clippy::unnecessary_cast,
+                        reason = "OrtErrorCode is u32 on Unix and i32 on Windows MSVC"
+                    )]
+                    let expected_code = code as u32;
+                    assert_eq!(actual_code, expected_code);
                     assert_eq!(actual_message, message.to_str().unwrap());
                 }
                 other => panic!("raw plugin execution status lost: {other}"),
