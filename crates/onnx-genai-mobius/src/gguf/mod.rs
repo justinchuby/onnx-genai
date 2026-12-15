@@ -15,6 +15,7 @@ mod scaled_dense;
 mod source_values;
 pub use companion::CompanionModelConfig;
 mod dense;
+pub mod dflash;
 mod exaone;
 mod gemma2;
 mod gemma2_companion;
@@ -59,6 +60,27 @@ pub struct BuildOptions {
     pub max_nodes: usize,
     pub max_inline_bytes: usize,
 }
+/// Build the stateless `inject` and fixed-block `draft` ONNX graphs for a
+/// DFlash2 speculative sidecar GGUF, resolving shared `token_embd.weight` and
+/// `output.weight` zero-copy from `trunk_group` when omitted by the sidecar.
+pub fn build_dflash2_sidecar(
+    dflash_group: &AdmittedGgufGroup<'_>,
+    trunk_group: Option<&AdmittedGgufGroup<'_>>,
+    options: BuildOptions,
+) -> Result<crate::models::dflash2::BuiltDFlash2Models> {
+    let facts = dflash::DFlash2Facts::from_indices(
+        &dflash_group.index().index,
+        trunk_group.map(|g| &g.index().index),
+        options.max_layers,
+        options.max_tensors,
+    )?;
+    let limits = crate::builder::Limits {
+        max_nodes: options.max_nodes,
+        max_inline_bytes: options.max_inline_bytes,
+    };
+    crate::models::dflash2::build_dflash2_models(&facts, limits, options.cache_dtype)
+}
+
 /// Build an executable 1-layer Qwen4Exp MTP sidecar graph from an admitted GGUF
 /// (standalone `mtp-Qwen4-*.gguf` or inline `nextn_predict_layers >= 1`).
 pub fn build_qwen4_mtp_sidecar(

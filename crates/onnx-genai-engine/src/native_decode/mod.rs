@@ -2297,6 +2297,13 @@ impl NativeDecodeSession {
             .any(|o| o.name == verify_traces::MTP_HIDDEN_OUTPUT)
     }
 
+    pub(crate) fn has_hidden_tap_output(&self) -> bool {
+        self.session
+            .outputs()
+            .iter()
+            .any(|o| o.name == verify_traces::HIDDEN_TAP_FEATURES_OUTPUT)
+    }
+
     pub(crate) fn has_verify_trace_outputs(&self) -> bool {
         self.has_verify_trajectories()
     }

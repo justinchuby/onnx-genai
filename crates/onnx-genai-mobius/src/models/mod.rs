@@ -5,6 +5,7 @@ mod causal_stack;
 pub mod clip;
 pub mod dense;
 pub mod depthformer;
+pub mod dflash2;
 pub mod embedding;
 pub mod hybrid;
 
