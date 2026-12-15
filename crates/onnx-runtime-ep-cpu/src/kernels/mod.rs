@@ -2930,10 +2930,11 @@ pub fn write_dense_bytes(out: &mut TensorMut, data: &[u8]) -> Result<()> {
         // validated output view describes `n * esize` writable, contiguous bytes
         // starting at `origin`, bounds-checked against the backing allocation by
         // the owning EP (ep-api safety invariant #1). `data.len()` was checked to
-        // equal `n * esize` above, so every byte is written exactly once, and
-        // `data` is a caller-owned buffer distinct from the output allocation.
-        let dst = unsafe { std::slice::from_raw_parts_mut(origin, n * esize) };
-        dst.copy_from_slice(data);
+        // equal `n * esize` above, and writing through raw pointers avoids
+        // requiring `origin` to be pre-initialized (e.g. fresh `HostAllocator` memory).
+        unsafe {
+            std::ptr::copy_nonoverlapping(data.as_ptr(), origin, data.len());
+        }
         return Ok(());
     }
     let strides = out.strides;
