@@ -11,7 +11,7 @@
 //!    the 5-layer dense DFlash2 Transformer + dynamic local causal conv +
 //!    cache-aware non-causal GQA attention + shared LM head + native `TopK(16)`
 //!    + `selector_hidden`, returning only ~9 KiB (`cand_vals`, `cand_ids`,
-//!    `gate`) for the exact 5 us CPU greedy bilinear lattice walk.
+//!      `gate`) for the exact 5 us CPU greedy bilinear lattice walk.
 
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -84,7 +84,7 @@ impl SelectorTable {
         let (storage, expected_bytes) = match (view.packed_format, view.dtype) {
             (Some("gguf:q8_0") | Some("gguf.q8_0") | Some("q8_0"), _) => {
                 anyhow::ensure!(
-                    rank % 32 == 0,
+                    rank.is_multiple_of(32),
                     "Q8_0 selector table '{tensor_name}' rank ({rank}) must be a multiple of 32"
                 );
                 let blocks_per_row = rank / 32;
@@ -703,8 +703,8 @@ impl DFlash2Runner {
             if base_pos < swa {
                 // Linear prefix [0 .. base_pos) lives in slots 0..base_pos <= active_ctx.
                 let min_valid = q_pos.saturating_sub(swa.saturating_sub(1));
-                for slot in min_valid..base_pos {
-                    row[slot] = 0.0;
+                if min_valid < base_pos {
+                    row[min_valid..base_pos].fill(0.0);
                 }
             } else {
                 // Full ring buffer (`active_ctx == swa`).

@@ -144,7 +144,6 @@ fn build_encoder_graph(facts: &Eagle3Facts, limits: Limits) -> Result<Graph> {
     }
     let fc = Linear::new(Parameter::new(facts.fc.clone()), None, DataType::Float32)?;
     let g_embd = fc.forward(&mut op, cur)?;
-    drop(op);
     graph.output("g_embeddings", &g_embd)?;
     graph.finish()
 }
@@ -366,7 +365,6 @@ fn build_decoder_graph(
         v_cur
     };
 
-    drop(op);
     graph.output("prenorm", &prenorm)?;
     graph.output("present_k", &present_k)?;
     graph.output("present_v", &present_v)?;

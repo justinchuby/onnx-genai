@@ -119,11 +119,13 @@ pub(super) fn stats<A: PooledBacking>(pool: &Arc<Mutex<Recycler<A>>>) -> PoolSta
     pool.lock().map(|guard| guard.stats).unwrap_or_default()
 }
 
+type RecycleHandle<A> = (Weak<Mutex<Recycler<A>>>, usize, SlotLifetime);
+
 /// A tensor's guard returns its allocation only when the last view drops.
 /// Neither reset nor a surviving state snapshot keeps the pool alive.
 pub(super) struct PooledBuffer<A: PooledBacking> {
     allocation: Option<A>,
-    recycle: Option<(Weak<Mutex<Recycler<A>>>, usize, SlotLifetime)>,
+    recycle: Option<RecycleHandle<A>>,
 }
 
 impl<A: PooledBacking> PooledBuffer<A> {
@@ -211,12 +213,12 @@ impl<A: PooledBacking> Drop for PooledBuffer<A> {
         let Ok(mut state) = pool.lock() else {
             return;
         };
-        if lifetime == SlotLifetime::StepTransient {
-            if let Some((_, count)) = state.transient_leases.get_mut(&slot) {
-                *count = count.saturating_sub(1);
-                if *count == 0 {
-                    state.transient_leases.remove(&slot);
-                }
+        if lifetime == SlotLifetime::StepTransient
+            && let Some((_, count)) = state.transient_leases.get_mut(&slot)
+        {
+            *count = count.saturating_sub(1);
+            if *count == 0 {
+                state.transient_leases.remove(&slot);
             }
         }
         if let std::collections::hash_map::Entry::Vacant(entry) = state.spare.entry(slot) {

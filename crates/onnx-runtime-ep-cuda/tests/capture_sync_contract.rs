@@ -490,11 +490,12 @@ fn production_async_pagein_reaches_cuda_stream_wait() {
         source
     };
 
-    let provider = read_production("provider.rs");
+    let provider = read_production("provider/execution_provider.rs");
     let weight_paging = read_production("weight_paging.rs");
     let runtime = read_production("runtime.rs");
 
-    let provider_copy = single_named_function(&provider, "copy_async", "provider.rs");
+    let provider_copy =
+        single_named_function(&provider, "copy_async", "provider/execution_provider.rs");
     let provider_copy = code_only(provider_copy.body);
     assert!(
         calls_method(&provider_copy, "htod_async")
@@ -510,7 +511,8 @@ fn production_async_pagein_reaches_cuda_stream_wait() {
         "CudaWeightPage::upload_async_inner must enqueue H2D and record its copy-stream fence"
     );
 
-    let provider_wait = single_named_function(&provider, "wait_fence", "provider.rs");
+    let provider_wait =
+        single_named_function(&provider, "wait_fence", "provider/execution_provider.rs");
     assert!(
         calls_method(&code_only(provider_wait.body), "compute_wait_fence"),
         "CudaExecutionProvider::wait_fence must dispatch to CudaRuntime::compute_wait_fence"
