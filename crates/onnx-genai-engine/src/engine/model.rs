@@ -769,6 +769,138 @@ impl Engine {
         )
     }
 
+    /// Pre-compile plugin/Metal pipelines (single-token decode, device
+    /// `SampleLogits`, common interactive prefill buckets, and active
+    /// speculative verify/sidecar shapes) at startup so the first user request
+    /// avoids `MTLCompilerService` runtime JIT stalls and desktop UI hitches.
+    ///
+    /// Individual warmup probe failures are logged as warnings, while final
+    /// post-warmup state reset errors are returned so callers never publish an
+    /// engine with dirty KV/recurrent state.
+    ///
+    /// No-op for CPU/ORT/CUDA engines or when `ONNX_GENAI_SKIP_WARMUP=1`.
+    pub fn warmup_plugin_pipelines(&mut self) -> anyhow::Result<()> {
+        if std::env::var_os("ONNX_GENAI_SKIP_WARMUP").as_deref() == Some(std::ffi::OsStr::new("1"))
+        {
+            return Ok(());
+        }
+        #[cfg(feature = "native-backend")]
+        {
+            let started = std::time::Instant::now();
+            let Some(native) = self.native_session.as_mut() else {
+                return Ok(());
+            };
+            if !native.has_plugin_fused() {
+                return Ok(());
+            }
+            tracing::info!("warming plugin/Metal decode, sampler, and prefill pipelines");
+            let max_ctx = self
+                .context_limit
+                .map_or(usize::MAX, std::num::NonZeroUsize::get);
+            let vocab_bound = self
+                .tokenizer
+                .as_ref()
+                .map_or(1024, |t| t.contiguous_token_id_prefix_len())
+                .max(1);
+            // Use diverse token IDs across the vocabulary so MoE routers touch
+            // a broad set of experts during startup warmup, prefaulting mmapped
+            // expert weights before HTTP binds instead of triggering a cold
+            // demand-paging stall on the first interactive user prompt.
+            let diverse_tokens = |len: usize| -> Vec<crate::TokenId> {
+                (0..len)
+                    .map(|i| {
+                        ((i.wrapping_mul(997).wrapping_add(17)) % vocab_bound) as crate::TokenId
+                    })
+                    .collect()
+            };
+            // 1. Warm S=1 decode (greedy + stochastic device SampleLogits).
+            native.reset()?;
+            if let Err(err) = crate::decode::DecodeBackend::decode_argmax(
+                native,
+                &[(17 % vocab_bound) as crate::TokenId],
+                0,
+            ) {
+                tracing::warn!(error = %err, "startup plugin warmup S=1 greedy failed");
+            } else if max_ctx >= 2 {
+                let sample_params = onnx_genai_ort::DeviceSampleParams {
+                    temperature: 0.8,
+                    top_k: 40,
+                    top_p: 0.95,
+                    min_p: 0.05,
+                    greedy: false,
+                    rng_value: 0.5,
+                    temperature_last: true,
+                };
+                if let Err(err) = native.decode_single_sampled(
+                    (41 % vocab_bound) as crate::TokenId,
+                    1,
+                    &sample_params,
+                ) {
+                    tracing::warn!(error = %err, "startup plugin warmup S=1 device sampler failed");
+                }
+            }
+            // 2. Warm common interactive padded prefill buckets (`32`, `64`).
+            if native.supports_padded_prefill_buckets() {
+                for &bucket in &[32usize, 64] {
+                    if bucket > max_ctx {
+                        continue;
+                    }
+                    native.reset()?;
+                    let tokens = diverse_tokens(bucket);
+                    if let Err(err) = native.decode_next_logits(&tokens, 0) {
+                        tracing::warn!(
+                            bucket,
+                            error = %err,
+                            "startup plugin warmup prefill bucket failed"
+                        );
+                    }
+                }
+            }
+            // 3. Warm trunk verify batch + MTP sidecar shapes when loaded.
+            let verify_k = match &self.speculative_mode {
+                SpeculativeMode::GgufMtp { draft_max }
+                | SpeculativeMode::DFlash2 { draft_max }
+                | SpeculativeMode::Dmtp { draft_max }
+                | SpeculativeMode::GgufEagle3 { draft_max } => Some(*draft_max),
+                _ => None,
+            };
+            if let Some(k) = verify_k
+                && native.has_verify_trajectories()
+                && 32 + 1 + k <= max_ctx
+            {
+                native.reset()?;
+                let seed_prefill = diverse_tokens(28);
+                if native.decode_next_logits(&seed_prefill, 0).is_ok() {
+                    let past = native.current_len();
+                    let verify_tokens = diverse_tokens(1 + k);
+                    if let Err(err) = native.decode_verify(&verify_tokens, past) {
+                        tracing::warn!(
+                            verify_width = 1 + k,
+                            error = %err,
+                            "startup plugin warmup verify width failed"
+                        );
+                    }
+                }
+            }
+            native
+                .reset()
+                .context("reset trunk decoder state after startup plugin warmup")?;
+            if let Some(mtp) = self.proposer_pool.lock().ok().and_then(|pool| pool.mtp())
+                && let Ok(mut guard) = mtp.lock()
+            {
+                let k = verify_k.unwrap_or(3);
+                guard
+                    .warmup_pipelines(k, vocab_bound, max_ctx)
+                    .context("reset/warmup MTP sidecar state during startup warmup")?;
+            }
+            tracing::info!(
+                elapsed_ms = started.elapsed().as_millis() as u64,
+                "plugin/Metal pipeline warmup complete"
+            );
+        }
+        Ok(())
+    }
+
     /// Hot-switch the Engine's default speculative strategy without reloading
     /// the trunk weights (< 1 ms).
     pub fn set_active_speculative_mode(

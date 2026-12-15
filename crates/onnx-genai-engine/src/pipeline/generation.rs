@@ -541,9 +541,39 @@ impl<'a, 'c, B: DecodeLoopBackend + ?Sized> GenerationNodeHost<'a, 'c, B> {
                     .initial_progress(context_len, self.state.prefix_cache_hit_len),
             )?;
         }
-        self.pending_forward = Some(if uses_producer {
+        struct ClearPrefillProgress<'a, B: DecodeLoopBackend + ?Sized>(&'a mut B, bool);
+        impl<B: DecodeLoopBackend + ?Sized> Drop for ClearPrefillProgress<'_, B> {
+            fn drop(&mut self) {
+                if self.1 {
+                    self.0.set_prefill_progress(None);
+                }
+            }
+        }
+        let progress_scope = first_forward
+            .then_some(self.control)
+            .flatten()
+            .map(|control| {
+                let initial = self
+                    .state
+                    .clock
+                    .initial_progress(context_len, self.state.prefix_cache_hit_len);
+                crate::decode_loop::PrefillProgressScope {
+                    total: context_len,
+                    cache: self.state.prefix_cache_hit_len,
+                    base_processed: initial.processed,
+                    base_elapsed: initial.elapsed,
+                    started: std::time::Instant::now(),
+                    control: control.clone(),
+                }
+            });
+        let installed = progress_scope.is_some();
+        if let Some(scope) = progress_scope {
+            self.backend.set_prefill_progress(Some(scope));
+        }
+        let guard = ClearPrefillProgress(&mut *self.backend, installed);
+        let forward_result = if uses_producer {
             let mut backend = WorkflowInputBackend {
-                backend: &mut *self.backend,
+                backend: guard.0,
                 component: request.component,
                 bindings: request.inputs,
                 values: request.values,
@@ -551,10 +581,12 @@ impl<'a, 'c, B: DecodeLoopBackend + ?Sized> GenerationNodeHost<'a, 'c, B> {
             };
             // Device loops cannot reuse the previous producer's embeddings. The ordinary
             // logits path uses this exact invocation's inputs and canonical token policy.
-            forward_step(&mut backend, self.state, self.options, self.chain)?
+            forward_step(&mut backend, self.state, self.options, self.chain)
         } else {
-            forward_step(self.backend, self.state, self.options, self.chain)?
-        });
+            forward_step(guard.0, self.state, self.options, self.chain)
+        };
+        drop(guard);
+        self.pending_forward = Some(forward_result?);
         if let Some(control) = self.control {
             control.check(super::GenerationBoundary::AfterDecoderForward)?;
             if first_forward && let Some(sample) = self.state.clock.snapshot() {

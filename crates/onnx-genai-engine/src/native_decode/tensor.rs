@@ -547,15 +547,16 @@ fn topk_min_heap_f32(row: &[f32], k: usize, scale: Option<f32>) -> Vec<(f32, usi
     heap
 }
 
-/// Apply `TopP -> MinP -> (optional Temperature if temperature_last) -> sample_categorical`
-/// to descending-sorted candidate `(logit, token_id)` pairs.
-fn finish_sorted_candidates(
+/// Compute normalized `(token_id, weight)` survivors for `TopP -> MinP ->
+/// (optional Temperature if temperature_last)` from descending-sorted `(logit, id)` pairs.
+/// Survivors are returned sorted by ascending `token_id`.
+fn sorted_candidate_survivors(
     candidates: &[(f32, usize)],
     full_exp_sum: Option<f32>,
     params: &onnx_genai_ort::DeviceSampleParams,
-) -> TokenId {
+) -> Vec<(TokenId, f32)> {
     if candidates.is_empty() {
-        return 0;
+        return Vec::new();
     }
     let max_v = candidates[0].0;
     let weights: Vec<f32> = candidates.iter().map(|&(v, _)| (v - max_v).exp()).collect();
@@ -588,31 +589,300 @@ fn finish_sorted_candidates(
     }
     if params.temperature_last && params.temperature != 1.0 {
         let t = params.temperature;
-        let max_s = survivors[0].1 / t;
+        // Subtract max logit BEFORE dividing by `t` so tiny temperatures
+        // (e.g. `1e-37`) never overflow to `inf - inf = NaN`.
+        let max_logit = survivors[0].1;
         for item in &mut survivors {
-            item.2 = (item.1 / t - max_s).exp();
+            item.2 = ((item.1 - max_logit) / t).exp();
         }
     }
     // Sort survivors by ascending token ID to match `sample_categorical`.
     survivors.sort_unstable_by_key(|&(id, _, _)| id);
-    let final_sum: f32 = survivors.iter().map(|&(_, _, w)| w).sum();
-    let target = params.rng_value.clamp(0.0, 1.0);
+    survivors
+        .into_iter()
+        .map(|(id, _, w)| (id as TokenId, w))
+        .collect()
+}
+
+fn draw_from_weights(survivors: &[(TokenId, f32)], rng_value: f32) -> TokenId {
+    let final_sum: f32 = survivors.iter().map(|&(_, w)| w).sum();
+    let target = rng_value.clamp(0.0, 1.0);
     if final_sum > 0.0 {
         let mut cum = 0.0_f32;
-        for &(id, _, w) in &survivors {
+        for &(id, w) in survivors {
             cum += w / final_sum;
             if target < cum {
-                return id as TokenId;
+                return id;
             }
         }
     }
-    survivors.last().map_or(0, |&(id, _, _)| id as TokenId)
+    survivors.last().map_or(0, |&(id, _)| id)
+}
+
+/// Apply `TopP -> MinP -> (optional Temperature if temperature_last) -> sample_categorical`
+/// to descending-sorted candidate `(logit, token_id)` pairs.
+fn finish_sorted_candidates(
+    candidates: &[(f32, usize)],
+    full_exp_sum: Option<f32>,
+    params: &onnx_genai_ort::DeviceSampleParams,
+) -> TokenId {
+    let survivors = sorted_candidate_survivors(candidates, full_exp_sum, params);
+    draw_from_weights(&survivors, params.rng_value)
+}
+
+/// Sparse surviving `(token_id, unnormalized_weight)` list for portable
+/// stochastic sampling, or `None` for full-vocab pure temperature (handled
+/// zero-allocation by callers).
+fn filtered_survivors_f32(
+    row: &[f32],
+    params: &onnx_genai_ort::DeviceSampleParams,
+) -> Option<Vec<(TokenId, f32)>> {
+    use std::cmp::Ordering;
+    let vocab = row.len();
+    if vocab == 0 {
+        return Some(Vec::new());
+    }
+    let pre_scale =
+        (!params.temperature_last && params.temperature != 1.0).then_some(params.temperature);
+
+    if params.top_k > 0 && params.top_k < vocab {
+        let k = params.top_k;
+        let sorted = if k <= MAX_FAST_SAMPLE_TOP_K {
+            topk_min_heap_f32(row, k, pre_scale)
+        } else {
+            let mut pairs: Vec<(f32, usize)> = row
+                .iter()
+                .enumerate()
+                .map(|(i, &raw)| (pre_scale.map_or(raw, |t| raw / t), i))
+                .collect();
+            let cmp = |a: &(f32, usize), b: &(f32, usize)| {
+                b.0.partial_cmp(&a.0)
+                    .unwrap_or(Ordering::Equal)
+                    .then_with(|| a.1.cmp(&b.1))
+            };
+            pairs.select_nth_unstable_by(k - 1, cmp);
+            pairs.truncate(k);
+            pairs.sort_unstable_by(cmp);
+            pairs
+        };
+        return Some(sorted_candidate_survivors(&sorted, None, params));
+    }
+
+    if params.top_p >= 1.0 && params.min_p <= 0.0 {
+        return None;
+    }
+
+    if params.top_p >= 1.0 && params.min_p > 0.0 {
+        let max_v = row
+            .iter()
+            .copied()
+            .map(|v| pre_scale.map_or(v, |t| v / t))
+            .fold(f32::NEG_INFINITY, f32::max);
+        let mp = params.min_p.min(1.0);
+        let logit_floor = max_v + mp.ln() - 1e-4;
+        let mut exp_sum = 0.0_f32;
+        let mut filtered: Vec<(f32, usize)> = Vec::new();
+        for (i, &raw) in row.iter().enumerate() {
+            let v = pre_scale.map_or(raw, |t| raw / t);
+            exp_sum += (v - max_v).exp();
+            if v >= logit_floor {
+                filtered.push((v, i));
+            }
+        }
+        let thresh = mp * (1.0 / exp_sum);
+        let mut survivors: Vec<(usize, f32, f32)> = filtered
+            .into_iter()
+            .filter_map(|(v, i)| {
+                let w = (v - max_v).exp();
+                let prob = w / exp_sum;
+                (prob >= thresh || v == max_v).then_some((i, v, w))
+            })
+            .collect();
+        if params.temperature_last && params.temperature != 1.0 {
+            let t = params.temperature;
+            for item in &mut survivors {
+                item.2 = ((item.1 - max_v) / t).exp();
+            }
+        }
+        return Some(
+            survivors
+                .into_iter()
+                .map(|(id, _, w)| (id as TokenId, w))
+                .collect(),
+        );
+    }
+
+    let probe_k = MAX_FAST_SAMPLE_TOP_K.min(vocab);
+    let top_probe = topk_min_heap_f32(row, probe_k, pre_scale);
+    let max_v = top_probe[0].0;
+    let full_exp_sum: f32 = row
+        .iter()
+        .copied()
+        .map(|raw| (pre_scale.map_or(raw, |t| raw / t) - max_v).exp())
+        .sum();
+    if full_exp_sum > 0.0 {
+        let mut cum = 0.0_f32;
+        for &(v, _) in &top_probe {
+            cum += (v - max_v).exp() / full_exp_sum;
+            if cum >= params.top_p {
+                return Some(sorted_candidate_survivors(
+                    &top_probe,
+                    Some(full_exp_sum),
+                    params,
+                ));
+            }
+        }
+    }
+    let mut all: Vec<(f32, usize)> = row
+        .iter()
+        .enumerate()
+        .map(|(i, &raw)| (pre_scale.map_or(raw, |t| raw / t), i))
+        .collect();
+    all.sort_unstable_by(|a, b| {
+        b.0.partial_cmp(&a.0)
+            .unwrap_or(Ordering::Equal)
+            .then_with(|| a.1.cmp(&b.1))
+    });
+    Some(sorted_candidate_survivors(&all, Some(full_exp_sum), params))
+}
+
+/// Outcome of lossless Dirac stochastic speculative verification for one
+/// deterministic draft token `d_i` against target logits `row`:
+/// - Accepts `d_i` with exact target probability `p(d_i)`.
+/// - On rejection, resamples `bonus` from the exact residual distribution
+///   `p'(x) = p(x) / (1 - p(d_i))` for `x != d_i`.
+///
+/// Proof of exactness:
+/// `P(emit = d_i) = p(d_i)` and for `x != d_i`,
+/// `P(emit = x) = (1 - p(d_i)) * p(x) / (1 - p(d_i)) = p(x)`.
+pub(crate) enum StochasticVerifyOutcome {
+    Accepted,
+    Rejected { bonus: TokenId },
+}
+
+pub(crate) fn verify_draft_stochastic_f32(
+    row: &[f32],
+    draft_token: TokenId,
+    params: &onnx_genai_ort::DeviceSampleParams,
+    accept_draw: f32,
+    resample_draw: f32,
+) -> StochasticVerifyOutcome {
+    if params.greedy
+        || params.temperature <= 0.0
+        || (params.top_k == 1 && (params.temperature_last || params.temperature == 1.0))
+    {
+        let target = sample_greedy(row);
+        return if target == draft_token {
+            StochasticVerifyOutcome::Accepted
+        } else {
+            StochasticVerifyOutcome::Rejected { bonus: target }
+        };
+    }
+
+    let accept_u = accept_draw.clamp(0.0, 1.0);
+    if let Some(survivors) = filtered_survivors_f32(row, params) {
+        let total: f32 = survivors.iter().map(|&(_, w)| w).sum();
+        if !total.is_finite() || total <= 0.0 {
+            let fallback = draw_from_weights(&survivors, resample_draw);
+            return if fallback == draft_token {
+                StochasticVerifyOutcome::Accepted
+            } else {
+                StochasticVerifyOutcome::Rejected { bonus: fallback }
+            };
+        }
+        let draft_w: f32 = survivors
+            .iter()
+            .find(|&&(id, _)| id == draft_token)
+            .map_or(0.0, |&(_, w)| w);
+        let p_d = draft_w / total;
+        if accept_u < p_d {
+            return StochasticVerifyOutcome::Accepted;
+        }
+        // Sum strictly over `id != draft_token` to avoid float cancellation when p_d ≈ 1.
+        let rem_sum: f32 = survivors
+            .iter()
+            .filter(|&&(id, _)| id != draft_token)
+            .map(|&(_, w)| w)
+            .sum();
+        if !rem_sum.is_finite() || rem_sum <= 0.0 {
+            return StochasticVerifyOutcome::Accepted;
+        }
+        let target = resample_draw.clamp(0.0, 1.0);
+        let mut cum = 0.0_f32;
+        let mut last_other = draft_token;
+        for &(id, w) in &survivors {
+            if id == draft_token {
+                continue;
+            }
+            last_other = id;
+            cum += w / rem_sum;
+            if target < cum {
+                return StochasticVerifyOutcome::Rejected { bonus: id };
+            }
+        }
+        return StochasticVerifyOutcome::Rejected { bonus: last_other };
+    }
+
+    // Pure full-vocab temperature (O(V), zero allocation).
+    let scale = (params.temperature != 1.0).then_some(params.temperature);
+    let max_v = row
+        .iter()
+        .copied()
+        .map(|v| scale.map_or(v, |t| v / t))
+        .fold(f32::NEG_INFINITY, f32::max);
+    let mut exp_sum = 0.0_f32;
+    let mut draft_w = 0.0_f32;
+    for (i, &raw) in row.iter().enumerate() {
+        let w = (scale.map_or(raw, |t| raw / t) - max_v).exp();
+        exp_sum += w;
+        if i as TokenId == draft_token {
+            draft_w = w;
+        }
+    }
+    if !exp_sum.is_finite() || exp_sum <= 0.0 {
+        let target = sample_greedy(row);
+        return if target == draft_token {
+            StochasticVerifyOutcome::Accepted
+        } else {
+            StochasticVerifyOutcome::Rejected { bonus: target }
+        };
+    }
+    if accept_u < draft_w / exp_sum {
+        return StochasticVerifyOutcome::Accepted;
+    }
+    let rem_sum: f32 = row
+        .iter()
+        .enumerate()
+        .filter(|&(i, _)| i as TokenId != draft_token)
+        .map(|(_, &raw)| (scale.map_or(raw, |t| raw / t) - max_v).exp())
+        .sum();
+    if !rem_sum.is_finite() || rem_sum <= 0.0 {
+        return StochasticVerifyOutcome::Accepted;
+    }
+    let target = resample_draw.clamp(0.0, 1.0);
+    let mut cum = 0.0_f32;
+    let mut last_other = draft_token;
+    for (i, &raw) in row.iter().enumerate() {
+        let id = i as TokenId;
+        if id == draft_token {
+            continue;
+        }
+        last_other = id;
+        cum += (scale.map_or(raw, |t| raw / t) - max_v).exp() / rem_sum;
+        if target < cum {
+            return StochasticVerifyOutcome::Rejected { bonus: id };
+        }
+    }
+    StochasticVerifyOutcome::Rejected { bonus: last_other }
 }
 
 /// Zero-copy sampler over a finite `f32` logits row supporting both
 /// `llama.cpp` default (`temperature_last == true`) and `TemperatureFirst`
 /// orders, with bounded `top_k` or full-vocab `top_k == 0`.
-fn sample_slice_f32(row: &[f32], params: &onnx_genai_ort::DeviceSampleParams) -> TokenId {
+pub(crate) fn sample_slice_f32(
+    row: &[f32],
+    params: &onnx_genai_ort::DeviceSampleParams,
+) -> TokenId {
     use std::cmp::Ordering;
     let vocab = row.len();
     if vocab == 0 {
@@ -704,9 +974,8 @@ fn sample_slice_f32(row: &[f32], params: &onnx_genai_ort::DeviceSampleParams) ->
             .collect();
         if params.temperature_last && params.temperature != 1.0 {
             let t = params.temperature;
-            let max_s = max_v / t;
             for item in &mut survivors {
-                item.2 = (item.1 / t - max_s).exp();
+                item.2 = ((item.1 - max_v) / t).exp();
             }
         }
         let final_sum: f32 = survivors.iter().map(|&(_, _, w)| w).sum();
@@ -881,6 +1150,80 @@ mod sample_logits_tests {
             temperature_last: true,
         };
         assert!(sample_logits_tensor(&nan_tensor, &params).is_err());
+    }
+
+    #[test]
+    fn verify_draft_stochastic_preserves_exact_target_distribution() {
+        let logits = vec![2.4_f32, 2.0, 1.3, 0.2, -0.5, -2.0];
+        for (top_k, top_p, min_p, temperature_last) in [
+            (4usize, 0.95_f32, 0.05_f32, true),
+            (4usize, 0.95_f32, 0.05_f32, false),
+            (0usize, 1.0_f32, 0.0_f32, false),
+            (0usize, 0.9_f32, 0.0_f32, true),
+        ] {
+            let params = onnx_genai_ort::DeviceSampleParams {
+                temperature: 0.8,
+                top_k,
+                top_p,
+                min_p,
+                greedy: false,
+                rng_value: 0.0,
+                temperature_last,
+            };
+            // Reference empirical distribution via dense 1D midpoint grid over sample_slice_f32.
+            let grid = 200usize;
+            let mut ref_probs = vec![0.0_f64; logits.len()];
+            for g in 0..grid {
+                let u = (g as f32 + 0.5) / grid as f32;
+                let mut p = params;
+                p.rng_value = u;
+                ref_probs[sample_slice_f32(&logits, &p) as usize] += 1.0 / grid as f64;
+            }
+            // Test every possible draft token (including truncated-out low-prob token 5).
+            for draft in [0u32, 1, 2, 5] {
+                let mut got_probs = vec![0.0_f64; logits.len()];
+                let n = 100usize;
+                for i in 0..n {
+                    let u_acc = (i as f32 + 0.5) / n as f32;
+                    for j in 0..n {
+                        let u_res = (j as f32 + 0.5) / n as f32;
+                        let emitted = match verify_draft_stochastic_f32(
+                            &logits, draft, &params, u_acc, u_res,
+                        ) {
+                            StochasticVerifyOutcome::Accepted => draft,
+                            StochasticVerifyOutcome::Rejected { bonus } => bonus,
+                        };
+                        got_probs[emitted as usize] += 1.0 / (n * n) as f64;
+                    }
+                }
+                for tok in 0..logits.len() {
+                    assert!(
+                        (got_probs[tok] - ref_probs[tok]).abs() < 0.02,
+                        "distribution drift for tok={tok} draft={draft} top_k={top_k} top_p={top_p}: got={} ref={}",
+                        got_probs[tok],
+                        ref_probs[tok]
+                    );
+                }
+            }
+        }
+
+        // Tiny temperature (`1e-37`) must never overflow to NaN or emit a
+        // token that `sample_slice_f32` never selects.
+        let extreme_logits = vec![10.0_f32, 40.0, 50.0];
+        let extreme_params = onnx_genai_ort::DeviceSampleParams {
+            temperature: 1e-37,
+            top_k: 2,
+            top_p: 1.0,
+            min_p: 0.0,
+            greedy: false,
+            rng_value: 0.5,
+            temperature_last: true,
+        };
+        assert_eq!(sample_slice_f32(&extreme_logits, &extreme_params), 2);
+        assert!(matches!(
+            verify_draft_stochastic_f32(&extreme_logits, 2, &extreme_params, 0.5, 0.5),
+            StochasticVerifyOutcome::Accepted
+        ));
     }
 }
 

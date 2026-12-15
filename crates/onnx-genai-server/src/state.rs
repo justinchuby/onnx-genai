@@ -1371,7 +1371,7 @@ fn build_selected_handle(
         EngineDriver::start(
             move || {
                 control.check(onnx_genai_engine::ModelLoadPhase::LoadSession)?;
-                let engine = match prepared {
+                let mut engine = match prepared {
                     Some(prepared) => Engine::from_prepared_with_memory_authority_provider(
                         prepared,
                         engine_config,
@@ -1388,6 +1388,7 @@ fn build_selected_handle(
                 // rather than accepting it and silently falling back to per-request
                 // decoding. This runs beside the engine before readiness is reported.
                 enforce_requested_max_batch(&engine, configured_max_batch)?;
+                engine.warmup_plugin_pipelines()?;
                 let fim_config = engine.fim_config().cloned();
                 Ok((engine, fim_config))
             },
@@ -1399,7 +1400,7 @@ fn build_selected_handle(
         EngineDriver::start_workers(
             move || {
                 control.check(onnx_genai_engine::ModelLoadPhase::LoadSession)?;
-                let engine = match prepared {
+                let mut engine = match prepared {
                     Some(prepared) => Engine::from_prepared_with_memory_authority_provider(
                         prepared,
                         engine_config.clone(),
@@ -1415,6 +1416,7 @@ fn build_selected_handle(
                 };
                 control.check(onnx_genai_engine::ModelLoadPhase::PublishModel)?;
                 enforce_requested_max_batch(&engine, configured_max_batch)?;
+                engine.warmup_plugin_pipelines()?;
                 let fim_config = engine.fim_config().cloned();
                 let proposed = match engine.decode_backend() {
                     onnx_genai_engine::EngineDecodeBackend::Ort => engine

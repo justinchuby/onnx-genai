@@ -1412,17 +1412,38 @@ impl<'a> NativeSpeculativeDriver<'a> {
             crate::execution_metrics::ExecutionClass::Speculative
         });
         let use_single_forward = self.can_use_single_forward_verify(options, chain)?;
-        let mut base_logits = if first_forward && use_single_forward {
-            self.session
-                .decode_next_logits(pending, past)?
-                .pop()
-                .context("native speculative prefill produced no base logits")?
-        } else {
-            self.session
-                .decode(pending, past)?
-                .pop()
-                .context("native speculative decode produced no base logits")?
-        };
+        let progress_scope = first_forward.then_some(control).flatten().map(|control| {
+            let initial = state
+                .clock
+                .initial_progress(prompt_len, state.prefix_cache_hit_len);
+            crate::decode_loop::PrefillProgressScope {
+                total: prompt_len,
+                cache: state.prefix_cache_hit_len,
+                base_processed: initial.processed,
+                base_elapsed: initial.elapsed,
+                started: std::time::Instant::now(),
+                control: control.clone(),
+            }
+        });
+        let mut base_logits = self
+            .session
+            .with_prefill_progress(progress_scope, |session| {
+                if first_forward && use_single_forward {
+                    session
+                        .decode_next_logits(pending, past)
+                        .and_then(|mut batch| {
+                            batch
+                                .pop()
+                                .context("native speculative prefill produced no base logits")
+                        })
+                } else {
+                    session.decode(pending, past).and_then(|mut batch| {
+                        batch
+                            .pop()
+                            .context("native speculative decode produced no base logits")
+                    })
+                }
+            })?;
         anyhow::ensure!(
             !base_logits.is_empty(),
             "native speculative target returned an empty logits vocabulary for its base forward; export nonempty next-token logits"
@@ -1535,7 +1556,21 @@ impl<'a> NativeSpeculativeDriver<'a> {
                 }
                 _ => {}
             }
-            let token = sample_greedy(&base_logits);
+            let token = if options.selects_greedily() {
+                sample_greedy(&base_logits)
+            } else {
+                let params = onnx_genai_ort::DeviceSampleParams {
+                    temperature: options.temperature,
+                    top_k: options.top_k,
+                    top_p: options.top_p,
+                    min_p: options.min_p,
+                    greedy: false,
+                    rng_value: state.rng.value_for(options),
+                    temperature_last: crate::processors::device_portable_temperature_last(chain)
+                        .unwrap_or(false),
+                };
+                crate::native_decode::sample_slice_f32(&base_logits, &params)
+            };
             if let Some(reason) = commit_selected_token(
                 crate::decode_loop::SelectionObservation::Immediate,
                 state,
@@ -2081,9 +2116,15 @@ impl<'a> NativeSpeculativeDriver<'a> {
         options: &GenerateOptions,
         chain: &ProcessorChain,
     ) -> anyhow::Result<bool> {
+        let sampling_ok = if options.selects_greedily() {
+            chain.supports_raw_greedy_speculation()
+        } else {
+            crate::processors::device_sampling_plan(chain, options, false, false, true)
+                == crate::processors::DeviceSamplingPlan::Sampled
+        };
         Ok(self.session.has_verify_trajectories()
             && self.session.batch_verification_is_admitted()?
-            && chain.supports_raw_greedy_speculation()
+            && sampling_ok
             && options.top_logprobs.is_none()
             && matches!(
                 self.execution.proposer,
@@ -2237,8 +2278,22 @@ impl<'a> NativeSpeculativeDriver<'a> {
                 .clock
                 .begin_forward(prompt_len, state.prefix_cache_hit_len);
             let t0 = phase_profile.then(std::time::Instant::now);
-            let token = crate::decode::DecodeBackend::decode_argmax(self.session, &[anchor], base)?
-                .context("native single-forward fallback produced no argmax token")?;
+            let token = if options.selects_greedily() {
+                crate::decode::DecodeBackend::decode_argmax(self.session, &[anchor], base)?
+                    .context("native single-forward fallback produced no argmax token")?
+            } else {
+                let params = onnx_genai_ort::DeviceSampleParams {
+                    temperature: options.temperature,
+                    top_k: options.top_k,
+                    top_p: options.top_p,
+                    min_p: options.min_p,
+                    greedy: false,
+                    rng_value: state.rng.value_for(options),
+                    temperature_last: crate::processors::device_portable_temperature_last(chain)
+                        .unwrap_or(false),
+                };
+                self.session.decode_single_sampled(anchor, base, &params)?
+            };
             if let Some(t0) = t0 {
                 self.execution.t_base += t0.elapsed().as_secs_f64() * 1e3;
                 self.execution.n_base += 1;
@@ -2318,15 +2373,54 @@ impl<'a> NativeSpeculativeDriver<'a> {
             state.clock.resume_work();
         }
 
-        let mut target_tokens = Vec::with_capacity(rows.len());
-        for row in &rows {
-            target_tokens.push(sample_greedy(row));
-        }
-        let mut accepted = 0usize;
-        while accepted < k && target_tokens[accepted] == draft_tokens[accepted] {
-            accepted += 1;
-        }
-        let bonus = target_tokens[accepted];
+        let (accepted, bonus) = if options.selects_greedily() {
+            let mut accepted = 0usize;
+            while accepted < k && sample_greedy(&rows[accepted]) == draft_tokens[accepted] {
+                accepted += 1;
+            }
+            (accepted, sample_greedy(&rows[accepted]))
+        } else {
+            let temperature_last =
+                crate::processors::device_portable_temperature_last(chain).unwrap_or(false);
+            let mut params = onnx_genai_ort::DeviceSampleParams {
+                temperature: options.temperature,
+                top_k: options.top_k,
+                top_p: options.top_p,
+                min_p: options.min_p,
+                greedy: false,
+                rng_value: 0.0,
+                temperature_last,
+            };
+            let mut accepted = 0usize;
+            let mut bonus = None;
+            while accepted < k {
+                let accept_draw = state.rng.value_for(options);
+                let resample_draw = state.rng.value_for(options);
+                match crate::native_decode::verify_draft_stochastic_f32(
+                    &rows[accepted],
+                    draft_tokens[accepted],
+                    &params,
+                    accept_draw,
+                    resample_draw,
+                ) {
+                    crate::native_decode::StochasticVerifyOutcome::Accepted => {
+                        accepted += 1;
+                    }
+                    crate::native_decode::StochasticVerifyOutcome::Rejected { bonus: token } => {
+                        bonus = Some(token);
+                        break;
+                    }
+                }
+            }
+            let bonus = match bonus {
+                Some(token) => token,
+                None => {
+                    params.rng_value = state.rng.value_for(options);
+                    crate::native_decode::sample_slice_f32(&rows[k], &params)
+                }
+            };
+            (accepted, bonus)
+        };
 
         stats.accepted_tokens += accepted;
         crate::execution_metrics::speculative_accepted(accepted);

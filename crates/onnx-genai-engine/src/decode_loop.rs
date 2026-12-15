@@ -293,6 +293,24 @@ pub(crate) trait DecodeLoopBackend {
     }
     /// Record that a device sampling attempt was unavailable for this backend.
     fn sampled_fastpath_failed(&mut self) {}
+    /// Install or clear an active per-chunk prompt-prefill progress observer.
+    fn set_prefill_progress(&mut self, _scope: Option<PrefillProgressScope>) {}
+}
+
+/// Active prompt-prefill progress observer threaded into chunked prefill loops
+/// so clients with `return_progress: true` receive live per-chunk SSE updates
+/// and mid-prefill cancellation checks.
+#[cfg_attr(not(feature = "native-backend"), allow(dead_code))]
+pub(crate) struct PrefillProgressScope {
+    pub(crate) total: usize,
+    pub(crate) cache: usize,
+    /// Prompt tokens already processed before this chunked forward began
+    /// (equals `cache` on a cold/cached start, or `prepared.tokens()` after
+    /// evaluating a semantic prefix).
+    pub(crate) base_processed: usize,
+    pub(crate) base_elapsed: std::time::Duration,
+    pub(crate) started: std::time::Instant,
+    pub(crate) control: crate::GenerationControl,
 }
 
 /// What one decoder forward pass produced.

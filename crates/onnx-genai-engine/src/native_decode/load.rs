@@ -523,6 +523,7 @@ impl NativeDecodeSession {
             builder = builder.execution_provider(Arc::new(ep));
         }
         let mut shared_state_allocator = None;
+        let mut plugin_ep: Option<Arc<dyn onnx_runtime_ep_api::ExecutionProvider>> = None;
         let resident_provider = if let NativeDecodeDevice::TrustedDevicePlugin(config) = &device {
             anyhow::ensure!(
                 options.io.is_some(),
@@ -574,7 +575,9 @@ impl NativeDecodeSession {
             for (port, axis, extent) in dimension_overrides {
                 builder = builder.dimension_override(port, axis, extent);
             }
-            builder = builder.execution_provider(Arc::new(ep));
+            let ep_arc: Arc<dyn onnx_runtime_ep_api::ExecutionProvider> = Arc::new(ep);
+            plugin_ep = Some(Arc::clone(&ep_arc));
+            builder = builder.execution_provider(ep_arc);
         }
         builder = builder.runtime_policy(crate::native_decode_device::session_runtime_policy());
         let (session, parameter_inputs) = if options.parameter_overlay_sources.is_empty() {
@@ -623,6 +626,7 @@ impl NativeDecodeSession {
             options.io,
             Some(options.state_scope),
             shared_state_allocator,
+            plugin_ep,
         )?;
         native.program_context = Some(program_context);
         #[cfg(feature = "native-cuda")]
@@ -881,6 +885,8 @@ impl NativeDecodeSession {
             .context("initialize governed native CUDA execution provider")?;
             builder = builder.execution_provider(Arc::new(ep));
         }
+        let mut plugin_ep: Option<Arc<dyn onnx_runtime_ep_api::ExecutionProvider>> = None;
+        let mut shared_state_allocator = None;
         if let NativeDecodeDevice::Plugin {
             library,
             registration_name,
@@ -907,10 +913,15 @@ impl NativeDecodeSession {
                 session_options.clone(),
             )
             .context("initialize native plugin execution provider")?;
+            shared_state_allocator = ep
+                .shared_tensor_allocator()?
+                .filter(|allocator| allocator.is_host_accessible());
             for (port, axis, extent) in dimension_overrides {
                 builder = builder.dimension_override(port, axis, extent);
             }
-            builder = builder.execution_provider(Arc::new(ep));
+            let ep_arc: Arc<dyn onnx_runtime_ep_api::ExecutionProvider> = Arc::new(ep);
+            plugin_ep = Some(Arc::clone(&ep_arc));
+            builder = builder.execution_provider(ep_arc);
         }
         builder = builder.runtime_policy(crate::native_decode_device::session_runtime_policy());
         let session = builder.build().context("load native decoder model")?;
@@ -921,12 +932,18 @@ impl NativeDecodeSession {
                 "native CUDA decoder fell back to CPU"
             );
         }
-        Self::from_session_with_cuda_options_and_io(session, options, io, None).map(
-            |mut session| {
-                session.cpu_owner_isolation = cpu_owner_isolation;
-                session
-            },
+        Self::from_session_with_shared_allocator(
+            session,
+            options,
+            io,
+            None,
+            shared_state_allocator,
+            plugin_ep,
         )
+        .map(|mut session| {
+            session.cpu_owner_isolation = cpu_owner_isolation;
+            session
+        })
     }
 
     /// Wrap an already-built native session, validating its decoder-with-past I/O.
@@ -1015,7 +1032,7 @@ impl NativeDecodeSession {
         io: Option<&DecoderAbi>,
         state_scope: Option<crate::ProcessorAllocationScope>,
     ) -> anyhow::Result<Self> {
-        Self::from_session_with_shared_allocator(session, cuda_options, io, state_scope, None)
+        Self::from_session_with_shared_allocator(session, cuda_options, io, state_scope, None, None)
     }
 
     fn from_session_with_shared_allocator(
@@ -1026,6 +1043,7 @@ impl NativeDecodeSession {
         shared_state_allocator: Option<
             Arc<onnx_runtime_ep_api::abi::shared_tensor::PluginSharedTensorAllocator>,
         >,
+        plugin_ep: Option<Arc<dyn onnx_runtime_ep_api::ExecutionProvider>>,
     ) -> anyhow::Result<Self> {
         // Auto-derive a decoder I/O spec from the graph ports when the model
         // package declares none. Declared `io` always wins; this fallback is
@@ -1681,6 +1699,11 @@ impl NativeDecodeSession {
             semantic_payload_scope: state_scope,
             shared_state_allocator,
             shared_state_pool: None,
+            device_sampler: has_plugin_fused
+                .then_some(plugin_ep)
+                .flatten()
+                .map(device_sampler::DeviceLogitsSampler::new),
+            prefill_progress: None,
             kv_dirty_rows: 0,
             snapshot_funding: None,
             #[cfg(feature = "native-cuda")]
