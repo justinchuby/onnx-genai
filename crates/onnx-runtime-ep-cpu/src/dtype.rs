@@ -657,6 +657,32 @@ pub(crate) mod f16c {
         std::arch::is_x86_feature_detected!("f16c") && std::arch::is_x86_feature_detected!("avx2")
     }
 
+    /// Widen `src.len()` contiguous `f16` bit patterns into `dst` as `f32`,
+    /// writing through a raw pointer so uninitialized output buffers remain sound.
+    ///
+    /// # Safety
+    /// The running CPU must support `f16c` + `avx2` (see [`available`]);
+    /// `dst` must point to at least `src.len()` writable, 4-byte aligned `f32`
+    /// slots (which need not be initialized) disjoint from `src`.
+    #[target_feature(enable = "f16c,avx2")]
+    pub unsafe fn widen_ptr(src: &[u16], dst: *mut f32) {
+        let n = src.len();
+        let sp = src.as_ptr();
+        unsafe {
+            let mut i = 0;
+            while i + 8 <= n {
+                let h = _mm_loadu_si128(sp.add(i) as *const __m128i);
+                _mm256_storeu_ps(dst.add(i), _mm256_cvtph_ps(h));
+                i += 8;
+            }
+            // Scalar tail via the same round-trip the SIMD lanes use.
+            while i < n {
+                dst.add(i).write(half::f16::from_bits(*sp.add(i)).to_f32());
+                i += 1;
+            }
+        }
+    }
+
     /// Widen `src.len()` contiguous `f16` bit patterns into `dst` as `f32`.
     ///
     /// # Safety
@@ -664,23 +690,9 @@ pub(crate) mod f16c {
     /// `src.len() == dst.len()`.
     #[target_feature(enable = "f16c,avx2")]
     pub unsafe fn widen(src: &[u16], dst: &mut [f32]) {
-        debug_assert_eq!(src.len(), dst.len());
-        let n = src.len();
-        let sp = src.as_ptr();
-        let dp = dst.as_mut_ptr();
-        unsafe {
-            let mut i = 0;
-            while i + 8 <= n {
-                let h = _mm_loadu_si128(sp.add(i) as *const __m128i);
-                _mm256_storeu_ps(dp.add(i), _mm256_cvtph_ps(h));
-                i += 8;
-            }
-            // Scalar tail via the same round-trip the SIMD lanes use.
-            while i < n {
-                *dp.add(i) = half::f16::from_bits(*sp.add(i)).to_f32();
-                i += 1;
-            }
-        }
+        assert_eq!(src.len(), dst.len());
+        // SAFETY: `dst` is a valid aligned slice of `src.len()` writable `f32`s disjoint from `src`.
+        unsafe { widen_ptr(src, dst.as_mut_ptr()) };
     }
 
     /// Narrow `src.len()` contiguous `f32` values into `dst` as `f16` bit
@@ -782,19 +794,18 @@ pub(crate) mod bf16x {
     /// where the raw shift produces an sNaN and `half` produces a qNaN — and the
     /// repository already contains both. `widen_bf16_slice_into` is documented
     /// as the raw shift and has a caller relying on it; `to_dense_f32_widen`
-    /// reached `half::bf16::to_f32` through `dispatch_float!`. A bulk path that
-    /// replaces the latter has to quiet, or it would silently change what every
-    /// bf16 kernel sees for sNaN inputs.
+    /// Widen `src.len()` contiguous `bf16` bit patterns into `dst` as `f32`
+    /// while quieting signalling NaNs, writing through a raw pointer so
+    /// uninitialized output buffers remain sound.
     ///
     /// # Safety
     /// The running CPU must support `avx2` (see [`available`]);
-    /// `src.len() == dst.len()`.
+    /// `dst` must point to at least `src.len()` writable, 4-byte aligned `f32`
+    /// slots (which need not be initialized) disjoint from `src`.
     #[target_feature(enable = "avx2")]
-    pub unsafe fn widen_quieting(src: &[u16], dst: &mut [f32]) {
-        debug_assert_eq!(src.len(), dst.len());
+    pub unsafe fn widen_quieting_ptr(src: &[u16], dst: *mut f32) {
         let n = src.len();
         let sp = src.as_ptr();
-        let dp = dst.as_mut_ptr();
         unsafe {
             let exp_mask = _mm256_set1_epi32(0x7FFF);
             let inf = _mm256_set1_epi32(0x7F80);
@@ -806,14 +817,28 @@ pub(crate) mod bf16x {
                 // and the signed compare is the unsigned one.
                 let is_nan = _mm256_cmpgt_epi32(_mm256_and_si256(v, exp_mask), inf);
                 let q = _mm256_blendv_epi8(v, _mm256_or_si256(v, quiet), is_nan);
-                _mm256_storeu_ps(dp.add(i), _mm256_castsi256_ps(_mm256_slli_epi32::<16>(q)));
+                _mm256_storeu_ps(dst.add(i), _mm256_castsi256_ps(_mm256_slli_epi32::<16>(q)));
                 i += 8;
             }
             while i < n {
-                *dp.add(i) = half::bf16::from_bits(*sp.add(i)).to_f32();
+                dst.add(i).write(half::bf16::from_bits(*sp.add(i)).to_f32());
                 i += 1;
             }
         }
+    }
+
+    /// reached `half::bf16::to_f32` through `dispatch_float!`. A bulk path that
+    /// replaces the latter has to quiet, or it would silently change what every
+    /// bf16 kernel sees for sNaN inputs.
+    ///
+    /// # Safety
+    /// The running CPU must support `avx2` (see [`available`]);
+    /// `src.len() == dst.len()`.
+    #[target_feature(enable = "avx2")]
+    pub unsafe fn widen_quieting(src: &[u16], dst: &mut [f32]) {
+        assert_eq!(src.len(), dst.len());
+        // SAFETY: `dst` is a valid aligned slice of `src.len()` writable `f32`s disjoint from `src`.
+        unsafe { widen_quieting_ptr(src, dst.as_mut_ptr()) };
     }
 
     /// Round 8 `f32` lanes to `bf16`, leaving each result in the low 16 bits of
@@ -1342,13 +1367,17 @@ pub fn output_direct_write_eligible(
 
 // ─── NEON bulk f16↔f32 conversion (aarch64) ─────────────────────────────
 
-/// Bulk-widen contiguous f16 (as u16 bit patterns) → f32 using NEON `fcvtl`.
+/// Bulk-widen contiguous f16 (as u16 bit patterns) → f32 using NEON `fcvtl`,
+/// writing through a raw pointer so uninitialized output buffers remain sound.
 /// ARMv8 base FP — no FEAT_FP16 required. Processes 4 elements per `fcvtl`
 /// instruction with a scalar tail for the remainder.
+///
+/// # Safety
+/// `dst` must point to at least `src.len()` writable, 4-byte aligned `f32`
+/// slots (which need not be initialized) disjoint from `src`.
 #[cfg(target_arch = "aarch64")]
-fn neon_f16_to_f32_bulk(src: &[u16], dst: &mut [f32]) {
+pub(crate) unsafe fn neon_f16_to_f32_bulk_ptr(src: &[u16], dst: *mut f32) {
     use std::arch::aarch64::*;
-    debug_assert_eq!(src.len(), dst.len());
     let n = src.len();
     let mut i = 0;
     while i + 4 <= n {
@@ -1365,14 +1394,29 @@ fn neon_f16_to_f32_bulk(src: &[u16], dst: &mut [f32]) {
                 v = out(vreg) f32x4,
                 options(nostack, readonly, pure),
             );
-            vst1q_f32(dst.as_mut_ptr().add(i), f32x4);
+            vst1q_f32(dst.add(i), f32x4);
         }
         i += 4;
     }
     while i < n {
-        dst[i] = half::f16::from_bits(src[i]).to_f32();
+        unsafe { dst.add(i).write(half::f16::from_bits(src[i]).to_f32()) };
         i += 1;
     }
+}
+
+/// Bulk-widen contiguous f16 (as u16 bit patterns) → f32 using NEON `fcvtl`.
+/// ARMv8 base FP — no FEAT_FP16 required.
+#[cfg(target_arch = "aarch64")]
+fn neon_f16_to_f32_bulk(src: &[u16], dst: &mut [f32]) {
+    assert_eq!(
+        src.len(),
+        dst.len(),
+        "neon_f16_to_f32_bulk: src length {} must equal dst length {}",
+        src.len(),
+        dst.len()
+    );
+    // SAFETY: `dst` is a valid aligned slice of `src.len()` writable `f32`s disjoint from `src`.
+    unsafe { neon_f16_to_f32_bulk_ptr(src, dst.as_mut_ptr()) };
 }
 
 /// Bulk-narrow contiguous f32 → f16 (as u16 bit patterns) using NEON `fcvtn`,
@@ -1383,7 +1427,7 @@ fn neon_f16_to_f32_bulk(src: &[u16], dst: &mut [f32]) {
 /// `dst` must point to at least `src.len()` writable, 2-byte aligned `u16`
 /// slots (which need not be initialized) disjoint from `src`.
 #[cfg(target_arch = "aarch64")]
-unsafe fn neon_f32_to_f16_bulk_ptr(src: &[f32], dst: *mut u16) {
+pub(crate) unsafe fn neon_f32_to_f16_bulk_ptr(src: &[f32], dst: *mut u16) {
     use std::arch::aarch64::*;
     let n = src.len();
     let mut i = 0;
