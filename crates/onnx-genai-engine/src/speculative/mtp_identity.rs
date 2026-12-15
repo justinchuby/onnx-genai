@@ -78,12 +78,12 @@ fn projection(hash: &mut Sha256, head: &MtpLmHead) -> anyhow::Result<()> {
             let session=value.session.lock().map_err(|_|anyhow::anyhow!("MTP projection identity cannot borrow a poisoned original session; reload the model"))?;
             let graph = session.graph();
             let store = session.initializer_store();
-            count(hash, graph.initializers.len())?;
+            count(hash, graph.initializers().len())?;
             // The private projection has a small declared initializer set.
             // Lexical selection needs no new Vec or payload-sized serialization.
             let mut previous: Option<&str> = None;
-            for _ in 0..graph.initializers.len() {
-                let (name,weight)=graph.initializers.iter().filter_map(|(id,weight)|graph.value(*id).name.as_deref().map(|name|(name,weight)))
+            for _ in 0..graph.initializers().len() {
+                let (name,weight)=graph.initializers().iter().filter_map(|(id,weight)|graph.value(*id).name.as_deref().map(|name|(name,weight)))
                     .filter(|(name,_)|previous.is_none_or(|previous|*name>previous)).min_by(|a,b|a.0.cmp(b.0))
                     .context("MTP projection initializer lacks a unique canonical name; preserve its actual loaded binding before enabling portable state")?;
                 crate::state_identity::part(hash, name.as_bytes());

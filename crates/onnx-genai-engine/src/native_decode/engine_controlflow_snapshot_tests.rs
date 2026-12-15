@@ -16,7 +16,7 @@ fn constant(
     data: Vec<u8>,
 ) -> onnx_runtime_ir::ValueId {
     let value = graph.create_named_value(name, dtype, static_shape(shape.iter().copied()));
-    graph.initializers.insert(
+    graph.set_initializer(
         value,
         WeightRef::Inline(Arc::new(TensorData::from_raw(dtype, shape, data))),
     );
@@ -26,11 +26,11 @@ fn package() -> anyhow::Result<tempfile::TempDir> {
     let root = tempfile::tempdir()?;
     let source = tiny_decoder(false);
     let mut graph = source.graph().clone();
-    let raw = graph.outputs[0];
+    let raw = graph.outputs()[0];
     graph.value_mut(raw).name = Some("unbiased_logits".into());
     let raw_shape = graph.value(raw).shape.clone();
     let past = graph
-        .inputs
+        .inputs()
         .iter()
         .copied()
         .find(|&id| graph.value(id).name.as_deref() == Some("past_key_values.0.key"))
@@ -112,7 +112,7 @@ fn package() -> anyhow::Result<tempfile::TempDir> {
     );
     let logits = graph.create_named_value("logits", DataType::Float32, output_shape);
     insert_op(&mut graph, "Add", vec![signed, bias], logits, &[]);
-    let mut outputs = graph.outputs.clone();
+    let mut outputs = graph.outputs().to_vec();
     outputs[0] = logits;
     graph.set_outputs(outputs);
     let mut model =

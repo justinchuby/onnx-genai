@@ -100,7 +100,7 @@ impl ValidationRule for NoUnconnectedNodesRule {
 
 fn check_graph_io_declared(graph: &Graph, graph_name: &str, rule_id: &str) -> Vec<Violation> {
     let mut violations = Vec::new();
-    for (kind, ids) in [("input", &graph.inputs), ("output", &graph.outputs)] {
+    for (kind, ids) in [("input", graph.inputs()), ("output", graph.outputs())] {
         for &value_id in ids {
             match graph.try_value(value_id) {
                 None => violations.push(Violation {
@@ -141,8 +141,8 @@ fn check_graph_connections(
     outer_scope: &HashSet<String>,
 ) -> Vec<Violation> {
     let mut violations = Vec::new();
-    let inputs: HashSet<ValueId> = graph.inputs.iter().copied().collect();
-    let graph_outputs: HashSet<ValueId> = graph.outputs.iter().copied().collect();
+    let inputs: HashSet<ValueId> = graph.inputs().iter().copied().collect();
+    let graph_outputs: HashSet<ValueId> = graph.outputs().iter().copied().collect();
     for (_node_id, node) in graph.nodes.iter() {
         for (index, value_id) in node.inputs.iter().enumerate() {
             let Some(value_id) = value_id else { continue };
@@ -152,9 +152,9 @@ fn check_graph_connections(
                     value_id.0
                 )),
                 Some(value)
-                    if value.producer.is_none()
+                    if value.producer().is_none()
                         && !inputs.contains(value_id)
-                        && !graph.initializers.contains_key(value_id) =>
+                        && !graph.initializers().contains_key(value_id) =>
                 {
                     (!value
                         .name
@@ -169,7 +169,7 @@ fn check_graph_connections(
                 }
                 Some(value)
                     if value
-                        .producer
+                        .producer()
                         .is_some_and(|producer| !graph.nodes.contains(producer)) =>
                 {
                     Some(format!(
@@ -245,17 +245,17 @@ fn subgraphs_capture_name(graph: &Graph, name: &str) -> bool {
     graph.subgraphs.values().any(|subgraph| {
         let locally_defined = subgraph.values.values().any(|value| {
             value.name.as_deref() == Some(name)
-                && (value.producer.is_some()
-                    || subgraph.inputs.contains(&value.id)
-                    || subgraph.initializers.contains_key(&value.id))
+                && (value.producer().is_some()
+                    || subgraph.inputs().contains(&value.id())
+                    || subgraph.initializers().contains_key(&value.id()))
         });
         let directly_captured = subgraph.nodes.values().any(|node| {
             node.input_values().any(|value_id| {
                 subgraph.try_value(value_id).is_some_and(|value| {
                     value.name.as_deref() == Some(name)
-                        && value.producer.is_none()
-                        && !subgraph.inputs.contains(&value_id)
-                        && !subgraph.initializers.contains_key(&value_id)
+                        && value.producer().is_none()
+                        && !subgraph.inputs().contains(&value_id)
+                        && !subgraph.initializers().contains_key(&value_id)
                 })
             })
         });

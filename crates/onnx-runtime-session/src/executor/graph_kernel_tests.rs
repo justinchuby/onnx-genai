@@ -237,7 +237,7 @@ impl ExecutionProvider for PatternGraphEp {
                     .unwrap()
                     .unwrap()
                     .value()
-                    .producer
+                    .producer()
                     .unwrap()
             }));
         }

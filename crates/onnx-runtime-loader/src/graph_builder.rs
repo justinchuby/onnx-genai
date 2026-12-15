@@ -362,7 +362,7 @@ fn build_graph_proto(
             dims.into_iter().map(Dim::Static).collect(),
         );
         names.insert(values.name.clone(), vid);
-        graph.sparse_initializers.insert(vid, init.clone());
+        graph.set_sparse_initializer(vid, init.clone());
     }
 
     // 2. Graph inputs, including overridable initializer defaults. Both the top-level graph and
@@ -375,7 +375,7 @@ fn build_graph_proto(
             continue;
         }
         if let Some(&vid) = names.get(&vi.name) {
-            if graph.inputs.contains(&vid) {
+            if graph.inputs().contains(&vid) {
                 return Err(LoaderError::GraphBuild(format!(
                     "duplicate graph input {:?}; declare each formal once",
                     vi.name

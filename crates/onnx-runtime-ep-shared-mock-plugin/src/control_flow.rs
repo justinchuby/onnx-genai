@@ -73,7 +73,7 @@ pub(super) fn claim(graph: &Graph) -> Result<Vec<NodeId>> {
                     .unwrap()
                     .unwrap()
                     .value()
-                    .producer
+                    .producer()
                     .unwrap(),
             );
         }

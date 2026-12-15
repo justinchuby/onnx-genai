@@ -250,7 +250,7 @@ impl ValidationRule for InitializerTypeMatchesDeclaredRule {
 
 fn check_graph_initializer_types(graph: &Graph, rule_id: &str) -> Vec<Violation> {
     let mut violations = Vec::new();
-    for (&value_id, initializer) in &graph.initializers {
+    for (&value_id, initializer) in graph.initializers() {
         match graph.try_value(value_id) {
             None => violations.push(Violation {
                 rule_id: rule_id.to_string(),

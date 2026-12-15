@@ -36,16 +36,16 @@ pub fn resolve_parameter_sources(
     let mut annotations: HashMap<(ValueId, &str), HashSet<&str>> = HashMap::new();
     let mut annotated: HashMap<(&str, &str), Vec<ValueId>> = HashMap::new();
     for &id in graph
-        .initializers
+        .initializers()
         .keys()
-        .chain(graph.sparse_initializers.keys())
+        .chain(graph.sparse_initializers().keys())
     {
         let value = graph.value(id);
         if let Some(name) = value.name.as_deref() {
             names.entry(name).or_default().push(id);
         }
         let initializer_metadata = graph
-            .sparse_initializers
+            .sparse_initializers()
             .get(&id)
             .and_then(|sparse| sparse.values.as_ref())
             .map_or(value.initializer_metadata_props.as_slice(), |tensor| {

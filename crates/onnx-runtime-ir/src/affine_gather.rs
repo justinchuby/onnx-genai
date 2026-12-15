@@ -32,7 +32,7 @@ pub fn recognize(
     if rank == 0 || !(-(rank as i64)..rank as i64).contains(&axis) {
         return Err("Gather axis is out of range");
     }
-    if graph.outputs.contains(data) || data_value.consumers.len() != 1 || captured(*data) {
+    if graph.outputs().contains(data) || data_value.consumers.len() != 1 || captured(*data) {
         return Err("decoded data has other uses");
     }
     let dq_id = data_value.producer.ok_or("Gather data has no producer")?;

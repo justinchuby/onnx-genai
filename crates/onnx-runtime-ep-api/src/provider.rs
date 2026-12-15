@@ -1330,10 +1330,10 @@ impl TensorBodyRequest<'_> {
         // declaration that the caller explicitly rebinds at runtime.
         graph.set_inputs(self.inputs.to_vec());
         for value in self.inputs {
-            graph.initializers.remove(value);
-            graph.sparse_initializers.remove(value);
+            graph.remove_initializer(*value);
+            graph.remove_sparse_initializer(*value);
         }
-        for &value in graph.inputs.iter().chain(&graph.outputs) {
+        for &value in graph.inputs().iter().chain(graph.outputs()) {
             if graph
                 .value(value)
                 .tensor_dtype()

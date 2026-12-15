@@ -47,8 +47,8 @@ pub fn model_graph_info(graph: &Graph) -> Result<ModelGraphInfo> {
         }).collect()
     };
     Ok(ModelGraphInfo {
-        inputs: ports(&graph.inputs)?,
-        outputs: ports(&graph.outputs)?,
+        inputs: ports(graph.inputs())?,
+        outputs: ports(graph.outputs())?,
     })
 }
 /// Transitional recipe oracle: declaration-only bytes inspection, never weight I/O.

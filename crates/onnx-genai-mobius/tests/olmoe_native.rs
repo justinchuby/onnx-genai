@@ -128,7 +128,7 @@ fn check(fused_qkv: bool, bias: bool) {
         // Inline rotary/shape constants are real graph initializers as well.
         let actual_source_parameters = built
             .graph
-            .initializers
+            .initializers()
             .iter()
             .filter(|(_, weight)| matches!(weight, onnx_runtime_ir::WeightRef::Unresolved { .. }))
             .map(|(id, _)| {
@@ -179,7 +179,7 @@ fn check(fused_qkv: bool, bias: bool) {
         assert_eq!(built.decoder.kv_outputs.as_ref(), Some(&expected_outputs));
         let graph_cache_inputs = built
             .graph
-            .inputs
+            .inputs()
             .iter()
             .filter_map(|id| built.graph.value(*id).name.as_ref())
             .filter(|name| name.starts_with("past_key_values."))
@@ -187,7 +187,7 @@ fn check(fused_qkv: bool, bias: bool) {
             .collect::<Vec<_>>();
         let graph_cache_outputs = built
             .graph
-            .outputs
+            .outputs()
             .iter()
             .filter_map(|id| built.graph.value(*id).name.as_ref())
             .filter(|name| name.starts_with("present."))

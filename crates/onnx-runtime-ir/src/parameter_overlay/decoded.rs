@@ -141,7 +141,7 @@ pub(super) fn analyze(
                         format,
                         k: pattern.k,
                         n: pattern.n,
-                        source: graph.initializers[&pattern.weight].clone(),
+                        source: graph.initializers()[&pattern.weight].clone(),
                     },
                     uses: vec![usage],
                     edges,
@@ -230,7 +230,7 @@ impl StreamingBase {
         if !graph.is_constant_initializer(*weight) || graph.value(*weight).producer.is_some() {
             return Err(fail("compiled packed source is not an immutable initializer (input override or producer escape); preserve constant original weight ownership before enabling adapters".into()));
         }
-        let actual = graph.initializers.get(weight).ok_or_else(|| {
+        let actual = graph.initializers().get(weight).ok_or_else(|| {
             fail("compiled packed weight is not an immutable source initializer".into())
         })?;
         let (width, bytes) = self.contract.format.block();
@@ -373,7 +373,7 @@ mod tests {
     #[test]
     fn compiled_stream_contract_checks_exact_format_geometry_and_original_byte_references() {
         let (graph, source, _, _) = fixture(false);
-        let original = graph.initializers[&source].clone();
+        let original = graph.initializers()[&source].clone();
         let (mut graph, ports) = plan_parameter_overlays(graph, &["original.weight".into()])
             .unwrap()
             .lower()
@@ -425,8 +425,7 @@ mod tests {
                 .contains("immutable initializer"),
             "same mapped/inline owner cannot authorize an overridable graph input"
         );
-        graph.inputs.retain(|id| *id != packed);
-        graph.value_mut(packed).is_graph_input = false;
+        graph.retain_inputs(|id| id != packed);
 
         graph.node_mut(mm).attributes.insert(
             crate::packed_arithmetic::ATTRIBUTE.into(),
@@ -508,8 +507,7 @@ mod tests {
     fn dense_and_decoded_selected_operands_cannot_double_lower_one_application() {
         let (mut graph, _, _, mm) = fixture(false);
         let activation = graph.node(mm).inputs[0].unwrap();
-        graph.inputs.retain(|id| *id != activation);
-        graph.value_mut(activation).is_graph_input = false;
+        graph.retain_inputs(|id| id != activation);
         graph.set_initializer(
             activation,
             WeightRef::Inline(

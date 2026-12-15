@@ -1363,7 +1363,7 @@ fn discover_in_place_kv_pairs(
 ) -> Vec<InPlaceKvPair> {
     let mut pairs = Vec::new();
     let input_by_name: HashMap<&str, onnx_runtime_ir::ValueId> = graph
-        .inputs
+        .inputs()
         .iter()
         .filter_map(|&id| graph.value(id).name.as_deref().map(|n| (n, id)))
         .collect();
@@ -1379,14 +1379,14 @@ fn discover_in_place_kv_pairs(
         let Some(body) = onnx_runtime_session::plugin_interop::plugin_shape_graph(producer) else {
             continue;
         };
-        for &body_out in &body.outputs {
+        for &body_out in body.outputs() {
             let Some(present_name) = body.value(body_out).name.as_deref() else {
                 continue;
             };
             let Some(&output_slot) = output_slot_by_name.get(present_name) else {
                 continue;
             };
-            let Some(scatter_id) = body.value(body_out).producer else {
+            let Some(scatter_id) = body.value(body_out).producer() else {
                 continue;
             };
             let scatter = body.node(scatter_id);
@@ -1405,19 +1405,19 @@ fn discover_in_place_kv_pairs(
             };
             // Ensure `outer_past_id` is consumed exclusively by this single partition
             // and is not directly returned as a graph output.
-            if graph.outputs.contains(&outer_past_id)
+            if graph.outputs().contains(&outer_past_id)
                 || graph.consumers(outer_past_id).as_slice() != [producer.id]
             {
                 continue;
             }
-            let Some(expand_id) = body.value(*indices_id).producer else {
+            let Some(expand_id) = body.value(*indices_id).producer() else {
                 continue;
             };
             let expand = body.node(expand_id);
             let Some(Some(unsq_id)) = expand.inputs.first() else {
                 continue;
             };
-            let Some(unsq_node_id) = body.value(*unsq_id).producer else {
+            let Some(unsq_node_id) = body.value(*unsq_id).producer() else {
                 continue;
             };
             let unsq = body.node(unsq_node_id);

@@ -180,10 +180,10 @@ impl OptimizationPass for AffineMatMulFusion {
             .flatten()
             {
                 if !graph.has_uses(source)
-                    && !graph.value(source).is_graph_output
+                    && !graph.value(source).is_graph_output()
                     && !captured.contains(&source)
                 {
-                    graph.initializers.remove(&source);
+                    graph.remove_initializer(source);
                     graph.gc_value_if_orphan(source);
                 }
             }
@@ -208,7 +208,7 @@ fn lower_gguf(
     captured: &std::collections::HashSet<ValueId>,
     arithmetic: Option<&PackedArithmeticPolicy>,
 ) {
-    let Some(source) = graph.initializers.get(&p.weight) else {
+    let Some(source) = graph.initializers().get(&p.weight) else {
         return;
     };
     if source.dtype() != DataType::Uint8
@@ -220,8 +220,8 @@ fn lower_gguf(
     }
     let owned = graph.num_uses(p.weight) == 1
         && !captured.contains(&p.weight)
-        && !graph.value(p.weight).is_graph_output
-        && !graph.value(p.weight).is_graph_input;
+        && !graph.value(p.weight).is_graph_output()
+        && !graph.value(p.weight).is_graph_input();
     // Keep the existing conservative exclusion of non-owned inline operands.
     // Shape COW now shares immutable physical bytes, but this rewrite still
     // requires the same private-source topology proof as before.
@@ -235,7 +235,7 @@ fn lower_gguf(
         WeightRef::External { dims, .. } => *dims = p.packed_shape.to_vec(),
     }
     if owned {
-        graph.initializers.remove(&p.weight).expect("checked above");
+        graph.remove_initializer(p.weight).expect("checked above");
     }
     let packed = graph.create_value(DataType::Uint8, static_shape(p.packed_shape));
     graph.set_initializer(packed, weight);
@@ -293,7 +293,7 @@ impl Repacked {
                 return Err("packed operands must be immutable dense initializers");
             }
             graph
-                .initializers
+                .initializers()
                 .get(&id)
                 .and_then(|w| ctx.initializer_bytes(w))
                 .ok_or("could not resolve packed initializer bytes")
@@ -706,10 +706,10 @@ mod ownership_tests {
     fn packed_rewrite_preserves_original_shared_inline_initializer() {
         let (mut graph, node, weight, payload) = q8_0_packed_matmul();
         let original = graph.clone();
-        let WeightRef::Inline(source) = original.initializers.get(&weight).unwrap() else {
+        let WeightRef::Inline(source) = original.initializers().get(&weight).unwrap() else {
             panic!("inline fixture");
         };
-        let WeightRef::Inline(before) = graph.initializers.get(&weight).unwrap() else {
+        let WeightRef::Inline(before) = graph.initializers().get(&weight).unwrap() else {
             panic!("inline fixture");
         };
         assert!(
@@ -723,7 +723,7 @@ mod ownership_tests {
             "the real recognizer must select the packed rewrite"
         );
         let rewritten = graph.node(node).inputs[1].unwrap();
-        let WeightRef::Inline(changed) = graph.initializers.get(&rewritten).unwrap() else {
+        let WeightRef::Inline(changed) = graph.initializers().get(&rewritten).unwrap() else {
             panic!("inline rewrite");
         };
         assert_eq!(source.dims, vec![68]);

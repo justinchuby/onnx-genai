@@ -728,15 +728,15 @@ impl Partition {
 
 impl PartitionTemplate {
     pub(super) fn new(graph: &Graph) -> Result<Self> {
-        let inputs: HashSet<_> = graph.inputs.iter().copied().collect();
-        let outputs: HashSet<_> = graph.outputs.iter().copied().collect();
+        let inputs: HashSet<_> = graph.inputs().iter().copied().collect();
+        let outputs: HashSet<_> = graph.outputs().iter().copied().collect();
         if graph.nodes.is_empty()
             || inputs.is_empty()
-            || inputs.len() != graph.inputs.len()
+            || inputs.len() != graph.inputs().len()
             || outputs.is_empty()
-            || outputs.len() != graph.outputs.len()
+            || outputs.len() != graph.outputs().len()
             || !inputs.is_disjoint(&outputs)
-            || !graph.sparse_initializers.is_empty()
+            || !graph.sparse_initializers().is_empty()
             || !graph.subgraphs.is_empty()
             || !graph.model_functions.is_empty()
         {
@@ -744,8 +744,8 @@ impl PartitionTemplate {
                 "a nonempty graph with distinct explicit inputs and separate outputs is required; use the Host profile for sparse initializers, control flow, or aliases",
             ));
         }
-        let constants: HashSet<_> = graph.initializers.keys().copied().collect();
-        for (&id, weight) in &graph.initializers {
+        let constants: HashSet<_> = graph.initializers().keys().copied().collect();
+        for (&id, weight) in graph.initializers() {
             if !graph.values.contains(id)
                 || inputs.contains(&id)
                 || outputs.contains(&id)
@@ -803,7 +803,7 @@ impl PartitionTemplate {
             }
         }
         // No work may lie outside the dependency closure of the output boundary.
-        let mut pending = graph.outputs.clone();
+        let mut pending = graph.outputs().to_vec();
         let mut reached = HashSet::new();
         let mut used_inputs = HashSet::new();
         while let Some(value) = pending.pop() {
@@ -825,12 +825,12 @@ impl PartitionTemplate {
         }
         Ok(Self {
             inputs: graph
-                .inputs
+                .inputs()
                 .iter()
                 .map(|&id| TensorShape::new(graph, id))
                 .collect::<Result<_>>()?,
             outputs: graph
-                .outputs
+                .outputs()
                 .iter()
                 .map(|&id| TensorShape::new(graph, id))
                 .collect::<Result<_>>()?,
@@ -2966,8 +2966,8 @@ mod tests {
         let input = graph.create_named_value("past", DataType::Float32, state_shape(past));
         let token = graph.create_named_value("token", DataType::Float32, static_shape([1, 1, 2]));
         let output = graph.create_named_value("present", DataType::Float32, state_shape(present));
-        graph.inputs = vec![input, token];
-        graph.outputs = vec![output];
+        graph.set_inputs(vec![input, token]);
+        graph.set_outputs(vec![output]);
         graph.insert_node(Node::new(
             NodeId(0),
             "Concat",
@@ -3007,21 +3007,21 @@ mod tests {
         let mut graph = Graph::new();
         let x = graph.create_named_value("x", DataType::Float32, static_shape([2]));
         let y = graph.create_named_value("y", DataType::Float32, static_shape([2]));
-        graph.inputs = vec![x];
-        graph.outputs = vec![y];
+        graph.set_inputs(vec![x]);
+        graph.set_outputs(vec![y]);
         graph.insert_node(Node::new(NodeId(0), "Add", vec![Some(x), Some(x)], vec![y]));
         assert!(Partition::new(&graph).is_ok());
-        graph.outputs.push(x);
+        graph.add_output(x);
         assert!(
             matches!(Partition::new(&graph), Err(e) if e.to_string().contains("separate outputs"))
         );
         let z = graph.create_named_value("z", DataType::Float32, static_shape([2]));
         graph.insert_node(Node::new(NodeId(1), "Identity", vec![Some(x)], vec![z]));
-        graph.outputs = vec![z, y];
+        graph.set_outputs(vec![z, y]);
         assert_eq!(Partition::new(&graph).unwrap().output_count(), 2);
-        graph.outputs = vec![z, z];
+        graph.set_outputs(vec![z, z]);
         assert!(Partition::new(&graph).is_err());
-        graph.outputs = vec![x];
+        graph.set_outputs(vec![x]);
         assert!(
             matches!(Partition::new(&graph), Err(e) if e.to_string().contains("separate outputs"))
         );

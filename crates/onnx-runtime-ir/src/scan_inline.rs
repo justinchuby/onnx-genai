@@ -126,8 +126,8 @@ impl ScanInlinePlan {
         let num_scan_outputs = node.outputs.len() - num_state;
 
         // The body's formal signature must line up with the node arity.
-        if body.inputs.len() != num_state + num_scan_inputs
-            || body.outputs.len() != num_state + num_scan_outputs
+        if body.inputs().len() != num_state + num_scan_inputs
+            || body.outputs().len() != num_state + num_scan_outputs
         {
             return None;
         }
@@ -191,7 +191,7 @@ impl ScanInlinePlan {
     fn apply(self, out: &mut Graph) {
         let num_state = self.state_inputs.len();
         let name_index = parent_name_index(out);
-        let formal_set: HashSet<ValueId> = self.body.inputs.iter().copied().collect();
+        let formal_set: HashSet<ValueId> = self.body.inputs().iter().copied().collect();
 
         // body ValueId -> fresh parent ValueId (or an existing parent value for
         // formals / captures / promoted initializers).
@@ -199,7 +199,7 @@ impl ScanInlinePlan {
 
         // 1. State formals bind to the Scan's parent state inputs.
         for (i, &parent_state_in) in self.state_inputs.iter().enumerate() {
-            remap.insert(self.body.inputs[i], parent_state_in);
+            remap.insert(self.body.inputs()[i], parent_state_in);
         }
 
         // 2. Scan-input formals bind to a Squeeze that drops the size-1 scan axis.
@@ -207,14 +207,14 @@ impl ScanInlinePlan {
             self.scan_inputs.iter().zip(&self.input_axes).enumerate()
         {
             let squeezed = self.emit_squeeze(out, parent_scan_in, axis);
-            remap.insert(self.body.inputs[num_state + j], squeezed);
+            remap.insert(self.body.inputs()[num_state + j], squeezed);
         }
 
         // 3. Lexical captures resolve by name to values already in parent scope.
         for (vid, value) in self.body.values.iter() {
             let is_capture = value.producer.is_none()
                 && !formal_set.contains(&vid)
-                && !self.body.initializers.contains_key(&vid);
+                && !self.body.initializers().contains_key(&vid);
             if is_capture
                 && let Some(name) = &value.name
                 && let Some(&parent) = name_index.get(name)
@@ -224,7 +224,7 @@ impl ScanInlinePlan {
         }
 
         // 4. Body-local initializers become parent initializers.
-        for (&vid, weight) in &self.body.initializers {
+        for (&vid, weight) in self.body.initializers() {
             let value = self.body.value(vid);
             let promoted = out.create_value(value.dtype, value.shape.clone());
             if let Some(name) = &value.name {
@@ -240,7 +240,7 @@ impl ScanInlinePlan {
         let mut direct_state_out: HashSet<ValueId> = HashSet::new();
         let mut identity_state_out: Vec<(ValueId, ValueId)> = Vec::new();
         for (k, &parent_state_out) in self.state_outputs.iter().enumerate() {
-            let body_out = self.body.outputs[k];
+            let body_out = self.body.outputs()[k];
             let producible = self
                 .body
                 .try_value(body_out)
@@ -309,7 +309,7 @@ impl ScanInlinePlan {
         for (m, (&parent_scan_out, &axis)) in
             self.scan_outputs.iter().zip(&self.output_axes).enumerate()
         {
-            let src = remap[&self.body.outputs[num_state + m]];
+            let src = remap[&self.body.outputs()[num_state + m]];
             self.emit_unsqueeze(out, src, parent_scan_out, axis);
         }
 
@@ -366,13 +366,13 @@ fn body_has_nested_control_flow(body: &Graph) -> bool {
 /// The names of a body's lexical captures: producer-less, named values that are
 /// neither formals nor local initializers (mirrors `ChildExecutor::new`).
 fn body_capture_names(body: &Graph) -> Vec<String> {
-    let formal_set: HashSet<ValueId> = body.inputs.iter().copied().collect();
+    let formal_set: HashSet<ValueId> = body.inputs().iter().copied().collect();
     body.values
         .iter()
         .filter_map(|(vid, value)| {
             (value.producer.is_none()
                 && !formal_set.contains(&vid)
-                && !body.initializers.contains_key(&vid))
+                && !body.initializers().contains_key(&vid))
             .then(|| value.name.clone())
             .flatten()
         })

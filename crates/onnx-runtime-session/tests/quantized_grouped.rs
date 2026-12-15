@@ -440,7 +440,7 @@ fn affine_rewrite_erases_an_internally_shared_decode_but_keeps_projection_output
         .unwrap()
         .id;
     let codes = g.node(dq).inputs[0].unwrap();
-    let decode = g.value(codes).producer.unwrap();
+    let decode = g.value(codes).producer().unwrap();
     let bank = g.node(dq).outputs[0].unwrap();
     let scale = g.create_value(D::Float32, static_shape([2, 2, 4]));
     g.add_input(scale);
@@ -449,15 +449,15 @@ fn affine_rewrite_erases_an_internally_shared_decode_but_keeps_projection_output
     g.node_mut(dq)
         .attributes
         .insert("block_size".into(), Attribute::Int(1));
-    let output = g.outputs[0];
-    let anchor = g.value(output).producer.unwrap();
+    let output = g.outputs()[0];
+    let anchor = g.value(output).producer().unwrap();
     let ctx = PassContext::new();
     assert!(explain_at(&g, &ctx, anchor).unwrap().contains("eligible"));
     QuantizedGroupedFusion.run(&mut g, &ctx).unwrap();
     assert_eq!(g.node(anchor).op_type, quantized_grouped::OP);
     assert_eq!(g.node(anchor).inputs[1], g.node(anchor).inputs[4]);
-    assert_eq!(g.outputs, [output]);
-    assert_eq!(g.value(output).producer, Some(anchor));
+    assert_eq!(g.outputs(), [output]);
+    assert_eq!(g.value(output).producer(), Some(anchor));
     assert!(g.try_node(dq).is_none());
     assert!(g.try_node(decode).is_none());
     assert!(g.try_value(bank).is_none());
@@ -468,12 +468,12 @@ fn affine_rewrite_erases_an_internally_shared_decode_but_keeps_projection_output
 #[test]
 fn affine_rewrite_preserves_order_and_outputs_for_independent_projections() {
     let mut g = graph(Spelling::Unpack);
-    let first_output = g.outputs[0];
-    let first = g.value(first_output).producer.unwrap();
+    let first_output = g.outputs()[0];
+    let first = g.value(first_output).producer().unwrap();
     let bank = g.node(first).inputs[1].unwrap();
-    let mut dq = g.node(g.value(bank).producer.unwrap()).clone();
+    let mut dq = g.node(g.value(bank).producer().unwrap()).clone();
     let codes = dq.inputs[0].unwrap();
-    let mut unpack = g.node(g.value(codes).producer.unwrap()).clone();
+    let mut unpack = g.node(g.value(codes).producer().unwrap()).clone();
     let packed = g.create_value(D::Uint8, static_shape([2, 2, 2]));
     let decoded = g.create_value(D::Uint8, static_shape([2, 2, 4]));
     g.add_input(packed);
@@ -496,7 +496,7 @@ fn affine_rewrite_preserves_order_and_outputs_for_independent_projections() {
         .run(&mut g, &PassContext::new())
         .unwrap();
 
-    assert_eq!(g.outputs, [first_output, output]);
+    assert_eq!(g.outputs(), [first_output, output]);
     let fused: Vec<_> = g
         .topological_order()
         .unwrap()

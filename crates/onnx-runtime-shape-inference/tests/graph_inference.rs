@@ -226,13 +226,13 @@ fn nested_if_captures_prior_outer_node_output() {
     for outer_attr in ["then_branch", "else_branch"] {
         let outer_branch = &graph.subgraphs[&(if_node, outer_attr.into())];
         let nested_if = NodeId(0);
-        let nested_output = outer_branch.outputs[0];
+        let nested_output = outer_branch.outputs()[0];
         assert_eq!(outer_branch.value(nested_output).dtype, DataType::Float16);
         assert_eq!(outer_branch.value(nested_output).shape, expected_shape);
 
         for inner_attr in ["then_branch", "else_branch"] {
             let inner_branch = &outer_branch.subgraphs[&(nested_if, inner_attr.into())];
-            let inner_output = inner_branch.outputs[0];
+            let inner_output = inner_branch.outputs()[0];
             assert_eq!(inner_branch.value(inner_output).dtype, DataType::Float16);
             assert_eq!(inner_branch.value(inner_output).shape, expected_shape);
         }
@@ -255,10 +255,10 @@ fn if_branch_local_symbols_merge_to_fresh_parent_symbol() {
     let if_node = graph.node(NodeId(0));
     let then_branch = &graph.subgraphs[&(if_node.id, "then_branch".into())];
     let else_branch = &graph.subgraphs[&(if_node.id, "else_branch".into())];
-    let Dim::Symbolic(then_symbol) = then_branch.value(then_branch.outputs[0]).shape[1] else {
+    let Dim::Symbolic(then_symbol) = then_branch.value(then_branch.outputs()[0]).shape[1] else {
         panic!("expected then-branch local symbol");
     };
-    let Dim::Symbolic(else_symbol) = else_branch.value(else_branch.outputs[0]).shape[1] else {
+    let Dim::Symbolic(else_symbol) = else_branch.value(else_branch.outputs()[0]).shape[1] else {
         panic!("expected else-branch local symbol");
     };
     assert_eq!(

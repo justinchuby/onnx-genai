@@ -4569,7 +4569,7 @@ mod tests {
         for input in [2usize, 3, 5, 6] {
             let value = graph.node(node).inputs[input].expect("initializer input");
             assert!(matches!(
-                graph.initializers.get(&value),
+                graph.initializers().get(&value),
                 Some(WeightRef::External { .. })
             ));
         }

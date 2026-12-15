@@ -137,7 +137,7 @@ impl OptimizationPass for ConstantFolding {
                 // Leave unused outputs for DCE without spending fold budget on them.
                 if !graph
                     .try_value(out)
-                    .is_some_and(|value| value.is_graph_output || graph.has_uses(out))
+                    .is_some_and(|value| value.is_graph_output() || graph.has_uses(out))
                 {
                     continue;
                 }
@@ -370,7 +370,7 @@ fn fold_scatter_overwrites(graph: &mut Graph) {
         else {
             continue;
         };
-        if graph.value(output).is_graph_output || captures.contains(&output) {
+        if graph.value(output).is_graph_output() || captures.contains(&output) {
             // Keep public or lexically captured value names and their metadata.
             let mut identity =
                 onnx_runtime_ir::Node::new(id, "Identity", vec![Some(updates)], vec![output]);
@@ -425,7 +425,7 @@ fn full_scatter_overwrite(
     let shape = as_static_shape(data.tensor_shape()?)?;
     let rank = shape.len();
     let indices_value = graph.try_value(*indices)?;
-    if rank == 0 || indices_value.dtype != DataType::Int64 || indices_value.is_graph_input {
+    if rank == 0 || indices_value.dtype != DataType::Int64 || indices_value.is_graph_input() {
         return None;
     }
     let indices_shape = as_static_shape(indices_value.tensor_shape()?)?;
@@ -449,7 +449,7 @@ fn full_scatter_overwrite(
             }
         }
     } else {
-        prove_scatter_concat_columns(graph, indices_value.producer?, &shape, column_budget)?;
+        prove_scatter_concat_columns(graph, indices_value.producer()?, &shape, column_budget)?;
     }
     Some((*output, *updates))
 }
@@ -518,7 +518,7 @@ fn inline_const(graph: &Graph, value: ValueId) -> Option<&TensorData> {
     if !graph.is_constant_initializer(value) {
         return None;
     }
-    match graph.initializers.get(&value)? {
+    match graph.initializers().get(&value)? {
         WeightRef::Inline(t) => Some(t),
         WeightRef::External { .. } | WeightRef::Unresolved { .. } => None,
     }
@@ -2232,7 +2232,7 @@ mod tests {
             .unwrap();
         assert_eq!(graph.node(scatter).op_type, "Identity");
         assert_eq!(graph.node(scatter).inputs, [Some(updates)]);
-        assert_eq!(graph.outputs, [out]);
+        assert_eq!(graph.outputs(), [out]);
         assert_eq!(graph.value(out).name.as_deref(), Some("out"));
         assert_eq!(graph.value(out).shape, static_shape([0, 2]));
         assert!(graph.validate().is_ok());
@@ -2303,7 +2303,7 @@ mod tests {
                 .run(&mut graph, &PassContext::new())
                 .unwrap();
             assert_eq!(graph.node(scatter).op_type, "Identity");
-            assert!(!graph.initializers.contains_key(&indices));
+            assert!(!graph.initializers().contains_key(&indices));
             DeadNodeElimination
                 .run(&mut graph, &PassContext::new())
                 .unwrap();
@@ -2550,7 +2550,7 @@ mod tests {
                 let Some(out) = node.outputs[0] else { continue };
                 let folded = fold_node(graph, &node, &mut 0);
                 let Some(tensor) = folded else { continue };
-                let needed = graph.outputs.contains(&out)
+                let needed = graph.outputs().contains(&out)
                     || graph.try_value(out).is_some_and(|_| graph.has_uses(out));
                 if !needed {
                     continue;
@@ -2777,8 +2777,8 @@ mod tests {
             .run(&mut graph, &PassContext::new())
             .unwrap();
         assert!(graph.try_node(root).is_some());
-        assert!(!graph.initializers.contains_key(&out));
-        assert!(graph.inputs.contains(&a));
+        assert!(!graph.initializers().contains_key(&out));
+        assert!(graph.inputs().contains(&a));
     }
 
     #[test]

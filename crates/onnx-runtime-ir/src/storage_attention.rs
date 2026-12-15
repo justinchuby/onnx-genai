@@ -458,7 +458,7 @@ pub fn recognize(
         if graph.value(value).dtype == dtype {
             continue;
         }
-        if graph.outputs.contains(&value) {
+        if graph.outputs().contains(&value) {
             return Ok(decline(
                 "a Float32 present cache is itself published; retain its explicit precision boundary instead of hiding a whole-cache decode",
             ));
@@ -542,7 +542,7 @@ impl Region {
             if let Some(cast) = load.cast
                 && graph.try_node(cast).is_some()
                 && !graph.has_uses(load.original)
-                && !graph.outputs.contains(&load.original)
+                && !graph.outputs().contains(&load.original)
             {
                 graph.remove_node(cast);
             }
@@ -648,7 +648,7 @@ mod tests {
     fn storage_rewrite_preserves_public_caches_and_eliminates_metadata_only_widening() {
         for dtype in [DataType::Float16, DataType::BFloat16] {
             let mut f = fixture(dtype);
-            let outputs = f.graph.outputs.clone();
+            let outputs = f.graph.outputs().to_vec();
             rewrite(&mut f.graph, f.attention);
             let node = f.graph.node(f.attention);
             assert_eq!(node.op_type, OP);
@@ -656,7 +656,7 @@ mod tests {
             assert_eq!(Metadata::from_node(node).unwrap().source_opset, 23);
             assert_eq!(node.inputs[4], Some(f.past));
             assert_eq!(node.outputs[1], Some(f.present));
-            assert_eq!(f.graph.outputs, outputs);
+            assert_eq!(f.graph.outputs(), outputs);
             assert_eq!(f.graph.node(f.shape_past).inputs[0], Some(f.past));
             assert_eq!(f.graph.node(f.shape_present).inputs[0], Some(f.present));
             assert!(f.graph.try_node(f.past_load).is_none());
@@ -691,7 +691,7 @@ mod tests {
         let source = f
             .graph
             .create_value(DataType::Float32, f.graph.value(rounded).shape.clone());
-        let mut inputs = f.graph.inputs.clone();
+        let mut inputs = f.graph.inputs().to_vec();
         inputs.retain(|value| *value != rounded);
         f.graph.set_inputs(inputs);
         f.graph.add_input(source);
@@ -742,7 +742,7 @@ mod tests {
             Recognition::Declined(reason) if reason.contains("itself published")
         ));
         drop(session);
-        let mut outputs = f.graph.outputs.clone();
+        let mut outputs = f.graph.outputs().to_vec();
         outputs.retain(|value| *value != f.wide_present);
         f.graph.set_outputs(outputs);
         f.graph.value_mut(f.past).dtype = DataType::BFloat16;

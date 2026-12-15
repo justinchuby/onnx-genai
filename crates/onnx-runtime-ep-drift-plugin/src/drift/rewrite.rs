@@ -79,7 +79,7 @@ pub(super) fn apply_closed_replacements(graph: &mut Graph, replacements: Vec<Clo
         .into_iter()
         .map(|replacement| (replacement.source_nodes, replacement.replacement))
         .collect();
-    let outputs = graph.outputs.iter().copied().collect();
+    let outputs = graph.outputs().iter().copied().collect();
     graph.replace_node_groups(groups, &outputs);
 }
 
@@ -185,7 +185,7 @@ mod tests {
             .unwrap();
         g.validate().unwrap();
         assert_eq!(g.opset_imports.get(DRIFT_DOMAIN), Some(&1));
-        let vis = g.node(g.value(out).producer.unwrap());
+        let vis = g.node(g.value(out).producer().unwrap());
         assert_eq!(vis.domain, DRIFT_DOMAIN);
         assert_eq!(vis.op_type, crate::drift::visibility::OP);
         assert_eq!(vis.version, Some(1));
@@ -256,7 +256,7 @@ mod tests {
         sw.validate().unwrap();
         assert_eq!(sw.opset_imports.get(DRIFT_DOMAIN), Some(&1));
         assert_eq!(sw.nodes.len(), 1);
-        let fused = sw.node(sw.value(sw_out).producer.unwrap());
+        let fused = sw.node(sw.value(sw_out).producer().unwrap());
         assert_eq!(fused.domain, DRIFT_DOMAIN);
         assert_eq!(fused.op_type, crate::drift::stream_writeback::OP);
         assert_eq!(fused.attr("order").and_then(Attribute::as_int), Some(0));
@@ -298,7 +298,7 @@ mod tests {
             .run(&mut mx, &PassContext::new())
             .unwrap();
         mx.validate().unwrap();
-        let mix_node = mx.node(mx.value(out_m).producer.unwrap());
+        let mix_node = mx.node(mx.value(out_m).producer().unwrap());
         assert_eq!(mix_node.domain, DRIFT_DOMAIN);
         assert_eq!(mix_node.op_type, crate::drift::stream_writeback::MIX_OP);
         assert_eq!(mix_node.inputs, vec![Some(proj), Some(sig)]);

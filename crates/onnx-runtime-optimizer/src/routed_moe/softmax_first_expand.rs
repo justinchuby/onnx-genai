@@ -461,7 +461,7 @@ impl OptimizationPass for Expand {
                 g.symbol_derivations.push((derived, source));
             }
             let mut values: HashMap<_, _> = bindings.into_iter().collect();
-            values.insert(graph.outputs[0], original_output);
+            values.insert(graph.outputs()[0], original_output);
             for (old, value) in graph.values.iter() {
                 if values.contains_key(&old) {
                     continue;
@@ -481,7 +481,7 @@ impl OptimizationPass for Expand {
                     .collect();
                 let new = g.create_value(value.dtype, dims);
                 values.insert(old, new);
-                if let Some(weight) = graph.initializers.get(&old) {
+                if let Some(weight) = graph.initializers().get(&old) {
                     g.set_initializer(new, weight.clone());
                 }
             }
@@ -582,7 +582,7 @@ mod tests {
                 g.node_mut(id).name = "authored_source".into();
                 g.node_mut(id).doc_string = Some("original source description".into());
                 let before = g.node(id).clone();
-                let outputs = g.outputs.clone();
+                let outputs = g.outputs().to_vec();
                 let imports = g.opset_imports.clone();
                 assert!(prepare(&g, &before).is_ok());
                 Expand.run(&mut g, &PassContext::default()).unwrap();
@@ -590,7 +590,7 @@ mod tests {
                 assert_eq!(g.node(id).outputs, before.outputs);
                 assert_eq!(g.node(id).name, before.name);
                 assert_eq!(g.node(id).doc_string, before.doc_string);
-                assert_eq!(g.outputs, outputs);
+                assert_eq!(g.outputs(), outputs);
                 assert_eq!(g.opset_imports, imports);
                 let order = g.topological_order().unwrap();
                 let nodes = order.iter().map(|&id| g.node(id)).collect::<Vec<_>>();
@@ -627,7 +627,7 @@ mod tests {
                 .unwrap();
                 assert_eq!(reloaded.num_nodes(), g.num_nodes());
                 assert_eq!(
-                    reloaded.value(reloaded.outputs[0]).name.as_deref(),
+                    reloaded.value(reloaded.outputs()[0]).name.as_deref(),
                     Some("result")
                 );
             }
@@ -699,6 +699,6 @@ mod tests {
         let captured = g.captured_inputs_by_node();
         Expand.run(&mut g, &PassContext::default()).unwrap();
         assert_eq!(g.captured_inputs_by_node(), captured);
-        assert_eq!(g.value(y).producer, Some(id));
+        assert_eq!(g.value(y).producer(), Some(id));
     }
 }

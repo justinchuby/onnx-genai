@@ -49,7 +49,7 @@ fn check_dynamic_selection(use_mlx: bool, choice: Choice, direct: bool) {
 
     let fixture = fixture_banks(3, 48, 48, [None, None]);
     let mut original = unfused_reference(&fixture.graph, fixture.banks);
-    let selected_output = original.outputs.len();
+    let selected_output = original.outputs().len();
     original.add_output(fixture.selected);
     let mut reference = crate::InferenceSession::from_graph(original).unwrap();
     let mut graph = fixture.graph;
@@ -168,7 +168,7 @@ fn check_dynamic_selection(use_mlx: bool, choice: Choice, direct: bool) {
             [4., 3., -2., -2., 4., 3., 3., 4., -2.],
         ];
         let inputs: Vec<_> = graph
-            .inputs
+            .inputs()
             .iter()
             .map(|&id| {
                 let value = graph.value(id);

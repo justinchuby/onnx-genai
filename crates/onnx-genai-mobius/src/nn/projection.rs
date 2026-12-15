@@ -429,7 +429,7 @@ mod tests {
         graph.output("probe", &input)?;
         let rejected = graph.finish()?;
         assert_eq!(rejected.num_nodes(), 1);
-        assert!(rejected.initializers.is_empty());
+        assert!(rejected.initializers().is_empty());
         let mut graph = GraphBuilder::new(limits);
         let input = graph.input(
             "input",
@@ -443,7 +443,7 @@ mod tests {
         let built = graph.finish()?;
         assert_eq!(
             built
-                .initializers
+                .initializers()
                 .values()
                 .filter(|w| matches!(w, WeightRef::Unresolved { .. }))
                 .count(),

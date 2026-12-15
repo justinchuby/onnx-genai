@@ -221,10 +221,10 @@ impl GraphBuilder {
         // A produced SSA edge can become the task port directly: names do not
         // participate in wiring. Preserve source keys/input ports and allocate
         // an alias edge only when a value already has another public ABI name.
-        let rename = self.graph.value(id).producer.is_some()
-            && !self.graph.inputs.contains(&id)
-            && !self.graph.initializers.contains_key(&id)
-            && !self.graph.outputs.contains(&id);
+        let rename = self.graph.value(id).producer().is_some()
+            && !self.graph.inputs().contains(&id)
+            && !self.graph.initializers().contains_key(&id)
+            && !self.graph.outputs().contains(&id);
         let out = if rename {
             id
         } else {
@@ -276,7 +276,7 @@ impl GraphBuilder {
             .extend_from_slice(interner.opaque());
     }
     pub fn finish(mut self) -> Result<Graph> {
-        if self.graph.outputs.is_empty() {
+        if self.graph.outputs().is_empty() {
             return Err(invalid(
                 "task has no output ports; bind the actual outputs before finish",
             ));
@@ -449,7 +449,7 @@ impl OpBuilder<'_> {
         Ok(value)
     }
     fn existing_constant(&self, c: &Constant) -> Option<ValueId> {
-        self.builder.constants.get(&c.hash)?.iter().copied().find(|id|matches!(self.builder.graph.initializers.get(id),Some(WeightRef::Inline(t)) if equal(t,&c.tensor)))
+        self.builder.constants.get(&c.hash)?.iter().copied().find(|id|matches!(self.builder.graph.initializers().get(id),Some(WeightRef::Inline(t)) if equal(t,&c.tensor)))
     }
     fn commit_constant(&mut self, c: Constant) -> ValueId {
         let id = self.builder.auto_value();
@@ -914,9 +914,9 @@ mod tests {
             graph.output("a", &a)?;
             graph.output("b", &b)?;
             let graph = graph.finish()?;
-            assert_eq!(graph.initializers.len(), 1);
-            assert_eq!(graph.outputs.len(), 2);
-            for &out in &graph.outputs {
+            assert_eq!(graph.initializers().len(), 1);
+            assert_eq!(graph.outputs().len(), 2);
+            for &out in graph.outputs() {
                 assert_eq!(
                     graph.value(out).tensor_shape(),
                     Some(&vec![2.into(), 3.into()])
@@ -966,7 +966,7 @@ mod tests {
         graph.output("restored", &restored)?;
         let graph = graph.finish()?;
         assert_eq!(
-            graph.value(graph.outputs[0]).tensor_shape(),
+            graph.value(graph.outputs()[0]).tensor_shape(),
             Some(&vec![2.into(), 3.into()])
         );
         Ok(())
@@ -984,7 +984,7 @@ mod tests {
         );
         assert_eq!(graph.graph.num_nodes(), 0);
         assert_eq!(graph.inline_bytes, 0);
-        assert!(graph.graph.initializers.is_empty());
+        assert!(graph.graph.initializers().is_empty());
         let mut op = graph.ops();
         let a = op.onnx("Add", &[(&x).into(), Input::F32(1.)], &[])?;
         let b = op.onnx("Add", &[(&a).into(), Input::F32(1.)], &[])?;
@@ -994,7 +994,7 @@ mod tests {
         assert_ne!(op.constant(&positive)?, op.constant(&negative)?);
         graph.output("out", &b)?;
         let graph = graph.finish()?;
-        assert_eq!(graph.initializers.len(), 3);
+        assert_eq!(graph.initializers().len(), 3);
         Ok(())
     }
     #[test]
@@ -1045,7 +1045,7 @@ mod tests {
                 .contains("canonical inference")
         );
         assert_eq!(second.graph.num_nodes(), 0);
-        assert!(second.graph.initializers.is_empty());
+        assert!(second.graph.initializers().is_empty());
         let out = second.ops().add(&y, &y)?;
         second.output("out", &out)?;
         second.finish()?;
@@ -1128,7 +1128,7 @@ mod tests {
         );
         assert_eq!(graph.ops().parameter(&module.weight)?, first);
         graph.output("weight", &first)?;
-        assert_eq!(graph.finish()?.initializers.len(), 1);
+        assert_eq!(graph.finish()?.initializers().len(), 1);
         Ok(())
     }
     #[test]
@@ -1145,7 +1145,7 @@ mod tests {
         let value = graph.ops().parameter(&parameter)?;
         graph.output("raw", &value)?;
         let graph = graph.finish()?;
-        let weight = graph.initializers.values().next().unwrap();
+        let weight = graph.initializers().values().next().unwrap();
         assert!(
             matches!(weight, WeightRef::Unresolved { dtype: DataType::Uint8, dims } if dims == &[18])
         );
@@ -1181,7 +1181,7 @@ mod tests {
         assert!(graph.ops().type_info(&out)?.is_none());
         graph.output("out", &out)?;
         let graph = graph.finish()?;
-        let out = graph.value(graph.outputs[0]);
+        let out = graph.value(graph.outputs()[0]);
         assert!(out.tensor_shape().is_none());
         assert!(out.tensor_dtype().is_none());
         Ok(())
@@ -1205,7 +1205,7 @@ mod tests {
             .ops()
             .onnx("Clip", &[(&x).into(), Input::F32(0.)], &[])?;
         graph.output("out", &out)?;
-        assert_eq!(graph.finish()?.initializers.len(), 1);
+        assert_eq!(graph.finish()?.initializers().len(), 1);
         Ok(())
     }
     #[test]
@@ -1253,20 +1253,20 @@ mod tests {
                 ("is_causal", Attribute::Int(1)),
             ],
         )?;
-        let producer = task.graph.value(outputs[1].id).producer.unwrap();
+        let producer = task.graph.value(outputs[1].id).producer().unwrap();
         task.output("present.key", &outputs[1])?;
         task.output("present.value", &outputs[2])?;
         task.output("key.alias", &outputs[1])?;
         let graph = task.finish()?;
-        assert_eq!(graph.outputs[0], outputs[1].id);
-        assert_eq!(graph.outputs[1], outputs[2].id);
-        assert_eq!(graph.value(graph.outputs[0]).producer, Some(producer));
-        assert_eq!(graph.value(graph.outputs[1]).producer, Some(producer));
+        assert_eq!(graph.outputs()[0], outputs[1].id);
+        assert_eq!(graph.outputs()[1], outputs[2].id);
+        assert_eq!(graph.value(graph.outputs()[0]).producer(), Some(producer));
+        assert_eq!(graph.value(graph.outputs()[1]).producer(), Some(producer));
         let attention = graph.node(producer);
         assert_eq!(attention.op_type, "Attention");
         assert_eq!(attention.outputs[1], Some(outputs[1].id));
         assert_eq!(attention.outputs[2], Some(outputs[2].id));
-        let alias = graph.node(graph.value(graph.outputs[2]).producer.unwrap());
+        let alias = graph.node(graph.value(graph.outputs()[2]).producer().unwrap());
         assert_eq!(alias.op_type, "Identity");
         assert_eq!(alias.inputs, vec![Some(outputs[1].id)]);
         assert_eq!(
@@ -1286,7 +1286,7 @@ mod tests {
         task.output("weight.alias", &weight)?;
         let mut foreign_task = builder();
         let foreign = foreign_task.input("foreign", DataType::Float32, vec![2.into()])?;
-        let before_outputs = task.graph.outputs.clone();
+        let before_outputs = task.graph.outputs().to_vec();
         let before_names = task.names.clone();
         assert!(
             task.output("foreign.alias", &foreign)
@@ -1295,7 +1295,7 @@ mod tests {
                 .contains("different graph")
         );
         assert!(task.output("input.alias", &input).is_err());
-        assert_eq!(task.graph.outputs, before_outputs);
+        assert_eq!(task.graph.outputs(), before_outputs);
         assert_eq!(task.names, before_names);
         let graph = task.finish()?;
         assert_eq!(graph.value(input.id).name.as_deref(), Some("source.input"));
@@ -1303,10 +1303,10 @@ mod tests {
             graph.value(weight.id).name.as_deref(),
             Some(parameter.binding().name.as_str())
         );
-        assert!(graph.inputs.contains(&input.id));
-        assert!(graph.initializers.contains_key(&weight.id));
-        for (output, original) in graph.outputs.iter().zip([input.id, weight.id]) {
-            let alias = graph.node(graph.value(*output).producer.unwrap());
+        assert!(graph.inputs().contains(&input.id));
+        assert!(graph.initializers().contains_key(&weight.id));
+        for (output, original) in graph.outputs().iter().zip([input.id, weight.id]) {
+            let alias = graph.node(graph.value(*output).producer().unwrap());
             assert_eq!(alias.op_type, "Identity");
             assert_eq!(alias.inputs, vec![Some(original)]);
         }

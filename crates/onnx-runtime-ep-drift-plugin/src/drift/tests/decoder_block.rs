@@ -370,8 +370,8 @@ fn metal_v5_decoder_block_graph_boundary() -> anyhow::Result<()> {
         scope: GraphKernelScope::Unscoped,
         graph: &graph,
         nodes: &body_nodes,
-        inputs: &graph.inputs,
-        outputs: &graph.outputs,
+        inputs: graph.inputs(),
+        outputs: graph.outputs(),
     })?;
     let dims: Vec<_> = shapes
         .iter()
@@ -3049,7 +3049,7 @@ fn check_whole_graph_packed_expert_routes(
         let scores = graph.create_value(DataType::Float32, static_shape([tokens, 2]));
         let selected = graph.create_value(DataType::Float32, static_shape([tokens, selections]));
         let k = graph.create_value(DataType::Int64, static_shape([1]));
-        graph.initializers.insert(
+        graph.set_initializer(
             k,
             WeightRef::Inline(
                 TensorData::from_raw(
@@ -3260,7 +3260,7 @@ fn metal_v5_whole_graph_packed_row_gather() -> anyhow::Result<()> {
     let repeated = graph.create_value(DataType::Float32, static_shape([4, 32]));
     let output = graph.create_value(DataType::Float32, static_shape([4, 32]));
     let repeats = graph.create_value(DataType::Int64, static_shape([2]));
-    graph.initializers.insert(
+    graph.set_initializer(
         repeats,
         onnx_runtime_ir::WeightRef::Inline(std::sync::Arc::new(
             onnx_runtime_ir::TensorData::from_raw(
@@ -3362,7 +3362,7 @@ fn metal_v5_whole_graph_packed_row_gather() -> anyhow::Result<()> {
     assert_eq!(&result[32..64], &[-3.; 32]);
     assert_eq!(&result[..64], &result[64..]);
     graph.remove_input(1);
-    graph.initializers.insert(
+    graph.set_initializer(
         indices,
         WeightRef::Inline(
             TensorData::from_raw(
@@ -3514,7 +3514,7 @@ fn metal_v5_whole_graph_causal_conv_state_stays_on_device() -> anyhow::Result<()
             let mut inputs = vec![Some(wide)];
             for item in [0_i64, 1, -1] {
                 let id = graph.create_value(DataType::Int64, static_shape([1]));
-                graph.initializers.insert(
+                graph.set_initializer(
                     id,
                     WeightRef::Inline(Arc::new(TensorData::from_raw(
                         DataType::Int64,
@@ -3676,7 +3676,7 @@ fn metal_v5_stream_writeback_fuses_exclusive_block_add() -> anyhow::Result<()> {
                 .iter()
                 .flat_map(|value| value.to_le_bytes())
                 .collect();
-            graph.initializers.insert(
+            graph.set_initializer(
                 id,
                 WeightRef::Inline(Arc::new(TensorData::from_raw(
                     DataType::Int64,
@@ -3792,7 +3792,7 @@ fn metal_v5_whole_graph_pairs_query_and_key_l2() -> anyhow::Result<()> {
     let mut normalize = |input, epsilon: f32| {
         let constant = |graph: &mut onnx_runtime_ir::Graph, dtype, shape: Vec<usize>, bytes| {
             let id = graph.create_value(dtype, static_shape(shape.iter().copied()));
-            graph.initializers.insert(
+            graph.set_initializer(
                 id,
                 WeightRef::Inline(Arc::new(TensorData::from_raw(dtype, shape, bytes))),
             );
@@ -4002,7 +4002,7 @@ fn metal_v5_whole_graph_int64_unit_range_checks_extent() -> anyhow::Result<()> {
     let start = graph.create_value(DataType::Int64, static_shape([]));
     let end = graph.create_value(DataType::Int64, static_shape([]));
     let delta = graph.create_value(DataType::Int64, static_shape([]));
-    graph.initializers.insert(
+    graph.set_initializer(
         delta,
         WeightRef::Inline(Arc::new(TensorData::from_raw(
             DataType::Int64,
@@ -4798,7 +4798,7 @@ fn metal_v5_whole_graph_q8_split_gate_and_kv_pair() -> anyhow::Result<()> {
     let add_i64 = |g: &mut onnx_runtime_ir::Graph, vals: &[i64]| {
         let id = g.create_value(DataType::Int64, static_shape([vals.len()]));
         let bytes: Vec<u8> = vals.iter().flat_map(|v| v.to_le_bytes()).collect();
-        g.initializers.insert(
+        g.set_initializer(
             id,
             WeightRef::Inline(std::sync::Arc::new(onnx_runtime_ir::TensorData::from_raw(
                 DataType::Int64,
@@ -4974,7 +4974,7 @@ fn metal_v5_whole_graph_writeback_grouped_rms_and_q8_input_gate() -> anyhow::Res
     let add_i64 = |g: &mut onnx_runtime_ir::Graph, vals: &[i64]| {
         let id = g.create_value(DataType::Int64, static_shape([vals.len()]));
         let bytes: Vec<u8> = vals.iter().flat_map(|v| v.to_le_bytes()).collect();
-        g.initializers.insert(
+        g.set_initializer(
             id,
             WeightRef::Inline(std::sync::Arc::new(onnx_runtime_ir::TensorData::from_raw(
                 DataType::Int64,
@@ -5206,7 +5206,7 @@ fn metal_v5_whole_graph_q8_half_pair_and_la_gated_rms() -> anyhow::Result<()> {
     let add_i64 = |g: &mut onnx_runtime_ir::Graph, vals: &[i64]| {
         let id = g.create_value(DataType::Int64, static_shape([vals.len()]));
         let bytes: Vec<u8> = vals.iter().flat_map(|v| v.to_le_bytes()).collect();
-        g.initializers.insert(
+        g.set_initializer(
             id,
             WeightRef::Inline(std::sync::Arc::new(onnx_runtime_ir::TensorData::from_raw(
                 DataType::Int64,
@@ -5522,7 +5522,7 @@ fn metal_v5_whole_graph_rms_rotary_and_scatter_pair() -> anyhow::Result<()> {
     let add_i64 = |g: &mut onnx_runtime_ir::Graph, vals: &[i64]| {
         let id = g.create_value(DataType::Int64, static_shape([vals.len()]));
         let bytes: Vec<u8> = vals.iter().flat_map(|v| v.to_le_bytes()).collect();
-        g.initializers.insert(
+        g.set_initializer(
             id,
             WeightRef::Inline(std::sync::Arc::new(onnx_runtime_ir::TensorData::from_raw(
                 DataType::Int64,
@@ -5869,7 +5869,7 @@ fn metal_v5_whole_graph_swiglu_router_and_rotary_pair() -> anyhow::Result<()> {
     let add_i64 = |g: &mut onnx_runtime_ir::Graph, vals: &[i64]| {
         let id = g.create_value(DataType::Int64, static_shape([vals.len()]));
         let bytes: Vec<u8> = vals.iter().flat_map(|v| v.to_le_bytes()).collect();
-        g.initializers.insert(
+        g.set_initializer(
             id,
             WeightRef::Inline(std::sync::Arc::new(onnx_runtime_ir::TensorData::from_raw(
                 DataType::Int64,
@@ -6310,7 +6310,7 @@ fn metal_v5_whole_graph_grouped_shared_down() -> anyhow::Result<()> {
             .iter()
             .flat_map(|v| v.to_le_bytes())
             .collect();
-        g.initializers.insert(
+        g.set_initializer(
             id,
             WeightRef::Inline(std::sync::Arc::new(onnx_runtime_ir::TensorData::from_raw(
                 DataType::Int64,
@@ -6601,7 +6601,7 @@ fn metal_v5_whole_graph_sliced_permuted_gated_rms() -> anyhow::Result<()> {
     let c_i64 = |g: &mut onnx_runtime_ir::Graph, vals: &[i64]| {
         let id = g.create_value(DataType::Int64, static_shape([vals.len()]));
         let bytes: Vec<u8> = vals.iter().flat_map(|v| v.to_le_bytes()).collect();
-        g.initializers.insert(
+        g.set_initializer(
             id,
             WeightRef::Inline(std::sync::Arc::new(onnx_runtime_ir::TensorData::from_raw(
                 DataType::Int64,
@@ -6754,7 +6754,7 @@ fn metal_v5_whole_graph_conv_la_gated_rms() -> anyhow::Result<()> {
     let c_i64 = |g: &mut onnx_runtime_ir::Graph, vals: &[i64]| {
         let id = g.create_value(DataType::Int64, static_shape([vals.len()]));
         let bytes: Vec<u8> = vals.iter().flat_map(|v| v.to_le_bytes()).collect();
-        g.initializers.insert(
+        g.set_initializer(
             id,
             WeightRef::Inline(std::sync::Arc::new(onnx_runtime_ir::TensorData::from_raw(
                 DataType::Int64,
@@ -6766,7 +6766,7 @@ fn metal_v5_whole_graph_conv_la_gated_rms() -> anyhow::Result<()> {
     };
     let c_f32 = |g: &mut onnx_runtime_ir::Graph, val: f32| {
         let id = g.create_value(DataType::Float32, static_shape([1]));
-        g.initializers.insert(
+        g.set_initializer(
             id,
             WeightRef::Inline(std::sync::Arc::new(onnx_runtime_ir::TensorData::from_raw(
                 DataType::Float32,
@@ -7766,7 +7766,7 @@ fn metal_static_fill_preserves_signed_words_and_batch_geometry() -> anyhow::Resu
     let shape = [2_i64, 3, 2, 3];
     let literal = -4_294_967_293_i64;
     let shape_id = graph.create_value(DataType::Int64, static_shape([4]));
-    graph.initializers.insert(
+    graph.set_initializer(
         shape_id,
         WeightRef::Inline(
             TensorData::from_raw(
@@ -10081,7 +10081,7 @@ fn metal_v5_scatter_shared_1d_inverse_map_matches_reference() -> anyhow::Result<
         let i_id = graph.create_value(DataType::Int64, static_shape(shape_idx_1d));
         let u_id = graph.create_value(DataType::Float32, static_shape(shape_upd));
         let exp_shape_id = graph.create_value(DataType::Int64, static_shape([4]));
-        graph.initializers.insert(
+        graph.set_initializer(
             exp_shape_id,
             onnx_runtime_ir::WeightRef::Inline(
                 TensorData::from_raw(
@@ -10270,31 +10270,31 @@ fn metal_v5_packed_rhs_prefill_lightning_indexer_matches_reference() -> anyhow::
     let axes2 = graph.create_value(DataType::Int64, static_shape([1]));
     let scale_id = graph.create_value(DataType::Float32, static_shape([]));
     let ninf_id = graph.create_value(DataType::Float32, static_shape([]));
-    graph.initializers.insert(
+    graph.set_initializer(
         zero_i64,
         WeightRef::Inline(
             TensorData::from_raw(DataType::Int64, vec![], 0i64.to_le_bytes().to_vec()).into(),
         ),
     );
-    graph.initializers.insert(
+    graph.set_initializer(
         axes1,
         WeightRef::Inline(
             TensorData::from_raw(DataType::Int64, vec![1], 1i64.to_le_bytes().to_vec()).into(),
         ),
     );
-    graph.initializers.insert(
+    graph.set_initializer(
         axes2,
         WeightRef::Inline(
             TensorData::from_raw(DataType::Int64, vec![1], 2i64.to_le_bytes().to_vec()).into(),
         ),
     );
-    graph.initializers.insert(
+    graph.set_initializer(
         scale_id,
         WeightRef::Inline(
             TensorData::from_raw(DataType::Float32, vec![], scale.to_le_bytes().to_vec()).into(),
         ),
     );
-    graph.initializers.insert(
+    graph.set_initializer(
         ninf_id,
         WeightRef::Inline(
             TensorData::from_raw(
@@ -10727,7 +10727,7 @@ fn metal_v5_flat_stream_rms_prefill_matches_reference() -> anyhow::Result<()> {
     let out_id = graph.create_value(DataType::Float32, static_shape([1, tokens, total]));
     let sh_exp = graph.create_value(DataType::Int64, static_shape([4]));
     let sh_flat = graph.create_value(DataType::Int64, static_shape([3]));
-    graph.initializers.insert(
+    graph.set_initializer(
         sh_exp,
         WeightRef::Inline(
             TensorData::from_raw(
@@ -10741,7 +10741,7 @@ fn metal_v5_flat_stream_rms_prefill_matches_reference() -> anyhow::Result<()> {
             .into(),
         ),
     );
-    graph.initializers.insert(
+    graph.set_initializer(
         sh_flat,
         WeightRef::Inline(
             TensorData::from_raw(
@@ -10835,7 +10835,7 @@ fn metal_v5_attention_prefill_m4_packed_f16_matches_reference() -> anyhow::Resul
     let k_f32 = graph.create_value(DataType::Float32, static_shape([1, kv_heads, keys, depth]));
     let v_f32 = graph.create_value(DataType::Float32, static_shape([1, kv_heads, keys, depth]));
     let out_id = graph.create_value(DataType::Float32, static_shape([1, heads, queries, depth]));
-    graph.initializers.insert(
+    graph.set_initializer(
         zero_i64,
         WeightRef::Inline(
             TensorData::from_raw(DataType::Int64, vec![], 0i64.to_le_bytes().to_vec()).into(),
@@ -11137,7 +11137,7 @@ fn metal_v5_fp8_e4m3fn_cast_and_attention_prefill_matches_reference() -> anyhow:
     let k_f32 = graph.create_value(DataType::Float32, static_shape([1, kv_heads, keys, depth]));
     let v_f32 = graph.create_value(DataType::Float32, static_shape([1, kv_heads, keys, depth]));
     let out_id = graph.create_value(DataType::Float32, static_shape([1, heads, queries, depth]));
-    graph.initializers.insert(
+    graph.set_initializer(
         zero_i64,
         WeightRef::Inline(
             TensorData::from_raw(DataType::Int64, vec![], 0i64.to_le_bytes().to_vec()).into(),

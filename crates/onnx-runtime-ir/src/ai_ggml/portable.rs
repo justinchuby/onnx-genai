@@ -48,7 +48,7 @@ pub fn lower_portable_body(body: &mut Graph, lowered: Node) -> Option<()> {
                 indices = cast_indices;
             }
             let axes = body.create_value(DataType::Int64, vec![Dim::Static(1)]);
-            body.initializers.insert(
+            body.set_initializer(
                 axes,
                 WeightRef::Inline(std::sync::Arc::new(TensorData::from_raw(
                     DataType::Int64,

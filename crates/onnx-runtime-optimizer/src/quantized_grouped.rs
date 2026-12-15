@@ -68,7 +68,7 @@ fn candidate(
     let root = g.node(id);
     let mut region = Vec::new();
     let decode = |value: ValueId, region: &mut Vec<NodeId>| {
-        let matched = if let Some(node) = g.value(value).producer {
+        let matched = if let Some(node) = g.value(value).producer() {
             let rule = if g.node(node).op_type == "Unpack" {
                 &*UNPACK
             } else {
@@ -117,7 +117,7 @@ fn candidate(
     }
     for v in replacement.inputs.iter().flatten().copied() {
         if g.value(v)
-            .producer
+            .producer()
             .is_some_and(|node| region.contains(&node))
         {
             return Ok(Err(Rejection::ErasedInput(v)));
@@ -306,9 +306,9 @@ pub(crate) fn literal(graph: &Graph, ctx: &PassContext, id: ValueId) -> Option<V
         return None;
     }
     let bytes = if graph.is_constant_initializer(id) {
-        ctx.initializer_bytes(graph.initializers.get(&id)?)?
+        ctx.initializer_bytes(graph.initializers().get(&id)?)?
     } else {
-        let node = graph.node(value.producer?);
+        let node = graph.node(value.producer()?);
         if node.op_type != "Constant"
             || !onnx_runtime_ir::is_default_domain(&node.domain)
             || graph.effective_opset(node) != Some(29)

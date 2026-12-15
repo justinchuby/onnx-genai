@@ -40,7 +40,7 @@ fn add_projection(
 ) {
     let [experts, width, depth] = shape;
     let bank = graph.create_value(DataType::Uint8, static_shape([bytes.len()]));
-    graph.initializers.insert(
+    graph.set_initializer(
         bank,
         WeightRef::Inline(Arc::new(TensorData::from_raw(
             DataType::Uint8,
@@ -123,8 +123,8 @@ fn expert_mlp(directory: &std::path::Path, direct: bool) -> anyhow::Result<Graph
         8,
         "gguf:q4_k",
     );
-    let [x, ids] = graph.inputs.as_slice().try_into()?;
-    let gate = graph.outputs[0];
+    let [x, ids] = graph.inputs().try_into()?;
+    let gate = graph.outputs()[0];
     let up = graph.create_value(DataType::Float32, static_shape([1, 8, 512]));
     add_projection(
         &mut graph,
@@ -154,7 +154,7 @@ fn expert_mlp(directory: &std::path::Path, direct: bool) -> anyhow::Result<Graph
             .into_iter()
             .flat_map(i64::to_le_bytes)
             .collect();
-        graph.initializers.insert(
+        graph.set_initializer(
             shape,
             WeightRef::Inline(Arc::new(TensorData::from_raw(
                 DataType::Int64,
@@ -353,7 +353,7 @@ fn check_batched_mul_mat(
         .into_iter()
         .flat_map(|code| [0, 60].into_iter().chain([code; 32]))
         .collect();
-    graph.initializers.insert(
+    graph.set_initializer(
         w,
         WeightRef::Inline(Arc::new(TensorData::from_raw(
             DataType::Uint8,
@@ -488,13 +488,13 @@ fn ggml_stateful_attention_metal() -> anyhow::Result<()> {
         let mut graph = set_rows_graph(4, 2, direct);
         graph.opset_imports.entry(String::new()).or_insert(24);
         let domain = if direct { ai_ggml::DOMAIN } else { "" };
-        let updated = graph.outputs[0];
+        let updated = graph.outputs()[0];
         let shape = graph.create_value(DataType::Int64, static_shape([4]));
         let shape_bytes = [1i64, 1, 4, 2]
             .into_iter()
             .flat_map(i64::to_le_bytes)
             .collect();
-        graph.initializers.insert(
+        graph.set_initializer(
             shape,
             WeightRef::Inline(Arc::new(TensorData::from_raw(
                 DataType::Int64,
@@ -826,7 +826,7 @@ fn ggml_explicit_fused_experts_metal() -> anyhow::Result<()> {
     let mut bank = |name| -> anyhow::Result<ValueId> {
         let bytes = std::fs::read(directory.join(name))?;
         let id = graph.create_value(DataType::Uint8, static_shape([bytes.len()]));
-        graph.initializers.insert(
+        graph.set_initializer(
             id,
             WeightRef::Inline(Arc::new(TensorData::from_raw(
                 DataType::Uint8,
@@ -970,7 +970,7 @@ fn check_parallel_mul_mat(
                 bytes.extend_from_slice(&f16::from_f32(1. / 32.).to_le_bytes());
                 bytes.extend_from_slice(&[code; 32]);
             }
-            graph.initializers.insert(
+            graph.set_initializer(
                 bank,
                 WeightRef::Inline(Arc::new(TensorData::from_raw(
                     DataType::Uint8,
@@ -1626,7 +1626,7 @@ fn check_mixed_codec_expert_metal(
     let mut bank = |format, rows, depth| -> anyhow::Result<_> {
         let (packed, decoded) = codec_reference_bank(directory, format, rows, depth)?;
         let id = graph.create_value(DataType::Uint8, static_shape([packed.len()]));
-        graph.initializers.insert(
+        graph.set_initializer(
             id,
             WeightRef::Inline(Arc::new(TensorData::from_raw(
                 DataType::Uint8,
@@ -2813,7 +2813,7 @@ fn check_skipped_experts(
             .flat_map(|code| [0, 60].into_iter().chain([code; 32]))
             .collect();
         let mut graph = graph(bank, true, [2, 2, 32], 4, "gguf:q8_0");
-        let [x, ids] = graph.inputs.as_slice() else {
+        let [x, ids] = graph.inputs() else {
             anyhow::bail!("expected activation and route inputs");
         };
         let (x, ids) = (*x, *ids);
@@ -5830,7 +5830,7 @@ fn ggml_serialized_biased_expert_metal() -> anyhow::Result<()> {
                     })
                 })
                 .collect();
-            g.initializers.insert(
+            g.set_initializer(
                 bias,
                 WeightRef::Inline(Arc::new(TensorData::from_raw(
                     DataType::Float32,

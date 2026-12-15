@@ -43,7 +43,7 @@ fn weights() -> PathBuf {
 fn typed_keyed_graph_executes_real_native_matmul_without_serialization_and_retries() {
     let path = weights();
     let mut wrong = model();
-    let id = *wrong.initializers.keys().next().unwrap();
+    let id = *wrong.initializers().keys().next().unwrap();
     wrong.set_initializer(
         id,
         WeightRef::Unresolved {

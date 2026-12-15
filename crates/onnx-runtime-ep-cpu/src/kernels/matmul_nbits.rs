@@ -2922,7 +2922,7 @@ pub fn planned_nbits_retained_bytes(graph: &Graph) -> u64 {
         let Some(Some(weight_value)) = node.inputs.get(1) else {
             continue;
         };
-        if !graph.initializers.contains_key(weight_value) {
+        if !graph.initializers().contains_key(weight_value) {
             continue;
         }
         let bits = node

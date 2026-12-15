@@ -444,7 +444,7 @@ impl Executor {
         }
         // Only free values produced by a node in this graph (never graph inputs
         // or initializers), and never free outputs of a memoized `If`.
-        let Some(producer) = self.graph.try_value(vid).and_then(|value| value.producer) else {
+        let Some(producer) = self.graph.try_value(vid).and_then(|value| value.producer()) else {
             return;
         };
         if self.if_last_predicate.contains_key(&producer) {
@@ -1941,7 +1941,7 @@ impl Executor {
                 };
                 (buf.len(), buf.as_ptr(), buf.device(), backing, None)
             } else if view.is_none()
-                && self.graph.initializers.contains_key(&vid)
+                && self.graph.initializers().contains_key(&vid)
                 && self
                     .ep
                     .prepares_immutable_constant(self.graph.node(self.plan[pi].node_id), i)

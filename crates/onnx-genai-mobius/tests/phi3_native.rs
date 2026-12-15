@@ -95,7 +95,7 @@ fn check(authored: Phi3Source, cap: usize, positions: [i64; 6], label: &str, sou
         let inactive = authored.inactive_sources(cap, embeds);
         let emitted = built
             .graph
-            .initializers
+            .initializers()
             .iter()
             .filter(|(_, weight)| matches!(weight, onnx_runtime_ir::WeightRef::Unresolved { .. }))
             .map(|(id, _)| built.graph.value(*id).name.clone().unwrap())
@@ -393,7 +393,7 @@ fn phi3_both_original_banks_and_semantic_failures_refuse_before_build_then_valid
         assert_eq!(inspection.max_sequence_length(), cap);
         let graph = inspection.graph();
         let emitted = graph
-            .initializers
+            .initializers()
             .iter()
             .filter(|(_, weight)| matches!(weight, onnx_runtime_ir::WeightRef::Unresolved { .. }))
             .filter_map(|(id, _)| graph.value(*id).name.as_deref())

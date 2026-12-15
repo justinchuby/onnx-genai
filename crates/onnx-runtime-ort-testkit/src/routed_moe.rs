@@ -378,7 +378,7 @@ pub fn fixture_banks(t: usize, h: usize, i: usize, formats: [Option<Format>; 2])
 pub fn unfused_reference(graph: &Graph, banks: [ValueId; 2]) -> Graph {
     let mut reference = graph.clone();
     for bank in banks {
-        let dq = reference.value(bank).producer.unwrap();
+        let dq = reference.value(bank).producer().unwrap();
         if reference.node(dq).op_type == "DequantizePacked" {
             reference.add_output(bank);
             continue;
@@ -389,7 +389,7 @@ pub fn unfused_reference(graph: &Graph, banks: [ValueId; 2]) -> Graph {
         // both as UINT8 preserves the values and the blocked affine DQ math.
         for index in [0, 2] {
             let packed = reference.node(dq).inputs[index].unwrap();
-            let cast = reference.value(packed).producer.unwrap();
+            let cast = reference.value(packed).producer().unwrap();
             assert_eq!(reference.node(cast).op_type, "Cast");
             let lanes = reference.node(cast).inputs[0].unwrap();
             assert_eq!(reference.value(packed).dtype, D::Uint4);

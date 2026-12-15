@@ -20,7 +20,7 @@ impl PackedGroupedSwiGluFusion {
 }
 
 fn producer(graph: &Graph, value: ValueId) -> Option<&Node> {
-    graph.value(value).producer.map(|id| graph.node(id))
+    graph.value(value).producer().map(|id| graph.node(id))
 }
 
 fn projection(graph: &Graph, value: ValueId) -> Option<(Node, Vec<NodeId>, [ValueId; 3])> {

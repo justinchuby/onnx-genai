@@ -432,19 +432,19 @@ fn create_remapped_value(
     if !body.value_shape_is_known(value) {
         parent.mark_value_shape_unknown(new_value);
     }
-    if let Some(weight) = body.initializers.get(&value) {
+    if let Some(weight) = body.initializers().get(&value) {
         parent.set_initializer(new_value, weight.clone());
     }
     new_value
 }
 
 fn rename_function_captures(graph: &mut Graph, names: &HashMap<String, String>) {
-    let local_inputs: HashSet<_> = graph.inputs.iter().copied().collect();
-    let initializer_values: HashSet<_> = graph.initializers.keys().copied().collect();
+    let local_inputs: HashSet<_> = graph.inputs().iter().copied().collect();
+    let initializer_values: HashSet<_> = graph.initializers().keys().copied().collect();
     let value_ids: Vec<_> = graph.values.keys().collect();
     for value_id in value_ids {
         let value = graph.value_mut(value_id);
-        if value.producer.is_none()
+        if value.producer().is_none()
             && !local_inputs.contains(&value_id)
             && !initializer_values.contains(&value_id)
             && let Some(name) = value.name.as_mut()
@@ -542,7 +542,7 @@ fn inline_model_function_node(
         let Some(body_value) = value_by_name(&body, formal) else {
             continue;
         };
-        if body.value(body_value).producer.is_some() {
+        if body.value(body_value).producer().is_some() {
             remap.insert(body_value, Some(actual));
         } else if let Some(Some(src)) = remap.get(&body_value).copied() {
             if src != actual {
@@ -614,9 +614,7 @@ fn inline_model_function_node(
             graph
                 .value_mut(*output)
                 .set_tensor_facts(tensor.dtype, shape);
-            graph
-                .initializers
-                .insert(*output, WeightRef::Inline(Arc::new(tensor.clone())));
+            graph.set_initializer(*output, WeightRef::Inline(Arc::new(tensor.clone())));
             continue;
         }
         let mut node =
@@ -1334,7 +1332,7 @@ fn extract_subgraph(parent: &Graph, partition: &Partition) -> SubgraphExtraction
     let mut input_feeds = Vec::new();
     for &v in &partition.inputs {
         let child = get_or_create(&mut sub, &mut remap, v);
-        if let Some(weight) = parent.initializers.get(&v) {
+        if let Some(weight) = parent.initializers().get(&v) {
             sub.set_initializer(child, weight.clone());
         } else {
             sub.add_input(child);
@@ -1709,7 +1707,7 @@ impl HeterogeneousExecutor {
         if residents.contains_key(&(value, to_ep)) {
             return Ok(false);
         }
-        let producer = self.graph.value(value).producer.ok_or_else(|| {
+        let producer = self.graph.value(value).producer().ok_or_else(|| {
             SessionError::Internal(format!(
                 "graph source value {} must be supplied as a graph input, not transferred",
                 value.0
@@ -1763,10 +1761,10 @@ impl HeterogeneousExecutor {
         value: ValueId,
         external_inputs: &'input HashMap<ValueId, &'input Tensor>,
     ) -> Result<ProducerlessSource<'input, 'weight>> {
-        if let Some(weight) = self.graph.initializers.get(&value) {
+        if let Some(weight) = self.graph.initializers().get(&value) {
             return Ok(ProducerlessSource::Initializer(weight));
         }
-        if self.graph.inputs.contains(&value) {
+        if self.graph.inputs().contains(&value) {
             return external_inputs
                 .get(&value)
                 .copied()
@@ -1831,7 +1829,7 @@ impl HeterogeneousExecutor {
     pub(crate) fn run(&mut self, inputs: &[(&str, &Tensor)]) -> Result<Vec<Tensor>> {
         let input_by_value: HashMap<ValueId, &Tensor> = self
             .graph
-            .inputs
+            .inputs()
             .iter()
             .filter_map(|&value| {
                 let name = self.graph.value(value).name.as_deref()?;
@@ -1841,8 +1839,8 @@ impl HeterogeneousExecutor {
                     .map(|(_, tensor)| (value, *tensor))
             })
             .collect();
-        for &value in &self.graph.inputs {
-            if !self.graph.initializers.contains_key(&value) && !input_by_value.contains_key(&value)
+        for &value in self.graph.inputs() {
+            if !self.graph.initializers().contains_key(&value) && !input_by_value.contains_key(&value)
             {
                 return Err(SessionError::Internal(format!(
                     "missing required heterogeneous graph input '{}'",
@@ -1855,11 +1853,11 @@ impl HeterogeneousExecutor {
             }
         }
 
-        let graph_outputs: HashSet<ValueId> = self.graph.outputs.iter().copied().collect();
+        let graph_outputs: HashSet<ValueId> = self.graph.outputs().iter().copied().collect();
         let mut remaining_consumers: HashMap<ValueId, usize> = HashMap::new();
         for partition in &self.plan.partitions {
             for &value in &partition.inputs {
-                if self.graph.value(value).producer.is_some() {
+                if self.graph.value(value).producer().is_some() {
                     *remaining_consumers.entry(value).or_default() += 1;
                 }
             }
@@ -1875,7 +1873,7 @@ impl HeterogeneousExecutor {
             let output_values = self.partitions[partition_index].output_values.clone();
 
             for &(value, _) in &input_feeds {
-                if self.graph.value(value).producer.is_some()
+                if self.graph.value(value).producer().is_some()
                     && self.graph.value(value).dtype != DataType::String
                     && self.materialize_on(value, ep, &mut residents)?
                 {
@@ -1885,7 +1883,7 @@ impl HeterogeneousExecutor {
 
             let mut normal_inputs = Vec::new();
             for (value, name) in &input_feeds {
-                if self.graph.value(*value).producer.is_none() {
+                if self.graph.value(*value).producer().is_none() {
                     match self.producerless_source(*value, &input_by_value)? {
                         ProducerlessSource::ExternalInput(tensor) => {
                             normal_inputs.push((name.as_str(), tensor));
@@ -1929,7 +1927,7 @@ impl HeterogeneousExecutor {
             let mut bindings: Vec<DeviceIoBinding> =
                 Vec::with_capacity(input_feeds.len() + output_residents.len());
             for (value, name) in &input_feeds {
-                if self.graph.value(*value).producer.is_none()
+                if self.graph.value(*value).producer().is_none()
                     || self.graph.value(*value).dtype == DataType::String
                 {
                     continue;
@@ -2016,9 +2014,9 @@ impl HeterogeneousExecutor {
             )));
         }
 
-        let mut outputs = Vec::with_capacity(self.graph.outputs.len());
-        for &value in &self.graph.outputs {
-            if self.graph.value(value).producer.is_none() {
+        let mut outputs = Vec::with_capacity(self.graph.outputs().len());
+        for &value in self.graph.outputs() {
+            if self.graph.value(value).producer().is_none() {
                 let output = match self.producerless_source(value, &input_by_value)? {
                     ProducerlessSource::ExternalInput(tensor) => {
                         let metadata = self.graph.value(value);
@@ -2059,7 +2057,7 @@ impl HeterogeneousExecutor {
                 );
                 continue;
             }
-            let producer = self.graph.value(value).producer.expect("checked above");
+            let producer = self.graph.value(value).producer().expect("checked above");
             let ep = self.plan.node_placement[&producer];
             let resident = residents.get(&(value, ep)).ok_or_else(|| {
                 SessionError::Internal(format!(

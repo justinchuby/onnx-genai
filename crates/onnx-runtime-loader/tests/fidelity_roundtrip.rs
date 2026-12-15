@@ -124,15 +124,15 @@ fn recursive_declared_types_unknown_rank_and_dimensions_roundtrip() {
     ] {
         let source = identity(ty.clone());
         let graph = load_model_ir_bytes(&source.encode_to_vec(), &Default::default()).unwrap();
-        assert_eq!(graph.value(graph.inputs[0]).declared_type, ty);
+        assert_eq!(graph.value(graph.inputs()[0]).declared_type, ty);
         let expected_rank = match ty.as_ref().and_then(|tp| tp.value.as_ref()) {
             Some(type_proto::Value::TensorType(tensor)) => {
                 tensor.shape.as_ref().map(|shape| shape.dim.len())
             }
             _ => None,
         };
-        assert_eq!(graph.value(graph.inputs[0]).rank(), expected_rank);
-        assert_eq!(graph.clone().value(graph.inputs[0]).rank(), expected_rank);
+        assert_eq!(graph.value(graph.inputs()[0]).rank(), expected_rank);
+        assert_eq!(graph.clone().value(graph.inputs()[0]).rank(), expected_rank);
         let encoded = encode_model_proto(&Model::new(&graph))
             .unwrap()
             .graph
@@ -167,8 +167,8 @@ fn recursive_declared_types_unknown_rank_and_dimensions_roundtrip() {
             is_tensor
         );
         if !is_tensor {
-            assert_eq!(graph.value(graph.inputs[0]).dtype, DataType::Undefined);
-            assert!(!graph.value_type_is_known(graph.inputs[0]));
+            assert_eq!(graph.value(graph.inputs()[0]).dtype, DataType::Undefined);
+            assert!(!graph.value_type_is_known(graph.inputs()[0]));
         }
     }
 }
@@ -333,9 +333,9 @@ fn sparse_initializer_payload_identity_and_input_overlap_roundtrip() {
             ..Default::default()
         });
         let graph = load_model_ir_bytes(&source.encode_to_vec(), &Default::default()).unwrap();
-        let (&id, preserved) = graph.sparse_initializers.iter().next().unwrap();
+        let (&id, preserved) = graph.sparse_initializers().iter().next().unwrap();
         assert_eq!(preserved, &sparse);
-        assert_eq!(graph.inputs.contains(&id), overridable);
+        assert_eq!(graph.inputs().contains(&id), overridable);
         assert_eq!(graph.is_constant_initializer(id), !overridable);
         let encoded = encode_model_proto(&Model::new(&graph))
             .unwrap()
@@ -385,7 +385,7 @@ fn pre_ir4_initializer_inputs_are_constants_without_losing_source_presence() {
     for version in [3, 4] {
         source.ir_version = version;
         let graph = load_model_ir_bytes(&source.encode_to_vec(), &Default::default()).unwrap();
-        let value = graph.inputs[0];
+        let value = graph.inputs()[0];
         assert_eq!(graph.ir_version, Some(version));
         assert_eq!(graph.is_constant_initializer(value), version < 4);
         assert_eq!(
@@ -399,7 +399,7 @@ fn pre_ir4_initializer_inputs_are_constants_without_losing_source_presence() {
         assert!(graph.value(value).declared_type.is_none());
         let mut execution = graph.clone();
         onnx_runtime_loader::prepare_graph_for_execution(&mut execution).unwrap();
-        assert_eq!(execution.inputs.len(), usize::from(version >= 4));
+        assert_eq!(execution.inputs().len(), usize::from(version >= 4));
         assert_eq!(execution.ir_version, Some(4));
         let lowered = encode_model_proto(&Model::new(&execution)).unwrap();
         assert_eq!(lowered.ir_version, 4);
@@ -408,7 +408,7 @@ fn pre_ir4_initializer_inputs_are_constants_without_losing_source_presence() {
             usize::from(version >= 4)
         );
         assert_eq!(
-            graph.inputs,
+            graph.inputs(),
             vec![value],
             "execution lowering must not mutate the source snapshot"
         );
@@ -443,8 +443,8 @@ fn dense_initializer_remains_an_overridable_graph_input_not_a_literal() {
         ..Default::default()
     });
     let graph = load_model_ir_bytes(&source.encode_to_vec(), &Default::default()).unwrap();
-    let id = graph.inputs[0];
-    assert!(graph.initializers.contains_key(&id));
+    let id = graph.inputs()[0];
+    assert!(graph.initializers().contains_key(&id));
     assert!(!graph.is_constant_initializer(id));
     assert_eq!(graph.value(id).tensor_dtype(), Some(DataType::Float32));
     assert_eq!(
@@ -732,7 +732,7 @@ fn nested_external_initializer_shadows_ancestor_and_retains_live_bytes() {
     .unwrap();
     let root = graph.nodes.keys().next().unwrap();
     let child = &graph.subgraphs[&(root, "body".into())];
-    let (&id, weight) = child.initializers.iter().next().unwrap();
+    let (&id, weight) = child.initializers().iter().next().unwrap();
     assert_eq!(store.bytes(weight), Some(payload.as_slice()));
     assert!(child.is_constant_initializer(id));
     let pattern = PatternLibrary::parse_ort(

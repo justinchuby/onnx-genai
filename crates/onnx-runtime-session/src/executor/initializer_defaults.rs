@@ -50,9 +50,9 @@ impl Executor {
                 continue;
             }
             let dtype = self.value_dtypes[&value];
-            let dimensions = self.graph.initializers[&value].dims().to_vec();
+            let dimensions = self.graph.initializers()[&value].dims().to_vec();
             self.ensure_buffer(value, dtype, &dimensions)?;
-            let weight = &self.graph.initializers[&value];
+            let weight = &self.graph.initializers()[&value];
             let bytes = self.weights.bytes(weight).ok_or_else(|| SessionError::Internal(format!("initializer input {:?} lost its source default; retain the original WeightStore owner before retrying", self.graph.value(value).name)))?;
             let buffer = self.buffers.get_mut(&value).ok_or_else(|| SessionError::Internal(format!("initializer input {:?} has no admitted buffer for its default shape {:?}; resolve the declared input contract before executing", self.graph.value(value).name, weight.dims())))?;
             self.ep.copy_from_host(bytes, buffer).map_err(|cause| SessionError::Internal(format!("restore initializer input {:?} default {:?} {:?}: {cause}; restore provider capacity and retry",self.graph.value(value).name,weight.dtype(),weight.dims())))?;

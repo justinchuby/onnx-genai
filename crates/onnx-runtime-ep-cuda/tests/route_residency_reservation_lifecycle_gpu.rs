@@ -197,7 +197,7 @@ fn qmoe_graph_and_bank(mapping_id: usize) -> (Graph, NodeId, FinalizedExpertBank
         .members
         .iter()
         .map(|&value| {
-            let weight_ref = graph.initializers[&value].clone();
+            let weight_ref = graph.initializers()[&value].clone();
             let (path, offset, dtype, shape) = match &weight_ref {
                 WeightRef::External {
                     path,

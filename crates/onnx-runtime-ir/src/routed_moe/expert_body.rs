@@ -1210,7 +1210,7 @@ mod tests {
                         expected.push("Add");
                     }
                     assert_eq!(ops, expected);
-                    assert!(program.graph().initializers.is_empty());
+                    assert!(program.graph().initializers().is_empty());
                     if biased {
                         let b = &program.operands()[1];
                         assert_eq!(b.source().get(), 3);
@@ -1589,8 +1589,8 @@ mod tests {
             let program =
                 ExpertTensorProgram::from_packed_projection(&graph, graph.node(id)).unwrap();
             assert_eq!(program.experts(), 3);
-            assert_eq!(program.graph().inputs.len(), 2);
-            assert!(program.graph().initializers.is_empty());
+            assert_eq!(program.graph().inputs().len(), 2);
+            assert!(program.graph().initializers().is_empty());
             let operand = &program.operands()[0];
             assert_eq!(operand.source().get(), 1);
             let expert_bytes = 5 * 2 * format.block().1;
@@ -1816,7 +1816,7 @@ mod tests {
         );
         assert!(
             body.graph()
-                .initializers
+                .initializers()
                 .values()
                 .all(|weight| weight.dtype() != DataType::Uint8),
             "encoded weights remain runtime views, never embedded or persistent decoded banks"
@@ -1860,19 +1860,19 @@ mod tests {
             (3, 16, 16)
         );
         assert_eq!(
-            body.program.graph.initializers.len(),
+            body.program.graph.initializers().len(),
             8,
             "only fixed source literals are initializers"
         );
         assert!(
-            body.program.graph.inputs.iter().all(|id| !body
+            body.program.graph.inputs().iter().all(|id| !body
                 .program
                 .graph
-                .initializers
+                .initializers()
                 .contains_key(id)),
             "activation and every expert bank slice stay runtime operands"
         );
-        assert_eq!(body.program.graph.inputs.len(), 7);
+        assert_eq!(body.program.graph.inputs().len(), 7);
         assert_eq!(
             body.program
                 .operands

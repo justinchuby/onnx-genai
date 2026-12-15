@@ -121,10 +121,10 @@ impl HostTensorTypeAndShapeInfo {
                 Dim::Symbolic(id) => graph.symbol_constraints.get(id).and_then(|constraint| constraint.name.as_deref()).unwrap_or(""),
                 Dim::Static(_) => "",
             };
-            CString::new(name).map_err(|_| format!("value {:?} dimension symbol contains an embedded NUL; use native IR compilation for this symbol", value.id))
+            CString::new(name).map_err(|_| format!("value {:?} dimension symbol contains an embedded NUL; use native IR compilation for this symbol", value.id()))
         }).collect::<std::result::Result<Vec<_>, _>>()).transpose()?.unwrap_or_default();
         let dims = shape.map(|shape| shape.iter().map(|dim| match dim {
-            Dim::Static(dim) => i64::try_from(*dim).map_err(|_| format!("value {:?} dimension {dim} exceeds ORT's i64 range; reduce the shape", value.id)),
+            Dim::Static(dim) => i64::try_from(*dim).map_err(|_| format!("value {:?} dimension {dim} exceeds ORT's i64 range; reduce the shape", value.id())),
             Dim::Symbolic(_) => Ok(-1),
         }).collect::<std::result::Result<Vec<_>, _>>()).transpose()?.map(|v| HostDims::from_slice(&v));
         Ok(Self {

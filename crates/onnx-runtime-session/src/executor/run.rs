@@ -210,7 +210,7 @@ impl Executor {
         }
         for vid in self.omitted_initializer_inputs(external) {
             if self.value_shapes[&vid].is_none() {
-                resolved.insert(vid, self.graph.initializers[&vid].dims().to_vec());
+                resolved.insert(vid, self.graph.initializers()[&vid].dims().to_vec());
             }
         }
         // Static build and every symbolic/dynamic readiness epoch converge on
@@ -306,12 +306,12 @@ impl Executor {
             drop(artifact_use);
             Ok(())
         } else {
-            let defer_until_binding_read = !self.graph.outputs.is_empty()
+            let defer_until_binding_read = !self.graph.outputs().is_empty()
                 && mode != RunMode::Capture
                 && outcome.is_ok()
                 && self
                     .graph
-                    .outputs
+                    .outputs()
                     .iter()
                     .all(|output| external.outputs.contains_key(output))
                 && !route_residency.is_required();
@@ -767,7 +767,7 @@ impl Executor {
             if !self
                 .graph
                 .try_value(vid)
-                .is_some_and(|value| value.producer.is_some())
+                .is_some_and(|value| value.producer().is_some())
             {
                 continue;
             }
@@ -812,7 +812,7 @@ impl Executor {
                 {
                     return None;
                 }
-                let producer = self.graph.try_value(vid)?.producer?;
+                let producer = self.graph.try_value(vid)?.producer()?;
                 if self.if_last_predicate.contains_key(&producer) {
                     return None;
                 }
@@ -869,7 +869,7 @@ impl Executor {
             if self
                 .graph
                 .try_value(vid)
-                .is_some_and(|value| value.producer.is_none())
+                .is_some_and(|value| value.producer().is_none())
             {
                 continue;
             }
@@ -1329,8 +1329,8 @@ impl Executor {
         });
         let mut results = ScopedOutputs::new();
         let mut host_output_bytes = 0usize;
-        for output_index in 0..self.graph.outputs.len() {
-            let vid = self.graph.outputs[output_index];
+        for output_index in 0..self.graph.outputs().len() {
+            let vid = self.graph.outputs()[output_index];
             if self.value_dtypes.get(&vid) == Some(&DataType::String) {
                 let tensor = self.string_values.remove(&vid).map(Ok).unwrap_or_else(|| {
                     self.string_initializers
@@ -1359,7 +1359,7 @@ impl Executor {
                 if self
                     .graph
                     .try_value(vid)
-                    .is_some_and(|value| value.producer.is_none())
+                    .is_some_and(|value| value.producer().is_none())
                 {
                     let external_input = external
                         .inputs

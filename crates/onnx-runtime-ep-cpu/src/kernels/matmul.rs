@@ -194,7 +194,7 @@ pub fn weight_transpose_cache_predicted_bytes(graph: &Graph) -> u64 {
 /// of [`weight_transpose_cache_predicted_bytes`].
 fn constant_b_numel(node: &Node, graph: &Graph) -> Option<(u64, DataType)> {
     let b_value = (*node.inputs.get(1)?)?;
-    let weight = graph.initializers.get(&b_value)?;
+    let weight = graph.initializers().get(&b_value)?;
     let dims = weight.dims();
     // MatMul promotes a vector B[K] to B[K,1]; Gemm requires a matrix.
     // Higher-rank B never enters the single-matrix transpose consumers.
@@ -337,7 +337,7 @@ fn node_matmul_dense_cache_bytes(node: &Node, graph: &Graph) -> u64 {
                 .get(*id)
                 .is_some_and(|value| value.dtype == DataType::Float64)
                 || graph
-                    .initializers
+                    .initializers()
                     .get(id)
                     .is_some_and(|weight| weight.dtype() == DataType::Float64)
         })
@@ -359,7 +359,7 @@ fn dense_operand_cache_bytes(node: &Node, graph: &Graph, index: usize) -> u64 {
     let Some(Some(value)) = node.inputs.get(index) else {
         return 0;
     };
-    let Some(weight) = graph.initializers.get(value) else {
+    let Some(weight) = graph.initializers().get(value) else {
         return 0;
     };
     // A contiguous f32 constant is borrowed zero-copy (no cache). Only float
@@ -5062,7 +5062,7 @@ mod tests {
                 DataType::Float32,
                 onnx_runtime_ir::static_shape(shape.iter().copied()),
             );
-            graph.initializers.insert(
+            graph.set_initializer(
                 b_id,
                 onnx_runtime_ir::WeightRef::Inline(
                     onnx_runtime_ir::TensorData::from_raw(

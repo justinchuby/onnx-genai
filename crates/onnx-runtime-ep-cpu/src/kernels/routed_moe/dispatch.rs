@@ -27,7 +27,7 @@ pub(super) fn builder(graph: &Graph, node: &Node) -> Result<Box<dyn ExpertProgra
         .map(|operand| {
             node.inputs[operand.source().get()]
                 .filter(|&id| graph.is_constant_initializer(id))
-                .and_then(|id| match graph.initializers.get(&id) {
+                .and_then(|id| match graph.initializers().get(&id) {
                     Some(onnx_runtime_ir::WeightRef::Inline(tensor)) => Some(tensor.data.clone()),
                     _ => None,
                 })

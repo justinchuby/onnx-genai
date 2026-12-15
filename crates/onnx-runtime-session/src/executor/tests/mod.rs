@@ -4318,9 +4318,9 @@ fn precomputed_input_binding_shape_policies_match_mask_and_kv_alias_semantics() 
             .values
             .iter()
             .filter_map(|(vid, val)| {
-                (val.producer.is_none()
-                    && !graph.inputs.contains(&vid)
-                    && !graph.initializers.contains_key(&vid))
+                (val.producer().is_none()
+                    && !graph.inputs().contains(&vid)
+                    && !graph.initializers().contains_key(&vid))
                 .then_some(vid)
             })
             .collect();
@@ -4902,7 +4902,7 @@ fn kv_capacity_eligible_concats_includes_both_score_and_value_role() {
 fn kv_capacity_eligible_concats_excludes_matmul_with_foreign_value_operand() {
     let (mut graph, _mask, score) = decomposed_kv_growth_score_graph();
     let mask = graph
-        .inputs
+        .inputs()
         .first()
         .copied()
         .expect("mask is graph input 0");
@@ -5307,7 +5307,7 @@ fn rewrite_kv_capacity_appends_is_a_no_op_without_a_position_ids_input() {
         decomposed_kv_growth_score_and_value_graph();
     assert!(
         graph
-            .inputs
+            .inputs()
             .iter()
             .all(|&v| graph.value(v).name.as_deref() != Some("position_ids")),
         "precondition: this graph must have no position_ids input"
@@ -6728,8 +6728,8 @@ fn inference_session_fallback_workspace_grows_retries_and_reuses() {
     node.domain = onnx_runtime_ir::RUNTIME_DOMAIN.into();
     graph.insert_node(node);
 
-    let inputs = crate::io_meta(&graph, &graph.inputs);
-    let outputs = crate::io_meta(&graph, &graph.outputs);
+    let inputs = crate::io_meta(&graph, graph.inputs());
+    let outputs = crate::io_meta(&graph, graph.outputs());
     let deliveries = Arc::new(std::sync::Mutex::new(Vec::new()));
     let mut ep = WeightDeliveryEp::new(false, deliveries);
     ep.workspace_bytes_per_row = 1024;
@@ -6863,8 +6863,8 @@ fn prepared_session_reprepares_workspace_when_execution_rebuckets() {
     node.domain = onnx_runtime_ir::RUNTIME_DOMAIN.into();
     graph.insert_node(node);
 
-    let inputs = crate::io_meta(&graph, &graph.inputs);
-    let outputs = crate::io_meta(&graph, &graph.outputs);
+    let inputs = crate::io_meta(&graph, graph.inputs());
+    let outputs = crate::io_meta(&graph, graph.outputs());
     let deliveries = Arc::new(std::sync::Mutex::new(Vec::new()));
     let mut ep = WeightDeliveryEp::new(false, deliveries);
     ep.workspace_bytes_per_row = 1024;

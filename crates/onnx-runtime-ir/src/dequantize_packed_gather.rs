@@ -159,7 +159,7 @@ pub fn recognize(
             "only Gather axis 0 can preserve packed row blocks, got axis {axis}"
         ));
     }
-    if graph.outputs.contains(decoded) || decoded_value.consumers.len() != 1 || captured(*decoded) {
+    if graph.outputs().contains(decoded) || decoded_value.consumers.len() != 1 || captured(*decoded) {
         return Err("decoded data has another use, graph output, or subgraph capture".into());
     }
 
@@ -180,7 +180,7 @@ pub fn recognize(
             return Err("packed-row Flatten must have exactly one input".into());
         };
         let value = graph.value(*input);
-        if value.consumers.len() != 1 || graph.outputs.contains(input) || captured(*input) {
+        if value.consumers.len() != 1 || graph.outputs().contains(input) || captured(*input) {
             return Err("pre-Flatten decoded data has another use, output or capture".into());
         }
         removable.push(producer);
@@ -368,7 +368,7 @@ mod tests {
             assert!(recognize(&graph, graph.node(gather), &|v| v == value).is_err());
             graph.add_output(value);
             assert!(recognize(&graph, graph.node(gather), &|_| false).is_err());
-            graph.outputs.retain(|v| *v != value);
+            graph.retain_outputs(|v| v != value);
         }
         graph
             .node_mut(flatten)
@@ -391,7 +391,7 @@ mod tests {
             .insert("axis".into(), Attribute::Int(0));
         graph.add_output(decoded);
         assert!(recognize(&graph, graph.node(gather), &|_| false).is_err());
-        graph.outputs.retain(|&value| value != decoded);
+        graph.retain_outputs(|value| value != decoded);
         assert!(recognize(&graph, graph.node(gather), &|v| v == decoded).is_err());
         let extra = graph.create_named_value("extra", DataType::Float32, static_shape([2, 64]));
         graph.insert_node(Node::new(

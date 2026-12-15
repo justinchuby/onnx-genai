@@ -354,7 +354,7 @@ fn managed_primary_buffer_visitor_reports_exact_value_owners_without_borrowed_in
     let shared_buffer = fixture.executor.ep.allocate(64, 64).unwrap();
     let shared_id = shared_buffer.managed_owner().unwrap().identity();
     let shared = crate::tensor::TensorBackingOwner::new(fixture.executor.ep.clone(), shared_buffer);
-    let output = fixture.executor.graph.outputs[0];
+    let output = fixture.executor.graph.outputs()[0];
     if let Some(previous) = fixture.executor.buffers.insert(fixture.values[0], resident) {
         fixture.executor.ep.deallocate(previous).unwrap();
     }

@@ -638,7 +638,7 @@ impl<'g> MatchSession<'g> {
                     "duplicate value name {name:?}; make SSA names unique in each scope"
                 )));
             }
-            if value.producer.is_some() || graph.inputs.contains(&id) || graph.is_initializer(id) {
+            if value.producer.is_some() || graph.inputs().contains(&id) || graph.is_initializer(id) {
                 continue;
             }
             if value.consumers.is_empty() && !value.is_graph_output {
@@ -651,7 +651,7 @@ impl<'g> MatchSession<'g> {
                 let parent = &self.scopes[ancestor];
                 if let Some(&parent_id) = parent.names.get(name) {
                     if parent.graph.value(parent_id).producer.is_none()
-                        && !parent.graph.inputs.contains(&parent_id)
+                        && !parent.graph.inputs().contains(&parent_id)
                         && !parent.graph.is_initializer(parent_id)
                         && !parent.origins.contains_key(&parent_id)
                     {
@@ -791,12 +791,12 @@ impl<'g> MatchSession<'g> {
                     ));
                 }
                 let formals: Vec<_> = graph
-                    .inputs
+                    .inputs()
                     .iter()
                     .filter(|v| !graph.is_initializer(**v))
                     .copied()
                     .collect();
-                if plan.inputs.len() < formals.len() || plan.outputs.len() != graph.outputs.len() {
+                if plan.inputs.len() < formals.len() || plan.outputs.len() != graph.outputs().len() {
                     continue;
                 }
                 let mut valid = true;
@@ -804,7 +804,7 @@ impl<'g> MatchSession<'g> {
                     .inputs
                     .iter()
                     .zip(formals)
-                    .chain(plan.outputs.iter().zip(graph.outputs.iter().copied()))
+                    .chain(plan.outputs.iter().zip(graph.outputs().iter().copied()))
                 {
                     valid &= bind_value(plan, &mut state, slot, Some(actual));
                 }
@@ -1749,7 +1749,7 @@ fn tensor_equal(a: &TensorData, b: &TensorData, budget: &mut MatchBudget) -> Res
 }
 
 fn is_constant(value: ScopedValue<'_>) -> bool {
-    !value.graph.inputs.contains(&value.id)
+    !value.graph.inputs().contains(&value.id)
         && (value.graph.is_initializer(value.id)
             || value.value().producer.is_some_and(|id| {
                 let node = value.graph.node(id);
@@ -1772,15 +1772,15 @@ fn constant_equal(
     expected: &TensorData,
     budget: &mut MatchBudget,
 ) -> Result<bool> {
-    if value.graph.inputs.contains(&value.id) {
+    if value.graph.inputs().contains(&value.id) {
         return Ok(false);
     }
-    if value.graph.sparse_initializers.contains_key(&value.id) {
+    if value.graph.sparse_initializers().contains_key(&value.id) {
         return Err(unsupported(
             "dense literal comparison cannot evaluate a sparse initializer; inspect its preserved sparse payload in a predicate",
         ));
     }
-    let tensor = if let Some(weight) = value.graph.initializers.get(&value.id) {
+    let tensor = if let Some(weight) = value.graph.initializers().get(&value.id) {
         match weight {
             WeightRef::Inline(tensor) => tensor.as_ref(),
             WeightRef::Unresolved { .. } => {
@@ -1916,8 +1916,8 @@ fn validate_edges(graph: &Graph) -> Result<()> {
                 "value {id:?} has inconsistent producer/identity metadata; repair graph edges"
             )));
         }
-        if value.is_graph_input != graph.inputs.contains(&id)
-            || value.is_graph_output != graph.outputs.contains(&id)
+        if value.is_graph_input != graph.inputs().contains(&id)
+            || value.is_graph_output != graph.outputs().contains(&id)
         {
             return Err(graph_error(format!(
                 "value {id:?} graph-interface flags disagree; use set_inputs/set_outputs"
@@ -1936,11 +1936,11 @@ fn validate_edges(graph: &Graph) -> Result<()> {
         }
     }
     for value in graph
-        .inputs
+        .inputs()
         .iter()
-        .chain(&graph.outputs)
-        .chain(graph.initializers.keys())
-        .chain(graph.sparse_initializers.keys())
+        .chain(graph.outputs())
+        .chain(graph.initializers().keys())
+        .chain(graph.sparse_initializers().keys())
     {
         if graph.try_value(*value).is_none() {
             return Err(graph_error(format!(
@@ -1948,7 +1948,7 @@ fn validate_edges(graph: &Graph) -> Result<()> {
             )));
         }
     }
-    for value in &graph.inputs {
+    for value in graph.inputs() {
         if graph.value(*value).producer.is_some() {
             return Err(graph_error(format!(
                 "formal {value:?} has a producer; graph inputs must be sources"

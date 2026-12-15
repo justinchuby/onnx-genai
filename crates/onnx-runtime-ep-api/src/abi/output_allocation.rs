@@ -12,7 +12,7 @@ pub(super) fn kernel_sized_dtypes(
     // private claim shape graph also binds each boundary-input symbol. These
     // outputs can use the existing caller-sized path without an owned Vec.
     let bound: HashSet<_> = graph
-        .inputs
+        .inputs()
         .iter()
         .chain(&claim.input_values)
         .filter_map(|&id| graph.value(id).tensor_shape())

@@ -176,7 +176,7 @@ impl Files {
         if overridable {
             graph.add_input(w);
         }
-        graph.initializers.insert(
+        graph.set_initializer(
             w,
             WeightRef::Inline(Arc::new(onnx_runtime_ir::TensorData::from_raw(
                 DataType::Float32,
@@ -367,14 +367,14 @@ fn temporary_arena_certifies_only_original_mapped_initializer_aliases() {
         let w = *session
             .exec
             .graph
-            .initializers
+            .initializers()
             .keys()
             .find(|&&value| session.exec.graph.value(value).name.as_deref() == Some("w"))
             .unwrap();
         let original_bytes = session
             .exec
             .weights
-            .bytes(&session.exec.graph.initializers[&w])
+            .bytes(&session.exec.graph.initializers()[&w])
             .unwrap();
         let mapped_pointer = original_bytes.as_ptr() as usize;
         let initial_pointer = session.exec.buffers[&w].as_ptr() as usize;

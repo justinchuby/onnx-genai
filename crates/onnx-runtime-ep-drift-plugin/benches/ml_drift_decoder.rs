@@ -36,8 +36,8 @@ fn decoder_dimensions(
         .checked_add(past)
         .ok_or_else(|| invalid("query plus past overflows"))?;
     let mut dimensions = Vec::new();
-    for &id in &graph.inputs {
-        if graph.initializers.contains_key(&id) {
+    for &id in graph.inputs() {
+        if graph.initializers().contains_key(&id) {
             continue;
         }
         let value = graph.value(id);
@@ -57,7 +57,7 @@ fn decoder_dimensions(
         }
         dimensions.extend([(name, 0, 1), (name, time_axis, length)]);
     }
-    for &id in &graph.outputs {
+    for &id in graph.outputs() {
         let value = graph.value(id);
         let name = value.name.as_deref().unwrap_or_default();
         let (rank, time_axis, length) = match name {

@@ -99,7 +99,7 @@ fn initializer_bytes_by_name(bytes: &[u8], name: &str) -> Vec<u8> {
     )
     .unwrap();
     let (value, weight) = graph
-        .initializers
+        .initializers()
         .iter()
         .find(|(value, _)| graph.value(**value).name.as_deref() == Some(name))
         .expect("named initializer");
@@ -129,12 +129,12 @@ fn projection_fusion_matches_unfused_and_concatenates_rows() {
     let fused_weight = fused_matmul.inputs[1].unwrap();
     let fused_scales = fused_matmul.inputs[2].unwrap();
     let WeightRef::Inline(fused_weight_data) =
-        fused.graph().initializers.get(&fused_weight).unwrap()
+        fused.graph().initializers().get(&fused_weight).unwrap()
     else {
         panic!("fused weight must be materialized inline");
     };
     let WeightRef::Inline(fused_scale_data) =
-        fused.graph().initializers.get(&fused_scales).unwrap()
+        fused.graph().initializers().get(&fused_scales).unwrap()
     else {
         panic!("fused scales must be materialized inline");
     };
@@ -142,7 +142,7 @@ fn projection_fusion_matches_unfused_and_concatenates_rows() {
     assert_eq!(fused_scale_data.dims, vec![4, 1]);
     for old_name in ["gate_B", "up_B", "gate_scales", "up_scales"] {
         assert!(
-            !fused.graph().initializers.keys().any(|value| fused
+            !fused.graph().initializers().keys().any(|value| fused
                 .graph()
                 .value(*value)
                 .name
@@ -238,7 +238,7 @@ fn projection_fusion_materializes_int64_split_initializer() {
         .unwrap();
     let split_value = split.inputs[1].expect("explicit Split sizes input");
     assert_eq!(session.graph().value(split_value).dtype, DataType::Int64);
-    let WeightRef::Inline(split_data) = session.graph().initializers.get(&split_value).unwrap()
+    let WeightRef::Inline(split_data) = session.graph().initializers().get(&split_value).unwrap()
     else {
         panic!("split sizes must be an inline initializer");
     };

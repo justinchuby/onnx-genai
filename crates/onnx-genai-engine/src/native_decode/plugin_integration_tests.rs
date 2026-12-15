@@ -336,8 +336,8 @@ fn plugin_native_decoder_runs_prefill_and_cached_decode() -> anyhow::Result<()> 
             std::path::Path::new(&model),
             &onnx_runtime_loader::OnnxLoadLimits::default(),
         )?;
-        for &id in graph.inputs.iter().chain(&graph.outputs) {
-            if graph.initializers.contains_key(&id) {
+        for &id in graph.inputs().iter().chain(graph.outputs()) {
+            if graph.initializers().contains_key(&id) {
                 continue;
             }
             let port = graph.value(id).name.as_deref().unwrap_or_default();

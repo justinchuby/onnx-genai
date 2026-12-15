@@ -252,7 +252,7 @@ fn clip_modules_reuse_parameters_within_a_graph_and_across_graphs() {
         }
         let graph = graph.finish().unwrap();
         let original_parameters = graph
-            .initializers
+            .initializers()
             .keys()
             .filter_map(|&id| graph.try_value(id).and_then(|v| v.name.as_deref()))
             .filter(|name| index.tensors.contains_key(*name))

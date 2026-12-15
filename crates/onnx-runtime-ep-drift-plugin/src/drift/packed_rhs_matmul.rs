@@ -117,7 +117,7 @@ fn plain(node: &Node, op: &str) -> bool {
 }
 
 fn private_relu(graph: &Graph, input: ValueId) -> Option<(NodeId, ValueId)> {
-    if graph.outputs.contains(&input) {
+    if graph.outputs().contains(&input) {
         return None;
     }
     let uses = graph.uses(input);
@@ -144,7 +144,7 @@ fn private_relu(graph: &Graph, input: ValueId) -> Option<(NodeId, ValueId)> {
 // Reduce a private score tensor across the head axis. One subgroup per head
 // lets the workgroup publish the sum without allocating a per-head score row.
 pub(super) fn private_head_sum(graph: &Graph, input: ValueId) -> Option<(NodeId, ValueId)> {
-    if graph.outputs.contains(&input) {
+    if graph.outputs().contains(&input) {
         return None;
     }
     let [1, queries, heads, keys] = *super::graph::logical_shape(graph, input).ok()?.as_slice()
@@ -190,7 +190,7 @@ pub(super) struct MaskedScores {
 }
 
 fn sole_user(graph: &Graph, input: ValueId, slot: u32) -> Option<&Node> {
-    if graph.outputs.contains(&input) {
+    if graph.outputs().contains(&input) {
         return None;
     }
     let uses = graph.uses(input);
@@ -204,7 +204,7 @@ fn immutable_f32(graph: &Graph, id: ValueId) -> Option<f32> {
     if !graph.is_constant_initializer(id) {
         return None;
     }
-    let onnx_runtime_ir::WeightRef::Inline(value) = graph.initializers.get(&id)? else {
+    let onnx_runtime_ir::WeightRef::Inline(value) = graph.initializers().get(&id)? else {
         return None;
     };
     if value.dtype != DataType::Float32 || !value.dims.is_empty() {
@@ -890,7 +890,7 @@ mod tests {
         let rhs = graph.create_value(DataType::Float32, static_shape([1, 1, 128, 9]));
         let output = graph.create_value(DataType::Float32, static_shape([1, 2, 3, 9]));
         let axes = graph.create_value(DataType::Int64, static_shape([1]));
-        graph.initializers.insert(
+        graph.set_initializer(
             axes,
             WeightRef::Inline(
                 TensorData::from_raw(DataType::Int64, vec![1], 1_i64.to_le_bytes().to_vec()).into(),
@@ -958,7 +958,7 @@ mod tests {
 
         let reduced = graph.create_value(DataType::Float32, static_shape([1, 2, 9]));
         let sum_axes = graph.create_value(DataType::Int64, static_shape([1]));
-        graph.initializers.insert(
+        graph.set_initializer(
             sum_axes,
             WeightRef::Inline(
                 TensorData::from_raw(DataType::Int64, vec![1], 2_i64.to_le_bytes().to_vec()).into(),
@@ -984,7 +984,7 @@ mod tests {
         let scale = graph.create_value(DataType::Float32, static_shape([]));
         let fill = graph.create_value(DataType::Float32, static_shape([]));
         for (id, value) in [(scale, 2_f32), (fill, f32::NEG_INFINITY)] {
-            graph.initializers.insert(
+            graph.set_initializer(
                 id,
                 WeightRef::Inline(
                     TensorData::from_raw(DataType::Float32, vec![], value.to_le_bytes().to_vec())

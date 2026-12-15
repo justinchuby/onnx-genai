@@ -403,7 +403,7 @@ impl Executor {
         // every later alias still requires its original live owner.
         let values: Vec<_> = self.shared_buffers.keys().copied().collect();
         for vid in values {
-            if self.graph.initializers.contains_key(&vid) {
+            if self.graph.initializers().contains_key(&vid) {
                 // Immutable initializer aliases remain shared across runs.
                 continue;
             }

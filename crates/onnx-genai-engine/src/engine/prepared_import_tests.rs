@@ -1468,7 +1468,7 @@ fn paired_gguf_factory_components_retain_both_original_mappings_until_last_backi
     ));
     let decoder_inputs = original
         .graph
-        .inputs
+        .inputs()
         .iter()
         .map(|&id| original.graph.value(id).name.as_deref().unwrap())
         .collect::<Vec<_>>();
@@ -1477,7 +1477,7 @@ fn paired_gguf_factory_components_retain_both_original_mappings_until_last_backi
     let embedding = &workflow.graphs["embedding"].graph;
     assert!(
         embedding
-            .inputs
+            .inputs()
             .iter()
             .any(|&id| embedding.value(id).name.as_deref() == Some("token_ids"))
     );

@@ -279,7 +279,7 @@ impl OptimizationPass for CpuSiluFusion {
                 let sigmoid_output = capture_value(matched, "sigmoid")?;
                 let mul_id = capture_node(matched, "out")?;
                 let x = capture_value(matched, "x")?;
-                Ok((!graph.outputs.contains(&sigmoid_output)
+                Ok((!graph.outputs().contains(&sigmoid_output)
                     && graph.consumers(sigmoid_output) == [mul_id])
                 .then_some((sigmoid_id, mul_id, x)))
             },
@@ -441,7 +441,7 @@ impl MatMulNBitsBias {
         }
         // The intermediate MatMulNBits result must be private to this Add so it
         // can be dropped once the bias is folded in.
-        !graph.outputs.contains(&matmul_output)
+        !graph.outputs().contains(&matmul_output)
             && graph.consumers(matmul_output) == [add_id]
             && match graph.value(matmul_output).shape.last() {
                 Some(&Dim::Static(n)) => Self::bias_is_row_vector(graph, bias, n),
@@ -554,13 +554,13 @@ impl Projection {
         let expected_scale_bytes =
             expected_scale_values.checked_mul(DataType::Float32.byte_size())?;
 
-        let weight_ref = graph.initializers.get(&weight)?;
+        let weight_ref = graph.initializers().get(&weight)?;
         if weight_ref.dtype() != DataType::Uint8
             || weight_ref.dims() != [n, k_blocks, packed_block_bytes]
         {
             return None;
         }
-        let scale_ref = graph.initializers.get(&scales)?;
+        let scale_ref = graph.initializers().get(&scales)?;
         if scale_ref.dtype() != DataType::Float32
             || !(scale_ref.dims() == [n, k_blocks] || scale_ref.dims() == [expected_scale_values])
         {
@@ -623,8 +623,8 @@ impl GateUpCandidate {
             return None;
         }
         let activation_output = activation.outputs[0]?;
-        if graph.outputs.contains(&gate_output)
-            || graph.outputs.contains(&activation_output)
+        if graph.outputs().contains(&gate_output)
+            || graph.outputs().contains(&activation_output)
             || graph.consumers(gate_output) != [activation_id]
         {
             return None;
@@ -634,14 +634,14 @@ impl GateUpCandidate {
             return None;
         }
         if up_output == gate_output
-            || graph.outputs.contains(&up_output)
+            || graph.outputs().contains(&up_output)
             || graph.consumers(up_output) != [mul_id]
         {
             return None;
         }
 
-        let gate_id = graph.value(gate_output).producer?;
-        let up_id = graph.value(up_output).producer?;
+        let gate_id = graph.value(gate_output).producer()?;
+        let up_id = graph.value(up_output).producer()?;
         if gate_id == up_id {
             return None;
         }
@@ -819,7 +819,7 @@ impl OptimizationPass for ConvBatchNormActivationFusion {
                 let output = capture_value(matched, "out")?;
                 let relu = if output != bn_output {
                     let relu_id = capture_node(matched, "out")?;
-                    (!graph.outputs.contains(&bn_output) && graph.consumers(bn_output) == [relu_id])
+                    (!graph.outputs().contains(&bn_output) && graph.consumers(bn_output) == [relu_id])
                         .then_some((relu_id, output))
                 } else {
                     None
@@ -882,12 +882,12 @@ impl ConvBnFusion {
             return None;
         }
         // The Conv result must be private to this BN so it can be rewritten away.
-        if graph.outputs.contains(&conv_output) || graph.consumers(conv_output) != [bn_id] {
+        if graph.outputs().contains(&conv_output) || graph.consumers(conv_output) != [bn_id] {
             return None;
         }
 
         let weight = conv.inputs.get(1).copied().flatten()?;
-        let weight_ref = graph.initializers.get(&weight)?;
+        let weight_ref = graph.initializers().get(&weight)?;
         if weight_ref.dtype() != DataType::Float32 || weight_ref.dims().len() != 4 {
             return None;
         }
@@ -904,7 +904,7 @@ impl ConvBnFusion {
         let old_bias = conv.inputs.get(2).copied().flatten();
         let bias_vals = match old_bias {
             Some(bias) => {
-                let bias_ref = graph.initializers.get(&bias)?;
+                let bias_ref = graph.initializers().get(&bias)?;
                 if bias_ref.dtype() != DataType::Float32 || bias_ref.dims() != [out_ch] {
                     return None;
                 }
@@ -918,7 +918,7 @@ impl ConvBnFusion {
         let mut params: Vec<Vec<f32>> = Vec::with_capacity(4);
         for slot in 0..4 {
             let value = bn.inputs[slot + 1]?;
-            let param_ref = graph.initializers.get(&value)?;
+            let param_ref = graph.initializers().get(&value)?;
             if param_ref.dtype() != DataType::Float32 || param_ref.dims() != [out_ch] {
                 return None;
             }
@@ -1095,15 +1095,15 @@ fn concatenate_initializer_bytes(
 
 fn remove_orphan_initializer(graph: &mut Graph, value: ValueId) {
     if !graph.has_uses(value)
-        && !graph.inputs.contains(&value)
-        && !graph.outputs.contains(&value)
+        && !graph.inputs().contains(&value)
+        && !graph.outputs().contains(&value)
         && !graph
             .captured_inputs_by_node()
             .values()
             .flatten()
             .any(|&capture| capture == value)
     {
-        graph.initializers.remove(&value);
+        graph.remove_initializer(value);
     }
 }
 
@@ -1240,7 +1240,7 @@ fn select_sibling_group(
             let output = node.outputs[0]?;
 
             // The output must not be a graph output.
-            if graph.outputs.contains(&output) {
+            if graph.outputs().contains(&output) {
                 valid = false;
                 break;
             }
@@ -1269,7 +1269,7 @@ fn select_sibling_group(
             };
 
             // Weight must be an initializer with rank 2 and known static dims.
-            if !graph.initializers.contains_key(&weight) {
+            if !graph.initializers().contains_key(&weight) {
                 valid = false;
                 break;
             }
@@ -1295,7 +1295,7 @@ fn select_sibling_group(
 
             // If bias exists, it must be an initializer with shape [N].
             if let Some(b) = bias {
-                if !graph.initializers.contains_key(&b) {
+                if !graph.initializers().contains_key(&b) {
                     valid = false;
                     break;
                 }
@@ -1307,13 +1307,13 @@ fn select_sibling_group(
             }
 
             // Verify weight bytes are accessible.
-            let weight_ref = graph.initializers.get(&weight)?;
+            let weight_ref = graph.initializers().get(&weight)?;
             if ctx.initializer_bytes(weight_ref).is_none() {
                 valid = false;
                 break;
             }
             if let Some(b) = bias {
-                let bias_ref = graph.initializers.get(&b)?;
+                let bias_ref = graph.initializers().get(&b)?;
                 if ctx.initializer_bytes(bias_ref).is_none() {
                     valid = false;
                     break;
@@ -1373,7 +1373,7 @@ fn apply_sibling_merge(graph: &mut Graph, group: &SiblingGroup, ctx: &PassContex
     let mut merged_weight_bytes = Vec::with_capacity(k * total_n * byte_size);
     for row in 0..k {
         for proj in &group.projections {
-            let weight_ref = graph.initializers.get(&proj.weight).unwrap();
+            let weight_ref = graph.initializers().get(&proj.weight).unwrap();
             let bytes = ctx.initializer_bytes(weight_ref).unwrap();
             let row_start = row * proj.n * byte_size;
             let row_end = row_start + proj.n * byte_size;
@@ -1401,7 +1401,7 @@ fn apply_sibling_merge(graph: &mut Graph, group: &SiblingGroup, ctx: &PassContex
         let bias_byte_size = bias_dtype.byte_size();
         let mut merged_bias_bytes = Vec::with_capacity(total_n * bias_byte_size);
         for proj in &group.projections {
-            let bias_ref = graph.initializers.get(&proj.bias.unwrap()).unwrap();
+            let bias_ref = graph.initializers().get(&proj.bias.unwrap()).unwrap();
             let bytes = ctx.initializer_bytes(bias_ref).unwrap();
             merged_bias_bytes.extend_from_slice(bytes);
         }
@@ -1758,7 +1758,7 @@ mod tests {
         assert_eq!(mm.inputs[5], Some(bias));
         // The fused MatMulNBits output now feeds the graph output directly.
         assert_eq!(
-            graph.outputs,
+            graph.outputs(),
             vec![mm.outputs[0].expect("MatMul output must be present")]
         );
         assert!(graph.validate().is_ok());
@@ -1831,7 +1831,7 @@ mod tests {
         // Expose the intermediate MatMulNBits result as a graph output; folding
         // would remove an observable value.
         let mm_out = graph.node(mm_id).outputs[0].expect("MatMul output must be present");
-        let mut outputs = graph.outputs.clone();
+        let mut outputs = graph.outputs().to_vec();
         outputs.push(mm_out);
         graph.set_outputs(outputs);
 
@@ -1856,7 +1856,7 @@ mod tests {
     }
 
     fn read_f32_initializer(graph: &Graph, value: ValueId) -> Vec<f32> {
-        let weight = graph.initializers.get(&value).expect("initializer present");
+        let weight = graph.initializers().get(&value).expect("initializer present");
         let WeightRef::Inline(tensor) = weight else {
             panic!("expected inline initializer");
         };
@@ -1997,9 +1997,9 @@ mod tests {
                 .subgraphs
                 .insert((owner, "then_branch".into()), body.clone());
             graph.subgraphs.insert((owner, "else_branch".into()), body);
-            let boundary = graph.outputs.clone();
+            let boundary = graph.outputs().to_vec();
             run_conv_bn_pass(&mut graph);
-            assert_eq!(graph.outputs, boundary);
+            assert_eq!(graph.outputs(), boundary);
             assert!(
                 graph.captured_inputs_by_node()[&owner].contains(&value),
                 "{target}: lexical dependency disappeared"
@@ -2012,11 +2012,11 @@ mod tests {
                     1,
                     "captured BN output must precede Relu"
                 );
-                assert!(graph.value(value).producer.is_some());
+                assert!(graph.value(value).producer().is_some());
             } else {
                 assert_eq!(count(&graph, "BatchNormalization"), 0);
                 assert!(
-                    graph.initializers.contains_key(&value),
+                    graph.initializers().contains_key(&value),
                     "captured original weights must remain bound"
                 );
             }
@@ -2050,11 +2050,11 @@ mod tests {
             epsilon,
             true,
         );
-        let boundary = graph.outputs.clone();
+        let boundary = graph.outputs().to_vec();
         let output_name = graph.value(boundary[0]).name.clone();
         run_conv_bn_pass(&mut graph);
         assert_eq!(
-            graph.outputs, boundary,
+            graph.outputs(), boundary,
             "fusion must preserve boundary value IDs"
         );
         assert_eq!(graph.value(boundary[0]).name, output_name);
@@ -2140,7 +2140,7 @@ mod tests {
         // Expose the Conv output as a graph output so folding would drop an
         // observable value.
         let conv_out = graph.node(conv_id).outputs[0].expect("Conv output must be present");
-        let mut outputs = graph.outputs.clone();
+        let mut outputs = graph.outputs().to_vec();
         outputs.push(conv_out);
         graph.set_outputs(outputs);
 

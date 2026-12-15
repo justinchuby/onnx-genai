@@ -12,9 +12,9 @@ pub(super) fn apply(graph: &mut Graph, overrides: &[(String, usize, usize)]) -> 
     }
     let invalid = SessionError::InvalidDimensionOverrides;
     let ports: HashMap<_, _> = graph
-        .inputs
+        .inputs()
         .iter()
-        .chain(&graph.outputs)
+        .chain(graph.outputs())
         .filter_map(|&id| {
             let value = graph.value(id);
             Some((value.name.as_deref()?, value))
@@ -28,7 +28,7 @@ pub(super) fn apply(graph: &mut Graph, overrides: &[(String, usize, usize)]) -> 
             ))
         })?;
         // Initializer defaults have independently owned shapes.
-        if graph.initializers.contains_key(&value.id) {
+        if graph.initializers().contains_key(&value.id()) {
             return Err(invalid(format!(
                 "{port:?} has an initializer; override an ordinary input or output axis instead"
             )));

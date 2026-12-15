@@ -464,10 +464,10 @@ mod tests {
             max_inline_bytes: 1 << 20,
         };
         let built = build_eagle3_models(&facts, limits, DataType::Float16).unwrap();
-        assert_eq!(built.encoder_graph.inputs.len(), 1);
-        assert_eq!(built.encoder_graph.outputs.len(), 1);
-        assert_eq!(built.decoder_graph.inputs.len(), 6);
-        assert_eq!(built.decoder_graph.outputs.len(), 4);
+        assert_eq!(built.encoder_graph.inputs().len(), 1);
+        assert_eq!(built.encoder_graph.outputs().len(), 1);
+        assert_eq!(built.decoder_graph.inputs().len(), 6);
+        assert_eq!(built.decoder_graph.outputs().len(), 4);
         assert!(
             built
                 .decoder_graph

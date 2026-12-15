@@ -121,7 +121,7 @@ fn cold(source: &AdmittedWeightSource, authored: &MptSource, embeds: bool) -> gg
     assert_eq!(
         built
             .graph
-            .initializers
+            .initializers()
             .iter()
             .filter(|(_, w)| matches!(w, onnx_runtime_ir::WeightRef::Unresolved { .. }))
             .map(|(id, _)| built.graph.value(*id).name.clone().unwrap())
@@ -132,7 +132,7 @@ fn cold(source: &AdmittedWeightSource, authored: &MptSource, embeds: bool) -> gg
     for name in ["position_ids", "past_position_history"] {
         let id = built
             .graph
-            .inputs
+            .inputs()
             .iter()
             .find(|id| built.graph.value(**id).name.as_deref() == Some(name))
             .unwrap();
@@ -145,7 +145,7 @@ fn cold(source: &AdmittedWeightSource, authored: &MptSource, embeds: bool) -> gg
     }
     let history = built
         .graph
-        .outputs
+        .outputs()
         .iter()
         .find(|id| built.graph.value(**id).name.as_deref() == Some("present_position_history"))
         .unwrap();

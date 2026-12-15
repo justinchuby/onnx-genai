@@ -449,7 +449,7 @@ fn make_f32_initializer(
     for &v in values {
         bytes.extend_from_slice(&v.to_le_bytes());
     }
-    graph.initializers.insert(
+    graph.set_initializer(
         id,
         onnx_runtime_ir::WeightRef::Inline(Arc::new(onnx_runtime_ir::TensorData {
             name: Some(name.to_string()),

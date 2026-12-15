@@ -143,7 +143,7 @@ fn permissive_inference_reconverges_over_inlined_scan_body() {
     let produced: Vec<ValueId> = inlined
         .values
         .iter()
-        .filter(|(_, v)| v.producer.is_some())
+        .filter(|(_, v)| v.producer().is_some())
         .map(|(vid, _)| vid)
         .collect();
     for vid in produced {

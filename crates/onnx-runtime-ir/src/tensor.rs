@@ -364,7 +364,7 @@ mod tests {
         let id = graph.insert_node(node);
         let mut cloned = graph.clone();
         let (WeightRef::Inline(a), WeightRef::Inline(b)) =
-            (&graph.initializers[&value], &cloned.initializers[&value])
+            (&graph.initializers()[&value], &cloned.initializers()[&value])
         else {
             panic!("expected inline tensor")
         };

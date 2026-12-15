@@ -173,12 +173,12 @@ pub fn lazy_weight_candidates(
         .map(|(id, node)| (id, delivery(node)))
         .collect();
     let mut candidates = Vec::new();
-    for &value in graph.initializers.keys() {
+    for &value in graph.initializers().keys() {
         if !graph.is_constant_initializer(value) {
             continue;
         }
         let metadata = graph.value(value);
-        if metadata.producer.is_some() || graph.outputs.contains(&value) {
+        if metadata.producer().is_some() || graph.outputs().contains(&value) {
             continue;
         }
         let mut consumers = graph.consumers(value);

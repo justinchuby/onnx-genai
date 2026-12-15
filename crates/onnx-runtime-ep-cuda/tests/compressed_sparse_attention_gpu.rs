@@ -580,7 +580,7 @@ fn ratio4_node_five_outputs(inputs: &[HostTensor]) -> (Graph, NodeId) {
         .pop()
         .expect("ratio4_node builds 6 outputs");
     if let Some(dropped) = dropped
-        && let Some(index) = graph.outputs.iter().position(|&value| value == dropped)
+        && let Some(index) = graph.outputs().iter().position(|&value| value == dropped)
     {
         graph.remove_output(index);
     }

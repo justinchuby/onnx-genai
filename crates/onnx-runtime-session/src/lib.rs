@@ -1958,8 +1958,8 @@ impl InferenceSession {
 
         let (inputs, outputs) = {
             let mut span = trace_span("session.io_meta", "session");
-            let inputs = io_meta(&graph, &graph.inputs);
-            let outputs = io_meta(&graph, &graph.outputs);
+            let inputs = io_meta(&graph, graph.inputs());
+            let outputs = io_meta(&graph, graph.outputs());
             if let Some(span) = span.as_mut() {
                 span.set_args(
                     Args::new()
@@ -3648,7 +3648,7 @@ mod option_tests {
 
         optimize_graph(&mut graph, OptimizationLevel::Basic).unwrap();
 
-        let WeightRef::Inline(output_data) = &graph.initializers[&output] else {
+        let WeightRef::Inline(output_data) = &graph.initializers()[&output] else {
             panic!("expected an inline output for Shape(Slice(...))");
         };
         assert_eq!(&output_data.data[..], &3i64.to_le_bytes());

@@ -982,7 +982,7 @@ pub(crate) fn resolve_nested_weights(
         model_dir: &Path,
         store: &mut WeightStore,
     ) -> Result<(), LoaderError> {
-        for weight in graph.initializers.values_mut() {
+        for (_, weight) in graph.initializers_mut() {
             let WeightRef::External {
                 path,
                 offset,

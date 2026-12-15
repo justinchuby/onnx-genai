@@ -65,7 +65,7 @@ pub(super) fn classify_optional_values(
     sequences: &mut HashSet<ValueId>,
 ) -> Result<HashMap<ValueId, PayloadKind>> {
     let mut optionals = HashMap::new();
-    for &input in &graph.inputs {
+    for &input in graph.inputs() {
         if declared_optional(graph, input) {
             return Err(error(
                 "<graph input>",
@@ -151,7 +151,7 @@ pub(super) fn classify_optional_values(
             _ => unreachable!("checked by is_optional_op"),
         }
     }
-    for &output in &graph.outputs {
+    for &output in graph.outputs() {
         if optionals.contains_key(&output) || declared_optional(graph, output) {
             return Err(error(
                 "<graph output>",

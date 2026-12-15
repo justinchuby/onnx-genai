@@ -53,7 +53,7 @@ fn grouped_original_affine_unequal_fields_multiple_prefixes_and_bias() {
     for name in ["original.weight", "original.bias"] {
         assert_eq!(
             graph
-                .initializers
+                .initializers()
                 .keys()
                 .filter(|&&id| graph.value(id).name.as_deref() == Some(name))
                 .count(),
@@ -152,7 +152,7 @@ fn grouped_projection_rejects_invalid_geometry_and_foreign_input_before_paramete
     assert!(module.forward(&mut graph.ops(), x.clone()).is_err());
     graph.output("preflight_probe", &x).unwrap();
     assert!(
-        graph.finish().unwrap().initializers.is_empty(),
+        graph.finish().unwrap().initializers().is_empty(),
         "rejected inputs must not register original parameters"
     );
 }

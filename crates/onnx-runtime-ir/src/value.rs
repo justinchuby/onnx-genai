@@ -101,7 +101,7 @@ impl fmt::Debug for Consumers {
 /// beyond ONNX's plain type+shape.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Value {
-    pub id: ValueId,
+    pub(crate) id: ValueId,
     /// Optional name (graph inputs/outputs and initializers are named; interior
     /// SSA values may be anonymous).
     pub name: Option<String>,
@@ -123,14 +123,17 @@ pub struct Value {
     /// Device placement, filled in by the placement pass.
     pub device: Option<DeviceId>,
     /// The node that produces this value, or `None` for graph inputs and
-    /// initializers.
-    pub producer: Option<NodeId>,
+    /// initializers. Managed exclusively by [`Graph`](crate::Graph).
+    pub(crate) producer: Option<NodeId>,
     /// Input slots that consume this value, keyed by `(node, input_index)`.
-    pub consumers: Consumers,
+    /// Managed exclusively by [`Graph`](crate::Graph).
+    pub(crate) consumers: Consumers,
     /// Whether this value is present in [`Graph::inputs`](crate::Graph::inputs).
-    pub is_graph_input: bool,
+    /// Managed exclusively by [`Graph`](crate::Graph).
+    pub(crate) is_graph_input: bool,
     /// Whether this value is present in [`Graph::outputs`](crate::Graph::outputs).
-    pub is_graph_output: bool,
+    /// Managed exclusively by [`Graph`](crate::Graph).
+    pub(crate) is_graph_output: bool,
 }
 
 impl Value {
@@ -155,7 +158,39 @@ impl Value {
         }
     }
 
+    /// Arena identity of this value within its owning [`Graph`](crate::Graph).
+    #[inline]
+    pub const fn id(&self) -> ValueId {
+        self.id
+    }
+
+    /// The node that produces this value, or `None` for graph inputs and
+    /// initializers.
+    #[inline]
+    pub const fn producer(&self) -> Option<NodeId> {
+        self.producer
+    }
+
+    /// Input slots that consume this value.
+    #[inline]
+    pub fn consumers(&self) -> &Consumers {
+        &self.consumers
+    }
+
+    /// Whether this value is registered in [`Graph::inputs`](crate::Graph::inputs).
+    #[inline]
+    pub const fn is_graph_input(&self) -> bool {
+        self.is_graph_input
+    }
+
+    /// Whether this value is registered in [`Graph::outputs`](crate::Graph::outputs).
+    #[inline]
+    pub const fn is_graph_output(&self) -> bool {
+        self.is_graph_output
+    }
+
     /// Whether this value has no producing node (graph input / initializer).
+    #[inline]
     pub fn is_source(&self) -> bool {
         self.producer.is_none()
     }

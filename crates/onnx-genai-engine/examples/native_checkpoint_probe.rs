@@ -516,8 +516,8 @@ fn main() -> anyhow::Result<()> {
                 "outputs":node.outputs.iter().map(|v| v.map(|v| v.0)).collect::<Vec<_>>(),"packed":packed})
         }).collect();
         Some(serde_json::json!({"node":id.0,"name":node.name,
-            "inputs":source.inputs.iter().map(|v| v.0).collect::<Vec<_>>(),
-            "outputs":source.outputs.iter().map(|v| v.0).collect::<Vec<_>>(),"nodes":nodes}))
+            "inputs":source.inputs().iter().map(|v| v.0).collect::<Vec<_>>(),
+            "outputs":source.outputs().iter().map(|v| v.0).collect::<Vec<_>>(),"nodes":nodes}))
     }).collect();
     let state_ports = |ports: &[onnx_runtime_ir::ValueId], prefixes: &[&str]| {
         ports
@@ -532,8 +532,8 @@ fn main() -> anyhow::Result<()> {
             })
             .collect::<Vec<_>>()
     };
-    let state_inputs = state_ports(&graph.inputs, &["past_state.", "past_key_values."]);
-    let state_outputs = state_ports(&graph.outputs, &["present_state.", "present."]);
+    let state_inputs = state_ports(graph.inputs(), &["past_state.", "past_key_values."]);
+    let state_outputs = state_ports(graph.outputs(), &["present_state.", "present."]);
     let plan_path = prefix.with_extension("plan.json");
     let mut plan_file = std::fs::OpenOptions::new()
         .write(true)

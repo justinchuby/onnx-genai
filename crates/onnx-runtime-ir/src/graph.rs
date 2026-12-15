@@ -29,16 +29,16 @@ pub struct Graph {
     pub nodes: Arena<NodeId, Node>,
     pub values: Arena<ValueId, Value>,
     /// Graph inputs, in order. These have no producer.
-    pub inputs: Vec<ValueId>,
+    inputs: Vec<ValueId>,
     /// Graph outputs, in order.
-    pub outputs: Vec<ValueId>,
+    outputs: Vec<ValueId>,
     /// Dense initializer defaults, keyed by the value they populate. An
     /// initializer that is also a graph input is overridable in IR >= 4.
-    pub initializers: HashMap<ValueId, WeightRef>,
+    initializers: HashMap<ValueId, WeightRef>,
     /// Sparse initializer declarations, keyed by their `values.name` identity.
     /// Kept in the canonical ONNX representation, including external payload
     /// descriptors. They are never silently densified or treated as missing.
-    pub sparse_initializers: HashMap<ValueId, crate::onnx::SparseTensorProto>,
+    sparse_initializers: HashMap<ValueId, crate::onnx::SparseTensorProto>,
     /// Constraints on symbolic dimensions.
     pub symbol_constraints: HashMap<SymbolId, SymbolConstraints>,
     /// Proven symbol equalities as `(loser, winner)` substitutions, such as
@@ -385,10 +385,76 @@ impl Graph {
         id
     }
 
+    /// Ordered graph inputs (read-only). Mutate via [`Self::add_input`],
+    /// [`Self::insert_input`], [`Self::remove_input`], [`Self::retain_inputs`],
+    /// or [`Self::set_inputs`] so [`Value::is_graph_input`] stays in sync.
+    #[inline]
+    pub fn inputs(&self) -> &[ValueId] {
+        &self.inputs
+    }
+
+    /// Ordered graph outputs (read-only). Mutate via [`Self::add_output`],
+    /// [`Self::insert_output`], [`Self::remove_output`], [`Self::retain_outputs`],
+    /// or [`Self::set_outputs`] so [`Value::is_graph_output`] stays in sync.
+    #[inline]
+    pub fn outputs(&self) -> &[ValueId] {
+        &self.outputs
+    }
+
+    /// Dense initializer defaults keyed by [`ValueId`] (read-only).
+    #[inline]
+    pub fn initializers(&self) -> &HashMap<ValueId, WeightRef> {
+        &self.initializers
+    }
+
+    /// Sparse initializer declarations keyed by [`ValueId`] (read-only).
+    #[inline]
+    pub fn sparse_initializers(&self) -> &HashMap<ValueId, crate::onnx::SparseTensorProto> {
+        &self.sparse_initializers
+    }
+
+    /// Look up a dense initializer by value id.
+    #[inline]
+    pub fn initializer(&self, value: ValueId) -> Option<&WeightRef> {
+        self.initializers.get(&value)
+    }
+
+    /// Mutably borrow an existing dense initializer's [`WeightRef`] in place
+    /// (for rebinding storage descriptors without altering membership).
+    #[inline]
+    pub fn initializer_mut(&mut self, value: ValueId) -> Option<&mut WeightRef> {
+        self.initializers.get_mut(&value)
+    }
+
+    /// Iterate mutably over existing dense initializers (for storage rebinding
+    /// without inserting or removing keys).
+    #[inline]
+    pub fn initializers_mut(&mut self) -> impl Iterator<Item = (ValueId, &mut WeightRef)> + '_ {
+        self.initializers.iter_mut().map(|(&id, w)| (id, w))
+    }
+
+    /// Look up a sparse initializer by value id.
+    #[inline]
+    pub fn sparse_initializer(&self, value: ValueId) -> Option<&crate::onnx::SparseTensorProto> {
+        self.sparse_initializers.get(&value)
+    }
+
     /// Register `value` as a graph input.
     pub fn add_input(&mut self, value: ValueId) {
         self.value_mut(value).is_graph_input = true;
         self.inputs.push(value);
+        debug_assert!(self.value(value).is_graph_input);
+    }
+
+    /// Insert `value` into the ordered graph inputs.
+    pub fn insert_input(&mut self, index: usize, value: ValueId) {
+        assert!(
+            index <= self.inputs.len(),
+            "insert_input: index {index} out of bounds for {} inputs",
+            self.inputs.len()
+        );
+        self.value_mut(value).is_graph_input = true;
+        self.inputs.insert(index, value);
         debug_assert!(self.value(value).is_graph_input);
     }
 
@@ -401,6 +467,11 @@ impl Graph {
 
     /// Insert `value` into the ordered graph outputs.
     pub fn insert_output(&mut self, index: usize, value: ValueId) {
+        assert!(
+            index <= self.outputs.len(),
+            "insert_output: index {index} out of bounds for {} outputs",
+            self.outputs.len()
+        );
         self.value_mut(value).is_graph_output = true;
         self.outputs.insert(index, value);
         debug_assert!(self.value(value).is_graph_output);
@@ -432,8 +503,38 @@ impl Graph {
         value
     }
 
+    /// Retain only graph inputs matching `keep`, keeping [`Value::is_graph_input`]
+    /// synchronized even if `keep` panics.
+    pub fn retain_inputs(&mut self, mut keep: impl FnMut(ValueId) -> bool) {
+        let retained: Vec<ValueId> = self
+            .inputs
+            .iter()
+            .copied()
+            .filter(|&value| keep(value))
+            .collect();
+        self.set_inputs(retained);
+    }
+
+    /// Retain only graph outputs matching `keep`, keeping [`Value::is_graph_output`]
+    /// synchronized even if `keep` panics.
+    pub fn retain_outputs(&mut self, mut keep: impl FnMut(ValueId) -> bool) {
+        let retained: Vec<ValueId> = self
+            .outputs
+            .iter()
+            .copied()
+            .filter(|&value| keep(value))
+            .collect();
+        self.set_outputs(retained);
+    }
+
     /// Replace the complete ordered graph-input list.
     pub fn set_inputs(&mut self, inputs: Vec<ValueId>) {
+        for &value in &inputs {
+            assert!(
+                self.values.contains(value),
+                "set_inputs: value id {value:?} not live in graph"
+            );
+        }
         for value in self.inputs.drain(..) {
             if let Some(metadata) = self.values.get_mut(value) {
                 metadata.is_graph_input = false;
@@ -452,6 +553,12 @@ impl Graph {
 
     /// Replace the complete ordered graph-output list.
     pub fn set_outputs(&mut self, outputs: Vec<ValueId>) {
+        for &value in &outputs {
+            assert!(
+                self.values.contains(value),
+                "set_outputs: value id {value:?} not live in graph"
+            );
+        }
         for value in self.outputs.drain(..) {
             if let Some(metadata) = self.values.get_mut(value) {
                 metadata.is_graph_output = false;
@@ -470,6 +577,10 @@ impl Graph {
 
     /// Attach initializer weights to `value`.
     pub fn set_initializer(&mut self, value: ValueId, weight: WeightRef) {
+        assert!(
+            self.values.contains(value),
+            "set_initializer: value id {value:?} not live in graph"
+        );
         self.sparse_initializers.remove(&value);
         self.initializers.insert(value, weight);
         // A default is not a proof of an overridable input's runtime shape.
@@ -492,6 +603,52 @@ impl Graph {
                 metadata.set_tensor_facts(dtype, shape);
             }
         }
+    }
+
+    /// Attach a sparse initializer to `value`, removing any dense initializer on
+    /// the same value to preserve dense/sparse mutual exclusion.
+    pub fn set_sparse_initializer(
+        &mut self,
+        value: ValueId,
+        tensor: crate::onnx::SparseTensorProto,
+    ) {
+        assert!(
+            self.values.contains(value),
+            "set_sparse_initializer: value id {value:?} not live in graph"
+        );
+        self.initializers.remove(&value);
+        self.sparse_initializers.insert(value, tensor);
+    }
+
+    /// Remove and return a dense initializer for `value`, if present.
+    pub fn remove_initializer(&mut self, value: ValueId) -> Option<WeightRef> {
+        self.initializers.remove(&value)
+    }
+
+    /// Remove and return a sparse initializer for `value`, if present.
+    pub fn remove_sparse_initializer(
+        &mut self,
+        value: ValueId,
+    ) -> Option<crate::onnx::SparseTensorProto> {
+        self.sparse_initializers.remove(&value)
+    }
+
+    /// Retain only dense initializers matching `keep`.
+    pub fn retain_initializers(&mut self, keep: impl FnMut(&ValueId, &mut WeightRef) -> bool) {
+        self.initializers.retain(keep);
+    }
+
+    /// Retain only sparse initializers matching `keep`.
+    pub fn retain_sparse_initializers(
+        &mut self,
+        keep: impl FnMut(&ValueId, &mut crate::onnx::SparseTensorProto) -> bool,
+    ) {
+        self.sparse_initializers.retain(keep);
+    }
+
+    /// Remove all dense initializers.
+    pub fn clear_initializers(&mut self) {
+        self.initializers.clear();
     }
 
     /// Whether a value has a dense or sparse initializer default.
@@ -911,6 +1068,78 @@ impl Graph {
         old_value
     }
 
+    /// Replace one node output slot and keep [`Value::producer`] consistent.
+    ///
+    /// Clears the old value's producer when it points to `node` (and no other
+    /// output slot on `node` still produces it) and sets the new value's
+    /// producer to `Some(node)`.
+    pub fn replace_output(
+        &mut self,
+        node: NodeId,
+        output_index: usize,
+        new_value: Option<ValueId>,
+    ) -> Option<ValueId> {
+        assert!(self.nodes.contains(node), "replace_output: node id not live");
+        assert!(
+            output_index < self.node(node).outputs.len(),
+            "replace_output: output index out of bounds"
+        );
+        if let Some(value) = new_value {
+            assert!(
+                self.values.contains(value),
+                "replace_output: value id not live"
+            );
+        }
+
+        let old_value = self.node(node).outputs[output_index];
+        if old_value == new_value {
+            return old_value;
+        }
+        if let Some(value) = new_value {
+            assert!(
+                self.value(value).producer.is_none(),
+                "replace_output: replacement value {value:?} already has a producer ({:?}); SSA values must have at most one producer",
+                self.value(value).producer
+            );
+        }
+        self.node_mut(node).outputs[output_index] = new_value;
+        if let Some(old) = old_value
+            && !self.node(node).outputs.contains(&Some(old))
+            && let Some(meta) = self.values.get_mut(old)
+            && meta.producer == Some(node)
+        {
+            meta.producer = None;
+        }
+        if let Some(value) = new_value {
+            self.value_mut(value).producer = Some(node);
+        }
+        old_value
+    }
+
+    /// Truncate `node`'s positional output slots to `len`, clearing
+    /// [`Value::producer`] on any dropped outputs.
+    pub fn truncate_outputs(&mut self, node: NodeId, len: usize) {
+        assert!(
+            self.nodes.contains(node),
+            "truncate_outputs: node id not live"
+        );
+        let dropped: Vec<Option<ValueId>> = {
+            let outputs = &mut self.node_mut(node).outputs;
+            if len >= outputs.len() {
+                return;
+            }
+            outputs.drain(len..).collect()
+        };
+        for value in dropped.into_iter().flatten() {
+            if !self.node(node).outputs.contains(&Some(value))
+                && let Some(meta) = self.values.get_mut(value)
+                && meta.producer == Some(node)
+            {
+                meta.producer = None;
+            }
+        }
+    }
+
     /// Replace every use of `old_value` with `new_value` in consumer nodes and
     /// in the graph output list, moving consumer edges accordingly.
     pub fn replace_all_uses(&mut self, old_value: ValueId, new_value: ValueId) {
@@ -1026,6 +1255,17 @@ impl Graph {
                     }
                 }
                 None => errors.push(GraphError::DanglingValue(out)),
+            }
+        }
+
+        // 5b. Initializer keys must reference live values.
+        for &vid in self
+            .initializers
+            .keys()
+            .chain(self.sparse_initializers.keys())
+        {
+            if !self.values.contains(vid) {
+                errors.push(GraphError::DanglingValue(vid));
             }
         }
 
@@ -2088,5 +2328,96 @@ mod effective_opset_tests {
         );
         assert!(graph.value(value).tensor_dtype().is_none());
         assert!(graph.value(value).tensor_shape().is_none());
+    }
+
+    #[test]
+    fn managed_io_initializer_and_output_mutators_preserve_graph_invariants() {
+        use crate::{TensorData, static_shape};
+
+        let mut graph = Graph::new();
+        let a = graph.create_named_value("a", DataType::Float32, static_shape([2]));
+        let b = graph.create_named_value("b", DataType::Float32, static_shape([2]));
+        let y0 = graph.create_named_value("y0", DataType::Float32, static_shape([2]));
+        let y1 = graph.create_named_value("y1", DataType::Float32, static_shape([2]));
+        let y2 = graph.create_named_value("y2", DataType::Float32, static_shape([2]));
+
+        graph.add_input(b);
+        graph.insert_input(0, a);
+        assert_eq!(graph.inputs(), &[a, b]);
+        assert!(graph.value(a).is_graph_input() && graph.value(b).is_graph_input());
+
+        let node = graph.insert_node(Node::new(
+            NodeId(0),
+            "Split",
+            vec![Some(a), Some(b)],
+            vec![y0, y1],
+        ));
+        graph.add_output(y0);
+        graph.add_output(y1);
+        assert!(graph.validate().is_ok());
+
+        // `replace_output` updates both old and new value producers.
+        assert_eq!(graph.replace_output(node, 1, Some(y2)), Some(y1));
+        assert_eq!(graph.value(y1).producer(), None);
+        assert_eq!(graph.value(y2).producer(), Some(node));
+        graph.retain_outputs(|v| v != y1);
+        assert!(!graph.value(y1).is_graph_output());
+        graph.add_output(y2);
+        assert!(graph.validate().is_ok());
+
+        // `truncate_outputs` clears dropped producer links.
+        graph.retain_outputs(|v| v != y2);
+        graph.truncate_outputs(node, 1);
+        assert_eq!(graph.node(node).outputs, vec![Some(y0)]);
+        assert_eq!(graph.value(y2).producer(), None);
+        assert!(graph.validate().is_ok());
+
+        // `retain_inputs` updates `is_graph_input` only when no remaining copy exists.
+        graph.add_input(a); // duplicate input entry
+        graph.retain_inputs(|v| v != b);
+        assert!(!graph.value(b).is_graph_input());
+        assert!(graph.value(a).is_graph_input());
+        graph.remove_input(1);
+        assert!(graph.value(a).is_graph_input());
+
+        // Dense and sparse initializers remain mutually exclusive.
+        let w = graph.create_named_value("w", DataType::Float32, static_shape([1]));
+        graph.set_initializer(
+            w,
+            WeightRef::Inline(TensorData::from_raw(DataType::Float32, vec![1], vec![0; 4]).into()),
+        );
+        assert!(graph.initializer(w).is_some() && graph.sparse_initializer(w).is_none());
+        graph.set_sparse_initializer(w, crate::onnx::SparseTensorProto::default());
+        assert!(graph.initializer(w).is_none() && graph.sparse_initializer(w).is_some());
+        assert!(graph.remove_sparse_initializer(w).is_some());
+        assert!(!graph.is_initializer(w));
+
+        // Panic safety: an out-of-bounds `insert_input` or panicking predicate
+        // in `retain_inputs` must leave membership flags consistent.
+        let c = graph.create_named_value("c", DataType::Float32, static_shape([2]));
+        let panic_res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            graph.insert_input(99, c);
+        }));
+        assert!(panic_res.is_err());
+        assert!(!graph.value(c).is_graph_input());
+        assert!(graph.validate().is_ok());
+
+        let panic_retain = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            graph.retain_inputs(|_| panic!("predicate abort"));
+        }));
+        assert!(panic_retain.is_err());
+        assert_eq!(graph.inputs(), &[a]);
+        assert!(graph.value(a).is_graph_input());
+        assert!(graph.validate().is_ok());
+
+        // `replace_output` rejects assigning a value already produced by another node.
+        let dup_node = graph.insert_node(Node::new(NodeId(0), "Identity", vec![Some(a)], vec![c]));
+        let dup_res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            graph.replace_output(dup_node, 0, Some(y0));
+        }));
+        assert!(dup_res.is_err());
+        assert_eq!(graph.value(y0).producer(), Some(node));
+        assert_eq!(graph.value(c).producer(), Some(dup_node));
+        assert!(graph.validate().is_ok());
     }
 }

@@ -33,7 +33,7 @@ fn reshape(graph: &Graph, node: &Node) -> Option<(ValueId, Vec<i64>)> {
     {
         return None;
     }
-    let WeightRef::Inline(value) = graph.initializers.get(target)? else {
+    let WeightRef::Inline(value) = graph.initializers().get(target)? else {
         return None;
     };
     let values = onnx_runtime_ir::read_vec_le::<i64>(&value.data).ok()?;
@@ -46,7 +46,7 @@ fn recognize(
     weighted: ValueId,
     activated: ValueId,
 ) -> Option<ClosedReplacement> {
-    let producer = |value| graph.value(value).producer.map(|id| graph.node(id));
+    let producer = |value| graph.value(value).producer().map(|id| graph.node(id));
     let rms = producer(weighted)?;
     let [Some(readout), Some(scale)] = rms.inputs.as_slice() else {
         return None;
@@ -272,7 +272,7 @@ fn input_head_transpose(
     output: ValueId,
     expected_heads: usize,
 ) -> Option<([onnx_runtime_ir::NodeId; 3], ValueId, i64)> {
-    let producer = |value: ValueId| graph.value(value).producer.map(|id| graph.node(id));
+    let producer = |value: ValueId| graph.value(value).producer().map(|id| graph.node(id));
     let flatten = producer(output)?;
     let (transposed, flat_shape) = reshape(graph, flatten)?;
     let transpose = producer(transposed)?;
@@ -312,7 +312,7 @@ fn flatten_readout_gate(
     output: ValueId,
     heads: usize,
 ) -> Option<(Vec<onnx_runtime_ir::NodeId>, ValueId, i64)> {
-    let reshape_node = graph.node(graph.value(output).producer?);
+    let reshape_node = graph.node(graph.value(output).producer()?);
     let (mut input, target) = reshape(graph, reshape_node)?;
     let [0, 0, count, channels] = target.as_slice() else {
         return None;
@@ -340,7 +340,7 @@ fn input_beta_sigmoid(
     graph: &Graph,
     output: ValueId,
 ) -> Option<(onnx_runtime_ir::NodeId, ValueId)> {
-    let sigmoid = graph.node(graph.value(output).producer?);
+    let sigmoid = graph.node(graph.value(output).producer()?);
     let [Some(input)] = sigmoid.inputs.as_slice() else {
         return None;
     };
@@ -363,7 +363,7 @@ fn input_decay(
     heads: usize,
 ) -> Option<([onnx_runtime_ir::NodeId; 3], ValueId, ValueId, ValueId)> {
     let producer = |value: ValueId, op, since| {
-        let node = graph.node(graph.value(value).producer?);
+        let node = graph.node(graph.value(value).producer()?);
         (standard(graph, node, op, since)
             && node.outputs.as_slice() == [Some(value)]
             && node.attributes.is_empty()
@@ -409,7 +409,7 @@ fn head_l2(
     output: ValueId,
     expected_heads: usize,
 ) -> Option<([onnx_runtime_ir::NodeId; 7], ValueId, f32)> {
-    let producer = |value| graph.value(value).producer.map(|id| graph.node(id));
+    let producer = |value| graph.value(value).producer().map(|id| graph.node(id));
     let pure = |value, op, since| {
         let node = producer(value)?;
         (standard(graph, node, op, since)
@@ -449,7 +449,7 @@ fn head_l2(
         if !graph.is_constant_initializer(value) {
             return None;
         }
-        let WeightRef::Inline(data) = graph.initializers.get(&value)? else {
+        let WeightRef::Inline(data) = graph.initializers().get(&value)? else {
             return None;
         };
         Some(data.as_ref())
@@ -498,12 +498,12 @@ fn head_l2(
 }
 
 fn convolution_qkv(graph: &Graph, proposal: &mut ClosedReplacement) -> Option<()> {
-    let producer = |value: ValueId| graph.value(value).producer.map(|id| graph.node(id));
+    let producer = |value: ValueId| graph.value(value).producer().map(|id| graph.node(id));
     let scalar = |id| {
         if !graph.is_constant_initializer(id) {
             return None;
         }
-        let WeightRef::Inline(value) = graph.initializers.get(&id)? else {
+        let WeightRef::Inline(value) = graph.initializers().get(&id)? else {
             return None;
         };
         if value.dtype != DataType::Int64 || value.dims != [1] {
@@ -576,7 +576,7 @@ fn extend_convolution(graph: &Graph, proposal: &mut ClosedReplacement) -> Option
     use onnx_runtime_ir::causal_conv_with_state::Dilation;
 
     let input = proposal.replacement.inputs[0]?;
-    let conv = graph.node(graph.value(input).producer?);
+    let conv = graph.node(graph.value(input).producer()?);
     if !standard(graph, conv, "CausalConvWithState", 29)
         || !conv
             .attributes
@@ -620,7 +620,7 @@ fn extend_convolution(graph: &Graph, proposal: &mut ClosedReplacement) -> Option
     };
     let taps = i64::try_from(*taps).ok()?;
     proposal.source_nodes.push(conv.id);
-    let transpose = graph.value(*x).producer.map(|id| graph.node(id));
+    let transpose = graph.value(*x).producer().map(|id| graph.node(id));
     let source = transpose.and_then(|node| {
         let [Some(source)] = node.inputs.as_slice() else {
             return None;
@@ -650,7 +650,7 @@ fn extend_convolution(graph: &Graph, proposal: &mut ClosedReplacement) -> Option
     proposal.replacement.inputs[0] = Some(input);
     proposal.replacement.inputs.resize(11, None);
     let mut weight = *w;
-    if let Some(view) = graph.value(*w).producer.map(|id| graph.node(id))
+    if let Some(view) = graph.value(*w).producer().map(|id| graph.node(id))
         && let Some((matrix, target)) = reshape(graph, view)
         && target == [i64::try_from(*channels).ok()?, 1, taps]
         && graph.consumers(*w) == [conv.id]
@@ -686,13 +686,13 @@ fn projection_pair(
     captured: &std::collections::HashSet<ValueId>,
 ) -> Option<(Vec<onnx_runtime_ir::NodeId>, Node, [usize; 2])> {
     let slice = |value| {
-        let node = graph.node(graph.value(value).producer?);
+        let node = graph.node(graph.value(value).producer()?);
         let [Some(x), Some(start), Some(end), Some(axis), steps @ ..] = node.inputs.as_slice()
         else {
             return None;
         };
         let literal = |id| {
-            let WeightRef::Inline(data) = graph.initializers.get(&id)? else {
+            let WeightRef::Inline(data) = graph.initializers().get(&id)? else {
                 return None;
             };
             if !graph.is_constant_initializer(id)
@@ -730,7 +730,7 @@ fn projection_pair(
     {
         return None;
     }
-    let matmul = graph.node(graph.value(producer).producer?);
+    let matmul = graph.node(graph.value(producer).producer()?);
     let (mut nodes, packed) = crate::packed_matmul::projection(graph, matmul, captured)?;
     nodes.extend([matmul.id, left, right]);
     Some((nodes, packed, [mid, end - mid]))
@@ -822,7 +822,7 @@ impl OptimizationPass for LinearAttentionReadoutFusion {
             let Some((product, _)) = reshape(graph, root) else {
                 continue;
             };
-            let Some(mul) = graph.value(product).producer.map(|id| graph.node(id)) else {
+            let Some(mul) = graph.value(product).producer().map(|id| graph.node(id)) else {
                 continue;
             };
             let [Some(left), Some(right)] = mul.inputs.as_slice() else {
@@ -1015,7 +1015,7 @@ impl OptimizationPass for LinearAttentionReadoutFusion {
     fn run(&self, graph: &mut Graph, _: &PassContext) -> Result<()> {
         let proposals = self.closed_replacements(graph)?;
         if !proposals.is_empty() {
-            let outputs = graph.outputs.iter().copied().collect();
+            let outputs = graph.outputs().iter().copied().collect();
             graph.replace_node_groups(
                 proposals
                     .into_iter()
@@ -1144,7 +1144,7 @@ impl OptimizationPass for StreamAttentionFusion {
     fn run(&self, graph: &mut Graph, _: &PassContext) -> Result<()> {
         let proposals = self.closed_replacements(graph)?;
         if !proposals.is_empty() {
-            let outputs = graph.outputs.iter().copied().collect();
+            let outputs = graph.outputs().iter().copied().collect();
             graph.replace_node_groups(
                 proposals
                     .into_iter()

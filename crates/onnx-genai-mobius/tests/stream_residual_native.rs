@@ -400,7 +400,7 @@ fn grouped_stream_modules_reject_foreign_context_and_invalid_geometry_then_retry
     b.output("healthy_readout", &retry).unwrap();
     let second = b.finish().unwrap();
     let sources = second
-        .initializers
+        .initializers()
         .iter()
         .filter(|(_, weight)| matches!(weight, onnx_runtime_ir::WeightRef::Unresolved { .. }))
         .map(|(id, _)| second.value(*id).name.as_deref().unwrap())

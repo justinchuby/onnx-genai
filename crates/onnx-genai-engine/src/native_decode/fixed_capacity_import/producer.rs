@@ -77,7 +77,7 @@ impl CapacityPair {
             let inline_bytes =
                 model
                     .graph
-                    .initializers
+                    .initializers()
                     .values()
                     .try_fold(0usize, |total, weight| match weight {
                         onnx_runtime_ir::WeightRef::Inline(value) => {

@@ -96,9 +96,9 @@ pub(crate) fn rewritten_whole_graph_claim(
         return Ok(None);
     }
     let mut source = original.clone();
-    let mut inputs = source.inputs.clone();
+    let mut inputs = source.inputs().to_vec();
     for (value, info) in source.values.iter() {
-        if info.producer.is_none()
+        if info.producer().is_none()
             && info
                 .name
                 .as_ref()
@@ -140,10 +140,10 @@ pub(crate) fn rewritten_whole_graph_claim(
         node_ids: nodes.into_iter().map(|node| view.node_id(node)).collect(),
         input_values: inputs,
         output_values: original
-            .outputs
+            .outputs()
             .iter()
             .copied()
-            .filter(|&value| original.value(value).producer.is_some())
+            .filter(|&value| original.value(value).producer().is_some())
             .collect(),
         meta_def: None,
     }))
@@ -185,7 +185,7 @@ pub(crate) fn rewritten_region_claims(
             || outputs.iter().any(|&id| {
                 original
                     .try_value(id)
-                    .and_then(|value| value.producer)
+                    .and_then(|value| value.producer())
                     .is_none_or(|id| !region.contains(&id))
             })
         {
@@ -216,7 +216,7 @@ pub(crate) fn rewritten_region_claims(
             for input in original.node(*id).input_values() {
                 if original
                     .value(input)
-                    .producer
+                    .producer()
                     .is_none_or(|id| !region.contains(&id))
                     && !inputs.contains(&input)
                 {
@@ -240,7 +240,7 @@ pub(crate) fn rewritten_region_claims(
                 .collect::<HashSet<_>>()
                 != region
             || original
-                .nodes_between(&original.inputs, &inputs)
+                .nodes_between(original.inputs(), &inputs)
                 .iter()
                 .any(|id| region.contains(id))
         {
@@ -355,10 +355,10 @@ pub(super) fn admit(
     entries: &[KernelRegistryEntry],
     exclusions: OperatorExclusions,
 ) -> Result<(), String> {
-    if original.inputs != candidate.inputs || original.outputs != candidate.outputs {
+    if original.inputs() != candidate.inputs() || original.outputs() != candidate.outputs() {
         return Err("rewrite changes the committed ORT input/output boundary".into());
     }
-    for &value in original.inputs.iter().chain(&original.outputs) {
+    for &value in original.inputs().iter().chain(original.outputs()) {
         let before = original.value(value);
         let after = candidate.value(value);
         if before.dtype != after.dtype
@@ -479,7 +479,7 @@ mod tests {
     #[test]
     fn immutable_metadata_gets_an_internal_identity_without_changing_boundaries() {
         let mut graph = silu_graph(false);
-        let x = graph.inputs[1];
+        let x = graph.inputs()[1];
         let condition = graph.create_value(DataType::Bool, static_shape([]));
         graph.add_input(condition);
         let observed = graph.create_value(DataType::Float32, static_shape([3]));
@@ -514,10 +514,10 @@ mod tests {
         );
         let metadata = HashMap::from([("x".into(), Arc::new(tensor))]);
         let seeded = seed_metadata(&graph, &metadata);
-        assert_eq!(seeded.inputs, graph.inputs);
-        assert_eq!(seeded.outputs, graph.outputs);
+        assert_eq!(seeded.inputs(), graph.inputs());
+        assert_eq!(seeded.outputs(), graph.outputs());
         assert!(!seeded.is_constant_initializer(x));
-        let (&alias, weight) = seeded.initializers.iter().next().unwrap();
+        let (&alias, weight) = seeded.initializers().iter().next().unwrap();
         assert_ne!(alias, x);
         assert!(seeded.is_constant_initializer(alias));
         let WeightRef::Inline(weight) = weight else {
@@ -548,7 +548,7 @@ mod tests {
         let provider = onnx_runtime_ep_cpu::CpuExecutionProvider::for_ort_plugin().unwrap();
         let optimized = optimize(&graph, &metadata, &provider, &[], &[]).unwrap();
         assert!(matches!(optimized, Cow::Borrowed(_)));
-        assert!(optimized.initializers.is_empty());
+        assert!(optimized.initializers().is_empty());
     }
 
     #[test]
@@ -586,8 +586,8 @@ mod tests {
         let merged = merge(&graph);
         assert_eq!(merged.len(), 1);
         assert_eq!(merged[0].node_ids, order);
-        assert_eq!(merged[0].input_values, [graph.inputs[1]]);
-        assert_eq!(merged[0].output_values, graph.outputs);
+        assert_eq!(merged[0].input_values, [graph.inputs()[1]]);
+        assert_eq!(merged[0].output_values, graph.outputs());
 
         graph.node_mut(order[1]).op_type = "NotRegistered".into();
         let unmerged = merge(&graph);
@@ -604,8 +604,8 @@ mod tests {
         assert_eq!(graph.num_nodes(), 2, "the original partition is immutable");
         assert_eq!(optimized.num_nodes(), 1);
         assert_eq!(optimized.nodes.iter().next().unwrap().1.op_type, "Swish");
-        assert_eq!(optimized.inputs, graph.inputs);
-        assert_eq!(optimized.outputs, graph.outputs);
+        assert_eq!(optimized.inputs(), graph.inputs());
+        assert_eq!(optimized.outputs(), graph.outputs());
         let cache = GraphViewCache::build(&optimized).unwrap();
         let routing = ep::build_subgraph_routing(
             &GraphView::new(&optimized, &cache),
@@ -674,7 +674,7 @@ mod tests {
         let provider = onnx_runtime_ep_cpu::CpuExecutionProvider::for_ort_plugin().unwrap();
         let optimized = optimize(&graph, &HashMap::new(), &provider, &[], &[]).unwrap();
         assert_eq!(optimized.num_nodes(), 1);
-        assert_eq!(optimized.outputs, [y]);
+        assert_eq!(optimized.outputs(), [y]);
         assert_eq!(optimized.value(y).name.as_deref(), Some("Y"));
         let plan = crate::weights::WeightPlan::new(&graph, &optimized).unwrap();
         assert_eq!(
@@ -765,7 +765,7 @@ mod tests {
             .unwrap()
             .expect("closed supported rewrite");
             assert_eq!(claim.node_ids.len(), fixture.graph.num_nodes());
-            assert_eq!(claim.output_values, fixture.graph.outputs);
+            assert_eq!(claim.output_values, fixture.graph.outputs());
         }
     }
 
@@ -818,7 +818,7 @@ mod tests {
         let provider = onnx_runtime_ep_cpu::CpuExecutionProvider::for_ort_plugin().unwrap();
         let optimized = optimize(&graph, &HashMap::new(), &provider, &[], &[]).unwrap();
         assert_eq!(optimized.num_nodes(), 2);
-        assert_eq!(optimized.outputs, graph.outputs);
+        assert_eq!(optimized.outputs(), graph.outputs());
     }
 
     #[test]
@@ -826,7 +826,9 @@ mod tests {
         let graph = silu_graph(false);
         let provider = onnx_runtime_ep_cpu::CpuExecutionProvider::for_ort_plugin().unwrap();
         let mut candidate = graph.clone();
-        candidate.inputs.reverse();
+        let mut reversed = candidate.inputs().to_vec();
+        reversed.reverse();
+        candidate.set_inputs(reversed);
         assert!(
             admit(&graph, &candidate, &provider, &[], &[])
                 .unwrap_err()

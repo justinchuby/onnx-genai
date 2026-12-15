@@ -647,7 +647,7 @@ fn mlx_compiled_retraces_release_each_step_while_plan_remains_live() {
     let mut graph = quantized_projection_graph(4, None);
     // Two outputs share the same intermediate, testing ownership of duplicate
     // Identity/view values after the TranslationContext wrappers disappear.
-    let y = graph.outputs[0];
+    let y = graph.outputs()[0];
     let mirror =
         graph.create_named_value("mirror", DataType::Float32, graph.value(y).shape.clone());
     let mut identity = Node::new(NodeId(1), "Identity", vec![Some(y)], vec![mirror]);
@@ -664,8 +664,8 @@ fn mlx_compiled_retraces_release_each_step_while_plan_remains_live() {
             scope: GraphKernelScope::Unscoped,
             graph: &graph,
             nodes: &ids,
-            inputs: &graph.inputs,
-            outputs: &graph.outputs,
+            inputs: graph.inputs(),
+            outputs: graph.outputs(),
         })
         .unwrap();
     let mut reference = crate::InferenceSession::from_graph(graph).unwrap();
@@ -854,7 +854,7 @@ fn check_mlx_immutable_source_import(compiled: bool) {
     let mut graph = quantized_projection_graph(4, None);
     // Two outputs share the same intermediate, testing ownership of duplicate
     // Identity/view values after the TranslationContext wrappers disappear.
-    let y = graph.outputs[0];
+    let y = graph.outputs()[0];
     let mirror =
         graph.create_named_value("mirror", DataType::Float32, graph.value(y).shape.clone());
     let mut identity = Node::new(NodeId(1), "Identity", vec![Some(y)], vec![mirror]);
@@ -871,8 +871,8 @@ fn check_mlx_immutable_source_import(compiled: bool) {
             scope: GraphKernelScope::Unscoped,
             graph: &graph,
             nodes: &ids,
-            inputs: &graph.inputs,
-            outputs: &graph.outputs,
+            inputs: graph.inputs(),
+            outputs: graph.outputs(),
         })
         .unwrap();
     let mut reference = crate::InferenceSession::from_graph(graph).unwrap();
@@ -1126,8 +1126,8 @@ fn mlx_eager_f64_certified_source_keeps_cpu_dtype_and_original_funding() {
             scope: GraphKernelScope::Unscoped,
             graph: &graph,
             nodes: &ids,
-            inputs: &graph.inputs,
-            outputs: &graph.outputs,
+            inputs: graph.inputs(),
+            outputs: graph.outputs(),
         })
         .unwrap();
     let source_path =
@@ -1393,8 +1393,8 @@ fn mlx_shared_initializer_reuses_scope_without_crossing_funding_domains() {
                 scope: GraphKernelScope::Unscoped,
                 graph: &graph,
                 nodes: &ids,
-                inputs: &graph.inputs,
-                outputs: &graph.outputs,
+                inputs: graph.inputs(),
+                outputs: graph.outputs(),
             })
             .unwrap()
     };
@@ -1635,8 +1635,8 @@ fn mlx_fixed_mapped_initializer_import_retains_original_owner_across_retraces() 
             scope: GraphKernelScope::Unscoped,
             graph: &graph,
             nodes: &ids,
-            inputs: &graph.inputs,
-            outputs: &graph.outputs,
+            inputs: graph.inputs(),
+            outputs: graph.outputs(),
         })
         .unwrap();
     // Compile must retain the actual immutable source, not merely borrowed

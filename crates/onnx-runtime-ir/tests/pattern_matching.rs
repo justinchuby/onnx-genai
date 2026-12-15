@@ -9,7 +9,7 @@ use onnx_runtime_ir::{
 fn input(graph: &mut Graph, name: &str) -> ValueId {
     let value = graph.create_value(DataType::Float32, vec![2.into()]);
     graph.value_mut(value).name = Some(name.into());
-    let mut inputs = graph.inputs.clone();
+    let mut inputs = graph.inputs().to_vec();
     inputs.push(value);
     graph.set_inputs(inputs);
     value

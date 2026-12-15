@@ -233,7 +233,7 @@ mod tests {
             "only the actual public input alias; no leaked Shape/Range nodes"
         );
         assert!(
-            built.initializers.is_empty(),
+            built.initializers().is_empty(),
             "foreign rejection must precede literal promotion"
         );
         let mut graph = GraphBuilder::new(limits);
@@ -319,7 +319,7 @@ mod tests {
             2,
             "only the preexisting unknown producer and input export; no failed mask nodes"
         );
-        assert!(graph.initializers.is_empty());
+        assert!(graph.initializers().is_empty());
         // Unknown-rank refusal followed by a valid 4D retry in the SAME
         // graph also succeeds; no rollback/transaction machinery is needed.
         let mut registry = InferenceRegistry::default_registry();

@@ -255,7 +255,7 @@ fn projection_region(
     let mut nodes = BTreeSet::new();
     let mut boundary = BTreeSet::new();
     while let Some(value) = pending.pop() {
-        let producer = graph.value(value).producer;
+        let producer = graph.value(value).producer();
         if Some(value) == stop || producer.is_none() {
             boundary.insert(value);
         } else if let Some(node) = producer.filter(|node| nodes.insert(*node)) {
@@ -270,12 +270,12 @@ fn projection_region(
     )?;
     region.set_inputs(
         region
-            .inputs
+            .inputs()
             .iter()
             .copied()
             .filter(|value| {
-                !region.initializers.contains_key(value)
-                    && !region.sparse_initializers.contains_key(value)
+                !region.initializers().contains_key(value)
+                    && !region.sparse_initializers().contains_key(value)
             })
             .collect(),
     );
@@ -395,7 +395,7 @@ pub(super) fn attach(
         .build(&module, limits)
         .context("build token-only Native embedding graph from the original decoder table")?;
     let output = |name| {
-        decoder.graph.outputs.iter().copied().find(|value| {
+        decoder.graph.outputs().iter().copied().find(|value| {
         decoder.graph.value(*value).name.as_deref() == Some(name)
     }).with_context(|| format!("source decoder has no {name} output; retain the explicit hidden-state and vocabulary projection boundary"))
     };
@@ -404,7 +404,7 @@ pub(super) fn attach(
     let text_head = projection_region(&decoder.graph, &[logits], Some(hidden))?;
     let recurrent_outputs = decoder
         .graph
-        .outputs
+        .outputs()
         .iter()
         .copied()
         .filter(|value| *value != logits)
@@ -624,13 +624,13 @@ fn vocabulary_projection_is_lazy_without_dropping_recurrent_outputs_or_weight_ow
     let recurrent = projection_region(&graph, &[hidden, cache], None).unwrap();
     let projection = projection_region(&graph, &[logits], Some(hidden)).unwrap();
     assert!(recurrent.try_node(head).is_none());
-    assert_eq!(recurrent.outputs, [hidden, cache]);
-    assert!(recurrent.initializers.is_empty());
+    assert_eq!(recurrent.outputs(), [hidden, cache]);
+    assert!(recurrent.initializers().is_empty());
     assert!(projection.try_node(trunk).is_none());
-    assert_eq!(projection.inputs, [hidden]);
-    let WeightRef::Inline(retained) = &projection.initializers[&weight] else {
+    assert_eq!(projection.inputs(), [hidden]);
+    let WeightRef::Inline(retained) = &projection.initializers()[&weight] else {
         panic!("projection lost its immutable original weight")
     };
     assert!(Arc::ptr_eq(&owner, retained));
-    assert_eq!(graph.outputs, [logits, hidden, cache]);
+    assert_eq!(graph.outputs(), [logits, hidden, cache]);
 }

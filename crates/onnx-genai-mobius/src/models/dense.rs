@@ -2831,7 +2831,7 @@ mod tests {
             1,
             "learned ID dtype must be checked before non-unit gain nodes"
         );
-        assert!(rejected.initializers.is_empty());
+        assert!(rejected.initializers().is_empty());
         let built = CausalLMTask {
             options: crate::models::decoder::TaskOptions {
                 context_limit: std::num::NonZeroUsize::new(4),
@@ -2925,13 +2925,13 @@ mod tests {
         probe.output("probe", &embeddings)?;
         let rejected = probe.finish()?;
         assert_eq!(rejected.num_nodes(), 1);
-        assert!(rejected.initializers.is_empty());
+        assert!(rejected.initializers().is_empty());
         let built = lower(&resolved, 2048, 4096)?;
         assert_eq!(built.source_bindings.len(), count);
         assert_eq!(
             built
                 .graph
-                .initializers
+                .initializers()
                 .values()
                 .filter(|w| matches!(w, onnx_runtime_ir::WeightRef::Unresolved { .. }))
                 .count(),
@@ -3068,7 +3068,7 @@ mod tests {
             assert!(product.source_bindings.iter().any(|b| b.name == *unused));
             let emitted = product
                 .graph
-                .initializers
+                .initializers()
                 .iter()
                 .filter(|(_, w)| matches!(w, onnx_runtime_ir::WeightRef::Unresolved { .. }))
                 .map(|(id, _)| product.graph.value(*id).name.as_deref().unwrap())

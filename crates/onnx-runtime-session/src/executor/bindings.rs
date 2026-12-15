@@ -298,7 +298,7 @@ impl WorkspaceSymbolBindings for RecordedWorkspaceSymbols<'_> {
 
 impl Executor {
     fn constant_i64_values(&self, value: ValueId) -> Option<Vec<i64>> {
-        if let Some(WeightRef::Inline(tensor)) = self.graph.initializers.get(&value) {
+        if let Some(WeightRef::Inline(tensor)) = self.graph.initializers().get(&value) {
             return match tensor.dtype {
                 DataType::Int64 => onnx_runtime_ir::read_vec_le::<i64>(&tensor.data).ok(),
                 DataType::Int32 => onnx_runtime_ir::read_vec_le::<i32>(&tensor.data)
@@ -307,7 +307,7 @@ impl Executor {
                 _ => None,
             };
         }
-        let producer = self.graph.value(value).producer?;
+        let producer = self.graph.value(value).producer()?;
         let node = self.graph.node(producer);
         if !node.domain.is_empty() || node.op_type != "Constant" {
             return None;
@@ -364,7 +364,7 @@ impl Executor {
         if let Some(values) = self.constant_i64_values(value) {
             return Some(values);
         }
-        let producer = self.graph.value(value).producer?;
+        let producer = self.graph.value(value).producer()?;
         let node = self.graph.node(producer);
         match (node.domain.as_str(), node.op_type.as_str()) {
             ("", "Shape") => {
@@ -450,7 +450,7 @@ impl Executor {
         if depth >= 16 {
             return None;
         }
-        let producer = self.graph.value(value).producer?;
+        let producer = self.graph.value(value).producer()?;
         let node = self.graph.node(producer);
         match (node.domain.as_str(), node.op_type.as_str()) {
             ("", "Cast" | "CastLike" | "Identity" | "CumSum") => {
@@ -1628,7 +1628,7 @@ impl Executor {
                 self.bind_input_shape(name, vid, value.dtype, &value.shape, &mut bindings)?;
             }
             for vid in self.omitted_initializer_inputs(external) {
-                let weight = &self.graph.initializers[&vid];
+                let weight = &self.graph.initializers()[&vid];
                 let name = self
                     .graph
                     .value(vid)

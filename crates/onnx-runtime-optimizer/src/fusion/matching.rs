@@ -191,7 +191,7 @@ impl FusionPattern {
                     if key != k {
                         nodes.push(capture_node(&matched, "key")?);
                     } else if let Some(&transpose) = transposes.get(&key)
-                        && graph.value(key).is_graph_output
+                        && graph.value(key).is_graph_output()
                         && transpose_eligible(graph, graph.node(transpose), nodes[1])
                     {
                         // The original recognizer selected this clean transpose
@@ -202,7 +202,7 @@ impl FusionPattern {
                 }
             };
             let region: HashSet<_> = nodes.iter().copied().collect();
-            if !graph.outputs.contains(&output)
+            if !graph.outputs().contains(&output)
                 && graph
                     .consumers(output)
                     .iter()
