@@ -13,7 +13,7 @@ tags:
 status: maintained
 lang: zh-CN
 created: 2026-08-19
-updated: 2026-08-19
+updated: 2026-12-15
 ---
 
 # Chunked Prefill
@@ -146,7 +146,7 @@ Cache 本身有自我约束:每个节点只保留最近的若干个 variant,其�
 序列长度,而是按固定容量跑,把真实长度放在旁边带着。Prefill 完全可以照做:
 **按取整后的宽度跑,把真实行数放在旁边带着。**
 
-`prefill_query_width`(在 `crates/onnx-genai-engine/src/native_decode/cuda.rs`)
+`prefill_query_width`(在 `crates/onnx-genai-engine/src/native_decode/cuda_policy.rs`)
 把一次前向的行数向上取整到块宽以下的三个等距档位 —— 块宽 512 时是
 `{171, 342, 512}`。多出来的行用重复最后一个真实 token 填满,任何随请求送进来的
 per-token 端口(`inputs_embeds`,以及其他形如 `[1, rows, …]` 的张量)按同样方式加宽。
@@ -168,9 +168,7 @@ per-token 端口(`inputs_embeds`,以及其他形如 `[1, rows, …]` 的张量)�
 
 另外还有一道运行期自检:如果一次补齐后的前向返回的 logits 行数**少于**交给它的
 查询行数,说明这个 decoder 在内部把查询轴收缩了,它的行没法映射回输入位置 ——
-此时对该 session 永久关闭补齐,并按原样重跑一次。
-
-设 `ONNX_GENAI_PREFILL_QUERY_PADDING=0` 可以整体关掉。
+此时对该 session 永久关闭补齐,并按原样重跑一次(默认开启,无需环境变量开关)。
 
 ## 五、为什么阶梯只有三档
 
@@ -214,6 +212,7 @@ prompt,显存在 39–53 GB 之间振荡。
 
 ## 相关阅读
 
+- [[performance/Continuous Batching]] —— 多序列连续批处理如何结合分块 prefill 与 decode-repay 节拍器
 - [[memory/Virtual Memory for KV Cache]] —— KV cache 如何在不搬运、不换指针的情况下增长
 - [[memory/Memory Management for Beginners]] —— 分配、驻留、治理器的基础
 - [[performance/Performance Engineering Playbook]] —— 怎么判断一个性能数字说的是运行时还是实验本身

@@ -18,7 +18,10 @@ use onnx_runtime_ir::{
     Attribute, DataType, Node, checked_numel, compute_contiguous_strides, is_contiguous,
 };
 
-use super::{check_arity, to_dense_bytes, to_dense_i64, write_dense_bytes};
+use super::{
+    check_arity, checked_dense_byte_len, elem_size, to_dense_bytes, to_dense_i64,
+    view_may_overlap_output, write_dense_bytes,
+};
 use crate::strided::numel;
 
 /// Copy a shape-only result in logical row-major order without changing its dtype.
@@ -29,7 +32,28 @@ pub(super) fn copy_shape_only(op: &str, input: &TensorView, output: &mut TensorM
             output.dtype, input.dtype
         )));
     }
+    input.validate()?;
+    output.validate()?;
+    if !input.device.is_host_accessible() {
+        return Err(EpError::InvalidTensorView {
+            reason: format!(
+                "{op}: input tensor is on non-host device {:?}; transfer it to CPU first",
+                input.device
+            ),
+        });
+    }
+    if !output.device.is_host_accessible() {
+        return Err(EpError::InvalidTensorView {
+            reason: format!(
+                "{op}: output tensor is on non-host device {:?}; allocate the output on CPU",
+                output.device
+            ),
+        });
+    }
     let elements = |shape: &[usize]| {
+        if shape.contains(&0) {
+            return Ok(0);
+        }
         checked_numel(shape).ok_or_else(|| {
             EpError::KernelFailed(format!("{op}: element count overflows for shape {shape:?}"))
         })
@@ -42,98 +66,59 @@ pub(super) fn copy_shape_only(op: &str, input: &TensorView, output: &mut TensorM
         )));
     }
     if !input.dtype.is_sub_byte() {
-        let elem_bytes = input.dtype.byte_size();
-        let total_bytes = len.checked_mul(elem_bytes).ok_or_else(|| {
-            EpError::KernelFailed(format!("{op}: byte size overflows for {len} elements"))
-        })?;
-        // Fast zero-allocation copy when output is contiguous and disjoint from input:
-        // handles both contiguous input (single memcpy) and trailing-contiguous strided
-        // inputs (e.g. Transpose -> Reshape) via inner-row memcpy without a heap buffer.
+        let elem_bytes = elem_size(input.dtype)?;
+        let (_, total_bytes) = checked_dense_byte_len(input.shape, elem_bytes)?;
         if total_bytes == 0 {
             return Ok(());
         }
-        if output.is_contiguous()
-            && input.validate().is_ok()
-            && output.validate().is_ok()
-            && input.device.is_host_accessible()
-            && output.device.is_host_accessible()
-        {
+        // Fast zero-allocation copy when output is contiguous and disjoint from input:
+        // handles both contiguous input (single memcpy) and trailing-contiguous strided
+        // inputs (e.g. Transpose -> Reshape) via inner-row memcpy without a heap buffer.
+        if output.is_contiguous() && !view_may_overlap_output(input, output) {
             if input.is_contiguous() {
-                let in_start = input.data_ptr::<u8>() as usize;
-                let in_end = in_start.saturating_add(total_bytes);
-                let out_start = output.data_ptr_mut::<u8>() as usize;
-                let out_end = out_start.saturating_add(total_bytes);
-                if !(out_start < in_end && in_start < out_end) {
-                    // SAFETY: validated disjoint contiguous host buffers of `total_bytes`.
-                    unsafe {
-                        std::ptr::copy_nonoverlapping(
-                            input.data_ptr::<u8>(),
-                            output.data_ptr_mut::<u8>(),
-                            total_bytes,
-                        );
-                    }
-                    return Ok(());
+                // SAFETY: validated disjoint contiguous host buffers of `total_bytes`.
+                unsafe {
+                    std::ptr::copy_nonoverlapping(
+                        input.data_ptr::<u8>(),
+                        output.data_ptr_mut::<u8>(),
+                        total_bytes,
+                    );
                 }
+                return Ok(());
             } else if let Some(&last_dim) = input.shape.last()
                 && input.strides.last() == Some(&1)
                 && last_dim > 0
                 && input.strides.iter().all(|&s| s >= 0)
             {
                 let rank = input.shape.len();
-                let mut max_elem: usize = 0;
-                let mut overflow = false;
-                for (&dim, &stride) in input.shape.iter().zip(input.strides.iter()) {
-                    if let Some(span) = dim
-                        .saturating_sub(1)
-                        .checked_mul(stride as usize)
-                        .and_then(|s| max_elem.checked_add(s))
-                    {
-                        max_elem = span;
-                    } else {
-                        overflow = true;
-                        break;
-                    }
-                }
-                if !overflow
-                    && let Some(in_span) = max_elem
-                        .checked_add(1)
-                        .and_then(|e| e.checked_mul(elem_bytes))
-                {
-                    let in_start = input.data_ptr::<u8>() as usize;
-                    let in_end = in_start.saturating_add(in_span);
-                    let out_start = output.data_ptr_mut::<u8>() as usize;
-                    let out_end = out_start.saturating_add(total_bytes);
-                    if !(out_start < in_end && in_start < out_end) {
-                        let inner_bytes = last_dim * elem_bytes;
-                        let outer_rows = len / last_dim;
-                        let mut idx = [0usize; 16];
-                        if rank <= 16 {
-                            let src_base = input.data_ptr::<u8>();
-                            let dst_base = output.data_ptr_mut::<u8>();
-                            for r in 0..outer_rows {
-                                let mut elem_off = 0usize;
-                                for d in 0..rank - 1 {
-                                    elem_off += idx[d] * input.strides[d] as usize;
-                                }
-                                // SAFETY: disjoint validated host buffers; trailing axis has stride 1.
-                                unsafe {
-                                    std::ptr::copy_nonoverlapping(
-                                        src_base.add(elem_off * elem_bytes),
-                                        dst_base.add(r * inner_bytes),
-                                        inner_bytes,
-                                    );
-                                }
-                                for d in (0..rank - 1).rev() {
-                                    idx[d] += 1;
-                                    if idx[d] < input.shape[d] {
-                                        break;
-                                    }
-                                    idx[d] = 0;
-                                }
+                let inner_bytes = last_dim * elem_bytes;
+                let outer_rows = len / last_dim;
+                let mut idx = [0usize; 16];
+                if rank <= 16 {
+                    let src_base = input.data_ptr::<u8>();
+                    let dst_base = output.data_ptr_mut::<u8>();
+                    for r in 0..outer_rows {
+                        let mut elem_off = 0usize;
+                        for d in 0..rank - 1 {
+                            elem_off += idx[d] * input.strides[d] as usize;
+                        }
+                        // SAFETY: disjoint validated host buffers; trailing axis has stride 1.
+                        unsafe {
+                            std::ptr::copy_nonoverlapping(
+                                src_base.add(elem_off * elem_bytes),
+                                dst_base.add(r * inner_bytes),
+                                inner_bytes,
+                            );
+                        }
+                        for d in (0..rank - 1).rev() {
+                            idx[d] += 1;
+                            if idx[d] < input.shape[d] {
+                                break;
                             }
-                            return Ok(());
+                            idx[d] = 0;
                         }
                     }
+                    return Ok(());
                 }
             }
         }
@@ -141,8 +126,9 @@ pub(super) fn copy_shape_only(op: &str, input: &TensorView, output: &mut TensorM
         return write_dense_bytes(output, &bytes);
     }
 
-    input.validate()?;
-    output.validate()?;
+    if len == 0 {
+        return Ok(());
+    }
     if !input.is_contiguous() || !output.is_contiguous() {
         return Err(EpError::KernelFailed(format!(
             "{op}: packed {:?} storage requires contiguous input and output",
@@ -156,10 +142,10 @@ pub(super) fn copy_shape_only(op: &str, input: &TensorView, output: &mut TensorM
         ))
     })?;
     if bytes != 0 {
-        // SAFETY: the CPU executor bounds-checks the two contiguous host views
-        // at their byte origins and gives kernels disjoint output storage.
+        // SAFETY: validated host-accessible contiguous views cover `bytes`;
+        // `ptr::copy` (`memmove`) remains sound even if input and output alias.
         unsafe {
-            std::ptr::copy_nonoverlapping(
+            std::ptr::copy(
                 input.data_ptr::<u8>(),
                 output.data_ptr_mut::<u8>(),
                 bytes,
@@ -796,5 +782,73 @@ mod tests {
             .execute(&[input.view(), k.view()], &mut [out.view_mut()])
             .unwrap();
         assert_eq!(out.to_i64(), vec![1, 0, 3, 4, 5, 0, 7, 8]);
+    }
+
+    #[test]
+    fn copy_shape_only_rejects_string_and_non_host_and_handles_overlapping_packed() {
+        use onnx_runtime_ep_api::{DevicePtr, DevicePtrMut};
+        use onnx_runtime_ir::DeviceId;
+
+        // Non-empty String tensors have byte_size() == 0 and must error, not silently no-op.
+        let str_in = TensorView::new(
+            DevicePtr(std::ptr::NonNull::<u8>::dangling().as_ptr().cast()),
+            DataType::String,
+            &[2, 2],
+            &[2, 1],
+            DeviceId::cpu(),
+        );
+        let mut str_out = TensorMut::new(
+            DevicePtrMut(std::ptr::NonNull::<u8>::dangling().as_ptr().cast()),
+            DataType::String,
+            &[4],
+            &[1],
+            DeviceId::cpu(),
+        );
+        let err = copy_shape_only("Flatten", &str_in, &mut str_out)
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("fixed-width"), "{err}");
+
+        // Non-host packed tensor must be rejected before dereference.
+        let gpu_u4 = TensorView::new(
+            DevicePtr(std::ptr::NonNull::<u8>::dangling().as_ptr().cast()),
+            DataType::Uint4,
+            &[2, 2],
+            &[2, 1],
+            DeviceId::cuda(0),
+        );
+        let mut out_bytes = [0u8; 2];
+        let mut cpu_u4 = TensorMut::new(
+            DevicePtrMut(out_bytes.as_mut_ptr().cast()),
+            DataType::Uint4,
+            &[4],
+            &[1],
+            DeviceId::cpu(),
+        );
+        let err = copy_shape_only("Flatten", &gpu_u4, &mut cpu_u4)
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("non-host"), "{err}");
+
+        // Overlapping packed Uint4 copy uses memmove (sound under Miri Stacked Borrows).
+        let mut packed = [0x12u8, 0x34, 0x56, 0x00];
+        let base = packed.as_mut_ptr();
+        let p_in = TensorView::new(
+            DevicePtr(base.cast()),
+            DataType::Uint4,
+            &[2, 2],
+            &[2, 1],
+            DeviceId::cpu(),
+        );
+        let mut p_out = TensorMut::new(
+            DevicePtrMut(base.cast()),
+            DataType::Uint4,
+            &[4],
+            &[1],
+            DeviceId::cpu(),
+        )
+        .with_byte_offset(1);
+        copy_shape_only("Flatten", &p_in, &mut p_out).unwrap();
+        assert_eq!(packed, [0x12, 0x12, 0x34, 0x00]);
     }
 }

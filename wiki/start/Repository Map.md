@@ -10,7 +10,7 @@ tags:
 status: maintained
 lang: zh-CN
 created: 2026-08-17
-updated: 2026-08-19
+updated: 2026-12-15
 ---
 
 # Repository Map
@@ -72,17 +72,18 @@ flowchart TD
 | Speculative decoding | `crates/onnx-genai-engine/src/speculative/` |
 | KV page、prefix 复用、fork 或 rewind | `crates/onnx-genai-kv` |
 | 准入、batching 或抢占 | `crates/onnx-genai-scheduler` 与 engine 的 `batched` 集成 |
-| 推理元数据 | `crates/onnx-genai-metadata` |
+| 推理元数据与模型 I/O（tokenizer、chat template） | `crates/onnx-genai-metadata`、`crates/onnx-genai-model-io` |
+| 运行时环境变量配置 | `crates/onnx-genai-runtime-config` |
 | 图像/音频预处理 | `crates/onnx-genai-preprocess` |
-| OpenAI 兼容的 HTTP 行为 | `crates/onnx-genai-server` |
+| OpenAI 兼容的 HTTP 服务与集群路由 | `crates/onnx-genai-server`、`crates/onnx-genai-router` |
 | CLI 与 REPL | `crates/onnx-genai-cli` |
 | ONNX 图表示 | `crates/onnx-runtime-ir` |
 | 模型加载与外部权重 | `crates/onnx-runtime-loader`、`crates/onnx-model-package` |
 | 图优化或形状推断 | `crates/onnx-runtime-optimizer`、`crates/onnx-runtime-shape-inference` |
 | 原生 session/executor | `crates/onnx-runtime-session` |
 | execution-provider 契约 | `crates/onnx-runtime-ep-api` |
-| CPU 或 CUDA kernel | `crates/onnx-runtime-ep-cpu`、`crates/onnx-runtime-ep-cuda` |
-| plugin EP 互操作 | `crates/onnx-runtime-ep-plugin`、`*-plugin`、`onnx-runtime-ep-api::abi::extensions` |
+| CPU、CUDA 或 Drift kernel / 插件 | `crates/onnx-runtime-ep-cpu`、`crates/onnx-runtime-ep-cuda`、`crates/onnx-runtime-ep-cuda-plugin`、`crates/onnx-runtime-ep-drift-plugin` |
+| plugin EP 导出与互操作 | `crates/onnx-runtime-ep-plugin`、`onnx-runtime-ep-api::abi::extensions` |
 | 内存治理或 VMM | `crates/onnx-runtime-memory-*`,再看 [[memory/Memory Management for Beginners]] |
 | 追踪与性能分析 | `crates/onnx-runtime-tracer` 与 engine 的 `runtime_trace` |
 | 分布式 collective | `crates/onnx-runtime-comm` |

@@ -46,12 +46,12 @@ def _configure_optional_libraries() -> None:
             and directory not in _DLL_DIRECTORY_HANDLES
         ):
             _DLL_DIRECTORY_HANDLES[directory] = os.add_dll_directory(directory)
-    if sys.platform == "darwin" and "ONNX_GENAI_MLX_EP_LIBRARY" not in os.environ:
+    if sys.platform == "darwin" and not os.environ.get("ONNX_GENAI_METAL_EP_LIB"):
         package = _package_directory("onnxruntime_ep_mlx")
         if package is not None:
             library = package / "libonnxruntime_mlx_ep.dylib"
             if library.is_file():
-                os.environ["ONNX_GENAI_MLX_EP_LIBRARY"] = str(library)
+                os.environ["ONNX_GENAI_METAL_EP_LIB"] = str(library)
 
 
 def main() -> int:

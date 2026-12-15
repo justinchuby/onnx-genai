@@ -37,7 +37,7 @@ use std::borrow::Cow;
 use onnx_runtime_ep_api::{EpError, Result, TensorMut, TensorView};
 use onnx_runtime_ir::DataType;
 
-use crate::strided::{elem_offset, next_index, numel};
+use crate::strided::{elem_offset, next_index};
 
 /// Read one rank-zero Host-accessible integer without materializing a Vec.
 pub(crate) fn scalar_i64(op: &str, name: &str, input: &TensorView<'_>) -> Result<i64> {
@@ -486,7 +486,11 @@ fn write_strided_with<T: Copy>(
             reason: format!("expected {want:?} output, got {:?}", out.dtype),
         });
     }
-    let n = numel(out.shape);
+    let n = if out.shape.contains(&0) {
+        0
+    } else {
+        out.numel()
+    };
     if produced != n {
         return Err(EpError::KernelFailed(format!(
             "CPU output: {want:?} shape {:?} requires {n} elements, but producer supplied {produced}; provide one value per logical output element",
@@ -653,6 +657,32 @@ pub(crate) mod f16c {
         std::arch::is_x86_feature_detected!("f16c") && std::arch::is_x86_feature_detected!("avx2")
     }
 
+    /// Widen `src.len()` contiguous `f16` bit patterns into `dst` as `f32`,
+    /// writing through a raw pointer so uninitialized output buffers remain sound.
+    ///
+    /// # Safety
+    /// The running CPU must support `f16c` + `avx2` (see [`available`]);
+    /// `dst` must point to at least `src.len()` writable, 4-byte aligned `f32`
+    /// slots (which need not be initialized) disjoint from `src`.
+    #[target_feature(enable = "f16c,avx2")]
+    pub unsafe fn widen_ptr(src: &[u16], dst: *mut f32) {
+        let n = src.len();
+        let sp = src.as_ptr();
+        unsafe {
+            let mut i = 0;
+            while i + 8 <= n {
+                let h = _mm_loadu_si128(sp.add(i) as *const __m128i);
+                _mm256_storeu_ps(dst.add(i), _mm256_cvtph_ps(h));
+                i += 8;
+            }
+            // Scalar tail via the same round-trip the SIMD lanes use.
+            while i < n {
+                dst.add(i).write(half::f16::from_bits(*sp.add(i)).to_f32());
+                i += 1;
+            }
+        }
+    }
+
     /// Widen `src.len()` contiguous `f16` bit patterns into `dst` as `f32`.
     ///
     /// # Safety
@@ -660,23 +690,9 @@ pub(crate) mod f16c {
     /// `src.len() == dst.len()`.
     #[target_feature(enable = "f16c,avx2")]
     pub unsafe fn widen(src: &[u16], dst: &mut [f32]) {
-        debug_assert_eq!(src.len(), dst.len());
-        let n = src.len();
-        let sp = src.as_ptr();
-        let dp = dst.as_mut_ptr();
-        unsafe {
-            let mut i = 0;
-            while i + 8 <= n {
-                let h = _mm_loadu_si128(sp.add(i) as *const __m128i);
-                _mm256_storeu_ps(dp.add(i), _mm256_cvtph_ps(h));
-                i += 8;
-            }
-            // Scalar tail via the same round-trip the SIMD lanes use.
-            while i < n {
-                *dp.add(i) = half::f16::from_bits(*sp.add(i)).to_f32();
-                i += 1;
-            }
-        }
+        assert_eq!(src.len(), dst.len());
+        // SAFETY: `dst` is a valid aligned slice of `src.len()` writable `f32`s disjoint from `src`.
+        unsafe { widen_ptr(src, dst.as_mut_ptr()) };
     }
 
     /// Narrow `src.len()` contiguous `f32` values into `dst` as `f16` bit
@@ -684,26 +700,35 @@ pub(crate) mod f16c {
     ///
     /// # Safety
     /// The running CPU must support `f16c` + `avx2` (see [`available`]);
-    /// `src.len() == dst.len()`.
+    /// `dst` must point to at least `src.len()` writable, 2-byte aligned `u16`
+    /// slots (which need not be initialized) disjoint from `src`.
     #[target_feature(enable = "f16c,avx2")]
-    pub unsafe fn narrow(src: &[f32], dst: &mut [u16]) {
-        debug_assert_eq!(src.len(), dst.len());
+    pub unsafe fn narrow_ptr(src: &[f32], dst: *mut u16) {
         let n = src.len();
         let sp = src.as_ptr();
-        let dp = dst.as_mut_ptr();
         unsafe {
             let mut i = 0;
             while i + 8 <= n {
                 let v = _mm256_loadu_ps(sp.add(i));
                 let h = _mm256_cvtps_ph::<_MM_FROUND_TO_NEAREST_INT>(v);
-                _mm_storeu_si128(dp.add(i) as *mut __m128i, h);
+                _mm_storeu_si128(dst.add(i) as *mut __m128i, h);
                 i += 8;
             }
             while i < n {
-                *dp.add(i) = half::f16::from_f32(*sp.add(i)).to_bits();
+                dst.add(i).write(half::f16::from_f32(*sp.add(i)).to_bits());
                 i += 1;
             }
         }
+    }
+
+    /// # Safety
+    /// The running CPU must support `f16c` + `avx2` (see [`available`]);
+    /// `src.len() == dst.len()`.
+    #[target_feature(enable = "f16c,avx2")]
+    pub unsafe fn narrow(src: &[f32], dst: &mut [u16]) {
+        debug_assert_eq!(src.len(), dst.len());
+        // SAFETY: `dst` is a valid aligned slice of `src.len()` writable `u16`s disjoint from `src`.
+        unsafe { narrow_ptr(src, dst.as_mut_ptr()) };
     }
 }
 
@@ -769,19 +794,18 @@ pub(crate) mod bf16x {
     /// where the raw shift produces an sNaN and `half` produces a qNaN — and the
     /// repository already contains both. `widen_bf16_slice_into` is documented
     /// as the raw shift and has a caller relying on it; `to_dense_f32_widen`
-    /// reached `half::bf16::to_f32` through `dispatch_float!`. A bulk path that
-    /// replaces the latter has to quiet, or it would silently change what every
-    /// bf16 kernel sees for sNaN inputs.
+    /// Widen `src.len()` contiguous `bf16` bit patterns into `dst` as `f32`
+    /// while quieting signalling NaNs, writing through a raw pointer so
+    /// uninitialized output buffers remain sound.
     ///
     /// # Safety
     /// The running CPU must support `avx2` (see [`available`]);
-    /// `src.len() == dst.len()`.
+    /// `dst` must point to at least `src.len()` writable, 4-byte aligned `f32`
+    /// slots (which need not be initialized) disjoint from `src`.
     #[target_feature(enable = "avx2")]
-    pub unsafe fn widen_quieting(src: &[u16], dst: &mut [f32]) {
-        debug_assert_eq!(src.len(), dst.len());
+    pub unsafe fn widen_quieting_ptr(src: &[u16], dst: *mut f32) {
         let n = src.len();
         let sp = src.as_ptr();
-        let dp = dst.as_mut_ptr();
         unsafe {
             let exp_mask = _mm256_set1_epi32(0x7FFF);
             let inf = _mm256_set1_epi32(0x7F80);
@@ -793,14 +817,28 @@ pub(crate) mod bf16x {
                 // and the signed compare is the unsigned one.
                 let is_nan = _mm256_cmpgt_epi32(_mm256_and_si256(v, exp_mask), inf);
                 let q = _mm256_blendv_epi8(v, _mm256_or_si256(v, quiet), is_nan);
-                _mm256_storeu_ps(dp.add(i), _mm256_castsi256_ps(_mm256_slli_epi32::<16>(q)));
+                _mm256_storeu_ps(dst.add(i), _mm256_castsi256_ps(_mm256_slli_epi32::<16>(q)));
                 i += 8;
             }
             while i < n {
-                *dp.add(i) = half::bf16::from_bits(*sp.add(i)).to_f32();
+                dst.add(i).write(half::bf16::from_bits(*sp.add(i)).to_f32());
                 i += 1;
             }
         }
+    }
+
+    /// reached `half::bf16::to_f32` through `dispatch_float!`. A bulk path that
+    /// replaces the latter has to quiet, or it would silently change what every
+    /// bf16 kernel sees for sNaN inputs.
+    ///
+    /// # Safety
+    /// The running CPU must support `avx2` (see [`available`]);
+    /// `src.len() == dst.len()`.
+    #[target_feature(enable = "avx2")]
+    pub unsafe fn widen_quieting(src: &[u16], dst: &mut [f32]) {
+        assert_eq!(src.len(), dst.len());
+        // SAFETY: `dst` is a valid aligned slice of `src.len()` writable `f32`s disjoint from `src`.
+        unsafe { widen_quieting_ptr(src, dst.as_mut_ptr()) };
     }
 
     /// Round 8 `f32` lanes to `bf16`, leaving each result in the low 16 bits of
@@ -833,13 +871,12 @@ pub(crate) mod bf16x {
     ///
     /// # Safety
     /// The running CPU must support `avx2` (see [`available`]);
-    /// `src.len() == dst.len()`.
+    /// `dst` must point to at least `src.len()` writable, 2-byte aligned `u16`
+    /// slots (which need not be initialized) disjoint from `src`.
     #[target_feature(enable = "avx2")]
-    pub unsafe fn narrow(src: &[f32], dst: &mut [u16]) {
-        debug_assert_eq!(src.len(), dst.len());
+    pub unsafe fn narrow_ptr(src: &[f32], dst: *mut u16) {
         let n = src.len();
         let sp = src.as_ptr();
-        let dp = dst.as_mut_ptr();
         unsafe {
             let mut i = 0;
             while i + 16 <= n {
@@ -850,14 +887,24 @@ pub(crate) mod bf16x {
                 // `packus` works per 128-bit half, so undo its interleave.
                 let packed = _mm256_packus_epi32(a, b);
                 let ordered = _mm256_permute4x64_epi64::<0b11_01_10_00>(packed);
-                _mm256_storeu_si256(dp.add(i) as *mut __m256i, ordered);
+                _mm256_storeu_si256(dst.add(i) as *mut __m256i, ordered);
                 i += 16;
             }
             while i < n {
-                *dp.add(i) = half::bf16::from_f32(*sp.add(i)).to_bits();
+                dst.add(i).write(half::bf16::from_f32(*sp.add(i)).to_bits());
                 i += 1;
             }
         }
+    }
+
+    /// # Safety
+    /// The running CPU must support `avx2` (see [`available`]);
+    /// `src.len() == dst.len()`.
+    #[target_feature(enable = "avx2")]
+    pub unsafe fn narrow(src: &[f32], dst: &mut [u16]) {
+        debug_assert_eq!(src.len(), dst.len());
+        // SAFETY: `dst` is a valid aligned slice of `src.len()` writable `u16`s disjoint from `src`.
+        unsafe { narrow_ptr(src, dst.as_mut_ptr()) };
     }
 }
 
@@ -932,7 +979,13 @@ pub fn widen_bf16_slice_quieting_into(src: &[u16], dst: &mut [f32]) {
 /// token's rows* into an aliased half-precision `present` cache, instead of
 /// re-narrowing the whole history through the generic output writer.
 pub fn narrow_f16_slice_into(src: &[f32], dst: &mut [u16]) {
-    debug_assert_eq!(src.len(), dst.len());
+    assert_eq!(
+        src.len(),
+        dst.len(),
+        "narrow_f16_slice_into: src length {} must equal dst length {}",
+        src.len(),
+        dst.len()
+    );
     #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
     if f16c::available() {
         // SAFETY: `f16c::available()` confirmed `f16c` + `avx2`; lengths match.
@@ -951,7 +1004,13 @@ pub fn narrow_f16_slice_into(src: &[f32], dst: &mut [u16]) {
 /// nearest-even. Counterpart to [`widen_bf16_slice_into`], and bit-identical to
 /// `half::bf16::from_f32` on every input.
 pub fn narrow_bf16_slice_into(src: &[f32], dst: &mut [u16]) {
-    debug_assert_eq!(src.len(), dst.len());
+    assert_eq!(
+        src.len(),
+        dst.len(),
+        "narrow_bf16_slice_into: src length {} must equal dst length {}",
+        src.len(),
+        dst.len()
+    );
     #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
     if bf16x::available() {
         // SAFETY: `bf16x::available()` confirmed `avx2`; lengths match.
@@ -1144,12 +1203,11 @@ pub fn write_dense_f32_narrow(op: &str, out: &mut TensorMut, data: &[f32]) -> Re
         if n == 0 {
             return Ok(());
         }
-        // SAFETY: a validated contiguous Float16 output addresses exactly `n`
-        // 2-byte elements; `half::f16` is `repr(transparent)` over `u16`, so the
-        // storage is written soundly as `u16` bit patterns.
-        let dst = unsafe { std::slice::from_raw_parts_mut(out.data_ptr_mut::<u16>(), n) };
-        // SAFETY: `f16c::available()` confirmed `f16c` + `avx2`; lengths match.
-        unsafe { f16c::narrow(data, dst) };
+        // SAFETY: a validated contiguous Float16 output addresses `n` aligned
+        // 2-byte elements disjoint from `data`; writing through raw pointers
+        // avoids creating `&mut [u16]` over potentially uninitialized output storage.
+        // `f16c::available()` confirmed `f16c` + `avx2`.
+        unsafe { f16c::narrow_ptr(data, out.data_ptr_mut::<u16>()) };
         return Ok(());
     }
     // Bulk narrow for a contiguous bf16 output; counterpart to the widen above.
@@ -1169,12 +1227,11 @@ pub fn write_dense_f32_narrow(op: &str, out: &mut TensorMut, data: &[f32]) -> Re
         if n == 0 {
             return Ok(());
         }
-        // SAFETY: a validated contiguous BFloat16 output addresses exactly `n`
-        // 2-byte elements; `half::bf16` is `repr(transparent)` over `u16`, so
-        // the storage is written soundly as `u16` bit patterns.
-        let dst = unsafe { std::slice::from_raw_parts_mut(out.data_ptr_mut::<u16>(), n) };
-        // SAFETY: `bf16x::available()` confirmed `avx2`; lengths match.
-        unsafe { bf16x::narrow(data, dst) };
+        // SAFETY: a validated contiguous BFloat16 output addresses `n` aligned
+        // 2-byte elements disjoint from `data`; writing through raw pointers
+        // avoids creating `&mut [u16]` over potentially uninitialized output storage.
+        // `bf16x::available()` confirmed `avx2`.
+        unsafe { bf16x::narrow_ptr(data, out.data_ptr_mut::<u16>()) };
         return Ok(());
     }
     // NEON bulk narrow for contiguous f16 output on aarch64.
@@ -1194,17 +1251,16 @@ pub fn write_dense_f32_narrow(op: &str, out: &mut TensorMut, data: &[f32]) -> Re
         if n == 0 {
             return Ok(());
         }
-        let dst = unsafe { std::slice::from_raw_parts_mut(out.data_ptr_mut::<u16>(), n) };
-        neon_f32_to_f16_bulk(data, dst);
+        // SAFETY: validated contiguous Float16 output addresses `n` aligned
+        // writable 2-byte elements disjoint from `data`; raw-pointer writes are
+        // sound on uninitialized HostAllocator output buffers.
+        unsafe { neon_f32_to_f16_bulk_ptr(data, out.data_ptr_mut::<u16>()) };
         return Ok(());
     }
     // Contiguous f32→f32: memcpy directly, skipping both the identity Vec copy
-    // and the per-element strided write. This is the hot path for every dense
-    // f32 kernel on all architectures.
-    if out.dtype == DataType::Float32
-        && out.is_contiguous()
-        && out.data_ptr_mut::<f32>().is_aligned()
-    {
+    // and the per-element strided write. Raw byte copy also handles unaligned
+    // origins and uninitialized HostAllocator outputs without forming `&mut [f32]`.
+    if out.dtype == DataType::Float32 && out.is_contiguous() {
         let n = out.numel();
         if data.len() != n {
             return Err(EpError::KernelFailed(format!(
@@ -1215,11 +1271,16 @@ pub fn write_dense_f32_narrow(op: &str, out: &mut TensorMut, data: &[f32]) -> Re
         if n == 0 {
             return Ok(());
         }
-        // SAFETY: a validated contiguous Float32 output addresses exactly `n`
-        // f32 elements starting at `data_ptr_mut`. The caller's contract ensures
-        // `data` does not alias this output.
-        let dst = unsafe { std::slice::from_raw_parts_mut(out.data_ptr_mut::<f32>(), n) };
-        dst.copy_from_slice(data);
+        // SAFETY: a validated contiguous Float32 output addresses exactly
+        // `size_of_val(data)` writable bytes starting at `data_ptr_mut::<u8>()`.
+        // The caller's contract ensures `data` does not alias this output.
+        unsafe {
+            std::ptr::copy_nonoverlapping(
+                data.as_ptr().cast::<u8>(),
+                out.data_ptr_mut::<u8>(),
+                std::mem::size_of_val(data),
+            );
+        }
         return Ok(());
     }
     dispatch_float!(out.dtype, op, T => {
@@ -1306,13 +1367,17 @@ pub fn output_direct_write_eligible(
 
 // ─── NEON bulk f16↔f32 conversion (aarch64) ─────────────────────────────
 
-/// Bulk-widen contiguous f16 (as u16 bit patterns) → f32 using NEON `fcvtl`.
+/// Bulk-widen contiguous f16 (as u16 bit patterns) → f32 using NEON `fcvtl`,
+/// writing through a raw pointer so uninitialized output buffers remain sound.
 /// ARMv8 base FP — no FEAT_FP16 required. Processes 4 elements per `fcvtl`
 /// instruction with a scalar tail for the remainder.
+///
+/// # Safety
+/// `dst` must point to at least `src.len()` writable, 4-byte aligned `f32`
+/// slots (which need not be initialized) disjoint from `src`.
 #[cfg(target_arch = "aarch64")]
-fn neon_f16_to_f32_bulk(src: &[u16], dst: &mut [f32]) {
+pub(crate) unsafe fn neon_f16_to_f32_bulk_ptr(src: &[u16], dst: *mut f32) {
     use std::arch::aarch64::*;
-    debug_assert_eq!(src.len(), dst.len());
     let n = src.len();
     let mut i = 0;
     while i + 4 <= n {
@@ -1329,22 +1394,41 @@ fn neon_f16_to_f32_bulk(src: &[u16], dst: &mut [f32]) {
                 v = out(vreg) f32x4,
                 options(nostack, readonly, pure),
             );
-            vst1q_f32(dst.as_mut_ptr().add(i), f32x4);
+            vst1q_f32(dst.add(i), f32x4);
         }
         i += 4;
     }
     while i < n {
-        dst[i] = half::f16::from_bits(src[i]).to_f32();
+        unsafe { dst.add(i).write(half::f16::from_bits(src[i]).to_f32()) };
         i += 1;
     }
 }
 
-/// Bulk-narrow contiguous f32 → f16 (as u16 bit patterns) using NEON `fcvtn`.
+/// Bulk-widen contiguous f16 (as u16 bit patterns) → f32 using NEON `fcvtl`.
 /// ARMv8 base FP — no FEAT_FP16 required.
 #[cfg(target_arch = "aarch64")]
-fn neon_f32_to_f16_bulk(src: &[f32], dst: &mut [u16]) {
+fn neon_f16_to_f32_bulk(src: &[u16], dst: &mut [f32]) {
+    assert_eq!(
+        src.len(),
+        dst.len(),
+        "neon_f16_to_f32_bulk: src length {} must equal dst length {}",
+        src.len(),
+        dst.len()
+    );
+    // SAFETY: `dst` is a valid aligned slice of `src.len()` writable `f32`s disjoint from `src`.
+    unsafe { neon_f16_to_f32_bulk_ptr(src, dst.as_mut_ptr()) };
+}
+
+/// Bulk-narrow contiguous f32 → f16 (as u16 bit patterns) using NEON `fcvtn`,
+/// writing through a raw pointer so uninitialized output buffers remain sound.
+/// ARMv8 base FP — no FEAT_FP16 required.
+///
+/// # Safety
+/// `dst` must point to at least `src.len()` writable, 2-byte aligned `u16`
+/// slots (which need not be initialized) disjoint from `src`.
+#[cfg(target_arch = "aarch64")]
+pub(crate) unsafe fn neon_f32_to_f16_bulk_ptr(src: &[f32], dst: *mut u16) {
     use std::arch::aarch64::*;
-    debug_assert_eq!(src.len(), dst.len());
     let n = src.len();
     let mut i = 0;
     while i + 4 <= n {
@@ -1360,7 +1444,7 @@ fn neon_f32_to_f16_bulk(src: &[f32], dst: &mut [u16]) {
                 "fcvtn {v:v}.4h, {src:v}.4s",
                 "str {v:d}, [{ptr}]",
                 src = in(vreg) f32x4,
-                ptr = in(reg) dst.as_mut_ptr().add(i),
+                ptr = in(reg) dst.add(i),
                 v = out(vreg) _,
                 options(nostack),
             );
@@ -1368,9 +1452,24 @@ fn neon_f32_to_f16_bulk(src: &[f32], dst: &mut [u16]) {
         i += 4;
     }
     while i < n {
-        dst[i] = half::f16::from_f32(src[i]).to_bits();
+        unsafe { dst.add(i).write(half::f16::from_f32(src[i]).to_bits()) };
         i += 1;
     }
+}
+
+/// Bulk-narrow contiguous f32 → f16 (as u16 bit patterns) using NEON `fcvtn`.
+/// ARMv8 base FP — no FEAT_FP16 required.
+#[cfg(target_arch = "aarch64")]
+fn neon_f32_to_f16_bulk(src: &[f32], dst: &mut [u16]) {
+    assert_eq!(
+        src.len(),
+        dst.len(),
+        "neon_f32_to_f16_bulk: src length {} must equal dst length {}",
+        src.len(),
+        dst.len()
+    );
+    // SAFETY: `dst` is a valid aligned slice of `src.len()` writable `u16`s disjoint from `src`.
+    unsafe { neon_f32_to_f16_bulk_ptr(src, dst.as_mut_ptr()) };
 }
 
 /// Preserve the declared intermediate dtype of a homogeneous ONNX operator
@@ -2139,6 +2238,52 @@ mod tests {
             }
         }
     }
+    #[test]
+    fn write_dense_f32_narrow_handles_uninitialized_outputs_and_unaligned_f32() {
+        use onnx_runtime_ep_api::DevicePtrMut;
+        use onnx_runtime_ir::DeviceId;
+        use std::mem::MaybeUninit;
+
+        let values = [0.0f32, -1.5, 3.25, 42.0, -0.125, 1024.0, 0.5, -7.75, 19.5];
+        let shape = [values.len()];
+        for (dtype, shift) in [
+            (DataType::Float32, 0usize),
+            (DataType::Float32, 1usize), // unaligned base pointer for contiguous Float32
+            (DataType::Float16, 0usize),
+            (DataType::BFloat16, 0usize),
+        ] {
+            let width = dtype.byte_size();
+            let total_bytes = values.len() * width;
+            let mut raw = vec![MaybeUninit::<u8>::uninit(); total_bytes + shift];
+            let base = unsafe { raw.as_mut_ptr().add(shift) };
+            let mut out = TensorMut::new(
+                DevicePtrMut(base.cast()),
+                dtype,
+                &shape,
+                &[1],
+                DeviceId::cpu(),
+            );
+            write_dense_f32_narrow("uninit-probe", &mut out, &values).unwrap();
+            let written: Vec<u8> = raw[shift..shift + total_bytes]
+                .iter()
+                .map(|b| unsafe { b.assume_init() })
+                .collect();
+            for (i, &v) in values.iter().enumerate() {
+                let slice = &written[i * width..(i + 1) * width];
+                match dtype {
+                    DataType::Float32 => assert_eq!(slice, v.to_le_bytes()),
+                    DataType::Float16 => {
+                        assert_eq!(slice, half::f16::from_f32(v).to_le_bytes())
+                    }
+                    DataType::BFloat16 => {
+                        assert_eq!(slice, half::bf16::from_f32(v).to_le_bytes())
+                    }
+                    _ => unreachable!(),
+                }
+            }
+        }
+    }
+
     #[test]
     fn output_writers_refuse_device_only_storage_before_any_access() {
         use onnx_runtime_ep_api::DevicePtrMut;

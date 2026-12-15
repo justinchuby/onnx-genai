@@ -11,7 +11,7 @@ tags:
 status: maintained
 lang: zh-CN
 created: 2026-08-17
-updated: 2026-08-19
+updated: 2026-12-15
 ---
 
 # Execution Backends
@@ -120,6 +120,8 @@ CLI 支持分别选择后端与 EP。更换模型、后端或 EP 需要重新加
 
 ## 相关笔记
 
+- [[execution/Drift Execution Provider]]
+- [[execution/Plugin Execution Providers]]
 - [[architecture/Crate Architecture]]
 - [[architecture/Inference Request Lifecycle]]
 - [[memory/Memory Management for Beginners]]

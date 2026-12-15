@@ -13,7 +13,7 @@ tags:
 status: maintained
 lang: zh-CN
 created: 2026-08-19
-updated: 2026-08-19
+updated: 2026-12-15
 ---
 
 # Chat Template Survey
@@ -396,7 +396,7 @@ Gemma 2 连 system 角色都不支持(*"System role not supported"*)。用 Gemma
 
 ## 八、对本仓库的影响
 
-对照 `crates/onnx-genai-ort/src/chat_template.rs` 与 `crates/onnx-genai/src/reasoning.rs`:
+对照 `crates/onnx-genai-model-io/src/chat_template.rs` 与 `crates/onnx-genai-engine/src/reasoning_spans.rs`:
 
 1. **`pycompat` 是必需的,不是优化。**本次 49 份成功渲染里,大量模板调用了 Python 的
    字符串方法。这印证了现有实现挂 `minijinja_contrib::pycompat` 的决定。
@@ -412,9 +412,10 @@ Gemma 2 连 system 角色都不支持(*"System role not supported"*)。用 Gemma
    结果塞进 `user`、Kimi 塞进 `im_system` 这类完全不走角色枚举的写法。
 6. **推理段的丢弃不能依赖模板。**见第三节:只有 2/49 会回放,但正因为存在这 2 个,
    调用方侧的丢弃逻辑不能省。
-7. **`reasoning.rs` 目前只识别成对分隔符。**Harmony 系(gpt-oss、Muse Glimmer)用的是
-   消息头上的收件人/频道,需要在解析层识别 `<|start|>` 之后、`<|message|>` 之前的那段。
-   这仍是一个未实现的差距。
+7. **`reasoning_spans.rs` 只负责成对分隔符回退；消息头频道/收件人由 `response_template` 承担。**
+   Harmony 系（gpt-oss、Muse Glimmer `to=self`）使用的是消息头上的收件人/频道协议，
+   只要模型包在元数据中声明了对应的 `response_template`，即可在流式解析层分离隐藏推理与
+   最终回答且仅将回答留作多轮历史；未声明 `response_template` 时才回退到 `reasoning_spans.rs`。
 
 ## 九、给转接层的最小结论
 
@@ -432,8 +433,8 @@ Gemma 2 连 system 角色都不支持(*"System role not supported"*)。用 Gemma
   `tokenizer_config.json`,抓取日期 2026-08-19。Llama / Gemma 取自 `unsloth/*` 镜像
   (官方仓库 gated)。
 - 本文所有语法片段均为**渲染输出**的逐字摘录,渲染骨架见第一节。
-- 相关实现:`crates/onnx-genai-ort/src/chat_template.rs`、
-  `crates/onnx-genai/src/reasoning.rs`
+- 相关实现:`crates/onnx-genai-model-io/src/chat_template.rs`、
+  `crates/onnx-genai-engine/src/reasoning_spans.rs`、`crates/onnx-genai-engine/src/reasoning.rs`
 
 ## 相关笔记
 

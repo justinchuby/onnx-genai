@@ -12,7 +12,7 @@ tags:
 status: maintained
 lang: zh-CN
 created: 2026-08-19
-updated: 2026-08-19
+updated: 2026-12-15
 ---
 
 # Virtual Memory for KV Cache
@@ -395,6 +395,7 @@ stream-ordered 延迟释放等)目前仍在**未合并的分支**上,不属于 `
 
 - [[memory/Memory Management for Beginners]] —— 从第一性原理讲 allocator / governor /
   holder / EP 的职责边界,本文可视为其中 KV cache 部分的深入展开
+- [[memory/Tiered KV Prefix Cache]] —— RAM + SSD 两层分块链式前缀缓存、recurrent sidecar 与落盘完整性校验
 - [[prompting/Chat Templates]] —— 每轮都要重新渲染完整对话,这正是前缀共享的价值来源
 - [[execution/CUDA Execution Provider]] —— context、stream 与内存的关系
 - [[performance/Performance Engineering Playbook]] —— 测量纪律

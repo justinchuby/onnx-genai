@@ -29,13 +29,15 @@ updated: 2026-12-15
 1. [[architecture/Crate Architecture]]
 2. [[architecture/Inference Request Lifecycle]]
 3. [[architecture/Turn Transaction Lifecycle]]
-4. [[execution/Execution Backends]]
-5. [[execution/Execution Provider Contract]]
+4. [[architecture/Multi-Model Serving and Admission]]
+5. [[execution/Execution Backends]]
+6. [[execution/Execution Provider Contract]]
 
 ### 理解 execution provider
 
 - [[execution/CPU Execution Provider]]
 - [[execution/CUDA Execution Provider]]
+- [[execution/Drift Execution Provider]]
 - [[execution/Plugin Execution Providers]]
 - [[execution/Dynamic CUDA Plugin Architecture]]
 
@@ -50,6 +52,9 @@ MoE 模型测量专家选择的倾斜,以及为什么它决定了一项驻留策
 [[memory/Virtual Memory for KV Cache]] 逐步讲解当 KV cache 增长、当前缀
 被共享、当一个物理句柄被映射到多个虚拟地址、以及当 release 或拆除同步失败时,
 虚拟内存管理器实际做了什么。
+
+[[memory/Tiered KV Prefix Cache]] 讲解内容寻址的 RAM + SSD 两层分块链式前缀缓存、
+混合架构 recurrent sidecar 的读时配对校验,以及防目录逃逸、帧完整性校验与有界读取的落盘设计。
 
 ### 理解模型提示词格式
 
@@ -67,6 +72,8 @@ MoE 模型测量专家选择的倾斜,以及为什么它决定了一项驻留策
 - [[development/Testing and Verification]]
 - [[performance/Performance Engineering Playbook]]
 - [[performance/Chunked Prefill]]
+- [[performance/Continuous Batching]]
+- [[performance/Speculative Decoding and MTP]]
 - [[observability/Tracing and Profiling]]
 - [[api/API Design Principles]]
 

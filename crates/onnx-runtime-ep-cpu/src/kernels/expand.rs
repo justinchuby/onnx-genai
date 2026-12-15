@@ -10,7 +10,7 @@ use onnx_runtime_ep_api::{EpError, Kernel, KernelFactory, Result, TensorMut, Ten
 use onnx_runtime_ir::{Node, compute_contiguous_strides};
 
 use super::{check_arity, elem_size, to_dense_bytes, write_dense_bytes};
-use crate::strided::{next_index, numel};
+use crate::strided::next_index;
 
 /// Stateless Expand kernel.
 pub struct ExpandKernel;
@@ -33,14 +33,39 @@ impl Kernel for ExpandKernel {
         // data + shape tensor; the shape tensor is consumed to build the output
         // view upstream, so only the data input is read here.
         check_arity("Expand", inputs, outputs, 2, 2, 1)?;
-        let esize = elem_size(inputs[0].dtype)?;
-        let src = to_dense_bytes(&inputs[0])?;
-        let in_shape = inputs[0].shape;
+        let data_view = &inputs[0];
+        if !data_view.device.is_host_accessible() {
+            return Err(EpError::KernelFailed(format!(
+                "Expand: input 0 is on non-host-accessible device {:?}; transfer to host before running CPU Expand",
+                data_view.device
+            )));
+        }
+        if !outputs[0].device.is_host_accessible() {
+            return Err(EpError::KernelFailed(format!(
+                "Expand: output 0 is on non-host-accessible device {:?}; transfer to host before running CPU Expand",
+                outputs[0].device
+            )));
+        }
+        data_view.validate()?;
+        outputs[0].validate()?;
+        if outputs[0].dtype != data_view.dtype {
+            return Err(EpError::KernelFailed(format!(
+                "Expand: output dtype {:?} must match input dtype {:?}",
+                outputs[0].dtype, data_view.dtype
+            )));
+        }
+        let esize = elem_size(data_view.dtype)?;
+        let in_shape = data_view.shape;
         let out_shape = outputs[0].shape.to_vec();
         let out_rank = out_shape.len();
 
         // Effective element stride of each output axis into the source (0 where
         // the source axis is broadcast / absent). Right-aligned numpy rule.
+        if in_shape.len() > out_rank {
+            return Err(EpError::KernelFailed(format!(
+                "Expand: input shape {in_shape:?} has higher rank than output shape {out_shape:?}"
+            )));
+        }
         let src_strides = compute_contiguous_strides(in_shape)?;
         let mut eff = vec![0i64; out_rank];
         for axis in 0..out_rank {
@@ -61,25 +86,100 @@ impl Kernel for ExpandKernel {
             }
         }
 
-        let n = numel(&out_shape);
-        let mut out = vec![0u8; n * esize];
-        if n > 0 {
-            let mut idx = vec![0usize; out_rank];
+        // Zero-aware empty exit before byte-stride multiplication.
+        if out_shape.contains(&0) {
+            return Ok(());
+        }
+
+        let n = out_shape.iter().try_fold(1usize, |acc, &d| {
+            acc.checked_mul(d).ok_or_else(|| {
+                EpError::KernelFailed("Expand: output element count overflowed".into())
+            })
+        })?;
+        let out_bytes = n
+            .checked_mul(esize)
+            .ok_or_else(|| EpError::KernelFailed("Expand: output byte count overflowed".into()))?;
+        let in_elems = in_shape.iter().try_fold(1usize, |acc, &d| {
+            acc.checked_mul(d).ok_or_else(|| {
+                EpError::KernelFailed("Expand: input element count overflowed".into())
+            })
+        })?;
+        let in_bytes = in_elems
+            .checked_mul(esize)
+            .ok_or_else(|| EpError::KernelFailed("Expand: input byte count overflowed".into()))?;
+
+        // Borrow contiguous host input directly when disjoint from a contiguous
+        // output; snapshot once if strided or overlapping.
+        let can_borrow_src = data_view.is_contiguous() && outputs[0].is_contiguous() && {
+            let src_start = data_view.data_ptr::<u8>() as usize;
+            let dst_start = outputs[0].data_ptr_mut::<u8>() as usize;
+            src_start
+                .checked_add(in_bytes)
+                .zip(dst_start.checked_add(out_bytes))
+                .is_some_and(|(s_end, d_end)| s_end <= dst_start || d_end <= src_start)
+        };
+        let owned_src;
+        let src: &[u8] = if can_borrow_src {
+            // SAFETY: `data_view` is validated host-accessible contiguous memory
+            // covering `in_bytes` and proved disjoint from `outputs[0]`.
+            unsafe { std::slice::from_raw_parts(data_view.data_ptr::<u8>(), in_bytes) }
+        } else {
+            owned_src = to_dense_bytes(data_view)?;
+            &owned_src
+        };
+
+        // Coalesce any trailing non-broadcast contiguous suffix (`eff[d] == expected_stride`)
+        // into one bulk memcpy per outer coordinate (e.g. `[1, 1, S, D] -> [B, H, S, D]`).
+        let mut outer_dims = out_rank;
+        let mut run_elems = 1usize;
+        while outer_dims > 0 {
+            let d = outer_dims - 1;
+            if eff[d] != run_elems as i64 {
+                break;
+            }
+            run_elems *= out_shape[d];
+            outer_dims -= 1;
+        }
+        let run_bytes = run_elems * esize;
+        let outer_shape = &out_shape[..outer_dims];
+
+        // Write via raw pointer so uninitialized `HostAllocator` outputs never
+        // require constructing `&mut [u8]`.
+        let fill_raw = |dst_ptr: *mut u8| {
+            let src_ptr = src.as_ptr();
+            if outer_dims == 0 {
+                // SAFETY: `src` is either an owned snapshot or proved disjoint
+                // from `outputs[0]`; `run_bytes == out_bytes == in_bytes`.
+                unsafe { std::ptr::copy_nonoverlapping(src_ptr, dst_ptr, run_bytes) };
+                return;
+            }
+            let mut idx = vec![0usize; outer_dims];
             let mut w = 0usize;
             loop {
                 let mut src_off = 0i64;
-                for (e, &i) in eff.iter().zip(&idx) {
-                    src_off += e * i as i64;
+                for d in 0..outer_dims {
+                    src_off += eff[d] * idx[d] as i64;
                 }
                 let s = src_off as usize * esize;
-                out[w..w + esize].copy_from_slice(&src[s..s + esize]);
-                w += esize;
-                if !next_index(&out_shape, &mut idx) {
+                // SAFETY: as above; `s + run_bytes <= src.len()` and `w + run_bytes <= out_bytes`.
+                unsafe {
+                    std::ptr::copy_nonoverlapping(src_ptr.add(s), dst_ptr.add(w), run_bytes);
+                }
+                w += run_bytes;
+                if !next_index(outer_shape, &mut idx) {
                     break;
                 }
             }
+        };
+
+        if outputs[0].is_contiguous() {
+            fill_raw(outputs[0].data_ptr_mut::<u8>());
+            Ok(())
+        } else {
+            let mut out = vec![0u8; out_bytes];
+            fill_raw(out.as_mut_ptr());
+            write_dense_bytes(&mut outputs[0], &out)
         }
-        write_dense_bytes(&mut outputs[0], &out)
     }
 
     fn supports_strided_input(&self, _input_idx: usize) -> bool {
@@ -144,5 +244,49 @@ mod tests {
             .execute(&[x.view(), shape.view()], &mut [out.view_mut()])
             .unwrap();
         assert_eq!(out.to_i64(), vec![7, 8, 9, 7, 8, 9]);
+    }
+
+    #[test]
+    fn expand_4d_contiguous_suffix_and_non_host_device_rejection() {
+        // [1, 1, 2, 3] -> [2, 2, 2, 3]: trailing [2, 3] is one contiguous 6-element run.
+        let x = Owned::f32(&[1, 1, 2, 3], &[1., 2., 3., 4., 5., 6.]);
+        let shape = Owned::i64(&[4], &[2, 2, 2, 3]);
+        let mut out = Owned::zeros_f32(&[2, 2, 2, 3]);
+        ExpandKernel
+            .execute(&[x.view(), shape.view()], &mut [out.view_mut()])
+            .unwrap();
+        let expected: Vec<f32> = (0..4).flat_map(|_| [1., 2., 3., 4., 5., 6.]).collect();
+        assert_eq!(out.to_f32(), expected);
+
+        // Non-host-accessible device view must fail closed before reading.
+        let dev_in = TensorView::new(
+            onnx_runtime_ep_api::DevicePtr(std::ptr::dangling::<f32>().cast()),
+            onnx_runtime_ir::DataType::Float32,
+            &[1, 3],
+            &[3, 1],
+            onnx_runtime_ir::DeviceId::cuda(0),
+        );
+        let mut dst = Owned::zeros_f32(&[2, 3]);
+        assert!(
+            ExpandKernel
+                .execute(&[dev_in, shape.view()], &mut [dst.view_mut()])
+                .is_err()
+        );
+
+        // Higher-rank input than output (e.g. `[0, 2] -> [2]`) must be rejected
+        // rather than discarding the leading zero axis and reading OOB.
+        let empty_2d = TensorView::new(
+            onnx_runtime_ep_api::DevicePtr(std::ptr::dangling::<f32>().cast()),
+            onnx_runtime_ir::DataType::Float32,
+            &[0, 2],
+            &[2, 1],
+            onnx_runtime_ir::DeviceId::cpu(),
+        );
+        let mut dst_1d = Owned::zeros_f32(&[2]);
+        assert!(
+            ExpandKernel
+                .execute(&[empty_2d, shape.view()], &mut [dst_1d.view_mut()])
+                .is_err()
+        );
     }
 }

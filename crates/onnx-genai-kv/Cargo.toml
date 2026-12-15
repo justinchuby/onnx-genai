@@ -10,7 +10,6 @@ categories = ["caching", "science"]
 
 [dependencies]
 onnx-runtime-memory-api = { workspace = true }
-onnx-genai-metadata = { workspace = true }
 onnx-runtime-memory-governor = { workspace = true }
 cap-std = "4.0.3"
 sha2 = { workspace = true }

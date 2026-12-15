@@ -2648,12 +2648,32 @@ pub(crate) fn build_cpu_registry_with_resources(
 pub fn to_dense_f32(view: &TensorView) -> Result<Vec<f32>> {
     view.validate()?;
     require_dtype(view.dtype, DataType::Float32, "f32 kernel input")?;
-    let n = numel(view.shape);
-    let origin = view.data_ptr::<f32>();
-    let mut out = Vec::with_capacity(n);
-    if n == 0 {
-        return Ok(out);
+    if !view.device.is_host_accessible() {
+        return Err(EpError::InvalidTensorView {
+            reason: format!(
+                "CPU f32 read requires Host-accessible input storage, got {:?}; transfer the tensor to CPU first",
+                view.device
+            ),
+        });
     }
+    let (n, byte_len) = checked_dense_byte_len(view.shape, std::mem::size_of::<f32>())?;
+    if n == 0 {
+        return Ok(Vec::new());
+    }
+    if byte_len > isize::MAX as usize {
+        return Err(EpError::KernelFailed(format!(
+            "CPU f32 read: shape {:?} ({byte_len} bytes) exceeds addressable allocation limit; reduce tensor dimensions",
+            view.shape
+        )));
+    }
+    let mut out = Vec::<f32>::new();
+    out.try_reserve_exact(n).map_err(|_| {
+        EpError::KernelFailed(format!(
+            "CPU f32 read: failed to allocate {n} f32 elements for shape {:?}",
+            view.shape
+        ))
+    })?;
+    let origin = view.data_ptr::<f32>();
     if view.is_contiguous() {
         // Contiguous row-major: the element origin addresses `n` consecutive
         // f32, so a single bulk copy replaces the per-element strided walk. This
@@ -2672,7 +2692,7 @@ pub fn to_dense_f32(view: &TensorView) -> Result<Vec<f32>> {
             std::ptr::copy_nonoverlapping(
                 origin.cast::<u8>(),
                 out.as_mut_ptr().cast::<u8>(),
-                n * std::mem::size_of::<f32>(),
+                byte_len,
             );
             out.set_len(n);
         }
@@ -2704,6 +2724,9 @@ pub(crate) fn contiguous_f32_slice<'a>(view: &'a TensorView<'_>) -> Result<&'a [
             reason: "direct f32 slice requires a contiguous host-accessible tensor".into(),
         });
     }
+    if view.shape.contains(&0) {
+        return Ok(&[]);
+    }
     let elements = view
         .shape
         .iter()
@@ -2716,9 +2739,6 @@ pub(crate) fn contiguous_f32_slice<'a>(view: &'a TensorView<'_>) -> Result<&'a [
         .ok_or_else(|| EpError::InvalidTensorView {
             reason: "direct f32 slice byte count overflow or exceeds isize::MAX".into(),
         })?;
-    if len == 0 {
-        return Ok(&[]);
-    }
     if !view.data_ptr::<f32>().is_aligned() {
         return Err(EpError::InvalidTensorView {
             reason: "direct f32 slice requires an aligned element origin; use the owned conversion for byte-backed unaligned storage".into(),
@@ -2733,11 +2753,31 @@ pub(crate) fn contiguous_f32_slice<'a>(view: &'a TensorView<'_>) -> Result<&'a [
 /// `Vec<i64>`. Used for `Gather` indices.
 pub fn to_dense_i64(view: &TensorView) -> Result<Vec<i64>> {
     view.validate()?;
-    let n = numel(view.shape);
-    let mut out = Vec::with_capacity(n);
-    if n == 0 {
-        return Ok(out);
+    if !view.device.is_host_accessible() {
+        return Err(EpError::InvalidTensorView {
+            reason: format!(
+                "CPU index read requires Host-accessible input storage, got {:?}; transfer the tensor to CPU first",
+                view.device
+            ),
+        });
     }
+    let (n, byte_len) = checked_dense_byte_len(view.shape, std::mem::size_of::<i64>())?;
+    if n == 0 {
+        return Ok(Vec::new());
+    }
+    if byte_len > isize::MAX as usize {
+        return Err(EpError::KernelFailed(format!(
+            "CPU index read: shape {:?} ({byte_len} bytes) exceeds allocation limit; reduce tensor dimensions",
+            view.shape
+        )));
+    }
+    let mut out = Vec::new();
+    out.try_reserve_exact(n).map_err(|_| {
+        EpError::KernelFailed(format!(
+            "CPU index read: failed to allocate {n} i64 elements for shape {:?}",
+            view.shape
+        ))
+    })?;
     let mut idx = vec![0usize; view.shape.len()];
     match view.dtype {
         DataType::Int64 => {
@@ -2777,7 +2817,15 @@ pub fn to_dense_i64(view: &TensorView) -> Result<Vec<i64>> {
 pub fn write_dense_f32(out: &mut TensorMut, data: &[f32]) -> Result<()> {
     out.validate()?;
     require_dtype(out.dtype, DataType::Float32, "f32 kernel output")?;
-    let n = numel(out.shape);
+    if !out.device.is_host_accessible() {
+        return Err(EpError::InvalidTensorView {
+            reason: format!(
+                "CPU f32 write requires Host-accessible output storage, got {:?}; allocate the output on CPU",
+                out.device
+            ),
+        });
+    }
+    let (n, _) = checked_dense_byte_len(out.shape, std::mem::size_of::<f32>())?;
     if data.len() != n {
         return Err(EpError::KernelFailed(format!(
             "output element count {n} does not match produced {}",
@@ -2845,6 +2893,123 @@ pub fn elem_size(dtype: DataType) -> Result<usize> {
     Ok(size)
 }
 
+/// Fill `count` consecutive `fill.len()`-byte elements at `dst` with repeated
+/// copies of `fill`. Uses `write_bytes` (`memset`) when every byte of `fill`
+/// is identical (including all-zero fills and 1-byte dtypes), and doubling
+/// `copy_nonoverlapping` otherwise.
+///
+/// # Safety
+/// - `count * fill.len()` must not overflow `usize` (callers verify byte length
+///   up front).
+/// - `dst` must be writable for `count * fill.len()` bytes (need not be
+///   initialized) and disjoint from `fill`.
+pub(super) unsafe fn fill_dense_elements(dst: *mut u8, count: usize, fill: &[u8]) {
+    if count == 0 || fill.is_empty() {
+        return;
+    }
+    let esize = fill.len();
+    let total_bytes = count * esize;
+    if fill.iter().all(|&b| b == fill[0]) {
+        // SAFETY: `dst` covers `total_bytes` writable bytes.
+        unsafe { std::ptr::write_bytes(dst, fill[0], total_bytes) };
+        return;
+    }
+    // SAFETY: `dst` covers at least `esize` writable bytes disjoint from `fill`.
+    unsafe { std::ptr::copy_nonoverlapping(fill.as_ptr(), dst, esize) };
+    let mut filled = esize;
+    while filled < total_bytes {
+        let chunk = filled.min(total_bytes - filled);
+        // SAFETY: `[dst, dst + chunk)` is initialized and disjoint from
+        // `[dst + filled, dst + filled + chunk)` because `chunk <= filled`.
+        unsafe { std::ptr::copy_nonoverlapping(dst, dst.add(filled), chunk) };
+        filled += chunk;
+    }
+}
+
+pub(super) fn checked_dense_byte_len(shape: &[usize], esize: usize) -> Result<(usize, usize)> {
+    if shape.contains(&0) {
+        return Ok((0, 0));
+    }
+    let elems = shape.iter().try_fold(1usize, |acc, &d| {
+        acc.checked_mul(d).ok_or_else(|| {
+            EpError::KernelFailed(format!(
+                "tensor shape {shape:?} element count overflows addressable capacity; reduce tensor dimensions"
+            ))
+        })
+    })?;
+    let bytes = elems.checked_mul(esize).ok_or_else(|| {
+        EpError::KernelFailed(format!(
+            "tensor shape {shape:?} ({elems} elements * {esize} bytes) overflows addressable capacity; reduce tensor dimensions"
+        ))
+    })?;
+    Ok((elems, bytes))
+}
+
+/// Conservatively check whether `input`'s addressed byte span (accounting for
+/// arbitrary/negative strides) may overlap `output`'s addressed byte span.
+///
+/// Empty views never overlap; if either dtype has zero byte width or range
+/// arithmetic overflows, conservatively returns `true` so callers take a
+/// snapshot before writing.
+pub(super) fn view_may_overlap_output(input: &TensorView, output: &TensorMut) -> bool {
+    fn byte_span(
+        base: usize,
+        byte_offset: usize,
+        shape: &[usize],
+        strides: &[i64],
+        esize: usize,
+    ) -> Option<Option<(i128, i128)>> {
+        if shape.contains(&0) {
+            return Some(None);
+        }
+        if esize == 0 {
+            return None;
+        }
+        let Some(range) = onnx_runtime_ir::ViewElementRange::new(shape, strides).ok()? else {
+            return Some(None);
+        };
+        // Reject wrapped `base + byte_offset` or spans outside native address
+        // space (`[0, usize::MAX + 1]`) by returning `None` (conservative overlap).
+        let origin_usize = base.checked_add(byte_offset)?;
+        let origin = i128::try_from(origin_usize).ok()?;
+        let esize = i128::try_from(esize).ok()?;
+        let start = origin.checked_add(range.minimum().checked_mul(esize)?)?;
+        let end = origin
+            .checked_add(range.maximum().checked_mul(esize)?)?
+            .checked_add(esize)?;
+        let addr_limit = i128::try_from(usize::MAX).ok()?.checked_add(1)?;
+        if start < 0 || end > addr_limit {
+            return None;
+        }
+        Some(Some((start, end)))
+    }
+
+    let Some(in_span) = byte_span(
+        input.data.0 as usize,
+        input.byte_offset,
+        input.shape,
+        input.strides,
+        input.dtype.byte_size(),
+    ) else {
+        return true;
+    };
+    let Some(out_span) = byte_span(
+        output.data.0 as usize,
+        output.byte_offset,
+        output.shape,
+        output.strides,
+        output.dtype.byte_size(),
+    ) else {
+        return true;
+    };
+    match (in_span, out_span) {
+        (Some((in_start, in_end)), Some((out_start, out_end))) => {
+            in_start < out_end && out_start < in_end
+        }
+        _ => false,
+    }
+}
+
 /// Materialize any fixed-width view into a dense, row-major byte buffer,
 /// applying the view's strides and byte offset. This is the dtype-agnostic
 /// counterpart to [`to_dense_f32`]: it copies raw element bytes without
@@ -2852,12 +3017,33 @@ pub fn elem_size(dtype: DataType) -> Result<usize> {
 /// Expand, Slice, Cast source read) uniformly across dtypes.
 pub fn to_dense_bytes(view: &TensorView) -> Result<Vec<u8>> {
     view.validate()?;
-    let esize = elem_size(view.dtype)?;
-    let n = numel(view.shape);
-    let mut out = vec![0u8; n * esize];
-    if n == 0 {
-        return Ok(out);
+    if !view.device.is_host_accessible() {
+        return Err(EpError::InvalidTensorView {
+            reason: format!(
+                "CPU byte read requires Host-accessible input storage, got {:?}; transfer the tensor to CPU first",
+                view.device
+            ),
+        });
     }
+    let esize = elem_size(view.dtype)?;
+    let (n, total_bytes) = checked_dense_byte_len(view.shape, esize)?;
+    if n == 0 {
+        return Ok(Vec::new());
+    }
+    if total_bytes > isize::MAX as usize {
+        return Err(EpError::KernelFailed(format!(
+            "CPU byte read: shape {:?} ({total_bytes} bytes) exceeds addressable allocation limit; reduce tensor dimensions",
+            view.shape
+        )));
+    }
+    let mut out = Vec::new();
+    out.try_reserve_exact(total_bytes).map_err(|_| {
+        EpError::KernelFailed(format!(
+            "CPU byte read: failed to allocate {total_bytes} bytes for shape {:?}",
+            view.shape
+        ))
+    })?;
+    out.resize(total_bytes, 0u8);
     // Byte origin of the element at logical index 0 (applies `byte_offset`).
     let origin = view.data_ptr::<u8>();
     if view.is_contiguous() {
@@ -2871,12 +3057,12 @@ pub fn to_dense_bytes(view: &TensorView) -> Result<Vec<u8>> {
         // have; `to_dense_bytes` was the one whole-tensor mover missing it.
         //
         // SAFETY: identical read assumptions to the strided loop below -- the
-        // validated view describes `n * esize` readable, contiguous bytes
+        // validated view describes `total_bytes` readable, contiguous bytes
         // starting at `origin`, bounds-checked against the backing allocation by
         // the owning EP (ep-api safety invariant #1). `u8` has no invalid bit
         // patterns and `out` is a fresh, uniquely-owned buffer of the same
         // length, so the regions cannot overlap.
-        let src = unsafe { std::slice::from_raw_parts(origin, n * esize) };
+        let src = unsafe { std::slice::from_raw_parts(origin, total_bytes) };
         out.copy_from_slice(src);
         return Ok(out);
     }
@@ -2906,12 +3092,19 @@ pub fn to_dense_bytes(view: &TensorView) -> Result<Vec<u8>> {
 /// The dtype-agnostic counterpart to [`write_dense_f32`].
 pub fn write_dense_bytes(out: &mut TensorMut, data: &[u8]) -> Result<()> {
     out.validate()?;
+    if !out.device.is_host_accessible() {
+        return Err(EpError::InvalidTensorView {
+            reason: format!(
+                "CPU byte write requires Host-accessible output storage, got {:?}; allocate the output on CPU",
+                out.device
+            ),
+        });
+    }
     let esize = elem_size(out.dtype)?;
-    let n = numel(out.shape);
-    if data.len() != n * esize {
+    let (n, total_bytes) = checked_dense_byte_len(out.shape, esize)?;
+    if data.len() != total_bytes {
         return Err(EpError::KernelFailed(format!(
-            "output byte count {} does not match produced {}",
-            n * esize,
+            "output byte count {total_bytes} does not match produced {}",
             data.len()
         )));
     }
@@ -2930,10 +3123,11 @@ pub fn write_dense_bytes(out: &mut TensorMut, data: &[u8]) -> Result<()> {
         // validated output view describes `n * esize` writable, contiguous bytes
         // starting at `origin`, bounds-checked against the backing allocation by
         // the owning EP (ep-api safety invariant #1). `data.len()` was checked to
-        // equal `n * esize` above, so every byte is written exactly once, and
-        // `data` is a caller-owned buffer distinct from the output allocation.
-        let dst = unsafe { std::slice::from_raw_parts_mut(origin, n * esize) };
-        dst.copy_from_slice(data);
+        // equal `n * esize` above, and writing through raw pointers avoids
+        // requiring `origin` to be pre-initialized (e.g. fresh `HostAllocator` memory).
+        unsafe {
+            std::ptr::copy_nonoverlapping(data.as_ptr(), origin, data.len());
+        }
         return Ok(());
     }
     let strides = out.strides;
@@ -4737,6 +4931,86 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn dense_byte_helpers_reject_non_host_and_avoid_empty_shape_overflow() {
+        use onnx_runtime_ep_api::{DevicePtr, DevicePtrMut};
+        use onnx_runtime_ir::DeviceId;
+
+        let gpu_in = TensorView::new(
+            DevicePtr(std::ptr::NonNull::<u8>::dangling().as_ptr().cast()),
+            DataType::Float32,
+            &[2],
+            &[1],
+            DeviceId::cuda(0),
+        );
+        let err = to_dense_bytes(&gpu_in).unwrap_err().to_string();
+        assert!(err.contains("Host-accessible"), "{err}");
+
+        let mut gpu_out = TensorMut::new(
+            DevicePtrMut(std::ptr::NonNull::<u8>::dangling().as_ptr().cast()),
+            DataType::Float32,
+            &[2],
+            &[1],
+            DeviceId::cuda(0),
+        );
+        let err = write_dense_bytes(&mut gpu_out, &[0u8; 8])
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("Host-accessible"), "{err}");
+
+        // Huge non-zero axes paired with a zero axis must return empty without overflowing.
+        let huge = 1usize << (usize::BITS / 2 + 1);
+        let empty_shape = [huge, huge, 0];
+        let empty_in = TensorView::new(
+            DevicePtr(std::ptr::NonNull::<u8>::dangling().as_ptr().cast()),
+            DataType::Float32,
+            &empty_shape,
+            &[0, 0, 1],
+            DeviceId::cpu(),
+        );
+        assert!(to_dense_bytes(&empty_in).unwrap().is_empty());
+
+        let mut empty_out = TensorMut::new(
+            DevicePtrMut(std::ptr::NonNull::<u8>::dangling().as_ptr().cast()),
+            DataType::Float32,
+            &empty_shape,
+            &[0, 0, 1],
+            DeviceId::cpu(),
+        );
+        write_dense_bytes(&mut empty_out, &[]).unwrap();
+
+        // Broadcast view whose materialized byte count exceeds isize::MAX must
+        // return a clean error rather than panicking inside `vec!`.
+        let mut one = 7u8;
+        let giant_shape = [1usize << (usize::BITS - 2), 2];
+        let giant = TensorView::new(
+            DevicePtr((&raw mut one).cast()),
+            DataType::Uint8,
+            &giant_shape,
+            &[0, 0],
+            DeviceId::cpu(),
+        );
+        let err = to_dense_bytes(&giant).unwrap_err().to_string();
+        assert!(err.contains("allocation limit"), "{err}");
+
+        // `to_dense_f32` and `write_dense_f32` share the same host & empty-shape guards.
+        assert!(
+            to_dense_f32(&gpu_in)
+                .unwrap_err()
+                .to_string()
+                .contains("Host-accessible")
+        );
+        assert!(
+            write_dense_f32(&mut gpu_out, &[0.0, 0.0])
+                .unwrap_err()
+                .to_string()
+                .contains("Host-accessible")
+        );
+        assert!(to_dense_f32(&empty_in).unwrap().is_empty());
+        assert!(contiguous_f32_slice(&empty_in).unwrap().is_empty());
+        write_dense_f32(&mut empty_out, &[]).unwrap();
     }
 }
 

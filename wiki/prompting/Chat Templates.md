@@ -12,7 +12,7 @@ tags:
 status: maintained
 lang: zh-CN
 created: 2026-08-19
-updated: 2026-08-19
+updated: 2026-12-15
 ---
 
 # Chat Templates
@@ -59,7 +59,7 @@ You are a helpful assistant.<|im_end|>
 
 ### 本仓库里的对应实现
 
-`crates/onnx-genai-ort/src/chat_template.rs` 就是这层翻译:
+`crates/onnx-genai-model-io/src/chat_template.rs` 就是这层翻译:
 
 - `ChatTemplate::from_model_dir()` 从模型目录加载模板,优先级是
   独立的 `chat_template.jinja` > `tokenizer_config.json` 里的 `chat_template` 字段 >
@@ -320,7 +320,8 @@ flowchart TD
 
 ### 本仓库怎么处理"隐藏推理"
 
-`crates/onnx-genai/src/reasoning.rs` 已经实现了通用的推理段识别,并且守着一条重要原则:
+`crates/onnx-genai-engine/src/reasoning_spans.rs` 已经实现了通用的推理段识别
+（token 协议级推理预算则位于 `crates/onnx-genai-engine/src/reasoning.rs`）,并且守着一条重要原则:
 
 > 分隔符**绝不从模型名或厂商名猜测**,只从这个模型包自带的 chat template 里检测。
 > 模板里写了 `<think>`,就是这个模型在告诉运行时它用什么标记推理。
@@ -328,9 +329,10 @@ flowchart TD
 它同时明确了多轮的处理策略:推理段**不能回填进后续轮次**——这些模型训练时历史轮的
 thinking 就是被移除的,回放会掉质量,还会让 context 被自己的思考撑爆。
 
-注意 `reasoning.rs` 当前识别的是 `<think>` 这类**成对分隔符**,而 Muse Glimmer 用的是
-`to=self` **收件人**机制,两者是不同的表达形式;要支持后者需要在解析层识别 `<|start|>`
-后面的收件人。这是当前实现与该模板之间一个真实的差距,不是已完成的能力。
+注意 `reasoning_spans.rs` 负责的是 `<think>` 这类**成对分隔符**的通用回退识别；
+而 Muse Glimmer / Harmony 这类基于消息头收件人或频道（如 `to=self`）的格式，则由模型包
+声明的 `response_template` 解析器处理（在 `onnx-genai-engine` 的 `response_template` 模块中，
+按声明协议分离隐藏推理频道与对外回答，历史轮仅保留回答部分）。
 
 ## 六、工具调用在模板里是怎么处理的
 
@@ -460,8 +462,8 @@ HF 文档明确警告:多数模型一次只发一个调用;支持并行的模型
 - 各模型模板/特殊 token:Llama 3.2 Vision、Qwen2.5-VL、Gemma 3 的线上
   `tokenizer_config.json` / `chat_template.json`
 - OpenAI Harmony 格式:`github.com/openai/harmony/blob/main/docs/format.md`
-- 本仓库实现:`crates/onnx-genai-ort/src/chat_template.rs`、
-  `crates/onnx-genai/src/reasoning.rs`
+- 本仓库实现:`crates/onnx-genai-model-io/src/chat_template.rs`、
+  `crates/onnx-genai-engine/src/reasoning_spans.rs`、`crates/onnx-genai-engine/src/reasoning.rs`
 
 ## 相关笔记
 

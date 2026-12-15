@@ -15,6 +15,8 @@
 //! is written generically over the fixed-width numeric dtypes so it stays
 //! model-agnostic.
 
+use std::mem::MaybeUninit;
+
 use onnx_runtime_ep_api::float8_cast::{self, CastAttributes, Float8};
 use onnx_runtime_ep_api::{EpError, Kernel, KernelFactory, Result, TensorMut, TensorView};
 use onnx_runtime_ir::{
@@ -22,8 +24,8 @@ use onnx_runtime_ir::{
     packed_integer::{PackedInteger, cast_unsupported_reason, packed_integer},
 };
 
-use super::{check_arity, elem_size};
-use crate::strided::{next_index, numel};
+use super::{check_arity, checked_dense_byte_len, elem_size, view_may_overlap_output};
+use crate::strided::next_index;
 
 /// A single element read from the source, kept in whichever lane preserves its
 /// value exactly: floats in `F`, integers/bools in `I`.
@@ -284,7 +286,21 @@ fn cast_to(
 
     let src = read_src(input)?;
     let out_esize = elem_size(to)?;
-    let mut bytes = Vec::with_capacity(src.len() * out_esize);
+    let byte_len = src.len().checked_mul(out_esize).ok_or_else(|| {
+        EpError::KernelFailed(format!(
+            "{op}: output byte length overflow ({} * {out_esize}); reduce tensor dimensions",
+            src.len()
+        ))
+    })?;
+    if byte_len > isize::MAX as usize {
+        return Err(EpError::KernelFailed(format!(
+            "{op}: output byte length ({byte_len} bytes) exceeds allocation limit"
+        )));
+    }
+    let mut bytes = Vec::new();
+    bytes.try_reserve_exact(byte_len).map_err(|_| {
+        EpError::KernelFailed(format!("{op}: failed to allocate {byte_len} bytes for output"))
+    })?;
     if let Some(format) = Float8::of(to) {
         bytes.extend(src.into_iter().map(|n| {
             // ONNX's E8M0 reference uses f32 for integer inputs.
@@ -306,11 +322,22 @@ fn cast_to(
 fn cast_packed_integer(input: &TensorView, output: &mut TensorMut, to: DataType) -> Result<()> {
     input.validate()?;
     output.validate()?;
+    if !input.device.is_host_accessible() || !output.device.is_host_accessible() {
+        return Err(EpError::InvalidTensorView {
+            reason: format!(
+                "Cast from {:?} to {to:?} requires Host-accessible input ({:?}) and output ({:?}) storage",
+                input.dtype, input.device, output.device
+            ),
+        });
+    }
     if input.shape != output.shape {
         return Err(EpError::KernelFailed(format!(
             "Cast from {:?} to {to:?} requires matching input and output shapes, got {:?} and {:?}",
             input.dtype, input.shape, output.shape
         )));
+    }
+    if input.shape.contains(&0) {
+        return Ok(());
     }
     let values = if packed_integer(input.dtype).is_some() {
         read_packed_integer(input)?
@@ -321,7 +348,13 @@ fn cast_packed_integer(input: &TensorView, output: &mut TensorMut, to: DataType)
         write_packed_integer(output, &values, target)
     } else {
         let out_esize = elem_size(to)?;
-        let mut bytes = Vec::with_capacity(values.len() * out_esize);
+        let byte_len = values.len().checked_mul(out_esize).ok_or_else(|| {
+            EpError::KernelFailed("Cast: output byte length overflow".into())
+        })?;
+        let mut bytes = Vec::new();
+        bytes.try_reserve_exact(byte_len).map_err(|_| {
+            EpError::KernelFailed(format!("Cast: failed to allocate {byte_len} bytes for output"))
+        })?;
         for value in values {
             write_num(&mut bytes, value, to)?;
         }
@@ -337,11 +370,14 @@ fn read_packed_integer(view: &TensorView) -> Result<Vec<Num>> {
             view.dtype
         ))
     })?;
-    let n = numel(view.shape);
-    let mut values = Vec::with_capacity(n);
+    let (n, _) = checked_dense_byte_len(view.shape, std::mem::size_of::<Num>())?;
     if n == 0 {
-        return Ok(values);
+        return Ok(Vec::new());
     }
+    let mut values = Vec::new();
+    values.try_reserve_exact(n).map_err(|_| {
+        EpError::KernelFailed(format!("Cast: failed to allocate {n} staging values"))
+    })?;
     let origin = view.data_ptr::<u8>();
     let mut index = vec![0; view.shape.len()];
     loop {
@@ -380,7 +416,16 @@ fn write_packed_integer(
     values: &[Num],
     packed: PackedInteger,
 ) -> Result<()> {
-    let n = numel(output.shape);
+    let n = if output.shape.contains(&0) {
+        0
+    } else {
+        onnx_runtime_ir::checked_numel(output.shape).ok_or_else(|| {
+            EpError::KernelFailed(format!(
+                "Cast: packed output shape {:?} overflows element count",
+                output.shape
+            ))
+        })?
+    };
     if values.len() != n {
         return Err(EpError::KernelFailed(format!(
             "Cast: packed output {:?} needs {n} elements, got {} converted values",
@@ -393,13 +438,25 @@ fn write_packed_integer(
     }
     let origin = output.data_ptr_mut::<u8>();
     if output.is_contiguous() {
-        let mut bytes = vec![0_u8; output.dtype.storage_bytes(n)];
+        let storage_len = output.dtype.checked_storage_bytes(n).ok_or_else(|| {
+            EpError::KernelFailed(format!(
+                "Cast: packed output {:?} storage length overflows for {n} elements",
+                output.dtype
+            ))
+        })?;
+        let mut bytes = Vec::new();
+        bytes.try_reserve_exact(storage_len).map_err(|_| {
+            EpError::KernelFailed(format!(
+                "Cast: failed to allocate {storage_len} bytes for packed output"
+            ))
+        })?;
+        bytes.resize(storage_len, 0u8);
         for (element, &value) in values.iter().enumerate() {
             let bit = element * packed.bits() as usize;
             bytes[bit / 8] |= packed_code(value, packed) << (bit % 8);
         }
         // SAFETY: the validated contiguous packed output owns exactly
-        // `storage_bytes(n)` bytes. The zero-filled staging buffer also makes
+        // `storage_len` bytes. The zero-filled staging buffer also makes
         // every unused high tail bit deterministic.
         unsafe {
             std::ptr::copy_nonoverlapping(bytes.as_ptr(), origin, bytes.len());
@@ -432,6 +489,14 @@ fn write_packed_integer(
 fn widen_float6(input: &TensorView, output: &mut TensorMut) -> Result<()> {
     input.validate()?;
     output.validate()?;
+    if !input.device.is_host_accessible() || !output.device.is_host_accessible() {
+        return Err(EpError::InvalidTensorView {
+            reason: format!(
+                "Cast from {:?} to {:?} requires Host-accessible input ({:?}) and output ({:?}) storage",
+                input.dtype, output.dtype, input.device, output.device
+            ),
+        });
+    }
     if input.shape != output.shape {
         return Err(EpError::KernelFailed(
             "Cast from FLOAT6 requires matching input and output shapes".into(),
@@ -447,12 +512,21 @@ fn widen_float6(input: &TensorView, output: &mut TensorMut) -> Result<()> {
         )));
     }
     let values = float6_table(input.dtype);
-    let n = input.numel();
+    let out_esize = elem_size(output.dtype)?;
+    let (n, len) = checked_dense_byte_len(output.shape, out_esize)?;
     if n == 0 {
         return Ok(());
     }
     if !input.is_contiguous() || !output.is_contiguous() {
-        let mut bytes = Vec::with_capacity(output.byte_size());
+        if len > isize::MAX as usize {
+            return Err(EpError::KernelFailed(format!(
+                "Cast from FLOAT6: output byte count ({len}) exceeds allocation limit"
+            )));
+        }
+        let mut bytes = Vec::new();
+        bytes.try_reserve_exact(len).map_err(|_| {
+            EpError::KernelFailed(format!("Cast from FLOAT6: failed to allocate {len} bytes"))
+        })?;
         let mut index = vec![0; input.shape.len()];
         let origin = input.data_ptr::<u8>();
         loop {
@@ -478,21 +552,27 @@ fn widen_float6(input: &TensorView, output: &mut TensorMut) -> Result<()> {
         }
         return super::write_dense_bytes(output, &bytes);
     }
-    // SAFETY: the CPU kernel contract supplies live buffers for both validated
-    // dense views; use byte slices so mapped origins need not be aligned.
-    let len = output.byte_size();
+    let src_len = input.dtype.checked_storage_bytes(n).ok_or_else(|| {
+        EpError::KernelFailed("Cast from FLOAT6: source storage byte count overflows".into())
+    })?;
+    if src_len > isize::MAX as usize || len > isize::MAX as usize {
+        return Err(EpError::KernelFailed(
+            "Cast from FLOAT6: contiguous buffer exceeds addressable slice limit".into(),
+        ));
+    }
+    // SAFETY: validated host-accessible contiguous views of `src_len`/`len` <= `isize::MAX`.
     let src_ptr = input.data_ptr::<u8>();
-    let dst_ptr = output.data_ptr_mut::<u8>();
-    let src_len = input.byte_size();
+    let dst_ptr = output.data_ptr_mut::<MaybeUninit<u8>>();
     let src = unsafe { std::slice::from_raw_parts(src_ptr, src_len) };
     let snapshot;
-    let src = if byte_ranges_overlap(src_ptr, src_len, dst_ptr, len) {
+    let src = if byte_ranges_overlap(src_ptr, src_len, dst_ptr.cast(), len) {
         snapshot = src.to_vec();
         snapshot.as_slice()
     } else {
         src
     };
     // The borrowed source is disjoint from the destination, or was copied.
+    // `MaybeUninit<u8>` keeps uninitialized `HostAllocator` outputs sound.
     let dst = unsafe { std::slice::from_raw_parts_mut(dst_ptr, len) };
     match output.dtype {
         DataType::Float32 => write_float6(src, dst, n, values.map(f32::to_le_bytes)),
@@ -515,8 +595,14 @@ fn widen_float6(input: &TensorView, output: &mut TensorMut) -> Result<()> {
 }
 
 fn byte_ranges_overlap(src: *const u8, src_len: usize, dst: *const u8, dst_len: usize) -> bool {
-    let (src, dst) = (src.addr(), dst.addr());
-    src < dst.saturating_add(dst_len) && dst < src.saturating_add(src_len)
+    let (src_start, dst_start) = (src.addr(), dst.addr());
+    let (Some(src_end), Some(dst_end)) = (
+        src_start.checked_add(src_len),
+        dst_start.checked_add(dst_len),
+    ) else {
+        return true;
+    };
+    src_start < dst_end && dst_start < src_end
 }
 
 fn float6_table(dtype: DataType) -> [f32; 64] {
@@ -542,9 +628,19 @@ fn float6_table(dtype: DataType) -> [f32; 64] {
     })
 }
 
+#[inline(always)]
+fn copy_to_uninit(dst: &mut [MaybeUninit<u8>], src: &[u8]) {
+    assert_eq!(dst.len(), src.len());
+    // SAFETY: `dst` and `src` are valid non-overlapping Rust slices of equal
+    // byte length; `MaybeUninit<u8>` has identical layout to `u8`.
+    unsafe {
+        std::ptr::copy_nonoverlapping(src.as_ptr(), dst.as_mut_ptr().cast::<u8>(), src.len());
+    }
+}
+
 fn write_float6<const WIDTH: usize>(
     src: &[u8],
-    dst: &mut [u8],
+    dst: &mut [MaybeUninit<u8>],
     count: usize,
     table: [[u8; WIDTH]; 64],
 ) {
@@ -554,7 +650,7 @@ fn write_float6<const WIDTH: usize>(
         let packed = u32::from_le_bytes(bytes);
         for (lane, element) in out.chunks_exact_mut(WIDTH).enumerate() {
             let code = (packed >> (6 * lane)) as usize & 63;
-            element.copy_from_slice(&table[code]);
+            copy_to_uninit(element, &table[code]);
         }
     }
     debug_assert_eq!(dst.len(), count * WIDTH);
@@ -766,10 +862,13 @@ fn decode_run<S: DecodeLane>(src: &[u8], stage: &mut [Num], n: usize) {
     }
 }
 
-/// Encode `n` staged `Num`s into contiguous `D` elements.
-fn encode_run<D: EncodeLane>(stage: &[Num], dst: &mut [u8], n: usize) {
+/// Encode `n` staged `Num`s into contiguous `D` elements without requiring
+/// `dst` to be pre-initialized.
+fn encode_run<D: EncodeLane>(stage: &[Num], dst: &mut [MaybeUninit<u8>], n: usize) {
+    let mut tmp = [0u8; 8];
     for (k, &v) in stage.iter().enumerate().take(n) {
-        D::encode(v, &mut dst[k * D::SIZE..(k + 1) * D::SIZE]);
+        D::encode(v, &mut tmp[..D::SIZE]);
+        copy_to_uninit(&mut dst[k * D::SIZE..(k + 1) * D::SIZE], &tmp[..D::SIZE]);
     }
 }
 
@@ -786,16 +885,14 @@ fn cast_contiguous(input: &TensorView, output: &mut TensorMut, to: DataType) -> 
     if !input.is_contiguous() || !output.is_contiguous() {
         return Ok(false);
     }
-    let n = numel(input.shape);
-    if n != numel(output.shape) {
-        return Ok(false);
-    }
-    if n == 0 {
-        return Ok(true);
-    }
     let (Ok(src_esize), Ok(dst_esize)) = (elem_size(input.dtype), elem_size(to)) else {
         return Ok(false);
     };
+    let (n, src_bytes) = checked_dense_byte_len(input.shape, src_esize)?;
+    let (out_n, dst_bytes) = checked_dense_byte_len(output.shape, dst_esize)?;
+    if n != out_n {
+        return Ok(false);
+    }
 
     // Resolve lane eligibility once, before any work. `elem_size` succeeds for
     // several dtypes this path has no lane for (`Complex64/128`, the
@@ -813,29 +910,50 @@ fn cast_contiguous(input: &TensorView, output: &mut TensorMut, to: DataType) -> 
     debug_assert_eq!(src_lane, src_esize);
     debug_assert_eq!(dst_lane, dst_esize);
 
+    input.validate()?;
+    output.validate()?;
+    if !input.device.is_host_accessible() {
+        return Err(EpError::InvalidTensorView {
+            reason: format!(
+                "Cast: input tensor is on non-host device {:?}; transfer it to CPU first",
+                input.device
+            ),
+        });
+    }
+    if !output.device.is_host_accessible() {
+        return Err(EpError::InvalidTensorView {
+            reason: format!(
+                "Cast: output tensor is on non-host device {:?}; allocate the output on CPU",
+                output.device
+            ),
+        });
+    }
+    if n == 0 {
+        return Ok(true);
+    }
+    if src_bytes > isize::MAX as usize || dst_bytes > isize::MAX as usize {
+        return Err(EpError::KernelFailed(format!(
+            "Cast: contiguous buffer exceeds addressable slice limit (src {src_bytes} B, dst {dst_bytes} B)"
+        )));
+    }
+
     // The generic path materialises the whole result before touching the
     // output, so it tolerates an aliasing in-place Cast; this one writes as it
-    // reads. No current caller aliases (`can_run_in_place` is false for Cast),
-    // but fall back rather than depend on that.
-    let src_start = input.data_ptr::<u8>() as usize;
-    let dst_start = output.data_ptr_mut::<u8>() as usize;
-    if src_start < dst_start.saturating_add(n * dst_esize)
-        && dst_start < src_start.saturating_add(n * src_esize)
-    {
+    // reads. Fall back when input and output may overlap.
+    if view_may_overlap_output(input, output) {
         return Ok(false);
     }
 
-    // SAFETY: both views are validated and row-major contiguous, so they
-    // describe exactly `n * esize` readable/writable bytes from their origins
-    // (ep-api safety invariant #1). The overlap check above proves the two byte
-    // ranges are disjoint, so the shared borrow and the unique borrow cannot
-    // alias.
-    let src = unsafe { std::slice::from_raw_parts(input.data_ptr::<u8>(), n * src_esize) };
-    let dst = unsafe { std::slice::from_raw_parts_mut(output.data_ptr_mut::<u8>(), n * dst_esize) };
+    // SAFETY: both views are validated, host-accessible, row-major contiguous,
+    // and proven disjoint by `view_may_overlap_output` with byte counts `<= isize::MAX`.
+    // Using `&mut [MaybeUninit<u8>]` for `dst` keeps uninitialized `HostAllocator`
+    // outputs sound.
+    let src = unsafe { std::slice::from_raw_parts(input.data_ptr::<u8>(), src_bytes) };
+    let dst =
+        unsafe { std::slice::from_raw_parts_mut(output.data_ptr_mut::<MaybeUninit<u8>>(), dst_bytes) };
 
-    // The existing SIMD helpers form typed slice references. Byte-valid
-    // tensor origins need not satisfy that stronger alignment requirement.
-    // Unaligned floating-point views use the byte-based fused loop below.
+    // The SIMD helpers require element alignment on both pointers; unaligned
+    // floating-point views use the byte-based fused loop below.
     if (src.as_ptr() as usize).is_multiple_of(src_esize)
         && (dst.as_ptr() as usize).is_multiple_of(dst_esize)
         && cast_contiguous_simd(input.dtype, to, src, dst, n)
@@ -882,13 +1000,15 @@ fn cast_contiguous(input: &TensorView, output: &mut TensorMut, to: DataType) -> 
 /// exists only as a compiler value: no tagged staging array is stored or read.
 /// Byte slices keep arbitrary valid tensor alignment, and retaining the lane
 /// implementations preserves f64 intermediates and signalling-NaN quieting.
-fn cast_float_run<S: DecodeLane, D: EncodeLane>(src: &[u8], dst: &mut [u8]) {
+fn cast_float_run<S: DecodeLane, D: EncodeLane>(src: &[u8], dst: &mut [MaybeUninit<u8>]) {
+    let mut tmp = [0u8; 8];
     for (source, destination) in src.chunks_exact(S::SIZE).zip(dst.chunks_exact_mut(D::SIZE)) {
-        D::encode(S::decode(source), destination);
+        D::encode(S::decode(source), &mut tmp[..D::SIZE]);
+        copy_to_uninit(destination, &tmp[..D::SIZE]);
     }
 }
 
-fn cast_float_target<S: DecodeLane>(to: DataType, src: &[u8], dst: &mut [u8]) {
+fn cast_float_target<S: DecodeLane>(to: DataType, src: &[u8], dst: &mut [MaybeUninit<u8>]) {
     match to {
         DataType::Float32 => cast_float_run::<S, lane::F32>(src, dst),
         DataType::Float64 => cast_float_run::<S, lane::F64>(src, dst),
@@ -898,7 +1018,12 @@ fn cast_float_target<S: DecodeLane>(to: DataType, src: &[u8], dst: &mut [u8]) {
     }
 }
 
-fn cast_contiguous_float(from: DataType, to: DataType, src: &[u8], dst: &mut [u8]) -> bool {
+fn cast_contiguous_float(
+    from: DataType,
+    to: DataType,
+    src: &[u8],
+    dst: &mut [MaybeUninit<u8>],
+) -> bool {
     if !matches!(
         to,
         DataType::Float32 | DataType::Float64 | DataType::Float16 | DataType::BFloat16
@@ -919,66 +1044,75 @@ fn cast_contiguous_float(from: DataType, to: DataType, src: &[u8], dst: &mut [u8
 /// graphs, where an inlined mixed-precision function turns into a `Cast` on
 /// either side of every arithmetic node.
 ///
-/// Each is bit-identical to the [`decode`]/[`write_num`] pair it replaces:
-/// `_mm256_cvtph_ps` is exact for every f16, `_mm256_cvtps_ph` under
-/// `_MM_FROUND_TO_NEAREST_INT` matches `half::f16::from_f32`, and the bf16
-/// helpers match `half::bf16`'s round-to-nearest-even and sNaN quieting. The
-/// exhaustive tests below pin all four against the generic path.
+/// Writes through raw typed pointers (`*_ptr`) so uninitialized `HostAllocator`
+/// output buffers remain sound. Each path is bit-identical to the
+/// [`decode`]/[`write_num`] pair it replaces (including sNaN quieting and
+/// round-to-nearest-even).
 fn cast_contiguous_simd(
     from: DataType,
     to: DataType,
     src: &[u8],
-    dst: &mut [u8],
+    dst: &mut [MaybeUninit<u8>],
     n: usize,
 ) -> bool {
     #[cfg(target_arch = "x86_64")]
     {
         use crate::dtype::{bf16x, f16c};
         // SAFETY (all four arms): `src`/`dst` were built above from validated
-        // contiguous views holding exactly `n` elements of the stated dtype, so
-        // reinterpreting their bytes as `n` `u16`/`f32` lanes is in bounds.
-        //
-        // The caller checks both origins against their dtype's element
-        // alignment before entering this helper, so the typed references are
-        // aligned as well. The underlying SIMD loads/stores may be unaligned
-        // relative to the vector width.
+        // disjoint contiguous views holding `n` aligned elements of the stated
+        // dtypes; raw-pointer `*_ptr` helpers do not require initialized `dst`.
         match (from, to) {
             (DataType::Float16, DataType::Float32) if f16c::available() => {
                 debug_assert_eq!(src.as_ptr().align_offset(align_of::<u16>()), 0);
                 debug_assert_eq!(dst.as_ptr().align_offset(align_of::<f32>()), 0);
                 let s = unsafe { std::slice::from_raw_parts(src.as_ptr().cast::<u16>(), n) };
-                let d =
-                    unsafe { std::slice::from_raw_parts_mut(dst.as_mut_ptr().cast::<f32>(), n) };
-                unsafe { f16c::widen(s, d) };
+                unsafe { f16c::widen_ptr(s, dst.as_mut_ptr().cast::<f32>()) };
                 true
             }
             (DataType::Float32, DataType::Float16) if f16c::available() => {
                 debug_assert_eq!(src.as_ptr().align_offset(align_of::<f32>()), 0);
                 debug_assert_eq!(dst.as_ptr().align_offset(align_of::<u16>()), 0);
                 let s = unsafe { std::slice::from_raw_parts(src.as_ptr().cast::<f32>(), n) };
-                let d =
-                    unsafe { std::slice::from_raw_parts_mut(dst.as_mut_ptr().cast::<u16>(), n) };
-                unsafe { f16c::narrow(s, d) };
+                unsafe { f16c::narrow_ptr(s, dst.as_mut_ptr().cast::<u16>()) };
                 true
             }
             (DataType::BFloat16, DataType::Float32) if bf16x::available() => {
                 let s = unsafe { std::slice::from_raw_parts(src.as_ptr().cast::<u16>(), n) };
-                let d =
-                    unsafe { std::slice::from_raw_parts_mut(dst.as_mut_ptr().cast::<f32>(), n) };
-                unsafe { bf16x::widen_quieting(s, d) };
+                unsafe { bf16x::widen_quieting_ptr(s, dst.as_mut_ptr().cast::<f32>()) };
                 true
             }
             (DataType::Float32, DataType::BFloat16) if bf16x::available() => {
                 let s = unsafe { std::slice::from_raw_parts(src.as_ptr().cast::<f32>(), n) };
-                let d =
-                    unsafe { std::slice::from_raw_parts_mut(dst.as_mut_ptr().cast::<u16>(), n) };
-                unsafe { bf16x::narrow(s, d) };
+                unsafe { bf16x::narrow_ptr(s, dst.as_mut_ptr().cast::<u16>()) };
                 true
             }
             _ => false,
         }
     }
-    #[cfg(not(target_arch = "x86_64"))]
+    #[cfg(all(target_arch = "aarch64", not(miri)))]
+    {
+        use crate::dtype::{neon_f16_to_f32_bulk_ptr, neon_f32_to_f16_bulk_ptr};
+        // SAFETY: `src`/`dst` are validated disjoint contiguous views holding
+        // `n` aligned elements; NEON `fcvtl`/`fcvtn` are ARMv8 base FP.
+        match (from, to) {
+            (DataType::Float16, DataType::Float32) => {
+                debug_assert_eq!(src.as_ptr().align_offset(align_of::<u16>()), 0);
+                debug_assert_eq!(dst.as_ptr().align_offset(align_of::<f32>()), 0);
+                let s = unsafe { std::slice::from_raw_parts(src.as_ptr().cast::<u16>(), n) };
+                unsafe { neon_f16_to_f32_bulk_ptr(s, dst.as_mut_ptr().cast::<f32>()) };
+                true
+            }
+            (DataType::Float32, DataType::Float16) => {
+                debug_assert_eq!(src.as_ptr().align_offset(align_of::<f32>()), 0);
+                debug_assert_eq!(dst.as_ptr().align_offset(align_of::<u16>()), 0);
+                let s = unsafe { std::slice::from_raw_parts(src.as_ptr().cast::<f32>(), n) };
+                unsafe { neon_f32_to_f16_bulk_ptr(s, dst.as_mut_ptr().cast::<u16>()) };
+                true
+            }
+            _ => false,
+        }
+    }
+    #[cfg(not(any(target_arch = "x86_64", all(target_arch = "aarch64", not(miri)))))]
     {
         let _ = (from, to, src, dst, n);
         false
@@ -988,12 +1122,41 @@ fn cast_contiguous_simd(
 /// Read a (possibly strided) view into a dense row-major `Vec<Num>`.
 fn read_src(view: &TensorView) -> Result<Vec<Num>> {
     view.validate()?;
-    let esize = elem_size(view.dtype)?;
-    let n = numel(view.shape);
-    let mut out = Vec::with_capacity(n);
-    if n == 0 {
-        return Ok(out);
+    if !view.device.is_host_accessible() {
+        return Err(EpError::InvalidTensorView {
+            reason: format!(
+                "Cast: input tensor is on non-host device {:?}; transfer it to CPU first",
+                view.device
+            ),
+        });
     }
+    let esize = elem_size(view.dtype)?;
+    // Reject unsupported source dtypes (e.g. Complex64/Complex128, whose
+    // 16-byte element would overflow the 8-byte stack staging buffer) before
+    // any allocation or pointer copy.
+    decode(view.dtype, &[0u8; 8])?;
+    if esize > 8 {
+        return Err(EpError::KernelFailed(format!(
+            "Cast: source dtype {:?} ({esize} bytes) exceeds supported 8-byte scalar width",
+            view.dtype
+        )));
+    }
+    let (n, _) = checked_dense_byte_len(view.shape, esize)?;
+    if n == 0 {
+        return Ok(Vec::new());
+    }
+    let stage_bytes = n.checked_mul(std::mem::size_of::<Num>()).ok_or_else(|| {
+        EpError::KernelFailed("Cast: staging buffer size overflows usize".into())
+    })?;
+    if stage_bytes > isize::MAX as usize {
+        return Err(EpError::KernelFailed(format!(
+            "Cast: staging buffer ({stage_bytes} bytes) exceeds allocation limit"
+        )));
+    }
+    let mut out = Vec::new();
+    out.try_reserve_exact(n).map_err(|_| {
+        EpError::KernelFailed(format!("Cast: failed to allocate {n} staging elements"))
+    })?;
     let origin = view.data_ptr::<u8>();
     let mut idx = vec![0usize; view.shape.len()];
     loop {
@@ -1631,9 +1794,10 @@ mod contiguous_fast_path_tests {
         for to in TARGETS {
             let got = run_kernel(DataType::Float16, to, &src);
             let want = reference_bytes(DataType::Float16, to, &src);
-            let mut fused = vec![0; want.len()];
+            let mut fused = vec![MaybeUninit::<u8>::uninit(); want.len()];
             if cast_contiguous_float(DataType::Float16, to, &src, &mut fused) {
-                assert_eq!(fused, want, "fused float16 -> {to:?}");
+                let init: Vec<u8> = fused.iter().map(|b| unsafe { b.assume_init() }).collect();
+                assert_eq!(init, want, "fused float16 -> {to:?}");
             }
             assert_eq!(
                 got, want,
@@ -1650,9 +1814,10 @@ mod contiguous_fast_path_tests {
         for to in TARGETS {
             let got = run_kernel(DataType::BFloat16, to, &src);
             let want = reference_bytes(DataType::BFloat16, to, &src);
-            let mut fused = vec![0; want.len()];
+            let mut fused = vec![MaybeUninit::<u8>::uninit(); want.len()];
             if cast_contiguous_float(DataType::BFloat16, to, &src, &mut fused) {
-                assert_eq!(fused, want, "fused bfloat16 -> {to:?}");
+                let init: Vec<u8> = fused.iter().map(|b| unsafe { b.assume_init() }).collect();
+                assert_eq!(init, want, "fused bfloat16 -> {to:?}");
             }
             assert_eq!(
                 got, want,
@@ -1731,9 +1896,10 @@ mod contiguous_fast_path_tests {
             // Exercise the fused path even on hosts where the aligned kernel
             // selects a pre-existing SIMD conversion instead. Signalling NaN
             // quieting must match the original f64 intermediate exactly.
-            let mut fused = vec![0; want.len()];
+            let mut fused = vec![MaybeUninit::<u8>::uninit(); want.len()];
             if cast_contiguous_float(DataType::Float32, to, &src, &mut fused) {
-                assert_eq!(fused, want, "fused float32 -> {to:?}");
+                let init: Vec<u8> = fused.iter().map(|b| unsafe { b.assume_init() }).collect();
+                assert_eq!(init, want, "fused float32 -> {to:?}");
             }
             assert_eq!(
                 got, want,
@@ -1841,12 +2007,20 @@ mod contiguous_fast_path_tests {
                 let expected = reference_bytes(from, to, &src);
                 let mut source = vec![0xa5; src.len() + 2];
                 source[1..1 + src.len()].copy_from_slice(&src);
-                let mut actual = vec![0xa5; expected.len() + 2];
+                let mut actual = vec![0xa5u8; expected.len() + 2];
+                // SAFETY: `MaybeUninit<u8>` has identical layout to `u8`, and
+                // `cast_contiguous_float` initializes every byte it writes.
+                let dst_uninit = unsafe {
+                    std::slice::from_raw_parts_mut(
+                        actual.as_mut_ptr().add(1).cast::<MaybeUninit<u8>>(),
+                        expected.len(),
+                    )
+                };
                 assert!(cast_contiguous_float(
                     from,
                     to,
                     &source[1..1 + src.len()],
-                    &mut actual[1..1 + expected.len()]
+                    dst_uninit
                 ));
                 assert_eq!(
                     &actual[1..1 + expected.len()],
@@ -1928,14 +2102,15 @@ mod contiguous_fast_path_tests {
             DataType::Float64,
         ] {
             let expected = reference_bytes(DataType::Float64, to, &src);
-            let mut actual = vec![0; expected.len()];
+            let mut actual = vec![MaybeUninit::<u8>::uninit(); expected.len()];
             assert!(cast_contiguous_float(
                 DataType::Float64,
                 to,
                 &src,
                 &mut actual
             ));
-            assert_eq!(actual, expected, "float64 -> {to:?}");
+            let init: Vec<u8> = actual.iter().map(|b| unsafe { b.assume_init() }).collect();
+            assert_eq!(init, expected, "float64 -> {to:?}");
         }
     }
 
@@ -1956,5 +2131,167 @@ mod contiguous_fast_path_tests {
         .execute(&[input.view()], &mut [output.view_mut()])
         .unwrap();
         assert_eq!(output.to_f32(), vec![1.0, 4.0, 2.0, 5.0, 3.0, 6.0]);
+    }
+
+    #[test]
+    fn cast_handles_uninitialized_output_neon_f16_parity_and_non_host_rejection() {
+        use onnx_runtime_ep_api::{DevicePtr, DevicePtrMut};
+        use onnx_runtime_ir::DeviceId;
+
+        // Exhaustive f16 -> f32 natively (all 65,536 bit patterns, covering NEON fcvtl / AVX2 f16c);
+        // targeted edge-case subset under Miri to stay fast while verifying uninit safety.
+        let all_f16_bits: Vec<u16> = if cfg!(miri) {
+            vec![
+                0x0000, 0x8000, 0x0001, 0x03ff, 0x0400, 0x3c00, 0xbc00, 0x7bff, 0x7c00, 0xfc00,
+                0x7c01, 0x7e00, 0xfe01, 0xffff,
+            ]
+        } else {
+            (0..=u16::MAX).collect()
+        };
+        let all_f16_bytes: Vec<u8> = all_f16_bits
+            .iter()
+            .flat_map(|b| b.to_le_bytes())
+            .collect();
+        let shape_all = [all_f16_bits.len()];
+        let f16_view = TensorView::new(
+            DevicePtr(all_f16_bytes.as_ptr().cast()),
+            DataType::Float16,
+            &shape_all,
+            &[1],
+            DeviceId::cpu(),
+        );
+        let mut raw_f32 = vec![MaybeUninit::<f32>::uninit(); all_f16_bits.len()];
+        let f32_out = TensorMut::new(
+            DevicePtrMut(raw_f32.as_mut_ptr().cast()),
+            DataType::Float32,
+            &shape_all,
+            &[1],
+            DeviceId::cpu(),
+        );
+        CastKernel {
+            to: Some(DataType::Float32),
+            float6: false,
+            attributes: CastAttributes::defaults(25),
+        }
+        .execute(&[f16_view], &mut [f32_out])
+        .unwrap();
+        for (i, &bits) in all_f16_bits.iter().enumerate() {
+            let got = unsafe { raw_f32[i].assume_init() };
+            let want = half::f16::from_bits(bits).to_f32();
+            if cfg!(miri) && want.is_nan() {
+                assert!(got.is_nan(), "f16->f32 NaN mismatch at 0x{bits:04x}");
+            } else {
+                assert_eq!(
+                    got.to_bits(),
+                    want.to_bits(),
+                    "f16->f32 bit mismatch at 0x{bits:04x}"
+                );
+            }
+        }
+
+        // f32 -> f16 and f32 -> i32 into uninitialized buffers.
+        let src_f32 = Owned::f32(&[7], &[0.0, -0.0, 1.5, -3.25, 65504.0, f32::NAN, -7.75]);
+        let mut raw_f16 = [MaybeUninit::<u16>::uninit(); 7];
+        let f16_out = TensorMut::new(
+            DevicePtrMut(raw_f16.as_mut_ptr().cast()),
+            DataType::Float16,
+            &[7],
+            &[1],
+            DeviceId::cpu(),
+        );
+        CastKernel {
+            to: Some(DataType::Float16),
+            float6: false,
+            attributes: CastAttributes::defaults(25),
+        }
+        .execute(&[src_f32.view()], &mut [f16_out])
+        .unwrap();
+        for (i, &v) in [0.0f32, -0.0, 1.5, -3.25, 65504.0, f32::NAN, -7.75]
+            .iter()
+            .enumerate()
+        {
+            let got = unsafe { raw_f16[i].assume_init() };
+            let want = half::f16::from_f32(v).to_bits();
+            if v.is_nan() {
+                assert!(half::f16::from_bits(got).is_nan());
+            } else {
+                assert_eq!(got, want, "f32->f16 mismatch at index {i}");
+            }
+        }
+
+        let mut raw_i32 = [MaybeUninit::<i32>::uninit(); 7];
+        let i32_out = TensorMut::new(
+            DevicePtrMut(raw_i32.as_mut_ptr().cast()),
+            DataType::Int32,
+            &[7],
+            &[1],
+            DeviceId::cpu(),
+        );
+        CastKernel {
+            to: Some(DataType::Int32),
+            float6: false,
+            attributes: CastAttributes::defaults(25),
+        }
+        .execute(&[src_f32.view()], &mut [i32_out])
+        .unwrap();
+        let got_i32: Vec<i32> = raw_i32.iter().map(|v| unsafe { v.assume_init() }).collect();
+        assert_eq!(got_i32, vec![0, 0, 1, -3, 65504, 0, -7]);
+
+        // Non-host tensors are rejected cleanly before dereference across contiguous and float6 paths.
+        let gpu_in = TensorView::new(
+            DevicePtr(std::ptr::NonNull::<u8>::dangling().as_ptr().cast()),
+            DataType::Float32,
+            &[4],
+            &[1],
+            DeviceId::cuda(0),
+        );
+        let mut cpu_out = Owned::zeros(DataType::Float16, &[4]);
+        let err = CastKernel {
+            to: Some(DataType::Float16),
+            float6: false,
+            attributes: CastAttributes::defaults(25),
+        }
+        .execute(&[gpu_in], &mut [cpu_out.view_mut()])
+        .unwrap_err()
+        .to_string();
+        assert!(err.contains("non-host"), "{err}");
+
+        let gpu_f6 = TensorView::new(
+            DevicePtr(std::ptr::NonNull::<u8>::dangling().as_ptr().cast()),
+            DataType::Float6E2M3,
+            &[4],
+            &[1],
+            DeviceId::cuda(0),
+        );
+        let mut f32_cpu = Owned::zeros_f32(&[4]);
+        let err = CastKernel {
+            to: Some(DataType::Float32),
+            float6: true,
+            attributes: CastAttributes::defaults(28),
+        }
+        .execute(&[gpu_f6], &mut [f32_cpu.view_mut()])
+        .unwrap_err()
+        .to_string();
+        assert!(err.contains("Host-accessible"), "{err}");
+
+        // Complex128 source must be rejected before copying 16 bytes into the 8-byte staging buffer.
+        let c128_bytes = [0u8; 16];
+        let c128_in = TensorView::new(
+            DevicePtr(c128_bytes.as_ptr().cast()),
+            DataType::Complex128,
+            &[1],
+            &[1],
+            DeviceId::cpu(),
+        );
+        let mut f32_1 = Owned::zeros_f32(&[1]);
+        let err = CastKernel {
+            to: Some(DataType::Float32),
+            float6: false,
+            attributes: CastAttributes::defaults(25),
+        }
+        .execute(&[c128_in], &mut [f32_1.view_mut()])
+        .unwrap_err()
+        .to_string();
+        assert!(err.contains("Complex128"), "{err}");
     }
 }

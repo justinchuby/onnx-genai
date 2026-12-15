@@ -11,7 +11,7 @@ tags:
 status: maintained
 lang: zh-CN
 created: 2026-08-17
-updated: 2026-08-19
+updated: 2026-12-15
 ---
 
 # Performance Engineering Playbook
@@ -179,6 +179,8 @@ strided int4 GEMV 的访问模式;一个小 tensor 可能装得进 cache,而真�
 
 ## 相关笔记
 
+- [[performance/Speculative Decoding and MTP]]
+- [[performance/Chunked Prefill]]
 - [[observability/Tracing and Profiling]]
 - [[execution/Execution Backends]]
 - [[execution/CPU Execution Provider]]

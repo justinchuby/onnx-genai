@@ -106,8 +106,7 @@ PR*.md
 # for.
 /*.log
 
-# seq-major microbenchmark scratch crate
-/bench-seqmajor/target/
+# Scratch benchmark binary output directory
 bench-bins/
 
 # Per-crate scratch written by tests at runtime (e.g. the weight-handle fixtures

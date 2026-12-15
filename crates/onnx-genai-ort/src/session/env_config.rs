@@ -181,7 +181,7 @@ pub(super) fn cuda_attention_mode_from_runtime_config() -> CudaAttentionMode {
 /// ORT 1.27 WebGPU EP, binding a user-pre-allocated `WebGPU_Buffer` device
 /// tensor as a persistent in-place `past`/`present` share-buffer segfaults
 /// (`EXC_BAD_ACCESS`, call through a null function pointer) during multi-step
-/// decode. Set `ONNX_GENAI_DEVICE_KV=1` to opt in experimentally once ORT
+/// decode. Set `ONNX_GENAI_WEBGPU_DEVICE_KV=1` to opt in experimentally once ORT
 /// supports external device KV tensors. See
 /// `.squad/decisions/inbox/leon-device-resident-kv.md`.
 pub(super) fn device_kv_enabled_from_env() -> bool {

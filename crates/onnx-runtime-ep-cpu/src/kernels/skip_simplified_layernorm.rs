@@ -130,49 +130,66 @@ impl Kernel for SkipSimplifiedLayerNormKernel {
             let output = unsafe {
                 std::slice::from_raw_parts_mut(output.data_ptr_mut::<f32>(), input.len())
             };
-            let mut sum_scratch;
-            // `sum_stride` is `hidden` when each group owns a distinct row of
-            // the X-shaped output tensor, and 0 when every group reuses the
-            // single scratch row.
-            let (sum_buffer, sum_stride): (&mut [f32], usize) = if sum_output_is_direct {
+            let mut inv_std_vars = writes_inv_std.then(|| vec![0.0f32; groups]);
+            if sum_output_is_direct {
                 let sum_output = &mut sum_outputs[0];
                 sum_output.validate()?;
                 // SAFETY: as above for the primary output.
                 let sum_output = unsafe {
                     std::slice::from_raw_parts_mut(sum_output.data_ptr_mut::<f32>(), input.len())
                 };
-                (sum_output, hidden)
-            } else {
-                sum_scratch = vec![0.0f32; hidden];
-                (&mut sum_scratch, 0)
-            };
-
-            let mut inv_std_vars = writes_inv_std.then(|| vec![0.0f32; groups]);
-            for (group, (input_row, normalized)) in input
-                .chunks_exact(hidden)
-                .zip(output.chunks_exact_mut(hidden))
-                .enumerate()
-            {
-                let skip_row = &skip[group * hidden..group * hidden + hidden];
-                let sum_base = group * sum_stride;
-                let sum_row = &mut sum_buffer[sum_base..sum_base + hidden];
-                let square_sum = crate::kernels::simd_sumsq::assemble_and_sum_of_squares(
-                    input_row,
-                    skip_row,
-                    bias.as_deref(),
-                    sum_row,
-                );
-                let variance = square_sum / hidden as f32;
-                let inv_std_var = 1.0 / (variance + self.epsilon).sqrt();
-                if let Some(values) = inv_std_vars.as_mut() {
-                    values[group] = inv_std_var;
+                for (group, ((input_row, normalized), sum_row)) in input
+                    .chunks_exact(hidden)
+                    .zip(output.chunks_exact_mut(hidden))
+                    .zip(sum_output.chunks_exact_mut(hidden))
+                    .enumerate()
+                {
+                    let skip_row = &skip[group * hidden..group * hidden + hidden];
+                    let square_sum = crate::kernels::simd_sumsq::assemble_and_sum_of_squares(
+                        input_row,
+                        skip_row,
+                        bias.as_deref(),
+                        sum_row,
+                    );
+                    let variance = square_sum / hidden as f32;
+                    let inv_std_var = 1.0 / (variance + self.epsilon).sqrt();
+                    if let Some(values) = inv_std_vars.as_mut() {
+                        values[group] = inv_std_var;
+                    }
+                    crate::kernels::simd_normalize::normalize_and_scale(
+                        sum_row,
+                        normalized,
+                        inv_std_var,
+                        &gamma,
+                    );
                 }
-                crate::kernels::simd_normalize::normalize_and_scale(
-                    sum_row,
-                    normalized,
-                    inv_std_var,
-                    &gamma,
-                );
+            } else {
+                // When `input_skip_bias_sum` is not requested, assemble the sum
+                // directly into the output row and normalize in place — zero
+                // scratch allocation and half the write-allocate cache traffic.
+                for (group, (input_row, normalized)) in input
+                    .chunks_exact(hidden)
+                    .zip(output.chunks_exact_mut(hidden))
+                    .enumerate()
+                {
+                    let skip_row = &skip[group * hidden..group * hidden + hidden];
+                    let square_sum = crate::kernels::simd_sumsq::assemble_and_sum_of_squares(
+                        input_row,
+                        skip_row,
+                        bias.as_deref(),
+                        normalized,
+                    );
+                    let variance = square_sum / hidden as f32;
+                    let inv_std_var = 1.0 / (variance + self.epsilon).sqrt();
+                    if let Some(values) = inv_std_vars.as_mut() {
+                        values[group] = inv_std_var;
+                    }
+                    crate::kernels::simd_normalize::normalize_and_scale_in_place(
+                        normalized,
+                        inv_std_var,
+                        &gamma,
+                    );
+                }
             }
             if writes_mean {
                 write_dense_f32_narrow(OP, &mut stats_outputs[0], &vec![0.0f32; groups])?;
@@ -194,8 +211,11 @@ impl Kernel for SkipSimplifiedLayerNormKernel {
         let group_skip_strides = &skip_strides[..rank - 1];
 
         let mut output = vec![0.0f32; input.len()];
-        let mut sum_scratch = vec![0.0f32; if writes_sum { input.len() } else { hidden }];
-        let sum_stride = if writes_sum { hidden } else { 0 };
+        let mut sum_scratch = if writes_sum {
+            vec![0.0f32; input.len()]
+        } else {
+            Vec::new()
+        };
         let mut inv_std_vars = writes_inv_std.then(|| vec![0.0f32; groups]);
         // Coordinates over the leading (group) axes, advanced odometer-style so
         // the per-row `skip` base is maintained without any division.
@@ -212,31 +232,50 @@ impl Kernel for SkipSimplifiedLayerNormKernel {
         };
         for group in 0..groups {
             let input_row = &input[group * hidden..group * hidden + hidden];
-            let sum_base = group * sum_stride;
-            let sum_row = &mut sum_scratch[sum_base..sum_base + hidden];
             let skip_row = if skip_last_stride == 1 {
                 &skip[skip_base..skip_base + hidden]
             } else {
                 broadcast_skip_row.fill(skip[skip_base]);
                 &broadcast_skip_row
             };
-            let square_sum = crate::kernels::simd_sumsq::assemble_and_sum_of_squares(
-                input_row,
-                skip_row,
-                bias.as_deref(),
-                sum_row,
-            );
-            let variance = square_sum / hidden as f32;
-            let inv_std_var = 1.0 / (variance + self.epsilon).sqrt();
-            if let Some(values) = inv_std_vars.as_mut() {
-                values[group] = inv_std_var;
+            let out_row = &mut output[group * hidden..group * hidden + hidden];
+            if writes_sum {
+                let sum_row = &mut sum_scratch[group * hidden..group * hidden + hidden];
+                let square_sum = crate::kernels::simd_sumsq::assemble_and_sum_of_squares(
+                    input_row,
+                    skip_row,
+                    bias.as_deref(),
+                    sum_row,
+                );
+                let variance = square_sum / hidden as f32;
+                let inv_std_var = 1.0 / (variance + self.epsilon).sqrt();
+                if let Some(values) = inv_std_vars.as_mut() {
+                    values[group] = inv_std_var;
+                }
+                crate::kernels::simd_normalize::normalize_and_scale(
+                    sum_row,
+                    out_row,
+                    inv_std_var,
+                    &gamma,
+                );
+            } else {
+                let square_sum = crate::kernels::simd_sumsq::assemble_and_sum_of_squares(
+                    input_row,
+                    skip_row,
+                    bias.as_deref(),
+                    out_row,
+                );
+                let variance = square_sum / hidden as f32;
+                let inv_std_var = 1.0 / (variance + self.epsilon).sqrt();
+                if let Some(values) = inv_std_vars.as_mut() {
+                    values[group] = inv_std_var;
+                }
+                crate::kernels::simd_normalize::normalize_and_scale_in_place(
+                    out_row,
+                    inv_std_var,
+                    &gamma,
+                );
             }
-            crate::kernels::simd_normalize::normalize_and_scale(
-                sum_row,
-                &mut output[group * hidden..group * hidden + hidden],
-                inv_std_var,
-                &gamma,
-            );
             // Advance the odometer to the next group's `skip` row.
             for axis in (0..group_shape.len()).rev() {
                 group_coords[axis] += 1;

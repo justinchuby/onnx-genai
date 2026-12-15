@@ -2683,7 +2683,6 @@ dependencies = [
  "async-trait",
  "cap-std",
  "libc",
- "onnx-genai-metadata",
  "onnx-runtime-memory-api",
  "onnx-runtime-memory-governor",
  "sha2",

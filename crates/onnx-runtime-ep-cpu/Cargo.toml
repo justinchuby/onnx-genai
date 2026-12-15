@@ -46,7 +46,6 @@ onnx-runtime-ep-api = { path = "../onnx-runtime-ep-api", version = "=0.1.0-dev.6
 onnx-runtime-memory-governor = { workspace = true }
 onnx-runtime-optimizer = { workspace = true }
 onnx-runtime-quantization = { workspace = true }
-onnx-runtime-loader = { workspace = true }
 onnx-runtime-tracer = { workspace = true, optional = true }
 tracing-crate = { package = "tracing", version = "0.1", optional = true }
 thiserror = { workspace = true }
@@ -82,6 +81,7 @@ windows-sys = { version = "0.61", features = [
 
 [dev-dependencies]
 onnx-runtime-ep-api = { path = "../onnx-runtime-ep-api", version = "=0.1.0-dev.6", features = ["ort-bridge"] }
+onnx-runtime-loader = { workspace = true }
 onnx-runtime-quantization = { workspace = true, features = ["test-conformance"] }
 criterion = "0.5"
 onnx-runtime-einsum-conformance = { workspace = true }

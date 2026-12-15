@@ -12,7 +12,7 @@
   "workload": {
     "prompt": "Describe this image.",
     "rendered_prompt": "<|user|>\nDescribe this image.<|end|>\n<|assistant|>\n",
-    "prompt_ids_file": "benchmarks/native_decode_example_prompt_ids.json",
+    "prompt_ids_file": "docs/benchmarks/2026-08-21-mobius-workflow-conformance/native_decode_example_prompt_ids.json",
     "prompt_tokens": 12,
     "image": null,
     "max_new_tokens": 128,

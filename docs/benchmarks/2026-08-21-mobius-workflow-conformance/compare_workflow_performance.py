@@ -10,7 +10,7 @@ import argparse
 import json
 from pathlib import Path
 
-from benchmarks.workflow_performance import compare_performance
+from workflow_performance import compare_performance
 
 
 def main() -> int:

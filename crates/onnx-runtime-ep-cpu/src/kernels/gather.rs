@@ -6,7 +6,6 @@ use onnx_runtime_ep_api::{EpError, Kernel, KernelFactory, Result, TensorMut, Ten
 use onnx_runtime_ir::{DataType, Node, is_contiguous};
 
 use super::{check_arity, elem_size, to_dense_bytes, to_dense_i64, write_dense_bytes};
-use crate::strided::numel;
 
 fn checked_product(shape: &[usize], what: &str) -> Result<usize> {
     shape.iter().try_fold(1usize, |count, &dim| {
@@ -130,6 +129,24 @@ impl Kernel for GatherKernel {
     fn execute(&self, inputs: &[TensorView], outputs: &mut [TensorMut]) -> Result<()> {
         check_arity("Gather", inputs, outputs, 2, 2, 1)?;
         let data = &inputs[0];
+        if !data.device.is_host_accessible() {
+            return Err(EpError::KernelFailed(format!(
+                "Gather: input 0 is on non-host-accessible device {:?}; transfer to host before running CPU Gather",
+                data.device
+            )));
+        }
+        if !inputs[1].device.is_host_accessible() {
+            return Err(EpError::KernelFailed(format!(
+                "Gather: indices input is on non-host-accessible device {:?}; transfer to host before running CPU Gather",
+                inputs[1].device
+            )));
+        }
+        if !outputs[0].device.is_host_accessible() {
+            return Err(EpError::KernelFailed(format!(
+                "Gather: output 0 is on non-host-accessible device {:?}; transfer to host before running CPU Gather",
+                outputs[0].device
+            )));
+        }
         if outputs[0].dtype != data.dtype {
             return Err(EpError::KernelFailed(format!(
                 "Gather: output dtype {:?} must match data dtype {:?}",
@@ -162,102 +179,116 @@ impl Kernel for GatherKernel {
         let axis = axis as usize;
 
         let axis_dim = data_shape[axis];
-        let outer: usize = data_shape[..axis].iter().product();
-        let inner: usize = data_shape[axis + 1..].iter().product();
-        let num_idx = numel(idx_shape);
+        let outer = checked_product(&data_shape[..axis], "outer element count")?;
+        let inner = checked_product(&data_shape[axis + 1..], "inner element count")?;
+        let num_idx = checked_product(idx_shape, "index element count")?;
+        let expected_output_elements = outer
+            .checked_mul(num_idx)
+            .and_then(|count| count.checked_mul(inner))
+            .ok_or_else(|| {
+                EpError::KernelFailed("Gather: output element count overflowed".into())
+            })?;
+        let output_elements = checked_product(outputs[0].shape, "destination element count")?;
+        if output_elements != expected_output_elements {
+            return Err(EpError::KernelFailed(format!(
+                "Gather: destination has {output_elements} elements, expected \
+                 {expected_output_elements} for outer={outer}, {num_idx} indices, inner={inner}"
+            )));
+        }
+        data.validate()?;
+        outputs[0].validate()?;
+        if outer == 0 {
+            return Ok(());
+        }
 
-        if axis == 0
-            && is_contiguous(data.shape, data.strides)
+        // Validate and normalize every index once before any write so an invalid
+        // later index cannot leave a partially populated output.
+        let normalized_indices: Vec<usize> = indices
+            .iter()
+            .map(|&raw| normalize_index(raw, axis_dim))
+            .collect::<Result<Vec<_>>>()?;
+
+        if expected_output_elements == 0 {
+            return Ok(());
+        }
+
+        let slice_bytes = inner.checked_mul(esize).ok_or_else(|| {
+            EpError::KernelFailed("Gather: inner slice byte count overflowed".into())
+        })?;
+        let source_elements = checked_product(data_shape, "source element count")?;
+        let source_bytes = source_elements
+            .checked_mul(esize)
+            .ok_or_else(|| EpError::KernelFailed("Gather: source byte count overflowed".into()))?;
+        let expected_output_bytes = expected_output_elements
+            .checked_mul(esize)
+            .ok_or_else(|| EpError::KernelFailed("Gather: output byte count overflowed".into()))?;
+
+        // Unified zero-copy fast path for contiguous data and output along ANY
+        // axis (`axis == 0` is simply `outer == 1`). Guards against overlapping
+        // buffers before issuing `copy_nonoverlapping`.
+        if is_contiguous(data.shape, data.strides)
             && is_contiguous(outputs[0].shape, outputs[0].strides)
         {
             data.validate()?;
             outputs[0].validate()?;
-            let row_elements = checked_product(&data_shape[1..], "axis-0 row element count")?;
-            let expected_output_elements =
-                indices.len().checked_mul(row_elements).ok_or_else(|| {
-                    EpError::KernelFailed("Gather: axis-0 output element count overflowed".into())
-                })?;
-            let output_elements = checked_product(outputs[0].shape, "destination element count")?;
-            if output_elements != expected_output_elements {
-                return Err(EpError::KernelFailed(format!(
-                    "Gather: axis-0 destination has {output_elements} elements, expected \
-                     {expected_output_elements} for {} indices and {row_elements} elements per row",
-                    indices.len()
-                )));
-            }
-            let row_bytes = row_elements.checked_mul(esize).ok_or_else(|| {
-                EpError::KernelFailed("Gather: axis-0 row byte count overflowed".into())
-            })?;
-            let source_elements = axis_dim.checked_mul(row_elements).ok_or_else(|| {
-                EpError::KernelFailed("Gather: axis-0 source element count overflowed".into())
-            })?;
-            let source_bytes = source_elements.checked_mul(esize).ok_or_else(|| {
-                EpError::KernelFailed("Gather: axis-0 source byte count overflowed".into())
-            })?;
-            let expected_output_bytes =
-                expected_output_elements.checked_mul(esize).ok_or_else(|| {
-                    EpError::KernelFailed("Gather: axis-0 output byte count overflowed".into())
-                })?;
-
-            // Validate every index before the first write, so an invalid later
-            // index cannot leave a partially populated output.
-            for &raw in &indices {
-                normalize_index(raw, axis_dim)?;
-            }
-
             let src = data.data_ptr::<u8>();
             let dst = outputs[0].data_ptr_mut::<u8>();
-            for (output_row, &raw) in indices.iter().enumerate() {
-                let idx = normalize_index(raw, axis_dim)?;
-                let src_offset = idx.checked_mul(row_bytes).ok_or_else(|| {
-                    EpError::KernelFailed("Gather: axis-0 source byte offset overflowed".into())
-                })?;
-                let dst_offset = output_row.checked_mul(row_bytes).ok_or_else(|| {
-                    EpError::KernelFailed(
-                        "Gather: axis-0 destination byte offset overflowed".into(),
-                    )
-                })?;
-                let src_end = src_offset.checked_add(row_bytes).ok_or_else(|| {
-                    EpError::KernelFailed("Gather: axis-0 source row end overflowed".into())
-                })?;
-                let dst_end = dst_offset.checked_add(row_bytes).ok_or_else(|| {
-                    EpError::KernelFailed("Gather: axis-0 destination row end overflowed".into())
-                })?;
-                if src_end > source_bytes || dst_end > expected_output_bytes {
-                    return Err(EpError::KernelFailed(
-                        "Gather: axis-0 row copy exceeds validated tensor bounds".into(),
-                    ));
+            let src_start = src as usize;
+            let dst_start = dst as usize;
+            let ranges_disjoint = src_start
+                .checked_add(source_bytes)
+                .zip(dst_start.checked_add(expected_output_bytes))
+                .is_some_and(|(src_end, dst_end)| src_end <= dst_start || dst_end <= src_start);
+
+            if ranges_disjoint {
+                let outer_src_stride_bytes =
+                    axis_dim.checked_mul(slice_bytes).ok_or_else(|| {
+                        EpError::KernelFailed("Gather: outer source stride overflowed".into())
+                    })?;
+                let mut dst_offset = 0usize;
+                for o in 0..outer {
+                    let outer_base = o.checked_mul(outer_src_stride_bytes).ok_or_else(|| {
+                        EpError::KernelFailed("Gather: source byte offset overflowed".into())
+                    })?;
+                    for &idx in &normalized_indices {
+                        let src_offset = outer_base
+                            .checked_add(idx.checked_mul(slice_bytes).ok_or_else(|| {
+                                EpError::KernelFailed(
+                                    "Gather: indexed source offset overflowed".into(),
+                                )
+                            })?)
+                            .ok_or_else(|| {
+                                EpError::KernelFailed(
+                                    "Gather: source byte offset overflowed".into(),
+                                )
+                            })?;
+                        debug_assert!(src_offset + slice_bytes <= source_bytes);
+                        debug_assert!(dst_offset + slice_bytes <= expected_output_bytes);
+                        // SAFETY: validated contiguous views, disjoint ranges,
+                        // pre-validated `idx < axis_dim`, and checked byte extents
+                        // guarantee both slices are in-bounds and non-overlapping.
+                        unsafe {
+                            std::ptr::copy_nonoverlapping(
+                                src.add(src_offset),
+                                dst.add(dst_offset),
+                                slice_bytes,
+                            );
+                        }
+                        dst_offset += slice_bytes;
+                    }
                 }
-                // SAFETY: validated contiguous views plus the checked source index
-                // and exact destination element count keep both row-sized regions
-                // in bounds; executor SSA makes them disjoint.
-                unsafe {
-                    std::ptr::copy_nonoverlapping(
-                        src.add(src_offset),
-                        dst.add(dst_offset),
-                        row_bytes,
-                    );
-                }
+                return Ok(());
             }
-            return Ok(());
         }
 
         let data = to_dense_bytes(data)?;
-        let mut out = vec![0u8; outer * num_idx * inner * esize];
+        let mut out = vec![0u8; expected_output_bytes];
         let mut w = 0usize;
         for o in 0..outer {
-            for &raw in &indices {
-                let idx = if raw < 0 { raw + axis_dim as i64 } else { raw };
-                if idx < 0 || idx as usize >= axis_dim {
-                    return Err(EpError::KernelFailed(format!(
-                        "Gather: index {raw} out of range for axis dim {axis_dim}"
-                    )));
-                }
-                let base = (o * axis_dim + idx as usize) * inner;
-                let len = inner * esize;
-                let base = base * esize;
-                out[w..w + len].copy_from_slice(&data[base..base + len]);
-                w += len;
+            for &idx in &normalized_indices {
+                let base = (o * axis_dim + idx) * slice_bytes;
+                out[w..w + slice_bytes].copy_from_slice(&data[base..base + slice_bytes]);
+                w += slice_bytes;
             }
         }
         write_dense_bytes(&mut outputs[0], &out)
@@ -465,5 +496,30 @@ mod tests {
             out.to_u16_bits(),
             vec![data.to_u16_bits()[2], data.to_u16_bits()[0]]
         );
+    }
+
+    #[test]
+    fn gather_axis1_3d_contiguous_and_out_of_range_leaves_output_untouched() {
+        // data [2, 3, 2], indices [2] = [-1, 0], axis 1 -> [2, 2, 2]
+        let data = Owned::f32(
+            &[2, 3, 2],
+            &[1., 2., 3., 4., 5., 6., 7., 8., 9., 10., 11., 12.],
+        );
+        let idx = Owned::i64(&[2], &[-1, 0]);
+        let mut out = Owned::zeros_f32(&[2, 2, 2]);
+        run(1, &data, &idx, &mut out);
+        assert_eq!(out.to_f32(), vec![5., 6., 1., 2., 11., 12., 7., 8.]);
+
+        let bad_idx = Owned::i64(&[2], &[0, 3]);
+        let mut untouched = Owned::f32(&[2, 2, 2], &[9.; 8]);
+        let err = run_result(1, &data, &bad_idx, &mut untouched).unwrap_err();
+        assert!(err.to_string().contains("index 3 out of range"));
+        assert_eq!(untouched.to_f32(), vec![9.; 8]);
+
+        // Empty gather results must still validate malformed destination views.
+        let empty_idx = Owned::i64(&[0], &[]);
+        let mut bad_dst = Owned::zeros_f32(&[0, 2]);
+        bad_dst.strides = vec![1];
+        assert!(run_result(0, &data, &empty_idx, &mut bad_dst).is_err());
     }
 }
