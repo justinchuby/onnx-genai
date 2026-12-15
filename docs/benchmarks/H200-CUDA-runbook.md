@@ -182,7 +182,7 @@ Runtime env (Leon's flags):
 export ONNX_GENAI_EP=cuda          # select ExecutionProvider::Cuda
 export ONNX_GENAI_CUDA_DEVICE=0    # CUDA device id (default 0)
 export ONNX_GENAI_CUDA_GRAPH=1     # enable_cuda_graph=1 (CUDA graph capture)
-export ONNX_GENAI_DEVICE_KV=1      # device-resident fp16 GQA KV (no host<->device copies)
+# CUDA device-resident GQA KV is always on (no env toggle; ONNX_GENAI_WEBGPU_DEVICE_KV is WebGPU-only).
 ```
 
 Start the server. Until the coordinator adds a server-level `cuda` forwarding
@@ -328,15 +328,14 @@ reference answer is *"The capital of France is Paris."*).
 
 If output is garbled on the H200 but coherent on CPU fallback:
 
-1. Re-run with `ONNX_GENAI_CUDA_GRAPH=0` and `ONNX_GENAI_DEVICE_KV=0` to isolate
-   whether CUDA-graph capture or device-resident KV is the culprit (device-KV
-   in-place share-buffer tensors are the known-fragile path — they SIGSEGV on
-   ORT 1.27 WebGPU; validate the CUDA analog carefully).
-2. Re-run with only `ONNX_GENAI_EP=cuda` (no graph, no device KV) to confirm the
-   base CUDA EP kernels (`GroupQueryAttention`, `MatMulNBits`,
-   `GatherBlockQuantized`) are numerically correct on `sm_90`.
-3. Only after coherent output is confirmed, re-enable graph + device KV and
-   re-verify coherence, **then** benchmark.
+1. Re-run with `ONNX_GENAI_CUDA_GRAPH=0` to isolate whether CUDA-graph capture
+   is the culprit (CUDA device-resident shared-buffer KV is always enabled and
+   is not controlled by `ONNX_GENAI_WEBGPU_DEVICE_KV`).
+2. Compare against `ONNX_GENAI_EP=cpu` to confirm whether the base CUDA EP
+   kernels (`GroupQueryAttention`, `MatMulNBits`, `GatherBlockQuantized`) are
+   numerically correct on `sm_90`.
+3. Only after coherent output is confirmed, re-enable `ONNX_GENAI_CUDA_GRAPH=1`
+   and re-verify coherence, **then** benchmark.
 
 Do not publish decode numbers until the coherence gate passes with the exact
 flag set used for the measured run.
@@ -383,9 +382,8 @@ kernel, which is weight-bandwidth bound). Progression this cycle: HTTP decode
 |---|---|---|
 | Startup log shows EP = `[Cpu]` only | ORT build lacks CUDA EP, or CUDA/cuDNN not on loader path, or built without `--features` | Fix `ORT_ROOT`/`LD_LIBRARY_PATH`; rebuild with `--features onnx-genai-ort/cuda` |
 | `"CUDA support not compiled in; rebuild with --features cuda"` | binary built without the cuda feature | rebuild with `--features onnx-genai-ort/cuda` |
-| **Garbled tokens on H200, coherent on CPU** | Hopper/ORT CUDA kernel or fragile device-KV/graph path | §6 isolation: disable `ONNX_GENAI_CUDA_GRAPH` then `ONNX_GENAI_DEVICE_KV`; confirm base EP first |
-| SIGSEGV during longer generations with `ONNX_GENAI_DEVICE_KV=1` | in-place share-buffer device tensor bug (seen on ORT 1.27 WebGPU; validate CUDA analog) | set `ONNX_GENAI_DEVICE_KV=0` (CPU-allocated KV) and report; device-KV is experimental/opt-in |
-| CUDA graph gives no speedup or errors | growing `attention_mask` each step breaks stable-address replay | `ONNX_GENAI_CUDA_GRAPH=1` now captures a static-shape decode graph (fixed-capacity padded mask + fixed-address `input_ids`/`position_ids`/logits + device-resident shared-buffer KV) and replays it via the `gpu_graph_id` run-config. Requires `ONNX_GENAI_DEVICE_KV=1` (share-buffer KV); prefill stays uncaptured (`gpu_graph_id=-1`). |
+| **Garbled tokens on H200, coherent on CPU** | Hopper/ORT CUDA kernel or CUDA graph capture path | §6 isolation: disable `ONNX_GENAI_CUDA_GRAPH=0` first to confirm base CUDA EP |
+| CUDA graph gives no speedup or errors | growing `attention_mask` each step breaks stable-address replay | `ONNX_GENAI_CUDA_GRAPH=1` captures a static-shape decode graph (fixed-capacity padded mask + fixed-address `input_ids`/`position_ids`/logits + always-on CUDA device-resident shared-buffer KV) and replays it via `gpu_graph_id`; prefill stays uncaptured (`gpu_graph_id=-1`). |
 | CUDA graph crashes (heap/illegal access) after the first generation on a reused server session | ORT mishandles re-capturing a new graph under a `gpu_graph_id` it still holds | fixed: each generation claims a process-unique annotation id and releases it on reset/rewind/drop while its buffers are still alive — no action needed on current `main` |
 | `onnx.checker` fails on the model | missing GatherBlockQuantized shape/type stamp | use `int/cuda-stacked` @ 380acf2+; it stamps the op |
 | `build-gguf: unrecognized --runtime onnx-genai` | flag not yet on your branch | emit `inference_metadata.yaml` separately via `feat/onnx-genai-metadata-export`, copy into package |

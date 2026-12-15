@@ -1110,9 +1110,8 @@ impl Session {
         // decode step. On Qwen2.5-0.5B this cut `bind_inputs` from ~45ms to
         // ~0.1ms per token and lifted CUDA decode from ~11 to ~265 tok/s
         // (beating Foundry Local) with identical, coherent output. It is
-        // therefore no longer gated behind `ONNX_GENAI_DEVICE_KV`; that flag now
-        // only opts the still-experimental WebGPU device allocator in (see
-        // below).
+        // therefore no longer gated behind `ONNX_GENAI_WEBGPU_DEVICE_KV`; that
+        // flag only opts the still-experimental WebGPU device allocator in.
         #[cfg(feature = "cuda")]
         if let Some(device_id) = self.execution_providers.iter().find_map(|ep| {
             if ep.caps.is_nvidia() && ep.caps.is_gpu() {
@@ -1138,7 +1137,7 @@ impl Session {
 
         // WebGPU device-resident KV remains EXPERIMENTAL (ORT 1.27 WebGPU can
         // segfault during multi-step decode), so it stays opt-in via
-        // `ONNX_GENAI_DEVICE_KV=1`.
+        // `ONNX_GENAI_WEBGPU_DEVICE_KV=1`.
         if !device_kv_enabled_from_env() {
             return Ok(None);
         }
@@ -1155,7 +1154,7 @@ impl Session {
         match create(memory_info) {
             Ok(allocator) => {
                 tracing::warn!(
-                    "ONNX_GENAI_DEVICE_KV=1: allocating shared GQA KV on the WebGPU device allocator (EXPERIMENTAL; ORT 1.27 WebGPU may segfault during multi-step decode)"
+                    "ONNX_GENAI_WEBGPU_DEVICE_KV=1: allocating shared GQA KV on the WebGPU device allocator (EXPERIMENTAL; ORT 1.27 WebGPU may segfault during multi-step decode)"
                 );
                 Ok(Some(allocator))
             }
