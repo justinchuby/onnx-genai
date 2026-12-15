@@ -151,6 +151,7 @@ pub(crate) async fn embeddings(
     ApiJson(request): ApiJson<EmbeddingRequest>,
 ) -> Result<Json<EmbeddingResponse>, ApiError> {
     let handle = resolve_model(&state.registry, &request.model).await?;
+    let _model_lease = handle.acquire_lease();
     validate_embedding_request(&request, &handle.tokenizer)?;
 
     let adapter_selection = crate::lora::resolve_request(request.extensions.get("lora"), &handle)?;
@@ -590,9 +591,11 @@ async fn stream_completions(
         .unwrap_or_default();
     let created = now_unix();
     let model = handle.id.clone();
+    let model_lease = handle.acquire_lease();
     let (tx, rx) = mpsc::channel(16);
     let selected_default = request.sampling.startup_constraint.clone();
     tokio::spawn(async move {
+        let _model_lease = model_lease;
         let mut current = started;
         let mut rest = rest.into_iter();
         let mut index = 0;
@@ -1230,7 +1233,9 @@ async fn stream_chat_completion(
 
     let final_admission = FinalToolAdmission::default();
     let producer_admission = final_admission.clone();
+    let model_lease = handle.acquire_lease();
     tokio::spawn(async move {
+        let _model_lease = model_lease;
         let _registration = registration;
         send_stream_chunk(&tx, role_chunk(&id, created, &model, prompt_tokens)).await?;
 

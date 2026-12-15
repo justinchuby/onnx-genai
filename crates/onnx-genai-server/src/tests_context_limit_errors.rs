@@ -102,6 +102,7 @@ async fn native_context_refusals_return_http400_before_forward_and_healthy_retry
         package_variant: None,
         eager: true,
         warmup: false,
+        pinned: false,
     })
     .collect();
     let router = app(AppState::load_from_specs(specs, config).unwrap());

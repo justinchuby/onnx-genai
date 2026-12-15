@@ -185,6 +185,19 @@ coarse input/expansion bounds. These logical limits and owned source lifetimes
 are not complete allocator accounting, hard physical residency or aggregate RSS
 ceilings. A compiled in-memory graph is not a persistent package/cache artifact.
 
+## Multi-model serving memory budget, pinning, and live reload
+
+When serving multiple models (`--models-config` or `--models-dir`), you can cap
+combined resident memory across loaded models via `--max-loaded-memory`
+(`ONNX_GENAI_MAX_LOADED_MEMORY`, e.g. `32GiB`) alongside `--max-loaded-models`
+(`ONNX_GENAI_MAX_LOADED_MODELS`). Idle unpinned models are evicted in LRU order
+before admitting a new model; models marked `pinned = true` in config (or pinned
+via `POST /v1/admin/models/{id}/pin` and unpinned via
+`DELETE /v1/admin/models/{id}/pin`) and models currently serving in-flight
+requests are never evicted. Call `POST /v1/admin/reload` to re-read
+`--models-config` or `--models-dir` live, keeping unchanged models hot while
+draining removed or updated entries.
+
 ## Validation scope
 
 The maintained Native source tests cover independent scalar logits and

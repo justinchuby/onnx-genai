@@ -462,6 +462,9 @@ pub(crate) async fn admin_list_models(
             loaded: status.lifecycle == crate::registry::ModelLifecycle::Loaded,
             is_default: status.is_default,
             last_request_at: status.last_request_at,
+            pinned: status.pinned,
+            resident_bytes: status.resident_bytes,
+            active_requests: status.active_requests,
         })
         .collect();
     Ok(Json(AdminModelsResponse {
@@ -550,6 +553,63 @@ pub(crate) async fn admin_unload_model(
         crate::registry::UnloadOutcome::RemovedReady
         | crate::registry::UnloadOutcome::CancelledPreparing => Ok(StatusCode::NO_CONTENT),
     }
+}
+
+/// `POST /v1/admin/models/{id}/pin` — exempt a registered model from LRU
+/// count and `--max-loaded-memory` eviction.
+pub(crate) async fn admin_pin_model(
+    State(state): State<AppState>,
+    AxumPath(id): AxumPath<String>,
+) -> Result<Json<AdminPinResponse>, ApiError> {
+    let pinned = state.registry.set_pinned(&id, true).map_err(|err| {
+        if err
+            .downcast_ref::<crate::registry::RegistryError>()
+            .is_some()
+        {
+            map_registry_error(crate::registry::RegistryError)
+        } else {
+            ApiError::not_found(format!("model '{id}' not found"))
+        }
+    })?;
+    Ok(Json(AdminPinResponse { id, pinned }))
+}
+
+/// `DELETE /v1/admin/models/{id}/pin` — allow LRU eviction for a model again.
+pub(crate) async fn admin_unpin_model(
+    State(state): State<AppState>,
+    AxumPath(id): AxumPath<String>,
+) -> Result<Json<AdminPinResponse>, ApiError> {
+    let pinned = state.registry.set_pinned(&id, false).map_err(|err| {
+        if err
+            .downcast_ref::<crate::registry::RegistryError>()
+            .is_some()
+        {
+            map_registry_error(crate::registry::RegistryError)
+        } else {
+            ApiError::not_found(format!("model '{id}' not found"))
+        }
+    })?;
+    Ok(Json(AdminPinResponse { id, pinned }))
+}
+
+/// `POST /v1/admin/reload` — live-reload `--models-config` or `--models-dir`,
+/// keeping unchanged models hot while gracefully draining removed/updated ones.
+pub(crate) async fn admin_reload_models(
+    State(state): State<AppState>,
+) -> Result<Json<crate::registry::ReloadReport>, ApiError> {
+    if state.config.reload_source.is_none() {
+        return Err(ApiError::invalid_request(
+            "live reload requires starting the server with --models-config or --models-dir",
+        ));
+    }
+    let report = state.registry.reload_from_source().await.map_err(|err| {
+        if err.is::<crate::registry::ReloadConflictError>() {
+            ApiError::conflict(format!("{err:#}"))
+        } else {
+            ApiError::internal(format!("failed to reload models config: {err:#}"))
+        }
+    })?;
+    Ok(Json(report))
 }
 
 #[cfg(feature = "metrics")]

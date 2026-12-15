@@ -72,9 +72,10 @@ mod world;
 
 pub(crate) use admin::prometheus_metrics;
 pub(crate) use admin::{
-    admin_list_models, admin_load_model, admin_set_vram_limit, admin_unload_model,
-    admin_warmup_model, debug_config, debug_kv, debug_profile, debug_sessions, debug_trace,
-    debug_trace_perfetto, health, models, resources, status,
+    admin_list_models, admin_load_model, admin_pin_model, admin_reload_models,
+    admin_set_vram_limit, admin_unload_model, admin_unpin_model, admin_warmup_model, debug_config,
+    debug_kv, debug_profile, debug_sessions, debug_trace, debug_trace_perfetto, health, models,
+    resources, status,
 };
 #[cfg(test)]
 pub(crate) use completions::prepare_completion;
@@ -392,6 +393,18 @@ pub(crate) struct AdminModelObject {
     /// Epoch-millisecond timestamp of the last request routed to this model,
     /// present only while the model is loaded.
     last_request_at: Option<u64>,
+    /// Whether this model is pinned against LRU eviction.
+    pinned: bool,
+    /// Estimated/governed resident bytes while loaded.
+    resident_bytes: Option<u64>,
+    /// Active in-flight requests / turns on this model while loaded.
+    active_requests: usize,
+}
+
+#[derive(Debug, Serialize)]
+pub(crate) struct AdminPinResponse {
+    id: String,
+    pinned: bool,
 }
 
 #[derive(Debug, Serialize)]
@@ -850,7 +863,9 @@ fn map_model_load_error(id: &str, error: anyhow::Error) -> ApiError {
             retry_after_secs: None,
             startup_context: false,
         }
-    } else if error.is::<crate::registry::ModelDownloadPending>() {
+    } else if error.is::<crate::registry::ModelDownloadPending>()
+        || error.is::<crate::registry::ModelMemoryBudgetExceeded>()
+    {
         ApiError::unavailable(format!("{error:#}"))
     } else {
         ApiError::internal(format!("failed to load model '{id}': {error:#}"))

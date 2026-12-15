@@ -1669,6 +1669,7 @@ mod tests {
                 path: package.path().to_owned().into(),
                 eager: true,
                 warmup: false,
+                pinned: false,
             })
             .collect();
         let state = AppState::load_from_specs(specs, crate::ServerConfig::default()).unwrap();

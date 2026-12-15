@@ -86,6 +86,7 @@ fn native_state(path: &std::path::Path, config: ServerConfig, warmup: bool) -> c
             warmup,
             preset: None,
             package_variant: None,
+            pinned: false,
         }],
         config,
     )
@@ -290,6 +291,7 @@ fn loading_attempt_cleanup_matches_original_control_and_snapshot_is_observer_fre
             warmup: false,
             preset: None,
             package_variant: None,
+            pinned: false,
         }),
     );
     let old = onnx_genai_engine::ModelLoadControl::uncancelled();

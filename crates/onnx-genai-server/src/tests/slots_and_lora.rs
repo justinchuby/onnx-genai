@@ -853,6 +853,7 @@ mod lora_http {
                     path: root.path().join(name).into(),
                     eager: name == "a",
                     warmup: false,
+                    pinned: false,
                 })
                 .collect(),
             ServerConfig {
