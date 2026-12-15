@@ -83,7 +83,22 @@ fn every_format_and_output_dtype_preserves_direct_and_overlapping_decode() {
             let reference =
                 unsafe { std::slice::from_raw_parts(reference.as_ptr().cast::<u8>(), bytes) }
                     .to_vec();
-            for (source_offset, output_offset) in [(32, 32), (32, 40), (40, 32)] {
+            // Keep `output_offset` 8-byte aligned (32 or 40) while guaranteeing
+            // genuine byte overlap in both directions even for compact formats
+            // such as `F8E4M3` whose 2-row packed payload is only 2 bytes.
+            let src_before_out = if packed.len() > 8 {
+                32
+            } else {
+                40 - (packed.len() / 2).max(1)
+            };
+            let src_after_out = if bytes > 8 {
+                40
+            } else {
+                32 + (bytes / 2).max(1)
+            };
+            for (source_offset, output_offset) in
+                [(32, 32), (src_before_out, 40), (src_after_out, 32)]
+            {
                 let mut backing =
                     vec![0xababababababababu64; (bytes + packed.len() + 128).div_ceil(8)];
                 let base = backing.as_mut_ptr().cast::<u8>();

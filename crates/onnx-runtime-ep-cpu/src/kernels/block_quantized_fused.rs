@@ -3257,6 +3257,31 @@ mod tests {
         );
     }
 
+    /// Streamed standalone Float32 bank reference matching non-constant
+    /// `BlockQuantizedMatMul` dispatch (including aarch64 `project_q8_0_f32_neon`
+    /// for Q8_0).
+    fn ref_standalone_float32_bank(
+        fmt: BlockFormat,
+        packed: &[u8],
+        x: &[f32],
+        rows: usize,
+        k: usize,
+        n: usize,
+        bias: Option<&[f32]>,
+    ) -> Vec<f32> {
+        #[cfg(target_arch = "aarch64")]
+        if crate::kernels::block_quantized_matmul::uses_q8_0_f32_neon(fmt, k) {
+            let mut out = vec![0.0f32; rows * n];
+            unsafe {
+                crate::kernels::block_quantized_matmul::project_q8_0_f32_neon(
+                    packed, x, rows, k, n, bias, &mut out,
+                );
+            }
+            return out;
+        }
+        ref_project(fmt, packed, x, rows, k, n, bias)
+    }
+
     #[test]
     fn multi_matmul_matches_standalone_banks_to_zero_ulp() {
         let k = 256usize;
@@ -3300,10 +3325,10 @@ mod tests {
 
         for &rows in &[1usize, 2usize, 17usize] {
             let x = rand_f32(rows * k, 100 + rows as u64);
-            let exp0 = ref_project(fmts[0], &w0, &x, rows, k, ns[0], Some(&b0));
-            let exp1 = ref_project(fmts[1], &w1, &x, rows, k, ns[1], None);
-            let exp2 = ref_project(fmts[2], &w2, &x, rows, k, ns[2], Some(&b2));
-            let exp3 = ref_project(fmts[3], &w3, &x, rows, k, ns[3], None);
+            let exp0 = ref_standalone_float32_bank(fmts[0], &w0, &x, rows, k, ns[0], Some(&b0));
+            let exp1 = ref_standalone_float32_bank(fmts[1], &w1, &x, rows, k, ns[1], None);
+            let exp2 = ref_standalone_float32_bank(fmts[2], &w2, &x, rows, k, ns[2], Some(&b2));
+            let exp3 = ref_standalone_float32_bank(fmts[3], &w3, &x, rows, k, ns[3], None);
 
             let x_shape = [rows, k];
             let s_w0 = [ns[0], k.div_ceil(fmts[0].qk()), fmts[0].block_bytes()];
